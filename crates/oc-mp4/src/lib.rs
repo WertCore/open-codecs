@@ -1,0 +1,433 @@
+//! Minimal dependency-free ISO BMFF (MP4) demuxer tuned for HEVC video tracks.
+//!
+//! Only the box headers and the moov box are parsed up front, then individual
+//! samples are read on demand, which keeps memory flat for multi-gigabyte files.
+
+pub mod bytes;
+pub mod hvcc;
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+
+use bytes::{find_child, find_children, fourcc, Buf};
+use hvcc::SampleEntry;
+
+pub type Result<T> = io::Result<T>;
+
+#[derive(Debug, Clone, Default)]
+pub struct Track {
+    pub id: u32,
+    pub handler: [u8; 4],
+    pub enabled: bool,
+    pub width: u32,
+    pub height: u32,
+    pub timescale: u32,
+    pub duration: u64,
+    pub sample_entry: Option<SampleEntry>,
+    pub stts: Vec<(u32, u32)>,
+    pub ctts: Vec<(u32, i32)>,
+    pub stsz: Vec<u32>,
+    pub stco: Vec<u64>,
+    pub stsc: Vec<(u32, u32, u32)>,
+    pub stss: Vec<u32>,
+    pub default_sample_size: u32,
+}
+
+impl Track {
+    pub fn handler_name(&self) -> String {
+        fourcc(&self.handler)
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.stsz.len()
+    }
+
+    pub fn duration_seconds(&self) -> f64 {
+        if self.timescale == 0 {
+            0.0
+        } else {
+            self.duration as f64 / self.timescale as f64
+        }
+    }
+
+    pub fn sum_stts(&self) -> u64 {
+        self.stts
+            .iter()
+            .map(|(count, delta)| *count as u64 * *delta as u64)
+            .sum()
+    }
+
+    pub fn fps(&self) -> f64 {
+        if self.timescale == 0 {
+            return 0.0;
+        }
+        let ticks = self.sum_stts() as f64;
+        if ticks <= 0.0 {
+            return 0.0;
+        }
+        let frames: f64 = self.stts.iter().map(|(c, _)| *c as f64).sum();
+        frames * 1e9 * 1e-9 * self.timescale as f64 / ticks
+    }
+
+    pub fn samples_per_chunk(&self, chunk: u32) -> u32 {
+        let mut spc = 0;
+        for &(first, count, _) in &self.stsc {
+            if first <= chunk {
+                spc = count;
+            } else {
+                break;
+            }
+        }
+        spc
+    }
+
+    /// Byte offset and size for every sample, derived from stsc/stco/stsz.
+    pub fn sample_table(&self) -> Vec<(u64, u32)> {
+        let mut out = Vec::with_capacity(self.stsz.len());
+        if self.stco.is_empty() || self.stsc.is_empty() {
+            return out;
+        }
+        let mut sample = 0usize;
+        for (idx, &chunk_off) in self.stco.iter().enumerate() {
+            let spc = self.samples_per_chunk(idx as u32 + 1);
+            let mut off = chunk_off;
+            for _ in 0..spc {
+                if sample >= self.stsz.len() {
+                    return out;
+                }
+                let size = self.stsz[sample];
+                out.push((off, size));
+                off += size as u64;
+                sample += 1;
+            }
+        }
+        out
+    }
+
+    pub fn is_sync(&self, sample_index: u32) -> bool {
+        if self.stss.is_empty() {
+            return true;
+        }
+        self.stss.binary_search(&(sample_index + 1)).is_ok()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Movie {
+    pub path: String,
+    pub file_size: u64,
+    pub major_brand: String,
+    pub compatible_brands: Vec<String>,
+    pub top_level: Vec<(String, u64, u64)>,
+    pub timescale: u32,
+    pub duration: u64,
+    pub tracks: Vec<Track>,
+    pub moov_offset: u64,
+    pub moov_size: u64,
+    pub mdat_ranges: Vec<(u64, u64)>,
+}
+
+impl Movie {
+    pub fn video_track(&self) -> Option<&Track> {
+        self.tracks
+            .iter()
+            .find(|t| &t.handler == b"vide")
+            .or_else(|| self.tracks.first())
+    }
+
+    pub fn audio_track(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| &t.handler == b"soun")
+    }
+
+    pub fn duration_seconds(&self) -> f64 {
+        if self.timescale == 0 {
+            0.0
+        } else {
+            self.duration as f64 / self.timescale as f64
+        }
+    }
+}
+
+pub fn open(path: &str) -> Result<Movie> {
+    let mut file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    let mut movie = Movie {
+        path: path.to_string(),
+        file_size,
+        ..Default::default()
+    };
+
+    let mut pos = 0u64;
+    while pos + 8 <= file_size {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8])?;
+        let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let typ = [header[4], header[5], header[6], header[7]];
+        let mut header_len = 8u64;
+        if size == 1 {
+            file.read_exact(&mut header[8..16])?;
+            size = u64::from_be_bytes([
+                header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+                header[15],
+            ]);
+            header_len = 16;
+        } else if size == 0 {
+            size = file_size - pos;
+        }
+        if &typ == b"uuid" {
+            header_len += 16;
+        }
+        if size < header_len {
+            break;
+        }
+        movie.top_level.push((fourcc(&typ), pos, size));
+        if &typ == b"ftyp" && size >= 16 {
+            let mut data = vec![0u8; (size - header_len) as usize];
+            file.read_exact(&mut data)?;
+            let mut b = Buf::new(&data);
+            movie.major_brand = fourcc(&b.fourcc()?);
+            b.u32()?;
+            while b.remaining() >= 4 {
+                movie.compatible_brands.push(fourcc(&b.fourcc()?));
+            }
+        } else if &typ == b"moov" {
+            movie.moov_offset = pos;
+            movie.moov_size = size;
+            let mut data = vec![0u8; (size - header_len) as usize];
+            file.read_exact(&mut data)?;
+            parse_moov(&data, &mut movie);
+        } else if &typ == b"mdat" {
+            movie.mdat_ranges.push((pos + header_len, size - header_len));
+        }
+        pos += size;
+    }
+    Ok(movie)
+}
+
+fn parse_moov(data: &[u8], movie: &mut Movie) {
+    if let Some(mvhd) = find_child(data, "mvhd") {
+        let mut b = Buf::new(mvhd);
+        if let Ok((version, _)) = b.full_box() {
+            if version == 1 {
+                let _ = b.u64();
+                let _ = b.u64();
+                movie.timescale = b.u32().unwrap_or(0);
+                movie.duration = b.u64().unwrap_or(0);
+            } else {
+                let _ = b.u32();
+                let _ = b.u32();
+                movie.timescale = b.u32().unwrap_or(0);
+                movie.duration = b.u32().unwrap_or(0) as u64;
+            }
+        }
+    }
+    for trak in find_children(data, "trak") {
+        if let Some(track) = parse_trak(trak) {
+            movie.tracks.push(track);
+        }
+    }
+}
+
+fn parse_trak(data: &[u8]) -> Option<Track> {
+    let mut track = Track::default();
+    if let Some(tkhd) = find_child(data, "tkhd") {
+        let mut b = Buf::new(tkhd);
+        if let Ok((version, flags)) = b.full_box() {
+            track.enabled = (flags & 1) != 0;
+            if version == 1 {
+                let _ = b.u64();
+                let _ = b.u64();
+                track.id = b.u32().unwrap_or(0);
+            } else {
+                let _ = b.u32();
+                let _ = b.u32();
+                track.id = b.u32().unwrap_or(0);
+            }
+            let _ = b.skip(4);
+            let _ = b.skip(8);
+            let _ = b.skip(6);
+            let _ = b.skip(2);
+            let _ = b.skip(2);
+            let _ = b.skip(2);
+            let _ = b.skip(36);
+            track.width = b.u32().unwrap_or(0) >> 16;
+            track.height = b.u32().unwrap_or(0) >> 16;
+        }
+    }
+    let mdia = find_child(data, "mdia")?;
+    if let Some(mdhd) = find_child(mdia, "mdhd") {
+        let mut b = Buf::new(mdhd);
+        if let Ok((version, _)) = b.full_box() {
+            if version == 1 {
+                let _ = b.u64();
+                let _ = b.u64();
+                track.timescale = b.u32().unwrap_or(0);
+                track.duration = b.u64().unwrap_or(0);
+            } else {
+                let _ = b.u32();
+                let _ = b.u32();
+                track.timescale = b.u32().unwrap_or(0);
+                track.duration = b.u32().unwrap_or(0) as u64;
+            }
+        }
+    }
+    if let Some(hdlr) = find_child(mdia, "hdlr") {
+        if hdlr.len() >= 12 {
+            track.handler = [hdlr[8], hdlr[9], hdlr[10], hdlr[11]];
+        }
+    }
+    let minf = find_child(mdia, "minf")?;
+    let stbl = find_child(minf, "stbl")?;
+    if let Some(stsd) = find_child(stbl, "stsd") {
+        let mut b = Buf::new(stsd);
+        let _ = b.full_box();
+        let _ = b.u32();
+        if b.remaining() > 8 {
+            let first = b.rest();
+            let entry_len = u32::from_be_bytes([first[0], first[1], first[2], first[3]]) as usize;
+            let body = if entry_len >= 8 && entry_len <= first.len() {
+                &first[4..entry_len]
+            } else {
+                &first[4..]
+            };
+            if let Ok(entry) = SampleEntry::parse(body) {
+                if entry.width != 0 {
+                    track.width = entry.width as u32;
+                }
+                if entry.height != 0 {
+                    track.height = entry.height as u32;
+                }
+                track.sample_entry = Some(entry);
+            }
+        }
+    }
+    if let Some(stts) = find_child(stbl, "stts") {
+        let mut b = Buf::new(stts);
+        let _ = b.full_box();
+        let count = b.u32().unwrap_or(0);
+        for _ in 0..count.min(1_000_000) {
+            let n = b.u32().unwrap_or(0);
+            let d = b.u32().unwrap_or(0);
+            track.stts.push((n, d));
+        }
+    }
+    if let Some(ctts) = find_child(stbl, "ctts") {
+        let mut b = Buf::new(ctts);
+        if let Ok((version, _)) = b.full_box() {
+            let count = b.u32().unwrap_or(0);
+            for _ in 0..count.min(1_000_000) {
+                let n = b.u32().unwrap_or(0);
+                let d = b.u32().unwrap_or(0);
+                track.ctts.push((n, if version == 1 { d as i32 } else { d as i32 }));
+            }
+        }
+    }
+    if let Some(stsz) = find_child(stbl, "stsz") {
+        let mut b = Buf::new(stsz);
+        let _ = b.full_box();
+        let default_size = b.u32().unwrap_or(0);
+        let count = b.u32().unwrap_or(0);
+        track.default_sample_size = default_size;
+        if default_size == 0 {
+            for _ in 0..count.min(50_000_000) {
+                track.stsz.push(b.u32().unwrap_or(0));
+            }
+        } else {
+            for _ in 0..count.min(50_000_000) {
+                track.stsz.push(default_size);
+            }
+        }
+    }
+    if let Some(stz2) = find_child(stbl, "stz2") {
+        let mut b = Buf::new(stz2);
+        let _ = b.full_box();
+        let _ = b.u24();
+        let field_size = b.u8().unwrap_or(4);
+        let count = b.u32().unwrap_or(0);
+        for _ in 0..count.min(50_000_000) {
+            let v = match field_size {
+                4 => {
+                    let byte = b.u8().unwrap_or(0);
+                    (byte >> 4) as u32
+                }
+                8 => b.u8().unwrap_or(0) as u32,
+                16 => b.u16().unwrap_or(0) as u32,
+                _ => 0,
+            };
+            track.stsz.push(v);
+        }
+    }
+    if let Some(stco) = find_child(stbl, "stco") {
+        let mut b = Buf::new(stco);
+        let _ = b.full_box();
+        let count = b.u32().unwrap_or(0);
+        for _ in 0..count.min(50_000_000) {
+            track.stco.push(b.u32().unwrap_or(0) as u64);
+        }
+    }
+    if let Some(co64) = find_child(stbl, "co64") {
+        let mut b = Buf::new(co64);
+        let _ = b.full_box();
+        let count = b.u32().unwrap_or(0);
+        for _ in 0..count.min(50_000_000) {
+            track.stco.push(b.u64().unwrap_or(0));
+        }
+    }
+    if let Some(stsc) = find_child(stbl, "stsc") {
+        let mut b = Buf::new(stsc);
+        let _ = b.full_box();
+        let count = b.u32().unwrap_or(0);
+        for _ in 0..count.min(1_000_000) {
+            let first = b.u32().unwrap_or(1);
+            let spc = b.u32().unwrap_or(0);
+            let desc = b.u32().unwrap_or(1);
+            track.stsc.push((first, spc, desc));
+        }
+    }
+    if let Some(stss) = find_child(stbl, "stss") {
+        let mut b = Buf::new(stss);
+        let _ = b.full_box();
+        let count = b.u32().unwrap_or(0);
+        for _ in 0..count.min(50_000_000) {
+            track.stss.push(b.u32().unwrap_or(0));
+        }
+    }
+    Some(track)
+}
+
+pub fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Returns the NAL units of a sample for the given sample entry.
+pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
+    if let Some(hvcc) = &entry.hvc_c {
+        return oc_hevc::nal::split_length_prefixed(data, hvcc.length_size())
+            .into_iter()
+            .map(|n| n.to_vec())
+            .collect();
+    }
+    if entry.avc_c.is_some() {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 4 <= data.len() {
+            let len =
+                u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            pos += 4;
+            if pos + len > data.len() {
+                break;
+            }
+            out.push(data[pos..pos + len].to_vec());
+            pos += len;
+        }
+        return out;
+    }
+    oc_hevc::nal::split_annex_b(data)
+        .into_iter()
+        .map(|n| n.to_vec())
+        .collect()
+}

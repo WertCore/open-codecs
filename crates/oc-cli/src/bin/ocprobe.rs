@@ -1,0 +1,609 @@
+//! ocprobe: dissects an MP4 file, its HEVC parameter sets and its NAL stream.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::File;
+
+use oc_hevc::nal::{self, NalHeader};
+use oc_hevc::param::{Pps, Sps, Vps};
+use oc_mp4::bytes::fourcc;
+use oc_mp4::{Movie, Track};
+
+fn human(n: u64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} B", n)
+    } else {
+        format!("{:.2} {}", value, units[unit])
+    }
+}
+
+fn field(label: &str, value: &str) {
+    println!("  {:<28} {}", label, value);
+}
+
+fn chroma_name(idc: u32) -> &'static str {
+    match idc {
+        0 => "monochrome",
+        1 => "4:2:0",
+        2 => "4:2:2",
+        3 => "4:4:4",
+        _ => "unknown",
+    }
+}
+
+fn primaries_name(v: u8) -> &'static str {
+    match v {
+        1 => "BT.709",
+        2 => "unspecified",
+        4 => "BT.470 System M",
+        5 => "BT.470 System B/G",
+        6 => "SMPTE 170M",
+        7 => "SMPTE 240M",
+        8 => "Film",
+        9 => "BT.2020",
+        10 => "SMPTE ST 428-1",
+        11 => "SMPTE RP 431-2 (DCI-P3)",
+        12 => "SMPTE EG 432-1 (P3 D65)",
+        22 => "EBU Tech. 3213-E",
+        _ => "reserved",
+    }
+}
+
+fn transfer_name(v: u8) -> &'static str {
+    match v {
+        1 => "BT.709",
+        6 => "SMPTE 170M",
+        8 => "linear",
+        13 => "sRGB",
+        14 => "BT.2020 (10 bit)",
+        16 => "PQ (SMPTE ST 2084)",
+        17 => "SMPTE ST 428-1",
+        18 => "HLG (BT.2100)",
+        _ => "reserved/unspecified",
+    }
+}
+
+fn matrix_name(v: u8) -> &'static str {
+    match v {
+        0 => "identity (GBR)",
+        1 => "BT.709",
+        5 => "BT.470 B/G",
+        6 => "SMPTE 170M",
+        9 => "BT.2020 non-constant",
+        10 => "BT.2020 constant",
+        _ => "reserved/unspecified",
+    }
+}
+
+fn scan_samples(
+    movie: &Movie,
+    track: &Track,
+    limit: usize,
+) -> std::io::Result<(BTreeMap<u8, usize>, Vec<char>, Vec<(usize, u64)>, Vec<u32>)> {
+    let mut file = File::open(&movie.path)?;
+    let table = track.sample_table();
+    let entry = match &track.sample_entry {
+        Some(e) => e,
+        None => return Ok((BTreeMap::new(), Vec::new(), Vec::new(), Vec::new())),
+    };
+    let mut histogram: BTreeMap<u8, usize> = BTreeMap::new();
+    let mut types: Vec<char> = Vec::new();
+    let mut sizes: Vec<(usize, u64)> = Vec::new();
+    let mut sync_every: Vec<u32> = Vec::new();
+    let count = table.len().min(limit.max(1));
+    let mut last_sync: Option<usize> = None;
+    for i in 0..count {
+        let (off, size) = table[i];
+        if size == 0 {
+            break;
+        }
+        sizes.push((i, size as u64));
+        let data = oc_mp4::read_at(&mut file, off, size as usize)?;
+        if i == 0 || track.is_sync(i as u32) {
+            if let Some(prev) = last_sync {
+                sync_every.push((i - prev) as u32);
+            }
+            last_sync = Some(i);
+        }
+        let nals = oc_mp4::sample_nals(&data, entry);
+        for nal in &nals {
+            if let Some(h) = NalHeader::parse(nal) {
+                *histogram.entry(h.nal_unit_type).or_insert(0) += 1;
+                if nal::is_vcl(h.nal_unit_type) && nal::is_irap(h.nal_unit_type) {
+                    if let Ok(p) = oc_hevc::slice::parse_slice_prefix(nal, false, 0) {
+                        if let Some(t) = p.slice_type {
+                            types.push(t.letter());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((histogram, types, sizes, sync_every))
+}
+
+fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
+    let movie = oc_mp4::open(path)?;
+    println!("=== FILE ===");
+    field("path", &movie.path);
+    field("size", &format!("{} ({} bytes)", human(movie.file_size), movie.file_size));
+    println!();
+
+    println!("=== CONTAINER ===");
+    field("major brand", &movie.major_brand);
+    field("compatible brands", &movie.compatible_brands.join(" "));
+    field("movie timescale", &movie.timescale.to_string());
+    field("movie duration", &format!("{:.3} s", movie.duration_seconds()));
+    let mdat_total: u64 = movie.mdat_ranges.iter().map(|(_, l)| *l).sum();
+    field("mdat payload", &format!("{} in {} box(es)", human(mdat_total), movie.mdat_ranges.len()));
+    let first_mdat = movie.mdat_ranges.first().map(|(o, _)| *o).unwrap_or(u64::MAX);
+    field(
+        "moov position",
+        &format!(
+            "offset {} ({})",
+            movie.moov_offset,
+            if movie.moov_offset < first_mdat {
+                "before media data, faststart"
+            } else {
+                "after media data"
+            }
+        ),
+    );
+    field("tracks", &movie.tracks.len().to_string());
+    println!("  top-level boxes:");
+    for (name, off, size) in &movie.top_level {
+        println!("    {:<6} offset {:>14}  size {:>14}  {}", name, off, size, human(*size));
+    }
+    println!();
+
+    for track in &movie.tracks {
+        println!("=== TRACK {} ({}) ===", track.id, track.handler_name());
+        field("handler", &track.handler_name());
+        field("enabled", &track.enabled.to_string());
+        field("timescale", &track.timescale.to_string());
+        field(
+            "duration",
+            &format!("{:.3} s ({} ticks)", track.duration_seconds(), track.duration),
+        );
+        field("samples", &track.sample_count().to_string());
+        field("fps (from stts)", &format!("{:.3}", track.fps()));
+        if let Some(entry) = &track.sample_entry {
+            field("sample entry", &entry.codec_name());
+            field("resolution", &format!("{}x{}", track.width, track.height));
+            if let Some((br, mx, av)) = entry.btrt {
+                field(
+                    "btrt (bytes/s, avg)",
+                    &format!("buffer {} max {} avg {}", br, mx, av),
+                );
+            }
+            if let Some(colr) = &entry.colr {
+                field("colr", colr);
+            }
+            if let Some((hs, vs)) = entry.pasp {
+                field("pasp", &format!("{}:{}", hs, vs));
+            }
+        }
+        let bytes: u64 = track.stsz.iter().map(|s| *s as u64).sum();
+        field("total sample bytes", &human(bytes));
+        if track.duration_seconds() > 0.0 {
+            field(
+                "average bitrate",
+                &format!("{:.2} Mbit/s", bytes as f64 * 8.0 / track.duration_seconds() / 1e6),
+            );
+        }
+        if !track.stss.is_empty() {
+            field("sync samples (stss)", &track.stss.len().to_string());
+            let mut gap = 0u32;
+            for pair in track.stss.windows(2) {
+                gap = gap.max(pair[1] - pair[0]);
+            }
+            field("max sync interval", &format!("{} frames", gap));
+        }
+        println!();
+    }
+
+    let track = match movie.video_track() {
+        Some(t) => t,
+        None => {
+            println!("no video track found");
+            return Ok(());
+        }
+    };
+    let entry = match &track.sample_entry {
+        Some(e) => e,
+        None => {
+            println!("video track has no sample entry");
+            return Ok(());
+        }
+    };
+    let hvcc = match &entry.hvc_c {
+        Some(h) => h.clone(),
+        None => {
+            println!("video track is not HEVC (sample entry {})", entry.codec_name());
+            return Ok(());
+        }
+    };
+
+    println!("=== HEVC DECODER CONFIGURATION (hvcC) ===");
+    let entry_name = fourcc(&entry.fourcc);
+    field("sample entry fourcc", &entry_name);
+    let codec = hvcc.codec_string(&entry_name);
+    field("RFC 6381 codec string", &codec);
+    field(
+        "profile",
+        &format!(
+            "{}{} (profile_idc {})",
+            if hvcc.general_profile_space == 0 { "" } else { "space " },
+            match hvcc.general_profile_idc {
+                1 => "Main",
+                2 => "Main 10",
+                3 => "Main Still Picture",
+                4 => "Range Extensions",
+                _ => "unknown",
+            },
+            hvcc.general_profile_idc
+        ),
+    );
+    field(
+        "tier / level",
+        &format!(
+            "{} tier, level {:.1} (idc {})",
+            if hvcc.general_tier_flag == 1 { "High" } else { "Main" },
+            hvcc.general_level_idc as f32 / 30.0,
+            hvcc.general_level_idc
+        ),
+    );
+    field(
+        "profile compatibility",
+        &format!("0x{:08X}", hvcc.general_profile_compatibility_flags),
+    );
+    field(
+        "constraint flags",
+        &format!("0x{:012X}", hvcc.general_constraint_indicator_flags),
+    );
+    field(
+        "chroma / bit depth",
+        &format!(
+            "{} / {}-bit luma, {}-bit chroma",
+            chroma_name(hvcc.chroma_format as u32),
+            hvcc.bit_depth_luma_minus8 + 8,
+            hvcc.bit_depth_chroma_minus8 + 8
+        ),
+    );
+    field("length size", &format!("{} bytes", hvcc.length_size()));
+    field(
+        "temporal layers",
+        &format!("{} (nested {})", hvcc.num_temporal_layers, hvcc.temporal_id_nested),
+    );
+    field(
+        "parallelism type",
+        &format!(
+            "{}",
+            match hvcc.parallelism_type {
+                0 => "none",
+                1 => "slices",
+                2 => "tiles",
+                3 => "wavefront (WPP)",
+                _ => "reserved",
+            }
+        ),
+    );
+    field("min spatial segmentation", &format!("{}", hvcc.min_spatial_segmentation_idc));
+    field("avg frame rate", &format!("{} (0 = unspecified)", hvcc.avg_frame_rate));
+    field(
+        "parameter set arrays",
+        &format!(
+            "{} arrays, {} NAL units",
+            hvcc.arrays.len(),
+            hvcc.arrays.iter().map(|(_, _, v)| v.len()).sum::<usize>()
+        ),
+    );
+    for (nal_type, complete, units) in &hvcc.arrays {
+        println!(
+            "    {:<12} {} unit(s), complete flag {}",
+            nal::nal_type_name(*nal_type),
+            units.len(),
+            complete
+        );
+    }
+    println!();
+
+    println!("=== PARAMETER SETS ===");
+    let sps_nals: Vec<Vec<u8>> = hvcc
+        .nal_units(33)
+        .into_iter()
+        .map(|s| s.to_vec())
+        .collect();
+    let pps_nals: Vec<Vec<u8>> = hvcc
+        .nal_units(34)
+        .into_iter()
+        .map(|s| s.to_vec())
+        .collect();
+    let vps_nals: Vec<Vec<u8>> = hvcc
+        .nal_units(32)
+        .into_iter()
+        .map(|s| s.to_vec())
+        .collect();
+    let sps = sps_nals.first().and_then(|n| Sps::parse_nal(n).ok());
+    let pps = pps_nals.first().and_then(|n| Pps::parse_nal(n).ok());
+    let vps = vps_nals.first().and_then(|n| Vps::parse_nal(n).ok());
+    field(
+        "VPS / SPS / PPS in hvcC",
+        &format!("{} / {} / {}", vps_nals.len(), sps_nals.len(), pps_nals.len()),
+    );
+    if let Some(vps) = &vps {
+        field(
+            "VPS id / sub-layers",
+            &format!("{} / {}", vps.id, vps.max_sub_layers_minus1 + 1),
+        );
+    }
+    if let Some(sps) = &sps {
+        let (cw, ch) = sps.crop_window();
+        field(
+            "coded size",
+            &format!("{}x{} ({}x{} CTB of {} px)", sps.width, sps.height, sps.pic_width_in_ctbs(), sps.pic_height_in_ctbs(), sps.ctb_size()),
+        );
+        field(
+            "cropped size",
+            &format!("{}x{} ({} pixels)", cw, ch, cw as u64 * ch as u64),
+        );
+        field(
+            "conformance window",
+            &format!("{:?}", sps.conf_win),
+        );
+        field(
+            "profile (from SPS PTL)",
+            &format!(
+                "{} / {} / level {:.1}",
+                sps.profile_tier_level.profile_name(),
+                sps.profile_tier_level.tier_name(),
+                sps.profile_tier_level.level()
+            ),
+        );
+        field(
+            "chroma format",
+            &format!(
+                "{}{}",
+                chroma_name(sps.chroma_format_idc),
+                if sps.separate_colour_plane { " (separate planes)" } else { "" }
+            ),
+        );
+        field(
+            "bit depth",
+            &format!("luma {} / chroma {}", sps.bit_depth_luma, sps.bit_depth_chroma),
+        );
+        field(
+            "coding block sizes",
+            &format!(
+                "min CU {} px, CTB {} px, transform {}..{} px",
+                sps.min_cb_size(),
+                sps.ctb_size(),
+                1 << sps.log2_min_tb,
+                sps.max_tb_size()
+            ),
+        );
+        field(
+            "transform depth (intra/inter)",
+            &format!(
+                "{} / {}",
+                sps.max_transform_hierarchy_depth_intra, sps.max_transform_hierarchy_depth_inter
+            ),
+        );
+        field(
+            "tools",
+            &format!(
+                "SAO={} AMP={} PCM={} temporal_mvp={} strong_intra_smoothing={} scaling_lists={}",
+                sps.sao_enabled,
+                sps.amp_enabled,
+                sps.pcm_enabled,
+                sps.temporal_mvp_enabled,
+                sps.strong_intra_smoothing,
+                sps.scaling_list_enabled
+            ),
+        );
+        field(
+            "short term RPS",
+            &format!("{} set(s), max POC LSB bits {}", sps.num_short_term_ref_pic_sets, sps.log2_max_poc_lsb),
+        );
+        field(
+            "DPB (max buffering / reorder)",
+            &format!(
+                "{:?} / {:?}",
+                sps.max_dec_pic_buffering.iter().max().unwrap_or(&0),
+                sps.max_num_reorder.iter().max().unwrap_or(&0)
+            ),
+        );
+        if let Some(vui) = &sps.vui {
+            let mut parts = Vec::new();
+            if let Some((hs, vs)) = vui.sar {
+                parts.push(format!("SAR {}:{}", hs, vs));
+            }
+            if let Some(p) = vui.colour_primaries {
+                parts.push(format!("primaries {}", primaries_name(p)));
+            }
+            if let Some(t) = vui.transfer_characteristics {
+                parts.push(format!("transfer {}", transfer_name(t)));
+            }
+            if let Some(m) = vui.matrix_coeffs {
+                parts.push(format!("matrix {}", matrix_name(m)));
+            }
+            parts.push(format!("full_range {}", vui.video_full_range));
+            if let Some((units, scale, _)) = vui.timing {
+                if units > 0 {
+                    parts.push(format!("timing {}/{}", scale, units));
+                }
+            }
+            field("VUI", &parts.join(", "));
+            if let Some(bsr) = &vui.bitstream_restriction {
+                field(
+                    "bitstream restriction",
+                    &format!(
+                        "tiles_fixed={} mv_over_boundaries={} max_mv_len {}x{}",
+                        bsr.tiles_fixed_structure,
+                        bsr.motion_vectors_over_pic_boundaries,
+                        bsr.log2_max_mv_length_horizontal,
+                        bsr.log2_max_mv_length_vertical
+                    ),
+                );
+            }
+        }
+        if let Some(hvcc_chroma) = Some(hvcc.chroma_format) {
+            if hvcc_chroma as u32 != sps.chroma_format_idc {
+                field("WARNING", "hvcC chroma format disagrees with SPS");
+            }
+        }
+        if hvcc.general_profile_idc != sps.profile_tier_level.profile_idc {
+            field("WARNING", "hvcC profile disagrees with SPS profile");
+        }
+        if hdr_like(sps) {
+            field(
+                "HDR indicators",
+                "PQ/HLG transfer or BT.2020 primaries present",
+            );
+        }
+    }
+    if let Some(pps) = &pps {
+        field(
+            "PPS id / SPS id",
+            &format!("{} / {}", pps.id, pps.sps_id),
+        );
+        field(
+            "tiles / WPP / deblocking",
+            &format!(
+                "tiles={} ({}x{}) wpp={} deblock={}",
+                pps.tiles_enabled,
+                pps.num_tile_columns,
+                pps.num_tile_rows,
+                pps.entropy_coding_sync_enabled,
+                !pps.deblocking_filter_disabled
+            ),
+        );
+        field(
+            "init QP",
+            &format!("26 + {} = {}", pps.init_qp_minus26, 26 + pps.init_qp_minus26),
+        );
+        field(
+            "tools",
+            &format!(
+                "weighted_pred={} weighted_bipred={} sign_data_hiding={} transquant_bypass={}",
+                pps.weighted_pred, pps.weighted_bipred, pps.sign_data_hiding, pps.transquant_bypass_enabled
+            ),
+        );
+    }
+    println!();
+
+    println!("=== STREAM STRUCTURE (first {} samples) ===", scan_limit);
+    let (histogram, slice_types, sizes, sync_every) = scan_samples(&movie, track, scan_limit)?;
+    if !sizes.is_empty() {
+        let total: u64 = sizes.iter().map(|(_, s)| *s).sum();
+        let max = sizes.iter().map(|(_, s)| *s).max().unwrap_or(0);
+        let min = sizes.iter().map(|(_, s)| *s).min().unwrap_or(0);
+        field(
+            "sample sizes",
+            &format!("min {} / avg {} / max {}", human(min), human(total / sizes.len() as u64), human(max)),
+        );
+    }
+    if !sync_every.is_empty() {
+        field(
+            "keyframe interval",
+            &format!("{:?} frames", sync_every),
+        );
+    }
+    let mut hist_parts = Vec::new();
+    for (t, count) in &histogram {
+        hist_parts.push(format!("{}({}):{}", nal::nal_type_name(*t), t, count));
+    }
+    field("NAL units", &hist_parts.join("  "));
+    if !slice_types.is_empty() {
+        field("IRAP slice types", &slice_types.iter().collect::<String>());
+    }
+    println!();
+
+    println!("=== PLAYBACK VERDICT ===");
+    let mut issues: Vec<String> = Vec::new();
+    let bit_depth = hvcc.bit_depth_luma_minus8 + 8;
+    if entry_name == "hev1" {
+        issues.push(
+            "sample entry is hev1: parameter sets are in-band. Windows Media Foundation expects hvc1 and will report a missing codec even when the HEVC extension is installed. Remux (ocremux) is the fix, not a re-encode.".to_string(),
+        );
+    }
+    if bit_depth > 8 {
+        issues.push(format!(
+            "{}-bit HEVC requires the HEVC Video Extension with Main 10 support (Windows 10/11 HEVC Video Extensions, 0.99 USD in the Store).",
+            bit_depth
+        ));
+    } else {
+        issues.push(
+            "8-bit HEVC still needs the HEVC Video Extensions package on Windows: the codec is not shipped with the OS, which is exactly the codec not found, hevc error.".to_string(),
+        );
+    }
+    if hvcc.chroma_format != 1 {
+        issues.push(format!(
+            "chroma format {} is not 4:2:0; hardware decoders and the Store extension may reject it.",
+            chroma_name(hvcc.chroma_format as u32)
+        ));
+    }
+    for i in &issues {
+        println!("  - {}", i);
+    }
+    Ok(())
+}
+
+fn hdr_like(sps: &Sps) -> bool {
+    if let Some(vui) = &sps.vui {
+        if let Some(t) = vui.transfer_characteristics {
+            if t == 16 || t == 18 {
+                return true;
+            }
+        }
+        if let Some(p) = vui.colour_primaries {
+            if p == 9 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn print_usage() {
+    println!("usage: ocprobe <file.mp4> [--scan N]");
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut path: Option<String> = None;
+    let mut scan = 300usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scan" => {
+                i += 1;
+                scan = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(300);
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other => path = Some(other.to_string()),
+        }
+        i += 1;
+    }
+    let path = match path {
+        Some(p) => p,
+        None => {
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = probe(&path, scan) {
+        eprintln!("error: {}", e);
+        std::process::exit(1);
+    }
+}

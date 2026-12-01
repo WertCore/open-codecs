@@ -1,0 +1,931 @@
+//! HEVC parameter sets: VPS, SPS, PPS, profile_tier_level and VUI.
+
+use crate::bitreader::{ebsp_to_rbsp, BitReader};
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileTierLevel {
+    pub profile_space: u8,
+    pub tier_flag: bool,
+    pub profile_idc: u8,
+    pub compatibility_flags: u32,
+    pub constraint_flags: [u8; 6],
+    pub level_idc: u8,
+    pub progressive_source: bool,
+    pub interlaced_source: bool,
+    pub non_packed: bool,
+    pub frame_only: bool,
+}
+
+impl ProfileTierLevel {
+    pub fn parse(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<Self> {
+        let profile_space = r.u(2)? as u8;
+        let tier_flag = r.flag()?;
+        let profile_idc = r.u(5)? as u8;
+        let compatibility_flags = r.u(32)?;
+        let mut constraint_flags = [0u8; 6];
+        for slot in constraint_flags.iter_mut() {
+            *slot = r.u(8)? as u8;
+        }
+        let level_idc = r.u(8)? as u8;
+        let progressive_source = (constraint_flags[0] & 0x80) != 0;
+        let interlaced_source = (constraint_flags[0] & 0x40) != 0;
+        let non_packed = (constraint_flags[0] & 0x20) != 0;
+        let frame_only = (constraint_flags[0] & 0x10) != 0;
+
+        let mut profile_present = [false; 8];
+        let mut level_present = [false; 8];
+        for slot in profile_present.iter_mut().take(max_sub_layers_minus1 as usize) {
+            *slot = r.flag()?;
+        }
+        for slot in level_present.iter_mut().take(max_sub_layers_minus1 as usize) {
+            *slot = r.flag()?;
+        }
+        if max_sub_layers_minus1 > 0 {
+            for _ in max_sub_layers_minus1..8 {
+                r.u(2)?;
+            }
+        }
+        for i in 0..max_sub_layers_minus1 as usize {
+            if profile_present[i] {
+                r.skip(88)?;
+            }
+            if level_present[i] {
+                r.u(8)?;
+            }
+        }
+
+        Ok(ProfileTierLevel {
+            profile_space,
+            tier_flag,
+            profile_idc,
+            compatibility_flags,
+            constraint_flags,
+            level_idc,
+            progressive_source,
+            interlaced_source,
+            non_packed,
+            frame_only,
+        })
+    }
+
+    pub fn profile_name(&self) -> &'static str {
+        crate::Profile::from_idc(self.profile_idc).name()
+    }
+
+    pub fn level(&self) -> f32 {
+        self.level_idc as f32 / 30.0
+    }
+
+    pub fn tier_name(&self) -> &'static str {
+        if self.tier_flag {
+            "High"
+        } else {
+            "Main"
+        }
+    }
+
+    /// RFC 6381 codec string component for this profile-tier-level, eg 2.4.L153.
+    pub fn codec_string_part(&self) -> String {
+        let space = match self.profile_space {
+            1 => "A",
+            2 => "B",
+            3 => "C",
+            _ => "",
+        };
+        let mut compat = self.compatibility_flags;
+        let bytes = [
+            (compat >> 24) as u8,
+            (compat >> 16) as u8,
+            (compat >> 8) as u8,
+            compat as u8,
+        ];
+        while compat != 0 && bytes[3 - (compat.trailing_zeros() as usize / 8)] == 0 {
+            compat >>= 8;
+        }
+        let tier = if self.tier_flag { "H" } else { "L" };
+        let compat_str = if compat == 0 {
+            String::from("0")
+        } else {
+            let mut s = String::new();
+            let mut started = false;
+            for b in bytes.iter() {
+                if *b == 0 && !started {
+                    continue;
+                }
+                started = true;
+                s.push_str(&format!("{:X}", b));
+            }
+            if s.is_empty() {
+                s.push('0');
+            }
+            s
+        };
+        format!(
+            "{}{}.{}.{}{}",
+            space, self.profile_idc, compat_str, tier, self.level_idc
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Vps {
+    pub id: u32,
+    pub base_layer_internal: bool,
+    pub base_layer_available: bool,
+    pub max_layers_minus1: u8,
+    pub max_sub_layers_minus1: u8,
+    pub temporal_id_nesting: bool,
+    pub profile_tier_level: ProfileTierLevel,
+    pub max_dec_pic_buffering: Vec<u32>,
+    pub max_num_reorder: Vec<u32>,
+    pub max_latency: Vec<u32>,
+    pub num_layer_sets_minus1: u32,
+    pub timing_info: Option<(u32, u32, bool, u32)>,
+}
+
+impl Vps {
+    pub fn parse_nal(nal: &[u8]) -> Result<Self> {
+        let rbsp = ebsp_to_rbsp(nal);
+        let mut r = BitReader::new(&rbsp);
+        r.skip(16)?;
+        Self::parse_body(&mut r)
+    }
+
+    pub fn parse_body(r: &mut BitReader) -> Result<Self> {
+        let mut vps = Vps::default();
+        vps.id = r.u(4)?;
+        vps.base_layer_internal = r.flag()?;
+        vps.base_layer_available = r.flag()?;
+        vps.max_layers_minus1 = r.u(6)? as u8;
+        vps.max_sub_layers_minus1 = r.u(3)? as u8;
+        vps.temporal_id_nesting = r.flag()?;
+        r.skip(16)?;
+        vps.profile_tier_level =
+            ProfileTierLevel::parse(r, vps.max_sub_layers_minus1)?;
+
+        let mut ordering_info = [true; 8];
+        let present = r.flag()?;
+        let start = if present {
+            0
+        } else {
+            vps.max_sub_layers_minus1 as usize
+        };
+        for i in start..=vps.max_sub_layers_minus1 as usize {
+            ordering_info[i] = true;
+        }
+        for i in 0..=vps.max_sub_layers_minus1 as usize {
+            if present {
+                ordering_info[i] = true;
+            }
+            if ordering_info[i] {
+                let buffering = r.ue()?.saturating_add(1);
+                let reorder = r.ue()?;
+                let latency = r.ue()?;
+                vps.max_dec_pic_buffering.push(buffering);
+                vps.max_num_reorder.push(reorder);
+                vps.max_latency.push(latency);
+            } else {
+                let last = vps.max_dec_pic_buffering.last().copied().unwrap_or(1);
+                let last_reorder = vps.max_num_reorder.last().copied().unwrap_or(0);
+                let last_latency = vps.max_latency.last().copied().unwrap_or(0);
+                vps.max_dec_pic_buffering.push(last);
+                vps.max_num_reorder.push(last_reorder);
+                vps.max_latency.push(last_latency);
+            }
+        }
+
+        let _ = vps.try_parse_tail(r);
+        Ok(vps)
+    }
+
+    fn try_parse_tail(&mut self, r: &mut BitReader) -> Result<()> {
+        let max_layer_id = r.u(6)?;
+        self.num_layer_sets_minus1 = r.ue()?;
+        if self.num_layer_sets_minus1 > 1024 {
+            return Err(Error::InvalidParameterSet("too many layer sets"));
+        }
+        for _ in 1..=self.num_layer_sets_minus1 {
+            for _ in 0..=max_layer_id {
+                r.bit()?;
+            }
+        }
+        if r.flag()? {
+            let units = r.u(32)?;
+            let scale = r.u(32)?;
+            let poc_proportional = r.flag()?;
+            let mut num_hrd = 0;
+            if poc_proportional {
+                r.ue()?;
+            }
+            num_hrd = r.ue()?;
+            self.timing_info = Some((units, scale, poc_proportional, num_hrd));
+            if num_hrd > 1024 {
+                return Err(Error::InvalidParameterSet("too many hrd params"));
+            }
+            for _ in 0..num_hrd {
+                r.ue()?;
+                let cprms_present = if r.bits_left() > 0 { r.flag()? } else { false };
+                if cprms_present {
+                    parse_common_hrd(r, self.max_sub_layers_minus1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_sub_layer_hrd(r: &mut BitReader, cpb_cnt_minus1: u32) -> Result<()> {
+    for _ in 0..=cpb_cnt_minus1 {
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+        r.bit()?;
+    }
+    r.u(4)?;
+    r.u(4)?;
+    r.u(5)?;
+    r.u(5)?;
+    r.u(5)?;
+    Ok(())
+}
+
+fn parse_common_hrd(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<()> {
+    let nal_present = r.flag()?;
+    let vcl_present = r.flag()?;
+    let mut sub_pic = false;
+    if nal_present || vcl_present {
+        r.u(4)?;
+        r.u(4)?;
+        if sub_pic {
+            r.u(4)?;
+        }
+        r.u(5)?;
+        r.u(5)?;
+        r.u(5)?;
+    }
+    let mut fixed_general = [false; 8];
+    for i in 0..=max_sub_layers_minus1 as usize {
+        fixed_general[i] = r.flag()?;
+        let mut fixed_within = fixed_general[i];
+        if !fixed_general[i] {
+            fixed_within = r.flag()?;
+        }
+        let mut low_delay = false;
+        if fixed_within {
+            r.ue()?;
+        } else {
+            low_delay = r.flag()?;
+        }
+        let mut cpb_cnt = 0u32;
+        if !low_delay {
+            cpb_cnt = r.ue()?;
+            if cpb_cnt > 32 {
+                return Err(Error::InvalidParameterSet("cpb_cnt too large"));
+            }
+        }
+        if nal_present {
+            parse_sub_layer_hrd(r, cpb_cnt)?;
+        }
+        if vcl_present {
+            parse_sub_layer_hrd(r, cpb_cnt)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_hrd(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<()> {
+    let nal_present = r.flag()?;
+    let vcl_present = r.flag()?;
+    let mut sub_pic = false;
+    if nal_present || vcl_present {
+        r.u(4)?;
+        r.u(4)?;
+        sub_pic = r.flag()?;
+        if sub_pic {
+            r.u(8)?;
+            r.u(5)?;
+            r.bit()?;
+            r.u(5)?;
+            r.u(4)?;
+        }
+        r.u(5)?;
+        r.u(5)?;
+        r.u(5)?;
+    }
+    let mut fixed_general = [false; 8];
+    for i in 0..=max_sub_layers_minus1 as usize {
+        fixed_general[i] = r.flag()?;
+        let mut fixed_within = fixed_general[i];
+        if !fixed_general[i] {
+            fixed_within = r.flag()?;
+        }
+        let mut low_delay = false;
+        if fixed_within {
+            r.ue()?;
+        } else {
+            low_delay = r.flag()?;
+        }
+        let mut cpb_cnt = 0u32;
+        if !low_delay {
+            cpb_cnt = r.ue()?;
+            if cpb_cnt > 32 {
+                return Err(Error::InvalidParameterSet("cpb_cnt too large"));
+            }
+        }
+        if nal_present {
+            parse_sub_layer_hrd(r, cpb_cnt)?;
+        }
+        if vcl_present {
+            parse_sub_layer_hrd(r, cpb_cnt)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BitstreamRestriction {
+    pub tiles_fixed_structure: bool,
+    pub motion_vectors_over_pic_boundaries: bool,
+    pub restricted_ref_pic_lists: bool,
+    pub min_spatial_segmentation_idc: u32,
+    pub max_bytes_per_pic_denom: u32,
+    pub max_bits_per_min_cu_denom: u32,
+    pub log2_max_mv_length_horizontal: u32,
+    pub log2_max_mv_length_vertical: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Vui {
+    pub aspect_ratio_idc: Option<u8>,
+    pub sar: Option<(u16, u16)>,
+    pub overscan: Option<bool>,
+    pub video_full_range: bool,
+    pub colour_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coeffs: Option<u8>,
+    pub chroma_sample_loc_type: Option<u32>,
+    pub neutral_chroma_indication: Option<bool>,
+    pub field_seq: Option<bool>,
+    pub frame_field_info_present: Option<bool>,
+    pub default_display_window: Option<(u32, u32, u32, u32)>,
+    pub timing: Option<(u32, u32, bool)>,
+    pub hrd_present: bool,
+    pub bitstream_restriction: Option<BitstreamRestriction>,
+}
+
+impl Vui {
+    pub fn parse(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<Vui> {
+        let mut vui = Vui::default();
+        if r.flag()? {
+            let idc = r.u(8)? as u8;
+            vui.aspect_ratio_idc = Some(idc);
+            if idc == 255 {
+                vui.sar = Some((r.u(16)? as u16, r.u(16)? as u16));
+            }
+        }
+        if r.flag()? {
+            vui.overscan = Some(r.flag()?);
+        }
+        if r.flag()? {
+            r.u(3)?;
+            vui.video_full_range = r.flag()?;
+            if r.flag()? {
+                vui.colour_primaries = Some(r.u(8)? as u8);
+                vui.transfer_characteristics = Some(r.u(8)? as u8);
+                vui.matrix_coeffs = Some(r.u(8)? as u8);
+            }
+        }
+        if r.flag()? {
+            let top = r.ue()?;
+            let bottom = r.ue()?;
+            vui.chroma_sample_loc_type = Some(top);
+            let _ = bottom;
+        }
+        if r.flag()? {
+            vui.neutral_chroma_indication = Some(r.flag()?);
+        }
+        if r.flag()? {
+            vui.field_seq = Some(r.flag()?);
+        }
+        if r.flag()? {
+            vui.frame_field_info_present = Some(r.flag()?);
+        }
+        if r.flag()? {
+            let l = r.ue()?;
+            let rr = r.ue()?;
+            let t = r.ue()?;
+            let b = r.ue()?;
+            vui.default_display_window = Some((l, rr, t, b));
+        }
+        if r.flag()? {
+            let units = r.u(32)?;
+            let scale = r.u(32)?;
+            let proportional = r.flag()?;
+            vui.timing = Some((units, scale, proportional));
+        }
+        if r.flag()? {
+            vui.hrd_present = true;
+            parse_hrd(r, max_sub_layers_minus1)?;
+        }
+        if r.flag()? {
+            let mut bsr = BitstreamRestriction::default();
+            bsr.tiles_fixed_structure = r.flag()?;
+            bsr.motion_vectors_over_pic_boundaries = r.flag()?;
+            bsr.restricted_ref_pic_lists = r.flag()?;
+            bsr.min_spatial_segmentation_idc = r.ue()?;
+            bsr.max_bytes_per_pic_denom = r.ue()?;
+            bsr.max_bits_per_min_cu_denom = r.ue()?;
+            bsr.log2_max_mv_length_horizontal = r.ue()?;
+            bsr.log2_max_mv_length_vertical = r.ue()?;
+            vui.bitstream_restriction = Some(bsr);
+        }
+        Ok(vui)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShortTermRps {
+    pub num_negative_pics: u32,
+    pub num_positive_pics: u32,
+    pub delta_poc_s0: Vec<i32>,
+    pub delta_poc_s1: Vec<i32>,
+    pub used_s0: Vec<bool>,
+    pub used_s1: Vec<bool>,
+}
+
+impl ShortTermRps {
+    pub fn num_delta_pocs(&self) -> u32 {
+        self.num_negative_pics + self.num_positive_pics
+    }
+}
+
+pub fn parse_st_ref_pic_set(
+    r: &mut BitReader,
+    idx: usize,
+    num_sets: u32,
+    max_poc_lsb_bits: u32,
+    sets: &[ShortTermRps],
+) -> Result<ShortTermRps> {
+    let mut rps = ShortTermRps::default();
+    let inter_pred = idx != 0 && r.flag()?;
+    if inter_pred {
+        let delta_idx = if idx == num_sets as usize { r.ue()?.saturating_add(1) } else { 1 };
+        r.flag()?;
+        let ref_idx = idx.checked_sub(delta_idx as usize).ok_or(Error::InvalidParameterSet("bad rps delta"))?;
+        let reference = sets.get(ref_idx).ok_or(Error::InvalidParameterSet("bad rps reference"))?.clone();
+
+        let mut deltas: Vec<(i32, bool)> = Vec::new();
+        let mut last = 0i32;
+        let mut used_neg = 0u32;
+        for i in 0..reference.num_negative_pics as usize {
+            let used = r.flag()?;
+            let delta = if r.flag()? { r.ue()? as i32 } else { 1 };
+            last -= delta;
+            deltas.push((last, used));
+            let _ = i;
+            if used {
+                used_neg += 1;
+            }
+        }
+        let mut used_pos = 0u32;
+        let mut last_pos = 0i32;
+        for _ in 0..reference.num_positive_pics as usize {
+            let used = r.flag()?;
+            let delta = if r.flag()? { r.ue()? as i32 } else { 1 };
+            last_pos += delta;
+            deltas.push((last_pos, used));
+            if used {
+                used_pos += 1;
+            }
+        }
+        for (poc, used) in deltas {
+            if poc < 0 {
+                rps.delta_poc_s0.push(-poc);
+                rps.used_s0.push(used);
+            } else {
+                rps.delta_poc_s1.push(poc);
+                rps.used_s1.push(used);
+            }
+        }
+        rps.num_negative_pics = used_neg;
+        rps.num_positive_pics = used_pos;
+        // Keep the full delta lists so POC derivation works; counts above follow the spec.
+        rps.num_negative_pics = rps.delta_poc_s0.len() as u32;
+        rps.num_positive_pics = rps.delta_poc_s1.len() as u32;
+    } else {
+        let num_negative = r.ue()?;
+        let num_positive = r.ue()?;
+        if num_negative > 16 || num_positive > 16 {
+            return Err(Error::InvalidParameterSet("too many short term ref pics"));
+        }
+        rps.num_negative_pics = num_negative;
+        rps.num_positive_pics = num_positive;
+        let mut last = 0i32;
+        for _ in 0..num_negative {
+            let delta = r.ue()?.saturating_add(1) as i32;
+            last -= delta;
+            rps.delta_poc_s0.push(-last);
+            rps.used_s0.push(r.flag()?);
+        }
+        let mut last_pos = 0i32;
+        for _ in 0..num_positive {
+            let delta = r.ue()?.saturating_add(1) as i32;
+            last_pos += delta;
+            rps.delta_poc_s1.push(last_pos);
+            rps.used_s1.push(r.flag()?);
+        }
+    }
+    let _ = max_poc_lsb_bits;
+    Ok(rps)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Sps {
+    pub id: u32,
+    pub vps_id: u32,
+    pub max_sub_layers_minus1: u8,
+    pub temporal_id_nesting: bool,
+    pub profile_tier_level: ProfileTierLevel,
+    pub chroma_format_idc: u32,
+    pub separate_colour_plane: bool,
+    pub width: u32,
+    pub height: u32,
+    pub conf_win: Option<(u32, u32, u32, u32)>,
+    pub bit_depth_luma: u32,
+    pub bit_depth_chroma: u32,
+    pub log2_max_poc_lsb: u32,
+    pub max_dec_pic_buffering: Vec<u32>,
+    pub max_num_reorder: Vec<u32>,
+    pub log2_min_cb: u32,
+    pub log2_diff_max_min_cb: u32,
+    pub log2_ctb: u32,
+    pub log2_min_tb: u32,
+    pub log2_diff_max_min_tb: u32,
+    pub max_transform_hierarchy_depth_inter: u32,
+    pub max_transform_hierarchy_depth_intra: u32,
+    pub scaling_list_enabled: bool,
+    pub amp_enabled: bool,
+    pub sao_enabled: bool,
+    pub pcm_enabled: bool,
+    pub pcm_bit_depth_luma: u32,
+    pub pcm_bit_depth_chroma: u32,
+    pub log2_min_pcm_cb: u32,
+    pub log2_diff_max_min_pcm_cb: u32,
+    pub pcm_loop_filter_disabled: bool,
+    pub num_short_term_ref_pic_sets: u32,
+    pub st_rps: Vec<ShortTermRps>,
+    pub long_term_ref_pics_present: bool,
+    pub num_long_term_ref_pics_sps: u32,
+    pub lt_ref_pic_poc_lsb: Vec<u32>,
+    pub lt_ref_pic_used: Vec<bool>,
+    pub temporal_mvp_enabled: bool,
+    pub strong_intra_smoothing: bool,
+    pub vui: Option<Vui>,
+}
+
+/// Skips scaling_list_data() as defined by clause 7.3.4.
+pub fn skip_scaling_list_data(r: &mut BitReader) -> Result<()> {
+    for size_id in 0..4usize {
+        let step = if size_id == 3 { 3 } else { 1 };
+        let mut matrix_id = 0usize;
+        while matrix_id < 6 {
+            if !r.flag()? {
+                r.ue()?;
+            } else {
+                let len = if size_id > 1 { 64 } else { 16 };
+                let mut next_coef = 8i32;
+                let mut coef = r.se()?;
+                for _ in 0..len {
+                    if next_coef != 0 {
+                        next_coef = (coef + next_coef + 256) % 256;
+                    }
+                    coef = if next_coef != 0 { r.se()? } else { 0 };
+                }
+            }
+            matrix_id += step;
+        }
+    }
+    Ok(())
+}
+
+impl Sps {
+    pub fn parse_nal(nal: &[u8]) -> Result<Self> {
+        let rbsp = ebsp_to_rbsp(nal);
+        let mut r = BitReader::new(&rbsp);
+        r.skip(16)?;
+        Self::parse_body(&mut r)
+    }
+
+    pub fn parse_body(r: &mut BitReader) -> Result<Self> {
+        let mut sps = Sps::default();
+        sps.vps_id = r.u(4)?;
+        sps.max_sub_layers_minus1 = r.u(3)? as u8;
+        if sps.max_sub_layers_minus1 > 6 {
+            return Err(Error::InvalidParameterSet("invalid sub-layer count"));
+        }
+        sps.temporal_id_nesting = r.flag()?;
+        sps.profile_tier_level = ProfileTierLevel::parse(r, sps.max_sub_layers_minus1)?;
+        sps.id = r.ue()?;
+        sps.chroma_format_idc = r.ue()?;
+        if sps.chroma_format_idc == 3 {
+            sps.separate_colour_plane = r.flag()?;
+        }
+        sps.width = r.ue()?;
+        sps.height = r.ue()?;
+        if r.flag()? {
+            let l = r.ue()?;
+            let rr = r.ue()?;
+            let t = r.ue()?;
+            let b = r.ue()?;
+            sps.conf_win = Some((l, rr, t, b));
+        }
+        sps.bit_depth_luma = r.ue()?.saturating_add(8);
+        sps.bit_depth_chroma = r.ue()?.saturating_add(8);
+        sps.log2_max_poc_lsb = r.ue()?.saturating_add(4);
+
+        let ordering_present = r.flag()?;
+        let start = if ordering_present {
+            0
+        } else {
+            sps.max_sub_layers_minus1 as usize
+        };
+        for _ in 0..start {
+            sps.max_dec_pic_buffering.push(1);
+            sps.max_num_reorder.push(0);
+        }
+        for _ in start..=sps.max_sub_layers_minus1 as usize {
+            sps.max_dec_pic_buffering.push(r.ue()?.saturating_add(1));
+            sps.max_num_reorder.push(r.ue()?);
+            r.ue()?;
+        }
+
+        sps.log2_min_cb = r.ue()?.saturating_add(3);
+        sps.log2_diff_max_min_cb = r.ue()?;
+        sps.log2_ctb = sps.log2_min_cb + sps.log2_diff_max_min_cb;
+        sps.log2_min_tb = r.ue()?.saturating_add(2);
+        sps.log2_diff_max_min_tb = r.ue()?;
+        sps.max_transform_hierarchy_depth_inter = r.ue()?;
+        sps.max_transform_hierarchy_depth_intra = r.ue()?;
+
+        sps.scaling_list_enabled = r.flag()?;
+        if sps.scaling_list_enabled && r.flag()? {
+            skip_scaling_list_data(r)?;
+        }
+        sps.amp_enabled = r.flag()?;
+        sps.sao_enabled = r.flag()?;
+        sps.pcm_enabled = r.flag()?;
+        if sps.pcm_enabled {
+            sps.pcm_bit_depth_luma = r.u(4)?.saturating_add(1);
+            sps.pcm_bit_depth_chroma = r.u(4)?.saturating_add(1);
+            sps.log2_min_pcm_cb = r.ue()?.saturating_add(3);
+            sps.log2_diff_max_min_pcm_cb = r.ue()?;
+            sps.pcm_loop_filter_disabled = r.flag()?;
+        }
+
+        sps.num_short_term_ref_pic_sets = r.ue()?;
+        if sps.num_short_term_ref_pic_sets > 64 {
+            return Err(Error::InvalidParameterSet("too many short term rps"));
+        }
+        for i in 0..sps.num_short_term_ref_pic_sets as usize {
+            let rps = parse_st_ref_pic_set(
+                r,
+                i,
+                sps.num_short_term_ref_pic_sets,
+                sps.log2_max_poc_lsb,
+                &sps.st_rps,
+            )?;
+            sps.st_rps.push(rps);
+        }
+        sps.long_term_ref_pics_present = r.flag()?;
+        if sps.long_term_ref_pics_present {
+            sps.num_long_term_ref_pics_sps = r.ue()?;
+            for _ in 0..sps.num_long_term_ref_pics_sps {
+                sps.lt_ref_pic_poc_lsb
+                    .push(r.u(sps.log2_max_poc_lsb)?);
+                sps.lt_ref_pic_used.push(r.flag()?);
+            }
+        }
+        sps.temporal_mvp_enabled = r.flag()?;
+        sps.strong_intra_smoothing = r.flag()?;
+
+        if r.flag()? {
+            if let Ok(vui) = Vui::parse(r, sps.max_sub_layers_minus1) {
+                sps.vui = Some(vui);
+            }
+        }
+        Ok(sps)
+    }
+
+    pub fn ctb_size(&self) -> u32 {
+        1 << self.log2_ctb
+    }
+
+    pub fn min_cb_size(&self) -> u32 {
+        1 << self.log2_min_cb
+    }
+
+    pub fn pic_width_in_ctbs(&self) -> u32 {
+        (self.width + self.ctb_size() - 1) / self.ctb_size()
+    }
+
+    pub fn pic_height_in_ctbs(&self) -> u32 {
+        (self.height + self.ctb_size() - 1) / self.ctb_size()
+    }
+
+    pub fn max_tb_size(&self) -> u32 {
+        1 << (self.log2_min_tb + self.log2_diff_max_min_tb)
+    }
+
+    pub fn chroma_width(&self) -> u32 {
+        match self.chroma_format_idc {
+            1 => (self.width + 1) / 2,
+            2 => (self.width + 1) / 2,
+            _ => self.width,
+        }
+    }
+
+    pub fn chroma_height(&self) -> u32 {
+        match self.chroma_format_idc {
+            1 => (self.height + 1) / 2,
+            _ => self.height,
+        }
+    }
+
+    pub fn crop_window(&self) -> (u32, u32) {
+        if let Some((l, rr, t, b)) = self.conf_win {
+            let sub_w = if self.chroma_format_idc == 1 || self.chroma_format_idc == 2 {
+                2
+            } else {
+                1
+            };
+            let sub_h = if self.chroma_format_idc == 1 {
+                2
+            } else {
+                1
+            };
+            (
+                self.width - sub_w * (l + rr),
+                self.height - sub_h * (t + b),
+            )
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Pps {
+    pub id: u32,
+    pub sps_id: u32,
+    pub dependent_slice_segments_enabled: bool,
+    pub output_flag_present: bool,
+    pub num_extra_slice_header_bits: u8,
+    pub sign_data_hiding: bool,
+    pub cabac_init_present: bool,
+    pub num_ref_idx_l0_default_active: u32,
+    pub num_ref_idx_l1_default_active: u32,
+    pub init_qp_minus26: i32,
+    pub constrained_intra_pred: bool,
+    pub transform_skip_enabled: bool,
+    pub cu_qp_delta_enabled: bool,
+    pub diff_cu_qp_delta_depth: u32,
+    pub cb_qp_offset: i32,
+    pub cr_qp_offset: i32,
+    pub slice_chroma_qp_offsets_present: bool,
+    pub weighted_pred: bool,
+    pub weighted_bipred: bool,
+    pub transquant_bypass_enabled: bool,
+    pub tiles_enabled: bool,
+    pub entropy_coding_sync_enabled: bool,
+    pub num_tile_columns: u32,
+    pub num_tile_rows: u32,
+    pub uniform_spacing: bool,
+    pub column_widths: Vec<u32>,
+    pub row_heights: Vec<u32>,
+    pub loop_filter_across_tiles: bool,
+    pub loop_filter_across_slices: bool,
+    pub deblocking_filter_control_present: bool,
+    pub deblocking_filter_override_enabled: bool,
+    pub deblocking_filter_disabled: bool,
+    pub beta_offset_div2: i32,
+    pub tc_offset_div2: i32,
+    pub lists_modification_present: bool,
+    pub log2_parallel_merge_level: u32,
+    pub slice_segment_header_extension_present: bool,
+    pub log2_max_transform_skip_block_size_minus2: u32,
+    pub cross_component_prediction_enabled: bool,
+    pub chroma_qp_offset_list_enabled: bool,
+    pub diff_cu_chroma_qp_offset_depth: u32,
+    pub chroma_qp_offset_list: Vec<(i32, i32)>,
+    pub log2_sao_offset_scale_luma: u32,
+    pub log2_sao_offset_scale_chroma: u32,
+}
+
+impl Pps {
+    pub fn parse_nal(nal: &[u8]) -> Result<Self> {
+        let rbsp = ebsp_to_rbsp(nal);
+        let mut r = BitReader::new(&rbsp);
+        r.skip(16)?;
+        Self::parse_body(&mut r)
+    }
+
+    pub fn parse_body(r: &mut BitReader) -> Result<Self> {
+        let mut pps = Pps::default();
+        pps.id = r.ue()?;
+        pps.sps_id = r.ue()?;
+        pps.dependent_slice_segments_enabled = r.flag()?;
+        pps.output_flag_present = r.flag()?;
+        pps.num_extra_slice_header_bits = r.u(3)? as u8;
+        pps.sign_data_hiding = r.flag()?;
+        pps.cabac_init_present = r.flag()?;
+        pps.num_ref_idx_l0_default_active = r.ue()?.saturating_add(1);
+        pps.num_ref_idx_l1_default_active = r.ue()?.saturating_add(1);
+        pps.init_qp_minus26 = r.se()?;
+        pps.constrained_intra_pred = r.flag()?;
+        pps.transform_skip_enabled = r.flag()?;
+        pps.cu_qp_delta_enabled = r.flag()?;
+        if pps.cu_qp_delta_enabled {
+            pps.diff_cu_qp_delta_depth = r.ue()?;
+        }
+        pps.cb_qp_offset = r.se()?;
+        pps.cr_qp_offset = r.se()?;
+        pps.slice_chroma_qp_offsets_present = r.flag()?;
+        pps.weighted_pred = r.flag()?;
+        pps.weighted_bipred = r.flag()?;
+        pps.transquant_bypass_enabled = r.flag()?;
+        pps.tiles_enabled = r.flag()?;
+        pps.entropy_coding_sync_enabled = r.flag()?;
+        if pps.tiles_enabled {
+            pps.num_tile_columns = r.ue()?.saturating_add(1);
+            pps.num_tile_rows = r.ue()?.saturating_add(1);
+            if pps.num_tile_columns > 32 || pps.num_tile_rows > 32 {
+                return Err(Error::InvalidParameterSet("too many tiles"));
+            }
+            pps.uniform_spacing = r.flag()?;
+            if !pps.uniform_spacing {
+                for _ in 1..pps.num_tile_columns {
+                    pps.column_widths.push(r.ue()?.saturating_add(1));
+                }
+                for _ in 1..pps.num_tile_rows {
+                    pps.row_heights.push(r.ue()?.saturating_add(1));
+                }
+            }
+            pps.loop_filter_across_tiles = r.flag()?;
+        }
+        pps.loop_filter_across_slices = r.flag()?;
+        pps.deblocking_filter_control_present = r.flag()?;
+        if pps.deblocking_filter_control_present {
+            pps.deblocking_filter_override_enabled = r.flag()?;
+            pps.deblocking_filter_disabled = r.flag()?;
+            if !pps.deblocking_filter_disabled {
+                pps.beta_offset_div2 = r.se()?;
+                pps.tc_offset_div2 = r.se()?;
+            }
+        }
+        if r.flag()? {
+            // Scaling lists are rejected by the picture decoder.
+            skip_scaling_list_data(r)?;
+        }
+        pps.lists_modification_present = r.flag()?;
+        pps.log2_parallel_merge_level = r.ue()?.saturating_add(2);
+        pps.slice_segment_header_extension_present = r.flag()?;
+        if r.flag()? {
+            let range_ext = r.flag()?;
+            let multilayer_ext = r.flag()?;
+            let ext_3d = r.flag()?;
+            let scc_ext = r.flag()?;
+            r.skip(4)?;
+            if multilayer_ext || ext_3d || scc_ext {
+                return Err(Error::Unsupported("pps extension"));
+            }
+            if range_ext {
+                pps.log2_max_transform_skip_block_size_minus2 = r.ue()?;
+                pps.cross_component_prediction_enabled = r.flag()?;
+                pps.chroma_qp_offset_list_enabled = r.flag()?;
+                if pps.chroma_qp_offset_list_enabled {
+                    pps.diff_cu_chroma_qp_offset_depth = r.ue()?;
+                    let len = r.ue()?.saturating_add(1);
+                    for _ in 0..len {
+                        let cb = r.se()?;
+                        let cr = r.se()?;
+                        pps.chroma_qp_offset_list.push((cb, cr));
+                    }
+                }
+                pps.log2_sao_offset_scale_luma = r.ue()?;
+                pps.log2_sao_offset_scale_chroma = r.ue()?;
+            }
+        }
+        Ok(pps)
+    }
+
+    fn scaling_list_enabled_hint(&self) -> bool {
+        true
+    }
+
+    #[allow(dead_code)]
+    pub fn has_tiles(&self) -> bool {
+        self.tiles_enabled
+    }
+}

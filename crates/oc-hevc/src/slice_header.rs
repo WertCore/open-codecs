@@ -1,0 +1,402 @@
+//! Full slice segment header parsing (ITU-T H.265 clause 7.3.6.1).
+
+use crate::bitreader::{ebsp_to_rbsp, BitReader};
+use crate::error::{Error, Result};
+use crate::nal::NalHeader;
+use crate::param::{parse_st_ref_pic_set, Pps, ShortTermRps, Sps};
+use crate::slice::SliceType;
+
+#[derive(Debug, Clone, Default)]
+pub struct LongTermRef {
+    pub poc_lsb: u32,
+    pub used: bool,
+    pub delta_poc_msb_cycle: u32,
+}
+
+/// Weighted prediction parameters of clause 7.3.6.3, with the defaults of
+/// 8.5.3.3.4 already filled in for every active reference index.
+#[derive(Debug, Clone)]
+pub struct PredWeight {
+    pub luma_log2_weight_denom: u32,
+    pub delta_chroma_log2_weight_denom: i32,
+    /// `(weight, offset)` of every reference index, per list.
+    pub luma: [Vec<(i32, i32)>; 2],
+    /// `(weight, offset)` of the Cb and Cr components, per list.
+    pub chroma: [Vec<[(i32, i32); 2]>; 2],
+}
+
+impl Default for PredWeight {
+    fn default() -> Self {
+        PredWeight {
+            luma_log2_weight_denom: 0,
+            delta_chroma_log2_weight_denom: 0,
+            luma: [Vec::new(), Vec::new()],
+            chroma: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SliceHeader {
+    pub nal_unit_type: u8,
+    pub first_slice_segment: bool,
+    pub dependent: bool,
+    pub segment_address: u32,
+    pub pps_id: u32,
+    pub slice_type: SliceType,
+    pub pic_output_flag: bool,
+    pub colour_plane_id: u32,
+    pub poc_lsb: u32,
+    pub short_term_rps: Option<ShortTermRps>,
+    pub long_term_refs: Vec<LongTermRef>,
+    pub temporal_mvp: bool,
+    pub sao_luma: bool,
+    pub sao_chroma: bool,
+    pub num_ref_idx_l0: u32,
+    pub num_ref_idx_l1: u32,
+    pub list_modification_l0: Vec<u32>,
+    pub list_modification_l1: Vec<u32>,
+    pub mvd_l1_zero: bool,
+    pub cabac_init_flag: bool,
+    pub collocated_from_l0: bool,
+    pub collocated_ref_idx: u32,
+    pub pred_weight: Option<PredWeight>,
+    pub max_num_merge_cand: u32,
+    pub slice_qp_delta: i32,
+    pub slice_cb_qp_offset: i32,
+    pub slice_cr_qp_offset: i32,
+    pub deblocking_override: bool,
+    pub deblocking_disabled: bool,
+    pub beta_offset_div2: i32,
+    pub tc_offset_div2: i32,
+    pub loop_filter_across_slices: bool,
+    pub num_entry_point_offsets: u32,
+    pub entry_point_offsets: Vec<u32>,
+    pub header_byte_offset: usize,
+}
+
+fn ceil_log2(value: u32) -> u32 {
+    if value <= 1 {
+        0
+    } else {
+        32 - (value - 1).leading_zeros()
+    }
+}
+
+impl SliceHeader {
+    /// Parses everything after the NAL unit header. The bit position where the
+    /// slice data (CABAC) begins is returned in header_byte_offset.
+    pub fn parse(
+        nal: &[u8],
+        sps: &Sps,
+        pps: &Pps,
+        pic_size_in_ctbs: u32,
+    ) -> Result<SliceHeader> {
+        let header = NalHeader::parse(nal).ok_or(Error::UnexpectedEof)?;
+        let nal_type = header.nal_unit_type;
+        let rbsp = ebsp_to_rbsp(nal);
+        let mut r = BitReader::new(&rbsp);
+        r.skip(16)?;
+
+        let mut h = SliceHeader {
+            nal_unit_type: nal_type,
+            first_slice_segment: r.flag()?,
+            dependent: false,
+            segment_address: 0,
+            pps_id: 0,
+            slice_type: SliceType::I,
+            pic_output_flag: true,
+            colour_plane_id: 0,
+            poc_lsb: 0,
+            short_term_rps: None,
+            long_term_refs: Vec::new(),
+            temporal_mvp: false,
+            sao_luma: false,
+            sao_chroma: false,
+            num_ref_idx_l0: 0,
+            num_ref_idx_l1: 0,
+            list_modification_l0: Vec::new(),
+            list_modification_l1: Vec::new(),
+            mvd_l1_zero: false,
+            cabac_init_flag: false,
+            collocated_from_l0: true,
+            collocated_ref_idx: 0,
+            pred_weight: None,
+            max_num_merge_cand: 5,
+            slice_qp_delta: 0,
+            slice_cb_qp_offset: 0,
+            slice_cr_qp_offset: 0,
+            deblocking_override: false,
+            deblocking_disabled: false,
+            beta_offset_div2: 0,
+            tc_offset_div2: 0,
+            loop_filter_across_slices: true,
+            num_entry_point_offsets: 0,
+            entry_point_offsets: Vec::new(),
+            header_byte_offset: 0,
+        };
+
+        let irap = crate::nal::is_irap(nal_type);
+        if irap {
+            let _no_output_of_prior_pics = r.flag()?;
+        }
+        h.pps_id = r.ue()?;
+
+        if !h.first_slice_segment {
+            if pps.dependent_slice_segments_enabled {
+                h.dependent = r.flag()?;
+            }
+            h.segment_address = r.u(ceil_log2(pic_size_in_ctbs))?;
+            if h.dependent {
+                h.header_byte_offset = (r.bit_pos() + 7) / 8;
+                return Ok(h);
+            }
+        }
+
+        for _ in 0..pps.num_extra_slice_header_bits {
+            r.skip(1)?;
+        }
+        h.slice_type = SliceType::from_code(r.ue()?);
+        if pps.output_flag_present {
+            h.pic_output_flag = r.flag()?;
+        }
+        if sps.separate_colour_plane {
+            h.colour_plane_id = r.u(2)?;
+        }
+
+        if !crate::nal::is_idr(nal_type) {
+            h.poc_lsb = r.u(sps.log2_max_poc_lsb)?;
+            let st_rps_sps_flag = r.flag()?;
+            if !st_rps_sps_flag {
+                let index = sps.num_short_term_ref_pic_sets as usize;
+                h.short_term_rps = Some(parse_st_ref_pic_set(
+                    &mut r,
+                    index,
+                    sps.num_short_term_ref_pic_sets,
+                    sps.log2_max_poc_lsb,
+                    &sps.st_rps,
+                )?);
+            } else if sps.num_short_term_ref_pic_sets > 1 {
+                let idx = r.u(ceil_log2(sps.num_short_term_ref_pic_sets))?;
+                let idx = idx.min(sps.num_short_term_ref_pic_sets - 1) as usize;
+                h.short_term_rps = sps.st_rps.get(idx).cloned();
+            } else if sps.num_short_term_ref_pic_sets == 1 {
+                h.short_term_rps = sps.st_rps.first().cloned();
+            }
+
+            if sps.long_term_ref_pics_present {
+                let num_long_term = r.ue()?;
+                let lt_bits = ceil_log2(sps.num_long_term_ref_pics_sps);
+                for _ in 0..num_long_term {
+                    let mut lt = LongTermRef::default();
+                    if sps.num_long_term_ref_pics_sps > 0 {
+                        let idx = r.u(lt_bits)? as usize;
+                        if let (Some(poc), Some(used)) = (
+                            sps.lt_ref_pic_poc_lsb.get(idx),
+                            sps.lt_ref_pic_used.get(idx),
+                        ) {
+                            lt.poc_lsb = *poc;
+                            lt.used = *used;
+                        }
+                    } else {
+                        lt.poc_lsb = r.u(sps.log2_max_poc_lsb)?;
+                        lt.used = r.flag()?;
+                    }
+                    let msb_present = r.flag()?;
+                    if msb_present {
+                        lt.delta_poc_msb_cycle = r.ue()?;
+                    }
+                    h.long_term_refs.push(lt);
+                }
+            }
+
+            if sps.temporal_mvp_enabled {
+                h.temporal_mvp = r.flag()?;
+            }
+        }
+
+        if sps.sao_enabled {
+            h.sao_luma = r.flag()?;
+            if sps.chroma_format_idc == 1 {
+                h.sao_chroma = r.flag()?;
+            }
+        }
+
+        // H.265 7.3.6.1: the reference index, list modification, weighted
+        // prediction and merge candidate syntax is only present for P and B
+        // slices, never for I slices (including IRAP pictures).
+        if h.slice_type != SliceType::I {
+            let mut num_ref_l0 = pps.num_ref_idx_l0_default_active;
+            let mut num_ref_l1 = pps.num_ref_idx_l1_default_active;
+            if r.flag()? {
+                num_ref_l0 = r.ue()?.saturating_add(1);
+                if h.slice_type == SliceType::B {
+                    num_ref_l1 = r.ue()?.saturating_add(1);
+                }
+            }
+            h.num_ref_idx_l0 = num_ref_l0;
+            h.num_ref_idx_l1 = num_ref_l1;
+
+            if pps.lists_modification_present {
+                let l0_flag = r.flag()?;
+                if l0_flag {
+                    for _ in 0..num_ref_l0 {
+                        h.list_modification_l0.push(r.u(ceil_log2(num_ref_l0))?);
+                    }
+                }
+                if h.slice_type == SliceType::B {
+                    let l1_flag = r.flag()?;
+                    if l1_flag {
+                        for _ in 0..num_ref_l1 {
+                            h.list_modification_l1.push(r.u(ceil_log2(num_ref_l1))?);
+                        }
+                    }
+                }
+            }
+            if h.slice_type == SliceType::B {
+                h.mvd_l1_zero = r.flag()?;
+            }
+            if pps.cabac_init_present {
+                h.cabac_init_flag = r.flag()?;
+            }
+            if h.temporal_mvp {
+                if h.slice_type == SliceType::B {
+                    h.collocated_from_l0 = r.flag()?;
+                }
+                if h.collocated_from_l0 {
+                    if num_ref_l0 > 1 {
+                        h.collocated_ref_idx = r.ue()?;
+                    }
+                } else if num_ref_l1 > 1 {
+                    h.collocated_ref_idx = r.ue()?;
+                }
+            }
+            if (pps.weighted_pred && h.slice_type == SliceType::P)
+                || (pps.weighted_bipred && h.slice_type == SliceType::B)
+            {
+                h.pred_weight = Some(parse_pred_weight_table(
+                    &mut r,
+                    h.slice_type,
+                    num_ref_l0,
+                    num_ref_l1,
+                    sps.chroma_format_idc,
+                )?);
+            }
+            h.max_num_merge_cand = 5u32.saturating_sub(r.ue()?);
+            if h.max_num_merge_cand == 0 {
+                return Err(Error::Unsupported("zero merge candidates"));
+            }
+        }
+
+        h.slice_qp_delta = r.se()?;
+        if pps.slice_chroma_qp_offsets_present {
+            h.slice_cb_qp_offset = r.se()?;
+            h.slice_cr_qp_offset = r.se()?;
+        }
+        h.deblocking_disabled = pps.deblocking_filter_disabled;
+        h.beta_offset_div2 = pps.beta_offset_div2;
+        h.tc_offset_div2 = pps.tc_offset_div2;
+        if pps.deblocking_filter_control_present {
+            if pps.deblocking_filter_override_enabled {
+                h.deblocking_override = r.flag()?;
+            }
+            if h.deblocking_override {
+                h.deblocking_disabled = r.flag()?;
+                if !h.deblocking_disabled {
+                    h.beta_offset_div2 = r.se()?;
+                    h.tc_offset_div2 = r.se()?;
+                }
+            }
+        }
+        // The loop filter flag is coded whenever the PPS enables filtering
+        // across slices and a filter is active, even when the PPS carries no
+        // deblocking filter control syntax.
+        if pps.loop_filter_across_slices
+            && (h.sao_luma || h.sao_chroma || !h.deblocking_disabled)
+        {
+            h.loop_filter_across_slices = r.flag()?;
+        } else {
+            h.loop_filter_across_slices = pps.loop_filter_across_slices;
+        }
+        if pps.tiles_enabled || pps.entropy_coding_sync_enabled {
+            h.num_entry_point_offsets = r.ue()?;
+            if h.num_entry_point_offsets > 0 {
+                let offset_len = r.ue()?.saturating_add(1);
+                for _ in 0..h.num_entry_point_offsets {
+                    h.entry_point_offsets.push(r.u(offset_len)?);
+                }
+            }
+        }
+        if pps.slice_segment_header_extension_present {
+            let len = r.ue()?;
+            for _ in 0..len.saturating_mul(8) {
+                r.bit()?;
+            }
+        }
+
+        if std::env::var("OC_SLH").is_ok() {
+            eprintln!("hdr bits before alignment {} byte {}", r.bit_pos(), r.bit_pos() / 8);
+        }
+        // byte_alignment(): one alignment bit then zero bits to a byte boundary.
+        if r.bits_left() > 0 {
+            r.bit()?;
+            while r.bit_pos() & 7 != 0 {
+                r.bit()?;
+            }
+        }
+        h.header_byte_offset = r.bit_pos() / 8;
+        Ok(h)
+    }
+}
+
+fn parse_pred_weight_table(
+    r: &mut BitReader,
+    slice_type: SliceType,
+    num_ref_l0: u32,
+    num_ref_l1: u32,
+    chroma_format_idc: u32,
+) -> Result<PredWeight> {
+    let mut table = PredWeight::default();
+    table.luma_log2_weight_denom = r.ue()?;
+    let chroma = chroma_format_idc != 0;
+    if chroma {
+        table.delta_chroma_log2_weight_denom = r.se()?;
+    }
+    let chroma_denom = (table.luma_log2_weight_denom as i32
+        + table.delta_chroma_log2_weight_denom)
+        .max(0) as u32;
+    let luma_default = (1i32 << table.luma_log2_weight_denom, 0);
+    let chroma_default = (1i32 << chroma_denom, 0);
+
+    let num_lists = if slice_type == SliceType::B { 2 } else { 1 };
+    let counts = [num_ref_l0, num_ref_l1];
+    for list in 0..num_lists {
+        let n = counts[list];
+        let mut luma_flag = Vec::new();
+        for _ in 0..n {
+            luma_flag.push(r.flag()?);
+        }
+        let mut chroma_flag = Vec::new();
+        if chroma {
+            for _ in 0..n {
+                chroma_flag.push(r.flag()?);
+            }
+        }
+        for i in 0..n as usize {
+            let luma = if luma_flag[i] {
+                (r.se()?, r.se()?)
+            } else {
+                luma_default
+            };
+            table.luma[list].push(luma);
+            let mut pair = [chroma_default; 2];
+            if chroma && chroma_flag[i] {
+                for c in 0..2 {
+                    pair[c] = (r.se()?, r.se()?);
+                }
+            }
+            table.chroma[list].push(pair);
+        }
+    }
+    Ok(table)
+}
