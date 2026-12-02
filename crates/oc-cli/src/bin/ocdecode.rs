@@ -1,13 +1,86 @@
 //! ocdecode: decode the HEVC video track of an MP4 file to raw YUV.
+//!
+//! With `--preview WxH` the output is 8 bit 4:2:0 resampled to the requested
+//! size.  An output path ending in `.avi` is written as uncompressed BGR AVI
+//! instead of raw planes, so any player can open the result directly.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+use oc_cli::avi::AviWriter;
+use oc_hevc::picture::{Picture, Plane};
 use oc_hevc::Decoder;
 
 fn usage() -> ! {
-    eprintln!("usage: ocdecode <input.mp4> <output.yuv> [--frames N] [--verbose]");
+    eprintln!(
+        "usage: ocdecode <input.mp4> <output.yuv|output.avi> [--frames N] [--preview WxH] \
+         [--fps F] [--stats] [--verbose]"
+    );
     std::process::exit(2);
+}
+
+/// One 8 bit 4:2:0 frame produced by the resampler.
+struct Preview {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    w: usize,
+    h: usize,
+}
+
+/// Where decoded pictures go.
+enum Sink {
+    /// Raw planes, 16 bit per sample when the stream is deeper than 8 bit.
+    Raw(BufWriter<File>),
+    /// Uncompressed AVI, always 8 bit.
+    Avi {
+        path: String,
+        fps: f64,
+        size: Option<(usize, usize)>,
+        writer: Option<AviWriter>,
+    },
+}
+
+impl Sink {
+    fn write(&mut self, pic: &Picture, preview: Option<(usize, usize)>) -> std::io::Result<()> {
+        match self {
+            Sink::Raw(out) => {
+                match preview {
+                    Some((w, h)) => {
+                        let p = preview_planes(pic, w, h);
+                        out.write_all(&p.y)?;
+                        out.write_all(&p.u)?;
+                        out.write_all(&p.v)?;
+                    }
+                    None => write_picture(out, pic),
+                }
+                Ok(())
+            }
+            Sink::Avi { path, fps, size, writer } => {
+                let (w, h) = match size {
+                    Some(s) => *s,
+                    None => {
+                        let s = (pic.visible_width, pic.visible_height);
+                        *size = Some(s);
+                        s
+                    }
+                };
+                if writer.is_none() {
+                    *writer = Some(AviWriter::create(path, w, h, *fps)?);
+                }
+                let p = preview_planes(pic, w, h);
+                writer.as_mut().unwrap().write_frame(&p.y, &p.u, &p.v)
+            }
+        }
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        match self {
+            Sink::Raw(mut out) => out.flush(),
+            Sink::Avi { writer: Some(w), .. } => w.finish(),
+            Sink::Avi { writer: None, .. } => Ok(()),
+        }
+    }
 }
 
 fn main() {
@@ -17,12 +90,32 @@ fn main() {
     }
     let mut frames: usize = usize::MAX;
     let mut verbose = false;
+    let mut stats = false;
+    let mut preview: Option<(usize, usize)> = None;
+    let mut fps_override: Option<f64> = None;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
             "--frames" => {
                 frames = args[i + 1].parse().expect("bad frame count");
                 i += 2;
+            }
+            "--preview" => {
+                let spec = &args[i + 1];
+                let (w, h) = spec.split_once('x').expect("preview size must be WxH");
+                preview = Some((
+                    w.parse().expect("bad preview width"),
+                    h.parse().expect("bad preview height"),
+                ));
+                i += 2;
+            }
+            "--fps" => {
+                fps_override = Some(args[i + 1].parse().expect("bad fps"));
+                i += 2;
+            }
+            "--stats" => {
+                stats = true;
+                i += 1;
             }
             "--verbose" => {
                 verbose = true;
@@ -37,7 +130,17 @@ fn main() {
     let entry = track.sample_entry.clone().expect("no sample entry");
     let table = track.sample_table();
     let mut file = File::open(&args[1]).expect("open failed");
-    let mut out = BufWriter::new(File::create(&args[2]).expect("create failed"));
+
+    let mut sink = if args[2].to_ascii_lowercase().ends_with(".avi") {
+        Sink::Avi {
+            path: args[2].clone(),
+            fps: fps_override.unwrap_or_else(|| track.fps()),
+            size: preview,
+            writer: None,
+        }
+    } else {
+        Sink::Raw(BufWriter::new(File::create(&args[2]).expect("create failed")))
+    };
 
     let mut decoder = Decoder::new();
     if let Some(hvcc) = &entry.hvc_c {
@@ -65,7 +168,14 @@ fn main() {
                 }
             };
             if let Some(pic) = pic {
-                write_picture(&mut out, &pic, &mut written, verbose);
+                if let Err(e) = sink.write(&pic, preview) {
+                    eprintln!("write failed: {}", e);
+                    std::process::exit(1);
+                }
+                written += 1;
+                if verbose {
+                    eprintln!("picture {} poc {} size {}x{}", written, pic.poc, pic.width, pic.height);
+                }
                 // --frames counts displayed pictures, like most decoders.
                 if written >= frames {
                     complete = false;
@@ -76,32 +186,41 @@ fn main() {
     }
     if complete {
         for pic in decoder.flush() {
-            write_picture(&mut out, &pic, &mut written, verbose);
+            if let Err(e) = sink.write(&pic, preview) {
+                eprintln!("write failed: {}", e);
+                std::process::exit(1);
+            }
+            written += 1;
         }
     }
-    out.flush().expect("flush");
+    if let Err(e) = sink.finish() {
+        eprintln!("finish failed: {}", e);
+        std::process::exit(1);
+    }
     eprintln!("decoded {} pictures", written);
+    if stats {
+        let t = decoder.timings;
+        let n = written.max(1) as f64;
+        eprintln!(
+            "fps {:.3}  per picture: parse {:.1} ms, deblock {:.1} ms, sao {:.1} ms, total {:.1} ms",
+            track.fps(),
+            t.parse_ns as f64 / 1e6 / n,
+            t.deblock_ns as f64 / 1e6 / n,
+            t.sao_ns as f64 / 1e6 / n,
+            t.total_ns() as f64 / 1e6 / n,
+        );
+    }
 }
 
-fn write_picture<W: Write>(out: &mut W, pic: &oc_hevc::picture::Picture, written: &mut usize, verbose: bool) {
+fn write_picture<W: Write>(out: &mut W, pic: &Picture) {
     let cw = pic.visible_width.div_ceil(2);
     let ch = pic.visible_height.div_ceil(2);
     write_plane(out, &pic.y, pic.visible_width, pic.visible_height, pic.bit_depth);
     write_plane(out, &pic.u, cw, ch, pic.bit_depth);
     write_plane(out, &pic.v, cw, ch, pic.bit_depth);
-    *written += 1;
-    if verbose {
-        eprintln!("picture {} poc {} size {}x{}", *written, pic.poc, pic.width, pic.height);
-    }
 }
 
-fn write_plane<W: Write>(
-    out: &mut W,
-    plane: &oc_hevc::picture::Plane,
-    width: usize,
-    height: usize,
-    bit_depth: u32,
-) {
+fn write_plane<W: Write>(out: &mut W, plane: &Plane, width: usize, height: usize, bit_depth: u32) {
     let mut bytes = Vec::with_capacity(width * height * 2);
     for y in 0..height {
         let row = &plane.data[y * plane.width..y * plane.width + width];
@@ -115,4 +234,53 @@ fn write_plane<W: Write>(
         }
     }
     out.write_all(&bytes).expect("write");
+}
+
+/// Resamples one picture to 8 bit 4:2:0 at `dw`x`dh`.
+fn preview_planes(pic: &Picture, dw: usize, dh: usize) -> Preview {
+    let (cw, ch) = (dw.div_ceil(2), dh.div_ceil(2));
+    let mut y = vec![0u8; dw * dh];
+    resample(&pic.y, pic.visible_width, pic.visible_height, dw, dh, pic.bit_depth, &mut y);
+    let sw = pic.visible_width.div_ceil(2);
+    let sh = pic.visible_height.div_ceil(2);
+    let mut u = vec![0u8; cw * ch];
+    resample(&pic.u, sw, sh, cw, ch, pic.bit_depth, &mut u);
+    let mut v = vec![0u8; cw * ch];
+    resample(&pic.v, sw, sh, cw, ch, pic.bit_depth, &mut v);
+    Preview { y, u, v, w: dw, h: dh }
+}
+
+/// Bilinear resample of one plane to `dw`x`dh`, scaled down to 8 bits.
+fn resample(
+    plane: &Plane,
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    bit_depth: u32,
+    out: &mut [u8],
+) {
+    let shift = bit_depth.saturating_sub(8);
+    let stride = plane.width;
+    let data = &plane.data;
+    for y in 0..dh {
+        let sy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).max(0.0);
+        let y0 = sy as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..dw {
+            let sx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).max(0.0);
+            let x0 = sx as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+            let p00 = data[y0 * stride + x0] as f32;
+            let p01 = data[y0 * stride + x1] as f32;
+            let p10 = data[y1 * stride + x0] as f32;
+            let p11 = data[y1 * stride + x1] as f32;
+            let top = p00 + (p01 - p00) * fx;
+            let bot = p10 + (p11 - p10) * fx;
+            let v = top + (bot - top) * fy;
+            out[y * dw + x] = ((v as u32) >> shift).min(255) as u8;
+        }
+    }
 }

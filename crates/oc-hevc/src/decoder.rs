@@ -41,6 +41,26 @@ const CHROMA_QP_420: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36
 /// Values taken from table 8-3 used by intra chroma prediction.
 const INTRA_CHROMA_TABLE: [u8; 4] = [0, 26, 10, 1];
 
+/// Wall clock spent in each stage, accumulated over decoded pictures.
+///
+/// Four `Instant::now()` calls per picture, so it is cheap enough to leave on
+/// in release builds and lets callers report where the time actually goes.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Timings {
+    /// Entropy decoding, prediction and residual reconstruction.
+    pub parse_ns: u64,
+    /// Deblocking filter.
+    pub deblock_ns: u64,
+    /// Sample adaptive offset.
+    pub sao_ns: u64,
+}
+
+impl Timings {
+    pub fn total_ns(&self) -> u64 {
+        self.parse_ns + self.deblock_ns + self.sao_ns
+    }
+}
+
 #[derive(Default)]
 pub struct Decoder {
     vps: Vec<Vps>,
@@ -53,6 +73,8 @@ pub struct Decoder {
     /// Pictures that are decoded but not yet emitted, because the display
     /// order puts a picture of a smaller picture order count behind them.
     pending: Vec<Picture>,
+    /// Stage timings accumulated since the decoder was created.
+    pub timings: Timings,
 }
 
 impl Decoder {
@@ -182,6 +204,10 @@ impl Decoder {
         let slice_qp = 26 + pps.init_qp_minus26 + sh.slice_qp_delta;
         let lists = self.build_ref_lists(&sh, &sps, poc);
         let mut pic = decode_slice(nal, &sps, &pps, &sh, slice_qp, poc, &self.refs, &lists)?;
+        self.timings.parse_ns += pic.1.parse_ns;
+        self.timings.deblock_ns += pic.1.deblock_ns;
+        self.timings.sao_ns += pic.1.sao_ns;
+        let mut pic = pic.0;
         pic.ref_poc = lists.poc.clone();
         pic.lt_ref = lists.long_term.clone();
         pic.poc = poc;
@@ -378,7 +404,8 @@ fn decode_slice(
     poc: i32,
     refs: &[Picture],
     lists: &RefLists,
-) -> Result<Picture> {
+) -> Result<(Picture, Timings)> {
+    let started = std::time::Instant::now();
     if crate::trace::enabled("OC_PICMARK") {
         eprintln!("PICSTART poc {} type {:?} bytes {}", poc, sh.slice_type, nal.len());
     }
@@ -571,13 +598,21 @@ fn decode_slice(
         let used = sh.header_byte_offset * 8 + d.cabac.bit_position();
         eprintln!("cabac end bit {} rbsp bits {} trailing {:?}", used, total, &rbsp[sh.header_byte_offset..]);
     }
+    let mut timings = Timings {
+        parse_ns: started.elapsed().as_nanos() as u64,
+        ..Timings::default()
+    };
     if deblock && !crate::trace::enabled("OC_NODEBLOCK") {
+        let t = std::time::Instant::now();
         deblock::filter(&mut d.pic, &deblock_params);
+        timings.deblock_ns = t.elapsed().as_nanos() as u64;
     }
     if (sh.sao_luma || sh.sao_chroma) && !crate::trace::enabled("OC_NOSAO") {
+        let t = std::time::Instant::now();
         sao::apply(&mut d.pic, &d.sao, sps.log2_ctb, sh.sao_luma, sh.sao_chroma);
+        timings.sao_ns = t.elapsed().as_nanos() as u64;
     }
-    Ok(d.pic)
+    Ok((d.pic, timings))
 }
 
 struct Dec<'a> {

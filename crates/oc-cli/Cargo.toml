@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Command line tools for the open-codecs HEVC implementation"
 
+[lib]
+name = "oc_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "ocprobe"
 path = "src/bin/ocprobe.rs"
