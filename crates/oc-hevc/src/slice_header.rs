@@ -238,10 +238,10 @@ impl SliceHeader {
             }
         }
 
-        if std::env::var_os("OC_SEGDBG").is_some() {
+        if crate::trace::enabled("OC_SLICE") {
             eprintln!(
-                "  HP first {} pps {} type {:?} poc {} sps_rps_num {}",
-                h.first_slice_segment, h.pps_id, h.slice_type, h.poc_lsb, sps.num_short_term_ref_pic_sets
+                "header pps {} type {:?} poc {} rps_sets {}",
+                h.pps_id, h.slice_type, h.poc_lsb, sps.num_short_term_ref_pic_sets
             );
         }
         // H.265 7.3.6.1: the reference index, list modification, weighted
@@ -318,9 +318,6 @@ impl SliceHeader {
                 )?);
             }
             h.max_num_merge_cand = 5u32.saturating_sub(r.ue()?);
-            if std::env::var_os("OC_SEGDBG").is_some() {
-                eprintln!("  HP merge cands {} bit {}", h.max_num_merge_cand, r.bit_pos());
-            }
             if h.max_num_merge_cand == 0 {
                 return Err(Error::Unsupported("zero merge candidates"));
             }

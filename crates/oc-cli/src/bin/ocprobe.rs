@@ -421,6 +421,13 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             }
         }
         field(
+            "long term RPS",
+            &format!(
+                "enabled {} / {} SPS entr(ies)",
+                sps.long_term_ref_pics_present, sps.num_long_term_ref_pics_sps
+            ),
+        );
+        field(
             "DPB (max buffering / reorder)",
             &format!(
                 "{:?} / {:?}",

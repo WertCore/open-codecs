@@ -568,9 +568,6 @@ pub fn parse_st_ref_pic_set(
     } else {
         let num_negative = r.ue()?;
         let num_positive = r.ue()?;
-        if std::env::var_os("OC_SEGDBG").is_some() {
-            eprintln!("RPS direct idx {} neg {} pos {}", idx, num_negative, num_positive);
-        }
         if num_negative > 16 || num_positive > 16 {
             return Err(Error::InvalidParameterSet("too many short term ref pics"));
         }

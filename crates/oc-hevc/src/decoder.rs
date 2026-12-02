@@ -241,18 +241,12 @@ impl Decoder {
             .ok_or(Error::InvalidParameterSet("missing sps"))?;
         let pic_size = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
         let sh = SliceHeader::parse(nal, &sps, &pps, pic_size)?;
-        if std::env::var_os("OC_SEGDBG").is_some() {
+        if crate::trace::enabled("OC_SLICE") {
             eprintln!(
-                "SH first {} dep {} addr {} eps {} hdr {} tiles {} wpp {} type {:?} poc {} tmvp {} sao {}",
-                sh.first_slice_segment, sh.dependent, sh.segment_address,
-                sh.num_entry_point_offsets, sh.header_byte_offset,
-                pps.tiles_enabled, pps.entropy_coding_sync_enabled,
-                sh.slice_type, sh.poc_lsb, sh.temporal_mvp, sh.sao_luma
+                "slice addr {} tiles {} wpp {} type {:?} poc {} eps {:?}",
+                sh.segment_address, pps.tiles_enabled, pps.entropy_coding_sync_enabled,
+                sh.slice_type, sh.poc_lsb, sh.entry_point_offsets
             );
-            if let Some(rps) = &sh.short_term_rps {
-                eprintln!("   rps neg {:?} used0 {:?} pos {:?} used1 {:?} lt {}",
-                    rps.delta_poc_s0, rps.used_s0, rps.delta_poc_s1, rps.used_s1, sh.long_term_refs.len());
-            }
         }
         let ctbs = pic_size as usize;
 
@@ -965,7 +959,7 @@ fn finish_picture(
         !sh.deblocking_disabled
     } else {
         !pps.deblocking_filter_disabled
-    } && std::env::var_os("OC_NO_DEBLOCK").is_none();
+    } && !crate::trace::enabled("OC_NODEBLOCK");
     let params = deblock::Params {
         beta_offset: sh.beta_offset_div2 * 2,
         tc_offset: sh.tc_offset_div2 * 2,
