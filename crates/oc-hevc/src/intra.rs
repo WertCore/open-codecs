@@ -181,10 +181,6 @@ fn filter_flag(n: usize, mode: u8) -> bool {
     }
 }
 
-fn clip(pic: &Picture, v: i32) -> u16 {
-    v.clamp(0, (1 << pic.bit_depth) - 1) as u16
-}
-
 /// Predicts one transform block of `n_luma` luma samples at (x0, y0).
 #[allow(clippy::too_many_arguments)]
 pub fn predict(

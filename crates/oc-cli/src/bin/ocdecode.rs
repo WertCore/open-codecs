@@ -24,8 +24,6 @@ struct Preview {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
-    w: usize,
-    h: usize,
 }
 
 /// Where decoded pictures go.
@@ -253,7 +251,7 @@ fn preview_planes(pic: &Picture, dw: usize, dh: usize) -> Preview {
     resample(&pic.u, sw, sh, cw, ch, pic.bit_depth, &mut u);
     let mut v = vec![0u8; cw * ch];
     resample(&pic.v, sw, sh, cw, ch, pic.bit_depth, &mut v);
-    Preview { y, u, v, w: dw, h: dh }
+    Preview { y, u, v }
 }
 
 /// Bilinear resample of one plane to `dw`x`dh`, scaled down to 8 bits.

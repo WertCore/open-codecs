@@ -509,14 +509,6 @@ pub fn merge_list(
     list
 }
 
-/// One spatial candidate of the AMVP list.
-#[derive(Clone, Copy)]
-struct Cand {
-    mv: [i16; 2],
-    ref_idx: usize,
-    list: usize,
-}
-
 /// Predicts a motion vector from the neighbouring blocks of 8.5.3.1.6.
 ///
 /// `list` selects L0 or L1 and `ref_idx` is the reference index the current
@@ -756,7 +748,7 @@ fn mc_plane(plane: &Plane, bd: u32, xp: usize, yp: usize, w: usize, h: usize, mv
         }
         return out;
     }
-    let (eb, ea) = (before[xf], after[xf]);
+    let (eb, _ea) = (before[xf], after[xf]);
     let (tb, ta) = (before[yf], after[yf]);
     let hh = tb + h + ta;
     let mut tmp = vec![0i32; w * hh];

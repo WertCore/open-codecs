@@ -985,6 +985,7 @@ impl<'a> Dec<'a> {
             if crate::trace::enabled("OC_BINS") {
                 eprintln!("sao c{} type {} abs {:?}", c, ty, magnitude);
             }
+            #[allow(unused_assignments)]
             let mut scales = 1i32;
             let mut signs = [1i32; 4];
             if ty == 1 {

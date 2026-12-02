@@ -404,9 +404,6 @@ fn filter_chroma_edge(
     for k in 0..4 {
         let (p0, p1, q0, q1) = lines[k];
         let delta = clip((((q0 - p0) * 4) + p1 - q1 + 4) >> 3, -tc, tc);
-        if crate::trace::enabled("OC_CHEDGE") && c == 1 && ((vertical && x == 80 && (64..=72).contains(&y)) || (!vertical && x == 72 && (64..=72).contains(&y))) {
-            eprintln!("CHFILT {} {} {} k{} tc {} p {} {} q {} {} delta {}", if vertical {"V"} else {"H"}, x, y, k, tc, p0, p1, q0, q1, delta);
-        }
         if filter_p {
             let (px, py) = if vertical { (cx - 1, cy + k) } else { (cx + k, cy - 1) };
             plane.set(px, py, (p0 + delta).clamp(0, max) as u16);
@@ -434,10 +431,6 @@ struct Edge {
 pub fn filter(pic: &mut Picture, p: &Params) {
     if trace() {
         eprintln!("PIC {}", pic.poc);
-    }
-    let dbg_probe = crate::trace::enabled("OC_CHEDGE");
-    if dbg_probe {
-        eprintln!("PREPROBE {} {} {} {}", pic.plane(1).get(39, 32), pic.plane(2).get(39, 32), pic.plane(1).get(40, 32), pic.plane(2).get(40, 32));
     }
     let (bs_v, bs_h) = boundary_strengths(pic, p);
     let (w4, h4) = (pic.info.width4, pic.info.height4);
@@ -567,17 +560,11 @@ pub fn filter(pic: &mut Picture, p: &Params) {
             }
         }
     }
-    if dbg_probe {
-        eprintln!("COLLECTED {} {}", edges_v.len(), edges_h.len());
-    }
     for e in edges_v.into_iter().chain(edges_h) {
         if e.c == 0 {
             filter_luma_edge(pic, e.x, e.y, e.vertical, e.beta, e.tc, e.filter_p, e.filter_q);
         } else if e.tc > 0 {
             filter_chroma_edge(pic, e.c, e.x, e.y, e.vertical, e.tc, e.filter_p, e.filter_q);
         }
-    }
-    if dbg_probe {
-        eprintln!("POSTPROBE {} {} {} {}", pic.plane(1).get(39, 32), pic.plane(2).get(39, 32), pic.plane(1).get(40, 32), pic.plane(2).get(40, 32));
     }
 }

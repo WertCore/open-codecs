@@ -214,6 +214,7 @@ impl Vps {
             let units = r.u(32)?;
             let scale = r.u(32)?;
             let poc_proportional = r.flag()?;
+            #[allow(unused_assignments)]
             let mut num_hrd = 0;
             if poc_proportional {
                 r.ue()?;
@@ -251,9 +252,11 @@ fn parse_sub_layer_hrd(r: &mut BitReader, cpb_cnt_minus1: u32) -> Result<()> {
     Ok(())
 }
 
+#[allow(unused_assignments)]
 fn parse_common_hrd(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<()> {
     let nal_present = r.flag()?;
     let vcl_present = r.flag()?;
+    #[allow(unused_assignments, unused_mut)]
     let mut sub_pic = false;
     if nal_present || vcl_present {
         r.u(4)?;
@@ -298,6 +301,7 @@ fn parse_common_hrd(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<()> 
 fn parse_hrd(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<()> {
     let nal_present = r.flag()?;
     let vcl_present = r.flag()?;
+    #[allow(unused_assignments, unused_mut)]
     let mut sub_pic = false;
     if nal_present || vcl_present {
         r.u(4)?;
@@ -918,10 +922,6 @@ impl Pps {
             }
         }
         Ok(pps)
-    }
-
-    fn scaling_list_enabled_hint(&self) -> bool {
-        true
     }
 
     #[allow(dead_code)]

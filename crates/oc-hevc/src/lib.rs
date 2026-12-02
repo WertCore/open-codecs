@@ -5,7 +5,14 @@
 //!   * nal        - NAL unit headers and Annex-B / length delimited framing.
 //!   * param      - VPS, SPS, PPS, profile-tier-level and VUI parsing.
 //!
-//! Everything is dependency free and no unsafe code is used.
+//! Everything is dependency free.  Safe Rust is the default; the only
+//! `unsafe` code in the crate is the AVX2 pixel kernels in `sao` and
+//! `transform`, each of which is gated behind a runtime feature check and
+//! verified against its scalar reference by a unit test.
+
+// The SIMD kernels are the only place that needs `unsafe`, so deny it
+// everywhere else rather than relying on review to keep it out.
+#![cfg_attr(not(target_arch = "x86_64"), forbid(unsafe_code))]
 
 pub mod bitreader;
 pub mod cabac;
