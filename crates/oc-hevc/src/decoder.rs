@@ -241,6 +241,19 @@ impl Decoder {
             .ok_or(Error::InvalidParameterSet("missing sps"))?;
         let pic_size = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
         let sh = SliceHeader::parse(nal, &sps, &pps, pic_size)?;
+        if std::env::var_os("OC_SEGDBG").is_some() {
+            eprintln!(
+                "SH first {} dep {} addr {} eps {} hdr {} tiles {} wpp {} type {:?} poc {} tmvp {} sao {}",
+                sh.first_slice_segment, sh.dependent, sh.segment_address,
+                sh.num_entry_point_offsets, sh.header_byte_offset,
+                pps.tiles_enabled, pps.entropy_coding_sync_enabled,
+                sh.slice_type, sh.poc_lsb, sh.temporal_mvp, sh.sao_luma
+            );
+            if let Some(rps) = &sh.short_term_rps {
+                eprintln!("   rps neg {:?} used0 {:?} pos {:?} used1 {:?} lt {}",
+                    rps.delta_poc_s0, rps.used_s0, rps.delta_poc_s1, rps.used_s1, sh.long_term_refs.len());
+            }
+        }
         let ctbs = pic_size as usize;
 
         if sh.first_slice_segment {
@@ -304,6 +317,12 @@ impl Decoder {
             merged.dependent = true;
             merged.segment_address = sh.segment_address;
             merged.header_byte_offset = sh.header_byte_offset;
+            // A dependent segment inherits the first segment's entry points:
+            // the PPS only codes them for independent segments.
+            if sh.num_entry_point_offsets == 0 {
+                merged.num_entry_point_offsets = partial.sh.num_entry_point_offsets;
+                merged.entry_point_offsets = partial.sh.entry_point_offsets.clone();
+            }
             let qp = 26 + pps.init_qp_minus26 + partial.sh.slice_qp_delta;
             (merged, qp, partial.seed.slice_id)
         } else {
@@ -685,39 +704,53 @@ fn decode_slice(
     // Wavefront parallel processing splits the slice data into one CABAC
     // substream per coding tree block row (H.265 7.3.6.1, 9.3.1). Each row
     // starts at its entry point and at the context state left behind after
-    // the second block of the row above.
+    // the second block of the row above. Tiles additionally start a substream
+    // at the first row of every tile of the slice segment other than the one
+    // holding slice_segment_address; those entry points are indexed by
+    // `tile_row * tiles_across + tile` over the tile grid.
     let wpp = pps.entropy_coding_sync_enabled;
-    let mut row_starts: Vec<usize> = vec![sh.header_byte_offset];
-    if wpp {
-        // Entry point offsets count bytes of the escaped stream without the
-        // bytes the parser removed, so translate them before slicing.
-        let map = crate::bitreader::ebsp_map(nal);
-        let base_rbsp = sh.header_byte_offset;
-        let base_ebsp = (base_rbsp..map.len())
-            .find(|&p| map[p] == base_rbsp)
-            .unwrap_or(base_rbsp.min(map.len() - 1));
-        let mut acc = 0usize;
+    let (column_bd, row_bd) = if pps.tiles_enabled {
+        pps.tile_layout(wctb as u32, sps.pic_height_in_ctbs())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let ntiles = if pps.tiles_enabled {
+        column_bd.len().max(1) * row_bd.len().max(1)
+    } else {
+        0
+    };
+    let mut entry_starts: Vec<usize> = vec![sh.header_byte_offset];
+    if wpp || pps.tiles_enabled {
+        // Each entry point is a byte count inside the escaped stream, so it
+        // addresses a position in `nal`, not in the unescaped `rbsp`. Walk the
+        // escaped stream from the start of the slice data instead of using the
+        // offsets directly: that also skips any emulation prevention bytes the
+        // range covers, which is what the reference decoder does.
+        let mut pos = sh.header_byte_offset;
         for &off in &sh.entry_point_offsets {
-            acc += off as usize + 1;
-            let p = (base_ebsp + acc).min(map.len() - 1);
-            row_starts.push(map[p]);
+            pos += off as usize + 1;
+            entry_starts.push(pos);
         }
         if crate::trace::enabled("OC_CTU") {
-            eprintln!("WPP base_rbsp {} base_ebsp {} offsets {:?} starts {:?} rbsp {} nal {}",
-                base_rbsp, base_ebsp, sh.entry_point_offsets, row_starts, rbsp.len(), nal.len());
+            eprintln!("ENTRY offsets {:?} starts {:?} rbsp {} nal {} tiles {} wpp {}",
+                sh.entry_point_offsets, entry_starts, rbsp.len(), nal.len(), ntiles, wpp);
         }
     }
+    let map = if wpp || pps.tiles_enabled {
+        crate::bitreader::ebsp_map(nal)
+    } else {
+        Vec::new()
+    };
+    // Converts a position in the escaped stream to the matching position in
+    // the unescaped stream the CABAC engine reads from.
+    let to_rbsp = |pos: &usize| -> usize { *map.get(*pos).unwrap_or(&rbsp.len()) };
+
     let mut saved_models: Option<[ContextModel; NUM_CONTEXTS]> = None;
     let trace_ctu = crate::trace::enabled("OC_CTU");
     // Tiles change the order in which coding tree blocks are visited and make
     // samples from another tile unavailable for prediction (H.265 6.5.2 and
     // 8.4.2). `tile_order` lists the addresses in tile scan order; without
     // tiles it is the identity over the picture.
-    let (column_bd, row_bd) = if pps.tiles_enabled {
-        pps.tile_layout(wctb as u32, sps.pic_height_in_ctbs())
-    } else {
-        (Vec::new(), Vec::new())
-    };
     let mut tile_order: Vec<usize> = Vec::new();
     if pps.tiles_enabled {
         for ty in 0..row_bd.len() {
@@ -732,38 +765,128 @@ fn decode_slice(
                 }
             }
         }
-        tile_order.retain(|&a| a >= sh.segment_address as usize && a < n);
     } else {
-        tile_order.extend(sh.segment_address as usize..n);
+        tile_order.extend(0..n);
     }
-    // A slice segment covers a contiguous run of coding tree blocks in tile
-    // scan order, starting at slice_segment_address; end_of_slice_segment_flag
-    // terminates it.
+    // A slice segment covers the run of coding tree blocks from
+    // slice_segment_address up to but not including the address of the next
+    // segment, in tile scan order. `end_of_slice_segment_flag` normally stops
+    // the loop first; the `next_addr` bound also guards against running past
+    // the segment when the flag is missing.
     let mut next_addr = sh.segment_address as usize;
+    // Number of tile-grid columns, needed to index entry points by tile.
+    let tiles_across = column_bd.len().max(1);
+    // Index of the tile holding slice_segment_address: entry points only exist
+    // for the other tiles of this segment, in tile order.
+    let start_tile = if pps.tiles_enabled {
+        pps.tile_of(wctb as u32, &column_bd, &row_bd, sh.segment_address) as usize
+    } else {
+        0
+    };
+    // Trim the walk to the segment. Both lists start at the tile holding
+    // slice_segment_address: tile scan order is contiguous there, so its first
+    // entry is slice_segment_address itself.
+    let (tile_order, after) = if pps.tiles_enabled {
+        let base = pps.tile_origin(
+            wctb as u32,
+            &column_bd,
+            &row_bd,
+            (start_tile % tiles_across) as u32,
+            (start_tile / tiles_across) as u32,
+        ) as usize;
+        let at = tile_order
+            .iter()
+            .position(|&a| a == base)
+            .ok_or(Error::Decode("slice_segment_address is outside the picture"))?;
+        let mut tail = tile_order.split_off(at);
+        // The coding tree block after the segment is the first one of the
+        // next tile, unless the segment ends with the picture.
+        let mut cbs = 0usize;
+        for t in start_tile..start_tile + sh.num_entry_point_offsets as usize + 1 {
+            if t >= ntiles {
+                break;
+            }
+            cbs += column_bd[t % tiles_across] as usize * row_bd[t / tiles_across] as usize;
+        }
+        let after = tail.get(cbs).copied().unwrap_or(n);
+        // H.265 7.4.7.1: with tiles and without wavefronts
+        // num_entry_point_offsets is the number of tiles in the segment minus
+        // one, so the segment cannot hold more tiles than that.
+        if !wpp {
+            tail.truncate(cbs);
+        }
+        (tail, after)
+    } else {
+        (tile_order.split_off(sh.segment_address as usize), n)
+    };
+    debug_assert_eq!(tile_order.first().copied(), Some(sh.segment_address as usize));
     for (idx, &addr) in tile_order.iter().enumerate() {
         let x = (addr % wctb) * ctb;
         let y = (addr / wctb) * ctb;
         // Mark the CTB before decoding it so neighbours decoded later can
         // tell whether they belong to this slice segment.
         d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| info.slice_id[i] = slice_id);
-        if wpp && addr % wctb == 0 {
-            // Wavefront entry points are indexed by picture row, which is the
-            // same index within a tile column.
-            let row = addr / wctb;
-            let start = *row_starts
-                .get(row)
-                .ok_or(Error::Cabac("missing wavefront entry point"))?;
-            if crate::trace::enabled("OC_CTU") {
-                eprintln!("WPPROW {} start {} bytes {:02x?}", row, start, &rbsp[start.min(rbsp.len()-1)..(start+6).min(rbsp.len())]);
-            }
-            if let Some(models) = saved_models {
-                if !crate::trace::enabled("OC_WPPNOWCTX") {
-                    d.models = models;
-                    if crate::trace::enabled("OC_CTU") {
-                        eprintln!("WPPCTX row {} state {} mps {}", row, d.models[0].state, d.models[0].mps);
-                    }
+        // Tiles start their own CABAC substream at the first row of the tile,
+        // with fresh contexts (H.265 9.3.1). A segment may hold several whole
+        // tiles; the entry points cover the tiles after the one holding
+        // slice_segment_address.
+        let new_tile = pps.tiles_enabled
+            && idx > 0
+            && pps.tile_of(wctb as u32, &column_bd, &row_bd, addr as u32)
+                != pps.tile_of(wctb as u32, &column_bd, &row_bd, tile_order[idx - 1] as u32);
+        if new_tile {
+            let tile = pps.tile_of(wctb as u32, &column_bd, &row_bd, addr as u32) as usize;
+            let tile_row = tile / tiles_across;
+            // WPP adds one entry point per row of every tile; tiles alone add
+            // one per tile of the segment after the first.
+            let slot = if wpp {
+                tile_row * tiles_across + tile
+            } else {
+                tile - start_tile
+            };
+            if slot > 0 {
+                let start = *entry_starts
+                    .get(slot)
+                    .ok_or(Error::Cabac("missing tile entry point"))?;
+                let at = to_rbsp(&start);
+                d.cabac = CabacDecoder::new(&rbsp[at.min(rbsp.len() - 1)..]);
+                d.models = init_contexts(init_type, slice_qp);
+                if crate::trace::enabled("OC_CTU") {
+                    eprintln!("TILE {} slot {} start {} rbsp {}", tile, slot, start, at);
                 }
-                d.cabac = CabacDecoder::new(&rbsp[start.min(rbsp.len() - 1)..]);
+            }
+        }
+        if wpp && addr % wctb == 0 {
+            // Within a slice segment the wavefront entry points are indexed by
+            // tile row, then by the tile column counted from the segment's
+            // first tile.
+            let row = addr / wctb;
+            let tile = pps.tile_of(wctb as u32, &column_bd, &row_bd, addr as u32) as usize;
+            let tile_row = if pps.tiles_enabled { tile / tiles_across } else { 0 };
+            let slot = if pps.tiles_enabled {
+                tile_row * tiles_across + tile
+            } else {
+                row
+            };
+            let escaped = *entry_starts
+                .get(slot)
+                .ok_or(Error::Cabac("missing wavefront entry point"))?;
+            let start = to_rbsp(&escaped);
+            if crate::trace::enabled("OC_CTU") {
+                eprintln!("WPPROW {} slot {} start {} bytes {:02x?}", row, slot, start, &rbsp[start.min(rbsp.len()-1)..(start+6).min(rbsp.len())]);
+            }
+            // A tile boundary already switched the engine and reset the
+            // contexts, so the wavefront state only applies mid-tile.
+            if !new_tile {
+                if let Some(models) = saved_models {
+                    if !crate::trace::enabled("OC_WPPNOWCTX") {
+                        d.models = models;
+                        if crate::trace::enabled("OC_CTU") {
+                            eprintln!("WPPCTX row {} state {} mps {}", row, d.models[0].state, d.models[0].mps);
+                        }
+                    }
+                    d.cabac = CabacDecoder::new(&rbsp[start.min(rbsp.len() - 1)..]);
+                }
             }
         }
         if trace_ctu {
@@ -777,11 +900,17 @@ fn decode_slice(
         if trace_ctu {
             eprintln!("  end_of_slice {} bit {}", end, d.cabac.bit_position());
         }
-        next_addr = tile_order.get(idx + 1).copied().unwrap_or(n);
+        // The next segment continues at this block's successor in tile scan
+        // order, which is not `addr + 1` once tiles are in use. Without tiles
+        // the order is raster, so the two agree. A segment that stops at a
+        // tile boundary leaves `after` pointing at the next tile's first
+        // block.
+        next_addr = if pps.tiles_enabled && idx + 1 == tile_order.len() {
+            after
+        } else {
+            tile_order.get(idx + 1).copied().unwrap_or(after)
+        };
         if end != 0 {
-            // A slice ends here, so the next segment continues at the block
-            // after this one in tile scan order.
-            next_addr = addr + 1;
             break;
         }
         // With wavefront parallel processing every CTB row is its own CABAC

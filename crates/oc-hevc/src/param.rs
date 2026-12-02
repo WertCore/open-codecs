@@ -473,54 +473,104 @@ pub fn parse_st_ref_pic_set(
     sets: &[ShortTermRps],
 ) -> Result<ShortTermRps> {
     let mut rps = ShortTermRps::default();
+    // H.265 7.3.7: the prediction flag is never present in the first set.
     let inter_pred = idx != 0 && r.flag()?;
     if inter_pred {
-        let delta_idx = if idx == num_sets as usize { r.ue()?.saturating_add(1) } else { 1 };
-        r.flag()?;
-        let ref_idx = idx.checked_sub(delta_idx as usize).ok_or(Error::InvalidParameterSet("bad rps delta"))?;
-        let reference = sets.get(ref_idx).ok_or(Error::InvalidParameterSet("bad rps reference"))?.clone();
+        // Only the set coded in the slice header (index num_short_term_ref_pic_sets)
+        // can name the set it predicts from; the others always use the previous one.
+        let delta_idx = if idx == num_sets as usize {
+            r.ue()?.saturating_add(1)
+        } else {
+            1
+        };
+        let delta_rps_sign = r.flag()?;
+        let abs_delta_rps_minus1 = r.ue()?;
+        if abs_delta_rps_minus1 > 32767 {
+            return Err(Error::InvalidParameterSet("bad abs_delta_rps_minus1"));
+        }
+        let abs_delta_rps = abs_delta_rps_minus1.saturating_add(1) as i32;
+        let delta_rps = if delta_rps_sign { -abs_delta_rps } else { abs_delta_rps };
+        let ref_idx = idx
+            .checked_sub(delta_idx as usize)
+            .ok_or(Error::InvalidParameterSet("bad rps delta"))?;
+        let reference = sets
+            .get(ref_idx)
+            .ok_or(Error::InvalidParameterSet("bad rps reference"))?
+            .clone();
 
-        let mut deltas: Vec<(i32, bool)> = Vec::new();
-        let mut last = 0i32;
-        let mut used_neg = 0u32;
-        for i in 0..reference.num_negative_pics as usize {
-            let used = r.flag()?;
-            let delta = if r.flag()? { r.ue()? as i32 } else { 1 };
-            last -= delta;
-            deltas.push((last, used));
-            let _ = i;
-            if used {
-                used_neg += 1;
+        // H.265 7.3.7: one used_by_curr_pic_flag per delta POC of the reference
+        // set plus one for the current picture. When the flag is 0 a following
+        // use_delta_flag decides whether the entry survives the prediction.
+        let n = reference.num_delta_pocs() as usize;
+        let mut used = vec![false; n + 1];
+        let mut keep = vec![false; n + 1];
+        for j in 0..=n {
+            used[j] = r.flag()?;
+            keep[j] = if used[j] { true } else { r.flag()? };
+        }
+        let num_neg = reference.num_negative_pics as usize;
+        // Lists hold distances relative to the current picture, so prediction
+        // shifts every inherited entry by DeltaRPS (H.265 7-59 and 7-60).
+        // `delta_poc_s0` and `delta_poc_s1` store unsigned magnitudes, so the
+        // earlier side is negated before the shift.
+        let s0 = &reference.delta_poc_s0;
+        let s1 = &reference.delta_poc_s1;
+        // List 0 holds the earlier pictures, ordered from the current one
+        // outwards; list 1 the later ones in the same order.
+        let mut new_s0: Vec<i32> = Vec::new();
+        let mut new_used0: Vec<bool> = Vec::new();
+        // Later side of the reference set first, from far to near, then the
+        // picture at POC 0, then the earlier side from near to far.
+        for j in (0..s1.len()).rev() {
+            let d = s1[j] + delta_rps;
+            if d < 0 && keep[num_neg + j] {
+                new_s0.push(-d);
+                new_used0.push(used[num_neg + j]);
             }
         }
-        let mut used_pos = 0u32;
-        let mut last_pos = 0i32;
-        for _ in 0..reference.num_positive_pics as usize {
-            let used = r.flag()?;
-            let delta = if r.flag()? { r.ue()? as i32 } else { 1 };
-            last_pos += delta;
-            deltas.push((last_pos, used));
-            if used {
-                used_pos += 1;
+        if delta_rps < 0 && keep[n] {
+            new_s0.push(-delta_rps);
+            new_used0.push(used[n]);
+        }
+        for j in 0..s0.len() {
+            let d = -s0[j] + delta_rps;
+            if d < 0 && keep[j] {
+                new_s0.push(-d);
+                new_used0.push(used[j]);
             }
         }
-        for (poc, used) in deltas {
-            if poc < 0 {
-                rps.delta_poc_s0.push(-poc);
-                rps.used_s0.push(used);
-            } else {
-                rps.delta_poc_s1.push(poc);
-                rps.used_s1.push(used);
+        let mut new_s1: Vec<i32> = Vec::new();
+        let mut new_used1: Vec<bool> = Vec::new();
+        for j in (0..s0.len()).rev() {
+            let d = -s0[j] + delta_rps;
+            if d > 0 && keep[j] {
+                new_s1.push(d);
+                new_used1.push(used[j]);
             }
         }
-        rps.num_negative_pics = used_neg;
-        rps.num_positive_pics = used_pos;
-        // Keep the full delta lists so POC derivation works; counts above follow the spec.
+        if delta_rps > 0 && keep[n] {
+            new_s1.push(delta_rps);
+            new_used1.push(used[n]);
+        }
+        for j in 0..s1.len() {
+            let d = s1[j] + delta_rps;
+            if d > 0 && keep[num_neg + j] {
+                new_s1.push(d);
+                new_used1.push(used[num_neg + j]);
+            }
+        }
+        rps.delta_poc_s0 = new_s0;
+        rps.used_s0 = new_used0;
+        rps.delta_poc_s1 = new_s1;
+        rps.used_s1 = new_used1;
         rps.num_negative_pics = rps.delta_poc_s0.len() as u32;
         rps.num_positive_pics = rps.delta_poc_s1.len() as u32;
     } else {
         let num_negative = r.ue()?;
         let num_positive = r.ue()?;
+        if std::env::var_os("OC_SEGDBG").is_some() {
+            eprintln!("RPS direct idx {} neg {} pos {}", idx, num_negative, num_positive);
+        }
         if num_negative > 16 || num_positive > 16 {
             return Err(Error::InvalidParameterSet("too many short term ref pics"));
         }

@@ -412,6 +412,14 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             "short term RPS",
             &format!("{} set(s), max POC LSB bits {}", sps.num_short_term_ref_pic_sets, sps.log2_max_poc_lsb),
         );
+        if std::env::var_os("OC_RPS").is_some() {
+            for (i, set) in sps.st_rps.iter().enumerate() {
+                eprintln!(
+                    "rps[{}] neg {:?} used {:?} pos {:?} used {:?}",
+                    i, set.delta_poc_s0, set.used_s0, set.delta_poc_s1, set.used_s1
+                );
+            }
+        }
         field(
             "DPB (max buffering / reorder)",
             &format!(

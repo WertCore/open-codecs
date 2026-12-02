@@ -193,11 +193,19 @@ impl SliceHeader {
             }
 
             if sps.long_term_ref_pics_present {
+                // H.265 7.3.6.1: num_long_term_sps is always present when long
+                // term references are enabled, even with no entries in the SPS,
+                // and only num_long_term_pics counts what follows.
+                let num_long_term_sps = if sps.num_long_term_ref_pics_sps > 0 {
+                    r.ue()?
+                } else {
+                    0
+                };
                 let num_long_term = r.ue()?;
                 let lt_bits = ceil_log2(sps.num_long_term_ref_pics_sps);
-                for _ in 0..num_long_term {
+                for i in 0..(num_long_term_sps + num_long_term) {
                     let mut lt = LongTermRef::default();
-                    if sps.num_long_term_ref_pics_sps > 0 {
+                    if i < num_long_term_sps {
                         let idx = r.u(lt_bits)? as usize;
                         if let (Some(poc), Some(used)) = (
                             sps.lt_ref_pic_poc_lsb.get(idx),
@@ -230,6 +238,12 @@ impl SliceHeader {
             }
         }
 
+        if std::env::var_os("OC_SEGDBG").is_some() {
+            eprintln!(
+                "  HP first {} pps {} type {:?} poc {} sps_rps_num {}",
+                h.first_slice_segment, h.pps_id, h.slice_type, h.poc_lsb, sps.num_short_term_ref_pic_sets
+            );
+        }
         // H.265 7.3.6.1: the reference index, list modification, weighted
         // prediction and merge candidate syntax is only present for P and B
         // slices, never for I slices (including IRAP pictures).
@@ -245,18 +259,31 @@ impl SliceHeader {
             h.num_ref_idx_l0 = num_ref_l0;
             h.num_ref_idx_l1 = num_ref_l1;
 
-            if pps.lists_modification_present {
+            // H.265 7.3.6.1: list modification is only coded when more than one
+            // picture is available; with a single reference the flag is absent.
+            let num_poc_total_curr = h
+                .short_term_rps
+                .as_ref()
+                .map(|set| {
+                    set.used_s0.iter().filter(|u| **u).count()
+                        + set.used_s1.iter().filter(|u| **u).count()
+                })
+                .unwrap_or(0)
+                + h.long_term_refs.iter().filter(|lt| lt.used).count();
+            if pps.lists_modification_present && num_poc_total_curr > 1 {
                 let l0_flag = r.flag()?;
                 if l0_flag {
+                    let bits = ceil_log2(num_poc_total_curr as u32);
                     for _ in 0..num_ref_l0 {
-                        h.list_modification_l0.push(r.u(ceil_log2(num_ref_l0))?);
+                        h.list_modification_l0.push(r.u(bits)?);
                     }
                 }
                 if h.slice_type == SliceType::B {
                     let l1_flag = r.flag()?;
                     if l1_flag {
+                        let bits = ceil_log2(num_poc_total_curr as u32);
                         for _ in 0..num_ref_l1 {
-                            h.list_modification_l1.push(r.u(ceil_log2(num_ref_l1))?);
+                            h.list_modification_l1.push(r.u(bits)?);
                         }
                     }
                 }
@@ -291,6 +318,9 @@ impl SliceHeader {
                 )?);
             }
             h.max_num_merge_cand = 5u32.saturating_sub(r.ue()?);
+            if std::env::var_os("OC_SEGDBG").is_some() {
+                eprintln!("  HP merge cands {} bit {}", h.max_num_merge_cand, r.bit_pos());
+            }
             if h.max_num_merge_cand == 0 {
                 return Err(Error::Unsupported("zero merge candidates"));
             }
