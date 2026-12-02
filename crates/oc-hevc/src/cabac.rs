@@ -258,7 +258,8 @@ mod tests {
     #[test]
     fn state_machine_is_monotonic() {
         for i in 0..63 {
-            assert_eq!(NEXT_MPS[i], (i + 1) as u8);
+            // H.265 table 9-45 saturates at state 62 before the final 63.
+            assert_eq!(NEXT_MPS[i], (i + 1).min(62) as u8);
         }
         assert_eq!(NEXT_LPS[63], 63);
     }

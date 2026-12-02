@@ -1,8 +1,9 @@
 //! HEVC picture decoder (H.265 clauses 7.3 and 8).
 //!
-//! The decoder reconstructs one coded picture from one or more independent
-//! slice segments.  Dependent slice segments and tiles are reported as
-//! unsupported instead of being decoded incorrectly.
+//! The decoder reconstructs one coded picture from one or more slice
+//! segments, including dependent segments that continue the previous CABAC
+//! state.  Tiles are reported as unsupported instead of being decoded
+//! incorrectly.
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
 use crate::cabac::{CabacDecoder, ContextModel};
@@ -69,6 +70,12 @@ impl Timings {
 pub struct PictureSeed {
     pic: Picture,
     sao: Vec<sao::SaoInfo>,
+    /// CABAC probabilities at the end of the last slice segment, needed by
+    /// dependent slice segments which continue the same entropy stream.
+    models: [ContextModel; NUM_CONTEXTS],
+    /// Slice identity written into the picture.  Dependent segments share the
+    /// preceding segment's id so prediction can cross their boundary.
+    slice_id: u32,
     /// First coding tree block address not yet decoded.
     next_addr: usize,
 }
@@ -241,6 +248,7 @@ impl Decoder {
             let lists = self.build_ref_lists(&sh, &sps, poc);
             let (seed, timings) = decode_slice(
                 nal, &sps, &pps, &sh, slice_qp, poc, &self.refs, &lists, None,
+                sh.segment_address + 1,
             )?;
             self.add_timings(timings);
             if seed.next_addr == 0 || seed.next_addr > ctbs {
@@ -264,12 +272,7 @@ impl Decoder {
             return Ok(None);
         }
 
-        // Dependent slice segments inherit their header and CABAC state from
-        // the previous segment; that path is not implemented yet.
-        if sh.dependent {
-            return Err(Error::Unsupported("dependent slice segment"));
-        }
-        let mut partial = self
+        let partial = self
             .partial
             .take()
             .ok_or(Error::Decode("slice segment without a first slice segment"))?;
@@ -281,26 +284,40 @@ impl Decoder {
         if sh.segment_address as usize != partial.seed.next_addr {
             return Err(Error::Decode("slice segments are not contiguous"));
         }
-        let first_sh = &partial.sh;
-        if sh.sao_luma != first_sh.sao_luma
-            || sh.sao_chroma != first_sh.sao_chroma
-            || sh.deblocking_disabled != first_sh.deblocking_disabled
-            || sh.beta_offset_div2 != first_sh.beta_offset_div2
-            || sh.tc_offset_div2 != first_sh.tc_offset_div2
-            || sh.loop_filter_across_slices != first_sh.loop_filter_across_slices
-        {
-            return Err(Error::Unsupported(
-                "filter parameters changing between slice segments",
-            ));
-        }
+        // A dependent segment carries only its address; every other header
+        // field and its CABAC probabilities are inherited.  Independent
+        // segments carry a full header but must agree on picture filters.
+        let (effective_sh, slice_qp, slice_id) = if sh.dependent {
+            let mut merged = partial.sh.clone();
+            merged.dependent = true;
+            merged.segment_address = sh.segment_address;
+            merged.header_byte_offset = sh.header_byte_offset;
+            let qp = 26 + pps.init_qp_minus26 + partial.sh.slice_qp_delta;
+            (merged, qp, partial.seed.slice_id)
+        } else {
+            let first_sh = &partial.sh;
+            if sh.sao_luma != first_sh.sao_luma
+                || sh.sao_chroma != first_sh.sao_chroma
+                || sh.deblocking_disabled != first_sh.deblocking_disabled
+                || sh.beta_offset_div2 != first_sh.beta_offset_div2
+                || sh.tc_offset_div2 != first_sh.tc_offset_div2
+                || sh.loop_filter_across_slices != first_sh.loop_filter_across_slices
+            {
+                return Err(Error::Unsupported(
+                    "filter parameters changing between slice segments",
+                ));
+            }
+            let qp = 26 + pps.init_qp_minus26 + sh.slice_qp_delta;
+            (sh.clone(), qp, sh.segment_address + 1)
+        };
 
-        let slice_qp = 26 + pps.init_qp_minus26 + sh.slice_qp_delta;
         let Partial { seed, sps, pps, sh: first_sh, lists, poc, nal_type } = partial;
         let (seed, timings) = decode_slice(
-            nal, &sps, &pps, &sh, slice_qp, poc, &self.refs, &lists, Some(seed),
+            nal, &sps, &pps, &effective_sh, slice_qp, poc, &self.refs, &lists,
+            Some(seed), slice_id,
         )?;
         self.add_timings(timings);
-        if seed.next_addr <= sh.segment_address as usize || seed.next_addr > ctbs {
+        if seed.next_addr <= effective_sh.segment_address as usize || seed.next_addr > ctbs {
             return Err(Error::Decode("slice segment covered an invalid ctb range"));
         }
         if seed.next_addr == ctbs {
@@ -537,6 +554,7 @@ fn decode_slice(
     refs: &[Picture],
     lists: &RefLists,
     seed: Option<PictureSeed>,
+    slice_id: u32,
 ) -> Result<(PictureSeed, Timings)> {
     let started = std::time::Instant::now();
     if crate::trace::enabled("OC_PICMARK") {
@@ -603,8 +621,8 @@ fn decode_slice(
     let n = wctb * sps.pic_height_in_ctbs() as usize;
     // Independent slice segments start with fresh CABAC contexts but share
     // the partially reconstructed picture and its SAO parameters.
-    let (pic, sao_buf) = match seed {
-        Some(s) => (s.pic, s.sao),
+    let (pic, sao_buf, seed_models) = match seed {
+        Some(s) => (s.pic, s.sao, Some(s.models)),
         None => {
             let mut pic = Picture::new(sps.width as usize, sps.height as usize, sps.bit_depth_luma);
             let (visible_width, visible_height) = sps.crop_window();
@@ -614,10 +632,16 @@ fn decode_slice(
             // The deblocking filter needs the reference lists to compare pictures.
             pic.ref_poc = lists.poc.clone();
             pic.lt_ref = lists.long_term.clone();
-            (pic, vec![sao::SaoInfo::default(); n])
+            (pic, vec![sao::SaoInfo::default(); n], None)
         }
     };
-    let models = init_contexts(init_type, slice_qp);
+    // A dependent slice segment continues the previous CABAC probability
+    // state; every independent segment starts from the standard tables.
+    let models = if sh.dependent {
+        seed_models.ok_or(Error::Decode("dependent slice segment without a seed"))?
+    } else {
+        init_contexts(init_type, slice_qp)
+    };
     let mut d = Dec {
         sps,
         pps,
@@ -679,7 +703,6 @@ fn decode_slice(
     // A slice segment covers a contiguous run of coding tree blocks starting
     // at slice_segment_address; end_of_slice_segment_flag terminates it.
     let mut next_addr = sh.segment_address as usize;
-    let slice_id = sh.segment_address + 1;
     for addr in sh.segment_address as usize..n {
         let x = (addr % wctb) * ctb;
         let y = (addr / wctb) * ctb;
@@ -747,6 +770,8 @@ fn decode_slice(
         PictureSeed {
             pic: d.pic,
             sao: d.sao,
+            models: d.models,
+            slice_id,
             next_addr,
         },
         timings,

@@ -148,7 +148,15 @@ impl SliceHeader {
             }
             h.segment_address = r.u(ceil_log2(pic_size_in_ctbs))?;
             if h.dependent {
-                h.header_byte_offset = (r.bit_pos() + 7) / 8;
+                // byte_alignment() is still part of a dependent header even
+                // though no other slice syntax follows the address.
+                if r.bits_left() > 0 {
+                    r.bit()?;
+                    while r.bit_pos() & 7 != 0 {
+                        r.bit()?;
+                    }
+                }
+                h.header_byte_offset = r.bit_pos() / 8;
                 return Ok(h);
             }
         }
@@ -399,4 +407,27 @@ fn parse_pred_weight_table(
         }
     }
     Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::param::{Pps, Sps};
+
+    #[test]
+    fn parses_dependent_segment_header() {
+        // TRAIL_R NAL, first=0, pps_id=0, dependent=1, address=5 (5 bits),
+        // then byte alignment.  Dependent headers stop after the address.
+        let nal = [0x02, 0x01, 0x65, 0x80];
+        let pps = Pps {
+            dependent_slice_segments_enabled: true,
+            ..Pps::default()
+        };
+        let sh = SliceHeader::parse(&nal, &Sps::default(), &pps, 20).unwrap();
+        assert!(!sh.first_slice_segment);
+        assert!(sh.dependent);
+        assert_eq!(sh.pps_id, 0);
+        assert_eq!(sh.segment_address, 5);
+        assert_eq!(sh.header_byte_offset, 4);
+    }
 }
