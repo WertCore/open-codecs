@@ -84,6 +84,13 @@ fn prediction_edge(info: &crate::picture::PicInfo, i: usize, vertical: bool) -> 
 /// Tells whether an 8 sample grid edge is filtered at all: an edge takes part
 /// in the process only when it is a transform block or a prediction block
 /// boundary (H.265 8.7.2.3).
+///
+/// TODO: on the 7K Main10 reference clip, horizontal luma edges at y % 8 == 0
+/// that sit inside a coding tree block are sometimes left unfiltered while
+/// libde265 applies the strong filter (bS 2), which shifts those samples by up
+/// to 4 and slowly drifts the reconstructed pictures.  Reconstruction is
+/// bit-exact with deblocking disabled, so the fault is in this classification
+/// rather than in prediction or residual coding.
 fn edge_marked(pic: &Picture, curr: usize, other: usize, vertical: bool) -> bool {
     let info = &pic.info;
     if info.tu_id[curr] != info.tu_id[other] {
