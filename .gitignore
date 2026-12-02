@@ -10,3 +10,7 @@ tests/clips/*.mp4
 tests/clips/*.hevc
 /temp*.yuv
 /.scratch/
+# Debug dumps occasionally written by the tracing hooks.
+/*.txt
+/*.log
+/*.yuv

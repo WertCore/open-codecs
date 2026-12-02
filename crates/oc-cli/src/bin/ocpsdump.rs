@@ -4,7 +4,17 @@ use oc_hevc::bitreader::{ebsp_to_rbsp, BitReader};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let movie = oc_mp4::open(&args[1]).expect("cannot open mp4");
+    if args.len() < 2 {
+        eprintln!("usage: ocpsdump <input.mp4>");
+        std::process::exit(2);
+    }
+    let movie = match oc_mp4::open(&args[1]) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("cannot open {}: {}", args[1], e);
+            std::process::exit(1);
+        }
+    };
     let track = movie.video_track().expect("no video track");
     let entry = track.sample_entry.clone().expect("no sample entry");
     let hvcc = entry.hvc_c.as_ref().expect("no hvcC");

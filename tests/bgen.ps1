@@ -1,5 +1,5 @@
 $ErrorActionPreference='Continue'
-$root = 'E:\open-codecs'
+$root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
 $clips = Join-Path $root 'tests\clips'
 $jobs = @(

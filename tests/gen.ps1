@@ -1,5 +1,5 @@
 $ErrorActionPreference='Continue'
-$root = 'E:\open-codecs'
+$root = Split-Path -Parent $PSScriptRoot
 $ffmpeg = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
 $dec265 = Join-Path $root '.tools\build-de265\dec265\dec265.exe'
 $ocdec = Join-Path $root 'target\release\ocdecode.exe'
