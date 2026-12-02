@@ -2074,15 +2074,25 @@ impl<'a> Dec<'a> {
             if py + j >= ph {
                 break;
             }
-            for i in 0..n {
-                if px + i >= pw {
-                    break;
+            let src = &res[j * n..j * n + n];
+            if px + n <= pw {
+                let base = (py + j) * pw + px;
+                // Row at a time, so the add runs over a contiguous slice
+                // instead of a bounds checked read and write per sample.
+                for (dst, s) in plane.data[base..base + n].iter_mut().zip(src) {
+                    *dst = (*dst as i32 + *s).clamp(0, max) as u16;
                 }
-                let v = plane.get(px + i, py + j) as i32 + res[j * n + i];
-                plane.set(px + i, py + j, v.clamp(0, max) as u16);
-                if crate::trace::enabled("OC_WATCH") && px + i == 7 && py + j == 0 {
-                    eprintln!("MARK add (7,0) c{} = {} ptr {:p}", cidx, v, plane.data.as_ptr());
+            } else {
+                for i in 0..n {
+                    if px + i >= pw {
+                        break;
+                    }
+                    let v = plane.get(px + i, py + j) as i32 + src[i];
+                    plane.set(px + i, py + j, v.clamp(0, max) as u16);
                 }
+            }
+            if crate::trace::enabled("OC_WATCH") && px <= 7 && 7 < px + n && py + j == 0 {
+                eprintln!("MARK add (7,0) c{} = {} ptr {:p}", cidx, plane.get(7, 0), plane.data.as_ptr());
             }
         }
         if crate::trace::enabled("OC_RECO") {

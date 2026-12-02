@@ -353,15 +353,24 @@ pub fn predict(
         (p.width, p.height)
     };
     let plane = pic.plane_mut(c);
+    // Copy row by row: a whole row is one slice assignment when the block is
+    // fully inside the plane, which is the common case.  The old loop did a
+    // bounds checked per sample write for every predicted sample.
     for yy in 0..n {
         if y + yy >= ph {
             break;
         }
-        for xx in 0..n {
-            if x + xx >= pw {
-                break;
+        let row = &out[yy * n..yy * n + n];
+        if x + n <= pw {
+            let base = (y + yy) * pw + x;
+            plane.data[base..base + n].copy_from_slice(row);
+        } else {
+            for xx in 0..n {
+                if x + xx >= pw {
+                    break;
+                }
+                plane.set(x + xx, y + yy, row[xx]);
             }
-            plane.set(x + xx, y + yy, out[yy * n + xx]);
         }
     }
 
