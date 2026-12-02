@@ -184,6 +184,10 @@ fn boundary_strengths(pic: &Picture, p: &Params) -> (Vec<u8>, Vec<u8>) {
 }
 /// Reads one line of the eight samples around an edge. `k` selects the line,
 /// `i` the sample: p3..p0 are at distances 4..1 on the p side.
+///
+/// Indexes the plane data directly.  `Plane::set` carries a trace hook and
+/// both accessors recompute `y * width + x`, which is far too much work for
+/// the eight samples of every line segment of every edge in the picture.
 #[allow(clippy::too_many_arguments)]
 fn gather(
     plane: &crate::picture::Plane,
@@ -194,11 +198,22 @@ fn gather(
 ) -> ([i32; 4], [i32; 4]) {
     let mut p = [0i32; 4];
     let mut q = [0i32; 4];
-    for i in 0..4 {
-        let (px, py) = if vertical { (x - 1 - i, y + k) } else { (x + k, y - 1 - i) };
-        let (qx, qy) = if vertical { (x + i, y + k) } else { (x + k, y + i) };
-        p[i] = plane.get(px, py) as i32;
-        q[i] = plane.get(qx, qy) as i32;
+    let w = plane.width;
+    let d = &plane.data;
+    if vertical {
+        // One row, so the base is computed once.
+        let row = (y + k) * w;
+        for i in 0..4 {
+            p[i] = d[row + x - 1 - i] as i32;
+            q[i] = d[row + x + i] as i32;
+        }
+    } else {
+        // A column, so every sample is on a different row.
+        let col = x + k;
+        for i in 0..4 {
+            p[i] = d[(y - 1 - i) * w + col] as i32;
+            q[i] = d[(y + i) * w + col] as i32;
+        }
     }
     (p, q)
 }
@@ -216,14 +231,27 @@ fn scatter(
     mod_q: [bool; 4],
     max: i32,
 ) {
-    for i in 0..4 {
-        if mod_p[i] {
-            let (px, py) = if vertical { (x - 1 - i, y + k) } else { (x + k, y - 1 - i) };
-            plane.set(px, py, p[i].clamp(0, max) as u16);
+    let w = plane.width;
+    let d = &mut plane.data;
+    if vertical {
+        let row = (y + k) * w;
+        for i in 0..4 {
+            if mod_p[i] {
+                d[row + x - 1 - i] = p[i].clamp(0, max) as u16;
+            }
+            if mod_q[i] {
+                d[row + x + i] = q[i].clamp(0, max) as u16;
+            }
         }
-        if mod_q[i] {
-            let (qx, qy) = if vertical { (x + i, y + k) } else { (x + k, y + i) };
-            plane.set(qx, qy, q[i].clamp(0, max) as u16);
+    } else {
+        let col = x + k;
+        for i in 0..4 {
+            if mod_p[i] {
+                d[(y - 1 - i) * w + col] = p[i].clamp(0, max) as u16;
+            }
+            if mod_q[i] {
+                d[(y + i) * w + col] = q[i].clamp(0, max) as u16;
+            }
         }
     }
 }
@@ -415,7 +443,9 @@ pub fn filter(pic: &mut Picture, p: &Params) {
     let (w4, h4) = (pic.info.width4, pic.info.height4);
     let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
     // H.265 8.7.2 filters every vertical edge of the picture before any
-    // horizontal edge, so the two directions need separate passes.
+    // horizontal edge, so the two directions need separate passes.  The
+    // vectors are reused between pictures to avoid re-growing them; a 7K
+    // picture has hundreds of thousands of edges.
     let mut edges_v: Vec<Edge> = Vec::new();
     let mut edges_h: Vec<Edge> = Vec::new();
     {
