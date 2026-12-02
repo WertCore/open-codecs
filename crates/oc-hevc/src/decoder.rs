@@ -551,7 +551,13 @@ fn decode_slice(
         }
         if end != 0 {
             if addr + 1 < n {
-                return Err(Error::Unsupported("multiple slices per picture"));
+                // Either the picture really is split over several slice
+                // segments, or the entropy decoder lost synchronisation and
+                // read a stray termination bit.
+                return Err(Error::Unsupported(
+                    "slice segment ends before the last coding tree block \
+                     (multi slice picture, or cabac desync)",
+                ));
             }
             break;
         }
@@ -805,6 +811,12 @@ impl<'a> Dec<'a> {
     fn coding_unit(&mut self, x0: usize, y0: usize, log2_cb: u32) -> Result<()> {
         let cb = 1usize << log2_cb;
         let min_log2 = self.sps.log2_min_cb;
+        // intra_split belongs to the coding unit that is being parsed: it is
+        // only meaningful for an intra unit partitioned NxN, where it forces
+        // the transform tree to split at depth zero (H.265 7.3.8.8).  Leaving
+        // it set would make the next inter unit skip its split_transform_flag
+        // and lose CABAC synchronisation.
+        self.intra_split = false;
         // H.265 7.3.8.10: cu_qp_delta_abs is coded once per quantization group,
         // at the first transform unit of the group that carries coefficients.
         let qg_shift = self.sps.log2_ctb - self.pps.diff_cu_qp_delta_depth;
