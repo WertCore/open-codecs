@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 
 fn trace_cabac() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ONCE.get_or_init(|| std::env::var("OC_CABAC").is_ok())
+    *ONCE.get_or_init(|| crate::trace::enabled("OC_CABAC"))
 }
 
 /// rangeTabLPS: next range for the least probable symbol (H.265 table 9-44).

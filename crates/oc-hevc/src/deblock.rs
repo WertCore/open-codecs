@@ -32,7 +32,7 @@ pub struct Params {
 }
 
 fn trace() -> bool {
-    std::env::var("OC_DBTRACE").is_ok()
+    crate::trace::enabled("OC_DBTRACE")
 }
 
 fn clip(a: i32, lo: i32, hi: i32) -> i32 {
@@ -162,13 +162,13 @@ fn boundary_strengths(pic: &Picture) -> (Vec<u8>, Vec<u8>) {
             let i = y4 * w4 + x4;
             if x4 > 0 && x4 % 2 == 0 {
                 vertical[i] = edge_bs(pic, i, i - 1, true);
-                if std::env::var_os("OC_BSDBG").is_some() && pic.poc == 2 && (88..120).contains(&(x4 * 4)) && y4 * 4 < 32 {
+                if crate::trace::enabled("OC_BSDBG") && pic.poc == 2 && (88..120).contains(&(x4 * 4)) && y4 * 4 < 32 {
                     eprintln!("BSDBG V {} {} bs {} pf {:?}:{:?} ri {:?}:{:?} mv {:?}:{:?} refpoc {:?}", x4 * 4, y4 * 4, vertical[i], info.pred_flag[i - 1], info.pred_flag[i], info.ref_idx[i - 1], info.ref_idx[i], info.mv[i - 1], info.mv[i], pic.ref_poc);
                 }
             }
             if y4 > 0 && y4 % 2 == 0 {
                 horizontal[i] = edge_bs(pic, i, i - w4, false);
-                if std::env::var_os("OC_BSDBG").is_some() && pic.poc == 2 && (88..120).contains(&(x4 * 4)) && y4 * 4 < 32 {
+                if crate::trace::enabled("OC_BSDBG") && pic.poc == 2 && (88..120).contains(&(x4 * 4)) && y4 * 4 < 32 {
                     eprintln!("BSDBG H {} {} tu {}:{} cbf {}:{} pred {:?}:{:?} pm {:?}:{:?} bs {}", x4 * 4, y4 * 4, info.tu_id[i - w4], info.tu_id[i], info.cbf_luma[i - w4], info.cbf_luma[i], info.pred_mode[i - w4], info.pred_mode[i], info.part_mode[i - w4], info.part_mode[i], horizontal[i]);
                 }
             }
@@ -370,7 +370,7 @@ fn filter_chroma_edge(
     for k in 0..4 {
         let (p0, p1, q0, q1) = lines[k];
         let delta = clip((((q0 - p0) * 4) + p1 - q1 + 4) >> 3, -tc, tc);
-        if std::env::var_os("OC_CHEDGE").is_some() && c == 1 && ((vertical && x == 80 && (64..=72).contains(&y)) || (!vertical && x == 72 && (64..=72).contains(&y))) {
+        if crate::trace::enabled("OC_CHEDGE") && c == 1 && ((vertical && x == 80 && (64..=72).contains(&y)) || (!vertical && x == 72 && (64..=72).contains(&y))) {
             eprintln!("CHFILT {} {} {} k{} tc {} p {} {} q {} {} delta {}", if vertical {"V"} else {"H"}, x, y, k, tc, p0, p1, q0, q1, delta);
         }
         if filter_p {
@@ -401,7 +401,7 @@ pub fn filter(pic: &mut Picture, p: &Params) {
     if trace() {
         eprintln!("PIC {}", pic.poc);
     }
-    let dbg_probe = std::env::var_os("OC_CHEDGE").is_some();
+    let dbg_probe = crate::trace::enabled("OC_CHEDGE");
     if dbg_probe {
         eprintln!("PREPROBE {} {} {} {}", pic.plane(1).get(39, 32), pic.plane(2).get(39, 32), pic.plane(1).get(40, 32), pic.plane(2).get(40, 32));
     }

@@ -334,7 +334,7 @@ impl SliceHeader {
             }
         }
 
-        if std::env::var("OC_SLH").is_ok() {
+        if crate::trace::enabled("OC_SLH") {
             eprintln!("hdr bits before alignment {} byte {}", r.bit_pos(), r.bit_pos() / 8);
         }
         // byte_alignment(): one alignment bit then zero bits to a byte boundary.
