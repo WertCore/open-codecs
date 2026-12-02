@@ -928,4 +928,165 @@ impl Pps {
     pub fn has_tiles(&self) -> bool {
         self.tiles_enabled
     }
+
+    /// Column widths and row heights of the tile grid, in coding tree blocks
+    /// (H.265 6.5.1). Returns one entry per tile column and per tile row, so
+    /// `columns.len()` and `rows.len()` are the counts from the PPS.
+    ///
+    /// The last column and row absorb the remainder of the picture, which is
+    /// why an explicit layout may list fewer widths than there are columns.
+    pub fn tile_layout(&self, pic_width_in_ctbs: u32, pic_height_in_ctbs: u32) -> (Vec<u32>, Vec<u32>) {
+        let cols = self.num_tile_columns.max(1);
+        let rows = self.num_tile_rows.max(1);
+        let mut widths = Vec::with_capacity(cols as usize);
+        let mut heights = Vec::with_capacity(rows as usize);
+        if self.uniform_spacing {
+            // Every tile gets an equal share, with the remainder going to the
+            // last column or row (H.265 6.5.1 equation 6-1).
+            let w = pic_width_in_ctbs / cols;
+            let h = pic_height_in_ctbs / rows;
+            for i in 0..cols {
+                widths.push(if i + 1 == cols { pic_width_in_ctbs - w * (cols - 1) } else { w });
+            }
+            for i in 0..rows {
+                heights.push(if i + 1 == rows { pic_height_in_ctbs - h * (rows - 1) } else { h });
+            }
+        } else {
+            let mut used_w = 0u32;
+            for &w in self.column_widths.iter().take(cols as usize - 1) {
+                widths.push(w);
+                used_w += w;
+            }
+            widths.push(pic_width_in_ctbs.saturating_sub(used_w));
+            let mut used_h = 0u32;
+            for &h in self.row_heights.iter().take(rows as usize - 1) {
+                heights.push(h);
+                used_h += h;
+            }
+            heights.push(pic_height_in_ctbs.saturating_sub(used_h));
+        }
+        (widths, heights)
+    }
+
+    /// Coding tree block address of the top left corner of tile `(col, row)`.
+    pub fn tile_origin(
+        &self,
+        pict_width_in_ctbs: u32,
+        column_bd: &[u32],
+        row_bd: &[u32],
+        col: u32,
+        row: u32,
+    ) -> u32 {
+        let x = column_bd.iter().take(col as usize).sum::<u32>();
+        let y = row_bd.iter().take(row as usize).sum::<u32>();
+        y * pict_width_in_ctbs + x
+    }
+
+    /// Coding tree block address of the tile that contains `addr`
+    /// (H.265 6.5.2), or zero when tiles are disabled.
+    pub fn tile_of(
+        &self,
+        pict_width_in_ctbs: u32,
+        column_bd: &[u32],
+        row_bd: &[u32],
+        addr: u32,
+    ) -> u32 {
+        if !self.tiles_enabled {
+            return 0;
+        }
+        let width = pict_width_in_ctbs;
+        let mut x = addr % width;
+        let mut y = addr / width;
+        let mut tile = 0u32;
+        for &w in column_bd.iter().take(column_bd.len() - 1) {
+            if x >= w {
+                x -= w;
+                tile += 1;
+            } else {
+                break;
+            }
+        }
+        for &h in row_bd.iter().take(row_bd.len() - 1) {
+            if y >= h {
+                y -= h;
+                tile += column_bd.len() as u32;
+            } else {
+                break;
+            }
+        }
+        tile
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Uniform spacing gives the remainder to the last column and row
+    /// (H.265 6.5.1). A 10x8 CTB picture split 2x2 is 5+5 by 4+4.
+    #[test]
+    fn uniform_tiles_absorb_the_remainder() {
+        let mut pps = Pps::default();
+        pps.tiles_enabled = true;
+        pps.uniform_spacing = true;
+        pps.num_tile_columns = 2;
+        pps.num_tile_rows = 2;
+        let (columns, rows) = pps.tile_layout(10, 8);
+        assert_eq!(columns, vec![5, 5]);
+        assert_eq!(rows, vec![4, 4]);
+        // A width that does not divide evenly keeps the remainder last.
+        let (columns, rows) = pps.tile_layout(11, 7);
+        assert_eq!(columns, vec![5, 6]);
+        assert_eq!(rows, vec![3, 4]);
+    }
+
+    /// An explicit layout lists all but the last column and row, and the last
+    /// one absorbs whatever is left.
+    #[test]
+    fn explicit_tiles_use_listed_widths() {
+        let mut pps = Pps::default();
+        pps.tiles_enabled = true;
+        pps.uniform_spacing = false;
+        pps.num_tile_columns = 3;
+        pps.num_tile_rows = 2;
+        pps.column_widths = vec![2, 3];
+        pps.row_heights = vec![4];
+        let (columns, rows) = pps.tile_layout(10, 9);
+        assert_eq!(columns, vec![2, 3, 5]);
+        assert_eq!(rows, vec![4, 5]);
+    }
+
+    /// Tile origin and reverse lookup must agree for every block of a
+    /// picture, which is what the tile scan order and the availability check
+    /// rely on.
+    #[test]
+    fn tile_origins_and_lookup_agree() {
+        let mut pps = Pps::default();
+        pps.tiles_enabled = true;
+        pps.uniform_spacing = true;
+        pps.num_tile_columns = 3;
+        pps.num_tile_rows = 2;
+        let (w, h) = (12u32, 8u32);
+        let (columns, rows) = pps.tile_layout(w, h);
+        let mut covered = vec![false; (w * h) as usize];
+        for ty in 0..rows.len() as u32 {
+            for tx in 0..columns.len() as u32 {
+                let origin = pps.tile_origin(w, &columns, &rows, tx, ty);
+                assert_eq!(pps.tile_of(w, &columns, &rows, origin), ty * columns.len() as u32 + tx);
+                for i in 0..rows[ty as usize] {
+                    for j in 0..columns[tx as usize] {
+                        let addr = origin + i * w + j;
+                        // Every block belongs to exactly the tile that
+                        // contains its top left corner.
+                        assert_eq!(
+                            pps.tile_of(w, &columns, &rows, addr),
+                            ty * columns.len() as u32 + tx
+                        );
+                        covered[addr as usize] = true;
+                    }
+                }
+            }
+        }
+        assert!(covered.iter().all(|&c| c), "tiles must cover the picture exactly");
+    }
 }

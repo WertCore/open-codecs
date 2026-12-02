@@ -31,6 +31,36 @@ pub struct Params {
     pub cr_qp_offset: i32,
     /// Whether the loop filter may cross a slice boundary.
     pub filter_across_slices: bool,
+    /// Whether the loop filter may cross a tile boundary.  `None` means the
+    /// picture has no tiles.
+    pub filter_across_tiles: Option<bool>,
+    /// Coded width and height in coding tree blocks, used with the tile
+    /// boundaries to decide which edges lie between tiles.
+    pub width_ctb: usize,
+    pub height_ctb: usize,
+    /// Tile column and row boundaries in coding tree blocks, excluding zero.
+    pub tile_columns: Vec<usize>,
+    pub tile_rows: Vec<usize>,
+}
+
+impl Params {
+    /// Whether the edge leaving cell `(x4, y4)` separates two tiles, when the
+    /// picture filters may not cross tile boundaries.
+    fn split_by_tile(&self, x4: usize, y4: usize, vertical: bool) -> bool {
+        match self.filter_across_tiles {
+            // Tiles are disabled, or filtering across them is allowed.
+            None | Some(true) => false,
+            Some(false) => {
+                if vertical {
+                    let x = x4; // Edge position in CTB units.
+                    self.tile_columns.iter().any(|&c| c == x)
+                } else {
+                    let y = y4;
+                    self.tile_rows.iter().any(|&r| r == y)
+                }
+            }
+        }
+    }
 }
 
 fn trace() -> bool {
@@ -90,8 +120,14 @@ fn prediction_edge(info: &crate::picture::PicInfo, i: usize, vertical: bool) -> 
 /// Tells whether an 8 sample grid edge is filtered at all: an edge takes part
 /// in the process only when it is a transform block or a prediction block
 /// boundary (H.265 8.7.2.3).
-fn edge_marked(pic: &Picture, curr: usize, other: usize, vertical: bool) -> bool {
+fn edge_marked(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: bool) -> bool {
     let info = &pic.info;
+    // H.265 8.7.2 applies the loop filter across every edge of the picture
+    // unless the slice or the tile layout forbids it. Both exclusions drop
+    // the edge before any boundary strength is derived.
+    if p.split_by_tile((curr % info.width4) * 4, (curr / info.width4) * 4, vertical) {
+        return false;
+    }
     if info.tu_id[curr] != info.tu_id[other] {
         return true;
     }
@@ -108,7 +144,7 @@ fn edge_bs(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: bool)
     if !p.filter_across_slices && info.slice_id[curr] != info.slice_id[other] {
         return 0;
     }
-    if !edge_marked(pic, curr, other, vertical) {
+    if !edge_marked(pic, p, curr, other, vertical) {
         return 0;
     }
     let intra = |i: usize| matches!(info.pred_mode[i], PRED_INTRA | PRED_PCM);

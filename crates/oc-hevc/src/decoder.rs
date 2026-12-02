@@ -582,9 +582,6 @@ fn decode_slice(
     if sps.scaling_list_enabled {
         return Err(Error::Unsupported("scaling lists"));
     }
-    if pps.tiles_enabled {
-        return Err(Error::Unsupported("tiles"));
-    }
     let init_type = match sh.slice_type {
         SliceType::I => 0,
         SliceType::P => {
@@ -711,18 +708,48 @@ fn decode_slice(
         }
     }
     let mut saved_models: Option<[ContextModel; NUM_CONTEXTS]> = None;
-    let mut row = 0usize;
     let trace_ctu = crate::trace::enabled("OC_CTU");
-    // A slice segment covers a contiguous run of coding tree blocks starting
-    // at slice_segment_address; end_of_slice_segment_flag terminates it.
+    // Tiles change the order in which coding tree blocks are visited and make
+    // samples from another tile unavailable for prediction (H.265 6.5.2 and
+    // 8.4.2). `tile_order` lists the addresses in tile scan order; without
+    // tiles it is the identity over the picture.
+    let (column_bd, row_bd) = if pps.tiles_enabled {
+        pps.tile_layout(wctb as u32, sps.pic_height_in_ctbs())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut tile_order: Vec<usize> = Vec::new();
+    if pps.tiles_enabled {
+        for ty in 0..row_bd.len() {
+            for tx in 0..column_bd.len() {
+                let base = pps.tile_origin(wctb as u32, &column_bd, &row_bd, tx as u32, ty as u32) as usize;
+                let w = column_bd[tx] as usize;
+                let h = row_bd[ty] as usize;
+                for i in 0..h {
+                    for j in 0..w {
+                        tile_order.push(base + i * wctb + j);
+                    }
+                }
+            }
+        }
+        tile_order.retain(|&a| a >= sh.segment_address as usize && a < n);
+    } else {
+        tile_order.extend(sh.segment_address as usize..n);
+    }
+    // A slice segment covers a contiguous run of coding tree blocks in tile
+    // scan order, starting at slice_segment_address; end_of_slice_segment_flag
+    // terminates it.
     let mut next_addr = sh.segment_address as usize;
-    for addr in sh.segment_address as usize..n {
+    for (idx, &addr) in tile_order.iter().enumerate() {
         let x = (addr % wctb) * ctb;
         let y = (addr / wctb) * ctb;
         // Mark the CTB before decoding it so neighbours decoded later can
         // tell whether they belong to this slice segment.
         d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| info.slice_id[i] = slice_id);
         if wpp && addr % wctb == 0 {
+            // Wavefront entry points are indexed by picture row, which is the
+            // same index within a tile column.
+            let row = addr / wctb;
             let start = *row_starts
                 .get(row)
                 .ok_or(Error::Cabac("missing wavefront entry point"))?;
@@ -738,7 +765,6 @@ fn decode_slice(
                 }
                 d.cabac = CabacDecoder::new(&rbsp[start.min(rbsp.len() - 1)..]);
             }
-            row += 1;
         }
         if trace_ctu {
             eprintln!("ctu {} ({},{}) bit {} byte {}", addr, x, y, d.cabac.bit_position(), d.cabac.byte_position());
@@ -751,16 +777,19 @@ fn decode_slice(
         if trace_ctu {
             eprintln!("  end_of_slice {} bit {}", end, d.cabac.bit_position());
         }
-        next_addr = addr + 1;
+        next_addr = tile_order.get(idx + 1).copied().unwrap_or(n);
         if end != 0 {
+            // A slice ends here, so the next segment continues at the block
+            // after this one in tile scan order.
+            next_addr = addr + 1;
             break;
         }
         // With wavefront parallel processing every CTB row is its own CABAC
         // substream.  The row ends with an explicit one bit before the next
         // entry point, which is distinct from end_of_slice_segment_flag.
+        let next = tile_order.get(idx + 1).copied();
         if wpp
-            && addr + 1 < n
-            && (addr + 1) / wctb != addr / wctb
+            && next.is_some_and(|a| a / wctb != addr / wctb)
             && d.terminate() == 0
         {
             return Err(Error::Cabac("missing end_of_substream_one_bit"));
@@ -814,6 +843,32 @@ fn finish_picture(
         cb_qp_offset: pps.cb_qp_offset,
         cr_qp_offset: pps.cr_qp_offset,
         filter_across_slices: sh.loop_filter_across_slices,
+        filter_across_tiles: if pps.tiles_enabled {
+            Some(pps.loop_filter_across_tiles)
+        } else {
+            None
+        },
+        width_ctb: sps.pic_width_in_ctbs() as usize,
+        height_ctb: sps.pic_height_in_ctbs() as usize,
+        tile_columns: {
+            let (columns, _) = pps.tile_layout(sps.pic_width_in_ctbs(), sps.pic_height_in_ctbs());
+            columns
+                .iter()
+                .scan(0usize, |acc, &w| {
+                    *acc += w as usize;
+                    Some(*acc)
+                })
+                .collect::<Vec<_>>()
+        },
+        tile_rows: {
+            let (_, rows) = pps.tile_layout(sps.pic_width_in_ctbs(), sps.pic_height_in_ctbs());
+            rows.iter()
+                .scan(0usize, |acc, &h| {
+                    *acc += h as usize;
+                    Some(*acc)
+                })
+                .collect::<Vec<_>>()
+        },
     };
     let mut timings = Timings::default();
     if deblock && !crate::trace::enabled("OC_NODEBLOCK") {
@@ -929,7 +984,24 @@ impl<'a> Dec<'a> {
             return false;
         }
         let info = &self.pic.info;
-        info.slice_id[info.index(x, y)] == info.slice_id[info.index(nx, ny)]
+        if info.slice_id[info.index(x, y)] != info.slice_id[info.index(nx, ny)] {
+            return false;
+        }
+        // With tiles, a sample in another tile is unavailable even inside the
+        // same slice (H.265 8.4.2). Both cells are picture-absolute here.
+        if self.pps.tiles_enabled {
+            let wctb = self.sps.pic_width_in_ctbs() as u32;
+            let ctb = self.sps.ctb_size() as usize;
+            let (column_bd, row_bd) = self.pps.tile_layout(wctb, self.sps.pic_height_in_ctbs());
+            let a = (y / ctb) as u32 * wctb + (x / ctb) as u32;
+            let b = (ny / ctb) as u32 * wctb + (nx / ctb) as u32;
+            if self.pps.tile_of(wctb, &column_bd, &row_bd, a)
+                != self.pps.tile_of(wctb, &column_bd, &row_bd, b)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Reads the sample adaptive offset parameters of one coding tree block
