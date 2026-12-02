@@ -53,7 +53,7 @@ fn chroma_qp_420(qp: i32) -> i32 {
 /// side is the boundary of a prediction block (H.265 8.7.2.2).
 fn prediction_edge(info: &crate::picture::PicInfo, i: usize, vertical: bool) -> bool {
     use crate::decoder::{
-        PART_2NXND, PART_2NXNU, PART_NLX2N, PART_NRX2N, PART_NX2N, PART_NXN,
+        PART_2NXND, PART_2NXNU, PART_2NXN, PART_NLX2N, PART_NRX2N, PART_NX2N, PART_NXN,
     };
     let x = (i % info.width4) * 4;
     let y = (i / info.width4) * 4;
@@ -73,7 +73,11 @@ fn prediction_edge(info: &crate::picture::PicInfo, i: usize, vertical: bool) -> 
     } else {
         let off = y & (cb - 1);
         match part {
-            PART_NXN => off == cb / 2,
+            // 2NxN splits a coding unit horizontally, so its prediction
+            // boundary is the horizontal line through the middle.  Leaving it
+            // out makes the edge look like the inside of a transform block,
+            // which suppresses filtering and shifts those samples.
+            PART_NXN | PART_2NXN => off == cb / 2,
             PART_2NXNU => off == cb / 4,
             PART_2NXND => off == 3 * cb / 4,
             _ => false,
@@ -84,13 +88,6 @@ fn prediction_edge(info: &crate::picture::PicInfo, i: usize, vertical: bool) -> 
 /// Tells whether an 8 sample grid edge is filtered at all: an edge takes part
 /// in the process only when it is a transform block or a prediction block
 /// boundary (H.265 8.7.2.3).
-///
-/// TODO: on the 7K Main10 reference clip, horizontal luma edges at y % 8 == 0
-/// that sit inside a coding tree block are sometimes left unfiltered while
-/// libde265 applies the strong filter (bS 2), which shifts those samples by up
-/// to 4 and slowly drifts the reconstructed pictures.  Reconstruction is
-/// bit-exact with deblocking disabled, so the fault is in this classification
-/// rather than in prediction or residual coding.
 fn edge_marked(pic: &Picture, curr: usize, other: usize, vertical: bool) -> bool {
     let info = &pic.info;
     if info.tu_id[curr] != info.tu_id[other] {
@@ -169,15 +166,9 @@ fn boundary_strengths(pic: &Picture) -> (Vec<u8>, Vec<u8>) {
             let i = y4 * w4 + x4;
             if x4 > 0 && x4 % 2 == 0 {
                 vertical[i] = edge_bs(pic, i, i - 1, true);
-                if crate::trace::enabled("OC_BSDBG") && pic.poc == 2 && (88..120).contains(&(x4 * 4)) && y4 * 4 < 32 {
-                    eprintln!("BSDBG V {} {} bs {} pf {:?}:{:?} ri {:?}:{:?} mv {:?}:{:?} refpoc {:?}", x4 * 4, y4 * 4, vertical[i], info.pred_flag[i - 1], info.pred_flag[i], info.ref_idx[i - 1], info.ref_idx[i], info.mv[i - 1], info.mv[i], pic.ref_poc);
-                }
             }
             if y4 > 0 && y4 % 2 == 0 {
                 horizontal[i] = edge_bs(pic, i, i - w4, false);
-                if crate::trace::enabled("OC_BSDBG") && pic.poc == 2 && (88..120).contains(&(x4 * 4)) && y4 * 4 < 32 {
-                    eprintln!("BSDBG H {} {} tu {}:{} cbf {}:{} pred {:?}:{:?} pm {:?}:{:?} bs {}", x4 * 4, y4 * 4, info.tu_id[i - w4], info.tu_id[i], info.cbf_luma[i - w4], info.cbf_luma[i], info.pred_mode[i - w4], info.pred_mode[i], info.part_mode[i - w4], info.part_mode[i], horizontal[i]);
-                }
             }
         }
     }
