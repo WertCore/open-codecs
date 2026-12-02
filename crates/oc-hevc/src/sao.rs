@@ -7,6 +7,9 @@
 
 use crate::picture::Picture;
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
 /// Sample adaptive offset parameters of one coding tree block.
 #[derive(Clone, Copy, Default)]
 pub struct SaoInfo {
@@ -41,6 +44,103 @@ impl SaoInfo {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx2_available() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn band_chunk_avx2(
+    source: &[u16],
+    dst: &mut [u16],
+    base: usize,
+    shift: i32,
+    first: usize,
+    offsets: &[i32; 4],
+    max: i32,
+    bypass: &[bool; 16],
+) {
+    let vp = _mm256_loadu_si256(source.as_ptr().add(base) as *const __m256i);
+    let bands = _mm256_and_si256(
+        _mm256_sra_epi16(vp, _mm_cvtsi32_si128(shift)),
+        _mm256_set1_epi16(31),
+    );
+    let mut result = vp;
+    for k in 0..4 {
+        if offsets[k] == 0 {
+            continue;
+        }
+        let target = _mm256_set1_epi16(((k + first) & 31) as i16);
+        let mask = _mm256_cmpeq_epi16(bands, target);
+        let add = _mm256_and_si256(mask, _mm256_set1_epi16(offsets[k] as i16));
+        result = _mm256_add_epi16(result, add);
+    }
+    let zero = _mm256_set1_epi16(0);
+    let limit = _mm256_set1_epi16(max as i16);
+    result = _mm256_min_epi16(_mm256_max_epi16(result, zero), limit);
+
+    let mut blend = [0i16; 16];
+    for (i, flag) in bypass.iter().enumerate() {
+        blend[i] = if *flag { 0 } else { -1 };
+    }
+    let mask = _mm256_loadu_si256(blend.as_ptr() as *const __m256i);
+    result = _mm256_blendv_epi8(vp, result, mask);
+    _mm256_storeu_si256(dst.as_mut_ptr().add(base) as *mut __m256i, result);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn edge_chunk_avx2(
+    dst: &mut [u16],
+    base: usize,
+    p: [i16; 16],
+    a: [i16; 16],
+    b: [i16; 16],
+    valid: [bool; 16],
+    bypass: [bool; 16],
+    table: &[i32; 5],
+    max: i32,
+) {
+    let vp = _mm256_loadu_si256(p.as_ptr() as *const __m256i);
+    let va = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
+    let vb = _mm256_loadu_si256(b.as_ptr() as *const __m256i);
+    // cmpgt returns all ones or zero; subtracting the two comparisons gives
+    // the same -1 / 0 / +1 sign function as the scalar path.
+    // cmpgt yields -1 for true, so subtract in the opposite order to obtain
+    // sign(p - neighbour) = +1 / 0 / -1.
+    let s1 = _mm256_sub_epi16(
+        _mm256_cmpgt_epi16(va, vp),
+        _mm256_cmpgt_epi16(vp, va),
+    );
+    let s2 = _mm256_sub_epi16(
+        _mm256_cmpgt_epi16(vb, vp),
+        _mm256_cmpgt_epi16(vp, vb),
+    );
+    let idx = _mm256_add_epi16(_mm256_add_epi16(s1, s2), _mm256_set1_epi16(2));
+    let mut result = vp;
+    for n in 0..5 {
+        if table[n] == 0 {
+            continue;
+        }
+        let mask = _mm256_cmpeq_epi16(idx, _mm256_set1_epi16(n as i16));
+        let add = _mm256_and_si256(mask, _mm256_set1_epi16(table[n] as i16));
+        result = _mm256_add_epi16(result, add);
+    }
+    let zero = _mm256_set1_epi16(0);
+    let limit = _mm256_set1_epi16(max as i16);
+    result = _mm256_min_epi16(_mm256_max_epi16(result, zero), limit);
+
+    let mut blend = [0i16; 16];
+    for i in 0..16 {
+        blend[i] = if valid[i] && !bypass[i] { -1 } else { 0 };
+    }
+    let mask = _mm256_loadu_si256(blend.as_ptr() as *const __m256i);
+    result = _mm256_blendv_epi8(vp, result, mask);
+    _mm256_storeu_si256(dst.as_mut_ptr().add(base) as *mut __m256i, result);
+}
+
 /// Applies the sample adaptive offset to every coding tree block of a picture.
 ///
 /// `infos` holds one entry per coding tree block in raster scan order, and
@@ -67,6 +167,12 @@ pub fn apply(
     let bypass_at = |x: usize, y: usize| -> bool {
         bypass[(y / 4) * width4 + x / 4] != 0
     };
+    // Keep the scalar path when tracing individual samples so Plane::set can
+    // report them; release builds compile watch_target() to None.
+    #[cfg(target_arch = "x86_64")]
+    let use_simd = avx2_available() && crate::trace::watch_target().is_none();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_simd = false;
     // Input of the filter: the picture as it stands after deblocking.
     let input = [pic.y.clone(), pic.u.clone(), pic.v.clone()];
     for c in 0..3 {
@@ -107,9 +213,51 @@ pub fn apply(
                     info.offsets[c][3],
                 ];
                 for j in 0..ch {
-                    for i in 0..cw {
+                    let y = y0 + j;
+                    let mut i = 0usize;
+                    while i < cw {
+                        #[cfg(target_arch = "x86_64")]
+                        if use_simd && i + 16 <= cw {
+                            let mut pv = [0i16; 16];
+                            let mut av = [0i16; 16];
+                            let mut bv = [0i16; 16];
+                            let mut valid = [true; 16];
+                            let mut byp = [false; 16];
+                            for k in 0..16 {
+                                let x = x0 + i + k;
+                                pv[k] = source.get(x, y) as i16;
+                                byp[k] = bypass_at(x << sub, y << sub);
+                                let luma_id = slice_id[((y << sub) / 4) * width4 + ((x << sub) / 4)];
+                                for n in 0..2 {
+                                    let xs = x as isize + h[n];
+                                    let ys = y as isize + v[n];
+                                    let mut ok = xs >= 0 && ys >= 0 && xs < pw as isize && ys < ph as isize;
+                                    if ok && !filter_across_slices {
+                                        let nx = (xs as usize) << sub;
+                                        let ny = (ys as usize) << sub;
+                                        ok = slice_id[(ny / 4) * width4 + (nx / 4)] == luma_id;
+                                    }
+                                    if !ok {
+                                        valid[k] = false;
+                                        continue;
+                                    }
+                                    let value = source.get(xs as usize, ys as usize) as i16;
+                                    if n == 0 { av[k] = value } else { bv[k] = value }
+                                }
+                            }
+                            unsafe {
+                                edge_chunk_avx2(
+                                    &mut dst.data,
+                                    y * pw + x0 + i,
+                                    pv, av, bv, valid, byp, &table, max,
+                                );
+                            }
+                            i += 16;
+                            continue;
+                        }
                         let (x, y) = (x0 + i, y0 + j);
                         if bypass_at(x << sub, y << sub) {
+                            i += 1;
                             continue;
                         }
                         let mut outside = false;
@@ -134,6 +282,7 @@ pub fn apply(
                             }
                         }
                         if outside {
+                            i += 1;
                             continue;
                         }
                         let p = source.get(x, y) as i32;
@@ -143,6 +292,7 @@ pub fn apply(
                         if off != 0 {
                             dst.set(x, y, (p + off).clamp(0, max) as u16);
                         }
+                        i += 1;
                     }
                 }
             } else {
@@ -154,9 +304,37 @@ pub fn apply(
                     band_table[(k + first) & 31] = k as i32 + 1;
                 }
                 for j in 0..ch {
-                    for i in 0..cw {
+                    let y = y0 + j;
+                    let mut i = 0usize;
+                    while i < cw {
+                        #[cfg(target_arch = "x86_64")]
+                        if use_simd && i + 16 <= cw {
+                            let mut byp = [false; 16];
+                            let mut any = false;
+                            for k in 0..16 {
+                                byp[k] = bypass_at((x0 + i + k) << sub, y << sub);
+                                any |= byp[k];
+                            }
+                            if !any {
+                                unsafe {
+                                    band_chunk_avx2(
+                                        &source.data,
+                                        &mut dst.data,
+                                        y * pw + x0 + i,
+                                        shift as i32,
+                                        first,
+                                        &info.offsets[c],
+                                        max,
+                                        &byp,
+                                    );
+                                }
+                                i += 16;
+                                continue;
+                            }
+                        }
                         let (x, y) = (x0 + i, y0 + j);
                         if bypass_at(x << sub, y << sub) {
+                            i += 1;
                             continue;
                         }
                         let p = source.get(x, y) as i32;
@@ -165,6 +343,7 @@ pub fn apply(
                             let off = info.offsets[c][(band - 1) as usize];
                             dst.set(x, y, (p + off).clamp(0, max) as u16);
                         }
+                        i += 1;
                     }
                 }
             }
@@ -179,5 +358,59 @@ fn sign(v: i32) -> i32 {
         1
     } else {
         0
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_band_matches_scalar() {
+        if !avx2_available() {
+            return;
+        }
+        let source: Vec<u16> = (0..16).map(|i| 300 + i * 17).collect();
+        let mut dst = vec![0u16; 16];
+        let offsets = [1, -2, 0, 4];
+        let bypass = [false; 16];
+        unsafe {
+            band_chunk_avx2(&source, &mut dst, 0, 5, 3, &offsets, 1023, &bypass);
+        }
+        for i in 0..16 {
+            let p = source[i] as i32;
+            let band = (p >> 5).min(31) as usize;
+            let mut expected = p;
+            for k in 0..4 {
+                if (k + 3) & 31 == band {
+                    expected += offsets[k];
+                }
+            }
+            assert_eq!(dst[i], expected.clamp(0, 1023) as u16);
+        }
+    }
+
+    #[test]
+    fn avx2_edge_matches_scalar() {
+        if !avx2_available() {
+            return;
+        }
+        let p: [i16; 16] = core::array::from_fn(|i| 100 + i as i16);
+        let a: [i16; 16] = core::array::from_fn(|i| 100 + (i % 3) as i16);
+        let b: [i16; 16] = core::array::from_fn(|i| 100 + (i % 5) as i16);
+        let valid = [true; 16];
+        let bypass = [false; 16];
+        let table = [1, 2, 0, -3, 4];
+        let mut dst = vec![0u16; 16];
+        unsafe {
+            edge_chunk_avx2(&mut dst, 0, p, a, b, valid, bypass, &table, 1023);
+        }
+        for i in 0..16 {
+            let idx = (sign(p[i] as i32 - a[i] as i32)
+                + sign(p[i] as i32 - b[i] as i32)
+                + 2) as usize;
+            let expected = (p[i] as i32 + table[idx]).clamp(0, 1023) as u16;
+            assert_eq!(dst[i], expected);
+        }
     }
 }
