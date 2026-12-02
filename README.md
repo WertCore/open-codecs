@@ -8,24 +8,28 @@ to prove our output is bit-exact.
 
 | Area | State |
 |---|---|
-| HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, bit exact vs FFmpeg |
+| HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, WPP, tiles, bit exact vs FFmpeg and libde265 |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration |
+| Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | HEVC encoder | Not started |
 | Other codecs (AV1, VP9, AAC) | Not started |
 
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
-(1,581,228,000 samples over 40 frames, zero differences) and across a
-58-clip regression suite covering B-pyramids, wavefront processing, tiles
-off, CTU sizes 16/32/64, weighted prediction, AMP, intra-only, lossless and
-10-bit streams.
+(1,581,228,000 samples over 40 frames, zero differences), against libde265 on
+a 2x2 tiled 1280x720 stream (2,763,531 samples over 4 frames, zero
+differences), and across a 58-clip regression suite covering B-pyramids,
+wavefront processing, tiles off, CTU sizes 16/32/64, weighted prediction,
+AMP, intra-only, lossless and 10-bit streams.
 
 ## Layout
 
 ```
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
-crates/oc-cli    ocodecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff
+crates/oc-cli    ocodecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay
 tests/           regression suite and clip generators (PowerShell)
+install.ps1      per-user install, registers the codec with Windows
+uninstall.ps1    removes every registry key and file the install created
 ```
 
 ## Building
@@ -39,6 +43,39 @@ AVX2 pixel kernels in `oc-hevc`, each gated behind a runtime
 `is_x86_feature_detected!` check and verified against its scalar reference by
 a unit test. Non-x86_64 targets forbid `unsafe` outright.
 
+## Native playback, no conversion
+
+`ocplay` is a real player: it parses the MP4, hands the HEVC samples to our
+own decoder and blits the frames to a Win32 window with GDI. Nothing is
+transcoded, remuxed or handed to another codec implementation — the pixels
+on screen come from `oc-hevc`.
+
+```
+ocplay video.mp4                  # play in a window
+ocplay video.mp4 --frames 300     # stop after 300 frames
+```
+
+### Making Windows open the files directly
+
+`install.ps1` builds the workspace, copies the binaries to
+`%LOCALAPPDATA%\open-codecs\bin` and registers a per-user ProgID
+(`open-codecs.hevc`) plus a `Capabilities\FileAssociations` entry, so the
+player appears in **Settings ▸ Default apps** and in the Explorer *Open with*
+menu for `.hevc`, `.h265`, `.mp4` and `.m4v`.
+
+```
+powershell -ExecutionPolicy Bypass -File install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1 -OpenDefaultApps   # jump to Settings
+powershell -ExecutionPolicy Bypass -File uninstall.ps1
+```
+
+One honest caveat: since Windows 10, a file's default handler lives in
+`HKCU\...\FileExts\<ext>\UserChoice`, which is protected by a per-user hash.
+No installer can take that association silently, on purpose. What the script
+does is register the application properly so Windows offers it; picking it
+for `.mp4` is one click in **Default apps**. Opening a single file via
+Explorer's *Open with ▸ open-codecs* works immediately.
+
 ## Using the decoder
 
 ```
@@ -50,8 +87,8 @@ ocpsdump input.mp4                # PPS syntax with bit positions
 `--stats` reports per-picture stage timings and the entropy statistics:
 
 ```
-bins 0.4 M per picture, 476 ns/bin, 2.1 M bins/s
-per picture: parse 187 ms, deblock 61 ms, sao 35 ms, total 283 ms
+bins 0.5 M per picture, 368 ns/bin, 2.7 M bins/s
+per picture: parse 201 ms, deblock 21 ms, sao 36 ms, total 259 ms
 ```
 
 `bins` is decoded CABAC bins (context-coded plus bypass). It is the honest
@@ -86,31 +123,39 @@ Measured on the 7K Main 10 clip, per picture:
 
 | stage | before | after |
 |---|---|---|
-| parse (entropy + reconstruction) | 478 ms | 187 ms |
-| deblock | 84 ms | 61 ms |
-| SAO | 58 ms | 35 ms |
-| total | 621 ms | 283 ms |
+| parse (entropy + reconstruction) | 478 ms | 201 ms |
+| deblock | 84 ms | 21 ms |
+| SAO | 58 ms | 36 ms |
+| total | 621 ms | 259 ms |
 
 The reconstruction stages, not CABAC, were the bottleneck: the clip codes
-only ~0.4 M bins per picture, so entropy decoding costs about 2 ms. The
+only ~0.5 M bins per picture, so entropy decoding costs about 2 ms. The
 largest single win was the 32-point inverse transform (128 ms to 10 ms),
 which was running 65,536 `i64` multiply-accumulates per block when an `i32`
 accumulator provably suffices.
+
+Deblocking and SAO are now threaded. Deblocking splits the picture into
+8-luma-row bands and runs two passes (all vertical edges, then all
+horizontal) with `thread::scope` as the barrier, because a horizontal edge
+reads samples a vertical edge may have just written. Workers derive their
+edge parameters from the boundary-strength arrays directly instead of
+sharing a pre-built edge list — building and bucketing ~820k edges cost
+22 ms, more than the parallelism saved. SAO hands each worker an immutable
+snapshot of the deblocked planes and an exclusive destination row range.
 
 ## Known gaps
 
 Features that currently return `Unsupported` rather than decoding wrongly:
 
-* tiles
 * PCM sample coding
 * scaling lists
 * chroma formats other than 4:2:0 (4:2:2, 4:4:4)
 * separate colour planes
 
-Also missing: an encoder, threaded decoding, and a GPU backend. Parallelism
-is the most valuable next step — deblocking and SAO are independent per
-8-sample edge and per CTB respectively, so they parallelize well once the
-entropy decode (inherently serial) produces a picture.
+Also missing: an encoder, a GPU backend, and SIMD for intra angular
+prediction and the 8-tap motion compensation interpolation. Parsing and
+reconstruction now dominate the profile (~78 % of the time), so the next
+wins are there rather than in the filters.
 
 ## Licence
 
