@@ -6,6 +6,10 @@
 
 use crate::picture::{Picture, PRED_INTRA};
 
+/// Largest intra reference border: 2 * n samples on each side of a 32x32
+/// block, plus the corner sample.
+const MAX_BORDER: usize = 4 * 32 + 1;
+
 pub const PLANAR: u8 = 0;
 pub const DC: u8 = 1;
 
@@ -37,7 +41,7 @@ fn build_border(
     mode: u8,
     log2_ctb: u32,
     log2_min_tb: u32,
-) -> Vec<i32> {
+) -> [i32; MAX_BORDER] {
     let shift = Picture::shift(c);
     let plane = pic.plane(c);
     let pw = plane.width;
@@ -47,8 +51,11 @@ fn build_border(
     let n = n_luma >> shift;
     let size = 4 * n + 1;
     let off = 2 * n;
-    let mut border = vec![0i32; size];
-    let mut avail = vec![false; size];
+    // Fixed size arrays: the largest transform block is 32x32, so the border
+    // is at most 4 * 32 + 1 samples.  Keeping it on the stack avoids two heap
+    // allocations for every transform block in the picture.
+    let mut border = [0i32; MAX_BORDER];
+    let mut avail = [false; MAX_BORDER];
 
     // H.265 8.4.4.2.2: a neighbouring sample may only be used when the block
     // holding it has already been reconstructed. The decoding order of the
@@ -105,13 +112,13 @@ fn build_border(
     // nearest available one, walking from the bottom-left sample upwards and
     // then along the top row.
     let dc_val = 1i32 << (pic.bit_depth - 1);
-    let n_avail = avail.iter().filter(|a| **a).count();
+    let n_avail = avail[..size].iter().filter(|a| **a).count();
     if n_avail == 0 {
-        for v in border.iter_mut() {
+        for v in border[..size].iter_mut() {
             *v = dc_val;
         }
     } else if n_avail != size {
-        let first = match avail.iter().position(|a| *a) {
+        let first = match avail[..size].iter().position(|a| *a) {
             Some(p) => border[p],
             None => dc_val,
         };
@@ -132,7 +139,7 @@ fn build_border(
             && n == 32
             && (border[off] + border[off + 32] - 2 * border[off + 16]).abs() < (1 << (pic.bit_depth - 5))
             && (border[off] + border[off - 32] - 2 * border[off - 16]).abs() < (1 << (pic.bit_depth - 5));
-        let mut filtered = border.clone();
+        let mut filtered = border;
         if bi_int {
             for i in 1..=(2 * n - 1) {
                 filtered[off - i] = border[off] + ((i as i32 * (border[off - 2 * n] - border[off]) + 32) >> 6);
