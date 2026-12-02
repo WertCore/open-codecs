@@ -55,46 +55,181 @@ const CTX_IDX_MAP: [[u8; 80]; 3] = [
     ],
 ];
 
-/// Positions of a k x k block in diagonal scan order.
-fn diagonal(k: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::with_capacity(k * k);
-    for d in 0..(2 * k - 1) {
-        let lo = d.saturating_sub(k - 1);
-        let hi = d.min(k - 1);
-        for x in lo..=hi {
-            out.push((x, d - x));
-        }
-    }
-    out
+/// Number of scan positions of a block of the given size.
+const fn scan_len(log2_size: u32) -> usize {
+    1usize << (log2_size * 2)
 }
 
-/// Positions inside one 4x4 coefficient group, in coding order.
-fn inner(scan: u8) -> Vec<(usize, usize)> {
-    match scan {
-        SCAN_DIAG => diagonal(4),
-        SCAN_HORIZ => (0..16).map(|i| (i % 4, i / 4)).collect(),
-        _ => (0..16).map(|i| (i / 4, i % 4)).collect(),
-    }
-}
-
-/// Full scan order of a transform block: coefficient group order first, then
-/// the order inside each group.
-pub fn scan_order(log2_size: u32, scan: u8) -> Vec<(usize, usize)> {
-    let n = 1usize << log2_size;
-    let cg = n / 4;
-    let groups: Vec<(usize, usize)> = match scan {
-        SCAN_DIAG => diagonal(cg),
-        SCAN_HORIZ => (0..cg * cg).map(|i| (i % cg, i / cg)).collect(),
-        _ => (0..cg * cg).map(|i| (i / cg, i % cg)).collect(),
+/// Byte offset of one scan order inside [`SCAN_TABLE`].
+const fn scan_slot(log2_size: u32, scan: u8) -> usize {
+    // Sizes are laid out smallest first: 4x4 (16), 8x8 (64), 16x16 (256),
+    // 32x32 (1024), each with three scan types.
+    let base = match log2_size {
+        2 => 0,
+        3 => 16 * 3,
+        4 => 16 * 3 + 64 * 3,
+        5 => 16 * 3 + 64 * 3 + 256 * 3,
+        _ => return 0,
     };
-    let inside = inner(scan);
-    let mut out = Vec::with_capacity(n * n);
-    for (cx, cy) in groups {
-        for &(x, y) in inside.iter() {
-            out.push((cx * 4 + x, cy * 4 + y));
+    base + scan_len(log2_size) * scan as usize
+}
+
+const SCAN_TABLE_PAIRS: usize = (16 + 64 + 256 + 1024) * 3;
+
+/// Every scan order the decoder can need, built once at compile time.
+///
+/// Building these per transform block used to cost a `Vec` allocation and up
+/// to 1024 writes even for blocks that turned out to be empty, which is the
+/// common case in low bitrate streams.
+static SCAN_TABLE: [(u8, u8); SCAN_TABLE_PAIRS] = build_scan_table();
+
+const fn build_scan_table() -> [(u8, u8); SCAN_TABLE_PAIRS] {
+    let mut table = [(0u8, 0u8); SCAN_TABLE_PAIRS];
+    let mut log2 = 2u32;
+    while log2 <= 5 {
+        let cg = (1usize << log2) / 4;
+        let mut scan = 0u8;
+        while scan < 3 {
+            let slot = scan_slot(log2, scan);
+            let mut inside = [(0u8, 0u8); 16];
+            inner_const(scan, &mut inside);
+            // Coefficient groups in the order the scan type prescribes, and
+            // the positions inside each group in coding order.
+            let mut i = 0usize;
+            let mut g = 0usize;
+            while g < cg * cg {
+                let (gx, gy) = group_at(scan, cg, g);
+                let mut k = 0usize;
+                while k < 16 {
+                    let (ix, iy) = inside[k];
+                    table[slot + i] =
+                        ((gx * 4 + ix as usize) as u8, (gy * 4 + iy as usize) as u8);
+                    i += 1;
+                    k += 1;
+                }
+                g += 1;
+            }
+            scan += 1;
+        }
+        log2 += 1;
+    }
+    table
+}
+
+/// Position of coefficient group `g` in the traversal order of a scan type.
+const fn group_at(scan: u8, cg: usize, g: usize) -> (usize, usize) {
+    match scan {
+        0 => {
+            // Diagonal: walk anti-diagonals, each from low x to high x.
+            let mut d = 0usize;
+            let mut seen = 0usize;
+            while d < 2 * cg - 1 {
+                let lo = if d >= cg - 1 { d - (cg - 1) } else { 0 };
+                let hi = if d < cg - 1 { d } else { cg - 1 };
+                let count = hi - lo + 1;
+                if g < seen + count {
+                    let x = lo + (g - seen);
+                    return (x, d - x);
+                }
+                seen += count;
+                d += 1;
+            }
+            (0, 0)
+        }
+        1 => (g % cg, g / cg),
+        _ => (g / cg, g % cg),
+    }
+}
+
+const fn inner_const(scan: u8, out: &mut [(u8, u8); 16]) {
+    match scan {
+        0 => {
+            // diagonal
+            let mut i = 0;
+            let mut d = 0;
+            while d < 7 {
+                let lo = if d >= 3 { d - 3 } else { 0 };
+                let hi = if d < 3 { d } else { 3 };
+                let mut x = lo;
+                while x <= hi {
+                    out[i] = (x as u8, (d - x) as u8);
+                    i += 1;
+                    x += 1;
+                }
+                d += 1;
+            }
+        }
+        1 => {
+            let mut i = 0;
+            while i < 16 {
+                out[i] = ((i % 4) as u8, (i / 4) as u8);
+                i += 1;
+            }
+        }
+        _ => {
+            let mut i = 0;
+            while i < 16 {
+                out[i] = ((i / 4) as u8, (i % 4) as u8);
+                i += 1;
+            }
         }
     }
-    out
+}
+
+/// Scan order of a transform block as (x, y) pairs.
+#[inline]
+pub fn scan_order(log2_size: u32, scan: u8) -> &'static [(u8, u8)] {
+    let slot = scan_slot(log2_size, scan);
+    let len = scan_len(log2_size);
+    &SCAN_TABLE[slot..slot + len]
+}
+
+/// Reverse of [`scan_order`]: the scan index of every raster position.
+///
+/// Used to locate the last significant coefficient without walking the scan
+/// order, which used to cost up to 1024 comparisons per transform block.
+const SCAN_POS_TABLE_PAIRS: usize = 16 + 64 + 256 + 1024;
+
+static SCAN_POS: [u16; SCAN_POS_TABLE_PAIRS * 3] = build_scan_pos_table();
+
+const fn base_offset(log2_size: u32) -> usize {
+    match log2_size {
+        2 => 0,
+        3 => 16,
+        4 => 16 + 64,
+        5 => 16 + 64 + 256,
+        _ => 0,
+    }
+}
+
+const fn build_scan_pos_table() -> [u16; SCAN_POS_TABLE_PAIRS * 3] {
+    let mut table = [0u16; SCAN_POS_TABLE_PAIRS * 3];
+    let mut log2 = 2u32;
+    while log2 <= 5 {
+        let n = 1usize << log2;
+        let mut scan = 0u8;
+        while scan < 3 {
+            let order_slot = scan_slot(log2, scan);
+            let pos_slot = base_offset(log2) * 3 + n * n * scan as usize;
+            let mut i = 0usize;
+            while i < n * n {
+                let (x, y) = SCAN_TABLE[order_slot + i];
+                table[pos_slot + y as usize * n + x as usize] = i as u16;
+                i += 1;
+            }
+            scan += 1;
+        }
+        log2 += 1;
+    }
+    table
+}
+
+/// Scan index of the coefficient at (x, y) for the given block size and scan.
+#[inline]
+pub fn scan_pos(log2_size: u32, scan: u8, x: usize, y: usize) -> usize {
+    let n = 1usize << log2_size;
+    let slot = base_offset(log2_size) * 3 + n * n * scan as usize;
+    SCAN_POS[slot + y * n + x] as usize
 }
 
 fn last_sig_ctx(cidx: usize, log2_size: u32, bin: u32) -> usize {
@@ -202,24 +337,22 @@ pub fn decode(
     }
 
     let order = scan_order(log2_size, scan);
-    let mut num_coeff = 0usize;
-    for (i, &(x, y)) in order.iter().enumerate() {
-        if x == last_x && y == last_y {
-            num_coeff = i;
-            break;
-        }
-    }
+    let num_coeff = scan_pos(log2_size, scan, last_x, last_y);
     let num_last_subset = num_coeff >> 4;
     let last_pos_in_cg = num_coeff & 15;
     let (lx_cg, ly_cg) = (last_x / 4, last_y / 4);
 
-    let mut sig_group = vec![false; cg_n * cg_n];
-    let mut coeffs = vec![0i32; n * n];
+    // Fixed size scratch: a 32x32 block is the largest, so 8x8 coefficient
+    // groups and 1024 coefficients always fit.  These used to be heap
+    // allocated per transform block.
+    let mut sig_group = [false; 64];
+    let mut coeffs = [0i32; 1024];
     let mut greater1_ctx = 1usize;
     let mut any = false;
+    let mut positions = [0usize; 16];
 
     for i in (0..=num_last_subset).rev() {
-        let (cx, cy) = (order[i * 16].0 / 4, order[i * 16].1 / 4);
+        let (cx, cy) = (order[i * 16].0 as usize / 4, order[i * 16].1 as usize / 4);
         let last_subset = i == num_last_subset;
 
         let mut implicit_non_zero = false;
@@ -279,9 +412,10 @@ pub fn decode(
             cg_offset
         };
 
-        let mut positions: Vec<usize> = Vec::new();
+        let mut nb = 0usize;
         let n_end: i32 = if last_subset {
-            positions.push(last_pos_in_cg);
+            positions[0] = last_pos_in_cg;
+            nb = 1;
             last_pos_in_cg as i32 - 1
         } else {
             15
@@ -294,12 +428,14 @@ pub fn decode(
             while pos > 0 {
                 let ctx = SIG_COEFF + map[base + pos] as usize + cg_offset;
                 if rc(cabac, models, ctx) != 0 {
-                    positions.push(pos);
+                    positions[nb] = pos;
+                    nb += 1;
                 }
                 pos -= 1;
             }
-            if implicit_non_zero && positions.is_empty() {
-                positions.push(0);
+            if implicit_non_zero && nb == 0 {
+                positions[0] = 0;
+                nb = 1;
             } else {
                 let dc_offset = if i == 0 {
                     if cidx == 0 {
@@ -312,12 +448,12 @@ pub fn decode(
                 };
                 let ctx = SIG_COEFF + dc_offset;
                 if rc(cabac, models, ctx) != 0 {
-                    positions.push(0);
+                    positions[nb] = 0;
+                    nb += 1;
                 }
             }
         }
 
-        let nb = positions.len();
         if nb == 0 {
             continue;
         }
@@ -393,7 +529,7 @@ pub fn decode(
                 level = -level;
             }
             let (x, y) = order[i * 16 + pos];
-            coeffs[y * n + x] = if transquant_bypass {
+            coeffs[y as usize * n + x as usize] = if transquant_bypass {
                 // H.265 8.6.2: with the bypass the coded levels are the
                 // residual coefficients, no scaling is applied.
                 level
@@ -404,8 +540,85 @@ pub fn decode(
     }
 
     Ok(Residual {
-        coeffs,
+        // An empty block needs no coefficient buffer at all, which matters
+        // because most transform blocks in a low bitrate stream are empty.
+        coeffs: if any { Vec::from(&coeffs[..n * n]) } else { Vec::new() },
         transform_skip,
         empty: !any,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference implementation: the straightforward scan order construction.
+    fn reference_scan(log2_size: u32, scan: u8) -> Vec<(usize, usize)> {
+        let n = 1usize << log2_size;
+        let cg = n / 4;
+        let inside: Vec<(usize, usize)> = match scan {
+            0 => {
+                let mut v = Vec::new();
+                for d in 0..7usize {
+                    let lo = d.saturating_sub(3);
+                    let hi = d.min(3);
+                    for x in lo..=hi {
+                        v.push((x, d - x));
+                    }
+                }
+                v
+            }
+            1 => (0..16).map(|i| (i % 4, i / 4)).collect(),
+            _ => (0..16).map(|i| (i / 4, i % 4)).collect(),
+        };
+        let groups: Vec<(usize, usize)> = match scan {
+            0 => {
+                let mut v = Vec::new();
+                for d in 0..(2 * cg - 1) {
+                    let lo = d.saturating_sub(cg - 1);
+                    let hi = d.min(cg - 1);
+                    for x in lo..=hi {
+                        v.push((x, d - x));
+                    }
+                }
+                v
+            }
+            1 => (0..cg * cg).map(|i| (i % cg, i / cg)).collect(),
+            _ => (0..cg * cg).map(|i| (i / cg, i % cg)).collect(),
+        };
+        let mut out = Vec::new();
+        for (cx, cy) in groups {
+            for &(x, y) in inside.iter() {
+                out.push((cx * 4 + x, cy * 4 + y));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn scan_order_matches_reference() {
+        for log2 in 2..=5u32 {
+            for scan in 0..3u8 {
+                let want = reference_scan(log2, scan);
+                let got = scan_order(log2, scan);
+                assert_eq!(want.len(), got.len(), "len log2 {} scan {}", log2, scan);
+                for (i, w) in want.iter().enumerate() {
+                    assert_eq!(*w, (got[i].0 as usize, got[i].1 as usize),
+                        "log2 {} scan {} at {}", log2, scan, i);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_pos_inverts_scan_order() {
+        for log2 in 2..=5u32 {
+            for scan in 0..3u8 {
+                let order = scan_order(log2, scan);
+                for (i, &(x, y)) in order.iter().enumerate() {
+                    assert_eq!(scan_pos(log2, scan, x as usize, y as usize), i,
+                        "log2 {} scan {} pos {} ({},{})", log2, scan, i, x, y);
+                }
+            }
+        }
+    }
 }

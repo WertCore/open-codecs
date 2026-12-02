@@ -36,43 +36,144 @@ pub fn dequantize(level: i32, qp: i32, bit_depth: u32, log2_size: u32) -> i32 {
 
 /// Inverse DCT of an n x n block. coeffs holds dequantized coefficients in
 /// raster order and the result is added to the prediction in dst.
+///
+/// Both passes accumulate in `i32`.  That is provably wide enough: the basis
+/// entries are at most 90 and every input is clamped to 16 bits, so a sum of
+/// n terms is at most 32 * 90 * 32767 = 94,344,960, far below `i32::MAX`.
 pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
     debug_assert!(n == 4 || n == 8 || n == 16 || n == 32);
     let log2 = n.trailing_zeros();
     let fact = 1usize << (5 - log2);
-    let mut g = vec![0i32; n * n];
+    let mut g_buf = [0i32; 1024];
+    let g = &mut g_buf[..n * n];
 
-    // Vertical pass, 7 bit right shift.
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The SIMD path works on eight 32 bit lanes, so only 8, 16 and 32
+        // point transforms qualify; 4 point blocks keep the scalar path.
+        if n >= 8 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature was checked above.
+            unsafe {
+                idct_add_avx2(coeffs, n, fact, bit_depth, g, dst);
+            }
+            return;
+        }
+    }
+
+    idct_add_scalar(coeffs, n, fact, bit_depth, g, dst);
+}
+
+fn idct_add_scalar(
+    coeffs: &[i32],
+    n: usize,
+    fact: usize,
+    bit_depth: u32,
+    g: &mut [i32],
+    dst: &mut [i32],
+) {
+    // Vertical pass, 7 bit right shift.  g ends up transposed.
     for c in 0..n {
         for i in 0..n {
-            let mut sum = 0i64;
-            let mut any = false;
+            let mut sum = 0i32;
             for j in 0..n {
                 let v = coeffs[c + j * n];
                 if v != 0 {
-                    any = true;
-                    sum += DCT32[fact * j][i] as i64 * v as i64;
+                    sum += DCT32[fact * j][i] as i32 * v;
                 }
             }
-            let _ = any;
-            g[c + i * n] = (((sum + 64) >> 7).clamp(-32768, 32767)) as i32;
+            g[c + i * n] = ((sum + 64) >> 7).clamp(-32768, 32767);
         }
     }
 
     let post_shift = 20 - bit_depth as i32;
-    let rnd = 1i64 << (post_shift - 1);
+    let rnd = 1i32 << (post_shift - 1);
 
     // Horizontal pass, 20 - bit depth right shift.
     for y in 0..n {
         for i in 0..n {
-            let mut sum = 0i64;
+            let mut sum = 0i32;
             for j in 0..n {
                 let v = g[y * n + j];
                 if v != 0 {
-                    sum += DCT32[fact * j][i] as i64 * v as i64;
+                    sum += DCT32[fact * j][i] as i32 * v;
                 }
             }
-            dst[y * n + i] += ((sum + rnd) >> post_shift) as i32;
+            dst[y * n + i] += (sum + rnd) >> post_shift;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idct_add_avx2(
+    coeffs: &[i32],
+    n: usize,
+    fact: usize,
+    bit_depth: u32,
+    g: &mut [i32],
+    dst: &mut [i32],
+) {
+    use std::arch::x86_64::*;
+
+    let chunks = n / 8;
+    let row = |j: usize| DCT32[fact * j].as_ptr();
+
+    // Vertical pass: eight output columns at a time.
+    for c in 0..n {
+        let mut acc = [_mm256_setzero_si256(); 4];
+        for j in 0..n {
+            let v = *coeffs.get_unchecked(c + j * n);
+            if v == 0 {
+                continue;
+            }
+            let vv = _mm256_set1_epi32(v);
+            let m = row(j);
+            for k in 0..chunks {
+                let mv = _mm256_cvtepi8_epi32(_mm_loadl_epi64(m.add(k * 8) as *const __m128i));
+                acc[k] = _mm256_add_epi32(acc[k], _mm256_mullo_epi32(mv, vv));
+            }
+        }
+        let bias = _mm256_set1_epi32(64);
+        let lo = _mm256_set1_epi32(-32768);
+        let hi = _mm256_set1_epi32(32767);
+        for k in 0..chunks {
+            let s = _mm256_srai_epi32(_mm256_add_epi32(acc[k], bias), 7);
+            let s = _mm256_min_epi32(_mm256_max_epi32(s, lo), hi);
+            // g[c + i * n] for i in k*8 .. k*8+8 is strided by n, so the
+            // result is written one lane at a time.
+            let mut out = [0i32; 8];
+            _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, s);
+            for (lane, v) in out.iter().enumerate() {
+                *g.get_unchecked_mut(c + (k * 8 + lane) * n) = *v;
+            }
+        }
+    }
+
+    let post_shift = 20 - bit_depth as i32;
+    let rnd = _mm256_set1_epi32(1i32 << (post_shift - 1));
+    // srav_epi32 takes a per-lane 32 bit count, so broadcast the shift.
+    let shift = _mm256_set1_epi32(post_shift);
+
+    // Horizontal pass: eight output columns at a time, added into dst.
+    for y in 0..n {
+        let mut acc = [_mm256_setzero_si256(); 4];
+        for j in 0..n {
+            let v = *g.get_unchecked(y * n + j);
+            if v == 0 {
+                continue;
+            }
+            let vv = _mm256_set1_epi32(v);
+            let m = row(j);
+            for k in 0..chunks {
+                let mv = _mm256_cvtepi8_epi32(_mm_loadl_epi64(m.add(k * 8) as *const __m128i));
+                acc[k] = _mm256_add_epi32(acc[k], _mm256_mullo_epi32(mv, vv));
+            }
+        }
+        for k in 0..chunks {
+            let s = _mm256_srav_epi32(_mm256_add_epi32(acc[k], rnd), shift);
+            let base = dst.as_mut_ptr().add(y * n + k * 8);
+            let prev = _mm256_loadu_si256(base as *const __m256i);
+            _mm256_storeu_si256(base as *mut __m256i, _mm256_add_epi32(prev, s));
         }
     }
 }
@@ -110,5 +211,48 @@ pub fn transform_skip_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i
     let rnd = 1i32 << (bd_shift - 1);
     for i in 0..n * n {
         dst[i] += (coeffs[i] + rnd) >> bd_shift;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pseudo_random(seed: &mut u64) -> i32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 33) as i32 % 2001) - 1000
+    }
+
+    /// The SIMD path must match the scalar reference exactly, for every
+    /// supported size and both bit depths.
+    #[test]
+    fn avx2_idct_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        // The SIMD path handles 8, 16 and 32 point transforms; 4 point blocks
+        // stay on the scalar path by design.
+        for &n in &[8usize, 16, 32] {
+            for &bd in &[8u32, 10] {
+                let mut coeffs = vec![0i32; n * n];
+                for c in coeffs.iter_mut() {
+                    *c = pseudo_random(&mut seed) / 4;
+                }
+                let mut want = vec![0i32; n * n];
+                let mut got = vec![0i32; n * n];
+                let fact = 1usize << (5 - n.trailing_zeros());
+                {
+                    let mut g = vec![0i32; n * n];
+                    idct_add_scalar(&coeffs, n, fact, bd, &mut g, &mut want);
+                }
+                {
+                    let mut g = vec![0i32; n * n];
+                    // SAFETY: the feature was checked at the top.
+                    unsafe { idct_add_avx2(&coeffs, n, fact, bd, &mut g, &mut got) };
+                }
+                assert_eq!(want, got, "n {} bd {}", n, bd);
+            }
+        }
     }
 }

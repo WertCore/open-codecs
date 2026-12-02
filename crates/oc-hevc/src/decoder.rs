@@ -54,11 +54,23 @@ pub struct Timings {
     pub deblock_ns: u64,
     /// Sample adaptive offset.
     pub sao_ns: u64,
+    /// Context-coded and bypass bins read while parsing.  Dividing
+    /// `parse_ns` by this separates entropy cost from reconstruction cost.
+    pub bins: u64,
 }
 
 impl Timings {
     pub fn total_ns(&self) -> u64 {
         self.parse_ns + self.deblock_ns + self.sao_ns
+    }
+
+    /// Nanoseconds spent per decoded bin, or zero when nothing was decoded.
+    pub fn ns_per_bin(&self) -> f64 {
+        if self.bins == 0 {
+            0.0
+        } else {
+            self.parse_ns as f64 / self.bins as f64
+        }
     }
 }
 
@@ -342,6 +354,7 @@ impl Decoder {
         self.timings.parse_ns = self.timings.parse_ns.saturating_add(t.parse_ns);
         self.timings.deblock_ns = self.timings.deblock_ns.saturating_add(t.deblock_ns);
         self.timings.sao_ns = self.timings.sao_ns.saturating_add(t.sao_ns);
+        self.timings.bins = self.timings.bins.saturating_add(t.bins);
     }
 
     /// Applies the in-loop filters and inserts a finished picture into the DPB.
@@ -764,6 +777,7 @@ fn decode_slice(
     }
     let timings = Timings {
         parse_ns: started.elapsed().as_nanos() as u64,
+        bins: d.cabac.bins() as u64,
         ..Timings::default()
     };
     Ok((
@@ -2000,6 +2014,7 @@ impl<'a> Dec<'a> {
         if r.empty {
             return Ok(());
         }
+
         let n = 1usize << log2_tb;
         let bd = self.bit_depth(cidx);
         let mut res = vec![0i32; n * n];

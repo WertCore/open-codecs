@@ -119,6 +119,12 @@ impl<'a> CabacDecoder<'a> {
         self.bit_pos
     }
 
+    /// Number of bins decoded so far, context-coded and bypass.
+    #[inline]
+    pub fn bins(&self) -> usize {
+        self.bins
+    }
+
     fn read_bit(&mut self) -> u32 {
         if self.bit_pos >= self.data.len() * 8 {
             self.overread += 1;
