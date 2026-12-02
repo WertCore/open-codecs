@@ -965,7 +965,7 @@ fn finish_picture(
         !sh.deblocking_disabled
     } else {
         !pps.deblocking_filter_disabled
-    };
+    } && std::env::var_os("OC_NO_DEBLOCK").is_none();
     let params = deblock::Params {
         beta_offset: sh.beta_offset_div2 * 2,
         tc_offset: sh.tc_offset_div2 * 2,
@@ -1138,12 +1138,30 @@ impl<'a> Dec<'a> {
     fn read_sao(&mut self, addr: usize) -> Result<()> {
         let wctb = self.sps.pic_width_in_ctbs() as usize;
         let base = self.sh.segment_address as usize;
+        // Merge flags are only coded when the neighbour exists, belongs to this
+        // slice segment and sits in the same tile (7.3.8.3 conditions on
+        // CtbAddrInRs and availability, not on the picture row/column index).
+        let (column_bd, row_bd) = if self.pps.tiles_enabled {
+            self.pps
+                .tile_layout(self.sps.pic_width_in_ctbs(), self.sps.pic_height_in_ctbs())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let same_tile = |a: usize, b: usize| -> bool {
+            if !self.pps.tiles_enabled {
+                return true;
+            }
+            self.pps.tile_of(self.sps.pic_width_in_ctbs(), &column_bd, &row_bd, a as u32)
+                == self.pps.tile_of(self.sps.pic_width_in_ctbs(), &column_bd, &row_bd, b as u32)
+        };
+        let left_ok = addr > base && addr % wctb > 0 && same_tile(addr, addr - 1);
         let mut merge_left = false;
         let mut merge_up = false;
-        if addr % wctb > 0 && addr > base {
+        if left_ok {
             merge_left = self.bin(SAO_MERGE) != 0;
         }
-        if addr / wctb > 0 && !merge_left && addr - wctb >= base {
+        let up_ok = addr >= wctb && addr - wctb >= base && same_tile(addr, addr - wctb);
+        if up_ok && !merge_left {
             merge_up = self.bin(SAO_MERGE) != 0;
         }
         if merge_left {
