@@ -217,7 +217,14 @@ pub fn predict(
         eprintln!("ipred c{} xy{}:{} n{} mode{} {}", c, x0, y0, n, mode, s);
     }
     let bd = pic.bit_depth;
-    let mut out = vec![0u16; n * n];
+    // Stack scratch: the largest transform block is 32x32.
+    let mut out_buf = [0u16; 32 * 32];
+    let out = &mut out_buf[..n * n];
+    let max = (1i32 << bd) - 1;
+    #[inline(always)]
+    fn clip_to(v: i32, max: i32) -> u16 {
+        v.clamp(0, max) as u16
+    }
 
     match mode {
         0 => {
@@ -230,7 +237,7 @@ pub fn predict(
                         + (yy + 1) as i32 * border[off - 1 - n]
                         + n as i32)
                         >> (log2 + 1);
-                    out[yy * n + xx] = clip(pic, v);
+                    out[yy * n + xx] = clip_to(v, max);
                 }
             }
         }
@@ -242,21 +249,22 @@ pub fn predict(
             }
             dc = (dc + n as i32) >> (n.trailing_zeros() + 1);
             for v in out.iter_mut() {
-                *v = clip(pic, dc);
+                *v = clip_to(dc, max);
             }
             if c == 0 && n < 32 {
-                out[0] = clip(pic, (border[off - 1] + 2 * dc + border[off + 1] + 2) >> 2);
+                out[0] = clip_to((border[off - 1] + 2 * dc + border[off + 1] + 2) >> 2, max);
                 for xx in 1..n {
-                    out[xx] = clip(pic, (border[off + xx + 1] + 3 * dc + 2) >> 2);
+                    out[xx] = clip_to((border[off + xx + 1] + 3 * dc + 2) >> 2, max);
                 }
                 for yy in 1..n {
-                    out[yy * n] = clip(pic, (border[off - yy - 1] + 3 * dc + 2) >> 2);
+                    out[yy * n] = clip_to((border[off - yy - 1] + 3 * dc + 2) >> 2, max);
                 }
             }
         }
         m => {
             let angle = PRED_ANGLE[m as usize];
-            let mut reference = vec![0i32; 4 * n + 1];
+            let mut reference_buf = [0i32; MAX_BORDER];
+            let reference = &mut reference_buf[..4 * n + 1];
             if m >= 18 {
                 for i in 0..=n {
                     reference[off + i] = border[off + i];
@@ -288,12 +296,12 @@ pub fn predict(
                         } else {
                             reference[(base + 1) as usize]
                         };
-                        out[yy * n + xx] = clip(pic, v);
+                        out[yy * n + xx] = clip_to(v, max);
                     }
                 }
                 if m == 26 && c == 0 && n < 32 && !disable_boundary_filter {
                     for yy in 0..n {
-                        out[yy * n] = clip(pic, border[off + 1] + ((border[off - 1 - yy] - border[off]) >> 1));
+                        out[yy * n] = clip_to(border[off + 1] + ((border[off - 1 - yy] - border[off]) >> 1), max);
                     }
                 }
             } else {
@@ -327,12 +335,12 @@ pub fn predict(
                         } else {
                             reference[(base + 1) as usize]
                         };
-                        out[yy * n + xx] = clip(pic, v);
+                        out[yy * n + xx] = clip_to(v, max);
                     }
                 }
                 if m == 10 && c == 0 && n < 32 && !disable_boundary_filter {
                     for xx in 0..n {
-                        out[xx] = clip(pic, border[off - 1] + ((border[off + 1 + xx] - border[off]) >> 1));
+                        out[xx] = clip_to(border[off - 1] + ((border[off + 1 + xx] - border[off]) >> 1), max);
                     }
                 }
             }
