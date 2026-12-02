@@ -21,8 +21,8 @@ impl Plane {
 
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, v: u16) {
-        if let Ok(w) = std::env::var("OC_WATCH") {
-            if w == format!("{},{}", x, y) {
+        if let Some((wx, wy)) = crate::trace::watch_target() {
+            if wx == x && wy == y {
                 eprintln!(
                     "WATCH ptr {:p} {}x{} ({},{}) = {}",
                     self.data.as_ptr(),

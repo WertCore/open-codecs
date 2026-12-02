@@ -9,3 +9,4 @@ tests/clips/*.yuv
 tests/clips/*.mp4
 tests/clips/*.hevc
 /temp*.yuv
+/.scratch/

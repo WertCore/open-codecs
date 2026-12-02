@@ -192,7 +192,7 @@ pub fn predict(
 
     let border = build_border(pic, c, x0, y0, n_luma, strong, mode, log2_ctb, log2_min_tb);
     let off = 2 * n;
-    if std::env::var_os("OC_ITRACE").is_some() {
+    if crate::trace::enabled("OC_ITRACE") {
         let mut s = String::new();
         for i in -(2 * n as i32)..=(2 * n as i32) {
             let sep = i == -(n as i32) || i == 0 || i == 1 || i == n as i32 + 1;

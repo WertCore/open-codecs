@@ -23,6 +23,7 @@ pub mod residual;
 pub mod sao;
 pub mod slice;
 pub mod slice_header;
+pub mod trace;
 pub mod transform;
 
 pub use decoder::Decoder;

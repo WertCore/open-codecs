@@ -11,3 +11,8 @@ description = "Pure-Rust HEVC (H.265) bitstream and decoding library"
 [lib]
 name = "oc_hevc"
 path = "src/lib.rs"
+
+[features]
+# Enables the OC_* environment driven tracing hooks.  Off by default so that
+# release builds contain no environment lookups in the decode loops.
+debug-traces = []

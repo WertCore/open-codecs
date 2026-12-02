@@ -827,7 +827,7 @@ pub fn predict(
         h: [npbh, npbh / 2, npbh / 2],
         data: [Vec::new(), Vec::new(), Vec::new()],
     };
-    if std::env::var("OC_MCTRACE").is_ok() {
+    if crate::trace::enabled("OC_MCTRACE") {
         for l in 0..2 {
             if vi.used[l] {
                 let idx = vi.ref_idx[l].max(0) as usize;
@@ -852,7 +852,7 @@ pub fn predict(
                 Some(pic) => {
                     let plane = if c == 0 { &pic.y } else if c == 1 { &pic.u } else { &pic.v };
                     src[l] = mc_plane(plane, bd, xp, yp, w, h, vi.mv[l], c != 0);
-                    if c == 0 && xp == 0 && yp == 0 && std::env::var_os("OC_MCPRED").is_some() {
+                    if c == 0 && xp == 0 && yp == 0 && crate::trace::enabled("OC_MCPRED") {
                         for yy in 0..h {
                             eprintln!(
                                 "MCSRC l{} {:?} mv {:?} row {} src {:?} ref {:?}",

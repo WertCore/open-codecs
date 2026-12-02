@@ -8,11 +8,11 @@ use crate::transform::dequantize;
 
 /// Context coded bin inside a residual block, with an optional trace.
 fn rc(cabac: &mut CabacDecoder, models: &mut [ContextModel], ctx: usize) -> u32 {
-    if std::env::var_os("OC_RTRACE").is_some() {
+    if crate::trace::enabled("OC_RTRACE") {
         eprint!("ctx {}", ctx);
     }
     let v = cabac.decode_bin(&mut models[ctx]);
-    if std::env::var_os("OC_RTRACE").is_some() {
+    if crate::trace::enabled("OC_RTRACE") {
         eprintln!(" -> {}", v);
     }
     v

@@ -379,7 +379,7 @@ fn decode_slice(
     refs: &[Picture],
     lists: &RefLists,
 ) -> Result<Picture> {
-    if std::env::var_os("OC_PICMARK").is_some() {
+    if crate::trace::enabled("OC_PICMARK") {
         eprintln!("PICSTART poc {} type {:?} bytes {}", poc, sh.slice_type, nal.len());
     }
     if sps.chroma_format_idc != 1 {
@@ -423,12 +423,12 @@ fn decode_slice(
         }
     };
     let rbsp = ebsp_to_rbsp(nal);
-    if std::env::var("OC_NAL").is_ok() {
+    if crate::trace::enabled("OC_NAL") {
         eprintln!("ebsp {} bytes: {:02x?}", nal.len(), nal);
         eprintln!("rbsp {} bytes: {:02x?}", rbsp.len(), rbsp);
         eprintln!("header_byte_offset {}", sh.header_byte_offset);
     }
-    if std::env::var("OC_SLH").is_ok() {
+    if crate::trace::enabled("OC_SLH") {
         eprintln!(
             "sh rbsp {:02x?} type {:?} poc_lsb {} num_ref {} {} qp_delta {} hdr {} merge_cand {} tmvp {} collocated_from_l0 {} ref_idx {} rps {:?} lt {}",
             &rbsp[..rbsp.len().min(12)],
@@ -510,27 +510,27 @@ fn decode_slice(
             let p = (base_ebsp + acc).min(map.len() - 1);
             row_starts.push(map[p]);
         }
-        if std::env::var_os("OC_CTU").is_some() {
+        if crate::trace::enabled("OC_CTU") {
             eprintln!("WPP base_rbsp {} base_ebsp {} offsets {:?} starts {:?} rbsp {} nal {}",
                 base_rbsp, base_ebsp, sh.entry_point_offsets, row_starts, rbsp.len(), nal.len());
         }
     }
     let mut saved_models: Option<[ContextModel; NUM_CONTEXTS]> = None;
     let mut row = 0usize;
-    let trace_ctu = std::env::var("OC_CTU").is_ok();
+    let trace_ctu = crate::trace::enabled("OC_CTU");
     for addr in sh.segment_address as usize..n {
         let x = (addr % wctb) * ctb;
         let y = (addr / wctb) * ctb;
         if wpp && addr % wctb == 0 {
-            if std::env::var_os("OC_CTU").is_some() {
+            if crate::trace::enabled("OC_CTU") {
                 if let Some(&start) = row_starts.get(row) {
                     eprintln!("WPPROW {} start {} bytes {:02x?}", row, start, &rbsp[start.min(rbsp.len()-1)..(start+6).min(rbsp.len())]);
                 }
             }
             if let (Some(models), Some(&start)) = (saved_models, row_starts.get(row)) {
-                if std::env::var_os("OC_WPPNOWCTX").is_none() {
+                if !crate::trace::enabled("OC_WPPNOWCTX") {
                     d.models = models;
-                    if std::env::var_os("OC_CTU").is_some() {
+                    if crate::trace::enabled("OC_CTU") {
                         eprintln!("WPPCTX row {} state {} mps {}", row, d.models[0].state, d.models[0].mps);
                     }
                 }
@@ -551,7 +551,13 @@ fn decode_slice(
         }
         if end != 0 {
             if addr + 1 < n {
-                return Err(Error::Unsupported("multiple slices per picture"));
+                // Either the picture really is split over several slice
+                // segments, or the entropy decoder lost synchronisation and
+                // read a stray termination bit.
+                return Err(Error::Unsupported(
+                    "slice segment ends before the last coding tree block \
+                     (multi slice picture, or cabac desync)",
+                ));
             }
             break;
         }
@@ -560,15 +566,15 @@ fn decode_slice(
             saved_models = Some(d.models);
         }
     }
-    if std::env::var("OC_CTU").is_ok() {
+    if crate::trace::enabled("OC_CTU") {
         let total = rbsp.len() * 8;
         let used = sh.header_byte_offset * 8 + d.cabac.bit_position();
         eprintln!("cabac end bit {} rbsp bits {} trailing {:?}", used, total, &rbsp[sh.header_byte_offset..]);
     }
-    if deblock && std::env::var("OC_NODEBLOCK").is_err() {
+    if deblock && !crate::trace::enabled("OC_NODEBLOCK") {
         deblock::filter(&mut d.pic, &deblock_params);
     }
-    if (sh.sao_luma || sh.sao_chroma) && std::env::var("OC_NOSAO").is_err() {
+    if (sh.sao_luma || sh.sao_chroma) && !crate::trace::enabled("OC_NOSAO") {
         sao::apply(&mut d.pic, &d.sao, sps.log2_ctb, sh.sao_luma, sh.sao_chroma);
     }
     Ok(d.pic)
@@ -616,7 +622,7 @@ struct Dec<'a> {
 
 fn trace_bins() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ONCE.get_or_init(|| std::env::var("OC_BINS").is_ok())
+    *ONCE.get_or_init(|| crate::trace::enabled("OC_BINS"))
 }
 
 impl<'a> Dec<'a> {
@@ -708,7 +714,7 @@ impl<'a> Dec<'a> {
             for m in magnitude.iter_mut() {
                 *m = self.cabac.decode_unary_bypass(c_max)?;
             }
-            if std::env::var("OC_BINS").is_ok() {
+            if crate::trace::enabled("OC_BINS") {
                 eprintln!("sao c{} type {} abs {:?}", c, ty, magnitude);
             }
             let mut scales = 1i32;
@@ -805,6 +811,12 @@ impl<'a> Dec<'a> {
     fn coding_unit(&mut self, x0: usize, y0: usize, log2_cb: u32) -> Result<()> {
         let cb = 1usize << log2_cb;
         let min_log2 = self.sps.log2_min_cb;
+        // intra_split belongs to the coding unit that is being parsed: it is
+        // only meaningful for an intra unit partitioned NxN, where it forces
+        // the transform tree to split at depth zero (H.265 7.3.8.8).  Leaving
+        // it set would make the next inter unit skip its split_transform_flag
+        // and lose CABAC synchronisation.
+        self.intra_split = false;
         // H.265 7.3.8.10: cu_qp_delta_abs is coded once per quantization group,
         // at the first transform unit of the group that carries coefficients.
         let qg_shift = self.sps.log2_ctb - self.pps.diff_cu_qp_delta_depth;
@@ -1249,7 +1261,7 @@ impl<'a> Dec<'a> {
             motion::predict(&ctx, self.sh.slice_type, &pw, self.sps, self.pps, xp, yp, npbw, npbh, &vi)
         };
         self.write_pred(xp, yp, npbw, npbh, &pred);
-        if std::env::var_os("OC_WATCH").is_some() {
+        if crate::trace::enabled("OC_WATCH") {
             eprintln!(
                 "MARK pred ({},{}) {}x{} picptr {:p} val7 {} pred7 {}",
                 xp,
@@ -1556,7 +1568,7 @@ impl<'a> Dec<'a> {
         if cbf_luma || cbf_cb || cbf_cr {
             if self.pps.cu_qp_delta_enabled && !self.cu_qp_delta_coded {
                 let delta = self.decode_cu_qp_delta()?;
-                if std::env::var("OC_TRACE").is_ok() {
+                if crate::trace::enabled("OC_TRACE") {
                     eprintln!(
                         "qp delta {} at ({},{}) qg ({},{}) pred {}",
                         delta, x0, y0, self.qg_x, self.qg_y, self.qg_qp
@@ -1741,13 +1753,13 @@ impl<'a> Dec<'a> {
         } else {
             transform::idct_add(&r.coeffs, n, bd, &mut res);
         }
-        if std::env::var("OC_TRACE").is_ok() {
+        if crate::trace::enabled("OC_TRACE") {
             eprintln!(
                 "tb ({},{}) log2 {} cidx {} qp {} c0 {} res0 {}",
                 x, y, log2_tb, cidx, qp, r.coeffs[0], res[0]
             );
         }
-        if std::env::var_os("OC_CTRACE").is_some() {
+        if crate::trace::enabled("OC_CTRACE") {
             let mut s = String::new();
             for j in 0..n {
                 for i in 0..n {
@@ -1765,7 +1777,7 @@ impl<'a> Dec<'a> {
             (p.width, p.height)
         };
         let plane = self.pic.plane_mut(cidx);
-        if std::env::var_os("OC_PRED").is_some() && cidx == 0 && px == 0 && py == 0 {
+        if crate::trace::enabled("OC_PRED") && cidx == 0 && px == 0 && py == 0 {
             eprintln!(
                 "PREADD log2 {} mode {} part {} predrow {:?}",
                 log2_tb,
@@ -1784,12 +1796,12 @@ impl<'a> Dec<'a> {
                 }
                 let v = plane.get(px + i, py + j) as i32 + res[j * n + i];
                 plane.set(px + i, py + j, v.clamp(0, max) as u16);
-                if std::env::var_os("OC_WATCH").is_some() && px + i == 7 && py + j == 0 {
+                if crate::trace::enabled("OC_WATCH") && px + i == 7 && py + j == 0 {
                     eprintln!("MARK add (7,0) c{} = {} ptr {:p}", cidx, v, plane.data.as_ptr());
                 }
             }
         }
-        if std::env::var_os("OC_RECO").is_some() {
+        if crate::trace::enabled("OC_RECO") {
             for j in 0..n {
                 let mut s = String::new();
                 for i in 0..n {
