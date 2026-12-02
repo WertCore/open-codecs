@@ -1,7 +1,7 @@
 //! HEVC picture decoder (H.265 clauses 7.3 and 8).
 //!
-//! The decoder reconstructs one coded picture at a time from a single slice
-//! segment.  Multi slice, tile and wavefront streams are reported as
+//! The decoder reconstructs one coded picture from one or more independent
+//! slice segments.  Dependent slice segments and tiles are reported as
 //! unsupported instead of being decoded incorrectly.
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
@@ -61,6 +61,31 @@ impl Timings {
     }
 }
 
+/// Decoder state that outlives one slice segment.
+///
+/// A picture may be split over several independent slice segments.  Each
+/// segment has its own CABAC engine and context models, but all of them write
+/// into the same reconstructed picture and share its SAO parameters.
+pub struct PictureSeed {
+    pic: Picture,
+    sao: Vec<sao::SaoInfo>,
+    /// First coding tree block address not yet decoded.
+    next_addr: usize,
+}
+
+/// A picture whose slice segments have not all been decoded yet.
+struct Partial {
+    seed: PictureSeed,
+    sps: Sps,
+    pps: Pps,
+    /// Header of the first slice segment, which carries the picture level
+    /// deblocking and SAO parameters.
+    sh: SliceHeader,
+    lists: RefLists,
+    poc: i32,
+    nal_type: u8,
+}
+
 #[derive(Default)]
 pub struct Decoder {
     vps: Vec<Vps>,
@@ -73,6 +98,8 @@ pub struct Decoder {
     /// Pictures that are decoded but not yet emitted, because the display
     /// order puts a picture of a smaller picture order count behind them.
     pending: Vec<Picture>,
+    /// Picture whose slice segments are still arriving.
+    partial: Option<Partial>,
     /// Stage timings accumulated since the decoder was created.
     pub timings: Timings,
 }
@@ -115,7 +142,11 @@ impl Decoder {
                 Ok(None)
             }
             0..=31 => {
-                let pic = self.decode_vcl(nal, &hdr)?;
+                // A slice segment that does not finish the picture returns
+                // None; only a complete picture enters the reorder buffer.
+                let Some(pic) = self.decode_vcl(nal, &hdr)? else {
+                    return Ok(None);
+                };
                 self.pending.push(pic);
                 let reorder = self
                     .sps
@@ -175,7 +206,7 @@ impl Decoder {
         out
     }
 
-    fn decode_vcl(&mut self, nal: &[u8], hdr: &NalHeader) -> Result<Picture> {
+    fn decode_vcl(&mut self, nal: &[u8], hdr: &NalHeader) -> Result<Option<Picture>> {
         let pps_id = peek_pps_id(nal, hdr)?;
         let pps = self
             .pps
@@ -191,40 +222,141 @@ impl Decoder {
             .ok_or(Error::InvalidParameterSet("missing sps"))?;
         let pic_size = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
         let sh = SliceHeader::parse(nal, &sps, &pps, pic_size)?;
-        if !sh.first_slice_segment {
+        let ctbs = pic_size as usize;
+
+        if sh.first_slice_segment {
+            if self.partial.is_some() {
+                return Err(Error::Decode(
+                    "new picture started before the previous one was complete",
+                ));
+            }
+            if sh.segment_address != 0 {
+                return Err(Error::Decode("first slice segment does not start at ctb 0"));
+            }
+            let poc = self.compute_poc(hdr, &sh, &sps);
+            if is_idr(hdr.nal_unit_type) {
+                self.refs.clear();
+            }
+            let slice_qp = 26 + pps.init_qp_minus26 + sh.slice_qp_delta;
+            let lists = self.build_ref_lists(&sh, &sps, poc);
+            let (seed, timings) = decode_slice(
+                nal, &sps, &pps, &sh, slice_qp, poc, &self.refs, &lists, None,
+            )?;
+            self.add_timings(timings);
+            if seed.next_addr == 0 || seed.next_addr > ctbs {
+                return Err(Error::Decode("slice segment covered an invalid ctb range"));
+            }
+            if seed.next_addr == ctbs {
+                let pic = self.complete_picture(
+                    seed, &sps, &pps, &sh, &lists, poc, hdr.nal_unit_type,
+                );
+                return Ok(Some(pic));
+            }
+            self.partial = Some(Partial {
+                seed,
+                sps,
+                pps,
+                sh,
+                lists,
+                poc,
+                nal_type: hdr.nal_unit_type,
+            });
+            return Ok(None);
+        }
+
+        // Dependent slice segments inherit their header and CABAC state from
+        // the previous segment; that path is not implemented yet.
+        if sh.dependent {
             return Err(Error::Unsupported("dependent slice segment"));
         }
-        if sh.segment_address != 0 {
-            return Err(Error::Unsupported("slice segment starts after ctb 0"));
+        let mut partial = self
+            .partial
+            .take()
+            .ok_or(Error::Decode("slice segment without a first slice segment"))?;
+        if pps.id != partial.pps.id || sps.id != partial.sps.id {
+            return Err(Error::InvalidParameterSet(
+                "parameter set changed inside a picture",
+            ));
         }
-        let poc = self.compute_poc(hdr, &sh, &sps);
-        if is_idr(hdr.nal_unit_type) {
-            self.refs.clear();
+        if sh.segment_address as usize != partial.seed.next_addr {
+            return Err(Error::Decode("slice segments are not contiguous"));
         }
+        let first_sh = &partial.sh;
+        if sh.sao_luma != first_sh.sao_luma
+            || sh.sao_chroma != first_sh.sao_chroma
+            || sh.deblocking_disabled != first_sh.deblocking_disabled
+            || sh.beta_offset_div2 != first_sh.beta_offset_div2
+            || sh.tc_offset_div2 != first_sh.tc_offset_div2
+            || sh.loop_filter_across_slices != first_sh.loop_filter_across_slices
+        {
+            return Err(Error::Unsupported(
+                "filter parameters changing between slice segments",
+            ));
+        }
+
         let slice_qp = 26 + pps.init_qp_minus26 + sh.slice_qp_delta;
-        let lists = self.build_ref_lists(&sh, &sps, poc);
-        let mut pic = decode_slice(nal, &sps, &pps, &sh, slice_qp, poc, &self.refs, &lists)?;
-        self.timings.parse_ns += pic.1.parse_ns;
-        self.timings.deblock_ns += pic.1.deblock_ns;
-        self.timings.sao_ns += pic.1.sao_ns;
-        let mut pic = pic.0;
+        let Partial { seed, sps, pps, sh: first_sh, lists, poc, nal_type } = partial;
+        let (seed, timings) = decode_slice(
+            nal, &sps, &pps, &sh, slice_qp, poc, &self.refs, &lists, Some(seed),
+        )?;
+        self.add_timings(timings);
+        if seed.next_addr <= sh.segment_address as usize || seed.next_addr > ctbs {
+            return Err(Error::Decode("slice segment covered an invalid ctb range"));
+        }
+        if seed.next_addr == ctbs {
+            let pic = self.complete_picture(
+                seed, &sps, &pps, &first_sh, &lists, poc, nal_type,
+            );
+            return Ok(Some(pic));
+        }
+        self.partial = Some(Partial {
+            seed,
+            sps,
+            pps,
+            sh: first_sh,
+            lists,
+            poc,
+            nal_type,
+        });
+        Ok(None)
+    }
+
+    fn add_timings(&mut self, t: Timings) {
+        self.timings.parse_ns = self.timings.parse_ns.saturating_add(t.parse_ns);
+        self.timings.deblock_ns = self.timings.deblock_ns.saturating_add(t.deblock_ns);
+        self.timings.sao_ns = self.timings.sao_ns.saturating_add(t.sao_ns);
+    }
+
+    /// Applies the in-loop filters and inserts a finished picture into the DPB.
+    fn complete_picture(
+        &mut self,
+        seed: PictureSeed,
+        sps: &Sps,
+        pps: &Pps,
+        sh: &SliceHeader,
+        lists: &RefLists,
+        poc: i32,
+        nal_type: u8,
+    ) -> Picture {
+        let (mut pic, timings) = finish_picture(seed.pic, &seed.sao, sps, pps, sh);
+        self.timings.deblock_ns = self.timings.deblock_ns.saturating_add(timings.deblock_ns);
+        self.timings.sao_ns = self.timings.sao_ns.saturating_add(timings.sao_ns);
         pic.ref_poc = lists.poc.clone();
         pic.lt_ref = lists.long_term.clone();
         pic.poc = poc;
-        if !is_rasl(hdr.nal_unit_type) && !is_radl(hdr.nal_unit_type) {
+        if !is_rasl(nal_type) && !is_radl(nal_type) {
             self.refs.push(pic.clone());
-            // Pictures leave the buffer as soon as the reference picture set
-            // of the current picture stops naming them (H.265 C.5.2).
-            let rps = &lists.rps;
-            self.refs
-                .retain(|p| p.poc == poc || rps.contains(&p.poc));
+            // Keep every decoded picture until the DPB limit is reached.  A
+            // picture can become a reference for a picture that is decoded
+            // later but displayed earlier (B frames), so pruning with the
+            // current picture's RPS would drop references too soon.
             let dpb = sps.max_dec_pic_buffering.first().copied().unwrap_or(4) as usize;
             let keep = dpb.max(1) + 1;
             while self.refs.len() > keep {
                 self.refs.remove(0);
             }
         }
-        Ok(pic)
+        pic
     }
 
     /// Builds the reference picture lists of the slice (H.265 8.3.4).
@@ -404,7 +536,8 @@ fn decode_slice(
     poc: i32,
     refs: &[Picture],
     lists: &RefLists,
-) -> Result<(Picture, Timings)> {
+    seed: Option<PictureSeed>,
+) -> Result<(PictureSeed, Timings)> {
     let started = std::time::Instant::now();
     if crate::trace::enabled("OC_PICMARK") {
         eprintln!("PICSTART poc {} type {:?} bytes {}", poc, sh.slice_type, nal.len());
@@ -421,17 +554,6 @@ fn decode_slice(
     if pps.tiles_enabled {
         return Err(Error::Unsupported("tiles"));
     }
-    let deblock = if pps.deblocking_filter_control_present {
-        !sh.deblocking_disabled
-    } else {
-        !pps.deblocking_filter_disabled
-    };
-    let deblock_params = deblock::Params {
-        beta_offset: sh.beta_offset_div2 * 2,
-        tc_offset: sh.tc_offset_div2 * 2,
-        cb_qp_offset: pps.cb_qp_offset,
-        cr_qp_offset: pps.cr_qp_offset,
-    };
     let init_type = match sh.slice_type {
         SliceType::I => 0,
         SliceType::P => {
@@ -476,17 +598,26 @@ fn decode_slice(
     if sh.header_byte_offset >= rbsp.len() {
         return Err(Error::UnexpectedEof);
     }
-    let mut pic = Picture::new(sps.width as usize, sps.height as usize, sps.bit_depth_luma);
-    let (visible_width, visible_height) = sps.crop_window();
-    pic.visible_width = visible_width as usize;
-    pic.visible_height = visible_height as usize;
-    pic.poc = poc;
-    // The deblocking filter needs the reference lists to compare pictures.
-    pic.ref_poc = lists.poc.clone();
-    pic.lt_ref = lists.long_term.clone();
     let ctb = sps.ctb_size() as usize;
     let wctb = sps.pic_width_in_ctbs() as usize;
     let n = wctb * sps.pic_height_in_ctbs() as usize;
+    // Independent slice segments start with fresh CABAC contexts but share
+    // the partially reconstructed picture and its SAO parameters.
+    let (pic, sao_buf) = match seed {
+        Some(s) => (s.pic, s.sao),
+        None => {
+            let mut pic = Picture::new(sps.width as usize, sps.height as usize, sps.bit_depth_luma);
+            let (visible_width, visible_height) = sps.crop_window();
+            pic.visible_width = visible_width as usize;
+            pic.visible_height = visible_height as usize;
+            pic.poc = poc;
+            // The deblocking filter needs the reference lists to compare pictures.
+            pic.ref_poc = lists.poc.clone();
+            pic.lt_ref = lists.long_term.clone();
+            (pic, vec![sao::SaoInfo::default(); n])
+        }
+    };
+    let models = init_contexts(init_type, slice_qp);
     let mut d = Dec {
         sps,
         pps,
@@ -494,7 +625,7 @@ fn decode_slice(
         refs,
         lists,
         cabac: CabacDecoder::new(&rbsp[sh.header_byte_offset..]),
-        models: init_contexts(init_type, slice_qp),
+        models,
         pic,
         slice_qp,
         first_qp_group: true,
@@ -515,13 +646,13 @@ fn decode_slice(
         cu_transquant_bypass: false,
         next_tu: 1,
         merge_flag: false,
-        sao: vec![sao::SaoInfo::default(); n],
+        sao: sao_buf,
     };
     // Wavefront parallel processing splits the slice data into one CABAC
     // substream per coding tree block row (H.265 7.3.6.1, 9.3.1). Each row
     // starts at its entry point and at the context state left behind after
     // the second block of the row above.
-    let wpp = pps.entropy_coding_sync_enabled && sh.num_entry_point_offsets > 0;
+    let wpp = pps.entropy_coding_sync_enabled;
     let mut row_starts: Vec<usize> = vec![sh.header_byte_offset];
     if wpp {
         // Entry point offsets count bytes of the escaped stream without the
@@ -545,16 +676,24 @@ fn decode_slice(
     let mut saved_models: Option<[ContextModel; NUM_CONTEXTS]> = None;
     let mut row = 0usize;
     let trace_ctu = crate::trace::enabled("OC_CTU");
+    // A slice segment covers a contiguous run of coding tree blocks starting
+    // at slice_segment_address; end_of_slice_segment_flag terminates it.
+    let mut next_addr = sh.segment_address as usize;
+    let slice_id = sh.segment_address + 1;
     for addr in sh.segment_address as usize..n {
         let x = (addr % wctb) * ctb;
         let y = (addr / wctb) * ctb;
+        // Mark the CTB before decoding it so neighbours decoded later can
+        // tell whether they belong to this slice segment.
+        d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| info.slice_id[i] = slice_id);
         if wpp && addr % wctb == 0 {
+            let start = *row_starts
+                .get(row)
+                .ok_or(Error::Cabac("missing wavefront entry point"))?;
             if crate::trace::enabled("OC_CTU") {
-                if let Some(&start) = row_starts.get(row) {
-                    eprintln!("WPPROW {} start {} bytes {:02x?}", row, start, &rbsp[start.min(rbsp.len()-1)..(start+6).min(rbsp.len())]);
-                }
+                eprintln!("WPPROW {} start {} bytes {:02x?}", row, start, &rbsp[start.min(rbsp.len()-1)..(start+6).min(rbsp.len())]);
             }
-            if let (Some(models), Some(&start)) = (saved_models, row_starts.get(row)) {
+            if let Some(models) = saved_models {
                 if !crate::trace::enabled("OC_WPPNOWCTX") {
                     d.models = models;
                     if crate::trace::enabled("OC_CTU") {
@@ -576,17 +715,19 @@ fn decode_slice(
         if trace_ctu {
             eprintln!("  end_of_slice {} bit {}", end, d.cabac.bit_position());
         }
+        next_addr = addr + 1;
         if end != 0 {
-            if addr + 1 < n {
-                // Either the picture really is split over several slice
-                // segments, or the entropy decoder lost synchronisation and
-                // read a stray termination bit.
-                return Err(Error::Unsupported(
-                    "slice segment ends before the last coding tree block \
-                     (multi slice picture, or cabac desync)",
-                ));
-            }
             break;
+        }
+        // With wavefront parallel processing every CTB row is its own CABAC
+        // substream.  The row ends with an explicit one bit before the next
+        // entry point, which is distinct from end_of_slice_segment_flag.
+        if wpp
+            && addr + 1 < n
+            && (addr + 1) / wctb != addr / wctb
+            && d.terminate() == 0
+        {
+            return Err(Error::Cabac("missing end_of_substream_one_bit"));
         }
         // Context state for the row below is taken after its second block.
         if wpp && addr % wctb == 1 {
@@ -598,21 +739,62 @@ fn decode_slice(
         let used = sh.header_byte_offset * 8 + d.cabac.bit_position();
         eprintln!("cabac end bit {} rbsp bits {} trailing {:?}", used, total, &rbsp[sh.header_byte_offset..]);
     }
-    let mut timings = Timings {
+    let timings = Timings {
         parse_ns: started.elapsed().as_nanos() as u64,
         ..Timings::default()
     };
+    Ok((
+        PictureSeed {
+            pic: d.pic,
+            sao: d.sao,
+            next_addr,
+        },
+        timings,
+    ))
+}
+
+/// Applies the in-loop filters once every slice segment of a picture is in.
+///
+/// The parameters come from the first slice segment's header; a stream that
+/// changes deblocking or SAO parameters per segment is not handled yet.
+fn finish_picture(
+    mut pic: Picture,
+    sao_buf: &[sao::SaoInfo],
+    sps: &Sps,
+    pps: &Pps,
+    sh: &SliceHeader,
+) -> (Picture, Timings) {
+    let deblock = if pps.deblocking_filter_control_present {
+        !sh.deblocking_disabled
+    } else {
+        !pps.deblocking_filter_disabled
+    };
+    let params = deblock::Params {
+        beta_offset: sh.beta_offset_div2 * 2,
+        tc_offset: sh.tc_offset_div2 * 2,
+        cb_qp_offset: pps.cb_qp_offset,
+        cr_qp_offset: pps.cr_qp_offset,
+        filter_across_slices: sh.loop_filter_across_slices,
+    };
+    let mut timings = Timings::default();
     if deblock && !crate::trace::enabled("OC_NODEBLOCK") {
         let t = std::time::Instant::now();
-        deblock::filter(&mut d.pic, &deblock_params);
+        deblock::filter(&mut pic, &params);
         timings.deblock_ns = t.elapsed().as_nanos() as u64;
     }
     if (sh.sao_luma || sh.sao_chroma) && !crate::trace::enabled("OC_NOSAO") {
         let t = std::time::Instant::now();
-        sao::apply(&mut d.pic, &d.sao, sps.log2_ctb, sh.sao_luma, sh.sao_chroma);
+        sao::apply(
+            &mut pic,
+            sao_buf,
+            sps.log2_ctb,
+            sh.sao_luma,
+            sh.sao_chroma,
+            sh.loop_filter_across_slices,
+        );
         timings.sao_ns = t.elapsed().as_nanos() as u64;
     }
-    Ok((d.pic, timings))
+    (pic, timings)
 }
 
 struct Dec<'a> {
@@ -697,6 +879,18 @@ impl<'a> Dec<'a> {
 
     fn height(&self) -> usize {
         self.sps.height as usize
+    }
+
+    /// Whether a neighbouring sample belongs to the same slice segment.
+    ///
+    /// Samples from a different slice are not available for intra prediction,
+    /// CABAC context selection or motion candidate derivation (H.265 8.4.2).
+    fn same_slice(&self, x: usize, y: usize, nx: usize, ny: usize) -> bool {
+        if nx >= self.width() || ny >= self.height() {
+            return false;
+        }
+        let info = &self.pic.info;
+        info.slice_id[info.index(x, y)] == info.slice_id[info.index(nx, ny)]
     }
 
     /// Reads the sample adaptive offset parameters of one coding tree block
@@ -812,13 +1006,13 @@ impl<'a> Dec<'a> {
             if fully {
                 let ctb_depth = self.sps.log2_ctb - log2_cb;
                 let mut inc = 0usize;
-                if x0 > 0 {
+                if x0 > 0 && self.same_slice(x0, y0, x0 - 1, y0) {
                     let left = self.sps.log2_ctb - self.pic.info.log2_cb[self.pic.info.index(x0 - 1, y0)] as u32;
                     if left > ctb_depth {
                         inc += 1;
                     }
                 }
-                if y0 > 0 {
+                if y0 > 0 && self.same_slice(x0, y0, x0, y0 - 1) {
                     let top = self.sps.log2_ctb - self.pic.info.log2_cb[self.pic.info.index(x0, y0 - 1)] as u32;
                     if top > ctb_depth {
                         inc += 1;
@@ -878,10 +1072,16 @@ impl<'a> Dec<'a> {
         let mut skip = false;
         if self.sh.slice_type != SliceType::I {
             let mut inc = 0usize;
-            if x0 > 0 && self.pic.info.skip[self.pic.info.index(x0 - 1, y0)] != 0 {
+            if x0 > 0
+                && self.same_slice(x0, y0, x0 - 1, y0)
+                && self.pic.info.skip[self.pic.info.index(x0 - 1, y0)] != 0
+            {
                 inc += 1;
             }
-            if y0 > 0 && self.pic.info.skip[self.pic.info.index(x0, y0 - 1)] != 0 {
+            if y0 > 0
+                && self.same_slice(x0, y0, x0, y0 - 1)
+                && self.pic.info.skip[self.pic.info.index(x0, y0 - 1)] != 0
+            {
                 inc += 1;
             }
             skip = self.bin(CU_SKIP + inc) != 0;
@@ -1085,17 +1285,22 @@ impl<'a> Dec<'a> {
     fn mpm_candidates(&self, x0: usize, y0: usize) -> [u8; 3] {
         let ctb = self.sps.ctb_size() as usize;
         let dc = intra::DC;
-        let x0b = x0 % ctb;
         let y0b = y0 % ctb;
+        let x0b = x0 % ctb;
         let ctb_left = x0 >= ctb;
         let ctb_up = y0 >= ctb;
-        // Candidate modes never cross a coding tree block boundary here.
-        let mut cand_up = if ctb_up || y0b != 0 {
+        let mut cand_up = if y0 > 0
+            && self.same_slice(x0, y0, x0, y0 - 1)
+            && (ctb_up || y0b != 0)
+        {
             self.pic.info.intra_luma_at(x0, y0 - 1)
         } else {
             dc
         };
-        let cand_left = if ctb_left || x0b != 0 {
+        let cand_left = if x0 > 0
+            && self.same_slice(x0, y0, x0 - 1, y0)
+            && (ctb_left || x0b != 0)
+        {
             self.pic.info.intra_luma_at(x0 - 1, y0)
         } else {
             dc
@@ -1436,8 +1641,12 @@ impl<'a> Dec<'a> {
     }
     fn derive_qp_pred(&self, xq: usize, yq: usize) -> i32 {
         let ctb_mask = (1usize << self.sps.log2_ctb) - 1;
-        let avail_a = (xq & ctb_mask) != 0;
-        let avail_b = (yq & ctb_mask) != 0;
+        let avail_a = xq > 0
+            && (xq & ctb_mask) != 0
+            && self.same_slice(xq, yq, xq - 1, yq);
+        let avail_b = yq > 0
+            && (yq & ctb_mask) != 0
+            && self.same_slice(xq, yq, xq, yq - 1);
         // H.265 8.6.1.2: with wavefront parallel processing the first
         // quantization group of every CTB row predicts from the slice QP, as
         // the row starts before its left neighbour row was decoded.

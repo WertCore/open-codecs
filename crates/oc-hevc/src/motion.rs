@@ -178,6 +178,10 @@ impl<'a> Ctx<'a> {
         if xn >= self.width || yn >= self.height {
             return false;
         }
+        let slice = self.info.slice_id[self.info.index(xp, yp)];
+        if self.info.slice_id[self.info.index(xn, yn)] != slice {
+            return false;
+        }
         let same_cb = xc <= xn && xn < xc + ncs && yc <= yn && yn < yc + ncs;
         let avail = if same_cb {
             !(npbw * 2 == ncs && npbh * 2 == ncs && part_idx == 1 && yn >= yc + npbh && xn < xc + npbw)

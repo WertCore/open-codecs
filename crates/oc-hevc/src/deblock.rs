@@ -29,6 +29,8 @@ pub struct Params {
     pub tc_offset: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
+    /// Whether the loop filter may cross a slice boundary.
+    pub filter_across_slices: bool,
 }
 
 fn trace() -> bool {
@@ -98,8 +100,14 @@ fn edge_marked(pic: &Picture, curr: usize, other: usize, vertical: bool) -> bool
 
 /// Boundary strength of the edge between two neighbouring 4x4 cells
 /// (H.265 8.7.2.3). `curr` is the block on the q side, `other` the p side.
-fn edge_bs(pic: &Picture, curr: usize, other: usize, vertical: bool) -> u8 {
+fn edge_bs(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: bool) -> u8 {
     let info = &pic.info;
+    // H.265 8.7.2: when either slice disables filtering across its boundary,
+    // every edge between the two slices is left untouched.  Comparing the
+    // per cell slice id covers the whole boundary, not just its CTB corner.
+    if !p.filter_across_slices && info.slice_id[curr] != info.slice_id[other] {
+        return 0;
+    }
     if !edge_marked(pic, curr, other, vertical) {
         return 0;
     }
@@ -156,7 +164,7 @@ fn edge_bs(pic: &Picture, curr: usize, other: usize, vertical: bool) -> u8 {
 /// Computes the two boundary strength tables, one per edge direction. Cell
 /// (x4, y4) owns the edge on its left in `vertical` and the edge above it in
 /// `horizontal`.
-fn boundary_strengths(pic: &Picture) -> (Vec<u8>, Vec<u8>) {
+fn boundary_strengths(pic: &Picture, p: &Params) -> (Vec<u8>, Vec<u8>) {
     let info = &pic.info;
     let (w4, h4) = (info.width4, info.height4);
     let mut vertical = vec![0u8; w4 * h4];
@@ -165,10 +173,10 @@ fn boundary_strengths(pic: &Picture) -> (Vec<u8>, Vec<u8>) {
         for x4 in 0..w4 {
             let i = y4 * w4 + x4;
             if x4 > 0 && x4 % 2 == 0 {
-                vertical[i] = edge_bs(pic, i, i - 1, true);
+                vertical[i] = edge_bs(pic, p, i, i - 1, true);
             }
             if y4 > 0 && y4 % 2 == 0 {
-                horizontal[i] = edge_bs(pic, i, i - w4, false);
+                horizontal[i] = edge_bs(pic, p, i, i - w4, false);
             }
         }
     }
@@ -403,7 +411,7 @@ pub fn filter(pic: &mut Picture, p: &Params) {
     if dbg_probe {
         eprintln!("PREPROBE {} {} {} {}", pic.plane(1).get(39, 32), pic.plane(2).get(39, 32), pic.plane(1).get(40, 32), pic.plane(2).get(40, 32));
     }
-    let (bs_v, bs_h) = boundary_strengths(pic);
+    let (bs_v, bs_h) = boundary_strengths(pic, p);
     let (w4, h4) = (pic.info.width4, pic.info.height4);
     let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
     // H.265 8.7.2 filters every vertical edge of the picture before any

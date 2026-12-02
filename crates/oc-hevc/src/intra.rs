@@ -78,8 +78,14 @@ fn build_border(
         (cy * width_in_ctbs + cx) * tb_per_ctb * tb_per_ctb + z
     };
     let curr_addr = z_addr(x0 >> log2_min_tb, y0 >> log2_min_tb);
+    let curr_slice = pic.info.slice_id[pic.info.index(x0, y0)];
     let avail_at = |nx: usize, ny: usize| -> bool {
-        nx < pw && ny < ph && z_addr((nx << shift) / tb, (ny << shift) / tb) <= curr_addr
+        if nx >= pw || ny >= ph {
+            return false;
+        }
+        let (lx, ly) = (nx << shift, ny << shift);
+        pic.info.slice_id[pic.info.index(lx, ly)] == curr_slice
+            && z_addr(lx / tb, ly / tb) <= curr_addr
     };
 
     let avail_left = x0 > 0;
@@ -137,8 +143,10 @@ fn build_border(
         let bi_int = strong
             && c == 0
             && n == 32
-            && (border[off] + border[off + 32] - 2 * border[off + 16]).abs() < (1 << (pic.bit_depth - 5))
-            && (border[off] + border[off - 32] - 2 * border[off - 16]).abs() < (1 << (pic.bit_depth - 5));
+            // H.265 8.4.4.2.3 compares the corner with the two outermost
+            // reference samples, not with the midpoints used for filtering.
+            && (border[off] + border[off + 2 * n] - 2 * border[off + n]).abs() < (1 << (pic.bit_depth - 5))
+            && (border[off] + border[off - 2 * n] - 2 * border[off - n]).abs() < (1 << (pic.bit_depth - 5));
         let mut filtered = border;
         if bi_int {
             for i in 1..=(2 * n - 1) {

@@ -84,6 +84,9 @@ pub struct PicInfo {
     pub tu_id: Vec<u32>,
     /// Cells whose residuals were coded with cu_transquant_bypass_flag.
     pub bypass: Vec<u8>,
+    /// Slice segment each cell belongs to.  Neighbouring samples from a
+    /// different slice are unavailable for prediction (H.265 8.4.2).
+    pub slice_id: Vec<u32>,
 }
 
 impl PicInfo {
@@ -109,6 +112,7 @@ impl PicInfo {
             deblock_off: vec![0; n],
             tu_id: vec![0; n],
             bypass: vec![0; n],
+            slice_id: vec![u32::MAX; n],
         }
     }
 

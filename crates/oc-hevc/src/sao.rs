@@ -52,6 +52,7 @@ pub fn apply(
     log2_ctb: u32,
     sao_luma: bool,
     sao_chroma: bool,
+    filter_across_slices: bool,
 ) {
     let ctb = 1usize << log2_ctb;
     let width = pic.width;
@@ -61,6 +62,7 @@ pub fn apply(
     let bit_depth = pic.bit_depth;
     let max = (1i32 << bit_depth) - 1;
     let bypass = pic.info.bypass.clone();
+    let slice_id = pic.info.slice_id.clone();
     let width4 = pic.info.width4;
     let bypass_at = |x: usize, y: usize| -> bool {
         bypass[(y / 4) * width4 + x / 4] != 0
@@ -111,12 +113,24 @@ pub fn apply(
                             continue;
                         }
                         let mut outside = false;
+                        let luma_id = slice_id[((y << sub) / 4) * width4 + ((x << sub) / 4)];
                         for k in 0..2 {
                             let xs = x as isize + h[k];
                             let ys = y as isize + v[k];
                             if xs < 0 || ys < 0 || xs >= pw as isize || ys >= ph as isize {
                                 outside = true;
                                 break;
+                            }
+                            // SAO edge offsets may not use a neighbour from a
+                            // different slice when cross slice filtering is
+                            // disabled (H.265 8.7.3, edge classification).
+                            if !filter_across_slices {
+                                let nx = (xs as usize) << sub;
+                                let ny = (ys as usize) << sub;
+                                if slice_id[(ny / 4) * width4 + (nx / 4)] != luma_id {
+                                    outside = true;
+                                    break;
+                                }
                             }
                         }
                         if outside {
