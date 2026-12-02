@@ -1,5 +1,24 @@
 //! Picture storage and the per-block metadata a decoder needs.
 
+/// Splits plane data into mutable row slices. The ranges must be contiguous
+/// and start at row zero: filters partition a picture into disjoint row
+/// bands and hand each worker only the rows it may write.
+pub fn split_rows<'a>(
+    data: &'a mut [u16],
+    width: usize,
+    ranges: &[(usize, usize)],
+) -> Vec<&'a mut [u16]> {
+    let mut rest = data;
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(y0, y1) in ranges {
+        let n = y1.saturating_sub(y0) * width;
+        let (head, tail) = rest.split_at_mut(n);
+        out.push(head);
+        rest = tail;
+    }
+    out
+}
+
 /// One image plane. Samples are kept in 16 bit words so 8 and 10 bit
 /// streams share the same representation; only the low bits are used.
 #[derive(Clone, Debug)]

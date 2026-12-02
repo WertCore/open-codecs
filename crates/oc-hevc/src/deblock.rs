@@ -5,7 +5,7 @@
 //! whether either side is intra predicted and whether either side carries
 //! non zero coefficients. The filter itself follows 8.7.2.5.
 
-use crate::picture::{Picture, PRED_INTRA, PRED_PCM};
+use crate::picture::{split_rows, Picture, PRED_INTRA, PRED_PCM};
 
 /// H.265 table 8-23, tc prime for QP 0..53.
 const TC_TABLE: [i32; 54] = [
@@ -478,24 +478,6 @@ fn apply_edge(
             e.filter_q,
         );
     }
-}
-
-/// Splits a plane into mutable row slices. The ranges must be contiguous and
-/// start at row zero, which is how `Band` partitions the picture.
-fn split_rows<'a>(
-    data: &'a mut [u16],
-    width: usize,
-    ranges: &[(usize, usize)],
-) -> Vec<&'a mut [u16]> {
-    let mut rest = data;
-    let mut out = Vec::with_capacity(ranges.len());
-    for &(y0, y1) in ranges {
-        let n = y1.saturating_sub(y0) * width;
-        let (head, tail) = rest.split_at_mut(n);
-        out.push(head);
-        rest = tail;
-    }
-    out
 }
 
 /// Partitions the picture into worker groups of 8 luma row bands. A

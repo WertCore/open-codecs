@@ -55,14 +55,15 @@ fn avx2_available() -> bool {
 unsafe fn band_chunk_avx2(
     source: &[u16],
     dst: &mut [u16],
-    base: usize,
+    src_base: usize,
+    dst_base: usize,
     shift: i32,
     first: usize,
     offsets: &[i32; 4],
     max: i32,
     bypass: &[bool; 16],
 ) {
-    let vp = _mm256_loadu_si256(source.as_ptr().add(base) as *const __m256i);
+    let vp = _mm256_loadu_si256(source.as_ptr().add(src_base) as *const __m256i);
     let bands = _mm256_and_si256(
         _mm256_sra_epi16(vp, _mm_cvtsi32_si128(shift)),
         _mm256_set1_epi16(31),
@@ -87,7 +88,7 @@ unsafe fn band_chunk_avx2(
     }
     let mask = _mm256_loadu_si256(blend.as_ptr() as *const __m256i);
     result = _mm256_blendv_epi8(vp, result, mask);
-    _mm256_storeu_si256(dst.as_mut_ptr().add(base) as *mut __m256i, result);
+    _mm256_storeu_si256(dst.as_mut_ptr().add(dst_base) as *mut __m256i, result);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -141,57 +142,52 @@ unsafe fn edge_chunk_avx2(
     _mm256_storeu_si256(dst.as_mut_ptr().add(base) as *mut __m256i, result);
 }
 
-/// Applies the sample adaptive offset to every coding tree block of a picture.
+/// Applies one component of SAO to a contiguous group of CTB rows.
 ///
-/// `infos` holds one entry per coding tree block in raster scan order, and
-/// `log2_ctb` is the size of a coding tree block in luma samples.
+/// `source` is the deblocked plane shared immutably by every worker; `dst`
+/// is this worker's exclusive row range of the same plane. SAO always reads
+/// the deblocked input, never a sample already offset by another CTB, so the
+/// source planes can be shared without synchronization.
 #[allow(clippy::too_many_arguments)]
-pub fn apply(
-    pic: &mut Picture,
+fn apply_band(
     infos: &[SaoInfo],
-    log2_ctb: u32,
-    sao_luma: bool,
-    sao_chroma: bool,
+    c: usize,
+    ctb_row: (usize, usize),
+    wctb: usize,
+    ctb: usize,
+    bit_depth: u32,
+    max: i32,
+    source: &crate::picture::Plane,
+    dst: &mut [u16],
+    dst_y0: usize,
+    bypass: &[u8],
+    slice_id: &[u32],
+    width4: usize,
     filter_across_slices: bool,
+    use_simd: bool,
 ) {
-    let ctb = 1usize << log2_ctb;
-    let width = pic.width;
-    let height = pic.height;
-    let wctb = (width + ctb - 1) / ctb;
-    let hctb = (height + ctb - 1) / ctb;
-    let bit_depth = pic.bit_depth;
-    let max = (1i32 << bit_depth) - 1;
-    let bypass = pic.info.bypass.clone();
-    let slice_id = pic.info.slice_id.clone();
-    let width4 = pic.info.width4;
-    let bypass_at = |x: usize, y: usize| -> bool {
-        bypass[(y / 4) * width4 + x / 4] != 0
+    let sub = if c == 0 { 0 } else { 1 };
+    let cs = ctb >> sub;
+    let pw = source.width;
+    let ph = source.height;
+    let bypass_at = |x: usize, y: usize| -> bool { bypass[(y / 4) * width4 + x / 4] != 0 };
+    let slice_at = |x: usize, y: usize| -> u32 { slice_id[(y / 4) * width4 + x / 4] };
+    let put = |d: &mut [u16], x: usize, y: usize, v: u16| {
+        d[(y - dst_y0) * pw + x] = v;
     };
-    // Keep the scalar path when tracing individual samples so Plane::set can
-    // report them; release builds compile watch_target() to None.
-    #[cfg(target_arch = "x86_64")]
-    let use_simd = avx2_available() && crate::trace::watch_target().is_none();
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_simd = false;
-    // Input of the filter: the picture as it stands after deblocking.
-    let input = [pic.y.clone(), pic.u.clone(), pic.v.clone()];
-    for c in 0..3 {
-        if (c == 0 && !sao_luma) || (c > 0 && !sao_chroma) {
-            continue;
-        }
-        let sub = if c == 0 { 0 } else { 1 };
-        let (pw, ph) = (pic.plane(c).width, pic.plane(c).height);
-        let cs = ctb >> sub;
-        let source = &input[c];
-        let dst = pic.plane_mut(c);
-        for addr in 0..(wctb * hctb).min(infos.len()) {
+    for ctb_y in ctb_row.0..ctb_row.1 {
+        for ctb_x in 0..wctb {
+            let addr = ctb_y * wctb + ctb_x;
+            if addr >= infos.len() {
+                continue;
+            }
             let info = infos[addr];
             let ty = info.offset_type(c);
             if ty == 0 {
                 continue;
             }
-            let x0 = (addr % wctb) * cs;
-            let y0 = (addr / wctb) * cs;
+            let x0 = ctb_x * cs;
+            let y0 = ctb_y * cs;
             if x0 >= pw || y0 >= ph {
                 continue;
             }
@@ -227,41 +223,51 @@ pub fn apply(
                                 let x = x0 + i + k;
                                 pv[k] = source.get(x, y) as i16;
                                 byp[k] = bypass_at(x << sub, y << sub);
-                                let luma_id = slice_id[((y << sub) / 4) * width4 + ((x << sub) / 4)];
+                                let luma_id = slice_at(x << sub, y << sub);
                                 for n in 0..2 {
                                     let xs = x as isize + h[n];
                                     let ys = y as isize + v[n];
-                                    let mut ok = xs >= 0 && ys >= 0 && xs < pw as isize && ys < ph as isize;
+                                    let mut ok =
+                                        xs >= 0 && ys >= 0 && xs < pw as isize && ys < ph as isize;
                                     if ok && !filter_across_slices {
-                                        let nx = (xs as usize) << sub;
-                                        let ny = (ys as usize) << sub;
-                                        ok = slice_id[(ny / 4) * width4 + (nx / 4)] == luma_id;
+                                        ok = slice_at((xs as usize) << sub, (ys as usize) << sub)
+                                            == luma_id;
                                     }
                                     if !ok {
                                         valid[k] = false;
                                         continue;
                                     }
                                     let value = source.get(xs as usize, ys as usize) as i16;
-                                    if n == 0 { av[k] = value } else { bv[k] = value }
+                                    if n == 0 {
+                                        av[k] = value
+                                    } else {
+                                        bv[k] = value
+                                    }
                                 }
                             }
                             unsafe {
                                 edge_chunk_avx2(
-                                    &mut dst.data,
-                                    y * pw + x0 + i,
-                                    pv, av, bv, valid, byp, &table, max,
+                                    dst,
+                                    (y - dst_y0) * pw + x0 + i,
+                                    pv,
+                                    av,
+                                    bv,
+                                    valid,
+                                    byp,
+                                    &table,
+                                    max,
                                 );
                             }
                             i += 16;
                             continue;
                         }
-                        let (x, y) = (x0 + i, y0 + j);
+                        let x = x0 + i;
                         if bypass_at(x << sub, y << sub) {
                             i += 1;
                             continue;
                         }
                         let mut outside = false;
-                        let luma_id = slice_id[((y << sub) / 4) * width4 + ((x << sub) / 4)];
+                        let luma_id = slice_at(x << sub, y << sub);
                         for k in 0..2 {
                             let xs = x as isize + h[k];
                             let ys = y as isize + v[k];
@@ -272,13 +278,11 @@ pub fn apply(
                             // SAO edge offsets may not use a neighbour from a
                             // different slice when cross slice filtering is
                             // disabled (H.265 8.7.3, edge classification).
-                            if !filter_across_slices {
-                                let nx = (xs as usize) << sub;
-                                let ny = (ys as usize) << sub;
-                                if slice_id[(ny / 4) * width4 + (nx / 4)] != luma_id {
-                                    outside = true;
-                                    break;
-                                }
+                            if !filter_across_slices
+                                && slice_at((xs as usize) << sub, (ys as usize) << sub) != luma_id
+                            {
+                                outside = true;
+                                break;
                             }
                         }
                         if outside {
@@ -286,11 +290,13 @@ pub fn apply(
                             continue;
                         }
                         let p = source.get(x, y) as i32;
-                        let a = source.get((x as isize + h[0]) as usize, (y as isize + v[0]) as usize) as i32;
-                        let b = source.get((x as isize + h[1]) as usize, (y as isize + v[1]) as usize) as i32;
+                        let a = source.get((x as isize + h[0]) as usize, (y as isize + v[0]) as usize)
+                            as i32;
+                        let b = source.get((x as isize + h[1]) as usize, (y as isize + v[1]) as usize)
+                            as i32;
                         let off = table[(sign(p - a) + sign(p - b) + 2) as usize];
                         if off != 0 {
-                            dst.set(x, y, (p + off).clamp(0, max) as u16);
+                            put(dst, x, y, (p + off).clamp(0, max) as u16);
                         }
                         i += 1;
                     }
@@ -319,8 +325,9 @@ pub fn apply(
                                 unsafe {
                                     band_chunk_avx2(
                                         &source.data,
-                                        &mut dst.data,
+                                        dst,
                                         y * pw + x0 + i,
+                                        (y - dst_y0) * pw + x0 + i,
                                         shift as i32,
                                         first,
                                         &info.offsets[c],
@@ -332,7 +339,7 @@ pub fn apply(
                                 continue;
                             }
                         }
-                        let (x, y) = (x0 + i, y0 + j);
+                        let x = x0 + i;
                         if bypass_at(x << sub, y << sub) {
                             i += 1;
                             continue;
@@ -341,7 +348,7 @@ pub fn apply(
                         let band = band_table[(p >> shift).min(31) as usize];
                         if band > 0 {
                             let off = info.offsets[c][(band - 1) as usize];
-                            dst.set(x, y, (p + off).clamp(0, max) as u16);
+                            put(dst, x, y, (p + off).clamp(0, max) as u16);
                         }
                         i += 1;
                     }
@@ -349,6 +356,133 @@ pub fn apply(
             }
         }
     }
+}
+
+/// Applies the sample adaptive offset to every coding tree block of a picture.
+///
+/// `infos` holds one entry per coding tree block in raster scan order, and
+/// `log2_ctb` is the size of a coding tree block in luma samples. CTB rows are
+/// split into worker groups; every worker reads the same deblocked snapshot
+/// and writes only its own rows of the destination planes.
+#[allow(clippy::too_many_arguments)]
+pub fn apply(
+    pic: &mut Picture,
+    infos: &[SaoInfo],
+    log2_ctb: u32,
+    sao_luma: bool,
+    sao_chroma: bool,
+    filter_across_slices: bool,
+) {
+    let ctb = 1usize << log2_ctb;
+    let width = pic.width;
+    let height = pic.height;
+    let wctb = width.div_ceil(ctb);
+    let hctb = height.div_ceil(ctb);
+    let bit_depth = pic.bit_depth;
+    let max = (1i32 << bit_depth) - 1;
+    let bypass = pic.info.bypass.clone();
+    let slice_id = pic.info.slice_id.clone();
+    let width4 = pic.info.width4;
+    // Keep the scalar path when tracing individual samples so Plane::set can
+    // report them; release builds compile watch_target() to None.
+    #[cfg(target_arch = "x86_64")]
+    let use_simd = avx2_available() && crate::trace::watch_target().is_none();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_simd = false;
+    // Input of the filter: the picture as it stands after deblocking.
+    let input = [pic.y.clone(), pic.u.clone(), pic.v.clone()];
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+    let per = hctb.div_ceil(workers).max(1);
+    let groups = hctb.div_ceil(per).max(1);
+    let bands: Vec<(usize, usize)> = (0..groups)
+        .map(|g| (g * per, ((g + 1) * per).min(hctb)))
+        .collect();
+    if workers <= 1 || groups <= 1 || crate::trace::watch_target().is_some() {
+        for c in 0..3 {
+            if (c == 0 && !sao_luma) || (c > 0 && !sao_chroma) {
+                continue;
+            }
+            let dst = pic.plane_mut(c);
+            apply_band(
+                infos,
+                c,
+                (0, hctb),
+                wctb,
+                ctb,
+                bit_depth,
+                max,
+                &input[c],
+                &mut dst.data,
+                0,
+                &bypass,
+                &slice_id,
+                width4,
+                filter_across_slices,
+                use_simd,
+            );
+        }
+        return;
+    }
+    let y_ranges: Vec<_> = bands
+        .iter()
+        .map(|&(a, b)| (a * ctb, (b * ctb).min(pic.y.height)))
+        .collect();
+    let c_ranges: Vec<_> = bands
+        .iter()
+        .map(|&(a, b)| (a * (ctb / 2), (b * (ctb / 2)).min(pic.u.height)))
+        .collect();
+    let y_chunks = crate::picture::split_rows(&mut pic.y.data, pic.y.width, &y_ranges);
+    let u_chunks = crate::picture::split_rows(&mut pic.u.data, pic.u.width, &c_ranges);
+    let v_chunks = crate::picture::split_rows(&mut pic.v.data, pic.v.width, &c_ranges);
+    // Borrow before spawning: the closures are `move` so each loop iteration
+    // must capture a Copy reference rather than move the owned allocation.
+    let input = &input;
+    let bypass = &bypass;
+    let slice_id = &slice_id;
+    let y_ranges = &y_ranges;
+    let c_ranges = &c_ranges;
+    std::thread::scope(|scope| {
+        for (g, (((band, yd), ud), vd)) in bands
+            .iter()
+            .zip(y_chunks)
+            .zip(u_chunks)
+            .zip(v_chunks)
+            .enumerate()
+        {
+            scope.spawn(move || {
+                for c in 0..3 {
+                    if (c == 0 && !sao_luma) || (c > 0 && !sao_chroma) {
+                        continue;
+                    }
+                    let (d, dst_y0) = match c {
+                        0 => (&mut *yd, y_ranges[g].0),
+                        1 => (&mut *ud, c_ranges[g].0),
+                        _ => (&mut *vd, c_ranges[g].0),
+                    };
+                    apply_band(
+                        infos,
+                        c,
+                        *band,
+                        wctb,
+                        ctb,
+                        bit_depth,
+                        max,
+                        &input[c],
+                        d,
+                        dst_y0,
+                        &bypass,
+                        &slice_id,
+                        width4,
+                        filter_across_slices,
+                        use_simd,
+                    );
+                }
+            });
+        }
+    });
 }
 
 fn sign(v: i32) -> i32 {
@@ -370,15 +504,18 @@ mod tests {
         if !avx2_available() {
             return;
         }
-        let source: Vec<u16> = (0..16).map(|i| 300 + i * 17).collect();
+        // The source is a full plane row band while dst is a worker slice,
+        // so the two bases deliberately differ. Reading from dst_base here
+        // silently produced the deblocked value instead of the offset one.
+        let source: Vec<u16> = (0..32).map(|i| 300 + i * 17).collect();
         let mut dst = vec![0u16; 16];
         let offsets = [1, -2, 0, 4];
         let bypass = [false; 16];
         unsafe {
-            band_chunk_avx2(&source, &mut dst, 0, 5, 3, &offsets, 1023, &bypass);
+            band_chunk_avx2(&source, &mut dst, 16, 0, 5, 3, &offsets, 1023, &bypass);
         }
         for i in 0..16 {
-            let p = source[i] as i32;
+            let p = source[16 + i] as i32;
             let band = (p >> 5).min(31) as usize;
             let mut expected = p;
             for k in 0..4 {
