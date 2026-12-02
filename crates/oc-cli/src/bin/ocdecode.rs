@@ -81,6 +81,38 @@ impl Sink {
     }
 }
 
+/// True when the file starts with an ISO base media format box header.
+fn is_mp4(path: &str) -> bool {
+    let mut head = [0u8; 12];
+    match File::open(path) {
+        Ok(mut f) => {
+            std::io::Read::read_exact(&mut f, &mut head).is_ok() && &head[4..8] == b"ftyp"
+        }
+        Err(_) => false,
+    }
+}
+
+/// Writes one decoded picture; returns false once enough pictures were
+/// written. --frames counts displayed pictures, like most decoders.
+fn emit(
+    sink: &mut Sink,
+    preview: Option<(usize, usize)>,
+    pic: &Picture,
+    written: &mut usize,
+    frames: usize,
+    verbose: bool,
+) -> bool {
+    if let Err(e) = sink.write(pic, preview) {
+        eprintln!("write failed: {}", e);
+        std::process::exit(1);
+    }
+    *written += 1;
+    if verbose {
+        eprintln!("picture {} poc {} size {}x{}", written, pic.poc, pic.width, pic.height);
+    }
+    *written < frames
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -123,16 +155,22 @@ fn main() {
         }
     }
 
-    let movie = oc_mp4::open(&args[1]).expect("cannot open mp4");
-    let track = movie.video_track().expect("no video track");
-    let entry = track.sample_entry.clone().expect("no sample entry");
-    let table = track.sample_table();
-    let mut file = File::open(&args[1]).expect("open failed");
+    // MP4 files keep the parameter sets in the sample entry; Annex-B streams
+    // carry them in band, so both are decoded by the same loop below.
+    let movie = if is_mp4(&args[1]) {
+        Some(oc_mp4::open(&args[1]).expect("cannot open mp4"))
+    } else {
+        None
+    };
+    let track = movie.as_ref().and_then(|m| m.video_track());
+    let entry = track.and_then(|t| t.sample_entry.clone());
+    let table = track.map(|t| t.sample_table());
 
+    let stream_fps = fps_override.unwrap_or_else(|| track.map(|t| t.fps()).unwrap_or(25.0));
     let mut sink = if args[2].to_ascii_lowercase().ends_with(".avi") {
         Sink::Avi {
             path: args[2].clone(),
-            fps: fps_override.unwrap_or_else(|| track.fps()),
+            fps: stream_fps,
             size: preview,
             writer: None,
         }
@@ -141,54 +179,67 @@ fn main() {
     };
 
     let mut decoder = Decoder::new();
-    if let Some(hvcc) = &entry.hvc_c {
-        for (nal_type, _complete, nalus) in &hvcc.arrays {
-            for nal in nalus {
-                if let Err(e) = decoder.decode_nal(nal) {
-                    eprintln!("parameter set array {} ({} bytes): {}", nal_type, nal.len(), e);
-                    std::process::exit(1);
+    let mut written = 0usize;
+    let mut complete = true;
+    if let (Some(entry), Some(table)) = (&entry, &table) {
+        let mut file = File::open(&args[1]).expect("open failed");
+        if let Some(hvcc) = &entry.hvc_c {
+            for (nal_type, _complete, nalus) in &hvcc.arrays {
+                for nal in nalus {
+                    if let Err(e) = decoder.decode_nal(nal) {
+                        eprintln!("parameter set array {} ({} bytes): {}", nal_type, nal.len(), e);
+                        std::process::exit(1);
+                    }
                 }
             }
         }
-    }
-
-    let mut written = 0usize;
-    let mut complete = true;
-    'samples: for (idx, &(offset, size)) in table.iter().enumerate() {
-        let data = oc_mp4::read_at(&mut file, offset, size as usize).expect("read sample");
-        let nals = oc_mp4::sample_nals(&data, &entry);
-        for nal in nals {
-            let pic = match decoder.decode_nal(&nal) {
+        'samples: for (idx, &(offset, size)) in table.iter().enumerate() {
+            let data = oc_mp4::read_at(&mut file, offset, size as usize).expect("read sample");
+            for nal in oc_mp4::sample_nals(&data, entry) {
+                let pic = match decoder.decode_nal(&nal) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("sample {}: {}", idx, e);
+                        std::process::exit(1);
+                    }
+                };
+                if let Some(pic) = pic {
+                    if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
+                        complete = false;
+                        break 'samples;
+                    }
+                }
+            }
+        }
+    } else {
+        let data = std::fs::read(&args[1]).expect("cannot read input");
+        let mut found = 0usize;
+        'nals: for (idx, nal) in oc_hevc::nal::split_annex_b(&data).into_iter().enumerate() {
+            found += 1;
+            let pic = match decoder.decode_nal(nal) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("sample {}: {}", idx, e);
+                    eprintln!("NAL {}: {}", idx, e);
                     std::process::exit(1);
                 }
             };
             if let Some(pic) = pic {
-                if let Err(e) = sink.write(&pic, preview) {
-                    eprintln!("write failed: {}", e);
-                    std::process::exit(1);
-                }
-                written += 1;
-                if verbose {
-                    eprintln!("picture {} poc {} size {}x{}", written, pic.poc, pic.width, pic.height);
-                }
-                // --frames counts displayed pictures, like most decoders.
-                if written >= frames {
+                if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
                     complete = false;
-                    break 'samples;
+                    break 'nals;
                 }
             }
+        }
+        if found == 0 {
+            eprintln!("{}: no Annex-B NAL units", args[1]);
+            std::process::exit(1);
         }
     }
     if complete {
         for pic in decoder.flush() {
-            if let Err(e) = sink.write(&pic, preview) {
-                eprintln!("write failed: {}", e);
-                std::process::exit(1);
+            if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
+                break;
             }
-            written += 1;
         }
     }
     if let Err(e) = sink.finish() {
@@ -201,7 +252,7 @@ fn main() {
         let n = written.max(1) as f64;
         eprintln!(
             "fps {:.3}  per picture: parse {:.1} ms, deblock {:.1} ms, sao {:.1} ms, total {:.1} ms",
-            track.fps(),
+            stream_fps,
             t.parse_ns as f64 / 1e6 / n,
             t.deblock_ns as f64 / 1e6 / n,
             t.sao_ns as f64 / 1e6 / n,

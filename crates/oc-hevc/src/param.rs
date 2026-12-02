@@ -592,6 +592,198 @@ pub fn parse_st_ref_pic_set(
     Ok(rps)
 }
 
+/// Neutral 4x4 scaling list (H.265 7.4.5).
+const DEFAULT_4X4: [u8; 16] = [16; 16];
+
+/// Default 8x8 intra scaling list (H.265 table 7-7).
+const DEFAULT_8X8_INTRA: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19,
+    20, 21, 20, 19, 21, 24, 22, 22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35,
+    35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+];
+
+/// Default 8x8 inter scaling list (H.265 table 7-7).
+const DEFAULT_8X8_INTER: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20,
+    20, 20, 20, 20, 20, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28,
+    28, 28, 28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+];
+
+/// Quantisation scaling factors (H.265 7.4.5).
+///
+/// Up-right diagonal scan of a whole n x n block, as clause 7.4.5 uses it to
+/// turn a transmitted scaling list into a matrix.
+fn diagonal_scan(n: usize) -> Vec<(u8, u8)> {
+    let mut out = Vec::with_capacity(n * n);
+    for d in 0..2 * n - 1 {
+        let lo = d.saturating_sub(n - 1);
+        let hi = d.min(n - 1);
+        for x in lo..=hi {
+            out.push((x as u8, (d - x) as u8));
+        }
+    }
+    out
+}
+
+/// A transmitted list is a 4x4 or 8x8 array in diagonal scan order, so the
+/// 16x16 and 32x32 factors are upsampled from it; for those two sizes the DC
+/// coefficient travels separately. `factors[size_id][matrix_id]` holds the
+/// derived matrix in raster order, with side length `4 << size_id`.
+#[derive(Clone)]
+pub struct ScalingList {
+    factors: [[Box<[u8]>; 6]; 4],
+}
+
+impl Default for ScalingList {
+    fn default() -> Self {
+    Self::flat()
+    }
+}
+
+impl std::fmt::Debug for ScalingList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("ScalingList")
+    }
+}
+
+impl ScalingList {
+    /// No scaling at all: every factor is 16, which reproduces a flat dequant.
+    pub fn flat() -> Self {
+    Self::from_raw(&[[[16u8; 64]; 6]; 4], &[[16u8; 6]; 4])
+    }
+
+    /// The default lists of clause 7.4.5. The 16x16 and 32x32 lists are the
+    /// 8x8 ones upsampled, so one 8x8 table drives every size.
+    pub fn default_lists() -> Self {
+    let mut raw = [[[16u8; 64]; 6]; 4];
+    for m in 0..6 {
+    raw[1][m] = if m < 3 {
+    DEFAULT_8X8_INTRA
+    } else {
+    DEFAULT_8X8_INTER
+    };
+    raw[2][m] = raw[1][m];
+    raw[3][m] = raw[1][m];
+    }
+    Self::from_raw(&raw, &[[16u8; 6]; 4])
+    }
+
+    /// Parses scaling_list_data() as defined by clause 7.3.4.
+    pub fn parse(r: &mut BitReader) -> Result<Self> {
+    let mut raw = [[[16u8; 64]; 6]; 4];
+    let mut dc = [[16u8; 6]; 4];
+    for size_id in 0..4usize {
+    // Only two lists are transmitted for 32x32 blocks.
+    let step = if size_id == 3 { 3 } else { 1 };
+    let mut matrix_id = 0usize;
+    while matrix_id < 6 {
+    if r.flag()? {
+    let coef_num = if size_id == 0 { 16 } else { 64 };
+    let mut next = 8i32;
+    if size_id > 1 {
+    let v = r.se()? + 8;
+    if !(1..=255).contains(&v) {
+    return Err(Error::InvalidParameterSet("scaling list DC coefficient"));
+    }
+    next = v;
+    dc[size_id][matrix_id] = v as u8;
+    }
+    for i in 0..coef_num {
+    let delta = r.se()?;
+    if !(-128..=127).contains(&delta) {
+    return Err(Error::InvalidParameterSet("scaling list delta"));
+    }
+    next = (next + delta + 256) % 256;
+    raw[size_id][matrix_id][i] = next as u8;
+    }
+    } else {
+    let delta = r.ue()? as usize;
+    let delta = if size_id == 3 { delta * 3 } else { delta };
+    if delta > matrix_id {
+    return Err(Error::InvalidParameterSet("scaling list prediction"));
+    }
+    if delta == 0 {
+    // Predicted from the default list of this size.
+    let src: &[u8] = if size_id == 0 {
+    &DEFAULT_4X4
+    } else if matrix_id < 3 {
+    &DEFAULT_8X8_INTRA
+    } else {
+    &DEFAULT_8X8_INTER
+    };
+    raw[size_id][matrix_id][..src.len()].copy_from_slice(src);
+    dc[size_id][matrix_id] = 16;
+    } else {
+    raw[size_id][matrix_id] = raw[size_id][matrix_id - delta];
+    dc[size_id][matrix_id] = dc[size_id][matrix_id - delta];
+    }
+    }
+    matrix_id += step;
+    }
+    }
+    Ok(Self::from_raw(&raw, &dc))
+    }
+
+    /// The matrix used by a transform block of `size_id` and `matrix_id`.
+    pub fn matrix(&self, size_id: usize, matrix_id: usize) -> &[u8] {
+    let side = 4usize << size_id;
+    &self.factors[size_id][matrix_id][..side * side]
+    }
+
+    fn from_raw(raw: &[[[u8; 64]; 6]; 4], dc: &[[u8; 6]; 4]) -> Self {
+    let mut factors: [[Box<[u8]>; 6]; 4] =
+    std::array::from_fn(|_| std::array::from_fn(|_| vec![16u8; 1024].into_boxed_slice()));
+    for size_id in 0..4usize {
+    let side = 4usize << size_id;
+    for matrix_id in 0..6usize {
+    let mut f = vec![0u8; side * side];
+    match size_id {
+    0 | 1 => {
+    // The list is transmitted in diagonal scan order.
+    for (i, &(x, y)) in diagonal_scan(side).iter().enumerate() {
+    f[y as usize * side + x as usize] = raw[size_id][matrix_id][i];
+    }
+    }
+    _ => {
+    // 16x16 and 32x32 lists are an 8x8 grid of factors, each
+    // covering a 2x2 or 4x4 block of the transform.
+    let sub = 1usize << (size_id - 1);
+    for (i, &(x, y)) in diagonal_scan(8).iter().enumerate() {
+    let (bx, by) = (sub * x as usize, sub * y as usize);
+    for dy in 0..sub {
+    for dx in 0..sub {
+    f[(by + dy) * side + bx + dx] = raw[size_id][matrix_id][i];
+    }
+    }
+    }
+    f[0] = dc[size_id][matrix_id];
+    }
+    }
+    factors[size_id][matrix_id] = f.into_boxed_slice();
+    }
+    if size_id == 3 {
+    // No 32x32 chroma list is transmitted: the chroma matrices
+    // repeat the 8x8 chroma list over 4x4 blocks (7.4.5).
+    for m in [1usize, 2, 4, 5] {
+    let src: [u8; 64] = factors[1][m][..64].try_into().unwrap();
+    let mut f = vec![0u8; 32 * 32];
+    for y in 0..8 {
+    for x in 0..8 {
+    for dy in 0..4 {
+    for dx in 0..4 {
+    f[(4 * y + dy) * 32 + 4 * x + dx] = src[y * 8 + x];
+    }
+    }
+    }
+    }
+    factors[3][m] = f.into_boxed_slice();
+    }
+    }
+    }
+    Self { factors }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Sps {
     pub id: u32,
@@ -617,6 +809,10 @@ pub struct Sps {
     pub max_transform_hierarchy_depth_inter: u32,
     pub max_transform_hierarchy_depth_intra: u32,
     pub scaling_list_enabled: bool,
+    /// Bit offset of scaling_list_enabled_flag in the SPS RBSP.
+    pub scaling_list_bit_pos: usize,
+    /// Derived factors; flat when scaling lists are disabled.
+    pub scaling_list: ScalingList,
     pub amp_enabled: bool,
     pub sao_enabled: bool,
     pub pcm_enabled: bool,
@@ -634,31 +830,6 @@ pub struct Sps {
     pub temporal_mvp_enabled: bool,
     pub strong_intra_smoothing: bool,
     pub vui: Option<Vui>,
-}
-
-/// Skips scaling_list_data() as defined by clause 7.3.4.
-pub fn skip_scaling_list_data(r: &mut BitReader) -> Result<()> {
-    for size_id in 0..4usize {
-        let step = if size_id == 3 { 3 } else { 1 };
-        let mut matrix_id = 0usize;
-        while matrix_id < 6 {
-            if !r.flag()? {
-                r.ue()?;
-            } else {
-                let len = if size_id > 1 { 64 } else { 16 };
-                let mut next_coef = 8i32;
-                let mut coef = r.se()?;
-                for _ in 0..len {
-                    if next_coef != 0 {
-                        next_coef = (coef + next_coef + 256) % 256;
-                    }
-                    coef = if next_coef != 0 { r.se()? } else { 0 };
-                }
-            }
-            matrix_id += step;
-        }
-    }
-    Ok(())
 }
 
 impl Sps {
@@ -720,9 +891,16 @@ impl Sps {
         sps.max_transform_hierarchy_depth_inter = r.ue()?;
         sps.max_transform_hierarchy_depth_intra = r.ue()?;
 
+        sps.scaling_list_bit_pos = r.bit_pos();
         sps.scaling_list_enabled = r.flag()?;
-        if sps.scaling_list_enabled && r.flag()? {
-            skip_scaling_list_data(r)?;
+        if sps.scaling_list_enabled {
+            sps.scaling_list = if r.flag()? {
+                ScalingList::parse(r)?
+            } else {
+                ScalingList::default_lists()
+            };
+        } else {
+            sps.scaling_list = ScalingList::flat();
         }
         sps.amp_enabled = r.flag()?;
         sps.sao_enabled = r.flag()?;
@@ -865,6 +1043,10 @@ pub struct Pps {
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level: u32,
     pub slice_segment_header_extension_present: bool,
+    /// Picture scaling lists, which override the SPS ones when present.
+    pub scaling_list: Option<ScalingList>,
+    /// Bit offset of pps_scaling_list_data_present_flag in the PPS RBSP.
+    pub scaling_list_bit_pos: usize,
     pub log2_max_transform_skip_block_size_minus2: u32,
     pub cross_component_prediction_enabled: bool,
     pub chroma_qp_offset_list_enabled: bool,
@@ -935,9 +1117,9 @@ impl Pps {
                 pps.tc_offset_div2 = r.se()?;
             }
         }
+        pps.scaling_list_bit_pos = r.bit_pos();
         if r.flag()? {
-            // Scaling lists are rejected by the picture decoder.
-            skip_scaling_list_data(r)?;
+            pps.scaling_list = Some(ScalingList::parse(r)?);
         }
         pps.lists_modification_present = r.flag()?;
         pps.log2_parallel_merge_level = r.ue()?.saturating_add(2);
@@ -1135,5 +1317,222 @@ mod tests {
             }
         }
         assert!(covered.iter().all(|&c| c), "tiles must cover the picture exactly");
+    }
+
+    /// A minimal RBSP bit writer for building scaling_list_data() payloads.
+    struct Bits {
+        bits: Vec<bool>,
+    }
+
+    impl Bits {
+        fn new() -> Self {
+            Self { bits: Vec::new() }
+        }
+
+        fn bit(&mut self, b: bool) {
+            self.bits.push(b);
+        }
+
+        fn ue(&mut self, value: u32) {
+            let v = value + 1;
+            let len = 32 - v.leading_zeros();
+            for _ in 0..len - 1 {
+                self.bits.push(false);
+            }
+            for i in (0..len).rev() {
+                self.bits.push((v >> i) & 1 == 1);
+            }
+        }
+
+        fn se(&mut self, value: i32) {
+            if value > 0 {
+                self.ue((2 * value - 1) as u32);
+            } else {
+                self.ue((-2 * value) as u32);
+            }
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
+            for (i, b) in self.bits.iter().enumerate() {
+                if *b {
+                    out[i / 8] |= 0x80 >> (i % 8);
+                }
+            }
+            out
+        }
+    }
+
+    /// Appends one explicitly coded matrix with the given DC and factors.
+    fn explicit_matrix(w: &mut Bits, size_id: usize, dc: i32, values: &[i32]) {
+        w.bit(true);
+        let mut next = 8;
+        if size_id > 1 {
+            w.se(dc - 8);
+            next = dc;
+        }
+        for &v in values {
+            let mut delta = (v - next).rem_euclid(256);
+            if delta > 127 {
+                delta -= 256;
+            }
+            w.se(delta);
+            next = v;
+        }
+    }
+
+    #[test]
+    fn scaling_lists_default_to_flat() {
+        let sl = ScalingList::flat();
+        for size_id in 0..4 {
+            for matrix_id in 0..6 {
+                assert!(sl.matrix(size_id, matrix_id).iter().all(|&v| v == 16));
+            }
+        }
+    }
+
+    #[test]
+    fn default_scaling_lists_follow_the_spec_tables() {
+        let sl = ScalingList::default_lists();
+        assert!(sl.matrix(0, 0).iter().all(|&v| v == 16));
+        // The 8x8 matrices hold exactly the spec tables (H.265 table 7-7),
+        // whichever scan order the derivation places them in.
+        let sorted = |m: &[u8]| {
+            let mut v = m.to_vec();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(sorted(sl.matrix(1, 0)), sorted(&DEFAULT_8X8_INTRA));
+        assert_eq!(sorted(sl.matrix(1, 2)), sorted(&DEFAULT_8X8_INTRA));
+        assert_eq!(sorted(sl.matrix(1, 3)), sorted(&DEFAULT_8X8_INTER));
+        assert_eq!(sorted(sl.matrix(1, 5)), sorted(&DEFAULT_8X8_INTER));
+        // 16x16 and 32x32 matrices replicate each 8x8 factor over 2x2 /
+        // 4x4 blocks, DC included.
+        let m8 = sl.matrix(1, 0);
+        let m16 = sl.matrix(2, 0);
+        let m32 = sl.matrix(3, 0);
+        assert_eq!(m16[0], 16);
+        assert_eq!(m32[0], 16);
+        for y in 0..8 {
+            for x in 0..8 {
+                let v = m8[y * 8 + x];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        assert_eq!(m16[(2 * y + dy) * 16 + 2 * x + dx], v, "16x16 {} {}", x, y);
+                    }
+                }
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        assert_eq!(m32[(4 * y + dy) * 32 + 4 * x + dx], v, "32x32 {} {}", x, y);
+                    }
+                }
+            }
+        }
+        // The 32x32 chroma matrices repeat the 8x8 chroma list.
+        let c8 = sl.matrix(1, 2);
+        let c32 = sl.matrix(3, 2);
+        assert_eq!(c32[0], c8[0]);
+        for y in 0..8 {
+            for x in 0..8 {
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        assert_eq!(c32[(4 * y + dy) * 32 + 4 * x + dx], c8[y * 8 + x]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_lists_follow_the_block_diagonal_scan() {
+        // The transmitted list is laid out in the up-right diagonal scan of
+        // the whole block, so the matrix is its inverse permutation.
+        let mut w = Bits::new();
+        explicit_matrix(&mut w, 0, 0, &(1..=16).collect::<Vec<_>>());
+        for _ in 1..6 {
+            w.bit(false);
+            w.ue(1);
+        }
+        explicit_matrix(&mut w, 1, 0, &(1..=64).collect::<Vec<_>>());
+        for _ in 1..6 {
+            w.bit(false);
+            w.ue(1);
+        }
+        for _ in 0..6 {
+            w.bit(false);
+            w.ue(0);
+        }
+        for _ in 0..2 {
+            w.bit(false);
+            w.ue(0);
+        }
+        let bytes = w.bytes();
+        let mut r = BitReader::new(&bytes);
+        let sl = ScalingList::parse(&mut r).unwrap();
+        for (side, size_id) in [(4usize, 0usize), (8, 1)] {
+            let m = sl.matrix(size_id, 0);
+            for (i, &(x, y)) in diagonal_scan(side).iter().enumerate() {
+                assert_eq!(
+                    m[y as usize * side + x as usize],
+                    (i + 1) as u8,
+                    "side {} scan index {}",
+                    side,
+                    i
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_list_data_is_parsed_in_scan_order() {
+        let mut w = Bits::new();
+        // sizeId 0: matrix 0 explicit with a non flat DC, the rest copied.
+        explicit_matrix(&mut w, 0, 0, &[20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 19]);
+        for _ in 1..6 {
+            w.bit(false);
+            w.ue(1);
+        }
+        // sizeId 1: matrix 0 explicit, the rest copied.
+        explicit_matrix(&mut w, 1, 0, &[18; 64]);
+        for _ in 1..6 {
+            w.bit(false);
+            w.ue(1);
+        }
+        // sizeId 2: matrix 0 explicit with a separate DC, the rest copied.
+        explicit_matrix(&mut w, 2, 12, &[30; 64]);
+        for _ in 1..6 {
+            w.bit(false);
+            w.ue(1);
+        }
+        // sizeId 3: matrix 0 explicit, matrix 3 copies it.
+        explicit_matrix(&mut w, 3, 40, &[50; 64]);
+        w.bit(false);
+        w.ue(1);
+
+        let bytes = w.bytes();
+        let mut r = BitReader::new(&bytes);
+        let sl = ScalingList::parse(&mut r).unwrap();
+        // 4x4: the DC comes from the first transmitted factor; the
+        // remaining factors only differ in one position.
+        let m = sl.matrix(0, 0);
+        assert_eq!(m[0], 20);
+        assert_eq!(m.iter().filter(|&&v| v == 19).count(), 1);
+        assert_eq!(m.iter().filter(|&&v| v == 20).count(), 15);
+        assert_eq!(sl.matrix(0, 5), m);
+        // 8x8.
+        let m = sl.matrix(1, 0);
+        assert_eq!(m[0], 18);
+        assert!(m.iter().all(|&v| v == 18));
+        assert_eq!(sl.matrix(1, 4), m);
+        // 16x16: the DC is coded separately and overrides the grid.
+        let m = sl.matrix(2, 0);
+        assert_eq!(m[0], 12);
+        assert_eq!(m.iter().filter(|&&v| v == 12).count(), 1);
+        assert_eq!(m.iter().filter(|&&v| v == 30).count(), 255);
+        assert_eq!(sl.matrix(2, 5), m);
+        // 32x32: matrix 3 copies matrix 0, including the DC.
+        assert_eq!(sl.matrix(3, 0)[0], 40);
+        assert_eq!(sl.matrix(3, 3), sl.matrix(3, 0));
+        assert_eq!(sl.matrix(3, 0).iter().filter(|&&v| v == 40).count(), 1);
     }
 }

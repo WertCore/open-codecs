@@ -557,6 +557,17 @@ fn poc_lsb_lt_poc(lsb: i32, poc_lsb: i32, poc: i32, max_lsb: i32) -> i32 {
     value + poc - poc_lsb
 }
 
+/// H.265 8.6.3: which scaling list a transform block of this size and
+/// component uses. Chroma blocks always pick a chroma matrix; 32x32 blocks
+/// select luma-intra or luma-inter.
+fn scaling_matrix_id(cidx: usize, log2_tb: u32, intra: bool) -> usize {
+    let mut matrix_id = if log2_tb == 5 { 0 } else { cidx };
+    if !intra {
+        matrix_id += if log2_tb < 5 { 3 } else { 1 };
+    }
+    matrix_id
+}
+
 fn peek_pps_id(nal: &[u8], hdr: &NalHeader) -> Result<u32> {
     let rbsp = ebsp_to_rbsp(nal);
     if rbsp.len() < 3 {
@@ -592,9 +603,7 @@ fn decode_slice(
     if sps.separate_colour_plane {
         return Err(Error::Unsupported("separate colour planes"));
     }
-    if sps.scaling_list_enabled {
-        return Err(Error::Unsupported("scaling lists"));
-    }
+
     let init_type = match sh.slice_type {
         SliceType::I => 0,
         SliceType::P => {
@@ -2087,7 +2096,7 @@ impl<'a> Dec<'a> {
             let scan_l = self.scan_index(intra_mode, angular_ok);
             let scan_c = self.scan_index(intra_mode_c, angular_ok);
             if cbf_luma {
-                self.residual_block(x0, y0, log2_tb, 0, scan_l, self.qp_y)?;
+                self.residual_block(x0, y0, log2_tb, 0, scan_l, self.qp_y, intra)?;
             }
             if log2_tb > 2 {
                 self.chroma_unit(x0, y0, log2_tb - 1, cbf_cb, cbf_cr, scan_c, intra_mode_c)?;
@@ -2181,7 +2190,7 @@ impl<'a> Dec<'a> {
         }
         if cbf_cb {
             let qp = self.chroma_qp(1);
-            self.residual_block(x, y, log2_c, 1, scan, qp)?;
+            self.residual_block(x, y, log2_c, 1, scan, qp, intra)?;
         }
         if intra {
             intra::predict(
@@ -2199,7 +2208,7 @@ impl<'a> Dec<'a> {
         }
         if cbf_cr {
             let qp = self.chroma_qp(2);
-            self.residual_block(x, y, log2_c, 2, scan, qp)?;
+            self.residual_block(x, y, log2_c, 2, scan, qp, intra)?;
         }
         Ok(())
     }
@@ -2212,8 +2221,21 @@ impl<'a> Dec<'a> {
         cidx: usize,
         scan: u8,
         qp: i32,
+        intra: bool,
     ) -> Result<()> {
         let qp_bd = 6 * (self.bit_depth(cidx) as i32 - 8);
+        // H.265 8.6.3: the PPS lists override the SPS ones when present.
+        let scaling = if self.sps.scaling_list_enabled {
+            let list = self
+                .pps
+                .scaling_list
+                .as_ref()
+                .unwrap_or(&self.sps.scaling_list);
+            let matrix_id = scaling_matrix_id(cidx, log2_tb, intra);
+            Some(list.matrix((log2_tb - 2) as usize, matrix_id))
+        } else {
+            None
+        };
         let r = residual::decode(
             &mut self.cabac,
             &mut self.models,
@@ -2224,6 +2246,7 @@ impl<'a> Dec<'a> {
             scan,
             qp + qp_bd,
             self.cu_transquant_bypass,
+            scaling,
         )?;
         if r.empty {
             return Ok(());

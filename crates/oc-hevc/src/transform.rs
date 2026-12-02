@@ -20,17 +20,18 @@ const DST4: [[i32; 4]; 4] = [
 /// Inverse quantization of one transform block (H.265 8.6.3).
 ///
 /// level is the parsed quantized coefficient, qp already includes the bit
-/// depth offset, and log2_size the transform size.
-pub fn dequantize(level: i32, qp: i32, bit_depth: u32, log2_size: u32) -> i32 {
-    // H.265 8.6.3 with the flat scaling factor of 16 (no scaling lists).
+/// depth offset, and log2_size the transform size. `m` is the scaling factor
+/// for this position, 16 where no scaling list applies.
+pub fn dequantize(level: i32, qp: i32, bit_depth: u32, log2_size: u32, m: i32) -> i32 {
+    // H.265 8.6.3.
     let shift = bit_depth as i32 + log2_size as i32 - 5;
     debug_assert!(shift >= 1);
     let add = 1i64 << (shift - 1);
     let q = qp.div_euclid(6);
     let r = qp.rem_euclid(6) as usize;
-    let scale = LEVEL_SCALE[r] as i64;
+    let scale = LEVEL_SCALE[r] as i64 * m as i64;
     let scale = if q >= 0 { scale << q } else { scale >> (-q) };
-    let v = (level as i64 * scale * 16 + add) >> shift;
+    let v = (level as i64 * scale + add) >> shift;
     v.clamp(-32768, 32767) as i32
 }
 
@@ -254,5 +255,41 @@ mod tests {
                 assert_eq!(want, got, "n {} bd {}", n, bd);
             }
         }
+    }
+
+    /// The scaling factor enters the inverse quantisation exactly as the
+    /// levelScale lookup and rounding shift of clause 8.6.3 prescribe.
+    #[test]
+    fn dequantize_applies_the_scaling_factor() {
+        for &(qp, bd, log2_size, m) in &[
+            (0i32, 8u32, 2u32, 32i32),
+            (17, 10, 3, 40),
+            (-9, 8, 5, 8),
+            (51, 10, 4, 16),
+        ] {
+            let level = 1237i32;
+            let shift = (bd + log2_size - 5) as i32;
+            let add = 1i64 << (shift - 1);
+            let q = qp.div_euclid(6);
+            let r = qp.rem_euclid(6) as usize;
+            let mut scale = LEVEL_SCALE[r] as i64 * m as i64;
+            scale = if q >= 0 { scale << q } else { scale >> (-q) };
+            let expected =
+                ((level as i64 * scale + add) >> shift).clamp(-32768, 32767) as i32;
+            assert_eq!(
+                dequantize(level, qp, bd, log2_size, m),
+                expected,
+                "qp {} bd {} n {} m {}",
+                qp,
+                bd,
+                1 << log2_size,
+                m
+            );
+        }
+        // Doubling the factor doubles the result before the shift rounds.
+        assert_eq!(
+            dequantize(100, 0, 8, 2, 32),
+            2 * dequantize(100, 0, 8, 2, 16)
+        );
     }
 }

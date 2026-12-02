@@ -34,12 +34,15 @@ branches where the change is invasive, and merge when the suite is green.
   bit-exactly.
 * `crates/oc-mp4` — MP4/ISOBMFF demuxer.
 * `crates/oc-cli` — `ocdecode`, `ocprobe`, `ocpsdump`, `ocbitdump`,
-  `ocyuvdiff`, and `ocplay` (native Win32 player, no FFmpeg, no Media
-  Foundation).
+  `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`
+  (splices scaling lists into an SPS or PPS) and `ocplay` (native Win32
+  player, no FFmpeg, no Media Foundation).
 * `install.ps1` / `uninstall.ps1` — per-user Windows codec registration.
 * Verified: 4/4 frames of a 2x2 tiled 1280x720 stream bit-exact vs `dec265`;
   4 frames of the 7K Main 10 clip bit-exact at 10 bits; 59/59 regression
-  clips; 15 unit tests.
+  clips (converted with our own `ocannexb`, so `dec265` is the only external
+  tool in that path); 32/32 scaling list combinations in `tests/scaling.ps1`;
+  21 unit tests.
 * Current per-picture cost on the 7K clip: parse 210 ms, deblock 22 ms,
   SAO 29 ms, total 261 ms. Parsing/reconstruction is ~80 % of the time.
 
@@ -49,17 +52,18 @@ Each of these currently returns `Error::Unsupported` rather than decoding
 wrongly. Add them in this order, because this is roughly the order in which
 real-world files hit them.
 
-**1a. Scaling lists.** `sps.scaling_list_enabled` and
-`pps.pps_scaling_list_data_present` are parsed but the lists are not applied.
-Implement the 7.3.4 syntax (both the SPS and PPS variants, including
-`scaling_list_pred_matrix_id_delta` reference chains), store the dequant
-matrices, and apply them in the dequantisation step of `residual.rs` so that
-`TransCoeffLevel` is multiplied by the scaled factor instead of the flat one.
-This is the highest-value item: many hardware encoders emit scaling lists by
-default, so files that "should just play" fail here. Verify with a stream
-encoded by any encoder that writes non-flat matrices; if none of the local
-encoders can produce one, hand-construct a bitstream or patch a PPS in a
-generated clip and confirm the result against `dec265`.
+**1a. Scaling lists. Done.** The 7.3.4 syntax is parsed for both the SPS and
+the PPS (including `scaling_list_pred_matrix_id_delta` chains and the 16x16 /
+32x32 derivation of 7.4.5), stored as dequant matrices, and applied in
+`residual.rs` so that each coefficient is multiplied by its factor instead of
+the flat 16. Since no local encoder emits non-flat matrices, `ocslpatch`
+splices real `scaling_list_data()` into the SPS or PPS of a stream by
+rewriting the RBSP bits and re-parsing the result before writing it, and
+`tests/scaling.ps1` checks four list styles on four clips against `dec265`
+(32/32 zero differences, with the spec default tables, an all-flat list, one
+constant per matrix and prediction chains). The reference picture for the
+explicit lists differs from the unscaled one by 171800 samples, so a decoder
+that ignored the lists could not pass.
 
 **1b. Chroma formats 4:2:2 and 4:4:4, and separate colour planes.**
 `chroma_format_idc` is currently assumed to be 1. Generalise the picture

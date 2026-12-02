@@ -273,7 +273,9 @@ pub struct Residual {
 }
 
 /// Decodes one transform block. qp is the already derived quantisation
-/// parameter of this component, including the bit depth offset.
+/// parameter of this component, including the bit depth offset, and
+/// `scaling` the scaling factors of this block in raster order when the
+/// stream uses scaling lists.
 #[allow(clippy::too_many_arguments)]
 pub fn decode(
     cabac: &mut CabacDecoder,
@@ -285,6 +287,7 @@ pub fn decode(
     scan: u8,
     qp: i32,
     transquant_bypass: bool,
+    scaling: Option<&[u8]>,
 ) -> Result<Residual> {
     let bit_depth = if cidx == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
     let n = 1usize << log2_size;
@@ -529,12 +532,17 @@ pub fn decode(
                 level = -level;
             }
             let (x, y) = order[i * 16 + pos];
-            coeffs[y as usize * n + x as usize] = if transquant_bypass {
+            let dst = y as usize * n + x as usize;
+            coeffs[dst] = if transquant_bypass {
                 // H.265 8.6.2: with the bypass the coded levels are the
                 // residual coefficients, no scaling is applied.
                 level
             } else {
-                dequantize(level, qp, bit_depth, log2_size)
+                let m = match scaling {
+                    Some(sl) => sl[dst] as i32,
+                    None => 16,
+                };
+                dequantize(level, qp, bit_depth, log2_size, m)
             };
         }
     }

@@ -8,7 +8,7 @@ to prove our output is bit-exact.
 
 | Area | State |
 |---|---|
-| HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, WPP, tiles, bit exact vs FFmpeg and libde265 |
+| HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, WPP, tiles, SPS and PPS scaling lists, bit exact vs FFmpeg and libde265 |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | HEVC encoder | Not started |
@@ -17,7 +17,7 @@ to prove our output is bit-exact.
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
 a 2x2 tiled 1280x720 stream (2,763,531 samples over 4 frames, zero
-differences), and across a 58-clip regression suite covering B-pyramids,
+differences), and across a 59-clip regression suite covering B-pyramids,
 wavefront processing, tiles off, CTU sizes 16/32/64, weighted prediction,
 AMP, intra-only, lossless and 10-bit streams.
 
@@ -26,7 +26,8 @@ AMP, intra-only, lossless and 10-bit streams.
 ```
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
-crates/oc-cli    ocodecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay
+crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
+                 ocannexb (MP4 to Annex-B), ocslpatch (scaling lists)
 tests/           regression suite and clip generators (PowerShell)
 install.ps1      per-user install, registers the codec with Windows
 uninstall.ps1    removes every registry key and file the install created
@@ -109,9 +110,23 @@ powershell -ExecutionPolicy Bypass -File tests/bgen.ps1   # generate clips
 powershell -ExecutionPolicy Bypass -File tests/regress.ps1
 ```
 
-`regress.ps1` compares our output against `dec265` with `ocyuvdiff` and
-requires zero differing samples. Clips are generated, not committed, so a
-fresh clone must run `bgen.ps1` once.
+`regress.ps1` converts each MP4 with our own `ocannexb`, compares our output
+against `dec265` with `ocyuvdiff` and requires zero differing samples. Clips
+are generated, not committed, so a fresh clone must run `bgen.ps1` once.
+FFmpeg is therefore only needed to regenerate the clips, not to run the
+comparison.
+
+`tests\scaling.ps1` covers the scaling lists, which no encoder here emits: it
+splices real `scaling_list_data()` into the SPS or the PPS of four clips with
+`ocslpatch` (four list styles: spec defaults, all-flat, constant factors and
+prediction chains) and requires zero differing samples against `dec265` for
+all 32 combinations. The patched streams decode to visibly different pictures
+than the originals, so a decoder that silently ignored the lists would fail.
+
+`cargo test --release` runs the unit tests, including the inverse
+quantisation with scaling factors, the scaling list tables and derivation
+rules from clause 7.4.5, and a round trip of the list writer against the
+parser.
 
 ## Design notes
 
@@ -148,7 +163,6 @@ snapshot of the deblocked planes and an exclusive destination row range.
 Features that currently return `Unsupported` rather than decoding wrongly:
 
 * PCM sample coding
-* scaling lists
 * chroma formats other than 4:2:0 (4:2:2, 4:4:4)
 * separate colour planes
 
