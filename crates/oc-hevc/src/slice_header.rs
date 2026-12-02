@@ -457,4 +457,67 @@ mod tests {
         assert_eq!(sh.segment_address, 5);
         assert_eq!(sh.header_byte_offset, 4);
     }
+
+    /// A P slice whose reference set leaves a single picture available: the
+    /// list modification flags are then absent from the bitstream, so reading
+    /// them would shift everything after.  This is the shape Intel's encoder
+    /// emits for the first P picture of a B-pyramid.
+    #[test]
+    fn skips_list_modification_when_one_reference_available() {
+        let mut sps = Sps::default();
+        sps.log2_max_poc_lsb = 7;
+        sps.temporal_mvp_enabled = true;
+        sps.sao_enabled = false;
+        sps.long_term_ref_pics_present = false;
+        sps.num_short_term_ref_pic_sets = 1;
+        sps.st_rps = vec![crate::param::ShortTermRps {
+            num_negative_pics: 1,
+            num_positive_pics: 0,
+            delta_poc_s0: vec![3],
+            used_s0: vec![true],
+            ..Default::default()
+        }];
+        let mut pps = Pps::default();
+        pps.lists_modification_present = true;
+        pps.num_ref_idx_l0_default_active = 1;
+
+        // Slice data bits after the two byte NAL header:
+        //   first_slice_segment_in_pic_flag      1
+        //   slice_pic_parameter_set_id           1      (ue "0")
+        //   slice_type                           010    (ue "1" = P)
+        //   slice_pic_order_cnt_lsb              0000011
+        //   short_term_ref_pic_set_sps_flag      1
+        //   short_term_ref_pic_set_idx           0
+        //   slice_temporal_mvp_enabled_flag      1
+        //   num_ref_idx_active_override_flag     1
+        //   num_ref_idx_l0_active_minus1         1      (ue "0")
+        //   five_minus_max_num_merge_cand        1      (ue "0")
+        //   padding to a byte boundary
+        // Then the single reference leaves NumPocTotalCurr at 1, so neither
+        // list modification flag is coded.
+        let mut bytes: Vec<u8> = vec![0x02, 0x01];
+        let bitstring = "1 1 010 0000011 1 0 1 1 1 1 1";
+        let mut acc = 0u8;
+        let mut n = 0;
+        for c in bitstring.chars() {
+            if c == ' ' {
+                continue;
+            }
+            acc = (acc << 1) | (c as u8 - b'0');
+            n += 1;
+            if n == 8 {
+                bytes.push(acc);
+                acc = 0;
+                n = 0;
+            }
+        }
+        if n > 0 {
+            bytes.push(acc << (8 - n));
+        }
+
+        let sh = SliceHeader::parse(&bytes, &sps, &pps, 120).unwrap();
+        assert_eq!(sh.max_num_merge_cand, 5);
+        assert!(sh.list_modification_l0.is_empty());
+        assert!(sh.list_modification_l1.is_empty());
+    }
 }
