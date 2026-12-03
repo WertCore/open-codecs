@@ -4,9 +4,11 @@
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
-use oc_dshow::conv::{to_nv12, to_p010};
-use oc_dshow::media::{free_media_type, video_type, MEDIASUBTYPE_HEVC};
-use oc_hevc::Decoder;
+use oc_media::convert::{to_nv12, to_p010};
+use oc_dshow::media::{free_media_type, subtype_of, video_type};
+use oc_codecs::HEVC;
+use oc_media::Codec;
+use oc_media::Frame;
 use windows::core::{implement, Error, HRESULT, Interface, PWSTR, Result};
 use windows::Win32::Foundation::{BOOL, E_NOTIMPL, E_POINTER, S_OK};
 use windows::Win32::Media::DirectShow::{
@@ -284,7 +286,7 @@ fn input_media_type(width: u32, height: u32, extradata: &[u8]) -> AM_MEDIA_TYPE 
         std::ptr::copy_nonoverlapping(extradata.as_ptr(), destination, extradata.len());
         AM_MEDIA_TYPE {
             majortype: MEDIATYPE_Video,
-            subtype: MEDIASUBTYPE_HEVC,
+            subtype: subtype_of(u32::from_le_bytes(*b"HEVC")),
             bFixedSizeSamples: BOOL(0),
             bTemporalCompression: BOOL(1),
             lSampleSize: 0,
@@ -326,7 +328,7 @@ fn first_clip() -> String {
     path
 }
 
-fn frame_bytes(picture: &oc_hevc::picture::Picture, ten_bit: bool) -> Vec<u8> {
+fn frame_bytes(picture: &Frame, ten_bit: bool) -> Vec<u8> {
     if ten_bit {
         to_p010(picture).data
     } else {
@@ -340,16 +342,16 @@ fn expected_frames(
     ten_bit: bool,
 ) -> Vec<Vec<u8>> {
     let hvcc = entry.hvc_c.as_ref().unwrap();
-    let mut decoder = Decoder::new();
+    let mut decoder = HEVC.create();
     for nal_type in [32u8, 33, 34] {
         for nal in hvcc.nal_units(nal_type) {
-            decoder.decode_nal(nal).unwrap();
+            decoder.decode(nal).unwrap();
         }
     }
     let mut frames = Vec::new();
     for sample in samples {
         for nal in oc_mp4::sample_nals(sample, entry) {
-            if let Some(picture) = decoder.decode_nal(&nal).unwrap() {
+            if let Some(picture) = decoder.decode(&nal).unwrap() {
                 frames.push(frame_bytes(&picture, ten_bit));
             }
         }
@@ -386,7 +388,7 @@ fn run(path: &str, ten_bit: bool, hvc_extradata: bool) {
         .collect();
     let expected = expected_frames(&entry, &samples, ten_bit);
 
-    let filter = oc_dshow::filter::create_filter();
+    let filter = oc_dshow::filter::create_filter(&HEVC);
     let (input_pin, output_pin) = find_pins(&filter);
     let source: IPin = SourcePin.into();
     let mut input_mt = input_media_type(width, height, &extradata);

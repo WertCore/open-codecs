@@ -11,7 +11,8 @@ to prove our output is bit-exact.
 | HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, WPP, tiles, SPS and PPS scaling lists, bit exact vs FFmpeg and libde265 |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
-| DirectShow filter (`oc_dshow.dll`) | Working: decodes through real COM pins, bit exact on the 63 clip suite; per-user registration, no admin |
+| Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
+| DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | Not started |
 | Other codecs (AV1, VP9, AAC) | Not started |
 
@@ -27,11 +28,13 @@ weighted prediction, AMP, intra-only, lossless, and 8- and 10-bit streams.
 ```
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
+crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
+crates/oc-codecs codec registry: adapters implementing oc-media::Codec, and ALL
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists)
 tests/           regression suite and clip generators (PowerShell)
-install.ps1      per-user install, registers the codec with Windows
+install.ps1 per-user install; registers every codec the registry reports
 uninstall.ps1    removes every registry key and file the install created
 ```
 
@@ -45,6 +48,27 @@ No dependencies. Safe Rust is the default; the only `unsafe` code is the
 AVX2 pixel kernels in `oc-hevc`, each gated behind a runtime
 `is_x86_feature_detected!` check and verified against its scalar reference by
 a unit test. Non-x86_64 targets forbid `unsafe` outright.
+
+## Architecture
+
+The codec engines are pure Rust and know nothing about Windows:
+
+```
+crates/oc-hevc, crates/oc-mp4 pure decoders/demuxer, no platform code
+crates/oc-media the contract: Frame, Plane, Config, Codec, Decoder
+                and CodecInfo (stable uid, FOURCCs, extensions)
+crates/oc-codecs adapters implementing oc-media::Codec, and ALL
+crates/oc-dshow DirectShow integration: walks oc_codecs::all()
+install.ps1 shell registration: walks `occodecs --json`
+```
+
+Adding a codec is one adapter plus one line: write the decoder crate, add a
+module under `crates/oc-codecs/src` that implements `oc_media::Codec` (choose a
+stable uid, the FOURCCs it accepts and the extensions it claims), append it to
+`ALL`, and run the tests. The DirectShow filter derives its class id from the
+uid and its input subtypes from the FOURCC list, and `install.ps1` creates the
+shell associations from the extension list, so neither the filter nor the
+installer needs editing for a new codec.
 
 ## Native playback, no conversion
 
@@ -61,10 +85,14 @@ ocplay video.mp4 --frames 300     # stop after 300 frames
 ### Making Windows open the files directly
 
 `install.ps1` builds the workspace, copies the binaries to
-`%LOCALAPPDATA%\open-codecs\bin` and registers a per-user ProgID
-(`open-codecs.hevc`) plus a `Capabilities\FileAssociations` entry, so the
-player appears in **Settings ▸ Default apps** and in the Explorer *Open with*
-menu for `.hevc`, `.h265`, `.mp4` and `.m4v`.
+`%LOCALAPPDATA%\open-codecs\bin` and asks the codec registry what to register:
+`occodecs --json` lists every codec with its id, name, extensions and
+DirectShow class id. For each codec the script creates a per-user ProgID
+(`open-codecs.<id>`), an *Open with* entry for each extension and a
+`Capabilities\FileAssociations` entry, so the codecs appear in **Settings >
+Default apps** and in the Explorer *Open with* menu. It then runs
+`regsvr32 /s oc_dshow.dll`, whose `DllRegisterServer` walks the same registry
+and writes the DirectShow class ids.
 
 ```
 powershell -ExecutionPolicy Bypass -File install.ps1

@@ -1,0 +1,20 @@
+[package]
+name = "oc-codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The codecs this distribution ships: adapters from pure codec crates onto the platform neutral oc-media interface"
+
+[lib]
+name = "oc_codecs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "occodecs"
+path = "src/bin/occodecs.rs"
+
+[dependencies]
+oc-hevc = { path = "../oc-hevc" }
+oc-mp4 = { path = "../oc-mp4" }
+oc-media = { path = "../oc-media" }

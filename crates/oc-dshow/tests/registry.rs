@@ -3,7 +3,8 @@
 //! inspect the pins. Skips when the DLL has not been registered on this
 //! machine, so a clean checkout can still run the suite.
 
-use oc_dshow::media::CLSID_DECODER;
+use oc_codecs::all;
+use oc_media::Codec;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Media::DirectShow::{IBaseFilter, PINDIR_INPUT, PINDIR_OUTPUT};
@@ -52,48 +53,66 @@ fn registered_server(clsid: &GUID) -> Option<String> {
     Some(text.trim_end_matches('\0').to_string())
 }
 
+/// Every registered codec class can be created by a player and exposes one
+/// input and one output pin.
 #[test]
-fn registered_filter_creates_through_com() {
+fn registered_filters_create_through_com() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let Some(server) = registered_server(&CLSID_DECODER) else {
-        println!("skip: oc_dshow.dll is not registered on this machine");
-        return;
-    };
-    assert!(std::path::Path::new(&server).exists(), "registered server {server} is missing");
-    let filter: IBaseFilter = unsafe { CoCreateInstance(&CLSID_DECODER, None, CLSCTX_INPROC_SERVER) }
-        .expect("CoCreateInstance on the registered class");
-    let class = unsafe { filter.GetClassID().unwrap() };
-    assert_eq!(class, CLSID_DECODER);
-    let mut info = windows::Win32::Media::DirectShow::FILTER_INFO::default();
-    unsafe { filter.QueryFilterInfo(&mut info).unwrap() };
-    let name = String::from_utf16_lossy(
-        &info.achName.iter().copied().take_while(|c| *c != 0).collect::<Vec<_>>(),
-    );
-    assert_eq!(name, "OC HEVC Decoder");
-    // The filter is not in a graph, so QueryFilterInfo must report no graph.
-    assert!(info.pGraph.is_none());
-    let pins = unsafe { filter.EnumPins().unwrap() };
-    let mut found = Vec::new();
-    loop {
-        let mut pin = [None; 1];
-        let mut returned = 0;
-        let status = unsafe { pins.Next(&mut pin, Some(&mut returned)) };
-        if status.is_err() || returned == 0 {
-            break;
-        }
-        let pin = pin[0].take().unwrap();
-        let direction = unsafe { pin.QueryDirection().unwrap() };
-        let mut info = windows::Win32::Media::DirectShow::PIN_INFO::default();
-        unsafe { pin.QueryPinInfo(&mut info).unwrap() };
-        let pin_name = String::from_utf16_lossy(
-            &info.achName.iter().copied().take_while(|c| *c != 0).collect::<Vec<_>>(),
+    for codec in all() {
+        let clsid = oc_dshow::class_id(*codec);
+        let Some(server) = registered_server(&clsid) else {
+            println!("skip: {} is not registered on this machine", codec.info().id);
+            continue;
+        };
+        assert!(
+            std::path::Path::new(&server).exists(),
+            "registered server {server} is missing"
         );
-        if direction == PINDIR_INPUT {
-            assert!(!pin_name.is_empty());
+        let filter: IBaseFilter = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) }
+            .expect("CoCreateInstance on the registered class");
+        let class = unsafe { filter.GetClassID().unwrap() };
+        assert_eq!(class, clsid);
+        let mut info = windows::Win32::Media::DirectShow::FILTER_INFO::default();
+        unsafe { filter.QueryFilterInfo(&mut info).unwrap() };
+        let name = String::from_utf16_lossy(
+            &info
+                .achName
+                .iter()
+                .copied()
+                .take_while(|c| *c != 0)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(name, codec.info().name);
+        // The filter is not in a graph, so QueryFilterInfo must report no graph.
+        assert!(info.pGraph.is_none());
+        let pins = unsafe { filter.EnumPins().unwrap() };
+        let mut found = Vec::new();
+        loop {
+            let mut pin = [None; 1];
+            let mut returned = 0;
+            let status = unsafe { pins.Next(&mut pin, Some(&mut returned)) };
+            if status.is_err() || returned == 0 {
+                break;
+            }
+            let pin = pin[0].take().unwrap();
+            let direction = unsafe { pin.QueryDirection().unwrap() };
+            let mut info = windows::Win32::Media::DirectShow::PIN_INFO::default();
+            unsafe { pin.QueryPinInfo(&mut info).unwrap() };
+            let pin_name = String::from_utf16_lossy(
+                &info
+                    .achName
+                    .iter()
+                    .copied()
+                    .take_while(|c| *c != 0)
+                    .collect::<Vec<_>>(),
+            );
+            if direction == PINDIR_INPUT {
+                assert!(!pin_name.is_empty());
+            }
+            found.push((direction, pin_name));
         }
-        found.push((direction, pin_name));
+        assert_eq!(found.len(), 2, "pins: {found:?}");
+        assert!(found.iter().any(|(d, _)| *d == PINDIR_INPUT));
+        assert!(found.iter().any(|(d, _)| *d == PINDIR_OUTPUT));
     }
-    assert_eq!(found.len(), 2, "pins: {found:?}");
-    assert!(found.iter().any(|(d, _)| *d == PINDIR_INPUT));
-    assert!(found.iter().any(|(d, _)| *d == PINDIR_OUTPUT));
 }

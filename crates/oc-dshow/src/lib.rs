@@ -1,7 +1,6 @@
 //! Per-user and machine-wide filter registration.
 
 pub mod alloc;
-pub mod conv;
 pub mod filter;
 pub mod media;
 
@@ -32,16 +31,28 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
-use crate::media::{
-    CLSID_DECODER, MEDIASUBTYPE_HEVC, MEDIASUBTYPE_HEV1, MEDIASUBTYPE_HVC1, MEDIASUBTYPE_H265,
-};
+use oc_media::Codec;
 
-const FILTER_NAME: &str = "OC HEVC Decoder";
+use crate::media::subtype_of;
+
 const MERIT_NORMAL: u32 = 0x0060_0000;
 const USER_CLASSES: &str = "Software\\Classes\\";
 
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static LOCKS: AtomicUsize = AtomicUsize::new(0);
+
+/// The COM class id of a codec, derived from its stable uid in GUID wire order
+/// (`data1..data3` big endian, `data4` raw). Every integration derives its class
+/// ids from the same uid, so no integration owns a codec.
+pub fn class_id(codec: &dyn Codec) -> GUID {
+    let uid = codec.info().uid;
+    GUID::from_values(
+        u32::from_be_bytes([uid[0], uid[1], uid[2], uid[3]]),
+        u16::from_be_bytes([uid[4], uid[5]]),
+        u16::from_be_bytes([uid[6], uid[7]]),
+        [uid[8], uid[9], uid[10], uid[11], uid[12], uid[13], uid[14], uid[15]],
+    )
+}
 
 /// Diagnostics: when OC_DSHOW_LOG names a file, append one line per event.
 pub fn log_line(text: &str) {
@@ -72,7 +83,9 @@ unsafe fn query_filter(filter: &IBaseFilter, iid: &GUID) -> Result<*mut c_void> 
 }
 
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory {
+    codec: &'static dyn Codec,
+}
 
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(
@@ -88,7 +101,7 @@ impl IClassFactory_Impl for Factory_Impl {
         if punkouter.is_some() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let filter = filter::create_filter();
+        let filter = filter::create_filter(self.this.codec);
         let raw = unsafe { query_filter(&filter, &*riid)? };
         OBJECTS.fetch_add(1, Ordering::Relaxed);
         unsafe { *ppvobject = raw };
@@ -117,10 +130,14 @@ pub unsafe extern "system" fn DllGetClassObject(
         return E_POINTER;
     }
     *ppv = std::ptr::null_mut();
-    if *rclsid != CLSID_DECODER {
+    let Some(codec) = oc_codecs::all()
+        .iter()
+        .copied()
+        .find(|codec| class_id(*codec) == *rclsid)
+    else {
         return CLASS_E_CLASSNOTAVAILABLE;
-    }
-    let factory: IClassFactory = Factory.into();
+    };
+    let factory: IClassFactory = Factory { codec }.into();
     let iid = &*riid;
     let raw = if *iid == IClassFactory::IID {
         factory.cast::<IClassFactory>().map(|value| value.into_raw())
@@ -189,7 +206,9 @@ fn guid_string(guid: &GUID) -> String {
 unsafe fn module_path() -> String {
     let mut module = HMODULE::default();
     let address = DllRegisterServer as *const u16;
-    if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, PCWSTR(address), &mut module).is_err() {
+    if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, PCWSTR(address), &mut module)
+        .is_err()
+    {
         return String::new();
     }
     let mut buffer = vec![0u16; 1024];
@@ -245,28 +264,40 @@ unsafe fn register() -> Result<()> {
         return Err(Error::from(E_FAIL));
     }
     log_line(&format!("register {path}"));
-    let clsid = guid_string(&CLSID_DECODER);
-    let clsid_key = format!("CLSID\\{}", clsid);
+    let mut failure = None;
+    for codec in oc_codecs::all() {
+        if let Err(error) = register_codec(*codec, &path) {
+            log_line(&format!("register {} failed: {error:?}", codec.info().id));
+            failure = Some(error);
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+unsafe fn register_codec(codec: &'static dyn Codec, path: &str) -> Result<()> {
+    let info = codec.info();
+    let clsid = class_id(codec);
+    let clsid_key = format!("CLSID\\{}", guid_string(&clsid));
     let inproc_key = format!("{}\\InprocServer32", clsid_key);
-    set_value(&clsid_key, "", FILTER_NAME)?;
-    set_value(&clsid_key, "FriendlyName", FILTER_NAME)?;
-    set_value(&inproc_key, "", &path)?;
+    set_value(&clsid_key, "", info.name)?;
+    set_value(&clsid_key, "FriendlyName", info.name)?;
+    set_value(&inproc_key, "", path)?;
     set_value(&inproc_key, "ThreadingModel", "Both")?;
-    if let Err(error) = register_filter_mapper() {
-        log_line(&format!("filter mapper registration failed: {error:?}"));
+    if let Err(error) = register_filter_mapper(codec, &clsid) {
+        log_line(&format!("filter mapper registration failed for {}: {error:?}", info.id));
     }
     Ok(())
 }
 
-unsafe fn register_filter_mapper() -> Result<()> {
+unsafe fn register_filter_mapper(codec: &'static dyn Codec, clsid: &GUID) -> Result<()> {
     let mapper: IFilterMapper2 = CoCreateInstance(&CLSID_FilterMapper2, None, CLSCTX_INPROC_SERVER)?;
-    let input_types = [
-        pin_type(MEDIASUBTYPE_HEVC),
-        pin_type(MEDIASUBTYPE_H265),
-        pin_type(MEDIASUBTYPE_HVC1),
-        pin_type(MEDIASUBTYPE_HEV1),
-    ];
-    let output_types = [pin_type(MEDIASUBTYPE_NV12), pin_type(MEDIASUBTYPE_P010)];
+    let input_subtypes: Vec<GUID> = codec.info().fourccs.iter().map(|&value| subtype_of(value)).collect();
+    let input_types: Vec<REGPINTYPES> = input_subtypes.iter().map(pin_type).collect();
+    let output_subtypes = [MEDIASUBTYPE_NV12, MEDIASUBTYPE_P010];
+    let output_types: Vec<REGPINTYPES> = output_subtypes.iter().map(pin_type).collect();
     let pins = [
         REGFILTERPINS2 {
             dwFlags: 0,
@@ -297,9 +328,9 @@ unsafe fn register_filter_mapper() -> Result<()> {
             },
         },
     };
-    let name = to_wide(FILTER_NAME);
+    let name = to_wide(codec.info().name);
     mapper.RegisterFilter(
-        &CLSID_DECODER,
+        clsid,
         PCWSTR(name.as_ptr()),
         None,
         &CLSID_LegacyAmFilterCategory,
@@ -309,28 +340,32 @@ unsafe fn register_filter_mapper() -> Result<()> {
     Ok(())
 }
 
-fn pin_type(subtype: GUID) -> REGPINTYPES {
+fn pin_type(subtype: &GUID) -> REGPINTYPES {
     REGPINTYPES {
         clsMajorType: &MEDIATYPE_Video,
-        clsMinorType: &subtype,
+        clsMinorType: subtype,
     }
 }
 
 unsafe fn unregister() -> Result<()> {
-    let name = to_wide(FILTER_NAME);
     let mapper: Result<IFilterMapper2> =
         CoCreateInstance(&CLSID_FilterMapper2, None, CLSCTX_INPROC_SERVER);
-    if let Ok(mapper) = mapper {
-        let _ = mapper.UnregisterFilter(
-            &CLSID_LegacyAmFilterCategory,
-            PCWSTR(name.as_ptr()),
-            &CLSID_DECODER,
-        );
+    for codec in oc_codecs::all() {
+        let info = codec.info();
+        let clsid = class_id(*codec);
+        if let Ok(mapper) = &mapper {
+            let name = to_wide(info.name);
+            let _ = mapper.UnregisterFilter(
+                &CLSID_LegacyAmFilterCategory,
+                PCWSTR(name.as_ptr()),
+                &clsid,
+            );
+        }
+        let clsid_key = to_wide(&format!("CLSID\\{}", guid_string(&clsid)));
+        let _ = RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(clsid_key.as_ptr()));
+        let user_prefix = format!("{}{}", USER_CLASSES, String::from_utf16_lossy(&clsid_key[..clsid_key.len() - 1]));
+        let user_key = to_wide(&user_prefix);
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(user_key.as_ptr()));
     }
-    let clsid = to_wide(&format!("CLSID\\{}", guid_string(&CLSID_DECODER)));
-    let _ = RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(clsid.as_ptr()));
-    let user_clsid = to_wide(&format!("{}{}", USER_CLASSES, String::from_utf16_lossy(&clsid[..clsid.len() - 1])));
-    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(user_clsid.as_ptr()));
     Ok(())
 }
-

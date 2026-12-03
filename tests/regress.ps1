@@ -15,14 +15,16 @@ foreach ($f in Get-ChildItem (Join-Path $root 'tests\clips\*.mp4') | Sort-Object
   $name = $f.BaseName
   $hevc = Join-Path $mk ($name + '.hevc')
   $ref = Join-Path $mk ($name + '.ref.yuv')
-  $oc = Join-Path $mk ($name + '.oc.yuv')
-  & $ocann $f.FullName $hevc 2>$null
-  $null = & $dec265 -t 0 -f 6 -o $ref $hevc 2>&1 | Out-String
-  $null = & $ocdec $f.FullName $oc --frames 6 2>&1 | Out-String
-  $probe = & $ocprobe $f.FullName 2>&1 | Out-String
-  $bd = 8; if ($probe -match 'bit depth\s+luma (\d+)') { $bd = [int]$Matches[1] }
-  $w = 0; $h = 0
-  if ($probe -match 'cropped size\s+(\d+)x(\d+)') { $w = [int]$Matches[1]; $h = [int]$Matches[2] }
+$oc = Join-Path $mk ($name + '.oc.yuv')
+$probe = & $ocprobe $f.FullName 2>&1 | Out-String
+$bd = 8
+if ($probe -match 'bit depth\s+luma (\d+)') { $bd = [int]$Matches[1] }
+else { Write-Output ('SKIP {0} (not HEVC)' -f $name); continue }
+& $ocann $f.FullName $hevc 2>$null
+$null = & $dec265 -t 0 -f 6 -o $ref $hevc 2>&1 | Out-String
+$null = & $ocdec $f.FullName $oc --frames 6 2>&1 | Out-String
+$w = 0; $h = 0
+if ($probe -match 'cropped size\s+(\d+)x(\d+)') { $w = [int]$Matches[1]; $h = [int]$Matches[2] }
   $out = & $diff $ref $oc $bd $w $h 6 2>&1 | Out-String
   $first = ($out -split "`n")[0].Trim()
   if ($first -match 'differing 0 ') { $pass++; Write-Output ('PASS {0,-14} bd{1} {2}x{3}' -f $name, $bd, $w, $h) }

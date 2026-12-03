@@ -1,0 +1,13 @@
+[package]
+name = "oc-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Platform neutral video codec interface shared by every open-codecs integration"
+
+[lib]
+name = "oc_media"
+path = "src/lib.rs"
+
+[dependencies]

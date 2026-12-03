@@ -5,8 +5,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use oc_hevc::decoder::Decoder;
-use oc_hevc::picture::Picture;
+use oc_media::convert::{frame_size, to_nv12, to_p010};
+use oc_media::{Codec, Config, Decoder, Frame};
 
 use windows::core::{implement, Error, GUID, Interface, IUnknown, PCWSTR, PWSTR, Result, HRESULT};
 use windows::Win32::Foundation::{BOOL, E_FAIL, E_NOTIMPL, E_POINTER, E_UNEXPECTED, S_FALSE, S_OK};
@@ -25,11 +25,7 @@ use windows::Win32::Media::IReferenceClock;
 use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, IPersist_Impl};
 
 use crate::alloc::MemAllocator;
-use crate::conv::{frame_size, to_nv12, to_p010};
-use crate::media::{
-    copy_media_type, free_media_type, parse_input, video_type, CLSID_DECODER, MEDIASUBTYPE_HEVC,
-    MEDIASUBTYPE_HEV1, MEDIASUBTYPE_HVC1, MEDIASUBTYPE_H265,
-};
+use crate::media::{codec_for_subtype, copy_media_type, free_media_type, parse_input, subtype_of, video_type};
 
 /// A COM pointer without a Rust lifetime. DirectShow hands objects around on one
 /// thread and keeps its own references; we only convert these back to typed
@@ -152,29 +148,58 @@ struct StreamSize {
 }
 
 struct Core {
-    decoder: Decoder,
-    extradata: Option<Vec<u8>>,
-    fed_extradata: bool,
+    codec: &'static dyn Codec,
+    decoder: Option<Box<dyn Decoder>>,
+    parameter_sets: Vec<Vec<u8>>,
+    fed_parameter_sets: bool,
     last_error: Option<String>,
 }
 
 impl Core {
-    fn new() -> Core {
+    fn new(codec: &'static dyn Codec) -> Core {
         Core {
-            decoder: Decoder::new(),
-            extradata: None,
-            fed_extradata: false,
+            codec,
+            decoder: None,
+            parameter_sets: Vec::new(),
+            fed_parameter_sets: false,
             last_error: None,
         }
     }
 
+    fn attach(&mut self, codec: &'static dyn Codec, config: Config) {
+        self.codec = codec;
+        self.parameter_sets = config.parameter_sets;
+        self.decoder = None;
+        self.fed_parameter_sets = false;
+    }
+
+    fn feed(&mut self, nals: &[&[u8]]) -> std::result::Result<Vec<Frame>, String> {
+        let codec = self.codec;
+        let decoder = self.decoder.get_or_insert_with(|| codec.create());
+        let mut frames = Vec::new();
+        for nal in nals {
+            if let Some(frame) = decoder.decode(nal)? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+
+    fn flush_frames(&mut self) -> Vec<Frame> {
+        self.decoder
+            .as_mut()
+            .map(|decoder| decoder.flush())
+            .unwrap_or_default()
+    }
+
     fn reset(&mut self) {
-        self.decoder = Decoder::new();
-        self.fed_extradata = false;
+        self.decoder = None;
+        self.fed_parameter_sets = false;
     }
 }
 
 struct FilterShared {
+    codec: &'static dyn Codec,
     filter_raw: AtomicPtr<c_void>,
     input_raw: AtomicPtr<c_void>,
     output_raw: AtomicPtr<c_void>,
@@ -190,12 +215,13 @@ struct FilterShared {
 }
 
 impl FilterShared {
-    fn new() -> FilterShared {
+    fn new(codec: &'static dyn Codec) -> FilterShared {
         FilterShared {
+            codec,
             filter_raw: AtomicPtr::new(std::ptr::null_mut()),
             input_raw: AtomicPtr::new(std::ptr::null_mut()),
             output_raw: AtomicPtr::new(std::ptr::null_mut()),
-            name: Mutex::new("OC HEVC Decoder".encode_utf16().collect()),
+            name: Mutex::new(codec.info().name.encode_utf16().collect()),
             graph: Mutex::new(ComPtr::null()),
             state: Mutex::new(State_Stopped),
             clock: Mutex::new(ComPtr::null()),
@@ -206,10 +232,10 @@ impl FilterShared {
             }),
             input: Mutex::new(None),
             output: Mutex::new(None),
-            core: Mutex::new(Core::new()),
+            core: Mutex::new(Core::new(codec)),
             input_allocator: OnceLock::new(),
         }
-    }
+}
 
     fn filter(&self) -> Option<IBaseFilter> {
         ComPtr(self.filter_raw.load(Ordering::Acquire)).get()
@@ -241,9 +267,9 @@ impl FilterShared {
     }
 
     fn end_of_stream(&self) -> Result<()> {
-        let pictures = self.core.lock().unwrap().decoder.flush();
-        for picture in &pictures {
-            let _ = self.push_picture(picture);
+        let frames = self.core.lock().unwrap().flush_frames();
+        for frame in &frames {
+            let _ = self.push_picture(frame);
         }
         self.notify_end_of_stream()
     }
@@ -302,53 +328,50 @@ impl FilterShared {
         Ok(())
     }
 
-    /// Decode one sample worth of bitstream and hand every finished picture to
-    /// the renderer.
-    fn receive(&self, data: &[u8]) -> Result<()> {
-        let nal_length = self
-            .input
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|conn| conn.nal_length)
-            .ok_or_else(|| Error::from(VFW_E_NOT_CONNECTED))?;
-        let mut pictures = Vec::new();
-        {
-            let mut core = self.core.lock().unwrap();
-            if !core.fed_extradata {
-            if let Some(extra) = core.extradata.clone() {
-                    for nal in oc_hevc::nal::split_annex_b(&extra) {
-                match core.decoder.decode_nal(nal) {
-                            Ok(Some(picture)) => pictures.push(picture),
-                            Ok(None) => {}
-                            Err(err) => {
-                                core.last_error = Some(err.to_string());
-                                log_line(&format!("decode error: {err}"));
-                                return Err(E_FAIL.into());
-                            }
-                        }
-                    }
-                }
-                core.fed_extradata = true;
+/// Decode one sample worth of bitstream and hand every finished picture to
+/// the renderer.
+fn receive(&self, data: &[u8]) -> Result<()> {
+    let nal_length = self
+        .input
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|conn| conn.nal_length)
+        .ok_or_else(|| Error::from(VFW_E_NOT_CONNECTED))?;
+    let Some(nals) = self.codec.split(data, nal_length) else {
+        let mut core = self.core.lock().unwrap();
+        core.last_error = Some("unrecognised sample framing".to_string());
+        log_line("decoder: unrecognised sample framing");
+        return Err(E_FAIL.into());
+    };
+    let mut frames = Vec::new();
+    {
+        let mut core = self.core.lock().unwrap();
+        if !core.fed_parameter_sets {
+            let parameter_sets = std::mem::take(&mut core.parameter_sets);
+            let sets: Vec<&[u8]> = parameter_sets.iter().map(|set| set.as_slice()).collect();
+            match core.feed(&sets) {
+                Ok(mut pictures) => frames.append(&mut pictures),
+                Err(error) => return Self::fail(&mut core, error),
             }
-            let nals = split_nals(data, nal_length);
-        for nal in nals {
-                match core.decoder.decode_nal(nal) {
-                Ok(Some(picture)) => pictures.push(picture),
-                    Ok(None) => {}
-                    Err(err) => {
-                        core.last_error = Some(err.to_string());
-                        log_line(&format!("decode error: {err}"));
-                        return Err(E_FAIL.into());
-                    }
-                }
-            }
+            core.fed_parameter_sets = true;
         }
-        for picture in &pictures {
-            self.push_picture(picture)?;
+        match core.feed(&nals) {
+            Ok(mut pictures) => frames.append(&mut pictures),
+            Err(error) => return Self::fail(&mut core, error),
         }
-        Ok(())
     }
+    for frame in &frames {
+        self.push_picture(frame)?;
+    }
+    Ok(())
+}
+
+fn fail(core: &mut Core, error: String) -> Result<()> {
+    core.last_error = Some(error.clone());
+    log_line(&format!("decode error: {error}"));
+    Err(E_FAIL.into())
+}
 
     /// Decode one sample handed over by ReceiveMultiple.
     fn receive_sample(&self, sample: &IMediaSample) -> Result<()> {
@@ -364,147 +387,64 @@ impl FilterShared {
         self.receive(data)
     }
 
-    fn push_picture(&self, picture: &Picture) -> Result<()> {
-        if picture.visible_width == 0 || picture.visible_height == 0 {
-            return Ok(());
-        }
-        self.set_size(
-            picture.visible_width as usize,
-            picture.visible_height as usize,
-            picture.bit_depth > 8,
-        );
-        let mut output = self.output.lock().unwrap();
-        let Some(conn) = output.as_mut() else {
-            return Ok(());
-        };
-        let frame = if conn.ten_bit {
-            to_p010(picture)
-        } else {
-            to_nv12(picture)
-        };
-        if frame.data.len() > frame_size(conn.width, conn.height, conn.ten_bit) {
-            return Err(E_UNEXPECTED.into());
-        }
-        let allocator = conn
-            .allocator
-            .clone()
-            .ok_or_else(|| Error::from(E_FAIL))?;
-        let mut buffer: Option<IMediaSample> = None;
-        unsafe {
-            allocator.GetBuffer(&mut buffer, None, None, 0)?;
-        }
-        let sample = buffer.ok_or_else(|| Error::from(E_FAIL))?;
-        let size = frame.data.len();
-        if unsafe { sample.GetSize() } < size as i32 {
-            return Err(E_FAIL.into());
-        }
-        let pointer = unsafe { sample.GetPointer()? };
-        if pointer.is_null() {
-            return Err(E_POINTER.into());
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(frame.data.as_ptr(), pointer, size);
-            sample.SetActualDataLength(size as i32)?;
-            let start = conn.next_time;
-            let stop = start + conn.frame_ns;
-            sample.SetTime(Some(&start), Some(&stop))?;
-            sample.SetSyncPoint(BOOL(1))?;
-        }
-        let input = conn
-            .input
-            .get::<IMemInputPin>()
-            .ok_or_else(|| Error::from(E_FAIL))?;
-        unsafe { input.Receive(Some(&sample))? };
-        conn.next_time += conn.frame_ns;
-        conn.frames += 1;
-        log_line(&format!(
-            "frame {} {}x{} {} bytes",
-            conn.frames, conn.width, conn.height, size
-        ));
-        Ok(())
+fn push_picture(&self, frame: &Frame) -> Result<()> {
+    let info = frame.info;
+    if info.width == 0 || info.height == 0 {
+        return Ok(());
     }
-}
-
-/// Split a sample into NAL units: Annex B start codes or a length prefix.
-///
-/// The prefix width normally comes from the `hvcC` of the input media type, but
-/// some players hand us Annex B extradata (so the width is unknown) and a few
-/// muxers pick a different width than their `hvcC` claims. A width is accepted
-/// only when it walks the whole sample exactly, preferring the declared one.
-/// Split a sample into NAL units: Annex B start codes or a length prefix.
-///
-/// A sample starting with `00 00 01` may be either Annex B or a four byte
-/// length that happens to look like a start code, so the length walk gets the
-/// first try, and Annex B is used when no width fits the sample exactly.
-fn split_nals(data: &[u8], nal_length: usize) -> Vec<&[u8]> {
-    let mut tried = [false; 5];
-    for width in [nal_length, 4, 2, 1] {
-        if width == 0 || width > 4 || tried[width] {
-            continue;
-        }
-        tried[width] = true;
-        if let Some(nals) = walk_nals(data, width) {
-            return nals;
-        }
-    }
-    if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
-        return oc_hevc::nal::split_annex_b(data);
-    }
-    walk_prefixes(data, nal_length)
-}
-
-/// Every NAL unit of `data`, or `None` when `width` does not fit the sample.
-fn walk_nals(data: &[u8], width: usize) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < data.len() {
-        if index + width > data.len() {
-            return None;
-        }
-        let mut length = 0usize;
-        for offset in 0..width {
-            length = (length << 8) | data[index + offset] as usize;
-        }
-        index += width;
-        if length == 0 || index + length > data.len() {
-            return None;
-        }
-        let nal = &data[index..index + length];
-        // Reject lengths that cannot be NAL units: a forbidden zero bit or a zero
-        // temporal id means the width guess is wrong.
-        if length < 2 || nal[0] & 0x80 != 0 || nal[1] & 0x07 == 0 {
-            return None;
-        }
-        out.push(nal);
-        index += length;
-    }
-    if out.is_empty() {
-        None
+    self.set_size(info.width, info.height, info.bit_depth > 8);
+    let mut output = self.output.lock().unwrap();
+    let Some(conn) = output.as_mut() else {
+        return Ok(());
+    };
+    let packed = if conn.ten_bit {
+        to_p010(frame)
     } else {
-        Some(out)
+        to_nv12(frame)
+    };
+    if packed.data.len() > frame_size(conn.width, conn.height, conn.ten_bit) {
+        return Err(E_UNEXPECTED.into());
     }
+    let allocator = conn
+        .allocator
+        .clone()
+        .ok_or_else(|| Error::from(E_FAIL))?;
+    let mut buffer: Option<IMediaSample> = None;
+    unsafe {
+        allocator.GetBuffer(&mut buffer, None, None, 0)?;
+    }
+    let sample = buffer.ok_or_else(|| Error::from(E_FAIL))?;
+    let size = packed.data.len();
+    if unsafe { sample.GetSize() } < size as i32 {
+        return Err(E_FAIL.into());
+    }
+    let pointer = unsafe { sample.GetPointer()? };
+    if pointer.is_null() {
+        return Err(E_POINTER.into());
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(packed.data.as_ptr(), pointer, size);
+        sample.SetActualDataLength(size as i32)?;
+        let start = conn.next_time;
+        let stop = start + conn.frame_ns;
+        sample.SetTime(Some(&start), Some(&stop))?;
+        sample.SetSyncPoint(BOOL(1))?;
+    }
+    let input = conn
+        .input
+        .get::<IMemInputPin>()
+        .ok_or_else(|| Error::from(E_FAIL))?;
+    unsafe { input.Receive(Some(&sample))? };
+    conn.next_time += conn.frame_ns;
+    conn.frames += 1;
+    log_line(&format!(
+        "frame {} {}x{} {} bytes",
+        conn.frames, conn.width, conn.height, size
+    ));
+    Ok(())
+}
 }
 
-/// The tolerant walk used when no width fits: keep what parses, stop at the
-/// first length that runs past the end.
-fn walk_prefixes(data: &[u8], width: usize) -> Vec<&[u8]> {
-    let width = width.clamp(1, 4);
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index + width <= data.len() {
-        let mut length = 0usize;
-        for offset in 0..width {
-            length = (length << 8) | data[index + offset] as usize;
-        }
-        index += width;
-        if length == 0 || index + length > data.len() {
-            break;
-        }
-        out.push(&data[index..index + length]);
-        index += length;
-    }
-    out
-}
 
 // ---------------------------------------------------------------------------
 // The filter
@@ -527,8 +467,8 @@ impl Drop for DecoderFilter {
 
 /// Create the filter and its two pins. The filter owns the pins; the pins keep
 /// the shared state alive.
-pub fn create_filter() -> IBaseFilter {
-    let shared = Arc::new(FilterShared::new());
+pub fn create_filter(codec: &'static dyn Codec) -> IBaseFilter {
+    let shared = Arc::new(FilterShared::new(codec));
     let input: IPin = InPin {
         shared: shared.clone(),
     }
@@ -655,7 +595,7 @@ impl IMediaFilter_Impl for DecoderFilter_Impl {
 
 impl IPersist_Impl for DecoderFilter_Impl {
     fn GetClassID(&self) -> Result<GUID> {
-        Ok(CLSID_DECODER)
+        Ok(crate::class_id(self.this.shared.codec))
     }
 }
 // ---------------------------------------------------------------------------
@@ -675,30 +615,27 @@ impl InPin {
         }
         let parsed = unsafe { parse_input(media_type) }
             .ok_or_else(|| Error::from(VFW_E_TYPE_NOT_ACCEPTED))?;
-        let mut nal_length = 4;
-        if let Some(extra) = &parsed.extradata {
-            if extra.first() == Some(&1) {
-                if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(extra) {
-                    nal_length = hvcc.length_size();
-                }
+        let codec = codec_for_subtype(&parsed.subtype)
+            .ok_or_else(|| Error::from(VFW_E_TYPE_NOT_ACCEPTED))?;
+        let extradata = parsed.extradata.as_deref().unwrap_or(&[]);
+        let config = match codec.parse_config(extradata) {
+            Ok(config) => config,
+            Err(error) => {
+                log_line(&format!("{}: unusable extradata: {error}", codec.info().id));
+                return Err(E_FAIL.into());
             }
-        }
-        let annex = parsed
-            .extradata
-            .as_ref()
-            .map(|data| annex_b(data))
-            .unwrap_or_default();
+        };
+        let nal_length = config.length_size.clamp(1, 4);
         {
             let mut core = shared.core.lock().unwrap();
-            core.reset();
-        core.extradata = if annex.is_empty() { None } else { Some(annex) };
+            core.attach(codec, config.clone());
         }
         let mut size = shared.size();
         if parsed.width > 0 && parsed.height > 0 {
             size.width = parsed.width as usize;
             size.height = parsed.height as usize;
         }
-        if let Some(depth) = parsed.bit_depth {
+        if let Some(depth) = config.bit_depth {
             size.ten_bit = depth > 8;
         }
         *shared.size.lock().unwrap() = size;
@@ -715,22 +652,6 @@ impl InPin {
     }
 }
 
-/// Turn hvcC extradata into Annex B parameter sets.
-fn annex_b(data: &[u8]) -> Vec<u8> {
-    if data.first() == Some(&1) {
-        if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(data) {
-            let mut out = Vec::new();
-            for nal_type in [32u8, 33, 34] {
-                for nal in hvcc.nal_units(nal_type) {
-                    out.extend_from_slice(&[0, 0, 0, 1]);
-                    out.extend_from_slice(nal);
-                }
-            }
-            return out;
-        }
-    }
-    data.to_vec()
-}
 
 impl IPin_Impl for InPin_Impl {
     fn Connect(&self, preceivepin: Option<&IPin>, pmt: *const AM_MEDIA_TYPE) -> Result<()> {
@@ -812,7 +733,7 @@ impl IPin_Impl for InPin_Impl {
 
     fn EnumMediaTypes(&self) -> Result<IEnumMediaTypes> {
         let enumerator: IEnumMediaTypes = MediaTypeEnumerator {
-            types: input_media_types(),
+            types: input_media_types(self.this.shared.codec),
             index: Mutex::new(0),
         }
         .into();
@@ -997,17 +918,12 @@ fn output_media_type_ok(media_type: &AM_MEDIA_TYPE, shared: &Arc<FilterShared>) 
     true
 }
 
-fn input_media_types() -> Vec<OwnedMediaType> {
+fn input_media_types(codec: &'static dyn Codec) -> Vec<OwnedMediaType> {
     let mut types = Vec::new();
-    for subtype in [
-        MEDIASUBTYPE_HEVC,
-        MEDIASUBTYPE_H265,
-        MEDIASUBTYPE_HVC1,
-        MEDIASUBTYPE_HEV1,
-    ] {
+    for &value in codec.info().fourccs {
         let mut mt: AM_MEDIA_TYPE = unsafe { std::mem::zeroed() };
         mt.majortype = MEDIATYPE_Video;
-        mt.subtype = subtype;
+        mt.subtype = subtype_of(value);
         mt.bFixedSizeSamples = BOOL(0);
         mt.bTemporalCompression = BOOL(1);
         mt.formattype = windows::Win32::Media::DirectShow::FORMAT_MPEG2Video;

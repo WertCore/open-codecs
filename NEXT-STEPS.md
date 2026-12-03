@@ -37,13 +37,20 @@ branches where the change is invasive, and merge when the suite is green.
   `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`
   (splices scaling lists into an SPS or PPS) and `ocplay` (native Win32
   player, no FFmpeg, no Media Foundation).
-* `install.ps1` / `uninstall.ps1` — per-user Windows codec registration.
-* `crates/oc-dshow` — DirectShow decoder filter (`oc_dshow.dll`), verified bit exact through its COM pins on all 63 clips.
+* install.ps1 / uninstall.ps1 — per-user Windows registration driven by `occodecs --json`: shell associations, Default apps entries and `regsvr32`.
+* `crates/oc-media` — platform-neutral decoder contract: `Frame`, `Plane`,
+  `CodecInfo`, `Config`, `Codec` and `Decoder`, plus NV12/P010 conversion.
+* `crates/oc-codecs` — codec registry: adapters implementing `oc_media::Codec`
+  and `ALL`; `occodecs` lists id, name, class id, FOURCCs and extensions as
+  JSON for integrations and installers.
+* `crates/oc-dshow` — DirectShow decoder filter (`oc_dshow.dll`) that walks the
+  registry: one class id per codec from its stable uid, input subtypes from its
+  FOURCCs; verified bit exact through its COM pins on all 63 clips.
 * Verified: 4/4 frames of a 2x2 tiled 1280x720 stream bit-exact vs `dec265`;
   4 frames of the 7K Main 10 clip bit-exact at 10 bits; 63/63 regression
   clips (converted with our own `ocannexb`, so `dec265` is the only external
   tool in that path), including 8- and 10-bit 4:2:2 and 4:4:4; 32/32 scaling
-  list combinations in `tests/scaling.ps1`; 22 unit tests.
+  list combinations in `tests/scaling.ps1`; 37 unit tests and 4 DirectShow integration tests.
 * Current per-picture cost on the 7K clip: parse 210 ms, deblock 22 ms,
   SAO 29 ms, total 261 ms. Parsing/reconstruction is ~80 % of the time.
 
@@ -144,16 +151,21 @@ finished.
 
 ## Task 3b — Windows integration surface
 
-**DirectShow filter. Done.** `crates/oc-dshow` builds `oc_dshow.dll`, a real
-decoder filter: `IBaseFilter`/`IMediaFilter`/`IPersist` on the filter, `IPin`
-plus `IMemInputPin` on the input, `IPin` on the output, our own allocator when
-the renderer does not supply one, `hvcC` and Annex B extradata, and NV12/P010
-output. `regsvr32 /s` registers it per user under `HKCU\Software\Classes`
-(no admin); `IFilterMapper2` registration needs `HKLM`, so it only succeeds
-from an elevated prompt and is reported in `OC_DSHOW_LOG` when it does not.
-`crates/oc-dshow/tests/pipeline.rs` drives the pins with a stub upstream and a
-capturing renderer: 63/63 clips decode bit exact, for Annex B and `hvcC`
-extradata and for 8-bit NV12 and 10-bit P010 output. Remaining work:
+**DirectShow filter. Done, and codec-agnostic.** `crates/oc-dshow` builds
+`oc_dshow.dll`, a real decoder filter: `IBaseFilter`/`IMediaFilter`/`IPersist`
+on the filter, `IPin` plus `IMemInputPin` on the input, `IPin` on the output,
+our own allocator when the renderer does not supply one, `hvcC` and Annex B
+extradata, and NV12/P010 output. It does not name a codec: `DllGetClassObject`
+and `DllRegisterServer` loop `oc_codecs::all()`, derive each class id from the
+codec uid and each input subtype from the FOURCC list, so a new codec in the
+registry is a new filter instance with no change here. `regsvr32 /s` registers
+every codec per user under `HKCU\Software\Classes` (no admin); `IFilterMapper2`
+registration needs `HKLM`, so it only succeeds from an elevated prompt and is
+reported in `OC_DSHOW_LOG` when it does not. `crates/oc-dshow/tests/pipeline.rs`
+drives the pins with a stub upstream and a capturing renderer, and
+`tests/registry.rs` creates the registered classes through COM: 63/63 clips
+decode bit exact, for Annex B and `hvcC` extradata and for 8-bit NV12 and
+10-bit P010 output. Remaining work:
 
 * **Media Foundation transform.** Windows 11's *Media Player*, Photos and
   Films & TV do not use DirectShow. An `IMFTransform` (MFT) with the same

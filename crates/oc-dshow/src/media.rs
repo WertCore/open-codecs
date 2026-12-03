@@ -12,32 +12,33 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
 
-use crate::conv::frame_size;
+use oc_media::convert::frame_size;
+use oc_media::Codec;
 
-/// Our filter class id. It never changes: registration and instantiation both
-/// use it.
-pub const CLSID_DECODER: GUID = GUID::from_u128(0x7a1c5d0e_9b2f_4a63_b1e8_4f0d3c6a9b21);
-
-/// `MEDIASUBTYPE_HEVC`: the FOURCC 'HEVC' as a DirectShow subtype. The HEVC
-/// extensions use the same value, which is what makes a splitter hand the
-/// stream to whichever decoder is installed.
-pub const MEDIASUBTYPE_HEVC: GUID = GUID::from_u128(0x43564548_0000_0010_8000_00aa00389b71);
-/// 'H265', used by some encoders and splitters.
-pub const MEDIASUBTYPE_H265: GUID = GUID::from_u128(0x35363248_0000_0010_8000_00aa00389b71);
-/// 'HVC1': samples carry parameter sets out of band.
-pub const MEDIASUBTYPE_HVC1: GUID = GUID::from_u128(0x31435648_0000_0010_8000_00aa00389b71);
-/// 'HEV1': parameter sets may be in band.
-pub const MEDIASUBTYPE_HEV1: GUID = GUID::from_u128(0x31564548_0000_0010_8000_00aa00389b71);
-
-pub fn is_hevc_subtype(subtype: &GUID) -> bool {
-    *subtype == MEDIASUBTYPE_HEVC
-        || *subtype == MEDIASUBTYPE_H265
-        || *subtype == MEDIASUBTYPE_HVC1
-        || *subtype == MEDIASUBTYPE_HEV1
+/// The `data2..data4` half of a DirectShow video subtype, which is the same for
+/// every FOURCC based type: `{FOURCC-0000-0010-8000-00AA00389B71}`.
+fn is_subtype_base(subtype: &GUID) -> bool {
+    subtype.data2 == 0
+        && subtype.data3 == 0x0010
+        && subtype.data4 == [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
 }
 
-fn fourcc(text: &[u8; 4]) -> u32 {
-    u32::from_le_bytes(*text)
+/// The DirectShow subtype for a FOURCC, as DirectShow stores it.
+pub fn subtype_of(value: u32) -> GUID {
+    GUID::from_values(
+        value,
+        0,
+        0x0010,
+        [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+    )
+}
+
+/// The codec that owns a compressed subtype, when the type is one of ours.
+pub fn codec_for_subtype(subtype: &GUID) -> Option<&'static dyn Codec> {
+    if !is_subtype_base(subtype) {
+        return None;
+    }
+    oc_codecs::find_by_fourcc(subtype.data1)
 }
 
 /// An uncompressed video type: `NV12` for 8-bit and `P010` for 10-bit, both
@@ -69,7 +70,11 @@ pub unsafe fn video_type(
         biHeight: height as i32,
         biPlanes: 1,
         biBitCount: if ten_bit { 16 } else { 12 },
-        biCompression: if ten_bit { fourcc(b"P010") } else { fourcc(b"NV12") },
+        biCompression: if ten_bit {
+            u32::from_le_bytes(*b"P010")
+        } else {
+            u32::from_le_bytes(*b"NV12")
+        },
         biSizeImage: frame_size(width as usize, height as usize, ten_bit) as u32,
         ..Default::default()
     };
@@ -120,54 +125,31 @@ pub unsafe fn copy_media_type(src: *const AM_MEDIA_TYPE) -> *mut AM_MEDIA_TYPE {
 pub struct InputFormat {
     pub width: u32,
     pub height: u32,
-    /// Parameter sets as Annex B, ready for the decoder.
+    /// The compressed subtype, which names the codec.
+    pub subtype: GUID,
+    /// Extradata as the format block carries it: a configuration record or
+    /// Annex B. Interpreting it is the codec's job.
     pub extradata: Option<Vec<u8>>,
-    /// Luma bit depth from the SPS, when the parameter sets are available.
-    pub bit_depth: Option<u32>,
 }
 
-fn extradata_from(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() >= 4 && bytes[..4] == [0, 0, 0, 1] {
-        return Some(bytes.to_vec());
-    }
-    if bytes.len() >= 3 && bytes[..3] == [0, 0, 1] {
-        return Some(bytes.to_vec());
-    }
-    // An hvcC box (ISO/IEC 14496-15) rather than Annex B.
-    if bytes.first() == Some(&1) {
-        if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(bytes) {
-            let mut annex_b = Vec::new();
-            for nal_type in [32u8, 33, 34] {
-                for nal in hvcc.nal_units(nal_type) {
-                    annex_b.extend_from_slice(&[0, 0, 0, 1]);
-                    annex_b.extend_from_slice(nal);
-                }
-            }
-            if !annex_b.is_empty() {
-                return Some(annex_b);
-            }
-        }
-    }
-    None
-}
-
-/// Extract the picture size and parameter sets from an input media type.
+/// Extract the picture size, subtype and parameter sets from an input media
+/// type.
 pub unsafe fn parse_input(mt: *const AM_MEDIA_TYPE) -> Option<InputFormat> {
     let mt = &*mt;
-    if mt.majortype != MEDIATYPE_Video || !is_hevc_subtype(&mt.subtype) {
+    if mt.majortype != MEDIATYPE_Video || codec_for_subtype(&mt.subtype).is_none() {
         return None;
+    }
+    if mt.pbFormat.is_null() {
+        return Some(InputFormat {
+            width: 0,
+            height: 0,
+            subtype: mt.subtype,
+            extradata: None,
+        });
     }
     let mut width = 0;
     let mut height = 0;
     let mut extradata = None;
-    if mt.pbFormat.is_null() {
-        return Some(InputFormat {
-            width,
-            height,
-            extradata,
-            bit_depth: None,
-        });
-    }
     if mt.formattype == FORMAT_MPEG2Video && mt.cbFormat as usize >= size_of::<MPEG2VIDEOINFO>() {
         let info = &*(mt.pbFormat as *const MPEG2VIDEOINFO);
         width = info.hdr.bmiHeader.biWidth.max(0) as u32;
@@ -176,39 +158,25 @@ pub unsafe fn parse_input(mt: *const AM_MEDIA_TYPE) -> Option<InputFormat> {
         let offset = offset_of!(MPEG2VIDEOINFO, dwSequenceHeader);
         if length > 0 && offset + length <= mt.cbFormat as usize {
             let bytes = std::slice::from_raw_parts(mt.pbFormat.add(offset), length);
-            extradata = extradata_from(bytes);
+            extradata = Some(bytes.to_vec());
         }
     } else if mt.formattype == FORMAT_VideoInfo2 && mt.cbFormat as usize >= size_of::<VIDEOINFOHEADER2>() {
         let info = &*(mt.pbFormat as *const VIDEOINFOHEADER2);
         width = info.bmiHeader.biWidth.max(0) as u32;
         height = info.bmiHeader.biHeight.max(0) as u32;
         let offset = size_of::<VIDEOINFOHEADER2>();
-        if mt.cbFormat as usize > offset {
-            let bytes = std::slice::from_raw_parts(mt.pbFormat.add(offset), mt.cbFormat as usize - offset);
-            extradata = extradata_from(bytes);
+        let length = mt.cbFormat as usize - offset;
+        if length > 0 {
+            let bytes = std::slice::from_raw_parts(mt.pbFormat.add(offset), length);
+            extradata = Some(bytes.to_vec());
         }
     }
-    let bit_depth = bit_depth_of(&extradata);
     Some(InputFormat {
         width,
         height,
+        subtype: mt.subtype,
         extradata,
-        bit_depth,
     })
-}
-
-fn bit_depth_of(extradata: &Option<Vec<u8>>) -> Option<u32> {
-    let data = extradata.as_ref()?;
-    for nal in oc_hevc::nal::split_annex_b(data) {
-        if let Some(header) = oc_hevc::nal::NalHeader::parse(nal) {
-            if header.nal_unit_type == 33 {
-                if let Ok(sps) = oc_hevc::param::Sps::parse_nal(nal) {
-                    return Some(sps.bit_depth_luma);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// The `NV12`/`P010` subtype a renderer will be offered for this bit depth.

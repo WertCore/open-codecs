@@ -11,10 +11,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "oc-dshow"
+name = "oc-codecs"
 version = "0.1.0"
 dependencies = [
  "oc-hevc",
+ "oc-media",
+ "oc-mp4",
+]
+
+[[package]]
+name = "oc-dshow"
+version = "0.1.0"
+dependencies = [
+ "oc-codecs",
+ "oc-hevc",
+ "oc-media",
  "oc-mp4",
  "windows",
  "windows-core",
@@ -22,6 +33,10 @@ dependencies = [
 
 [[package]]
 name = "oc-hevc"
+version = "0.1.0"
+
+[[package]]
+name = "oc-media"
 version = "0.1.0"
 
 [[package]]
