@@ -320,7 +320,9 @@ impl SliceHeader {
             }
             h.max_num_merge_cand = 5u32.saturating_sub(r.ue()?);
             if h.max_num_merge_cand == 0 {
-                return Err(Error::Unsupported("zero merge candidates"));
+                // 7.4.7.1: five_minus_max_num_merge_cand must leave at
+                // least one candidate, so zero names a malformed stream.
+                return Err(Error::Decode("max_num_merge_cand is zero"));
             }
         }
 
@@ -520,5 +522,54 @@ mod tests {
         assert_eq!(sh.max_num_merge_cand, 5);
         assert!(sh.list_modification_l0.is_empty());
         assert!(sh.list_modification_l1.is_empty());
+    }
+
+
+    /// A merge candidate count of zero leaves no candidate to pick, so the
+    /// stream is malformed rather than something the decoder cannot do.
+    #[test]
+    fn rejects_zero_merge_candidates_as_malformed() {
+        let mut sps = Sps::default();
+        sps.log2_max_poc_lsb = 7;
+        sps.temporal_mvp_enabled = true;
+        sps.sao_enabled = false;
+        sps.long_term_ref_pics_present = false;
+        sps.num_short_term_ref_pic_sets = 1;
+        sps.st_rps = vec![crate::param::ShortTermRps {
+            num_negative_pics: 1,
+            num_positive_pics: 0,
+            delta_poc_s0: vec![3],
+            used_s0: vec![true],
+            ..Default::default()
+        }];
+        let mut pps = Pps::default();
+        pps.lists_modification_present = true;
+        pps.num_ref_idx_l0_default_active = 1;
+
+        let mut bytes: Vec<u8> = vec![0x02, 0x01];
+        // Same header as above, but five_minus_max_num_merge_cand = 5.
+        let bitstring = "1 1 010 0000011 1 0 1 1 00110";
+        let mut acc = 0u8;
+        let mut n = 0;
+        for c in bitstring.chars() {
+            if c == ' ' {
+                continue;
+            }
+            acc = (acc << 1) | (c as u8 - b'0');
+            n += 1;
+            if n == 8 {
+                bytes.push(acc);
+                acc = 0;
+                n = 0;
+            }
+        }
+        if n > 0 {
+            bytes.push(acc << (8 - n));
+        }
+
+        match SliceHeader::parse(&bytes, &sps, &pps, 120) {
+            Err(Error::Decode(_)) => {}
+            other => panic!("expected a decode error, got {:?}", other.map(|h| h.max_num_merge_cand)),
+        }
     }
 }

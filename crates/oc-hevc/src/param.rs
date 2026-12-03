@@ -1130,8 +1130,14 @@ impl Pps {
             let ext_3d = r.flag()?;
             let scc_ext = r.flag()?;
             r.skip(4)?;
-            if multilayer_ext || ext_3d || scc_ext {
-                return Err(Error::Unsupported("pps extension"));
+            if multilayer_ext {
+                return Err(Error::Unsupported("multilayer PPS extension"));
+            }
+            if ext_3d {
+                return Err(Error::Unsupported("3D PPS extension"));
+            }
+            if scc_ext {
+                return Err(Error::Unsupported("screen content coding PPS extension"));
             }
             if range_ext {
                 pps.log2_max_transform_skip_block_size_minus2 = r.ue()?;
@@ -1148,6 +1154,14 @@ impl Pps {
                 }
                 pps.log2_sao_offset_scale_luma = r.ue()?;
                 pps.log2_sao_offset_scale_chroma = r.ue()?;
+                // Parsed, but not applied yet: reject rather than decode
+                // visibly wrong chroma for a stream that enables them.
+                if pps.cross_component_prediction_enabled {
+                    return Err(Error::Unsupported("cross-component prediction"));
+                }
+                if pps.chroma_qp_offset_list_enabled {
+                    return Err(Error::Unsupported("chroma QP offset list"));
+                }
             }
         }
         Ok(pps)

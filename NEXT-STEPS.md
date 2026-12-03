@@ -30,8 +30,8 @@ branches where the change is invasive, and merge when the suite is green.
 ## Where the project stands
 
 * `crates/oc-hevc` — HEVC decoder: CABAC, intra/inter prediction, transforms,
-  deblocking and SAO. Main and Main 10, 4:2:0, WPP and tiles all decode
-  bit-exactly.
+  deblocking and SAO. Main and Main 10 at 4:2:0, 4:2:2 and 4:4:4, WPP and
+  tiles all decode bit-exactly.
 * `crates/oc-mp4` — MP4/ISOBMFF demuxer.
 * `crates/oc-cli` — `ocdecode`, `ocprobe`, `ocpsdump`, `ocbitdump`,
   `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`
@@ -39,10 +39,10 @@ branches where the change is invasive, and merge when the suite is green.
   player, no FFmpeg, no Media Foundation).
 * `install.ps1` / `uninstall.ps1` — per-user Windows codec registration.
 * Verified: 4/4 frames of a 2x2 tiled 1280x720 stream bit-exact vs `dec265`;
-  4 frames of the 7K Main 10 clip bit-exact at 10 bits; 59/59 regression
+  4 frames of the 7K Main 10 clip bit-exact at 10 bits; 63/63 regression
   clips (converted with our own `ocannexb`, so `dec265` is the only external
-  tool in that path); 32/32 scaling list combinations in `tests/scaling.ps1`;
-  21 unit tests.
+  tool in that path), including 8- and 10-bit 4:2:2 and 4:4:4; 32/32 scaling
+  list combinations in `tests/scaling.ps1`; 22 unit tests.
 * Current per-picture cost on the 7K clip: parse 210 ms, deblock 22 ms,
   SAO 29 ms, total 261 ms. Parsing/reconstruction is ~80 % of the time.
 
@@ -65,13 +65,15 @@ constant per matrix and prediction chains). The reference picture for the
 explicit lists differs from the unscaled one by 171800 samples, so a decoder
 that ignored the lists could not pass.
 
-**1b. Chroma formats 4:2:2 and 4:4:4, and separate colour planes.**
-`chroma_format_idc` is currently assumed to be 1. Generalise the picture
-planes, the intra/inter chroma prediction, the transform tree for chroma,
-deblocking's chroma grid, SAO's chroma indexing, and the residual path so
-`ChromaArrayType` (0, 1, 2, 3) drives the geometry. `separate_colour_plane`
-needs `colour_plane_id` to select which plane a slice writes. This is the
-largest item; treat it as its own branch and keep 4:2:0 bit-exact throughout.
+**1b. Chroma formats 4:2:2 and 4:4:4. Done.** `ChromaArrayType` now drives the
+picture planes, the intra/inter chroma prediction, the chroma transform tree,
+deblocking's chroma grid, SAO's chroma indexing and the residual path. Two
+details matter: 7.3.8.9 codes every half of Cb before the first half of Cr in a
+4:2:2 block (interleaving them desynchronises CABAC after one block), and 4:2:2
+remaps the intra chroma mode through the 35-entry table rather than using the
+luma mode. Separate colour planes (`separate_colour_plane_flag`, one 4:4:4
+picture split into three monochrome slices) is still rejected: it needs
+`colour_plane_id` to pick the plane a slice writes and per-plane filtering.
 
 **1c. PCM sample coding.** `pcm_enabled` path in `coding_unit` (7.3.8.4 /
 8.4.4.4): `pcm_flag`, byte alignment, raw `pcm_sample_luma/chroma` reads, and
@@ -79,18 +81,19 @@ the rule that a PCM block terminates the CABAC substream context updates while
 skipping the transform, deblocking and SAO for that block. Reconstruct raw
 samples with the right bit depth (Main 10 reads 10-bit PCM values).
 
-**1d. PPS extension / range extension.** `param.rs:952` rejects any PPS
-extension. Parse the range extension (7.3.2.3.1) and support at least the
-parts that change decoding: extended precision, chroma QP offset lists,
-cross-component prediction, and `transform_skip_rotation`. Anything genuinely
-inapplicable should stay a clear `Unsupported` error naming the specific flag,
-not a blanket "pps extension".
+**1d. PPS extension / range extension. Parsed.** 7.3.2.3.1 is parsed and the
+parts that change reconstruction are applied (`log2_max_transform_skip_block_size`
+and the SAO offset scales). `cross_component_prediction_enabled` and the chroma
+QP offset list are parsed but not applied, so a PPS that enables either is
+rejected with that flag's name instead of decoding visibly wrong chroma. The
+multilayer, 3D and screen content extensions are rejected by name too: no
+blanket "pps extension" error remains.
 
-**1e. Robustness, not a feature.** `slice_header.rs:322` returns
-`Unsupported("zero merge candidates")`. That is a *malformed* stream, not an
-unsupported feature — reclassify it as an `Error::Decode`/invalid-bitstream
-error so a corrupt file reports corruption rather than a missing capability.
-Audit the other `Unsupported` sites for the same confusion.
+**1e. Robustness, not a feature. Done.** `five_minus_max_num_merge_cand = 5`
+leaves no merge candidate, which is a malformed stream, not a missing feature:
+it now returns `Error::Decode("max_num_merge_cand is zero")`, with a unit test
+that builds the header. The remaining `Unsupported` sites were audited in 1d;
+each names the specific syntax it cannot decode.
 
 ## Task 2 — Optimise the reconstruction path
 
@@ -145,7 +148,7 @@ YUV plane handling, the player) into a common crate at that point.
 
 * Feature works, or the specific unsupported case fails with a precise error.
 * `ocyuvdiff` reports zero differences on every affected clip, and the
-  regression suite is green (currently 59/59; add a clip for the new feature —
+ regression suite is green (currently 63/63; add a clip for the new feature —
   `tests/bgen.ps1` generates them, and it must skip gracefully when an encoder
   is unavailable rather than failing).
 * Unit tests cover the tricky invariant, not just the happy path.

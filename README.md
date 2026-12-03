@@ -178,6 +178,9 @@ Features that currently return `Unsupported` rather than decoding wrongly:
 * PCM sample coding
 * monochrome (4:0:0) video
 * separate colour planes
+* the multilayer, 3D and screen content PPS extensions
+* cross-component prediction and the chroma QP offset list from the PPS range
+  extension: both are parsed, and rejected by name rather than ignored
 
 Also missing: an encoder, a GPU backend, and SIMD for intra angular
 prediction and the 8-tap motion compensation interpolation. Parsing and
