@@ -12,6 +12,7 @@ to prove our output is bit-exact.
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
+| Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | Not started |
 | Other codecs (AV1, VP9, AAC) | Not started |
@@ -30,6 +31,7 @@ crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
 crates/oc-codecs codec registry: adapters implementing oc-media::Codec, and ALL
+crates/oc-mft Media Foundation decoder transform (oc_mft.dll)
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists)
@@ -58,6 +60,7 @@ crates/oc-hevc, crates/oc-mp4 pure decoders/demuxer, no platform code
 crates/oc-media the contract: Frame, Plane, Config, Codec, Decoder
                 and CodecInfo (stable uid, FOURCCs, extensions)
 crates/oc-codecs adapters implementing oc-media::Codec, and ALL
+crates/oc-mft Media Foundation transform: same registry, IMFTransform
 crates/oc-dshow DirectShow integration: walks oc_codecs::all()
 install.ps1 shell registration: walks `occodecs --json`
 ```
@@ -96,6 +99,7 @@ and writes the DirectShow class ids.
 
 ```
 powershell -ExecutionPolicy Bypass -File install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # also install the MF transform
 powershell -ExecutionPolicy Bypass -File install.ps1 -OpenDefaultApps   # jump to Settings
 powershell -ExecutionPolicy Bypass -File uninstall.ps1
 ```
@@ -135,9 +139,41 @@ stub upstream pin delivers MP4 samples to the input pin, a sink pin implements
 
 The filter synthesises its timestamps from `AvgTimePerFrame`, which matches
 constant frame rate files; variable frame rate timestamps are a known gap.
-Windows 11's *Media Player*, Photos and Films & TV use Media Foundation rather
-than DirectShow, so reaching those needs a Media Foundation transform (MFT);
-that is the next integration step.
+
+### HEVC inside Media Foundation applications
+
+`crates/oc-mft` builds `oc_mft.dll`, a Media Foundation decoder transform
+(`IMFTransform`) around the same decoder core. Like the DirectShow filter it
+never names a codec: `DllGetClassObject` and `DllRegisterServer` walk
+`oc_codecs::all()`, derive each class id from the codec uid and take the input
+subtypes from the FOURCC list (`MFVideoFormat_HEVC`, `MFVideoFormat_HEVC_ES`
+and any custom FOURCC). It accepts length-prefixed (`hvcC`) and Annex B
+samples, emits NV12 or P010, and synthesises timestamps from the frame rate
+when the samples carry none.
+
+Media Foundation enumerates video decoders from
+`HKLM\Software\Classes\MediaFoundation\Transforms`; the same keys under
+`HKCU` are not enumerated, so registration needs an administrator:
+
+```
+powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # self-elevates
+regsvr32 /s target\release\oc_mft.dll # or manually, from an elevated prompt
+regsvr32 /s /u target\release\oc_mft.dll
+```
+
+The transform is registered with `MFTRegister` in the
+`MFT_CATEGORY_VIDEO_DECODER` category, so Media Player, Films & TV, Photos
+and any application that enumerates Media Foundation decoders can use it.
+`crates/oc-mft/tests/transform.rs` drives the transform through COM and
+compares every frame with a direct decode;
+`crates/oc-mft/tests/source_reader.rs` registers it for the current process
+with `MFTRegisterLocal`, then lets the real Media Foundation source reader
+demux and decode an MP4 through it. Both pass bit exact on all 63 clips.
+
+Known gaps: the transform is a synchronous software decoder (no D3D11 manager
+or DXVA), it advertises NV12 and P010 only, and its timestamps are
+constant-rate. Applications that require a hardware decoder will still
+reject it.
 
 
 ## Using the decoder
@@ -190,6 +226,11 @@ than the originals, so a decoder that silently ignored the lists would fail.
 quantisation with scaling factors, the scaling list tables and derivation
 rules from clause 7.4.5, and a round trip of the list writer against the
 parser.
+The integration tests drive the real COM objects:
+`crates/oc-mft/tests/transform.rs` compares every frame the transform emits
+with a direct decode, and `crates/oc-mft/tests/source_reader.rs` registers
+the transform locally with `MFTRegisterLocal` and proves the Media Foundation
+source reader demuxes and decodes a real MP4 through it.
 
 ## Design notes
 

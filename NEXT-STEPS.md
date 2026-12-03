@@ -37,7 +37,7 @@ branches where the change is invasive, and merge when the suite is green.
   `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`
   (splices scaling lists into an SPS or PPS) and `ocplay` (native Win32
   player, no FFmpeg, no Media Foundation).
-* install.ps1 / uninstall.ps1 — per-user Windows registration driven by `occodecs --json`: shell associations, Default apps entries and `regsvr32`.
+* install.ps1 / uninstall.ps1 — Windows registration driven by `occodecs --json`: per-user shell associations, Default apps entries and DirectShow keys, plus `-MediaFoundation` elevation for the `HKLM` transform registration.
 * `crates/oc-media` — platform-neutral decoder contract: `Frame`, `Plane`,
   `CodecInfo`, `Config`, `Codec` and `Decoder`, plus NV12/P010 conversion.
 * `crates/oc-codecs` — codec registry: adapters implementing `oc_media::Codec`
@@ -46,11 +46,14 @@ branches where the change is invasive, and merge when the suite is green.
 * `crates/oc-dshow` — DirectShow decoder filter (`oc_dshow.dll`) that walks the
   registry: one class id per codec from its stable uid, input subtypes from its
   FOURCCs; verified bit exact through its COM pins on all 63 clips.
+* `crates/oc-mft` — Media Foundation transform (`oc_mft.dll`): codec-agnostic
+`IMFTransform` built on the same registry, NV12/P010 output, registered with
+`MFTRegister`; verified bit exact through COM and through the MF source reader.
 * Verified: 4/4 frames of a 2x2 tiled 1280x720 stream bit-exact vs `dec265`;
   4 frames of the 7K Main 10 clip bit-exact at 10 bits; 63/63 regression
   clips (converted with our own `ocannexb`, so `dec265` is the only external
   tool in that path), including 8- and 10-bit 4:2:2 and 4:4:4; 32/32 scaling
-  list combinations in `tests/scaling.ps1`; 37 unit tests and 4 DirectShow integration tests.
+list combinations in `tests/scaling.ps1`; 37 unit tests and 8 integration tests.
 * Current per-picture cost on the 7K clip: parse 210 ms, deblock 22 ms,
   SAO 29 ms, total 261 ms. Parsing/reconstruction is ~80 % of the time.
 
@@ -167,14 +170,31 @@ drives the pins with a stub upstream and a capturing renderer, and
 decode bit exact, for Annex B and `hvcC` extradata and for 8-bit NV12 and
 10-bit P010 output. Remaining work:
 
-* **Media Foundation transform.** Windows 11's *Media Player*, Photos and
-  Films & TV do not use DirectShow. An `IMFTransform` (MFT) with the same
-  decoder core, registered under `HKCU\Software\Classes\MediaFoundation\Transforms`,
-  would cover them, and would also let apps that themselves use MF pick us up.
-* **Variable frame rate timestamps.** The filter synthesises sample times from
-  `AvgTimePerFrame`; a stream whose sample durations change would drift.
-* **Elevated installer.** `install.ps1` should optionally self-elevate and run
-  `regsvr32` so the filter mapper entry exists for every user.
+**Media Foundation transform. Done, and codec-agnostic.** `crates/oc-mft`
+builds `oc_mft.dll`, an `IMFTransform` around the same decoder core: input
+types from the codec's FOURCCs (`MFVideoFormat_HEVC`, `MFVideoFormat_HEVC_ES`
+and any custom FOURCC), NV12 and P010 output, and length-prefixed and Annex B
+samples. Its `DllRegisterServer` writes the class keys and calls `MFTRegister`
+in `MFT_CATEGORY_VIDEO_DECODER` for every codec in `oc_codecs::all()`.
+Media Foundation does not enumerate the `HKCU` transform keys a per-user
+install can write, so this half needs an administrator; `install.ps1
+-MediaFoundation` self-elevates and runs it. `crates/oc-mft/tests/transform.rs`
+checks the COM object and every frame against a direct decode, and
+`crates/oc-mft/tests/source_reader.rs` registers the transform locally and
+plays a real MP4 through the Media Foundation source reader bit exactly.
+
+Remaining work:
+
+* **D3D11 aware transform.** The MFT is synchronous and software only, with
+  no `MF_SA_D3D11_AWARE` and no DXVA; applications that insist on a hardware
+  decoder will ignore it or reject HEVC outright.
+* **Variable frame rate timestamps.** Both integrations synthesise sample
+  times from the frame rate; a stream whose sample durations change drifts.
+
+**Elevated installer. Done.** `install.ps1 -MediaFoundation` relaunches
+itself with `Start-Process -Verb RunAs` and runs `regsvr32 oc_mft.dll`, so the
+Media Foundation keys land in `HKLM`; `uninstall.ps1` reverses it. The
+DirectShow half still installs per user without admin.
 
 ## Task 4 — Further codecs
 
