@@ -3,11 +3,19 @@
 version = 3
 
 [[package]]
+name = "oc-aac"
+version = "0.1.0"
+
+[[package]]
 name = "oc-cli"
 version = "0.1.0"
 dependencies = [
+ "oc-aac",
+ "oc-heif",
  "oc-hevc",
+ "oc-mp3",
  "oc-mp4",
+ "oc-wav",
 ]
 
 [[package]]
@@ -32,6 +40,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-heif"
+version = "0.1.0"
+dependencies = [
+ "oc-hevc",
+ "oc-mp4",
+]
+
+[[package]]
 name = "oc-hevc"
 version = "0.1.0"
 
@@ -52,11 +68,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-mp3"
+version = "0.1.0"
+
+[[package]]
 name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
  "oc-hevc",
 ]
+
+[[package]]
+name = "oc-wav"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"
