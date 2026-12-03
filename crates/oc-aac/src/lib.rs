@@ -1171,7 +1171,17 @@ fn skip_fill_element(br: &mut BitReader, count: usize) -> Result<(), Error> {
     if count == 15 {
         count += br.read(8)? as usize - 1;
     }
-    br.skip(count * 8)?;
+    if count == 0 {
+        return Ok(());
+    }
+    // The first four bits are the extension type.  SBR (HE-AAC) and
+    // SBR+PS ride in a FIL element under an AAC-LC ADTS header, so detect
+    // them here and reject rather than decoding the LC core alone.
+    let ext = br.read(4)?;
+    if ext == 0x0D || ext == 0x0E {
+        return Err(Error::Unsupported("SBR (HE-AAC) is not supported"));
+    }
+    br.skip(count * 8 - 4)?;
     Ok(())
 }
 

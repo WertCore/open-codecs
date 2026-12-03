@@ -81,6 +81,12 @@ $aacCases = @(
     @{ n = 'syn_mono_44100'; src = 'sine=frequency=440:sample_rate=44100:duration=1'; ac = 1; br = '96k' },
     @{ n = 'syn_stereo_48000'; src = 'anoisesrc=color=pink:sample_rate=48000:duration=1:amplitude=0.4'; ac = 2; br = '128k' },
     @{ n = 'syn_sweep_22050'; src = 'aevalsrc=sin(2*PI*(100+900*t)*t):s=22050:d=1'; ac = 1; br = '32k' },
+    @{ n = 'syn_mono_8000'; src = 'sine=frequency=300:sample_rate=8000:duration=1'; ac = 1; br = '16k' },
+    @{ n = 'syn_stereo_16000'; src = 'sine=frequency=500:sample_rate=16000:duration=1'; ac = 2; br = '32k' },
+    @{ n = 'syn_mono_32000'; src = 'anoisesrc=color=white:sample_rate=32000:duration=1:amplitude=0.4'; ac = 1; br = '48k' },
+    @{ n = 'syn_stereo_64000'; src = 'sine=frequency=700:sample_rate=64000:duration=1'; ac = 2; br = '64k' },
+    @{ n = 'syn_mono_96000'; src = 'sine=frequency=900:sample_rate=96000:duration=1'; ac = 1; br = '96k' },
+    @{ n = 'syn_lowbr_pns'; src = 'anoisesrc=color=white:sample_rate=44100:duration=1:amplitude=0.5'; ac = 2; br = '24k'; pns = 1 },
     @{ n = 'syn_5.1'; src = 'aevalsrc=0.2*sin(2*PI*440*t)|0.2*sin(2*PI*550*t)|0.2*sin(2*PI*660*t)|0.2*sin(2*PI*330*t)|0.2*sin(2*PI*220*t)|0.2*sin(2*PI*110*t):s=44100:d=1'; ac = 6; br = '192k'; layout = '5.1' }
 )
 $aacFiles = @()
@@ -88,9 +94,17 @@ foreach ($c in $aacCases) {
     $aac = Join-Path $gen ($c.n + '.aac')
     $fargs = @('-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', $c.src)
     if ($c.layout) { $fargs += @('-channel_layout', $c.layout) }
-    $fargs += @('-ac', $c.ac, '-c:a', 'aac', '-b:a', $c.br, '-f', 'adts', $aac, '-y')
+    $fargs += @('-ac', $c.ac, '-c:a', 'aac', '-b:a', $c.br)
+    if ($c.pns) { $fargs += @('-aac_pns', '1') }
+    $fargs += @('-f', 'adts', $aac, '-y')
     & $ff @fargs 2>$null
     if (Test-Path $aac) { $aacFiles += $aac }
+}
+# Convert real MP4/M4A sources to ADTS (HE-AAC will be rejected cleanly).
+Get-ChildItem (Join-Path $corpus 'aac') -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '\.(mp4|m4a)$' } | ForEach-Object {
+    $out = Join-Path $gen ($_.BaseName + '_conv.aac')
+    & $ff -hide_banner -loglevel error -i $_.FullName -c:a copy -f adts $out -y 2>$null
+    if (Test-Path $out) { $aacFiles += $out }
 }
 Get-ChildItem (Join-Path $corpus 'aac') -Filter *.aac -File -ErrorAction SilentlyContinue | ForEach-Object { $aacFiles += $_.FullName }
 
