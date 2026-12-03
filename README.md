@@ -17,7 +17,7 @@ to prove our output is bit-exact.
 | HEVC encoder | Not started |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
-| HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1` items and `grid`, RGB output to PNG/PPM, built on `oc-hevc`; no external codec libraries |
+| HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1` items, `grid`, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB output to PNG/PPM, built on `oc-hevc`; no external codec libraries |
 | Other codecs (AV1, VP9) | Not started |
 
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
@@ -318,8 +318,9 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   extension: both are parsed, and rejected by name rather than ignored
 * AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
-* HEIF: only `hvc1`/`hev1` and `grid` primary items; AVIF, `iden`/`iinf`
-  derived images, and colour management beyond the YUV matrix/range are absent
+* HEIF: `hvc1`/`hev1`, `grid` and `mini` (Annex O) primary items; AVIF,
+  `iden`/`iinf` derived images, and colour management beyond the YUV
+  matrix/range are absent; `mini` HDR/gain-map files are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 
