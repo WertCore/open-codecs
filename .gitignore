@@ -14,4 +14,5 @@ tests/clips/*.hevc
 /*.txt
 /*.log
 /*.yuv
+/*.f32
 tests/clips/_sl/

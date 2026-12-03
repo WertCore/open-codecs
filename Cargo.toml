@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/oc-hevc",
     "crates/oc-mp4",
+    "crates/oc-aac",
+    "crates/oc-wav",
+    "crates/oc-heif",
     "crates/oc-cli",
     "crates/oc-dshow",
     "crates/oc-media",

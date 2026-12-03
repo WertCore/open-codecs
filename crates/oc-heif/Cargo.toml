@@ -1,0 +1,15 @@
+[package]
+name = "oc-heif"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free HEIF/HEIC still-image reader and PNG writer"
+
+[dependencies]
+oc-hevc = { path = "../oc-hevc" }
+oc-mp4 = { path = "../oc-mp4" }
+
+[lib]
+name = "oc_heif"
+path = "src/lib.rs"

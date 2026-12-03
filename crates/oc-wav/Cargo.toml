@@ -1,0 +1,11 @@
+[package]
+name = "oc-wav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free RIFF/WAVE reader and writer"
+
+[lib]
+name = "oc_wav"
+path = "src/lib.rs"

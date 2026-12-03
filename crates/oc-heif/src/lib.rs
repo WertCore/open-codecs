@@ -1,0 +1,1192 @@
+//! HEIF / HEIC still images, decoded with `oc-hevc`.
+//!
+//! The container parser handles the metadata boxes a still image needs:
+//! `pitm`, `iinf`, `iloc`, `iref`, `iprp`/`ipco`/`ipma`, `idat`, and the
+//! `hvc1`/`grid` item types.  Pixel data is decoded by the pure-Rust HEVC
+//! decoder and converted to 8-bit RGB using the image's `colr` matrix, range,
+//! rotation and mirror properties.  No platform or external codec library is
+//! involved.
+
+use std::fmt;
+
+use oc_hevc::decoder::Decoder;
+use oc_hevc::picture::Picture;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(pub String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<&str> for Error {
+    fn from(value: &str) -> Self {
+        Error(value.to_string())
+    }
+}
+
+impl From<String> for Error {
+    fn from(value: String) -> Self {
+        Error(value)
+    }
+}
+
+fn err<T>(message: impl Into<String>) -> Result<T> {
+    Err(Error(message.into()))
+}
+
+/// A decoded still image as tightly packed 8-bit RGB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    /// `width * height * 3` bytes in row-major RGB order.
+    pub rgb: Vec<u8>,
+}
+
+impl Image {
+    pub fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let at = (y * self.width + x) * 3;
+        [self.rgb[at], self.rgb[at + 1], self.rgb[at + 2]]
+    }
+
+    /// Encode as an 8-bit RGB PNG.  The deflate stream uses stored blocks, so
+    /// this is a complete, standards-compliant PNG without a compression
+    /// dependency.
+    pub fn to_png(&self) -> Vec<u8> {
+        png::encode_rgb(self.width, self.height, &self.rgb)
+    }
+}
+
+/// Decode the primary image of a HEIF/HEIC byte buffer.
+pub fn decode(data: &[u8]) -> Result<Image> {
+    let file = File::parse(data)?;
+    file.decode_primary()
+}
+
+/// Decode a HEIF/HEIC file from disk.
+pub fn decode_file(path: &std::path::Path) -> Result<Image> {
+    let data = std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    decode(&data)
+}
+
+/// Return the primary image dimensions without decoding pixel data.
+pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
+    let file = File::parse(data)?;
+    file.primary_size()
+}
+
+#[derive(Clone, Debug, Default)]
+struct Extent {
+    offset: u64,
+    length: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Item {
+    id: u32,
+    item_type: [u8; 4],
+    name: String,
+    construction_method: u8,
+    base_offset: u64,
+    extents: Vec<Extent>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HvcC {
+    length_size: usize,
+    parameter_sets: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Property {
+    kind: [u8; 4],
+    payload: Vec<u8>,
+    essential: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Color {
+    matrix: u16,
+    full_range: bool,
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Color {
+            matrix: 0,
+            full_range: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ItemProps {
+    hvc_c: Option<HvcC>,
+    width: Option<usize>,
+    height: Option<usize>,
+    color: Color,
+    rotation: u8,
+    mirror: Option<u8>,
+    clap: Option<[u32; 8]>,
+}
+
+struct File<'a> {
+    data: &'a [u8],
+    idat: Option<usize>,
+    primary: u32,
+    items: Vec<Item>,
+    refs: Vec<(u32, Vec<u32>)>,
+    props: Vec<Property>,
+    assoc: Vec<(u32, Vec<(bool, usize)>)>,
+}
+
+impl<'a> File<'a> {
+    fn parse(data: &'a [u8]) -> Result<File<'a>> {
+        if data.len() < 8 {
+            return err("file is too short to be HEIF");
+        }
+        let mut file = File {
+            data,
+            idat: None,
+            primary: 0,
+            items: Vec::new(),
+            refs: Vec::new(),
+            props: Vec::new(),
+            assoc: Vec::new(),
+        };
+        let boxes = boxes(data, 0)?;
+        let mut saw_ftyp = false;
+        for b in &boxes {
+            match &b.kind {
+                b"ftyp" => saw_ftyp = true,
+                b"meta" => {
+                    if b.payload.len() < 4 {
+                        return err("meta box is too short");
+                    }
+                    file.parse_meta(&b.payload[4..], b.payload_start + 4)?;
+                }
+                b"idat" => file.idat = Some(b.payload_start),
+                _ => {}
+            }
+        }
+        if !saw_ftyp {
+            return err("not a HEIF file (no ftyp box)");
+        }
+        if file.items.is_empty() {
+            return err("HEIF file has no items");
+        }
+        Ok(file)
+    }
+
+    fn parse_meta(&mut self, meta: &'a [u8], base: usize) -> Result<()> {
+        for b in boxes(meta, base)? {
+            match &b.kind {
+                b"pitm" => self.primary = parse_pitm(b.payload)?,
+                b"iinf" => self.parse_iinf(b.payload)?,
+                b"iloc" => self.parse_iloc(b.payload)?,
+                b"iref" => self.parse_iref(b.payload)?,
+                b"iprp" => self.parse_iprp(b.payload)?,
+                b"idat" => self.idat = Some(b.payload_start),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_iinf(&mut self, data: &'a [u8]) -> Result<()> {
+        let (version, _) = full_box(data)?;
+        let mut pos = 4usize;
+        let count = if version == 0 {
+            let v = read_u16(data, pos)? as usize;
+            pos += 2;
+            v
+        } else {
+            let v = read_u32(data, pos)? as usize;
+            pos += 4;
+            v
+        };
+        let _ = count;
+        for b in boxes(&data[pos..], 0)? {
+            if &b.kind == b"infe" {
+                if let Ok(item) = parse_infe(b.payload) {
+                    if let Some(existing) = self.items.iter_mut().find(|i| i.id == item.id) {
+                        existing.item_type = item.item_type;
+                        existing.name = item.name;
+                    } else {
+                        self.items.push(item);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_iloc(&mut self, data: &'a [u8]) -> Result<()> {
+        let (version, _) = full_box(data)?;
+        let mut pos = 4usize;
+        if pos + 2 > data.len() {
+            return err("iloc is too short");
+        }
+        let sizes = data[pos];
+        let sizes2 = data[pos + 1];
+        pos += 2;
+        let offset_size = (sizes >> 4) as usize;
+        let length_size = (sizes & 0xf) as usize;
+        let base_offset_size = (sizes2 >> 4) as usize;
+        let index_size = if version >= 1 {
+            (sizes2 & 0xf) as usize
+        } else {
+            0
+        };
+        if [offset_size, length_size, base_offset_size, index_size]
+            .iter()
+            .any(|&v| v > 8)
+        {
+            return err("iloc field size is larger than 8 bytes");
+        }
+        let count = if version < 2 {
+            let v = read_u16(data, pos)? as usize;
+            pos += 2;
+            v
+        } else {
+            let v = read_u32(data, pos)? as usize;
+            pos += 4;
+            v
+        };
+        for _ in 0..count {
+            let id = if version < 2 {
+                let v = read_u16(data, pos)? as u32;
+                pos += 2;
+                v
+            } else {
+                let v = read_u32(data, pos)?;
+                pos += 4;
+                v
+            };
+            let construction_method = if version >= 1 {
+                let v = read_u16(data, pos)? & 0xf;
+                pos += 2;
+                v as u8
+            } else {
+                0
+            };
+            let _data_reference_index = read_u16(data, pos)?;
+            pos += 2;
+            let base_offset = read_uint(data, &mut pos, base_offset_size)?;
+            let extent_count = read_u16(data, pos)? as usize;
+            pos += 2;
+            let mut extents = Vec::with_capacity(extent_count);
+            for _ in 0..extent_count {
+                if index_size != 0 {
+                    let _ = read_uint(data, &mut pos, index_size)?;
+                }
+                let offset = read_uint(data, &mut pos, offset_size)?;
+                let length = read_uint(data, &mut pos, length_size)?;
+                extents.push(Extent { offset, length });
+            }
+            if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                item.construction_method = construction_method;
+                item.base_offset = base_offset;
+                item.extents = extents;
+            } else {
+                self.items.push(Item {
+                    id,
+                    construction_method,
+                    base_offset,
+                    extents,
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_iref(&mut self, data: &'a [u8]) -> Result<()> {
+        let (version, _) = full_box(data)?;
+        for b in boxes(&data[4..], 0)? {
+            let mut pos = 0usize;
+            let from = if version == 0 {
+                let v = read_u16(b.payload, pos)? as u32;
+                pos += 2;
+                v
+            } else {
+                let v = read_u32(b.payload, pos)?;
+                pos += 4;
+                v
+            };
+            let count = read_u16(b.payload, pos)? as usize;
+            pos += 2;
+            let mut to = Vec::with_capacity(count);
+            for _ in 0..count {
+                let v = if version == 0 {
+                    let v = read_u16(b.payload, pos)? as u32;
+                    pos += 2;
+                    v
+                } else {
+                    let v = read_u32(b.payload, pos)?;
+                    pos += 4;
+                    v
+                };
+                to.push(v);
+            }
+            self.refs.push((from, to));
+        }
+        Ok(())
+    }
+
+    fn parse_iprp(&mut self, data: &'a [u8]) -> Result<()> {
+        for b in boxes(data, 0)? {
+            match &b.kind {
+                b"ipco" => {
+                    for p in boxes(b.payload, 0)? {
+                        self.props.push(Property {
+                            kind: p.kind,
+                            payload: p.payload.to_vec(),
+                            essential: false,
+                        });
+                    }
+                }
+                b"ipma" => self.parse_ipma(b.payload)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_ipma(&mut self, data: &'a [u8]) -> Result<()> {
+        let (version, flags) = full_box(data)?;
+        let mut pos = 4usize;
+        let count = read_u32(data, pos)? as usize;
+        pos += 4;
+        for _ in 0..count {
+            let id = if version < 1 {
+                let v = read_u16(data, pos)? as u32;
+                pos += 2;
+                v
+            } else {
+                let v = read_u32(data, pos)?;
+                pos += 4;
+                v
+            };
+            let assoc_count = read_u8(data, pos)? as usize;
+            pos += 1;
+            let mut list = Vec::with_capacity(assoc_count);
+            for _ in 0..assoc_count {
+                // With the 1-byte form the essential bit is 0x80 and the
+                // property index is 7 bits; with the 2-byte form (flags & 1)
+                // the essential bit is 0x8000 and the index is 15 bits.
+                let (essential, index) = if flags & 1 != 0 {
+                    let v = read_u16(data, pos)?;
+                    pos += 2;
+                    (v & 0x8000 != 0, (v & 0x7fff) as usize)
+                } else {
+                    let v = read_u8(data, pos)?;
+                    pos += 1;
+                    (v & 0x80 != 0, (v & 0x7f) as usize)
+                };
+                list.push((essential, index));
+            }
+            self.assoc.push((id, list));
+        }
+        Ok(())
+    }
+
+    fn item(&self, id: u32) -> Result<&Item> {
+        self.items
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| Error(format!("HEIF item {id} is missing")))
+    }
+
+    fn item_props(&self, id: u32) -> ItemProps {
+        let mut out = ItemProps::default();
+        let Some((_, list)) = self.assoc.iter().find(|(item, _)| *item == id) else {
+            return out;
+        };
+        for &(essential, index) in list {
+            if index == 0 || index > self.props.len() {
+                continue;
+            }
+            let p = &self.props[index - 1];
+            let mut p = p.clone();
+            p.essential = essential;
+            match &p.kind {
+                b"hvcC" => {
+                    if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(&p.payload) {
+                        let mut sets = Vec::new();
+                        for nal_type in [32u8, 33, 34] {
+                            for nal in hvcc.nal_units(nal_type) {
+                                sets.push(nal.to_vec());
+                            }
+                        }
+                        out.hvc_c = Some(HvcC {
+                            length_size: hvcc.length_size(),
+                            parameter_sets: sets,
+                        });
+                    }
+                }
+                b"ispe" => {
+                    if p.payload.len() >= 12 {
+                        out.width = Some(read_u32(&p.payload, 4).unwrap_or(0) as usize);
+                        out.height = Some(read_u32(&p.payload, 8).unwrap_or(0) as usize);
+                    }
+                }
+                b"colr" => {
+                    if p.payload.len() >= 4 && &p.payload[..4] == b"nclx" && p.payload.len() >= 11 {
+                        out.color = Color {
+                            matrix: u16::from_be_bytes([p.payload[8], p.payload[9]]),
+                            full_range: p.payload[10] & 0x80 != 0,
+                        };
+                    }
+                }
+                b"irot" => {
+                    if !p.payload.is_empty() {
+                        out.rotation = p.payload[0] & 3;
+                    }
+                }
+                b"imir" => {
+                    if !p.payload.is_empty() {
+                        out.mirror = Some(p.payload[0] & 1);
+                    }
+                }
+                b"clap" => {
+                    if p.payload.len() >= 32 {
+                        let mut v = [0u32; 8];
+                        let mut ok = true;
+                        for (i, slot) in v.iter_mut().enumerate() {
+                            match read_u32(&p.payload, i * 4) {
+                                Ok(value) => *slot = value,
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            out.clap = Some(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn primary_size(&self) -> Result<(usize, usize)> {
+        let item = self.item(self.primary)?;
+        let props = self.item_props(item.id);
+        if let Some((w, h)) = props.width.zip(props.height) {
+            return Ok((w, h));
+        }
+        if &item.item_type == b"grid" {
+            let payload = self.item_payload(item)?;
+            return grid_dimensions(&payload);
+        }
+        err("primary item has no ispe dimensions")
+    }
+
+    fn decode_primary(&self) -> Result<Image> {
+        let item = self.item(self.primary)?;
+        let props = self.item_props(item.id);
+        let image = match &item.item_type {
+            b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
+            b"grid" => self.decode_grid(item, &props)?,
+            other => {
+                return err(format!(
+                    "unsupported HEIF primary item type '{}'",
+                    fourcc(other)
+                ))
+            }
+        };
+        let mut image = apply_mirror_rotation(image, props.rotation, props.mirror);
+        if let Some(clap) = props.clap {
+            image = apply_clap(image, clap);
+        }
+        Ok(image)
+    }
+
+    fn item_payload(&self, item: &Item) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        for extent in &item.extents {
+            let base = match item.construction_method {
+                0 => extent.offset + item.base_offset,
+                1 => {
+                    let idat = self
+                        .idat
+                        .ok_or_else(|| Error("iloc references idat but none exists".into()))?;
+                    idat as u64 + item.base_offset + extent.offset
+                }
+                2 => {
+                    return err("HEIF item-offset construction method is not supported");
+                }
+                other => return err(format!("unknown iloc construction method {other}")),
+            };
+            let start = usize::try_from(base).map_err(|_| Error("item offset is too large".into()))?;
+            let length =
+                usize::try_from(extent.length).map_err(|_| Error("item length is too large".into()))?;
+            let end = start
+                .checked_add(length)
+                .ok_or_else(|| Error("item extent overflows".into()))?;
+            if end > self.data.len() {
+                return err("HEIF item extent extends past the file");
+            }
+            out.extend_from_slice(&self.data[start..end]);
+        }
+        Ok(out)
+    }
+
+    fn decode_hevc_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
+        let hvcc = props
+            .hvc_c
+            .as_ref()
+            .ok_or_else(|| Error("HEVC item has no hvcC property".into()))?;
+        let payload = self.item_payload(item)?;
+        let picture = decode_hevc_payload(&payload, hvcc, props)?;
+        picture_to_image(picture, &props.color)
+    }
+
+    fn decode_grid(&self, item: &Item, props: &ItemProps) -> Result<Image> {
+        let payload = self.item_payload(item)?;
+        let (out_w, out_h, rows, cols) = grid_layout(&payload)?;
+        let tiles = self
+            .refs
+            .iter()
+            .find(|(from, _)| *from == item.id)
+            .map(|(_, to)| to.clone())
+            .unwrap_or_default();
+        if tiles.len() < rows * cols {
+            return err(format!(
+                "grid needs {} tiles but dimg lists {}",
+                rows * cols,
+                tiles.len()
+            ));
+        }
+        let mut decoded = Vec::with_capacity(rows * cols);
+        for &tile_id in tiles.iter().take(rows * cols) {
+            let tile = self.item(tile_id)?;
+            let tile_props = self.item_props(tile.id);
+            if &tile.item_type != b"hvc1" && &tile.item_type != b"hev1" {
+                return err(format!(
+                    "grid tile {tile_id} has unsupported type '{}'",
+                    fourcc(&tile.item_type)
+                ));
+            }
+            decoded.push(self.decode_hevc_item(tile, &tile_props)?);
+        }
+        let tile_w = decoded.first().map(|i| i.width).unwrap_or(0);
+        let tile_h = decoded.first().map(|i| i.height).unwrap_or(0);
+        if tile_w == 0 || tile_h == 0 {
+            return err("grid tile decoded to an empty image");
+        }
+        let mut rgb = vec![0u8; out_w * out_h * 3];
+        for (index, tile) in decoded.iter().enumerate() {
+            let col = index % cols;
+            let row = index / cols;
+            let ox = col * tile_w;
+            let oy = row * tile_h;
+            for y in 0..tile.height {
+                let dy = oy + y;
+                if dy >= out_h {
+                    break;
+                }
+                for x in 0..tile.width {
+                    let dx = ox + x;
+                    if dx >= out_w {
+                        break;
+                    }
+                    let src = (y * tile.width + x) * 3;
+                    let dst = (dy * out_w + dx) * 3;
+                    rgb[dst..dst + 3].copy_from_slice(&tile.rgb[src..src + 3]);
+                }
+            }
+        }
+        // Use the grid's declared output size; the tile properties still
+        // provide the color matrix.
+        let _ = props;
+        Ok(Image {
+            width: out_w,
+            height: out_h,
+            rgb,
+        })
+    }
+}
+
+fn parse_pitm(data: &[u8]) -> Result<u32> {
+    let (version, _) = full_box(data)?;
+    if version == 0 {
+        read_u16(data, 4).map(|v| v as u32)
+    } else {
+        read_u32(data, 4)
+    }
+}
+
+fn parse_infe(data: &[u8]) -> Result<Item> {
+    let (version, _) = full_box(data)?;
+    let mut pos = 4usize;
+    let id = if version < 3 {
+        let v = read_u16(data, pos)? as u32;
+        pos += 2;
+        v
+    } else {
+        let v = read_u32(data, pos)?;
+        pos += 4;
+        v
+    };
+    let _protection = read_u16(data, pos)?;
+    pos += 2;
+    let item_type = if version >= 2 {
+        let v = read_fourcc(data, pos)?;
+        pos += 4;
+        v
+    } else {
+        [0; 4]
+    };
+    let name = if version >= 2 {
+        cstring(data, pos)
+    } else {
+        String::new()
+    };
+    Ok(Item {
+        id,
+        item_type,
+        name,
+        ..Default::default()
+    })
+}
+
+fn grid_layout(data: &[u8]) -> Result<(usize, usize, usize, usize)> {
+    if data.len() < 4 {
+        return err("grid item is too short");
+    }
+    let version = data[0];
+    let rows = data[2] as usize + 1;
+    let cols = data[3] as usize + 1;
+    let (w, h) = if version == 0 {
+        if data.len() < 8 {
+            return err("grid item version 0 is too short");
+        }
+        (
+            u16::from_be_bytes([data[4], data[5]]) as usize,
+            u16::from_be_bytes([data[6], data[7]]) as usize,
+        )
+    } else {
+        if data.len() < 12 {
+            return err("grid item version 1 is too short");
+        }
+        (read_u32(data, 4)? as usize, read_u32(data, 8)? as usize)
+    };
+    Ok((w, h, rows, cols))
+}
+
+fn grid_dimensions(data: &[u8]) -> Result<(usize, usize)> {
+    let (w, h, _, _) = grid_layout(data)?;
+    Ok((w, h))
+}
+
+fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Picture> {
+    let mut decoder = Decoder::new();
+    for nal in &hvcc.parameter_sets {
+        decoder
+            .decode_nal(nal)
+            .map_err(|e| Error(format!("HEVC parameter set: {e}")))?;
+    }
+    let mut index = 0usize;
+    let mut last: Option<Picture> = None;
+    while index < data.len() {
+        if index + hvcc.length_size > data.len() {
+            return err("truncated HEVC item NAL length");
+        }
+        let mut length = 0usize;
+        for k in 0..hvcc.length_size {
+            length = (length << 8) | data[index + k] as usize;
+        }
+        index += hvcc.length_size;
+        if length == 0 || index + length > data.len() {
+            return err("invalid HEVC item NAL length");
+        }
+        if let Some(pic) = decoder
+            .decode_nal(&data[index..index + length])
+            .map_err(|e| Error(format!("HEVC item: {e}")))?
+        {
+            last = Some(pic);
+        }
+        index += length;
+    }
+    if let Some(pic) = decoder.flush().pop() {
+        last = Some(pic);
+    }
+    let picture = last.ok_or_else(|| Error("HEVC item produced no picture".into()))?;
+    if let (Some(w), Some(h)) = (props.width, props.height) {
+        if w != 0 && h != 0 && (picture.visible_width != w || picture.visible_height != h) {
+            // The ispe box is authoritative for display.  HEVC conformance
+            // windows normally match it; if not, the crop below still uses the
+            // decoded visible area.
+        }
+    }
+    Ok(picture)
+}
+
+fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
+    let w = picture.visible_width;
+    let h = picture.visible_height;
+    if w == 0 || h == 0 {
+        return err("decoded HEVC picture is empty");
+    }
+    let max = ((1u32 << picture.bit_depth.min(16)) - 1) as f32;
+    let (sub_w, sub_h) = (picture.sub_w.max(1), picture.sub_h.max(1));
+    let cw = w.div_ceil(sub_w);
+    let ch = h.div_ceil(sub_h);
+    let full = color.full_range;
+    let luma_scale = max / 255.0;
+    let sample = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
+        let value = plane.data[y * plane.width + x] as f32;
+        if full {
+            value / max
+        } else {
+            (value - 16.0 * luma_scale) / (219.0 * luma_scale)
+        }
+    };
+    // Chroma is centred on the luma grid: sample `i` of a `sub`-times
+    // subsampled plane sits at luma coordinate `(i + 0.5) * sub - 0.5`.
+    let chroma = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
+        let value = plane.data[y * plane.width + x] as f32;
+        if full {
+            value / max - 0.5
+        } else {
+            (value - 128.0 * luma_scale) / (224.0 * luma_scale)
+        }
+    };
+    // With no colour description in the bitstream, follow the common
+    // convention: BT.709 for high-definition pictures, BT.601 otherwise.
+    let matrix = if color.matrix == 0 {
+        if h >= 576 {
+            1
+        } else {
+            5
+        }
+    } else {
+        color.matrix
+    };
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        5 | 6 => (0.299, 0.114),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let cr_r = 2.0 * (1.0 - kr);
+    let cb_b = 2.0 * (1.0 - kb);
+    let cb_g = 2.0 * kb * (1.0 - kb) / kg;
+    let cr_g = 2.0 * kr * (1.0 - kr) / kg;
+    let cw1 = cw.saturating_sub(1);
+    let ch1 = ch.saturating_sub(1);
+    let u_plane = &picture.u;
+    let v_plane = &picture.v;
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        // Bilinear chroma upsampling.
+        let fy = ((y as f32 + 0.5) / sub_h as f32 - 0.5).clamp(0.0, ch1 as f32);
+        let y0 = fy as usize;
+        let y1 = (y0 + 1).min(ch1);
+        let ty = fy - y0 as f32;
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) / sub_w as f32 - 0.5).clamp(0.0, cw1 as f32);
+            let x0 = fx as usize;
+            let x1 = (x0 + 1).min(cw1);
+            let tx = fx - x0 as f32;
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let cb = chroma(u_plane, x0, y0) * w00
+                + chroma(u_plane, x1, y0) * w10
+                + chroma(u_plane, x0, y1) * w01
+                + chroma(u_plane, x1, y1) * w11;
+            let cr = chroma(v_plane, x0, y0) * w00
+                + chroma(v_plane, x1, y0) * w10
+                + chroma(v_plane, x0, y1) * w01
+                + chroma(v_plane, x1, y1) * w11;
+            let luma = sample(&picture.y, x, y);
+            let r = luma + cr_r * cr;
+            let g = luma - cb_g * cb - cr_g * cr;
+            let b = luma + cb_b * cb;
+            let at = (y * w + x) * 3;
+            rgb[at] = to_u8(r);
+            rgb[at + 1] = to_u8(g);
+            rgb[at + 2] = to_u8(b);
+        }
+    }
+    Ok(Image {
+        width: w,
+        height: h,
+        rgb,
+    })
+}
+
+fn to_u8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn apply_mirror_rotation(image: Image, rotation: u8, mirror: Option<u8>) -> Image {
+    if rotation == 0 && mirror.is_none() {
+        return image;
+    }
+    let mut current = image;
+    if let Some(axis) = mirror {
+        current = mirror_image(current, axis);
+    }
+    for _ in 0..(rotation & 3) {
+        current = rotate_ccw(current);
+    }
+    current
+}
+
+fn mirror_image(image: Image, axis: u8) -> Image {
+    let mut rgb = vec![0u8; image.rgb.len()];
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let (sx, sy) = if axis == 0 {
+                (image.width - 1 - x, y)
+            } else {
+                (x, image.height - 1 - y)
+            };
+            let src = (sy * image.width + sx) * 3;
+            let dst = (y * image.width + x) * 3;
+            rgb[dst..dst + 3].copy_from_slice(&image.rgb[src..src + 3]);
+        }
+    }
+    Image {
+        width: image.width,
+        height: image.height,
+        rgb,
+    }
+}
+
+fn rotate_ccw(image: Image) -> Image {
+    let (w, h) = (image.height, image.width);
+    let mut rgb = vec![0u8; image.rgb.len()];
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let nx = y;
+            let ny = image.width - 1 - x;
+            let src = (y * image.width + x) * 3;
+            let dst = (ny * w + nx) * 3;
+            rgb[dst..dst + 3].copy_from_slice(&image.rgb[src..src + 3]);
+        }
+    }
+    Image {
+        width: w,
+        height: h,
+        rgb,
+    }
+}
+
+fn apply_clap(image: Image, clap: [u32; 8]) -> Image {
+    if clap[1] == 0 || clap[3] == 0 {
+        return image;
+    }
+    let cw = ((clap[0] as u64 * image.width as u64 + clap[1] as u64 / 2) / clap[1] as u64) as usize;
+    let ch = ((clap[2] as u64 * image.height as u64 + clap[3] as u64 / 2) / clap[3] as u64) as usize;
+    if cw == 0 || ch == 0 || cw > image.width || ch > image.height {
+        return image;
+    }
+    let ox = (image.width - cw) / 2;
+    let oy = (image.height - ch) / 2;
+    let mut rgb = vec![0u8; cw * ch * 3];
+    for y in 0..ch {
+        let src = ((oy + y) * image.width + ox) * 3;
+        let dst = y * cw * 3;
+        rgb[dst..dst + cw * 3].copy_from_slice(&image.rgb[src..src + cw * 3]);
+    }
+    Image {
+        width: cw,
+        height: ch,
+        rgb,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Box helpers
+
+struct BoxRef<'a> {
+    kind: [u8; 4],
+    payload: &'a [u8],
+    /// Offset of `payload` from the start of the buffer passed to `boxes`.
+    payload_start: usize,
+}
+
+fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size32 = read_u32(data, pos)?;
+        let kind = read_fourcc(data, pos + 4)?;
+        let mut header = 8usize;
+        let size = match size32 {
+            0 => data.len() - pos,
+            1 => {
+                if pos + 16 > data.len() {
+                    return err("truncated extended box size");
+                }
+                read_u64(data, pos + 8)? as usize
+            }
+            v => v as usize,
+        };
+        if size == 1 {
+            header = 16;
+        }
+        if &kind == b"uuid" {
+            header += 16;
+        }
+        if size < header || pos + size > data.len() {
+            return err("invalid box size");
+        }
+        out.push(BoxRef {
+            kind,
+            payload: &data[pos + header..pos + size],
+            payload_start: base + pos + header,
+        });
+        pos += size;
+    }
+    Ok(out)
+}
+
+fn full_box(data: &[u8]) -> Result<(u8, u32)> {
+    if data.len() < 4 {
+        return err("box is too short for a full box header");
+    }
+    Ok((
+        data[0],
+        ((data[1] as u32) << 16) | ((data[2] as u32) << 8) | data[3] as u32,
+    ))
+}
+
+fn read_u8(data: &[u8], pos: usize) -> Result<u8> {
+    data.get(pos)
+        .copied()
+        .ok_or_else(|| Error("unexpected end of box".into()))
+}
+
+fn read_u16(data: &[u8], pos: usize) -> Result<u16> {
+    if pos + 2 > data.len() {
+        return err("unexpected end of box");
+    }
+    Ok(u16::from_be_bytes([data[pos], data[pos + 1]]))
+}
+
+fn read_u32(data: &[u8], pos: usize) -> Result<u32> {
+    if pos + 4 > data.len() {
+        return err("unexpected end of box");
+    }
+    Ok(u32::from_be_bytes([
+        data[pos],
+        data[pos + 1],
+        data[pos + 2],
+        data[pos + 3],
+    ]))
+}
+
+fn read_u64(data: &[u8], pos: usize) -> Result<u64> {
+    if pos + 8 > data.len() {
+        return err("unexpected end of box");
+    }
+    Ok(u64::from_be_bytes([
+        data[pos],
+        data[pos + 1],
+        data[pos + 2],
+        data[pos + 3],
+        data[pos + 4],
+        data[pos + 5],
+        data[pos + 6],
+        data[pos + 7],
+    ]))
+}
+
+fn read_fourcc(data: &[u8], pos: usize) -> Result<[u8; 4]> {
+    if pos + 4 > data.len() {
+        return err("unexpected end of box");
+    }
+    Ok([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+}
+
+fn read_uint(data: &[u8], pos: &mut usize, size: usize) -> Result<u64> {
+    if size == 0 {
+        return Ok(0);
+    }
+    if *pos + size > data.len() || size > 8 {
+        return err("unexpected end of box");
+    }
+    let mut value = 0u64;
+    for &byte in &data[*pos..*pos + size] {
+        value = (value << 8) | byte as u64;
+    }
+    *pos += size;
+    Ok(value)
+}
+
+fn cstring(data: &[u8], pos: usize) -> String {
+    let end = data[pos.min(data.len())..]
+        .iter()
+        .position(|&b| b == 0)
+        .map(|n| pos + n)
+        .unwrap_or(data.len());
+    String::from_utf8_lossy(&data[pos.min(data.len())..end]).to_string()
+}
+
+fn fourcc(value: &[u8; 4]) -> String {
+    value
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// PNG writer (stored deflate blocks)
+
+pub mod png {
+    pub fn encode_rgb(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
+        assert_eq!(rgb.len(), width * height * 3);
+        let mut scanlines = Vec::with_capacity(height * (width * 3 + 1));
+        for row in rgb.chunks_exact(width * 3) {
+            scanlines.push(0u8);
+            scanlines.extend_from_slice(row);
+        }
+        let idat = zlib_store(&scanlines);
+        let mut out = Vec::with_capacity(64 + idat.len());
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &idat);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = Crc32::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&crc.finish().to_be_bytes());
+    }
+
+    fn zlib_store(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 16);
+        out.extend_from_slice(&[0x78, 0x01]);
+        if data.is_empty() {
+            out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+        } else {
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let len = (data.len() - pos).min(65535);
+                let final_block = pos + len == data.len();
+                out.push(if final_block { 1 } else { 0 });
+                out.extend_from_slice(&(len as u16).to_le_bytes());
+                out.extend_from_slice(&(!(len as u16)).to_le_bytes());
+                out.extend_from_slice(&data[pos..pos + len]);
+                pos += len;
+            }
+        }
+        let mut adler = Adler32::new();
+        adler.update(data);
+        out.extend_from_slice(&adler.finish().to_be_bytes());
+        out
+    }
+
+    struct Crc32 {
+        value: u32,
+    }
+
+    impl Crc32 {
+        fn new() -> Crc32 {
+            Crc32 { value: 0xffff_ffff }
+        }
+
+        fn update(&mut self, data: &[u8]) {
+            for &byte in data {
+                self.value ^= byte as u32;
+                for _ in 0..8 {
+                    let mask = (self.value & 1).wrapping_neg();
+                    self.value = (self.value >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+        }
+
+        fn finish(self) -> u32 {
+            !self.value
+        }
+    }
+
+    struct Adler32 {
+        a: u32,
+        b: u32,
+    }
+
+    impl Adler32 {
+        fn new() -> Adler32 {
+            Adler32 { a: 1, b: 0 }
+        }
+
+        fn update(&mut self, data: &[u8]) {
+            for &byte in data {
+                self.a = (self.a + byte as u32) % 65521;
+                self.b = (self.b + self.a) % 65521;
+            }
+        }
+
+        fn finish(self) -> u32 {
+            (self.b << 16) | self.a
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_has_signature_and_crc() {
+        let png = png::encode_rgb(2, 2, &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(png.windows(4).any(|w| w == b"IHDR"));
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+
+    #[test]
+    fn grid_layout_parses_version_zero() {
+        let data = [0, 0, 1, 1, 0x01, 0x00, 0x00, 0x80];
+        assert_eq!(grid_layout(&data).unwrap(), (256, 128, 2, 2));
+    }
+
+    #[test]
+    fn rotation_is_reversible() {
+        let image = Image {
+            width: 2,
+            height: 3,
+            rgb: (0..18).collect(),
+        };
+        let rotated = apply_mirror_rotation(image.clone(), 1, None);
+        assert_eq!((rotated.width, rotated.height), (3, 2));
+        let back = apply_mirror_rotation(rotated, 3, None);
+        assert_eq!(back, image);
+    }
+}

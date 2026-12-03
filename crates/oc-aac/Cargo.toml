@@ -1,0 +1,11 @@
+[package]
+name = "oc-aac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free AAC-LC decoder and ADTS/AudioSpecificConfig parser"
+
+[lib]
+name = "oc_aac"
+path = "src/lib.rs"

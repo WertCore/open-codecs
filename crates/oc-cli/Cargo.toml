@@ -17,3 +17,6 @@ path = "src/bin/ocprobe.rs"
 [dependencies]
 oc-hevc = { path = "../oc-hevc" }
 oc-mp4 = { path = "../oc-mp4" }
+oc-aac = { path = "../oc-aac" }
+oc-wav = { path = "../oc-wav" }
+oc-heif = { path = "../oc-heif" }
