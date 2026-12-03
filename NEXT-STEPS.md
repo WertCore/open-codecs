@@ -38,6 +38,7 @@ branches where the change is invasive, and merge when the suite is green.
   (splices scaling lists into an SPS or PPS) and `ocplay` (native Win32
   player, no FFmpeg, no Media Foundation).
 * `install.ps1` / `uninstall.ps1` — per-user Windows codec registration.
+* `crates/oc-dshow` — DirectShow decoder filter (`oc_dshow.dll`), verified bit exact through its COM pins on all 63 clips.
 * Verified: 4/4 frames of a 2x2 tiled 1280x720 stream bit-exact vs `dec265`;
   4 frames of the 7K Main 10 clip bit-exact at 10 bits; 63/63 regression
   clips (converted with our own `ocannexb`, so `dec265` is the only external
@@ -140,6 +141,28 @@ decoder* round-trips, then add inter. Rate-distortion optimisation is a later
 step; correctness and conformance come first. Verify against a real decoder
 (`dec265` and `ffmpeg`) — an encoder that only our decoder accepts is not
 finished.
+
+## Task 3b — Windows integration surface
+
+**DirectShow filter. Done.** `crates/oc-dshow` builds `oc_dshow.dll`, a real
+decoder filter: `IBaseFilter`/`IMediaFilter`/`IPersist` on the filter, `IPin`
+plus `IMemInputPin` on the input, `IPin` on the output, our own allocator when
+the renderer does not supply one, `hvcC` and Annex B extradata, and NV12/P010
+output. `regsvr32 /s` registers it per user under `HKCU\Software\Classes`
+(no admin); `IFilterMapper2` registration needs `HKLM`, so it only succeeds
+from an elevated prompt and is reported in `OC_DSHOW_LOG` when it does not.
+`crates/oc-dshow/tests/pipeline.rs` drives the pins with a stub upstream and a
+capturing renderer: 63/63 clips decode bit exact, for Annex B and `hvcC`
+extradata and for 8-bit NV12 and 10-bit P010 output. Remaining work:
+
+* **Media Foundation transform.** Windows 11's *Media Player*, Photos and
+  Films & TV do not use DirectShow. An `IMFTransform` (MFT) with the same
+  decoder core, registered under `HKCU\Software\Classes\MediaFoundation\Transforms`,
+  would cover them, and would also let apps that themselves use MF pick us up.
+* **Variable frame rate timestamps.** The filter synthesises sample times from
+  `AvgTimePerFrame`; a stream whose sample durations change would drift.
+* **Elevated installer.** `install.ps1` should optionally self-elevate and run
+  `regsvr32` so the filter mapper entry exists for every user.
 
 ## Task 4 — Further codecs
 

@@ -4,6 +4,7 @@ members = [
     "crates/oc-hevc",
     "crates/oc-mp4",
     "crates/oc-cli",
+    "crates/oc-dshow",
 ]
 
 [workspace.package]

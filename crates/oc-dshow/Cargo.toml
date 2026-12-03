@@ -1,0 +1,30 @@
+[package]
+name = "oc-dshow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "DirectShow HEVC decoder filter for the oc-hevc decoder"
+
+[lib]
+name = "oc_dshow"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oc-hevc = { path = "../oc-hevc" }
+oc-mp4 = { path = "../oc-mp4" }
+windows = { version = "0.58", features = [ 
+    "implement",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_DirectShow",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+windows-core = "0.58"

@@ -65,6 +65,43 @@ impl HvcC {
         Ok(h)
     }
 
+    /// Serialise back to an ISO/IEC 14496-15 configuration record, which is
+    /// what players put in `MPEG2VIDEOINFO` extradata for `HEVC` subtypes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(self.configuration_version);
+        out.push(
+            (self.general_profile_space << 6)
+                | (self.general_tier_flag << 5)
+                | self.general_profile_idc,
+        );
+        out.extend_from_slice(&self.general_profile_compatibility_flags.to_be_bytes());
+        out.extend_from_slice(&self.general_constraint_indicator_flags.to_be_bytes()[2..]);
+        out.push(self.general_level_idc);
+        out.extend_from_slice(&(0xf000 | self.min_spatial_segmentation_idc).to_be_bytes());
+        out.push(0xfc | self.parallelism_type);
+        out.push(0xfc | self.chroma_format);
+        out.push(0xf8 | self.bit_depth_luma_minus8);
+        out.push(0xf8 | self.bit_depth_chroma_minus8);
+        out.extend_from_slice(&self.avg_frame_rate.to_be_bytes());
+        out.push(
+            (self.constant_frame_rate << 6)
+                | (self.num_temporal_layers << 3)
+                | (self.temporal_id_nested << 2)
+                | self.length_size_minus_one,
+        );
+        out.push(self.arrays.len() as u8);
+        for (nal_type, complete, nals) in &self.arrays {
+            out.push((if *complete { 0x80 } else { 0 }) | (nal_type & 0x3f));
+            out.extend_from_slice(&(nals.len() as u16).to_be_bytes());
+            for nal in nals {
+                out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+        }
+        out
+    }
+
     pub fn nal_units(&self, nal_type: u8) -> Vec<&[u8]> {
         let mut out = Vec::new();
         for (t, _, units) in &self.arrays {

@@ -11,6 +11,7 @@ to prove our output is bit-exact.
 | HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, WPP, tiles, SPS and PPS scaling lists, bit exact vs FFmpeg and libde265 |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
+| DirectShow filter (`oc_dshow.dll`) | Working: decodes through real COM pins, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | Not started |
 | Other codecs (AV1, VP9, AAC) | Not started |
 
@@ -26,6 +27,7 @@ weighted prediction, AMP, intra-only, lossless, and 8- and 10-bit streams.
 ```
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
+crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists)
 tests/           regression suite and clip generators (PowerShell)
@@ -76,6 +78,39 @@ No installer can take that association silently, on purpose. What the script
 does is register the application properly so Windows offers it; picking it
 for `.mp4` is one click in **Default apps**. Opening a single file via
 Explorer's *Open with ▸ open-codecs* works immediately.
+
+### HEVC inside other players (DirectShow)
+
+`crates/oc-dshow` builds `oc_dshow.dll`, a DirectShow decoder filter, so Windows
+Media Player, MPC-HC, Zoom Player, PotPlayer and any other graph based player
+can render HEVC through our decoder instead of Microsoft's. It is a real
+filter: compressed samples arrive on its input pin, `oc-hevc` decodes them, and
+NV12 or P010 frames leave its output pin.
+
+```
+cargo build --release -p oc-dshow
+regsvr32 /s target\release\oc_dshow.dll      # register for the current user
+regsvr32 /s /u target\release\oc_dshow.dll   # and to remove it
+```
+
+The class is written under `HKCU\Software\Classes`, so no elevation is needed
+and the filter is visible to every player that asks COM for it. The filter
+mapper database lives under `HKLM` and does need an administrator; an elevated
+`regsvr32` additionally lists the filter in each player's *Insert filters*
+dialog and lets Intelligent Connect pick it automatically.
+
+`crates/oc-dshow/tests/pipeline.rs` drives the filter the way a player does: a
+stub upstream pin delivers MP4 samples to the input pin, a sink pin implements
+`IPin` and `IMemInputPin`, and every delivered frame is compared with a direct
+`oc-hevc` decode. All 63 regression clips pass bit exact, for both Annex B and
+`hvcC` style extradata and for 8 bit NV12 and 10 bit P010 output.
+
+The filter synthesises its timestamps from `AvgTimePerFrame`, which matches
+constant frame rate files; variable frame rate timestamps are a known gap.
+Windows 11's *Media Player*, Photos and Films & TV use Media Foundation rather
+than DirectShow, so reaching those needs a Media Foundation transform (MFT);
+that is the next integration step.
+
 
 ## Using the decoder
 
