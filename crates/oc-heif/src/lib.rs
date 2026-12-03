@@ -12,6 +12,8 @@ use std::fmt;
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
 
+mod mini;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,15 +165,23 @@ impl<'a> File<'a> {
         };
         let boxes = boxes(data, 0)?;
         let mut saw_ftyp = false;
+        let mut minor_version = 0u32;
+        let mut mini_box: Option<(&'a [u8], usize)> = None;
         for b in &boxes {
             match &b.kind {
-                b"ftyp" => saw_ftyp = true,
+                b"ftyp" => {
+                    saw_ftyp = true;
+                    if b.payload.len() >= 8 {
+                        minor_version = read_u32(&b.payload, 4)?;
+                    }
+                }
                 b"meta" => {
                     if b.payload.len() < 4 {
                         return err("meta box is too short");
                     }
                     file.parse_meta(&b.payload[4..], b.payload_start + 4)?;
                 }
+                b"mini" => mini_box = Some((b.payload, b.payload_start)),
                 b"idat" => file.idat = Some(b.payload_start),
                 _ => {}
             }
@@ -180,9 +190,62 @@ impl<'a> File<'a> {
             return err("not a HEIF file (no ftyp box)");
         }
         if file.items.is_empty() {
+            if let Some((payload, start)) = mini_box {
+                file.parse_mini(payload, start, minor_version)?;
+            }
+        }
+        if file.items.is_empty() {
             return err("HEIF file has no items");
         }
         Ok(file)
+    }
+
+    /// Expand a `mini` box into the normal item/property structures.
+    fn parse_mini(&mut self, payload: &'a [u8], start: usize, minor_version: u32) -> Result<()> {
+        let img = mini::parse(payload, start as u64, minor_version)
+            .map_err(|e| Error(format!("invalid mini box: {e}")))?;
+        self.primary = 1;
+        self.items.push(Item {
+            id: 1,
+            item_type: img.item_type,
+            name: String::new(),
+            construction_method: 0,
+            base_offset: img.data_offset,
+            extents: vec![Extent {
+                offset: 0,
+                length: img.data_size as u64,
+            }],
+        });
+        // Property 1: the codec configuration record (hvcC payload).
+        self.props.push(Property {
+            kind: *b"hvcC",
+            payload: img.codec_config,
+            essential: true,
+        });
+        // Property 2: ispe (a full box: version/flags, width, height).
+        let mut ispe = Vec::with_capacity(12);
+        ispe.extend_from_slice(&0u32.to_be_bytes());
+        ispe.extend_from_slice(&(img.width as u32).to_be_bytes());
+        ispe.extend_from_slice(&(img.height as u32).to_be_bytes());
+        self.props.push(Property {
+            kind: *b"ispe",
+            payload: ispe,
+            essential: false,
+        });
+        // Property 3: nclx colour description.
+        let mut colr = Vec::with_capacity(11);
+        colr.extend_from_slice(b"nclx");
+        colr.extend_from_slice(&img.colour_primaries.to_be_bytes());
+        colr.extend_from_slice(&img.transfer.to_be_bytes());
+        colr.extend_from_slice(&img.matrix.to_be_bytes());
+        colr.push(if img.full_range { 0x80 } else { 0 });
+        self.props.push(Property {
+            kind: *b"colr",
+            payload: colr,
+            essential: false,
+        });
+        self.assoc.push((1, vec![(true, 1), (false, 2), (false, 3)]));
+        Ok(())
     }
 
     fn parse_meta(&mut self, meta: &'a [u8], base: usize) -> Result<()> {
@@ -483,20 +546,32 @@ impl<'a> File<'a> {
     fn primary_size(&self) -> Result<(usize, usize)> {
         let item = self.item(self.primary)?;
         let props = self.item_props(item.id);
-        if let Some((w, h)) = props.width.zip(props.height) {
-            return Ok((w, h));
-        }
-        if &item.item_type == b"grid" {
+        let (mut w, mut h) = if let Some((w, h)) = props.width.zip(props.height) {
+            (w, h)
+        } else if &item.item_type == b"grid" {
             let payload = self.item_payload(item)?;
-            return grid_dimensions(&payload);
+            grid_dimensions(&payload)?
+        } else {
+            return err("primary item has no ispe dimensions");
+        };
+        // A clean aperture reduces the displayed size.
+        if let Some(clap) = props.clap {
+            if clap[1] != 0 && clap[3] != 0 {
+                let cw = (clap[0] as u64 + clap[1] as u64 / 2) / clap[1] as u64;
+                let ch = (clap[2] as u64 + clap[3] as u64 / 2) / clap[3] as u64;
+                if cw != 0 && ch != 0 && cw <= w as u64 && ch <= h as u64 {
+                    w = cw as usize;
+                    h = ch as usize;
+                }
+            }
         }
-        err("primary item has no ispe dimensions")
+        Ok((w, h))
     }
 
     fn decode_primary(&self) -> Result<Image> {
         let item = self.item(self.primary)?;
         let props = self.item_props(item.id);
-        let image = match &item.item_type {
+        let mut image = match &item.item_type {
             b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
             b"grid" => self.decode_grid(item, &props)?,
             other => {
@@ -506,10 +581,12 @@ impl<'a> File<'a> {
                 ))
             }
         };
-        let mut image = apply_mirror_rotation(image, props.rotation, props.mirror);
+        // The clean aperture crops the coded image first; irot/imir then
+        // rotate or mirror the cropped result (ISO/IEC 23008-12).
         if let Some(clap) = props.clap {
             image = apply_clap(image, clap);
         }
+        let image = apply_mirror_rotation(image, props.rotation, props.mirror);
         Ok(image)
     }
 
@@ -893,16 +970,33 @@ fn apply_clap(image: Image, clap: [u32; 8]) -> Image {
     if clap[1] == 0 || clap[3] == 0 {
         return image;
     }
-    let cw = ((clap[0] as u64 * image.width as u64 + clap[1] as u64 / 2) / clap[1] as u64) as usize;
-    let ch = ((clap[2] as u64 * image.height as u64 + clap[3] as u64 / 2) / clap[3] as u64) as usize;
-    if cw == 0 || ch == 0 || cw > image.width || ch > image.height {
+    // The clean aperture width/height are rational values in pixels, not
+    // fractions of the image.
+    let cw = (clap[0] as u64 + clap[1] as u64 / 2) / clap[1] as u64;
+    let ch = (clap[2] as u64 + clap[3] as u64 / 2) / clap[3] as u64;
+    if cw == 0 || ch == 0 || cw > image.width as u64 || ch > image.height as u64 {
         return image;
     }
-    let ox = (image.width - cw) / 2;
-    let oy = (image.height - ch) / 2;
+    // The offsets are signed rationals giving the clean aperture centre
+    // relative to the image centre.
+    let h_off = if clap[5] != 0 {
+        clap[4] as i32 as f64 / clap[5] as f64
+    } else {
+        0.0
+    };
+    let v_off = if clap[7] != 0 {
+        clap[6] as i32 as f64 / clap[7] as f64
+    } else {
+        0.0
+    };
+    let left = ((image.width as f64 - cw as f64) / 2.0 + h_off).floor() as i64;
+    let top = ((image.height as f64 - ch as f64) / 2.0 + v_off).floor() as i64;
+    let left = left.clamp(0, (image.width as i64 - cw as i64).max(0)) as usize;
+    let top = top.clamp(0, (image.height as i64 - ch as i64).max(0)) as usize;
+    let (cw, ch) = (cw as usize, ch as usize);
     let mut rgb = vec![0u8; cw * ch * 3];
     for y in 0..ch {
-        let src = ((oy + y) * image.width + ox) * 3;
+        let src = ((top + y) * image.width + left) * 3;
         let dst = y * cw * 3;
         rgb[dst..dst + cw * 3].copy_from_slice(&image.rgb[src..src + cw * 3]);
     }
