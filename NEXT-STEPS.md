@@ -198,10 +198,31 @@ DirectShow half still installs per user without admin.
 
 ## Task 4 — Further codecs
 
-Only after the HEVC decoder is feature-complete. AV1 or VP9 next, then AAC for
-the audio side. Reuse the CABAC arithmetic coder where the syntax allows, and
-keep `oc-hevc` untouched by extracting genuinely shared pieces (bit reader,
-YUV plane handling, the player) into a common crate at that point.
+**AAC-LC, WAVE and HEIF still images. Done.** Three new dependency-free crates:
+
+* `crates/oc-aac` — AAC-LC decoder (ADTS and `AudioSpecificConfig`), 1024/128
+  sample frames, all eleven spectral codebooks, scalefactors, pulse, TNS, PNS,
+  mid/side and intensity stereo, short windows, and the standard 1.0–7.1 output
+  channel order. Verified blackbox against FFmpeg on 20 fixtures (mono/stereo,
+  noise, sweeps, tones, 8k–96k, forced PNS/TNS/IS/MS, short windows, 3 s
+  twoloop, 5.1, 3.0/4.0/5.0): correlation 1.0, RMSE ≤ 5e-7 (f32 rounding).
+  SBR/parametric stereo, coupling channels, 960-frame AAC, Main/LTP/SSR and
+  PCE-defined layouts are rejected by name. The 7.1 order is spec-derived but
+  not oracle-verified (FFmpeg's ADTS muxer refuses `channelConfiguration > 7`).
+* `crates/oc-wav` — RIFF/WAVE reader (PCM 8/16/24/32, IEEE float 32/64,
+  `WAVE_FORMAT_EXTENSIBLE`) and a canonical 16-bit writer.
+* `crates/oc-heif` — HEIF/HEIC still reader (`hvc1`/`hev1` and `grid`, `irot`,
+  `imir`, `clap`) built on `oc-hevc`, with a from-scratch PNG encoder (stored
+  deflate) and PPM/raw RGB output. Chroma upsampling is spec-correct centre-sited
+  bilinear; unspecified colour uses BT.709 for HD and BT.601 otherwise.
+
+New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32) and `ocheic` (HEIC to
+PNG/PPM/RGB). `steps.md` records the plan to extract the shared ISOBMFF box
+parsing into an `oc-isobmff` crate.
+
+Still to do: AV1 or VP9 next. Reuse the CABAC arithmetic coder where the syntax
+allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
+reader, YUV plane handling, the player) into a common crate at that point.
 
 ## Definition of done for each item
 

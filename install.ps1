@@ -80,7 +80,9 @@ New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $source = Join-Path $root 'target\release'
 $bins = @(
 'ocplay.exe', 'ocdecode.exe', 'ocprobe.exe', 'ocpsdump.exe',
-'ocbitdump.exe', 'ocyuvdiff.exe', 'occodecs.exe', 'oc_dshow.dll', 'oc_mft.dll'
+'ocbitdump.exe', 'ocyuvdiff.exe', 'ocannexb.exe', 'ocslpatch.exe',
+'ocaudio.exe', 'ocheic.exe',
+'occodecs.exe', 'oc_dshow.dll', 'oc_mft.dll'
 )
 foreach ($name in $bins) {
 $src = Join-Path $source $name

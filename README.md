@@ -15,7 +15,10 @@ to prove our output is bit-exact.
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | Not started |
-| Other codecs (AV1, VP9, AAC) | Not started |
+| AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
+| WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
+| HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1` items and `grid`, RGB output to PNG/PPM, built on `oc-hevc`; no external codec libraries |
+| Other codecs (AV1, VP9) | Not started |
 
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -29,12 +32,16 @@ weighted prediction, AMP, intra-only, lossless, and 8- and 10-bit streams.
 ```
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
+crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
+crates/oc-wav    RIFF/WAVE reader and 16-bit PCM writer
+crates/oc-heif   HEIF/HEIC still-image reader (hvc1/grid) with PNG/PPM output
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
 crates/oc-codecs codec registry: adapters implementing oc-media::Codec, and ALL
 crates/oc-mft Media Foundation decoder transform (oc_mft.dll)
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
-                 ocannexb (MP4 to Annex-B), ocslpatch (scaling lists)
+                 ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
+                 ocaudio (AAC/WAV to WAV/raw), ocheic (HEIC to PNG/PPM), ocmp3decode
 tests/           regression suite and clip generators (PowerShell)
 install.ps1 per-user install; registers every codec the registry reports
 uninstall.ps1    removes every registry key and file the install created
@@ -195,6 +202,30 @@ per picture: parse 201 ms, deblock 21 ms, sao 36 ms, total 259 ms
 measure of entropy work: `parse` covers entropy decoding *and* all of
 reconstruction, so `ns/bin` is only meaningful alongside the other stages.
 
+## Audio and still images
+
+`ocaudio` decodes AAC (ADTS) or WAVE files, and `ocheic` decodes HEIF/HEIC
+stills. Both are dependency-free and use the same decoder crates the registry
+and the native player use.
+
+```
+ocaudio input.aac output.wav          # 16-bit PCM WAVE
+ocaudio input.aac output.f32 --raw    # interleaved little-endian f32
+ocaudio input.wav output.wav          # container/transcode check
+ocheic  input.heic output.png         # PNG (default), or .ppm / .rgb
+```
+
+`oc-aac` covers AAC-LC only. It rejects SBR/parametric stereo, coupling
+channels, 960-frame AAC and the Main/LTP/SSR object types by name rather than
+decoding them incorrectly. Output channel order follows the WAVE mask
+(`FL, FR, FC, LFE, BL, BR, ...`) for the standard 1.0–7.1 layouts.
+
+`oc-heif` reads `hvc1`/`hev1` items and `grid` collections, applies `irot`,
+`imir` and `clap`, and converts YUV to RGB with spec-correct centre-sited
+bilinear chroma upsampling. When the bitstream carries no colour description it
+uses BT.709 for high-definition pictures and BT.601 otherwise. The PNG encoder
+uses stored deflate blocks, so no compression library is needed.
+
 ## Testing
 
 The suite needs two reference tools, which are not vendored:
@@ -285,6 +316,12 @@ Features that currently return `Unsupported` rather than decoding wrongly:
 * the multilayer, 3D and screen content PPS extensions
 * cross-component prediction and the chroma QP offset list from the PPS range
   extension: both are parsed, and rejected by name rather than ignored
+* AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
+  Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
+* HEIF: only `hvc1`/`hev1` and `grid` primary items; AVIF, `iden`/`iinf`
+  derived images, and colour management beyond the YUV matrix/range are absent
+* WAVE: only the sample encodings listed above; compressed WAVE formats are
+  rejected
 
 Also missing: an encoder, a GPU backend, and SIMD for intra angular
 prediction and the 8-tap motion compensation interpolation. Parsing and
