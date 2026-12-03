@@ -268,8 +268,8 @@ fn main() {
 }
 
 fn write_picture<W: Write>(out: &mut W, pic: &Picture) {
-    let cw = pic.visible_width.div_ceil(2);
-    let ch = pic.visible_height.div_ceil(2);
+    let cw = pic.visible_width.div_ceil(pic.sub_w);
+    let ch = pic.visible_height.div_ceil(pic.sub_h);
     write_plane(out, &pic.y, pic.visible_width, pic.visible_height, pic.bit_depth);
     write_plane(out, &pic.u, cw, ch, pic.bit_depth);
     write_plane(out, &pic.v, cw, ch, pic.bit_depth);

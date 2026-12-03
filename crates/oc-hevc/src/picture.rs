@@ -261,6 +261,11 @@ pub struct Picture {
     pub visible_width: usize,
     pub visible_height: usize,
     pub bit_depth: u32,
+    /// Chroma format from the SPS: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+    pub chroma_format_idc: u32,
+    /// Chroma subsampling factors, which follow from the chroma format.
+    pub sub_w: usize,
+    pub sub_h: usize,
     pub y: Plane,
     pub u: Plane,
     pub v: Plane,
@@ -275,15 +280,24 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn new(width: usize, height: usize, bit_depth: u32) -> Picture {
-        let cw = (width + 1) / 2;
-        let ch = (height + 1) / 2;
+    pub fn new(
+        width: usize,
+        height: usize,
+        bit_depth: u32,
+        chroma_format_idc: u32,
+    ) -> Picture {
+        let (sub_w, sub_h) = Picture::subsampling(chroma_format_idc);
+        let cw = width.div_ceil(sub_w);
+        let ch = height.div_ceil(sub_h);
         Picture {
             width,
             height,
             visible_width: width,
             visible_height: height,
             bit_depth,
+            chroma_format_idc,
+            sub_w,
+            sub_h,
             y: Plane::new(width, height),
             u: Plane::new(cw, ch),
             v: Plane::new(cw, ch),
@@ -302,8 +316,23 @@ impl Picture {
         match c { 0 => &mut self.y, 1 => &mut self.u, _ => &mut self.v }
     }
 
-    /// Chroma shift for one component (4:2:0 only for now).
-    pub fn shift(c: usize) -> u32 {
-        if c == 0 { 0 } else { 1 }
+    /// Chroma subsampling factors for a chroma format (H.265 6.4.1).
+    pub fn subsampling(chroma_format_idc: u32) -> (usize, usize) {
+        match chroma_format_idc {
+            2 => (2, 1),
+            3 => (1, 1),
+            _ => (2, 2),
+        }
+    }
+
+    /// Horizontal and vertical shift from luma to component `c` coordinates.
+    #[inline]
+    pub fn shift_x(&self, c: usize) -> u32 {
+        if c == 0 { 0 } else { self.sub_w.trailing_zeros() }
+    }
+
+    #[inline]
+    pub fn shift_y(&self, c: usize) -> u32 {
+        if c == 0 { 0 } else { self.sub_h.trailing_zeros() }
     }
 }

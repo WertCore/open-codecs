@@ -41,6 +41,11 @@ pub struct Params {
     /// Tile column and row boundaries in coding tree blocks, excluding zero.
     pub tile_columns: Vec<usize>,
     pub tile_rows: Vec<usize>,
+    /// Chroma subsampling factors, which set the chroma edge grid.
+    pub sub_w: usize,
+    pub sub_h: usize,
+    /// 4:2:0 uses the chroma QP table; every other format keeps qPiC.
+    pub chroma_420: bool,
 }
 
 impl Params {
@@ -485,6 +490,8 @@ fn apply_edge(
     cw: usize,
     c0: usize,
     max: i32,
+    sub_w: usize,
+    sub_h: usize,
 ) {
     if e.c == 0 {
         filter_luma_edge(
@@ -500,14 +507,13 @@ fn apply_edge(
             e.filter_q,
         );
     } else if e.tc > 0 {
-        // Only 4:2:0 is supported, so the chroma shift is always one.
         let d = if e.c == 1 { &mut *cu } else { &mut *cv };
         filter_chroma_edge(
             d,
             cw,
             max,
-            e.x >> 1,
-            (e.y >> 1) - c0,
+            e.x / sub_w,
+            (e.y / sub_h) - c0,
             vertical,
             e.tc,
             e.filter_p,
@@ -519,11 +525,11 @@ fn apply_edge(
 /// Partitions the picture into worker groups of 8 luma row bands. A
 /// horizontal edge at luma row `y` reads and writes rows `y-4 .. y+3`, so
 /// band `k` owns rows `8k-4 .. 8k+3` and band `k+1` starts at `8k+4`.
-fn make_bands(height: usize, workers: usize) -> Vec<Band> {
+fn make_bands(height: usize, workers: usize, sub_h: usize) -> Vec<Band> {
     let n = height.div_ceil(8);
     let per = n.div_ceil(workers).max(1);
     let groups = n.div_ceil(per).max(1);
-    let ch = height.div_ceil(2);
+    let ch = height.div_ceil(sub_h);
     (0..groups)
         .map(|g| {
             let first = g * per;
@@ -532,14 +538,14 @@ fn make_bands(height: usize, workers: usize) -> Vec<Band> {
                 first,
                 end,
                 luma_v: (first * 8, (end * 8).min(height)),
-                chroma_v: (first * 4, (end * 4).min(ch)),
+                chroma_v: (first * 8 / sub_h, (end * 8 / sub_h).min(ch)),
                 luma_h: (
                     (first * 8).saturating_sub(4),
                     (end * 8).saturating_sub(4).min(height),
                 ),
                 chroma_h: (
-                    (first * 4).saturating_sub(2),
-                    (end * 4).saturating_sub(2).min(ch),
+                    (first * 8).saturating_sub(4) / sub_h,
+                    ((end * 8).saturating_sub(4) / sub_h).min(ch),
                 ),
             }
         })
@@ -590,7 +596,12 @@ fn chroma_edge(
     let (px, py) = if vertical { (x - 1, y) } else { (x, y - 1) };
     let qp = (qp_at(px, py) + qp_at(x, y) + 1) >> 1;
     let off = if c == 1 { p.cb_qp_offset } else { p.cr_qp_offset };
-    let qpc = clip(chroma_qp_420(clip(qp + off, 0, 57)), 0, 57);
+    // H.265 8.7.2.4.3: only 4:2:0 maps qPiC through the chroma QP table.
+    let qpc = if p.chroma_420 {
+        clip(chroma_qp_420(clip(qp + off, 0, 57)), 0, 57)
+    } else {
+        clip(qp + off, 0, 51)
+    };
     Edge {
         c,
         x,
@@ -627,7 +638,9 @@ fn filter_band(
 ) {
     let w4 = info.width4;
     let h4 = info.height4;
-    let chroma_step = 2usize << crate::picture::Picture::shift(1);
+    let (sub_w, sub_h) = (p.sub_w, p.sub_h);
+    let chroma_x_step = 2 * sub_w;
+    let chroma_y_step = 2 * sub_h;
     let tr = trace();
     for y4 in (band.first * 2)..(band.end * 2).min(h4) {
         let y = y4 * 4;
@@ -648,16 +661,15 @@ fn filter_band(
                         if vertical { 'V' } else { 'H' }, x, y, bs, e.beta, e.tc
                     );
                 }
-                apply_edge(e, vertical, ly, yw, y0, cu, cv, cw, c0, max);
+                apply_edge(e, vertical, ly, yw, y0, cu, cv, cw, c0, max, sub_w, sub_h);
             }
-            // The chroma grid is twice as coarse as the luma 8 sample grid
-            // for 4:2:0; the original loop also stepped y4 by two.
-            // Vertical chroma edges sit on the 16 luma sample grid, while
-            // horizontal ones tile every second 4x4 cell along x.
+            // Chroma edges sit on an 8 sample grid of the component itself, so
+            // their luma spacing is 8 * sub_w horizontally and 8 * sub_h
+            // vertically; each filtered segment covers 4x4 chroma samples.
             let chroma_eligible = if vertical {
-                y4 % 2 == 0 && x4 > 0 && x4 % chroma_step == 0
+                y4 % sub_h == 0 && x4 > 0 && x4 % chroma_x_step == 0
             } else {
-                y4 > 0 && y4 % chroma_step == 0 && x4 % 2 == 0
+                y4 > 0 && y4 % chroma_y_step == 0 && x4 % sub_w == 0
             };
             if chroma_eligible && bs == 2 {
                 for c in 1..3 {
@@ -671,7 +683,7 @@ fn filter_band(
                             e.tc
                         );
                     }
-                    apply_edge(e, vertical, ly, yw, y0, cu, cv, cw, c0, max);
+                    apply_edge(e, vertical, ly, yw, y0, cu, cv, cw, c0, max, sub_w, sub_h);
                 }
             }
         }
@@ -750,7 +762,7 @@ pub fn filter(pic: &mut Picture, p: &Params) {
         filter_band(info, p, &bs_v, &bs_h, &band, false, ly, yw, 0, cu, cv, cw, 0, max, scale);
         return;
     }
-    let bands = make_bands(pic.height, workers);
+    let bands = make_bands(pic.height, workers, p.sub_h);
     apply_band_pass(pic, p, &bs_v, &bs_h, &bands, true, max, scale);
     apply_band_pass(pic, p, &bs_v, &bs_h, &bands, false, max, scale);
 }

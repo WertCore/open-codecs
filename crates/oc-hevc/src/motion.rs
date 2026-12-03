@@ -711,19 +711,31 @@ const EPEL_TAPS: [[i32; 8]; 8] = [
 /// Motion compensated prediction samples of one plane, before the final
 /// rounding of 8.5.3.3.4 (the samples carry `Max(2, 14 - BitDepth)` fraction
 /// bits).
-fn mc_plane(plane: &Plane, bd: u32, xp: usize, yp: usize, w: usize, h: usize, mv: [i16; 2], chroma: bool) -> Vec<i32> {
+fn mc_plane(
+    plane: &Plane,
+    bd: u32,
+    xp: usize,
+    yp: usize,
+    w: usize,
+    h: usize,
+    mv: [i16; 2],
+    chroma: bool,
+    sub_w: usize,
+    sub_h: usize,
+) -> Vec<i32> {
     let mut out = vec![0i32; w * h];
     let shift3 = (14 - bd).max(2);
     let shift1 = (bd - 8).min(4);
     let (xf, yf, xi, yi) = if chroma {
-        // Only 4:2:0 is supported, so the chroma vector needs no rescaling.
-        let mvx = mv[0] as i32;
-        let mvy = mv[1] as i32;
+        // H.265 8.5.3.3.2: the chroma vector is rescaled to eighth samples of
+        // its own component, so the fraction stays finer than the luma one.
+        let mvx = mv[0] as i32 * 2 / sub_w as i32;
+        let mvy = mv[1] as i32 * 2 / sub_h as i32;
         (
             (mvx & 7) as usize,
             (mvy & 7) as usize,
-            (xp / 2) as isize + (mvx >> 3) as isize,
-            (yp / 2) as isize + (mvy >> 3) as isize,
+            (xp / sub_w) as isize + (mvx >> 3) as isize,
+            (yp / sub_h) as isize + (mvy >> 3) as isize,
         )
     } else {
         (
@@ -818,9 +830,10 @@ pub fn predict(
         SliceType::B => pps.weighted_bipred,
         SliceType::I => false,
     };
+    let (sub_w, sub_h) = crate::picture::Picture::subsampling(sps.chroma_format_idc);
     let mut pred = Pred {
-        w: [npbw, npbw / 2, npbw / 2],
-        h: [npbh, npbh / 2, npbh / 2],
+        w: [npbw, npbw / sub_w, npbw / sub_w],
+        h: [npbh, npbh / sub_h, npbh / sub_h],
         data: [Vec::new(), Vec::new(), Vec::new()],
     };
     if crate::trace::enabled("OC_MCTRACE") {
@@ -847,7 +860,7 @@ pub fn predict(
             match ctx.ref_picture(l, idx) {
                 Some(pic) => {
                     let plane = if c == 0 { &pic.y } else if c == 1 { &pic.u } else { &pic.v };
-                    src[l] = mc_plane(plane, bd, xp, yp, w, h, vi.mv[l], c != 0);
+                    src[l] = mc_plane(plane, bd, xp, yp, w, h, vi.mv[l], c != 0, sub_w, sub_h);
                     if c == 0 && xp == 0 && yp == 0 && crate::trace::enabled("OC_MCPRED") {
                         for yy in 0..h {
                             eprintln!(

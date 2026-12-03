@@ -34,21 +34,18 @@ const INV_ANGLE: [i32; 15] = [
 fn build_border(
     pic: &Picture,
     c: usize,
-    x0: usize,
-    y0: usize,
-    n_luma: usize,
+    x: usize,
+    y: usize,
+    n: usize,
     strong: bool,
     mode: u8,
     log2_ctb: u32,
     log2_min_tb: u32,
 ) -> [i32; MAX_BORDER] {
-    let shift = Picture::shift(c);
+    let (sx, sy) = (pic.shift_x(c), pic.shift_y(c));
     let plane = pic.plane(c);
     let pw = plane.width;
     let ph = plane.height;
-    let x = x0 >> shift;
-    let y = y0 >> shift;
-    let n = n_luma >> shift;
     let size = 4 * n + 1;
     let off = 2 * n;
     // Fixed size arrays: the largest transform block is 32x32, so the border
@@ -77,19 +74,19 @@ fn build_border(
         }
         (cy * width_in_ctbs + cx) * tb_per_ctb * tb_per_ctb + z
     };
-    let curr_addr = z_addr(x0 >> log2_min_tb, y0 >> log2_min_tb);
-    let curr_slice = pic.info.slice_id[pic.info.index(x0, y0)];
+    let curr_addr = z_addr((x << sx) >> log2_min_tb, (y << sy) >> log2_min_tb);
+    let curr_slice = pic.info.slice_id[pic.info.index(x << sx, y << sy)];
     let avail_at = |nx: usize, ny: usize| -> bool {
         if nx >= pw || ny >= ph {
             return false;
         }
-        let (lx, ly) = (nx << shift, ny << shift);
+        let (lx, ly) = (nx << sx, ny << sy);
         pic.info.slice_id[pic.info.index(lx, ly)] == curr_slice
             && z_addr(lx / tb, ly / tb) <= curr_addr
     };
 
-    let avail_left = x0 > 0;
-    let avail_top = y0 > 0;
+    let avail_left = x > 0;
+    let avail_top = y > 0;
     let avail_tl = avail_left && avail_top;
 
     // Left column, indices -(i+1).
@@ -138,10 +135,11 @@ fn build_border(
         }
     }
 
-    // Clause 8.4.4.2.2 only filters luma (4:4:4 chroma is not accepted here).
-    if c == 0 && n > 4 && mode != DC && filter_flag(n, mode) {
+    // Clause 8.4.4.2.2 filters luma and, with 4:4:4 sampling, chroma too.
+    let filtered_component = c == 0 || pic.chroma_format_idc == 3;
+    if filtered_component && n > 4 && mode != DC && filter_flag(n, mode) {
         let bi_int = strong
-            && c == 0
+            && filtered_component
             && n == 32
             // H.265 8.4.4.2.3 compares the corner with the two outermost
             // reference samples, not with the midpoints used for filtering.
@@ -181,27 +179,23 @@ fn filter_flag(n: usize, mode: u8) -> bool {
     }
 }
 
-/// Predicts one transform block of `n_luma` luma samples at (x0, y0).
+/// Predicts one square transform block of `n` component samples at (x, y).
 #[allow(clippy::too_many_arguments)]
 pub fn predict(
     pic: &mut Picture,
     c: usize,
-    x0: usize,
-    y0: usize,
-    n_luma: usize,
+    x: usize,
+    y: usize,
+    n: usize,
     mode: u8,
     strong: bool,
     disable_boundary_filter: bool,
     log2_ctb: u32,
     log2_min_tb: u32,
 ) {
-    let shift = Picture::shift(c);
-    let x = x0 >> shift;
-    let y = y0 >> shift;
-    let n = n_luma >> shift;
     debug_assert!(n >= 2);
 
-    let border = build_border(pic, c, x0, y0, n_luma, strong, mode, log2_ctb, log2_min_tb);
+    let border = build_border(pic, c, x, y, n, strong, mode, log2_ctb, log2_min_tb);
     let off = 2 * n;
     if crate::trace::enabled("OC_ITRACE") {
         let mut s = String::new();
@@ -210,7 +204,7 @@ pub fn predict(
             s.push(if sep { '|' } else { ' ' });
             s.push_str(&format!("{:02x}", border[(off as i32 + i) as usize]));
         }
-        eprintln!("ipred c{} xy{}:{} n{} mode{} {}", c, x0, y0, n, mode, s);
+        eprintln!("ipred c{} xy{}:{} n{} mode{} {}", c, x, y, n, mode, s);
     }
     let bd = pic.bit_depth;
     // Stack scratch: the largest transform block is 32x32.
@@ -370,7 +364,8 @@ pub fn predict(
         }
     }
 
-    pic.info.fill_rect(x0, y0, n << shift, n << shift, |s, i| {
+    let (sx, sy) = (pic.shift_x(c), pic.shift_y(c));
+    pic.info.fill_rect(x << sx, y << sy, n << sx, n << sy, |s, i| {
         s.pred_mode[i] = PRED_INTRA;
     });
 }

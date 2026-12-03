@@ -155,6 +155,8 @@ fn apply_band(
     ctb_row: (usize, usize),
     wctb: usize,
     ctb: usize,
+    sub_w: usize,
+    sub_h: usize,
     bit_depth: u32,
     max: i32,
     source: &crate::picture::Plane,
@@ -166,8 +168,9 @@ fn apply_band(
     filter_across_slices: bool,
     use_simd: bool,
 ) {
-    let sub = if c == 0 { 0 } else { 1 };
-    let cs = ctb >> sub;
+    // Chroma CTBs cover ctb / SubWidthC by ctb / SubHeightC samples.
+    let (sx, sy) = if c == 0 { (1, 1) } else { (sub_w, sub_h) };
+    let (cs_x, cs_y) = (ctb / sx, ctb / sy);
     let pw = source.width;
     let ph = source.height;
     let bypass_at = |x: usize, y: usize| -> bool { bypass[(y / 4) * width4 + x / 4] != 0 };
@@ -186,13 +189,13 @@ fn apply_band(
             if ty == 0 {
                 continue;
             }
-            let x0 = ctb_x * cs;
-            let y0 = ctb_y * cs;
+            let x0 = ctb_x * cs_x;
+            let y0 = ctb_y * cs_y;
             if x0 >= pw || y0 >= ph {
                 continue;
             }
-            let cw = cs.min(pw - x0);
-            let ch = cs.min(ph - y0);
+            let cw = cs_x.min(pw - x0);
+            let ch = cs_y.min(ph - y0);
             if ty == 2 {
                 // Edge offset compares the sample with two neighbours.
                 let (h, v): ([isize; 2], [isize; 2]) = match info.edge_class(c) {
@@ -222,15 +225,15 @@ fn apply_band(
                             for k in 0..16 {
                                 let x = x0 + i + k;
                                 pv[k] = source.get(x, y) as i16;
-                                byp[k] = bypass_at(x << sub, y << sub);
-                                let luma_id = slice_at(x << sub, y << sub);
+                                byp[k] = bypass_at(x * sx, y * sy);
+                                let luma_id = slice_at(x * sx, y * sy);
                                 for n in 0..2 {
                                     let xs = x as isize + h[n];
                                     let ys = y as isize + v[n];
                                     let mut ok =
                                         xs >= 0 && ys >= 0 && xs < pw as isize && ys < ph as isize;
                                     if ok && !filter_across_slices {
-                                        ok = slice_at((xs as usize) << sub, (ys as usize) << sub)
+                                        ok = slice_at((xs as usize) * sx, (ys as usize) * sy)
                                             == luma_id;
                                     }
                                     if !ok {
@@ -262,12 +265,12 @@ fn apply_band(
                             continue;
                         }
                         let x = x0 + i;
-                        if bypass_at(x << sub, y << sub) {
+                        if bypass_at(x * sx, y * sy) {
                             i += 1;
                             continue;
                         }
                         let mut outside = false;
-                        let luma_id = slice_at(x << sub, y << sub);
+                        let luma_id = slice_at(x * sx, y * sy);
                         for k in 0..2 {
                             let xs = x as isize + h[k];
                             let ys = y as isize + v[k];
@@ -279,7 +282,7 @@ fn apply_band(
                             // different slice when cross slice filtering is
                             // disabled (H.265 8.7.3, edge classification).
                             if !filter_across_slices
-                                && slice_at((xs as usize) << sub, (ys as usize) << sub) != luma_id
+                                && slice_at((xs as usize) * sx, (ys as usize) * sy) != luma_id
                             {
                                 outside = true;
                                 break;
@@ -318,7 +321,7 @@ fn apply_band(
                             let mut byp = [false; 16];
                             let mut any = false;
                             for k in 0..16 {
-                                byp[k] = bypass_at((x0 + i + k) << sub, y << sub);
+                                byp[k] = bypass_at((x0 + i + k) * sx, y * sy);
                                 any |= byp[k];
                             }
                             if !any {
@@ -340,7 +343,7 @@ fn apply_band(
                             }
                         }
                         let x = x0 + i;
-                        if bypass_at(x << sub, y << sub) {
+                        if bypass_at(x * sx, y * sy) {
                             i += 1;
                             continue;
                         }
@@ -383,6 +386,7 @@ pub fn apply(
     let bypass = pic.info.bypass.clone();
     let slice_id = pic.info.slice_id.clone();
     let width4 = pic.info.width4;
+    let (sub_w, sub_h) = (pic.sub_w, pic.sub_h);
     // Keep the scalar path when tracing individual samples so Plane::set can
     // report them; release builds compile watch_target() to None.
     #[cfg(target_arch = "x86_64")]
@@ -412,6 +416,8 @@ pub fn apply(
                 (0, hctb),
                 wctb,
                 ctb,
+                sub_w,
+                sub_h,
                 bit_depth,
                 max,
                 &input[c],
@@ -432,7 +438,7 @@ pub fn apply(
         .collect();
     let c_ranges: Vec<_> = bands
         .iter()
-        .map(|&(a, b)| (a * (ctb / 2), (b * (ctb / 2)).min(pic.u.height)))
+        .map(|&(a, b)| (a * (ctb / sub_h), (b * (ctb / sub_h)).min(pic.u.height)))
         .collect();
     let y_chunks = crate::picture::split_rows(&mut pic.y.data, pic.y.width, &y_ranges);
     let u_chunks = crate::picture::split_rows(&mut pic.u.data, pic.u.width, &c_ranges);
@@ -468,6 +474,8 @@ pub fn apply(
                         *band,
                         wctb,
                         ctb,
+                        sub_w,
+                        sub_h,
                         bit_depth,
                         max,
                         &input[c],

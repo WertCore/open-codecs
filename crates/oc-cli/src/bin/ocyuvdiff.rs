@@ -1,4 +1,7 @@
-//! ocyuvdiff: compare two raw YUV420 files sample by sample.
+//! ocyuvdiff: compare two raw YUV files sample by sample.
+//!
+//! The chroma format defaults to 4:2:0; pass 422 or 444 as the seventh
+//! argument (after the frame count) for the other sampling layouts.
 //!
 //! Both files are streamed in fixed-size chunks, so multi-megapixel frames
 //! (tens of megabytes per plane) never have to be resident at once.
@@ -9,7 +12,9 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 const CHUNK: usize = 1 << 16;
 
 fn usage() -> ! {
-    eprintln!("usage: ocyuvdiff <a.yuv> <b.yuv> <bit_depth> [width height [frames]]");
+    eprintln!(
+        "usage: ocyuvdiff <a.yuv> <b.yuv> <bit_depth> [width height [frames [chroma]]]"
+    );
     std::process::exit(2);
 }
 
@@ -120,7 +125,12 @@ fn main() {
         (side, side)
     };
     let frames: usize = args.get(6).and_then(|v| v.parse().ok()).unwrap_or(1);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (sub_w, sub_h) = match args.get(7).map(|s| s.as_str()) {
+        Some("444") => (1, 1),
+        Some("422") => (2, 1),
+        _ => (2, 2),
+    };
+    let (cw, ch) = (w.div_ceil(sub_w), h.div_ceil(sub_h));
     let y_size = w * h;
     let c_size = cw * ch;
     let frame_size = y_size + 2 * c_size;

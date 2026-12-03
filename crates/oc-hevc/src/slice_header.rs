@@ -233,7 +233,8 @@ impl SliceHeader {
 
         if sps.sao_enabled {
             h.sao_luma = r.flag()?;
-            if sps.chroma_format_idc == 1 {
+            // Chroma SAO is coded for every format with a chroma component.
+            if sps.chroma_format_idc != 0 {
                 h.sao_chroma = r.flag()?;
             }
         }

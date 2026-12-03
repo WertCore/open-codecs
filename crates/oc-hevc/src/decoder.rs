@@ -42,6 +42,12 @@ const CHROMA_QP_420: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36
 /// Values taken from table 8-3 used by intra chroma prediction.
 const INTRA_CHROMA_TABLE: [u8; 4] = [0, 26, 10, 1];
 
+/// H.265 Table 8-3: direction remapping for 4:2:2 chroma.
+const MAP_CHROMA_422: [u8; 35] = [
+    0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25,
+    26, 27, 27, 28, 28, 29, 29, 30, 31,
+];
+
 /// Wall clock spent in each stage, accumulated over decoded pictures.
 ///
 /// Four `Instant::now()` calls per picture, so it is cheap enough to leave on
@@ -597,8 +603,8 @@ fn decode_slice(
     if crate::trace::enabled("OC_PICMARK") {
         eprintln!("PICSTART poc {} type {:?} bytes {}", poc, sh.slice_type, nal.len());
     }
-    if sps.chroma_format_idc != 1 {
-        return Err(Error::Unsupported("chroma format other than 4:2:0"));
+    if sps.chroma_format_idc == 0 {
+        return Err(Error::Unsupported("monochrome pictures"));
     }
     if sps.separate_colour_plane {
         return Err(Error::Unsupported("separate colour planes"));
@@ -656,7 +662,12 @@ fn decode_slice(
     let (pic, sao_buf, seed_models) = match seed {
         Some(s) => (s.pic, s.sao, Some(s.models)),
         None => {
-            let mut pic = Picture::new(sps.width as usize, sps.height as usize, sps.bit_depth_luma);
+            let mut pic = Picture::new(
+            sps.width as usize,
+            sps.height as usize,
+            sps.bit_depth_luma,
+            sps.chroma_format_idc,
+        );
             let (visible_width, visible_height) = sps.crop_window();
             pic.visible_width = visible_width as usize;
             pic.visible_height = visible_height as usize;
@@ -969,7 +980,11 @@ fn finish_picture(
     } else {
         !pps.deblocking_filter_disabled
     } && !crate::trace::enabled("OC_NODEBLOCK");
+    let (sub_w, sub_h) = Picture::subsampling(sps.chroma_format_idc);
     let params = deblock::Params {
+        sub_w,
+        sub_h,
+        chroma_420: sps.chroma_format_idc == 1,
         beta_offset: sh.beta_offset_div2 * 2,
         tc_offset: sh.tc_offset_div2 * 2,
         cb_qp_offset: pps.cb_qp_offset,
@@ -1400,7 +1415,7 @@ impl<'a> Dec<'a> {
             };
             if root_cbf {
                 self.max_trafo_depth = self.sps.max_transform_hierarchy_depth_inter;
-                self.transform_tree(x0, y0, x0, y0, log2_cb, 0, 0, true, true)?;
+                self.transform_tree(x0, y0, x0, y0, log2_cb, 0, 0, 1, 1)?;
             } else {
                 self.assign_cu_tu(x0, y0, cb);
             }
@@ -1420,7 +1435,8 @@ impl<'a> Dec<'a> {
             eprintln!("-- cu ({},{}) log2 {}", x0, y0, log2_cb);
         }
         self.intra_prediction_unit(x0, y0, log2_cb, part)?;
-        let (cbf_cb, cbf_cr) = (false, false);
+        // The chroma coded block flags are bit masks: 4:2:2 codes two of them.
+        let (cbf_cb, cbf_cr) = (1u8, 1u8);
         self.transform_tree(x0, y0, x0, y0, log2_cb, 0, 0, cbf_cb, cbf_cr)?;
 
         self.pic.info.set_pred(x0, y0, cb, cb, self.pred_mode, log2_cb as u8);
@@ -1523,25 +1539,47 @@ impl<'a> Dec<'a> {
                 self.pic.info.set_intra(px, py, pb, pb, mode, 0);
             }
         }
+        // 4:4:4 codes one chroma prediction mode per prediction block; every
+        // 4:2:x format codes a single mode for the whole coding unit.
+        if self.pic.chroma_format_idc == 3 {
+            for i in 0..side {
+                for j in 0..side {
+                    let derived = self.chroma_mode_from(modes[2 * i + j]);
+                    let (px, py) = (x0 + pb * j, y0 + pb * i);
+                    self.pic.info.set_chroma_mode(px, py, pb, pb, derived);
+                }
+            }
+            self.intra_chroma = self.pic.info.intra_chroma[self.pic.info.index(x0, y0)];
+        } else {
+            let derived = self.chroma_mode_from(modes[0]);
+            self.intra_chroma = derived;
+            self.pic.info.set_chroma_mode(x0, y0, 1usize << log2_cb, 1usize << log2_cb, derived);
+        }
+        self.intra_split = split;
+        self.max_trafo_depth = self.sps.max_transform_hierarchy_depth_intra + split as u32;
+        Ok(())
+    }
+
+    /// Decodes `intra_chroma_pred_mode` and maps it to a prediction mode.
+    fn chroma_mode_from(&mut self, luma: u8) -> u8 {
         let cm = self.bin(INTRA_CHROMA_PRED);
         let chroma = if cm == 0 {
             4u8
         } else {
             ((self.bypass() << 1) | self.bypass()) as u8
         };
-        let luma0 = modes[0];
-        let derived = if chroma == 4 {
-            luma0
-        } else if luma0 == INTRA_CHROMA_TABLE[chroma as usize] {
+        let mut derived = if chroma == 4 {
+            luma
+        } else if luma == INTRA_CHROMA_TABLE[chroma as usize] {
             34
         } else {
             INTRA_CHROMA_TABLE[chroma as usize]
         };
-        self.intra_chroma = derived;
-        self.intra_split = split;
-        self.max_trafo_depth = self.sps.max_transform_hierarchy_depth_intra + split as u32;
-        self.pic.info.set_chroma_mode(x0, y0, 1usize << log2_cb, 1usize << log2_cb, derived);
-        Ok(())
+        // 4:2:2 remaps the direction to account for the unequal subsampling.
+        if self.pic.chroma_format_idc == 2 {
+            derived = MAP_CHROMA_422[derived as usize];
+        }
+        derived
     }
 
     fn mpm_candidates(&self, x0: usize, y0: usize) -> [u8; 3] {
@@ -1881,14 +1919,16 @@ impl<'a> Dec<'a> {
             }
         }
         let (cw, ch) = (pred.w[1], pred.h[1]);
-        let (px, py) = (xp / 2, yp / 2);
+        let (sw, sh) = (self.pic.sub_w, self.pic.sub_h);
+        let (px, py) = (xp / sw, yp / sh);
         for c in 1..3usize {
+            let (cpw, cph) = (self.pic.u.width, self.pic.u.height);
             for y in 0..ch {
-                if py + y >= h / 2 {
+                if py + y >= cph {
                     break;
                 }
                 for x in 0..cw {
-                    if px + x >= w / 2 {
+                    if px + x >= cpw {
                         break;
                     }
                     let v = pred.data[c][y * cw + x];
@@ -1969,8 +2009,8 @@ impl<'a> Dec<'a> {
         log2_tb: u32,
         trafo_depth: u32,
         blk_idx: usize,
-        mut cbf_cb: bool,
-        mut cbf_cr: bool,
+        mut cbf_cb: u8,
+        mut cbf_cr: u8,
     ) -> Result<()> {
         let (intra_mode, intra_mode_c) = if self.intra_split && trafo_depth == 1 {
             (self.intra_luma[blk_idx], self.intra_chroma)
@@ -1987,12 +2027,19 @@ impl<'a> Dec<'a> {
         } else {
             forced
         };
-        if log2_tb > 2 {
-            if trafo_depth == 0 || cbf_cb {
-                cbf_cb = self.bin(CBF_CHROMA + trafo_depth as usize) != 0;
+        let chroma_coding = log2_tb > 2 || self.pic.chroma_format_idc == 3;
+        if chroma_coding {
+            if trafo_depth == 0 || cbf_cb != 0 {
+                cbf_cb = self.bin(CBF_CHROMA + trafo_depth as usize) as u8;
+                if self.two_chroma_tbs() && (!split || log2_tb == 3) {
+                    cbf_cb |= (self.bin(CBF_CHROMA + trafo_depth as usize) as u8) << 1;
+                }
             }
-            if trafo_depth == 0 || cbf_cr {
-                cbf_cr = self.bin(CBF_CHROMA + trafo_depth as usize) != 0;
+            if trafo_depth == 0 || cbf_cr != 0 {
+                cbf_cr = self.bin(CBF_CHROMA + trafo_depth as usize) as u8;
+                if self.two_chroma_tbs() && (!split || log2_tb == 3) {
+                    cbf_cr |= (self.bin(CBF_CHROMA + trafo_depth as usize) as u8) << 1;
+                }
             }
         }
         if trace_bins() {
@@ -2020,7 +2067,7 @@ impl<'a> Dec<'a> {
             return Ok(());
         }
         let mut cbf_luma = true;
-        if self.pred_mode == PRED_INTRA || trafo_depth != 0 || cbf_cb || cbf_cr {
+        if self.pred_mode == PRED_INTRA || trafo_depth != 0 || cbf_cb != 0 || cbf_cr != 0 {
             cbf_luma = self.bin(CBF_LUMA + if trafo_depth == 0 { 1 } else { 0 }) != 0;
         }
         self.transform_unit(
@@ -2048,8 +2095,8 @@ impl<'a> Dec<'a> {
         log2_tb: u32,
         blk_idx: usize,
         cbf_luma: bool,
-        cbf_cb: bool,
-        cbf_cr: bool,
+        cbf_cb: u8,
+        cbf_cr: u8,
         intra_mode: u8,
         intra_mode_c: u8,
     ) -> Result<()> {
@@ -2071,7 +2118,7 @@ impl<'a> Dec<'a> {
                 self.sps.log2_min_tb,
             );
         }
-        if cbf_luma || cbf_cb || cbf_cr {
+        if cbf_luma || cbf_cb != 0 || cbf_cr != 0 {
             if self.pps.cu_qp_delta_enabled && !self.cu_qp_delta_coded {
                 let delta = self.decode_cu_qp_delta()?;
                 if crate::trace::enabled("OC_TRACE") {
@@ -2093,20 +2140,30 @@ impl<'a> Dec<'a> {
             // only for intra blocks that are small enough; every inter block uses
             // the diagonal scan.
             let angular_ok = intra && log2_tb < 4;
+            // 4:4:4 codes a chroma mode per prediction block, so the chroma
+            // transform block scans with its own mode rather than the coding
+            // unit default.
+            let intra_mode_c = if self.pic.chroma_format_idc == 3 {
+                self.pic.info.intra_chroma[self.pic.info.index(x0, y0)]
+            } else {
+                intra_mode_c
+            };
             let scan_l = self.scan_index(intra_mode, angular_ok);
             let scan_c = self.scan_index(intra_mode_c, angular_ok);
             if cbf_luma {
                 self.residual_block(x0, y0, log2_tb, 0, scan_l, self.qp_y, intra)?;
             }
-            if log2_tb > 2 {
-                self.chroma_unit(x0, y0, log2_tb - 1, cbf_cb, cbf_cr, scan_c, intra_mode_c)?;
+            if log2_tb > 2 || self.pic.chroma_format_idc == 3 {
+                let log2_c = log2_tb - self.pic.shift_x(1);
+                self.chroma_unit(x0, y0, log2_c, cbf_cb, cbf_cr, scan_c, intra_mode_c)?;
             } else if blk_idx == 3 {
                 self.chroma_unit(x_base, y_base, 2, cbf_cb, cbf_cr, scan_c, intra_mode_c)?;
             }
-            self.pic.info.set_cbf(x0, y0, n, n, cbf_luma, cbf_cb || cbf_cr);
+            self.pic.info.set_cbf(x0, y0, n, n, cbf_luma, cbf_cb != 0 || cbf_cr != 0);
         } else if intra {
-            if log2_tb > 2 {
-                self.chroma_predict(x0, y0, log2_tb - 1, intra_mode_c);
+            if log2_tb > 2 || self.pic.chroma_format_idc == 3 {
+                let log2_c = log2_tb - self.pic.shift_x(1);
+                self.chroma_predict(x0, y0, log2_c, intra_mode_c);
             } else if blk_idx == 3 {
                 self.chroma_predict(x_base, y_base, 2, intra_mode_c);
             }
@@ -2143,21 +2200,37 @@ impl<'a> Dec<'a> {
         Ok(value)
     }
 
+    /// True when a transform unit codes two stacked chroma blocks (4:2:2).
+    fn two_chroma_tbs(&self) -> bool {
+        self.pic.sub_w == 2 && self.pic.sub_h == 1
+    }
+
     fn chroma_predict(&mut self, x: usize, y: usize, log2_c: u32, mode: u8) {
-        let luma_n = (1usize << log2_c) << 1;
+        // 4:4:4 codes a mode per prediction block, so read the one that covers
+        // this transform block instead of the coding unit default.
+        let mode = if self.pic.chroma_format_idc == 3 {
+            self.pic.info.intra_chroma[self.pic.info.index(x, y)]
+        } else {
+            mode
+        };
+        let (sx, sy) = (self.pic.shift_x(1), self.pic.shift_y(1));
+        let (cx, cy, n) = (x >> sx, y >> sy, 1usize << log2_c);
+        let halves = if self.two_chroma_tbs() { 2 } else { 1 };
         for c in 1..3 {
-            intra::predict(
-                &mut self.pic,
-                c,
-                x,
-                y,
-                luma_n,
-                mode,
-                self.sps.strong_intra_smoothing,
-                false,
-                self.sps.log2_ctb,
-                self.sps.log2_min_tb,
-            );
+            for h in 0..halves {
+                intra::predict(
+                    &mut self.pic,
+                    c,
+                    cx,
+                    cy + h * n,
+                    n,
+                    mode,
+                    self.sps.strong_intra_smoothing,
+                    false,
+                    self.sps.log2_ctb,
+                    self.sps.log2_min_tb,
+                );
+            }
         }
     }
 
@@ -2167,48 +2240,60 @@ impl<'a> Dec<'a> {
         x: usize,
         y: usize,
         log2_c: u32,
-        cbf_cb: bool,
-        cbf_cr: bool,
+        cbf_cb: u8,
+        cbf_cr: u8,
         scan: u8,
         mode: u8,
     ) -> Result<()> {
-        let luma_n = (1usize << log2_c) << 1;
+        let mode = if self.pic.chroma_format_idc == 3 {
+            self.pic.info.intra_chroma[self.pic.info.index(x, y)]
+        } else {
+            mode
+        };
+        let (sx, sy) = (self.pic.shift_x(1), self.pic.shift_y(1));
+        let (cx, cy, n) = (x >> sx, y >> sy, 1usize << log2_c);
         let intra = self.pred_mode == PRED_INTRA;
-        if intra {
-            intra::predict(
-                &mut self.pic,
-                1,
-                x,
-                y,
-                luma_n,
-                mode,
-                self.sps.strong_intra_smoothing,
-                false,
-                self.sps.log2_ctb,
-                self.sps.log2_min_tb,
-            );
-        }
-        if cbf_cb {
-            let qp = self.chroma_qp(1);
-            self.residual_block(x, y, log2_c, 1, scan, qp, intra)?;
-        }
-        if intra {
-            intra::predict(
-                &mut self.pic,
-                2,
-                x,
-                y,
-                luma_n,
-                mode,
-                self.sps.strong_intra_smoothing,
-                false,
-                self.sps.log2_ctb,
-                self.sps.log2_min_tb,
-            );
-        }
-        if cbf_cr {
-            let qp = self.chroma_qp(2);
-            self.residual_block(x, y, log2_c, 2, scan, qp, intra)?;
+        let halves = if self.two_chroma_tbs() { 2 } else { 1 };
+        for h in 0..halves {
+            // 4:2:2 codes two chroma transform blocks stacked vertically.
+            let ly = y + (h * n << sy);
+            let cyy = cy + h * n;
+            if intra {
+                intra::predict(
+                    &mut self.pic,
+                    1,
+                    cx,
+                    cyy,
+                    n,
+                    mode,
+                    self.sps.strong_intra_smoothing,
+                    false,
+                    self.sps.log2_ctb,
+                    self.sps.log2_min_tb,
+                );
+            }
+            if cbf_cb & (1 << h) != 0 {
+                let qp = self.chroma_qp(1);
+                self.residual_block(x, ly, log2_c, 1, scan, qp, intra)?;
+            }
+            if intra {
+                intra::predict(
+                    &mut self.pic,
+                    2,
+                    cx,
+                    cyy,
+                    n,
+                    mode,
+                    self.sps.strong_intra_smoothing,
+                    false,
+                    self.sps.log2_ctb,
+                    self.sps.log2_min_tb,
+                );
+            }
+            if cbf_cr & (1 << h) != 0 {
+                let qp = self.chroma_qp(2);
+                self.residual_block(x, ly, log2_c, 2, scan, qp, intra)?;
+            }
         }
         Ok(())
     }
@@ -2290,8 +2375,7 @@ impl<'a> Dec<'a> {
             }
             eprintln!("coeff c{} xy{}:{} log2 {} qp {}\n{}", cidx, x, y, log2_tb, qp, s);
         }
-        let shift = Picture::shift(cidx);
-        let (px, py) = (x >> shift, y >> shift);
+        let (px, py) = (x >> self.pic.shift_x(cidx), y >> self.pic.shift_y(cidx));
         let max = (1i32 << bd) - 1;
         let (pw, ph) = {
             let p = self.pic.plane(cidx);
