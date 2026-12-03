@@ -8,7 +8,7 @@ to prove our output is bit-exact.
 
 | Area | State |
 |---|---|
-| HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, WPP, tiles, SPS and PPS scaling lists, bit exact vs FFmpeg and libde265 |
+| HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, WPP, tiles, SPS and PPS scaling lists, bit exact vs FFmpeg and libde265 |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | HEVC encoder | Not started |
@@ -17,9 +17,9 @@ to prove our output is bit-exact.
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
 a 2x2 tiled 1280x720 stream (2,763,531 samples over 4 frames, zero
-differences), and across a 59-clip regression suite covering B-pyramids,
-wavefront processing, tiles off, CTU sizes 16/32/64, weighted prediction,
-AMP, intra-only, lossless and 10-bit streams.
+differences), and across a 63-clip regression suite covering B-pyramids, 4:2:2
+and 4:4:4 chroma, wavefront processing, tiles off, CTU sizes 16/32/64,
+weighted prediction, AMP, intra-only, lossless, and 8- and 10-bit streams.
 
 ## Layout
 
@@ -158,12 +158,25 @@ sharing a pre-built edge list — building and bucketing ~820k edges cost
 22 ms, more than the parallelism saved. SAO hands each worker an immutable
 snapshot of the deblocked planes and an exclusive destination row range.
 
+**Chroma block order is taken literally from 7.3.8.9.** In a 4:2:2 stream
+both halves of Cb are coded before the first half of Cr, and prediction and
+residual decoding follow the same order. Interleaving the halves keeps the
+arithmetic decoder in step for a few blocks and then desynchronises the whole
+slice, which looks like a filter bug rather than a syntax one: the first
+mismatching transform block is exact and the next one is garbage.
+
+**The DPB is pruned by the reference picture set, not by size.** A picture can
+be decoded long after it was displayed, so evicting the oldest entry whenever
+the buffer fills drops references a later B picture still needs. The decoder
+marks a picture unused exactly when the current RPS stops naming it (C.5.3),
+and keeps RPS entries that only later pictures use.
+
 ## Known gaps
 
 Features that currently return `Unsupported` rather than decoding wrongly:
 
 * PCM sample coding
-* chroma formats other than 4:2:0 (4:2:2, 4:4:4)
+* monochrome (4:0:0) video
 * separate colour planes
 
 Also missing: an encoder, a GPU backend, and SIMD for intra angular

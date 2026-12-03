@@ -395,15 +395,14 @@ impl Decoder {
         pic.poc = poc;
         if !is_rasl(nal_type) && !is_radl(nal_type) {
             self.refs.push(pic.clone());
-            // Keep every decoded picture until the DPB limit is reached.  A
-            // picture can become a reference for a picture that is decoded
-            // later but displayed earlier (B frames), so pruning with the
-            // current picture's RPS would drop references too soon.
-            let dpb = sps.max_dec_pic_buffering.first().copied().unwrap_or(4) as usize;
-            let keep = dpb.max(1) + 1;
-            while self.refs.len() > keep {
-                self.refs.remove(0);
-            }
+            // H.265 C.5.3: a picture stays in the decoded picture buffer
+            // while the current reference picture set names it. The set holds
+            // the pictures this slice uses directly and also the ones only
+            // later pictures use, so testing it keeps every reference that a
+            // picture decoded later still needs.
+            let mut keep: Vec<i32> = lists.rps.clone();
+            keep.push(poc);
+            self.refs.retain(|p| keep.contains(&p.poc));
         }
         pic
     }
@@ -2254,45 +2253,36 @@ impl<'a> Dec<'a> {
         let (cx, cy, n) = (x >> sx, y >> sy, 1usize << log2_c);
         let intra = self.pred_mode == PRED_INTRA;
         let halves = if self.two_chroma_tbs() { 2 } else { 1 };
-        for h in 0..halves {
-            // 4:2:2 codes two chroma transform blocks stacked vertically.
-            let ly = y + (h * n << sy);
-            let cyy = cy + h * n;
-            if intra {
-                intra::predict(
-                    &mut self.pic,
-                    1,
-                    cx,
-                    cyy,
-                    n,
-                    mode,
-                    self.sps.strong_intra_smoothing,
-                    false,
-                    self.sps.log2_ctb,
-                    self.sps.log2_min_tb,
-                );
-            }
-            if cbf_cb & (1 << h) != 0 {
-                let qp = self.chroma_qp(1);
-                self.residual_block(x, ly, log2_c, 1, scan, qp, intra)?;
-            }
-            if intra {
-                intra::predict(
-                    &mut self.pic,
-                    2,
-                    cx,
-                    cyy,
-                    n,
-                    mode,
-                    self.sps.strong_intra_smoothing,
-                    false,
-                    self.sps.log2_ctb,
-                    self.sps.log2_min_tb,
-                );
-            }
-            if cbf_cr & (1 << h) != 0 {
-                let qp = self.chroma_qp(2);
-                self.residual_block(x, ly, log2_c, 2, scan, qp, intra)?;
+        // H.265 7.3.8.9 codes every half of one chroma component before moving
+        // on to the next component, so 4:2:2 emits both Cb blocks first.
+        for c in 1..3usize {
+            let cbf = if c == 1 { cbf_cb } else { cbf_cr };
+            for h in 0..halves {
+                // 4:2:2 codes two chroma transform blocks stacked vertically.
+                let ly = y + (h * n << sy);
+                let cyy = cy + h * n;
+                if intra {
+                    intra::predict(
+                        &mut self.pic,
+                        c,
+                        cx,
+                        cyy,
+                        n,
+                        mode,
+                        self.sps.strong_intra_smoothing,
+                        false,
+                        self.sps.log2_ctb,
+                        self.sps.log2_min_tb,
+                    );
+                }
+                if cbf & (1 << h) != 0 {
+                    let qp = if c == 1 {
+                        self.chroma_qp(1)
+                    } else {
+                        self.chroma_qp(2)
+                    };
+                    self.residual_block(x, ly, log2_c, c, scan, qp, intra)?;
+                }
             }
         }
         Ok(())

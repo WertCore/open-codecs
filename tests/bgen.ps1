@@ -13,7 +13,11 @@ $jobs = @(
   @{ n='bwp';      s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=3:weightp=2:keyint=12:log-level=error'; pf='yuv420p' },
   @{ n='bamp';     s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=3:amp=1:keyint=12:log-level=error'; pf='yuv420p' },
   @{ n='bmix';     s='testsrc2=size=160x120:rate=25:duration=0.4,noise=alls=12:allf=t'; p='bframes=3:b-pyramid=1:keyint=12:log-level=error'; pf='yuv420p' },
-  @{ n='bqp';      s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=4:qp=40:keyint=12:log-level=error'; pf='yuv420p' }
+@{ n='bqp'; s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=4:qp=40:keyint=12:log-level=error'; pf='yuv420p' },
+@{ n='c422'; s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=3:keyint=12:log-level=error'; pf='yuv422p' },
+@{ n='c422p10'; s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=3:keyint=12:log-level=error'; pf='yuv422p10le' },
+@{ n='c444'; s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=3:keyint=12:log-level=error'; pf='yuv444p' },
+@{ n='c444p10'; s='testsrc2=size=128x96:rate=25:duration=0.4'; p='bframes=3:keyint=12:log-level=error'; pf='yuv444p10le' }
 )
 foreach ($j in $jobs) {
   $out = Join-Path $clips ($j.n + '.mp4')
