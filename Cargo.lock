@@ -40,6 +40,18 @@ name = "oc-media"
 version = "0.1.0"
 
 [[package]]
+name = "oc-mft"
+version = "0.1.0"
+dependencies = [
+ "oc-codecs",
+ "oc-hevc",
+ "oc-media",
+ "oc-mp4",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "oc-mp4"
 version = "0.1.0"
 dependencies = [

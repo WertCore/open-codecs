@@ -7,6 +7,7 @@ members = [
     "crates/oc-dshow",
     "crates/oc-media",
     "crates/oc-codecs",
+    "crates/oc-mft",
 ]
 
 [workspace.package]
