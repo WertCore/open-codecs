@@ -41,6 +41,10 @@ Get-File 'https://raw.githubusercontent.com/strukturag/libheif/master/examples/e
 Write-Host 'AAC (FATE) ...'
 Get-File 'https://samples.ffmpeg.org/A-codecs/AAC/ct_faac-adts.aac' (Join-Path $dst 'aac\ct_faac-adts.aac')
 Get-File 'https://samples.ffmpeg.org/A-codecs/AAC/2_aac_error_while_decoding_stream.aac' (Join-Path $dst 'aac\aac_error.aac')
+# MP4/M4A sources are converted to ADTS by tests/corpus.ps1.
+Get-File 'https://samples.ffmpeg.org/A-codecs/AAC/ct_faac.mp4' (Join-Path $dst 'aac\ct_faac.mp4')
+Get-File 'https://samples.ffmpeg.org/A-codecs/AAC/8_Channel_ID.m4a' (Join-Path $dst 'aac\8_Channel_ID.m4a')
+Get-File 'https://samples.ffmpeg.org/A-codecs/AAC/ct_nero-heaac.mp4' (Join-Path $dst 'aac\ct_nero-heaac.mp4')
 
 Write-Host 'WAV (FATE) ...'
 Get-File 'https://samples.ffmpeg.org/A-codecs/24bit/24bit.wav' (Join-Path $dst 'wav\24bit.wav')
