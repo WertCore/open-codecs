@@ -14,7 +14,6 @@ pub struct MiniImage {
     pub item_type: [u8; 4],
     pub width: usize,
     pub height: usize,
-    pub bit_depth: u32,
     pub full_range: bool,
     pub colour_primaries: u16,
     pub transfer: u16,
@@ -125,7 +124,9 @@ pub fn parse(payload: &[u8], payload_start: u64, minor_version: u32) -> Result<M
         let _ = b.flag()?; // chroma_is_vertically_centered
     }
 
-    let bit_depth = if float_flag {
+    // The bit depth is not needed (the HEVC SPS carries it), but the fields
+    // must still be consumed to keep the bit position correct.
+    let _bit_depth = if float_flag {
         let log2 = b.bits(2)? + 4;
         if log2 > 6 {
             return Err("reserved float bit depth in mini box".into());
@@ -218,7 +219,6 @@ pub fn parse(payload: &[u8], payload_start: u64, minor_version: u32) -> Result<M
         item_type,
         width: width as usize,
         height: height as usize,
-        bit_depth,
         full_range,
         colour_primaries,
         transfer,
