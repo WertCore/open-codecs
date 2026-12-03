@@ -80,6 +80,10 @@ picture split into three monochrome slices) is still rejected: it needs
 the rule that a PCM block terminates the CABAC substream context updates while
 skipping the transform, deblocking and SAO for that block. Reconstruct raw
 samples with the right bit depth (Main 10 reads 10-bit PCM values).
+Blocked on a test stream: neither x265 nor the QSV/NVENC/AMF encoders here emit
+PCM blocks (there is no libkvazaar in the bundled FFmpeg), so the bit-exact gate
+cannot be met yet. Revisit once this repository has its own encoder, which can
+splice a PCM block into an all-intra picture.
 
 **1d. PPS extension / range extension. Parsed.** 7.3.2.3.1 is parsed and the
 parts that change reconstruction are applied (`log2_max_transform_skip_block_size`
