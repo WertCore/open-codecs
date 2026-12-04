@@ -13,12 +13,16 @@
 //! name rather than decoded wrongly.
 
 pub mod bitreader;
+pub mod cdf;
 pub mod constants;
 pub mod error;
 pub mod frame;
+pub mod geom;
 pub mod obu;
+pub mod scans;
 pub mod sequence;
 pub mod symbol;
+pub mod tables;
 
 pub use error::{Error, Result};
 pub use frame::{FrameHeader, FrameType};

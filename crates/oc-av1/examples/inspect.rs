@@ -1,0 +1,58 @@
+//! Print the sequence and frame headers of a low-overhead AV1 stream.
+//!
+//! Usage: `cargo run -p oc-av1 --example inspect -- <file.obu>`
+
+fn main() {
+    let path = std::env::args().nth(1).expect("usage: inspect <file.obu>");
+    let data = std::fs::read(&path).expect("read input");
+    let obus = oc_av1::obu::parse_obus(&data).expect("parse OBUs");
+    let mut seq = None;
+    for obu in &obus {
+        println!(
+            "OBU {:?} temporal_id={} spatial_id={} payload={} offset={}",
+            obu.obu_type,
+            obu.temporal_id,
+            obu.spatial_id,
+            obu.payload.len(),
+            obu.offset
+        );
+        match obu.obu_type {
+            oc_av1::ObuType::SequenceHeader => {
+                let s = oc_av1::sequence::parse_sequence_header(obu.payload).unwrap();
+                println!("  seq: {s:#?}");
+                seq = Some(s);
+            }
+            oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
+                let s = seq.as_ref().expect("sequence header first");
+                let f = oc_av1::frame::parse_uncompressed_header(
+                    s,
+                    obu.payload,
+                    obu.temporal_id,
+                    obu.spatial_id,
+                )
+                .unwrap();
+                println!(
+                    "  frame: {}x{} mi={}x{} tiles={}x{} header_bits={} tile_offset={}",
+                    f.frame_width,
+                    f.frame_height,
+                    f.mi_cols,
+                    f.mi_rows,
+                    f.tile_cols,
+                    f.tile_rows,
+                    f.header_bits,
+                    f.header_bits / 8 + 1
+                );
+                println!(
+                    "  q={} lossless={} tx_mode={:?} cdef={} lr={:?} reduced_tx_set={}",
+                    f.base_q_idx,
+                    f.coded_lossless,
+                    f.tx_mode,
+                    f.cdef_bits,
+                    f.frame_restoration_type,
+                    f.reduced_tx_set
+                );
+            }
+            _ => {}
+        }
+    }
+}
