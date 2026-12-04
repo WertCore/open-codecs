@@ -166,7 +166,9 @@ fn region_pairs(header: &FrameHeader, info: &GranuleInfo) -> (u32, u32) {
 /// Decode the quantised spectrum of one granule into 576 signed integers.
 ///
 /// `limit` is the bit position where `part2_3_length` ends; decoding never
-/// reads past it, and a granule whose data is short simply stops early.
+/// reads past it, and a granule whose data is short simply stops early.  The
+/// reader is left on `limit` afterwards: the bits a granule does not spend are
+/// padding its encoder added, and the next granule starts after them.
 pub fn decode_spectrum(
     reader: &mut BitReader,
     header: &FrameHeader,
@@ -178,10 +180,7 @@ pub fn decode_spectrum(
     let big_values = info.big_values as u32;
     let mut index = 0usize;
     let mut pair = 0u32;
-    while pair < big_values {
-        if reader.bit_pos() >= limit {
-            return Some(spectrum);
-        }
+    while pair < big_values && reader.bit_pos() < limit {
         let table = if pair < region0 {
             info.table_select[0]
         } else if pair < region1 {
@@ -223,6 +222,13 @@ pub fn decode_spectrum(
         }
         spectrum[index..index + 4].copy_from_slice(&values);
         index += 4;
+    }
+
+    // Skip whatever padding is left, but never walk off the end of the buffer
+    // when a damaged frame claims more data than it carries.
+    let end = limit.min(reader.bit_pos() + reader.bits_left());
+    if reader.bit_pos() < end {
+        reader.set_bit_pos(end);
     }
     Some(spectrum)
 }

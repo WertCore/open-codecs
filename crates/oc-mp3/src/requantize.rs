@@ -40,9 +40,13 @@ pub fn requantize(
 ) {
     out.fill(0.0);
     let table = pow43();
-    // Mid/side stereo is undone later, per band, so that bands reconstructed
-    // by intensity stereo keep their own scaling.
-    let gain = info.global_gain as i32 - 210;
+    // Mid/side stereo coding raises the energy of both coded channels by a
+    // factor of two, so the encoder drops the gain by two quarter-steps and
+    // the decoder must put that step back.  Undoing it here, rather than in
+    // the stereo stage, keeps every band on the same scale whether it ends up
+    // mid/side decoded or rebuilt by intensity stereo.
+    let ms_step = if header.uses_ms_stereo() { 2 } else { 0 };
+    let gain = info.global_gain as i32 - 210 - ms_step;
     let shift = info.scalefac_scale as i32 + 1;
 
     let mut band = 0usize;
@@ -109,8 +113,14 @@ mod tests {
     use super::*;
     use crate::side_info::BlockType;
 
+    /// A plain stereo frame, so the gain has no mid/side step folded in.
     fn header() -> FrameHeader {
-        FrameHeader::parse(&[0xff, 0xfb, 0x90, 0x64]).unwrap()
+        FrameHeader::parse(&[0xff, 0xfb, 0x90, 0x00]).unwrap()
+    }
+
+    /// The same frame switched to joint stereo with mid/side coding.
+    fn ms_header() -> FrameHeader {
+        FrameHeader::parse(&[0xff, 0xfb, 0x90, 0x60]).unwrap()
     }
 
     #[test]
@@ -163,6 +173,23 @@ mod tests {
         assert!((out[0] - 1.0).abs() < 1e-12);
         // 2^(-8/4) = 1/4
         assert!((out[4] - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mid_side_frames_take_two_quarter_steps_off_the_gain() {
+        let info = GranuleInfo {
+            global_gain: 210,
+            ..Default::default()
+        };
+        let mut spectrum = [0i32; 576];
+        spectrum[0] = 1;
+        let mut plain = [0.0; 576];
+        requantize(&spectrum, &header(), &info, &ScaleFactors::default(), &mut plain);
+        let mut joint = [0.0; 576];
+        requantize(&spectrum, &ms_header(), &info, &ScaleFactors::default(), &mut joint);
+        assert!((plain[0] - 1.0).abs() < 1e-12);
+        // 2^(-2/4) = 1/sqrt(2)
+        assert!((joint[0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
     }
 
     #[test]

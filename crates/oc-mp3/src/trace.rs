@@ -31,6 +31,11 @@ mod imp {
         write(frame, &format!("sub_g{granule}_c{channel}"), data);
     }
 
+    /// Alias-reduced and reordered spectrum, the exact input of the IMDCT.
+    pub fn pre_imdct(frame: u64, granule: usize, channel: usize, data: &[f64]) {
+        write(frame, &format!("pre_g{granule}_c{channel}"), data);
+    }
+
     pub fn scalefactors(frame: u64, granule: usize, channel: usize, factors: &crate::scalefac::ScaleFactors) {
         if target() != Some(frame) {
             return;
@@ -49,6 +54,19 @@ mod imp {
             text,
         );
     }
+
+    /// Record a bit position so a reference decoder's own trace can be lined
+    /// up against ours.  `stage` is `before`, `scf` or `huff`.
+    pub fn bits(frame: u64, granule: usize, channel: usize, stage: &str, position: usize) {
+        if target() != Some(frame) {
+            return;
+        }
+        use std::io::Write;
+        let path = format!("bits_{frame}.txt");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "g{granule} c{channel} {stage} {position}");
+        }
+    }
 }
 
 #[cfg(not(feature = "debug-traces"))]
@@ -60,6 +78,9 @@ mod imp {
     pub fn subband(_frame: u64, _granule: usize, _channel: usize, _data: &[f64]) {}
 
     #[inline(always)]
+    pub fn pre_imdct(_frame: u64, _granule: usize, _channel: usize, _data: &[f64]) {}
+
+    #[inline(always)]
     pub fn scalefactors(
         _frame: u64,
         _granule: usize,
@@ -67,6 +88,9 @@ mod imp {
         _factors: &crate::scalefac::ScaleFactors,
     ) {
     }
+
+    #[inline(always)]
+    pub fn bits(_frame: u64, _granule: usize, _channel: usize, _stage: &str, _position: usize) {}
 }
 
-pub use imp::{scalefactors, spectrum, subband};
+pub use imp::{bits, pre_imdct, scalefactors, spectrum, subband};

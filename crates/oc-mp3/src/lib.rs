@@ -15,9 +15,11 @@
 
 pub mod bands;
 pub mod bitreader;
+pub mod gapless;
 pub mod header;
 pub mod huffman;
 pub mod imdct;
+pub mod imdct_fold;
 pub mod requantize;
 pub mod scalefac;
 pub mod side_info;
@@ -33,6 +35,7 @@ use bitreader::BitReader;
 use header::FrameHeader;
 use scalefac::ScaleFactors;
 use side_info::SideInfo;
+use imdct_fold::Overlap;
 use synthesis::Synthesis;
 
 /// Decoded audio: interleaved samples in `[-1, 1]`.
@@ -41,6 +44,8 @@ pub struct Pcm {
     pub sample_rate: u32,
     pub channels: usize,
     pub samples: Vec<f32>,
+    /// Encoder delay and padding, when the stream records them.
+    pub gapless: Option<gapless::Gapless>,
 }
 
 impl Pcm {
@@ -58,6 +63,22 @@ impl Pcm {
         } else {
             self.frames() as f64 / self.sample_rate as f64
         }
+    }
+
+    /// The samples a player should actually play: the decoded stream with the
+    /// encoder's pre-roll and post-roll removed.  Without gapless metadata this
+    /// is the whole stream.
+    pub fn trimmed(&self) -> &[f32] {
+        let Some(gapless) = self.gapless else {
+            return &self.samples;
+        };
+        let start = (gapless.skip_start() * self.channels).min(self.samples.len());
+        let end = self
+            .samples
+            .len()
+            .saturating_sub(gapless.skip_end() * self.channels)
+            .max(start);
+        &self.samples[start..end]
     }
 }
 
@@ -147,12 +168,27 @@ pub fn next_frame(data: &[u8], from: usize) -> Option<Frame<'_>> {
             // A truncated final frame is still worth decoding.
             return frame_at(data, position, header);
         }
-        let follows_audio = end + 4 > data.len()
-            || FrameHeader::parse(&data[end..]).is_some()
+        // Damaged files can gain or lose a few bytes between frames, so the
+        // next sync word may sit slightly either side of the expected end.
+        // Accepting a frame whose successor is within this window keeps real
+        // audio that a strict equality check would throw away, while still
+        // requiring a parseable header on both sides.
+        let mut follows_audio = end + 4 > data.len()
             || &data[end..end + 3] == b"TAG"
             || &data[end..end + 3] == b"ID3";
+        if !follows_audio {
+            let low = end.saturating_sub(4);
+            let high = (end + 4).min(data.len());
+            follows_audio = (low..high).any(|probe| {
+                probe + 4 <= data.len() && FrameHeader::parse(&data[probe..]).is_some()
+            });
+        }
         if follows_audio {
-            return frame_at(data, position, header);
+            // A frame whose side information will not parse is not a frame at
+            // all; keep scanning rather than ending the stream here.
+            if let Some(frame) = frame_at(data, position, header) {
+                return Some(frame);
+            }
         }
         position += 1;
     }
@@ -166,6 +202,22 @@ fn frame_at(data: &[u8], position: usize, header: FrameHeader) -> Option<Frame<'
         return None;
     }
     let side_info = SideInfo::parse(&header, &data[position + 4 + if header.crc { 2 } else { 0 }..])?;
+    // A random byte pair that happens to look like a header almost always
+    // carries side information claiming far more bits than the frame could
+    // hold even after borrowing the whole bit reservoir.  Rejecting those
+    // keeps a false sync from decoding to noise, while the reservoir slack
+    // leaves every real frame intact.
+    const RESERVOIR_BYTES: usize = 511;
+    let bits_available = (end - position - overhead + RESERVOIR_BYTES) * 8;
+    let bits_claimed: usize = side_info
+        .granules
+        .iter()
+        .flatten()
+        .map(|info| info.part2_3_length as usize)
+        .sum();
+    if bits_claimed > bits_available {
+        return None;
+    }
     Some(Frame {
         offset: position,
         header,
@@ -214,7 +266,7 @@ pub fn frames(data: &[u8]) -> Vec<Frame<'_>> {
 /// frames.  A stream can be fed frame by frame with [`Decoder::decode_frame`],
 /// or in one go with [`decode`].
 pub struct Decoder {
-    overlap: [[f64; 576]; 2],
+    overlap: [Overlap; 2],
     synthesis: [Synthesis; 2],
     previous: [Option<ScaleFactors>; 2],
     reservoir: Vec<u8>,
@@ -227,7 +279,7 @@ pub struct Decoder {
 impl Default for Decoder {
     fn default() -> Self {
         Decoder {
-            overlap: [[0.0; 576]; 2],
+            overlap: [[[0.0; 9]; 32]; 2],
             synthesis: [Synthesis::new(), Synthesis::new()],
             previous: [None, None],
             reservoir: Vec::new(),
@@ -327,6 +379,7 @@ impl Decoder {
                 } else {
                     side.scfsi[channel]
                 };
+                trace::bits(self.decoded_frames, granule, channel, "before", reader.bit_pos());
                 let scf = scalefac::decode(
                     reader,
                     header,
@@ -336,8 +389,10 @@ impl Decoder {
                     intensity,
                 )
                 .ok_or(Error::Malformed("scalefactors are truncated"))?;
+                trace::bits(self.decoded_frames, granule, channel, "scf", reader.bit_pos());
                 let spectrum = huffman::decode_spectrum(reader, header, &info, limit)
                     .ok_or(Error::Malformed("main data is truncated"))?;
+                trace::bits(self.decoded_frames, granule, channel, "huff", reader.bit_pos());
                 requantize::requantize(&spectrum, header, &info, &scf, &mut spectra[channel]);
                 trace::spectrum(self.decoded_frames, granule, channel, &spectra[channel]);
                 trace::scalefactors(self.decoded_frames, granule, channel, &scf);
@@ -360,11 +415,12 @@ impl Decoder {
                 let info = side.granules[granule][channel];
                 imdct::reorder(&mut spectra[channel], header, &info);
                 imdct::alias_reduce(&mut spectra[channel], &info);
+                trace::pre_imdct(self.decoded_frames, granule, channel, &spectra[channel]);
                 let mut subband = [0.0f64; imdct::SUBBAND_SAMPLES];
-                imdct::transform(
+                imdct_fold::transform(
                     &spectra[channel],
-                    header,
-                    &info,
+                    info.block_type,
+                    info.mixed_block,
                     &mut self.overlap[channel],
                     &mut subband,
                 );
@@ -395,11 +451,20 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
     let mut found = frames(data);
     // A leading Xing/Info frame is metadata, not audio: decoding it would emit
     // a granule of silence and shift every following sample.
-    while found.first().is_some_and(is_metadata_frame) {
+    let mut gapless_info = None;
+    while let Some(frame) = found.first().filter(|frame| is_metadata_frame(frame)) {
+        gapless_info = gapless_info.or_else(|| gapless::parse(frame));
         found.remove(0);
     }
     if found.is_empty() {
-        return Err(Error::NoFrames);
+        return Err(match unsupported_layer(data) {
+            Some(layer) => Error::Unsupported(match layer {
+                1 => "MPEG audio Layer I, not Layer III",
+                2 => "MPEG audio Layer II, not Layer III",
+                _ => "not MPEG audio Layer III",
+            }),
+            None => Error::NoFrames,
+        });
     }
     let header = found[0].header;
     let mut decoder = Decoder::new();
@@ -433,7 +498,33 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
         sample_rate: header.sample_rate,
         channels: header.channels,
         samples,
+        gapless: gapless_info,
     })
+}
+
+/// The layer of the first MPEG audio sync word in a buffer, if there is one.
+///
+/// A buffer full of Layer I or Layer II audio has no Layer III frames, so the
+/// only useful thing to report is which layer it actually is.
+pub fn unsupported_layer(data: &[u8]) -> Option<u8> {
+    let mut position = skip_id3v2(data);
+    while position + 4 <= data.len() {
+        if data[position] == 0xff && data[position + 1] & 0xe0 == 0xe0 {
+            let layer = (data[position + 1] >> 1) & 0x3;
+            let version = (data[position + 1] >> 3) & 0x3;
+            // Layer bits count down: `11` is Layer I, `01` is Layer III, and
+            // `00` is reserved.
+            if version != 1 && layer != 0 && layer != 0x1 {
+                return Some(match layer {
+                    0x3 => 1,
+                    0x2 => 2,
+                    _ => 3,
+                });
+            }
+        }
+        position += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -496,5 +587,17 @@ mod tests {
     #[test]
     fn empty_input_has_no_frames() {
         assert!(matches!(decode(&[]), Err(Error::NoFrames)));
+    }
+
+    #[test]
+    fn a_layer_two_stream_is_reported_as_the_wrong_layer() {
+        // `fffd` is MPEG-1 Layer II: a valid sync word, but not Layer III.
+        let mut data = vec![0u8; 64];
+        data[0..4].copy_from_slice(&[0xff, 0xfd, 0x80, 0x04]);
+        assert_eq!(unsupported_layer(&data), Some(2));
+        match decode(&data) {
+            Err(Error::Unsupported(what)) => assert!(what.contains("Layer II")),
+            other => panic!("expected an unsupported-layer error, got {other:?}"),
+        }
     }
 }

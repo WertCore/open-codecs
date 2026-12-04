@@ -1,7 +1,9 @@
 //! Mid/side and intensity stereo.
 //!
 //! Both operate on the requantised spectrum before the IMDCT.  Mid/side
-//! reconstructs `L = (M + S) / sqrt(2)`, `R = (M - S) / sqrt(2)`.  Intensity
+//! reconstructs `L = M + S` and `R = M - S`: the `1/sqrt(2)` a naive reading of
+//! the formula suggests is already folded into the two quarter-step gain
+//! reduction that requantisation applies to every mid/side frame.  Intensity
 //! stereo only codes the left channel: the right channel is rebuilt from it
 //! with a panning ratio taken from the right channel's scalefactors, and those
 //! bands must not be mid/side decoded as well.
@@ -21,8 +23,6 @@ static IS_TABLE: [[f64; 7]; 2] = [
     [1.0, 0.788675135, 0.633974596, 0.5, 0.366025404, 0.211324865, 0.0],
 ];
 
-const ISQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
-
 /// Apply whichever stereo tools the frame enables.
 pub fn process(
     left: &mut [f64; 576],
@@ -37,8 +37,8 @@ pub fn process(
             for index in 0..576 {
                 let middle = left[index];
                 let side = right[index];
-                left[index] = (middle + side) * ISQRT2;
-                right[index] = (middle - side) * ISQRT2;
+                left[index] = middle + side;
+                right[index] = middle - side;
             }
         }
         return;
@@ -119,8 +119,8 @@ fn mid_side_band(left: &mut [f64], right: &mut [f64]) {
     for index in 0..left.len() {
         let middle = left[index];
         let side = right[index];
-        left[index] = (middle + side) * ISQRT2;
-        right[index] = (middle - side) * ISQRT2;
+        left[index] = middle + side;
+        right[index] = middle - side;
     }
 }
 
@@ -159,16 +159,16 @@ mod tests {
     }
 
     #[test]
-    fn mid_side_undoes_the_sqrt_two() {
+    fn mid_side_adds_and_subtracts_the_side_channel() {
         let header = header(0x02);
         let info = GranuleInfo::default();
         let mut left = [0.0; 576];
         let mut right = [0.0; 576];
-        left[0] = std::f64::consts::SQRT_2;
-        right[0] = 0.0;
+        left[0] = 1.0;
+        right[0] = 0.5;
         process(&mut left, &mut right, &header, &info, &ScaleFactors::default());
-        assert!((left[0] - 1.0).abs() < 1e-12);
-        assert!((right[0] - 1.0).abs() < 1e-12);
+        assert!((left[0] - 1.5).abs() < 1e-12);
+        assert!((right[0] - 0.5).abs() < 1e-12);
     }
 
     #[test]

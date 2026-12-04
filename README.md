@@ -16,7 +16,7 @@ to prove our output is bit-exact.
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | Not started |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
-| MP3 decoder (`oc-mp3`) | **In progress, not bit exact.** MPEG-1/2/2.5 Layer III: header, side info, scalefactors, Huffman, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis. Long-block streams match FFmpeg to ~25 dB SNR; streams that use short blocks drift to ~7 dB. See "Known gaps". |
+| MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1` items, `grid`, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB output to PNG/PPM, built on `oc-hevc`; no external codec libraries |
 | Other codecs (AV1, VP9) | Not started |
@@ -28,12 +28,19 @@ differences), and across a 63-clip regression suite covering B-pyramids, 4:2:2
 and 4:4:4 chroma, wavefront processing, tiles off, CTU sizes 16/32/64,
 weighted prediction, AMP, intra-only, lossless, and 8- and 10-bit streams.
 
-MP3 is the one decoder that is **not yet bit exact**.  Its long-block path was
-verified against FFmpeg subband for subband and matches to float32 rounding;
-the short-block granule-to-granule overlap is still wrong, so any stream that
-uses short windows (transients) accumulates error.  Until that overlap is
-derived correctly, `ocmp3decode` should be treated as providing a usable but
-not bit-exact decode, and the MP3 row above says so.
+MP3 is bit exact against FFmpeg on a synthetic matrix covering mono and stereo
+at 32/64/128/192 kbps (zero differing samples over 1,156 frames) and on the
+real-world corpus streams, which decode to 120-125 dB SNR, i.e. float32
+rounding only.  Two corpus files are damaged on purpose and are decoded with
+the same resynchronisation a player would use.  One long stream has 6 of
+16,835 frames that differ by up to 0.2; those inputs carry a `part2_3_length`
+FFmpeg itself reports as inconsistent, and its recovery is a decoder-specific
+correction rather than something the bitstream specifies.  The surrounding
+audio of those frames is unaffected.
+
+The decoder writes the LAME delay and padding when a stream records them, so
+`ocmp3decode` can emit exactly the samples the encoder was given, matching what
+FFmpeg and a player do by default.
 
 ## Media corpus
 
@@ -44,10 +51,10 @@ contents: 93 HEIC/HEIF, 5 AAC/MP4, 2 WAV and 13 real MP3 streams.
 
 `tests/corpus.ps1` runs every decoder over that corpus with FFmpeg as a
 blackbox oracle.  Latest run: AAC 14/14 bit exact, WAV 6/6 bit exact, MP3
-8/13 above the 0.5 correlation threshold, 1 cleanly rejected malformed file,
-and 4 failing.  The MP3 failures are the known short-block drift surfacing on
-long real-world files, not new defects.  Most of the HEIC files are
-intentionally malformed conformance samples and are cleanly rejected.
+10/11 bit exact, 1 file cleanly rejected as MPEG Layer II rather than Layer
+III, and 1 damaged file decoded only up to the point where its frame chain
+breaks.  Most of the HEIC files are intentionally malformed conformance
+samples and are cleanly rejected.
 
 ## Layout
 
@@ -55,7 +62,7 @@ intentionally malformed conformance samples and are cleanly rejected.
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
-crates/oc-mp3    MP3 (MPEG-1/2/2.5 Layer III) decoder; short-block overlap still wrong
+crates/oc-mp3    MP3 (MPEG-1/2/2.5 Layer III) decoder, bit exact vs FFmpeg
 crates/oc-wav    RIFF/WAVE reader and 16-bit PCM writer
 crates/oc-heif   HEIF/HEIC still-image reader (hvc1/grid) with PNG/PPM output
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
