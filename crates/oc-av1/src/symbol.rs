@@ -1,0 +1,207 @@
+//! The AV1 symbol decoder (section 8.2): a range decoder with adaptive
+//! multi-symbol cumulative distribution functions.
+
+use crate::bitreader::BitReader;
+use crate::constants::floor_log2;
+use crate::error::{Error, Result};
+
+const EC_PROB_SHIFT: u32 = 6;
+const EC_MIN_PROB: u32 = 4;
+const CDF_PROB_TOP: u32 = 1 << 15;
+
+/// A CDF array: `N` cumulative entries followed by an adaptation counter.
+pub type Cdf = [u16];
+
+pub struct SymbolDecoder<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    value: u32,
+    range: u32,
+    max_bits: i32,
+    /// Frame-level `disable_cdf_update`.
+    pub disable_cdf_update: bool,
+}
+
+impl<'a> SymbolDecoder<'a> {
+    /// `init_symbol(sz)`: the tile bytes are the whole input.
+    pub fn new(data: &'a [u8]) -> Result<Self> {
+        let sz = data.len();
+        let mut br = BitReader::new(data);
+        let num_bits = ((sz * 8) as u32).min(15);
+        let buf = br.u(num_bits)?;
+        let padded = buf << (15 - num_bits);
+        let value = (CDF_PROB_TOP - 1) ^ padded;
+        Ok(Self {
+            data,
+            bit_pos: br.position(),
+            value,
+            range: CDF_PROB_TOP,
+            max_bits: (sz as i32) * 8 - 15,
+            disable_cdf_update: false,
+        })
+    }
+
+    pub fn position(&self) -> usize {
+        self.bit_pos
+    }
+
+    fn read_bits(&mut self, n: u32) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut value = 0u32;
+        for _ in 0..n {
+            let byte = self.data[self.bit_pos >> 3];
+            let shift = 7 - (self.bit_pos & 7);
+            value = (value << 1) | ((byte >> shift) & 1) as u32;
+            self.bit_pos += 1;
+        }
+        Ok(value)
+    }
+
+    /// `read_symbol(cdf)`: decode one symbol and adapt the CDF in place.
+    pub fn read_symbol(&mut self, cdf: &mut Cdf) -> u8 {
+        let n = cdf.len() - 1;
+        let mut cur = self.range;
+        let mut symbol: usize = 0;
+        let mut prev;
+        loop {
+            prev = cur;
+            let f = CDF_PROB_TOP - cdf[symbol] as u32;
+            cur = ((self.range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT);
+            cur += EC_MIN_PROB * (n as u32 - symbol as u32 - 1);
+            if self.value >= cur {
+                break;
+            }
+            symbol += 1;
+            if symbol >= n {
+                // The final CDF entry always terminates the loop.
+                prev = 0;
+                cur = 0;
+                break;
+            }
+        }
+
+        self.range = prev - cur;
+        self.value -= cur;
+
+        let bits = 15 - floor_log2(self.range);
+        self.range <<= bits;
+        let num_bits = bits.min(self.max_bits.max(0) as u32);
+        let new_data = self.read_bits(num_bits).unwrap_or(0);
+        let padded = new_data << (bits - num_bits);
+        self.value = padded ^ (((self.value + 1) << bits) - 1);
+        self.max_bits -= bits as i32;
+
+        if !self.disable_cdf_update {
+            update_cdf(cdf, symbol);
+        }
+        symbol as u8
+    }
+
+    /// `read_bool()`: a pseudo-raw bit with equal probability.
+    pub fn read_bool(&mut self) -> u8 {
+        let mut cdf: [u16; 3] = [1 << 14, 1 << 15, 0];
+        self.read_symbol(&mut cdf)
+    }
+
+    /// `read_literal(n)`: n arithmetic-coded bits, high bit first.
+    pub fn read_literal(&mut self, n: u32) -> u32 {
+        let mut x = 0u32;
+        for _ in 0..n {
+            x = (x << 1) | self.read_bool() as u32;
+        }
+        x
+    }
+
+    /// `read_signed_literal(n)`: a literal plus a sign bit.
+    pub fn read_signed_literal(&mut self, n: u32) -> i32 {
+        let value = self.read_literal(n) as i32;
+        if self.read_bool() != 0 {
+            -value
+        } else {
+            value
+        }
+    }
+
+    /// `exit_symbol()`: consume the trailing padding and verify it.
+    pub fn exit_symbol(&mut self) -> Result<()> {
+        if self.max_bits < -14 {
+            return Err(Error::Invalid("symbol decoder overran the tile"));
+        }
+        let trailing = self.bit_pos as isize - 15.min(self.max_bits + 15) as isize;
+        let advance = self.max_bits.max(0) as usize;
+        self.bit_pos += advance;
+        let end = self.bit_pos;
+        if trailing >= 0 && (trailing as usize) < self.data.len() * 8 {
+            let byte = self.data[trailing as usize >> 3];
+            let bit = (byte >> (7 - (trailing as usize & 7))) & 1;
+            if bit != 1 {
+                return Err(Error::Invalid("tile trailing bit is zero"));
+            }
+            let mut pos = trailing as usize + 1;
+            while pos < end {
+                let b = (self.data[pos >> 3] >> (7 - (pos & 7))) & 1;
+                if b != 0 {
+                    return Err(Error::Invalid("non-zero tile padding bit"));
+                }
+                pos += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `update_cdf()`: move the decoded symbol's cumulative probability toward the
+/// extremes at a rate that slows as the counter saturates.
+pub fn update_cdf(cdf: &mut Cdf, symbol: usize) {
+    let n = cdf.len() - 1;
+    let count = cdf[n];
+    let rate = 3
+        + (count > 15) as u32
+        + (count > 31) as u32
+        + floor_log2(n as u32).min(2);
+    let mut tmp = 0u32;
+    for i in 0..n.saturating_sub(1) {
+        if i == symbol {
+            tmp = CDF_PROB_TOP;
+        }
+        let value = cdf[i] as u32;
+        if tmp < value {
+            cdf[i] = (value - ((value - tmp) >> rate)) as u16;
+        } else {
+            cdf[i] = (value + ((tmp - value) >> rate)) as u16;
+        }
+    }
+    cdf[n] += (cdf[n] < 32) as u16;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_and_bool_bits() {
+        // 0x80 0x00 -> init value 0x3fff; two read_bool() calls yield 1, 0.
+        let data = [0x80u8, 0x00];
+        let mut sd = SymbolDecoder::new(&data).unwrap();
+        assert_eq!(sd.read_bool(), 1);
+        assert_eq!(sd.read_bool(), 0);
+    }
+
+    #[test]
+    fn literal_is_high_bit_first() {
+        let data = [0x80u8, 0x00];
+        let mut sd = SymbolDecoder::new(&data).unwrap();
+        assert_eq!(sd.read_literal(2), 0b10);
+    }
+
+    #[test]
+    fn cdf_update_pushes_toward_symbol() {
+        let mut cdf: [u16; 3] = [1 << 14, 1 << 15, 0];
+        let before = cdf[0];
+        update_cdf(&mut cdf, 0);
+        assert!(cdf[0] > before);
+        assert_eq!(cdf[2], 1);
+    }
+}

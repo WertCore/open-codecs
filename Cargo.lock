@@ -3,11 +3,22 @@
 version = 3
 
 [[package]]
+name = "oc-aac"
+version = "0.1.0"
+
+[[package]]
+name = "oc-av1"
+version = "0.1.0"
+
+[[package]]
 name = "oc-cli"
 version = "0.1.0"
 dependencies = [
+ "oc-aac",
+ "oc-heif",
  "oc-hevc",
  "oc-mp4",
+ "oc-wav",
 ]
 
 [[package]]
@@ -29,6 +40,14 @@ dependencies = [
  "oc-mp4",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "oc-heif"
+version = "0.1.0"
+dependencies = [
+ "oc-hevc",
+ "oc-mp4",
 ]
 
 [[package]]
@@ -57,6 +76,10 @@ version = "0.1.0"
 dependencies = [
  "oc-hevc",
 ]
+
+[[package]]
+name = "oc-wav"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"
