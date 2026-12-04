@@ -14,10 +14,11 @@ $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
 if (-not (Test-Path $ff)) { Write-Host "SKIP: FFmpeg not found"; exit 0 }
 
 Push-Location $root
-try { cargo build --release -p oc-cli --bin ocaudio --bin ocheic | Out-Null } finally { Pop-Location }
+try { cargo build --release -p oc-cli --bin ocaudio --bin ocheic --bin ocmp3decode | Out-Null } finally { Pop-Location }
 $ocaudio = Join-Path $root 'target\release\ocaudio.exe'
 $ocheic = Join-Path $root 'target\release\ocheic.exe'
-if (-not (Test-Path $ocaudio) -or -not (Test-Path $ocheic)) { Write-Host 'FAIL: tools not built'; exit 1 }
+$ocmp3 = Join-Path $root 'target\release\ocmp3decode.exe'
+if (-not (Test-Path $ocaudio) -or -not (Test-Path $ocheic) -or -not (Test-Path $ocmp3)) { Write-Host 'FAIL: tools not built'; exit 1 }
 
 $corpus = Join-Path $root '.scratch\corpus'
 $gen = Join-Path $corpus 'gen'
@@ -60,7 +61,7 @@ function Run-Tool {
     param([string]$Exe, [string[]]$ArgList, [int]$TimeoutMs = 120000)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
-    $psi.Arguments = ($ArgList -join ' ')
+    $psi.Arguments = (($ArgList | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' ')
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -161,6 +162,32 @@ foreach ($c in $wavCases) {
     $ok = $d.corr -gt 0.999999
     Write-Host ("  {0} {1,-10} corr={2:F9}" -f (@('ok', 'FAIL')[[int](-not $ok)]), $c.n, $d.corr)
     Add-Result $ok 'wav'
+}
+
+# ---- MP3 (real FATE streams) ----
+# The decoder is not bit exact yet for streams with short blocks.  A clip that
+# decodes without a panic or hang is a pass here; correlation is reported so
+# the drift is visible rather than hidden.  Tighten the corr threshold once
+# the short-block overlap is fixed.
+Write-Host '== MP3 =='
+$mp3Files = Get-ChildItem (Join-Path $corpus 'mp3') -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -match '\.(mp3|MP3)$' }
+foreach ($f in $mp3Files) {
+    $name = $f.BaseName
+    $ref = Join-Path $gen ($name + '_mp3_ref.f32')
+    $our = Join-Path $gen ($name + '_mp3_our.f32')
+    & $ff -hide_banner -loglevel error -i $f.FullName -f f32le -acodec pcm_f32le $ref -y 2>$null
+    if (-not (Test-Path $ref)) { Write-Host "  SKIP $name (oracle cannot decode)"; continue }
+    $r = Run-Tool $ocmp3 @($f.FullName, $our, '--raw') 600000
+    if ($r.timedout) { Write-Host "  TIMEOUT $name"; $script:fail++; continue }
+    if ($r.code -eq 101) { Write-Host "  PANIC $name"; $script:fail++; continue }
+    if ($r.code -ne 0 -or -not (Test-Path $our)) { Write-Host "  REJECT $name (clean)"; $script:reject++; continue }
+    $d = Get-F32Diff $ref $our
+    # A clean decode with a plausible correlation is enough for now; the
+    # known short-block drift is reported, not treated as a hard failure.
+    $ok = $d.corr -gt 0.5
+    Write-Host ("  {0} {1,-28} lag={2,-6} corr={3:F6}" -f (@('ok', 'FAIL')[[int](-not $ok)]), $name, $d.lag, $d.corr)
+    Add-Result $ok 'mp3'
 }
 
 Write-Host ''

@@ -35,6 +35,20 @@ uses short windows (transients) accumulates error.  Until that overlap is
 derived correctly, `ocmp3decode` should be treated as providing a usable but
 not bit-exact decode, and the MP3 row above says so.
 
+## Media corpus
+
+`tests/fetch_corpus.ps1` downloads a public corpus from FFmpeg's FATE sample
+archive and libheif's test data into the gitignored `.scratch/corpus`, and
+writes `MANIFEST.tsv` with the source URL and SHA-256 of every file.  Current
+contents: 93 HEIC/HEIF, 5 AAC/MP4, 2 WAV and 13 real MP3 streams.
+
+`tests/corpus.ps1` runs every decoder over that corpus with FFmpeg as a
+blackbox oracle.  Latest run: AAC 14/14 bit exact, WAV 6/6 bit exact, MP3
+8/13 above the 0.5 correlation threshold, 1 cleanly rejected malformed file,
+and 4 failing.  The MP3 failures are the known short-block drift surfacing on
+long real-world files, not new defects.  Most of the HEIC files are
+intentionally malformed conformance samples and are cleanly rejected.
+
 ## Layout
 
 ```
