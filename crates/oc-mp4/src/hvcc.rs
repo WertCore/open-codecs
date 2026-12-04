@@ -185,13 +185,27 @@ pub struct SampleEntry {
     pub pasp: Option<(u32, u32)>,
     pub btrt: Option<(u32, u32, u32)>,
     pub compressor: String,
+    /// Audio sample rate, as a 16.16 fixed point value from an `mp4a` entry.
+    pub sample_rate: Option<u32>,
+    /// Number of channels from an `mp4a` entry.
+    pub channels: Option<u16>,
+    /// Bytes per audio frame from an `mp4a` entry (or the `esds` decoder config).
+    pub frame_size: Option<u16>,
+    /// Bits per audio sample from an `mp4a` entry.
+    pub bits_per_sample: Option<u16>,
+    /// The `esds` decoder-specific info, when the entry carries one.
+    pub esds: Option<Vec<u8>>,
 }
 
 impl SampleEntry {
     pub fn parse(data: &[u8]) -> Result<SampleEntry> {
         let mut b = Buf::new(data);
+        let entry_type = b.fourcc()?;
+        if entry_type == *b"mp4a" || entry_type == *b".mp3" || entry_type == *b"mp3 " {
+            return SampleEntry::parse_audio(entry_type, data);
+        }
         let mut entry = SampleEntry {
-            fourcc: b.fourcc()?,
+            fourcc: entry_type,
             ..Default::default()
         };
         b.skip(6)?;
@@ -250,7 +264,140 @@ impl SampleEntry {
         Ok(entry)
     }
 
+    /// Parse an audio sample entry.  ISO/IEC 14496-12 gives these a 28-byte
+    /// fixed part after the 8-byte box header, unlike the 70-byte visual
+    /// sample entries above.  `data` starts at the fourcc (the caller has
+    /// already stripped the size field):
+    ///
+    /// ```text
+    /// format[4] reserved[6] data_reference_index[2]
+    /// version[2] revision[2] vendor[4]
+    /// channelcount[2] samplesize[2] compression_id[2] packet_size[2]
+    /// samplerate[4]   (16.16 fixed point)
+    /// ```
+    fn parse_audio(fourcc: [u8; 4], data: &[u8]) -> Result<SampleEntry> {
+        let mut b = Buf::new(data);
+        b.skip(4)?; // format, already peeked
+        b.skip(6)?;
+        b.skip(2)?; // data_reference_index
+        b.skip(8)?; // version, revision, vendor
+        let channels = b.u16()?;
+        let bits_per_sample = b.u16()?;
+        b.skip(4)?; // compression id, packet size
+        let rate = b.u32()?;
+        let mut entry = SampleEntry {
+            fourcc,
+            channels: Some(channels),
+            bits_per_sample: Some(bits_per_sample),
+            sample_rate: Some(rate),
+            ..Default::default()
+        };
+        // Children start after the 32 bytes consumed above (4 format + 28).
+        let mut children = Buf::new(data);
+        children.skip(32)?;
+        for (typ, payload) in child_boxes(children.rest()) {
+            match &typ {
+                b"esds" => {
+                    // Keep the raw descriptor chain: callers that need the
+                    // AudioSpecificConfig can walk it themselves.
+                    entry.esds = Some(payload.to_vec());
+                }
+                b"btrt" => {
+                    if payload.len() >= 12 {
+                        let mut pb = Buf::new(payload);
+                        entry.btrt = Some((pb.u32()?, pb.u32()?, pb.u32()?));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(entry)
+    }
+
     pub fn codec_name(&self) -> String {
         fourcc(&self.fourcc)
     }
+
+    /// True when this entry describes MPEG audio.
+    pub fn is_mpeg_audio(&self) -> bool {
+        matches!(&self.fourcc, b"mp4a" | b".mp3" | b"mp3 ")
+    }
+
+    /// Sample rate in Hz, from the 16.16 fixed point entry field.
+    pub fn sample_rate_hz(&self) -> Option<u32> {
+        self.sample_rate.map(|rate| rate >> 16)
+    }
 }
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    /// Build a minimal `mp4a` sample entry: 8-byte box header plus the 28-byte
+    /// audio fixed part, followed by an optional `esds` child.
+    fn audio_entry(children: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"mp4a");
+        out.extend_from_slice(&[0u8; 6]); // reserved
+        out.extend_from_slice(&1u16.to_be_bytes()); // data reference index
+        out.extend_from_slice(&[0u8; 8]); // version, revision, vendor
+        out.extend_from_slice(&2u16.to_be_bytes()); // channels
+        out.extend_from_slice(&16u16.to_be_bytes()); // bits per sample
+        out.extend_from_slice(&[0u8; 4]); // compression id, packet size
+        out.extend_from_slice(&0xac44_0000u32.to_be_bytes()); // 44100 Hz
+        out.extend_from_slice(children);
+        out
+    }
+
+    #[test]
+    fn parses_an_mp4a_audio_entry() {
+        let entry = SampleEntry::parse(&audio_entry(&[])).unwrap();
+        assert!(entry.is_mpeg_audio());
+        assert_eq!(entry.sample_rate_hz(), Some(44100));
+        assert_eq!(entry.channels, Some(2));
+        assert_eq!(entry.bits_per_sample, Some(16));
+    }
+
+    #[test]
+    fn finds_the_decoder_specific_info_in_esds() {
+        // esds box: size, type, version/flags, then ES_Descriptor (0x03)
+        // containing DecoderConfigDescriptor (0x04) containing DSI (0x05).
+        let dsi = [0x12, 0x10];
+        // DecoderConfigDescriptor payload: object type, stream type, buffer
+        // size, max/avg bitrate, then the DSI tag.
+        let mut dec_payload = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        dec_payload.push(0x05);
+        dec_payload.push(2);
+        dec_payload.extend_from_slice(&dsi);
+        let mut dec = vec![0x04, dec_payload.len() as u8];
+        dec.extend_from_slice(&dec_payload);
+        // ES_Descriptor payload: 3-byte header then the decoder config.
+        let mut es_payload = vec![0, 1, 0];
+        es_payload.extend_from_slice(&dec);
+        let mut descriptors = vec![0x03, es_payload.len() as u8];
+        descriptors.extend_from_slice(&es_payload);
+        let mut esds = Vec::new();
+        esds.extend_from_slice(b"esds");
+        esds.extend_from_slice(&[0, 0, 0, 0]);
+        esds.extend_from_slice(&descriptors);
+        // The caller of SampleEntry::parse supplies children without the
+        // enclosing length, so build the box here for child_boxes to find.
+        let mut boxed = Vec::new();
+        boxed.extend_from_slice(&(esds.len() as u32).to_be_bytes());
+        boxed.extend_from_slice(&esds);
+        let entry = SampleEntry::parse(&audio_entry(&boxed)).unwrap();
+        assert!(entry.esds.is_some());
+        assert!(entry.esds.as_ref().unwrap().len() > 4);
+    }
+
+    #[test]
+    fn a_visual_entry_is_not_confused_for_audio() {
+        let mut data = vec![0u8; 8 + 78];
+        data[4..8].copy_from_slice(b"hvc1");
+        let mut entry = SampleEntry::parse(&data).unwrap();
+        assert!(!entry.is_mpeg_audio());
+        entry.fourcc = *b"mp4a";
+        assert!(entry.is_mpeg_audio());
+    }
+}
+
