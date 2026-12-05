@@ -1,0 +1,17 @@
+[package]
+name = "oc-mp3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency free MPEG-1/2/2.5 Layer III (MP3) decoder"
+
+[lib]
+name = "oc_mp3"
+path = "src/lib.rs"
+
+[features]
+# Write intermediate buffers to disk for comparison with a reference decoder.
+debug-traces = []
+
+[dependencies]

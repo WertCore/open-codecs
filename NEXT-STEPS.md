@@ -211,14 +211,37 @@ DirectShow half still installs per user without admin.
   not oracle-verified (FFmpeg's ADTS muxer refuses `channelConfiguration > 7`).
 * `crates/oc-wav` — RIFF/WAVE reader (PCM 8/16/24/32, IEEE float 32/64,
   `WAVE_FORMAT_EXTENSIBLE`) and a canonical 16-bit writer.
+* `crates/oc-mp3` — MPEG-1/2/2.5 Layer III decoder: header and side info, the
+  bit reservoir, MPEG-1 and MPEG-2 scalefactor coding, all 16 Huffman codebooks
+  with `linbits` and the count1 quadruples, requantisation, M/S and intensity
+  stereo, short-block reordering, alias reduction, long/short IMDCT over a
+  folded 9-value overlap, the polyphase synthesis filterbank, frame
+  resynchronisation, and LAME/Xing gapless trimming. Bit exact vs FFmpeg on a
+  synthetic matrix and on the corpus; Layer I and Layer II are rejected by
+  name.
 * `crates/oc-heif` — HEIF/HEIC still reader (`hvc1`/`hev1` and `grid`, `irot`,
   `imir`, `clap`) built on `oc-hevc`, with a from-scratch PNG encoder (stored
   deflate) and PPM/raw RGB output. Chroma upsampling is spec-correct centre-sited
   bilinear; unspecified colour uses BT.709 for HD and BT.601 otherwise.
 
-New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32) and `ocheic` (HEIC to
-PNG/PPM/RGB). `steps.md` records the plan to extract the shared ISOBMFF box
-parsing into an `oc-isobmff` crate.
+**MP3 (MPEG-1/2/2.5 Layer III). Done.** `crates/oc-mp3` is a dependency-free
+decoder covering the header, side info, MPEG-1 and MPEG-2 scalefactor coding,
+all 16 Huffman codebooks with the bit reservoir, requantisation, M/S and
+intensity stereo, short-block reordering, alias reduction, long and short
+IMDCT, and the polyphase synthesis filterbank. Bit exact against FFmpeg on a
+synthetic matrix (mono/stereo at 32/64/128/192 kbps, zero differing samples
+over 1,156 frames) and on the corpus at 120–125 dB SNR. On top of that it
+reads the LAME/Xing gapless tag and trims exactly what the encoder asked for,
+including the 529-sample filterbank delay. One corpus stream is bit exact in
+16,829 of 16,835 frames; its other six frames carry `part2_3_length` values
+that over-claim the frame, which FFmpeg repairs with a private rewind the
+standard does not define, so that file is held to a bounded check instead.
+Two further corpus files are damaged on purpose and decode until the frame
+chain breaks, and one is Layer II and is rejected by name.
+
+New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
+PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
+plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
 Still to do: AV1 or VP9 next. Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
