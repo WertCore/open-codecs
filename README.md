@@ -32,15 +32,20 @@ MP3 is bit exact against FFmpeg on a synthetic matrix covering mono and stereo
 at 32/64/128/192 kbps (zero differing samples over 1,156 frames) and on the
 real-world corpus streams, which decode to 120-125 dB SNR, i.e. float32
 rounding only.  Two corpus files are damaged on purpose and are decoded with
-the same resynchronisation a player would use.  One long stream has 6 of
-16,835 frames that differ by up to 0.2; those inputs carry a `part2_3_length`
-FFmpeg itself reports as inconsistent, and its recovery is a decoder-specific
-correction rather than something the bitstream specifies.  The surrounding
-audio of those frames is unaffected.
+the same resynchronisation a player would use.  One long stream is bit exact in
+16,829 of its 16,835 frames; the other six each carry four `part2_3_length`
+values claiming roughly 12,000 bits from a frame that holds about 7,100, which
+FFmpeg repairs with its own `overread` rewind.  The standard does not define
+that repair, so those six frames are decoded from the bits that are actually
+present.  The file still correlates at 1.000000 and 0.01% of its 38.8M samples
+move, so it is held to a bounded error rather than bit exactness.
 
 The decoder writes the LAME delay and padding when a stream records them, so
 `ocmp3decode` can emit exactly the samples the encoder was given, matching what
-FFmpeg and a player do by default.
+FFmpeg and a player do by default.  The 529-sample synthesis filterbank delay
+is added on top of the encoder delay on the way in and subtracted from the
+padding on the way out, which is why both halves of the tag are carried
+through.
 
 ## Media corpus
 
@@ -50,11 +55,13 @@ writes `MANIFEST.tsv` with the source URL and SHA-256 of every file.  Current
 contents: 93 HEIC/HEIF, 5 AAC/MP4, 2 WAV and 13 real MP3 streams.
 
 `tests/corpus.ps1` runs every decoder over that corpus with FFmpeg as a
-blackbox oracle.  Latest run: AAC 14/14 bit exact, WAV 6/6 bit exact, MP3
-10/11 bit exact, 1 file cleanly rejected as MPEG Layer II rather than Layer
-III, and 1 damaged file decoded only up to the point where its frame chain
-breaks.  Most of the HEIC files are intentionally malformed conformance
-samples and are cleanly rejected.
+blackbox oracle.  Latest run: **pass=36 reject=89 fail=0** — AAC 14/14 bit
+exact, WAV 6/6 bit exact, and of the 13 MP3 streams, 10 are bit exact, 1 is
+cleanly rejected as MPEG Layer II rather than Layer III, 1 corrupt-bitstream
+stream meets the bounded-error check above, and 2 are damaged on purpose and
+decode only up to the point where their frame chain breaks.  Most of the HEIC
+files are intentionally malformed conformance samples and are cleanly
+rejected.
 
 ## Layout
 
