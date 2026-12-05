@@ -4,7 +4,7 @@
 use crate::constants::*;
 use crate::error::Result;
 use crate::tables::*;
-use crate::transform::{clip3, round2};
+use crate::transform::{clip3, round2, round2_signed};
 
 /// A mutable prediction target: the three colour planes.
 pub type Planes = [Vec<u16>; 3];
@@ -429,4 +429,59 @@ fn sm_weights(log2: usize) -> &'static [i32] {
         5 => &SM_WEIGHTS_TX_32X32,
         _ => &SM_WEIGHTS_TX_64X64,
     }
+}
+
+/// `predict_chroma_from_luma` (section 7.11.4).
+#[allow(clippy::too_many_arguments)]
+pub fn predict_chroma_from_luma(
+    planes: &mut Planes,
+    plane: usize,
+    start_x: usize,
+    start_y: usize,
+    tx_sz: usize,
+    alpha_u: i32,
+    alpha_v: i32,
+    max_luma_w: usize,
+    max_luma_h: usize,
+    bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    luma_stride: usize,
+    chroma_stride: usize,
+) -> Result<()> {
+    use crate::geom::{tx_h, tx_h_log2, tx_w, tx_w_log2};
+    let w = tx_w(tx_sz);
+    let h = tx_h(tx_sz);
+    let subx = if subsampling_x { 1 } else { 0 };
+    let suby = if subsampling_y { 1 } else { 0 };
+    let alpha = if plane == 1 { alpha_u } else { alpha_v };
+    let mut l = vec![0i32; w * h];
+    let mut luma_avg = 0i32;
+    let max_luma_w = max_luma_w.saturating_sub(1 << subx);
+    let max_luma_h = max_luma_h.saturating_sub(1 << suby);
+    for i in 0..h {
+        let luma_y = ((start_y + i) << suby).min(max_luma_h);
+        for j in 0..w {
+            let luma_x = ((start_x + j) << subx).min(max_luma_w);
+            let mut t = 0i32;
+            for dy in 0..=suby {
+                for dx in 0..=subx {
+                    t += planes[0][(luma_y + dy) * luma_stride + (luma_x + dx)] as i32;
+                }
+            }
+            let v = t << (3 - subx - suby);
+            l[i * w + j] = v;
+            luma_avg += v;
+        }
+    }
+    luma_avg = round2(luma_avg, (tx_w_log2(tx_sz) + tx_h_log2(tx_sz)) as u32);
+    for i in 0..h {
+        for j in 0..w {
+            let dc = planes[plane][(start_y + i) * chroma_stride + (start_x + j)] as i32;
+            let scaled = round2_signed(alpha * (l[i * w + j] - luma_avg), 6);
+            planes[plane][(start_y + i) * chroma_stride + (start_x + j)] =
+                clip1(dc + scaled, bit_depth) as u16;
+        }
+    }
+    Ok(())
 }

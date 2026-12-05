@@ -5,7 +5,7 @@ use crate::cdf::CdfContext;
 use crate::constants::*;
 use crate::error::{Error, Result};
 use crate::geom::*;
-use crate::predict::{predict_intra, Planes};
+use crate::predict::{predict_chroma_from_luma, predict_intra, Planes};
 use crate::scans::*;
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
@@ -95,6 +95,10 @@ pub struct TileDecoder<'a> {
     delta_lf: [i32; FRAME_LF_COUNT],
     quant: Vec<i32>,
     qctx: usize,
+    cfl_alpha_u: i32,
+    cfl_alpha_v: i32,
+    max_luma_w: usize,
+    max_luma_h: usize,
 }
 
 const FRAME_LF_COUNT: usize = 4;
@@ -195,6 +199,10 @@ impl<'a> TileDecoder<'a> {
                 61..=120 => 2,
                 _ => 3,
             },
+            cfl_alpha_u: 0,
+            cfl_alpha_v: 0,
+            max_luma_w: 0,
+            max_luma_h: 0,
         })
     }
 
@@ -793,10 +801,16 @@ impl<'a> TileDecoder<'a> {
         let sign_v = (signs + 1) % 3;
         let ctx = (signs - 2) as usize;
         if sign_u != 0 {
-            let _ = self.sd.read_symbol(&mut self.cdf.cfl_alpha[ctx]);
+            let a = self.sd.read_symbol(&mut self.cdf.cfl_alpha[ctx]) as i32;
+            self.cfl_alpha_u = if sign_u == 1 { -(1 + a) } else { 1 + a };
+        } else {
+            self.cfl_alpha_u = 0;
         }
         if sign_v != 0 {
-            let _ = self.sd.read_symbol(&mut self.cdf.cfl_alpha[ctx]);
+            let a = self.sd.read_symbol(&mut self.cdf.cfl_alpha[ctx]) as i32;
+            self.cfl_alpha_v = if sign_v == 1 { -(1 + a) } else { 1 + a };
+        } else {
+            self.cfl_alpha_v = 0;
         }
         Ok(())
     }
@@ -1125,6 +1139,33 @@ impl<'a> TileDecoder<'a> {
             enable_edge,
             filter_type,
         )?;
+
+        if plane > 0 && self.uv_mode == UV_CFL_PRED {
+            let cfl_luma_stride = self.plane_stride(0);
+            let cfl_bit_depth = self.bit_depth();
+            let cfl_ssx = self.subsampling_x();
+            let cfl_ssy = self.subsampling_y();
+            predict_chroma_from_luma(
+                &mut self.planes,
+                plane,
+                start_x,
+                start_y,
+                tx_sz,
+                self.cfl_alpha_u,
+                self.cfl_alpha_v,
+                self.max_luma_w,
+                self.max_luma_h,
+                cfl_bit_depth,
+                cfl_ssx,
+                cfl_ssy,
+                cfl_luma_stride,
+                stride,
+            )?;
+        }
+        if plane == 0 {
+            self.max_luma_w = start_x + step_x * 4;
+            self.max_luma_h = start_y + step_y * 4;
+        }
 
         if !self.skip {
             let eob = self.coeffs(plane, start_x, start_y, tx_sz)?;
