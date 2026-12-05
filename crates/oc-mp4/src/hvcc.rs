@@ -327,6 +327,78 @@ impl SampleEntry {
     pub fn sample_rate_hz(&self) -> Option<u32> {
         self.sample_rate.map(|rate| rate >> 16)
     }
+
+    /// The `AudioSpecificConfig` carried by `esds`, if there is one.
+    ///
+    /// ISO/IEC 14496-1 puts the codec's configuration at the leaf of a
+    /// descriptor chain: `ES_Descriptor` (0x03) contains a
+    /// `DecoderConfigDescriptor` (0x04), which contains a
+    /// `DecSpecificInfo` (0x05) holding the config bytes verbatim.
+    ///
+    /// Walking the tag/length chain is the only safe way to find it.  A
+    /// scan for the byte 0x05 would be wrong: the config is arbitrary
+    /// bit-packed data and contains 0x05 by chance on some streams.
+    pub fn audio_specific_config(&self) -> Option<&[u8]> {
+        // Skip the FullBox version and flags, then walk from the top.
+        descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x05)
+    }
+}
+
+/// Find the payload of the first descriptor with `want` inside `data`.
+///
+/// Each descriptor is a one-byte tag, a variable-length quantity giving the
+/// payload size (seven bits per byte, high bit set means "more bytes" to a
+/// maximum of four), then the payload.
+fn descriptor_payload(data: &[u8], want: u8) -> Option<&[u8]> {
+    let mut p = 0usize;
+    while p < data.len() {
+        let tag = data[p];
+        p += 1;
+        let mut len = 0usize;
+        for _ in 0..4 {
+            let byte = *data.get(p)?;
+            p += 1;
+            len = (len << 7) | (byte & 0x7f) as usize;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let payload = data.get(p..p.checked_add(len)?)?;
+        if tag == want {
+            return Some(payload);
+        }
+        // Both container descriptors put their fixed header before the
+        // nested descriptors, so skip that many bytes and recurse.
+        let skip = match tag {
+            // ES_ID (2) + flags (1), then the optional fields the flags
+            // announce, then nested descriptors.
+            0x03 => {
+                let flags = *payload.get(2)?;
+                let mut n = 3usize;
+                if flags & 0x80 != 0 {
+                    n += 2; // dependsOn_ES_ID
+                }
+                if flags & 0x40 != 0 {
+                    // URLlength, then that many URL bytes.
+                    let url_len = *payload.get(n)? as usize;
+                    n += 1 + url_len;
+                }
+                if flags & 0x20 != 0 {
+                    n += 2; // OCR_ES_Id
+                }
+                n
+            }
+            // objectTypeIndication (1), streamType (1), bufferSizeDB (3),
+            // maxBitrate (4), avgBitrate (4).
+            0x04 => 13,
+            _ => continue,
+        };
+        if let Some(found) = descriptor_payload(payload.get(skip..)?, want) {
+            return Some(found);
+        }
+        p += len;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -398,6 +470,56 @@ mod audio_tests {
         assert!(!entry.is_mpeg_audio());
         entry.fourcc = *b"mp4a";
         assert!(entry.is_mpeg_audio());
+    }
+
+    /// Wrap descriptor bytes in an `esds` box inside an `mp4a` entry.
+    fn entry_with_esds(descriptors: &[u8]) -> SampleEntry {
+        let mut esds = Vec::new();
+        esds.extend_from_slice(&(descriptors.len() as u32 + 12).to_be_bytes());
+        esds.extend_from_slice(b"esds");
+        esds.extend_from_slice(&[0, 0, 0, 0]);
+        esds.extend_from_slice(descriptors);
+        SampleEntry::parse(&audio_entry(&esds)).unwrap()
+    }
+
+    #[test]
+    fn the_audio_specific_config_comes_out_of_esds() {
+        // The exact layout faac writes, taken from a real file:
+        // ES_Descriptor(ES_ID 0, flags 0) -> DecoderConfigDescriptor ->
+        // DecSpecificInfo holding `12 10` (AAC-LC, 44100 Hz, stereo).
+        let descriptors = [
+            0x03, 0x80, 0x80, 0x80, 0x22, 0x00, 0x00, 0x00, 0x04, 0x80, 0x80, 0x80, 0x14, 0x40,
+            0x15, 0x00, 0x01, 0xcd, 0x00, 0x02, 0x2a, 0xf8, 0x00, 0x01, 0xca, 0xc8, 0x05, 0x80,
+            0x80, 0x80, 0x02, 0x12, 0x10, 0x06, 0x80, 0x80, 0x80, 0x01, 0x02,
+        ];
+        let entry = entry_with_esds(&descriptors);
+        assert_eq!(entry.audio_specific_config(), Some(&[0x12, 0x10][..]));
+    }
+
+    #[test]
+    fn a_config_byte_that_looks_like_a_tag_is_not_mistaken_for_one() {
+        // The DSI is arbitrary bit-packed data.  If decoding walked the
+        // chain by scanning for 0x05 it would stop inside these bytes and
+        // hand the AAC decoder garbage; walking lengths keeps it intact.
+        let dsi = [0x2b, 0x92, 0x08, 0x05, 0x05, 0x03, 0xff];
+        let mut dec_payload = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        dec_payload.push(0x05);
+        dec_payload.push(dsi.len() as u8);
+        dec_payload.extend_from_slice(&dsi);
+        let mut dec = vec![0x04, dec_payload.len() as u8];
+        dec.extend_from_slice(&dec_payload);
+        let mut es_payload = vec![0, 1, 0];
+        es_payload.extend_from_slice(&dec);
+        let mut descriptors = vec![0x03, es_payload.len() as u8];
+        descriptors.extend_from_slice(&es_payload);
+        let entry = entry_with_esds(&descriptors);
+        assert_eq!(entry.audio_specific_config(), Some(&dsi[..]));
+    }
+
+    #[test]
+    fn an_entry_without_esds_has_no_config() {
+        let entry = SampleEntry::parse(&audio_entry(&[])).unwrap();
+        assert_eq!(entry.audio_specific_config(), None);
     }
 }
 

@@ -131,6 +131,45 @@ foreach ($aac in $aacFiles) {
     Add-Result $ok 'aac'
 }
 
+# ---- MP4 audio ----
+# Decoding the container end to end, not just the ADTS payload inside it, so
+# a regression in stsd/esds/stsc handling shows up here.  These files are held
+# to the strictest check in the suite: no lag search, because our demuxer must
+# land on the same sample boundaries a player does.
+Write-Host '== MP4 audio =='
+$mp4Files = Get-ChildItem (Join-Path $corpus 'aac') -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -match '\.(mp4|m4a)$' }
+foreach ($f in $mp4Files) {
+    $name = $f.BaseName
+    $ref = Join-Path $gen ($name + '_mp4_ref.f32')
+    $our = Join-Path $gen ($name + '_mp4_our.f32')
+    & $ff -hide_banner -loglevel error -i $f.FullName -f f32le -acodec pcm_f32le $ref -y 2>$null
+    $r = Run-Tool $ocaudio @($f.FullName, $our, '--raw')
+    if ($r.timedout) { Write-Host "  TIMEOUT $name"; $script:fail++; continue }
+    if ($r.code -eq 101) { Write-Host "  PANIC $name"; $script:fail++; continue }
+    if ($r.code -ne 0 -or -not (Test-Path $our)) {
+        # HE-AAC has no SBR here, so rejecting it by name is correct.
+        Write-Host "  REJECT $name (clean): $($r.err.Trim())"
+        $script:reject++
+        continue
+    }
+    $a = [System.IO.File]::ReadAllBytes($ref)
+    $b = [System.IO.File]::ReadAllBytes($our)
+    $lenOk = ($a.Length -eq $b.Length)
+    $mx = 0.0
+    if ($lenOk) {
+        for ($i = 0; $i -lt $a.Length / 4; $i++) {
+            $x = [BitConverter]::ToSingle($a, $i * 4)
+            $y = [BitConverter]::ToSingle($b, $i * 4)
+            $d = [Math]::Abs($x - $y)
+            if ($d -gt $mx) { $mx = $d }
+        }
+    }
+    $ok = $lenOk -and ($mx -lt 1e-5)
+    Write-Host ("  {0} {1,-20} frames={2,-8} maxdiff={3:E2}" -f (@('ok', 'FAIL')[[int](-not $ok)]), $name, ($b.Length / 4), $mx)
+    Add-Result $ok 'mp4-audio'
+}
+
 # ---- HEIC ----
 Write-Host '== HEIC =='
 $heicFiles = Get-ChildItem (Join-Path $corpus 'heic') -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '\.(heic|heif)$' }

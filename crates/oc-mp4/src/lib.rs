@@ -57,6 +57,36 @@ impl Track {
             .sum()
     }
 
+    /// Composition offset of the first sample, in track timescale units.
+    ///
+    /// AAC encoders put their priming samples in the first frames and
+    /// declare them with a positive `ctts` offset, so a player starts
+    /// presenting at this timestamp rather than at zero.  FFmpeg does the
+    /// same, which is why the decoded length is `sum_stts - first_pts`
+    /// rather than `sum_stts`.
+    pub fn first_pts(&self) -> u64 {
+        self.ctts
+            .first()
+            .map(|&(count, offset)| if count > 0 { offset as u64 } else { 0 })
+            .unwrap_or(0)
+    }
+
+    /// Samples the track should present, in track timescale units.
+    ///
+    /// This is the declared track duration clipped to what the sample
+    /// table actually holds, so a truncated or over-long `stts` cannot
+    /// make a caller run off the end or stop short.
+    pub fn presented_duration(&self) -> u64 {
+        let held = self.sum_stts();
+        let start = self.first_pts().min(held);
+        let declared = if self.duration > 0 {
+            self.duration.min(held)
+        } else {
+            held
+        };
+        declared.saturating_sub(start)
+    }
+
     pub fn fps(&self) -> f64 {
         if self.timescale == 0 {
             return 0.0;
@@ -148,28 +178,69 @@ impl Movie {
     }
 }
 
+/// A random-access source of bytes, so the same box walker serves both a
+/// file on disk (streaming, flat memory for multi-gigabyte video) and a
+/// buffer already in memory (which is what audio callers have).
+trait Source {
+    fn size(&self) -> u64;
+    fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>>;
+}
+
+impl Source for File {
+    fn size(&self) -> u64 {
+        self.metadata().map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.seek(SeekFrom::Start(offset))?;
+        let mut data = vec![0u8; len];
+        self.read_exact(&mut data)?;
+        Ok(data)
+    }
+}
+
+impl Source for &[u8] {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let start = offset as usize;
+        let end = start.checked_add(len).unwrap_or(usize::MAX);
+        self.get(start..end)
+            .map(|slice| slice.to_vec())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "range past end"))
+    }
+}
+
 pub fn open(path: &str) -> Result<Movie> {
-    let mut file = File::open(path)?;
-    let file_size = file.metadata()?.len();
+    let file = File::open(path)?;
+    walk(file, path.to_string())
+}
+
+/// Parse a complete MP4 file that is already in memory.
+pub fn parse(data: &[u8]) -> Result<Movie> {
+    walk(data, String::new())
+}
+
+fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
+    let file_size = src.size();
     let mut movie = Movie {
-        path: path.to_string(),
+        path,
         file_size,
         ..Default::default()
     };
 
     let mut pos = 0u64;
     while pos + 8 <= file_size {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut header = [0u8; 16];
-        file.read_exact(&mut header[..8])?;
+        let header = src.read_range(pos, 8)?;
         let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
         let typ = [header[4], header[5], header[6], header[7]];
         let mut header_len = 8u64;
         if size == 1 {
-            file.read_exact(&mut header[8..16])?;
+            let ext = src.read_range(pos + 8, 8)?;
             size = u64::from_be_bytes([
-                header[8], header[9], header[10], header[11], header[12], header[13], header[14],
-                header[15],
+                ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
             ]);
             header_len = 16;
         } else if size == 0 {
@@ -183,8 +254,7 @@ pub fn open(path: &str) -> Result<Movie> {
         }
         movie.top_level.push((fourcc(&typ), pos, size));
         if &typ == b"ftyp" && size >= 16 {
-            let mut data = vec![0u8; (size - header_len) as usize];
-            file.read_exact(&mut data)?;
+            let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
             let mut b = Buf::new(&data);
             movie.major_brand = fourcc(&b.fourcc()?);
             b.u32()?;
@@ -194,8 +264,7 @@ pub fn open(path: &str) -> Result<Movie> {
         } else if &typ == b"moov" {
             movie.moov_offset = pos;
             movie.moov_size = size;
-            let mut data = vec![0u8; (size - header_len) as usize];
-            file.read_exact(&mut data)?;
+            let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
             parse_moov(&data, &mut movie);
         } else if &typ == b"mdat" {
             movie.mdat_ranges.push((pos + header_len, size - header_len));

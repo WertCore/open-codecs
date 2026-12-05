@@ -1,4 +1,4 @@
-//! ocaudio: decode an AAC (ADTS) or WAVE file to WAVE or raw float PCM.
+//! ocaudio: decode an AAC (ADTS or MP4), MP3 or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default.  With
 //! `--raw` the interleaved `f32` samples are written little-endian instead,
@@ -12,7 +12,7 @@ use oc_aac::{AdtsReader, Decoder};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -72,7 +72,72 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
     if data.len() >= 12 && &data[0..4] == b"RIFF" {
         return Wav::parse(data).map_err(|error| error.to_string());
     }
+    // An ISO BMFF file starts with a `ftyp` box at offset 4.  Peak on the
+    // major brand to tell it from anything else that begins with a size.
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        return decode_mp4(data);
+    }
     decode_adts(data)
+}
+
+/// Decode the AAC audio track of an MP4/M4A file.
+///
+/// The demuxer gives us sample offsets and sizes; the codec configuration
+/// comes from the `esds` descriptor rather than from an ADTS header, so the
+/// decoder is built once up front and every sample is fed to it directly.
+fn decode_mp4(data: &[u8]) -> Result<Wav, String> {
+    let movie = oc_mp4::parse(data).map_err(|error| error.to_string())?;
+    let track = movie
+        .audio_track()
+        .ok_or_else(|| "MP4 has no audio track".to_string())?;
+    let entry = track
+        .sample_entry
+        .as_ref()
+        .ok_or_else(|| "audio track has no sample entry".to_string())?;
+    if !entry.is_mpeg_audio() {
+        return Err(format!("unsupported audio sample entry {}", entry.codec_name()));
+    }
+    let asc = entry
+        .audio_specific_config()
+        .ok_or_else(|| "audio sample entry has no AudioSpecificConfig".to_string())?;
+    let config = oc_aac::parse_audio_specific_config(asc).map_err(|e| e.to_string())?;
+    let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
+
+    let mut samples: Vec<f32> = Vec::new();
+    let mut frames = 0usize;
+    for (offset, size) in track.sample_table() {
+        let start = offset as usize;
+        let end = start
+            .checked_add(size as usize)
+            .filter(|&end| end <= data.len())
+            .ok_or_else(|| format!("sample at {offset} runs past the end of the file"))?;
+        decoder
+            .decode_frame(&data[start..end], &mut samples)
+            .map_err(|error| format!("sample {frames}: {error}"))?;
+        frames += 1;
+    }
+    eprintln!(
+        "decoded {frames} MP4 sample(s) from {} track {}",
+        entry.codec_name(),
+        track.id
+    );
+
+    // An AAC encoder's priming samples sit in the first frames and are
+    // announced by a composition offset, so playback starts at that
+    // timestamp.  Dropping the same span here is what makes our output the
+    // same length as a player's; without it the file has a silent lead-in.
+    let start = track.first_pts() as usize * config.channels;
+    let presented = track.presented_duration() as usize * config.channels;
+    let start = start.min(samples.len());
+    let end = (start + presented).min(samples.len());
+    let trimmed = samples[start..end].to_vec();
+
+    Ok(Wav {
+        channels: config.channels as u16,
+        sample_rate: config.sample_rate,
+        format: Format::F32,
+        samples: trimmed,
+    })
 }
 
 fn decode_adts(data: &[u8]) -> Result<Wav, String> {
