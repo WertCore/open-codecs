@@ -50,6 +50,7 @@ try {
 Get-File 'https://raw.githubusercontent.com/strukturag/libheif/master/examples/example.heic' (Join-Path $dst 'heic\example.heic')
 
 Write-Host 'AAC (FATE) ...'
+# MP4/M4A sources are converted to ADTS by tests/corpus.ps1.
 $fateAac = @(
     'ct_faac-adts.aac',
     '2_aac_error_while_decoding_stream.aac',
