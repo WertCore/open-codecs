@@ -227,11 +227,6 @@ impl<'a> TileDecoder<'a> {
         (self.mi_cols * MI_SIZE) >> subx
     }
 
-    fn plane_rows(&self, plane: usize) -> usize {
-        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
-        (self.mi_rows * MI_SIZE) >> suby
-    }
-
     fn is_inside(&self, r: i32, c: i32) -> bool {
         c >= self.mi_col_start as i32
             && c < self.mi_col_end as i32
@@ -363,9 +358,6 @@ impl<'a> TileDecoder<'a> {
         let has_cols = c + half < self.mi_cols;
 
         let partition;
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && b_size == 12 {
-            eprintln!("before part state={:?}", self.sd.debug_state());
-        }
         if b_size < BLOCK_8X8 {
             partition = PARTITION_NONE;
         } else if has_rows && has_cols {
@@ -390,12 +382,6 @@ impl<'a> TileDecoder<'a> {
 
         let sub_size = partition_subsize(partition, b_size).unwrap();
         let split_size = partition_subsize(PARTITION_SPLIT, b_size).unwrap_or(sub_size);
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && b_size == 12 {
-            eprintln!("after part state={:?}", self.sd.debug_state());
-        }
-        if std::env::var("OCAV1_DEBUG").is_ok() && std::env::var("OCAV1_DEBUG_PART").is_ok() {
-            eprintln!("part r={} c={} bs={} -> {}", r, c, b_size, partition);
-        }
 
         match partition {
             PARTITION_NONE => self.decode_block(r, c, sub_size)?,
@@ -487,12 +473,6 @@ impl<'a> TileDecoder<'a> {
         }
 
         self.mode_info()?;
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 {
-            eprintln!(
-                "modeinfo mi={},{} size={} y={} uv={} state={:?}",
-                self.mi_row, self.mi_col, self.mi_size, self.y_mode, self.uv_mode, self.sd.debug_state()
-            );
-        }
         self.palette_tokens()?;
         self.read_block_tx_size()?;
         if self.skip {
@@ -548,9 +528,6 @@ impl<'a> TileDecoder<'a> {
             4 => &mut self.cdf.partition_w64[ctx],
             _ => &mut self.cdf.partition_w128[ctx],
         };
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 {
-            eprintln!("read_partition bs={} ctx={} row={:?}", b_size, ctx, cdf);
-        }
         Ok(self.sd.read_symbol(cdf) as usize)
     }
 
@@ -616,9 +593,6 @@ impl<'a> TileDecoder<'a> {
         }
         self.skip_mode = false;
         self.read_skip()?;
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 {
-            eprintln!("after skip state={:?}", self.sd.debug_state());
-        }
         if !self.hdr.seg_id_pre_skip {
             self.intra_segment_id();
         }
@@ -1173,10 +1147,15 @@ impl<'a> TileDecoder<'a> {
                 self.reconstruct(plane, start_x, start_y, tx_sz)?;
             }
         }
+        // `BlockDecoded` is indexed in plane coordinates: the specification
+        // writes at `(subBlockMiRow >> subY) + i`, so subsampled planes use
+        // the shifted grid here too.
+        let br = (sub_block_mi_row >> suby) + 1;
+        let bc = (sub_block_mi_col >> subx) + 1;
         for i in 0..step_y {
             for j in 0..step_x {
-                self.block_decoded[plane][(sub_block_mi_row + i + 1) % (self.sb_size4 + 2)]
-                    [(sub_block_mi_col + j + 1) % (self.sb_size4 + 2)] = 1;
+                self.block_decoded[plane][(br + i) % (self.sb_size4 + 2)]
+                    [(bc + j) % (self.sb_size4 + 2)] = 1;
             }
         }
         Ok(())
@@ -1459,7 +1438,7 @@ impl<'a> TileDecoder<'a> {
             if bw == w && bh == h {
                 0
             } else if top == 0 && left == 0 {
-                if std::env::var("OCAV1_FORCE_CTX0").is_ok() { 0 } else { 1 }
+                1
             } else if top == 0 || left == 0 {
                 2 + (top.max(left) > 3) as usize
             } else if top.max(left) <= 3 {
@@ -1535,7 +1514,6 @@ impl<'a> TileDecoder<'a> {
             0
         }
     }
-
     fn coeffs(&mut self, plane: usize, start_x: usize, start_y: usize, tx_sz: usize) -> Result<usize> {
         let x4 = start_x >> 2;
         let y4 = start_y >> 2;
@@ -1556,10 +1534,25 @@ impl<'a> TileDecoder<'a> {
 
         let ctx = self.all_zero_ctx(plane, tx_sz, x4, y4);
         let all_zero = self.sd.read_symbol(&mut self.cdf.txb_skip[self.qctx][tx_sz_ctx][ctx]) != 0;
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 {
-            eprintln!("az={} state={:?}", all_zero, self.sd.debug_state());
-        }
         if all_zero {
+            // Section 5.11.39: even a skipped transform block writes its
+            // (zero) level and DC-sign contexts for the neighbouring blocks,
+            // and luma transform types default to DCT_DCT.
+            if plane == 0 {
+                for i in 0..w4 {
+                    for j in 0..h4 {
+                        self.tx_types[(y4 + j) * self.mi_cols + (x4 + i)] = DCT_DCT as u8;
+                    }
+                }
+            }
+            for i in 0..w4 {
+                self.above_level[plane][x4 + i] = 0;
+                self.above_dc[plane][x4 + i] = 0;
+            }
+            for i in 0..h4 {
+                self.left_level[plane][y4 + i] = 0;
+                self.left_dc[plane][y4 + i] = 0;
+            }
             return Ok(0);
         }
 
@@ -1592,9 +1585,6 @@ impl<'a> TileDecoder<'a> {
             (1 << (eob_pt - 2)) + 1
         };
         let eob_shift = (eob_pt as i32 - 3).max(-1);
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 {
-            eprintln!("eob_pt={} state={:?}", eob_pt, self.sd.debug_state());
-        }
         if eob_shift >= 0 {
             let sym = self
                 .sd
@@ -1623,9 +1613,6 @@ impl<'a> TileDecoder<'a> {
                     .sd
                     .read_symbol(&mut self.cdf.coeff_base_eob[self.qctx][tx_sz_ctx][ptype][ctx]);
                 level = sym as i32 + 1;
-                if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 {
-                    eprintln!("cbeob c={} pos={} ctx={} sym={} level={} state={:?}", c, pos, ctx, sym, level, self.sd.debug_state());
-                }
             } else {
                 let ctx = self.get_coeff_base_ctx(tx_sz, plane, x4, y4, pos, c as usize, false);
                 level = self
@@ -1640,13 +1627,6 @@ impl<'a> TileDecoder<'a> {
                     let sym = self.sd.read_symbol(
                         &mut self.cdf.coeff_br[self.qctx][tx_sz_ctx.min(TX_32X32)][ptype][ctx],
                     );
-                    if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 {
-                        eprintln!(
-                            "coeff_br c={} pos={} ctx={} sym={} state={:?} row={:?}",
-                            c, pos, ctx, sym, self.sd.debug_state(),
-                            &self.cdf.coeff_br[self.qctx][tx_sz_ctx.min(TX_32X32)][ptype][ctx]
-                        );
-                    }
                     level += sym as i32;
                     if sym < (BR_CDF_SIZE - 1) as u8 {
                         break;
@@ -1672,9 +1652,6 @@ impl<'a> TileDecoder<'a> {
             }
             if self.quant[pos] > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as i32 {
                 let mut length = 0;
-                if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 {
-                    eprintln!("golomb start pos={} state={:?}", self.sd.position(), self.sd.debug_state());
-                }
                 loop {
                     length += 1;
                     let bit = self.sd.read_literal(1);
@@ -1690,9 +1667,6 @@ impl<'a> TileDecoder<'a> {
                     i -= 1;
                 }
                 self.quant[pos] = x + COEFF_BASE_RANGE as i32 + NUM_BASE_LEVELS as i32;
-                if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 {
-                    eprintln!("golomb pos={} length={} x={} quant={}", pos, length, x, self.quant[pos]);
-                }
             }
             self.quant[pos] &= 0xFFFFF;
             if pos == 0 && self.quant[pos] > 0 {
@@ -1751,13 +1725,6 @@ impl<'a> TileDecoder<'a> {
             }
         }
         let residual = inv_2d(tx_sz, self.plane_tx_type, self.lossless, self.bit_depth(), &mut dequant);
-        if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 && start_x == 0 && start_y == 0 {
-            eprintln!(
-                "recon quant0={} dequant00={} residual00={} pred={}",
-                self.quant[0], dequant[0][0], residual[0][0],
-                self.planes[plane][0]
-            );
-        }
         let stride = self.plane_stride(plane);
         for i in 0..h {
             for j in 0..w {

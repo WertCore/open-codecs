@@ -50,11 +50,6 @@ impl<'a> SymbolDecoder<'a> {
         self.bit_pos = bit_pos;
     }
 
-    /// Debug helper: `(value, range, bit_pos)`.
-    pub fn debug_state(&self) -> (u32, u32, usize) {
-        (self.value, self.range, self.bit_pos)
-    }
-
     fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);

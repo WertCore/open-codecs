@@ -288,7 +288,7 @@ pub fn predict_intra(
                 let pred;
                 if p_angle < 90 {
                     let idxv = (i as i32 + 1) * dx;
-                    let base = (idxv >> (6 - ups_a)) + (j as i32) * ups_a;
+                    let base = (idxv >> (6 - ups_a)) + ((j as i32) << (ups_a as u32));
                     let shift = ((idxv << ups_a) >> 1) & 0x1F;
                     let max_base_x = ((w + h - 1) as i32) << ups_a;
                     if base < max_base_x {
@@ -322,7 +322,7 @@ pub fn predict_intra(
                     }
                 } else if p_angle > 180 {
                     let idxv = (j as i32 + 1) * dy;
-                    let base = (idxv >> (6 - ups_l)) + (i as i32) * ups_l;
+                    let base = (idxv >> (6 - ups_l)) + ((i as i32) << (ups_l as u32));
                     let shift = ((idxv << ups_l) >> 1) & 0x1F;
                     pred = round2(
                         left[idx(base)] * (32 - shift) + left[idx(base + 1)] * shift,

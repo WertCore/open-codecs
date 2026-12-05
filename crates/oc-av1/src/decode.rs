@@ -19,24 +19,11 @@ pub fn decode_frame(
             "only intra frames are implemented",
         ));
     }
-    let tile_offset = std::env::var("OCAV1_TILE_OFFSET")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or((hdr.header_bits + 7) / 8);
+    let tile_offset = (hdr.header_bits + 7) / 8;
     if tile_offset > frame_payload.len() {
         return Err(crate::error::Error::Invalid("frame payload is truncated"));
     }
     let tile_data = &frame_payload[tile_offset..];
-    if std::env::var("OCAV1_DEBUG").is_ok() {
-        eprintln!(
-            "decode_frame header_bits={} tile_offset={} payload_len={} tile_len={} tile_first={:02x?}",
-            hdr.header_bits,
-            tile_offset,
-            frame_payload.len(),
-            tile_data.len(),
-            &tile_data[..tile_data.len().min(8)]
-        );
-    }
     let mut td = TileDecoder::new(
         seq,
         hdr,
