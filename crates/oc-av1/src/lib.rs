@@ -1,5 +1,10 @@
 //! oc-av1: a dependency-free AV1 bitstream parser and entropy decoder.
 //!
+//! This is an independent implementation written from the normative AV1
+//! specification. FFmpeg/libaom/dav1d are used only as black-box oracles for
+//! bit-exactness and performance testing — never as a source to copy from.
+//! See the "Hard rules" section in the repository README.
+//!
 //! The crate is the foundation of a from-scratch AV1 decoder:
 //!
 //! * [`bitreader`] — `f(n)`, `uvlc()`, `le(n)`, `leb128()`, `su(n)`, `ns(n)`.

@@ -4,6 +4,30 @@ Media codecs implemented from scratch in Rust. No FFmpeg, no libde265, no
 libavcodec — those appear only in `tests/` and `.tools/` as reference oracles
 to prove our output is bit-exact.
 
+## Hard rules (apply to every codec, no exceptions)
+
+1. **Write our own implementation.** Never translate, port or copy FFmpeg,
+   libavcodec, VLC/dav1d, libde265, x265 or any other codec's source into
+   Rust. Do not transliterate their algorithms line by line. Read the
+   normative specification (ISO/IEC, ITU-T, AOMedia, IETF RFC) and implement
+   from it.
+2. **Competitors are black boxes.** FFmpeg, VLC/dav1d, libde265, x265 and the
+   corpus are oracles only: use them to generate ground truth, to compare
+   output, and to measure performance. Never as a source to copy from, and
+   never as a runtime dependency.
+3. **Be more correct than the oracles.** Bit-exactness is the gate where a
+   reference exists. If FFmpeg/libaom rejects or mis-decodes a file, ours must
+   still decode it correctly rather than reproduce the failure.
+4. **Be more performant than the oracles.** Every implementation must be
+   measured against the relevant competitor (e.g. dav1d for AV1) and must be
+   faster, with real numbers reported — not assumed. Optimize only after
+   bit-exactness is established.
+5. **No external codec libraries at runtime.** `.tools/`, `.scratch/oracles/`
+   and `tests/` are oracles only; the shipped crates have no codec-library
+   dependencies.
+
+These rules are non-negotiable for all current and future codecs.
+
 ## Status
 
 | Area | State |
