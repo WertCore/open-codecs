@@ -205,7 +205,7 @@ fn inv_dct(t: &mut [i32], n: u32, r: u32) {
             }
         }
     }
-    for i in 0..4 {
+    for i in 0..2 {
         h(t, i, 3 - i, 0, r);
     }
     if n >= 3 {
@@ -230,8 +230,10 @@ fn inv_dct(t: &mut [i32], n: u32, r: u32) {
             }
         }
     }
-    for i in 0..4 {
-        h(t, i, 7 - i, 0, r);
+    if n >= 3 {
+        for i in 0..4 {
+            h(t, i, 7 - i, 0, r);
+        }
     }
     if n >= 4 {
         for i in 0..2 {

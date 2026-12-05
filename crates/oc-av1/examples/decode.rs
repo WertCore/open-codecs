@@ -22,8 +22,14 @@ fn main() {
                     obu.temporal_id,
                     obu.spatial_id,
                 )
-                .unwrap();
-                let img = oc_av1::decode_frame(s, &hdr, obu.payload).unwrap();
+                .unwrap_or_else(|e| {
+                    eprintln!("decode error: {e}");
+                    std::process::exit(1);
+                });
+                let img = oc_av1::decode_frame(s, &hdr, obu.payload).unwrap_or_else(|e| {
+                    eprintln!("decode error: {e}");
+                    std::process::exit(1);
+                });
                 let depth = s.color.bit_depth;
                 let subx = if s.color.subsampling_x { 1 } else { 0 };
                 let suby = if s.color.subsampling_y { 1 } else { 0 };

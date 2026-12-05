@@ -35,5 +35,6 @@ pub fn decode_frame(
     )?;
     td.decode_tile()?;
     let _ = td.finish();
+    td.apply_filters()?;
     Ok(td.into_decoded())
 }
