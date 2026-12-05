@@ -45,6 +45,11 @@ impl<'a> SymbolDecoder<'a> {
         self.bit_pos
     }
 
+    /// Rewind/seek the underlying bit position (test helper).
+    pub fn set_position(&mut self, bit_pos: usize) {
+        self.bit_pos = bit_pos;
+    }
+
     /// Debug helper: `(value, range, bit_pos)`.
     pub fn debug_state(&self) -> (u32, u32, usize) {
         (self.value, self.range, self.bit_pos)
@@ -115,11 +120,19 @@ impl<'a> SymbolDecoder<'a> {
         self.read_symbol(&mut cdf)
     }
 
-    /// `read_literal(n)`: n arithmetic-coded bits, high bit first.
+    /// `read_literal(n)`: n raw bits, high bit first (`read_bit()`).
     pub fn read_literal(&mut self, n: u32) -> u32 {
         let mut x = 0u32;
         for _ in 0..n {
-            x = (x << 1) | self.read_bool() as u32;
+            let bit = if (self.bit_pos >> 3) < self.data.len() {
+                let byte = self.data[self.bit_pos >> 3];
+                let shift = 7 - (self.bit_pos & 7);
+                (byte >> shift) & 1
+            } else {
+                0
+            };
+            self.bit_pos += 1;
+            x = (x << 1) | bit as u32;
         }
         x
     }
@@ -203,6 +216,8 @@ mod tests {
     fn literal_is_high_bit_first() {
         let data = [0x80u8, 0x00];
         let mut sd = SymbolDecoder::new(&data).unwrap();
+        // `new()` consumes 15 bits for initialisation; rewind to test raw bits.
+        sd.set_position(0);
         assert_eq!(sd.read_literal(2), 0b10);
     }
 

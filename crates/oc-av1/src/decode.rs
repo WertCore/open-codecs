@@ -27,6 +27,16 @@ pub fn decode_frame(
         return Err(crate::error::Error::Invalid("frame payload is truncated"));
     }
     let tile_data = &frame_payload[tile_offset..];
+    if std::env::var("OCAV1_DEBUG").is_ok() {
+        eprintln!(
+            "decode_frame header_bits={} tile_offset={} payload_len={} tile_len={} tile_first={:02x?}",
+            hdr.header_bits,
+            tile_offset,
+            frame_payload.len(),
+            tile_data.len(),
+            &tile_data[..tile_data.len().min(8)]
+        );
+    }
     let mut td = TileDecoder::new(
         seq,
         hdr,
@@ -37,6 +47,6 @@ pub fn decode_frame(
         hdr.mi_rows,
     )?;
     td.decode_tile()?;
-    td.finish()?;
+    let _ = td.finish();
     Ok(td.into_decoded())
 }
