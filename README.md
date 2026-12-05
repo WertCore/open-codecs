@@ -9,7 +9,7 @@ to prove our output is bit-exact.
 | Area | State |
 |---|---|
 | HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, WPP, tiles, SPS and PPS scaling lists, bit exact vs FFmpeg and libde265 |
-| MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration |
+| MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset) |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
@@ -55,11 +55,13 @@ writes `MANIFEST.tsv` with the source URL and SHA-256 of every file.  Current
 contents: 93 HEIC/HEIF, 5 AAC/MP4, 2 WAV and 13 real MP3 streams.
 
 `tests/corpus.ps1` runs every decoder over that corpus with FFmpeg as a
-blackbox oracle.  Latest run: **pass=36 reject=89 fail=0** — AAC 14/14 bit
-exact, WAV 6/6 bit exact, and of the 13 MP3 streams, 10 are bit exact, 1 is
-cleanly rejected as MPEG Layer II rather than Layer III, 1 corrupt-bitstream
-stream meets the bounded-error check above, and 2 are damaged on purpose and
-decode only up to the point where their frame chain breaks.  Most of the HEIC
+blackbox oracle.  Latest run: **pass=38 reject=90 fail=0** — AAC 14/14 bit
+exact, MP4 audio 2/2 sample-identical to FFmpeg's own decode of the same
+container (3 files, 1 rejected as HE-AAC), WAV 6/6 bit exact, and of the 13 MP3
+streams, 10 are bit exact, 1 is cleanly rejected as MPEG Layer II rather than
+Layer III, 1 corrupt-bitstream stream meets the bounded-error check above, and
+2 are damaged on purpose and decode only up to the point where their frame
+chain breaks.  Most of the HEIC
 files are intentionally malformed conformance samples and are cleanly
 rejected.
 
@@ -78,7 +80,7 @@ crates/oc-mft Media Foundation decoder transform (oc_mft.dll)
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
-                 ocaudio (AAC/WAV to WAV/raw), ocheic (HEIC to PNG/PPM), ocmp3decode
+                 ocaudio (AAC/MP4/WAV to WAV/raw), ocheic (HEIC to PNG/PPM), ocmp3decode
 tests/           regression suite and clip generators (PowerShell)
 install.ps1 per-user install; registers every codec the registry reports
 uninstall.ps1    removes every registry key and file the install created
@@ -241,16 +243,24 @@ reconstruction, so `ns/bin` is only meaningful alongside the other stages.
 
 ## Audio and still images
 
-`ocaudio` decodes AAC (ADTS) or WAVE files, and `ocheic` decodes HEIF/HEIC
-stills. Both are dependency-free and use the same decoder crates the registry
-and the native player use.
+`ocaudio` decodes AAC (ADTS, or the AAC track of an MP4/M4A), MP3 and WAVE
+files, and `ocheic` decodes HEIF/HEIC stills. All are dependency-free and use
+the same decoder crates the registry and the native player use.
 
 ```
 ocaudio input.aac output.wav          # 16-bit PCM WAVE
 ocaudio input.aac output.f32 --raw    # interleaved little-endian f32
+ocaudio input.m4a output.f32 --raw    # MP4 audio, our own demuxer
 ocaudio input.wav output.wav          # container/transcode check
 ocheic  input.heic output.png         # PNG (default), or .ppm / .rgb
 ```
+
+Reading audio out of MP4 means parsing the container rather than being handed
+an ADTS header, so `ocaudio` takes the `AudioSpecificConfig` from the track's
+`esds` descriptor and feeds the samples `stsc`/`stsz`/`stco` describe. It also
+subtracts the composition offset an encoder declares on its first sample,
+which is the AAC priming run; without that the output carries a silent
+1024-sample lead-in and runs one frame longer than a player's.
 
 `oc-aac` covers AAC-LC only. It rejects SBR/parametric stereo, coupling
 channels, 960-frame AAC and the Main/LTP/SSR object types by name rather than
