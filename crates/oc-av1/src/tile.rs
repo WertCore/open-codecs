@@ -1640,7 +1640,7 @@ impl<'a> TileDecoder<'a> {
                 loop {
                     length += 1;
                     let bit = self.sd.read_literal(1);
-                    if bit == 0 {
+                    if bit != 0 {
                         break;
                     }
                 }
