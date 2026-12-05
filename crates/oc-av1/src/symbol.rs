@@ -45,15 +45,25 @@ impl<'a> SymbolDecoder<'a> {
         self.bit_pos
     }
 
+    /// Debug helper: `(value, range, bit_pos)`.
+    pub fn debug_state(&self) -> (u32, u32, usize) {
+        (self.value, self.range, self.bit_pos)
+    }
+
     fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);
         }
         let mut value = 0u32;
         for _ in 0..n {
-            let byte = self.data[self.bit_pos >> 3];
-            let shift = 7 - (self.bit_pos & 7);
-            value = (value << 1) | ((byte >> shift) & 1) as u32;
+            let bit = if (self.bit_pos >> 3) < self.data.len() {
+                let byte = self.data[self.bit_pos >> 3];
+                let shift = 7 - (self.bit_pos & 7);
+                (byte >> shift) & 1
+            } else {
+                0
+            };
+            value = (value << 1) | bit as u32;
             self.bit_pos += 1;
         }
         Ok(value)

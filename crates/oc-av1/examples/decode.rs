@@ -1,0 +1,65 @@
+//! Decode a low-overhead AV1 stream to a raw YUV file.
+//!
+//! Usage: `cargo run -p oc-av1 --example decode -- <file.obu> <out.yuv>`
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().expect("usage: decode <file.obu> <out.yuv>");
+    let out = args.next().expect("usage: decode <file.obu> <out.yuv>");
+    let data = std::fs::read(&path).expect("read input");
+    let obus = oc_av1::obu::parse_obus(&data).expect("parse OBUs");
+    let mut seq = None;
+    for obu in &obus {
+        match obu.obu_type {
+            oc_av1::ObuType::SequenceHeader => {
+                seq = Some(oc_av1::sequence::parse_sequence_header(obu.payload).unwrap());
+            }
+            oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
+                let s = seq.as_ref().expect("sequence header first");
+                let hdr = oc_av1::frame::parse_uncompressed_header(
+                    s,
+                    obu.payload,
+                    obu.temporal_id,
+                    obu.spatial_id,
+                )
+                .unwrap();
+                let img = oc_av1::decode_frame(s, &hdr, obu.payload).unwrap();
+                let depth = s.color.bit_depth;
+                let subx = if s.color.subsampling_x { 1 } else { 0 };
+                let suby = if s.color.subsampling_y { 1 } else { 0 };
+                let mut buf = Vec::with_capacity(img.width * img.height * 3);
+                if depth == 8 {
+                    for p in 0..s.color.num_planes {
+                        let pw = img.width >> (if p > 0 { subx } else { 0 });
+                        let ph = img.height >> (if p > 0 { suby } else { 0 });
+                        for row in 0..ph {
+                            let start = row * pw;
+                            buf.extend(img.planes[p][start..start + pw].iter().map(|&v| v as u8));
+                        }
+                    }
+                } else {
+                    for p in 0..s.color.num_planes {
+                        let pw = img.width >> (if p > 0 { subx } else { 0 });
+                        let ph = img.height >> (if p > 0 { suby } else { 0 });
+                        for row in 0..ph {
+                            let start = row * pw;
+                            for &v in &img.planes[p][start..start + pw] {
+                                buf.extend_from_slice(&(v as u16).to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                std::fs::write(&out, &buf).expect("write output");
+                println!(
+                    "decoded {}x{} depth={} planes={} -> {} bytes",
+                    img.width,
+                    img.height,
+                    depth,
+                    s.color.num_planes,
+                    buf.len()
+                );
+            }
+            _ => {}
+        }
+    }
+}

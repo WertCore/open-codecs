@@ -15,19 +15,25 @@
 pub mod bitreader;
 pub mod cdf;
 pub mod constants;
+pub mod decode;
 pub mod error;
 pub mod frame;
 pub mod geom;
 pub mod obu;
+pub mod predict;
 pub mod scans;
 pub mod sequence;
 pub mod symbol;
 pub mod tables;
+pub mod tile;
+pub mod transform;
 
+pub use decode::decode_frame;
 pub use error::{Error, Result};
 pub use frame::{FrameHeader, FrameType};
 pub use obu::{Obu, ObuType};
 pub use sequence::{ColorConfig, SequenceHeader};
+pub use tile::Decoded;
 
 /// A parsed low-overhead AV1 stream: the sequence header plus every frame
 /// header found. Tile data is not reconstructed yet.

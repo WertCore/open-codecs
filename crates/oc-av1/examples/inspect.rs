@@ -51,6 +51,19 @@ fn main() {
                     f.frame_restoration_type,
                     f.reduced_tx_set
                 );
+                println!(
+                    "  seg={} pre_skip={} last_seg={} dq={} res={} dlf={} lf_multi={} qmatrix={} skip_mode={} intrabc={}",
+                    f.segmentation_enabled,
+                    f.seg_id_pre_skip,
+                    f.last_active_seg_id,
+                    f.delta_q_present,
+                    f.delta_q_res,
+                    f.delta_lf_present,
+                    f.delta_lf_multi,
+                    f.using_qmatrix,
+                    f.skip_mode_present,
+                    f.allow_intrabc
+                );
             }
             _ => {}
         }
