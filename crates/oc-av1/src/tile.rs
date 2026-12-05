@@ -1654,9 +1654,6 @@ impl<'a> TileDecoder<'a> {
                 }
             }
             self.quant[pos] = level;
-            if std::env::var("OCAV1_DEBUG").is_ok() && self.mi_row == 0 && self.mi_col == 0 && plane == 0 {
-                eprintln!("coeff c={} pos={} level={}", c, pos, level);
-            }
             c -= 1;
         }
 
