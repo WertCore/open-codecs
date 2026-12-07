@@ -7171,6 +7171,51 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// AVX2 SGRProj box accumulation for one row band (interior columns).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sgr_accum_row_avx2(
+        acc_a: &mut [i32],
+        acc_b: &mut [i32],
+        src: &[u16],
+        row_off: usize,
+        x: i32,
+        w: usize,
+        aw: usize,
+        arow: usize,
+        r: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let mut j = -1i32;
+        let j_end = w as i32;
+        while j + 8 <= j_end {
+            let aidx = arow + (j + 1) as usize;
+            let mut acca = _mm256_loadu_si256(acc_a.as_ptr().add(aidx) as *const __m256i);
+            let mut accb = _mm256_loadu_si256(acc_b.as_ptr().add(aidx) as *const __m256i);
+            for dx in -r..=r {
+                let ptr = src.as_ptr().add((row_off as i32 + x + j + dx) as usize);
+                let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr as *const __m128i));
+                accb = _mm256_add_epi32(accb, v);
+                acca = _mm256_add_epi32(acca, _mm256_mullo_epi32(v, v));
+            }
+            _mm256_storeu_si256(acc_a.as_mut_ptr().add(aidx) as *mut __m256i, acca);
+            _mm256_storeu_si256(acc_b.as_mut_ptr().add(aidx) as *mut __m256i, accb);
+            j += 8;
+        }
+        while j <= j_end {
+            let aidx = arow + (j + 1) as usize;
+            let base = row_off as i32 + x + j;
+            for dx in -r..=r {
+                let c = src[(base + dx) as usize] as i32;
+                acc_a[aidx] += c * c;
+                acc_b[aidx] += c;
+            }
+            j += 1;
+        }
+        let _ = aw;
+    }
+
     /// Box filter process (section 7.17.3) for one SGRProj pass.
     #[allow(clippy::too_many_arguments)]
     fn sgr_box_filter(
@@ -7200,8 +7245,8 @@ impl<'a> TileDecoder<'a> {
         let n2e = n_i * n_i * eps;
         let s = (((1i64 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e) as i64;
         let aw = w + 2;
-        let mut a_arr = vec![0i64; aw * (h + 2)];
-        let mut b_arr = vec![0i64; aw * (h + 2)];
+        let mut a_arr = vec![0i32; aw * (h + 2)];
+        let mut b_arr = vec![0i32; aw * (h + 2)];
         let one_over_n = ((1i64 << SGRPROJ_RECIP_BITS) + (n_i / 2)) / n_i;
         let stride = self.plane_stride(plane);
         let interior_x = x - 1 - r >= 0 && x + w as i32 + r <= plane_end_x;
@@ -7217,21 +7262,42 @@ impl<'a> TileDecoder<'a> {
                 } else {
                     (&cdef[plane], sy as usize * stride)
                 };
-                for j in -1..=(w as i32) {
-                    let aidx = (i + 1) as usize * aw + (j + 1) as usize;
-                    if interior_x {
-                        let base = row_off as i32 + x + j;
-                        for dx in -r..=r {
-                            let c = src[(base + dx) as usize] as i64;
-                            a_arr[aidx] += c * c;
-                            b_arr[aidx] += c;
-                        }
-                    } else {
-                        for dx in -r..=r {
-                            let cx = (x + j + dx).clamp(0, plane_end_x) as usize;
-                            let c = src[row_off + cx] as i64;
-                            a_arr[aidx] += c * c;
-                            b_arr[aidx] += c;
+                #[cfg(target_arch = "x86_64")]
+                let use_avx2_sgr = interior_x && is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_avx2_sgr = false;
+                if use_avx2_sgr {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        Self::sgr_accum_row_avx2(
+                            &mut a_arr,
+                            &mut b_arr,
+                            src,
+                            row_off,
+                            x,
+                            w,
+                            aw,
+                            (i + 1) as usize * aw,
+                            r,
+                        );
+                    }
+                } else {
+                    for j in -1..=(w as i32) {
+                        let aidx = (i + 1) as usize * aw + (j + 1) as usize;
+                        if interior_x {
+                            let base = row_off as i32 + x + j;
+                            for dx in -r..=r {
+                                let c = src[(base + dx) as usize] as i32;
+                                a_arr[aidx] += c * c;
+                                b_arr[aidx] += c;
+                            }
+                        } else {
+                            for dx in -r..=r {
+                                let cx = (x + j + dx).clamp(0, plane_end_x) as usize;
+                                let c = src[row_off + cx] as i32;
+                                a_arr[aidx] += c * c;
+                                b_arr[aidx] += c;
+                            }
                         }
                     }
                 }
@@ -7241,8 +7307,8 @@ impl<'a> TileDecoder<'a> {
         for i in -1..=(h as i32) {
             for j in -1..=(w as i32) {
                 let aidx = (i + 1) as usize * aw + (j + 1) as usize;
-                let a = a_arr[aidx];
-                let b = b_arr[aidx];
+                let a = a_arr[aidx] as i64;
+                let b = b_arr[aidx] as i64;
                 let a_r = round2_i64(a, (2 * (bd - 8)) as u32);
                 let d = round2_i64(b, (bd - 8) as u32);
                 let p = (a_r * n_i - d * d).max(0);
@@ -7255,8 +7321,8 @@ impl<'a> TileDecoder<'a> {
                     ((z << SGRPROJ_SGR_BITS) + (z / 2)) / (z + 1)
                 };
                 let b2 = ((1i64 << SGRPROJ_SGR_BITS) - a2) * b * one_over_n;
-                a_arr[aidx] = a2;
-                b_arr[aidx] = round2_i64(b2, SGRPROJ_RECIP_BITS);
+                a_arr[aidx] = a2 as i32;
+                b_arr[aidx] = round2_i64(b2, SGRPROJ_RECIP_BITS) as i32;
             }
         }
         let stride = self.plane_stride(plane);
@@ -7279,8 +7345,8 @@ impl<'a> TileDecoder<'a> {
                             3
                         };
                         let aidx = (i + dy + 1) as usize * aw + (j + dx + 1) as usize;
-                        a += weight * a_arr[aidx];
-                        b += weight * b_arr[aidx];
+                        a += weight * a_arr[aidx] as i64;
+                        b += weight * b_arr[aidx] as i64;
                     }
                 }
                 let center = cdef[plane][(y + i) as usize * stride + (x + j) as usize] as i64;
