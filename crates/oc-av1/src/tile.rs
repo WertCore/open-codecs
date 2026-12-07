@@ -13,6 +13,7 @@ use crate::tables::*;
 use crate::transform::{clip3, inv_2d, round2, round2_signed};
 use crate::frame::{FrameHeader, GM_IDENTITY, GM_TRANSLATION};
 
+
 fn reset_cdf_counts(cdf: &mut CdfContext) {
     cdf.mv_joint_ib[4] = 0;
     for i0 in 0..2 {
@@ -7355,11 +7356,20 @@ impl<'a> TileDecoder<'a> {
             blimit = bl;
             thresh = th;
         }
+        let filter_len = if filter_size == 4 {
+            4
+        } else if plane != 0 {
+            6
+        } else if filter_size == 8 {
+            8
+        } else {
+            16
+        };
         for i in 0..MI_SIZE {
             if apply_filter && lvl > 0 {
                 let sx = x_p + dy * i;
                 let sy = y_p + dx * i;
-                self.sample_filter(plane, sx, sy, limit, blimit, thresh, dx, dy, filter_size, bd_shift);
+                self.sample_filter(plane, sx, sy, limit, blimit, thresh, dx, dy, filter_size, filter_len, bd_shift);
             }
         }
     }
@@ -7448,6 +7458,7 @@ impl<'a> TileDecoder<'a> {
         dx: usize,
         dy: usize,
         filter_size: usize,
+        filter_len: usize,
         bd_shift: i32,
     ) {
         let stride = self.plane_stride(plane);
@@ -7464,16 +7475,6 @@ impl<'a> TileDecoder<'a> {
         if (q1 - q0).abs() > thresh_bd {
             hev_mask = 1;
         }
-
-        let filter_len = if filter_size == 4 {
-            4
-        } else if plane != 0 {
-            6
-        } else if filter_size == 8 {
-            8
-        } else {
-            16
-        };
 
         let limit_bd = limit << bd_shift;
         let blimit_bd = blimit << bd_shift;
@@ -7809,6 +7810,9 @@ impl<'a> TileDecoder<'a> {
         dir: usize,
         orig: &Planes,
     ) {
+        if pri_str == 0 && sec_str == 0 {
+            return;
+        }
         let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
         let x0 = (c * MI_SIZE) >> subx;
