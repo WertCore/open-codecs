@@ -92,7 +92,8 @@ fn h(t: &mut [i32], a: usize, bb: usize, flip: u8, r: u32) {
 /// Inverse DCT permutation (section 7.13.2.2).
 fn dct_perm(t: &mut [i32], n: u32) {
     let n0 = 1usize << n;
-    let copy: Vec<i32> = t[..n0].to_vec();
+    let mut copy = [0i32; 64];
+    copy[..n0].copy_from_slice(&t[..n0]);
     for i in 0..n0 {
         t[i] = copy[brev(n, i as u32) as usize];
     }
@@ -288,7 +289,8 @@ fn inv_dct(t: &mut [i32], n: u32, r: u32) {
 /// Inverse ADST input permutation (section 7.13.2.4).
 fn adst_in_perm(t: &mut [i32], n: u32) {
     let n0 = 1usize << n;
-    let copy: Vec<i32> = t[..n0].to_vec();
+    let mut copy = [0i32; 64];
+    copy[..n0].copy_from_slice(&t[..n0]);
     for i in 0..n0 {
         let idx = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
         t[i] = copy[idx];
@@ -298,7 +300,8 @@ fn adst_in_perm(t: &mut [i32], n: u32) {
 /// Inverse ADST output permutation (section 7.13.2.5).
 fn adst_out_perm(t: &mut [i32], n: u32) {
     let n0 = 1usize << n;
-    let copy: Vec<i32> = t[..n0].to_vec();
+    let mut copy = [0i32; 64];
+    copy[..n0].copy_from_slice(&t[..n0]);
     for i in 0..n0 {
         let a = (i >> 3) & 1;
         let bb = ((i >> 2) & 1) ^ ((i >> 3) & 1);
@@ -532,14 +535,16 @@ fn inv_1d(t: &mut [i32], n: u32, r: u32, tx_type: usize, lossless: bool, row: bo
 }
 
 /// 2D inverse transform (section 7.13.3). `dequant` is a 64x64 row-major
-/// buffer; the reconstructed residual is returned in the same layout.
+/// buffer; the reconstructed residual is written to `residual` in the same
+/// layout (only the [0..h][0..w] region is meaningful).
 pub fn inv_2d(
     tx_sz: usize,
     tx_type: usize,
     lossless: bool,
     bit_depth: u8,
-    dequant: &mut [[i32; 64]; 64],
-) -> [[i32; 64]; 64] {
+    dequant: &[[i32; 64]; 64],
+    residual: &mut [[i32; 64]; 64],
+) {
     use crate::geom::{tx_h_log2, tx_w_log2};
     let log2_w = tx_w_log2(tx_sz);
     let log2_h = tx_h_log2(tx_sz);
@@ -554,7 +559,6 @@ pub fn inv_2d(
     let row_clamp = bit_depth as i32 + 8;
     let col_clamp = (bit_depth as i32 + 6).max(16);
 
-    let mut residual = [[0i32; 64]; 64];
     let mut t = [0i32; 64];
 
     // Row transforms.
@@ -592,7 +596,6 @@ pub fn inv_2d(
             residual[i][j] = round2(t[i], col_shift);
         }
     }
-    residual
 }
 
 #[cfg(test)]

@@ -87,6 +87,9 @@ pub struct TileDecoder<'a> {
     planes: Planes,
     /// Luma stride after superres upscaling (None before upscaling).
     upscaled_stride: Option<usize>,
+    /// Reusable dequant/residual scratch for the inverse transform.
+    dq_scratch: [[i32; 64]; 64],
+    res_scratch: [[i32; 64]; 64],
 
     mi_cols: usize,
     mi_rows: usize,
@@ -235,6 +238,8 @@ impl<'a> TileDecoder<'a> {
                 vec![0u16; chroma_w * chroma_h],
             ],
             upscaled_stride: None,
+            dq_scratch: [[0; 64]; 64],
+            res_scratch: [[0; 64]; 64],
             mi_cols,
             mi_rows,
             mi_col_start,
@@ -2006,9 +2011,7 @@ impl<'a> TileDecoder<'a> {
     fn get_coeff_base_ctx(
         &self,
         tx_sz: usize,
-        plane: usize,
-        block_x: usize,
-        block_y: usize,
+        tx_class: usize,
         pos: usize,
         c: usize,
         is_eob: bool,
@@ -2017,7 +2020,6 @@ impl<'a> TileDecoder<'a> {
         let bwl = tx_w_log2(adj);
         let width = 1usize << bwl;
         let height = tx_h(adj);
-        let tx_type = self.compute_tx_type(plane, tx_sz, block_x, block_y);
         if is_eob {
             if c == 0 {
                 return SIG_COEF_CONTEXTS - 4;
@@ -2030,7 +2032,6 @@ impl<'a> TileDecoder<'a> {
             }
             return SIG_COEF_CONTEXTS - 1;
         }
-        let tx_class = Self::get_tx_class(tx_type);
         let row = pos >> bwl;
         let col = pos - (row << bwl);
         let mut mag = 0i32;
@@ -2053,15 +2054,13 @@ impl<'a> TileDecoder<'a> {
         ctx + COEFF_BASE_POS_CTX_OFFSET[idx.min(2)] as usize
     }
 
-    fn coeff_br_ctx(&self, tx_sz: usize, plane: usize, block_x: usize, block_y: usize, pos: usize) -> usize {
+    fn coeff_br_ctx(&self, tx_sz: usize, tx_class: usize, pos: usize) -> usize {
         let adj = adjusted_tx_size(tx_sz);
         let bwl = tx_w_log2(adj);
         let txw = tx_w(adj);
         let txh = tx_h(adj);
         let row = pos >> bwl;
         let col = pos - (row << bwl);
-        let tx_type = self.compute_tx_type(plane, tx_sz, block_x, block_y);
-        let tx_class = Self::get_tx_class(tx_type);
         let mut mag = 0i32;
         for idx in 0..3 {
             let ref_row = row as i32 + MAG_REF_OFFSET[tx_class][idx][0];
@@ -2262,6 +2261,7 @@ impl<'a> TileDecoder<'a> {
             self.transform_type(x4, y4, tx_sz);
         }
         self.plane_tx_type = self.compute_tx_type(plane, tx_sz, x4, y4);
+        let tx_class = Self::get_tx_class(self.plane_tx_type);
         let scan = self.get_scan(tx_sz);
 
         let eob_multisize =
@@ -2308,7 +2308,7 @@ impl<'a> TileDecoder<'a> {
             let pos = scan[c as usize] as usize;
             let level;
             if c == eob as i32 - 1 {
-                let ctx = self.get_coeff_base_ctx(tx_sz, plane, x4, y4, pos, c as usize, true)
+                let ctx = self.get_coeff_base_ctx(tx_sz, tx_class, pos, c as usize, true)
                     + SIG_COEF_CONTEXTS_EOB
                     - SIG_COEF_CONTEXTS;
                 let sym = self
@@ -2316,7 +2316,7 @@ impl<'a> TileDecoder<'a> {
                     .read_symbol(&mut self.cdf.coeff_base_eob[self.qctx][tx_sz_ctx][ptype][ctx]);
                 level = sym as i32 + 1;
             } else {
-                let ctx = self.get_coeff_base_ctx(tx_sz, plane, x4, y4, pos, c as usize, false);
+                let ctx = self.get_coeff_base_ctx(tx_sz, tx_class, pos, c as usize, false);
                 level = self
                     .sd
                     .read_symbol(&mut self.cdf.coeff_base[self.qctx][tx_sz_ctx][ptype][ctx])
@@ -2325,7 +2325,7 @@ impl<'a> TileDecoder<'a> {
             let mut level = level;
             if level > NUM_BASE_LEVELS as i32 {
                 for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
-                    let ctx = self.coeff_br_ctx(tx_sz, plane, x4, y4, pos);
+                    let ctx = self.coeff_br_ctx(tx_sz, tx_class, pos);
                     let sym = self.sd.read_symbol(
                         &mut self.cdf.coeff_br[self.qctx][tx_sz_ctx.min(TX_32X32)][ptype][ctx],
                     );
@@ -2414,35 +2414,40 @@ impl<'a> TileDecoder<'a> {
             self.plane_tx_type,
             DCT_FLIPADST | ADST_FLIPADST | H_FLIPADST | FLIPADST_FLIPADST
         );
-        let mut dequant = [[0i32; 64]; 64];
         let lo = -(1 << (7 + self.bit_depth()));
         let hi = (1 << (7 + self.bit_depth())) - 1;
+        let q_dc = self.get_dc_quant(plane);
+        let q_ac = self.get_ac_quant(plane);
+        let qm_level = if self.hdr.using_qmatrix && self.plane_tx_type < IDTX {
+            let level = self.seg_qm_level(plane);
+            if level < 15 { Some(level as usize) } else { None }
+        } else {
+            None
+        };
         for i in 0..th {
             for j in 0..tw {
-                let q = if i == 0 && j == 0 {
-                    self.get_dc_quant(plane)
-                } else {
-                    self.get_ac_quant(plane)
-                };
-                let q2 = if self.hdr.using_qmatrix && self.plane_tx_type < IDTX {
-                    let level = self.seg_qm_level(plane);
-                    if level < 15 {
-                        let m = QUANTIZER_MATRIX[level as usize][(plane > 0) as usize]
-                            [QM_OFFSET[tx_sz] + i * tw + j] as i32;
-                        round2(q * m, 5)
-                    } else {
-                        q
-                    }
+                let q = if i == 0 && j == 0 { q_dc } else { q_ac };
+                let q2 = if let Some(level) = qm_level {
+                    let m = QUANTIZER_MATRIX[level][(plane > 0) as usize]
+                        [QM_OFFSET[tx_sz] + i * tw + j] as i32;
+                    round2(q * m, 5)
                 } else {
                     q
                 };
                 let dq = self.quant[i * tw + j] * q2;
                 let sign = if dq < 0 { -1 } else { 1 };
                 let dq2 = sign * ((dq.abs() & 0xFFFFFF) / dq_denom);
-                dequant[i][j] = clip3(lo, hi, dq2);
+                self.dq_scratch[i][j] = clip3(lo, hi, dq2);
             }
         }
-        let residual = inv_2d(tx_sz, self.plane_tx_type, self.lossless, self.bit_depth(), &mut dequant);
+        inv_2d(
+            tx_sz,
+            self.plane_tx_type,
+            self.lossless,
+            self.bit_depth(),
+            &self.dq_scratch,
+            &mut self.res_scratch,
+        );
         let stride = self.plane_stride(plane);
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
         let plane_h = (self.mi_rows * MI_SIZE) >> suby;
@@ -2455,7 +2460,7 @@ impl<'a> TileDecoder<'a> {
                 if py >= plane_h || px >= stride {
                     continue;
                 }
-                let v = self.planes[plane][py * stride + px] as i32 + residual[i][j];
+                let v = self.planes[plane][py * stride + px] as i32 + self.res_scratch[i][j];
                 self.planes[plane][py * stride + px] = self.clip1(v) as u16;
             }
         }
@@ -2564,7 +2569,7 @@ impl<'a> TileDecoder<'a> {
     /// plane has a restoration type. Reads come from the pre/post-CDEF
     /// snapshots; writes go to a fresh copy of the CDEF frame.
     fn loop_restoration(&mut self, curr: &Planes) {
-        let cdef = self.planes.clone();
+        let cdef = std::mem::take(&mut self.planes);
         let mut out = cdef.clone();
         let fw = self.hdr.frame_width as usize;
         let fh = self.hdr.frame_height as usize;
@@ -3653,32 +3658,8 @@ impl<'a> TileDecoder<'a> {
     fn cdef_block(&mut self, r: usize, c: usize, idx: i8, orig: &Planes) {
         let subx = self.subsampling_x() as usize;
         let suby = self.subsampling_y() as usize;
-        // Copy the 8x8 luma block (and the subsampled chroma block).
-        let stride0 = self.plane_stride(0);
-        for y in 0..8 {
-            for x in 0..8 {
-                let sy = r * MI_SIZE + y;
-                let sx = c * MI_SIZE + x;
-                if sy < self.plane_height(0) && sx < stride0 {
-                    self.planes[0][sy * stride0 + sx] = orig[0][sy * stride0 + sx];
-                }
-            }
-        }
-        if self.num_planes() > 1 {
-            for p in 1..3 {
-                let stride = self.plane_stride(p);
-                let h = self.plane_height(p);
-                for y in 0..(8 >> suby) {
-                    for x in 0..(8 >> subx) {
-                        let sy = ((r * MI_SIZE) >> suby) + y;
-                        let sx = ((c * MI_SIZE) >> subx) + x;
-                        if sy < h && sx < stride {
-                            self.planes[p][sy * stride + sx] = orig[p][sy * stride + sx];
-                        }
-                    }
-                }
-            }
-        }
+        // The 8x8 blocks are disjoint and `planes` still holds the original
+        // samples in this block's region, so no copy is needed.
         if idx < 0 {
             return;
         }
@@ -3689,7 +3670,16 @@ impl<'a> TileDecoder<'a> {
             && self.skip_at(r + 1, c + 1);
         let coeff_shift = (self.bit_depth() - 8) as i32;
         if !skip {
-            let (y_dir, var) = self.cdef_direction(r, c, orig);
+            let uv_pri_raw = if self.num_planes() > 1 {
+                self.hdr.cdef_uv_pri_strength[idx]
+            } else {
+                0
+            };
+            let (y_dir, var) = if self.hdr.cdef_y_pri_strength[idx] != 0 || uv_pri_raw != 0 {
+                self.cdef_direction(r, c, orig)
+            } else {
+                (0, 0)
+            };
             let mut pri_str = (self.hdr.cdef_y_pri_strength[idx] as i32) << coeff_shift;
             let sec_str = (self.hdr.cdef_y_sec_strength[idx] as i32) << coeff_shift;
             let dir = if pri_str == 0 { 0 } else { y_dir };
@@ -3803,9 +3793,71 @@ impl<'a> TileDecoder<'a> {
         let h = 8 >> suby;
         let stride = self.plane_stride(plane);
         let coeff_shift = (self.bit_depth() - 8) as i32;
+        let pri_adj = if pri_str == 0 {
+            0
+        } else {
+            (damping - floor_log2(pri_str as u32) as i32).max(0)
+        };
+        let sec_adj = if sec_str == 0 {
+            0
+        } else {
+            (damping - floor_log2(sec_str as u32) as i32).max(0)
+        };
         let tap_set = ((pri_str >> coeff_shift) & 1) as usize;
         let pri_taps = CDEF_PRI_TAPS[tap_set];
         let sec_taps = CDEF_SEC_TAPS[tap_set];
+        // Interior blocks: every tap sample is available, so the per-tap
+        // bounds checks can be skipped.
+        let plane_h = (self.mi_rows * MI_SIZE) >> suby;
+        if x0 >= 2 && y0 >= 2 && x0 + w + 1 < stride && y0 + h + 1 < plane_h {
+            let mut taps = [(0i32, 0i32, 0i32, 0i32); 12];
+            let mut ti = 0;
+            for k in 0..2usize {
+                for sign in [-1i32, 1i32] {
+                    let dd = CDEF_DIRECTIONS[dir][k];
+                    taps[ti] = (
+                        sign * dd[0] * stride as i32 + sign * dd[1],
+                        pri_taps[k],
+                        pri_str,
+                        pri_adj,
+                    );
+                    ti += 1;
+                    for dir_off in [-2i32, 2i32] {
+                        let d = ((dir as i32 + dir_off) & 7) as usize;
+                        let dd = CDEF_DIRECTIONS[d][k];
+                        taps[ti] = (
+                            sign * dd[0] * stride as i32 + sign * dd[1],
+                            sec_taps[k],
+                            sec_str,
+                            sec_adj,
+                        );
+                        ti += 1;
+                    }
+                }
+            }
+            for i in 0..h {
+                for j in 0..w {
+                    let base = (y0 + i) * stride + x0 + j;
+                    let x = orig[plane][base] as i32;
+                    let mut sum = 0i32;
+                    let mut max = x;
+                    let mut min = x;
+                    for &(off, tap, thr, adj) in &taps {
+                        let p = orig[plane][(base as i32 + off) as usize] as i32;
+                        sum += tap * cdef_constrain_adj(p - x, thr, adj);
+                        if p > max {
+                            max = p;
+                        }
+                        if p < min {
+                            min = p;
+                        }
+                    }
+                    let v = x + ((8 + sum - (sum < 0) as i32) >> 4);
+                    self.planes[plane][base] = clip3(min, max, v) as u16;
+                }
+            }
+            return;
+        }
         for i in 0..h {
             for j in 0..w {
                 let x = orig[plane][(y0 + i) * stride + x0 + j] as i32;
@@ -3819,7 +3871,7 @@ impl<'a> TileDecoder<'a> {
                             self.mi_cols, self.mi_rows,
                         );
                         if available {
-                            sum += pri_taps[k] * cdef_constrain(p - x, pri_str, damping);
+                            sum += pri_taps[k] * cdef_constrain_adj(p - x, pri_str, pri_adj);
                             max = max.max(p);
                             min = min.min(p);
                         }
@@ -3830,7 +3882,7 @@ impl<'a> TileDecoder<'a> {
                                 self.mi_cols, self.mi_rows,
                             );
                             if available {
-                                sum += sec_taps[k] * cdef_constrain(s - x, sec_str, damping);
+                                sum += sec_taps[k] * cdef_constrain_adj(s - x, sec_str, sec_adj);
                                 max = max.max(s);
                                 min = min.min(s);
                             }
@@ -3895,12 +3947,12 @@ fn filter4_clamp(value: i32, bd_shift: i32) -> i32 {
     clip3(-(1 << (bd - 1)), (1 << (bd - 1)) - 1, value)
 }
 
-/// `constrain()` from section 7.15.3.
-fn cdef_constrain(diff: i32, threshold: i32, damping: i32) -> i32 {
+/// `constrain()` from section 7.15.3 with precomputed damping adjustment.
+#[inline]
+fn cdef_constrain_adj(diff: i32, threshold: i32, damping_adj: i32) -> i32 {
     if threshold == 0 {
         return 0;
     }
-    let damping_adj = (damping - floor_log2(threshold as u32) as i32).max(0);
     let sign = if diff < 0 { -1 } else { 1 };
     sign * clip3(0, diff.abs(), threshold - (diff.abs() >> damping_adj))
 }

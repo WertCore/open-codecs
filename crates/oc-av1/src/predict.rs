@@ -174,8 +174,10 @@ pub fn predict_intra(
     let span = w + h;
     let off = 2 * span + 4;
     let size = 4 * span + 16;
-    let mut above = vec![0i32; size];
-    let mut left = vec![0i32; size];
+    let _ = size;
+    // Fixed-size scratch (max tx 64x64: span<=128, indices stay below 640).
+    let mut above = [0i32; 640];
+    let mut left = [0i32; 640];
     let idx = |i: i32| (i + off as i32) as usize;
 
     // AboveRow.
@@ -192,8 +194,15 @@ pub fn predict_intra(
     } else {
         let extra = if have_above_right { 2 * w } else { w };
         let above_limit = (x + extra - 1).min(max_x);
-        for i in 0..span {
-            above[idx(i as i32)] = planes[plane][(y - 1) * stride + (x + i).min(above_limit)] as i32;
+        let unclamped = (above_limit - x + 1).min(span);
+        for i in 0..unclamped {
+            above[idx(i as i32)] = planes[plane][(y - 1) * stride + x + i] as i32;
+        }
+        if unclamped < span {
+            let v = planes[plane][(y - 1) * stride + above_limit] as i32;
+            for i in unclamped..span {
+                above[idx(i as i32)] = v;
+            }
         }
     }
     // LeftCol.

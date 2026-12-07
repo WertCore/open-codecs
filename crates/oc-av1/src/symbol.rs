@@ -54,24 +54,57 @@ impl<'a> SymbolDecoder<'a> {
         if n == 0 {
             return Ok(0);
         }
-        let mut value = 0u32;
-        for _ in 0..n {
-            let bit = if (self.bit_pos >> 3) < self.data.len() {
-                let byte = self.data[self.bit_pos >> 3];
-                let shift = 7 - (self.bit_pos & 7);
-                (byte >> shift) & 1
+        let byte_pos = self.bit_pos >> 3;
+        let bit_off = (self.bit_pos & 7) as u32;
+        let mut buf: u64 = 0;
+        for i in 0..8 {
+            let b = if byte_pos + i < self.data.len() {
+                self.data[byte_pos + i] as u64
             } else {
                 0
             };
-            value = (value << 1) | bit as u32;
-            self.bit_pos += 1;
+            buf = (buf << 8) | b;
         }
-        Ok(value)
+        self.bit_pos += n as usize;
+        Ok(((buf >> (64 - n - bit_off)) & ((1u64 << n) - 1)) as u32)
+    }
+
+    /// Range renormalisation tail shared by `read_symbol`/`read_bool`.
+    #[inline]
+    fn renorm(&mut self, prev: u32, cur: u32) {
+        self.range = prev - cur;
+        self.value -= cur;
+        let bits = 15 - floor_log2(self.range);
+        self.range <<= bits;
+        let num_bits = bits.min(self.max_bits.max(0) as u32);
+        let new_data = self.read_bits(num_bits).unwrap_or(0);
+        let padded = new_data << (bits - num_bits);
+        self.value = padded ^ (((self.value + 1) << bits) - 1);
+        self.max_bits -= bits as i32;
     }
 
     /// `read_symbol(cdf)`: decode one symbol and adapt the CDF in place.
+    #[inline]
     pub fn read_symbol(&mut self, cdf: &mut Cdf) -> u8 {
         let n = cdf.len() - 1;
+        if n == 2 {
+            // Binary fast path (the overwhelmingly common case).
+            let f0 = CDF_PROB_TOP - cdf[0] as u32;
+            let cur0 = (((self.range >> 8) * (f0 >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB;
+            let (symbol, prev, cur) = if self.value >= cur0 {
+                (0usize, self.range, cur0)
+            } else {
+                let f1 = CDF_PROB_TOP - cdf[1] as u32;
+                let cur1 = ((self.range >> 8) * (f1 >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT);
+                (1usize, cur0, cur1)
+            };
+            self.renorm(prev, cur);
+            if !self.disable_cdf_update {
+                update_cdf(cdf, symbol);
+            }
+            return symbol as u8;
+        }
         let mut cur = self.range;
         let mut symbol: usize = 0;
         let mut prev;
@@ -92,27 +125,27 @@ impl<'a> SymbolDecoder<'a> {
             }
         }
 
-        self.range = prev - cur;
-        self.value -= cur;
-
-        let bits = 15 - floor_log2(self.range);
-        self.range <<= bits;
-        let num_bits = bits.min(self.max_bits.max(0) as u32);
-        let new_data = self.read_bits(num_bits).unwrap_or(0);
-        let padded = new_data << (bits - num_bits);
-        self.value = padded ^ (((self.value + 1) << bits) - 1);
-        self.max_bits -= bits as i32;
-
+        self.renorm(prev, cur);
         if !self.disable_cdf_update {
             update_cdf(cdf, symbol);
         }
         symbol as u8
     }
 
-    /// `read_bool()`: a pseudo-raw bit with equal probability.
+    /// `read_bool()`: a pseudo-raw bit with equal probability. Equivalent to
+    /// `read_symbol` with the fixed CDF [1<<14, 1<<15, 0] (whose adaptation
+    /// is discarded), inlined without the CDF update.
+    #[inline]
     pub fn read_bool(&mut self) -> u8 {
-        let mut cdf: [u16; 3] = [1 << 14, 1 << 15, 0];
-        self.read_symbol(&mut cdf)
+        let cur0 = (((self.range >> 8) * ((1 << 14) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+            + EC_MIN_PROB;
+        if self.value >= cur0 {
+            self.renorm(self.range, cur0);
+            0
+        } else {
+            self.renorm(cur0, 0);
+            1
+        }
     }
 
     /// `read_literal(n)`: n arithmetic-coded bits, high bit first.
@@ -229,6 +262,7 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
 
 /// `update_cdf()`: move the decoded symbol's cumulative probability toward the
 /// extremes at a rate that slows as the counter saturates.
+#[inline]
 pub fn update_cdf(cdf: &mut Cdf, symbol: usize) {
     let n = cdf.len() - 1;
     let count = cdf[n];
