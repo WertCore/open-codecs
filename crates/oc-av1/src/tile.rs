@@ -14,6 +14,7 @@ use crate::transform::{clip3, inv_2d, round2, round2_signed};
 use crate::frame::{FrameHeader, GM_IDENTITY, GM_TRANSLATION};
 
 
+
 fn reset_cdf_counts(cdf: &mut CdfContext) {
     cdf.mv_joint_ib[4] = 0;
     for i0 in 0..2 {
@@ -1468,6 +1469,7 @@ impl<'a> TileDecoder<'a> {
                 let _ = is_compound;
             }
         }
+        let __tp = std::time::Instant::now();
         self.compute_prediction()?;
         self.residual()?;
         for y in 0..bh {
@@ -4280,7 +4282,12 @@ impl<'a> TileDecoder<'a> {
     ) {
         let mut buf = std::mem::take(&mut self.pred_scratch);
         buf.clear();
-        buf.resize(w * h, 0);
+        buf.reserve(w * h);
+        // SAFETY: capacity ensured above; predict_warp_plane_buf writes
+        // every output sample of the (multiple-of-8) region.
+        unsafe {
+            buf.set_len(w * h);
+        }
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
         self.predict_warp_plane_buf(plane, ref_rc, x, y, w, h, warp_params, round1, &mut buf);
         let max_val = (1i32 << self.bit_depth()) - 1;
@@ -5002,10 +5009,18 @@ impl<'a> TileDecoder<'a> {
                             .ok_or(Error::Invalid("missing reference frame"))?;
                         let mut buf0 = std::mem::take(&mut self.pred_scratch);
                         buf0.clear();
-                        buf0.resize(pred_w * pred_h, 0);
+                        buf0.reserve(pred_w * pred_h);
+                        // SAFETY: capacity ensured above; both buffers are
+                        // fully written by the prediction calls below.
+                        unsafe {
+                            buf0.set_len(pred_w * pred_h);
+                        }
                         let mut buf1v = std::mem::take(&mut self.pred_scratch2);
                         buf1v.clear();
-                        buf1v.resize(pred_w * pred_h, 0);
+                        buf1v.reserve(pred_w * pred_h);
+                        unsafe {
+                            buf1v.set_len(pred_w * pred_h);
+                        }
                         if use_warp == 2 {
                             self.predict_warp_plane_buf(
                                 plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h,
@@ -5290,7 +5305,12 @@ impl<'a> TileDecoder<'a> {
     ) -> Result<()> {
         let mut buf = std::mem::take(&mut self.pred_scratch);
         buf.clear();
-        buf.resize(w * h, 0);
+        buf.reserve(w * h);
+        // SAFETY: capacity ensured above; predict_inter_plane_buf writes
+        // every output sample.
+        unsafe {
+            buf.set_len(w * h);
+        }
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
         let res = self.predict_inter_plane_buf(
             plane,
@@ -5503,7 +5523,12 @@ impl<'a> TileDecoder<'a> {
         let intermediate_h = intermediate_h.max(0) as usize;
         let mut intermediate = std::mem::take(&mut self.inter_scratch);
         intermediate.clear();
-        intermediate.resize(intermediate_h * w, 0);
+        intermediate.reserve(intermediate_h * w);
+        // SAFETY: capacity ensured above; every element is written by
+        // the horizontal pass below before any read in the vertical pass.
+        unsafe {
+            intermediate.set_len(intermediate_h * w);
+        }
         let base_sample_y = start_y >> 10;
         // Per-column phase/base precomputed once (rows share them).
         let mut col_phase = [0usize; 128];
@@ -5887,6 +5912,7 @@ impl<'a> TileDecoder<'a> {
         if !self.skip {
             let eob = self.coeffs(plane, start_x, start_y, tx_sz)?;
             if eob > 0 {
+                let __tr = std::time::Instant::now();
                 self.reconstruct(plane, start_x, start_y, tx_sz)?;
             }
         }
@@ -6510,10 +6536,10 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn reconstruct(&mut self, plane: usize, start_x: usize, start_y: usize, tx_sz: usize) -> Result<()> {
-        let dq_denom = match tx_sz {
-            TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 2,
-            TX_64X64 | TX_32X64 | TX_64X32 => 4,
-            _ => 1,
+        let dq_shift: u32 = match tx_sz {
+            TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1,
+            TX_64X64 | TX_32X64 | TX_64X32 => 2,
+            _ => 0,
         };
         let w = tx_w(tx_sz);
         let h = tx_h(tx_sz);
@@ -6549,7 +6575,7 @@ impl<'a> TileDecoder<'a> {
                 };
                 let dq = self.quant[i * tw + j] * q2;
                 let sign = if dq < 0 { -1 } else { 1 };
-                let dq2 = sign * ((dq.abs() & 0xFFFFFF) / dq_denom);
+                let dq2 = sign * ((dq.abs() & 0xFFFFFF) >> dq_shift);
                 self.dq_scratch[i][j] = clip3(lo, hi, dq2);
             }
         }
@@ -7917,6 +7943,7 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    #[inline]
     fn narrow_filter(
         &mut self,
         plane: usize,
@@ -7957,6 +7984,7 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    #[inline]
     fn wide_filter(
         &mut self,
         plane: usize,
@@ -7973,15 +8001,21 @@ impl<'a> TileDecoder<'a> {
         } else {
             (2, 1)
         };
+        // Cache the 2n+2 distinct samples along the filter line once;
+        // every tap position clamps into this range.
+        let mut line = [0i32; 16];
+        for (k, p) in (-(n + 1)..=n).enumerate() {
+            let sy = (y as i32 + p * dy as i32) as usize;
+            let sx = (x as i32 + p * dx as i32) as usize;
+            line[k] = self.sample(plane, sy, sx);
+        }
         let mut f = [0i32; 16];
         for i in -n..n {
             let mut t = 0i32;
             for j in -n..=n {
                 let p = clip3(-(n + 1), n, i + j);
                 let tap = if j.abs() <= n2 { 2 } else { 1 };
-                let sy = (y as i32 + p * dy as i32) as usize;
-                let sx = (x as i32 + p * dx as i32) as usize;
-                t += self.sample(plane, sy, sx) * tap;
+                t += line[(p + n + 1) as usize] * tap;
             }
             f[(i + n) as usize] = round2(t, log2_size);
         }
