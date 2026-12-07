@@ -2196,8 +2196,10 @@ impl<'a> TileDecoder<'a> {
         if self.hdr.uses_lr {
             return Err(Error::Unsupported("loop restoration is not implemented"));
         }
-        if self.hdr.film_grain.is_some() || self.seq.film_grain_params_present {
-            return Err(Error::Unsupported("film grain is not implemented"));
+        if let Some(fg) = &self.hdr.film_grain {
+            if fg.apply_grain {
+                return Err(Error::Unsupported("film grain is not implemented"));
+            }
         }
         self.loop_filter();
         self.cdef();

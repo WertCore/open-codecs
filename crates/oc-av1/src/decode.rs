@@ -19,6 +19,21 @@ pub fn decode_frame(
             "only intra frames are implemented",
         ));
     }
+    if hdr.segmentation_enabled {
+        return Err(crate::error::Error::Unsupported(
+            "segmentation is not implemented",
+        ));
+    }
+    if hdr.using_qmatrix {
+        return Err(crate::error::Error::Unsupported(
+            "quantizer matrices are not implemented",
+        ));
+    }
+    if hdr.use_superres {
+        return Err(crate::error::Error::Unsupported(
+            "superres is not implemented",
+        ));
+    }
     let tile_offset = (hdr.header_bits + 7) / 8;
     if tile_offset > frame_payload.len() {
         return Err(crate::error::Error::Invalid("frame payload is truncated"));
@@ -107,7 +122,7 @@ pub fn decode_frame(
             hdr.mi_row_starts[tile_row + 1],
         )?;
         td.decode_tile()?;
-        let _ = td.finish();
+        td.finish()?;
     }
     td.apply_filters()?;
     let mut img = td.into_decoded();
