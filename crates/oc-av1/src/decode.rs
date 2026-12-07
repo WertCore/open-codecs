@@ -125,6 +125,7 @@ pub fn decode_frame(
         td.finish()?;
     }
     td.apply_filters()?;
+    td.apply_film_grain();
     let mut img = td.into_decoded();
     // The decoder works on the MiCols/MiRows-padded plane size; the output
     // picture is FrameWidth x FrameHeight (section 7.18). Repack each plane
