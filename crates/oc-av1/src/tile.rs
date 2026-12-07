@@ -7900,18 +7900,32 @@ const SGR_A2_TABLE: [i32; 255] = {
             16
         };
         #[cfg(target_arch = "x86_64")]
-        let use_sse_narrow = pass == 1
-            && filter_size == 4
+        let use_sse_narrow = filter_size == 4
             && apply_filter
             && lvl > 0
             && is_x86_feature_detected!("sse4.1");
         #[cfg(not(target_arch = "x86_64"))]
         let use_sse_narrow = false;
-        if use_sse_narrow {
+        if use_sse_narrow && pass == 1 {
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 let stride = self.plane_stride(plane);
                 Self::narrow_row_sse41(
+                    &mut self.planes[plane],
+                    stride,
+                    x_p,
+                    y_p,
+                    thresh << bd_shift,
+                    limit << bd_shift,
+                    blimit << bd_shift,
+                    bd_shift,
+                );
+            }
+        } else if use_sse_narrow {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let stride = self.plane_stride(plane);
+                Self::narrow_col_sse41(
                     &mut self.planes[plane],
                     stride,
                     x_p,
@@ -8012,28 +8026,27 @@ const SGR_A2_TABLE: [i32; 255] = {
     /// SSE4.1 narrow loop-filter for one horizontal-edge segment of 4
     /// samples (filter_size == 4): identical arithmetic to the scalar
     /// mask decision plus `narrow_filter`.
+    /// Shared narrow-filter arithmetic on four sample lanes; returns the
+    /// final (mask-blended) q0/p0/q1/p1 vectors.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.1")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn narrow_row_sse41(
-        plane_data: &mut [u16],
-        stride: usize,
-        x: usize,
-        y: usize,
+    unsafe fn narrow4_sse41(
+        q0v: std::arch::x86_64::__m128i,
+        q1v: std::arch::x86_64::__m128i,
+        p0v: std::arch::x86_64::__m128i,
+        p1v: std::arch::x86_64::__m128i,
         thresh_bd: i32,
         limit_bd: i32,
         blimit_bd: i32,
         bd_shift: i32,
+    ) -> (
+        std::arch::x86_64::__m128i,
+        std::arch::x86_64::__m128i,
+        std::arch::x86_64::__m128i,
+        std::arch::x86_64::__m128i,
     ) {
         use std::arch::x86_64::*;
-        let load4 = |row: isize| -> __m128i {
-            let ptr = plane_data.as_ptr().add((row as usize) * stride + x);
-            _mm_cvtepu16_epi32(_mm_loadl_epi64(ptr as *const __m128i))
-        };
-        let q0v = load4(y as isize);
-        let q1v = load4(y as isize + 1);
-        let p0v = load4(y as isize - 1);
-        let p1v = load4(y as isize - 2);
         let zero = _mm_setzero_si128();
         let absdiff = |a: __m128i, b: __m128i| _mm_abs_epi32(_mm_sub_epi32(a, b));
         let thresh_v = _mm_set1_epi32(thresh_bd);
@@ -8076,6 +8089,45 @@ const SGR_A2_TABLE: [i32; 255] = {
         let f = _mm_srai_epi32(_mm_add_epi32(filter1, _mm_set1_epi32(1)), 1);
         let oq1 = _mm_add_epi32(fc(_mm_sub_epi32(qs1, f)), bias);
         let op1 = _mm_add_epi32(fc(_mm_add_epi32(ps1, f)), bias);
+        let skip_mask = _mm_or_si128(mask, hev);
+        (
+            _mm_blendv_epi8(oq0, q0v, mask),
+            _mm_blendv_epi8(op0, p0v, mask),
+            _mm_blendv_epi8(oq1, q1v, skip_mask),
+            _mm_blendv_epi8(op1, p1v, skip_mask),
+        )
+    }
+
+    /// Horizontal-edge narrow filter (pass 1): contiguous loads/stores.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.1")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn narrow_row_sse41(
+        plane_data: &mut [u16],
+        stride: usize,
+        x: usize,
+        y: usize,
+        thresh_bd: i32,
+        limit_bd: i32,
+        blimit_bd: i32,
+        bd_shift: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let load4 = |row: isize| -> __m128i {
+            let ptr = plane_data.as_ptr().add((row as usize) * stride + x);
+            _mm_cvtepu16_epi32(_mm_loadl_epi64(ptr as *const __m128i))
+        };
+        let (q0f, p0f, q1f, p1f) = Self::narrow4_sse41(
+            load4(y as isize),
+            load4(y as isize + 1),
+            load4(y as isize - 1),
+            load4(y as isize - 2),
+            thresh_bd,
+            limit_bd,
+            blimit_bd,
+            bd_shift,
+        );
+        let zero = _mm_setzero_si128();
         let mut store_row = |row: isize, vals: __m128i| {
             let packed = _mm_packus_epi32(vals, zero);
             _mm_storel_epi64(
@@ -8083,11 +8135,67 @@ const SGR_A2_TABLE: [i32; 255] = {
                 packed,
             );
         };
-        store_row(y as isize, _mm_blendv_epi8(oq0, q0v, mask));
-        store_row(y as isize - 1, _mm_blendv_epi8(op0, p0v, mask));
-        let skip_mask = _mm_or_si128(mask, hev);
-        store_row(y as isize + 1, _mm_blendv_epi8(oq1, q1v, skip_mask));
-        store_row(y as isize - 2, _mm_blendv_epi8(op1, p1v, skip_mask));
+        store_row(y as isize, q0f);
+        store_row(y as isize - 1, p0f);
+        store_row(y as isize + 1, q1f);
+        store_row(y as isize - 2, p1f);
+    }
+
+    /// Vertical-edge narrow filter (pass 0): strided samples gathered via
+    /// scalar loads into lanes, scattered back via a stack staging array.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.1")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn narrow_col_sse41(
+        plane_data: &mut [u16],
+        stride: usize,
+        x: usize,
+        y: usize,
+        thresh_bd: i32,
+        limit_bd: i32,
+        blimit_bd: i32,
+        bd_shift: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let g = |dx: isize| -> __m128i {
+            let c = (x as isize + dx) as usize;
+            _mm_set_epi32(
+                plane_data[(y + 3) * stride + c] as i32,
+                plane_data[(y + 2) * stride + c] as i32,
+                plane_data[(y + 1) * stride + c] as i32,
+                plane_data[y * stride + c] as i32,
+            )
+        };
+        let (q0f, p0f, q1f, p1f) = Self::narrow4_sse41(
+            g(0),
+            g(1),
+            g(-1),
+            g(-2),
+            thresh_bd,
+            limit_bd,
+            blimit_bd,
+            bd_shift,
+        );
+        let mut tmp = [0i32; 4];
+        let put = |vals: __m128i, tmp: &mut [i32; 4]| {
+            _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, vals);
+        };
+        put(q0f, &mut tmp);
+        for i in 0..4 {
+            plane_data[(y + i) * stride + x] = tmp[i] as u16;
+        }
+        put(p0f, &mut tmp);
+        for i in 0..4 {
+            plane_data[(y + i) * stride + x - 1] = tmp[i] as u16;
+        }
+        put(q1f, &mut tmp);
+        for i in 0..4 {
+            plane_data[(y + i) * stride + x + 1] = tmp[i] as u16;
+        }
+        put(p1f, &mut tmp);
+        for i in 0..4 {
+            plane_data[(y + i) * stride + x - 2] = tmp[i] as u16;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

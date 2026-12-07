@@ -116,6 +116,35 @@ impl<'a> SymbolDecoder<'a> {
             }
             return symbol as u8;
         }
+        if n == 3 {
+            // Unrolled generic loop for the common 3-symbol CDFs
+            // (coefficient base levels).
+            let f0 = CDF_PROB_TOP - cdf[0] as u32;
+            let cur0 =
+                (((self.range >> 8) * (f0 >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * 2;
+            if self.value >= cur0 {
+                self.renorm(self.range, cur0);
+                if !self.disable_cdf_update {
+                    update_cdf(cdf, 0);
+                }
+                return 0;
+            }
+            let f1 = CDF_PROB_TOP - cdf[1] as u32;
+            let cur1 =
+                (((self.range >> 8) * (f1 >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+            if self.value >= cur1 {
+                self.renorm(cur0, cur1);
+                if !self.disable_cdf_update {
+                    update_cdf(cdf, 1);
+                }
+                return 1;
+            }
+            self.renorm(cur1, 0);
+            if !self.disable_cdf_update {
+                update_cdf(cdf, 2);
+            }
+            return 2;
+        }
         let mut cur = self.range;
         let mut symbol: usize = 0;
         let mut prev;
