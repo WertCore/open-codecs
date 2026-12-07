@@ -7216,6 +7216,20 @@ impl<'a> TileDecoder<'a> {
         let _ = aw;
     }
 
+const SGR_A2_TABLE: [i32; 255] = {
+    let mut t = [0i32; 255];
+    let mut z = 0usize;
+    while z < 255 {
+        t[z] = if z == 0 {
+            1
+        } else {
+            ((((z as i64) << SGRPROJ_SGR_BITS) + (z as i64 / 2)) / (z as i64 + 1)) as i32
+        };
+        z += 1;
+    }
+    t
+};
+
     /// Box filter process (section 7.17.3) for one SGRProj pass.
     #[allow(clippy::too_many_arguments)]
     fn sgr_box_filter(
@@ -7315,10 +7329,8 @@ impl<'a> TileDecoder<'a> {
                 let z = round2_i64(p * s, SGRPROJ_MTABLE_BITS);
                 let a2 = if z >= 255 {
                     256
-                } else if z == 0 {
-                    1
                 } else {
-                    ((z << SGRPROJ_SGR_BITS) + (z / 2)) / (z + 1)
+                    Self::SGR_A2_TABLE[z as usize] as i64
                 };
                 let b2 = ((1i64 << SGRPROJ_SGR_BITS) - a2) * b * one_over_n;
                 a_arr[aidx] = a2 as i32;
@@ -7831,15 +7843,17 @@ impl<'a> TileDecoder<'a> {
         let plane_size = plane_residual_size(mi_size, plane, subx, suby);
         let skip = self.skips[mi_idx] != 0;
         let is_intra = self.is_inters[mi_idx] == 0;
+        // Block/tx dimensions are powers of two, so the edge tests are
+        // mask operations rather than divisions.
         let is_block_edge = if pass == 0 {
-            x_p % block_w(plane_size) == 0
+            x_p & (block_w(plane_size) - 1) == 0
         } else {
-            y_p % block_h(plane_size) == 0
+            y_p & (block_h(plane_size) - 1) == 0
         };
         let is_tx_edge = if pass == 0 {
-            x_p % tx_w(tx_sz) == 0
+            x_p & (tx_w(tx_sz) - 1) == 0
         } else {
-            y_p % tx_h(tx_sz) == 0
+            y_p & (tx_h(tx_sz) - 1) == 0
         };
         let apply_filter = if !is_tx_edge {
             false
