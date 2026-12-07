@@ -6299,6 +6299,9 @@ impl<'a> TileDecoder<'a> {
                 let mut length = 0;
                 loop {
                     length += 1;
+                    if length > 32 {
+                        return Err(Error::Invalid("coefficient level overflow"));
+                    }
                     let bit = self.sd.read_literal(1);
                     if bit != 0 {
                         break;
@@ -6995,6 +6998,9 @@ impl<'a> TileDecoder<'a> {
                 let (xi, yi) = get_xy(plane, i);
                 let (xj, yj) = get_xy(plane, i + 1);
                 let (dx, dy) = (xj - xi, yj - yi);
+                if dx == 0 {
+                    continue;
+                }
                 let delta = dy * ((65536 + (dx >> 1)) / dx);
                 for x in 0..dx {
                     scaling_lut[plane][(xi + x) as usize] = yi + ((x * delta + 32768) >> 16);

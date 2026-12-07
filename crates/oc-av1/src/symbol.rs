@@ -74,15 +74,23 @@ impl<'a> SymbolDecoder<'a> {
     /// Range renormalisation tail shared by `read_symbol`/`read_bool`.
     #[inline]
     fn renorm(&mut self, prev: u32, cur: u32) {
-        self.range = prev - cur;
-        self.value -= cur;
+        self.range = prev.saturating_sub(cur);
+        self.value = self.value.saturating_sub(cur);
+        if self.range == 0 {
+            // Corrupt-stream guard: a zero-frequency symbol was selected.
+            // Reset to a sane state instead of propagating a zero range.
+            self.range = CDF_PROB_TOP;
+            self.value = 0;
+            self.max_bits = self.max_bits.saturating_sub(15);
+            return;
+        }
         let bits = 15 - floor_log2(self.range);
         self.range <<= bits;
         let num_bits = bits.min(self.max_bits.max(0) as u32);
         let new_data = self.read_bits(num_bits).unwrap_or(0);
         let padded = new_data << (bits - num_bits);
         self.value = padded ^ (((self.value + 1) << bits) - 1);
-        self.max_bits -= bits as i32;
+        self.max_bits = self.max_bits.saturating_sub(bits as i32);
     }
 
     /// `read_symbol(cdf)`: decode one symbol and adapt the CDF in place.
@@ -154,7 +162,7 @@ impl<'a> SymbolDecoder<'a> {
     pub fn read_literal(&mut self, n: u32) -> u32 {
         let mut x = 0u32;
         for _ in 0..n {
-            x = (x << 1) | self.read_bool() as u32;
+            x = x.wrapping_shl(1) | self.read_bool() as u32;
         }
         x
     }
@@ -175,6 +183,10 @@ impl<'a> SymbolDecoder<'a> {
             return 0;
         }
         let w = floor_log2(n) + 1;
+        if w >= 32 {
+            // Only reachable on corrupt streams (valid callers use small n).
+            return self.read_literal(31);
+        }
         let m = (1u32 << w) - n;
         let v = self.read_literal(w - 1);
         if v < m {
@@ -189,8 +201,8 @@ impl<'a> SymbolDecoder<'a> {
         let (mut i, mut mk) = (0u32, 0u32);
         loop {
             let b2 = if i != 0 { k + i - 1 } else { k };
-            let a = 1u32 << b2;
-            if num_syms <= mk + 3 * a {
+            let a = 1u32.checked_shl(b2).unwrap_or(u32::MAX);
+            if num_syms <= mk.saturating_add(a.saturating_mul(3)) {
                 return self.read_ns(num_syms - mk) + mk;
             }
             if self.read_literal(1) != 0 {

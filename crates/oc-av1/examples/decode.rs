@@ -7,17 +7,26 @@ fn main() {
     let path = args.next().expect("usage: decode <file.obu> <out.yuv>");
     let out = args.next().expect("usage: decode <file.obu> <out.yuv>");
     let data = std::fs::read(&path).expect("read input");
-    let obus = oc_av1::obu::parse_obus(&data).expect("parse OBUs");
+    let obus = oc_av1::obu::parse_obus(&data).unwrap_or_else(|e| {
+        eprintln!("decode error: {e}");
+        std::process::exit(1);
+    });
     let mut seq = None;
     let mut state = oc_av1::DecoderState::new();
     let mut buf: Vec<u8> = Vec::new();
     for obu in &obus {
         match obu.obu_type {
             oc_av1::ObuType::SequenceHeader => {
-                seq = Some(oc_av1::sequence::parse_sequence_header(obu.payload).unwrap());
+                seq = Some(oc_av1::sequence::parse_sequence_header(obu.payload).unwrap_or_else(|e| {
+                    eprintln!("decode error: {e}");
+                    std::process::exit(1);
+                }));
             }
             oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
-                let s = seq.as_ref().expect("sequence header first");
+                let s = seq.as_ref().unwrap_or_else(|| {
+                    eprintln!("decode error: sequence header first");
+                    std::process::exit(1);
+                });
                 if let Some(slot) = oc_av1::frame::peek_show_existing(s, obu.payload) {
                     let img = state.display_frame(slot).unwrap_or_else(|| {
                         eprintln!("decode error: show_existing_frame with no stored frame");
