@@ -116,7 +116,7 @@ fn edge_filter(buf: &mut [i32], off: usize, sz: usize, strength: u32, left: bool
 }
 
 /// `intra edge upsample` (section 7.11.2.11). `buf` is indexed with `off`.
-fn edge_upsample(buf: &mut [i32], off: usize, num_px: usize) {
+fn edge_upsample(buf: &mut [i32], off: usize, num_px: usize, bit_depth: u8) {
     let mut dup = vec![0i32; num_px + 3];
     dup[0] = buf[off - 1];
     for i in -1i32..num_px as i32 {
@@ -126,7 +126,7 @@ fn edge_upsample(buf: &mut [i32], off: usize, num_px: usize) {
     buf[off - 2] = dup[0];
     for i in 0..num_px {
         let s = -dup[i] + 9 * dup[i + 1] + 9 * dup[i + 2] - dup[i + 3];
-        let s = clip1(round2(s, 4), 8);
+        let s = clip1(round2(s, 4), bit_depth);
         buf[off + 2 * i - 1] = s;
         buf[off + 2 * i] = dup[i + 2];
     }
@@ -165,6 +165,11 @@ pub fn predict_intra(
     let suby = if plane > 0 && subsampling_y { 1 } else { 0 };
     let max_x = (mi_cols * MI_SIZE >> subx) - 1;
     let max_y = (mi_rows * MI_SIZE >> suby) - 1;
+    // Transform blocks at the bottom/right frame edge may extend past the
+    // padded plane; only the in-frame samples are written (the samples
+    // beyond are discarded by the output crop).
+    let plane_w = max_x + 1;
+    let plane_h = max_y + 1;
 
     let span = w + h;
     let off = 2 * span + 4;
@@ -257,12 +262,12 @@ pub fn predict_intra(
             upsample_above = edge_upsample_selected(w, h, filter_type, p_angle - 90);
             let num_px = w + if p_angle < 90 { h } else { 0 };
             if upsample_above {
-                edge_upsample(&mut above, off, num_px);
+                edge_upsample(&mut above, off, num_px, bit_depth);
             }
             upsample_left = edge_upsample_selected(w, h, filter_type, p_angle - 180);
             let num_px = h + if p_angle > 180 { w } else { 0 };
             if upsample_left {
-                edge_upsample(&mut left, off, num_px);
+                edge_upsample(&mut left, off, num_px, bit_depth);
             }
         }
 
@@ -333,7 +338,9 @@ pub fn predict_intra(
                 } else {
                     pred = left[idx(i as i32)];
                 }
-                planes[plane][(y + i) * stride + (x + j)] = clip1(pred, bit_depth) as u16;
+                if y + i < plane_h && x + j < plane_w {
+                        planes[plane][(y + i) * stride + (x + j)] = clip1(pred, bit_depth) as u16;
+                    }
             }
         }
         return Ok(());
@@ -368,7 +375,9 @@ pub fn predict_intra(
             };
             for i in 0..h {
                 for j in 0..w {
-                    planes[plane][(y + i) * stride + (x + j)] = avg as u16;
+                    if y + i < plane_h && x + j < plane_w {
+                        planes[plane][(y + i) * stride + (x + j)] = avg as u16;
+                    }
                 }
             }
         }
@@ -392,7 +401,9 @@ pub fn predict_intra(
                             + (256 - sm_x[j]) * above[idx(w as i32 - 1)];
                         round2(sp, 8)
                     };
-                    planes[plane][(y + i) * stride + (x + j)] = clip1(pred, bit_depth) as u16;
+                    if y + i < plane_h && x + j < plane_w {
+                        planes[plane][(y + i) * stride + (x + j)] = clip1(pred, bit_depth) as u16;
+                    }
                 }
             }
         }
@@ -412,7 +423,9 @@ pub fn predict_intra(
                     } else {
                         above[idx(-1)]
                     };
-                    planes[plane][(y + i) * stride + (x + j)] = clip1(pred, bit_depth) as u16;
+                    if y + i < plane_h && x + j < plane_w {
+                        planes[plane][(y + i) * stride + (x + j)] = clip1(pred, bit_depth) as u16;
+                    }
                 }
             }
         }
@@ -477,10 +490,13 @@ pub fn predict_chroma_from_luma(
     luma_avg = round2(luma_avg, (tx_w_log2(tx_sz) + tx_h_log2(tx_sz)) as u32);
     for i in 0..h {
         for j in 0..w {
-            let dc = planes[plane][(start_y + i) * chroma_stride + (start_x + j)] as i32;
+            let idx = (start_y + i) * chroma_stride + (start_x + j);
+            if idx >= planes[plane].len() {
+                continue;
+            }
+            let dc = planes[plane][idx] as i32;
             let scaled = round2_signed(alpha * (l[i * w + j] - luma_avg), 6);
-            planes[plane][(start_y + i) * chroma_stride + (start_x + j)] =
-                clip1(dc + scaled, bit_depth) as u16;
+            planes[plane][idx] = clip1(dc + scaled, bit_depth) as u16;
         }
     }
     Ok(())

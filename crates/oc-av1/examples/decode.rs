@@ -36,8 +36,10 @@ fn main() {
                 let mut buf = Vec::with_capacity(img.width * img.height * 3);
                 if depth == 8 {
                     for p in 0..s.color.num_planes {
-                        let pw = img.width >> (if p > 0 { subx } else { 0 });
-                        let ph = img.height >> (if p > 0 { suby } else { 0 });
+                        let sx = if p > 0 { subx } else { 0 };
+                        let sy = if p > 0 { suby } else { 0 };
+                        let pw = (img.width + (1 << sx) - 1) >> sx;
+                        let ph = (img.height + (1 << sy) - 1) >> sy;
                         for row in 0..ph {
                             let start = row * pw;
                             buf.extend(img.planes[p][start..start + pw].iter().map(|&v| v as u8));
@@ -45,8 +47,10 @@ fn main() {
                     }
                 } else {
                     for p in 0..s.color.num_planes {
-                        let pw = img.width >> (if p > 0 { subx } else { 0 });
-                        let ph = img.height >> (if p > 0 { suby } else { 0 });
+                        let sx = if p > 0 { subx } else { 0 };
+                        let sy = if p > 0 { suby } else { 0 };
+                        let pw = (img.width + (1 << sx) - 1) >> sx;
+                        let ph = (img.height + (1 << sy) - 1) >> sy;
                         for row in 0..ph {
                             let start = row * pw;
                             for &v in &img.planes[p][start..start + pw] {

@@ -494,6 +494,12 @@ impl<'a> TileDecoder<'a> {
         let is_compound = false;
         for y in 0..bh {
             for x in 0..bw {
+                // Per-4x4 arrays are frame-sized here (the specification
+                // conceptually pads them); edge blocks may extend past the
+                // frame, and those entries are never read.
+                if r + y >= self.mi_rows || c + x >= self.mi_cols {
+                    continue;
+                }
                 let idx = (r + y) * self.mi_cols + (c + x);
                 self.y_modes[idx] = self.y_mode as u8;
                 if self.has_chroma {
@@ -506,6 +512,9 @@ impl<'a> TileDecoder<'a> {
         self.residual()?;
         for y in 0..bh {
             for x in 0..bw {
+                if r + y >= self.mi_rows || c + x >= self.mi_cols {
+                    continue;
+                }
                 let idx = (r + y) * self.mi_cols + (c + x);
                 self.is_inters[idx] = self.is_inter as u8;
                 self.skip_modes[idx] = self.skip_mode as u8;
@@ -911,6 +920,9 @@ impl<'a> TileDecoder<'a> {
         let bh = bh4(self.mi_size);
         for y in 0..bh {
             for x in 0..bw {
+                if self.mi_row + y >= self.mi_rows || self.mi_col + x >= self.mi_cols {
+                    continue;
+                }
                 self.inter_tx_sizes[(self.mi_row + y) * self.mi_cols + (self.mi_col + x)] =
                     self.tx_size as u8;
             }
@@ -1222,11 +1234,14 @@ impl<'a> TileDecoder<'a> {
         // `LoopfilterTxSizes` is stored at plane 4x4 granularity; `row`/`col`
         // are luma 4x4 coordinates scaled by the subsampling factors.
         let lf_w = self.mi_cols >> subx;
+        let lf_h = self.mi_rows >> suby;
         let lf_row = row >> suby;
         let lf_col = col >> subx;
         for i in 0..step_y {
             for j in 0..step_x {
-                self.lf_tx_sizes[plane][(lf_row + i) * lf_w + (lf_col + j)] = tx_sz as u8;
+                if lf_row + i < lf_h && lf_col + j < lf_w {
+                    self.lf_tx_sizes[plane][(lf_row + i) * lf_w + (lf_col + j)] = tx_sz as u8;
+                }
             }
         }
         Ok(())
@@ -1316,7 +1331,9 @@ impl<'a> TileDecoder<'a> {
         };
         for i in 0..(tx_w(tx_sz) >> 2) {
             for j in 0..(tx_h(tx_sz) >> 2) {
-                self.tx_types[(y4 + j) * self.mi_cols + (x4 + i)] = tx_type as u8;
+                if y4 + j < self.mi_rows && x4 + i < self.mi_cols {
+                    self.tx_types[(y4 + j) * self.mi_cols + (x4 + i)] = tx_type as u8;
+                }
             }
         }
     }
@@ -1617,17 +1634,23 @@ impl<'a> TileDecoder<'a> {
             if plane == 0 {
                 for i in 0..w4 {
                     for j in 0..h4 {
-                        self.tx_types[(y4 + j) * self.mi_cols + (x4 + i)] = DCT_DCT as u8;
+                        if y4 + j < self.mi_rows && x4 + i < self.mi_cols {
+                            self.tx_types[(y4 + j) * self.mi_cols + (x4 + i)] = DCT_DCT as u8;
+                        }
                     }
                 }
             }
             for i in 0..w4 {
-                self.above_level[plane][x4 + i] = 0;
-                self.above_dc[plane][x4 + i] = 0;
+                if x4 + i < self.above_level[plane].len() {
+                    self.above_level[plane][x4 + i] = 0;
+                    self.above_dc[plane][x4 + i] = 0;
+                }
             }
             for i in 0..h4 {
-                self.left_level[plane][y4 + i] = 0;
-                self.left_dc[plane][y4 + i] = 0;
+                if y4 + i < self.left_level[plane].len() {
+                    self.left_level[plane][y4 + i] = 0;
+                    self.left_dc[plane][y4 + i] = 0;
+                }
             }
             return Ok(0);
         }
@@ -1756,12 +1779,16 @@ impl<'a> TileDecoder<'a> {
         cul_level = cul_level.min(63);
 
         for i in 0..w4 {
-            self.above_level[plane][x4 + i] = cul_level;
-            self.above_dc[plane][x4 + i] = dc_category;
+            if x4 + i < self.above_level[plane].len() {
+                self.above_level[plane][x4 + i] = cul_level;
+                self.above_dc[plane][x4 + i] = dc_category;
+            }
         }
         for i in 0..h4 {
-            self.left_level[plane][y4 + i] = cul_level;
-            self.left_dc[plane][y4 + i] = dc_category;
+            if y4 + i < self.left_level[plane].len() {
+                self.left_level[plane][y4 + i] = cul_level;
+                self.left_dc[plane][y4 + i] = dc_category;
+            }
         }
         Ok(eob as usize)
     }
@@ -1802,12 +1829,17 @@ impl<'a> TileDecoder<'a> {
         }
         let residual = inv_2d(tx_sz, self.plane_tx_type, self.lossless, self.bit_depth(), &mut dequant);
         let stride = self.plane_stride(plane);
+        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+        let plane_h = (self.mi_rows * MI_SIZE) >> suby;
         for i in 0..h {
             for j in 0..w {
                 let xx = if flip_lr { w - j - 1 } else { j };
                 let yy = if flip_ud { h - i - 1 } else { i };
                 let py = start_y + yy;
                 let px = start_x + xx;
+                if py >= plane_h || px >= stride {
+                    continue;
+                }
                 let v = self.planes[plane][py * stride + px] as i32 + residual[i][j];
                 self.planes[plane][py * stride + px] = self.clip1(v) as u16;
             }

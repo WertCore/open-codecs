@@ -36,5 +36,30 @@ pub fn decode_frame(
     td.decode_tile()?;
     let _ = td.finish();
     td.apply_filters()?;
-    Ok(td.into_decoded())
+    let mut img = td.into_decoded();
+    // The decoder works on the MiCols/MiRows-padded plane size; the output
+    // picture is FrameWidth x FrameHeight (section 7.18). Repack each plane
+    // tightly at the cropped size.
+    let fw = hdr.frame_width as usize;
+    let fh = hdr.frame_height as usize;
+    if fw != img.width || fh != img.height {
+        let mi_w = img.width;
+        for p in 0..3 {
+            let subx = if p > 0 && seq.color.subsampling_x { 1 } else { 0 };
+            let suby = if p > 0 && seq.color.subsampling_y { 1 } else { 0 };
+            let pw = (fw + (1 << subx) - 1) >> subx;
+            let ph = (fh + (1 << suby) - 1) >> suby;
+            let stride = mi_w >> subx;
+            let mut plane = vec![0u16; pw * ph];
+            for y in 0..ph {
+                let src = y * stride;
+                plane[y * pw..(y + 1) * pw]
+                    .copy_from_slice(&img.planes[p][src..src + pw]);
+            }
+            img.planes[p] = plane;
+        }
+        img.width = fw;
+        img.height = fh;
+    }
+    Ok(img)
 }
