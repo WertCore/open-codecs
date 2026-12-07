@@ -110,6 +110,13 @@ pub fn decode_frame_with_state(
     frame_payload: &[u8],
     state: &mut DecoderState,
 ) -> Result<Decoded> {
+    if hdr.show_existing_frame {
+        return state
+            .display_frame(hdr.frame_to_show_idx)
+            .ok_or(crate::error::Error::Invalid(
+                "show_existing_frame with no stored frame",
+            ));
+    }
     if hdr.frame_type == crate::frame::FrameType::Key && hdr.show_frame {
         state.clear();
     }
