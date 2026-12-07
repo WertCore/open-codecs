@@ -7368,7 +7368,11 @@ impl<'a> TileDecoder<'a> {
             if apply_filter && lvl > 0 {
                 let sx = x_p + dy * i;
                 let sy = y_p + dx * i;
-                self.sample_filter(plane, sx, sy, limit, blimit, thresh, dx, dy, filter_size, filter_len, bd_shift);
+                if pass == 1 {
+                    self.sample_filter::<true>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
+                } else {
+                    self.sample_filter::<false>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
+                }
             }
         }
     }
@@ -7446,7 +7450,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sample_filter(
+    fn sample_filter<const HORIZ: bool>(
         &mut self,
         plane: usize,
         x: usize,
@@ -7454,12 +7458,12 @@ impl<'a> TileDecoder<'a> {
         limit: i32,
         blimit: i32,
         thresh: i32,
-        dx: usize,
-        dy: usize,
         filter_size: usize,
         filter_len: usize,
         bd_shift: i32,
     ) {
+        let dx: usize = if HORIZ { 0 } else { 1 };
+        let dy: usize = if HORIZ { 1 } else { 0 };
         let stride = self.plane_stride(plane);
         let q0 = self.planes[plane][y * stride + x] as i32;
         let q1 = self.planes[plane][(y + dy) * stride + x + dx] as i32;
