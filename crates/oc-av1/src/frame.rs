@@ -995,8 +995,8 @@ fn parse_tile_info(
 
         cols_log2 = tile_cols_log2 as u8;
         rows_log2 = tile_rows_log2 as u8;
-        debug_assert_eq!(tile_cols, 1 << cols_log2);
-        debug_assert_eq!(tile_rows, 1 << rows_log2);
+        debug_assert!(tile_cols <= 1 << cols_log2);
+        debug_assert!(tile_rows <= 1 << rows_log2);
     } else {
         let mut widest_tile_sb = 0usize;
         mi_col_starts = Vec::new();
@@ -1032,8 +1032,8 @@ fn parse_tile_info(
 
         cols_log2 = tile_cols_log2 as u8;
         rows_log2 = tile_rows_log2 as u8;
-        debug_assert_eq!(tile_cols, 1 << cols_log2);
-        debug_assert_eq!(tile_rows, 1 << rows_log2);
+        debug_assert!(tile_cols <= 1 << cols_log2);
+        debug_assert!(tile_rows <= 1 << rows_log2);
     }
 
     let cols = mi_col_starts.len() - 1;
