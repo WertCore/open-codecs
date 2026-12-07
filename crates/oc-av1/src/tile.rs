@@ -142,7 +142,8 @@ impl<'a> TileDecoder<'a> {
         let chroma_h = luma_h >> suby;
         let lf_w = mi_cols >> subx;
         let lf_h = mi_rows >> suby;
-        let sd = SymbolDecoder::new(tile_data)?;
+        let mut sd = SymbolDecoder::new(tile_data)?;
+        sd.disable_cdf_update = hdr.disable_cdf_update;
         Ok(Self {
             seq: seq.clone(),
             hdr: hdr.clone(),
@@ -2842,6 +2843,28 @@ impl<'a> TileDecoder<'a> {
     /// `exit_symbol()`: consume and verify the tile-group trailing bits.
     pub fn finish(&mut self) -> Result<()> {
         self.sd.exit_symbol()
+    }
+
+    /// Point this decoder at another tile of the same frame (section
+    /// 5.11.1): CDFs restart from the saved frame CDFs, the symbol decoder
+    /// is reinitialised on the tile bytes, and above/left contexts are
+    /// cleared by `decode_tile`.
+    pub fn set_tile_range(
+        &mut self,
+        data: &'a [u8],
+        mi_col_start: usize,
+        mi_col_end: usize,
+        mi_row_start: usize,
+        mi_row_end: usize,
+    ) -> Result<()> {
+        self.mi_col_start = mi_col_start;
+        self.mi_col_end = mi_col_end;
+        self.mi_row_start = mi_row_start;
+        self.mi_row_end = mi_row_end;
+        self.cdf = CdfContext::default();
+        self.sd = SymbolDecoder::new(data)?;
+        self.sd.disable_cdf_update = self.hdr.disable_cdf_update;
+        Ok(())
     }
 }
 
