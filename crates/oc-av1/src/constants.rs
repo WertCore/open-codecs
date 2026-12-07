@@ -83,10 +83,22 @@ pub const NONE_REF_FRAME: u8 = 8;
 /// Extended mode values (INTRA_MODES_EXTENDED) for inter blocks.
 pub const NEARESTMV: usize = 14;
 pub const NEARMV: usize = 15;
-pub const NEWMV: usize = 16;
-pub const ZEROMV: usize = 17;
-pub const GLOBALMV: usize = 18;
-pub const NEAREST_NEARESTMV: usize = 19;
+pub const GLOBALMV: usize = 16;
+pub const NEWMV: usize = 17;
+pub const NEAREST_NEARESTMV: usize = 18;
+pub const NEAR_NEARMV: usize = 19;
+pub const NEAREST_NEWMV: usize = 20;
+pub const NEW_NEARESTMV: usize = 21;
+pub const NEAR_NEWMV: usize = 22;
+pub const NEW_NEARMV: usize = 23;
+pub const GLOBAL_GLOBALMV: usize = 24;
+pub const NEW_NEWMV: usize = 25;
+/// Compound types.
+pub const COMPOUND_WEDGE: u8 = 0;
+pub const COMPOUND_DIFFWTD: u8 = 1;
+pub const COMPOUND_AVERAGE: u8 = 2;
+pub const COMPOUND_INTRA: u8 = 3;
+pub const COMPOUND_DISTANCE: u8 = 4;
 pub const REF_CAT_LEVEL: i32 = 640;
 pub const MV_BORDER: i32 = 128;
 pub const CLASS0_SIZE: i32 = 2;

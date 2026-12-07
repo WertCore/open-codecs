@@ -1888,6 +1888,54 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    fn comp_ref_type_ctx(&self) -> usize {
+        // Section 8.3 `comp_ref_type` CDF selection.
+        let samedir = |a: u8, b: u8| (a >= BWDREF_FRAME) == (b >= BWDREF_FRAME);
+        let above_intra = self.above_ref_frame[0] <= INTRA_FRAME;
+        let left_intra = self.left_ref_frame[0] <= INTRA_FRAME;
+        let above_single = self.above_ref_frame[1] == NONE_REF_FRAME
+            || self.above_ref_frame[1] <= INTRA_FRAME;
+        let left_single = self.left_ref_frame[1] == NONE_REF_FRAME
+            || self.left_ref_frame[1] <= INTRA_FRAME;
+        let above_comp = self.avail_u && !above_intra && !above_single;
+        let left_comp = self.avail_l && !left_intra && !left_single;
+        let above_uni = above_comp
+            && samedir(self.above_ref_frame[0], self.above_ref_frame[1]);
+        let left_uni = left_comp
+            && samedir(self.left_ref_frame[0], self.left_ref_frame[1]);
+        if self.avail_u && !above_intra && self.avail_l && !left_intra {
+            let sd = samedir(self.above_ref_frame[0], self.left_ref_frame[0]) as usize;
+            if !above_comp && !left_comp {
+                1 + 2 * sd
+            } else if !above_comp {
+                if !left_uni { 1 } else { 3 + sd }
+            } else if !left_comp {
+                if !above_uni { 1 } else { 3 + sd }
+            } else if !above_uni && !left_uni {
+                0
+            } else if !above_uni || !left_uni {
+                2
+            } else {
+                3 + ((self.above_ref_frame[0] == BWDREF_FRAME)
+                    == (self.left_ref_frame[0] == BWDREF_FRAME)) as usize
+            }
+        } else if self.avail_u && self.avail_l {
+            if above_comp {
+                1 + 2 * above_uni as usize
+            } else if left_comp {
+                1 + 2 * left_uni as usize
+            } else {
+                2
+            }
+        } else if above_comp {
+            4 * above_uni as usize
+        } else if left_comp {
+            4 * left_uni as usize
+        } else {
+            2
+        }
+    }
+
     fn read_ref_frames(&mut self) -> Result<()> {
         if self.skip_mode {
             self.ref_frame = self.hdr.skip_mode_frame;
@@ -1916,7 +1964,84 @@ impl<'a> TileDecoder<'a> {
             0
         };
         if comp_mode != 0 {
-            return Err(Error::Unsupported("compound prediction is not implemented"));
+            // Compound-reference tree (section 5.11.24).
+            let crt_ctx = self.comp_ref_type_ctx();
+            let crt = self.sd.read_symbol(&mut self.cdf.comp_ref_type[crt_ctx]);
+            if crt == 0 {
+                // UNIDIR_COMP_REFERENCE
+                let ctx = Self::ref_count_ctx(
+                    self.count_refs(LAST_FRAME)
+                        + self.count_refs(LAST2_FRAME)
+                        + self.count_refs(LAST3_FRAME)
+                        + self.count_refs(GOLDEN_FRAME),
+                    self.count_refs(BWDREF_FRAME)
+                        + self.count_refs(ALTREF2_FRAME)
+                        + self.count_refs(ALTREF_FRAME),
+                );
+                let u = self.sd.read_symbol(&mut self.cdf.uni_comp_ref[ctx][0]);
+                if u != 0 {
+                    self.ref_frame = [BWDREF_FRAME, ALTREF_FRAME];
+                } else {
+                    let ctx1 = Self::ref_count_ctx(
+                        self.count_refs(LAST2_FRAME),
+                        self.count_refs(LAST3_FRAME) + self.count_refs(GOLDEN_FRAME),
+                    );
+                    let p1 = self.sd.read_symbol(&mut self.cdf.uni_comp_ref[ctx1][1]);
+                    if p1 != 0 {
+                        let ctx2 = Self::ref_count_ctx(
+                            self.count_refs(LAST3_FRAME),
+                            self.count_refs(GOLDEN_FRAME),
+                        );
+                        let p2 = self.sd.read_symbol(&mut self.cdf.uni_comp_ref[ctx2][2]);
+                        self.ref_frame = if p2 != 0 {
+                            [LAST_FRAME, GOLDEN_FRAME]
+                        } else {
+                            [LAST_FRAME, LAST3_FRAME]
+                        };
+                    } else {
+                        self.ref_frame = [LAST_FRAME, LAST2_FRAME];
+                    }
+                }
+            } else {
+                // BIDIR compound.
+                let ctx = Self::ref_count_ctx(
+                    self.count_refs(LAST_FRAME) + self.count_refs(LAST2_FRAME),
+                    self.count_refs(LAST3_FRAME) + self.count_refs(GOLDEN_FRAME),
+                );
+                let cr = self.sd.read_symbol(&mut self.cdf.comp_ref[ctx][0]);
+                let ref0 = if cr == 0 {
+                    let c1 = Self::ref_count_ctx(
+                        self.count_refs(LAST_FRAME),
+                        self.count_refs(LAST2_FRAME),
+                    );
+                    let p1 = self.sd.read_symbol(&mut self.cdf.comp_ref[c1][1]);
+                    if p1 != 0 { LAST2_FRAME } else { LAST_FRAME }
+                } else {
+                    let c2 = Self::ref_count_ctx(
+                        self.count_refs(LAST3_FRAME),
+                        self.count_refs(GOLDEN_FRAME),
+                    );
+                    let p2 = self.sd.read_symbol(&mut self.cdf.comp_ref[c2][2]);
+                    if p2 != 0 { GOLDEN_FRAME } else { LAST3_FRAME }
+                };
+                let cb_ctx = Self::ref_count_ctx(
+                    self.count_refs(BWDREF_FRAME) + self.count_refs(ALTREF2_FRAME),
+                    self.count_refs(ALTREF_FRAME),
+                );
+                let cb = self.sd.read_symbol(&mut self.cdf.comp_bwd_ref[cb_ctx][0]);
+                let ref1 = if cb == 0 {
+                    let c1 = Self::ref_count_ctx(
+                        self.count_refs(BWDREF_FRAME),
+                        self.count_refs(ALTREF2_FRAME),
+                    );
+                    let p1 = self.sd.read_symbol(&mut self.cdf.comp_bwd_ref[c1][1]);
+                    if p1 != 0 { ALTREF2_FRAME } else { BWDREF_FRAME }
+                } else {
+                    ALTREF_FRAME
+                };
+                self.ref_frame = [ref0, ref1];
+            }
+            return Ok(());
         }
         // Single-reference tree (section 5.11.24).
         let ctx_p1 = Self::ref_count_ctx(
@@ -2054,7 +2179,7 @@ impl<'a> TileDecoder<'a> {
         let idx = mv_row * self.mi_cols + mv_col;
         let cand_mode = self.y_modes[idx] as usize;
         let large = block_w(self.mi_sizes[idx] as usize).min(block_h(self.mi_sizes[idx] as usize)) >= 8;
-        let mut cand_mv = if (cand_mode == GLOBALMV || cand_mode == 28)
+        let mut cand_mv = if (cand_mode == GLOBALMV || cand_mode == GLOBAL_GLOBALMV)
             && self.hdr.gm_type[self.ref_frame[0] as usize] > GM_TRANSLATION
             && large
         {
@@ -2080,6 +2205,53 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// Compound search stack process (section 7.10.2.9).
+    fn search_stack_compound(
+        &mut self,
+        st: &mut MvStack,
+        mv_row: usize,
+        mv_col: usize,
+        weight: i32,
+        found_match: &mut bool,
+    ) {
+        let idx = mv_row * self.mi_cols + mv_col;
+        let cand_mode = self.y_modes[idx] as usize;
+        let mut cand_mvs = self.mv[idx];
+        if cand_mode == GLOBAL_GLOBALMV {
+            for list in 0..2 {
+                if self.hdr.gm_type[self.ref_frame[list] as usize] > GM_TRANSLATION {
+                    cand_mvs[list] = st.global_mvs[list];
+                }
+            }
+        }
+        for list in 0..2 {
+            self.lower_precision(&mut cand_mvs[list]);
+        }
+        *found_match = true;
+        for i in 0..st.found {
+            if st.mvs[i] == cand_mvs {
+                st.weights[i] += weight;
+                break;
+            }
+            if i + 1 == st.found && st.found < MAX_REF_MV_STACK_SIZE {
+                st.mvs[st.found] = cand_mvs;
+                st.weights[st.found] = weight;
+                st.found += 1;
+            }
+        }
+        if st.found == 0 && MAX_REF_MV_STACK_SIZE > 0 {
+            st.mvs[0] = cand_mvs;
+            st.weights[0] = weight;
+            st.found = 1;
+        }
+        if matches!(
+            cand_mode,
+            NEWMV | NEW_NEWMV | NEAR_NEWMV | NEW_NEARMV | NEAREST_NEWMV | NEW_NEARESTMV
+        ) {
+            st.new_mv_count += 1;
+        }
+    }
+
     fn add_ref_mv_candidate(
         &mut self,
         st: &mut MvStack,
@@ -2090,6 +2262,14 @@ impl<'a> TileDecoder<'a> {
     ) {
         let idx = mv_row * self.mi_cols + mv_col;
         if self.is_inters[idx] == 0 {
+            return;
+        }
+        if self.is_compound {
+            if self.ref_frames_mv[idx][0] == self.ref_frame[0]
+                && self.ref_frames_mv[idx][1] == self.ref_frame[1]
+            {
+                self.search_stack_compound(st, mv_row, mv_col, weight, found_match);
+            }
             return;
         }
         for cand_list in 0..2 {
@@ -2194,6 +2374,41 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// Add extra MV candidate process, compound form (section 7.10.2.13).
+    fn add_extra_mv_candidate_compound(
+        &self,
+        mv_row: usize,
+        mv_col: usize,
+        ref_id: &mut [[[i32; 2]; 2]; 2],
+        id_count: &mut [usize; 2],
+        ref_diff: &mut [[[i32; 2]; 2]; 2],
+        diff_count: &mut [usize; 2],
+    ) {
+        let idx = mv_row * self.mi_cols + mv_col;
+        for cand_list in 0..2 {
+            let cand_ref = self.ref_frames_mv[idx][cand_list];
+            if cand_ref <= INTRA_FRAME || cand_ref == NONE_REF_FRAME {
+                continue;
+            }
+            for list in 0..2 {
+                let mut cand_mv = self.mv[idx][cand_list];
+                if cand_ref == self.ref_frame[list] && id_count[list] < 2 {
+                    ref_id[list][id_count[list]] = cand_mv;
+                    id_count[list] += 1;
+                } else if diff_count[list] < 2 {
+                    if self.ref_sign_bias[cand_ref as usize]
+                        != self.ref_sign_bias[self.ref_frame[list] as usize]
+                    {
+                        cand_mv[0] *= -1;
+                        cand_mv[1] *= -1;
+                    }
+                    ref_diff[list][diff_count[list]] = cand_mv;
+                    diff_count[list] += 1;
+                }
+            }
+        }
+    }
+
     /// Temporal scan process (section 7.10.2.5), single-reference form.
     fn temporal_scan(&mut self, st: &mut MvStack) {
         let bw4v = bw4(self.mi_size);
@@ -2240,6 +2455,52 @@ impl<'a> TileDecoder<'a> {
             st.zero_mv_ctx = 1;
         }
         let w8 = self.mi_cols >> 1;
+        let field_at = |field: &[i32], r: usize, y8: usize, x8: usize| -> [i32; 2] {
+            let fi = ((r * (self.mi_rows >> 1) + y8) * w8 + x8) * 2;
+            if fi + 1 >= field.len() {
+                [-32768, -32768]
+            } else {
+                [field[fi], field[fi + 1]]
+            }
+        };
+        if self.is_compound {
+            let mut cand0 = field_at(&self.motion_field, self.ref_frame[0] as usize, y8, x8);
+            if cand0[0] == -32768 {
+                return;
+            }
+            let mut cand1 = field_at(&self.motion_field, self.ref_frame[1] as usize, y8, x8);
+            if cand1[0] == -32768 {
+                return;
+            }
+            self.lower_precision(&mut cand0);
+            self.lower_precision(&mut cand1);
+            if delta_row == 0 && delta_col == 0 {
+                let g0 = st.global_mvs[0];
+                let g1 = st.global_mvs[1];
+                st.zero_mv_ctx = if (cand0[0] - g0[0]).abs() >= 16
+                    || (cand0[1] - g0[1]).abs() >= 16
+                    || (cand1[0] - g1[0]).abs() >= 16
+                    || (cand1[1] - g1[1]).abs() >= 16
+                {
+                    1
+                } else {
+                    0
+                };
+            }
+            let pair = [cand0, cand1];
+            for idx in 0..st.found {
+                if st.mvs[idx] == pair {
+                    st.weights[idx] += 2;
+                    return;
+                }
+            }
+            if st.found < MAX_REF_MV_STACK_SIZE {
+                st.mvs[st.found] = pair;
+                st.weights[st.found] = 2;
+                st.found += 1;
+            }
+            return;
+        }
         let fi = (((self.ref_frame[0] as usize) * (self.mi_rows >> 1) + y8) * w8 + x8) * 2;
         if fi + 1 >= self.motion_field.len() {
             return;
@@ -2275,6 +2536,9 @@ impl<'a> TileDecoder<'a> {
         let bh4v = bh4(self.mi_size);
         let mut st = MvStack::default();
         st.global_mvs[0] = self.setup_global_mv(0);
+        if self.is_compound {
+            st.global_mvs[1] = self.setup_global_mv(1);
+        }
         let mut found_match = false;
         self.scan_row(&mut st, -1, &mut found_match);
         let mut found_above = found_match as i32;
@@ -2335,32 +2599,100 @@ impl<'a> TileDecoder<'a> {
         sort_mv_stack(&mut st, 0, num_nearest);
         sort_mv_stack(&mut st, num_nearest, total_found);
         if st.found < 2 {
-            // Extra search process (single prediction).
+            // Extra search process (section 7.10.2.12).
             let w4v = bw4v.min(16).min(self.mi_cols - self.mi_col);
             let h4v = bh4v.min(16).min(self.mi_rows - self.mi_row);
             let num4x4 = w4v.min(h4v);
-            for pass in 0..2 {
-                let mut idx = 0usize;
-                while idx < num4x4 && st.found < 2 {
-                    let (mr, mc) = if pass == 0 {
-                        (self.mi_row as i32 - 1, self.mi_col as i32 + idx as i32)
-                    } else {
-                        (self.mi_row as i32 + idx as i32, self.mi_col as i32 - 1)
-                    };
-                    if !self.is_inside(mr, mc) {
-                        break;
+            if self.is_compound {
+                let mut ref_id = [[[0i32; 2]; 2]; 2];
+                let mut ref_diff = [[[0i32; 2]; 2]; 2];
+                let (mut id_count, mut diff_count) = ([0usize; 2], [0usize; 2]);
+                for pass in 0..2 {
+                    let mut idx = 0usize;
+                    while idx < num4x4 {
+                        let (mr, mc) = if pass == 0 {
+                            (self.mi_row as i32 - 1, self.mi_col as i32 + idx as i32)
+                        } else {
+                            (self.mi_row as i32 + idx as i32, self.mi_col as i32 - 1)
+                        };
+                        if !self.is_inside(mr, mc) {
+                            break;
+                        }
+                        let (mr, mc) = (mr as usize, mc as usize);
+                        self.add_extra_mv_candidate_compound(
+                            mr,
+                            mc,
+                            &mut ref_id,
+                            &mut id_count,
+                            &mut ref_diff,
+                            &mut diff_count,
+                        );
+                        idx += if pass == 0 {
+                            bw4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
+                        } else {
+                            bh4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
+                        };
                     }
-                    let (mr, mc) = (mr as usize, mc as usize);
-                    self.add_extra_mv_candidate(&mut st, mr, mc);
-                    idx += if pass == 0 {
-                        bw4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
-                    } else {
-                        bh4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
-                    };
                 }
-            }
-            for idx in st.found..2 {
-                st.mvs[idx][0] = st.global_mvs[0];
+                let mut combined = [[[0i32; 2]; 2]; 2];
+                for list in 0..2 {
+                    let mut cc = 0usize;
+                    for i in 0..id_count[list] {
+                        combined[cc][list] = ref_id[list][i];
+                        cc += 1;
+                    }
+                    for i in 0..diff_count[list] {
+                        if cc >= 2 {
+                            break;
+                        }
+                        combined[cc][list] = ref_diff[list][i];
+                        cc += 1;
+                    }
+                    while cc < 2 {
+                        combined[cc][list] = st.global_mvs[list];
+                        cc += 1;
+                    }
+                }
+                if st.found == 1 {
+                    let pick = if combined[0][0] == st.mvs[0][0] && combined[0][1] == st.mvs[0][1] {
+                        1
+                    } else {
+                        0
+                    };
+                    st.mvs[1] = combined[pick];
+                    st.weights[1] = 2;
+                    st.found = 2;
+                } else {
+                    for i in 0..2 {
+                        st.mvs[st.found] = combined[i];
+                        st.weights[st.found] = 2;
+                        st.found += 1;
+                    }
+                }
+            } else {
+                for pass in 0..2 {
+                    let mut idx = 0usize;
+                    while idx < num4x4 && st.found < 2 {
+                        let (mr, mc) = if pass == 0 {
+                            (self.mi_row as i32 - 1, self.mi_col as i32 + idx as i32)
+                        } else {
+                            (self.mi_row as i32 + idx as i32, self.mi_col as i32 - 1)
+                        };
+                        if !self.is_inside(mr, mc) {
+                            break;
+                        }
+                        let (mr, mc) = (mr as usize, mc as usize);
+                        self.add_extra_mv_candidate(&mut st, mr, mc);
+                        idx += if pass == 0 {
+                            bw4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
+                        } else {
+                            bh4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
+                        };
+                    }
+                }
+                for idx in st.found..2 {
+                    st.mvs[idx][0] = st.global_mvs[0];
+                }
             }
         }
         // Context and clamping process.
@@ -2378,9 +2710,14 @@ impl<'a> TileDecoder<'a> {
         }
         let bw_ = block_w(self.mi_size) as i32;
         let bh_ = block_h(self.mi_size) as i32;
-        for idx in 0..st.found {
-            st.mvs[idx][0][0] = self.clamp_mv_row(st.mvs[idx][0][0], MV_BORDER + bh_ * 8);
-            st.mvs[idx][0][1] = self.clamp_mv_col(st.mvs[idx][0][1], MV_BORDER + bw_ * 8);
+        let num_lists = if self.is_compound { 2 } else { 1 };
+        for list in 0..num_lists {
+            for idx in 0..st.found {
+                st.mvs[idx][list][0] =
+                    self.clamp_mv_row(st.mvs[idx][list][0], MV_BORDER + bh_ * 8);
+                st.mvs[idx][list][1] =
+                    self.clamp_mv_col(st.mvs[idx][list][1], MV_BORDER + bw_ * 8);
+            }
         }
         let (new_ctx, ref_ctx) = if close_matches == 0 {
             ((total_matches.min(1)) as usize, total_matches as usize)
@@ -2435,7 +2772,7 @@ impl<'a> TileDecoder<'a> {
     }
 
 
-    fn read_mv(&mut self, pred: [i32; 2]) {
+    fn read_mv(&mut self, list: usize, pred: [i32; 2]) {
         let joint = self.sd.read_symbol(&mut self.cdf.mv_joint);
         let mut diff = [0i32; 2];
         if joint == 2 || joint == 3 {
@@ -2444,28 +2781,52 @@ impl<'a> TileDecoder<'a> {
         if joint == 1 || joint == 3 {
             diff[1] = self.read_mv_component(1);
         }
-        self.mv_cur[0] = [pred[0] + diff[0], pred[1] + diff[1]];
+        self.mv_cur[list] = [pred[0] + diff[0], pred[1] + diff[1]];
+    }
+
+    fn get_mode(&self, ref_list: usize) -> usize {
+        let ym = self.y_mode;
+        if ref_list == 0 {
+            if ym < NEAREST_NEARESTMV {
+                ym
+            } else if ym == NEW_NEWMV || ym == NEW_NEARESTMV || ym == NEW_NEARMV {
+                NEWMV
+            } else if ym == NEAREST_NEARESTMV || ym == NEAREST_NEWMV {
+                NEARESTMV
+            } else if ym == NEAR_NEARMV || ym == NEAR_NEWMV {
+                NEARMV
+            } else {
+                GLOBALMV
+            }
+        } else if ym == NEW_NEWMV || ym == NEAREST_NEWMV || ym == NEAR_NEWMV {
+            NEWMV
+        } else if ym == NEAREST_NEARESTMV || ym == NEW_NEARESTMV {
+            NEARESTMV
+        } else if ym == NEAR_NEARMV || ym == NEW_NEARMV {
+            NEARMV
+        } else {
+            GLOBALMV
+        }
     }
 
     fn assign_mv(&mut self, st: &MvStack, ref_mv_idx: usize) {
-        let comp_mode = if self.y_mode < NEAREST_NEARESTMV {
-            self.y_mode
-        } else {
-            NEARESTMV
-        };
-        let pred = if comp_mode == GLOBALMV {
-            st.global_mvs[0]
-        } else {
-            let mut pos = if comp_mode == NEARESTMV { 0 } else { ref_mv_idx };
-            if comp_mode == NEWMV && st.found <= 1 {
-                pos = 0;
+        let lists = if self.is_compound { 2 } else { 1 };
+        for list in 0..lists {
+            let comp_mode = self.get_mode(list);
+            let pred = if comp_mode == GLOBALMV {
+                st.global_mvs[list]
+            } else {
+                let mut pos = if comp_mode == NEARESTMV { 0 } else { ref_mv_idx };
+                if comp_mode == NEWMV && st.found <= 1 {
+                    pos = 0;
+                }
+                st.mvs[pos][list]
+            };
+            if comp_mode == NEWMV {
+                self.read_mv(list, pred);
+            } else {
+                self.mv_cur[list] = pred;
             }
-            st.mvs[pos][0]
-        };
-        if comp_mode == NEWMV {
-            self.read_mv(pred);
-        } else {
-            self.mv_cur[0] = pred;
         }
     }
 
@@ -2521,7 +2882,7 @@ impl<'a> TileDecoder<'a> {
             return Ok(());
         }
         if !self.hdr.force_integer_mv
-            && (self.y_mode == GLOBALMV || self.y_mode == 28)
+            && (self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV)
             && self.hdr.gm_type[self.ref_frame[0] as usize] > GM_TRANSLATION
         {
             return Ok(());
@@ -2558,7 +2919,7 @@ impl<'a> TileDecoder<'a> {
         if large && self.y_mode == GLOBALMV {
             return self.hdr.gm_type[self.ref_frame[0] as usize] == GM_TRANSLATION;
         }
-        if large && self.y_mode == 28 {
+        if large && self.y_mode == GLOBAL_GLOBALMV {
             return self.hdr.gm_type[self.ref_frame[0] as usize] == GM_TRANSLATION
                 || self.hdr.gm_type[self.ref_frame[1] as usize] == GM_TRANSLATION;
         }
@@ -2596,14 +2957,113 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    fn comp_group_idx_ctx(&self) -> usize {
+        let mut ctx = 0usize;
+        if self.avail_u {
+            let above_single = self.above_ref_frame[1] == NONE_REF_FRAME
+                || self.above_ref_frame[1] <= INTRA_FRAME;
+            if !above_single {
+                ctx += self.comp_groups[(self.mi_row - 1) * self.mi_cols + self.mi_col] as usize;
+            } else if self.above_ref_frame[0] == ALTREF_FRAME {
+                ctx += 3;
+            }
+        }
+        if self.avail_l {
+            let left_single = self.left_ref_frame[1] == NONE_REF_FRAME
+                || self.left_ref_frame[1] <= INTRA_FRAME;
+            if !left_single {
+                ctx += self.comp_groups[self.mi_row * self.mi_cols + self.mi_col - 1] as usize;
+            } else if self.left_ref_frame[0] == ALTREF_FRAME {
+                ctx += 3;
+            }
+        }
+        ctx.min(5)
+    }
+
+    fn compound_idx_ctx(&self) -> usize {
+        let hint = |r: u8| -> u32 {
+            if r == INTRA_FRAME {
+                self.hdr.order_hint
+            } else {
+                let buf = self.hdr.ref_frame_idx[(r - LAST_FRAME) as usize] as usize;
+                self.refs
+                    .get(buf)
+                    .and_then(|o| o.as_ref())
+                    .map(|x| x.order_hint)
+                    .unwrap_or(0)
+            }
+        };
+        let bits = self.seq.order_hint_bits as u32;
+        let fwd = crate::frame::get_relative_dist(hint(self.ref_frame[0]), self.hdr.order_hint, bits).abs();
+        let bck = crate::frame::get_relative_dist(hint(self.ref_frame[1]), self.hdr.order_hint, bits).abs();
+        let mut ctx = if fwd == bck { 3usize } else { 0 };
+        if self.avail_u {
+            let above_single = self.above_ref_frame[1] == NONE_REF_FRAME
+                || self.above_ref_frame[1] <= INTRA_FRAME;
+            if !above_single {
+                ctx += self.compound_idxs[(self.mi_row - 1) * self.mi_cols + self.mi_col] as usize;
+            } else if self.above_ref_frame[0] == ALTREF_FRAME {
+                ctx += 1;
+            }
+        }
+        if self.avail_l {
+            let left_single = self.left_ref_frame[1] == NONE_REF_FRAME
+                || self.left_ref_frame[1] <= INTRA_FRAME;
+            if !left_single {
+                ctx += self.compound_idxs[self.mi_row * self.mi_cols + self.mi_col - 1] as usize;
+            } else if self.left_ref_frame[0] == ALTREF_FRAME {
+                ctx += 1;
+            }
+        }
+        ctx
+    }
+
+    /// `read_compound_type()` (section 5.11.28). Wedge/diff-weighted types
+    /// are rejected cleanly.
+    fn read_compound_type(&mut self) -> Result<()> {
+        self.comp_group_idx = 0;
+        self.compound_idx = 1;
+        self.compound_type = COMPOUND_AVERAGE;
+        if self.skip_mode {
+            return Ok(());
+        }
+        if self.is_compound {
+            let n = WEDGE_BITS[self.mi_size];
+            if self.seq.enable_masked_compound {
+                let ctx = self.comp_group_idx_ctx();
+                self.comp_group_idx = self.sd.read_symbol(&mut self.cdf.comp_group_idx[ctx]) as u8;
+            }
+            if self.comp_group_idx == 0 {
+                if self.seq.enable_jnt_comp {
+                    let ctx = self.compound_idx_ctx();
+                    self.compound_idx = self.sd.read_symbol(&mut self.cdf.compound_idx[ctx]) as u8;
+                    self.compound_type = if self.compound_idx != 0 {
+                        COMPOUND_AVERAGE
+                    } else {
+                        COMPOUND_DISTANCE
+                    };
+                }
+            } else if n == 0 {
+                return Err(Error::Unsupported(
+                    "diff-weighted compound prediction is not implemented",
+                ));
+            } else {
+                let ct = self.sd.read_symbol(&mut self.cdf.compound_type[self.mi_size]);
+                self.compound_type = ct;
+                let _ = self.sd.read_literal(1);
+                return Err(Error::Unsupported(
+                    "wedge/diff-weighted compound prediction is not implemented",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn inter_block_mode_info(&mut self) -> Result<()> {
         self.palette_size_y = 0;
         self.palette_size_uv = 0;
         self.read_ref_frames()?;
         self.is_compound = self.ref_frame[1] != NONE_REF_FRAME && self.ref_frame[1] > INTRA_FRAME;
-        if self.is_compound {
-            return Err(Error::Unsupported("compound prediction is not implemented"));
-        }
         let st = self.find_mv_stack()?;
         if self.skip_mode {
             self.y_mode = NEAREST_NEARESTMV;
@@ -2611,6 +3071,15 @@ impl<'a> TileDecoder<'a> {
             || self.seg_feature_active_idx(self.segment_id, SEG_LVL_GLOBALMV)
         {
             self.y_mode = GLOBALMV;
+        } else if self.is_compound {
+            const COMPOUND_MODE_CTX_MAP: [[usize; 5]; 3] = [
+                [0, 1, 1, 1, 1],
+                [1, 2, 3, 4, 4],
+                [4, 4, 5, 6, 7],
+            ];
+            let ctx = COMPOUND_MODE_CTX_MAP[(st.ref_mv_ctx >> 1).min(2)][st.new_mv_ctx.min(4)];
+            let cm = self.sd.read_symbol(&mut self.cdf.compound_mode[ctx]);
+            self.y_mode = NEAREST_NEARESTMV + cm as usize;
         } else {
             let new_mv = self.sd.read_symbol(&mut self.cdf.new_mv[st.new_mv_ctx]);
             if new_mv == 0 {
@@ -2626,7 +3095,7 @@ impl<'a> TileDecoder<'a> {
             }
         }
         let mut ref_mv_idx = 0usize;
-        if self.y_mode == NEWMV {
+        if self.y_mode == NEWMV || self.y_mode == NEW_NEWMV {
             for idx in 0..2 {
                 if st.found > idx + 1 {
                     let d = self.sd.read_symbol(&mut self.cdf.drl_mode[st.drl_ctx[idx]]);
@@ -2637,7 +3106,11 @@ impl<'a> TileDecoder<'a> {
                     ref_mv_idx = idx + 1;
                 }
             }
-        } else if self.y_mode == NEARMV {
+        } else if self.y_mode == NEARMV
+            || self.y_mode == NEAR_NEARMV
+            || self.y_mode == NEAR_NEWMV
+            || self.y_mode == NEW_NEARMV
+        {
             ref_mv_idx = 1;
             for idx in 1..3 {
                 if st.found > idx + 1 {
@@ -2666,9 +3139,7 @@ impl<'a> TileDecoder<'a> {
             }
         }
         self.read_motion_mode()?;
-        self.comp_group_idx = 0;
-        self.compound_idx = 1;
-        self.compound_type = 0;
+        self.read_compound_type()?;
         if self.hdr.is_filter_switchable {
             let dirs = if self.seq.enable_dual_filter { 2 } else { 1 };
             for dir in 0..dirs {
@@ -3873,6 +4344,49 @@ impl<'a> TileDecoder<'a> {
         Ok(())
     }
 
+    fn distance_weights(&self, cand_idx: usize) -> (i32, i32) {
+        // Distance weights process (section 7.11.3.15).
+        let hint = |r: u8| -> u32 {
+            let buf = self.hdr.ref_frame_idx[(r - LAST_FRAME) as usize] as usize;
+            self.refs
+                .get(buf)
+                .and_then(|o| o.as_ref())
+                .map(|x| x.order_hint)
+                .unwrap_or(0)
+        };
+        let bits = self.seq.order_hint_bits as u32;
+        let dist = |list: usize| -> i32 {
+            let r = self.ref_frames_mv[cand_idx][list];
+            clip3(
+                0,
+                MAX_FRAME_DISTANCE,
+                crate::frame::get_relative_dist(hint(r), self.hdr.order_hint, bits).abs(),
+            )
+        };
+        let d0 = dist(1);
+        let d1 = dist(0);
+        let order = (d0 <= d1) as usize;
+        const QDW: [[i32; 2]; 4] = [[2, 3], [2, 5], [2, 7], [1, MAX_FRAME_DISTANCE]];
+        const QDL: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]];
+        if d0 == 0 || d1 == 0 {
+            return (QDL[3][order], QDL[3][1 - order]);
+        }
+        let mut i = 0usize;
+        while i < 3 {
+            let c0 = QDW[i][order];
+            let c1 = QDW[i][1 - order];
+            if order == 1 {
+                if d0 * c0 > d1 * c1 {
+                    break;
+                }
+            } else if d0 * c0 < d1 * c1 {
+                break;
+            }
+            i += 1;
+        }
+        (QDL[i][order], QDL[i][1 - order])
+    }
+
     fn compute_prediction(&mut self) -> Result<()> {
         if !self.is_inter {
             return Ok(());
@@ -3949,7 +4463,7 @@ impl<'a> TileDecoder<'a> {
                         0
                     } else if self.motion_mode == 2 && local_warp_valid {
                         1
-                    } else if (self.y_mode == GLOBALMV || self.y_mode == 28)
+                    } else if (self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV)
                         && self.hdr.gm_type[cand_ref as usize] > GM_TRANSLATION
                         && !self.is_scaled_ref(cand_ref)
                         && Self::setup_shear(self.hdr.gm_params[cand_ref as usize]).0
@@ -3996,6 +4510,83 @@ impl<'a> TileDecoder<'a> {
                             mv,
                             interp,
                         )?;
+                    }
+                    if self.is_compound {
+                        let x0 = base_x + xx;
+                        let y0 = base_y + yy;
+                        let stride = self.plane_stride(plane);
+                        let plane_h = self.plane_height(plane);
+                        let mut saved = vec![0u16; pred_w * pred_h];
+                        for i in 0..pred_h {
+                            for j in 0..pred_w {
+                                let (dx, dy) = (x0 + j, y0 + i);
+                                if dx < stride && dy < plane_h {
+                                    saved[i * pred_w + j] = self.planes[plane][dy * stride + dx];
+                                }
+                            }
+                        }
+                        let ref1 = self.ref_frames_mv[cand_idx][1];
+                        let mv1 = self.mv[cand_idx][1];
+                        let buf1 = self.hdr.ref_frame_idx[(ref1 - LAST_FRAME) as usize] as usize;
+                        let ref_rc1 = self
+                            .refs
+                            .get(buf1)
+                            .and_then(|o| o.clone())
+                            .ok_or(Error::Invalid("missing reference frame"))?;
+                        let warp2 = pred_w >= 8
+                            && pred_h >= 8
+                            && !self.hdr.force_integer_mv
+                            && (self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV)
+                            && self.hdr.gm_type[ref1 as usize] > GM_TRANSLATION
+                            && !self.is_scaled_ref(ref1)
+                            && Self::setup_shear(self.hdr.gm_params[ref1 as usize]).0;
+                        if warp2 {
+                            self.predict_warp_plane(
+                                plane,
+                                &ref_rc1,
+                                x0,
+                                y0,
+                                pred_w,
+                                pred_h,
+                                self.hdr.gm_params[ref1 as usize],
+                            );
+                        } else {
+                            self.predict_inter_plane(
+                                plane,
+                                &ref_rc1,
+                                x0,
+                                y0,
+                                pred_w,
+                                pred_h,
+                                mv1,
+                                interp,
+                            )?;
+                        }
+                        let bit_depth = self.bit_depth() as u32;
+                        let mut round0: u32 = 3;
+                        let round1: u32 = 7;
+                        if bit_depth == 12 {
+                            round0 += 2;
+                        }
+                        let post_round = 2 * FILTER_BITS - (round0 + round1);
+                        let max_val = (1i32 << bit_depth) - 1;
+                        for i in 0..pred_h {
+                            for j in 0..pred_w {
+                                let (dx, dy) = (x0 + j, y0 + i);
+                                if dx < stride && dy < plane_h {
+                                    let p0 = saved[i * pred_w + j] as i32;
+                                    let p1 = self.planes[plane][dy * stride + dx] as i32;
+                                    let v = if self.compound_type == COMPOUND_DISTANCE {
+                                        let (fwd, bck) = self.distance_weights(cand_idx);
+                                        round2(fwd * p0 + bck * p1, 4 + post_round)
+                                    } else {
+                                        round2(p0 + p1, 1 + post_round)
+                                    };
+                                    self.planes[plane][dy * stride + dx] =
+                                        clip3(0, max_val, v) as u16;
+                                }
+                            }
+                        }
                     }
                     xx += pred_w;
                     c += 1;
@@ -6019,8 +6610,8 @@ impl<'a> TileDecoder<'a> {
                 lvl_seg += self.hdr.loop_filter_ref_deltas[INTRA_FRAME as usize] << n_shift;
             } else {
                 let mode = self.y_modes[idx] as usize;
-                // GLOBAL_GLOBALMV has extended-mode value 28.
-                let mode_type = if mode >= NEARESTMV && mode != GLOBALMV && mode != 28 {
+                
+                let mode_type = if mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV {
                     1
                 } else {
                     0
