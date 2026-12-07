@@ -4359,30 +4359,40 @@ impl<'a> TileDecoder<'a> {
                 let iy4 = y4 >> wp;
                 let sy4 = y4 & ((1i64 << wp) - 1);
                 let mut intermediate = [[0i32; 8]; 15];
+                let src_plane = &ref_rc.planes[plane];
                 for i1 in -7i64..8 {
                     let ref_row = clip3(0, last_y as i32, (iy4 + i1) as i32) as usize;
                     let row_off = ref_row * ref_stride;
+                    let mut sx = sx4 + beta * i1 - 4 * alpha;
                     for i2 in -4i64..4 {
-                        let sx = sx4 + alpha * i2 + beta * i1;
                         let offs = clip3(
                             0,
                             192,
                             (rnd_floor(sx, WARPEDDIFF_PREC_BITS) + WARPEDPIXEL_PREC_SHIFTS as i64) as i32,
                         ) as usize;
                         let taps = &WARPED_FILTERS[offs];
+                        let base_col = ix4 + i2 - 3;
                         let mut s: i32 = 0;
-                        for (t, tap) in taps.iter().enumerate() {
-                            let col = clip3(0, last_x as i32, (ix4 + i2 - 3 + t as i64) as i32) as usize;
-                            s += tap * ref_rc.planes[plane][row_off + col] as i32;
+                        if base_col >= 0 && base_col + 7 <= last_x {
+                            let bc = row_off + base_col as usize;
+                            for (t, tap) in taps.iter().enumerate() {
+                                s += tap * src_plane[bc + t] as i32;
+                            }
+                        } else {
+                            for (t, tap) in taps.iter().enumerate() {
+                                let col = clip3(0, last_x as i32, (base_col + t as i64) as i32) as usize;
+                                s += tap * src_plane[row_off + col] as i32;
+                            }
                         }
                         intermediate[(i1 + 7) as usize][(i2 + 4) as usize] = round2(s, inter_round0);
+                        sx += alpha;
                     }
                 }
                 let i1_hi = (4i64).min(h as i64 - (i8 as i64) * 8 - 4);
                 let i2_hi = (4i64).min(w as i64 - (j8 as i64) * 8 - 4);
                 for i1 in -4i64..i1_hi {
+                    let mut sy = sy4 + delta * i1 - 4 * gamma;
                     for i2 in -4i64..i2_hi {
-                        let sy = sy4 + gamma * i2 + delta * i1;
                         let offs = clip3(
                             0,
                             192,
@@ -4396,6 +4406,7 @@ impl<'a> TileDecoder<'a> {
                         let _ = (stride, plane_h, max_val);
                         out[(i8 * 8 + (i1 + 4) as usize) * w + (j8 * 8 + (i2 + 4) as usize)] =
                             round2(s, inter_round1);
+                        sy += gamma;
                     }
                 }
                 i8 += 1;
