@@ -460,9 +460,6 @@ impl<'a> TileDecoder<'a> {
         self.mi_row = r;
         self.mi_col = c;
         self.mi_size = sub_size;
-        if std::env::var("OCAV1_DBG").is_ok() && r == 0 && c <= 2 {
-            eprintln!("DBG blockenter state={:?}", self.sd.dbg_state());
-        }
         let bw = bw4(sub_size);
         let bh = bh4(sub_size);
         if bh == 1 && self.subsampling_y() && (r & 1) == 0 {
@@ -489,14 +486,8 @@ impl<'a> TileDecoder<'a> {
         }
 
         self.mode_info()?;
-        if std::env::var("OCAV1_DBG").is_ok() && r == 0 && c <= 2 {
-            eprintln!("DBG aftermode state={:?}", self.sd.dbg_state());
-        }
         self.palette_tokens()?;
         self.read_block_tx_size()?;
-        if std::env::var("OCAV1_DBG").is_ok() && r == 0 && c <= 2 {
-            eprintln!("DBG aftertx state={:?}", self.sd.dbg_state());
-        }
         if self.skip {
             self.reset_block_context(bw, bh);
         }
@@ -510,13 +501,6 @@ impl<'a> TileDecoder<'a> {
                 }
                 let _ = is_compound;
             }
-        }
-        if std::env::var("OCAV1_DBG").is_ok() && r == 0 && c <= 2 {
-            eprintln!(
-                "DBG block r={} c={} size={} skip={} ymode={} uv={} tx={} q={} screen={}",
-                r, c, sub_size, self.skip, self.y_mode, self.uv_mode, self.tx_size, self.current_qindex,
-                self.hdr.allow_screen_content_tools
-            );
         }
         self.compute_prediction()?;
         self.residual()?;
@@ -827,17 +811,20 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn read_cfl_alphas(&mut self) -> Result<()> {
+        // Section 5.11.33 and CDF selection: the U and V alphas use
+        // different contexts, (signU-1)*3+signV and (signV-1)*3+signU.
         let signs = self.sd.read_symbol(&mut self.cdf.cfl_sign) as i32;
         let sign_u = (signs + 1) / 3;
         let sign_v = (signs + 1) % 3;
-        let ctx = (signs - 2) as usize;
         if sign_u != 0 {
+            let ctx = ((sign_u - 1) * 3 + sign_v) as usize;
             let a = self.sd.read_symbol(&mut self.cdf.cfl_alpha[ctx]) as i32;
             self.cfl_alpha_u = if sign_u == 1 { -(1 + a) } else { 1 + a };
         } else {
             self.cfl_alpha_u = 0;
         }
         if sign_v != 0 {
+            let ctx = ((sign_v - 1) * 3 + sign_u) as usize;
             let a = self.sd.read_symbol(&mut self.cdf.cfl_alpha[ctx]) as i32;
             self.cfl_alpha_v = if sign_v == 1 { -(1 + a) } else { 1 + a };
         } else {
@@ -915,10 +902,23 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn read_block_tx_size(&mut self) -> Result<()> {
-        self.read_tx_size(true)
+        // Section 5.11.34: the variable transform-size tree is only coded
+        // for inter blocks. Every other block (including all intra blocks)
+        // takes the else branch, which reads a single TxSize and records it
+        // in InterTxSizes for later tx-depth contexts.
+        self.read_tx_size(!self.skip || !self.is_inter)?;
+        let bw = bw4(self.mi_size);
+        let bh = bh4(self.mi_size);
+        for y in 0..bh {
+            for x in 0..bw {
+                self.inter_tx_sizes[(self.mi_row + y) * self.mi_cols + (self.mi_col + x)] =
+                    self.tx_size as u8;
+            }
+        }
+        Ok(())
     }
 
-    fn read_tx_size(&mut self, _allow_select: bool) -> Result<()> {
+    fn read_tx_size(&mut self, allow_select: bool) -> Result<()> {
         if self.lossless {
             self.tx_size = TX_4X4;
             return Ok(());
@@ -926,11 +926,7 @@ impl<'a> TileDecoder<'a> {
         let max_rect = max_tx_size_rect(self.mi_size);
         let max_tx_depth = max_tx_depth(self.mi_size);
         self.tx_size = max_rect;
-        if self.mi_size > BLOCK_4X4
-            && self.hdr.tx_mode == TxMode::Select
-            && !self.skip
-            && !self.lossless
-        {
+        if self.mi_size > BLOCK_4X4 && allow_select && self.hdr.tx_mode == TxMode::Select {
             let ctx = self.tx_depth_ctx(max_rect);
             let cdf: &mut [u16] = match max_tx_depth {
                 4 => &mut self.cdf.tx_64x64[ctx],
@@ -1208,9 +1204,6 @@ impl<'a> TileDecoder<'a> {
 
         if !self.skip {
             let eob = self.coeffs(plane, start_x, start_y, tx_sz)?;
-            if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-                eprintln!("DBG tx plane=0 x=0 y=0 tx={} eob={} quant={:?}", tx_sz, eob, &self.quant[..16]);
-            }
             if eob > 0 {
                 self.reconstruct(plane, start_x, start_y, tx_sz)?;
             }
@@ -1357,7 +1350,12 @@ impl<'a> TileDecoder<'a> {
             }
             return tx_type;
         }
-        DCT_DCT
+        // Chroma intra: the transform type is derived from the UV mode.
+        let tx_type = MODE_TO_TXFM[self.uv_mode.min(MODE_TO_TXFM.len() - 1)] as usize;
+        if !is_tx_type_in_set(tx_set, tx_type, self.is_inter) {
+            return DCT_DCT;
+        }
+        tx_type
     }
 
     fn get_scan(&self, tx_sz: usize) -> &'static [u16] {
@@ -1611,13 +1609,7 @@ impl<'a> TileDecoder<'a> {
         let mut dc_category = 0i32;
 
         let ctx = self.all_zero_ctx(plane, tx_sz, x4, y4);
-        if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-            eprintln!("DBG entry state={:?} ctx={}", self.sd.dbg_state(), ctx);
-        }
         let all_zero = self.sd.read_symbol(&mut self.cdf.txb_skip[self.qctx][tx_sz_ctx][ctx]) != 0;
-        if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-            eprintln!("DBG az={} ctx={} state={:?}", all_zero, ctx, self.sd.dbg_state());
-        }
         if all_zero {
             // Section 5.11.39: even a skipped transform block writes its
             // (zero) level and DC-sign contexts for the neighbouring blocks,
@@ -1644,9 +1636,6 @@ impl<'a> TileDecoder<'a> {
             self.transform_type(x4, y4, tx_sz);
         }
         self.plane_tx_type = self.compute_tx_type(plane, tx_sz, x4, y4);
-        if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-            eprintln!("DBG txtp={} state={:?}", self.plane_tx_type, self.sd.dbg_state());
-        }
         let scan = self.get_scan(tx_sz);
 
         let eob_multisize =
@@ -1672,9 +1661,6 @@ impl<'a> TileDecoder<'a> {
             (1 << (eob_pt - 2)) + 1
         };
         let eob_shift = (eob_pt as i32 - 3).max(-1);
-        if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-            eprintln!("DBG eobpt={} eobctx={} eobmulti={} state={:?}", eob_pt, eob_ctx, eob_multisize, self.sd.dbg_state());
-        }
         if eob_shift >= 0 {
             let sym = self
                 .sd
@@ -1705,17 +1691,10 @@ impl<'a> TileDecoder<'a> {
                 level = sym as i32 + 1;
             } else {
                 let ctx = self.get_coeff_base_ctx(tx_sz, plane, x4, y4, pos, c as usize, false);
-                if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-                    eprintln!("OUR c={} pos={} ctx={} cdf={:?} state={:?}", c, pos, ctx,
-                        &self.cdf.coeff_base[self.qctx][tx_sz_ctx][ptype][ctx], self.sd.dbg_state());
-                }
                 level = self
                     .sd
                     .read_symbol(&mut self.cdf.coeff_base[self.qctx][tx_sz_ctx][ptype][ctx])
                     as i32;
-                if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-                    eprintln!("OUR c={} pos={} level={}", c, pos, level);
-                }
             }
             let mut level = level;
             if level > NUM_BASE_LEVELS as i32 {
@@ -1746,9 +1725,6 @@ impl<'a> TileDecoder<'a> {
                 }
             } else {
                 sign = 0;
-            }
-            if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-                eprintln!("OUR sign c={} pos={} sign={} state={:?}", c, pos, sign, self.sd.dbg_state());
             }
             if self.quant[pos] > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as i32 {
                 let mut length = 0;
@@ -1825,13 +1801,6 @@ impl<'a> TileDecoder<'a> {
             }
         }
         let residual = inv_2d(tx_sz, self.plane_tx_type, self.lossless, self.bit_depth(), &mut dequant);
-        if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-            eprintln!(
-                "DBG recon tx={} txtp={} dq00={} dq01={} res00={} res01={} res02={} res10={} pred00={}",
-                tx_sz, self.plane_tx_type, dequant[0][0], dequant[0][1], residual[0][0], residual[0][1], residual[0][2], residual[1][0],
-                self.planes[plane][0]
-            );
-        }
         let stride = self.plane_stride(plane);
         for i in 0..h {
             for j in 0..w {
@@ -1843,9 +1812,6 @@ impl<'a> TileDecoder<'a> {
                 self.planes[plane][py * stride + px] = self.clip1(v) as u16;
             }
         }
-        if std::env::var("OCAV1_DBG").is_ok() && plane == 0 && start_x <= 8 && start_y == 0 {
-            eprintln!("DBG recon done out00={}", self.planes[plane][0]);
-        }
         Ok(())
     }
 
@@ -1853,9 +1819,6 @@ impl<'a> TileDecoder<'a> {
 
     /// Run the frame-level post filters: deblocking followed by CDEF.
     pub fn apply_filters(&mut self) -> Result<()> {
-        if std::env::var("OCAV1_NOFILTER").is_ok() {
-            return Ok(());
-        }
         if self.hdr.uses_lr {
             return Err(Error::Unsupported("loop restoration is not implemented"));
         }
@@ -2115,7 +2078,7 @@ impl<'a> TileDecoder<'a> {
         let mut p3 = 0;
         let mut q3 = 0;
         if filter_len >= 6 {
-            p2 = self.sample(plane, y - dy * 2, x - dx * 2);
+            p2 = self.sample(plane, y - dy * 3, x - dx * 3);
             q2 = self.sample(plane, y + dy * 2, x + dx * 2);
             if (p2 - p1).abs() > limit_bd {
                 mask = 1;
@@ -2125,7 +2088,7 @@ impl<'a> TileDecoder<'a> {
             }
         }
         if filter_len >= 8 {
-            p3 = self.sample(plane, y - dy * 3, x - dx * 3);
+            p3 = self.sample(plane, y - dy * 4, x - dx * 4);
             q3 = self.sample(plane, y + dy * 3, x + dx * 3);
             if (p3 - p2).abs() > limit_bd {
                 mask = 1;
@@ -2166,11 +2129,11 @@ impl<'a> TileDecoder<'a> {
         }
         let mut flat_mask2 = true;
         if filter_size >= 16 {
-            let p4 = self.sample(plane, y - dy * 4, x - dx * 4);
+            let p4 = self.sample(plane, y - dy * 5, x - dx * 5);
             let q4 = self.sample(plane, y + dy * 4, x + dx * 4);
-            let p5 = self.sample(plane, y - dy * 5, x - dx * 5);
+            let p5 = self.sample(plane, y - dy * 6, x - dx * 6);
             let q5 = self.sample(plane, y + dy * 5, x + dx * 5);
-            let p6 = self.sample(plane, y - dy * 6, x - dx * 6);
+            let p6 = self.sample(plane, y - dy * 7, x - dx * 7);
             let q6 = self.sample(plane, y + dy * 6, x + dx * 6);
             let mut fmask = 0;
             if (p6 - p0).abs() > threshold_bd {
@@ -2359,18 +2322,14 @@ impl<'a> TileDecoder<'a> {
             self.cdef_filter(0, r, c, pri_str, sec_str, damping, dir, orig);
 
             if self.num_planes() > 1 {
-                let mut pri_str = (self.hdr.cdef_uv_pri_strength[idx] as i32) << coeff_shift;
+                let pri_str = (self.hdr.cdef_uv_pri_strength[idx] as i32) << coeff_shift;
                 let sec_str = (self.hdr.cdef_uv_sec_strength[idx] as i32) << coeff_shift;
                 let dir = if pri_str == 0 {
                     0
                 } else {
                     CDEF_UV_DIR[subx][suby][y_dir]
                 };
-                pri_str = if var != 0 {
-                    (pri_str * (4 + var_str) + 8) >> 4
-                } else {
-                    0
-                };
+                // Unlike luma, chroma primary strength is not variance-scaled.
                 let damping = self.hdr.cdef_damping as i32 + coeff_shift - 1;
                 self.cdef_filter(1, r, c, pri_str, sec_str, damping, dir, orig);
                 self.cdef_filter(2, r, c, pri_str, sec_str, damping, dir, orig);
@@ -2510,11 +2469,6 @@ impl<'a> TileDecoder<'a> {
     /// `exit_symbol()`: consume and verify the tile-group trailing bits.
     pub fn finish(&mut self) -> Result<()> {
         self.sd.exit_symbol()
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn dbg_state(&self) -> (u32, u32, usize) {
-        self.sd.dbg_state()
     }
 }
 

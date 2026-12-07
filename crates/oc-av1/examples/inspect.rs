@@ -64,6 +64,22 @@ fn main() {
                     f.skip_mode_present,
                     f.allow_intrabc
                 );
+                println!(
+                    "  lf_levels={:?} sharp={} lf_delta_en={} refd={:?} moded={:?}",
+                    f.loop_filter_level,
+                    f.loop_filter_sharpness,
+                    f.loop_filter_delta_enabled,
+                    f.loop_filter_ref_deltas,
+                    f.loop_filter_mode_deltas
+                );
+                println!(
+                    "  cdef_damping={} ypri={:?} ysec={:?} uvpri={:?} uvsec={:?}",
+                    f.cdef_damping,
+                    f.cdef_y_pri_strength,
+                    f.cdef_y_sec_strength,
+                    f.cdef_uv_pri_strength,
+                    f.cdef_uv_sec_strength
+                );
             }
             _ => {}
         }
