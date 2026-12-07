@@ -502,6 +502,9 @@ pub struct TileDecoder<'a> {
     is_compound: bool,
     motion_mode: u8,
     compound_type: u8,
+    wedge_index: u8,
+    wedge_sign: bool,
+    mask_type: u8,
     interintra: bool,
     /// Reference frames by buffer slot (only slots this frame references).
     refs: Vec<Option<std::rc::Rc<RefFrameData>> >,
@@ -938,7 +941,10 @@ impl<'a> TileDecoder<'a> {
             use_intrabc: false,
             is_compound: false,
             motion_mode: 0,
-            compound_type: 0,
+            compound_type: COMPOUND_AVERAGE,
+            wedge_index: 0,
+            wedge_sign: false,
+            mask_type: 0,
             interintra: false,
             skips: vec![0; n],
             is_inters: vec![0; n],
@@ -2189,7 +2195,10 @@ impl<'a> TileDecoder<'a> {
             self.mv[idx][cand_list]
         };
         self.lower_precision(&mut cand_mv);
-        if cand_mode == NEWMV {
+        if matches!(
+            cand_mode,
+            NEWMV | NEW_NEWMV | NEAR_NEWMV | NEW_NEARMV | NEAREST_NEWMV | NEW_NEARESTMV
+        ) {
             st.new_mv_count += 1;
         }
         *found_match = true;
@@ -3019,8 +3028,7 @@ impl<'a> TileDecoder<'a> {
         ctx
     }
 
-    /// `read_compound_type()` (section 5.11.28). Wedge/diff-weighted types
-    /// are rejected cleanly.
+    /// `read_compound_type()` (section 5.11.28).
     fn read_compound_type(&mut self) -> Result<()> {
         self.comp_group_idx = 0;
         self.compound_idx = 1;
@@ -3045,16 +3053,17 @@ impl<'a> TileDecoder<'a> {
                     };
                 }
             } else if n == 0 {
-                return Err(Error::Unsupported(
-                    "diff-weighted compound prediction is not implemented",
-                ));
+                self.compound_type = COMPOUND_DIFFWTD;
             } else {
-                let ct = self.sd.read_symbol(&mut self.cdf.compound_type[self.mi_size]);
-                self.compound_type = ct;
-                let _ = self.sd.read_literal(1);
-                return Err(Error::Unsupported(
-                    "wedge/diff-weighted compound prediction is not implemented",
-                ));
+                self.compound_type =
+                    self.sd.read_symbol(&mut self.cdf.compound_type[self.mi_size]);
+            }
+            if self.compound_type == COMPOUND_WEDGE {
+                self.wedge_index =
+                    self.sd.read_symbol(&mut self.cdf.wedge_index[self.mi_size]) as u8;
+                self.wedge_sign = self.sd.read_literal(1) != 0;
+            } else if self.compound_type == COMPOUND_DIFFWTD {
+                self.mask_type = self.sd.read_literal(1) as u8;
             }
         }
         Ok(())
@@ -4345,6 +4354,116 @@ impl<'a> TileDecoder<'a> {
         Ok(())
     }
 
+    /// Wedge mask sample from the generated master table (section 7.11.3.11).
+    fn wedge_mask_value(&self, ly: usize, lx: usize) -> i32 {
+        let bs = self.mi_size;
+        let w = block_w(bs) as i32;
+        let h = block_h(bs) as i32;
+        let w4 = bw4(bs) as i32;
+        let h4 = bh4(bs) as i32;
+        let shape = if h4 > w4 {
+            0
+        } else if h4 < w4 {
+            1
+        } else {
+            2
+        } as usize;
+        let entry = WEDGE_CODEBOOK[shape][self.wedge_index as usize];
+        let (dir, xoff0, yoff0) = (entry[0] as usize, entry[1], entry[2]);
+        let xoff = 32 - ((xoff0 * w) >> 3);
+        let yoff = 32 - ((yoff0 * h) >> 3);
+        let master = &WEDGE_MASTER[dir];
+        let mut sum: i32 = 0;
+        for i in 0..w {
+            sum += master[yoff as usize][(xoff + i) as usize];
+        }
+        for i in 1..h {
+            sum += master[(yoff + i) as usize][xoff as usize];
+        }
+        let avg = (sum + (w + h - 1) / 2) / (w + h - 1);
+        let flip = avg < 32;
+        let v = master[(yoff as usize + ly).min(63)][(xoff as usize + lx).min(63)];
+        if self.wedge_sign == flip {
+            v
+        } else {
+            64 - v
+        }
+    }
+
+    /// Per-sample compound mask for wedge/diff-weighted blending.
+    /// `luma_mask` holds the plane-0 diff-weighted mask (region-local) when
+    /// the compound type is COMPOUND_DIFFWTD.
+    fn compound_mask(
+        &self,
+        plane: usize,
+        subx: usize,
+        suby: usize,
+        lx: usize,
+        ly: usize,
+        p0: i32,
+        p1: i32,
+        post_round: u32,
+        luma_mask: &[i32],
+        luma_mask_w: usize,
+    ) -> i32 {
+        if self.compound_type == COMPOUND_WEDGE {
+            if plane == 0 || (subx == 0 && suby == 0) {
+                return self.wedge_mask_value(ly, lx);
+            }
+            if subx == 1 && suby == 0 {
+                let a = self.wedge_mask_value(ly, (2 * lx).min(block_w(self.mi_size) - 1));
+                let b = self.wedge_mask_value(ly, (2 * lx + 1).min(block_w(self.mi_size) - 1));
+                return round2(a + b, 1);
+            }
+            let mut s = 0i32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let mx = (2 * lx + dx).min(block_w(self.mi_size) - 1);
+                    let my = (2 * ly + dy).min(block_h(self.mi_size) - 1);
+                    s += self.wedge_mask_value(my, mx);
+                }
+            }
+            return round2(s, 2);
+        }
+        // COMPOUND_DIFFWTD
+        let diff = (p0 - p1).abs();
+        let shift = (self.bit_depth() as i32 - 8).max(0) as u32 + post_round;
+        let diff = round2(diff, shift);
+        let m0 = clip3(0, 64, 38 + diff / 16);
+        let m = if self.mask_type != 0 { 64 - m0 } else { m0 };
+        if plane == 0 || luma_mask.is_empty() {
+            return m;
+        }
+        // Derive from the luma mask at the corresponding luma coordinates.
+        if subx == 0 && suby == 0 {
+            let idx = ly * luma_mask_w + lx;
+            return if idx < luma_mask.len() { luma_mask[idx] } else { m };
+        }
+        if subx == 1 && suby == 0 {
+            let y = ly;
+            let x0 = (2 * lx).min(luma_mask_w - 1);
+            let x1 = (2 * lx + 1).min(luma_mask_w - 1);
+            return round2(luma_mask[y * luma_mask_w + x0] + luma_mask[y * luma_mask_w + x1], 1);
+        }
+        let mut s = 0i32;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let mx = (2 * lx + dx).min(luma_mask_w - 1);
+                let my = (2 * ly + dy).min(self.luma_mask_rows(luma_mask_w));
+                s += luma_mask[my * luma_mask_w + mx];
+            }
+        }
+        round2(s, 2)
+    }
+
+    fn luma_mask_rows(&self, w: usize) -> usize {
+        if w == 0 {
+            0
+        } else {
+            (block_h(self.mi_size) as usize).max(1)
+        }
+    }
+
     fn distance_weights(&self, cand_idx: usize) -> (i32, i32) {
         // Distance weights process (section 7.11.3.15).
         let hint = |r: u8| -> u32 {
@@ -4403,6 +4522,8 @@ impl<'a> TileDecoder<'a> {
             ([0; 6], false)
         };
         let plane_count = 1 + if self.has_chroma { 2 } else { 0 };
+        let mut luma_diff_mask: Vec<i32> = Vec::new();
+        let mut luma_mask_w = 0usize;
         for plane in 0..plane_count {
             let plane_sz = plane_residual_size(
                 self.mi_size,
@@ -4480,89 +4601,33 @@ impl<'a> TileDecoder<'a> {
                         .and_then(|o| o.clone())
                         .ok_or(Error::Invalid("missing reference frame"))?;
                     let interp = self.interp_filters_mv[cand_idx];
-                    if use_warp == 1 {
-                        self.predict_warp_plane(
-                            plane,
-                            &ref_rc,
-                            base_x + xx,
-                            base_y + yy,
-                            pred_w,
-                            pred_h,
-                            local_warp_params,
-                        );
-                    } else if use_warp == 2 {
-                        self.predict_warp_plane(
-                            plane,
-                            &ref_rc,
-                            base_x + xx,
-                            base_y + yy,
-                            pred_w,
-                            pred_h,
-                            self.hdr.gm_params[cand_ref as usize],
-                        );
-                    } else {
-                        self.predict_inter_plane(
-                            plane,
-                            &ref_rc,
-                            base_x + xx,
-                            base_y + yy,
-                            pred_w,
-                            pred_h,
-                            mv,
-                            interp,
-                        )?;
-                    }
-                    if self.is_compound {
-                        let x0 = base_x + xx;
-                        let y0 = base_y + yy;
-                        let stride = self.plane_stride(plane);
-                        let plane_h = self.plane_height(plane);
-                        let mut saved = vec![0u16; pred_w * pred_h];
-                        for i in 0..pred_h {
-                            for j in 0..pred_w {
-                                let (dx, dy) = (x0 + j, y0 + i);
-                                if dx < stride && dy < plane_h {
-                                    saved[i * pred_w + j] = self.planes[plane][dy * stride + dx];
-                                }
-                            }
-                        }
-                        let ref1 = self.ref_frames_mv[cand_idx][1];
-                        let mv1 = self.mv[cand_idx][1];
-                        let buf1 = self.hdr.ref_frame_idx[(ref1 - LAST_FRAME) as usize] as usize;
+                    let ref1_pre = self.ref_frames_mv[cand_idx][1];
+                    let warp2_pre = pred_w >= 8
+                        && pred_h >= 8
+                        && !self.hdr.force_integer_mv
+                        && (self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV)
+                        && ref1_pre > INTRA_FRAME && ref1_pre != NONE_REF_FRAME
+                        && self.hdr.gm_type[ref1_pre as usize] > GM_TRANSLATION
+                        && !self.is_scaled_ref(ref1_pre)
+                        && Self::setup_shear(self.hdr.gm_params[ref1_pre as usize]).0;
+                    if self.is_compound && use_warp == 0 && ref1_pre > INTRA_FRAME && !warp2_pre {
+                        let buf1 = self.hdr.ref_frame_idx[(ref1_pre - LAST_FRAME) as usize] as usize;
                         let ref_rc1 = self
                             .refs
                             .get(buf1)
                             .and_then(|o| o.clone())
                             .ok_or(Error::Invalid("missing reference frame"))?;
-                        let warp2 = pred_w >= 8
-                            && pred_h >= 8
-                            && !self.hdr.force_integer_mv
-                            && (self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV)
-                            && self.hdr.gm_type[ref1 as usize] > GM_TRANSLATION
-                            && !self.is_scaled_ref(ref1)
-                            && Self::setup_shear(self.hdr.gm_params[ref1 as usize]).0;
-                        if warp2 {
-                            self.predict_warp_plane(
-                                plane,
-                                &ref_rc1,
-                                x0,
-                                y0,
-                                pred_w,
-                                pred_h,
-                                self.hdr.gm_params[ref1 as usize],
-                            );
-                        } else {
-                            self.predict_inter_plane(
-                                plane,
-                                &ref_rc1,
-                                x0,
-                                y0,
-                                pred_w,
-                                pred_h,
-                                mv1,
-                                interp,
-                            )?;
-                        }
+                        let mut buf0 = vec![0i32; pred_w * pred_h];
+                        let mut buf1v = vec![0i32; pred_w * pred_h];
+                        self.predict_inter_plane_buf(
+                            plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h, mv, interp, 7, &mut buf0,
+                        )?;
+                        self.predict_inter_plane_buf(
+                            plane, &ref_rc1, base_x + xx, base_y + yy, pred_w, pred_h,
+                            self.mv[cand_idx][1], interp, 7, &mut buf1v,
+                        )?;
+                        let stride = self.plane_stride(plane);
+                        let plane_h = self.plane_height(plane);
                         let bit_depth = self.bit_depth() as u32;
                         let mut round0: u32 = 3;
                         let round1: u32 = 7;
@@ -4573,18 +4638,183 @@ impl<'a> TileDecoder<'a> {
                         let max_val = (1i32 << bit_depth) - 1;
                         for i in 0..pred_h {
                             for j in 0..pred_w {
-                                let (dx, dy) = (x0 + j, y0 + i);
+                                let (dx, dy) = (base_x + xx + j, base_y + yy + i);
                                 if dx < stride && dy < plane_h {
-                                    let p0 = saved[i * pred_w + j] as i32;
-                                    let p1 = self.planes[plane][dy * stride + dx] as i32;
+                                    let p0 = buf0[i * pred_w + j];
+                                    let p1 = buf1v[i * pred_w + j];
                                     let v = if self.compound_type == COMPOUND_DISTANCE {
                                         let (fwd, bck) = self.distance_weights(cand_idx);
                                         round2(fwd * p0 + bck * p1, 4 + post_round)
+                                    } else if self.compound_type == COMPOUND_WEDGE
+                                        || self.compound_type == COMPOUND_DIFFWTD
+                                    {
+                                        if plane == 0
+                                            && self.compound_type == COMPOUND_DIFFWTD
+                                            && luma_diff_mask.is_empty()
+                                        {
+                                            luma_mask_w = num4x4w * 4;
+                                            luma_diff_mask = vec![0i32; luma_mask_w * num4x4h * 4];
+                                        }
+                                        let m = self.compound_mask(
+                                            plane, subx, suby, xx + j, yy + i, p0, p1,
+                                            post_round, &luma_diff_mask, luma_mask_w,
+                                        );
+                                        if plane == 0 && self.compound_type == COMPOUND_DIFFWTD {
+                                            let mi = (yy + i) * luma_mask_w + (xx + j);
+                                            if mi < luma_diff_mask.len() {
+                                                luma_diff_mask[mi] = m;
+                                            }
+                                        }
+                                        round2(m * p0 + (64 - m) * p1, 6 + post_round)
                                     } else {
                                         round2(p0 + p1, 1 + post_round)
                                     };
                                     self.planes[plane][dy * stride + dx] =
                                         clip3(0, max_val, v) as u16;
+                                }
+                            }
+                        }
+                    } else {
+                        if use_warp == 1 {
+                            self.predict_warp_plane(
+                                plane,
+                                &ref_rc,
+                                base_x + xx,
+                                base_y + yy,
+                                pred_w,
+                                pred_h,
+                                local_warp_params,
+                            );
+                        } else if use_warp == 2 {
+                            self.predict_warp_plane(
+                                plane,
+                                &ref_rc,
+                                base_x + xx,
+                                base_y + yy,
+                                pred_w,
+                                pred_h,
+                                self.hdr.gm_params[cand_ref as usize],
+                            );
+                        } else {
+                            self.predict_inter_plane(
+                                plane,
+                                &ref_rc,
+                                base_x + xx,
+                                base_y + yy,
+                                pred_w,
+                                pred_h,
+                                mv,
+                                interp,
+                            )?;
+                        }
+                        if self.is_compound {
+                            let x0 = base_x + xx;
+                            let y0 = base_y + yy;
+                            let stride = self.plane_stride(plane);
+                            let plane_h = self.plane_height(plane);
+                            let mut saved = vec![0u16; pred_w * pred_h];
+                            for i in 0..pred_h {
+                                for j in 0..pred_w {
+                                    let (dx, dy) = (x0 + j, y0 + i);
+                                    if dx < stride && dy < plane_h {
+                                        saved[i * pred_w + j] = self.planes[plane][dy * stride + dx];
+                                    }
+                                }
+                            }
+                            let ref1 = self.ref_frames_mv[cand_idx][1];
+                            let mv1 = self.mv[cand_idx][1];
+                            let buf1 = self.hdr.ref_frame_idx[(ref1 - LAST_FRAME) as usize] as usize;
+                            let ref_rc1 = self
+                                .refs
+                                .get(buf1)
+                                .and_then(|o| o.clone())
+                                .ok_or(Error::Invalid("missing reference frame"))?;
+                            let warp2 = pred_w >= 8
+                                && pred_h >= 8
+                                && !self.hdr.force_integer_mv
+                                && (self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV)
+                                && ref1 != NONE_REF_FRAME && self.hdr.gm_type[ref1 as usize] > GM_TRANSLATION
+                                && !self.is_scaled_ref(ref1)
+                                && Self::setup_shear(self.hdr.gm_params[ref1 as usize]).0;
+                            if warp2 {
+                                self.predict_warp_plane(
+                                    plane,
+                                    &ref_rc1,
+                                    x0,
+                                    y0,
+                                    pred_w,
+                                    pred_h,
+                                    self.hdr.gm_params[ref1 as usize],
+                                );
+                            } else {
+                                self.predict_inter_plane(
+                                    plane,
+                                    &ref_rc1,
+                                    x0,
+                                    y0,
+                                    pred_w,
+                                    pred_h,
+                                    mv1,
+                                    interp,
+                                )?;
+                            }
+                            let bit_depth = self.bit_depth() as u32;
+                            let mut round0: u32 = 3;
+                            let round1: u32 = 7;
+                            if bit_depth == 12 {
+                                round0 += 2;
+                            }
+                            let post_round = 2 * FILTER_BITS - (round0 + round1);
+                            let max_val = (1i32 << bit_depth) - 1;
+                            for i in 0..pred_h {
+                                for j in 0..pred_w {
+                                    let (dx, dy) = (x0 + j, y0 + i);
+                                    if dx < stride && dy < plane_h {
+                                        let p0 = saved[i * pred_w + j] as i32;
+                                        let p1 = self.planes[plane][dy * stride + dx] as i32;
+                                        let v = if self.compound_type == COMPOUND_DISTANCE {
+                                            let (fwd, bck) = self.distance_weights(cand_idx);
+                                            round2(fwd * p0 + bck * p1, 4 + post_round)
+                                        } else if self.compound_type == COMPOUND_WEDGE
+                                            || self.compound_type == COMPOUND_DIFFWTD
+                                        {
+                                            if plane == 0
+                                                && self.compound_type == COMPOUND_DIFFWTD
+                                                && luma_diff_mask.is_empty()
+                                            {
+                                                luma_mask_w = num4x4w * 4;
+                                                luma_diff_mask = vec![
+                                                    0i32;
+                                                    luma_mask_w * num4x4h * 4
+                                                ];
+                                            }
+                                            let m = self.compound_mask(
+                                                plane,
+                                                subx,
+                                                suby,
+                                                xx + j,
+                                                yy + i,
+                                                p0,
+                                                p1,
+                                                post_round,
+                                                &luma_diff_mask,
+                                                luma_mask_w,
+                                            );
+                                            if plane == 0
+                                                && self.compound_type == COMPOUND_DIFFWTD
+                                            {
+                                                let mi = (yy + i) * luma_mask_w + (xx + j);
+                                                if mi < luma_diff_mask.len() {
+                                                    luma_diff_mask[mi] = m;
+                                                }
+                                            }
+                                            round2(m * p0 + (64 - m) * p1, 6 + post_round)
+                                        } else {
+                                            round2(p0 + p1, 1 + post_round)
+                                        };
+                                        self.planes[plane][dy * stride + dx] =
+                                            clip3(0, max_val, v) as u16;
+                                    }
                                 }
                             }
                         }
@@ -4627,6 +4857,40 @@ impl<'a> TileDecoder<'a> {
         mv: [i32; 2],
         interp_cur: [u8; 2],
     ) -> Result<()> {
+        let mut buf = vec![0i32; w * h];
+        let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
+        self.predict_inter_plane_buf(plane, ref_rc, x, y, w, h, mv, interp_cur, round1, &mut buf);
+        let max_val = (1i32 << self.bit_depth()) - 1;
+        let stride = self.plane_stride(plane);
+        let plane_h = self.plane_height(plane);
+        for r in 0..h {
+            for c in 0..w {
+                let (dx, dy) = (x + c, y + r);
+                if dx < stride && dy < plane_h {
+                    self.planes[plane][dy * stride + dx] =
+                        clip3(0, max_val, buf[r * w + c]) as u16;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Block inter prediction (section 7.11.3.4) into an unclipped
+    /// intermediate buffer (values scaled by the vertical rounding).
+    #[allow(clippy::too_many_arguments)]
+    fn predict_inter_plane_buf(
+        &self,
+        plane: usize,
+        ref_rc: &std::rc::Rc<RefFrameData>,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        mv: [i32; 2],
+        interp_cur: [u8; 2],
+        inter_round1: u32,
+        out: &mut [i32],
+    ) -> Result<()> {
         let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
         let frame_w = self.hdr.frame_width.max(1) as i64;
@@ -4652,10 +4916,8 @@ impl<'a> TileDecoder<'a> {
         let ref_stride = (ref_rc.mi_cols * MI_SIZE) >> subx;
         let bit_depth = self.bit_depth() as u32;
         let mut inter_round0: u32 = 3;
-        let mut inter_round1: u32 = 11;
         if bit_depth == 12 {
             inter_round0 += 2;
-            inter_round1 -= 2;
         }
         let filt_h = Self::remap_interp_filter(interp_cur[1] as usize, w);
         let filt_v = Self::remap_interp_filter(interp_cur[0] as usize, h);
@@ -4685,9 +4947,6 @@ impl<'a> TileDecoder<'a> {
                 intermediate[r * w + c] = round2(s, inter_round0);
             }
         }
-        let max_val = (1i32 << bit_depth) - 1;
-        let stride = self.plane_stride(plane);
-        let plane_h = self.plane_height(plane);
         let frac_y = start_y & 1023;
         for r in 0..h {
             let p = frac_y + step_y * r as i64;
@@ -4699,11 +4958,7 @@ impl<'a> TileDecoder<'a> {
                 for (t, tap) in taps.iter().enumerate() {
                     s += tap * intermediate[(base_row + t) * w + c];
                 }
-                let v = clip3(0, max_val, round2(s, inter_round1)) as u16;
-                let (dx, dy) = (x + c, y + r);
-                if dx < stride && dy < plane_h {
-                    self.planes[plane][dy * stride + dx] = v;
-                }
+                out[r * w + c] = round2(s, inter_round1);
             }
         }
         Ok(())
