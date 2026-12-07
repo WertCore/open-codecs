@@ -19,11 +19,6 @@ pub fn decode_frame(
             "only intra frames are implemented",
         ));
     }
-    if hdr.segmentation_enabled {
-        return Err(crate::error::Error::Unsupported(
-            "segmentation is not implemented",
-        ));
-    }
     if hdr.using_qmatrix {
         return Err(crate::error::Error::Unsupported(
             "quantizer matrices are not implemented",

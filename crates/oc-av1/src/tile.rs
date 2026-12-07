@@ -31,6 +31,32 @@ fn count_units_in_frame(unit_size: usize, frame_size: usize) -> usize {
     ((frame_size + (unit_size >> 1)) / unit_size).max(1)
 }
 
+/// `neg_deinterleave(diff, ref, max)` from section 5.11.26.
+fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
+    if reference == 0 {
+        return diff;
+    }
+    if reference >= max - 1 {
+        return max - diff - 1;
+    }
+    if 2 * reference < max {
+        if diff <= 2 * reference {
+            if diff & 1 != 0 {
+                return reference + ((diff + 1) >> 1);
+            }
+            return reference - (diff >> 1);
+        }
+        return diff;
+    }
+    if diff <= 2 * (max - reference - 1) {
+        if diff & 1 != 0 {
+            return reference + ((diff + 1) >> 1);
+        }
+        return reference - (diff >> 1);
+    }
+    max - (diff + 1)
+}
+
 /// `Round2` on i64 (the SGRProj box filter accumulates beyond i32 range).
 fn round2_i64(x: i64, n: u32) -> i64 {
     if n == 0 {
@@ -862,16 +888,60 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn intra_segment_id(&mut self) {
-        if self.hdr.segmentation_enabled {
-            // Segmentation is not supported by this decoder yet.
-            self.segment_id = 0;
-        } else {
-            self.segment_id = 0;
-        }
         self.lossless = self.hdr.all_lossless;
+        if !self.hdr.segmentation_enabled {
+            self.segment_id = 0;
+            return;
+        }
+        let prev_ul: i32 = if self.avail_u && self.avail_l {
+            self.segment_ids[(self.mi_row - 1) * self.mi_cols + self.mi_col - 1] as i32
+        } else {
+            -1
+        };
+        let prev_u: i32 = if self.avail_u {
+            self.segment_ids[(self.mi_row - 1) * self.mi_cols + self.mi_col] as i32
+        } else {
+            -1
+        };
+        let prev_l: i32 = if self.avail_l {
+            self.segment_ids[self.mi_row * self.mi_cols + self.mi_col - 1] as i32
+        } else {
+            -1
+        };
+        let pred: i32 = if prev_u == -1 {
+            if prev_l == -1 { 0 } else { prev_l }
+        } else if prev_l == -1 {
+            prev_u
+        } else if prev_ul == prev_u {
+            prev_u
+        } else {
+            prev_l
+        };
+        if self.skip {
+            self.segment_id = pred as usize;
+            return;
+        }
+        let ctx = if prev_ul < 0 {
+            0
+        } else if prev_ul == prev_u && prev_ul == prev_l {
+            2
+        } else if prev_ul == prev_u || prev_ul == prev_l || prev_u == prev_l {
+            1
+        } else {
+            0
+        };
+        let diff = self.sd.read_symbol(&mut self.cdf.segment_id[ctx]) as i32;
+        let max = self.hdr.last_active_seg_id as i32 + 1;
+        self.segment_id = neg_deinterleave(diff, pred, max) as usize;
     }
 
     fn read_skip(&mut self) -> Result<()> {
+        if self.hdr.seg_id_pre_skip
+            && self.seg_feature_active_idx(self.segment_id, SEG_LVL_SKIP)
+        {
+            self.skip = true;
+            return Ok(());
+        }
         let above = if self.avail_u {
             self.skips[(self.mi_row - 1) * self.mi_cols + self.mi_col] as usize
         } else {
@@ -1743,12 +1813,16 @@ impl<'a> TileDecoder<'a> {
 
     // ---- coefficient decoding --------------------------------------------
 
-    fn get_qindex(&self, _ignore_delta_q: bool, _segment_id: usize) -> i32 {
-        if self.hdr.segmentation_enabled {
+    fn get_qindex(&self, ignore_delta_q: bool, segment_id: usize) -> i32 {
+        let mut qindex = if ignore_delta_q {
             self.hdr.base_q_idx as i32
         } else {
             self.current_qindex
+        };
+        if self.seg_feature_active_idx(segment_id, SEG_LVL_ALT_Q) {
+            qindex += self.hdr.seg_feature_data[segment_id][SEG_LVL_ALT_Q];
         }
+        clip3(0, 255, qindex)
     }
 
     fn get_dc_quant(&self, plane: usize) -> i32 {
