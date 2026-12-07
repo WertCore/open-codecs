@@ -390,6 +390,7 @@ pub struct RefFrameData {
     pub gm_params: [[i32; 6]; TOTAL_REFS_PER_FRAME],
     pub seg_feature_enabled: [[bool; SEG_LVL_MAX]; MAX_SEGMENTS],
     pub seg_feature_data: [[i32; SEG_LVL_MAX]; MAX_SEGMENTS],
+    pub plane_strides: [usize; 3],
     pub saved_order_hints: [u32; TOTAL_REFS_PER_FRAME],
     pub frame_type_code: u8,
     pub film_grain: Option<crate::frame::FilmGrainParams>,
@@ -846,7 +847,12 @@ impl<'a> TileDecoder<'a> {
         for p in 0..3 {
             let (psx, psy) = if p > 0 { (subx, suby) } else { (0, 0) };
             let unit = hdr.loop_restoration_size[p].max(1);
-            let pw = (hdr.frame_width as usize + (1 << psx) - 1) >> psx;
+            let display_w = if hdr.use_superres {
+                hdr.upscaled_width as usize
+            } else {
+                hdr.frame_width as usize
+            };
+            let pw = (display_w + (1 << psx) - 1) >> psx;
             let ph = (hdr.frame_height as usize + (1 << psy) - 1) >> psy;
             let units = count_units_in_frame(unit, pw) * count_units_in_frame(unit, ph);
             lr_types[p] = vec![0; units];
@@ -1183,14 +1189,27 @@ impl<'a> TileDecoder<'a> {
                 (0, 0)
             };
             let unit_size = self.hdr.loop_restoration_size[plane].max(1);
-            let pw = (self.hdr.frame_width as usize + (1 << subx) - 1) >> subx;
+            let display_w = if self.hdr.use_superres {
+                self.hdr.upscaled_width as usize
+            } else {
+                self.hdr.frame_width as usize
+            };
+            let pw = (display_w + (1 << subx) - 1) >> subx;
             let ph = (self.hdr.frame_height as usize + (1 << suby) - 1) >> suby;
             let unit_rows = count_units_in_frame(unit_size, ph);
             let unit_cols = count_units_in_frame(unit_size, pw);
             let unit_row_start = (r * (MI_SIZE >> suby) + unit_size - 1) / unit_size;
             let unit_row_end = ((r + sb) * (MI_SIZE >> suby) + unit_size - 1) / unit_size;
-            let unit_col_start = (c * (MI_SIZE >> subx) + unit_size - 1) / unit_size;
-            let unit_col_end = ((c + sb) * (MI_SIZE >> subx) + unit_size - 1) / unit_size;
+            let (numerator, denominator) = if self.hdr.use_superres {
+                (
+                    (MI_SIZE >> subx) * self.hdr.superres_denom as usize,
+                    unit_size * SUPERRES_NUM as usize,
+                )
+            } else {
+                (MI_SIZE >> subx, unit_size)
+            };
+            let unit_col_start = (c * numerator + denominator - 1) / denominator;
+            let unit_col_end = ((c + sb) * numerator + denominator - 1) / denominator;
             for unit_row in unit_row_start..unit_row_end.min(unit_rows) {
                 for unit_col in unit_col_start..unit_col_end.min(unit_cols) {
                     self.read_lr_unit(plane, unit_row, unit_col, unit_cols);
@@ -4137,17 +4156,45 @@ impl<'a> TileDecoder<'a> {
         h: usize,
         warp_params: [i32; 6],
     ) {
+        let mut buf = vec![0i32; w * h];
+        let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
+        self.predict_warp_plane_buf(plane, ref_rc, x, y, w, h, warp_params, round1, &mut buf);
+        let max_val = (1i32 << self.bit_depth()) - 1;
+        let stride = self.plane_stride(plane);
+        let plane_h = self.plane_height(plane);
+        for r in 0..h {
+            for c in 0..w {
+                let (dx, dy) = (x + c, y + r);
+                if dx < stride && dy < plane_h {
+                    self.planes[plane][dy * stride + dx] =
+                        clip3(0, max_val, buf[r * w + c]) as u16;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn predict_warp_plane_buf(
+        &self,
+        plane: usize,
+        ref_rc: &std::rc::Rc<RefFrameData>,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        warp_params: [i32; 6],
+        inter_round1: u32,
+        out: &mut [i32],
+    ) {
         let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
         let last_x = (((ref_rc.upscaled_width as i64) + subx as i64) >> subx) - 1;
         let last_y = (((ref_rc.frame_height as i64) + suby as i64) >> suby) - 1;
-        let ref_stride = (ref_rc.mi_cols * MI_SIZE) >> subx;
+        let ref_stride = ref_rc.plane_strides[plane];
         let bit_depth = self.bit_depth() as u32;
         let mut inter_round0: u32 = 3;
-        let mut inter_round1: u32 = 11;
         if bit_depth == 12 {
             inter_round0 += 2;
-            inter_round1 -= 2;
         }
         let (_, shear) = Self::setup_shear(warp_params);
         let (alpha, beta, gamma, delta) = (shear[0] as i64, shear[1] as i64, shear[2] as i64, shear[3] as i64);
@@ -4215,12 +4262,9 @@ impl<'a> TileDecoder<'a> {
                         for (t, tap) in taps.iter().enumerate() {
                             s += tap * intermediate[(i1 + t as i64 + 4) as usize][(i2 + 4) as usize];
                         }
-                        let v = clip3(0, max_val, round2(s, inter_round1)) as u16;
-                        let dx = x + j8 * 8 + (i2 + 4) as usize;
-                        let dy = y + i8 * 8 + (i1 + 4) as usize;
-                        if dx < stride && dy < plane_h {
-                            self.planes[plane][dy * stride + dx] = v;
-                        }
+                        let _ = (stride, plane_h, max_val);
+                        out[(i8 * 8 + (i1 + 4) as usize) * w + (j8 * 8 + (i2 + 4) as usize)] =
+                            round2(s, inter_round1);
                     }
                 }
                 i8 += 1;
@@ -4611,7 +4655,7 @@ impl<'a> TileDecoder<'a> {
                         && self.hdr.gm_type[ref1_pre as usize] > GM_TRANSLATION
                         && !self.is_scaled_ref(ref1_pre)
                         && Self::setup_shear(self.hdr.gm_params[ref1_pre as usize]).0;
-                    if self.is_compound && use_warp == 0 && ref1_pre > INTRA_FRAME && !warp2_pre {
+                    if self.is_compound && use_warp != 1 && ref1_pre > INTRA_FRAME && ref1_pre != NONE_REF_FRAME {
                         let buf1 = self.hdr.ref_frame_idx[(ref1_pre - LAST_FRAME) as usize] as usize;
                         let ref_rc1 = self
                             .refs
@@ -4620,13 +4664,27 @@ impl<'a> TileDecoder<'a> {
                             .ok_or(Error::Invalid("missing reference frame"))?;
                         let mut buf0 = vec![0i32; pred_w * pred_h];
                         let mut buf1v = vec![0i32; pred_w * pred_h];
-                        self.predict_inter_plane_buf(
-                            plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h, mv, interp, 7, &mut buf0,
-                        )?;
-                        self.predict_inter_plane_buf(
-                            plane, &ref_rc1, base_x + xx, base_y + yy, pred_w, pred_h,
-                            self.mv[cand_idx][1], interp, 7, &mut buf1v,
-                        )?;
+                        if use_warp == 2 {
+                            self.predict_warp_plane_buf(
+                                plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h,
+                                self.hdr.gm_params[cand_ref as usize], 7, &mut buf0,
+                            );
+                        } else {
+                            self.predict_inter_plane_buf(
+                                plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h, mv, interp, 7, &mut buf0,
+                            )?;
+                        }
+                        if warp2_pre {
+                            self.predict_warp_plane_buf(
+                                plane, &ref_rc1, base_x + xx, base_y + yy, pred_w, pred_h,
+                                self.hdr.gm_params[ref1_pre as usize], 7, &mut buf1v,
+                            );
+                        } else {
+                            self.predict_inter_plane_buf(
+                                plane, &ref_rc1, base_x + xx, base_y + yy, pred_w, pred_h,
+                                self.mv[cand_idx][1], interp, 7, &mut buf1v,
+                            )?;
+                        }
                         let stride = self.plane_stride(plane);
                         let plane_h = self.plane_height(plane);
                         let bit_depth = self.bit_depth() as u32;
@@ -4860,7 +4918,7 @@ impl<'a> TileDecoder<'a> {
     ) -> Result<()> {
         let mut buf = vec![0i32; w * h];
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
-        self.predict_inter_plane_buf(plane, ref_rc, x, y, w, h, mv, interp_cur, round1, &mut buf);
+        self.predict_inter_plane_buf(plane, ref_rc, x, y, w, h, mv, interp_cur, round1, &mut buf)?;
         let max_val = (1i32 << self.bit_depth()) - 1;
         let stride = self.plane_stride(plane);
         let plane_h = self.plane_height(plane);
@@ -4914,7 +4972,7 @@ impl<'a> TileDecoder<'a> {
 
         let last_x = (((ref_rc.upscaled_width as i64) + subx as i64) >> subx) - 1;
         let last_y = (((ref_rc.frame_height as i64) + suby as i64) >> suby) - 1;
-        let ref_stride = (ref_rc.mi_cols * MI_SIZE) >> subx;
+        let ref_stride = ref_rc.plane_strides[plane];
         let bit_depth = self.bit_depth() as u32;
         let mut inter_round0: u32 = 3;
         if bit_depth == 12 {
@@ -6008,6 +6066,36 @@ impl<'a> TileDecoder<'a> {
         self.upscaled_stride = Some(uw as usize);
     }
 
+    /// Frame post-processing in spec order (section 7.18): loop filter,
+    /// CDEF, superres upscaling of both frames, then loop restoration at
+    /// the upscaled resolution. Returns the reference-frame snapshot
+    /// (post-LR planes at display resolution).
+    pub fn apply_filters_with_superres(&mut self) -> RefFrameData {
+        self.loop_filter();
+        let precdef = if self.hdr.uses_lr {
+            self.planes.clone()
+        } else {
+            [Vec::new(), Vec::new(), Vec::new()]
+        };
+        self.cdef();
+        if self.hdr.use_superres {
+            self.apply_superres();
+            if self.hdr.uses_lr {
+                let up_cdef = self.planes.clone();
+                let saved_stride = self.upscaled_stride.take();
+                let _ = std::mem::replace(&mut self.planes, precdef);
+                self.apply_superres();
+                let curr_up = std::mem::take(&mut self.planes);
+                self.planes = up_cdef;
+                self.upscaled_stride = saved_stride;
+                self.loop_restoration(&curr_up);
+            }
+        } else if self.hdr.uses_lr {
+            self.loop_restoration(&precdef);
+        }
+        self.take_ref_data()
+    }
+
     /// `get_source_sample()` from section 7.17.6.
     #[allow(clippy::too_many_arguments)]
     fn lr_source_sample(
@@ -6042,7 +6130,11 @@ impl<'a> TileDecoder<'a> {
     fn loop_restoration(&mut self, curr: &Planes) {
         let cdef = std::mem::take(&mut self.planes);
         let mut out = cdef.clone();
-        let fw = self.hdr.frame_width as usize;
+        let fw = if self.hdr.use_superres {
+            self.hdr.upscaled_width as usize
+        } else {
+            self.hdr.frame_width as usize
+        };
         let fh = self.hdr.frame_height as usize;
         let mut y = 0usize;
         while y < fh {
@@ -6081,7 +6173,12 @@ impl<'a> TileDecoder<'a> {
         let stripe_start_y = (-8 + stripe_num * 64) >> suby;
         let stripe_end_y = stripe_start_y + (64 >> suby) as i32 - 1;
         let unit_size = self.hdr.loop_restoration_size[plane].max(1);
-        let pw = (self.hdr.frame_width as usize + (1 << subx) - 1) >> subx;
+        let display_w = if self.hdr.use_superres {
+            self.hdr.upscaled_width as usize
+        } else {
+            self.hdr.frame_width as usize
+        };
+        let pw = (display_w + (1 << subx) - 1) >> subx;
         let ph = (self.hdr.frame_height as usize + (1 << suby) - 1) >> suby;
         let unit_rows = count_units_in_frame(unit_size, ph);
         let unit_cols = count_units_in_frame(unit_size, pw);
@@ -7417,6 +7514,11 @@ impl<'a> TileDecoder<'a> {
             gm_params: self.hdr.gm_params,
             seg_feature_enabled: self.hdr.seg_feature_enabled,
             seg_feature_data: self.hdr.seg_feature_data,
+            plane_strides: [
+                self.plane_stride(0),
+                self.plane_stride(1),
+                self.plane_stride(2),
+            ],
             saved_order_hints,
             frame_type_code,
             film_grain: self.hdr.film_grain.clone(),

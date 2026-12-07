@@ -110,11 +110,6 @@ pub fn decode_frame_with_state(
     frame_payload: &[u8],
     state: &mut DecoderState,
 ) -> Result<Decoded> {
-    if hdr.use_superres && hdr.uses_lr {
-        return Err(crate::error::Error::Unsupported(
-            "superres with loop restoration is not implemented",
-        ));
-    }
     if hdr.frame_type == crate::frame::FrameType::Key && hdr.show_frame {
         state.clear();
     }
@@ -210,9 +205,7 @@ pub fn decode_frame_with_state(
         td.decode_tile()?;
         td.finish()?;
     }
-    td.apply_filters()?;
-    let ref_data = td.take_ref_data();
-    td.apply_superres();
+    let ref_data = td.apply_filters_with_superres();
     td.apply_film_grain();
     let mut img = td.into_decoded();
     state.store_frame(hdr, ref_data);
