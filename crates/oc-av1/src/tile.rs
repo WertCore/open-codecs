@@ -5328,6 +5328,57 @@ impl<'a> TileDecoder<'a> {
 
     /// Block inter prediction (section 7.11.3.4) into an unclipped
     /// intermediate buffer (values scaled by the vertical rounding).
+    /// AVX2 vertical subpel pass: identical arithmetic to the scalar loop.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn vertical_pass_avx2(
+        intermediate: &[i32],
+        out: &mut [i32],
+        w: usize,
+        h: usize,
+        filt_v: usize,
+        frac_y: i64,
+        step_y: i64,
+        inter_round1: u32,
+    ) {
+        use std::arch::x86_64::*;
+        let round_add = if inter_round1 == 0 {
+            0
+        } else {
+            1 << (inter_round1 - 1)
+        };
+        let round_vec = _mm256_set1_epi32(round_add);
+        let shift_vec = _mm256_set1_epi32(inter_round1 as i32);
+        for r in 0..h {
+            let p = frac_y + step_y * r as i64;
+            let phase = ((p >> 6) & 15) as usize;
+            let taps = &SUBPEL_FILTERS[filt_v][phase];
+            let base_row = (p >> 10) as usize;
+            let mut c = 0usize;
+            while c + 8 <= w {
+                let mut acc = _mm256_setzero_si256();
+                for t in 0..8 {
+                    let row_ptr = intermediate.as_ptr().add((base_row + t) * w + c);
+                    let v = _mm256_loadu_si256(row_ptr as *const __m256i);
+                    let tapv = _mm256_set1_epi32(taps[t]);
+                    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, tapv));
+                }
+                let acc = _mm256_srav_epi32(_mm256_add_epi32(acc, round_vec), shift_vec);
+                _mm256_storeu_si256(out.as_mut_ptr().add(r * w + c) as *mut __m256i, acc);
+                c += 8;
+            }
+            while c < w {
+                let mut s: i32 = 0;
+                for (t, tap) in taps.iter().enumerate() {
+                    s += tap * intermediate[(base_row + t) * w + c];
+                }
+                out[r * w + c] = round2(s, inter_round1);
+                c += 1;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn predict_inter_plane_buf(
         &mut self,
@@ -5421,17 +5472,37 @@ impl<'a> TileDecoder<'a> {
             }
         }
         let frac_y = start_y & 1023;
-        for r in 0..h {
-            let p = frac_y + step_y * r as i64;
-            let phase = ((p >> 6) & 15) as usize;
-            let taps = &SUBPEL_FILTERS[filt_v][phase];
-            let base_row = (p >> 10) as usize;
-            for c in 0..w {
-                let mut s: i32 = 0;
-                for (t, tap) in taps.iter().enumerate() {
-                    s += tap * intermediate[(base_row + t) * w + c];
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        if use_avx2 {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                Self::vertical_pass_avx2(
+                    &intermediate,
+                    out,
+                    w,
+                    h,
+                    filt_v,
+                    frac_y,
+                    step_y,
+                    inter_round1,
+                )
+            }
+        } else {
+            for r in 0..h {
+                let p = frac_y + step_y * r as i64;
+                let phase = ((p >> 6) & 15) as usize;
+                let taps = &SUBPEL_FILTERS[filt_v][phase];
+                let base_row = (p >> 10) as usize;
+                for c in 0..w {
+                    let mut s: i32 = 0;
+                    for (t, tap) in taps.iter().enumerate() {
+                        s += tap * intermediate[(base_row + t) * w + c];
+                    }
+                    out[r * w + c] = round2(s, inter_round1);
                 }
-                out[r * w + c] = round2(s, inter_round1);
             }
         }
         self.inter_scratch = intermediate;
