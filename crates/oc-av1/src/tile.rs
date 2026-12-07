@@ -7894,6 +7894,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn sample_filter<const HORIZ: bool>(
         &mut self,
         plane: usize,
@@ -8020,7 +8021,7 @@ impl<'a> TileDecoder<'a> {
         }
 
         if filter_size == 4 || !flat_mask {
-            self.narrow_filter(plane, x, y, dx, dy, hev_mask, bd_shift);
+            self.narrow_filter(plane, x, y, dx, dy, q0, q1, p0, p1, hev_mask, bd_shift);
         } else {
             let log2_size = if filter_size == 8 || !flat_mask2 {
                 3
@@ -8039,14 +8040,14 @@ impl<'a> TileDecoder<'a> {
         y: usize,
         dx: usize,
         dy: usize,
+        q0: i32,
+        q1: i32,
+        p0: i32,
+        p1: i32,
         hev_mask: i32,
         bd_shift: i32,
     ) {
         let bias = 0x80 << bd_shift;
-        let q0 = self.sample(plane, y, x);
-        let q1 = self.sample(plane, y + dy, x + dx);
-        let p0 = self.sample(plane, y - dy, x - dx);
-        let p1 = self.sample(plane, y - dy * 2, x - dx * 2);
         let ps1 = p1 - bias;
         let ps0 = p0 - bias;
         let qs0 = q0 - bias;
