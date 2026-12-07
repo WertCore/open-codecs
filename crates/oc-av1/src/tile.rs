@@ -2995,7 +2995,7 @@ impl<'a> TileDecoder<'a> {
         let Some(r) = self.refs.get(buf).and_then(|o| o.as_ref()) else {
             return false;
         };
-        let x_scale = ((r.upscaled_width << REF_SCALE_SHIFT)
+        let x_scale = ((r.frame_width << REF_SCALE_SHIFT)
             + (self.hdr.frame_width / 2))
             / self.hdr.frame_width.max(1);
         let y_scale = ((r.frame_height << REF_SCALE_SHIFT)
