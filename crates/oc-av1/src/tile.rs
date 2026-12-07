@@ -5959,11 +5959,10 @@ impl<'a> TileDecoder<'a> {
         pos: usize,
         c: usize,
         is_eob: bool,
+        bwl: usize,
+        width: usize,
+        height: usize,
     ) -> usize {
-        let adj = adjusted_tx_size(tx_sz);
-        let bwl = tx_w_log2(adj);
-        let width = 1usize << bwl;
-        let height = tx_h(adj);
         if is_eob {
             if c == 0 {
                 return SIG_COEF_CONTEXTS - 4;
@@ -5998,11 +5997,7 @@ impl<'a> TileDecoder<'a> {
         ctx + COEFF_BASE_POS_CTX_OFFSET[idx.min(2)] as usize
     }
 
-    fn coeff_br_ctx(&self, tx_sz: usize, tx_class: usize, pos: usize) -> usize {
-        let adj = adjusted_tx_size(tx_sz);
-        let bwl = tx_w_log2(adj);
-        let txw = tx_w(adj);
-        let txh = tx_h(adj);
+    fn coeff_br_ctx(&self, tx_class: usize, pos: usize, bwl: usize, txw: usize, txh: usize) -> usize {
         let row = pos >> bwl;
         let col = pos - (row << bwl);
         let mut mag = 0i32;
@@ -6207,6 +6202,10 @@ impl<'a> TileDecoder<'a> {
         self.plane_tx_type = self.compute_tx_type(plane, tx_sz, x4, y4);
         let tx_class = Self::get_tx_class(self.plane_tx_type);
         let scan = self.get_scan(tx_sz);
+        let adj_tx = adjusted_tx_size(tx_sz);
+        let bwl = tx_w_log2(adj_tx);
+        let adj_w = 1usize << bwl;
+        let adj_h = tx_h(adj_tx);
 
         let eob_multisize =
             tx_w_log2(tx_sz).min(5) + tx_h_log2(tx_sz).min(5) - 4;
@@ -6252,7 +6251,7 @@ impl<'a> TileDecoder<'a> {
             let pos = scan[c as usize] as usize;
             let level;
             if c == eob as i32 - 1 {
-                let ctx = self.get_coeff_base_ctx(tx_sz, tx_class, pos, c as usize, true)
+                let ctx = self.get_coeff_base_ctx(tx_sz, tx_class, pos, c as usize, true, bwl, adj_w, adj_h)
                     + SIG_COEF_CONTEXTS_EOB
                     - SIG_COEF_CONTEXTS;
                 let sym = self
@@ -6260,7 +6259,7 @@ impl<'a> TileDecoder<'a> {
                     .read_symbol(&mut self.cdf.coeff_base_eob[self.qctx][tx_sz_ctx][ptype][ctx]);
                 level = sym as i32 + 1;
             } else {
-                let ctx = self.get_coeff_base_ctx(tx_sz, tx_class, pos, c as usize, false);
+                let ctx = self.get_coeff_base_ctx(tx_sz, tx_class, pos, c as usize, false, bwl, adj_w, adj_h);
                 level = self
                     .sd
                     .read_symbol(&mut self.cdf.coeff_base[self.qctx][tx_sz_ctx][ptype][ctx])
@@ -6269,7 +6268,7 @@ impl<'a> TileDecoder<'a> {
             let mut level = level;
             if level > NUM_BASE_LEVELS as i32 {
                 for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
-                    let ctx = self.coeff_br_ctx(tx_sz, tx_class, pos);
+                    let ctx = self.coeff_br_ctx(tx_class, pos, bwl, adj_w, adj_h);
                     let sym = self.sd.read_symbol(
                         &mut self.cdf.coeff_br[self.qctx][tx_sz_ctx.min(TX_32X32)][ptype][ctx],
                     );
