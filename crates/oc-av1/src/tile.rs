@@ -8679,6 +8679,17 @@ const SGR_A2_TABLE: [i32; 255] = {
     /// 5.11.1): CDFs restart from the saved frame CDFs, the symbol decoder
     /// is reinitialised on the tile bytes, and above/left contexts are
     /// cleared by `decode_tile`.
+    /// Snapshot the current tile CDF state (for `save_cdfs` of the
+    /// context-update tile, section 5.11 / 7.20).
+    pub fn snapshot_cdf(&self) -> Box<CdfContext> {
+        Box::new(self.cdf.clone())
+    }
+
+    /// Restore a previously snapshotted CDF state.
+    pub fn restore_cdf(&mut self, cdf: &CdfContext) {
+        self.cdf.clone_from(cdf);
+    }
+
     pub fn set_tile_range(
         &mut self,
         data: &'a [u8],

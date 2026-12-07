@@ -198,6 +198,7 @@ pub fn decode_frame_with_state(
         hdr.mi_rows,
         refs,
     )?;
+    let mut saved_cdf = None;
     for (i, slice) in tile_slices.iter().enumerate() {
         let tile_num = tg_start + i;
         let tile_col = tile_num % hdr.tile_cols;
@@ -211,6 +212,12 @@ pub fn decode_frame_with_state(
         )?;
         td.decode_tile()?;
         td.finish()?;
+        if tile_num == hdr.context_update_tile_id as usize {
+            saved_cdf = Some(td.snapshot_cdf());
+        }
+    }
+    if let Some(cdf) = &saved_cdf {
+        td.restore_cdf(cdf);
     }
     let ref_data = td.apply_filters_with_superres();
     td.apply_film_grain();
