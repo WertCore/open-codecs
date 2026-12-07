@@ -1469,7 +1469,6 @@ impl<'a> TileDecoder<'a> {
                 let _ = is_compound;
             }
         }
-        let __tp = std::time::Instant::now();
         self.compute_prediction()?;
         self.residual()?;
         for y in 0..bh {
@@ -5912,7 +5911,6 @@ impl<'a> TileDecoder<'a> {
         if !self.skip {
             let eob = self.coeffs(plane, start_x, start_y, tx_sz)?;
             if eob > 0 {
-                let __tr = std::time::Instant::now();
                 self.reconstruct(plane, start_x, start_y, tx_sz)?;
             }
         }
@@ -7193,26 +7191,47 @@ impl<'a> TileDecoder<'a> {
         let aw = w + 2;
         let mut a_arr = vec![0i64; aw * (h + 2)];
         let mut b_arr = vec![0i64; aw * (h + 2)];
+        let one_over_n = ((1i64 << SGRPROJ_RECIP_BITS) + (n_i / 2)) / n_i;
+        let stride = self.plane_stride(plane);
+        let interior_x = x - 1 - r >= 0 && x + w as i32 + r <= plane_end_x;
+        // Phase 1: accumulate per-position sums of c and c*c over the box,
+        // hoisting the per-row source selection out of the tap loop.
         for i in -1..=(h as i32) {
-            for j in -1..=(w as i32) {
-                let (mut a, mut b) = (0i64, 0i64);
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        let c = self.lr_source_sample(
-                            curr,
-                            cdef,
-                            plane,
-                            x + j + dx,
-                            y + i + dy,
-                            stripe_start_y,
-                            stripe_end_y,
-                            plane_end_x,
-                            plane_end_y,
-                        ) as i64;
-                        a += c * c;
-                        b += c;
+            for dy in -r..=r {
+                let sy = (y + i + dy).clamp(0, plane_end_y);
+                let (src, row_off) = if sy < stripe_start_y {
+                    (&curr[plane], sy.max(stripe_start_y - 2) as usize * stride)
+                } else if sy > stripe_end_y {
+                    (&curr[plane], sy.min(stripe_end_y + 2) as usize * stride)
+                } else {
+                    (&cdef[plane], sy as usize * stride)
+                };
+                for j in -1..=(w as i32) {
+                    let aidx = (i + 1) as usize * aw + (j + 1) as usize;
+                    if interior_x {
+                        let base = row_off as i32 + x + j;
+                        for dx in -r..=r {
+                            let c = src[(base + dx) as usize] as i64;
+                            a_arr[aidx] += c * c;
+                            b_arr[aidx] += c;
+                        }
+                    } else {
+                        for dx in -r..=r {
+                            let cx = (x + j + dx).clamp(0, plane_end_x) as usize;
+                            let c = src[row_off + cx] as i64;
+                            a_arr[aidx] += c * c;
+                            b_arr[aidx] += c;
+                        }
                     }
                 }
+            }
+        }
+        // Phase 2: per-position variance scaling (in place over phase 1 sums).
+        for i in -1..=(h as i32) {
+            for j in -1..=(w as i32) {
+                let aidx = (i + 1) as usize * aw + (j + 1) as usize;
+                let a = a_arr[aidx];
+                let b = b_arr[aidx];
                 let a_r = round2_i64(a, (2 * (bd - 8)) as u32);
                 let d = round2_i64(b, (bd - 8) as u32);
                 let p = (a_r * n_i - d * d).max(0);
@@ -7224,9 +7243,7 @@ impl<'a> TileDecoder<'a> {
                 } else {
                     ((z << SGRPROJ_SGR_BITS) + (z / 2)) / (z + 1)
                 };
-                let one_over_n = ((1i64 << SGRPROJ_RECIP_BITS) + (n_i / 2)) / n_i;
                 let b2 = ((1i64 << SGRPROJ_SGR_BITS) - a2) * b * one_over_n;
-                let aidx = (i + 1) as usize * aw + (j + 1) as usize;
                 a_arr[aidx] = a2;
                 b_arr[aidx] = round2_i64(b2, SGRPROJ_RECIP_BITS);
             }
