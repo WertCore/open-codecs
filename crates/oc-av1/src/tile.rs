@@ -519,6 +519,9 @@ pub struct TileDecoder<'a> {
     left_ref_frame: [u8; 2],
     ref_sign_bias: [bool; 8],
     use_intrabc: bool,
+    inter_scratch: Vec<i32>,
+    pred_scratch: Vec<i32>,
+    pred_scratch2: Vec<i32>,
     is_compound: bool,
     motion_mode: u8,
     compound_type: u8,
@@ -966,6 +969,9 @@ impl<'a> TileDecoder<'a> {
             left_ref_frame: [INTRA_FRAME, NONE_REF_FRAME],
             ref_sign_bias,
             use_intrabc: false,
+            inter_scratch: Vec::new(),
+            pred_scratch: Vec::new(),
+            pred_scratch2: Vec::new(),
             is_compound: false,
             motion_mode: 0,
             compound_type: COMPOUND_AVERAGE,
@@ -4271,7 +4277,9 @@ impl<'a> TileDecoder<'a> {
         h: usize,
         warp_params: [i32; 6],
     ) {
-        let mut buf = vec![0i32; w * h];
+        let mut buf = std::mem::take(&mut self.pred_scratch);
+        buf.clear();
+        buf.resize(w * h, 0);
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
         self.predict_warp_plane_buf(plane, ref_rc, x, y, w, h, warp_params, round1, &mut buf);
         let max_val = (1i32 << self.bit_depth()) - 1;
@@ -4286,6 +4294,7 @@ impl<'a> TileDecoder<'a> {
                 }
             }
         }
+        self.pred_scratch = buf;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4565,22 +4574,44 @@ impl<'a> TileDecoder<'a> {
         post_round: u32,
         luma_mask: &[i32],
         luma_mask_w: usize,
+        wedge_pre: &[i32],
     ) -> i32 {
         if self.compound_type == COMPOUND_WEDGE {
+            if wedge_pre.is_empty() {
+                if plane == 0 || (subx == 0 && suby == 0) {
+                    return self.wedge_mask_value(ly, lx);
+                }
+                if subx == 1 && suby == 0 {
+                    let a = self.wedge_mask_value(ly, (2 * lx).min(block_w(self.mi_size) - 1));
+                    let b = self.wedge_mask_value(ly, (2 * lx + 1).min(block_w(self.mi_size) - 1));
+                    return round2(a + b, 1);
+                }
+                let mut s = 0i32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let mx = (2 * lx + dx).min(block_w(self.mi_size) - 1);
+                        let my = (2 * ly + dy).min(block_h(self.mi_size) - 1);
+                        s += self.wedge_mask_value(my, mx);
+                    }
+                }
+                return round2(s, 2);
+            }
+            let bw_ = block_w(self.mi_size);
+            let bh_ = block_h(self.mi_size);
             if plane == 0 || (subx == 0 && suby == 0) {
-                return self.wedge_mask_value(ly, lx);
+                return wedge_pre[ly * bw_ + lx];
             }
             if subx == 1 && suby == 0 {
-                let a = self.wedge_mask_value(ly, (2 * lx).min(block_w(self.mi_size) - 1));
-                let b = self.wedge_mask_value(ly, (2 * lx + 1).min(block_w(self.mi_size) - 1));
+                let a = wedge_pre[ly * bw_ + (2 * lx).min(bw_ - 1)];
+                let b = wedge_pre[ly * bw_ + (2 * lx + 1).min(bw_ - 1)];
                 return round2(a + b, 1);
             }
             let mut s = 0i32;
             for dy in 0..2 {
                 for dx in 0..2 {
-                    let mx = (2 * lx + dx).min(block_w(self.mi_size) - 1);
-                    let my = (2 * ly + dy).min(block_h(self.mi_size) - 1);
-                    s += self.wedge_mask_value(my, mx);
+                    let mx = (2 * lx + dx).min(bw_ - 1);
+                    let my = (2 * ly + dy).min(bh_ - 1);
+                    s += wedge_pre[my * bw_ + mx];
                 }
             }
             return round2(s, 2);
@@ -4844,6 +4875,19 @@ impl<'a> TileDecoder<'a> {
         let plane_count = 1 + if self.has_chroma { 2 } else { 0 };
         let mut luma_diff_mask: Vec<i32> = Vec::new();
         let mut luma_mask_w = 0usize;
+        let wedge_pre: Vec<i32> = if self.compound_type == COMPOUND_WEDGE {
+            let bw_ = block_w(self.mi_size);
+            let bh_ = block_h(self.mi_size);
+            let mut v = vec![0i32; bw_ * bh_];
+            for ly in 0..bh_ {
+                for lx in 0..bw_ {
+                    v[ly * bw_ + lx] = self.wedge_mask_value(ly, lx);
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
         for plane in 0..plane_count {
             let plane_sz = plane_residual_size(
                 self.mi_size,
@@ -4955,8 +4999,12 @@ impl<'a> TileDecoder<'a> {
                             .get(buf1)
                             .and_then(|o| o.clone())
                             .ok_or(Error::Invalid("missing reference frame"))?;
-                        let mut buf0 = vec![0i32; pred_w * pred_h];
-                        let mut buf1v = vec![0i32; pred_w * pred_h];
+                        let mut buf0 = std::mem::take(&mut self.pred_scratch);
+                        buf0.clear();
+                        buf0.resize(pred_w * pred_h, 0);
+                        let mut buf1v = std::mem::take(&mut self.pred_scratch2);
+                        buf1v.clear();
+                        buf1v.resize(pred_w * pred_h, 0);
                         if use_warp == 2 {
                             self.predict_warp_plane_buf(
                                 plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h,
@@ -5011,7 +5059,7 @@ impl<'a> TileDecoder<'a> {
                                         }
                                         let m = self.compound_mask(
                                             plane, subx, suby, xx + j, yy + i, p0, p1,
-                                            post_round, &luma_diff_mask, luma_mask_w,
+                                            post_round, &luma_diff_mask, luma_mask_w, &wedge_pre,
                                         );
                                         if plane == 0 && self.compound_type == COMPOUND_DIFFWTD {
                                             let mi = (yy + i) * luma_mask_w + (xx + j);
@@ -5028,6 +5076,8 @@ impl<'a> TileDecoder<'a> {
                                 }
                             }
                         }
+                        self.pred_scratch = buf0;
+                        self.pred_scratch2 = buf1v;
                     } else {
                         if use_warp == 1 {
                             self.predict_warp_plane(
@@ -5153,6 +5203,7 @@ impl<'a> TileDecoder<'a> {
                                                 post_round,
                                                 &luma_diff_mask,
                                                 luma_mask_w,
+                                                &wedge_pre,
                                             );
                                             if plane == 0
                                                 && self.compound_type == COMPOUND_DIFFWTD
@@ -5188,7 +5239,7 @@ impl<'a> TileDecoder<'a> {
                                         self.ii_mask_value(ly, lx, full_w, full_h)
                                     } else {
                                         self.compound_mask(
-                                            plane, subx, suby, lx, ly, pred0, intra, 0, &[], 0,
+                                            plane, subx, suby, lx, ly, pred0, intra, 0, &[], 0, &wedge_pre,
                                         )
                                     };
                                     let v = round2(m * intra + (64 - m) * pred0, 6);
@@ -5236,9 +5287,11 @@ impl<'a> TileDecoder<'a> {
         mv: [i32; 2],
         interp_cur: [u8; 2],
     ) -> Result<()> {
-        let mut buf = vec![0i32; w * h];
+        let mut buf = std::mem::take(&mut self.pred_scratch);
+        buf.clear();
+        buf.resize(w * h, 0);
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
-        self.predict_inter_plane_buf(
+        let res = self.predict_inter_plane_buf(
             plane,
             ref_rc,
             x,
@@ -5251,7 +5304,11 @@ impl<'a> TileDecoder<'a> {
             &mut buf,
             ref_rc.upscaled_width as i64,
             ref_rc.frame_height as i64,
-        )?;
+        );
+        if res.is_err() {
+            self.pred_scratch = buf;
+            return res;
+        }
         let max_val = (1i32 << self.bit_depth()) - 1;
         let stride = self.plane_stride(plane);
         let plane_h = self.plane_height(plane);
@@ -5264,6 +5321,7 @@ impl<'a> TileDecoder<'a> {
                 }
             }
         }
+        self.pred_scratch = buf;
         Ok(())
     }
 
@@ -5271,7 +5329,7 @@ impl<'a> TileDecoder<'a> {
     /// intermediate buffer (values scaled by the vertical rounding).
     #[allow(clippy::too_many_arguments)]
     fn predict_inter_plane_buf(
-        &self,
+        &mut self,
         plane: usize,
         ref_rc: &std::rc::Rc<RefFrameData>,
         x: usize,
@@ -5319,7 +5377,9 @@ impl<'a> TileDecoder<'a> {
             >> SCALE_SUBPEL_BITS)
             + 8;
         let intermediate_h = intermediate_h.max(0) as usize;
-        let mut intermediate = vec![0i32; intermediate_h * w];
+        let mut intermediate = std::mem::take(&mut self.inter_scratch);
+        intermediate.clear();
+        intermediate.resize(intermediate_h * w, 0);
         let base_sample_y = start_y >> 10;
         for r in 0..intermediate_h {
             let ref_row = clip3(
@@ -5355,6 +5415,7 @@ impl<'a> TileDecoder<'a> {
                 out[r * w + c] = round2(s, inter_round1);
             }
         }
+        self.inter_scratch = intermediate;
         Ok(())
     }
 
@@ -6471,75 +6532,62 @@ impl<'a> TileDecoder<'a> {
             self.hdr.frame_width as usize
         };
         let fh = self.hdr.frame_height as usize;
-        let mut y = 0usize;
-        while y < fh {
-            let mut x = 0usize;
-            while x < fw {
-                let (row, col) = (y / MI_SIZE, x / MI_SIZE);
-                for plane in 0..self.num_planes() {
-                    if self.hdr.frame_restoration_type[plane] != RESTORE_NONE {
-                        self.loop_restore_block(curr, &cdef, &mut out, plane, row, col);
+        for plane in 0..self.num_planes() {
+            if self.hdr.frame_restoration_type[plane] == RESTORE_NONE {
+                continue;
+            }
+            let (subx, suby) = if plane > 0 {
+                (self.subsampling_x() as usize, self.subsampling_y() as usize)
+            } else {
+                (0, 0)
+            };
+            let unit_size = self.hdr.loop_restoration_size[plane].max(1);
+            let pw = (fw + (1 << subx) - 1) >> subx;
+            let ph = (fh + (1 << suby) - 1) >> suby;
+            let unit_rows = count_units_in_frame(unit_size, ph);
+            let unit_cols = count_units_in_frame(unit_size, pw);
+            // Blocks are assigned to units by
+            // `Min(unitRows-1, (((row*MI_SIZE+8) >> subY) / unitSize))`
+            // (section 7.17.1): group band rows by assigned unit row.
+            let bh_px = (MI_SIZE >> suby) as i32;
+            let mut band_y = 0i32;
+            while band_y < ph as i32 {
+                let b = band_y / bh_px;
+                let ur = ((((b * 4) + 8) >> suby) / unit_size as i32).min(unit_rows as i32 - 1);
+                let mut y1 = band_y + bh_px;
+                while y1 < ph as i32 {
+                    let b2 = y1 / bh_px;
+                    let ur2 = ((((b2 * 4) + 8) >> suby) / unit_size as i32).min(unit_rows as i32 - 1);
+                    if ur2 != ur {
+                        break;
+                    }
+                    y1 += bh_px;
+                }
+                let y1 = y1.min(ph as i32);
+                for uc in 0..unit_cols {
+                    let idx = ur as usize * unit_cols + uc;
+                    let x = (uc * unit_size) as i32;
+                    let w = unit_size.min(pw - x as usize);
+                    let h = (y1 - band_y) as usize;
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    match self.lr_types[plane][idx] {
+                        RESTORE_WIENER => self.wiener_filter(
+                            curr, &cdef, &mut out, plane, x, band_y, w, h, idx, suby,
+                            pw as i32 - 1, ph as i32 - 1,
+                        ),
+                        RESTORE_SGRPROJ => self.sgrproj_filter(
+                            curr, &cdef, &mut out, plane, x, band_y, w, h, idx, suby,
+                            pw as i32 - 1, ph as i32 - 1,
+                        ),
+                        _ => {}
                     }
                 }
-                x += MI_SIZE;
+                band_y = y1;
             }
-            y += MI_SIZE;
         }
         self.planes = out;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn loop_restore_block(
-        &self,
-        curr: &Planes,
-        cdef: &Planes,
-        out: &mut Planes,
-        plane: usize,
-        row: usize,
-        col: usize,
-    ) {
-        let (subx, suby) = if plane > 0 {
-            (self.subsampling_x() as usize, self.subsampling_y() as usize)
-        } else {
-            (0, 0)
-        };
-        let luma_y = (row * MI_SIZE) as i32;
-        let stripe_num = (luma_y + 8) / 64;
-        let stripe_start_y = (-8 + stripe_num * 64) >> suby;
-        let stripe_end_y = stripe_start_y + (64 >> suby) as i32 - 1;
-        let unit_size = self.hdr.loop_restoration_size[plane].max(1);
-        let display_w = if self.hdr.use_superres {
-            self.hdr.upscaled_width as usize
-        } else {
-            self.hdr.frame_width as usize
-        };
-        let pw = (display_w + (1 << subx) - 1) >> subx;
-        let ph = (self.hdr.frame_height as usize + (1 << suby) - 1) >> suby;
-        let unit_rows = count_units_in_frame(unit_size, ph);
-        let unit_cols = count_units_in_frame(unit_size, pw);
-        let unit_row = (((row * MI_SIZE + 8) >> suby) / unit_size).min(unit_rows - 1);
-        let unit_col = (((col * MI_SIZE) >> subx) / unit_size).min(unit_cols - 1);
-        let idx = unit_row * unit_cols + unit_col;
-        let plane_end_x = pw as i32 - 1;
-        let plane_end_y = ph as i32 - 1;
-        let x = ((col * MI_SIZE) >> subx) as i32;
-        let y = ((row * MI_SIZE) >> suby) as i32;
-        let w = ((MI_SIZE >> subx) as i32).min(plane_end_x - x + 1).max(0) as usize;
-        let h = ((MI_SIZE >> suby) as i32).min(plane_end_y - y + 1).max(0) as usize;
-        if w == 0 || h == 0 {
-            return;
-        }
-        match self.lr_types[plane][idx] {
-            RESTORE_WIENER => self.wiener_filter(
-                curr, cdef, out, plane, x, y, w, h, idx, stripe_start_y, stripe_end_y,
-                plane_end_x, plane_end_y,
-            ),
-            RESTORE_SGRPROJ => self.sgrproj_filter(
-                curr, cdef, out, plane, x, y, w, h, idx, stripe_start_y, stripe_end_y,
-                plane_end_x, plane_end_y,
-            ),
-            _ => {}
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6554,8 +6602,7 @@ impl<'a> TileDecoder<'a> {
         w: usize,
         h: usize,
         idx: usize,
-        stripe_start_y: i32,
-        stripe_end_y: i32,
+        suby: usize,
         plane_end_x: i32,
         plane_end_y: i32,
     ) {
@@ -6566,38 +6613,55 @@ impl<'a> TileDecoder<'a> {
         let hfilter = wiener_coeffs(self.lr_wiener[plane][idx][1]);
         let offset = 1i32 << (bd + FILTER_BITS as i32 - inter0 as i32 - 1);
         let limit = (1i32 << (bd + 1 + FILTER_BITS as i32 - inter0 as i32)) - 1;
-        let ih = h + 6;
-        let mut inter = vec![0i32; w * ih];
-        for r in 0..ih {
-            for c in 0..w {
-                let mut s = 0i32;
-                for t in 0..7 {
-                    s += hfilter[t]
-                        * self.lr_source_sample(
-                            curr,
-                            cdef,
-                            plane,
-                            x + c as i32 + t as i32 - 3,
-                            y + r as i32 - 3,
-                            stripe_start_y,
-                            stripe_end_y,
-                            plane_end_x,
-                            plane_end_y,
-                        );
-                }
-                inter[r * w + c] = clip3(-offset, limit - offset, round2(s, inter0));
-            }
-        }
         let stride = self.plane_stride(plane);
-        for r in 0..h {
-            for c in 0..w {
-                let mut s = 0i32;
-                for t in 0..7 {
-                    s += vfilter[t] * inter[(r + t) * w + c];
+        let interior = x >= 3 && x + w as i32 + 2 <= plane_end_x;
+        let cend = y + h as i32;
+        let mut cy = y;
+        while cy < cend {
+            let luma_y = cy << suby;
+            let stripe_num = (luma_y + 8) / 64;
+            let stripe_start_y = (-8 + stripe_num * 64) >> suby;
+            let stripe_end_y = stripe_start_y + (64 >> suby) as i32 - 1;
+            let chunk_end = (stripe_end_y + 1).min(cend);
+            let ch = (chunk_end - cy) as usize;
+            let ih = ch + 6;
+            let mut inter = vec![0i32; w * ih];
+            for r in 0..ih {
+                let sy = (cy - 3 + r as i32).clamp(0, plane_end_y);
+                let (src, row_off) = if sy < stripe_start_y {
+                    (&curr[plane], sy.max(stripe_start_y - 2) as usize * stride)
+                } else if sy > stripe_end_y {
+                    (&curr[plane], sy.min(stripe_end_y + 2) as usize * stride)
+                } else {
+                    (&cdef[plane], sy as usize * stride)
+                };
+                for c in 0..w {
+                    let mut sum = 0i32;
+                    if interior {
+                        let cx = x as usize + c;
+                        for t in 0..7 {
+                            sum += hfilter[t] * src[row_off + cx + t - 3] as i32;
+                        }
+                    } else {
+                        for t in 0..7 {
+                            let cx = (x + c as i32 + t as i32 - 3).clamp(0, plane_end_x) as usize;
+                            sum += hfilter[t] * src[row_off + cx] as i32;
+                        }
+                    }
+                    inter[r * w + c] = clip3(-offset, limit - offset, round2(sum, inter0));
                 }
-                let v = self.clip1(round2(s, inter1));
-                out[plane][(y as usize + r) * stride + x as usize + c] = v as u16;
             }
+            for r in 0..ch {
+                for c in 0..w {
+                    let mut sum = 0i32;
+                    for t in 0..7 {
+                        sum += vfilter[t] * inter[(r + t) * w + c];
+                    }
+                    let v = self.clip1(round2(sum, inter1));
+                    out[plane][(cy as usize + r) * stride + x as usize + c] = v as u16;
+                }
+            }
+            cy = chunk_end;
         }
     }
 
@@ -6613,36 +6677,46 @@ impl<'a> TileDecoder<'a> {
         w: usize,
         h: usize,
         idx: usize,
-        stripe_start_y: i32,
-        stripe_end_y: i32,
+        suby: usize,
         plane_end_x: i32,
         plane_end_y: i32,
     ) {
         let set = self.lr_sgr_set[plane][idx] as usize;
-        let flt0 = self.sgr_box_filter(
-            curr, cdef, plane, x, y, w, h, set, 0, stripe_start_y, stripe_end_y, plane_end_x,
-            plane_end_y,
-        );
-        let flt1 = self.sgr_box_filter(
-            curr, cdef, plane, x, y, w, h, set, 1, stripe_start_y, stripe_end_y, plane_end_x,
-            plane_end_y,
-        );
         let w0 = self.lr_sgr_xqd[plane][idx][0];
         let w1 = self.lr_sgr_xqd[plane][idx][1];
         let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
         let r0 = SGR_PARAMS[set][0];
         let r1 = SGR_PARAMS[set][2];
         let stride = self.plane_stride(plane);
-        for i in 0..h {
-            for j in 0..w {
-                let u = (cdef[plane][(y as usize + i) * stride + x as usize + j] as i32)
-                    << SGRPROJ_RST_BITS;
-                let mut v = w1 * u;
-                v += if r0 != 0 { w0 * flt0[i * w + j] } else { w0 * u };
-                v += if r1 != 0 { w2 * flt1[i * w + j] } else { w2 * u };
-                let s = round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
-                out[plane][(y as usize + i) * stride + x as usize + j] = self.clip1(s) as u16;
+        let cend = y + h as i32;
+        let mut cy = y;
+        while cy < cend {
+            let luma_y = cy << suby;
+            let stripe_num = (luma_y + 8) / 64;
+            let stripe_start_y = (-8 + stripe_num * 64) >> suby;
+            let stripe_end_y = stripe_start_y + (64 >> suby) as i32 - 1;
+            let chunk_end = (stripe_end_y + 1).min(cend);
+            let ch = (chunk_end - cy) as usize;
+            let flt0 = self.sgr_box_filter(
+                curr, cdef, plane, x, cy, w, ch, set, 0, stripe_start_y, stripe_end_y,
+                plane_end_x, plane_end_y,
+            );
+            let flt1 = self.sgr_box_filter(
+                curr, cdef, plane, x, cy, w, ch, set, 1, stripe_start_y, stripe_end_y,
+                plane_end_x, plane_end_y,
+            );
+            for i in 0..ch {
+                for j in 0..w {
+                    let u = (cdef[plane][(cy as usize + i) * stride + x as usize + j] as i32)
+                        << SGRPROJ_RST_BITS;
+                    let mut v = w1 * u;
+                    v += if r0 != 0 { w0 * flt0[i * w + j] } else { w0 * u };
+                    v += if r1 != 0 { w2 * flt1[i * w + j] } else { w2 * u };
+                    let sv = round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+                    out[plane][(cy as usize + i) * stride + x as usize + j] = self.clip1(sv) as u16;
+                }
             }
+            cy = chunk_end;
         }
     }
 
