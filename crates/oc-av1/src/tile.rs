@@ -6778,6 +6778,120 @@ impl<'a> TileDecoder<'a> {
         self.planes = out;
     }
 
+    /// AVX2 Wiener horizontal pass for one row (interior columns only in
+    /// the vector part; scalar tail for the remaining columns).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn wiener_h_row_avx2(
+        src: &[u16],
+        row_off: usize,
+        x: usize,
+        w: usize,
+        hfilter: &[i32; 7],
+        inter_row: &mut [i32],
+        inter0: u32,
+        lo: i32,
+        hi: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let round_add = if inter0 == 0 {
+            0
+        } else {
+            1 << (inter0 - 1)
+        };
+        let round_vec = _mm256_set1_epi32(round_add);
+        let shift_vec = _mm256_set1_epi32(inter0 as i32);
+        let lo_vec = _mm256_set1_epi32(lo);
+        let hi_vec = _mm256_set1_epi32(hi);
+        let mut c = 0usize;
+        while c + 8 <= w {
+            let mut acc = _mm256_setzero_si256();
+            for t in 0..7 {
+                let ptr = src.as_ptr().add(row_off + x + c + t - 3);
+                let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr as *const __m128i));
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_mullo_epi32(v, _mm256_set1_epi32(hfilter[t])),
+                );
+            }
+            let acc = _mm256_srav_epi32(_mm256_add_epi32(acc, round_vec), shift_vec);
+            let acc = _mm256_min_epi32(_mm256_max_epi32(acc, lo_vec), hi_vec);
+            _mm256_storeu_si256(inter_row.as_mut_ptr().add(c) as *mut __m256i, acc);
+            c += 8;
+        }
+        while c < w {
+            let cx = x + c;
+            let mut sum = 0i32;
+            for t in 0..7 {
+                sum += hfilter[t] * src[row_off + cx + t - 3] as i32;
+            }
+            inter_row[c] = clip3(lo, hi, round2(sum, inter0));
+            c += 1;
+        }
+    }
+
+    /// AVX2 Wiener vertical pass for one stripe chunk.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn wiener_v_avx2(
+        inter: &[i32],
+        out_plane: &mut [u16],
+        w: usize,
+        ch: usize,
+        vfilter: &[i32; 7],
+        inter1: u32,
+        maxval: i32,
+        stride: usize,
+        out_row0: usize,
+        x: usize,
+    ) {
+        use std::arch::x86_64::*;
+        let round_add = if inter1 == 0 {
+            0
+        } else {
+            1 << (inter1 - 1)
+        };
+        let round_vec = _mm256_set1_epi32(round_add);
+        let shift_vec = _mm256_set1_epi32(inter1 as i32);
+        let max_vec = _mm256_set1_epi32(maxval);
+        let zero = _mm256_setzero_si256();
+        for r in 0..ch {
+            let mut c = 0usize;
+            while c + 8 <= w {
+                let mut acc = zero;
+                for t in 0..7 {
+                    let v = _mm256_loadu_si256(
+                        inter.as_ptr().add((r + t) * w + c) as *const __m256i
+                    );
+                    acc = _mm256_add_epi32(
+                        acc,
+                        _mm256_mullo_epi32(v, _mm256_set1_epi32(vfilter[t])),
+                    );
+                }
+                let acc = _mm256_srav_epi32(_mm256_add_epi32(acc, round_vec), shift_vec);
+                let acc = _mm256_min_epi32(_mm256_max_epi32(acc, zero), max_vec);
+                let packed = _mm256_packus_epi32(acc, zero);
+                let packed = _mm256_permute4x64_epi64(packed, 0xd8);
+                _mm_storeu_si128(
+                    out_plane.as_mut_ptr().add(out_row0 + r * stride + x + c) as *mut __m128i,
+                    _mm256_castsi256_si128(packed),
+                );
+                c += 8;
+            }
+            while c < w {
+                let mut sum = 0i32;
+                for t in 0..7 {
+                    sum += vfilter[t] * inter[(r + t) * w + c];
+                }
+                let v = clip3(0, maxval, round2(sum, inter1));
+                out_plane[out_row0 + r * stride + x + c] = v as u16;
+                c += 1;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn wiener_filter(
         &self,
@@ -6823,30 +6937,73 @@ impl<'a> TileDecoder<'a> {
                 } else {
                     (&cdef[plane], sy as usize * stride)
                 };
-                for c in 0..w {
-                    let mut sum = 0i32;
-                    if interior {
-                        let cx = x as usize + c;
-                        for t in 0..7 {
-                            sum += hfilter[t] * src[row_off + cx + t - 3] as i32;
-                        }
-                    } else {
-                        for t in 0..7 {
-                            let cx = (x + c as i32 + t as i32 - 3).clamp(0, plane_end_x) as usize;
-                            sum += hfilter[t] * src[row_off + cx] as i32;
-                        }
+                #[cfg(target_arch = "x86_64")]
+                let use_avx2_w = interior && is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_avx2_w = false;
+                if use_avx2_w {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        Self::wiener_h_row_avx2(
+                            src,
+                            row_off,
+                            x as usize,
+                            w,
+                            &hfilter,
+                            &mut inter[r * w..(r + 1) * w],
+                            inter0,
+                            -offset,
+                            limit - offset,
+                        );
                     }
-                    inter[r * w + c] = clip3(-offset, limit - offset, round2(sum, inter0));
+                } else {
+                    for c in 0..w {
+                        let mut sum = 0i32;
+                        if interior {
+                            let cx = x as usize + c;
+                            for t in 0..7 {
+                                sum += hfilter[t] * src[row_off + cx + t - 3] as i32;
+                            }
+                        } else {
+                            for t in 0..7 {
+                                let cx = (x + c as i32 + t as i32 - 3).clamp(0, plane_end_x) as usize;
+                                sum += hfilter[t] * src[row_off + cx] as i32;
+                            }
+                        }
+                        inter[r * w + c] = clip3(-offset, limit - offset, round2(sum, inter0));
+                    }
                 }
             }
-            for r in 0..ch {
-                for c in 0..w {
-                    let mut sum = 0i32;
-                    for t in 0..7 {
-                        sum += vfilter[t] * inter[(r + t) * w + c];
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2_wv = is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2_wv = false;
+            if use_avx2_wv {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    Self::wiener_v_avx2(
+                        &inter,
+                        &mut out[plane],
+                        w,
+                        ch,
+                        &vfilter,
+                        inter1,
+                        (1i32 << bd) - 1,
+                        stride,
+                        cy as usize * stride,
+                        x as usize,
+                    );
+                }
+            } else {
+                for r in 0..ch {
+                    for c in 0..w {
+                        let mut sum = 0i32;
+                        for t in 0..7 {
+                            sum += vfilter[t] * inter[(r + t) * w + c];
+                        }
+                        let v = self.clip1(round2(sum, inter1));
+                        out[plane][(cy as usize + r) * stride + x as usize + c] = v as u16;
                     }
-                    let v = self.clip1(round2(sum, inter1));
-                    out[plane][(cy as usize + r) * stride + x as usize + c] = v as u16;
                 }
             }
             cy = chunk_end;
