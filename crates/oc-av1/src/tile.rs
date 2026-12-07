@@ -5328,6 +5328,78 @@ impl<'a> TileDecoder<'a> {
 
     /// Block inter prediction (section 7.11.3.4) into an unclipped
     /// intermediate buffer (values scaled by the vertical rounding).
+    /// AVX2 horizontal subpel pass for unit step (scale 1.0): identical
+    /// arithmetic to the scalar loop's interior path.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn horizontal_pass_avx2(
+        intermediate: &mut [i32],
+        src_plane: &[u16],
+        w: usize,
+        intermediate_h: usize,
+        base_sample_y: i64,
+        last_y: i32,
+        ref_stride: usize,
+        last_x: i32,
+        start_x: i64,
+        filt_h: usize,
+        inter_round0: u32,
+    ) {
+        use std::arch::x86_64::*;
+        let phase = ((start_x >> 6) & 15) as usize;
+        let taps = &SUBPEL_FILTERS[filt_h][phase];
+        let base_col0 = (start_x >> 10) - 3;
+        let round_add = if inter_round0 == 0 {
+            0
+        } else {
+            1 << (inter_round0 - 1)
+        };
+        let round_vec = _mm256_set1_epi32(round_add);
+        let shift_vec = _mm256_set1_epi32(inter_round0 as i32);
+        for r in 0..intermediate_h {
+            let ref_row = clip3(0, last_y, (base_sample_y + r as i64 - 3) as i32) as usize;
+            let row_off = ref_row * ref_stride;
+            let mut c = 0usize;
+            while c + 8 <= w {
+                let bc = base_col0 + c as i64;
+                if bc >= 0 && bc + 7 + 7 <= last_x as i64 {
+                    let mut acc = _mm256_setzero_si256();
+                    for t in 0..8 {
+                        let ptr = src_plane.as_ptr().add(row_off + bc as usize + t);
+                        let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr as *const __m128i));
+                        let tapv = _mm256_set1_epi32(taps[t]);
+                        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, tapv));
+                    }
+                    let acc = _mm256_srav_epi32(_mm256_add_epi32(acc, round_vec), shift_vec);
+                    _mm256_storeu_si256(
+                        intermediate.as_mut_ptr().add(r * w + c) as *mut __m256i,
+                        acc,
+                    );
+                    c += 8;
+                } else {
+                    break;
+                }
+            }
+            while c < w {
+                let bc = base_col0 + c as i64;
+                let mut sum: i32 = 0;
+                if bc >= 0 && bc + 7 <= last_x as i64 {
+                    for (t, tap) in taps.iter().enumerate() {
+                        sum += tap * src_plane[row_off + bc as usize + t] as i32;
+                    }
+                } else {
+                    for (t, tap) in taps.iter().enumerate() {
+                        let col = clip3(0, last_x, (bc + t as i64) as i32) as usize;
+                        sum += tap * src_plane[row_off + col] as i32;
+                    }
+                }
+                intermediate[r * w + c] = round2(sum, inter_round0);
+                c += 1;
+            }
+        }
+    }
+
     /// AVX2 vertical subpel pass: identical arithmetic to the scalar loop.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
@@ -5445,6 +5517,29 @@ impl<'a> TileDecoder<'a> {
             col_interior[c] = bc >= 0 && bc + 7 <= last_x;
         }
         let src_plane = &ref_rc.planes[plane];
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_h = step_x == 1024 && is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2_h = false;
+        if use_avx2_h {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                Self::horizontal_pass_avx2(
+                    &mut intermediate,
+                    src_plane,
+                    w,
+                    intermediate_h,
+                    base_sample_y,
+                    last_y as i32,
+                    ref_stride,
+                    last_x as i32,
+                    start_x,
+                    filt_h,
+                    inter_round0,
+                );
+            }
+        }
+        if !use_avx2_h {
         for r in 0..intermediate_h {
             let ref_row = clip3(
                 0,
@@ -5470,6 +5565,7 @@ impl<'a> TileDecoder<'a> {
                 }
                 dst_row[c] = round2(s, inter_round0);
             }
+        }
         }
         let frac_y = start_y & 1023;
         #[cfg(target_arch = "x86_64")]
@@ -7879,6 +7975,91 @@ impl<'a> TileDecoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// AVX2 CDEF interior filtering: identical arithmetic to the scalar
+    /// interior path in `cdef_filter`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cdef_filter_avx2(
+        orig_plane: &[u16],
+        out_plane: &mut [u16],
+        x0: usize,
+        y0: usize,
+        w: usize,
+        h: usize,
+        stride: usize,
+        taps: &[(i32, i32, i32, i32); 12],
+    ) {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let one = _mm256_set1_epi32(1);
+        for i in 0..h {
+            let mut j = 0usize;
+            while j + 8 <= w {
+                let base = (y0 + i) * stride + x0 + j;
+                let xv = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                    orig_plane.as_ptr().add(base) as *const __m128i,
+                ));
+                let mut acc = zero;
+                let mut mn = xv;
+                let mut mx = xv;
+                for &(off, tap, thr, adj) in taps.iter() {
+                    let pv = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                        orig_plane.as_ptr().add((base as i32 + off) as usize) as *const __m128i,
+                    ));
+                    mn = _mm256_min_epi32(mn, pv);
+                    mx = _mm256_max_epi32(mx, pv);
+                    if thr == 0 {
+                        continue;
+                    }
+                    let diff = _mm256_sub_epi32(pv, xv);
+                    let a = _mm256_abs_epi32(diff);
+                    let lim0 = _mm256_sub_epi32(
+                        _mm256_set1_epi32(thr),
+                        _mm256_srav_epi32(a, _mm256_set1_epi32(adj)),
+                    );
+                    let lim = _mm256_min_epi32(_mm256_max_epi32(lim0, zero), a);
+                    let signed = _mm256_sign_epi32(lim, diff);
+                    acc = _mm256_add_epi32(
+                        acc,
+                        _mm256_mullo_epi32(signed, _mm256_set1_epi32(tap)),
+                    );
+                }
+                let neg01 = _mm256_and_si256(_mm256_srai_epi32(acc, 31), one);
+                let t1 = _mm256_add_epi32(_mm256_sub_epi32(acc, neg01), _mm256_set1_epi32(8));
+                let v = _mm256_add_epi32(xv, _mm256_srai_epi32(t1, 4));
+                let v = _mm256_min_epi32(_mm256_max_epi32(v, mn), mx);
+                let packed = _mm256_packus_epi32(v, zero);
+                let packed = _mm256_permute4x64_epi64(packed, 0xd8);
+                _mm_storeu_si128(
+                    out_plane.as_mut_ptr().add(base) as *mut __m128i,
+                    _mm256_castsi256_si128(packed),
+                );
+                j += 8;
+            }
+            while j < w {
+                let base = (y0 + i) * stride + x0 + j;
+                let x = orig_plane[base] as i32;
+                let mut sum = 0i32;
+                let mut max = x;
+                let mut min = x;
+                for &(off, tap, thr, adj) in taps.iter() {
+                    let p = orig_plane[(base as i32 + off) as usize] as i32;
+                    sum += tap * cdef_constrain_adj(p - x, thr, adj);
+                    if p > max {
+                        max = p;
+                    }
+                    if p < min {
+                        min = p;
+                    }
+                }
+                let v = x + ((8 + sum - (sum < 0) as i32) >> 4);
+                out_plane[base] = clip3(min, max, v) as u16;
+                j += 1;
+            }
+        }
+    }
+
     fn cdef_filter(
         &mut self,
         plane: usize,
@@ -7942,6 +8123,26 @@ impl<'a> TileDecoder<'a> {
                         ti += 1;
                     }
                 }
+            }
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2_cdef = is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2_cdef = false;
+            if use_avx2_cdef {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    Self::cdef_filter_avx2(
+                        &orig[plane],
+                        &mut self.planes[plane],
+                        x0,
+                        y0,
+                        w,
+                        h,
+                        stride,
+                        &taps,
+                    );
+                }
+                return;
             }
             for i in 0..h {
                 for j in 0..w {
