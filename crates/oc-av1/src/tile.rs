@@ -53,6 +53,9 @@ pub struct TileDecoder<'a> {
     inter_tx_sizes: Vec<u8>,
     palette_sizes_y: Vec<u8>,
     palette_sizes_uv: Vec<u8>,
+    /// Per-4x4-cell palette colors for the cache merge (`PaletteColors`).
+    pal_colors_y_cell: Vec<[u16; 8]>,
+    pal_colors_u_cell: Vec<[u16; 8]>,
     cdef_idx: Vec<i8>,
     tx_types: Vec<u8>,
     /// Per-4x4-block loop-filter delta values (`DeltaLFs`).
@@ -92,6 +95,11 @@ pub struct TileDecoder<'a> {
     filter_intra_mode: usize,
     palette_size_y: usize,
     palette_size_uv: usize,
+    palette_colors_y: [i32; 8],
+    palette_colors_u: [i32; 8],
+    palette_colors_v: [i32; 8],
+    color_map_y: Vec<u8>,
+    color_map_uv: Vec<u8>,
     tx_size: usize,
     plane_tx_type: usize,
     read_deltas: bool,
@@ -163,6 +171,8 @@ impl<'a> TileDecoder<'a> {
             inter_tx_sizes: vec![0; n],
             palette_sizes_y: vec![0; n],
             palette_sizes_uv: vec![0; n],
+            pal_colors_y_cell: vec![[0u16; 8]; n],
+            pal_colors_u_cell: vec![[0u16; 8]; n],
             cdef_idx: vec![-1; n],
             tx_types: vec![0; n],
             delta_lfs: vec![[0; FRAME_LF_COUNT]; n],
@@ -199,6 +209,11 @@ impl<'a> TileDecoder<'a> {
             filter_intra_mode: 0,
             palette_size_y: 0,
             palette_size_uv: 0,
+            palette_colors_y: [0; 8],
+            palette_colors_u: [0; 8],
+            palette_colors_v: [0; 8],
+            color_map_y: vec![0; 64 * 64],
+            color_map_uv: vec![0; 64 * 64],
             tx_size: TX_4X4,
             plane_tx_type: DCT_DCT,
             read_deltas: false,
@@ -530,6 +545,14 @@ impl<'a> TileDecoder<'a> {
                 ];
                 self.palette_sizes_y[idx] = self.palette_size_y as u8;
                 self.palette_sizes_uv[idx] = self.palette_size_uv as u8;
+                if self.palette_size_y > 0 {
+                    self.pal_colors_y_cell[idx] =
+                        self.palette_colors_y.map(|v| v.max(0) as u16);
+                }
+                if self.palette_size_uv > 0 {
+                    self.pal_colors_u_cell[idx] =
+                        self.palette_colors_u.map(|v| v.max(0) as u16);
+                }
             }
         }
         Ok(())
@@ -853,6 +876,7 @@ impl<'a> TileDecoder<'a> {
             return Ok(());
         }
         let bsize_ctx = mi_w_log2(self.mi_size) + mi_h_log2(self.mi_size) - 2;
+        let bit_depth = self.bit_depth() as u32;
         if self.y_mode == DC_PRED {
             let above = if self.avail_u {
                 (self.palette_sizes_y[(self.mi_row - 1) * self.mi_cols + self.mi_col] > 0)
@@ -871,17 +895,171 @@ impl<'a> TileDecoder<'a> {
                 .sd
                 .read_symbol(&mut self.cdf.palette_y_mode[bsize_ctx][ctx]);
             if has != 0 {
-                return Err(Error::Unsupported("palette is not implemented"));
+                let size = self.sd.read_symbol(&mut self.cdf.palette_y_size[bsize_ctx]) as usize + 2;
+                self.palette_colors_y = self.read_palette_colors(0, size, true);
+                self.palette_size_y = size;
             }
         }
         if self.has_chroma && self.uv_mode == DC_PRED {
             let ctx = (self.palette_size_y > 0) as usize;
             let has = self.sd.read_symbol(&mut self.cdf.palette_uv_mode[ctx]);
             if has != 0 {
-                return Err(Error::Unsupported("palette is not implemented"));
+                let size =
+                    self.sd.read_symbol(&mut self.cdf.palette_uv_size[bsize_ctx]) as usize + 2;
+                self.palette_colors_u = self.read_palette_colors(1, size, false);
+                self.palette_size_uv = size;
+                // V colors: delta coded against the previous V color, or
+                // literals when delta_encode_palette_colors_v is 0.
+                if self.sd.read_literal(1) != 0 {
+                    let max_val = 1i32 << bit_depth;
+                    let mut palette_bits = (bit_depth as i32 - 4)
+                        + self.sd.read_literal(2) as i32;
+                    let _ = &mut palette_bits;
+                    self.palette_colors_v[0] = self.sd.read_literal(bit_depth) as i32;
+                    for idx in 1..size {
+                        let mut delta = self.sd.read_literal(palette_bits as u32) as i32;
+                        if delta != 0 && self.sd.read_literal(1) != 0 {
+                            delta = -delta;
+                        }
+                        let mut val = self.palette_colors_v[idx - 1] + delta;
+                        if val < 0 {
+                            val += max_val;
+                        }
+                        if val >= max_val {
+                            val -= max_val;
+                        }
+                        self.palette_colors_v[idx] = self.clip1(val);
+                    }
+                } else {
+                    for idx in 0..size {
+                        self.palette_colors_v[idx] = self.sd.read_literal(bit_depth) as i32;
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// `get_palette_cache(plane)`: merge the sorted unique colors of the
+    /// above and left blocks (section 5.11.32).
+    fn get_palette_cache(&self, plane: usize) -> Vec<i32> {
+        let mut above_colors: &[u16] = &[];
+        let mut left_colors: &[u16] = &[];
+        if (self.mi_row * MI_SIZE) % 64 != 0 && self.mi_row > 0 {
+            let (sizes, colors) = if plane == 0 {
+                (
+                    &self.palette_sizes_y,
+                    &self.pal_colors_y_cell,
+                )
+            } else {
+                (
+                    &self.palette_sizes_uv,
+                    &self.pal_colors_u_cell,
+                )
+            };
+            let idx = (self.mi_row - 1) * self.mi_cols + self.mi_col;
+            let n = sizes[idx] as usize;
+            if n > 0 {
+                above_colors = &colors[idx][..n];
+            }
+        }
+        if self.avail_l {
+            let (sizes, colors) = if plane == 0 {
+                (
+                    &self.palette_sizes_y,
+                    &self.pal_colors_y_cell,
+                )
+            } else {
+                (
+                    &self.palette_sizes_uv,
+                    &self.pal_colors_u_cell,
+                )
+            };
+            let idx = self.mi_row * self.mi_cols + self.mi_col - 1;
+            let n = sizes[idx] as usize;
+            if n > 0 {
+                left_colors = &colors[idx][..n];
+            }
+        }
+        let mut out: Vec<i32> = Vec::new();
+        let (mut a, mut l) = (0usize, 0usize);
+        while a < above_colors.len() && l < left_colors.len() {
+            let (av, lv) = (above_colors[a] as i32, left_colors[l] as i32);
+            if lv < av {
+                if out.last() != Some(&lv) {
+                    out.push(lv);
+                }
+                l += 1;
+            } else {
+                if out.last() != Some(&av) {
+                    out.push(av);
+                }
+                a += 1;
+                if lv == av {
+                    l += 1;
+                }
+            }
+        }
+        while a < above_colors.len() {
+            let v = above_colors[a] as i32;
+            a += 1;
+            if out.last() != Some(&v) {
+                out.push(v);
+            }
+        }
+        while l < left_colors.len() {
+            let v = left_colors[l] as i32;
+            l += 1;
+            if out.last() != Some(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// Read `size` palette colors for Y (`is_y`) or U, from cache hits,
+    /// one literal, and delta-coded literals; returns them sorted.
+    fn read_palette_colors(&mut self, plane: usize, size: usize, is_y: bool) -> [i32; 8] {
+        let bit_depth = self.bit_depth() as u32;
+        let cache = self.get_palette_cache(plane);
+        let mut colors = [0i32; 8];
+        let mut idx = 0usize;
+        for &c in cache.iter() {
+            if idx >= size {
+                break;
+            }
+            if self.sd.read_literal(1) != 0 {
+                colors[idx] = c;
+                idx += 1;
+            }
+        }
+        if idx < size {
+            colors[idx] = self.sd.read_literal(bit_depth) as i32;
+            idx += 1;
+        }
+        let mut palette_bits = 0i32;
+        if idx < size {
+            palette_bits = (bit_depth as i32 - 3) + self.sd.read_literal(2) as i32;
+        }
+        while idx < size {
+            // Y deltas are incremented by one; U deltas are not (5.11.32).
+            let delta =
+                self.sd.read_literal(palette_bits as u32) as i32 + if is_y { 1 } else { 0 };
+            colors[idx] = self.clip1(colors[idx - 1] + delta);
+            let mut range = (1i32 << bit_depth) - colors[idx];
+            if is_y {
+                range -= 1;
+            }
+            let ceil_log2 = if range <= 1 {
+                0
+            } else {
+                floor_log2((range - 1) as u32) as i32 + 1
+            };
+            palette_bits = palette_bits.min(ceil_log2);
+            idx += 1;
+        }
+        colors[..size].sort_unstable();
+        colors
     }
 
     fn filter_intra_mode_info(&mut self) -> Result<()> {
@@ -904,10 +1082,150 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn palette_tokens(&mut self) -> Result<()> {
-        if self.palette_size_y != 0 || self.palette_size_uv != 0 {
-            return Err(Error::Unsupported("palette is not implemented"));
+        // Section 5.11.33: diagonal (anti-diagonal) scan of color indices.
+        let block_h = block_h(self.mi_size);
+        let block_w = block_w(self.mi_size);
+        let onscreen_h = block_h.min((self.mi_rows - self.mi_row) * MI_SIZE);
+        let onscreen_w = block_w.min((self.mi_cols - self.mi_col) * MI_SIZE);
+        if self.palette_size_y > 0 {
+            let size = self.palette_size_y;
+            self.color_map_y[0] = self.read_ns_arith(size) as u8;
+            for i in 1..onscreen_h + onscreen_w - 1 {
+                let j_start = i.min(onscreen_w - 1);
+                let j_end = (i as i32 - onscreen_h as i32 + 1).max(0) as usize;
+                for j in (j_end..=j_start).rev() {
+                    let (order, ctx) = self.palette_color_context(&self.color_map_y, i - j, j, size);
+                    let sym = self.read_palette_color_y(size, ctx);
+                    self.color_map_y[(i - j) * 64 + j] = order[sym as usize];
+                }
+            }
+            for i in 0..onscreen_h {
+                for j in onscreen_w..block_w {
+                    self.color_map_y[i * 64 + j] = self.color_map_y[i * 64 + onscreen_w - 1];
+                }
+            }
+            for i in onscreen_h..block_h {
+                for j in 0..block_w {
+                    self.color_map_y[i * 64 + j] = self.color_map_y[(onscreen_h - 1) * 64 + j];
+                }
+            }
+        }
+        if self.palette_size_uv > 0 {
+            let size = self.palette_size_uv;
+            let subx = self.subsampling_x() as usize;
+            let suby = self.subsampling_y() as usize;
+            let mut bh = block_h >> suby;
+            let mut bw = block_w >> subx;
+            let mut oh = onscreen_h >> suby;
+            let mut ow = onscreen_w >> subx;
+            if bw < 4 {
+                bw += 2;
+                ow += 2;
+            }
+            if bh < 4 {
+                bh += 2;
+                oh += 2;
+            }
+            self.color_map_uv[0] = self.read_ns_arith(size) as u8;
+            for i in 1..oh + ow - 1 {
+                let j_start = i.min(ow - 1);
+                let j_end = (i as i32 - oh as i32 + 1).max(0) as usize;
+                for j in (j_end..=j_start).rev() {
+                    let (order, ctx) =
+                        self.palette_color_context(&self.color_map_uv, i - j, j, size);
+                    let sym = self.read_palette_color_uv(size, ctx);
+                    self.color_map_uv[(i - j) * 64 + j] = order[sym as usize];
+                }
+            }
+            for i in 0..oh {
+                for j in ow..bw {
+                    self.color_map_uv[i * 64 + j] = self.color_map_uv[i * 64 + ow - 1];
+                }
+            }
+            for i in oh..bh {
+                for j in 0..bw {
+                    self.color_map_uv[i * 64 + j] = self.color_map_uv[(oh - 1) * 64 + j];
+                }
+            }
         }
         Ok(())
+    }
+
+    /// `NS(n)` with arithmetic-coded bits (section 5.4.2).
+    fn read_ns_arith(&mut self, n: usize) -> usize {
+        let w = floor_log2(n as u32) + 1;
+        let m = (1 << w) - n as u32;
+        let v = self.sd.read_literal(w - 1);
+        if v < m {
+            return v as usize;
+        }
+        let extra = self.sd.read_literal(1);
+        ((v << 1) - m + extra) as usize
+    }
+
+    /// `get_palette_color_context()` (section 5.11.33): score the neighbors,
+    /// produce the color order and the CDF context for the next index.
+    fn palette_color_context(&self, map: &[u8], r: usize, c: usize, n: usize) -> ([u8; 8], usize) {
+        let mut scores = [0i32; 8];
+        let mut order = [0u8, 1, 2, 3, 4, 5, 6, 7];
+        if c > 0 {
+            scores[map[r * 64 + c - 1] as usize] += 2;
+        }
+        if r > 0 && c > 0 {
+            scores[map[(r - 1) * 64 + c - 1] as usize] += 1;
+        }
+        if r > 0 {
+            scores[map[(r - 1) * 64 + c] as usize] += 2;
+        }
+        for i in 0..3 {
+            let mut max_score = scores[i];
+            let mut max_idx = i;
+            for j in i + 1..n {
+                if scores[j] > max_score {
+                    max_score = scores[j];
+                    max_idx = j;
+                }
+            }
+            if max_idx != i {
+                let max_color_order = order[max_idx];
+                for k in (i + 1..=max_idx).rev() {
+                    scores[k] = scores[k - 1];
+                    order[k] = order[k - 1];
+                }
+                scores[i] = max_score;
+                order[i] = max_color_order;
+            }
+        }
+        let hash = (scores[0] + scores[1] * 2 + scores[2] * 2) as usize;
+        const PALETTE_COLOR_CONTEXT: [i32; 9] = [-1, -1, 0, -1, -1, 4, 3, 2, 1];
+        let ctx = PALETTE_COLOR_CONTEXT[hash.min(8)].max(0) as usize;
+        (order, ctx)
+    }
+
+    fn read_palette_color_y(&mut self, size: usize, ctx: usize) -> u8 {
+        let cdf: &mut [u16] = match size {
+            2 => &mut self.cdf.palette_size_2_y_color[ctx],
+            3 => &mut self.cdf.palette_size_3_y_color[ctx],
+            4 => &mut self.cdf.palette_size_4_y_color[ctx],
+            5 => &mut self.cdf.palette_size_5_y_color[ctx],
+            6 => &mut self.cdf.palette_size_6_y_color[ctx],
+            7 => &mut self.cdf.palette_size_7_y_color[ctx],
+            _ => &mut self.cdf.palette_size_8_y_color[ctx],
+        };
+        self.sd.read_symbol(cdf)
+    }
+
+    fn read_palette_color_uv(&mut self, size: usize, ctx: usize) -> u8 {
+        let cdf: &mut [u16] = match size {
+            2 => &mut self.cdf.palette_size_2_uv_color[ctx],
+            3 => &mut self.cdf.palette_size_3_uv_color[ctx],
+            4 => &mut self.cdf.palette_size_4_uv_color[ctx],
+            5 => &mut self.cdf.palette_size_5_uv_color[ctx],
+            6 => &mut self.cdf.palette_size_6_uv_color[ctx],
+            7 => &mut self.cdf.palette_size_7_uv_color[ctx],
+            _ => &mut self.cdf.palette_size_8_uv_color[ctx],
+        };
+        self.sd.read_symbol(cdf)
     }
 
     fn read_block_tx_size(&mut self) -> Result<()> {
@@ -1161,7 +1479,29 @@ impl<'a> TileDecoder<'a> {
         let ssy = self.subsampling_y();
         let enable_edge = self.seq.enable_intra_edge_filter;
         let stride = self.plane_stride(plane);
-        predict_intra(
+        let is_palette = (plane == 0 && self.palette_size_y > 0)
+            || (plane > 0 && self.palette_size_uv > 0);
+        if is_palette {
+            // Palette prediction (section 7.11.4).
+            for i in 0..tx_h(tx_sz) {
+                for j in 0..tx_w(tx_sz) {
+                    let idx = if plane == 0 {
+                        self.color_map_y[(y * 4 + i) * 64 + (x * 4 + j)] as usize
+                    } else {
+                        self.color_map_uv[(y * 4 + i) * 64 + (x * 4 + j)] as usize
+                    };
+                    let v = match plane {
+                        0 => self.palette_colors_y[idx],
+                        1 => self.palette_colors_u[idx],
+                        _ => self.palette_colors_v[idx],
+                    };
+                    if start_y + i < max_y && start_x + j < max_x {
+                        self.planes[plane][(start_y + i) * stride + (start_x + j)] = v as u16;
+                    }
+                }
+            }
+        } else {
+            predict_intra(
             &mut self.planes,
             plane,
             start_x,
@@ -1186,6 +1526,7 @@ impl<'a> TileDecoder<'a> {
             enable_edge,
             filter_type,
         )?;
+        }
 
         if plane > 0 && self.uv_mode == UV_CFL_PRED {
             let cfl_luma_stride = self.plane_stride(0);

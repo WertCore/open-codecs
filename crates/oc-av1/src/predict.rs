@@ -228,11 +228,47 @@ pub fn predict_intra(
     left[idx(-1)] = corner;
 
     if plane == 0 && use_filter_intra {
-        return Err(crate::error::Error::Unsupported(
-            "filter intra is not implemented",
-        ));
+        // Recursive intra prediction (section 7.11.2.3).
+        let w4 = w >> 2;
+        let h2 = h >> 1;
+        let mut pred = vec![0i32; w * h];
+        for i2 in 0..h2 {
+            for j4 in 0..w4 {
+                let mut p = [0i32; 7];
+                for i in 0..7 {
+                    p[i] = if i < 5 {
+                        if i2 == 0 {
+                            above[idx(((j4 as i32) << 2) + i as i32 - 1)]
+                        } else if j4 == 0 && i == 0 {
+                            left[idx(((i2 << 1) - 1) as i32)]
+                        } else {
+                            pred[((i2 << 1) - 1) * w + (j4 << 2) + i - 1]
+                        }
+                    } else if j4 == 0 {
+                        left[idx(((i2 << 1) + i - 5) as i32)]
+                    } else {
+                        pred[((i2 << 1) + i - 5) * w + (j4 << 2) - 1]
+                    };
+                }
+                for i1 in 0..2 {
+                    for j1 in 0..4 {
+                        let tap_row = INTRA_FILTER_TAPS[filter_intra_mode][(i1 << 2) + j1];
+                        let pr: i32 = (0..7).map(|i| tap_row[i] * p[i]).sum();
+                        pred[((i2 << 1) + i1) * w + (j4 << 2) + j1] =
+                            clip1(round2_signed(pr, INTRA_FILTER_SCALE_BITS), bit_depth);
+                    }
+                }
+            }
+        }
+        for i in 0..h {
+            for j in 0..w {
+                if y + i < plane_h && x + j < plane_w {
+                    planes[plane][(y + i) * stride + (x + j)] = pred[i * w + j] as u16;
+                }
+            }
+        }
+        return Ok(());
     }
-    let _ = filter_intra_mode;
 
     let mut upsample_above = false;
     let mut upsample_left = false;

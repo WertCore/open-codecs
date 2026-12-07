@@ -201,7 +201,7 @@ pub const MAX_ANGLE_DELTA: i32 = 3;
 pub const ANGLE_STEP: i32 = 3;
 
 /// `INTRA_FILTER_SCALE_BITS`.
-pub const INTRA_FILTER_SCALE_BITS: u32 = 5;
+pub const INTRA_FILTER_SCALE_BITS: u32 = 4;
 
 /// Block size indices (`BLOCK_*`).
 pub const BLOCK_4X4: usize = 0;
