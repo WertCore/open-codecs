@@ -4,6 +4,7 @@
 use crate::tables::COS128_LOOKUP;
 
 /// `Round2(x, n)`.
+#[inline]
 pub fn round2(x: i32, n: u32) -> i32 {
     if n == 0 {
         x
@@ -13,11 +14,13 @@ pub fn round2(x: i32, n: u32) -> i32 {
 }
 
 /// `Clip3(lo, hi, x)`.
+#[inline]
 pub fn clip3(lo: i32, hi: i32, x: i32) -> i32 {
     x.max(lo).min(hi)
 }
 
 /// `Round2Signed(x, n)`.
+#[inline]
 pub fn round2_signed(x: i32, n: u32) -> i32 {
     if x < 0 {
         -(((-x) + (1 << (n - 1))) >> n)
@@ -27,6 +30,7 @@ pub fn round2_signed(x: i32, n: u32) -> i32 {
 }
 
 /// `Clip1(x)` for 8-bit samples; the caller scales for other bit depths.
+#[inline]
 pub fn clip1(x: i32) -> i32 {
     clip3(0, 255, x)
 }
