@@ -392,6 +392,7 @@ pub struct RefFrameData {
     pub seg_feature_data: [[i32; SEG_LVL_MAX]; MAX_SEGMENTS],
     pub saved_order_hints: [u32; TOTAL_REFS_PER_FRAME],
     pub frame_type_code: u8,
+    pub film_grain: Option<crate::frame::FilmGrainParams>,
     pub render_width: u32,
     pub render_height: u32,
 }
@@ -7418,6 +7419,7 @@ impl<'a> TileDecoder<'a> {
             seg_feature_data: self.hdr.seg_feature_data,
             saved_order_hints,
             frame_type_code,
+            film_grain: self.hdr.film_grain.clone(),
             render_width: self.hdr.render_width,
             render_height: self.hdr.render_height,
         }

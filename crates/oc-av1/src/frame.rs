@@ -195,6 +195,7 @@ pub struct RefContext {
     pub ref_gm_params: [[[i32; 6]; TOTAL_REFS_PER_FRAME]; NUM_REF_FRAMES],
     pub seg_feature_enabled: [[[bool; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
     pub seg_feature_data: [[[i32; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
+    pub ref_film_grain_params: [Option<FilmGrainParams>; NUM_REF_FRAMES],
 }
 
 impl Default for RefContext {
@@ -220,6 +221,7 @@ impl Default for RefContext {
             ref_gm_params: gm,
             seg_feature_enabled: [[[false; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
             seg_feature_data: [[[0; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
+            ref_film_grain_params: std::array::from_fn(|_| None),
         }
     }
 }
@@ -650,7 +652,16 @@ pub fn parse_uncompressed_header_with_refs(
         }
     }
 
-    let film_grain = parse_film_grain(&mut br, seq, frame_type, show_frame, showable_frame)?;
+    let film_grain = parse_film_grain(
+        &mut br,
+        seq,
+        frame_type,
+        show_frame,
+        showable_frame,
+        refs,
+        primary_ref_frame,
+        &ref_frame_idx,
+    )?;
 
     let header_bits = br.position();
 
@@ -1300,6 +1311,9 @@ fn parse_film_grain(
     frame_type: FrameType,
     show_frame: bool,
     showable_frame: bool,
+    refs: &RefContext,
+    primary_ref_frame: u8,
+    ref_frame_idx: &[u8; REFS_PER_FRAME],
 ) -> Result<Option<FilmGrainParams>> {
     if !seq.film_grain_params_present || (!show_frame && !showable_frame) {
         return Ok(None);
@@ -1318,7 +1332,18 @@ fn parse_film_grain(
         true
     };
     if !update_grain {
-        return Err(Error::Unsupported("film grain reuse across frames"));
+        // Reuse the primary reference frame's stored grain parameters
+        // (only the seed was signalled for this frame).
+        if primary_ref_frame == PRIMARY_REF_NONE {
+            return Err(Error::Unsupported("film grain reuse across frames"));
+        }
+        let buf = ref_frame_idx[primary_ref_frame as usize] as usize;
+        let mut prev = refs.ref_film_grain_params[buf]
+            .clone()
+            .ok_or(Error::Unsupported("film grain reuse across frames"))?;
+        prev.grain_seed = g.grain_seed;
+        prev.apply_grain = true;
+        return Ok(Some(prev));
     }
     g.num_y_points = br.u(4)? as u8;
     for i in 0..g.num_y_points as usize {

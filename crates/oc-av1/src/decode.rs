@@ -57,6 +57,7 @@ impl DecoderState {
                 ctx.seg_feature_data[i] = r.seg_feature_data;
                 ctx.ref_render_width[i] = r.render_width;
                 ctx.ref_render_height[i] = r.render_height;
+                ctx.ref_film_grain_params[i] = r.film_grain.clone();
             }
         }
         ctx

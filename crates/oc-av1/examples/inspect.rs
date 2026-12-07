@@ -49,6 +49,7 @@ fn main() {
                         ctx.ref_render_width[i] = f.render_width;
                         ctx.ref_render_height[i] = f.render_height;
                         ctx.ref_gm_params[i] = f.gm_params;
+                        ctx.ref_film_grain_params[i] = f.film_grain.clone();
                     }
                 }
                 println!(
