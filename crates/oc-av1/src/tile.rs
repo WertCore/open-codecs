@@ -85,6 +85,8 @@ pub struct TileDecoder<'a> {
     cdf: CdfContext,
     sd: SymbolDecoder<'a>,
     planes: Planes,
+    /// Luma stride after superres upscaling (None before upscaling).
+    upscaled_stride: Option<usize>,
 
     mi_cols: usize,
     mi_rows: usize,
@@ -232,6 +234,7 @@ impl<'a> TileDecoder<'a> {
                 vec![0u16; chroma_w * chroma_h],
                 vec![0u16; chroma_w * chroma_h],
             ],
+            upscaled_stride: None,
             mi_cols,
             mi_rows,
             mi_col_start,
@@ -336,7 +339,11 @@ impl<'a> TileDecoder<'a> {
 
     fn plane_stride(&self, plane: usize) -> usize {
         let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
-        (self.mi_cols * MI_SIZE) >> subx
+        if let Some(w) = self.upscaled_stride {
+            w >> subx
+        } else {
+            (self.mi_cols * MI_SIZE) >> subx
+        }
     }
 
     fn is_inside(&self, r: i32, c: i32) -> bool {
@@ -2473,6 +2480,58 @@ impl<'a> TileDecoder<'a> {
         Ok(())
     }
 
+    /// Upscaling process (section 7.15.4): horizontally upscale the coded
+    /// planes to UpscaledWidth when superres is used. Runs after CDEF and
+    /// before film grain; loop restoration at upscaled resolution is not
+    /// supported (rejected in `decode_frame`).
+    pub fn apply_superres(&mut self) {
+        if !self.hdr.use_superres {
+            return;
+        }
+        const SCALE_BITS: i32 = 14;
+        const EXTRA_BITS: i32 = 8;
+        let fw = self.hdr.frame_width as i32;
+        let uw = self.hdr.upscaled_width as i32;
+        let fh = self.hdr.frame_height as i32;
+        for plane in 0..3 {
+            let (subx, suby) = if plane > 0 {
+                (self.subsampling_x() as i32, self.subsampling_y() as i32)
+            } else {
+                (0, 0)
+            };
+            // Round2(w, sub) = ceil(w / 2^sub) for plane sizes.
+            let down_w = (fw + ((1 << subx) - 1)) >> subx;
+            let up_w = (uw + ((1 << subx) - 1)) >> subx;
+            let plane_h = (fh + ((1 << suby) - 1)) >> suby;
+            let step_x = ((down_w << SCALE_BITS) + (up_w / 2)) / up_w;
+            let err = up_w * step_x - (down_w << SCALE_BITS);
+            let initial = (-(((up_w - down_w) << (SCALE_BITS - 1))) + up_w / 2) / up_w
+                + (1 << (EXTRA_BITS - 1))
+                - err / 2;
+            let initial = initial & ((1 << SCALE_BITS) - 1);
+            let coded_stride = self.plane_stride(plane);
+            let max_x = ((self.mi_cols >> subx) * MI_SIZE) as i32 - 1;
+            let src = std::mem::take(&mut self.planes[plane]);
+            let mut out = vec![0u16; (up_w * plane_h) as usize];
+            for y in 0..plane_h {
+                for x in 0..up_w {
+                    let src_x = -(1 << SCALE_BITS) + initial + x * step_x;
+                    let src_px = src_x >> SCALE_BITS;
+                    let subpel = ((src_x & ((1 << SCALE_BITS) - 1)) >> EXTRA_BITS) as usize;
+                    let mut sum = 0i32;
+                    for k in 0..8 {
+                        let sx = clip3(0, max_x, src_px + k - 3) as usize;
+                        sum += src[y as usize * coded_stride + sx] as i32
+                            * UPSCALE_FILTER[subpel][k as usize];
+                    }
+                    out[(y * up_w + x) as usize] = self.clip1(round2(sum, 7)) as u16;
+                }
+            }
+            self.planes[plane] = out;
+        }
+        self.upscaled_stride = Some(uw as usize);
+    }
+
     /// `get_source_sample()` from section 7.17.6.
     #[allow(clippy::too_many_arguments)]
     fn lr_source_sample(
@@ -2789,7 +2848,11 @@ impl<'a> TileDecoder<'a> {
             _ => return,
         };
         let bd = self.bit_depth() as i32;
-        let w = self.hdr.frame_width as usize;
+        let w = if self.hdr.use_superres {
+            self.hdr.upscaled_width as usize
+        } else {
+            self.hdr.frame_width as usize
+        };
         let h = self.hdr.frame_height as usize;
         let subx = self.subsampling_x() as usize;
         let suby = self.subsampling_y() as usize;
@@ -3781,9 +3844,12 @@ impl<'a> TileDecoder<'a> {
     }
 
     pub fn into_decoded(self) -> Decoded {
+        let width = self
+            .upscaled_stride
+            .unwrap_or_else(|| self.mi_cols * MI_SIZE);
         Decoded {
             planes: self.planes,
-            width: self.mi_cols * MI_SIZE,
+            width,
             height: self.mi_rows * MI_SIZE,
         }
     }

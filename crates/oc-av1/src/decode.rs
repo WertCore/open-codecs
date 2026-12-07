@@ -19,9 +19,9 @@ pub fn decode_frame(
             "only intra frames are implemented",
         ));
     }
-    if hdr.use_superres {
+    if hdr.use_superres && hdr.uses_lr {
         return Err(crate::error::Error::Unsupported(
-            "superres is not implemented",
+            "superres with loop restoration is not implemented",
         ));
     }
     let tile_offset = (hdr.header_bits + 7) / 8;
@@ -115,12 +115,17 @@ pub fn decode_frame(
         td.finish()?;
     }
     td.apply_filters()?;
+    td.apply_superres();
     td.apply_film_grain();
     let mut img = td.into_decoded();
     // The decoder works on the MiCols/MiRows-padded plane size; the output
     // picture is FrameWidth x FrameHeight (section 7.18). Repack each plane
     // tightly at the cropped size.
-    let fw = hdr.frame_width as usize;
+    let fw = if hdr.use_superres {
+        hdr.upscaled_width as usize
+    } else {
+        hdr.frame_width as usize
+    };
     let fh = hdr.frame_height as usize;
     if fw != img.width || fh != img.height {
         let mi_w = img.width;
