@@ -14,6 +14,21 @@ use crate::transform::{clip3, inv_2d, round2, round2_signed};
 use crate::frame::{FrameHeader, GM_IDENTITY, GM_TRANSLATION};
 
 fn reset_cdf_counts(cdf: &mut CdfContext) {
+    cdf.mv_joint_ib[4] = 0;
+    for i0 in 0..2 {
+        cdf.mv_sign_ib[i0][2] = 0;
+        cdf.mv_class_ib[i0][11] = 0;
+        cdf.mv_class0_bit_ib[i0][2] = 0;
+        cdf.mv_class0_hp_ib[i0][2] = 0;
+        cdf.mv_hp_ib[i0][2] = 0;
+        cdf.mv_fr_ib[i0][4] = 0;
+        for i1 in 0..2 {
+            cdf.mv_class0_fr_ib[i0][i1][4] = 0;
+        }
+        for i1 in 0..10 {
+            cdf.mv_bit_ib[i0][i1][2] = 0;
+        }
+    }
     for i0 in 0..8 {
         cdf.angle_delta[i0][7] = 0;
     }
@@ -1586,13 +1601,27 @@ impl<'a> TileDecoder<'a> {
         self.read_delta_qindex()?;
         self.read_delta_lf()?;
         self.read_deltas = false;
-        let use_intrabc = if self.hdr.allow_intrabc {
+        self.use_intrabc = if self.hdr.allow_intrabc {
             self.sd.read_symbol(&mut self.cdf.intrabc) != 0
         } else {
             false
         };
-        if use_intrabc {
-            return Err(Error::Unsupported("intrabc is not implemented"));
+        if self.use_intrabc {
+            // Intra block copy (section 5.11.19): treated as inter with
+            // NEWMV against the current frame.
+            self.is_inter = true;
+            self.y_mode = DC_PRED;
+            self.uv_mode = DC_PRED;
+            self.motion_mode = 0;
+            self.compound_type = COMPOUND_AVERAGE;
+            self.palette_size_y = 0;
+            self.palette_size_uv = 0;
+            self.interp_cur = [3, 3]; // BILINEAR
+            self.ref_frame = [INTRA_FRAME, NONE_REF_FRAME];
+            self.is_compound = false;
+            let st = self.find_mv_stack()?;
+            self.assign_mv(&st, 0);
+            return Ok(());
         }
         self.intra_block_mode_info()
     }
@@ -2768,6 +2797,46 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn read_mv_component(&mut self, comp: usize) -> i32 {
+        // MvCtx is MV_INTRABC_CONTEXT (separate CDF adaptation state) for
+        // intra block copy, 0 otherwise (section 5.11.32).
+        if self.use_intrabc {
+            let sign = self.sd.read_symbol(&mut self.cdf.mv_sign_ib[comp]);
+            let class = self.sd.read_symbol(&mut self.cdf.mv_class_ib[comp]) as i32;
+            let mag = if class == 0 {
+                let bit = self.sd.read_symbol(&mut self.cdf.mv_class0_bit_ib[comp]) as i32;
+                let fr = if self.hdr.force_integer_mv {
+                    3
+                } else {
+                    self.sd.read_symbol(&mut self.cdf.mv_class0_fr_ib[comp][bit as usize]) as i32
+                };
+                let hp = if self.hdr.allow_high_precision_mv {
+                    self.sd.read_symbol(&mut self.cdf.mv_class0_hp_ib[comp]) as i32
+                } else {
+                    1
+                };
+                ((bit << 3) | (fr << 1) | hp) + 1
+            } else {
+                let mut d = 0i32;
+                for i in 0..class as usize {
+                    let bit = self.sd.read_symbol(&mut self.cdf.mv_bit_ib[comp][i]) as i32;
+                    d |= bit << i;
+                }
+                let mut m = CLASS0_SIZE << (class + 2);
+                let fr = if self.hdr.force_integer_mv {
+                    3
+                } else {
+                    self.sd.read_symbol(&mut self.cdf.mv_fr_ib[comp]) as i32
+                };
+                let hp = if self.hdr.allow_high_precision_mv {
+                    self.sd.read_symbol(&mut self.cdf.mv_hp_ib[comp]) as i32
+                } else {
+                    1
+                };
+                m += ((d << 3) | (fr << 1) | hp) + 1;
+                m
+            };
+            return if sign != 0 { -mag } else { mag };
+        }
         let sign = self.sd.read_symbol(&mut self.cdf.mv_sign[comp]);
         let class = self.sd.read_symbol(&mut self.cdf.mv_class[comp]) as i32;
         let mag = if class == 0 {
@@ -2809,7 +2878,11 @@ impl<'a> TileDecoder<'a> {
 
 
     fn read_mv(&mut self, list: usize, pred: [i32; 2]) {
-        let joint = self.sd.read_symbol(&mut self.cdf.mv_joint);
+        let joint = if self.use_intrabc {
+            self.sd.read_symbol(&mut self.cdf.mv_joint_ib)
+        } else {
+            self.sd.read_symbol(&mut self.cdf.mv_joint)
+        };
         let mut diff = [0i32; 2];
         if joint == 2 || joint == 3 {
             diff[0] = self.read_mv_component(0);
@@ -2846,6 +2919,22 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn assign_mv(&mut self, st: &MvStack, ref_mv_idx: usize) {
+        if self.use_intrabc {
+            let mut pred = if st.found > 0 { st.mvs[0][0] } else { [0, 0] };
+            if pred == [0, 0] && st.found > 1 {
+                pred = st.mvs[1][0];
+            }
+            if pred == [0, 0] {
+                let sb4 = self.sb_size4 as i32;
+                if (self.mi_row as i32) - sb4 < self.mi_row_start as i32 {
+                    pred = [0, -(sb4 * MI_SIZE as i32 + INTRABC_DELAY_PIXELS) * 8];
+                } else {
+                    pred = [-(sb4 * MI_SIZE as i32 * 8), 0];
+                }
+            }
+            self.read_mv(0, pred);
+            return;
+        }
         let lists = if self.is_compound { 2 } else { 1 };
         for list in 0..lists {
             let comp_mode = self.get_mode(list);
@@ -4651,9 +4740,96 @@ impl<'a> TileDecoder<'a> {
         )
     }
 
+    /// Intra block copy prediction (section 7.11.3.1 with refIdx = -1):
+    /// block inter prediction from the current frame's decoded samples.
+    fn compute_prediction_intrabc(&mut self) -> Result<()> {
+        let n = self.mi_cols * self.mi_rows;
+        let tmp = std::rc::Rc::new(RefFrameData {
+            planes: self.planes.clone(),
+            mi_cols: self.mi_cols,
+            mi_rows: self.mi_rows,
+            frame_width: self.hdr.frame_width,
+            frame_height: self.hdr.frame_height,
+            upscaled_width: (self.mi_cols * MI_SIZE) as u32,
+            order_hint: self.hdr.order_hint,
+            frame_id: self.hdr.current_frame_id,
+            segment_ids: vec![0; n],
+            mv: vec![[[0, 0]; 2]; n],
+            ref_frames_mv: vec![[INTRA_FRAME, NONE_REF_FRAME]; n],
+            mf_refs: vec![NONE_REF_FRAME; n],
+            mf_mvs: vec![[0, 0]; n],
+            y_modes: vec![0; n],
+            comp_groups: vec![0; n],
+            compound_idxs: vec![0; n],
+            cdfs: self.cdf.clone(),
+            gm_params: self.hdr.gm_params,
+            seg_feature_enabled: self.hdr.seg_feature_enabled,
+            seg_feature_data: self.hdr.seg_feature_data,
+            plane_strides: [
+                self.plane_stride(0),
+                self.plane_stride(1),
+                self.plane_stride(2),
+            ],
+            saved_order_hints: [0; TOTAL_REFS_PER_FRAME],
+            frame_type_code: KEY_FRAME,
+            film_grain: None,
+            render_width: self.hdr.render_width,
+            render_height: self.hdr.render_height,
+        });
+        let mv = self.mv_cur[0];
+        let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
+        let plane_count = 1 + if self.has_chroma { 2 } else { 0 };
+        for plane in 0..plane_count {
+            let plane_sz = plane_residual_size(
+                self.mi_size,
+                plane,
+                self.subsampling_x() as usize,
+                self.subsampling_y() as usize,
+            );
+            let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
+            let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+            let base_x = (self.mi_col >> subx) * MI_SIZE;
+            let base_y = (self.mi_row >> suby) * MI_SIZE;
+            let pred_w = block_w(self.mi_size) >> subx;
+            let pred_h = block_h(self.mi_size) >> suby;
+            let _ = plane_sz;
+            let mut buf = vec![0i32; pred_w * pred_h];
+            self.predict_inter_plane_buf(
+                plane,
+                &tmp,
+                base_x,
+                base_y,
+                pred_w,
+                pred_h,
+                mv,
+                [3, 3],
+                round1,
+                &mut buf,
+                self.hdr.frame_width as i64,
+                self.hdr.frame_height as i64,
+            )?;
+            let max_val = (1i32 << self.bit_depth()) - 1;
+            let stride = self.plane_stride(plane);
+            let plane_h = self.plane_height(plane);
+            for r in 0..pred_h {
+                for c in 0..pred_w {
+                    let (dx, dy) = (base_x + c, base_y + r);
+                    if dx < stride && dy < plane_h {
+                        self.planes[plane][dy * stride + dx] =
+                            clip3(0, max_val, buf[r * pred_w + c]) as u16;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compute_prediction(&mut self) -> Result<()> {
         if !self.is_inter {
             return Ok(());
+        }
+        if self.use_intrabc {
+            return self.compute_prediction_intrabc();
         }
         // Single-reference translation prediction (sections 7.11.3.3/7.11.3.4).
         // Compound, warped (local/global) and OBMC paths are rejected in
@@ -4789,6 +4965,7 @@ impl<'a> TileDecoder<'a> {
                         } else {
                             self.predict_inter_plane_buf(
                                 plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h, mv, interp, 7, &mut buf0,
+                                ref_rc.upscaled_width as i64, ref_rc.frame_height as i64,
                             )?;
                         }
                         if warp2_pre {
@@ -4800,6 +4977,7 @@ impl<'a> TileDecoder<'a> {
                             self.predict_inter_plane_buf(
                                 plane, &ref_rc1, base_x + xx, base_y + yy, pred_w, pred_h,
                                 self.mv[cand_idx][1], interp, 7, &mut buf1v,
+                                ref_rc1.upscaled_width as i64, ref_rc1.frame_height as i64,
                             )?;
                         }
                         let stride = self.plane_stride(plane);
@@ -5060,7 +5238,20 @@ impl<'a> TileDecoder<'a> {
     ) -> Result<()> {
         let mut buf = vec![0i32; w * h];
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
-        self.predict_inter_plane_buf(plane, ref_rc, x, y, w, h, mv, interp_cur, round1, &mut buf)?;
+        self.predict_inter_plane_buf(
+            plane,
+            ref_rc,
+            x,
+            y,
+            w,
+            h,
+            mv,
+            interp_cur,
+            round1,
+            &mut buf,
+            ref_rc.upscaled_width as i64,
+            ref_rc.frame_height as i64,
+        )?;
         let max_val = (1i32 << self.bit_depth()) - 1;
         let stride = self.plane_stride(plane);
         let plane_h = self.plane_height(plane);
@@ -5091,6 +5282,8 @@ impl<'a> TileDecoder<'a> {
         interp_cur: [u8; 2],
         inter_round1: u32,
         out: &mut [i32],
+        scale_ref_w: i64,
+        scale_ref_h: i64,
     ) -> Result<()> {
         let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
@@ -5098,8 +5291,8 @@ impl<'a> TileDecoder<'a> {
         let frame_h = self.hdr.frame_height.max(1) as i64;
         // xScale/yScale per section 7.11.3.3.
         let sh = REF_SCALE_SHIFT as u32;
-        let x_scale = (((ref_rc.upscaled_width as i64) << sh) + (frame_w / 2)) / frame_w;
-        let y_scale = (((ref_rc.frame_height as i64) << sh) + (frame_h / 2)) / frame_h;
+        let x_scale = ((scale_ref_w << sh) + (frame_w / 2)) / frame_w;
+        let y_scale = ((scale_ref_h << sh) + (frame_h / 2)) / frame_h;
         let half_sample: i64 = 1 << (SUBPEL_BITS - 1);
         let orig_x = ((x as i64) << SUBPEL_BITS) + (((2 * mv[1] as i64) >> subx)) + half_sample;
         let orig_y = ((y as i64) << SUBPEL_BITS) + (((2 * mv[0] as i64) >> suby)) + half_sample;

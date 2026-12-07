@@ -353,3 +353,5 @@ pub fn tile_log2(blk_size: usize, target: usize) -> u32 {
     }
     k
 }
+
+pub const INTRABC_DELAY_PIXELS: i32 = 256;
