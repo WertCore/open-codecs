@@ -7899,14 +7899,39 @@ const SGR_A2_TABLE: [i32; 255] = {
         } else {
             16
         };
-        for i in 0..MI_SIZE {
-            if apply_filter && lvl > 0 {
-                let sx = x_p + dy * i;
-                let sy = y_p + dx * i;
-                if pass == 1 {
-                    self.sample_filter::<true>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
-                } else {
-                    self.sample_filter::<false>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
+        #[cfg(target_arch = "x86_64")]
+        let use_sse_narrow = pass == 1
+            && filter_size == 4
+            && apply_filter
+            && lvl > 0
+            && is_x86_feature_detected!("sse4.1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_sse_narrow = false;
+        if use_sse_narrow {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let stride = self.plane_stride(plane);
+                Self::narrow_row_sse41(
+                    &mut self.planes[plane],
+                    stride,
+                    x_p,
+                    y_p,
+                    thresh << bd_shift,
+                    limit << bd_shift,
+                    blimit << bd_shift,
+                    bd_shift,
+                );
+            }
+        } else {
+            for i in 0..MI_SIZE {
+                if apply_filter && lvl > 0 {
+                    let sx = x_p + dy * i;
+                    let sy = y_p + dx * i;
+                    if pass == 1 {
+                        self.sample_filter::<true>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
+                    } else {
+                        self.sample_filter::<false>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
+                    }
                 }
             }
         }
@@ -7982,6 +8007,87 @@ const SGR_A2_TABLE: [i32; 255] = {
         let blimit = 2 * (lvl_seg + 2) + limit;
         let thresh = lvl_seg >> 4;
         (lvl_seg, limit, blimit, thresh)
+    }
+
+    /// SSE4.1 narrow loop-filter for one horizontal-edge segment of 4
+    /// samples (filter_size == 4): identical arithmetic to the scalar
+    /// mask decision plus `narrow_filter`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.1")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn narrow_row_sse41(
+        plane_data: &mut [u16],
+        stride: usize,
+        x: usize,
+        y: usize,
+        thresh_bd: i32,
+        limit_bd: i32,
+        blimit_bd: i32,
+        bd_shift: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let load4 = |row: isize| -> __m128i {
+            let ptr = plane_data.as_ptr().add((row as usize) * stride + x);
+            _mm_cvtepu16_epi32(_mm_loadl_epi64(ptr as *const __m128i))
+        };
+        let q0v = load4(y as isize);
+        let q1v = load4(y as isize + 1);
+        let p0v = load4(y as isize - 1);
+        let p1v = load4(y as isize - 2);
+        let zero = _mm_setzero_si128();
+        let absdiff = |a: __m128i, b: __m128i| _mm_abs_epi32(_mm_sub_epi32(a, b));
+        let thresh_v = _mm_set1_epi32(thresh_bd);
+        let hev = _mm_or_si128(
+            _mm_cmpgt_epi32(absdiff(p1v, p0v), thresh_v),
+            _mm_cmpgt_epi32(absdiff(q1v, q0v), thresh_v),
+        );
+        let limit_v = _mm_set1_epi32(limit_bd);
+        let mask = _mm_or_si128(
+            _mm_or_si128(
+                _mm_cmpgt_epi32(absdiff(p1v, p0v), limit_v),
+                _mm_cmpgt_epi32(absdiff(q1v, q0v), limit_v),
+            ),
+            _mm_cmpgt_epi32(
+                _mm_add_epi32(
+                    _mm_slli_epi32(absdiff(p0v, q0v), 1),
+                    _mm_srai_epi32(absdiff(p1v, q1v), 1),
+                ),
+                _mm_set1_epi32(blimit_bd),
+            ),
+        );
+        let bd = bd_shift + 8;
+        let fc_lo = _mm_set1_epi32(-(1 << (bd - 1)));
+        let fc_hi = _mm_set1_epi32((1 << (bd - 1)) - 1);
+        let fc = |v: __m128i| _mm_min_epi32(_mm_max_epi32(v, fc_lo), fc_hi);
+        let bias = _mm_set1_epi32(0x80 << bd_shift);
+        let ps1 = _mm_sub_epi32(p1v, bias);
+        let ps0 = _mm_sub_epi32(p0v, bias);
+        let qs0 = _mm_sub_epi32(q0v, bias);
+        let qs1 = _mm_sub_epi32(q1v, bias);
+        let filt0 = _mm_blendv_epi8(zero, fc(_mm_sub_epi32(ps1, qs1)), hev);
+        let filt = fc(_mm_add_epi32(
+            filt0,
+            _mm_mullo_epi32(_mm_sub_epi32(qs0, ps0), _mm_set1_epi32(3)),
+        ));
+        let filter1 = _mm_srai_epi32(fc(_mm_add_epi32(filt, _mm_set1_epi32(4))), 3);
+        let filter2 = _mm_srai_epi32(fc(_mm_add_epi32(filt, _mm_set1_epi32(3))), 3);
+        let oq0 = _mm_add_epi32(fc(_mm_sub_epi32(qs0, filter1)), bias);
+        let op0 = _mm_add_epi32(fc(_mm_add_epi32(ps0, filter2)), bias);
+        let f = _mm_srai_epi32(_mm_add_epi32(filter1, _mm_set1_epi32(1)), 1);
+        let oq1 = _mm_add_epi32(fc(_mm_sub_epi32(qs1, f)), bias);
+        let op1 = _mm_add_epi32(fc(_mm_add_epi32(ps1, f)), bias);
+        let mut store_row = |row: isize, vals: __m128i| {
+            let packed = _mm_packus_epi32(vals, zero);
+            _mm_storel_epi64(
+                plane_data.as_mut_ptr().add((row as usize) * stride + x) as *mut __m128i,
+                packed,
+            );
+        };
+        store_row(y as isize, _mm_blendv_epi8(oq0, q0v, mask));
+        store_row(y as isize - 1, _mm_blendv_epi8(op0, p0v, mask));
+        let skip_mask = _mm_or_si128(mask, hev);
+        store_row(y as isize + 1, _mm_blendv_epi8(oq1, q1v, skip_mask));
+        store_row(y as isize - 2, _mm_blendv_epi8(op1, p1v, skip_mask));
     }
 
     #[allow(clippy::too_many_arguments)]
