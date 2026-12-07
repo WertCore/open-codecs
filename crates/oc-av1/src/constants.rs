@@ -122,6 +122,44 @@ pub const RESTORE_SWITCHABLE: u8 = 3;
 /// `Remap_Lr_Type` from the spec: lr_type -> FrameRestorationType.
 pub const REMAP_LR_TYPE: [u8; 4] = [RESTORE_NONE, RESTORE_SWITCHABLE, RESTORE_WIENER, RESTORE_SGRPROJ];
 
+/// Loop restoration constants (sections 5.11.39, 7.17).
+pub const WIENER_COEFFS: usize = 3;
+pub const WIENER_TAPS_MIN: [i32; 3] = [-5, -23, -17];
+pub const WIENER_TAPS_MAX: [i32; 3] = [10, 8, 46];
+pub const WIENER_TAPS_K: [u32; 3] = [1, 2, 3];
+pub const WIENER_TAPS_MID: [i32; 3] = [3, -7, 15];
+pub const SGRPROJ_PARAMS_BITS: u32 = 4;
+pub const SGRPROJ_PRJ_SUBEXP_K: u32 = 4;
+pub const SGRPROJ_PRJ_BITS: u32 = 7;
+pub const SGRPROJ_RST_BITS: u32 = 4;
+pub const SGRPROJ_MTABLE_BITS: u32 = 20;
+pub const SGRPROJ_RECIP_BITS: u32 = 12;
+pub const SGRPROJ_SGR_BITS: u32 = 8;
+pub const FILTER_BITS: u32 = 7;
+pub const SGRPROJ_XQD_MIN: [i32; 2] = [-96, -32];
+pub const SGRPROJ_XQD_MAX: [i32; 2] = [31, 95];
+pub const SGRPROJ_XQD_MID: [i32; 2] = [-32, 31];
+
+/// `Sgr_Params` from section 7.17.3.
+pub const SGR_PARAMS: [[i32; 4]; 16] = [
+    [2, 12, 1, 4],
+    [2, 15, 1, 6],
+    [2, 18, 1, 8],
+    [2, 21, 1, 9],
+    [2, 24, 1, 10],
+    [2, 29, 1, 11],
+    [2, 36, 1, 12],
+    [2, 45, 1, 13],
+    [2, 56, 1, 14],
+    [2, 68, 1, 15],
+    [0, 0, 1, 5],
+    [0, 0, 1, 8],
+    [0, 0, 1, 11],
+    [0, 0, 1, 14],
+    [2, 30, 0, 0],
+    [2, 75, 0, 0],
+];
+
 /// `Segmentation_Feature_Bits`.
 pub const SEG_FEATURE_BITS: [u32; SEG_LVL_MAX] = [8, 6, 6, 6, 6, 3, 0, 0];
 /// `Segmentation_Feature_Max`.

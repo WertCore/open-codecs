@@ -134,6 +134,60 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
+    /// `NS(n)`: arithmetic-coded non-symmetric unsigned integer in `0..n`.
+    pub fn read_ns(&mut self, n: u32) -> u32 {
+        if n <= 1 {
+            return 0;
+        }
+        let w = floor_log2(n) + 1;
+        let m = (1u32 << w) - n;
+        let v = self.read_literal(w - 1);
+        if v < m {
+            return v;
+        }
+        let extra = self.read_literal(1);
+        (v << 1) - m + extra
+    }
+
+    /// `decode_subexp_bool(numSyms, k)` from section 5.11.39.
+    pub fn decode_subexp_bool(&mut self, num_syms: u32, k: u32) -> u32 {
+        let (mut i, mut mk) = (0u32, 0u32);
+        loop {
+            let b2 = if i != 0 { k + i - 1 } else { k };
+            let a = 1u32 << b2;
+            if num_syms <= mk + 3 * a {
+                return self.read_ns(num_syms - mk) + mk;
+            }
+            if self.read_literal(1) != 0 {
+                i += 1;
+                mk += a;
+            } else {
+                return self.read_literal(b2) + mk;
+            }
+        }
+    }
+
+    /// `decode_unsigned_subexp_with_ref_bool(mx, k, r)`.
+    pub fn decode_unsigned_subexp_with_ref_bool(&mut self, mx: u32, k: u32, r: i32) -> u32 {
+        let v = self.decode_subexp_bool(mx, k) as i32;
+        if (r << 1) <= mx as i32 {
+            inverse_recenter(r, v) as u32
+        } else {
+            (mx as i32 - 1 - inverse_recenter(mx as i32 - 1 - r, v)) as u32
+        }
+    }
+
+    /// `decode_signed_subexp_with_ref_bool(low, high, k, r)`.
+    pub fn decode_signed_subexp_with_ref_bool(
+        &mut self,
+        low: i32,
+        high: i32,
+        k: u32,
+        r: i32,
+    ) -> i32 {
+        self.decode_unsigned_subexp_with_ref_bool((high - low) as u32, k, r - low) as i32 + low
+    }
+
     /// `exit_symbol()`: consume the trailing padding and verify it.
     pub fn exit_symbol(&mut self) -> Result<()> {
         if self.max_bits < -14 {
@@ -159,6 +213,17 @@ impl<'a> SymbolDecoder<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// `inverse_recenter(r, v)` from section 5.11.39.
+fn inverse_recenter(r: i32, v: i32) -> i32 {
+    if v > 2 * r {
+        v
+    } else if v & 1 != 0 {
+        r - ((v + 1) >> 1)
+    } else {
+        r + (v >> 1)
     }
 }
 

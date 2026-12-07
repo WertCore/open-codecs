@@ -26,6 +26,33 @@ const MAG_REF_OFFSET: [[[i32; 2]; 3]; 3] = [
     [[0, 1], [1, 0], [2, 0]],
 ];
 
+/// `count_units_in_frame(unitSize, frameSize)` from section 5.11.39.
+fn count_units_in_frame(unit_size: usize, frame_size: usize) -> usize {
+    ((frame_size + (unit_size >> 1)) / unit_size).max(1)
+}
+
+/// `Round2` on i64 (the SGRProj box filter accumulates beyond i32 range).
+fn round2_i64(x: i64, n: u32) -> i64 {
+    if n == 0 {
+        x
+    } else {
+        (x + (1i64 << (n - 1))) >> n
+    }
+}
+
+/// Wiener coefficient process (section 7.17.5): expand 3 taps to a symmetric
+/// 7-tap filter with unit DC gain.
+fn wiener_coeffs(coeff: [i32; 3]) -> [i32; 7] {
+    let mut filter = [0i32; 7];
+    filter[3] = 128;
+    for i in 0..3 {
+        filter[i] = coeff[i];
+        filter[6 - i] = coeff[i];
+        filter[3] -= 2 * coeff[i];
+    }
+    filter
+}
+
 pub struct TileDecoder<'a> {
     seq: SequenceHeader,
     hdr: FrameHeader,
@@ -62,6 +89,15 @@ pub struct TileDecoder<'a> {
     delta_lfs: Vec<[i8; FRAME_LF_COUNT]>,
     /// Per-plane transform size at 4x4 granularity (`LoopfilterTxSizes`).
     lf_tx_sizes: [Vec<u8>; 3],
+    /// Per-unit loop restoration state (`LrType`, `LrWiener`, `LrSgrSet`,
+    /// `LrSgrXqd`), indexed by unit row * unit cols + unit col.
+    lr_types: [Vec<u8>; 3],
+    lr_wiener: [Vec<[[i32; 3]; 2]>; 3],
+    lr_sgr_set: [Vec<u8>; 3],
+    lr_sgr_xqd: [Vec<[i32; 2]>; 3],
+    /// Reference predictors, reset at each tile (`decode_tile`).
+    ref_lr_wiener: [[[i32; 3]; 2]; 3],
+    ref_sgr_xqd: [[i32; 2]; 3],
 
     // Context arrays.
     above_level: [Vec<i32>; 3],
@@ -144,6 +180,22 @@ impl<'a> TileDecoder<'a> {
         let lf_h = mi_rows >> suby;
         let mut sd = SymbolDecoder::new(tile_data)?;
         sd.disable_cdf_update = hdr.disable_cdf_update;
+        // Loop restoration unit grids (section 5.11.39).
+        let mut lr_types: [Vec<u8>; 3] = [vec![], vec![], vec![]];
+        let mut lr_wiener: [Vec<[[i32; 3]; 2]>; 3] = [vec![], vec![], vec![]];
+        let mut lr_sgr_set: [Vec<u8>; 3] = [vec![], vec![], vec![]];
+        let mut lr_sgr_xqd: [Vec<[i32; 2]>; 3] = [vec![], vec![], vec![]];
+        for p in 0..3 {
+            let (psx, psy) = if p > 0 { (subx, suby) } else { (0, 0) };
+            let unit = hdr.loop_restoration_size[p].max(1);
+            let pw = (hdr.frame_width as usize + (1 << psx) - 1) >> psx;
+            let ph = (hdr.frame_height as usize + (1 << psy) - 1) >> psy;
+            let units = count_units_in_frame(unit, pw) * count_units_in_frame(unit, ph);
+            lr_types[p] = vec![0; units];
+            lr_wiener[p] = vec![[[0; 3]; 2]; units];
+            lr_sgr_set[p] = vec![0; units];
+            lr_sgr_xqd[p] = vec![[0; 2]; units];
+        }
         Ok(Self {
             seq: seq.clone(),
             hdr: hdr.clone(),
@@ -182,6 +234,12 @@ impl<'a> TileDecoder<'a> {
                 vec![0; lf_w * lf_h],
                 vec![0; lf_w * lf_h],
             ],
+            lr_types,
+            lr_wiener,
+            lr_sgr_set,
+            lr_sgr_xqd,
+            ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
+            ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
             above_level: [vec![0; mi_cols], vec![0; mi_cols], vec![0; mi_cols]],
             above_dc: [vec![0; mi_cols], vec![0; mi_cols], vec![0; mi_cols]],
             above_seg_pred: vec![0; mi_cols],
@@ -335,6 +393,12 @@ impl<'a> TileDecoder<'a> {
     pub fn decode_tile(&mut self) -> Result<()> {
         self.clear_above_context();
         self.current_qindex = self.hdr.base_q_idx as i32;
+        for p in 0..3 {
+            for pass in 0..2 {
+                self.ref_sgr_xqd[p][pass] = SGRPROJ_XQD_MID[pass];
+                self.ref_lr_wiener[p][pass] = WIENER_TAPS_MID;
+            }
+        }
         for d in self.delta_lf.iter_mut() {
             *d = 0;
         }
@@ -368,8 +432,96 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
-    fn read_lr(&mut self, _r: usize, _c: usize) {
-        // Loop restoration is disabled for the lossless/intra path.
+    /// `read_lr(r, c, bSize)`: loop restoration units for this superblock.
+    fn read_lr(&mut self, r: usize, c: usize) {
+        // `allow_intrabc` is false on the intra path implemented here.
+        let sb = self.sb_size4;
+        for plane in 0..self.num_planes() {
+            if self.hdr.frame_restoration_type[plane] == RESTORE_NONE {
+                continue;
+            }
+            let (subx, suby) = if plane > 0 {
+                (self.subsampling_x() as usize, self.subsampling_y() as usize)
+            } else {
+                (0, 0)
+            };
+            let unit_size = self.hdr.loop_restoration_size[plane].max(1);
+            let pw = (self.hdr.frame_width as usize + (1 << subx) - 1) >> subx;
+            let ph = (self.hdr.frame_height as usize + (1 << suby) - 1) >> suby;
+            let unit_rows = count_units_in_frame(unit_size, ph);
+            let unit_cols = count_units_in_frame(unit_size, pw);
+            let unit_row_start = (r * (MI_SIZE >> suby) + unit_size - 1) / unit_size;
+            let unit_row_end = ((r + sb) * (MI_SIZE >> suby) + unit_size - 1) / unit_size;
+            let unit_col_start = (c * (MI_SIZE >> subx) + unit_size - 1) / unit_size;
+            let unit_col_end = ((c + sb) * (MI_SIZE >> subx) + unit_size - 1) / unit_size;
+            for unit_row in unit_row_start..unit_row_end.min(unit_rows) {
+                for unit_col in unit_col_start..unit_col_end.min(unit_cols) {
+                    self.read_lr_unit(plane, unit_row, unit_col, unit_cols);
+                }
+            }
+        }
+    }
+
+    fn read_lr_unit(&mut self, plane: usize, unit_row: usize, unit_col: usize, unit_cols: usize) {
+        let idx = unit_row * unit_cols + unit_col;
+        let frame_type = self.hdr.frame_restoration_type[plane];
+        let restoration_type = match frame_type {
+            RESTORE_WIENER => {
+                if self.sd.read_symbol(&mut self.cdf.use_wiener) != 0 {
+                    RESTORE_WIENER
+                } else {
+                    RESTORE_NONE
+                }
+            }
+            RESTORE_SGRPROJ => {
+                if self.sd.read_symbol(&mut self.cdf.use_sgrproj) != 0 {
+                    RESTORE_SGRPROJ
+                } else {
+                    RESTORE_NONE
+                }
+            }
+            _ => self.sd.read_symbol(&mut self.cdf.restoration_type),
+        };
+        self.lr_types[plane][idx] = restoration_type;
+        if restoration_type == RESTORE_WIENER {
+            for pass in 0..2 {
+                if plane > 0 {
+                    self.lr_wiener[plane][idx][pass][0] = 0;
+                }
+                let first = if plane > 0 { 1 } else { 0 };
+                for j in first..WIENER_COEFFS {
+                    let v = self.sd.decode_signed_subexp_with_ref_bool(
+                        WIENER_TAPS_MIN[j],
+                        WIENER_TAPS_MAX[j] + 1,
+                        WIENER_TAPS_K[j],
+                        self.ref_lr_wiener[plane][pass][j],
+                    );
+                    self.lr_wiener[plane][idx][pass][j] = v;
+                    self.ref_lr_wiener[plane][pass][j] = v;
+                }
+            }
+        } else if restoration_type == RESTORE_SGRPROJ {
+            let set = self.sd.read_literal(SGRPROJ_PARAMS_BITS) as u8;
+            self.lr_sgr_set[plane][idx] = set;
+            for i in 0..2 {
+                let radius = SGR_PARAMS[set as usize][i * 2];
+                let (min, max) = (SGRPROJ_XQD_MIN[i], SGRPROJ_XQD_MAX[i]);
+                let v = if radius != 0 {
+                    self.sd.decode_signed_subexp_with_ref_bool(
+                        min,
+                        max + 1,
+                        SGRPROJ_PRJ_SUBEXP_K,
+                        self.ref_sgr_xqd[plane][i],
+                    )
+                } else if i == 1 {
+                    clip3(min, max, (1 << SGRPROJ_PRJ_BITS) - self.ref_sgr_xqd[plane][0])
+                } else {
+                    0
+                };
+                self.lr_sgr_xqd[plane][idx][i] = v;
+                self.ref_sgr_xqd[plane][i] = v;
+            }
+        }
     }
 
     // ---- partition / block ------------------------------------------------
@@ -2191,14 +2343,328 @@ impl<'a> TileDecoder<'a> {
 
     // ---- post filters (sections 7.14 and 7.15) ---------------------------
 
-    /// Run the frame-level post filters: deblocking followed by CDEF.
+    /// Run the frame-level post filters: deblocking, CDEF, then loop
+    /// restoration (sections 7.14, 7.15, 7.17).
     pub fn apply_filters(&mut self) -> Result<()> {
-        if self.hdr.uses_lr {
-            return Err(Error::Unsupported("loop restoration is not implemented"));
-        }
         self.loop_filter();
-        self.cdef();
+        if self.hdr.uses_lr {
+            // Samples outside the current restoration stripe are taken from
+            // the pre-CDEF frame, so keep a copy.
+            let curr = self.planes.clone();
+            self.cdef();
+            self.loop_restoration(&curr);
+        } else {
+            self.cdef();
+        }
         Ok(())
+    }
+
+    /// `get_source_sample()` from section 7.17.6.
+    #[allow(clippy::too_many_arguments)]
+    fn lr_source_sample(
+        &self,
+        curr: &Planes,
+        cdef: &Planes,
+        plane: usize,
+        x: i32,
+        y: i32,
+        stripe_start_y: i32,
+        stripe_end_y: i32,
+        plane_end_x: i32,
+        plane_end_y: i32,
+    ) -> i32 {
+        let x = x.clamp(0, plane_end_x);
+        let mut y = y.clamp(0, plane_end_y);
+        let stride = self.plane_stride(plane);
+        if y < stripe_start_y {
+            y = y.max(stripe_start_y - 2);
+            curr[plane][y as usize * stride + x as usize] as i32
+        } else if y > stripe_end_y {
+            y = y.min(stripe_end_y + 2);
+            curr[plane][y as usize * stride + x as usize] as i32
+        } else {
+            cdef[plane][y as usize * stride + x as usize] as i32
+        }
+    }
+
+    /// Loop restoration process (section 7.17): filter each 4x4 block whose
+    /// plane has a restoration type. Reads come from the pre/post-CDEF
+    /// snapshots; writes go to a fresh copy of the CDEF frame.
+    fn loop_restoration(&mut self, curr: &Planes) {
+        let cdef = self.planes.clone();
+        let mut out = cdef.clone();
+        let fw = self.hdr.frame_width as usize;
+        let fh = self.hdr.frame_height as usize;
+        let mut y = 0usize;
+        while y < fh {
+            let mut x = 0usize;
+            while x < fw {
+                let (row, col) = (y / MI_SIZE, x / MI_SIZE);
+                for plane in 0..self.num_planes() {
+                    if self.hdr.frame_restoration_type[plane] != RESTORE_NONE {
+                        self.loop_restore_block(curr, &cdef, &mut out, plane, row, col);
+                    }
+                }
+                x += MI_SIZE;
+            }
+            y += MI_SIZE;
+        }
+        self.planes = out;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn loop_restore_block(
+        &self,
+        curr: &Planes,
+        cdef: &Planes,
+        out: &mut Planes,
+        plane: usize,
+        row: usize,
+        col: usize,
+    ) {
+        let (subx, suby) = if plane > 0 {
+            (self.subsampling_x() as usize, self.subsampling_y() as usize)
+        } else {
+            (0, 0)
+        };
+        let luma_y = (row * MI_SIZE) as i32;
+        let stripe_num = (luma_y + 8) / 64;
+        let stripe_start_y = (-8 + stripe_num * 64) >> suby;
+        let stripe_end_y = stripe_start_y + (64 >> suby) as i32 - 1;
+        let unit_size = self.hdr.loop_restoration_size[plane].max(1);
+        let pw = (self.hdr.frame_width as usize + (1 << subx) - 1) >> subx;
+        let ph = (self.hdr.frame_height as usize + (1 << suby) - 1) >> suby;
+        let unit_rows = count_units_in_frame(unit_size, ph);
+        let unit_cols = count_units_in_frame(unit_size, pw);
+        let unit_row = (((row * MI_SIZE + 8) >> suby) / unit_size).min(unit_rows - 1);
+        let unit_col = (((col * MI_SIZE) >> subx) / unit_size).min(unit_cols - 1);
+        let idx = unit_row * unit_cols + unit_col;
+        let plane_end_x = pw as i32 - 1;
+        let plane_end_y = ph as i32 - 1;
+        let x = ((col * MI_SIZE) >> subx) as i32;
+        let y = ((row * MI_SIZE) >> suby) as i32;
+        let w = ((MI_SIZE >> subx) as i32).min(plane_end_x - x + 1).max(0) as usize;
+        let h = ((MI_SIZE >> suby) as i32).min(plane_end_y - y + 1).max(0) as usize;
+        if w == 0 || h == 0 {
+            return;
+        }
+        match self.lr_types[plane][idx] {
+            RESTORE_WIENER => self.wiener_filter(
+                curr, cdef, out, plane, x, y, w, h, idx, stripe_start_y, stripe_end_y,
+                plane_end_x, plane_end_y,
+            ),
+            RESTORE_SGRPROJ => self.sgrproj_filter(
+                curr, cdef, out, plane, x, y, w, h, idx, stripe_start_y, stripe_end_y,
+                plane_end_x, plane_end_y,
+            ),
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wiener_filter(
+        &self,
+        curr: &Planes,
+        cdef: &Planes,
+        out: &mut Planes,
+        plane: usize,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        idx: usize,
+        stripe_start_y: i32,
+        stripe_end_y: i32,
+        plane_end_x: i32,
+        plane_end_y: i32,
+    ) {
+        let bd = self.bit_depth() as i32;
+        let inter0: u32 = if bd == 12 { 5 } else { 3 };
+        let inter1: u32 = if bd == 12 { 9 } else { 11 };
+        let vfilter = wiener_coeffs(self.lr_wiener[plane][idx][0]);
+        let hfilter = wiener_coeffs(self.lr_wiener[plane][idx][1]);
+        let offset = 1i32 << (bd + FILTER_BITS as i32 - inter0 as i32 - 1);
+        let limit = (1i32 << (bd + 1 + FILTER_BITS as i32 - inter0 as i32)) - 1;
+        let ih = h + 6;
+        let mut inter = vec![0i32; w * ih];
+        for r in 0..ih {
+            for c in 0..w {
+                let mut s = 0i32;
+                for t in 0..7 {
+                    s += hfilter[t]
+                        * self.lr_source_sample(
+                            curr,
+                            cdef,
+                            plane,
+                            x + c as i32 + t as i32 - 3,
+                            y + r as i32 - 3,
+                            stripe_start_y,
+                            stripe_end_y,
+                            plane_end_x,
+                            plane_end_y,
+                        );
+                }
+                inter[r * w + c] = clip3(-offset, limit - offset, round2(s, inter0));
+            }
+        }
+        let stride = self.plane_stride(plane);
+        for r in 0..h {
+            for c in 0..w {
+                let mut s = 0i32;
+                for t in 0..7 {
+                    s += vfilter[t] * inter[(r + t) * w + c];
+                }
+                let v = self.clip1(round2(s, inter1));
+                out[plane][(y as usize + r) * stride + x as usize + c] = v as u16;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sgrproj_filter(
+        &self,
+        curr: &Planes,
+        cdef: &Planes,
+        out: &mut Planes,
+        plane: usize,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        idx: usize,
+        stripe_start_y: i32,
+        stripe_end_y: i32,
+        plane_end_x: i32,
+        plane_end_y: i32,
+    ) {
+        let set = self.lr_sgr_set[plane][idx] as usize;
+        let flt0 = self.sgr_box_filter(
+            curr, cdef, plane, x, y, w, h, set, 0, stripe_start_y, stripe_end_y, plane_end_x,
+            plane_end_y,
+        );
+        let flt1 = self.sgr_box_filter(
+            curr, cdef, plane, x, y, w, h, set, 1, stripe_start_y, stripe_end_y, plane_end_x,
+            plane_end_y,
+        );
+        let w0 = self.lr_sgr_xqd[plane][idx][0];
+        let w1 = self.lr_sgr_xqd[plane][idx][1];
+        let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
+        let r0 = SGR_PARAMS[set][0];
+        let r1 = SGR_PARAMS[set][2];
+        let stride = self.plane_stride(plane);
+        for i in 0..h {
+            for j in 0..w {
+                let u = (cdef[plane][(y as usize + i) * stride + x as usize + j] as i32)
+                    << SGRPROJ_RST_BITS;
+                let mut v = w1 * u;
+                v += if r0 != 0 { w0 * flt0[i * w + j] } else { w0 * u };
+                v += if r1 != 0 { w2 * flt1[i * w + j] } else { w2 * u };
+                let s = round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+                out[plane][(y as usize + i) * stride + x as usize + j] = self.clip1(s) as u16;
+            }
+        }
+    }
+
+    /// Box filter process (section 7.17.3) for one SGRProj pass.
+    #[allow(clippy::too_many_arguments)]
+    fn sgr_box_filter(
+        &self,
+        curr: &Planes,
+        cdef: &Planes,
+        plane: usize,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        set: usize,
+        pass: usize,
+        stripe_start_y: i32,
+        stripe_end_y: i32,
+        plane_end_x: i32,
+        plane_end_y: i32,
+    ) -> Vec<i32> {
+        let r = SGR_PARAMS[set][pass * 2];
+        if r == 0 {
+            return vec![0; w * h];
+        }
+        let eps = SGR_PARAMS[set][pass * 2 + 1] as i64;
+        let bd = self.bit_depth() as i64;
+        let n = (2 * r + 1) * (2 * r + 1);
+        let n_i = n as i64;
+        let n2e = n_i * n_i * eps;
+        let s = (((1i64 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e) as i64;
+        let aw = w + 2;
+        let mut a_arr = vec![0i64; aw * (h + 2)];
+        let mut b_arr = vec![0i64; aw * (h + 2)];
+        for i in -1..=(h as i32) {
+            for j in -1..=(w as i32) {
+                let (mut a, mut b) = (0i64, 0i64);
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let c = self.lr_source_sample(
+                            curr,
+                            cdef,
+                            plane,
+                            x + j + dx,
+                            y + i + dy,
+                            stripe_start_y,
+                            stripe_end_y,
+                            plane_end_x,
+                            plane_end_y,
+                        ) as i64;
+                        a += c * c;
+                        b += c;
+                    }
+                }
+                let a_r = round2_i64(a, (2 * (bd - 8)) as u32);
+                let d = round2_i64(b, (bd - 8) as u32);
+                let p = (a_r * n_i - d * d).max(0);
+                let z = round2_i64(p * s, SGRPROJ_MTABLE_BITS);
+                let a2 = if z >= 255 {
+                    256
+                } else if z == 0 {
+                    1
+                } else {
+                    ((z << SGRPROJ_SGR_BITS) + (z / 2)) / (z + 1)
+                };
+                let one_over_n = ((1i64 << SGRPROJ_RECIP_BITS) + (n_i / 2)) / n_i;
+                let b2 = ((1i64 << SGRPROJ_SGR_BITS) - a2) * b * one_over_n;
+                let aidx = (i + 1) as usize * aw + (j + 1) as usize;
+                a_arr[aidx] = a2;
+                b_arr[aidx] = round2_i64(b2, SGRPROJ_RECIP_BITS);
+            }
+        }
+        let stride = self.plane_stride(plane);
+        let mut f = vec![0i32; w * h];
+        for i in 0..h as i32 {
+            let shift: u32 = if pass == 0 && (i & 1) != 0 { 4 } else { 5 };
+            for j in 0..w as i32 {
+                let (mut a, mut b) = (0i64, 0i64);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let weight: i64 = if pass == 0 {
+                            if (i + dy) & 1 != 0 {
+                                if dx == 0 { 6 } else { 5 }
+                            } else {
+                                0
+                            }
+                        } else if dx == 0 || dy == 0 {
+                            4
+                        } else {
+                            3
+                        };
+                        let aidx = (i + dy + 1) as usize * aw + (j + dx + 1) as usize;
+                        a += weight * a_arr[aidx];
+                        b += weight * b_arr[aidx];
+                    }
+                }
+                let center = cdef[plane][(y + i) as usize * stride + (x + j) as usize] as i64;
+                let v = a * center + b;
+                f[(i as usize) * w + j as usize] =
+                    round2_i64(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS) as i32;
+            }
+        }
+        f
     }
 
     /// Film grain synthesis (section 7.18), applied on the reconstructed
