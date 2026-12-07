@@ -1825,6 +1825,34 @@ impl<'a> TileDecoder<'a> {
         clip3(0, 255, qindex)
     }
 
+    /// `SegQMLevel[plane][segment_id]` from section 5.10: 15 (flat) when
+    /// qmatrix is unused or the segment is lossless, else qm_y/qm_u/qm_v.
+    fn seg_qm_level(&self, plane: usize) -> u8 {
+        if !self.hdr.using_qmatrix {
+            return 15;
+        }
+        let seg = self.segment_id;
+        let mut qindex = self.hdr.base_q_idx as i32;
+        if self.seg_feature_active_idx(seg, SEG_LVL_ALT_Q) {
+            qindex += self.hdr.seg_feature_data[seg][SEG_LVL_ALT_Q];
+        }
+        let lossless_seg = qindex == 0
+            && self.hdr.delta_q_y_dc == 0
+            && self.hdr.delta_q_u_dc == 0
+            && self.hdr.delta_q_u_ac == 0
+            && self.hdr.delta_q_v_dc == 0
+            && self.hdr.delta_q_v_ac == 0;
+        if lossless_seg {
+            15
+        } else {
+            match plane {
+                0 => self.hdr.qm_y,
+                1 => self.hdr.qm_u,
+                _ => self.hdr.qm_v,
+            }
+        }
+    }
+
     fn get_dc_quant(&self, plane: usize) -> i32 {
         let qindex = self.get_qindex(false, self.segment_id);
         let b = match plane {
@@ -2389,7 +2417,19 @@ impl<'a> TileDecoder<'a> {
                 } else {
                     self.get_ac_quant(plane)
                 };
-                let dq = self.quant[i * tw + j] * q;
+                let q2 = if self.hdr.using_qmatrix && self.plane_tx_type < IDTX {
+                    let level = self.seg_qm_level(plane);
+                    if level < 15 {
+                        let m = QUANTIZER_MATRIX[level as usize][(plane > 0) as usize]
+                            [QM_OFFSET[tx_sz] + i * tw + j] as i32;
+                        round2(q * m, 5)
+                    } else {
+                        q
+                    }
+                } else {
+                    q
+                };
+                let dq = self.quant[i * tw + j] * q2;
                 let sign = if dq < 0 { -1 } else { 1 };
                 let dq2 = sign * ((dq.abs() & 0xFFFFFF) / dq_denom);
                 dequant[i][j] = clip3(lo, hi, dq2);

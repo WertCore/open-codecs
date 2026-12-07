@@ -19,11 +19,6 @@ pub fn decode_frame(
             "only intra frames are implemented",
         ));
     }
-    if hdr.using_qmatrix {
-        return Err(crate::error::Error::Unsupported(
-            "quantizer matrices are not implemented",
-        ));
-    }
     if hdr.use_superres {
         return Err(crate::error::Error::Unsupported(
             "superres is not implemented",
