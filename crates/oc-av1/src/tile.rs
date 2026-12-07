@@ -5381,6 +5381,18 @@ impl<'a> TileDecoder<'a> {
         intermediate.clear();
         intermediate.resize(intermediate_h * w, 0);
         let base_sample_y = start_y >> 10;
+        // Per-column phase/base precomputed once (rows share them).
+        let mut col_phase = [0usize; 128];
+        let mut col_base = [0i64; 128];
+        let mut col_interior = [false; 128];
+        for c in 0..w.min(128) {
+            let p = start_x + step_x * c as i64;
+            col_phase[c] = ((p >> 6) & 15) as usize;
+            let bc = (p >> 10) - 3;
+            col_base[c] = bc;
+            col_interior[c] = bc >= 0 && bc + 7 <= last_x;
+        }
+        let src_plane = &ref_rc.planes[plane];
         for r in 0..intermediate_h {
             let ref_row = clip3(
                 0,
@@ -5388,17 +5400,23 @@ impl<'a> TileDecoder<'a> {
                 (base_sample_y + r as i64 - 3) as i32,
             ) as usize;
             let row_off = ref_row * ref_stride;
+            let dst_row = &mut intermediate[r * w..(r + 1) * w];
             for c in 0..w {
-                let p = start_x + step_x * c as i64;
-                let phase = ((p >> 6) & 15) as usize;
-                let taps = &SUBPEL_FILTERS[filt_h][phase];
-                let base_col = (p >> 10) - 3;
+                let taps = &SUBPEL_FILTERS[filt_h][col_phase[c]];
                 let mut s: i32 = 0;
-                for (t, tap) in taps.iter().enumerate() {
-                    let col = clip3(0, last_x as i32, (base_col + t as i64) as i32) as usize;
-                    s += tap * ref_rc.planes[plane][row_off + col] as i32;
+                if col_interior[c] {
+                    let bc = col_base[c] as usize + row_off;
+                    for (t, tap) in taps.iter().enumerate() {
+                        s += tap * src_plane[bc + t] as i32;
+                    }
+                } else {
+                    let base_col = col_base[c];
+                    for (t, tap) in taps.iter().enumerate() {
+                        let col = clip3(0, last_x as i32, (base_col + t as i64) as i32) as usize;
+                        s += tap * src_plane[row_off + col] as i32;
+                    }
                 }
-                intermediate[r * w + c] = round2(s, inter_round0);
+                dst_row[c] = round2(s, inter_round0);
             }
         }
         let frac_y = start_y & 1023;
@@ -7220,12 +7238,16 @@ impl<'a> TileDecoder<'a> {
     fn loop_filter(&mut self) {
         let bd_shift = (self.bit_depth() - 8) as i32;
         for plane in 0..self.num_planes() {
+            if plane == 0 && self.hdr.loop_filter_level[0] == 0 && self.hdr.loop_filter_level[1] == 0 {
+                continue;
+            }
             if plane != 0 && self.hdr.loop_filter_level[1 + plane] == 0 {
                 continue;
             }
             let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
             let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
             for pass in 0..2usize {
+                let mut str_cache: Vec<Option<[i32; 4]>> = vec![None; self.mi_cols * self.mi_rows];
                 let (dx, dy) = if pass == 0 { (1usize, 0usize) } else { (0usize, 1usize) };
                 let row_step = if plane == 0 { 1 } else { 1 << suby };
                 let col_step = if plane == 0 { 1 } else { 1 << subx };
@@ -7233,7 +7255,7 @@ impl<'a> TileDecoder<'a> {
                 while row < self.mi_rows {
                     let mut col = 0;
                     while col < self.mi_cols {
-                        self.loop_filter_edge(plane, pass, row, col, dx, dy, subx, suby, bd_shift);
+                        self.loop_filter_edge(plane, pass, row, col, dx, dy, subx, suby, bd_shift, &mut str_cache);
                         col += col_step;
                     }
                     row += row_step;
@@ -7254,6 +7276,7 @@ impl<'a> TileDecoder<'a> {
         subx: usize,
         suby: usize,
         bd_shift: i32,
+        str_cache: &mut [Option<[i32; 4]>],
     ) {
         let x = col0 * MI_SIZE;
         let y = row0 * MI_SIZE;
@@ -7312,10 +7335,21 @@ impl<'a> TileDecoder<'a> {
         } else {
             8.min(base_size)
         };
-        let (mut lvl, mut limit, mut blimit, mut thresh) =
-            self.adaptive_filter_strength(row, col, plane, pass);
+        let strength_of = |this: &Self, r: usize, c: usize, cache: &mut [Option<[i32; 4]>]| {
+            let ci = r * this.mi_cols + c;
+            match cache[ci] {
+                Some(v) => v,
+                None => {
+                    let t = this.adaptive_filter_strength(r, c, plane, pass);
+                    let v = [t.0, t.1, t.2, t.3];
+                    cache[ci] = Some(v);
+                    v
+                }
+            }
+        };
+        let [mut lvl, mut limit, mut blimit, mut thresh] = strength_of(self, row, col, str_cache);
         if lvl == 0 {
-            let (l, lim, bl, th) = self.adaptive_filter_strength(prev_row, prev_col, plane, pass);
+            let [l, lim, bl, th] = strength_of(self, prev_row, prev_col, str_cache);
             lvl = l;
             limit = lim;
             blimit = bl;
@@ -7416,10 +7450,11 @@ impl<'a> TileDecoder<'a> {
         filter_size: usize,
         bd_shift: i32,
     ) {
-        let q0 = self.sample(plane, y, x);
-        let q1 = self.sample(plane, y + dy, x + dx);
-        let p0 = self.sample(plane, y - dy, x - dx);
-        let p1 = self.sample(plane, y - dy * 2, x - dx * 2);
+        let stride = self.plane_stride(plane);
+        let q0 = self.planes[plane][y * stride + x] as i32;
+        let q1 = self.planes[plane][(y + dy) * stride + x + dx] as i32;
+        let p0 = self.planes[plane][(y - dy) * stride + x - dx] as i32;
+        let p1 = self.planes[plane][(y - dy * 2) * stride + x - dx * 2] as i32;
 
         let thresh_bd = thresh << bd_shift;
         let mut hev_mask = 0;
@@ -7457,8 +7492,8 @@ impl<'a> TileDecoder<'a> {
         let mut p3 = 0;
         let mut q3 = 0;
         if filter_len >= 6 {
-            p2 = self.sample(plane, y - dy * 3, x - dx * 3);
-            q2 = self.sample(plane, y + dy * 2, x + dx * 2);
+            p2 = self.planes[plane][(y - dy * 3) * stride + x - dx * 3] as i32;
+            q2 = self.planes[plane][(y + dy * 2) * stride + x + dx * 2] as i32;
             if (p2 - p1).abs() > limit_bd {
                 mask = 1;
             }
@@ -7467,8 +7502,8 @@ impl<'a> TileDecoder<'a> {
             }
         }
         if filter_len >= 8 {
-            p3 = self.sample(plane, y - dy * 4, x - dx * 4);
-            q3 = self.sample(plane, y + dy * 3, x + dx * 3);
+            p3 = self.planes[plane][(y - dy * 4) * stride + x - dx * 4] as i32;
+            q3 = self.planes[plane][(y + dy * 3) * stride + x + dx * 3] as i32;
             if (p3 - p2).abs() > limit_bd {
                 mask = 1;
             }
@@ -7508,12 +7543,12 @@ impl<'a> TileDecoder<'a> {
         }
         let mut flat_mask2 = true;
         if filter_size >= 16 {
-            let p4 = self.sample(plane, y - dy * 5, x - dx * 5);
-            let q4 = self.sample(plane, y + dy * 4, x + dx * 4);
-            let p5 = self.sample(plane, y - dy * 6, x - dx * 6);
-            let q5 = self.sample(plane, y + dy * 5, x + dx * 5);
-            let p6 = self.sample(plane, y - dy * 7, x - dx * 7);
-            let q6 = self.sample(plane, y + dy * 6, x + dx * 6);
+            let p4 = self.planes[plane][(y - dy * 5) * stride + x - dx * 5] as i32;
+            let q4 = self.planes[plane][(y + dy * 4) * stride + x + dx * 4] as i32;
+            let p5 = self.planes[plane][(y - dy * 6) * stride + x - dx * 6] as i32;
+            let q5 = self.planes[plane][(y + dy * 5) * stride + x + dx * 5] as i32;
+            let p6 = self.planes[plane][(y - dy * 7) * stride + x - dx * 7] as i32;
+            let q6 = self.planes[plane][(y + dy * 6) * stride + x + dx * 6] as i32;
             let mut fmask = 0;
             if (p6 - p0).abs() > threshold_bd {
                 fmask = 1;
