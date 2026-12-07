@@ -6535,6 +6535,52 @@ impl<'a> TileDecoder<'a> {
         Ok(eob as usize)
     }
 
+    /// AVX2 prediction-plus-residual add with clipping (non-flipped,
+    /// fully in-bounds blocks only).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn reconstruct_add_avx2(
+        pred: &mut [u16],
+        stride: usize,
+        sx: usize,
+        sy: usize,
+        w: usize,
+        h: usize,
+        res: &[[i32; 64]; 64],
+        maxval: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let maxv = _mm256_set1_epi32(maxval);
+        for i in 0..h {
+            let base = (sy + i) * stride + sx;
+            let mut j = 0usize;
+            while j + 8 <= w {
+                let p = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                    pred.as_ptr().add(base + j) as *const __m128i,
+                ));
+                let r = _mm256_loadu_si256(res[i].as_ptr().add(j) as *const __m256i);
+                let v = _mm256_min_epi32(
+                    _mm256_max_epi32(_mm256_add_epi32(p, r), zero),
+                    maxv,
+                );
+                let packed = _mm256_packus_epi32(v, zero);
+                let packed = _mm256_permute4x64_epi64(packed, 0xd8);
+                _mm_storeu_si128(
+                    pred.as_mut_ptr().add(base + j) as *mut __m128i,
+                    _mm256_castsi256_si128(packed),
+                );
+                j += 8;
+            }
+            while j < w {
+                let v = clip3(0, maxval, pred[base + j] as i32 + res[i][j]);
+                pred[base + j] = v as u16;
+                j += 1;
+            }
+        }
+    }
+
     fn reconstruct(&mut self, plane: usize, start_x: usize, start_y: usize, tx_sz: usize) -> Result<()> {
         let dq_shift: u32 = match tx_sz {
             TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1,
@@ -6590,6 +6636,31 @@ impl<'a> TileDecoder<'a> {
         let stride = self.plane_stride(plane);
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
         let plane_h = (self.mi_rows * MI_SIZE) >> suby;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_add = !flip_lr
+            && !flip_ud
+            && start_x + w <= stride
+            && start_y + h <= plane_h
+            && is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2_add = false;
+        if use_avx2_add {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let maxval = (1i32 << self.bit_depth()) - 1;
+            Self::reconstruct_add_avx2(
+                    &mut self.planes[plane],
+                    stride,
+                    start_x,
+                    start_y,
+                    w,
+                    h,
+                    &self.res_scratch,
+                    maxval,
+                );
+            }
+            return Ok(());
+        }
         for i in 0..h {
             for j in 0..w {
                 let xx = if flip_lr { w - j - 1 } else { j };
