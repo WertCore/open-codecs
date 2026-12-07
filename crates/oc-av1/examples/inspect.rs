@@ -25,6 +25,10 @@ fn main() {
             }
             oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
                 let s = seq.as_ref().expect("sequence header first");
+                if let Some(slot) = oc_av1::frame::peek_show_existing(s, obu.payload) {
+                    println!("  show_existing_frame slot={slot}");
+                    continue;
+                }
                 let f = oc_av1::frame::parse_uncompressed_header_with_refs(
                     s,
                     obu.payload,

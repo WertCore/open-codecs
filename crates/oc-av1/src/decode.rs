@@ -11,6 +11,7 @@ use crate::tile::{Decoded, RefFrameData, TileDecoder};
 pub struct DecoderState {
     refs: [Option<std::rc::Rc<RefFrameData>>; NUM_REF_FRAMES],
     ref_order_hint: [u32; NUM_REF_FRAMES],
+    display: Vec<Option<Decoded>>,
 }
 
 impl Default for DecoderState {
@@ -18,6 +19,7 @@ impl Default for DecoderState {
         Self {
             refs: Default::default(),
             ref_order_hint: [0; NUM_REF_FRAMES],
+            display: (0..NUM_REF_FRAMES).map(|_| None).collect(),
         }
     }
 }
@@ -31,6 +33,13 @@ impl DecoderState {
     pub fn clear(&mut self) {
         self.refs = Default::default();
         self.ref_order_hint = [0; NUM_REF_FRAMES];
+        self.display = (0..NUM_REF_FRAMES).map(|_| None).collect();
+    }
+
+    /// The display-ready picture stored in a buffer slot (for
+    /// `show_existing_frame` headers).
+    pub fn display_frame(&self, slot: u8) -> Option<Decoded> {
+        self.display.get(slot as usize).and_then(|o| o.clone())
     }
 
     /// Build the parse-time reference context from the stored buffers.
@@ -233,6 +242,11 @@ pub fn decode_frame_with_state(
         }
         img.width = fw;
         img.height = fh;
+    }
+    for i in 0..NUM_REF_FRAMES {
+        if hdr.refresh_frame_flags & (1u8 << i) != 0 {
+            state.display[i] = Some(img.clone());
+        }
     }
     Ok(img)
 }

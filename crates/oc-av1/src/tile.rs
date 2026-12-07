@@ -361,6 +361,7 @@ fn reset_cdf_counts(cdf: &mut CdfContext) {
 }
 
 /// A decoded frame: the colour planes plus their luma dimensions.
+#[derive(Clone)]
 pub struct Decoded {
     pub planes: Planes,
     pub width: usize,

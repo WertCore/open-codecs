@@ -224,6 +224,21 @@ impl Default for RefContext {
     }
 }
 
+/// Peek at the first header bits: if this is a `show_existing_frame`
+/// header, return the `frame_to_show_map_idx` buffer slot.
+pub fn peek_show_existing(seq: &SequenceHeader, data: &[u8]) -> Option<u8> {
+    if seq.reduced_still_picture_header || data.len() < 1 {
+        return None;
+    }
+    let b0 = data[0];
+    if b0 & 0x80 == 0 {
+        return None;
+    }
+    // frame_to_show_map_idx follows immediately (3 bits).
+    let v = ((b0 & 0x70) >> 4) as u8;
+    Some(v)
+}
+
 /// Parse the uncompressed header for an intra frame. `temporal_id` and
 /// `spatial_id` come from the OBU extension header.
 pub fn parse_uncompressed_header(
