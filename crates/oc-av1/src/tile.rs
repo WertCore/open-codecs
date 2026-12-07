@@ -3178,6 +3178,11 @@ impl<'a> TileDecoder<'a> {
         plane: usize,
         pass: usize,
     ) -> (i32, i32, i32, i32) {
+        // When both luma levels are zero the loop filter is disabled for
+        // luma (the intra ref delta does not re-enable it).
+        if plane == 0 && self.hdr.loop_filter_level[0] == 0 && self.hdr.loop_filter_level[1] == 0 {
+            return (0, 1, 7, 0);
+        }
         let idx = row * self.mi_cols + col;
         let segment = self.segment_ids[idx] as usize;
         let delta_lf_i = if self.hdr.delta_lf_multi {
