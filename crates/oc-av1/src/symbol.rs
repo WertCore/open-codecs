@@ -46,6 +46,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
 
+
     /// Rewind/seek the underlying bit position (test helper).
     pub fn set_position(&mut self, bit_pos: usize) {
         self.bit_pos = bit_pos;

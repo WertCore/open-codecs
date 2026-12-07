@@ -383,6 +383,9 @@ pub struct RefFrameData {
     pub segment_ids: Vec<u8>,
     pub mv: Vec<[[i32; 2]; 2]>,
     pub ref_frames_mv: Vec<[u8; 2]>,
+    /// Motion-field storage (section 7.19): per-4x4 stored ref/MV.
+    pub mf_refs: Vec<u8>,
+    pub mf_mvs: Vec<[i32; 2]>,
     pub y_modes: Vec<u8>,
     pub comp_groups: Vec<u8>,
     pub compound_idxs: Vec<u8>,
@@ -504,6 +507,8 @@ pub struct TileDecoder<'a> {
     is_compound: bool,
     motion_mode: u8,
     compound_type: u8,
+    interintra_mode: u8,
+    wedge_interintra: bool,
     wedge_index: u8,
     wedge_sign: bool,
     mask_type: u8,
@@ -727,8 +732,8 @@ fn estimate_motion_field(
                 let row = 2 * y8 + 1;
                 let col = 2 * x8 + 1;
                 let idx = (row as usize) * hdr.mi_cols + col as usize;
-                let src_ref_frame = src_ref.ref_frames_mv[idx][0];
-                if src_ref_frame <= INTRA_FRAME {
+                let src_ref_frame = src_ref.mf_refs[idx];
+                if src_ref_frame <= INTRA_FRAME || src_ref_frame == NONE_REF_FRAME {
                     continue;
                 }
                 let ref_to_cur = rel(order_hints[src as usize], hdr.order_hint);
@@ -742,7 +747,7 @@ fn estimate_motion_field(
                 if !pos_valid0 {
                     continue;
                 }
-                let mv = src_ref.mv[idx][0];
+                let mv = src_ref.mf_mvs[idx];
                 let proj_mv = get_mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
                 let mut valid = true;
                 let pos_y = project_pos(
@@ -953,6 +958,8 @@ impl<'a> TileDecoder<'a> {
             wedge_sign: false,
             mask_type: 0,
             interintra: false,
+            interintra_mode: 0,
+            wedge_interintra: false,
             skips: vec![0; n],
             is_inters: vec![0; n],
             skip_modes: vec![0; n],
@@ -2456,16 +2463,15 @@ impl<'a> TileDecoder<'a> {
         }
         let allow_ext = bh4v >= 2 && bh4v < 16 && bw4v >= 2 && bw4v < 16;
         if allow_ext {
-            let sb_mask = (self.sb_size4 - 1) as i32;
+            // check_sb_border (section 7.10.2.5): 64x64 block, mask 15.
             for &(dr, dc) in &[
                 (bh4v as i32, -2),
                 (bh4v as i32, bw4v as i32),
                 (bh4v as i32 - 2, bw4v as i32),
             ] {
-                let row = (self.mi_row as i32 & sb_mask) + dr;
-                let col = (self.mi_col as i32 & sb_mask) + dc;
-                let lim = self.sb_size4 as i32;
-                if row >= 0 && row < lim && col >= 0 && col < lim {
+                let row = (self.mi_row as i32 & 15) + dr;
+                let col = (self.mi_col as i32 & 15) + dc;
+                if row >= 0 && row < 16 && col >= 0 && col < 16 {
                     self.add_tpl_ref_mv(st, dr, dc);
                 }
             }
@@ -3085,6 +3091,12 @@ impl<'a> TileDecoder<'a> {
             } else if self.compound_type == COMPOUND_DIFFWTD {
                 self.mask_type = self.sd.read_literal(1) as u8;
             }
+        } else if self.interintra {
+            self.compound_type = if self.wedge_interintra {
+                COMPOUND_WEDGE
+            } else {
+                COMPOUND_INTRA
+            };
         }
         Ok(())
     }
@@ -3154,8 +3166,9 @@ impl<'a> TileDecoder<'a> {
             }
         }
         self.assign_mv(&st, ref_mv_idx);
-        // read_interintra_mode: signalled interintra is unsupported here.
+        // read_interintra_mode (section 5.11.27).
         self.interintra = false;
+        self.wedge_interintra = false;
         if !self.skip_mode
             && self.seq.enable_interintra_compound
             && !self.is_compound
@@ -3163,9 +3176,21 @@ impl<'a> TileDecoder<'a> {
             && self.mi_size <= BLOCK_32X32
         {
             let ctx = (SIZE_GROUP[self.mi_size] - 1) as usize;
-            let v = self.sd.read_symbol(&mut self.cdf.inter_intra[ctx]);
-            if v != 0 {
-                return Err(Error::Unsupported("interintra prediction is not implemented"));
+            if self.sd.read_symbol(&mut self.cdf.inter_intra[ctx]) != 0 {
+                self.interintra = true;
+                self.interintra_mode =
+                    self.sd.read_symbol(&mut self.cdf.inter_intra_mode[ctx]) as u8;
+                self.ref_frame[1] = INTRA_FRAME;
+                self.angle_delta_y = 0;
+                self.angle_delta_uv = 0;
+                self.use_filter_intra = false;
+                self.wedge_interintra =
+                    self.sd.read_symbol(&mut self.cdf.wedge_inter_intra[self.mi_size]) != 0;
+                if self.wedge_interintra {
+                    self.wedge_index =
+                        self.sd.read_symbol(&mut self.cdf.wedge_index[self.mi_size]) as u8;
+                    self.wedge_sign = false;
+                }
             }
         }
         self.read_motion_mode()?;
@@ -3175,7 +3200,8 @@ impl<'a> TileDecoder<'a> {
             for dir in 0..dirs {
                 self.interp_cur[dir] = if self.needs_interp_filter() {
                     let ctx = self.interp_filter_ctx(dir);
-                    self.sd.read_symbol(&mut self.cdf.interp_filter[ctx])
+                    let v = self.sd.read_symbol(&mut self.cdf.interp_filter[ctx]);
+                    v
                 } else {
                     0
                 };
@@ -4552,6 +4578,79 @@ impl<'a> TileDecoder<'a> {
         (QDL[i][order], QDL[i][1 - order])
     }
 
+    /// Intra mode variant mask (section 7.11.3.13) for COMPOUND_INTRA.
+    fn ii_mask_value(&self, ly: usize, lx: usize, full_w: usize, full_h: usize) -> i32 {
+        let size_scale = 128 / full_w.max(full_h).max(1);
+        match self.interintra_mode {
+            II_V_PRED => II_WEIGHTS_1D[(ly * size_scale).min(127)],
+            II_H_PRED => II_WEIGHTS_1D[(lx * size_scale).min(127)],
+            II_SMOOTH_PRED => II_WEIGHTS_1D[(ly.min(lx) * size_scale).min(127)],
+            _ => 32,
+        }
+    }
+
+    /// Whole-block intra prediction for interintra blending (section 7.11.3.1).
+    fn intra_predict_interintra(
+        &mut self,
+        plane: usize,
+        plane_sz: usize,
+        base_x: usize,
+        base_y: usize,
+    ) -> Result<()> {
+        let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
+        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+        let num4x4w = bw4(plane_sz);
+        let num4x4h = bh4(plane_sz);
+        let mode = match self.interintra_mode {
+            II_DC_PRED => DC_PRED,
+            II_V_PRED => V_PRED,
+            II_H_PRED => H_PRED,
+            _ => SMOOTH_PRED,
+        };
+        let sb_mask = self.sb_size4 - 1;
+        let r0 = (self.mi_row & sb_mask) >> suby;
+        let c0 = (self.mi_col & sb_mask) >> subx;
+        let have_above_right = self.block_decoded[plane][r0][c0 + num4x4w + 1] != 0;
+        let have_below_left = self.block_decoded[plane][r0 + num4x4h + 1][c0] != 0;
+        let have_left = if plane == 0 { self.avail_l } else { self.avail_l_chroma };
+        let have_above = if plane == 0 { self.avail_u } else { self.avail_u_chroma };
+        let stride = self.plane_stride(plane);
+        let bit_depth = self.bit_depth();
+        let ssx = self.subsampling_x();
+        let ssy = self.subsampling_y();
+        let mi_cols = self.mi_cols;
+        let mi_rows = self.mi_rows;
+        let enable_edge = self.seq.enable_intra_edge_filter;
+        let log2w = block_w(plane_sz).trailing_zeros() as usize;
+        let log2h = block_h(plane_sz).trailing_zeros() as usize;
+        let filter_type = self.get_filter_type(plane);
+        predict_intra(
+            &mut self.planes,
+            plane,
+            base_x,
+            base_y,
+            have_left,
+            have_above,
+            have_above_right,
+            have_below_left,
+            mode,
+            log2w,
+            log2h,
+            bit_depth,
+            ssx,
+            ssy,
+            mi_cols,
+            mi_rows,
+            stride,
+            0,
+            0,
+            false,
+            0,
+            enable_edge,
+            filter_type,
+        )
+    }
+
     fn compute_prediction(&mut self) -> Result<()> {
         if !self.is_inter {
             return Ok(());
@@ -4605,6 +4704,24 @@ impl<'a> TileDecoder<'a> {
                 pred_h = num4x4h * 4;
                 cand_row = self.mi_row;
                 cand_col = self.mi_col;
+            }
+            // Interintra: intra-predict the whole plane region first and
+            // save it; the inter prediction below blends against it.
+            let (full_w, full_h) = (num4x4w * 4, num4x4h * 4);
+            let mut intra_saved: Vec<u16> = Vec::new();
+            if self.interintra {
+                self.intra_predict_interintra(plane, plane_sz, base_x, base_y)?;
+                let stride = self.plane_stride(plane);
+                let plane_h = self.plane_height(plane);
+                intra_saved = vec![0u16; full_w * full_h];
+                for i in 0..full_h {
+                    for j in 0..full_w {
+                        let (dx, dy) = (base_x + j, base_y + i);
+                        if dx < stride && dy < plane_h {
+                            intra_saved[i * full_w + j] = self.planes[plane][dy * stride + dx];
+                        }
+                    }
+                }
             }
             let mut r = 0usize;
             let mut yy = 0usize;
@@ -4874,6 +4991,31 @@ impl<'a> TileDecoder<'a> {
                                         self.planes[plane][dy * stride + dx] =
                                             clip3(0, max_val, v) as u16;
                                     }
+                                }
+                            }
+                        }
+                    }
+                    if self.interintra {
+                        let stride = self.plane_stride(plane);
+                        let plane_h = self.plane_height(plane);
+                        let max_val = (1i32 << self.bit_depth()) - 1;
+                        for i in 0..pred_h {
+                            for j in 0..pred_w {
+                                let (dx, dy) = (base_x + xx + j, base_y + yy + i);
+                                let (lx, ly) = (xx + j, yy + i);
+                                if dx < stride && dy < plane_h {
+                                    let pred0 = self.planes[plane][dy * stride + dx] as i32;
+                                    let intra = intra_saved[ly * full_w + lx] as i32;
+                                    let m = if self.compound_type == COMPOUND_INTRA {
+                                        self.ii_mask_value(ly, lx, full_w, full_h)
+                                    } else {
+                                        self.compound_mask(
+                                            plane, subx, suby, lx, ly, pred0, intra, 0, &[], 0,
+                                        )
+                                    };
+                                    let v = round2(m * intra + (64 - m) * pred0, 6);
+                                    self.planes[plane][dy * stride + dx] =
+                                        clip3(0, max_val, v) as u16;
                                 }
                             }
                         }
@@ -7489,6 +7631,36 @@ impl<'a> TileDecoder<'a> {
                 .map(|r| r.order_hint)
                 .unwrap_or(0);
         }
+        // Motion field motion vector storage process (section 7.19).
+        let n_cells = self.mi_cols * self.mi_rows;
+        let mut mf_refs = vec![NONE_REF_FRAME; n_cells];
+        let mut mf_mvs = vec![[0i32; 2]; n_cells];
+        for idx in 0..n_cells {
+            for list in 0..2 {
+                let r = self.ref_frames_mv[idx][list];
+                if r > INTRA_FRAME && r != NONE_REF_FRAME {
+                    let buf = self.hdr.ref_frame_idx[(r - LAST_FRAME) as usize] as usize;
+                    let ref_hint = self
+                        .refs
+                        .get(buf)
+                        .and_then(|o| o.as_ref())
+                        .map(|x| x.order_hint)
+                        .unwrap_or(0);
+                    let dist = crate::frame::get_relative_dist(
+                        ref_hint,
+                        self.hdr.order_hint,
+                        self.seq.order_hint_bits as u32,
+                    );
+                    if dist < 0 {
+                        let mv = self.mv[idx][list];
+                        if mv[0].abs() <= 4095 && mv[1].abs() <= 4095 {
+                            mf_refs[idx] = r;
+                            mf_mvs[idx] = mv;
+                        }
+                    }
+                }
+            }
+        }
         let frame_type_code = match self.hdr.frame_type {
             crate::frame::FrameType::Key => KEY_FRAME,
             crate::frame::FrameType::Inter => INTER_FRAME,
@@ -7507,6 +7679,8 @@ impl<'a> TileDecoder<'a> {
             segment_ids: self.segment_ids.clone(),
             mv: self.mv.clone(),
             ref_frames_mv: self.ref_frames_mv.clone(),
+            mf_refs,
+            mf_mvs,
             y_modes: self.y_modes.clone(),
             comp_groups: self.comp_groups.clone(),
             compound_idxs: self.compound_idxs.clone(),

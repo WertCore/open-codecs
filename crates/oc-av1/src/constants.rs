@@ -99,6 +99,11 @@ pub const COMPOUND_DIFFWTD: u8 = 1;
 pub const COMPOUND_AVERAGE: u8 = 2;
 pub const COMPOUND_INTRA: u8 = 3;
 pub const COMPOUND_DISTANCE: u8 = 4;
+
+pub const II_DC_PRED: u8 = 0;
+pub const II_V_PRED: u8 = 1;
+pub const II_H_PRED: u8 = 2;
+pub const II_SMOOTH_PRED: u8 = 3;
 pub const REF_CAT_LEVEL: i32 = 640;
 pub const MV_BORDER: i32 = 128;
 pub const CLASS0_SIZE: i32 = 2;
