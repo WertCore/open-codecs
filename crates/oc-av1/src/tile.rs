@@ -10,14 +10,389 @@ use crate::scans::*;
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
 use crate::tables::*;
-use crate::transform::{clip3, inv_2d, round2};
-use crate::FrameHeader;
+use crate::transform::{clip3, inv_2d, round2, round2_signed};
+use crate::frame::{FrameHeader, GM_IDENTITY, GM_TRANSLATION};
+
+fn reset_cdf_counts(cdf: &mut CdfContext) {
+    for i0 in 0..8 {
+        cdf.angle_delta[i0][7] = 0;
+    }
+    for i0 in 0..6 {
+        cdf.cfl_alpha[i0][16] = 0;
+    }
+    cdf.cfl_sign[8] = 0;
+    for i0 in 0..4 {
+        for i1 in 0..5 {
+            for i2 in 0..2 {
+                for i3 in 0..42 {
+                    cdf.coeff_base[i0][i1][i2][i3][4] = 0;
+                }
+            }
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..5 {
+            for i2 in 0..2 {
+                for i3 in 0..4 {
+                    cdf.coeff_base_eob[i0][i1][i2][i3][3] = 0;
+                }
+            }
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..5 {
+            for i2 in 0..2 {
+                for i3 in 0..21 {
+                    cdf.coeff_br[i0][i1][i2][i3][4] = 0;
+                }
+            }
+        }
+    }
+    for i0 in 0..3 {
+        for i1 in 0..2 {
+            cdf.comp_bwd_ref[i0][i1][2] = 0;
+        }
+    }
+    for i0 in 0..6 {
+        cdf.comp_group_idx[i0][2] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.comp_mode[i0][2] = 0;
+    }
+    for i0 in 0..3 {
+        for i1 in 0..3 {
+            cdf.comp_ref[i0][i1][2] = 0;
+        }
+    }
+    for i0 in 0..5 {
+        cdf.comp_ref_type[i0][2] = 0;
+    }
+    for i0 in 0..6 {
+        cdf.compound_idx[i0][2] = 0;
+    }
+    for i0 in 0..8 {
+        cdf.compound_mode[i0][8] = 0;
+    }
+    for i0 in 0..22 {
+        cdf.compound_type[i0][2] = 0;
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            for i2 in 0..3 {
+                cdf.dc_sign[i0][i1][i2][2] = 0;
+            }
+        }
+    }
+    cdf.delta_lf[4] = 0;
+    cdf.delta_q[4] = 0;
+    for i0 in 0..3 {
+        cdf.drl_mode[i0][2] = 0;
+    }
+    for i0 in 0..4 {
+        for i1 in 0..5 {
+            for i2 in 0..2 {
+                for i3 in 0..9 {
+                    cdf.eob_extra[i0][i1][i2][i3][2] = 0;
+                }
+            }
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            cdf.eob_pt_1024[i0][i1][11] = 0;
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            for i2 in 0..2 {
+                cdf.eob_pt_128[i0][i1][i2][8] = 0;
+            }
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            for i2 in 0..2 {
+                cdf.eob_pt_16[i0][i1][i2][5] = 0;
+            }
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            for i2 in 0..2 {
+                cdf.eob_pt_256[i0][i1][i2][9] = 0;
+            }
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            for i2 in 0..2 {
+                cdf.eob_pt_32[i0][i1][i2][6] = 0;
+            }
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            cdf.eob_pt_512[i0][i1][10] = 0;
+        }
+    }
+    for i0 in 0..4 {
+        for i1 in 0..2 {
+            for i2 in 0..2 {
+                cdf.eob_pt_64[i0][i1][i2][7] = 0;
+            }
+        }
+    }
+    for i0 in 0..22 {
+        cdf.filter_intra[i0][2] = 0;
+    }
+    cdf.filter_intra_mode[5] = 0;
+    for i0 in 0..3 {
+        cdf.inter_intra[i0][2] = 0;
+    }
+    for i0 in 0..3 {
+        cdf.inter_intra_mode[i0][4] = 0;
+    }
+    for i0 in 0..2 {
+        cdf.inter_tx_type_set1[i0][16] = 0;
+    }
+    cdf.inter_tx_type_set2[12] = 0;
+    for i0 in 0..4 {
+        cdf.inter_tx_type_set3[i0][2] = 0;
+    }
+    for i0 in 0..16 {
+        cdf.interp_filter[i0][3] = 0;
+    }
+    for i0 in 0..5 {
+        for i1 in 0..5 {
+            cdf.intra_frame_y_mode[i0][i1][13] = 0;
+        }
+    }
+    for i0 in 0..2 {
+        for i1 in 0..13 {
+            cdf.intra_tx_type_set1[i0][i1][7] = 0;
+        }
+    }
+    for i0 in 0..3 {
+        for i1 in 0..13 {
+            cdf.intra_tx_type_set2[i0][i1][5] = 0;
+        }
+    }
+    cdf.intrabc[2] = 0;
+    for i0 in 0..4 {
+        cdf.is_inter[i0][2] = 0;
+    }
+    for i0 in 0..22 {
+        cdf.motion_mode[i0][3] = 0;
+    }
+    for i0 in 0..2 {
+        for i1 in 0..10 {
+            cdf.mv_bit[i0][i1][2] = 0;
+        }
+    }
+    for i0 in 0..2 {
+        cdf.mv_class0_bit[i0][2] = 0;
+    }
+    for i0 in 0..2 {
+        for i1 in 0..2 {
+            cdf.mv_class0_fr[i0][i1][4] = 0;
+        }
+    }
+    for i0 in 0..2 {
+        cdf.mv_class0_hp[i0][2] = 0;
+    }
+    for i0 in 0..2 {
+        cdf.mv_class[i0][11] = 0;
+    }
+    for i0 in 0..2 {
+        cdf.mv_fr[i0][4] = 0;
+    }
+    for i0 in 0..2 {
+        cdf.mv_hp[i0][2] = 0;
+    }
+    cdf.mv_joint[4] = 0;
+    for i0 in 0..2 {
+        cdf.mv_sign[i0][2] = 0;
+    }
+    for i0 in 0..6 {
+        cdf.new_mv[i0][2] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_2_uv_color[i0][2] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_2_y_color[i0][2] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_3_uv_color[i0][3] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_3_y_color[i0][3] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_4_uv_color[i0][4] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_4_y_color[i0][4] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_5_uv_color[i0][5] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_5_y_color[i0][5] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_6_uv_color[i0][6] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_6_y_color[i0][6] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_7_uv_color[i0][7] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_7_y_color[i0][7] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_8_uv_color[i0][8] = 0;
+    }
+    for i0 in 0..5 {
+        cdf.palette_size_8_y_color[i0][8] = 0;
+    }
+    for i0 in 0..2 {
+        cdf.palette_uv_mode[i0][2] = 0;
+    }
+    for i0 in 0..7 {
+        cdf.palette_uv_size[i0][7] = 0;
+    }
+    for i0 in 0..7 {
+        for i1 in 0..3 {
+            cdf.palette_y_mode[i0][i1][2] = 0;
+        }
+    }
+    for i0 in 0..7 {
+        cdf.palette_y_size[i0][7] = 0;
+    }
+    for i0 in 0..4 {
+        cdf.partition_w128[i0][8] = 0;
+    }
+    for i0 in 0..4 {
+        cdf.partition_w16[i0][10] = 0;
+    }
+    for i0 in 0..4 {
+        cdf.partition_w32[i0][10] = 0;
+    }
+    for i0 in 0..4 {
+        cdf.partition_w64[i0][10] = 0;
+    }
+    for i0 in 0..4 {
+        cdf.partition_w8[i0][4] = 0;
+    }
+    for i0 in 0..6 {
+        cdf.ref_mv[i0][2] = 0;
+    }
+    cdf.restoration_type[3] = 0;
+    for i0 in 0..3 {
+        cdf.segment_id[i0][8] = 0;
+    }
+    for i0 in 0..3 {
+        cdf.segment_id_predicted[i0][2] = 0;
+    }
+    for i0 in 0..3 {
+        for i1 in 0..6 {
+            cdf.single_ref[i0][i1][2] = 0;
+        }
+    }
+    for i0 in 0..3 {
+        cdf.skip[i0][2] = 0;
+    }
+    for i0 in 0..3 {
+        cdf.skip_mode[i0][2] = 0;
+    }
+    for i0 in 0..3 {
+        cdf.tx_16x16[i0][3] = 0;
+    }
+    for i0 in 0..3 {
+        cdf.tx_32x32[i0][3] = 0;
+    }
+    for i0 in 0..3 {
+        cdf.tx_64x64[i0][3] = 0;
+    }
+    for i0 in 0..3 {
+        cdf.tx_8x8[i0][2] = 0;
+    }
+    for i0 in 0..4 {
+        for i1 in 0..5 {
+            for i2 in 0..13 {
+                cdf.txb_skip[i0][i1][i2][2] = 0;
+            }
+        }
+    }
+    for i0 in 0..21 {
+        cdf.txfm_split[i0][2] = 0;
+    }
+    for i0 in 0..3 {
+        for i1 in 0..3 {
+            cdf.uni_comp_ref[i0][i1][2] = 0;
+        }
+    }
+    for i0 in 0..22 {
+        cdf.use_obmc[i0][2] = 0;
+    }
+    cdf.use_sgrproj[2] = 0;
+    cdf.use_wiener[2] = 0;
+    for i0 in 0..13 {
+        cdf.uv_mode_cfl_allowed[i0][14] = 0;
+    }
+    for i0 in 0..13 {
+        cdf.uv_mode_cfl_not_allowed[i0][13] = 0;
+    }
+    for i0 in 0..22 {
+        cdf.wedge_index[i0][16] = 0;
+    }
+    for i0 in 0..22 {
+        cdf.wedge_inter_intra[i0][2] = 0;
+    }
+    for i0 in 0..4 {
+        cdf.y_mode[i0][13] = 0;
+    }
+    for i0 in 0..2 {
+        cdf.zero_mv[i0][2] = 0;
+    }
+}
 
 /// A decoded frame: the colour planes plus their luma dimensions.
 pub struct Decoded {
     pub planes: Planes,
     pub width: usize,
     pub height: usize,
+}
+
+/// A stored reference frame: post-filter coded-resolution planes plus the
+/// per-4x4 motion/segmentation fields and saved CDFs needed by later frames.
+#[derive(Clone)]
+pub struct RefFrameData {
+    pub planes: Planes,
+    pub mi_cols: usize,
+    pub mi_rows: usize,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub upscaled_width: u32,
+    pub order_hint: u32,
+    pub frame_id: u32,
+    pub segment_ids: Vec<u8>,
+    pub mv: Vec<[[i32; 2]; 2]>,
+    pub ref_frames_mv: Vec<[u8; 2]>,
+    pub y_modes: Vec<u8>,
+    pub comp_groups: Vec<u8>,
+    pub compound_idxs: Vec<u8>,
+    pub cdfs: CdfContext,
+    pub gm_params: [[i32; 6]; TOTAL_REFS_PER_FRAME],
+    pub seg_feature_enabled: [[bool; SEG_LVL_MAX]; MAX_SEGMENTS],
+    pub seg_feature_data: [[i32; SEG_LVL_MAX]; MAX_SEGMENTS],
+    pub saved_order_hints: [u32; TOTAL_REFS_PER_FRAME],
+    pub frame_type_code: u8,
+    pub render_width: u32,
+    pub render_height: u32,
 }
 
 const MAG_REF_OFFSET: [[[i32; 2]; 3]; 3] = [
@@ -83,6 +458,8 @@ pub struct TileDecoder<'a> {
     seq: SequenceHeader,
     hdr: FrameHeader,
     cdf: CdfContext,
+    frame_cdf: Box<CdfContext>,
+    motion_field: Vec<i32>,
     sd: SymbolDecoder<'a>,
     planes: Planes,
     /// Luma stride after superres upscaling (None before upscaling).
@@ -104,6 +481,29 @@ pub struct TileDecoder<'a> {
     uv_modes: Vec<u8>,
     mi_sizes: Vec<u8>,
     segment_ids: Vec<u8>,
+    /// Per-4x4 motion field (`Mv`, `RefFrames`, `CompGroupIdxs`,
+    /// `CompoundIdxs`), indexed by mi index.
+    mv: Vec<[[i32; 2]; 2]>,
+    ref_frames_mv: Vec<[u8; 2]>,
+    comp_groups: Vec<u8>,
+    compound_idxs: Vec<u8>,
+    interp_filters_mv: Vec<[u8; 2]>,
+    prev_segment_ids: Vec<u8>,
+    ref_frame: [u8; 2],
+    mv_cur: [[i32; 2]; 2],
+    interp_cur: [u8; 2],
+    comp_group_idx: u8,
+    compound_idx: u8,
+    above_ref_frame: [u8; 2],
+    left_ref_frame: [u8; 2],
+    ref_sign_bias: [bool; 8],
+    use_intrabc: bool,
+    is_compound: bool,
+    motion_mode: u8,
+    compound_type: u8,
+    interintra: bool,
+    /// Reference frames by buffer slot (only slots this frame references).
+    refs: Vec<Option<std::rc::Rc<RefFrameData>> >,
     skips: Vec<u8>,
     is_inters: Vec<u8>,
     skip_modes: Vec<u8>,
@@ -182,6 +582,227 @@ pub struct TileDecoder<'a> {
 
 const FRAME_LF_COUNT: usize = 4;
 
+#[derive(Clone, Copy)]
+struct MvStack {
+    mvs: [[[i32; 2]; 2]; MAX_REF_MV_STACK_SIZE],
+    weights: [i32; MAX_REF_MV_STACK_SIZE],
+    found: usize,
+    new_mv_count: i32,
+    global_mvs: [[i32; 2]; 2],
+    new_mv_ctx: usize,
+    ref_mv_ctx: usize,
+    zero_mv_ctx: usize,
+    drl_ctx: [usize; MAX_REF_MV_STACK_SIZE],
+}
+
+impl Default for MvStack {
+    fn default() -> Self {
+        Self {
+            mvs: [[[0; 2]; 2]; MAX_REF_MV_STACK_SIZE],
+            weights: [0; MAX_REF_MV_STACK_SIZE],
+            found: 0,
+            new_mv_count: 0,
+            global_mvs: [[0; 2]; 2],
+            new_mv_ctx: 0,
+            ref_mv_ctx: 0,
+            zero_mv_ctx: 0,
+            drl_ctx: [0; MAX_REF_MV_STACK_SIZE],
+        }
+    }
+}
+
+fn sort_mv_stack(st: &mut MvStack, start: usize, end_in: usize) {
+    let mut end = end_in;
+    while end > start {
+        let mut new_end = start;
+        for idx in (start + 1)..end {
+            if st.weights[idx - 1] < st.weights[idx] {
+                st.weights.swap(idx - 1, idx);
+                st.mvs.swap(idx - 1, idx);
+                new_end = idx;
+            }
+        }
+        end = new_end;
+    }
+}
+
+fn round2_signed_i64(x: i64, n: u32) -> i64 {
+    if n == 0 {
+        x
+    } else if x < 0 {
+        -(((-x) + (1i64 << (n - 1))) >> n)
+    } else {
+        (x + (1i64 << (n - 1))) >> n
+    }
+}
+
+/// `get_mv_projection()` (section 7.9.3).
+fn get_mv_projection(mv: [i32; 2], numerator: i32, denominator: i32) -> [i32; 2] {
+    let clipped_den = denominator.min(crate::constants::MAX_FRAME_DISTANCE);
+    let clipped_num = clip3(
+        -crate::constants::MAX_FRAME_DISTANCE,
+        crate::constants::MAX_FRAME_DISTANCE,
+        numerator,
+    );
+    let mult = if clipped_den >= 0 {
+        DIV_MULT[clipped_den as usize]
+    } else {
+        0
+    };
+    let mut out = [0i32; 2];
+    for i in 0..2 {
+        let scaled = round2_signed_i64(mv[i] as i64 * clipped_num as i64 * mult as i64, 14);
+        out[i] = clip3(-16383, 16383, scaled as i32);
+    }
+    out
+}
+
+/// `project()` helper of the get-block-position process (section 7.9.4).
+fn project_pos(
+    v8: i32,
+    delta: i32,
+    dst_sign: i32,
+    max8: i32,
+    max_off8: i32,
+    valid: &mut bool,
+) -> i32 {
+    let base8 = (v8 >> 3) << 3;
+    let offset8 = if delta >= 0 {
+        delta >> (3 + 1 + 2)
+    } else {
+        -((-delta) >> (3 + 1 + 2))
+    };
+    let v = v8 + dst_sign * offset8;
+    if v < 0 || v >= max8 || v < base8 - max_off8 || v >= base8 + 8 + max_off8 {
+        *valid = false;
+    }
+    v
+}
+
+/// Motion field estimation + projection processes (sections 7.9.1/7.9.2).
+/// Returns the flat MotionFieldMvs array indexed by
+/// ((ref * h8) + y8) * w8 * 2 + (x8 * 2) + comp, sentinel-filled.
+fn estimate_motion_field(
+    hdr: &FrameHeader,
+    refs: &[Option<std::rc::Rc<RefFrameData>>],
+    bits: u32,
+) -> Vec<i32> {
+    let w8 = (hdr.mi_cols >> 1) as i32;
+    let h8 = (hdr.mi_rows >> 1) as i32;
+    let mut field =
+        vec![-32768i32; TOTAL_REFS_PER_FRAME * (h8.max(0) as usize) * (w8.max(0) as usize) * 2];
+    if w8 <= 0 || h8 <= 0 {
+        return field;
+    }
+    let mut order_hints = [0u32; TOTAL_REFS_PER_FRAME];
+    for slot in LAST_FRAME..=ALTREF_FRAME {
+        let buf = hdr.ref_frame_idx[(slot - LAST_FRAME) as usize] as usize;
+        order_hints[slot as usize] = refs
+            .get(buf)
+            .and_then(|o| o.as_ref())
+            .map(|r| r.order_hint)
+            .unwrap_or(0);
+    }
+    let rel = |a: u32, b: u32| crate::frame::get_relative_dist(a, b, bits);
+    let project = |src: u8, dst_sign: i32, field: &mut [i32]| -> bool {
+        let src_idx = hdr.ref_frame_idx[(src - LAST_FRAME) as usize] as usize;
+        let Some(src_ref) = refs.get(src_idx).and_then(|o| o.as_ref()) else {
+            return false;
+        };
+        if src_ref.mi_cols != hdr.mi_cols
+            || src_ref.mi_rows != hdr.mi_rows
+            || src_ref.frame_type_code == KEY_FRAME
+            || src_ref.frame_type_code == INTRA_ONLY_FRAME
+        {
+            return false;
+        }
+        for y8 in 0..h8 {
+            for x8 in 0..w8 {
+                let row = 2 * y8 + 1;
+                let col = 2 * x8 + 1;
+                let idx = (row as usize) * hdr.mi_cols + col as usize;
+                let src_ref_frame = src_ref.ref_frames_mv[idx][0];
+                if src_ref_frame <= INTRA_FRAME {
+                    continue;
+                }
+                let ref_to_cur = rel(order_hints[src as usize], hdr.order_hint);
+                let ref_offset = rel(
+                    order_hints[src as usize],
+                    src_ref.saved_order_hints[src_ref_frame as usize],
+                );
+                let pos_valid0 = ref_to_cur.abs() <= MAX_FRAME_DISTANCE
+                    && ref_offset.abs() <= MAX_FRAME_DISTANCE
+                    && ref_offset > 0;
+                if !pos_valid0 {
+                    continue;
+                }
+                let mv = src_ref.mv[idx][0];
+                let proj_mv = get_mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                let mut valid = true;
+                let pos_y = project_pos(
+                    y8,
+                    proj_mv[0],
+                    dst_sign,
+                    hdr.mi_rows as i32 >> 1,
+                    MAX_OFFSET_HEIGHT,
+                    &mut valid,
+                );
+                let pos_x = project_pos(
+                    x8,
+                    proj_mv[1],
+                    dst_sign,
+                    hdr.mi_cols as i32 >> 1,
+                    MAX_OFFSET_WIDTH,
+                    &mut valid,
+                );
+                if !valid {
+                    continue;
+                }
+                for dst in LAST_FRAME..=ALTREF_FRAME {
+                    let ref_to_dst = rel(hdr.order_hint, order_hints[dst as usize]);
+                    let proj2 = get_mv_projection(mv, ref_to_dst, ref_offset);
+                    let fi = (((dst as usize) * (h8 as usize) + pos_y as usize) * (w8 as usize)
+                        + pos_x as usize)
+                        * 2;
+                    field[fi] = proj2[0];
+                    field[fi + 1] = proj2[1];
+                }
+            }
+        }
+        true
+    };
+    let last_idx = hdr.ref_frame_idx[0] as usize;
+    let last_alt_hint = refs
+        .get(last_idx)
+        .and_then(|o| o.as_ref())
+        .map(|r| r.saved_order_hints[ALTREF_FRAME as usize])
+        .unwrap_or(0);
+    let use_last = last_alt_hint != order_hints[GOLDEN_FRAME as usize];
+    if use_last {
+        let _ = project(LAST_FRAME, -1, &mut field);
+    }
+    let mut ref_stamp = MFMV_STACK_SIZE - 2;
+    if rel(order_hints[BWDREF_FRAME as usize], hdr.order_hint) > 0 {
+        if project(BWDREF_FRAME, 1, &mut field) {
+            ref_stamp -= 1;
+        }
+    }
+    if rel(order_hints[ALTREF2_FRAME as usize], hdr.order_hint) > 0 {
+        if project(ALTREF2_FRAME, 1, &mut field) {
+            ref_stamp -= 1;
+        }
+    }
+    if rel(order_hints[ALTREF_FRAME as usize], hdr.order_hint) > 0 && ref_stamp >= 0 {
+        if project(ALTREF_FRAME, 1, &mut field) {
+            ref_stamp -= 1;
+        }
+    }
+    if ref_stamp >= 0 {
+        let _ = project(LAST2_FRAME, -1, &mut field);
+    }
+    field
+}
+
 impl<'a> TileDecoder<'a> {
     pub fn new(
         seq: &SequenceHeader,
@@ -191,6 +812,7 @@ impl<'a> TileDecoder<'a> {
         mi_col_end: usize,
         mi_row_start: usize,
         mi_row_end: usize,
+        refs: Vec<Option<std::rc::Rc<RefFrameData>>>,
     ) -> Result<Self> {
         let mi_cols = hdr.mi_cols;
         let mi_rows = hdr.mi_rows;
@@ -227,10 +849,56 @@ impl<'a> TileDecoder<'a> {
             lr_sgr_set[p] = vec![0; units];
             lr_sgr_xqd[p] = vec![[0; 2]; units];
         }
+        let prev_segment_ids = if hdr.primary_ref_frame != PRIMARY_REF_NONE {
+            let buf = hdr.ref_frame_idx[hdr.primary_ref_frame as usize] as usize;
+            refs.get(buf)
+                .and_then(|o| o.as_ref())
+                .map(|r| r.segment_ids.clone())
+                .unwrap_or_else(|| vec![0; n])
+        } else {
+            vec![0; n]
+        };
+        let mut ref_sign_bias = [false; 8];
+        for slot in LAST_FRAME..=ALTREF_FRAME {
+            let buf = hdr.ref_frame_idx[(slot - LAST_FRAME) as usize] as usize;
+            let hint = refs
+                .get(buf)
+                .and_then(|o| o.as_ref())
+                .map(|r| r.order_hint)
+                .unwrap_or(0);
+            ref_sign_bias[slot as usize] = crate::frame::get_relative_dist(
+                hint,
+                hdr.order_hint,
+                seq.order_hint_bits as u32,
+            ) > 0;
+        }
+        // Section 5.11: when primary_ref_frame is set, the frame CDFs are
+        // loaded from the saved context of that reference buffer (with
+        // adaptation counts reset); otherwise the defaults are used.
+        let initial_cdf = if hdr.primary_ref_frame != PRIMARY_REF_NONE {
+            let buf = hdr.ref_frame_idx[hdr.primary_ref_frame as usize] as usize;
+            refs.get(buf)
+                .and_then(|o| o.as_ref())
+                .map(|r| {
+                    let mut c = r.cdfs.clone();
+                    reset_cdf_counts(&mut c);
+                    c
+                })
+                .unwrap_or_default()
+        } else {
+            CdfContext::default()
+        };
+        let motion_field = if hdr.use_ref_frame_mvs {
+            estimate_motion_field(hdr, &refs, seq.order_hint_bits as u32)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             seq: seq.clone(),
             hdr: hdr.clone(),
-            cdf: CdfContext::default(),
+            cdf: initial_cdf.clone(),
+            frame_cdf: Box::new(initial_cdf),
+            motion_field,
             sd,
             planes: [
                 vec![0u16; luma_w * luma_h],
@@ -251,6 +919,26 @@ impl<'a> TileDecoder<'a> {
             uv_modes: vec![0; n],
             mi_sizes: vec![0; n],
             segment_ids: vec![0; n],
+            mv: vec![[[0; 2]; 2]; n],
+            ref_frames_mv: vec![[INTRA_FRAME, NONE_REF_FRAME]; n],
+            comp_groups: vec![0; n],
+            compound_idxs: vec![1; n],
+            refs,
+            interp_filters_mv: vec![[0; 2]; n],
+            prev_segment_ids,
+            ref_frame: [INTRA_FRAME, NONE_REF_FRAME],
+            mv_cur: [[0; 2]; 2],
+            interp_cur: [0; 2],
+            comp_group_idx: 0,
+            compound_idx: 1,
+            above_ref_frame: [INTRA_FRAME, NONE_REF_FRAME],
+            left_ref_frame: [INTRA_FRAME, NONE_REF_FRAME],
+            ref_sign_bias,
+            use_intrabc: false,
+            is_compound: false,
+            motion_mode: 0,
+            compound_type: 0,
+            interintra: false,
             skips: vec![0; n],
             is_inters: vec![0; n],
             skip_modes: vec![0; n],
@@ -413,6 +1101,9 @@ impl<'a> TileDecoder<'a> {
 
     fn reset_block_context(&mut self, bw4: usize, bh4: usize) {
         for plane in 0..self.num_planes() {
+            if plane > 0 && !self.has_chroma {
+                continue;
+            }
             let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
             let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
             for i in (self.mi_col >> subx)..((self.mi_col + bw4) >> subx) {
@@ -708,8 +1399,15 @@ impl<'a> TileDecoder<'a> {
                 }
                 let idx = (r + y) * self.mi_cols + (c + x);
                 self.y_modes[idx] = self.y_mode as u8;
-                if self.has_chroma {
+                if self.ref_frame[0] == INTRA_FRAME && self.has_chroma {
                     self.uv_modes[idx] = self.uv_mode as u8;
+                }
+                self.ref_frames_mv[idx] = self.ref_frame;
+                if self.is_inter {
+                    self.comp_groups[idx] = self.comp_group_idx;
+                    self.compound_idxs[idx] = self.compound_idx;
+                    self.interp_filters_mv[idx] = self.interp_cur;
+                    self.mv[idx] = self.mv_cur;
                 }
                 let _ = is_compound;
             }
@@ -824,8 +1522,20 @@ impl<'a> TileDecoder<'a> {
     // ---- mode info --------------------------------------------------------
 
     fn mode_info(&mut self) -> Result<()> {
-        // FrameIsIntra for the keyframe path.
-        self.intra_frame_mode_info()
+        if self.hdr.frame_type.is_intra() {
+            self.intra_frame_mode_info()
+        } else {
+            self.inter_frame_mode_info()
+        }
+    }
+
+    fn intra_mode_ctx(mode: u8) -> usize {
+        let m = mode as usize;
+        if m < INTRA_MODE_CONTEXT.len() {
+            INTRA_MODE_CONTEXT[m] as usize
+        } else {
+            0
+        }
     }
 
     fn intra_frame_mode_info(&mut self) -> Result<()> {
@@ -850,22 +1560,30 @@ impl<'a> TileDecoder<'a> {
         if use_intrabc {
             return Err(Error::Unsupported("intrabc is not implemented"));
         }
+        self.intra_block_mode_info()
+    }
+
+    fn intra_block_mode_info(&mut self) -> Result<()> {
         self.is_inter = false;
+        self.ref_frame = [INTRA_FRAME, NONE_REF_FRAME];
+        self.mv_cur = [[0; 2]; 2];
         let abovemode = if self.avail_u {
-            INTRA_MODE_CONTEXT[self.y_modes[(self.mi_row - 1) * self.mi_cols + self.mi_col] as usize]
-                as usize
+            Self::intra_mode_ctx(self.y_modes[(self.mi_row - 1) * self.mi_cols + self.mi_col])
         } else {
             INTRA_MODE_CONTEXT[DC_PRED] as usize
         };
         let leftmode = if self.avail_l {
-            INTRA_MODE_CONTEXT[self.y_modes[self.mi_row * self.mi_cols + self.mi_col - 1] as usize]
-                as usize
+            Self::intra_mode_ctx(self.y_modes[self.mi_row * self.mi_cols + self.mi_col - 1])
         } else {
             INTRA_MODE_CONTEXT[DC_PRED] as usize
         };
-        let sym = self
-            .sd
-            .read_symbol(&mut self.cdf.intra_frame_y_mode[abovemode][leftmode]);
+        let sym = if self.hdr.frame_type.is_intra() {
+            self.sd
+                .read_symbol(&mut self.cdf.intra_frame_y_mode[abovemode][leftmode])
+        } else {
+            let ctx = size_group(self.mi_size);
+            self.sd.read_symbol(&mut self.cdf.y_mode[ctx])
+        };
         self.y_mode = sym as usize;
         self.intra_angle_info_y()?;
         if self.has_chroma {
@@ -901,9 +1619,12 @@ impl<'a> TileDecoder<'a> {
 
     fn intra_segment_id(&mut self) {
         self.lossless = self.hdr.all_lossless;
+        self.segment_id = self.read_segment_id_value();
+    }
+
+    fn read_segment_id_value(&mut self) -> usize {
         if !self.hdr.segmentation_enabled {
-            self.segment_id = 0;
-            return;
+            return 0;
         }
         let prev_ul: i32 = if self.avail_u && self.avail_l {
             self.segment_ids[(self.mi_row - 1) * self.mi_cols + self.mi_col - 1] as i32
@@ -930,8 +1651,7 @@ impl<'a> TileDecoder<'a> {
             prev_l
         };
         if self.skip {
-            self.segment_id = pred as usize;
-            return;
+            return pred as usize;
         }
         let ctx = if prev_ul < 0 {
             0
@@ -944,7 +1664,1028 @@ impl<'a> TileDecoder<'a> {
         };
         let diff = self.sd.read_symbol(&mut self.cdf.segment_id[ctx]) as i32;
         let max = self.hdr.last_active_seg_id as i32 + 1;
-        self.segment_id = neg_deinterleave(diff, pred, max) as usize;
+        neg_deinterleave(diff, pred, max) as usize
+    }
+
+    fn get_segment_id_pred(&self) -> usize {
+        let bw4v = bw4(self.mi_size);
+        let bh4v = bh4(self.mi_size);
+        let xmis = bw4v.min(self.mi_cols - self.mi_col);
+        let ymis = bh4v.min(self.mi_rows - self.mi_row);
+        let mut seg = 7usize;
+        for y in 0..ymis {
+            for x in 0..xmis {
+                seg = seg.min(
+                    self.prev_segment_ids[(self.mi_row + y) * self.mi_cols + self.mi_col + x]
+                        as usize,
+                );
+            }
+        }
+        seg
+    }
+
+    fn set_seg_pred_contexts(&mut self, v: i32) {
+        for i in 0..bw4(self.mi_size) {
+            let c = self.mi_col + i;
+            if c < self.mi_cols {
+                self.above_seg_pred[c] = v;
+            }
+        }
+        for i in 0..bh4(self.mi_size) {
+            let r = self.mi_row + i;
+            if r < self.mi_rows {
+                self.left_seg_pred[r] = v;
+            }
+        }
+    }
+
+    fn inter_segment_id(&mut self, pre_skip: bool) {
+        self.segment_id = 0;
+        if !self.hdr.segmentation_enabled {
+            return;
+        }
+        let predicted = self.get_segment_id_pred();
+        if !self.hdr.seg_update_map {
+            self.segment_id = predicted;
+            return;
+        }
+        if pre_skip && !self.hdr.seg_id_pre_skip {
+            self.segment_id = 0;
+            return;
+        }
+        if !pre_skip && self.skip {
+            self.set_seg_pred_contexts(0);
+            self.segment_id = self.read_segment_id_value();
+            return;
+        }
+        if self.hdr.seg_temporal_update {
+            let ctx = (self.left_seg_pred[self.mi_row] + self.above_seg_pred[self.mi_col]) as usize;
+            let pred_flag = self.sd.read_symbol(&mut self.cdf.segment_id_predicted[ctx]);
+            self.segment_id = if pred_flag != 0 {
+                predicted
+            } else {
+                self.read_segment_id_value()
+            };
+            self.set_seg_pred_contexts(pred_flag as i32);
+        } else {
+            self.segment_id = self.read_segment_id_value();
+        }
+    }
+
+    fn lossless_for_segment(&self, seg: usize) -> bool {
+        let mut qindex = self.hdr.base_q_idx as i32;
+        if self.seg_feature_active_idx(seg, SEG_LVL_ALT_Q) {
+            qindex += self.hdr.seg_feature_data[seg][SEG_LVL_ALT_Q];
+        }
+        clip3(0, 255, qindex) == 0
+            && self.hdr.delta_q_y_dc == 0
+            && self.hdr.delta_q_u_dc == 0
+            && self.hdr.delta_q_u_ac == 0
+            && self.hdr.delta_q_v_dc == 0
+            && self.hdr.delta_q_v_ac == 0
+    }
+
+    fn read_skip_mode(&mut self) {
+        self.skip_mode = false;
+        if self.seg_feature_active_idx(self.segment_id, SEG_LVL_SKIP)
+            || self.seg_feature_active_idx(self.segment_id, SEG_LVL_REF_FRAME)
+            || self.seg_feature_active_idx(self.segment_id, SEG_LVL_GLOBALMV)
+            || !self.hdr.skip_mode_present
+            || block_w(self.mi_size) < 8
+            || block_h(self.mi_size) < 8
+        {
+            return;
+        }
+        let mut ctx = 0usize;
+        if self.avail_u {
+            ctx += self.skip_modes[(self.mi_row - 1) * self.mi_cols + self.mi_col] as usize;
+        }
+        if self.avail_l {
+            ctx += self.skip_modes[self.mi_row * self.mi_cols + self.mi_col - 1] as usize;
+        }
+        self.skip_mode = self.sd.read_symbol(&mut self.cdf.skip_mode[ctx]) != 0;
+    }
+
+    fn read_is_inter(&mut self) {
+        if self.skip_mode {
+            self.is_inter = true;
+            return;
+        }
+        if self.seg_feature_active_idx(self.segment_id, SEG_LVL_REF_FRAME) {
+            self.is_inter =
+                self.hdr.seg_feature_data[self.segment_id][SEG_LVL_REF_FRAME] != INTRA_FRAME as i32;
+            return;
+        }
+        if self.seg_feature_active_idx(self.segment_id, SEG_LVL_GLOBALMV) {
+            self.is_inter = true;
+            return;
+        }
+        let left_intra = self.left_ref_frame[0] <= INTRA_FRAME;
+        let above_intra = self.above_ref_frame[0] <= INTRA_FRAME;
+        let ctx = if self.avail_u && self.avail_l {
+            if left_intra && above_intra {
+                3
+            } else {
+                (left_intra || above_intra) as usize
+            }
+        } else if self.avail_u || self.avail_l {
+            2 * (if self.avail_u { above_intra } else { left_intra }) as usize
+        } else {
+            0
+        };
+        self.is_inter = self.sd.read_symbol(&mut self.cdf.is_inter[ctx]) != 0;
+    }
+
+    fn inter_frame_mode_info(&mut self) -> Result<()> {
+        self.use_intrabc = false;
+        self.left_ref_frame = if self.avail_l {
+            self.ref_frames_mv[self.mi_row * self.mi_cols + self.mi_col - 1]
+        } else {
+            [INTRA_FRAME, NONE_REF_FRAME]
+        };
+        self.above_ref_frame = if self.avail_u {
+            self.ref_frames_mv[(self.mi_row - 1) * self.mi_cols + self.mi_col]
+        } else {
+            [INTRA_FRAME, NONE_REF_FRAME]
+        };
+        self.skip = false;
+        self.inter_segment_id(true);
+        self.read_skip_mode();
+        if self.skip_mode {
+            self.skip = true;
+        } else {
+            self.read_skip()?;
+        }
+        if !self.hdr.seg_id_pre_skip {
+            self.inter_segment_id(false);
+        }
+        self.lossless = self.lossless_for_segment(self.segment_id);
+        self.read_cdef()?;
+        self.read_delta_qindex()?;
+        self.read_delta_lf()?;
+        self.read_deltas = false;
+        self.read_is_inter();
+        if self.is_inter {
+            self.inter_block_mode_info()
+        } else {
+            self.intra_block_mode_info()
+        }
+    }
+
+    fn count_refs(&self, frame_type: u8) -> usize {
+        let mut c = 0usize;
+        if self.avail_u {
+            if self.above_ref_frame[0] == frame_type { c += 1; }
+            if self.above_ref_frame[1] == frame_type { c += 1; }
+        }
+        if self.avail_l {
+            if self.left_ref_frame[0] == frame_type { c += 1; }
+            if self.left_ref_frame[1] == frame_type { c += 1; }
+        }
+        c
+    }
+
+    fn ref_count_ctx(a: usize, b: usize) -> usize {
+        if a < b { 0 } else if a == b { 1 } else { 2 }
+    }
+
+    fn check_backward(ref_frame: u8) -> bool {
+        ref_frame >= BWDREF_FRAME && ref_frame <= ALTREF_FRAME
+    }
+
+    fn comp_mode_ctx(&self) -> usize {
+        let above_single = self.above_ref_frame[1] == NONE_REF_FRAME
+            || self.above_ref_frame[1] <= INTRA_FRAME;
+        let left_single = self.left_ref_frame[1] == NONE_REF_FRAME
+            || self.left_ref_frame[1] <= INTRA_FRAME;
+        let above_intra = self.above_ref_frame[0] <= INTRA_FRAME;
+        let left_intra = self.left_ref_frame[0] <= INTRA_FRAME;
+        if self.avail_u && self.avail_l {
+            if above_single && left_single {
+                (Self::check_backward(self.above_ref_frame[0])
+                    ^ Self::check_backward(self.left_ref_frame[0])) as usize
+            } else if above_single {
+                2 + (Self::check_backward(self.above_ref_frame[0]) || above_intra) as usize
+            } else if left_single {
+                2 + (Self::check_backward(self.left_ref_frame[0]) || left_intra) as usize
+            } else {
+                4
+            }
+        } else if self.avail_u {
+            if above_single {
+                Self::check_backward(self.above_ref_frame[0]) as usize
+            } else {
+                3
+            }
+        } else if self.avail_l {
+            if left_single {
+                Self::check_backward(self.left_ref_frame[0]) as usize
+            } else {
+                3
+            }
+        } else {
+            1
+        }
+    }
+
+    fn read_ref_frames(&mut self) -> Result<()> {
+        if self.skip_mode {
+            self.ref_frame = self.hdr.skip_mode_frame;
+            return Ok(());
+        }
+        if self.seg_feature_active_idx(self.segment_id, SEG_LVL_REF_FRAME) {
+            self.ref_frame = [
+                self.hdr.seg_feature_data[self.segment_id][SEG_LVL_REF_FRAME] as u8,
+                NONE_REF_FRAME,
+            ];
+            return Ok(());
+        }
+        if self.seg_feature_active_idx(self.segment_id, SEG_LVL_SKIP)
+            || self.seg_feature_active_idx(self.segment_id, SEG_LVL_GLOBALMV)
+        {
+            self.ref_frame = [LAST_FRAME, NONE_REF_FRAME];
+            return Ok(());
+        }
+        let bw4v = bw4(self.mi_size);
+        let bh4v = bh4(self.mi_size);
+        let comp_mode = if self.hdr.reference_select && bw4v.min(bh4v) >= 2 {
+            let ctx = self.comp_mode_ctx();
+            let v = self.sd.read_symbol(&mut self.cdf.comp_mode[ctx]);
+            v
+        } else {
+            0
+        };
+        if comp_mode != 0 {
+            return Err(Error::Unsupported("compound prediction is not implemented"));
+        }
+        // Single-reference tree (section 5.11.24).
+        let ctx_p1 = Self::ref_count_ctx(
+            self.count_refs(LAST_FRAME)
+                + self.count_refs(LAST2_FRAME)
+                + self.count_refs(LAST3_FRAME)
+                + self.count_refs(GOLDEN_FRAME),
+            self.count_refs(BWDREF_FRAME)
+                + self.count_refs(ALTREF2_FRAME)
+                + self.count_refs(ALTREF_FRAME),
+        );
+        let p1 = self.sd.read_symbol(&mut self.cdf.single_ref[ctx_p1][0]);
+        let r = if p1 != 0 {
+            let ctx_p2 = Self::ref_count_ctx(
+                self.count_refs(BWDREF_FRAME) + self.count_refs(ALTREF2_FRAME),
+                self.count_refs(ALTREF_FRAME),
+            );
+            let p2 = self.sd.read_symbol(&mut self.cdf.single_ref[ctx_p2][1]);
+            if p2 == 0 {
+                let ctx_p6 = Self::ref_count_ctx(
+                    self.count_refs(BWDREF_FRAME),
+                    self.count_refs(ALTREF2_FRAME),
+                );
+                let p6 = self.sd.read_symbol(&mut self.cdf.single_ref[ctx_p6][5]);
+                if p6 != 0 { ALTREF2_FRAME } else { BWDREF_FRAME }
+            } else {
+                ALTREF_FRAME
+            }
+        } else {
+            let ctx_p3 = Self::ref_count_ctx(
+                self.count_refs(LAST_FRAME) + self.count_refs(LAST2_FRAME),
+                self.count_refs(LAST3_FRAME) + self.count_refs(GOLDEN_FRAME),
+            );
+            let p3 = self.sd.read_symbol(&mut self.cdf.single_ref[ctx_p3][2]);
+            if p3 != 0 {
+                let ctx_p5 = Self::ref_count_ctx(
+                    self.count_refs(LAST3_FRAME),
+                    self.count_refs(GOLDEN_FRAME),
+                );
+                let p5 = self.sd.read_symbol(&mut self.cdf.single_ref[ctx_p5][4]);
+                if p5 != 0 { GOLDEN_FRAME } else { LAST3_FRAME }
+            } else {
+                let ctx_p4 = Self::ref_count_ctx(
+                    self.count_refs(LAST_FRAME),
+                    self.count_refs(LAST2_FRAME),
+                );
+                let p4 = self.sd.read_symbol(&mut self.cdf.single_ref[ctx_p4][3]);
+                if p4 != 0 { LAST2_FRAME } else { LAST_FRAME }
+            }
+        };
+        self.ref_frame = [r, NONE_REF_FRAME];
+        Ok(())
+    }
+
+    fn clamp_mv_row(&self, mvec: i32, border: i32) -> i32 {
+        let bh4v = bh4(self.mi_size) as i32;
+        let to_top = -((self.mi_row as i32 * MI_SIZE as i32) * 8);
+        let to_bottom = ((self.mi_rows as i32 - bh4v - self.mi_row as i32) * MI_SIZE as i32) * 8;
+        clip3(to_top - border, to_bottom + border, mvec)
+    }
+
+    fn clamp_mv_col(&self, mvec: i32, border: i32) -> i32 {
+        let bw4v = bw4(self.mi_size) as i32;
+        let to_left = -((self.mi_col as i32 * MI_SIZE as i32) * 8);
+        let to_right = ((self.mi_cols as i32 - bw4v - self.mi_col as i32) * MI_SIZE as i32) * 8;
+        clip3(to_left - border, to_right + border, mvec)
+    }
+
+    fn lower_precision(&self, mv: &mut [i32; 2]) {
+        if self.hdr.allow_high_precision_mv {
+            return;
+        }
+        for c in 0..2 {
+            if self.hdr.force_integer_mv {
+                let a = mv[c].abs();
+                let ai = (a + 3) >> 3;
+                mv[c] = if mv[c] > 0 { ai << 3 } else { -(ai << 3) };
+            } else if mv[c] & 1 != 0 {
+                if mv[c] > 0 {
+                    mv[c] -= 1;
+                } else {
+                    mv[c] += 1;
+                }
+            }
+        }
+    }
+
+    fn setup_global_mv(&self, ref_list: usize) -> [i32; 2] {
+        let r = self.ref_frame[ref_list];
+        if r == INTRA_FRAME {
+            return [0, 0];
+        }
+        let ty = self.hdr.gm_type[r as usize];
+        if ty == GM_IDENTITY {
+            return [0, 0];
+        }
+        let gm = self.hdr.gm_params[r as usize];
+        let bw_ = block_w(self.mi_size) as i32;
+        let bh_ = block_h(self.mi_size) as i32;
+        let mut mv = if ty == GM_TRANSLATION {
+            [
+                gm[0] >> (WARPEDMODEL_PREC_BITS - 3),
+                gm[1] >> (WARPEDMODEL_PREC_BITS - 3),
+            ]
+        } else {
+            let x = self.mi_col as i32 * MI_SIZE as i32 + bw_ / 2 - 1;
+            let y = self.mi_row as i32 * MI_SIZE as i32 + bh_ / 2 - 1;
+            let xc = (gm[2] - (1 << WARPEDMODEL_PREC_BITS)) * x + gm[3] * y + gm[0];
+            let yc = gm[4] * x + (gm[5] - (1 << WARPEDMODEL_PREC_BITS)) * y + gm[1];
+            if self.hdr.allow_high_precision_mv {
+                [
+                    round2_signed(yc, WARPEDMODEL_PREC_BITS - 3),
+                    round2_signed(xc, WARPEDMODEL_PREC_BITS - 3),
+                ]
+            } else {
+                [
+                    round2_signed(yc, WARPEDMODEL_PREC_BITS - 2) * 2,
+                    round2_signed(xc, WARPEDMODEL_PREC_BITS - 2) * 2,
+                ]
+            }
+        };
+        self.lower_precision(&mut mv);
+        mv
+    }
+
+    fn search_stack(
+        &mut self,
+        st: &mut MvStack,
+        mv_row: usize,
+        mv_col: usize,
+        weight: i32,
+        cand_list: usize,
+        found_match: &mut bool,
+    ) {
+        let idx = mv_row * self.mi_cols + mv_col;
+        let cand_mode = self.y_modes[idx] as usize;
+        let large = block_w(self.mi_sizes[idx] as usize).min(block_h(self.mi_sizes[idx] as usize)) >= 8;
+        let mut cand_mv = if (cand_mode == GLOBALMV || cand_mode == 28)
+            && self.hdr.gm_type[self.ref_frame[0] as usize] > GM_TRANSLATION
+            && large
+        {
+            st.global_mvs[0]
+        } else {
+            self.mv[idx][cand_list]
+        };
+        self.lower_precision(&mut cand_mv);
+        if cand_mode == NEWMV {
+            st.new_mv_count += 1;
+        }
+        *found_match = true;
+        for i in 0..st.found {
+            if st.mvs[i][0] == cand_mv {
+                st.weights[i] += weight;
+                return;
+            }
+        }
+        if st.found < MAX_REF_MV_STACK_SIZE {
+            st.mvs[st.found][0] = cand_mv;
+            st.weights[st.found] = weight;
+            st.found += 1;
+        }
+    }
+
+    fn add_ref_mv_candidate(
+        &mut self,
+        st: &mut MvStack,
+        mv_row: usize,
+        mv_col: usize,
+        weight: i32,
+        found_match: &mut bool,
+    ) {
+        let idx = mv_row * self.mi_cols + mv_col;
+        if self.is_inters[idx] == 0 {
+            return;
+        }
+        for cand_list in 0..2 {
+            if self.ref_frames_mv[idx][cand_list] == self.ref_frame[0] {
+                self.search_stack(st, mv_row, mv_col, weight, cand_list, found_match);
+            }
+        }
+    }
+
+    fn scan_row(&mut self, st: &mut MvStack, delta_row_in: i32, found_match: &mut bool) {
+        let bw4v = bw4(self.mi_size) as i32;
+        let end4 = bw4v.min(self.mi_cols as i32 - self.mi_col as i32).min(16);
+        let (mut delta_row, mut delta_col) = (delta_row_in, 0i32);
+        if delta_row.abs() > 1 {
+            delta_row += (self.mi_row & 1) as i32;
+            delta_col = 1 - (self.mi_col & 1) as i32;
+        }
+        let use_step16 = bw4v >= 16;
+        let mut i = 0i32;
+        while i < end4 {
+            let mv_row = self.mi_row as i32 + delta_row;
+            let mv_col = self.mi_col as i32 + delta_col + i;
+            if !self.is_inside(mv_row, mv_col) {
+                break;
+            }
+            let (mr, mc) = (mv_row as usize, mv_col as usize);
+            let mut len = bw4v.min(
+                bw4(self.mi_sizes[mr * self.mi_cols + mc] as usize) as i32,
+            );
+            if delta_row.abs() > 1 {
+                len = len.max(2);
+            }
+            if use_step16 {
+                len = len.max(4);
+            }
+            let weight = len * 2;
+            self.add_ref_mv_candidate(st, mr, mc, weight, found_match);
+            i += len;
+        }
+    }
+
+    fn scan_col(&mut self, st: &mut MvStack, delta_col_in: i32, found_match: &mut bool) {
+        let bh4v = bh4(self.mi_size) as i32;
+        let end4 = bh4v.min(self.mi_rows as i32 - self.mi_row as i32).min(16);
+        let (mut delta_row, mut delta_col) = (0i32, delta_col_in);
+        if delta_col.abs() > 1 {
+            delta_row = 1 - (self.mi_row & 1) as i32;
+            delta_col += (self.mi_col & 1) as i32;
+        }
+        let use_step16 = bh4v >= 16;
+        let mut i = 0i32;
+        while i < end4 {
+            let mv_row = self.mi_row as i32 + delta_row + i;
+            let mv_col = self.mi_col as i32 + delta_col;
+            if !self.is_inside(mv_row, mv_col) {
+                break;
+            }
+            let (mr, mc) = (mv_row as usize, mv_col as usize);
+            let mut len = bh4v.min(
+                bh4(self.mi_sizes[mr * self.mi_cols + mc] as usize) as i32,
+            );
+            if delta_col.abs() > 1 {
+                len = len.max(2);
+            }
+            if use_step16 {
+                len = len.max(4);
+            }
+            let weight = len * 2;
+            self.add_ref_mv_candidate(st, mr, mc, weight, found_match);
+            i += len;
+        }
+    }
+
+    fn scan_point(&mut self, st: &mut MvStack, delta_row: i32, delta_col: i32, found_match: &mut bool) {
+        let mv_row = self.mi_row as i32 + delta_row;
+        let mv_col = self.mi_col as i32 + delta_col;
+        if self.is_inside(mv_row, mv_col) {
+            self.add_ref_mv_candidate(st, mv_row as usize, mv_col as usize, 4, found_match);
+        }
+    }
+
+    fn add_extra_mv_candidate(&mut self, st: &mut MvStack, mv_row: usize, mv_col: usize) {
+        let idx = mv_row * self.mi_cols + mv_col;
+        for cand_list in 0..2 {
+            let cand_ref = self.ref_frames_mv[idx][cand_list];
+            if cand_ref > INTRA_FRAME && cand_ref != NONE_REF_FRAME {
+                let mut cand_mv = self.mv[idx][cand_list];
+                if self.ref_sign_bias[cand_ref as usize]
+                    != self.ref_sign_bias[self.ref_frame[0] as usize]
+                {
+                    cand_mv[0] *= -1;
+                    cand_mv[1] *= -1;
+                }
+                if !st.mvs[..st.found].iter().any(|m| m[0] == cand_mv)
+                    && st.found < MAX_REF_MV_STACK_SIZE
+                {
+                    st.mvs[st.found][0] = cand_mv;
+                    st.weights[st.found] = 2;
+                    st.found += 1;
+                }
+            }
+        }
+    }
+
+    /// Temporal scan process (section 7.10.2.5), single-reference form.
+    fn temporal_scan(&mut self, st: &mut MvStack) {
+        let bw4v = bw4(self.mi_size);
+        let bh4v = bh4(self.mi_size);
+        let step_w = if bw4v >= 16 { 4 } else { 2 };
+        let step_h = if bh4v >= 16 { 4 } else { 2 };
+        let mut dr = 0usize;
+        while dr < bh4v.min(16) {
+            let mut dc = 0usize;
+            while dc < bw4v.min(16) {
+                self.add_tpl_ref_mv(st, dr as i32, dc as i32);
+                dc += step_w;
+            }
+            dr += step_h;
+        }
+        let allow_ext = bh4v >= 2 && bh4v < 16 && bw4v >= 2 && bw4v < 16;
+        if allow_ext {
+            let sb_mask = (self.sb_size4 - 1) as i32;
+            for &(dr, dc) in &[
+                (bh4v as i32, -2),
+                (bh4v as i32, bw4v as i32),
+                (bh4v as i32 - 2, bw4v as i32),
+            ] {
+                let row = (self.mi_row as i32 & sb_mask) + dr;
+                let col = (self.mi_col as i32 & sb_mask) + dc;
+                let lim = self.sb_size4 as i32;
+                if row >= 0 && row < lim && col >= 0 && col < lim {
+                    self.add_tpl_ref_mv(st, dr, dc);
+                }
+            }
+        }
+    }
+
+    /// Temporal sample process (section 7.10.2.6), single-reference form.
+    fn add_tpl_ref_mv(&mut self, st: &mut MvStack, delta_row: i32, delta_col: i32) {
+        let mv_row = (self.mi_row as i32 + delta_row) | 1;
+        let mv_col = (self.mi_col as i32 + delta_col) | 1;
+        if !self.is_inside(mv_row, mv_col) {
+            return;
+        }
+        let x8 = (mv_col >> 1) as usize;
+        let y8 = (mv_row >> 1) as usize;
+        if delta_row == 0 && delta_col == 0 {
+            st.zero_mv_ctx = 1;
+        }
+        let w8 = self.mi_cols >> 1;
+        let fi = (((self.ref_frame[0] as usize) * (self.mi_rows >> 1) + y8) * w8 + x8) * 2;
+        if fi + 1 >= self.motion_field.len() {
+            return;
+        }
+        let mut cand = [self.motion_field[fi], self.motion_field[fi + 1]];
+        if cand[0] == -32768 {
+            return;
+        }
+        self.lower_precision(&mut cand);
+        if delta_row == 0 && delta_col == 0 {
+            let g = st.global_mvs[0];
+            st.zero_mv_ctx = if (cand[0] - g[0]).abs() >= 16 || (cand[1] - g[1]).abs() >= 16 {
+                1
+            } else {
+                0
+            };
+        }
+        for idx in 0..st.found {
+            if st.mvs[idx][0] == cand {
+                st.weights[idx] += 2;
+                return;
+            }
+        }
+        if st.found < MAX_REF_MV_STACK_SIZE {
+            st.mvs[st.found][0] = cand;
+            st.weights[st.found] = 2;
+            st.found += 1;
+        }
+    }
+
+    fn find_mv_stack(&mut self) -> Result<MvStack> {
+        let bw4v = bw4(self.mi_size);
+        let bh4v = bh4(self.mi_size);
+        let mut st = MvStack::default();
+        st.global_mvs[0] = self.setup_global_mv(0);
+        let mut found_match = false;
+        self.scan_row(&mut st, -1, &mut found_match);
+        let mut found_above = found_match as i32;
+        found_match = false;
+        self.scan_col(&mut st, -1, &mut found_match);
+        let mut found_left = found_match as i32;
+        found_match = false;
+        if bw4v.max(bh4v) <= 16 {
+            self.scan_point(&mut st, -1, bw4v as i32, &mut found_match);
+            if found_match {
+                found_above = 1;
+            }
+            found_match = false;
+        }
+        let close_matches = found_above + found_left;
+        let num_nearest = st.found;
+        let num_new = st.new_mv_count;
+        if num_nearest > 0 {
+            for w in st.weights[..num_nearest].iter_mut() {
+                *w += REF_CAT_LEVEL;
+            }
+        }
+        st.zero_mv_ctx = 0;
+        if self.hdr.use_ref_frame_mvs {
+            self.temporal_scan(&mut st);
+        }
+        self.scan_point(&mut st, -1, -1, &mut found_match);
+        if found_match {
+            found_above = 1;
+        }
+        found_match = false;
+        self.scan_row(&mut st, -3, &mut found_match);
+        if found_match {
+            found_above = 1;
+        }
+        found_match = false;
+        self.scan_col(&mut st, -3, &mut found_match);
+        if found_match {
+            found_left = 1;
+        }
+        found_match = false;
+        if bh4v > 1 {
+            self.scan_row(&mut st, -5, &mut found_match);
+            if found_match {
+                found_above = 1;
+            }
+            found_match = false;
+        }
+        if bw4v > 1 {
+            self.scan_col(&mut st, -5, &mut found_match);
+            if found_match {
+                found_left = 1;
+            }
+            found_match = false;
+        }
+        let total_matches = found_above + found_left;
+        let total_found = st.found;
+        sort_mv_stack(&mut st, 0, num_nearest);
+        sort_mv_stack(&mut st, num_nearest, total_found);
+        if st.found < 2 {
+            // Extra search process (single prediction).
+            let w4v = bw4v.min(16).min(self.mi_cols - self.mi_col);
+            let h4v = bh4v.min(16).min(self.mi_rows - self.mi_row);
+            let num4x4 = w4v.min(h4v);
+            for pass in 0..2 {
+                let mut idx = 0usize;
+                while idx < num4x4 && st.found < 2 {
+                    let (mr, mc) = if pass == 0 {
+                        (self.mi_row as i32 - 1, self.mi_col as i32 + idx as i32)
+                    } else {
+                        (self.mi_row as i32 + idx as i32, self.mi_col as i32 - 1)
+                    };
+                    if !self.is_inside(mr, mc) {
+                        break;
+                    }
+                    let (mr, mc) = (mr as usize, mc as usize);
+                    self.add_extra_mv_candidate(&mut st, mr, mc);
+                    idx += if pass == 0 {
+                        bw4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
+                    } else {
+                        bh4(self.mi_sizes[mr * self.mi_cols + mc] as usize)
+                    };
+                }
+            }
+            for idx in st.found..2 {
+                st.mvs[idx][0] = st.global_mvs[0];
+            }
+        }
+        // Context and clamping process.
+        for idx in 0..st.found {
+            st.drl_ctx[idx] = if idx + 1 < st.found {
+                let (w0, w1) = (st.weights[idx], st.weights[idx + 1]);
+                if w0 >= REF_CAT_LEVEL {
+                    if w1 < REF_CAT_LEVEL { 1 } else { 0 }
+                } else {
+                    2
+                }
+            } else {
+                0
+            };
+        }
+        let bw_ = block_w(self.mi_size) as i32;
+        let bh_ = block_h(self.mi_size) as i32;
+        for idx in 0..st.found {
+            st.mvs[idx][0][0] = self.clamp_mv_row(st.mvs[idx][0][0], MV_BORDER + bh_ * 8);
+            st.mvs[idx][0][1] = self.clamp_mv_col(st.mvs[idx][0][1], MV_BORDER + bw_ * 8);
+        }
+        let (new_ctx, ref_ctx) = if close_matches == 0 {
+            ((total_matches.min(1)) as usize, total_matches as usize)
+        } else if close_matches == 1 {
+            ((3 - (num_new.min(1))) as usize, (2 + total_matches) as usize)
+        } else {
+            ((5 - (num_new.min(1))) as usize, 5usize)
+        };
+        st.new_mv_ctx = new_ctx;
+        st.ref_mv_ctx = ref_ctx;
+        Ok(st)
+    }
+
+    fn read_mv_component(&mut self, comp: usize) -> i32 {
+        let sign = self.sd.read_symbol(&mut self.cdf.mv_sign[comp]);
+        let class = self.sd.read_symbol(&mut self.cdf.mv_class[comp]) as i32;
+        let mag = if class == 0 {
+            let bit = self.sd.read_symbol(&mut self.cdf.mv_class0_bit[comp]) as i32;
+            let fr = if self.hdr.force_integer_mv {
+                3
+            } else {
+                self.sd.read_symbol(&mut self.cdf.mv_class0_fr[comp][bit as usize]) as i32
+            };
+            let hp = if self.hdr.allow_high_precision_mv {
+                self.sd.read_symbol(&mut self.cdf.mv_class0_hp[comp]) as i32
+            } else {
+                1
+            };
+            ((bit << 3) | (fr << 1) | hp) + 1
+        } else {
+            let mut d = 0i32;
+            for i in 0..class as usize {
+                let bit = self.sd.read_symbol(&mut self.cdf.mv_bit[comp][i]) as i32;
+                d |= bit << i;
+            }
+            let mut m = CLASS0_SIZE << (class + 2);
+            let fr = if self.hdr.force_integer_mv {
+                3
+            } else {
+                self.sd.read_symbol(&mut self.cdf.mv_fr[comp]) as i32
+            };
+            let hp = if self.hdr.allow_high_precision_mv {
+                self.sd.read_symbol(&mut self.cdf.mv_hp[comp]) as i32
+            } else {
+                1
+            };
+            m += ((d << 3) | (fr << 1) | hp) + 1;
+            m
+        };
+        let out = if sign != 0 { -mag } else { mag };
+        out
+    }
+
+
+    fn read_mv(&mut self, pred: [i32; 2]) {
+        let joint = self.sd.read_symbol(&mut self.cdf.mv_joint);
+        let mut diff = [0i32; 2];
+        if joint == 2 || joint == 3 {
+            diff[0] = self.read_mv_component(0);
+        }
+        if joint == 1 || joint == 3 {
+            diff[1] = self.read_mv_component(1);
+        }
+        self.mv_cur[0] = [pred[0] + diff[0], pred[1] + diff[1]];
+    }
+
+    fn assign_mv(&mut self, st: &MvStack, ref_mv_idx: usize) {
+        let comp_mode = if self.y_mode < NEAREST_NEARESTMV {
+            self.y_mode
+        } else {
+            NEARESTMV
+        };
+        let pred = if comp_mode == GLOBALMV {
+            st.global_mvs[0]
+        } else {
+            let mut pos = if comp_mode == NEARESTMV { 0 } else { ref_mv_idx };
+            if comp_mode == NEWMV && st.found <= 1 {
+                pos = 0;
+            }
+            st.mvs[pos][0]
+        };
+        if comp_mode == NEWMV {
+            self.read_mv(pred);
+        } else {
+            self.mv_cur[0] = pred;
+        }
+    }
+
+    fn has_overlappable_candidates(&self) -> bool {
+        if self.avail_u {
+            let w4v = bw4(self.mi_size);
+            let mut x4 = self.mi_col;
+            while x4 < (self.mi_cols).min(self.mi_col + w4v) {
+                if self.ref_frames_mv[(self.mi_row - 1) * self.mi_cols + (x4 | 1)][0]
+                    > INTRA_FRAME
+                {
+                    return true;
+                }
+                x4 += 2;
+            }
+        }
+        if self.avail_l {
+            let h4v = bh4(self.mi_size);
+            let mut y4 = self.mi_row;
+            while y4 < (self.mi_rows).min(self.mi_row + h4v) {
+                if self.ref_frames_mv[(y4 | 1) * self.mi_cols + self.mi_col - 1][0]
+                    > INTRA_FRAME
+                {
+                    return true;
+                }
+                y4 += 2;
+            }
+        }
+        false
+    }
+
+    fn is_scaled_ref(&self, ref_frame: u8) -> bool {
+        let buf = self.hdr.ref_frame_idx[(ref_frame - LAST_FRAME) as usize] as usize;
+        let Some(r) = self.refs.get(buf).and_then(|o| o.as_ref()) else {
+            return false;
+        };
+        let x_scale = ((r.upscaled_width << REF_SCALE_SHIFT)
+            + (self.hdr.frame_width / 2))
+            / self.hdr.frame_width.max(1);
+        let y_scale = ((r.frame_height << REF_SCALE_SHIFT)
+            + (self.hdr.frame_height / 2))
+            / self.hdr.frame_height.max(1);
+        let no_scale = 1u32 << REF_SCALE_SHIFT;
+        x_scale != no_scale || y_scale != no_scale
+    }
+
+    fn read_motion_mode(&mut self) -> Result<()> {
+        self.motion_mode = 0;
+        if self.skip_mode || !self.hdr.is_motion_mode_switchable {
+            return Ok(());
+        }
+        if block_w(self.mi_size).min(block_h(self.mi_size)) < 8 {
+            return Ok(());
+        }
+        if !self.hdr.force_integer_mv
+            && (self.y_mode == GLOBALMV || self.y_mode == 28)
+            && self.hdr.gm_type[self.ref_frame[0] as usize] > GM_TRANSLATION
+        {
+            return Ok(());
+        }
+        if self.is_compound
+            || self.ref_frame[1] == INTRA_FRAME
+            || !self.has_overlappable_candidates()
+        {
+            return Ok(());
+        }
+        let (_, num_warp_samples) = self.find_warp_samples();
+        if self.hdr.force_integer_mv
+            || num_warp_samples == 0
+            || !self.hdr.allow_warped_motion
+            || self.is_scaled_ref(self.ref_frame[0])
+        {
+            let use_obmc = self.sd.read_symbol(&mut self.cdf.use_obmc[self.mi_size]);
+            if use_obmc != 0 {
+                self.motion_mode = 1;
+            }
+            return Ok(());
+        }
+        // motion_mode (0=SIMPLE, 1=OBMC, 2=LOCALWARP).
+        let mm = self.sd.read_symbol(&mut self.cdf.motion_mode[self.mi_size]);
+        self.motion_mode = mm;
+        Ok(())
+    }
+
+    fn needs_interp_filter(&self) -> bool {
+        let large = block_w(self.mi_size).min(block_h(self.mi_size)) >= 8;
+        if self.skip_mode || self.motion_mode == 2 {
+            return false;
+        }
+        if large && self.y_mode == GLOBALMV {
+            return self.hdr.gm_type[self.ref_frame[0] as usize] == GM_TRANSLATION;
+        }
+        if large && self.y_mode == 28 {
+            return self.hdr.gm_type[self.ref_frame[0] as usize] == GM_TRANSLATION
+                || self.hdr.gm_type[self.ref_frame[1] as usize] == GM_TRANSLATION;
+        }
+        true
+    }
+
+    fn interp_filter_ctx(&self, dir: usize) -> usize {
+        let mut left_type = 3usize;
+        let mut above_type = 3usize;
+        if self.avail_l {
+            let idx = self.mi_row * self.mi_cols + self.mi_col - 1;
+            if self.ref_frames_mv[idx][0] == self.ref_frame[0]
+                || self.ref_frames_mv[idx][1] == self.ref_frame[0]
+            {
+                left_type = self.interp_filters_mv[idx][dir] as usize;
+            }
+        }
+        if self.avail_u {
+            let idx = (self.mi_row - 1) * self.mi_cols + self.mi_col;
+            if self.ref_frames_mv[idx][0] == self.ref_frame[0]
+                || self.ref_frames_mv[idx][1] == self.ref_frame[0]
+            {
+                above_type = self.interp_filters_mv[idx][dir] as usize;
+            }
+        }
+        let base = ((dir & 1) * 2 + (self.ref_frame[1] != NONE_REF_FRAME && self.ref_frame[1] > INTRA_FRAME) as usize) * 4;
+        if left_type == above_type {
+            base + left_type
+        } else if left_type == 3 {
+            base + above_type
+        } else if above_type == 3 {
+            base + left_type
+        } else {
+            base + 3
+        }
+    }
+
+    fn inter_block_mode_info(&mut self) -> Result<()> {
+        self.palette_size_y = 0;
+        self.palette_size_uv = 0;
+        self.read_ref_frames()?;
+        self.is_compound = self.ref_frame[1] != NONE_REF_FRAME && self.ref_frame[1] > INTRA_FRAME;
+        if self.is_compound {
+            return Err(Error::Unsupported("compound prediction is not implemented"));
+        }
+        let st = self.find_mv_stack()?;
+        if self.skip_mode {
+            self.y_mode = NEAREST_NEARESTMV;
+        } else if self.seg_feature_active_idx(self.segment_id, SEG_LVL_SKIP)
+            || self.seg_feature_active_idx(self.segment_id, SEG_LVL_GLOBALMV)
+        {
+            self.y_mode = GLOBALMV;
+        } else {
+            let new_mv = self.sd.read_symbol(&mut self.cdf.new_mv[st.new_mv_ctx]);
+            if new_mv == 0 {
+                self.y_mode = NEWMV;
+            } else {
+                let zero_mv = self.sd.read_symbol(&mut self.cdf.zero_mv[st.zero_mv_ctx]);
+                if zero_mv == 0 {
+                    self.y_mode = GLOBALMV;
+                } else {
+                    let ref_mv = self.sd.read_symbol(&mut self.cdf.ref_mv[st.ref_mv_ctx]);
+                    self.y_mode = if ref_mv == 0 { NEARESTMV } else { NEARMV };
+                }
+            }
+        }
+        let mut ref_mv_idx = 0usize;
+        if self.y_mode == NEWMV {
+            for idx in 0..2 {
+                if st.found > idx + 1 {
+                    let d = self.sd.read_symbol(&mut self.cdf.drl_mode[st.drl_ctx[idx]]);
+                    if d == 0 {
+                        ref_mv_idx = idx;
+                        break;
+                    }
+                    ref_mv_idx = idx + 1;
+                }
+            }
+        } else if self.y_mode == NEARMV {
+            ref_mv_idx = 1;
+            for idx in 1..3 {
+                if st.found > idx + 1 {
+                    let d = self.sd.read_symbol(&mut self.cdf.drl_mode[st.drl_ctx[idx]]);
+                    if d == 0 {
+                        ref_mv_idx = idx;
+                        break;
+                    }
+                    ref_mv_idx = idx + 1;
+                }
+            }
+        }
+        self.assign_mv(&st, ref_mv_idx);
+        // read_interintra_mode: signalled interintra is unsupported here.
+        self.interintra = false;
+        if !self.skip_mode
+            && self.seq.enable_interintra_compound
+            && !self.is_compound
+            && self.mi_size >= BLOCK_8X8
+            && self.mi_size <= BLOCK_32X32
+        {
+            let ctx = (SIZE_GROUP[self.mi_size] - 1) as usize;
+            let v = self.sd.read_symbol(&mut self.cdf.inter_intra[ctx]);
+            if v != 0 {
+                return Err(Error::Unsupported("interintra prediction is not implemented"));
+            }
+        }
+        self.read_motion_mode()?;
+        self.comp_group_idx = 0;
+        self.compound_idx = 1;
+        self.compound_type = 0;
+        if self.hdr.is_filter_switchable {
+            let dirs = if self.seq.enable_dual_filter { 2 } else { 1 };
+            for dir in 0..dirs {
+                self.interp_cur[dir] = if self.needs_interp_filter() {
+                    let ctx = self.interp_filter_ctx(dir);
+                    self.sd.read_symbol(&mut self.cdf.interp_filter[ctx])
+                } else {
+                    0
+                };
+            }
+            if dirs == 1 {
+                self.interp_cur[1] = self.interp_cur[0];
+            }
+        } else {
+            self.interp_cur = [self.hdr.interpolation_filter; 2];
+        }
+        Ok(())
     }
 
     fn read_skip(&mut self) -> Result<()> {
@@ -1464,23 +3205,102 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn read_block_tx_size(&mut self) -> Result<()> {
-        // Section 5.11.34: the variable transform-size tree is only coded
-        // for inter blocks. Every other block (including all intra blocks)
-        // takes the else branch, which reads a single TxSize and records it
-        // in InterTxSizes for later tx-depth contexts.
-        self.read_tx_size(!self.skip || !self.is_inter)?;
-        let bw = bw4(self.mi_size);
-        let bh = bh4(self.mi_size);
-        for y in 0..bh {
-            for x in 0..bw {
-                if self.mi_row + y >= self.mi_rows || self.mi_col + x >= self.mi_cols {
-                    continue;
+        // Section 5.11.34: inter blocks in TX-select mode use the variable
+        // transform-size tree (`read_var_tx_size`, `txfm_split` symbols).
+        // Every other block (including all intra blocks) takes the single
+        // TxSize via `read_tx_size` and records it in InterTxSizes for
+        // later tx-depth contexts.
+        if self.hdr.tx_mode == TxMode::Select
+            && self.mi_size > BLOCK_4X4
+            && self.is_inter
+            && !self.skip
+            && !self.lossless
+        {
+            let max_tx_sz = max_tx_size_rect(self.mi_size);
+            let tx_w4 = tx_w(max_tx_sz) / MI_SIZE;
+            let tx_h4 = tx_h(max_tx_sz) / MI_SIZE;
+            let bw = bw4(self.mi_size);
+            let bh = bh4(self.mi_size);
+            let mut row = self.mi_row;
+            while row < self.mi_row + bh {
+                let mut col = self.mi_col;
+                while col < self.mi_col + bw {
+                    self.read_var_tx_size(row, col, max_tx_sz, 0)?;
+                    col += tx_w4;
                 }
-                self.inter_tx_sizes[(self.mi_row + y) * self.mi_cols + (self.mi_col + x)] =
-                    self.tx_size as u8;
+                row += tx_h4;
+            }
+        } else {
+            self.read_tx_size(!self.skip || !self.is_inter)?;
+            let bw = bw4(self.mi_size);
+            let bh = bh4(self.mi_size);
+            for y in 0..bh {
+                for x in 0..bw {
+                    if self.mi_row + y >= self.mi_rows || self.mi_col + x >= self.mi_cols {
+                        continue;
+                    }
+                    self.inter_tx_sizes[(self.mi_row + y) * self.mi_cols + (self.mi_col + x)] =
+                        self.tx_size as u8;
+                }
             }
         }
         Ok(())
+    }
+
+    fn read_var_tx_size(&mut self, row: usize, col: usize, tx_sz: usize, depth: usize) -> Result<()> {
+        // Section 5.11.34 `read_var_tx_size`.
+        const MAX_VARTX_DEPTH: usize = 2;
+        if row >= self.mi_rows || col >= self.mi_cols {
+            return Ok(());
+        }
+        let txfm_split = if tx_sz == TX_4X4 || depth == MAX_VARTX_DEPTH {
+            false
+        } else {
+            let ctx = self.txfm_split_ctx(row, col, tx_sz);
+            self.sd.read_symbol(&mut self.cdf.txfm_split[ctx]) != 0
+        };
+        let w4 = tx_w(tx_sz) / MI_SIZE;
+        let h4 = tx_h(tx_sz) / MI_SIZE;
+        if txfm_split {
+            let sub_tx_sz = split_tx_size(tx_sz);
+            let step_w = tx_w(sub_tx_sz) / MI_SIZE;
+            let step_h = tx_h(sub_tx_sz) / MI_SIZE;
+            let mut i = 0;
+            while i < h4 {
+                let mut j = 0;
+                while j < w4 {
+                    self.read_var_tx_size(row + i, col + j, sub_tx_sz, depth + 1)?;
+                    j += step_w;
+                }
+                i += step_h;
+            }
+        } else {
+            for i in 0..h4 {
+                for j in 0..w4 {
+                    let r = row + i;
+                    let c = col + j;
+                    if r < self.mi_rows && c < self.mi_cols {
+                        self.inter_tx_sizes[r * self.mi_cols + c] = tx_sz as u8;
+                    }
+                }
+            }
+            self.tx_size = tx_sz;
+        }
+        Ok(())
+    }
+
+    fn txfm_split_ctx(&self, row: usize, col: usize, tx_sz: usize) -> usize {
+        // Section 8.3 `txfm_split` CDF selection.
+        let above = (self.get_above_tx_width(row, col) < tx_w(tx_sz)) as usize;
+        let left = (self.get_left_tx_height(row, col) < tx_h(tx_sz)) as usize;
+        let size = block_w(self.mi_size).max(block_h(self.mi_size)).min(64);
+        let max_tx_sz = if size <= 4 {
+            0
+        } else {
+            size.trailing_zeros() as usize - 2
+        };
+        let sqr_up_diff = (tx_size_sqr_up(tx_sz) != max_tx_sz) as usize;
+        sqr_up_diff * 3 + (TX_SIZES - 1 - max_tx_sz) * 6 + above + left
     }
 
     fn read_tx_size(&mut self, allow_select: bool) -> Result<()> {
@@ -1555,9 +3375,745 @@ impl<'a> TileDecoder<'a> {
 
     // ---- prediction -------------------------------------------------------
 
+
+    /// `resolve_divisor()` (section 7.11.3.7).
+    fn resolve_divisor(d: i64) -> (u32, i64) {
+        let ad = d.abs();
+        let n = if ad == 0 {
+            0
+        } else {
+            63 - ad.leading_zeros()
+        };
+        let e = ad - (1i64 << n);
+        let f = if n > DIV_LUT_BITS {
+            ((e + (1i64 << (n - DIV_LUT_BITS - 1))) >> (n - DIV_LUT_BITS)) as usize
+        } else {
+            (e << (DIV_LUT_BITS - n)) as usize
+        };
+        let div_shift = n + DIV_LUT_PREC_BITS;
+        let factor = DIV_LUT[f.min(256)] as i64;
+        (div_shift, if d < 0 { -factor } else { factor })
+    }
+
+    /// `setup_shear()` (section 7.11.3.6). Returns (valid, [alpha,beta,gamma,delta]).
+    fn setup_shear(params: [i32; 6]) -> (bool, [i32; 4]) {
+        let ws = WARPEDMODEL_PREC_BITS as i32;
+        let alpha0 = clip3(-32768, 32767, params[2] - (1 << ws));
+        let beta0 = clip3(-32768, 32767, params[3]);
+        let (div_shift, div_factor) = Self::resolve_divisor(params[2] as i64);
+        let v = (params[4] as i64) << ws;
+        let gamma0 = clip3(
+            -32768,
+            32767,
+            round2_signed_i64(v * div_factor, div_shift) as i32,
+        );
+        let w = params[3] as i64 * params[4] as i64;
+        let delta0 = clip3(
+            -32768,
+            32767,
+            params[5] - round2_signed_i64(w * div_factor, div_shift) as i32 - (1 << ws),
+        );
+        let red = |x: i32| {
+            (round2_signed_i64(x as i64, WARP_PARAM_REDUCE_BITS) as i32)
+                << WARP_PARAM_REDUCE_BITS
+        };
+        let alpha = red(alpha0);
+        let beta = red(beta0);
+        let gamma = red(gamma0);
+        let delta = red(delta0);
+        let valid = 4 * alpha.abs() + 7 * beta.abs() < (1 << ws)
+            && 4 * gamma.abs() + 4 * delta.abs() < (1 << ws);
+        (valid, [alpha, beta, gamma, delta])
+    }
+
+    /// `add_sample()` (section 7.10.4.2) for find-warp-samples.
+    fn add_warp_sample(
+        &self,
+        cand_list: &mut [[i32; 4]; LEAST_SQUARES_SAMPLES_MAX],
+        num_samples: &mut usize,
+        num_scanned: &mut usize,
+        delta_row: i32,
+        delta_col: i32,
+    ) {
+        if *num_scanned >= LEAST_SQUARES_SAMPLES_MAX {
+            return;
+        }
+        let mv_row = self.mi_row as i32 + delta_row;
+        let mv_col = self.mi_col as i32 + delta_col;
+        if !self.is_inside(mv_row, mv_col) {
+            return;
+        }
+        let cand_idx = (mv_row as usize) * self.mi_cols + mv_col as usize;
+        if self.ref_frames_mv[cand_idx][0] != self.ref_frame[0] {
+            return;
+        }
+        if self.ref_frames_mv[cand_idx][1] != NONE_REF_FRAME {
+            return;
+        }
+        let cand_sz = self.mi_sizes[cand_idx] as usize;
+        let cand_w4 = bw4(cand_sz) as i32;
+        let cand_h4 = bh4(cand_sz) as i32;
+        let cand_row = mv_row & !(cand_h4 - 1);
+        let cand_col = mv_col & !(cand_w4 - 1);
+        let cand_tl = (cand_row as usize) * self.mi_cols + cand_col as usize;
+        let mid_y = cand_row * 4 + cand_h4 * 2 - 1;
+        let mid_x = cand_col * 4 + cand_w4 * 2 - 1;
+        let threshold = clip3(
+            16,
+            112,
+            block_w(self.mi_size).max(block_h(self.mi_size)) as i32,
+        );
+        let cand_mv = self.mv[cand_tl][0];
+        let cur_mv = self.mv_cur[0];
+        let diff_row = (cand_mv[0] - cur_mv[0]).abs();
+        let diff_col = (cand_mv[1] - cur_mv[1]).abs();
+        let valid = diff_row + diff_col <= threshold;
+        let cand = [
+            mid_y * 8,
+            mid_x * 8,
+            mid_y * 8 + cand_mv[0],
+            mid_x * 8 + cand_mv[1],
+        ];
+        *num_scanned += 1;
+        if !valid && *num_scanned > 1 {
+            return;
+        }
+        if *num_samples < LEAST_SQUARES_SAMPLES_MAX {
+            cand_list[*num_samples] = cand;
+        }
+        if valid {
+            *num_samples += 1;
+        }
+    }
+
+    /// `find_warp_samples()` (section 7.10.4.1).
+    fn find_warp_samples(&self) -> ([[i32; 4]; LEAST_SQUARES_SAMPLES_MAX], usize) {
+        let mut cand_list = [[0i32; 4]; LEAST_SQUARES_SAMPLES_MAX];
+        let mut num_samples = 0usize;
+        let mut num_scanned = 0usize;
+        let w4 = bw4(self.mi_size) as i32;
+        let h4 = bh4(self.mi_size) as i32;
+        let mut do_top_left = true;
+        let mut do_top_right = true;
+        if self.avail_u {
+            let src_size = self.mi_sizes[(self.mi_row - 1) * self.mi_cols + self.mi_col] as usize;
+            let src_w = bw4(src_size) as i32;
+            if w4 <= src_w {
+                let col_offset = -((self.mi_col as i32) & (src_w - 1));
+                if col_offset < 0 {
+                    do_top_left = false;
+                }
+                if col_offset + src_w > w4 {
+                    do_top_right = false;
+                }
+                self.add_warp_sample(&mut cand_list, &mut num_samples, &mut num_scanned, -1, 0);
+            } else {
+                let mut i = 0i32;
+                let end = w4.min(self.mi_cols as i32 - self.mi_col as i32);
+                while i < end {
+                    let sz = self.mi_sizes[(self.mi_row - 1) * self.mi_cols + self.mi_col + i as usize] as usize;
+                    let sw = bw4(sz) as i32;
+                    let mi_step = w4.min(sw);
+                    self.add_warp_sample(&mut cand_list, &mut num_samples, &mut num_scanned, -1, i);
+                    i += mi_step.max(1);
+                }
+            }
+        }
+        if self.avail_l {
+            let src_size = self.mi_sizes[self.mi_row * self.mi_cols + self.mi_col - 1] as usize;
+            let src_h = bh4(src_size) as i32;
+            if h4 <= src_h {
+                let row_offset = -((self.mi_row as i32) & (src_h - 1));
+                if row_offset < 0 {
+                    do_top_left = false;
+                }
+                self.add_warp_sample(&mut cand_list, &mut num_samples, &mut num_scanned, 0, -1);
+            } else {
+                let mut i = 0i32;
+                let end = h4.min(self.mi_rows as i32 - self.mi_row as i32);
+                while i < end {
+                    let sz = self.mi_sizes[(self.mi_row + i as usize) * self.mi_cols + self.mi_col - 1] as usize;
+                    let sh = bh4(sz) as i32;
+                    let mi_step = h4.min(sh);
+                    self.add_warp_sample(&mut cand_list, &mut num_samples, &mut num_scanned, i, -1);
+                    i += mi_step.max(1);
+                }
+            }
+        }
+        if do_top_left {
+            self.add_warp_sample(&mut cand_list, &mut num_samples, &mut num_scanned, -1, -1);
+        }
+        if do_top_right && w4.max(h4) <= 16 {
+            self.add_warp_sample(&mut cand_list, &mut num_samples, &mut num_scanned, -1, w4);
+        }
+        if num_samples == 0 && num_scanned > 0 {
+            num_samples = 1;
+        }
+        (cand_list, num_samples)
+    }
+
+    /// `warp_estimation()` (section 7.11.3.8): least-squares local warp fit.
+    fn warp_estimation(
+        &self,
+        cand_list: &[[i32; 4]; LEAST_SQUARES_SAMPLES_MAX],
+        num_samples: usize,
+    ) -> ([i32; 6], bool) {
+        let w4 = bw4(self.mi_size) as i64;
+        let h4 = bh4(self.mi_size) as i64;
+        let mid_y = self.mi_row as i64 * 4 + h4 * 2 - 1;
+        let mid_x = self.mi_col as i64 * 4 + w4 * 2 - 1;
+        let suy = mid_y * 8;
+        let sux = mid_x * 8;
+        let duy = suy + self.mv_cur[0][0] as i64;
+        let dux = sux + self.mv_cur[0][1] as i64;
+        let ls = |a: i64, b: i64| -> i64 { ((a * b) >> 2) + (a + b) };
+        let (mut a00, mut a01, mut a11) = (0i64, 0i64, 0i64);
+        let (mut bx0, mut bx1) = (0i64, 0i64);
+        let (mut by0, mut by1) = (0i64, 0i64);
+        for i in 0..num_samples {
+            let sy = cand_list[i][0] as i64 - suy;
+            let sx = cand_list[i][1] as i64 - sux;
+            let dy = cand_list[i][2] as i64 - duy;
+            let dx = cand_list[i][3] as i64 - dux;
+            if (sx - dx).abs() < LS_MV_MAX as i64 && (sy - dy).abs() < LS_MV_MAX as i64 {
+                a00 += ls(sx, sx) + 8;
+                a01 += ls(sx, sy) + 4;
+                a11 += ls(sy, sy) + 8;
+                bx0 += ls(sx, dx) + 8;
+                bx1 += ls(sy, dx) + 4;
+                by0 += ls(sx, dy) + 4;
+                by1 += ls(sy, dy) + 8;
+            }
+        }
+        let det = a00 * a11 - a01 * a01;
+        let identity = [0, 0, 1 << WARPEDMODEL_PREC_BITS, 0, 0, 1 << WARPEDMODEL_PREC_BITS];
+        if det == 0 {
+            return (identity, false);
+        }
+        let (div_shift0, mut div_factor) = Self::resolve_divisor(det);
+        let mut div_shift_i = div_shift0 as i32 - WARPEDMODEL_PREC_BITS as i32;
+        if div_shift_i < 0 {
+            div_factor <<= (-div_shift_i) as u32;
+            div_shift_i = 0;
+        }
+        let div_shift = div_shift_i as u32;
+        let clamp_nc = WARPEDMODEL_NONDIAGAFFINE_CLAMP;
+        let diag = |v: i64| -> i32 {
+            clip3(
+                (1 << WARPEDMODEL_PREC_BITS) - clamp_nc + 1,
+                (1 << WARPEDMODEL_PREC_BITS) + clamp_nc - 1,
+                round2_signed_i64(v * div_factor, div_shift) as i32,
+            )
+        };
+        let nondiag = |v: i64| -> i32 {
+            clip3(
+                -clamp_nc + 1,
+                clamp_nc - 1,
+                round2_signed_i64(v * div_factor, div_shift) as i32,
+            )
+        };
+        let p2 = diag(a11 * bx0 - a01 * bx1);
+        let p3 = nondiag(-a01 * bx0 + a00 * bx1);
+        let p4 = nondiag(a11 * by0 - a01 * by1);
+        let p5 = diag(-a01 * by0 + a00 * by1);
+        let prec = 1i64 << WARPEDMODEL_PREC_BITS;
+        let vx = self.mv_cur[0][1] as i64 * (1 << (WARPEDMODEL_PREC_BITS - 3))
+            - (mid_x * (p2 as i64 - prec) + mid_y * p3 as i64);
+        let vy = self.mv_cur[0][0] as i64 * (1 << (WARPEDMODEL_PREC_BITS - 3))
+            - (mid_x * p4 as i64 + mid_y * (p5 as i64 - prec));
+        let tc = WARPEDMODEL_TRANS_CLAMP;
+        let params = [
+            vx.clamp(-tc, tc - 1) as i32,
+            vy.clamp(-tc, tc - 1) as i32,
+            p2,
+            p3,
+            p4,
+            p5,
+        ];
+        (params, true)
+    }
+
+    fn local_warp_params(&self) -> ([i32; 6], bool) {
+        let (cand_list, num_samples) = self.find_warp_samples();
+        let (params, valid) = self.warp_estimation(&cand_list, num_samples);
+        if !valid {
+            return (params, false);
+        }
+        let (shear_valid, _) = Self::setup_shear(params);
+        (params, shear_valid)
+    }
+
+    /// Block warp prediction (section 7.11.3.5) for one region.
+    #[allow(clippy::too_many_arguments)]
+    fn predict_warp_plane(
+        &mut self,
+        plane: usize,
+        ref_rc: &std::rc::Rc<RefFrameData>,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        warp_params: [i32; 6],
+    ) {
+        let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
+        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+        let last_x = (((ref_rc.upscaled_width as i64) + subx as i64) >> subx) - 1;
+        let last_y = (((ref_rc.frame_height as i64) + suby as i64) >> suby) - 1;
+        let ref_stride = (ref_rc.mi_cols * MI_SIZE) >> subx;
+        let bit_depth = self.bit_depth() as u32;
+        let mut inter_round0: u32 = 3;
+        let mut inter_round1: u32 = 11;
+        if bit_depth == 12 {
+            inter_round0 += 2;
+            inter_round1 -= 2;
+        }
+        let (_, shear) = Self::setup_shear(warp_params);
+        let (alpha, beta, gamma, delta) = (shear[0] as i64, shear[1] as i64, shear[2] as i64, shear[3] as i64);
+        let wp = WARPEDMODEL_PREC_BITS;
+        let stride = self.plane_stride(plane);
+        let plane_h = self.plane_height(plane);
+        let max_val = (1i32 << bit_depth) - 1;
+        let rnd_floor = |v: i64, n: u32| -> i64 {
+            if n == 0 {
+                v
+            } else {
+                (v + (1i64 << (n - 1))) >> n
+            }
+        };
+        let mut j8 = 0usize;
+        while j8 * 8 < w {
+            let mut i8 = 0usize;
+            while i8 * 8 < h {
+                let src_x = ((x + j8 * 8 + 4) << subx) as i64;
+                let src_y = ((y + i8 * 8 + 4) << suby) as i64;
+                let dst_x = warp_params[2] as i64 * src_x
+                    + warp_params[3] as i64 * src_y
+                    + warp_params[0] as i64;
+                let dst_y = warp_params[4] as i64 * src_x
+                    + warp_params[5] as i64 * src_y
+                    + warp_params[1] as i64;
+                let x4 = dst_x >> subx;
+                let y4 = dst_y >> suby;
+                let ix4 = x4 >> wp;
+                let sx4 = x4 & ((1i64 << wp) - 1);
+                let iy4 = y4 >> wp;
+                let sy4 = y4 & ((1i64 << wp) - 1);
+                let mut intermediate = [[0i32; 8]; 15];
+                for i1 in -7i64..8 {
+                    let ref_row = clip3(0, last_y as i32, (iy4 + i1) as i32) as usize;
+                    let row_off = ref_row * ref_stride;
+                    for i2 in -4i64..4 {
+                        let sx = sx4 + alpha * i2 + beta * i1;
+                        let offs = clip3(
+                            0,
+                            192,
+                            (rnd_floor(sx, WARPEDDIFF_PREC_BITS) + WARPEDPIXEL_PREC_SHIFTS as i64) as i32,
+                        ) as usize;
+                        let taps = &WARPED_FILTERS[offs];
+                        let mut s: i32 = 0;
+                        for (t, tap) in taps.iter().enumerate() {
+                            let col = clip3(0, last_x as i32, (ix4 + i2 - 3 + t as i64) as i32) as usize;
+                            s += tap * ref_rc.planes[plane][row_off + col] as i32;
+                        }
+                        intermediate[(i1 + 7) as usize][(i2 + 4) as usize] = round2(s, inter_round0);
+                    }
+                }
+                let i1_hi = (4i64).min(h as i64 - (i8 as i64) * 8 - 4);
+                let i2_hi = (4i64).min(w as i64 - (j8 as i64) * 8 - 4);
+                for i1 in -4i64..i1_hi {
+                    for i2 in -4i64..i2_hi {
+                        let sy = sy4 + gamma * i2 + delta * i1;
+                        let offs = clip3(
+                            0,
+                            192,
+                            (rnd_floor(sy, WARPEDDIFF_PREC_BITS) + WARPEDPIXEL_PREC_SHIFTS as i64) as i32,
+                        ) as usize;
+                        let taps = &WARPED_FILTERS[offs];
+                        let mut s: i32 = 0;
+                        for (t, tap) in taps.iter().enumerate() {
+                            s += tap * intermediate[(i1 + t as i64 + 4) as usize][(i2 + 4) as usize];
+                        }
+                        let v = clip3(0, max_val, round2(s, inter_round1)) as u16;
+                        let dx = x + j8 * 8 + (i2 + 4) as usize;
+                        let dy = y + i8 * 8 + (i1 + 4) as usize;
+                        if dx < stride && dy < plane_h {
+                            self.planes[plane][dy * stride + dx] = v;
+                        }
+                    }
+                }
+                i8 += 1;
+            }
+            j8 += 1;
+        }
+    }
+
+    fn obmc_mask(length: usize) -> &'static [i32] {
+        match length {
+            2 => &OBMC_MASK_2,
+            4 => &OBMC_MASK_4,
+            8 => &OBMC_MASK_8,
+            16 => &OBMC_MASK_16,
+            _ => &OBMC_MASK_32,
+        }
+    }
+
+    fn obmc_blend(
+        &mut self,
+        plane: usize,
+        pred_x: usize,
+        pred_y: usize,
+        pred_w: usize,
+        pred_h: usize,
+        pass: usize,
+        mask: &[i32],
+        cand_idx: usize,
+    ) -> Result<()> {
+        let cand_ref = self.ref_frames_mv[cand_idx][0];
+        let buf = self.hdr.ref_frame_idx[(cand_ref - LAST_FRAME) as usize] as usize;
+        let ref_rc = self
+            .refs
+            .get(buf)
+            .and_then(|o| o.clone())
+            .ok_or(Error::Invalid("missing reference frame"))?;
+        let mv = self.mv[cand_idx][0];
+        let interp = self.interp_filters_mv[cand_idx];
+        let stride = self.plane_stride(plane);
+        let plane_h = self.plane_height(plane);
+        let mut saved = vec![0u16; pred_w * pred_h];
+        for i in 0..pred_h {
+            for j in 0..pred_w {
+                let (dx, dy) = (pred_x + j, pred_y + i);
+                if dx < stride && dy < plane_h {
+                    saved[i * pred_w + j] = self.planes[plane][dy * stride + dx];
+                }
+            }
+        }
+        self.predict_inter_plane(plane, &ref_rc, pred_x, pred_y, pred_w, pred_h, mv, interp)?;
+        for i in 0..pred_h {
+            for j in 0..pred_w {
+                let (dx, dy) = (pred_x + j, pred_y + i);
+                if dx < stride && dy < plane_h {
+                    let m = if pass == 0 {
+                        mask[i.min(mask.len() - 1)]
+                    } else {
+                        mask[j.min(mask.len() - 1)]
+                    } as i32;
+                    let orig = saved[i * pred_w + j] as i32;
+                    let obmc = self.planes[plane][dy * stride + dx] as i32;
+                    let v = round2(m * orig + (64 - m) * obmc, 6);
+                    self.planes[plane][dy * stride + dx] = v as u16;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Overlapped motion compensation (section 7.11.3.9) for one plane region.
+    fn apply_obmc(
+        &mut self,
+        plane: usize,
+        w_region: usize,
+        h_region: usize,
+    ) -> Result<()> {
+        let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
+        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+        if self.avail_u
+            && plane_residual_size(
+                self.mi_size,
+                plane,
+                self.subsampling_x() as usize,
+                self.subsampling_y() as usize,
+            ) >= BLOCK_8X8
+        {
+            let w4v = bw4(self.mi_size);
+            let mut x4 = self.mi_col;
+            let mut n_count = 0usize;
+            let n_limit = 4.min(mi_w_log2(self.mi_size));
+            while n_count < n_limit && x4 < self.mi_cols.min(self.mi_col + w4v) {
+                let cand_row = self.mi_row - 1;
+                let cand_col = (x4 | 1).min(self.mi_cols - 1);
+                let cand_idx = cand_row * self.mi_cols + cand_col;
+                let cand_sz = self.mi_sizes[cand_idx] as usize;
+                let step4 = bw4(cand_sz).clamp(2, 16);
+                if self.ref_frames_mv[cand_idx][0] > INTRA_FRAME {
+                    n_count += 1;
+                    let pred_w = w_region.min((step4 * MI_SIZE) >> subx);
+                    let pred_h = (h_region >> 1).min(32 >> suby);
+                    let pred_x = (x4 * MI_SIZE) >> subx;
+                    let pred_y = (self.mi_row * MI_SIZE) >> suby;
+                    let mask = Self::obmc_mask(pred_h);
+                    self.obmc_blend(plane, pred_x, pred_y, pred_w, pred_h, 0, mask, cand_idx)?;
+                }
+                x4 += step4;
+            }
+        }
+        if self.avail_l {
+            let h4v = bh4(self.mi_size);
+            let mut y4 = self.mi_row;
+            let mut n_count = 0usize;
+            let n_limit = 4.min(mi_h_log2(self.mi_size));
+            while n_count < n_limit && y4 < self.mi_rows.min(self.mi_row + h4v) {
+                let cand_col = self.mi_col - 1;
+                let cand_row = (y4 | 1).min(self.mi_rows - 1);
+                let cand_idx = cand_row * self.mi_cols + cand_col;
+                let cand_sz = self.mi_sizes[cand_idx] as usize;
+                let step4 = bh4(cand_sz).clamp(2, 16);
+                if self.ref_frames_mv[cand_idx][0] > INTRA_FRAME {
+                    n_count += 1;
+                    let pred_w = (w_region >> 1).min(32 >> subx);
+                    let pred_h = h_region.min((step4 * MI_SIZE) >> suby);
+                    let pred_x = (self.mi_col * MI_SIZE) >> subx;
+                    let pred_y = (y4 * MI_SIZE) >> suby;
+                    let mask = Self::obmc_mask(pred_w);
+                    self.obmc_blend(plane, pred_x, pred_y, pred_w, pred_h, 1, mask, cand_idx)?;
+                }
+                y4 += step4;
+            }
+        }
+        Ok(())
+    }
+
     fn compute_prediction(&mut self) -> Result<()> {
-        // Pure intra prediction is performed per transform block in
-        // `transform_block`; nothing to do here for the intra path.
+        if !self.is_inter {
+            return Ok(());
+        }
+        // Single-reference translation prediction (sections 7.11.3.3/7.11.3.4).
+        // Compound, warped (local/global) and OBMC paths are rejected in
+        // mode info; global warp with a non-translation model is rejected
+        // here.
+        // Local warp parameters (section 7.11.3.8), computed once for the block.
+        let (local_warp_params, local_warp_valid) = if self.motion_mode == 2 {
+            self.local_warp_params()
+        } else {
+            ([0; 6], false)
+        };
+        let plane_count = 1 + if self.has_chroma { 2 } else { 0 };
+        for plane in 0..plane_count {
+            let plane_sz = plane_residual_size(
+                self.mi_size,
+                plane,
+                self.subsampling_x() as usize,
+                self.subsampling_y() as usize,
+            );
+            let num4x4w = bw4(plane_sz);
+            let num4x4h = bh4(plane_sz);
+            let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
+            let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+            let base_x = (self.mi_col >> subx) * MI_SIZE;
+            let base_y = (self.mi_row >> suby) * MI_SIZE;
+            let mut cand_row = (self.mi_row >> suby) << suby;
+            let mut cand_col = (self.mi_col >> subx) << subx;
+            let mut pred_w = block_w(self.mi_size) >> subx;
+            let mut pred_h = block_h(self.mi_size) >> suby;
+            // Section 7.11.3.1: if any candidate in the region is intra,
+            // predict the whole plane residual region with this block's MV.
+            let mut some_use_intra = false;
+            for r in 0..(num4x4h << suby) {
+                for c in 0..(num4x4w << subx) {
+                    let (cr, cc) = (cand_row + r, cand_col + c);
+                    if cr < self.mi_rows
+                        && cc < self.mi_cols
+                        && self.ref_frames_mv[cr * self.mi_cols + cc][0] == INTRA_FRAME
+                    {
+                        some_use_intra = true;
+                    }
+                }
+            }
+            if some_use_intra {
+                pred_w = num4x4w * 4;
+                pred_h = num4x4h * 4;
+                cand_row = self.mi_row;
+                cand_col = self.mi_col;
+            }
+            let mut r = 0usize;
+            let mut yy = 0usize;
+            while yy < num4x4h * 4 {
+                let mut c = 0usize;
+                let mut xx = 0usize;
+                while xx < num4x4w * 4 {
+                    let cr = (cand_row + r).min(self.mi_rows - 1);
+                    let cc = (cand_col + c).min(self.mi_cols - 1);
+                    let cand_idx = cr * self.mi_cols + cc;
+                    let mv = self.mv[cand_idx][0];
+                    let cand_ref = self.ref_frames_mv[cand_idx][0];
+                    if cand_ref <= INTRA_FRAME {
+                        return Err(Error::Unsupported(
+                            "inter prediction from an intra candidate is not implemented",
+                        ));
+                    }
+                    // useWarp derivation (section 7.11.3.1).
+                    let use_warp: u8 = if pred_w < 8
+                        || pred_h < 8
+                        || self.hdr.force_integer_mv
+                    {
+                        0
+                    } else if self.motion_mode == 2 && local_warp_valid {
+                        1
+                    } else if (self.y_mode == GLOBALMV || self.y_mode == 28)
+                        && self.hdr.gm_type[cand_ref as usize] > GM_TRANSLATION
+                        && !self.is_scaled_ref(cand_ref)
+                        && Self::setup_shear(self.hdr.gm_params[cand_ref as usize]).0
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                    let buf = self.hdr.ref_frame_idx[(cand_ref - LAST_FRAME) as usize] as usize;
+                    let ref_rc = self
+                        .refs
+                        .get(buf)
+                        .and_then(|o| o.clone())
+                        .ok_or(Error::Invalid("missing reference frame"))?;
+                    let interp = self.interp_filters_mv[cand_idx];
+                    if use_warp == 1 {
+                        self.predict_warp_plane(
+                            plane,
+                            &ref_rc,
+                            base_x + xx,
+                            base_y + yy,
+                            pred_w,
+                            pred_h,
+                            local_warp_params,
+                        );
+                    } else if use_warp == 2 {
+                        self.predict_warp_plane(
+                            plane,
+                            &ref_rc,
+                            base_x + xx,
+                            base_y + yy,
+                            pred_w,
+                            pred_h,
+                            self.hdr.gm_params[cand_ref as usize],
+                        );
+                    } else {
+                        self.predict_inter_plane(
+                            plane,
+                            &ref_rc,
+                            base_x + xx,
+                            base_y + yy,
+                            pred_w,
+                            pred_h,
+                            mv,
+                            interp,
+                        )?;
+                    }
+                    xx += pred_w;
+                    c += 1;
+                }
+                yy += pred_h;
+                r += 1;
+            }
+            if self.motion_mode == 1 {
+                self.apply_obmc(plane, num4x4w * 4, num4x4h * 4)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remap_interp_filter(filter: usize, dim: usize) -> usize {
+        if dim <= 4 {
+            if filter == 0 || filter == 2 {
+                4
+            } else if filter == 1 {
+                5
+            } else {
+                filter
+            }
+        } else {
+            filter
+        }
+    }
+
+    fn predict_inter_plane(
+        &mut self,
+        plane: usize,
+        ref_rc: &std::rc::Rc<RefFrameData>,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        mv: [i32; 2],
+        interp_cur: [u8; 2],
+    ) -> Result<()> {
+        let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
+        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+        let frame_w = self.hdr.frame_width.max(1) as i64;
+        let frame_h = self.hdr.frame_height.max(1) as i64;
+        // xScale/yScale per section 7.11.3.3.
+        let sh = REF_SCALE_SHIFT as u32;
+        let x_scale = (((ref_rc.upscaled_width as i64) << sh) + (frame_w / 2)) / frame_w;
+        let y_scale = (((ref_rc.frame_height as i64) << sh) + (frame_h / 2)) / frame_h;
+        let half_sample: i64 = 1 << (SUBPEL_BITS - 1);
+        let orig_x = ((x as i64) << SUBPEL_BITS) + (((2 * mv[1] as i64) >> subx)) + half_sample;
+        let orig_y = ((y as i64) << SUBPEL_BITS) + (((2 * mv[0] as i64) >> suby)) + half_sample;
+        let base_x = orig_x * x_scale - (half_sample << sh);
+        let base_y = orig_y * y_scale - (half_sample << sh);
+        let off: i64 = (1 << (SCALE_SUBPEL_BITS - SUBPEL_BITS)) / 2;
+        let rnd_shift = (REF_SCALE_SHIFT + SUBPEL_BITS - SCALE_SUBPEL_BITS) as u32;
+        let start_x = round2_signed_i64(base_x, rnd_shift) + off;
+        let start_y = round2_signed_i64(base_y, rnd_shift) + off;
+        let step_x = round2_signed_i64(x_scale, (REF_SCALE_SHIFT - SCALE_SUBPEL_BITS) as u32);
+        let step_y = round2_signed_i64(y_scale, (REF_SCALE_SHIFT - SCALE_SUBPEL_BITS) as u32);
+
+        let last_x = (((ref_rc.upscaled_width as i64) + subx as i64) >> subx) - 1;
+        let last_y = (((ref_rc.frame_height as i64) + suby as i64) >> suby) - 1;
+        let ref_stride = (ref_rc.mi_cols * MI_SIZE) >> subx;
+        let bit_depth = self.bit_depth() as u32;
+        let mut inter_round0: u32 = 3;
+        let mut inter_round1: u32 = 11;
+        if bit_depth == 12 {
+            inter_round0 += 2;
+            inter_round1 -= 2;
+        }
+        let filt_h = Self::remap_interp_filter(interp_cur[1] as usize, w);
+        let filt_v = Self::remap_interp_filter(interp_cur[0] as usize, h);
+        let intermediate_h = (((h as i64 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1)
+            >> SCALE_SUBPEL_BITS)
+            + 8;
+        let intermediate_h = intermediate_h.max(0) as usize;
+        let mut intermediate = vec![0i32; intermediate_h * w];
+        let base_sample_y = start_y >> 10;
+        for r in 0..intermediate_h {
+            let ref_row = clip3(
+                0,
+                last_y as i32,
+                (base_sample_y + r as i64 - 3) as i32,
+            ) as usize;
+            let row_off = ref_row * ref_stride;
+            for c in 0..w {
+                let p = start_x + step_x * c as i64;
+                let phase = ((p >> 6) & 15) as usize;
+                let taps = &SUBPEL_FILTERS[filt_h][phase];
+                let base_col = (p >> 10) - 3;
+                let mut s: i32 = 0;
+                for (t, tap) in taps.iter().enumerate() {
+                    let col = clip3(0, last_x as i32, (base_col + t as i64) as i32) as usize;
+                    s += tap * ref_rc.planes[plane][row_off + col] as i32;
+                }
+                intermediate[r * w + c] = round2(s, inter_round0);
+            }
+        }
+        let max_val = (1i32 << bit_depth) - 1;
+        let stride = self.plane_stride(plane);
+        let plane_h = self.plane_height(plane);
+        let frac_y = start_y & 1023;
+        for r in 0..h {
+            let p = frac_y + step_y * r as i64;
+            let phase = ((p >> 6) & 15) as usize;
+            let taps = &SUBPEL_FILTERS[filt_v][phase];
+            let base_row = (p >> 10) as usize;
+            for c in 0..w {
+                let mut s: i32 = 0;
+                for (t, tap) in taps.iter().enumerate() {
+                    s += tap * intermediate[(base_row + t) * w + c];
+                }
+                let v = clip3(0, max_val, round2(s, inter_round1)) as u16;
+                let (dx, dy) = (x + c, y + r);
+                if dx < stride && dy < plane_h {
+                    self.planes[plane][dy * stride + dx] = v;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1629,6 +4185,15 @@ impl<'a> TileDecoder<'a> {
                     );
                     let num4x4w = bw4(plane_sz);
                     let num4x4h = bh4(plane_sz);
+                    if plane == 0 && self.is_inter && !self.lossless {
+                        self.transform_tree_inter(
+                            mi_col_chunk * MI_SIZE,
+                            mi_row_chunk * MI_SIZE,
+                            num4x4w * 4,
+                            num4x4h * 4,
+                        )?;
+                        continue;
+                    }
                     let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
                     let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
                     let base_x_block = (self.mi_col >> subx) * MI_SIZE;
@@ -1652,6 +4217,45 @@ impl<'a> TileDecoder<'a> {
                 }
                 let _ = (mi_row_chunk, mi_col_chunk);
             }
+        }
+        Ok(())
+    }
+
+    fn transform_tree_inter(
+        &mut self,
+        start_x: usize,
+        start_y: usize,
+        w: usize,
+        h: usize,
+    ) -> Result<()> {
+        // Section 7.10 `transform_tree`: luma sizes come from InterTxSizes.
+        if start_x >= self.mi_cols * MI_SIZE || start_y >= self.mi_rows * MI_SIZE {
+            return Ok(());
+        }
+        let row = start_y >> 2;
+        let col = start_x >> 2;
+        let luma_tx = self.inter_tx_sizes[row * self.mi_cols + col] as usize;
+        if w <= tx_w(luma_tx) && h <= tx_h(luma_tx) {
+            let mut tx_sz = luma_tx;
+            for cand in 0..TX_SIZES_ALL {
+                if tx_w(cand) == w && tx_h(cand) == h {
+                    tx_sz = cand;
+                    break;
+                }
+            }
+            return self.transform_block(0, start_x, start_y, tx_sz, 0, 0);
+        }
+        if w > h {
+            self.transform_tree_inter(start_x, start_y, w / 2, h)?;
+            self.transform_tree_inter(start_x + w / 2, start_y, w / 2, h)?;
+        } else if w < h {
+            self.transform_tree_inter(start_x, start_y, w, h / 2)?;
+            self.transform_tree_inter(start_x, start_y + h / 2, w, h / 2)?;
+        } else {
+            self.transform_tree_inter(start_x, start_y, w / 2, h / 2)?;
+            self.transform_tree_inter(start_x + w / 2, start_y, w / 2, h / 2)?;
+            self.transform_tree_inter(start_x, start_y + h / 2, w / 2, h / 2)?;
+            self.transform_tree_inter(start_x + w / 2, start_y + h / 2, w / 2, h / 2)?;
         }
         Ok(())
     }
@@ -1716,7 +4320,9 @@ impl<'a> TileDecoder<'a> {
         let stride = self.plane_stride(plane);
         let is_palette = (plane == 0 && self.palette_size_y > 0)
             || (plane > 0 && self.palette_size_uv > 0);
-        if is_palette {
+        if self.is_inter {
+            // Prediction already filled by `compute_prediction`.
+        } else if is_palette {
             // Palette prediction (section 7.11.4).
             for i in 0..tx_h(tx_sz) {
                 for j in 0..tx_w(tx_sz) {
@@ -1763,7 +4369,7 @@ impl<'a> TileDecoder<'a> {
         )?;
         }
 
-        if plane > 0 && self.uv_mode == UV_CFL_PRED {
+        if plane > 0 && !self.is_inter && self.uv_mode == UV_CFL_PRED {
             let cfl_luma_stride = self.plane_stride(0);
             let cfl_bit_depth = self.bit_depth();
             let cfl_ssx = self.subsampling_x();
@@ -1785,7 +4391,7 @@ impl<'a> TileDecoder<'a> {
                 stride,
             )?;
         }
-        if plane == 0 {
+        if plane == 0 && !self.is_inter {
             self.max_luma_w = start_x + step_x * 4;
             self.max_luma_h = start_y + step_y * 4;
         }
@@ -1914,25 +4520,42 @@ impl<'a> TileDecoder<'a> {
 
     fn transform_type(&mut self, x4: usize, y4: usize, tx_sz: usize) {
         let set = self.get_tx_set(tx_sz);
-        let qindex = self.get_qindex(false, self.segment_id);
-        let tx_type = if set > 0 && qindex > 0 && !self.is_inter {
-            let intra_dir = if self.use_filter_intra {
-                FILTER_INTRA_MODE_TO_INTRA_DIR[self.filter_intra_mode]
-            } else {
-                self.y_mode
-            };
+        let qindex = self.get_qindex(true, self.segment_id);
+        let tx_type = if set > 0 && qindex > 0 {
             let sqr = tx_size_sqr(tx_sz);
-            let sym = if set == TX_SET_INTRA_1 {
-                self.sd
-                    .read_symbol(&mut self.cdf.intra_tx_type_set1[sqr][intra_dir])
+            if self.is_inter {
+                let sym = if set == TX_SET_INTER_1 {
+                    self.sd.read_symbol(&mut self.cdf.inter_tx_type_set1[sqr.min(1)])
+                } else if set == TX_SET_INTER_2 {
+                    self.sd.read_symbol(&mut self.cdf.inter_tx_type_set2)
+                } else {
+                    self.sd.read_symbol(&mut self.cdf.inter_tx_type_set3[sqr])
+                };
+                if set == TX_SET_INTER_1 {
+                    TX_TYPE_INTER_INV_SET1[sym as usize] as usize
+                } else if set == TX_SET_INTER_2 {
+                    TX_TYPE_INTER_INV_SET2[sym as usize] as usize
+                } else {
+                    TX_TYPE_INTER_INV_SET3[sym as usize] as usize
+                }
             } else {
-                self.sd
-                    .read_symbol(&mut self.cdf.intra_tx_type_set2[sqr][intra_dir])
-            };
-            if set == TX_SET_INTRA_1 {
-                TX_TYPE_INTRA_INV_SET1[sym as usize] as usize
-            } else {
-                TX_TYPE_INTRA_INV_SET2[sym as usize] as usize
+                let intra_dir = if self.use_filter_intra {
+                    FILTER_INTRA_MODE_TO_INTRA_DIR[self.filter_intra_mode]
+                } else {
+                    self.y_mode
+                };
+                let sym = if set == TX_SET_INTRA_1 {
+                    self.sd
+                        .read_symbol(&mut self.cdf.intra_tx_type_set1[sqr][intra_dir])
+                } else {
+                    self.sd
+                        .read_symbol(&mut self.cdf.intra_tx_type_set2[sqr][intra_dir])
+                };
+                if set == TX_SET_INTRA_1 {
+                    TX_TYPE_INTRA_INV_SET1[sym as usize] as usize
+                } else {
+                    TX_TYPE_INTRA_INV_SET2[sym as usize] as usize
+                }
             }
         } else {
             DCT_DCT
@@ -3309,7 +5932,7 @@ impl<'a> TileDecoder<'a> {
             self.lf_tx_sizes[plane][(prev_row >> suby) * lf_w + (prev_col >> subx)] as usize;
         let plane_size = plane_residual_size(mi_size, plane, subx, suby);
         let skip = self.skips[mi_idx] != 0;
-        let is_intra = true; // only intra frames are supported
+        let is_intra = self.is_inters[mi_idx] == 0;
         let is_block_edge = if pass == 0 {
             x_p % block_w(plane_size) == 0
         } else {
@@ -3391,8 +6014,20 @@ impl<'a> TileDecoder<'a> {
         }
         if self.hdr.loop_filter_delta_enabled {
             let n_shift = lvl_seg >> 5;
-            // Only intra frames are supported, so `ref` is always INTRA_FRAME.
-            lvl_seg += self.hdr.loop_filter_ref_deltas[INTRA_FRAME as usize] << n_shift;
+            let ref_frame = self.ref_frames_mv[idx][0];
+            if ref_frame == INTRA_FRAME {
+                lvl_seg += self.hdr.loop_filter_ref_deltas[INTRA_FRAME as usize] << n_shift;
+            } else {
+                let mode = self.y_modes[idx] as usize;
+                // GLOBAL_GLOBALMV has extended-mode value 28.
+                let mode_type = if mode >= NEARESTMV && mode != GLOBALMV && mode != 28 {
+                    1
+                } else {
+                    0
+                };
+                lvl_seg += (self.hdr.loop_filter_ref_deltas[ref_frame as usize] << n_shift)
+                    + (self.hdr.loop_filter_mode_deltas[mode_type] << n_shift);
+            }
             lvl_seg = clip3(0, MAX_LOOP_FILTER, lvl_seg);
         }
         let sharpness = self.hdr.loop_filter_sharpness as i32;
@@ -3895,6 +6530,52 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// Snapshot this frame's post-filter coded planes and per-block fields
+    /// for storage as a reference frame. Call after `apply_filters` and
+    /// before superres upscaling / film grain.
+    pub fn take_ref_data(&mut self) -> RefFrameData {
+        let mut saved_order_hints = [0u32; TOTAL_REFS_PER_FRAME];
+        for slot in LAST_FRAME..=ALTREF_FRAME {
+            let buf = self.hdr.ref_frame_idx[(slot - LAST_FRAME) as usize] as usize;
+            saved_order_hints[slot as usize] = self
+                .refs
+                .get(buf)
+                .and_then(|o| o.as_ref())
+                .map(|r| r.order_hint)
+                .unwrap_or(0);
+        }
+        let frame_type_code = match self.hdr.frame_type {
+            crate::frame::FrameType::Key => KEY_FRAME,
+            crate::frame::FrameType::Inter => INTER_FRAME,
+            crate::frame::FrameType::IntraOnly => INTRA_ONLY_FRAME,
+            crate::frame::FrameType::Switch => SWITCH_FRAME,
+        };
+        RefFrameData {
+            planes: self.planes.clone(),
+            mi_cols: self.mi_cols,
+            mi_rows: self.mi_rows,
+            frame_width: self.hdr.frame_width,
+            frame_height: self.hdr.frame_height,
+            upscaled_width: self.hdr.upscaled_width,
+            order_hint: self.hdr.order_hint,
+            frame_id: self.hdr.current_frame_id,
+            segment_ids: self.segment_ids.clone(),
+            mv: self.mv.clone(),
+            ref_frames_mv: self.ref_frames_mv.clone(),
+            y_modes: self.y_modes.clone(),
+            comp_groups: self.comp_groups.clone(),
+            compound_idxs: self.compound_idxs.clone(),
+            cdfs: self.cdf.clone(),
+            gm_params: self.hdr.gm_params,
+            seg_feature_enabled: self.hdr.seg_feature_enabled,
+            seg_feature_data: self.hdr.seg_feature_data,
+            saved_order_hints,
+            frame_type_code,
+            render_width: self.hdr.render_width,
+            render_height: self.hdr.render_height,
+        }
+    }
+
     pub fn into_decoded(self) -> Decoded {
         let width = self
             .upscaled_stride
@@ -3927,7 +6608,7 @@ impl<'a> TileDecoder<'a> {
         self.mi_col_end = mi_col_end;
         self.mi_row_start = mi_row_start;
         self.mi_row_end = mi_row_end;
-        self.cdf = CdfContext::default();
+        self.cdf.clone_from(&self.frame_cdf);
         self.sd = SymbolDecoder::new(data)?;
         self.sd.disable_cdf_update = self.hdr.disable_cdf_update;
         Ok(())

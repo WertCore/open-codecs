@@ -144,6 +144,25 @@ impl<'a> BitReader<'a> {
         Ok((v << 1) - m + extra)
     }
 
+    /// `decode_subexp(numSyms)` (section 5.11.45, raw-bit variant).
+    pub fn subexp(&mut self, num_syms: u32) -> Result<u32> {
+        let (mut i, mut mk) = (0u32, 0u32);
+        let k = 3u32;
+        loop {
+            let b2 = if i != 0 { k + i - 1 } else { k };
+            let a = 1u32 << b2;
+            if num_syms <= mk + 3 * a {
+                return Ok(self.ns(num_syms - mk)? + mk);
+            }
+            if self.bit()? != 0 {
+                i += 1;
+                mk += a;
+            } else {
+                return Ok(self.u(b2)? + mk);
+            }
+        }
+    }
+
     /// `byte_alignment()`: consume zero bits until the next byte boundary.
     pub fn byte_align(&mut self) -> Result<()> {
         while self.bit_pos & 7 != 0 {

@@ -81,6 +81,15 @@ pub struct FrameHeader {
     pub order_hint: u32,
     pub primary_ref_frame: u8,
     pub refresh_frame_flags: u8,
+    pub ref_frame_idx: [u8; REFS_PER_FRAME],
+    pub frame_refs_short_signaling: bool,
+    pub ref_order_hints: [u32; NUM_REF_FRAMES],
+    pub is_filter_switchable: bool,
+    pub interpolation_filter: u8,
+    pub is_motion_mode_switchable: bool,
+    pub use_ref_frame_mvs: bool,
+    pub allow_high_precision_mv: bool,
+    pub skip_mode_frame: [u8; 2],
 
     pub use_superres: bool,
     pub superres_denom: u32,
@@ -115,6 +124,9 @@ pub struct FrameHeader {
     pub segmentation_enabled: bool,
     pub seg_feature_enabled: [[bool; SEG_LVL_MAX]; MAX_SEGMENTS],
     pub seg_feature_data: [[i32; SEG_LVL_MAX]; MAX_SEGMENTS],
+    pub seg_update_map: bool,
+    pub seg_temporal_update: bool,
+    pub seg_update_data: bool,
     pub seg_id_pre_skip: bool,
     pub last_active_seg_id: u8,
 
@@ -162,13 +174,55 @@ pub struct FrameHeader {
     pub header_bits: usize,
 }
 
-const GM_IDENTITY: u8 = 0;
+pub(crate) const GM_IDENTITY: u8 = 0;
 #[allow(dead_code)]
-const GM_TRANSLATION: u8 = 1;
+pub(crate) const GM_TRANSLATION: u8 = 1;
 #[allow(dead_code)]
-const GM_ROTZOOM: u8 = 2;
+pub(crate) const GM_ROTZOOM: u8 = 2;
 #[allow(dead_code)]
-const GM_AFFINE: u8 = 3;
+pub(crate) const GM_AFFINE: u8 = 3;
+
+/// Reference-frame context needed to complete inter frame header parsing
+/// (set_frame_refs, frame_size_with_refs, skip_mode_params, global motion
+/// predictors). All-zero dims/hints represent "no reference frames".
+#[derive(Clone, Debug)]
+pub struct RefContext {
+    pub ref_order_hint: [u32; NUM_REF_FRAMES],
+    pub ref_upscaled_width: [u32; NUM_REF_FRAMES],
+    pub ref_frame_height: [u32; NUM_REF_FRAMES],
+    pub ref_render_width: [u32; NUM_REF_FRAMES],
+    pub ref_render_height: [u32; NUM_REF_FRAMES],
+    pub ref_gm_params: [[[i32; 6]; TOTAL_REFS_PER_FRAME]; NUM_REF_FRAMES],
+    pub seg_feature_enabled: [[[bool; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
+    pub seg_feature_data: [[[i32; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
+}
+
+impl Default for RefContext {
+    fn default() -> Self {
+        let mut gm = [[[0i32; 6]; TOTAL_REFS_PER_FRAME]; NUM_REF_FRAMES];
+        for buf in gm.iter_mut() {
+            for params in buf.iter_mut() {
+                for (i, v) in params.iter_mut().enumerate() {
+                    *v = if i % 3 == 2 {
+                        1 << WARPEDMODEL_PREC_BITS
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        Self {
+            ref_order_hint: [0; NUM_REF_FRAMES],
+            ref_upscaled_width: [0; NUM_REF_FRAMES],
+            ref_frame_height: [0; NUM_REF_FRAMES],
+            ref_render_width: [0; NUM_REF_FRAMES],
+            ref_render_height: [0; NUM_REF_FRAMES],
+            ref_gm_params: gm,
+            seg_feature_enabled: [[[false; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
+            seg_feature_data: [[[0; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
+        }
+    }
+}
 
 /// Parse the uncompressed header for an intra frame. `temporal_id` and
 /// `spatial_id` come from the OBU extension header.
@@ -177,6 +231,16 @@ pub fn parse_uncompressed_header(
     data: &[u8],
     temporal_id: u8,
     spatial_id: u8,
+) -> Result<FrameHeader> {
+    parse_uncompressed_header_with_refs(seq, data, temporal_id, spatial_id, &RefContext::default())
+}
+
+pub fn parse_uncompressed_header_with_refs(
+    seq: &SequenceHeader,
+    data: &[u8],
+    temporal_id: u8,
+    spatial_id: u8,
+    refs: &RefContext,
 ) -> Result<FrameHeader> {
     let mut br = BitReader::new(data);
 
@@ -219,27 +283,6 @@ pub fn parse_uncompressed_header(
         } else {
             br.flag()?
         };
-    }
-
-    if !frame_type.is_intra() {
-        return Err(Error::Unsupported("inter frame reconstruction"));
-    }
-
-    let all_frames = ((1u32 << NUM_REF_FRAMES) - 1) as u8;
-    let refresh_frame_flags = if frame_type == FrameType::Switch
-        || (frame_type == FrameType::Key && show_frame)
-    {
-        all_frames
-    } else {
-        br.u(8)? as u8
-    };
-
-    if !frame_type.is_intra() || refresh_frame_flags != all_frames {
-        if error_resilient_mode && seq.enable_order_hint {
-            for _ in 0..NUM_REF_FRAMES {
-                let _ = br.u(seq.order_hint_bits as u32)?;
-            }
-        }
     }
 
     let disable_cdf_update = br.flag()?;
@@ -301,6 +344,24 @@ pub fn parse_uncompressed_header(
         }
     }
 
+    let all_frames = ((1u32 << NUM_REF_FRAMES) - 1) as u8;
+    let refresh_frame_flags = if frame_type == FrameType::Switch
+        || (frame_type == FrameType::Key && show_frame)
+    {
+        all_frames
+    } else {
+        br.u(8)? as u8
+    };
+
+    let mut ref_order_hints = [0u32; NUM_REF_FRAMES];
+    if !frame_type.is_intra() || refresh_frame_flags != all_frames {
+        if error_resilient_mode && seq.enable_order_hint {
+            for slot in ref_order_hints.iter_mut() {
+                *slot = br.u(seq.order_hint_bits as u32)?;
+            }
+        }
+    }
+
     let allow_intrabc;
 
     let mut use_superres = false;
@@ -308,27 +369,136 @@ pub fn parse_uncompressed_header(
     let mut upscaled_width = 0u32;
     let mut frame_width = 0u32;
     let mut frame_height = 0u32;
-    let render_width;
-    let render_height;
+    let mut render_width = 0u32;
+    let mut render_height = 0u32;
 
-    // FrameIsIntra is guaranteed at this point.
-    frame_size(
-        &mut br,
-        seq,
-        frame_size_override_flag,
-        &mut use_superres,
-        &mut superres_denom,
-        &mut upscaled_width,
-        &mut frame_width,
-        &mut frame_height,
-    )?;
-    let (rw, rh) = render_size(&mut br, upscaled_width, frame_height)?;
-    render_width = rw;
-    render_height = rh;
-    if allow_screen_content_tools && upscaled_width == frame_width {
-        allow_intrabc = br.flag()?;
+    let mut ref_frame_idx = [0u8; REFS_PER_FRAME];
+    let mut frame_refs_short_signaling = false;
+    let mut is_filter_switchable = false;
+    let mut interpolation_filter = 0u8;
+    let mut is_motion_mode_switchable = false;
+    let mut use_ref_frame_mvs = false;
+    let mut allow_high_precision_mv = false;
+    if frame_type.is_intra() {
+        frame_size(
+            &mut br,
+            seq,
+            frame_size_override_flag,
+            &mut use_superres,
+            &mut superres_denom,
+            &mut upscaled_width,
+            &mut frame_width,
+            &mut frame_height,
+        )?;
+        let (rw, rh) = render_size(&mut br, upscaled_width, frame_height)?;
+        render_width = rw;
+        render_height = rh;
+        if allow_screen_content_tools && upscaled_width == frame_width {
+            allow_intrabc = br.flag()?;
+        } else {
+            allow_intrabc = false;
+        }
     } else {
         allow_intrabc = false;
+        frame_refs_short_signaling = if !seq.enable_order_hint {
+            false
+        } else {
+            br.flag()?
+        };
+        if frame_refs_short_signaling {
+            let last_frame_idx = br.u(3)? as u8;
+            let gold_frame_idx = br.u(3)? as u8;
+            ref_frame_idx = set_frame_refs(
+                last_frame_idx,
+                gold_frame_idx,
+                order_hint,
+                seq.order_hint_bits as u32,
+                &refs.ref_order_hint,
+            );
+        }
+        for slot in ref_frame_idx.iter_mut() {
+            if !frame_refs_short_signaling {
+                *slot = br.u(3)? as u8;
+            }
+            if seq.frame_id_numbers_present {
+                let _ = br.u(seq.delta_frame_id_length_minus_2 as u32 + 2)?;
+            }
+        }
+        if frame_size_override_flag && !error_resilient_mode {
+            // frame_size_with_refs()
+            let mut found = false;
+            for i in 0..REFS_PER_FRAME {
+                if br.flag()? {
+                    let b = ref_frame_idx[i] as usize;
+                    upscaled_width = refs.ref_upscaled_width[b];
+                    frame_height = refs.ref_frame_height[b];
+                    render_width = refs.ref_render_width[b];
+                    render_height = refs.ref_render_height[b];
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                // superres_params() + compute_image_size() for the found ref.
+                if seq.enable_superres {
+                    use_superres = br.flag()?;
+                }
+                if use_superres {
+                    let coded_denom = br.u(SUPERRES_DENOM_BITS)?;
+                    superres_denom = coded_denom + SUPERRES_DENOM_MIN;
+                } else {
+                    superres_denom = SUPERRES_NUM;
+                }
+                frame_width = (upscaled_width * SUPERRES_NUM + (superres_denom / 2))
+                    / superres_denom;
+            } else {
+                frame_size(
+                    &mut br,
+                    seq,
+                    frame_size_override_flag,
+                    &mut use_superres,
+                    &mut superres_denom,
+                    &mut upscaled_width,
+                    &mut frame_width,
+                    &mut frame_height,
+                )?;
+                let (rw, rh) = render_size(&mut br, upscaled_width, frame_height)?;
+                render_width = rw;
+                render_height = rh;
+            }
+        } else {
+            frame_size(
+                &mut br,
+                seq,
+                frame_size_override_flag,
+                &mut use_superres,
+                &mut superres_denom,
+                &mut upscaled_width,
+                &mut frame_width,
+                &mut frame_height,
+            )?;
+            let (rw, rh) = render_size(&mut br, upscaled_width, frame_height)?;
+            render_width = rw;
+            render_height = rh;
+        }
+        allow_high_precision_mv = if force_integer_mv {
+            false
+        } else {
+            br.flag()?
+        };
+        // read_interpolation_filter()
+        is_filter_switchable = br.flag()?;
+        interpolation_filter = if is_filter_switchable {
+            4
+        } else {
+            br.u(2)? as u8
+        };
+        is_motion_mode_switchable = br.flag()?;
+        use_ref_frame_mvs = if error_resilient_mode || !seq.enable_ref_frame_mvs {
+            false
+        } else {
+            br.flag()?
+        };
     }
 
     let disable_frame_end_update_cdf = if reduced || disable_cdf_update {
@@ -344,7 +514,7 @@ pub fn parse_uncompressed_header(
 
     let quant = parse_quantization(&mut br, seq)?;
 
-    let seg = parse_segmentation(&mut br, primary_ref_frame)?;
+    let seg = parse_segmentation(&mut br, primary_ref_frame, refs, &ref_frame_idx)?;
 
     let (delta_q_present, delta_q_res) = if quant.base_q_idx > 0 {
         let present = br.flag()?;
@@ -387,16 +557,37 @@ pub fn parse_uncompressed_header(
         TxMode::Largest
     };
 
-    // frame_reference_mode(): intra -> reference_select = 0, no bits.
-    let reference_select = false;
-    // skip_mode_params(): intra -> skip_mode_present = 0, no bits.
-    let skip_mode_present = false;
-    // allow_warped_motion: intra -> 0, no bits.
-    let allow_warped_motion = false;
+    // frame_reference_mode()
+    let reference_select = if frame_type.is_intra() {
+        false
+    } else {
+        br.flag()?
+    };
+    // skip_mode_params()
+    let (skip_mode_present, skip_mode_frame) = if frame_type.is_intra()
+        || !reference_select
+        || !seq.enable_order_hint
+    {
+        (false, [LAST_FRAME, LAST_FRAME])
+    } else {
+        match compute_skip_mode_frames(order_hint, seq.order_hint_bits as u32, refs, &ref_frame_idx) {
+            Some(frames) => (br.flag()?, frames),
+            None => (false, [LAST_FRAME, LAST_FRAME]),
+        }
+    };
+    // allow_warped_motion
+    let allow_warped_motion = if frame_type.is_intra()
+        || error_resilient_mode
+        || !seq.enable_warped_motion
+    {
+        false
+    } else {
+        br.flag()?
+    };
 
     let reduced_tx_set = br.flag()?;
 
-    // global_motion_params(): intra -> identity defaults, no bits.
+    // global_motion_params()
     let mut gm_type = [GM_IDENTITY; TOTAL_REFS_PER_FRAME];
     let mut gm_params = [[0i32; 6]; TOTAL_REFS_PER_FRAME];
     for (r, params) in gm_params.iter_mut().enumerate() {
@@ -409,6 +600,40 @@ pub fn parse_uncompressed_header(
         }
         gm_type[r] = GM_IDENTITY;
     }
+    if !frame_type.is_intra() {
+        for r in LAST_FRAME..=ALTREF_FRAME {
+            let r = r as usize;
+            let is_global = br.flag()?;
+            let ty = if is_global {
+                let is_rot_zoom = br.flag()?;
+                if is_rot_zoom {
+                    GM_ROTZOOM
+                } else if br.flag()? {
+                    GM_TRANSLATION
+                } else {
+                    GM_AFFINE
+                }
+            } else {
+                GM_IDENTITY
+            };
+            gm_type[r] = ty;
+            if ty >= GM_ROTZOOM {
+                read_global_param(&mut br, ty, r, 2, primary_ref_frame, refs, &ref_frame_idx, allow_high_precision_mv, &mut gm_params)?;
+                read_global_param(&mut br, ty, r, 3, primary_ref_frame, refs, &ref_frame_idx, allow_high_precision_mv, &mut gm_params)?;
+                if ty == GM_AFFINE {
+                    read_global_param(&mut br, ty, r, 4, primary_ref_frame, refs, &ref_frame_idx, allow_high_precision_mv, &mut gm_params)?;
+                    read_global_param(&mut br, ty, r, 5, primary_ref_frame, refs, &ref_frame_idx, allow_high_precision_mv, &mut gm_params)?;
+                } else {
+                    gm_params[r][4] = -gm_params[r][3];
+                    gm_params[r][5] = gm_params[r][2];
+                }
+            }
+            if ty >= GM_TRANSLATION {
+                read_global_param(&mut br, ty, r, 0, primary_ref_frame, refs, &ref_frame_idx, allow_high_precision_mv, &mut gm_params)?;
+                read_global_param(&mut br, ty, r, 1, primary_ref_frame, refs, &ref_frame_idx, allow_high_precision_mv, &mut gm_params)?;
+            }
+        }
+    }
 
     let film_grain = parse_film_grain(&mut br, seq, frame_type, show_frame, showable_frame)?;
 
@@ -417,10 +642,6 @@ pub fn parse_uncompressed_header(
     // Silence unused-mut warnings for fields reserved for the inter path.
     let _ = force_integer_mv;
     let _ = current_frame_id;
-    let _ = order_hint;
-    let _ = reference_select;
-    let _ = skip_mode_present;
-    let _ = allow_warped_motion;
 
     Ok(FrameHeader {
         show_existing_frame,
@@ -438,6 +659,15 @@ pub fn parse_uncompressed_header(
         order_hint,
         primary_ref_frame,
         refresh_frame_flags,
+        ref_frame_idx,
+        frame_refs_short_signaling,
+        ref_order_hints,
+        is_filter_switchable,
+        interpolation_filter,
+        is_motion_mode_switchable,
+        use_ref_frame_mvs,
+        allow_high_precision_mv,
+        skip_mode_frame,
         use_superres,
         superres_denom,
         upscaled_width,
@@ -468,6 +698,9 @@ pub fn parse_uncompressed_header(
         segmentation_enabled: seg.enabled,
         seg_feature_enabled: seg.feature_enabled,
         seg_feature_data: seg.feature_data,
+        seg_update_map: seg.seg_update_map,
+        seg_temporal_update: seg.seg_temporal_update,
+        seg_update_data: seg.seg_update_data,
         seg_id_pre_skip: seg.seg_id_pre_skip,
         last_active_seg_id: seg.last_active_seg_id,
         delta_q_present,
@@ -774,22 +1007,32 @@ struct Seg {
     feature_data: [[i32; SEG_LVL_MAX]; MAX_SEGMENTS],
     seg_id_pre_skip: bool,
     last_active_seg_id: u8,
+    seg_update_map: bool,
+    seg_temporal_update: bool,
+    seg_update_data: bool,
 }
 
-fn parse_segmentation(br: &mut BitReader<'_>, primary_ref_frame: u8) -> Result<Seg> {
+fn parse_segmentation(
+    br: &mut BitReader<'_>,
+    primary_ref_frame: u8,
+    refs: &RefContext,
+    ref_frame_idx: &[u8; REFS_PER_FRAME],
+) -> Result<Seg> {
     let enabled = br.flag()?;
     let mut feature_enabled = [[false; SEG_LVL_MAX]; MAX_SEGMENTS];
     let mut feature_data = [[0i32; SEG_LVL_MAX]; MAX_SEGMENTS];
+    let (mut seg_update_map, mut seg_temporal_update, mut seg_update_data) = (false, false, false);
     if enabled {
         let update_data = if primary_ref_frame == PRIMARY_REF_NONE {
             true
         } else {
-            let _update_map = br.flag()?;
-            if _update_map {
-                let _temporal_update = br.flag()?;
+            seg_update_map = br.flag()?;
+            if seg_update_map {
+                seg_temporal_update = br.flag()?;
             }
             br.flag()?
         };
+        seg_update_data = update_data;
         if update_data {
             for i in 0..MAX_SEGMENTS {
                 for j in 0..SEG_LVL_MAX {
@@ -812,6 +1055,11 @@ fn parse_segmentation(br: &mut BitReader<'_>, primary_ref_frame: u8) -> Result<S
             }
         }
     }
+    if enabled && !seg_update_data && primary_ref_frame != PRIMARY_REF_NONE {
+        let buf = ref_frame_idx[primary_ref_frame as usize] as usize;
+        feature_enabled = refs.seg_feature_enabled[buf];
+        feature_data = refs.seg_feature_data[buf];
+    }
     let mut seg_id_pre_skip = false;
     let mut last_active_seg_id = 0u8;
     for i in 0..MAX_SEGMENTS {
@@ -830,6 +1078,9 @@ fn parse_segmentation(br: &mut BitReader<'_>, primary_ref_frame: u8) -> Result<S
         feature_data,
         seg_id_pre_skip,
         last_active_seg_id,
+        seg_update_map,
+        seg_temporal_update,
+        seg_update_data,
     })
 }
 
@@ -1116,4 +1367,232 @@ fn parse_film_grain(
     g.overlap_flag = br.flag()?;
     g.clip_to_restricted_range = br.flag()?;
     Ok(Some(g))
+}
+
+/// `get_relative_dist(a, b)` from section 5.9.
+pub fn get_relative_dist(a: u32, b: u32, bits: u32) -> i32 {
+    if bits == 0 {
+        return 0;
+    }
+    let m = 1i64 << (bits - 1);
+    let d = a as i64 - b as i64;
+    ((d & (m - 1)) - (d & m)) as i32
+}
+
+/// `set_frame_refs()` process (section 7.4): compute ref_frame_idx from
+/// last/gold indices and the stored RefOrderHint array.
+fn set_frame_refs(
+    last_frame_idx: u8,
+    gold_frame_idx: u8,
+    order_hint: u32,
+    order_hint_bits: u32,
+    ref_order_hint: &[u32; NUM_REF_FRAMES],
+) -> [u8; REFS_PER_FRAME] {
+    let mut idx = [-1i32; REFS_PER_FRAME];
+    idx[(LAST_FRAME - LAST_FRAME) as usize] = last_frame_idx as i32;
+    idx[(GOLDEN_FRAME - LAST_FRAME) as usize] = gold_frame_idx as i32;
+    let mut used = [false; NUM_REF_FRAMES];
+    used[last_frame_idx as usize] = true;
+    used[gold_frame_idx as usize] = true;
+    let cur = 1i32 << (order_hint_bits - 1);
+    let shifted: [i32; NUM_REF_FRAMES] = std::array::from_fn(|i| {
+        cur + get_relative_dist(ref_order_hint[i], order_hint, order_hint_bits)
+    });
+    let find_latest_backward = |used: &[bool; NUM_REF_FRAMES]| -> i32 {
+        let (mut r, mut latest) = (-1i32, i32::MIN);
+        for i in 0..NUM_REF_FRAMES {
+            let h = shifted[i];
+            if !used[i] && h >= cur && (r < 0 || h >= latest) {
+                r = i as i32;
+                latest = h;
+            }
+        }
+        r
+    };
+    let find_earliest_backward = |used: &[bool; NUM_REF_FRAMES]| -> i32 {
+        let (mut r, mut earliest) = (-1i32, i32::MAX);
+        for i in 0..NUM_REF_FRAMES {
+            let h = shifted[i];
+            if !used[i] && h >= cur && (r < 0 || h < earliest) {
+                r = i as i32;
+                earliest = h;
+            }
+        }
+        r
+    };
+    let find_latest_forward = |used: &[bool; NUM_REF_FRAMES]| -> i32 {
+        let (mut r, mut latest) = (-1i32, i32::MIN);
+        for i in 0..NUM_REF_FRAMES {
+            let h = shifted[i];
+            if !used[i] && h < cur && (r < 0 || h >= latest) {
+                r = i as i32;
+                latest = h;
+            }
+        }
+        r
+    };
+    let r = find_latest_backward(&used);
+    if r >= 0 {
+        idx[(ALTREF_FRAME - LAST_FRAME) as usize] = r;
+        used[r as usize] = true;
+    }
+    let r = find_earliest_backward(&used);
+    if r >= 0 {
+        idx[(BWDREF_FRAME - LAST_FRAME) as usize] = r;
+        used[r as usize] = true;
+    }
+    let r = find_earliest_backward(&used);
+    if r >= 0 {
+        idx[(ALTREF2_FRAME - LAST_FRAME) as usize] = r;
+        used[r as usize] = true;
+    }
+    const REF_FRAME_LIST: [u8; REFS_PER_FRAME - 2] = [
+        LAST2_FRAME,
+        LAST3_FRAME,
+        BWDREF_FRAME,
+        ALTREF2_FRAME,
+        ALTREF_FRAME,
+    ];
+    for &ref_frame in &REF_FRAME_LIST {
+        let slot = (ref_frame - LAST_FRAME) as usize;
+        if idx[slot] < 0 {
+            let r = find_latest_forward(&used);
+            if r >= 0 {
+                idx[slot] = r;
+                used[r as usize] = true;
+            }
+        }
+    }
+    let (mut smallest, mut earliest) = (-1i32, i32::MAX);
+    for i in 0..NUM_REF_FRAMES {
+        if smallest < 0 || shifted[i] < earliest {
+            smallest = i as i32;
+            earliest = shifted[i];
+        }
+    }
+    let mut out = [0u8; REFS_PER_FRAME];
+    for i in 0..REFS_PER_FRAME {
+        out[i] = if idx[i] < 0 { smallest as u8 } else { idx[i] as u8 };
+    }
+    out
+}
+
+/// `skip_mode_params()` forward/backward selection (section 5.11.41).
+fn compute_skip_mode_frames(
+    order_hint: u32,
+    order_hint_bits: u32,
+    refs: &RefContext,
+    ref_frame_idx: &[u8; REFS_PER_FRAME],
+) -> Option<[u8; 2]> {
+    let (mut forward_idx, mut forward_hint) = (-1i32, 0i32);
+    let (mut backward_idx, mut backward_hint) = (-1i32, 0i32);
+    for i in 0..REFS_PER_FRAME {
+        let hint = refs.ref_order_hint[ref_frame_idx[i] as usize];
+        let rel = get_relative_dist(hint, order_hint, order_hint_bits);
+        if rel < 0 {
+            if forward_idx < 0
+                || get_relative_dist(hint, forward_hint as u32, order_hint_bits) > 0
+            {
+                forward_idx = i as i32;
+                forward_hint = hint as i32;
+            }
+        } else if rel > 0 {
+            if backward_idx < 0
+                || get_relative_dist(hint, backward_hint as u32, order_hint_bits) < 0
+            {
+                backward_idx = i as i32;
+                backward_hint = hint as i32;
+            }
+        }
+    }
+    if forward_idx < 0 {
+        return None;
+    }
+    if backward_idx >= 0 {
+        let (a, b) = (forward_idx.min(backward_idx), forward_idx.max(backward_idx));
+        return Some([LAST_FRAME + a as u8, LAST_FRAME + b as u8]);
+    }
+    let (mut second_idx, mut second_hint) = (-1i32, 0i32);
+    for i in 0..REFS_PER_FRAME {
+        let hint = refs.ref_order_hint[ref_frame_idx[i] as usize];
+        if get_relative_dist(hint, forward_hint as u32, order_hint_bits) < 0 {
+            if second_idx < 0
+                || get_relative_dist(hint, second_hint as u32, order_hint_bits) > 0
+            {
+                second_idx = i as i32;
+                second_hint = hint as i32;
+            }
+        }
+    }
+    if second_idx < 0 {
+        return None;
+    }
+    let (a, b) = (forward_idx.min(second_idx), forward_idx.max(second_idx));
+    Some([LAST_FRAME + a as u8, LAST_FRAME + b as u8])
+}
+
+/// `read_global_param(type, ref, idx)` (section 5.11.44).
+#[allow(clippy::too_many_arguments)]
+fn read_global_param(
+    br: &mut BitReader<'_>,
+    ty: u8,
+    r: usize,
+    idx: usize,
+    primary_ref_frame: u8,
+    refs: &RefContext,
+    ref_frame_idx: &[u8; REFS_PER_FRAME],
+    allow_high_precision_mv: bool,
+    gm_params: &mut [[i32; 6]; TOTAL_REFS_PER_FRAME],
+) -> Result<()> {
+    let (mut abs_bits, mut prec_bits) = (GM_ABS_ALPHA_BITS, GM_ALPHA_PREC_BITS);
+    if idx < 2 {
+        if ty == GM_TRANSLATION {
+            abs_bits = GM_ABS_TRANS_ONLY_BITS - (!allow_high_precision_mv) as u32;
+            prec_bits = GM_TRANS_ONLY_PREC_BITS - (!allow_high_precision_mv) as u32;
+        } else {
+            abs_bits = GM_ABS_TRANS_BITS;
+            prec_bits = GM_TRANS_PREC_BITS;
+        }
+    }
+    let prec_diff = WARPEDMODEL_PREC_BITS - prec_bits;
+    let round = if idx % 3 == 2 {
+        1 << WARPEDMODEL_PREC_BITS
+    } else {
+        0
+    };
+    let sub = if idx % 3 == 2 { 1 << prec_bits } else { 0 };
+    let mx = 1i32 << abs_bits;
+    let prev = if primary_ref_frame == PRIMARY_REF_NONE {
+        if idx % 3 == 2 {
+            1 << WARPEDMODEL_PREC_BITS
+        } else {
+            0
+        }
+    } else {
+        let buf = ref_frame_idx[primary_ref_frame as usize] as usize;
+        refs.ref_gm_params[buf][r][idx]
+    };
+    let rr = (prev >> prec_diff) - sub;
+    let v = decode_signed_subexp_with_ref(br, -mx, mx + 1, rr)?;
+    gm_params[r][idx] = (v << prec_diff) + round;
+    Ok(())
+}
+
+fn decode_signed_subexp_with_ref(
+    br: &mut BitReader<'_>,
+    low: i32,
+    high: i32,
+    r: i32,
+) -> Result<i32> {
+    let x = decode_unsigned_subexp_with_ref(br, (high - low) as u32, r - low)?;
+    Ok(x as i32 + low)
+}
+
+fn decode_unsigned_subexp_with_ref(br: &mut BitReader<'_>, mx: u32, r: i32) -> Result<u32> {
+    let v = br.subexp(mx)? as i32;
+    if (r << 1) <= mx as i32 {
+        Ok(crate::symbol::inverse_recenter(r, v) as u32)
+    } else {
+        Ok((mx as i32 - 1 - crate::symbol::inverse_recenter(mx as i32 - 1 - r, v)) as u32)
+    }
 }

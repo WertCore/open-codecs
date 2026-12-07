@@ -250,7 +250,7 @@ impl<'a> SymbolDecoder<'a> {
 }
 
 /// `inverse_recenter(r, v)` from section 5.11.39.
-fn inverse_recenter(r: i32, v: i32) -> i32 {
+pub(crate) fn inverse_recenter(r: i32, v: i32) -> i32 {
     if v > 2 * r {
         v
     } else if v & 1 != 0 {

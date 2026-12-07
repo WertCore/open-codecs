@@ -7,6 +7,7 @@ fn main() {
     let data = std::fs::read(&path).expect("read input");
     let obus = oc_av1::obu::parse_obus(&data).expect("parse OBUs");
     let mut seq = None;
+    let mut ctx = oc_av1::frame::RefContext::default();
     for obu in &obus {
         println!(
             "OBU {:?} temporal_id={} spatial_id={} payload={} offset={}",
@@ -24,13 +25,28 @@ fn main() {
             }
             oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
                 let s = seq.as_ref().expect("sequence header first");
-                let f = oc_av1::frame::parse_uncompressed_header(
+                let f = oc_av1::frame::parse_uncompressed_header_with_refs(
                     s,
                     obu.payload,
                     obu.temporal_id,
                     obu.spatial_id,
+                    &ctx,
                 )
                 .unwrap();
+                // Update the reference context for the next frame.
+                if f.frame_type == oc_av1::FrameType::Key && f.show_frame {
+                    ctx = oc_av1::frame::RefContext::default();
+                }
+                for i in 0..oc_av1::constants::NUM_REF_FRAMES {
+                    if f.refresh_frame_flags & (1u8 << i) != 0 {
+                        ctx.ref_order_hint[i] = f.order_hint;
+                        ctx.ref_upscaled_width[i] = f.upscaled_width;
+                        ctx.ref_frame_height[i] = f.frame_height;
+                        ctx.ref_render_width[i] = f.render_width;
+                        ctx.ref_render_height[i] = f.render_height;
+                        ctx.ref_gm_params[i] = f.gm_params;
+                    }
+                }
                 println!(
                     "  frame: {}x{} mi={}x{} tiles={}x{} header_bits={} tile_offset={}",
                     f.frame_width,

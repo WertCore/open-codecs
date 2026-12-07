@@ -77,6 +77,37 @@ pub const ALTREF2_FRAME: u8 = 6;
 pub const ALTREF_FRAME: u8 = 7;
 
 pub const PRIMARY_REF_NONE: u8 = 7;
+/// `NONE` reference frame value (single-reference blocks).
+pub const NONE_REF_FRAME: u8 = 8;
+
+/// Extended mode values (INTRA_MODES_EXTENDED) for inter blocks.
+pub const NEARESTMV: usize = 14;
+pub const NEARMV: usize = 15;
+pub const NEWMV: usize = 16;
+pub const ZEROMV: usize = 17;
+pub const GLOBALMV: usize = 18;
+pub const NEAREST_NEARESTMV: usize = 19;
+pub const REF_CAT_LEVEL: i32 = 640;
+pub const MV_BORDER: i32 = 128;
+pub const CLASS0_SIZE: i32 = 2;
+pub const MAX_REF_MV_STACK_SIZE: usize = 8;
+pub const REF_SCALE_SHIFT: u32 = 14;
+pub const SUBPEL_BITS: u32 = 4;
+pub const SCALE_SUBPEL_BITS: u32 = 10;
+pub const SUBPEL_MASK: i32 = 15;
+pub const MAX_FRAME_DISTANCE: i32 = 31;
+pub const MAX_OFFSET_WIDTH: i32 = 8;
+pub const MAX_OFFSET_HEIGHT: i32 = 0;
+pub const MFMV_STACK_SIZE: i32 = 3;
+pub const WARPEDDIFF_PREC_BITS: u32 = 10;
+pub const WARPEDPIXEL_PREC_SHIFTS: i32 = 64;
+pub const DIV_LUT_BITS: u32 = 8;
+pub const DIV_LUT_PREC_BITS: u32 = 14;
+pub const WARPEDMODEL_TRANS_CLAMP: i64 = 1 << 23;
+pub const WARPEDMODEL_NONDIAGAFFINE_CLAMP: i32 = 1 << 13;
+pub const WARP_PARAM_REDUCE_BITS: u32 = 6;
+pub const LEAST_SQUARES_SAMPLES_MAX: usize = 8;
+pub const LS_MV_MAX: i32 = 256;
 pub const SELECT_SCREEN_CONTENT_TOOLS: u8 = 2;
 pub const SELECT_INTEGER_MV: u8 = 2;
 

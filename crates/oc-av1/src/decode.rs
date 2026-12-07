@@ -1,28 +1,112 @@
 //! Top-level frame decoding: turn an OBU_FRAME payload into colour planes.
 
+use crate::constants::*;
 use crate::error::Result;
-use crate::frame::FrameHeader;
+use crate::frame::{FrameHeader, RefContext};
 use crate::sequence::SequenceHeader;
-use crate::tile::{Decoded, TileDecoder};
+use crate::tile::{Decoded, RefFrameData, TileDecoder};
 
-/// Decode one intra frame from the payload of an `OBU_FRAME`.
-///
-/// The payload is the concatenation of the uncompressed header and the tile
-/// group; the tile data begins at the first byte after the header.
+/// Decoder state carried across frames: reference frame buffers and their
+/// order hints (section 5.5 / frame header processing state).
+pub struct DecoderState {
+    refs: [Option<std::rc::Rc<RefFrameData>>; NUM_REF_FRAMES],
+    ref_order_hint: [u32; NUM_REF_FRAMES],
+}
+
+impl Default for DecoderState {
+    fn default() -> Self {
+        Self {
+            refs: Default::default(),
+            ref_order_hint: [0; NUM_REF_FRAMES],
+        }
+    }
+}
+
+impl DecoderState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget all reference frames (key frame with show_frame semantics).
+    pub fn clear(&mut self) {
+        self.refs = Default::default();
+        self.ref_order_hint = [0; NUM_REF_FRAMES];
+    }
+
+    /// Build the parse-time reference context from the stored buffers.
+    pub fn ref_context(&self) -> RefContext {
+        let mut ctx = RefContext::default();
+        ctx.ref_order_hint = self.ref_order_hint;
+        for (i, slot) in self.refs.iter().enumerate() {
+            if let Some(r) = slot {
+                ctx.ref_upscaled_width[i] = r.upscaled_width;
+                ctx.ref_frame_height[i] = r.frame_height;
+                ctx.ref_gm_params[i] = r.gm_params;
+                ctx.seg_feature_enabled[i] = r.seg_feature_enabled;
+                ctx.seg_feature_data[i] = r.seg_feature_data;
+                ctx.seg_feature_enabled[i] = r.seg_feature_enabled;
+                ctx.seg_feature_data[i] = r.seg_feature_data;
+                ctx.ref_render_width[i] = r.render_width;
+                ctx.ref_render_height[i] = r.render_height;
+            }
+        }
+        ctx
+    }
+
+    fn store_frame(&mut self, hdr: &FrameHeader, data: RefFrameData) {
+        let rc = std::rc::Rc::new(data);
+        for i in 0..NUM_REF_FRAMES {
+            if hdr.refresh_frame_flags & (1u8 << i) != 0 {
+                self.refs[i] = Some(rc.clone());
+                self.ref_order_hint[i] = hdr.order_hint;
+            }
+        }
+    }
+
+    fn refs_for_frame(&self, hdr: &FrameHeader) -> Vec<Option<std::rc::Rc<RefFrameData>>> {
+        let mut out: Vec<Option<std::rc::Rc<RefFrameData>>> =
+            (0..NUM_REF_FRAMES).map(|_| None).collect();
+        for &slot in &hdr.ref_frame_idx {
+            let s = slot as usize;
+            if out[s].is_none() {
+                out[s] = self.refs[s].clone();
+            }
+        }
+        if hdr.primary_ref_frame != PRIMARY_REF_NONE {
+            let s = hdr.ref_frame_idx[hdr.primary_ref_frame as usize] as usize;
+            if out[s].is_none() {
+                out[s] = self.refs[s].clone();
+            }
+        }
+        out
+    }
+}
+
+/// Decode one frame from the payload of an `OBU_FRAME` with no reference
+/// state (intra frames only in practice).
 pub fn decode_frame(
     seq: &SequenceHeader,
     hdr: &FrameHeader,
     frame_payload: &[u8],
 ) -> Result<Decoded> {
-    if !hdr.frame_type.is_intra() {
-        return Err(crate::error::Error::Unsupported(
-            "only intra frames are implemented",
-        ));
-    }
+    let mut state = DecoderState::new();
+    decode_frame_with_state(seq, hdr, frame_payload, &mut state)
+}
+
+/// Decode one frame, using and updating the reference-frame state.
+pub fn decode_frame_with_state(
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    frame_payload: &[u8],
+    state: &mut DecoderState,
+) -> Result<Decoded> {
     if hdr.use_superres && hdr.uses_lr {
         return Err(crate::error::Error::Unsupported(
             "superres with loop restoration is not implemented",
         ));
+    }
+    if hdr.frame_type == crate::frame::FrameType::Key && hdr.show_frame {
+        state.clear();
     }
     let tile_offset = (hdr.header_bits + 7) / 8;
     if tile_offset > frame_payload.len() {
@@ -91,6 +175,7 @@ pub fn decode_frame(
     if tile_slices.is_empty() {
         return Err(crate::error::Error::Invalid("empty tile group"));
     }
+    let refs = state.refs_for_frame(hdr);
     let mut td = TileDecoder::new(
         seq,
         hdr,
@@ -99,6 +184,7 @@ pub fn decode_frame(
         hdr.mi_cols,
         0,
         hdr.mi_rows,
+        refs,
     )?;
     for (i, slice) in tile_slices.iter().enumerate() {
         let tile_num = tg_start + i;
@@ -115,9 +201,11 @@ pub fn decode_frame(
         td.finish()?;
     }
     td.apply_filters()?;
+    let ref_data = td.take_ref_data();
     td.apply_superres();
     td.apply_film_grain();
     let mut img = td.into_decoded();
+    state.store_frame(hdr, ref_data);
     // The decoder works on the MiCols/MiRows-padded plane size; the output
     // picture is FrameWidth x FrameHeight (section 7.18). Repack each plane
     // tightly at the cropped size.

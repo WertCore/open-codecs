@@ -1,4 +1,4 @@
-//! Decode a low-overhead AV1 stream to a raw YUV file.
+//! Decode a low-overhead AV1 stream to a raw YUV file (all frames).
 //!
 //! Usage: `cargo run -p oc-av1 --example decode -- <file.obu> <out.yuv>`
 
@@ -9,6 +9,8 @@ fn main() {
     let data = std::fs::read(&path).expect("read input");
     let obus = oc_av1::obu::parse_obus(&data).expect("parse OBUs");
     let mut seq = None;
+    let mut state = oc_av1::DecoderState::new();
+    let mut buf: Vec<u8> = Vec::new();
     for obu in &obus {
         match obu.obu_type {
             oc_av1::ObuType::SequenceHeader => {
@@ -16,24 +18,26 @@ fn main() {
             }
             oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
                 let s = seq.as_ref().expect("sequence header first");
-                let hdr = oc_av1::frame::parse_uncompressed_header(
+                let ctx = state.ref_context();
+                let hdr = oc_av1::frame::parse_uncompressed_header_with_refs(
                     s,
                     obu.payload,
                     obu.temporal_id,
                     obu.spatial_id,
+                    &ctx,
                 )
                 .unwrap_or_else(|e| {
                     eprintln!("decode error: {e}");
                     std::process::exit(1);
                 });
-                let img = oc_av1::decode_frame(s, &hdr, obu.payload).unwrap_or_else(|e| {
-                    eprintln!("decode error: {e}");
-                    std::process::exit(1);
-                });
+                let img = oc_av1::decode_frame_with_state(s, &hdr, obu.payload, &mut state)
+                    .unwrap_or_else(|e| {
+                        eprintln!("decode error: {e}");
+                        std::process::exit(1);
+                    });
                 let depth = s.color.bit_depth;
                 let subx = if s.color.subsampling_x { 1 } else { 0 };
                 let suby = if s.color.subsampling_y { 1 } else { 0 };
-                let mut buf = Vec::with_capacity(img.width * img.height * 3);
                 if depth == 8 {
                     for p in 0..s.color.num_planes {
                         let sx = if p > 0 { subx } else { 0 };
@@ -59,17 +63,17 @@ fn main() {
                         }
                     }
                 }
-                std::fs::write(&out, &buf).expect("write output");
                 println!(
-                    "decoded {}x{} depth={} planes={} -> {} bytes",
+                    "decoded {}x{} depth={} planes={}",
                     img.width,
                     img.height,
                     depth,
-                    s.color.num_planes,
-                    buf.len()
+                    s.color.num_planes
                 );
             }
             _ => {}
         }
     }
+    std::fs::write(&out, &buf).expect("write output");
+    println!("wrote {} bytes -> {}", buf.len(), out);
 }

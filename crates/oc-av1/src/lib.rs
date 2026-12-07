@@ -33,12 +33,12 @@ pub mod tables;
 pub mod tile;
 pub mod transform;
 
-pub use decode::decode_frame;
+pub use decode::{decode_frame, decode_frame_with_state, DecoderState};
 pub use error::{Error, Result};
 pub use frame::{FrameHeader, FrameType};
 pub use obu::{Obu, ObuType};
 pub use sequence::{ColorConfig, SequenceHeader};
-pub use tile::Decoded;
+pub use tile::{Decoded, RefFrameData};
 
 /// A parsed low-overhead AV1 stream: the sequence header plus every frame
 /// header found. Tile data is not reconstructed yet.
