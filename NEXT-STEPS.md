@@ -261,12 +261,19 @@ PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
 AV1 is done (`crates/oc-av1`, above, merged and wired into the registry).
-VP9 has started (`crates/oc-vp9`): the foundations are in — the
-section 9.2 boolean decoder and the section 6.2 uncompressed-header parser
-for keyframe and inter frames, validated on libvpx IVF streams. Next are
-the section 10 default probability tables, the compressed header
-(section 6.3), and tile decoding (section 6.4) through to the first
-bit-exact keyframe, before inter reconstruction. Reuse the CABAC arithmetic coder where the syntax
+VP9 is done (`crates/oc-vp9`, merged and wired into the registry):
+full intra/inter decoding bit-exact vs FFmpeg/libvpx across the corpus
+(keyframes, GOPs, tiles, 4:2:2/4:4:4, 10-bit, lossless, odd sizes,
+error-resilient and non-parallel (probability-adapting) streams,
+lag/altref/superframe streams, 720p), plus `ocvp9decode` for IVF and
+MP4 `vp09`. Segmentation is implemented from the spec but unvalidated:
+libvpx (via FFmpeg) would not emit a segmentation-enabled stream for
+any settings tried, so that path has no oracle evidence yet; 4:4:0
+chroma is rejected by name (the neutral `oc-media` frame type has no
+such chroma). Performance: scalar VP9 measured ~3.1x slower than
+FFmpeg on the 720p/60-frame stream (21 fps vs 65 fps, min of
+interleaved runs); the remaining lever is SIMD motion compensation
+and loop filtering, as with AV1. Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
 

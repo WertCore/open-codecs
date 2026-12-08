@@ -55,6 +55,30 @@ fn main() {
                     h.segmentation.enabled,
                     h.frame_context_idx,
                 );
+                if h.frame_is_intra && !h.show_existing_frame {
+                    let start = h.header_bits / 8;
+                    let end = start + h.header_size_in_bytes as usize;
+                    if end > frame.len() {
+                        eprintln!("frame{index}: compressed header overruns the frame");
+                        std::process::exit(1);
+                    }
+                    let mut probs = oc_vp9::FrameProbs::new_defaults();
+                    match oc_vp9::parse_compressed_header_intra(&h, &mut probs, &frame[start..end])
+                    {
+                        Ok(ch) => println!(
+                            "  compressed: tx_mode={} bits={}/{}",
+                            ch.tx_mode,
+                            ch.bits_consumed,
+                            h.header_size_in_bytes as usize * 8,
+                        ),
+                        Err(e) => {
+                            eprintln!("frame{index}: compressed header error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else if !h.show_existing_frame {
+                    println!("  compressed: inter (not yet parsed)");
+                }
                 state.apply(&h);
             }
             Err(e) => {

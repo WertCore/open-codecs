@@ -5,16 +5,29 @@
 //! oracles for bit-exactness and performance testing — never as a source
 //! to copy from. See the "Hard rules" section in the repository README.
 //!
-//! Current state: the f(n) bit reader, the section 9.2 boolean decoder,
-//! and the full uncompressed-header parser (section 6.2). Compressed
-//! header probability updates and tile reconstruction follow next;
-//! features that are parsed ahead of reconstruction are reported as its
-//! own state, never silently misdecoded.
+//! Current state: complete intra and inter decoding (profiles 0–3,
+//! 8/10/12-bit, tiles, segmentation, superframes, probability-context
+//! adaptation), bit-exact against FFmpeg/libvpx across the test corpus
+//! and wired into the `oc-codecs` registry. Segmentation follows the
+//! spec but has no oracle-validated stream yet (libvpx would not emit
+//! one); 4:4:0 chroma subsampling is rejected by name at the adapter
+//! layer because the neutral frame type cannot represent it.
 
 pub mod bitreader;
+pub mod compressed;
+pub mod decode;
 pub mod error;
 pub mod header;
+pub mod loopfilter;
+pub mod predict;
+pub mod probs;
+pub mod probs2;
+pub mod tables;
+pub mod tile;
+pub mod transform;
 
+pub use compressed::{parse_compressed_header_intra, CompressedHeader, FrameProbs};
+pub use decode::{Decoded, DecoderState};
 pub use error::{Error, Result};
 pub use header::{
     parse_frame_header, FrameHeader, FrameType, HeaderState, Segmentation,

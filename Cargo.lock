@@ -32,6 +32,7 @@ dependencies = [
  "oc-hevc",
  "oc-media",
  "oc-mp4",
+ "oc-vp9",
 ]
 
 [[package]]

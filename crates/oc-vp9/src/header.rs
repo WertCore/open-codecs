@@ -17,6 +17,12 @@ pub struct HeaderState {
     pub ref_height: [u32; 8],
     pub last_frame_type: FrameType,
     pub last_frame_is_intra: bool,
+    /// Colour-format state signalled by `color_config` (keyframes and
+    /// intra-only frames); inter frames inherit it unchanged.
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+    pub bit_depth: u8,
+    pub color_space: u8,
 }
 
 impl Default for HeaderState {
@@ -26,6 +32,10 @@ impl Default for HeaderState {
             ref_height: [0; 8],
             last_frame_type: FrameType::Key,
             last_frame_is_intra: false,
+            subsampling_x: true,
+            subsampling_y: true,
+            bit_depth: 8,
+            color_space: 1,
         }
     }
 }
@@ -42,6 +52,10 @@ impl HeaderState {
         }
         self.last_frame_type = hdr.frame_type;
         self.last_frame_is_intra = hdr.frame_is_intra;
+        self.subsampling_x = hdr.subsampling_x;
+        self.subsampling_y = hdr.subsampling_y;
+        self.bit_depth = hdr.bit_depth;
+        self.color_space = hdr.color_space;
     }
 }
 
@@ -51,9 +65,11 @@ pub enum FrameType {
     Inter,
 }
 
-/// `literal_to_type` interpolation filters, plus the switchable marker.
-pub const INTERP_EIGHTTAP_SMOOTH: u8 = 0;
-pub const INTERP_EIGHTTAP: u8 = 1;
+/// Interpolation filter enum values (section 7.2.7), plus the
+/// switchable marker. The on-the-wire 2-bit literal is mapped through
+/// `literal_to_type` in `read_interpolation_filter`.
+pub const INTERP_EIGHTTAP: u8 = 0;
+pub const INTERP_EIGHTTAP_SMOOTH: u8 = 1;
 pub const INTERP_EIGHTTAP_SHARP: u8 = 2;
 pub const INTERP_BILINEAR: u8 = 3;
 pub const INTERP_SWITCHABLE: u8 = 4;
@@ -111,6 +127,9 @@ pub struct FrameHeader {
     pub refresh_frame_context: bool,
     pub frame_parallel_decoding_mode: bool,
     pub frame_context_idx: u8,
+    /// The context index as signalled, before the intra/error-resilient
+    /// forcing to 0 (used by `setup_past_independence` saves).
+    pub frame_context_idx_signalled: u8,
     pub loop_filter_level: u8,
     pub loop_filter_sharpness: u8,
     pub loop_filter_delta_enabled: bool,
@@ -166,6 +185,7 @@ impl Default for FrameHeader {
             refresh_frame_context: false,
             frame_parallel_decoding_mode: false,
             frame_context_idx: 0,
+            frame_context_idx_signalled: 0,
             loop_filter_level: 0,
             loop_filter_sharpness: 0,
             loop_filter_delta_enabled: false,
@@ -196,6 +216,10 @@ pub fn parse_frame_header(data: &[u8], refs: &HeaderState) -> Result<FrameHeader
     let mut h = FrameHeader {
         frame_type: refs.last_frame_type,
         frame_is_intra: refs.last_frame_is_intra,
+        subsampling_x: refs.subsampling_x,
+        subsampling_y: refs.subsampling_y,
+        bit_depth: refs.bit_depth,
+        color_space: refs.color_space,
         ..Default::default()
     };
 
@@ -275,6 +299,7 @@ pub fn parse_frame_header(data: &[u8], refs: &HeaderState) -> Result<FrameHeader
         h.frame_parallel_decoding_mode = r.bit()? != 0;
     }
     h.frame_context_idx = r.bits(2)? as u8;
+    h.frame_context_idx_signalled = h.frame_context_idx;
     if h.frame_is_intra || h.error_resilient_mode {
         // setup_past_independence() consumes no bits; the context index
         // is forced to 0 for intra and error-resilient frames.
@@ -394,8 +419,14 @@ fn read_interpolation_filter(r: &mut BitReader<'_>) -> Result<u8> {
         Ok(INTERP_SWITCHABLE)
     } else {
         // literal_to_type = { EIGHTTAP_SMOOTH, EIGHTTAP,
-        // EIGHTTAP_SHARP, BILINEAR }, already numbered as above.
-        Ok(r.bits(2)? as u8)
+        // EIGHTTAP_SHARP, BILINEAR } in enum values.
+        const LITERAL_TO_TYPE: [u8; 4] = [
+            INTERP_EIGHTTAP_SMOOTH,
+            INTERP_EIGHTTAP,
+            INTERP_EIGHTTAP_SHARP,
+            INTERP_BILINEAR,
+        ];
+        Ok(LITERAL_TO_TYPE[r.bits(2)? as usize])
     }
 }
 

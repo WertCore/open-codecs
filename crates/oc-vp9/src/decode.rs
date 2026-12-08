@@ -1,0 +1,370 @@
+//! Frame-level orchestration: headers, compressed headers, tiles, loop
+//! filtering, probability-context refresh/saving (spec sections 6.1,
+//! 7.1.2, 8.4, 8.8, 8.9), and output packing.
+
+use crate::compressed::{
+    adapt_coef_probs, adapt_noncoef_probs, parse_compressed_header, FrameProbs,
+};
+use crate::error::{Error, Result};
+use crate::header::{parse_frame_header, FrameHeader, FrameType, HeaderState};
+use crate::loopfilter::{apply_loop_filter, LoopFilterArrays};
+use crate::tile::{StoredFrame, TileDecoder};
+
+/// A decoded frame: tightly packed cropped planes.
+#[derive(Clone, Debug)]
+pub struct Decoded {
+    pub planes: [Vec<u16>; 3],
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+}
+
+fn pack(stored: &StoredFrame) -> Decoded {
+    let max_val = (1i32 << stored.bit_depth) - 1;
+    let mut planes: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for plane in 0..3 {
+        let (subx, suby) = if plane > 0 {
+            (
+                usize::from(stored.subsampling_x),
+                usize::from(stored.subsampling_y),
+            )
+        } else {
+            (0, 0)
+        };
+        let pw = ((stored.width as usize) + (1 << subx) - 1) >> subx;
+        let ph = ((stored.height as usize) + (1 << suby) - 1) >> suby;
+        let stride = stored.plane_w[plane];
+        let mut packed = vec![0u16; pw * ph];
+        for row in 0..ph {
+            let src = row * stride;
+            for (dst, &v) in packed[row * pw..(row + 1) * pw]
+                .iter_mut()
+                .zip(stored.planes[plane][src..src + pw].iter())
+            {
+                *dst = v.clamp(0, max_val) as u16;
+            }
+        }
+        planes[plane] = packed;
+    }
+    Decoded {
+        planes,
+        width: stored.width,
+        height: stored.height,
+        bit_depth: stored.bit_depth,
+        subsampling_x: stored.subsampling_x,
+        subsampling_y: stored.subsampling_y,
+    }
+}
+
+/// Cross-frame decoder state: reference-frame store, probability
+/// contexts, previous-frame motion/segment fields, and header state.
+pub struct DecoderState {
+    header_state: HeaderState,
+    contexts: [FrameProbs; 4],
+    frames: [Option<std::sync::Arc<StoredFrame>>; 8],
+    prev_mvs: Vec<[[i32; 2]; 2]>,
+    prev_ref_frames: Vec<[i32; 2]>,
+    prev_segment_ids: Vec<u8>,
+    mvs_working: Vec<[[i32; 2]; 2]>,
+    sub_mvs_working: Vec<[[[i32; 2]; 4]; 2]>,
+    prev_width: u32,
+    prev_height: u32,
+    prev_show_frame: bool,
+    have_prev: bool,
+}
+
+impl Default for DecoderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecoderState {
+    pub fn new() -> Self {
+        DecoderState {
+            header_state: HeaderState::default(),
+            contexts: [
+                FrameProbs::new_defaults(),
+                FrameProbs::new_defaults(),
+                FrameProbs::new_defaults(),
+                FrameProbs::new_defaults(),
+            ],
+            frames: Default::default(),
+            prev_mvs: Vec::new(),
+            prev_ref_frames: Vec::new(),
+            prev_segment_ids: Vec::new(),
+            mvs_working: Vec::new(),
+            sub_mvs_working: Vec::new(),
+            prev_width: 0,
+            prev_height: 0,
+            prev_show_frame: false,
+            have_prev: false,
+        }
+    }
+
+    fn stored_from(hdr: &FrameHeader, planes: [Vec<i32>; 3], plane_w: [usize; 3], plane_h: [usize; 3]) -> StoredFrame {
+        StoredFrame {
+            planes,
+            plane_w,
+            plane_h,
+            width: hdr.frame_width,
+            height: hdr.frame_height,
+            bit_depth: hdr.bit_depth,
+            subsampling_x: hdr.subsampling_x,
+            subsampling_y: hdr.subsampling_y,
+        }
+    }
+
+    /// Decode one packet (e.g. one IVF frame), splitting VP9 superframes
+    /// (Annex B) into their coded frames first. Returns every shown
+    /// picture in display order.
+    pub fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<Decoded>> {
+        let mut out = Vec::new();
+        for sub in superframe_slices(data)? {
+            if let Some(img) = self.decode_frame(sub)? {
+                out.push(img);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode one coded frame (the bytes of a single coded frame, e.g. one
+    /// superframe subframe). Returns the displayed picture when this frame
+    /// is shown, `None` for a hidden reference frame.
+    pub fn decode_frame(&mut self, data: &[u8]) -> Result<Option<Decoded>> {
+        let hdr = parse_frame_header(data, &self.header_state)?;
+        if hdr.show_existing_frame {
+            let slot = hdr.frame_to_show_map_idx as usize;
+            return match &self.frames[slot] {
+                Some(stored) => Ok(Some(pack(stored))),
+                None => Err(Error::Invalid("show_existing_frame with no stored frame")),
+            };
+        }
+
+        // UsePrevFrameMvs / segment-map clearing (section 7.2.6): both
+        // key off whether the frame dimensions changed since the last
+        // compute_image_size invocation.
+        let dims_changed = !self.have_prev
+            || self.prev_width != hdr.frame_width
+            || self.prev_height != hdr.frame_height;
+        let use_prev_mvs = self.have_prev
+            && !dims_changed
+            && self.prev_show_frame
+            && !hdr.error_resilient_mode
+            && !hdr.frame_is_intra;
+        if dims_changed {
+            let n = hdr.mi_cols as usize * hdr.mi_rows as usize;
+            self.prev_segment_ids = vec![0; n];
+            self.prev_mvs = vec![[[0, 0]; 2]; n];
+            self.prev_ref_frames = vec![[0, 0]; n];
+            self.mvs_working = vec![[[0, 0]; 2]; n];
+            self.sub_mvs_working = vec![[[[0, 0]; 4]; 2]; n];
+        }
+
+        // setup_past_independence + save_probs (sections 7.2, 7.4.1),
+        // then load_probs/load_probs2 for this frame's context.
+        if hdr.frame_is_intra || hdr.error_resilient_mode {
+            let defaults = FrameProbs::new_defaults();
+            if hdr.frame_type == FrameType::Key
+                || hdr.error_resilient_mode
+                || hdr.reset_frame_context == 3
+            {
+                for ctx in self.contexts.iter_mut() {
+                    *ctx = defaults.clone();
+                }
+            } else if hdr.reset_frame_context == 2 {
+                self.contexts[hdr.frame_context_idx_signalled as usize] = defaults;
+            }
+        }
+        let ctx_idx = hdr.frame_context_idx as usize;
+        let mut probs = self.contexts[ctx_idx].clone();
+
+        let start = hdr.header_bits / 8;
+        let end = start + hdr.header_size_in_bytes as usize;
+        if end > data.len() {
+            return Err(Error::UnexpectedEof);
+        }
+        parse_compressed_header(&hdr, &mut probs, &data[start..end])?;
+
+        let prev_mvs = std::mem::take(&mut self.prev_mvs);
+        let prev_ref_frames = std::mem::take(&mut self.prev_ref_frames);
+        let prev_segment_ids = std::mem::take(&mut self.prev_segment_ids);
+        let mvs_working = std::mem::take(&mut self.mvs_working);
+        let sub_mvs_working = std::mem::take(&mut self.sub_mvs_working);
+        let (counts, stored, ref_frames, segment_ids);
+        let shown;
+        {
+            let mut td = TileDecoder::new(
+                &hdr,
+                &mut probs,
+                &self.frames,
+                self.header_state.ref_width,
+                self.header_state.ref_height,
+                prev_mvs,
+                prev_ref_frames,
+                prev_segment_ids,
+                mvs_working,
+                sub_mvs_working,
+                use_prev_mvs,
+            );
+            td.decode_tiles(&data[end..])?;
+            let arrays = LoopFilterArrays {
+                skips: &td.skips,
+                tx_sizes: &td.tx_sizes,
+                mi_sizes: &td.mi_sizes,
+                segment_ids: &td.segment_ids,
+                y_modes: &td.y_modes,
+                ref_frames: &td.ref_frames,
+                mi_cols: hdr.mi_cols as usize,
+                mi_rows: hdr.mi_rows as usize,
+            };
+            apply_loop_filter(&mut td.planes, td.plane_w, td.plane_h, &hdr, &arrays);
+            counts = td.counts.clone();
+            self.mvs_working = std::mem::take(&mut td.mvs);
+            self.sub_mvs_working = std::mem::take(&mut td.sub_mvs);
+            ref_frames = std::mem::take(&mut td.ref_frames);
+            segment_ids = std::mem::take(&mut td.segment_ids);
+            let planes = [
+                std::mem::take(&mut td.planes[0]),
+                std::mem::take(&mut td.planes[1]),
+                std::mem::take(&mut td.planes[2]),
+            ];
+            stored = Self::stored_from(&hdr, planes, td.plane_w, td.plane_h);
+            shown = hdr.show_frame;
+        }
+
+        // refresh_probs (section 6.1.2): load_probs (all tables except
+        // tx_probs/skip_prob) from the saved context, adapt_coef_probs,
+        // then for inter frames load_probs2 (tx_probs/skip_prob) and
+        // adapt_noncoef_probs; finally save_probs if signalled.
+        if !hdr.error_resilient_mode && !hdr.frame_parallel_decoding_mode {
+            let saved = self.contexts[ctx_idx].clone();
+            let mut refreshed = probs.clone();
+            refreshed.coef_probs = saved.coef_probs;
+            refreshed.partition_probs = saved.partition_probs;
+            refreshed.y_mode_probs = saved.y_mode_probs;
+            refreshed.uv_mode_probs = saved.uv_mode_probs;
+            refreshed.is_inter_prob = saved.is_inter_prob;
+            refreshed.comp_mode_prob = saved.comp_mode_prob;
+            refreshed.comp_ref_prob = saved.comp_ref_prob;
+            refreshed.single_ref_prob = saved.single_ref_prob;
+            refreshed.inter_mode_probs = saved.inter_mode_probs;
+            refreshed.interp_filter_probs = saved.interp_filter_probs;
+            refreshed.mv_joint_probs = saved.mv_joint_probs;
+            refreshed.mv_sign_prob = saved.mv_sign_prob;
+            refreshed.mv_class_probs = saved.mv_class_probs;
+            refreshed.mv_class0_bit_prob = saved.mv_class0_bit_prob;
+            refreshed.mv_bits_prob = saved.mv_bits_prob;
+            refreshed.mv_class0_fr_probs = saved.mv_class0_fr_probs;
+            refreshed.mv_class0_hp_prob = saved.mv_class0_hp_prob;
+            refreshed.mv_fr_probs = saved.mv_fr_probs;
+            refreshed.mv_hp_prob = saved.mv_hp_prob;
+            adapt_coef_probs(
+                &mut refreshed,
+                &counts,
+                hdr.frame_is_intra,
+                self.header_state.last_frame_type == FrameType::Key,
+            );
+            if !hdr.frame_is_intra {
+                refreshed.tx_probs_8x8 = saved.tx_probs_8x8;
+                refreshed.tx_probs_16x16 = saved.tx_probs_16x16;
+                refreshed.tx_probs_32x32 = saved.tx_probs_32x32;
+                refreshed.skip_prob = saved.skip_prob;
+                adapt_noncoef_probs(&mut refreshed, &counts, &hdr);
+            }
+            probs = refreshed;
+        }
+        if hdr.refresh_frame_context {
+            self.contexts[ctx_idx] = probs.clone();
+        }
+
+        let stored_rc = std::sync::Arc::new(stored);
+        for slot in 0..8 {
+            if hdr.refresh_frame_flags & (1 << slot) != 0 {
+                self.frames[slot] = Some(stored_rc.clone());
+            }
+        }
+        self.prev_mvs = self.mvs_working.clone();
+        self.prev_ref_frames = ref_frames;
+        self.prev_segment_ids = segment_ids;
+        self.header_state.apply(&hdr);
+        self.prev_width = hdr.frame_width;
+        self.prev_height = hdr.frame_height;
+        self.prev_show_frame = hdr.show_frame;
+        self.have_prev = true;
+
+        Ok(if shown { Some(pack(&stored_rc)) } else { None })
+    }
+}
+
+/// Split a packet into coded frames if it carries a superframe index
+/// (Annex B, section B.4): the final byte's top three bits are the
+/// `0b110` marker, followed by the index trailer
+/// `[header][frame_sizes…][header]`; the trailer must start with a byte
+/// identical to the final byte.
+fn superframe_slices(data: &[u8]) -> Result<Vec<&[u8]>> {
+    if data.is_empty() {
+        return Ok(vec![data]);
+    }
+    let last = data[data.len() - 1];
+    if last >> 5 != 0b110 {
+        return Ok(vec![data]);
+    }
+    let sz_bytes = ((last >> 3) & 0x3) as usize + 1;
+    let num_frames = (last & 0x7) as usize + 1;
+    let index_size = 2 + num_frames * sz_bytes;
+    if data.len() < index_size {
+        return Ok(vec![data]);
+    }
+    let index_start = data.len() - index_size;
+    if data[index_start] != last {
+        return Ok(vec![data]);
+    }
+    let mut sizes = Vec::with_capacity(num_frames);
+    let mut off = index_start + 1;
+    for _ in 0..num_frames {
+        let mut size = 0usize;
+        for b in 0..sz_bytes {
+            size |= (data[off + b] as usize) << (8 * b);
+        }
+        sizes.push(size);
+        off += sz_bytes;
+    }
+    if sizes.iter().sum::<usize>() != index_start {
+        return Err(Error::Invalid("superframe index sizes do not add up"));
+    }
+    let mut slices = Vec::with_capacity(num_frames);
+    let mut pos = 0usize;
+    for size in sizes {
+        slices.push(&data[pos..pos + size]);
+        pos += size;
+    }
+    Ok(slices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superframe_split_two_frames() {
+        // Two subframes of 3 and 4 bytes, SzBytes=1, NumFrames=2:
+        // index = [0xC1][03][04][0xC1].
+        let mut data = vec![1u8, 2, 3, 4, 5, 6, 7];
+        data.extend_from_slice(&[0xC1, 3, 4, 0xC1]);
+        let slices = superframe_slices(&data).unwrap();
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0], &[1u8, 2, 3]);
+        assert_eq!(slices[1], &[4u8, 5, 6, 7]);
+    }
+
+    #[test]
+    fn plain_frame_unchanged() {
+        let data = [0x12u8, 0x34, 0x56];
+        let slices = superframe_slices(&data).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0], &data);
+    }
+}
