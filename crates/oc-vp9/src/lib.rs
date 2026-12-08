@@ -8,10 +8,11 @@
 //! Current state: complete intra and inter decoding (profiles 0–3,
 //! 8/10/12-bit, tiles, segmentation, superframes, probability-context
 //! adaptation), bit-exact against FFmpeg/libvpx across the test corpus
-//! and wired into the `oc-codecs` registry. Segmentation follows the
-//! spec but has no oracle-validated stream yet (libvpx would not emit
-//! one); 4:4:0 chroma subsampling is rejected by name at the adapter
-//! layer because the neutral frame type cannot represent it.
+//! and wired into the `oc-codecs` registry. Segmentation header and
+//! feature paths are validated on spliced conforming streams (FFmpeg
+//! decodes them identically); segment-id tree reads under
+//! `update_map=1` remain the only branch without oracle evidence,
+//! because libvpx would not emit such streams through FFmpeg.
 
 pub mod bitreader;
 pub mod compressed;
