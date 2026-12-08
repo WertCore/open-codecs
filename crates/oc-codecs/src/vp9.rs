@@ -98,10 +98,8 @@ fn frame_of(img: oc_vp9::Decoded) -> Result<Frame, String> {
     let chroma = match (img.subsampling_x, img.subsampling_y) {
         (true, true) => Chroma::Yuv420,
         (true, false) => Chroma::Yuv422,
+        (false, true) => Chroma::Yuv440,
         (false, false) => Chroma::Yuv444,
-        (false, true) => {
-            return Err("VP9 4:4:0 chroma subsampling is not supported".to_string());
-        }
     };
     let (subx, suby) = chroma.subsampling();
     let shift_x = subx.trailing_zeros() as usize;
@@ -155,6 +153,26 @@ mod tests {
         assert_eq!(frame.info.chroma, Chroma::Yuv420);
         assert_eq!(frame.y.data.len(), 64 * 64);
         assert_eq!(frame.u.expect("chroma plane present").data.len(), 32 * 32);
+    }
+
+    #[test]
+    fn frame_of_maps_440_subsampling() {
+        let img = oc_vp9::Decoded {
+            planes: [
+                vec![7u16; 4 * 4],
+                vec![8u16; 4 * 2],
+                vec![9u16; 4 * 2],
+            ],
+            width: 4,
+            height: 4,
+            bit_depth: 8,
+            subsampling_x: false,
+            subsampling_y: true,
+        };
+        let frame = frame_of(img).unwrap();
+        assert_eq!(frame.info.chroma, Chroma::Yuv440);
+        let u = frame.u.expect("chroma plane present");
+        assert_eq!((u.stride, u.height), (4, 2));
     }
 
     #[test]
