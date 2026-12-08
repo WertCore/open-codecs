@@ -367,4 +367,27 @@ mod tests {
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0], &data);
     }
+
+    #[test]
+    fn segmentation_altq_keyframe_decodes_identically() {
+        // seg_kf64.vp9 is kf64.vp9 with segmentation enabled and an
+        // absolute ALT_Q feature of delta 0 on segment 0 (all blocks):
+        // conforming decoders must produce identical pixels (FFmpeg
+        // agrees), exercising the segmentation feature paths.
+        let plain = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/kf64.vp9"
+        ))
+        .unwrap();
+        let seg = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/seg_kf64.vp9"
+        ))
+        .unwrap();
+        let mut a = DecoderState::new();
+        let mut b = DecoderState::new();
+        let img_a = a.decode_frame(&plain).unwrap().expect("shown");
+        let img_b = b.decode_frame(&seg).unwrap().expect("shown");
+        assert_eq!(img_a.planes, img_b.planes);
+    }
 }
