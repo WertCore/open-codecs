@@ -711,6 +711,56 @@ const EPEL_TAPS: [[i32; 8]; 8] = [
 /// Motion compensated prediction samples of one plane, before the final
 /// rounding of 8.5.3.3.4 (the samples carry `Max(2, 14 - BitDepth)` fraction
 /// bits).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mc_copy8_avx2(src: &[u16], shift: i32, dst: &mut [i32]) {
+    use std::arch::x86_64::*;
+    let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(src.as_ptr() as *const __m128i));
+    let r = _mm256_sllv_epi32(v, _mm256_set1_epi32(shift));
+    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, r);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mc_h8_avx2(src: &[u16], taps: &[i32], shift1: i32, dst: &mut [i32]) {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    for t in 0..taps.len() {
+        if taps[t] != 0 {
+            let v =
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(src.as_ptr().add(t) as *const __m128i));
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(taps[t])));
+        }
+    }
+    let r = _mm256_srav_epi32(acc, _mm256_set1_epi32(shift1));
+    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, r);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mc_v8_avx2(
+    tmp: &[i32],
+    w: usize,
+    x: usize,
+    y: usize,
+    vt: &[i32; 8],
+    nh: usize,
+    vshift: i32,
+    dst: &mut [i32],
+) {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    for k in 0..nh {
+        if vt[k] != 0 {
+            let v = _mm256_loadu_si256(tmp.as_ptr().add((y + k) * w + x) as *const __m256i);
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(vt[k])));
+        }
+    }
+    let r = _mm256_srav_epi32(acc, _mm256_set1_epi32(vshift));
+    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, r);
+}
+
+#[allow(unused_variables)]
 fn mc_plane(
     plane: &Plane,
     bd: u32,
@@ -726,6 +776,10 @@ fn mc_plane(
     let mut out = vec![0i32; w * h];
     let shift3 = (14 - bd).max(2);
     let shift1 = (bd - 8).min(4);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
     let (xf, yf, xi, yi) = if chroma {
         // H.265 8.5.3.3.2: the chroma vector is rescaled to eighth samples of
         // its own component, so the fraction stays finer than the luma one.
@@ -753,9 +807,23 @@ fn mc_plane(
     let before: [usize; 8] = if chroma { [0, 1, 1, 1, 1, 1, 1, 1] } else { QPEL_EXTRA_BEFORE };
     let after: [usize; 8] = if chroma { [0, 2, 2, 2, 2, 2, 2, 2] } else { QPEL_EXTRA_AFTER };
     if xf == 0 && yf == 0 {
+        let x_lo = if xi < 0 { (-xi) as usize } else { 0 };
+        let x_hi = ((plane.width as isize - xi).max(0) as usize).min(w);
         for y in 0..h {
-            for x in 0..w {
-                out[y * w + x] = (plane.get_clamped(xi + x as isize, yi + y as isize) as i32) << shift3;
+            let sy = (yi + y as isize).clamp(0, plane.height as isize - 1) as usize;
+            let mut x = 0usize;
+            while x < w {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 && x >= x_lo && x + 8 <= x_hi {
+                    let src = &plane.data[sy * plane.width + (xi + x as isize) as usize..];
+                    // SAFETY: in-bounds chunk checked above.
+                    unsafe { mc_copy8_avx2(src, shift3 as i32, &mut out[y * w + x..]) }
+                    x += 8;
+                    continue;
+                }
+                out[y * w + x] =
+                    (plane.get_clamped(xi + x as isize, yi + y as isize) as i32) << shift3;
+                x += 1;
             }
         }
         return out;
@@ -766,8 +834,32 @@ fn mc_plane(
     let mut tmp = vec![0i32; w * hh];
     let ht = &taps[xf];
     for r in 0..hh {
-        let sy = yi + r as isize - tb as isize;
-        for x in 0..w {
+        let sy = (yi + r as isize - tb as isize).clamp(0, plane.height as isize - 1);
+        let mut x = 0usize;
+        while x < w {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 && x + 8 <= w {
+                let sx = xi + x as isize - eb as isize;
+                let ok = if xf == 0 {
+                    xi + x as isize >= 0 && xi + x as isize + 7 < plane.width as isize
+                } else {
+                    sx >= 0 && sx + 7 + (nh as isize - 1) < plane.width as isize
+                };
+                if ok {
+                    if xf == 0 {
+                        let src =
+                            &plane.data[sy as usize * plane.width + (xi + x as isize) as usize..];
+                        // SAFETY: in-bounds chunk checked above.
+                        unsafe { mc_copy8_avx2(src, 0, &mut tmp[r * w + x..]) }
+                    } else {
+                        let src = &plane.data[sy as usize * plane.width + sx as usize..];
+                        // SAFETY: in-bounds chunk checked above.
+                        unsafe { mc_h8_avx2(src, &ht[..nh], shift1 as i32, &mut tmp[r * w + x..]) }
+                    }
+                    x += 8;
+                    continue;
+                }
+            }
             let v = if xf == 0 {
                 plane.get_clamped(xi + x as isize, sy) as i32
             } else {
@@ -779,26 +871,39 @@ fn mc_plane(
                 acc >> shift1
             };
             tmp[r * w + x] = v;
+            x += 1;
         }
     }
     let vshift = if xf == 0 { shift1 } else { 6 };
     let vt = &taps[yf];
     for y in 0..h {
-        for x in 0..w {
-            out[y * w + x] = if yf == 0 {
-                tmp[y * w + x]
-            } else {
-                let mut acc = 0i32;
-                for k in 0..nh {
-                    // Zero taps are skipped so that the temp buffer only has
-                    // to carry the rows the filter really reads.
-                    if vt[k] == 0 {
-                        continue;
-                    }
-                    acc += vt[k] * tmp[(y + k) * w + x];
+        if yf == 0 {
+            out[y * w..(y + 1) * w].copy_from_slice(&tmp[y * w..(y + 1) * w]);
+            continue;
+        }
+        let mut x = 0usize;
+        while x < w {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 && x + 8 <= w {
+                // SAFETY: tmp rows y..y+nh are in bounds by construction
+                // of hh (tb/ta from the same tap table).
+                unsafe {
+                    mc_v8_avx2(&tmp, w, x, y, vt, nh, vshift as i32, &mut out[y * w + x..])
                 }
-                acc >> vshift
-            };
+                x += 8;
+                continue;
+            }
+            let mut acc = 0i32;
+            for k in 0..nh {
+                // Zero taps are skipped so that the temp buffer only has
+                // to carry the rows the filter really reads.
+                if vt[k] == 0 {
+                    continue;
+                }
+                acc += vt[k] * tmp[(y + k) * w + x];
+            }
+            out[y * w + x] = acc >> vshift;
+            x += 1;
         }
     }
     out
@@ -930,5 +1035,146 @@ fn weight_of(pw: &PredWeight, list: usize, ref_idx: i8, c: usize) -> (i32, i32) 
             .get(idx)
             .map(|v| v[c - 1])
             .unwrap_or((1, 0))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Independent scalar reference for mc_plane (spec formulas spelled
+    /// out with per-sample clamping, no chunking).
+    fn mc_ref(
+        plane: &Plane,
+        bd: u32,
+        xp: usize,
+        yp: usize,
+        w: usize,
+        h: usize,
+        mv: [i16; 2],
+        chroma: bool,
+        sub_w: usize,
+        sub_h: usize,
+    ) -> Vec<i32> {
+        let shift3 = (14 - bd).max(2);
+        let shift1 = (bd - 8).min(4);
+        let (xf, yf, xi, yi) = if chroma {
+            let mvx = mv[0] as i32 * 2 / sub_w as i32;
+            let mvy = mv[1] as i32 * 2 / sub_h as i32;
+            (
+                (mvx & 7) as usize,
+                (mvy & 7) as usize,
+                (xp / sub_w) as isize + (mvx >> 3) as isize,
+                (yp / sub_h) as isize + (mvy >> 3) as isize,
+            )
+        } else {
+            (
+                (mv[0] as i32 & 3) as usize,
+                (mv[1] as i32 & 3) as usize,
+                xp as isize + (mv[0] as i32 >> 2) as isize,
+                yp as isize + (mv[1] as i32 >> 2) as isize,
+            )
+        };
+        let (taps, nh) = if chroma {
+            (&EPEL_TAPS[..], 4usize)
+        } else {
+            (&QPEL_TAPS[..], 8usize)
+        };
+        let before: [usize; 8] = if chroma { [0, 1, 1, 1, 1, 1, 1, 1] } else { QPEL_EXTRA_BEFORE };
+        let after: [usize; 8] = if chroma { [0, 2, 2, 2, 2, 2, 2, 2] } else { QPEL_EXTRA_AFTER };
+        let mut out = vec![0i32; w * h];
+        if xf == 0 && yf == 0 {
+            for y in 0..h {
+                for x in 0..w {
+                    out[y * w + x] =
+                        (plane.get_clamped(xi + x as isize, yi + y as isize) as i32) << shift3;
+                }
+            }
+            return out;
+        }
+        let (eb, _ea) = (before[xf], after[xf]);
+        let (tb, ta) = (before[yf], after[yf]);
+        let hh = tb + h + ta;
+        let mut tmp = vec![0i32; w * hh];
+        let ht = &taps[xf];
+        for r in 0..hh {
+            let sy = yi + r as isize - tb as isize;
+            for x in 0..w {
+                tmp[r * w + x] = if xf == 0 {
+                    plane.get_clamped(xi + x as isize, sy) as i32
+                } else {
+                    let sx = xi + x as isize - eb as isize;
+                    let mut acc = 0i32;
+                    for k in 0..nh {
+                        acc += ht[k] * plane.get_clamped(sx + k as isize, sy) as i32;
+                    }
+                    acc >> shift1
+                };
+            }
+        }
+        let vshift = if xf == 0 { shift1 } else { 6 };
+        let vt = &taps[yf];
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = if yf == 0 {
+                    tmp[y * w + x]
+                } else {
+                    let mut acc = 0i32;
+                    for k in 0..nh {
+                        if vt[k] != 0 {
+                            acc += vt[k] * tmp[(y + k) * w + x];
+                        }
+                    }
+                    acc >> vshift
+                };
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mc_plane_matches_scalar_reference() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) & 0xff
+        };
+        let mut plane = Plane::new(48, 40);
+        for v in plane.data.iter_mut() {
+            *v = (rnd() as u16) << 2;
+        }
+        let maxv = 255u16 << 2;
+        for v in plane.data.iter_mut() {
+            *v = (*v).min(maxv);
+        }
+        for &bd in &[8u32, 10] {
+            for &chroma in &[false, true] {
+                let (sw, sh) = if chroma { (2, 2) } else { (1, 1) };
+                for &mv in &[
+                    [0i16, 0],
+                    [1, 0],
+                    [0, 1],
+                    [1, 1],
+                    [2, 3],
+                    [3, 2],
+                    [-5, 7],
+                    [13, -11],
+                    [16, 16],
+                    [-20, -20],
+                    [4, 0],
+                    [0, 4],
+                ] {
+                    for &(xp, yp) in &[(8usize, 8usize), (0, 0), (20, 18)] {
+                        let got = mc_plane(&plane, bd, xp, yp, 20, 16, mv, chroma, sw, sh);
+                        let want = mc_ref(&plane, bd, xp, yp, 20, 16, mv, chroma, sw, sh);
+                        assert_eq!(
+                            got, want,
+                            "bd={bd} chroma={chroma} mv={mv:?} at ({xp},{yp})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
