@@ -97,7 +97,9 @@ fn hadamard_s(t: &mut [i32], s: &[i32], a: usize, b: usize) {
 }
 
 fn permute_bit_reverse(t: &mut [i32], n: u32) {
-    let copy = t.to_vec();
+    let mut copy_buf = [0i32; 32];
+    copy_buf[..t.len()].copy_from_slice(t);
+    let copy = &copy_buf[..t.len()];
     for (i, slot) in t.iter_mut().enumerate() {
         *slot = copy[brev(n, i as i32) as usize];
     }
@@ -185,7 +187,9 @@ fn inv_dct(t: &mut [i32], n: u32) {
 fn adst_input_permutation(t: &mut [i32], n: u32) {
     let n0 = 1usize << n;
     let n1 = n0 >> 1;
-    let copy = t.to_vec();
+    let mut copy_buf = [0i32; 32];
+    copy_buf[..t.len()].copy_from_slice(t);
+    let copy = &copy_buf[..t.len()];
     for i in 0..n1 {
         t[2 * i] = copy[n0 - 1 - 2 * i];
         t[2 * i + 1] = copy[2 * i];
@@ -193,7 +197,9 @@ fn adst_input_permutation(t: &mut [i32], n: u32) {
 }
 
 fn adst_output_permutation(t: &mut [i32], n: u32) {
-    let copy = t.to_vec();
+    let mut copy_buf = [0i32; 32];
+    copy_buf[..t.len()].copy_from_slice(t);
+    let copy = &copy_buf[..t.len()];
     if n == 4 {
         for a in 0..2 {
             for b in 0..2 {
@@ -242,7 +248,7 @@ fn inv_adst4(t: &mut [i32]) {
 
 fn inv_adst8(t: &mut [i32]) {
     adst_input_permutation(t, 3);
-    let mut s = vec![0i32; 8];
+    let mut s = [0i32; 8];
     for i in 0..4 {
         butterfly_s(t, &mut s, 2 * i, 1 + 2 * i, 30 - 8 * i as i32, true);
     }
@@ -269,7 +275,7 @@ fn inv_adst8(t: &mut [i32]) {
 
 fn inv_adst16(t: &mut [i32]) {
     adst_input_permutation(t, 4);
-    let mut s = vec![0i32; 16];
+    let mut s = [0i32; 16];
     for i in 0..8 {
         butterfly_s(t, &mut s, 2 * i, 1 + 2 * i, 31 - 4 * i as i32, true);
     }

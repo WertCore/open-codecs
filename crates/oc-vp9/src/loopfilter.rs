@@ -24,6 +24,7 @@ fn clip3(lo: i32, hi: i32, x: i32) -> i32 {
     x.clamp(lo, hi)
 }
 
+#[inline(always)]
 fn sample(planes: &[Vec<i32>; 3], dims: &[(usize, usize); 3], plane: usize, x: i32, y: i32) -> i32 {
     let (w, h) = dims[plane];
     let cx = x.clamp(0, w as i32 - 1) as usize;
@@ -31,6 +32,7 @@ fn sample(planes: &[Vec<i32>; 3], dims: &[(usize, usize); 3], plane: usize, x: i
     planes[plane][cy * w + cx]
 }
 
+#[inline(always)]
 fn set_sample(planes: &mut [Vec<i32>; 3], dims: &[(usize, usize); 3], plane: usize, x: i32, y: i32, v: i32) {
     let (w, h) = dims[plane];
     if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
@@ -145,7 +147,25 @@ fn sample_filtering(
     filter_size: usize,
 ) {
     let bd_shift = bit_depth as i32 - 8;
-    let at = |k: i32| sample(planes, dims, plane, x + dx * k, y + dy * k);
+    // Gather the 17 samples along the filter direction once (k = -8..=8);
+    // the mask tests and both filters below read from this line buffer.
+    let (pw, ph) = dims[plane];
+    let pl = &planes[plane];
+    let mut line = [0i32; 17];
+    if dx == 1 {
+        let row_base = y.clamp(0, ph as i32 - 1) as usize * pw;
+        for (idx, slot) in line.iter_mut().enumerate() {
+            let k = idx as i32 - 8;
+            *slot = pl[row_base + (x + k).clamp(0, pw as i32 - 1) as usize];
+        }
+    } else {
+        let xx = x.clamp(0, pw as i32 - 1) as usize;
+        for (idx, slot) in line.iter_mut().enumerate() {
+            let k = idx as i32 - 8;
+            *slot = pl[(y + k).clamp(0, ph as i32 - 1) as usize * pw + xx];
+        }
+    }
+    let at = |k: i32| line[(k + 8) as usize];
     let (q0, q1, q2, q3) = (at(0), at(1), at(2), at(3));
     let (p0, p1, p2, p3) = (at(-1), at(-2), at(-3), at(-4));
     let thresh_bd = thresh << bd_shift;
@@ -189,11 +209,11 @@ fn sample_filtering(
     };
 
     if filter_size == TX_4X4 || !flat_mask {
-        narrow_filter(planes, dims, bit_depth, x, y, plane, dx, dy, hev_mask);
+        narrow_filter(planes, dims, bit_depth, x, y, plane, dx, dy, hev_mask, q0, q1, p0, p1);
     } else if filter_size == TX_8X8 || !flat_mask2 {
-        wide_filter(planes, dims, x, y, plane, dx, dy, 3);
+        wide_filter(planes, dims, x, y, plane, dx, dy, 3, &line);
     } else {
-        wide_filter(planes, dims, x, y, plane, dx, dy, 4);
+        wide_filter(planes, dims, x, y, plane, dx, dy, 4, &line);
     }
 }
 
@@ -207,10 +227,12 @@ fn narrow_filter(
     dx: i32,
     dy: i32,
     hev_mask: bool,
+    q0: i32,
+    q1: i32,
+    p0: i32,
+    p1: i32,
 ) {
     let bias = 0x80 << (bit_depth as i32 - 8);
-    let get = |k: i32| sample(planes, dims, plane, x + dx * k, y + dy * k);
-    let (q0, q1, p0, p1) = (get(0), get(1), get(-1), get(-2));
     let (ps1, ps0, qs0, qs1) = (p1 - bias, p0 - bias, q0 - bias, q1 - bias);
     let mut filter = if hev_mask {
         filter4_clamp(ps1 - qs1, bit_depth)
@@ -242,15 +264,36 @@ fn wide_filter(
     dx: i32,
     dy: i32,
     log2_size: u32,
+    line: &[i32; 17],
 ) {
     let n = (1i32 << (log2_size - 1)) - 1;
+    // Base samples B[k] for k = -(n+1)..=n, taken from the gathered line.
+    // Each output is a windowed sum over the edge-replicated extension
+    // V(m) = B[clamp(m, -(n+1), n)], computed for all outputs from prefix
+    // sums of V.
+    let mut base = [0i32; 16];
+    for (idx, slot) in base.iter_mut().enumerate() {
+        let k = idx as i32 - (n + 1);
+        if k <= n {
+            *slot = line[(k + 8) as usize];
+        }
+    }
+    let mut prefix = [0i32; 64];
+    let mut acc = 0i32;
+    for (idx, slot) in prefix.iter_mut().enumerate() {
+        let m = idx as i32 - 2 * n;
+        acc += base[(m.clamp(-(n + 1), n) + n + 1) as usize];
+        *slot = acc;
+    }
     let mut f = [0i32; 16];
     for i in -n..n {
-        let mut t = sample(planes, dims, plane, x + dx * i, y + dy * i);
-        for j in -n..=n {
-            let p = (i + j).clamp(-(n + 1), n);
-            t += sample(planes, dims, plane, x + dx * p, y + dy * p);
-        }
+        let hi = prefix[(i + n + 2 * n) as usize];
+        let lo = if i - n - 1 + 2 * n >= 0 {
+            prefix[(i - n - 1 + 2 * n) as usize]
+        } else {
+            0
+        };
+        let t = base[(i + n + 1) as usize] + (hi - lo);
         f[(i + n) as usize] = crate::transform::round2(t, log2_size);
     }
     for i in -n..n {
@@ -409,6 +452,58 @@ pub fn apply_loop_filter(
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_wide(planes: &[Vec<i32>; 3], dims: &[(usize, usize); 3], x: i32, y: i32, dx: i32, dy: i32, log2_size: u32) -> Vec<i32> {
+        let n = (1i32 << (log2_size - 1)) - 1;
+        let mut f = Vec::new();
+        for i in -n..n {
+            let mut t = sample(planes, dims, 0, x + dx * i, y + dy * i);
+            for j in -n..=n {
+                let p = (i + j).clamp(-(n + 1), n);
+                t += sample(planes, dims, 0, x + dx * p, y + dy * p);
+            }
+            f.push(crate::transform::round2(t, log2_size));
+        }
+        f
+    }
+
+    #[test]
+    fn wide_filter_matches_naive() {
+        // Pseudo-random 32x32 plane from a simple LCG.
+        let mut seed = 0x1234_5678u32;
+        let mut plane0 = vec![0i32; 32 * 32];
+        for v in plane0.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((seed >> 16) & 0xff) as i32;
+        }
+        let dims = [(32usize, 32usize), (32, 32), (32, 32)];
+        for &(x, y, dx, dy) in &[(14i32, 10i32, 1i32, 0i32), (11, 16, 0, 1), (12, 13, 1, 0), (20, 18, 0, 1)] {
+            for log2_size in [3u32, 4] {
+                let expected = naive_wide(&[plane0.clone(), plane0.clone(), plane0.clone()], &dims, x, y, dx, dy, log2_size);
+                let mut planes = [plane0.clone(), plane0.clone(), plane0.clone()];
+                let mut line = [0i32; 17];
+                for (idx, slot) in line.iter_mut().enumerate() {
+                    let k = idx as i32 - 8;
+                    *slot = sample(&planes, &dims, 0, x + dx * k, y + dy * k);
+                }
+                wide_filter(&mut planes, &dims, x, y, 0, dx, dy, log2_size, &line);
+                let n = (1i32 << (log2_size - 1)) - 1;
+                for (idx, &exp) in expected.iter().enumerate() {
+                    let i = idx as i32 - n;
+                    let got = sample(&planes, &dims, 0, x + dx * i, y + dy * i);
+                    assert_eq!(
+                        got, exp,
+                        "log2={log2_size} at x={x} y={y} i={i} expected={expected:?}"
+                    );
                 }
             }
         }

@@ -169,7 +169,7 @@ pub struct TileDecoder<'a> {
     pub sub_mvs: Vec<[[[i32; 2]; 4]; 2]>,
     pub interp_filters: Vec<u8>,
     sub_modes: Vec<[u8; 4]>,
-    refs: &'a [Option<StoredFrame>],
+    refs: &'a [Option<std::rc::Rc<StoredFrame>>],
     ref_width: [u32; 8],
     ref_height: [u32; 8],
     prev_mvs: Vec<[[i32; 2]; 2]>,
@@ -209,13 +209,15 @@ pub struct TileDecoder<'a> {
     tokens: [i32; 1024],
     token_cache: [u8; 1024],
     eob_total: i32,
+    scratch_pred: [Vec<i32>; 2],
+    scratch_inter: Vec<i32>,
 }
 
 impl<'a> TileDecoder<'a> {
     pub fn new(
         hdr: &'a FrameHeader,
         probs: &'a mut FrameProbs,
-        refs: &'a [Option<StoredFrame>],
+        refs: &'a [Option<std::rc::Rc<StoredFrame>>],
         ref_width: [u32; 8],
         ref_height: [u32; 8],
         prev_mvs: Vec<[[i32; 2]; 2]>,
@@ -310,6 +312,8 @@ impl<'a> TileDecoder<'a> {
             tokens: [0; 1024],
             token_cache: [0; 1024],
             eob_total: 0,
+            scratch_pred: [Vec::new(), Vec::new()],
+            scratch_inter: Vec::new(),
         }
     }
 
@@ -1576,14 +1580,20 @@ impl<'a> TileDecoder<'a> {
         h: usize,
         block_idx: usize,
     ) -> Result<()> {
-        let mut preds: [Vec<i32>; 2] = [vec![0; w * h], vec![0; w * h]];
+        let mut preds = std::mem::take(&mut self.scratch_pred);
+        let mut intermediate = std::mem::take(&mut self.scratch_inter);
+        for p in preds.iter_mut() {
+            p.resize(w * h, 0);
+        }
+        let mut result = Ok(());
         for ref_list in 0..1 + self.is_compound as usize {
             let mv = self.select_mv(plane, ref_list, block_idx);
             let clamped = self.clamp_mv_prediction(plane, mv);
             let (start_x, start_y, step_x, step_y) =
                 self.scale_mv_positions(plane, ref_list, x, y, clamped);
-            self.block_predict(
+            result = self.block_predict(
                 &mut preds[ref_list],
+                &mut intermediate,
                 plane,
                 ref_list,
                 start_x,
@@ -1592,28 +1602,35 @@ impl<'a> TileDecoder<'a> {
                 step_y,
                 w,
                 h,
-            )?;
-        }
-        let pw = self.plane_w[plane];
-        let ph = self.plane_h[plane];
-        let max_val = (1i32 << self.hdr.bit_depth) - 1;
-        for i in 0..h {
-            for j in 0..w {
-                if x + j >= pw || y + i >= ph {
-                    continue;
-                }
-                let v = if self.is_compound {
-                    round2(
-                        preds[0][i * w + j] + preds[1][i * w + j],
-                        1,
-                    )
-                } else {
-                    preds[0][i * w + j]
-                };
-                self.planes[plane][(y + i) * pw + x + j] = v.clamp(0, max_val);
+            );
+            if result.is_err() {
+                break;
             }
         }
-        Ok(())
+        if result.is_ok() {
+            let pw = self.plane_w[plane];
+            let ph = self.plane_h[plane];
+            let max_val = (1i32 << self.hdr.bit_depth) - 1;
+            for i in 0..h {
+                for j in 0..w {
+                    if x + j >= pw || y + i >= ph {
+                        continue;
+                    }
+                    let v = if self.is_compound {
+                        round2(
+                            preds[0][i * w + j] + preds[1][i * w + j],
+                            1,
+                        )
+                    } else {
+                        preds[0][i * w + j]
+                    };
+                    self.planes[plane][(y + i) * pw + x + j] = v.clamp(0, max_val);
+                }
+            }
+        }
+        self.scratch_pred = preds;
+        self.scratch_inter = intermediate;
+        result
     }
 
     fn select_mv(&self, plane: usize, ref_list: usize, block_idx: usize) -> [i32; 2] {
@@ -1709,6 +1726,7 @@ impl<'a> TileDecoder<'a> {
     fn block_predict(
         &self,
         pred: &mut [i32],
+        intermediate_scratch: &mut Vec<i32>,
         plane: usize,
         ref_list: usize,
         start_x: i32,
@@ -1723,6 +1741,7 @@ impl<'a> TileDecoder<'a> {
             .refs
             .get(ref_idx)
             .and_then(|f| f.as_ref())
+            .map(|rc| rc.as_ref())
             .ok_or(Error::Invalid("reference frame missing"))?;
         let (subx, suby) = plane_subsampling(self.hdr, plane);
         let last_x = ((frame.width as i32 + subx as i32) >> subx) - 1;
@@ -1731,30 +1750,84 @@ impl<'a> TileDecoder<'a> {
         let filt = &SUBPEL_FILTERS[self.interp_filter as usize];
         let max_val = (1i32 << self.hdr.bit_depth) - 1;
         let inter_h = ((((h as i32 - 1) * step_y + 15) >> 4) + 8).max(0) as usize;
-        let mut intermediate = vec![0i32; inter_h * w];
-        for r in 0..inter_h {
-            let sy = ((start_y >> 4) + r as i32 - 3).clamp(0, last_y) as usize;
-            for c in 0..w {
-                let p = start_x + step_x * c as i32;
-                let phase = (p & 15) as usize;
-                let mut s = 0i32;
-                for t in 0..8 {
-                    let sx = ((p >> 4) + t as i32 - 3).clamp(0, last_x) as usize;
-                    s += filt[phase][t] * frame.planes[plane][sy * ref_pw + sx];
+        intermediate_scratch.resize(inter_h * w, 0);
+        let intermediate = &mut intermediate_scratch[..];
+        if step_x == 16 {
+            // Constant phase: slice-based filtering without per-tap clamps
+            // when the taps stay inside the reference row.
+            let phase = (start_x & 15) as usize;
+            let taps = &filt[phase];
+            let src_x0 = (start_x >> 4) - 3;
+            for r in 0..inter_h {
+                let sy = ((start_y >> 4) + r as i32 - 3).clamp(0, last_y) as usize;
+                let row = &frame.planes[plane][sy * ref_pw..(sy + 1) * ref_pw];
+                let out = &mut intermediate[r * w..(r + 1) * w];
+                if phase == 0 {
+                    let s0 = src_x0 + 3;
+                    if s0 >= 0 && (s0 as usize) + w <= ref_pw {
+                        out.copy_from_slice(&row[s0 as usize..s0 as usize + w]);
+                    } else {
+                        for c in 0..w {
+                            out[c] = row[(s0 + c as i32).clamp(0, last_x) as usize];
+                        }
+                    }
+                } else if src_x0 >= 0 && (src_x0 as usize) + w + 7 <= ref_pw {
+                    let src = &row[src_x0 as usize..src_x0 as usize + w + 7];
+                    for c in 0..w {
+                        let mut s = 0i32;
+                        for t in 0..8 {
+                            s += taps[t] * src[c + t];
+                        }
+                        out[c] = round2(s, 7).clamp(0, max_val);
+                    }
+                } else {
+                    for c in 0..w {
+                        let p = start_x + 16 * c as i32;
+                        let mut s = 0i32;
+                        for t in 0..8 {
+                            let sx = ((p >> 4) + t as i32 - 3).clamp(0, last_x) as usize;
+                            s += taps[t] * frame.planes[plane][sy * ref_pw + sx];
+                        }
+                        out[c] = round2(s, 7).clamp(0, max_val);
+                    }
                 }
-                intermediate[r * w + c] = round2(s, 7).clamp(0, max_val);
+            }
+        } else {
+            for r in 0..inter_h {
+                let sy = ((start_y >> 4) + r as i32 - 3).clamp(0, last_y) as usize;
+                for c in 0..w {
+                    let p = start_x + step_x * c as i32;
+                    let phase = (p & 15) as usize;
+                    let mut s = 0i32;
+                    for t in 0..8 {
+                        let sx = ((p >> 4) + t as i32 - 3).clamp(0, last_x) as usize;
+                        s += filt[phase][t] * frame.planes[plane][sy * ref_pw + sx];
+                    }
+                    intermediate[r * w + c] = round2(s, 7).clamp(0, max_val);
+                }
             }
         }
-        for r in 0..h {
-            for c in 0..w {
-                let p = (start_y & 15) + step_y * r as i32;
-                let phase = (p & 15) as usize;
-                let base_row = (p >> 4) as usize;
-                let mut s = 0i32;
-                for t in 0..8 {
-                    s += filt[phase][t] * intermediate[(base_row + t) * w + c];
+        if step_y == 16 && (start_y & 15) == 0 {
+            // Vertical identity phase: copy rows straight through. The
+            // generic path's base row here is just `r` (the fractional
+            // part is zero), independent of start_y's sign; the centre
+            // tap (index 3) selects intermediate row r+3.
+            for r in 0..h {
+                pred[r * w..(r + 1) * w]
+                    .copy_from_slice(&intermediate[(r + 3) * w..(r + 4) * w]);
+            }
+        } else {
+            for r in 0..h {
+                for c in 0..w {
+                    let p = (start_y & 15) + step_y * r as i32;
+                    let phase = (p & 15) as usize;
+                    let base_row = (p >> 4) as usize;
+                    let mut s = 0i32;
+                    for t in 0..8 {
+                        s += filt[phase][t] * intermediate[(base_row + t) * w + c];
+                    }
+                    pred[r * w + c] = round2(s, 7).clamp(0, max_val);
                 }
-                pred[r * w + c] = round2(s, 7).clamp(0, max_val);
             }
         }
         Ok(())
@@ -1975,7 +2048,7 @@ impl<'a> TileDecoder<'a> {
         block_idx: usize,
     ) -> Result<u8> {
         let seg_eob = 16usize << (tx_sz << 1);
-        let scan = self.get_scan(plane, tx_sz, block_idx).to_vec();
+        let scan = self.get_scan(plane, tx_sz, block_idx);
         let tx_type = self.get_tx_type(plane, tx_sz, block_idx);
         self.tokens[..seg_eob].fill(0);
         let mut check_eob = true;
@@ -2037,13 +2110,14 @@ impl<'a> TileDecoder<'a> {
         let dq_denom = if tx_sz == TX_32X32 { 2 } else { 1 };
         let ac_q = self.ac_quant(plane);
         let dc_q = self.dc_quant(plane);
-        let mut dequant = vec![0i32; n0 * n0];
+        let mut dequant_buf = [0i32; 1024];
+        let dequant = &mut dequant_buf[..n0 * n0];
         for i in 0..n0 * n0 {
             dequant[i] = self.tokens[i] * ac_q / dq_denom;
         }
         dequant[0] = self.tokens[0] * dc_q / dq_denom;
         let tx_type = self.get_tx_type(plane, tx_sz, block_idx);
-        inverse_transform_2d(&mut dequant, n, tx_type, self.hdr.lossless);
+        inverse_transform_2d(dequant, n, tx_type, self.hdr.lossless);
         let pw = self.plane_w[plane];
         let max_val = (1i32 << self.hdr.bit_depth) - 1;
         for i in 0..n0 {

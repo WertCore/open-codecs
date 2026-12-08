@@ -63,7 +63,7 @@ fn pack(stored: &StoredFrame) -> Decoded {
 pub struct DecoderState {
     header_state: HeaderState,
     contexts: [FrameProbs; 4],
-    frames: [Option<StoredFrame>; 8],
+    frames: [Option<std::rc::Rc<StoredFrame>>; 8],
     prev_mvs: Vec<[[i32; 2]; 2]>,
     prev_ref_frames: Vec<[i32; 2]>,
     prev_segment_ids: Vec<u8>,
@@ -280,9 +280,10 @@ impl DecoderState {
             self.contexts[ctx_idx] = probs.clone();
         }
 
+        let stored_rc = std::rc::Rc::new(stored);
         for slot in 0..8 {
             if hdr.refresh_frame_flags & (1 << slot) != 0 {
-                self.frames[slot] = Some(stored.clone());
+                self.frames[slot] = Some(stored_rc.clone());
             }
         }
         self.prev_mvs = self.mvs_working.clone();
@@ -294,7 +295,7 @@ impl DecoderState {
         self.prev_show_frame = hdr.show_frame;
         self.have_prev = true;
 
-        Ok(if shown { Some(pack(&stored)) } else { None })
+        Ok(if shown { Some(pack(&stored_rc)) } else { None })
     }
 }
 

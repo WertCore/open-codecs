@@ -44,7 +44,8 @@ pub fn predict_intra(
     let sample = |plane: &[i32], xx: usize, yy: usize| plane[yy * plane_w + xx];
 
     // aboveRow[-1..2*size], stored offset by one.
-    let mut above = vec![0i32; 2 * size + 1];
+    let mut above_buf = [0i32; 65];
+    let above = &mut above_buf[..2 * size + 1];
     let mid = (1i32 << (bit_depth - 1)) - 1;
     for i in 0..size {
         above[i + 1] = if have_above {
@@ -67,7 +68,8 @@ pub fn predict_intra(
     } else {
         mid
     };
-    let mut left = vec![0i32; size];
+    let mut left_buf = [0i32; 32];
+    let left = &mut left_buf[..size];
     for i in 0..size {
         left[i] = if have_left {
             sample(plane, x - 1, (y + i).min(plane.len() / plane_w - 1))
@@ -76,7 +78,54 @@ pub fn predict_intra(
         };
     }
 
-    let mut pred = vec![0i32; size * size];
+    // Fast paths: V/H/DC write straight into the plane.
+    let plane_h = plane.len() / plane_w;
+    let writable = size.min(plane_w - x);
+    if mode == V_PRED {
+        for i in 0..size {
+            if y + i >= plane_h {
+                break;
+            }
+            let dst = (y + i) * plane_w + x;
+            plane[dst..dst + writable].copy_from_slice(&above[1..1 + writable]);
+        }
+        return;
+    }
+    if mode == H_PRED {
+        for i in 0..size {
+            if y + i >= plane_h {
+                break;
+            }
+            let dst = (y + i) * plane_w + x;
+            plane[dst..dst + writable].fill(left[i]);
+        }
+        return;
+    }
+    if mode == DC_PRED {
+        let value = if have_left && have_above {
+            let sum: i32 = left.iter().chain(above[1..=size].iter()).sum();
+            (sum + size as i32) >> (tx_sz as u32 + 3)
+        } else if have_left {
+            let sum: i32 = left.iter().sum();
+            (sum + (1 << (tx_sz + 1))) >> (tx_sz + 2)
+        } else if have_above {
+            let sum: i32 = above[1..=size].iter().sum();
+            (sum + (1 << (tx_sz + 1))) >> (tx_sz + 2)
+        } else {
+            1 << (bit_depth - 1)
+        };
+        for i in 0..size {
+            if y + i >= plane_h {
+                break;
+            }
+            let dst = (y + i) * plane_w + x;
+            plane[dst..dst + writable].fill(value);
+        }
+        return;
+    }
+
+    let mut pred_buf = [0i32; 1024];
+    let pred = &mut pred_buf[..size * size];
     match mode {
         V_PRED => {
             for row in pred.chunks_mut(size) {
@@ -88,33 +137,33 @@ pub fn predict_intra(
         H_PRED => {
             for i in 0..size {
                 for j in 0..size {
-                    *at(&mut pred, i, j, size) = left[i];
+                    *at(pred, i, j, size) = left[i];
                 }
             }
         }
         D207_PRED => {
             for j in 0..size {
-                *at(&mut pred, size - 1, j, size) = left[size - 1];
+                *at(pred, size - 1, j, size) = left[size - 1];
             }
             for i in 0..size - 1 {
-                *at(&mut pred, i, 0, size) = round2(left[i] + left[i + 1], 1);
+                *at(pred, i, 0, size) = round2(left[i] + left[i + 1], 1);
             }
             for i in 0..size.saturating_sub(2) {
-                *at(&mut pred, i, 1, size) = round2(left[i] + 2 * left[i + 1] + left[i + 2], 2);
+                *at(pred, i, 1, size) = round2(left[i] + 2 * left[i + 1] + left[i + 2], 2);
             }
-            *at(&mut pred, size - 2, 1, size) =
+            *at(pred, size - 2, 1, size) =
                 round2(left[size - 2] + 3 * left[size - 1], 2);
             for j in 2..size {
                 for i in (0..size - 1).rev() {
                     let v = pred[(i + 1) * size + (j - 2)];
-                    *at(&mut pred, i, j, size) = v;
+                    *at(pred, i, j, size) = v;
                 }
             }
         }
         D45_PRED => {
             for i in 0..size {
                 for j in 0..size {
-                    *at(&mut pred, i, j, size) = if i + j + 2 < 2 * size {
+                    *at(pred, i, j, size) = if i + j + 2 < 2 * size {
                         round2(
                             above[i + j + 1] + 2 * above[i + j + 2] + above[i + j + 3],
                             2,
@@ -129,7 +178,7 @@ pub fn predict_intra(
             for i in 0..size {
                 for j in 0..size {
                     let k = i / 2 + j;
-                    *at(&mut pred, i, j, size) = if i & 1 != 0 {
+                    *at(pred, i, j, size) = if i & 1 != 0 {
                         round2(above[k + 1] + 2 * above[k + 2] + above[k + 3], 2)
                     } else {
                         round2(above[k + 1] + above[k + 2], 1)
@@ -139,69 +188,69 @@ pub fn predict_intra(
         }
         D117_PRED => {
             for j in 0..size {
-                *at(&mut pred, 0, j, size) = round2(above[j] + above[j + 1], 1);
+                *at(pred, 0, j, size) = round2(above[j] + above[j + 1], 1);
             }
-            *at(&mut pred, 1, 0, size) = round2(left[0] + 2 * above[0] + above[1], 2);
+            *at(pred, 1, 0, size) = round2(left[0] + 2 * above[0] + above[1], 2);
             for j in 1..size {
-                *at(&mut pred, 1, j, size) =
+                *at(pred, 1, j, size) =
                     round2(above[j - 1] + 2 * above[j] + above[j + 1], 2);
             }
-            *at(&mut pred, 2, 0, size) = round2(above[0] + 2 * left[0] + left[1], 2);
+            *at(pred, 2, 0, size) = round2(above[0] + 2 * left[0] + left[1], 2);
             for i in 3..size {
-                *at(&mut pred, i, 0, size) =
+                *at(pred, i, 0, size) =
                     round2(left[i - 3] + 2 * left[i - 2] + left[i - 1], 2);
             }
             for i in 2..size {
                 for j in 1..size {
                     let v = pred[(i - 2) * size + (j - 1)];
-                    *at(&mut pred, i, j, size) = v;
+                    *at(pred, i, j, size) = v;
                 }
             }
         }
         D135_PRED => {
-            *at(&mut pred, 0, 0, size) = round2(left[0] + 2 * above[0] + above[1], 2);
+            *at(pred, 0, 0, size) = round2(left[0] + 2 * above[0] + above[1], 2);
             for j in 1..size {
-                *at(&mut pred, 0, j, size) =
+                *at(pred, 0, j, size) =
                     round2(above[j - 1] + 2 * above[j] + above[j + 1], 2);
             }
-            *at(&mut pred, 1, 0, size) = round2(above[0] + 2 * left[0] + left[1], 2);
+            *at(pred, 1, 0, size) = round2(above[0] + 2 * left[0] + left[1], 2);
             for i in 2..size {
-                *at(&mut pred, i, 0, size) =
+                *at(pred, i, 0, size) =
                     round2(left[i - 2] + 2 * left[i - 1] + left[i], 2);
             }
             for i in 1..size {
                 for j in 1..size {
                     let v = pred[(i - 1) * size + (j - 1)];
-                    *at(&mut pred, i, j, size) = v;
+                    *at(pred, i, j, size) = v;
                 }
             }
         }
         D153_PRED => {
-            *at(&mut pred, 0, 0, size) = round2(left[0] + above[0], 1);
+            *at(pred, 0, 0, size) = round2(left[0] + above[0], 1);
             for i in 1..size {
-                *at(&mut pred, i, 0, size) = round2(left[i - 1] + left[i], 1);
+                *at(pred, i, 0, size) = round2(left[i - 1] + left[i], 1);
             }
-            *at(&mut pred, 0, 1, size) = round2(left[0] + 2 * above[0] + above[1], 2);
-            *at(&mut pred, 1, 1, size) = round2(above[0] + 2 * left[0] + left[1], 2);
+            *at(pred, 0, 1, size) = round2(left[0] + 2 * above[0] + above[1], 2);
+            *at(pred, 1, 1, size) = round2(above[0] + 2 * left[0] + left[1], 2);
             for i in 2..size {
-                *at(&mut pred, i, 1, size) =
+                *at(pred, i, 1, size) =
                     round2(left[i - 2] + 2 * left[i - 1] + left[i], 2);
             }
             for j in 2..size {
-                *at(&mut pred, 0, j, size) =
+                *at(pred, 0, j, size) =
                     round2(above[j - 2] + 2 * above[j - 1] + above[j], 2);
             }
             for i in 1..size {
                 for j in 2..size {
                     let v = pred[(i - 1) * size + (j - 2)];
-                    *at(&mut pred, i, j, size) = v;
+                    *at(pred, i, j, size) = v;
                 }
             }
         }
         TM_PRED => {
             for i in 0..size {
                 for j in 0..size {
-                    *at(&mut pred, i, j, size) =
+                    *at(pred, i, j, size) =
                         clip1(above[j + 1] + left[i] - above[0], bit_depth);
                 }
             }
