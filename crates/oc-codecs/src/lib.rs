@@ -17,14 +17,16 @@
 
 pub mod av1;
 pub mod hevc;
+pub mod vp9;
 
 pub use av1::AV1;
 pub use hevc::HEVC;
+pub use vp9::VP9;
 
 use oc_media::Codec;
 
 /// Every codec the build ships, in registration order.
-pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1];
+pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1, &vp9::VP9];
 
 /// Every codec the build ships, in registration order.
 pub fn all() -> &'static [&'static dyn Codec] {
@@ -92,6 +94,15 @@ mod tests {
         assert_eq!(
             find_by_fourcc(fourcc(b"AV01")).map(|codec| codec.info().id),
             Some("av1")
+        );
+        assert_eq!(find("vp9").map(|codec| codec.info().id), Some("vp9"));
+        assert_eq!(
+            find_by_fourcc(fourcc(b"VP90")).map(|codec| codec.info().id),
+            Some("vp9")
+        );
+        assert_eq!(
+            find_by_fourcc(fourcc(b"vp09")).map(|codec| codec.info().id),
+            Some("vp9")
         );
     }
 }
