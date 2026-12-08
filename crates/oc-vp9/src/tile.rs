@@ -1300,14 +1300,19 @@ impl<'a> TileDecoder<'a> {
             let cc = self.mi_col as i32 + search[i][1];
             if self.is_inside(cr, cc) {
                 different_ref = true;
-                self.if_same_ref_frame_add_mv(cr as usize, cc as usize, ref_frame, false);
+                if self.ref_mv_count < 2 {
+                    self.if_same_ref_frame_add_mv(cr as usize, cc as usize, ref_frame, false);
+                }
             }
         }
-        if self.use_prev_mvs {
+        if self.use_prev_mvs && self.ref_mv_count < 2 {
             self.if_same_ref_frame_add_mv(self.mi_row, self.mi_col, ref_frame, true);
         }
         if different_ref {
             for i in 0..8 {
+                if self.ref_mv_count >= 2 {
+                    break;
+                }
                 let cr = self.mi_row as i32 + search[i][0];
                 let cc = self.mi_col as i32 + search[i][1];
                 if self.is_inside(cr, cc) {
@@ -1315,7 +1320,7 @@ impl<'a> TileDecoder<'a> {
                 }
             }
         }
-        if self.use_prev_mvs {
+        if self.use_prev_mvs && self.ref_mv_count < 2 {
             self.if_diff_ref_frame_add_mv(self.mi_row, self.mi_col, ref_frame, true);
         }
         self.mode_context[ref_frame as usize] =
