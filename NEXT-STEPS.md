@@ -115,7 +115,9 @@ splice a PCM block into an all-intra picture.
 
 **1d. PPS extension / range extension. Parsed.** 7.3.2.3.1 is parsed and the
 parts that change reconstruction are applied (`log2_max_transform_skip_block_size`
-and the SAO offset scales). `cross_component_prediction_enabled` and the chroma
+— present in the extension only when transform skip is enabled in the base
+PPS, verified against Kvazaar RExt streams — and the SAO offset scales).
+`cross_component_prediction_enabled` and the chroma
 QP offset list are parsed but not applied, so a PPS that enables either is
 rejected with that flag's name instead of decoding visibly wrong chroma. The
 multilayer, 3D and screen content extensions are rejected by name too: no
@@ -133,29 +135,35 @@ Profiling shows parse/reconstruction now dominates (~80 %). Deblocking and
 SAO are already threaded and AVX2-accelerated, and the 32-point IDCT is
 already using a 32-bit accumulator. The remaining hot spots:
 
-**2a. SIMD intra angular prediction.** `intra.rs` is 376 lines and has no
-`is_x86_feature_detected!` anywhere — it is entirely scalar. Angular
-prediction is a per-sample gather with a shift, which vectorises well for the
-common sizes (8/16/32). Do planar and DC first (they are the most common in
-flat regions), then the angular modes. Follow the existing pattern: a scalar
-reference, an AVX2 kernel behind a runtime feature check, and a unit test that
-cross-checks them.
+**2a. SIMD intra angular prediction. Done.** Planar rows, DC fill and both
+angular orientations are vectorised over 8-sample chunks in `intra.rs`
+behind a runtime AVX2 check with identical scalar fallbacks, gated to
+blocks of 16 samples and up: below that the chunk dispatch measured
+neutral-to-slower on the all-intra clip (min of runs within noise of the
+scalar build), so small blocks stay scalar. Validated bit-exact on
+all-intra and mixed 720p clips against FFmpeg and the scalar build.
 
-**2b. SIMD 8-tap motion compensation.** `motion.rs` is 920 lines, also fully
-scalar. The luma 8-tap filter (`hpel`/`qpel` interpolation) is the single
-heaviest arithmetic in P/B pictures at these resolutions. Vectorise the
-horizontal and vertical passes. Note the intermediate needs enough precision
-for bit-exactness: keep the 14-bit intermediate and the defined rounding, and
-prove it with a test rather than assuming.
+**2b. SIMD 8-tap motion compensation. Done.** The horizontal and vertical
+interpolation passes in `motion.rs` are vectorised over 8-sample chunks
+with scalar fallbacks at picture edges, keeping the 14-bit intermediate
+and the defined rounding. A unit test cross-checks the vectorised
+`mc_plane` against an independent scalar reference over every fraction,
+both bit depths and out-of-picture vectors. On the 720p mixed clip
+`ocdecode --stats` went from parse 28.7 ms to 13.8 ms per picture
+(total 33.5 ms to 18.9 ms), output bit-identical.
 
-**2c. Remaining transform work.** Check whether the 4-point and 8-point
-inverse transforms and the DC-only fast path still cost meaningful time; add a
-dedicated DC-only path if they do.
+**2c. Remaining transform work. Checked, nothing to land.** The 4-point
+transforms stay scalar (the AVX2 path needs 8 lanes) and a DC-only fast
+path was measured and rejected: scanning every block's coefficients for
+a DC-only pattern costs more than the AVX2 transform saves (720p clip
+min-of-5 wall time 0.79 s without the scan vs 0.85 s with it), because
+DC-only blocks are rare next to the dequantised blocks the scan runs on.
 
-**2d. Measure first, then optimise.** Run `--stats` before and after, and put
-the real before/after numbers in the README performance table. Do not claim a
-speedup you have not measured, and do not land a change that trades
-bit-exactness for speed.
+**2d. Measure first, then optimise. Done for 2a/2b/2c above.** The
+numbers quoted there are `ocdecode --stats` per-picture times on the 720p
+clip and min-of-repeated wall-clock runs on the all-intra clip;
+bit-exactness (zero differing samples) was the gate for every change.
+The README performance table carries the current per-clip figures.
 
 ## Task 3 — Encoder
 
