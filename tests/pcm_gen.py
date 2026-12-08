@@ -322,9 +322,8 @@ def build_stream(pcm_values, flush_bytes=2, pcm_loop_filter_disabled=0, deblock_
         enc.encode_bin(SPLIT_CU+0, 0)
         # coding_unit: pcm terminate bin = 0 (not PCM)
         enc.encode_terminate(0)
-        # intra_prediction_unit: prev_intra_luma_pred_flag=1, mpm_idx bypass 0,0
+        # intra_prediction_unit: prev_intra_luma_pred_flag=1, mpm_idx=0 (truncated unary)
         enc.encode_bin(PREV_INTRA, 1)
-        enc.encode_bypass(0)
         enc.encode_bypass(0)
         enc.encode_bin(INTRA_CHROMA_PRED, 0)
         # transform tree depth0 (log2=6): cbf_cb, cbf_cr (CBF_CHROMA+0) = 0,0
@@ -345,6 +344,104 @@ def build_stream(pcm_values, flush_bytes=2, pcm_loop_filter_disabled=0, deblock_
     slice_hdr=bytes([((19&0x3f)<<1),0x01])+emulation_prevention(header_bytes+cabac_bytes)
     slice_nal=b'\x00\x00\x00\x01'+slice_hdr
     return vps+sps+pps+slice_nal
+
+def build_separate_stream(deblock_disabled=1):
+    # VPS (shared fields with build_stream)
+    w=BitWriter()
+    w.u(0,4); w.flag(1); w.flag(1); w.u(0,6); w.u(0,3); w.flag(1); w.u(0xffff,16)
+    ptl(w)
+    w.flag(0)
+    w.ue(0); w.ue(0); w.ue(0)
+    w.u(0,6); w.ue(0); w.flag(0); w.flag(0)
+    rbsp_trailing(w)
+    vps=nal(32,w)
+    # SPS: 4:4:4 + separate colour planes, PCM off, SAO off
+    w=BitWriter()
+    w.u(0,4); w.u(0,3); w.flag(1)
+    ptl(w)
+    w.ue(0)          # sps_id
+    w.ue(3)          # chroma_format_idc 444
+    w.flag(1)        # separate_colour_plane_flag
+    w.ue(64); w.ue(64)
+    w.flag(0)
+    w.ue(0); w.ue(0)
+    w.ue(0)
+    w.flag(0)
+    w.ue(0); w.ue(0); w.ue(0)
+    w.ue(0); w.ue(3); w.ue(0); w.ue(3)
+    w.ue(0); w.ue(0)
+    w.flag(0); w.flag(0); w.flag(0); w.flag(1)  # scaling, amp, sao, pcm enabled
+    w.u(7,4); w.u(7,4); w.ue(2); w.ue(1); w.flag(0)  # pcm fields (bd8, mincb32, diff1, lf on)
+    w.ue(0); w.flag(0); w.flag(0); w.flag(0); w.flag(0); w.flag(0)
+    rbsp_trailing(w)
+    sps=nal(33,w)
+    # PPS (same shape as build_stream)
+    w=BitWriter()
+    w.ue(0); w.ue(0)
+    w.flag(0); w.flag(0); w.u(0,3); w.flag(0); w.flag(0)
+    w.ue(0); w.ue(0)
+    w.se(0)
+    w.flag(0); w.flag(0); w.flag(0)
+    w.se(0); w.se(0)
+    w.flag(0); w.flag(0); w.flag(0); w.flag(0); w.flag(0); w.flag(0)
+    w.flag(0)        # loop filter across slices
+    w.flag(1)
+    w.flag(0); w.flag(deblock_disabled)
+    if not deblock_disabled:
+        w.se(0); w.se(0)
+    w.flag(0); w.flag(0); w.ue(0); w.flag(0); w.flag(0)
+    rbsp_trailing(w)
+    pps=nal(34,w)
+    out=vps+sps+pps
+    for plane in range(3):
+        hw=BitWriter()
+        hw.flag(1 if plane==0 else 0)
+        hw.flag(0)   # no_output_of_prior_pics (IRAP, every slice segment)
+        hw.ue(0)     # pps id
+        # segment_address: ceil_log2(1 CTB)=0 bits -> absent
+        hw.ue(2)     # slice_type I
+        hw.u(plane,2)  # colour_plane_id
+        hw.se(0)     # slice_qp_delta
+        hw.bits.append(1)
+        while len(hw.bits)%8: hw.bits.append(0)
+        header_bytes=hw.bytes()
+        models=make_models(26)
+        enc=CabacEnc(models)
+        if plane==0:
+            # PCM coding unit fills the plane with a known pattern, so the
+            # expected samples do not depend on unavailable-reference fill.
+            enc.encode_bin(SPLIT_CU+0, 0)
+            enc.encode_terminate(1)
+            enc.flush_bits(2)
+            enc.align_pad_ones()
+            for y in range(64):
+                for x in range(64):
+                    v=(x*4+y*2)&0xff
+                    for k in range(7,-1,-1): enc.bits.append((v>>k)&1)
+            enc.restart()
+            enc.encode_terminate(1)
+            enc.flush_bits(2)
+            while len(enc.bits)%8: enc.bits.append(0)
+            enc.bits.append(1)
+            while len(enc.bits)%8: enc.bits.append(0)
+            cabac_bytes=enc.bytes_out()
+            slice_hdr=bytes([((19&0x3f)<<1),0x01])+emulation_prevention(header_bytes+cabac_bytes)
+            out+=b'\x00\x00\x00\x01'+slice_hdr
+            continue
+        enc.encode_bin(SPLIT_CU+0, 0)          # split_cu_flag=0 -> CU64
+        enc.encode_bin(PREV_INTRA, 1)          # prev_intra_luma_pred_flag
+        enc.encode_bypass(0)                   # mpm_idx=0 (truncated unary)
+        for _ in range(4):                      # four TU32: cbf_luma=0
+            enc.encode_bin(CBF_LUMA+0, 0)
+        enc.encode_terminate(1)
+        enc.flush_bits(2)
+        while len(enc.bits)%8: enc.bits.append(0)
+        enc.bits.append(1)
+        while len(enc.bits)%8: enc.bits.append(0)
+        cabac_bytes=enc.bytes_out()
+        slice_hdr=bytes([((19&0x3f)<<1),0x01])+emulation_prevention(header_bytes+cabac_bytes)
+        out+=b'\x00\x00\x00\x01'+slice_hdr
+    return out
 
 if __name__=='__main__':
     import os
@@ -369,3 +466,15 @@ if __name__=='__main__':
         open(path,'wb').write(build_stream(vals, **kw))
         print('wrote', path)
     open(os.path.join(outdir,'pcm_base.expected.yuv'),'wb').write(bytes(vals))
+    # Separate colour plane streams: plane 0 is a PCM slice with the
+    # gradient pattern, planes 1/2 are intra-skip slices whose planar
+    # prediction over unavailable references is the DC fill (128).
+    for name, kw in [('sep', {}), ('sep_db', {'deblock_disabled':0})]:
+        path = os.path.join(outdir, f'{name}.265')
+        open(path,'wb').write(build_separate_stream(**kw))
+        print('wrote', path)
+    exp = bytearray()
+    for y in range(64):
+        for x in range(64): exp.append((x*4+y*2)&0xff)
+    exp += bytes([128])*(2*4096)
+    open(os.path.join(outdir,'sep.expected.yuv'),'wb').write(bytes(exp))

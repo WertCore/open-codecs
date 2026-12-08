@@ -144,8 +144,14 @@ fn edge_marked(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: b
 
 /// Boundary strength of the edge between two neighbouring 4x4 cells
 /// (H.265 8.7.2.3). `curr` is the block on the q side, `other` the p side.
-fn edge_bs(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: bool) -> u8 {
-    let info = &pic.info;
+fn edge_bs(
+    pic: &Picture,
+    info: &crate::picture::PicInfo,
+    p: &Params,
+    curr: usize,
+    other: usize,
+    vertical: bool,
+) -> u8 {
     // H.265 8.7.2: when either slice disables filtering across its boundary,
     // every edge between the two slices is left untouched.  Comparing the
     // per cell slice id covers the whole boundary, not just its CTB corner.
@@ -208,8 +214,11 @@ fn edge_bs(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: bool)
 /// Computes the two boundary strength tables, one per edge direction. Cell
 /// (x4, y4) owns the edge on its left in `vertical` and the edge above it in
 /// `horizontal`.
-fn boundary_strengths(pic: &Picture, p: &Params) -> (Vec<u8>, Vec<u8>) {
-    let info = &pic.info;
+fn boundary_strengths(
+    pic: &Picture,
+    info: &crate::picture::PicInfo,
+    p: &Params,
+) -> (Vec<u8>, Vec<u8>) {
     let (w4, h4) = (info.width4, info.height4);
     let mut vertical = vec![0u8; w4 * h4];
     let mut horizontal = vec![0u8; w4 * h4];
@@ -217,10 +226,10 @@ fn boundary_strengths(pic: &Picture, p: &Params) -> (Vec<u8>, Vec<u8>) {
         for x4 in 0..w4 {
             let i = y4 * w4 + x4;
             if x4 > 0 && x4 % 2 == 0 {
-                vertical[i] = edge_bs(pic, p, i, i - 1, true);
+                vertical[i] = edge_bs(pic, info, p, i, i - 1, true);
             }
             if y4 > 0 && y4 % 2 == 0 {
-                horizontal[i] = edge_bs(pic, p, i, i - w4, false);
+                horizontal[i] = edge_bs(pic, info, p, i, i - w4, false);
             }
         }
     }
@@ -640,6 +649,7 @@ fn filter_band(
     c0: usize,
     max: i32,
     scale: i32,
+    only_comp: Option<usize>,
 ) {
     let w4 = info.width4;
     let h4 = info.height4;
@@ -658,7 +668,7 @@ fn filter_band(
             } else {
                 y4 > 0 && y4 % 2 == 0
             };
-            if luma_eligible && bs > 0 {
+            if luma_eligible && bs > 0 && only_comp.map_or(true, |o| o == 0) {
                 let e = luma_edge(info, p, bs, x, y, vertical, scale);
                 if tr {
                     eprintln!(
@@ -678,6 +688,9 @@ fn filter_band(
             };
             if chroma_eligible && bs == 2 {
                 for c in 1..3 {
+                    if !only_comp.map_or(true, |o| o == c) {
+                        continue;
+                    }
                     let e = chroma_edge(info, p, c, x, y, vertical, scale);
                     if tr {
                         eprintln!(
@@ -732,6 +745,7 @@ fn apply_band_pass(
                 };
                 filter_band(
                     info, p, bs_v, bs_h, band, vertical, ly, yw, y0, cu, cv, cw, c0, max, scale,
+                    None,
                 );
             });
         }
@@ -743,7 +757,7 @@ pub fn filter(pic: &mut Picture, p: &Params) {
     if trace() {
         eprintln!("PIC {}", pic.poc);
     }
-    let (bs_v, bs_h) = boundary_strengths(pic, p);
+    let (bs_v, bs_h) = boundary_strengths(pic, &pic.info, p);
     let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
     let max = (1i32 << pic.bit_depth) - 1;
     let workers = std::thread::available_parallelism()
@@ -763,11 +777,39 @@ pub fn filter(pic: &mut Picture, p: &Params) {
         let info = &pic.info;
         let (yw, cw) = (pic.y.width, pic.u.width);
         let (ly, cu, cv) = (&mut pic.y.data, &mut pic.u.data, &mut pic.v.data);
-        filter_band(info, p, &bs_v, &bs_h, &band, true, ly, yw, 0, cu, cv, cw, 0, max, scale);
-        filter_band(info, p, &bs_v, &bs_h, &band, false, ly, yw, 0, cu, cv, cw, 0, max, scale);
+        filter_band(info, p, &bs_v, &bs_h, &band, true, ly, yw, 0, cu, cv, cw, 0, max, scale, None);
+        filter_band(info, p, &bs_v, &bs_h, &band, false, ly, yw, 0, cu, cv, cw, 0, max, scale, None);
         return;
     }
     let bands = make_bands(pic.height, workers, p.sub_h);
     apply_band_pass(pic, p, &bs_v, &bs_h, &bands, true, max, scale);
     apply_band_pass(pic, p, &bs_v, &bs_h, &bands, false, max, scale);
+}
+
+/// Deblocks one colour plane of a separate-plane picture against that
+/// plane's own PicInfo (its TU partitioning, modes and QP).  Single
+/// threaded: separate-plane pictures are rare and correctness of the
+/// per-plane boundary strengths matters more than the threading here.
+pub fn filter_plane(pic: &mut Picture, p: &Params, c: usize, info: &crate::picture::PicInfo) {
+    let (bs_v, bs_h) = boundary_strengths(pic, info, p);
+    let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
+    let max = (1i32 << pic.bit_depth) - 1;
+    let band = Band {
+        first: 0,
+        end: info.height4.div_ceil(2),
+        luma_v: (0, pic.height),
+        chroma_v: (0, pic.u.height),
+        luma_h: (0, pic.height),
+        chroma_h: (0, pic.u.height),
+    };
+    let (yw, cw) = (pic.y.width, pic.u.width);
+    let (ly, cu, cv) = (&mut pic.y.data, &mut pic.u.data, &mut pic.v.data);
+    filter_band(
+        info, p, &bs_v, &bs_h, &band, true, ly, yw, 0, cu, cv, cw, 0, max, scale,
+        Some(c),
+    );
+    filter_band(
+        info, p, &bs_v, &bs_h, &band, false, ly, yw, 0, cu, cv, cw, 0, max, scale,
+        Some(c),
+    );
 }

@@ -14,7 +14,7 @@ use crate::motion::{self, Motion, RefLists};
 use crate::nal::{is_idr, is_irap, is_radl, is_rasl, NalHeader};
 use crate::param::{Pps, Sps, Vps};
 use crate::deblock;
-use crate::picture::{Picture, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
+use crate::picture::{PicInfo, Picture, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
 use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
@@ -279,7 +279,7 @@ impl Decoder {
             if seed.next_addr == 0 || seed.next_addr > ctbs {
                 return Err(Error::Decode("slice segment covered an invalid ctb range"));
             }
-            if seed.next_addr == ctbs {
+            if seed.next_addr == ctbs && !(sps.separate_colour_plane && sh.colour_plane_id != 2) {
                 let pic = self.complete_picture(
                     seed, &sps, &pps, &sh, &lists, poc, hdr.nal_unit_type,
                 );
@@ -306,7 +306,12 @@ impl Decoder {
                 "parameter set changed inside a picture",
             ));
         }
-        if sh.segment_address as usize != partial.seed.next_addr {
+        let expected_addr = if partial.sps.separate_colour_plane {
+            0
+        } else {
+            partial.seed.next_addr
+        };
+        if sh.segment_address as usize != expected_addr {
             return Err(Error::Decode("slice segments are not contiguous"));
         }
         // A dependent segment carries only its address; every other header
@@ -327,12 +332,13 @@ impl Decoder {
             (merged, qp, partial.seed.slice_id)
         } else {
             let first_sh = &partial.sh;
-            if sh.sao_luma != first_sh.sao_luma
-                || sh.sao_chroma != first_sh.sao_chroma
-                || sh.deblocking_disabled != first_sh.deblocking_disabled
-                || sh.beta_offset_div2 != first_sh.beta_offset_div2
-                || sh.tc_offset_div2 != first_sh.tc_offset_div2
-                || sh.loop_filter_across_slices != first_sh.loop_filter_across_slices
+            if !partial.sps.separate_colour_plane
+                && (sh.sao_luma != first_sh.sao_luma
+                    || sh.sao_chroma != first_sh.sao_chroma
+                    || sh.deblocking_disabled != first_sh.deblocking_disabled
+                    || sh.beta_offset_div2 != first_sh.beta_offset_div2
+                    || sh.tc_offset_div2 != first_sh.tc_offset_div2
+                    || sh.loop_filter_across_slices != first_sh.loop_filter_across_slices)
             {
                 return Err(Error::Unsupported(
                     "filter parameters changing between slice segments",
@@ -351,7 +357,7 @@ impl Decoder {
         if seed.next_addr <= effective_sh.segment_address as usize || seed.next_addr > ctbs {
             return Err(Error::Decode("slice segment covered an invalid ctb range"));
         }
-        if seed.next_addr == ctbs {
+        if seed.next_addr == ctbs && !(sps.separate_colour_plane && effective_sh.colour_plane_id != 2) {
             let pic = self.complete_picture(
                 seed, &sps, &pps, &first_sh, &lists, poc, nal_type,
             );
@@ -605,9 +611,6 @@ fn decode_slice(
     if sps.chroma_format_idc == 0 {
         return Err(Error::Unsupported("monochrome pictures"));
     }
-    if sps.separate_colour_plane {
-        return Err(Error::Unsupported("separate colour planes"));
-    }
 
     let init_type = match sh.slice_type {
         SliceType::I => 0,
@@ -658,7 +661,7 @@ fn decode_slice(
     let n = wctb * sps.pic_height_in_ctbs() as usize;
     // Independent slice segments start with fresh CABAC contexts but share
     // the partially reconstructed picture and its SAO parameters.
-    let (pic, sao_buf, seed_models) = match seed {
+    let (mut pic, sao_buf, seed_models) = match seed {
         Some(s) => (s.pic, s.sao, Some(s.models)),
         None => {
             let mut pic = Picture::new(
@@ -674,9 +677,16 @@ fn decode_slice(
             // The deblocking filter needs the reference lists to compare pictures.
             pic.ref_poc = lists.poc.clone();
             pic.lt_ref = lists.long_term.clone();
-            (pic, vec![sao::SaoInfo::default(); n], None)
+            (pic, vec![sao::SaoInfo::default(); if sps.separate_colour_plane { 3 * n } else { n }], None)
         }
     };
+    // Separate colour planes decode against their own PicInfo snapshot.
+    if sps.separate_colour_plane {
+        let plane = sh.colour_plane_id as usize;
+        pic.info = pic.infos[plane]
+            .take()
+            .unwrap_or_else(|| PicInfo::new(pic.width, pic.height));
+    }
     // A dependent slice segment continues the previous CABAC probability
     // state; every independent segment starts from the standard tables.
     let models = if sh.dependent {
@@ -701,6 +711,12 @@ fn decode_slice(
         qg_qp: slice_qp,
         qp_y: slice_qp,
         cu_qp_delta_coded: false,
+        plane_id: if sps.separate_colour_plane {
+            sh.colour_plane_id as usize
+        } else {
+            0
+        },
+        ctb_count: n,
         chroma_off_cb: 0,
         chroma_off_cr: 0,
         pred_mode: PRED_INTRA,
@@ -951,6 +967,11 @@ fn decode_slice(
         bins: d.cabac.bins() as u64,
         ..Timings::default()
     };
+    if sps.separate_colour_plane {
+        let plane = sh.colour_plane_id as usize;
+        let (w, h) = (d.pic.width, d.pic.height);
+        d.pic.infos[plane] = Some(std::mem::replace(&mut d.pic.info, PicInfo::new(w, h)));
+    }
     Ok((
         PictureSeed {
             pic: d.pic,
@@ -963,39 +984,52 @@ fn decode_slice(
     ))
 }
 
+/// Copies PCM coding unit samples of one plane back from the
+/// post-deblocking snapshot taken before SAO, undoing any SAO offset
+/// applied to them.
+fn restore_pcm_plane(
+    pic: &mut Picture,
+    c: usize,
+    pcm_cells: &[u8],
+    width4: usize,
+    height4: usize,
+    src: &[u16],
+) {
+    let (sx, sy) = (pic.shift_x(c), pic.shift_y(c));
+    let plane_w = pic.plane(c).width;
+    let plane_h = pic.plane(c).height;
+    for y4 in 0..height4 {
+        for x4 in 0..width4 {
+            if pcm_cells[y4 * width4 + x4] == 0 {
+                continue;
+            }
+            let (x0, y0) = ((x4 * 4) >> sx, (y4 * 4) >> sy);
+            let (x1, y1) = (((x4 + 1) * 4 >> sx).min(plane_w), (((y4 + 1) * 4 >> sy)).min(plane_h));
+            for yy in y0..y1 {
+                let row = yy * plane_w;
+                pic.plane_mut(c).data[row + x0..row + x1]
+                    .copy_from_slice(&src[row + x0..row + x1]);
+            }
+        }
+    }
+}
+
 /// Copies PCM coding unit samples back from the post-deblocking snapshot
 /// taken before SAO, undoing any SAO offset applied to them.
 fn restore_pcm_samples(pic: &mut Picture, src: &(Vec<u16>, Vec<u16>, Vec<u16>)) {
     let mono = pic.chroma_format_idc == 0;
     let (width4, height4) = (pic.info.width4, pic.info.height4);
+    let pcm_cells = pic.info.pcm.clone();
     for c in 0..3 {
         if c > 0 && mono {
             break;
         }
-        let (sx, sy) = (pic.shift_x(c), pic.shift_y(c));
-        let plane_w = pic.plane(c).width;
-        let plane_h = pic.plane(c).height;
-        let (x_div, y_div) = (1usize << sx, 1usize << sy);
         let src_c = match c {
             0 => &src.0,
             1 => &src.1,
             _ => &src.2,
         };
-        for y4 in 0..height4 {
-            for x4 in 0..width4 {
-                if pic.info.pcm[y4 * width4 + x4] == 0 {
-                    continue;
-                }
-                let (x0, y0) = ((x4 * 4) >> sx, (y4 * 4) >> sy);
-                let (x1, y1) = (((x4 + 1) * 4 >> sx).min(plane_w), (((y4 + 1) * 4 >> sy)).min(plane_h));
-                let _ = (x_div, y_div);
-                for yy in y0..y1 {
-                    let row = yy * plane_w;
-                    pic.plane_mut(c).data[row + x0..row + x1]
-                        .copy_from_slice(&src_c[row + x0..row + x1]);
-                }
-            }
-        }
+        restore_pcm_plane(pic, c, &pcm_cells, width4, height4, src_c);
     }
 }
 
@@ -1054,6 +1088,63 @@ fn finish_picture(
         },
     };
     let mut timings = Timings::default();
+    if sps.separate_colour_plane {
+        // One SAO parameter set per plane, merged into per-component slots.
+        let n = sao_buf.len() / 3;
+        let mut merged = vec![sao::SaoInfo::default(); n];
+        for addr in 0..n {
+            for c in 0..3 {
+                let src = &sao_buf[c * n + addr];
+                merged[addr].offsets[c] = src.offsets[0];
+                merged[addr].set_offset_type(c, src.offset_type(0));
+                merged[addr].band_position[c] = src.band_position[0];
+                merged[addr].set_edge_class(c, src.edge_class(0));
+            }
+        }
+        for c in 0..3 {
+            let info_c = pic.infos[c]
+                .take()
+                .unwrap_or_else(|| PicInfo::new(pic.width, pic.height));
+            if deblock {
+                let t = std::time::Instant::now();
+                deblock::filter_plane(&mut pic, &params, c, &info_c);
+                timings.deblock_ns = timings
+                    .deblock_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            if sps.sao_enabled && !crate::trace::enabled("OC_NOSAO") {
+                let snap = if sps.pcm_loop_filter_disabled
+                    && info_c.pcm.iter().any(|&v| v != 0)
+                {
+                    Some(pic.plane(c).data.clone())
+                } else {
+                    None
+                };
+                let t = std::time::Instant::now();
+                sao::apply(
+                    &mut pic,
+                    &merged,
+                    sps.log2_ctb,
+                    true,
+                    true,
+                    sh.loop_filter_across_slices,
+                    Some(c),
+                    Some(&info_c),
+                );
+                if let Some(src) = &snap {
+                    restore_pcm_plane(&mut pic, c, &info_c.pcm, info_c.width4, info_c.height4, src);
+                }
+                timings.sao_ns = timings
+                    .sao_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            pic.infos[c] = Some(info_c);
+        }
+        pic.info = pic.infos[2]
+            .take()
+            .unwrap_or_else(|| PicInfo::new(pic.width, pic.height));
+        return (pic, timings);
+    }
     if deblock && !crate::trace::enabled("OC_NODEBLOCK") {
         let t = std::time::Instant::now();
         deblock::filter(&mut pic, &params);
@@ -1078,6 +1169,8 @@ fn finish_picture(
             sh.sao_luma,
             sh.sao_chroma,
             sh.loop_filter_across_slices,
+            None,
+            None,
         );
         if let Some(src) = &pcm_snapshot {
             restore_pcm_samples(&mut pic, src);
@@ -1113,6 +1206,13 @@ struct Dec<'a> {
     qg_qp: i32,
     qp_y: i32,
     cu_qp_delta_coded: bool,
+    /// Colour plane of this slice segment when the SPS splits the picture
+    /// into one monochrome slice per plane (`separate_colour_plane_flag`):
+    /// the coded component is `plane_id`, stored 0 for ordinary slices.
+    plane_id: usize,
+    /// Number of coding tree blocks in the picture, for per-plane SAO
+    /// parameter slots in separate-plane pictures.
+    ctb_count: usize,
     chroma_off_cb: i32,
     chroma_off_cr: i32,
     pred_mode: u8,
@@ -1165,6 +1265,21 @@ impl<'a> Dec<'a> {
 
     fn width(&self) -> usize {
         self.sps.width as usize
+    }
+
+    /// True when this slice segment codes one colour plane of a
+    /// separate-plane picture as a monochrome slice.
+    fn mono_slice(&self) -> bool {
+        self.sps.separate_colour_plane
+    }
+
+    /// SAO parameter slot base for this slice's plane.
+    fn sao_base(&self) -> usize {
+        if self.mono_slice() {
+            self.plane_id * self.ctb_count
+        } else {
+            0
+        }
     }
 
     fn height(&self) -> usize {
@@ -1231,12 +1346,13 @@ impl<'a> Dec<'a> {
         if up_ok && !merge_left {
             merge_up = self.bin(SAO_MERGE) != 0;
         }
+        let pbase = self.sao_base();
         if merge_left {
-            self.sao[addr] = self.sao[addr - 1];
+            self.sao[pbase + addr] = self.sao[pbase + addr - 1];
             return Ok(());
         }
         if merge_up {
-            self.sao[addr] = self.sao[addr - wctb];
+            self.sao[pbase + addr] = self.sao[pbase + addr - wctb];
             return Ok(());
         }
         let mut info = sao::SaoInfo::default();
@@ -1303,7 +1419,7 @@ impl<'a> Dec<'a> {
                 info.offsets[c][i] = signs[i] * (magnitude[i] as i32) * scales;
             }
         }
-        self.sao[addr] = info;
+        self.sao[pbase + addr] = info;
         Ok(())
     }
 
@@ -1452,6 +1568,9 @@ impl<'a> Dec<'a> {
         };
         self.part = part;
         if !pred_intra {
+            if self.mono_slice() {
+                return Err(Error::Unsupported("separate colour plane inter prediction"));
+            }
             self.pic.info.set_part_mode(x0, y0, cb, cb, part);
             self.pic.info.set_pred(x0, y0, cb, cb, self.pred_mode, log2_cb as u8);
             let ct_depth = self.sps.log2_ctb - log2_cb;
@@ -1635,19 +1754,22 @@ impl<'a> Dec<'a> {
         }
         // 4:4:4 codes one chroma prediction mode per prediction block; every
         // 4:2:x format codes a single mode for the whole coding unit.
-        if self.pic.chroma_format_idc == 3 {
-            for i in 0..side {
-                for j in 0..side {
-                    let derived = self.chroma_mode_from(modes[2 * i + j]);
-                    let (px, py) = (x0 + pb * j, y0 + pb * i);
-                    self.pic.info.set_chroma_mode(px, py, pb, pb, derived);
+        // Monochrome slices of a separate-plane picture code no chroma mode.
+        if !self.mono_slice() {
+            if self.pic.chroma_format_idc == 3 {
+                for i in 0..side {
+                    for j in 0..side {
+                        let derived = self.chroma_mode_from(modes[2 * i + j]);
+                        let (px, py) = (x0 + pb * j, y0 + pb * i);
+                        self.pic.info.set_chroma_mode(px, py, pb, pb, derived);
+                    }
                 }
+                self.intra_chroma = self.pic.info.intra_chroma[self.pic.info.index(x0, y0)];
+            } else {
+                let derived = self.chroma_mode_from(modes[0]);
+                self.intra_chroma = derived;
+                self.pic.info.set_chroma_mode(x0, y0, 1usize << log2_cb, 1usize << log2_cb, derived);
             }
-            self.intra_chroma = self.pic.info.intra_chroma[self.pic.info.index(x0, y0)];
-        } else {
-            let derived = self.chroma_mode_from(modes[0]);
-            self.intra_chroma = derived;
-            self.pic.info.set_chroma_mode(x0, y0, 1usize << log2_cb, 1usize << log2_cb, derived);
         }
         self.intra_split = split;
         self.max_trafo_depth = self.sps.max_transform_hierarchy_depth_intra + split as u32;
@@ -2121,7 +2243,7 @@ impl<'a> Dec<'a> {
         } else {
             forced
         };
-        let chroma_coding = log2_tb > 2 || self.pic.chroma_format_idc == 3;
+        let chroma_coding = !self.mono_slice() && (log2_tb > 2 || self.pic.chroma_format_idc == 3);
         if chroma_coding {
             if trafo_depth == 0 || cbf_cb != 0 {
                 cbf_cb = self.bin(CBF_CHROMA + trafo_depth as usize) as u8;
@@ -2199,9 +2321,12 @@ impl<'a> Dec<'a> {
         self.next_tu += 1;
         let intra = self.pred_mode == PRED_INTRA;
         if intra {
+            // Monochrome slices of a separate-plane picture predict their
+            // own colour plane with the luma intra mode.
+            let comp = if self.mono_slice() { self.plane_id } else { 0 };
             intra::predict(
                 &mut self.pic,
-                0,
+                comp,
                 x0,
                 y0,
                 n,
@@ -2244,6 +2369,25 @@ impl<'a> Dec<'a> {
             };
             let scan_l = self.scan_index(intra_mode, angular_ok);
             let scan_c = self.scan_index(intra_mode_c, angular_ok);
+            if self.mono_slice() {
+                if cbf_luma {
+                    let qp = if self.plane_id == 0 {
+                        self.qp_y
+                    } else {
+                        self.chroma_qp(self.plane_id)
+                    };
+                    self.residual_block(x0, y0, log2_tb, self.plane_id, scan_l, qp, intra)?;
+                }
+                self.pic.info.set_cbf(
+                    x0,
+                    y0,
+                    n,
+                    n,
+                    cbf_luma && self.plane_id == 0,
+                    cbf_luma && self.plane_id > 0,
+                );
+                return Ok(());
+            }
             if cbf_luma {
                 self.residual_block(x0, y0, log2_tb, 0, scan_l, self.qp_y, intra)?;
             }
@@ -2254,7 +2398,7 @@ impl<'a> Dec<'a> {
                 self.chroma_unit(x_base, y_base, 2, cbf_cb, cbf_cr, scan_c, intra_mode_c)?;
             }
             self.pic.info.set_cbf(x0, y0, n, n, cbf_luma, cbf_cb != 0 || cbf_cr != 0);
-        } else if intra {
+        } else if intra && !self.mono_slice() {
             if log2_tb > 2 || self.pic.chroma_format_idc == 3 {
                 let log2_c = log2_tb - self.pic.shift_x(1);
                 self.chroma_predict(x0, y0, log2_c, intra_mode_c);

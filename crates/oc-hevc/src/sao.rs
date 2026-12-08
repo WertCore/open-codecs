@@ -375,6 +375,8 @@ pub fn apply(
     sao_luma: bool,
     sao_chroma: bool,
     filter_across_slices: bool,
+    only: Option<usize>,
+    info_override: Option<&crate::picture::PicInfo>,
 ) {
     let ctb = 1usize << log2_ctb;
     let width = pic.width;
@@ -383,9 +385,10 @@ pub fn apply(
     let hctb = height.div_ceil(ctb);
     let bit_depth = pic.bit_depth;
     let max = (1i32 << bit_depth) - 1;
-    let bypass = pic.info.bypass.clone();
-    let slice_id = pic.info.slice_id.clone();
-    let width4 = pic.info.width4;
+    let info_ref = info_override.unwrap_or(&pic.info);
+    let bypass = info_ref.bypass.clone();
+    let slice_id = info_ref.slice_id.clone();
+    let width4 = info_ref.width4;
     let (sub_w, sub_h) = (pic.sub_w, pic.sub_h);
     // Keep the scalar path when tracing individual samples so Plane::set can
     // report them; release builds compile watch_target() to None.
@@ -404,9 +407,9 @@ pub fn apply(
     let bands: Vec<(usize, usize)> = (0..groups)
         .map(|g| (g * per, ((g + 1) * per).min(hctb)))
         .collect();
-    if workers <= 1 || groups <= 1 || crate::trace::watch_target().is_some() {
+    if workers <= 1 || groups <= 1 || only.is_some() || crate::trace::watch_target().is_some() {
         for c in 0..3 {
-            if (c == 0 && !sao_luma) || (c > 0 && !sao_chroma) {
+            if (c == 0 && !sao_luma) || (c > 0 && !sao_chroma) || only.map_or(false, |o| o != c) {
                 continue;
             }
             let dst = pic.plane_mut(c);

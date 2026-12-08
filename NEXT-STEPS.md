@@ -100,8 +100,17 @@ details matter: 7.3.8.9 codes every half of Cb before the first half of Cr in a
 4:2:2 block (interleaving them desynchronises CABAC after one block), and 4:2:2
 remaps the intra chroma mode through the 35-entry table rather than using the
 luma mode. Separate colour planes (`separate_colour_plane_flag`, one 4:4:4
-picture split into three monochrome slices) is still rejected: it needs
-`colour_plane_id` to pick the plane a slice writes and per-plane filtering.
+picture split into three monochrome slices) are decoded: each slice codes
+only its own plane (`colour_plane_id` selects the component, CU syntax is
+the monochrome form), the picture completes after the third plane slice,
+and loop filtering runs per plane against that plane's own PicInfo
+snapshots. Inter-predicted separate-plane slices are rejected by name.
+Validated by `tests/separate.ps1` on hand-built streams (plane 0 a PCM
+unit with a known pattern, planes 1/2 intra-skip at the DC fill) with
+deblocking both off and on; FFmpeg is not used as the oracle there
+because it fills unavailable luma references with 126 instead of the
+spec's 128 and mis-decodes the plane-0 PCM slice (libde265 agrees with
+128 on the intra planes).
 
 **1c. PCM sample coding. Done.** The `pcm_enabled` path in `coding_unit`
 (7.3.8.4 / 8.4.4.4) is implemented: `pcm_flag` is the CABAC terminate bin,

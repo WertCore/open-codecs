@@ -277,6 +277,11 @@ pub struct Picture {
     pub u: Plane,
     pub v: Plane,
     pub info: PicInfo,
+    /// Per-plane PicInfo snapshots for separate-colour-plane pictures:
+    /// each monochrome slice decodes with its own info (TU partitioning,
+    /// modes, QP) which the loop filters then apply plane by plane.
+    /// Empty for ordinary pictures.
+    pub infos: [Option<PicInfo>; 3],
     pub poc: i32,
     /// Picture order counts of the reference picture lists this picture was
     /// decoded with; the collocated picture needs them to scale motion
@@ -309,6 +314,7 @@ impl Picture {
             u: Plane::new(cw, ch),
             v: Plane::new(cw, ch),
             info: PicInfo::new(width, height),
+            infos: [None, None, None],
             poc: 0,
             ref_poc: [Vec::new(), Vec::new()],
             lt_ref: [Vec::new(), Vec::new()],
