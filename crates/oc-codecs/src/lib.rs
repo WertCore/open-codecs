@@ -15,14 +15,16 @@
 //! The DirectShow filter, its registry classes, the filter mapper entries and
 //! the installer pick the new codec up without being edited.
 
+pub mod av1;
 pub mod hevc;
 
+pub use av1::AV1;
 pub use hevc::HEVC;
 
 use oc_media::Codec;
 
 /// Every codec the build ships, in registration order.
-pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC];
+pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1];
 
 /// Every codec the build ships, in registration order.
 pub fn all() -> &'static [&'static dyn Codec] {
@@ -86,6 +88,10 @@ mod tests {
             Some("hevc")
         );
         assert!(find("not-a-codec").is_none());
-        assert!(find_by_fourcc(fourcc(b"AV01")).is_none());
+        assert_eq!(find("av1").map(|codec| codec.info().id), Some("av1"));
+        assert_eq!(
+            find_by_fourcc(fourcc(b"AV01")).map(|codec| codec.info().id),
+            Some("av1")
+        );
     }
 }
