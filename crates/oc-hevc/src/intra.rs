@@ -265,7 +265,7 @@ pub fn predict(
                 let mut xx = 0usize;
                 while xx < n {
                     #[cfg(target_arch = "x86_64")]
-                    if use_avx2 && xx + 8 <= n {
+                    if use_avx2 && n >= 16 && xx + 8 <= n {
                         use std::arch::x86_64::*;
                         // SAFETY: chunk indices stay inside the border
                         // array (xx+7 < n <= 2n from off), out row in range.
@@ -348,7 +348,7 @@ pub fn predict(
             dc = (dc + n as i32) >> (n.trailing_zeros() + 1);
             let dc16 = clip_to(dc, max);
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
+            if use_avx2 && n >= 16 {
                 // SAFETY: AVX2 checked; whole-slice helpers.
                 unsafe { fill_u16_avx2(out, dc16) }
             } else {
@@ -399,6 +399,7 @@ pub fn predict(
                     while xx < n {
                         #[cfg(target_arch = "x86_64")]
                         if use_avx2
+                            && n >= 16
                             && xx + 8 <= n
                             && off as i32 + xx as i32 + i_idx >= 0
                             && (off as i32 + xx as i32 + i_idx + 9) < reference.len() as i32
@@ -486,6 +487,7 @@ pub fn predict(
                     while yy < n {
                         #[cfg(target_arch = "x86_64")]
                         if use_avx2
+                            && n >= 16
                             && yy + 8 <= n
                             && (off as i32 + i_idx + 1) >= 0
                             && (off as i32 + i_idx + 9) < reference.len() as i32
