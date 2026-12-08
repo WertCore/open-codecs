@@ -1,0 +1,11 @@
+[package]
+name = "oc-av1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free AV1 bitstream parser and entropy decoder foundation"
+
+[lib]
+name = "oc_av1"
+path = "src/lib.rs"

@@ -7,6 +7,10 @@ name = "oc-aac"
 version = "0.1.0"
 
 [[package]]
+name = "oc-av1"
+version = "0.1.0"
+
+[[package]]
 name = "oc-cli"
 version = "0.1.0"
 dependencies = [

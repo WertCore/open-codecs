@@ -7,6 +7,7 @@ members = [
     "crates/oc-aac",
     "crates/oc-wav",
     "crates/oc-heif",
+    "crates/oc-av1",
     "crates/oc-cli",
     "crates/oc-dshow",
     "crates/oc-media",

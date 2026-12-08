@@ -4,25 +4,33 @@ branches where the change is invasive, and merge when the suite is green.
 
 ## Ground rules (do not violate these)
 
-1. **Nothing external at runtime.** No FFmpeg, libde265, libavcodec, x265 or
-   any other codec library may be linked, loaded or shelled out to by the
-   decoder, encoder or player. Those tools exist only in `.tools/` and
-   `tests/` as oracles to prove our output is correct. Every new feature is
-   our own implementation.
+1. **Nothing external at runtime, and never copy competitor code.** No
+   FFmpeg, libde265, libavcodec, x265, VLC/dav1d or any other codec library
+   may be linked, loaded or shelled out to by the decoder, encoder or player.
+   Those tools exist only in `.tools/` and `tests/` as oracles to prove our
+   output is correct. **Never translate, port or transliterate FFmpeg/libaom/
+   dav1d/libde265/x265 source into Rust** — implement from the normative
+   specification in our own way. Every new feature is our own implementation.
 2. **Bit-exactness is the gate.** An optimisation or feature lands only when
    `ocyuvdiff` reports zero differing samples against the reference. A 1-LSB
    error compounds through motion compensation and deblocking into visible
-   drift, so "looks close" is never acceptable.
-3. **No `/tmp`.** The C: drive is short on space. Use `.scratch/` inside the
+   drift, so "looks close" is never acceptable. Where a competitor fails or
+   mis-decodes a file, ours must decode it correctly rather than reproduce the
+   failure.
+3. **Be faster than the competitors, with measured numbers.** Each codec must
+   be benchmarked against the relevant oracle (e.g. dav1d for AV1) and must be
+   faster, reporting real measurements — never assumed. Optimise only after
+   bit-exactness is established.
+4. **No `/tmp`.** The C: drive is short on space. Use `.scratch/` inside the
    repo for throwaway files and delete them when done. Deleting anything
    outside the repo requires asking first.
-4. **Verify with more than one oracle where possible.** `dec265` and `ffmpeg`
+5. **Verify with more than one oracle where possible.** `dec265` and `ffmpeg`
    disagree occasionally; when they do, determine which is right from the spec
    rather than picking the convenient one.
-5. **Keep the README honest.** The status table and the known-gaps list must
+6. **Keep the README honest.** The status table and the known-gaps list must
    match reality at every commit. If something is only partly done, say so
    there rather than implying it works.
-6. **Scripts are PowerShell.** This is a Windows box; run them as
+7. **Scripts are PowerShell.** This is a Windows box; run them as
    `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <path>`. Note the
    Bash tool and the PowerShell tool have different permission rules — use the
    dedicated PowerShell tool for registry and PowerShell work.
