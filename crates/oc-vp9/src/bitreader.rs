@@ -83,6 +83,12 @@ pub struct BoolDecoder<'a> {
     /// Count of renormalisation bits read past the partition end
     /// (should stay zero on conforming streams); diagnostic only.
     pub exhausted_reads: u32,
+    /// Next byte to load into `cur` (the initial byte is the seed value).
+    idx: usize,
+    /// Byte currently being consumed, MSB first.
+    cur: u32,
+    /// Bits remaining in `cur`.
+    left: u32,
 }
 
 impl<'a> BoolDecoder<'a> {
@@ -99,6 +105,9 @@ impl<'a> BoolDecoder<'a> {
             range: 255,
             max_bits: 8 * (data.len() as u32) - 8,
             exhausted_reads: 0,
+            idx: 1,
+            cur: 0,
+            left: 0,
         };
         if dec.read_bool(128)? != 0 {
             return Err(Error::Invalid("bool decoder marker bit is not zero"));
@@ -106,16 +115,21 @@ impl<'a> BoolDecoder<'a> {
         Ok(dec)
     }
 
+    #[inline]
     fn read_bit(&mut self) -> u32 {
         if self.max_bits == 0 {
             self.exhausted_reads += 1;
             return 0;
         }
         self.max_bits -= 1;
-        let byte = self.data[self.pos / 8];
-        let bit = (byte >> (7 - (self.pos % 8))) & 1;
         self.pos += 1;
-        bit as u32
+        if self.left == 0 {
+            self.cur = self.data[self.idx] as u32;
+            self.idx += 1;
+            self.left = 8;
+        }
+        self.left -= 1;
+        (self.cur >> self.left) & 1
     }
 
     /// `read_bool(p)`: decode one bool with probability `p`/256 of being 0.

@@ -302,6 +302,11 @@ fn wide_filter(
 }
 
 /// Apply the frame loop filter in place (section 8.8).
+const MAX_TXSIZE_TABLE_LF: [usize; 13] = [
+    TX_4X4, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_8X8, TX_16X16, TX_16X16, TX_16X16,
+    TX_32X32, TX_32X32, TX_32X32, TX_32X32,
+];
+
 pub fn apply_loop_filter(
     planes: &mut [Vec<i32>; 3],
     plane_w: [usize; 3],
@@ -346,6 +351,16 @@ pub fn apply_loop_filter(
                     } else {
                         (0, 1, suby, 64 >> subx)
                     };
+                    let mut cached_aidx = usize::MAX;
+                    let mut c_tx_sz = 0usize;
+                    let mut c_skip = false;
+                    let mut c_is_intra = false;
+                    let mut c_block_w_mask = 0usize;
+                    let mut c_block_h_mask = 0usize;
+                    let mut c_lvl = 0i32;
+                    let mut c_limit = 0i32;
+                    let mut c_blimit = 0i32;
+                    let mut c_thresh = 0i32;
                     for edge in 0..(16 >> sub) {
                         for i in 0..edge_len {
                             let (x, y): (i32, i32) = if pass == 0 {
@@ -365,43 +380,62 @@ pub fn apply_loop_filter(
                                 continue;
                             }
                             let aidx = loop_row * mi_cols + loop_col;
-                            let mi_size = arrays.mi_sizes[aidx] as usize;
-                            let tx_arr = arrays.tx_sizes[aidx] as usize;
-                            let tx_sz = if plane > 0 {
-                                if mi_size < BLOCK_8X8 {
-                                    TX_4X4
-                                } else {
-                                    let psz = get_plane_block_size(
-                                        mi_size,
-                                        1,
-                                        hdr.subsampling_x,
-                                        hdr.subsampling_y,
-                                    );
-                                    let max_tx = if psz >= BLOCK_SIZES {
+                            if aidx != cached_aidx {
+                                cached_aidx = aidx;
+                                let mi_size = arrays.mi_sizes[aidx] as usize;
+                                let tx_arr = arrays.tx_sizes[aidx] as usize;
+                                c_tx_sz = if plane > 0 {
+                                    if mi_size < BLOCK_8X8 {
                                         TX_4X4
                                     } else {
-                                        [
-                                            TX_4X4, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_8X8,
-                                            TX_16X16, TX_16X16, TX_16X16, TX_32X32, TX_32X32,
-                                            TX_32X32, TX_32X32,
-                                        ][psz]
-                                    };
-                                    tx_arr.min(max_tx)
-                                }
-                            } else {
-                                tx_arr
-                            };
-                            let sb_size = if sub == 0 {
-                                mi_size
-                            } else {
-                                mi_size.max(BLOCK_16X16)
-                            };
-                            let skip = arrays.skips[aidx] != 0;
-                            let is_intra = arrays.ref_frames[aidx][0] <= INTRA_FRAME;
+                                        let psz = get_plane_block_size(
+                                            mi_size,
+                                            1,
+                                            hdr.subsampling_x,
+                                            hdr.subsampling_y,
+                                        );
+                                        let max_tx = if psz >= BLOCK_SIZES {
+                                            TX_4X4
+                                        } else {
+                                            MAX_TXSIZE_TABLE_LF[psz]
+                                        };
+                                        tx_arr.min(max_tx)
+                                    }
+                                } else {
+                                    tx_arr
+                                };
+                                let sb_size = if sub == 0 {
+                                    mi_size
+                                } else {
+                                    mi_size.max(BLOCK_16X16)
+                                };
+                                c_block_w_mask =
+                                    (8 * NUM_8X8_BLOCKS_WIDE_LOOKUP[sb_size]) - 1;
+                                c_block_h_mask =
+                                    (8 * NUM_8X8_BLOCKS_HIGH_LOOKUP[sb_size]) - 1;
+                                c_skip = arrays.skips[aidx] != 0;
+                                c_is_intra = arrays.ref_frames[aidx][0] <= INTRA_FRAME;
+                                let seg = arrays.segment_ids[aidx] as usize;
+                                let mode = arrays.y_modes[aidx];
+                                let mode_type =
+                                    usize::from(mode == 10 || mode == 11 || mode == 13);
+                                let refv = arrays.ref_frames[aidx][0].clamp(0, 3) as usize;
+                                c_lvl = lookup[seg][refv][mode_type];
+                                c_limit = if sharpness > 0 {
+                                    clip3(1, 9 - sharpness, c_lvl >> shift)
+                                } else {
+                                    (c_lvl >> shift).max(1)
+                                };
+                                c_blimit = 2 * (c_lvl + 2) + c_limit;
+                                c_thresh = c_lvl >> 4;
+                            }
+                            let tx_sz = c_tx_sz;
+                            let skip = c_skip;
+                            let is_intra = c_is_intra;
                             let is_block_edge = if pass == 0 {
-                                (x as usize % (8 * NUM_8X8_BLOCKS_WIDE_LOOKUP[sb_size])) == 0
+                                (x as usize & c_block_w_mask) == 0
                             } else {
-                                (y as usize % (8 * NUM_8X8_BLOCKS_HIGH_LOOKUP[sb_size])) == 0
+                                (y as usize & c_block_h_mask) == 0
                             };
                             let is_tx_edge = if pass == 1
                                 && subx == 1
@@ -411,7 +445,7 @@ pub fn apply_loop_filter(
                             {
                                 false
                             } else {
-                                edge % (1usize << tx_sz) == 0
+                                edge & ((1usize << tx_sz) - 1) == 0
                             };
                             let is32_edge = edge % 8 == 0;
                             let on_screen = !(x as usize >= 8 * mi_cols
@@ -426,21 +460,12 @@ pub fn apply_loop_filter(
                             let filter_size = filter_size_process(
                                 tx_sz, is32_edge, pass, x, y, subx, suby, mi_cols, mi_rows,
                             );
-                            let seg = arrays.segment_ids[aidx] as usize;
-                            let mode = arrays.y_modes[aidx];
-                            let mode_type = usize::from(mode == 10 || mode == 11 || mode == 13);
-                            let refv = arrays.ref_frames[aidx][0].clamp(0, 3) as usize;
-                            let lvl = lookup[seg][refv][mode_type];
-                            if lvl <= 0 {
+                            if c_lvl <= 0 {
                                 continue;
                             }
-                            let limit = if sharpness > 0 {
-                                clip3(1, 9 - sharpness, lvl >> shift)
-                            } else {
-                                (lvl >> shift).max(1)
-                            };
-                            let blimit = 2 * (lvl + 2) + limit;
-                            let thresh = lvl >> 4;
+                            let limit = c_limit;
+                            let blimit = c_blimit;
+                            let thresh = c_thresh;
                             sample_filtering(
                                 planes,
                                 &dims,

@@ -1722,6 +1722,101 @@ impl<'a> TileDecoder<'a> {
         (start_x, start_y, step_x as i32, step_y as i32)
     }
 
+    /// AVX2 horizontal 8-tap filter over an in-bounds source row slice
+    /// (`src.len() == out.len() + 7`); identical integer results to the
+    /// scalar loop (addition is exact at these magnitudes).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hfilter_avx2(src: &[i32], taps: &[i32; 8], out: &mut [i32], max_val: i32) {
+        use std::arch::x86_64::*;
+        let w = out.len();
+        let tapv: [_; 8] = [
+            _mm256_set1_epi32(taps[0]),
+            _mm256_set1_epi32(taps[1]),
+            _mm256_set1_epi32(taps[2]),
+            _mm256_set1_epi32(taps[3]),
+            _mm256_set1_epi32(taps[4]),
+            _mm256_set1_epi32(taps[5]),
+            _mm256_set1_epi32(taps[6]),
+            _mm256_set1_epi32(taps[7]),
+        ];
+        let bias = _mm256_set1_epi32(64);
+        let zero = _mm256_setzero_si256();
+        let vmax = _mm256_set1_epi32(max_val);
+        let mut c = 0usize;
+        while c + 8 <= w {
+            let mut acc = zero;
+            for t in 0..8 {
+                let v = _mm256_loadu_si256(src.as_ptr().add(c + t) as *const __m256i);
+                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, tapv[t]));
+            }
+            acc = _mm256_srai_epi32(_mm256_add_epi32(acc, bias), 7);
+            acc = _mm256_max_epi32(zero, _mm256_min_epi32(acc, vmax));
+            _mm256_storeu_si256(out.as_mut_ptr().add(c) as *mut __m256i, acc);
+            c += 8;
+        }
+        for c in c..w {
+            let mut s = 0i32;
+            for t in 0..8 {
+                s += taps[t] * src[c + t];
+            }
+            out[c] = round2(s, 7).clamp(0, max_val);
+        }
+    }
+
+    /// AVX2 vertical 8-tap filter pass for step-16 prediction: output row
+    /// `r` reads intermediate rows `r..r+8` with constant taps.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn vfilter_avx2(
+        intermediate: &[i32],
+        taps: &[i32; 8],
+        pred: &mut [i32],
+        w: usize,
+        h: usize,
+        max_val: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let tapv: [_; 8] = [
+            _mm256_set1_epi32(taps[0]),
+            _mm256_set1_epi32(taps[1]),
+            _mm256_set1_epi32(taps[2]),
+            _mm256_set1_epi32(taps[3]),
+            _mm256_set1_epi32(taps[4]),
+            _mm256_set1_epi32(taps[5]),
+            _mm256_set1_epi32(taps[6]),
+            _mm256_set1_epi32(taps[7]),
+        ];
+        let bias = _mm256_set1_epi32(64);
+        let zero = _mm256_setzero_si256();
+        let vmax = _mm256_set1_epi32(max_val);
+        for r in 0..h {
+            let mut c = 0usize;
+            while c + 8 <= w {
+                let mut acc = zero;
+                for t in 0..8 {
+                    let v = _mm256_loadu_si256(
+                        intermediate
+                            .as_ptr()
+                            .add((r + t) * w + c) as *const __m256i,
+                    );
+                    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, tapv[t]));
+                }
+                acc = _mm256_srai_epi32(_mm256_add_epi32(acc, bias), 7);
+                acc = _mm256_max_epi32(zero, _mm256_min_epi32(acc, vmax));
+                _mm256_storeu_si256(pred.as_mut_ptr().add(r * w + c) as *mut __m256i, acc);
+                c += 8;
+            }
+            for c in c..w {
+                let mut s = 0i32;
+                for t in 0..8 {
+                    s += taps[t] * intermediate[(r + t) * w + c];
+                }
+                pred[r * w + c] = round2(s, 7).clamp(0, max_val);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn block_predict(
         &self,
@@ -1773,6 +1868,20 @@ impl<'a> TileDecoder<'a> {
                     }
                 } else if src_x0 >= 0 && (src_x0 as usize) + w + 7 <= ref_pw {
                     let src = &row[src_x0 as usize..src_x0 as usize + w + 7];
+                    #[cfg(target_arch = "x86_64")]
+                    if w >= 8 && is_x86_feature_detected!("avx2") {
+                        // SAFETY: AVX2 checked; src/out lengths as contracted.
+                        unsafe { Self::hfilter_avx2(src, taps, out, max_val) }
+                    } else {
+                        for c in 0..w {
+                            let mut s = 0i32;
+                            for t in 0..8 {
+                                s += taps[t] * src[c + t];
+                            }
+                            out[c] = round2(s, 7).clamp(0, max_val);
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
                     for c in 0..w {
                         let mut s = 0i32;
                         for t in 0..8 {
@@ -1817,6 +1926,21 @@ impl<'a> TileDecoder<'a> {
                     .copy_from_slice(&intermediate[(r + 3) * w..(r + 4) * w]);
             }
         } else {
+            #[cfg(target_arch = "x86_64")]
+            let used_avx2 = if step_y == 16
+                && w >= 8
+                && is_x86_feature_detected!("avx2")
+            {
+                let taps = &filt[(start_y & 15) as usize];
+                // SAFETY: AVX2 checked; row indices bounded as contracted.
+                unsafe { Self::vfilter_avx2(intermediate, taps, pred, w, h, max_val) }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let used_avx2 = false;
+            if !used_avx2 {
             for r in 0..h {
                 for c in 0..w {
                     let p = (start_y & 15) + step_y * r as i32;
@@ -1828,6 +1952,7 @@ impl<'a> TileDecoder<'a> {
                     }
                     pred[r * w + c] = round2(s, 7).clamp(0, max_val);
                 }
+            }
             }
         }
         Ok(())
@@ -2063,9 +2188,9 @@ impl<'a> TileDecoder<'a> {
             } else {
                 COEFBAND_8X8PLUS[c] as usize
             };
+            let ctx = self.coef_ctx(plane, start_x, start_y, tx_sz, c, pos, tx_type);
+            let is_inter = self.is_inter as usize;
             if check_eob {
-                let ctx = self.coef_ctx(plane, start_x, start_y, tx_sz, c, pos, tx_type);
-                let is_inter = self.is_inter as usize;
                 let p = self.probs.coef_probs[tx_sz][usize::from(plane > 0)][is_inter][band]
                     [ctx][0] as u32;
                 let more = tree_decode(dec, &BINARY_TREE, |_| Ok(p))?;
@@ -2075,8 +2200,6 @@ impl<'a> TileDecoder<'a> {
                     break;
                 }
             }
-            let ctx = self.coef_ctx(plane, start_x, start_y, tx_sz, c, pos, tx_type);
-            let is_inter = self.is_inter as usize;
             let cp = &self.probs.coef_probs[tx_sz][usize::from(plane > 0)][is_inter][band][ctx];
             let token = tree_decode(dec, &TOKEN_TREE, |node| {
                 Ok(pareto(node, cp[(1 + node).min(2) as usize]))
