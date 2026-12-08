@@ -1,0 +1,45 @@
+# Encoder conformance: ochevcenc writes an all-intra HEVC stream
+# (64x64 CTUs, MPM-0 prediction, 32x32/16x16 transform units with coded
+# residuals).  FFmpeg is the oracle: its decode must match our decoder
+# sample for sample, and the stream must stay close to the input.
+$ErrorActionPreference='Continue'
+$root = Split-Path -Parent $PSScriptRoot
+$ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
+$encdec = Join-Path $root 'target\release\ochevcenc.exe'
+$ocdec = Join-Path $root 'target\release\ocdecode.exe'
+$diff = Join-Path $root 'target\release\ocyuvdiff.exe'
+$mk = Join-Path $root 'tests\clips\_enc'
+New-Item -ItemType Directory -Force -Path $mk | Out-Null
+$pass = 0; $fail = 0
+function First($text) { (($text -split "`n")[0]).Trim() }
+
+if (-not (Test-Path $ff)) { Write-Output 'SKIP ffmpeg not found'; exit 0 }
+if (-not (Test-Path $encdec)) { Write-Output 'SKIP ochevcenc not built'; exit 0 }
+
+$in = Join-Path $mk 'in.yuv'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=256x256:rate=5' -frames:v 3 -pix_fmt yuv420p -f rawvideo $in 2>$null
+
+foreach ($qp in @(20, 32)) {
+  $ann = Join-Path $mk ('enc_qp' + $qp + '.265')
+  $mp4 = $ann + '.mp4'
+  $ref = $ann + '.ref.yuv'
+  $oc = $ann + '.oc.yuv'
+  & $encdec $in $ann 256x256 --frames 3 --qp $qp 2>$null
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL qp{0} :: ochevcenc failed' -f $qp); continue }
+  & $ff -hide_banner -loglevel error -y -i $ann -c:v copy -tag:v hvc1 $mp4 2>$null
+  & $ff -hide_banner -loglevel error -y -i $ann -f rawvideo -pix_fmt yuv420p $ref 2>$null
+  $out = & $ocdec $mp4 $oc 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL qp{0} :: ocdecode failed: {1}' -f $qp, (First $out)); continue }
+  $same = First (& $diff $ref $oc 8 256 256 3 2>&1 | Out-String)
+  # Closeness to the input at this QP (mean abs diff well under the
+  # zero-residual prediction-only baseline of ~10+ on this content).
+  $close = $true
+  $a = [System.IO.File]::ReadAllBytes($in); $b = [System.IO.File]::ReadAllBytes($oc)
+  $n = [Math]::Min($a.Length, $b.Length); $sum = 0L
+  for ($i = 0; $i -lt $n; $i++) { $sum += [Math]::Abs([int]$a[$i] - [int]$b[$i]) }
+  if ($n -eq 0 -or ($sum / $n) -gt 8) { $close = $false }
+  if (($same -match 'differing 0 ') -and $close) { $pass++; Write-Output ('PASS qp{0}' -f $qp) }
+  else { $fail++; Write-Output ('FAIL qp{0} :: {1} close={2}' -f $qp, $same, $close) }
+}
+Write-Output ("enc: {0} passed, {1} failed" -f $pass, $fail)
+if ($fail -gt 0) { exit 1 }

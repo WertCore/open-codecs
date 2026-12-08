@@ -17,3 +17,4 @@ tests/clips/*.hevc
 /*.f32
 tests/clips/_sl/
 tests/clips/_pcm/
+tests/clips/_enc/

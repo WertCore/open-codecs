@@ -28,7 +28,7 @@ pub const SCAN_VERT: u8 = 2;
 /// The five rows are: 4x4 transform block, the three neighbour configurations
 /// (no neighbour, right neighbour, lower neighbour) and the transform skip /
 /// transquant bypass variant.
-const CTX_IDX_MAP: [[u8; 80]; 3] = [
+pub const CTX_IDX_MAP: [[u8; 80]; 3] = [
     [
         // diagonal scan
         0, 2, 1, 6, 3, 4, 7, 6, 4, 5, 7, 8, 5, 8, 8, 8, //
@@ -232,7 +232,7 @@ pub fn scan_pos(log2_size: u32, scan: u8, x: usize, y: usize) -> usize {
     SCAN_POS[slot + y * n + x] as usize
 }
 
-fn last_sig_ctx(cidx: usize, log2_size: u32, bin: u32) -> usize {
+pub fn last_sig_ctx(cidx: usize, log2_size: u32, bin: u32) -> usize {
     if cidx == 0 {
         let offset = 3 * (log2_size - 2) + ((log2_size - 1) >> 2);
         let shift = (log2_size + 1) >> 2;

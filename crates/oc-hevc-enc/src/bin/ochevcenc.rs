@@ -1,9 +1,8 @@
 //! `ochevcenc <input.yuv> <output.265> <W>x<H> [--frames N] [--qp N]`
 //!
 //! Reads raw 4:2:0 8-bit frames and writes an Annex B HEVC stream.
-//! At this stage coding units are prediction-only (`cbf_* = 0`); the
-//! input samples select the geometry and frame count but are not yet
-//! coded into residuals.
+//! All-intra: 64x64 CTUs, MPM-0 intra prediction, 32x32 luma /
+//! 16x16 chroma transform units with coded residuals.
 
 use oc_hevc_enc::{encode_picture, Config};
 use std::io::{Read, Write};
@@ -81,5 +80,4 @@ fn main() {
         std::process::exit(1);
     }
     eprintln!("wrote {count} frame(s) ({} bytes) -> {output}", out.len());
-    eprintln!("note: prediction-only skeleton; samples are not coded yet");
 }

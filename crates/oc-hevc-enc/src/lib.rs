@@ -1,16 +1,14 @@
 //! HEVC encoder.
 //!
-//! Step 1 (current): a conformant all-intra stream skeleton.  Parameter
-//! sets, the slice header and the CU/transform-tree syntax are written
-//! for real with a CABAC encoder built from the same clause-9.3 tables
-//! the decoder uses, but every transform unit is coded with
-//! `cbf_* = 0`, so the reconstructed picture is exactly the intra
-//! prediction the syntax selects (most probable mode 0).  The input
-//! samples are validated for length and otherwise not coded yet;
-//! residual coding is the next step.  The point of this stage is that
-//! FFmpeg and our own decoder both accept the stream and agree on it
-//! sample for sample, which pins the header and entropy syntax before
-//! any coefficient coding exists.
+//! All-intra encoding: parameter sets, slice header and
+//! CU/transform-tree syntax written with a CABAC encoder built from
+//! the same clause-9.3 tables the decoder uses.  Each 32x32 luma /
+//! 16x16 chroma transform unit runs the decoder's own intra prediction
+//! (MPM 0) on the encoder's reconstruction picture, forward-transforms
+//! and quantizes the residual, codes the levels with the full
+//! residual syntax, and rebuilds the block with the decoder's inverse
+//! transform — so FFmpeg, libde265 and our decoder all accept the
+//! stream and agree on it sample for sample.
 
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
@@ -398,8 +396,413 @@ fn pps_nal(cfg: &Config) -> Vec<u8> {
     nal_unit(34, &w.into_bytes())
 }
 
-fn slice_nal(cfg: &Config) -> Vec<u8> {
-    // Slice header bits (byte aligned before the CABAC payload).
+/// Most-probable-mode candidates for the 64x64 CU at (x, y), mirroring
+/// the decoder derivation for a single-slice, tile-free picture.  The
+/// encoder always signals index 0, so it needs the same candidate the
+/// decoder will derive to run its prediction.
+fn mpm_candidates(pic: &oc_hevc::picture::Picture, x: usize, y: usize) -> [u8; 3] {
+    let dc = oc_hevc::intra::DC;
+    let y0b = y % 64;
+    let x0b = x % 64;
+    let ctb_up = y >= 64;
+    let ctb_left = x >= 64;
+    let mut cand_up = if y > 0 && (ctb_up || y0b != 0) {
+        pic.info.intra_luma_at(x, y - 1)
+    } else {
+        dc
+    };
+    let cand_left = if x > 0 && (ctb_left || x0b != 0) {
+        pic.info.intra_luma_at(x - 1, y)
+    } else {
+        dc
+    };
+    if y0b == 0 {
+        cand_up = dc;
+    }
+    if cand_left == cand_up {
+        if cand_left < 2 {
+            [oc_hevc::intra::PLANAR, oc_hevc::intra::DC, 26]
+        } else {
+            [
+                cand_left,
+                2 + ((cand_left as i32 - 3 + 32) & 31) as u8,
+                2 + ((cand_left as i32 - 1) & 31) as u8,
+            ]
+        }
+    } else {
+        let c2 = if cand_left != oc_hevc::intra::PLANAR && cand_up != oc_hevc::intra::PLANAR {
+            oc_hevc::intra::PLANAR
+        } else if cand_left != oc_hevc::intra::DC && cand_up != oc_hevc::intra::DC {
+            oc_hevc::intra::DC
+        } else {
+            26
+        };
+        [cand_left, cand_up, c2]
+    }
+}
+
+/// Chroma QP for 4:2:0 with zero PPS/slice/CU offsets (H.265 table 8-10
+/// mapping applied to the luma QP).
+fn chroma_qp_420(qp_y: i32) -> i32 {
+    const TABLE: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37];
+    let qp_i = qp_y.clamp(0, 57);
+    if qp_i < 30 {
+        qp_i
+    } else if qp_i > 43 {
+        qp_i - 6
+    } else {
+        TABLE[(qp_i - 30) as usize]
+    }
+}
+
+/// Inverse (exact, f64) of the sampled DCT32 matrix the decoder's
+/// inverse transform applies: M[j][i] = DCT32[(32/n)*j][i].
+fn inverse_dct_matrix(n: usize) -> Vec<f64> {
+    let fact = 32 / n;
+    let mut a = vec![0f64; n * 2 * n];
+    for j in 0..n {
+        for i in 0..n {
+            a[j * 2 * n + i] = oc_hevc::dct_table::DCT32[fact * j][i] as f64;
+        }
+        a[j * 2 * n + n + j] = 1.0;
+    }
+    for col in 0..n {
+        let mut pivot = col;
+        for r in col + 1..n {
+            if a[r * 2 * n + col].abs() > a[pivot * 2 * n + col].abs() {
+                pivot = r;
+            }
+        }
+        if pivot != col {
+            for k in 0..2 * n {
+                a.swap(col * 2 * n + k, pivot * 2 * n + k);
+            }
+        }
+        let d = a[col * 2 * n + col];
+        for k in 0..2 * n {
+            a[col * 2 * n + k] /= d;
+        }
+        for r in 0..n {
+            if r != col {
+                let f = a[r * 2 * n + col];
+                if f != 0.0 {
+                    for k in 0..2 * n {
+                        let v = a[col * 2 * n + k] * f;
+                        a[r * 2 * n + k] -= v;
+                    }
+                }
+            }
+        }
+    }
+    let mut inv = vec![0f64; n * n];
+    for j in 0..n {
+        for i in 0..n {
+            inv[j * n + i] = a[j * 2 * n + n + i];
+        }
+    }
+    inv
+}
+
+/// Forward-transforms one residual block and quantizes it.  The
+/// decoder's two passes compute `M^T F M / (128 * 2^(20-bd))` (bd = 8
+/// here; its first pass stores the intermediate transposed, which is
+/// what makes the map M^T·F·M rather than M·F·M^T), so with A = M^-1
+/// the coefficients matching a residual R are `F = A^T (R * scale) A`,
+/// quantized by the exact per-level dequantizer step.  Any remaining
+/// rounding difference against a "true" forward transform only changes
+/// rate/distortion: the encoder reconstructs with the decoder's own
+/// inverse transform below.
+fn forward_levels(resid: &[i32], n: usize, qp: i32, inv: &[f64]) -> Vec<i32> {
+    let log2 = n.trailing_zeros();
+    let scale = 128.0 * 4096.0;
+    // tmp = R * A, then F = A^T * tmp.
+    let mut tmp = vec![0f64; n * n];
+    for i in 0..n {
+        for k in 0..n {
+            let r = resid[i * n + k] as f64 * scale;
+            if r != 0.0 {
+                for j in 0..n {
+                    tmp[i * n + j] += r * inv[k * n + j];
+                }
+            }
+        }
+    }
+    let dq = oc_hevc::transform::dequantize(1, qp, 8, log2, 16).max(1) as f64;
+    let mut levels = vec![0i32; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            let mut f = 0f64;
+            for k in 0..n {
+                f += inv[k * n + i] * tmp[k * n + j];
+            }
+            levels[i * n + j] = (f / dq).round().clamp(-32768.0, 32767.0) as i32;
+        }
+    }
+    levels
+}
+
+/// Prefix/suffix split of a last-significant coordinate, inverse of the
+/// decoder's prefix loop: returns (prefix length, base value, suffix bits).
+fn last_sig_split(v: usize, max: u32) -> (u32, usize, u32) {
+    if v <= 3 {
+        return (v as u32, 0, 0);
+    }
+    for lx in 4..=max {
+        let bits = (lx >> 1) - 1;
+        let base = ((1usize << ((lx >> 1) - 1)) * (2 + (lx & 1) as usize)) as usize;
+        if v < base + (1usize << bits) {
+            return (lx, base, bits);
+        }
+    }
+    (max, 0, 0)
+}
+
+fn encode_last_sig_prefix(
+    enc: &mut CabacEncoder<'_>,
+    v: usize,
+    max: u32,
+    cidx: usize,
+    log2_size: u32,
+    y_axis: bool,
+) -> (usize, u32) {
+    let (lx, base, bits) = last_sig_split(v, max);
+    for b in 0..lx {
+        let ctx = oc_hevc::residual::last_sig_ctx(cidx, log2_size, b) + if y_axis { 18 } else { 0 };
+        enc.encode_bin(ctx, 1);
+    }
+    if lx < max {
+        let ctx = oc_hevc::residual::last_sig_ctx(cidx, log2_size, lx) + if y_axis { 18 } else { 0 };
+        enc.encode_bin(ctx, 0);
+    }
+    (base, bits)
+}
+
+fn encode_last_sig_suffix(enc: &mut CabacEncoder<'_>, v: usize, base: usize, bits: u32) {
+    let suffix = (v - base) as u32;
+    for k in (0..bits).rev() {
+        enc.encode_bypass((suffix >> k) & 1);
+    }
+}
+
+/// Inverse of the decoder's coeff_abs_level_remaining (H.265 9.3.3.2):
+/// truncated-Rice prefix for small values, Exp-Golomb order-k style
+/// suffix beyond it.
+fn encode_abs_remaining(enc: &mut CabacEncoder<'_>, remaining: u32, rice: u32) {
+    let r = remaining as u64;
+    if r < (3u64 << rice) {
+        let prefix = (r >> rice) as u32;
+        for _ in 0..prefix {
+            enc.encode_bypass(1);
+        }
+        enc.encode_bypass(0);
+        let suffix = (r & ((1u64 << rice) - 1)) as u32;
+        for k in (0..rice).rev() {
+            enc.encode_bypass((suffix >> k) & 1);
+        }
+        return;
+    }
+    let mut pm3 = 0u32;
+    let (base, k) = loop {
+        let base = ((1u64 << pm3) + 2) << rice;
+        let k = pm3 + rice;
+        if r < base + (1u64 << k) {
+            break (base, k);
+        }
+        pm3 += 1;
+    };
+    for _ in 0..pm3 + 3 {
+        enc.encode_bypass(1);
+    }
+    enc.encode_bypass(0);
+    let suffix = (r - base) as u32;
+    for kk in (0..k).rev() {
+        enc.encode_bypass((suffix >> kk) & 1);
+    }
+}
+
+/// Codes one transform block's quantized levels (raster order) with the
+/// exact syntax of residual_coding: last-significant prefix/suffix,
+/// coded-sub-block flags, significant flags, greater1/2 flags, signs
+/// (sign_data_hiding is off in our PPS) and Rice/Exp-Golomb levels.
+/// The block must contain at least one nonzero level.
+fn encode_coeffs(
+    enc: &mut CabacEncoder<'_>,
+    levels: &[i32],
+    log2_size: u32,
+    cidx: usize,
+) {
+    use oc_hevc::contexts::{CODED_SUB_BLOCK, GT1, GT2, SIG_COEFF};
+    let n = 1usize << log2_size;
+    let cg_n = n / 4;
+    let order = oc_hevc::residual::scan_order(log2_size, oc_hevc::residual::SCAN_DIAG);
+
+    // Last significant position in scan order.
+    let mut num_coeff = 0usize;
+    for (pos, &(x, y)) in order.iter().enumerate() {
+        if levels[y as usize * n + x as usize] != 0 {
+            num_coeff = pos;
+        }
+    }
+    let (last_x, last_y) = order[num_coeff];
+    let max = (log2_size << 1) - 1;
+    // Syntax order: x prefix, y prefix, x suffix, y suffix.
+    let (base_x, bits_x) = encode_last_sig_prefix(enc, last_x as usize, max, cidx, log2_size, false);
+    let (base_y, bits_y) = encode_last_sig_prefix(enc, last_y as usize, max, cidx, log2_size, true);
+    encode_last_sig_suffix(enc, last_x as usize, base_x, bits_x);
+    encode_last_sig_suffix(enc, last_y as usize, base_y, bits_y);
+
+    let num_last_subset = num_coeff >> 4;
+    let last_pos_in_cg = num_coeff & 15;
+    let (lx_cg, ly_cg) = (last_x as usize / 4, last_y as usize / 4);
+
+    let mut sig_group = vec![false; cg_n * cg_n];
+    let mut greater1_ctx = 1usize;
+
+    for i in (0..=num_last_subset).rev() {
+        let (cx, cy) = (order[i * 16].0 as usize / 4, order[i * 16].1 as usize / 4);
+        let last_subset = i == num_last_subset;
+
+        // Levels in this coefficient group, by scan position in the group.
+        let mut cg_levels = [0i32; 16];
+        for pos in 0..16 {
+            let (x, y) = order[i * 16 + pos];
+            cg_levels[pos] = levels[y as usize * n + x as usize];
+        }
+
+        let right_coded = cx + 1 < cg_n && sig_group[cy * cg_n + cx + 1];
+        let below_coded = cy + 1 < cg_n && sig_group[(cy + 1) * cg_n + cx];
+
+        let mut implicit_non_zero = false;
+        let coded = if !last_subset && i > 0 {
+            let ctx_cg = (right_coded as usize) + (below_coded as usize);
+            let ctx = CODED_SUB_BLOCK + ctx_cg.min(1) + if cidx > 0 { 2 } else { 0 };
+            let flag = cg_levels.iter().any(|&v| v != 0);
+            enc.encode_bin(ctx, flag as u32);
+            implicit_non_zero = flag;
+            flag
+        } else {
+            (cx == lx_cg && cy == ly_cg) || (cx == 0 && cy == 0)
+        };
+        sig_group[cy * cg_n + cx] = coded;
+        if !coded {
+            continue;
+        }
+
+        let prev_sig = right_coded as usize + 2 * below_coded as usize;
+        let row = prev_sig + 1;
+        let cg_offset = if cidx != 0 { 27 } else { 0 };
+        let cg_offset = if cidx == 0 {
+            let extra = if cx > 0 || cy > 0 { 3 } else { 0 };
+            cg_offset + extra + 21
+        } else {
+            cg_offset + 12
+        };
+
+        // Significant positions, descending; the last subset's final
+        // position is implicit (it is the last significant coefficient).
+        let mut positions: Vec<usize> = Vec::new();
+        if last_subset {
+            positions.push(last_pos_in_cg);
+        }
+        let n_end: i32 = if last_subset {
+            last_pos_in_cg as i32 - 1
+        } else {
+            15
+        };
+        if n_end >= 0 {
+            let map = &oc_hevc::residual::CTX_IDX_MAP[oc_hevc::residual::SCAN_DIAG as usize];
+            let base = row * 16;
+            let mut pos = n_end as usize;
+            while pos > 0 {
+                let ctx = SIG_COEFF + map[base + pos] as usize + cg_offset;
+                let flag = cg_levels[pos] != 0;
+                enc.encode_bin(ctx, flag as u32);
+                if flag {
+                    positions.push(pos);
+                }
+                pos -= 1;
+            }
+            if implicit_non_zero && positions.is_empty() {
+                positions.push(0);
+            } else {
+                let dc_offset = if i == 0 {
+                    if cidx == 0 { 0 } else { 27 }
+                } else {
+                    2 + cg_offset
+                };
+                let flag = cg_levels[0] != 0;
+                enc.encode_bin(SIG_COEFF + dc_offset, flag as u32);
+                if flag {
+                    positions.push(0);
+                }
+            }
+        }
+        if positions.is_empty() {
+            // Coded group without coefficients cannot arise from real
+            // levels (coded is only signalled when one exists); the
+            // implicit groups always contain the last/DC coefficient.
+            continue;
+        }
+
+        let mut ctx_set = if i > 0 && cidx == 0 { 2 } else { 0 };
+        if i != num_last_subset && greater1_ctx == 0 {
+            ctx_set += 1;
+        }
+        greater1_ctx = 1;
+
+        let nb8 = positions.len().min(8);
+        let mut gt1 = [0u32; 8];
+        for m in 0..nb8 {
+            let flag = (cg_levels[positions[m]].abs() > 1) as u32;
+            gt1[m] = flag;
+            let ctx = GT1 + if cidx > 0 { 16 } else { 0 } + (ctx_set << 2) + greater1_ctx;
+            enc.encode_bin(ctx, flag);
+            if flag == 1 {
+                greater1_ctx = 0;
+            } else if greater1_ctx > 0 && greater1_ctx < 3 {
+                greater1_ctx += 1;
+            }
+        }
+        let first_gt1 = gt1[..nb8].iter().position(|&f| f == 1);
+        let mut gt2 = 0u32;
+        if let Some(f) = first_gt1 {
+            gt2 = (cg_levels[positions[f]].abs() > 2) as u32;
+            let ctx = GT2 + if cidx > 0 { 4 } else { 0 } + ctx_set;
+            enc.encode_bin(ctx, gt2);
+        }
+
+        for &pos in &positions {
+            enc.encode_bypass((cg_levels[pos] < 0) as u32);
+        }
+
+        let mut rice = 0u32;
+        for (m, &pos) in positions.iter().enumerate() {
+            let abs = cg_levels[pos].unsigned_abs();
+            if m < 8 {
+                let dec = 1 + gt1[m] as i32 + if Some(m) == first_gt1 { gt2 as i32 } else { 0 };
+                let escape = if Some(m) == first_gt1 { 3 } else { 2 };
+                if dec == escape {
+                    encode_abs_remaining(enc, abs - dec as u32, rice);
+                    if abs > (3 << rice) {
+                        rice = (rice + 1).min(4);
+                    }
+                }
+            } else {
+                encode_abs_remaining(enc, abs - 1, rice);
+                if abs > (3 << rice) {
+                    rice = (rice + 1).min(4);
+                }
+            }
+        }
+    }
+}
+
+/// Slice payload for one picture: header bits, then the CABAC stream of
+/// 64x64 intra CTUs.  Per transform unit the encoder runs the decoder's
+/// own prediction on its reconstruction picture, codes the quantized
+/// residual, and rebuilds the block with the decoder's inverse
+/// transform, so encoder and decoder reconstructions stay in lock-step.
+fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
     let mut hw = BitWriter::new();
     hw.flag(true); // first_slice_segment_in_pic_flag
     hw.flag(false); // no_output_of_prior_pics_flag (IRAP)
@@ -409,29 +812,125 @@ fn slice_nal(cfg: &Config) -> Vec<u8> {
     hw.align_one();
     let header = hw.into_bytes();
 
+    let (w, h) = (cfg.width as usize, cfg.height as usize);
+    let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
+    let orig: [(&[u8], usize); 3] = [
+        (&yuv[..w * h], w),
+        (&yuv[w * h..w * h + (w / 2) * (h / 2)], w / 2),
+        (&yuv[w * h + (w / 2) * (h / 2)..], w / 2),
+    ];
     let mut models = init_contexts(0, cfg.qp);
     let mut enc = CabacEncoder::new(&mut models);
-    let ctb_cols = (cfg.width / 64) as usize;
-    let ctb_rows = (cfg.height / 64) as usize;
-    for _ in 0..ctb_cols * ctb_rows {
-        // coding_quadtree: split_cu_flag = 0 at depth 0 (all CTUs are the
-        // same depth, so the context increment is always 0).
-        enc.encode_bin(SPLIT_CU, 0);
-        // coding_unit (intra, 2Nx2N implicit, PCM disabled in the SPS):
-        // prev_intra_luma_pred_flag = 1, mpm_idx = 0 (single 0 bypass bin).
-        enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
-        enc.encode_bypass(0);
-        // intra_chroma_pred_mode = 0 (derived from luma).
-        enc.encode_bin(INTRA_CHROMA_PRED, 0);
-        // transform_tree: TU64 splits forced to four TU32 leaves (max TU
-        // size 32, hierarchy depth 0); every cbf is 0.
-        for _ in 0..4 {
-            enc.encode_bin(CBF_CHROMA + 1, 0);
-            enc.encode_bin(CBF_CHROMA + 1, 0);
-            enc.encode_bin(CBF_LUMA, 0);
+    let inv32 = inverse_dct_matrix(32);
+    let inv16 = inverse_dct_matrix(16);
+    let qp_c = chroma_qp_420(cfg.qp);
+
+    // Predicts one component block (writing the prediction into the
+    // reconstruction picture), codes its residual levels, and rebuilds
+    // the block exactly as the decoder does.  Returns the levels.
+    let mut component = |enc: &mut CabacEncoder<'_>,
+                         pic: &mut oc_hevc::picture::Picture,
+                         c: usize,
+                         x: usize,
+                         y: usize,
+                         n: usize,
+                         mode: u8,
+                         qp: i32,
+                         inv: &[f64]|
+     -> Vec<i32> {
+        oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2);
+        let (src, stride) = orig[c];
+        let mut resid = vec![0i32; n * n];
+        {
+            let plane = pic.plane(c);
+            for j in 0..n {
+                for i in 0..n {
+                    resid[j * n + i] =
+                        src[(y + j) * stride + x + i] as i32 - plane.get(x + i, y + j) as i32;
+                }
+            }
+        }
+        let levels = forward_levels(&resid, n, qp, inv);
+        // Reconstruct with the decoder's inverse quantization + transform.
+        let log2 = n.trailing_zeros();
+        let deq: Vec<i32> = levels
+            .iter()
+            .map(|&l| oc_hevc::transform::dequantize(l, qp, 8, log2, 16))
+            .collect();
+        let mut res = vec![0i32; n * n];
+        oc_hevc::transform::idct_add(&deq, n, 8, &mut res);
+        {
+            let pw = pic.plane(c).width;
+            let plane = pic.plane_mut(c);
+            for j in 0..n {
+                let base = (y + j) * pw + x;
+                for i in 0..n {
+                    let v = plane.data[base + i] as i32 + res[j * n + i];
+                    plane.data[base + i] = v.clamp(0, 255) as u16;
+                }
+            }
+        }
+        let _ = enc;
+        levels
+    };
+
+    for cty in 0..h / 64 {
+        for ctx_ in 0..w / 64 {
+            let (x0, y0) = (ctx_ * 64, cty * 64);
+            // coding_quadtree: split_cu_flag = 0 (context increment is 0
+            // for a uniform 64x64 CU grid).
+            enc.encode_bin(SPLIT_CU, 0);
+            // coding_unit: intra, 2Nx2N implicit; PCM disabled in SPS.
+            let mode = mpm_candidates(&pic, x0, y0)[0];
+            enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
+            enc.encode_bypass(0); // mpm_idx = 0
+            enc.encode_bin(INTRA_CHROMA_PRED, 0); // derived from luma
+            pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+
+            // Compute all four TUs first (prediction + reconstruction in
+            // stream order, no bins emitted), because the transform tree
+            // reads the root cbf_chroma flags before recursing.
+            let mut tus: Vec<(Vec<i32>, Vec<i32>, Vec<i32>)> = Vec::with_capacity(4);
+            for tu in 0..4 {
+                let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+                let luma = component(&mut enc, &mut pic, 0, tx, ty, 32, mode, cfg.qp, &inv32);
+                let cb = component(&mut enc, &mut pic, 1, tx / 2, ty / 2, 16, mode, qp_c, &inv16);
+                let cr = component(&mut enc, &mut pic, 2, tx / 2, ty / 2, 16, mode, qp_c, &inv16);
+                tus.push((luma, cb, cr));
+            }
+            // transform_tree root (TU64, depth 0): cbf_cb/cbf_cr for the
+            // whole CU, read before the forced split into TU32 leaves.
+            let any_cb_cu = tus.iter().any(|(_, cb, _)| cb.iter().any(|&v| v != 0));
+            let any_cr_cu = tus.iter().any(|(_, _, cr)| cr.iter().any(|&v| v != 0));
+            enc.encode_bin(CBF_CHROMA, any_cb_cu as u32);
+            enc.encode_bin(CBF_CHROMA, any_cr_cu as u32);
+            for (luma, cb, cr) in &tus {
+                let cb_any = cb.iter().any(|&v| v != 0);
+                let cr_any = cr.iter().any(|&v| v != 0);
+                if any_cb_cu {
+                    enc.encode_bin(CBF_CHROMA + 1, cb_any as u32);
+                }
+                if any_cr_cu {
+                    enc.encode_bin(CBF_CHROMA + 1, cr_any as u32);
+                }
+                enc.encode_bin(CBF_LUMA, luma.iter().any(|&v| v != 0) as u32);
+                if luma.iter().any(|&v| v != 0) {
+                    encode_coeffs(&mut enc, luma, 5, 0);
+                }
+                if cb_any {
+                    encode_coeffs(&mut enc, cb, 4, 1);
+                }
+                if cr_any {
+                    encode_coeffs(&mut enc, cr, 4, 2);
+                }
+            }
+            // end_of_slice_segment_flag follows every CTU: 1 only on the
+            // last CTU of the slice.
+            let last_ctu = cty + 1 == h / 64 && ctx_ + 1 == w / 64;
+            enc.encode_terminate(last_ctu as u32);
         }
     }
-    enc.encode_terminate(1); // end_of_slice_segment_flag
     enc.flush_bytes(2);
     let cabac = enc.into_bytes();
 
@@ -441,8 +940,8 @@ fn slice_nal(cfg: &Config) -> Vec<u8> {
 }
 
 /// Encodes one 4:2:0 8-bit picture as an Annex B stream (VPS, SPS, PPS,
-/// one IDR slice).  The samples in `yuv` are length-checked but, at this
-/// stage, not coded: every CU is prediction-only (`cbf_* = 0`).
+/// one IDR slice) with all-intra 64x64 CTUs and 32x32 luma / 16x16
+/// chroma transform units under MPM-0 prediction.
 pub fn encode_picture(cfg: &Config, yuv: &[u8]) -> Result<Vec<u8>> {
     if cfg.width == 0 || cfg.height == 0 || cfg.width % 64 != 0 || cfg.height % 64 != 0 {
         return Err(Error::InvalidSize);
@@ -457,7 +956,7 @@ pub fn encode_picture(cfg: &Config, yuv: &[u8]) -> Result<Vec<u8>> {
     let mut out = vps_nal();
     out.extend_from_slice(&sps_nal(cfg));
     out.extend_from_slice(&pps_nal(cfg));
-    out.extend_from_slice(&slice_nal(cfg));
+    out.extend_from_slice(&slice_nal(cfg, yuv));
     Ok(out)
 }
 
@@ -488,6 +987,40 @@ mod tests {
     }
 
     #[test]
+    fn coded_samples_are_close_to_the_input() {
+        let cfg = Config {
+            width: 64,
+            height: 64,
+            qp: 20,
+        };
+        // Smooth gradient: DC/planar prediction plus coded residual
+        // should reconstruct it closely at this QP.
+        let mut yuv = vec![0u8; 64 * 64 * 3 / 2];
+        for y in 0..64 {
+            for x in 0..64 {
+                yuv[y * 64 + x] = (100 + x / 2 + y / 4) as u8;
+            }
+        }
+        for i in 64 * 64..yuv.len() {
+            yuv[i] = 128;
+        }
+        let stream = encode_picture(&cfg, &yuv).unwrap();
+        let mut dec = oc_hevc::Decoder::new();
+        let pics = dec.decode_annex_b(&stream).unwrap();
+        assert_eq!(pics.len(), 1);
+        let recon = &pics[0].y.data;
+        let mut err = 0i64;
+        for y in 0..64 {
+            for x in 0..64 {
+                err += (recon[y * 64 + x] as i64 - yuv[y * 64 + x] as i64).abs();
+            }
+        }
+        // Mean absolute error well under one quantization step's worth
+        // of drift for a smooth ramp.
+        assert!(err < 64 * 64 * 2, "mean abs error {} too large", err / (64 * 64));
+    }
+
+    #[test]
     fn two_ctb_row_and_second_frame_round_trip() {
         let cfg = Config {
             width: 128,
@@ -509,5 +1042,36 @@ mod tests {
         assert_eq!(encode_picture(&cfg, &[0u8; 10]), Err(Error::InputTooShort));
         let bad = Config { width: 100, ..cfg };
         assert_eq!(encode_picture(&bad, &[0u8; 10000]), Err(Error::InvalidSize));
+    }
+    #[test]
+    fn forward_inverse_round_trip() {
+        // The forward transform must invert the decoder's two-pass map
+        // (Out = M^T F M / (128 * 2^12)) closely enough that a random
+        // residual block survives quantize -> dequantize -> inverse
+        // transform with only quantization error.  Random data (not a
+        // separable ramp) is used so a transposed forward transform
+        // cannot hide.
+        let n = 32usize;
+        let inv = inverse_dct_matrix(n);
+        let mut resid = vec![0i32; n * n];
+        let mut seed = 0x12345678u32;
+        for v in resid.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((seed >> 16) % 61) as i32 - 30;
+        }
+        let levels = forward_levels(&resid, n, 20, &inv);
+        let deq: Vec<i32> = levels
+            .iter()
+            .map(|&l| oc_hevc::transform::dequantize(l, 20, 8, 5, 16))
+            .collect();
+        let mut out = vec![0i32; n * n];
+        oc_hevc::transform::idct_add(&deq, n, 8, &mut out);
+        let mae: i64 = resid
+            .iter()
+            .zip(out.iter())
+            .map(|(a, b)| (*a as i64 - *b as i64).abs())
+            .sum::<i64>()
+            / (n * n) as i64;
+        assert!(mae < 2, "round trip mae {mae}");
     }
 }

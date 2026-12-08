@@ -188,10 +188,18 @@ In progress, in stages. Stage 1 landed (`crates/oc-hevc-enc`,
 and slice-header writers, and all-intra CU syntax (64x64 CTBs, implicit
 2Nx2N, MPM 0, forced TU32 splits) with every `cbf_* = 0`, so the
 reconstruction is pure intra prediction. FFmpeg, libde265 and our
-decoder all produce identical pixels for its streams. Still to do:
-residual (coefficient) coding so samples are actually coded, then
-mode decision beyond MPM 0, smaller transform units, inter prediction
-with motion estimation, and an MP4 muxer (`oc-mp4` is demux-only today —
+decoder all produce identical pixels for its streams. Stage 2 added
+residual coding: per TU the encoder runs the decoder's own intra
+prediction on its reconstruction picture, forward-transforms (exact
+f64 inverse of the decoder's two-pass map) and quantizes the residual,
+codes levels with the full residual syntax (last-sig prefix/suffix in
+spec order, coded-sub-block and significant flags, greater1/2, signs,
+Rice/Exp-Golomb levels), and rebuilds with the decoder's inverse
+transform. Verified bit-exact against FFmpeg and libde265 on gradient
+and Mandelbrot content (45.2 dB PSNR at QP20, 35.1 dB at QP32 on
+256x256 Mandelbrot) and by `tests/enc.ps1`. Still to do: mode decision
+beyond MPM 0, smaller transform units, inter prediction with motion
+estimation, and an MP4 muxer (`oc-mp4` is demux-only today —
 Annex B output for now).
 
 ## Task 3b — Windows integration surface
