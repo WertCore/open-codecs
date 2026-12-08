@@ -164,34 +164,26 @@ impl Vps {
         vps.profile_tier_level =
             ProfileTierLevel::parse(r, vps.max_sub_layers_minus1)?;
 
-        let mut ordering_info = [true; 8];
         let present = r.flag()?;
-        let start = if present {
-            0
-        } else {
-            vps.max_sub_layers_minus1 as usize
-        };
-        for i in start..=vps.max_sub_layers_minus1 as usize {
-            ordering_info[i] = true;
-        }
-        for i in 0..=vps.max_sub_layers_minus1 as usize {
-            if present {
-                ordering_info[i] = true;
-            }
-            if ordering_info[i] {
+        if present {
+            for _ in 0..=vps.max_sub_layers_minus1 as usize {
                 let buffering = r.ue()?.saturating_add(1);
                 let reorder = r.ue()?;
                 let latency = r.ue()?;
                 vps.max_dec_pic_buffering.push(buffering);
                 vps.max_num_reorder.push(reorder);
                 vps.max_latency.push(latency);
-            } else {
-                let last = vps.max_dec_pic_buffering.last().copied().unwrap_or(1);
-                let last_reorder = vps.max_num_reorder.last().copied().unwrap_or(0);
-                let last_latency = vps.max_latency.last().copied().unwrap_or(0);
-                vps.max_dec_pic_buffering.push(last);
-                vps.max_num_reorder.push(last_reorder);
-                vps.max_latency.push(last_latency);
+            }
+        } else {
+            // Only the highest sub-layer's values are present; lower
+            // layers infer the same values (7.3.2.1).
+            let buffering = r.ue()?.saturating_add(1);
+            let reorder = r.ue()?;
+            let latency = r.ue()?;
+            for _ in 0..=vps.max_sub_layers_minus1 as usize {
+                vps.max_dec_pic_buffering.push(buffering);
+                vps.max_num_reorder.push(reorder);
+                vps.max_latency.push(latency);
             }
         }
 
@@ -868,19 +860,22 @@ impl Sps {
         sps.log2_max_poc_lsb = r.ue()?.saturating_add(4);
 
         let ordering_present = r.flag()?;
-        let start = if ordering_present {
-            0
+        if ordering_present {
+            for _ in 0..=sps.max_sub_layers_minus1 as usize {
+                sps.max_dec_pic_buffering.push(r.ue()?.saturating_add(1));
+                sps.max_num_reorder.push(r.ue()?);
+                r.ue()?;
+            }
         } else {
-            sps.max_sub_layers_minus1 as usize
-        };
-        for _ in 0..start {
-            sps.max_dec_pic_buffering.push(1);
-            sps.max_num_reorder.push(0);
-        }
-        for _ in start..=sps.max_sub_layers_minus1 as usize {
-            sps.max_dec_pic_buffering.push(r.ue()?.saturating_add(1));
-            sps.max_num_reorder.push(r.ue()?);
+            // Only the highest sub-layer's values are present; lower
+            // layers infer the same values (7.3.3.1).
+            let buffering = r.ue()?.saturating_add(1);
+            let reorder = r.ue()?;
             r.ue()?;
+            for _ in 0..=sps.max_sub_layers_minus1 as usize {
+                sps.max_dec_pic_buffering.push(buffering);
+                sps.max_num_reorder.push(reorder);
+            }
         }
 
         sps.log2_min_cb = r.ue()?.saturating_add(3);
@@ -1140,16 +1135,20 @@ impl Pps {
                 return Err(Error::Unsupported("screen content coding PPS extension"));
             }
             if range_ext {
-                pps.log2_max_transform_skip_block_size_minus2 = r.ue()?;
+                // log2_max_transform_skip_block_size_minus2 is present
+                // only when transform skip is enabled in the base PPS.
+                if pps.transform_skip_enabled {
+                    pps.log2_max_transform_skip_block_size_minus2 = r.ue()?;
+                }
                 pps.cross_component_prediction_enabled = r.flag()?;
                 pps.chroma_qp_offset_list_enabled = r.flag()?;
                 if pps.chroma_qp_offset_list_enabled {
                     pps.diff_cu_chroma_qp_offset_depth = r.ue()?;
                     let len = r.ue()?.saturating_add(1);
                     for _ in 0..len {
-                        let cb = r.se()?;
-                        let cr = r.se()?;
-                        pps.chroma_qp_offset_list.push((cb, cr));
+                        let off = r.se()?;
+                        let diff = r.ue()?;
+                        pps.chroma_qp_offset_list.push((off, diff as i32));
                     }
                 }
                 pps.log2_sao_offset_scale_luma = r.ue()?;
