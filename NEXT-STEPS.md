@@ -177,18 +177,22 @@ numbers quoted there are `ocdecode --stats` per-picture times on the 720p
 clip and min-of-repeated wall-clock runs on the all-intra clip;
 bit-exactness (zero differing samples) was the gate for every change.
 The README performance table carries the current per-clip figures.
+The 4K Main 10 before/after for the SIMD round (parse 119.2 → 105.3 ms
+per picture over the first 10 pictures, byte-identical output) is in
+the README design notes alongside the earlier 7K table.
 
 ## Task 3 — Encoder
 
-Not started at all. Build `crates/oc-hevc-enc` decoding's inverse: intra
-prediction and mode decision, motion estimation with at least a diamond and
-full search, quantisation, CABAC encoding, and slice/NAL packaging into the
-existing MP4 muxer path (which also needs writing — `oc-mp4` is demux-only).
-Aim first for a conformant all-intra Main profile stream that *our own
-decoder* round-trips, then add inter. Rate-distortion optimisation is a later
-step; correctness and conformance come first. Verify against a real decoder
-(`dec265` and `ffmpeg`) — an encoder that only our decoder accepts is not
-finished.
+In progress, in stages. Stage 1 landed (`crates/oc-hevc-enc`,
+`ochevcenc`): a CABAC encoder over the clause-9.3 tables, VPS/SPS/PPS
+and slice-header writers, and all-intra CU syntax (64x64 CTBs, implicit
+2Nx2N, MPM 0, forced TU32 splits) with every `cbf_* = 0`, so the
+reconstruction is pure intra prediction. FFmpeg, libde265 and our
+decoder all produce identical pixels for its streams. Still to do:
+residual (coefficient) coding so samples are actually coded, then
+mode decision beyond MPM 0, smaller transform units, inter prediction
+with motion estimation, and an MP4 muxer (`oc-mp4` is demux-only today —
+Annex B output for now).
 
 ## Task 3b — Windows integration surface
 

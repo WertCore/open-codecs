@@ -1,0 +1,14 @@
+[package]
+name = "oc-hevc-enc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust HEVC (H.265) encoder"
+
+[dependencies]
+oc-hevc = { path = "../oc-hevc" }
+
+[lib]
+name = "oc_hevc_enc"
+path = "src/lib.rs"

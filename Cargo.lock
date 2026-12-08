@@ -60,6 +60,13 @@ name = "oc-hevc"
 version = "0.1.0"
 
 [[package]]
+name = "oc-hevc-enc"
+version = "0.1.0"
+dependencies = [
+ "oc-hevc",
+]
+
+[[package]]
 name = "oc-media"
 version = "0.1.0"
 
