@@ -16,3 +16,4 @@ tests/clips/*.hevc
 /*.yuv
 /*.f32
 tests/clips/_sl/
+tests/clips/_pcm/

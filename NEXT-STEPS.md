@@ -103,15 +103,19 @@ luma mode. Separate colour planes (`separate_colour_plane_flag`, one 4:4:4
 picture split into three monochrome slices) is still rejected: it needs
 `colour_plane_id` to pick the plane a slice writes and per-plane filtering.
 
-**1c. PCM sample coding.** `pcm_enabled` path in `coding_unit` (7.3.8.4 /
-8.4.4.4): `pcm_flag`, byte alignment, raw `pcm_sample_luma/chroma` reads, and
-the rule that a PCM block terminates the CABAC substream context updates while
-skipping the transform, deblocking and SAO for that block. Reconstruct raw
-samples with the right bit depth (Main 10 reads 10-bit PCM values).
-Blocked on a test stream: neither x265 nor the QSV/NVENC/AMF encoders here emit
-PCM blocks (there is no libkvazaar in the bundled FFmpeg), so the bit-exact gate
-cannot be met yet. Revisit once this repository has its own encoder, which can
-splice a PCM block into an all-intra picture.
+**1c. PCM sample coding. Done.** The `pcm_enabled` path in `coding_unit`
+(7.3.8.4 / 8.4.4.4) is implemented: `pcm_flag` is the CABAC terminate bin,
+samples follow at a byte boundary (16-bit-lookahead flush alignment) at
+the PCM bit depth scaled to the picture bit depth, and the arithmetic
+coder restarts afterwards with its context models intact. With
+`pcm_loop_filter_disabled_flag` set, deblocking leaves PCM samples
+untouched (the neighbour side still filters against them) and SAO
+offsets are not applied to PCM samples. No local encoder emits PCM
+blocks (x265 and Kvazaar never select the mode), so the test streams are
+hand-built by `tests/pcm_gen.py`, a small CABAC encoder that writes one
+PCM coding unit per picture; `tests/pcm.ps1` checks four variants
+(plain, deblocking on with the loop-filter exemption both ways, and
+8-bit PCM in a 10-bit picture) sample-exactly against FFmpeg.
 
 **1d. PPS extension / range extension. Parsed.** 7.3.2.3.1 is parsed and the
 parts that change reconstruction are applied (`log2_max_transform_skip_block_size`

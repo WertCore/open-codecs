@@ -14,7 +14,7 @@ use crate::motion::{self, Motion, RefLists};
 use crate::nal::{is_idr, is_irap, is_radl, is_rasl, NalHeader};
 use crate::param::{Pps, Sps, Vps};
 use crate::deblock;
-use crate::picture::{Picture, PRED_INTRA, PRED_INTER, PRED_SKIP};
+use crate::picture::{Picture, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
 use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
@@ -963,6 +963,42 @@ fn decode_slice(
     ))
 }
 
+/// Copies PCM coding unit samples back from the post-deblocking snapshot
+/// taken before SAO, undoing any SAO offset applied to them.
+fn restore_pcm_samples(pic: &mut Picture, src: &(Vec<u16>, Vec<u16>, Vec<u16>)) {
+    let mono = pic.chroma_format_idc == 0;
+    let (width4, height4) = (pic.info.width4, pic.info.height4);
+    for c in 0..3 {
+        if c > 0 && mono {
+            break;
+        }
+        let (sx, sy) = (pic.shift_x(c), pic.shift_y(c));
+        let plane_w = pic.plane(c).width;
+        let plane_h = pic.plane(c).height;
+        let (x_div, y_div) = (1usize << sx, 1usize << sy);
+        let src_c = match c {
+            0 => &src.0,
+            1 => &src.1,
+            _ => &src.2,
+        };
+        for y4 in 0..height4 {
+            for x4 in 0..width4 {
+                if pic.info.pcm[y4 * width4 + x4] == 0 {
+                    continue;
+                }
+                let (x0, y0) = ((x4 * 4) >> sx, (y4 * 4) >> sy);
+                let (x1, y1) = (((x4 + 1) * 4 >> sx).min(plane_w), (((y4 + 1) * 4 >> sy)).min(plane_h));
+                let _ = (x_div, y_div);
+                for yy in y0..y1 {
+                    let row = yy * plane_w;
+                    pic.plane_mut(c).data[row + x0..row + x1]
+                        .copy_from_slice(&src_c[row + x0..row + x1]);
+                }
+            }
+        }
+    }
+}
+
 /// Applies the in-loop filters once every slice segment of a picture is in.
 ///
 /// The parameters come from the first slice segment's header; a stream that
@@ -984,6 +1020,7 @@ fn finish_picture(
         sub_w,
         sub_h,
         chroma_420: sps.chroma_format_idc == 1,
+        pcm_loop_filter_disabled: sps.pcm_loop_filter_disabled,
         beta_offset: sh.beta_offset_div2 * 2,
         tc_offset: sh.tc_offset_div2 * 2,
         cb_qp_offset: pps.cb_qp_offset,
@@ -1024,6 +1061,16 @@ fn finish_picture(
     }
     if (sh.sao_luma || sh.sao_chroma) && !crate::trace::enabled("OC_NOSAO") {
         let t = std::time::Instant::now();
+        // PCM samples are exempt from SAO when the SPS disables loop
+        // filtering for them (H.265 8.7.3): snapshot the post-deblock
+        // picture and put the PCM rectangles back afterwards.
+        let pcm_snapshot = if sps.pcm_loop_filter_disabled
+            && pic.info.pcm.iter().any(|&v| v != 0)
+        {
+            Some((pic.y.data.clone(), pic.u.data.clone(), pic.v.data.clone()))
+        } else {
+            None
+        };
         sao::apply(
             &mut pic,
             sao_buf,
@@ -1032,6 +1079,9 @@ fn finish_picture(
             sh.sao_chroma,
             sh.loop_filter_across_slices,
         );
+        if let Some(src) = &pcm_snapshot {
+            restore_pcm_samples(&mut pic, src);
+        }
         timings.sao_ns = t.elapsed().as_nanos() as u64;
     }
     (pic, timings)
@@ -1422,13 +1472,19 @@ impl<'a> Dec<'a> {
             return Ok(());
         }
 
-        // PCM is legal but never produced by the encoders we target.
+        // PCM samples (H.265 7.3.8.4 / 8.4.4.4): the terminate bin was the
+        // pcm_flag; raw samples follow at a byte boundary and the arithmetic
+        // coder restarts afterwards.
         let pcm_allowed = part == PART_2NX2N
             && self.sps.pcm_enabled
             && log2_cb >= self.sps.log2_min_pcm_cb
             && log2_cb <= self.sps.log2_min_pcm_cb + self.sps.log2_diff_max_min_pcm_cb;
         if pcm_allowed && self.terminate() != 0 {
-            return Err(Error::Unsupported("pcm samples"));
+            self.decode_pcm_block(x0, y0, log2_cb)?;
+            self.assign_cu_tu(x0, y0, cb);
+            self.pic.info.set_pred(x0, y0, cb, cb, PRED_PCM, log2_cb as u8);
+            self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i16);
+            return Ok(());
         }
         if trace_bins() {
             eprintln!("-- cu ({},{}) log2 {}", x0, y0, log2_cb);
@@ -1440,6 +1496,45 @@ impl<'a> Dec<'a> {
 
         self.pic.info.set_pred(x0, y0, cb, cb, self.pred_mode, log2_cb as u8);
         self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i16);
+        Ok(())
+    }
+
+    /// Reads the raw samples of a PCM coding unit after its terminate-bin
+    /// pcm_flag (H.265 8.4.4.4): byte alignment, one raw sample per coded
+    /// position at the PCM bit depth scaled to the picture bit depth, then
+    /// the arithmetic coder restarts at the next byte.
+    fn decode_pcm_block(&mut self, x0: usize, y0: usize, log2_cb: u32) -> Result<()> {
+        let n = 1usize << log2_cb;
+        self.cabac.pcm_align();
+        let mono = self.pic.chroma_format_idc == 0;
+        for c in 0..3 {
+            if c > 0 && mono {
+                break;
+            }
+            let (sx, sy) = (self.pic.shift_x(c), self.pic.shift_y(c));
+            let (cx, cy) = (x0 >> sx, y0 >> sy);
+            let (cw, ch) = (n >> sx, n >> sy);
+            let pcm_bd = if c == 0 {
+                self.sps.pcm_bit_depth_luma
+            } else {
+                self.sps.pcm_bit_depth_chroma
+            };
+            let bd = self.bit_depth(c);
+            let plane = self.pic.plane_mut(c);
+            for yy in 0..ch {
+                for xx in 0..cw {
+                    let v = self.cabac.read_pcm_bits(pcm_bd) as i32;
+                    let scaled = if bd >= pcm_bd {
+                        v << (bd - pcm_bd)
+                    } else {
+                        v >> (pcm_bd - bd)
+                    };
+                    plane.set(cx + xx, cy + yy, scaled.max(0) as u16);
+                }
+            }
+        }
+        self.cabac.pcm_restart();
+        self.pic.info.set_pcm(x0, y0, n, n);
         Ok(())
     }
 

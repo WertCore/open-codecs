@@ -125,6 +125,35 @@ impl<'a> CabacDecoder<'a> {
         self.bins
     }
 
+    /// Byte-aligns the bit reader for raw PCM samples (H.265 9.3.4.5): the
+    /// arithmetic coder's lookahead is discarded and alignment bits are
+    /// skipped to the byte boundary the encoder flushed to.  This decoder
+    /// holds a 9-bit lookahead; the spec flush convention (two flush bytes
+    /// plus one-bits to a byte boundary) assumes a 16-bit lookahead, so
+    /// alignment targets the boundary 7 fetched bits beyond that.
+    pub fn pcm_align(&mut self) {
+        let target = (self.bit_pos + 14) & !7;
+        while self.bit_pos < target {
+            self.read_bit();
+        }
+    }
+
+    /// Reads raw PCM sample bits after [`pcm_align`].  Samples are packed
+    /// most-significant bit first starting at the byte boundary.
+    pub fn read_pcm_bits(&mut self, count: u32) -> u32 {
+        self.read_bits(count)
+    }
+
+    /// Restarts the arithmetic coder at the current byte position with its
+    /// initial state, as after a PCM block's raw samples (H.265 9.3.4.5).
+    /// Context models are the caller's and keep their evolved state.
+    pub fn pcm_restart(&mut self) {
+        debug_assert!(self.bit_pos & 7 == 0);
+        self.range = 510;
+        self.offset = self.read_bits(9);
+        self.overread = 0;
+    }
+
     fn read_bit(&mut self) -> u32 {
         if self.bit_pos >= self.data.len() * 8 {
             self.overread += 1;

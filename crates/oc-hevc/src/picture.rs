@@ -103,6 +103,8 @@ pub struct PicInfo {
     pub tu_id: Vec<u32>,
     /// Cells whose residuals were coded with cu_transquant_bypass_flag.
     pub bypass: Vec<u8>,
+    /// Cells belonging to a PCM coding unit (H.265 8.4.4.4).
+    pub pcm: Vec<u8>,
     /// Slice segment each cell belongs to.  Neighbouring samples from a
     /// different slice are unavailable for prediction (H.265 8.4.2).
     pub slice_id: Vec<u32>,
@@ -131,6 +133,7 @@ impl PicInfo {
             deblock_off: vec![0; n],
             tu_id: vec![0; n],
             bypass: vec![0; n],
+            pcm: vec![0; n],
             slice_id: vec![u32::MAX; n],
         }
     }
@@ -169,6 +172,10 @@ impl PicInfo {
     pub fn set_skip(&mut self, x: usize, y: usize, w: usize, h: usize, skip: bool) {
         let v = skip as u8;
         self.fill_rect(x, y, w, h, |s, i| s.skip[i] = v);
+    }
+
+    pub fn set_pcm(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        self.fill_rect(x, y, w, h, |s, i| s.pcm[i] = 1);
     }
 
     pub fn set_intra(&mut self, x: usize, y: usize, w: usize, h: usize, luma: u8, chroma: u8) {

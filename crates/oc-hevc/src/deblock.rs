@@ -46,6 +46,9 @@ pub struct Params {
     pub sub_h: usize,
     /// 4:2:0 uses the chroma QP table; every other format keeps qPiC.
     pub chroma_420: bool,
+    /// PCM coding units are exempt from loop filtering (SPS
+    /// pcm_loop_filter_disabled_flag).
+    pub pcm_loop_filter_disabled: bool,
 }
 
 impl Params {
@@ -565,6 +568,7 @@ fn luma_edge(
     let w4 = info.width4;
     let qp_at = |x: usize, y: usize| info.qp[(y / 4) * w4 + x / 4] as i32;
     let byp = |x: usize, y: usize| info.bypass[(y / 4) * w4 + x / 4] != 0;
+    let pcm = |x: usize, y: usize| info.pcm[(y / 4) * w4 + x / 4] != 0;
     let (px, py) = if vertical { (x - 1, y) } else { (x, y - 1) };
     let qp = (qp_at(px, py) + qp_at(x, y) + 1) >> 1;
     let bs = bs as i32;
@@ -574,8 +578,8 @@ fn luma_edge(
         y,
         beta: BETA_TABLE[clip(qp + p.beta_offset, 0, 51) as usize] * scale,
         tc: TC_TABLE[clip(qp + 2 * (bs - 1) + p.tc_offset, 0, 53) as usize] * scale,
-        filter_p: !byp(px, py),
-        filter_q: !byp(x, y),
+        filter_p: !byp(px, py) && !(p.pcm_loop_filter_disabled && pcm(px, py)),
+        filter_q: !byp(x, y) && !(p.pcm_loop_filter_disabled && pcm(x, y)),
     }
 }
 
@@ -593,6 +597,7 @@ fn chroma_edge(
     let w4 = info.width4;
     let qp_at = |x: usize, y: usize| info.qp[(y / 4) * w4 + x / 4] as i32;
     let byp = |x: usize, y: usize| info.bypass[(y / 4) * w4 + x / 4] != 0;
+    let pcm = |x: usize, y: usize| info.pcm[(y / 4) * w4 + x / 4] != 0;
     let (px, py) = if vertical { (x - 1, y) } else { (x, y - 1) };
     let qp = (qp_at(px, py) + qp_at(x, y) + 1) >> 1;
     let off = if c == 1 { p.cb_qp_offset } else { p.cr_qp_offset };
@@ -608,8 +613,8 @@ fn chroma_edge(
         y,
         beta: 0,
         tc: TC_TABLE[clip(qpc + 2 + p.tc_offset, 0, 53) as usize] * scale,
-        filter_p: !byp(px, py),
-        filter_q: !byp(x, y),
+        filter_p: !byp(px, py) && !(p.pcm_loop_filter_disabled && pcm(px, py)),
+        filter_q: !byp(x, y) && !(p.pcm_loop_filter_disabled && pcm(x, y)),
     }
 }
 
