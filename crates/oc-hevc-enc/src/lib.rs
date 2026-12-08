@@ -13,6 +13,7 @@
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
     init_contexts, CBF_CHROMA, CBF_LUMA, INTRA_CHROMA_PRED, PREV_INTRA_LUMA_PRED, SPLIT_CU,
+    SPLIT_TRANSFORM,
 };
 
 /// rangeTabLPS (H.265 table 9-44).
@@ -345,7 +346,7 @@ fn sps_nal(cfg: &Config) -> Vec<u8> {
     w.ue(0); // log2_min_luma_transform_block_size_minus2 -> 4
     w.ue(3); // log2_diff_max_min_luma_transform_block_size -> TU 32
     w.ue(0); // max_transform_hierarchy_depth_inter
-    w.ue(0); // max_transform_hierarchy_depth_intra
+    w.ue(3); // max_transform_hierarchy_depth_intra (TU32 -> TU8 splits)
     w.flag(false); // scaling_list_enabled_flag
     w.flag(false); // amp_enabled_flag
     w.flag(false); // sample_adaptive_offset_enabled_flag
@@ -630,11 +631,12 @@ fn encode_coeffs(
     levels: &[i32],
     log2_size: u32,
     cidx: usize,
+    scan: u8,
 ) {
     use oc_hevc::contexts::{CODED_SUB_BLOCK, GT1, GT2, SIG_COEFF};
     let n = 1usize << log2_size;
     let cg_n = n / 4;
-    let order = oc_hevc::residual::scan_order(log2_size, oc_hevc::residual::SCAN_DIAG);
+    let order = oc_hevc::residual::scan_order(log2_size, scan);
 
     // Last significant position in scan order.
     let mut num_coeff = 0usize;
@@ -643,7 +645,14 @@ fn encode_coeffs(
             num_coeff = pos;
         }
     }
-    let (last_x, last_y) = order[num_coeff];
+    let (rx, ry) = order[num_coeff];
+    // Coded last coordinates swap x/y for the vertical scan (the
+    // decoder swaps them back after reading the suffixes).
+    let (last_x, last_y) = if scan == oc_hevc::residual::SCAN_VERT {
+        (ry, rx)
+    } else {
+        (rx, ry)
+    };
     let max = (log2_size << 1) - 1;
     // Syntax order: x prefix, y prefix, x suffix, y suffix.
     let (base_x, bits_x) = encode_last_sig_prefix(enc, last_x as usize, max, cidx, log2_size, false);
@@ -653,7 +662,7 @@ fn encode_coeffs(
 
     let num_last_subset = num_coeff >> 4;
     let last_pos_in_cg = num_coeff & 15;
-    let (lx_cg, ly_cg) = (last_x as usize / 4, last_y as usize / 4);
+    let (lx_cg, ly_cg) = (rx as usize / 4, ry as usize / 4);
 
     let mut sig_group = vec![false; cg_n * cg_n];
     let mut greater1_ctx = 1usize;
@@ -689,13 +698,23 @@ fn encode_coeffs(
         }
 
         let prev_sig = right_coded as usize + 2 * below_coded as usize;
-        let row = prev_sig + 1;
-        let cg_offset = if cidx != 0 { 27 } else { 0 };
-        let cg_offset = if cidx == 0 {
-            let extra = if cx > 0 || cy > 0 { 3 } else { 0 };
-            cg_offset + extra + 21
+        let (row, cg_offset) = if log2_size == 2 {
+            (0, if cidx != 0 { 27 } else { 0 })
         } else {
-            cg_offset + 12
+            let cg_offset = if cidx == 0 {
+                let extra = if cx > 0 || cy > 0 { 3 } else { 0 };
+                extra
+                    + if log2_size == 3 {
+                        if scan == oc_hevc::residual::SCAN_DIAG { 9 } else { 15 }
+                    } else {
+                        21
+                    }
+            } else if log2_size == 3 {
+                27 + 9
+            } else {
+                27 + 12
+            };
+            (prev_sig + 1, cg_offset)
         };
 
         // Significant positions, descending; the last subset's final
@@ -710,7 +729,7 @@ fn encode_coeffs(
             15
         };
         if n_end >= 0 {
-            let map = &oc_hevc::residual::CTX_IDX_MAP[oc_hevc::residual::SCAN_DIAG as usize];
+            let map = &oc_hevc::residual::CTX_IDX_MAP[scan as usize];
             let base = row * 16;
             let mut pos = n_end as usize;
             while pos > 0 {
@@ -797,6 +816,267 @@ fn encode_coeffs(
     }
 }
 
+/// Evaluates one component block: saves the rectangle, predicts into
+/// it, forward-transforms and quantizes the residual, rebuilds, and
+/// scores the reconstruction error against the original.  With
+/// `keep_applied` the reconstruction stays in the picture (the caller
+/// owns restoring it if a different decision wins); otherwise the
+/// rectangle is restored.  Returns (levels, SSE, nonzero count).
+#[allow(clippy::too_many_arguments)]
+fn eval_component(
+    pic: &mut oc_hevc::picture::Picture,
+    src: &[u8],
+    stride: usize,
+    c: usize,
+    x: usize,
+    y: usize,
+    n: usize,
+    mode: u8,
+    qp: i32,
+    inv: &[f64],
+    keep_applied: bool,
+) -> (Vec<i32>, u64, usize) {
+    let pw = pic.plane(c).width;
+    let mut saved = vec![0u16; n * n];
+    {
+        let plane = pic.plane(c);
+        for j in 0..n {
+            saved[j * n..(j + 1) * n]
+                .copy_from_slice(&plane.data[(y + j) * pw + x..(y + j) * pw + x + n]);
+        }
+    }
+    oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2);
+    let mut resid = vec![0i32; n * n];
+    {
+        let plane = pic.plane(c);
+        for j in 0..n {
+            for i in 0..n {
+                resid[j * n + i] =
+                    src[(y + j) * stride + x + i] as i32 - plane.get(x + i, y + j) as i32;
+            }
+        }
+    }
+    let levels = forward_levels(&resid, n, qp, inv);
+    let nnz = levels.iter().filter(|&&v| v != 0).count();
+    apply_levels(pic, c, x, y, n, mode, qp, &levels);
+    let mut sse = 0u64;
+    {
+        let plane = pic.plane(c);
+        for j in 0..n {
+            for i in 0..n {
+                let d = plane.get(x + i, y + j) as i64 - src[(y + j) * stride + x + i] as i64;
+                sse += (d * d) as u64;
+            }
+        }
+    }
+    if !keep_applied {
+        let plane = pic.plane_mut(c);
+        for j in 0..n {
+            plane.data[(y + j) * pw + x..(y + j) * pw + x + n]
+                .copy_from_slice(&saved[j * n..(j + 1) * n]);
+        }
+    }
+    (levels, sse, nnz)
+}
+
+/// Rebuilds one component block from its coded levels exactly as the
+/// decoder does: predict into the plane, then add the inverse-transformed
+/// dequantized residual with clamping.
+fn apply_levels(
+    pic: &mut oc_hevc::picture::Picture,
+    c: usize,
+    x: usize,
+    y: usize,
+    n: usize,
+    mode: u8,
+    qp: i32,
+    levels: &[i32],
+) {
+    oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2);
+    let log2 = n.trailing_zeros();
+    let deq: Vec<i32> = levels
+        .iter()
+        .map(|&l| oc_hevc::transform::dequantize(l, qp, 8, log2, 16))
+        .collect();
+    let mut res = vec![0i32; n * n];
+    oc_hevc::transform::idct_add(&deq, n, 8, &mut res);
+    let pw = pic.plane(c).width;
+    let plane = pic.plane_mut(c);
+    for j in 0..n {
+        let base = (y + j) * pw + x;
+        for i in 0..n {
+            let v = plane.data[base + i] as i32 + res[j * n + i];
+            plane.data[base + i] = v.clamp(0, 255) as u16;
+        }
+    }
+}
+
+/// One evaluated transform unit (luma + both chroma components).
+struct TuEval {
+    luma: Vec<i32>,
+    cb: Vec<i32>,
+    cr: Vec<i32>,
+    sse: u64,
+    nnz: usize,
+}
+
+/// Decision tree for one TU64-root subtree.  Leaf levels were computed
+/// during the decision pass (with save/restore), and emission applies
+/// exactly those levels, so the cbf flags derived from them stay
+/// consistent with the emitted coefficients.
+enum TuTree {
+    Leaf(TuEval),
+    Split {
+        log2: u32,
+        any_cb: bool,
+        any_cr: bool,
+        children: [Box<TuTree>; 4],
+    },
+}
+
+impl TuTree {
+    fn any_cb(&self) -> bool {
+        match self {
+            TuTree::Leaf(e) => e.cb.iter().any(|&v| v != 0),
+            TuTree::Split { any_cb, .. } => *any_cb,
+        }
+    }
+    fn any_cr(&self) -> bool {
+        match self {
+            TuTree::Leaf(e) => e.cr.iter().any(|&v| v != 0),
+            TuTree::Split { any_cr, .. } => *any_cr,
+        }
+    }
+}
+
+/// Evaluates one TU as a leaf at its current size.
+#[allow(clippy::too_many_arguments)]
+fn eval_tu_leaf(
+    pic: &mut oc_hevc::picture::Picture,
+    orig: &[(&[u8], usize); 3],
+    x: usize,
+    y: usize,
+    log2: u32,
+    mode: u8,
+    qp: i32,
+    qp_c: i32,
+    invs: &[(u32, Vec<f64>)],
+    keep_applied: bool,
+) -> TuEval {
+    let inv_for = |l: u32| -> &Vec<f64> {
+        &invs.iter().find(|(s, _)| *s == l).unwrap().1
+    };
+    let n = 1usize << log2;
+    let (luma, sse_l, nnz_l) = eval_component(pic, orig[0].0, orig[0].1, 0, x, y, n, mode, qp, inv_for(log2), keep_applied);
+    let nc = n / 2;
+    let (cb, sse_cb, nnz_cb) = eval_component(pic, orig[1].0, orig[1].1, 1, x / 2, y / 2, nc, mode, qp_c, inv_for(log2 - 1), keep_applied);
+    let (cr, sse_cr, nnz_cr) = eval_component(pic, orig[2].0, orig[2].1, 2, x / 2, y / 2, nc, mode, qp_c, inv_for(log2 - 1), keep_applied);
+    TuEval {
+        luma,
+        cb,
+        cr,
+        sse: sse_l + sse_cb + sse_cr,
+        nnz: nnz_l + nnz_cb + nnz_cr,
+    }
+}
+
+/// Snapshot of one TU rectangle across all three planes, for undoing
+/// a trial reconstruction during split evaluation.
+struct RectSnap {
+    luma: Vec<u16>,
+    cb: Vec<u16>,
+    cr: Vec<u16>,
+}
+
+fn save_rect(pic: &oc_hevc::picture::Picture, x: usize, y: usize, log2: u32) -> RectSnap {
+    let grab = |c: usize, cx: usize, cy: usize, n: usize| -> Vec<u16> {
+        let plane = pic.plane(c);
+        let mut v = vec![0u16; n * n];
+        for j in 0..n {
+            v[j * n..(j + 1) * n]
+                .copy_from_slice(&plane.data[(cy + j) * plane.width + cx..(cy + j) * plane.width + cx + n]);
+        }
+        v
+    };
+    let n = 1usize << log2;
+    RectSnap {
+        luma: grab(0, x, y, n),
+        cb: grab(1, x / 2, y / 2, n / 2),
+        cr: grab(2, x / 2, y / 2, n / 2),
+    }
+}
+
+fn restore_rect(pic: &mut oc_hevc::picture::Picture, x: usize, y: usize, log2: u32, snap: &RectSnap) {
+    let put = |pic: &mut oc_hevc::picture::Picture, c: usize, cx: usize, cy: usize, n: usize, v: &[u16]| {
+        let pw = pic.plane(c).width;
+        let plane = pic.plane_mut(c);
+        for j in 0..n {
+            plane.data[(cy + j) * pw + cx..(cy + j) * pw + cx + n]
+                .copy_from_slice(&v[j * n..(j + 1) * n]);
+        }
+    };
+    let n = 1usize << log2;
+    put(pic, 0, x, y, n, &snap.luma);
+    put(pic, 1, x / 2, y / 2, n / 2, &snap.cb);
+    put(pic, 2, x / 2, y / 2, n / 2, &snap.cr);
+}
+
+/// Decides the TU split tree for the block at (x, y) of size 2^log2 by
+/// minimizing SSE + lambda * (nonzero levels), lambda from the QP
+/// dequantizer step.  The chosen path's reconstruction is applied to
+/// the picture in stream order (trial paths are undone via rectangle
+/// snapshots), so the stored leaf levels were computed against exactly
+/// the borders the decoder will predict from.
+#[allow(clippy::too_many_arguments)]
+fn decide_apply(
+    pic: &mut oc_hevc::picture::Picture,
+    orig: &[(&[u8], usize); 3],
+    x: usize,
+    y: usize,
+    log2: u32,
+    depth: u32,
+    mode: u8,
+    qp: i32,
+    qp_c: i32,
+    invs: &[(u32, Vec<f64>)],
+    lambda: f64,
+) -> (TuTree, f64) {
+    let saved = save_rect(pic, x, y, log2);
+    let leaf = eval_tu_leaf(pic, orig, x, y, log2, mode, qp, qp_c, invs, true);
+    let leaf_cost = leaf.sse as f64 + lambda * leaf.nnz as f64;
+    if depth >= 3 || log2 <= 3 {
+        return (TuTree::Leaf(leaf), leaf_cost);
+    }
+    restore_rect(pic, x, y, log2, &saved);
+    let half = 1usize << (log2 - 1);
+    let mut children = Vec::with_capacity(4);
+    let mut split_cost = lambda; // split_transform_flag itself
+    for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+        let (tree, cost) = decide_apply(pic, orig, x + dx, y + dy, log2 - 1, depth + 1, mode, qp, qp_c, invs, lambda);
+        split_cost += cost;
+        children.push(Box::new(tree));
+    }
+    if split_cost < leaf_cost {
+        let any_cb = children.iter().any(|c| c.any_cb());
+        let any_cr = children.iter().any(|c| c.any_cr());
+        let mut it = children.into_iter();
+        let children: [Box<TuTree>; 4] = [
+            it.next().unwrap(),
+            it.next().unwrap(),
+            it.next().unwrap(),
+            it.next().unwrap(),
+        ];
+        (TuTree::Split { log2, any_cb, any_cr, children }, split_cost)
+    } else {
+        restore_rect(pic, x, y, log2, &saved);
+        let n = 1usize << log2;
+        apply_levels(pic, 0, x, y, n, mode, qp, &leaf.luma);
+        apply_levels(pic, 1, x / 2, y / 2, n / 2, mode, qp_c, &leaf.cb);
+        apply_levels(pic, 2, x / 2, y / 2, n / 2, mode, qp_c, &leaf.cr);
+        (TuTree::Leaf(leaf), leaf_cost)
+    }
+}
+
 /// Picks the MPM candidate whose prediction best matches the original
 /// samples over the whole 64x64 CU (sum of absolute differences over all
 /// three planes; chroma uses the derived mode like luma).  Each TU is
@@ -858,6 +1138,104 @@ fn choose_mode(
     (best.0, best.2)
 }
 
+/// Scan order for one TU's coefficients (H.265 7.4.9.11): angular
+/// scans apply only to blocks smaller than 16x16.
+fn scan_index(mode: u8, angular_ok: bool) -> u8 {
+    if angular_ok {
+        if (6..=14).contains(&mode) {
+            return oc_hevc::residual::SCAN_VERT;
+        }
+        if (22..=30).contains(&mode) {
+            return oc_hevc::residual::SCAN_HORIZ;
+        }
+    }
+    oc_hevc::residual::SCAN_DIAG
+}
+
+/// Emits one decided TU subtree in decoder order: split_transform_flag
+/// (when applicable), cbf_chroma at this node when the parent flag is
+/// set, then children; at a leaf, cbf_luma and the coefficient bins.
+/// Reconstruction is applied per leaf in stream order (luma, Cb, Cr),
+/// exactly as the decoder rebuilds it.
+#[allow(clippy::too_many_arguments)]
+fn emit_tu(
+    enc: &mut CabacEncoder<'_>,
+    pic: &mut oc_hevc::picture::Picture,
+    tree: &TuTree,
+    x: usize,
+    y: usize,
+    log2: u32,
+    depth: u32,
+    parent_cb: bool,
+    parent_cr: bool,
+    mode: u8,
+    qp: i32,
+    qp_c: i32,
+) {
+    match tree {
+        TuTree::Leaf(ev) => {
+            // split_transform_flag = 0 when the hierarchy depth allows a
+            // split bin at this node (TU32/TU16); TU8 leaves code none.
+            if depth < 3 && log2 > 2 {
+                enc.encode_bin(SPLIT_TRANSFORM + (5 - log2) as usize, 0);
+            }
+            if parent_cb {
+                enc.encode_bin(CBF_CHROMA + depth as usize, ev.cb.iter().any(|&v| v != 0) as u32);
+            }
+            if parent_cr {
+                enc.encode_bin(CBF_CHROMA + depth as usize, ev.cr.iter().any(|&v| v != 0) as u32);
+            }
+            enc.encode_bin(CBF_LUMA, ev.luma.iter().any(|&v| v != 0) as u32);
+            // Reconstruction was applied by decide_apply in stream
+            // order; pic is unused here beyond that history.
+            let _ = (pic, mode, qp, qp_c);
+            if ev.luma.iter().any(|&v| v != 0) {
+                encode_coeffs(enc, &ev.luma, log2, 0, scan_index(mode, log2 < 4));
+            }
+            if ev.cb.iter().any(|&v| v != 0) {
+                encode_coeffs(enc, &ev.cb, log2 - 1, 1, scan_index(mode, log2 < 4));
+            }
+            if ev.cr.iter().any(|&v| v != 0) {
+                encode_coeffs(enc, &ev.cr, log2 - 1, 2, scan_index(mode, log2 < 4));
+            }
+        }
+        TuTree::Split {
+            log2: split_log2,
+            any_cb,
+            any_cr,
+            children,
+        } => {
+            // split_transform_flag (not forced here: TU32/TU16 nodes with
+            // hierarchy depth remaining).
+            enc.encode_bin(SPLIT_TRANSFORM + (5 - *split_log2) as usize, 1);
+            if parent_cb {
+                enc.encode_bin(CBF_CHROMA + depth as usize, *any_cb as u32);
+            }
+            if parent_cr {
+                enc.encode_bin(CBF_CHROMA + depth as usize, *any_cr as u32);
+            }
+            let half = 1usize << (split_log2 - 1);
+            for (i, child) in children.iter().enumerate() {
+                let (dx, dy) = [(0, 0), (half, 0), (0, half), (half, half)][i];
+                emit_tu(
+                    enc,
+                    pic,
+                    child,
+                    x + dx,
+                    y + dy,
+                    split_log2 - 1,
+                    depth + 1,
+                    *any_cb,
+                    *any_cr,
+                    mode,
+                    qp,
+                    qp_c,
+                );
+            }
+        }
+    }
+}
+
 /// Slice payload for one picture: header bits, then the CABAC stream of
 /// 64x64 intra CTUs.  Per transform unit the encoder runs the decoder's
 /// own prediction on its reconstruction picture, codes the quantized
@@ -882,58 +1260,17 @@ fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
     ];
     let mut models = init_contexts(0, cfg.qp);
     let mut enc = CabacEncoder::new(&mut models);
-    let inv32 = inverse_dct_matrix(32);
-    let inv16 = inverse_dct_matrix(16);
+    let invs: [(u32, Vec<f64>); 4] = [
+        (2, inverse_dct_matrix(4)),
+        (3, inverse_dct_matrix(8)),
+        (4, inverse_dct_matrix(16)),
+        (5, inverse_dct_matrix(32)),
+    ];
     let qp_c = chroma_qp_420(cfg.qp);
-
-    // Predicts one component block (writing the prediction into the
-    // reconstruction picture), codes its residual levels, and rebuilds
-    // the block exactly as the decoder does.  Returns the levels.
-    let mut component = |enc: &mut CabacEncoder<'_>,
-                         pic: &mut oc_hevc::picture::Picture,
-                         c: usize,
-                         x: usize,
-                         y: usize,
-                         n: usize,
-                         mode: u8,
-                         qp: i32,
-                         inv: &[f64]|
-     -> Vec<i32> {
-        oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2);
-        let (src, stride) = orig[c];
-        let mut resid = vec![0i32; n * n];
-        {
-            let plane = pic.plane(c);
-            for j in 0..n {
-                for i in 0..n {
-                    resid[j * n + i] =
-                        src[(y + j) * stride + x + i] as i32 - plane.get(x + i, y + j) as i32;
-                }
-            }
-        }
-        let levels = forward_levels(&resid, n, qp, inv);
-        // Reconstruct with the decoder's inverse quantization + transform.
-        let log2 = n.trailing_zeros();
-        let deq: Vec<i32> = levels
-            .iter()
-            .map(|&l| oc_hevc::transform::dequantize(l, qp, 8, log2, 16))
-            .collect();
-        let mut res = vec![0i32; n * n];
-        oc_hevc::transform::idct_add(&deq, n, 8, &mut res);
-        {
-            let pw = pic.plane(c).width;
-            let plane = pic.plane_mut(c);
-            for j in 0..n {
-                let base = (y + j) * pw + x;
-                for i in 0..n {
-                    let v = plane.data[base + i] as i32 + res[j * n + i];
-                    plane.data[base + i] = v.clamp(0, 255) as u16;
-                }
-            }
-        }
-        let _ = enc;
-        levels
-    };
+    // Split-decision rate penalty per nonzero level, from the QP
+    // dequantizer step for a unit level at TU32.
+    let dq1 = oc_hevc::transform::dequantize(1, cfg.qp, 8, 5, 16).max(1) as f64;
+    let lambda = dq1 * dq1 / 4.0;
 
     for cty in 0..h / 64 {
         for ctx_ in 0..w / 64 {
@@ -961,42 +1298,28 @@ fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
             pic.info.set_intra(x0, y0, 64, 64, mode, 0);
             pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
 
-            // Compute all four TUs first (prediction + reconstruction in
-            // stream order, no bins emitted), because the transform tree
-            // reads the root cbf_chroma flags before recursing.
-            let mut tus: Vec<(Vec<i32>, Vec<i32>, Vec<i32>)> = Vec::with_capacity(4);
+            // Decide the TU split tree per 32x32 block (down to 8x8),
+            // then emit in decoder order.  The transform-tree root
+            // (TU64, depth 0) cbf_chroma flags cover the whole CU and
+            // are read before the forced split.
+            let mut trees: Vec<TuTree> = Vec::with_capacity(4);
             for tu in 0..4 {
                 let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
-                let luma = component(&mut enc, &mut pic, 0, tx, ty, 32, mode, cfg.qp, &inv32);
-                let cb = component(&mut enc, &mut pic, 1, tx / 2, ty / 2, 16, mode, qp_c, &inv16);
-                let cr = component(&mut enc, &mut pic, 2, tx / 2, ty / 2, 16, mode, qp_c, &inv16);
-                tus.push((luma, cb, cr));
+                let (tree, _cost) = decide_apply(
+                    &mut pic, &orig, tx, ty, 5, 1, mode, cfg.qp, qp_c, &invs, lambda,
+                );
+                trees.push(tree);
             }
-            // transform_tree root (TU64, depth 0): cbf_cb/cbf_cr for the
-            // whole CU, read before the forced split into TU32 leaves.
-            let any_cb_cu = tus.iter().any(|(_, cb, _)| cb.iter().any(|&v| v != 0));
-            let any_cr_cu = tus.iter().any(|(_, _, cr)| cr.iter().any(|&v| v != 0));
+            let any_cb_cu = trees.iter().any(|t| t.any_cb());
+            let any_cr_cu = trees.iter().any(|t| t.any_cr());
             enc.encode_bin(CBF_CHROMA, any_cb_cu as u32);
             enc.encode_bin(CBF_CHROMA, any_cr_cu as u32);
-            for (luma, cb, cr) in &tus {
-                let cb_any = cb.iter().any(|&v| v != 0);
-                let cr_any = cr.iter().any(|&v| v != 0);
-                if any_cb_cu {
-                    enc.encode_bin(CBF_CHROMA + 1, cb_any as u32);
-                }
-                if any_cr_cu {
-                    enc.encode_bin(CBF_CHROMA + 1, cr_any as u32);
-                }
-                enc.encode_bin(CBF_LUMA, luma.iter().any(|&v| v != 0) as u32);
-                if luma.iter().any(|&v| v != 0) {
-                    encode_coeffs(&mut enc, luma, 5, 0);
-                }
-                if cb_any {
-                    encode_coeffs(&mut enc, cb, 4, 1);
-                }
-                if cr_any {
-                    encode_coeffs(&mut enc, cr, 4, 2);
-                }
+            for (tu, tree) in trees.iter().enumerate() {
+                let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+                emit_tu(
+                    &mut enc, &mut pic, tree, tx, ty, 5, 1, any_cb_cu, any_cr_cu, mode, cfg.qp,
+                    qp_c,
+                );
             }
             // end_of_slice_segment_flag follows every CTU: 1 only on the
             // last CTU of the slice.

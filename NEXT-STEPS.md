@@ -195,12 +195,15 @@ f64 inverse of the decoder's two-pass map) and quantizes the residual,
 codes levels with the full residual syntax (last-sig prefix/suffix in
 spec order, coded-sub-block and significant flags, greater1/2, signs,
 Rice/Exp-Golomb levels), and rebuilds with the decoder's inverse
-transform. Verified bit-exact against FFmpeg and libde265 on gradient
-and Mandelbrot content (45.2 dB PSNR at QP20, 35.1 dB at QP32 on
-256x256 Mandelbrot) and by `tests/enc.ps1`. Still to do: mode decision
-beyond MPM 0, smaller transform units, inter prediction with motion
-estimation, and an MP4 muxer (`oc-mp4` is demux-only today —
-Annex B output for now).
+transform. Stage 3 added MPM mode decision (best SAD over the CU) and
+TU splitting down to 8x8 by an SSE + lambda*nnz decision pass that
+applies the chosen path in stream order, including the mode-dependent
+angular scans for TU8/TU4 blocks. Verified bit-exact against FFmpeg
+and libde265 on gradient and Mandelbrot content (47.1 dB PSNR at QP20
+in 38.7 KB, 37.4 dB at QP32 in 18.4 KB, 3 frames 256x256; TU32-only
+was 45.2 dB/55.4 KB and 35.1 dB/23.9 KB) and by `tests/enc.ps1`.
+Still to do: inter prediction with motion estimation and an MP4 muxer
+(`oc-mp4` is demux-only today — Annex B output for now).
 
 ## Task 3b — Windows integration surface
 
