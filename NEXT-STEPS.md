@@ -269,13 +269,13 @@ streams, lag/altref/superframe streams, 720p), plus `ocvp9decode` for
 IVF and MP4 `vp09`. Segmentation is validated against libvpx
 cyclic-refresh (`-aq-mode cyclic`) streams, which carry map/temporal
 updates and feature data, plus spliced conforming streams for the
-ALT_Q/ALT_L paths. Performance: ~2.4–2.5x slower than
+ALT_Q/ALT_L paths. Performance: ~2.4x slower than
 FFmpeg on the 720p/60-frame stream (min of interleaved runs; shared-VM
 noise is ±20% run to run) after byte-state bool decoding, unrolled
 token-tree decoding, LF prefix-sum wide filters with lazy line
-gathers and plane-parallel execution, and AVX2 motion
-compensation; the remaining levers are SIMD loop filtering and
-parallel tiles. Reuse the CABAC arithmetic coder where the syntax
+gathers, plane-parallel execution, AVX2 motion compensation and
+AVX2 horizontal-edge loop-filter chunks; the remaining levers are
+SIMD loop filtering for vertical edges and parallel tiles. Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
 

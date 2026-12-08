@@ -21,34 +21,54 @@ pub struct Decoded {
     pub subsampling_y: bool,
 }
 
+fn pack_plane(stored: &StoredFrame, plane: usize) -> Vec<u16> {
+    let (subx, suby) = if plane > 0 {
+        (
+            usize::from(stored.subsampling_x),
+            usize::from(stored.subsampling_y),
+        )
+    } else {
+        (0, 0)
+    };
+    let pw = ((stored.width as usize) + (1 << subx) - 1) >> subx;
+    let ph = ((stored.height as usize) + (1 << suby) - 1) >> suby;
+    let stride = stored.plane_w[plane];
+    let mut packed = vec![0u16; pw * ph];
+    for row in 0..ph {
+        let src = row * stride;
+        for (dst, &v) in packed[row * pw..(row + 1) * pw]
+            .iter_mut()
+            .zip(stored.planes[plane][src..src + pw].iter())
+        {
+            *dst = v as u16;
+        }
+    }
+    packed
+}
+
 fn pack(stored: &StoredFrame) -> Decoded {
     // Stored planes are already clamped to [0, 2^bit_depth) by every
     // reconstruction path, so the narrowing cast needs no per-sample clamp.
-    let mut planes: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for plane in 0..3 {
-        let (subx, suby) = if plane > 0 {
-            (
-                usize::from(stored.subsampling_x),
-                usize::from(stored.subsampling_y),
-            )
+    // Planes pack independently, in parallel on large frames.
+    let planes: [Vec<u16>; 3] =
+        if stored.width as usize * stored.height as usize >= 1 << 16 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..3)
+                    .map(|plane| scope.spawn(move || pack_plane(stored, plane)))
+                    .collect();
+                let mut out: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                for (plane, handle) in handles.into_iter().enumerate() {
+                    out[plane] = handle.join().unwrap();
+                }
+                out
+            })
         } else {
-            (0, 0)
+            [
+                pack_plane(stored, 0),
+                pack_plane(stored, 1),
+                pack_plane(stored, 2),
+            ]
         };
-        let pw = ((stored.width as usize) + (1 << subx) - 1) >> subx;
-        let ph = ((stored.height as usize) + (1 << suby) - 1) >> suby;
-        let stride = stored.plane_w[plane];
-        let mut packed = vec![0u16; pw * ph];
-        for row in 0..ph {
-            let src = row * stride;
-            for (dst, &v) in packed[row * pw..(row + 1) * pw]
-                .iter_mut()
-                .zip(stored.planes[plane][src..src + pw].iter())
-            {
-                *dst = v as u16;
-            }
-        }
-        planes[plane] = packed;
-    }
     Decoded {
         planes,
         width: stored.width,
