@@ -116,6 +116,7 @@ fn tree_decode<F: FnMut(i32) -> Result<u32>>(
     }
 }
 
+#[inline(always)]
 fn pareto(node: i32, prob: u8) -> u32 {
     if node < 2 {
         return prob as u32;

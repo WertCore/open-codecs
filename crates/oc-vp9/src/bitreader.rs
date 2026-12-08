@@ -133,6 +133,7 @@ impl<'a> BoolDecoder<'a> {
     }
 
     /// `read_bool(p)`: decode one bool with probability `p`/256 of being 0.
+    #[inline]
     pub fn read_bool(&mut self, p: u32) -> Result<u32> {
         let split = 1 + (((self.range - 1) * p) >> 8);
         let bool_bit = if self.value < split {
