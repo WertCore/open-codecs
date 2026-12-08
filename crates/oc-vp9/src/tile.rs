@@ -180,11 +180,94 @@ pub struct StoredFrame {
     pub subsampling_y: bool,
 }
 
+/// A `Vec` shared between the sequential decoder and its parallel tile
+/// forks without copying: clones are Arc bumps on one allocation.
+///
+/// # Safety contract
+/// Forks write only inside their own tile rectangle (disjoint from every
+/// other fork's rectangle) and read only their own writes, completed
+/// previous bands, and the read-only reference frames.  Bands are
+/// separated by `thread::scope` joins, so band N+1 forks only start after
+/// band N's writes are visible.  No element is ever accessed by two forks
+/// concurrently, which is what makes the unsafe interior mutability sound.
+pub struct SharedVec<T>(std::sync::Arc<std::cell::UnsafeCell<Vec<T>>>);
+
+impl<T> SharedVec<T> {
+    pub fn new(v: Vec<T>) -> Self {
+        Self(std::sync::Arc::new(std::cell::UnsafeCell::new(v)))
+    }
+
+    /// Takes the owned Vec back out.  At frame end every fork clone has
+    /// been dropped, so the Arc unwraps without copying; the fallback
+    /// clone only fires if a clone somehow outlives the decoder.
+    pub fn into_vec(self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        match std::sync::Arc::try_unwrap(self.0) {
+            Ok(cell) => cell.into_inner(),
+            Err(arc) => {
+                // SAFETY: no other clone is accessed concurrently here;
+                // the caller owns the last TileDecoder for this frame.
+                unsafe { (*arc.get()).clone() }
+            }
+        }
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+// SAFETY: see the contract on SharedVec — element access is restricted to
+// disjoint rectangles per fork, ordered by scope joins between bands.
+unsafe impl<T: Send> Sync for SharedVec<T> {}
+unsafe impl<T: Send> Send for SharedVec<T> {}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        // SAFETY: per the SharedVec contract, no concurrent access to the
+        // same element; reads of above-band rows happen after the scope
+        // barrier that completed those writes.
+        unsafe { &*self.0.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for SharedVec<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        // SAFETY: as above; &mut self additionally guarantees this fork
+        // holds the only wrapper reference it writes through.
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+impl<T> std::ops::Index<usize> for SharedVec<T> {
+    type Output = T;
+    fn index(&self, idx: usize) -> &T {
+        &(**self)[idx]
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for SharedVec<T> {
+    fn index_mut(&mut self, idx: usize) -> &mut T {
+        &mut (**self)[idx]
+    }
+}
+
 pub struct TileDecoder<'a> {
     hdr: &'a FrameHeader,
     probs: &'a mut FrameProbs,
     /// Working planes at MI-padded dimensions, i32 samples.
-    pub planes: [Vec<i32>; 3],
+    pub planes: [SharedVec<i32>; 3],
     pub plane_w: [usize; 3],
     pub plane_h: [usize; 3],
     mi_cols: usize,
@@ -195,16 +278,16 @@ pub struct TileDecoder<'a> {
     left_nonzero: [Vec<u8>; 3],
     above_seg_pred: Vec<u8>,
     left_seg_pred: Vec<u8>,
-    pub skips: Vec<u8>,
-    pub tx_sizes: Vec<u8>,
-    pub mi_sizes: Vec<u8>,
-    pub y_modes: Vec<u8>,
-    pub segment_ids: Vec<u8>,
-    pub ref_frames: Vec<[i32; 2]>,
-    pub mvs: Vec<[[i32; 2]; 2]>,
-    pub sub_mvs: Vec<[[[i32; 2]; 4]; 2]>,
-    pub interp_filters: Vec<u8>,
-    sub_modes: Vec<[u8; 4]>,
+    pub skips: SharedVec<u8>,
+    pub tx_sizes: SharedVec<u8>,
+    pub mi_sizes: SharedVec<u8>,
+    pub y_modes: SharedVec<u8>,
+    pub segment_ids: SharedVec<u8>,
+    pub ref_frames: SharedVec<[i32; 2]>,
+    pub mvs: SharedVec<[[i32; 2]; 2]>,
+    pub sub_mvs: SharedVec<[[[i32; 2]; 4]; 2]>,
+    pub interp_filters: SharedVec<u8>,
+    sub_modes: SharedVec<[u8; 4]>,
     refs: &'a [Option<std::sync::Arc<StoredFrame>>],
     ref_width: [u32; 8],
     ref_height: [u32; 8],
@@ -249,19 +332,10 @@ pub struct TileDecoder<'a> {
     scratch_inter: Vec<i32>,
 }
 
-/// Owned results of one parallel tile, merged back by rect.
+/// Owned results of one parallel tile, merged back by rect.  Plane and
+/// mode-array writes already landed in the shared buffers, so only the
+/// per-tile context rows and probability counts travel back.
 struct TileResult {
-    planes: [Vec<i32>; 3],
-    skips: Vec<u8>,
-    tx_sizes: Vec<u8>,
-    mi_sizes: Vec<u8>,
-    y_modes: Vec<u8>,
-    segment_ids: Vec<u8>,
-    ref_frames: Vec<[i32; 2]>,
-    mvs: Vec<[[i32; 2]; 2]>,
-    sub_mvs: Vec<[[[i32; 2]; 4]; 2]>,
-    interp_filters: Vec<u8>,
-    sub_modes: Vec<[u8; 4]>,
     above_nonzero: [Vec<u8>; 3],
     above_partition: Vec<u8>,
     above_seg_pred: Vec<u8>,
@@ -293,6 +367,11 @@ impl<'a> TileDecoder<'a> {
             plane_h[plane] = (mi_rows * 8) >> suby;
             planes[plane] = vec![0; plane_w[plane] * plane_h[plane]];
         }
+        let planes = [
+            SharedVec::new(std::mem::take(&mut planes[0])),
+            SharedVec::new(std::mem::take(&mut planes[1])),
+            SharedVec::new(std::mem::take(&mut planes[2])),
+        ];
         let sb64_cols = hdr.sb64_cols as usize;
         let sb64_rows = hdr.sb64_rows as usize;
         TileDecoder {
@@ -317,16 +396,16 @@ impl<'a> TileDecoder<'a> {
             ],
             above_seg_pred: vec![0; mi_cols + 16],
             left_seg_pred: vec![0; mi_rows + 16],
-            skips: vec![0; mi_cols * mi_rows],
-            tx_sizes: vec![0; mi_cols * mi_rows],
-            mi_sizes: vec![0; mi_cols * mi_rows],
-            y_modes: vec![0; mi_cols * mi_rows],
-            segment_ids: vec![0; mi_cols * mi_rows],
-            ref_frames: vec![[INTRA_FRAME, NONE_REF]; mi_cols * mi_rows],
-            mvs,
-            sub_mvs,
-            interp_filters: vec![0; mi_cols * mi_rows],
-            sub_modes: vec![[0; 4]; mi_cols * mi_rows],
+            skips: SharedVec::new(vec![0; mi_cols * mi_rows]),
+            tx_sizes: SharedVec::new(vec![0; mi_cols * mi_rows]),
+            mi_sizes: SharedVec::new(vec![0; mi_cols * mi_rows]),
+            y_modes: SharedVec::new(vec![0; mi_cols * mi_rows]),
+            segment_ids: SharedVec::new(vec![0; mi_cols * mi_rows]),
+            ref_frames: SharedVec::new(vec![[INTRA_FRAME, NONE_REF]; mi_cols * mi_rows]),
+            mvs: SharedVec::new(mvs),
+            sub_mvs: SharedVec::new(sub_mvs),
+            interp_filters: SharedVec::new(vec![0; mi_cols * mi_rows]),
+            sub_modes: SharedVec::new(vec![[0; 4]; mi_cols * mi_rows]),
             refs,
             ref_width,
             ref_height,
@@ -501,9 +580,11 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// Fork a decoder for one tile: fresh state from `new`, then the
-    /// band-start snapshot of planes, above contexts and mode arrays
-    /// cloned over it (previous bands' results and stale MV working
-    /// values included, exactly as sequential decoding would see them).
+    /// band-start snapshot of above contexts cloned over it (previous
+    /// bands' results included, exactly as sequential decoding would see
+    /// them).  Planes and mode arrays are shared with the parent decoder
+    /// (see `SharedVec`): the fork writes only inside its tile rectangle,
+    /// so no per-tile copies of the frame planes are made.
     fn fork_tile<'p>(&self, probs: &'p mut FrameProbs) -> TileDecoder<'p>
     where
         'a: 'p,
@@ -586,17 +667,6 @@ impl<'a> TileDecoder<'a> {
 
     fn into_result(self) -> TileResult {
         let TileDecoder {
-            planes,
-            skips,
-            tx_sizes,
-            mi_sizes,
-            y_modes,
-            segment_ids,
-            ref_frames,
-            mvs,
-            sub_mvs,
-            interp_filters,
-            sub_modes,
             above_nonzero,
             above_partition,
             above_seg_pred,
@@ -604,17 +674,6 @@ impl<'a> TileDecoder<'a> {
             ..
         } = self;
         TileResult {
-            planes,
-            skips,
-            tx_sizes,
-            mi_sizes,
-            y_modes,
-            segment_ids,
-            ref_frames,
-            mvs,
-            sub_mvs,
-            interp_filters,
-            sub_modes,
             above_nonzero,
             above_partition,
             above_seg_pred,
@@ -623,35 +682,14 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn merge_tile(&mut self, res: TileResult, r0: usize, r1: usize, c0: usize, c1: usize) {
+        // Plane and mode-array writes already landed in the shared buffers
+        // (see SharedVec); only the per-tile context rows travel back.
+        let _ = (r0, r1);
         for plane in 0..3 {
-            let (subx, suby) = plane_subsampling(self.hdr, plane);
-            let sr0 = (r0 * 8) >> suby;
-            let sr1 = (r1 * 8) >> suby;
-            let sc0 = (c0 * 8) >> subx;
-            let sc1 = (c1 * 8) >> subx;
-            let pw = self.plane_w[plane];
-            for row in sr0..sr1 {
-                self.planes[plane][row * pw + sc0..row * pw + sc1]
-                    .copy_from_slice(&res.planes[plane][row * pw + sc0..row * pw + sc1]);
-            }
+            let (subx, _suby) = plane_subsampling(self.hdr, plane);
             let a0 = ((c0 * 8) >> subx) >> 2;
             let a1 = ((c1 * 8) >> subx) >> 2;
             self.above_nonzero[plane][a0..a1].copy_from_slice(&res.above_nonzero[plane][a0..a1]);
-        }
-        for r in r0..r1 {
-            for c in c0..c1 {
-                let i = r * self.mi_cols + c;
-                self.skips[i] = res.skips[i];
-                self.tx_sizes[i] = res.tx_sizes[i];
-                self.mi_sizes[i] = res.mi_sizes[i];
-                self.y_modes[i] = res.y_modes[i];
-                self.segment_ids[i] = res.segment_ids[i];
-                self.ref_frames[i] = res.ref_frames[i];
-                self.mvs[i] = res.mvs[i];
-                self.sub_mvs[i] = res.sub_mvs[i];
-                self.interp_filters[i] = res.interp_filters[i];
-                self.sub_modes[i] = res.sub_modes[i];
-            }
         }
         self.above_partition[c0..c1].copy_from_slice(&res.above_partition[c0..c1]);
         self.above_seg_pred[c0..c1].copy_from_slice(&res.above_seg_pred[c0..c1]);

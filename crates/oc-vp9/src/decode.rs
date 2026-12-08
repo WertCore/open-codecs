@@ -283,17 +283,17 @@ impl DecoderState {
                 mi_cols: hdr.mi_cols as usize,
                 mi_rows: hdr.mi_rows as usize,
             };
-            apply_loop_filter(&mut td.planes, td.plane_w, td.plane_h, &hdr, &arrays);
-            counts = td.counts.clone();
-            self.mvs_working = std::mem::take(&mut td.mvs);
-            self.sub_mvs_working = std::mem::take(&mut td.sub_mvs);
-            ref_frames = std::mem::take(&mut td.ref_frames);
-            segment_ids = std::mem::take(&mut td.segment_ids);
-            let planes = [
-                std::mem::take(&mut td.planes[0]),
-                std::mem::take(&mut td.planes[1]),
-                std::mem::take(&mut td.planes[2]),
+            let mut planes = [
+                std::mem::take(&mut td.planes[0]).into_vec(),
+                std::mem::take(&mut td.planes[1]).into_vec(),
+                std::mem::take(&mut td.planes[2]).into_vec(),
             ];
+            apply_loop_filter(&mut planes, td.plane_w, td.plane_h, &hdr, &arrays);
+            counts = td.counts.clone();
+            self.mvs_working = std::mem::take(&mut td.mvs).into_vec();
+            self.sub_mvs_working = std::mem::take(&mut td.sub_mvs).into_vec();
+            ref_frames = std::mem::take(&mut td.ref_frames).into_vec();
+            segment_ids = std::mem::take(&mut td.segment_ids).into_vec();
             stored = Self::stored_from(&hdr, planes, td.plane_w, td.plane_h);
             shown = hdr.show_frame;
         }
