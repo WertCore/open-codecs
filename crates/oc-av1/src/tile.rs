@@ -524,6 +524,7 @@ pub struct TileDecoder<'a> {
     inter_scratch: Vec<i32>,
     pred_scratch: Vec<i32>,
     pred_scratch2: Vec<i32>,
+    obmc_scratch: Vec<u16>,
     is_compound: bool,
     motion_mode: u8,
     compound_type: u8,
@@ -974,6 +975,7 @@ impl<'a> TileDecoder<'a> {
             inter_scratch: Vec::new(),
             pred_scratch: Vec::new(),
             pred_scratch2: Vec::new(),
+            obmc_scratch: Vec::new(),
             is_compound: false,
             motion_mode: 0,
             compound_type: COMPOUND_AVERAGE,
@@ -4425,6 +4427,63 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// AVX2 OBMC blend for one row segment: `round2(m*orig+(64-m)*obmc,6)`
+    /// with per-column masks (pass 1) or a broadcast row mask (pass 0).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn obmc_blend_row_avx2(
+        plane_data: &mut [u16],
+        stride: usize,
+        dx0: usize,
+        dy: usize,
+        saved_row: &[u16],
+        mask_row: Option<&[i32]>,
+        mask_val: i32,
+        cols: usize,
+    ) {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let base = dy * stride + dx0;
+        let mut j = 0usize;
+        while j + 8 <= cols {
+            let orig_v = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                saved_row.as_ptr().add(j) as *const __m128i,
+            ));
+            let obmc_v = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                plane_data.as_ptr().add(base + j) as *const __m128i,
+            ));
+            let mv = match mask_row {
+                Some(m) => _mm256_loadu_si256(m.as_ptr().add(j) as *const __m256i),
+                None => _mm256_set1_epi32(mask_val),
+            };
+            let ommv = _mm256_sub_epi32(_mm256_set1_epi32(64), mv);
+            let sum = _mm256_add_epi32(
+                _mm256_mullo_epi32(mv, orig_v),
+                _mm256_mullo_epi32(ommv, obmc_v),
+            );
+            let v = _mm256_srai_epi32(_mm256_add_epi32(sum, _mm256_set1_epi32(32)), 6);
+            let packed = _mm256_packus_epi32(v, zero);
+            let packed = _mm256_permute4x64_epi64(packed, 0xd8);
+            _mm_storeu_si128(
+                plane_data.as_mut_ptr().add(base + j) as *mut __m128i,
+                _mm256_castsi256_si128(packed),
+            );
+            j += 8;
+        }
+        while j < cols {
+            let m = match mask_row {
+                Some(m) => m[j],
+                None => mask_val,
+            };
+            let orig = saved_row[j] as i32;
+            let obmc = plane_data[base + j] as i32;
+            let v = round2(m * orig + (64 - m) * obmc, 6);
+            plane_data[base + j] = v as u16;
+            j += 1;
+        }
+    }
+
     fn obmc_blend(
         &mut self,
         plane: usize,
@@ -4447,7 +4506,14 @@ impl<'a> TileDecoder<'a> {
         let interp = self.interp_filters_mv[cand_idx];
         let stride = self.plane_stride(plane);
         let plane_h = self.plane_height(plane);
-        let mut saved = vec![0u16; pred_w * pred_h];
+        let mut saved = std::mem::take(&mut self.obmc_scratch);
+        saved.clear();
+        saved.reserve(pred_w * pred_h);
+        // SAFETY: capacity ensured above; entries are read only where the
+        // copy loop below wrote them (same in-bounds condition).
+        unsafe {
+            saved.set_len(pred_w * pred_h);
+        }
         for i in 0..pred_h {
             for j in 0..pred_w {
                 let (dx, dy) = (pred_x + j, pred_y + i);
@@ -4456,23 +4522,72 @@ impl<'a> TileDecoder<'a> {
                 }
             }
         }
-        self.predict_inter_plane(plane, &ref_rc, pred_x, pred_y, pred_w, pred_h, mv, interp)?;
-        for i in 0..pred_h {
-            for j in 0..pred_w {
-                let (dx, dy) = (pred_x + j, pred_y + i);
-                if dx < stride && dy < plane_h {
-                    let m = if pass == 0 {
-                        mask[i.min(mask.len() - 1)]
+        let pred_res = self.predict_inter_plane(plane, &ref_rc, pred_x, pred_y, pred_w, pred_h, mv, interp);
+        if let Err(e) = pred_res {
+            self.obmc_scratch = saved;
+            return Err(e);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_obmc = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2_obmc = false;
+        if use_avx2_obmc {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                for i in 0..pred_h {
+                    let dy = pred_y + i;
+                    if dy >= plane_h {
+                        continue;
+                    }
+                    let cols = pred_w.min(stride.saturating_sub(pred_x));
+                    if cols == 0 {
+                        continue;
+                    }
+                    if pass == 0 {
+                        let m = mask[i.min(mask.len() - 1)];
+                        Self::obmc_blend_row_avx2(
+                            &mut self.planes[plane],
+                            stride,
+                            pred_x,
+                            dy,
+                            &saved[i * pred_w..i * pred_w + cols],
+                            None,
+                            m,
+                            cols,
+                        );
                     } else {
-                        mask[j.min(mask.len() - 1)]
-                    } as i32;
-                    let orig = saved[i * pred_w + j] as i32;
-                    let obmc = self.planes[plane][dy * stride + dx] as i32;
-                    let v = round2(m * orig + (64 - m) * obmc, 6);
-                    self.planes[plane][dy * stride + dx] = v as u16;
+                        Self::obmc_blend_row_avx2(
+                            &mut self.planes[plane],
+                            stride,
+                            pred_x,
+                            dy,
+                            &saved[i * pred_w..i * pred_w + cols],
+                            Some(mask),
+                            0,
+                            cols,
+                        );
+                    }
+                }
+            }
+        } else {
+            for i in 0..pred_h {
+                for j in 0..pred_w {
+                    let (dx, dy) = (pred_x + j, pred_y + i);
+                    if dx < stride && dy < plane_h {
+                        let m = if pass == 0 {
+                            mask[i.min(mask.len() - 1)]
+                        } else {
+                            mask[j.min(mask.len() - 1)]
+                        } as i32;
+                        let orig = saved[i * pred_w + j] as i32;
+                        let obmc = self.planes[plane][dy * stride + dx] as i32;
+                        let v = round2(m * orig + (64 - m) * obmc, 6);
+                        self.planes[plane][dy * stride + dx] = v as u16;
+                    }
                 }
             }
         }
+        self.obmc_scratch = saved;
         Ok(())
     }
 
