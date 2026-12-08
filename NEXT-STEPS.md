@@ -226,8 +226,16 @@ Remaining work:
 * **D3D11 aware transform.** The MFT is synchronous and software only, with
   no `MF_SA_D3D11_AWARE` and no DXVA; applications that insist on a hardware
   decoder will ignore it or reject HEVC outright.
-* **Variable frame rate timestamps.** Both integrations synthesise sample
-  times from the frame rate; a stream whose sample durations change drifts.
+* **Variable frame rate timestamps. Done (with a caveat).** Both
+  integrations now carry the upstream sample times through to the
+  output samples instead of synthesising a constant frame duration:
+  the MFT queues (time, duration) per input sample, DirectShow queues
+  the splitter's media times, and each output picture consumes the
+  next pair (clamped monotonic, synthesis fallback when the source
+  provides no times).  Times are assigned in decode order, so with
+  B-frame reordering they are shifted by the reorder depth; exact
+  presentation timestamps would need timestamp plumbing through the
+  oc-media codec interface.
 
 **Elevated installer. Done.** `install.ps1 -MediaFoundation` relaunches
 itself with `Start-Process -Verb RunAs` and runs `regsvr32 oc_mft.dll`, so the

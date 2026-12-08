@@ -210,6 +210,12 @@ struct FilterShared {
     size: Mutex<StreamSize>,
     input: Mutex<Option<InConnection>>,
     output: Mutex<Option<OutConnection>>,
+    /// (start, duration) of input samples in arrival order, consumed one
+    /// per output picture so variable-frame-rate streams keep their
+    /// timing.  Assigned in decode order (shifted by any reorder depth,
+    /// clamped monotonic in push_picture); exact PTS would need
+    /// timestamp plumbing through oc-media.
+    sample_times: Mutex<std::collections::VecDeque<(i64, i64)>>,
     core: Mutex<Core>,
     input_allocator: OnceLock<IMemAllocator>,
 }
@@ -232,6 +238,7 @@ impl FilterShared {
             }),
             input: Mutex::new(None),
             output: Mutex::new(None),
+            sample_times: Mutex::new(std::collections::VecDeque::new()),
             core: Mutex::new(Core::new(codec)),
             input_allocator: OnceLock::new(),
         }
@@ -373,8 +380,22 @@ fn fail(core: &mut Core, error: String) -> Result<()> {
     Err(E_FAIL.into())
 }
 
+    /// Records the upstream sample's media time for the next decoded
+    /// picture, when the splitter provided one.
+    fn note_sample_time(&self, sample: &IMediaSample) {
+        let mut start: i64 = 0;
+        let mut stop: i64 = 0;
+        if unsafe { sample.GetTime(&mut start, &mut stop) }.is_ok() && stop > start {
+            self.sample_times
+                .lock()
+                .unwrap()
+                .push_back((start, stop - start));
+        }
+    }
+
     /// Decode one sample handed over by ReceiveMultiple.
     fn receive_sample(&self, sample: &IMediaSample) -> Result<()> {
+        self.note_sample_time(sample);
         let length = unsafe { sample.GetActualDataLength() };
         if length <= 0 {
             return Ok(());
@@ -422,11 +443,16 @@ fn push_picture(&self, frame: &Frame) -> Result<()> {
     if pointer.is_null() {
         return Err(E_POINTER.into());
     }
+    let (start, stop) = match self.sample_times.lock().unwrap().pop_front() {
+        Some((t, d)) => {
+            let s = t.max(conn.next_time);
+            (s, s + d.max(1))
+        }
+        None => (conn.next_time, conn.next_time + conn.frame_ns),
+    };
     unsafe {
         std::ptr::copy_nonoverlapping(packed.data.as_ptr(), pointer, size);
         sample.SetActualDataLength(size as i32)?;
-        let start = conn.next_time;
-        let stop = start + conn.frame_ns;
         sample.SetTime(Some(&start), Some(&stop))?;
         sample.SetSyncPoint(BOOL(1))?;
     }
@@ -435,7 +461,7 @@ fn push_picture(&self, frame: &Frame) -> Result<()> {
         .get::<IMemInputPin>()
         .ok_or_else(|| Error::from(E_FAIL))?;
     unsafe { input.Receive(Some(&sample))? };
-    conn.next_time += conn.frame_ns;
+    conn.next_time = stop;
     conn.frames += 1;
     log_line(&format!(
         "frame {} {}x{} {} bytes",
@@ -553,6 +579,7 @@ impl IMediaFilter_Impl for DecoderFilter_Impl {
     fn Stop(&self) -> Result<()> {
         *self.this.shared.state.lock().unwrap() = State_Stopped;
         self.this.shared.reset_decoder();
+        self.this.shared.sample_times.lock().unwrap().clear();
         if let Some(output) = self.this.shared.output.lock().unwrap().as_mut() {
             output.next_time = 0;
             output.frames = 0;
@@ -800,6 +827,7 @@ impl IMemInputPin_Impl for InPin_Impl {
             return Err(E_POINTER.into());
         }
         let data = unsafe { std::slice::from_raw_parts(pointer, length as usize) };
+        self.this.shared.note_sample_time(&sample);
         self.this.shared.receive(data)
     }
 

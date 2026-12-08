@@ -42,6 +42,13 @@ struct State {
     source_ten_bit: bool,
     output_ten_bit: bool,
     pending: VecDeque<Frame>,
+    /// (time, duration) of input samples in arrival order, consumed one
+    /// per output frame so variable-frame-rate streams keep their timing
+    /// instead of the negotiated constant frame duration.  Frames are
+    /// assigned in decode order, so with B-frame reordering the times are
+    /// shifted by the reorder depth (clamped monotonic here); exact PTS
+    /// assignment would need timestamp plumbing through oc-media.
+    sample_times: VecDeque<(i64, i64)>,
     next_time: Option<i64>,
     started: bool,
 }
@@ -61,6 +68,7 @@ impl State {
             source_ten_bit: false,
             output_ten_bit: false,
             pending: VecDeque::new(),
+            sample_times: VecDeque::new(),
             next_time: None,
             started: false,
         }
@@ -68,6 +76,7 @@ impl State {
 
     fn start_decoder(&mut self, codec: &dyn Codec) {
         self.pending.clear();
+        self.sample_times.clear();
         self.next_time = None;
         let mut decoder = codec.create();
         for parameter_set in &self.parameter_sets {
@@ -521,6 +530,13 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         if state.next_time.is_none() {
             state.next_time = Some(sample_time.unwrap_or(0));
         }
+        if let Some(t) = sample_time {
+            let d = unsafe { sample.GetSampleDuration() }
+                .ok()
+                .filter(|&d| d > 0)
+                .unwrap_or(state.frame_duration);
+            state.sample_times.push_back((t, d));
+        }
         let data = sample_bytes(sample)?;
         let Some(nals) = self.this.codec.split(&data, state.length_size) else {
             return Err(MF_E_INVALIDTYPE.into());
@@ -596,8 +612,11 @@ impl IMFTransform_Impl for DecoderMft_Impl {
             }
         };
         write_sample(&target, &packed.data)?;
-        let time = state.next_time.unwrap_or(0);
-        let duration = state.frame_duration.max(1);
+        let (time, duration) = if let Some((t, d)) = state.sample_times.pop_front() {
+            (t.max(state.next_time.unwrap_or(t)), d.max(1))
+        } else {
+            (state.next_time.unwrap_or(0), state.frame_duration.max(1))
+        };
         unsafe {
             target.SetSampleTime(time)?;
             target.SetSampleDuration(duration)?;
