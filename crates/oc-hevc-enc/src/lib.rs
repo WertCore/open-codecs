@@ -797,6 +797,67 @@ fn encode_coeffs(
     }
 }
 
+/// Picks the MPM candidate whose prediction best matches the original
+/// samples over the whole 64x64 CU (sum of absolute differences over all
+/// three planes; chroma uses the derived mode like luma).  Each TU is
+/// predicted into the reconstruction picture, scored, and restored, so
+/// candidate evaluation leaves the picture untouched.
+fn choose_mode(
+    pic: &mut oc_hevc::picture::Picture,
+    orig: &[(&[u8], usize); 3],
+    x0: usize,
+    y0: usize,
+    cands: &[u8; 3],
+) -> (u8, usize) {
+    let mut best = (0u8, usize::MAX, 0usize); // (mode, score, idx)
+    for (idx, &mode) in cands.iter().enumerate() {
+        let mut score = 0u64;
+        for tu in 0..4 {
+            let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+            for c in 0..3 {
+                let (cx, cy, n) = if c == 0 {
+                    (tx, ty, 32)
+                } else {
+                    (tx / 2, ty / 2, 16)
+                };
+                // Save the TU rectangle, predict into it, score, restore.
+                let pw = pic.plane(c).width;
+                let mut saved = vec![0u16; n * n];
+                {
+                    let plane = pic.plane(c);
+                    for j in 0..n {
+                        saved[j * n..(j + 1) * n]
+                            .copy_from_slice(&plane.data[(cy + j) * pw + cx..(cy + j) * pw + cx + n]);
+                    }
+                }
+                oc_hevc::intra::predict(pic, c, cx, cy, n, mode, false, false, 6, 2);
+                let (src, stride) = orig[c];
+                {
+                    let plane = pic.plane(c);
+                    for j in 0..n {
+                        for i in 0..n {
+                            let pred = plane.get(cx + i, cy + j) as i32;
+                            let orig_v = src[(cy + j) * stride + cx + i] as i32;
+                            score += (pred - orig_v).unsigned_abs() as u64;
+                        }
+                    }
+                }
+                {
+                    let plane = pic.plane_mut(c);
+                    for j in 0..n {
+                        plane.data[(cy + j) * pw + cx..(cy + j) * pw + cx + n]
+                            .copy_from_slice(&saved[j * n..(j + 1) * n]);
+                    }
+                }
+            }
+        }
+        if (score as usize) < best.1 {
+            best = (mode, score as usize, idx);
+        }
+    }
+    (best.0, best.2)
+}
+
 /// Slice payload for one picture: header bits, then the CABAC stream of
 /// 64x64 intra CTUs.  Per transform unit the encoder runs the decoder's
 /// own prediction on its reconstruction picture, codes the quantized
@@ -881,9 +942,21 @@ fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
             // for a uniform 64x64 CU grid).
             enc.encode_bin(SPLIT_CU, 0);
             // coding_unit: intra, 2Nx2N implicit; PCM disabled in SPS.
-            let mode = mpm_candidates(&pic, x0, y0)[0];
+            // Mode decision: best-SAD of the three MPM candidates.
+            let cands = mpm_candidates(&pic, x0, y0);
+            let (mode, midx) = choose_mode(&mut pic, &orig, x0, y0, &cands);
             enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
-            enc.encode_bypass(0); // mpm_idx = 0
+            match midx {
+                0 => enc.encode_bypass(0),
+                1 => {
+                    enc.encode_bypass(1);
+                    enc.encode_bypass(0);
+                }
+                _ => {
+                    enc.encode_bypass(1);
+                    enc.encode_bypass(1);
+                }
+            }
             enc.encode_bin(INTRA_CHROMA_PRED, 0); // derived from luma
             pic.info.set_intra(x0, y0, 64, 64, mode, 0);
             pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
