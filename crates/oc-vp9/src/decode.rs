@@ -22,7 +22,8 @@ pub struct Decoded {
 }
 
 fn pack(stored: &StoredFrame) -> Decoded {
-    let max_val = (1i32 << stored.bit_depth) - 1;
+    // Stored planes are already clamped to [0, 2^bit_depth) by every
+    // reconstruction path, so the narrowing cast needs no per-sample clamp.
     let mut planes: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for plane in 0..3 {
         let (subx, suby) = if plane > 0 {
@@ -43,7 +44,7 @@ fn pack(stored: &StoredFrame) -> Decoded {
                 .iter_mut()
                 .zip(stored.planes[plane][src..src + pw].iter())
             {
-                *dst = v.clamp(0, max_val) as u16;
+                *dst = v as u16;
             }
         }
         planes[plane] = packed;
@@ -366,5 +367,28 @@ mod tests {
         let slices = superframe_slices(&data).unwrap();
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0], &data);
+    }
+
+    #[test]
+    fn segmentation_altq_keyframe_decodes_identically() {
+        // seg_kf64.vp9 is kf64.vp9 with segmentation enabled and an
+        // absolute ALT_Q feature of delta 0 on segment 0 (all blocks):
+        // conforming decoders must produce identical pixels (FFmpeg
+        // agrees), exercising the segmentation feature paths.
+        let plain = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/kf64.vp9"
+        ))
+        .unwrap();
+        let seg = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/seg_kf64.vp9"
+        ))
+        .unwrap();
+        let mut a = DecoderState::new();
+        let mut b = DecoderState::new();
+        let img_a = a.decode_frame(&plain).unwrap().expect("shown");
+        let img_b = b.decode_frame(&seg).unwrap().expect("shown");
+        assert_eq!(img_a.planes, img_b.planes);
     }
 }

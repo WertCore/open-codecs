@@ -263,17 +263,20 @@ plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 AV1 is done (`crates/oc-av1`, above, merged and wired into the registry).
 VP9 is done (`crates/oc-vp9`, merged and wired into the registry):
 full intra/inter decoding bit-exact vs FFmpeg/libvpx across the corpus
-(keyframes, GOPs, tiles, 4:2:2/4:4:4, 10-bit, lossless, odd sizes,
-error-resilient and non-parallel (probability-adapting) streams,
-lag/altref/superframe streams, 720p), plus `ocvp9decode` for IVF and
-MP4 `vp09`. Segmentation is implemented from the spec but unvalidated:
-libvpx (via FFmpeg) would not emit a segmentation-enabled stream for
-any settings tried, so that path has no oracle evidence yet; 4:4:0
-chroma is rejected by name (the neutral `oc-media` frame type has no
-such chroma). Performance: scalar VP9 measured ~3.1x slower than
-FFmpeg on the 720p/60-frame stream (21 fps vs 65 fps, min of
-interleaved runs); the remaining lever is SIMD motion compensation
-and loop filtering, as with AV1. Reuse the CABAC arithmetic coder where the syntax
+(keyframes, GOPs, tiles, 4:2:2/4:4:4/4:4:0, 10/12-bit, lossless, odd
+sizes, error-resilient and non-parallel (probability-adapting)
+streams, lag/altref/superframe streams, 720p), plus `ocvp9decode` for
+IVF and MP4 `vp09`. Segmentation header/feature paths (ALT_Q
+delta+abs, ALT_L) are validated on spliced conforming streams that
+FFmpeg decodes identically; libvpx itself would not emit
+segmentation-enabled streams under any FFmpeg-exposed settings tried,
+so segment-id tree reads under `update_map=1` in tiles remain
+unvalidated against an oracle. Performance: ~2.7–2.9x slower than
+FFmpeg on the 720p/60-frame stream (min of interleaved runs; shared-VM
+noise is ±20% run to run) after byte-state bool decoding, LF
+prefix-sum wide filters with lazy line gathers, and AVX2 motion
+compensation; the remaining levers are SIMD loop filtering and
+parallel tiles. Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
 

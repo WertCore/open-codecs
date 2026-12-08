@@ -591,6 +591,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_segmentation_update_map_header() {
+        // segmap_kf64.vp9 is kf64.vp9 with segmentation enabled,
+        // update_map signalling all-default tree probs and no temporal
+        // update. Only the header is exercised (tile segment-id syntax
+        // follows the map update, which this asset does not carry).
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/segmap_kf64.vp9"
+        );
+        let data = std::fs::read(path).expect("segmap asset");
+        let h = parse_frame_header(&data, &HeaderState::default()).unwrap();
+        assert!(h.segmentation.enabled);
+        assert!(h.segmentation.update_map);
+        assert_eq!(h.segmentation.tree_probs, [255; 7]);
+        assert!(!h.segmentation.temporal_update);
+        assert_eq!(h.segmentation.pred_prob, [255; 3]);
+        assert!(!h.segmentation.update_data);
+    }
+
+    #[test]
     fn rejects_a_bad_frame_marker() {
         let mut data = kf64();
         data[0] = 0;

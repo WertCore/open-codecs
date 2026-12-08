@@ -44,6 +44,7 @@ fn chroma_sample(frame: &Frame, plane: Option<&Plane>, cx: usize, cy: usize) -> 
     let (horizontal, vertical) = match frame.info.chroma {
         Chroma::Yuv420 => (1, 1),
         Chroma::Yuv422 => (2, 1),
+        Chroma::Yuv440 => (2, 1),
         Chroma::Yuv444 => (2, 2),
         Chroma::Monochrome => {
             return (1u16 << (depth - 1)).min(plane_max(depth));
@@ -198,6 +199,14 @@ mod tests {
         picture.u = Some(plane(4, 4, |x, y| (x + 2 * y) as u16 * 10));
         let packed = to_nv12(&picture);
         assert_eq!(packed.data[16], 15);
+    }
+
+    #[test]
+    fn four_four_zero_chroma_is_averaged_horizontally() {
+        let mut picture = frame(4, 4, 8, Chroma::Yuv440);
+        picture.u = Some(plane(4, 2, |x, _| (x as u16) * 10));
+        let packed = to_nv12(&picture);
+        assert_eq!(packed.data[16], 5);
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub enum Chroma {
     Monochrome,
     Yuv420,
     Yuv422,
+    Yuv440,
     Yuv444,
 }
 
@@ -35,6 +36,7 @@ impl Chroma {
             Chroma::Monochrome => (1, 1),
             Chroma::Yuv420 => (2, 2),
             Chroma::Yuv422 => (2, 1),
+            Chroma::Yuv440 => (1, 2),
             Chroma::Yuv444 => (1, 1),
         }
     }
