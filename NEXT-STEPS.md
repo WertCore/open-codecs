@@ -274,8 +274,10 @@ FFmpeg on the 720p/60-frame stream (min of interleaved runs; shared-VM
 noise is ±20% run to run) after byte-state bool decoding, unrolled
 token-tree decoding, LF prefix-sum wide filters with lazy line
 gathers, plane-parallel execution, AVX2 motion compensation and
-AVX2 horizontal-edge loop-filter chunks; the remaining levers are
-SIMD loop filtering for vertical edges and parallel tiles. Reuse the CABAC arithmetic coder where the syntax
+loop-filter chunks (both passes), and parallel multi-tile decoding
+(band-parallel with snapshot forks; ~1.3x vs FFmpeg on the 2x2-tile
+720p stream). The remaining lever is reducing parallel-tile fork
+clone overhead. Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
 
