@@ -255,6 +255,53 @@ pub struct Counts {
 const COUNT_SAT: u32 = 20;
 const MAX_UPDATE_FACTOR: u32 = 128;
 
+/// Element-wise addition for nested count arrays (parallel tile merge).
+trait AddV {
+    fn addv(&mut self, other: &Self);
+}
+
+impl AddV for u32 {
+    fn addv(&mut self, other: &u32) {
+        *self += *other;
+    }
+}
+
+impl<const N: usize, T: AddV> AddV for [T; N] {
+    fn addv(&mut self, other: &[T; N]) {
+        for (a, b) in self.iter_mut().zip(other.iter()) {
+            a.addv(b);
+        }
+    }
+}
+
+impl Counts {
+    /// Fold another tile's counts into these (parallel tile merge).
+    pub fn add(&mut self, other: &Counts) {
+        self.partition.addv(&other.partition);
+        self.intra_mode.addv(&other.intra_mode);
+        self.uv_mode.addv(&other.uv_mode);
+        self.skip.addv(&other.skip);
+        self.is_inter.addv(&other.is_inter);
+        self.comp_mode.addv(&other.comp_mode);
+        self.comp_ref.addv(&other.comp_ref);
+        self.single_ref.addv(&other.single_ref);
+        self.mv_sign.addv(&other.mv_sign);
+        self.mv_class0_bit.addv(&other.mv_class0_bit);
+        self.mv_bits.addv(&other.mv_bits);
+        self.tx_size.addv(&other.tx_size);
+        self.inter_mode.addv(&other.inter_mode);
+        self.interp_filter.addv(&other.interp_filter);
+        self.mv_joint.addv(&other.mv_joint);
+        self.mv_class.addv(&other.mv_class);
+        self.mv_class0_fr.addv(&other.mv_class0_fr);
+        self.mv_class0_hp.addv(&other.mv_class0_hp);
+        self.mv_fr.addv(&other.mv_fr);
+        self.mv_hp.addv(&other.mv_hp);
+        self.token.addv(&other.token);
+        self.more_coefs.addv(&other.more_coefs);
+    }
+}
+
 pub(crate) const BINARY_TREE: [i32; 2] = [0, -1];
 pub(crate) const SMALL_TOKEN_TREE: [i32; 6] = [0, 0, -0, 4, -1, -2];
 pub(crate) const INTER_MODE_TREE: [i32; 6] = [-2, 2, -0, 4, -1, -3];
