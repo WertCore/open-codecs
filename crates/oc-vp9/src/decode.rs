@@ -370,6 +370,40 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_refresh_segmentation_stream_decodes_bit_exact() {
+        // segcyc64.ivf: libvpx `-aq-mode cyclic` stream (segmentation
+        // with map/temporal updates on inter frames); segcyc64.yuv is
+        // FFmpeg's reference output.
+        let ivf = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/segcyc64.ivf"
+        ))
+        .unwrap();
+        let expected = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/segcyc64.yuv"
+        ))
+        .unwrap();
+        assert_eq!(&ivf[0..4], b"DKIF");
+        let mut state = DecoderState::new();
+        let mut out: Vec<u8> = Vec::new();
+        let mut pos = 32usize;
+        while pos + 12 <= ivf.len() {
+            let size =
+                u32::from_le_bytes([ivf[pos], ivf[pos + 1], ivf[pos + 2], ivf[pos + 3]]) as usize;
+            pos += 12;
+            for img in state.decode_packet(&ivf[pos..pos + size]).unwrap() {
+                assert_eq!(img.bit_depth, 8);
+                for plane in img.planes.iter() {
+                    out.extend(plane.iter().map(|&v| v as u8));
+                }
+            }
+            pos += size;
+        }
+        assert_eq!(out, expected);
+    }
+
+    #[test]
     fn segmentation_altq_keyframe_decodes_identically() {
         // seg_kf64.vp9 is kf64.vp9 with segmentation enabled and an
         // absolute ALT_Q feature of delta 0 on segment 0 (all blocks):
