@@ -169,7 +169,7 @@ pub struct TileDecoder<'a> {
     pub sub_mvs: Vec<[[[i32; 2]; 4]; 2]>,
     pub interp_filters: Vec<u8>,
     sub_modes: Vec<[u8; 4]>,
-    refs: &'a [Option<std::rc::Rc<StoredFrame>>],
+    refs: &'a [Option<std::sync::Arc<StoredFrame>>],
     ref_width: [u32; 8],
     ref_height: [u32; 8],
     prev_mvs: Vec<[[i32; 2]; 2]>,
@@ -217,7 +217,7 @@ impl<'a> TileDecoder<'a> {
     pub fn new(
         hdr: &'a FrameHeader,
         probs: &'a mut FrameProbs,
-        refs: &'a [Option<std::rc::Rc<StoredFrame>>],
+        refs: &'a [Option<std::sync::Arc<StoredFrame>>],
         ref_width: [u32; 8],
         ref_height: [u32; 8],
         prev_mvs: Vec<[[i32; 2]; 2]>,
