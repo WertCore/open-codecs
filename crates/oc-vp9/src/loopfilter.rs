@@ -617,6 +617,297 @@ unsafe fn lf_wide_avx2(
     }
 }
 
+/// AVX2 chunk path for vertical-edge (pass 0) loop filtering over 8
+/// consecutive along-edge samples; see `simd_lf_chunk_pass1`.
+#[cfg(target_arch = "x86_64")]
+fn simd_lf_chunk_pass0(
+    data: &mut [i32],
+    pw: usize,
+    ph: usize,
+    bit_depth: u8,
+    x: i32,
+    y: i32,
+    limit: i32,
+    blimit: i32,
+    thresh: i32,
+    filter_size: usize,
+) -> bool {
+    if !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    if y < 0 || y + 7 >= ph as i32 || x < 4 || x + 3 >= pw as i32 {
+        return false;
+    }
+    // SAFETY: AVX2 checked; loads bounded by the checks above and the
+    // wide-16 extension check inside.
+    unsafe {
+        simd_lf_chunk_pass0_avx2(
+            data, pw, ph, bit_depth, x, y, limit, blimit, thresh, filter_size,
+        )
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn simd_lf_chunk_pass0_avx2(
+    data: &mut [i32],
+    pw: usize,
+    _ph: usize,
+    bit_depth: u8,
+    x: i32,
+    y: i32,
+    limit: i32,
+    blimit: i32,
+    thresh: i32,
+    filter_size: usize,
+) -> bool {
+    use std::arch::x86_64::*;
+    macro_rules! load_col {
+        ($k:expr) => {{
+            let cx = (x + $k) as usize;
+            _mm256_set_epi32(
+                data[(y + 7) as usize * pw + cx],
+                data[(y + 6) as usize * pw + cx],
+                data[(y + 5) as usize * pw + cx],
+                data[(y + 4) as usize * pw + cx],
+                data[(y + 3) as usize * pw + cx],
+                data[(y + 2) as usize * pw + cx],
+                data[(y + 1) as usize * pw + cx],
+                data[y as usize * pw + cx],
+            )
+        }};
+    }
+    macro_rules! absdiff {
+        ($a:expr, $b:expr) => {
+            _mm256_abs_epi32(_mm256_sub_epi32($a, $b))
+        };
+    }
+    macro_rules! gt {
+        ($v:expr, $t:expr) => {
+            _mm256_cmpgt_epi32($v, _mm256_set1_epi32($t))
+        };
+    }
+    let bd_shift = bit_depth as i32 - 8;
+    let limit_bd = limit << bd_shift;
+    let blimit_bd = blimit << bd_shift;
+    let thresh_bd = thresh << bd_shift;
+    let flat_thresh = 1i32 << bd_shift;
+    // Rows y-4..y+3 (guaranteed in bounds by the caller).
+    let p3 = load_col!(-4);
+    let p2 = load_col!(-3);
+    let p1 = load_col!(-2);
+    let p0 = load_col!(-1);
+    let q0 = load_col!(0);
+    let q1 = load_col!(1);
+    let q2 = load_col!(2);
+    let q3 = load_col!(3);
+    let mut maskv = gt!(absdiff!(p3, p2), limit_bd);
+    maskv = _mm256_or_si256(maskv, gt!(absdiff!(p2, p1), limit_bd));
+    maskv = _mm256_or_si256(maskv, gt!(absdiff!(p1, p0), limit_bd));
+    maskv = _mm256_or_si256(maskv, gt!(absdiff!(q1, q0), limit_bd));
+    maskv = _mm256_or_si256(maskv, gt!(absdiff!(q2, q1), limit_bd));
+    maskv = _mm256_or_si256(maskv, gt!(absdiff!(q3, q2), limit_bd));
+    let bl = _mm256_add_epi32(
+        _mm256_add_epi32(absdiff!(p0, q0), absdiff!(p0, q0)),
+        _mm256_srai_epi32(absdiff!(p1, q1), 1),
+    );
+    maskv = _mm256_or_si256(maskv, gt!(bl, blimit_bd));
+    let rej_bits = (_mm256_movemask_ps(_mm256_castsi256_ps(maskv)) as u32) & 0xFF;
+    if rej_bits == 0xFF {
+        return true;
+    }
+    let pass_bits = !rej_bits & 0xFF;
+    let hevv = _mm256_or_si256(
+        gt!(absdiff!(p1, p0), thresh_bd),
+        gt!(absdiff!(q1, q0), thresh_bd),
+    );
+
+    // Narrow filter for all lanes (reject lanes blended back to their
+    // original samples), identical to the scalar narrow_filter.
+    macro_rules! do_narrow {
+        () => {{
+            let bd = bit_depth as i32;
+            let bias_v = _mm256_set1_epi32(0x80 << bd_shift);
+            let lo = _mm256_set1_epi32(-(1 << (bd - 1)));
+            let hi = _mm256_set1_epi32((1 << (bd - 1)) - 1);
+            let ps1 = _mm256_sub_epi32(p1, bias_v);
+            let ps0 = _mm256_sub_epi32(p0, bias_v);
+            let qs0 = _mm256_sub_epi32(q0, bias_v);
+            let qs1 = _mm256_sub_epi32(q1, bias_v);
+            let mut filt = _mm256_blendv_epi8(
+                _mm256_setzero_si256(),
+                lf_clamp4!(_mm256_sub_epi32(ps1, qs1), lo, hi),
+                hevv,
+            );
+            let three = _mm256_set1_epi32(3);
+            filt = lf_clamp4!(_mm256_add_epi32(
+                filt,
+                _mm256_mullo_epi32(three, _mm256_sub_epi32(qs0, ps0))
+            ), lo, hi);
+            let filter1 = _mm256_srai_epi32(
+                lf_clamp4!(_mm256_add_epi32(filt, _mm256_set1_epi32(4)), lo, hi),
+                3,
+            );
+            let filter2 = _mm256_srai_epi32(
+                lf_clamp4!(_mm256_add_epi32(filt, three), lo, hi),
+                3,
+            );
+            let oq0 = lf_clamp4!(_mm256_sub_epi32(qs0, filter1), lo, hi);
+            let op0 = lf_clamp4!(_mm256_add_epi32(ps0, filter2), lo, hi);
+            let f = _mm256_srai_epi32(_mm256_add_epi32(filter1, _mm256_set1_epi32(1)), 1);
+            let oq1 = lf_clamp4!(_mm256_sub_epi32(qs1, f), lo, hi);
+            let op1 = lf_clamp4!(_mm256_add_epi32(ps1, f), lo, hi);
+            let oq0 = _mm256_blendv_epi8(_mm256_add_epi32(oq0, bias_v), q0, maskv);
+            let op0 = _mm256_blendv_epi8(_mm256_add_epi32(op0, bias_v), p0, maskv);
+            let hev_or_rej = _mm256_or_si256(hevv, maskv);
+            let oq1 = _mm256_blendv_epi8(_mm256_add_epi32(oq1, bias_v), q1, hev_or_rej);
+            let op1 = _mm256_blendv_epi8(_mm256_add_epi32(op1, bias_v), p1, hev_or_rej);
+            macro_rules! store_row {
+                ($r:expr, $v:expr) => {{
+                    let mut tmp = [0i32; 8];
+                    _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, $v);
+                    let cx = (x + ($r - y)) as usize;
+                    for lane in 0..8 {
+                        data[(y as usize + lane) * pw + cx] = tmp[lane];
+                    }
+                }};
+            }
+            store_row!(y, oq0);
+            store_row!(y - 1, op0);
+            store_row!(y + 1, oq1);
+            store_row!(y - 2, op1);
+        }};
+    }
+
+    if filter_size == TX_4X4 {
+        do_narrow!();
+        return true;
+    }
+    // Flat-mask lanes (wide candidates) among passing lanes.
+    let mut unionv = gt!(absdiff!(p1, p0), flat_thresh);
+    unionv = _mm256_or_si256(unionv, gt!(absdiff!(q1, q0), flat_thresh));
+    unionv = _mm256_or_si256(unionv, gt!(absdiff!(p2, p0), flat_thresh));
+    unionv = _mm256_or_si256(unionv, gt!(absdiff!(q2, q0), flat_thresh));
+    unionv = _mm256_or_si256(unionv, gt!(absdiff!(p3, p0), flat_thresh));
+    unionv = _mm256_or_si256(unionv, gt!(absdiff!(q3, q0), flat_thresh));
+    let flat_bits = !((_mm256_movemask_ps(_mm256_castsi256_ps(unionv)) as u32) & 0xFF) & 0xFF;
+    if flat_bits & pass_bits == 0 {
+        do_narrow!();
+        return true;
+    }
+    if flat_bits & pass_bits != pass_bits {
+        return false;
+    }
+    // All passing lanes are wide candidates.
+    if filter_size == TX_8X8 {
+        let mut b = [_mm256_setzero_si256(); 16];
+        b[4] = p3;
+        b[5] = p2;
+        b[6] = p1;
+        b[7] = p0;
+        b[8] = q0;
+        b[9] = q1;
+        b[10] = q2;
+        b[11] = q3;
+        lf_wide_avx2_p0(data, pw, x as usize, y as usize, 3, &b, maskv);
+        return true;
+    }
+    // TX_16X16: need the flat2 decision from extension rows.
+    if x < 8 || x + 7 >= pw as i32 {
+        return false;
+    }
+    let [p7, p6, p5, p4, q4, q5, q6, q7] = [
+        load_col!(-8),
+        load_col!(-7),
+        load_col!(-6),
+        load_col!(-5),
+        load_col!(4),
+        load_col!(5),
+        load_col!(6),
+        load_col!(7),
+    ];
+    let mut union2 = gt!(absdiff!(p7, p0), flat_thresh);
+    union2 = _mm256_or_si256(union2, gt!(absdiff!(q7, q0), flat_thresh));
+    union2 = _mm256_or_si256(union2, gt!(absdiff!(p6, p0), flat_thresh));
+    union2 = _mm256_or_si256(union2, gt!(absdiff!(q6, q0), flat_thresh));
+    union2 = _mm256_or_si256(union2, gt!(absdiff!(p5, p0), flat_thresh));
+    union2 = _mm256_or_si256(union2, gt!(absdiff!(q5, q0), flat_thresh));
+    union2 = _mm256_or_si256(union2, gt!(absdiff!(p4, p0), flat_thresh));
+    union2 = _mm256_or_si256(union2, gt!(absdiff!(q4, q0), flat_thresh));
+    let flat2_bits = !((_mm256_movemask_ps(_mm256_castsi256_ps(union2)) as u32) & 0xFF) & 0xFF;
+    let mut b = [_mm256_setzero_si256(); 16];
+    b[0] = p7;
+    b[1] = p6;
+    b[2] = p5;
+    b[3] = p4;
+    b[4] = p3;
+    b[5] = p2;
+    b[6] = p1;
+    b[7] = p0;
+    b[8] = q0;
+    b[9] = q1;
+    b[10] = q2;
+    b[11] = q3;
+    b[12] = q4;
+    b[13] = q5;
+    b[14] = q6;
+    b[15] = q7;
+    if flat2_bits & pass_bits == pass_bits {
+        lf_wide_avx2_p0(data, pw, x as usize, y as usize, 4, &b, maskv);
+        true
+    } else if flat2_bits & pass_bits == 0 {
+        lf_wide_avx2_p0(data, pw, x as usize, y as usize, 3, &b, maskv);
+        true
+    } else {
+        false
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn lf_wide_avx2_p0(
+    data: &mut [i32],
+    pw: usize,
+    x: usize,
+    y: usize,
+    log2_size: u32,
+    b: &[std::arch::x86_64::__m256i; 16],
+    maskv: std::arch::x86_64::__m256i,
+) {
+    use std::arch::x86_64::*;
+    let n: i32 = (1 << (log2_size - 1)) - 1;
+    let zero = _mm256_setzero_si256();
+    let mut pref = [zero; 29];
+    let mut acc = zero;
+    for idx in 0..(4 * n + 1) as usize {
+        let m = idx as i32 - 2 * n;
+        let cl = m.clamp(-(n + 1), n);
+        acc = _mm256_add_epi32(acc, b[(cl + 8) as usize]);
+        pref[idx] = acc;
+    }
+    let bias = _mm256_set1_epi32(1 << (log2_size - 1));
+    for o in -n..n {
+        let hi = pref[(o + 3 * n) as usize];
+        let lo = if o - n - 1 + 2 * n >= 0 {
+            pref[(o - n - 1 + 2 * n) as usize]
+        } else {
+            zero
+        };
+        let t = _mm256_add_epi32(b[(o + 8) as usize], _mm256_sub_epi32(hi, lo));
+        let v = _mm256_add_epi32(t, bias);
+        let f = if log2_size == 3 {
+            _mm256_srai_epi32(v, 3)
+        } else {
+            _mm256_srai_epi32(v, 4)
+        };
+        let outv = _mm256_blendv_epi8(f, b[(o + 8) as usize], maskv);
+        let mut tmp = [0i32; 8];
+        _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, outv);
+        let cx = (x as i32 + o) as usize;
+        for lane in 0..8 {
+            data[(y + lane) * pw + cx] = tmp[lane];
+        }
+    }
+}
+
 const MAX_TXSIZE_TABLE_LF: [usize; 13] = [
     TX_4X4, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_8X8, TX_16X16, TX_16X16, TX_16X16,
     TX_32X32, TX_32X32, TX_32X32, TX_32X32,
@@ -850,6 +1141,27 @@ fn filter_plane(
                             i += 8;
                             continue;
                         }
+                        #[cfg(target_arch = "x86_64")]
+                        if pass == 0
+                            && suby == 0
+                            && i % 8 == 0
+                            && i + 8 <= edge_len
+                            && simd_lf_chunk_pass0(
+                                data,
+                                pw,
+                                ph,
+                                hdr.bit_depth,
+                                x >> subx as i32,
+                                y,
+                                limit,
+                                blimit,
+                                thresh,
+                                filter_size,
+                            )
+                        {
+                            i += 8;
+                            continue;
+                        }
                         sample_filtering(
                             data,
                             pw,
@@ -948,6 +1260,70 @@ mod tests {
                         assert_eq!(
                             vecp, scalar,
                             "chunk mismatch at x={x} y={y} fs={filter_size} lim={limit}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(handled > 0, "expected some chunks to take the SIMD path");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_chunk_pass0_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x2545_f491u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) & 0xff
+        };
+        let mut base = vec![0i32; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                base[y * 64 + x] = (x as i32 * 2 + y as i32 + rnd() as i32 % 17 - 8).clamp(0, 255);
+            }
+        }
+        let mut handled = 0;
+        for &(x, y) in &[(12i32, 8i32), (20, 16), (33, 24), (40, 32), (16, 40)] {
+            for &filter_size in &[TX_4X4, TX_8X8, TX_16X16] {
+                for &(limit, blimit, thresh) in &[(3i32, 12i32, 1i32), (7, 30, 2), (15, 80, 4)] {
+                    let mut scalar = base.clone();
+                    for lane in 0..8 {
+                        sample_filtering(
+                            &mut scalar,
+                            64,
+                            64,
+                            8,
+                            x,
+                            y + lane,
+                            limit,
+                            blimit,
+                            thresh,
+                            1,
+                            0,
+                            filter_size,
+                        );
+                    }
+                    let mut vecp = base.clone();
+                    let done = simd_lf_chunk_pass0(
+                        &mut vecp,
+                        64,
+                        64,
+                        8,
+                        x,
+                        y,
+                        limit,
+                        blimit,
+                        thresh,
+                        filter_size,
+                    );
+                    if done {
+                        handled += 1;
+                        assert_eq!(
+                            vecp, scalar,
+                            "pass0 chunk mismatch at x={x} y={y} fs={filter_size} lim={limit}"
                         );
                     }
                 }

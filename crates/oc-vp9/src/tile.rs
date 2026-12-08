@@ -249,6 +249,25 @@ pub struct TileDecoder<'a> {
     scratch_inter: Vec<i32>,
 }
 
+/// Owned results of one parallel tile, merged back by rect.
+struct TileResult {
+    planes: [Vec<i32>; 3],
+    skips: Vec<u8>,
+    tx_sizes: Vec<u8>,
+    mi_sizes: Vec<u8>,
+    y_modes: Vec<u8>,
+    segment_ids: Vec<u8>,
+    ref_frames: Vec<[i32; 2]>,
+    mvs: Vec<[[i32; 2]; 2]>,
+    sub_mvs: Vec<[[[i32; 2]; 4]; 2]>,
+    interp_filters: Vec<u8>,
+    sub_modes: Vec<[u8; 4]>,
+    above_nonzero: [Vec<u8>; 3],
+    above_partition: Vec<u8>,
+    above_seg_pred: Vec<u8>,
+    counts: Counts,
+}
+
 impl<'a> TileDecoder<'a> {
     pub fn new(
         hdr: &'a FrameHeader,
@@ -356,37 +375,287 @@ impl<'a> TileDecoder<'a> {
     pub fn decode_tiles(&mut self, data: &[u8]) -> Result<()> {
         let tile_cols = 1usize << self.hdr.tile_cols_log2;
         let tile_rows = 1usize << self.hdr.tile_rows_log2;
-        self.clear_above_context();
+        // Split the tile partitions up front (sizes are explicit except
+        // for the final tile, which takes the remainder).
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(tile_cols * tile_rows);
         let mut rest = data;
-        for tile_row in 0..tile_rows {
-            for tile_col in 0..tile_cols {
-                let last = tile_row == tile_rows - 1 && tile_col == tile_cols - 1;
-                let tile_size = if last {
-                    rest.len()
-                } else {
-                    if rest.len() < 4 {
-                        return Err(Error::UnexpectedEof);
-                    }
-                    let size = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-                    rest = &rest[4..];
-                    size
-                };
-                if tile_size > rest.len() {
-                    return Err(Error::Invalid("tile partition overruns the frame"));
+        for idx in 0..tile_cols * tile_rows {
+            let last = idx == tile_cols * tile_rows - 1;
+            let tile_size = if last {
+                rest.len()
+            } else {
+                if rest.len() < 4 {
+                    return Err(Error::UnexpectedEof);
                 }
-                let row_start = get_tile_offset(tile_row, self.mi_rows, self.hdr.tile_rows_log2 as u32);
-                let row_end = get_tile_offset(tile_row + 1, self.mi_rows, self.hdr.tile_rows_log2 as u32);
-                let col_start = get_tile_offset(tile_col, self.mi_cols, self.hdr.tile_cols_log2 as u32);
-                let col_end = get_tile_offset(tile_col + 1, self.mi_cols, self.hdr.tile_cols_log2 as u32);
-                self.tile_col_start = col_start;
-                self.tile_col_end = col_end;
-                let mut dec = BoolDecoder::new(&rest[..tile_size])?;
-                self.decode_tile(&mut dec, row_start, row_end, col_start, col_end)?;
-                dec.exit()?;
-                rest = &rest[tile_size..];
+                let size = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+                rest = &rest[4..];
+                size
+            };
+            if tile_size > rest.len() {
+                return Err(Error::Invalid("tile partition overruns the frame"));
+            }
+            slices.push(&rest[..tile_size]);
+            rest = &rest[tile_size..];
+        }
+        self.clear_above_context();
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if tile_cols * tile_rows > 1 && threads > 1 && self.mi_cols * self.mi_rows >= 4096 {
+            self.decode_tiles_parallel(&slices, tile_cols, tile_rows, threads)
+        } else {
+            for tile_row in 0..tile_rows {
+                for tile_col in 0..tile_cols {
+                    let row_start =
+                        get_tile_offset(tile_row, self.mi_rows, self.hdr.tile_rows_log2 as u32);
+                    let row_end = get_tile_offset(
+                        tile_row + 1,
+                        self.mi_rows,
+                        self.hdr.tile_rows_log2 as u32,
+                    );
+                    let col_start = get_tile_offset(
+                        tile_col,
+                        self.mi_cols,
+                        self.hdr.tile_cols_log2 as u32,
+                    );
+                    let col_end = get_tile_offset(
+                        tile_col + 1,
+                        self.mi_cols,
+                        self.hdr.tile_cols_log2 as u32,
+                    );
+                    self.tile_col_start = col_start;
+                    self.tile_col_end = col_end;
+                    let mut dec = BoolDecoder::new(slices[tile_row * tile_cols + tile_col])?;
+                    self.decode_tile(&mut dec, row_start, row_end, col_start, col_end)?;
+                    dec.exit()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Decode one tile row band in parallel: each tile runs on a forked
+    /// decoder holding a band-start snapshot (above contexts, mode
+    /// arrays, planes), then its rectangular results are merged back.
+    /// Tiles in a band only read above-band state and their own writes,
+    /// so the merged result is identical to sequential decoding.
+    fn decode_tiles_parallel(
+        &mut self,
+        slices: &[&[u8]],
+        tile_cols: usize,
+        tile_rows: usize,
+        threads: usize,
+    ) -> Result<()> {
+        for tile_row in 0..tile_rows {
+            let row_start = get_tile_offset(tile_row, self.mi_rows, self.hdr.tile_rows_log2 as u32);
+            let row_end =
+                get_tile_offset(tile_row + 1, self.mi_rows, self.hdr.tile_rows_log2 as u32);
+            let mut chunk_start = 0usize;
+            while chunk_start < tile_cols {
+                let this: &TileDecoder<'a> = self;
+                let chunk_end = (chunk_start + threads).min(tile_cols);
+                let results: Vec<Result<TileResult>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (chunk_start..chunk_end)
+                        .map(|tile_col| {
+                            let col_start = get_tile_offset(
+                                tile_col,
+                                self.mi_cols,
+                                self.hdr.tile_cols_log2 as u32,
+                            );
+                            let col_end = get_tile_offset(
+                                tile_col + 1,
+                                self.mi_cols,
+                                self.hdr.tile_cols_log2 as u32,
+                            );
+                            let slice = slices[tile_row * tile_cols + tile_col];
+                            scope.spawn(move || -> Result<TileResult> {
+                                let mut probs_clone = this.probs.clone();
+                                let mut td = this.fork_tile(&mut probs_clone);
+                                td.tile_col_start = col_start;
+                                td.tile_col_end = col_end;
+                                let mut dec = BoolDecoder::new(slice)?;
+                                td.decode_tile(&mut dec, row_start, row_end, col_start, col_end)?;
+                                dec.exit()?;
+                                Ok(td.into_result())
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                for (offset, res) in results.into_iter().enumerate() {
+                    let tile_col = chunk_start + offset;
+                    let col_start =
+                        get_tile_offset(tile_col, self.mi_cols, self.hdr.tile_cols_log2 as u32);
+                    let col_end = get_tile_offset(
+                        tile_col + 1,
+                        self.mi_cols,
+                        self.hdr.tile_cols_log2 as u32,
+                    );
+                    let out = res?;
+                    self.merge_tile(out, row_start, row_end, col_start, col_end);
+                }
+                chunk_start = chunk_end;
             }
         }
         Ok(())
+    }
+
+    /// Fork a decoder for one tile: fresh state from `new`, then the
+    /// band-start snapshot of planes, above contexts and mode arrays
+    /// cloned over it (previous bands' results and stale MV working
+    /// values included, exactly as sequential decoding would see them).
+    fn fork_tile<'p>(&self, probs: &'p mut FrameProbs) -> TileDecoder<'p>
+    where
+        'a: 'p,
+    {
+        // Direct construction with cloned snapshot state (avoids the
+        // double allocation of `new` followed by overwriting clones).
+        let sb64_rows = self.hdr.sb64_rows as usize;
+        TileDecoder {
+            hdr: self.hdr,
+            probs,
+            planes: self.planes.clone(),
+            plane_w: self.plane_w,
+            plane_h: self.plane_h,
+            mi_cols: self.mi_cols,
+            mi_rows: self.mi_rows,
+            above_partition: self.above_partition.clone(),
+            left_partition: vec![0; sb64_rows * 8 + 16],
+            above_nonzero: self.above_nonzero.clone(),
+            left_nonzero: [
+                vec![0; self.mi_rows * 2 + 16],
+                vec![0; self.mi_rows * 2 + 16],
+                vec![0; self.mi_rows * 2 + 16],
+            ],
+            above_seg_pred: self.above_seg_pred.clone(),
+            left_seg_pred: vec![0; self.mi_rows + 16],
+            skips: self.skips.clone(),
+            tx_sizes: self.tx_sizes.clone(),
+            mi_sizes: self.mi_sizes.clone(),
+            y_modes: self.y_modes.clone(),
+            segment_ids: self.segment_ids.clone(),
+            ref_frames: self.ref_frames.clone(),
+            mvs: self.mvs.clone(),
+            sub_mvs: self.sub_mvs.clone(),
+            interp_filters: self.interp_filters.clone(),
+            sub_modes: self.sub_modes.clone(),
+            refs: self.refs,
+            ref_width: self.ref_width,
+            ref_height: self.ref_height,
+            prev_mvs: self.prev_mvs.clone(),
+            prev_ref_frames: self.prev_ref_frames.clone(),
+            prev_segment_ids: self.prev_segment_ids.clone(),
+            use_prev_mvs: self.use_prev_mvs,
+            counts: Counts::default(),
+            tile_col_start: 0,
+            tile_col_end: 0,
+            mi_row: 0,
+            mi_col: 0,
+            mi_size: BLOCK_8X8,
+            avail_u: false,
+            avail_l: false,
+            segment_id: 0,
+            skip: false,
+            tx_size: TX_4X4,
+            y_mode: DC_PRED,
+            uv_mode: DC_PRED,
+            sub_modes_cur: [DC_PRED; 4],
+            ref_frame: [INTRA_FRAME, NONE_REF],
+            is_inter: false,
+            is_compound: false,
+            interp_filter: 0,
+            above_ref_frame: [INTRA_FRAME, NONE_REF],
+            left_ref_frame: [INTRA_FRAME, NONE_REF],
+            mode_context: [0; 4],
+            block_mvs: [[[0, 0]; 4]; 2],
+            mv_cur: [[0, 0]; 2],
+            best_mv: [[0, 0]; 2],
+            nearest_mv: [[0, 0]; 2],
+            near_mv: [[0, 0]; 2],
+            ref_list_mv: [[0, 0]; 2],
+            candidate_mv: [[0, 0]; 2],
+            candidate_frame: [INTRA_FRAME, NONE_REF],
+            ref_mv_count: 0,
+            tokens: [0; 1024],
+            token_cache: [0; 1024],
+            eob_total: 0,
+            scratch_pred: [Vec::new(), Vec::new()],
+            scratch_inter: Vec::new(),
+        }
+    }
+
+    fn into_result(self) -> TileResult {
+        let TileDecoder {
+            planes,
+            skips,
+            tx_sizes,
+            mi_sizes,
+            y_modes,
+            segment_ids,
+            ref_frames,
+            mvs,
+            sub_mvs,
+            interp_filters,
+            sub_modes,
+            above_nonzero,
+            above_partition,
+            above_seg_pred,
+            counts,
+            ..
+        } = self;
+        TileResult {
+            planes,
+            skips,
+            tx_sizes,
+            mi_sizes,
+            y_modes,
+            segment_ids,
+            ref_frames,
+            mvs,
+            sub_mvs,
+            interp_filters,
+            sub_modes,
+            above_nonzero,
+            above_partition,
+            above_seg_pred,
+            counts,
+        }
+    }
+
+    fn merge_tile(&mut self, res: TileResult, r0: usize, r1: usize, c0: usize, c1: usize) {
+        for plane in 0..3 {
+            let (subx, suby) = plane_subsampling(self.hdr, plane);
+            let sr0 = (r0 * 8) >> suby;
+            let sr1 = (r1 * 8) >> suby;
+            let sc0 = (c0 * 8) >> subx;
+            let sc1 = (c1 * 8) >> subx;
+            let pw = self.plane_w[plane];
+            for row in sr0..sr1 {
+                self.planes[plane][row * pw + sc0..row * pw + sc1]
+                    .copy_from_slice(&res.planes[plane][row * pw + sc0..row * pw + sc1]);
+            }
+            let a0 = ((c0 * 8) >> subx) >> 2;
+            let a1 = ((c1 * 8) >> subx) >> 2;
+            self.above_nonzero[plane][a0..a1].copy_from_slice(&res.above_nonzero[plane][a0..a1]);
+        }
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let i = r * self.mi_cols + c;
+                self.skips[i] = res.skips[i];
+                self.tx_sizes[i] = res.tx_sizes[i];
+                self.mi_sizes[i] = res.mi_sizes[i];
+                self.y_modes[i] = res.y_modes[i];
+                self.segment_ids[i] = res.segment_ids[i];
+                self.ref_frames[i] = res.ref_frames[i];
+                self.mvs[i] = res.mvs[i];
+                self.sub_mvs[i] = res.sub_mvs[i];
+                self.interp_filters[i] = res.interp_filters[i];
+                self.sub_modes[i] = res.sub_modes[i];
+            }
+        }
+        self.above_partition[c0..c1].copy_from_slice(&res.above_partition[c0..c1]);
+        self.above_seg_pred[c0..c1].copy_from_slice(&res.above_seg_pred[c0..c1]);
+        self.counts.add(&res.counts);
     }
 
     fn clear_above_context(&mut self) {
