@@ -1,6 +1,7 @@
-//! `ochevcenc <input.yuv> <output.265> <W>x<H> [--frames N] [--qp N]`
+//! `ochevcenc <input.yuv> <output.265|output.mp4> <W>x<H> [--frames N] [--qp N] [--fps N]`
 //!
-//! Reads raw 4:2:0 8-bit frames and writes an Annex B HEVC stream.
+//! Reads raw 4:2:0 8-bit frames and writes an Annex B HEVC stream, or
+//! an MP4 file when the output name ends in `.mp4`.
 //! All-intra: 64x64 CTUs, MPM-0 intra prediction, 32x32 luma /
 //! 16x16 chroma transform units with coded residuals.
 
@@ -10,7 +11,7 @@ use std::io::{Read, Write};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
-        eprintln!("usage: ochevcenc <input.yuv> <output.265> <W>x<H> [--frames N] [--qp N]");
+        eprintln!("usage: ochevcenc <input.yuv> <output.265|output.mp4> <W>x<H> [--frames N] [--qp N] [--fps N]");
         std::process::exit(2);
     }
     let (input, output, size) = (&args[0], &args[1], &args[2]);
@@ -29,6 +30,7 @@ fn main() {
     };
     let mut frames: Option<usize> = None;
     let mut qp = 30i32;
+    let mut fps = 30u32;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -38,6 +40,10 @@ fn main() {
             }
             "--qp" if i + 1 < args.len() => {
                 qp = args[i + 1].parse().unwrap_or(30);
+                i += 2;
+            }
+            "--fps" if i + 1 < args.len() => {
+                fps = args[i + 1].parse().unwrap_or(30);
                 i += 2;
             }
             other => {
@@ -75,9 +81,76 @@ fn main() {
             }
         }
     }
-    if let Err(e) = std::fs::File::create(output).and_then(|mut f| f.write_all(&out)) {
+    let payload: Vec<u8> = if output.to_ascii_lowercase().ends_with(".mp4") {
+        match mux_mp4(&out, width, height, fps, count) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("mp4 mux failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        out
+    };
+    if let Err(e) = std::fs::File::create(output).and_then(|mut f| f.write_all(&payload)) {
         eprintln!("{output}: {e}");
         std::process::exit(1);
     }
-    eprintln!("wrote {count} frame(s) ({} bytes) -> {output}", out.len());
+    eprintln!("wrote {count} frame(s) ({} bytes) -> {output}", payload.len());
+}
+
+/// Splits the Annex B stream into NAL units, builds the hvcC record
+/// from the first parameter sets, and muxes one sample per slice NAL.
+fn mux_mp4(annexb: &[u8], width: u32, height: u32, fps: u32, frames: usize) -> Result<Vec<u8>, String> {
+    let nals = oc_hevc::nal::split_annex_b(annexb);
+    let pick = |ty: u8| -> Result<Vec<u8>, String> {
+        nals.iter()
+            .find(|n| !n.is_empty() && ((n[0] >> 1) & 0x3f) == ty)
+            .map(|n| n.to_vec())
+            .ok_or_else(|| format!("missing NAL type {ty}"))
+    };
+    let (vps, sps_nal, pps) = (pick(32)?, pick(33)?, pick(34)?);
+    let sps = oc_hevc::param::Sps::parse_nal(&sps_nal).map_err(|e| e.to_string())?;
+    let ptl = &sps.profile_tier_level;
+    let mut constraint = 0u64;
+    for b in ptl.constraint_flags {
+        constraint = (constraint << 8) | b as u64;
+    }
+    let mut hvcc = oc_mp4::hvcc::HvcC::default();
+    hvcc.configuration_version = 1;
+    hvcc.general_profile_space = ptl.profile_space;
+    hvcc.general_tier_flag = ptl.tier_flag as u8;
+    hvcc.general_profile_idc = ptl.profile_idc;
+    hvcc.general_profile_compatibility_flags = ptl.compatibility_flags;
+    hvcc.general_constraint_indicator_flags = constraint << 16;
+    hvcc.general_level_idc = ptl.level_idc;
+    hvcc.min_spatial_segmentation_idc = 0;
+    hvcc.parallelism_type = 0;
+    hvcc.chroma_format = sps.chroma_format_idc as u8;
+    hvcc.bit_depth_luma_minus8 = sps.bit_depth_luma.saturating_sub(8) as u8;
+    hvcc.bit_depth_chroma_minus8 = sps.bit_depth_chroma.saturating_sub(8) as u8;
+    hvcc.constant_frame_rate = 1;
+    hvcc.num_temporal_layers = 1;
+    hvcc.temporal_id_nested = 1;
+    hvcc.length_size_minus_one = 3;
+    hvcc.arrays = vec![
+        (32, true, vec![vps]),
+        (33, true, vec![sps_nal]),
+        (34, true, vec![pps]),
+    ];
+    let mut samples = Vec::new();
+    for nal in &nals {
+        if !nal.is_empty() && ((nal[0] >> 1) & 0x3f) == 19 {
+            let mut sample = Vec::with_capacity(nal.len() + 4);
+            sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            sample.extend_from_slice(nal);
+            samples.push(sample);
+        }
+    }
+    if samples.len() != frames {
+        return Err(format!("expected {frames} slice samples, found {}", samples.len()));
+    }
+    let timescale = fps.saturating_mul(3000).max(1);
+    let durations = vec![3000u32; samples.len()];
+    Ok(oc_mp4::mux::write_hvc1_mp4(&hvcc, width, height, timescale, &durations, &samples))
 }

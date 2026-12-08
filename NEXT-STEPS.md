@@ -202,8 +202,13 @@ angular scans for TU8/TU4 blocks. Verified bit-exact against FFmpeg
 and libde265 on gradient and Mandelbrot content (47.1 dB PSNR at QP20
 in 38.7 KB, 37.4 dB at QP32 in 18.4 KB, 3 frames 256x256; TU32-only
 was 45.2 dB/55.4 KB and 35.1 dB/23.9 KB) and by `tests/enc.ps1`.
-Still to do: inter prediction with motion estimation and an MP4 muxer
-(`oc-mp4` is demux-only today — Annex B output for now).
+Still to do: inter prediction with motion estimation.
+MP4 output landed with stage 3: `oc_mp4::mux::write_hvc1_mp4` writes a
+single-track hvc1 file (one chunk, constant-rate stts), and
+`ochevcenc` selects it by the `.mp4` output suffix (hvcC built from
+the first frame's parameter sets). FFmpeg reads the result and
+decodes it pixel-identically to the Annex B stream; `tests/enc.ps1`
+covers it.
 
 ## Task 3b — Windows integration surface
 

@@ -41,5 +41,18 @@ foreach ($qp in @(20, 32)) {
   if (($same -match 'differing 0 ') -and $close) { $pass++; Write-Output ('PASS qp{0}' -f $qp) }
   else { $fail++; Write-Output ('FAIL qp{0} :: {1} close={2}' -f $qp, $same, $close) }
 }
+# MP4 output: the muxed file must decode identically in FFmpeg and ocdecode.
+$mp4 = Join-Path $mk 'enc_qp32.mp4'
+$refm = $mp4 + '.ref.yuv'
+$ocm = $mp4 + '.oc.yuv'
+& $encdec $in $mp4 256x256 --frames 3 --qp 32 2>$null
+& $ff -hide_banner -loglevel error -y -i $mp4 -f rawvideo -pix_fmt yuv420p $refm 2>$null
+$outm = & $ocdec $mp4 $ocm 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL mp4 :: ocdecode failed: {0}' -f (First $outm)) }
+else {
+  $sameM = First (& $diff $refm $ocm 8 256 256 3 2>&1 | Out-String)
+  if ($sameM -match 'differing 0 ') { $pass++; Write-Output 'PASS mp4' }
+  else { $fail++; Write-Output ('FAIL mp4 :: {0}' -f $sameM) }
+}
 Write-Output ("enc: {0} passed, {1} failed" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }
