@@ -370,6 +370,39 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_refresh_segmentation_stream_decodes_bit_exact() {
+        // segcyc64.ivf: libvpx `-aq-mode cyclic` stream (segmentation
+        // with map/temporal updates on inter frames). The expected
+        // output is FFmpeg's reference YUV for it, pinned by FNV-1a
+        // hash (reference *.yuv files are gitignored repo-wide).
+        let ivf = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/segcyc64.ivf"
+        ))
+        .unwrap();
+        assert_eq!(&ivf[0..4], b"DKIF");
+        let mut state = DecoderState::new();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut pos = 32usize;
+        while pos + 12 <= ivf.len() {
+            let size =
+                u32::from_le_bytes([ivf[pos], ivf[pos + 1], ivf[pos + 2], ivf[pos + 3]]) as usize;
+            pos += 12;
+            for img in state.decode_packet(&ivf[pos..pos + size]).unwrap() {
+                assert_eq!(img.bit_depth, 8);
+                for plane in img.planes.iter() {
+                    for &v in plane.iter() {
+                        hash ^= v as u64;
+                        hash = hash.wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+            }
+            pos += size;
+        }
+        assert_eq!(hash, 0x1042_c370_02f2_9aa3);
+    }
+
+    #[test]
     fn segmentation_altq_keyframe_decodes_identically() {
         // seg_kf64.vp9 is kf64.vp9 with segmentation enabled and an
         // absolute ALT_Q feature of delta 0 on segment 0 (all blocks):
