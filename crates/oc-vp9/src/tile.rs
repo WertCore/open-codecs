@@ -2407,7 +2407,12 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn coef_ctx(
-        &self,
+        above_nonzero: &[Vec<u8>; 3],
+        left_nonzero: &[Vec<u8>; 3],
+        token_cache: &[u8; 1024],
+        mi_cols: usize,
+        mi_rows: usize,
+        hdr: &FrameHeader,
         plane: usize,
         start_x: usize,
         start_y: usize,
@@ -2417,9 +2422,9 @@ impl<'a> TileDecoder<'a> {
         tx_type: usize,
     ) -> usize {
         if c == 0 {
-            let (subx, suby) = plane_subsampling(self.hdr, plane);
-            let max_x = (2 * self.mi_cols) >> subx;
-            let max_y = (2 * self.mi_rows) >> suby;
+            let (subx, suby) = plane_subsampling(hdr, plane);
+            let max_x = (2 * mi_cols) >> subx;
+            let max_y = (2 * mi_rows) >> suby;
             let numpts = 1usize << tx_sz;
             let x4 = start_x >> 2;
             let y4 = start_y >> 2;
@@ -2427,10 +2432,10 @@ impl<'a> TileDecoder<'a> {
             let mut left = 0usize;
             for i in 0..numpts {
                 if x4 + i < max_x {
-                    above |= self.above_nonzero[plane][x4 + i] as usize;
+                    above |= above_nonzero[plane][x4 + i] as usize;
                 }
                 if y4 + i < max_y {
-                    left |= self.left_nonzero[plane][y4 + i] as usize;
+                    left |= left_nonzero[plane][y4 + i] as usize;
                 }
             }
             above + left
@@ -2453,17 +2458,17 @@ impl<'a> TileDecoder<'a> {
                 let v = i * n + j - 1;
                 (v, v)
             };
-            ((1 + self.token_cache[nb0] as usize + self.token_cache[nb1] as usize) >> 1) as usize
+            ((1 + token_cache[nb0] as usize + token_cache[nb1] as usize) >> 1) as usize
         }
     }
 
-    fn read_coef(&self, dec: &mut BoolDecoder<'_>, token: usize) -> Result<i32> {
+    fn read_coef(dec: &mut BoolDecoder<'_>, token: usize, bit_depth: u8) -> Result<i32> {
         let cat = EXTRA_BITS[token][0] as usize;
         let num_extra = EXTRA_BITS[token][1] as i32;
         let mut coef = EXTRA_BITS[token][2] as i32;
         if token == 10 {
             // DCT_VAL_CATEGORY6: high bits for bit depths above 8.
-            let bd = self.hdr.bit_depth as i32;
+            let bd = bit_depth as i32;
             for e in 0..(bd - 8) {
                 let high_bit = dec.read_bool(255)? as i32;
                 coef += high_bit << (5 + bd - e);
@@ -2489,6 +2494,11 @@ impl<'a> TileDecoder<'a> {
         let scan = self.get_scan(plane, tx_sz, block_idx);
         let tx_type = self.get_tx_type(plane, tx_sz, block_idx);
         self.tokens[..seg_eob].fill(0);
+        let plane_i = usize::from(plane > 0);
+        let is_inter = self.is_inter as usize;
+        let prob_rows = &self.probs.coef_probs[tx_sz][plane_i][is_inter];
+        let more_counts = &mut self.counts.more_coefs[tx_sz][plane_i][is_inter];
+        let token_counts = &mut self.counts.token[tx_sz][plane_i][is_inter];
         let mut check_eob = true;
         let mut c = 0usize;
         while c < seg_eob {
@@ -2498,28 +2508,38 @@ impl<'a> TileDecoder<'a> {
             } else {
                 COEFBAND_8X8PLUS[c] as usize
             };
-            let ctx = self.coef_ctx(plane, start_x, start_y, tx_sz, c, pos, tx_type);
-            let is_inter = self.is_inter as usize;
+            let ctx = Self::coef_ctx(
+                &self.above_nonzero,
+                &self.left_nonzero,
+                &self.token_cache,
+                self.mi_cols,
+                self.mi_rows,
+                self.hdr,
+                plane,
+                start_x,
+                start_y,
+                tx_sz,
+                c,
+                pos,
+                tx_type,
+            );
             if check_eob {
-                let p = self.probs.coef_probs[tx_sz][usize::from(plane > 0)][is_inter][band]
-                    [ctx][0] as u32;
+                let p = prob_rows[band][ctx][0] as u32;
                 let more = dec.read_bool(p)? as i32;
-                self.counts.more_coefs[tx_sz][usize::from(plane > 0)][is_inter][band][ctx]
-                    [more as usize] += 1;
+                more_counts[band][ctx][more as usize] += 1;
                 if more == 0 {
                     break;
                 }
             }
-            let cp = &self.probs.coef_probs[tx_sz][usize::from(plane > 0)][is_inter][band][ctx];
+            let cp = &prob_rows[band][ctx];
             let token = decode_token(dec, cp)?;
-            self.counts.token[tx_sz][usize::from(plane > 0)][is_inter][band][ctx]
-                [token.min(2)] += 1;
+            token_counts[band][ctx][token.min(2)] += 1;
             self.token_cache[pos] = ENERGY_CLASS[token] as u8;
             if token == 0 {
                 self.tokens[pos] = 0;
                 check_eob = false;
             } else {
-                let coef = self.read_coef(dec, token)?;
+                let coef = Self::read_coef(dec, token, self.hdr.bit_depth)?;
                 let sign = dec.read_literal(1)?;
                 self.tokens[pos] = if sign != 0 { -coef } else { coef };
                 check_eob = true;
