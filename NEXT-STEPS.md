@@ -261,12 +261,14 @@ PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
 AV1 is done (`crates/oc-av1`, above, merged and wired into the registry).
-VP9 has started (`crates/oc-vp9`): the foundations are in — the
-section 9.2 boolean decoder and the section 6.2 uncompressed-header parser
-for keyframe and inter frames, validated on libvpx IVF streams. Next are
-the section 10 default probability tables, the compressed header
-(section 6.3), and tile decoding (section 6.4) through to the first
-bit-exact keyframe, before inter reconstruction. Reuse the CABAC arithmetic coder where the syntax
+VP9 has started (`crates/oc-vp9`, in `.scratch/wt-vp9` on
+`feat/vp9-decoder`): the foundations are in — the section 9.2 boolean
+decoder, the section 6.2 uncompressed-header parser, generated default
+probability tables (sections 6.3.5/10.5), and the intra compressed header
+(section 6.3: tx mode plus tx/coef/skip probability updates), validated
+on libvpx IVF streams by exact boolean-decoder partition consumption.
+Next is tile decoding (section 6.4) through to the first bit-exact
+keyframe, then the inter compressed header and inter reconstruction. Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
 
