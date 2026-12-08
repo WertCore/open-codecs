@@ -117,9 +117,22 @@ impl DecoderState {
         }
     }
 
-    /// Decode one frame (the bytes of a single coded frame, e.g. one IVF
-    /// frame payload). Returns the displayed picture when this frame is
-    /// shown, `None` for a hidden reference frame.
+    /// Decode one packet (e.g. one IVF frame), splitting VP9 superframes
+    /// (Annex B) into their coded frames first. Returns every shown
+    /// picture in display order.
+    pub fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<Decoded>> {
+        let mut out = Vec::new();
+        for sub in superframe_slices(data)? {
+            if let Some(img) = self.decode_frame(sub)? {
+                out.push(img);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode one coded frame (the bytes of a single coded frame, e.g. one
+    /// superframe subframe). Returns the displayed picture when this frame
+    /// is shown, `None` for a hidden reference frame.
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<Option<Decoded>> {
         let hdr = parse_frame_header(data, &self.header_state)?;
         if hdr.show_existing_frame {
@@ -282,5 +295,75 @@ impl DecoderState {
         self.have_prev = true;
 
         Ok(if shown { Some(pack(&stored)) } else { None })
+    }
+}
+
+/// Split a packet into coded frames if it carries a superframe index
+/// (Annex B, section B.4): the final byte's top three bits are the
+/// `0b110` marker, followed by the index trailer
+/// `[header][frame_sizes…][header]`; the trailer must start with a byte
+/// identical to the final byte.
+fn superframe_slices(data: &[u8]) -> Result<Vec<&[u8]>> {
+    if data.is_empty() {
+        return Ok(vec![data]);
+    }
+    let last = data[data.len() - 1];
+    if last >> 5 != 0b110 {
+        return Ok(vec![data]);
+    }
+    let sz_bytes = ((last >> 3) & 0x3) as usize + 1;
+    let num_frames = (last & 0x7) as usize + 1;
+    let index_size = 2 + num_frames * sz_bytes;
+    if data.len() < index_size {
+        return Ok(vec![data]);
+    }
+    let index_start = data.len() - index_size;
+    if data[index_start] != last {
+        return Ok(vec![data]);
+    }
+    let mut sizes = Vec::with_capacity(num_frames);
+    let mut off = index_start + 1;
+    for _ in 0..num_frames {
+        let mut size = 0usize;
+        for b in 0..sz_bytes {
+            size |= (data[off + b] as usize) << (8 * b);
+        }
+        sizes.push(size);
+        off += sz_bytes;
+    }
+    if sizes.iter().sum::<usize>() != index_start {
+        return Err(Error::Invalid("superframe index sizes do not add up"));
+    }
+    let mut slices = Vec::with_capacity(num_frames);
+    let mut pos = 0usize;
+    for size in sizes {
+        slices.push(&data[pos..pos + size]);
+        pos += size;
+    }
+    Ok(slices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superframe_split_two_frames() {
+        // Two subframes of 3 and 4 bytes, SzBytes=1, NumFrames=2:
+        // index = [0xC1][03][04][0xC1].
+        let mut data = vec![1u8, 2, 3, 4, 5, 6, 7];
+        data.extend_from_slice(&[0xC1, 3, 4, 0xC1]);
+        let slices = superframe_slices(&data).unwrap();
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0], &[1u8, 2, 3]);
+        assert_eq!(slices[1], &[4u8, 5, 6, 7]);
+    }
+
+    #[test]
+    fn plain_frame_unchanged() {
+        let data = [0x12u8, 0x34, 0x56];
+        let slices = superframe_slices(&data).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0], &data);
     }
 }

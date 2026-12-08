@@ -26,15 +26,16 @@ fn main() {
             std::process::exit(1);
         }
         let frame = &data[pos..pos + size];
-        match state.decode_frame(frame) {
-            Ok(Some(img)) => {
-                emit(&mut out, &img);
+        match state.decode_packet(frame) {
+            Ok(imgs) => {
+                for img in &imgs {
+                    emit(&mut out, img);
+                }
                 println!(
-                    "frame{index}: decoded {}x{}",
-                    img.width, img.height
+                    "frame{index}: decoded {} picture(s)",
+                    imgs.len()
                 );
             }
-            Ok(None) => println!("frame{index}: hidden reference frame"),
             Err(e) => {
                 eprintln!("frame{index}: decode error: {e}");
                 std::process::exit(1);
