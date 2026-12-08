@@ -15,13 +15,19 @@
 
 pub mod bitreader;
 pub mod compressed;
+pub mod decode;
 pub mod error;
 pub mod header;
+pub mod loopfilter;
+pub mod predict;
 pub mod probs;
 pub mod probs2;
 pub mod tables;
+pub mod tile;
+pub mod transform;
 
 pub use compressed::{parse_compressed_header_intra, CompressedHeader, FrameProbs};
+pub use decode::{decode_frame, Decoded};
 pub use error::{Error, Result};
 pub use header::{
     parse_frame_header, FrameHeader, FrameType, HeaderState, Segmentation,
