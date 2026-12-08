@@ -18,6 +18,8 @@ pub mod compressed;
 pub mod error;
 pub mod header;
 pub mod probs;
+pub mod probs2;
+pub mod tables;
 
 pub use compressed::{parse_compressed_header_intra, CompressedHeader, FrameProbs};
 pub use error::{Error, Result};
