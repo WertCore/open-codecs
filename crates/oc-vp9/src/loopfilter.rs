@@ -25,20 +25,19 @@ fn clip3(lo: i32, hi: i32, x: i32) -> i32 {
 }
 
 #[inline(always)]
-fn sample(planes: &[Vec<i32>; 3], dims: &[(usize, usize); 3], plane: usize, x: i32, y: i32) -> i32 {
-    let (w, h) = dims[plane];
+#[allow(dead_code)]
+fn sample_plane(data: &[i32], w: usize, h: usize, x: i32, y: i32) -> i32 {
     let cx = x.clamp(0, w as i32 - 1) as usize;
     let cy = y.clamp(0, h as i32 - 1) as usize;
-    planes[plane][cy * w + cx]
+    data[cy * w + cx]
 }
 
 #[inline(always)]
-fn set_sample(planes: &mut [Vec<i32>; 3], dims: &[(usize, usize); 3], plane: usize, x: i32, y: i32, v: i32) {
-    let (w, h) = dims[plane];
+fn set_plane(data: &mut [i32], w: usize, h: usize, x: i32, y: i32, v: i32) {
     if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
         return;
     }
-    planes[plane][y as usize * w + x as usize] = v;
+    data[y as usize * w + x as usize] = v;
 }
 
 fn filter4_clamp(value: i32, bit_depth: u8) -> i32 {
@@ -158,12 +157,12 @@ fn gather_line(
 }
 
 fn sample_filtering(
-    planes: &mut [Vec<i32>; 3],
-    dims: &[(usize, usize); 3],
+    data: &mut [i32],
+    pw: usize,
+    ph: usize,
     bit_depth: u8,
     x: i32,
     y: i32,
-    plane: usize,
     limit: i32,
     blimit: i32,
     thresh: i32,
@@ -175,10 +174,9 @@ fn sample_filtering(
     // Gather the samples along the filter direction into a line buffer
     // (index k+8). Only k = -4..=3 are needed for the mask tests and the
     // narrow/wide-8 filters; the rest are fetched lazily below.
-    let (pw, ph) = dims[plane];
     let mut line = [0i32; 17];
     {
-        let pl = &planes[plane];
+        let pl = &data[..];
         gather_line(pl, pw, ph, x, y, dx, &mut line, -4, 3);
     }
     let at = |k: i32| line[(k + 8) as usize];
@@ -210,12 +208,12 @@ fn sample_filtering(
         true
     };
     if filter_size == TX_4X4 || !flat_mask {
-        narrow_filter(planes, dims, bit_depth, x, y, plane, dx, dy, hev_mask, q0, q1, p0, p1);
+        narrow_filter(data, pw, ph, bit_depth, x, y, dx, dy, hev_mask, q0, q1, p0, p1);
         return;
     }
     let flat_mask2 = if filter_size >= TX_16X16 {
         {
-            let pl = &planes[plane];
+            let pl = &data[..];
             gather_line(pl, pw, ph, x, y, dx, &mut line, -8, -5);
             gather_line(pl, pw, ph, x, y, dx, &mut line, 4, 7);
         }
@@ -233,19 +231,19 @@ fn sample_filtering(
         true
     };
     if filter_size == TX_8X8 || !flat_mask2 {
-        wide_filter(planes, dims, x, y, plane, dx, dy, 3, &line);
+        wide_filter(data, pw, ph, x, y, dx, dy, 3, &line);
     } else {
-        wide_filter(planes, dims, x, y, plane, dx, dy, 4, &line);
+        wide_filter(data, pw, ph, x, y, dx, dy, 4, &line);
     }
 }
 
 fn narrow_filter(
-    planes: &mut [Vec<i32>; 3],
-    dims: &[(usize, usize); 3],
+    data: &mut [i32],
+    pw: usize,
+    ph: usize,
     bit_depth: u8,
     x: i32,
     y: i32,
-    plane: usize,
     dx: i32,
     dy: i32,
     hev_mask: bool,
@@ -266,23 +264,23 @@ fn narrow_filter(
     let filter2 = filter4_clamp(filter + 3, bit_depth) >> 3;
     let oq0 = filter4_clamp(qs0 - filter1, bit_depth) + bias;
     let op0 = filter4_clamp(ps0 + filter2, bit_depth) + bias;
-    set_sample(planes, dims, plane, x, y, oq0);
-    set_sample(planes, dims, plane, x - dx, y - dy, op0);
+    set_plane(data, pw, ph, x, y, oq0);
+    set_plane(data, pw, ph, x - dx, y - dy, op0);
     if !hev_mask {
         let f = crate::transform::round2(filter1, 1);
         let oq1 = filter4_clamp(qs1 - f, bit_depth) + bias;
         let op1 = filter4_clamp(ps1 + f, bit_depth) + bias;
-        set_sample(planes, dims, plane, x + dx, y + dy, oq1);
-        set_sample(planes, dims, plane, x - dx * 2, y - dy * 2, op1);
+        set_plane(data, pw, ph, x + dx, y + dy, oq1);
+        set_plane(data, pw, ph, x - dx * 2, y - dy * 2, op1);
     }
 }
 
 fn wide_filter(
-    planes: &mut [Vec<i32>; 3],
-    dims: &[(usize, usize); 3],
+    data: &mut [i32],
+    pw: usize,
+    ph: usize,
     x: i32,
     y: i32,
-    plane: usize,
     dx: i32,
     dy: i32,
     log2_size: u32,
@@ -319,7 +317,7 @@ fn wide_filter(
         f[(i + n) as usize] = crate::transform::round2(t, log2_size);
     }
     for i in -n..n {
-        set_sample(planes, dims, plane, x + dx * i, y + dy * i, f[(i + n) as usize]);
+        set_plane(data, pw, ph, x + dx * i, y + dy * i, f[(i + n) as usize]);
     }
 }
 
@@ -339,14 +337,7 @@ pub fn apply_loop_filter(
     if hdr.loop_filter_level == 0 {
         return;
     }
-    let dims: [(usize, usize); 3] = [
-        (plane_w[0], plane_h[0]),
-        (plane_w[1], plane_h[1]),
-        (plane_w[2], plane_h[2]),
-    ];
     let lookup = lvl_lookup(hdr);
-    let mi_cols = arrays.mi_cols;
-    let mi_rows = arrays.mi_rows;
     let sharpness = hdr.loop_filter_sharpness as i32;
     let shift: u32 = if sharpness > 4 {
         2
@@ -355,154 +346,204 @@ pub fn apply_loop_filter(
     } else {
         0
     };
+    // Planes never read each other's samples, so they filter in parallel
+    // on scoped threads (the per-plane superblock/pass order is unchanged).
+    if plane_w[0] * plane_h[0] >= 1 << 16 {
+        std::thread::scope(|scope| {
+            let datas: Vec<&mut Vec<i32>> = planes.iter_mut().collect();
+            for (plane, data) in datas.into_iter().enumerate() {
+                scope.spawn(move || {
+                    filter_plane(
+                        plane,
+                        data,
+                        plane_w[plane],
+                        plane_h[plane],
+                        hdr,
+                        arrays,
+                        &lookup,
+                        sharpness,
+                        shift,
+                    );
+                });
+            }
+        });
+    } else {
+        for plane in 0..3 {
+            filter_plane(
+                plane,
+                &mut planes[plane],
+                plane_w[plane],
+                plane_h[plane],
+                hdr,
+                arrays,
+                &lookup,
+                sharpness,
+                shift,
+            );
+        }
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn filter_plane(
+    plane: usize,
+    data: &mut Vec<i32>,
+    pw: usize,
+    ph: usize,
+    hdr: &FrameHeader,
+    arrays: &LoopFilterArrays<'_>,
+    lookup: &[[[i32; 2]; 4]; 8],
+    sharpness: i32,
+    shift: u32,
+) {
+    let mi_cols = arrays.mi_cols;
+    let mi_rows = arrays.mi_rows;
+    let (subx, suby) = if plane > 0 {
+        (
+            usize::from(hdr.subsampling_x),
+            usize::from(hdr.subsampling_y),
+        )
+    } else {
+        (0, 0)
+    };
+    let data: &mut [i32] = &mut data[..];
     for row in (0..mi_rows).step_by(8) {
         for col in (0..mi_cols).step_by(8) {
-            for plane in 0..3 {
-                let (subx, suby) = if plane > 0 {
-                    (
-                        usize::from(hdr.subsampling_x),
-                        usize::from(hdr.subsampling_y),
-                    )
+            for pass in 0..2usize {
+                let (dx, dy, sub, edge_len): (i32, i32, usize, usize) = if pass == 0 {
+                    (1, 0, subx, 64 >> suby)
                 } else {
-                    (0, 0)
+                    (0, 1, suby, 64 >> subx)
                 };
-                for pass in 0..2usize {
-                    let (dx, dy, sub, edge_len): (i32, i32, usize, usize) = if pass == 0 {
-                        (1, 0, subx, 64 >> suby)
-                    } else {
-                        (0, 1, suby, 64 >> subx)
-                    };
-                    let mut cached_aidx = usize::MAX;
-                    let mut c_tx_sz = 0usize;
-                    let mut c_skip = false;
-                    let mut c_is_intra = false;
-                    let mut c_block_w_mask = 0usize;
-                    let mut c_block_h_mask = 0usize;
-                    let mut c_lvl = 0i32;
-                    let mut c_limit = 0i32;
-                    let mut c_blimit = 0i32;
-                    let mut c_thresh = 0i32;
-                    for edge in 0..(16 >> sub) {
-                        for i in 0..edge_len {
-                            let (x, y): (i32, i32) = if pass == 0 {
-                                (
-                                    (col * 8 + edge * (4 << subx)) as i32,
-                                    (row * 8 + (i << suby)) as i32,
-                                )
-                            } else {
-                                (
-                                    (col * 8 + (i << subx)) as i32,
-                                    (row * 8 + edge * (4 << suby)) as i32,
-                                )
-                            };
-                            let loop_col = (((x >> 3) as usize) >> subx) << subx;
-                            let loop_row = (((y >> 3) as usize) >> suby) << suby;
-                            if loop_col >= mi_cols || loop_row >= mi_rows {
-                                continue;
-                            }
-                            let aidx = loop_row * mi_cols + loop_col;
-                            if aidx != cached_aidx {
-                                cached_aidx = aidx;
-                                let mi_size = arrays.mi_sizes[aidx] as usize;
-                                let tx_arr = arrays.tx_sizes[aidx] as usize;
-                                c_tx_sz = if plane > 0 {
-                                    if mi_size < BLOCK_8X8 {
+                let mut cached_aidx = usize::MAX;
+                let mut c_tx_sz = 0usize;
+                let mut c_skip = false;
+                let mut c_is_intra = false;
+                let mut c_block_w_mask = 0usize;
+                let mut c_block_h_mask = 0usize;
+                let mut c_lvl = 0i32;
+                let mut c_limit = 0i32;
+                let mut c_blimit = 0i32;
+                let mut c_thresh = 0i32;
+                for edge in 0..(16 >> sub) {
+                    for i in 0..edge_len {
+                        let (x, y): (i32, i32) = if pass == 0 {
+                            (
+                                (col * 8 + edge * (4 << subx)) as i32,
+                                (row * 8 + (i << suby)) as i32,
+                            )
+                        } else {
+                            (
+                                (col * 8 + (i << subx)) as i32,
+                                (row * 8 + edge * (4 << suby)) as i32,
+                            )
+                        };
+                        let loop_col = (((x >> 3) as usize) >> subx) << subx;
+                        let loop_row = (((y >> 3) as usize) >> suby) << suby;
+                        if loop_col >= mi_cols || loop_row >= mi_rows {
+                            continue;
+                        }
+                        let aidx = loop_row * mi_cols + loop_col;
+                        if aidx != cached_aidx {
+                            cached_aidx = aidx;
+                            let mi_size = arrays.mi_sizes[aidx] as usize;
+                            let tx_arr = arrays.tx_sizes[aidx] as usize;
+                            c_tx_sz = if plane > 0 {
+                                if mi_size < BLOCK_8X8 {
+                                    TX_4X4
+                                } else {
+                                    let psz = get_plane_block_size(
+                                        mi_size,
+                                        1,
+                                        hdr.subsampling_x,
+                                        hdr.subsampling_y,
+                                    );
+                                    let max_tx = if psz >= BLOCK_SIZES {
                                         TX_4X4
                                     } else {
-                                        let psz = get_plane_block_size(
-                                            mi_size,
-                                            1,
-                                            hdr.subsampling_x,
-                                            hdr.subsampling_y,
-                                        );
-                                        let max_tx = if psz >= BLOCK_SIZES {
-                                            TX_4X4
-                                        } else {
-                                            MAX_TXSIZE_TABLE_LF[psz]
-                                        };
-                                        tx_arr.min(max_tx)
-                                    }
-                                } else {
-                                    tx_arr
-                                };
-                                let sb_size = if sub == 0 {
-                                    mi_size
-                                } else {
-                                    mi_size.max(BLOCK_16X16)
-                                };
-                                c_block_w_mask =
-                                    (8 * NUM_8X8_BLOCKS_WIDE_LOOKUP[sb_size]) - 1;
-                                c_block_h_mask =
-                                    (8 * NUM_8X8_BLOCKS_HIGH_LOOKUP[sb_size]) - 1;
-                                c_skip = arrays.skips[aidx] != 0;
-                                c_is_intra = arrays.ref_frames[aidx][0] <= INTRA_FRAME;
-                                let seg = arrays.segment_ids[aidx] as usize;
-                                let mode = arrays.y_modes[aidx];
-                                let mode_type =
-                                    usize::from(mode == 10 || mode == 11 || mode == 13);
-                                let refv = arrays.ref_frames[aidx][0].clamp(0, 3) as usize;
-                                c_lvl = lookup[seg][refv][mode_type];
-                                c_limit = if sharpness > 0 {
-                                    clip3(1, 9 - sharpness, c_lvl >> shift)
-                                } else {
-                                    (c_lvl >> shift).max(1)
-                                };
-                                c_blimit = 2 * (c_lvl + 2) + c_limit;
-                                c_thresh = c_lvl >> 4;
-                            }
-                            let tx_sz = c_tx_sz;
-                            let skip = c_skip;
-                            let is_intra = c_is_intra;
-                            let is_block_edge = if pass == 0 {
-                                (x as usize & c_block_w_mask) == 0
+                                        MAX_TXSIZE_TABLE_LF[psz]
+                                    };
+                                    tx_arr.min(max_tx)
+                                }
                             } else {
-                                (y as usize & c_block_h_mask) == 0
+                                tx_arr
                             };
-                            let is_tx_edge = if pass == 1
-                                && subx == 1
-                                && mi_cols % 2 == 1
-                                && edge % 2 == 1
-                                && x + 8 >= (mi_cols * 8) as i32
-                            {
-                                false
+                            let sb_size = if sub == 0 {
+                                mi_size
                             } else {
-                                edge & ((1usize << tx_sz) - 1) == 0
+                                mi_size.max(BLOCK_16X16)
                             };
-                            let is32_edge = edge % 8 == 0;
-                            let on_screen = !(x as usize >= 8 * mi_cols
-                                || y as usize >= 8 * mi_rows
-                                || (pass == 0 && x == 0)
-                                || (pass == 1 && y == 0));
-                            let apply = on_screen
-                                && (is_block_edge || (is_tx_edge && is_intra) || (is_tx_edge && !skip));
-                            if !apply {
-                                continue;
-                            }
-                            let filter_size = filter_size_process(
-                                tx_sz, is32_edge, pass, x, y, subx, suby, mi_cols, mi_rows,
-                            );
-                            if c_lvl <= 0 {
-                                continue;
-                            }
-                            let limit = c_limit;
-                            let blimit = c_blimit;
-                            let thresh = c_thresh;
-                            sample_filtering(
-                                planes,
-                                &dims,
-                                hdr.bit_depth,
-                                x >> subx as i32,
-                                y >> suby as i32,
-                                plane,
-                                limit,
-                                blimit,
-                                thresh,
-                                dx,
-                                dy,
-                                filter_size,
-                            );
+                            c_block_w_mask =
+                                (8 * NUM_8X8_BLOCKS_WIDE_LOOKUP[sb_size]) - 1;
+                            c_block_h_mask =
+                                (8 * NUM_8X8_BLOCKS_HIGH_LOOKUP[sb_size]) - 1;
+                            c_skip = arrays.skips[aidx] != 0;
+                            c_is_intra = arrays.ref_frames[aidx][0] <= INTRA_FRAME;
+                            let seg = arrays.segment_ids[aidx] as usize;
+                            let mode = arrays.y_modes[aidx];
+                            let mode_type =
+                                usize::from(mode == 10 || mode == 11 || mode == 13);
+                            let refv = arrays.ref_frames[aidx][0].clamp(0, 3) as usize;
+                            c_lvl = lookup[seg][refv][mode_type];
+                            c_limit = if sharpness > 0 {
+                                clip3(1, 9 - sharpness, c_lvl >> shift)
+                            } else {
+                                (c_lvl >> shift).max(1)
+                            };
+                            c_blimit = 2 * (c_lvl + 2) + c_limit;
+                            c_thresh = c_lvl >> 4;
                         }
+                        let tx_sz = c_tx_sz;
+                        let skip = c_skip;
+                        let is_intra = c_is_intra;
+                        let is_block_edge = if pass == 0 {
+                            (x as usize & c_block_w_mask) == 0
+                        } else {
+                            (y as usize & c_block_h_mask) == 0
+                        };
+                        let is_tx_edge = if pass == 1
+                            && subx == 1
+                            && mi_cols % 2 == 1
+                            && edge % 2 == 1
+                            && x + 8 >= (mi_cols * 8) as i32
+                        {
+                            false
+                        } else {
+                            edge & ((1usize << tx_sz) - 1) == 0
+                        };
+                        let is32_edge = edge % 8 == 0;
+                        let on_screen = !(x as usize >= 8 * mi_cols
+                            || y as usize >= 8 * mi_rows
+                            || (pass == 0 && x == 0)
+                            || (pass == 1 && y == 0));
+                        let apply = on_screen
+                            && (is_block_edge || (is_tx_edge && is_intra) || (is_tx_edge && !skip));
+                        if !apply {
+                            continue;
+                        }
+                        let filter_size = filter_size_process(
+                            tx_sz, is32_edge, pass, x, y, subx, suby, mi_cols, mi_rows,
+                        );
+                        if c_lvl <= 0 {
+                            continue;
+                        }
+                        let limit = c_limit;
+                        let blimit = c_blimit;
+                        let thresh = c_thresh;
+                        sample_filtering(
+                            data,
+                            pw,
+                            ph,
+                            hdr.bit_depth,
+                            x >> subx as i32,
+                            y >> suby as i32,
+                            limit,
+                            blimit,
+                            thresh,
+                            dx,
+                            dy,
+                            filter_size,
+                        );
                     }
                 }
             }
@@ -514,14 +555,14 @@ pub fn apply_loop_filter(
 mod tests {
     use super::*;
 
-    fn naive_wide(planes: &[Vec<i32>; 3], dims: &[(usize, usize); 3], x: i32, y: i32, dx: i32, dy: i32, log2_size: u32) -> Vec<i32> {
+    fn naive_wide(plane: &[i32], x: i32, y: i32, dx: i32, dy: i32, log2_size: u32) -> Vec<i32> {
         let n = (1i32 << (log2_size - 1)) - 1;
         let mut f = Vec::new();
         for i in -n..n {
-            let mut t = sample(planes, dims, 0, x + dx * i, y + dy * i);
+            let mut t = sample_plane(plane, 32, 32, x + dx * i, y + dy * i);
             for j in -n..=n {
                 let p = (i + j).clamp(-(n + 1), n);
-                t += sample(planes, dims, 0, x + dx * p, y + dy * p);
+                t += sample_plane(plane, 32, 32, x + dx * p, y + dy * p);
             }
             f.push(crate::transform::round2(t, log2_size));
         }
@@ -537,21 +578,20 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             *v = ((seed >> 16) & 0xff) as i32;
         }
-        let dims = [(32usize, 32usize), (32, 32), (32, 32)];
         for &(x, y, dx, dy) in &[(14i32, 10i32, 1i32, 0i32), (11, 16, 0, 1), (12, 13, 1, 0), (20, 18, 0, 1)] {
             for log2_size in [3u32, 4] {
-                let expected = naive_wide(&[plane0.clone(), plane0.clone(), plane0.clone()], &dims, x, y, dx, dy, log2_size);
-                let mut planes = [plane0.clone(), plane0.clone(), plane0.clone()];
+                let expected = naive_wide(&plane0, x, y, dx, dy, log2_size);
+                let mut plane = plane0.clone();
                 let mut line = [0i32; 17];
                 for (idx, slot) in line.iter_mut().enumerate() {
                     let k = idx as i32 - 8;
-                    *slot = sample(&planes, &dims, 0, x + dx * k, y + dy * k);
+                    *slot = sample_plane(&plane, 32, 32, x + dx * k, y + dy * k);
                 }
-                wide_filter(&mut planes, &dims, x, y, 0, dx, dy, log2_size, &line);
+                wide_filter(&mut plane, 32, 32, x, y, dx, dy, log2_size, &line);
                 let n = (1i32 << (log2_size - 1)) - 1;
                 for (idx, &exp) in expected.iter().enumerate() {
                     let i = idx as i32 - n;
-                    let got = sample(&planes, &dims, 0, x + dx * i, y + dy * i);
+                    let got = sample_plane(&plane, 32, 32, x + dx * i, y + dy * i);
                     assert_eq!(
                         got, exp,
                         "log2={log2_size} at x={x} y={y} i={i} expected={expected:?}"
