@@ -222,13 +222,32 @@ impl DecoderState {
             shown = hdr.show_frame;
         }
 
-        // refresh_probs (section 6.1.2): reload context tables, adapt
-        // from this frame's counts, and save back when signalled.
+        // refresh_probs (section 6.1.2): load_probs (all tables except
+        // tx_probs/skip_prob) from the saved context, adapt_coef_probs,
+        // then for inter frames load_probs2 (tx_probs/skip_prob) and
+        // adapt_noncoef_probs; finally save_probs if signalled.
         if !hdr.error_resilient_mode && !hdr.frame_parallel_decoding_mode {
             let saved = self.contexts[ctx_idx].clone();
-            let tx_mode = probs.tx_mode;
-            let mut refreshed = saved.clone();
-            refreshed.tx_mode = tx_mode;
+            let mut refreshed = probs.clone();
+            refreshed.coef_probs = saved.coef_probs;
+            refreshed.partition_probs = saved.partition_probs;
+            refreshed.y_mode_probs = saved.y_mode_probs;
+            refreshed.uv_mode_probs = saved.uv_mode_probs;
+            refreshed.is_inter_prob = saved.is_inter_prob;
+            refreshed.comp_mode_prob = saved.comp_mode_prob;
+            refreshed.comp_ref_prob = saved.comp_ref_prob;
+            refreshed.single_ref_prob = saved.single_ref_prob;
+            refreshed.inter_mode_probs = saved.inter_mode_probs;
+            refreshed.interp_filter_probs = saved.interp_filter_probs;
+            refreshed.mv_joint_probs = saved.mv_joint_probs;
+            refreshed.mv_sign_prob = saved.mv_sign_prob;
+            refreshed.mv_class_probs = saved.mv_class_probs;
+            refreshed.mv_class0_bit_prob = saved.mv_class0_bit_prob;
+            refreshed.mv_bits_prob = saved.mv_bits_prob;
+            refreshed.mv_class0_fr_probs = saved.mv_class0_fr_probs;
+            refreshed.mv_class0_hp_prob = saved.mv_class0_hp_prob;
+            refreshed.mv_fr_probs = saved.mv_fr_probs;
+            refreshed.mv_hp_prob = saved.mv_hp_prob;
             adapt_coef_probs(
                 &mut refreshed,
                 &counts,
