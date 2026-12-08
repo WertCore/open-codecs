@@ -64,6 +64,7 @@ name = "oc-hevc-enc"
 version = "0.1.0"
 dependencies = [
  "oc-hevc",
+ "oc-mp4",
 ]
 
 [[package]]
