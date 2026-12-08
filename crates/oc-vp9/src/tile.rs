@@ -46,9 +46,6 @@ const INTRA_MODE_TREE: [i32; 18] = [
 const TX_SIZE_8_TREE: [i32; 2] = [-0, -1];
 const TX_SIZE_16_TREE: [i32; 4] = [-0, 2, -1, -2];
 const TX_SIZE_32_TREE: [i32; 6] = [-0, 2, -1, 4, -2, -3];
-const TOKEN_TREE: [i32; 20] = [
-    -0, 2, -1, 4, 6, 10, -2, 8, -3, -4, 12, 14, -5, -6, 16, 18, -7, -8, -9, -10,
-];
 const INTER_MODE_TREE_TILE: [i32; 6] = [-2, 2, -0, 4, -1, -3];
 const INTERP_FILTER_TREE_TILE: [i32; 4] = [-0, 2, -1, -2];
 const MV_JOINT_TREE_TILE: [i32; 6] = [-0, 2, -1, 4, -2, -3];
@@ -129,6 +126,44 @@ fn pareto(node: i32, prob: u8) -> u32 {
     } else {
         (v + PARETO_TABLE[x + 1][(node - 2) as usize] as u32) >> 1
     }
+}
+
+/// Unrolled token-tree decode (section 9.3.1 `token_tree`) with the
+/// section 9.3.2 pareto probabilities; identical reads to `tree_decode`
+/// over `TOKEN_TREE` with prob `pareto(node, cp[min(2, 1+node)])`.
+#[inline]
+fn decode_token(dec: &mut BoolDecoder<'_>, cp: &[u8; 3]) -> Result<usize> {
+    if dec.read_bool(cp[1] as u32)? == 0 {
+        return Ok(0);
+    }
+    if dec.read_bool(cp[2] as u32)? == 0 {
+        return Ok(1);
+    }
+    if dec.read_bool(pareto(2, cp[2]))? == 0 {
+        if dec.read_bool(pareto(3, cp[2]))? == 0 {
+            return Ok(2);
+        }
+        if dec.read_bool(pareto(4, cp[2]))? == 0 {
+            return Ok(3);
+        }
+        return Ok(4);
+    }
+    if dec.read_bool(pareto(5, cp[2]))? == 0 {
+        if dec.read_bool(pareto(6, cp[2]))? == 0 {
+            return Ok(5);
+        }
+        return Ok(6);
+    }
+    if dec.read_bool(pareto(7, cp[2]))? == 0 {
+        if dec.read_bool(pareto(8, cp[2]))? == 0 {
+            return Ok(7);
+        }
+        return Ok(8);
+    }
+    if dec.read_bool(pareto(9, cp[2]))? == 0 {
+        return Ok(9);
+    }
+    Ok(10)
 }
 
 /// A stored reference frame: post-loop-filter planes at MI-padded
@@ -2194,7 +2229,7 @@ impl<'a> TileDecoder<'a> {
             if check_eob {
                 let p = self.probs.coef_probs[tx_sz][usize::from(plane > 0)][is_inter][band]
                     [ctx][0] as u32;
-                let more = tree_decode(dec, &BINARY_TREE, |_| Ok(p))?;
+                let more = dec.read_bool(p)? as i32;
                 self.counts.more_coefs[tx_sz][usize::from(plane > 0)][is_inter][band][ctx]
                     [more as usize] += 1;
                 if more == 0 {
@@ -2202,9 +2237,7 @@ impl<'a> TileDecoder<'a> {
                 }
             }
             let cp = &self.probs.coef_probs[tx_sz][usize::from(plane > 0)][is_inter][band][ctx];
-            let token = tree_decode(dec, &TOKEN_TREE, |node| {
-                Ok(pareto(node, cp[(1 + node).min(2) as usize]))
-            })? as usize;
+            let token = decode_token(dec, cp)?;
             self.counts.token[tx_sz][usize::from(plane > 0)][is_inter][band][ctx]
                 [token.min(2)] += 1;
             self.token_cache[pos] = ENERGY_CLASS[token] as u8;
