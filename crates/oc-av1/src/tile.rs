@@ -8893,13 +8893,34 @@ const SGR_A2_TABLE: [i32; 255] = {
             let sx = (x as i32 + p * dx as i32) as usize;
             line[k] = self.sample(plane, sy, sx);
         }
+        // Prefix sums turn each output's 2n+1-tap convolution (with the
+        // central taps weighted 2 and edge replication from clamping)
+        // into O(1) range sums: base weight-1 window + central extra +
+        // replicated end taps carrying their full weights.
+        let mut pref = [0i32; 17];
+        for k in 0..(2 * n + 2) as usize {
+            pref[k + 1] = pref[k] + line[k];
+        }
+        let range_sum = |pref: &[i32; 17], a: i32, b: i32, n: i32| -> i32 {
+            pref[(b + n + 2) as usize] - pref[(a + n + 1) as usize]
+        };
+        let mut wpref = [0i32; 14];
+        for (k, j) in (-n..=n).enumerate() {
+            wpref[k + 1] = wpref[k] + if j.abs() <= n2 { 2 } else { 1 };
+        }
         let mut f = [0i32; 16];
         for i in -n..n {
-            let mut t = 0i32;
-            for j in -n..=n {
-                let p = clip3(-(n + 1), n, i + j);
-                let tap = if j.abs() <= n2 { 2 } else { 1 };
-                t += line[(p + n + 1) as usize] * tap;
+            let mut t = range_sum(&pref, (i - n).max(-(n + 1)), (i + n).min(n), n);
+            t += range_sum(&pref, (i - n2).max(-(n + 1)), (i + n2).min(n), n);
+            let low_j_hi = -(n + 2) - i;
+            if low_j_hi >= -n {
+                let wsum = wpref[(low_j_hi + n + 1) as usize];
+                t += wsum * line[0];
+            }
+            let high_j_lo = n + 1 - i;
+            if high_j_lo <= n {
+                let wsum = wpref[(2 * n + 1) as usize] - wpref[(high_j_lo + n) as usize];
+                t += wsum * line[(2 * n + 1) as usize];
             }
             f[(i + n) as usize] = round2(t, log2_size);
         }
