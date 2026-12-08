@@ -15,8 +15,10 @@ name = "oc-cli"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
+ "oc-codecs",
  "oc-heif",
  "oc-hevc",
+ "oc-media",
  "oc-mp3",
  "oc-mp4",
  "oc-wav",
@@ -26,6 +28,7 @@ dependencies = [
 name = "oc-codecs"
 version = "0.1.0"
 dependencies = [
+ "oc-av1",
  "oc-hevc",
  "oc-media",
  "oc-mp4",

@@ -181,6 +181,8 @@ pub struct SampleEntry {
     pub height: u16,
     pub hvc_c: Option<HvcC>,
     pub avc_c: Option<Vec<u8>>,
+    /// Raw `av1C` configuration record payload of an `av01` entry.
+    pub av1_c: Option<Vec<u8>>,
     pub colr: Option<String>,
     pub pasp: Option<(u32, u32)>,
     pub btrt: Option<(u32, u32, u32)>,
@@ -225,6 +227,7 @@ impl SampleEntry {
             match &typ {
                 b"hvcC" => entry.hvc_c = HvcC::parse(payload).ok(),
                 b"avcC" => entry.avc_c = Some(payload.to_vec()),
+                b"av1C" => entry.av1_c = Some(payload.to_vec()),
                 b"colr" => {
                     if payload.len() >= 4 {
                         let kind = fourcc(&[payload[0], payload[1], payload[2], payload[3]]);

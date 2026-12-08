@@ -16,5 +16,6 @@ path = "src/bin/occodecs.rs"
 
 [dependencies]
 oc-hevc = { path = "../oc-hevc" }
+oc-av1 = { path = "../oc-av1" }
 oc-mp4 = { path = "../oc-mp4" }
 oc-media = { path = "../oc-media" }

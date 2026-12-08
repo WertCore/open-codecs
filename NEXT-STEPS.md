@@ -40,6 +40,15 @@ branches where the change is invasive, and merge when the suite is green.
 * `crates/oc-hevc` — HEVC decoder: CABAC, intra/inter prediction, transforms,
   deblocking and SAO. Main and Main 10 at 4:2:0, 4:2:2 and 4:4:4, WPP and
   tiles all decode bit-exactly.
+* `crates/oc-av1` — AV1 decoder: entropy decoding, intra/inter prediction
+  (compound, wedge, interintra, intra block copy, global/warped motion, OBMC),
+  transforms, loop filter, CDEF, loop restoration, film grain, superres and
+  segmentation. Bit-exact vs dav1d across the intra/inter corpus, with SIMD
+  acceleration and parallel multi-tile decoding. Registered in `oc-codecs`
+  (so DirectShow, MFT and installers pick it up) and decoded by `ocav1decode`
+  from `.obu` streams and MP4 `av01` tracks (`oc-mp4` now surfaces the `av1C`
+  record). One known gap: no encoder here emits superres inter streams, so
+  that path is validated against spliced streams rather than a genuine one.
 * `crates/oc-mp4` — MP4/ISOBMFF demuxer.
 * `crates/oc-cli` — `ocdecode`, `ocprobe`, `ocpsdump`, `ocbitdump`,
   `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`
@@ -251,7 +260,8 @@ New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
-Still to do: AV1 or VP9 next. Reuse the CABAC arithmetic coder where the syntax
+AV1 is done (`crates/oc-av1`, above, merged and wired into the registry).
+VP9 is next. Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
 
