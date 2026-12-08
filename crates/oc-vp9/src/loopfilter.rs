@@ -377,10 +377,15 @@ pub fn apply_loop_filter(
                                         hdr.subsampling_x,
                                         hdr.subsampling_y,
                                     );
-                                    let max_tx = [
-                                        TX_4X4, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_8X8, TX_16X16,
-                                        TX_16X16, TX_16X16, TX_32X32, TX_32X32, TX_32X32, TX_32X32,
-                                    ][psz];
+                                    let max_tx = if psz >= BLOCK_SIZES {
+                                        TX_4X4
+                                    } else {
+                                        [
+                                            TX_4X4, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_8X8,
+                                            TX_16X16, TX_16X16, TX_16X16, TX_32X32, TX_32X32,
+                                            TX_32X32, TX_32X32,
+                                        ][psz]
+                                    };
                                     tx_arr.min(max_tx)
                                 }
                             } else {

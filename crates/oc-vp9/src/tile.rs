@@ -1911,6 +1911,9 @@ impl<'a> TileDecoder<'a> {
             TX_4X4
         } else {
             let plane_sz = get_plane_block_size(self.mi_size, 1, self.hdr.subsampling_x, self.hdr.subsampling_y);
+            if plane_sz >= BLOCK_SIZES {
+                return TX_4X4;
+            }
             self.tx_size.min(MAX_TXSIZE_LOOKUP[plane_sz])
         }
     }
@@ -2146,6 +2149,11 @@ impl<'a> TileDecoder<'a> {
                 self.tx_size
             };
             let plane_sz = get_plane_block_size(bsize, plane, self.hdr.subsampling_x, self.hdr.subsampling_y);
+            if plane_sz >= BLOCK_SIZES {
+                return Err(Error::Invalid(
+                    "plane block size invalid for this subsampling",
+                ));
+            }
             let num4x4w = NUM_4X4_BLOCKS_WIDE_LOOKUP[plane_sz];
             let num4x4h = NUM_4X4_BLOCKS_HIGH_LOOKUP[plane_sz];
             let step = 1usize << tx_sz;
