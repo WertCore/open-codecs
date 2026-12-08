@@ -179,6 +179,43 @@ fn filter_flag(n: usize, mode: u8) -> bool {
     }
 }
 
+/// Store 8 clamped i32 lanes as u16 (AVX2 shuffle pack, identical to
+/// per-sample `clamp(0, max) as u16` for in-range results).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn store8_u16_avx2(
+    v: std::arch::x86_64::__m256i,
+    maxv: std::arch::x86_64::__m256i,
+    dst: *mut u16,
+) {
+    use std::arch::x86_64::*;
+    let v = _mm256_max_epi32(_mm256_setzero_si256(), _mm256_min_epi32(v, maxv));
+    let shuf = _mm256_setr_epi8(
+        0, 1, 4, 5, 8, 9, 12, 13, -128, -128, -128, -128, -128, -128, -128, -128,
+        0, 1, 4, 5, 8, 9, 12, 13, -128, -128, -128, -128, -128, -128, -128, -128,
+    );
+    let packed = _mm256_shuffle_epi8(v, shuf);
+    let compact = _mm256_permute4x64_epi64(packed, 0b00_00_10_00);
+    _mm_storeu_si128(dst as *mut __m128i, _mm256_castsi256_si128(compact));
+}
+
+/// Fill a slice with one u16 value (AVX2 stores, scalar tail).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_u16_avx2(out: &mut [u16], val: u16) {
+    use std::arch::x86_64::*;
+    let v = _mm256_set1_epi16(val as i16);
+    let mut c = 0usize;
+    while c + 16 <= out.len() {
+        _mm256_storeu_si256(out.as_mut_ptr().add(c) as *mut __m256i, v);
+        c += 16;
+    }
+    while c < out.len() {
+        out[c] = val;
+        c += 1;
+    }
+}
+
 /// Predicts one square transform block of `n` component samples at (x, y).
 #[allow(clippy::too_many_arguments)]
 pub fn predict(
@@ -211,6 +248,11 @@ pub fn predict(
     let mut out_buf = [0u16; 32 * 32];
     let out = &mut out_buf[..n * n];
     let max = (1i32 << bd) - 1;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    let _ = use_avx2;
     #[inline(always)]
     fn clip_to(v: i32, max: i32) -> u16 {
         v.clamp(0, max) as u16
@@ -220,7 +262,72 @@ pub fn predict(
         0 => {
             let log2 = n.trailing_zeros();
             for yy in 0..n {
-                for xx in 0..n {
+                let mut xx = 0usize;
+                while xx < n {
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 && xx + 8 <= n {
+                        use std::arch::x86_64::*;
+                        // SAFETY: chunk indices stay inside the border
+                        // array (xx+7 < n <= 2n from off), out row in range.
+                        unsafe {
+                            let lft = _mm256_set1_epi32(border[off - 1 - yy]);
+                            let rgt = _mm256_set1_epi32(border[off + 1 + n]);
+                            let a1 = _mm256_set_epi32(
+                                (n - 8 - xx) as i32,
+                                (n - 7 - xx) as i32,
+                                (n - 6 - xx) as i32,
+                                (n - 5 - xx) as i32,
+                                (n - 4 - xx) as i32,
+                                (n - 3 - xx) as i32,
+                                (n - 2 - xx) as i32,
+                                (n - 1 - xx) as i32,
+                            );
+                            let a2 = _mm256_set_epi32(
+                                (xx + 8) as i32,
+                                (xx + 7) as i32,
+                                (xx + 6) as i32,
+                                (xx + 5) as i32,
+                                (xx + 4) as i32,
+                                (xx + 3) as i32,
+                                (xx + 2) as i32,
+                                (xx + 1) as i32,
+                            );
+                            let top = _mm256_loadu_si256(
+                                border.as_ptr().add(off + 1 + xx) as *const __m256i,
+                            );
+                            let bot = _mm256_set1_epi32(border[off - 1 - n]);
+                            let v = _mm256_add_epi32(
+                                _mm256_add_epi32(
+                                    _mm256_mullo_epi32(a1, lft),
+                                    _mm256_mullo_epi32(a2, rgt),
+                                ),
+                                _mm256_add_epi32(
+                                    _mm256_add_epi32(
+                                        _mm256_mullo_epi32(
+                                            _mm256_set1_epi32((n - 1 - yy) as i32),
+                                            top,
+                                        ),
+                                        _mm256_mullo_epi32(
+                                            _mm256_set1_epi32((yy + 1) as i32),
+                                            bot,
+                                        ),
+                                    ),
+                                    _mm256_set1_epi32(n as i32),
+                                ),
+                            );
+                            let v = _mm256_srav_epi32(
+                                v,
+                                _mm256_set1_epi32((log2 + 1) as i32),
+                            );
+                            store8_u16_avx2(
+                                v,
+                                _mm256_set1_epi32(max),
+                                out.as_mut_ptr().add(yy * n + xx),
+                            );
+                        }
+                        xx += 8;
+                        continue;
+                    }
                     let v = ((n - 1 - xx) as i32 * border[off - 1 - yy]
                         + (xx + 1) as i32 * border[off + 1 + n]
                         + (n - 1 - yy) as i32 * border[off + 1 + xx]
@@ -228,6 +335,7 @@ pub fn predict(
                         + n as i32)
                         >> (log2 + 1);
                     out[yy * n + xx] = clip_to(v, max);
+                    xx += 1;
                 }
             }
         }
@@ -238,8 +346,19 @@ pub fn predict(
                 dc += border[off - i - 1];
             }
             dc = (dc + n as i32) >> (n.trailing_zeros() + 1);
+            let dc16 = clip_to(dc, max);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // SAFETY: AVX2 checked; whole-slice helpers.
+                unsafe { fill_u16_avx2(out, dc16) }
+            } else {
+                for v in out.iter_mut() {
+                    *v = dc16;
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for v in out.iter_mut() {
-                *v = clip_to(dc, max);
+                *v = dc16;
             }
             if c == 0 && n < 32 {
                 out[0] = clip_to((border[off - 1] + 2 * dc + border[off + 1] + 2) >> 2, max);
@@ -274,9 +393,56 @@ pub fn predict(
                     }
                 }
                 for yy in 0..n {
-                    for xx in 0..n {
-                        let i_idx = ((yy as i32 + 1) * angle) >> 5;
-                        let i_fact = ((yy as i32 + 1) * angle) & 31;
+                    let i_idx = ((yy as i32 + 1) * angle) >> 5;
+                    let i_fact = ((yy as i32 + 1) * angle) & 31;
+                    let mut xx = 0usize;
+                    while xx < n {
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2
+                            && xx + 8 <= n
+                            && off as i32 + xx as i32 + i_idx >= 0
+                            && (off as i32 + xx as i32 + i_idx + 9) < reference.len() as i32
+                        {
+                            use std::arch::x86_64::*;
+                            let base = off as i32 + xx as i32 + i_idx;
+                            // SAFETY: chunk indices checked above against
+                            // the reference slice bounds.
+                            unsafe {
+                                let r1 = _mm256_loadu_si256(
+                                    reference.as_ptr().add(base as usize + 1) as *const __m256i,
+                                );
+                                let v = if i_fact != 0 {
+                                    let r2 = _mm256_loadu_si256(
+                                        reference.as_ptr().add(base as usize + 2)
+                                            as *const __m256i,
+                                    );
+                                    let a = _mm256_mullo_epi32(
+                                        _mm256_set1_epi32(32 - i_fact),
+                                        r1,
+                                    );
+                                    let b = _mm256_mullo_epi32(
+                                        _mm256_set1_epi32(i_fact),
+                                        r2,
+                                    );
+                                    _mm256_srai_epi32(
+                                        _mm256_add_epi32(
+                                            _mm256_add_epi32(a, b),
+                                            _mm256_set1_epi32(16),
+                                        ),
+                                        5,
+                                    )
+                                } else {
+                                    r1
+                                };
+                                store8_u16_avx2(
+                                    v,
+                                    _mm256_set1_epi32(max),
+                                    out.as_mut_ptr().add(yy * n + xx),
+                                );
+                            }
+                            xx += 8;
+                            continue;
+                        }
                         let base = off as i32 + xx as i32 + i_idx;
                         let v = if i_fact != 0 {
                             ((32 - i_fact) * reference[(base + 1) as usize]
@@ -287,6 +453,7 @@ pub fn predict(
                             reference[(base + 1) as usize]
                         };
                         out[yy * n + xx] = clip_to(v, max);
+                        xx += 1;
                     }
                 }
                 if m == 26 && c == 0 && n < 32 && !disable_boundary_filter {
@@ -312,10 +479,61 @@ pub fn predict(
                         reference[off + i] = border[off - i];
                     }
                 }
-                for yy in 0..n {
-                    for xx in 0..n {
-                        let i_idx = ((xx as i32 + 1) * angle) >> 5;
-                        let i_fact = ((xx as i32 + 1) * angle) & 31;
+                for xx in 0..n {
+                    let i_idx = ((xx as i32 + 1) * angle) >> 5;
+                    let i_fact = ((xx as i32 + 1) * angle) & 31;
+                    let mut yy = 0usize;
+                    while yy < n {
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2
+                            && yy + 8 <= n
+                            && (off as i32 + i_idx + 1) >= 0
+                            && (off as i32 + i_idx + 9) < reference.len() as i32
+                        {
+                            use std::arch::x86_64::*;
+                            let base0 = off as i32 + i_idx + yy as i32;
+                            // SAFETY: chunk indices checked above against
+                            // the reference slice bounds.
+                            unsafe {
+                                let r1 = _mm256_loadu_si256(
+                                    reference.as_ptr().add(base0 as usize + 1) as *const __m256i,
+                                );
+                                let v = if i_fact != 0 {
+                                    let r2 = _mm256_loadu_si256(
+                                        reference.as_ptr().add(base0 as usize + 2)
+                                            as *const __m256i,
+                                    );
+                                    let a = _mm256_mullo_epi32(
+                                        _mm256_set1_epi32(32 - i_fact),
+                                        r1,
+                                    );
+                                    let b = _mm256_mullo_epi32(
+                                        _mm256_set1_epi32(i_fact),
+                                        r2,
+                                    );
+                                    _mm256_srai_epi32(
+                                        _mm256_add_epi32(
+                                            _mm256_add_epi32(a, b),
+                                            _mm256_set1_epi32(16),
+                                        ),
+                                        5,
+                                    )
+                                } else {
+                                    r1
+                                };
+                                let mut tmp = [0u16; 8];
+                                store8_u16_avx2(
+                                    v,
+                                    _mm256_set1_epi32(max),
+                                    tmp.as_mut_ptr(),
+                                );
+                                for lane in 0..8 {
+                                    out[(yy + lane) * n + xx] = tmp[lane];
+                                }
+                            }
+                            yy += 8;
+                            continue;
+                        }
                         let base = off as i32 + yy as i32 + i_idx;
                         let v = if i_fact != 0 {
                             ((32 - i_fact) * reference[(base + 1) as usize]
@@ -326,6 +544,7 @@ pub fn predict(
                             reference[(base + 1) as usize]
                         };
                         out[yy * n + xx] = clip_to(v, max);
+                        yy += 1;
                     }
                 }
                 if m == 10 && c == 0 && n < 32 && !disable_boundary_filter {
