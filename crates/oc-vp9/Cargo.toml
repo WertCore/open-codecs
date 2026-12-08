@@ -1,0 +1,11 @@
+[package]
+name = "oc-vp9"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free VP9 bitstream parser and decoder (in progress)"
+
+[lib]
+name = "oc_vp9"
+path = "src/lib.rs"
