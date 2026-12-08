@@ -296,9 +296,12 @@ noise is ±20% run to run) after byte-state bool decoding, unrolled
 token-tree decoding, LF prefix-sum wide filters with lazy line
 gathers, plane-parallel execution, AVX2 motion compensation and
 loop-filter chunks (both passes), and parallel multi-tile decoding
-(band-parallel with snapshot forks; ~1.3x vs FFmpeg on the 2x2-tile
-720p stream). The remaining lever is reducing parallel-tile fork
-clone overhead. Reuse the CABAC arithmetic coder where the syntax
+(band-parallel with shared frame buffers: forks write disjoint tile
+rectangles into Arc-shared planes and mode arrays instead of cloning
+the frame per tile).  On the 2x2-tile 720p stream that took the tiled
+case from ~1.3x slower than FFmpeg to faster than FFmpeg (0.56s vs
+0.66s minimum wall time for 30 frames, same box, interleaved runs).
+Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
 
