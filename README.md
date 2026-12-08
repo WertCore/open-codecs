@@ -44,7 +44,7 @@ These rules are non-negotiable for all current and future codecs.
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1` items, `grid`, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB output to PNG/PPM, built on `oc-hevc`; no external codec libraries |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres and segmentation; bit exact vs dav1d across the corpus, panic-free on corrupt streams. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu` and MP4 `av01`) |
-| VP9 decoder | Not started |
+| VP9 decoder (`oc-vp9`) | In progress: section 9.2 boolean decoder and the full uncompressed-header parser (keyframe and inter frames, colour/frame-size/tile/quant/segmentation syntax), validated against libvpx streams; compressed-header probability updates and tile reconstruction are next |
 
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
