@@ -22,7 +22,8 @@ pub struct Decoded {
 }
 
 fn pack(stored: &StoredFrame) -> Decoded {
-    let max_val = (1i32 << stored.bit_depth) - 1;
+    // Stored planes are already clamped to [0, 2^bit_depth) by every
+    // reconstruction path, so the narrowing cast needs no per-sample clamp.
     let mut planes: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for plane in 0..3 {
         let (subx, suby) = if plane > 0 {
@@ -43,7 +44,7 @@ fn pack(stored: &StoredFrame) -> Decoded {
                 .iter_mut()
                 .zip(stored.planes[plane][src..src + pw].iter())
             {
-                *dst = v.clamp(0, max_val) as u16;
+                *dst = v as u16;
             }
         }
         planes[plane] = packed;

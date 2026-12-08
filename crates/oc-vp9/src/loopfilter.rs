@@ -132,6 +132,31 @@ fn filter_size_process(
     base
 }
 
+/// Gather samples for k in `k0..=k1` along the filter direction into the
+/// line buffer (slot k+8), clamping to the plane bounds.
+#[inline]
+fn gather_line(
+    pl: &[i32],
+    pw: usize,
+    ph: usize,
+    x: i32,
+    y: i32,
+    dx: i32,
+    line: &mut [i32; 17],
+    k0: i32,
+    k1: i32,
+) {
+    for k in k0..=k1 {
+        line[(k + 8) as usize] = if dx == 1 {
+            let row_base = y.clamp(0, ph as i32 - 1) as usize * pw;
+            pl[row_base + (x + k).clamp(0, pw as i32 - 1) as usize]
+        } else {
+            let xx = x.clamp(0, pw as i32 - 1) as usize;
+            pl[(y + k).clamp(0, ph as i32 - 1) as usize * pw + xx]
+        };
+    }
+}
+
 fn sample_filtering(
     planes: &mut [Vec<i32>; 3],
     dims: &[(usize, usize); 3],
@@ -147,23 +172,14 @@ fn sample_filtering(
     filter_size: usize,
 ) {
     let bd_shift = bit_depth as i32 - 8;
-    // Gather the 17 samples along the filter direction once (k = -8..=8);
-    // the mask tests and both filters below read from this line buffer.
+    // Gather the samples along the filter direction into a line buffer
+    // (index k+8). Only k = -4..=3 are needed for the mask tests and the
+    // narrow/wide-8 filters; the rest are fetched lazily below.
     let (pw, ph) = dims[plane];
-    let pl = &planes[plane];
     let mut line = [0i32; 17];
-    if dx == 1 {
-        let row_base = y.clamp(0, ph as i32 - 1) as usize * pw;
-        for (idx, slot) in line.iter_mut().enumerate() {
-            let k = idx as i32 - 8;
-            *slot = pl[row_base + (x + k).clamp(0, pw as i32 - 1) as usize];
-        }
-    } else {
-        let xx = x.clamp(0, pw as i32 - 1) as usize;
-        for (idx, slot) in line.iter_mut().enumerate() {
-            let k = idx as i32 - 8;
-            *slot = pl[(y + k).clamp(0, ph as i32 - 1) as usize * pw + xx];
-        }
+    {
+        let pl = &planes[plane];
+        gather_line(pl, pw, ph, x, y, dx, &mut line, -4, 3);
     }
     let at = |k: i32| line[(k + 8) as usize];
     let (q0, q1, q2, q3) = (at(0), at(1), at(2), at(3));
@@ -193,9 +209,18 @@ fn sample_filtering(
     } else {
         true
     };
+    if filter_size == TX_4X4 || !flat_mask {
+        narrow_filter(planes, dims, bit_depth, x, y, plane, dx, dy, hev_mask, q0, q1, p0, p1);
+        return;
+    }
     let flat_mask2 = if filter_size >= TX_16X16 {
-        let (q4, q5, q6, q7) = (at(4), at(5), at(6), at(7));
-        let (p4, p5, p6, p7) = (at(-5), at(-6), at(-7), at(-8));
+        {
+            let pl = &planes[plane];
+            gather_line(pl, pw, ph, x, y, dx, &mut line, -8, -5);
+            gather_line(pl, pw, ph, x, y, dx, &mut line, 4, 7);
+        }
+        let (q4, q5, q6, q7) = (line[12], line[13], line[14], line[15]);
+        let (p4, p5, p6, p7) = (line[3], line[2], line[1], line[0]);
         !((p7 - p0).abs() > threshold_bd
             || (q7 - q0).abs() > threshold_bd
             || (p6 - p0).abs() > threshold_bd
@@ -207,10 +232,7 @@ fn sample_filtering(
     } else {
         true
     };
-
-    if filter_size == TX_4X4 || !flat_mask {
-        narrow_filter(planes, dims, bit_depth, x, y, plane, dx, dy, hev_mask, q0, q1, p0, p1);
-    } else if filter_size == TX_8X8 || !flat_mask2 {
+    if filter_size == TX_8X8 || !flat_mask2 {
         wide_filter(planes, dims, x, y, plane, dx, dy, 3, &line);
     } else {
         wide_filter(planes, dims, x, y, plane, dx, dy, 4, &line);
