@@ -44,7 +44,7 @@ These rules are non-negotiable for all current and future codecs.
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1` items, `grid`, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB output to PNG/PPM, built on `oc-hevc`; no external codec libraries |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres and segmentation; bit exact vs dav1d across the corpus, panic-free on corrupt streams. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu` and MP4 `av01`) |
-| VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). Scalar/AVX2-MC speed is ~2.4x slower than FFmpeg on the 720p test stream; SIMD loop filtering is the remaining lever |
+| VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
 
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -356,6 +356,14 @@ largest single win was the 32-point inverse transform (128 ms to 10 ms),
 which was running 65,536 `i64` multiply-accumulates per block when an `i32`
 accumulator provably suffices.
 
+The AVX2 motion-compensation and intra-prediction kernels landed after
+that table. Measured on the 4K Main 10 clip in `.scratch/apptest`
+(first 10 pictures, `ocdecode --stats`, release build): parse
+119.2 ms → 105.3 ms per picture, total 130.2 ms → 116.8 ms, with
+byte-identical output between the two builds. On the 720p mixed clip
+used for the MC work the effect is larger because it is inter-heavy:
+parse 28.7 ms → 13.8 ms per picture, total 33.5 ms → 18.9 ms.
+
 Deblocking and SAO are now threaded. Deblocking splits the picture into
 8-luma-row bands and runs two passes (all vertical edges, then all
 horizontal) with `thread::scope` as the barrier, because a horizontal edge
@@ -382,9 +390,7 @@ and keeps RPS entries that only later pictures use.
 
 Features that currently return `Unsupported` rather than decoding wrongly:
 
-* PCM sample coding
 * monochrome (4:0:0) video
-* separate colour planes
 * the multilayer, 3D and screen content PPS extensions
 * cross-component prediction and the chroma QP offset list from the PPS range
   extension: both are parsed, and rejected by name rather than ignored
@@ -396,10 +402,13 @@ Features that currently return `Unsupported` rather than decoding wrongly:
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 
-Also missing: an encoder, a GPU backend, and SIMD for intra angular
-prediction and the 8-tap motion compensation interpolation. Parsing and
-reconstruction now dominate the profile (~78 % of the time), so the next
-wins are there rather than in the filters.
+Also missing: an encoder and a GPU backend. The two remaining hot spots,
+intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
+(intra gated to blocks of 16+ samples where chunk dispatch measured
+neutral-to-slower below that), and on the 4K Main 10 clip below parsing and
+reconstruction still dominate the profile (~90 % of the time, mostly CABAC
+entropy work on this clip), so gains there come from the entropy loop
+rather than the filters.
 
 ## Licence
 
