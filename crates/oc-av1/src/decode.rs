@@ -9,7 +9,7 @@ use crate::tile::{Decoded, RefFrameData, TileDecoder};
 /// Decoder state carried across frames: reference frame buffers and their
 /// order hints (section 5.5 / frame header processing state).
 pub struct DecoderState {
-    refs: [Option<std::rc::Rc<RefFrameData>>; NUM_REF_FRAMES],
+    refs: [Option<std::sync::Arc<RefFrameData>>; NUM_REF_FRAMES],
     ref_order_hint: [u32; NUM_REF_FRAMES],
     display: Vec<Option<Decoded>>,
 }
@@ -64,7 +64,7 @@ impl DecoderState {
     }
 
     fn store_frame(&mut self, hdr: &FrameHeader, data: RefFrameData) {
-        let rc = std::rc::Rc::new(data);
+        let rc = std::sync::Arc::new(data);
         for i in 0..NUM_REF_FRAMES {
             if hdr.refresh_frame_flags & (1u8 << i) != 0 {
                 self.refs[i] = Some(rc.clone());
@@ -73,8 +73,8 @@ impl DecoderState {
         }
     }
 
-    fn refs_for_frame(&self, hdr: &FrameHeader) -> Vec<Option<std::rc::Rc<RefFrameData>>> {
-        let mut out: Vec<Option<std::rc::Rc<RefFrameData>>> =
+    fn refs_for_frame(&self, hdr: &FrameHeader) -> Vec<Option<std::sync::Arc<RefFrameData>>> {
+        let mut out: Vec<Option<std::sync::Arc<RefFrameData>>> =
             (0..NUM_REF_FRAMES).map(|_| None).collect();
         for &slot in &hdr.ref_frame_idx {
             let s = slot as usize;
@@ -101,6 +101,56 @@ pub fn decode_frame(
 ) -> Result<Decoded> {
     let mut state = DecoderState::new();
     decode_frame_with_state(seq, hdr, frame_payload, &mut state)
+}
+
+/// Decode all tiles of a frame in parallel scoped threads (one decoder
+/// per tile). Outlined so its large stack frame does not inflate the
+/// caller's.
+#[inline(never)]
+fn decode_tiles_parallel<'a>(
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    tile_slices: &[&'a [u8]],
+    tg_start: usize,
+    refs: &[Option<std::sync::Arc<RefFrameData>>],
+) -> Result<Vec<Box<TileDecoder<'a>>>> {
+    let num_tiles = tile_slices.len();
+    let results: Vec<Result<Box<TileDecoder<'a>>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(num_tiles);
+        for (i, slice) in tile_slices.iter().enumerate() {
+            let tile_num = tg_start + i;
+            let tile_col = tile_num % hdr.tile_cols;
+            let tile_row = tile_num / hdr.tile_cols;
+            let (mc0, mc1) = (
+                hdr.mi_col_starts[tile_col],
+                hdr.mi_col_starts[tile_col + 1],
+            );
+            let (mr0, mr1) = (
+                hdr.mi_row_starts[tile_row],
+                hdr.mi_row_starts[tile_row + 1],
+            );
+            let refs_c = refs.to_vec();
+            let slice_c = *slice;
+            handles.push(scope.spawn(move || {
+                let mut tdt = TileDecoder::new(seq, hdr, slice_c, mc0, mc1, mr0, mr1, refs_c)?;
+                tdt.decode_tile()?;
+                tdt.finish()?;
+                Ok(Box::new(tdt))
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(r) => r,
+                Err(_) => Err(crate::error::Error::Invalid("tile thread panicked")),
+            })
+            .collect()
+    });
+    let mut decoders = Vec::with_capacity(num_tiles);
+    for r in results {
+        decoders.push(r?);
+    }
+    Ok(decoders)
 }
 
 /// Decode one frame, using and updating the reference-frame state.
@@ -188,6 +238,15 @@ pub fn decode_frame_with_state(
         return Err(crate::error::Error::Invalid("empty tile group"));
     }
     let refs = state.refs_for_frame(hdr);
+    let num_tiles = tile_slices.len();
+    let nthreads = if num_tiles > 1 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(num_tiles)
+    } else {
+        1
+    };
     let mut td = TileDecoder::new(
         seq,
         hdr,
@@ -196,28 +255,49 @@ pub fn decode_frame_with_state(
         hdr.mi_cols,
         0,
         hdr.mi_rows,
-        refs,
+        refs.clone(),
     )?;
-    let mut saved_cdf = None;
-    for (i, slice) in tile_slices.iter().enumerate() {
-        let tile_num = tg_start + i;
-        let tile_col = tile_num % hdr.tile_cols;
-        let tile_row = tile_num / hdr.tile_cols;
-        td.set_tile_range(
-            slice,
-            hdr.mi_col_starts[tile_col],
-            hdr.mi_col_starts[tile_col + 1],
-            hdr.mi_row_starts[tile_row],
-            hdr.mi_row_starts[tile_row + 1],
-        )?;
-        td.decode_tile()?;
-        td.finish()?;
-        if tile_num == hdr.context_update_tile_id as usize {
-            saved_cdf = Some(td.snapshot_cdf());
+    if nthreads > 1 {
+        // Tiles are independent (section 5.11.1): decode them in parallel
+        // scoped threads and merge each tile's state into the main decoder.
+        let decoders = decode_tiles_parallel(seq, hdr, &tile_slices, tg_start, &refs)?;
+        for (i, tdt) in decoders.iter().enumerate() {
+            let tile_num = tg_start + i;
+            let tile_col = tile_num % hdr.tile_cols;
+            let tile_row = tile_num / hdr.tile_cols;
+            td.merge_tile(
+                tdt,
+                hdr.mi_col_starts[tile_col],
+                hdr.mi_col_starts[tile_col + 1],
+                hdr.mi_row_starts[tile_row],
+                hdr.mi_row_starts[tile_row + 1],
+            );
+            if tile_num == hdr.context_update_tile_id as usize {
+                td.restore_cdf(&tdt.snapshot_cdf());
+            }
         }
-    }
-    if let Some(cdf) = &saved_cdf {
-        td.restore_cdf(cdf);
+    } else {
+        let mut saved_cdf = None;
+        for (i, slice) in tile_slices.iter().enumerate() {
+            let tile_num = tg_start + i;
+            let tile_col = tile_num % hdr.tile_cols;
+            let tile_row = tile_num / hdr.tile_cols;
+            td.set_tile_range(
+                slice,
+                hdr.mi_col_starts[tile_col],
+                hdr.mi_col_starts[tile_col + 1],
+                hdr.mi_row_starts[tile_row],
+                hdr.mi_row_starts[tile_row + 1],
+            )?;
+            td.decode_tile()?;
+            td.finish()?;
+            if tile_num == hdr.context_update_tile_id as usize {
+                saved_cdf = Some(td.snapshot_cdf());
+            }
+        }
+        if let Some(cdf) = &saved_cdf {
+            td.restore_cdf(cdf);
+        }
     }
     let ref_data = td.apply_filters_with_superres();
     td.apply_film_grain();

@@ -535,7 +535,7 @@ pub struct TileDecoder<'a> {
     mask_type: u8,
     interintra: bool,
     /// Reference frames by buffer slot (only slots this frame references).
-    refs: Vec<Option<std::rc::Rc<RefFrameData>> >,
+    refs: Vec<Option<std::sync::Arc<RefFrameData>> >,
     skips: Vec<u8>,
     is_inters: Vec<u8>,
     skip_modes: Vec<u8>,
@@ -716,7 +716,7 @@ fn project_pos(
 /// ((ref * h8) + y8) * w8 * 2 + (x8 * 2) + comp, sentinel-filled.
 fn estimate_motion_field(
     hdr: &FrameHeader,
-    refs: &[Option<std::rc::Rc<RefFrameData>>],
+    refs: &[Option<std::sync::Arc<RefFrameData>>],
     bits: u32,
 ) -> Vec<i32> {
     let w8 = (hdr.mi_cols >> 1) as i32;
@@ -835,6 +835,23 @@ fn estimate_motion_field(
     field
 }
 
+/// Copy a rectangular region (in cell coordinates with the given row
+/// stride) from one per-cell array into another.
+fn copy_rect<T: Copy>(
+    dst: &mut [T],
+    src: &[T],
+    cols: usize,
+    c0: usize,
+    c1: usize,
+    r0: usize,
+    r1: usize,
+) {
+    for r in r0..r1 {
+        let base = r * cols;
+        dst[base + c0..base + c1].copy_from_slice(&src[base + c0..base + c1]);
+    }
+}
+
 impl<'a> TileDecoder<'a> {
     pub fn new(
         seq: &SequenceHeader,
@@ -844,7 +861,7 @@ impl<'a> TileDecoder<'a> {
         mi_col_end: usize,
         mi_row_start: usize,
         mi_row_end: usize,
-        refs: Vec<Option<std::rc::Rc<RefFrameData>>>,
+        refs: Vec<Option<std::sync::Arc<RefFrameData>>>,
     ) -> Result<Self> {
         let mi_cols = hdr.mi_cols;
         let mi_rows = hdr.mi_rows;
@@ -1164,6 +1181,77 @@ impl<'a> TileDecoder<'a> {
     }
 
     // ---- tile / superblock ------------------------------------------------
+
+    /// Merge one tile's decoded state (planes and per-cell/unit arrays for
+    /// the tile rectangle) into this decoder. Used after parallel tile
+    /// decoding; tiles are independent per the spec, so each region was
+    /// written only by its owning tile decoder.
+    pub fn merge_tile(
+        &mut self,
+        other: &TileDecoder<'_>,
+        mc0: usize,
+        mc1: usize,
+        mr0: usize,
+        mr1: usize,
+    ) {
+        for p in 0..3 {
+            let subx = if p > 0 && self.subsampling_x() { 1 } else { 0 };
+            let suby = if p > 0 && self.subsampling_y() { 1 } else { 0 };
+            let stride = self.plane_stride(p);
+            let (x0, x1) = ((mc0 * MI_SIZE) >> subx, (mc1 * MI_SIZE) >> subx);
+            let (y0, y1) = ((mr0 * MI_SIZE) >> suby, (mr1 * MI_SIZE) >> suby);
+            for yy in y0..y1 {
+                self.planes[p][yy * stride + x0..yy * stride + x1]
+                    .copy_from_slice(&other.planes[p][yy * stride + x0..yy * stride + x1]);
+            }
+            let lf_w = self.mi_cols >> subx;
+            copy_rect(
+                &mut self.lf_tx_sizes[p],
+                &other.lf_tx_sizes[p],
+                lf_w,
+                mc0 >> subx,
+                mc1 >> subx,
+                mr0 >> suby,
+                mr1 >> suby,
+            );
+        }
+        let cols = self.mi_cols;
+        copy_rect(&mut self.y_modes, &other.y_modes, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.uv_modes, &other.uv_modes, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.mi_sizes, &other.mi_sizes, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.segment_ids, &other.segment_ids, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.mv, &other.mv, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.ref_frames_mv, &other.ref_frames_mv, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.comp_groups, &other.comp_groups, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.compound_idxs, &other.compound_idxs, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.interp_filters_mv, &other.interp_filters_mv, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.skips, &other.skips, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.is_inters, &other.is_inters, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.skip_modes, &other.skip_modes, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.tx_sizes, &other.tx_sizes, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.inter_tx_sizes, &other.inter_tx_sizes, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.palette_sizes_y, &other.palette_sizes_y, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.palette_sizes_uv, &other.palette_sizes_uv, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.pal_colors_y_cell, &other.pal_colors_y_cell, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.pal_colors_u_cell, &other.pal_colors_u_cell, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.delta_lfs, &other.delta_lfs, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.tx_types, &other.tx_types, cols, mc0, mc1, mr0, mr1);
+        copy_rect(&mut self.cdef_idx, &other.cdef_idx, cols, mc0, mc1, mr0, mr1);
+        // Loop-restoration units: take the first tile (raster order) that
+        // actually read each unit; straddling units carry identical params
+        // in every tile that read them.
+        for p in 0..3 {
+            for idx in 0..self.lr_types[p].len() {
+                let src_type = other.lr_types[p][idx];
+                if self.lr_types[p][idx] == RESTORE_NONE && src_type != RESTORE_NONE {
+                    self.lr_types[p][idx] = src_type;
+                    self.lr_wiener[p][idx] = other.lr_wiener[p][idx];
+                    self.lr_sgr_set[p][idx] = other.lr_sgr_set[p][idx];
+                    self.lr_sgr_xqd[p][idx] = other.lr_sgr_xqd[p][idx];
+                }
+            }
+        }
+    }
 
     pub fn decode_tile(&mut self) -> Result<()> {
         self.clear_above_context();
@@ -4274,7 +4362,7 @@ impl<'a> TileDecoder<'a> {
     fn predict_warp_plane(
         &mut self,
         plane: usize,
-        ref_rc: &std::rc::Rc<RefFrameData>,
+        ref_rc: &std::sync::Arc<RefFrameData>,
         x: usize,
         y: usize,
         w: usize,
@@ -4377,7 +4465,7 @@ impl<'a> TileDecoder<'a> {
     fn predict_warp_plane_buf(
         &self,
         plane: usize,
-        ref_rc: &std::rc::Rc<RefFrameData>,
+        ref_rc: &std::sync::Arc<RefFrameData>,
         x: usize,
         y: usize,
         w: usize,
@@ -5038,7 +5126,7 @@ impl<'a> TileDecoder<'a> {
     /// block inter prediction from the current frame's decoded samples.
     fn compute_prediction_intrabc(&mut self) -> Result<()> {
         let n = self.mi_cols * self.mi_rows;
-        let tmp = std::rc::Rc::new(RefFrameData {
+        let tmp = std::sync::Arc::new(RefFrameData {
             planes: self.planes.clone(),
             mi_cols: self.mi_cols,
             mi_rows: self.mi_rows,
@@ -5550,7 +5638,7 @@ impl<'a> TileDecoder<'a> {
     fn predict_inter_plane(
         &mut self,
         plane: usize,
-        ref_rc: &std::rc::Rc<RefFrameData>,
+        ref_rc: &std::sync::Arc<RefFrameData>,
         x: usize,
         y: usize,
         w: usize,
@@ -5730,7 +5818,7 @@ impl<'a> TileDecoder<'a> {
     fn predict_inter_plane_buf(
         &mut self,
         plane: usize,
-        ref_rc: &std::rc::Rc<RefFrameData>,
+        ref_rc: &std::sync::Arc<RefFrameData>,
         x: usize,
         y: usize,
         w: usize,
