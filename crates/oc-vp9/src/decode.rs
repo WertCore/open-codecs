@@ -21,6 +21,37 @@ pub struct Decoded {
     pub subsampling_y: bool,
 }
 
+/// AVX2 i32→u16 row conversion for `pack_plane` (values already in
+/// [0, 2^bit_depth), so the saturating cvt is exact here).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_rows_avx2(src: &[i32], stride: usize, pw: usize, ph: usize, packed: &mut [u16]) {
+    use std::arch::x86_64::*;
+    for row in 0..ph {
+        let s = &src[row * stride..row * stride + pw];
+        let d = &mut packed[row * pw..(row + 1) * pw];
+        let mut c = 0usize;
+        while c + 8 <= pw {
+            let v = _mm256_loadu_si256(s.as_ptr().add(c) as *const __m256i);
+            // Pack 8×i32 → 8×u16 by shuffling out the low two bytes of
+            // each lane (identical to `as u16` truncation), then
+            // compacting the two 128-bit halves. (`_mm256_cvtepi32_epi16`
+            // would need AVX-512.) Shuffle control is per-lane.
+            let shuf = _mm256_setr_epi8(
+                0, 1, 4, 5, 8, 9, 12, 13, -128, -128, -128, -128, -128, -128, -128, -128,
+                0, 1, 4, 5, 8, 9, 12, 13, -128, -128, -128, -128, -128, -128, -128, -128,
+            );
+            let packed = _mm256_shuffle_epi8(v, shuf);
+            let compact = _mm256_permute4x64_epi64(packed, 0b00_00_10_00);
+            _mm_storeu_si128(d.as_mut_ptr().add(c) as *mut __m128i, _mm256_castsi256_si128(compact));
+            c += 8;
+        }
+        for c in c..pw {
+            d[c] = s[c] as u16;
+        }
+    }
+}
+
 fn pack_plane(stored: &StoredFrame, plane: usize) -> Vec<u16> {
     let (subx, suby) = if plane > 0 {
         (
@@ -34,6 +65,17 @@ fn pack_plane(stored: &StoredFrame, plane: usize) -> Vec<u16> {
     let ph = ((stored.height as usize) + (1 << suby) - 1) >> suby;
     let stride = stored.plane_w[plane];
     let mut packed = vec![0u16; pw * ph];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if pw >= 8 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked; values are in [0, 2^bit_depth) by
+            // construction, so the saturating conversion is exact.
+            unsafe {
+                pack_rows_avx2(&stored.planes[plane], stride, pw, ph, &mut packed);
+            }
+            return packed;
+        }
+    }
     for row in 0..ph {
         let src = row * stride;
         for (dst, &v) in packed[row * pw..(row + 1) * pw]
