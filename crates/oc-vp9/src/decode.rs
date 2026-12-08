@@ -1,11 +1,14 @@
-//! Frame-level orchestration: compressed header, tiles, loop filter,
-//! and output packing (spec sections 6.1, 8.8, 8.9).
+//! Frame-level orchestration: headers, compressed headers, tiles, loop
+//! filtering, probability-context refresh/saving (spec sections 6.1,
+//! 7.1.2, 8.4, 8.8, 8.9), and output packing.
 
-use crate::compressed::{parse_compressed_header_intra, FrameProbs};
+use crate::compressed::{
+    adapt_coef_probs, adapt_noncoef_probs, parse_compressed_header, FrameProbs,
+};
 use crate::error::{Error, Result};
-use crate::header::FrameHeader;
+use crate::header::{parse_frame_header, FrameHeader, FrameType, HeaderState};
 use crate::loopfilter::{apply_loop_filter, LoopFilterArrays};
-use crate::tile::TileDecoder;
+use crate::tile::{StoredFrame, TileDecoder};
 
 /// A decoded frame: tightly packed cropped planes.
 #[derive(Clone, Debug)]
@@ -18,74 +21,247 @@ pub struct Decoded {
     pub subsampling_y: bool,
 }
 
-/// Decode one frame's bytes (uncompressed header already parsed).
-/// `show_existing_frame` headers are handled by the caller, which owns
-/// the frame store.
-pub fn decode_frame(
-    data: &[u8],
-    hdr: &FrameHeader,
-    probs: &mut FrameProbs,
-) -> Result<Decoded> {
-    if hdr.show_existing_frame {
-        return Err(Error::Unsupported("show_existing_frame handled by caller"));
-    }
-    let start = hdr.header_bits / 8;
-    let end = start + hdr.header_size_in_bytes as usize;
-    if end > data.len() {
-        return Err(Error::UnexpectedEof);
-    }
-    parse_compressed_header_intra(hdr, probs, &data[start..end])?;
-    let mut td = TileDecoder::new(hdr, probs);
-    td.decode_tiles(&data[end..])?;
-    let arrays = LoopFilterArrays {
-        skips: &td.skips,
-        tx_sizes: &td.tx_sizes,
-        mi_sizes: &td.mi_sizes,
-        segment_ids: &td.segment_ids,
-        y_modes: &td.y_modes,
-        ref_frames: &td.ref_frames,
-        mi_cols: hdr.mi_cols as usize,
-        mi_rows: hdr.mi_rows as usize,
-    };
-    apply_loop_filter(
-        &mut td.planes,
-        td.plane_w,
-        td.plane_h,
-        hdr,
-        &arrays,
-    );
-    let max_val = (1i32 << hdr.bit_depth) - 1;
+fn pack(stored: &StoredFrame) -> Decoded {
+    let max_val = (1i32 << stored.bit_depth) - 1;
     let mut planes: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for plane in 0..3 {
         let (subx, suby) = if plane > 0 {
             (
-                usize::from(hdr.subsampling_x),
-                usize::from(hdr.subsampling_y),
+                usize::from(stored.subsampling_x),
+                usize::from(stored.subsampling_y),
             )
         } else {
             (0, 0)
         };
-        let pw = ((hdr.frame_width as usize) + (1 << subx) - 1) >> subx;
-        let ph = ((hdr.frame_height as usize) + (1 << suby) - 1) >> suby;
-        let stride = td.plane_w[plane];
+        let pw = ((stored.width as usize) + (1 << subx) - 1) >> subx;
+        let ph = ((stored.height as usize) + (1 << suby) - 1) >> suby;
+        let stride = stored.plane_w[plane];
         let mut packed = vec![0u16; pw * ph];
         for row in 0..ph {
             let src = row * stride;
             for (dst, &v) in packed[row * pw..(row + 1) * pw]
                 .iter_mut()
-                .zip(td.planes[plane][src..src + pw].iter())
+                .zip(stored.planes[plane][src..src + pw].iter())
             {
                 *dst = v.clamp(0, max_val) as u16;
             }
         }
         planes[plane] = packed;
     }
-    Ok(Decoded {
+    Decoded {
         planes,
-        width: hdr.frame_width,
-        height: hdr.frame_height,
-        bit_depth: hdr.bit_depth,
-        subsampling_x: hdr.subsampling_x,
-        subsampling_y: hdr.subsampling_y,
-    })
+        width: stored.width,
+        height: stored.height,
+        bit_depth: stored.bit_depth,
+        subsampling_x: stored.subsampling_x,
+        subsampling_y: stored.subsampling_y,
+    }
+}
+
+/// Cross-frame decoder state: reference-frame store, probability
+/// contexts, previous-frame motion/segment fields, and header state.
+pub struct DecoderState {
+    header_state: HeaderState,
+    contexts: [FrameProbs; 4],
+    frames: [Option<StoredFrame>; 8],
+    prev_mvs: Vec<[[i32; 2]; 2]>,
+    prev_ref_frames: Vec<[i32; 2]>,
+    prev_segment_ids: Vec<u8>,
+    mvs_working: Vec<[[i32; 2]; 2]>,
+    sub_mvs_working: Vec<[[[i32; 2]; 4]; 2]>,
+    prev_width: u32,
+    prev_height: u32,
+    prev_show_frame: bool,
+    have_prev: bool,
+}
+
+impl Default for DecoderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecoderState {
+    pub fn new() -> Self {
+        DecoderState {
+            header_state: HeaderState::default(),
+            contexts: [
+                FrameProbs::new_defaults(),
+                FrameProbs::new_defaults(),
+                FrameProbs::new_defaults(),
+                FrameProbs::new_defaults(),
+            ],
+            frames: Default::default(),
+            prev_mvs: Vec::new(),
+            prev_ref_frames: Vec::new(),
+            prev_segment_ids: Vec::new(),
+            mvs_working: Vec::new(),
+            sub_mvs_working: Vec::new(),
+            prev_width: 0,
+            prev_height: 0,
+            prev_show_frame: false,
+            have_prev: false,
+        }
+    }
+
+    fn stored_from(hdr: &FrameHeader, planes: [Vec<i32>; 3], plane_w: [usize; 3], plane_h: [usize; 3]) -> StoredFrame {
+        StoredFrame {
+            planes,
+            plane_w,
+            plane_h,
+            width: hdr.frame_width,
+            height: hdr.frame_height,
+            bit_depth: hdr.bit_depth,
+            subsampling_x: hdr.subsampling_x,
+            subsampling_y: hdr.subsampling_y,
+        }
+    }
+
+    /// Decode one frame (the bytes of a single coded frame, e.g. one IVF
+    /// frame payload). Returns the displayed picture when this frame is
+    /// shown, `None` for a hidden reference frame.
+    pub fn decode_frame(&mut self, data: &[u8]) -> Result<Option<Decoded>> {
+        let hdr = parse_frame_header(data, &self.header_state)?;
+        if hdr.show_existing_frame {
+            let slot = hdr.frame_to_show_map_idx as usize;
+            return match &self.frames[slot] {
+                Some(stored) => Ok(Some(pack(stored))),
+                None => Err(Error::Invalid("show_existing_frame with no stored frame")),
+            };
+        }
+
+        // UsePrevFrameMvs / segment-map clearing (section 7.2.6): both
+        // key off whether the frame dimensions changed since the last
+        // compute_image_size invocation.
+        let dims_changed = !self.have_prev
+            || self.prev_width != hdr.frame_width
+            || self.prev_height != hdr.frame_height;
+        let use_prev_mvs = self.have_prev
+            && !dims_changed
+            && self.prev_show_frame
+            && !hdr.error_resilient_mode
+            && !hdr.frame_is_intra;
+        if dims_changed {
+            let n = hdr.mi_cols as usize * hdr.mi_rows as usize;
+            self.prev_segment_ids = vec![0; n];
+            self.prev_mvs = vec![[[0, 0]; 2]; n];
+            self.prev_ref_frames = vec![[0, 0]; n];
+            self.mvs_working = vec![[[0, 0]; 2]; n];
+            self.sub_mvs_working = vec![[[[0, 0]; 4]; 2]; n];
+        }
+
+        // setup_past_independence + save_probs (sections 7.2, 7.4.1),
+        // then load_probs/load_probs2 for this frame's context.
+        if hdr.frame_is_intra || hdr.error_resilient_mode {
+            let defaults = FrameProbs::new_defaults();
+            if hdr.frame_type == FrameType::Key
+                || hdr.error_resilient_mode
+                || hdr.reset_frame_context == 3
+            {
+                for ctx in self.contexts.iter_mut() {
+                    *ctx = defaults.clone();
+                }
+            } else if hdr.reset_frame_context == 2 {
+                self.contexts[hdr.frame_context_idx_signalled as usize] = defaults;
+            }
+        }
+        let ctx_idx = hdr.frame_context_idx as usize;
+        let mut probs = self.contexts[ctx_idx].clone();
+
+        let start = hdr.header_bits / 8;
+        let end = start + hdr.header_size_in_bytes as usize;
+        if end > data.len() {
+            return Err(Error::UnexpectedEof);
+        }
+        parse_compressed_header(&hdr, &mut probs, &data[start..end])?;
+
+        let prev_mvs = std::mem::take(&mut self.prev_mvs);
+        let prev_ref_frames = std::mem::take(&mut self.prev_ref_frames);
+        let prev_segment_ids = std::mem::take(&mut self.prev_segment_ids);
+        let mvs_working = std::mem::take(&mut self.mvs_working);
+        let sub_mvs_working = std::mem::take(&mut self.sub_mvs_working);
+        let (counts, stored, ref_frames, segment_ids);
+        let shown;
+        {
+            let mut td = TileDecoder::new(
+                &hdr,
+                &mut probs,
+                &self.frames,
+                self.header_state.ref_width,
+                self.header_state.ref_height,
+                prev_mvs,
+                prev_ref_frames,
+                prev_segment_ids,
+                mvs_working,
+                sub_mvs_working,
+                use_prev_mvs,
+            );
+            td.decode_tiles(&data[end..])?;
+            let arrays = LoopFilterArrays {
+                skips: &td.skips,
+                tx_sizes: &td.tx_sizes,
+                mi_sizes: &td.mi_sizes,
+                segment_ids: &td.segment_ids,
+                y_modes: &td.y_modes,
+                ref_frames: &td.ref_frames,
+                mi_cols: hdr.mi_cols as usize,
+                mi_rows: hdr.mi_rows as usize,
+            };
+            apply_loop_filter(&mut td.planes, td.plane_w, td.plane_h, &hdr, &arrays);
+            counts = td.counts.clone();
+            self.mvs_working = std::mem::take(&mut td.mvs);
+            self.sub_mvs_working = std::mem::take(&mut td.sub_mvs);
+            ref_frames = std::mem::take(&mut td.ref_frames);
+            segment_ids = std::mem::take(&mut td.segment_ids);
+            let planes = [
+                std::mem::take(&mut td.planes[0]),
+                std::mem::take(&mut td.planes[1]),
+                std::mem::take(&mut td.planes[2]),
+            ];
+            stored = Self::stored_from(&hdr, planes, td.plane_w, td.plane_h);
+            shown = hdr.show_frame;
+        }
+
+        // refresh_probs (section 6.1.2): reload context tables, adapt
+        // from this frame's counts, and save back when signalled.
+        if !hdr.error_resilient_mode && !hdr.frame_parallel_decoding_mode {
+            let saved = self.contexts[ctx_idx].clone();
+            let tx_mode = probs.tx_mode;
+            let mut refreshed = saved.clone();
+            refreshed.tx_mode = tx_mode;
+            adapt_coef_probs(
+                &mut refreshed,
+                &counts,
+                hdr.frame_is_intra,
+                self.header_state.last_frame_type == FrameType::Key,
+            );
+            if !hdr.frame_is_intra {
+                refreshed.tx_probs_8x8 = saved.tx_probs_8x8;
+                refreshed.tx_probs_16x16 = saved.tx_probs_16x16;
+                refreshed.tx_probs_32x32 = saved.tx_probs_32x32;
+                refreshed.skip_prob = saved.skip_prob;
+                adapt_noncoef_probs(&mut refreshed, &counts, &hdr);
+            }
+            probs = refreshed;
+        }
+        if hdr.refresh_frame_context {
+            self.contexts[ctx_idx] = probs.clone();
+        }
+
+        for slot in 0..8 {
+            if hdr.refresh_frame_flags & (1 << slot) != 0 {
+                self.frames[slot] = Some(stored.clone());
+            }
+        }
+        self.prev_mvs = self.mvs_working.clone();
+        self.prev_ref_frames = ref_frames;
+        self.prev_segment_ids = segment_ids;
+        self.header_state.apply(&hdr);
+        self.prev_width = hdr.frame_width;
+        self.prev_height = hdr.frame_height;
+        self.prev_show_frame = hdr.show_frame;
+        self.have_prev = true;
+
+        Ok(if shown { Some(pack(&stored)) } else { None })
+    }
 }

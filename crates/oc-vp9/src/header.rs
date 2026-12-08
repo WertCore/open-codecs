@@ -51,9 +51,11 @@ pub enum FrameType {
     Inter,
 }
 
-/// `literal_to_type` interpolation filters, plus the switchable marker.
-pub const INTERP_EIGHTTAP_SMOOTH: u8 = 0;
-pub const INTERP_EIGHTTAP: u8 = 1;
+/// Interpolation filter enum values (section 7.2.7), plus the
+/// switchable marker. The on-the-wire 2-bit literal is mapped through
+/// `literal_to_type` in `read_interpolation_filter`.
+pub const INTERP_EIGHTTAP: u8 = 0;
+pub const INTERP_EIGHTTAP_SMOOTH: u8 = 1;
 pub const INTERP_EIGHTTAP_SHARP: u8 = 2;
 pub const INTERP_BILINEAR: u8 = 3;
 pub const INTERP_SWITCHABLE: u8 = 4;
@@ -111,6 +113,9 @@ pub struct FrameHeader {
     pub refresh_frame_context: bool,
     pub frame_parallel_decoding_mode: bool,
     pub frame_context_idx: u8,
+    /// The context index as signalled, before the intra/error-resilient
+    /// forcing to 0 (used by `setup_past_independence` saves).
+    pub frame_context_idx_signalled: u8,
     pub loop_filter_level: u8,
     pub loop_filter_sharpness: u8,
     pub loop_filter_delta_enabled: bool,
@@ -166,6 +171,7 @@ impl Default for FrameHeader {
             refresh_frame_context: false,
             frame_parallel_decoding_mode: false,
             frame_context_idx: 0,
+            frame_context_idx_signalled: 0,
             loop_filter_level: 0,
             loop_filter_sharpness: 0,
             loop_filter_delta_enabled: false,
@@ -275,6 +281,7 @@ pub fn parse_frame_header(data: &[u8], refs: &HeaderState) -> Result<FrameHeader
         h.frame_parallel_decoding_mode = r.bit()? != 0;
     }
     h.frame_context_idx = r.bits(2)? as u8;
+    h.frame_context_idx_signalled = h.frame_context_idx;
     if h.frame_is_intra || h.error_resilient_mode {
         // setup_past_independence() consumes no bits; the context index
         // is forced to 0 for intra and error-resilient frames.
@@ -394,8 +401,14 @@ fn read_interpolation_filter(r: &mut BitReader<'_>) -> Result<u8> {
         Ok(INTERP_SWITCHABLE)
     } else {
         // literal_to_type = { EIGHTTAP_SMOOTH, EIGHTTAP,
-        // EIGHTTAP_SHARP, BILINEAR }, already numbered as above.
-        Ok(r.bits(2)? as u8)
+        // EIGHTTAP_SHARP, BILINEAR } in enum values.
+        const LITERAL_TO_TYPE: [u8; 4] = [
+            INTERP_EIGHTTAP_SMOOTH,
+            INTERP_EIGHTTAP,
+            INTERP_EIGHTTAP_SHARP,
+            INTERP_BILINEAR,
+        ];
+        Ok(LITERAL_TO_TYPE[r.bits(2)? as usize])
     }
 }
 

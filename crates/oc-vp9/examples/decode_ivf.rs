@@ -13,8 +13,7 @@ fn main() {
         eprintln!("{path}: not an IVF file");
         std::process::exit(2);
     }
-    let mut state = oc_vp9::HeaderState::default();
-    let mut slots: [Option<oc_vp9::Decoded>; 8] = Default::default();
+    let mut state = oc_vp9::DecoderState::new();
     let mut out: Vec<u8> = Vec::new();
     let mut pos = 32usize;
     let mut index = 0usize;
@@ -27,45 +26,15 @@ fn main() {
             std::process::exit(1);
         }
         let frame = &data[pos..pos + size];
-        let hdr = match oc_vp9::parse_frame_header(frame, &state) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("frame{index}: header error: {e}");
-                std::process::exit(1);
-            }
-        };
-        if hdr.show_existing_frame {
-            match &slots[hdr.frame_to_show_map_idx as usize] {
-                Some(img) => {
-                    emit(&mut out, img);
-                    println!("frame{index}: show_existing slot={}", hdr.frame_to_show_map_idx);
-                }
-                None => {
-                    eprintln!("frame{index}: show_existing with no stored frame");
-                    std::process::exit(1);
-                }
-            }
-            pos += size;
-            index += 1;
-            continue;
-        }
-        let mut probs = oc_vp9::FrameProbs::new_defaults();
-        match oc_vp9::decode_frame(frame, &hdr, &mut probs) {
-            Ok(img) => {
-                if hdr.show_frame {
-                    for slot in 0..8 {
-                        if hdr.refresh_frame_flags & (1 << slot) != 0 {
-                            slots[slot] = Some(img.clone());
-                        }
-                    }
-                    emit(&mut out, &img);
-                }
+        match state.decode_frame(frame) {
+            Ok(Some(img)) => {
+                emit(&mut out, &img);
                 println!(
-                    "frame{index}: decoded {}x{} show={}",
-                    img.width, img.height, hdr.show_frame
+                    "frame{index}: decoded {}x{}",
+                    img.width, img.height
                 );
-                state.apply(&hdr);
             }
+            Ok(None) => println!("frame{index}: hidden reference frame"),
             Err(e) => {
                 eprintln!("frame{index}: decode error: {e}");
                 std::process::exit(1);

@@ -80,6 +80,9 @@ pub struct BoolDecoder<'a> {
     value: u32,
     range: u32,
     max_bits: u32,
+    /// Count of renormalisation bits read past the partition end
+    /// (should stay zero on conforming streams); diagnostic only.
+    pub exhausted_reads: u32,
 }
 
 impl<'a> BoolDecoder<'a> {
@@ -95,6 +98,7 @@ impl<'a> BoolDecoder<'a> {
             value: data[0] as u32,
             range: 255,
             max_bits: 8 * (data.len() as u32) - 8,
+            exhausted_reads: 0,
         };
         if dec.read_bool(128)? != 0 {
             return Err(Error::Invalid("bool decoder marker bit is not zero"));
@@ -104,6 +108,7 @@ impl<'a> BoolDecoder<'a> {
 
     fn read_bit(&mut self) -> u32 {
         if self.max_bits == 0 {
+            self.exhausted_reads += 1;
             return 0;
         }
         self.max_bits -= 1;

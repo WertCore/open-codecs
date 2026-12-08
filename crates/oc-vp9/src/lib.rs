@@ -27,7 +27,7 @@ pub mod tile;
 pub mod transform;
 
 pub use compressed::{parse_compressed_header_intra, CompressedHeader, FrameProbs};
-pub use decode::{decode_frame, Decoded};
+pub use decode::{Decoded, DecoderState};
 pub use error::{Error, Result};
 pub use header::{
     parse_frame_header, FrameHeader, FrameType, HeaderState, Segmentation,
