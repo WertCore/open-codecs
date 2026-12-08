@@ -4395,6 +4395,114 @@ impl<'a> TileDecoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// AVX2 warp horizontal row with per-lane taps gathered from the
+    /// warped-filter table (general shear).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn warp_h_row_gen_avx2(
+        src: &[u16],
+        row_off: usize,
+        ix4: i64,
+        sx_base: i32,
+        alpha: i32,
+        inter_row: &mut [i32; 8],
+        inter_round0: u32,
+    ) {
+        use std::arch::x86_64::*;
+        let ramp = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        let sxv = _mm256_add_epi32(
+            _mm256_set1_epi32(sx_base),
+            _mm256_mullo_epi32(ramp, _mm256_set1_epi32(alpha)),
+        );
+        let offs = _mm256_min_epi32(
+            _mm256_max_epi32(
+                _mm256_add_epi32(
+                    _mm256_srai_epi32(
+                        _mm256_add_epi32(sxv, _mm256_set1_epi32(1 << (WARPEDDIFF_PREC_BITS - 1))),
+                        WARPEDDIFF_PREC_BITS as i32,
+                    ),
+                    _mm256_set1_epi32(WARPEDPIXEL_PREC_SHIFTS),
+                ),
+                _mm256_setzero_si256(),
+            ),
+            _mm256_set1_epi32(192),
+        );
+        let idx0 = _mm256_mullo_epi32(offs, _mm256_set1_epi32(8));
+        let mut acc = _mm256_setzero_si256();
+        for t in 0..8 {
+            let idx = _mm256_add_epi32(idx0, _mm256_set1_epi32(t as i32));
+            let tapsv = _mm256_i32gather_epi32(WARPED_FILTERS.as_ptr() as *const i32, idx, 4);
+            let ptr = src.as_ptr().add(row_off + (ix4 - 7 + t as i64) as usize);
+            let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr as *const __m128i));
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, tapsv));
+        }
+        let round_add = if inter_round0 == 0 {
+            0
+        } else {
+            1 << (inter_round0 - 1)
+        };
+        let acc = _mm256_srav_epi32(
+            _mm256_add_epi32(acc, _mm256_set1_epi32(round_add)),
+            _mm256_set1_epi32(inter_round0 as i32),
+        );
+        _mm256_storeu_si256(inter_row.as_mut_ptr() as *mut __m256i, acc);
+    }
+
+    /// AVX2 warp vertical row with per-lane taps gathered from the
+    /// warped-filter table (general shear).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn warp_v_row_gen_avx2(
+        intermediate: &[[i32; 8]; 15],
+        out: &mut [i32],
+        out_base: usize,
+        i1: i64,
+        sy_base: i32,
+        gamma: i32,
+        inter_round1: u32,
+    ) {
+        use std::arch::x86_64::*;
+        let ramp = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        let syv = _mm256_add_epi32(
+            _mm256_set1_epi32(sy_base),
+            _mm256_mullo_epi32(ramp, _mm256_set1_epi32(gamma)),
+        );
+        let offs = _mm256_min_epi32(
+            _mm256_max_epi32(
+                _mm256_add_epi32(
+                    _mm256_srai_epi32(
+                        _mm256_add_epi32(syv, _mm256_set1_epi32(1 << (WARPEDDIFF_PREC_BITS - 1))),
+                        WARPEDDIFF_PREC_BITS as i32,
+                    ),
+                    _mm256_set1_epi32(WARPEDPIXEL_PREC_SHIFTS),
+                ),
+                _mm256_setzero_si256(),
+            ),
+            _mm256_set1_epi32(192),
+        );
+        let idx0 = _mm256_mullo_epi32(offs, _mm256_set1_epi32(8));
+        let mut acc = _mm256_setzero_si256();
+        for t in 0..8 {
+            let idx = _mm256_add_epi32(idx0, _mm256_set1_epi32(t as i32));
+            let tapsv = _mm256_i32gather_epi32(WARPED_FILTERS.as_ptr() as *const i32, idx, 4);
+            let row = &intermediate[(i1 + t as i64 + 4) as usize];
+            let v = _mm256_loadu_si256(row.as_ptr() as *const __m256i);
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, tapsv));
+        }
+        let round_add = if inter_round1 == 0 {
+            0
+        } else {
+            1 << (inter_round1 - 1)
+        };
+        let acc = _mm256_srav_epi32(
+            _mm256_add_epi32(acc, _mm256_set1_epi32(round_add)),
+            _mm256_set1_epi32(inter_round1 as i32),
+        );
+        _mm256_storeu_si256(out.as_mut_ptr().add(out_base) as *mut __m256i, acc);
+    }
+
     /// AVX2 warp horizontal row with constant taps (alpha == 0).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
@@ -4549,7 +4657,33 @@ impl<'a> TileDecoder<'a> {
                         }
                     }
                 }
-                if !use_avx2_wh {
+                #[cfg(target_arch = "x86_64")]
+                let use_avx2_wgen = alpha != 0
+                    && ix4 >= 7
+                    && ix4 + 7 <= last_x
+                    && is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_avx2_wgen = false;
+                if use_avx2_wgen {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        for i1 in -7i64..8 {
+                            let ref_row = clip3(0, last_y as i32, (iy4 + i1) as i32) as usize;
+                            let row_off = ref_row * ref_stride;
+                            let sx_base = (sx4 + beta * i1 - 4 * alpha) as i32;
+                            Self::warp_h_row_gen_avx2(
+                                src_plane,
+                                row_off,
+                                ix4,
+                                sx_base,
+                                alpha as i32,
+                                &mut intermediate[(i1 + 7) as usize],
+                                inter_round0,
+                            );
+                        }
+                    }
+                }
+                if !use_avx2_wh && !use_avx2_wgen {
                 for i1 in -7i64..8 {
                     let ref_row = clip3(0, last_y as i32, (iy4 + i1) as i32) as usize;
                     let row_off = ref_row * ref_stride;
@@ -4608,7 +4742,30 @@ impl<'a> TileDecoder<'a> {
                         }
                     }
                 }
-                if !use_avx2_wv {
+                #[cfg(target_arch = "x86_64")]
+                let use_avx2_wgenv = gamma != 0
+                    && i2_hi == 4
+                    && is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_avx2_wgenv = false;
+                if use_avx2_wgenv {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        for i1 in -4i64..i1_hi {
+                            let sy_base = (sy4 + delta * i1 - 4 * gamma) as i32;
+                            Self::warp_v_row_gen_avx2(
+                                &intermediate,
+                                out,
+                                (i8 * 8 + (i1 + 4) as usize) * w + j8 * 8,
+                                i1,
+                                sy_base,
+                                gamma as i32,
+                                inter_round1,
+                            );
+                        }
+                    }
+                }
+                if !use_avx2_wv && !use_avx2_wgenv {
                 for i1 in -4i64..i1_hi {
                     let mut sy = sy4 + delta * i1 - 4 * gamma;
                     for i2 in -4i64..i2_hi {
