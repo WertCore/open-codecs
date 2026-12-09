@@ -36,7 +36,9 @@ pub const RQT_ROOT_CBF: usize = MVP_LX + 1;
 pub const REF_IDX: usize = RQT_ROOT_CBF + 1;
 pub const INTER_PRED: usize = REF_IDX + 2;
 pub const TRANSQUANT: usize = INTER_PRED + 5;
-pub const NUM_CONTEXTS: usize = TRANSQUANT + 1;
+pub const RES_SCALE_ABS: usize = TRANSQUANT + 1;
+pub const RES_SCALE_SIGN: usize = RES_SCALE_ABS + 8;
+pub const NUM_CONTEXTS: usize = RES_SCALE_SIGN + 2;
 
 const SPLIT_CU_INIT: [[u8; 3]; 3] = [[139, 141, 157], [107, 139, 126], [107, 139, 126]];
 const CU_SKIP_INIT: [[u8; 3]; 2] = [[197, 185, 201], [197, 185, 201]];
@@ -159,6 +161,9 @@ pub fn init_contexts(init_type: usize, qp: i32) -> [ContextModel; NUM_CONTEXTS] 
     fill(&mut models[TRANSQUANT..TRANSQUANT + 1], &TRANSQUANT_INIT[it..it + 1], qp);
     fill_const(&mut models[CU_CHROMA_QP_FLAG..CU_CHROMA_QP_FLAG + 1], 154, qp);
     fill_const(&mut models[CU_CHROMA_QP_IDX..CU_CHROMA_QP_IDX + 1], 154, qp);
+    // Tables 9-36/9-37: every res_scale context inits to 154.
+    fill_const(&mut models[RES_SCALE_ABS..RES_SCALE_ABS + 8], 154, qp);
+    fill_const(&mut models[RES_SCALE_SIGN..RES_SCALE_SIGN + 2], 154, qp);
 
     models
 }
