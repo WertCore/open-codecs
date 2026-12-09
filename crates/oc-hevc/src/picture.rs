@@ -332,6 +332,7 @@ impl Picture {
     /// Chroma subsampling factors for a chroma format (H.265 6.4.1).
     pub fn subsampling(chroma_format_idc: u32) -> (usize, usize) {
         match chroma_format_idc {
+            0 => (1, 1),
             2 => (2, 1),
             3 => (1, 1),
             _ => (2, 2),

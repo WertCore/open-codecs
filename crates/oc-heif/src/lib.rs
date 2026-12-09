@@ -50,6 +50,9 @@ pub struct Image {
     pub height: usize,
     /// `width * height * 3` bytes in row-major RGB order.
     pub rgb: Vec<u8>,
+    /// Optional alpha channel: `width * height` bytes when an auxiliary
+    /// alpha image was present and decoded.
+    pub alpha: Option<Vec<u8>>,
 }
 
 impl Image {
@@ -58,11 +61,22 @@ impl Image {
         [self.rgb[at], self.rgb[at + 1], self.rgb[at + 2]]
     }
 
-    /// Encode as an 8-bit RGB PNG.  The deflate stream uses stored blocks, so
-    /// this is a complete, standards-compliant PNG without a compression
+    /// Encode as an 8-bit PNG (RGBA when an alpha channel is present,
+    /// otherwise RGB).  The deflate stream uses stored blocks, so this is
+    /// a complete, standards-compliant PNG without a compression
     /// dependency.
     pub fn to_png(&self) -> Vec<u8> {
-        png::encode_rgb(self.width, self.height, &self.rgb)
+        match &self.alpha {
+            Some(alpha) => {
+                let mut rgba = Vec::with_capacity(self.width * self.height * 4);
+                for (px, a) in self.rgb.chunks_exact(3).zip(alpha.iter()) {
+                    rgba.extend_from_slice(px);
+                    rgba.push(*a);
+                }
+                png::encode_rgba(self.width, self.height, &rgba)
+            }
+            None => png::encode_rgb(self.width, self.height, &self.rgb),
+        }
     }
 }
 
@@ -144,7 +158,8 @@ struct File<'a> {
     idat: Option<usize>,
     primary: u32,
     items: Vec<Item>,
-    refs: Vec<(u32, Vec<u32>)>,
+    /// Item references with their box type (`dimg`, `auxl`, ...).
+    refs: Vec<([u8; 4], u32, Vec<u32>)>,
     props: Vec<Property>,
     assoc: Vec<(u32, Vec<(bool, usize)>)>,
 }
@@ -399,7 +414,7 @@ impl<'a> File<'a> {
                 };
                 to.push(v);
             }
-            self.refs.push((from, to));
+            self.refs.push((b.kind, from, to));
         }
         Ok(())
     }
@@ -459,6 +474,15 @@ impl<'a> File<'a> {
             self.assoc.push((id, list));
         }
         Ok(())
+    }
+
+    /// Targets of the `kind` references from item `from`, if any.
+    fn ref_targets(&self, kind: &[u8; 4], from: u32) -> Vec<u32> {
+        self.refs
+            .iter()
+            .find(|(k, f, _)| k == kind && *f == from)
+            .map(|(_, _, to)| to.clone())
+            .unwrap_or_default()
     }
 
     fn item(&self, id: u32) -> Result<&Item> {
@@ -548,6 +572,16 @@ impl<'a> File<'a> {
         let props = self.item_props(item.id);
         let (mut w, mut h) = if let Some((w, h)) = props.width.zip(props.height) {
             (w, h)
+        } else if &item.item_type == b"iden" {
+            let targets = self.ref_targets(b"dimg", item.id);
+            let source_id = *targets.first().ok_or_else(|| {
+                Error(format!("iden item {} has no dimg reference", item.id))
+            })?;
+            let source_props = self.item_props(source_id);
+            match source_props.width.zip(source_props.height) {
+                Some((w, h)) => (w, h),
+                None => return err("primary item has no ispe dimensions"),
+            }
         } else if &item.item_type == b"grid" {
             let payload = self.item_payload(item)?;
             grid_dimensions(&payload)?
@@ -571,16 +605,13 @@ impl<'a> File<'a> {
     fn decode_primary(&self) -> Result<Image> {
         let item = self.item(self.primary)?;
         let props = self.item_props(item.id);
-        let mut image = match &item.item_type {
-            b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
-            b"grid" => self.decode_grid(item, &props)?,
-            other => {
-                return err(format!(
-                    "unsupported HEIF primary item type '{}'",
-                    fourcc(other)
-                ))
-            }
-        };
+        let mut image = self.decode_coded_item(item, 0)?;
+        // An auxiliary alpha image (auxl reference) is attached before
+        // the clean aperture and rotation so the transforms apply to it
+        // together with the colour planes.
+        if let Some(alpha) = self.decode_alpha_for(item.id, image.width, image.height)? {
+            image.alpha = Some(alpha);
+        }
         // The clean aperture crops the coded image first; irot/imir then
         // rotate or mirror the cropped result (ISO/IEC 23008-12).
         if let Some(clap) = props.clap {
@@ -588,6 +619,85 @@ impl<'a> File<'a> {
         }
         let image = apply_mirror_rotation(image, props.rotation, props.mirror);
         Ok(image)
+    }
+
+    /// Decodes one coded or derived image item (not the display
+    /// transforms, which belong to the primary item).
+    fn decode_coded_item(&self, item: &Item, depth: usize) -> Result<Image> {
+        match &item.item_type {
+            b"hvc1" | b"hev1" => {
+                let props = self.item_props(item.id);
+                self.decode_hevc_item(item, &props)
+            }
+            b"grid" => {
+                let props = self.item_props(item.id);
+                self.decode_grid(item, &props)
+            }
+            b"iden" => {
+                if depth >= 8 {
+                    return err("iden reference chain is too deep");
+                }
+                let targets = self.ref_targets(b"dimg", item.id);
+                let source_id = *targets.first().ok_or_else(|| {
+                    Error(format!("iden item {} has no dimg reference", item.id))
+                })?;
+                let source = self.item(source_id)?;
+                self.decode_coded_item(source, depth + 1)
+            }
+            other => err(format!(
+                "unsupported HEIF primary item type '{}'",
+                fourcc(other)
+            )),
+        }
+    }
+
+    /// Decodes the auxiliary alpha image referenced from item `from`
+    /// (auxl reference), resampled to the main image size when needed.
+    /// Alpha items are coded grayscale images; for HEVC the luma plane
+    /// is the alpha, scaled to 8 bit.
+    fn decode_alpha_for(&self, master: u32, width: usize, height: usize) -> Result<Option<Vec<u8>>> {
+        // The auxl reference runs from the auxiliary item to the master
+        // item, so the alpha item is the reference's source.
+        let alpha_id = self
+            .refs
+            .iter()
+            .find(|(kind, _, to)| kind == b"auxl" && to.contains(&master))
+            .map(|(_, from_item, _)| *from_item);
+        let Some(alpha_id) = alpha_id else {
+            return Ok(None);
+        };
+        let item = self.item(alpha_id)?;
+        let props = self.item_props(item.id);
+        let (aw, ah, data) = match &item.item_type {
+            b"hvc1" | b"hev1" => {
+                let hvcc = props
+                    .hvc_c
+                    .as_ref()
+                    .ok_or_else(|| Error("alpha item has no hvcC property".into()))?;
+                let payload = self.item_payload(item)?;
+                let picture = decode_hevc_payload(&payload, hvcc, &props)?;
+                let max = ((1u32 << picture.bit_depth.min(16)) - 1) as f32;
+                let mut v = Vec::with_capacity(picture.visible_width * picture.visible_height);
+                for y in 0..picture.visible_height {
+                    for x in 0..picture.visible_width {
+                        let s = picture.y.data[y * picture.y.width + x] as f32;
+                        v.push((s / max * 255.0).round() as u8);
+                    }
+                }
+                (picture.visible_width, picture.visible_height, v)
+            }
+            other => {
+                return err(format!(
+                    "unsupported HEIF alpha item type '{}'",
+                    fourcc(other)
+                ))
+            }
+        };
+        if aw == width && ah == height {
+            Ok(Some(data))
+        } else {
+            Ok(Some(resample_nearest(&data, aw, ah, width, height)))
+        }
     }
 
     fn item_payload(&self, item: &Item) -> Result<Vec<u8>> {
@@ -636,8 +746,9 @@ impl<'a> File<'a> {
         let tiles = self
             .refs
             .iter()
-            .find(|(from, _)| *from == item.id)
-            .map(|(_, to)| to.clone())
+            .find(|(kind, from, _)| kind == b"dimg" && *from == item.id)
+            .or_else(|| self.refs.iter().find(|(_, from, _)| *from == item.id))
+            .map(|(_, _, to)| to.clone())
             .unwrap_or_default();
         if tiles.len() < rows * cols {
             return err(format!(
@@ -649,14 +760,7 @@ impl<'a> File<'a> {
         let mut decoded = Vec::with_capacity(rows * cols);
         for &tile_id in tiles.iter().take(rows * cols) {
             let tile = self.item(tile_id)?;
-            let tile_props = self.item_props(tile.id);
-            if &tile.item_type != b"hvc1" && &tile.item_type != b"hev1" {
-                return err(format!(
-                    "grid tile {tile_id} has unsupported type '{}'",
-                    fourcc(&tile.item_type)
-                ));
-            }
-            decoded.push(self.decode_hevc_item(tile, &tile_props)?);
+            decoded.push(self.decode_coded_item(tile, 0)?);
         }
         let tile_w = decoded.first().map(|i| i.width).unwrap_or(0);
         let tile_h = decoded.first().map(|i| i.height).unwrap_or(0);
@@ -692,6 +796,7 @@ impl<'a> File<'a> {
             width: out_w,
             height: out_h,
             rgb,
+            alpha: None,
         })
     }
 }
@@ -905,6 +1010,7 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
         width: w,
         height: h,
         rgb,
+        alpha: None,
     })
 }
 
@@ -927,43 +1033,53 @@ fn apply_mirror_rotation(image: Image, rotation: u8, mirror: Option<u8>) -> Imag
 }
 
 fn mirror_image(image: Image, axis: u8) -> Image {
-    let mut rgb = vec![0u8; image.rgb.len()];
-    for y in 0..image.height {
-        for x in 0..image.width {
-            let (sx, sy) = if axis == 0 {
-                (image.width - 1 - x, y)
-            } else {
-                (x, image.height - 1 - y)
-            };
-            let src = (sy * image.width + sx) * 3;
-            let dst = (y * image.width + x) * 3;
-            rgb[dst..dst + 3].copy_from_slice(&image.rgb[src..src + 3]);
-        }
-    }
+    let rgb = mirror_pixels(image.width, image.height, 3, &image.rgb, axis);
+    let alpha = image.alpha.as_deref().map(|a| mirror_pixels(image.width, image.height, 1, a, axis));
     Image {
         width: image.width,
         height: image.height,
         rgb,
+        alpha,
     }
+}
+
+fn mirror_pixels(w: usize, h: usize, ch: usize, data: &[u8], axis: u8) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = if axis == 0 { (w - 1 - x, y) } else { (x, h - 1 - y) };
+            let src = (sy * w + sx) * ch;
+            let dst = (y * w + x) * ch;
+            out[dst..dst + ch].copy_from_slice(&data[src..src + ch]);
+        }
+    }
+    out
 }
 
 fn rotate_ccw(image: Image) -> Image {
     let (w, h) = (image.height, image.width);
-    let mut rgb = vec![0u8; image.rgb.len()];
-    for y in 0..image.height {
-        for x in 0..image.width {
-            let nx = y;
-            let ny = image.width - 1 - x;
-            let src = (y * image.width + x) * 3;
-            let dst = (ny * w + nx) * 3;
-            rgb[dst..dst + 3].copy_from_slice(&image.rgb[src..src + 3]);
-        }
-    }
+    let rgb = rotate_ccw_pixels(image.width, image.height, 3, &image.rgb);
+    let alpha = image.alpha.as_deref().map(|a| rotate_ccw_pixels(image.width, image.height, 1, a));
     Image {
         width: w,
         height: h,
         rgb,
+        alpha,
     }
+}
+
+fn rotate_ccw_pixels(w: usize, h: usize, ch: usize, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let nx = y;
+            let ny = w - 1 - x;
+            let src = (y * w + x) * ch;
+            let dst = (ny * h + nx) * ch;
+            out[dst..dst + ch].copy_from_slice(&data[src..src + ch]);
+        }
+    }
+    out
 }
 
 fn apply_clap(image: Image, clap: [u32; 8]) -> Image {
@@ -994,17 +1110,40 @@ fn apply_clap(image: Image, clap: [u32; 8]) -> Image {
     let left = left.clamp(0, (image.width as i64 - cw as i64).max(0)) as usize;
     let top = top.clamp(0, (image.height as i64 - ch as i64).max(0)) as usize;
     let (cw, ch) = (cw as usize, ch as usize);
-    let mut rgb = vec![0u8; cw * ch * 3];
-    for y in 0..ch {
-        let src = ((top + y) * image.width + left) * 3;
-        let dst = y * cw * 3;
-        rgb[dst..dst + cw * 3].copy_from_slice(&image.rgb[src..src + cw * 3]);
-    }
+    let rgb = crop_pixels(image.width, 3, &image.rgb, left, top, cw, ch);
+    let alpha = image.alpha.as_deref().map(|a| crop_pixels(image.width, 1, a, left, top, cw, ch));
     Image {
         width: cw,
         height: ch,
         rgb,
+        alpha,
     }
+}
+
+fn crop_pixels(w: usize, ch: usize, data: &[u8], left: usize, top: usize, cw: usize, ch_h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; cw * ch_h * ch];
+    for y in 0..ch_h {
+        let src = ((top + y) * w + left) * ch;
+        let dst = y * cw * ch;
+        out[dst..dst + cw * ch].copy_from_slice(&data[src..src + cw * ch]);
+    }
+    out
+}
+
+/// Nearest-neighbour resample of a single-channel image.
+fn resample_nearest(data: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<u8> {
+    let mut out = vec![0u8; tw * th];
+    if w == 0 || h == 0 || tw == 0 || th == 0 {
+        return out;
+    }
+    for y in 0..th {
+        let sy = (y * h / th).min(h - 1);
+        for x in 0..tw {
+            let sx = (x * w / tw).min(w - 1);
+            out[y * tw + x] = data[sy * w + sx];
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,9 +1292,18 @@ fn fourcc(value: &[u8; 4]) -> String {
 
 pub mod png {
     pub fn encode_rgb(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
-        assert_eq!(rgb.len(), width * height * 3);
-        let mut scanlines = Vec::with_capacity(height * (width * 3 + 1));
-        for row in rgb.chunks_exact(width * 3) {
+        encode(width, height, rgb, 2)
+    }
+
+    pub fn encode_rgba(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+        encode(width, height, rgba, 6)
+    }
+
+    fn encode(width: usize, height: usize, pixels: &[u8], color_type: u8) -> Vec<u8> {
+        let channels = if color_type == 6 { 4 } else { 3 };
+        assert_eq!(pixels.len(), width * height * channels);
+        let mut scanlines = Vec::with_capacity(height * (width * channels + 1));
+        for row in pixels.chunks_exact(width * channels) {
             scanlines.push(0u8);
             scanlines.extend_from_slice(row);
         }
@@ -1165,7 +1313,7 @@ pub mod png {
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&(width as u32).to_be_bytes());
         ihdr.extend_from_slice(&(height as u32).to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
         chunk(&mut out, b"IHDR", &ihdr);
         chunk(&mut out, b"IDAT", &idat);
         chunk(&mut out, b"IEND", &[]);
@@ -1277,6 +1425,7 @@ mod tests {
             width: 2,
             height: 3,
             rgb: (0..18).collect(),
+            alpha: None,
         };
         let rotated = apply_mirror_rotation(image.clone(), 1, None);
         assert_eq!((rotated.width, rotated.height), (3, 2));
