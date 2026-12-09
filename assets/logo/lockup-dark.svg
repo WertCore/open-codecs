@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360">
+<defs><linearGradient id="ocBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+<stop offset="0%" stop-color="#04C5E8"/><stop offset="48%" stop-color="#168BFF"/><stop offset="100%" stop-color="#0D47A1"/></linearGradient></defs>
+<g transform="translate(0 20) scale(0.92 0.92)">
+<defs>
+  <linearGradient id="ocBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#04C5E8"/>
+    <stop offset="48%" stop-color="#168BFF"/>
+    <stop offset="100%" stop-color="#0D47A1"/>
+  </linearGradient>
+</defs>
+<g fill="none" stroke="url(#ocBlue)" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 224 76 A 112 112 0 1 0 224 244" stroke-width="38"/>
+  <path d="M 397 126 A 55 55 0 1 0 397 204" stroke-width="25"/>
+</g>
+<path d="M 139 119 L 139 201 Q 139 211 150 205 L 213 169 Q 225 162 213 155 L 150 115 Q 139 108 139 119 Z" fill="url(#ocBlue)"/>
+</g>
+<path d="M 500 70 V 290" stroke="#C7D3E8" stroke-width="2" opacity=".65"/>
+<text x="550" y="180" font-family="Inter, Arial, sans-serif" font-size="88" font-weight="750" fill="#FFFFFF">Open-<tspan fill="#168BFF">Codecs</tspan></text>
+<text x="555" y="242" font-family="Inter, Arial, sans-serif" font-size="31" fill="#C7D3E8">Open source · Audio · Video · More</text>
+</svg>
