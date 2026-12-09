@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="Open-Codecs — Build. Encode. Decode. Openly." width="100%">
+<img src="assets/banner.png" alt="Open-Codecs — Build. Encode. Decode. Openly." width="720">
 
 ### Build. Encode. Decode. Openly.
 
