@@ -51,6 +51,7 @@ dependencies = [
 name = "oc-heif"
 version = "0.1.0"
 dependencies = [
+ "oc-av1",
  "oc-hevc",
  "oc-mp4",
 ]

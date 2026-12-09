@@ -7,6 +7,7 @@ license.workspace = true
 description = "Dependency-free HEIF/HEIC still-image reader and PNG writer"
 
 [dependencies]
+oc-av1 = { path = "../oc-av1" }
 oc-hevc = { path = "../oc-hevc" }
 oc-mp4 = { path = "../oc-mp4" }
 

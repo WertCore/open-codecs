@@ -145,6 +145,7 @@ impl Default for Color {
 #[derive(Clone, Debug, Default)]
 struct ItemProps {
     hvc_c: Option<HvcC>,
+    av1_c: Option<Vec<u8>>,
     width: Option<usize>,
     height: Option<usize>,
     color: Color,
@@ -231,9 +232,9 @@ impl<'a> File<'a> {
                 length: img.data_size as u64,
             }],
         });
-        // Property 1: the codec configuration record (hvcC payload).
+        // Property 1: the codec configuration record (hvcC or av1C payload).
         self.props.push(Property {
-            kind: *b"hvcC",
+            kind: if img.item_type == *b"av01" { *b"av1C" } else { *b"hvcC" },
             payload: img.codec_config,
             essential: true,
         });
@@ -505,6 +506,9 @@ impl<'a> File<'a> {
             let mut p = p.clone();
             p.essential = essential;
             match &p.kind {
+                b"av1C" => {
+                    out.av1_c = Some(p.payload.clone());
+                }
                 b"hvcC" => {
                     if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(&p.payload) {
                         let mut sets = Vec::new();
@@ -633,6 +637,10 @@ impl<'a> File<'a> {
                 let props = self.item_props(item.id);
                 self.decode_grid(item, &props)
             }
+            b"av01" => {
+                let props = self.item_props(item.id);
+                self.decode_av1_item(item, &props)
+            }
             b"iden" => {
                 if depth >= 8 {
                     return err("iden reference chain is too deep");
@@ -686,6 +694,15 @@ impl<'a> File<'a> {
                 }
                 (picture.visible_width, picture.visible_height, v)
             }
+            b"av01" => {
+                let (decoded, seq) = self.decode_av1_picture(item, &props)?;
+                let max = ((1u32 << seq.color.bit_depth.min(16)) - 1) as f32;
+                let v = decoded.planes[0]
+                    .iter()
+                    .map(|&s| (s as f32 / max * 255.0).round() as u8)
+                    .collect();
+                (decoded.width, decoded.height, v)
+            }
             other => {
                 return err(format!(
                     "unsupported HEIF alpha item type '{}'",
@@ -728,6 +745,20 @@ impl<'a> File<'a> {
             out.extend_from_slice(&self.data[start..end]);
         }
         Ok(out)
+    }
+
+    fn decode_av1_picture(
+        &self,
+        item: &Item,
+        props: &ItemProps,
+    ) -> Result<(oc_av1::Decoded, oc_av1::SequenceHeader)> {
+        let payload = self.item_payload(item)?;
+        decode_av1_picture_pub(&payload, props.av1_c.as_deref())
+    }
+
+    fn decode_av1_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
+        let (decoded, seq) = self.decode_av1_picture(item, props)?;
+        av1_picture_to_image(decoded, &seq, &props.color)
     }
 
     fn decode_hevc_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
@@ -873,6 +904,171 @@ fn grid_dimensions(data: &[u8]) -> Result<(usize, usize)> {
     Ok((w, h))
 }
 
+/// Decodes the (single) picture of an AV1 image item: configuration
+/// OBUs from the av1C property seed the sequence header, then the item
+/// payload's OBUs (framed or leb128-length-prefixed) are decoded with
+/// the oc-av1 still-picture flow.  Returns the first shown frame, or
+/// the last decoded frame when none is marked shown.
+fn decode_av1_picture_pub(
+    payload: &[u8],
+    config: Option<&[u8]>,
+) -> Result<(oc_av1::Decoded, oc_av1::SequenceHeader)> {
+    let mut seq: Option<oc_av1::SequenceHeader> = None;
+    let mut state = oc_av1::DecoderState::new();
+    let mut shown: Option<(oc_av1::Decoded, oc_av1::SequenceHeader)> = None;
+    let mut hidden: Option<(oc_av1::Decoded, oc_av1::SequenceHeader)> = None;
+
+    fn process(
+        obu: &oc_av1::Obu<'_>,
+        seq: &mut Option<oc_av1::SequenceHeader>,
+        state: &mut oc_av1::DecoderState,
+        shown: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
+        hidden: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
+    ) -> Result<()> {
+        match obu.obu_type {
+            oc_av1::ObuType::SequenceHeader => {
+                *seq = Some(
+                    oc_av1::sequence::parse_sequence_header(obu.payload)
+                        .map_err(|e| Error(format!("AV1 sequence header: {e}")))?,
+                );
+                Ok(())
+            }
+            oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
+                let seq_ref = seq
+                    .as_ref()
+                    .ok_or_else(|| Error("AV1 frame before the sequence header".into()))?;
+                if let Some(slot) = oc_av1::frame::peek_show_existing(seq_ref, obu.payload) {
+                    let img = state
+                        .display_frame(slot)
+                        .ok_or_else(|| Error("show_existing_frame with no stored frame".into()))?;
+                    *shown = Some((img, seq_ref.clone()));
+                    return Ok(());
+                }
+                let ctx = state.ref_context();
+                let hdr = oc_av1::frame::parse_uncompressed_header_with_refs(
+                    seq_ref,
+                    obu.payload,
+                    obu.temporal_id,
+                    obu.spatial_id,
+                    &ctx,
+                )
+                .map_err(|e| Error(format!("AV1 frame header: {e}")))?;
+                let show = hdr.show_frame;
+                let img = oc_av1::decode_frame_with_state(seq_ref, &hdr, obu.payload, state)
+                    .map_err(|e| Error(format!("AV1 frame: {e}")))?;
+                if show {
+                    *shown = Some((img, seq_ref.clone()));
+                } else {
+                    *hidden = Some((img, seq_ref.clone()));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    if let Some(cfg) = config {
+        for start in [4usize, 0] {
+            if cfg.len() > start {
+                if let Ok(obus) = oc_av1::obu::parse_obus(&cfg[start..]) {
+                    for obu in &obus {
+                        process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let units = walk_framed_obus(payload)
+        .or_else(|| walk_leb128_obus(payload))
+        .ok_or_else(|| Error("unrecognised AV1 item framing".into()))?;
+    for unit in units {
+        let obus = oc_av1::obu::parse_obus(unit)
+            .map_err(|e| Error(format!("AV1 item OBU: {e}")))?;
+        for obu in &obus {
+            process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
+        }
+        if shown.is_some() {
+            break;
+        }
+    }
+    shown.or(hidden).ok_or_else(|| Error("AV1 item produced no picture".into()))
+}
+
+fn walk_framed_obus(sample: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < sample.len() {
+        let start = index;
+        let header = sample[index];
+        index += 1;
+        if header & 0x81 != 0 || (header >> 3) & 0x0f == 0 {
+            return None;
+        }
+        if header & 0x04 != 0 {
+            index += 1;
+            if index > sample.len() {
+                return None;
+            }
+        }
+        if header & 0x02 != 0 {
+            let (size, used) = read_leb128(&sample[index..])?;
+            index += used;
+            index += size;
+        } else {
+            index = sample.len();
+        }
+        if index > sample.len() {
+            return None;
+        }
+        out.push(&sample[start..index]);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn walk_leb128_obus(sample: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < sample.len() {
+        let (size, used) = read_leb128(&sample[index..])?;
+        index += used;
+        if size == 0 || index + size > sample.len() {
+            return None;
+        }
+        let header = sample[index];
+        if header & 0x81 != 0 || (header >> 3) & 0x0f == 0 {
+            return None;
+        }
+        out.push(&sample[index..index + size]);
+        index += size;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    for (i, byte) in data.iter().enumerate() {
+        if i == 8 {
+            return None;
+        }
+        value |= ((byte & 0x7f) as usize) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
+
 fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Picture> {
     let mut decoder = Decoder::new();
     for nal in &hvcc.parameter_sets {
@@ -917,13 +1113,42 @@ fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Pi
 }
 
 fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
-    let w = picture.visible_width;
-    let h = picture.visible_height;
+    let mono = picture.chroma_format_idc == 0;
+    planes_to_image(
+        &picture.y,
+        &picture.u,
+        &picture.v,
+        picture.visible_width,
+        picture.visible_height,
+        picture.sub_w,
+        picture.sub_h,
+        picture.bit_depth,
+        color,
+        mono,
+    )
+}
+
+/// Converts tightly packed u16 planes (full-range or limited-range
+/// YCbCr, or identity RGB when `color.matrix == 0` came from an AV1
+/// identity signal) to 8-bit RGB.  `mono` treats chroma as zero.
+#[allow(clippy::too_many_arguments)]
+fn planes_to_image(
+    y_plane: &oc_hevc::picture::Plane,
+    u_plane: &oc_hevc::picture::Plane,
+    v_plane: &oc_hevc::picture::Plane,
+    w: usize,
+    h: usize,
+    sub_w: usize,
+    sub_h: usize,
+    bit_depth: u32,
+    color: &Color,
+    mono: bool,
+) -> Result<Image> {
     if w == 0 || h == 0 {
-        return err("decoded HEVC picture is empty");
+        return err("decoded picture is empty");
     }
-    let max = ((1u32 << picture.bit_depth.min(16)) - 1) as f32;
-    let (sub_w, sub_h) = (picture.sub_w.max(1), picture.sub_h.max(1));
+    let max = ((1u32 << bit_depth.min(16)) - 1) as f32;
+    let (sub_w, sub_h) = if mono { (1, 1) } else { (sub_w.max(1), sub_h.max(1)) };
     let cw = w.div_ceil(sub_w);
     let ch = h.div_ceil(sub_h);
     let full = color.full_range;
@@ -936,9 +1161,10 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
             (value - 16.0 * luma_scale) / (219.0 * luma_scale)
         }
     };
-    // Chroma is centred on the luma grid: sample `i` of a `sub`-times
-    // subsampled plane sits at luma coordinate `(i + 0.5) * sub - 0.5`.
     let chroma = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
+        if mono {
+            return 0.0;
+        }
         let value = plane.data[y * plane.width + x] as f32;
         if full {
             value / max - 0.5
@@ -946,9 +1172,9 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
             (value - 128.0 * luma_scale) / (224.0 * luma_scale)
         }
     };
-    // With no colour description in the bitstream, follow the common
-    // convention: BT.709 for high-definition pictures, BT.601 otherwise.
-    let matrix = if color.matrix == 0 {
+    // Matrix 0 (absent) and 2 (unspecified) both take the same default:
+    // BT.709 for high-definition pictures, BT.601 otherwise.
+    let matrix = if color.matrix == 0 || color.matrix == 2 {
         if h >= 576 {
             1
         } else {
@@ -970,11 +1196,8 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
     let cr_g = 2.0 * kr * (1.0 - kr) / kg;
     let cw1 = cw.saturating_sub(1);
     let ch1 = ch.saturating_sub(1);
-    let u_plane = &picture.u;
-    let v_plane = &picture.v;
     let mut rgb = vec![0u8; w * h * 3];
     for y in 0..h {
-        // Bilinear chroma upsampling.
         let fy = ((y as f32 + 0.5) / sub_h as f32 - 0.5).clamp(0.0, ch1 as f32);
         let y0 = fy as usize;
         let y1 = (y0 + 1).min(ch1);
@@ -996,7 +1219,7 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
                 + chroma(v_plane, x1, y0) * w10
                 + chroma(v_plane, x0, y1) * w01
                 + chroma(v_plane, x1, y1) * w11;
-            let luma = sample(&picture.y, x, y);
+            let luma = sample(y_plane, x, y);
             let r = luma + cr_r * cr;
             let g = luma - cb_g * cb - cr_g * cr;
             let b = luma + cb_b * cb;
@@ -1012,6 +1235,82 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
         rgb,
         alpha: None,
     })
+}
+
+/// Converts a decoded AV1 frame to RGB.  Planes are tight at the
+/// display size (oc-av1's Decoded contract); the HEIF colr property
+/// wins over the bitstream colour description, and an identity matrix
+/// with full range is copied through per channel.
+fn av1_picture_to_image(
+    decoded: oc_av1::Decoded,
+    seq: &oc_av1::SequenceHeader,
+    heif_color: &Color,
+) -> Result<Image> {
+    let (w, h) = (decoded.width, decoded.height);
+    if w == 0 || h == 0 {
+        return err("decoded AV1 picture is empty");
+    }
+    let color = if heif_color.matrix != 0 {
+        heif_color.clone()
+    } else if seq.color.matrix_coefficients != 2 {
+        Color {
+            matrix: seq.color.matrix_coefficients as u16,
+            full_range: seq.color.color_range,
+        }
+    } else {
+        heif_color.clone()
+    };
+    let bit_depth = seq.color.bit_depth as u32;
+    let max = ((1u32 << bit_depth.min(16)) - 1) as f32;
+    let to_plane = |data: Vec<u16>, pw: usize, ph: usize| -> oc_hevc::picture::Plane {
+        oc_hevc::picture::Plane {
+            width: pw,
+            height: ph,
+            data,
+        }
+    };
+    let (subx, suby) = if seq.color.mono_chrome {
+        (1usize, 1usize)
+    } else if seq.color.subsampling_x && seq.color.subsampling_y {
+        (2, 2)
+    } else if seq.color.subsampling_x {
+        (2, 1)
+    } else {
+        (1, 1)
+    };
+    let pw_c = (w + subx - 1) / subx;
+    let ph_c = (h + suby - 1) / suby;
+    let y_plane = to_plane(decoded.planes[0].clone(), w, h);
+    if color.matrix == 0 && color.full_range && !seq.color.mono_chrome {
+        // Identity matrix: planes already carry R, G, B.
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        let (r, g, b) = (&decoded.planes[0], &decoded.planes[1], &decoded.planes[2]);
+        for i in 0..w * h {
+            rgb.push((r[i] as f32 / max * 255.0).round() as u8);
+            rgb.push((g[i] as f32 / max * 255.0).round() as u8);
+            rgb.push((b[i] as f32 / max * 255.0).round() as u8);
+        }
+        return Ok(Image {
+            width: w,
+            height: h,
+            rgb,
+            alpha: None,
+        });
+    }
+    let u_plane = to_plane(decoded.planes[1].clone(), pw_c, ph_c);
+    let v_plane = to_plane(decoded.planes[2].clone(), pw_c, ph_c);
+    planes_to_image(
+        &y_plane,
+        &u_plane,
+        &v_plane,
+        w,
+        h,
+        subx,
+        suby,
+        bit_depth,
+        &color,
+        seq.color.mono_chrome,
+    )
 }
 
 fn to_u8(value: f32) -> u8 {
