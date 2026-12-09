@@ -608,9 +608,8 @@ fn decode_slice(
     if crate::trace::enabled("OC_PICMARK") {
         eprintln!("PICSTART poc {} type {:?} bytes {}", poc, sh.slice_type, nal.len());
     }
-    if sps.chroma_format_idc == 0 {
-        return Err(Error::Unsupported("monochrome pictures"));
-    }
+    // Monochrome pictures decode through the luma-only paths below
+    // (mono_slice() covers both 4:0:0 and separate-plane slices).
 
     let init_type = match sh.slice_type {
         SliceType::I => 0,
@@ -1269,8 +1268,11 @@ impl<'a> Dec<'a> {
 
     /// True when this slice segment codes one colour plane of a
     /// separate-plane picture as a monochrome slice.
+    /// True when this slice segment codes a single component: a
+    /// monochrome (4:0:0) picture, or one colour plane of a
+    /// separate-plane picture.
     fn mono_slice(&self) -> bool {
-        self.sps.separate_colour_plane
+        self.sps.separate_colour_plane || self.sps.chroma_format_idc == 0
     }
 
     /// SAO parameter slot base for this slice's plane.
@@ -1569,7 +1571,7 @@ impl<'a> Dec<'a> {
         self.part = part;
         if !pred_intra {
             if self.mono_slice() {
-                return Err(Error::Unsupported("separate colour plane inter prediction"));
+                return Err(Error::Unsupported("monochrome/separate-plane inter prediction"));
             }
             self.pic.info.set_part_mode(x0, y0, cb, cb, part);
             self.pic.info.set_pred(x0, y0, cb, cb, self.pred_mode, log2_cb as u8);
@@ -1610,7 +1612,10 @@ impl<'a> Dec<'a> {
         }
         self.intra_prediction_unit(x0, y0, log2_cb, part)?;
         // The chroma coded block flags are bit masks: 4:2:2 codes two of them.
-        let (cbf_cb, cbf_cr) = (1u8, 1u8);
+        // Monochrome slices never code chroma blocks, so their flags start
+        // at zero (otherwise transform_unit would treat an empty TU as
+        // coded and consume a cu_qp_delta that is not in the stream).
+        let (cbf_cb, cbf_cr) = if self.mono_slice() { (0u8, 0u8) } else { (1u8, 1u8) };
         self.transform_tree(x0, y0, x0, y0, log2_cb, 0, 0, cbf_cb, cbf_cr)?;
 
         self.pic.info.set_pred(x0, y0, cb, cb, self.pred_mode, log2_cb as u8);
