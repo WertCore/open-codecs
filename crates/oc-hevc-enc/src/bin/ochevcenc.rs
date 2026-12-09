@@ -2,10 +2,11 @@
 //!
 //! Reads raw 4:2:0 8-bit frames and writes an Annex B HEVC stream, or
 //! an MP4 file when the output name ends in `.mp4`.
-//! All-intra: 64x64 CTUs, MPM-0 intra prediction, 32x32 luma /
-//! 16x16 chroma transform units with coded residuals.
+//! First frame IDR (all-intra), following frames P slices with
+//! integer-pel motion estimation; 64x64 CTUs, 32x32 luma / 16x16
+//! chroma transform units with coded residuals.
 
-use oc_hevc_enc::{encode_picture, Config};
+use oc_hevc_enc::{Config, SequenceEncoder};
 use std::io::{Read, Write};
 
 fn main() {
@@ -66,6 +67,7 @@ fn main() {
     };
     let frame_bytes = (width as usize) * (height as usize) * 3 / 2;
     let count = frames.unwrap_or_else(|| data.len() / frame_bytes.max(1));
+    let mut encoder = SequenceEncoder::new(cfg);
     let mut out = Vec::new();
     for f in 0..count {
         let start = f * frame_bytes;
@@ -73,7 +75,7 @@ fn main() {
             eprintln!("input ended after {f} frame(s)");
             break;
         }
-        match encode_picture(&cfg, &data[start..start + frame_bytes]) {
+        match encoder.encode_frame(&data[start..start + frame_bytes]) {
             Ok(bytes) => out.extend_from_slice(&bytes),
             Err(e) => {
                 eprintln!("encode failed: {e}");
@@ -140,7 +142,8 @@ fn mux_mp4(annexb: &[u8], width: u32, height: u32, fps: u32, frames: usize) -> R
     ];
     let mut samples = Vec::new();
     for nal in &nals {
-        if !nal.is_empty() && ((nal[0] >> 1) & 0x3f) == 19 {
+        // IDR (19) for the first frame, TRAIL_R (1) for P slices.
+        if !nal.is_empty() && matches!((nal[0] >> 1) & 0x3f, 19 | 1) {
             let mut sample = Vec::with_capacity(nal.len() + 4);
             sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             sample.extend_from_slice(nal);

@@ -1,6 +1,9 @@
 //! HEVC encoder.
 //!
-//! All-intra encoding: parameter sets, slice header and
+//! Intra encoding (single pictures and the IDR frame of a sequence)
+//! plus P-slice inter prediction (`SequenceEncoder`): integer-pel
+//! motion estimation, AMVP/MVD coding, per-CU intra/inter decision.
+//! Parameter sets, slice header and
 //! CU/transform-tree syntax written with a CABAC encoder built from
 //! the same clause-9.3 tables the decoder uses.  Each 32x32 luma /
 //! 16x16 chroma transform unit runs the decoder's own intra prediction
@@ -12,8 +15,8 @@
 
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
-    init_contexts, CBF_CHROMA, CBF_LUMA, INTRA_CHROMA_PRED, PREV_INTRA_LUMA_PRED, SPLIT_CU,
-    SPLIT_TRANSFORM,
+    init_contexts, ABS_MVD, CBF_CHROMA, CBF_LUMA, CU_SKIP, INTRA_CHROMA_PRED, MERGE_FLAG,
+    MVP_LX, PART_MODE, PRED_MODE, PREV_INTRA_LUMA_PRED, RQT_ROOT_CBF, SPLIT_CU, SPLIT_TRANSFORM,
 };
 
 /// rangeTabLPS (H.265 table 9-44).
@@ -345,7 +348,7 @@ fn sps_nal(cfg: &Config) -> Vec<u8> {
     w.ue(3); // log2_diff_max_min_luma_coding_block_size -> CTB 64
     w.ue(0); // log2_min_luma_transform_block_size_minus2 -> 4
     w.ue(3); // log2_diff_max_min_luma_transform_block_size -> TU 32
-    w.ue(0); // max_transform_hierarchy_depth_inter
+    w.ue(3); // max_transform_hierarchy_depth_inter (TU32 -> TU8 splits)
     w.ue(3); // max_transform_hierarchy_depth_intra (TU32 -> TU8 splits)
     w.flag(false); // scaling_list_enabled_flag
     w.flag(false); // amp_enabled_flag
@@ -395,6 +398,220 @@ fn pps_nal(cfg: &Config) -> Vec<u8> {
     w.flag(false); // pps_extension_present_flag
     w.trailing();
     nal_unit(34, &w.into_bytes())
+}
+
+/// Prediction source for one coding unit: an intra mode, or an
+/// inter motion vector in quarter-luma-sample units (HEVC syntax
+/// units), restricted to even whole-sample displacements so the
+/// 4:2:0 chroma prediction is also an exact copy.
+#[derive(Clone, Copy)]
+enum Pred {
+    Intra(u8),
+    Inter(i32, i32),
+}
+
+/// Snapshot of a reconstructed picture used as the next frame's P-slice
+/// reference (the encoder replica of the decoder DPB's previous picture).
+struct RefPic {
+    planes: [Vec<u16>; 3],
+    pw: [usize; 3],
+    ph: [usize; 3],
+}
+
+fn snapshot(pic: &oc_hevc::picture::Picture) -> RefPic {
+    RefPic {
+        planes: [
+            pic.plane(0).data.clone(),
+            pic.plane(1).data.clone(),
+            pic.plane(2).data.clone(),
+        ],
+        pw: [pic.plane(0).width, pic.plane(1).width, pic.plane(2).width],
+        ph: [pic.plane(0).height, pic.plane(1).height, pic.plane(2).height],
+    }
+}
+
+fn ref_sample(refpic: &RefPic, c: usize, x: i32, y: i32) -> u16 {
+    let sx = x.clamp(0, refpic.pw[c] as i32 - 1) as usize;
+    let sy = y.clamp(0, refpic.ph[c] as i32 - 1) as usize;
+    refpic.planes[c][sy * refpic.pw[c] + sx]
+}
+
+/// Integer-pel prediction: copy the shifted reference block into the
+/// reconstruction plane (border replication outside the reference,
+/// exactly the samples the decoder's padded reference picture yields).
+fn predict_inter(
+    pic: &mut oc_hevc::picture::Picture,
+    refpic: &RefPic,
+    c: usize,
+    x: usize,
+    y: usize,
+    n: usize,
+    mvx: i32,
+    mvy: i32,
+) {
+    let pw = pic.plane(c).width;
+    let plane = pic.plane_mut(c);
+    for j in 0..n {
+        for i in 0..n {
+            plane.data[(y + j) * pw + x + i] =
+                ref_sample(refpic, c, (x + i) as i32 + mvx, (y + j) as i32 + mvy);
+        }
+    }
+}
+
+/// SAD of the 64x64 block at (x, y) against the reference at MV
+/// (orig planes are the source picture's tight 4:2:0 planes).
+fn block_sad(
+    orig: &[(&[u8], usize); 3],
+    refpic: &RefPic,
+    x: usize,
+    y: usize,
+    mvx: i32,
+    mvy: i32,
+) -> u64 {
+    let mut sad = 0u64;
+    for c in 0..3 {
+        let (cx, cy, n, cmvx, cmvy) = if c == 0 {
+            (x, y, 64usize, mvx, mvy)
+        } else {
+            (x / 2, y / 2, 32usize, mvx / 2, mvy / 2)
+        };
+        let (src, stride) = orig[c];
+        for j in 0..n {
+            for i in 0..n {
+                let o = src[(cy + j) * stride + cx + i] as i32;
+                let r = ref_sample(refpic, c, (cx + i) as i32 + cmvx, (cy + j) as i32 + cmvy) as i32;
+                sad += (o - r).unsigned_abs() as u64;
+            }
+        }
+    }
+    sad
+}
+
+/// Hierarchical integer-pel motion estimation for one 64x64 block:
+/// coarse full search at step 8 over ±32, then an even-step refinement
+/// around the winner.  Motion vectors stay even in both components so
+/// chroma prediction is also an exact integer copy.
+fn estimate_motion(
+    orig: &[(&[u8], usize); 3],
+    refpic: &RefPic,
+    x: usize,
+    y: usize,
+) -> (i32, i32, u64) {
+    let mut best = (0i32, 0i32, u64::MAX);
+    let mut mvx = -32i32;
+    while mvx <= 32 {
+        let mut mvy = -32i32;
+        while mvy <= 32 {
+            let sad = block_sad(orig, refpic, x, y, mvx, mvy);
+            if sad < best.2 {
+                best = (mvx, mvy, sad);
+            }
+            mvy += 8;
+        }
+        mvx += 8;
+    }
+    for step in [6i32, 2] {
+        let (bx, by, bs) = best;
+        let mut dx = -step;
+        while dx <= step {
+            let mut dy = -step;
+            while dy <= step {
+                let (nx, ny) = (bx + dx, by + dy);
+                if nx.abs() <= 32 && ny.abs() <= 32 {
+                    let sad = block_sad(orig, refpic, x, y, nx, ny);
+                    if sad < best.2 {
+                        best = (nx, ny, sad);
+                    }
+                }
+                dy += 2;
+            }
+            dx += 2;
+        }
+        let _ = bs;
+    }
+    best
+}
+
+/// AMVP candidate list for the 64x64 PU at (x, y) in the constrained
+/// encoder setup (single reference picture at POC-1, so every spatial
+/// candidate has the same temporal distance and no MV scaling applies;
+/// temporal MVP is disabled in the SPS).  Mirrors the decoder's
+/// derivation reduced to that case: A = below-left/left CU motion,
+/// B = above-right/above/above-left, B serving as A when no A exists,
+/// zero fill to two entries.
+fn amvp_candidates(pic: &oc_hevc::picture::Picture, x: usize, y: usize) -> [[i32; 2]; 2] {
+    let (w, h) = (pic.plane(0).width as i32, pic.plane(0).height as i32);
+    let mv_of = |px: i32, py: i32| -> Option<[i32; 2]> {
+        if px < 0 || py < 0 || px >= w || py >= h {
+            return None;
+        }
+        let m = pic.info.motion_at(px as usize, py as usize);
+        if m.used[0] {
+            Some([m.mv[0][0] as i32, m.mv[0][1] as i32])
+        } else {
+            None
+        }
+    };
+    let (x, y) = (x as i32, y as i32);
+    let a = mv_of(x - 1, y + 64).or_else(|| mv_of(x - 1, y + 63));
+    let b = mv_of(x + 64, y - 1)
+        .or_else(|| mv_of(x + 63, y - 1))
+        .or_else(|| mv_of(x - 1, y - 1));
+    let mut out = [[0i32; 2]; 2];
+    let mut n = 0usize;
+    if let Some(c0) = a.or(b) {
+        out[n] = c0;
+        n += 1;
+        if a.is_some() {
+            if let Some(bv) = b {
+                if bv != out[0] {
+                    out[n] = bv;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exp-Golomb order-1 bypass coding (the inverse of the decoder's
+/// `decode_bypass_egk(1)`).
+fn encode_egk1(enc: &mut CabacEncoder<'_>, mut v: u32) {
+    let mut n = 1u32;
+    while v >= (1u32 << n) {
+        enc.encode_bypass(1);
+        v -= 1u32 << n;
+        n += 1;
+    }
+    enc.encode_bypass(0);
+    for k in (0..n).rev() {
+        enc.encode_bypass((v >> k) & 1);
+    }
+}
+
+/// mvd_coding (7.3.8.7): greater0 flags for x and y, then greater1
+/// flags, then per component the Exp-Golomb remainder and sign bin.
+fn encode_mvd(enc: &mut CabacEncoder<'_>, mvd: [i32; 2]) {
+    let abs = [mvd[0].unsigned_abs(), mvd[1].unsigned_abs()];
+    let g0 = [abs[0] > 0, abs[1] > 0];
+    enc.encode_bin(ABS_MVD, g0[0] as u32);
+    enc.encode_bin(ABS_MVD, g0[1] as u32);
+    let g1 = [abs[0] > 1, abs[1] > 1];
+    if g0[0] {
+        enc.encode_bin(ABS_MVD + 1, g1[0] as u32);
+    }
+    if g0[1] {
+        enc.encode_bin(ABS_MVD + 1, g1[1] as u32);
+    }
+    for c in 0..2 {
+        if !g0[c] {
+            continue;
+        }
+        if g1[c] {
+            encode_egk1(enc, abs[c] - 2);
+        }
+        enc.encode_bypass((mvd[c] < 0) as u32);
+    }
 }
 
 /// Most-probable-mode candidates for the 64x64 CU at (x, y), mirroring
@@ -831,7 +1048,8 @@ fn eval_component(
     x: usize,
     y: usize,
     n: usize,
-    mode: u8,
+    pred: Pred,
+    refpic: Option<&RefPic>,
     qp: i32,
     inv: &[f64],
     keep_applied: bool,
@@ -845,7 +1063,15 @@ fn eval_component(
                 .copy_from_slice(&plane.data[(y + j) * pw + x..(y + j) * pw + x + n]);
         }
     }
-    oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2);
+    match pred {
+        Pred::Intra(mode) => oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2),
+        Pred::Inter(mvx, mvy) => {
+            // Quarter-luma units -> whole samples (exact: MVs are
+            // multiples of 8 quarter units by construction).
+            let (mx, my) = if c == 0 { (mvx >> 2, mvy >> 2) } else { (mvx >> 3, mvy >> 3) };
+            predict_inter(pic, refpic.expect("inter prediction without reference"), c, x, y, n, mx, my);
+        }
+    }
     let mut resid = vec![0i32; n * n];
     {
         let plane = pic.plane(c);
@@ -858,7 +1084,7 @@ fn eval_component(
     }
     let levels = forward_levels(&resid, n, qp, inv);
     let nnz = levels.iter().filter(|&&v| v != 0).count();
-    apply_levels(pic, c, x, y, n, mode, qp, &levels);
+    apply_levels(pic, c, x, y, n, pred, refpic, qp, &levels);
     let mut sse = 0u64;
     {
         let plane = pic.plane(c);
@@ -888,11 +1114,20 @@ fn apply_levels(
     x: usize,
     y: usize,
     n: usize,
-    mode: u8,
+    pred: Pred,
+    refpic: Option<&RefPic>,
     qp: i32,
     levels: &[i32],
 ) {
-    oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2);
+    match pred {
+        Pred::Intra(mode) => oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2),
+        Pred::Inter(mvx, mvy) => {
+            // Quarter-luma units -> whole samples (exact: MVs are
+            // multiples of 8 quarter units by construction).
+            let (mx, my) = if c == 0 { (mvx >> 2, mvy >> 2) } else { (mvx >> 3, mvy >> 3) };
+            predict_inter(pic, refpic.expect("inter prediction without reference"), c, x, y, n, mx, my);
+        }
+    }
     let log2 = n.trailing_zeros();
     let deq: Vec<i32> = levels
         .iter()
@@ -935,6 +1170,12 @@ enum TuTree {
 }
 
 impl TuTree {
+    fn any_luma(&self) -> bool {
+        match self {
+            TuTree::Leaf(e) => e.luma.iter().any(|&v| v != 0),
+            TuTree::Split { children, .. } => children.iter().any(|c| c.any_luma()),
+        }
+    }
     fn any_cb(&self) -> bool {
         match self {
             TuTree::Leaf(e) => e.cb.iter().any(|&v| v != 0),
@@ -957,7 +1198,8 @@ fn eval_tu_leaf(
     x: usize,
     y: usize,
     log2: u32,
-    mode: u8,
+    pred: Pred,
+    refpic: Option<&RefPic>,
     qp: i32,
     qp_c: i32,
     invs: &[(u32, Vec<f64>)],
@@ -967,10 +1209,10 @@ fn eval_tu_leaf(
         &invs.iter().find(|(s, _)| *s == l).unwrap().1
     };
     let n = 1usize << log2;
-    let (luma, sse_l, nnz_l) = eval_component(pic, orig[0].0, orig[0].1, 0, x, y, n, mode, qp, inv_for(log2), keep_applied);
+    let (luma, sse_l, nnz_l) = eval_component(pic, orig[0].0, orig[0].1, 0, x, y, n, pred, refpic, qp, inv_for(log2), keep_applied);
     let nc = n / 2;
-    let (cb, sse_cb, nnz_cb) = eval_component(pic, orig[1].0, orig[1].1, 1, x / 2, y / 2, nc, mode, qp_c, inv_for(log2 - 1), keep_applied);
-    let (cr, sse_cr, nnz_cr) = eval_component(pic, orig[2].0, orig[2].1, 2, x / 2, y / 2, nc, mode, qp_c, inv_for(log2 - 1), keep_applied);
+    let (cb, sse_cb, nnz_cb) = eval_component(pic, orig[1].0, orig[1].1, 1, x / 2, y / 2, nc, pred, refpic, qp_c, inv_for(log2 - 1), keep_applied);
+    let (cr, sse_cr, nnz_cr) = eval_component(pic, orig[2].0, orig[2].1, 2, x / 2, y / 2, nc, pred, refpic, qp_c, inv_for(log2 - 1), keep_applied);
     TuEval {
         luma,
         cb,
@@ -1035,14 +1277,15 @@ fn decide_apply(
     y: usize,
     log2: u32,
     depth: u32,
-    mode: u8,
+    pred: Pred,
+    refpic: Option<&RefPic>,
     qp: i32,
     qp_c: i32,
     invs: &[(u32, Vec<f64>)],
     lambda: f64,
 ) -> (TuTree, f64) {
     let saved = save_rect(pic, x, y, log2);
-    let leaf = eval_tu_leaf(pic, orig, x, y, log2, mode, qp, qp_c, invs, true);
+    let leaf = eval_tu_leaf(pic, orig, x, y, log2, pred, refpic, qp, qp_c, invs, true);
     let leaf_cost = leaf.sse as f64 + lambda * leaf.nnz as f64;
     if depth >= 3 || log2 <= 3 {
         return (TuTree::Leaf(leaf), leaf_cost);
@@ -1052,7 +1295,7 @@ fn decide_apply(
     let mut children = Vec::with_capacity(4);
     let mut split_cost = lambda; // split_transform_flag itself
     for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-        let (tree, cost) = decide_apply(pic, orig, x + dx, y + dy, log2 - 1, depth + 1, mode, qp, qp_c, invs, lambda);
+        let (tree, cost) = decide_apply(pic, orig, x + dx, y + dy, log2 - 1, depth + 1, pred, refpic, qp, qp_c, invs, lambda);
         split_cost += cost;
         children.push(Box::new(tree));
     }
@@ -1070,9 +1313,9 @@ fn decide_apply(
     } else {
         restore_rect(pic, x, y, log2, &saved);
         let n = 1usize << log2;
-        apply_levels(pic, 0, x, y, n, mode, qp, &leaf.luma);
-        apply_levels(pic, 1, x / 2, y / 2, n / 2, mode, qp_c, &leaf.cb);
-        apply_levels(pic, 2, x / 2, y / 2, n / 2, mode, qp_c, &leaf.cr);
+        apply_levels(pic, 0, x, y, n, pred, refpic, qp, &leaf.luma);
+        apply_levels(pic, 1, x / 2, y / 2, n / 2, pred, refpic, qp_c, &leaf.cb);
+        apply_levels(pic, 2, x / 2, y / 2, n / 2, pred, refpic, qp_c, &leaf.cr);
         (TuTree::Leaf(leaf), leaf_cost)
     }
 }
@@ -1088,7 +1331,7 @@ fn choose_mode(
     x0: usize,
     y0: usize,
     cands: &[u8; 3],
-) -> (u8, usize) {
+) -> (u8, usize, u64) {
     let mut best = (0u8, usize::MAX, 0usize); // (mode, score, idx)
     for (idx, &mode) in cands.iter().enumerate() {
         let mut score = 0u64;
@@ -1135,7 +1378,7 @@ fn choose_mode(
             best = (mode, score as usize, idx);
         }
     }
-    (best.0, best.2)
+    (best.0, best.2, best.1 as u64)
 }
 
 /// Scan order for one TU's coefficients (H.265 7.4.9.11): angular
@@ -1168,7 +1411,7 @@ fn emit_tu(
     depth: u32,
     parent_cb: bool,
     parent_cr: bool,
-    mode: u8,
+    pred: Pred,
     qp: i32,
     qp_c: i32,
 ) {
@@ -1188,15 +1431,19 @@ fn emit_tu(
             enc.encode_bin(CBF_LUMA, ev.luma.iter().any(|&v| v != 0) as u32);
             // Reconstruction was applied by decide_apply in stream
             // order; pic is unused here beyond that history.
-            let _ = (pic, mode, qp, qp_c);
+            let _ = (pic, qp, qp_c);
+            let scan = match pred {
+                Pred::Intra(mode) => scan_index(mode, log2 < 4),
+                Pred::Inter(..) => oc_hevc::residual::SCAN_DIAG,
+            };
             if ev.luma.iter().any(|&v| v != 0) {
-                encode_coeffs(enc, &ev.luma, log2, 0, scan_index(mode, log2 < 4));
+                encode_coeffs(enc, &ev.luma, log2, 0, scan);
             }
             if ev.cb.iter().any(|&v| v != 0) {
-                encode_coeffs(enc, &ev.cb, log2 - 1, 1, scan_index(mode, log2 < 4));
+                encode_coeffs(enc, &ev.cb, log2 - 1, 1, scan);
             }
             if ev.cr.iter().any(|&v| v != 0) {
-                encode_coeffs(enc, &ev.cr, log2 - 1, 2, scan_index(mode, log2 < 4));
+                encode_coeffs(enc, &ev.cr, log2 - 1, 2, scan);
             }
         }
         TuTree::Split {
@@ -1227,7 +1474,7 @@ fn emit_tu(
                     depth + 1,
                     *any_cb,
                     *any_cr,
-                    mode,
+                    pred,
                     qp,
                     qp_c,
                 );
@@ -1236,12 +1483,87 @@ fn emit_tu(
     }
 }
 
-/// Slice payload for one picture: header bits, then the CABAC stream of
-/// 64x64 intra CTUs.  Per transform unit the encoder runs the decoder's
-/// own prediction on its reconstruction picture, codes the quantized
-/// residual, and rebuilds the block with the decoder's inverse
-/// transform, so encoder and decoder reconstructions stay in lock-step.
-fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
+fn validate(cfg: &Config, yuv: &[u8]) -> Result<()> {
+    if cfg.width == 0 || cfg.height == 0 || cfg.width % 64 != 0 || cfg.height % 64 != 0 {
+        return Err(Error::InvalidSize);
+    }
+    if !(0..=51).contains(&cfg.qp) {
+        return Err(Error::InvalidQp);
+    }
+    let frame_bytes = (cfg.width as usize) * (cfg.height as usize) * 3 / 2;
+    if yuv.len() < frame_bytes {
+        return Err(Error::InputTooShort);
+    }
+    Ok(())
+}
+
+fn orig_planes<'a>(yuv: &'a [u8], w: usize, h: usize) -> [(&'a [u8], usize); 3] {
+    [
+        (&yuv[..w * h], w),
+        (&yuv[w * h..w * h + (w / 2) * (h / 2)], w / 2),
+        (&yuv[w * h + (w / 2) * (h / 2)..], w / 2),
+    ]
+}
+
+fn tu_invs() -> [(u32, Vec<f64>); 4] {
+    [
+        (2, inverse_dct_matrix(4)),
+        (3, inverse_dct_matrix(8)),
+        (4, inverse_dct_matrix(16)),
+        (5, inverse_dct_matrix(32)),
+    ]
+}
+
+fn split_lambda(cfg: &Config) -> f64 {
+    let dq1 = oc_hevc::transform::dequantize(1, cfg.qp, 8, 5, 16).max(1) as f64;
+    dq1 * dq1 / 4.0
+}
+
+/// Decides and emits the four 32x32 blocks of one 64x64 CU under `pred`
+/// (the caller has written the CU header bins that precede the
+/// transform tree; `root_cbf` is only coded for inter units).
+#[allow(clippy::too_many_arguments)]
+fn emit_cu_trees(
+    enc: &mut CabacEncoder<'_>,
+    pic: &mut oc_hevc::picture::Picture,
+    orig: &[(&[u8], usize); 3],
+    x0: usize,
+    y0: usize,
+    pred: Pred,
+    refpic: Option<&RefPic>,
+    cfg: &Config,
+    qp_c: i32,
+    invs: &[(u32, Vec<f64>)],
+    root_cbf: bool,
+) {
+    let lambda = split_lambda(cfg);
+    let mut trees: Vec<TuTree> = Vec::with_capacity(4);
+    for tu in 0..4 {
+        let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+        let (tree, _cost) = decide_apply(
+            pic, orig, tx, ty, 5, 1, pred, refpic, cfg.qp, qp_c, invs, lambda,
+        );
+        trees.push(tree);
+    }
+    if !root_cbf {
+        return;
+    }
+    let any_cb_cu = trees.iter().any(|t| t.any_cb());
+    let any_cr_cu = trees.iter().any(|t| t.any_cr());
+    enc.encode_bin(CBF_CHROMA, any_cb_cu as u32);
+    enc.encode_bin(CBF_CHROMA, any_cr_cu as u32);
+    for (tu, tree) in trees.iter().enumerate() {
+        let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+        emit_tu(
+            enc, pic, tree, tx, ty, 5, 1, any_cb_cu, any_cr_cu, pred, cfg.qp, qp_c,
+        );
+    }
+}
+
+/// IDR slice payload for one picture (see the module docs), returning
+/// the slice NAL and the reconstruction snapshot for use as the next
+/// P slice's reference.
+fn slice_nal_intra(cfg: &Config, yuv: &[u8]) -> (Vec<u8>, RefPic) {
     let mut hw = BitWriter::new();
     hw.flag(true); // first_slice_segment_in_pic_flag
     hw.flag(false); // no_output_of_prior_pics_flag (IRAP)
@@ -1253,24 +1575,11 @@ fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
 
     let (w, h) = (cfg.width as usize, cfg.height as usize);
     let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
-    let orig: [(&[u8], usize); 3] = [
-        (&yuv[..w * h], w),
-        (&yuv[w * h..w * h + (w / 2) * (h / 2)], w / 2),
-        (&yuv[w * h + (w / 2) * (h / 2)..], w / 2),
-    ];
+    let orig = orig_planes(yuv, w, h);
     let mut models = init_contexts(0, cfg.qp);
     let mut enc = CabacEncoder::new(&mut models);
-    let invs: [(u32, Vec<f64>); 4] = [
-        (2, inverse_dct_matrix(4)),
-        (3, inverse_dct_matrix(8)),
-        (4, inverse_dct_matrix(16)),
-        (5, inverse_dct_matrix(32)),
-    ];
+    let invs = tu_invs();
     let qp_c = chroma_qp_420(cfg.qp);
-    // Split-decision rate penalty per nonzero level, from the QP
-    // dequantizer step for a unit level at TU32.
-    let dq1 = oc_hevc::transform::dequantize(1, cfg.qp, 8, 5, 16).max(1) as f64;
-    let lambda = dq1 * dq1 / 4.0;
 
     for cty in 0..h / 64 {
         for ctx_ in 0..w / 64 {
@@ -1279,9 +1588,8 @@ fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
             // for a uniform 64x64 CU grid).
             enc.encode_bin(SPLIT_CU, 0);
             // coding_unit: intra, 2Nx2N implicit; PCM disabled in SPS.
-            // Mode decision: best-SAD of the three MPM candidates.
             let cands = mpm_candidates(&pic, x0, y0);
-            let (mode, midx) = choose_mode(&mut pic, &orig, x0, y0, &cands);
+            let (mode, midx, _sad) = choose_mode(&mut pic, &orig, x0, y0, &cands);
             enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
             match midx {
                 0 => enc.encode_bypass(0),
@@ -1297,32 +1605,10 @@ fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
             enc.encode_bin(INTRA_CHROMA_PRED, 0); // derived from luma
             pic.info.set_intra(x0, y0, 64, 64, mode, 0);
             pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
-
-            // Decide the TU split tree per 32x32 block (down to 8x8),
-            // then emit in decoder order.  The transform-tree root
-            // (TU64, depth 0) cbf_chroma flags cover the whole CU and
-            // are read before the forced split.
-            let mut trees: Vec<TuTree> = Vec::with_capacity(4);
-            for tu in 0..4 {
-                let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
-                let (tree, _cost) = decide_apply(
-                    &mut pic, &orig, tx, ty, 5, 1, mode, cfg.qp, qp_c, &invs, lambda,
-                );
-                trees.push(tree);
-            }
-            let any_cb_cu = trees.iter().any(|t| t.any_cb());
-            let any_cr_cu = trees.iter().any(|t| t.any_cr());
-            enc.encode_bin(CBF_CHROMA, any_cb_cu as u32);
-            enc.encode_bin(CBF_CHROMA, any_cr_cu as u32);
-            for (tu, tree) in trees.iter().enumerate() {
-                let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
-                emit_tu(
-                    &mut enc, &mut pic, tree, tx, ty, 5, 1, any_cb_cu, any_cr_cu, mode, cfg.qp,
-                    qp_c,
-                );
-            }
-            // end_of_slice_segment_flag follows every CTU: 1 only on the
-            // last CTU of the slice.
+            emit_cu_trees(
+                &mut enc, &mut pic, &orig, x0, y0, Pred::Intra(mode), None, cfg, qp_c, &invs,
+                true,
+            );
             let last_ctu = cty + 1 == h / 64 && ctx_ + 1 == w / 64;
             enc.encode_terminate(last_ctu as u32);
         }
@@ -1332,28 +1618,201 @@ fn slice_nal(cfg: &Config, yuv: &[u8]) -> Vec<u8> {
 
     let mut rbsp = header;
     rbsp.extend_from_slice(&cabac);
-    nal_unit(19, &rbsp)
+    let recon = snapshot(&pic);
+    (nal_unit(19, &rbsp), recon)
+}
+
+/// P slice payload for one picture: the previous reconstruction is the
+/// single reference (short-term RPS in the slice header naming POC-1).
+/// Per 64x64 CU the encoder picks intra (best MPM candidate) or inter
+/// (hierarchical integer-pel motion estimation, 2Nx2N, explicit MV via
+/// AMVP) by SAD, then codes residuals through the same TU machinery as
+/// the IDR slice.
+fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, refpic: &RefPic) -> (Vec<u8>, RefPic) {
+    let mut hw = BitWriter::new();
+    hw.flag(true); // first_slice_segment_in_pic_flag
+    // no_output_of_prior_pics_flag is absent: TRAIL_R is not an IRAP NAL.
+    hw.ue(0); // slice_pic_parameter_set_id
+    hw.ue(1); // slice_type (P)
+    hw.u(poc & 0xF, 4); // pic_order_cnt_lsb (log2_max_poc_lsb = 4)
+    hw.flag(false); // short_term_ref_pic_set_sps_flag
+    // st_ref_pic_set for the previous picture: one negative entry at
+    // distance 1, used by the current picture.
+    hw.ue(1); // num_negative_pics
+    hw.ue(0); // num_positive_pics
+    hw.ue(0); // delta_poc_s0_minus1[0] (distance 1)
+    hw.flag(true); // used_by_curr_pic_s0_flag[0]
+    hw.flag(false); // num_ref_idx_active_override_flag
+    hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
+    hw.se(0); // slice_qp_delta
+    hw.align_one();
+    let header = hw.into_bytes();
+
+    let (w, h) = (cfg.width as usize, cfg.height as usize);
+    let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
+    let orig = orig_planes(yuv, w, h);
+    let mut models = init_contexts(1, cfg.qp);
+    let mut enc = CabacEncoder::new(&mut models);
+    let invs = tu_invs();
+    let qp_c = chroma_qp_420(cfg.qp);
+
+    for cty in 0..h / 64 {
+        for ctx_ in 0..w / 64 {
+            let (x0, y0) = (ctx_ * 64, cty * 64);
+            enc.encode_bin(SPLIT_CU, 0);
+            // cu_skip_flag = 0 (context increment 0: no CU ever skips).
+            enc.encode_bin(CU_SKIP, 0);
+
+            let cands = mpm_candidates(&pic, x0, y0);
+            let (mode, midx, intra_sad) = choose_mode(&mut pic, &orig, x0, y0, &cands);
+            let (smvx, smvy, inter_sad) = estimate_motion(&orig, refpic, x0, y0);
+            let (mvx, mvy) = (smvx * 4, smvy * 4); // samples -> quarter-luma units
+            let use_inter = inter_sad < intra_sad;
+
+            let (pred, ref_opt, root_cbf) = if use_inter {
+                enc.encode_bin(PRED_MODE, 0); // inter
+                enc.encode_bin(PART_MODE, 1); // 2Nx2N
+                enc.encode_bin(MERGE_FLAG, 0);
+                let amvp = amvp_candidates(&pic, x0, y0);
+                let mv = [mvx, mvy];
+                let cost = |c: [i32; 2]| (mv[0] - c[0]).unsigned_abs() + (mv[1] - c[1]).unsigned_abs();
+                let mvp_idx = usize::from(cost(amvp[1]) < cost(amvp[0]));
+                let mvd = [mv[0] - amvp[mvp_idx][0], mv[1] - amvp[mvp_idx][1]];
+                encode_mvd(&mut enc, mvd);
+                enc.encode_bin(MVP_LX, mvp_idx as u32);
+                pic.info.set_motion(
+                    x0,
+                    y0,
+                    64,
+                    64,
+                    oc_hevc::motion::Motion {
+                        mv: [[mvx as i16, mvy as i16], [0, 0]],
+                        ref_idx: [0, 0],
+                        used: [true, false],
+                    },
+                );
+                pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTER, 6);
+                (Pred::Inter(mvx, mvy), Some(refpic), true)
+            } else {
+                enc.encode_bin(PRED_MODE, 1); // intra
+                enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
+                match midx {
+                    0 => enc.encode_bypass(0),
+                    1 => {
+                        enc.encode_bypass(1);
+                        enc.encode_bypass(0);
+                    }
+                    _ => {
+                        enc.encode_bypass(1);
+                        enc.encode_bypass(1);
+                    }
+                }
+                enc.encode_bin(INTRA_CHROMA_PRED, 0);
+                pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+                (Pred::Intra(mode), None, true)
+            };
+            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+
+            // The TU decision runs (and applies the reconstruction)
+            // before the rqt_root_cbf bin is emitted; for inter units
+            // that bin gates the whole transform tree.
+            let lambda = split_lambda(cfg);
+            let mut trees: Vec<TuTree> = Vec::with_capacity(4);
+            for tu in 0..4 {
+                let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+                let (tree, _cost) = decide_apply(
+                    &mut pic, &orig, tx, ty, 5, 1, pred, ref_opt, cfg.qp, qp_c, &invs, lambda,
+                );
+                trees.push(tree);
+            }
+            let root_coded = if use_inter {
+                let any = trees.iter().any(|t| t.any_luma() || t.any_cb() || t.any_cr());
+                enc.encode_bin(RQT_ROOT_CBF, any as u32);
+                any
+            } else {
+                root_cbf
+            };
+            if root_coded {
+                let any_cb_cu = trees.iter().any(|t| t.any_cb());
+                let any_cr_cu = trees.iter().any(|t| t.any_cr());
+                enc.encode_bin(CBF_CHROMA, any_cb_cu as u32);
+                enc.encode_bin(CBF_CHROMA, any_cr_cu as u32);
+                for (tu, tree) in trees.iter().enumerate() {
+                    let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+                    emit_tu(
+                        &mut enc, &mut pic, tree, tx, ty, 5, 1, any_cb_cu, any_cr_cu, pred,
+                        cfg.qp, qp_c,
+                    );
+                }
+            }
+            let last_ctu = cty + 1 == h / 64 && ctx_ + 1 == w / 64;
+            enc.encode_terminate(last_ctu as u32);
+        }
+    }
+    enc.flush_bytes(2);
+    let cabac = enc.into_bytes();
+
+    let mut rbsp = header;
+    rbsp.extend_from_slice(&cabac);
+    let recon = snapshot(&pic);
+    (nal_unit(1, &rbsp), recon)
 }
 
 /// Encodes one 4:2:0 8-bit picture as an Annex B stream (VPS, SPS, PPS,
 /// one IDR slice) with all-intra 64x64 CTUs and 32x32 luma / 16x16
 /// chroma transform units under MPM-0 prediction.
 pub fn encode_picture(cfg: &Config, yuv: &[u8]) -> Result<Vec<u8>> {
-    if cfg.width == 0 || cfg.height == 0 || cfg.width % 64 != 0 || cfg.height % 64 != 0 {
-        return Err(Error::InvalidSize);
-    }
-    if !(0..=51).contains(&cfg.qp) {
-        return Err(Error::InvalidQp);
-    }
-    let frame_bytes = (cfg.width as usize) * (cfg.height as usize) * 3 / 2;
-    if yuv.len() < frame_bytes {
-        return Err(Error::InputTooShort);
-    }
+    validate(cfg, yuv)?;
     let mut out = vps_nal();
     out.extend_from_slice(&sps_nal(cfg));
     out.extend_from_slice(&pps_nal(cfg));
-    out.extend_from_slice(&slice_nal(cfg, yuv));
+    let (nal, _recon) = slice_nal_intra(cfg, yuv);
+    out.extend_from_slice(&nal);
     Ok(out)
+}
+
+/// Stateful sequence encoder: the first frame is an IDR picture (with
+/// parameter sets), every following frame is a P slice predicted from
+/// the previous frame's reconstruction.  POCs count 0, 1, 2, ... in
+/// display (= decode) order; there is no B-frame reordering.
+pub struct SequenceEncoder {
+    cfg: Config,
+    poc: u32,
+    prev: Option<RefPic>,
+}
+
+impl SequenceEncoder {
+    pub fn new(cfg: Config) -> Self {
+        SequenceEncoder {
+            cfg,
+            poc: 0,
+            prev: None,
+        }
+    }
+
+    /// Encodes one frame; the returned bytes are ready to append to
+    /// the Annex B stream (parameter sets precede the first frame).
+    pub fn encode_frame(&mut self, yuv: &[u8]) -> Result<Vec<u8>> {
+        validate(&self.cfg, yuv)?;
+        match &self.prev {
+            None => {
+                let mut out = vps_nal();
+                out.extend_from_slice(&sps_nal(&self.cfg));
+                out.extend_from_slice(&pps_nal(&self.cfg));
+                let (nal, recon) = slice_nal_intra(&self.cfg, yuv);
+                out.extend_from_slice(&nal);
+                self.prev = Some(recon);
+                self.poc = 1;
+                Ok(out)
+            }
+            Some(prev) => {
+                let (nal, recon) = slice_nal_inter(&self.cfg, yuv, self.poc, prev);
+                self.prev = Some(recon);
+                self.poc += 1;
+                Ok(nal)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1439,6 +1898,63 @@ mod tests {
         let bad = Config { width: 100, ..cfg };
         assert_eq!(encode_picture(&bad, &[0u8; 10000]), Err(Error::InvalidSize));
     }
+    #[test]
+    fn sequence_p_frames_track_motion() {
+        // Two frames differing only by a translating bright block:
+        // frame 1 must arrive as a P slice whose reconstruction follows
+        // the block, in far fewer bytes than an all-intra coding.
+        let cfg = Config {
+            width: 128,
+            height: 64,
+            qp: 26,
+        };
+        let make = |dx: usize, dy: usize| -> Vec<u8> {
+            let mut yuv = vec![0u8; 128 * 64 * 3 / 2];
+            for y in 0..64 {
+                for x in 0..128 {
+                    yuv[y * 128 + x] = (80 + (x + y) / 4) as u8;
+                }
+            }
+            for y in 0..32 {
+                for x in 0..32 {
+                    yuv[(16 + dy + y) * 128 + 16 + dx + x] = 200;
+                }
+            }
+            for i in 128 * 64..yuv.len() {
+                yuv[i] = 128;
+            }
+            yuv
+        };
+        let f0 = make(0, 0);
+        let f1 = make(8, 4);
+        let mut enc = SequenceEncoder::new(cfg);
+        let mut stream = enc.encode_frame(&f0).unwrap();
+        let p_bytes = enc.encode_frame(&f1).unwrap();
+        stream.extend_from_slice(&p_bytes);
+        let intra_alone = encode_picture(&cfg, &f1).unwrap().len();
+        assert!(
+            p_bytes.len() < intra_alone,
+            "P frame {} bytes not smaller than intra {} bytes",
+            p_bytes.len(),
+            intra_alone
+        );
+        let mut dec = oc_hevc::Decoder::new();
+        let pics = dec.decode_annex_b(&stream).unwrap();
+        assert_eq!(pics.len(), 2);
+        let mae = |pic: &oc_hevc::picture::Picture, src: &[u8]| -> i64 {
+            pic.y.data
+                .iter()
+                .zip(src[..128 * 64].iter())
+                .map(|(a, b)| (*a as i64 - *b as i64).abs())
+                .sum::<i64>()
+                / (128 * 64) as i64
+        };
+        let err_moved = mae(&pics[1], &f1);
+        let err_static = mae(&pics[1], &f0);
+        assert!(err_moved < err_static, "P frame did not track the motion: {err_moved} vs {err_static}");
+        assert!(err_moved < 8, "P frame mean abs error {err_moved} too large");
+    }
+
     #[test]
     fn forward_inverse_round_trip() {
         // The forward transform must invert the decoder's two-pass map

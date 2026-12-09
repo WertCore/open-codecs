@@ -1,7 +1,9 @@
-# Encoder conformance: ochevcenc writes an all-intra HEVC stream
-# (64x64 CTUs, MPM-0 prediction, 32x32/16x16 transform units with coded
-# residuals).  FFmpeg is the oracle: its decode must match our decoder
-# sample for sample, and the stream must stay close to the input.
+# Encoder conformance: ochevcenc writes an HEVC stream whose first
+# frame is all-intra (IDR) and whose following frames are P slices
+# with integer-pel motion estimation: 64x64 CTUs, 32x32/16x16 transform
+# units with coded residuals.  FFmpeg is the oracle: its decode must
+# match our decoder sample for sample, and the stream must stay close
+# to the input.
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
@@ -40,6 +42,15 @@ foreach ($qp in @(20, 32)) {
   if ($n -eq 0 -or ($sum / $n) -gt 8) { $close = $false }
   if (($same -match 'differing 0 ') -and $close) { $pass++; Write-Output ('PASS qp{0}' -f $qp) }
   else { $fail++; Write-Output ('FAIL qp{0} :: {1} close={2}' -f $qp, $same, $close) }
+}
+# Inter check: the qp32 stream's frames must be I,P,P (IDR then two
+# P slices), proving the later frames really are inter-coded.
+$probe = Join-Path (Split-Path $ff) 'ffprobe.exe'
+if (Test-Path $probe) {
+  $ann32 = Join-Path $mk 'enc_qp32.265'
+  $types = (& $probe -hide_banner -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $ann32 2>$null) -join ','
+  if ($types -match 'I,P,P') { $pass++; Write-Output 'PASS inter' }
+  else { $fail++; Write-Output ('FAIL inter :: pict_type={0}' -f $types) }
 }
 # MP4 output: the muxed file must decode identically in FFmpeg and ocdecode.
 $mp4 = Join-Path $mk 'enc_qp32.mp4'
