@@ -1,0 +1,8 @@
+:root{
+  --oc-primary:#168BFF;
+  --oc-accent:#04C5E8;
+  --oc-secondary:#0D47A1;
+  --oc-dark:#0B1020;
+  --oc-light:#E8F0FF;
+  --oc-gradient:linear-gradient(135deg,#04C5E8,#168BFF 50%,#0D47A1);
+}
