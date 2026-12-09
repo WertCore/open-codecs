@@ -142,10 +142,46 @@ impl Default for Color {
     }
 }
 
+/// One component entry of an `uncC` record.
+#[derive(Clone, Debug)]
+struct UncComp {
+    bit_depth: u32,
+    format: u8,
+    align_size: u8,
+}
+
+/// Uncompressed image configuration (`uncC` property, ISO/IEC 23001-17).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct UncConfig {
+    profile: u32,
+    comps: Vec<UncComp>,
+    sampling: u8,
+    interleave: u8,
+    block_size: u32,
+    flags: u8,
+    pixel_size: u8,
+    row_align: u32,
+    tile_align: u32,
+    tile_cols: u32,
+    tile_rows: u32,
+}
+
+/// Generic compression configuration (`cmpC` property).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct CmpConfig {
+    comp_type: [u8; 4],
+    entity: u8,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ItemProps {
     hvc_c: Option<HvcC>,
     av1_c: Option<Vec<u8>>,
+    unc: Option<UncConfig>,
+    cmpd: Vec<u16>,
+    cmp_c: Option<CmpConfig>,
     width: Option<usize>,
     height: Option<usize>,
     color: Color,
@@ -509,6 +545,15 @@ impl<'a> File<'a> {
                 b"av1C" => {
                     out.av1_c = Some(p.payload.clone());
                 }
+                b"uncC" => {
+                    out.unc = parse_unc_config(&p.payload);
+                }
+                b"cmpd" => {
+                    out.cmpd = parse_cmpd(&p.payload);
+                }
+                b"cmpC" => {
+                    out.cmp_c = parse_cmp_config(&p.payload);
+                }
                 b"hvcC" => {
                     if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(&p.payload) {
                         let mut sets = Vec::new();
@@ -641,6 +686,10 @@ impl<'a> File<'a> {
                 let props = self.item_props(item.id);
                 self.decode_av1_item(item, &props)
             }
+            b"unci" => {
+                let props = self.item_props(item.id);
+                self.decode_unci_item(item, &props)
+            }
             b"iden" => {
                 if depth >= 8 {
                     return err("iden reference chain is too deep");
@@ -693,6 +742,16 @@ impl<'a> File<'a> {
                     }
                 }
                 (picture.visible_width, picture.visible_height, v)
+            }
+            b"unci" => {
+                let img = self.decode_unci_item(item, &props)?;
+                match img.alpha {
+                    Some(a) => (img.width, img.height, a),
+                    None => {
+                        let v = img.rgb.chunks_exact(3).map(|px| px[0]).collect();
+                        (img.width, img.height, v)
+                    }
+                }
             }
             b"av01" => {
                 let (decoded, seq) = self.decode_av1_picture(item, &props)?;
@@ -759,6 +818,25 @@ impl<'a> File<'a> {
     fn decode_av1_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
         let (decoded, seq) = self.decode_av1_picture(item, props)?;
         av1_picture_to_image(decoded, &seq, &props.color)
+    }
+
+    fn decode_unci_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
+        let cfg = props
+            .unc
+            .as_ref()
+            .ok_or_else(|| Error("unci item has no uncC property".into()))?;
+        let (w, h) = match (props.width, props.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+            _ => return err("unci item has no ispe dimensions"),
+        };
+        let payload = self.item_payload(item)?;
+        let raw = match &props.cmp_c {
+            Some(cmp) => decompress_entities(&payload, cmp)?,
+            None => payload,
+        };
+        let types = unci_component_types(cfg, props, cfg.comps.len());
+        let planes = decode_unci_layout(cfg, &types, &raw, w, h)?;
+        unci_planes_to_image(&planes, cfg, props, w, h)
     }
 
     fn decode_hevc_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
@@ -1069,6 +1147,826 @@ fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
+    // Full box: version/flags (4), profile u32, component_count u32,
+    // per-component records (index u16, bit_depth_minus1 u8, format u8,
+    // align_size u8), then the 24-byte tail.
+    if payload.len() < 36 {
+        return None;
+    }
+    let profile = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let count = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]) as usize;
+    if count == 0 || payload.len() < 12 + 5 * count + 24 {
+        return None;
+    }
+    let mut comps = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = 12 + 5 * i;
+        comps.push(UncComp {
+            bit_depth: payload[o + 2] as u32 + 1,
+            format: payload[o + 3],
+            align_size: payload[o + 4],
+        });
+    }
+    let t = 12 + 5 * count;
+    let u32at = |o: usize| u32::from_be_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+    Some(UncConfig {
+        profile,
+        comps,
+        sampling: payload[t],
+        interleave: payload[t + 1],
+        block_size: u32at(t + 2),
+        flags: payload[t + 6],
+        pixel_size: payload[t + 7],
+        row_align: u32at(t + 8),
+        tile_align: u32at(t + 12),
+        tile_cols: u32at(t + 16) + 1,
+        tile_rows: u32at(t + 20) + 1,
+    })
+}
+
+fn parse_cmpd(payload: &[u8]) -> Vec<u16> {
+    if payload.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let o = 4 + 2 * i;
+        if o + 2 > payload.len() {
+            break;
+        }
+        out.push(u16::from_be_bytes([payload[o], payload[o + 1]]));
+    }
+    out
+}
+
+fn parse_cmp_config(payload: &[u8]) -> Option<CmpConfig> {
+    if payload.len() < 9 {
+        return None;
+    }
+    Some(CmpConfig {
+        comp_type: [payload[4], payload[5], payload[6], payload[7]],
+        entity: payload[8],
+    })
+}
+
+/// MSB-first bit reader over the uncompressed item data.
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        BitReader { data, pos: 0 }
+    }
+
+    fn read_bits(&mut self, n: u32) -> Result<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            if self.pos >= self.data.len() * 8 {
+                return err("unci data ends unexpectedly");
+            }
+            let byte = self.data[self.pos >> 3];
+            let bit = (byte >> (7 - (self.pos & 7))) & 1;
+            v = (v << 1) | bit as u32;
+            self.pos += 1;
+        }
+        Ok(v)
+    }
+
+    fn align_to(&mut self, unit_bits: usize) {
+        if unit_bits > 0 {
+            self.pos = (self.pos + unit_bits - 1) / unit_bits * unit_bits;
+        }
+    }
+
+    fn align_from(&mut self, start: usize, unit_bits: usize) {
+        if unit_bits > 0 {
+            let rel = self.pos - start;
+            self.pos = start + (rel + unit_bits - 1) / unit_bits * unit_bits;
+        }
+    }
+}
+
+/// One decoded uncompressed component plane (native bit depth values).
+struct UncPlane {
+    width: usize,
+    height: usize,
+    data: Vec<u16>,
+}
+
+/// Component types for an unci item: the associated `cmpd` property
+/// when present, else the conventional fallback by sampling.
+fn unci_component_types(cfg: &UncConfig, props: &ItemProps, n: usize) -> Vec<u16> {
+    if props.cmpd.len() == n {
+        return props.cmpd.clone();
+    }
+    match (cfg.sampling, n) {
+        (_, 1) => vec![0],
+        (0, 3) => vec![4, 5, 6],
+        (0, 4) => vec![4, 5, 6, 7],
+        _ => vec![1, 2, 3].into_iter().take(n).collect(),
+    }
+}
+
+/// Subsampling of component `c`: chroma components (types 2 and 3)
+/// follow the uncC sampling type; everything else is full resolution.
+fn comp_subsampling(cfg: &UncConfig, types: &[u16], c: usize) -> (usize, usize) {
+    let is_chroma = types.get(c).map_or(false, |&t| t == 2 || t == 3);
+    if !is_chroma {
+        (1, 1)
+    } else {
+        match cfg.sampling {
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => (1, 1),
+        }
+    }
+}
+
+fn read_unci_sample(
+    br: &mut BitReader<'_>,
+    comp: &UncComp,
+    little_endian: bool,
+) -> Result<u32> {
+    let bd = comp.bit_depth;
+    if comp.align_size > 0 {
+        // The sample sits right-aligned in an `align_size`-byte field:
+        // align to the field boundary, skip the leading pad bits, then
+        // read the sample bits.
+        let unit = comp.align_size as usize * 8;
+        br.align_to(unit);
+        if (unit as u32) > bd {
+            let _ = br.read_bits(unit as u32 - bd)?;
+        }
+        // (little-endian multi-byte fields need no leading pad skip
+        // beyond this when bd is a multiple of 8)
+    }
+    let v = if bd > 8 && little_endian {
+        // Multi-byte little-endian sample.
+        let lo = br.read_bits(8)?;
+        let hi = br.read_bits(8)?;
+        let mut val = (hi << 8) | lo;
+        for _ in 3..bd / 8 {
+            val = (val << 8) | br.read_bits(8)?;
+        }
+        val
+    } else {
+        br.read_bits(bd)?
+    };
+    Ok(v)
+}
+
+/// Decodes the (already decompressed) uncompressed sample layout into
+/// per-component planes.
+fn decode_unci_layout(
+    cfg: &UncConfig,
+    types: &[u16],
+    raw: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<Vec<UncPlane>> {
+    if cfg.block_size > 0 {
+        return err("unci block_size is not supported");
+    }
+    if cfg.comps.iter().any(|c| c.format != 0) {
+        return err("unci component format is not supported");
+    }
+    let little_endian = cfg.flags & 0x80 != 0;
+    let subs = |c: usize| comp_subsampling(cfg, types, c);
+    let mut planes: Vec<UncPlane> = cfg
+        .comps
+        .iter()
+        .enumerate()
+        .map(|(c, _)| {
+            let (sx, sy) = subs(c);
+            let (pw, ph) = (w.div_ceil(sx), h.div_ceil(sy));
+            UncPlane {
+                width: pw,
+                height: ph,
+                data: vec![0u16; pw * ph],
+            }
+        })
+        .collect();
+
+    let cols = cfg.tile_cols.max(1) as usize;
+    let rows = cfg.tile_rows.max(1) as usize;
+    let tw = w.div_ceil(cols);
+    let th = h.div_ceil(rows);
+    let mut br = BitReader::new(raw);
+
+    // Reads one sample of component `c` into its plane at (cx, cy).
+    macro_rules! put_sample {
+        ($c:expr, $cx:expr, $cy:expr) => {{
+            let c: usize = $c;
+            let v = read_unci_sample(&mut br, &cfg.comps[c], little_endian)?;
+            let pw = planes[c].width;
+            planes[c].data[$cy * pw + $cx] = v as u16;
+        }};
+    }
+    // End-of-row padding: rows are byte-aligned, or aligned to
+    // `row_align` bytes when configured (relative to the row start).
+    macro_rules! pad_row {
+        ($start:expr) => {
+            if cfg.row_align > 0 {
+                br.align_from($start, cfg.row_align as usize * 8);
+            } else {
+                br.align_from($start, 8);
+            }
+        };
+    }
+    // One component's rows within a tile rectangle.
+    macro_rules! comp_segment {
+        ($c:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr) => {{
+            let c: usize = $c;
+            let (sx, sy) = subs(c);
+            let (cx0, cy0) = ($x0 / sx, $y0 / sy);
+            let (cx1, cy1) = ($x1.div_ceil(sx), $y1.div_ceil(sy));
+            for cy in cy0..cy1 {
+                let row_start = br.pos;
+                for cx in cx0..cx1 {
+                    put_sample!(c, cx, cy);
+                }
+                pad_row!(row_start);
+            }
+        }};
+    }
+
+    let tiles: Vec<(usize, usize)> = (0..rows)
+        .flat_map(|tr| (0..cols).map(move |tc| (tc * tw, tr * th)))
+        .collect();
+
+    match cfg.interleave {
+        4 => {
+            // Tile-component: component-major; each component's tiles
+            // in sequence, tile_align padding each tile segment.
+            for c in 0..cfg.comps.len() {
+                for &(x0, y0) in &tiles {
+                    let seg_start = br.pos;
+                    let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                    comp_segment!(c, x0, y0, x1, y1);
+                    if cfg.tile_align > 0 {
+                        br.align_from(seg_start, cfg.tile_align as usize * 8);
+                    }
+                }
+            }
+        }
+        0 => {
+            // Component: within each tile, component planes in sequence.
+            for &(x0, y0) in &tiles {
+                let tile_start = br.pos;
+                let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                for c in 0..cfg.comps.len() {
+                    comp_segment!(c, x0, y0, x1, y1);
+                }
+                if cfg.tile_align > 0 {
+                    br.align_from(tile_start, cfg.tile_align as usize * 8);
+                }
+            }
+        }
+        1 | 5 => {
+            // Pixel-interleaved within each tile.
+            for &(x0, y0) in &tiles {
+                let tile_start = br.pos;
+                let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                for ly in y0..y1 {
+                    let row_start = br.pos;
+                    for lx in x0..x1 {
+                        let pix_start = br.pos;
+                        for c in 0..cfg.comps.len() {
+                            let (sx, sy) = subs(c);
+                            if lx % sx == 0 && ly % sy == 0 {
+                                put_sample!(c, lx / sx, ly / sy);
+                            }
+                        }
+                        if cfg.pixel_size > 0 {
+                            let end = pix_start + cfg.pixel_size as usize * 8;
+                            if br.pos < end {
+                                br.pos = end;
+                            }
+                        }
+                    }
+                    pad_row!(row_start);
+                }
+                if cfg.tile_align > 0 {
+                    br.align_from(tile_start, cfg.tile_align as usize * 8);
+                }
+            }
+        }
+        3 => {
+            // Row-interleaved: each luma row holds every component's
+            // corresponding sample row segment.
+            for &(x0, y0) in &tiles {
+                let tile_start = br.pos;
+                let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                for ly in y0..y1 {
+                    for c in 0..cfg.comps.len() {
+                        let (sx, sy) = subs(c);
+                        if ly % sy != 0 {
+                            continue;
+                        }
+                        let seg_start = br.pos;
+                        let (cx0, cx1) = (x0 / sx, x1.div_ceil(sx));
+                        for cx in cx0..cx1 {
+                            put_sample!(c, cx, ly / sy);
+                        }
+                        pad_row!(seg_start);
+                    }
+                }
+                if cfg.tile_align > 0 {
+                    br.align_from(tile_start, cfg.tile_align as usize * 8);
+                }
+            }
+        }
+        2 => {
+            // Mixed: segments follow component order; full-resolution
+            // components are planar, subsampled components form one
+            // pixel-interleaved group emitted at their first component.
+            for &(x0, y0) in &tiles {
+                let tile_start = br.pos;
+                let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                let pixel_comps: Vec<usize> = (0..cfg.comps.len())
+                    .filter(|&c| subs(c) != (1, 1))
+                    .collect();
+                let mut emitted_pixel = false;
+                for c in 0..cfg.comps.len() {
+                    if subs(c) != (1, 1) {
+                        if emitted_pixel {
+                            continue;
+                        }
+                        emitted_pixel = true;
+                        for ly in y0..y1 {
+                            let row_start = br.pos;
+                            for lx in x0..x1 {
+                                for &pc in &pixel_comps {
+                                    let (sx, sy) = subs(pc);
+                                    if lx % sx == 0 && ly % sy == 0 {
+                                        put_sample!(pc, lx / sx, ly / sy);
+                                    }
+                                }
+                            }
+                            pad_row!(row_start);
+                        }
+                    } else {
+                        comp_segment!(c, x0, y0, x1, y1);
+                    }
+                }
+                if cfg.tile_align > 0 {
+                    br.align_from(tile_start, cfg.tile_align as usize * 8);
+                }
+            }
+        }
+        other => {
+            return err(format!("unsupported unci interleave type {other}"));
+        }
+    }
+    Ok(planes)
+}
+
+/// Scales a native-depth sample to 8 bit: bit replication below
+/// 8 bit, rounded shift-down above 8 bit.
+fn scale_to_8bit(v: u16, bit_depth: u32) -> u8 {
+    let bd = bit_depth.min(16);
+    if bd == 0 {
+        return 0;
+    }
+    if bd < 8 {
+        let mask = (1u32 << bd) - 1;
+        let mut out = 0u32;
+        let mut bits = 0u32;
+        while bits < 8 {
+            out = (out << bd) | ((v as u32) & mask);
+            bits += bd;
+        }
+        (out >> (bits - 8)) as u8
+    } else if bd == 8 {
+        v.min(255) as u8
+    } else {
+        let shift = bd - 8;
+        let rounded = (v as u32 + (1u32 << (shift - 1))) >> shift;
+        rounded.min(255) as u8
+    }
+}
+
+/// Assembles decoded uncompressed components into an image according
+/// to their `cmpd` types.
+fn unci_planes_to_image(
+    planes: &[UncPlane],
+    cfg: &UncConfig,
+    props: &ItemProps,
+    w: usize,
+    h: usize,
+) -> Result<Image> {
+    let types = unci_component_types(cfg, props, planes.len());
+    let find = |t: u16| types.iter().position(|&x| x == t);
+    // YCbCr family (types 1/2/3), optionally luma-only (type 1 alone).
+    if types.iter().all(|&t| (1..=3).contains(&t)) && types.contains(&1) {
+        let wrap = |idx: Option<usize>| -> oc_hevc::picture::Plane {
+            match idx {
+                Some(i) => oc_hevc::picture::Plane {
+                    width: planes[i].width,
+                    height: planes[i].height,
+                    data: planes[i].data.clone(),
+                },
+                None => oc_hevc::picture::Plane {
+                    width: w,
+                    height: h,
+                    data: vec![0; w * h],
+                },
+            }
+        };
+        let y_plane = wrap(find(1));
+        let u_plane = wrap(find(2));
+        let v_plane = wrap(find(3));
+        let (sub_w, sub_h) = match cfg.sampling {
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => (1, 1),
+        };
+        let bd = cfg.comps[find(1).unwrap()].bit_depth;
+        let mono = types.len() == 1;
+        // Uncompressed YCbCr without a limited-range colour description
+        // converts full-range in the native bit depth: integer chroma
+        // offsets from the mid-point, nearest chroma samples, then a
+        // rounded downscale to 8 bit.
+        let same_bd = types
+            .iter()
+            .all(|&t| find(t).map(|i| cfg.comps[i].bit_depth) == Some(bd));
+        if same_bd && bd >= 1 && !(props.color.matrix != 0 && !props.color.full_range) {
+            let bdc = bd.min(16);
+            let maxv = ((1u32 << bdc) - 1) as f32;
+            let centre = (1u32 << (bdc - 1)) as f32;
+            let matrix = if props.color.matrix == 0 || props.color.matrix == 2 {
+                if h >= 576 {
+                    1
+                } else {
+                    5
+                }
+            } else {
+                props.color.matrix
+            };
+            let (kr, kb) = match matrix {
+                1 => (0.2126, 0.0722),
+                5 | 6 => (0.299, 0.114),
+                9 | 10 => (0.2627, 0.0593),
+                _ => (0.2126, 0.0722),
+            };
+            let kg = 1.0 - kr - kb;
+            let cr_r = 2.0 * (1.0 - kr);
+            let cb_b = 2.0 * (1.0 - kb);
+            let cb_g = 2.0 * kb * (1.0 - kb) / kg;
+            let cr_g = 2.0 * kr * (1.0 - kr) / kg;
+            let yi = find(1).unwrap();
+            let ui = find(2);
+            let vi = find(3);
+            let (csx, csy) = ui
+                .map(|i| comp_subsampling(cfg, &types, i))
+                .unwrap_or((1, 1));
+            let sample_at = |plane: &UncPlane, x: usize, y: usize| -> u16 {
+                if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
+                    0
+                } else {
+                    plane.data[y.min(plane.height - 1) * plane.width + x.min(plane.width - 1)]
+                }
+            };
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let luma = sample_at(&planes[yi], x, y) as f32;
+                    let (cb, cr) = match (ui, vi) {
+                        (Some(ui), Some(vi)) => (
+                            sample_at(&planes[ui], x / csx, y / csy) as f32 - centre,
+                            sample_at(&planes[vi], x / csx, y / csy) as f32 - centre,
+                        ),
+                        _ => (0.0, 0.0),
+                    };
+                    let vals = [
+                        luma + cr_r * cr,
+                        luma - cb_g * cb - cr_g * cr,
+                        luma + cb_b * cb,
+                    ];
+                    let at = (y * w + x) * 3;
+                    for (c, v) in vals.iter().enumerate() {
+                        let native = v.round().clamp(0.0, maxv) as u16;
+                        rgb[at + c] = scale_to_8bit(native, bd);
+                    }
+                }
+            }
+            return Ok(Image {
+                width: w,
+                height: h,
+                rgb,
+                alpha: None,
+            });
+        }
+        return planes_to_image(&y_plane, &u_plane, &v_plane, w, h, sub_w, sub_h, bd, &props.color, mono);
+    }
+    // Monochrome (type 0) or single luma plane: gray image.
+    if types.len() == 1 && (types[0] == 0 || types[0] == 1) {
+        let bd = cfg.comps[0].bit_depth;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for &v in &planes[0].data {
+            let g = scale_to_8bit(v, bd);
+            rgb.extend_from_slice(&[g, g, g]);
+        }
+        return Ok(Image {
+            width: w,
+            height: h,
+            rgb,
+            alpha: None,
+        });
+    }
+    // RGB(A) family (types 4/5/6/7 in any order; type 12 is an
+    // ignored padding component).
+    if types.iter().all(|&t| (4..=7).contains(&t) || t == 12)
+        && [4u16, 5, 6].iter().all(|&t| types.contains(&t))
+    {
+        let bd_of = |t: u16| -> Option<(usize, u32)> {
+            find(t).map(|i| (i, cfg.comps[i].bit_depth))
+        };
+        let sample8 = |t: u16, idx: usize, planes: &[UncPlane]| -> u8 {
+            match bd_of(t) {
+                Some((ci, bd)) => scale_to_8bit(planes[ci].data[idx], bd),
+                None => 0,
+            }
+        };
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        let mut alpha = Vec::new();
+        let has_alpha = types.contains(&7);
+        for i in 0..w * h {
+            rgb.push(sample8(4, i, planes));
+            rgb.push(sample8(5, i, planes));
+            rgb.push(sample8(6, i, planes));
+            if has_alpha {
+                alpha.push(sample8(7, i, planes));
+            }
+        }
+        return Ok(Image {
+            width: w,
+            height: h,
+            rgb,
+            alpha: if has_alpha { Some(alpha) } else { None },
+        });
+    }
+    err(format!(
+        "unsupported unci component type combination {types:?}"
+    ))
+}
+
+/// Decompresses generically compressed item data entity by entity
+/// (whole-image, per-tile and per-row entities are all just a sequence
+/// of self-terminating streams in layout order).
+fn decompress_entities(raw: &[u8], cmp: &CmpConfig) -> Result<Vec<u8>> {
+    let ct = &cmp.comp_type;
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let (data, used) = match ct {
+            b"zlib" => inflate_zlib(&raw[pos..])?,
+            b"defl" => inflate_raw(&raw[pos..])?,
+            b"brot" => {
+                return err("unci brotli compression is not supported");
+            }
+            other => {
+                return err(format!(
+                    "unsupported unci compression type '{}'",
+                    fourcc(other)
+                ));
+            }
+        };
+        if used == 0 {
+            return err("unci compressed entity made no progress");
+        }
+        out.extend_from_slice(&data);
+        pos += used;
+    }
+    Ok(out)
+}
+
+fn inflate_zlib(data: &[u8]) -> Result<(Vec<u8>, usize)> {
+    if data.len() < 2 {
+        return err("truncated zlib stream");
+    }
+    let (out, used) = inflate_raw(&data[2..])?;
+    // 2-byte zlib header + 4-byte Adler-32 trailer.
+    Ok((out, used + 2 + 4))
+}
+
+/// RFC 1951 inflate; returns (output, input bytes consumed, without
+/// any wrapper).  Used for zlib (after the 2-byte header) and raw
+/// deflate generic-compressed entities.
+fn inflate_raw(data: &[u8]) -> Result<(Vec<u8>, usize)> {
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Bits<'_> {
+        fn bit(&mut self) -> Result<u32> {
+            if self.pos >= self.data.len() * 8 {
+                return err("deflate stream ends unexpectedly");
+            }
+            let b = (self.data[self.pos >> 3] >> (self.pos & 7)) & 1;
+            self.pos += 1;
+            Ok(b as u32)
+        }
+        fn bits(&mut self, n: u32) -> Result<u32> {
+            let mut v = 0u32;
+            for i in 0..n {
+                v |= self.bit()? << i;
+            }
+            Ok(v)
+        }
+        fn align_byte(&mut self) {
+            self.pos = (self.pos + 7) / 8 * 8;
+        }
+    }
+
+    struct Huffman {
+        // canonical decoding tables via (code, len) sorted lookup by
+        // walking bits MSB-first (codes are stored reversed on the wire).
+        counts: [u16; 16],
+        symbols: Vec<u16>,
+    }
+
+    impl Huffman {
+        fn new(lengths: &[u8]) -> Huffman {
+            let mut counts = [0u16; 16];
+            for &l in lengths {
+                counts[l as usize] += 1;
+            }
+            counts[0] = 0;
+            let mut offsets = [0u16; 16];
+            for i in 1..16 {
+                offsets[i] = offsets[i - 1] + counts[i - 1];
+            }
+            let mut symbols = vec![0u16; lengths.iter().filter(|&&l| l > 0).count()];
+            for (sym, &l) in lengths.iter().enumerate() {
+                if l > 0 {
+                    symbols[offsets[l as usize] as usize] = sym as u16;
+                    offsets[l as usize] += 1;
+                }
+            }
+            Huffman { counts, symbols }
+        }
+
+        fn decode(&self, br: &mut Bits<'_>) -> Result<u16> {
+            let mut code: i32 = 0;
+            let mut first: i32 = 0;
+            let mut index: i32 = 0;
+            for len in 1..16 {
+                code |= br.bit()? as i32;
+                let count = self.counts[len] as i32;
+                if code - first < count {
+                    return Ok(self.symbols[(index + (code - first)) as usize]);
+                }
+                index += count;
+                first = (first + count) << 1;
+                code <<= 1;
+            }
+            err("invalid deflate Huffman code")
+        }
+    }
+
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+        1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut br = Bits { data, pos: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let bfinal = br.bits(1)?;
+        let btype = br.bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                let byte_pos = br.pos / 8;
+                if byte_pos + 4 > data.len() {
+                    return err("truncated deflate stored block");
+                }
+                let len = u16::from_le_bytes([data[byte_pos], data[byte_pos + 1]]) as usize;
+                if byte_pos + 4 + len > data.len() {
+                    return err("truncated deflate stored block");
+                }
+                out.extend_from_slice(&data[byte_pos + 4..byte_pos + 4 + len]);
+                br.pos = (byte_pos + 4 + len) * 8;
+            }
+            1 | 2 => {
+                let (lit, dist) = if btype == 1 {
+                    let mut lit_lengths = [0u8; 288];
+                    for (i, l) in lit_lengths.iter_mut().enumerate() {
+                        *l = match i {
+                            0..=143 => 8,
+                            144..=255 => 9,
+                            256..=279 => 7,
+                            _ => 8,
+                        };
+                    }
+                    let dist_lengths = [5u8; 32];
+                    (Huffman::new(&lit_lengths), Huffman::new(&dist_lengths))
+                } else {
+                    let hlit = br.bits(5)? as usize + 257;
+                    let hdist = br.bits(5)? as usize + 1;
+                    let hclen = br.bits(4)? as usize + 4;
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut code_lengths = [0u8; 19];
+                    for i in 0..hclen {
+                        code_lengths[ORDER[i]] = br.bits(3)? as u8;
+                    }
+                    let code_huff = Huffman::new(&code_lengths);
+                    let total = hlit + hdist;
+                    let mut lengths = vec![0u8; total];
+                    let mut i = 0usize;
+                    while i < total {
+                        let sym = code_huff.decode(&mut br)?;
+                        match sym {
+                            0..=15 => {
+                                lengths[i] = sym as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return err("deflate repeat with no previous length");
+                                }
+                                let prev = lengths[i - 1];
+                                let repeat = 3 + br.bits(2)? as usize;
+                                if i + repeat > total {
+                                    return err("deflate length repeat overruns");
+                                }
+                                for _ in 0..repeat {
+                                    lengths[i] = prev;
+                                    i += 1;
+                                }
+                            }
+                            17 => {
+                                let repeat = 3 + br.bits(3)? as usize;
+                                i += repeat;
+                            }
+                            _ => {
+                                let repeat = 11 + br.bits(7)? as usize;
+                                i += repeat;
+                            }
+                        }
+                    }
+                    if i > total {
+                        return err("deflate length repeat overruns");
+                    }
+                    (
+                        Huffman::new(&lengths[..hlit]),
+                        Huffman::new(&lengths[hlit..]),
+                    )
+                };
+                loop {
+                    let sym = lit.decode(&mut br)?;
+                    match sym {
+                        0..=255 => out.push(sym as u8),
+                        256 => break,
+                        257..=285 => {
+                            let li = (sym - 257) as usize;
+                            let length = LEN_BASE[li] as usize + br.bits(LEN_EXTRA[li])? as usize;
+                            let dsym = dist.decode(&mut br)? as usize;
+                            if dsym >= 30 {
+                                return err("deflate distance symbol out of range");
+                            }
+                            let distance =
+                                DIST_BASE[dsym] as usize + br.bits(DIST_EXTRA[dsym])? as usize;
+                            if distance > out.len() {
+                                return err("deflate distance too far back");
+                            }
+                            let start = out.len() - distance;
+                            for k in 0..length {
+                                let b = out[start + k];
+                                out.push(b);
+                            }
+                        }
+                        _ => return err("deflate literal/length symbol out of range"),
+                    }
+                }
+            }
+            _ => return err("deflate reserved block type"),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok((out, br.pos.div_ceil(8)))
+}
+
 fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Picture> {
     let mut decoder = Decoder::new();
     for nal in &hvcc.parameter_sets {
@@ -1154,7 +2052,12 @@ fn planes_to_image(
     let full = color.full_range;
     let luma_scale = max / 255.0;
     let sample = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
-        let value = plane.data[y * plane.width + x] as f32;
+        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
+            return 0.0;
+        }
+        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
+            .min(plane.data.len() - 1);
+        let value = plane.data[idx] as f32;
         if full {
             value / max
         } else {
@@ -1165,7 +2068,12 @@ fn planes_to_image(
         if mono {
             return 0.0;
         }
-        let value = plane.data[y * plane.width + x] as f32;
+        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
+            return 0.0;
+        }
+        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
+            .min(plane.data.len() - 1);
+        let value = plane.data[idx] as f32;
         if full {
             value / max - 0.5
         } else {

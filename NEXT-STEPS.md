@@ -285,10 +285,14 @@ DirectShow half still installs per user without admin.
   resynchronisation, and LAME/Xing gapless trimming. Bit exact vs FFmpeg on a
   synthetic matrix and on the corpus; Layer I and Layer II are rejected by
   name.
-* `crates/oc-heif` — HEIF/HEIC still reader (`hvc1`/`hev1` and `grid`, `irot`,
-  `imir`, `clap`) built on `oc-hevc`, with a from-scratch PNG encoder (stored
-  deflate) and PPM/raw RGB output. Chroma upsampling is spec-correct centre-sited
-  bilinear; unspecified colour uses BT.709 for HD and BT.601 otherwise.
+* `crates/oc-heif` — HEIF/HEIC still reader (`hvc1`/`hev1`, `av01`, `unci`
+  incl. zlib/deflate generic compression, `grid`, `iden`, auxiliary alpha;
+  `irot`, `imir`, `clap`) built on `oc-hevc`/`oc-av1`, with a from-scratch PNG
+  encoder (stored deflate) and PPM/raw RGB output. Chroma upsampling is
+  spec-correct centre-sited bilinear; unspecified colour uses BT.709 for HD
+  and BT.601 otherwise. Validated bit-exact against libheif on the 84-file
+  unci corpus (brotli entity rejected by name in both). Remaining HEIF gaps:
+  brotli generic compression, `uncC` block packing, `msf1` image sequences.
 
 **MP3 (MPEG-1/2/2.5 Layer III). Done.** `crates/oc-mp3` is a dependency-free
 decoder covering the header, side info, MPEG-1 and MPEG-2 scalefactor coding,
