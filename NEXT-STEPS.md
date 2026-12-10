@@ -340,6 +340,18 @@ rectangles into Arc-shared planes and mode arrays instead of cloning
 the frame per tile).  On the 2x2-tile 720p stream that took the tiled
 case from ~1.3x slower than FFmpeg to faster than FFmpeg (0.56s vs
 0.66s minimum wall time for 30 frames, same box, interleaved runs).
+Single-tile follow-up (phase timers over the 60-frame stream:
+prediction ~42% of CPU, loop filter ~20%, IDCT ~15%, tokens ~14%):
+AVX2 plane-write in `predict_inter` (scalar loop 248ms -> ~115ms
+CPU), tap-vector hoisting + 16-wide unroll in both subpel filter
+passes (paired A/B median 0.90x wall), division-free dequantization
+when `dq_denom == 1`, and skipping dequantize/IDCT/reconstruct for
+all-zero transform blocks (IDCT CPU 214ms -> ~145ms). All changes
+bit-exact on the single-tile and 2x2-tile 720p streams. Absolute
+vs-FFmpeg ratios on this shared VM swing with load (FFmpeg itself
+varies 2-3x run to run), so paired old/new ratios are the reliable
+signal; the remaining hot spots are the subpel filters, IDCT and
+loop filter.
 Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
