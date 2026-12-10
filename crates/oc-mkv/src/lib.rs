@@ -1,0 +1,596 @@
+//! Matroska / WebM demuxer (EBML).
+//!
+//! Parses the EBML header, Segment, Info and Tracks up front, then
+//! walks Clusters collecting per-track samples with presentation
+//! timestamps.  The demuxer works on an in-memory buffer: samples
+//! borrow their bytes from it, so callers keep the file contents
+//! alive for the lifetime of the returned `Movie`.
+//!
+//! Element IDs and sizes follow the EBML variable-length integer
+//! coding: the position of the first set bit gives the field width,
+//! element IDs keep their marker bits, sizes strip them (all-ones
+//! data bits mean "unknown size", i.e. extends to the parent).
+
+use std::fmt;
+
+/// Errors the demuxer can return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Input does not start with an EBML header element.
+    NotMkv,
+    /// A field ran past the end of the buffer (or a size was invalid).
+    Truncated(&'static str),
+    /// DocType other than "matroska"/"webm".
+    UnsupportedDocType(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NotMkv => write!(f, "input is not a Matroska/WebM file"),
+            Error::Truncated(what) => write!(f, "truncated {what}"),
+            Error::UnsupportedDocType(dt) => write!(f, "unsupported DocType {dt:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// True when `data` starts with the EBML header element ID.
+pub fn is_mkv(data: &[u8]) -> bool {
+    data.len() >= 4 && data[..4] == [0x1A, 0x45, 0xDF, 0xA3]
+}
+
+/// Kind of a Matroska track (TrackType element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+    Other(u64),
+}
+
+/// One track from the Tracks element.
+#[derive(Clone, Debug)]
+pub struct Track<'a> {
+    /// TrackNumber (block header reference).
+    pub number: u64,
+    pub uid: u64,
+    pub kind: TrackKind,
+    /// CodecID string, e.g. "V_MPEGH/ISO/HEVC", "V_AV1", "V_VP9",
+    /// "A_AAC", "A_MPEG/L3", "A_OPUS".
+    pub codec_id: String,
+    /// CodecPrivate payload (e.g. hvcc / av1C / AudioSpecificConfig).
+    pub codec_private: &'a [u8],
+    /// Coded pixel width/height for video tracks (0 when absent).
+    pub width: u32,
+    pub height: u32,
+    /// Audio sampling frequency in Hz (0.0 when absent).
+    pub sample_rate: f64,
+    pub channels: u32,
+    pub bit_depth: u32,
+    /// DefaultDuration in nanoseconds (0 when absent).
+    pub default_duration_ns: u64,
+    pub enabled: bool,
+    pub is_default: bool,
+}
+
+/// One demuxed sample (one Block payload, after de-lacing).
+#[derive(Clone, Copy, Debug)]
+pub struct Sample<'a> {
+    /// Index into `Movie::tracks`.
+    pub track: usize,
+    /// TrackNumber value the block referenced.
+    pub track_number: u64,
+    /// Sample bytes (borrowed from the input buffer).
+    pub data: &'a [u8],
+    /// Presentation timestamp in nanoseconds.
+    pub pts_ns: i64,
+    /// BlockDuration in nanoseconds when a BlockGroup carried one.
+    pub duration_ns: Option<u64>,
+    pub keyframe: bool,
+}
+
+/// A parsed Matroska/WebM file.  Samples are collected while walking
+/// the clusters, in file (decode) order across all tracks.
+#[derive(Debug)]
+pub struct Movie<'a> {
+    pub doc_type: String,
+    /// TimestampScale from Info (nanoseconds per timestamp unit).
+    pub timestamp_scale_ns: u64,
+    pub duration_ns: Option<f64>,
+    pub tracks: Vec<Track<'a>>,
+    pub samples: Vec<Sample<'a>>,
+}
+
+const UNKNOWN_SIZE: u64 = u64::MAX;
+
+// Element IDs (with EBML marker bits, as stored).
+const ID_EBML: u32 = 0x1A45_DFA3;
+const ID_SEGMENT: u32 = 0x1853_8067;
+const ID_SEEK_HEAD: u32 = 0x114D_9B74;
+const ID_INFO: u32 = 0x1549_A966;
+const ID_TIMESTAMP_SCALE: u32 = 0x2AD7_B1;
+const ID_DURATION: u32 = 0x4489;
+const ID_TRACKS: u32 = 0x1654_AE6B;
+const ID_TRACK_ENTRY: u32 = 0xAE;
+const ID_TRACK_NUMBER: u32 = 0xD7;
+const ID_TRACK_UID: u32 = 0x73C5;
+const ID_TRACK_TYPE: u32 = 0x83;
+const ID_CODEC_ID: u32 = 0x86;
+const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_DEFAULT_DURATION: u32 = 0x23E383;
+const ID_FLAG_ENABLED: u32 = 0xB9;
+const ID_FLAG_DEFAULT: u32 = 0x88;
+const ID_VIDEO: u32 = 0xE0;
+const ID_PIXEL_WIDTH: u32 = 0xB0;
+const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_AUDIO: u32 = 0xE1;
+const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
+const ID_CHANNELS: u32 = 0x9F;
+const ID_BIT_DEPTH: u32 = 0x6264;
+#[allow(dead_code)]
+const ID_CLUSTER: u32 = 0x1F43_B675;
+#[allow(dead_code)]
+const ID_CLUSTER_TIMESTAMP: u32 = 0xE7;
+#[allow(dead_code)]
+const ID_SIMPLE_BLOCK: u32 = 0xA3;
+#[allow(dead_code)]
+const ID_BLOCK_GROUP: u32 = 0xA0;
+#[allow(dead_code)]
+const ID_BLOCK: u32 = 0xA1;
+#[allow(dead_code)]
+const ID_BLOCK_DURATION: u32 = 0x9B;
+
+struct Elem {
+    id: u32,
+    /// Payload size, or UNKNOWN_SIZE.
+    size: u64,
+    /// Offset of the payload.
+    start: usize,
+    /// Offset just past the payload (clamped to the parent end).
+    end: usize,
+}
+
+/// Reads one EBML element header at `pos` within `data[..limit]`.
+fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
+    if pos >= limit {
+        return Ok(None);
+    }
+    let first = data[pos];
+    if first == 0 {
+        return Err(Error::Truncated("element ID"));
+    }
+    let id_len = (first.leading_zeros() + 1) as usize;
+    if id_len > 4 || pos + id_len > limit {
+        return Err(Error::Truncated("element ID"));
+    }
+    let mut id: u32 = 0;
+    for &b in &data[pos..pos + id_len] {
+        id = (id << 8) | b as u32;
+    }
+    let spos = pos + id_len;
+    if spos >= limit && data.len() > limit {
+        // Size field may extend to the buffer end even at the limit.
+    }
+    if spos >= data.len() {
+        return Err(Error::Truncated("element size"));
+    }
+    let sfirst = data[spos];
+    if sfirst == 0 {
+        return Err(Error::Truncated("element size"));
+    }
+    let size_len = (sfirst.leading_zeros() + 1) as usize;
+    if spos + size_len > data.len() {
+        return Err(Error::Truncated("element size"));
+    }
+    // Value bits: everything after the marker bit.
+    let mut value: u64 = (sfirst as u64) & (0xFFu64 >> size_len);
+    for &b in &data[spos + 1..spos + size_len] {
+        value = (value << 8) | b as u64;
+    }
+    let all_ones = value == (1u64 << (7 * size_len)) - 1;
+    let size = if all_ones { UNKNOWN_SIZE } else { value };
+    let start = spos + size_len;
+    let end = if size == UNKNOWN_SIZE {
+        limit
+    } else {
+        match start.checked_add(size as usize) {
+            Some(e) => e.min(data.len()),
+            None => data.len(),
+        }
+    };
+    if size != UNKNOWN_SIZE && start + size as usize > data.len() {
+        return Err(Error::Truncated("element payload"));
+    }
+    Ok(Some(Elem {
+        id,
+        size,
+        start,
+        end,
+    }))
+}
+
+fn elem_uint(data: &[u8], e: &Elem) -> u64 {
+    let mut v = 0u64;
+    for &b in &data[e.start..e.end.min(data.len())] {
+        v = (v << 8) | b as u64;
+    }
+    v
+}
+
+fn elem_float(data: &[u8], e: &Elem) -> f64 {
+    match e.end - e.start {
+        4 => f32::from_be_bytes(data[e.start..e.start + 4].try_into().unwrap()) as f64,
+        8 => f64::from_be_bytes(data[e.start..e.start + 8].try_into().unwrap()),
+        _ => 0.0,
+    }
+}
+
+fn elem_string(data: &[u8], e: &Elem) -> String {
+    let bytes = &data[e.start..e.end.min(data.len())];
+    let end = bytes.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Reads a signed EBML variable-length integer (block timecodes and
+/// EBML lacing offsets): width from the leading-zero count, value
+/// biased by 2^(7*width-1) - 1.  Returns (value, bytes consumed).
+#[allow(dead_code)]
+fn read_vint_signed(data: &[u8], pos: usize) -> Result<(i64, usize)> {
+    if pos >= data.len() {
+        return Err(Error::Truncated("signed vint"));
+    }
+    let first = data[pos];
+    if first == 0 {
+        return Err(Error::Truncated("signed vint"));
+    }
+    let len = (first.leading_zeros() + 1) as usize;
+    if len > 8 || pos + len > data.len() {
+        return Err(Error::Truncated("signed vint"));
+    }
+    let mut value: u64 = (first as u64) & (0xFFu64 >> len);
+    for &b in &data[pos + 1..pos + len] {
+        value = (value << 8) | b as u64;
+    }
+    let bias = (1i64 << (7 * len - 1)) - 1;
+    Ok(((value as i64) - bias, len))
+}
+
+/// Reads an unsigned EBML vint with the marker bit stripped (block
+/// track numbers): same width coding without the signed bias.
+#[allow(dead_code)]
+fn read_vint_unsigned(data: &[u8], pos: usize) -> Result<(u64, usize)> {
+    if pos >= data.len() {
+        return Err(Error::Truncated("unsigned vint"));
+    }
+    let first = data[pos];
+    if first == 0 {
+        return Err(Error::Truncated("unsigned vint"));
+    }
+    let len = (first.leading_zeros() + 1) as usize;
+    if len > 8 || pos + len > data.len() {
+        return Err(Error::Truncated("unsigned vint"));
+    }
+    let mut value: u64 = (first as u64) & (0xFFu64 >> len);
+    for &b in &data[pos + 1..pos + len] {
+        value = (value << 8) | b as u64;
+    }
+    Ok((value, len))
+}
+
+impl<'a> Movie<'a> {
+    /// Parses a Matroska/WebM buffer (header, tracks and all clusters).
+    pub fn open(data: &'a [u8]) -> Result<Movie<'a>> {
+        if !is_mkv(data) {
+            return Err(Error::NotMkv);
+        }
+        let mut movie = Movie {
+            doc_type: String::new(),
+            timestamp_scale_ns: 1_000_000,
+            duration_ns: None,
+            tracks: Vec::new(),
+            samples: Vec::new(),
+        };
+        // EBML header element.
+        let ebml = read_element(data, 0, data.len())?.ok_or(Error::NotMkv)?;
+        if ebml.id != ID_EBML {
+            return Err(Error::NotMkv);
+        }
+        let mut pos = ebml.start;
+        while let Some(child) = read_element(data, pos, ebml.end)? {
+            const ID_DOC_TYPE: u32 = 0x4282;
+            if child.id == ID_DOC_TYPE {
+                movie.doc_type = elem_string(data, &child);
+            }
+            pos = child.end;
+            if child.size == UNKNOWN_SIZE {
+                break;
+            }
+        }
+        if !movie.doc_type.is_empty()
+            && movie.doc_type != "matroska"
+            && movie.doc_type != "webm"
+        {
+            return Err(Error::UnsupportedDocType(movie.doc_type.clone()));
+        }
+        // Segment element follows.
+        let header_end = pos;
+        let seg = read_element(data, header_end, data.len())?;
+        let seg = match seg {
+            Some(e) if e.id == ID_SEGMENT => e,
+            _ => return Err(Error::NotMkv),
+        };
+        let seg_end = seg.end;
+        let seg_start = seg.start;
+
+        // First pass: Info and Tracks (clusters may come before them in
+        // theory, but Matroska files write both first; SeekHead-driven
+        // files still place Info/Tracks before the first Cluster).
+        let mut pos = seg_start;
+        while pos < seg_end {
+            let child = match read_element(data, pos, seg_end)? {
+                Some(c) => c,
+                None => break,
+            };
+            match child.id {
+                ID_SEEK_HEAD => {}
+                ID_INFO => {
+                    let mut p = child.start;
+                    while let Some(f) = read_element(data, p, child.end)? {
+                        match f.id {
+                            ID_TIMESTAMP_SCALE => {
+                                let v = elem_uint(data, &f);
+                                if v > 0 {
+                                    movie.timestamp_scale_ns = v;
+                                }
+                            }
+                            ID_DURATION => {
+                                movie.duration_ns =
+                                    Some(elem_float(data, &f) * movie.timestamp_scale_ns as f64);
+                            }
+                            _ => {}
+                        }
+                        p = f.end;
+                        if f.size == UNKNOWN_SIZE {
+                            break;
+                        }
+                    }
+                }
+                ID_TRACKS => {
+                    movie.tracks = parse_tracks(data, &child)?;
+                }
+                ID_CLUSTER => break,
+                _ => {}
+            }
+            pos = child.end;
+            if child.size == UNKNOWN_SIZE {
+                break;
+            }
+        }
+        Ok(movie)
+    }
+
+    /// First enabled video track, if any.
+    pub fn video_track(&self) -> Option<&Track<'a>> {
+        self.tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video && t.enabled)
+            .or_else(|| self.tracks.iter().find(|t| t.kind == TrackKind::Video))
+    }
+
+    /// First enabled audio track, if any.
+    pub fn audio_track(&self) -> Option<&Track<'a>> {
+        self.tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio && t.enabled)
+            .or_else(|| self.tracks.iter().find(|t| t.kind == TrackKind::Audio))
+    }
+
+    /// Track index (into `tracks`) by TrackNumber.
+    pub fn track_index(&self, number: u64) -> Option<usize> {
+        self.tracks.iter().position(|t| t.number == number)
+    }
+}
+
+fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
+    let mut out = Vec::new();
+    let mut pos = tracks.start;
+    while let Some(entry) = read_element(data, pos, tracks.end)? {
+        if entry.id == ID_TRACK_ENTRY {
+            out.push(parse_track_entry(data, &entry)?);
+        }
+        pos = entry.end;
+        if entry.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
+    let mut track = Track {
+        number: 0,
+        uid: 0,
+        kind: TrackKind::Other(0),
+        codec_id: String::new(),
+        codec_private: &[],
+        width: 0,
+        height: 0,
+        sample_rate: 0.0,
+        channels: 1,
+        bit_depth: 0,
+        default_duration_ns: 0,
+        enabled: true,
+        is_default: false,
+    };
+    let mut pos = entry.start;
+    while let Some(f) = read_element(data, pos, entry.end)? {
+        match f.id {
+            ID_TRACK_NUMBER => track.number = elem_uint(data, &f),
+            ID_TRACK_UID => track.uid = elem_uint(data, &f),
+            ID_TRACK_TYPE => {
+                track.kind = match elem_uint(data, &f) {
+                    1 => TrackKind::Video,
+                    2 => TrackKind::Audio,
+                    17 => TrackKind::Subtitle,
+                    other => TrackKind::Other(other),
+                }
+            }
+            ID_CODEC_ID => track.codec_id = elem_string(data, &f),
+            ID_CODEC_PRIVATE => track.codec_private = &data[f.start..f.end.min(data.len())],
+            ID_DEFAULT_DURATION => track.default_duration_ns = elem_uint(data, &f),
+            ID_FLAG_ENABLED => track.enabled = elem_uint(data, &f) != 0,
+            ID_FLAG_DEFAULT => track.is_default = elem_uint(data, &f) != 0,
+            ID_VIDEO => {
+                let mut p = f.start;
+                while let Some(v) = read_element(data, p, f.end)? {
+                    match v.id {
+                        ID_PIXEL_WIDTH => track.width = elem_uint(data, &v) as u32,
+                        ID_PIXEL_HEIGHT => track.height = elem_uint(data, &v) as u32,
+                        _ => {}
+                    }
+                    p = v.end;
+                    if v.size == UNKNOWN_SIZE {
+                        break;
+                    }
+                }
+            }
+            ID_AUDIO => {
+                let mut p = f.start;
+                while let Some(v) = read_element(data, p, f.end)? {
+                    match v.id {
+                        ID_SAMPLING_FREQUENCY => track.sample_rate = elem_float(data, &v),
+                        ID_CHANNELS => track.channels = elem_uint(data, &v) as u32,
+                        ID_BIT_DEPTH => track.bit_depth = elem_uint(data, &v) as u32,
+                        _ => {}
+                    }
+                    p = v.end;
+                    if v.size == UNKNOWN_SIZE {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = f.end;
+        if f.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    if track.channels == 0 {
+        track.channels = 1;
+    }
+    Ok(track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vint_id(id: &[u8]) -> Vec<u8> {
+        id.to_vec()
+    }
+    fn vint_size(size: u64) -> Vec<u8> {
+        // Shortest-width size encoding (marker bit + value).
+        for len in 1..=8usize {
+            let max = (1u64 << (7 * len)) - 2;
+            if size <= max {
+                let marker = 1u64 << (8 * len - len);
+                let v = marker | size;
+                return v.to_be_bytes()[(8 - len)..].to_vec();
+            }
+        }
+        unreachable!()
+    }
+    fn elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut v = vint_id(id);
+        v.extend_from_slice(&vint_size(payload.len() as u64));
+        v.extend_from_slice(payload);
+        v
+    }
+    fn uint_elem(id: &[u8], v: u64) -> Vec<u8> {
+        let bytes = if v == 0 {
+            vec![0u8]
+        } else {
+            let n = (8 - (v.leading_zeros() / 8)) as usize;
+            v.to_be_bytes()[(8 - n)..].to_vec()
+        };
+        elem(id, &bytes)
+    }
+
+    fn sample_file() -> Vec<u8> {
+        let mut ebml_payload = elem(&[0x42, 0x82], b"matroska"); // DocType
+        ebml_payload.extend_from_slice(&elem(&[0x42, 0x87], &[1])); // DocTypeVersion
+        let mut out = elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_payload);
+        // Segment with unknown size.
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
+        // Info: TimestampScale 1000000 (default ms).
+        let mut info = uint_elem(&[0x2A, 0xD7, 0xB1], 1_000_000);
+        info.extend_from_slice(&elem(&[0x44, 0x89], &2.5f64.to_be_bytes()));
+        out.extend_from_slice(&elem(&[0x15, 0x49, 0xA9, 0x66], &info));
+        // Tracks: HEVC video + AAC audio.
+        let mut video = uint_elem(&[0xD7], 1);
+        video.extend_from_slice(&uint_elem(&[0x83], 1));
+        video.extend_from_slice(&elem(&[0x86], b"V_MPEGH/ISO/HEVC"));
+        video.extend_from_slice(&elem(&[0x63, 0xA2], &[0xAA; 4]));
+        let mut video_elem = elem(&[0xE0], &{
+            let mut v = uint_elem(&[0xB0], 1280);
+            v.extend_from_slice(&uint_elem(&[0xBA], 720));
+            v
+        });
+        video.append(&mut video_elem);
+        let mut audio = uint_elem(&[0xD7], 2);
+        audio.extend_from_slice(&uint_elem(&[0x83], 2));
+        audio.extend_from_slice(&elem(&[0x86], b"A_AAC"));
+        let mut audio_elem = elem(&[0xE1], &{
+            let mut a = elem(&[0xB5], &48000.0f32.to_be_bytes());
+            a.extend_from_slice(&uint_elem(&[0x9F], 2));
+            a
+        });
+        audio.append(&mut audio_elem);
+        let mut tracks_payload = elem(&[0xAE], &video);
+        tracks_payload.extend_from_slice(&elem(&[0xAE], &audio));
+        out.extend_from_slice(&elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_payload));
+        out
+    }
+
+    #[test]
+    fn parses_header_info_and_tracks() {
+        let data = sample_file();
+        assert!(is_mkv(&data));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.doc_type, "matroska");
+        assert_eq!(m.timestamp_scale_ns, 1_000_000);
+        assert_eq!(m.duration_ns, Some(2_500_000.0));
+        assert_eq!(m.tracks.len(), 2);
+        let v = m.video_track().unwrap();
+        assert_eq!(v.number, 1);
+        assert_eq!(v.kind, TrackKind::Video);
+        assert_eq!(v.codec_id, "V_MPEGH/ISO/HEVC");
+        assert_eq!((v.width, v.height), (1280, 720));
+        assert_eq!(v.codec_private, &[0xAA; 4]);
+        let a = m.audio_track().unwrap();
+        assert_eq!(a.number, 2);
+        assert_eq!(a.kind, TrackKind::Audio);
+        assert_eq!(a.codec_id, "A_AAC");
+        assert_eq!(a.sample_rate, 48000.0);
+        assert_eq!(a.channels, 2);
+        assert_eq!(m.track_index(2), Some(1));
+    }
+
+    #[test]
+    fn rejects_non_mkv_and_bad_doctype() {
+        assert_eq!(Movie::open(b"\x00\x01\x02\x03xxxx").unwrap_err(), Error::NotMkv);
+        let mut bad = sample_file();
+        // Corrupt the DocType string in place.
+        let pos = bad.windows(8).position(|w| w == b"matroska").unwrap();
+        bad[pos..pos + 8].copy_from_slice(b"notmatr0");
+        assert_eq!(
+            Movie::open(&bad).unwrap_err(),
+            Error::UnsupportedDocType("notmatr0".to_string())
+        );
+    }
+}

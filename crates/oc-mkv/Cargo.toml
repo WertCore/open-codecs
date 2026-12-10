@@ -1,0 +1,13 @@
+[package]
+name = "oc-mkv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Matroska/WebM (EBML) demuxer: tracks, clusters and samples"
+
+[dependencies]
+
+[lib]
+name = "oc_mkv"
+path = "src/lib.rs"

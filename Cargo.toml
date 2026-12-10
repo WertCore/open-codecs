@@ -4,6 +4,7 @@ members = [
     "crates/oc-hevc",
     "crates/oc-hevc-enc",
     "crates/oc-mp4",
+    "crates/oc-mkv",
     "crates/oc-mp3",
     "crates/oc-aac",
     "crates/oc-wav",
