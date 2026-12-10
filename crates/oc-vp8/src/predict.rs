@@ -8,13 +8,8 @@
 //! edge), which makes the plain "average of above row and left
 //! column" DC formula produce the averaging rules of section 12.2.
 
-use crate::tables::{SUBPEL_BICUBIC, SUBPEL_BILINEAR};
+use crate::tables::{DC_PRED, H_PRED, SUBPEL_BICUBIC, SUBPEL_BILINEAR, V_PRED};
 
-pub const DC_PRED: u32 = 0;
-pub const V_PRED: u32 = 1;
-pub const H_PRED: u32 = 2;
-pub const TM_PRED: u32 = 3;
-pub const B_PRED: u32 = 4;
 
 fn clamp255(v: i32) -> i32 {
     v.clamp(0, 255)
@@ -110,8 +105,7 @@ pub fn predict_block(
                 }
             }
         }
-        _ => {
-            // TM_PRED
+        _ => { // TM_PRED
             for y in 0..n {
                 for x in 0..n {
                     out[y * n + x] = clamp255(left[y] + above[x] - corner);
