@@ -1,0 +1,11 @@
+[package]
+name = "oc-vp8"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free VP8 bitstream parser and decoder"
+
+[lib]
+name = "oc_vp8"
+path = "src/lib.rs"
