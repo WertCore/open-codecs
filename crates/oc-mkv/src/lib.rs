@@ -141,6 +141,7 @@ const ID_BLOCK_GROUP: u32 = 0xA0;
 const ID_BLOCK: u32 = 0xA1;
 const ID_BLOCK_DURATION: u32 = 0x9B;
 
+#[derive(Clone, Copy)]
 struct Elem {
     id: u32,
     /// Payload size, or UNKNOWN_SIZE.
@@ -311,61 +312,26 @@ impl<'a> Movie<'a> {
         {
             return Err(Error::UnsupportedDocType(movie.doc_type.clone()));
         }
-        // Segment element follows.
-        let header_end = pos;
-        let seg = read_element(data, header_end, data.len())?;
-        let seg = match seg {
-            Some(e) if e.id == ID_SEGMENT => e,
-            _ => return Err(Error::NotMkv),
-        };
-        let seg_end = seg.end;
-        let seg_start = seg.start;
-
-        // First pass: Info and Tracks (clusters may come before them in
-        // theory, but Matroska files write both first; SeekHead-driven
-        // files still place Info/Tracks before the first Cluster).
-        let mut pos = seg_start;
-        while pos < seg_end {
-            let child = match read_element(data, pos, seg_end)? {
-                Some(c) => c,
-                None => break,
+        // One or more Segment elements follow the header.  Each is
+        // walked twice: Info/Tracks first (wherever they sit among
+        // the children), then its clusters, so a Tracks element
+        // after a Cluster still describes that cluster's samples.
+        let mut pos = pos;
+        let mut saw_segment = false;
+        while pos < data.len() {
+            let seg = match read_element(data, pos, data.len())? {
+                Some(e) if e.id == ID_SEGMENT => e,
+                _ => break,
             };
-            match child.id {
-                ID_SEEK_HEAD => {}
-                ID_INFO => {
-                    let mut p = child.start;
-                    while let Some(f) = read_element(data, p, child.end)? {
-                        match f.id {
-                            ID_TIMESTAMP_SCALE => {
-                                let v = elem_uint(data, &f);
-                                if v > 0 {
-                                    movie.timestamp_scale_ns = v;
-                                }
-                            }
-                            ID_DURATION => {
-                                movie.duration_ns =
-                                    Some(elem_float(data, &f) * movie.timestamp_scale_ns as f64);
-                            }
-                            _ => {}
-                        }
-                        p = f.end;
-                        if f.size == UNKNOWN_SIZE {
-                            break;
-                        }
-                    }
-                }
-                ID_TRACKS => {
-                    movie.tracks = parse_tracks(data, &child)?;
-                }
-                ID_CLUSTER => {
-                    parse_cluster(data, &child, &mut movie)?;
-                }
-                _ => {}
-            }
-            pos = child.end;
-            if child.size == UNKNOWN_SIZE {
+            saw_segment = true;
+            parse_segment(data, &seg, &mut movie)?;
+            pos = seg.end;
+            if seg.size == UNKNOWN_SIZE {
                 break;
             }
+        }
+        if !saw_segment {
+            return Err(Error::NotMkv);
         }
         Ok(movie)
     }
@@ -392,11 +358,102 @@ impl<'a> Movie<'a> {
     }
 }
 
+/// IEEE CRC-32 (reflected, polynomial 0xEDB88320) over `data`.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// If the master element at `start..end` begins with a CRC-32 element
+/// (id 0xBF, 4-byte value), verifies it against the remaining bytes
+/// and returns the offset just past it; otherwise returns `start`.
+fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
+    if let Some(first) = read_element(data, start, end)? {
+        if first.id == 0xBF && first.size == 4 {
+            // The CRC-32 element value is stored little-endian.
+            let stored =
+                u32::from_le_bytes(data[first.start..first.start + 4].try_into().unwrap());
+            let computed = crc32(&data[first.end..end.min(data.len())]);
+            if computed != stored {
+                return Err(Error::Truncated("CRC-32 mismatch"));
+            }
+            return Ok(first.end);
+        }
+    }
+    Ok(start)
+}
+
+/// Parses one Segment: scans Info/Tracks (appending tracks), records
+/// cluster ranges, then demuxes the clusters with this segment's
+/// tracks (`track_base` is where they start in `movie.tracks`).
+fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<()> {
+    let track_base = movie.tracks.len();
+    let mut clusters: Vec<Elem> = Vec::new();
+    let mut pos = skip_crc(data, seg.start, seg.end)?;
+    while pos < seg.end {
+        let child = match read_element(data, pos, seg.end)? {
+            Some(c) => c,
+            None => break,
+        };
+        match child.id {
+            ID_INFO => {
+                let mut p = skip_crc(data, child.start, child.end)?;
+                while let Some(f) = read_element(data, p, child.end)? {
+                    match f.id {
+                        ID_TIMESTAMP_SCALE => {
+                            let v = elem_uint(data, &f);
+                            if v > 0 {
+                                movie.timestamp_scale_ns = v;
+                            }
+                        }
+                        ID_DURATION => {
+                            movie.duration_ns =
+                                Some(elem_float(data, &f) * movie.timestamp_scale_ns as f64);
+                        }
+                        _ => {}
+                    }
+                    p = f.end;
+                    if f.size == UNKNOWN_SIZE {
+                        break;
+                    }
+                }
+            }
+            ID_TRACKS => {
+                movie.tracks.extend(parse_tracks(data, &child)?);
+            }
+            ID_CLUSTER => {
+                clusters.push(child);
+            }
+            _ => {}
+        }
+        pos = child.end;
+        if child.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    for cluster in &clusters {
+        parse_cluster(data, cluster, track_base, movie)?;
+    }
+    Ok(())
+}
+
 /// Walks one Cluster element, appending its samples to the movie.
 /// `cluster_ts` is in TimestampScale units.
-fn parse_cluster<'a>(data: &'a [u8], cluster: &Elem, movie: &mut Movie<'a>) -> Result<()> {
+fn parse_cluster<'a>(
+    data: &'a [u8],
+    cluster: &Elem,
+    track_base: usize,
+    movie: &mut Movie<'a>,
+) -> Result<()> {
     let mut cluster_units: i64 = 0;
-    let mut pos = cluster.start;
+    let mut pos = skip_crc(data, cluster.start, cluster.end)?;
     while let Some(child) = read_element(data, pos, cluster.end)? {
         match child.id {
             ID_CLUSTER_TIMESTAMP => {
@@ -404,12 +461,12 @@ fn parse_cluster<'a>(data: &'a [u8], cluster: &Elem, movie: &mut Movie<'a>) -> R
             }
             ID_SIMPLE_BLOCK => {
                 let payload = &data[child.start..child.end.min(data.len())];
-                parse_block(payload, cluster_units, None, movie);
+                parse_block(payload, cluster_units, None, track_base, movie);
             }
             ID_BLOCK_GROUP => {
                 let mut block: Option<&'a [u8]> = None;
                 let mut duration_ns: Option<u64> = None;
-                let mut p = child.start;
+                let mut p = skip_crc(data, child.start, child.end)?;
                 while let Some(f) = read_element(data, p, child.end)? {
                     match f.id {
                         ID_BLOCK => {
@@ -427,7 +484,7 @@ fn parse_cluster<'a>(data: &'a [u8], cluster: &Elem, movie: &mut Movie<'a>) -> R
                     }
                 }
                 if let Some(payload) = block {
-                    parse_block(payload, cluster_units, duration_ns, movie);
+                    parse_block(payload, cluster_units, duration_ns, track_base, movie);
                 }
             }
             _ => {}
@@ -446,6 +503,7 @@ fn parse_block<'a>(
     payload: &'a [u8],
     cluster_units: i64,
     duration_ns: Option<u64>,
+    track_base: usize,
     movie: &mut Movie<'a>,
 ) {
     let Ok((track_number, thlen)) = read_vint_unsigned(payload, 0) else {
@@ -454,9 +512,13 @@ fn parse_block<'a>(
     if thlen + 3 > payload.len() {
         return;
     }
-    let Some(track_idx) = movie.track_index(track_number) else {
+    let Some(rel) = movie.tracks[track_base..]
+        .iter()
+        .position(|t| t.number == track_number)
+    else {
         return;
     };
+    let track_idx = track_base + rel;
     let timecode = i16::from_be_bytes([payload[thlen], payload[thlen + 1]]) as i64;
     let flags = payload[thlen + 2];
     let keyframe = flags & 0x80 != 0;
@@ -559,7 +621,7 @@ fn parse_block<'a>(
 
 fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
     let mut out = Vec::new();
-    let mut pos = tracks.start;
+    let mut pos = skip_crc(data, tracks.start, tracks.end)?;
     while let Some(entry) = read_element(data, pos, tracks.end)? {
         if entry.id == ID_TRACK_ENTRY {
             out.push(parse_track_entry(data, &entry)?);
@@ -588,7 +650,7 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
         enabled: true,
         is_default: false,
     };
-    let mut pos = entry.start;
+    let mut pos = skip_crc(data, entry.start, entry.end)?;
     while let Some(f) = read_element(data, pos, entry.end)? {
         match f.id {
             ID_TRACK_NUMBER => track.number = elem_uint(data, &f),
@@ -607,7 +669,7 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
             ID_FLAG_ENABLED => track.enabled = elem_uint(data, &f) != 0,
             ID_FLAG_DEFAULT => track.is_default = elem_uint(data, &f) != 0,
             ID_VIDEO => {
-                let mut p = f.start;
+                let mut p = skip_crc(data, f.start, f.end)?;
                 while let Some(v) = read_element(data, p, f.end)? {
                     match v.id {
                         ID_PIXEL_WIDTH => track.width = elem_uint(data, &v) as u32,
@@ -621,7 +683,7 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
                 }
             }
             ID_AUDIO => {
-                let mut p = f.start;
+                let mut p = skip_crc(data, f.start, f.end)?;
                 while let Some(v) = read_element(data, p, f.end)? {
                     match v.id {
                         ID_SAMPLING_FREQUENCY => track.sample_rate = elem_float(data, &v),
@@ -786,6 +848,93 @@ mod tests {
         assert_eq!(m.samples[4].data, b"DROPME");
         assert!(m.samples[4].discardable);
         assert_eq!(m.samples[4].pts_ns, 80_000_000);
+    }
+
+    fn track_entry_elem(number: u64) -> Vec<u8> {
+        let mut t = uint_elem(&[0xD7], number);
+        t.extend_from_slice(&uint_elem(&[0x83], 1));
+        t.extend_from_slice(&elem(&[0x86], b"V_VP9"));
+        elem(&[0xAE], &t)
+    }
+    fn tracks_elem(number: u64) -> Vec<u8> {
+        elem(&[0x16, 0x54, 0xAE, 0x6B], &track_entry_elem(number))
+    }
+    fn segment_elem(children: &[Vec<u8>]) -> Vec<u8> {
+        let mut p = Vec::new();
+        for c in children {
+            p.extend_from_slice(c);
+        }
+        elem(&[0x18, 0x53, 0x80, 0x67], &p)
+    }
+    fn simple_block(track_vint: u8, tc: i16, flags: u8, data: &[u8]) -> Vec<u8> {
+        let mut b = vec![track_vint];
+        b.extend_from_slice(&tc.to_be_bytes());
+        b.push(flags);
+        b.extend_from_slice(data);
+        elem(&[0xA3], &b)
+    }
+    fn cluster_elem(children: &[Vec<u8>]) -> Vec<u8> {
+        let mut p = uint_elem(&[0xE7], 0);
+        for c in children {
+            p.extend_from_slice(c);
+        }
+        elem(&[0x1F, 0x43, 0xB6, 0x75], &p)
+    }
+    fn ebml_header_elem() -> Vec<u8> {
+        elem(&[0x1A, 0x45, 0xDF, 0xA3], &elem(&[0x42, 0x82], b"matroska"))
+    }
+
+    #[test]
+    fn multiple_segments_and_tracks_after_cluster() {
+        let mut data = ebml_header_elem();
+        data.extend_from_slice(&segment_elem(&[
+            tracks_elem(1),
+            cluster_elem(&[simple_block(0x81, 0, 0x80, b"SEG1")]),
+        ]));
+        // Second segment: cluster precedes its Tracks element.
+        data.extend_from_slice(&segment_elem(&[
+            cluster_elem(&[simple_block(0x87, 0, 0x80, b"SEG2")]),
+            tracks_elem(7),
+        ]));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.tracks.len(), 2);
+        assert_eq!(m.tracks[0].number, 1);
+        assert_eq!(m.tracks[1].number, 7);
+        assert_eq!(m.samples.len(), 2);
+        assert_eq!(m.samples[0].data, b"SEG1");
+        assert_eq!(m.samples[0].track, 0);
+        assert_eq!(m.samples[1].data, b"SEG2");
+        assert_eq!(m.samples[1].track, 1);
+    }
+
+    #[test]
+    fn crc32_element_is_verified() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let info = elem(&[0x15, 0x49, 0xA9, 0x66], &uint_elem(&[0x2A, 0xD7, 0xB1], 500_000));
+        let tracks = tracks_elem(1);
+        let mut payload = info;
+        payload.extend_from_slice(&tracks);
+        let mut seg_payload = elem(&[0xBF], &crc32(&payload).to_le_bytes());
+        seg_payload.extend_from_slice(&payload);
+        let mut data = ebml_header_elem();
+        data.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &seg_payload));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.timestamp_scale_ns, 500_000);
+        // Corrupting a covered byte must be reported.
+        let mut bad = data.clone();
+        let at = bad.windows(3).position(|w| w == [0x07, 0xA1, 0x20]).unwrap();
+        bad[at + 2] ^= 0xFF;
+        assert!(matches!(Movie::open(&bad), Err(Error::Truncated(_))));
     }
 
     #[test]
