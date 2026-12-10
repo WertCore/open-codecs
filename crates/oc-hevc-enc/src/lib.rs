@@ -402,8 +402,7 @@ fn pps_nal(cfg: &Config) -> Vec<u8> {
 
 /// Prediction source for one coding unit: an intra mode, or an
 /// inter motion vector in quarter-luma-sample units (HEVC syntax
-/// units), restricted to even whole-sample displacements so the
-/// 4:2:0 chroma prediction is also an exact copy.
+/// units; fractional values use the subpel interpolation filters).
 #[derive(Clone, Copy)]
 enum Pred {
     Intra(u8),
@@ -436,9 +435,128 @@ fn ref_sample(refpic: &RefPic, c: usize, x: i32, y: i32) -> u16 {
     refpic.planes[c][sy * refpic.pw[c] + sx]
 }
 
-/// Integer-pel prediction: copy the shifted reference block into the
-/// reconstruction plane (border replication outside the reference,
-/// exactly the samples the decoder's padded reference picture yields).
+/// Luma subpel interpolation taps (H.265 table 8-5), one row per
+/// quarter-sample fraction; row 0 is the identity (handled without
+/// taps, as in the decoder).
+const QPEL_TAPS: [[i32; 8]; 8] = [
+    [0; 8],
+    [-1, 4, -10, 58, 17, -5, 1, 0],
+    [-1, 4, -11, 40, 40, -11, 4, -1],
+    [1, -5, 17, 58, -10, 4, -1, 0],
+    [0; 8],
+    [0; 8],
+    [0; 8],
+    [0; 8],
+];
+/// Chroma subpel interpolation taps (H.265 table 8-6), eighth-sample
+/// fractions, first four coefficients used.
+const EPEL_TAPS: [[i32; 8]; 8] = [
+    [0; 8],
+    [-2, 58, 10, -2, 0, 0, 0, 0],
+    [-4, 54, 16, -2, 0, 0, 0, 0],
+    [-6, 46, 28, -4, 0, 0, 0, 0],
+    [-4, 36, 36, -4, 0, 0, 0, 0],
+    [-4, 28, 46, -6, 0, 0, 0, 0],
+    [-2, 16, 54, -4, 0, 0, 0, 0],
+    [-2, 10, 58, -2, 0, 0, 0, 0],
+];
+const QPEL_EXTRA_BEFORE: [usize; 8] = [0, 3, 3, 2, 0, 0, 0, 0];
+const QPEL_EXTRA_AFTER: [usize; 8] = [0, 3, 4, 4, 0, 0, 0, 0];
+
+/// Motion-compensated prediction samples of one component block at
+/// 14-bit precision (sample << 6), mirroring the decoder's mc_plane
+/// at 8-bit depth (where the first-pass shift is 0, so the separable
+/// two-pass form below is exact).  `mv` is in quarter-luma units;
+/// chroma coordinates are the component's own, with the vector
+/// rescaled to eighth samples as in 8.5.3.3.2.
+fn mc_plane14(refpic: &RefPic, c: usize, x: usize, y: usize, w: usize, h: usize, mv: [i32; 2]) -> Vec<i32> {
+    let chroma = c != 0;
+    let (xf, yf, xi, yi) = if chroma {
+        // Callers pass component coordinates (already halved); the
+        // vector rescales to eighth chroma samples (8.5.3.3.2):
+        // mv * 2 / sub_w with sub_w = 2 for 4:2:0.
+        let mvx = mv[0];
+        let mvy = mv[1];
+        (
+            (mvx & 7) as usize,
+            (mvy & 7) as usize,
+            x as i32 + (mvx >> 3),
+            y as i32 + (mvy >> 3),
+        )
+    } else {
+        (
+            (mv[0] & 3) as usize,
+            (mv[1] & 3) as usize,
+            x as i32 + (mv[0] >> 2),
+            y as i32 + (mv[1] >> 2),
+        )
+    };
+    let (taps, nh): (&[[i32; 8]; 8], usize) = if chroma {
+        (&EPEL_TAPS, 4)
+    } else {
+        (&QPEL_TAPS, 8)
+    };
+    let (before, after): ([usize; 8], [usize; 8]) = if chroma {
+        ([0, 1, 1, 1, 1, 1, 1, 1], [0, 2, 2, 2, 2, 2, 2, 2])
+    } else {
+        (QPEL_EXTRA_BEFORE, QPEL_EXTRA_AFTER)
+    };
+    let mut out = vec![0i32; w * h];
+    if xf == 0 && yf == 0 {
+        for j in 0..h {
+            for i in 0..w {
+                out[j * w + i] = ref_sample(refpic, c, xi + i as i32, yi + j as i32) as i32 * 64;
+            }
+        }
+        return out;
+    }
+    let (eb, tb, ta) = (before[xf], before[yf], after[yf]);
+    let hh = tb + h + ta;
+    let mut tmp = vec![0i32; w * hh];
+    let ht = &taps[xf];
+    for r in 0..hh {
+        let sy = yi + r as i32 - tb as i32;
+        for i in 0..w {
+            tmp[r * w + i] = if xf == 0 {
+                ref_sample(refpic, c, xi + i as i32, sy) as i32
+            } else {
+                let sx = xi + i as i32 - eb as i32;
+                let mut acc = 0i32;
+                for k in 0..nh {
+                    acc += ht[k] * ref_sample(refpic, c, sx + k as i32, sy) as i32;
+                }
+                acc
+            };
+        }
+    }
+    let vshift = if xf == 0 { 0 } else { 6 };
+    let vt = &taps[yf];
+    for j in 0..h {
+        if yf == 0 {
+            out[j * w..(j + 1) * w].copy_from_slice(&tmp[j * w..(j + 1) * w]);
+            continue;
+        }
+        for i in 0..w {
+            let mut acc = 0i32;
+            for k in 0..nh {
+                if vt[k] != 0 {
+                    acc += vt[k] * tmp[(j + k) * w + i];
+                }
+            }
+            out[j * w + i] = acc >> vshift;
+        }
+    }
+    out
+}
+
+/// Final single-reference rounding/clamp of mc_plane14 output
+/// (8.5.3.4 at 8-bit depth: (a + 32) >> 6, clipped).
+fn mc_round14(v: i32) -> i32 {
+    ((v + 32) >> 6).clamp(0, 255)
+}
+
+/// Fractional-pel prediction: filtered copy of the shifted reference
+/// block into the reconstruction plane.
 fn predict_inter(
     pic: &mut oc_hevc::picture::Picture,
     refpic: &RefPic,
@@ -449,14 +567,38 @@ fn predict_inter(
     mvx: i32,
     mvy: i32,
 ) {
+    let pred = mc_plane14(refpic, c, x, y, n, n, [mvx, mvy]);
     let pw = pic.plane(c).width;
     let plane = pic.plane_mut(c);
     for j in 0..n {
         for i in 0..n {
-            plane.data[(y + j) * pw + x + i] =
-                ref_sample(refpic, c, (x + i) as i32 + mvx, (y + j) as i32 + mvy);
+            plane.data[(y + j) * pw + x + i] = mc_round14(pred[j * n + i]) as u16;
         }
     }
+}
+
+/// SAD of the 64x64 block at (x, y) against the reference at a
+/// fractional (quarter-unit) MV, using the filtered prediction.
+fn block_sad_frac(
+    orig: &[(&[u8], usize); 3],
+    refpic: &RefPic,
+    x: usize,
+    y: usize,
+    mv: [i32; 2],
+) -> u64 {
+    let mut sad = 0u64;
+    for c in 0..3 {
+        let (cx, cy, n) = if c == 0 { (x, y, 64usize) } else { (x / 2, y / 2, 32usize) };
+        let pred = mc_plane14(refpic, c, cx, cy, n, n, mv);
+        let (src, stride) = orig[c];
+        for j in 0..n {
+            for i in 0..n {
+                let o = src[(cy + j) * stride + cx + i] as i32;
+                sad += (o - mc_round14(pred[j * n + i])).unsigned_abs() as u64;
+            }
+        }
+    }
+    sad
 }
 
 /// SAD of the 64x64 block at (x, y) against the reference at MV
@@ -488,10 +630,11 @@ fn block_sad(
     sad
 }
 
-/// Hierarchical integer-pel motion estimation for one 64x64 block:
-/// coarse full search at step 8 over ±32, then an even-step refinement
-/// around the winner.  Motion vectors stay even in both components so
-/// chroma prediction is also an exact integer copy.
+/// Hierarchical motion estimation for one 64x64 block: coarse
+/// full search at step 8 over ±32 whole samples, even-step then
+/// odd-step integer refinement (exact-copy SAD), then a ±3
+/// quarter-sample refinement scored with the filtered prediction.
+/// Returns the winning MV in quarter-luma units and its SAD.
 fn estimate_motion(
     orig: &[(&[u8], usize); 3],
     refpic: &RefPic,
@@ -511,8 +654,8 @@ fn estimate_motion(
         }
         mvx += 8;
     }
-    for step in [6i32, 2] {
-        let (bx, by, bs) = best;
+    for &(step, incr) in &[(6i32, 2i32), (2, 1)] {
+        let (bx, by, _) = best;
         let mut dx = -step;
         while dx <= step {
             let mut dy = -step;
@@ -524,13 +667,24 @@ fn estimate_motion(
                         best = (nx, ny, sad);
                     }
                 }
-                dy += 2;
+                dy += incr;
             }
-            dx += 2;
+            dx += incr;
         }
-        let _ = bs;
     }
-    best
+    // Quarter-sample refinement around the integer winner.
+    let (bx, by, _) = best;
+    let mut best_q = (bx * 4, by * 4, u64::MAX);
+    for dx in -3..=3i32 {
+        for dy in -3..=3i32 {
+            let q = [bx * 4 + dx, by * 4 + dy];
+            let sad = block_sad_frac(orig, refpic, x, y, q);
+            if sad < best_q.2 {
+                best_q = (q[0], q[1], sad);
+            }
+        }
+    }
+    best_q
 }
 
 /// AMVP candidate list for the 64x64 PU at (x, y) in the constrained
@@ -1066,9 +1220,7 @@ fn eval_component(
     match pred {
         Pred::Intra(mode) => oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2),
         Pred::Inter(mvx, mvy) => {
-            // Quarter-luma units -> whole samples (exact: MVs are
-            // multiples of 8 quarter units by construction).
-            let (mx, my) = if c == 0 { (mvx >> 2, mvy >> 2) } else { (mvx >> 3, mvy >> 3) };
+            let (mx, my) = (mvx, mvy);
             predict_inter(pic, refpic.expect("inter prediction without reference"), c, x, y, n, mx, my);
         }
     }
@@ -1122,9 +1274,7 @@ fn apply_levels(
     match pred {
         Pred::Intra(mode) => oc_hevc::intra::predict(pic, c, x, y, n, mode, false, false, 6, 2),
         Pred::Inter(mvx, mvy) => {
-            // Quarter-luma units -> whole samples (exact: MVs are
-            // multiples of 8 quarter units by construction).
-            let (mx, my) = if c == 0 { (mvx >> 2, mvy >> 2) } else { (mvx >> 3, mvy >> 3) };
+            let (mx, my) = (mvx, mvy);
             predict_inter(pic, refpic.expect("inter prediction without reference"), c, x, y, n, mx, my);
         }
     }
@@ -1665,8 +1815,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, refpic: &RefPic) -> (Vec<
 
             let cands = mpm_candidates(&pic, x0, y0);
             let (mode, midx, intra_sad) = choose_mode(&mut pic, &orig, x0, y0, &cands);
-            let (smvx, smvy, inter_sad) = estimate_motion(&orig, refpic, x0, y0);
-            let (mvx, mvy) = (smvx * 4, smvy * 4); // samples -> quarter-luma units
+            let (mvx, mvy, inter_sad) = estimate_motion(&orig, refpic, x0, y0);
             let use_inter = inter_sad < intra_sad;
 
             let (pred, ref_opt, root_cbf) = if use_inter {
@@ -1953,6 +2102,60 @@ mod tests {
         let err_static = mae(&pics[1], &f0);
         assert!(err_moved < err_static, "P frame did not track the motion: {err_moved} vs {err_static}");
         assert!(err_moved < 8, "P frame mean abs error {err_moved} too large");
+    }
+
+    #[test]
+    fn fractional_prediction_matches_spec_taps() {
+        // Luma mv=(1,0): horizontal 1/4 filter (table 8-5 row 1);
+        // chroma mv=(2,2): eighth-sample fraction 2 both ways
+        // (table 8-6 row 2).  Expected values are summed directly
+        // from the spec taps, per sample, with clamped borders.
+        let mk = |w: usize, h: usize, f: &dyn Fn(usize, usize) -> u16| RefPic {
+            planes: [
+                (0..h * w).map(|i| f(i % w, i / w)).collect(),
+                (0..h * w / 4).map(|i| f(i % (w / 2), i / (w / 2))).collect(),
+                (0..h * w / 4).map(|i| f(i % (w / 2), i / (w / 2))).collect(),
+            ],
+            pw: [w, w / 2, w / 2],
+            ph: [h, h / 2, h / 2],
+        };
+        let rp = mk(16, 16, &|x, y| ((x * 11 + y * 7) % 200) as u16);
+        let smp = |c: usize, x: i32, y: i32| {
+            let plane = &rp.planes[c];
+            let w = rp.pw[c] as i32;
+            let h = rp.ph[c] as i32;
+            plane[y.clamp(0, h - 1) as usize * w as usize + x.clamp(0, w - 1) as usize] as i32
+        };
+        let ht1 = [-1, 4, -10, 58, 17, -5, 1, 0];
+        let pred = mc_plane14(&rp, 0, 4, 4, 4, 4, [1, 0]);
+        for j in 0..4 {
+            for i in 0..4 {
+                let acc: i32 = ht1.iter().enumerate().map(|(k, t)| t * smp(0, 4 + i as i32 - 3 + k as i32, 4 + j as i32)).sum();
+                assert_eq!(mc_round14(pred[j * 4 + i]), ((acc + 32) >> 6).clamp(0, 255), "luma ({i},{j})");
+            }
+        }
+        let et2 = [-4, 54, 16, -2];
+        let pred = mc_plane14(&rp, 1, 2, 2, 4, 4, [2, 2]);
+        for j in 0..4 {
+            for i in 0..4 {
+                let mut acc = 0i32;
+                for (ky, tv) in et2.iter().enumerate() {
+                    for (kx, th) in et2.iter().enumerate() {
+                        acc += tv * th * smp(1, 2 + i as i32 - 1 + kx as i32, 2 + j as i32 - 1 + ky as i32);
+                    }
+                }
+                assert_eq!(mc_round14(pred[j * 4 + i]), ((acc >> 6) + 32 >> 6).clamp(0, 255), "chroma ({i},{j})");
+            }
+        }
+        // Negative fraction wraps to the previous sample (mv=(-1,0)).
+        let pred = mc_plane14(&rp, 0, 4, 4, 2, 2, [-1, 0]);
+        let ht3 = [1, -5, 17, 58, -10, 4, -1, 0];
+        for j in 0..2 {
+            for i in 0..2 {
+                let acc: i32 = ht3.iter().enumerate().map(|(k, t)| t * smp(0, 3 + i as i32 - 2 + k as i32, 4 + j as i32)).sum();
+                assert_eq!(mc_round14(pred[j * 2 + i]), ((acc + 32) >> 6).clamp(0, 255), "neg ({i},{j})");
+            }
+        }
     }
 
     #[test]
