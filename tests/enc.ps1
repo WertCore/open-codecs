@@ -1,7 +1,7 @@
 # Encoder conformance: ochevcenc writes an HEVC stream whose first
 # frame is all-intra (IDR) and whose following frames use an
 # I-B-B-P GOP (fractional-pel ME, merge/skip, AMVP, bi-predictive B
-# slices): 64x64 CTUs, 32x32/16x16 transform units with coded
+# slices): 64x64 CTUs, transform units split 32->16->8 with coded
 # residuals.  FFmpeg is the oracle: its decode must match our decoder
 # sample for sample, and the stream must stay close to the input.
 $ErrorActionPreference='Continue'
@@ -98,14 +98,16 @@ else {
   $gmp4 = $gop + '.mp4'
   & $encdec $in7 $gmp4 256x256 --frames 7 --qp 32 2>$null
   if ($LASTEXITCODE -ne 0) { $fail++; Write-Output 'FAIL gop-mp4 :: ochevcenc failed' }
-  $grefm = $gmp4 + '.ref.yuv'; $gocm = $gmp4 + '.oc.yuv'
-  & $ff -hide_banner -loglevel error -y -i $gmp4 -f rawvideo -pix_fmt yuv420p $grefm 2>$null
-  $outgm = & $ocdec $gmp4 $gocm 2>&1 | Out-String
-  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL gop-mp4 :: ocdecode failed: {0}' -f (First $outgm)) }
   else {
-    $sameGM = First (& $diff $grefm $gocm 8 256 256 7 2>&1 | Out-String)
-    if ($sameGM -match 'differing 0 ') { $pass++; Write-Output 'PASS gop-mp4' }
-    else { $fail++; Write-Output ('FAIL gop-mp4 :: {0}' -f $sameGM) }
+    $grefm = $gmp4 + '.ref.yuv'; $gocm = $gmp4 + '.oc.yuv'
+    & $ff -hide_banner -loglevel error -y -i $gmp4 -f rawvideo -pix_fmt yuv420p $grefm 2>$null
+    $outgm = & $ocdec $gmp4 $gocm 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL gop-mp4 :: ocdecode failed: {0}' -f (First $outgm)) }
+    else {
+      $sameGM = First (& $diff $grefm $gocm 8 256 256 7 2>&1 | Out-String)
+      if ($sameGM -match 'differing 0 ') { $pass++; Write-Output 'PASS gop-mp4' }
+      else { $fail++; Write-Output ('FAIL gop-mp4 :: {0}' -f $sameGM) }
+    }
   }
 }
 # POC-lsb wrap (20 frames > 16) and QP extremes, 128x128 GOP.

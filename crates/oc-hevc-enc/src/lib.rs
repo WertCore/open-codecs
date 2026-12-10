@@ -3026,6 +3026,14 @@ mod tests {
                 assert_eq!(mc_round14(pred[j * 4 + i]), ((acc + 32) >> 6).clamp(0, 255), "luma ({i},{j})");
             }
         }
+        let ht2 = [-1, 4, -11, 40, 40, -11, 4, -1];
+        let pred = mc_plane14(&rp, 0, 4, 4, 4, 4, [2, 0]);
+        for j in 0..4 {
+            for i in 0..4 {
+                let acc: i32 = ht2.iter().enumerate().map(|(k, t)| t * smp(0, 4 + i as i32 - 3 + k as i32, 4 + j as i32)).sum();
+                assert_eq!(mc_round14(pred[j * 4 + i]), ((acc + 32) >> 6).clamp(0, 255), "luma half ({i},{j})");
+            }
+        }
         let et2 = [-4, 54, 16, -2];
         let pred = mc_plane14(&rp, 1, 2, 2, 4, 4, [2, 2]);
         for j in 0..4 {
