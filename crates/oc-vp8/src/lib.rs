@@ -16,8 +16,11 @@ pub mod bitreader;
 pub mod booldec;
 pub mod error;
 pub mod header;
+pub mod loopfilter;
+pub mod predict;
 pub mod probs;
 pub mod tables;
+pub mod transform;
 
 pub use header::{parse_compressed_header, FrameHeader, FrameType, HeaderState};
 
