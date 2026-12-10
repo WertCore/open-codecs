@@ -22,6 +22,8 @@ pub enum Error {
     Truncated(&'static str),
     /// DocType other than "matroska"/"webm".
     UnsupportedDocType(String),
+    /// Reading the input file failed (open_file only).
+    Io(String),
 }
 
 impl fmt::Display for Error {
@@ -30,6 +32,7 @@ impl fmt::Display for Error {
             Error::NotMkv => write!(f, "input is not a Matroska/WebM file"),
             Error::Truncated(what) => write!(f, "truncated {what}"),
             Error::UnsupportedDocType(dt) => write!(f, "unsupported DocType {dt:?}"),
+            Error::Io(e) => write!(f, "io error: {e}"),
         }
     }
 }
@@ -96,6 +99,20 @@ pub struct Sample<'a> {
     pub discardable: bool,
 }
 
+/// One Cues entry: a keyframe-ish position for seeking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CuePoint {
+    /// CueTime converted to nanoseconds with the segment TimestampScale.
+    pub time_ns: i64,
+    pub track_number: u64,
+    /// Absolute file offset of the Cluster element.
+    pub cluster_offset: u64,
+    /// Offset of the Block/SimpleBlock inside its cluster when present.
+    pub relative_offset: Option<u64>,
+    /// 1-based block number inside the cluster when present.
+    pub block_number: Option<u64>,
+}
+
 /// A parsed Matroska/WebM file.  Samples are collected while walking
 /// the clusters, in file (decode) order across all tracks.
 #[derive(Debug)]
@@ -106,6 +123,8 @@ pub struct Movie<'a> {
     pub duration_ns: Option<f64>,
     pub tracks: Vec<Track<'a>>,
     pub samples: Vec<Sample<'a>>,
+    /// Cues index entries in file order (empty when the file has none).
+    pub cues: Vec<CuePoint>,
 }
 
 const UNKNOWN_SIZE: u64 = u64::MAX;
@@ -113,6 +132,7 @@ const UNKNOWN_SIZE: u64 = u64::MAX;
 // Element IDs (with EBML marker bits, as stored).
 const ID_EBML: u32 = 0x1A45_DFA3;
 const ID_SEGMENT: u32 = 0x1853_8067;
+#[allow(dead_code)]
 const ID_SEEK_HEAD: u32 = 0x114D_9B74;
 const ID_INFO: u32 = 0x1549_A966;
 const ID_TIMESTAMP_SCALE: u32 = 0x2AD7_B1;
@@ -140,9 +160,19 @@ const ID_SIMPLE_BLOCK: u32 = 0xA3;
 const ID_BLOCK_GROUP: u32 = 0xA0;
 const ID_BLOCK: u32 = 0xA1;
 const ID_BLOCK_DURATION: u32 = 0x9B;
+const ID_CUES: u32 = 0x1C53_BB6B;
+const ID_CUE_POINT: u32 = 0xBB;
+const ID_CUE_TIME: u32 = 0xB3;
+const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
+const ID_CUE_TRACK: u32 = 0xF7;
+const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
+const ID_CUE_RELATIVE_POSITION: u32 = 0xF0;
+const ID_CUE_BLOCK_NUMBER: u32 = 0x5378;
 
 #[derive(Clone, Copy)]
 struct Elem {
+    /// Offset of the element ID in the file.
+    pos: usize,
     id: u32,
     /// Payload size, or UNKNOWN_SIZE.
     size: u64,
@@ -204,6 +234,7 @@ fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
         return Err(Error::Truncated("element payload"));
     }
     Ok(Some(Elem {
+        pos,
         id,
         size,
         start,
@@ -289,6 +320,7 @@ impl<'a> Movie<'a> {
             duration_ns: None,
             tracks: Vec::new(),
             samples: Vec::new(),
+            cues: Vec::new(),
         };
         // EBML header element.
         let ebml = read_element(data, 0, data.len())?.ok_or(Error::NotMkv)?;
@@ -358,6 +390,62 @@ impl<'a> Movie<'a> {
     }
 }
 
+/// A `Movie` that owns its input buffer (path-based counterpart of
+/// `Movie::open`, mirroring `oc_mp4::open`'s call shape).
+#[allow(dead_code)] // `data` is read only through the borrowed Movie.
+pub struct OwnedMovie {
+    // Field order matters: `movie` (which borrows `data`) is dropped
+    // before `data` itself.
+    movie: Movie<'static>,
+    data: Box<[u8]>,
+}
+
+impl OwnedMovie {
+    /// Reads `path` and parses it as Matroska/WebM.
+    pub fn open_file(path: &str) -> Result<OwnedMovie> {
+        let data = std::fs::read(path).map_err(|e| Error::Io(e.to_string()))?;
+        Self::open(data)
+    }
+
+    /// Parses an owned buffer.
+    pub fn open(data: Vec<u8>) -> Result<OwnedMovie> {
+        let boxed = data.into_boxed_slice();
+        // SAFETY: `boxed` outlives the returned Movie (it is stored in
+        // this struct and dropped after it), and its allocation never
+        // moves, so the borrowed slices inside Movie stay valid.
+        let movie: Movie<'static> = unsafe {
+            let m = Movie::open(&boxed)?;
+            std::mem::transmute::<Movie<'_>, Movie<'static>>(m)
+        };
+        Ok(OwnedMovie {
+            movie,
+            data: boxed,
+        })
+    }
+}
+
+impl std::ops::Deref for OwnedMovie {
+    type Target = Movie<'static>;
+
+    fn deref(&self) -> &Movie<'static> {
+        &self.movie
+    }
+}
+
+impl<'a> Movie<'a> {
+    /// Index (into `samples`) of the first sample of track `track`
+    /// whose presentation time is at or after `pts_ns` (smallest such
+    /// pts; earliest in file order on ties), for seek-by-time callers.
+    pub fn sample_at_or_after(&self, track: usize, pts_ns: i64) -> Option<usize> {
+        self.samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.track == track && s.pts_ns >= pts_ns)
+            .min_by_key(|(_, s)| s.pts_ns)
+            .map(|(i, _)| i)
+    }
+}
+
 /// IEEE CRC-32 (reflected, polynomial 0xEDB88320) over `data`.
 fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -396,6 +484,7 @@ fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
 fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<()> {
     let track_base = movie.tracks.len();
     let mut clusters: Vec<Elem> = Vec::new();
+    let mut raw_cues: Vec<(u64, u64, u64, Option<u64>, Option<u64>)> = Vec::new();
     let mut pos = skip_crc(data, seg.start, seg.end)?;
     while pos < seg.end {
         let child = match read_element(data, pos, seg.end)? {
@@ -431,6 +520,9 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
             ID_CLUSTER => {
                 clusters.push(child);
             }
+            ID_CUES => {
+                parse_cues(data, &child, seg.pos, &mut raw_cues)?;
+            }
             _ => {}
         }
         pos = child.end;
@@ -440,6 +532,72 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
     }
     for cluster in &clusters {
         parse_cluster(data, cluster, track_base, movie)?;
+    }
+    for (units, track_number, cluster_offset, relative, block) in raw_cues {
+        movie.cues.push(CuePoint {
+            time_ns: (units as i64).saturating_mul(movie.timestamp_scale_ns as i64),
+            track_number,
+            cluster_offset,
+            relative_offset: relative,
+            block_number: block,
+        });
+    }
+    Ok(())
+}
+
+/// Parses a Cues element into (time units, track, absolute cluster
+/// offset, relative offset, block number) rows.
+fn parse_cues(
+    data: &[u8],
+    cues: &Elem,
+    segment_pos: usize,
+    out: &mut Vec<(u64, u64, u64, Option<u64>, Option<u64>)>,
+) -> Result<()> {
+    let mut pos = skip_crc(data, cues.start, cues.end)?;
+    while let Some(cp) = read_element(data, pos, cues.end)? {
+        if cp.id == ID_CUE_POINT {
+            let mut time_units = 0u64;
+            let mut p = skip_crc(data, cp.start, cp.end)?;
+            while let Some(f) = read_element(data, p, cp.end)? {
+                if f.id == ID_CUE_TIME {
+                    time_units = elem_uint(data, &f);
+                } else if f.id == ID_CUE_TRACK_POSITIONS {
+                    let mut track_number = 0u64;
+                    let mut cluster_rel = 0u64;
+                    let mut relative = None;
+                    let mut block = None;
+                    let mut q = skip_crc(data, f.start, f.end)?;
+                    while let Some(g) = read_element(data, q, f.end)? {
+                        match g.id {
+                            ID_CUE_TRACK => track_number = elem_uint(data, &g),
+                            ID_CUE_CLUSTER_POSITION => cluster_rel = elem_uint(data, &g),
+                            ID_CUE_RELATIVE_POSITION => relative = Some(elem_uint(data, &g)),
+                            ID_CUE_BLOCK_NUMBER => block = Some(elem_uint(data, &g)),
+                            _ => {}
+                        }
+                        q = g.end;
+                        if g.size == UNKNOWN_SIZE {
+                            break;
+                        }
+                    }
+                    out.push((
+                        time_units,
+                        track_number,
+                        (segment_pos as u64).saturating_add(cluster_rel),
+                        relative,
+                        block,
+                    ));
+                }
+                p = f.end;
+                if f.size == UNKNOWN_SIZE {
+                    break;
+                }
+            }
+        }
+        pos = cp.end;
+        if cp.size == UNKNOWN_SIZE {
+            break;
+        }
     }
     Ok(())
 }
@@ -980,6 +1138,59 @@ mod tests {
             }
             let _ = Movie::open(&data);
         }
+    }
+
+    #[test]
+    fn parses_cues_index() {
+        let header = ebml_header_elem();
+        let tracks = tracks_elem(1);
+        // Offset from the Segment element start: 4-byte ID + 1-byte
+        // size (payload < 127 bytes here) + the Tracks element.
+        let cluster_rel = 5 + tracks.len() as u64;
+        let cluster = cluster_elem(&[simple_block(0x81, 40, 0x80, b"KEY")]);
+        let mut positions = uint_elem(&[0xF7], 1);
+        positions.extend_from_slice(&uint_elem(&[0xF1], cluster_rel));
+        positions.extend_from_slice(&uint_elem(&[0xF0], 12));
+        positions.extend_from_slice(&uint_elem(&[0x53, 0x78], 1));
+        let mut cue_point = uint_elem(&[0xB3], 40);
+        cue_point.extend_from_slice(&elem(&[0xB7], &positions));
+        let cues = elem(&[0x1C, 0x53, 0xBB, 0x6B], &elem(&[0xBB], &cue_point));
+        let mut data = header.clone();
+        data.extend_from_slice(&segment_elem(&[tracks, cluster, cues]));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.cues.len(), 1);
+        let cue = m.cues[0];
+        assert_eq!(cue.time_ns, 40_000_000);
+        assert_eq!(cue.track_number, 1);
+        let seg_pos = header.len() as u64;
+        let cluster_at = data
+            .windows(4)
+            .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+            .unwrap() as u64;
+        assert_eq!(cue.cluster_offset, cluster_at);
+        assert_eq!(cluster_at, seg_pos + cluster_rel);
+        assert_eq!(cue.relative_offset, Some(12));
+        assert_eq!(cue.block_number, Some(1));
+        // Seek helper finds the keyframe sample at its timecode.
+        assert_eq!(m.sample_at_or_after(0, 40_000_000), Some(0));
+        assert_eq!(m.sample_at_or_after(0, 40_000_001), None);
+    }
+
+    #[test]
+    fn owned_movie_open_file_round_trips() {
+        let data = sample_file();
+        let owned = OwnedMovie::open(data.clone()).unwrap();
+        assert_eq!(owned.tracks.len(), 2);
+        assert_eq!(owned.video_track().unwrap().codec_id, "V_MPEGH/ISO/HEVC");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/mkv_owned_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("owned.mkv");
+        std::fs::write(&path, &data).unwrap();
+        let from_file = OwnedMovie::open_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(from_file.tracks.len(), 2);
+        assert_eq!(from_file.audio_track().unwrap().sample_rate, 48000.0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
