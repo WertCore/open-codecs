@@ -19,5 +19,6 @@ oc-avc = { path = "../oc-avc" }
 oc-hevc = { path = "../oc-hevc" }
 oc-av1 = { path = "../oc-av1" }
 oc-vp9 = { path = "../oc-vp9" }
+oc-vp8 = { path = "../oc-vp8" }
 oc-mp4 = { path = "../oc-mp4" }
 oc-media = { path = "../oc-media" }

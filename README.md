@@ -91,3 +91,11 @@ Code is dual-licensed under **MIT OR Apache-2.0** — see
 
 Brand assets under [`assets/`](assets/README.md) are licensed under
 **CC BY 4.0** (see the assets README for attribution).
+
+## Contributors
+
+Everybody who has landed code in this repository (generated
+dynamically from GitHub's contributor data, so it stays current on
+its own):
+
+<a href="https://github.com/WertCore/open-codecs/graphs/contributors"><img src="https://contrib.rocks/image?repo=WertCore/open-codecs&columns=4" width="240" alt="Open-Codecs contributors" /></a>

@@ -12,6 +12,7 @@ members = [
     "crates/oc-heif",
     "crates/oc-av1",
     "crates/oc-vp9",
+    "crates/oc-vp8",
     "crates/oc-cli",
     "crates/oc-dshow",
     "crates/oc-media",
