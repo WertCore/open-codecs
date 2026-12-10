@@ -474,7 +474,10 @@ fn parse_cluster<'a>(
                         }
                         ID_BLOCK_DURATION => {
                             duration_ns =
-                                Some(elem_uint(data, &f) * movie.timestamp_scale_ns);
+                                Some(
+                                    elem_uint(data, &f)
+                                        .saturating_mul(movie.timestamp_scale_ns),
+                                );
                         }
                         _ => {}
                     }
@@ -525,7 +528,7 @@ fn parse_block<'a>(
     let discardable = flags & 0x01 != 0;
     let lacing = (flags >> 1) & 0x03;
     let mut cursor = thlen + 3;
-    let pts_ns = (cluster_units + timecode) * movie.timestamp_scale_ns as i64;
+    let pts_ns = (cluster_units + timecode).saturating_mul(movie.timestamp_scale_ns as i64);
 
     let mut frame_sizes: Vec<usize> = Vec::new();
     if lacing == 0 {
@@ -610,7 +613,7 @@ fn parse_block<'a>(
             track: track_idx,
             track_number,
             data: &payload[cursor..cursor + size],
-            pts_ns: pts_ns + i as i64 * lace_step_ns,
+            pts_ns: pts_ns.saturating_add((i as i64).saturating_mul(lace_step_ns)),
             duration_ns: if i == 0 { duration_ns } else { None },
             keyframe,
             discardable,
@@ -935,6 +938,48 @@ mod tests {
         let at = bad.windows(3).position(|w| w == [0x07, 0xA1, 0x20]).unwrap();
         bad[at + 2] ^= 0xFF;
         assert!(matches!(Movie::open(&bad), Err(Error::Truncated(_))));
+    }
+
+    #[test]
+    fn mutation_fuzz_never_panics() {
+        // Deterministic pseudo-random mutations (flips and truncations)
+        // of two synthetic files: open() must return Ok or Err, never
+        // panic, whatever bytes it is fed.
+        let mut base = sample_file();
+        let mut cluster = uint_elem(&[0xE7], 40);
+        cluster.extend_from_slice(&simple_block(0x81, 0, 0x80, b"FRAME1"));
+        cluster.extend_from_slice(&simple_block(0x82, 33, 0x82, b"\x01\x05AABBBCCC"));
+        base.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        assert!(Movie::open(&base).is_ok());
+
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let mut data = base.clone();
+            let flips = 1 + (next() % 8) as usize;
+            for _ in 0..flips {
+                let at = (next() as usize) % data.len();
+                data[at] ^= (next() as u8).max(1);
+            }
+            if next() % 3 == 0 {
+                let cut = (next() as usize) % data.len();
+                data.truncate(cut);
+            }
+            let _ = Movie::open(&data);
+        }
+        // Pure random buffers of varying length must also be safe.
+        for len in [0usize, 1, 3, 4, 7, 16, 64, 129] {
+            let mut data = vec![0u8; len];
+            for b in data.iter_mut() {
+                *b = next() as u8;
+            }
+            let _ = Movie::open(&data);
+        }
     }
 
     #[test]
