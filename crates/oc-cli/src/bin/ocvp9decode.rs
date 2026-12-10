@@ -1,7 +1,8 @@
 //! ocvp9decode: decode a VP9 stream with oc-vp9, through the oc-codecs
 //! registry.
 //!
-//! Accepts an IVF file (`.ivf`) or an MP4 file with a `vp09` video track,
+//! Accepts an IVF file (`.ivf`), an MP4 file with a `vp09` video track, or
+//! a Matroska file with a `V_VP9` video track,
 //! and writes the shown frames as raw planar YUV: one byte per sample at
 //! 8 bits, little-endian u16 above 8 bits. Frame order is display order,
 //! exactly as the decoder emits it (including `show_existing_frame`
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 use oc_media::Frame;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocvp9decode <input.ivf|input.mp4> <output.yuv> [--frames N]");
+    eprintln!("usage: ocvp9decode <input.ivf|input.mp4|input.mkv> <output.yuv> [--frames N]");
     ExitCode::from(2)
 }
 
@@ -122,6 +123,25 @@ fn main() -> ExitCode {
                 }
             }
         }
+    } else if oc_mkv::is_mkv(&data) {
+        let movie = match oc_mkv::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => return fail(format!("{}: {error}", args[0])),
+        };
+        let track = match movie.video_track() {
+            Some(track) => track.clone(),
+            None => return fail("no video track"),
+        };
+        if !track.codec_id.starts_with("V_VP9") {
+            return fail(format!("video track is {}, not V_VP9", track.codec_id));
+        }
+        let tix = movie.track_index(track.number).unwrap();
+        for sample in movie.samples.iter().filter(|s| s.track == tix) {
+            feed!(sample.data);
+            if frames.len() >= limit {
+                break;
+            }
+        }
     } else if data.len() >= 32 && &data[0..4] == b"DKIF" {
         let mut pos = 32usize;
         while pos + 12 <= data.len() {
@@ -138,7 +158,7 @@ fn main() -> ExitCode {
             pos += size;
         }
     } else {
-        return fail("input is neither an MP4 file nor a VP9 IVF stream");
+        return fail("input is neither an MP4 file, a Matroska file, nor a VP9 IVF stream");
     }
     frames.extend(decoder.flush());
     frames.truncate(limit);

@@ -1,7 +1,8 @@
 //! ocav1decode: decode an AV1 stream with oc-av1, through the oc-codecs
 //! registry.
 //!
-//! Accepts a low-overhead `.obu` bitstream or an MP4 file with an `av01`
+//! Accepts a low-overhead `.obu` bitstream, an MP4 file with an `av01`
+//! track, or a Matroska file with a `V_AV1` track,
 //! video track, and writes the shown frames as raw planar YUV: one byte per
 //! sample at 8 bits, little-endian u16 above 8 bits. Frame order is display
 //! order, exactly as the decoder emits it (including `show_existing_frame`
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 use oc_media::Frame;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocav1decode <input.obu|input.mp4> <output.yuv> [--frames N]");
+    eprintln!("usage: ocav1decode <input.obu|input.mp4|input.mkv> <output.yuv> [--frames N]");
     ExitCode::from(2)
 }
 
@@ -72,7 +73,47 @@ fn main() -> ExitCode {
         Err(error) => return fail(format!("{}: {error}", args[0])),
     };
 
-    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+    if oc_mkv::is_mkv(&data) {
+        let movie = match oc_mkv::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => return fail(format!("{}: {error}", args[0])),
+        };
+        let track = match movie.video_track() {
+            Some(track) => track.clone(),
+            None => return fail("no video track"),
+        };
+        if track.codec_id != "V_AV1" {
+            return fail(format!("video track is {}, not V_AV1", track.codec_id));
+        }
+        let config = match codec.parse_config(track.codec_private) {
+            Ok(config) => config,
+            Err(error) => return fail(error),
+        };
+        for parameter_set in &config.parameter_sets {
+            feed!(parameter_set);
+        }
+        let tix = movie.track_index(track.number).unwrap();
+        for (idx, sample) in movie
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.track == tix)
+        {
+            if frames.len() >= limit {
+                break;
+            }
+            let units = match codec.split(sample.data, config.length_size) {
+                Some(units) => units,
+                None => return fail(format!("sample {idx}: unrecognized AV1 framing")),
+            };
+            for unit in units {
+                feed!(unit);
+                if frames.len() >= limit {
+                    break;
+                }
+            }
+        }
+    } else if data.len() >= 8 && &data[4..8] == b"ftyp" {
         let movie = match oc_mp4::open(&args[0]) {
             Ok(movie) => movie,
             Err(error) => return fail(format!("{}: {error}", args[0])),

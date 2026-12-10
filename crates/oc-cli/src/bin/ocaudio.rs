@@ -1,4 +1,5 @@
-//! ocaudio: decode an AAC (ADTS or MP4), MP3 or WAVE file to WAVE or float PCM.
+//! ocaudio: decode an AAC (ADTS, MP4 or Matroska), MP3 (raw or Matroska)
+//! or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default.  With
 //! `--raw` the interleaved `f32` samples are written little-endian instead,
@@ -12,7 +13,7 @@ use oc_aac::{AdtsReader, Decoder};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -71,6 +72,9 @@ fn main() -> ExitCode {
 fn decode(data: &[u8]) -> Result<Wav, String> {
     if data.len() >= 12 && &data[0..4] == b"RIFF" {
         return Wav::parse(data).map_err(|error| error.to_string());
+    }
+    if oc_mkv::is_mkv(data) {
+        return decode_mkv(data);
     }
     // An ISO BMFF file starts with a `ftyp` box at offset 4.  Peak on the
     // major brand to tell it from anything else that begins with a size.
@@ -170,4 +174,54 @@ fn decode_adts(data: &[u8]) -> Result<Wav, String> {
         format: Format::F32,
         samples,
     })
+}
+/// Decode the audio track of a Matroska file (AAC from its
+/// AudioSpecificConfig CodecPrivate, or MP3 frames concatenated).
+fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
+    let movie = oc_mkv::Movie::open(data).map_err(|error| error.to_string())?;
+    let track = movie
+        .audio_track()
+        .ok_or_else(|| "Matroska has no audio track".to_string())?;
+    let tix = movie
+        .track_index(track.number)
+        .ok_or_else(|| "audio track not in track list".to_string())?;
+    match track.codec_id.as_str() {
+        "A_AAC" => {
+            let config = oc_aac::parse_audio_specific_config(track.codec_private)
+                .map_err(|error| error.to_string())?;
+            let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
+            let mut samples: Vec<f32> = Vec::new();
+            let mut frames = 0usize;
+            for sample in movie.samples.iter().filter(|s| s.track == tix) {
+                decoder
+                    .decode_frame(sample.data, &mut samples)
+                    .map_err(|error| format!("sample {frames}: {error}"))?;
+                frames += 1;
+            }
+            eprintln!("decoded {frames} Matroska AAC sample(s)");
+            Ok(Wav {
+                channels: config.channels as u16,
+                sample_rate: config.sample_rate,
+                format: Format::F32,
+                samples,
+            })
+        }
+        "A_MPEG/L3" => {
+            let mut joined: Vec<u8> = Vec::new();
+            for sample in movie.samples.iter().filter(|s| s.track == tix) {
+                joined.extend_from_slice(sample.data);
+            }
+            let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+            Ok(Wav {
+                channels: pcm.channels as u16,
+                sample_rate: pcm.sample_rate,
+                format: Format::F32,
+                // Present the gapless-trimmed span, as ocmp3decode does
+                // by default; untrimmed samples include encoder delay
+                // and padding that players skip.
+                samples: pcm.trimmed().to_vec(),
+            })
+        }
+        other => Err(format!("unsupported Matroska audio codec {other}")),
+    }
 }

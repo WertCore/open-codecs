@@ -19,6 +19,7 @@ dependencies = [
  "oc-heif",
  "oc-hevc",
  "oc-media",
+ "oc-mkv",
  "oc-mp3",
  "oc-mp4",
  "oc-wav",

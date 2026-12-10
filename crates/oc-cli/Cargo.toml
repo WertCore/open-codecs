@@ -19,6 +19,7 @@ oc-hevc = { path = "../oc-hevc" }
 oc-codecs = { path = "../oc-codecs" }
 oc-media = { path = "../oc-media" }
 oc-mp4 = { path = "../oc-mp4" }
+oc-mkv = { path = "../oc-mkv" }
 oc-mp3 = { path = "../oc-mp3" }
 oc-aac = { path = "../oc-aac" }
 oc-wav = { path = "../oc-wav" }
