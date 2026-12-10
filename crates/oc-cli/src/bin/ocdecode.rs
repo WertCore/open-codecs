@@ -224,13 +224,31 @@ fn main() {
         }
     } else if is_mkv(&args[1]) {
         let data = std::fs::read(&args[1]).expect("cannot read input");
-        let movie = oc_mkv::Movie::open(&data).expect("cannot parse Matroska");
-        let track = movie.video_track().expect("no video track");
+        let movie = match oc_mkv::Movie::open(&data) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{}: {}", args[1], e);
+                std::process::exit(1);
+            }
+        };
+        let track = match movie.video_track() {
+            Some(t) => t,
+            None => {
+                eprintln!("no video track");
+                std::process::exit(1);
+            }
+        };
         if track.codec_id != "V_MPEGH/ISO/HEVC" {
             eprintln!("video track is {}, not HEVC", track.codec_id);
             std::process::exit(1);
         }
-        let hvcc = oc_mp4::hvcc::HvcC::parse(track.codec_private).expect("bad HEVCCodecPrivate");
+        let hvcc = match oc_mp4::hvcc::HvcC::parse(track.codec_private) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("bad HEVCCodecPrivate: {}", e);
+                std::process::exit(1);
+            }
+        };
         for (nal_type, _complete, nalus) in &hvcc.arrays {
             for nal in nalus {
                 if let Err(e) = decoder.decode_nal(nal) {

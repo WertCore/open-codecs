@@ -209,9 +209,6 @@ fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
         id = (id << 8) | b as u32;
     }
     let spos = pos + id_len;
-    if spos >= limit && data.len() > limit {
-        // Size field may extend to the buffer end even at the limit.
-    }
     if spos >= data.len() {
         return Err(Error::Truncated("element size"));
     }
@@ -702,6 +699,9 @@ fn parse_block<'a>(
     let timecode = i16::from_be_bytes([payload[thlen], payload[thlen + 1]]) as i64;
     let flags = payload[thlen + 2];
     let keyframe = flags & 0x80 != 0;
+    // Block flag bit 0 (Discardable): per the Matroska spec this
+    // block is not referenced by any other block and may be dropped
+    // by consumers that do not need it for presentation.
     let discardable = flags & 0x01 != 0;
     let lacing = (flags >> 1) & 0x03;
     let mut cursor = thlen + 3;
@@ -1104,17 +1104,8 @@ mod tests {
 
     #[test]
     fn crc32_element_is_verified() {
-        fn crc32(data: &[u8]) -> u32 {
-            let mut crc: u32 = 0xFFFF_FFFF;
-            for &b in data {
-                crc ^= b as u32;
-                for _ in 0..8 {
-                    let mask = (crc & 1).wrapping_neg();
-                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-                }
-            }
-            !crc
-        }
+        // Known-answer check for the shared implementation.
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         let info = elem(&[0x15, 0x49, 0xA9, 0x66], &uint_elem(&[0x2A, 0xD7, 0xB1], 500_000));
         let tracks = tracks_elem(1);
         let mut payload = info;

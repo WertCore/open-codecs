@@ -92,6 +92,9 @@ fn write_track_vint(out: &mut Vec<u8>, v: u64) {
 }
 
 /// Serialises tracks and samples into a complete `.mkv` file.
+/// Sample timestamps are rounded down to whole microseconds;
+/// negative presentation times clamp to a zero cluster timestamp
+/// with a negative relative block timecode.
 pub fn mux(tracks: &[MuxTrack<'_>], samples: &[MuxSample<'_>]) -> Vec<u8> {
     // EBML header.
     let mut out = master(0x1A45_DFA3, |h| {
@@ -161,7 +164,6 @@ pub fn mux(tracks: &[MuxTrack<'_>], samples: &[MuxSample<'_>]) -> Vec<u8> {
     // Segment header: ID + unknown size (0xFF), 5 bytes total.
     write_id(&mut out, 0x1853_8067);
     out.push(0xFF);
-    let seg_start = out.len();
 
     // Clusters (one per sample) and Cues.
     let mut cue_points: Vec<(u64, u64, u64)> = Vec::new(); // (units, track, cluster rel offset)
@@ -200,7 +202,6 @@ pub fn mux(tracks: &[MuxTrack<'_>], samples: &[MuxSample<'_>]) -> Vec<u8> {
             }
         }));
     }
-    let _ = seg_start;
     out.extend_from_slice(&seg);
     out
 }
@@ -266,6 +267,11 @@ mod tests {
         assert_eq!(m.cues[0].time_ns, 0);
         assert_eq!(m.cues[1].time_ns, 0);
         assert_eq!(m.cues[1].track_number, 2);
-        assert!(m.cues[0].cluster_offset > 0);
+        // The first cue points exactly at the first Cluster element.
+        let first_cluster = bytes
+            .windows(4)
+            .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+            .unwrap() as u64;
+        assert_eq!(m.cues[0].cluster_offset, first_cluster);
     }
 }
