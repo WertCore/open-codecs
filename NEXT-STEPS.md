@@ -316,6 +316,16 @@ standard does not define, so that file is held to a bounded check instead.
 Two further corpus files are damaged on purpose and decode until the frame
 chain breaks, and one is Layer II and is rejected by name.
 
+**Matroska/WebM demuxing. Done.** `crates/oc-mkv` is a dependency-free EBML
+demuxer: header/Info/Tracks parsing, cluster walking with
+SimpleBlock/BlockGroup decoding and Xiph/fixed-size/EBML lacing,
+TimestampScale-based presentation timestamps, and a sample API mirroring
+`oc-mp4`. Wired into `ocdecode` (HEVC via CodecPrivate hvcc), `ocvp9decode`,
+`ocav1decode` and `ocaudio` (AAC/MP3), selected by EBML magic bytes.
+`tests/mkv.ps1` generates MKVs with FFmpeg (HEVC/VP9/AV1/AAC/MP3) and checks
+our decoders against FFmpeg's decode (video bit-identical; audio aligned
+past encoder delay). Cues/SeekHead are skipped; there is no Matroska muxer.
+
 New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
