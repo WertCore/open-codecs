@@ -408,6 +408,7 @@ pub struct CurrentPicture {
     pub ref_pocs: [Vec<i32>; 2],
     pub first_slice: SliceHeader,
     pub rbsp: Vec<u8>,
+    pub tu_counter: u32,
 }
 
 pub struct Decoder {
@@ -635,6 +636,8 @@ impl Decoder {
         let (vw, vh) = sps.visible_size();
         let mut picture = Picture::new(sps.width(), sps.height(), vw, vh, sps.bit_depth_luma, sps.chroma_format_idc);
         picture.poc = poc;
+        picture.crop_left = sps.crop_left();
+        picture.crop_top = sps.crop_top();
         let width_mbs = sps.width_mbs();
         let height_mbs = sps.frame_height_mbs();
         // Initial reference lists (before modification).
@@ -657,6 +660,7 @@ impl Decoder {
             ref_pocs,
             first_slice: sh,
             rbsp: Vec::new(),
+            tu_counter: 1,
         });
         Ok(())
     }
@@ -668,6 +672,9 @@ impl Decoder {
         };
         // Deblocking + reference marking.
         crate::deblock::deblock_picture(&mut cur);
+        cur.picture.mb_infos = cur.mb_infos.clone();
+        cur.picture.ref_poc_l0 = cur.ref_pocs[0].clone();
+        cur.picture.ref_poc_l1 = cur.ref_pocs[1].clone();
         let picture = cur.picture.clone();
         // Update POC/frame_num wrap state for reference pictures.
         let is_ref = cur.nal_ref_idc != 0;

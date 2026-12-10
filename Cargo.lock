@@ -19,6 +19,7 @@ name = "oc-cli"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
+ "oc-avc",
  "oc-codecs",
  "oc-heif",
  "oc-hevc",

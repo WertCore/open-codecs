@@ -19,6 +19,9 @@ pub mod mbinfo;
 pub mod nal;
 pub mod param;
 pub mod picture;
+pub mod predict;
+pub mod residual;
+pub mod tables;
 
 pub use decoder::Decoder;
 pub use error::{Error, Result};

@@ -42,6 +42,8 @@ pub struct Picture {
     /// Visible size (after SPS cropping).
     pub visible_width: usize,
     pub visible_height: usize,
+    pub crop_left: usize,
+    pub crop_top: usize,
     pub bit_depth: u32,
     /// SPS chroma_format_idc: 0 mono, 1 4:2:0, 2 4:2:2, 3 4:4:4.
     pub chroma_format_idc: u32,
@@ -51,6 +53,12 @@ pub struct Picture {
     pub u: Plane,
     pub v: Plane,
     pub poc: i32,
+    /// Per-MB metadata (filled when the picture completes; needed for
+    /// collocated motion derivation in direct prediction).
+    pub mb_infos: Vec<crate::mbinfo::MbInfo>,
+    /// POCs of this picture's reference lists (for temporal direct).
+    pub ref_poc_l0: Vec<i32>,
+    pub ref_poc_l1: Vec<i32>,
 }
 
 impl Picture {
@@ -63,6 +71,8 @@ impl Picture {
             height,
             visible_width,
             visible_height,
+            crop_left: 0,
+            crop_top: 0,
             bit_depth,
             chroma_format_idc,
             sub_w,
@@ -71,6 +81,9 @@ impl Picture {
             u: Plane::new(cw, ch),
             v: Plane::new(cw, ch),
             poc: 0,
+            mb_infos: Vec::new(),
+            ref_poc_l0: Vec::new(),
+            ref_poc_l1: Vec::new(),
         }
     }
 
