@@ -26,6 +26,8 @@ pub enum Error {
     UnsupportedDocType(String),
     /// Reading the input file failed (open_file only).
     Io(String),
+    /// A CRC-32 element did not match the bytes it covers.
+    CrcMismatch,
 }
 
 impl fmt::Display for Error {
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
             Error::Truncated(what) => write!(f, "truncated {what}"),
             Error::UnsupportedDocType(dt) => write!(f, "unsupported DocType {dt:?}"),
             Error::Io(e) => write!(f, "io error: {e}"),
+            Error::CrcMismatch => write!(f, "CRC-32 mismatch"),
         }
     }
 }
@@ -467,12 +470,17 @@ fn crc32(data: &[u8]) -> u32 {
 fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
     if let Some(first) = read_element(data, start, end)? {
         if first.id == 0xBF && first.size == 4 {
+            // read_element bounds by the buffer, not by this parent:
+            // a CRC element spilling past the parent end is malformed.
+            if first.end > end {
+                return Err(Error::Truncated("CRC-32 element overruns parent"));
+            }
             // The CRC-32 element value is stored little-endian.
             let stored =
                 u32::from_le_bytes(data[first.start..first.start + 4].try_into().unwrap());
             let computed = crc32(&data[first.end..end.min(data.len())]);
             if computed != stored {
-                return Err(Error::Truncated("CRC-32 mismatch"));
+                return Err(Error::CrcMismatch);
             }
             return Ok(first.end);
         }
@@ -1109,7 +1117,22 @@ mod tests {
         let mut bad = data.clone();
         let at = bad.windows(3).position(|w| w == [0x07, 0xA1, 0x20]).unwrap();
         bad[at + 2] ^= 0xFF;
-        assert!(matches!(Movie::open(&bad), Err(Error::Truncated(_))));
+        assert!(matches!(Movie::open(&bad), Err(Error::CrcMismatch)));
+    }
+
+    #[test]
+    fn crc_element_overrunning_parent_is_an_error_not_a_panic() {
+        // Info payload begins with a CRC-32 element header claiming
+        // 4 payload bytes, but the Info element ends after 1 of them
+        // (more segment data follows, so the buffer itself is long
+        // enough): verification must error, not slice out of range.
+        let info = elem(&[0x15, 0x49, 0xA9, 0x66], &[0xBF, 0x84, 0xAA]);
+        let mut data = ebml_header_elem();
+        data.extend_from_slice(&segment_elem(&[info, tracks_elem(1)]));
+        assert!(matches!(
+            Movie::open(&data),
+            Err(Error::Truncated("CRC-32 element overruns parent"))
+        ));
     }
 
     #[test]
