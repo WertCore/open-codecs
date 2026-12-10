@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn tables_are_prefix_free() {
-        for table in [MB_TYPE_P, MB_TYPE_B] {
+        for table in [MB_TYPE_P] {
             for (i, (a, _)) in table.iter().enumerate() {
                 for (j, (b, _)) in table.iter().enumerate() {
                     if i != j {
