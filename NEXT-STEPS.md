@@ -202,7 +202,7 @@ angular scans for TU8/TU4 blocks. Verified bit-exact against FFmpeg
 and libde265 on gradient and Mandelbrot content (47.1 dB PSNR at QP20
 in 38.7 KB, 37.4 dB at QP32 in 18.4 KB, 3 frames 256x256; TU32-only
 was 45.2 dB/55.4 KB and 35.1 dB/23.9 KB) and by `tests/enc.ps1`.
-Still to do: inter prediction with motion estimation.
+Stage 4 (inter) added P slices: `SequenceEncoder` writes an IDR frame followed by P frames predicted from the previous reconstruction (explicit short-term RPS in the slice header, POC counting in display order). Per 64x64 CU, hierarchical integer-pel motion estimation (coarse ±32 search at step 8, even-step refinement; MVs are even whole samples so chroma prediction is an exact copy) competes against the best intra MPM candidate by SAD; inter units code 2Nx2N with AMVP/MVD (single reference at POC-1, so no MV scaling) and the same TU split/residual machinery as intra (SPS inter transform depth raised to 3 to match). Verified bit-exact vs FFmpeg and our decoder on `tests/enc.ps1` (qp20/qp32/mp4/inter I,P,P checks) and a 20-frame Mandelbrot sequence at QP32 (90 KB, MAE 2.4 vs source, POC LSB wrap exercised). Still to do: B slices, fractional-pel motion with interpolation, merge/skip mode decision, weighted prediction.
 MP4 output landed with stage 3: `oc_mp4::mux::write_hvc1_mp4` writes a
 single-track hvc1 file (one chunk, constant-rate stts), and
 `ochevcenc` selects it by the `.mp4` output suffix (hvcC built from
