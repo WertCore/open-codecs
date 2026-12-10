@@ -130,6 +130,15 @@ fn scan_samples(
 }
 
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
+    {
+        use std::io::Read;
+        let mut head = [0u8; 4];
+        if let Ok(mut f) = File::open(path) {
+            if f.read_exact(&mut head).is_ok() && oc_mkv::is_mkv(&head) {
+                return probe_mkv(path);
+            }
+        }
+    }
     let movie = oc_mp4::open(path)?;
     println!("=== FILE ===");
     field("path", &movie.path);
@@ -588,7 +597,78 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv> [--scan N]");
+}
+
+fn probe_mkv(path: &str) -> std::io::Result<()> {
+    let movie = oc_mkv::OwnedMovie::open_file(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    println!("=== FILE ===");
+    field("path", path);
+    if let Ok(meta) = std::fs::metadata(path) {
+        field("size", &format!("{} ({} bytes)", human(meta.len()), meta.len()));
+    }
+    println!();
+    println!("=== CONTAINER ===");
+    field("doctype", &movie.doc_type);
+    field("timestamp scale", &format!("{} ns", movie.timestamp_scale_ns));
+    match movie.duration_ns {
+        Some(d) => field("duration", &format!("{:.3} s", d / 1e9)),
+        None => field("duration", "unknown"),
+    }
+    field("tracks", &movie.tracks.len().to_string());
+    field("cues", &movie.cues.len().to_string());
+    println!();
+    for (i, track) in movie.tracks.iter().enumerate() {
+        let kind = match track.kind {
+            oc_mkv::TrackKind::Video => "video",
+            oc_mkv::TrackKind::Audio => "audio",
+            oc_mkv::TrackKind::Subtitle => "subtitle",
+            oc_mkv::TrackKind::Other(n) => {
+                println!("=== TRACK {} (type {}) ===", track.number, n);
+                field("codec", &track.codec_id);
+                continue;
+            }
+        };
+        println!("=== TRACK {} ({}) ===", track.number, kind);
+        field("codec", &track.codec_id);
+        field("uid", &track.uid.to_string());
+        field("enabled", &track.enabled.to_string());
+        field("default", &track.is_default.to_string());
+        if track.kind == oc_mkv::TrackKind::Video {
+            field("resolution", &format!("{}x{}", track.width, track.height));
+        }
+        if track.kind == oc_mkv::TrackKind::Audio {
+            field(
+                "audio",
+                &format!(
+                    "{} Hz, {} ch, {} bit",
+                    track.sample_rate, track.channels, track.bit_depth
+                ),
+            );
+        }
+        let samples: Vec<&oc_mkv::Sample> = movie
+            .samples
+            .iter()
+            .filter(|s| s.track == i)
+            .collect();
+        field("samples", &samples.len().to_string());
+        let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
+        field("total sample bytes", &human(bytes as u64));
+        let keyframes = samples.iter().filter(|s| s.keyframe).count();
+        field("keyframes", &keyframes.to_string());
+        if let Some(first) = samples.first() {
+            field("first pts", &format!("{:.3} s", first.pts_ns as f64 / 1e9));
+        }
+        if track.default_duration_ns > 0 {
+            field(
+                "default duration",
+                &format!("{:.3} ms", track.default_duration_ns as f64 / 1e6),
+            );
+        }
+        println!();
+    }
+    Ok(())
 }
 
 fn main() {
