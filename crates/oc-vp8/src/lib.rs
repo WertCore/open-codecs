@@ -9,8 +9,13 @@
 //! (RFC 6386 section 9.2) and the LSB-first reader for the
 //! uncompressed frame header.
 
+//! This stage adds the probability state and the RFC 6386 constant
+//! tables (token trees, zig-zag order, quantiser steps).
+
 pub mod bitreader;
 pub mod booldec;
 pub mod error;
+pub mod probs;
+pub mod tables;
 
 pub use error::{Error, Result};
