@@ -5,10 +5,14 @@
 //! as black-box oracles for bit-exactness testing - never as a source
 //! to copy from. See the "Hard rules" section in the repository README.
 //!
-//! Current state: SPS/PPS/slice-header parsing, POC (types 0 and 2)
-//! and reference picture list construction are in place; macroblock
-//! reconstruction is added in stages and anything not yet implemented
-//! is rejected with a named `Unsupported` error.
+//! Current state: SPS/PPS/slice-header parsing, POC (types 0 and 2),
+//! DPB management and reference list construction, CAVLC Intra16
+//! prediction-only and P-skip reconstruction, and deblocking are in
+//! place and bit-exact against FFmpeg on the accepted subset
+//! (`tests/avc.ps1`). CABAC, B slices, intra NxN, Intra16/chroma DC
+//! residuals and non-skip P residuals are rejected with named
+//! `Unsupported` errors pending tz/run/DC table calibration; nothing
+//! unimplemented is ever silently misdecoded.
 
 pub mod bitreader;
 pub mod deblock;
