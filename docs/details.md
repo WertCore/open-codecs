@@ -47,7 +47,7 @@ These rules are non-negotiable for all current and future codecs.
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
-| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **P-slice inter prediction** (`SequenceEncoder`: IDR then P frames, hierarchical integer-pel motion estimation, AMVP/MVD coding, per-CU intra/inter SAD decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4`); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; 20-frame Mandelbrot sequence at QP32 in 90 KB, MAE 2.4 vs source). B-slices and fractional-pel motion are next |
+| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 11/11 incl. the 7-frame GOP, 20-frame POC wrap and QP0/QP51). Weighted prediction and CU partitioning are next |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
@@ -414,7 +414,7 @@ Features that currently return `Unsupported` rather than decoding wrongly:
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 
-Also missing: an encoder and a GPU backend. The two remaining hot spots,
+Also missing: a GPU backend. The two remaining hot spots,
 intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
 (intra gated to blocks of 16+ samples where chunk dispatch measured
 neutral-to-slower below that), and on the 4K Main 10 clip below parsing and

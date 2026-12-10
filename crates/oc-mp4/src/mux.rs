@@ -6,7 +6,8 @@
 //! counterpart of the demuxer in this crate; it exists so the encoder
 //! in `oc-hevc-enc` can emit ordinary `.mp4` files.  Timestamps are
 //! constant-rate (one stts entry per run of equal sample durations);
-//! composition offsets are zero (decode order == presentation order).
+//! when composition offsets are supplied (reordered B-frame streams)
+//! a version-1 (signed) ctts box carries them.
 
 use crate::hvcc::HvcC;
 
@@ -54,6 +55,43 @@ pub fn write_hvc1_mp4(
     timescale: u32,
     sample_durations: &[u32],
     samples: &[Vec<u8>],
+) -> Vec<u8> {
+    write_hvc1_mp4_inner(hvcc, width, height, timescale, sample_durations, samples, None)
+}
+
+/// Like `write_hvc1_mp4`, but each sample also carries a signed
+/// composition offset (presentation time minus decode time, in
+/// timescale units, samples in decode order).  Emits a ctts v1 box
+/// when any offset is non-zero.
+pub fn write_hvc1_mp4_with_offsets(
+    hvcc: &HvcC,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    sample_durations: &[u32],
+    samples: &[Vec<u8>],
+    composition_offsets: &[i32],
+) -> Vec<u8> {
+    assert_eq!(composition_offsets.len(), samples.len());
+    write_hvc1_mp4_inner(
+        hvcc,
+        width,
+        height,
+        timescale,
+        sample_durations,
+        samples,
+        Some(composition_offsets),
+    )
+}
+
+fn write_hvc1_mp4_inner(
+    hvcc: &HvcC,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    sample_durations: &[u32],
+    samples: &[Vec<u8>],
+    composition_offsets: Option<&[i32]>,
 ) -> Vec<u8> {
     assert_eq!(sample_durations.len(), samples.len());
     let total_duration: u64 = sample_durations.iter().map(|&d| d as u64).sum();
@@ -190,6 +228,28 @@ pub fn write_hvc1_mp4(
     }
     let stts_box = bx(b"stts", &stts.buf);
 
+    // ctts v1 (signed offsets), run-length compressed; only when the
+    // stream actually reorders (some offset differs from zero).
+    let ctts_box = composition_offsets
+        .filter(|offs| offs.iter().any(|&o| o != 0))
+        .map(|offs| {
+            let mut runs: Vec<(u32, i32)> = Vec::new();
+            for &o in offs {
+                match runs.last_mut() {
+                    Some((_, last)) if *last == o => runs.last_mut().unwrap().0 += 1,
+                    _ => runs.push((1, o)),
+                }
+            }
+            let mut ctts = W { buf: Vec::new() };
+            ctts.u32(0x0100_0000); // version 1 + flags
+            ctts.u32(runs.len() as u32);
+            for (count, offset) in &runs {
+                ctts.u32(*count);
+                ctts.u32(*offset as u32);
+            }
+            bx(b"ctts", &ctts.buf)
+        });
+
     // stsc: one chunk holding every sample.
     let mut stsc = W { buf: Vec::new() };
     stsc.u32(0);
@@ -219,6 +279,9 @@ pub fn write_hvc1_mp4(
     let mut stbl_payload = Vec::new();
     stbl_payload.extend_from_slice(&stsd_box);
     stbl_payload.extend_from_slice(&stts_box);
+    if let Some(ctts) = &ctts_box {
+        stbl_payload.extend_from_slice(ctts);
+    }
     stbl_payload.extend_from_slice(&stsc_box);
     stbl_payload.extend_from_slice(&stsz_box);
     stbl_payload.extend_from_slice(&stco_box);
