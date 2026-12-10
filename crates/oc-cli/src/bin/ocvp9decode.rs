@@ -135,7 +135,13 @@ fn main() -> ExitCode {
         if !track.codec_id.starts_with("V_VP9") {
             return fail(format!("video track is {}, not V_VP9", track.codec_id));
         }
-        let tix = movie.track_index(track.number).unwrap();
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => {
+                eprintln!("video track missing from track list");
+                std::process::exit(1);
+            }
+        };
         for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
             feed!(sample.data);
             if frames.len() >= limit {

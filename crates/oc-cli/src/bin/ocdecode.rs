@@ -257,7 +257,13 @@ fn main() {
                 }
             }
         }
-        let tix = movie.track_index(track.number).unwrap();
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => {
+                eprintln!("video track missing from track list");
+                std::process::exit(1);
+            }
+        };
         let ls = hvcc.length_size();
         'mkv_samples: for (idx, sample) in movie
             .samples

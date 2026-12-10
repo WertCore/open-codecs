@@ -94,7 +94,8 @@ fn write_track_vint(out: &mut Vec<u8>, v: u64) {
 /// Serialises tracks and samples into a complete `.mkv` file.
 /// Sample timestamps are rounded down to whole microseconds;
 /// negative presentation times clamp to a zero cluster timestamp
-/// with a negative relative block timecode.
+/// with a negative relative block timecode (saturating at the
+/// i16 range, about ±32.7 ms at this scale).
 pub fn mux(tracks: &[MuxTrack<'_>], samples: &[MuxSample<'_>]) -> Vec<u8> {
     // EBML header.
     let mut out = master(0x1A45_DFA3, |h| {
@@ -121,7 +122,12 @@ pub fn mux(tracks: &[MuxTrack<'_>], samples: &[MuxSample<'_>]) -> Vec<u8> {
         for t in tracks {
             tracks_out.extend(master(0xAE, |e| {
                 write_uint(e, 0xD7, t.number);
-                let uid = if t.number == 0 { 1 } else { t.number };
+                // UID must be unique and non-zero: number+1 keeps
+                // tracks 0 and 1 distinct (u64::MAX wraps to 1).
+                let uid = match t.number.checked_add(1) {
+                    Some(v) if v != 0 => v,
+                    _ => u64::MAX,
+                };
                 write_uint(e, 0x73C5, uid);
                 let kind = match t.kind {
                     TrackKind::Video => 1,

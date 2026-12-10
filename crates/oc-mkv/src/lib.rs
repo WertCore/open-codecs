@@ -390,7 +390,9 @@ impl<'a> Movie<'a> {
             .or_else(|| self.tracks.iter().find(|t| t.kind == TrackKind::Audio))
     }
 
-    /// Track index (into `tracks`) by TrackNumber.
+    /// Track index (into `tracks`) by TrackNumber.  With duplicate
+    /// numbers across segments this returns the first match; the
+    /// demuxer itself resolves samples segment-locally.
     pub fn track_index(&self, number: u64) -> Option<usize> {
         self.tracks.iter().position(|t| t.number == number)
     }
@@ -604,6 +606,7 @@ fn parse_cues(
     while let Some(cp) = read_element(data, pos, cues.end)? {
         if cp.id == ID_CUE_POINT {
             let mut time_units = 0u64;
+            let mut rows: Vec<(u64, u64, Option<u64>, Option<u64>)> = Vec::new();
             let mut p = skip_crc(data, cp.start, cp.end)?;
             while let Some(f) = read_element(data, p, cp.end)? {
                 if f.id == ID_CUE_TIME {
@@ -627,8 +630,7 @@ fn parse_cues(
                             break;
                         }
                     }
-                    out.push((
-                        time_units,
+                    rows.push((
                         track_number,
                         (segment_pos as u64).saturating_add(cluster_rel),
                         relative,
@@ -639,6 +641,9 @@ fn parse_cues(
                 if f.size == UNKNOWN_SIZE {
                     break;
                 }
+            }
+            for (track_number, cluster_offset, relative, block) in rows {
+                out.push((time_units, track_number, cluster_offset, relative, block));
             }
         }
         pos = cp.end;
@@ -1215,6 +1220,21 @@ mod tests {
         data.extend_from_slice(&segment_elem(&[tracks_elem(1), cluster]));
         let m = Movie::open(&data).unwrap();
         assert!(m.samples.is_empty());
+    }
+
+    #[test]
+    fn duration_uses_final_timestamp_scale_regardless_of_order() {
+        // Duration element precedes TimestampScale in Info: the
+        // conversion must still use the segment's final scale.
+        let mut info = elem(&[0x44, 0x89], &2.5f64.to_be_bytes());
+        info.extend_from_slice(&uint_elem(&[0x2A, 0xD7, 0xB1], 500_000));
+        let mut data = ebml_header_elem();
+        data.extend_from_slice(&segment_elem(&[
+            elem(&[0x15, 0x49, 0xA9, 0x66], &info),
+            tracks_elem(1),
+        ]));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.duration_ns, Some(1_250_000.0));
     }
 
     #[test]

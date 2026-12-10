@@ -92,7 +92,13 @@ fn main() -> ExitCode {
         for parameter_set in &config.parameter_sets {
             feed!(parameter_set);
         }
-        let tix = movie.track_index(track.number).unwrap();
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => {
+                eprintln!("video track missing from track list");
+                std::process::exit(1);
+            }
+        };
         for (idx, sample) in movie
             .samples
             .iter()
