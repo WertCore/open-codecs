@@ -2,9 +2,10 @@
 //!
 //! Reads raw 4:2:0 8-bit frames and writes an Annex B HEVC stream, or
 //! an MP4 file when the output name ends in `.mp4`.
-//! First frame IDR (all-intra), following frames P slices with
-//! integer-pel motion estimation; 64x64 CTUs, 32x32 luma / 16x16
-//! chroma transform units with coded residuals.
+//! First frame IDR (all-intra), then an I-B-B-P GOP: P anchors with
+//! fractional-pel motion estimation, merge/skip and AMVP, B frames
+//! bi-predicted from neighbouring anchors; 64x64 CTUs, 32x32 luma /
+//! 16x16 chroma transform units with coded residuals.
 
 use oc_hevc_enc::{Config, SequenceEncoder};
 use std::io::{Read, Write};
@@ -83,6 +84,14 @@ fn main() {
             }
         }
     }
+    // Flush any buffered trailing B frames (coded as P slices).
+    match encoder.finish() {
+        Ok(bytes) => out.extend_from_slice(&bytes),
+        Err(e) => {
+            eprintln!("encode failed: {e}");
+            std::process::exit(1);
+        }
+    }
     let payload: Vec<u8> = if output.to_ascii_lowercase().ends_with(".mp4") {
         match mux_mp4(&out, width, height, fps, count) {
             Ok(bytes) => bytes,
@@ -138,16 +147,33 @@ fn mux_mp4(annexb: &[u8], width: u32, height: u32, fps: u32, frames: usize) -> R
     hvcc.arrays = vec![
         (32, true, vec![vps]),
         (33, true, vec![sps_nal]),
-        (34, true, vec![pps]),
+        (34, true, vec![pps.clone()]),
     ];
     let mut samples = Vec::new();
+    let mut pocs: Vec<i32> = Vec::new();
+    let pps = oc_hevc::param::Pps::parse_nal(&pps).map_err(|e| e.to_string())?;
+    let pic_ctbs = (((width + 63) / 64) * ((height + 63) / 64)) as u32;
+    let mut prev_poc: i32 = 0;
     for nal in &nals {
-        // IDR (19) for the first frame, TRAIL_R (1) for P slices.
+        // IDR (19) for the first frame, TRAIL_R (1) for inter slices.
         if !nal.is_empty() && matches!((nal[0] >> 1) & 0x3f, 19 | 1) {
             let mut sample = Vec::with_capacity(nal.len() + 4);
             sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             sample.extend_from_slice(nal);
             samples.push(sample);
+            // Unwrap the 4-bit POC lsb against the previous sample so
+            // composition offsets survive reordering (B frames).
+            let hdr = oc_hevc::slice_header::SliceHeader::parse(nal, &sps, &pps, pic_ctbs)
+                .map_err(|e| e.to_string())?;
+            let lsb = hdr.poc_lsb as i32;
+            let mut poc = (prev_poc & !0xF) | lsb;
+            if poc < prev_poc - 8 {
+                poc += 16;
+            } else if poc > prev_poc + 8 {
+                poc -= 16;
+            }
+            prev_poc = poc;
+            pocs.push(poc);
         }
     }
     if samples.len() != frames {
@@ -155,5 +181,17 @@ fn mux_mp4(annexb: &[u8], width: u32, height: u32, fps: u32, frames: usize) -> R
     }
     let timescale = fps.saturating_mul(3000).max(1);
     let durations = vec![3000u32; samples.len()];
-    Ok(oc_mp4::mux::write_hvc1_mp4(&hvcc, width, height, timescale, &durations, &samples))
+    // ctts offset of decode-order sample i: (poc_i - i) frames.
+    let offsets: Vec<i32> = pocs
+        .iter()
+        .enumerate()
+        .map(|(i, &poc)| (poc - i as i32) * 3000)
+        .collect();
+    if offsets.iter().any(|&o| o != 0) {
+        Ok(oc_mp4::mux::write_hvc1_mp4_with_offsets(
+            &hvcc, width, height, timescale, &durations, &samples, &offsets,
+        ))
+    } else {
+        Ok(oc_mp4::mux::write_hvc1_mp4(&hvcc, width, height, timescale, &durations, &samples))
+    }
 }

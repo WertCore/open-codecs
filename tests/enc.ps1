@@ -1,9 +1,9 @@
 # Encoder conformance: ochevcenc writes an HEVC stream whose first
-# frame is all-intra (IDR) and whose following frames are P slices
-# with integer-pel motion estimation: 64x64 CTUs, 32x32/16x16 transform
-# units with coded residuals.  FFmpeg is the oracle: its decode must
-# match our decoder sample for sample, and the stream must stay close
-# to the input.
+# frame is all-intra (IDR) and whose following frames use an
+# I-B-B-P GOP (fractional-pel ME, merge/skip, AMVP, bi-predictive B
+# slices): 64x64 CTUs, 32x32/16x16 transform units with coded
+# residuals.  FFmpeg is the oracle: its decode must match our decoder
+# sample for sample, and the stream must stay close to the input.
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
@@ -51,6 +51,42 @@ if (Test-Path $probe) {
   $types = (& $probe -hide_banner -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $ann32 2>$null) -join ','
   if ($types -match 'I,P,P') { $pass++; Write-Output 'PASS inter' }
   else { $fail++; Write-Output ('FAIL inter :: pict_type={0}' -f $types) }
+}
+# GOP check: a 7-frame stream must be I,B,B,P,B,B,P in display order
+# (ffprobe reports frames in presentation order), decode bit-exact
+# between FFmpeg and ocdecode in both Annex B and MP4 (ctts) form,
+# and stay close to the input.
+$in7 = Join-Path $mk 'in7.yuv'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=256x256:rate=5' -frames:v 7 -pix_fmt yuv420p -f rawvideo $in7 2>$null
+$gop = Join-Path $mk 'gop.265'
+& $encdec $in7 $gop 256x256 --frames 7 --qp 32 2>$null
+if ($LASTEXITCODE -ne 0) { $fail++; Write-Output 'FAIL gop :: ochevcenc failed' }
+else {
+  $gref = $gop + '.ref.yuv'; $goc = $gop + '.oc.yuv'
+  & $ff -hide_banner -loglevel error -y -i $gop -f rawvideo -pix_fmt yuv420p $gref 2>$null
+  $outg = & $ocdec $gop $goc 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL gop :: ocdecode failed: {0}' -f (First $outg)) }
+  else {
+    $sameG = First (& $diff $gref $goc 8 256 256 7 2>&1 | Out-String)
+    if ($sameG -match 'differing 0 ') { $pass++; Write-Output 'PASS gop-annexb' }
+    else { $fail++; Write-Output ('FAIL gop-annexb :: {0}' -f $sameG) }
+  }
+  if (Test-Path $probe) {
+    $gtypes = (& $probe -hide_banner -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $gop 2>$null) -join ','
+    if ($gtypes -match 'I,B,B,P,B,B,P') { $pass++; Write-Output 'PASS gop-types' }
+    else { $fail++; Write-Output ('FAIL gop-types :: pict_type={0}' -f $gtypes) }
+  }
+  $gmp4 = $gop + '.mp4'
+  & $encdec $in7 $gmp4 256x256 --frames 7 --qp 32 2>$null
+  $grefm = $gmp4 + '.ref.yuv'; $gocm = $gmp4 + '.oc.yuv'
+  & $ff -hide_banner -loglevel error -y -i $gmp4 -f rawvideo -pix_fmt yuv420p $grefm 2>$null
+  $outgm = & $ocdec $gmp4 $gocm 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL gop-mp4 :: ocdecode failed: {0}' -f (First $outgm)) }
+  else {
+    $sameGM = First (& $diff $grefm $gocm 8 256 256 7 2>&1 | Out-String)
+    if ($sameGM -match 'differing 0 ') { $pass++; Write-Output 'PASS gop-mp4' }
+    else { $fail++; Write-Output ('FAIL gop-mp4 :: {0}' -f $sameGM) }
+  }
 }
 # MP4 output: the muxed file must decode identically in FFmpeg and ocdecode.
 $mp4 = Join-Path $mk 'enc_qp32.mp4'
