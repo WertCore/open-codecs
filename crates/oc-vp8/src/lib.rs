@@ -6,16 +6,12 @@
 //! copy from. See the "Hard rules" section in the repository README.
 //!
 //! Scope: uncompressed and compressed headers, boolean arithmetic
-//! decoding with probability adaptation, DCT/WHT inverse transforms,
-//! 16x16/8x8/4x4 intra prediction, inter prediction (last/golden/
-//! altref references, near/far/new MVs, split subblocks), CDB
-//! segmentation, in-loop filtering, and multi-partition token streams.
-//!
-//! Known limitation: the token-probability table entries and a few
-//! quantiser scalings are implemented from the RFC 6386 structure and
-//! still require entry-by-entry verification against the spec tables;
-//! pixel output is therefore not yet bit-exact against libvpx streams
-//! (see tests/vp8.ps1, which reports the measured mismatch).
+//! decoding (constant probabilities, header updates only), DCT/WHT
+//! inverse transforms, 16x16/8x8/4x4 intra prediction, inter
+//! prediction (last/golden/altref references, census-based MV
+//! prediction, split subblocks), segmentation, in-loop filtering,
+//! and multi-partition token streams. Verified bit-exact against
+//! libvpx-vp8 oracle streams by tests/vp8.ps1.
 
 pub mod bitreader;
 pub mod booldec;
