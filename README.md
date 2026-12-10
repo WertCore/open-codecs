@@ -83,6 +83,14 @@ Testing needs the reference tools and generated clips described in
 - **[Brand & assets](assets/README.md)** — logo, palette, banners and how to
   use them; also where to upload the GitHub social-preview image.
 
+## Contributors
+
+Everybody who has landed code in this repository:
+
+| [<img src="https://avatars.githubusercontent.com/u/61848649?v=4&s=72" width="72" height="72" alt="@prasadthx">](https://github.com/prasadthx) | [<img src="https://avatars.githubusercontent.com/u/367254151?v=4&s=72" width="72" height="72" alt="@akash-sharma321">](https://github.com/akash-sharma321) | [<img src="https://avatars.githubusercontent.com/u/367304271?v=4&s=72" width="72" height="72" alt="@anshug21">](https://github.com/anshug21) | [<img src="https://avatars.githubusercontent.com/u/366932620?v=4&s=72" width="72" height="72" alt="@xcaliber-357">](https://github.com/xcaliber-357) |
+| :---: | :---: | :---: | :---: |
+| [prasadthx](https://github.com/prasadthx) | [akash-sharma321](https://github.com/akash-sharma321) | [anshug21](https://github.com/anshug21) | [xcaliber-357](https://github.com/xcaliber-357) |
+
 ## License
 
 Code is dual-licensed under **MIT OR Apache-2.0** — see
