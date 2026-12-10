@@ -47,6 +47,7 @@ fn tc_for(qp: i32, bs: i32) -> i32 {
 }
 
 /// Cell info for deblocking at luma sample (x,y) (4x4 cell granularity).
+#[derive(Clone)]
 struct Cell {
     intra: bool,
     coeff: bool,
@@ -81,10 +82,17 @@ fn cell_at(cur: &CurrentPicture, x: usize, y: usize) -> Cell {
 }
 
 fn motion_diff(p: &Cell, q: &Cell) -> bool {
-    if (p.used0 || q.used0) && (p.mv0 != q.mv0 || p.ref0 != q.ref0) {
+    // Spec boundary-strength motion test: a difference of at least one
+    // luma sample (4 quarter-pels) in either component, or a different
+    // reference index, for a list used by both blocks.
+    if p.used0 && q.used0
+        && (p.ref0 != q.ref0 || (p.mv0[0] - q.mv0[0]).abs() >= 4 || (p.mv0[1] - q.mv0[1]).abs() >= 4)
+    {
         return true;
     }
-    if (p.used1 || q.used1) && (p.mv1 != q.mv1 || p.ref1 != q.ref1) {
+    if p.used1 && q.used1
+        && (p.ref1 != q.ref1 || (p.mv1[0] - q.mv1[0]).abs() >= 4 || (p.mv1[1] - q.mv1[1]).abs() >= 4)
+    {
         return true;
     }
     false
@@ -136,41 +144,23 @@ fn filter_luma_segment(
     let tc = tc_for(qp_edge, bs);
     let (p0, p1, p2) = (pp[3], pp[2], pp[1]);
     let (q0, q1, q2) = (qq[0], qq[1], qq[2]);
-    if (p0 - q0).abs() < alpha {
-        if (p1 - p0).abs() < beta {
-            let d = (((q0 - p0) * 4 + (p1 - q1) + 4) >> 4).clamp(-tc, tc);
-            pp[3] += d;
-        }
-        if (q1 - q0).abs() < beta {
-            let d = (((p0 - q0) * 4 + (q1 - p1) + 4) >> 4).clamp(-tc, tc);
-            qq[0] += d;
-        }
+    // Joint activity condition (8.4.5.4): all three thresholds must
+    // hold before either edge sample is modified. A single delta0 is
+    // applied +delta0 to p0 and -delta0 to q0 (not two independent
+    // deltas). Strong (bS=2) taps are direct 4-tap averages of the
+    // original samples, assigned without tc clamping:
+    //   p1' = (p2 + p1 + p0 + q0 + 2) >> 2
+    //   q1' = (q2 + q1 + q0 + p0 + 2) >> 2
+    // Both forms preserve constant pictures exactly.
+    if (p0 - q0).abs() < alpha && (p1 - p0).abs() < beta && (q1 - q0).abs() < beta {
+        let delta0 = (((q0 - p0) * 4 + (p1 - q1) + 4) >> 4).clamp(-tc, tc);
+        pp[3] = p0 + delta0;
+        qq[0] = q0 - delta0;
         if bs == 2 {
-            if (p2 - p0).abs() < beta {
-                let d = (((p2 + p0 + 2 * q0 + 2) >> 2) - p1).clamp(-tc, tc);
-                pp[2] += d;
-            }
-            if (q2 - q0).abs() < beta {
-                let d = (((q2 + q0 + 2 * p0 + 2) >> 2) - q1).clamp(-tc, tc);
-                qq[1] += d;
-            }
+            pp[2] = (p2 + p1 + p0 + q0 + 2) >> 2;
+            qq[1] = (q2 + q1 + q0 + p0 + 2) >> 2;
         }
     }
-}
-
-fn filter_chroma_segment(
-    pp: &mut [i32; 2],
-    qq: &mut [i32; 2],
-    qp_edge: i32,
-    bs: i32,
-    alpha_off: i32,
-    beta_off: i32,
-) {
-    // pp[1]=p0 adjacent, qq[0]=q0 adjacent (arrays [p1,p0] / [q0,q1] style
-    // simplified to two samples each side is not needed for chroma:
-    // caller passes [p0] and [q0] in pp[0]/qq[0] -- see call sites.
-    let _ = (pp, qq);
-    let _ = (qp_edge, bs, alpha_off, beta_off);
 }
 
 pub fn deblock_picture(cur: &mut CurrentPicture) {
@@ -178,6 +168,8 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
     if sh.disable_deblocking_filter_idc == 1 {
         return;
     }
+    // idc==2 disables filtering only at macroblock boundaries.
+    let disable_mb_edges = sh.disable_deblocking_filter_idc == 2;
     let width = cur.picture.width;
     let height = cur.picture.height;
     let alpha_off = sh.slice_alpha_c0_offset_div2;
@@ -187,6 +179,10 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
     // Vertical edges.
     let mut ex = 4usize;
     while ex < width {
+        if disable_mb_edges && ex % 16 == 0 {
+            ex += 4;
+            continue;
+        }
         let mut y0 = 0usize;
         while y0 < height {
             // p cell at (ex-1, y0), q cell at (ex, y0)
@@ -195,13 +191,6 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
             let bs = boundary_strength(&pc, &qc);
             if bs > 0 {
                 let qp_edge = (pc.qp + qc.qp + 1) >> 1;
-                let mut pp = [0i32; 4];
-                let mut qq = [0i32; 4];
-                for i in 0..4 {
-                    // pp[3]=adjacent (ex-1), pp[2]=ex-2, pp[1]=ex-3, pp[0]=ex-4
-                    pp[3 - i] = cur.picture.y.get(ex - 1 - i, y0 + 0) as i32; // placeholder replaced below
-                    let _ = i;
-                }
                 // Gather per-row (4 rows in segment): filter each row's
                 // 1-D edge independently.
                 for row in 0..4usize {
@@ -235,7 +224,6 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
                             }
                         }
                     }
-                    let _ = (pp, qq);
                 }
             }
             y0 += 4;
@@ -246,6 +234,10 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
     // Horizontal edges.
     let mut ey = 4usize;
     while ey < height {
+        if disable_mb_edges && ey % 16 == 0 {
+            ey += 4;
+            continue;
+        }
         let mut x0 = 0usize;
         while x0 < width {
             let pc = cell_at(cur, x0, ey - 1);
@@ -295,6 +287,10 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
         // Vertical chroma edges.
         let mut cx = 8usize;
         while cx < cw * 2 {
+            if disable_mb_edges && cx % 16 == 0 {
+                cx += 8;
+                continue;
+            }
             let mut cy = 0usize;
             while cy < ch {
                 // Adjacent luma cells: (cx-1, cy*2) and (cx, cy*2)
@@ -324,6 +320,10 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
         // Horizontal chroma edges.
         let mut cy2 = 8usize;
         while cy2 < ch * 2 {
+            if disable_mb_edges && cy2 % 16 == 0 {
+                cy2 += 8;
+                continue;
+            }
             let mut cx2 = 0usize;
             while cx2 < cw {
                 let pc = cell_at(cur, cx2 * 2, cy2 - 1);
@@ -349,5 +349,78 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
             }
             cy2 += 8;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(p: [i32; 4], q: [i32; 4], qp: i32, bs: i32) -> ([i32; 4], [i32; 4]) {
+        let mut pp = p;
+        let mut qq = q;
+        filter_luma_segment(&mut pp, &mut qq, qp, bs, 0, 0);
+        (pp, qq)
+    }
+
+    #[test]
+    fn constant_image_is_unchanged() {
+        // pp[3]=p0 adjacent, pp[2]=p1, pp[1]=p2, pp[0]=p3; qq[0]=q0...
+        let (pp, qq) = seg([128, 128, 128, 128], [128, 128, 128, 128], 28, 2);
+        assert_eq!(pp, [128, 128, 128, 128]);
+        assert_eq!(qq, [128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn joint_beta_condition_gates_both_sides() {
+        // |q1-q0| large => neither p0 nor q0 may change, even though
+        // the p-side beta condition holds.
+        let (pp, qq) = seg([100, 100, 101, 102], [150, 100, 100, 100], 28, 1);
+        assert_eq!(pp[3], 102);
+        assert_eq!(qq[0], 150);
+    }
+
+    #[test]
+    fn step_edge_single_delta0_and_strong_taps() {
+        // Flat p=100, q=150, qp28 (alpha 187, beta 21, tc(bS2)=5):
+        // delta0 = clip(((50)*4 + 0 + 4)>>4) = clip(12) -> 5.
+        // p0=105, q0=145. Strong: p1=(100+100+100+150+2)>>2=113,
+        // q1=(150+150+150+100+2)>>2=138.
+        let (pp, qq) = seg([100, 100, 100, 100], [150, 150, 150, 150], 28, 2);
+        assert_eq!(pp[3], 105);
+        assert_eq!(qq[0], 145);
+        assert_eq!(pp[2], 113);
+        assert_eq!(qq[1], 138);
+    }
+
+    #[test]
+    fn motion_diff_needs_one_pixel_or_ref_change() {
+        let base = Cell {
+            intra: false,
+            coeff: false,
+            chroma_coeff: false,
+            qp: 26,
+            mv0: [0, 0],
+            mv1: [0, 0],
+            ref0: 0,
+            ref1: -1,
+            used0: true,
+            used1: false,
+        };
+        let mut small = base.clone();
+        small.mv0 = [3, 0]; // 3 quarter-pels < 1 sample: no strength
+        assert!(!motion_diff(&base, &small));
+        let mut big = base.clone();
+        big.mv0 = [4, 0];
+        assert!(motion_diff(&base, &big));
+        let mut refchg = base.clone();
+        refchg.ref0 = 1;
+        assert!(motion_diff(&base, &refchg));
+        // Single-sided list use does not count.
+        let mut onesided = base.clone();
+        onesided.used0 = false;
+        onesided.mv0 = [100, 0];
+        assert!(!motion_diff(&base, &onesided));
     }
 }
