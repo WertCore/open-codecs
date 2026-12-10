@@ -1097,7 +1097,7 @@ fn decode_split_mv(
     let partition_id = treed_read(dec, &SPLIT_MV_TREE, &SPLIT_MV_PROBS) as usize;
     let partition = &MV_PARTITIONS[partition_id];
     // Groups in order of first appearance in the partition layout.
-    let mut seen = [false; 4];
+    let mut seen = [false; 16];
     for &pid in partition.iter() {
         if seen[pid as usize] {
             continue;
@@ -1183,7 +1183,7 @@ fn first_ctx(ctx: &DecodeCtx, mb_x: usize, mb_y: usize, idx: usize, plane: usize
             };
             let _ = arr;
             let above = if s >= 2 {
-                nz_uv(ctx, idx, sub, true)
+                nz_uv(ctx, idx, sub - 2, true)
             } else if mb_y > 0 {
                 nz_uv(ctx, idx - cols, sub + 2, true)
             } else {

@@ -152,9 +152,12 @@ pub fn predict_b_block(
         }
         if sx == 3 {
             // Extra pixels at MB-relative (-1, 16..19); repeated from
-            // (-1, 15) at the right frame edge (section 12.3).
+            // (-1, 15) at the right frame edge (section 12.3). For the
+            // top macroblock row they are all 127.
             for i in 0..4 {
-                a[4 + i] = if mb_x + 1 >= mb_cols {
+                a[4 + i] = if mb_y == 0 {
+                    127
+                } else if mb_x + 1 >= mb_cols {
                     fetch(
                         plane,
                         stride,
