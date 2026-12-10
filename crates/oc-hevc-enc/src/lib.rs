@@ -16,7 +16,8 @@
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
     init_contexts, ABS_MVD, CBF_CHROMA, CBF_LUMA, CU_SKIP, INTRA_CHROMA_PRED, MERGE_FLAG,
-    MVP_LX, PART_MODE, PRED_MODE, PREV_INTRA_LUMA_PRED, RQT_ROOT_CBF, SPLIT_CU, SPLIT_TRANSFORM,
+    MERGE_IDX, MVP_LX, PART_MODE, PRED_MODE, PREV_INTRA_LUMA_PRED, RQT_ROOT_CBF, SPLIT_CU,
+    SPLIT_TRANSFORM,
 };
 
 /// rangeTabLPS (H.265 table 9-44).
@@ -726,6 +727,122 @@ fn amvp_candidates(pic: &oc_hevc::picture::Picture, x: usize, y: usize) -> [[i32
         }
     }
     out
+}
+
+/// Candidate equality of H.265 8.5.3.1.2 (unused lists uncompared),
+/// mirroring the decoder's Motion::same.
+fn same_motion(a: &oc_hevc::motion::Motion, b: &oc_hevc::motion::Motion) -> bool {
+    for i in 0..2 {
+        if a.used[i] != b.used[i] {
+            return false;
+        }
+        if a.used[i] && (a.mv[i] != b.mv[i] || a.ref_idx[i] != b.ref_idx[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Merge candidate list for a 64x64 P-slice CU (2Nx2N single PU),
+/// mirroring the decoder's merge_list for this constrained grid:
+/// spatial A1, B1, B0, B2 (A0 is never available in raster CTU order
+/// at 64-alignment), no temporal candidate (temporal MVP disabled in
+/// the SPS), zero-MV fill to the slice header's five candidates.
+fn merge_candidates_p(
+    pic: &oc_hevc::picture::Picture,
+    x0: usize,
+    y0: usize,
+    w: usize,
+) -> Vec<oc_hevc::motion::Motion> {
+    use oc_hevc::picture::{PRED_INTRA, PRED_PCM};
+    let mut out: Vec<oc_hevc::motion::Motion> = Vec::with_capacity(5);
+    let mut idx_a1: Option<usize> = None;
+    let mut idx_b1: Option<usize> = None;
+    let spatial = |pic: &oc_hevc::picture::Picture, x: usize, y: usize| -> Option<oc_hevc::motion::Motion> {
+        if matches!(pic.info.pred_at(x, y), PRED_INTRA | PRED_PCM) {
+            None
+        } else {
+            Some(pic.info.motion_at(x, y))
+        }
+    };
+    if x0 > 0 {
+        if let Some(m) = spatial(pic, x0 - 1, y0 + 63) {
+            idx_a1 = Some(out.len());
+            out.push(m);
+        }
+    }
+    if y0 > 0 {
+        if let Some(b1) = spatial(pic, x0 + 63, y0 - 1) {
+            let dup_a1 = idx_a1.map(|i| same_motion(&out[i], &b1)).unwrap_or(false);
+            if dup_a1 {
+                idx_b1 = idx_a1;
+            } else {
+                idx_b1 = Some(out.len());
+                out.push(b1);
+            }
+        }
+    }
+    if y0 > 0 && x0 + 64 < w {
+        if let Some(b0) = spatial(pic, x0 + 64, y0 - 1) {
+            let dup = idx_b1.map(|i| same_motion(&out[i], &b0)).unwrap_or(false);
+            if !dup {
+                out.push(b0);
+            }
+        }
+    }
+    if x0 > 0 && y0 > 0 && out.len() != 4 {
+        if let Some(b2) = spatial(pic, x0 - 1, y0 - 1) {
+            let dup_b1 = idx_b1.map(|i| same_motion(&out[i], &b2)).unwrap_or(false);
+            let dup_a1 = idx_a1.map(|i| same_motion(&out[i], &b2)).unwrap_or(false);
+            if !dup_b1 && !dup_a1 {
+                out.push(b2);
+            }
+        }
+    }
+    while out.len() < 5 {
+        out.push(oc_hevc::motion::Motion {
+            mv: [[0, 0], [0, 0]],
+            ref_idx: [0, 0],
+            used: [true, false],
+        });
+    }
+    out
+}
+
+/// CU_SKIP context increment from the left/above neighbours' skip
+/// flags (H.265 7.3.8.5), as the decoder derives it.
+fn cu_skip_inc(pic: &oc_hevc::picture::Picture, x0: usize, y0: usize) -> usize {
+    let mut inc = 0usize;
+    if x0 > 0 && pic.info.skip[pic.info.index(x0 - 1, y0)] != 0 {
+        inc += 1;
+    }
+    if y0 > 0 && pic.info.skip[pic.info.index(x0, y0 - 1)] != 0 {
+        inc += 1;
+    }
+    inc
+}
+
+/// merge_idx (7.3.8.6): truncated unary, first bin context coded,
+/// the rest bypass; no terminator when the index hits max-1.
+fn encode_merge_idx(enc: &mut CabacEncoder<'_>, idx: usize, max: usize) {
+    if max <= 1 {
+        return;
+    }
+    if idx == 0 {
+        enc.encode_bin(MERGE_IDX, 0);
+        return;
+    }
+    enc.encode_bin(MERGE_IDX, 1);
+    let mut cur = 1usize;
+    while cur < max - 1 {
+        if cur < idx {
+            enc.encode_bypass(1);
+            cur += 1;
+        } else {
+            enc.encode_bypass(0);
+            break;
+        }
+    }
 }
 
 /// Exp-Golomb order-1 bypass coding (the inverse of the decoder's
@@ -1810,13 +1927,78 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, refpic: &RefPic) -> (Vec<
         for ctx_ in 0..w / 64 {
             let (x0, y0) = (ctx_ * 64, cty * 64);
             enc.encode_bin(SPLIT_CU, 0);
-            // cu_skip_flag = 0 (context increment 0: no CU ever skips).
-            enc.encode_bin(CU_SKIP, 0);
+            let skip_inc = cu_skip_inc(&pic, x0, y0);
 
             let cands = mpm_candidates(&pic, x0, y0);
             let (mode, midx, intra_sad) = choose_mode(&mut pic, &orig, x0, y0, &cands);
             let (mvx, mvy, inter_sad) = estimate_motion(&orig, refpic, x0, y0);
-            let use_inter = inter_sad < intra_sad;
+            let merge_list = merge_candidates_p(&pic, x0, y0, w);
+            let (merge_idx, merge_sad) = merge_list
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let sad = block_sad_frac(&orig, refpic, x0, y0, [m.mv[0][0] as i32, m.mv[0][1] as i32]);
+                    (i, sad)
+                })
+                .min_by_key(|&(_, sad)| sad)
+                .unwrap();
+            let use_merge = merge_sad <= inter_sad && merge_sad < intra_sad;
+            let use_inter = !use_merge && inter_sad < intra_sad;
+
+            if use_merge {
+                // Decide the transform trees first: an all-zero residual
+                // makes this a skip CU (merge index only, no tree); the
+                // reconstruction the trial applied is then already final.
+                let mmv = merge_list[merge_idx].mv[0];
+                let (mmvx, mmvy) = (mmv[0] as i32, mmv[1] as i32);
+                let mpred = Pred::Inter(mmvx, mmvy);
+                let lambda = split_lambda(cfg);
+                let mut trees: Vec<TuTree> = Vec::with_capacity(4);
+                for tu in 0..4 {
+                    let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+                    let (tree, _cost) = decide_apply(
+                        &mut pic, &orig, tx, ty, 5, 1, mpred, Some(refpic), cfg.qp, qp_c, &invs, lambda,
+                    );
+                    trees.push(tree);
+                }
+                let all_zero = trees.iter().all(|t| !t.any_luma() && !t.any_cb() && !t.any_cr());
+                enc.encode_bin(CU_SKIP + skip_inc, all_zero as u32);
+                pic.info.set_skip(x0, y0, 64, 64, all_zero);
+                // Skip and merge both derive motion from merge_idx; the
+                // merge candidate carries L0 ref 0 (single reference).
+                pic.info.set_motion(x0, y0, 64, 64, merge_list[merge_idx]);
+                pic.info.set_pred(
+                    x0, y0, 64, 64,
+                    if all_zero { oc_hevc::picture::PRED_SKIP } else { oc_hevc::picture::PRED_INTER },
+                    6,
+                );
+                pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                if all_zero {
+                    encode_merge_idx(&mut enc, merge_idx, 5);
+                } else {
+                    enc.encode_bin(PRED_MODE, 0); // inter
+                    enc.encode_bin(PART_MODE, 1); // 2Nx2N
+                    enc.encode_bin(MERGE_FLAG, 1);
+                    encode_merge_idx(&mut enc, merge_idx, 5);
+                    // rqt_root_cbf is inferred 1 for merge 2Nx2N: not coded.
+                    let any_cb_cu = trees.iter().any(|t| t.any_cb());
+                    let any_cr_cu = trees.iter().any(|t| t.any_cr());
+                    enc.encode_bin(CBF_CHROMA, any_cb_cu as u32);
+                    enc.encode_bin(CBF_CHROMA, any_cr_cu as u32);
+                    for (tu, tree) in trees.iter().enumerate() {
+                        let (tx, ty) = (x0 + (tu % 2) * 32, y0 + (tu / 2) * 32);
+                        emit_tu(
+                            &mut enc, &mut pic, tree, tx, ty, 5, 1, any_cb_cu, any_cr_cu, mpred,
+                            cfg.qp, qp_c,
+                        );
+                    }
+                }
+                let last_ctu = cty + 1 == h / 64 && ctx_ + 1 == w / 64;
+                enc.encode_terminate(last_ctu as u32);
+                continue;
+            }
+
+            enc.encode_bin(CU_SKIP + skip_inc, 0);
 
             let (pred, ref_opt, root_cbf) = if use_inter {
                 enc.encode_bin(PRED_MODE, 0); // inter
@@ -1857,6 +2039,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, refpic: &RefPic) -> (Vec<
                     }
                 }
                 enc.encode_bin(INTRA_CHROMA_PRED, 0);
+                pic.info.set_skip(x0, y0, 64, 64, false);
                 pic.info.set_intra(x0, y0, 64, 64, mode, 0);
                 (Pred::Intra(mode), None, true)
             };
@@ -2156,6 +2339,58 @@ mod tests {
                 assert_eq!(mc_round14(pred[j * 2 + i]), ((acc + 32) >> 6).clamp(0, 255), "neg ({i},{j})");
             }
         }
+    }
+
+    #[test]
+    fn static_second_frame_is_cheap_and_exact() {
+        // Identical consecutive frames: the P slice should code almost
+        // every CU as merge/skip against the zero or neighbour MV, so
+        // the frame is far smaller than an intra coding and decodes
+        // (near-)identical to its input.  Exercises cu_skip context
+        // increments and merge_idx emission on the decoder side too.
+        let cfg = Config {
+            width: 128,
+            height: 128,
+            qp: 26,
+        };
+        let mut yuv = vec![0u8; 128 * 128 * 3 / 2];
+        for y in 0..128 {
+            for x in 0..128 {
+                yuv[y * 128 + x] = (70 + (x * 3 + y * 5) % 90) as u8;
+            }
+        }
+        for i in 128 * 128..yuv.len() {
+            yuv[i] = (98 + (i % 60)) as u8;
+        }
+        let mut enc = SequenceEncoder::new(cfg);
+        let mut stream = enc.encode_frame(&yuv).unwrap();
+        let p_bytes = enc.encode_frame(&yuv).unwrap();
+        stream.extend_from_slice(&p_bytes);
+        let intra_alone = encode_picture(&cfg, &yuv).unwrap().len();
+        assert!(
+            p_bytes.len() * 4 < intra_alone,
+            "static P frame {} bytes not far below intra {} bytes",
+            p_bytes.len(),
+            intra_alone
+        );
+        let mut dec = oc_hevc::Decoder::new();
+        let pics = dec.decode_annex_b(&stream).unwrap();
+        assert_eq!(pics.len(), 2);
+        let mae = |pic: &oc_hevc::picture::Picture, src: &[u8]| -> i64 {
+            pic.y.data
+                .iter()
+                .zip(src[..128 * 128].iter())
+                .map(|(a, b)| (*a as i64 - *b as i64).abs())
+                .sum::<i64>()
+                / (128 * 128) as i64
+        };
+        assert!(mae(&pics[1], &yuv) < 8, "static P frame drifted");
+        // a third static frame exercises skip-after-skip neighbours
+        let p3 = enc.encode_frame(&yuv).unwrap();
+        stream.extend_from_slice(&p3);
+        let pics = dec.decode_annex_b(&p3).unwrap();
+        assert_eq!(pics.len(), 1);
+        assert!(mae(&pics[0], &yuv) < 8, "third static frame drifted");
     }
 
     #[test]
