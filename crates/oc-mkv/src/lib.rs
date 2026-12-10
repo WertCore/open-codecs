@@ -11,6 +11,8 @@
 //! element IDs keep their marker bits, sizes strip them (all-ones
 //! data bits mean "unknown size", i.e. extends to the parent).
 
+pub mod mux;
+
 use std::fmt;
 
 /// Errors the demuxer can return.
