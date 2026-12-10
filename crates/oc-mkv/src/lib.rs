@@ -131,17 +131,11 @@ const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
 const ID_BIT_DEPTH: u32 = 0x6264;
-#[allow(dead_code)]
 const ID_CLUSTER: u32 = 0x1F43_B675;
-#[allow(dead_code)]
 const ID_CLUSTER_TIMESTAMP: u32 = 0xE7;
-#[allow(dead_code)]
 const ID_SIMPLE_BLOCK: u32 = 0xA3;
-#[allow(dead_code)]
 const ID_BLOCK_GROUP: u32 = 0xA0;
-#[allow(dead_code)]
 const ID_BLOCK: u32 = 0xA1;
-#[allow(dead_code)]
 const ID_BLOCK_DURATION: u32 = 0x9B;
 
 struct Elem {
@@ -238,7 +232,6 @@ fn elem_string(data: &[u8], e: &Elem) -> String {
 /// Reads a signed EBML variable-length integer (block timecodes and
 /// EBML lacing offsets): width from the leading-zero count, value
 /// biased by 2^(7*width-1) - 1.  Returns (value, bytes consumed).
-#[allow(dead_code)]
 fn read_vint_signed(data: &[u8], pos: usize) -> Result<(i64, usize)> {
     if pos >= data.len() {
         return Err(Error::Truncated("signed vint"));
@@ -261,7 +254,6 @@ fn read_vint_signed(data: &[u8], pos: usize) -> Result<(i64, usize)> {
 
 /// Reads an unsigned EBML vint with the marker bit stripped (block
 /// track numbers): same width coding without the signed bias.
-#[allow(dead_code)]
 fn read_vint_unsigned(data: &[u8], pos: usize) -> Result<(u64, usize)> {
     if pos >= data.len() {
         return Err(Error::Truncated("unsigned vint"));
@@ -362,7 +354,9 @@ impl<'a> Movie<'a> {
                 ID_TRACKS => {
                     movie.tracks = parse_tracks(data, &child)?;
                 }
-                ID_CLUSTER => break,
+                ID_CLUSTER => {
+                    parse_cluster(data, &child, &mut movie)?;
+                }
                 _ => {}
             }
             pos = child.end;
@@ -392,6 +386,159 @@ impl<'a> Movie<'a> {
     /// Track index (into `tracks`) by TrackNumber.
     pub fn track_index(&self, number: u64) -> Option<usize> {
         self.tracks.iter().position(|t| t.number == number)
+    }
+}
+
+/// Walks one Cluster element, appending its samples to the movie.
+/// `cluster_ts` is in TimestampScale units.
+fn parse_cluster<'a>(data: &'a [u8], cluster: &Elem, movie: &mut Movie<'a>) -> Result<()> {
+    let mut cluster_units: i64 = 0;
+    let mut pos = cluster.start;
+    while let Some(child) = read_element(data, pos, cluster.end)? {
+        match child.id {
+            ID_CLUSTER_TIMESTAMP => {
+                cluster_units = elem_uint(data, &child) as i64;
+            }
+            ID_SIMPLE_BLOCK => {
+                let payload = &data[child.start..child.end.min(data.len())];
+                parse_block(payload, cluster_units, None, movie);
+            }
+            ID_BLOCK_GROUP => {
+                let mut block: Option<&'a [u8]> = None;
+                let mut duration_ns: Option<u64> = None;
+                let mut p = child.start;
+                while let Some(f) = read_element(data, p, child.end)? {
+                    match f.id {
+                        ID_BLOCK => {
+                            block = Some(&data[f.start..f.end.min(data.len())]);
+                        }
+                        ID_BLOCK_DURATION => {
+                            duration_ns =
+                                Some(elem_uint(data, &f) * movie.timestamp_scale_ns);
+                        }
+                        _ => {}
+                    }
+                    p = f.end;
+                    if f.size == UNKNOWN_SIZE {
+                        break;
+                    }
+                }
+                if let Some(payload) = block {
+                    parse_block(payload, cluster_units, duration_ns, movie);
+                }
+            }
+            _ => {}
+        }
+        pos = child.end;
+        if child.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Parses one Block/SimpleBlock payload (track vint, int16 timecode,
+/// flags, optional lacing header, frames) into samples.
+fn parse_block<'a>(
+    payload: &'a [u8],
+    cluster_units: i64,
+    duration_ns: Option<u64>,
+    movie: &mut Movie<'a>,
+) {
+    let Ok((track_number, thlen)) = read_vint_unsigned(payload, 0) else {
+        return;
+    };
+    if thlen + 3 > payload.len() {
+        return;
+    }
+    let Some(track_idx) = movie.track_index(track_number) else {
+        return;
+    };
+    let timecode = i16::from_be_bytes([payload[thlen], payload[thlen + 1]]) as i64;
+    let flags = payload[thlen + 2];
+    let keyframe = flags & 0x80 != 0;
+    let lacing = (flags >> 1) & 0x03;
+    let mut cursor = thlen + 3;
+    let pts_ns = (cluster_units + timecode) * movie.timestamp_scale_ns as i64;
+
+    let mut frame_sizes: Vec<usize> = Vec::new();
+    if lacing == 0 {
+        frame_sizes.push(payload.len() - cursor);
+    } else {
+        if cursor >= payload.len() {
+            return;
+        }
+        let count = payload[cursor] as usize + 1;
+        cursor += 1;
+        match lacing {
+            1 => {
+                // Xiph lacing: each size is stored as a run of 255s
+                // terminated by a byte < 255.
+                for _ in 0..count - 1 {
+                    let mut size = 0usize;
+                    loop {
+                        if cursor >= payload.len() {
+                            return;
+                        }
+                        let b = payload[cursor] as usize;
+                        cursor += 1;
+                        size += b;
+                        if b < 255 {
+                            break;
+                        }
+                    }
+                    frame_sizes.push(size);
+                }
+            }
+            2 => {
+                // Fixed-size lacing: all frames share the remainder.
+                let each = (payload.len() - cursor) / count;
+                for _ in 0..count {
+                    frame_sizes.push(each);
+                }
+            }
+            _ => {
+                // EBML lacing: first size unsigned vint, then signed
+                // deltas from the previous size.
+                let Ok((first, used)) = read_vint_unsigned(payload, cursor) else {
+                    return;
+                };
+                cursor += used;
+                let mut prev = first as i64;
+                frame_sizes.push(first as usize);
+                for _ in 1..count - 1 {
+                    let Ok((delta, used)) = read_vint_signed(payload, cursor) else {
+                        return;
+                    };
+                    cursor += used;
+                    prev += delta;
+                    if prev < 0 {
+                        return;
+                    }
+                    frame_sizes.push(prev as usize);
+                }
+            }
+        }
+        let used: usize = frame_sizes.iter().sum();
+        let rest = payload.len().saturating_sub(cursor + used);
+        frame_sizes.push(rest);
+    }
+
+    for (i, size) in frame_sizes.iter().enumerate() {
+        if cursor + size > payload.len() {
+            return;
+        }
+        movie.samples.push(Sample {
+            track: track_idx,
+            track_number,
+            data: &payload[cursor..cursor + size],
+            // Laced frames share the block timecode; per-frame audio
+            // durations come from the track DefaultDuration if needed.
+            pts_ns,
+            duration_ns: if i == 0 { duration_ns } else { None },
+            keyframe,
+        });
+        cursor += size;
     }
 }
 
@@ -579,6 +726,41 @@ mod tests {
         assert_eq!(a.sample_rate, 48000.0);
         assert_eq!(a.channels, 2);
         assert_eq!(m.track_index(2), Some(1));
+    }
+
+    #[test]
+    fn parses_clusters_blocks_and_lacing() {
+        let mut data = sample_file();
+        // Cluster at 40 (ms units): video keyframe, video frame, and a
+        // BlockGroup with an Xiph-laced audio block.
+        let mut cluster = uint_elem(&[0xE7], 40);
+        let mut sb = vec![0x81u8, 0, 0, 0x80];
+        sb.extend_from_slice(b"FRAME1");
+        cluster.extend_from_slice(&elem(&[0xA3], &sb));
+        let mut sb2 = vec![0x81u8, 0, 33, 0x00];
+        sb2.extend_from_slice(b"FRAME2");
+        cluster.extend_from_slice(&elem(&[0xA3], &sb2));
+        let mut block = vec![0x82u8, 0, 0, 0x82, 1, 2]; // track 2, Xiph lacing, 2 frames, first size 2
+        block.extend_from_slice(b"AABBB");
+        let mut group = elem(&[0xA1], &block);
+        group.extend_from_slice(&uint_elem(&[0x9B], 20));
+        cluster.extend_from_slice(&elem(&[0xA0], &group));
+        data.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.samples.len(), 4);
+        assert_eq!(m.samples[0].track, 0);
+        assert_eq!(m.samples[0].data, b"FRAME1");
+        assert_eq!(m.samples[0].pts_ns, 40_000_000);
+        assert!(m.samples[0].keyframe);
+        assert_eq!(m.samples[1].data, b"FRAME2");
+        assert_eq!(m.samples[1].pts_ns, 73_000_000);
+        assert!(!m.samples[1].keyframe);
+        assert_eq!(m.samples[2].track, 1);
+        assert_eq!(m.samples[2].data, b"AA");
+        assert_eq!(m.samples[2].duration_ns, Some(20_000_000));
+        assert_eq!(m.samples[3].data, b"BBB");
+        assert_eq!(m.samples[3].duration_ns, None);
     }
 
     #[test]
