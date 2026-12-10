@@ -186,6 +186,43 @@ fn mvp_for(
     [0, 0]
 }
 
+/// Component-wise median of three i32 values (computed in i64 so
+/// crafted extreme MVs cannot overflow).
+fn median3(a: i32, b: i32, c: i32) -> i32 {
+    let (a, b, c) = (a as i64, b as i64, c as i64);
+    let med = a + b + c - a.min(b).min(c) - a.max(b).max(c);
+    med.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// MVP for P_Skip macroblocks (spec 8.4.2.4 family): the component-wise
+/// median of the A/B/C neighbour MVs (list 0) when all three are
+/// available; otherwise the first available of A, B, C; otherwise zero.
+/// (Normal inter partitions use the ref-matching priority rule in
+/// `mvp_for`; only the skip derivation is a median.)
+fn skip_mvp(cur: &CurrentPicture, slice_id: u32, x: usize, y: usize) -> [i32; 2] {
+    let cand = |sx: isize, sy: isize| -> Option<[i32; 2]> {
+        let m = cell_motion_at(&cur.mb_infos, cur.width_mbs, cur.height_mbs, sx, sy, slice_id, slice_id)?;
+        if m.used0 {
+            Some(m.mv0)
+        } else {
+            None
+        }
+    };
+    let a = cand(x as isize - 1, (y + 15) as isize);
+    let b = cand((x + 15) as isize, y as isize - 1);
+    let mut c = cand((x + 16) as isize, y as isize - 1);
+    if c.is_none() {
+        c = cand(x as isize - 1, y as isize - 1);
+    }
+    match (a, b, c) {
+        (Some(a), Some(b), Some(c)) => [median3(a[0], b[0], c[0]), median3(a[1], b[1], c[1])],
+        (Some(a), _, _) => a,
+        (_, Some(b), _) => b,
+        (_, _, Some(c)) => c,
+        _ => [0, 0],
+    }
+}
+
 fn read_ref_idx(r: &mut BitReader, num_refs: usize) -> Result<i8> {
     if num_refs <= 1 {
         return Ok(0);
@@ -311,7 +348,7 @@ fn decode_skip_mb(
     let (mb_x, mb_y) = mb_xy(cur, mb_idx);
     let x = mb_x * 16;
     let y = mb_y * 16;
-    let mvp = mvp_for(cur, slice_id, x, y, 16, 16, 0, 0);
+    let mvp = skip_mvp(cur, slice_id, x, y);
     let partitions = vec![Partition { x, y, w: 16, h: 16, use_l0: true, use_l1: false, direct: false, mv0: mvp, mv1: [0, 0], ref0: 0, ref1: -1 }];
     let zero_levels: [[i32; 16]; 16] = [[0; 16]; 16];
     let zero_chroma_ac: [[[i32; 16]; 4]; 2] = [[[0; 16]; 4]; 2];
@@ -567,7 +604,7 @@ fn decode_one_mb(
                 let mvd_x = read_mvd(r)?;
                 let mvd_y = read_mvd(r)?;
                 part.ref0 = ref0;
-                part.mv0 = [mvp[0] + mvd_x, mvp[1] + mvd_y];
+                part.mv0 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
             }
             if part.use_l1 {
                 let n1 = cur.ref_lists[1].len().max(1);
@@ -576,7 +613,7 @@ fn decode_one_mb(
                 let mvd_x = read_mvd(r)?;
                 let mvd_y = read_mvd(r)?;
                 part.ref1 = ref1;
-                part.mv1 = [mvp[0] + mvd_x, mvp[1] + mvd_y];
+                part.mv1 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
             }
         }
     }
@@ -832,7 +869,7 @@ fn read_part_pred(
         let mdx = read_mvd(r)?;
         let mdy = read_mvd(r)?;
         part.ref0 = ref0;
-        part.mv0 = [mvp[0] + mdx, mvp[1] + mdy];
+        part.mv0 = [mvp[0].saturating_add(mdx), mvp[1].saturating_add(mdy)];
     }
     if part.use_l1 {
         let n1 = cur.ref_lists[1].len().max(1);
@@ -841,7 +878,7 @@ fn read_part_pred(
         let mdx = read_mvd(r)?;
         let mdy = read_mvd(r)?;
         part.ref1 = ref1;
-        part.mv1 = [mvp[0] + mdx, mvp[1] + mdy];
+        part.mv1 = [mvp[0].saturating_add(mdx), mvp[1].saturating_add(mdy)];
     }
     Ok(())
 }
@@ -1563,4 +1600,79 @@ fn mc_chroma(ref_pic: &Picture, comp: usize, x: i32, y: i32, w: usize, h: usize,
         }
     }
     out
+}
+
+
+#[cfg(test)]
+mod median_tests {
+    use super::*;
+
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn median3_componentwise() {
+        assert_eq!(median3(10, 0, 5), 5);
+        assert_eq!(median3(-3, 7, 2), 2);
+        assert_eq!(median3(4, 4, 9), 4);
+        assert_eq!(median3(i32::MAX, 0, -5), 0);
+    }
+
+    #[test]
+    fn skip_mvp_uses_median_not_priority() {
+        // Real SPS/PPS bytes from a libx264 baseline stream (16x16).
+        let sps = crate::param::Sps::parse_nal(&hex_bytes(
+            "6742c00ad91e84000003000400000300283c489920",
+        ))
+        .expect("test SPS parses");
+        let pps = crate::param::Pps::parse_nal(&hex_bytes("68cb83cb20")).expect("test PPS parses");
+        let mut infos = vec![MbInfo::default(); 4];
+        for info in infos.iter_mut() {
+            info.decoded = true;
+            info.slice_id = 0;
+        }
+        let mut set_mv = |idx: usize, cell: usize, mv: [i32; 2]| {
+            infos[idx].motion[cell] = CellMotion {
+                mv0: mv,
+                mv1: [0, 0],
+                ref0: 0,
+                ref1: -1,
+                used0: true,
+                used1: false,
+            };
+        };
+        // Current MB (1,1) at luma (16,16) in a 2x2 MB grid.
+        // A = MB(0,1) bottom-right cell (sample (15,31) -> cell 15): (10, 0)
+        set_mv(2, 15, [10, 0]);
+        // B = MB(1,0) bottom-right cell (sample (31,15) -> cell 15): (0, 20)
+        set_mv(1, 15, [0, 20]);
+        // C falls back to D = MB(0,0) bottom-right cell (sample (15,15)): (5, 5)
+        set_mv(0, 15, [5, 5]);
+        let cur = CurrentPicture {
+            picture: Picture::new(32, 32, 32, 32, 8, 1),
+            sps,
+            pps,
+            frame_num: 0,
+            pic_num: 0,
+            poc: 0,
+            is_idr: false,
+            nal_ref_idc: 0,
+            mb_infos: infos,
+            width_mbs: 2,
+            height_mbs: 2,
+            next_slice_id: 0,
+            ref_lists: [Vec::new(), Vec::new()],
+            ref_pocs: [Vec::new(), Vec::new()],
+            first_slice: SliceHeader::default(),
+            rbsp: Vec::new(),
+            tu_counter: 1,
+            epoch: 0,
+        };
+        // Median of (10,0),(0,20),(5,5) is (5,5); priority-A would be (10,0).
+        assert_eq!(skip_mvp(&cur, 0, 16, 16), [5, 5]);
+    }
 }

@@ -459,35 +459,20 @@ pub fn predict_luma_16(ctx: &IntraCtx, x: usize, y: usize, mode: u8) -> Vec<u16>
             out = vec![clip255(v); 256];
         }
         _ => {
-            // DiagonalDownLeft
+            // Planar (Intra_16x16 predMode 3 is Planar, not
+            // DiagonalDownLeft -- the latter is a 4x4 mode). Spec
+            // 8.3.2: pred[x][y] interpolates between the corner sample
+            // p[-1,-1] toward the top-right sample p[15,-1] (weight
+            // x+1) and the bottom-left sample p[-1,15] (weight y+1):
+            //   pred = corner + ((x+1)*(pR-corner) + (y+1)*(pB-corner) + 8) >> 4
+            // Unavailable neighbours have been substituted with 128
+            // above (encoders only select Planar when its required
+            // neighbours are available).
+            let diff_r = top[15] - corner;
+            let diff_b = left[15] - corner;
             for yy in 0..16isize {
                 for xx in 0..16isize {
-                    let v = if !top_avail && left_avail {
-                        // fall back to horizontal prediction from left
-                        left[yy as usize]
-                    } else if !top_avail {
-                        128
-                    } else {
-                        let s = xx + yy;
-                        let get_top = |i: isize| -> i32 {
-                            if i < 0 {
-                                corner
-                            } else if i <= 15 {
-                                top[i as usize]
-                            } else {
-                                top[15]
-                            }
-                        };
-                        if s == 0 {
-                            (corner + 2 * top[0] + top[1] + 2) >> 2
-                        } else if s <= 15 {
-                            (get_top(s - 1) + 2 * get_top(s) + get_top(s + 1) + 2) >> 2
-                        } else if s == 16 {
-                            (top[14] + 3 * top[15] + 2) >> 2
-                        } else {
-                            top[15]
-                        }
-                    };
+                    let v = corner + ((((xx + 1) as i32) * diff_r + ((yy + 1) as i32) * diff_b + 8) >> 4);
                     out[yy as usize * 16 + xx as usize] = clip255(v);
                 }
             }
@@ -639,4 +624,38 @@ pub fn predict_chroma(ctx: &IntraCtx, comp: usize, x: usize, y: usize, mode: u8)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mbinfo::MbInfo;
+    use crate::picture::Picture;
+
+    #[test]
+    fn intra16_planar_reproduces_linear_ramp() {
+        // Neighbourhood filled with the linear function f(x,y)=2x+3y+10;
+        // Intra_16x16 Planar must reproduce it exactly inside the block.
+        let mut pic = Picture::new(32, 32, 32, 32, 8, 1);
+        for y in 0..32 {
+            for x in 0..32 {
+                pic.y.set(x, y, (2 * x + 3 * y + 10) as u16);
+            }
+        }
+        let mut infos = vec![MbInfo::default(); 4];
+        for info in infos.iter_mut() {
+            info.decoded = true;
+            info.slice_id = 0;
+            info.intra = true;
+        }
+        // Current MB is bottom-right (1,1) at luma (16,16).
+        let ctx = IntraCtx::new(&pic, &infos, 2, 1, 1, 0);
+        let pred = predict_luma_16(&ctx, 16, 16, 3);
+        for y in 0..16 {
+            for x in 0..16 {
+                let expect = (2 * (16 + x) + 3 * (16 + y) + 10) as u16;
+                assert_eq!(pred[y * 16 + x], expect, "planar mismatch at ({x},{y})");
+            }
+        }
+    }
 }
