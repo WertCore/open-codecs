@@ -24,7 +24,6 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"VP90"),
         fourcc(b"VP91"),
         fourcc(b"VP92"),
-        fourcc(b"vp08"),
         fourcc(b"vp09"),
     ],
     extensions: &[".vp9", ".ivf"],
