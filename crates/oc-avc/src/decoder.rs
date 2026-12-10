@@ -3,7 +3,7 @@
 //! 8.4.4). Macroblock reconstruction lives in [`crate::mb`].
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
 use crate::error::{Error, Result};
@@ -383,7 +383,7 @@ pub fn parse_slice_header(
 /// One decoded picture buffer entry.
 #[derive(Debug, Clone)]
 pub struct DpbEntry {
-    pub picture: Rc<Picture>,
+    pub picture: Arc<Picture>,
     pub frame_num: u32,
     pub pic_num: i32,
     pub poc: i32,
@@ -409,7 +409,7 @@ pub struct CurrentPicture {
     /// Slice index per MB (incremented at each slice start).
     pub next_slice_id: u32,
     /// Reference lists computed from the first slice header.
-    pub ref_lists: [Vec<Rc<Picture>>; 2],
+    pub ref_lists: [Vec<Arc<Picture>>; 2],
     pub ref_pocs: [Vec<i32>; 2],
     pub first_slice: SliceHeader,
     pub rbsp: Vec<u8>,
@@ -419,7 +419,7 @@ pub struct CurrentPicture {
 pub struct Decoder {
     pub params: ParamSets,
     dpb: Vec<DpbEntry>,
-    output_buffer: Vec<Rc<Picture>>,
+    output_buffer: Vec<Arc<Picture>>,
     current: Option<CurrentPicture>,
     // POC / frame_num wrap state (previous reference picture).
     prev_ref_frame_num: u32,
@@ -698,7 +698,7 @@ impl Decoder {
             self.has_prev_ref = true;
         }
         // Push to DPB / output buffer.
-        let rc = Rc::new(picture.clone());
+        let rc = Arc::new(picture.clone());
         self.output_buffer.push(rc.clone());
         if is_ref {
             self.apply_ref_marking(&cur)?;
@@ -869,7 +869,7 @@ impl Decoder {
         if let Ok(Some(pic)) = self.finish_current_picture() {
             let _ = pic;
         }
-        let mut pics: Vec<Rc<Picture>> = std::mem::take(&mut self.output_buffer);
+        let mut pics: Vec<Arc<Picture>> = std::mem::take(&mut self.output_buffer);
         pics.sort_by_key(|p| p.poc);
         for p in pics.iter() {
             out.push((**p).clone());
@@ -898,7 +898,7 @@ pub fn build_ref_lists(
     sh: &SliceHeader,
     cur_poc: i32,
     cur_pic_num: i32,
-) -> ([Vec<Rc<Picture>>; 2], [Vec<i32>; 2]) {
+) -> ([Vec<Arc<Picture>>; 2], [Vec<i32>; 2]) {
     let is_b = sh.slice_type == 1;
     let make = |list: u32| -> Vec<DpbEntry> {
         let mut st_before: Vec<&DpbEntry> = Vec::new();
@@ -989,7 +989,7 @@ pub fn build_ref_lists(
                 }
                 2 => {
                     if let Some(e) = dpb.iter().find(|e| e.is_long_term && e.long_term_frame_idx == m.long_term_pic_num) {
-                        if let Some(pos) = list.iter().position(|x| Rc::ptr_eq(&x.picture, &e.picture)) {
+                        if let Some(pos) = list.iter().position(|x| Arc::ptr_eq(&x.picture, &e.picture)) {
                             let entry = list.remove(pos);
                             list.insert(0, entry);
                         } else {
@@ -1022,7 +1022,7 @@ pub fn build_ref_lists(
                 if v.len() >= n {
                     break;
                 }
-                if !v.iter().any(|x| Rc::ptr_eq(&x.picture, &e.picture)) {
+                if !v.iter().any(|x| Arc::ptr_eq(&x.picture, &e.picture)) {
                     v.push(e.clone());
                 }
             }
