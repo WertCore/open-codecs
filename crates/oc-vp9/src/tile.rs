@@ -1919,6 +1919,52 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// AVX2 copy of predicted samples into the plane for fully
+    /// in-bounds blocks: clamp (and compound-average) 8 samples at a
+    /// time, scalar-identical results.  The caller guarantees the
+    /// block rectangle lies inside the plane.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn write_pred_avx2(
+        preds: &[Vec<i32>],
+        compound: bool,
+        plane_dst: &mut [i32],
+        pw: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        max_val: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let vmax = _mm256_set1_epi32(max_val);
+        let one = _mm256_set1_epi32(1);
+        for i in 0..h {
+            let src0 = &preds[0][i * w..i * w + w];
+            let dst = &mut plane_dst[(y + i) * pw + x..(y + i) * pw + x + w];
+            let mut c = 0usize;
+            while c + 8 <= w {
+                let mut v = _mm256_loadu_si256(src0.as_ptr().add(c) as *const __m256i);
+                if compound {
+                    let v1 = _mm256_loadu_si256(preds[1].as_ptr().add(i * w + c) as *const __m256i);
+                    v = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(v, v1), one), 1);
+                }
+                v = _mm256_max_epi32(zero, _mm256_min_epi32(v, vmax));
+                _mm256_storeu_si256(dst.as_mut_ptr().add(c) as *mut __m256i, v);
+                c += 8;
+            }
+            for j in c..w {
+                let v = if compound {
+                    round2(src0[j] + preds[1][i * w + j], 1)
+                } else {
+                    src0[j]
+                };
+                dst[j] = v.clamp(0, max_val);
+            }
+        }
+    }
+
     fn predict_inter(
         &mut self,
         plane: usize,
@@ -1959,20 +2005,41 @@ impl<'a> TileDecoder<'a> {
             let pw = self.plane_w[plane];
             let ph = self.plane_h[plane];
             let max_val = (1i32 << self.hdr.bit_depth) - 1;
-            for i in 0..h {
-                for j in 0..w {
-                    if x + j >= pw || y + i >= ph {
-                        continue;
+            #[cfg(target_arch = "x86_64")]
+            let fast = x + w <= pw && y + h <= ph && is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let fast = false;
+            if fast {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    Self::write_pred_avx2(
+                        &preds,
+                        self.is_compound,
+                        &mut self.planes[plane],
+                        pw,
+                        x,
+                        y,
+                        w,
+                        h,
+                        max_val,
+                    )
+                }
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        if x + j >= pw || y + i >= ph {
+                            continue;
+                        }
+                        let v = if self.is_compound {
+                            round2(
+                                preds[0][i * w + j] + preds[1][i * w + j],
+                                1,
+                            )
+                        } else {
+                            preds[0][i * w + j]
+                        };
+                        self.planes[plane][(y + i) * pw + x + j] = v.clamp(0, max_val);
                     }
-                    let v = if self.is_compound {
-                        round2(
-                            preds[0][i * w + j] + preds[1][i * w + j],
-                            1,
-                        )
-                    } else {
-                        preds[0][i * w + j]
-                    };
-                    self.planes[plane][(y + i) * pw + x + j] = v.clamp(0, max_val);
                 }
             }
         }
@@ -2075,23 +2142,34 @@ impl<'a> TileDecoder<'a> {
     /// scalar loop (addition is exact at these magnitudes).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn hfilter_avx2(src: &[i32], taps: &[i32; 8], out: &mut [i32], max_val: i32) {
+    unsafe fn hfilter_avx2(
+        src: &[i32],
+        taps: &[i32; 8],
+        tapv: &[std::arch::x86_64::__m256i; 8],
+        out: &mut [i32],
+        max_val: i32,
+    ) {
         use std::arch::x86_64::*;
         let w = out.len();
-        let tapv: [_; 8] = [
-            _mm256_set1_epi32(taps[0]),
-            _mm256_set1_epi32(taps[1]),
-            _mm256_set1_epi32(taps[2]),
-            _mm256_set1_epi32(taps[3]),
-            _mm256_set1_epi32(taps[4]),
-            _mm256_set1_epi32(taps[5]),
-            _mm256_set1_epi32(taps[6]),
-            _mm256_set1_epi32(taps[7]),
-        ];
         let bias = _mm256_set1_epi32(64);
         let zero = _mm256_setzero_si256();
         let vmax = _mm256_set1_epi32(max_val);
         let mut c = 0usize;
+        while c + 16 <= w {
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            for t in 0..8 {
+                let v0 = _mm256_loadu_si256(src.as_ptr().add(c + t) as *const __m256i);
+                let v1 = _mm256_loadu_si256(src.as_ptr().add(c + 8 + t) as *const __m256i);
+                acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(v0, tapv[t]));
+                acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(v1, tapv[t]));
+            }
+            let acc0 = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(acc0, bias), 7), vmax));
+            let acc1 = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(acc1, bias), 7), vmax));
+            _mm256_storeu_si256(out.as_mut_ptr().add(c) as *mut __m256i, acc0);
+            _mm256_storeu_si256(out.as_mut_ptr().add(c + 8) as *mut __m256i, acc1);
+            c += 16;
+        }
         while c + 8 <= w {
             let mut acc = zero;
             for t in 0..8 {
@@ -2104,11 +2182,11 @@ impl<'a> TileDecoder<'a> {
             c += 8;
         }
         for c in c..w {
-            let mut s = 0i32;
+            let mut sum = 0i32;
             for t in 0..8 {
-                s += taps[t] * src[c + t];
+                sum += taps[t] * src[c + t];
             }
-            out[c] = round2(s, 7).clamp(0, max_val);
+            out[c] = round2(sum, 7).clamp(0, max_val);
         }
     }
 
@@ -2140,6 +2218,29 @@ impl<'a> TileDecoder<'a> {
         let vmax = _mm256_set1_epi32(max_val);
         for r in 0..h {
             let mut c = 0usize;
+            while c + 16 <= w {
+                let mut acc0 = zero;
+                let mut acc1 = zero;
+                for t in 0..8 {
+                    let v0 = _mm256_loadu_si256(
+                        intermediate
+                            .as_ptr()
+                            .add((r + t) * w + c) as *const __m256i,
+                    );
+                    let v1 = _mm256_loadu_si256(
+                        intermediate
+                            .as_ptr()
+                            .add((r + t) * w + c + 8) as *const __m256i,
+                    );
+                    acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(v0, tapv[t]));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(v1, tapv[t]));
+                }
+                let acc0 = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(acc0, bias), 7), vmax));
+                let acc1 = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(acc1, bias), 7), vmax));
+                _mm256_storeu_si256(pred.as_mut_ptr().add(r * w + c) as *mut __m256i, acc0);
+                _mm256_storeu_si256(pred.as_mut_ptr().add(r * w + c + 8) as *mut __m256i, acc1);
+                c += 16;
+            }
             while c + 8 <= w {
                 let mut acc = zero;
                 for t in 0..8 {
@@ -2201,6 +2302,25 @@ impl<'a> TileDecoder<'a> {
             let phase = (start_x & 15) as usize;
             let taps = &filt[phase];
             let src_x0 = (start_x >> 4) - 3;
+            #[cfg(target_arch = "x86_64")]
+            let tapv = if phase != 0 && w >= 8 && is_x86_feature_detected!("avx2") {
+                use std::arch::x86_64::*;
+                // SAFETY: AVX2 availability checked above.
+                Some(unsafe {
+                    [
+                        _mm256_set1_epi32(taps[0]),
+                        _mm256_set1_epi32(taps[1]),
+                        _mm256_set1_epi32(taps[2]),
+                        _mm256_set1_epi32(taps[3]),
+                        _mm256_set1_epi32(taps[4]),
+                        _mm256_set1_epi32(taps[5]),
+                        _mm256_set1_epi32(taps[6]),
+                        _mm256_set1_epi32(taps[7]),
+                    ]
+                })
+            } else {
+                None
+            };
             for r in 0..inter_h {
                 let sy = ((start_y >> 4) + r as i32 - 3).clamp(0, last_y) as usize;
                 let row = &frame.planes[plane][sy * ref_pw..(sy + 1) * ref_pw];
@@ -2217,9 +2337,9 @@ impl<'a> TileDecoder<'a> {
                 } else if src_x0 >= 0 && (src_x0 as usize) + w + 7 <= ref_pw {
                     let src = &row[src_x0 as usize..src_x0 as usize + w + 7];
                     #[cfg(target_arch = "x86_64")]
-                    if w >= 8 && is_x86_feature_detected!("avx2") {
+                    if let Some(tapv) = &tapv {
                         // SAFETY: AVX2 checked; src/out lengths as contracted.
-                        unsafe { Self::hfilter_avx2(src, taps, out, max_val) }
+                        unsafe { Self::hfilter_avx2(src, taps, tapv, out, max_val) }
                     } else {
                         for c in 0..w {
                             let mut s = 0i32;
@@ -2604,10 +2724,17 @@ impl<'a> TileDecoder<'a> {
         let dc_q = self.dc_quant(plane);
         let mut dequant_buf = [0i32; 1024];
         let dequant = &mut dequant_buf[..n0 * n0];
-        for i in 0..n0 * n0 {
-            dequant[i] = self.tokens[i] * ac_q / dq_denom;
+        if dq_denom == 1 {
+            for i in 0..n0 * n0 {
+                dequant[i] = self.tokens[i] * ac_q;
+            }
+            dequant[0] = self.tokens[0] * dc_q;
+        } else {
+            for i in 0..n0 * n0 {
+                dequant[i] = self.tokens[i] * ac_q / dq_denom;
+            }
+            dequant[0] = self.tokens[0] * dc_q / dq_denom;
         }
-        dequant[0] = self.tokens[0] * dc_q / dq_denom;
         let tx_type = self.get_tx_type(plane, tx_sz, block_idx);
         inverse_transform_2d(dequant, n, tx_type, self.hdr.lossless);
         let pw = self.plane_w[plane];
@@ -2700,7 +2827,12 @@ impl<'a> TileDecoder<'a> {
                         }
                         if !self.skip {
                             nonzero = self.tokens(dec, plane, start_x, start_y, tx_sz, block_idx)?;
-                            self.reconstruct(plane, start_x, start_y, tx_sz, block_idx);
+                            // An all-zero transform block dequantizes to
+                            // zeros, transforms to zeros and adds zeros:
+                            // skip the whole reconstruction.
+                            if nonzero != 0 {
+                                self.reconstruct(plane, start_x, start_y, tx_sz, block_idx);
+                            }
                         }
                     }
                     for i in 0..step {
