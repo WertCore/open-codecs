@@ -94,10 +94,12 @@ fn parse_ref_list_modification(
         loop {
             let idc = r.ue()?;
             let mut m = RefListMod { idc, abs_diff_pic_num_minus1: 0, long_term_pic_num: 0 };
+            // modification_of_pic_nums_idc: 0=subtract abs_diff, 1=add
+            // abs_diff, 2=long_term_pic_num, 3=terminator (7.3.3.1).
             match idc {
-                0 => break,
-                1 | 2 => m.abs_diff_pic_num_minus1 = r.ue()?,
-                3 => m.long_term_pic_num = r.ue()?,
+                3 => break,
+                0 | 1 => m.abs_diff_pic_num_minus1 = r.ue()?,
+                2 => m.long_term_pic_num = r.ue()?,
                 _ => return Err(Error::Invalid("modification_of_pic_nums_idc > 3")),
             }
             mods.push(m);
@@ -261,7 +263,10 @@ pub fn parse_slice_header(
     let mut has_wl0 = false;
     let mut has_wl1 = false;
     let want_l0 = pps.weighted_pred_flag && is_p;
-    let want_b = pps.weighted_bipred_idc == 2 && is_b;
+    // weighted_bipred_idc: 1 = explicit weighted prediction (table
+    // present); 0 and 2 = implicit (no table). Verified against
+    // libx264 streams (idc=2 B slices carry no pred_weight_table).
+    let want_b = pps.weighted_bipred_idc == 1 && is_b;
     if want_l0 || want_b {
         let (ld, cd, a, b, h0, h1) =
             parse_pred_weight_table(&mut r, &sps, num_l0, num_l1, is_b)?;
@@ -961,7 +966,7 @@ pub fn build_ref_lists(
         let remove_pi: HashMap<i32, u32> = HashMap::new();
         for m in mods {
             match m.idc {
-                1 => {
+                0 => {
                     let pic_num_pred = list.first().map(|e| e.pic_num).unwrap_or(cur_pic_num);
                     let target = pic_num_pred - (m.abs_diff_pic_num_minus1 as i32 + 1);
                     let target = wrap_target(target, cur_pic_num);
@@ -972,7 +977,7 @@ pub fn build_ref_lists(
                         let _ = &remove_pi;
                     }
                 }
-                2 => {
+                1 => {
                     let pic_num_pred = list.first().map(|e| e.pic_num).unwrap_or(cur_pic_num);
                     let target = pic_num_pred + (m.abs_diff_pic_num_minus1 as i32 + 1);
                     let target = wrap_target(target, cur_pic_num);
@@ -982,7 +987,7 @@ pub fn build_ref_lists(
                         rebuild_index(&list, &mut idx_of_pic_num);
                     }
                 }
-                3 => {
+                2 => {
                     if let Some(e) = dpb.iter().find(|e| e.is_long_term && e.long_term_frame_idx == m.long_term_pic_num) {
                         if let Some(pos) = list.iter().position(|x| Rc::ptr_eq(&x.picture, &e.picture)) {
                             let entry = list.remove(pos);

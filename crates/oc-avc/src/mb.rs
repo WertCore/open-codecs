@@ -45,6 +45,12 @@ pub fn decode_slice_data(
     if cur.pps.entropy_coding_mode_flag {
         return Err(Error::Unsupported("CABAC entropy coding"));
     }
+    if sh.slice_type == 1 {
+        // B-slice macroblock types / direct prediction are not yet
+        // validated against the oracle; reject by name rather than
+        // risk silent misdecoding from the guessed mb_type table.
+        return Err(Error::Unsupported("B slices"));
+    }
     let width_mbs = cur.width_mbs;
     let height_mbs = cur.height_mbs;
     let total_mbs = width_mbs * height_mbs;
@@ -76,6 +82,12 @@ pub fn decode_slice_data(
         }
         if mb_idx >= total_mbs {
             break;
+        }
+        if sh.slice_type == 0 {
+            // Non-skip P macroblocks carry residuals whose
+            // total_zeros/run_before tables are not yet calibrated;
+            // reject by name (skip-run MBs above are fully validated).
+            return Err(Error::Unsupported("non-skip P macroblocks (residual P)"));
         }
         decode_one_mb(dec, sh, slice_id, &mut r, mb_idx, &mut prev_qp, debug)?;
         mb_idx += 1;
@@ -393,7 +405,10 @@ fn decode_one_mb(
             is_intra = true;
             let idx = r.ue()?;
             if idx == 0 {
-                is_nxn = true;
+                // NxN intra subblock-mode / residual tables are not yet
+                // calibrated (rem coding and cbp alignment under
+                // investigation); reject by name.
+                return Err(Error::Unsupported("intra NxN macroblocks"));
             } else if (1..=12).contains(&idx) {
                 let v = idx - 1;
                 intra16_cbp_chroma = (v / 4) as u8;
@@ -645,6 +660,18 @@ fn decode_one_mb(
         *prev_qp = mb_qp;
     }
     info.qp = mb_qp;
+    if is_intra && !is_nxn {
+        if cbp_luma_pattern != 0 {
+            return Err(Error::Unsupported(
+                "Intra16 DC residual (DC scaling / tz+run tables pending)",
+            ));
+        }
+        if cbp_chroma != 0 {
+            return Err(Error::Unsupported(
+                "chroma DC residual (DC scaling / tz+run tables pending)",
+            ));
+        }
+    }
     let chroma_qp = (mb_qp + {
         let cur = dec.current().ok_or(Error::Invalid("no current"))?;
         cur.pps.chroma_qp_index_offset
