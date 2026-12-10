@@ -54,15 +54,15 @@ impl Sps {
     }
     /// Coded width in luma samples (whole macroblocks).
     pub fn width(&self) -> usize {
-        (self.pic_width_in_mbs_minus1 as usize + 1) * 16
+        (self.pic_width_in_mbs_minus1 as usize).saturating_add(1).saturating_mul(16)
     }
     /// Coded height in luma samples (whole macroblocks).
     pub fn height(&self) -> usize {
-        let map = self.pic_height_in_map_units_minus1 as usize + 1;
+        let map = (self.pic_height_in_map_units_minus1 as usize).saturating_add(1);
         if self.frame_mbs_only_flag {
-            map * 16
+            map.saturating_mul(16)
         } else {
-            map * 16 * 2
+            map.saturating_mul(32)
         }
     }
     pub fn width_mbs(&self) -> usize {
@@ -75,7 +75,7 @@ impl Sps {
         if self.frame_mbs_only_flag {
             self.height_map_units()
         } else {
-            self.height_map_units() * 2
+            self.height_map_units().saturating_mul(2)
         }
     }
     /// Visible (cropped) size.
@@ -125,11 +125,19 @@ impl Sps {
         let is_high = matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135);
         if is_high {
             chroma_format_idc = r.ue()?;
+            if chroma_format_idc > 3 {
+                return Err(Error::InvalidParameterSet("chroma_format_idc too large"));
+            }
             if chroma_format_idc == 3 {
                 separate_colour_plane_flag = r.flag()?;
             }
-            bit_depth_luma = r.ue()? + 8;
-            bit_depth_chroma = r.ue()? + 8;
+            let bd_luma_minus8 = r.ue()?;
+            let bd_chroma_minus8 = r.ue()?;
+            if bd_luma_minus8 > 6 || bd_chroma_minus8 > 6 {
+                return Err(Error::InvalidParameterSet("bit_depth_minus8 too large"));
+            }
+            bit_depth_luma = bd_luma_minus8 + 8;
+            bit_depth_chroma = bd_chroma_minus8 + 8;
             qpprime = r.flag()?;
             seq_scaling_present = r.flag()?;
             if seq_scaling_present {
@@ -150,6 +158,11 @@ impl Sps {
         match pic_order_cnt_type {
             0 => {
                 log2_max_pic_order_cnt_lsb_minus4 = r.ue()?;
+                if log2_max_pic_order_cnt_lsb_minus4 > 12 {
+                    return Err(Error::InvalidParameterSet(
+                        "log2_max_pic_order_cnt_lsb_minus4 too large",
+                    ));
+                }
             }
             1 => {
                 delta_pic_order_always_zero_flag = r.flag()?;
@@ -168,9 +181,28 @@ impl Sps {
             }
         }
         let max_num_ref_frames = r.ue()?;
+        if max_num_ref_frames > 32 {
+            return Err(Error::InvalidParameterSet("max_num_ref_frames too large"));
+        }
         let gaps = r.flag()?;
         let pic_width_in_mbs_minus1 = r.ue()?;
         let pic_height_in_map_units_minus1 = r.ue()?;
+        // Dimension caps (checked arithmetic, before any allocation):
+        // per-dimension limits accept every conforming stream (levels
+        // cap frame size far below these), the total-MB cap bounds the
+        // picture allocation for crafted inputs.
+        if pic_width_in_mbs_minus1 > 8191 {
+            return Err(Error::InvalidParameterSet("pic_width_in_mbs_minus1 too large"));
+        }
+        if pic_height_in_map_units_minus1 > 8191 {
+            return Err(Error::InvalidParameterSet("pic_height_in_map_units_minus1 too large"));
+        }
+        let total_mbs = (pic_width_in_mbs_minus1 as u64 + 1)
+            .checked_mul(pic_height_in_map_units_minus1 as u64 + 1)
+            .unwrap_or(u64::MAX);
+        if total_mbs > (1u64 << 20) {
+            return Err(Error::InvalidParameterSet("picture size too large"));
+        }
         let frame_mbs_only_flag = r.flag()?;
         let mut mb_adaptive = false;
         if !frame_mbs_only_flag {
@@ -323,8 +355,147 @@ pub struct ParamSets {
 mod tests {
     use super::*;
 
+    struct BitWriter {
+        bytes: Vec<u8>,
+        nbits: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            BitWriter { bytes: Vec::new(), nbits: 0 }
+        }
+        fn bit(&mut self, b: u32) {
+            if self.nbits % 8 == 0 {
+                self.bytes.push(0);
+            }
+            if b != 0 {
+                let idx = self.bytes.len() - 1;
+                self.bytes[idx] |= 1 << (7 - (self.nbits % 8));
+            }
+            self.nbits += 1;
+        }
+        fn bits(&mut self, v: u32, n: u32) {
+            for i in (0..n).rev() {
+                self.bit((v >> i) & 1);
+            }
+        }
+        fn ue(&mut self, v: u32) {
+            let code = v + 1;
+            let lz = 31 - code.leading_zeros();
+            for _ in 0..lz {
+                self.bit(0);
+            }
+            self.bits(code, lz + 1);
+        }
+        fn flag(&mut self, b: bool) {
+            self.bit(if b { 1 } else { 0 });
+        }
+        fn finish(mut self) -> Vec<u8> {
+            self.bit(1); // rbsp stop bit
+            while self.nbits % 8 != 0 {
+                self.bit(0);
+            }
+            // RBSP -> EBSP emulation prevention.
+            let mut out = Vec::with_capacity(self.bytes.len() + 4);
+            let mut zeros = 0usize;
+            for &byte in &self.bytes {
+                if zeros >= 2 && byte <= 0x03 {
+                    out.push(0x03);
+                    zeros = 0;
+                }
+                if byte == 0 {
+                    zeros += 1;
+                } else {
+                    zeros = 0;
+                }
+                out.push(byte);
+            }
+            out
+        }
+    }
+
+    /// Baseline-profile SPS NAL with the given dimension/POC fields.
+    fn crafted_sps(
+        profile: u8,
+        log2_poc_lsb_minus4: u32,
+        width_minus1: u32,
+        height_minus1: u32,
+        bd_luma_minus8: u32,
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(profile as u32, 8);
+        w.bits(0xe0, 8);
+        w.bits(30, 8);
+        w.ue(0); // sps_id
+        if profile >= 100 {
+            w.ue(1); // chroma_format_idc = 4:2:0
+            w.ue(bd_luma_minus8);
+            w.ue(0); // bit_depth_chroma_minus8
+            w.flag(false); // qpprime
+            w.flag(false); // seq scaling matrix present
+        }
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(0); // pic_order_cnt_type = 0
+        w.ue(log2_poc_lsb_minus4);
+        w.ue(1); // max_num_ref_frames
+        w.flag(false); // gaps
+        w.ue(width_minus1);
+        w.ue(height_minus1);
+        w.flag(true); // frame_mbs_only
+        w.flag(true); // direct_8x8_inference
+        w.flag(false); // cropping
+        w.flag(false); // vui
+        let mut nal = vec![0x67];
+        nal.extend_from_slice(&w.finish());
+        nal
+    }
+
     #[test]
     fn sps_too_short_is_an_error() {
         assert!(Sps::parse_nal(&[0x67, 0x01]).is_err());
+    }
+
+    #[test]
+    fn crafted_huge_dimensions_are_rejected_before_allocation() {
+        let nal = crafted_sps(66, 0, 99998, 99998, 0);
+        match Sps::parse_nal(&nal) {
+            Err(Error::InvalidParameterSet(_)) => {}
+            other => panic!("expected InvalidParameterSet, got {other:?}"),
+        }
+        // Per-dimension cap alone (8192x8192 MBs passes each dimension
+        // but exceeds the total-MB cap).
+        let nal = crafted_sps(66, 0, 8191, 8191, 0);
+        assert!(matches!(
+            Sps::parse_nal(&nal),
+            Err(Error::InvalidParameterSet(_))
+        ));
+    }
+
+    #[test]
+    fn crafted_poc_lsb_shift_is_rejected_without_panic() {
+        let nal = crafted_sps(66, 28, 3, 3, 0);
+        assert!(matches!(
+            Sps::parse_nal(&nal),
+            Err(Error::InvalidParameterSet(_))
+        ));
+        let nal = crafted_sps(66, 13, 3, 3, 0);
+        assert!(Sps::parse_nal(&nal).is_err());
+    }
+
+    #[test]
+    fn crafted_huge_bit_depth_is_rejected_without_overflow() {
+        let nal = crafted_sps(100, 0, 3, 3, 1_000_000);
+        assert!(matches!(
+            Sps::parse_nal(&nal),
+            Err(Error::InvalidParameterSet(_))
+        ));
+    }
+
+    #[test]
+    fn valid_small_sps_still_parses() {
+        let nal = crafted_sps(66, 0, 3, 3, 0);
+        let sps = Sps::parse_nal(&nal).expect("small SPS parses");
+        assert_eq!((sps.width(), sps.height()), (64, 64));
+        assert_eq!(sps.max_poc_lsb(), 16);
     }
 }
