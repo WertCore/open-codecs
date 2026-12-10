@@ -82,9 +82,12 @@ fn master(id: u32, build: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
 }
 
 /// Unsigned vint for block track numbers (marker bit + value).
+/// Saturates at the 8-byte EBML maximum (2^56 - 1) instead of
+/// shifting past 64 bits for absurd track numbers.
 fn write_track_vint(out: &mut Vec<u8>, v: u64) {
+    let v = v.min((1u64 << 56) - 1);
     let mut len = 1usize;
-    while v >= (1u64 << (7 * len)) {
+    while len < 8 && v >= (1u64 << (7 * len)) {
         len += 1;
     }
     let value = v | (1u64 << (7 * len));

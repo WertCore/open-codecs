@@ -223,7 +223,13 @@ fn main() {
             }
         }
     } else if is_mkv(&args[1]) {
-        let data = std::fs::read(&args[1]).expect("cannot read input");
+        let data = match std::fs::read(&args[1]) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{}: {}", args[1], e);
+                std::process::exit(1);
+            }
+        };
         let movie = match oc_mkv::Movie::open(&data) {
             Ok(m) => m,
             Err(e) => {
