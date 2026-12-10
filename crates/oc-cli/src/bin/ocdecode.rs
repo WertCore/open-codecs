@@ -1,4 +1,4 @@
-//! ocdecode: decode the HEVC video track of an MP4 file to raw YUV.
+//! ocdecode: decode the HEVC video track of an MP4 or Matroska file to raw YUV.
 //!
 //! With `--preview WxH` the output is 8 bit 4:2:0 resampled to the requested
 //! size.  An output path ending in `.avi` is written as uncompressed BGR AVI
@@ -13,7 +13,7 @@ use oc_hevc::Decoder;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ocdecode <input.mp4> <output.yuv|output.avi> [--frames N] [--preview WxH] \
+        "usage: ocdecode <input.mp4|input.mkv> <output.yuv|output.avi> [--frames N] [--preview WxH] \
          [--fps F] [--stats] [--verbose]"
     );
     std::process::exit(2);
@@ -87,6 +87,17 @@ fn is_mp4(path: &str) -> bool {
     match File::open(path) {
         Ok(mut f) => {
             std::io::Read::read_exact(&mut f, &mut head).is_ok() && &head[4..8] == b"ftyp"
+        }
+        Err(_) => false,
+    }
+}
+
+/// True when the file starts with the EBML header element ID.
+fn is_mkv(path: &str) -> bool {
+    let mut head = [0u8; 4];
+    match File::open(path) {
+        Ok(mut f) => {
+            std::io::Read::read_exact(&mut f, &mut head).is_ok() && oc_mkv::is_mkv(&head)
         }
         Err(_) => false,
     }
@@ -207,6 +218,88 @@ fn main() {
                     if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
                         complete = false;
                         break 'samples;
+                    }
+                }
+            }
+        }
+    } else if is_mkv(&args[1]) {
+        let data = match std::fs::read(&args[1]) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{}: {}", args[1], e);
+                std::process::exit(1);
+            }
+        };
+        let movie = match oc_mkv::Movie::open(&data) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{}: {}", args[1], e);
+                std::process::exit(1);
+            }
+        };
+        let track = match movie.video_track() {
+            Some(t) => t,
+            None => {
+                eprintln!("no video track");
+                std::process::exit(1);
+            }
+        };
+        if track.codec_id != "V_MPEGH/ISO/HEVC" {
+            eprintln!("video track is {}, not HEVC", track.codec_id);
+            std::process::exit(1);
+        }
+        let hvcc = match oc_mp4::hvcc::HvcC::parse(track.codec_private) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("bad HEVCCodecPrivate: {}", e);
+                std::process::exit(1);
+            }
+        };
+        for (nal_type, _complete, nalus) in &hvcc.arrays {
+            for nal in nalus {
+                if let Err(e) = decoder.decode_nal(nal) {
+                    eprintln!("parameter set array {} ({} bytes): {}", nal_type, nal.len(), e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => {
+                eprintln!("video track missing from track list");
+                std::process::exit(1);
+            }
+        };
+        let ls = hvcc.length_size();
+        'mkv_samples: for (idx, sample) in movie
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.track == tix && !s.discardable)
+        {
+            let mut pos = 0usize;
+            while pos + ls <= sample.data.len() {
+                let mut nlen = 0usize;
+                for &b in &sample.data[pos..pos + ls] {
+                    nlen = (nlen << 8) | b as usize;
+                }
+                pos += ls;
+                if pos + nlen > sample.data.len() {
+                    eprintln!("sample {}: truncated NAL", idx);
+                    std::process::exit(1);
+                }
+                let pic = match decoder.decode_nal(&sample.data[pos..pos + nlen]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("sample {}: {}", idx, e);
+                        std::process::exit(1);
+                    }
+                };
+                pos += nlen;
+                if let Some(pic) = pic {
+                    if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
+                        complete = false;
+                        break 'mkv_samples;
                     }
                 }
             }

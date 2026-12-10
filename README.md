@@ -49,7 +49,7 @@ output proven against reference-oracle decoders.
 | Video encode | **HEVC intra encoder** + MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
 | Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, `mini` | `oc-heif` |
 | Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MP3** (MPEG-1/2/2.5 Layer III, bit-exact) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
-| Platform | Shared media types, MP4 container, codec registry (Media Foundation / DirectShow on Windows) | `oc-media`, `oc-mp4`, `oc-codecs`, `oc-mf`, `oc-dshow` |
+| Platform | Shared media types, MP4 + Matroska/WebM containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-media`, `oc-mp4`, `oc-mkv`, `oc-codecs`, `oc-mf`, `oc-dshow` |
 
 Full status matrix, corpus description and per-codec notes:
 [docs/details.md](docs/details.md#status).

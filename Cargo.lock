@@ -19,6 +19,7 @@ dependencies = [
  "oc-heif",
  "oc-hevc",
  "oc-media",
+ "oc-mkv",
  "oc-mp3",
  "oc-mp4",
  "oc-wav",
@@ -83,6 +84,10 @@ dependencies = [
  "windows",
  "windows-core",
 ]
+
+[[package]]
+name = "oc-mkv"
+version = "0.1.0"
 
 [[package]]
 name = "oc-mp3"
