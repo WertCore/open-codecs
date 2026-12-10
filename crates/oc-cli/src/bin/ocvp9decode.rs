@@ -136,7 +136,7 @@ fn main() -> ExitCode {
             return fail(format!("video track is {}, not V_VP9", track.codec_id));
         }
         let tix = movie.track_index(track.number).unwrap();
-        for sample in movie.samples.iter().filter(|s| s.track == tix) {
+        for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
             feed!(sample.data);
             if frames.len() >= limit {
                 break;

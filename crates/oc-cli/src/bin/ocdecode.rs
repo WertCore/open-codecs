@@ -245,7 +245,7 @@ fn main() {
             .samples
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.track == tix)
+            .filter(|(_, s)| s.track == tix && !s.discardable)
         {
             let mut pos = 0usize;
             while pos + ls <= sample.data.len() {

@@ -192,7 +192,7 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
             let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
             let mut samples: Vec<f32> = Vec::new();
             let mut frames = 0usize;
-            for sample in movie.samples.iter().filter(|s| s.track == tix) {
+            for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
                 decoder
                     .decode_frame(sample.data, &mut samples)
                     .map_err(|error| format!("sample {frames}: {error}"))?;
@@ -208,7 +208,7 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
         }
         "A_MPEG/L3" => {
             let mut joined: Vec<u8> = Vec::new();
-            for sample in movie.samples.iter().filter(|s| s.track == tix) {
+            for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
                 joined.extend_from_slice(sample.data);
             }
             let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;

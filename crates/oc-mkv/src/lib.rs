@@ -91,6 +91,9 @@ pub struct Sample<'a> {
     /// BlockDuration in nanoseconds when a BlockGroup carried one.
     pub duration_ns: Option<u64>,
     pub keyframe: bool,
+    /// The block's Discardable flag was set: the frame is not needed
+    /// to decode any other frame and may be dropped by consumers.
+    pub discardable: bool,
 }
 
 /// A parsed Matroska/WebM file.  Samples are collected while walking
@@ -457,6 +460,7 @@ fn parse_block<'a>(
     let timecode = i16::from_be_bytes([payload[thlen], payload[thlen + 1]]) as i64;
     let flags = payload[thlen + 2];
     let keyframe = flags & 0x80 != 0;
+    let discardable = flags & 0x01 != 0;
     let lacing = (flags >> 1) & 0x03;
     let mut cursor = thlen + 3;
     let pts_ns = (cluster_units + timecode) * movie.timestamp_scale_ns as i64;
@@ -524,6 +528,18 @@ fn parse_block<'a>(
         frame_sizes.push(rest);
     }
 
+    // Per-lace timestamp step: the track DefaultDuration when present,
+    // else an even split of the BlockGroup duration.
+    let lace_step_ns: i64 = {
+        let t = &movie.tracks[track_idx];
+        if t.default_duration_ns > 0 {
+            t.default_duration_ns as i64
+        } else if let Some(d) = duration_ns {
+            (d / frame_sizes.len().max(1) as u64) as i64
+        } else {
+            0
+        }
+    };
     for (i, size) in frame_sizes.iter().enumerate() {
         if cursor + size > payload.len() {
             return;
@@ -532,11 +548,10 @@ fn parse_block<'a>(
             track: track_idx,
             track_number,
             data: &payload[cursor..cursor + size],
-            // Laced frames share the block timecode; per-frame audio
-            // durations come from the track DefaultDuration if needed.
-            pts_ns,
+            pts_ns: pts_ns + i as i64 * lace_step_ns,
             duration_ns: if i == 0 { duration_ns } else { None },
             keyframe,
+            discardable,
         });
         cursor += size;
     }
@@ -691,6 +706,7 @@ mod tests {
         video.append(&mut video_elem);
         let mut audio = uint_elem(&[0xD7], 2);
         audio.extend_from_slice(&uint_elem(&[0x83], 2));
+        audio.extend_from_slice(&uint_elem(&[0x23, 0xE3, 0x83], 5_000_000));
         audio.extend_from_slice(&elem(&[0x86], b"A_AAC"));
         let mut audio_elem = elem(&[0xE1], &{
             let mut a = elem(&[0xB5], &48000.0f32.to_be_bytes());
@@ -745,10 +761,13 @@ mod tests {
         let mut group = elem(&[0xA1], &block);
         group.extend_from_slice(&uint_elem(&[0x9B], 20));
         cluster.extend_from_slice(&elem(&[0xA0], &group));
+        let mut sb3 = vec![0x81u8, 0, 40, 0x01]; // discardable, tc=40
+        sb3.extend_from_slice(b"DROPME");
+        cluster.extend_from_slice(&elem(&[0xA3], &sb3));
         data.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
 
         let m = Movie::open(&data).unwrap();
-        assert_eq!(m.samples.len(), 4);
+        assert_eq!(m.samples.len(), 5);
         assert_eq!(m.samples[0].track, 0);
         assert_eq!(m.samples[0].data, b"FRAME1");
         assert_eq!(m.samples[0].pts_ns, 40_000_000);
@@ -761,6 +780,12 @@ mod tests {
         assert_eq!(m.samples[2].duration_ns, Some(20_000_000));
         assert_eq!(m.samples[3].data, b"BBB");
         assert_eq!(m.samples[3].duration_ns, None);
+        // Second lace advances by the track DefaultDuration (5 ms).
+        assert_eq!(m.samples[3].pts_ns, 45_000_000);
+        assert!(!m.samples[2].discardable);
+        assert_eq!(m.samples[4].data, b"DROPME");
+        assert!(m.samples[4].discardable);
+        assert_eq!(m.samples[4].pts_ns, 80_000_000);
     }
 
     #[test]

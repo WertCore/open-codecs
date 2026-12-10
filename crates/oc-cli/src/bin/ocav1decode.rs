@@ -97,7 +97,7 @@ fn main() -> ExitCode {
             .samples
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.track == tix)
+            .filter(|(_, s)| s.track == tix && !s.discardable)
         {
             if frames.len() >= limit {
                 break;
