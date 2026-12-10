@@ -688,7 +688,8 @@ fn parse_block<'a>(
     let discardable = flags & 0x01 != 0;
     let lacing = (flags >> 1) & 0x03;
     let mut cursor = thlen + 3;
-    let pts_ns = (cluster_units + timecode).saturating_mul(movie.timestamp_scale_ns as i64);
+    let pts_ns =
+        (cluster_units.saturating_add(timecode)).saturating_mul(movie.timestamp_scale_ns as i64);
 
     let mut frame_sizes: Vec<usize> = Vec::new();
     if lacing == 0 {
@@ -740,7 +741,7 @@ fn parse_block<'a>(
                         return;
                     };
                     cursor += used;
-                    prev += delta;
+                    prev = prev.saturating_add(delta);
                     if prev < 0 {
                         return;
                     }
@@ -748,9 +749,20 @@ fn parse_block<'a>(
                 }
             }
         }
-        let used: usize = frame_sizes.iter().sum();
-        let rest = payload.len().saturating_sub(cursor + used);
-        frame_sizes.push(rest);
+        // Fixed-size lacing already accounted for every frame; the
+        // others leave the last frame as the remainder.
+        if frame_sizes.len() < count {
+            let used: usize = frame_sizes.iter().sum();
+            let rest = payload.len().saturating_sub(cursor + used);
+            frame_sizes.push(rest);
+        }
+    }
+
+    // Validate the whole block before emitting anything, so a
+    // malformed lace header cannot leave partial samples behind.
+    let total: usize = frame_sizes.iter().sum();
+    if cursor + total > payload.len() {
+        return;
     }
 
     // Per-lace timestamp step: the track DefaultDuration when present,
@@ -1098,6 +1110,22 @@ mod tests {
         let at = bad.windows(3).position(|w| w == [0x07, 0xA1, 0x20]).unwrap();
         bad[at + 2] ^= 0xFF;
         assert!(matches!(Movie::open(&bad), Err(Error::Truncated(_))));
+    }
+
+    #[test]
+    fn parses_fixed_size_lacing_without_extra_frame() {
+        let mut data = ebml_header_elem();
+        // Track 1 (video) + one fixed-laced block: 3 frames of 3 bytes.
+        let mut block = vec![0x81u8, 0, 0, 0x84, 2]; // track 1, tc 0, keyframe+fixed lacing, count-1 = 2
+        block.extend_from_slice(b"AAABBBCCC");
+        let cluster = cluster_elem(&[elem(&[0xA3], &block)]);
+        data.extend_from_slice(&segment_elem(&[tracks_elem(1), cluster]));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.samples.len(), 3);
+        assert_eq!(m.samples[0].data, b"AAA");
+        assert_eq!(m.samples[1].data, b"BBB");
+        assert_eq!(m.samples[2].data, b"CCC");
+        assert!(m.samples.iter().all(|s| s.keyframe));
     }
 
     #[test]
