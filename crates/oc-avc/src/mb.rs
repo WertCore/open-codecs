@@ -1121,8 +1121,61 @@ fn weighted_sample(sample: i32, w: &crate::decoder::PredWeight, flag: bool, deno
         let c = is_chroma - 1;
         (w.chroma_weight[c], w.chroma_offset[c])
     };
-    let round = if denom == 0 { 0 } else { 1 << (denom - 1) };
-    (((weight * sample + offset + round) >> denom) + 128).clamp(0, 255)
+    // Spec weighted prediction (8.4.3.1):
+    //   pred = Clip( ((weight*sample + (1<<(denom-1))) >> denom) + offset )
+    // The offset is added after the shift (not scaled by it), and the
+    // rounding term is 1<<(denom-1). Default weights (weight=1<<denom,
+    // offset=0) reproduce the sample exactly. For denom=0 there is no
+    // shift or rounding term.
+    if denom == 0 {
+        return (weight * sample + offset).clamp(0, 255);
+    }
+    let round = 1i32 << (denom - 1);
+    (((weight * sample + round) >> denom) + offset).clamp(0, 255)
+}
+
+#[cfg(test)]
+mod weighted_tests {
+    use super::weighted_sample;
+    use crate::decoder::PredWeight;
+
+    #[test]
+    fn default_weight_is_identity() {
+        // weight = 1<<denom, offset 0 must reproduce every sample.
+        for denom in 0..8u32 {
+            let w = PredWeight {
+                luma_flag: true,
+                luma_weight: 1 << denom,
+                luma_offset: 0,
+                ..Default::default()
+            };
+            for s in [0, 1, 17, 96, 120, 128, 200, 255] {
+                assert_eq!(weighted_sample(s, &w, true, denom, 0), s, "denom={denom} s={s}");
+            }
+        }
+    }
+
+    #[test]
+    fn fade_weight_scales_toward_target() {
+        // denom 7, weight 120/128 of full scale: 128 -> 120.
+        let w = PredWeight {
+            luma_flag: true,
+            luma_weight: 120,
+            luma_offset: 0,
+            ..Default::default()
+        };
+        assert_eq!(weighted_sample(128, &w, true, 7, 0), 120);
+        // denom 0 with weight 1 is also identity.
+        let w0 = PredWeight {
+            luma_flag: true,
+            luma_weight: 1,
+            luma_offset: 0,
+            ..Default::default()
+        };
+        assert_eq!(weighted_sample(120, &w0, true, 0, 0), 120);
+        // No flag: sample unchanged regardless of table contents.
+        assert_eq!(weighted_sample(120, &w, false, 7, 0), 120);
+    }
 }
 
 fn reconstruct_intra(
@@ -1302,8 +1355,6 @@ fn reconstruct_inter(
                 Some(p) => p,
                 None => return Err(Error::Invalid("reference index out of range")),
             };
-            let denom_luma = if *list == 0 { sh.luma_log2_weight_denom } else { sh.luma_log2_weight_denom };
-            let _ = denom_luma;
             let samples = mc_luma(&rp, part.x as i32, part.y as i32, part.w, part.h, mv[0], mv[1]);
             let weighted_samples: Vec<i32> = if *weighted_flag {
                 let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };

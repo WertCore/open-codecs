@@ -79,6 +79,30 @@ Test-Exact 'high_p_static' ("-hide_banner -loglevel error -y -f rawvideo -pix_fm
 Test-Exact 'single_mb' ("-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 16x16 -r 5 -i %RAW% -frames:v 1 -c:v libx264 -profile:v baseline -x264-params cabac=0:bframes=0 -f h264 %ANN%") 16 16 1 128 128 128 16 16 1
 # Exact: larger frame, QP extremes (residual-free at any QP).
 Test-Exact 'large_qp40' ("-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 128x64 -r 5 -i %RAW% -frames:v 3 -qp:v 40 -c:v libx264 -profile:v baseline -x264-params cabac=0:bframes=0 -f h264 %ANN%") 128 64 3 128 128 128 128 64 3
+# Exact (discriminating): weighted-prediction fade. Distinct luma per
+# frame produced purely by weighted P-skip prediction (weights are
+# explicit in the slice headers); a wrong weighted formula or
+# ref-list order shows up immediately here.
+$rawFade = Join-Path $mk 'ps_fade.yuv'
+$ysF = 64 * 64; $csF = 32 * 32
+$fade = New-Object byte[] (($ysF + 2 * $csF) * 6)
+foreach ($fi in 0..5) {
+  $yval = 128 - 8 * $fi
+  $baseF = $fi * ($ysF + 2 * $csF)
+  for ($i = 0; $i -lt $ysF; $i++) { $fade[$baseF + $i] = $yval }
+  for ($i = 0; $i -lt $csF; $i++) { $fade[$baseF + $ysF + $i] = 128; $fade[$baseF + $ysF + $csF + $i] = 128 }
+}
+[System.IO.File]::WriteAllBytes($rawFade, $fade)
+$annFade = Join-Path $mk 'weighted_fade.264'
+& $ff -hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i $rawFade -frames:v 6 -c:v libx264 -profile:v main -x264-params cabac=0:bframes=0:weighted-pred=1:scenecut=0 -f h264 $annFade 2>$null
+$refFade = $annFade + '.ref.yuv'; $ocFade = $annFade + '.oc.yuv'
+& $ff -hide_banner -loglevel error -y -i $annFade -f rawvideo -pix_fmt yuv420p $refFade 2>$null
+$out = & $dec $annFade $ocFade 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL weighted_fade :: ocavcdecode failed: {0}' -f (First $out)) }
+else {
+  $same = First (& $diff $refFade $ocFade 8 64 64 6 2>&1 | Out-String)
+  if ($same -match 'differing 0 ') { $pass++; Write-Output 'PASS weighted_fade' } else { $fail++; Write-Output ('FAIL weighted_fade :: {0}' -f $same) }
+}
 
 # Rejections (named Unsupported, never silent misdecoding).
 $raw64 = Join-Path $mk 'ps_solid64.yuv'
