@@ -81,6 +81,9 @@ pub struct Track<'a> {
     pub bit_depth: u32,
     /// DefaultDuration in nanoseconds (0 when absent).
     pub default_duration_ns: u64,
+    /// CodecDelay in nanoseconds: presentation delay of the first
+    /// sample (e.g. AAC encoder priming), 0 when absent.
+    pub codec_delay_ns: u64,
     pub enabled: bool,
     pub is_default: bool,
 }
@@ -150,6 +153,7 @@ const ID_TRACK_TYPE: u32 = 0x83;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
 const ID_DEFAULT_DURATION: u32 = 0x23E383;
+const ID_CODEC_DELAY: u32 = 0x56AA;
 const ID_FLAG_ENABLED: u32 = 0xB9;
 const ID_FLAG_DEFAULT: u32 = 0x88;
 const ID_VIDEO: u32 = 0xE0;
@@ -494,6 +498,7 @@ fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
 fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<()> {
     let track_base = movie.tracks.len();
     let mut clusters: Vec<Elem> = Vec::new();
+    let mut duration_units: Option<f64> = None;
     let mut raw_cues: Vec<(u64, u64, u64, Option<u64>, Option<u64>)> = Vec::new();
     let mut pos = skip_crc(data, seg.start, seg.end)?;
     while pos < seg.end {
@@ -513,8 +518,7 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
                             }
                         }
                         ID_DURATION => {
-                            movie.duration_ns =
-                                Some(elem_float(data, &f) * movie.timestamp_scale_ns as f64);
+                            duration_units = Some(elem_float(data, &f));
                         }
                         _ => {}
                     }
@@ -542,6 +546,11 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
     }
     for cluster in &clusters {
         parse_cluster(data, cluster, track_base, movie)?;
+    }
+    // Convert with the segment's final TimestampScale, wherever the
+    // Duration element sat relative to TimestampScale in the Info.
+    if let Some(units) = duration_units {
+        movie.duration_ns = Some(units * movie.timestamp_scale_ns as f64);
     }
     for (units, track_number, cluster_offset, relative, block) in raw_cues {
         movie.cues.push(CuePoint {
@@ -830,8 +839,10 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
         channels: 1,
         bit_depth: 0,
         default_duration_ns: 0,
+        codec_delay_ns: 0,
         enabled: true,
-        is_default: false,
+        // FlagDefault defaults to 1 in the Matroska spec.
+        is_default: true,
     };
     let mut pos = skip_crc(data, entry.start, entry.end)?;
     while let Some(f) = read_element(data, pos, entry.end)? {
@@ -849,6 +860,7 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
             ID_CODEC_ID => track.codec_id = elem_string(data, &f),
             ID_CODEC_PRIVATE => track.codec_private = &data[f.start..f.end.min(data.len())],
             ID_DEFAULT_DURATION => track.default_duration_ns = elem_uint(data, &f),
+            ID_CODEC_DELAY => track.codec_delay_ns = elem_uint(data, &f),
             ID_FLAG_ENABLED => track.enabled = elem_uint(data, &f) != 0,
             ID_FLAG_DEFAULT => track.is_default = elem_uint(data, &f) != 0,
             ID_VIDEO => {

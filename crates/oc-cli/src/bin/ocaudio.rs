@@ -199,6 +199,14 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
                 frames += 1;
             }
             eprintln!("decoded {frames} Matroska AAC sample(s)");
+            // Matroska carries the encoder delay as CodecDelay (no
+            // composition offset like MP4): drop that many samples
+            // per channel from the front, as players do.
+            let delay = (track.codec_delay_ns as f64 * config.sample_rate as f64 / 1e9)
+                .round() as usize
+                * config.channels as usize;
+            let n = samples.len();
+            let samples = samples.into_iter().skip(delay.min(n)).collect();
             Ok(Wav {
                 channels: config.channels as u16,
                 sample_rate: config.sample_rate,
@@ -212,14 +220,22 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
                 joined.extend_from_slice(sample.data);
             }
             let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+            // Present the gapless-trimmed span, as ocmp3decode does by
+            // default.  When the stream carries no Xing gapless info,
+            // fall back to the Matroska CodecDelay.
+            let mut samples = pcm.trimmed().to_vec();
+            if samples.len() == pcm.samples.len() && track.codec_delay_ns > 0 {
+                let delay = (track.codec_delay_ns as f64 * pcm.sample_rate as f64 / 1e9)
+                    .round() as usize
+                    * pcm.channels;
+                let n = samples.len();
+                samples = samples.into_iter().skip(delay.min(n)).collect();
+            }
             Ok(Wav {
                 channels: pcm.channels as u16,
                 sample_rate: pcm.sample_rate,
                 format: Format::F32,
-                // Present the gapless-trimmed span, as ocmp3decode does
-                // by default; untrimmed samples include encoder delay
-                // and padding that players skip.
-                samples: pcm.trimmed().to_vec(),
+                samples,
             })
         }
         other => Err(format!("unsupported Matroska audio codec {other}")),
