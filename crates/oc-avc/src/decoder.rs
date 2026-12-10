@@ -413,12 +413,17 @@ pub struct CurrentPicture {
     pub first_slice: SliceHeader,
     pub rbsp: Vec<u8>,
     pub tu_counter: u32,
+    /// IDR epoch this picture belongs to (incremented at each IDR).
+    /// POC resets at IDR, so display order is (epoch, poc), never a
+    /// global POC sort across an IDR boundary.
+    pub epoch: u32,
 }
 
 pub struct Decoder {
     pub params: ParamSets,
     dpb: Vec<DpbEntry>,
-    output_buffer: Vec<Arc<Picture>>,
+    output_buffer: Vec<(u32, Arc<Picture>)>,
+    epoch_counter: u32,
     current: Option<CurrentPicture>,
     // POC / frame_num wrap state (previous reference picture).
     prev_ref_frame_num: u32,
@@ -444,6 +449,7 @@ impl Decoder {
             params: ParamSets::default(),
             dpb: Vec::new(),
             output_buffer: Vec::new(),
+            epoch_counter: 0,
             current: None,
             prev_ref_frame_num: 0,
             prev_ref_frame_num_offset: 0,
@@ -647,6 +653,10 @@ impl Decoder {
         // Initial reference lists (before modification).
         let (ref_lists, ref_pocs) = build_ref_lists(&self.dpb, &sh, poc, pic_num, sps.max_frame_num() as i32);
         let mb_infos = vec![MbInfo::default(); width_mbs * height_mbs];
+        if is_idr {
+            self.epoch_counter += 1;
+        }
+        let epoch = self.epoch_counter;
         self.current = Some(CurrentPicture {
             picture,
             sps,
@@ -665,6 +675,7 @@ impl Decoder {
             first_slice: sh,
             rbsp: Vec::new(),
             tu_counter: 1,
+            epoch,
         });
         Ok(())
     }
@@ -698,7 +709,7 @@ impl Decoder {
         }
         // Push to DPB / output buffer.
         let rc = Arc::new(picture.clone());
-        self.output_buffer.push(rc.clone());
+        self.output_buffer.push((cur.epoch, rc.clone()));
         if is_ref {
             self.apply_ref_marking(&cur)?;
             // (Releasing the Rc above was only to keep borrows simple; the
@@ -858,7 +869,7 @@ impl Decoder {
             }
         }
         // Drop entries that are neither references nor awaiting output.
-        let output_pocs: Vec<i32> = self.output_buffer.iter().map(|p| p.poc).collect();
+        let output_pocs: Vec<i32> = self.output_buffer.iter().map(|(_, p)| p.poc).collect();
         self.dpb.retain(|e| e.used_for_reference || output_pocs.contains(&e.poc));
     }
 
@@ -868,9 +879,12 @@ impl Decoder {
         if let Ok(Some(pic)) = self.finish_current_picture() {
             let _ = pic;
         }
-        let mut pics: Vec<Arc<Picture>> = std::mem::take(&mut self.output_buffer);
-        pics.sort_by_key(|p| p.poc);
-        for p in pics.iter() {
+        let mut pics: Vec<(u32, Arc<Picture>)> = std::mem::take(&mut self.output_buffer);
+        // Display order is decode order across IDR epochs and POC order
+        // inside each epoch; a global POC sort would scramble pictures
+        // across an IDR boundary (POC resets at IDR).
+        pics.sort_by_key(|(epoch, p)| (*epoch, p.poc));
+        for (_, p) in pics.iter() {
             out.push((**p).clone());
         }
         self.output_buffer.clear();

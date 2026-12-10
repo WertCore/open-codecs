@@ -104,6 +104,30 @@ else {
   if ($same -match 'differing 0 ') { $pass++; Write-Output 'PASS weighted_fade' } else { $fail++; Write-Output ('FAIL weighted_fade :: {0}' -f $same) }
 }
 
+# Exact (discriminating): multi-IDR ordering. GOP=2 fade
+# 128,120,128,120,... POC resets at every IDR; a global POC sort in
+# flush() would group all GOP-leading frames first and scramble the
+# sequence. Weighted prediction is required to reach each P value.
+$rawFade2 = Join-Path $mk 'ps_fade2.yuv'
+$fade2 = New-Object byte[] (($ysF + 2 * $csF) * 6)
+foreach ($fi in 0..5) {
+  $yval = if ($fi % 2 -eq 0) { 128 } else { 120 }
+  $baseF = $fi * ($ysF + 2 * $csF)
+  for ($i = 0; $i -lt $ysF; $i++) { $fade2[$baseF + $i] = $yval }
+  for ($i = 0; $i -lt $csF; $i++) { $fade2[$baseF + $ysF + $i] = 128; $fade2[$baseF + $ysF + $csF + $i] = 128 }
+}
+[System.IO.File]::WriteAllBytes($rawFade2, $fade2)
+$annFade2 = Join-Path $mk 'multi_idr.264'
+& $ff -hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i $rawFade2 -frames:v 6 -g 2 -c:v libx264 -profile:v main -x264-params cabac=0:bframes=0:weighted-pred=1:scenecut=0 -f h264 $annFade2 2>$null
+$refFade2 = $annFade2 + '.ref.yuv'; $ocFade2 = $annFade2 + '.oc.yuv'
+& $ff -hide_banner -loglevel error -y -i $annFade2 -f rawvideo -pix_fmt yuv420p $refFade2 2>$null
+$out = & $dec $annFade2 $ocFade2 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL multi_idr :: ocavcdecode failed: {0}' -f (First $out)) }
+else {
+  $same = First (& $diff $refFade2 $ocFade2 8 64 64 6 2>&1 | Out-String)
+  if ($same -match 'differing 0 ') { $pass++; Write-Output 'PASS multi_idr' } else { $fail++; Write-Output ('FAIL multi_idr :: {0}' -f $same) }
+}
+
 # Rejections (named Unsupported, never silent misdecoding).
 $raw64 = Join-Path $mk 'ps_solid64.yuv'
 New-SolidRaw $raw64 16 16 1 64 128 128
