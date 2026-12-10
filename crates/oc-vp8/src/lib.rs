@@ -25,6 +25,7 @@ pub mod header;
 pub mod loopfilter;
 pub mod predict;
 pub mod probs;
+pub mod spec_tables;
 pub mod tables;
 pub mod transform;
 

@@ -1,62 +1,66 @@
-//! Frame probability state (RFC 6386 section 12 probability tables and
-//! the adaptation rules of section 9.2). All probabilities default to
-//! 128 (an even split) and adapt as symbols are decoded; the compressed
-//! header may replace individual entries with literal values.
+//! Entropy probability state (RFC 6386 sections 9.9, 13.4, 16.1,
+//! 17.2).
+//!
+//! Probabilities are constant during macroblock decoding (tree reads
+//! do not adapt them, section 8.1); they change only through the
+//! header updates of section 19.2. The coefficient/MV/mode sets are
+//! reset to their defaults on every keyframe and otherwise persist
+//! across frames, subject to the `refresh_entropy` save/restore rule
+//! (section 19.2 / reference `dixie.c`): updates made in a frame with
+//! `refresh_entropy == 0` apply to that frame only.
 
-/// Coefficient block types used to index `coef_probs`.
-pub const BT_Y2DC: usize = 0;
-pub const BT_YAC: usize = 1;
-pub const BT_UVAC: usize = 2;
-pub const BT_UVDC: usize = 3;
+use crate::spec_tables::DEFAULT_COEFF_PROBS;
+use crate::tables::{DEFAULT_MV_CONTEXT, DEFAULT_UV_PROB, DEFAULT_YMODE_PROB};
+
+/// Coefficient block types (third index of `coeff_probs`, RFC 6386
+/// section 13.3): 0 = Y after Y2 (from coefficient 1), 1 = Y2,
+/// 2 = U/V, 3 = Y without Y2 (from coefficient 0).
+pub const BT_Y_AC: usize = 0;
+pub const BT_Y2: usize = 1;
+pub const BT_UV: usize = 2;
+pub const BT_Y_NOY2: usize = 3;
 
 #[derive(Clone, Debug)]
-pub struct FrameProbs {
-    pub kf_y_mode_prob: [[u8; 9]; 4],
-    pub kf_uv_mode_prob: [[u8; 7]; 3],
-    pub y_mode_prob: [[u8; 19]; 4],
-    pub uv_mode_prob: [[u8; 7]; 3],
-    /// Inter macroblock mode tree probabilities (by tree node index).
-    pub mb_mode_prob: [u8; 17],
-    /// Reference-frame selection tree probabilities.
-    pub ref_frame_prob: [u8; 5],
-    /// Motion-vector mode selection probabilities, per component (x, y).
-    pub mv_prob: [[u8; 9]; 2],
-    /// Near/far candidate selection: [near/far][tree node].
-    pub mv_short_prob: [[u8; 7]; 2],
-    /// MV magnitude-category probabilities, per context.
-    pub mvmag_prob: [[u8; 21]; 3],
-    /// MV sign probabilities, per component.
-    pub mvsign_prob: [u8; 2],
+pub struct EntropyState {
+    /// [block type][band][context][tree node], 11 nodes per token tree.
+    pub coeff_probs: [[[[u8; 11]; 3]; 8]; 4],
+    /// Interframe luma mode probabilities (section 16.1 defaults).
+    pub y_mode_probs: [u8; 4],
+    /// Interframe chroma mode probabilities (section 16.1 defaults).
+    pub uv_mode_probs: [u8; 3],
+    /// MV component probabilities [row, col][19] (section 17.2).
+    pub mv_probs: [[u8; 19]; 2],
+    /// Probability of an intra macroblock (interframes).
+    pub prob_inter: u8,
+    /// Probability of selecting the last frame (interframes).
+    pub prob_last: u8,
+    /// Probability of selecting golden over altref (interframes).
+    pub prob_gf: u8,
+    /// Whether coefficient skipping is enabled for this frame.
+    pub coeff_skip_enabled: bool,
     /// Probability that a macroblock is *not* skipped.
-    pub prob_skip_false: u8,
-    /// Segmentation map probabilities by context.
-    pub segment_id_prob: [u8; 4],
-    /// The probability set carried across frames (refreshed per spec rules).
-    pub coef_probs: [[[[u8; 11]; 3]; 8]; 4],
+    pub coeff_skip_prob: u8,
 }
 
-impl FrameProbs {
-    pub fn new() -> Self {
-        FrameProbs {
-            kf_y_mode_prob: [[128; 9]; 4],
-            kf_uv_mode_prob: [[128; 7]; 3],
-            y_mode_prob: [[128; 19]; 4],
-            uv_mode_prob: [[128; 7]; 3],
-            mb_mode_prob: [128; 17],
-            ref_frame_prob: [128; 5],
-            mv_prob: [[128; 9]; 2],
-            mv_short_prob: [[128; 7]; 2],
-            mvmag_prob: [[128; 21]; 3],
-            mvsign_prob: [128; 2],
-            prob_skip_false: 128,
-            segment_id_prob: [128; 4],
-            coef_probs: [[[[128; 11]; 3]; 8]; 4],
+impl EntropyState {
+    /// The default set installed at every keyframe.
+    pub fn defaults() -> Self {
+        EntropyState {
+            coeff_probs: DEFAULT_COEFF_PROBS,
+            y_mode_probs: DEFAULT_YMODE_PROB,
+            uv_mode_probs: DEFAULT_UV_PROB,
+            mv_probs: DEFAULT_MV_CONTEXT,
+            prob_inter: 128,
+            prob_last: 128,
+            prob_gf: 128,
+            coeff_skip_enabled: false,
+            coeff_skip_prob: 128,
         }
     }
 }
 
-impl Default for FrameProbs {
+impl Default for EntropyState {
     fn default() -> Self {
-        Self::new()
+        Self::defaults()
     }
 }
