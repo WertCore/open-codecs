@@ -2,7 +2,6 @@
 //! buffer and reference list construction (H.264 7.3.3, 8.2, 8.4.3,
 //! 8.4.4). Macroblock reconstruction lives in [`crate::mb`].
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
@@ -500,9 +499,9 @@ impl Decoder {
         let (sh, sps, pps) = parse_slice_header(nal, header, &self.params)?;
         if self.debug {
             eprintln!(
-                "slice type={} first_mb={} frame_num={} poc_lsb={} ref={} idr={} qp_delta={} cabac={}",
+                "slice type={} first_mb={} frame_num={} poc_lsb={} ref={} idr={} qp_delta={} cabac={} data_bit_pos={}",
                 sh.slice_type, sh.first_mb_in_slice, sh.frame_num, sh.pic_order_cnt_lsb,
-                header.nal_ref_idc, header.nal_unit_type == 5, sh.slice_qp_delta, pps.entropy_coding_mode_flag
+                header.nal_ref_idc, header.nal_unit_type == 5, sh.slice_qp_delta, pps.entropy_coding_mode_flag, sh.data_bit_pos
             );
         }
         if sps.chroma_format_idc != 1 && sps.chroma_format_idc != 0 {
@@ -646,7 +645,7 @@ impl Decoder {
         let width_mbs = sps.width_mbs();
         let height_mbs = sps.frame_height_mbs();
         // Initial reference lists (before modification).
-        let (ref_lists, ref_pocs) = build_ref_lists(&self.dpb, &sh, poc, pic_num);
+        let (ref_lists, ref_pocs) = build_ref_lists(&self.dpb, &sh, poc, pic_num, sps.max_frame_num() as i32);
         let mb_infos = vec![MbInfo::default(); width_mbs * height_mbs];
         self.current = Some(CurrentPicture {
             picture,
@@ -898,6 +897,7 @@ pub fn build_ref_lists(
     sh: &SliceHeader,
     cur_poc: i32,
     cur_pic_num: i32,
+    max_frame_num: i32,
 ) -> ([Vec<Arc<Picture>>; 2], [Vec<i32>; 2]) {
     let is_b = sh.slice_type == 1;
     let make = |list: u32| -> Vec<DpbEntry> {
@@ -942,78 +942,81 @@ pub fn build_ref_lists(
             v.into_iter().cloned().chain(lt.into_iter().cloned()).collect()
         }
     };
-    let entries0 = trim_list(make(0), sh);
-    let entries1 = if is_b { trim_list(make(1), sh) } else { Vec::new() };
+    let entries0 = make(0);
+    let entries1 = if is_b { make(1) } else { Vec::new() };
 
-    // Apply reference list modification (8.4.3.1) using picNum values of
-    // the *initial* list entries, which we recompute from DPB ordering.
-    let apply_mod = |initial: &[DpbEntry], mods: &[RefListMod], dpb: &[DpbEntry], cur_pic_num: i32| -> Vec<DpbEntry> {
+    // Apply reference list modification (8.4.3.1): picNumPred starts at
+    // CurrPicNum; subtract (idc=0) / add (idc=1) ops move the entry whose
+    // picture number (modulo MaxFrameNum) equals picNumPred to the
+    // current modification index; long-term ops (idc=2) do the same for
+    // the long-term picture with the given index and set picNumPred to
+    // its picNum. DPB picNums are stored unwrapped, so matching is done
+    // modulo MaxFrameNum on both sides. Arithmetic is in i64 so crafted
+    // abs_diff values cannot overflow.
+    let apply_mod = |initial: &[DpbEntry], mods: &[RefListMod], dpb: &[DpbEntry], cur_pic_num: i32, max_frame_num: i32| -> Vec<DpbEntry> {
         if mods.is_empty() {
             return initial.to_vec();
         }
+        let modulo = |v: i64| -> i64 {
+            if max_frame_num > 0 {
+                v.rem_euclid(max_frame_num as i64)
+            } else {
+                v
+            }
+        };
         let mut list: Vec<DpbEntry> = initial.to_vec();
-        let max_frame_num = dpb
-            .iter()
-            .map(|e| e.frame_num)
-            .max()
-            .unwrap_or(0)
-            .max(cur_pic_num.max(0) as u32);
-        let _ = max_frame_num;
-        let mut idx_of_pic_num: HashMap<i32, usize> = HashMap::new();
-        for (i, e) in list.iter().enumerate() {
-            idx_of_pic_num.entry(e.pic_num).or_insert(i);
-        }
-        let remove_pi: HashMap<i32, u32> = HashMap::new();
-        for m in mods {
-            match m.idc {
+        let mut pic_num_pred: i64 = cur_pic_num as i64;
+        for (mod_idx, m) in mods.iter().enumerate() {
+            let found = match m.idc {
                 0 => {
-                    let pic_num_pred = list.first().map(|e| e.pic_num).unwrap_or(cur_pic_num);
-                    let target = pic_num_pred - (m.abs_diff_pic_num_minus1 as i32 + 1);
-                    let target = wrap_target(target, cur_pic_num);
-                    if let Some(&pos) = idx_of_pic_num.get(&target) {
-                        let entry = list.remove(pos);
-                        list.insert(0, entry);
-                        rebuild_index(&list, &mut idx_of_pic_num);
-                        let _ = &remove_pi;
-                    }
+                    pic_num_pred -= m.abs_diff_pic_num_minus1 as i64 + 1;
+                    let target = modulo(pic_num_pred);
+                    list.iter().position(|e| modulo(e.pic_num as i64) == target)
                 }
                 1 => {
-                    let pic_num_pred = list.first().map(|e| e.pic_num).unwrap_or(cur_pic_num);
-                    let target = pic_num_pred + (m.abs_diff_pic_num_minus1 as i32 + 1);
-                    let target = wrap_target(target, cur_pic_num);
-                    if let Some(&pos) = idx_of_pic_num.get(&target) {
-                        let entry = list.remove(pos);
-                        list.insert(0, entry);
-                        rebuild_index(&list, &mut idx_of_pic_num);
-                    }
+                    pic_num_pred += m.abs_diff_pic_num_minus1 as i64 + 1;
+                    let target = modulo(pic_num_pred);
+                    list.iter().position(|e| modulo(e.pic_num as i64) == target)
                 }
                 2 => {
-                    if let Some(e) = dpb.iter().find(|e| e.is_long_term && e.long_term_frame_idx == m.long_term_pic_num) {
-                        if let Some(pos) = list.iter().position(|x| Arc::ptr_eq(&x.picture, &e.picture)) {
-                            let entry = list.remove(pos);
-                            list.insert(0, entry);
-                        } else {
-                            list.insert(0, e.clone());
+                    match dpb
+                        .iter()
+                        .find(|e| e.is_long_term && e.long_term_frame_idx == m.long_term_pic_num)
+                    {
+                        Some(e) => {
+                            pic_num_pred = e.pic_num as i64;
+                            let pos = list
+                                .iter()
+                                .position(|x| Arc::ptr_eq(&x.picture, &e.picture));
+                            match pos {
+                                Some(pos) => Some(pos),
+                                None => {
+                                    let ins = mod_idx.min(list.len());
+                                    list.insert(ins, e.clone());
+                                    continue;
+                                }
+                            }
                         }
-                        rebuild_index(&list, &mut idx_of_pic_num);
+                        None => None,
                     }
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(pos) = found {
+                let entry = list.remove(pos);
+                let ins = mod_idx.min(list.len());
+                list.insert(ins, entry);
             }
+            // No matching entry: leave the list unchanged (conforming
+            // streams always match; crafted ops cannot desync us).
         }
         list
     };
 
     let num0 = (sh.num_ref_idx_l0_active_minus1 as usize + 1).min(32);
     let num1 = (sh.num_ref_idx_l1_active_minus1 as usize + 1).min(32);
-    let e0_full = {
-        let mut e = entries0.clone();
-        e.extend(dpb_from(dpb, &entries0));
-        e
-    };
-    let _ = e0_full;
-    let full0 = apply_mod(&entries0, &sh.ref_list_mod_l0, dpb, cur_pic_num);
-    let full1 = apply_mod(&entries1, &sh.ref_list_mod_l1, dpb, cur_pic_num);
+    let full0 = apply_mod(&entries0, &sh.ref_list_mod_l0, dpb, cur_pic_num, max_frame_num);
+    let full1 = apply_mod(&entries1, &sh.ref_list_mod_l1, dpb, cur_pic_num, max_frame_num);
     // pad/truncate to active counts using the DPB order as filler
     let pad = |mut v: Vec<DpbEntry>, n: usize, dpb: &[DpbEntry]| -> Vec<DpbEntry> {
         v.truncate(n);
@@ -1043,28 +1046,60 @@ pub fn build_ref_lists(
     )
 }
 
-fn dpb_from(_dpb: &[DpbEntry], _have: &[DpbEntry]) -> Vec<DpbEntry> {
-    Vec::new()
-}
-
-fn trim_list(v: Vec<DpbEntry>, _sh: &SliceHeader) -> Vec<DpbEntry> {
-    v
-}
-
-fn rebuild_index(list: &[DpbEntry], map: &mut HashMap<i32, usize>) {
-    map.clear();
-    for (i, e) in list.iter().enumerate() {
-        map.entry(e.pic_num).or_insert(i);
-    }
-}
-
-fn wrap_target(target: i32, _cur_pic_num: i32) -> i32 {
-    target
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ref_list_modification_moves_entries_to_mod_index() {
+        use std::sync::Arc as StdArc;
+        let mk_pic = |poc: i32| {
+            let mut pic = Picture::new(16, 16, 16, 16, 8, 1);
+            pic.poc = poc;
+            StdArc::new(pic)
+        };
+        let entry = |pic_num: i32, poc: i32| DpbEntry {
+            picture: mk_pic(poc),
+            frame_num: pic_num as u32,
+            pic_num,
+            poc,
+            used_for_reference: true,
+            is_long_term: false,
+            long_term_frame_idx: 0,
+            is_idr: pic_num == 0,
+        };
+        // DPB: pic0 (IDR, poc 0) and pic1 (poc 10). CurrPicNum = 2.
+        let dpb = vec![entry(0, 0), entry(1, 10)];
+        let mk_header = |ops: &[(u32, u32)]| -> SliceHeader {
+            let mut sh = SliceHeader::default();
+            sh.slice_type = 0; // P
+            sh.num_ref_idx_l0_active_minus1 = 3; // active = 4 (only 2 refs exist)
+            sh.ref_list_mod_l0 = ops
+                .iter()
+                .map(|&(idc, d)| RefListMod {
+                    idc,
+                    abs_diff_pic_num_minus1: d,
+                    long_term_pic_num: 0,
+                })
+                .collect();
+            sh
+        };
+        // No mods: initial descending-picNum order [pic1, pic0].
+        let sh = mk_header(&[]);
+        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
+        assert_eq!(pocs[0], vec![10, 0]);
+        // Ops (subtract 0), (subtract 15): picNumPred 2->1 (move pic1 to
+        // idx0, unchanged), then 1-16 wraps modulo 16 to 1 (move pic1 to
+        // idx1): final [pic0, pic1]. The old insert-at-0 bug kept [1,0].
+        let sh = mk_header(&[(0, 0), (0, 15)]);
+        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
+        assert_eq!(pocs[0], vec![0, 10]);
+        // Full libx264 fade sequence (subtract 0,15,15,0) ends back at
+        // [pic1, pic0] (frame1 first), as the encoder intends.
+        let sh = mk_header(&[(0, 0), (0, 15), (0, 15), (0, 0)]);
+        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
+        assert_eq!(pocs[0], vec![10, 0]);
+    }
 
     #[test]
     fn poc_lsb_wrap_math() {
