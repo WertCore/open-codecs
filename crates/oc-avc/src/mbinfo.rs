@@ -1,0 +1,92 @@
+//! Per-macroblock metadata retained for prediction availability,
+//! motion-vector prediction and deblocking.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MbKind {
+    Intra,
+    Inter,
+    Skip,
+}
+
+/// Motion parameters of one 4x4 cell (shared by every cell of a partition).
+#[derive(Debug, Clone, Copy)]
+pub struct CellMotion {
+    pub mv0: [i32; 2],
+    pub mv1: [i32; 2],
+    pub ref0: i8,
+    pub ref1: i8,
+    pub used0: bool,
+    pub used1: bool,
+}
+
+impl Default for CellMotion {
+    fn default() -> Self {
+        CellMotion { mv0: [0, 0], mv1: [0, 0], ref0: -1, ref1: -1, used0: false, used1: false }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MbInfo {
+    pub decoded: bool,
+    pub slice_id: u32,
+    pub kind: MbKind,
+    pub skip: bool,
+    pub intra: bool,
+    /// Luma 4x4 intra modes per 4x4 cell (raster within the MB), NxN only.
+    pub intra4_mode: [u8; 16],
+    /// Intra_16x16 luma prediction mode (0..3).
+    pub intra16_mode: u8,
+    pub intra16_luma_cbp: bool,
+    pub intra16_chroma_cbp: u8,
+    /// Chroma intra prediction mode (0..3) for the MB.
+    pub chroma_intra_mode: u8,
+    pub qp: i32,
+    /// Coded-block-pattern luma: bit per 4x4 block in raster order.
+    pub cbp_luma: [bool; 16],
+    /// Coded-block-pattern chroma idc: 0 none, 1 DC only, 2 AC+DC.
+    pub cbp_chroma: u8,
+    pub transform_8x8: bool,
+    /// Transform unit id per 4x4 cell (incremented per coded 8x8/4x4 TU).
+    pub tu_id: [u32; 16],
+    /// Any non-zero coefficient in the cell's luma block.
+    pub coeff_luma: [bool; 16],
+    /// Any non-zero coefficient in the chroma block covering the cell.
+    pub coeff_chroma: [bool; 16],
+    pub motion: [CellMotion; 16],
+    /// Partition size code for deblocking neighbours:
+    /// 0 = 16x16, 1 = 16x8, 2 = 8x16, 3 = NxN (sub-partitions), 4 = intra16, 5 = intraNxN
+    pub part_mode: u8,
+}
+
+impl Default for MbInfo {
+    fn default() -> Self {
+        MbInfo {
+            decoded: false,
+            slice_id: u32::MAX,
+            kind: MbKind::Intra,
+            skip: false,
+            intra: true,
+            intra4_mode: [2; 16],
+            intra16_mode: 0,
+            intra16_luma_cbp: false,
+            intra16_chroma_cbp: 0,
+            chroma_intra_mode: 0,
+            qp: 26,
+            cbp_luma: [false; 16],
+            cbp_chroma: 0,
+            transform_8x8: false,
+            tu_id: [0; 16],
+            coeff_luma: [false; 16],
+            coeff_chroma: [false; 16],
+            motion: [CellMotion::default(); 16],
+            part_mode: 5,
+        }
+    }
+}
+
+pub const PART_16X16: u8 = 0;
+pub const PART_16X8: u8 = 1;
+pub const PART_8X16: u8 = 2;
+pub const PART_NXN: u8 = 3;
+pub const PART_INTRA16: u8 = 4;
+pub const PART_INTRA_NXN: u8 = 5;

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/oc-hevc",
     "crates/oc-hevc-enc",
+    "crates/oc-avc",
     "crates/oc-mp4",
     "crates/oc-mkv",
     "crates/oc-mp3",

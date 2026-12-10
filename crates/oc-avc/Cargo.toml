@@ -1,0 +1,11 @@
+[package]
+name = "oc-avc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free H.264/AVC bitstream parser and decoder (in progress)"
+
+[lib]
+name = "oc_avc"
+path = "src/lib.rs"

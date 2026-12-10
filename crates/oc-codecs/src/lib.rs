@@ -16,11 +16,13 @@
 //! the installer pick the new codec up without being edited.
 
 pub mod av1;
+pub mod avc;
 pub mod hevc;
 pub mod vp8;
 pub mod vp9;
 
 pub use av1::AV1;
+pub use avc::AVC;
 pub use hevc::HEVC;
 pub use vp8::VP8;
 pub use vp9::VP9;
@@ -28,7 +30,7 @@ pub use vp9::VP9;
 use oc_media::Codec;
 
 /// Every codec the build ships, in registration order.
-pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1, &vp9::VP9, &vp8::VP8];
+pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1, &vp9::VP9, &avc::AVC, &vp8::VP8];
 
 /// Every codec the build ships, in registration order.
 pub fn all() -> &'static [&'static dyn Codec] {
@@ -101,6 +103,11 @@ mod tests {
         assert_eq!(
             find_by_fourcc(fourcc(b"VP90")).map(|codec| codec.info().id),
             Some("vp9")
+        );
+        assert_eq!(find("avc").map(|codec| codec.info().id), Some("avc"));
+        assert_eq!(
+            find_by_fourcc(fourcc(b"H264")).map(|codec| codec.info().id),
+            Some("avc")
         );
         assert_eq!(
             find_by_fourcc(fourcc(b"vp09")).map(|codec| codec.info().id),

@@ -15,6 +15,7 @@ name = "occodecs"
 path = "src/bin/occodecs.rs"
 
 [dependencies]
+oc-avc = { path = "../oc-avc" }
 oc-hevc = { path = "../oc-hevc" }
 oc-av1 = { path = "../oc-av1" }
 oc-vp9 = { path = "../oc-vp9" }
