@@ -1146,21 +1146,13 @@ impl Pps {
                     pps.diff_cu_chroma_qp_offset_depth = r.ue()?;
                     let len = r.ue()?.saturating_add(1);
                     for _ in 0..len {
-                        let off = r.se()?;
-                        let diff = r.ue()?;
-                        pps.chroma_qp_offset_list.push((off, diff as i32));
+                        let cb_off = r.se()?;
+                        let cr_off = r.se()?;
+                        pps.chroma_qp_offset_list.push((cb_off, cr_off));
                     }
                 }
                 pps.log2_sao_offset_scale_luma = r.ue()?;
                 pps.log2_sao_offset_scale_chroma = r.ue()?;
-                // Parsed, but not applied yet: reject rather than decode
-                // visibly wrong chroma for a stream that enables them.
-                if pps.cross_component_prediction_enabled {
-                    return Err(Error::Unsupported("cross-component prediction"));
-                }
-                if pps.chroma_qp_offset_list_enabled {
-                    return Err(Error::Unsupported("chroma QP offset list"));
-                }
             }
         }
         Ok(pps)

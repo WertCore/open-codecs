@@ -718,6 +718,9 @@ fn decode_slice(
         ctb_count: n,
         chroma_off_cb: 0,
         chroma_off_cr: 0,
+        cu_chroma_qp_offset_coded: false,
+        res_scale_val: [0, 0],
+        luma_res: None,
         pred_mode: PRED_INTRA,
         part: PART_2NX2N,
         intra_split: false,
@@ -1214,6 +1217,16 @@ struct Dec<'a> {
     ctb_count: usize,
     chroma_off_cb: i32,
     chroma_off_cr: i32,
+    /// Whether this coding unit's chroma QP offset was coded already
+    /// (H.265 7.3.8.15); reset in the coding quadtree at qualifying
+    /// sizes (7.3.8.3).
+    cu_chroma_qp_offset_coded: bool,
+    /// ResScaleVal per chroma component for the current transform
+    /// unit (H.265 7.4.9.12), Cb then Cr.
+    res_scale_val: [i32; 2],
+    /// Luma residual samples of the current transform unit, kept for
+    /// the cross-component residual modification (H.265 8.6.6).
+    luma_res: Option<(usize, usize, u32, Vec<i32>)>,
     pred_mode: u8,
     part: u8,
     intra_split: bool,
@@ -1445,6 +1458,13 @@ impl<'a> Dec<'a> {
         }
         let cb = 1usize << log2_cb;
         let min_log2 = self.sps.log2_min_cb;
+        // H.265 7.3.8.3: at quadtree nodes at least the minimum chroma
+        // QP offset size, the per-CU coded flag resets.
+        if self.sh.cu_chroma_qp_offset_enabled
+            && log2_cb >= self.sps.log2_ctb.saturating_sub(self.pps.diff_cu_chroma_qp_offset_depth)
+        {
+            self.cu_chroma_qp_offset_coded = false;
+        }
         let fully = x0 + cb <= w && y0 + cb <= h;
         let split = if log2_cb > min_log2 {
             if fully {
@@ -1764,16 +1784,18 @@ impl<'a> Dec<'a> {
             if self.pic.chroma_format_idc == 3 {
                 for i in 0..side {
                     for j in 0..side {
-                        let derived = self.chroma_mode_from(modes[2 * i + j]);
+                        let (derived, dm) = self.chroma_mode_from(modes[2 * i + j]);
                         let (px, py) = (x0 + pb * j, y0 + pb * i);
                         self.pic.info.set_chroma_mode(px, py, pb, pb, derived);
+                        self.pic.info.set_chroma_dm(px, py, pb, pb, dm);
                     }
                 }
                 self.intra_chroma = self.pic.info.intra_chroma[self.pic.info.index(x0, y0)];
             } else {
-                let derived = self.chroma_mode_from(modes[0]);
+                let (derived, dm) = self.chroma_mode_from(modes[0]);
                 self.intra_chroma = derived;
                 self.pic.info.set_chroma_mode(x0, y0, 1usize << log2_cb, 1usize << log2_cb, derived);
+                self.pic.info.set_chroma_dm(x0, y0, 1usize << log2_cb, 1usize << log2_cb, dm);
             }
         }
         self.intra_split = split;
@@ -1782,7 +1804,7 @@ impl<'a> Dec<'a> {
     }
 
     /// Decodes `intra_chroma_pred_mode` and maps it to a prediction mode.
-    fn chroma_mode_from(&mut self, luma: u8) -> u8 {
+    fn chroma_mode_from(&mut self, luma: u8) -> (u8, bool) {
         let cm = self.bin(INTRA_CHROMA_PRED);
         let chroma = if cm == 0 {
             4u8
@@ -1800,7 +1822,7 @@ impl<'a> Dec<'a> {
         if self.pic.chroma_format_idc == 2 {
             derived = MAP_CHROMA_422[derived as usize];
         }
-        derived
+        (derived, chroma == 4)
     }
 
     fn mpm_candidates(&self, x0: usize, y0: usize) -> [u8; 3] {
@@ -2324,6 +2346,8 @@ impl<'a> Dec<'a> {
         let n = 1usize << log2_tb;
         self.pic.info.set_tu(x0, y0, n, n, self.next_tu);
         self.next_tu += 1;
+        self.res_scale_val = [0, 0];
+        self.luma_res = None;
         let intra = self.pred_mode == PRED_INTRA;
         if intra {
             // Monochrome slices of a separate-plane picture predict their
@@ -2359,6 +2383,29 @@ impl<'a> Dec<'a> {
                 // other units of the group keep the predicted QP.
                 self.qg_qp = (self.qg_qp + delta + 52 + 2 * bd_off).rem_euclid(range) - bd_off;
                 self.qp_y = self.qg_qp;
+            }
+            // chroma_qp_offset() (7.3.8.15): once per qualifying CU,
+            // between delta_qp and the residuals, when chroma is coded.
+            if (cbf_cb != 0 || cbf_cr != 0)
+                && !self.cu_transquant_bypass
+                && self.sh.cu_chroma_qp_offset_enabled
+                && !self.cu_chroma_qp_offset_coded
+            {
+                self.cu_chroma_qp_offset_coded = true;
+                if self.bin(CU_CHROMA_QP_FLAG) != 0 {
+                    let idx = if self.pps.chroma_qp_offset_list.len() > 1 {
+                        self.read_trunc_unary_ctx(
+                            self.pps.chroma_qp_offset_list.len() as u32 - 1,
+                            CU_CHROMA_QP_IDX,
+                        )
+                    } else {
+                        0
+                    };
+                    if let Some(&(cb, cr)) = self.pps.chroma_qp_offset_list.get(idx as usize) {
+                        self.chroma_off_cb = cb;
+                        self.chroma_off_cr = cr;
+                    }
+                }
             }
             // H.265 7.4.9.11: the scan order follows the intra prediction mode
             // only for intra blocks that are small enough; every inter block uses
@@ -2398,9 +2445,15 @@ impl<'a> Dec<'a> {
             }
             if log2_tb > 2 || self.pic.chroma_format_idc == 3 {
                 let log2_c = log2_tb - self.pic.shift_x(1);
-                self.chroma_unit(x0, y0, log2_c, cbf_cb, cbf_cr, scan_c, intra_mode_c)?;
+                // cross_comp_pred syntax gate (7.3.8.10): CCP enabled,
+                // luma coded, and inter or derived (DM) chroma mode.
+                let ccp = self.pps.cross_component_prediction_enabled
+                    && cbf_luma
+                    && (self.pred_mode == PRED_INTER
+                        || self.pic.info.intra_chroma_dm_at(x0, y0));
+                self.chroma_unit(x0, y0, log2_c, cbf_cb, cbf_cr, scan_c, intra_mode_c, ccp)?;
             } else if blk_idx == 3 {
-                self.chroma_unit(x_base, y_base, 2, cbf_cb, cbf_cr, scan_c, intra_mode_c)?;
+                self.chroma_unit(x_base, y_base, 2, cbf_cb, cbf_cr, scan_c, intra_mode_c, false)?;
             }
             self.pic.info.set_cbf(x0, y0, n, n, cbf_luma, cbf_cb != 0 || cbf_cr != 0);
         } else if intra && !self.mono_slice() {
@@ -2441,6 +2494,27 @@ impl<'a> Dec<'a> {
             value = -value;
         }
         Ok(value)
+    }
+
+    /// Truncated-unary value with every bin in one context (used for
+    /// cu_chroma_qp_offset_idx, Table 9-48).
+    fn read_trunc_unary_ctx(&mut self, cmax: u32, ctx: usize) -> u32 {
+        let mut v = 0u32;
+        while v < cmax && self.bin(ctx) != 0 {
+            v += 1;
+        }
+        v
+    }
+
+    /// log2_res_scale_abs_plus1 for chroma component `c` (0 = Cb,
+    /// 1 = Cr): truncated unary, cMax = 4, bin k in context
+    /// RES_SCALE_ABS + 4*c + k (Tables 9-36/9-48).
+    fn read_log2_res_scale(&mut self, c: usize) -> u32 {
+        let mut v = 0u32;
+        while v < 4 && self.bin(RES_SCALE_ABS + 4 * c + v as usize) != 0 {
+            v += 1;
+        }
+        v
     }
 
     /// True when a transform unit codes two stacked chroma blocks (4:2:2).
@@ -2487,6 +2561,7 @@ impl<'a> Dec<'a> {
         cbf_cr: u8,
         scan: u8,
         mode: u8,
+        ccp: bool,
     ) -> Result<()> {
         let mode = if self.pic.chroma_format_idc == 3 {
             self.pic.info.intra_chroma[self.pic.info.index(x, y)]
@@ -2500,6 +2575,21 @@ impl<'a> Dec<'a> {
         // H.265 7.3.8.9 codes every half of one chroma component before moving
         // on to the next component, so 4:2:2 emits both Cb blocks first.
         for c in 1..3usize {
+            // cross_comp_pred (7.3.8.12) precedes this component's
+            // residual coding in the transform unit.
+            if ccp {
+                let log2r = self.read_log2_res_scale(c - 1);
+                self.res_scale_val[c - 1] = if log2r == 0 {
+                    0
+                } else {
+                    let mag = 1i32 << (log2r - 1);
+                    if self.bin(RES_SCALE_SIGN + (c - 1)) != 0 {
+                        -mag
+                    } else {
+                        mag
+                    }
+                };
+            }
             let cbf = if c == 1 { cbf_cb } else { cbf_cr };
             for h in 0..halves {
                 // 4:2:2 codes two chroma transform blocks stacked vertically.
@@ -2608,6 +2698,24 @@ impl<'a> Dec<'a> {
                 s.push('\n');
             }
             eprintln!("coeff c{} xy{}:{} log2 {} qp {}\n{}", cidx, x, y, log2_tb, qp, s);
+        }
+        if cidx == 0 {
+            self.luma_res = Some((x, y, log2_tb, res.clone()));
+        } else if self.pic.chroma_format_idc == 3 {
+            // H.265 8.6.6: r += (ResScaleVal * rY-scaled) >> 3, scaled
+            // from the luma to the chroma bit depth first.
+            let scale = self.res_scale_val[cidx - 1];
+            if scale != 0 {
+                if let Some((lx, ly, ln, lres)) = &self.luma_res {
+                    if *lx == x && *ly == y && *ln == log2_tb {
+                        let bd_y = self.bit_depth(0) as i32;
+                        for i in 0..res.len() {
+                            let ry = (lres[i] << bd) >> bd_y;
+                            res[i] += (scale * ry) >> 3;
+                        }
+                    }
+                }
+            }
         }
         let (px, py) = (x >> self.pic.shift_x(cidx), y >> self.pic.shift_y(cidx));
         let max = (1i32 << bd) - 1;

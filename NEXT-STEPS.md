@@ -126,15 +126,22 @@ PCM coding unit per picture; `tests/pcm.ps1` checks four variants
 (plain, deblocking on with the loop-filter exemption both ways, and
 8-bit PCM in a 10-bit picture) sample-exactly against FFmpeg.
 
-**1d. PPS extension / range extension. Parsed.** 7.3.2.3.1 is parsed and the
+**1d. PPS extension / range extension. Done.** 7.3.2.3.1 is parsed and the
 parts that change reconstruction are applied (`log2_max_transform_skip_block_size`
 — present in the extension only when transform skip is enabled in the base
 PPS, verified against Kvazaar RExt streams — and the SAO offset scales).
-`cross_component_prediction_enabled` and the chroma
-QP offset list are parsed but not applied, so a PPS that enables either is
-rejected with that flag's name instead of decoding visibly wrong chroma. The
-multilayer, 3D and screen content extensions are rejected by name too: no
-blanket "pps extension" error remains.
+Cross-component residual prediction (7.3.8.12/8.6.6: `log2_res_scale_abs_plus1`
++ sign syntax in the transform unit, `ResScaleVal` modification of chroma
+residuals from the luma residual) and the chroma QP offset list
+(`cu_chroma_qp_offset_flag`/`_idx` in the transform unit, gated by the
+slice-header enabled flag and the `diff_cu_chroma_qp_offset_depth` size
+rule) are implemented. Validated bit-exact against libde265 on hand-built
+streams from `tests/ccp_gen.py` (`tests/ccp.ps1`, 8/8: intra/inter CCP with
+positive and negative scales, CQPO with and without slice chroma qp offsets
+present); FFmpeg 9.1 hevcdec agrees on the CCP variants once the SPS carries
+the FormatRangeExtensions profile, but does not consume the chroma QP
+offset syntax at all. The multilayer, 3D and screen content extensions are
+rejected by name too: no blanket "pps extension" error remains.
 
 **1e. Robustness, not a feature. Done.** `five_minus_max_num_merge_cand = 5`
 leaves no merge candidate, which is a malformed stream, not a missing feature:

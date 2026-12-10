@@ -398,9 +398,10 @@ and keeps RPS entries that only later pictures use.
 
 Features that currently return `Unsupported` rather than decoding wrongly:
 
-* the multilayer, 3D and screen content PPS extensions
-* cross-component prediction and the chroma QP offset list from the PPS range
-  extension: both are parsed, and rejected by name rather than ignored
+* the multilayer, 3D and screen content PPS extensions (the range
+  extension's cross-component residual prediction and chroma QP offset
+  list are implemented; `tests/ccp.ps1` covers them against libde265 —
+  FFmpeg 9.1 hevcdec does not consume the chroma QP offset syntax)
 * AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
 * HEIF: brotli generic compression and `uncC` block packing are rejected

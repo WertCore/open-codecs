@@ -86,6 +86,10 @@ pub struct PicInfo {
     pub skip: Vec<u8>,
     pub intra_luma: Vec<u8>,
     pub intra_chroma: Vec<u8>,
+    /// Whether the cell's chroma mode was signalled as derived from
+    /// luma (intra_chroma_pred_mode == 4), which gates the
+    /// cross-component residual syntax (H.265 7.3.8.10).
+    pub intra_chroma_dm: Vec<u8>,
     pub cbf_luma: Vec<u8>,
     pub cbf_chroma: Vec<u8>,
     pub qp: Vec<i16>,
@@ -123,6 +127,7 @@ impl PicInfo {
             skip: vec![0; n],
             intra_luma: vec![1; n],
             intra_chroma: vec![0; n],
+            intra_chroma_dm: vec![0; n],
             cbf_luma: vec![0; n],
             cbf_chroma: vec![0; n],
             qp: vec![26; n],
@@ -189,6 +194,15 @@ impl PicInfo {
     /// the whole unit while the luma modes stay per prediction block.
     pub fn set_chroma_mode(&mut self, x: usize, y: usize, w: usize, h: usize, mode: u8) {
         self.fill_rect(x, y, w, h, |s, i| s.intra_chroma[i] = mode);
+    }
+
+    pub fn set_chroma_dm(&mut self, x: usize, y: usize, w: usize, h: usize, dm: bool) {
+        let v = dm as u8;
+        self.fill_rect(x, y, w, h, |s, i| s.intra_chroma_dm[i] = v);
+    }
+
+    pub fn intra_chroma_dm_at(&self, x: usize, y: usize) -> bool {
+        self.intra_chroma_dm[self.index(x, y)] != 0
     }
 
     pub fn set_qp(&mut self, x: usize, y: usize, w: usize, h: usize, qp: i16) {

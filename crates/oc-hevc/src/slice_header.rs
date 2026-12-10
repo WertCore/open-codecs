@@ -65,6 +65,7 @@ pub struct SliceHeader {
     pub slice_qp_delta: i32,
     pub slice_cb_qp_offset: i32,
     pub slice_cr_qp_offset: i32,
+    pub cu_chroma_qp_offset_enabled: bool,
     pub deblocking_override: bool,
     pub deblocking_disabled: bool,
     pub beta_offset_div2: i32,
@@ -126,6 +127,7 @@ impl SliceHeader {
             slice_qp_delta: 0,
             slice_cb_qp_offset: 0,
             slice_cr_qp_offset: 0,
+            cu_chroma_qp_offset_enabled: false,
             deblocking_override: false,
             deblocking_disabled: false,
             beta_offset_div2: 0,
@@ -330,6 +332,9 @@ impl SliceHeader {
         if pps.slice_chroma_qp_offsets_present {
             h.slice_cb_qp_offset = r.se()?;
             h.slice_cr_qp_offset = r.se()?;
+        }
+        if pps.chroma_qp_offset_list_enabled {
+            h.cu_chroma_qp_offset_enabled = r.flag()?;
         }
         h.deblocking_disabled = pps.deblocking_filter_disabled;
         h.beta_offset_div2 = pps.beta_offset_div2;
