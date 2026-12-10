@@ -610,16 +610,16 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
     }
     println!();
     println!("=== CONTAINER ===");
-    field("doctype", &movie.doc_type);
-    field("timestamp scale", &format!("{} ns", movie.timestamp_scale_ns));
-    match movie.duration_ns {
+    field("doctype", movie.doc_type());
+    field("timestamp scale", &format!("{} ns", movie.timestamp_scale_ns()));
+    match movie.duration_ns() {
         Some(d) => field("duration", &format!("{:.3} s", d / 1e9)),
         None => field("duration", "unknown"),
     }
-    field("tracks", &movie.tracks.len().to_string());
-    field("cues", &movie.cues.len().to_string());
+    field("tracks", &movie.tracks().len().to_string());
+    field("cues", &movie.cues().len().to_string());
     println!();
-    for (i, track) in movie.tracks.iter().enumerate() {
+    for (i, track) in movie.tracks().iter().enumerate() {
         let kind = match track.kind {
             oc_mkv::TrackKind::Video => "video",
             oc_mkv::TrackKind::Audio => "audio",
@@ -647,8 +647,8 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
                 ),
             );
         }
-        let samples: Vec<&oc_mkv::Sample> = movie
-            .samples
+        let samples: Vec<&oc_mkv::Sample<'_>> = movie
+            .samples()
             .iter()
             .filter(|s| s.track == i)
             .collect();

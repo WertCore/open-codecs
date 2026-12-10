@@ -430,11 +430,42 @@ impl OwnedMovie {
     }
 }
 
-impl std::ops::Deref for OwnedMovie {
-    type Target = Movie<'static>;
-
-    fn deref(&self) -> &Movie<'static> {
-        &self.movie
+// NOTE: there is deliberately no Deref to Movie<'static>: Sample is
+// Copy and Track is Clone, so 'static slices could escape this
+// struct and dangle after drop.  Every accessor instead returns
+// views whose lifetime is bound to &self, which keeps the internal
+// 'static storage sound: no reference to the buffer can outlive
+// the owner through safe code.
+impl OwnedMovie {
+    pub fn tracks(&self) -> &[Track<'_>] {
+        &self.movie.tracks
+    }
+    pub fn samples(&self) -> &[Sample<'_>] {
+        &self.movie.samples
+    }
+    pub fn cues(&self) -> &[CuePoint] {
+        &self.movie.cues
+    }
+    pub fn doc_type(&self) -> &str {
+        &self.movie.doc_type
+    }
+    pub fn timestamp_scale_ns(&self) -> u64 {
+        self.movie.timestamp_scale_ns
+    }
+    pub fn duration_ns(&self) -> Option<f64> {
+        self.movie.duration_ns
+    }
+    pub fn video_track(&self) -> Option<&Track<'_>> {
+        self.movie.video_track()
+    }
+    pub fn audio_track(&self) -> Option<&Track<'_>> {
+        self.movie.audio_track()
+    }
+    pub fn track_index(&self, number: u64) -> Option<usize> {
+        self.movie.track_index(number)
+    }
+    pub fn sample_at_or_after(&self, track: usize, pts_ns: i64) -> Option<usize> {
+        self.movie.sample_at_or_after(track, pts_ns)
     }
 }
 
@@ -1268,7 +1299,7 @@ mod tests {
     fn owned_movie_open_file_round_trips() {
         let data = sample_file();
         let owned = OwnedMovie::open(data.clone()).unwrap();
-        assert_eq!(owned.tracks.len(), 2);
+        assert_eq!(owned.tracks().len(), 2);
         assert_eq!(owned.video_track().unwrap().codec_id, "V_MPEGH/ISO/HEVC");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/mkv_owned_test");
@@ -1276,7 +1307,7 @@ mod tests {
         let path = dir.join("owned.mkv");
         std::fs::write(&path, &data).unwrap();
         let from_file = OwnedMovie::open_file(path.to_str().unwrap()).unwrap();
-        assert_eq!(from_file.tracks.len(), 2);
+        assert_eq!(from_file.tracks().len(), 2);
         assert_eq!(from_file.audio_track().unwrap().sample_rate, 48000.0);
         let _ = std::fs::remove_file(&path);
     }
