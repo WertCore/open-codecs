@@ -83,14 +83,6 @@ Testing needs the reference tools and generated clips described in
 - **[Brand & assets](assets/README.md)** — logo, palette, banners and how to
   use them; also where to upload the GitHub social-preview image.
 
-## Contributors
-
-Everybody who has landed code in this repository (generated
-dynamically from GitHub's contributor data, so it stays current on
-its own):
-
-<a href="https://github.com/WertCore/open-codecs/graphs/contributors"><img src="https://contrib.rocks/image?repo=WertCore/open-codecs&columns=4" alt="Open-Codecs contributors" /></a>
-
 ## License
 
 Code is dual-licensed under **MIT OR Apache-2.0** — see
@@ -98,3 +90,11 @@ Code is dual-licensed under **MIT OR Apache-2.0** — see
 
 Brand assets under [`assets/`](assets/README.md) are licensed under
 **CC BY 4.0** (see the assets README for attribution).
+
+## Contributors
+
+Everybody who has landed code in this repository (generated
+dynamically from GitHub's contributor data, so it stays current on
+its own):
+
+<a href="https://github.com/WertCore/open-codecs/graphs/contributors"><img src="https://contrib.rocks/image?repo=WertCore/open-codecs&columns=4" width="240" alt="Open-Codecs contributors" /></a>
