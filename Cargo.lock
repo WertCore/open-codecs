@@ -33,6 +33,7 @@ dependencies = [
  "oc-hevc",
  "oc-media",
  "oc-mp4",
+ "oc-vp8",
  "oc-vp9",
 ]
 
@@ -99,6 +100,10 @@ version = "0.1.0"
 dependencies = [
  "oc-hevc",
 ]
+
+[[package]]
+name = "oc-vp8"
+version = "0.1.0"
 
 [[package]]
 name = "oc-vp9"
