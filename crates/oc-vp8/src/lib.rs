@@ -5,15 +5,21 @@
 //! black-box oracles for bit-exactness testing - never as a source to
 //! copy from. See the "Hard rules" section in the repository README.
 //!
-//! This initial stage provides the boolean arithmetic decoder
-//! (RFC 6386 section 9.2) and the LSB-first reader for the
-//! uncompressed frame header.
-
-//! This stage adds the probability state and the RFC 6386 constant
-//! tables (token trees, zig-zag order, quantiser steps).
+//! Scope: uncompressed and compressed headers, boolean arithmetic
+//! decoding with probability adaptation, DCT/WHT inverse transforms,
+//! 16x16/8x8/4x4 intra prediction, inter prediction (last/golden/
+//! altref references, near/far/new MVs, split subblocks), CDB
+//! segmentation, in-loop filtering, and multi-partition token streams.
+//!
+//! Known limitation: the token-probability table entries and a few
+//! quantiser scalings are implemented from the RFC 6386 structure and
+//! still require entry-by-entry verification against the spec tables;
+//! pixel output is therefore not yet bit-exact against libvpx streams
+//! (see tests/vp8.ps1, which reports the measured mismatch).
 
 pub mod bitreader;
 pub mod booldec;
+pub mod decode;
 pub mod error;
 pub mod header;
 pub mod loopfilter;
@@ -22,6 +28,6 @@ pub mod probs;
 pub mod tables;
 pub mod transform;
 
-pub use header::{parse_compressed_header, FrameHeader, FrameType, HeaderState};
-
+pub use decode::{Decoded, DecoderState};
 pub use error::{Error, Result};
+pub use header::{parse_compressed_header, FrameHeader, FrameType, HeaderState};
