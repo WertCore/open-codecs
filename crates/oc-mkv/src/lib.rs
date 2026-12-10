@@ -769,16 +769,30 @@ fn parse_block<'a>(
         // Fixed-size lacing already accounted for every frame; the
         // others leave the last frame as the remainder.
         if frame_sizes.len() < count {
-            let used: usize = frame_sizes.iter().sum();
-            let rest = payload.len().saturating_sub(cursor + used);
+            let Some(used) = frame_sizes
+                .iter()
+                .try_fold(0usize, |a, &sz| a.checked_add(sz))
+            else {
+                return;
+            };
+            let rest = cursor
+                .checked_add(used)
+                .map(|u| payload.len().saturating_sub(u))
+                .unwrap_or(0);
             frame_sizes.push(rest);
         }
     }
 
     // Validate the whole block before emitting anything, so a
     // malformed lace header cannot leave partial samples behind.
-    let total: usize = frame_sizes.iter().sum();
-    if cursor + total > payload.len() {
+    // (Checked arithmetic: hostile lace sizes can overflow usize.)
+    let Some(total) = frame_sizes
+        .iter()
+        .try_fold(0usize, |a, &sz| a.checked_add(sz))
+    else {
+        return;
+    };
+    if cursor.checked_add(total).map_or(true, |end| end > payload.len()) {
         return;
     }
 
@@ -1152,6 +1166,24 @@ mod tests {
         assert_eq!(m.samples[1].data, b"BBB");
         assert_eq!(m.samples[2].data, b"CCC");
         assert!(m.samples.iter().all(|s| s.keyframe));
+    }
+
+    #[test]
+    fn ebml_lacing_huge_sizes_do_not_overflow() {
+        // EBML lacing with count=255, first size 2^56-1 and maximal
+        // positive deltas: the lace-size sum overflows usize in the
+        // old code (debug panic / release wrap).  The block must be
+        // dropped whole, with no samples emitted.
+        let mut data = ebml_header_elem();
+        let mut block = vec![0x81u8, 0, 0, 0x86, 254]; // track 1, EBML lacing
+        block.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        for _ in 0..253 {
+            block.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        let cluster = cluster_elem(&[elem(&[0xA3], &block)]);
+        data.extend_from_slice(&segment_elem(&[tracks_elem(1), cluster]));
+        let m = Movie::open(&data).unwrap();
+        assert!(m.samples.is_empty());
     }
 
     #[test]
