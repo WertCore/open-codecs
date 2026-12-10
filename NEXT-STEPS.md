@@ -324,7 +324,13 @@ TimestampScale-based presentation timestamps, and a sample API mirroring
 `ocav1decode` and `ocaudio` (AAC/MP3), selected by EBML magic bytes.
 `tests/mkv.ps1` generates MKVs with FFmpeg (HEVC/VP9/AV1/AAC/MP3) and checks
 our decoders against FFmpeg's decode (video bit-identical; audio aligned
-past encoder delay). Cues/SeekHead are skipped; there is no Matroska muxer.
+past encoder delay). Follow-ups since: per-lace timestamps and the
+Discardable flag, multiple Segments and Tracks-after-Cluster handling,
+CRC-32 verification (little-endian element values), a mutation-fuzz
+regression test (found and fixed saturating timestamp arithmetic), a Cues
+index with seek-by-time helper, path-based `OwnedMovie::open_file`,
+`ocprobe` MKV listings, and a minimal muxer (`oc_mkv::mux`, one cluster per
+sample + keyframe cues) whose output FFmpeg decodes bit-identically.
 
 New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
