@@ -4,8 +4,10 @@
 //! an MP4 file when the output name ends in `.mp4`.
 //! First frame IDR (all-intra), then an I-B-B-P GOP: P anchors with
 //! fractional-pel motion estimation, merge/skip and AMVP, B frames
-//! bi-predicted from neighbouring anchors; 64x64 CTUs, 32x32 luma /
-//! 16x16 chroma transform units with coded residuals.
+//! bi-predicted from neighbouring anchors; 64x64 CTUs, transform
+//! units split 32->16->8 with coded residuals.  The encoder is
+//! flushed with `finish()` after the last input frame so buffered
+//! trailing B frames are emitted (as chained P slices).
 
 use oc_hevc_enc::{Config, SequenceEncoder};
 use std::io::{Read, Write};

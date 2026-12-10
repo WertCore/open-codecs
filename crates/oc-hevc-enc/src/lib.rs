@@ -6,13 +6,13 @@
 //! an I-B-B-P GOP with bi-predictive B slices.
 //! Parameter sets, slice header and
 //! CU/transform-tree syntax written with a CABAC encoder built from
-//! the same clause-9.3 tables the decoder uses.  Each 32x32 luma /
-//! 16x16 chroma transform unit runs the decoder's own intra prediction
-//! (MPM 0) on the encoder's reconstruction picture, forward-transforms
-//! and quantizes the residual, codes the levels with the full
-//! residual syntax, and rebuilds the block with the decoder's inverse
-//! transform — so FFmpeg, libde265 and our decoder all accept the
-//! stream and agree on it sample for sample.
+//! the same clause-9.3 tables the decoder uses.  Each transform unit
+//! (32x32 luma / 16x16 chroma quadtree roots, split down to 8x8) runs
+//! the decoder's own prediction on the encoder's reconstruction
+//! picture, forward-transforms and quantizes the residual, codes the
+//! levels with the full residual syntax, and rebuilds the block with
+//! the decoder's inverse transform — so FFmpeg, libde265 and our
+//! decoder all accept the stream and agree on it sample for sample.
 
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
@@ -317,8 +317,8 @@ fn vps_nal() -> Vec<u8> {
     w.u(0xffff, 16); // vps_reserved_ffff_16bits
     write_ptl(&mut w);
     w.flag(false); // vps_sub_layer_ordering_info_present_flag
-    w.ue(0); // vps_max_dec_pic_buffering_minus1 (highest sub-layer only)
-    w.ue(0); // vps_max_num_reorder_pics
+    w.ue(5); // vps_max_dec_pic_buffering_minus1 (mirrors the SPS)
+    w.ue(2); // vps_max_num_reorder_pics (mirrors the SPS)
     w.ue(0); // vps_max_latency_increase_plus1
     w.u(0, 6); // vps_max_layer_id
     w.ue(0); // vps_num_layer_sets_minus1
@@ -1961,6 +1961,7 @@ fn slice_nal_intra(cfg: &Config, yuv: &[u8]) -> (Vec<u8>, RefPic) {
             }
             enc.encode_bin(INTRA_CHROMA_PRED, 0); // derived from luma
             pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+            pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
             pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
             emit_cu_trees(
                 &mut enc, &mut pic, &orig, x0, y0, Pred::Intra(mode), None, cfg, qp_c, &invs,
@@ -2328,6 +2329,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                 let mvd = [mv[0] - amvp[mvp_idx][0], mv[1] - amvp[mvp_idx][1]];
                 encode_mvd(&mut enc, mvd);
                 enc.encode_bin(MVP_LX, mvp_idx as u32);
+                pic.info.set_skip(x0, y0, 64, 64, false);
                 pic.info.set_motion(
                     x0,
                     y0,
@@ -2358,6 +2360,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                 enc.encode_bin(INTRA_CHROMA_PRED, 0);
                 pic.info.set_skip(x0, y0, 64, 64, false);
                 pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+                pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
                 (Pred::Intra(mode), None, true)
             };
             pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
@@ -2530,7 +2533,6 @@ fn slice_nal_b(
                     choice = ch;
                 }
             }
-            let _ = best;
 
             match choice {
                 BChoice::Merge(idx) => {
@@ -2668,6 +2670,7 @@ fn slice_nal_b(
                     }
                     enc.encode_bin(INTRA_CHROMA_PRED, 0);
                     pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+                    pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
                     pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
                     emit_cu_trees(
                         &mut enc, &mut pic, &orig, x0, y0, Pred::Intra(mode), None, cfg, qp_c, &invs,
@@ -2751,7 +2754,10 @@ impl SequenceEncoder {
     }
 
     /// Flushes trailing buffered B frames as P slices (each chaining
-    /// off the previous reconstruction), in display order.
+    /// off the previous reconstruction), in display order.  This is
+    /// not terminal: encoding may continue afterwards, with POCs and
+    /// the anchor chain simply continuing (a second `finish()` with
+    /// nothing pending returns empty bytes).
     pub fn finish(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let pending = std::mem::take(&mut self.pending);
@@ -2910,10 +2916,15 @@ mod tests {
 
     #[test]
     fn gop_b_frames_decode_in_display_order() {
-        // Seven frames of a translating textured block (I B B P B B P
-        // in decode order): every B frame must be bi-predictable from
-        // its anchors, the decoded sequence must come back in display
-        // order, and each frame must track the moving block.
+        // Seven frames (decode order I P B B P B B) with per-frame
+        // distinct content: a global luma offset per frame plus a
+        // block translating 8 px/frame.  Assertions are order-
+        // discriminating by construction: POCs must be 0..7 in
+        // output order, slice types in decode order must be exactly
+        // I,P,B,B,P,B,B, and every picture must be closer (MAE) to
+        // its own source frame than to any other frame's source.
+        // (Mutation-checked during review: B-as-P coding and swapped
+        // B POC labels both fail these assertions.)
         let cfg = Config {
             width: 128,
             height: 64,
@@ -2923,17 +2934,17 @@ mod tests {
             let mut yuv = vec![0u8; 128 * 64 * 3 / 2];
             for y in 0..64 {
                 for x in 0..128 {
-                    yuv[y * 128 + x] = (60 + (x * 5 + y * 3) % 110) as u8;
+                    yuv[y * 128 + x] = (60 + (x * 5 + y * 3) % 110 + step * 7) as u8;
                 }
             }
-            let dx = step * 4;
+            let dx = step * 8;
             for y in 0..24 {
                 for x in 0..24 {
                     yuv[(20 + y) * 128 + 8 + dx + x] = 210;
                 }
             }
             for i in 128 * 64..yuv.len() {
-                yuv[i] = 120;
+                yuv[i] = (100 + step * 7) as u8;
             }
             yuv
         };
@@ -2943,18 +2954,45 @@ mod tests {
             stream.extend_from_slice(&enc.encode_frame(&make(f)).unwrap());
         }
         stream.extend_from_slice(&enc.finish().unwrap());
+        // Slice types in decode order, parsed with the shared header
+        // parser (independent of pixel reconstruction).
+        let nals = oc_hevc::nal::split_annex_b(&stream);
+        let sps_nal = nals.iter().find(|n| !n.is_empty() && (n[0] >> 1) & 0x3f == 33).unwrap();
+        let pps_nal = nals.iter().find(|n| !n.is_empty() && (n[0] >> 1) & 0x3f == 34).unwrap();
+        let sps = oc_hevc::param::Sps::parse_nal(sps_nal).unwrap();
+        let pps = oc_hevc::param::Pps::parse_nal(pps_nal).unwrap();
+        let mut letters = String::new();
+        for nal in &nals {
+            if !nal.is_empty() && matches!((nal[0] >> 1) & 0x3f, 1 | 19) {
+                let hdr = oc_hevc::slice_header::SliceHeader::parse(nal, &sps, &pps, 2).unwrap();
+                letters.push(hdr.slice_type.letter());
+            }
+        }
+        assert_eq!(letters, "IPBBPBB", "decode-order slice types");
         let mut dec = oc_hevc::Decoder::new();
         let pics = dec.decode_annex_b(&stream).unwrap();
         assert_eq!(pics.len(), 7, "expected 7 pictures in display order");
-        for (f, pic) in pics.iter().enumerate() {
-            let src = make(f);
-            let mae = pic.y.data
+        let mae_to = |pic: &oc_hevc::picture::Picture, src: &[u8]| -> i64 {
+            pic.y.data
                 .iter()
                 .zip(src[..128 * 64].iter())
                 .map(|(a, b)| (*a as i64 - *b as i64).abs())
                 .sum::<i64>()
-                / (128 * 64) as i64;
-            assert!(mae < 10, "frame {f} mae {mae} too large");
+                / (128 * 64) as i64
+        };
+        for (f, pic) in pics.iter().enumerate() {
+            assert_eq!(pic.poc, f as i32, "picture {f} poc");
+            let own = mae_to(pic, &make(f));
+            assert!(own < 10, "frame {f} mae {own} too large");
+            for g in 0..7 {
+                if g != f {
+                    let other = mae_to(pic, &make(g));
+                    assert!(
+                        own < other,
+                        "frame {f} closer to source {g} ({other}) than own ({own}): order not discriminated"
+                    );
+                }
+            }
         }
     }
 
@@ -3013,12 +3051,48 @@ mod tests {
     }
 
     #[test]
-    fn static_second_frame_is_cheap_and_exact() {
-        // Identical consecutive frames: the P slice should code almost
-        // every CU as merge/skip against the zero or neighbour MV, so
-        // the frame is far smaller than an intra coding and decodes
-        // (near-)identical to its input.  Exercises cu_skip context
-        // increments and merge_idx emission on the decoder side too.
+    fn estimate_motion_refines_to_fractional_pel() {
+        // Direct gate on the quarter-sample ME refinement: the
+        // original is the reference ramp shifted by half a sample, so
+        // the winner must be mv=(2,0) quarter units with SAD far
+        // below the best integer displacement.  (Disabling the
+        // refinement loop fails this test.)
+        // Hash texture (sharp autocorrelation, no equivalent-shift
+        // degeneracies); the original is its exact half-sample
+        // shift, produced with the filtered prediction itself (the
+        // taps are gated independently by the spec-tap test).
+        let mut refl = vec![0u16; 64 * 64];
+        let mut seed = 0x9e3779b9u32;
+        for v in refl.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((seed >> 16) % 200) as u16;
+        }
+        let chroma = vec![128u16; 32 * 32];
+        let origc = vec![128u8; 32 * 32];
+        let rp = RefPic {
+            planes: [refl, chroma.clone(), chroma],
+            pw: [64, 32, 32],
+            ph: [64, 32, 32],
+        };
+        let shifted = mc_plane14(&rp, 0, 0, 0, 64, 64, [2, 0]);
+        let origl: Vec<u8> = shifted.iter().map(|&v| mc_round14(v) as u8).collect();
+        let orig: [(&[u8], usize); 3] = [(&origl, 64), (&origc, 32), (&origc, 32)];
+        let (mvx, mvy, sad) = estimate_motion(&orig, &rp, 0, 0);
+        let sad_int = block_sad_frac(&orig, &rp, 0, 0, [0, 0]);
+        assert_eq!((mvx, mvy), (2, 0), "fractional winner");
+        assert_eq!(sad, 0, "half-shifted original must match exactly");
+        assert!(sad_int > 0);
+    }
+
+    #[test]
+    fn static_second_frame_is_coded_as_skip() {
+        // Second frame is bit-identical to the first frame's
+        // reconstruction, so the zero-MV merge prediction is exact
+        // and every CU must be coded as skip (residual all zero).
+        // Asserted on the decoder's per-cell skip flags, which the
+        // pre-skip explicit path (and a forced-non-skip mutation)
+        // cannot satisfy.  A third identical frame then exercises
+        // skip-after-skip neighbour contexts.
         let cfg = Config {
             width: 128,
             height: 128,
@@ -3035,36 +3109,40 @@ mod tests {
         }
         let mut enc = SequenceEncoder::new(cfg);
         let mut stream = enc.encode_frame(&yuv).unwrap();
-        let p_bytes = enc.encode_frame(&yuv).unwrap();
-        let p_bytes = [p_bytes, enc.finish().unwrap()].concat();
+        // Decode the IDR to obtain the exact reconstruction the
+        // encoder will predict from, and feed that back as frame 1.
+        let mut dec0 = oc_hevc::Decoder::new();
+        let idr = dec0.decode_annex_b(&stream).unwrap();
+        assert_eq!(idr.len(), 1);
+        let mut f1 = vec![0u8; 128 * 128 * 3 / 2];
+        for (dst, src) in f1.iter_mut().zip(
+            idr[0].y.data[..128 * 128]
+                .iter()
+                .chain(idr[0].u.data[..64 * 64].iter())
+                .chain(idr[0].v.data[..64 * 64].iter()),
+        ) {
+            *dst = *src as u8;
+        }
+        let mut p_bytes = enc.encode_frame(&f1).unwrap();
+        p_bytes.extend_from_slice(&enc.finish().unwrap());
         stream.extend_from_slice(&p_bytes);
-        let intra_alone = encode_picture(&cfg, &yuv).unwrap().len();
-        assert!(
-            p_bytes.len() * 4 < intra_alone,
-            "static P frame {} bytes not far below intra {} bytes",
-            p_bytes.len(),
-            intra_alone
-        );
         let mut dec = oc_hevc::Decoder::new();
         let pics = dec.decode_annex_b(&stream).unwrap();
         assert_eq!(pics.len(), 2);
-        let mae = |pic: &oc_hevc::picture::Picture, src: &[u8]| -> i64 {
-            pic.y.data
-                .iter()
-                .zip(src[..128 * 128].iter())
-                .map(|(a, b)| (*a as i64 - *b as i64).abs())
-                .sum::<i64>()
-                / (128 * 128) as i64
-        };
-        assert!(mae(&pics[1], &yuv) < 8, "static P frame drifted");
-        // a third static frame (flushed as a trailing P) exercises
-        // skip-after-skip neighbours
-        let mut p3 = enc.encode_frame(&yuv).unwrap();
+        assert!(
+            pics[1].info.skip.iter().all(|&s| s == 1),
+            "second identical-to-recon frame must be all-skip"
+        );
+        assert_eq!(pics[1].y.data, idr[0].y.data, "skip frame must reconstruct exactly");
+        // Third frame: same again (trailing P flush; skip neighbours).
+        let mut p3 = enc.encode_frame(&f1).unwrap();
         p3.extend_from_slice(&enc.finish().unwrap());
-        stream.extend_from_slice(&p3);
-        let pics = dec.decode_annex_b(&p3).unwrap();
-        assert_eq!(pics.len(), 1);
-        assert!(mae(&pics[0], &yuv) < 8, "third static frame drifted");
+        let pics3 = dec.decode_annex_b(&p3).unwrap();
+        assert_eq!(pics3.len(), 1);
+        assert!(
+            pics3[0].info.skip.iter().all(|&s| s == 1),
+            "third identical-to-recon frame must be all-skip"
+        );
     }
 
     #[test]

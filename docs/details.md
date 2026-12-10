@@ -414,7 +414,7 @@ Features that currently return `Unsupported` rather than decoding wrongly:
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 
-Also missing: an encoder and a GPU backend. The two remaining hot spots,
+Also missing: a GPU backend. The two remaining hot spots,
 intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
 (intra gated to blocks of 16+ samples where chunk dispatch measured
 neutral-to-slower below that), and on the 4K Main 10 clip below parsing and
