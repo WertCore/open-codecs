@@ -19,11 +19,7 @@ static INFO: CodecInfo = CodecInfo {
         0x7e, 0x41, 0x9c, 0x28, 0x53, 0xb6, 0x4d, 0x03, 0x8f, 0xd2, 0x17, 0x6a, 0xc4, 0x05,
         0x92, 0x3b,
     ],
-    // Note: `vp08` is already claimed by the VP9 adapter's fourcc list;
-    // the registry requires each fourcc to be claimed exactly once, so
-    // VP8 registers only its DirectShow fourcc here. The `ocvp8decode`
-    // CLI accepts `vp08` MP4 tracks directly.
-    fourccs: &[fourcc(b"VP80")],
+    fourccs: &[fourcc(b"VP80"), fourcc(b"vp08")],
     extensions: &[".vp8", ".ivf"],
 };
 
@@ -150,5 +146,17 @@ mod tests {
         assert!(config.parameter_sets.is_empty());
         assert_eq!(config.bit_depth, Some(8));
         assert_eq!(config.length_size, 0);
+    }
+
+    #[test]
+    fn registry_resolves_vp08_to_vp8() {
+        // `vp08` is VP8's ISO-BMFF tag (moved here from the VP9
+        // adapter's list, where it was mis-claimed).
+        let found = crate::find_by_fourcc(fourcc(b"vp08")).expect("vp08 resolves");
+        assert_eq!(found.info().id, "vp8");
+        let found = crate::find_by_fourcc(fourcc(b"VP80")).expect("VP80 resolves");
+        assert_eq!(found.info().id, "vp8");
+        let found = crate::find_by_fourcc(fourcc(b"vp09")).expect("vp09 resolves");
+        assert_eq!(found.info().id, "vp9");
     }
 }
