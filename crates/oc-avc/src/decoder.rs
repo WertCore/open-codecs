@@ -589,7 +589,7 @@ impl Decoder {
                 if header.nal_unit_type == nal::NAL_SLICE_IDR {
                     0
                 } else {
-                    let temp = self.frame_num_offset_for(sh.frame_num) + sh.frame_num as i32;
+                    let temp = self.frame_num_offset_for(sh.frame_num, sps.max_frame_num() as i32) + sh.frame_num as i32;
                     if header.nal_ref_idc != 0 {
                         2 * temp
                     } else {
@@ -601,26 +601,15 @@ impl Decoder {
         }
     }
 
-    fn frame_num_offset_for(&self, frame_num: u32) -> i32 {
+    fn frame_num_offset_for(&self, frame_num: u32, max_frame_num: i32) -> i32 {
         // Offset to add to frame_num to unwrap it relative to the previous
-        // reference picture (H.264 8.2.5.3-style). Uses stored state only
-        // when the candidate would wrap.
+        // reference picture (H.264 8.2.5.3-style), using the current
+        // picture's own SPS MaxFrameNum (never an arbitrary stored SPS).
         if self.has_prev_ref && frame_num < self.prev_ref_frame_num {
-            self.prev_ref_frame_num_offset + self.cur_max_frame_num()
+            self.prev_ref_frame_num_offset + max_frame_num
         } else {
             self.prev_ref_frame_num_offset
         }
-    }
-
-    fn cur_max_frame_num(&self) -> i32 {
-        // The SPS in force for the picture being started; falls back to
-        // the first stored SPS (only one is live in practice).
-        self.params
-            .sps
-            .values()
-            .next()
-            .map(|s| s.max_frame_num() as i32)
-            .unwrap_or(16)
     }
 
     fn start_picture(
@@ -734,7 +723,11 @@ impl Decoder {
                 }
             }
             self.apply_mmco(&cur);
-            self.sliding_window(&cur.sps);
+            // Sliding-window marking applies only when the picture
+            // carries no adaptive reference-picture marking (8.4.3.2).
+            if !cur.first_slice.adaptive_ref_pic_marking_mode_flag {
+                self.sliding_window(&cur.sps);
+            }
         }
         // Emit the oldest displayed picture when an IDR starts a new CRA-like
         // boundary: callers flush at stream end; here we return the picture

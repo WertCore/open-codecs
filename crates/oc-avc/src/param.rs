@@ -204,7 +204,7 @@ impl Sps {
             return Err(Error::InvalidParameterSet("picture size too large"));
         }
         let frame_mbs_only_flag = r.flag()?;
-        let mut mb_adaptive = false;
+        let mb_adaptive = false;
         if !frame_mbs_only_flag {
             let _ = r.flag()?;
             return Err(Error::Unsupported("interlaced sequence (frame_mbs_only_flag=0)"));
@@ -308,14 +308,10 @@ impl Pps {
             if scaling_present {
                 return Err(Error::Unsupported("PPS pic_scaling_list_present (custom scaling lists)"));
             }
-            // second_chroma_qp_index_offset is present when there is more
-            // RBSP data with scaling lists in the syntax table; encoders
-            // that signal transform_8x8_mode_flag write it after the
-            // scaling flag. Only consume it when bits remain beyond the
-            // trailing stop bit.
-            if r.more_rbsp_data() {
-                second = r.se()?;
-            }
+            // second_chroma_qp_index_offset is present only when
+            // pic_scaling_list_present_flag is set (handled by the
+            // rejection above), so it remains 0 in accepted streams.
+            let _ = &mut second;
         }
         Ok(Pps {
             pps_id,
@@ -339,8 +335,16 @@ impl Pps {
         })
     }
 
-    pub fn chroma_qp_index_offset_for(&self, _comp: usize) -> i32 {
-        self.chroma_qp_index_offset
+    pub fn chroma_qp_index_offset_for(&self, comp: usize) -> i32 {
+        // comp 2 (Cr) uses the second offset when present; it is only
+        // signalled together with scaling lists (rejected above), so
+        // accepted streams always take the common offset here. Wiring
+        // for chroma residuals lands with those tables.
+        if comp == 2 {
+            self.second_chroma_qp_index_offset
+        } else {
+            self.chroma_qp_index_offset
+        }
     }
 }
 

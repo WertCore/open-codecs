@@ -220,7 +220,7 @@ pub const MF4: [[i32; 3]; 6] = [
 
 pub fn mf4(qp: i32, x: usize, y: usize) -> i32 {
     let r = ((qp % 6) + 6) % 6;
-    let cat = match ((x & 1) + (y & 1)) {
+    let cat = match (x & 1) + (y & 1) {
         0 => 0,
         2 => 2,
         _ => 1,

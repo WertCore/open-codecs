@@ -370,30 +370,6 @@ fn decode_skip_mb(
     Ok(())
 }
 
-/// Write an inter-predicted luma block (no residual) into the picture.
-fn write_inter_block(
-    cur: &mut CurrentPicture,
-    _mb_idx: usize,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    samples: &[i32],
-    _pred: &[i32],
-    _residual: Option<&[i32]>,
-    _weighted: Option<(&SliceHeader, usize, i8)>,
-) {
-    for yy in 0..h {
-        for xx in 0..w {
-            let px = x + xx;
-            let py = y + yy;
-            if px < cur.picture.width && py < cur.picture.height {
-                cur.picture.y.set(px, py, clip_sample(samples[yy * w + xx]));
-            }
-        }
-    }
-}
-
 fn decode_one_mb(
     dec: &mut Decoder,
     sh: &SliceHeader,
@@ -404,32 +380,15 @@ fn decode_one_mb(
     debug: bool,
 ) -> Result<()> {
     // --- mb_type ---
-    enum MbType {
-        NxNIntra,
-        Intra16 { pred: u8, cbp_chroma: u8 },
-        P16x16,
-        P16x8,
-        P8x16,
-        P8x8,
-        PL0_8x8,
-        PSkip,
-        BDirect16,
-        B16x16 { l0: bool, l1: bool },
-        B16x8 { l0a: u8, l1a: u8 }, // encoded below in partition lists
-        B8x16 { l0a: u8, l1a: u8 },
-        B8x8,
-        BSkip,
-    }
     let slice_type = sh.slice_type;
     let mut partitions: Vec<Partition> = Vec::new();
     let mut is_intra = false;
-    let mut is_nxn = false;
+    let is_nxn = false; // NxN rejected at mb_type (see below)
     let mut intra16_pred: u8 = 0;
     let mut intra16_cbp_chroma: u8 = 0;
     let mut mb_kind = MbKind::Intra;
     let mut direct16 = false;
     let mut pred_already_read = false;
-    let mut b_lists: Vec<(bool, bool)> = Vec::new(); // per 16x8/8x16 partition (l0,l1)
 
     let cur0 = dec.current().ok_or(Error::Invalid("no current picture"))?;
     let width_mbs = cur0.width_mbs;
@@ -502,7 +461,7 @@ fn decode_one_mb(
                 3 => partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: true, use_l1: true, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 }),
                 4..=8 => {
                     // 16x8: list combos (L0L0, L0L1, L1L0, L1L1, BiBi)
-                    b_lists = match v {
+                    let b_lists = match v {
                         4 => vec![(true, false), (true, false)],
                         5 => vec![(true, false), (false, true)],
                         6 => vec![(false, true), (true, false)],
@@ -513,7 +472,7 @@ fn decode_one_mb(
                     partitions.push(Partition { x: mb_px, y: mb_py + 8, w: 16, h: 8, use_l0: b_lists[1].0, use_l1: b_lists[1].1, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
                 }
                 9..=13 => {
-                    b_lists = match v {
+                    let b_lists = match v {
                         9 => vec![(true, false), (true, false)],
                         10 => vec![(true, false), (false, true)],
                         11 => vec![(false, true), (true, false)],
@@ -820,8 +779,6 @@ fn decode_one_mb(
     let tu_base = cur.tu_counter;
     cur.tu_counter += 16;
     for blk in 0..16 {
-        let by = blk / 4;
-        let bx = blk % 4;
         info.tu_id[blk] = tu_base + blk as u32;
     }
     if is_intra {
@@ -1052,7 +1009,7 @@ fn spatial_direct(cur: &CurrentPicture, part: &mut Partition, col_pic: &Picture,
     // Collocated neighbours around the collocated partition.
     let a_s = (px - 1, py + ph - 1);
     let b_s = (px + pw - 1, py - 1);
-    let mut c_s = (px + pw, py - 1);
+    let c_s = (px + pw, py - 1);
     let derive = |list: usize, col: &Picture, cur: &CurrentPicture| -> Option<([i32; 2], i8)> {
         let cm = |sx: isize, sy: isize| -> Option<CellMotion> {
             let m = col_cell_motion(col, sx, sy)?;
@@ -1358,15 +1315,6 @@ fn reconstruct_inter(
             }
             r
         };
-    }
-    let mut chroma_residual: [[i32; 16]; 8] = [[0; 16]; 8];
-    if cbp_chroma != 0 {
-        // Chroma DC is handled via DC levels below; here AC blocks only
-        // when cbp_chroma==2. NOTE: inter chroma DC blocks were parsed
-        // into chroma_dc_levels in decode_one_mb, but reconstruct_inter
-        // does not receive them; DC handling for inter chroma is added
-        // via the caller-visible field below (see note).
-        let _ = chroma_residual;
     }
     // Build luma prediction image for this MB and add residual.
     let mut pred_luma = vec![0i32; 16 * 16];

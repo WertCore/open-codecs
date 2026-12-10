@@ -174,10 +174,6 @@ pub fn unpack_coeff_token(v: i32) -> (usize, usize) {
     ((v / 16) as usize, (v % 16) as usize)
 }
 
-const fn ct(total: i32, trailing: i32) -> i32 {
-    total * 16 + trailing
-}
-
 // Table 9-5D (nC >= 8; used for luma DC blocks, nC=15). The single
 // coefficient DC case (1,0) has the one-bit code "1" (verified against
 // libx264 Intra16 streams: DC token is a single '1' bit at the DC
