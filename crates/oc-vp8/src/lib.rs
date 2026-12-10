@@ -15,7 +15,10 @@
 pub mod bitreader;
 pub mod booldec;
 pub mod error;
+pub mod header;
 pub mod probs;
 pub mod tables;
+
+pub use header::{parse_compressed_header, FrameHeader, FrameType, HeaderState};
 
 pub use error::{Error, Result};
