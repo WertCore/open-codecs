@@ -25,6 +25,7 @@ pub mod nal;
 pub mod param;
 pub mod picture;
 pub mod slice;
+pub mod slice_data;
 pub mod spec_tables;
 
 pub use decoder::{Decoder, Picture};

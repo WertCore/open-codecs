@@ -24,6 +24,9 @@ pub struct Picture {
     pub height: u32,
     pub bit_depth_luma: u32,
     pub chroma_format_idc: u32,
+    /// Decoded planes as (width, height, row-major samples) for
+    /// components [Y, Cb, Cr] (chroma entries empty for monochrome).
+    pub planes: Vec<(u32, u32, Vec<u16>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,18 +293,36 @@ impl Decoder {
 
     fn decode_slice_data(
         &mut self,
-        _nal: &[u8],
-        _sps: &Sps,
-        _pps: &Pps,
-        _sh: &SliceHeader,
-        _layout: &PictureLayout,
+        nal: &[u8],
+        sps: &Sps,
+        pps: &Pps,
+        sh: &SliceHeader,
+        layout: &PictureLayout,
     ) -> Result<Option<Picture>> {
-        // Replaced by CABAC slice-data decoding in the next stage;
-        // until then every in-scope slice is rejected by name here
-        // rather than silently mis-decoded.
-        Err(Error::Unsupported(
-            "VVC CABAC slice data decoding not implemented",
-        ))
+        let rbsp = crate::bitreader::ebsp_to_rbsp(&nal[2..]);
+        let header_bits = sh.bits_consumed;
+        let cabac_start = header_bits / 8;
+        if cabac_start > rbsp.len() {
+            return Err(Error::UnexpectedEof);
+        }
+        let ph = match &self.last_picture_header {
+            Some(ph) => ph,
+            None => {
+                return Err(Error::InvalidParameterSet(
+                    "slice without picture header",
+                ))
+            }
+        };
+        let mut dec = crate::slice_data::SliceDecoder::new(
+            sps,
+            pps,
+            ph,
+            sh,
+            layout,
+            &rbsp[cabac_start..],
+        )?;
+        let picture = dec.decode_picture()?;
+        Ok(Some(picture))
     }
 
     /// No pictures are buffered yet (slice decoding not implemented).
