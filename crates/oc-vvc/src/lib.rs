@@ -20,5 +20,6 @@
 pub mod bitreader;
 pub mod error;
 pub mod nal;
+pub mod param;
 
 pub use error::{Error, Result};
