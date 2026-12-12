@@ -35,11 +35,17 @@
 //! separable integer butterfly IDCT is bit-exact on
 //! single-coefficient patterns and solid content; on dense
 //! multi-coefficient blocks its rounding differs from the
-//! oracle's by at most 1 sample step on a small minority of
-//! pixels (e.g. testsrc2 HQ 233/6144 samples, random noise
-//! 125/6144, maxdelta 1), so dense content is not yet
+//! oracle's by 1 sample step (rarely 2, measured on a Standard-
+//! profile testsrc2 probe) on a profile-dependent fraction of
+//! pixels (~1-4% on dense 4:2:2 clips; up to ~27% on dense
+//! 4:4:4-profile content), so dense content is not yet
 //! bit-exact overall — see the PR description for measured
-//! per-case numbers.
+//! per-case numbers. [`decode_frame`] derives IDCT saturation
+//! bounds from the frame chroma format; raw streams whose
+//! container profile tag disagrees with the frame chroma format
+//! (e.g. 4:4:4-coded frames in a 4:2:2-profile container) should
+//! use [`decode_frame_with_clamp`] with the profile's bounds
+//! (the CLI does this from the MOV fourcc).
 //!
 //! Planned sample output (produced by [`decode_frame`]): raw
 //! planar little-endian `u16` planes in Y, Cb, Cr order holding
