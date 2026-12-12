@@ -427,7 +427,21 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   (measured on dense encoder-stream probe subsets: 0.81% of
   4:4:4 samples and 0.38% of 4:2:2 samples differing, max
   delta 1; single-coefficient patterns, solids, the crafted
-  DC grid and all discriminators are exact). Alpha planes,
+  DC grid and all discriminators are exact). Round-17
+  follow-up probing (three-spike crafted patterns in both
+  formats and isolated pass-2 column responses) localised
+  the residual to pass-2 even/odd interaction rounding:
+  singles, pass-1 row triangles and same-parity pairs are
+  exact, while pass-2 columns mixing odd and even tmp
+  entries differ by 1 retained unit at final-descale
+  boundaries. Searches over pass-2 descale shifts and
+  rounding modes, derived-even groupings, retention
+  exponents and constant adjustments (coordinate and random,
+  gated on all discriminators remaining exact) found no
+  configuration beating the shipped parameters on both the
+  crafted triple sets and the dense subsets, so no IDCT
+  change was shipped; the residual figures above stand.
+  Alpha planes,
   profile-default quantisation matrices (`headerSize=20`, or byte 27
   low bits selecting defaults), slice resolutions beyond height 1,
   ProRes RAW chroma layouts, interlaced fields, unknown alpha
