@@ -64,24 +64,25 @@
 //!     `mag = (1<<(z-2)) + 2 + (t>>1)` and sign `t&1`;
 //!     4: Exp-Golomb order 0 for `mag-1`;
 //!     5..=8: order 1; >= 9: order 2.
-//! - Dequantisation: `F = (coeff * matrix[v*8+u] * byte1 + 2) >> 2`
-//!   (matrices in raster order, verified against single-coefficient
-//!   oracle patterns), where (u, v) is the scan position's
-//!   frequency coordinate from the scan-order table.
-//! - Reconstruction: separable integer inverse DCT
-//!   (Loeffler-style butterfly with 2^13-scaled constants,
-//!   fitted against crafted single-coefficient oracle patterns;
-//!   pixel-exact on those patterns and on solid content, but
-//!   its rounding still differs from the oracle's spec integer
-//!   IDCT by 1 sample step (rarely 2) on a profile-dependent
-//!   fraction of pixels in dense multi-coefficient blocks —
-//!   see lib.rs). Dequantised coefficients wrap to signed
-//!   14-bit [-8192, 8191] (both formats, DC and AC). The 4:4:4
-//!   oracle path runs the butterfly at 12-bit precision
-//!   (F << 2, pass descales >>13/>>18) and converts to 10-bit
-//!   output with a 2x2 ordered dither [[1,2],[3,0]] indexed
-//!   [y%2][x%2] (verified by DC checkerboard patterns), then
-//!   profile-dependent output saturation ([4,1019] 4:2:2,
+//! - Dequantisation (fused): the IDCT input is the full
+//!   product `x = coeff * matrix[v*8+u] * byte1` wrapped to
+//!   signed 16-bit [-32768, 32767], with no >>2 rounding
+//!   (matrices in raster order), where (u, v) is the scan
+//!   position's frequency coordinate from the scan-order table.
+//!   Verified by a 420-point crafted DC grid (fused fits
+//!   420/420; a rounded-F input fits 393/420) and by exact
+//!   (0,1)/(1,0) singles with x not divisible by 4.
+//! - Reconstruction: separable spec-structured integer inverse
+//!   DCT (Cb=15 constants, per-pass rounding stages, pass 1
+//!   shared with per-format constants, format-specific pass 2;
+//!   identified by black-box oracle probing — exact on
+//!   single-coefficient patterns, solids, the DC grid and all
+//!   crafted discriminators; a small residual of ±1 errors
+//!   remains on dense multi-coefficient blocks, see lib.rs).
+//!   The 4:4:4 path produces 12-bit dev values and converts to
+//!   10-bit output with a 2x2 ordered dither [[1,2],[3,0]]
+//!   indexed [y%2][x%2] (verified by DC checkerboard patterns),
+//!   then profile-dependent output saturation ([4,1019] 4:2:2,
 //!   [1,1023] 4:4:4).
 //! - Scan order (empirically derived from oracle streams; not
 //!   plain Morton): the DC block (u<4, v<4) scans in Morton
@@ -513,53 +514,90 @@ fn decode_segment(
     Ok(coeffs)
 }
 
-/// One-dimensional integer inverse DCT (butterfly), derived by
-/// fitting the Loeffler-style even/odd factorization to crafted
-/// single-coefficient oracle patterns: matches FFmpeg pixel-exact
-/// on all 819 crafted patterns (every (u,v), coefficient
-/// magnitudes 1..130, both signs) and on solid content, but its
-/// single rounding per pass does not reproduce the spec integer
-/// IDCT's per-stage rounding on dense multi-coefficient blocks
-/// (residual +-1, occasionally 2, on a minority of pixels).
-/// Constants are float factorization constants rounded
-/// at 2^13; stage-A rotation products are kept at full precision,
-/// odd outputs y1/y2/y5/y6 pass through one sqrt(2) multiply
-/// descaled by 2^13, and the pass output is descaled by the
-/// caller's shift with rounding. Inputs/outputs are `i64` to
-/// avoid overflow for large dequantised values (results are
-/// identical to 32-bit arithmetic whenever that does not
-/// overflow).
-fn idct1d(x: &[i64; 8]) -> [i64; 8] {
-    // Even part: pair sums P0=y0+y7, P2=y4+y3, P1=y2+y5, P3=y6+y1.
+/// Rounding modes for fixed-point descales in the spec IDCT
+/// stages below (identified by black-box oracle probing).
+#[derive(Clone, Copy, PartialEq)]
+enum DsMode {
+    /// (v + 2^(sh-1)) >> sh
+    Half,
+    /// (v + 2^(sh-1) - 1) >> sh
+    HalfMinus1,
+    /// v >> sh (arithmetic, toward -inf)
+    Floor,
+    /// round half away from zero
+    Away,
+    /// -((-v) >> sh)
+    Ceil,
+}
+
+fn ds(v: i64, sh: u32, mode: DsMode) -> i64 {
+    if sh == 0 {
+        return v;
+    }
+    match mode {
+        DsMode::Half => (v + (1i64 << (sh - 1))) >> sh,
+        DsMode::HalfMinus1 => (v + (1i64 << (sh - 1)) - 1) >> sh,
+        DsMode::Floor => v >> sh,
+        DsMode::Away => {
+            let a = (v.abs() + (1i64 << (sh - 1))) >> sh;
+            if v < 0 { -a } else { a }
+        }
+        DsMode::Ceil => -((-v) >> sh),
+    }
+}
+
+/// Spec integer IDCT path 1 (shared structure for both formats;
+/// identified by black-box probing, review 6314968029 §2 plus
+/// round-16 fused-dequant probes): Cb=15 constants (E truncated,
+/// A/B rounded, sqrt(2) sum-then-descale >>11 ceil), even direct
+/// with descale-after-sum >>2 away (retained exp 13), odd
+/// rotations undescaled, align odd parts to exp 13 (>>2 / >>6,
+/// half-1), then the tmp descale >>15 half (both formats, on
+/// the fused dequant input). Per-format constant adjustments
+/// identified on the 4:4:4 path: A high 27245 for 4:2:2 (27246
+/// else), B high 32139 for 4:4:4 (32138 else), sqrt(2) constants
+/// (46341, 46340) for 4:4:4 ((46341, 46341) else). The 4:2:2
+/// adjustments were probed separately (10-bit singles identical
+/// either way; dense streams prefer the plain 4:2:2 constants).
+/// Input/outputs in `i64` (no overflow for any wrapped input).
+fn idct_pass1(x: &[i64; 8], profile4444: bool) -> [i64; 8] {
+    let a_hi: i64 = if profile4444 { 27246 } else { 27245 };
+    let b_hi: i64 = if profile4444 { 32139 } else { 32138 };
+    let csq1: i64 = 46341;
+    let csq3: i64 = if profile4444 { 46340 } else { 46341 };
+    // Even part (pair sums P0=y0+y7, P2=y4+y3, P1=y2+y5, P3=y6+y1).
     let s0 = (x[0] + x[4]) << 13;
     let s1 = (x[0] - x[4]) << 13;
     let p = x[2] + x[6];
     let q = x[2] - x[6];
-    let r1 = p * 15137 + q * 6270;
-    let r2 = p * 6270 - q * 15137;
+    let r1 = ds(p * 60547 + q * 25079, 2, DsMode::Away);
+    let r2 = ds(p * 25079 - q * 60547, 2, DsMode::Away);
     let pp0 = 2 * s0 + r1;
     let pp2 = 2 * s0 - r1;
     let pp1 = 2 * s1 + r2;
     let pp3 = 2 * s1 - r2;
-    // Odd part: pair differences D0=y0-y7, D2=y4-y3, D1=y2-y5, D3=y6-y1.
-    let (a1, a2) = {
-        let s = x[1] + x[7];
-        let d = x[1] - x[7];
-        (s * 6811 + d * 4551, s * 4551 - d * 6811)
-    };
-    let (b1, b2) = {
-        let s = x[3] + x[5];
-        let d = x[3] - x[5];
-        (s * 8035 + d * 1598, s * 1598 - d * 8035)
-    };
+    // Odd part (pair differences D0=y0-y7, D2=y4-y3, D1=y2-y5, D3=y6-y1),
+    // rotations at full precision (no descale).
+    let (sa, da) = (x[1] + x[7], x[1] - x[7]);
+    let a1 = sa * a_hi + da * 18205;
+    let a2 = sa * 18205 - da * a_hi;
+    let (sb, db) = (x[3] + x[5], x[3] - x[5]);
+    let b1 = sb * b_hi + db * 6393;
+    let b2 = sb * 6393 - db * b_hi;
     let dd0 = 2 * (a1 + b1);
     let dd2 = 2 * (a2 - b2);
     let m1 = a1 - b1;
     let m2 = a2 + b2;
-    // sqrt(2) multiply, descaled by 2^13 with rounding.
-    let dd1 = ((m1 + m2) * 11585 + 4096) >> 13;
-    let dd3 = ((m2 - m1) * 11585 + 4096) >> 13;
-    [
+    // sqrt(2) sum-then-descale >>11 ceil (retained exp 19), with
+    // per-output constants csq1 (for D1) and csq3 (for D3).
+    let dd1 = ds((m1 + m2) * csq1, 11, DsMode::Ceil);
+    let dd3 = ds((m2 - m1) * csq3, 11, DsMode::Ceil);
+    // Align odd parts to exp 13 (half-1): D0/D2 >>2, D1/D3 >>6.
+    let dd0 = ds(dd0, 2, DsMode::HalfMinus1);
+    let dd2 = ds(dd2, 2, DsMode::HalfMinus1);
+    let dd1 = ds(dd1, 6, DsMode::HalfMinus1);
+    let dd3 = ds(dd3, 6, DsMode::HalfMinus1);
+    let y = [
         pp0 + dd0,  // y0
         pp3 - dd3,  // y1
         pp1 + dd1,  // y2
@@ -568,7 +606,108 @@ fn idct1d(x: &[i64; 8]) -> [i64; 8] {
         pp1 - dd1,  // y5
         pp3 + dd3,  // y6
         pp0 - dd0,  // y7
-    ]
+    ];
+    // Tmp descale >>15 half (both formats, fused input units).
+    y.map(|v| ds(v, 15, DsMode::Half))
+}
+
+/// Spec IDCT path 2 for 4:4:4 profiles (12-bit): derived even
+/// (descale-at-combine >>14 away), odd rotations undescaled
+/// (A constants adjusted to (27245, 18206), sqrt(2)=46342),
+/// Db_m=1 floor, sqrt(2) per-product >>14 half, align >>15
+/// away, final descale >>3 half-1. Returns dev12 values.
+fn idct_pass2_4444(x: &[i64; 8]) -> [i64; 8] {
+    // Even derived form (retained exp 0).
+    let tmp0 = (x[0] + x[4]) << 15;
+    let tmp1 = (x[0] - x[4]) << 15;
+    let z1 = (x[2] + x[6]) * 17734;
+    let z2 = (x[2] - x[6]) * 17734;
+    let pp0 = ds(tmp0 + z1 + x[2] * 25080, 14, DsMode::Away);
+    let pp1 = ds(tmp1 - z2 + x[6] * 25080, 14, DsMode::Away);
+    let pp2 = ds(tmp0 - z1 - x[2] * 25080, 14, DsMode::Away);
+    let pp3 = ds(tmp1 + z2 - x[6] * 25080, 14, DsMode::Away);
+    // Odd rotations (undescaled), A=(27245,18206), B=(32138,6393).
+    let (sa, da) = (x[1] + x[7], x[1] - x[7]);
+    let a1 = sa * 27245 + da * 18206;
+    let a2 = sa * 18206 - da * 27245;
+    let (sb, db) = (x[3] + x[5], x[3] - x[5]);
+    let b1 = sb * 32138 + db * 6393;
+    let b2 = sb * 6393 - db * 32138;
+    let dd0 = 2 * (a1 + b1);
+    let dd2 = 2 * (a2 - b2);
+    // Db_m=1 floor on m1/m2.
+    let m1 = ds(a1 - b1, 1, DsMode::Floor);
+    let m2 = ds(a2 + b2, 1, DsMode::Floor);
+    // sqrt(2) per-product >>14 half (retained exp 15).
+    let dd1 = ds(m1 * 46342, 14, DsMode::Half) + ds(m2 * 46342, 14, DsMode::Half);
+    let dd3 = ds(m2 * 46342, 14, DsMode::Half) - ds(m1 * 46342, 14, DsMode::Half);
+    // Align odd parts >>15 away to exp 0.
+    let dd0 = ds(dd0, 15, DsMode::Away);
+    let dd2 = ds(dd2, 15, DsMode::Away);
+    let dd1 = ds(dd1, 15, DsMode::Away);
+    let dd3 = ds(dd3, 15, DsMode::Away);
+    let y = [
+        pp0 + dd0,
+        pp3 - dd3,
+        pp1 + dd1,
+        pp2 - dd2,
+        pp2 + dd2,
+        pp1 - dd1,
+        pp3 + dd3,
+        pp0 - dd0,
+    ];
+    y.map(|v| ds(v, 3, DsMode::HalfMinus1))
+}
+
+/// Spec IDCT path 2 for 4:2:2 profiles (10-bit): direct even
+/// per-product >>3 away (retained exp 12), odd rotations
+/// undescaled, Db_s=2/Db_m=3 half-1, sqrt(2) per-product
+/// >>12 ceil, align to exp 12 (D0/D2 >>1 away, D1/D3 >>3
+/// away), final descale >>17 half in retained units
+/// (>>5 past exp 12). Returns dev10 values.
+fn idct_pass2_422(x: &[i64; 8]) -> [i64; 8] {
+    // Even direct per-product (retained exp 12).
+    let s0 = (x[0] + x[4]) << 12;
+    let s1 = (x[0] - x[4]) << 12;
+    let p = x[2] + x[6];
+    let q = x[2] - x[6];
+    let r1 = ds(p * 60548, 3, DsMode::Away) + ds(q * 25080, 3, DsMode::Away);
+    let r2 = ds(p * 25080, 3, DsMode::Away) - ds(q * 60548, 3, DsMode::Away);
+    let pp0 = 2 * s0 + r1;
+    let pp2 = 2 * s0 - r1;
+    let pp1 = 2 * s1 + r2;
+    let pp3 = 2 * s1 - r2;
+    // Odd rotations (undescaled), plain round constants.
+    let (sa, da) = (x[1] + x[7], x[1] - x[7]);
+    let a1 = sa * 27246 + da * 18205;
+    let a2 = sa * 18205 - da * 27246;
+    let (sb, db) = (x[3] + x[5], x[3] - x[5]);
+    let b1 = sb * 32138 + db * 6393;
+    let b2 = sb * 6393 - db * 32138;
+    // Db_s=2 / Db_m=3, half-1.
+    let dd0 = 2 * ds(a1 + b1, 2, DsMode::HalfMinus1);
+    let dd2 = 2 * ds(a2 - b2, 2, DsMode::HalfMinus1);
+    let m1 = ds(a1 - b1, 3, DsMode::HalfMinus1);
+    let m2 = ds(a2 + b2, 3, DsMode::HalfMinus1);
+    // sqrt(2) per-product >>12 ceil (retained exp 15).
+    let dd1 = ds(m1 * 46341, 12, DsMode::Ceil) + ds(m2 * 46341, 12, DsMode::Ceil);
+    let dd3 = ds(m2 * 46341, 12, DsMode::Ceil) - ds(m1 * 46341, 12, DsMode::Ceil);
+    // Align to exp 12: D0/D2 >>1 away, D1/D3 >>3 away.
+    let dd0 = ds(dd0, 1, DsMode::Away);
+    let dd2 = ds(dd2, 1, DsMode::Away);
+    let dd1 = ds(dd1, 3, DsMode::Away);
+    let dd3 = ds(dd3, 3, DsMode::Away);
+    let y = [
+        pp0 + dd0,
+        pp3 - dd3,
+        pp1 + dd1,
+        pp2 - dd2,
+        pp2 + dd2,
+        pp1 - dd1,
+        pp3 + dd3,
+        pp0 - dd0,
+    ];
+    y.map(|v| ds(v, 17, DsMode::Half))
 }
 
 fn idct_block(
@@ -578,62 +717,58 @@ fn idct_block(
     profile4444: bool,
     out: &mut [u16; 64],
 ) {
-    // Dequantised frequency block F[v][u] (scan index -> (u, v)),
-    // wrapped to signed 14-bit [-8192, 8191] (verified by crafted
-    // probes: F=8193 decodes identically to F=-8191, F=16384 to 0;
-    // applies to DC and AC in both formats; encoder streams stay
-    // well inside the range). No between-pass clip is modeled:
-    // in these shipped tmp units the largest |tmp| on encoder
-    // streams is 32751, so a ±8192 clip would alter dense output
-    // (±32768 would be inert) — the crafted |F|≈8192 plateaus
-    // are fully explained by this wrap alone.
+    // Fused dequantisation (identified by round-16 oracle
+    // probes): the IDCT input is the full dequant product
+    // x = coeff * matrix * byte1 wrapped to signed 16-bit
+    // [-32768, 32767], with no >>2 rounding anywhere. Evidence:
+    // a 420-point DC grid fits the fused input 420/420 (a
+    // rounded F=(x+2)>>2 input fits only 393/420, and the
+    // ceil variant (x+3)>>2 fits the DC grid but fails AC
+    // singles and dense streams); (0,1) and (1,0) singles with
+    // x not divisible by 4 are reproduced exactly only by the
+    // fused input. The wrap subsumes the earlier signed-14
+    // F-wrap observations (coeff 8193 at matrix 4: x=32772
+    // wraps to -32764, identical to coeff -8191; coeff 16384:
+    // x=65536 wraps to 0). No between-pass clip is modeled.
     let mut f = [[0i64; 8]; 8];
     for scan in 0..64 {
         let (u, v) = SCAN_ORDER[scan];
         let (u, v) = (u as usize, v as usize);
-        let f0 = ((coeffs[scan] * matrix[v * 8 + u] as i64 * byte1 as i64) + 2) >> 2;
-        f[v][u] = ((f0 + 8192).rem_euclid(16384)) - 8192;
+        let x = coeffs[scan] * matrix[v * 8 + u] as i64 * byte1 as i64;
+        f[v][u] = ((x + 32768).rem_euclid(65536)) - 32768;
     }
-    // The 4:4:4 oracle path runs the same butterfly at 12-bit
-    // precision (F << 2) and converts to 10-bit output with a
-    // 2x2 ordered dither (verified by DC checkerboard patterns:
-    // F=2 gives dev 1 exactly at odd rows / even cols, i.e.
-    // dither [1,2;3,0] indexed [y%2][x%2]). Pass descales are
-    // >>13 and >>18 in both paths (the >>2 is the dithered
-    // conversion).
-    if profile4444 {
-        for row in f.iter_mut() {
-            for v in row.iter_mut() {
-                *v <<= 2;
-            }
-        }
-    }
-    // Pass 1 over rows (u), descaled by 2^13 with rounding.
+    // The 4:4:4 oracle path converts its 12-bit dev output to
+    // 10-bit with a 2x2 ordered dither (verified by DC
+    // checkerboard patterns: DC input x=8 gives dev12 = 1 at
+    // odd rows / even cols only, i.e. dither [1,2;3,0] indexed
+    // [y%2][x%2]).
+    // Pass 1 over rows (u) with the shared spec pass-1 (incl.
+    // format tmp descale).
     let mut tmp = [[0i64; 8]; 8];
     for v in 0..8 {
-        let y = idct1d(&f[v]);
-        for x in 0..8 {
-            tmp[v][x] = (y[x] + 4096) >> 13;
-        }
+        tmp[v] = idct_pass1(&f[v], profile4444);
     }
-    // Pass 2 over columns (v), descaled by 2^18 with rounding.
+    // Pass 2 over columns (v) with the per-format spec pass-2.
     const DITHER: [[i64; 2]; 2] = [[1, 2], [3, 0]];
     for x in 0..8 {
         let col: [i64; 8] = [tmp[0][x], tmp[1][x], tmp[2][x], tmp[3][x], tmp[4][x], tmp[5][x], tmp[6][x], tmp[7][x]];
-        let y = idct1d(&col);
-        for yy in 0..8 {
-            let dev = (y[yy] + 131072) >> 18;
-            let val = if profile4444 {
-                // 12-bit dev (output offset 2048) + ordered dither,
-                // converted to 10-bit; saturates to [1, 1023].
-                ((2048 + dev + DITHER[yy % 2][x % 2]) >> 2).clamp(1, 1023)
-            } else {
+        if profile4444 {
+            let dev12 = idct_pass2_4444(&col);
+            for yy in 0..8 {
+                // 12-bit dev (output offset 2048) + ordered
+                // dither, converted to 10-bit; saturates to
+                // [1, 1023].
+                let val = ((2048 + dev12[yy] + DITHER[yy % 2][x % 2]) >> 2).clamp(1, 1023);
+                out[yy * 8 + x] = val as u16;
+            }
+        } else {
+            let dev10 = idct_pass2_422(&col);
+            for yy in 0..8 {
                 // The oracle decoder saturates 4:2:2 output to
                 // [4, 1019] (verified by crafted extreme-DC
                 // frames).
-                (512 + dev).clamp(4, 1019)
-            };
-            out[yy * 8 + x] = val as u16;
+                out[yy * 8 + x] = (512 + dev10[yy]).clamp(4, 1019) as u16;
+            }
         }
     }
 }
