@@ -16,14 +16,16 @@
 # downloading individual zips (each contains a .bit Annex-B stream
 # plus a .txt describing it) from the JVET conformance area, e.g.
 #   https://www.itu.int/wftp3/av-arch/jvet-site/Bitstream_exchange/VVC/FDIS_r1/DMVR_B_4.zip
-#   .../8b420_A_2.zip  .../ALF_B_3.zip  .../RAP_A_1.zip
+#   .../8b420_A_2.zip  .../ALF_B_3.zip  .../RAP_A_1.zip  .../IBC_E_1.zip
 # unzip, and either place the .bit files in tests\clips\vvc\ or
 # point $env:VVC_ORACLE_DIR at the directory containing them.
 # (The bundled FFmpeg has a native `vvc` decoder but no VVC
 # encoder, so streams cannot be generated locally with it.)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
-$ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
+# Expected sizes/depths below are the values stated in each
+# conformance zip's accompanying .txt (confirmed by the author
+# with FFmpeg's native vvc decoder); FFmpeg is not invoked here.
 $dec = Join-Path $root 'target\release\ocvvcdecode.exe'
 $pass = 0; $fail = 0; $skip = 0
 function First($text) { (($text -split "`n")[0]).Trim() }
@@ -44,7 +46,8 @@ $cases = @(
   @('DMVR_B_4.bit', 128, 128, 10),
   @('8b420_A_2.bit', 832, 480, 8),
   @('ALF_B_3.bit', 1280, 128, 10),
-  @('RAP_A_1.bit', 416, 240, 10)
+  @('RAP_A_1.bit', 416, 240, 10),
+  @('IBC_E_1.bit', 416, 240, 10)
 )
 
 $anyProbe = $false
