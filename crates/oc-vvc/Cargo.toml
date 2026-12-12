@@ -1,0 +1,13 @@
+[package]
+name = "oc-vvc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust VVC (H.266) bitstream parsing and decoding library"
+
+[dependencies]
+
+[lib]
+name = "oc_vvc"
+path = "src/lib.rs"
