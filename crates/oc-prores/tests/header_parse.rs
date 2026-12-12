@@ -190,6 +190,34 @@ fn decode_rejects_version_two_by_name() {
 }
 
 #[test]
+fn decode_truncated_segment_errors_not_panics() {
+    // Cutting the slice data short must be a named error, never a
+    // panic or silently zero-filled success.
+    let mut data = solid_frame();
+    data.truncate(data.len() - 4);
+    assert!(decode_frame(&data).is_err());
+    // Truncating inside the Y segment bits.
+    let mut data = solid_frame();
+    data[166] = 0xFF;
+    data.truncate(170);
+    assert!(decode_frame(&data).is_err());
+}
+
+#[test]
+fn decode_mutation_sweep_no_panics() {
+    // Single-byte mutations of a valid solid frame must never panic;
+    // each either decodes or returns a named error.
+    let base = solid_frame();
+    for off in (0..base.len()).step_by(7) {
+        for xor in [0xFFu8, 0x55, 0x01] {
+            let mut data = base.clone();
+            data[off] ^= xor;
+            let _ = decode_frame(&data);
+        }
+    }
+}
+
+#[test]
 fn decode_rejects_alpha_by_name() {
     let mut data = solid_frame();
     data[25] = 1;
