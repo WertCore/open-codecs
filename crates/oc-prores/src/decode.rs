@@ -1,34 +1,358 @@
-//! Coefficient decoding entry point.
+//! Coefficient decoding: DC/AC VLC decoding, dequantisation and
+//! reconstruction, derived from the Apple ProRes frame format by
+//! black-box probing of oracle (`prores_ks` / `prores` decoder)
+//! streams — never from any reference source.
 //!
-//! Frame and slice headers are parsed and validated (see
-//! [`crate::header`]). Reconstructing samples additionally needs the
-//! DC/AC coefficient VLC tables, the per-profile quantiser scaling
-//! and the integer FDCT/IDCT pair from the Apple ProRes
-//! specification; that stage is not implemented yet, so every
-//! well-formed frame is rejected here by name rather than being
-//! misdecoded. Frames without embedded quantisation matrices are
-//! rejected first, also by name.
+//! Format summary (per slice, per plane segment in Y, Cb, Cr
+//! (, alpha) order; alpha segments are rejected by name — see
+//! below):
+//!
+//! - Slice header: byte 0 (bit 6 = alpha-slice flag; bits 5..3
+//!   give the first-DC Exp-Golomb order as `clamp((byte>>3)-1,
+//!   0, 5)`), byte 1 (quantiser scale for dequantisation), then
+//!   big-endian `u16` segment lengths lenY, lenCb (, lenCr for
+//!   alpha slices). Non-alpha slices carry their Cr segment as
+//!   the remainder of the slice.
+//! - DC section (one value per block, cumulative prediction):
+//!   first DC is a signed Exp-Golomb of the slice order above;
+//!   the first difference is signed Exp-Golomb order 3; later
+//!   differences use order 0/1/2/3 by `|previous difference|`
+//!   (0 / 1 / 2 / >=3). The decoded difference sign is inverted
+//!   when the previous difference was negative.
+//! - AC section: a flattened scan-major sequence over
+//!   `63 * nblocks` positions (Morton scan positions 1..=63,
+//!   blocks in coding order within each scan). Each code is a
+//!   run of skipped zero coefficients followed by a level:
+//!   - Run: Exp-Golomb order 0 for the very first code of a
+//!     segment (previous coefficient 0), otherwise order -2
+//!     (zeros-unary with a truncated suffix: reads `z` zeros and
+//!     a terminator, then `max(z-2, 0)` suffix bits). A run that
+//!     reaches the end of the flattened sequence terminates the
+//!     section; trailing segment padding is ignored.
+//!   - Level: a magnitude code selected by `|previous
+//!     coefficient|`, plus one sign bit (0 = positive), except
+//!     the `|prev| == 3` table whose sign is the last bit of its
+//!     suffix field. Magnitude tables:
+//!     `|prev|` 0 or 2: Exp-Golomb order -1 for `mag-1`;
+//!     1: unary prefix `z` with `mag = z+1` for `z <= 2`, else
+//!     `mag = (1<<(z-1)) + read(z-1 bits)`;
+//!     3: unary `z`; for `z <= 1`, `mag = z+1` with a separate
+//!     sign bit, else a `z-1`-bit field `t` with
+//!     `mag = (1<<(z-2)) + 2 + (t>>1)` and sign `t&1`;
+//!     4: Exp-Golomb order 0 for `mag-1`;
+//!     5..=8: order 1; >= 9: order 2.
+//! - Dequantisation: `F = coeff * matrix[scan] * byte1 / 4`
+//!   (matrix row-major, Morton scan position to (u, v)).
+//! - Reconstruction: floating-point inverse DCT with
+//!   round-to-nearest, clamped to the 10-bit range — bit-exact
+//!   for DC-only (solid) content; see the crate docs for the
+//!   remaining dense-content gaps.
+//!
+//! Named rejections in [`decode_frame`]: frame version > 1;
+//! alpha planes (the alpha segment coding is not implemented);
+//! frames without embedded matrices, and frames whose byte 27
+//! selects profile-default matrices (byte 27 low bits 0/1 —
+//! profile-default matrices are not implemented); slice-table
+//! header byte whose top five bits are not 8; slice resolutions
+//! other than height 1 with width 1/2/4/8 macroblocks.
 
 use crate::error::{Error, Result};
-use crate::header::{parse_frame, FrameHeader};
+use crate::header::{parse_frame, Chroma, FrameHeader};
 
-/// A decoded ProRes picture (not yet produced — see module docs).
+/// A decoded ProRes picture.
 #[derive(Clone, Debug)]
 pub struct DecodedFrame {
     pub header: FrameHeader,
-    /// Planar 16-bit samples in Y, Cb, Cr (, alpha when present)
-    /// order, once coefficient decoding lands.
+    /// Planar 16-bit samples in Y, Cb, Cr order (alpha frames are
+    /// rejected by name), 10-bit samples in the low bits.
     pub planes: Vec<Vec<u16>>,
 }
 
-/// Parse one frame and attempt to decode it.
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        BitReader { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len() * 8 - self.pos
+    }
+
+    fn read_bit(&mut self) -> Result<u32> {
+        if self.pos >= self.data.len() * 8 {
+            return Err(Error::UnexpectedEof);
+        }
+        let byte = self.data[self.pos / 8];
+        let bit = (byte >> (7 - (self.pos % 8))) & 1;
+        self.pos += 1;
+        Ok(bit as u32)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Result<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.read_bit()?;
+        }
+        Ok(v)
+    }
+
+    /// Count leading zero bits up to and including the terminator.
+    fn leading_zeros(&mut self) -> Result<usize> {
+        let mut z = 0usize;
+        loop {
+            if self.read_bit()? == 1 {
+                return Ok(z);
+            }
+            z += 1;
+            if z > 24 {
+                return Err(Error::Decode(
+                    "Exp-Golomb prefix too long".to_string(),
+                ));
+            }
+        }
+    }
+
+    /// Exp-Golomb code of order `k` (k >= 0).
+    fn ue(&mut self, k: usize) -> Result<i64> {
+        let z = self.leading_zeros()?;
+        if z + k > 24 {
+            return Err(Error::Decode(
+                "Exp-Golomb code too large".to_string(),
+            ));
+        }
+        let suf = self.read_bits(z + k)? as i64;
+        Ok((1i64 << (z + k)) - (1i64 << k) + suf)
+    }
+
+    /// Exp-Golomb order -1 codeNum (suffix length z-1 for z >= 1).
+    fn ue_neg1(&mut self) -> Result<i64> {
+        let z = self.leading_zeros()?;
+        if z == 0 {
+            return Ok(0);
+        }
+        if z > 24 {
+            return Err(Error::Decode(
+                "Exp-Golomb code too large".to_string(),
+            ));
+        }
+        let suf = if z > 1 {
+            self.read_bits(z - 1)? as i64
+        } else {
+            0
+        };
+        Ok((1i64 << (z - 1)) + suf)
+    }
+
+    /// Exp-Golomb order -2 codeNum (suffix length z-2 for z >= 2;
+    /// ranges 0 | 1 | 2 | 3-4 | 5-8 | 9-16 ...).
+    fn ue_neg2(&mut self) -> Result<i64> {
+        let z = self.leading_zeros()?;
+        match z {
+            0 => Ok(0),
+            1 => Ok(1),
+            2 => Ok(2),
+            _ => {
+                if z > 24 {
+                    return Err(Error::Decode(
+                        "Exp-Golomb code too large".to_string(),
+                    ));
+                }
+                let suf = self.read_bits(z - 2)? as i64;
+                Ok((1i64 << (z - 2)) + 1 + suf)
+            }
+        }
+    }
+
+    fn unary_zeros(&mut self) -> Result<usize> {
+        self.leading_zeros()
+    }
+}
+
+fn se_map(code_num: i64) -> i64 {
+    if code_num == 0 {
+        0
+    } else if code_num % 2 == 1 {
+        -((code_num + 1) / 2)
+    } else {
+        code_num / 2
+    }
+}
+
+fn read_sign(br: &mut BitReader) -> Result<i64> {
+    Ok(if br.read_bit()? == 1 { -1 } else { 1 })
+}
+
+/// Decode one AC level given the previous coefficient value.
+fn decode_level(br: &mut BitReader, prev: i64) -> Result<i64> {
+    let ap = prev.unsigned_abs();
+    let mag: i64 = match ap {
+        0 | 2 => br.ue_neg1()? + 1,
+        1 => {
+            let z = br.unary_zeros()?;
+            if z <= 2 {
+                z as i64 + 1
+            } else {
+                let size = z - 1;
+                if size > 24 {
+                    return Err(Error::Decode("AC magnitude too large".to_string()));
+                }
+                (1i64 << size) + br.read_bits(size)? as i64
+            }
+        }
+        3 => {
+            let z = br.unary_zeros()?;
+            if z <= 1 {
+                let mag = z as i64 + 1;
+                return Ok(mag * read_sign(br)?);
+            }
+            if z > 24 {
+                return Err(Error::Decode("AC magnitude too large".to_string()));
+            }
+            let t = br.read_bits(z - 1)? as i64;
+            let mag = (1i64 << (z - 2)) + 2 + (t >> 1);
+            return Ok(if t & 1 == 1 { -mag } else { mag });
+        }
+        4 => br.ue(0)? + 1,
+        5..=8 => br.ue(1)? + 1,
+        _ => br.ue(2)? + 1,
+    };
+    Ok(mag * read_sign(br)?)
+}
+
+fn morton_uv(m: usize) -> (usize, usize) {
+    let mut u = 0usize;
+    let mut v = 0usize;
+    for i in 0..3 {
+        u |= ((m >> (2 * i)) & 1) << i;
+        v |= ((m >> (2 * i + 1)) & 1) << i;
+    }
+    (u, v)
+}
+
+/// Decode one plane segment into per-block coefficient arrays
+/// (Morton order, index 0 = DC).
+fn decode_segment(
+    seg: &[u8],
+    nblocks: usize,
+    dcabs_order: usize,
+) -> Result<Vec<[i64; 64]>> {
+    let mut br = BitReader::new(seg);
+    let mut coeffs = vec![[0i64; 64]; nblocks];
+    if nblocks == 0 {
+        return Ok(coeffs);
+    }
+    // DC section.
+    let first = se_map(br.ue(dcabs_order)?);
+    coeffs[0][0] = first;
+    let mut prevdiff: i64 = 0;
+    for i in 1..nblocks {
+        let k = if i == 1 {
+            3
+        } else {
+            match prevdiff.unsigned_abs() {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => 3,
+            }
+        };
+        let mut diff = se_map(br.ue(k)?);
+        if prevdiff < 0 {
+            diff = -diff;
+        }
+        coeffs[i][0] = coeffs[i - 1][0] + diff;
+        prevdiff = diff;
+    }
+    // AC section.
+    let total = 63 * nblocks;
+    let mut idx: i64 = 0;
+    let mut prev: i64 = 0;
+    while (idx as usize) < total {
+        if br.remaining() == 0 {
+            break;
+        }
+        let run = match if prev == 0 {
+            br.ue(0)
+        } else {
+            br.ue_neg2()
+        } {
+            Ok(r) => r,
+            Err(Error::UnexpectedEof) => break,
+            Err(e) => return Err(e),
+        };
+        idx += run;
+        if idx as usize >= total {
+            break;
+        }
+        let coeff = match decode_level(&mut br, prev) {
+            Ok(c) => c,
+            Err(Error::UnexpectedEof) => break,
+            Err(e) => return Err(e),
+        };
+        let scan = (idx as usize) / nblocks + 1;
+        let blk = (idx as usize) % nblocks;
+        if scan < 64 {
+            coeffs[blk][scan] = coeff;
+        }
+        prev = coeff;
+        idx += 1;
+    }
+    Ok(coeffs)
+}
+
+fn idct_block(coeffs: &[i64; 64], matrix: &[u8; 64], byte1: u8, out: &mut [u16; 64]) {
+    // Dequantised frequency block F[v][u].
+    let mut f = [[0.0f64; 8]; 8];
+    for m in 0..64 {
+        let (u, v) = morton_uv(m);
+        f[v][u] = coeffs[m] as f64 * matrix[v * 8 + u] as f64 * byte1 as f64 / 4.0;
+    }
+    let cu = [std::f64::consts::FRAC_1_SQRT_2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut s = 0.0f64;
+            for v in 0..8 {
+                let cv = cu[v] * (std::f64::consts::PI * (2 * y + 1) as f64 * v as f64 / 16.0).cos();
+                if cv == 0.0 {
+                    continue;
+                }
+                for u in 0..8 {
+                    if f[v][u] == 0.0 {
+                        continue;
+                    }
+                    let cx = (std::f64::consts::PI * (2 * x + 1) as f64 * u as f64 / 16.0).cos();
+                    s += cu[u] * cx * f[v][u] * cv;
+                }
+            }
+            let val = 512.0 + (s / 4.0).round();
+            out[y * 8 + x] = val.clamp(0.0, 1023.0) as u16;
+        }
+    }
+}
+
+/// Parse one frame and decode it to planar Y/Cb/Cr samples.
 ///
-/// Header-level problems (truncation, bad tags, unsupported chroma
-/// or bit depth, slice-table inconsistencies) are reported by
-/// [`parse_frame`]. Well-formed frames then fail with a named
-/// unsupported-feature error until coefficient decoding exists.
+/// Header-level problems are reported by [`parse_frame`].
+/// Well-formed frames that use unimplemented features (alpha
+/// planes, profile-default quantisation matrices, unsupported
+/// slice resolutions) are rejected by name.
 pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
     let header = parse_frame(data)?;
+    if header.header_word_at_10 > 1 {
+        return Err(Error::Unsupported(format!(
+            "frame version {} (only versions 0 and 1 are supported)",
+            header.header_word_at_10
+        )));
+    }
+    if header.has_alpha() {
+        return Err(Error::Unsupported(
+            "alpha planes (alpha channel type is not supported)".to_string(),
+        ));
+    }
     if !header.has_matrices() {
         return Err(Error::Unsupported(
             "quantization matrices are not embedded in the frame header \
@@ -36,9 +360,143 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
                 .to_string(),
         ));
     }
-    Err(Error::Unsupported(
-        "coefficient decoding is not yet implemented (ProRes DC/AC VLC, \
-         dequantisation and IDCT are pending)"
-            .to_string(),
-    ))
+    if header.byte_27 & 0x03 < 2 {
+        return Err(Error::Unsupported(
+            "quantization matrices are not embedded for decoding \
+             (frame byte 27 low bits select profile-default matrices, \
+             which are not supported)"
+                .to_string(),
+        ));
+    }
+    if (header.slice_table_header_byte >> 3) != 8 {
+        return Err(Error::Unsupported(format!(
+            "slice table header byte 0x{:02x} (top five bits must be 8)",
+            header.slice_table_header_byte
+        )));
+    }
+    let slice_w_mb = 1usize << (header.slice_resolution >> 4);
+    let slice_h_mb = 1usize << (header.slice_resolution & 0x0f);
+    if slice_h_mb != 1 || !matches!(slice_w_mb, 1 | 2 | 4 | 8) {
+        return Err(Error::Unsupported(format!(
+            "unsupported slice resolution {slice_w_mb}x{slice_h_mb} macroblocks \
+             (only height 1 with width 1, 2, 4 or 8 is supported)"
+        )));
+    }
+
+    let frame = &data[..header.frame_size];
+    let luma = header.luma_matrix.unwrap();
+    let chroma_m = header.chroma_matrix.unwrap();
+    let width = header.width as usize;
+    let height = header.height as usize;
+    let (cw, ch) = match header.chroma {
+        Chroma::Yuv422 => ((width + 1) / 2, height),
+        Chroma::Yuv444 => (width, height),
+    };
+    let mbcols = width.div_ceil(16);
+    let mbrows = height.div_ceil(16);
+    let slices_per_row = mbcols.div_ceil(slice_w_mb);
+    if header.slices.len() != slices_per_row * mbrows {
+        return Err(Error::Decode(format!(
+            "slice count {} does not match {} expected for {}x{} macroblocks at {}x{} resolution",
+            header.slices.len(),
+            slices_per_row * mbrows,
+            mbcols,
+            mbrows,
+            slice_w_mb,
+            slice_h_mb
+        )));
+    }
+
+    let mut planes: Vec<Vec<u16>> = vec![
+        vec![512; width * height],
+        vec![512; cw * ch],
+        vec![512; cw * ch],
+    ];
+
+    for (si, slice) in header.slices.iter().enumerate() {
+        let sdata = &frame[slice.offset..slice.offset + slice.size];
+        if sdata.len() < 6 {
+            return Err(Error::UnexpectedEof);
+        }
+        let b0 = sdata[0];
+        if b0 & 0x40 != 0 {
+            return Err(Error::Unsupported(
+                "alpha slices (alpha channel type is not supported)".to_string(),
+            ));
+        }
+        let byte1 = sdata[1];
+        let dcabs_order = ((b0 >> 3) as i32 - 1).clamp(0, 5) as usize;
+        let be16 = |o: usize| -> usize {
+            u16::from_be_bytes([sdata[o], sdata[o + 1]]) as usize
+        };
+        let len_y = be16(2);
+        let len_cb = be16(4);
+        if 6 + len_y + len_cb > sdata.len() {
+            return Err(Error::Decode(format!(
+                "slice {si} segment lengths run past the slice"
+            )));
+        }
+        let len_cr = sdata.len() - 6 - len_y - len_cb;
+        let segs: [&[u8]; 3] = [
+            &sdata[6..6 + len_y],
+            &sdata[6 + len_y..6 + len_y + len_cb],
+            &sdata[6 + len_y + len_cb..6 + len_y + len_cb + len_cr],
+        ];
+        let srow = si / slices_per_row;
+        let scol = (si % slices_per_row) * slice_w_mb;
+        let mut mbs: Vec<(usize, usize)> = Vec::new();
+        for dy in 0..slice_h_mb {
+            for dx in 0..slice_w_mb {
+                let (mbx, mby) = (scol + dx, srow * slice_h_mb + dy);
+                if mbx < mbcols && mby < mbrows {
+                    mbs.push((mbx, mby));
+                }
+            }
+        }
+        for (pi, seg) in segs.iter().enumerate() {
+            let is_chroma_422 = pi > 0 && header.chroma == Chroma::Yuv422;
+            let blocks_per_mb = if is_chroma_422 { 2 } else { 4 };
+            let nb = mbs.len() * blocks_per_mb;
+            let coeffs = decode_segment(seg, nb, dcabs_order)?;
+            let matrix = if pi == 0 { &luma } else { &chroma_m };
+            let (pw, ph) = if pi == 0 {
+                (width, height)
+            } else {
+                (cw, ch)
+            };
+            let mut pixels = [0u16; 64];
+            let mut bi = 0usize;
+            for &(mbx, mby) in &mbs {
+                let block_positions: Vec<(usize, usize)> = if is_chroma_422 {
+                    vec![(mbx, 2 * mby), (mbx, 2 * mby + 1)]
+                } else {
+                    vec![
+                        (2 * mbx, 2 * mby),
+                        (2 * mbx + 1, 2 * mby),
+                        (2 * mbx, 2 * mby + 1),
+                        (2 * mbx + 1, 2 * mby + 1),
+                    ]
+                };
+                for (bx, by) in block_positions {
+                    idct_block(&coeffs[bi], matrix, byte1, &mut pixels);
+                    bi += 1;
+                    for yy in 0..8 {
+                        let py = by * 8 + yy;
+                        if py >= ph {
+                            continue;
+                        }
+                        for xx in 0..8 {
+                            let px = bx * 8 + xx;
+                            if px >= pw {
+                                continue;
+                            }
+                            planes[pi][py * pw + px] = pixels[yy * 8 + xx];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(DecodedFrame { header, planes })
 }
