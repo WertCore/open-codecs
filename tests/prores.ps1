@@ -11,8 +11,9 @@
 # Streams using unimplemented features (alpha planes, no
 # embedded matrices) must be rejected by name with no output
 # file written. Dense multi-coefficient content that is not
-# yet bit-exact (residual +-1 IDCT rounding, see docs/details.md)
-# is deliberately not asserted here.
+# yet bit-exact (small residual +-1 IDCT rounding on some
+# streams, see docs/details.md) is deliberately not asserted
+# here; only differing-0 dense clips are included.
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
@@ -137,6 +138,7 @@ Test-Pixel 'dense_yuvtestsrc4444' 'hq' 'yuv444p10le' 'yuvtestsrc=size=64x48:rate
 Test-BasisPixel 'basis_0_1' 0 1 'hq'   'yuv422p10le'
 Test-BasisPixel 'basis_3_5' 3 5 'hq'   'yuv422p10le'
 Test-BasisPixel 'basis444_1_0' 1 0 '4444' 'yuv444p10le'
+Test-BasisPixel 'basis444_1_1' 1 1 '4444' 'yuv444p10le'
 
 $src = "-hide_banner -loglevel error -y -f lavfi -i `"testsrc2=size=64x48:rate=2:duration=1`" -frames:v 2 -c:v prores_ks"
 Test-Reject 'alpha4444'   "$src -profile:v 4444     -pix_fmt yuva444p10le -alpha_bits 16 `%MOV%" 'alpha'

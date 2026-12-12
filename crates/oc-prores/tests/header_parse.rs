@@ -300,7 +300,7 @@ impl BitWriter {
             return;
         }
         let mut z = 0usize;
-        while (1u32 << (z + k)) - (1u32 << k) > code_num {
+        while (1u32 << (z + 1 + k)) - (1u32 << k) <= code_num {
             z += 1;
         }
         for _ in 0..z {
@@ -394,9 +394,11 @@ fn dc4_zero_bits() -> BitWriter {
 }
 
 #[test]
-fn dequant_wraps_signed14() {
-    // F wraps to signed 14-bit after dequantisation (oracle
-    // probes: F=8193 decodes identically to F=-8191, F=16384 to 0).
+fn dequant_wraps_signed16_fused() {
+    // Fused dequant input x = coeff*matrix*byte1 wraps to
+    // signed 16-bit (oracle probes: coeff 8193 at matrix 4,
+    // x=32772, decodes identically to coeff -8191, x=-32764;
+    // coeff 16384, x=65536, decodes as 0).
     let frame_with_coeff = |c: i32| {
         let mut w = dc4_zero_bits();
         if c != 0 {
@@ -435,6 +437,57 @@ fn dither_dc_checkerboard_4444() {
     for yy in 0..8 {
         for xx in 0..8 {
             let want = if yy % 2 == 1 && xx % 2 == 0 { 513 } else { 512 };
+            assert_eq!(y[yy * 16 + xx], want, "pixel ({xx},{yy})");
+        }
+    }
+}
+
+#[test]
+fn dither_dc1_checkerboard_4444() {
+    // DC input x=4 (DC coeff 1, byte1=1, matrix 4) gives
+    // dev12 = 0 under the fused model, so the whole block is
+    // flat 512 (no dither checkerboard) -- discriminates the
+    // fused input from a rounded-F input, which would also
+    // give dev12=0 here but differs at x=5 (DC grid, round-16
+    // probes: x=5 gives dev12=1).
+    let mut w = BitWriter::new();
+    w.se(5, 1);
+    w.se(3, -1); // block 1 diff -1 (first diff always order 3)
+    w.se(1, 0); // block 2 diff 0 (prevdiff -1, order 1)
+    w.se(0, 0); // block 3 diff 0 (prevdiff 0, order 0)
+    let data = frame_with_ybits(w.finish(), 1, 0xC0);
+    let decoded = decode_frame(&data).unwrap();
+    assert!(decoded.planes[0].iter().all(|&v| v == 512));
+}
+
+#[test]
+fn pure_1_1_50_4444() {
+    // Single coefficient (u,v)=(1,1) with fused input x=200
+    // (coeff 50, byte1=1, matrix 4). Expected dev12 pattern is
+    // the oracle 12-bit readout for this crafted stream
+    // (round-16 probe data), converted by the dither formula.
+    let mut w = dc4_zero_bits();
+    w.ue(0, 8); // run to scan 3 = (1,1), block 0
+    w.ue_neg1(49);
+    w.bit(0); // positive level
+    let data = frame_with_ybits(w.finish(), 1, 0xC0);
+    let decoded = decode_frame(&data).unwrap();
+    let dev12: [i64; 64] = [
+        48, 41, 27, 10, -10, -27, -41, -48,
+        41, 35, 23, 8, -8, -23, -35, -41,
+        27, 23, 15, 5, -6, -16, -23, -27,
+        10, 8, 5, 2, -2, -6, -8, -10,
+        -10, -8, -6, -2, 2, 5, 8, 10,
+        -27, -23, -16, -6, 5, 15, 23, 27,
+        -41, -35, -23, -8, 8, 23, 35, 41,
+        -48, -41, -27, -10, 10, 27, 41, 48,
+    ];
+    const DITHER: [[i64; 2]; 2] = [[1, 2], [3, 0]];
+    let y = &decoded.planes[0];
+    for yy in 0..8 {
+        for xx in 0..8 {
+            let want =
+                ((2048 + dev12[yy * 8 + xx] + DITHER[yy % 2][xx % 2]) >> 2).clamp(1, 1023) as u16;
             assert_eq!(y[yy * 16 + xx], want, "pixel ({xx},{yy})");
         }
     }

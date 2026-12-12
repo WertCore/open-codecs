@@ -32,20 +32,19 @@
 //! are hard errors (no silent zero-fill). Coefficients decode
 //! bit-exactly (DC/AC VLC tables, scan order and slice tiling
 //! verified against oracle-decoded coefficients), and the
-//! separable integer butterfly IDCT is bit-exact on
-//! single-coefficient patterns and solid content; on dense
-//! multi-coefficient blocks its rounding differs from the
-//! oracle's by 1 sample step (rarely 2, measured on a Standard-
-//! profile testsrc2 probe: 11.5% of samples differing) on a
-//! profile-dependent fraction of pixels (measured post-dither
-//! proper streams: testsrc2 4444 4.31%, 4444XQ 5.15%,
-//! mandelbrot 4444 5.52%, random 4444 9.78%, HQ 3.79%,
-//! STD 11.54%, LT 4.75%, random HQ 5.18%; the 4:4:4 path runs
-//! a 12-bit intermediate with ordered-dither conversion and
-//! dequantised coefficients wrap to signed 14-bit, both
-//! oracle-verified), so dense content is not yet
-//! bit-exact overall — see the PR description for measured
-//! per-case numbers. [`decode_frame`] derives IDCT saturation
+//! spec-structured integer IDCT (fused dequant input, per-pass
+//! rounding stages, per-format second pass) is bit-exact on
+//! single-coefficient patterns, solid content, the DC grid,
+//! and all crafted discriminators; on dense multi-coefficient
+//! blocks a small residual of ±1 sample-step errors remains
+//! (measured on dense encoder-stream probe subsets: 0.81% of
+//! 4:4:4 samples and 0.38% of 4:2:2 samples differing, max
+//! delta 1; the 4:4:4 path runs a 12-bit intermediate with
+//! ordered-dither conversion and the fused dequant input
+//! wraps to signed 16-bit, both oracle-verified), so dense
+//! content is not yet bit-exact overall — see the PR
+//! description for measured per-case numbers.
+//! [`decode_frame`] derives IDCT saturation
 //! bounds from the frame chroma format; raw streams whose
 //! container profile tag disagrees with the frame chroma format
 //! (e.g. 4:4:4-coded frames in a 4:2:2-profile container) should
