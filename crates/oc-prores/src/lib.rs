@@ -39,7 +39,10 @@
 //! profile testsrc2 probe: 11.5% of samples differing) on a
 //! profile-dependent fraction of pixels (measured: HQ noise
 //! 8.1%, 4:4:4 testsrc2 19.8%, noise 25.0%, mandelbrot 4:4:4
-//! 26.6%), so dense content is not yet
+//! 26.6% — pre-dither-path figures; the 4:4:4 path now runs a
+//! 12-bit intermediate with ordered-dither conversion and
+//! dequantised coefficients wrap to signed 14-bit, both
+//! oracle-verified), so dense content is not yet
 //! bit-exact overall — see the PR description for measured
 //! per-case numbers. [`decode_frame`] derives IDCT saturation
 //! bounds from the frame chroma format; raw streams whose
