@@ -57,13 +57,17 @@ fn handle_frame(
     sample: &[u8],
     out_path: &str,
     out: &mut Option<fs::File>,
+    clamp: Option<(i64, i64)>,
 ) -> Result<usize, String> {
     let header = oc_prores::parse_frame(sample)
         .map_err(|e| format!("frame {index}: {e}"))?;
     let consumed = header.frame_size;
     println!("frame {index}: {} ({} bytes)", describe(&header), consumed);
-    let decoded = oc_prores::decode_frame(sample)
-        .map_err(|e| format!("frame {index}: {e}"))?;
+    let decoded = match clamp {
+        Some((lo, hi)) => oc_prores::decode_frame_with_clamp(sample, lo, hi),
+        None => oc_prores::decode_frame(sample),
+    }
+    .map_err(|e| format!("frame {index}: {e}"))?;
     if out.is_none() {
         *out = Some(
             fs::File::create(out_path)
@@ -143,6 +147,15 @@ fn main() -> ExitCode {
                     entry.codec_name()
                 ));
             }
+            // IDCT output saturation bounds depend on the
+            // container profile (verified by crafted frames):
+            // 4:4:4 profiles (ap4h/ap4x/ap4b) saturate to
+            // [1, 1023]; the 4:2:2 profiles to [4, 1019].
+            let clamp = if matches!(&entry.fourcc, b"ap4h" | b"ap4x" | b"ap4b") {
+                Some((1, 1023))
+            } else {
+                Some((4, 1019))
+            };
             let mut file = fs::File::open(&args[0])
                 .map_err(|e| format!("{}: {e}", args[0]))?;
             for (idx, &(offset, size)) in track.sample_table().iter().enumerate() {
@@ -151,7 +164,7 @@ fn main() -> ExitCode {
                 }
                 let sample = oc_mp4::read_at(&mut file, offset, size as usize)
                     .map_err(|e| format!("sample {idx}: {e}"))?;
-                handle_frame(idx, &sample, &args[1], &mut out_file)?;
+                handle_frame(idx, &sample, &args[1], &mut out_file, clamp)?;
             }
             Ok(())
         } else {
@@ -162,7 +175,7 @@ fn main() -> ExitCode {
                 if idx >= limit {
                     break;
                 }
-                let consumed = handle_frame(idx, &data[pos..], &args[1], &mut out_file)?;
+                let consumed = handle_frame(idx, &data[pos..], &args[1], &mut out_file, None)?;
                 if consumed == 0 {
                     return Err(format!("frame {idx}: zero frame size"));
                 }
