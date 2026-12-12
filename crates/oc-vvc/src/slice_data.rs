@@ -2941,16 +2941,16 @@ impl<'a> SliceDecoder<'a> {
                     (
                         p[&(-1, y)],
                         p[&(x, -1)],
-                        32 >> ((y << 1) >> nscale),
-                        32 >> ((x << 1) >> nscale),
+                        pdpc_weight(y, nscale),
+                        pdpc_weight(x, nscale),
                     )
                 } else if mode == 18 || mode == 50 {
                     let base = pred[(y * w + x) as usize];
                     (
                         p[&(-1, y)] - p[&(-1, -1)] + base,
                         p[&(x, -1)] - p[&(-1, -1)] + base,
-                        if mode == 18 { 32 >> ((y << 1) >> nscale) } else { 0 },
-                        if mode == 50 { 32 >> ((x << 1) >> nscale) } else { 0 },
+                        if mode == 18 { pdpc_weight(y, nscale) } else { 0 },
+                        if mode == 50 { pdpc_weight(x, nscale) } else { 0 },
                     )
                 } else if mode < 18 && nscale >= 0 {
                     let inva = inv_angle(intra_pred_angle(mode));
@@ -2960,7 +2960,7 @@ impl<'a> SliceDecoder<'a> {
                     } else {
                         0
                     };
-                    (0, rt, 32 >> ((y << 1) >> nscale), 0)
+                    (0, rt, pdpc_weight(y, nscale), 0)
                 } else if mode > 50 && nscale >= 0 {
                     let inva = inv_angle(intra_pred_angle(mode));
                     let dy = y + (((x + 1) * inva + 256) >> 9);
@@ -2969,7 +2969,7 @@ impl<'a> SliceDecoder<'a> {
                     } else {
                         0
                     };
-                    (rl, 0, 0, 32 >> ((x << 1) >> nscale))
+                    (rl, 0, 0, pdpc_weight(x, nscale))
                 } else {
                     (0, 0, 0, 0)
                 };
@@ -3263,6 +3263,21 @@ fn clip1(v: i32, bitdepth: i32) -> i32 {
     clip3(0, (1 << bitdepth) - 1, v)
 }
 
+/// PDPC weight `32 >> ((pos << 1) >> nscale)` (8.4.5.2.15 eqs.
+/// 402/403/406/407/411/417). The spec shift is mathematical: once
+/// the shift amount reaches 5 the weight is 0. Guarding here also
+/// avoids Rust shift-overflow panics (debug) / masked-shift wrong
+/// weights (release) for large pos with small nscale (e.g. tall
+/// blocks: 4x64 planar, 4x32 angular mode 2).
+fn pdpc_weight(pos: i32, nscale: i32) -> i32 {
+    let shift = (pos << 1) >> nscale;
+    if shift >= 5 {
+        0
+    } else {
+        32 >> shift
+    }
+}
+
 fn intra_pred_angle(mode: i32) -> i32 {
     match mode {
         -14 => 512,
@@ -3444,3 +3459,29 @@ const FG: [[i32; 4]; 32] = [
     [1, 17, 31, 15],
     [1, 17, 31, 15],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::pdpc_weight;
+
+    #[test]
+    fn pdpc_weight_matches_spec_and_never_overflows() {
+        // (pos, nscale) -> weight = 32 >> ((pos<<1)>>nscale), 0 if shift>=5.
+        assert_eq!(pdpc_weight(0, 0), 32); // shift 0
+        assert_eq!(pdpc_weight(1, 0), 8); // shift 2
+        assert_eq!(pdpc_weight(2, 0), 2); // shift 4
+        assert_eq!(pdpc_weight(3, 0), 0); // shift 6
+        // Tall-block regressions (reviewer fuzz seeds 42/777):
+        // 4x32 angular mode 2 reaches y=31 with nscale=0 (shift 62),
+        // and y=16 (shift 32) previously panicked in debug and
+        // produced weight 32 in release via masked shift.
+        assert_eq!(pdpc_weight(16, 0), 0);
+        assert_eq!(pdpc_weight(31, 0), 0);
+        assert_eq!(pdpc_weight(63, 0), 0);
+        assert_eq!(pdpc_weight(1000, 0), 0);
+        // nscale=2: shift = (pos<<1)>>2; pos 8 -> 4 -> weight 2.
+        assert_eq!(pdpc_weight(8, 2), 2);
+        assert_eq!(pdpc_weight(16, 2), 0); // shift 8
+        assert_eq!(pdpc_weight(0, 2), 32);
+    }
+}
