@@ -20,17 +20,19 @@ pub mod avc;
 pub mod hevc;
 pub mod vp8;
 pub mod vp9;
+pub mod vvc;
 
 pub use av1::AV1;
 pub use avc::AVC;
 pub use hevc::HEVC;
 pub use vp8::VP8;
 pub use vp9::VP9;
+pub use vvc::VVC;
 
 use oc_media::Codec;
 
 /// Every codec the build ships, in registration order.
-pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1, &vp9::VP9, &avc::AVC, &vp8::VP8];
+pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1, &vp9::VP9, &avc::AVC, &vp8::VP8, &vvc::VVC];
 
 /// Every codec the build ships, in registration order.
 pub fn all() -> &'static [&'static dyn Codec] {

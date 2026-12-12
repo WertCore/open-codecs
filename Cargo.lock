@@ -28,6 +28,7 @@ dependencies = [
  "oc-mp3",
  "oc-mp4",
  "oc-prores",
+ "oc-vvc",
  "oc-wav",
 ]
 
@@ -42,6 +43,7 @@ dependencies = [
  "oc-mp4",
  "oc-vp8",
  "oc-vp9",
+ "oc-vvc",
 ]
 
 [[package]]
@@ -118,6 +120,10 @@ version = "0.1.0"
 
 [[package]]
 name = "oc-vp9"
+version = "0.1.0"
+
+[[package]]
+name = "oc-vvc"
 version = "0.1.0"
 
 [[package]]

@@ -16,6 +16,7 @@ path = "src/bin/ocprobe.rs"
 
 [dependencies]
 oc-avc = { path = "../oc-avc" }
+oc-vvc = { path = "../oc-vvc" }
 oc-hevc = { path = "../oc-hevc" }
 oc-codecs = { path = "../oc-codecs" }
 oc-media = { path = "../oc-media" }
