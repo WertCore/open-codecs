@@ -3,7 +3,7 @@
 //! Coverage: the leading fields are parsed in syntax order:
 //! `sh_picture_header_in_slice_header_flag`, the picture-header
 //! prefix when the flag is set (see `picture::PictureHeader`), and
-//! `sh_first_slice_segment_in_pic_flag`. The remainder of the slice
+//! `sh_first_slice_segment_in_pic_flag` (only locatable when no\n//! inline picture header precedes it; with an inline PH the full\n//! PH syntax would first have to be parsed). The remainder of the slice
 //! header (slice address, slice type, POC/reference signalling,
 //! QP and loop-filter overrides, entry points, ...) and all slice
 //! *data* (CABAC) are not parsed/decoded yet; VCL NALs are rejected
@@ -20,7 +20,7 @@ pub struct SliceHeader {
     pub picture_header_in_slice_header_flag: bool,
     /// PPS id from an inline picture header, when present.
     pub pic_parameter_set_id: Option<u32>,
-    pub first_slice_segment_in_pic_flag: bool,
+    pub first_slice_segment_in_pic_flag: Option<bool>,
     /// False: slice-header tail and slice data are not parsed yet.
     pub trailing_syntax_parsed: bool,
     pub bits_consumed: usize,
@@ -36,7 +36,11 @@ impl SliceHeader {
         } else {
             None
         };
-        let first_slice_segment_in_pic_flag = r.flag()?;
+        let first_slice_segment_in_pic_flag = if picture_header_in_slice_header_flag {
+            None
+        } else {
+            Some(r.flag()?)
+        };
         Ok(SliceHeader {
             picture_header_in_slice_header_flag,
             pic_parameter_set_id,
@@ -71,7 +75,7 @@ mod tests {
         let sh = SliceHeader::parse_nal(&nal).unwrap();
         assert!(sh.picture_header_in_slice_header_flag);
         assert_eq!(sh.pic_parameter_set_id, Some(0));
-        assert!(sh.first_slice_segment_in_pic_flag);
+        assert_eq!(sh.first_slice_segment_in_pic_flag, None); // inline PH precedes it
         assert!(!sh.trailing_syntax_parsed);
     }
 
@@ -85,6 +89,6 @@ mod tests {
         let sh = SliceHeader::parse_nal(&nal).unwrap();
         assert!(!sh.picture_header_in_slice_header_flag);
         assert_eq!(sh.pic_parameter_set_id, None);
-        assert!(!sh.first_slice_segment_in_pic_flag);
+        assert_eq!(sh.first_slice_segment_in_pic_flag, Some(false));
     }
 }

@@ -128,16 +128,18 @@ mod tests {
 
     fn sps_nal() -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.ue(0);
+        w.u(0, 4);
+        w.u(0, 4);
         w.u(0, 3);
-        w.ue(1);
-        w.ue(128);
-        w.ue(128);
+        w.u(1, 2);
         w.flag(false);
-        w.ue(2);
-        w.ue(2);
-        w.ue(4);
-        w.flag(true);
+        w.ue(128);
+        w.ue(128);
+        w.flag(false); // conformance window
+        w.flag(false); // flag after conformance window
+        w.ue(2); // bit depth luma 10 (single depth element)
+        w.ue(4); // log2_max_pic_order_cnt_lsb_minus4
+        w.flag(true); // no_pic_partition
         w.flag(false);
         w.flag(false);
         let mut v = vec![0x00, 0x79];
@@ -147,8 +149,8 @@ mod tests {
 
     fn pps_nal() -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.ue(0);
-        w.ue(0);
+        w.u(0, 4);
+        w.u(0, 4);
         w.flag(false);
         let mut v = vec![0x00, 0x81];
         v.extend_from_slice(&w.finish_rbsp());
@@ -181,7 +183,7 @@ mod tests {
         // The slice-header prefix was still recorded for probing.
         let sh = d.last_slice_header().expect("slice header prefix recorded");
         assert_eq!(sh.pic_parameter_set_id, Some(0));
-        assert!(sh.first_slice_segment_in_pic_flag);
+        assert_eq!(sh.first_slice_segment_in_pic_flag, None);
         assert!(d.flush().is_empty());
     }
 
