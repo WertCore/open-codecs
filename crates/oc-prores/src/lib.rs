@@ -36,9 +36,10 @@
 //! single-coefficient patterns and solid content; on dense
 //! multi-coefficient blocks its rounding differs from the
 //! oracle's by 1 sample step (rarely 2, measured on a Standard-
-//! profile testsrc2 probe) on a profile-dependent fraction of
-//! pixels (~1-4% on dense 4:2:2 clips; up to ~27% on dense
-//! 4:4:4-profile content), so dense content is not yet
+//! profile testsrc2 probe: 11.5% of samples differing) on a
+//! profile-dependent fraction of pixels (measured: HQ noise
+//! 8.1%, 4:4:4 testsrc2 19.8%, noise 25.0%, mandelbrot 4:4:4
+//! 26.6%), so dense content is not yet
 //! bit-exact overall — see the PR description for measured
 //! per-case numbers. [`decode_frame`] derives IDCT saturation
 //! bounds from the frame chroma format; raw streams whose

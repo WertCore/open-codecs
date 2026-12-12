@@ -73,8 +73,9 @@
 //!   fitted against crafted single-coefficient oracle patterns;
 //!   pixel-exact on those patterns and on solid content, but
 //!   its rounding still differs from the oracle's spec integer
-//!   IDCT by at most 1 sample step on a minority of pixels in
-//!   dense multi-coefficient blocks — see lib.rs), followed by
+//!   IDCT by 1 sample step (rarely 2) on a profile-dependent
+//!   fraction of pixels in dense multi-coefficient blocks —
+//!   see lib.rs), followed by
 //!   profile-dependent output saturation.
 //! - Scan order (empirically derived from oracle streams; not
 //!   plain Morton): the DC block (u<4, v<4) scans in Morton
