@@ -197,6 +197,11 @@ mod tests {
             d.decode_nal(&[0x00, 0xf9, 0x80]),
             Err(Error::InvalidNalType(31))
         );
+        // Reserved VCL-range type 11 is not a defined VCL type.
+        assert_eq!(
+            d.decode_nal(&[0x00, 0x59, 0x80]),
+            Err(Error::InvalidNalType(11))
+        );
         // Garbage: forbidden_zero_bit set.
         assert!(d.decode_nal(&[0xff, 0xff]).is_err());
     }

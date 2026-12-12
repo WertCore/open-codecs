@@ -5,12 +5,20 @@
 //!   * `ProfileTierLevel` (the VPS form) is parsed in full.
 //!   * `Sps` is parsed from `sps_video_parameter_set_id` through
 //!     `sps_subpic_info_present_flag`, including the in-SPS
-//!     profile/tier/level block. That block's trailing 27 bits
+//!     profile/tier/level block. That block's trailing bits
 //!     (compatibility/constraint signalling after the level) are
-//!     skipped as a fixed-length field: their exact internal split
-//!     across sub-fields is not yet modelled, and the block is
-//!     validated only against Main10-class conformance streams
-//!     (see `tests/vvc.ps1`). Everything after
+//!     skipped, with the length conditional on
+//!     `sps_max_sub_layers_minus1`: a fixed 19-bit tail plus an
+//!     8-bit sub-layer level field present only when
+//!     `max_sub_layers_minus1 > 0` (45-bit block in total with the
+//!     leading fields, 37 bits when it is zero — the IBC_E_1 case).
+//!     Their exact internal split beyond the level is not modelled,
+//!     and the block is validated only against Main10-class
+//!     conformance streams (see `tests/vvc.ps1`). Scope limits:
+//!     a set `flag_after_conformance_window` bit, a 4:4:4 chroma
+//!     format, and profile/tier/level profiles other than the
+//!     Main10-class profiles 1/2 are rejected by name rather than
+//!     guessed at (see `Sps::parse_nal`). Everything after
 //!     `sps_subpic_info_present_flag` (subpicture details,
 //!     chroma-location, reference picture lists, quantization, VUI,
 //!     extension and trailing syntax) is not parsed yet; see
@@ -23,18 +31,20 @@
 //!
 //! The SPS field order and bit offsets used here were validated
 //! against JVET FDIS conformance streams (DMVR_B_4, ALF_B_3,
-//! RAP_A_1, 8b420_A_2) whose picture sizes, bit depths and levels
-//! are stated in their accompanying .txt files and confirmed with
-//! FFmpeg's native VVC decoder: e.g. DMVR_B_4 parses to 128x128,
-//! 10-bit, profile_idc 2, level 32; 8b420_A_2 to 832x480, 8-bit.
-//! Known gap: IBC_E_1 (max_sub_layers_minus1 = 0) has an in-SPS
-//! profile/tier/level block 8 bits shorter than the fixed-length
-//! form above; the sanity checks in `Sps::parse_nal` reject it with
-//! `InvalidParameterSet` instead of silently misparsing it.
+//! RAP_A_1, 8b420_A_2, 8b420_B_2 and IBC_E_1) whose picture sizes,
+//! bit depths and levels are stated in their accompanying .txt
+//! files and confirmed with FFmpeg's native VVC decoder: e.g.
+//! DMVR_B_4 parses to 128x128, 10-bit, profile_idc 2, level 32;
+//! IBC_E_1 (max_sub_layers_minus1 = 0) to 416x240, 10-bit, level 32.
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
 use crate::error::{Error, Result};
 use crate::nal::NalHeader;
+
+/// Maximum luma picture dimension accepted by the SPS sanity
+/// checks (H.266 level bound, samples per side). Larger
+/// Exp-Golomb values are rejected by name before any use.
+pub const MAX_PIC_DIMENSION_IN_LUMA_SAMPLES: u32 = 32768;
 
 /// Run `f` on a BitReader over the RBSP of `nal[2..]`.
 fn with_rbsp<T>(
@@ -72,13 +82,25 @@ impl ProfileTierLevel {
         let profile_space = r.u(2)? as u8;
         let tier_flag = r.flag()?;
         let profile_idc = r.u(5)? as u8;
+        // Scope limit, applied consistently to the whole syntax:
+        // only the Main10-class profiles (1 and 2) have their
+        // sub-layer signalling modelled below. For any other
+        // profile the general fields above and the sub-layer
+        // section are not unconditionally aligned, so reject by
+        // name instead of reading the constraint flags and then
+        // silently misaligning the sub-layer section.
+        if profile_idc != 1 && profile_idc != 2 {
+            return Err(Error::Unsupported(
+                "profile_tier_level for non-Main10-class profile_idc not modelled",
+            ));
+        }
         let compatibility_flags = r.u(32)?;
         let constraint_indicator_flags = r.u64(48)?;
         let level_idc = r.u(8)? as u8;
 
         let mut sub_layer_profile_present = [false; 8];
         let mut sub_layer_level_present = [false; 8];
-        if profile_idc == 1 || profile_idc == 2 {
+        {
             for slot in sub_layer_profile_present
                 .iter_mut()
                 .take(max_sub_layers_minus1 as usize)
@@ -132,7 +154,7 @@ pub struct Vps {
     pub max_layers_minus1: u8,
     pub max_sub_layers_minus1: u8,
     pub layer_id: [u8; 1],
-    pub ptl: Option<ProfileTierLevel>,
+    pub ptl: ProfileTierLevel,
     pub sub_layer_ordering_info_present_flag: bool,
     /// Per sub-layer (max_dec_pic_buffering_minus1,
     /// max_num_reorder_pics, max_latency_increase_plus1) for the
@@ -150,18 +172,23 @@ impl Vps {
             let max_layers_minus1 = r.u(6)? as u8;
             let max_sub_layers_minus1 = r.u(3)? as u8;
             let layer_id = [r.u(6)? as u8];
-            let ptl = ProfileTierLevel::parse(r, max_sub_layers_minus1).ok();
+            // The VPS profile/tier/level is mandatory syntax: any
+            // failure here is a hard parse error, never a silent
+            // fall-through to ordering-info parsing at a wrong
+            // bit offset.
+            let ptl = ProfileTierLevel::parse(r, max_sub_layers_minus1)?;
             let mut sub_layer_ordering = Vec::new();
-            let mut sub_layer_ordering_info_present_flag = false;
-            if let Ok(flag) = r.flag() {
-                sub_layer_ordering_info_present_flag = flag;
-                let start = if flag { 0 } else { max_sub_layers_minus1 as usize };
-                for _ in start..=max_sub_layers_minus1 as usize {
-                    let a = r.ue()?;
-                    let b = r.ue()?;
-                    let c = r.ue()?;
-                    sub_layer_ordering.push((a, b, c));
-                }
+            let sub_layer_ordering_info_present_flag = r.flag()?;
+            let start = if sub_layer_ordering_info_present_flag {
+                0
+            } else {
+                max_sub_layers_minus1 as usize
+            };
+            for _ in start..=max_sub_layers_minus1 as usize {
+                let a = r.ue()?;
+                let b = r.ue()?;
+                let c = r.ue()?;
+                sub_layer_ordering.push((a, b, c));
             }
             Ok(Vps {
                 video_parameter_set_id,
@@ -192,9 +219,10 @@ pub struct Sps {
     pub pic_width_in_luma_samples: u32,
     pub pic_height_in_luma_samples: u32,
     pub conformance_window_flag: bool,
-    /// Second flag bit after the conformance-window flag (zero in
-    /// every conformance stream examined; its syntax role is not
-    /// yet identified, so it is recorded but not interpreted).
+    /// Second flag bit after the conformance-window flag. Its
+    /// syntax role is not yet identified; streams that set it are
+    /// rejected by name in `Sps::parse_nal` (scope limit), so a
+    /// successfully parsed SPS always has this clear.
     pub flag_after_conformance_window: bool,
     pub conf_win_left_offset: u32,
     pub conf_win_right_offset: u32,
@@ -224,26 +252,48 @@ impl Sps {
             let video_parameter_set_id = r.u(4)? as u8;
             let seq_parameter_set_id = r.u(4)? as u8;
             let max_sub_layers_minus1 = r.u(3)? as u8;
+            // u(3) can hold 7, but temporal-id space (also u(3)
+            // for nuh_temporal_id_plus1) caps sub-layers at 7
+            // layers total, i.e. max_sub_layers_minus1 <= 6.
+            if max_sub_layers_minus1 > 6 {
+                return Err(Error::InvalidParameterSet(
+                    "max_sub_layers_minus1 > 6",
+                ));
+            }
             let chroma_format_idc = r.u(2)?;
-            if chroma_format_idc > 3 {
-                return Err(Error::InvalidParameterSet("chroma_format_idc > 3"));
+            // Scope limit: 4:4:4 (and any separate-colour-plane
+            // conditional tied to it) is not modelled; Main10-class
+            // 4:2:0 / monochrome streams are the validated scope.
+            if chroma_format_idc == 3 {
+                return Err(Error::Unsupported(
+                    "SPS chroma_format_idc=3 (4:4:4) not modelled",
+                ));
             }
             let ptl_present_flag = r.flag()?;
             let (mut ptl_profile_space, mut ptl_tier_flag, mut ptl_profile_idc, mut ptl_level_idc) =
                 (None, None, None, None);
             if ptl_present_flag {
-                // In-SPS profile/tier/level block (45 bits in the
-                // conformance streams examined): 2 unidentified
+                // In-SPS profile/tier/level block: 2 unidentified
                 // bits, profile_space u(2), tier_flag u(1),
-                // profile_idc u(5), level_idc u(8), then a fixed
-                // 27-bit compatibility/constraint tail that is
-                // skipped (see module docs).
+                // profile_idc u(5), level_idc u(8), then a
+                // compatibility/constraint tail that is skipped.
+                // The tail length is conditional on
+                // max_sub_layers_minus1 (H.266 PTL sub-layer
+                // signalling): a fixed 19-bit tail plus an 8-bit
+                // sub-layer level field present only when
+                // max_sub_layers_minus1 > 0. Total block is thus
+                // 45 bits when max_sub_layers_minus1 > 0 and
+                // 37 bits when it is zero (e.g. IBC_E_1, whose
+                // picture size immediately follows at that offset).
                 r.skip(2)?;
                 ptl_profile_space = Some(r.u(2)? as u8);
                 ptl_tier_flag = Some(r.flag()?);
                 ptl_profile_idc = Some(r.u(5)? as u8);
                 ptl_level_idc = Some(r.u(8)? as u8);
-                r.skip(27)?;
+                r.skip(19)?;
+                if max_sub_layers_minus1 > 0 {
+                    r.skip(8)?;
+                }
             }
             let pic_width_in_luma_samples = r.ue()?;
             let pic_height_in_luma_samples = r.ue()?;
@@ -256,8 +306,51 @@ impl Sps {
                 b = r.ue()?;
             }
             let flag_after_conformance_window = r.flag()?;
+            // Scope limit: this bit's syntax role is not yet
+            // identified (it is zero in every conformance stream
+            // examined). Reject streams that set it by name
+            // instead of guessing at its meaning and misaligning
+            // every following field.
+            if flag_after_conformance_window {
+                return Err(Error::Unsupported(
+                    "SPS flag after conformance window is set; syntax role not modelled",
+                ));
+            }
             let bit_depth_luma_minus8 = r.ue()?;
             let log2_max_pic_order_cnt_lsb_minus4 = r.ue()?;
+            // Sanity bounds, validated before any tile-loop
+            // consumption below. Picture dimensions are capped at
+            // the H.266 level bound (32768 luma samples per side);
+            // an Exp-Golomb value like 2^30-1 is a named error,
+            // never an allocation size.
+            if pic_width_in_luma_samples == 0
+                || pic_height_in_luma_samples == 0
+                || pic_width_in_luma_samples > MAX_PIC_DIMENSION_IN_LUMA_SAMPLES
+                || pic_height_in_luma_samples > MAX_PIC_DIMENSION_IN_LUMA_SAMPLES
+            {
+                return Err(Error::InvalidParameterSet(
+                    "pic_width/pic_height_in_luma_samples out of range",
+                ));
+            }
+            let sub_x = if chroma_format_idc == 0 { 1 } else { 2 };
+            let sub_y = if chroma_format_idc == 1 { 2 } else { 1 };
+            let cropped_w = pic_width_in_luma_samples
+                .saturating_sub((l + rr).saturating_mul(sub_x));
+            let cropped_h = pic_height_in_luma_samples
+                .saturating_sub((t + b).saturating_mul(sub_y));
+            if cropped_w == 0 || cropped_h == 0 {
+                return Err(Error::InvalidParameterSet(
+                    "conformance window crops picture to zero size",
+                ));
+            }
+            if bit_depth_luma_minus8 > 8 {
+                return Err(Error::InvalidParameterSet("bit_depth_luma_minus8 > 8"));
+            }
+            if log2_max_pic_order_cnt_lsb_minus4 > 12 {
+                return Err(Error::InvalidParameterSet(
+                    "log2_max_pic_order_cnt_lsb_minus4 > 12",
+                ));
+            }
             let no_pic_partition_flag = r.flag()?;
             let mut log2_ctu_size = None;
             let mut num_exp_tile_columns_minus1 = 0;
@@ -279,19 +372,7 @@ impl Sps {
             }
             let entropy_coding_sync_enabled_flag = r.flag()?;
             let subpic_info_present_flag = r.flag()?;
-            if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
-                return Err(Error::InvalidParameterSet(
-                    "pic_width/pic_height_in_luma_samples is zero",
-                ));
-            }
-            if bit_depth_luma_minus8 > 8 {
-                return Err(Error::InvalidParameterSet("bit_depth_luma_minus8 > 8"));
-            }
-            if log2_max_pic_order_cnt_lsb_minus4 > 12 {
-                return Err(Error::InvalidParameterSet(
-                    "log2_max_pic_order_cnt_lsb_minus4 > 12",
-                ));
-            }            Ok(Sps {
+            Ok(Sps {
                 video_parameter_set_id,
                 seq_parameter_set_id,
                 max_sub_layers_minus1,
@@ -330,9 +411,11 @@ impl Sps {
         self.bit_depth_luma_minus8 + 8
     }
 
-    /// Chroma bit depth is taken equal to luma: no separate chroma
-    /// bit-depth syntax element is parsed (Main10-class streams
-    /// signal a single depth; see module docs).
+    /// Chroma bit depth, taken equal to luma. Scope limit: no
+    /// separate chroma bit-depth syntax element is parsed — this
+    /// is correct for the Main10-class 4:2:0 streams in the
+    /// validated scope (all oracle streams) and is not a claim
+    /// about streams signalling differing chroma depth.
     pub fn bit_depth_chroma(&self) -> u32 {
         self.bit_depth_luma()
     }
@@ -487,6 +570,158 @@ mod tests {
         assert_eq!(pps.pic_parameter_set_id, 2);
         assert_eq!(pps.seq_parameter_set_id, 3);
         assert!(pps.mixed_nalu_allowed_flag);
+    }
+
+    /// PTL block for max_sub_layers_minus1 = 0: the 8-bit
+    /// sub-layer level field is absent, so the tail after the
+    /// level is the fixed 19 bits only (37-bit block total).
+    fn write_ptl_block_max_sub_zero(w: &mut BitWriter) {
+        w.u(0, 2); // unidentified leading bits
+        w.u(0, 2); // profile_space
+        w.flag(false); // tier (Main)
+        w.u(2, 5); // profile_idc as read on Main10 conformance streams
+        w.u(32, 8); // level_idc
+        for _ in 0..19 {
+            w.flag(false);
+        }
+    }
+
+    #[test]
+    fn parses_sps_max_sub_layers_zero() {
+        // Reviewer-probed shape: intended 1280x96 with the shorter
+        // (37-bit) PTL block must parse to exactly those dims.
+        let mut w = BitWriter::new();
+        w.u(0, 4); // vps id
+        w.u(0, 4); // sps id
+        w.u(0, 3); // max_sub_layers_minus1 = 0
+        w.u(1, 2); // chroma 4:2:0
+        w.flag(true); // ptl present
+        write_ptl_block_max_sub_zero(&mut w);
+        w.ue(1280); // width
+        w.ue(96); // height
+        w.flag(false); // conformance window
+        w.flag(false); // flag after conformance window
+        w.ue(2); // bit depth luma 10
+        w.ue(1); // log2_max_pic_order_cnt_lsb_minus4 -> 5
+        w.flag(true); // no_pic_partition
+        w.flag(false); // entropy_coding_sync
+        w.flag(false); // subpic_info_present
+        let sps = Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())).unwrap();
+        assert_eq!(sps.max_sub_layers_minus1, 0);
+        assert_eq!(sps.pic_width_in_luma_samples, 1280);
+        assert_eq!(sps.pic_height_in_luma_samples, 96);
+        assert_eq!(sps.bit_depth_luma(), 10);
+        assert_eq!(sps.ptl_profile_idc, Some(2));
+        assert_eq!(sps.ptl_level_idc, Some(32));
+        assert_eq!(sps.log2_max_pic_order_cnt_lsb(), 5);
+    }
+
+    #[test]
+    fn rejects_implausible_sps_shapes_by_name() {
+        // Huge dimensions (reviewer probe: 1073741823 x 1073741823).
+        let mut w = BitWriter::new();
+        w.u(0, 4);
+        w.u(0, 4);
+        w.u(0, 3);
+        w.u(1, 2);
+        w.flag(false);
+        w.ue(1073741823);
+        w.ue(1073741823);
+        w.flag(false);
+        w.flag(false);
+        w.ue(2);
+        w.ue(0);
+        assert!(matches!(
+            Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())),
+            Err(Error::InvalidParameterSet(_))
+        ));
+
+        // max_sub_layers_minus1 = 7 (out of u(3) temporal range).
+        let mut w = BitWriter::new();
+        w.u(0, 4);
+        w.u(0, 4);
+        w.u(7, 3);
+        w.u(1, 2);
+        w.flag(false);
+        assert!(matches!(
+            Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())),
+            Err(Error::InvalidParameterSet(_))
+        ));
+
+        // 4:4:4 chroma is out of the modelled scope.
+        let mut w = BitWriter::new();
+        w.u(0, 4);
+        w.u(0, 4);
+        w.u(0, 3);
+        w.u(3, 2);
+        w.flag(false);
+        assert!(matches!(
+            Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Unidentified flag after the conformance window set.
+        let mut w = BitWriter::new();
+        w.u(0, 4);
+        w.u(0, 4);
+        w.u(0, 3);
+        w.u(1, 2);
+        w.flag(false);
+        w.ue(128);
+        w.ue(128);
+        w.flag(false);
+        w.flag(true);
+        assert!(matches!(
+            Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    fn vps_nal(profile_idc: u32, truncate_ptl: bool) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.u(0, 4); // vps id
+        w.u(0, 6); // max_layers_minus1
+        w.u(0, 3); // max_sub_layers_minus1
+        w.u(0, 6); // layer_id[0]
+        w.u(0, 2); // profile_space
+        w.flag(false); // tier
+        w.u(profile_idc, 5);
+        if truncate_ptl {
+            // Stop in the middle of the compatibility flags.
+            w.u(0, 4);
+            let mut v = vec![0x00, 0x71]; // type 14 (VPS), temporal 1
+            v.extend_from_slice(&w.finish_rbsp());
+            return v;
+        }
+        w.u(0, 32); // compatibility flags
+        for _ in 0..48 {
+            w.flag(false); // constraint flags
+        }
+        w.u(32, 8); // level_idc
+        for _ in 0..8 {
+            w.u(0, 2); // reserved_zero_2bits (max_sub = 0)
+        }
+        w.flag(false); // sub_layer_ordering_info_present
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        let mut v = vec![0x00, 0x71];
+        v.extend_from_slice(&w.finish_rbsp());
+        v
+    }
+
+    #[test]
+    fn vps_ptl_errors_propagate_and_profile_gating() {
+        let vps = Vps::parse_nal(&vps_nal(1, false)).unwrap();
+        assert_eq!(vps.ptl.profile_idc, 1);
+        assert_eq!(vps.ptl.level_idc, 32);
+        // Truncated PTL is a hard error, not a silent ptl: None.
+        assert!(Vps::parse_nal(&vps_nal(1, true)).is_err());
+        // Non-Main10-class profiles are rejected by name.
+        assert!(matches!(
+            Vps::parse_nal(&vps_nal(4, false)),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]

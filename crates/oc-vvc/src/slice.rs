@@ -1,9 +1,11 @@
-//! VVC slice header (H.266 7.3.3).
+﻿//! VVC slice header (H.266 7.3.3).
 //!
 //! Coverage: the leading fields are parsed in syntax order:
 //! `sh_picture_header_in_slice_header_flag`, the picture-header
 //! prefix when the flag is set (see `picture::PictureHeader`), and
-//! `sh_first_slice_segment_in_pic_flag` (only locatable when no\n//! inline picture header precedes it; with an inline PH the full\n//! PH syntax would first have to be parsed). The remainder of the slice
+//! `sh_first_slice_segment_in_pic_flag` (only locatable when no
+//! inline picture header precedes it; with an inline PH the full
+//! PH syntax would first have to be parsed). The remainder of the slice
 //! header (slice address, slice type, POC/reference signalling,
 //! QP and loop-filter overrides, entry points, ...) and all slice
 //! *data* (CABAC) are not parsed/decoded yet; VCL NALs are rejected

@@ -55,6 +55,9 @@ impl NalHeader {
         if b0 & 0x80 != 0 {
             return Err(Error::InvalidNalHeader("forbidden_zero_bit set"));
         }
+        if b0 & 0x40 != 0 {
+            return Err(Error::InvalidNalHeader("nuh_reserved_zero_bit set"));
+        }
         if b1 & 0x07 == 0 {
             return Err(Error::InvalidNalHeader(
                 "nuh_temporal_id_plus1 is zero",
@@ -82,12 +85,15 @@ impl NalHeader {
     }
 }
 
+/// True only for the defined VCL NAL unit types. Reserved types
+/// 4-6 and 11-13 are *not* VCL units in the spec naming scheme
+/// and are rejected by the decoder as invalid types.
 pub fn is_vcl(nal_unit_type: u8) -> bool {
-    nal_unit_type <= 13
+    matches!(nal_unit_type, 0 | 1 | 2 | 3 | 7 | 8 | 9 | 10)
 }
 
 pub fn is_irap(nal_unit_type: u8) -> bool {
-    matches!(nal_unit_type, 7 | 8 | 9 | 11 | 12)
+    matches!(nal_unit_type, 7 | 8 | 9)
 }
 
 pub fn is_idr(nal_unit_type: u8) -> bool {
@@ -206,6 +212,8 @@ mod tests {
     fn rejects_bad_headers() {
         assert!(NalHeader::parse(&[0x00]).is_err());
         assert!(NalHeader::parse(&[0x80, 0x79]).is_err());
+        // nuh_reserved_zero_bit set (byte0 bit 6).
+        assert!(NalHeader::parse(&[0x40, 0x79]).is_err());
         assert!(NalHeader::parse(&[0x00, 0x78]).is_err());
     }
 
