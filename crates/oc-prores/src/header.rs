@@ -7,21 +7,34 @@
 //! - `u32 frame_size` — total frame size in bytes, including this field.
 //! - `u32 'icpf'` — frame identifier.
 //! - Frame header (`header_size` bytes counted from the header-size
-//!   field itself, so the slice table starts at `8 + header_size`):
+//!   field itself, so the slice table starts at `8 + header_size`;
+//!   valid values are 20 (no matrices) or at least 148 (matrices
+//!   embedded) — anything in between is rejected by name):
 //!   - `u16 header_size`
-//!   - 2 reserved bytes
+//!   - `u16` field whose semantics the coefficient stage must still
+//!     resolve (0 for 4:2:2 and 1 for 4:4:4 in oracle streams; it
+//!     changes decoded pixels under oracle mutation, so it is
+//!     stored here, never rejected on value alone)
 //!   - `vendor[4]` (e.g. `Lavc`)
 //!   - `u16 width`, `u16 height`
 //!   - 1 byte whose top two bits are the chroma format
 //!     (2 = 4:2:2, 3 = 4:4:4; other values are rejected by name —
-//!     this covers the ProRes RAW chroma layouts)
-//!   - 1 reserved byte
-//!   - 1 byte bit-depth code (`value + 8` = bit depth; only the
-//!     10-bit code 2 is accepted here, others are rejected by name)
-//!   - 2 further bytes (ignored here)
+//!     this covers the ProRes RAW chroma layouts). Bit 2 of this
+//!     byte is the interlaced flag; interlaced frames are rejected
+//!     by name here until the coefficient stage handles field
+//!     order. Non-RAW ProRes (chroma codes 2/3) is 10-bit by
+//!     definition, so no bit-depth byte exists in this header.
+//!   - 1 byte aspect ratio (stored; values are not rejected)
+//!   - colour description bytes: colour primaries, transfer
+//!     characteristics, matrix coefficients (stored; oracle
+//!     streams write 2,2,2 = unspecified, but any enum value such
+//!     as 1/4/5/6/8/9 is valid and accepted)
 //!   - 1 byte alpha channel type (0 = none; 1 and 2 were observed with
 //!     8-bit and 16-bit alpha respectively in oracle streams)
-//!   - 1 reserved byte, 1 further byte (ignored here)
+//!   - 1 reserved byte, 1 further byte (stored raw as `byte_27`;
+//!     its low two bits change oracle decoding under mutation, so
+//!     the coefficient stage must resolve its semantics — values
+//!     are not rejected here)
 //!   - when `header_size >= 148`: 64-byte luma and 64-byte chroma
 //!     quantisation matrices (row-major 8x8), starting at frame
 //!     offset 28
@@ -35,9 +48,10 @@
 //!   - one `u16` size per slice (each size includes the slice's own
 //!     1-byte header)
 //! - Slice data: per slice one header byte followed by the coded
-//!   macroblock data. The header byte is constant (`0x30`) in every
-//!   oracle slice probed; its quantiser mapping is not interpreted
-//!   here (see the crate-level documentation for the gaps list).
+//!   macroblock data. The header byte was observed as `0x30` for
+//!   non-alpha slices and `0x40` for alpha slices in oracle
+//!   streams; its quantiser/alpha mapping is not interpreted here
+//!   (see the crate-level documentation for the gaps list).
 
 use crate::error::{Error, Result};
 
@@ -74,7 +88,8 @@ pub struct SliceInfo {
     pub size: usize,
     /// Offset of the slice within the frame.
     pub offset: usize,
-    /// Raw first byte of the slice (constant `0x30` in oracle streams).
+    /// Raw first byte of the slice (`0x30` for non-alpha slices and
+    /// `0x40` for alpha slices in oracle streams).
     pub header_byte: u8,
 }
 
@@ -85,15 +100,41 @@ pub struct FrameHeader {
     pub frame_size: usize,
     /// Declared header size in bytes (counted from its own field).
     pub header_size: usize,
+    /// Big-endian `u16` at frame bytes 10–11. Oracle streams carry
+    /// 0 for 4:2:2 and 1 for 4:4:4; mutation changes oracle
+    /// decoding, so the coefficient stage must resolve its
+    /// semantics. Stored here, never rejected on value alone.
+    pub header_word_at_10: u16,
     /// Vendor tag bytes from the header.
     pub vendor: [u8; 4],
     pub width: u16,
     pub height: u16,
     pub chroma: Chroma,
-    /// Bit depth (only 10 is accepted by the parser).
+    /// Interlaced flag (bit 2 of frame byte 20). Interlaced frames
+    /// are rejected by name in [`parse_frame`] until the
+    /// coefficient stage handles field order, so accepted frames
+    /// always carry `false` here for now.
+    pub interlaced: bool,
+    /// Aspect-ratio byte (frame byte 21), stored as-is.
+    pub aspect_ratio: u8,
+    /// Colour primaries enum (frame byte 22; 2 = unspecified in
+    /// oracle streams, 1 = BT.709, 9 = BT.2020, …). Stored as-is;
+    /// colour description never affects sample reconstruction.
+    pub colour_primaries: u8,
+    /// Transfer characteristics enum (frame byte 23), stored as-is.
+    pub transfer_characteristics: u8,
+    /// Matrix coefficients enum (frame byte 24), stored as-is.
+    pub matrix_coefficients: u8,
+    /// Bit depth. Non-RAW ProRes (chroma codes 2/3, the only ones
+    /// accepted here) is 10-bit by definition; no header byte
+    /// stores a depth for these layouts.
     pub bit_depth: u8,
     /// Alpha channel type byte from the header (0 = none).
     pub alpha_channel_type: u8,
+    /// Raw frame byte 27. Its low two bits change oracle decoding
+    /// under mutation; semantics are for the coefficient stage to
+    /// resolve. Stored here, never rejected on value alone.
+    pub byte_27: u8,
     /// Luma quantisation matrix, when embedded in the header.
     pub luma_matrix: Option<[u8; 64]>,
     /// Chroma quantisation matrix, when embedded in the header.
@@ -155,12 +196,27 @@ pub fn parse_frame(data: &[u8]) -> Result<FrameHeader> {
             "frame header size {header_size} does not fit in frame of {frame_size} bytes"
         )));
     }
+    if (21..148).contains(&header_size) {
+        return Err(Error::Unsupported(format!(
+            "frame header size {header_size} (only 20 without embedded matrices \
+             or at least 148 with embedded matrices are valid)"
+        )));
+    }
+    let header_word_at_10 = be16(frame, 10)?;
     let mut vendor = [0u8; 4];
     vendor.copy_from_slice(&frame[12..16]);
     let width = be16(frame, 16)?;
     let height = be16(frame, 18)?;
     if width == 0 || height == 0 {
         return Err(Error::Invalid("zero frame dimension"));
+    }
+    let interlaced = frame[20] & 0x04 != 0;
+    if interlaced {
+        return Err(Error::Unsupported(
+            "interlaced fields (frame byte 20 bit 2) are not supported \
+             (field order needs the coefficient stage)"
+                .to_string(),
+        ));
     }
     let chroma_code = frame[20] >> 6;
     let chroma = match chroma_code {
@@ -173,13 +229,15 @@ pub fn parse_frame(data: &[u8]) -> Result<FrameHeader> {
             )))
         }
     };
-    let bit_depth_code = frame[22];
-    if bit_depth_code != 2 {
-        return Err(Error::Unsupported(format!(
-            "bit depth code {bit_depth_code} (only 10-bit code 2 is supported; \
-             other depths include ProRes RAW 12/16-bit)"
-        )));
-    }
+    // Bytes 21–24 are aspect ratio and the colour description
+    // (primaries / transfer / matrix). They are stored on the
+    // header below and never rejected: valid enum values include
+    // 1 (BT.709), 4, 5, 6, 8 (film) and 9 (BT.2020). Non-RAW
+    // ProRes is 10-bit by definition for chroma codes 2/3.
+    let aspect_ratio = frame[21];
+    let colour_primaries = frame[22];
+    let transfer_characteristics = frame[23];
+    let matrix_coefficients = frame[24];
     let alpha_channel_type = frame[25];
     if alpha_channel_type > 2 {
         return Err(Error::Unsupported(format!(
@@ -248,12 +306,19 @@ pub fn parse_frame(data: &[u8]) -> Result<FrameHeader> {
     Ok(FrameHeader {
         frame_size,
         header_size,
+        header_word_at_10,
         vendor,
         width,
         height,
         chroma,
+        interlaced,
+        aspect_ratio,
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
         bit_depth: 10,
         alpha_channel_type,
+        byte_27: frame[27],
         luma_matrix,
         chroma_matrix,
         slices,
