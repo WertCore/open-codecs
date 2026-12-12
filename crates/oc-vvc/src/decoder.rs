@@ -235,7 +235,16 @@ impl Decoder {
             self.last_picture_header = Some(ph);
         }
         self.last_slice_header = Some(sh.clone());
-        // Feature gates in slice-header syntax order.
+        // Feature gates in slice-header syntax order. The tile gate
+        // comes first: multi-tile pictures need per-tile CABAC
+        // resets/entry points (non-rect multi-tile already rejects
+        // in the slice header at sh_slice_address; rect multi-tile
+        // with single-slice-per-subpic reaches this gate).
+        if layout.num_tiles_in_pic > 1 {
+            return Err(Error::Unsupported(
+                "multi-tile picture (num_tiles_in_pic > 1) not implemented",
+            ));
+        }
         if sh.slice_type != 2 {
             return Err(Error::Unsupported(
                 "inter slice prediction (sh_slice_type P/B; CABAC inter decoding not implemented)",
@@ -338,6 +347,10 @@ mod tests {
     use crate::bitreader::BitWriter;
 
     fn sps_nal() -> Vec<u8> {
+        sps_nal_wh(128, 128)
+    }
+
+    fn sps_nal_wh(pic_w: u32, pic_h: u32) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.u(0, 4);
         w.u(0, 4);
@@ -347,8 +360,8 @@ mod tests {
         w.flag(false); // no ptl
         w.flag(false);
         w.flag(false); // gdr, resampling
-        w.ue(128);
-        w.ue(128);
+        w.ue(pic_w);
+        w.ue(pic_h);
         w.flag(false); // conformance
         w.flag(false); // subpic info
         w.ue(2); // bitdepth 10
@@ -505,6 +518,86 @@ mod tests {
         assert_eq!(sh.pic_parameter_set_id, 0);
         assert_eq!(sh.slice_type, 2);
         assert!(d.flush().is_empty());
+    }
+
+    fn pps_tiles_rect_nal() -> Vec<u8> {
+        // 256x128, CTU 128, two tile columns (explicit widths 1,1
+        // CTBs), one tile row, rect_slice + single-slice-per-subpic.
+        let mut w = BitWriter::new();
+        w.u(0, 6);
+        w.u(0, 4);
+        w.flag(false); // mixed nalu
+        w.ue(256);
+        w.ue(128);
+        w.flag(false); // conformance
+        w.flag(false); // scaling window
+        w.flag(false); // output flag present
+        w.flag(false); // no pic partition = 0
+        w.flag(false); // subpic mapping
+        w.u(2, 2); // pps log2 ctu minus5 = 2 (== SPS)
+        w.ue(1); // num_exp_tile_columns_minus1
+        w.ue(0); // num_exp_tile_rows_minus1
+        w.ue(0);
+        w.ue(0); // tile column widths (1 CTB each)
+        w.ue(0); // tile row height (1 CTB uniform)
+        w.flag(true); // loop filter across tiles
+        w.flag(true); // rect_slice_flag
+        w.flag(true); // single_slice_per_subpic_flag
+        w.flag(true); // loop filter across slices
+        w.flag(false); // cabac init present
+        w.ue(0);
+        w.ue(0);
+        w.flag(false); // rpl1 idx
+        w.flag(false); // weighted pred
+        w.flag(false); // weighted bipred
+        w.flag(false); // wraparound
+        w.se(0); // init qp
+        w.flag(false); // cu qp delta
+        w.flag(false); // chroma tool offsets
+        w.flag(true); // deblocking control present
+        w.flag(false); // override
+        w.flag(true); // disabled
+        w.flag(false); // rpl_info_in_ph
+        w.flag(false); // sao_info_in_ph
+        w.flag(false); // alf_info_in_ph
+        w.flag(false); // qp_delta_info_in_ph
+        w.flag(false); // ph extension
+        w.flag(false); // sh extension
+        w.flag(false); // extension
+        let mut v = vec![0x00, 0x81];
+        v.extend_from_slice(&w.finish_rbsp());
+        v
+    }
+
+    #[test]
+    fn rect_multi_tile_picture_rejected_by_name() {
+        let mut d = Decoder::new();
+        assert_eq!(d.decode_nal(&sps_nal_wh(256, 128)).unwrap(), None);
+        assert_eq!(d.decode_nal(&pps_tiles_rect_nal()).unwrap(), None);
+        // IDR slice with inline PH, intra, qp_delta 0 (same shape
+        // as accepts_parameter_sets_and_rejects_garbage_slice_data).
+        let mut w = BitWriter::new();
+        w.flag(true);
+        w.flag(true);
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.ue(0);
+        w.u(0, 8);
+        w.flag(false); // no_output_of_prior_pics
+        w.se(0); // qp delta
+        w.flag(true);
+        while w.bit_len() % 8 != 0 {
+            w.flag(false);
+        }
+        let mut slice = vec![0x00, 0x41];
+        slice.extend_from_slice(&w.finish_rbsp());
+        slice.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let err = d.decode_nal(&slice).unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(msg) if msg.contains("multi-tile")),
+            "expected named multi-tile Unsupported, got {err:?}"
+        );
     }
 
     #[test]
