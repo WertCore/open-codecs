@@ -18,12 +18,14 @@
 #![forbid(unsafe_code)]
 
 pub mod bitreader;
+pub mod cabac;
 pub mod decoder;
 pub mod error;
 pub mod nal;
 pub mod param;
 pub mod picture;
 pub mod slice;
+pub mod spec_tables;
 
 pub use decoder::{Decoder, Picture};
 
