@@ -49,5 +49,35 @@ Test-Reject 'alpha4444'   "$src -profile:v 4444     -pix_fmt yuva444p10le -alpha
 Test-Reject 'alpha8'      "$src -profile:v 4444     -pix_fmt yuva444p10le -alpha_bits 8  `%MOV%" 'coefficient decoding is not yet implemented'
 Test-Reject 'nomatrices'  "$src -profile:v standard -pix_fmt yuv422p10le -quant_mat default `%MOV%" 'quantization matrices are not embedded'
 
+# Regression for review 6311512242: frame byte 22 is colourPrimaries,
+# not a bit-depth code. Patch it to 1 (BT.709) in every frame of an
+# HQ oracle stream; the header must still parse (colour=1,2,2 in the
+# report) and only then fail at the coefficient stage.
+function Test-RejectColour($name, $primaries) {
+  $mov = Join-Path $mk ($name + '.mov')
+  $oc = $mov + '.oc.yuv'
+  if (Test-Path $oc) { Remove-Item $oc }
+  $enc = "$src -profile:v hq -pix_fmt yuv422p10le " + $mov
+  Invoke-Expression ("& `"$ff`" " + $enc + " 2>`$null") | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $mov)) { $script:fail++; Write-Output ("FAIL {0} :: encode failed" -f $name); return }
+  $bytes = [System.IO.File]::ReadAllBytes($mov)
+  for ($i = 4; $i -lt $bytes.Length - 3; $i++) {
+    if ($bytes[$i] -eq 0x69 -and $bytes[$i+1] -eq 0x63 -and $bytes[$i+2] -eq 0x70 -and $bytes[$i+3] -eq 0x66) {
+      $bytes[$i - 4 + 22] = $primaries
+    }
+  }
+  [System.IO.File]::WriteAllBytes($mov, $bytes)
+  $out = & $dec $mov $oc 2>&1 | Out-String
+  $code = $LASTEXITCODE
+  $needle = 'coefficient decoding is not yet implemented'
+  if ($code -ne 0 -and $out -match '64x48' -and $out -match [regex]::Escape($needle) -and -not (Test-Path $oc)) {
+    $script:pass++; Write-Output ('PASS ' + $name + ' (rejected: ' + $needle + ')')
+  } else {
+    $script:fail++; Write-Output ('FAIL {0} :: exit={1} out={2}' -f $name, $code, (First $out))
+  }
+}
+Test-RejectColour 'colourbt709' 1
+Test-RejectColour 'colourbt2020' 9
+
 Write-Output ("prores: {0} passed, {1} failed, {2} skipped" -f $pass, $fail, $skip)
 if ($fail -gt 0) { exit 1 }

@@ -27,12 +27,15 @@ fn fail(message: impl std::fmt::Display) -> ExitCode {
 
 fn describe(header: &oc_prores::FrameHeader) -> String {
     format!(
-        "{}x{} chroma={} bit_depth={} alpha_type={} matrices={} slices={}",
+        "{}x{} chroma={} bit_depth={} alpha_type={} colour={},{},{} matrices={} slices={}",
         header.width,
         header.height,
         header.chroma.name(),
         header.bit_depth,
         header.alpha_channel_type,
+        header.colour_primaries,
+        header.transfer_characteristics,
+        header.matrix_coefficients,
         if header.has_matrices() {
             "embedded"
         } else {
@@ -85,8 +88,17 @@ fn main() -> ExitCode {
         Err(error) => return fail(format!("{}: {error}", args[0])),
     };
 
+    // MOV/MP4 container: the first top-level box type decides.
+    // `oc-mp4` walks boxes generically, so a leading `free`/`wide`
+    // box before `ftyp`/`mdat`/`moov` is handled as well; a raw
+    // ProRes stream's first box type reads `icpf` instead.
+    let is_container = data.len() >= 8
+        && matches!(
+            &data[4..8],
+            b"ftyp" | b"free" | b"wide" | b"skip" | b"mdat" | b"moov"
+        );
     let result: Result<(), String> = (|| {
-        if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        if is_container {
             let movie = oc_mp4::open(&args[0])
                 .map_err(|e| format!("{}: {e}", args[0]))?;
             let track = movie
