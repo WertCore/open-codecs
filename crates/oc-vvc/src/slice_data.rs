@@ -155,6 +155,11 @@ impl<'a> SliceDecoder<'a> {
     ) -> Result<Self> {
         let w = pps.pic_width_in_luma_samples as i32;
         let h = pps.pic_height_in_luma_samples as i32;
+        if (w as i64) * (h as i64) > (1i64 << 26) {
+            return Err(Error::Unsupported(
+                "picture exceeds implemented sample budget (max 2^26 luma samples)",
+            ));
+        }
         let sub_w = if sps.chroma_format_idc == 0 { 1 } else { 2 };
         let sub_h = if sps.chroma_format_idc == 1 { 2 } else { 1 };
         let comp_w = [
@@ -970,6 +975,9 @@ impl<'a> SliceDecoder<'a> {
         // CuPredMode) for the samples covered by this CU.
         for yy in y0..y0 + cbh {
             for xx in x0..x0 + cbw {
+                if xx >= self.w || yy >= self.h {
+                    continue; // partial CTU at picture edge
+                }
                 let i = self.idx(xx, yy);
                 self.cb_pos_x[ch_type][i] = x0;
                 self.cb_pos_y[ch_type][i] = y0;
@@ -1115,7 +1123,7 @@ impl<'a> SliceDecoder<'a> {
                 && ref_idx == 0
                 && cbw <= self.max_tb_size_y
                 && cbh <= self.max_tb_size_y
-                && cbw * cbh > self.max_tb_size_y.min(4) * 4 * 0 + 16
+                && cbw * cbh > 16 // MinTbSizeY * MinTbSizeY (4*4, Eq. 55)
                 && !act
             {
                 isp_mode = self.cabac.dec_bin(73, 0)? != 0;
@@ -1152,6 +1160,9 @@ impl<'a> SliceDecoder<'a> {
             luma_mode = Some(mode);
             for yy in y0..y0 + cbh {
                 for xx in x0..x0 + cbw {
+                    if xx >= self.w || yy >= self.h {
+                        continue;
+                    }
                     let i = self.idx(xx, yy);
                     self.intra_y[i] = mode;
                     self.intra_mip[i] = false;
@@ -1202,6 +1213,9 @@ impl<'a> SliceDecoder<'a> {
             if let Some(cm) = chroma_mode {
                 for yy in y0..y0 + cbh {
                     for xx in x0..x0 + cbw {
+                        if xx >= self.w || yy >= self.h {
+                            continue;
+                        }
                         let ci = self.idx(xx, yy);
                         self.intra_c[ci] = cm;
                     }
@@ -1251,6 +1265,9 @@ impl<'a> SliceDecoder<'a> {
             cu.qp_y_final = Some(qpy);
             for yy in y0..y0 + cbh {
                 for xx in x0..x0 + cbw {
+                    if xx >= self.w || yy >= self.h {
+                        continue;
+                    }
                     let ci = self.idx(xx, yy);
                     self.qpy_grid[ci] = qpy;
                 }
@@ -2015,8 +2032,8 @@ impl<'a> SliceDecoder<'a> {
         // last_sig prefixes, then suffixes (7.3.11.11 order).
         let pref_x = self.dec_last_prefix(true, zo_w, cidx)?;
         let pref_y = self.dec_last_prefix(false, zo_h, cidx)?;
-        let mut last_x = self.dec_last_suffix(pref_x);
-        let mut last_y = self.dec_last_suffix(pref_y);
+        let mut last_x = self.dec_last_suffix(pref_x)?;
+        let mut last_y = self.dec_last_suffix(pref_y)?;
         if self.sh.reverse_last_sig_coeff_flag {
             last_x = (1 << zo_w) - 1 - last_x;
             last_y = (1 << zo_h) - 1 - last_y;
@@ -2338,19 +2355,16 @@ impl<'a> SliceDecoder<'a> {
         Ok(self.cabac.dec_tr(cmax, &mut ctx)? as i32)
     }
 
-    fn dec_last_suffix(&mut self, pref: i32) -> i32 {
+    fn dec_last_suffix(&mut self, pref: i32) -> Result<i32> {
         if pref > 3 {
             let nbits = ((pref >> 1) - 1) as u32;
             let mut suf = 0i32;
-            // Bypass FL bits; length is small (<= 2 for zo<=5 with
-            // valid prefixes), errors are impossible mid-stream in
-            // practice but propagate as 0-suffix on EOF via unwrap_or.
             for _ in 0..nbits {
-                suf = (suf << 1) | self.cabac.dec_bypass().unwrap_or(0) as i32;
+                suf = (suf << 1) | self.cabac.dec_bypass()? as i32;
             }
-            ((1 << nbits) * (2 + (pref & 1))) + suf
+            Ok(((1 << nbits) * (2 + (pref & 1))) + suf)
         } else {
-            pref
+            Ok(pref)
         }
     }
 
@@ -2396,6 +2410,9 @@ impl<'a> SliceDecoder<'a> {
         let cw = self.comp_w[cidx];
         for yy in 0..p.h {
             for xx in 0..p.w {
+                if p.x_cmp + xx >= cw || p.y_cmp + yy >= self.comp_h[cidx] {
+                    continue; // partial block at picture edge
+                }
                 let v = pred[(yy * p.w + xx) as usize] + res[(yy * p.w + xx) as usize];
                 let v = v.clamp(0, max_val);
                 self.planes[cidx][((p.y_cmp + yy) * cw + (p.x_cmp + xx)) as usize] = v;
@@ -2503,11 +2520,15 @@ impl<'a> SliceDecoder<'a> {
         ];
         let rect_idx = rect as usize;
         let ls_base = 16 * LEVEL_SCALE[rect_idx][(qp.rem_euclid(6)) as usize];
-        let ls = ls_base << (qp / 6);
+        // i64 intermediate: ls reaches ~1.67M at QP 63 and levels
+        // from limited-EGk escapes reach ~8M, whose i32 product
+        // would overflow before the spec clip (round-3 minor).
+        let ls: i64 = (ls_base as i64) << (qp / 6);
         let mut d = vec![0i32; (w * h) as usize];
         for i in 0..d.len() {
-            let dnc = (levels[i] * ls + bd_offset) >> bdshift;
-            d[i] = clip3(coeff_min, coeff_max, dnc);
+            let dnc = (((levels[i] as i64) * ls + bd_offset as i64) >> bdshift)
+                .clamp(coeff_min as i64, coeff_max as i64) as i32;
+            d[i] = dnc;
         }
         if ts_flag {
             return Ok(d);
@@ -2515,55 +2536,63 @@ impl<'a> SliceDecoder<'a> {
         // DCT-II inverse (separable), trType 0.
         let nz_w = i32::min(w, 32) as usize;
         let nz_h = i32::min(h, 32) as usize;
-        let inv1d = |vec_in: &[i32], n: usize| -> Vec<i32> {
+        // i64 accumulation: with extended-precision coeff range
+        // (+-2^20) a 32-tap sum can exceed i32 before the spec clip.
+        let inv1d = |vec_in: &[i64], n: usize| -> Vec<i64> {
             if n == 1 {
                 return vec_in.to_vec();
             }
             let stride = 64 / n;
-            let mut out = vec![0i32; n];
+            let mut out = vec![0i64; n];
             for (i, out_i) in out.iter_mut().enumerate() {
-                let mut s = 0i32;
+                let mut s: i64 = 0;
                 for (j, &v) in vec_in.iter().enumerate() {
-                    s += DCT2_MATRIX[i][j * stride] as i32 * v;
+                    s += DCT2_MATRIX[i][j * stride] as i64 * v;
                 }
                 *out_i = s;
             }
             out
         };
         // Vertical
-        let mut e = vec![0i32; (w * h) as usize];
+        let mut e = vec![0i64; (w * h) as usize];
         if h > 1 {
             for x in 0..nz_w {
-                let col: Vec<i32> = (0..nz_h).map(|y| d[y * w as usize + x]).collect();
+                let col: Vec<i64> = (0..nz_h)
+                    .map(|y| d[y * w as usize + x] as i64)
+                    .collect();
                 let out = inv1d(&col, h as usize);
                 for y in 0..h as usize {
                     e[y * w as usize + x] = out[y];
                 }
             }
         } else {
-            e.copy_from_slice(&d);
+            for i in 0..e.len() {
+                e[i] = d[i] as i64;
+            }
         }
         // Intermediate rounding (both dims > 1)
-        let mut g = vec![0i32; (w * h) as usize];
+        let mut g = vec![0i64; (w * h) as usize];
         if w > 1 && h > 1 {
             for i in 0..g.len() {
                 let x = (i as i32) % w;
                 if x < nz_w as i32 {
-                    g[i] = clip3(coeff_min, coeff_max, (e[i] + 64) >> 7);
+                    g[i] = ((e[i] + 64) >> 7).clamp(coeff_min as i64, coeff_max as i64);
                 }
             }
         } else if h == 1 {
-            g.copy_from_slice(&d);
+            for i in 0..g.len() {
+                g[i] = d[i] as i64;
+            }
         } else {
             g.copy_from_slice(&e);
         }
         // Horizontal
-        let mut r = vec![0i32; (w * h) as usize];
+        let mut r = vec![0i64; (w * h) as usize];
         if w == 1 {
             r.copy_from_slice(&e);
         } else {
             for y in 0..h as usize {
-                let row: Vec<i32> = (0..nz_w).map(|x| g[y * w as usize + x]).collect();
+                let row: Vec<i64> = (0..nz_w).map(|x| g[y * w as usize + x]).collect();
                 let out = inv1d(&row, w as usize);
                 for x in 0..w as usize {
                     r[y * w as usize + x] = out[x];
@@ -2577,7 +2606,8 @@ impl<'a> SliceDecoder<'a> {
         };
         let mut res = vec![0i32; (w * h) as usize];
         for i in 0..res.len() {
-            res[i] = (r[i] + (1i32 << (bd2 - 1))) >> bd2;
+            res[i] = (((r[i] + (1i64 << (bd2 - 1))) >> bd2)
+                .clamp(i32::MIN as i64, i32::MAX as i64)) as i32;
         }
         Ok(res)
     }
