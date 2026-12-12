@@ -3,12 +3,12 @@
 //! Accepts a QuickTime/MOV file (`.mov`) with a ProRes video track
 //! or a raw stream of concatenated ProRes frames (each starting
 //! with its big-endian size field and the `icpf` tag, exactly as
-//! frames are carried in MOV samples). Planned output once
-//! coefficient decoding lands: raw planar little-endian `u16`
-//! planes in Y, Cb, Cr (, alpha) order holding 10-bit samples
-//! (the FFmpeg `yuv422p10le` / `yuv444p10le` / `yuva444p10le`
-//! rawvideo layout). Until then each frame's header is printed
-//! and decoding fails by name — no output file is written.
+//! frames are carried in MOV samples). Output: raw planar
+//! little-endian `u16` planes in Y, Cb, Cr order holding 10-bit
+//! samples (the FFmpeg `yuv422p10le` / `yuv444p10le` rawvideo
+//! layout), appended per frame. The output file is created only
+//! when the first frame decodes successfully; frames using
+//! unimplemented features fail by name.
 
 use std::env;
 use std::fs;
@@ -45,16 +45,35 @@ fn describe(header: &oc_prores::FrameHeader) -> String {
     )
 }
 
-/// Parse one frame, print its header, then attempt the decode
-/// (which currently rejects by name). Returns the size consumed.
-fn handle_frame(index: usize, sample: &[u8]) -> Result<usize, String> {
+/// Parse one frame, print its header, decode it and append its
+/// planar samples (little-endian `u16`) to `out` (created lazily
+/// on the first successful frame). Returns the size consumed.
+fn handle_frame(
+    index: usize,
+    sample: &[u8],
+    out_path: &str,
+    out: &mut Option<fs::File>,
+) -> Result<usize, String> {
     let header = oc_prores::parse_frame(sample)
         .map_err(|e| format!("frame {index}: {e}"))?;
     let consumed = header.frame_size;
     println!("frame {index}: {} ({} bytes)", describe(&header), consumed);
-    oc_prores::decode_frame(sample)
-        .map(|_| consumed)
-        .map_err(|e| format!("frame {index}: {e}"))
+    let decoded = oc_prores::decode_frame(sample)
+        .map_err(|e| format!("frame {index}: {e}"))?;
+    if out.is_none() {
+        *out = Some(
+            fs::File::create(out_path)
+                .map_err(|e| format!("{}: {e}", out_path))?,
+        );
+    }
+    let file = out.as_mut().unwrap();
+    for plane in &decoded.planes {
+        for &v in plane {
+            file.write_all(&v.to_le_bytes())
+                .map_err(|e| format!("{}: {e}", out_path))?;
+        }
+    }
+    Ok(consumed)
 }
 
 fn main() -> ExitCode {
@@ -97,6 +116,7 @@ fn main() -> ExitCode {
             &data[4..8],
             b"ftyp" | b"free" | b"wide" | b"skip" | b"mdat" | b"moov"
         );
+    let mut out_file: Option<fs::File> = None;
     let result: Result<(), String> = (|| {
         if is_container {
             let movie = oc_mp4::open(&args[0])
@@ -127,7 +147,7 @@ fn main() -> ExitCode {
                 }
                 let sample = oc_mp4::read_at(&mut file, offset, size as usize)
                     .map_err(|e| format!("sample {idx}: {e}"))?;
-                handle_frame(idx, &sample)?;
+                handle_frame(idx, &sample, &args[1], &mut out_file)?;
             }
             Ok(())
         } else {
@@ -138,7 +158,7 @@ fn main() -> ExitCode {
                 if idx >= limit {
                     break;
                 }
-                let consumed = handle_frame(idx, &data[pos..])?;
+                let consumed = handle_frame(idx, &data[pos..], &args[1], &mut out_file)?;
                 if consumed == 0 {
                     return Err(format!("frame {idx}: zero frame size"));
                 }
