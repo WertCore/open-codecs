@@ -6,9 +6,13 @@
 //! frames are carried in MOV samples). Output: raw planar
 //! little-endian `u16` planes in Y, Cb, Cr order holding 10-bit
 //! samples (the FFmpeg `yuv422p10le` / `yuv444p10le` rawvideo
-//! layout), appended per frame. The output file is created only
-//! when the first frame decodes successfully; frames using
-//! unimplemented features fail by name.
+//! layout), appended per frame. Each frame is fully decoded
+//! before any of its samples are written, so a failing frame
+//! contributes nothing; the output file is created only when
+//! the first frame decodes successfully. If a later frame fails,
+//! the file contains the successfully decoded earlier frames and
+//! the exit code is nonzero. Frames using unimplemented
+//! features fail by name.
 
 use std::env;
 use std::fs;

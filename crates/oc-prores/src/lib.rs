@@ -14,7 +14,8 @@
 //! coefficient reconstruction for the Proxy / LT / Standard /
 //! HQ (4:2:2) and 4444 / 4444XQ (4:4:4, without alpha) layouts:
 //! signed Exp-Golomb DC prediction, prev-coefficient-indexed AC
-//! level tables with unary/Exp-Golomb runs, dequantisation by
+//! level tables with Exp-Golomb runs (order selected by the
+//! previous run length), dequantisation by
 //! the slice quantiser and the embedded matrices, and inverse
 //! DCT reconstruction. Vertical details (DC diff orders by
 //! previous-diff magnitude, DCabs order from the slice header
@@ -22,18 +23,19 @@
 //! resolution byte) were resolved by black-box oracle probing;
 //! see [`decode`] for the exact rules used.
 //!
-//! Known remaining gaps (all rejected by name, never
-//! misdecoded): alpha planes (alpha segment coding is not
-//! implemented); profile-default quantisation matrices
-//! (`headerSize=20`, and byte 27 selecting defaults); slice
-//! resolutions other than height 1 with width 1/2/4/8
-//! macroblocks; interlaced frames; frame versions > 1. The
-//! inverse DCT uses floating-point arithmetic with
-//! round-to-nearest, which is bit-exact for DC-only content;
-//! dense content can differ by one sample step from the
-//! oracle's integer IDCT on a minority of pixels (measured in
-//! the test suite), and rare run codings in high scans can
-//! desynchronise dense slices — see the PR description.
+//! Known remaining gaps: alpha planes, profile-default
+//! quantisation matrices (`headerSize=20`, byte 27 selecting
+//! defaults), slice resolutions other than height 1 with width
+//! 1/2/4/8 macroblocks, interlaced frames and frame versions
+//! > 1 are rejected by name. Truncated or over-long segments
+//! are hard errors (no silent zero-fill). Dense content is not
+//! yet bit-exact: the separable integer IDCT here is a direct
+//! fixed-point form fitted to single-coefficient oracle
+//! patterns (99%+ exact there, residual +-1 on boundary
+//! pixels), and rare run codings in high scans of dense slices
+//! still desynchronise reconstruction (such frames now fail
+//! with a named truncation/excess error instead of silently
+//! misdecoding) — see the PR description for measured numbers.
 //!
 //! Planned sample output (produced by [`decode_frame`]): raw
 //! planar little-endian `u16` planes in Y, Cb, Cr order holding
