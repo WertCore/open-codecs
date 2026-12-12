@@ -203,6 +203,56 @@ fn decode_truncated_segment_errors_not_panics() {
     assert!(decode_frame(&data).is_err());
 }
 
+/// Insert one byte into a solid frame's slice (at `at` offset
+/// within the frame), adjusting frame size, slice-table total,
+/// slice size, and (for inserts at/before the Y segment end)
+/// lenY consistently. Returns the mutated frame.
+fn mutate_insert(frame: &[u8], at: usize, byte: u8) -> Vec<u8> {
+    let mut data = frame.to_vec();
+    data.insert(at, byte);
+    let frame_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) + 1;
+    data[0..4].copy_from_slice(&frame_size.to_be_bytes());
+    let table = 156usize;
+    let total = u32::from_be_bytes([data[table + 1], data[table + 2], data[table + 3], data[table + 4]]) + 1;
+    data[table + 1..table + 5].copy_from_slice(&total.to_be_bytes());
+    let slice_size = u16::from_be_bytes([data[table + 8], data[table + 9]]) + 1;
+    data[table + 8..table + 10].copy_from_slice(&slice_size.to_be_bytes());
+    data
+}
+
+#[test]
+fn appended_zero_byte_at_slice_end_accepted() {
+    // Oracle-decoder behaviour (probed): extra zero bytes at the
+    // end of a segment are accepted with identical pixels.
+    let base = solid_frame();
+    let mut data = mutate_insert(&base, base.len(), 0x00);
+    let decoded = decode_frame(&data).unwrap();
+    assert!(decoded.planes[0].iter().all(|&v| v == 512));
+    // Inserted zero byte at the end of the Y segment (lenY + 1).
+    let y_end = 166 + 6 + 2;
+    data = mutate_insert(&base, y_end, 0x00);
+    let len_y = u16::from_be_bytes([data[168], data[169]]) + 1;
+    data[168..170].copy_from_slice(&len_y.to_be_bytes());
+    let decoded = decode_frame(&data).unwrap();
+    assert!(decoded.planes[0].iter().all(|&v| v == 512));
+}
+
+#[test]
+fn appended_ff_byte_at_slice_end_rejected() {
+    // Oracle-decoder behaviour (probed): a nonzero extra byte at
+    // the end of the Cr segment is rejected by the oracle; our
+    // decoder must reject it too (excess after terminating run /
+    // non-padding tail), never exit 0 with pixels.
+    let base = solid_frame();
+    let data = mutate_insert(&base, base.len(), 0xFF);
+    match decode_frame(&data) {
+        Err(Error::Decode(m)) => {
+            assert!(m.contains("excess") || m.contains("truncated"), "{m}")
+        }
+        other => panic!("expected excess/truncated rejection, got {other:?}"),
+    }
+}
+
 #[test]
 fn decode_mutation_sweep_no_panics() {
     // Single-byte mutations of a valid solid frame must never panic;

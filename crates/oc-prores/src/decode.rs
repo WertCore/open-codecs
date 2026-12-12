@@ -37,17 +37,21 @@
 //!     is 0 (run = extra bit, else value+1); 9-14 -> order 1;
 //!     >=15 -> order 2. A run that reaches the end of the
 //!     flattened sequence terminates the section. Truncated
-//!     segments (EOF inside a run or level) and excess bytes
-//!     (>= 8 bits) after the terminating run are hard errors.
-//!     Termination rules verified against oracle encoder
-//!     streams: a segment may also end at a code boundary
-//!     (byte-aligned, or with only zero padding bits / final-byte
-//!     leftover bits after the last code) without a terminating
-//!     run — the encoder stops after the last nonzero
-//!     coefficient — and the leftover bits of the final byte are
-//!     ignored by the oracle decoder. A segment ending exactly
-//!     at a byte boundary after the DC section (no AC codes) is
-//!     valid.
+//!     segments (EOF inside a run or level), nonzero bits after
+//!     a terminating run, and >= 8 excess bits after the
+//!     terminating run are hard errors. Termination rules
+//!     probed against the oracle decoder: a segment may also
+//!     end at a code boundary (byte-aligned, or with only zero
+//!     padding bits of any length after the last code) without
+//!     a terminating run — the encoder stops after the last
+//!     nonzero coefficient — and extra zero bytes are accepted
+//!     with identical pixels; a segment ending exactly at a
+//!     byte boundary after the DC section (no AC codes) is
+//!     valid. (Known residual divergence on mutated streams
+//!     only: the oracle decoder reads past the segment end as
+//!     zeros and can decode a spurious coefficient from bits
+//!     inserted at the very end of a segment; such mutations
+//!     are rejected here as truncated instead.)
 //!   - Level: a magnitude code selected by `|previous
 //!     coefficient|`, plus one sign bit (0 = positive), except
 //!     the `|prev| == 3` table whose sign is the last bit of its
@@ -66,10 +70,12 @@
 //!   frequency coordinate from the scan-order table.
 //! - Reconstruction: separable integer inverse DCT
 //!   (Loeffler-style butterfly with 2^13-scaled constants,
-//!   fitted against crafted single-coefficient oracle patterns
-//!   and verified pixel-exact on those patterns and on dense
-//!   multi-coefficient oracle blocks), clamped to the 10-bit
-//!   range.
+//!   fitted against crafted single-coefficient oracle patterns;
+//!   pixel-exact on those patterns and on solid content, but
+//!   its rounding still differs from the oracle's spec integer
+//!   IDCT by at most 1 sample step on a minority of pixels in
+//!   dense multi-coefficient blocks — see lib.rs), followed by
+//!   profile-dependent output saturation.
 //! - Scan order (empirically derived from oracle streams; not
 //!   plain Morton): the DC block (u<4, v<4) scans in Morton
 //!   order (scans 0-15); the (u>=4, v<4) block scans in
@@ -110,6 +116,23 @@ impl<'a> BitReader<'a> {
 
     fn remaining(&self) -> usize {
         self.data.len() * 8 - self.pos
+    }
+
+    /// True when every remaining bit is zero. Scans only until
+    /// the first 1 bit, so the per-code cost is tiny on dense
+    /// segments.
+    fn remaining_all_zero(&self) -> bool {
+        let mut p = self.pos;
+        let end = self.data.len() * 8;
+        while p < end {
+            let byte = self.data[p / 8];
+            let mask = 0xFFu8 >> (p % 8);
+            if byte & mask != 0 {
+                return false;
+            }
+            p = (p / 8 + 1) * 8;
+        }
+        true
     }
 
     fn read_bit(&mut self) -> Result<u32> {
@@ -431,28 +454,17 @@ fn decode_segment(
             // boundary here).
             break;
         }
-        if br.remaining() < 8 {
-            // Fewer than 8 bits remain at a code boundary. Oracle
-            // encoder segments end here in one of two ways
-            // (verified by probing): zero byte-alignment padding
-            // after the last code (no terminating run; the encoder
-            // stops after the last nonzero coefficient and pads
-            // the final byte with zeros), or a final code /
-            // terminating run that ends inside the last byte,
-            // after which the leftover bits in that byte are
-            // ignored by the oracle decoder. An all-zero tail
-            // cannot contain a code (every run code contains a
-            // terminating 1 bit), so it is a clean end; a nonzero
-            // tail is decoded normally below (a complete final
-            // code, a terminating run, or an EOF error if the
-            // tail is only a partial code).
-            let all_zero = (br.pos..br.data.len() * 8).all(|p| {
-                (br.data[p / 8] >> (7 - (p % 8))) & 1 == 0
-            });
-            if all_zero {
-                br.pos = br.data.len() * 8;
-                break;
-            }
+        if br.remaining_all_zero() {
+            // All remaining bits are zero padding (any length):
+            // clean end. Every run code contains a terminating
+            // 1 bit, so a zero tail cannot contain a code. The
+            // oracle decoder likewise ends cleanly here (probed:
+            // extra zero bytes appended to a segment are
+            // accepted with identical pixels). A nonzero tail
+            // with < 8 bits is decoded normally below (complete
+            // final code, terminating run, or EOF error).
+            br.pos = br.data.len() * 8;
+            break;
         }
         let run = read_run(&mut br, prevrun).map_err(|e| match e {
             Error::UnexpectedEof => {
@@ -480,11 +492,12 @@ fn decode_segment(
         prevrun = Some(run);
         idx += 1;
     }
-    if ended_by_eob && br.remaining() >= 8 {
-        // After a terminating run only the (< 8) leftover bits of
-        // the final byte may remain (verified on oracle streams;
-        // the oracle decoder ignores them); a whole extra byte
-        // or more is excess and a hard error.
+    if ended_by_eob && (br.remaining() >= 8 || !br.remaining_all_zero()) {
+        // After a terminating run only zero byte-alignment
+        // padding (< 8 bits) may remain (probed: a nonzero extra
+        // byte after the terminating run is rejected by the
+        // oracle decoder; a whole extra byte or more is excess
+        // either way). Hard error.
         return Err(Error::Decode(format!(
             "excess bytes in segment after terminating run ({} bits left)",
             br.remaining()
@@ -497,8 +510,11 @@ fn decode_segment(
 /// fitting the Loeffler-style even/odd factorization to crafted
 /// single-coefficient oracle patterns: matches FFmpeg pixel-exact
 /// on all 819 crafted patterns (every (u,v), coefficient
-/// magnitudes 1..130, both signs) and on dense multi-coefficient
-/// blocks. Constants are float factorization constants rounded
+/// magnitudes 1..130, both signs) and on solid content, but its
+/// single rounding per pass does not reproduce the spec integer
+/// IDCT's per-stage rounding on dense multi-coefficient blocks
+/// (residual +-1, occasionally 2, on a minority of pixels).
+/// Constants are float factorization constants rounded
 /// at 2^13; stage-A rotation products are kept at full precision,
 /// odd outputs y1/y2/y5/y6 pass through one sqrt(2) multiply
 /// descaled by 2^13, and the pass output is descaled by the
@@ -719,22 +735,13 @@ fn decode_frame_inner(
                 (dcabs_order + 1) + 4 + (nb - 2)
             }
         }
-        let mut min_bytes = 8 + header.header_size + 8 + 2 * header.slices.len();
-        for slice in &header.slices {
+        let mut min_total = 8 + header.header_size + 8 + 2 * header.slices.len();
+        for (si, slice) in header.slices.iter().enumerate() {
             let sdata = &frame[slice.offset..slice.offset + slice.size];
             if sdata.len() < 6 {
                 return Err(Error::UnexpectedEof);
             }
-            let dcabs_order = ((sdata[0] >> 3) as i32 - 1).clamp(0, 5) as usize;
-            // Blocks in this slice: recompute from slice index geometry.
-            min_bytes += 6;
-            let _ = dcabs_order;
-        }
-        // Per-slice minimum segment bytes need each slice's block
-        // counts; compute with the same tiling used below.
-        let mut min_total = min_bytes;
-        for (si, slice) in header.slices.iter().enumerate() {
-            let sdata = &frame[slice.offset..slice.offset + slice.size];
+            min_total += 6;
             let dcabs_order = ((sdata[0] >> 3) as i32 - 1).clamp(0, 5) as usize;
             let srow = si / slices_per_row;
             let sw = row_widths[si % slices_per_row];
