@@ -37,10 +37,11 @@
 //! multi-coefficient blocks its rounding differs from the
 //! oracle's by 1 sample step (rarely 2, measured on a Standard-
 //! profile testsrc2 probe: 11.5% of samples differing) on a
-//! profile-dependent fraction of pixels (measured: HQ noise
-//! 8.1%, 4:4:4 testsrc2 19.8%, noise 25.0%, mandelbrot 4:4:4
-//! 26.6% — pre-dither-path figures; the 4:4:4 path now runs a
-//! 12-bit intermediate with ordered-dither conversion and
+//! profile-dependent fraction of pixels (measured post-dither
+//! proper streams: testsrc2 4444 4.31%, 4444XQ 5.15%,
+//! mandelbrot 4444 5.52%, random 4444 9.78%, HQ 3.79%,
+//! STD 11.54%, LT 4.75%, random HQ 5.18%; the 4:4:4 path runs
+//! a 12-bit intermediate with ordered-dither conversion and
 //! dequantised coefficients wrap to signed 14-bit, both
 //! oracle-verified), so dense content is not yet
 //! bit-exact overall — see the PR description for measured
