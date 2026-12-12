@@ -1,13 +1,12 @@
-# Apple ProRes parser conformance: ocproresdecode must parse the
+# Apple ProRes decoder conformance: ocproresdecode must parse the
 # frame headers and slice tables of prores_ks oracle streams
-# (Proxy/LT/Standard/HQ 4:2:2, 4444/4444XQ 4:4:4, with and without
-# alpha) and must then reject sample reconstruction by name
-# ("coefficient decoding is not yet implemented") rather than
-# misdecoding. Streams written without embedded quantisation
-# matrices (headerSize=20, -quant_mat default) must be rejected
-# by name as well ("quantization matrices are not embedded").
-# No bit-exact sample comparison is claimed yet: coefficient
-# decoding (DC/AC VLC, dequantisation, IDCT) is pending.
+# (Proxy/LT/Standard/HQ 4:2:2, 4444/4444XQ 4:4:4) and reconstruct
+# samples bit-exactly (zero differing samples vs the FFmpeg
+# prores decoder) on the solid-colour clips below, which exercise
+# DC prediction, dequantisation with each profile's embedded
+# matrices and quantiser, and reconstruction. Streams using
+# unimplemented features (alpha planes, no embedded matrices)
+# must be rejected by name with no output file written.
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
@@ -20,8 +19,41 @@ function First($text) { (($text -split "`n")[0]).Trim() }
 if (-not (Test-Path $ff)) { Write-Output 'prores: SKIP ffmpeg not found'; exit 0 }
 if (-not (Test-Path $dec)) { Write-Output 'prores: SKIP ocproresdecode not built'; exit 0 }
 
-# Encode one oracle stream and check the decoder parses its header
-# (64x48 in the report) and rejects with the expected named error.
+function Count-Differing($aPath, $bPath) {
+  $a = [System.IO.File]::ReadAllBytes($aPath)
+  $b = [System.IO.File]::ReadAllBytes($bPath)
+  if ($a.Length -ne $b.Length) { return -1 }
+  $diff = 0
+  for ($i = 0; $i -lt $a.Length; $i += 2) {
+    if ($a[$i] -ne $b[$i] -or $a[$i+1] -ne $b[$i+1]) { $diff++ }
+  }
+  return $diff
+}
+
+# Encode one solid oracle stream, decode it with FFmpeg (oracle)
+# and with ocproresdecode, and require zero differing samples.
+function Test-Pixel($name, $profile, $pixFmt) {
+  $mov = Join-Path $mk ($name + '.mov')
+  $oc = $mov + '.oc.yuv'
+  $ref = $mov + '.ref.yuv'
+  foreach ($p in @($oc, $ref)) { if (Test-Path $p) { Remove-Item $p } }
+  & $ff -hide_banner -loglevel error -y -f lavfi -i 'color=c=white:size=64x48:rate=2:duration=1' -frames:v 1 -c:v prores_ks -profile:v $profile -pix_fmt $pixFmt $mov 2>$null | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $mov)) { $script:fail++; Write-Output ("FAIL {0} :: encode failed" -f $name); return }
+  $out = & $dec $mov $oc --frames 1 2>&1 | Out-String
+  $code = $LASTEXITCODE
+  if ($code -ne 0 -or -not (Test-Path $oc)) { $script:fail++; Write-Output ("FAIL {0} :: decode exit={1} out={2}" -f $name, $code, (First $out)); return }
+  & $ff -hide_banner -loglevel error -y -i $mov -frames:v 1 -f rawvideo -pix_fmt $pixFmt $ref 2>$null | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ref)) { $script:fail++; Write-Output ("FAIL {0} :: oracle decode failed" -f $name); return }
+  $diff = Count-Differing $oc $ref
+  if ($diff -eq 0 -and $out -match '64x48' -and $out -match 'colour=') {
+    $script:pass++; Write-Output ('PASS ' + $name + ' (differing=0)')
+  } else {
+    $script:fail++; Write-Output ("FAIL {0} :: differing={1} out={2}" -f $name, $diff, (First $out))
+  }
+}
+
+# Encode one oracle stream and check the decoder rejects sample
+# reconstruction by name (expected substring) with no output file.
 function Test-Reject($name, $encArgs, $needle) {
   $mov = Join-Path $mk ($name + '.mov')
   $oc = $mov + '.oc.yuv'
@@ -29,7 +61,7 @@ function Test-Reject($name, $encArgs, $needle) {
   $encArgs2 = $encArgs -replace '%MOV%', $mov
   Invoke-Expression ("& `"$ff`" " + $encArgs2 + " 2>`$null") | Out-Null
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $mov)) { $script:fail++; Write-Output ("FAIL {0} :: encode failed" -f $name); return }
-  $out = & $dec $mov $oc 2>&1 | Out-String
+  $out = & $dec $mov $oc --frames 1 2>&1 | Out-String
   $code = $LASTEXITCODE
   if ($code -ne 0 -and $out -match '64x48' -and $out -match [regex]::Escape($needle) -and -not (Test-Path $oc)) {
     $script:pass++; Write-Output ('PASS ' + $name + ' (rejected: ' + $needle + ')')
@@ -38,27 +70,29 @@ function Test-Reject($name, $encArgs, $needle) {
   }
 }
 
+Test-Pixel 'solid_proxy'    'proxy'    'yuv422p10le'
+Test-Pixel 'solid_lt'       'lt'       'yuv422p10le'
+Test-Pixel 'solid_standard' 'standard' 'yuv422p10le'
+Test-Pixel 'solid_hq'       'hq'       'yuv422p10le'
+Test-Pixel 'solid_4444'     '4444'     'yuv444p10le'
+Test-Pixel 'solid_4444xq'   '4444xq'   'yuv444p10le'
+
 $src = "-hide_banner -loglevel error -y -f lavfi -i `"testsrc2=size=64x48:rate=2:duration=1`" -frames:v 2 -c:v prores_ks"
-Test-Reject 'proxy422'    "$src -profile:v proxy    -pix_fmt yuv422p10le `%MOV%" 'coefficient decoding is not yet implemented'
-Test-Reject 'lt422'       "$src -profile:v lt       -pix_fmt yuv422p10le `%MOV%" 'coefficient decoding is not yet implemented'
-Test-Reject 'standard422' "$src -profile:v standard -pix_fmt yuv422p10le `%MOV%" 'coefficient decoding is not yet implemented'
-Test-Reject 'hq422'       "$src -profile:v hq       -pix_fmt yuv422p10le `%MOV%" 'coefficient decoding is not yet implemented'
-Test-Reject 'p4444_444'   "$src -profile:v 4444     -pix_fmt yuv444p10le  `%MOV%" 'coefficient decoding is not yet implemented'
-Test-Reject 'p4444xq_444' "$src -profile:v 4444xq   -pix_fmt yuv444p10le  `%MOV%" 'coefficient decoding is not yet implemented'
-Test-Reject 'alpha4444'   "$src -profile:v 4444     -pix_fmt yuva444p10le -alpha_bits 16 `%MOV%" 'coefficient decoding is not yet implemented'
-Test-Reject 'alpha8'      "$src -profile:v 4444     -pix_fmt yuva444p10le -alpha_bits 8  `%MOV%" 'coefficient decoding is not yet implemented'
+Test-Reject 'alpha4444'   "$src -profile:v 4444     -pix_fmt yuva444p10le -alpha_bits 16 `%MOV%" 'alpha'
+Test-Reject 'alpha8'      "$src -profile:v 4444     -pix_fmt yuva444p10le -alpha_bits 8  `%MOV%" 'alpha'
 Test-Reject 'nomatrices'  "$src -profile:v standard -pix_fmt yuv422p10le -quant_mat default `%MOV%" 'quantization matrices are not embedded'
 
 # Regression for review 6311512242: frame byte 22 is colourPrimaries,
-# not a bit-depth code. Patch it to 1 (BT.709) in every frame of an
-# HQ oracle stream; the header must still parse (colour=1,2,2 in the
-# report) and only then fail at the coefficient stage.
-function Test-RejectColour($name, $primaries) {
+# not a bit-depth code. Patch it to 1 (BT.709) in every frame of a
+# solid HQ oracle stream; the header must report colour=1,2,2 and
+# the reconstructed samples must still match the oracle exactly
+# (colour description does not affect reconstruction).
+function Test-ColourPixel($name, $primaries) {
   $mov = Join-Path $mk ($name + '.mov')
   $oc = $mov + '.oc.yuv'
-  if (Test-Path $oc) { Remove-Item $oc }
-  $enc = "$src -profile:v hq -pix_fmt yuv422p10le " + $mov
-  Invoke-Expression ("& `"$ff`" " + $enc + " 2>`$null") | Out-Null
+  $ref = $mov + '.ref.yuv'
+  foreach ($p in @($oc, $ref)) { if (Test-Path $p) { Remove-Item $p } }
+  & $ff -hide_banner -loglevel error -y -f lavfi -i 'color=c=white:size=64x48:rate=2:duration=1' -frames:v 1 -c:v prores_ks -profile:v hq -pix_fmt yuv422p10le $mov 2>$null | Out-Null
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $mov)) { $script:fail++; Write-Output ("FAIL {0} :: encode failed" -f $name); return }
   $bytes = [System.IO.File]::ReadAllBytes($mov)
   for ($i = 4; $i -lt $bytes.Length - 3; $i++) {
@@ -67,17 +101,20 @@ function Test-RejectColour($name, $primaries) {
     }
   }
   [System.IO.File]::WriteAllBytes($mov, $bytes)
-  $out = & $dec $mov $oc 2>&1 | Out-String
+  $out = & $dec $mov $oc --frames 1 2>&1 | Out-String
   $code = $LASTEXITCODE
-  $needle = 'coefficient decoding is not yet implemented'
-  if ($code -ne 0 -and $out -match '64x48' -and $out -match [regex]::Escape($needle) -and -not (Test-Path $oc)) {
-    $script:pass++; Write-Output ('PASS ' + $name + ' (rejected: ' + $needle + ')')
+  & $ff -hide_banner -loglevel error -y -i $mov -frames:v 1 -f rawvideo -pix_fmt yuv422p10le $ref 2>$null | Out-Null
+  $diff = -1
+  if ($code -eq 0 -and (Test-Path $oc) -and (Test-Path $ref)) { $diff = Count-Differing $oc $ref }
+  $needle = 'colour=' + $primaries + ',2,2'
+  if ($diff -eq 0 -and $out -match [regex]::Escape($needle)) {
+    $script:pass++; Write-Output ('PASS ' + $name + ' (differing=0, ' + $needle + ')')
   } else {
-    $script:fail++; Write-Output ('FAIL {0} :: exit={1} out={2}' -f $name, $code, (First $out))
+    $script:fail++; Write-Output ('FAIL {0} :: exit={1} differing={2} out={3}' -f $name, $code, $diff, (First $out))
   }
 }
-Test-RejectColour 'colourbt709' 1
-Test-RejectColour 'colourbt2020' 9
+Test-ColourPixel 'colourbt709' 1
+Test-ColourPixel 'colourbt2020' 9
 
 Write-Output ("prores: {0} passed, {1} failed, {2} skipped" -f $pass, $fail, $skip)
 if ($fail -gt 0) { exit 1 }

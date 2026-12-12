@@ -116,12 +116,86 @@ fn decode_rejects_missing_matrices_by_name() {
 
 #[test]
 fn decode_rejects_coefficients_by_name() {
+    // Synthetic frames have byte 27 = 0, selecting profile-default
+    // matrices; decoding rejects by name (the embedded matrices
+    // in the synthetic frame are not selected).
     let data = frame(64, 48, 0x80, 2, 0, 148, &[15, 15, 15], 0x30);
     match decode_frame(&data) {
         Err(Error::Unsupported(m)) => {
-            assert!(m.contains("coefficient decoding is not yet implemented"), "{m}")
+            assert!(m.contains("quantization matrices are not embedded"), "{m}")
         }
         other => panic!("expected named coefficient rejection, got {other:?}"),
+    }
+}
+
+/// Build a minimal valid 16x16 4:2:2 frame carrying one solid
+/// (DC-only) slice: all-zero DC coefficients, matrices of 4s,
+/// byte 27 = 3 (embedded matrices selected).
+fn solid_frame() -> Vec<u8> {
+    let yseg = [0x82u8, 0x30]; // DCabs ue5(0), diff ue3(0), diffs ue0(0) x2
+    let cseg = [0x82u8, 0x00]; // DCabs ue5(0), diff ue3(0)
+    let mut slice = vec![0x30u8, 4];
+    slice.extend_from_slice(&(yseg.len() as u16).to_be_bytes());
+    slice.extend_from_slice(&(cseg.len() as u16).to_be_bytes());
+    slice.extend_from_slice(&yseg);
+    slice.extend_from_slice(&cseg);
+    slice.extend_from_slice(&cseg);
+    let total = 8 + 2 + slice.len();
+    let frame_size = 156 + total;
+    let mut f = vec![0u8; frame_size];
+    f[0..4].copy_from_slice(&(frame_size as u32).to_be_bytes());
+    f[4..8].copy_from_slice(b"icpf");
+    f[8..10].copy_from_slice(&148u16.to_be_bytes());
+    f[12..16].copy_from_slice(b"Lavc");
+    f[16..18].copy_from_slice(&16u16.to_be_bytes());
+    f[18..20].copy_from_slice(&16u16.to_be_bytes());
+    f[20] = 0x80;
+    f[22] = 2;
+    f[23] = 2;
+    f[24] = 2;
+    f[27] = 3;
+    for b in &mut f[28..156] {
+        *b = 4;
+    }
+    let table = 156;
+    f[table] = 0x40;
+    f[table + 1..table + 5].copy_from_slice(&(total as u32).to_be_bytes());
+    f[table + 5..table + 7].copy_from_slice(&1u16.to_be_bytes());
+    f[table + 7] = 0x30;
+    f[table + 8..table + 10].copy_from_slice(&(slice.len() as u16).to_be_bytes());
+    f[table + 10..].copy_from_slice(&slice);
+    f
+}
+
+#[test]
+fn decodes_solid_frame_to_midgrey_planes() {
+    let data = solid_frame();
+    let decoded = decode_frame(&data).unwrap();
+    assert_eq!(decoded.planes.len(), 3);
+    assert_eq!(decoded.planes[0].len(), 256);
+    assert!(decoded.planes[0].iter().all(|&v| v == 512));
+    assert_eq!(decoded.planes[1].len(), 128);
+    assert!(decoded.planes[1].iter().all(|&v| v == 512));
+    assert!(decoded.planes[2].iter().all(|&v| v == 512));
+}
+
+#[test]
+fn decode_rejects_version_two_by_name() {
+    let mut data = solid_frame();
+    data[10..12].copy_from_slice(&2u16.to_be_bytes());
+    match decode_frame(&data) {
+        Err(Error::Unsupported(m)) => assert!(m.contains("version 2"), "{m}"),
+        other => panic!("expected named version rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn decode_rejects_alpha_by_name() {
+    let mut data = solid_frame();
+    data[25] = 1;
+    match decode_frame(&data) {
+        Err(Error::Unsupported(m)) => assert!(m.contains("alpha"), "{m}"),
+        other => panic!("expected named alpha rejection, got {other:?}"),
     }
 }
 
@@ -150,7 +224,7 @@ fn colour_description_bytes_are_stored_not_rejected() {
         assert_eq!(h.bit_depth, 10);
         match decode_frame(&data) {
             Err(Error::Unsupported(m)) => {
-                assert!(m.contains("coefficient decoding is not yet implemented"), "{m}")
+                assert!(m.contains("quantization matrices are not embedded"), "{m}")
             }
             other => panic!("expected named coefficient rejection, got {other:?}"),
         }
