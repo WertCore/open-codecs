@@ -1,0 +1,11 @@
+[package]
+name = "oc-prores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free Apple ProRes frame parser (coefficient decoding pending)"
+
+[lib]
+name = "oc_prores"
+path = "src/lib.rs"

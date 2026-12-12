@@ -55,6 +55,7 @@ These rules are non-negotiable for all current and future codecs.
 | HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM, built on `oc-hevc`/`oc-av1`; no external codec libraries |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres and segmentation; bit exact vs dav1d across the corpus, panic-free on corrupt streams. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu` and MP4 `av01`) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
+| Apple ProRes parser (`oc-prores`) | In progress, parser only: frame header (dimensions, 4:2:2/4:4:4 chroma — 10-bit by definition for those codes, no depth byte exists — aspect ratio, colour description, alpha channel type, embedded quantisation matrices) and slice-size table parsing/validation, verified against `prores_ks` oracle streams per profile (`tests/prores.ps1` 11/11: header parses, then coefficient decoding is rejected by name). DC/AC VLC decoding, dequantisation and the integer IDCT are pending; ProRes RAW layouts, interlaced frames, mid-range header sizes and no-matrix headers are rejected by name. Not in the codec registry (`oc-media` frames have no alpha plane); `ocproresdecode` (MOV via `oc-mp4`, or raw concatenated frames) drives the crate directly. Planned output: raw planar little-endian `u16` YUV(A), 10-bit samples (FFmpeg `yuv422p10le`/`yuv444p10le`/`yuva444p10le` layout) |
 
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -414,6 +415,16 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   `mini` HDR/gain-map files are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
+* Apple ProRes (`oc-prores`): sample reconstruction is not implemented —
+  DC/AC coefficient VLC decoding, quantiser scaling, dequantisation and
+  the integer IDCT are pending, so `ocproresdecode` parses headers and
+  then rejects by name (`coefficient decoding is not yet implemented`).
+  ProRes RAW chroma layouts, interlaced fields, unknown alpha
+  channel types, header sizes between 21 and 147 and headers without
+  embedded quantisation matrices (`headerSize=20`) are likewise
+  rejected by name from the header alone. Bytes 10–11 and byte 27
+  are stored with semantics still to resolve before dequantisation
+  (both change oracle decoding under mutation)
 
 Also missing: a GPU backend. The two remaining hot spots,
 intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
