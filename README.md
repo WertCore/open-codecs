@@ -47,6 +47,7 @@ output proven against reference-oracle decoders.
 | | **VP9** (profiles 0–3, intra/inter, tiles, segmentation, 8/10/12-bit — bit-exact vs FFmpeg/libvpx) | `oc-vp9` |
 | | **HEVC / H.265** (intra/inter, tiles/WPP, PCM, separate planes, monochrome — bit-exact vs FFmpeg/libde265) | `oc-hevc` |
 | | **H.264 / AVC** (CAVLC subset: Intra16 prediction-only + P-skip, POC/DPB, deblocking — bit-exact vs FFmpeg on accepted streams; CABAC/B/NxN/residuals rejected by name, see `tests/avc.ps1`) | `oc-avc` |
+| | **Apple ProRes** (frame/slice header parsing only; coefficient decoding pending and rejected by name, see `tests/prores.ps1`) | `oc-prores` |
 | Video encode | **HEVC intra encoder** + MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
 | Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, `mini` | `oc-heif` |
 | Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MP3** (MPEG-1/2/2.5 Layer III, bit-exact) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
