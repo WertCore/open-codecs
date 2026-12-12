@@ -116,6 +116,10 @@ name = "oc-vp9"
 version = "0.1.0"
 
 [[package]]
+name = "oc-vvc"
+version = "0.1.0"
+
+[[package]]
 name = "oc-wav"
 version = "0.1.0"
 
