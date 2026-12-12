@@ -441,6 +441,12 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   configuration beating the shipped parameters on both the
   crafted triple sets and the dense subsets, so no IDCT
   change was shipped; the residual figures above stand.
+  A round-18 bounded probe (per-component-pair pass-2
+  align/summation exponents at independent shifts, and
+  pass-2 Cb ∈ {14, 16} gated on column singles) likewise
+  found no configuration meeting all gates — best scores
+  match the shipped parameters within ±8 px on crafted
+  sets — so the shipped parameters stand unchanged.
   Alpha planes,
   profile-default quantisation matrices (`headerSize=20`, or byte 27
   low bits selecting defaults), slice resolutions beyond height 1,
