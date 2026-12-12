@@ -20,15 +20,20 @@
 //!   (0 / 1 / 2 / >=3). The decoded difference sign is inverted
 //!   when the previous difference was negative.
 //! - AC section: a flattened scan-major sequence over
-//!   `63 * nblocks` positions (Morton scan positions 1..=63,
-//!   blocks in coding order within each scan). Each code is a
-//!   run of skipped zero coefficients followed by a level:
+//!   `63 * nblocks` positions (scan positions 1..=63 per the
+//!   scan-order table below, blocks in coding order within each
+//!   scan). Each code is a run of skipped zero coefficients
+//!   followed by a level:
 //!   - Run: Exp-Golomb order 0 for the very first code of a
-//!     segment (previous coefficient 0), otherwise order -2
-//!     (zeros-unary with a truncated suffix: reads `z` zeros and
-//!     a terminator, then `max(z-2, 0)` suffix bits). A run that
-//!     reaches the end of the flattened sequence terminates the
-//!     section; trailing segment padding is ignored.
+//!     segment; order -1 when the previous code's run was at
+//!     least 2; order 0 again when it was at least 7; otherwise
+//!     order -2 (zeros-unary with a truncated suffix: reads `z`
+//!     zeros and a terminator, then `max(z-2, 0)` suffix bits).
+//!     A run that reaches the end of the flattened sequence
+//!     terminates the section. Truncated segments (EOF inside a
+//!     run or level) and excess bytes after the terminating run
+//!     are hard errors; a segment ending exactly at a byte
+//!     boundary after the DC section (no AC codes) is valid.
 //!   - Level: a magnitude code selected by `|previous
 //!     coefficient|`, plus one sign bit (0 = positive), except
 //!     the `|prev| == 3` table whose sign is the last bit of its
@@ -41,12 +46,19 @@
 //!     `mag = (1<<(z-2)) + 2 + (t>>1)` and sign `t&1`;
 //!     4: Exp-Golomb order 0 for `mag-1`;
 //!     5..=8: order 1; >= 9: order 2.
-//! - Dequantisation: `F = coeff * matrix[scan] * byte1 / 4`
-//!   (matrix row-major, Morton scan position to (u, v)).
-//! - Reconstruction: floating-point inverse DCT with
-//!   round-to-nearest, clamped to the 10-bit range — bit-exact
-//!   for DC-only (solid) content; see the crate docs for the
-//!   remaining dense-content gaps.
+//! - Dequantisation: `F = (coeff * matrix[v*8+u] * byte1 + 2) >> 2`
+//!   (matrices in raster order, verified against single-coefficient
+//!   oracle patterns), where (u, v) is the scan position's
+//!   frequency coordinate from the scan-order table.
+//! - Reconstruction: separable integer inverse DCT (direct
+//!   fixed-point cosine passes with spec-style rounding offsets,
+//!   fitted and verified against single-coefficient oracle
+//!   patterns for every frequency), clamped to the 10-bit range.
+//! - Scan order (empirically derived from oracle streams; not
+//!   plain Morton): the DC block (u<4, v<4) scans in Morton
+//!   order; the remaining three 4x4 blocks scan in diagonal
+//!   zigzag order (by du+dv, direction alternating by diagonal
+//!   parity), blocks in Morton order (1,0), (0,1), (1,1).
 //!
 //! Named rejections in [`decode_frame`]: frame version > 1;
 //! alpha planes (the alpha segment coding is not implemented);
@@ -223,15 +235,64 @@ fn decode_level(br: &mut BitReader, prev: i64) -> Result<i64> {
     Ok(mag * read_sign(br)?)
 }
 
-fn morton_uv(m: usize) -> (usize, usize) {
+const fn morton_uv(m: usize) -> (usize, usize) {
     let mut u = 0usize;
     let mut v = 0usize;
-    for i in 0..3 {
+    let mut i = 0;
+    while i < 3 {
         u |= ((m >> (2 * i)) & 1) << i;
         v |= ((m >> (2 * i + 1)) & 1) << i;
+        i += 1;
     }
     (u, v)
 }
+
+/// AC scan order: index 0 is DC (0,0); indices 1..=15 are the
+/// remaining (u<4, v<4) positions in Morton order; indices
+/// 16..=31, 32..=47 and 48..=63 are the (u>=4, v<4),
+/// (u<4, v>=4) and (u>=4, v>=4) 4x4 blocks in diagonal zigzag
+/// order (by du+dv ascending, du descending on odd diagonals,
+/// ascending on even diagonals).
+const SCAN_ORDER: [(u8, u8); 64] = {
+    let mut order = [(0u8, 0u8); 64];
+    let mut i = 1usize;
+    while i < 16 {
+        let (u, v) = morton_uv(i);
+        order[i] = (u as u8, v as u8);
+        i += 1;
+    }
+    let mut block = 1usize;
+    while block < 4 {
+        let bu = (block & 1) as u8 * 4;
+        let bv = (block >> 1) as u8 * 4;
+        let base = block * 16;
+        let mut pos = 0usize;
+        let mut s = 0usize;
+        while s < 7 {
+            let du_min = if s > 3 { s - 3 } else { 0 };
+            let du_max = if s < 4 { s } else { 3 };
+            if s % 2 == 1 {
+                // Odd diagonals: du descending.
+                let mut du = du_max + 1;
+                while du > du_min {
+                    du -= 1;
+                    order[base + pos] = (bu + du as u8, bv + (s - du) as u8);
+                    pos += 1;
+                }
+            } else {
+                let mut du = du_min;
+                while du <= du_max {
+                    order[base + pos] = (bu + du as u8, bv + (s - du) as u8);
+                    pos += 1;
+                    du += 1;
+                }
+            }
+            s += 1;
+        }
+        block += 1;
+    }
+    order
+};
 
 /// Decode one plane segment into per-block coefficient arrays
 /// (Morton order, index 0 = DC).
@@ -271,65 +332,123 @@ fn decode_segment(
     let total = 63 * nblocks;
     let mut idx: i64 = 0;
     let mut prev: i64 = 0;
+    let mut prevrun: Option<i64> = None;
+    let mut ended_by_eob = false;
     while (idx as usize) < total {
         if br.remaining() == 0 {
+            // Segment ends exactly after the DC section (or after a
+            // code ending on a byte boundary): clean termination
+            // only when no AC code is half-read (we are at a code
+            // boundary here).
             break;
         }
-        let run = match if prev == 0 {
-            br.ue(0)
-        } else {
-            br.ue_neg2()
-        } {
-            Ok(r) => r,
-            Err(Error::UnexpectedEof) => break,
-            Err(e) => return Err(e),
-        };
+        if br.remaining() < 8 {
+            // Byte-alignment padding after the DC section (encoder
+            // solid segments end here with zero padding bits): clean
+            // only if every remaining bit is zero.
+            let all_zero = (br.pos..br.data.len() * 8).all(|p| {
+                (br.data[p / 8] >> (7 - (p % 8))) & 1 == 0
+            });
+            if all_zero {
+                br.pos = br.data.len() * 8;
+                break;
+            }
+        }
+        let run = match prevrun {
+            None => br.ue(0),
+            Some(pr) if pr >= 7 => br.ue(0),
+            Some(pr) if pr >= 2 => br.ue_neg1(),
+            _ => br.ue_neg2(),
+        }
+        .map_err(|e| match e {
+            Error::UnexpectedEof => {
+                Error::Decode("truncated AC segment (EOF in run code)".to_string())
+            }
+            other => other,
+        })?;
         idx += run;
         if idx as usize >= total {
+            ended_by_eob = true;
             break;
         }
-        let coeff = match decode_level(&mut br, prev) {
-            Ok(c) => c,
-            Err(Error::UnexpectedEof) => break,
-            Err(e) => return Err(e),
-        };
+        let coeff = decode_level(&mut br, prev).map_err(|e| match e {
+            Error::UnexpectedEof => {
+                Error::Decode("truncated AC segment (EOF in level code)".to_string())
+            }
+            other => other,
+        })?;
         let scan = (idx as usize) / nblocks + 1;
         let blk = (idx as usize) % nblocks;
         if scan < 64 {
             coeffs[blk][scan] = coeff;
         }
         prev = coeff;
+        prevrun = Some(run);
         idx += 1;
+    }
+    if ended_by_eob && br.remaining() >= 8 {
+        return Err(Error::Decode(format!(
+            "excess bytes in segment after terminating run ({} bits left)",
+            br.remaining()
+        )));
     }
     Ok(coeffs)
 }
 
+/// Integer IDCT pass constants (stage-1 over u, stage-2 over v),
+/// fitted against single-coefficient oracle patterns for every
+/// frequency (see `decode` module docs): near-exact on those
+/// patterns, with residual +-1 differences on a small minority of
+/// boundary pixels (the oracle's butterfly rounding is not a
+/// plain two-pass matrix product).
+const IDCT_C1: [[i32; 8]; 8] = [
+    [2896, 2896, 2896, 2896, 2896, 2896, 2896, 2896],
+    [4017, 3405, 2275, 799, -799, -2275, -3405, -4017],
+    [3784, 1567, -1567, -3784, -3784, -1567, 1567, 3784],
+    [3405, -799, -4017, -2275, 2275, 4017, 800, -3405],
+    [2897, -2896, -2896, 2897, 2897, -2896, -2896, 2897],
+    [2275, -4017, 800, 3405, -3405, -799, 4017, -2275],
+    [1567, -3784, 3784, -1567, -1567, 3784, -3784, 1567],
+    [800, -2276, 3405, -4017, 4017, -3405, 2276, -799],
+];
+const IDCT_C2: [[i32; 8]; 8] = [
+    [2896, 2896, 2896, 2896, 2896, 2896, 2896, 2896],
+    [4017, 3405, 2275, 799, -799, -2275, -3405, -4017],
+    [3784, 1567, -1567, -3784, -3784, -1567, 1567, 3784],
+    [3405, -799, -4017, -2275, 2275, 4017, 799, -3405],
+    [2896, -2896, -2896, 2896, 2896, -2896, -2896, 2896],
+    [2275, -4017, 799, 3405, -3405, -799, 4017, -2275],
+    [1567, -3784, 3784, -1567, -1567, 3784, -3784, 1567],
+    [799, -2276, 3405, -4016, 4016, -3405, 2276, -799],
+];
+
 fn idct_block(coeffs: &[i64; 64], matrix: &[u8; 64], byte1: u8, out: &mut [u16; 64]) {
-    // Dequantised frequency block F[v][u].
-    let mut f = [[0.0f64; 8]; 8];
-    for m in 0..64 {
-        let (u, v) = morton_uv(m);
-        f[v][u] = coeffs[m] as f64 * matrix[v * 8 + u] as f64 * byte1 as f64 / 4.0;
+    // Dequantised frequency block F[v][u] (scan index -> (u, v)).
+    let mut f = [[0i32; 8]; 8];
+    for scan in 0..64 {
+        let (u, v) = SCAN_ORDER[scan];
+        let (u, v) = (u as usize, v as usize);
+        f[v][u] = (((coeffs[scan] * matrix[v * 8 + u] as i64 * byte1 as i64) + 2) >> 2) as i32;
     }
-    let cu = [std::f64::consts::FRAC_1_SQRT_2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    // Stage 1: rows over u. Stage 2: columns over v.
+    let mut tmp = [[0i32; 8]; 8];
+    for v in 0..8 {
+        for x in 0..8 {
+            let mut s: i32 = 256;
+            for u in 0..8 {
+                s += f[v][u] * IDCT_C1[u][x];
+            }
+            tmp[v][x] = s >> 9;
+        }
+    }
     for y in 0..8 {
         for x in 0..8 {
-            let mut s = 0.0f64;
+            let mut s: i32 = 65536;
             for v in 0..8 {
-                let cv = cu[v] * (std::f64::consts::PI * (2 * y + 1) as f64 * v as f64 / 16.0).cos();
-                if cv == 0.0 {
-                    continue;
-                }
-                for u in 0..8 {
-                    if f[v][u] == 0.0 {
-                        continue;
-                    }
-                    let cx = (std::f64::consts::PI * (2 * x + 1) as f64 * u as f64 / 16.0).cos();
-                    s += cu[u] * cx * f[v][u] * cv;
-                }
+                s += tmp[v][x] * IDCT_C2[v][y];
             }
-            let val = 512.0 + (s / 4.0).round();
-            out[y * 8 + x] = val.clamp(0.0, 1023.0) as u16;
+            let val = 512 + (s >> 17);
+            out[y * 8 + x] = val.clamp(0, 1023) as u16;
         }
     }
 }
@@ -405,6 +524,67 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
             slice_w_mb,
             slice_h_mb
         )));
+    }
+
+    // Allocation gate: the frame must be at least large enough to
+    // contain the minimum DC-section bits for its declared geometry
+    // (each plane segment needs at least its DC codes, byte-aligned)
+    // plus slice headers and the slice table. This bounds plane
+    // allocation amplification from tiny crafted frames before any
+    // large allocation happens.
+    {
+        fn dc_min_bits(nb: usize, dcabs_order: usize) -> usize {
+            if nb == 0 {
+                0
+            } else if nb == 1 {
+                dcabs_order + 1
+            } else {
+                (dcabs_order + 1) + 4 + (nb - 2)
+            }
+        }
+        let mut min_bytes = 8 + header.header_size + 8 + 2 * header.slices.len();
+        for slice in &header.slices {
+            let sdata = &frame[slice.offset..slice.offset + slice.size];
+            if sdata.len() < 6 {
+                return Err(Error::UnexpectedEof);
+            }
+            let dcabs_order = ((sdata[0] >> 3) as i32 - 1).clamp(0, 5) as usize;
+            // Blocks in this slice: recompute from slice index geometry.
+            min_bytes += 6;
+            let _ = dcabs_order;
+        }
+        // Per-slice minimum segment bytes need each slice's block
+        // counts; compute with the same tiling used below.
+        let mut min_total = min_bytes;
+        for (si, slice) in header.slices.iter().enumerate() {
+            let sdata = &frame[slice.offset..slice.offset + slice.size];
+            let dcabs_order = ((sdata[0] >> 3) as i32 - 1).clamp(0, 5) as usize;
+            let srow = si / slices_per_row;
+            let scol = (si % slices_per_row) * slice_w_mb;
+            let mut nmb = 0usize;
+            for dy in 0..slice_h_mb {
+                for dx in 0..slice_w_mb {
+                    if scol + dx < mbcols && srow * slice_h_mb + dy < mbrows {
+                        nmb += 1;
+                    }
+                }
+            }
+            let y_nb = nmb * 4;
+            let c_nb = if header.chroma == Chroma::Yuv422 {
+                nmb * 2
+            } else {
+                nmb * 4
+            };
+            for nb in [y_nb, c_nb, c_nb] {
+                min_total += dc_min_bits(nb, dcabs_order).div_ceil(8);
+            }
+        }
+        if header.frame_size < min_total {
+            return Err(Error::Decode(format!(
+                "frame size {} is too small for {}x{} geometry (needs at least {} bytes)",
+                header.frame_size, width, height, min_total
+            )));
+        }
     }
 
     let mut planes: Vec<Vec<u16>> = vec![
