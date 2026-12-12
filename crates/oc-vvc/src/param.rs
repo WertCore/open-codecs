@@ -171,6 +171,11 @@ impl Vps {
             let video_parameter_set_id = r.u(4)? as u8;
             let max_layers_minus1 = r.u(6)? as u8;
             let max_sub_layers_minus1 = r.u(3)? as u8;
+            if max_sub_layers_minus1 > 6 {
+                return Err(Error::InvalidParameterSet(
+                    "max_sub_layers_minus1 > 6",
+                ));
+            }
             let layer_id = [r.u(6)? as u8];
             // The VPS profile/tier/level is mandatory syntax: any
             // failure here is a hard parse error, never a silent
@@ -289,6 +294,15 @@ impl Sps {
                 ptl_profile_space = Some(r.u(2)? as u8);
                 ptl_tier_flag = Some(r.flag()?);
                 ptl_profile_idc = Some(r.u(5)? as u8);
+                // Gate identically to the VPS profile/tier/level
+                // path: only Main10-class profiles (1/2) are
+                // modelled; reject others by name instead of
+                // accepting them under a doc claim they are gated.
+                if ptl_profile_idc != Some(1) && ptl_profile_idc != Some(2) {
+                    return Err(Error::Unsupported(
+                        "in-SPS profile_tier_level for non-Main10-class profile_idc not modelled",
+                    ));
+                }
                 ptl_level_idc = Some(r.u(8)? as u8);
                 r.skip(19)?;
                 if max_sub_layers_minus1 > 0 {
@@ -335,9 +349,9 @@ impl Sps {
             let sub_x = if chroma_format_idc == 0 { 1 } else { 2 };
             let sub_y = if chroma_format_idc == 1 { 2 } else { 1 };
             let cropped_w = pic_width_in_luma_samples
-                .saturating_sub((l + rr).saturating_mul(sub_x));
+                .saturating_sub(l.saturating_add(rr).saturating_mul(sub_x));
             let cropped_h = pic_height_in_luma_samples
-                .saturating_sub((t + b).saturating_mul(sub_y));
+                .saturating_sub(t.saturating_add(b).saturating_mul(sub_y));
             if cropped_w == 0 || cropped_h == 0 {
                 return Err(Error::InvalidParameterSet(
                     "conformance window crops picture to zero size",
@@ -359,9 +373,32 @@ impl Sps {
             let mut tile_row_height_minus1 = Vec::new();
             let mut loop_filter_across_tiles_enabled_flag = false;
             if !no_pic_partition_flag {
-                log2_ctu_size = Some(r.ue()? + 5);
+                // Validate before adding: a crafted Exp-Golomb
+                // value near u32::MAX must neither panic (debug)
+                // nor wrap (release) in `+ 5`. CTU log2 size is
+                // 5..=7 (32..128 samples), so the minus-5 value
+                // is at most 2.
+                let log2_ctu_size_minus5 = r.ue()?;
+                if log2_ctu_size_minus5 > 2 {
+                    return Err(Error::InvalidParameterSet(
+                        "log2_ctu_size_minus5 > 2",
+                    ));
+                }
+                log2_ctu_size = Some(log2_ctu_size_minus5 + 5);
                 num_exp_tile_columns_minus1 = r.ue()?;
                 num_exp_tile_rows_minus1 = r.ue()?;
+                // Bound the explicit tile-count loops below by the
+                // picture geometry: every tile column/row is at
+                // least one minimum-size (32-sample) CTU wide/high,
+                // so more explicit tiles than that cannot occur in
+                // a valid SPS. Checked before any tile loop runs.
+                if num_exp_tile_columns_minus1 > pic_width_in_luma_samples / 32 + 1
+                    || num_exp_tile_rows_minus1 > pic_height_in_luma_samples / 32 + 1
+                {
+                    return Err(Error::InvalidParameterSet(
+                        "explicit tile column/row count exceeds picture geometry",
+                    ));
+                }
                 for _ in 0..num_exp_tile_columns_minus1 {
                     tile_column_width_minus1.push(r.ue()?);
                 }
@@ -408,7 +445,7 @@ impl Sps {
     }
 
     pub fn bit_depth_luma(&self) -> u32 {
-        self.bit_depth_luma_minus8 + 8
+        self.bit_depth_luma_minus8.saturating_add(8)
     }
 
     /// Chroma bit depth, taken equal to luma. Scope limit: no
@@ -421,14 +458,17 @@ impl Sps {
     }
 
     pub fn log2_max_pic_order_cnt_lsb(&self) -> u32 {
-        self.log2_max_pic_order_cnt_lsb_minus4 + 4
+        self.log2_max_pic_order_cnt_lsb_minus4.saturating_add(4)
     }
 
     /// Visible (conformance-cropped) size in luma samples.
     pub fn cropped_width(&self) -> u32 {
         let sub_x = if self.chroma_format_idc == 0 { 1 } else { 2 };
-        self.pic_width_in_luma_samples
-            .saturating_sub((self.conf_win_left_offset + self.conf_win_right_offset) * sub_x)
+        self.pic_width_in_luma_samples.saturating_sub(
+            self.conf_win_left_offset
+                .saturating_add(self.conf_win_right_offset)
+                .saturating_mul(sub_x),
+        )
     }
 
     pub fn cropped_height(&self) -> u32 {
@@ -436,8 +476,11 @@ impl Sps {
             1 => 2,
             _ => 1,
         };
-        self.pic_height_in_luma_samples
-            .saturating_sub((self.conf_win_top_offset + self.conf_win_bottom_offset) * sub_y)
+        self.pic_height_in_luma_samples.saturating_sub(
+            self.conf_win_top_offset
+                .saturating_add(self.conf_win_bottom_offset)
+                .saturating_mul(sub_y),
+        )
     }
 }
 
@@ -674,6 +717,58 @@ mod tests {
         assert!(matches!(
             Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())),
             Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_conformance_offset_overflow() {
+        // Round-3 regression: left=right=2^31 on a 128x128 SPS.
+        // Plain `l + rr` panicked in debug and wrapped to 0 in
+        // release (accepting cropped=128x128); saturating
+        // arithmetic must reject with a named error instead.
+        let mut w = BitWriter::new();
+        w.u(0, 4);
+        w.u(0, 4);
+        w.u(0, 3);
+        w.u(1, 2);
+        w.flag(false); // no PTL
+        w.ue(128);
+        w.ue(128);
+        w.flag(true); // conformance window
+        w.ue(2147483648); // left
+        w.ue(2147483648); // right
+        w.ue(0); // top
+        w.ue(0); // bottom
+        w.flag(false); // flag after conformance window
+        w.ue(2);
+        w.ue(0);
+        assert!(matches!(
+            Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())),
+            Err(Error::InvalidParameterSet(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_huge_log2_ctu_size_without_overflow() {
+        // Round-3 regression: log2_ctu_size_minus5 near u32::MAX
+        // must be rejected by name, not wrap through `+ 5`.
+        let mut w = BitWriter::new();
+        w.u(0, 4);
+        w.u(0, 4);
+        w.u(0, 3);
+        w.u(1, 2);
+        w.flag(false); // no PTL
+        w.ue(128);
+        w.ue(128);
+        w.flag(false); // conformance window
+        w.flag(false); // flag after conformance window
+        w.ue(0); // bit_depth_luma_minus8
+        w.ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        w.flag(false); // no_pic_partition -> tile fields follow
+        w.ue(4294967294); // log2_ctu_size_minus5 (huge)
+        assert!(matches!(
+            Sps::parse_nal(&nal([0x00, 0x79], &w.finish_rbsp())),
+            Err(Error::InvalidParameterSet(_))
         ));
     }
 

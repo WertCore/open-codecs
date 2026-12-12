@@ -1,4 +1,4 @@
-﻿//! VVC slice header (H.266 7.3.3).
+//! VVC slice header (H.266 7.3.3).
 //!
 //! Coverage: the leading fields are parsed in syntax order:
 //! `sh_picture_header_in_slice_header_flag`, the picture-header
