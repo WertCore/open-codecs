@@ -75,8 +75,14 @@
 //!   its rounding still differs from the oracle's spec integer
 //!   IDCT by 1 sample step (rarely 2) on a profile-dependent
 //!   fraction of pixels in dense multi-coefficient blocks —
-//!   see lib.rs), followed by
-//!   profile-dependent output saturation.
+//!   see lib.rs). Dequantised coefficients wrap to signed
+//!   14-bit [-8192, 8191] (both formats, DC and AC). The 4:4:4
+//!   oracle path runs the butterfly at 12-bit precision
+//!   (F << 2, pass descales >>13/>>18) and converts to 10-bit
+//!   output with a 2x2 ordered dither [[1,2],[3,0]] indexed
+//!   [y%2][x%2] (verified by DC checkerboard patterns), then
+//!   profile-dependent output saturation ([4,1019] 4:2:2,
+//!   [1,1023] 4:4:4).
 //! - Scan order (empirically derived from oracle streams; not
 //!   plain Morton): the DC block (u<4, v<4) scans in Morton
 //!   order (scans 0-15); the (u>=4, v<4) block scans in
@@ -569,16 +575,34 @@ fn idct_block(
     coeffs: &[i64; 64],
     matrix: &[u8; 64],
     byte1: u8,
-    clamp_lo: i64,
-    clamp_hi: i64,
+    profile4444: bool,
     out: &mut [u16; 64],
 ) {
-    // Dequantised frequency block F[v][u] (scan index -> (u, v)).
+    // Dequantised frequency block F[v][u] (scan index -> (u, v)),
+    // wrapped to signed 14-bit [-8192, 8191] (verified by crafted
+    // probes: F=8193 decodes identically to F=-8191, F=16384 to 0;
+    // applies to DC and AC in both formats; encoder streams stay
+    // well inside the range).
     let mut f = [[0i64; 8]; 8];
     for scan in 0..64 {
         let (u, v) = SCAN_ORDER[scan];
         let (u, v) = (u as usize, v as usize);
-        f[v][u] = ((coeffs[scan] * matrix[v * 8 + u] as i64 * byte1 as i64) + 2) >> 2;
+        let f0 = ((coeffs[scan] * matrix[v * 8 + u] as i64 * byte1 as i64) + 2) >> 2;
+        f[v][u] = ((f0 + 8192).rem_euclid(16384)) - 8192;
+    }
+    // The 4:4:4 oracle path runs the same butterfly at 12-bit
+    // precision (F << 2) and converts to 10-bit output with a
+    // 2x2 ordered dither (verified by DC checkerboard patterns:
+    // F=2 gives dev 1 exactly at odd rows / even cols, i.e.
+    // dither [1,2;3,0] indexed [y%2][x%2]). Pass descales are
+    // >>13 and >>18 in both paths (the >>2 is the dithered
+    // conversion).
+    if profile4444 {
+        for row in f.iter_mut() {
+            for v in row.iter_mut() {
+                *v <<= 2;
+            }
+        }
     }
     // Pass 1 over rows (u), descaled by 2^13 with rounding.
     let mut tmp = [[0i64; 8]; 8];
@@ -589,16 +613,23 @@ fn idct_block(
         }
     }
     // Pass 2 over columns (v), descaled by 2^18 with rounding.
+    const DITHER: [[i64; 2]; 2] = [[1, 2], [3, 0]];
     for x in 0..8 {
         let col: [i64; 8] = [tmp[0][x], tmp[1][x], tmp[2][x], tmp[3][x], tmp[4][x], tmp[5][x], tmp[6][x], tmp[7][x]];
         let y = idct1d(&col);
         for yy in 0..8 {
-            let val = 512 + ((y[yy] + 131072) >> 18);
-            // The oracle decoder saturates IDCT output to a
-            // profile-dependent range (verified by crafted
-            // extreme-DC frames): [4, 1019] for 4:2:2 frames,
-            // [1, 1023] for 4:4:4 frames.
-            out[yy * 8 + x] = val.clamp(clamp_lo, clamp_hi) as u16;
+            let dev = (y[yy] + 131072) >> 18;
+            let val = if profile4444 {
+                // 12-bit dev (output offset 2048) + ordered dither,
+                // converted to 10-bit; saturates to [1, 1023].
+                ((2048 + dev + DITHER[yy % 2][x % 2]) >> 2).clamp(1, 1023)
+            } else {
+                // The oracle decoder saturates 4:2:2 output to
+                // [4, 1019] (verified by crafted extreme-DC
+                // frames).
+                (512 + dev).clamp(4, 1019)
+            };
+            out[yy * 8 + x] = val as u16;
         }
     }
 }
@@ -624,7 +655,10 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
 
 /// Decode one frame with explicit IDCT output clamp bounds
 /// (see [`decode_frame`] for how the oracle's bounds depend on
-/// the container profile).
+/// the container profile). A `clamp_hi` of 1023 selects the
+/// 4:4:4 profile path (12-bit intermediate with ordered-dither
+/// conversion to 10-bit); any other bound selects the 4:2:2
+/// path.
 pub fn decode_frame_with_clamp(
     data: &[u8],
     clamp_lo: i64,
@@ -773,12 +807,15 @@ fn decode_frame_inner(
         }
     }
 
-    // IDCT output saturation bounds: caller-supplied (container
-    // profile) or derived from the frame chroma format.
-    let (clamp_lo, clamp_hi) = clamp.unwrap_or(match header.chroma {
-        Chroma::Yuv422 => (4, 1019),
-        Chroma::Yuv444 => (1, 1023),
-    });
+    // IDCT path selection: caller-supplied container profile
+    // (via the clamp bounds the CLI derives from the MOV fourcc:
+    // hi == 1023 identifies a 4:4:4 profile) or, by default, the
+    // frame chroma format. The 4:4:4 path saturates to [1, 1023]
+    // via its dithered conversion; the 4:2:2 path to [4, 1019].
+    let profile4444 = match clamp {
+        Some((_, hi)) => hi == 1023,
+        None => header.chroma == Chroma::Yuv444,
+    };
 
     let mut planes: Vec<Vec<u16>> = vec![
         vec![512; width * height],
@@ -864,7 +901,7 @@ fn decode_frame_inner(
                     ]
                 };
                 for (bx, by) in block_positions {
-                    idct_block(&coeffs[bi], matrix, byte1, clamp_lo, clamp_hi, &mut pixels);
+                    idct_block(&coeffs[bi], matrix, byte1, profile4444, &mut pixels);
                     bi += 1;
                     for yy in 0..8 {
                         let py = by * 8 + yy;

@@ -267,6 +267,179 @@ fn decode_mutation_sweep_no_panics() {
     }
 }
 
+/// Minimal bit writer for crafted segment bits in tests.
+struct BitWriter {
+    bytes: Vec<u8>,
+    nbits: usize,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        BitWriter { bytes: Vec::new(), nbits: 0 }
+    }
+    fn bit(&mut self, b: u32) {
+        if self.nbits % 8 == 0 {
+            self.bytes.push(0);
+        }
+        if b == 1 {
+            let i = self.bytes.len() - 1;
+            self.bytes[i] |= 1 << (7 - (self.nbits % 8));
+        }
+        self.nbits += 1;
+    }
+    fn bits(&mut self, v: u32, n: usize) {
+        for i in (0..n).rev() {
+            self.bit((v >> i) & 1);
+        }
+    }
+    /// Exp-Golomb order-k code for `code_num`.
+    fn ue(&mut self, k: usize, code_num: u32) {
+        if code_num == 0 {
+            self.bit(1);
+            self.bits(0, k);
+            return;
+        }
+        let mut z = 0usize;
+        while (1u32 << (z + k)) - (1u32 << k) > code_num {
+            z += 1;
+        }
+        for _ in 0..z {
+            self.bit(0);
+        }
+        self.bit(1);
+        self.bits(code_num - ((1u32 << (z + k)) - (1u32 << k)), z + k);
+    }
+    /// Exp-Golomb order -1 code (level D magnitude-1 part).
+    fn ue_neg1(&mut self, n: u32) {
+        if n == 0 {
+            self.bit(1);
+            return;
+        }
+        let z = 32 - n.leading_zeros() as usize;
+        for _ in 0..z {
+            self.bit(0);
+        }
+        self.bit(1);
+        if z > 1 {
+            self.bits(n - (1u32 << (z - 1)), z - 1);
+        }
+    }
+    fn se(&mut self, k: usize, v: i32) {
+        let cn = if v >= 0 { 2 * v as u32 } else { (-2 * v - 1) as u32 };
+        self.ue(k, cn);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        // Pad final byte with zeros and append one zero byte
+        // (segment length accounting in tests uses len as-is).
+        if self.nbits % 8 != 0 {
+            self.bytes.push(0);
+        }
+        self.bytes.push(0);
+        self.bytes
+    }
+}
+
+/// Build a 16x16 one-slice frame with custom Y segment bits,
+/// byte1 quantiser, chroma byte (0x80 = 422, 0xC0 = 444), and
+/// zero DC Cb/Cr segments of the matching block count.
+fn frame_with_ybits(ybits: Vec<u8>, byte1: u8, chroma_byte: u8) -> Vec<u8> {
+    let mut cbits = BitWriter::new();
+    cbits.se(5, 0);
+    cbits.se(3, 0);
+    if chroma_byte == 0xC0 {
+        cbits.se(0, 0);
+        cbits.se(0, 0);
+    }
+    let cseg = cbits.finish();
+    let mut slice = vec![0x30u8, byte1];
+    slice.extend_from_slice(&(ybits.len() as u16).to_be_bytes());
+    slice.extend_from_slice(&(cseg.len() as u16).to_be_bytes());
+    slice.extend_from_slice(&ybits);
+    slice.extend_from_slice(&cseg);
+    slice.extend_from_slice(&cseg);
+    let total = 8 + 2 + slice.len();
+    let frame_size = 156 + total;
+    let mut f = vec![0u8; frame_size];
+    f[0..4].copy_from_slice(&(frame_size as u32).to_be_bytes());
+    f[4..8].copy_from_slice(b"icpf");
+    f[8..10].copy_from_slice(&148u16.to_be_bytes());
+    f[12..16].copy_from_slice(b"Lavc");
+    f[16..18].copy_from_slice(&16u16.to_be_bytes());
+    f[18..20].copy_from_slice(&16u16.to_be_bytes());
+    f[20] = chroma_byte;
+    f[22] = 2;
+    f[23] = 2;
+    f[24] = 2;
+    f[27] = 3;
+    for b in &mut f[28..156] {
+        *b = 4;
+    }
+    let table = 156;
+    f[table] = 0x40;
+    f[table + 1..table + 5].copy_from_slice(&(total as u32).to_be_bytes());
+    f[table + 5..table + 7].copy_from_slice(&1u16.to_be_bytes());
+    f[table + 7] = 0x30;
+    f[table + 8..table + 10].copy_from_slice(&(slice.len() as u16).to_be_bytes());
+    f[table + 10..].copy_from_slice(&slice);
+    f
+}
+
+fn dc4_zero_bits() -> BitWriter {
+    let mut w = BitWriter::new();
+    w.se(5, 0);
+    w.se(3, 0);
+    w.se(0, 0);
+    w.se(0, 0);
+    w
+}
+
+#[test]
+fn dequant_wraps_signed14() {
+    // F wraps to signed 14-bit after dequantisation (oracle
+    // probes: F=8193 decodes identically to F=-8191, F=16384 to 0).
+    let frame_with_coeff = |c: i32| {
+        let mut w = dc4_zero_bits();
+        if c != 0 {
+            w.ue(0, 0); // run 0: first AC code at scan 1, block 0
+            w.ue_neg1(c.unsigned_abs() - 1);
+            w.bit(if c < 0 { 1 } else { 0 });
+        }
+        frame_with_ybits(w.finish(), 1, 0x80)
+    };
+    let a = decode_frame(&frame_with_coeff(8193)).unwrap();
+    let b = decode_frame(&frame_with_coeff(-8191)).unwrap();
+    assert_eq!(a.planes, b.planes);
+    let z = decode_frame(&frame_with_coeff(16384)).unwrap();
+    let solid = decode_frame(&frame_with_coeff(0)).unwrap();
+    assert_eq!(z.planes, solid.planes);
+}
+
+#[test]
+fn dither_dc_checkerboard_4444() {
+    // 4444 oracle DC response is a dither checkerboard: with
+    // F=2 (DC coeff 2, byte1=1, matrix 4), dev12 = 1 and
+    // out = (2048 + 1 + d[y%2][x%2]) >> 2 with d = [[1,2],[3,0]]
+    // gives 513 exactly at odd rows / even cols, 512 elsewhere.
+    let mut w = BitWriter::new();
+    w.se(5, 2);
+    w.se(3, -2);
+    // diff for block 2: prevdiff=-2 -> magnitude-2 family code
+    // for diff 0: z=0, trail bit 0, sign bit 0.
+    w.bit(1);
+    w.bit(0);
+    w.bit(0);
+    w.se(0, 0); // block 3 diff (prevdiff 0 -> order 0)
+    let data = frame_with_ybits(w.finish(), 1, 0xC0);
+    let decoded = decode_frame(&data).unwrap();
+    let y = &decoded.planes[0];
+    for yy in 0..8 {
+        for xx in 0..8 {
+            let want = if yy % 2 == 1 && xx % 2 == 0 { 513 } else { 512 };
+            assert_eq!(y[yy * 16 + xx], want, "pixel ({xx},{yy})");
+        }
+    }
+}
+
 #[test]
 fn decode_rejects_alpha_by_name() {
     let mut data = solid_frame();
