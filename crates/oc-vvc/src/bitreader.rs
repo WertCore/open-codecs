@@ -196,6 +196,10 @@ impl BitWriter {
         self.bits.push(value);
     }
 
+    pub(crate) fn bit_len(&self) -> usize {
+        self.bits.len()
+    }
+
     pub(crate) fn u(&mut self, value: u32, n: u32) {
         for i in (0..n).rev() {
             self.bits.push(((value >> i) & 1) != 0);
