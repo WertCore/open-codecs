@@ -27,6 +27,7 @@ dependencies = [
  "oc-mkv",
  "oc-mp3",
  "oc-mp4",
+ "oc-vvc",
  "oc-wav",
 ]
 
@@ -41,6 +42,7 @@ dependencies = [
  "oc-mp4",
  "oc-vp8",
  "oc-vp9",
+ "oc-vvc",
 ]
 
 [[package]]
