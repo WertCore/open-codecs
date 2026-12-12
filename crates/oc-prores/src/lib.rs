@@ -19,23 +19,27 @@
 //! the slice quantiser and the embedded matrices, and inverse
 //! DCT reconstruction. Vertical details (DC diff orders by
 //! previous-diff magnitude, DCabs order from the slice header
-//! byte, matrix selection by byte 27, slice tiling by the
-//! resolution byte) were resolved by black-box oracle probing;
-//! see [`decode`] for the exact rules used.
+//! byte, matrix selection by byte 27, slice tiling with greedy
+//! power-of-two slice widths per row, profile-dependent IDCT
+//! output saturation) were resolved by black-box oracle
+//! probing; see [`decode`] for the exact rules used.
 //!
 //! Known remaining gaps: alpha planes, profile-default
 //! quantisation matrices (`headerSize=20`, byte 27 selecting
 //! defaults), slice resolutions other than height 1 with width
 //! 1/2/4/8 macroblocks, interlaced frames and frame versions
 //! > 1 are rejected by name. Truncated or over-long segments
-//! are hard errors (no silent zero-fill). Dense content is not
-//! yet bit-exact: the separable integer IDCT here is a direct
-//! fixed-point form fitted to single-coefficient oracle
-//! patterns (99%+ exact there, residual +-1 on boundary
-//! pixels), and rare run codings in high scans of dense slices
-//! still desynchronise reconstruction (such frames now fail
-//! with a named truncation/excess error instead of silently
-//! misdecoding) — see the PR description for measured numbers.
+//! are hard errors (no silent zero-fill). Coefficients decode
+//! bit-exactly (DC/AC VLC tables, scan order and slice tiling
+//! verified against oracle-decoded coefficients), and the
+//! separable integer butterfly IDCT is bit-exact on
+//! single-coefficient patterns and solid content; on dense
+//! multi-coefficient blocks its rounding differs from the
+//! oracle's by at most 1 sample step on a small minority of
+//! pixels (e.g. testsrc2 HQ 233/6144 samples, random noise
+//! 125/6144, maxdelta 1), so dense content is not yet
+//! bit-exact overall — see the PR description for measured
+//! per-case numbers.
 //!
 //! Planned sample output (produced by [`decode_frame`]): raw
 //! planar little-endian `u16` planes in Y, Cb, Cr order holding
@@ -54,6 +58,6 @@ pub mod decode;
 pub mod error;
 pub mod header;
 
-pub use decode::decode_frame;
+pub use decode::{decode_frame, decode_frame_with_clamp};
 pub use error::{Error, Result};
 pub use header::{parse_frame, Chroma, FrameHeader, SliceInfo};

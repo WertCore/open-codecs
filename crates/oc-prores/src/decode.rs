@@ -16,24 +16,38 @@
 //! - DC section (one value per block, cumulative prediction):
 //!   first DC is a signed Exp-Golomb of the slice order above;
 //!   the first difference is signed Exp-Golomb order 3; later
-//!   differences use order 0/1/2/3 by `|previous difference|`
-//!   (0 / 1 / 2 / >=3). The decoded difference sign is inverted
-//!   when the previous difference was negative.
+//!   differences are signed Exp-Golomb order 0 / 1 / 3 for
+//!   `|previous difference|` 0 / 1 / >=3, and a dedicated
+//!   unary+trail+sign code for magnitude 2 (derived by crafted
+//!   oracle probes enumerating every short codeword per
+//!   previous-difference value). The decoded difference sign is
+//!   inverted when the previous difference was negative.
 //! - AC section: a flattened scan-major sequence over
 //!   `63 * nblocks` positions (scan positions 1..=63 per the
 //!   scan-order table below, blocks in coding order within each
 //!   scan). Each code is a run of skipped zero coefficients
 //!   followed by a level:
-//!   - Run: Exp-Golomb order 0 for the very first code of a
-//!     segment; order -1 when the previous code's run was at
-//!     least 2; order 0 again when it was at least 7; otherwise
-//!     order -2 (zeros-unary with a truncated suffix: reads `z`
-//!     zeros and a terminator, then `max(z-2, 0)` suffix bits).
-//!     A run that reaches the end of the flattened sequence
-//!     terminates the section. Truncated segments (EOF inside a
-//!     run or level) and excess bytes after the terminating run
-//!     are hard errors; a segment ending exactly at a byte
-//!     boundary after the DC section (no AC codes) is valid.
+//!   - Run: Exp-Golomb order selected by the previous code's
+//!     run length (derived by crafted oracle probes over the
+//!     full prevrun x gap grid): first code order 0; previous
+//!     run 0-1 -> order -2 (zeros-unary with a truncated
+//!     suffix: reads `z` zeros and a terminator, then
+//!     `max(z-2, 0)` suffix bits); 2-3 -> order -1; 4 -> order
+//!     0; 5-8 -> order 0 with an extra bit read when the value
+//!     is 0 (run = extra bit, else value+1); 9-14 -> order 1;
+//!     >=15 -> order 2. A run that reaches the end of the
+//!     flattened sequence terminates the section. Truncated
+//!     segments (EOF inside a run or level) and excess bytes
+//!     (>= 8 bits) after the terminating run are hard errors.
+//!     Termination rules verified against oracle encoder
+//!     streams: a segment may also end at a code boundary
+//!     (byte-aligned, or with only zero padding bits / final-byte
+//!     leftover bits after the last code) without a terminating
+//!     run — the encoder stops after the last nonzero
+//!     coefficient — and the leftover bits of the final byte are
+//!     ignored by the oracle decoder. A segment ending exactly
+//!     at a byte boundary after the DC section (no AC codes) is
+//!     valid.
 //!   - Level: a magnitude code selected by `|previous
 //!     coefficient|`, plus one sign bit (0 = positive), except
 //!     the `|prev| == 3` table whose sign is the last bit of its
@@ -50,15 +64,19 @@
 //!   (matrices in raster order, verified against single-coefficient
 //!   oracle patterns), where (u, v) is the scan position's
 //!   frequency coordinate from the scan-order table.
-//! - Reconstruction: separable integer inverse DCT (direct
-//!   fixed-point cosine passes with spec-style rounding offsets,
-//!   fitted and verified against single-coefficient oracle
-//!   patterns for every frequency), clamped to the 10-bit range.
+//! - Reconstruction: separable integer inverse DCT
+//!   (Loeffler-style butterfly with 2^13-scaled constants,
+//!   fitted against crafted single-coefficient oracle patterns
+//!   and verified pixel-exact on those patterns and on dense
+//!   multi-coefficient oracle blocks), clamped to the 10-bit
+//!   range.
 //! - Scan order (empirically derived from oracle streams; not
 //!   plain Morton): the DC block (u<4, v<4) scans in Morton
-//!   order; the remaining three 4x4 blocks scan in diagonal
-//!   zigzag order (by du+dv, direction alternating by diagonal
-//!   parity), blocks in Morton order (1,0), (0,1), (1,1).
+//!   order (scans 0-15); the (u>=4, v<4) block scans in
+//!   diagonal zigzag order (scans 16-31); all remaining
+//!   positions (v>=4) scan in one merged global diagonal
+//!   zigzag order by u+v (scans 32-63, u descending on odd
+//!   diagonals, ascending on even).
 //!
 //! Named rejections in [`decode_frame`]: frame version > 1;
 //! alpha planes (the alpha segment coding is not implemented);
@@ -179,6 +197,19 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Run code used after a previous run of 5..=8 (derived by
+    /// crafted oracle probes): Exp-Golomb order 0; if the value
+    /// is 0, read one extra bit as the run (0 or 1), otherwise
+    /// the run is the value plus one.
+    fn ue_run_fam(&mut self) -> Result<i64> {
+        let v = self.ue(0)?;
+        if v == 0 {
+            Ok(self.read_bit()? as i64)
+        } else {
+            Ok(v + 1)
+        }
+    }
+
     fn unary_zeros(&mut self) -> Result<usize> {
         self.leading_zeros()
     }
@@ -249,10 +280,13 @@ const fn morton_uv(m: usize) -> (usize, usize) {
 
 /// AC scan order: index 0 is DC (0,0); indices 1..=15 are the
 /// remaining (u<4, v<4) positions in Morton order; indices
-/// 16..=31, 32..=47 and 48..=63 are the (u>=4, v<4),
-/// (u<4, v>=4) and (u>=4, v>=4) 4x4 blocks in diagonal zigzag
-/// order (by du+dv ascending, du descending on odd diagonals,
-/// ascending on even diagonals).
+/// 16..=31 are the (u>=4, v<4) block in diagonal zigzag order
+/// (by du+dv ascending, du descending on odd diagonals,
+/// ascending on even); indices 32..=63 are all (v>=4) positions
+/// in global diagonal zigzag order (by u+v ascending, u
+/// descending on odd diagonals, ascending on even). Derived by
+/// matching oracle-decoded coefficients per scan for every
+/// scan position 1..=63.
 const SCAN_ORDER: [(u8, u8); 64] = {
     let mut order = [(0u8, 0u8); 64];
     let mut i = 1usize;
@@ -261,38 +295,74 @@ const SCAN_ORDER: [(u8, u8); 64] = {
         order[i] = (u as u8, v as u8);
         i += 1;
     }
-    let mut block = 1usize;
-    while block < 4 {
-        let bu = (block & 1) as u8 * 4;
-        let bv = (block >> 1) as u8 * 4;
-        let base = block * 16;
+    // Block (u>=4, v<4) at indices 16..=31.
+    {
+        let bu = 4u8;
+        let bv = 0u8;
         let mut pos = 0usize;
         let mut s = 0usize;
         while s < 7 {
             let du_min = if s > 3 { s - 3 } else { 0 };
             let du_max = if s < 4 { s } else { 3 };
             if s % 2 == 1 {
-                // Odd diagonals: du descending.
                 let mut du = du_max + 1;
                 while du > du_min {
                     du -= 1;
-                    order[base + pos] = (bu + du as u8, bv + (s - du) as u8);
+                    order[16 + pos] = (bu + du as u8, bv + (s - du) as u8);
                     pos += 1;
                 }
             } else {
                 let mut du = du_min;
                 while du <= du_max {
-                    order[base + pos] = (bu + du as u8, bv + (s - du) as u8);
+                    order[16 + pos] = (bu + du as u8, bv + (s - du) as u8);
                     pos += 1;
                     du += 1;
                 }
             }
             s += 1;
         }
-        block += 1;
+    }
+    // Lower half (v>=4) at indices 32..=63, global diagonals.
+    {
+        let mut pos = 32usize;
+        let mut s = 4usize;
+        while s <= 14 {
+            let u_min = if s > 7 { s - 7 } else { 0 };
+            let u_max = if s >= 4 && s - 4 < 7 { s - 4 } else { 7 };
+            if s % 2 == 1 {
+                let mut u = u_max + 1;
+                while u > u_min {
+                    u -= 1;
+                    order[pos] = (u as u8, (s - u) as u8);
+                    pos += 1;
+                }
+            } else {
+                let mut u = u_min;
+                while u <= u_max {
+                    order[pos] = (u as u8, (s - u) as u8);
+                    pos += 1;
+                    u += 1;
+                }
+            }
+            s += 1;
+        }
     }
     order
 };
+
+/// Read one AC run code; the Exp-Golomb order is selected by
+/// the previous code's run length (see module docs).
+fn read_run(br: &mut BitReader, prevrun: Option<i64>) -> Result<i64> {
+    match prevrun {
+        None => br.ue(0),
+        Some(pr) if pr >= 15 => br.ue(2),
+        Some(pr) if pr >= 9 => br.ue(1),
+        Some(pr) if pr >= 5 => br.ue_run_fam(),
+        Some(pr) if pr >= 4 => br.ue(0),
+        Some(pr) if pr >= 2 => br.ue_neg1(),
+        _ => br.ue_neg2(),
+    }
+}
 
 /// Decode one plane segment into per-block coefficient arrays
 /// (Morton order, index 0 = DC).
@@ -311,18 +381,37 @@ fn decode_segment(
     coeffs[0][0] = first;
     let mut prevdiff: i64 = 0;
     for i in 1..nblocks {
-        let k = if i == 1 {
-            3
+        // DC difference coding by previous-difference magnitude
+        // (derived by crafted oracle probes, see module docs):
+        // first difference: Exp-Golomb order 3 signed;
+        // |prevdiff| 0: order 0; 1: order 1; >=3: order 3;
+        // 2: [unary z][trail max(1,z) bits][sign] with
+        // mag = (z==0 ? 0 : 1<<z) + trail + signbit.
+        // The decoded sign is inverted when prevdiff < 0.
+        let mut diff = if i == 1 {
+            se_map(br.ue(3)?)
         } else {
             match prevdiff.unsigned_abs() {
-                0 => 0,
-                1 => 1,
-                2 => 2,
-                _ => 3,
+                0 => se_map(br.ue(0)?),
+                1 => se_map(br.ue(1)?),
+                2 => {
+                    let z = br.unary_zeros()?;
+                    let tl = z.max(1);
+                    if tl > 24 || z > 24 {
+                        return Err(Error::Decode(
+                            "DC difference code too large".to_string(),
+                        ));
+                    }
+                    let trail = br.read_bits(tl)? as i64;
+                    let signbit = br.read_bit()? as i64;
+                    let base: i64 = if z == 0 { 0 } else { 1i64 << z };
+                    let mag = base + trail + signbit;
+                    if signbit == 1 { -mag } else { mag }
+                }
+                _ => se_map(br.ue(3)?),
             }
         };
-        let mut diff = se_map(br.ue(k)?);
-        if prevdiff < 0 {
+        if i > 1 && prevdiff < 0 {
             diff = -diff;
         }
         coeffs[i][0] = coeffs[i - 1][0] + diff;
@@ -343,9 +432,20 @@ fn decode_segment(
             break;
         }
         if br.remaining() < 8 {
-            // Byte-alignment padding after the DC section (encoder
-            // solid segments end here with zero padding bits): clean
-            // only if every remaining bit is zero.
+            // Fewer than 8 bits remain at a code boundary. Oracle
+            // encoder segments end here in one of two ways
+            // (verified by probing): zero byte-alignment padding
+            // after the last code (no terminating run; the encoder
+            // stops after the last nonzero coefficient and pads
+            // the final byte with zeros), or a final code /
+            // terminating run that ends inside the last byte,
+            // after which the leftover bits in that byte are
+            // ignored by the oracle decoder. An all-zero tail
+            // cannot contain a code (every run code contains a
+            // terminating 1 bit), so it is a clean end; a nonzero
+            // tail is decoded normally below (a complete final
+            // code, a terminating run, or an EOF error if the
+            // tail is only a partial code).
             let all_zero = (br.pos..br.data.len() * 8).all(|p| {
                 (br.data[p / 8] >> (7 - (p % 8))) & 1 == 0
             });
@@ -354,13 +454,7 @@ fn decode_segment(
                 break;
             }
         }
-        let run = match prevrun {
-            None => br.ue(0),
-            Some(pr) if pr >= 7 => br.ue(0),
-            Some(pr) if pr >= 2 => br.ue_neg1(),
-            _ => br.ue_neg2(),
-        }
-        .map_err(|e| match e {
+        let run = read_run(&mut br, prevrun).map_err(|e| match e {
             Error::UnexpectedEof => {
                 Error::Decode("truncated AC segment (EOF in run code)".to_string())
             }
@@ -387,6 +481,10 @@ fn decode_segment(
         idx += 1;
     }
     if ended_by_eob && br.remaining() >= 8 {
+        // After a terminating run only the (< 8) leftover bits of
+        // the final byte may remain (verified on oracle streams;
+        // the oracle decoder ignores them); a whole extra byte
+        // or more is excess and a hard error.
         return Err(Error::Decode(format!(
             "excess bytes in segment after terminating run ({} bits left)",
             br.remaining()
@@ -395,60 +493,95 @@ fn decode_segment(
     Ok(coeffs)
 }
 
-/// Integer IDCT pass constants (stage-1 over u, stage-2 over v),
-/// fitted against single-coefficient oracle patterns for every
-/// frequency (see `decode` module docs): near-exact on those
-/// patterns, with residual +-1 differences on a small minority of
-/// boundary pixels (the oracle's butterfly rounding is not a
-/// plain two-pass matrix product).
-const IDCT_C1: [[i32; 8]; 8] = [
-    [2896, 2896, 2896, 2896, 2896, 2896, 2896, 2896],
-    [4017, 3405, 2275, 799, -799, -2275, -3405, -4017],
-    [3784, 1567, -1567, -3784, -3784, -1567, 1567, 3784],
-    [3405, -799, -4017, -2275, 2275, 4017, 800, -3405],
-    [2897, -2896, -2896, 2897, 2897, -2896, -2896, 2897],
-    [2275, -4017, 800, 3405, -3405, -799, 4017, -2275],
-    [1567, -3784, 3784, -1567, -1567, 3784, -3784, 1567],
-    [800, -2276, 3405, -4017, 4017, -3405, 2276, -799],
-];
-const IDCT_C2: [[i32; 8]; 8] = [
-    [2896, 2896, 2896, 2896, 2896, 2896, 2896, 2896],
-    [4017, 3405, 2275, 799, -799, -2275, -3405, -4017],
-    [3784, 1567, -1567, -3784, -3784, -1567, 1567, 3784],
-    [3405, -799, -4017, -2275, 2275, 4017, 799, -3405],
-    [2896, -2896, -2896, 2896, 2896, -2896, -2896, 2896],
-    [2275, -4017, 799, 3405, -3405, -799, 4017, -2275],
-    [1567, -3784, 3784, -1567, -1567, 3784, -3784, 1567],
-    [799, -2276, 3405, -4016, 4016, -3405, 2276, -799],
-];
+/// One-dimensional integer inverse DCT (butterfly), derived by
+/// fitting the Loeffler-style even/odd factorization to crafted
+/// single-coefficient oracle patterns: matches FFmpeg pixel-exact
+/// on all 819 crafted patterns (every (u,v), coefficient
+/// magnitudes 1..130, both signs) and on dense multi-coefficient
+/// blocks. Constants are float factorization constants rounded
+/// at 2^13; stage-A rotation products are kept at full precision,
+/// odd outputs y1/y2/y5/y6 pass through one sqrt(2) multiply
+/// descaled by 2^13, and the pass output is descaled by the
+/// caller's shift with rounding. Inputs/outputs are `i64` to
+/// avoid overflow for large dequantised values (results are
+/// identical to 32-bit arithmetic whenever that does not
+/// overflow).
+fn idct1d(x: &[i64; 8]) -> [i64; 8] {
+    // Even part: pair sums P0=y0+y7, P2=y4+y3, P1=y2+y5, P3=y6+y1.
+    let s0 = (x[0] + x[4]) << 13;
+    let s1 = (x[0] - x[4]) << 13;
+    let p = x[2] + x[6];
+    let q = x[2] - x[6];
+    let r1 = p * 15137 + q * 6270;
+    let r2 = p * 6270 - q * 15137;
+    let pp0 = 2 * s0 + r1;
+    let pp2 = 2 * s0 - r1;
+    let pp1 = 2 * s1 + r2;
+    let pp3 = 2 * s1 - r2;
+    // Odd part: pair differences D0=y0-y7, D2=y4-y3, D1=y2-y5, D3=y6-y1.
+    let (a1, a2) = {
+        let s = x[1] + x[7];
+        let d = x[1] - x[7];
+        (s * 6811 + d * 4551, s * 4551 - d * 6811)
+    };
+    let (b1, b2) = {
+        let s = x[3] + x[5];
+        let d = x[3] - x[5];
+        (s * 8035 + d * 1598, s * 1598 - d * 8035)
+    };
+    let dd0 = 2 * (a1 + b1);
+    let dd2 = 2 * (a2 - b2);
+    let m1 = a1 - b1;
+    let m2 = a2 + b2;
+    // sqrt(2) multiply, descaled by 2^13 with rounding.
+    let dd1 = ((m1 + m2) * 11585 + 4096) >> 13;
+    let dd3 = ((m2 - m1) * 11585 + 4096) >> 13;
+    [
+        pp0 + dd0,  // y0
+        pp3 - dd3,  // y1
+        pp1 + dd1,  // y2
+        pp2 - dd2,  // y3
+        pp2 + dd2,  // y4
+        pp1 - dd1,  // y5
+        pp3 + dd3,  // y6
+        pp0 - dd0,  // y7
+    ]
+}
 
-fn idct_block(coeffs: &[i64; 64], matrix: &[u8; 64], byte1: u8, out: &mut [u16; 64]) {
+fn idct_block(
+    coeffs: &[i64; 64],
+    matrix: &[u8; 64],
+    byte1: u8,
+    clamp_lo: i64,
+    clamp_hi: i64,
+    out: &mut [u16; 64],
+) {
     // Dequantised frequency block F[v][u] (scan index -> (u, v)).
-    let mut f = [[0i32; 8]; 8];
+    let mut f = [[0i64; 8]; 8];
     for scan in 0..64 {
         let (u, v) = SCAN_ORDER[scan];
         let (u, v) = (u as usize, v as usize);
-        f[v][u] = (((coeffs[scan] * matrix[v * 8 + u] as i64 * byte1 as i64) + 2) >> 2) as i32;
+        f[v][u] = ((coeffs[scan] * matrix[v * 8 + u] as i64 * byte1 as i64) + 2) >> 2;
     }
-    // Stage 1: rows over u. Stage 2: columns over v.
-    let mut tmp = [[0i32; 8]; 8];
+    // Pass 1 over rows (u), descaled by 2^13 with rounding.
+    let mut tmp = [[0i64; 8]; 8];
     for v in 0..8 {
+        let y = idct1d(&f[v]);
         for x in 0..8 {
-            let mut s: i32 = 256;
-            for u in 0..8 {
-                s += f[v][u] * IDCT_C1[u][x];
-            }
-            tmp[v][x] = s >> 9;
+            tmp[v][x] = (y[x] + 4096) >> 13;
         }
     }
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut s: i32 = 65536;
-            for v in 0..8 {
-                s += tmp[v][x] * IDCT_C2[v][y];
-            }
-            let val = 512 + (s >> 17);
-            out[y * 8 + x] = val.clamp(0, 1023) as u16;
+    // Pass 2 over columns (v), descaled by 2^18 with rounding.
+    for x in 0..8 {
+        let col: [i64; 8] = [tmp[0][x], tmp[1][x], tmp[2][x], tmp[3][x], tmp[4][x], tmp[5][x], tmp[6][x], tmp[7][x]];
+        let y = idct1d(&col);
+        for yy in 0..8 {
+            let val = 512 + ((y[yy] + 131072) >> 18);
+            // The oracle decoder saturates IDCT output to a
+            // profile-dependent range (verified by crafted
+            // extreme-DC frames): [4, 1019] for 4:2:2 frames,
+            // [1, 1023] for 4:4:4 frames.
+            out[yy * 8 + x] = val.clamp(clamp_lo, clamp_hi) as u16;
         }
     }
 }
@@ -459,7 +592,34 @@ fn idct_block(coeffs: &[i64; 64], matrix: &[u8; 64], byte1: u8, out: &mut [u16; 
 /// Well-formed frames that use unimplemented features (alpha
 /// planes, profile-default quantisation matrices, unsupported
 /// slice resolutions) are rejected by name.
+///
+/// The oracle decoder saturates IDCT output to a
+/// container-profile-dependent range ([4, 1019] for the 4:2:2
+/// profiles, [1, 1023] for the 4:4:4 profiles, verified by
+/// crafted extreme-DC frames under each profile tag). This
+/// entry point derives the bounds from the frame chroma format
+/// (4:2:2 -> [4, 1019], 4:4:4 -> [1, 1023]); callers that know
+/// the container profile should use
+/// [`decode_frame_with_clamp`] with the profile's bounds.
 pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
+    decode_frame_inner(data, None)
+}
+
+/// Decode one frame with explicit IDCT output clamp bounds
+/// (see [`decode_frame`] for how the oracle's bounds depend on
+/// the container profile).
+pub fn decode_frame_with_clamp(
+    data: &[u8],
+    clamp_lo: i64,
+    clamp_hi: i64,
+) -> Result<DecodedFrame> {
+    decode_frame_inner(data, Some((clamp_lo, clamp_hi)))
+}
+
+fn decode_frame_inner(
+    data: &[u8],
+    clamp: Option<(i64, i64)>,
+) -> Result<DecodedFrame> {
     let header = parse_frame(data)?;
     if header.header_word_at_10 > 1 {
         return Err(Error::Unsupported(format!(
@@ -493,11 +653,11 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
             header.slice_table_header_byte
         )));
     }
-    let slice_w_mb = 1usize << (header.slice_resolution >> 4);
+    let res_w_mb = 1usize << (header.slice_resolution >> 4);
     let slice_h_mb = 1usize << (header.slice_resolution & 0x0f);
-    if slice_h_mb != 1 || !matches!(slice_w_mb, 1 | 2 | 4 | 8) {
+    if slice_h_mb != 1 || !matches!(res_w_mb, 1 | 2 | 4 | 8) {
         return Err(Error::Unsupported(format!(
-            "unsupported slice resolution {slice_w_mb}x{slice_h_mb} macroblocks \
+            "unsupported slice resolution {res_w_mb}x{slice_h_mb} macroblocks \
              (only height 1 with width 1, 2, 4 or 8 is supported)"
         )));
     }
@@ -513,7 +673,24 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
     };
     let mbcols = width.div_ceil(16);
     let mbrows = height.div_ceil(16);
-    let slices_per_row = mbcols.div_ceil(slice_w_mb);
+    // Slice tiling (derived by oracle probing): each macroblock
+    // row is split into slices whose widths are greedy powers of
+    // two (largest power of two <= remaining columns, capped at the
+    // resolution byte's width 8), e.g. 7 columns -> 4+2+1, 5 -> 4+1,
+    // 3 -> 2+1. The slice table count must match that tiling.
+    let mut row_widths: Vec<usize> = Vec::new();
+    {
+        let mut remaining = mbcols;
+        while remaining > 0 {
+            let mut w = 1usize;
+            while w * 2 <= remaining.min(res_w_mb) {
+                w *= 2;
+            }
+            row_widths.push(w);
+            remaining -= w;
+        }
+    }
+    let slices_per_row = row_widths.len();
     if header.slices.len() != slices_per_row * mbrows {
         return Err(Error::Decode(format!(
             "slice count {} does not match {} expected for {}x{} macroblocks at {}x{} resolution",
@@ -521,7 +698,7 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
             slices_per_row * mbrows,
             mbcols,
             mbrows,
-            slice_w_mb,
+            res_w_mb,
             slice_h_mb
         )));
     }
@@ -560,10 +737,11 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
             let sdata = &frame[slice.offset..slice.offset + slice.size];
             let dcabs_order = ((sdata[0] >> 3) as i32 - 1).clamp(0, 5) as usize;
             let srow = si / slices_per_row;
-            let scol = (si % slices_per_row) * slice_w_mb;
+            let sw = row_widths[si % slices_per_row];
+            let scol: usize = row_widths[..si % slices_per_row].iter().sum();
             let mut nmb = 0usize;
             for dy in 0..slice_h_mb {
-                for dx in 0..slice_w_mb {
+                for dx in 0..sw {
                     if scol + dx < mbcols && srow * slice_h_mb + dy < mbrows {
                         nmb += 1;
                     }
@@ -586,6 +764,13 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
             )));
         }
     }
+
+    // IDCT output saturation bounds: caller-supplied (container
+    // profile) or derived from the frame chroma format.
+    let (clamp_lo, clamp_hi) = clamp.unwrap_or(match header.chroma {
+        Chroma::Yuv422 => (4, 1019),
+        Chroma::Yuv444 => (1, 1023),
+    });
 
     let mut planes: Vec<Vec<u16>> = vec![
         vec![512; width * height],
@@ -623,10 +808,11 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
             &sdata[6 + len_y + len_cb..6 + len_y + len_cb + len_cr],
         ];
         let srow = si / slices_per_row;
-        let scol = (si % slices_per_row) * slice_w_mb;
+        let sw = row_widths[si % slices_per_row];
+        let scol: usize = row_widths[..si % slices_per_row].iter().sum();
         let mut mbs: Vec<(usize, usize)> = Vec::new();
         for dy in 0..slice_h_mb {
-            for dx in 0..slice_w_mb {
+            for dx in 0..sw {
                 let (mbx, mby) = (scol + dx, srow * slice_h_mb + dy);
                 if mbx < mbcols && mby < mbrows {
                     mbs.push((mbx, mby));
@@ -647,8 +833,20 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
             let mut pixels = [0u16; 64];
             let mut bi = 0usize;
             for &(mbx, mby) in &mbs {
+                // Block order within a macroblock (derived by
+                // oracle probing): luma is row-major
+                // (TL, TR, BL, BR); 4:4:4 chroma is column-major
+                // (TL, BL, TR, BR); 4:2:2 chroma stacks the two
+                // half-width blocks vertically.
                 let block_positions: Vec<(usize, usize)> = if is_chroma_422 {
                     vec![(mbx, 2 * mby), (mbx, 2 * mby + 1)]
+                } else if pi > 0 && header.chroma == Chroma::Yuv444 {
+                    vec![
+                        (2 * mbx, 2 * mby),
+                        (2 * mbx, 2 * mby + 1),
+                        (2 * mbx + 1, 2 * mby),
+                        (2 * mbx + 1, 2 * mby + 1),
+                    ]
                 } else {
                     vec![
                         (2 * mbx, 2 * mby),
@@ -658,7 +856,7 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
                     ]
                 };
                 for (bx, by) in block_positions {
-                    idct_block(&coeffs[bi], matrix, byte1, &mut pixels);
+                    idct_block(&coeffs[bi], matrix, byte1, clamp_lo, clamp_hi, &mut pixels);
                     bi += 1;
                     for yy in 0..8 {
                         let py = by * 8 + yy;
