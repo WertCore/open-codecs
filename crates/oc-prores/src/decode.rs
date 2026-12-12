@@ -582,7 +582,11 @@ fn idct_block(
     // wrapped to signed 14-bit [-8192, 8191] (verified by crafted
     // probes: F=8193 decodes identically to F=-8191, F=16384 to 0;
     // applies to DC and AC in both formats; encoder streams stay
-    // well inside the range).
+    // well inside the range). No between-pass clip is modeled:
+    // in these shipped tmp units the largest |tmp| on encoder
+    // streams is 32751, so a ±8192 clip would alter dense output
+    // (±32768 would be inert) — the crafted |F|≈8192 plateaus
+    // are fully explained by this wrap alone.
     let mut f = [[0i64; 8]; 8];
     for scan in 0..64 {
         let (u, v) = SCAN_ORDER[scan];
