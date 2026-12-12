@@ -11,10 +11,8 @@
 //!   valid values are 20 (no matrices) or at least 148 (matrices
 //!   embedded) — anything in between is rejected by name):
 //!   - `u16 header_size`
-//!   - `u16` field whose semantics the coefficient stage must still
-//!     resolve (0 for 4:2:2 and 1 for 4:4:4 in oracle streams; it
-//!     changes decoded pixels under oracle mutation, so it is
-//!     stored here, never rejected on value alone)
+//!   - `u16` version word (0 for 4:2:2 and 1 for 4:4:4 in oracle
+//!     streams; values >= 2 are rejected by name in decoding)
 //!   - `vendor[4]` (e.g. `Lavc`)
 //!   - `u16 width`, `u16 height`
 //!   - 1 byte whose top two bits are the chroma format
@@ -31,20 +29,21 @@
 //!     as 1/4/5/6/8/9 is valid and accepted)
 //!   - 1 byte alpha channel type (0 = none; 1 and 2 were observed with
 //!     8-bit and 16-bit alpha respectively in oracle streams)
-//!   - 1 reserved byte, 1 further byte (stored raw as `byte_27`;
-//!     its low two bits change oracle decoding under mutation, so
-//!     the coefficient stage must resolve its semantics — values
-//!     are not rejected here)
+//!   - 1 reserved byte (ignored), 1 further byte (`byte_27`; its
+//!     low two bits select embedded (2/3) vs profile-default
+//!     (0/1) quantisation matrices — see [`FrameHeader::byte_27`])
 //!   - when `header_size >= 148`: 64-byte luma and 64-byte chroma
 //!     quantisation matrices (row-major 8x8), starting at frame
 //!     offset 28
 //!   - when `header_size == 20`: no matrices are embedded; decoding
 //!     would need profile-default matrices and is rejected by name
 //! - Slice-size table (8-byte header followed by `u16` sizes):
-//!   - 1 byte (observed constant `0x40` in oracle streams; ignored)
+//!   - 1 byte (observed constant `0x40` in oracle streams; top
+//!     five bits must be 8, validated in decoding)
 //!   - `u32` total bytes from the table start to the end of the frame
 //!   - `u16` number of slices
-//!   - 1 byte (ignored)
+//!   - 1 byte slice resolution (high nibble = log2 slice width in
+//!     macroblocks, low nibble = log2 slice height; oracle: `0x30`)
 //!   - one `u16` size per slice (each size includes the slice's own
 //!     1-byte header)
 //! - Slice data: per slice one header byte followed by the coded
@@ -100,10 +99,12 @@ pub struct FrameHeader {
     pub frame_size: usize,
     /// Declared header size in bytes (counted from its own field).
     pub header_size: usize,
-    /// Big-endian `u16` at frame bytes 10–11. Oracle streams carry
-    /// 0 for 4:2:2 and 1 for 4:4:4; mutation changes oracle
-    /// decoding, so the coefficient stage must resolve its
-    /// semantics. Stored here, never rejected on value alone.
+    /// Big-endian `u16` at frame bytes 10–11. Oracle mutation
+    /// probing resolved this as a version word: oracle streams
+    /// carry 0 for 4:2:2 and 1 for 4:4:4; values 0 and 1 decode
+    /// identically, and values >= 2 are rejected by name by the
+    /// oracle (`unsupported version`). Stored here; the decoder
+    /// rejects values > 1 by name.
     pub header_word_at_10: u16,
     /// Vendor tag bytes from the header.
     pub vendor: [u8; 4],
@@ -131,10 +132,27 @@ pub struct FrameHeader {
     pub bit_depth: u8,
     /// Alpha channel type byte from the header (0 = none).
     pub alpha_channel_type: u8,
-    /// Raw frame byte 27. Its low two bits change oracle decoding
-    /// under mutation; semantics are for the coefficient stage to
-    /// resolve. Stored here, never rejected on value alone.
+    /// Raw frame byte 27. Oracle mutation probing resolved its
+    /// low two bits as the quantisation-matrix selector: values
+    /// with low bits 2 or 3 select the embedded matrices
+    /// (identical pixels), values with low bits 0 or 1 select
+    /// profile-default matrices (pixels differ). High bits are
+    /// ignored. Byte 26 is ignored entirely. Stored here; the
+    /// decoder uses embedded matrices only when the low two bits
+    /// are 2 or 3 (and rejects by name otherwise, since the
+    /// profile-default matrices are not implemented).
     pub byte_27: u8,
+    /// First byte of the slice-size table. Oracle streams write
+    /// `0x40`; its top five bits (value 8) are validated by the
+    /// decoder (values < 64 are a wrong header size and values
+    /// >= 72 run past the frame in oracle probing).
+    pub slice_table_header_byte: u8,
+    /// Last byte of the slice-size table header: slice resolution.
+    /// High nibble is log2 of the slice width in macroblocks, low
+    /// nibble log2 of the slice height in macroblocks (oracle
+    /// streams write `0x30` = 8x1). The decoder supports height 1
+    /// with width 1, 2, 4 or 8 macroblocks.
+    pub slice_resolution: u8,
     /// Luma quantisation matrix, when embedded in the header.
     pub luma_matrix: Option<[u8; 64]>,
     /// Chroma quantisation matrix, when embedded in the header.
@@ -303,6 +321,9 @@ pub fn parse_frame(data: &[u8]) -> Result<FrameHeader> {
         )));
     }
 
+    let slice_table_header_byte = frame[table];
+    let slice_resolution = frame[table + 7];
+
     Ok(FrameHeader {
         frame_size,
         header_size,
@@ -319,6 +340,8 @@ pub fn parse_frame(data: &[u8]) -> Result<FrameHeader> {
         bit_depth: 10,
         alpha_channel_type,
         byte_27: frame[27],
+        slice_table_header_byte,
+        slice_resolution,
         luma_matrix,
         chroma_matrix,
         slices,

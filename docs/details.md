@@ -55,7 +55,7 @@ These rules are non-negotiable for all current and future codecs.
 | HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM, built on `oc-hevc`/`oc-av1`; no external codec libraries |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres and segmentation; bit exact vs dav1d across the corpus, panic-free on corrupt streams. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu` and MP4 `av01`) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
-| Apple ProRes parser (`oc-prores`) | In progress, parser only: frame header (dimensions, 4:2:2/4:4:4 chroma — 10-bit by definition for those codes, no depth byte exists — aspect ratio, colour description, alpha channel type, embedded quantisation matrices) and slice-size table parsing/validation, verified against `prores_ks` oracle streams per profile (`tests/prores.ps1` 11/11: header parses, then coefficient decoding is rejected by name). DC/AC VLC decoding, dequantisation and the integer IDCT are pending; ProRes RAW layouts, interlaced frames, mid-range header sizes and no-matrix headers are rejected by name. Not in the codec registry (`oc-media` frames have no alpha plane); `ocproresdecode` (MOV via `oc-mp4`, or raw concatenated frames) drives the crate directly. Planned output: raw planar little-endian `u16` YUV(A), 10-bit samples (FFmpeg `yuv422p10le`/`yuv444p10le`/`yuva444p10le` layout) |
+| Apple ProRes decoder (`oc-prores`) | Working for 4:2:2/4:4:4 without alpha: frame header (dimensions, 4:2:2/4:4:4 chroma — 10-bit by definition for those codes, no depth byte exists — aspect ratio, colour description, alpha channel type, embedded quantisation matrices, version word and matrix-selection byte resolved by oracle mutation probing) and slice-size table parsing/validation (including the slice-resolution byte), plus DC/AC coefficient reconstruction (signed Exp-Golomb DC prediction with magnitude-categorised diff orders, prev-coefficient-indexed AC level tables with previous-run-length-selected Exp-Golomb run orders, empirical scan-order table, greedy power-of-two slice tiling, dequantisation by slice quantiser and embedded matrices, spec-structured integer inverse DCT (fused dequant input, per-pass rounding stages, per-format second pass) with profile-dependent output saturation, identified by black-box oracle probing). Bit-exact (zero differing samples) on solid-colour oracle streams for Proxy/LT/Standard/HQ 4:2:2 and 4444/4444XQ 4:4:4 at all tested sizes including odd geometries, on all 63 single-coefficient 4:2:2 basis patterns, and on some dense clips (`tests/prores.ps1` 21/21, including named rejections for alpha and no-matrix headers and colour-byte regressions). Remaining gaps: alpha planes, profile-default matrices (`headerSize=20` / byte 27 selecting defaults), slice resolutions beyond height 1, interlaced frames and frame versions > 1 are rejected by name; dense AC-heavy content is not yet bit-exact — coefficients are bit-exact, but the fitted butterfly IDCT's rounding differs from the oracle's on multi-coefficient blocks (residual ±1 on 0.81% of 4:4:4 and 0.38% of 4:2:2 samples on dense encoder-stream probe subsets, max delta 1). Not in the codec registry (`oc-media` frames have no alpha plane); `ocproresdecode` (MOV via `oc-mp4`, or raw concatenated frames) drives the crate directly and writes raw planar little-endian `u16` YUV (FFmpeg `yuv422p10le`/`yuv444p10le` layout) |
 
 Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -415,16 +415,48 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   `mini` HDR/gain-map files are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
-* Apple ProRes (`oc-prores`): sample reconstruction is not implemented —
-  DC/AC coefficient VLC decoding, quantiser scaling, dequantisation and
-  the integer IDCT are pending, so `ocproresdecode` parses headers and
-  then rejects by name (`coefficient decoding is not yet implemented`).
+* Apple ProRes (`oc-prores`): DC/AC reconstruction is implemented for
+  4:2:2/4:4:4 without alpha and is bit-exact on solid content and
+  single-coefficient patterns, but dense AC-heavy content is not
+  yet bit-exact: coefficients decode bit-exactly, while the
+  spec-structured integer IDCT (fused dequant input wrapping
+  to signed 16-bit, per-pass rounding stages and per-format
+  second pass, identified by black-box oracle probing)
+  differs from the oracle's rounding by 1 sample step on a
+  small fraction of pixels in multi-coefficient blocks
+  (measured on dense encoder-stream probe subsets: 0.81% of
+  4:4:4 samples and 0.38% of 4:2:2 samples differing, max
+  delta 1; single-coefficient patterns, solids, the crafted
+  DC grid and all discriminators are exact). Round-17
+  follow-up probing (three-spike crafted patterns in both
+  formats and isolated pass-2 column responses) localised
+  the residual to pass-2 even/odd interaction rounding:
+  singles, pass-1 row triangles and same-parity pairs are
+  exact, while pass-2 columns mixing odd and even tmp
+  entries differ by 1 retained unit at final-descale
+  boundaries. Searches over pass-2 descale shifts and
+  rounding modes, derived-even groupings, retention
+  exponents and constant adjustments (coordinate and random,
+  gated on all discriminators remaining exact) found no
+  configuration beating the shipped parameters on both the
+  crafted triple sets and the dense subsets, so no IDCT
+  change was shipped; the residual figures above stand.
+  A round-18 bounded probe (per-component-pair pass-2
+  align/summation exponents at independent shifts, and
+  pass-2 Cb ∈ {14, 16} gated on column singles) likewise
+  found no configuration meeting all gates — best scores
+  match the shipped parameters within ±8 px on crafted
+  sets — so the shipped parameters stand unchanged.
+  Alpha planes,
+  profile-default quantisation matrices (`headerSize=20`, or byte 27
+  low bits selecting defaults), slice resolutions beyond height 1,
   ProRes RAW chroma layouts, interlaced fields, unknown alpha
-  channel types, header sizes between 21 and 147 and headers without
-  embedded quantisation matrices (`headerSize=20`) are likewise
-  rejected by name from the header alone. Bytes 10–11 and byte 27
-  are stored with semantics still to resolve before dequantisation
-  (both change oracle decoding under mutation)
+  channel types, header sizes between 21 and 147, frame versions
+  above 1 and headers without embedded quantisation matrices are
+  rejected by name. Bytes 10–11 are the frame version (0/1 valid,
+  above 1 rejected) and byte 27's low two bits select embedded
+  (2/3) vs profile-default (0/1) matrices, both resolved by oracle
+  mutation probing
 
 Also missing: a GPU backend. The two remaining hot spots,
 intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
