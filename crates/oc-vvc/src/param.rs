@@ -42,13 +42,13 @@ fn byte_align_zero(r: &mut BitReader<'_>) -> Result<()> {
 }
 
 fn trailing_bits(r: &mut BitReader<'_>) -> Result<()> {
-    // rbsp_stop_one_bit followed by alignment zero bits are part of
-    // the RBSP; consume them when present (streams produced by the
-    // reference encoder always carry them).
+    // rbsp_trailing_bits: stop bit (must be 1) then zero alignment.
     if r.bits_left() == 0 {
         return Ok(());
     }
-    r.bit()?;
+    if r.bit()? != 1 {
+        return Err(Error::Decode("rbsp_stop_one_bit != 1 (misaligned RBSP)"));
+    }
     byte_align_zero(r)
 }
 
@@ -176,6 +176,7 @@ pub fn parse_ref_pic_list_struct(
     r: &mut BitReader<'_>,
     sps_long_term_ref_pics_flag: bool,
     sps_inter_layer_prediction_enabled_flag: bool,
+    sps_weighted_pred_or_bipred_flag: bool,
     log2_max_pic_order_cnt_lsb: u32,
     list_idx: usize,
     rpls_idx: usize,
@@ -210,7 +211,13 @@ pub fn parse_ref_pic_list_struct(
             }
             if entry.st_ref_pic_flag {
                 let abs_delta = r.ue()?;
-                entry.abs_delta_poc_st = abs_delta + if i == 0 { 1 } else { 0 };
+                // Eq. 150: AbsDeltaPocSt = abs + 1, except when a
+                // weighted-prediction flag is set and i != 0.
+                entry.abs_delta_poc_st = if sps_weighted_pred_or_bipred_flag && i != 0 {
+                    abs_delta
+                } else {
+                    abs_delta + 1
+                };
                 if entry.abs_delta_poc_st > 0 {
                     entry.strp_entry_sign_flag = r.flag()?;
                 }
@@ -534,9 +541,9 @@ impl Sps {
                 ));
             }
             let chroma_format_idc = r.u(2)?;
-            let mut separate_colour_plane_flag = false;
+            let separate_colour_plane_flag = false;
             if chroma_format_idc == 3 {
-                separate_colour_plane_flag = r.flag()?;
+                r.flag()?;
                 return Err(Error::Unsupported(
                     "SPS chroma_format_idc=3 (4:4:4) not implemented",
                 ));
@@ -784,6 +791,7 @@ impl Sps {
                         r,
                         long_term_ref_pics_flag,
                         inter_layer_prediction_enabled_flag,
+                        weighted_pred_flag || weighted_bipred_flag,
                         log2_max_poc_lsb,
                         i,
                         j as usize,
@@ -1276,7 +1284,7 @@ impl Pps {
             let mut loop_filter_across_tiles_enabled_flag = true;
             let mut rect_slice_flag = false;
             let mut single_slice_per_subpic_flag = false;
-            let mut num_slices_in_pic_minus1 = 0u32;
+            let num_slices_in_pic_minus1 = 0u32;
             let mut loop_filter_across_slices_enabled_flag = true;
             if !no_pic_partition_flag {
                 log2_ctu_size_minus5 = Some(r.u(2)?);

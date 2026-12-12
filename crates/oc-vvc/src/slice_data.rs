@@ -52,13 +52,10 @@ struct CuState {
     y0: i32,
     cbw: i32,
     cbh: i32,
-    cqt_depth: i32,
     tree: TreeType,
     ch_type: usize,
-    mode_type: ModeType,
     luma_mode: Option<i32>,
     chroma_mode: Option<i32>,
-    act: bool,
     bdpcm_y: bool,
     bdpcm_c: bool,
     qp_pred: i32,
@@ -85,7 +82,6 @@ pub struct SliceDecoder<'a> {
     pps: &'a Pps,
     ph: &'a PictureHeader,
     sh: &'a SliceHeader,
-    layout: &'a PictureLayout,
     cabac: Cabac<'a>,
     // picture geometry (PPS dims)
     w: i32,
@@ -197,7 +193,6 @@ impl<'a> SliceDecoder<'a> {
             pps,
             ph,
             sh,
-            layout,
             cabac,
             w,
             h,
@@ -862,7 +857,7 @@ impl<'a> SliceDecoder<'a> {
         let av_a = self.neighbour_available(x0, y0, x0, y0 - 1, ch_type);
         let cond_l = av_l && x0 > 0 && self.cu_pred_intra[ch_type][self.idx(x0 - 1, y0)];
         let cond_a = av_a && y0 > 0 && self.cu_pred_intra[ch_type][self.idx(x0, y0 - 1)];
-        ((cond_l as u32) | (cond_a as u32))
+        (cond_l as u32) | (cond_a as u32)
     }
 }
 
@@ -1223,13 +1218,10 @@ impl<'a> SliceDecoder<'a> {
             y0,
             cbw,
             cbh,
-            cqt_depth,
             tree,
             ch_type,
-            mode_type,
             luma_mode,
             chroma_mode,
-            act,
             bdpcm_y,
             bdpcm_c,
             qp_pred,

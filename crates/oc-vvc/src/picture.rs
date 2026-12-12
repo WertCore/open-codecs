@@ -130,7 +130,7 @@ pub fn parse_ref_pic_lists(r: &mut BitReader<'_>, sps: &Sps, pps: &Pps) -> Resul
     let mut rpl_sps_flags = [false; 2];
     let mut rpl_idxs = [0u32; 2];
     for i in 0..2usize {
-        let mut rpl_sps_flag;
+        let rpl_sps_flag;
         if sps.num_ref_pic_lists[i] > 0
             && (i == 0 || (i == 1 && pps.rpl1_idx_present_flag))
         {
@@ -155,12 +155,18 @@ pub fn parse_ref_pic_lists(r: &mut BitReader<'_>, sps: &Sps, pps: &Pps) -> Resul
             }
             rpl_idxs[i] = idx;
             rpls_idx = idx;
+            if (idx as usize) >= sps.ref_pic_lists[i].len() {
+                return Err(Error::InvalidParameterSet(
+                    "rpl_idx out of range for SPS reference picture lists",
+                ));
+            }
             out.structs[i] = vec![sps.ref_pic_lists[i][idx as usize].clone()];
         } else {
             out.structs[i] = vec![parse_ref_pic_list_struct(
                 r,
                 sps.long_term_ref_pics_flag,
                 sps.inter_layer_prediction_enabled_flag,
+                sps.weighted_pred_flag || sps.weighted_bipred_flag,
                 sps.log2_max_pic_order_cnt_lsb(),
                 i,
                 sps.num_ref_pic_lists[i] as usize,

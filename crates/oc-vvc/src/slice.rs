@@ -140,11 +140,11 @@ impl SliceHeader {
         // sh_slice_address: present for multi-tile (non-rect) or
         // multi-slice-per-subpicture (rect, already rejected in PPS
         // parse for the multi-slice case).
-        let mut slice_address = 0u32;
+        let slice_address = 0u32;
         let addr_present = !pps.rect_slice_flag && layout.num_tiles_in_pic > 1;
         if addr_present {
             let nbits = ceil_log2(layout.num_tiles_in_pic);
-            slice_address = r.u(nbits)?;
+            let _addr = r.u(nbits)?;
             return Err(Error::Unsupported(
                 "multi-tile picture partitioning (multiple tiles per picture) not implemented",
             ));

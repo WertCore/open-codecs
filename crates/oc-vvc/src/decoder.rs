@@ -325,7 +325,8 @@ impl Decoder {
         Ok(Some(picture))
     }
 
-    /// No pictures are buffered yet (slice decoding not implemented).
+    /// Pictures are returned directly from `decode_nal` when their
+    /// (single) slice completes, so nothing is buffered here.
     pub fn flush(&mut self) -> Vec<Picture> {
         Vec::new()
     }
@@ -461,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_parameter_sets_and_rejects_slice_data_by_name() {
+    fn accepts_parameter_sets_and_rejects_garbage_slice_data() {
         let mut d = Decoder::new();
         assert_eq!(d.decode_nal(&sps_nal()).unwrap(), None);
         assert_eq!(d.sps().len(), 1);
@@ -490,10 +491,15 @@ mod tests {
         let mut slice = vec![0x00, 0x41];
         slice.extend_from_slice(&w.finish_rbsp());
         slice.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        // Garbage CABAC bytes must fail cleanly (EOF/decode error),
+        // never panic or silently produce a picture.
         let err = d.decode_nal(&slice).unwrap_err();
         assert!(
-            matches!(err, Error::Unsupported(msg) if msg.contains("CABAC")),
-            "expected named Unsupported for slice data, got {err:?}"
+            matches!(
+                err,
+                Error::UnexpectedEof | Error::Decode(_) | Error::Unsupported(_)
+            ),
+            "expected clean decode failure for garbage slice data, got {err:?}"
         );
         let sh = d.last_slice_header().expect("slice header recorded");
         assert_eq!(sh.pic_parameter_set_id, 0);

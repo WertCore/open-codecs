@@ -1,15 +1,17 @@
 //! ocvvcdecode: VVC / H.266 tooling backed by oc-vvc.
 //!
 //! Accepts an Annex-B elementary stream (`.vvc` / `.266`) and, by
-//! default, feeds it through the oc-codecs registry decoder. Slice
-//! data decoding is not implemented yet, so a stream containing
-//! slices fails with the decoder's named unsupported error instead
-//! of producing wrong pictures.
+//! default, feeds it through the oc-codecs registry decoder and
+//! writes planar Y/Cb/Cr frames cropped to the PPS picture size
+//! (8-bit samples as bytes, >8-bit samples as little-endian u16).
+//! Streams whose signalled features are outside the implemented
+//! intra scope fail with the decoder's named unsupported error
+//! instead of producing wrong pictures.
 //!
 //! `--probe` parses and prints the parameter sets, picture headers
-//! and slice-header prefixes of every NAL unit and exits without
-//! decoding slice data (the output path argument is still required
-//! for interface symmetry and is not written in this mode).
+//! and slice headers of every NAL unit and exits without decoding
+//! slice data (the output path argument is still required for
+//! interface symmetry and is not written in this mode).
 
 use std::env;
 use std::fs;
