@@ -1,15 +1,20 @@
-# VVC / H.266 decoder checks: ocvvcdecode --probe vs JVET FDIS
-# conformance bitstreams, with FFmpeg's native VVC decoder as the
-# black-box oracle for stream parameters (size / bit depth).
+# VVC / H.266 decoder checks: ocvvcdecode vs JVET FDIS conformance
+# bitstreams, with FFmpeg's native VVC decoder as the black-box
+# oracle for stream parameters and reference pixels.
 #
-# Current state: oc-vvc parses NAL headers, VPS/SPS/PPS prefixes,
-# picture-header and slice-header prefixes, and rejects slice data
-# with a named Unsupported error (CABAC slice decoding is not
-# implemented yet, so there is no pixel comparison to make). This
-# script therefore checks:
+# Current state: oc-vvc parses VPS/SPS/PPS/PH/slice headers in
+# full and decodes CABAC slice data for the implemented intra
+# scope (see crates/oc-vvc/src/lib.rs). Checks:
 #   1. --probe SPS width/height/bit-depth match the oracle stream
-#      parameters (FFmpeg stream info + conformance .txt values).
-#   2. A plain decode run fails with the named CABAC Unsupported
+#      parameters (values stated in each conformance .txt).
+#   2. DMVR_B_4 first picture (IDR, intra) decodes pixel-bit-exact
+#      vs FFmpeg `vvc` decode to yuv420p10le (0 differing samples).
+#      CLI output format: planar Y/Cb/Cr frames cropped to the
+#      PPS picture size, 8-bit samples as bytes, >8-bit samples
+#      as little-endian u16, matching FFmpeg yuv420p10le here.
+#   3. Streams whose signalled features are outside the
+#      implemented scope (SAO/ALF/LMCS/deblocking-dependent
+#      quantization, inter slices) fail with a named Unsupported
 #      error instead of silently producing wrong pictures.
 #
 # Oracle streams are not committed. Obtain small ones by
@@ -19,13 +24,10 @@
 #   .../8b420_A_2.zip  .../ALF_B_3.zip  .../RAP_A_1.zip  .../IBC_E_1.zip
 # unzip, and either place the .bit files in tests\clips\vvc\ or
 # point $env:VVC_ORACLE_DIR at the directory containing them.
-# (The bundled FFmpeg has a native `vvc` decoder but no VVC
-# encoder, so streams cannot be generated locally with it.)
+# For the pixel comparison the bundled FFmpeg is looked up under
+# .tools\ff\*\bin\ffmpeg.exe; without it that check is skipped.
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
-# Expected sizes/depths below are the values stated in each
-# conformance zip's accompanying .txt (confirmed by the author
-# with FFmpeg's native vvc decoder); FFmpeg is not invoked here.
 $dec = Join-Path $root 'target\release\ocvvcdecode.exe'
 $pass = 0; $fail = 0; $skip = 0
 function First($text) { (($text -split "`n")[0]).Trim() }
@@ -45,6 +47,7 @@ $findBit = {
 $cases = @(
   @('DMVR_B_4.bit', 128, 128, 10),
   @('8b420_A_2.bit', 832, 480, 8),
+  @('8b420_B_2.bit', 1920, 1080, 8),
   @('ALF_B_3.bit', 1280, 128, 10),
   @('RAP_A_1.bit', 416, 240, 10),
   @('IBC_E_1.bit', 416, 240, 10)
@@ -65,17 +68,60 @@ foreach ($case in $cases) {
 }
 
 if ($anyProbe) {
+  # 2. Pixel-bit-exact DMVR_B_4 first picture vs FFmpeg oracle.
   $bit = & $findBit 'DMVR_B_4.bit'
-  if (-not $bit) { $bit = & $findBit '8b420_A_2.bit' }
   if ($bit) {
-    $out = & $dec $bit (Join-Path $root 'tests\clips\_vvc_out.yuv') 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and $out -match '(?s)CABAC slice data decoding.*not implemented') {
-      $pass++; Write-Output 'PASS honest-unsupported :: slice data rejected by name (CABAC decoding not implemented)'
+    $ffmpeg = Get-ChildItem -Path (Join-Path $root '.tools\ff') -Recurse -Filter 'ffmpeg.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($ffmpeg) {
+      $refYuv = Join-Path $root 'tests\clips\_vvc_ref.yuv'
+      $ourYuv = Join-Path $root 'tests\clips\_vvc_ours.yuv'
+      & $ffmpeg.FullName -hide_banner -loglevel error -i $bit -frames:v 1 -pix_fmt yuv420p10le -f rawvideo $refYuv -y 2>$null
+      $out = & $dec $bit $ourYuv --frames 1 2>&1 | Out-String
+      if ($LASTEXITCODE -ne 0) {
+        $fail++; Write-Output ('FAIL DMVR_B_4 pixel :: ocvvcdecode --frames 1 failed: {0}' -f (First $out))
+      } elseif (-not (Test-Path $refYuv)) {
+        $skip++; Write-Output 'SKIP DMVR_B_4 pixel :: FFmpeg reference decode produced no output'
+      } else {
+        $refBytes = [System.IO.File]::ReadAllBytes($refYuv)
+        $ourBytes = [System.IO.File]::ReadAllBytes($ourYuv)
+        $diffSamples = 0
+        if ($refBytes.Length -ne $ourBytes.Length) {
+          $fail++; Write-Output ('FAIL DMVR_B_4 pixel :: size mismatch ref={0} ours={1}' -f $refBytes.Length, $ourBytes.Length)
+        } else {
+          for ($i = 0; $i -lt $refBytes.Length; $i += 2) {
+            if ($refBytes[$i] -ne $ourBytes[$i] -or $refBytes[$i + 1] -ne $ourBytes[$i + 1]) { $diffSamples++ }
+          }
+          if ($diffSamples -eq 0) {
+            $pass++; Write-Output ('PASS DMVR_B_4 pixel :: 0 differing samples of {0} (first frame vs FFmpeg yuv420p10le)' -f ($refBytes.Length / 2))
+          } else {
+            $fail++; Write-Output ('FAIL DMVR_B_4 pixel :: {0} differing samples' -f $diffSamples)
+          }
+        }
+      }
     } else {
-      $fail++; Write-Output ('FAIL honest-unsupported :: expected named CABAC Unsupported failure, got exit {0}: {1}' -f $LASTEXITCODE, (First $out))
+      Write-Output 'SKIP DMVR_B_4 pixel :: bundled FFmpeg (.tools\ff) not found'
     }
   }
-  Write-Output 'SKIP pixel comparison :: slice decoding not implemented yet (see oc-vvc module docs)'
+  # 3. Honest-unsupported: RAP_A_1 (SAO signalled) and DMVR_B_4
+  #    full stream (inter RASL after the intra pictures) must fail
+  #    with a named Unsupported error.
+  $rapBit = & $findBit 'RAP_A_1.bit'
+  if ($rapBit) {
+    $out = & $dec $rapBit (Join-Path $root 'tests\clips\_vvc_out.yuv') 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -and $out -match 'unsupported feature: (SAO loop filter|ALF loop filter|LMCS|deblocking filter|dependent quantization)') {
+      $pass++; Write-Output 'PASS honest-unsupported RAP_A_1 :: rejected by name at signalled loop-filter feature'
+    } else {
+      $fail++; Write-Output ('FAIL honest-unsupported RAP_A_1 :: expected named Unsupported failure, got exit {0}: {1}' -f $LASTEXITCODE, (First $out))
+    }
+  }
+  if ($bit) {
+    $out = & $dec $bit (Join-Path $root 'tests\clips\_vvc_out.yuv') 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -and $out -match 'unsupported feature: inter slice prediction') {
+      $pass++; Write-Output 'PASS honest-unsupported DMVR_B_4 full :: inter RASL slice rejected by name'
+    } else {
+      $fail++; Write-Output ('FAIL honest-unsupported DMVR_B_4 full :: expected named inter Unsupported failure, got exit {0}: {1}' -f $LASTEXITCODE, (First $out))
+    }
+  }
 } else {
   Write-Output 'SKIP no oracle VVC streams found; download JVET FDIS zips (see header of this script) into tests\clips\vvc\ or set VVC_ORACLE_DIR'
 }

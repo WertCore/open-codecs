@@ -1,13 +1,12 @@
 //! VVC / H.266 adapter over `oc-vvc`.
 //!
-//! The underlying decoder currently parses parameter sets, picture
-//! headers and slice-header prefixes, and rejects slice data with a
-//! named unsupported error (CABAC slice decoding is not implemented
-//! yet). This adapter therefore never yields a frame today; it
-//! exists so the registry, installers and `ocvvcdecode` pick the
-//! codec up and report that error honestly instead of mis-decoding.
+//! The underlying decoder parses parameter sets, picture headers
+//! and slice headers in full and decodes CABAC slice data for the
+//! implemented intra scope (see `oc-vvc` module docs); features
+//! outside that scope are rejected with named unsupported errors
+//! which this adapter surfaces verbatim.
 
-use oc_media::{fourcc, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame};
+use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
 use oc_vvc::nal::{NAL_PPS, NAL_SPS, NAL_VPS};
 use oc_vvc::Decoder;
 
@@ -99,19 +98,56 @@ struct VvcDecoder {
     decoder: Decoder,
 }
 
+fn frame_from_picture(pic: oc_vvc::Picture) -> Frame {
+    let chroma = Chroma::from_idc(pic.chroma_format_idc);
+    let make_plane = |idx: usize| -> Option<Plane> {
+        pic.planes.get(idx).map(|(w, h, data)| Plane {
+            stride: *w as usize,
+            height: *h as usize,
+            data: data.clone(),
+        })
+    };
+    let y = make_plane(0).unwrap_or(Plane {
+        stride: 0,
+        height: 0,
+        data: Vec::new(),
+    });
+    Frame {
+        info: FrameInfo {
+            width: pic.width as usize,
+            height: pic.height as usize,
+            bit_depth: pic.bit_depth_luma as u8,
+            chroma,
+        },
+        y,
+        u: if chroma == Chroma::Monochrome {
+            None
+        } else {
+            make_plane(1)
+        },
+        v: if chroma == Chroma::Monochrome {
+            None
+        } else {
+            make_plane(2)
+        },
+    }
+}
+
 impl FrameDecoder for VvcDecoder {
     fn decode(&mut self, nal: &[u8]) -> Result<Option<Frame>, String> {
-        // oc_vvc::Decoder returns Ok(None) for accepted non-VCL NALs
-        // and a named Unsupported error for slice data; it never
-        // yields a Picture until slice decoding lands.
         match self.decoder.decode_nal(nal) {
-            Ok(_) => Ok(None),
+            Ok(Some(pic)) => Ok(Some(frame_from_picture(pic))),
+            Ok(None) => Ok(None),
             Err(error) => Err(error.to_string()),
         }
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        Vec::new()
+        self.decoder
+            .flush()
+            .into_iter()
+            .map(frame_from_picture)
+            .collect()
     }
 }
 

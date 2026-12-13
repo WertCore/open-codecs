@@ -34,7 +34,8 @@ pub const NAL_EOB: u8 = 22;
 pub const NAL_PREFIX_SEI: u8 = 23;
 pub const NAL_SUFFIX_SEI: u8 = 24;
 pub const NAL_FD: u8 = 25;
-pub const NAL_OPI: u8 = 26;
+pub const NAL_OPI: u8 = 12;
+pub const NAL_DCI: u8 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NalHeader {
@@ -122,7 +123,10 @@ pub fn nal_type_name(nal_unit_type: u8) -> &'static str {
         23 => "PREFIX_SEI_NUT",
         24 => "SUFFIX_SEI_NUT",
         25 => "FD_NUT",
-        26 => "OPI_NUT",
+        12 => "OPI_NUT",
+        13 => "DCI_NUT",
+        26 => "RSV_NVCL_26",
+        27 => "RSV_NVCL_27",
         _ => "RESERVED",
     }
 }
