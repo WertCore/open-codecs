@@ -399,7 +399,8 @@ and keeps RPS entries that only later pictures use.
 
 ## Known gaps
 
-Features that currently return `Unsupported` rather than decoding wrongly:
+Features that currently return `Unsupported` rather than decoding wrongly
+(one recorded exception for `oc-prores` is itemised in its bullet below):
 
 * the multilayer, 3D and screen content PPS extensions (the range
   extension's cross-component residual prediction and chroma QP offset
@@ -415,7 +416,18 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   `mini` HDR/gain-map files are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
-* Apple ProRes (`oc-prores`): DC/AC reconstruction is implemented for
+* Apple ProRes (`oc-prores`): **Accepted deviation (maintainer decision
+  recorded on PR #34, review 6315395727):** dense multi-coefficient
+  ProRes blocks decode with a documented ±1 sample-step IDCT residual.
+  Coefficients are bit-exact; solid, DC-only, single-coefficient and
+  discriminator content is differing-0. Measured on dense
+  encoder-stream probe subsets: 221/27264 (0.81%) of 4:4:4 and
+  120/31808 (0.38%) of 4:2:2 samples differ, each by exactly 1 step
+  (max delta 1; full-frame testsrc2/noise cases 0.24–1.73%). This ±1
+  residual for `oc-prores` only is an explicit exception to the project
+  differing-0 gate; it is not a general tolerance for other codecs. All
+  syntax/feature exclusions below remain named rejections.** DC/AC
+  reconstruction is implemented for
   4:2:2/4:4:4 without alpha and is bit-exact on solid content and
   single-coefficient patterns, but dense AC-heavy content is not
   yet bit-exact: coefficients decode bit-exactly, while the

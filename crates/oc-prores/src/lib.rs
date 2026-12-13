@@ -41,9 +41,13 @@
 //! 4:4:4 samples and 0.38% of 4:2:2 samples differing, max
 //! delta 1; the 4:4:4 path runs a 12-bit intermediate with
 //! ordered-dither conversion and the fused dequant input
-//! wraps to signed 16-bit, both oracle-verified), so dense
-//! content is not yet bit-exact overall — see the PR
-//! description for measured per-case numbers.
+//! wraps to signed 16-bit, both oracle-verified). Accepted
+//! domain (maintainer decision on PR #34; see `docs/details.md`):
+//! dense content decodes within ±1 sample step of the oracle as
+//! itemised in `details.md`. This crate must not be described as
+//! bit-exact for dense ProRes; the ±1 residual is a recorded
+//! exception to the differing-0 gate, scoped to `oc-prores` —
+//! see the PR description for measured per-case numbers.
 //! [`decode_frame`] derives IDCT saturation
 //! bounds from the frame chroma format; raw streams whose
 //! container profile tag disagrees with the frame chroma format
