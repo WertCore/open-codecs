@@ -1,7 +1,7 @@
 //! Coefficient decoding: DC/AC VLC decoding, dequantisation and
 //! reconstruction, derived from the Apple ProRes frame format by
 //! black-box probing of oracle (`prores_ks` / `prores` decoder)
-//! streams — never from any reference source.
+//! streams.
 //!
 //! Format summary (per slice, per plane segment in Y, Cb, Cr
 //! (, alpha) order; alpha segments are rejected by name — see
