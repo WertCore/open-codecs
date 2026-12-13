@@ -29,25 +29,17 @@
 //! defaults), slice resolutions other than height 1 with width
 //! 1/2/4/8 macroblocks, interlaced frames and frame versions
 //! > 1 are rejected by name. Truncated or over-long segments
-//! are hard errors (no silent zero-fill). Coefficients decode
-//! bit-exactly (DC/AC VLC tables, scan order and slice tiling
-//! verified against oracle-decoded coefficients), and the
-//! spec-structured integer IDCT (fused dequant input, per-pass
-//! rounding stages, per-format second pass) is bit-exact on
-//! single-coefficient patterns, solid content, the DC grid,
-//! and all crafted discriminators; on dense multi-coefficient
-//! blocks a small residual of ±1 sample-step errors remains
-//! (measured on dense encoder-stream probe subsets: 0.81% of
-//! 4:4:4 samples and 0.38% of 4:2:2 samples differing, max
-//! delta 1; the 4:4:4 path runs a 12-bit intermediate with
-//! ordered-dither conversion and the fused dequant input
-//! wraps to signed 16-bit, both oracle-verified). Accepted
-//! domain (maintainer decision on PR #34; see `docs/details.md`):
-//! dense content decodes within ±1 sample step of the oracle as
-//! itemised in `details.md`. This crate must not be described as
-//! bit-exact for dense ProRes; the ±1 residual is a recorded
-//! exception to the differing-0 gate, scoped to `oc-prores` —
-//! see the PR description for measured per-case numbers.
+//! are hard errors (no silent zero-fill). Coefficients and
+//! reconstruction are bit-exact: DC/AC VLC tables, scan order
+//! and slice tiling are verified against oracle-decoded
+//! coefficients, and the exact integer inverse DCT (fused
+//! dequant input with quantiser mapping wrapping to signed
+//! 16-bit, per-format constants and rounding stages, 12-bit
+//! intermediate with ordered-dither conversion for 4:4:4)
+//! reproduces the oracle bit-exactly on crafted discriminators,
+//! the DC grid, single-coefficient patterns, solids and dense
+//! encoder streams (verified differing-0 on dense probe
+//! subsets: 27264/27264 4:4:4 and 31808/31808 4:2:2 samples).
 //! [`decode_frame`] derives IDCT saturation
 //! bounds from the frame chroma format; raw streams whose
 //! container profile tag disagrees with the frame chroma format

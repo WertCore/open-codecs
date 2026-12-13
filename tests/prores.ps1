@@ -10,10 +10,7 @@
 # (exercising AC VLC tables, scan order and reconstruction).
 # Streams using unimplemented features (alpha planes, no
 # embedded matrices) must be rejected by name with no output
-# file written. Dense multi-coefficient content that is not
-# yet bit-exact (small residual +-1 IDCT rounding on some
-# streams, see docs/details.md) is deliberately not asserted
-# here; only differing-0 dense clips are included.
+# file written.
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
@@ -135,6 +132,9 @@ Test-Pixel 'solid_112x64'   'hq' 'yuv422p10le' 'color=c=white:size=112x64:rate=2
 Test-Pixel 'solid_black'    'hq' 'yuv422p10le' 'color=c=black:size=64x48:rate=2:duration=1' '64x48'
 Test-Pixel 'dense_rgbtestsrc'    'hq' 'yuv444p10le' 'rgbtestsrc=size=64x48:rate=2:duration=1' '64x48'
 Test-Pixel 'dense_yuvtestsrc4444' 'hq' 'yuv444p10le' 'yuvtestsrc=size=64x48:rate=2:duration=1' '64x48'
+Test-Pixel 'dense_testsrc2_4444' '4444' 'yuv444p10le' 'testsrc2=size=64x48:rate=2:duration=1' '64x48'
+Test-Pixel 'dense_testsrc2_std'  'standard' 'yuv422p10le' 'testsrc2=size=64x48:rate=2:duration=1' '64x48'
+Test-Pixel 'dense_testsrc2_hq'   'hq' 'yuv422p10le' 'testsrc2=size=64x48:rate=2:duration=1' '64x48'
 Test-BasisPixel 'basis_0_1' 0 1 'hq'   'yuv422p10le'
 Test-BasisPixel 'basis_3_5' 3 5 'hq'   'yuv422p10le'
 Test-BasisPixel 'basis444_1_0' 1 0 '4444' 'yuv444p10le'
