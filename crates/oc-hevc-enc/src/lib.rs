@@ -402,27 +402,116 @@ fn pps_nal(cfg: &Config) -> Vec<u8> {
     nal_unit(34, &w.into_bytes())
 }
 
+/// Per-slice weighted-prediction parameters (H.265 7.3.9.3 / 8.5.3.4)
+/// reduced to this encoder's single reference per list: index 0 of
+/// each list carries the fitted entry, the other lists/components
+/// follow the same rule.  At 8-bit depth the denominators enter the
+/// sample combination as `log2wd = denom + 6` (the 14-bit stage of
+/// `mc_plane14`); chroma uses `luma_denom + delta_chroma_denom`
+/// (clamped at 0, as the decoder derives it).  The identity table
+/// (denom 0, weight 1, offset 0) reproduces the unweighted rounding
+/// exactly, which the fallback path signals when no gain fit helps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SliceWeights {
+    luma_denom: u32,
+    delta_chroma_denom: i32,
+    /// `(weight, offset)` per list, reference index 0.
+    luma: [[(i32, i32); 1]; 2],
+    /// `(weight, offset)` of Cb and Cr per list, reference index 0.
+    chroma: [[[(i32, i32); 2]; 1]; 2],
+}
+
+impl SliceWeights {
+    fn identity() -> SliceWeights {
+        SliceWeights {
+            luma_denom: 0,
+            delta_chroma_denom: 0,
+            luma: [[(1, 0)], [(1, 0)]],
+            chroma: [[[(1, 0), (1, 0)]], [[(1, 0), (1, 0)]]],
+        }
+    }
+
+    /// Effective (identity-equivalent) table at `denom`: every entry
+    /// carries the spec default `(1 << denom_c, 0)` for its component.
+    fn defaults_at(luma_denom: u32, delta_chroma_denom: i32) -> SliceWeights {
+        let mk = |denom: u32| (1i32 << denom, 0);
+        let luma_d = luma_denom;
+        let chroma_d = (luma_denom as i32 + delta_chroma_denom).max(0) as u32;
+        SliceWeights {
+            luma_denom,
+            delta_chroma_denom,
+            luma: [[mk(luma_d)], [mk(luma_d)]],
+            chroma: [[[mk(chroma_d), mk(chroma_d)]], [[mk(chroma_d), mk(chroma_d)]]],
+        }
+    }
+
+    fn denom_of(&self, c: usize) -> u32 {
+        if c == 0 {
+            self.luma_denom
+        } else {
+            (self.luma_denom as i32 + self.delta_chroma_denom).max(0) as u32
+        }
+    }
+
+    fn weight_of(&self, list: usize, c: usize) -> (i32, i32) {
+        if c == 0 {
+            self.luma[list][0]
+        } else {
+            self.chroma[list][0][c - 1]
+        }
+    }
+
+    /// True when every entry equals its component default, so the
+    /// slice table can signal it with all flags clear.
+    fn is_default(&self) -> bool {
+        let d0 = (1i32 << self.luma_denom, 0);
+        let dc = (1i32 << self.denom_of(1), 0);
+        self.luma.iter().all(|l| l[0] == d0)
+            && self.chroma.iter().all(|l| l[0].iter().all(|&v| v == dc))
+    }
+}
+
+/// Single-list weighted combination at 8-bit depth (8.5.3.4):
+/// `clip(((a*w + (1 << (log2wd-1))) >> log2wd) + offset)` with
+/// `log2wd = denom + 6` for the 14-bit `a` (sample << 6); the offset
+/// shift is 0 at bit depth 8.
+fn weighted_single14(a: i32, wt_off: (i32, i32), denom: u32) -> i32 {
+    let log2wd = denom + 6;
+    let off = 1i32 << (log2wd - 1);
+    (((a * wt_off.0 + off) >> log2wd) + wt_off.1).clamp(0, 255)
+}
+
+/// Bi-predictive weighted combination (8.5.3.4):
+/// `clip((a*w0 + b*w1 + ((o0+o1+1) << log2wd)) >> (log2wd+1))`.
+fn weighted_bi14(a: i32, b: i32, w0: (i32, i32), w1: (i32, i32), denom: u32) -> i32 {
+    let log2wd = denom + 6;
+    let rnd = (w0.1 + w1.1 + 1) << log2wd;
+    ((a * w0.0 + b * w1.0 + rnd) >> (log2wd + 1)).clamp(0, 255)
+}
+
 /// Prediction source for one coding unit: an intra mode, or an
 /// inter motion vector in quarter-luma-sample units (HEVC syntax
 /// units; fractional values use the subpel interpolation filters).
 /// Inter prediction parameters: per-list motion vectors in
-/// quarter-luma units and which lists are used.  Reference pictures
-/// are passed separately as [L0, L1] (index 0/1).
+/// quarter-luma units and which lists are used, plus the slice's
+/// weighted-prediction table (identity until a gain fit replaces it).
+/// Reference pictures are passed separately as [L0, L1] (index 0/1).
 #[derive(Clone, Copy)]
 struct InterPred {
     mv: [[i32; 2]; 2],
     used: [bool; 2],
+    wp: SliceWeights,
 }
 
 impl InterPred {
     fn l0(mv: [i32; 2]) -> InterPred {
-        InterPred { mv: [mv, [0, 0]], used: [true, false] }
+        InterPred { mv: [mv, [0, 0]], used: [true, false], wp: SliceWeights::identity() }
     }
     fn l1(mv: [i32; 2]) -> InterPred {
-        InterPred { mv: [[0, 0], mv], used: [false, true] }
+        InterPred { mv: [[0, 0], mv], used: [false, true], wp: SliceWeights::identity() }
     }
     fn bi(mv0: [i32; 2], mv1: [i32; 2]) -> InterPred {
-        InterPred { mv: [mv0, mv1], used: [true, true] }
+        InterPred { mv: [mv0, mv1], used: [true, true], wp: SliceWeights::identity() }
     }
     fn from_motion(m: &oc_hevc::motion::Motion) -> InterPred {
         InterPred {
@@ -431,7 +520,12 @@ impl InterPred {
                 [m.mv[1][0] as i32, m.mv[1][1] as i32],
             ],
             used: m.used,
+            wp: SliceWeights::identity(),
         }
+    }
+    fn with_weights(mut self, wp: SliceWeights) -> InterPred {
+        self.wp = wp;
+        self
     }
 }
 
@@ -588,9 +682,9 @@ fn mc_round14(v: i32) -> i32 {
 }
 
 /// Combined prediction sample at 14-bit precision for one list
-/// entry, or the single-reference rounding when only one list is
-/// used.  Bi-prediction averages at 15-bit and rounds by 7
-/// (8.5.3.4 at 8-bit depth, unweighted).
+/// entry, weighted by the slice table carried in `ip` (8.5.3.4 at
+/// 8-bit depth).  With the identity table this is the plain
+/// single-reference rounding / bi-prediction average.
 fn predict_inter_gen(
     pic: &mut oc_hevc::picture::Picture,
     refs: &[&RefPic; 2],
@@ -605,26 +699,33 @@ fn predict_inter_gen(
     match (ip.used[0], ip.used[1]) {
         (true, false) => {
             let pred = mc_plane14(refs[0], c, x, y, n, n, ip.mv[0]);
+            let (w, d) = (ip.wp.weight_of(0, c), ip.wp.denom_of(c));
             for j in 0..n {
                 for i in 0..n {
-                    plane.data[(y + j) * pw + x + i] = mc_round14(pred[j * n + i]) as u16;
+                    plane.data[(y + j) * pw + x + i] = weighted_single14(pred[j * n + i], w, d) as u16;
                 }
             }
         }
         (false, true) => {
             let pred = mc_plane14(refs[1], c, x, y, n, n, ip.mv[1]);
+            let (w, d) = (ip.wp.weight_of(1, c), ip.wp.denom_of(c));
             for j in 0..n {
                 for i in 0..n {
-                    plane.data[(y + j) * pw + x + i] = mc_round14(pred[j * n + i]) as u16;
+                    plane.data[(y + j) * pw + x + i] = weighted_single14(pred[j * n + i], w, d) as u16;
                 }
             }
         }
         (true, true) => {
             let a = mc_plane14(refs[0], c, x, y, n, n, ip.mv[0]);
             let b = mc_plane14(refs[1], c, x, y, n, n, ip.mv[1]);
+            let (w0, w1, d) = (
+                ip.wp.weight_of(0, c),
+                ip.wp.weight_of(1, c),
+                ip.wp.denom_of(c),
+            );
             for j in 0..n {
                 for i in 0..n {
-                    let v = ((a[j * n + i] + b[j * n + i] + 64) >> 7).clamp(0, 255);
+                    let v = weighted_bi14(a[j * n + i], b[j * n + i], w0, w1, d);
                     plane.data[(y + j) * pw + x + i] = v as u16;
                 }
             }
@@ -657,10 +758,17 @@ fn block_sad_gen(
         for j in 0..n {
             for i in 0..n {
                 let o = src[(cy + j) * stride + cx + i] as i32;
+                let d = ip.wp.denom_of(c);
                 let v = match (&pa, &pb) {
-                    (Some(a), Some(b)) => ((a[j * n + i] + b[j * n + i] + 64) >> 7).clamp(0, 255),
-                    (Some(a), None) => mc_round14(a[j * n + i]),
-                    (None, Some(b)) => mc_round14(b[j * n + i]),
+                    (Some(a), Some(b)) => weighted_bi14(
+                        a[j * n + i],
+                        b[j * n + i],
+                        ip.wp.weight_of(0, c),
+                        ip.wp.weight_of(1, c),
+                        d,
+                    ),
+                    (Some(a), None) => weighted_single14(a[j * n + i], ip.wp.weight_of(0, c), d),
+                    (None, Some(b)) => weighted_single14(b[j * n + i], ip.wp.weight_of(1, c), d),
                     (None, None) => 0,
                 };
                 sad += (o - v).unsigned_abs() as u64;
@@ -672,6 +780,9 @@ fn block_sad_gen(
 
 /// SAD of the 64x64 block at (x, y) against the reference at a
 /// fractional (quarter-unit) MV, using the filtered prediction.
+/// Motion estimation searches with the identity table; the mode
+/// decision rescores its winner under the slice's fitted weights
+/// through `block_sad_frac_w`.
 fn block_sad_frac(
     orig: &[(&[u8], usize); 3],
     refpic: &RefPic,
@@ -679,15 +790,30 @@ fn block_sad_frac(
     y: usize,
     mv: [i32; 2],
 ) -> u64 {
+    block_sad_frac_w(orig, refpic, x, y, mv, &SliceWeights::identity())
+}
+
+/// As `block_sad_frac`, scoring the weighted prediction of list 0
+/// (this encoder's fitted B weights are symmetric across lists, so
+/// one table serves either single-list rescoring).
+fn block_sad_frac_w(
+    orig: &[(&[u8], usize); 3],
+    refpic: &RefPic,
+    x: usize,
+    y: usize,
+    mv: [i32; 2],
+    wp: &SliceWeights,
+) -> u64 {
     let mut sad = 0u64;
     for c in 0..3 {
         let (cx, cy, n) = if c == 0 { (x, y, 64usize) } else { (x / 2, y / 2, 32usize) };
         let pred = mc_plane14(refpic, c, cx, cy, n, n, mv);
+        let (w, d) = (wp.weight_of(0, c), wp.denom_of(c));
         let (src, stride) = orig[c];
         for j in 0..n {
             for i in 0..n {
                 let o = src[(cy + j) * stride + cx + i] as i32;
-                sad += (o - mc_round14(pred[j * n + i])).unsigned_abs() as u64;
+                sad += (o - weighted_single14(pred[j * n + i], w, d)).unsigned_abs() as u64;
             }
         }
     }
@@ -3151,6 +3277,45 @@ mod tests {
             pics3[0].info.skip.iter().all(|&s| s == 1),
             "third identical-to-recon frame must be all-skip"
         );
+    }
+
+    #[test]
+    fn weighted_defaults_match_unweighted_rounding() {
+        // At the spec default (weight 1<<denom, offset 0) the weighted
+        // combinations must reproduce the unweighted rounding exactly
+        // for every denominator, including negative subpel
+        // intermediates; a non-default offset then shifts by exactly
+        // that many samples at 8-bit depth.
+        let samples = [-12345i32, -1000, -129, -1, 0, 1, 31, 32, 63, 64, 999, 100 * 64, 255 * 64, 300 * 64];
+        for denom in 0..=7u32 {
+            let def = (1i32 << denom, 0);
+            for &a in &samples {
+                assert_eq!(weighted_single14(a, def, denom), mc_round14(a), "single d={denom} a={a}");
+                for &b in &samples {
+                    assert_eq!(
+                        weighted_bi14(a, b, def, def, denom),
+                        ((a + b + 64) >> 7).clamp(0, 255),
+                        "bi d={denom} a={a} b={b}"
+                    );
+                }
+            }
+            // Same value, negative offset: 100 -> 93 at any denominator.
+            assert_eq!(weighted_single14(100 * 64, (def.0, -7), denom), 93, "neg offset d={denom}");
+            // Half gain: weight 1<<denom halved is 1<<(denom-1) (d>=1).
+            if denom >= 1 {
+                assert_eq!(weighted_single14(100 * 64, (def.0 / 2, 0), denom), 50, "half gain d={denom}");
+            }
+        }
+        // Bi offsets: (o0+o1) = 4 on 100/100 at denom 0 adds 2 samples
+        // ((12800 + (5<<6)) >> 7 = 102).
+        assert_eq!(weighted_bi14(100 * 64, 100 * 64, (1, 2), (1, 2), 0), 102);
+        assert_eq!(weighted_bi14(100 * 64, 100 * 64, (1, -3), (1, -3), 0), 97);
+        // defaults_at builds the all-default table the writer signals
+        // with flags clear.
+        let t = SliceWeights::defaults_at(5, 0);
+        assert!(t.is_default());
+        assert_eq!(t.weight_of(1, 2), (32, 0));
+        assert!(SliceWeights::identity().is_default());
     }
 
     #[test]
