@@ -1,0 +1,7 @@
+# Built Rust artifacts and Gradle outputs (rebuild with the commands
+# in android/README.md; the .so is never committed).
+oc-heic-jni/target/
+app/build/
+app/src/main/jniLibs/
+.gradle/
+local.properties

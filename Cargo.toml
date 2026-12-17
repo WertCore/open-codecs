@@ -21,6 +21,9 @@ members = [
     "crates/oc-codecs",
     "crates/oc-mft",
 ]
+# Android JNI bridge: built standalone for Android ABIs (cargo-ndk),
+# never as part of the host workspace.  See android/README.md.
+exclude = ["android/oc-heic-jni"]
 
 [workspace.package]
 version = "0.1.0"

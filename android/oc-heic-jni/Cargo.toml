@@ -1,0 +1,30 @@
+# Android JNI bridge for oc-heif.  This crate is deliberately EXCLUDED
+# from the root workspace (see `exclude` in the repository-root
+# Cargo.toml): the host workspace must keep building for desktop
+# targets, while this crate is built standalone for Android ABIs with
+# cargo-ndk (or rustup + a manual .so copy).  See android/README.md.
+#
+# Zero external crates: the JNI entry points use raw JNIEnv pointers
+# (android/oc-heic-jni/src/jni.rs) so the shipped .so stays
+# dependency-free like the codec crates themselves.
+
+# Own workspace root: the crate is excluded from the repository-root
+# workspace above, and an explicit empty table also keeps it standalone
+# when the checkout is nested under another Cargo workspace.
+[workspace]
+
+[package]
+name = "oc-heic-jni"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Android JNI bridge: HEIF/HEIC stills to packed RGBA via oc-heif"
+
+[lib]
+name = "oc_heic_jni"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+oc-heif = { path = "../../crates/oc-heif" }
