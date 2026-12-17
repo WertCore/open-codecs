@@ -67,7 +67,23 @@ impl Image {
     /// need RGB can tell an opaque image from a transparent one.
     pub fn to_rgba(&self) -> RgbaImage {
         let mut rgba = Vec::with_capacity(self.width * self.height * 4);
-        match &self.alpha {
+        // The decoder guarantees `alpha.len() == width * height`, but
+        // `Image` is public: validate instead of trusting `zip` to
+        // silently truncate (review m4). A mismatched plane cannot be
+        // trusted, so fall through to opaque fill.
+        let alpha = match &self.alpha {
+            Some(alpha) if alpha.len() == self.width * self.height => Some(alpha),
+            Some(_) => {
+                debug_assert_eq!(
+                    self.alpha.as_ref().map(Vec::len),
+                    Some(self.width * self.height),
+                    "alpha plane length must equal width*height"
+                );
+                None
+            }
+            None => None,
+        };
+        match alpha {
             Some(alpha) => {
                 for (px, a) in self.rgb.chunks_exact(3).zip(alpha.iter()) {
                     rgba.extend_from_slice(px);
@@ -2706,6 +2722,23 @@ mod tests {
         // The PNG path must keep emitting RGBA for the same image.
         let png = image.to_png();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    // In debug builds the mismatched-alpha case trips the
+    // `debug_assert` in `to_rgba` by design (and would abort this
+    // test); the graceful opaque fallback is exercised in release.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn rgba_with_wrong_alpha_length_falls_back_to_opaque() {
+        let image = Image {
+            width: 2,
+            height: 1,
+            rgb: vec![10, 20, 30, 40, 50, 60],
+            alpha: Some(vec![7]),
+        };
+        let rgba = image.to_rgba();
+        assert!(!rgba.has_alpha);
+        assert_eq!(rgba.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
     }
 
     #[test]
