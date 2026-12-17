@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+      No permissions: images arrive via ACTION_VIEW / ACTION_SEND
+      grants or the Storage Access Framework picker, never via broad
+      storage access.  No INTERNET either: decoding is fully on-device.
+      -->
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.OcHeicViewer">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.OcHeicViewer.FullScreen">
+
+            <!-- Launcher entry point. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Open with: iPhone .heic/.heif photos from any app.
+                 MIME types are the primary routing; image/heif-sequence
+                 is declared so sequence files reach the viewer and get
+                 the named "msf1-sequence" error instead of "no app". -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data android:mimeType="image/heic" />
+                <data android:mimeType="image/heif" />
+                <data android:mimeType="image/heif-sequence" />
+            </intent-filter>
+
+            <!-- Extension fallback for senders that deliver a content
+                 URI without a usable MIME type. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data
+                    android:host="*"
+                    android:mimeType="*/*"
+                    android:pathPattern=".*\\.heic"
+                    android:scheme="content" />
+                <data
+                    android:host="*"
+                    android:mimeType="*/*"
+                    android:pathPattern=".*\\.heif"
+                    android:scheme="content" />
+                <data
+                    android:host="*"
+                    android:mimeType="*/*"
+                    android:pathPattern=".*\\.heic"
+                    android:scheme="file" />
+                <data
+                    android:host="*"
+                    android:mimeType="*/*"
+                    android:pathPattern=".*\\.heif"
+                    android:scheme="file" />
+            </intent-filter>
+
+            <!-- Share sheet: "Send to OC HEIC Viewer" from gallery or
+                 file-manager apps. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:mimeType="image/heic" />
+                <data android:mimeType="image/heif" />
+                <data android:mimeType="image/heif-sequence" />
+            </intent-filter>
+        </activity>
+
+        <!-- Serves only the PNG re-encode written under cache/shared
+             for ACTION_SEND shares.  Framework ContentProvider (no
+             AndroidX FileProvider dependency); see ShareCacheProvider.
+             exported=false + grantUriPermissions as FileProvider does. -->
+        <provider
+            android:name=".ShareCacheProvider"
+            android:authorities="${applicationId}.sharecache"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>
