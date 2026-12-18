@@ -8,12 +8,12 @@ device MediaCodec HEIF support) plus JPEG/PNG/WebP/GIF (framework
 in its own MediaStore-backed library.
 
 > **Status: full gallery app; APK builds verified locally.**
-> Debug (`assembleDebug`, 4,891,803 bytes) and unsigned release
-> (`assembleRelease`, 4,631,048 bytes) APKs were built on a Windows
+> Debug (`assembleDebug`, 6,879,590 bytes) and unsigned release
+> (`assembleRelease`, 4,637,880 bytes) APKs were built on a Windows
 > machine whose whole toolchain lives under `E:\softwares\`
 > (see “Build steps”); both contain `liboc_heic_jni.so` for
 > arm64-v8a and x86_64. Host tests are green
-> (`cargo test -p oc-heif`: 6 passed;
+> (`cargo test -p oc-heif`: 10 passed;
 > `cargo test --manifest-path android/oc-heic-jni/Cargo.toml`: 9 passed).
 > **Not verified:** on-device/emulator runtime behaviour — no device
 > or emulator was available on the build machine, so the library,
@@ -33,9 +33,8 @@ in its own MediaStore-backed library.
   Pictures/DCIM/Download buckets included), SAF folder/file imports
   (persistable, kept as recents), and direct `ACTION_VIEW` /
   `ACTION_SEND` / `ACTION_SEND_MULTIPLE` opens into the viewer.
-- **Tabs**: Library, **Albums** (Favorites, Recents, HEIC/HEIF/AVIF,
-  JPEG, PNG, Saved by OC Photos, Screenshots smart albums), and
-  **Search** (name/date text filter).
+- **Tabs**: Library, **Albums** (Favorites, Recents, Saved by OC Photos,
+  Screenshots smart albums), and **Search** (name/date text filter).
 - **Selection mode**: long-press a photo for iPhone-Photos-style
   multi-select (checkmarks, Select All, multi-share, multi-delete,
   favorite-all).
@@ -295,8 +294,8 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
    ```powershell
    cd android\oc-heic-jni
    cargo ndk -t arm64-v8a -t x86_64 -o ../app/src/main/jniLibs build --release
-   # lib/arm64-v8a/liboc_heic_jni.so  1,889,824 bytes
-   # lib/x86_64/liboc_heic_jni.so     2,016,736 bytes
+   # lib/arm64-v8a/liboc_heic_jni.so  1,894,920 bytes
+   # lib/x86_64/liboc_heic_jni.so     2,024,400 bytes
    ```
 
    Manual alternative without cargo-ndk: point the linker at the NDK
@@ -322,9 +321,9 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
    # BUILD SUCCESSFUL → app\build\outputs\apk\debug\app-debug.apk
    ```
    On the verifying machine the OC Photos build produced a
-   4,891,803-byte `app-debug.apk` (SHA256
-   `89C3C0F90E407C756377634F495581E6740E669801E7BE31E8E6E85E7FBC78C7`)
-   and a 4,631,048-byte unsigned `app-release-unsigned.apk`, both
+   6,879,590-byte `app-debug.apk` (SHA256
+   `1BCE0EB1EDD32CA1465C5B6109089A15D8808BCFBCA2010EFCD2F057FDE29BA0`)
+   and a 4,637,880-byte unsigned `app-release-unsigned.apk`, both
    containing the two `.so` files (check with `aapt2 dump badging`
    from build-tools 35.0.0, or any zip listing).
    The APK is build output: it stays under `app/build/` (gitignored),
@@ -342,7 +341,7 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 | `.so` link for arm64-v8a + x86_64 | this machine (NDK 27.2.12479018) | `cargo ndk … build --release` → ok |
 | Gradle wrapper generation (8.9) | this machine | `gradle wrapper --gradle-version 8.9` → ok, jar/scripts committed |
 | Debug APK build + `.so` packaging | this machine | `./gradlew assembleDebug` → `BUILD SUCCESSFUL`; `aapt2 dump badging`: label `OC Photos`, package `org.opencodecs.ocphotos`, launcher `GalleryActivity`; both `.so` files in the APK |
-| Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 4,631,048 bytes) |
+| Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 4,637,880 bytes) |
 | On-device/emulator runtime | **not verified** | no device/emulator on the build machine |
 
 The `tiny.heic` fixture (64×48, generated from a colour test pattern

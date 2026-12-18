@@ -6,14 +6,22 @@
       - READ_MEDIA_IMAGES (API 33+) / READ_EXTERNAL_STORAGE (<=32):
         library access, granted at runtime; the gallery also shows
         SAF imports without it.
+      - READ_MEDIA_VISUAL_USER_SELECTED (API 34+): "Select photos"
+        partial access; the gallery treats it as granted and reloads
+        on resume.
       - SET_WALLPAPER: normal permission, used only by the explicit
         "Wallpaper" action.
-      - WRITE_EXTERNAL_STORAGE maxSdk 28: legacy save-to-Pictures
-        path only (API 29+ saves via MediaStore with no permission).
+      - WRITE_EXTERNAL_STORAGE maxSdk 28: legacy save-to-Pictures and
+        media delete paths only (API 29+ uses MediaStore with no
+        permission).
       No INTERNET: decoding and the library are fully on-device.
+      No ACCESS_MEDIA_LOCATION: EXIF GPS is shown as text only.
+      targetSdk 35 enforces edge-to-edge; the activities apply the
+      window insets themselves (Ui.padForBars).
       -->
 
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
@@ -28,7 +36,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.OcHeicViewer">
+        android:theme="@style/Theme.OcPhotos">
 
         <!-- Library start screen. -->
         <activity
@@ -36,7 +44,7 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
             android:label="@string/app_name"
-            android:theme="@style/Theme.OcHeicViewer.FullScreen">
+            android:theme="@style/Theme.OcPhotos">
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -54,7 +62,7 @@
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTop"
-            android:theme="@style/Theme.OcHeicViewer.FullScreen">
+            android:theme="@style/Theme.OcPhotos.FullScreen">
 
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -67,17 +75,15 @@
                 <data android:mimeType="image/avif" />
                 <data android:mimeType="image/jpeg" />
                 <data android:mimeType="image/png" />
+                <data android:mimeType="image/webp" />
+                <data android:mimeType="image/gif" />
             </intent-filter>
 
             <!-- Extension fallback for senders that deliver a content
-                 URI without a usable MIME type.  Pattern verified
-                 against the <data> documentation: in GLOB mode `.*`
+                 URI without a usable MIME type.  In GLOB mode `.*`
                  matches any sequence of zero or more characters and
-                 `\\.` is a literal period, so `.*\\.heic` matches any
-                 path ending in ".heic" (matching is case-sensitive;
-                 uppercase extensions rely on the MIME filters above).
-                 Worth a device check, since content-URI paths vary
-                 by provider. -->
+                 `\\.` is a literal period; matching is case-sensitive
+                 (uppercase extensions rely on the MIME filters above). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -116,6 +122,8 @@
                 <data android:mimeType="image/avif" />
                 <data android:mimeType="image/jpeg" />
                 <data android:mimeType="image/png" />
+                <data android:mimeType="image/webp" />
+                <data android:mimeType="image/gif" />
             </intent-filter>
 
             <intent-filter>
@@ -128,6 +136,8 @@
                 <data android:mimeType="image/avif" />
                 <data android:mimeType="image/jpeg" />
                 <data android:mimeType="image/png" />
+                <data android:mimeType="image/webp" />
+                <data android:mimeType="image/gif" />
             </intent-filter>
         </activity>
 
