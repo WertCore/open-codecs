@@ -305,8 +305,9 @@ decoding them incorrectly. Output channel order follows the WAVE mask
 
 `oc-heif` reads `hvc1`/`hev1`, `av01` and `unci` items and `grid` collections, applies `irot`,
 `imir` and `clap`, and converts YUV to RGB with spec-correct centre-sited
-bilinear chroma upsampling. When the bitstream carries no colour description it
-uses BT.709 for high-definition pictures and BT.601 otherwise. The PNG encoder
+bilinear chroma upsampling. Colour comes from the `colr` nclx property when present,
+then the HEVC SPS VUI (matrix and range) for `hvc1`/`hev1` items, and otherwise
+BT.709 for high-definition pictures and BT.601 below that. The PNG encoder
 uses stored deflate blocks, so no compression library is needed.
 
 ## Testing
@@ -411,8 +412,8 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   by name (zlib/deflate entities decode); image sequences (`msf1` tracks)
   are not read. AVIF, uncompressed (`unci`), `iden` and auxiliary alpha
   items are decoded.
-  Colour management beyond the nclx matrix/range (ICC profiles) is absent;
-  `mini` HDR/gain-map files are rejected by name
+  ICC profiles are not applied (nclx matrix/range and the HEVC VUI colour
+  description are honoured); `mini` HDR/gain-map files are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * Apple ProRes (`oc-prores`): DC/AC
