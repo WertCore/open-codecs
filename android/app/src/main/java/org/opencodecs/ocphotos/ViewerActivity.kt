@@ -552,11 +552,6 @@ class ViewerActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(size, size)
                     .apply { marginEnd = dp(4) }
                 setPadding(dp(2), dp(2), dp(2), dp(2))
-                background = Ui.rounded(
-                    this@ViewerActivity,
-                    if (index == pager.currentItem) Ui.accent else Color.TRANSPARENT,
-                    8f,
-                )
                 contentDescription = getString(R.string.open_recent, item.name)
                 setOnClickListener {
                     if (index != pager.currentItem) pager.jumpTo(index)
@@ -574,21 +569,18 @@ class ViewerActivity : Activity() {
             stripRow.addView(holder)
             thumbLoader.into(image, item, 96)
         }
-        // Keep the active thumb in view.
-        strip.post {
-            stripRow.getChildAt(pager.currentItem)?.let { child ->
-                strip.smoothScrollTo((child.left - strip.width / 2 + child.width / 2).coerceAtLeast(0), 0)
-            }
-        }
+        syncStripSelection()
     }
 
     /** Ring + scroll the strip to follow the pager without rebuilding it. */
     private fun syncStripSelection() {
         if (!::stripRow.isInitialized) return
-        for ((index, child) in (0 until stripRow.childCount).withIndex()) {
-            child as? FrameLayout ?: continue
+        for (index in 0 until stripRow.childCount) {
+            val child = stripRow.getChildAt(index) as? FrameLayout ?: continue
+            val active = index == pager.currentItem
+            child.isSelected = active
             child.background = Ui.rounded(
-                this, if (index == pager.currentItem) Ui.accent else Color.TRANSPARENT, 8f,
+                this, if (active) Ui.accent else Color.TRANSPARENT, 8f,
             )
         }
         strip.post {
