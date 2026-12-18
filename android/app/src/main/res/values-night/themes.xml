@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Night (dark) variant: follows the system dark setting via
+         the values-night qualifier. -->
+    <style name="Theme.OcHeicViewer" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF121212</item>
+        <item name="android:colorAccent">#FF8AB4F8</item>
+        <item name="android:textColorPrimary">#FFE8EAED</item>
+        <item name="android:textColorSecondary">#FF9AA0A6</item>
+    </style>
+
+    <style name="Theme.OcHeicViewer.FullScreen" parent="Theme.OcHeicViewer">
+        <item name="android:windowBackground">#FF000000</item>
+    </style>
+</resources>

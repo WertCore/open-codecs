@@ -3,17 +3,71 @@
     <string name="app_name">OC HEIC Viewer</string>
 
     <string name="open_image">Open HEIC photo</string>
+    <string name="open_image_named">Open %1$s</string>
+    <string name="open_recent">Open recent photo %1$s</string>
+    <string name="share">Share</string>
     <string name="share_png">Share as PNG</string>
+    <string name="share_jpeg">Share as JPEG</string>
+    <string name="share_failed">Could not prepare the image to share.</string>
+    <string name="jpeg_quality">JPEG quality: %1$d</string>
+    <string name="jpeg_quality_description">JPEG export quality from 10 to 100</string>
+
     <string name="zoom_in">Zoom in</string>
     <string name="zoom_out">Zoom out</string>
-    <string name="zoom_reset">Reset zoom</string>
+    <string name="zoom_reset">Fit</string>
+    <string name="zoom_one_to_one">1:1</string>
+    <string name="zoom_slider">Zoom slider</string>
+    <string name="zoom_level">%1$.1f×</string>
+    <string name="zoom_level_description">Current zoom level</string>
     <string name="image_description">Decoded HEIC photo</string>
+    <string name="image_description_dims">Decoded HEIC photo, %1$d by %2$d pixels</string>
+    <string name="status_description">Status message</string>
+    <string name="dimensions_description">Image dimensions</string>
+
+    <string name="prev_image">Previous photo</string>
+    <string name="next_image">Next photo</string>
+    <string name="thumbnails">Thumbnails</string>
+    <string name="thumbnail_strip">Thumbnail strip for the open photos</string>
+    <string name="grid_picker">Photo grid picker</string>
+    <string name="recent_files">Recent photos</string>
+    <string name="save_copy">Save copy</string>
+    <string name="save_done">Saved to Pictures/OpenCodecs: %1$s</string>
+    <string name="save_failed">Could not save the image.</string>
+    <string name="save_permission_needed">Storage permission is needed to save on this Android version. Grant it, then tap Save copy again.</string>
+    <string name="set_wallpaper">Wallpaper</string>
+    <string name="wallpaper_done">Wallpaper set.</string>
+    <string name="wallpaper_failed">Could not set the wallpaper.</string>
+    <string name="slideshow_off">Slideshow</string>
+    <string name="slideshow_on">Slideshow %1$d s</string>
+    <string name="slideshow_start">Start slideshow</string>
+    <string name="slideshow_stop">Stop slideshow</string>
+
+    <string name="info">Info</string>
+    <string name="close">Close</string>
+    <string name="yes">yes</string>
+    <string name="no">no</string>
+    <string name="info_description">Image information</string>
+    <string name="info_name">Name: %1$s</string>
+    <string name="info_size">File size: %1$s</string>
+    <string name="info_uri">URI: %1$s</string>
+    <string name="info_shown">Shown size: %1$d × %2$d</string>
+    <string name="info_original">Original size: %1$d × %2$d</string>
+    <string name="info_alpha">Decoded alpha channel: %1$s</string>
+    <string name="info_downscaled">Downscaled to the 4096 cap: %1$s</string>
+    <string name="info_queue">Position: %1$d of %2$d</string>
+    <string name="info_format">Format: HEIF/HEIC still via oc-heif; 8-bit RGBA output. Source chroma and bit depth are not exposed by the RGBA API.</string>
+    <string name="info_orientation">Orientation, mirroring and clean aperture were applied by the decoder; EXIF rotation is not applied again.</string>
+    <string name="info_native">Native decoder: %1$s</string>
+    <string name="bytes_unit">%1$d B</string>
+    <string name="kib_unit">%1$.1f KiB</string>
+    <string name="mib_unit">%1$.2f MiB</string>
 
     <string name="no_image_title">No photo open</string>
     <string name="no_image_body">Open a .heic / .heif photo, or find this app in the system share sheet or “Open with” menu for iPhone photos.</string>
 
     <string name="loading">Decoding photo…</string>
     <string name="decode_failed">Could not decode this image.</string>
+    <string name="out_of_memory">Out of memory decoding this photo. It may be too large for this device; try a smaller copy.</string>
     <string name="unsupported_brotli">Unsupported HEIF tail: brotli generic compression. This file cannot be decoded yet.</string>
     <string name="unsupported_uncC_block">Unsupported HEIF tail: uncC block packing. This file cannot be decoded yet.</string>
     <string name="unsupported_mini_hdr">Unsupported HEIF tail: mini HDR / gain-map image. This file cannot be decoded yet.</string>
@@ -22,6 +76,6 @@
     <string name="unsupported_feature">Unsupported HEIF feature in this file.</string>
     <string name="invalid_file">This file is not a supported HEIF/HEIC still image.</string>
     <string name="native_missing">The native HEIC decoder library is missing from this build (liboc_heic_jni.so).</string>
-    <string name="share_failed">Could not prepare the PNG to share.</string>
     <string name="dimensions">%1$d × %2$d</string>
+    <string name="dimensions_downscaled">%1$s → %2$d × %3$d (downscaled)</string>
 </resources>

@@ -11,7 +11,8 @@ import android.provider.OpenableColumns
 import java.io.File
 
 /**
- * Serves the PNG re-encoded for a share (`cache/shared/*.png`) as
+ * Serves the image re-encoded for a share (a file under
+ * `cache/shared` with a .png or .jpg name) as
  * `content://<applicationId>.sharecache/<name>` URIs.
  *
  * This is a deliberately minimal, framework-only equivalent of
@@ -33,7 +34,11 @@ class ShareCacheProvider : ContentProvider() {
         sortOrder: String?,
     ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME))
 
-    override fun getType(uri: Uri): String? = "image/png"
+    override fun getType(uri: Uri): String? =
+        when (uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            else -> "image/png"
+        }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? =
         throw UnsupportedOperationException("Share cache is read-only")

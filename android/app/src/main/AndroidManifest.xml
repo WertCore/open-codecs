@@ -2,10 +2,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-      No permissions: images arrive via ACTION_VIEW / ACTION_SEND
-      grants or the Storage Access Framework picker, never via broad
-      storage access.  No INTERNET either: decoding is fully on-device.
+      No broad storage access and no INTERNET: images arrive via
+      ACTION_VIEW / ACTION_SEND grants or the Storage Access
+      Framework picker, and decoding is fully on-device.  The two
+      permissions below are narrow exceptions:
+      SET_WALLPAPER is a normal (install-time) permission used only
+      by the explicit "Wallpaper" button, and WRITE_EXTERNAL_STORAGE
+      is capped at API 28 for the legacy save path (API 29+ saves via
+      MediaStore with no permission at all).
       -->
+
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <application
         android:allowBackup="false"
@@ -44,7 +54,15 @@
             </intent-filter>
 
             <!-- Extension fallback for senders that deliver a content
-                 URI without a usable MIME type. -->
+                 URI without a usable MIME type.  Pattern verified
+                 against the <data> documentation (review m6):
+                 in GLOB mode `.*` matches any sequence of zero or
+                 more characters and `\\.` is a literal period, so
+                 `.*\\.heic` matches any path ending in ".heic"
+                 (matching is case-sensitive; uppercase extensions
+                 rely on the MIME filters above).  Still worth a
+                 device check, since content-URI paths vary by
+                 provider. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -75,6 +93,17 @@
                  file-manager apps. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:mimeType="image/heic" />
+                <data android:mimeType="image/heif" />
+                <data android:mimeType="image/heif-sequence" />
+            </intent-filter>
+
+            <!-- Multi-photo share: the whole selection becomes the
+                 viewer's queue (prev/next, strip, slideshow). -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
 
                 <data android:mimeType="image/heic" />

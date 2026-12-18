@@ -1,12 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Framework dark theme (no AppCompat): Material dark with the
-         viewer background forced so photos sit on near-black. -->
-    <style name="Theme.OcHeicViewer" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#FF121212</item>
-        <item name="android:colorAccent">#FF8AB4F8</item>
-        <item name="android:textColorPrimary">#FFE8EAED</item>
-        <item name="android:textColorSecondary">#FF9AA0A6</item>
+    <!-- Day (light) variant: framework dialogs/menus follow the
+         system light theme.  The viewer activity itself still uses
+         a black canvas (Theme.OcHeicViewer.FullScreen below and the
+         programmatic root background) so photos sit on near-black
+         in both modes; see values-night/themes.xml for dark. -->
+    <style name="Theme.OcHeicViewer" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFFFFFFF</item>
+        <item name="android:colorAccent">#FF3C6EB8</item>
+        <item name="android:textColorPrimary">#FF202124</item>
+        <item name="android:textColorSecondary">#FF5F6368</item>
     </style>
 
     <style name="Theme.OcHeicViewer.FullScreen" parent="Theme.OcHeicViewer">
