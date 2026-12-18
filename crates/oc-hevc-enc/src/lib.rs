@@ -3638,7 +3638,7 @@ mod tests {
         let (w, h) = (128usize, 64usize);
         let mut base = vec![0u8; w * h];
         for i in 0..w * h {
-            base[i] = (((i as u32 * 1103515245 + 12345) >> 16) % 170 + 35) as u8;
+            base[i] = (((i as u32).wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 170 + 35) as u8;
         }
         let scaled = |f: f64, add: i32, v: u8| (f * v as f64).round().clamp(0.0, 255.0) as i32 + add;
         let frame = |gain: f64, add: i32| -> Vec<u8> {
@@ -3683,7 +3683,7 @@ mod tests {
         let (w, h) = (128usize, 64usize);
         let mut base = vec![0u8; w * h];
         for i in 0..w * h {
-            base[i] = (((i as u32 * 1103515245 + 12345) >> 16) % 170 + 35) as u8;
+            base[i] = (((i as u32).wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 170 + 35) as u8;
         }
         let frame = |gain: f64, add: i32| -> Vec<u8> {
             let mut yuv = vec![128u8; w * h * 3 / 2];
