@@ -15,13 +15,14 @@ pub struct LongTermRef {
 
 /// Weighted prediction parameters of clause 7.3.6.3, with the defaults of
 /// 8.5.3.3.4 already filled in for every active reference index.
-/// Flagged *luma* entries are stored as *effective* weights: the
-/// signalled weight is an offset from the default `(1 << denom)`,
-/// added back during parsing (verified against libx265, which
-/// signals -65 at denom 7 for a 0.5 gain: effective 63/128).
-/// Flagged *chroma* entries are stored as signalled (the pre-existing
-/// behaviour): their derivation does not yet match libx265 streams
-/// bit-exactly (known gap; no corpus clip exercises it).
+/// Flagged entries are stored as *derived* values (7.4.7.3): weights
+/// are the signalled offsets from the default `(1 << denom)` added
+/// back (libx265 signals -65 at denom 7 for a 0.5 gain: effective
+/// 63/128), and offsets are scaled by `1 << (bd - 8)` and clipped to
+/// the spec range (chroma offsets additionally subtract the
+/// signalled weight scaled by `1 << ((bd - 1) - chroma_denom)`).
+/// Verified bit-exact against libx265 weighted streams (fade and
+/// bothfade patterns, differing-0 vs FFmpeg/libde265).
 #[derive(Debug, Clone)]
 pub struct PredWeight {
     pub luma_log2_weight_denom: u32,
@@ -319,12 +320,21 @@ impl SliceHeader {
             if (pps.weighted_pred && h.slice_type == SliceType::P)
                 || (pps.weighted_bipred && h.slice_type == SliceType::B)
             {
+                // ChromaArrayType (7.4.2.1): 0 when monochrome or
+                // separate colour planes, else chroma_format_idc.
+                let chroma_array_type = if sps.separate_colour_plane {
+                    0
+                } else {
+                    sps.chroma_format_idc
+                };
                 h.pred_weight = Some(parse_pred_weight_table(
                     &mut r,
                     h.slice_type,
                     num_ref_l0,
                     num_ref_l1,
-                    sps.chroma_format_idc,
+                    chroma_array_type,
+                    sps.bit_depth_luma,
+                    sps.bit_depth_chroma,
                 )?);
             }
             h.max_num_merge_cand = 5u32.saturating_sub(r.ue()?);
@@ -399,24 +409,49 @@ impl SliceHeader {
     }
 }
 
+/// Range of the signalled delta weight / offset syntax elements
+/// (7.3.9.3: se(v) in -128..=127 for weights and offsets alike).
+fn sig_range(v: i32) -> Result<i32> {
+    if (-128..=127).contains(&v) {
+        Ok(v)
+    } else {
+        Err(Error::Decode("pred_weight value out of range"))
+    }
+}
+
 fn parse_pred_weight_table(
     r: &mut BitReader,
     slice_type: SliceType,
     num_ref_l0: u32,
     num_ref_l1: u32,
-    chroma_format_idc: u32,
+    chroma_array_type: u32,
+    bit_depth_luma: u32,
+    bit_depth_chroma: u32,
 ) -> Result<PredWeight> {
     let mut table = PredWeight::default();
     table.luma_log2_weight_denom = r.ue()?;
-    let chroma = chroma_format_idc != 0;
+    if table.luma_log2_weight_denom > 7 {
+        return Err(Error::Decode("luma_log2_weight_denom > 7"));
+    }
+    let chroma = chroma_array_type != 0;
     if chroma {
         table.delta_chroma_log2_weight_denom = r.se()?;
     }
+    // ChromaLog2WeightDenom = Clip3(0, 7, luma + delta) (7.4.7.3).
     let chroma_denom = (table.luma_log2_weight_denom as i32
         + table.delta_chroma_log2_weight_denom)
-        .max(0) as u32;
-    let luma_default = (1i32 << table.luma_log2_weight_denom, 0);
-    let chroma_default = (1i32 << chroma_denom, 0);
+        .clamp(0, 7) as u32;
+    let luma_default_w = 1i32 << table.luma_log2_weight_denom;
+    let chroma_default_w = 1i32 << chroma_denom;
+    // Offset scaling/clipping of 7.4.7.3, in sample units at the
+    // component bit depth; motion::predict consumes the derived
+    // (already scaled) offsets directly in both single- and
+    // bi-predictive combinations.
+    let (bd_l, bd_c) = (bit_depth_luma, bit_depth_chroma);
+    let sh_l = bd_l.saturating_sub(8);
+    let sh_c = bd_c.saturating_sub(8);
+    let off_clip_l = |v: i32| v.clamp(-128 << sh_l, 127 << sh_l);
+    let off_clip_c = |v: i32| v.clamp(-128 << sh_c, 127 << sh_c);
 
     let num_lists = if slice_type == SliceType::B { 2 } else { 1 };
     let counts = [num_ref_l0, num_ref_l1];
@@ -433,17 +468,31 @@ fn parse_pred_weight_table(
             }
         }
         for i in 0..n as usize {
+            // 7.4.7.3 derivations: flagged weights are offsets from
+            // the component default (1 << denom); offsets scale by
+            // 1 << (bd - 8) and clip to the spec range.  The chroma
+            // offset additionally subtracts the signalled weight
+            // scaled by 1 << ((bd - 1) - chroma_denom) — verified
+            // bit-exact against libx265 weighted streams (e.g.
+            // signalled (-65, -54) at denom 7, 8-bit, derives to
+            // weight 63, offset 11; (30, 0) at denom 5 derives to
+            // weight 62, offset -120).
             let luma = if luma_flag[i] {
-                let (w, o) = (r.se()?, r.se()?);
-                (w + luma_default.0, o)
+                let w = sig_range(r.se()?)?;
+                let o = sig_range(r.se()?)?;
+                (w + luma_default_w, off_clip_l(o << sh_l))
             } else {
-                luma_default
+                (luma_default_w, 0)
             };
             table.luma[list].push(luma);
-            let mut pair = [chroma_default; 2];
+            let mut pair = [(chroma_default_w, 0); 2];
             if chroma && chroma_flag[i] {
                 for c in 0..2 {
-                    pair[c] = (r.se()?, r.se()?);
+                    let w = sig_range(r.se()?)?;
+                    let o = sig_range(r.se()?)?;
+                    let off = (o << sh_c)
+                        - (w << bd_c.saturating_sub(1).saturating_sub(chroma_denom));
+                    pair[c] = (w + chroma_default_w, off_clip_c(off));
                 }
             }
             table.chroma[list].push(pair);
@@ -591,6 +640,211 @@ mod tests {
         assert_eq!(pw.luma[0][0], (63, -16), "effective weight = signalled 31 + default 32");
         assert_eq!(pw.chroma[0][0], [(32, 0), (32, 0)], "unflagged chroma keeps the default");
         assert!(pw.luma[1].is_empty(), "P slices carry no L1 table");
+    }
+
+    fn push_ue(bits: &mut Vec<bool>, v: u32) {
+        let v = v + 1;
+        let n = 31 - v.leading_zeros();
+        for _ in 0..n {
+            bits.push(false);
+        }
+        for k in (0..=n).rev() {
+            bits.push((v >> k) & 1 == 1);
+        }
+    }
+
+    fn push_se(bits: &mut Vec<bool>, v: i32) {
+        let k = if v == 0 {
+            0
+        } else if v > 0 {
+            (2 * v - 1) as u32
+        } else {
+            (-2 * v) as u32
+        };
+        push_ue(bits, k);
+    }
+
+    fn nal_from_bits(bits: &[bool]) -> Vec<u8> {
+        let mut bytes = vec![0x02, 0x01];
+        let mut acc = 0u8;
+        let mut n = 0;
+        for &b in bits {
+            acc = (acc << 1) | b as u8;
+            n += 1;
+            if n == 8 {
+                bytes.push(acc);
+                acc = 0;
+                n = 0;
+            }
+        }
+        if n > 0 {
+            bytes.push(acc << (8 - n));
+        }
+        bytes
+    }
+
+    fn weighted_sps(bd: u32) -> Sps {
+        let mut sps = Sps::default();
+        sps.log2_max_poc_lsb = 7;
+        sps.chroma_format_idc = 1;
+        sps.bit_depth_luma = bd;
+        sps.bit_depth_chroma = bd;
+        sps.num_short_term_ref_pic_sets = 1;
+        sps.st_rps = vec![crate::param::ShortTermRps {
+            num_negative_pics: 1,
+            num_positive_pics: 0,
+            delta_poc_s0: vec![3],
+            used_s0: vec![true],
+            ..Default::default()
+        }];
+        sps
+    }
+
+    fn weighted_pps(bi: bool) -> Pps {
+        let mut pps = Pps::default();
+        pps.weighted_pred = !bi;
+        pps.weighted_bipred = bi;
+        pps.num_ref_idx_l0_default_active = 1;
+        pps.num_ref_idx_l1_default_active = 1;
+        pps
+    }
+
+    /// P-slice header bits up to the pred_weight_table, then the
+    /// table body supplied by the caller, then merge/qp trailers.
+    fn p_slice_bits(table: &[bool]) -> Vec<bool> {
+        let mut b = vec![true];
+        push_ue(&mut b, 0);
+        push_ue(&mut b, 1); // slice_type P
+        b.extend([false, false, false, false, false, true, true]); // poc_lsb 3
+        b.push(true); // st_rps_sps_flag (single SPS set, no index bits)
+        b.push(false); // num_ref_override
+        b.extend_from_slice(table);
+        push_ue(&mut b, 0); // five_minus_max_num_merge_cand
+        push_se(&mut b, 0); // slice_qp_delta
+        b
+    }
+
+    #[test]
+    fn flagged_chroma_weights_derive_effective() {
+        // 7.4.7.3 at 8-bit, denom 5: Cb sig (30, 7) -> (62, 7-30*4=-113);
+        // Cr sig (32, -3) -> (64, clip(-3-32*4=-131) = -128).
+        let mut t = Vec::new();
+        push_ue(&mut t, 5);
+        push_se(&mut t, 0);
+        t.push(true); // luma flag
+        t.push(true); // chroma flag
+        push_se(&mut t, 30);
+        push_se(&mut t, 7); // luma pair (weight derived, offset plain at bd8)
+        push_se(&mut t, 30);
+        push_se(&mut t, 7); // Cb pair
+        push_se(&mut t, 32);
+        push_se(&mut t, -3); // Cr pair
+        let nal = nal_from_bits(&p_slice_bits(&t));
+        let sh = SliceHeader::parse(&nal, &weighted_sps(8), &weighted_pps(false), 16).unwrap();
+        let pw = sh.pred_weight.unwrap();
+        assert_eq!(pw.luma[0][0], (62, 7));
+        assert_eq!(pw.chroma[0][0], [(62, -113), (64, -128)]);
+    }
+
+    #[test]
+    fn b_slice_table_parses_both_lists() {
+        // B slice, one reference per list, distinct flagged entries
+        // per list for luma and chroma.
+        // Flags are grouped per list (luma flags, chroma flags,
+        // then pairs); with one reference per list that is simply
+        // flag, flag, pairs for each list in turn.
+        let mut t = Vec::new();
+        push_ue(&mut t, 4);
+        push_se(&mut t, 1);
+        // L0: luma_flag, chroma_flag, luma pair, Cb pair, Cr pair.
+        t.extend([true, true]);
+        push_se(&mut t, 18);
+        push_se(&mut t, -2);
+        push_se(&mut t, 20);
+        push_se(&mut t, 3);
+        push_se(&mut t, 36);
+        push_se(&mut t, -5);
+        // L1.
+        t.extend([true, true]);
+        push_se(&mut t, 14);
+        push_se(&mut t, 6);
+        push_se(&mut t, -34);
+        push_se(&mut t, 1);
+        push_se(&mut t, 30);
+        push_se(&mut t, 2);
+        let mut b = vec![true];
+        push_ue(&mut b, 0);
+        push_ue(&mut b, 0); // slice_type B
+        b.extend([false, false, false, false, false, true, true]);
+        b.push(true); // st_rps_sps_flag
+        b.push(false); // num_ref_override
+        b.push(false); // mvd_l1_zero
+        b.extend_from_slice(&t);
+        push_ue(&mut b, 0);
+        push_se(&mut b, 0);
+        let nal = nal_from_bits(&b);
+        let sh = SliceHeader::parse(&nal, &weighted_sps(8), &weighted_pps(true), 16).unwrap();
+        let pw = sh.pred_weight.unwrap();
+        assert_eq!(pw.luma_log2_weight_denom, 4);
+        assert_eq!(pw.delta_chroma_log2_weight_denom, 1);
+        // L0: luma (18+16, -2); Cb (20+32, 3-20*4=-77); Cr (36+32, -5-36*4=-149->-128).
+        assert_eq!(pw.luma[0][0], (34, -2));
+        assert_eq!(pw.chroma[0][0], [(52, -77), (68, -128)]);
+        // L1: luma (14+16, 6); Cb (-34+32, 1-(-34)*4=137->127); Cr (30+32, 2-30*4=-118).
+        assert_eq!(pw.luma[1][0], (30, 6));
+        assert_eq!(pw.chroma[1][0], [(-2, 127), (62, -118)]);
+    }
+
+    #[test]
+    fn chroma_denom_clips_to_zero_and_seven() {
+        // Unflagged chroma takes the default (1 << clipped denom):
+        // luma 5 + delta -9 -> denom 0 (weight 1); luma 5 + delta 5
+        // -> denom 7 (weight 128), per Clip3(0, 7, sum).
+        for (delta, expect_w) in [(-9, 1), (5, 128)] {
+            let mut t = Vec::new();
+            push_ue(&mut t, 5);
+            push_se(&mut t, delta);
+            t.extend([false, false]); // luma/chroma flags clear
+            let nal = nal_from_bits(&p_slice_bits(&t));
+            let sh = SliceHeader::parse(&nal, &weighted_sps(8), &weighted_pps(false), 16).unwrap();
+            let pw = sh.pred_weight.unwrap();
+            assert_eq!(pw.chroma[0][0], [(expect_w, 0), (expect_w, 0)], "delta {delta}");
+            assert_eq!(pw.luma[0][0], (32, 0));
+        }
+    }
+
+    #[test]
+    fn invalid_luma_denom_rejected() {
+        let mut t = Vec::new();
+        push_ue(&mut t, 8);
+        push_se(&mut t, 0);
+        let nal = nal_from_bits(&p_slice_bits(&t));
+        match SliceHeader::parse(&nal, &weighted_sps(8), &weighted_pps(false), 16) {
+            Err(Error::Decode(_)) => {}
+            other => panic!("expected decode error for denom 8, got {:?}", other.map(|h| h.pred_weight.map(|p| p.luma_log2_weight_denom))),
+        }
+    }
+
+    #[test]
+    fn ten_bit_offsets_scale_by_bit_depth() {
+        // At bd 10 offsets scale by 4 and clip to +/-128<<2: luma
+        // sig offset 5 -> 20; chroma sig (-65, -54) at denom 7 ->
+        // weight 63, offset (-54<<2) - (-65 << (9-7)) = -216 + 260 = 44.
+        let mut t = Vec::new();
+        push_ue(&mut t, 7);
+        push_se(&mut t, 0);
+        t.extend([true, true]);
+        push_se(&mut t, -65);
+        push_se(&mut t, 5);
+        push_se(&mut t, -65);
+        push_se(&mut t, -54);
+        push_se(&mut t, -65);
+        push_se(&mut t, -54);
+        let nal = nal_from_bits(&p_slice_bits(&t));
+        let sh = SliceHeader::parse(&nal, &weighted_sps(10), &weighted_pps(false), 16).unwrap();
+        let pw = sh.pred_weight.unwrap();
+        assert_eq!(pw.luma[0][0], (63, 20));
+        assert_eq!(pw.chroma[0][0], [(63, 44), (63, 44)]);
     }
 
     /// A merge candidate count of zero leaves no candidate to pick, so the
