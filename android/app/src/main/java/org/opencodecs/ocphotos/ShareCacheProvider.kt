@@ -32,7 +32,21 @@ class ShareCacheProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
         sortOrder: String?,
-    ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME))
+    ): Cursor {
+        val name = uri.lastPathSegment ?: ""
+        val columns = projection?.toList() ?: listOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val cursor = MatrixCursor(columns.toTypedArray())
+        val file = context?.let { resolve(it, uri) }
+        val row = columns.map { column ->
+            when (column) {
+                OpenableColumns.DISPLAY_NAME -> name
+                OpenableColumns.SIZE -> file?.length() ?: 0L
+                else -> null
+            }
+        }
+        cursor.addRow(row)
+        return cursor
+    }
 
     override fun getType(uri: Uri): String? =
         when (uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase()) {

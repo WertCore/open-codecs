@@ -115,13 +115,17 @@ object ImageDecoder {
             val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, options)
             } ?: throw HeicDecodeException("invalid", "Could not decode this image")
+            // Capture alpha before rotation may recycle the source (review L14).
+            val hadAlpha = bitmap.hasAlpha()
             val rotated = applyExifOrientation(context, uri, bitmap)
+            // A 90/270 rotation transposes the shown size vs the bounds.
+            val transposed = rotated.width != bounds.first && rotated.width == bounds.second
             DecodedResult(
                 bitmap = rotated,
-                originalWidth = bounds.first,
-                originalHeight = bounds.second,
-                hasAlpha = bitmap.hasAlpha(),
-                downscaled = sample > 1 || rotated.width != bounds.first && rotated.width != bounds.second,
+                originalWidth = if (transposed) bounds.second else bounds.first,
+                originalHeight = if (transposed) bounds.first else bounds.second,
+                hasAlpha = hadAlpha,
+                downscaled = sample > 1,
                 formatLabel = formatLabelOf(mime),
             )
         }

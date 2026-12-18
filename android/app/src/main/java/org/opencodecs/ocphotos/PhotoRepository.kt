@@ -24,39 +24,26 @@ data class PhotoItem(
     /** MediaStore bucket (folder) name, "" for imports. */
     val bucket: String,
     val fromMediaStore: Boolean,
+    /** MediaStore RELATIVE_PATH (API 29+), "" otherwise. */
+    val relativePath: String = "",
 ) {
     val isHeicFamily: Boolean get() = ImageDecoder.isHeicMime(mime, name)
     val formatLabel: String
         get() = (mime.substringAfter('/', "").uppercase(Locale.US).ifBlank { "?" })
-    val isFavorite: Boolean get() = false // resolved via PhotoRepository at bind time
 }
 
-/** Broad format category used by the smart albums. */
-enum class PhotoKind { HEIC, JPEG, PNG, OTHER }
+private fun dateFormat(pattern: String): SimpleDateFormat =
+    SimpleDateFormat(pattern, Locale.getDefault())
 
-fun PhotoItem.kind(): PhotoKind {
-    val m = mime.lowercase(Locale.US)
-    return when {
-        isHeicFamily -> PhotoKind.HEIC
-        m.contains("jpeg") || m.contains("jpg") -> PhotoKind.JPEG
-        m.contains("png") -> PhotoKind.PNG
-        else -> PhotoKind.OTHER
-    }
-}
+fun monthKeyOf(dateMs: Long): String = dateFormat("yyyy-MM").format(dateMs)
 
-fun monthKeyOf(dateMs: Long): String {
-    val fmt = SimpleDateFormat("yyyy-MM", Locale.US)
-    return fmt.format(dateMs)
-}
+fun monthLabelOf(dateMs: Long): String = dateFormat("MMMM yyyy").format(dateMs)
 
-fun monthLabelOf(dateMs: Long): String =
-    SimpleDateFormat("MMMM yyyy", Locale.US).format(dateMs)
+fun yearLabelOf(dateMs: Long): String = dateFormat("yyyy").format(dateMs)
 
-fun yearLabelOf(dateMs: Long): String =
-    SimpleDateFormat("yyyy", Locale.US).format(dateMs)
+fun dayLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d").format(dateMs)
 
-fun fullDateLabelOf(dateMs: Long): String =
-    SimpleDateFormat("EEEE, MMMM d, yyyy · h:mm a", Locale.getDefault()).format(dateMs)
+fun fullDateLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d, yyyy · h:mm a").format(dateMs)
 
 /**
  * Library data source: MediaStore (`MediaStore.Images`) merged with
@@ -64,12 +51,20 @@ fun fullDateLabelOf(dateMs: Long): String =
  * recents with best-effort persistable grants).  Favorites are a
  * persisted set of URI strings.
  *
+ * Rows still pending (an in-flight save, or an orphan from a failed
+ * one) and trashed rows are excluded from the query so the library
+ * never shows half-written files.  Recents are cached in memory: the
+ * album filter used to parse SharedPreferences once per item.
+ *
  * Recents deliberately reuse the pre-gallery viewer's SharedPreferences
  * file/keys (`oc-heic-viewer` / `recents`) so existing imports carry over.
  */
 class PhotoRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    @Volatile
+    private var recentsCache: List<Uri>? = null
 
     // ---------------- Favorites ----------------
 
@@ -89,9 +84,16 @@ class PhotoRepository(private val context: Context) {
     // ---------------- Recents / imports ----------------
 
     fun recentUris(): List<Uri> {
+        recentsCache?.let { return it }
         val stored = prefs.getString(KEY_RECENTS, null)
-        if (stored.isNullOrEmpty()) return emptyList()
-        return stored.split("\n").filter { it.isNotBlank() }.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+        val list = if (stored.isNullOrEmpty()) {
+            emptyList()
+        } else {
+            stored.split("\n").filter { it.isNotBlank() }
+                .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+        }
+        recentsCache = list
+        return list
     }
 
     fun addRecent(uri: Uri) {
@@ -99,7 +101,9 @@ class PhotoRepository(private val context: Context) {
         val value = uri.toString()
         list.remove(value)
         list.add(0, value)
-        prefs.edit().putString(KEY_RECENTS, list.take(24).joinToString("\n")).apply()
+        val trimmed = list.take(24)
+        prefs.edit().putString(KEY_RECENTS, trimmed.joinToString("\n")).apply()
+        recentsCache = trimmed.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
     }
 
     fun takePersistable(uri: Uri) {
@@ -134,8 +138,7 @@ class PhotoRepository(private val context: Context) {
     }
 
     /** Resolve an arbitrary list of content/file URIs to items (viewer queue). */
-    fun resolveUris(uris: List<Uri>): List<PhotoItem> =
-        uris.mapNotNull { resolveUri(it) }
+    fun resolveUris(uris: List<Uri>): List<PhotoItem> = uris.mapNotNull { resolveUri(it) }
 
     fun resolveUri(uri: Uri): PhotoItem? {
         // MediaStore rows resolve fully (date/size/dims/bucket).
@@ -177,12 +180,20 @@ class PhotoRepository(private val context: Context) {
         return base.toTypedArray()
     }
 
+    /** Excludes pending (half-written) rows on API 29+ and trashed rows on API 30+. */
+    private fun visibleSelection(): String? {
+        val clauses = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 29) clauses.add("${MediaStore.Images.Media.IS_PENDING} = 0")
+        if (Build.VERSION.SDK_INT >= 30) clauses.add("${MediaStore.Images.Media.IS_TRASHED} = 0")
+        return if (clauses.isEmpty()) null else clauses.joinToString(" AND ")
+    }
+
     private fun queryMediaStore(): List<PhotoItem>? {
         val items = mutableListOf<PhotoItem>()
         runCatching {
             context.contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                mediaProjection(), null, null,
+                mediaProjection(), visibleSelection(), null,
                 "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_ADDED} DESC",
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
@@ -220,6 +231,7 @@ class PhotoRepository(private val context: Context) {
         val wIdx = idx(MediaStore.Images.Media.WIDTH)
         val hIdx = idx(MediaStore.Images.Media.HEIGHT)
         val bucketIdx = idx(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+        val pathIdx = idx(MediaStore.Images.Media.RELATIVE_PATH)
         val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
         val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: itemUri.lastPathSegment ?: "" else ""
         return PhotoItem(
@@ -232,6 +244,7 @@ class PhotoRepository(private val context: Context) {
             height = if (hIdx >= 0) cursor.getInt(hIdx) else 0,
             bucket = if (bucketIdx >= 0) cursor.getString(bucketIdx) ?: "" else "",
             fromMediaStore = true,
+            relativePath = if (pathIdx >= 0) cursor.getString(pathIdx) ?: "" else "",
         )
     }
 
