@@ -33,6 +33,7 @@ import android.widget.Toast
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -79,12 +80,7 @@ class PagerLayout(context: Context) : FrameLayout(context) {
 
     fun ensurePages() {
         if (pageCount <= 0) {
-            val stale = pages.keys.toList()
-            for (pos in stale) {
-                val view = pages.remove(pos) ?: continue
-                destroyPage?.invoke(pos, view)
-                removeView(view)
-            }
+            clearPages()
             return
         }
         currentItem = currentItem.coerceIn(0, pageCount - 1)
@@ -99,6 +95,22 @@ class PagerLayout(context: Context) : FrameLayout(context) {
             val view = createPage?.invoke(pos) ?: continue
             pages[pos] = view
             addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
+    }
+
+    /**
+     * Tears down every attached page and its holder (used after a delete,
+     * when every position shifts).  The caller then sets [pageCount] and
+     * calls [ensurePages] to rebuild from scratch.
+     */
+    fun clearPages() {
+        animator?.cancel()
+        dragX = 0f
+        dismissY = 0f
+        for (pos in pages.keys.toList()) {
+            val view = pages.remove(pos) ?: continue
+            destroyPage?.invoke(pos, view)
+            removeView(view)
         }
     }
 
@@ -292,6 +304,7 @@ class ViewerActivity : Activity() {
     private val pageBitmaps = mutableMapOf<Int, Bitmap>()
     private val pageInfos = mutableMapOf<Int, DecodedResult>()
     private val fullLoaded = mutableSetOf<Int>()
+    private val loading = mutableSetOf<Int>()
     private val protectedBitmaps = mutableSetOf<Bitmap>()
 
     private val items = mutableListOf<PhotoItem>()
@@ -314,11 +327,12 @@ class ViewerActivity : Activity() {
         repository = PhotoRepository(applicationContext)
         buildUi()
         val uris = intent?.getStringArrayListExtra(EXTRA_URIS)
+        val stamp = intent?.getLongExtra(EXTRA_QUEUE_STAMP, 0L) ?: 0L
         val index = intent?.getIntExtra(EXTRA_INDEX, 0) ?: 0
-        if (!uris.isNullOrEmpty()) {
-            startWithUris(uris, index)
-        } else {
-            handleIntent(intent)
+        when {
+            !uris.isNullOrEmpty() -> startWithUris(uris, index)
+            stamp != 0L -> startWithQueue(stamp, index)
+            else -> handleIntent(intent)
         }
     }
 
@@ -326,12 +340,18 @@ class ViewerActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val uris = intent.getStringArrayListExtra(EXTRA_URIS)
-        if (!uris.isNullOrEmpty()) startWithUris(uris, intent.getIntExtra(EXTRA_INDEX, 0))
-        else handleIntent(intent)
+        val stamp = intent.getLongExtra(EXTRA_QUEUE_STAMP, 0L)
+        val index = intent.getIntExtra(EXTRA_INDEX, 0)
+        when {
+            !uris.isNullOrEmpty() -> startWithUris(uris, index)
+            stamp != 0L -> startWithQueue(stamp, index)
+            else -> handleIntent(intent)
+        }
     }
 
     override fun onDestroy() {
         stopSlideshow()
+        generation++
         executor.shutdownNow()
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
         pageBitmaps.clear()
@@ -348,6 +368,8 @@ class ViewerActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
+        Ui.edgeToEdge(this)
+        Ui.systemBarIcons(this, true)
 
         pager = PagerLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -384,6 +406,7 @@ class ViewerActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP,
             )
         }
+        Ui.padForBars(topBar, padTop = true)
         val backButton = Button(this).apply {
             text = "‹"
             textSize = 26f
@@ -454,6 +477,7 @@ class ViewerActivity : Activity() {
             )
             addView(HorizontalScrollView(this@ViewerActivity).apply { addView(bottomRow) })
         }
+        Ui.padForBars(bottomBar, padBottom = true)
         rootView.addView(bottomBar)
 
         pager.onDismissProgress = { frac ->
@@ -478,7 +502,7 @@ class ViewerActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int): Int = Ui.dp(this, value)
 
     private fun toggleChrome() {
         chromeVisible = !chromeVisible
@@ -520,36 +544,63 @@ class ViewerActivity : Activity() {
         return list?.filterIsInstance<Uri>() ?: emptyList()
     }
 
+    /** Opens a [PhotoQueue] handoff from the gallery (or the tapped URI if the process restarted). */
+    private fun startWithQueue(stamp: Long, index: Int) {
+        val queue = PhotoQueue.take(stamp)
+        if (queue != null) {
+            showQueue(queue, index)
+            for (item in queue) repository.addRecent(item.uri)
+            return
+        }
+        val fallback = intent?.data?.toString()?.let { listOf(it) } ?: emptyList()
+        if (fallback.isNotEmpty()) startWithUris(fallback, 0) else showStatus(getString(R.string.unsupported_image))
+    }
+
     private fun startWithUris(uriStrings: List<String>, index: Int) {
-        val gen = ++generation
-        for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
-        pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear()
-        pageHolders.values.forEach { it.zoom.setPhoto(null) }
-        items.clear()
-        pager.pageCount = 0
-        pager.ensurePages()
         val uris = uriStrings.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
         if (uris.isEmpty()) {
             showStatus(getString(R.string.unsupported_image))
             return
         }
-        statusView.visibility = View.GONE
-        executor.execute {
+        val gen = ++generation
+        runOnExecutor {
+            // Persistable grants from VIEW/SEND senders (review L12).
+            for (uri in uris) repository.takePersistable(uri)
             val resolved = repository.resolveUris(uris)
             for (uri in uris) repository.addRecent(uri)
             runOnUiThread {
                 if (gen != generation) return@runOnUiThread
-                items.clear()
-                items.addAll(resolved)
-                if (items.isEmpty()) {
-                    showStatus(getString(R.string.unsupported_image))
-                    return@runOnUiThread
-                }
-                pager.pageCount = items.size
-                pager.currentItem = index.coerceIn(0, items.lastIndex)
-                pager.ensurePages()
-                onPageChanged(pager.currentItem)
+                showQueue(resolved, index)
             }
+        }
+    }
+
+    private fun showQueue(queue: List<PhotoItem>, index: Int) {
+        val gen = ++generation
+        pager.clearPages()
+        for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
+        pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear()
+        items.clear()
+        pager.pageCount = 0
+        if (queue.isEmpty()) {
+            showStatus(getString(R.string.unsupported_image))
+            return
+        }
+        statusView.visibility = View.GONE
+        items.addAll(queue)
+        pager.pageCount = items.size
+        pager.currentItem = index.coerceIn(0, items.lastIndex)
+        pager.ensurePages()
+        onPageChanged(pager.currentItem)
+        // Guard against an immediate handoff being superseded.
+        if (gen != generation) return
+    }
+
+    private fun runOnExecutor(block: () -> Unit) {
+        try {
+            executor.execute(block)
+        } catch (_: RejectedExecutionException) {
+            // Activity destroyed.
         }
     }
 
@@ -612,16 +663,15 @@ class ViewerActivity : Activity() {
         val item = items.getOrNull(position) ?: return
         val wantFull = position == pager.currentItem
         if (pageBitmaps[position] != null && (!wantFull || position in fullLoaded)) return
+        if (position in loading) return
+        loading.add(position)
         holder.progress.visibility = View.VISIBLE
         holder.error.visibility = View.GONE
         val gen = generation
-        executor.execute {
+        runOnExecutor {
             var result: DecodedResult? = null
             var errorText: String? = null
             try {
-                if (wantFull && !HeicNative.libraryLoaded && item.isHeicFamily) {
-                    // decodeFull names this precisely for HEIC.
-                }
                 result = ImageDecoder.decodeFull(
                     applicationContext, item.uri, item.mime, native,
                     if (wantFull) HeicNative.DEFAULT_MAX_DIM else 512,
@@ -638,6 +688,7 @@ class ViewerActivity : Activity() {
             val res = result
             val err = errorText
             runOnUiThread {
+                loading.remove(position)
                 if (gen != generation) {
                     res?.bitmap?.recycle()
                     return@runOnUiThread
@@ -658,7 +709,10 @@ class ViewerActivity : Activity() {
                     )
                     currentHolder.error.visibility = View.GONE
                     if (old != null && old !== res.bitmap && old !in protectedBitmaps) old.recycle()
-                    if (position == pager.currentItem) updateChromeForCurrent()
+                    if (position == pager.currentItem) {
+                        updateChromeForCurrent()
+                        if (infoPanel.visibility == View.VISIBLE) refreshInfo()
+                    }
                 } else {
                     currentHolder.error.text = err ?: getString(R.string.decode_failed)
                     currentHolder.error.visibility = View.VISIBLE
@@ -683,7 +737,7 @@ class ViewerActivity : Activity() {
         dateView.text = if (item.dateMs > 0) fullDateLabelOf(item.dateMs) else ""
         val fav = repository.isFavorite(item.uri)
         favoriteButton.text = if (fav) "♥" else "♡"
-        favoriteButton.setTextColor(if (fav) 0xFFFF3B30.toInt() else Color.WHITE)
+        favoriteButton.setTextColor(if (fav) Ui.favorite else Color.WHITE)
         favoriteButton.contentDescription =
             getString(if (fav) R.string.favorite_remove else R.string.favorite_add)
         val hasPhoto = currentBitmap() != null
@@ -728,8 +782,9 @@ class ViewerActivity : Activity() {
         infoText.text = getString(R.string.loading)
         val gen = generation
         val pos = pager.currentItem
-        executor.execute {
-            val info = pageInfos[pos]
+        // Snapshot on the UI thread: the maps are plain and written here (review L15).
+        val info = pageInfos[pos]
+        runOnExecutor {
             val exif = runCatching { ImageDecoder.readExifBasics(applicationContext, item.uri) }
                 .getOrDefault(emptyMap())
             val lines = mutableListOf<String>()
@@ -744,7 +799,7 @@ class ViewerActivity : Activity() {
             } else if (item.width > 0 && item.height > 0) {
                 lines.add(getString(R.string.info_original, item.width, item.height))
             }
-            lines.add(getString(R.string.info_format))
+            lines.add(getString(R.string.info_format, info?.formatLabel ?: item.formatLabel))
             lines.add(getString(R.string.info_orientation))
             if (exif.isNotEmpty()) {
                 lines.add(getString(R.string.info_exif_heading))
@@ -789,11 +844,12 @@ class ViewerActivity : Activity() {
                 // Fall through to direct delete.
             }
         }
-        executor.execute {
+        runOnExecutor {
             val ok = repository.deleteDirect(item.uri)
             runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
                 if (ok) {
-                    removeCurrentFromList()
+                    removeFromList(item.uri)
                 } else {
                     Toast.makeText(this, getString(R.string.delete_failed), Toast.LENGTH_LONG).show()
                 }
@@ -801,25 +857,30 @@ class ViewerActivity : Activity() {
         }
     }
 
-    private fun removeCurrentFromList() {
-        val pos = pager.currentItem
-        val bmp = pageBitmaps.remove(pos)
-        if (bmp != null && bmp !in protectedBitmaps) bmp.recycle()
-        pageInfos.remove(pos)
-        fullLoaded.remove(pos)
-        if (pos in items.indices) items.removeAt(pos)
+    /**
+     * Removes [uri] from the queue and rebuilds every pager page from
+     * scratch (all positions shift).  Previously the holders were cleared
+     * while the old page views stayed attached, so `ensurePages` never
+     * recreated them and the pager went blank (review H1).
+     */
+    private fun removeFromList(uri: Uri) {
+        val index = items.indexOfFirst { it.uri == uri }
+        if (index < 0) {
+            Toast.makeText(this, getString(R.string.delete_done), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val wasCurrent = index == pager.currentItem
+        items.removeAt(index)
+        generation++
+        pager.clearPages()
+        for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
+        pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear()
         if (items.isEmpty()) {
             finish()
             return
         }
         pager.pageCount = items.size
-        pager.currentItem = pos.coerceAtMost(items.lastIndex)
-        // Rebuild all page holders: positions shifted by the removal.
-        val stale = pageHolders.keys.toList()
-        for (p in stale) {
-            val holder = pageHolders.remove(p)
-            holder?.zoom?.setPhoto(null)
-        }
+        pager.currentItem = if (wasCurrent) index.coerceAtMost(items.lastIndex) else pager.currentItem
         pager.ensurePages()
         onPageChanged(pager.currentItem)
         Toast.makeText(this, getString(R.string.delete_done), Toast.LENGTH_SHORT).show()
@@ -829,7 +890,7 @@ class ViewerActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_DELETE_MEDIA && resultCode == RESULT_OK) {
-            removeCurrentFromList()
+            currentItem()?.let { removeFromList(it.uri) }
         }
     }
 
@@ -923,11 +984,13 @@ class ViewerActivity : Activity() {
 
     private fun shareAs(bitmap: Bitmap, format: Bitmap.CompressFormat, quality: Int, extension: String, mime: String) {
         protectedBitmaps.add(bitmap)
-        executor.execute {
+        runOnExecutor {
             var uri: Uri? = null
             try {
                 val dir = ShareCacheProvider.sharedDir(this)
-                val file = File(dir, "shared.$extension")
+                // Unique name: a fixed shared.png would overwrite a previous
+                // share a receiver may still be reading (review L16).
+                val file = File(dir, "shared-${System.currentTimeMillis()}.$extension")
                 FileOutputStream(file).use { out -> check(bitmap.compress(format, quality, out)) }
                 uri = ShareCacheProvider.uriFor(this, file)
             } catch (_: Exception) {
@@ -965,7 +1028,7 @@ class ViewerActivity : Activity() {
         val baseName = (currentItem()?.name ?: "photo")
             .substringBeforeLast('.').ifBlank { "photo" }
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
-        executor.execute {
+        runOnExecutor {
             var savedName: String? = null
             try {
                 savedName = if (Build.VERSION.SDK_INT >= 29) {
@@ -990,6 +1053,11 @@ class ViewerActivity : Activity() {
         }
     }
 
+    /**
+     * Writes a PNG into Pictures/OpenCodecs.  IS_PENDING is cleared only
+     * after the write succeeds; on any failure the pending row is deleted
+     * so a partial/empty image is never published (review H2/M2).
+     */
     private fun saveViaMediaStore(bitmap: Bitmap, fileName: String): String {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
@@ -999,15 +1067,18 @@ class ViewerActivity : Activity() {
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("MediaStore insert failed")
+        var written = false
         try {
             contentResolver.openOutputStream(uri)?.use { out ->
-                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+                written = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
             } ?: throw IllegalStateException("MediaStore output stream unavailable")
-        } finally {
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            runCatching { contentResolver.update(uri, values, null, null) }
+            if (!written) throw IllegalStateException("PNG compression failed")
+        } catch (e: Exception) {
+            runCatching { contentResolver.delete(uri, null, null) }
+            throw e
         }
+        val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+        contentResolver.update(uri, done, null, null)
         return fileName
     }
 
@@ -1024,7 +1095,7 @@ class ViewerActivity : Activity() {
     private fun setWallpaper() {
         val bitmap = currentBitmap() ?: return
         protectedBitmaps.add(bitmap)
-        executor.execute {
+        runOnExecutor {
             var ok = true
             try {
                 WallpaperManager.getInstance(this).setBitmap(bitmap)
@@ -1052,6 +1123,7 @@ class ViewerActivity : Activity() {
     companion object {
         const val EXTRA_URIS = "org.opencodecs.ocphotos.URIS"
         const val EXTRA_INDEX = "org.opencodecs.ocphotos.INDEX"
+        const val EXTRA_QUEUE_STAMP = "org.opencodecs.ocphotos.QUEUE_STAMP"
         private const val REQUEST_WRITE_STORAGE = 1002
         private const val REQUEST_DELETE_MEDIA = 3001
     }
