@@ -25,6 +25,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
@@ -281,11 +282,14 @@ class ViewerActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var repository: PhotoRepository
+    private lateinit var thumbLoader: ThumbLoader
 
     private lateinit var rootView: FrameLayout
     private lateinit var pager: PagerLayout
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
+    private lateinit var strip: HorizontalScrollView
+    private lateinit var stripRow: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var dateView: TextView
     private lateinit var statusView: TextView
@@ -325,6 +329,7 @@ class ViewerActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         repository = PhotoRepository(applicationContext)
+        thumbLoader = ThumbLoader(applicationContext, native)
         buildUi()
         val uris = intent?.getStringArrayListExtra(EXTRA_URIS)
         val stamp = intent?.getLongExtra(EXTRA_QUEUE_STAMP, 0L) ?: 0L
@@ -353,6 +358,7 @@ class ViewerActivity : Activity() {
         stopSlideshow()
         generation++
         executor.shutdownNow()
+        if (::thumbLoader.isInitialized) thumbLoader.shutdown()
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
         pageBitmaps.clear()
         super.onDestroy()
@@ -468,12 +474,22 @@ class ViewerActivity : Activity() {
         bottomRow.addView(toolbarButton(getString(R.string.info)) { toggleInfo() })
         bottomRow.addView(toolbarButton(getString(R.string.delete)) { confirmDeleteCurrent() })
         bottomRow.addView(toolbarButton(getString(R.string.more)) { showMoreMenu() })
-        bottomBar = LinearLayout(this).apply {
+        stripRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(2), dp(8), dp(6))
+        }
+        strip = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            contentDescription = getString(R.string.thumbnail_strip)
+            addView(stripRow)
+        }
+        bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xAA000000.toInt())
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
             )
+            addView(strip)
             addView(HorizontalScrollView(this@ViewerActivity).apply { addView(bottomRow) })
         }
         Ui.padForBars(bottomBar, padBottom = true)
@@ -507,9 +523,79 @@ class ViewerActivity : Activity() {
 
     private fun toggleChrome() {
         chromeVisible = !chromeVisible
-        topBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
-        bottomBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+        if (chromeVisible) {
+            topBar.visibility = View.VISIBLE
+            bottomBar.visibility = View.VISIBLE
+        }
+        val tv = if (chromeVisible) 0f else -dp(36).toFloat()
+        val bv = if (chromeVisible) 0f else dp(36).toFloat()
+        topBar.animate().alpha(if (chromeVisible) 1f else 0f)
+            .translationY(tv).setDuration(220).setInterpolator(Ui.ease())
+            .withEndAction { if (!chromeVisible) topBar.visibility = View.GONE }.start()
+        bottomBar.animate().alpha(if (chromeVisible) 1f else 0f)
+            .translationY(bv).setDuration(220).setInterpolator(Ui.ease())
+            .withEndAction { if (!chromeVisible) bottomBar.visibility = View.GONE }.start()
         if (!chromeVisible) infoPanel.visibility = View.GONE
+    }
+
+    /**
+     * Rebuilds the thumbnail filmstrip: one small rounded thumb per queue
+     * item, the current one ringed with the accent colour.  Rebuilt only
+     * when the queue changes (not on every page change).
+     */
+    private fun refreshStrip() {
+        if (!::stripRow.isInitialized) return
+        stripRow.removeAllViews()
+        val size = dp(44)
+        for ((index, item) in items.withIndex()) {
+            val holder = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(size, size)
+                    .apply { marginEnd = dp(4) }
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                background = Ui.rounded(
+                    this@ViewerActivity,
+                    if (index == pager.currentItem) Ui.accent else Color.TRANSPARENT,
+                    8f,
+                )
+                contentDescription = getString(R.string.open_recent, item.name)
+                setOnClickListener {
+                    if (index != pager.currentItem) pager.jumpTo(index)
+                }
+            }
+            val image = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(Ui.cellPlaceholder(this@ViewerActivity))
+                roundClip(6f)
+            }
+            holder.addView(image)
+            stripRow.addView(holder)
+            thumbLoader.into(image, item, 96)
+        }
+        // Keep the active thumb in view.
+        strip.post {
+            stripRow.getChildAt(pager.currentItem)?.let { child ->
+                strip.smoothScrollTo((child.left - strip.width / 2 + child.width / 2).coerceAtLeast(0), 0)
+            }
+        }
+    }
+
+    /** Ring + scroll the strip to follow the pager without rebuilding it. */
+    private fun syncStripSelection() {
+        if (!::stripRow.isInitialized) return
+        for ((index, child) in (0 until stripRow.childCount).withIndex()) {
+            child as? FrameLayout ?: continue
+            child.background = Ui.rounded(
+                this, if (index == pager.currentItem) Ui.accent else Color.TRANSPARENT, 8f,
+            )
+        }
+        strip.post {
+            stripRow.getChildAt(pager.currentItem)?.let { child ->
+                strip.smoothScrollTo((child.left - strip.width / 2 + child.width / 2).coerceAtLeast(0), 0)
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -593,6 +679,7 @@ class ViewerActivity : Activity() {
         pager.currentItem = index.coerceIn(0, items.lastIndex)
         pager.ensurePages()
         onPageChanged(pager.currentItem)
+        refreshStrip()
         // Guard against an immediate handoff being superseded.
         if (gen != generation) return
     }
@@ -705,6 +792,13 @@ class ViewerActivity : Activity() {
                     pageInfos[position] = res
                     if (wantFull) fullLoaded.add(position)
                     currentHolder.zoom.setPhoto(res.bitmap)
+                    // iOS-style soft appear: the decoded photo fades and
+                    // settles in instead of popping.
+                    currentHolder.zoom.alpha = 0f
+                    currentHolder.zoom.scaleX = 0.985f
+                    currentHolder.zoom.scaleY = 0.985f
+                    currentHolder.zoom.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                        .setDuration(240).setInterpolator(Ui.ease()).start()
                     currentHolder.zoom.contentDescription = getString(
                         R.string.image_description_dims, res.bitmap.width, res.bitmap.height,
                     )
@@ -727,6 +821,7 @@ class ViewerActivity : Activity() {
         updateChromeForCurrent()
         loadPage(position)
         if (infoPanel.visibility == View.VISIBLE) refreshInfo()
+        syncStripSelection()
     }
 
     private fun currentItem(): PhotoItem? = items.getOrNull(pager.currentItem)
@@ -884,6 +979,7 @@ class ViewerActivity : Activity() {
         pager.currentItem = if (wasCurrent) index.coerceAtMost(items.lastIndex) else pager.currentItem
         pager.ensurePages()
         onPageChanged(pager.currentItem)
+        refreshStrip()
         Toast.makeText(this, getString(R.string.delete_done), Toast.LENGTH_SHORT).show()
     }
 

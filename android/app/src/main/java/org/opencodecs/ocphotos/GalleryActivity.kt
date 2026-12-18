@@ -89,6 +89,13 @@ class GalleryActivity : Activity() {
     private var filterMonth: String? = null
     private var searchQuery = ""
 
+    /** Sliding selection indicator behind the Years/Months/All pill. */
+    private lateinit var segmentTrack: android.widget.FrameLayout
+    private lateinit var segmentIndicator: View
+
+    /** True while a segment change crossfades the grid (suppresses re-entry). */
+    private var switchingSegment = false
+
     private var densityScale = 1f
     private val pinchDetector by lazy {
         ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -198,12 +205,27 @@ class GalleryActivity : Activity() {
             setPadding(dp(16), dp(2), dp(16), dp(8))
             gravity = Gravity.CENTER
         }
-        segYears = segmentButton(getString(R.string.seg_years)) { segment = Segment.YEARS; rebuildRows() }
-        segMonths = segmentButton(getString(R.string.seg_months)) { segment = Segment.MONTHS; rebuildRows() }
-        segAll = segmentButton(getString(R.string.seg_all)) { segment = Segment.ALL; rebuildRows() }
-        segmentRow.addView(segYears)
-        segmentRow.addView(segMonths)
-        segmentRow.addView(segAll)
+        segmentTrack = android.widget.FrameLayout(this).apply {
+            background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 18f)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        segmentIndicator = View(this).apply {
+            background = Ui.rounded(this@GalleryActivity, Ui.bar(this@GalleryActivity), 15f)
+            if (Build.VERSION.SDK_INT >= 21) elevation = dp(1).toFloat()
+        }
+        val segmentButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        segYears = segmentButton(getString(R.string.seg_years)) { setSegment(Segment.YEARS) }
+        segMonths = segmentButton(getString(R.string.seg_months)) { setSegment(Segment.MONTHS) }
+        segAll = segmentButton(getString(R.string.seg_all)) { setSegment(Segment.ALL) }
+        segmentButtons.addView(segYears)
+        segmentButtons.addView(segMonths)
+        segmentButtons.addView(segAll)
+        segmentTrack.addView(segmentIndicator, android.widget.FrameLayout.LayoutParams(0, 0))
+        segmentTrack.addView(segmentButtons)
+        segmentRow.addView(segmentTrack)
         root.addView(segmentRow)
 
         albumBar = LinearLayout(this).apply {
@@ -394,11 +416,67 @@ class GalleryActivity : Activity() {
         minHeight = dp(32)
         minWidth = dp(68)
         setPadding(dp(14), 0, dp(14), 0)
-        background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 16f)
+        setBackgroundColor(Color.TRANSPARENT)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { marginEnd = dp(8) }
+        )
         setOnClickListener { onClick() }
+    }
+
+    /** iOS-style segment switch: crossfade the grid and slide the pill. */
+    private fun setSegment(newSegment: Segment) {
+        if (segment == newSegment && tab == Tab.LIBRARY) return
+        segment = newSegment
+        if (tab != Tab.LIBRARY) { rebuildRows(); return }
+        if (!switchingSegment) {
+            switchingSegment = true
+            listView.animate().alpha(0f).setDuration(90).withEndAction {
+                rebuildRows()
+                listView.animate().alpha(1f).setDuration(180)
+                    .setInterpolator(Ui.ease()).withEndAction { switchingSegment = false }.start()
+            }.start()
+        } else {
+            rebuildRows()
+        }
+        slideSegmentIndicator()
+    }
+
+    /** Animates the white pill under the selected segment button. */
+    private fun slideSegmentIndicator() {
+        if (!::segmentIndicator.isInitialized) return
+        val selected = when (segment) {
+            Segment.YEARS -> segYears
+            Segment.MONTHS -> segMonths
+            Segment.ALL -> segAll
+        }
+        if (selected.width == 0) {
+            selected.post { slideSegmentIndicator() }
+            return
+        }
+        val targetX = selected.left.toFloat()
+        val targetW = selected.width
+        val lp = segmentIndicator.layoutParams as android.widget.FrameLayout.LayoutParams
+        val startX = lp.leftMargin.toFloat()
+        val startW = lp.width
+        if (lp.width == 0) {
+            lp.leftMargin = selected.left
+            lp.width = targetW
+            lp.height = selected.height
+            lp.topMargin = selected.top
+            segmentIndicator.layoutParams = lp
+            return
+        }
+        android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 260
+            interpolator = Ui.spring()
+            addUpdateListener { animator ->
+                val f = animator.animatedValue as Float
+                lp.leftMargin = (startX + (targetX - startX) * f).toInt()
+                lp.width = (startW + (targetW - startW) * f).toInt()
+                segmentIndicator.layoutParams = lp
+            }
+            start()
+        }
     }
 
     private fun tabButton(labelRes: Int, onClick: () -> Unit): LinearLayout = LinearLayout(this).apply {
@@ -408,22 +486,26 @@ class GalleryActivity : Activity() {
         contentDescription = getString(labelRes)
         val icon = TextView(this@GalleryActivity).apply {
             text = when (labelRes) {
-                R.string.tab_library -> "❖"
-                R.string.tab_albums -> "▤"
+                R.string.tab_library -> "◉"
+                R.string.tab_albums -> "▦"
                 else -> "⌕"
             }
-            textSize = 19f
+            textSize = 21f
             gravity = Gravity.CENTER
+            includeFontPadding = false
         }
         val label = TextView(this@GalleryActivity).apply {
             text = getString(labelRes)
             textSize = 10f
             gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(0, dp(2), 0, 0)
         }
         icon.tag = "icon"
         label.tag = "label"
         addView(icon)
         addView(label)
+        Ui.pressFeedback(this)
         setOnClickListener { onClick() }
     }
 
@@ -444,9 +526,14 @@ class GalleryActivity : Activity() {
     private fun dp(value: Int): Int = Ui.dp(this, value)
 
     private fun switchTab(newTab: Tab) {
+        if (tab == newTab) return
         tab = newTab
         if (tab == Tab.ALBUMS) exitSelectionQuiet()
-        rebuildRows()
+        // iOS crossfades between the Library, Albums and Search screens.
+        listView.animate().alpha(0f).setDuration(90).withEndAction {
+            rebuildRows()
+            listView.animate().alpha(1f).setDuration(180).setInterpolator(Ui.ease()).start()
+        }.start()
     }
 
     // ------------------------------------------------------------------
@@ -659,19 +746,23 @@ class GalleryActivity : Activity() {
             for ((button, seg) in pairs) {
                 val selected = segment == seg && tab == Tab.LIBRARY
                 button.setTextColor(if (selected) Ui.text(this) else accentColor)
-                button.background = Ui.rounded(
-                    this,
-                    if (selected) Ui.bar(this) else Ui.pillTrack(this),
-                    16f,
-                )
             }
+            if (tab == Tab.LIBRARY) slideSegmentIndicator()
         }
         if (::tabLibrary.isInitialized) {
             for ((button, t) in listOf(tabLibrary to Tab.LIBRARY, tabAlbums to Tab.ALBUMS, tabSearch to Tab.SEARCH)) {
                 val icon = button.findViewWithTag<TextView>("icon")
                 val label = button.findViewWithTag<TextView>("label")
-                icon.setTextColor(if (tab == t) accentColor else subColor)
-                label.setTextColor(if (tab == t) accentColor else subColor)
+                val selected = tab == t
+                val color = if (selected) accentColor else subColor
+                icon.setTextColor(color)
+                label.setTextColor(color)
+                // iOS springs the active glyph slightly larger.
+                val target = if (selected) 1.12f else 1f
+                if (icon.scaleX != target) {
+                    icon.animate().scaleX(target).scaleY(target).setDuration(220)
+                        .setInterpolator(Ui.spring()).start()
+                }
             }
         }
         val filterText = buildString {
@@ -779,8 +870,11 @@ class GalleryActivity : Activity() {
         }
 
         private fun newPhotoCell(cellPx: Int): FrameLayout {
+            val gap = Ui.gridGap(this@GalleryActivity)
             val cell = FrameLayout(this@GalleryActivity).apply {
-                layoutParams = LinearLayout.LayoutParams(0, cellPx, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, cellPx, 1f).apply {
+                    marginStart = gap / 2; marginEnd = gap / 2
+                }
                 setBackgroundColor(placeholderColor)
                 clipToOutline = true
             }
@@ -827,13 +921,35 @@ class GalleryActivity : Activity() {
                 return
             }
             cell.visibility = View.VISIBLE
+            // iOS checkmark selection: dim + scale the tile while selected.
+            val selected = item.uri.toString() in selectedUris
+            cell.animate().cancel()
+            if (selectionMode) {
+                cell.alpha = if (selected) 0.7f else 1f
+                cell.scaleX = if (selected) 0.92f else 1f
+                cell.scaleY = if (selected) 0.92f else 1f
+            } else {
+                cell.alpha = 1f
+                cell.scaleX = 1f
+                cell.scaleY = 1f
+            }
             image.contentDescription = getString(R.string.photo_cell_description, item.name)
             thumbLoader.into(image, item, cellPx.coerceAtMost(512))
             fav.visibility = if (item.uri.toString() in favorites) View.VISIBLE else View.GONE
-            val selected = item.uri.toString() in selectedUris
             check.visibility = if (selectionMode && selected) View.VISIBLE else View.GONE
             cell.setOnClickListener {
-                if (selectionMode) toggleSelect(item) else openPhoto(item)
+                if (selectionMode) {
+                    toggleSelect(item)
+                    if (selectedUris.isNotEmpty()) {
+                        val nowSelected = item.uri.toString() in selectedUris
+                        cell.animate().alpha(if (nowSelected) 0.7f else 1f)
+                            .scaleX(if (nowSelected) 0.92f else 1f)
+                            .scaleY(if (nowSelected) 0.92f else 1f)
+                            .setDuration(160).setInterpolator(Ui.spring()).start()
+                    }
+                } else {
+                    openPhoto(item)
+                }
             }
             cell.setOnLongClickListener {
                 if (!selectionMode) enterSelection(item)

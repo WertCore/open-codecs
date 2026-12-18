@@ -122,7 +122,14 @@ class ThumbLoader(
             waiters.remove(key)?.mapNotNull { it.get() } ?: emptyList()
         }
         if (bitmap == null) return
-        for (view in targets) if (view.getTag(R.id.thumb_key) == key) view.setImageBitmap(bitmap)
+        for (view in targets) {
+            if (view.getTag(R.id.thumb_key) != key) continue
+            view.setImageBitmap(bitmap)
+            // iOS-style soft appear instead of a hard pop-in.
+            view.alpha = 0f
+            view.animate().alpha(1f).setDuration(160)
+                .setInterpolator(Ui.ease()).start()
+        }
     }
 
     private inner class ThumbTask(

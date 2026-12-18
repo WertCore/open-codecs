@@ -40,6 +40,41 @@ object Ui {
     fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).toInt()
 
+    /** iOS-like spring: quick, slightly overshooting ease-out. */
+    fun spring(): android.view.animation.Interpolator =
+        android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)
+
+    /** iOS standard ease for crossfades and chrome. */
+    fun ease(): android.view.animation.Interpolator =
+        android.view.animation.PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+
+    /** Press feedback: scale to 0.96 while held, spring back on release. */
+    fun pressFeedback(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN ->
+                    v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(90).start()
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(220)
+                        .setInterpolator(spring()).start()
+            }
+            false
+        }
+    }
+
+    /** Crossfade [view]'s content in after it has been rebuilt. */
+    fun crossfadeIn(view: View, duration: Long = 180) {
+        view.alpha = 0f
+        view.animate().alpha(1f).setDuration(duration).setInterpolator(ease()).start()
+    }
+
+    /**
+     * iOS-style photo grid gap: cells sit in a 2dp lattice instead of
+     * touching, so a dense library still reads as separate tiles.
+     */
+    fun gridGap(context: Context): Int = dp(context, 2)
+
     /** Solid rounded background. */
     fun rounded(context: Context, fill: Int, radiusDp: Float): GradientDrawable =
         GradientDrawable().apply {
