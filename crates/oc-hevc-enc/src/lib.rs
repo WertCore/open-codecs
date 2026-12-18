@@ -2,8 +2,10 @@
 //!
 //! Intra encoding (single pictures and the IDR frame of a sequence)
 //! plus inter prediction (`SequenceEncoder`): fractional-pel motion
-//! estimation, merge/skip, AMVP/MVD coding, per-CU mode decision, and
-//! an I-B-B-P GOP with bi-predictive B slices.
+//! estimation, merge/skip, AMVP/MVD coding, per-CU mode decision, an
+//! I-B-B-P GOP with bi-predictive B slices, and per-slice weighted
+//! prediction (luma gain/offset fitted by least squares, identity
+//! fallback) applied at the same 14-bit stage as the decoder.
 //! Parameter sets, slice header and
 //! CU/transform-tree syntax written with a CABAC encoder built from
 //! the same clause-9.3 tables the decoder uses.  Each transform unit
@@ -2367,6 +2369,196 @@ fn amvp_b(
     out
 }
 
+/// Least-squares gain/offset of `orig ~= gain*pred + offset` over
+/// sample pairs `(pred, orig)` in ordinary sample units.  Returns
+/// `None` when the fit is degenerate (constant prediction) or the
+/// gain falls outside the sane fade range (0.02..=2), so the caller
+/// falls back to the identity table.
+fn lsq_gain_offset(pairs: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let n = pairs.len() as f64;
+    if pairs.len() < 16 {
+        return None;
+    }
+    let (mut sa, mut so, mut saa, mut sao) = (0f64, 0f64, 0f64, 0f64);
+    for &(a, o) in pairs {
+        sa += a;
+        so += o;
+        saa += a * a;
+        sao += a * o;
+    }
+    let det = n * saa - sa * sa;
+    if det <= 0.0 {
+        return None;
+    }
+    let gain = (n * sao - sa * so) / det;
+    if !(0.02..=2.0).contains(&gain) {
+        return None;
+    }
+    Some((gain, (so - gain * sa) / n))
+}
+
+/// Builds the fitted table for one candidate denominator, or `None`
+/// when the quantized weight/offset leave the spec value ranges
+/// (weights and offsets are se(v) in -128..=127).
+fn fitted_table(denom: u32, gain: f64, offset: f64) -> Option<SliceWeights> {
+    let wt = (gain * (1u32 << denom) as f64).round() as i32;
+    let off = offset.round().clamp(-128.0, 127.0) as i32;
+    if !(-128..=127).contains(&wt) {
+        return None;
+    }
+    let mut t = SliceWeights::defaults_at(denom, 0);
+    t.luma = [[(wt, off)], [(wt, off)]];
+    Some(t)
+}
+
+/// Fits per-slice luma weights for a P slice from `(a14, orig)`
+/// pairs collected over the frame's motion-compensated luma.  Every
+/// denominator 0..=7 is tried with the LSQ gain quantized to it and
+/// scored with the exact weighted rounding; the best candidate is
+/// kept only when it beats the identity SSE by more than 10%, so
+/// near-identity content signals the denom-0 defaults (flags clear)
+/// and reconstructs exactly as the unweighted encoder did.  Chroma
+/// always keeps its default entry.
+fn fit_single_weights(pairs: &[(i32, i32)]) -> SliceWeights {
+    let identity_sse: u64 = pairs
+        .iter()
+        .map(|&(a, o)| {
+            let d = mc_round14(a) - o;
+            (d * d) as u64
+        })
+        .sum();
+    if identity_sse == 0 || pairs.len() < 16 {
+        return SliceWeights::identity();
+    }
+    let pts: Vec<(f64, f64)> = pairs.iter().map(|&(a, o)| (a as f64 / 64.0, o as f64)).collect();
+    let Some((gain, offset)) = lsq_gain_offset(&pts) else {
+        return SliceWeights::identity();
+    };
+    let mut best: Option<(u64, SliceWeights)> = None;
+    for denom in 0..=7u32 {
+        let Some(t) = fitted_table(denom, gain, offset) else { continue };
+        if t.is_default() {
+            continue;
+        }
+        let (w, off) = t.luma[0][0];
+        let sse: u64 = pairs
+            .iter()
+            .map(|&(a, o)| {
+                let d = weighted_single14(a, (w, off), denom) - o;
+                (d * d) as u64
+            })
+            .sum();
+        if best.as_ref().map_or(true, |(bs, _)| sse < *bs) {
+            best = Some((sse, t));
+        }
+    }
+    match best {
+        Some((sse, t)) if sse * 10 < identity_sse * 9 => t,
+        _ => SliceWeights::identity(),
+    }
+}
+
+/// As `fit_single_weights`, for a B slice: pairs are `(a14, b14,
+/// orig)` and the fitted `(weight, offset)` is applied symmetrically
+/// to both lists, so bi-prediction sees gain `wt/2^denom` and offset
+/// `off`, and single-list CUs see the same gain/offset on whichever
+/// list they use.  Scored with the exact bi-predictive rounding
+/// against the unweighted average.
+fn fit_bi_weights(pairs: &[(i32, i32, i32)]) -> SliceWeights {
+    let identity_sse: u64 = pairs
+        .iter()
+        .map(|&(a, b, o)| {
+            let d = ((a + b + 64) >> 7).clamp(0, 255) - o;
+            (d * d) as u64
+        })
+        .sum();
+    if identity_sse == 0 || pairs.len() < 16 {
+        return SliceWeights::identity();
+    }
+    let pts: Vec<(f64, f64)> = pairs
+        .iter()
+        .map(|&(a, b, o)| ((a + b) as f64 / 128.0, o as f64))
+        .collect();
+    let Some((gain, offset)) = lsq_gain_offset(&pts) else {
+        return SliceWeights::identity();
+    };
+    let mut best: Option<(u64, SliceWeights)> = None;
+    for denom in 0..=7u32 {
+        let Some(t) = fitted_table(denom, gain, offset) else { continue };
+        if t.is_default() {
+            continue;
+        }
+        let (w, off) = t.luma[0][0];
+        let sse: u64 = pairs
+            .iter()
+            .map(|&(a, b, o)| {
+                let d = weighted_bi14(a, b, (w, off), (w, off), denom) - o;
+                (d * d) as u64
+            })
+            .sum();
+        if best.as_ref().map_or(true, |(bs, _)| sse < *bs) {
+            best = Some((sse, t));
+        }
+    }
+    match best {
+        Some((sse, t)) if sse * 10 < identity_sse * 9 => t,
+        _ => SliceWeights::identity(),
+    }
+}
+
+/// Collects luma `(pred14, orig)` pairs for a P slice by running
+/// motion estimation once per 64x64 CU (unweighted, as the search
+/// itself is gain-insensitive) and fitting the slice weights.
+fn fit_p_slice_weights(orig: &[(&[u8], usize); 3], refpic: &RefPic, w: usize, h: usize) -> SliceWeights {
+    let (src, stride) = orig[0];
+    let mut pairs: Vec<(i32, i32)> = Vec::with_capacity(w * h);
+    for cty in 0..h / 64 {
+        for ctx_ in 0..w / 64 {
+            let (x0, y0) = (ctx_ * 64, cty * 64);
+            let (mvx, mvy, _) = estimate_motion(orig, refpic, x0, y0);
+            let pred = mc_plane14(refpic, 0, x0, y0, 64, 64, [mvx, mvy]);
+            for j in 0..64 {
+                for i in 0..64 {
+                    pairs.push((pred[j * 64 + i], src[(y0 + j) * stride + x0 + i] as i32));
+                }
+            }
+        }
+    }
+    fit_single_weights(&pairs)
+}
+
+/// As `fit_p_slice_weights` for a B slice, pairing both lists'
+/// predictions under their per-list motion estimates.
+fn fit_b_slice_weights(
+    orig: &[(&[u8], usize); 3],
+    ref_l0: &RefPic,
+    ref_l1: &RefPic,
+    w: usize,
+    h: usize,
+) -> SliceWeights {
+    let (src, stride) = orig[0];
+    let mut pairs: Vec<(i32, i32, i32)> = Vec::with_capacity(w * h);
+    for cty in 0..h / 64 {
+        for ctx_ in 0..w / 64 {
+            let (x0, y0) = (ctx_ * 64, cty * 64);
+            let (mv0x, mv0y, _) = estimate_motion(orig, ref_l0, x0, y0);
+            let (mv1x, mv1y, _) = estimate_motion(orig, ref_l1, x0, y0);
+            let pa = mc_plane14(ref_l0, 0, x0, y0, 64, 64, [mv0x, mv0y]);
+            let pb = mc_plane14(ref_l1, 0, x0, y0, 64, 64, [mv1x, mv1y]);
+            for j in 0..64 {
+                for i in 0..64 {
+                    pairs.push((
+                        pa[j * 64 + i],
+                        pb[j * 64 + i],
+                        src[(y0 + j) * stride + x0 + i] as i32,
+                    ));
+                }
+            }
+        }
+    }
+    fit_bi_weights(&pairs)
+}
+
 /// P slice payload for one picture: the previous anchor reconstruction
 /// is the single reference (short-term RPS naming its POC distance).
 /// Per 64x64 CU the encoder picks intra (best MPM candidate) or inter
@@ -2374,6 +2566,13 @@ fn amvp_b(
 /// AMVP) by SAD, then codes residuals through the same TU machinery as
 /// the IDR slice.
 fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &RefPic) -> (Vec<u8>, RefPic) {
+    let (w, h) = (cfg.width as usize, cfg.height as usize);
+    let orig = orig_planes(yuv, w, h);
+    let wp = if cfg.weighted {
+        fit_p_slice_weights(&orig, refpic, w, h)
+    } else {
+        SliceWeights::identity()
+    };
     let mut hw = BitWriter::new();
     hw.flag(true); // first_slice_segment_in_pic_flag
     // no_output_of_prior_pics_flag is absent: TRAIL_R is not an IRAP NAL.
@@ -2389,16 +2588,14 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
     hw.flag(true); // used_by_curr_pic_s0_flag[0]
     hw.flag(false); // num_ref_idx_active_override_flag
     if cfg.weighted {
-        write_pred_weight_table(&mut hw, false, &SliceWeights::identity());
+        write_pred_weight_table(&mut hw, false, &wp);
     }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
     hw.align_one();
     let header = hw.into_bytes();
 
-    let (w, h) = (cfg.width as usize, cfg.height as usize);
     let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
-    let orig = orig_planes(yuv, w, h);
     let mut models = init_contexts(1, cfg.qp);
     let mut enc = CabacEncoder::new(&mut models);
     let invs = tu_invs();
@@ -2412,13 +2609,17 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
 
             let cands = mpm_candidates(&pic, x0, y0);
             let (mode, midx, intra_sad) = choose_mode(&mut pic, &orig, x0, y0, &cands);
-            let (mvx, mvy, inter_sad) = estimate_motion(&orig, refpic, x0, y0);
+            let (mvx, mvy, _raw_sad) = estimate_motion(&orig, refpic, x0, y0);
+            // Rescore the MV winner and merge candidates under the
+            // fitted weights so the mode decision compares the
+            // predictions the decoder will actually form.
+            let inter_sad = block_sad_frac_w(&orig, refpic, x0, y0, [mvx, mvy], &wp);
             let merge_list = merge_candidates_p(&pic, x0, y0, w);
             let (merge_idx, merge_sad) = merge_list
                 .iter()
                 .enumerate()
                 .map(|(i, m)| {
-                    let sad = block_sad_frac(&orig, refpic, x0, y0, [m.mv[0][0] as i32, m.mv[0][1] as i32]);
+                    let sad = block_sad_frac_w(&orig, refpic, x0, y0, [m.mv[0][0] as i32, m.mv[0][1] as i32], &wp);
                     (i, sad)
                 })
                 .min_by_key(|&(_, sad)| sad)
@@ -2432,7 +2633,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                 // reconstruction the trial applied is then already final.
                 let mmv = merge_list[merge_idx].mv[0];
                 let (mmvx, mmvy) = (mmv[0] as i32, mmv[1] as i32);
-                let mpred = Pred::Inter(InterPred::l0([mmvx, mmvy]));
+                let mpred = Pred::Inter(InterPred::l0([mmvx, mmvy]).with_weights(wp));
                 let lambda = split_lambda(cfg);
                 let mut trees: Vec<TuTree> = Vec::with_capacity(4);
                 for tu in 0..4 {
@@ -2505,7 +2706,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                     },
                 );
                 pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTER, 6);
-                (Pred::Inter(InterPred::l0([mvx, mvy])), Some([refpic, refpic]), true)
+                (Pred::Inter(InterPred::l0([mvx, mvy]).with_weights(wp)), Some([refpic, refpic]), true)
             } else {
                 enc.encode_bin(PRED_MODE, 1); // intra
                 enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
@@ -2602,6 +2803,13 @@ fn slice_nal_b(
     ref_l1: &RefPic,
 ) -> (Vec<u8>, RefPic) {
     let refs = [ref_l0, ref_l1];
+    let (w, h) = (cfg.width as usize, cfg.height as usize);
+    let orig = orig_planes(yuv, w, h);
+    let wp = if cfg.weighted {
+        fit_b_slice_weights(&orig, ref_l0, ref_l1, w, h)
+    } else {
+        SliceWeights::identity()
+    };
     let mut hw = BitWriter::new();
     hw.flag(true); // first_slice_segment_in_pic_flag
     hw.ue(0); // slice_pic_parameter_set_id
@@ -2617,16 +2825,14 @@ fn slice_nal_b(
     hw.flag(false); // num_ref_idx_active_override_flag
     hw.flag(false); // mvd_l1_zero_flag
     if cfg.weighted {
-        write_pred_weight_table(&mut hw, true, &SliceWeights::identity());
+        write_pred_weight_table(&mut hw, true, &wp);
     }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
     hw.align_one();
     let header = hw.into_bytes();
 
-    let (w, h) = (cfg.width as usize, cfg.height as usize);
     let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
-    let orig = orig_planes(yuv, w, h);
     let mut models = init_contexts(2, cfg.qp);
     let mut enc = CabacEncoder::new(&mut models);
     let invs = tu_invs();
@@ -2654,24 +2860,28 @@ fn slice_nal_b(
             let (merge_idx, merge_sad) = merge_list
                 .iter()
                 .enumerate()
-                .map(|(i, m)| (i, block_sad_gen(&orig, &refs, x0, y0, InterPred::from_motion(m))))
+                .map(|(i, m)| (i, block_sad_gen(&orig, &refs, x0, y0, InterPred::from_motion(m).with_weights(wp))))
                 .min_by_key(|&(_, sad)| sad)
                 .unwrap();
-            let (mv0x, mv0y, sad_l0) = estimate_motion(&orig, ref_l0, x0, y0);
-            let (mv1x, mv1y, sad_l1) = estimate_motion(&orig, ref_l1, x0, y0);
+            let (mv0x, mv0y, _) = estimate_motion(&orig, ref_l0, x0, y0);
+            let (mv1x, mv1y, _) = estimate_motion(&orig, ref_l1, x0, y0);
+            // Rescore single-list winners under the fitted weights
+            // (symmetric across lists, so one table serves both).
+            let sad_l0 = block_sad_frac_w(&orig, ref_l0, x0, y0, [mv0x, mv0y], &wp);
+            let sad_l1 = block_sad_frac_w(&orig, ref_l1, x0, y0, [mv1x, mv1y], &wp);
             // Bi candidate: independent ME per list, joint quarter
             // refinement of each vector against the other fixed.
             let (mut bmv0, mut bmv1) = ([mv0x, mv0y], [mv1x, mv1y]);
-            let mut bi_sad = block_sad_gen(&orig, &refs, x0, y0, InterPred::bi(bmv0, bmv1));
+            let mut bi_sad = block_sad_gen(&orig, &refs, x0, y0, InterPred::bi(bmv0, bmv1).with_weights(wp));
             for slot in 0..2 {
                 let base = if slot == 0 { bmv0 } else { bmv1 };
                 for dx in -2..=2i32 {
                     for dy in -2..=2i32 {
                         let cand = [base[0] + dx, base[1] + dy];
                         let trial = if slot == 0 {
-                            InterPred::bi(cand, bmv1)
+                            InterPred::bi(cand, bmv1).with_weights(wp)
                         } else {
-                            InterPred::bi(bmv0, cand)
+                            InterPred::bi(bmv0, cand).with_weights(wp)
                         };
                         let sad = block_sad_gen(&orig, &refs, x0, y0, trial);
                         if sad < bi_sad {
@@ -2703,7 +2913,7 @@ fn slice_nal_b(
             match choice {
                 BChoice::Merge(idx) => {
                     let cand = merge_list[idx];
-                    let ip = InterPred::from_motion(&cand);
+                    let ip = InterPred::from_motion(&cand).with_weights(wp);
                     let pred = Pred::Inter(ip);
                     let mut trees: Vec<TuTree> = Vec::with_capacity(4);
                     for tu in 0..4 {
@@ -2745,9 +2955,9 @@ fn slice_nal_b(
                 }
                 BChoice::L0(_) | BChoice::L1(_) | BChoice::Bi(..) => {
                     let (ip, used_lists): (InterPred, [bool; 2]) = match choice {
-                        BChoice::L0(m) => (InterPred::l0(m), [true, false]),
-                        BChoice::L1(m) => (InterPred::l1(m), [false, true]),
-                        BChoice::Bi(a, b) => (InterPred::bi(a, b), [true, true]),
+                        BChoice::L0(m) => (InterPred::l0(m).with_weights(wp), [true, false]),
+                        BChoice::L1(m) => (InterPred::l1(m).with_weights(wp), [false, true]),
+                        BChoice::Bi(a, b) => (InterPred::bi(a, b).with_weights(wp), [true, true]),
                         _ => unreachable!(),
                     };
                     let pred = Pred::Inter(ip);
@@ -3363,6 +3573,98 @@ mod tests {
         assert!(t.is_default());
         assert_eq!(t.weight_of(1, 2), (32, 0));
         assert!(SliceWeights::identity().is_default());
+    }
+
+    #[test]
+    fn gain_fit_recovers_synthetic_fade() {
+        // Spread samples under an exact gain/offset fade: the fit
+        // must recover both within quantization tolerance, for the
+        // single-list and the symmetric bi-predictive forms.
+        let mut single = Vec::new();
+        let mut bi = Vec::new();
+        for i in 0..4096i32 {
+            let s = 20 + (i * 37) % 220;
+            let a14 = s << 6;
+            let o1 = (0.65 * s as f64 + 8.0).round().clamp(0.0, 255.0) as i32;
+            single.push((a14, o1));
+            let o2 = (0.7 * s as f64 - 5.0).round().clamp(0.0, 255.0) as i32;
+            bi.push((a14, a14, o2));
+        }
+        let t = fit_single_weights(&single);
+        assert!(!t.is_default(), "fade fit must signal weights: {t:?}");
+        let (w, off) = t.luma[0][0];
+        let gain = w as f64 / (1u32 << t.luma_denom) as f64;
+        assert!((gain - 0.65).abs() < 0.02, "gain {gain}");
+        assert!((off - 8).abs() <= 2, "offset {off}");
+        // Chroma keeps defaults at the fitted denominator.
+        assert_eq!(t.weight_of(0, 1), (1i32 << t.luma_denom, 0));
+        let sse_w: i64 = single.iter().map(|&(a, o)| {
+            let d = weighted_single14(a, (w, off), t.luma_denom) as i64 - o as i64;
+            d * d
+        }).sum();
+        let sse_i: i64 = single.iter().map(|&(a, o)| {
+            let d = mc_round14(a) as i64 - o as i64;
+            d * d
+        }).sum();
+        assert!(sse_w * 2 < sse_i, "weighted sse {sse_w} vs identity {sse_i}");
+
+        let tb = fit_bi_weights(&bi);
+        assert!(!tb.is_default(), "bi fade fit must signal weights: {tb:?}");
+        assert_eq!(tb.luma[0][0], tb.luma[1][0], "bi fit is symmetric");
+        let (wb, offb) = tb.luma[0][0];
+        let gainb = wb as f64 / (1u32 << tb.luma_denom) as f64;
+        assert!((gainb - 0.7).abs() < 0.02, "bi gain {gainb}");
+        assert!((offb + 5).abs() <= 2, "bi offset {offb}");
+
+        // Identity content falls back to the denom-0 default table.
+        let flat: Vec<(i32, i32)> = (0..512i32).map(|i| (((20 + i % 200) << 6), 20 + i % 200)).collect();
+        assert_eq!(fit_single_weights(&flat), SliceWeights::identity());
+        let flat_bi: Vec<(i32, i32, i32)> = flat.iter().map(|&(a, o)| (a, a, o)).collect();
+        assert_eq!(fit_bi_weights(&flat_bi), SliceWeights::identity());
+    }
+
+    #[test]
+    fn weighted_fade_sequence_smaller_and_closer() {
+        // Frame 1 is frame 0 under a global 0.6 gain + 10 offset
+        // fade: weighted prediction should near-skip it, coding far
+        // fewer bytes and reconstructing closer than the unweighted
+        // residual coding of the same fade.
+        let (w, h) = (128usize, 64usize);
+        let mut base = vec![0u8; w * h];
+        for i in 0..w * h {
+            base[i] = (((i as u32 * 1103515245 + 12345) >> 16) % 170 + 35) as u8;
+        }
+        let scaled = |f: f64, add: i32, v: u8| (f * v as f64).round().clamp(0.0, 255.0) as i32 + add;
+        let frame = |gain: f64, add: i32| -> Vec<u8> {
+            let mut yuv = vec![128u8; w * h * 3 / 2];
+            for i in 0..w * h {
+                yuv[i] = scaled(gain, add, base[i]).clamp(0, 255) as u8;
+            }
+            for i in w * h..yuv.len() {
+                yuv[i] = scaled(gain, add, 128).clamp(0, 255) as u8;
+            }
+            yuv
+        };
+        let f0 = frame(1.0, 0);
+        let f1 = frame(0.6, 10);
+        let run = |weighted: bool| -> (Vec<u8>, i64) {
+            let cfg = Config { width: w as u32, height: h as u32, qp: 26, weighted };
+            let mut enc = SequenceEncoder::new(cfg);
+            let mut stream = enc.encode_frame(&f0).unwrap();
+            stream.extend_from_slice(&enc.encode_frame(&f1).unwrap());
+            stream.extend_from_slice(&enc.finish().unwrap());
+            let mut dec = oc_hevc::Decoder::new();
+            let pics = dec.decode_annex_b(&stream).unwrap();
+            assert_eq!(pics.len(), 2);
+            let mae: i64 = pics[1].y.data.iter().zip(f1[..w * h].iter())
+                .map(|(a, b)| (*a as i64 - *b as i64).abs()).sum();
+            (stream, mae / (w * h) as i64)
+        };
+        let (ws, wmae) = run(true);
+        let (us, umae) = run(false);
+        assert!(ws.len() < us.len(), "weighted {} bytes not smaller than unweighted {}", ws.len(), us.len());
+        assert!(wmae <= umae, "weighted mae {wmae} worse than unweighted {umae}");
+        assert!(wmae < 6, "weighted mae {wmae} too large");
     }
 
     #[test]
