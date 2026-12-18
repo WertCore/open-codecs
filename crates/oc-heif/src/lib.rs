@@ -783,7 +783,7 @@ impl<'a> File<'a> {
                     .as_ref()
                     .ok_or_else(|| Error("alpha item has no hvcC property".into()))?;
                 let payload = self.item_payload(item)?;
-                let picture = decode_hevc_payload(&payload, hvcc, props)?;
+                let (picture, _vui) = decode_hevc_payload(&payload, hvcc, props)?;
                 let max = ((1u32 << picture.bit_depth.min(16)) - 1) as f32;
                 let mut v = Vec::with_capacity(picture.visible_width * picture.visible_height);
                 for y in 0..picture.visible_height {
@@ -912,8 +912,8 @@ impl<'a> File<'a> {
             .as_ref()
             .ok_or_else(|| Error("HEVC item has no hvcC property".into()))?;
         let payload = self.item_payload(item)?;
-        let picture = decode_hevc_payload(&payload, hvcc, props)?;
-        picture_to_image(picture, &props.color)
+        let (picture, vui) = decode_hevc_payload(&payload, hvcc, props)?;
+        picture_to_image(picture, &hevc_color(&props.color, vui.as_ref()))
     }
 
     fn decode_grid(&self, item: &Item, props: &ItemProps) -> Result<Image> {
@@ -2080,7 +2080,7 @@ fn inflate_raw(data: &[u8]) -> Result<(Vec<u8>, usize)> {
     Ok((out, br.pos.div_ceil(8)))
 }
 
-fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Picture> {
+fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<(Picture, Option<oc_hevc::param::Vui>)> {
     let mut decoder = Decoder::new();
     for nal in &hvcc.parameter_sets {
         decoder
@@ -2120,7 +2120,8 @@ fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Pi
             // decoded visible area.
         }
     }
-    Ok(picture)
+    let vui = decoder.active_sps().and_then(|sps| sps.vui.clone());
+    Ok((picture, vui))
 }
 
 fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
@@ -2137,6 +2138,22 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
         color,
         mono,
     )
+}
+
+/// Effective colour description for an HEVC item.  A `colr` nclx
+/// property wins; otherwise the SPS VUI supplies matrix and range
+/// (ISO/IEC 23008-12 Annex B/B.3); with neither the defaults apply.
+fn hevc_color(props: &Color, vui: Option<&oc_hevc::param::Vui>) -> Color {
+    if props.matrix != 0 {
+        return props.clone();
+    }
+    match vui {
+        Some(vui) => Color {
+            matrix: vui.matrix_coeffs.unwrap_or(2) as u16,
+            full_range: vui.video_full_range,
+        },
+        None => props.clone(),
+    }
 }
 
 /// Converts tightly packed u16 planes (full-range or limited-range
