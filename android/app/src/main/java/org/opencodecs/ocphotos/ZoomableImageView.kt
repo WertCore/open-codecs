@@ -1,4 +1,4 @@
-package org.opencodecs.heicviewer
+package org.opencodecs.ocphotos
 
 import android.content.Context
 import android.graphics.Matrix

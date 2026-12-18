@@ -158,7 +158,7 @@ unsafe fn decode_impl(env: *mut JNIEnv, input: JArray, max_dim: u32) -> JArray {
     out
 }
 
-/// Kotlin: `org.opencodecs.heicviewer.HeicNative.decode(ByteArray): ByteArray`
+/// Kotlin: `org.opencodecs.ocphotos.HeicNative.decode(ByteArray): ByteArray`
 ///
 /// On success returns the packed image documented in `crate` (19-byte
 /// v2 big-endian header followed by RGBA), downscaled to
@@ -166,7 +166,7 @@ unsafe fn decode_impl(env: *mut JNIEnv, input: JArray, max_dim: u32) -> JArray {
 /// `IllegalArgumentException` with a named `HEIC_UNSUPPORTED[kind]: …`
 /// or `HEIC_INVALID: …` message and returns null.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_heicviewer_HeicNative_decode(
+pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decode(
     env: *mut JNIEnv,
     _this: JObject,
     input: JArray,
@@ -177,13 +177,13 @@ pub extern "system" fn Java_org_opencodecs_heicviewer_HeicNative_decode(
     unsafe { decode_impl(env, input, DEFAULT_MAX_DIM) }
 }
 
-/// Kotlin: `org.opencodecs.heicviewer.HeicNative.decodeSized(ByteArray, Int): ByteArray`
+/// Kotlin: `org.opencodecs.ocphotos.HeicNative.decodeSized(ByteArray, Int): ByteArray`
 ///
 /// Like `decode`, with an explicit longest-edge cap in pixels
 /// (`0` = no cap).  Kotlin passes 4096 for the full-screen viewer
 /// and a smaller cap for thumbnails.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_heicviewer_HeicNative_decodeSized(
+pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decodeSized(
     env: *mut JNIEnv,
     _this: JObject,
     input: JArray,
@@ -196,12 +196,12 @@ pub extern "system" fn Java_org_opencodecs_heicviewer_HeicNative_decodeSized(
     unsafe { decode_impl(env, input, cap) }
 }
 
-/// Kotlin: `org.opencodecs.heicviewer.HeicNative.version(): String`
+/// Kotlin: `org.opencodecs.ocphotos.HeicNative.version(): String`
 ///
 /// Smoke-test entry point: touching the native library from the viewer
 /// returns this string before any decode is attempted.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_heicviewer_HeicNative_version(
+pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_version(
     env: *mut JNIEnv,
     _this: JObject,
 ) -> JObject {

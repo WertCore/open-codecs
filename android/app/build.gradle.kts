@@ -4,18 +4,18 @@ plugins {
 }
 
 android {
-    namespace = "org.opencodecs.heicviewer"
+    namespace = "org.opencodecs.ocphotos"
     // Android 8.0 (API 26): adaptive launcher icons, modern SAF, and
     // the scoped-storage-friendly intent flows this viewer relies on,
     // while covering essentially every device in use.  See README.
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "org.opencodecs.heicviewer"
+        applicationId = "org.opencodecs.ocphotos"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "1.0.0"
 
         // The native library arrives prebuilt in jniLibs (built from
         // android/oc-heic-jni with cargo-ndk; see android/README.md).

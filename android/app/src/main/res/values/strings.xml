@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OC HEIC Viewer</string>
+    <string name="app_name">OC Photos</string>
 
     <string name="open_image">Open HEIC photo</string>
     <string name="open_image_named">Open %1$s</string>

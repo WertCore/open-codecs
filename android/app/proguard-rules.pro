@@ -2,5 +2,5 @@
 # (Java_org_opencodecs_heicviewer_HeicNative_decode / _version), and
 # HeicNative is instantiated from Kotlin, so nothing here is obfuscated
 # away even if minification is enabled later.
--keep class org.opencodecs.heicviewer.HeicNative { *; }
--keep class org.opencodecs.heicviewer.MainActivity { *; }
+-keep class org.opencodecs.ocphotos.HeicNative { *; }
+-keep class org.opencodecs.ocphotos.MainActivity { *; }

@@ -1,4 +1,4 @@
-package org.opencodecs.heicviewer
+package org.opencodecs.ocphotos
 
 import android.Manifest
 import android.app.Activity
@@ -1145,8 +1145,8 @@ class MainActivity : Activity() {
     private companion object {
         const val REQUEST_OPEN_DOCUMENT = 1001
         const val REQUEST_WRITE_STORAGE = 1002
-        const val KEY_QUEUE = "org.opencodecs.heicviewer.queue"
-        const val KEY_INDEX = "org.opencodecs.heicviewer.index"
+        const val KEY_QUEUE = "org.opencodecs.ocphotos.queue"
+        const val KEY_INDEX = "org.opencodecs.ocphotos.index"
         const val PREFS = "oc-heic-viewer"
         const val KEY_RECENTS = "recents"
     }
