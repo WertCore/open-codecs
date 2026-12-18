@@ -3,14 +3,14 @@ package org.opencodecs.ocphotos
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.TextWatcher
@@ -20,7 +20,6 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -29,31 +28,41 @@ import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * OC Photos library screen (the launcher activity): an iPhone
  * Photos-style tabbed gallery over MediaStore plus SAF imports.
  *
- * Tabs: **Library** (Years / Months / All Photos segmented levels,
+ * Tabs: **Library** (Years / Months / All Photos segmented pill,
  * date-grouped grid, pinch to change column density, long-press
- * selection mode), **Albums** (Favorites, Recents, HEIC/JPEG/PNG
- * smart categories, Saved by OC Photos, Screenshots), and **Search**
- * (name/date text filter).  Tapping a photo opens [ViewerActivity]
- * with the current filtered list as the swipe queue.
+ * selection mode), **Albums** (2-up album cards: Favorites, Recents,
+ * HEIC / JPEG / PNG / WebP-GIF media types, Saved by OC Photos,
+ * Screenshots) and **Search** (name/date/album text filter).  Tapping
+ * a photo opens [ViewerActivity] with the current filtered list as the
+ * swipe queue, handed over via [PhotoQueue] instead of Intent extras
+ * (a large library exceeds the Binder transaction limit).
  *
- * Framework widgets only (ListView rows of ImageViews): no RecyclerView,
- * no AndroidX.  All thumbnail/decode work runs on the [ThumbLoader]
- * pool or a single-thread executor; nothing decodes on the main thread.
+ * Framework widgets only (ListView rows of recycled ImageViews): no
+ * RecyclerView, no AndroidX.  All thumbnail/decode work runs on the
+ * [ThumbLoader] pool or a single-thread executor; nothing decodes on
+ * the main thread.
  */
 class GalleryActivity : Activity() {
 
     private val native = HeicNative()
     private val loadExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var thumbLoader: ThumbLoader
     private lateinit var repository: PhotoRepository
 
     private lateinit var titleView: TextView
+    private lateinit var selectButton: TextView
+    private lateinit var menuButton: TextView
     private lateinit var segmentRow: LinearLayout
+    private lateinit var segYears: TextView
+    private lateinit var segMonths: TextView
+    private lateinit var segAll: TextView
     private lateinit var albumBar: LinearLayout
     private lateinit var albumBarText: TextView
     private lateinit var searchBar: LinearLayout
@@ -64,13 +73,11 @@ class GalleryActivity : Activity() {
     private lateinit var emptyView: LinearLayout
     private lateinit var emptyTitle: TextView
     private lateinit var emptyBody: TextView
-    private lateinit var grantButton: Button
-    private lateinit var tabLibrary: Button
-    private lateinit var tabAlbums: Button
-    private lateinit var tabSearch: Button
-    private lateinit var segYears: Button
-    private lateinit var segMonths: Button
-    private lateinit var segAll: Button
+    private lateinit var grantButton: TextView
+    private lateinit var tabBar: LinearLayout
+    private lateinit var tabLibrary: LinearLayout
+    private lateinit var tabAlbums: LinearLayout
+    private lateinit var tabSearch: LinearLayout
 
     private enum class Tab { LIBRARY, ALBUMS, SEARCH }
     private enum class Segment { YEARS, MONTHS, ALL }
@@ -101,24 +108,23 @@ class GalleryActivity : Activity() {
     private var currentList: List<PhotoItem> = emptyList()
     private var favorites: Set<String> = emptySet()
     private var rows: List<Row> = emptyList()
+    private var reloadGeneration = 0
 
     private var selectionMode = false
     private val selectedUris = LinkedHashSet<String>()
 
-    private val isNight: Boolean
-        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-    private val fgColor: Int get() = if (isNight) Color.WHITE else Color.rgb(0x1C, 0x1C, 0x1E)
-    private val subColor: Int get() = if (isNight) Color.LTGRAY else Color.GRAY
-    private val barColor: Int get() = if (isNight) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
-    private val accentColor: Int = 0xFF007AFF.toInt()
-    private val placeholderColor: Int get() = if (isNight) Color.DKGRAY else Color.LTGRAY
+    private val isNight: Boolean get() = Ui.isNight(this)
+    private val fgColor: Int get() = Ui.text(this)
+    private val subColor: Int get() = Ui.subtext(this)
+    private val barColor: Int get() = Ui.bar(this)
+    private val accentColor: Int = Ui.accent
+    private val placeholderColor: Int get() = Ui.cellPlaceholder(this)
 
     private sealed class Row {
         data class Header(val text: String) : Row()
         data class PhotoRow(val items: List<PhotoItem>) : Row()
-        data class TileRow(val tiles: List<Tile>) : Row()
-        data class AlbumRow(val kind: AlbumKind, val title: String, val count: Int, val rep: PhotoItem?) : Row()
+        data class TileRow(val tile: Tile) : Row()
+        data class AlbumCards(val albums: List<AlbumCard>) : Row()
     }
 
     private data class Tile(
@@ -129,13 +135,15 @@ class GalleryActivity : Activity() {
         val monthKey: String?,
     )
 
-    private enum class AlbumKind { FAVORITES, RECENTS, HEIC, JPEG, PNG, SAVED, SCREENSHOTS }
+    private data class AlbumCard(val kind: AlbumKind, val title: String, val count: Int, val rep: PhotoItem?)
+
+    private enum class AlbumKind { FAVORITES, RECENTS, SAVED, SCREENSHOTS }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         repository = PhotoRepository(applicationContext)
         thumbLoader = ThumbLoader(applicationContext, native)
-        cols = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 5 else 3
+        cols = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 5 else 3
         buildUi()
         reloadItems()
     }
@@ -157,44 +165,38 @@ class GalleryActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(if (isNight) Color.BLACK else Color.WHITE)
+            setBackgroundColor(Ui.background(this@GalleryActivity))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
+        Ui.edgeToEdge(this)
+        Ui.padForBars(root, padTop = true, padBottom = true)
 
         val titleBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(barColor)
-            setPadding(dp(16), dp(10), dp(10), dp(10))
+            setPadding(dp(16), dp(6), dp(8), dp(6))
         }
         titleView = TextView(this).apply {
             text = getString(R.string.tab_library)
             setTextColor(fgColor)
-            textSize = 22f
+            textSize = 30f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             contentDescription = getString(R.string.tab_library)
         }
-        val openButton = Button(this).apply {
-            text = "+"
-            textSize = 20f
-            setTextColor(accentColor)
-            contentDescription = getString(R.string.open_image)
-            minimumWidth = dp(48)
-            minimumHeight = dp(48)
-            setBackgroundColor(Color.TRANSPARENT)
-            setOnClickListener { openPicker() }
-        }
+        selectButton = pillTextButton(getString(R.string.select), false) { enterSelection(null) }
+        menuButton = pillTextButton("…", true) { showOverflowMenu() }
         titleBar.addView(titleView)
-        titleBar.addView(openButton)
+        titleBar.addView(selectButton)
+        titleBar.addView(menuButton)
         root.addView(titleBar)
 
         segmentRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(barColor)
-            setPadding(dp(12), dp(4), dp(12), dp(8))
-            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(2), dp(16), dp(8))
+            gravity = Gravity.CENTER
         }
         segYears = segmentButton(getString(R.string.seg_years)) { segment = Segment.YEARS; rebuildRows() }
         segMonths = segmentButton(getString(R.string.seg_months)) { segment = Segment.MONTHS; rebuildRows() }
@@ -207,21 +209,21 @@ class GalleryActivity : Activity() {
         albumBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(barColor)
-            setPadding(dp(16), dp(6), dp(10), dp(6))
+            setPadding(dp(16), 0, dp(8), dp(4))
             visibility = View.GONE
         }
         albumBarText = TextView(this).apply {
             setTextColor(accentColor)
-            textSize = 15f
+            textSize = 14f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val clearFilter = Button(this).apply {
-            text = getString(R.string.close)
+        val clearFilter = TextView(this).apply {
+            text = "✕"
             setTextColor(accentColor)
             contentDescription = getString(R.string.close)
-            minimumHeight = dp(48)
-            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener {
                 albumKind = null; filterYear = null; filterMonth = null; rebuildRows()
             }
@@ -232,8 +234,8 @@ class GalleryActivity : Activity() {
 
         searchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(barColor)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(2), dp(16), dp(8))
             visibility = View.GONE
         }
         searchInput = EditText(this).apply {
@@ -242,14 +244,18 @@ class GalleryActivity : Activity() {
             setTextColor(fgColor)
             setHintTextColor(subColor)
             textSize = 16f
-            minHeight = dp(48)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            maxLines = 1
+            minHeight = dp(40)
+            setPadding(dp(14), 0, dp(14), 0)
+            background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 10f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
             addTextChangedListener(object : TextWatcher {
                 override fun afterTextChanged(s: Editable?) {
                     searchQuery = s?.toString()?.trim().orEmpty()
-                    rebuildRows()
+                    scheduleSearchRebuild()
                 }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
@@ -257,28 +263,6 @@ class GalleryActivity : Activity() {
         }
         searchBar.addView(searchInput)
         root.addView(searchBar)
-
-        selectionBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(barColor)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            visibility = View.GONE
-        }
-        selectionCount = TextView(this).apply {
-            setTextColor(fgColor)
-            textSize = 15f
-            contentDescription = getString(R.string.sel_count, 0)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        selectionBar.addView(selectionCount)
-        selectionBar.addView(selectionAction(getString(R.string.select_all), getString(R.string.select_all)) { selectAll() })
-        selectionBar.addView(selectionAction(getString(R.string.favorite_add), getString(R.string.favorite_add)) { favoriteSelected() })
-        selectionBar.addView(selectionAction(getString(R.string.share), getString(R.string.share)) { shareSelected() })
-        selectionBar.addView(selectionAction(getString(R.string.delete), getString(R.string.delete)) { confirmDeleteSelected() })
-        selectionBar.addView(selectionAction(getString(R.string.close), getString(R.string.close)) { exitSelection() })
-        val selectionScroll = android.widget.HorizontalScrollView(this).apply { addView(selectionBar) }
-        root.addView(selectionScroll)
 
         listView = ListView(this).apply {
             divider = null
@@ -314,20 +298,22 @@ class GalleryActivity : Activity() {
             setTextColor(subColor); textSize = 15f; gravity = Gravity.CENTER
             setPadding(0, dp(10), 0, dp(16))
         }
-        grantButton = Button(this).apply {
+        grantButton = TextView(this).apply {
             text = getString(R.string.grant_permission)
             contentDescription = getString(R.string.grant_permission)
             setTextColor(accentColor)
-            minimumHeight = dp(48)
-            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { requestMediaPermission() }
         }
-        val emptyOpen = Button(this).apply {
+        val emptyOpen = TextView(this).apply {
             text = getString(R.string.open_image)
             contentDescription = getString(R.string.open_image)
             setTextColor(accentColor)
-            minimumHeight = dp(48)
-            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { openPicker() }
         }
         emptyView.addView(emptyTitle)
@@ -336,14 +322,40 @@ class GalleryActivity : Activity() {
         emptyView.addView(emptyOpen)
         root.addView(emptyView)
 
-        val tabBar = LinearLayout(this).apply {
+        //__CHUNK2__
+
+        selectionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(barColor)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            visibility = View.GONE
+        }
+        selectionCount = TextView(this).apply {
+            setTextColor(fgColor)
+            textSize = 17f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), 0, 0, 0)
+            contentDescription = getString(R.string.sel_count, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        selectionBar.addView(selectionCount)
+        selectionBar.addView(selectionAction(getString(R.string.select_all), getString(R.string.select_all)) { selectAll() })
+        selectionBar.addView(selectionAction(getString(R.string.favorite_add), getString(R.string.favorite_add)) { favoriteSelected() })
+        selectionBar.addView(selectionAction(getString(R.string.share), getString(R.string.share)) { shareSelected() })
+        selectionBar.addView(selectionAction(getString(R.string.delete), getString(R.string.delete)) { confirmDeleteSelected() })
+        selectionBar.addView(selectionAction(getString(R.string.close), getString(R.string.close)) { exitSelection() })
+        val selectionScroll = android.widget.HorizontalScrollView(this).apply { addView(selectionBar) }
+        root.addView(selectionScroll, root.childCount - 2)
+
+        tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(barColor)
-            setPadding(dp(8), dp(4), dp(8), dp(8))
+            setPadding(dp(6), dp(4), dp(6), dp(6))
         }
-        tabLibrary = tabButton(getString(R.string.tab_library)) { switchTab(Tab.LIBRARY) }
-        tabAlbums = tabButton(getString(R.string.tab_albums)) { switchTab(Tab.ALBUMS) }
-        tabSearch = tabButton(getString(R.string.tab_search)) { switchTab(Tab.SEARCH) }
+        tabLibrary = tabButton(R.string.tab_library) { switchTab(Tab.LIBRARY) }
+        tabAlbums = tabButton(R.string.tab_albums) { switchTab(Tab.ALBUMS) }
+        tabSearch = tabButton(R.string.tab_search) { switchTab(Tab.SEARCH) }
         tabBar.addView(tabLibrary)
         tabBar.addView(tabAlbums)
         tabBar.addView(tabSearch)
@@ -353,42 +365,83 @@ class GalleryActivity : Activity() {
         updateChrome()
     }
 
-    private fun segmentButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        contentDescription = label
-        textSize = 14f
-        minimumHeight = dp(44)
-        setBackgroundColor(Color.TRANSPARENT)
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(8)
+    /** Text-only header action (iOS-style "Select" / "…"). */
+    private fun pillTextButton(label: String, round: Boolean, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            contentDescription = label
+            textSize = 17f
+            setTextColor(accentColor)
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
+            minWidth = dp(44)
+            setPadding(dp(if (round) 10 else 8), 0, dp(if (round) 10 else 8), 0)
+            if (round) {
+                background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 16f)
+                clipToOutline = true
+            } else {
+                setBackgroundColor(Color.TRANSPARENT)
+            }
+            setOnClickListener { onClick() }
         }
-        setOnClickListener { onClick() }
-    }
 
-    private fun tabButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+    private fun segmentButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
         contentDescription = label
-        textSize = 13f
-        minimumHeight = dp(52)
-        setBackgroundColor(Color.TRANSPARENT)
-        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        setOnClickListener { onClick() }
-    }
-
-    private fun selectionAction(label: String, description: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        contentDescription = description
         textSize = 14f
-        setTextColor(accentColor)
-        minimumHeight = dp(48)
-        setBackgroundColor(Color.TRANSPARENT)
+        setTextColor(subColor)
+        gravity = Gravity.CENTER
+        minHeight = dp(32)
+        minWidth = dp(68)
+        setPadding(dp(14), 0, dp(14), 0)
+        background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 16f)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { marginEnd = dp(6) }
+        ).apply { marginEnd = dp(8) }
         setOnClickListener { onClick() }
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun tabButton(labelRes: Int, onClick: () -> Unit): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        contentDescription = getString(labelRes)
+        val icon = TextView(this@GalleryActivity).apply {
+            text = when (labelRes) {
+                R.string.tab_library -> "❖"
+                R.string.tab_albums -> "▤"
+                else -> "⌕"
+            }
+            textSize = 19f
+            gravity = Gravity.CENTER
+        }
+        val label = TextView(this@GalleryActivity).apply {
+            text = getString(labelRes)
+            textSize = 10f
+            gravity = Gravity.CENTER
+        }
+        icon.tag = "icon"
+        label.tag = "label"
+        addView(icon)
+        addView(label)
+        setOnClickListener { onClick() }
+    }
+
+    private fun selectionAction(label: String, description: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        contentDescription = description
+        textSize = 15f
+        setTextColor(accentColor)
+        minHeight = dp(44)
+        gravity = Gravity.CENTER
+        setPadding(dp(10), 0, dp(10), 0)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        setOnClickListener { onClick() }
+    }
+
+    private fun dp(value: Int): Int = Ui.dp(this, value)
 
     private fun switchTab(newTab: Tab) {
         tab = newTab
@@ -399,15 +452,28 @@ class GalleryActivity : Activity() {
     // ------------------------------------------------------------------
     // Data loading
 
-    private fun mediaPermission(): String =
-        if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
-        else Manifest.permission.READ_EXTERNAL_STORAGE
+    private fun mediaPermissions(): Array<String> =
+        if (Build.VERSION.SDK_INT >= 34) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        } else if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
 
     private fun hasMediaPermission(): Boolean =
-        checkSelfPermission(mediaPermission()) == PackageManager.PERMISSION_GRANTED
+        mediaPermissions().any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
     private fun requestMediaPermission() {
-        requestPermissions(arrayOf(mediaPermission()), REQUEST_MEDIA_PERMISSION)
+        try {
+            requestPermissions(mediaPermissions(), REQUEST_MEDIA_PERMISSION)
+        } catch (_: Exception) {
+            // Some platforms reject the "user selected" pseudo permission
+            // when full access is already decided; retry with the base one.
+            runCatching {
+                requestPermissions(arrayOf(Manifest.permission.READ_MEDIA_IMAGES), REQUEST_MEDIA_PERMISSION)
+            }
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -416,21 +482,49 @@ class GalleryActivity : Activity() {
     }
 
     private fun reloadItems() {
-        if (!::repository.isInitialized) return
+        if (!::listView.isInitialized) return
+        val gen = ++reloadGeneration
         val granted = hasMediaPermission()
-        loadExecutor.execute {
-            val loaded = try {
-                repository.loadItems(granted)
-            } catch (_: Exception) {
-                emptyList()
+        try {
+            loadExecutor.execute {
+                val loaded = try {
+                    repository.loadItems(granted)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val favs = repository.favoriteUris()
+                runOnUiThread {
+                    if (gen != reloadGeneration || isDestroyed) return@runOnUiThread
+                    allItems = loaded
+                    favorites = favs
+                    rebuildRows()
+                }
             }
-            val favs = repository.favoriteUris()
-            runOnUiThread {
-                allItems = loaded
-                favorites = favs
-                rebuildRows()
-            }
+        } catch (_: RejectedExecutionException) {
+            // Activity destroyed; the next resume reloads.
         }
+    }
+
+    //__CHUNK2__
+
+    private fun showOverflowMenu() {
+        val options = arrayOf(
+            getString(R.string.action_import),
+            getString(R.string.action_columns_reset),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.tab_library))
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> openPicker()
+                    1 -> {
+                        cols = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 5 else 3
+                        rebuildRows()
+                    }
+                }
+            }
+            .setNegativeButton(getString(R.string.close), null)
+            .show()
     }
 
     // ------------------------------------------------------------------
@@ -440,29 +534,27 @@ class GalleryActivity : Activity() {
         when (kind) {
             AlbumKind.FAVORITES -> R.string.album_favorites
             AlbumKind.RECENTS -> R.string.album_recents
-            AlbumKind.HEIC -> R.string.album_heic
-            AlbumKind.JPEG -> R.string.album_jpeg
-            AlbumKind.PNG -> R.string.album_png
             AlbumKind.SAVED -> R.string.album_saved
             AlbumKind.SCREENSHOTS -> R.string.album_screenshots
         },
     )
 
-    private fun albumMatches(kind: AlbumKind, item: PhotoItem): Boolean = when (kind) {
+    private fun recentUriSet(): Set<String> = repository.recentUris().map { it.toString() }.toSet()
+
+    private fun albumMatches(kind: AlbumKind, item: PhotoItem, recents: Set<String>): Boolean = when (kind) {
         AlbumKind.FAVORITES -> item.uri.toString() in favorites
-        AlbumKind.RECENTS -> item.dateMs >= System.currentTimeMillis() - 30L * 24 * 3600 * 1000 ||
-            item.uri.toString() in repository.recentUris().map { it.toString() }.toSet()
-        AlbumKind.HEIC -> item.kind() == PhotoKind.HEIC
-        AlbumKind.JPEG -> item.kind() == PhotoKind.JPEG
-        AlbumKind.PNG -> item.kind() == PhotoKind.PNG
+        AlbumKind.RECENTS -> item.dateMs >= System.currentTimeMillis() - RECENTS_WINDOW_MS || item.uri.toString() in recents
         AlbumKind.SAVED -> item.bucket.equals("OpenCodecs", ignoreCase = true) ||
+            item.relativePath.contains("OpenCodecs", ignoreCase = true) ||
             (item.uri.path?.contains("OpenCodecs") == true)
-        AlbumKind.SCREENSHOTS -> item.bucket.equals("Screenshots", ignoreCase = true)
+        AlbumKind.SCREENSHOTS -> item.bucket.equals("Screenshots", ignoreCase = true) ||
+            item.relativePath.contains("Screenshots", ignoreCase = true) ||
+            (item.uri.path?.contains("Screenshots") == true)
     }
 
     private fun filteredBase(): List<PhotoItem> {
         var list = allItems
-        albumKind?.let { kind -> list = list.filter { albumMatches(kind, it) } }
+        albumKind?.let { kind -> list = list.filter { albumMatches(kind, it, recentUriSet()) } }
         if (tab == Tab.SEARCH && searchQuery.isNotBlank()) {
             val q = searchQuery.lowercase()
             list = list.filter {
@@ -478,10 +570,12 @@ class GalleryActivity : Activity() {
         currentList = emptyList()
         when (tab) {
             Tab.ALBUMS -> {
-                for (kind in AlbumKind.entries) {
-                    val items = allItems.filter { albumMatches(kind, it) }
-                    built.add(Row.AlbumRow(kind, albumTitle(kind), items.size, items.firstOrNull()))
+                val recents = recentUriSet()
+                val cards = AlbumKind.entries.map { kind ->
+                    val items = allItems.filter { albumMatches(kind, it, recents) }
+                    AlbumCard(kind, albumTitle(kind), items.size, items.firstOrNull())
                 }
+                built.addAll(cards.chunked(2).map { Row.AlbumCards(it) })
             }
             Tab.LIBRARY, Tab.SEARCH -> {
                 var base = filteredBase()
@@ -493,7 +587,7 @@ class GalleryActivity : Activity() {
                             val items = byYear.getValue(year)
                             Tile(year, getString(R.string.photos_count, items.size), items.firstOrNull(), year, null)
                         }
-                        built.addAll(tiles.chunked(2).map { Row.TileRow(it) })
+                        built.addAll(tiles.map { Row.TileRow(it) })
                     }
                     Segment.MONTHS -> {
                         filterYear?.let { y -> base = base.filter { yearLabelOf(it.dateMs) == y } }
@@ -503,7 +597,7 @@ class GalleryActivity : Activity() {
                             val items = byMonth.getValue(key)
                             Tile(monthLabelOf(items.first().dateMs), getString(R.string.photos_count, items.size), items.firstOrNull(), null, key)
                         }
-                        built.addAll(tiles.chunked(2).map { Row.TileRow(it) })
+                        built.addAll(tiles.map { Row.TileRow(it) })
                     }
                     Segment.ALL -> {
                         var filtered = base
@@ -538,7 +632,19 @@ class GalleryActivity : Activity() {
         updateEmptyState()
     }
 
+    /** Search text changes debounce; plain rebuilds (segment taps) are immediate. */
+    private val searchRebuild = Runnable {
+        if (tab == Tab.SEARCH) rebuildRows()
+    }
+
+    private fun scheduleSearchRebuild() {
+        if (!::listView.isInitialized) return
+        mainHandler.removeCallbacks(searchRebuild)
+        mainHandler.postDelayed(searchRebuild, 220L)
+    }
+
     private fun updateChrome() {
+        if (!::titleView.isInitialized) return
         titleView.text = when (tab) {
             Tab.LIBRARY -> albumKind?.let { albumTitle(it) } ?: getString(R.string.tab_library)
             Tab.ALBUMS -> getString(R.string.tab_albums)
@@ -546,17 +652,26 @@ class GalleryActivity : Activity() {
         }
         segmentRow.visibility = if (tab == Tab.LIBRARY) View.VISIBLE else View.GONE
         searchBar.visibility = if (tab == Tab.SEARCH) View.VISIBLE else View.GONE
+        selectButton.visibility = if (selectionMode || tab != Tab.LIBRARY) View.GONE else View.VISIBLE
+        menuButton.visibility = if (selectionMode) View.GONE else View.VISIBLE
         if (::segYears.isInitialized) {
             val pairs = listOf(segYears to Segment.YEARS, segMonths to Segment.MONTHS, segAll to Segment.ALL)
             for ((button, seg) in pairs) {
                 val selected = segment == seg && tab == Tab.LIBRARY
-                button.setTextColor(if (selected) Color.WHITE else accentColor)
-                button.setBackgroundColor(if (selected) accentColor else Color.TRANSPARENT)
+                button.setTextColor(if (selected) Ui.text(this) else accentColor)
+                button.background = Ui.rounded(
+                    this,
+                    if (selected) Ui.bar(this) else Ui.pillTrack(this),
+                    16f,
+                )
             }
         }
         if (::tabLibrary.isInitialized) {
             for ((button, t) in listOf(tabLibrary to Tab.LIBRARY, tabAlbums to Tab.ALBUMS, tabSearch to Tab.SEARCH)) {
-                button.setTextColor(if (tab == t) accentColor else subColor)
+                val icon = button.findViewWithTag<TextView>("icon")
+                val label = button.findViewWithTag<TextView>("label")
+                icon.setTextColor(if (tab == t) accentColor else subColor)
+                label.setTextColor(if (tab == t) accentColor else subColor)
             }
         }
         val filterText = buildString {
@@ -623,7 +738,7 @@ class GalleryActivity : Activity() {
                 is Row.Header -> headerView(row, convertView)
                 is Row.PhotoRow -> photoRowView(row, convertView)
                 is Row.TileRow -> tileRowView(row, convertView)
-                is Row.AlbumRow -> albumRowView(row, convertView)
+                is Row.AlbumCards -> albumCardsView(row, convertView)
             }
         }
 
@@ -634,7 +749,7 @@ class GalleryActivity : Activity() {
                     setTextColor(fgColor)
                     textSize = 16f
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
-                    setPadding(dp(16), dp(14), dp(16), dp(6))
+                    setPadding(dp(16), dp(16), dp(16), dp(6))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     )
@@ -644,188 +759,200 @@ class GalleryActivity : Activity() {
         }
 
         private fun photoRowView(row: Row.PhotoRow, convertView: View?): View {
-            val kind = "photo"
-            val rowView = (convertView as? LinearLayout)?.takeIf { it.tag == kind }
+            val rowView = (convertView as? LinearLayout)?.takeIf { it.tag == "photo" }
                 ?: LinearLayout(this@GalleryActivity).apply {
-                    tag = kind
+                    tag = "photo"
                     orientation = LinearLayout.HORIZONTAL
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     )
                 }
-            rowView.removeAllViews()
-            val cellPx = (resources.displayMetrics.widthPixels / cols).coerceAtLeast(dp(48))
-            for (item in row.items) {
-                val cell = FrameLayout(this@GalleryActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, cellPx, 1f)
-                    setBackgroundColor(placeholderColor)
-                }
-                val image = ImageView(this@GalleryActivity).apply {
-                    layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    contentDescription = getString(R.string.photo_cell_description, item.name)
-                }
-                cell.addView(image)
-                thumbLoader.into(image, item)
-
-                val favBadge = TextView(this@GalleryActivity).apply {
-                    text = "♥"
-                    setTextColor(0xFFFF3B30.toInt())
-                    textSize = 13f
-                    setPadding(dp(5), dp(2), dp(5), dp(2))
-                    layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP or Gravity.START,
-                    ).apply { setMargins(dp(3), dp(3), 0, 0) }
-                    visibility = if (item.uri.toString() in favorites) View.VISIBLE else View.GONE
-                    contentDescription = getString(R.string.favorite_add)
-                }
-                cell.addView(favBadge)
-
-                val checkBadge = TextView(this@GalleryActivity).apply {
-                    text = "✓"
-                    setTextColor(Color.WHITE)
-                    textSize = 14f
-                    setTypeface(typeface, android.graphics.Typeface.BOLD)
-                    setPadding(dp(6), dp(2), dp(6), dp(2))
-                    setBackgroundColor(accentColor)
-                    layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP or Gravity.END,
-                    ).apply { setMargins(0, dp(3), dp(3), 0) }
-                    val selected = item.uri.toString() in selectedUris
-                    visibility = if (selectionMode && selected) View.VISIBLE else View.GONE
-                    contentDescription = getString(R.string.selected_description)
-                }
-                cell.addView(checkBadge)
-
-                cell.setOnClickListener {
-                    if (selectionMode) toggleSelect(item) else openPhoto(item)
-                }
-                cell.setOnLongClickListener {
-                    if (!selectionMode) enterSelection(item)
-                    true
-                }
-                rowView.addView(cell)
-            }
-            // Pad a short final row so cells keep equal width.
-            repeat(cols - row.items.size.coerceAtMost(cols)) {
-                rowView.addView(View(this@GalleryActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, cellPx, 1f)
-                })
+            val metrics = resources.displayMetrics
+            val cellPx = (metrics.widthPixels / cols).coerceAtLeast(dp(48))
+            while (rowView.childCount < cols) rowView.addView(newPhotoCell(cellPx))
+            for (i in 0 until cols) {
+                val cell = rowView.getChildAt(i) as FrameLayout
+                val item = row.items.getOrNull(i)
+                bindPhotoCell(cell, item, cellPx)
             }
             return rowView
+        }
+
+        private fun newPhotoCell(cellPx: Int): FrameLayout {
+            val cell = FrameLayout(this@GalleryActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, cellPx, 1f)
+                setBackgroundColor(placeholderColor)
+                clipToOutline = true
+            }
+            cell.addView(ImageView(this@GalleryActivity).apply {
+                tag = "image"
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                scaleType = ImageView.ScaleType.CENTER_CROP
+            })
+            cell.addView(TextView(this@GalleryActivity).apply {
+                tag = "fav"
+                text = "♥"
+                setTextColor(Ui.favorite)
+                textSize = 13f
+                setPadding(dp(5), dp(2), dp(5), dp(2))
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START,
+                ).apply { setMargins(dp(3), dp(3), 0, 0) }
+                contentDescription = getString(R.string.favorite_add)
+            })
+            cell.addView(TextView(this@GalleryActivity).apply {
+                tag = "check"
+                text = "✓"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.BOTTOM or Gravity.END)
+                    .apply { setMargins(0, 0, dp(5), dp(5)) }
+                background = Ui.rounded(this@GalleryActivity, accentColor, 11f)
+                contentDescription = getString(R.string.selected_description)
+            })
+            return cell
+        }
+
+        private fun bindPhotoCell(cell: FrameLayout, item: PhotoItem?, cellPx: Int) {
+            val image = cell.findViewWithTag<ImageView>("image")
+            val fav = cell.findViewWithTag<TextView>("fav")
+            val check = cell.findViewWithTag<TextView>("check")
+            if (item == null) {
+                cell.visibility = View.INVISIBLE
+                return
+            }
+            cell.visibility = View.VISIBLE
+            image.contentDescription = getString(R.string.photo_cell_description, item.name)
+            thumbLoader.into(image, item, cellPx.coerceAtMost(512))
+            fav.visibility = if (item.uri.toString() in favorites) View.VISIBLE else View.GONE
+            val selected = item.uri.toString() in selectedUris
+            check.visibility = if (selectionMode && selected) View.VISIBLE else View.GONE
+            cell.setOnClickListener {
+                if (selectionMode) toggleSelect(item) else openPhoto(item)
+            }
+            cell.setOnLongClickListener {
+                if (!selectionMode) enterSelection(item)
+                true
+            }
         }
 
         private fun tileRowView(row: Row.TileRow, convertView: View?): View {
-            val kind = "tile"
-            val rowView = (convertView as? LinearLayout)?.takeIf { it.tag == kind }
+            val tile = row.tile
+            val cell = (convertView as? LinearLayout)?.takeIf { it.tag == "tile" }
                 ?: LinearLayout(this@GalleryActivity).apply {
-                    tag = kind
+                    tag = "tile"
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(16), dp(6), dp(16), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
+                    addView(ImageView(this@GalleryActivity).apply {
+                        tag = "image"
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(190),
+                        )
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setBackgroundColor(placeholderColor)
+                        roundClip(14f)
+                    })
+                    addView(TextView(this@GalleryActivity).apply {
+                        tag = "label"
+                        setTextColor(fgColor)
+                        textSize = 20f
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                    addView(TextView(this@GalleryActivity).apply {
+                        tag = "sub"
+                        setTextColor(subColor)
+                        textSize = 13f
+                    })
+                }
+            val image = cell.findViewWithTag<ImageView>("image")
+            cell.findViewWithTag<TextView>("label").text = tile.label
+            cell.findViewWithTag<TextView>("sub").text = tile.subLabel
+            image.contentDescription = getString(R.string.album_open_description, tile.label)
+            image.setImageBitmap(null)
+            tile.rep?.let { thumbLoader.into(image, it, 640) }
+            cell.contentDescription = getString(R.string.album_open_description, tile.label)
+            cell.setOnClickListener { onTileTap(tile) }
+            return cell
+        }
+
+        private fun albumCardsView(row: Row.AlbumCards, convertView: View?): View {
+            val rowView = (convertView as? LinearLayout)?.takeIf { it.tag == "albums" }
+                ?: LinearLayout(this@GalleryActivity).apply {
+                    tag = "albums"
                     orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(12), dp(4), dp(12), dp(4))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     )
                 }
-            rowView.removeAllViews()
-            for (tile in row.tiles) {
-                val cell = LinearLayout(this@GalleryActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(3), dp(3), dp(3), dp(8))
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val image = ImageView(this@GalleryActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(150),
-                    )
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    setBackgroundColor(placeholderColor)
-                    contentDescription = getString(R.string.photo_cell_description, tile.label)
-                }
-                cell.addView(image)
-                tile.rep?.let { thumbLoader.into(image, it) }
-                val label = TextView(this@GalleryActivity).apply {
-                    text = tile.label
-                    setTextColor(fgColor)
-                    textSize = 16f
-                    setTypeface(typeface, android.graphics.Typeface.BOLD)
-                    setPadding(dp(4), dp(6), 0, 0)
-                }
-                val sub = TextView(this@GalleryActivity).apply {
-                    text = tile.subLabel
-                    setTextColor(subColor)
-                    textSize = 13f
-                    setPadding(dp(4), 0, 0, 0)
-                }
-                cell.addView(label)
-                cell.addView(sub)
-                cell.contentDescription = getString(R.string.album_open_description, tile.label)
-                cell.setOnClickListener { onTileTap(tile) }
-                rowView.addView(cell)
-            }
-            repeat(2 - row.tiles.size.coerceAtMost(2)) {
-                rowView.addView(View(this@GalleryActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-                })
+            while (rowView.childCount < 2) rowView.addView(newAlbumCard())
+            for (i in 0 until 2) {
+                val card = rowView.getChildAt(i) as LinearLayout
+                val album = row.albums.getOrNull(i)
+                bindAlbumCard(card, album)
             }
             return rowView
         }
 
-        private fun albumRowView(row: Row.AlbumRow, convertView: View?): View {
-            val kind = "album"
-            val view = (convertView as? LinearLayout)?.takeIf { it.tag == kind }
-                ?: LinearLayout(this@GalleryActivity).apply {
-                    tag = kind
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(16), dp(10), dp(16), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(84),
-                    )
-                }
-            view.removeAllViews()
-            val image = ImageView(this@GalleryActivity).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+        private fun newAlbumCard(): LinearLayout {
+            val card = LinearLayout(this@GalleryActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+            }
+            card.addView(ImageView(this@GalleryActivity).apply {
+                tag = "image"
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(130))
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(placeholderColor)
-                contentDescription = getString(R.string.album_open_description, row.title)
-            }
-            view.addView(image)
-            row.rep?.let { thumbLoader.into(image, it) }
-            val texts = LinearLayout(this@GalleryActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(14)
-                }
-            }
-            texts.addView(TextView(this@GalleryActivity).apply {
-                text = row.title
+                roundClip(10f)
+            })
+            card.addView(TextView(this@GalleryActivity).apply {
+                tag = "title"
                 setTextColor(fgColor)
-                textSize = 17f
+                textSize = 14f
+                setPadding(0, dp(5), 0, 0)
             })
-            texts.addView(TextView(this@GalleryActivity).apply {
-                text = getString(R.string.photos_count, row.count)
+            card.addView(TextView(this@GalleryActivity).apply {
+                tag = "count"
                 setTextColor(subColor)
-                textSize = 13f
+                textSize = 12f
             })
-            view.addView(texts)
-            view.addView(TextView(this@GalleryActivity).apply {
-                text = "›"
-                setTextColor(subColor)
-                textSize = 26f
-            })
-            view.contentDescription = getString(R.string.album_open_description, row.title)
-            view.setOnClickListener {
-                albumKind = row.kind
+            return card
+        }
+
+        private fun bindAlbumCard(card: LinearLayout, album: AlbumCard?) {
+            val image = card.findViewWithTag<ImageView>("image")
+            val title = card.findViewWithTag<TextView>("title")
+            val count = card.findViewWithTag<TextView>("count")
+            if (album == null) {
+                card.visibility = View.INVISIBLE
+                return
+            }
+            card.visibility = View.VISIBLE
+            title.text = album.title
+            count.text = getString(R.string.photos_count, album.count)
+            image.contentDescription = getString(R.string.album_open_description, album.title)
+            image.setImageBitmap(null)
+            album.rep?.let { thumbLoader.into(image, it, 512) }
+            card.contentDescription = getString(R.string.album_open_description, album.title)
+            card.setOnClickListener {
+                albumKind = album.kind
                 filterYear = null; filterMonth = null
                 segment = Segment.ALL
                 tab = Tab.LIBRARY
                 rebuildRows()
                 listView.post { listView.setSelection(0) }
             }
-            return view
         }
     }
 
@@ -837,7 +964,6 @@ class GalleryActivity : Activity() {
             }
             Segment.MONTHS -> {
                 filterMonth = tile.monthKey
-                filterYear = tile.year
                 segment = Segment.ALL
             }
             Segment.ALL -> Unit
@@ -847,11 +973,12 @@ class GalleryActivity : Activity() {
     }
 
     private fun openPhoto(item: PhotoItem) {
-        val index = currentList.indexOfFirst { it.uri == item.uri }
-        if (index < 0) return
+        val queue = currentList.ifEmpty { listOf(item) }
+        val index = queue.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
+        val stamp = PhotoQueue.publish(queue)
         val intent = Intent(this, ViewerActivity::class.java).apply {
-            putExtra(ViewerActivity.EXTRA_URIS, ArrayList(currentList.map { it.uri.toString() }))
             putExtra(ViewerActivity.EXTRA_INDEX, index)
+            putExtra(ViewerActivity.EXTRA_QUEUE_STAMP, stamp)
         }
         startActivity(intent)
     }
@@ -859,17 +986,16 @@ class GalleryActivity : Activity() {
     // ------------------------------------------------------------------
     // Selection mode
 
-    private fun enterSelection(item: PhotoItem) {
+    private fun enterSelection(item: PhotoItem?) {
         selectionMode = true
         selectedUris.clear()
-        selectedUris.add(item.uri.toString())
+        item?.let { selectedUris.add(it.uri.toString()) }
         rebuildRows()
     }
 
     private fun exitSelectionQuiet() {
         selectionMode = false
         selectedUris.clear()
-        if (::selectionBar.isInitialized) selectionBar.visibility = View.GONE
     }
 
     private fun exitSelection() {
@@ -883,19 +1009,26 @@ class GalleryActivity : Activity() {
         if (selectedUris.isEmpty()) exitSelection() else rebuildRows()
     }
 
+    /** Selects every photo the current segment/filters show (Years/Months included). */
     private fun selectAll() {
         selectedUris.clear()
-        currentList.mapTo(selectedUris) { it.uri.toString() }
+        val recents = recentUriSet()
+        var list = allItems
+        albumKind?.let { kind -> list = list.filter { albumMatches(kind, it, recents) } }
+        filterYear?.let { y -> list = list.filter { yearLabelOf(it.dateMs) == y } }
+        filterMonth?.let { m -> list = list.filter { monthKeyOf(it.dateMs) == m } }
+        list.mapTo(selectedUris) { it.uri.toString() }
         rebuildRows()
     }
 
     private fun favoriteSelected() {
+        if (selectedUris.isEmpty()) return
         for (key in selectedUris) {
             runCatching { Uri.parse(key) }.getOrNull()?.let { repository.setFavorite(it, true) }
         }
         favorites = repository.favoriteUris()
-        Toast.makeText(this, getString(R.string.album_favorites), Toast.LENGTH_SHORT).show()
-        rebuildRows()
+        Toast.makeText(this, getString(R.string.favorite_added_count, selectedUris.size), Toast.LENGTH_SHORT).show()
+        exitSelection()
     }
 
     private fun shareSelected() {
@@ -920,34 +1053,62 @@ class GalleryActivity : Activity() {
             .show()
     }
 
+    /**
+     * Partitioned delete: MediaStore rows go through the system delete
+     * request on API 30+, everything else (SAF/file imports) directly on
+     * the worker.  API 26-28 needs WRITE_EXTERNAL_STORAGE for media rows.
+     */
     private fun deleteSelected() {
         val uris = selectedUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
         if (uris.isEmpty()) return
-        val allMedia = uris.all { repository.isMediaStoreUri(it) }
-        if (Build.VERSION.SDK_INT >= 30 && allMedia) {
+        val media = uris.filter { repository.isMediaStoreUri(it) }
+        val other = uris.filter { !repository.isMediaStoreUri(it) }
+        if (Build.VERSION.SDK_INT < 29 && media.isNotEmpty() &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_WRITE_STORAGE)
+            Toast.makeText(this, getString(R.string.save_permission_needed), Toast.LENGTH_LONG).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 30 && media.isNotEmpty()) {
             try {
-                val request = MediaStore.createDeleteRequest(contentResolver, uris)
+                val request = MediaStore.createDeleteRequest(contentResolver, media)
                 @Suppress("DEPRECATION")
                 startIntentSenderForResult(request.intentSender, REQUEST_DELETE_MEDIA, null, 0, 0, 0, null)
+                if (other.isEmpty()) {
+                    exitSelection()
+                    return
+                }
+                deleteDirectly(other)
                 exitSelection()
                 return
             } catch (_: Exception) {
                 // Fall through to direct deletes below.
             }
         }
-        loadExecutor.execute {
-            var ok = 0
-            for (uri in uris) if (repository.deleteDirect(uri)) ok++
-            val success = ok == uris.size
-            runOnUiThread {
-                Toast.makeText(
-                    this,
-                    getString(if (success) R.string.delete_done else R.string.delete_failed),
-                    Toast.LENGTH_LONG,
-                ).show()
-                exitSelection()
-                reloadItems()
+        deleteDirectly(uris)
+        exitSelection()
+    }
+
+    private fun deleteDirectly(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        try {
+            loadExecutor.execute {
+                var ok = 0
+                for (uri in uris) if (repository.deleteDirect(uri)) ok++
+                val success = ok == uris.size
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    Toast.makeText(
+                        this,
+                        getString(if (success) R.string.delete_done else R.string.delete_failed),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    reloadItems()
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            // Activity destroyed.
         }
     }
 
@@ -963,7 +1124,7 @@ class GalleryActivity : Activity() {
                 Intent.EXTRA_MIME_TYPES,
                 arrayOf(
                     "image/heic", "image/heif", "image/heif-sequence", "image/avif",
-                    "image/jpeg", "image/png", "image/webp", "image/*",
+                    "image/jpeg", "image/png", "image/webp", "image/gif", "image/*",
                 ),
             )
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -990,13 +1151,13 @@ class GalleryActivity : Activity() {
                     repository.takePersistable(uri)
                     repository.addRecent(uri)
                 }
-                val intent = Intent(this, ViewerActivity::class.java).apply {
-                    putExtra(ViewerActivity.EXTRA_URIS, ArrayList(uris.map { it.toString() }))
+                val stamp = PhotoQueue.publish(repository.resolveUris(uris))
+                startActivity(Intent(this, ViewerActivity::class.java).apply {
                     putExtra(ViewerActivity.EXTRA_INDEX, 0)
-                }
-                startActivity(intent)
+                    putExtra(ViewerActivity.EXTRA_QUEUE_STAMP, stamp)
+                })
             }
-            REQUEST_DELETE_MEDIA -> reloadItems()
+            REQUEST_DELETE_MEDIA, REQUEST_WRITE_STORAGE -> reloadItems()
         }
     }
 
@@ -1004,7 +1165,9 @@ class GalleryActivity : Activity() {
         const val REQUEST_OPEN_DOCUMENT = 1001
         const val REQUEST_MEDIA_PERMISSION = 2001
         const val REQUEST_DELETE_MEDIA = 3001
+        const val REQUEST_WRITE_STORAGE = 3002
         const val MIN_COLS = 2
         const val MAX_COLS = 6
+        const val RECENTS_WINDOW_MS = 30L * 24 * 3600 * 1000
     }
 }
