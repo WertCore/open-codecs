@@ -42,6 +42,9 @@ class ZoomableImageView @JvmOverloads constructor(
     /** Notified after every zoom/pan change: (multiple-of-fit, fitScale). */
     var onZoomChanged: ((multiple: Float, fitScale: Float) -> Unit)? = null
 
+    /** Single tap (confirmed, not part of a double-tap): viewer chrome toggle. */
+    var onSingleTap: (() -> Unit)? = null
+
     private var velocityTracker: VelocityTracker? = null
     private var flingRunnable: Runnable? = null
     private var flingVelX = 0f
@@ -62,6 +65,11 @@ class ZoomableImageView @JvmOverloads constructor(
     private val gestureDetector = GestureDetector(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                onSingleTap?.invoke()
+                return true
+            }
+
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 // Cycle: fit -> 2x fit -> 1:1 (or 4x fit when the fit
                 // scale is already >= 1) -> fit.
