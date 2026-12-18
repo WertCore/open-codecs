@@ -182,5 +182,25 @@ else {
   if (($sizeW -lt $sizeU) -or ($maeW -lt $maeU)) { $pass++; Write-Output 'PASS fade-gain' }
   else { $fail++; Write-Output 'FAIL fade-gain :: weighted encode neither smaller nor closer' }
 }
+# Decoder flagged-weight check: a libx265 stream with weightp and
+# weightb on the same fade input signals flagged luma AND chroma
+# weights (7.4.7.3 derivation); our decoder must match FFmpeg
+# sample for sample on every plane.  Skipped (not failed) when the
+# FFmpeg build has no libx265 encoder.
+$xf = Join-Path $mk 'fade-xfade.265'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=256x256:rate=5' -vf 'fade=t=in:st=0:d=1.4' -frames:v 7 -pix_fmt yuv420p -f rawvideo $fadeIn 2>$null
+& $ff -hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 256x256 -r 5 -i $fadeIn -frames:v 7 -c:v libx265 -x265-params 'qp=32:weightp=1:weightb=1:bframes=3:slices=1' -f hevc $xf 2>$null
+if (($LASTEXITCODE -ne 0) -or -not (Test-Path $xf) -or (Get-Item $xf).Length -eq 0) { Write-Output 'SKIP xfade :: libx265 unavailable' }
+else {
+  $xref = $xf + '.ref.yuv'; $xoc = $xf + '.oc.yuv'
+  & $ff -hide_banner -loglevel error -y -i $xf -f rawvideo -pix_fmt yuv420p $xref 2>$null
+  $outx2 = & $ocdec $xf $xoc 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL xfade :: ocdecode failed: {0}' -f (First $outx2)) }
+  else {
+    $sameX2 = First (& $diff $xref $xoc 8 256 256 7 2>&1 | Out-String)
+    if ($sameX2 -match 'differing 0 ') { $pass++; Write-Output 'PASS xfade' }
+    else { $fail++; Write-Output ('FAIL xfade :: {0}' -f $sameX2) }
+  }
+}
 Write-Output ("enc: {0} passed, {1} failed" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }
