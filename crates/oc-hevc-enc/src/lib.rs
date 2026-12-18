@@ -488,9 +488,12 @@ impl SliceWeights {
 /// then per active list the `luma_weight_lX_flag` for the single
 /// reference, the `chroma_weight_lX_flag`, and the flagged entries'
 /// `(weight, offset)` se(v) pairs (luma, then Cb/Cr when flagged).
-/// Only non-default luma entries are flagged; chroma always keeps
-/// its default (flags clear), so with delta 0 its effective weight
-/// is 1 at any luma denominator.
+/// The signalled weight is an offset from the default `(1 << denom)`:
+/// the effective weight is `signalled + (1 << denom)` (libx265
+/// signals -65 at denom 7 for a 0.5 gain), so the writer subtracts
+/// the default.  Only non-default luma entries are flagged; chroma
+/// always keeps its default (flags clear), so with delta 0 its
+/// effective weight is 1 at any luma denominator.
 fn write_pred_weight_table(w: &mut BitWriter, is_b: bool, wp: &SliceWeights) {
     w.ue(wp.luma_denom);
     w.se(wp.delta_chroma_denom);
@@ -501,7 +504,7 @@ fn write_pred_weight_table(w: &mut BitWriter, is_b: bool, wp: &SliceWeights) {
         w.flag(lflag);
         w.flag(false); // chroma_weight flag: default weights/offsets
         if lflag {
-            w.se(lw.0);
+            w.se(lw.0 - (1i32 << wp.luma_denom));
             w.se(lw.1);
         }
     }
@@ -2398,12 +2401,15 @@ fn lsq_gain_offset(pairs: &[(f64, f64)]) -> Option<(f64, f64)> {
 }
 
 /// Builds the fitted table for one candidate denominator, or `None`
-/// when the quantized weight/offset leave the spec value ranges
-/// (weights and offsets are se(v) in -128..=127).
+/// when the quantized weight/offset leave the spec value ranges.
+/// The stored weight is the *effective* weight; the signalled se(v)
+/// is `effective - (1 << denom)` and must lie in -128..=127 (as must
+/// the offset), which is what bounds the usable denominators.
 fn fitted_table(denom: u32, gain: f64, offset: f64) -> Option<SliceWeights> {
     let wt = (gain * (1u32 << denom) as f64).round() as i32;
     let off = offset.round().clamp(-128.0, 127.0) as i32;
-    if !(-128..=127).contains(&wt) {
+    let sig = wt - (1i32 << denom);
+    if !(-128..=127).contains(&sig) {
         return None;
     }
     let mut t = SliceWeights::defaults_at(denom, 0);
@@ -3665,6 +3671,53 @@ mod tests {
         assert!(ws.len() < us.len(), "weighted {} bytes not smaller than unweighted {}", ws.len(), us.len());
         assert!(wmae <= umae, "weighted mae {wmae} worse than unweighted {umae}");
         assert!(wmae < 6, "weighted mae {wmae} too large");
+    }
+
+    #[test]
+    fn signalled_table_round_trips_through_decoder_parser() {
+        // The writer signals (effective - default) and the decoder
+        // parser derives effective weights back by adding the
+        // default; a 0.6-gain fade slice must therefore parse to an
+        // effective gain of ~0.6 (this is the shape libx265 signals
+        // as e.g. -65 at denom 7 for a 0.5 gain).
+        let (w, h) = (128usize, 64usize);
+        let mut base = vec![0u8; w * h];
+        for i in 0..w * h {
+            base[i] = (((i as u32 * 1103515245 + 12345) >> 16) % 170 + 35) as u8;
+        }
+        let frame = |gain: f64, add: i32| -> Vec<u8> {
+            let mut yuv = vec![128u8; w * h * 3 / 2];
+            for i in 0..w * h {
+                let v = (gain * base[i] as f64).round() as i32 + add;
+                yuv[i] = v.clamp(0, 255) as u8;
+            }
+            yuv
+        };
+        let cfg = Config { width: w as u32, height: h as u32, qp: 26, weighted: true };
+        let mut enc = SequenceEncoder::new(cfg);
+        let mut stream = enc.encode_frame(&frame(1.0, 0)).unwrap();
+        stream.extend_from_slice(&enc.encode_frame(&frame(0.6, 10)).unwrap());
+        stream.extend_from_slice(&enc.finish().unwrap());
+        let nals = oc_hevc::nal::split_annex_b(&stream);
+        let sps_nal = nals.iter().find(|n| !n.is_empty() && (n[0] >> 1) & 0x3f == 33).unwrap();
+        let pps_nal = nals.iter().find(|n| !n.is_empty() && (n[0] >> 1) & 0x3f == 34).unwrap();
+        let sps = oc_hevc::param::Sps::parse_nal(sps_nal).unwrap();
+        let pps = oc_hevc::param::Pps::parse_nal(pps_nal).unwrap();
+        assert!(pps.weighted_pred && pps.weighted_bipred);
+        let mut saw_fitted = false;
+        for nal in &nals {
+            if !nal.is_empty() && matches!((nal[0] >> 1) & 0x3f, 1 | 19) {
+                let hd = oc_hevc::slice_header::SliceHeader::parse(nal, &sps, &pps, 2).unwrap();
+                if let Some(pw) = &hd.pred_weight {
+                    let (wt, _off) = pw.luma[0][0];
+                    let gain = wt as f64 / (1u32 << pw.luma_log2_weight_denom) as f64;
+                    if (gain - 0.6).abs() < 0.06 {
+                        saw_fitted = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_fitted, "no slice parsed back to a ~0.6 effective gain");
     }
 
     #[test]

@@ -15,6 +15,13 @@ pub struct LongTermRef {
 
 /// Weighted prediction parameters of clause 7.3.6.3, with the defaults of
 /// 8.5.3.3.4 already filled in for every active reference index.
+/// Flagged *luma* entries are stored as *effective* weights: the
+/// signalled weight is an offset from the default `(1 << denom)`,
+/// added back during parsing (verified against libx265, which
+/// signals -65 at denom 7 for a 0.5 gain: effective 63/128).
+/// Flagged *chroma* entries are stored as signalled (the pre-existing
+/// behaviour): their derivation does not yet match libx265 streams
+/// bit-exactly (known gap; no corpus clip exercises it).
 #[derive(Debug, Clone)]
 pub struct PredWeight {
     pub luma_log2_weight_denom: u32,
@@ -427,7 +434,8 @@ fn parse_pred_weight_table(
         }
         for i in 0..n as usize {
             let luma = if luma_flag[i] {
-                (r.se()?, r.se()?)
+                let (w, o) = (r.se()?, r.se()?);
+                (w + luma_default.0, o)
             } else {
                 luma_default
             };
@@ -529,6 +537,61 @@ mod tests {
         assert!(sh.list_modification_l1.is_empty());
     }
 
+
+    /// Flagged pred_weight_table entries signal an offset from the
+    /// default weight `(1 << denom)`; the derivation (8.5.3.4) adds it
+    /// back, so se(31)/se(-16) at denom 5 must land as the effective
+    /// weight 63 with offset -16 (libx265 signals exactly this shape).
+    #[test]
+    fn flagged_weight_is_offset_from_default() {
+        let mut sps = Sps::default();
+        sps.log2_max_poc_lsb = 7;
+        sps.chroma_format_idc = 1;
+        sps.num_short_term_ref_pic_sets = 1;
+        sps.st_rps = vec![crate::param::ShortTermRps {
+            num_negative_pics: 1,
+            num_positive_pics: 0,
+            delta_poc_s0: vec![3],
+            used_s0: vec![true],
+            ..Default::default()
+        }];
+        let mut pps = Pps::default();
+        pps.weighted_pred = true;
+        pps.num_ref_idx_l0_default_active = 1;
+        pps.num_ref_idx_l1_default_active = 1;
+
+        // first=1, pps_id ue0, slice_type P ue1, poc_lsb 3 (7 bits),
+        // st_rps_sps_flag=1 (single SPS set, no index bits),
+        // num_ref_override=0, denom ue(5), delta se(0), luma_flag=1,
+        // chroma_flag=0, se(31), se(-16), five_minus ue(0), qp_delta se(0).
+        let bitstring = "1 1 010 0000011 1 0 00110 1 1 0 00000111110 00000100001 1 1";
+        let mut bytes: Vec<u8> = vec![0x02, 0x01];
+        let mut acc = 0u8;
+        let mut n = 0;
+        for c in bitstring.chars() {
+            if c == ' ' {
+                continue;
+            }
+            acc = (acc << 1) | (c as u8 - b'0');
+            n += 1;
+            if n == 8 {
+                bytes.push(acc);
+                acc = 0;
+                n = 0;
+            }
+        }
+        if n > 0 {
+            bytes.push(acc << (8 - n));
+        }
+
+        let sh = SliceHeader::parse(&bytes, &sps, &pps, 16).unwrap();
+        let pw = sh.pred_weight.expect("weighted table parsed");
+        assert_eq!(pw.luma_log2_weight_denom, 5);
+        assert_eq!(pw.delta_chroma_log2_weight_denom, 0);
+        assert_eq!(pw.luma[0][0], (63, -16), "effective weight = signalled 31 + default 32");
+        assert_eq!(pw.chroma[0][0], [(32, 0), (32, 0)], "unflagged chroma keeps the default");
+        assert!(pw.luma[1].is_empty(), "P slices carry no L1 table");
+    }
 
     /// A merge candidate count of zero leaves no candidate to pick, so the
     /// stream is malformed rather than something the decoder cannot do.
