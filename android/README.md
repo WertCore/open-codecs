@@ -1,60 +1,104 @@
-# OC HEIC Viewer (Android)
+# OC Photos (Android)
 
-An Android app that opens iPhone `.heic` / `.heif` photos in the system
-**Open with** / **Share to** flow, decoded by our own pure-Rust
-`oc-heif` (via `oc-hevc` / `oc-av1`) — no separate viewer download and
-no dependence on whether the device's MediaCodec stack handles HEIF.
+An Android gallery app — **OC Photos** — in the spirit of iPhone
+Photos: it opens iPhone `.heic` / `.heif` / `.avif` photos (decoded by
+our own pure-Rust `oc-heif` via `oc-hevc` / `oc-av1`, regardless of
+device MediaCodec HEIF support) plus JPEG/PNG/WebP/GIF (framework
+`BitmapFactory`), in the system **Open with** / **Share to** flow and
+in its own MediaStore-backed library.
 
-> **Status: feature-rich viewer, APK build verified locally.**
-> A debug APK was built with `assembleDebug` on a Windows machine
-> whose entire toolchain lives under `E:\softwares\` (see “Build
-> steps” for the exact bootstrap): `app-debug.apk`, 4,795,789 bytes,
-> contains `lib/arm64-v8a/liboc_heic_jni.so` (1,889,824 bytes) and
-> `lib/x86_64/liboc_heic_jni.so` (2,016,736 bytes) built by
-> cargo-ndk. Host tests are green (`cargo test -p oc-heif`: 6 passed;
+> **Status: full gallery app; APK builds verified locally.**
+> Debug (`assembleDebug`, 4,891,803 bytes) and unsigned release
+> (`assembleRelease`, 4,631,048 bytes) APKs were built on a Windows
+> machine whose whole toolchain lives under `E:\softwares\`
+> (see “Build steps”); both contain `liboc_heic_jni.so` for
+> arm64-v8a and x86_64. Host tests are green
+> (`cargo test -p oc-heif`: 6 passed;
 > `cargo test --manifest-path android/oc-heic-jni/Cargo.toml`: 9 passed).
-> **Not yet verified:** on-device/emulator runtime behaviour — no
-> device or emulator was available on the build machine, so intent
-> routing, grants, rotation, and share/save round-trips still need a
-> device smoke test (see “Known gaps”).
+> **Not verified:** on-device/emulator runtime behaviour — no device
+> or emulator was available on the build machine, so the library,
+> pager gestures, permissions, and share/delete round-trips still
+> need a device smoke test (see “Known gaps”).
 
 ## Features
 
-- Open single or **multiple** photos: SAF multi-select picker,
-  `ACTION_VIEW`, `ACTION_SEND`, and `ACTION_SEND_MULTIPLE` (the whole
-  selection becomes the queue).
-- Queue navigation: prev/next buttons (wrap-around), a **thumbnail
-  strip**, and a **grid picker** overlay; tap any thumbnail to jump.
-- **Info panel**: display name, file size, URI, shown vs original
-  dimensions, decoded-alpha flag, downscaled flag, queue position,
-  format note (8-bit RGBA output; source chroma/bit depth are not
-  exposed by oc-heif's RGBA API), orientation note, and the native
-  library version string.
-- Zoom: pinch, **zoom slider** (log scale, 1×–8× fit), +/− buttons,
-  Fit and 1:1 buttons, and double-tap cycling fit → 2× fit → 1:1 →
-  fit. One-finger pan while zoomed, clamped at the edges, with
-  **fling/inertia decay** on release; pinch-end re-anchoring avoids
-  the pan jump when one finger lifts mid-pinch; rotation/resize
-  recomputes the fit scale while preserving relative zoom.
-- Share as **PNG** or **JPEG** (quality slider 10–100, default 85)
-  through the framework share-cache provider and the system chooser.
-- **Save copy** to `Pictures/OpenCodecs` (MediaStore
-  `RELATIVE_PATH` on API 29+, no permission; legacy public-Pictures
-  file on API 26–28 with a runtime `WRITE_EXTERNAL_STORAGE` request,
-  capped by `maxSdkVersion="28"` in the manifest).
-- **Set as wallpaper** (`WallpaperManager`, `SET_WALLPAPER` permission).
-- **Slideshow** auto-advance (3 s / 5 s / 10 s, cycling each start).
-- **Recent photos** list on the start screen (persisted URIs, best
-  effort `takePersistableUriPermission` from the SAF picker).
-- Follows the system light/dark setting (`values/` light theme,
-  `values-night/` dark theme; the photo canvas itself stays black).
-- Accessibility: content descriptions on every control, the image
-  (including its pixel dimensions), the thumbnail strip/grid, and
-  the zoom slider/label.
+- **Library start screen**: full-bleed date-grouped photo grid
+  (3 columns portrait, 5 landscape by default), square center-cropped
+  thumbnails, month section headers, **pinch to change column
+  density** (2–6), and a Years / Months / All Photos segmented
+  control (year tiles → month tiles → filtered grid). Empty state
+  with the photo-access rationale and grant button when needed.
+- **Photo sources**: MediaStore (`READ_MEDIA_IMAGES` on API 33+,
+  `READ_EXTERNAL_STORAGE` up to API 32, requested at runtime;
+  Pictures/DCIM/Download buckets included), SAF folder/file imports
+  (persistable, kept as recents), and direct `ACTION_VIEW` /
+  `ACTION_SEND` / `ACTION_SEND_MULTIPLE` opens into the viewer.
+- **Tabs**: Library, **Albums** (Favorites, Recents, HEIC/HEIF/AVIF,
+  JPEG, PNG, Saved by OC Photos, Screenshots smart albums), and
+  **Search** (name/date text filter).
+- **Selection mode**: long-press a photo for iPhone-Photos-style
+  multi-select (checkmarks, Select All, multi-share, multi-delete,
+  favorite-all).
+- **Full-screen viewer**: hand-rolled swipe pager between library
+  photos (neighbour pages pre-attached, zoomed photos keep pan/pinch),
+  **swipe-down-to-dismiss** with scale/fade, tap-to-toggle chrome
+  (back, filename, date; Share / Favorite / Info / Delete / More),
+  double-tap zoom cycle, pinch/pan/fling on the photo itself
+  (existing `ZoomableImageView`, no zoom slider — Photos-style).
+- **Info sheet**: filename, date, file size, shown vs original
+  dimensions, alpha/downscale flags, format note, orientation note,
+  framework `ExifInterface` basics (date, camera make/model,
+  aperture/exposure/ISO/focal, GPS when present), native version.
+- **Favorites** (heart, persisted) with a Favorites album; delete
+  with confirmation (MediaStore `createDeleteRequest` on API 30+,
+  direct delete for SAF/file/pre-30); share as PNG/JPEG (quality
+  slider) via the share-cache provider; save copy to
+  `Pictures/OpenCodecs` (MediaStore on API 29+, legacy path on
+  26–28); set wallpaper; slideshow (3 s advance in the viewer).
+- Follows the system light/dark setting (light `values/` theme,
+  dark `values-night/` theme; viewer/photo canvas stays black).
+- Accessibility: content descriptions on tabs, cells, controls and
+  the photo (with pixel dimensions).
 - Named decode failures for the HEIF tails oc-heif rejects
   (brotli, uncC block packing, mini HDR/gain-map, msf1 sequences,
-  ICC profiles, generic unsupported features, invalid files) plus a
-  named out-of-memory state.
+  ICC profiles, generic unsupported, invalid) plus a named
+  out-of-memory state; unsupported raster formats get a named
+  “not a supported image” error.
+
+## Architecture / thumbnail strategy
+
+```
+org.opencodecs.ocphotos
+├── GalleryActivity    tabs (Library/Albums/Search), segmented
+│                      Years/Months/All, date-grouped ListView grid,
+│                      pinch density, selection mode, SAF imports,
+│                      runtime media permission + empty state
+├── ViewerActivity     PagerLayout (swipe pager + swipe-down
+│                      dismiss), chrome, info sheet, favorite,
+│                      delete, share/save/wallpaper/slideshow
+├── PhotoRepository    MediaStore query merged with SAF recents,
+│                      favorites persistence, URI resolution, delete
+├── ImageDecoder       format dispatch: HEIC/HEIF/AVIF → oc-heif JNI
+│                      (capped); JPEG/PNG/WebP/GIF → BitmapFactory
+│                      (inSampleSize + EXIF rotation); EXIF basics
+├── ThumbLoader        3-worker pool + LruCache; tag-based cancel on
+│                      cell recycle; HEIC thumbs try
+│                      ContentResolver.loadThumbnail (API 29+,
+│                      platform cache) and fall back to our decoder
+│                      at a 256 px cap
+├── HeicNative         JNI bridge → Bitmap + metadata, named errors
+├── ZoomableImageView  pinch/pan/fling, double-tap cycle, single-tap
+└── ShareCacheProvider serves shared PNG/JPEG from cache/shared
+```
+
+Thumbnail honesty: HEIC thumbnails are the expensive path — oc-heif
+has no partial decode, so a fallback HEIC thumbnail is a full HEVC
+decode downscaled to 256 px in Rust. That is bounded by the
+3-worker pool, the LRU cache, and (where available) the platform
+`loadThumbnail` cache; the grid shows placeholders meanwhile and
+never decodes on the main thread. Full-size viewer pages decode the
+current photo at the 4096 cap and neighbours at 512 px until they
+become current.
 
 ## Layout
 
@@ -77,21 +121,22 @@ android/
 │   ├── src/jni.rs             hand-rolled JNI glue (raw JNIEnv pointers)
 │   └── tests/fixtures/tiny.heic   generated 64×48 HEIC still (test fixture)
 └── app/                       Gradle Android app module
-    ├── build.gradle.kts       namespace org.opencodecs.heicviewer,
+    ├── build.gradle.kts       namespace org.opencodecs.ocphotos,
     │                          compileSdk/targetSdk 35, minSdk 26,
     │                          abiFilters arm64-v8a + x86_64
     ├── proguard-rules.pro     keeps JNI symbols / entry classes
     └── src/main/
-        ├── AndroidManifest.xml    MAIN + VIEW + SEND + SEND_MULTIPLE
-        ├── res/                   light (values) + dark (values-night)
-        │                          themes, strings, adaptive icon
-        └── java/org/opencodecs/heicviewer/
-            ├── MainActivity.kt        queue/viewer UI, share/save/
-            │                          wallpaper/slideshow/recents
-            ├── HeicNative.kt          JNI bridge → Bitmap + metadata,
-            │                          named errors, OOM contract
-            ├── ZoomableImageView.kt   pinch/pan/fling, double-tap cycle,
-            │                          slider zoom, rotation-safe fit
+        ├── AndroidManifest.xml    MAIN (Gallery) + VIEW/SEND/SEND_MULTIPLE (Viewer)
+        ├── res/                   light (values) + dark (values-night) themes,
+        │                          strings, adaptive icon
+        └── java/org/opencodecs/ocphotos/
+            ├── GalleryActivity.kt     library/tabs/albums/search/selection
+            ├── ViewerActivity.kt      swipe pager viewer + PagerLayout
+            ├── PhotoRepository.kt     MediaStore + imports + favorites
+            ├── ImageDecoder.kt        HEIC-JNI / BitmapFactory dispatch
+            ├── ThumbLoader.kt         async thumbnails (pool + LRU)
+            ├── HeicNative.kt          JNI bridge → Bitmap, named errors
+            ├── ZoomableImageView.kt   pinch/pan/fling, double-tap, tap
             └── ShareCacheProvider.kt  serves shared PNG/JPEG from cache/shared
 ```
 
@@ -116,6 +161,11 @@ dependency.
    BE u32, original width/height BE u32, has-alpha byte, downscaled
    byte) in front of the RGBA plane; Kotlin validates the length and
    copies the plane into an `ARGB_8888` `Bitmap`.
+   JPEG/PNG/WebP/GIF take the framework path instead: a
+   `BitmapFactory` bounds pass picks an `inSampleSize` for the cap,
+   then EXIF orientation is applied (HEIC orientation is already
+   applied by oc-heif and never re-applied). MIME is sniffed from
+   the resolver type, falling back to the file extension.
 4. Failures throw `IllegalArgumentException` with a named message —
    `HEIC_UNSUPPORTED[brotli]: …`, `…[uncC-block]`, `…[mini-hdr]`,
    `…[msf1-sequence]`, `…[icc]`, `…[unsupported-feature]`, or
@@ -146,7 +196,7 @@ results are recycled immediately.
 
 ### Design choices
 
-- **Framework-only UI, no AndroidX.** `MainActivity` is a plain
+- **Framework-only UI, no AndroidX.** `GalleryActivity`/`ViewerActivity` are plain
   `android.app.Activity` with programmatic views; the build needs only
   the SDK platform. Sharing likewise uses a small framework
   `ContentProvider` (`ShareCacheProvider`) instead of AndroidX
@@ -162,10 +212,12 @@ results are recycled immediately.
   failed `FindClass` clears its pending exception. A decoder panic
   on corrupt input is caught before it can unwind across the FFI
   boundary.
-- **No INTERNET.** Images arrive via `ACTION_VIEW` / `ACTION_SEND`
-  grants or the Storage Access Framework picker; nothing is uploaded
-  anywhere. The only permissions are `SET_WALLPAPER` (normal) and
-  legacy `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion="28"`).
+- **No INTERNET.** Images arrive via MediaStore (runtime media
+  permission), `ACTION_VIEW` / `ACTION_SEND` grants, or the Storage
+  Access Framework picker; nothing is uploaded anywhere. Permissions:
+  `READ_MEDIA_IMAGES` (API 33+) / `READ_EXTERNAL_STORAGE` (≤32) for
+  the library, `SET_WALLPAPER` (normal), and legacy
+  `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion="28"`) for pre-29 saves.
 - **minSdk 26 (Android 8.0), targetSdk 35.** API 26 gives adaptive
   launcher icons and modern SAF/intent behaviour while covering
   effectively every device in use; target/compile 35 matches current
@@ -269,9 +321,12 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
    .\gradlew.bat assembleDebug --no-daemon
    # BUILD SUCCESSFUL → app\build\outputs\apk\debug\app-debug.apk
    ```
-   On the verifying machine this produced a 4,795,789-byte
-   `app-debug.apk` containing both `.so` files (check with
-   `aapt2 dump badging` from build-tools 35.0.0, or any zip listing).
+   On the verifying machine the OC Photos build produced a
+   4,891,803-byte `app-debug.apk` (SHA256
+   `89C3C0F90E407C756377634F495581E6740E669801E7BE31E8E6E85E7FBC78C7`)
+   and a 4,631,048-byte unsigned `app-release-unsigned.apk`, both
+   containing the two `.so` files (check with `aapt2 dump badging`
+   from build-tools 35.0.0, or any zip listing).
    The APK is build output: it stays under `app/build/` (gitignored),
    never committed. Install with
    `adb install app\build\outputs\apk\debug\app-debug.apk` on a
@@ -286,7 +341,8 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 | JNI crate type-checks for Android ARM64 | host | `cargo check --target aarch64-linux-android --release` → ok |
 | `.so` link for arm64-v8a + x86_64 | this machine (NDK 27.2.12479018) | `cargo ndk … build --release` → ok |
 | Gradle wrapper generation (8.9) | this machine | `gradle wrapper --gradle-version 8.9` → ok, jar/scripts committed |
-| Debug APK build + `.so` packaging | this machine | `./gradlew assembleDebug` → `BUILD SUCCESSFUL`; APK contains both `.so` files |
+| Debug APK build + `.so` packaging | this machine | `./gradlew assembleDebug` → `BUILD SUCCESSFUL`; `aapt2 dump badging`: label `OC Photos`, package `org.opencodecs.ocphotos`, launcher `GalleryActivity`; both `.so` files in the APK |
+| Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 4,631,048 bytes) |
 | On-device/emulator runtime | **not verified** | no device/emulator on the build machine |
 
 The `tiny.heic` fixture (64×48, generated from a colour test pattern
@@ -297,18 +353,29 @@ available via `tests/corpus.ps1` downloads for manual checks.
 ## Known gaps / next steps
 
 - **On-device/emulator smoke test still outstanding**: install the
-  APK and check VIEW + SEND + SEND_MULTIPLE + SAF multi-open of a
-  real iPhone `.heic`, portrait `irot` photos (no double-rotate),
-  pinch/pan/fling feel, double-tap cycle, PNG/JPEG share round-trip,
-  save-to-Pictures, wallpaper, slideshow advancing, recents reopen,
-  process-death restore, and the extension-only fallback
+  APK and check the library (MediaStore permission grant/deny,
+  Pictures/DCIM/Download contents, grid scrolling with hundreds of
+  photos, pinch-density feel), Years/Months/All navigation, albums
+  and search, selection mode, viewer pager + swipe-down-dismiss
+  gesture arbitration vs pinch/pan, double-tap, tap-chrome, info
+  sheet EXIF, favorite persistence, PNG/JPEG share round-trip,
+  MediaStore save + delete confirmation flow, wallpaper, slideshow,
+  SAF import + recents reopen, process-death restore, portrait HEIC
+  `irot` photos (no double-rotate), and the extension-only fallback
   (`android:pathPattern=".*\\.heic"` etc.: verified against the
-  `<data>` docs — `.*` is any sequence and `\\.` a literal period in
-  GLOB mode — but content-URI paths vary by provider and matching is
-  case-sensitive).
+  `<data>` docs — `.*` is any sequence and `\\.` a literal period
+  in GLOB mode — but content-URI paths vary by provider and matching
+  is case-sensitive).
 - No emulator was installed on the build machine (no
   `emulator`/system-image packages), so headless emulator boot was
   not attempted; a device or emulator run is the remaining gap.
+- HEIC grid thumbnails on devices without a platform thumbnail
+  cache fall back to full oc-heif decodes (bounded pool + LRU, see
+  “Architecture / thumbnail strategy”); a persistent on-disk
+  thumbnail cache is future work if large libraries scroll slowly.
+- Non-destructive rotate/edit and iCloud-style cloud sync do not
+  exist (by design — everything is on-device); in-viewer rotate is
+  future work if wanted.
 - `msf1` image sequences are routed to the viewer and rejected with
   the named `msf1-sequence` message; sequence playback is future work.
 - ICC colour management and `mini` HDR/gain-map images are rejected

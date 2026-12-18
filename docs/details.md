@@ -53,7 +53,7 @@ These rules are non-negotiable for all current and future codecs.
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM, built on `oc-hevc`/`oc-av1`; no external codec libraries |
-| Android HEIC viewer (`android/`) | Feature-rich framework-Activity app (`org.opencodecs.heicviewer`): VIEW/SEND/SEND_MULTIPLE/SAF multi-open queue with thumbnail strip/grid, pinch/pan/fling zoom, info panel, PNG/JPEG share, save-to-Pictures, wallpaper, slideshow and recents; displays `oc-heif` pixels from a hand-rolled zero-external-crate JNI bridge (`oc-heic-jni`, workspace-excluded, 4096 px downscale cap); Rust core host-tested, Android-target type-checked, and a debug APK built locally with the SDK/NDK (see `android/README.md`) — on-device runtime not yet verified |
+| OC Photos gallery (`android/`, `org.opencodecs.ocphotos`) | iPhone-Photos-style framework app: MediaStore library (date-grouped grid, Years/Months/All, pinch density, selection mode), Library/Albums/Search tabs, swipe pager viewer with swipe-down dismiss and info sheet (EXIF), favorites/delete/share/save/wallpaper; HEIC/HEIF/AVIF via hand-rolled zero-external-crate JNI (`oc-heic-jni`, workspace-excluded, 4096 px cap), JPEG/PNG via BitmapFactory; debug + unsigned release APKs build locally with the SDK/NDK — on-device runtime not yet verified (see `android/README.md`) |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres and segmentation; bit exact vs dav1d across the corpus, panic-free on corrupt streams. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu` and MP4 `av01`) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
 | Apple ProRes decoder (`oc-prores`) | Working for 4:2:2/4:4:4 without alpha: frame header (dimensions, 4:2:2/4:4:4 chroma — 10-bit by definition for those codes, no depth byte exists — aspect ratio, colour description, alpha channel type, embedded quantisation matrices, version word and matrix-selection byte resolved by oracle mutation probing) and slice-size table parsing/validation (including the slice-resolution byte), plus DC/AC coefficient reconstruction (signed Exp-Golomb DC prediction with magnitude-categorised diff orders, prev-coefficient-indexed AC level tables with previous-run-length-selected Exp-Golomb run orders, empirical scan-order table, greedy power-of-two slice tiling, dequantisation by slice quantiser and embedded matrices, exact integer inverse DCT (fused dequant input with quantiser mapping, per-format constants and rounding stages) with profile-dependent output saturation). Bit-exact (zero differing samples) on solid-colour oracle streams for Proxy/LT/Standard/HQ 4:2:2 and 4444/4444XQ 4:4:4 at all tested sizes including odd geometries, on all 63 single-coefficient 4:2:2 basis patterns, and on dense clips (`tests/prores.ps1` 24/24, including named rejections for alpha and no-matrix headers and colour-byte regressions). Remaining gaps: alpha planes, profile-default matrices (`headerSize=20` / byte 27 selecting defaults), slice resolutions beyond height 1, interlaced frames and frame versions > 1 are rejected by name; dense encoder streams are bit-exact (differing-0 on dense probe subsets, 27264/27264 and 31808/31808 samples). Not in the codec registry (`oc-media` frames have no alpha plane); `ocproresdecode` (MOV via `oc-mp4`, or raw concatenated frames) drives the crate directly and writes raw planar little-endian `u16` YUV (FFmpeg `yuv422p10le`/`yuv444p10le` layout) |
@@ -310,26 +310,30 @@ bilinear chroma upsampling. When the bitstream carries no colour description it
 uses BT.709 for high-definition pictures and BT.601 otherwise. The PNG encoder
 uses stored deflate blocks, so no compression library is needed.
 
-## Android HEIC viewer
+## OC Photos gallery (Android)
 
-`android/` holds an Android app so Android users can open
-iPhone `.heic` photos in the system *Open with* / share flow without a
-separate viewer download and regardless of device HEIF/MediaCodec
-support. A standalone Rust crate (`android/oc-heic-jni`,
-workspace-excluded) wraps `oc_heif::decode_rgba` behind a
-hand-rolled, zero-external-crate JNI boundary (downscale-capped
-packed RGBA + v2 header, named `HEIC_UNSUPPORTED[kind]` errors); the
-Kotlin app is a plain framework `Activity` (no AndroidX) with a
-multi-open queue (thumbnail strip/grid picker, prev/next, slideshow,
-recents), pinch/pan/fling zoom with slider and double-tap cycle, an
-info panel, PNG/JPEG share via a minimal cache `ContentProvider`,
-save-to-Pictures (MediaStore), and wallpaper. Orientation is
-applied by the decoder, not again by the app. The Rust core is
-host-tested (`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`)
-and type-checks for `aarch64-linux-android`; a debug APK has been
-built locally with the SDK/NDK and contains both ABI `.so` files —
-`android/README.md` has the exact bootstrap/build steps and the
-verified/unverified split (on-device runtime still outstanding).
+`android/` holds **OC Photos**, an Android gallery app so users can
+browse and open iPhone `.heic` photos — whether or not the device
+handles HEIF itself — alongside JPEG/PNG/WebP/GIF. A standalone Rust
+crate (`android/oc-heic-jni`, workspace-excluded) wraps
+`oc_heif::decode_rgba` behind a hand-rolled, zero-external-crate JNI
+boundary (downscale-capped packed RGBA + v2 header, named
+`HEIC_UNSUPPORTED[kind]` errors); raster formats decode through the
+framework `BitmapFactory` with `inSampleSize` and EXIF orientation.
+The Kotlin app is plain framework Activities (no AndroidX):
+`GalleryActivity` (MediaStore library with Years/Months/All
+segments, date headers, pinch-to-change density, Albums incl.
+Favorites/Recents/HEIC/JPEG/PNG/Saved/Screenshots, Search, and
+long-press selection) and `ViewerActivity` (hand-rolled swipe pager,
+swipe-down dismiss, tap chrome, info sheet, favorite/delete/share/
+save/wallpaper/slideshow). Orientation for HEIC is applied by the
+decoder, not again by the app. The Rust core is host-tested
+(`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`) and
+type-checks for `aarch64-linux-android`; debug and unsigned release
+APKs have been built locally with the SDK/NDK and contain both ABI
+`.so` files — `android/README.md` has the exact bootstrap/build
+steps and the verified/unverified split (on-device runtime still
+outstanding).
 
 ## Testing
 

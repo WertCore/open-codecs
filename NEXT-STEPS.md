@@ -331,14 +331,17 @@ New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
-**Android HEIC viewer (`android/`).** A framework-only Android app
-opens `.heic`/`.heif` via VIEW/SEND/SEND_MULTIPLE/SAF intents (queue,
-thumbnail strip/grid, slideshow, recents) and shows `oc-heif` pixels
-through the workspace-excluded `oc-heic-jni` crate (hand-rolled JNI,
-downscale-capped packed RGBA, named unsupported-tail errors), with
-pinch/pan/fling zoom, PNG/JPEG share, save-to-Pictures and wallpaper.
-The Rust core is host-tested and checks for `aarch64-linux-android`,
-and a debug APK has been built locally with the Android SDK/NDK
+**OC Photos gallery (`android/`, `org.opencodecs.ocphotos`).** A
+framework-only, iPhone-Photos-style gallery: MediaStore library
+(date-grouped grid, Years/Months/All segments, pinch density),
+Library/Albums/Search tabs (Favorites, HEIC/JPEG/PNG smart albums,
+Saved, Screenshots), long-press selection, and a full-screen swipe
+viewer (swipe-down dismiss, tap chrome, info sheet with EXIF,
+favorite/delete/share/save/wallpaper/slideshow). HEIC/HEIF/AVIF
+decode through the workspace-excluded `oc-heic-jni` crate
+(hand-rolled JNI, downscale-capped packed RGBA, named errors);
+JPEG/PNG/WebP/GIF via framework `BitmapFactory`. Debug and unsigned
+release APKs build locally with the SDK/NDK under `E:\softwares`
 (exact steps in `android/README.md`); on-device/emulator runtime is
 still unproven — that smoke test is the remaining step.
 
