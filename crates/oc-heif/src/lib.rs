@@ -2753,4 +2753,141 @@ mod tests {
         assert_eq!(back, image);
     }
 
+    fn aux_c(urn: &str) -> Property {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(urn.as_bytes());
+        payload.push(0);
+        Property {
+            kind: *b"auxC",
+            payload,
+            essential: false,
+        }
+    }
+
+    fn test_item(id: u32, item_type: &[u8; 4]) -> Item {
+        Item {
+            id,
+            item_type: *item_type,
+            name: String::new(),
+            construction_method: 0,
+            base_offset: 0,
+            extents: Vec::new(),
+        }
+    }
+
+    fn aux_file(
+        items: Vec<Item>,
+        refs: Vec<([u8; 4], u32, Vec<u32>)>,
+        props: Vec<Property>,
+        assoc: Vec<(u32, Vec<(bool, usize)>)>,
+    ) -> File<'static> {
+        File {
+            data: &[],
+            idat: None,
+            primary: 1,
+            items,
+            refs,
+            props,
+            assoc,
+        }
+    }
+
+    #[test]
+    fn auxc_full_box_type_is_parsed() {
+        let file = aux_file(
+            vec![test_item(1, b"hvc1"), test_item(2, b"hvc1")],
+            vec![],
+            vec![
+                aux_c("urn:mpeg:hevc:2015:auxid:1"),
+                aux_c("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"),
+            ],
+            vec![(2, vec![(true, 1)]), (1, vec![(false, 2)])],
+        );
+        assert_eq!(
+            file.item_props(2).aux_type.as_deref(),
+            Some("urn:mpeg:hevc:2015:auxid:1")
+        );
+        assert_eq!(
+            file.item_props(1).aux_type.as_deref(),
+            Some("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha")
+        );
+        assert!(is_alpha_aux_type("urn:mpeg:hevc:2015:auxid:1"));
+        assert!(is_alpha_aux_type(
+            "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+        ));
+        assert!(!is_alpha_aux_type(
+            "tag:apple.com,2023:photo:aux:styledeltamap"
+        ));
+        assert!(!is_alpha_aux_type(
+            "urn:com:apple:photo:2020:aux:hdrgainmap"
+        ));
+        assert!(!is_alpha_aux_type(
+            "urn:mpeg:mpegB:cicp:systems:auxiliary:depth"
+        ));
+    }
+
+    #[test]
+    fn non_alpha_aux_items_are_ignored() {
+        // The first auxl target is Apple's styledeltamap grid: before the
+        // auxC check this failed with "unsupported HEIF alpha item type
+        // 'grid'".  A gain map follows it.
+        let file = aux_file(
+            vec![
+                test_item(1, b"hvc1"),
+                test_item(2, b"grid"),
+                test_item(3, b"hvc1"),
+            ],
+            vec![(*b"auxl", 2, vec![1]), (*b"auxl", 3, vec![1])],
+            vec![
+                aux_c("tag:apple.com,2023:photo:aux:styledeltamap"),
+                aux_c("urn:com:apple:photo:2020:aux:hdrgainmap"),
+            ],
+            vec![(2, vec![(true, 1)]), (3, vec![(true, 2)])],
+        );
+        assert_eq!(file.decode_alpha_for(1, 64, 48).unwrap(), None);
+    }
+
+    #[test]
+    fn alpha_aux_item_is_selected_past_non_alpha_ones() {
+        // Item 2 is a non-alpha grid; item 3 claims to be alpha with an
+        // item type the decoder does not know, so the error must name
+        // 'zzzz' (proving 2 was skipped and 3 selected).
+        let file = aux_file(
+            vec![
+                test_item(1, b"hvc1"),
+                test_item(2, b"grid"),
+                test_item(3, b"zzzz"),
+            ],
+            vec![(*b"auxl", 2, vec![1]), (*b"auxl", 3, vec![1])],
+            vec![
+                aux_c("tag:apple.com,2023:photo:aux:styledeltamap"),
+                aux_c("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"),
+            ],
+            vec![(2, vec![(true, 1)]), (3, vec![(true, 2)])],
+        );
+        let error = file.decode_alpha_for(1, 64, 48).unwrap_err();
+        assert!(error.0.contains("'zzzz'"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn alpha_grid_tiles_are_stitched_and_cropped() {
+        let tiles = vec![
+            (4, 6, vec![10u8; 24]),
+            (4, 6, vec![20u8; 24]),
+            (4, 6, vec![30u8; 24]),
+            (4, 6, vec![40u8; 24]),
+        ];
+        // 2x2 grid of 4x6 tiles cropped to 7x11.
+        let plane = stitch_alpha_grid(7, 11, 4, 2, &tiles).unwrap();
+        assert_eq!(plane.len(), 77);
+        let at = |x: usize, y: usize| plane[y * 7 + x];
+        assert_eq!(at(0, 0), 10);
+        assert_eq!(at(3, 5), 10);
+        assert_eq!(at(4, 0), 20);
+        assert_eq!(at(6, 5), 20);
+        assert_eq!(at(0, 6), 30);
+        assert_eq!(at(3, 10), 30);
+        assert_eq!(at(4, 6), 40);
+        assert_eq!(at(6, 10), 40);
+    }
 }
