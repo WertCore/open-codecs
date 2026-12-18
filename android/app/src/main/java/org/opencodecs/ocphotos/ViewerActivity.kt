@@ -369,7 +369,6 @@ class ViewerActivity : Activity() {
             )
         }
         Ui.edgeToEdge(this)
-        Ui.systemBarIcons(this, true)
 
         pager = PagerLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -486,6 +485,8 @@ class ViewerActivity : Activity() {
         }
 
         setContentView(rootView)
+        // The insets controller only exists once the decor view is attached.
+        Ui.systemBarIcons(this, true)
     }
 
     private fun toolbarButton(label: String, onClick: () -> Unit): Button = Button(this).apply {

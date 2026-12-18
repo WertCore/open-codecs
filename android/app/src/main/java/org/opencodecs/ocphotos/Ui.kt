@@ -85,11 +85,17 @@ object Ui {
         view.requestApplyInsets()
     }
 
-    /** Light status/nav icons on dark surfaces, dark icons on light ones. */
+    /**
+     * Light status/nav icons on dark surfaces, dark icons on light ones.
+     * Safe to call before the content view is set: until the decor view is
+     * attached there is no insets controller, so the call is a no-op and
+     * the next invocation (after [android.app.Activity.setContentView])
+     * applies the appearance.
+     */
     @Suppress("DEPRECATION")
     fun systemBarIcons(activity: Activity, darkBackground: Boolean) {
         if (Build.VERSION.SDK_INT >= 30) {
-            val controller = activity.window.insetsController ?: return
+            val controller = runCatching { activity.window.insetsController }.getOrNull() ?: return
             val appearance = if (darkBackground) 0 else
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS

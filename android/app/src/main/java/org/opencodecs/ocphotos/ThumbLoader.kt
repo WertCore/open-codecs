@@ -89,8 +89,10 @@ class ThumbLoader(
         // same cache entries instead of re-decoding every visible tile.
         val size = ((targetPx.coerceAtLeast(64) + 127) / 128) * 128
         val key = keyOf(item, size)
-        val previous = target.tag as? String
-        target.tag = key
+        // Store the key in a dedicated tag slot: the default tag identifies
+        // recycled cell children (image/fav/check) in the gallery adapter.
+        val previous = target.getTag(R.id.thumb_key) as? String
+        target.setTag(R.id.thumb_key, key)
         synchronized(lock) {
             if (previous != null && previous != key) wanted[previous] = (wanted[previous] ?: 1) - 1
             wanted[key] = (wanted[key] ?: 0) + 1
@@ -120,7 +122,7 @@ class ThumbLoader(
             waiters.remove(key)?.mapNotNull { it.get() } ?: emptyList()
         }
         if (bitmap == null) return
-        for (view in targets) if (view.tag == key) view.setImageBitmap(bitmap)
+        for (view in targets) if (view.getTag(R.id.thumb_key) == key) view.setImageBitmap(bitmap)
     }
 
     private inner class ThumbTask(
