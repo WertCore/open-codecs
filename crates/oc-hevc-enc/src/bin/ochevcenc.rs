@@ -1,4 +1,4 @@
-//! `ochevcenc <input.yuv> <output.265|output.mp4> <W>x<H> [--frames N] [--qp N] [--fps N]`
+//! `ochevcenc <input.yuv> <output.265|output.mp4> <W>x<H> [--frames N] [--qp N] [--fps N] [--no-weighted]`
 //!
 //! Reads raw 4:2:0 8-bit frames and writes an Annex B HEVC stream, or
 //! an MP4 file when the output name ends in `.mp4`.
@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
-        eprintln!("usage: ochevcenc <input.yuv> <output.265|output.mp4> <W>x<H> [--frames N] [--qp N] [--fps N]");
+        eprintln!("usage: ochevcenc <input.yuv> <output.265|output.mp4> <W>x<H> [--frames N] [--qp N] [--fps N] [--no-weighted]");
         std::process::exit(2);
     }
     let (input, output, size) = (&args[0], &args[1], &args[2]);
@@ -35,6 +35,7 @@ fn main() {
     let mut frames: Option<usize> = None;
     let mut qp = 30i32;
     let mut fps = 30u32;
+    let mut weighted = true;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -49,6 +50,10 @@ fn main() {
             "--fps" if i + 1 < args.len() => {
                 fps = args[i + 1].parse().unwrap_or(30);
                 i += 2;
+            }
+            "--no-weighted" => {
+                weighted = false;
+                i += 1;
             }
             other => {
                 eprintln!("unknown option {other}");
@@ -67,6 +72,7 @@ fn main() {
         width,
         height,
         qp,
+        weighted,
     };
     let frame_bytes = (width as usize) * (height as usize) * 3 / 2;
     let count = frames.unwrap_or_else(|| data.len() / frame_bytes.max(1));

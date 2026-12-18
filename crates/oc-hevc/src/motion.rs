@@ -988,10 +988,12 @@ pub fn predict(
         let denom = if c == 0 {
             pw.luma_log2_weight_denom
         } else {
-            (pw.luma_log2_weight_denom as i32 + pw.delta_chroma_log2_weight_denom).max(0) as u32
+            (pw.luma_log2_weight_denom as i32 + pw.delta_chroma_log2_weight_denom).clamp(0, 7) as u32
         };
         let log2wd = denom + shift1;
-        let offset_shift = bd.saturating_sub(8);
+        // Derived offsets from 7.4.7.3 are already scaled by
+        // 1 << (bd - 8) in the parser, so both paths below consume
+        // them directly (no per-path offset shift).
         let mut data = vec![0u16; w * h];
         for i in 0..w * h {
             let v = if vi.used[0] && vi.used[1] {
@@ -1003,8 +1005,7 @@ pub fn predict(
                 } else {
                     let (w0, o0) = weight_of(pw, 0, vi.ref_idx[0], c);
                     let (w1, o1) = weight_of(pw, 1, vi.ref_idx[1], c);
-                    let rnd = (o0 + o1 + 1) << log2wd;
-                    clip3(0, max, (a * w0 + b * w1 + rnd) >> (log2wd + 1))
+                    apply_weights_bi(a, b, (w0, o0), (w1, o1), log2wd, max)
                 }
             } else {
                 let l = if vi.used[0] { 0 } else { 1 };
@@ -1014,8 +1015,7 @@ pub fn predict(
                     clip3(0, max, (a + off) >> shift1)
                 } else {
                     let (wt, o) = weight_of(pw, l, vi.ref_idx[l], c);
-                    let off = 1i32 << (log2wd - 1);
-                    clip3(0, max, ((a * wt + off) >> log2wd) + (o << offset_shift))
+                    apply_weights_single(a, (wt, o), log2wd, max)
                 }
             };
             data[i] = v as u16;
@@ -1023,6 +1023,22 @@ pub fn predict(
         pred.data[c] = data;
     }
     pred
+}
+
+/// Single-list weighted combination (8.5.3.7.2): the derived offset
+/// (already scaled by 1 << (bd-8) in the 7.4.7.3 derivation) is added
+/// after the weighted rounding shift.
+fn apply_weights_single(a: i32, wt_o: (i32, i32), log2wd: u32, max: i32) -> i32 {
+    let off = 1i32 << (log2wd - 1);
+    clip3(0, max, ((a * wt_o.0 + off) >> log2wd) + wt_o.1)
+}
+
+/// Bi-predictive weighted combination: both lists' derived
+/// (already scaled) offsets enter through the `(o0 + o1 + 1) <<
+/// log2wd` term, so 10-bit offsets are not under-applied.
+fn apply_weights_bi(a: i32, b: i32, w0: (i32, i32), w1: (i32, i32), log2wd: u32, max: i32) -> i32 {
+    let rnd = (w0.1 + w1.1 + 1) << log2wd;
+    clip3(0, max, (a * w0.0 + b * w1.0 + rnd) >> (log2wd + 1))
 }
 
 /// Weight and offset of one reference index of one colour component.
@@ -1131,6 +1147,43 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn weighted_at_ten_bit_uses_scaled_offsets() {
+        // bd=10: mc samples are at <<4 precision (shift1 = 4), denom
+        // 5 gives log2wd = 9.  Derived offsets are scaled x4 (e.g.
+        // -128 in 8-bit units is -512 here); both single and bi
+        // paths must consume them at that scale.  Expected values
+        // are the spec formulas spelled out.
+        let (log2wd, max) = (9u32, 1023i32);
+        let a = 400 << 4;
+        let single = apply_weights_single(a, (64, -512), log2wd, max);
+        let expect_single = (((a * 64 + (1 << 8)) >> 9) - 512).clamp(0, max);
+        assert_eq!(single, expect_single);
+        assert_eq!(single, 288);
+        let bi = apply_weights_bi(a, a, (64, -512), (64, -512), log2wd, max);
+        let expect_bi = ((a * 64 + a * 64 + ((-512 - 512 + 1) << 9)) >> 10).clamp(0, max);
+        assert_eq!(bi, expect_bi);
+        assert_eq!(bi, 288);
+        // Default weights at bd=10 reproduce the unweighted
+        // single/bi rounding at <<4 precision.
+        for &s in &[0i32, 1, 400, 1023, -50, 2000] {
+            let a = s << 4;
+            assert_eq!(
+                apply_weights_single(a, (32, 0), log2wd, max),
+                ((a + 8) >> 4).clamp(0, max),
+                "single default s={s}"
+            );
+            for &t in &[0i32, 333, 1023] {
+                let b = t << 4;
+                assert_eq!(
+                    apply_weights_bi(a, b, (32, 0), (32, 0), log2wd, max),
+                    ((a + b + 16) >> 5).clamp(0, max),
+                    "bi default s={s} t={t}"
+                );
+            }
+        }
     }
 
     #[test]

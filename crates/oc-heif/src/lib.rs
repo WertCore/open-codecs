@@ -257,6 +257,8 @@ struct ItemProps {
     rotation: u8,
     mirror: Option<u8>,
     clap: Option<[u32; 8]>,
+    /// `auxC` auxiliary type URN (alpha, depth, gain map, ...).
+    aux_type: Option<String>,
 }
 
 struct File<'a> {
@@ -591,6 +593,16 @@ impl<'a> File<'a> {
             .unwrap_or_default()
     }
 
+    /// Tile item ids of a `grid` item, in row-major order.
+    fn grid_tiles(&self, item: &Item) -> Vec<u32> {
+        self.refs
+            .iter()
+            .find(|(kind, from, _)| kind == b"dimg" && *from == item.id)
+            .or_else(|| self.refs.iter().find(|(_, from, _)| *from == item.id))
+            .map(|(_, _, to)| to.clone())
+            .unwrap_or_default()
+    }
+
     fn item(&self, id: u32) -> Result<&Item> {
         self.items
             .iter()
@@ -677,6 +689,15 @@ impl<'a> File<'a> {
                         if ok {
                             out.clap = Some(v);
                         }
+                    }
+                }
+                b"auxC" => {
+                    // Full box: version/flags then a null-terminated
+                    // auxiliary type URN (ISO/IEC 23008-12 6.5.8).
+                    if p.payload.len() > 4 {
+                        let body = &p.payload[4..];
+                        let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                        out.aux_type = Some(String::from_utf8_lossy(&body[..end]).into_owned());
                     }
                 }
                 _ => {}
@@ -777,31 +798,61 @@ impl<'a> File<'a> {
         }
     }
 
-    /// Decodes the auxiliary alpha image referenced from item `from`
+    /// Decodes the auxiliary alpha image referenced from item `master`
     /// (auxl reference), resampled to the main image size when needed.
     /// Alpha items are coded grayscale images; for HEVC the luma plane
     /// is the alpha, scaled to 8 bit.
-    fn decode_alpha_for(&self, master: u32, width: usize, height: usize) -> Result<Option<Vec<u8>>> {
+    ///
+    /// A master item may carry several auxiliary images (depth, HDR gain
+    /// maps, Apple styledelta/skymatte/linear-thumbnail items). Only an
+    /// auxiliary item whose `auxC` type identifies alpha contributes an
+    /// alpha plane; the remaining ones are ignored.
+    fn decode_alpha_for(
+        &self,
+        master: u32,
+        width: usize,
+        height: usize,
+    ) -> Result<Option<Vec<u8>>> {
         // The auxl reference runs from the auxiliary item to the master
-        // item, so the alpha item is the reference's source.
-        let alpha_id = self
+        // item, so each candidate alpha item is the reference's source.
+        for alpha_id in self
             .refs
             .iter()
-            .find(|(kind, _, to)| kind == b"auxl" && to.contains(&master))
-            .map(|(_, from_item, _)| *from_item);
-        let Some(alpha_id) = alpha_id else {
-            return Ok(None);
-        };
-        let item = self.item(alpha_id)?;
-        let props = self.item_props(item.id);
-        let (aw, ah, data) = match &item.item_type {
+            .filter(|(kind, _, to)| kind == b"auxl" && to.contains(&master))
+            .map(|(_, from, _)| *from)
+        {
+            let item = self.item(alpha_id)?;
+            let props = self.item_props(item.id);
+            let is_alpha = props.aux_type.as_deref().is_some_and(is_alpha_aux_type);
+            if !is_alpha {
+                continue;
+            }
+            let (aw, ah, data) = self.decode_alpha_item(item, &props, 0)?;
+            if aw == width && ah == height {
+                return Ok(Some(data));
+            } else {
+                return Ok(Some(resample_nearest(&data, aw, ah, width, height)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decodes one alpha auxiliary item to an 8-bit grayscale plane,
+    /// following `grid` references for tiled alpha planes.
+    fn decode_alpha_item(
+        &self,
+        item: &Item,
+        props: &ItemProps,
+        depth: usize,
+    ) -> Result<(usize, usize, Vec<u8>)> {
+        match &item.item_type {
             b"hvc1" | b"hev1" => {
                 let hvcc = props
                     .hvc_c
                     .as_ref()
                     .ok_or_else(|| Error("alpha item has no hvcC property".into()))?;
                 let payload = self.item_payload(item)?;
-                let picture = decode_hevc_payload(&payload, hvcc, &props)?;
+                let (picture, _vui) = decode_hevc_payload(&payload, hvcc, props)?;
                 let max = ((1u32 << picture.bit_depth.min(16)) - 1) as f32;
                 let mut v = Vec::with_capacity(picture.visible_width * picture.visible_height);
                 for y in 0..picture.visible_height {
@@ -810,38 +861,54 @@ impl<'a> File<'a> {
                         v.push((s / max * 255.0).round() as u8);
                     }
                 }
-                (picture.visible_width, picture.visible_height, v)
+                Ok((picture.visible_width, picture.visible_height, v))
             }
             b"unci" => {
-                let img = self.decode_unci_item(item, &props)?;
+                let img = self.decode_unci_item(item, props)?;
                 match img.alpha {
-                    Some(a) => (img.width, img.height, a),
+                    Some(a) => Ok((img.width, img.height, a)),
                     None => {
                         let v = img.rgb.chunks_exact(3).map(|px| px[0]).collect();
-                        (img.width, img.height, v)
+                        Ok((img.width, img.height, v))
                     }
                 }
             }
             b"av01" => {
-                let (decoded, seq) = self.decode_av1_picture(item, &props)?;
+                let (decoded, seq) = self.decode_av1_picture(item, props)?;
                 let max = ((1u32 << seq.color.bit_depth.min(16)) - 1) as f32;
                 let v = decoded.planes[0]
                     .iter()
                     .map(|&s| (s as f32 / max * 255.0).round() as u8)
                     .collect();
-                (decoded.width, decoded.height, v)
+                Ok((decoded.width, decoded.height, v))
             }
-            other => {
-                return err(format!(
-                    "unsupported HEIF alpha item type '{}'",
-                    fourcc(other)
-                ))
+            b"grid" => {
+                if depth >= 4 {
+                    return err("HEIF alpha grid nesting is too deep");
+                }
+                let payload = self.item_payload(item)?;
+                let (out_w, out_h, rows, cols) = grid_layout(&payload)?;
+                let tiles = self.grid_tiles(item);
+                if tiles.len() < rows * cols {
+                    return err(format!(
+                        "alpha grid needs {} tiles but dimg lists {}",
+                        rows * cols,
+                        tiles.len()
+                    ));
+                }
+                let mut decoded = Vec::with_capacity(rows * cols);
+                for &tile_id in tiles.iter().take(rows * cols) {
+                    let tile = self.item(tile_id)?;
+                    let tile_props = self.item_props(tile.id);
+                    decoded.push(self.decode_alpha_item(tile, &tile_props, depth + 1)?);
+                }
+                let plane = stitch_alpha_grid(out_w, out_h, rows * cols, cols, &decoded)?;
+                Ok((out_w, out_h, plane))
             }
-        };
-        if aw == width && ah == height {
-            Ok(Some(data))
-        } else {
-            Ok(Some(resample_nearest(&data, aw, ah, width, height)))
+            other => err(format!(
+                "unsupported HEIF alpha item type '{}'",
+                fourcc(other)
+            )),
         }
     }
 
@@ -914,20 +981,14 @@ impl<'a> File<'a> {
             .as_ref()
             .ok_or_else(|| Error("HEVC item has no hvcC property".into()))?;
         let payload = self.item_payload(item)?;
-        let picture = decode_hevc_payload(&payload, hvcc, props)?;
-        picture_to_image(picture, &props.color)
+        let (picture, vui) = decode_hevc_payload(&payload, hvcc, props)?;
+        picture_to_image(picture, &hevc_color(&props.color, vui.as_ref()))
     }
 
     fn decode_grid(&self, item: &Item, props: &ItemProps) -> Result<Image> {
         let payload = self.item_payload(item)?;
         let (out_w, out_h, rows, cols) = grid_layout(&payload)?;
-        let tiles = self
-            .refs
-            .iter()
-            .find(|(kind, from, _)| kind == b"dimg" && *from == item.id)
-            .or_else(|| self.refs.iter().find(|(_, from, _)| *from == item.id))
-            .map(|(_, _, to)| to.clone())
-            .unwrap_or_default();
+        let tiles = self.grid_tiles(item);
         if tiles.len() < rows * cols {
             return err(format!(
                 "grid needs {} tiles but dimg lists {}",
@@ -977,6 +1038,58 @@ impl<'a> File<'a> {
             alpha: None,
         })
     }
+}
+
+/// Stitches decoded alpha grid tiles (`tiles` is row-major, `cols` wide)
+/// into an `out_w` x `out_h` plane, cropping the last row/column of
+/// tiles when the grid is not an exact multiple of the tile size.
+fn stitch_alpha_grid(
+    out_w: usize,
+    out_h: usize,
+    tile_count: usize,
+    cols: usize,
+    tiles: &[(usize, usize, Vec<u8>)],
+) -> Result<Vec<u8>> {
+    let tile_w = tiles.first().map(|t| t.0).unwrap_or(0);
+    let tile_h = tiles.first().map(|t| t.1).unwrap_or(0);
+    if tile_w == 0 || tile_h == 0 || cols == 0 {
+        return err("alpha grid tile decoded to an empty image");
+    }
+    let total = out_w
+        .checked_mul(out_h)
+        .ok_or_else(|| Error("alpha grid is too large".into()))?;
+    let mut plane = vec![0u8; total];
+    for (index, (tw, th, tile)) in tiles.iter().take(tile_count).enumerate() {
+        if tile.len() < tw.saturating_mul(*th) {
+            return err("alpha grid tile is truncated");
+        }
+        let ox = (index % cols) * tile_w;
+        let oy = (index / cols) * tile_h;
+        for y in 0..*th {
+            let dy = oy + y;
+            if dy >= out_h {
+                break;
+            }
+            for x in 0..*tw {
+                let dx = ox + x;
+                if dx >= out_w {
+                    break;
+                }
+                plane[dy * out_w + dx] = tile[y * *tw + x];
+            }
+        }
+    }
+    Ok(plane)
+}
+
+/// Whether an `auxC` type URN identifies an alpha auxiliary image:
+/// the CICP auxiliary type (ISO/IEC 23091-3) or the legacy HEVC
+/// `auxid:1` form.
+fn is_alpha_aux_type(aux_type: &str) -> bool {
+    matches!(
+        aux_type,
+        "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha" | "urn:mpeg:hevc:2015:auxid:1"
+    )
 }
 
 fn parse_pitm(data: &[u8]) -> Result<u32> {
@@ -2036,7 +2149,7 @@ fn inflate_raw(data: &[u8]) -> Result<(Vec<u8>, usize)> {
     Ok((out, br.pos.div_ceil(8)))
 }
 
-fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Picture> {
+fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<(Picture, Option<oc_hevc::param::Vui>)> {
     let mut decoder = Decoder::new();
     for nal in &hvcc.parameter_sets {
         decoder
@@ -2076,7 +2189,8 @@ fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<Pi
             // decoded visible area.
         }
     }
-    Ok(picture)
+    let vui = decoder.active_sps().and_then(|sps| sps.vui.clone());
+    Ok((picture, vui))
 }
 
 fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
@@ -2093,6 +2207,22 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
         color,
         mono,
     )
+}
+
+/// Effective colour description for an HEVC item.  A `colr` nclx
+/// property wins; otherwise the SPS VUI supplies matrix and range
+/// (ISO/IEC 23008-12 Annex B/B.3); with neither the defaults apply.
+fn hevc_color(props: &Color, vui: Option<&oc_hevc::param::Vui>) -> Color {
+    if props.matrix != 0 {
+        return props.clone();
+    }
+    match vui {
+        Some(vui) => Color {
+            matrix: vui.matrix_coeffs.unwrap_or(2) as u16,
+            full_range: vui.video_full_range,
+        },
+        None => props.clone(),
+    }
 }
 
 /// Converts tightly packed u16 planes (full-range or limited-range
@@ -2759,5 +2889,143 @@ mod tests {
         assert_eq!((rotated.width, rotated.height), (3, 2));
         let back = apply_mirror_rotation(rotated, 3, None);
         assert_eq!(back, image);
+    }
+
+    fn aux_c(urn: &str) -> Property {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(urn.as_bytes());
+        payload.push(0);
+        Property {
+            kind: *b"auxC",
+            payload,
+            essential: false,
+        }
+    }
+
+    fn test_item(id: u32, item_type: &[u8; 4]) -> Item {
+        Item {
+            id,
+            item_type: *item_type,
+            name: String::new(),
+            construction_method: 0,
+            base_offset: 0,
+            extents: Vec::new(),
+        }
+    }
+
+    fn aux_file(
+        items: Vec<Item>,
+        refs: Vec<([u8; 4], u32, Vec<u32>)>,
+        props: Vec<Property>,
+        assoc: Vec<(u32, Vec<(bool, usize)>)>,
+    ) -> File<'static> {
+        File {
+            data: &[],
+            idat: None,
+            primary: 1,
+            items,
+            refs,
+            props,
+            assoc,
+        }
+    }
+
+    #[test]
+    fn auxc_full_box_type_is_parsed() {
+        let file = aux_file(
+            vec![test_item(1, b"hvc1"), test_item(2, b"hvc1")],
+            vec![],
+            vec![
+                aux_c("urn:mpeg:hevc:2015:auxid:1"),
+                aux_c("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"),
+            ],
+            vec![(2, vec![(true, 1)]), (1, vec![(false, 2)])],
+        );
+        assert_eq!(
+            file.item_props(2).aux_type.as_deref(),
+            Some("urn:mpeg:hevc:2015:auxid:1")
+        );
+        assert_eq!(
+            file.item_props(1).aux_type.as_deref(),
+            Some("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha")
+        );
+        assert!(is_alpha_aux_type("urn:mpeg:hevc:2015:auxid:1"));
+        assert!(is_alpha_aux_type(
+            "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+        ));
+        assert!(!is_alpha_aux_type(
+            "tag:apple.com,2023:photo:aux:styledeltamap"
+        ));
+        assert!(!is_alpha_aux_type(
+            "urn:com:apple:photo:2020:aux:hdrgainmap"
+        ));
+        assert!(!is_alpha_aux_type(
+            "urn:mpeg:mpegB:cicp:systems:auxiliary:depth"
+        ));
+    }
+
+    #[test]
+    fn non_alpha_aux_items_are_ignored() {
+        // The first auxl target is Apple's styledeltamap grid: before the
+        // auxC check this failed with "unsupported HEIF alpha item type
+        // 'grid'".  A gain map follows it.
+        let file = aux_file(
+            vec![
+                test_item(1, b"hvc1"),
+                test_item(2, b"grid"),
+                test_item(3, b"hvc1"),
+            ],
+            vec![(*b"auxl", 2, vec![1]), (*b"auxl", 3, vec![1])],
+            vec![
+                aux_c("tag:apple.com,2023:photo:aux:styledeltamap"),
+                aux_c("urn:com:apple:photo:2020:aux:hdrgainmap"),
+            ],
+            vec![(2, vec![(true, 1)]), (3, vec![(true, 2)])],
+        );
+        assert_eq!(file.decode_alpha_for(1, 64, 48).unwrap(), None);
+    }
+
+    #[test]
+    fn alpha_aux_item_is_selected_past_non_alpha_ones() {
+        // Item 2 is a non-alpha grid; item 3 claims to be alpha with an
+        // item type the decoder does not know, so the error must name
+        // 'zzzz' (proving 2 was skipped and 3 selected).
+        let file = aux_file(
+            vec![
+                test_item(1, b"hvc1"),
+                test_item(2, b"grid"),
+                test_item(3, b"zzzz"),
+            ],
+            vec![(*b"auxl", 2, vec![1]), (*b"auxl", 3, vec![1])],
+            vec![
+                aux_c("tag:apple.com,2023:photo:aux:styledeltamap"),
+                aux_c("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"),
+            ],
+            vec![(2, vec![(true, 1)]), (3, vec![(true, 2)])],
+        );
+        let error = file.decode_alpha_for(1, 64, 48).unwrap_err();
+        assert!(error.0.contains("'zzzz'"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn alpha_grid_tiles_are_stitched_and_cropped() {
+        let tiles = vec![
+            (4, 6, vec![10u8; 24]),
+            (4, 6, vec![20u8; 24]),
+            (4, 6, vec![30u8; 24]),
+            (4, 6, vec![40u8; 24]),
+        ];
+        // 2x2 grid of 4x6 tiles cropped to 7x11.
+        let plane = stitch_alpha_grid(7, 11, 4, 2, &tiles).unwrap();
+        assert_eq!(plane.len(), 77);
+        let at = |x: usize, y: usize| plane[y * 7 + x];
+        assert_eq!(at(0, 0), 10);
+        assert_eq!(at(3, 5), 10);
+        assert_eq!(at(4, 0), 20);
+        assert_eq!(at(6, 5), 20);
+        assert_eq!(at(0, 6), 30);
+        assert_eq!(at(3, 10), 30);
+        assert_eq!(at(4, 6), 40);
+        assert_eq!(at(6, 10), 40);
     }
 }

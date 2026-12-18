@@ -48,7 +48,7 @@ These rules are non-negotiable for all current and future codecs.
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
-| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 11/11 incl. the 7-frame GOP, 20-frame POC wrap and QP0/QP51). Weighted prediction and CU partitioning are next |
+| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
@@ -63,7 +63,9 @@ Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 a 2x2 tiled 1280x720 stream (2,763,531 samples over 4 frames, zero
 differences), and across a 63-clip regression suite covering B-pyramids, 4:2:2
 and 4:4:4 chroma, wavefront processing, tiles off, CTU sizes 16/32/64,
-weighted prediction, AMP, intra-only, lossless, and 8- and 10-bit streams.
+weighted-flag streams (corpus tables are default-only; flagged
+luma/chroma weight derivation is verified against libx265 streams in
+`tests/enc.ps1`), AMP, intra-only, lossless, and 8- and 10-bit streams.
 
 MP3 is bit exact against FFmpeg on a synthetic matrix covering mono and stereo
 at 32/64/128/192 kbps (zero differing samples over 1,156 frames) and on the
@@ -306,8 +308,9 @@ decoding them incorrectly. Output channel order follows the WAVE mask
 
 `oc-heif` reads `hvc1`/`hev1`, `av01` and `unci` items and `grid` collections, applies `irot`,
 `imir` and `clap`, and converts YUV to RGB with spec-correct centre-sited
-bilinear chroma upsampling. When the bitstream carries no colour description it
-uses BT.709 for high-definition pictures and BT.601 otherwise. The PNG encoder
+bilinear chroma upsampling. Colour comes from the `colr` nclx property when present,
+then the HEVC SPS VUI (matrix and range) for `hvc1`/`hev1` items, and otherwise
+BT.709 for high-definition pictures and BT.601 below that. The PNG encoder
 uses stored deflate blocks, so no compression library is needed.
 
 ## OC Photos gallery (Android)
@@ -437,8 +440,8 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   by name (zlib/deflate entities decode); image sequences (`msf1` tracks)
   are not read. AVIF, uncompressed (`unci`), `iden` and auxiliary alpha
   items are decoded.
-  Colour management beyond the nclx matrix/range (ICC profiles) is absent;
-  `mini` HDR/gain-map files are rejected by name
+  ICC profiles are not applied (nclx matrix/range and the HEVC VUI colour
+  description are honoured); `mini` HDR/gain-map files are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * Apple ProRes (`oc-prores`): DC/AC

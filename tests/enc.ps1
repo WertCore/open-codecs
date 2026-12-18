@@ -1,7 +1,7 @@
 # Encoder conformance: ochevcenc writes an HEVC stream whose first
 # frame is all-intra (IDR) and whose following frames use an
 # I-B-B-P GOP (fractional-pel ME, merge/skip, AMVP, bi-predictive B
-# slices): 64x64 CTUs, transform units split 32->16->8 with coded
+# slices, per-slice weighted prediction): 64x64 CTUs, transform units split 32->16->8 with coded
 # residuals.  FFmpeg is the oracle: its decode must match our decoder
 # sample for sample, and the stream must stay close to the input.
 $ErrorActionPreference='Continue'
@@ -138,6 +138,69 @@ else {
   $sameM = First (& $diff $refm $ocm 8 256 256 3 2>&1 | Out-String)
   if ($sameM -match 'differing 0 ') { $pass++; Write-Output 'PASS mp4' }
   else { $fail++; Write-Output ('FAIL mp4 :: {0}' -f $sameM) }
+}
+# Weighted prediction: a fade-in sequence (global luma gain ramping
+# 0->1 over 7 frames) must decode bit-identically between FFmpeg and
+# ocdecode with weighted tables signalled, keep the I,B,B,P,B,B,P
+# picture types, and beat the --no-weighted encode of the same input
+# on size or closeness to the source (the fitted per-slice gains
+# absorb most of the fade residual).
+$fadeIn = Join-Path $mk 'fade-in.yuv'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=256x256:rate=5' -vf 'fade=t=in:st=0:d=1.4' -frames:v 7 -pix_fmt yuv420p -f rawvideo $fadeIn 2>$null
+$fadeW = Join-Path $mk 'fade-w.265'
+$fadeU = Join-Path $mk 'fade-u.265'
+& $encdec $fadeIn $fadeW 256x256 --frames 7 --qp 32 2>$null
+& $encdec $fadeIn $fadeU 256x256 --frames 7 --qp 32 --no-weighted 2>$null
+if (($LASTEXITCODE -ne 0) -or -not (Test-Path $fadeW) -or -not (Test-Path $fadeU)) { $fail++; Write-Output 'FAIL fade :: ochevcenc failed' }
+else {
+  $fref = $fadeW + '.ref.yuv'; $foc = $fadeW + '.oc.yuv'
+  & $ff -hide_banner -loglevel error -y -i $fadeW -f rawvideo -pix_fmt yuv420p $fref 2>$null
+  $outf = & $ocdec $fadeW $foc 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL fade :: ocdecode failed: {0}' -f (First $outf)) }
+  else {
+    $sameF = First (& $diff $fref $foc 8 256 256 7 2>&1 | Out-String)
+    if ($sameF -match 'differing 0 ') { $pass++; Write-Output 'PASS fade' }
+    else { $fail++; Write-Output ('FAIL fade :: {0}' -f $sameF) }
+  }
+  if (-not (Test-Path $probe)) { $fail++; Write-Output 'FAIL fade-types :: ffprobe not found' }
+  else {
+    $ftypes = (& $probe -hide_banner -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $fadeW 2>$null) -join ','
+    if ($ftypes -match '^I,B,B,P,B,B,P$') { $pass++; Write-Output 'PASS fade-types' }
+    else { $fail++; Write-Output ('FAIL fade-types :: pict_type={0}' -f $ftypes) }
+  }
+  # Weighted vs unweighted: smaller file or lower MAE to the source.
+  $uref = $fadeU + '.ref.yuv'
+  & $ff -hide_banner -loglevel error -y -i $fadeU -f rawvideo -pix_fmt yuv420p $uref 2>$null
+  $srcb = [System.IO.File]::ReadAllBytes($fadeIn)
+  $wb = [System.IO.File]::ReadAllBytes($fref); $ub = [System.IO.File]::ReadAllBytes($uref)
+  $nn = [Math]::Min($srcb.Length, [Math]::Min($wb.Length, $ub.Length))
+  $sw = 0L; $su = 0L
+  for ($i = 0; $i -lt $nn; $i++) { $sw += [Math]::Abs([int]$srcb[$i] - [int]$wb[$i]); $su += [Math]::Abs([int]$srcb[$i] - [int]$ub[$i]) }
+  $maeW = $sw / $nn; $maeU = $su / $nn
+  $sizeW = (Get-Item $fadeW).Length; $sizeU = (Get-Item $fadeU).Length
+  Write-Output ('fade sizes weighted={0} unweighted={1}; MAE weighted={2:N3} unweighted={3:N3}' -f $sizeW, $sizeU, $maeW, $maeU)
+  if (($sizeW -lt $sizeU) -or ($maeW -lt $maeU)) { $pass++; Write-Output 'PASS fade-gain' }
+  else { $fail++; Write-Output 'FAIL fade-gain :: weighted encode neither smaller nor closer' }
+}
+# Decoder flagged-weight check: a libx265 stream with weightp and
+# weightb on the same fade input signals flagged luma AND chroma
+# weights (7.4.7.3 derivation); our decoder must match FFmpeg
+# sample for sample on every plane.  Skipped (not failed) when the
+# FFmpeg build has no libx265 encoder.
+$xf = Join-Path $mk 'fade-xfade.265'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=256x256:rate=5' -vf 'fade=t=in:st=0:d=1.4' -frames:v 7 -pix_fmt yuv420p -f rawvideo $fadeIn 2>$null
+& $ff -hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 256x256 -r 5 -i $fadeIn -frames:v 7 -c:v libx265 -x265-params 'qp=32:weightp=1:weightb=1:bframes=3:slices=1' -f hevc $xf 2>$null
+if (($LASTEXITCODE -ne 0) -or -not (Test-Path $xf) -or (Get-Item $xf).Length -eq 0) { Write-Output 'SKIP xfade :: libx265 unavailable' }
+else {
+  $xref = $xf + '.ref.yuv'; $xoc = $xf + '.oc.yuv'
+  & $ff -hide_banner -loglevel error -y -i $xf -f rawvideo -pix_fmt yuv420p $xref 2>$null
+  $outx2 = & $ocdec $xf $xoc 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL xfade :: ocdecode failed: {0}' -f (First $outx2)) }
+  else {
+    $sameX2 = First (& $diff $xref $xoc 8 256 256 7 2>&1 | Out-String)
+    if ($sameX2 -match 'differing 0 ') { $pass++; Write-Output 'PASS xfade' }
+    else { $fail++; Write-Output ('FAIL xfade :: {0}' -f $sameX2) }
+  }
 }
 Write-Output ("enc: {0} passed, {1} failed" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }
