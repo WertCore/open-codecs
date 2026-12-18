@@ -1,0 +1,86 @@
+package org.opencodecs.heicviewer
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import java.io.File
+
+/**
+ * Serves the PNG re-encoded for a share (`cache/shared/*.png`) as
+ * `content://<applicationId>.sharecache/<name>` URIs.
+ *
+ * This is a deliberately minimal, framework-only equivalent of
+ * AndroidX FileProvider: the provider is non-exported, URIs are only
+ * readable with an explicit per-URI grant (`FLAG_GRANT_READ_URI_PERMISSION`
+ * on the share intent), names are validated, and the canonical path
+ * must stay inside the shared cache directory.  It exists so the app
+ * needs no AndroidX dependency for sharing.
+ */
+class ShareCacheProvider : ContentProvider() {
+
+    override fun onCreate(): Boolean = true
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?,
+    ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME))
+
+    override fun getType(uri: Uri): String? = "image/png"
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? =
+        throw UnsupportedOperationException("Share cache is read-only")
+
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int =
+        throw UnsupportedOperationException("Share cache is read-only")
+
+    override fun update(
+        uri: Uri,
+        values: ContentValues?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+    ): Int = throw UnsupportedOperationException("Share cache is read-only")
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+        if (mode != "r") throw IllegalArgumentException("Share cache is read-only")
+        val ctx = context ?: return null
+        val file = resolve(ctx, uri) ?: return null
+        if (!file.isFile) return null
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    private fun resolve(context: Context, uri: Uri): File? {
+        val name = uri.lastPathSegment ?: return null
+        if (!NAME_REGEX.matches(name)) return null
+        val dir = sharedDir(context)
+        val file = File(dir, name)
+        // Canonical containment: no "..", symlinks or encoded tricks
+        // may escape cache/shared.
+        val canonicalDir = dir.canonicalPath
+        return if (file.canonicalPath.startsWith(canonicalDir + File.separator)) file else null
+    }
+
+    companion object {
+        private val NAME_REGEX = Regex("[A-Za-z0-9._-]+")
+
+        fun sharedDir(context: Context): File =
+            File(context.cacheDir, "shared").apply { mkdirs() }
+
+        fun authority(context: Context): String = "${context.packageName}.sharecache"
+
+        /** Builds the shareable content URI for a file in [sharedDir]. */
+        fun uriFor(context: Context, file: File): Uri =
+            Uri.Builder()
+                .scheme("content")
+                .authority(authority(context))
+                .appendPath(file.name)
+                .build()
+    }
+}

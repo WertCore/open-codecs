@@ -61,29 +61,82 @@ impl Image {
         [self.rgb[at], self.rgb[at + 1], self.rgb[at + 2]]
     }
 
+    /// Pack the image as tightly packed 8-bit RGBA.  When no alpha
+    /// channel was decoded the alpha byte is 255 for every pixel and
+    /// [`RgbaImage::has_alpha`] reports `false`, so callers that only
+    /// need RGB can tell an opaque image from a transparent one.
+    pub fn to_rgba(&self) -> RgbaImage {
+        let mut rgba = Vec::with_capacity(self.width * self.height * 4);
+        match &self.alpha {
+            Some(alpha) => {
+                for (px, a) in self.rgb.chunks_exact(3).zip(alpha.iter()) {
+                    rgba.extend_from_slice(px);
+                    rgba.push(*a);
+                }
+                RgbaImage {
+                    width: self.width,
+                    height: self.height,
+                    rgba,
+                    has_alpha: true,
+                }
+            }
+            None => {
+                for px in self.rgb.chunks_exact(3) {
+                    rgba.extend_from_slice(px);
+                    rgba.push(255);
+                }
+                RgbaImage {
+                    width: self.width,
+                    height: self.height,
+                    rgba,
+                    has_alpha: false,
+                }
+            }
+        }
+    }
+
     /// Encode as an 8-bit PNG (RGBA when an alpha channel is present,
     /// otherwise RGB).  The deflate stream uses stored blocks, so this is
     /// a complete, standards-compliant PNG without a compression
     /// dependency.
     pub fn to_png(&self) -> Vec<u8> {
         match &self.alpha {
-            Some(alpha) => {
-                let mut rgba = Vec::with_capacity(self.width * self.height * 4);
-                for (px, a) in self.rgb.chunks_exact(3).zip(alpha.iter()) {
-                    rgba.extend_from_slice(px);
-                    rgba.push(*a);
-                }
-                png::encode_rgba(self.width, self.height, &rgba)
+            Some(_) => {
+                let rgba = self.to_rgba();
+                png::encode_rgba(rgba.width, rgba.height, &rgba.rgba)
             }
             None => png::encode_rgb(self.width, self.height, &self.rgb),
         }
     }
 }
 
+/// A decoded still image as tightly packed 8-bit RGBA (row-major).  This
+/// is the platform-neutral pixel plane the Android JNI bridge hands to
+/// Kotlin without a PNG round-trip; `has_alpha` distinguishes a decoded
+/// auxiliary alpha channel from opaque-filled alpha bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaImage {
+    pub width: usize,
+    pub height: usize,
+    /// `width * height * 4` bytes in RGBA order.
+    pub rgba: Vec<u8>,
+    /// `true` when the source carried a decoded alpha channel; `false`
+    /// when every alpha byte was filled with 255.
+    pub has_alpha: bool,
+}
+
 /// Decode the primary image of a HEIF/HEIC byte buffer.
 pub fn decode(data: &[u8]) -> Result<Image> {
     let file = File::parse(data)?;
     file.decode_primary()
+}
+
+/// Decode the primary image of a HEIF/HEIC byte buffer directly to
+/// packed 8-bit RGBA (see [`RgbaImage`]).  Rotation, mirroring and the
+/// clean aperture are applied exactly as in [`decode`], so callers must
+/// not apply EXIF orientation a second time.
+pub fn decode_rgba(data: &[u8]) -> Result<RgbaImage> {
+    Ok(decode(data)?.to_rgba())
 }
 
 /// Decode a HEIF/HEIC file from disk.
@@ -2754,6 +2807,41 @@ mod tests {
     fn grid_layout_parses_version_zero() {
         let data = [0, 0, 1, 1, 0x01, 0x00, 0x00, 0x80];
         assert_eq!(grid_layout(&data).unwrap(), (256, 128, 2, 2));
+    }
+
+    #[test]
+    fn rgba_without_alpha_is_opaque_rgb() {
+        let image = Image {
+            width: 2,
+            height: 1,
+            rgb: vec![10, 20, 30, 40, 50, 60],
+            alpha: None,
+        };
+        let rgba = image.to_rgba();
+        assert_eq!((rgba.width, rgba.height, rgba.has_alpha), (2, 1, false));
+        assert_eq!(rgba.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn rgba_with_alpha_interleaves_alpha_plane() {
+        let image = Image {
+            width: 2,
+            height: 1,
+            rgb: vec![10, 20, 30, 40, 50, 60],
+            alpha: Some(vec![7, 9]),
+        };
+        let rgba = image.to_rgba();
+        assert!(rgba.has_alpha);
+        assert_eq!(rgba.rgba, vec![10, 20, 30, 7, 40, 50, 60, 9]);
+        // The PNG path must keep emitting RGBA for the same image.
+        let png = image.to_png();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn decode_rgba_rejects_garbage_by_name() {
+        let err = decode_rgba(b"nope").unwrap_err();
+        assert!(err.0.contains("HEIF"), "unexpected message: {err}");
     }
 
     #[test]

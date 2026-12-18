@@ -331,6 +331,15 @@ New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
+**Android HEIC viewer (`android/`). Scaffold.** A framework-only
+Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows
+`oc-heif` pixels through the workspace-excluded `oc-heic-jni` crate
+(hand-rolled JNI, packed RGBA, named unsupported-tail errors). The Rust
+core is host-tested and checks for `aarch64-linux-android`; next step
+is building the APK and smoke-testing on a device/ emulator with the
+Android SDK/NDK (exact steps in `android/README.md`) — that build has
+not happened yet, so treat the app as unproven on-device.
+
 AV1 is done (`crates/oc-av1`, above, merged and wired into the registry).
 VP9 is done (`crates/oc-vp9`, merged and wired into the registry):
 full intra/inter decoding bit-exact vs FFmpeg/libvpx across the corpus

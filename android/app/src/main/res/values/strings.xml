@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OC HEIC Viewer</string>
+
+    <string name="open_image">Open HEIC photo</string>
+    <string name="share_png">Share as PNG</string>
+    <string name="zoom_in">Zoom in</string>
+    <string name="zoom_out">Zoom out</string>
+    <string name="zoom_reset">Reset zoom</string>
+    <string name="image_description">Decoded HEIC photo</string>
+
+    <string name="no_image_title">No photo open</string>
+    <string name="no_image_body">Open a .heic / .heif photo, or find this app in the system share sheet or “Open with” menu for iPhone photos.</string>
+
+    <string name="loading">Decoding photo…</string>
+    <string name="decode_failed">Could not decode this image.</string>
+    <string name="unsupported_brotli">Unsupported HEIF tail: brotli generic compression. This file cannot be decoded yet.</string>
+    <string name="unsupported_uncC_block">Unsupported HEIF tail: uncC block packing. This file cannot be decoded yet.</string>
+    <string name="unsupported_mini_hdr">Unsupported HEIF tail: mini HDR / gain-map image. This file cannot be decoded yet.</string>
+    <string name="unsupported_msf1_sequence">Unsupported HEIF tail: image sequence (msf1). Still-image viewing covers single photos only.</string>
+    <string name="unsupported_icc">Unsupported HEIF tail: ICC colour profile. This file cannot be decoded yet.</string>
+    <string name="unsupported_feature">Unsupported HEIF feature in this file.</string>
+    <string name="invalid_file">This file is not a supported HEIF/HEIC still image.</string>
+    <string name="native_missing">The native HEIC decoder library is missing from this build (liboc_heic_jni.so).</string>
+    <string name="share_failed">Could not prepare the PNG to share.</string>
+    <string name="dimensions">%1$d × %2$d</string>
+</resources>
