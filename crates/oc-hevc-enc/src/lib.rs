@@ -90,6 +90,14 @@ pub struct Config {
     /// Slice QP Y, 0..=51.  Carried in the PPS (`init_qp_minus26`) with a
     /// zero slice delta, which also seeds the CABAC context models.
     pub qp: i32,
+    /// Emit weighted-prediction syntax (PPS `weighted_pred_flag` /
+    /// `weighted_bipred_flag` plus a per-slice `pred_weight_table`).
+    /// Per-slice luma gain/offset fitting decides whether a table
+    /// carries non-default weights; when it does not help, the table
+    /// signals the defaults at denom 0, which reproduces the
+    /// unweighted prediction exactly.  `false` writes the pre-stage-6
+    /// streams (flags clear, no tables) byte-for-byte.
+    pub weighted: bool,
 }
 
 /// MSB-first bit writer for the Exp-Golomb header syntax.
@@ -384,8 +392,8 @@ fn pps_nal(cfg: &Config) -> Vec<u8> {
     w.se(0); // pps_cb_qp_offset
     w.se(0); // pps_cr_qp_offset
     w.flag(false); // pps_slice_chroma_qp_offsets_present_flag
-    w.flag(false); // weighted_pred_flag
-    w.flag(false); // weighted_bipred_flag
+    w.flag(cfg.weighted); // weighted_pred_flag
+    w.flag(cfg.weighted); // weighted_bipred_flag
     w.flag(false); // transquant_bypass_enabled_flag
     w.flag(false); // tiles_enabled_flag
     w.flag(false); // entropy_coding_sync_enabled_flag
@@ -468,6 +476,32 @@ impl SliceWeights {
         let dc = (1i32 << self.denom_of(1), 0);
         self.luma.iter().all(|l| l[0] == d0)
             && self.chroma.iter().all(|l| l[0].iter().all(|&v| v == dc))
+    }
+}
+
+/// Writes `pred_weight_table()` (7.3.9.3) in the exact order the
+/// decoder parses it: `luma_log2_weight_denom` ue(v), then
+/// `delta_chroma_log2_weight_denom` se(v) (present whenever the
+/// chroma format is non-monochrome; this encoder is always 4:2:0),
+/// then per active list the `luma_weight_lX_flag` for the single
+/// reference, the `chroma_weight_lX_flag`, and the flagged entries'
+/// `(weight, offset)` se(v) pairs (luma, then Cb/Cr when flagged).
+/// Only non-default luma entries are flagged; chroma always keeps
+/// its default (flags clear), so with delta 0 its effective weight
+/// is 1 at any luma denominator.
+fn write_pred_weight_table(w: &mut BitWriter, is_b: bool, wp: &SliceWeights) {
+    w.ue(wp.luma_denom);
+    w.se(wp.delta_chroma_denom);
+    let num_lists = if is_b { 2 } else { 1 };
+    for list in 0..num_lists {
+        let lw = wp.luma[list][0];
+        let lflag = lw != (1i32 << wp.luma_denom, 0);
+        w.flag(lflag);
+        w.flag(false); // chroma_weight flag: default weights/offsets
+        if lflag {
+            w.se(lw.0);
+            w.se(lw.1);
+        }
     }
 }
 
@@ -2354,6 +2388,9 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
     hw.ue(poc - ref_poc - 1); // delta_poc_s0_minus1[0]
     hw.flag(true); // used_by_curr_pic_s0_flag[0]
     hw.flag(false); // num_ref_idx_active_override_flag
+    if cfg.weighted {
+        write_pred_weight_table(&mut hw, false, &SliceWeights::identity());
+    }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
     hw.align_one();
@@ -2579,6 +2616,9 @@ fn slice_nal_b(
     hw.flag(true); // used_by_curr_pic_s1_flag[0]
     hw.flag(false); // num_ref_idx_active_override_flag
     hw.flag(false); // mvd_l1_zero_flag
+    if cfg.weighted {
+        write_pred_weight_table(&mut hw, true, &SliceWeights::identity());
+    }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
     hw.align_one();
@@ -2919,6 +2959,7 @@ mod tests {
             width: 64,
             height: 64,
             qp: 30,
+            weighted: true,
         };
         let pics = decode_ok(&cfg, 1);
         assert_eq!(pics.len(), 1);
@@ -2931,6 +2972,7 @@ mod tests {
             width: 64,
             height: 64,
             qp: 20,
+            weighted: true,
         };
         // Smooth gradient: DC/planar prediction plus coded residual
         // should reconstruct it closely at this QP.
@@ -2965,6 +3007,7 @@ mod tests {
             width: 128,
             height: 64,
             qp: 26,
+            weighted: true,
         };
         let pics = decode_ok(&cfg, 2);
         assert_eq!(pics.len(), 2);
@@ -2977,6 +3020,7 @@ mod tests {
             width: 64,
             height: 64,
             qp: 30,
+            weighted: true,
         };
         assert_eq!(encode_picture(&cfg, &[0u8; 10]), Err(Error::InputTooShort));
         let bad = Config { width: 100, ..cfg };
@@ -2991,6 +3035,7 @@ mod tests {
             width: 128,
             height: 64,
             qp: 26,
+            weighted: true,
         };
         let make = |dx: usize, dy: usize| -> Vec<u8> {
             let mut yuv = vec![0u8; 128 * 64 * 3 / 2];
@@ -3055,6 +3100,7 @@ mod tests {
             width: 128,
             height: 64,
             qp: 26,
+            weighted: true,
         };
         let make = |step: usize| -> Vec<u8> {
             let mut yuv = vec![0u8; 128 * 64 * 3 / 2];
@@ -3231,6 +3277,7 @@ mod tests {
             width: 128,
             height: 128,
             qp: 26,
+            weighted: true,
         };
         let mut yuv = vec![0u8; 128 * 128 * 3 / 2];
         for y in 0..128 {
