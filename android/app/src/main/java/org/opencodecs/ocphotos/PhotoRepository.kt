@@ -5,6 +5,7 @@ import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -122,19 +123,84 @@ class PhotoRepository(private val context: Context) {
     /**
      * All library items, newest first.  MediaStore rows are included
      * only when [mediaPermissionGranted]; imports (recents) are always
-     * merged in (deduplicated by URI string).
+     * merged in (deduplicated by URI string).  On-disk images MediaStore
+     * never indexed (host-share copies, sideloaded files) are merged in
+     * too when the permission allows reading shared storage: a photo on
+     * disk must never be invisible just because no scan ran.
      */
     fun loadItems(mediaPermissionGranted: Boolean): List<PhotoItem> {
         val byUri = LinkedHashMap<String, PhotoItem>()
+        // A file can be reached both through MediaStore and as a plain
+        // file; keep one entry per real file by name+size.
+        val known = HashSet<String>()
+        fun merge(item: PhotoItem) {
+            byUri[item.uri.toString()] = item
+            known.add(dedupeKey(item.name, item.sizeBytes))
+        }
         if (mediaPermissionGranted) {
-            queryMediaStore()?.forEach { byUri[it.uri.toString()] = it }
+            queryMediaStore()?.forEach { merge(it) }
         }
         for (uri in recentUris()) {
             if (uri.toString() !in byUri) {
-                resolveUri(uri)?.let { byUri[it.uri.toString()] = it }
+                resolveUri(uri)?.let { merge(it) }
+            }
+        }
+        if (mediaPermissionGranted) {
+            for (item in scanExternalImages()) {
+                if (dedupeKey(item.name, item.sizeBytes) in known) continue
+                merge(item)
             }
         }
         return byUri.values.sortedByDescending { it.dateMs }
+    }
+
+    private fun dedupeKey(name: String, size: Long): String = "$name\u0000$size"
+
+    /**
+     * Walks shared storage for image files MediaStore has not indexed.
+     * Files copied in through a host share or by apps that never notify
+     * the media provider exist on disk but have no MediaStore row, so a
+     * MediaStore-only query silently hides them.  Skips hidden dirs,
+     * `Android/` (inaccessible on API 30+) and unreadable entries, and
+     * is bounded so a pathological tree cannot stall a reload.
+     */
+    private fun scanExternalImages(): List<PhotoItem> {
+        val root = Environment.getExternalStorageDirectory() ?: return emptyList()
+        val out = ArrayList<PhotoItem>()
+        var visited = 0
+        fun walk(dir: File, depth: Int, rel: String) {
+            if (depth > MAX_SCAN_DEPTH) return
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+            for (child in children) {
+                if (out.size >= MAX_SCAN_IMAGES || visited >= MAX_SCAN_ENTRIES) return
+                visited++
+                val name = child.name
+                if (name.startsWith(".")) continue
+                if (child.isDirectory) {
+                    if (depth == 0 && name.equals("Android", ignoreCase = true)) continue
+                    walk(child, depth + 1, "$rel$name/")
+                    continue
+                }
+                if (name.substringAfterLast('.', "").lowercase(Locale.US) !in IMAGE_EXTENSIONS) continue
+                if (!child.canRead() || child.length() <= 0L) continue
+                out.add(
+                    PhotoItem(
+                        uri = Uri.fromFile(child),
+                        name = name,
+                        dateMs = child.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                        sizeBytes = child.length(),
+                        mime = ImageDecoder.sniffMime(name),
+                        width = 0,
+                        height = 0,
+                        bucket = child.parentFile?.name ?: "",
+                        fromMediaStore = false,
+                        relativePath = rel,
+                    ),
+                )
+            }
+        }
+        walk(root, 0, "")
+        return out
     }
 
     /** Resolve an arbitrary list of content/file URIs to items (viewer queue). */
@@ -303,5 +369,16 @@ class PhotoRepository(private val context: Context) {
         const val PREFS = "oc-heic-viewer"
         const val KEY_RECENTS = "recents"
         const val KEY_FAVORITES = "favorites"
+
+        /** Extensions the filesystem fallback accepts (same set the decoders handle). */
+        private val IMAGE_EXTENSIONS = setOf(
+            "heic", "heif", "heics", "heifs", "avif", "avifs",
+            "jpg", "jpeg", "png", "webp", "gif", "bmp",
+        )
+
+        /** Depth/entry/image caps keep the fallback scan bounded. */
+        private const val MAX_SCAN_DEPTH = 6
+        private const val MAX_SCAN_ENTRIES = 4000
+        private const val MAX_SCAN_IMAGES = 2000
     }
 }

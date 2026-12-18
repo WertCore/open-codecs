@@ -9,7 +9,7 @@ in its own MediaStore-backed library.
 
 > **Status: full gallery app; APK builds verified locally.**
 > Debug (`assembleDebug`, 6,879,590 bytes) and unsigned release
-> (`assembleRelease`, 4,637,880 bytes) APKs were built on a Windows
+> (`assembleRelease`, 4,654,416 bytes) APKs were built on a Windows
 > machine whose whole toolchain lives under `E:\softwares\`
 > (see “Build steps”); both contain `liboc_heic_jni.so` for
 > arm64-v8a and x86_64. Host tests are green
@@ -323,7 +323,7 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
    On the verifying machine the OC Photos build produced a
    6,879,590-byte `app-debug.apk` (SHA256
    `1BCE0EB1EDD32CA1465C5B6109089A15D8808BCFBCA2010EFCD2F057FDE29BA0`)
-   and a 4,637,880-byte unsigned `app-release-unsigned.apk`, both
+   and a 4,654,416-byte unsigned `app-release-unsigned.apk`, both
    containing the two `.so` files (check with `aapt2 dump badging`
    from build-tools 35.0.0, or any zip listing).
    The APK is build output: it stays under `app/build/` (gitignored),
@@ -341,7 +341,7 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 | `.so` link for arm64-v8a + x86_64 | this machine (NDK 27.2.12479018) | `cargo ndk … build --release` → ok |
 | Gradle wrapper generation (8.9) | this machine | `gradle wrapper --gradle-version 8.9` → ok, jar/scripts committed |
 | Debug APK build + `.so` packaging | this machine | `./gradlew assembleDebug` → `BUILD SUCCESSFUL`; `aapt2 dump badging`: label `OC Photos`, package `org.opencodecs.ocphotos`, launcher `GalleryActivity`; both `.so` files in the APK |
-| Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 4,637,880 bytes) |
+| Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 4,654,416 bytes) |
 | On-device/emulator runtime | **not verified** | no device/emulator on the build machine |
 
 The `tiny.heic` fixture (64×48, generated from a colour test pattern

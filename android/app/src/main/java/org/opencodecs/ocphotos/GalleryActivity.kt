@@ -636,7 +636,8 @@ class GalleryActivity : Activity() {
             (item.uri.path?.contains("OpenCodecs") == true)
         AlbumKind.SCREENSHOTS -> item.bucket.equals("Screenshots", ignoreCase = true) ||
             item.relativePath.contains("Screenshots", ignoreCase = true) ||
-            (item.uri.path?.contains("Screenshots") == true)
+            (item.uri.path?.contains("Screenshots") == true) ||
+            item.name.startsWith("Screenshot", ignoreCase = true)
     }
 
     private fun filteredBase(): List<PhotoItem> {
