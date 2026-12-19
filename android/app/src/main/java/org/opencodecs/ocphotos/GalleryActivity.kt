@@ -70,6 +70,8 @@ class GalleryActivity : Activity() {
     private lateinit var selectionBar: LinearLayout
     private lateinit var selectionCount: TextView
     private lateinit var listView: ListView
+    private lateinit var contentFrame: android.widget.FrameLayout
+    private lateinit var tabWrapper: LinearLayout
     private lateinit var emptyView: LinearLayout
     private lateinit var emptyTitle: TextView
     private lateinit var emptyBody: TextView
@@ -149,7 +151,7 @@ class GalleryActivity : Activity() {
 
     private data class Utility(val title: String, val count: Int, val glyph: Int, val kind: AlbumKind?)
 
-    private enum class AlbumKind { FAVORITES, RECENTS, SAVED, SCREENSHOTS, ALL, CAPTURED, SHARED, MEDIA_HEIC, MEDIA_JPEG, MEDIA_PNG, MEDIA_WEBP }
+    private enum class AlbumKind { FAVORITES, RECENTS, SAVED, SCREENSHOTS, ALL, CAPTURED, SHARED, MEDIA_PHOTOS, MEDIA_VIDEOS, MEDIA_GIFS }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -183,7 +185,9 @@ class GalleryActivity : Activity() {
             )
         }
         Ui.edgeToEdge(this)
-        Ui.padForBars(root, padTop = true, padBottom = true)
+        // Bottom padding lives on the floating tab bar, not the column, so
+        // the photo grid can scroll underneath the translucent capsule.
+        Ui.padForBars(root, padTop = true)
 
         val titleBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -307,14 +311,22 @@ class GalleryActivity : Activity() {
         searchBar.addView(searchCancel)
         root.addView(searchBar)
 
+        contentFrame = android.widget.FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            )
+        }
         listView = ListView(this).apply {
             divider = null
             cacheColorHint = Color.TRANSPARENT
             contentDescription = getString(R.string.grid_density_description)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            layoutParams = android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            // Content scrolls under the floating glass tab bar.
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(88))
             adapter = RowAdapter()
             onItemClickListener = null // cell clicks are handled per-view in the adapter
             setOnTouchListener { _, event ->
@@ -323,14 +335,14 @@ class GalleryActivity : Activity() {
                 false
             }
         }
-        root.addView(listView)
+        contentFrame.addView(listView)
 
         emptyView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(32), dp(32), dp(32), dp(32))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            layoutParams = android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
             visibility = View.GONE
         }
@@ -363,7 +375,8 @@ class GalleryActivity : Activity() {
         emptyView.addView(emptyBody)
         emptyView.addView(grantButton)
         emptyView.addView(emptyOpen)
-        root.addView(emptyView)
+        contentFrame.addView(emptyView)
+        root.addView(contentFrame)
 
         //__CHUNK2__
 
@@ -389,7 +402,7 @@ class GalleryActivity : Activity() {
         selectionBar.addView(selectionAction(getString(R.string.delete), getString(R.string.delete)) { confirmDeleteSelected() })
         selectionBar.addView(selectionAction(getString(R.string.cancel), getString(R.string.cancel)) { exitSelection() })
         val selectionScroll = android.widget.HorizontalScrollView(this).apply { addView(selectionBar) }
-        root.addView(selectionScroll, root.childCount - 2)
+        root.addView(selectionScroll)
 
         tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -401,14 +414,22 @@ class GalleryActivity : Activity() {
         tabBar.addView(tabLibrary)
         tabBar.addView(tabCollections)
         // iOS 27: the tab bar floats above the content as a glass capsule.
-        root.addView(LinearLayout(this).apply {
+        tabWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(4), dp(16), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
+            )
             addView(tabBar, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
-        })
+        }
+        Ui.padForBars(tabWrapper, padBottom = true)
 
-        setContentView(root)
+        setContentView(FrameLayout(this).apply {
+            addView(root)
+            addView(tabWrapper)
+        })
         updateChrome()
     }
 
@@ -610,9 +631,13 @@ class GalleryActivity : Activity() {
 
     private fun mediaPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= 34) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
         } else if (Build.VERSION.SDK_INT >= 33) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
         } else {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
@@ -695,10 +720,9 @@ class GalleryActivity : Activity() {
             AlbumKind.ALL -> R.string.collection_all_photos
             AlbumKind.CAPTURED -> R.string.collection_captured
             AlbumKind.SHARED -> R.string.collection_shared_folders
-            AlbumKind.MEDIA_HEIC -> R.string.media_heic
-            AlbumKind.MEDIA_JPEG -> R.string.media_jpeg
-            AlbumKind.MEDIA_PNG -> R.string.media_png
-            AlbumKind.MEDIA_WEBP -> R.string.media_webp
+            AlbumKind.MEDIA_PHOTOS -> R.string.media_photos
+            AlbumKind.MEDIA_VIDEOS -> R.string.media_videos
+            AlbumKind.MEDIA_GIFS -> R.string.media_gifs
         },
     )
 
@@ -722,11 +746,9 @@ class GalleryActivity : Activity() {
         AlbumKind.CAPTURED -> item.bucket.equals("Camera", ignoreCase = true) ||
             item.relativePath.contains("DCIM/Camera", ignoreCase = true)
         AlbumKind.SHARED -> !item.fromMediaStore
-        AlbumKind.MEDIA_HEIC -> item.isHeicFamily
-        AlbumKind.MEDIA_JPEG -> item.mime.equals("image/jpeg", ignoreCase = true)
-        AlbumKind.MEDIA_PNG -> item.mime.equals("image/png", ignoreCase = true)
-        AlbumKind.MEDIA_WEBP -> item.mime.startsWith("image/webp", ignoreCase = true) ||
-            item.mime.startsWith("image/gif", ignoreCase = true)
+        AlbumKind.MEDIA_PHOTOS -> !item.isVideo && !item.isGif
+        AlbumKind.MEDIA_VIDEOS -> item.isVideo
+        AlbumKind.MEDIA_GIFS -> item.isGif
     }
 
     private fun filteredBase(): List<PhotoItem> {
@@ -762,7 +784,7 @@ class GalleryActivity : Activity() {
                 built.add(Row.SectionHeader(getString(R.string.section_albums)))
                 built.addAll(albumCards.chunked(2).map { Row.AlbumCards(it) })
                 val mediaKinds = listOf(
-                    AlbumKind.MEDIA_HEIC, AlbumKind.MEDIA_JPEG, AlbumKind.MEDIA_PNG, AlbumKind.MEDIA_WEBP,
+                    AlbumKind.MEDIA_PHOTOS, AlbumKind.MEDIA_VIDEOS, AlbumKind.MEDIA_GIFS,
                 )
                 val mediaCards = mediaKinds.map { kind ->
                     val items = itemsOf(kind)
@@ -893,6 +915,10 @@ class GalleryActivity : Activity() {
         }
         if (::selectionBar.isInitialized) {
             selectionBar.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            // Selection actions replace the tab bar while active (iOS).
+            if (::tabWrapper.isInitialized) {
+                tabWrapper.visibility = if (selectionMode) View.GONE else View.VISIBLE
+            }
             selectionCount.text = getString(R.string.sel_count, selectedUris.size)
             selectionCount.contentDescription = getString(R.string.sel_count, selectedUris.size)
         }
@@ -1053,7 +1079,9 @@ class GalleryActivity : Activity() {
             val gap = Ui.gridGap(this@GalleryActivity)
             val cell = FrameLayout(this@GalleryActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(0, cellPx, 1f).apply {
+                    // Same gap horizontally and vertically between cells.
                     marginStart = gap / 2; marginEnd = gap / 2
+                    topMargin = gap / 2; bottomMargin = gap / 2
                 }
                 setBackgroundColor(placeholderColor)
                 clipToOutline = true
@@ -1071,6 +1099,16 @@ class GalleryActivity : Activity() {
                 layoutParams = FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP or Gravity.START)
                     .apply { setMargins(dp(6), dp(6), 0, 0) }
                 contentDescription = getString(R.string.favorite_add)
+            })
+            // Small play badge marks video rows (iOS shows a duration; the
+            // item carries no duration, so the glyph alone).
+            cell.addView(GlyphView(this@GalleryActivity, Glyphs.PLAY).apply {
+                tag = "video"
+                color = Color.WHITE
+                layoutParams = FrameLayout.LayoutParams(dp(12), dp(12), Gravity.BOTTOM or Gravity.START)
+                    .apply { setMargins(dp(6), 0, 0, dp(6)) }
+                visibility = View.GONE
+                contentDescription = getString(R.string.media_videos)
             })
             cell.addView(FrameLayout(this@GalleryActivity).apply {
                 tag = "check"
@@ -1110,6 +1148,8 @@ class GalleryActivity : Activity() {
             image.contentDescription = getString(R.string.photo_cell_description, item.name)
             thumbLoader.into(image, item, cellPx.coerceAtMost(512))
             fav.visibility = if (item.uri.toString() in favorites) View.VISIBLE else View.GONE
+            cell.findViewWithTag<GlyphView>("video")?.visibility =
+                if (item.isVideo) View.VISIBLE else View.GONE
             check.visibility = if (selectionMode && selected) View.VISIBLE else View.GONE
             cell.setOnClickListener {
                 if (selectionMode) {
