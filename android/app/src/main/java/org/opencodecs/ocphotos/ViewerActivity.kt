@@ -412,15 +412,16 @@ class ViewerActivity : Activity() {
             )
         }
         Ui.padForBars(topBar, padTop = true)
-        val backButton = Button(this).apply {
-            text = "‹"
-            textSize = 26f
-            setTextColor(Color.WHITE)
+        val backButton = FrameLayout(this).apply {
             contentDescription = getString(R.string.back)
             minimumWidth = dp(52)
             minimumHeight = dp(52)
-            setBackgroundColor(Color.TRANSPARENT)
             setOnClickListener { finish() }
+            addView(GlyphView(this@ViewerActivity, Glyphs.CHEVRON_RIGHT).apply {
+                color = Color.WHITE
+                rotation = 180f
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+            })
         }
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -469,7 +470,7 @@ class ViewerActivity : Activity() {
             setPadding(dp(6), dp(4), dp(6), dp(4))
         }
         bottomRow.addView(toolbarButton(getString(R.string.share)) { showShareDialog() })
-        favoriteButton = toolbarButton("♡") { toggleFavorite() }
+        favoriteButton = toolbarButton(getString(R.string.favorite_add)) { toggleFavorite() }
         bottomRow.addView(favoriteButton)
         bottomRow.addView(toolbarButton(getString(R.string.info)) { toggleInfo() })
         bottomRow.addView(toolbarButton(getString(R.string.delete)) { confirmDeleteCurrent() })
@@ -824,7 +825,6 @@ class ViewerActivity : Activity() {
         titleView.text = item.name
         dateView.text = if (item.dateMs > 0) fullDateLabelOf(item.dateMs) else ""
         val fav = repository.isFavorite(item.uri)
-        favoriteButton.text = if (fav) "♥" else "♡"
         favoriteButton.setTextColor(if (fav) Ui.favorite else Color.WHITE)
         favoriteButton.contentDescription =
             getString(if (fav) R.string.favorite_remove else R.string.favorite_add)

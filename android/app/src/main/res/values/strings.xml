@@ -17,6 +17,7 @@
 
     <string name="info">Info</string>
     <string name="close">Close</string>
+    <string name="cancel">Cancel</string>
     <string name="back">Back</string>
     <string name="more">More</string>
     <string name="yes">yes</string>
@@ -28,7 +29,7 @@
     <string name="zoom_reset">Fit</string>
     <string name="zoom_one_to_one">1:1</string>
     <string name="zoom_slider">Zoom slider</string>
-    <string name="zoom_level">%1$.1f×</string>
+    <string name="zoom_level">%1$.1fx</string>
     <string name="zoom_level_description">Current zoom level</string>
 
     <!-- Image descriptions -->
@@ -36,7 +37,7 @@
     <string name="image_description_dims">Photo, %1$d by %2$d pixels</string>
     <string name="status_description">Status message</string>
     <string name="dimensions_description">Image dimensions</string>
-    <string name="loading">Decoding…</string>
+    <string name="loading">Decoding...</string>
 
     <!-- Viewer navigation -->
     <string name="prev_image">Previous photo</string>
@@ -64,8 +65,8 @@
     <string name="info_description">Image information</string>
     <string name="info_name">Name: %1$s</string>
     <string name="info_size">File size: %1$s</string>
-    <string name="info_shown">Shown size: %1$d × %2$d</string>
-    <string name="info_original">Original size: %1$d × %2$d</string>
+    <string name="info_shown">Shown size: %1$d x %2$d</string>
+    <string name="info_original">Original size: %1$d x %2$d</string>
     <string name="info_alpha">Alpha channel: %1$s</string>
     <string name="info_downscaled">Downscaled to the 4096 cap: %1$s</string>
     <string name="info_queue">Position: %1$d of %2$d</string>
@@ -90,11 +91,12 @@
     <string name="native_missing">The native HEIC decoder library is missing from this build.</string>
     <string name="decode_failed">Could not decode this image.</string>
     <string name="out_of_memory">Out of memory decoding this image. It may be too large for this device.</string>
-    <string name="dimensions">%1$d × %2$d</string>
-    <string name="dimensions_downscaled">%1$s → %2$d × %3$d (downscaled)</string>
+    <string name="dimensions">%1$d x %2$d</string>
+    <string name="dimensions_downscaled">%1$s to %2$d x %3$d (downscaled)</string>
 
     <!-- Gallery tabs -->
     <string name="tab_library">Library</string>
+    <string name="tab_collections">Collections</string>
     <string name="tab_albums">Albums</string>
     <string name="tab_search">Search</string>
     <string name="seg_years">Years</string>
@@ -102,11 +104,26 @@
     <string name="seg_all">All Photos</string>
     <string name="search_hint">Search photos</string>
 
-    <!-- Albums -->
+    <!-- Collections -->
+    <string name="section_pinned">Pinned Collections</string>
+    <string name="section_albums">Albums</string>
+    <string name="section_utilities">Utilities</string>
+    <string name="section_media_types">Media Types</string>
+    <string name="collection_favorites">Favorites</string>
+    <string name="collection_recents">Recents</string>
+    <string name="collection_screenshots">Screenshots</string>
+    <string name="collection_saved">Saved by OC Photos</string>
+    <string name="collection_all_photos">All Photos</string>
+    <string name="collection_captured">Captured by Me</string>
+    <string name="collection_shared_folders">Shared Folders</string>
     <string name="album_favorites">Favorites</string>
     <string name="album_recents">Recents</string>
     <string name="album_saved">Saved by OC Photos</string>
     <string name="album_screenshots">Screenshots</string>
+    <string name="media_heic">HEIC</string>
+    <string name="media_jpeg">JPEG</string>
+    <string name="media_png">PNG</string>
+    <string name="media_webp">WebP &amp; GIF</string>
 
     <!-- Empty / permission -->
     <string name="media_permission_body">Allow photo access to see your library.</string>
@@ -133,6 +150,8 @@
     <string name="photo_cell_description">Photo %1$s</string>
     <string name="selected_description">Selected</string>
     <string name="album_open_description">Open %1$s</string>
+    <string name="one_photo">1 photo</string>
+    <string name="many_photos">%1$d photos</string>
     <string name="photos_count">%1$d photos</string>
 
     <!-- Overflow menu -->
