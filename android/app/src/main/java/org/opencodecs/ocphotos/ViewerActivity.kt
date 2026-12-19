@@ -441,13 +441,13 @@ class ViewerActivity : Activity() {
         Ui.padForBars(topWrapper, padTop = true)
         val backButton = FrameLayout(this).apply {
             contentDescription = getString(R.string.back)
-            minimumWidth = dp(40)
-            minimumHeight = dp(36)
+            minimumWidth = dp(34)
+            minimumHeight = dp(32)
             setOnClickListener { finish() }
             addView(GlyphView(this@ViewerActivity, Glyphs.CHEVRON_RIGHT).apply {
                 color = Ui.text(this@ViewerActivity)
                 rotation = 180f
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
         }
@@ -474,11 +474,11 @@ class ViewerActivity : Activity() {
         topBar.addView(titles)
         topBar.addView(glassCapsule(FrameLayout(this).apply {
             contentDescription = getString(R.string.more)
-            minimumWidth = dp(40)
-            minimumHeight = dp(36)
+            minimumWidth = dp(34)
+            minimumHeight = dp(32)
             addView(GlyphView(this@ViewerActivity, Glyphs.MORE).apply {
                 color = Ui.text(this@ViewerActivity)
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
             setOnClickListener { showMoreMenu() }
@@ -514,6 +514,8 @@ class ViewerActivity : Activity() {
         // together in the middle, delete alone on the right, each group in
         // its own glass capsule.
         val bottomRow = FrameLayout(this).apply {
+            // Keep the floating capsules clear of the screen edges.
+            setPadding(dp(12), 0, dp(12), 0)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )

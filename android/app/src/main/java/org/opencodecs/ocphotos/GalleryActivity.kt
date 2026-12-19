@@ -480,13 +480,14 @@ class GalleryActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             contentDescription = description
-            minimumWidth = dp(44)
-            minimumHeight = dp(44)
-            setPadding(dp(10), 0, dp(10), 0)
-            background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 16f)
+            // Tight pill around the glyph, same density as the viewer.
+            minimumWidth = dp(34)
+            minimumHeight = dp(34)
+            setPadding(dp(7), 0, dp(7), 0)
+            background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 17f)
             addView(GlyphView(this@GalleryActivity, glyph).apply {
                 color = accentColor
-                layoutParams = LinearLayout.LayoutParams(dp(if (glyph == Glyphs.MORE) 18 else 20), dp(if (glyph == Glyphs.MORE) 18 else 20))
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
             })
             Ui.pressFeedback(this)
             setOnClickListener { onClick() }
