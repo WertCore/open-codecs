@@ -60,6 +60,12 @@ object ImageDecoder {
             "webp" -> "image/webp"
             "gif" -> "image/gif"
             "bmp" -> "image/bmp"
+            "mp4", "m4v" -> "video/mp4"
+            "3gp" -> "video/3gpp"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
             else -> ""
         }
     }
@@ -141,6 +147,10 @@ object ImageDecoder {
     ): Bitmap {
         val mime = resolveMime(context, uri, mimeHint)
         val name = uri.lastPathSegment
+        if (mime.startsWith("video/", ignoreCase = true)) {
+            // Videos thumb by a one-frame extract, not a bitmap decode.
+            return videoThumb(context, uri, targetPx)
+        }
         if (isHeicMime(mime, name)) {
             // Prefer the platform thumbnail cache when available
             // (often a device HEIF decode, much cheaper than ours).
@@ -168,9 +178,37 @@ object ImageDecoder {
         val sub = mime.substringAfter('/', "").uppercase(Locale.US)
         return when {
             sub.startsWith("HEI") || sub.startsWith("AVIF") -> "HEIF"
+            mime.startsWith("video/", ignoreCase = true) -> "Video"
             sub.isBlank() -> "Image"
             else -> sub
         }
+    }
+
+    /** First frame of a video, via the framework thumbnail extractor. */
+    private fun videoThumb(context: Context, uri: Uri, targetPx: Int): Bitmap {
+        val retriever = android.media.MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            val frame = retriever.getFrameAtTime(0L)
+            if (frame != null) {
+                val longest = maxOf(frame.width, frame.height)
+                if (longest <= targetPx) return frame
+                val scale = targetPx.toFloat() / longest
+                val scaled = Bitmap.createScaledBitmap(
+                    frame,
+                    (frame.width * scale).toInt().coerceAtLeast(1),
+                    (frame.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+                if (scaled !== frame) frame.recycle()
+                return scaled
+            }
+        } catch (_: Exception) {
+            // Unreadable video: fall through to the named error.
+        } finally {
+            runCatching { retriever.release() }
+        }
+        throw HeicDecodeException("invalid", "Could not decode video thumbnail")
     }
 
     private fun decodeBounds(context: Context, uri: Uri): Pair<Int, Int>? {

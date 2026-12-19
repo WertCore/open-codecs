@@ -29,6 +29,14 @@ data class PhotoItem(
     val relativePath: String = "",
 ) {
     val isHeicFamily: Boolean get() = ImageDecoder.isHeicMime(mime, name)
+
+    /** A video row (MediaStore.Video or a video file on disk). */
+    val isVideo: Boolean get() = mime.startsWith("video/", ignoreCase = true)
+
+    /** An animated GIF (treated as its own media type, like Photos does). */
+    val isGif: Boolean get() = mime.equals("image/gif", ignoreCase = true) ||
+        name.substringAfterLast('.', "").equals("gif", ignoreCase = true)
+
     val formatLabel: String
         get() = (mime.substringAfter('/', "").uppercase(Locale.US).ifBlank { "?" })
 }
@@ -246,6 +254,23 @@ class PhotoRepository(private val context: Context) {
         return base.toTypedArray()
     }
 
+    /** Same columns as [mediaProjection], against the video collection. */
+    private fun videoProjection(): Array<String> {
+        val base = mutableListOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.DATE_TAKEN,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.SIZE,
+            MediaStore.Video.Media.MIME_TYPE,
+            MediaStore.Video.Media.WIDTH,
+            MediaStore.Video.Media.HEIGHT,
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+        )
+        if (Build.VERSION.SDK_INT >= 29) base.add(MediaStore.Video.Media.RELATIVE_PATH)
+        return base.toTypedArray()
+    }
+
     /** Excludes pending (half-written) rows on API 29+ and trashed rows on API 30+. */
     private fun visibleSelection(): String? {
         val clauses = mutableListOf<String>()
@@ -263,7 +288,20 @@ class PhotoRepository(private val context: Context) {
                 "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_ADDED} DESC",
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
-                    rowToItem(cursor)?.let { items.add(it) }
+                    rowToItem(cursor, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)?.let { items.add(it) }
+                }
+            }
+        }
+        // Videos live in the same library (Photos shows them side by side);
+        // the media-type collection splits them afterwards.
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                videoProjection(), visibleSelection(), null,
+                "${MediaStore.Video.Media.DATE_TAKEN} DESC, ${MediaStore.Video.Media.DATE_ADDED} DESC",
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    rowToItem(cursor, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)?.let { items.add(it) }
                 }
             }
         }
@@ -272,21 +310,28 @@ class PhotoRepository(private val context: Context) {
 
     private fun queryMediaStoreItem(uri: Uri): PhotoItem? {
         var result: PhotoItem? = null
+        val collection = if (isVideoUri(uri)) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         runCatching {
             context.contentResolver.query(uri, mediaProjection(), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) result = rowToItem(cursor)
+                if (cursor.moveToFirst()) result = rowToItem(cursor, collection)
             }
         }
         return result
     }
 
-    private fun rowToItem(cursor: Cursor): PhotoItem? {
+    /** True when [uri] addresses the video collection (or a video file). */
+    fun isVideoUri(uri: Uri): Boolean {
+        if (uri.path?.contains("video", ignoreCase = true) == true) return true
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        return mime?.startsWith("video/", ignoreCase = true) == true
+    }
+
+    private fun rowToItem(cursor: Cursor, collection: Uri): PhotoItem? {
         fun idx(col: String) = cursor.getColumnIndex(col)
         val idIdx = idx(MediaStore.Images.Media._ID); if (idIdx < 0) return null
         val id = cursor.getLong(idIdx)
-        val itemUri = android.content.ContentUris.withAppendedId(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id,
-        )
+        val itemUri = android.content.ContentUris.withAppendedId(collection, id)
         val takenIdx = idx(MediaStore.Images.Media.DATE_TAKEN)
         val addedIdx = idx(MediaStore.Images.Media.DATE_ADDED)
         val taken = if (takenIdx >= 0) cursor.getLong(takenIdx) else 0L
@@ -374,6 +419,7 @@ class PhotoRepository(private val context: Context) {
         private val IMAGE_EXTENSIONS = setOf(
             "heic", "heif", "heics", "heifs", "avif", "avifs",
             "jpg", "jpeg", "png", "webp", "gif", "bmp",
+            "mp4", "m4v", "3gp", "mkv", "webm", "mov", "avi",
         )
 
         /** Depth/entry/image caps keep the fallback scan bounded. */
