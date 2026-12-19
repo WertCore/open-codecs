@@ -441,13 +441,13 @@ class ViewerActivity : Activity() {
         Ui.padForBars(topWrapper, padTop = true)
         val backButton = FrameLayout(this).apply {
             contentDescription = getString(R.string.back)
-            minimumWidth = dp(44)
-            minimumHeight = dp(44)
+            minimumWidth = dp(40)
+            minimumHeight = dp(36)
             setOnClickListener { finish() }
             addView(GlyphView(this@ViewerActivity, Glyphs.CHEVRON_RIGHT).apply {
                 color = Ui.text(this@ViewerActivity)
                 rotation = 180f
-                layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
         }
@@ -474,8 +474,8 @@ class ViewerActivity : Activity() {
         topBar.addView(titles)
         topBar.addView(glassCapsule(FrameLayout(this).apply {
             contentDescription = getString(R.string.more)
-            minimumWidth = dp(44)
-            minimumHeight = dp(44)
+            minimumWidth = dp(40)
+            minimumHeight = dp(36)
             addView(GlyphView(this@ViewerActivity, Glyphs.MORE).apply {
                 color = Ui.text(this@ViewerActivity)
                 layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
@@ -574,9 +574,9 @@ class ViewerActivity : Activity() {
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = Ui.glass(this@ViewerActivity, 24f)
-            // iOS 27 glass controls are tight: hairline padding only.
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = Ui.glass(this@ViewerActivity, 18f)
+            // iOS 27 Liquid Glass hugs the glyph: 1dp hairline only.
+            setPadding(dp(1), dp(1), dp(1), dp(1))
             addView(content)
         }
 
@@ -584,14 +584,15 @@ class ViewerActivity : Activity() {
     private fun toolbarButton(glyph: Int, description: String, onClick: () -> Unit): FrameLayout =
         FrameLayout(this).apply {
             contentDescription = description
-            // ~30pt control with a ~17pt glyph, like the iOS photo view.
-            minimumWidth = dp(42)
-            minimumHeight = dp(38)
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(38))
+            // Tight iOS control: ~34dp button with a ~21dp glyph, so the
+            // glass sits close around the icon instead of floating in space.
+            minimumWidth = dp(34)
+            minimumHeight = dp(32)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(32))
             addView(GlyphView(this@ViewerActivity, glyph).apply {
                 tag = "glyph"
                 color = Ui.text(this@ViewerActivity)
-                layoutParams = FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
             setOnClickListener { onClick() }
