@@ -205,6 +205,7 @@ object Glyphs {
     const val INFO = 10
     const val TRASH = 11
     const val PLAY = 12
+    const val EDIT = 13
 
     fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
         val w = canvas.width.toFloat()
@@ -360,6 +361,18 @@ object Glyphs {
                     close()
                 }
                 canvas.drawPath(path, paint)
+            }
+            EDIT -> {
+                // Adjustments sliders (the iOS Photos edit symbol).
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                canvas.drawLine(x(0.16f), y(0.30f), x(0.84f), y(0.30f), stroke)
+                canvas.drawLine(x(0.16f), y(0.50f), x(0.84f), y(0.50f), stroke)
+                canvas.drawLine(x(0.16f), y(0.70f), x(0.84f), y(0.70f), stroke)
+                canvas.drawCircle(x(0.34f), y(0.30f), u(0.08f), paint)
+                canvas.drawCircle(x(0.66f), y(0.50f), u(0.08f), paint)
+                canvas.drawCircle(x(0.42f), y(0.70f), u(0.08f), paint)
             }
         }
     }

@@ -31,6 +31,8 @@ import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import org.opencodecs.ocphotos.editor.EditEngine
+import org.opencodecs.ocphotos.editor.EditTool
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
@@ -288,12 +290,26 @@ class ViewerActivity : Activity() {
     private lateinit var pager: PagerLayout
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
-    private lateinit var titleView: TextView
+    private lateinit var locationView: TextView
     private lateinit var dateView: TextView
     private lateinit var statusView: TextView
     private lateinit var infoPanel: LinearLayout
     private lateinit var infoText: TextView
     private lateinit var favoriteButton: FrameLayout
+    private lateinit var editButton: FrameLayout
+    /** URI the top bar's location line currently belongs to. */
+    private var lastLocationKey: String? = null
+
+    // Edit toolbox state.
+    private var editPanelOpen = false
+    private var editSource: Bitmap? = null
+    private var editPreviewBitmap: Bitmap? = null
+    private var editPanel: LinearLayout? = null
+    private lateinit var valueSlider: SeekBar
+    private lateinit var valueLabel: TextView
+    private var editTool = EditTool.EXPOSURE
+    private val editValues = LinkedHashMap<EditTool, Float>()
+    private var editGeneration = 0
 
     private class PageHolder(
         val root: FrameLayout,
@@ -355,8 +371,14 @@ class ViewerActivity : Activity() {
     override fun onDestroy() {
         stopSlideshow()
         generation++
+        editGeneration++
         executor.shutdownNow()
         if (::thumbLoader.isInitialized) thumbLoader.shutdown()
+        // Release the toolbox's preview; the source belongs to pageBitmaps.
+        editPreviewBitmap?.let { if (it !== editSource && it !in protectedBitmaps) it.recycle() }
+        editPreviewBitmap = null
+        editSource?.let { protectedBitmaps.remove(it) }
+        editSource = null
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
         pageBitmaps.clear()
         super.onDestroy()
@@ -400,11 +422,12 @@ class ViewerActivity : Activity() {
         }
         rootView.addView(statusView)
 
+        // iOS 27 top bar: back in its own glass on the left, the date
+        // (location above it when known) in the middle, more in its own
+        // glass on the right.
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.glass(this@ViewerActivity, 26f)
-            setPadding(dp(4), dp(4), dp(8), dp(4))
         }
         val topWrapper = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -418,31 +441,38 @@ class ViewerActivity : Activity() {
         Ui.padForBars(topWrapper, padTop = true)
         val backButton = FrameLayout(this).apply {
             contentDescription = getString(R.string.back)
-            minimumWidth = dp(52)
-            minimumHeight = dp(52)
+            minimumWidth = dp(44)
+            minimumHeight = dp(44)
             setOnClickListener { finish() }
             addView(GlyphView(this@ViewerActivity, Glyphs.CHEVRON_RIGHT).apply {
                 color = Ui.text(this@ViewerActivity)
                 rotation = 180f
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
             })
+            Ui.pressFeedback(this)
         }
+        topBar.addView(glassCapsule(backButton))
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(10), 0, dp(10), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titleView = TextView(this).apply {
-            setTextColor(Ui.text(this@ViewerActivity)); textSize = 16f
-            contentDescription = getString(R.string.info_description)
+        locationView = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 12f
+            gravity = Gravity.CENTER
+            setShadowLayer(4f, 0f, 1f, 0x99000000.toInt())
+            visibility = View.GONE
         }
         dateView = TextView(this).apply {
-            setTextColor(Ui.subtext(this@ViewerActivity)); textSize = 13f
+            setTextColor(Color.WHITE); textSize = 13f
+            gravity = Gravity.CENTER
+            setShadowLayer(4f, 0f, 1f, 0x99000000.toInt())
         }
-        titles.addView(titleView)
+        titles.addView(locationView)
         titles.addView(dateView)
-        topBar.addView(backButton)
         topBar.addView(titles)
-        topBar.addView(FrameLayout(this).apply {
+        topBar.addView(glassCapsule(FrameLayout(this).apply {
             contentDescription = getString(R.string.more)
             minimumWidth = dp(44)
             minimumHeight = dp(44)
@@ -450,8 +480,9 @@ class ViewerActivity : Activity() {
                 color = Ui.text(this@ViewerActivity)
                 layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
             })
+            Ui.pressFeedback(this)
             setOnClickListener { showMoreMenu() }
-        })
+        }))
         rootView.addView(topWrapper)
 
         infoPanel = LinearLayout(this).apply {
@@ -479,23 +510,44 @@ class ViewerActivity : Activity() {
         infoPanel.addView(infoClose)
         rootView.addView(infoPanel)
 
-        val bottomRow = LinearLayout(this).apply {
+        // iOS 27 bottom bar: share alone on the left, favourite/info/edit
+        // together in the middle, delete alone on the right, each group in
+        // its own glass capsule.
+        val bottomRow = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val leftParams = { side: Int ->
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL or side,
+            )
+        }
+        val middleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
-        bottomRow.addView(toolbarButton(Glyphs.SHARE, getString(R.string.share)) { showShareDialog() })
         favoriteButton = toolbarButton(Glyphs.HEART, getString(R.string.favorite_add)) { toggleFavorite() }
-        bottomRow.addView(favoriteButton)
-        bottomRow.addView(toolbarButton(Glyphs.INFO, getString(R.string.info)) { toggleInfo() })
-        bottomRow.addView(toolbarButton(Glyphs.TRASH, getString(R.string.delete)) { confirmDeleteCurrent() })
+        middleRow.addView(favoriteButton)
+        middleRow.addView(toolbarButton(Glyphs.INFO, getString(R.string.info)) { toggleInfo() })
+        editButton = toolbarButton(Glyphs.EDIT, getString(R.string.edit)) { editCurrent() }
+        middleRow.addView(editButton)
+        bottomRow.addView(
+            glassCapsule(toolbarButton(Glyphs.SHARE, getString(R.string.share)) { showShareDialog() }),
+            leftParams(Gravity.START),
+        )
+        bottomRow.addView(glassCapsule(middleRow), leftParams(Gravity.CENTER_HORIZONTAL))
+        bottomRow.addView(
+            glassCapsule(toolbarButton(Glyphs.TRASH, getString(R.string.delete)) { confirmDeleteCurrent() }),
+            leftParams(Gravity.END),
+        )
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.glass(this@ViewerActivity, 26f)
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-            ).apply { bottomMargin = dp(18) }
+            ).apply { bottomMargin = dp(12) }
             addView(bottomRow)
         }
         val bottomWrapper = FrameLayout(this).apply {
@@ -517,23 +569,42 @@ class ViewerActivity : Activity() {
         Ui.systemBarIcons(this, true)
     }
 
+    /** One floating glass capsule around an action group. */
+    private fun glassCapsule(content: View): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = Ui.glass(this@ViewerActivity, 24f)
+            // iOS 27 glass controls are tight: hairline padding only.
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            addView(content)
+        }
+
     /** Round glass icon button used in the viewer's floating capsule. */
     private fun toolbarButton(glyph: Int, description: String, onClick: () -> Unit): FrameLayout =
         FrameLayout(this).apply {
             contentDescription = description
-            minimumWidth = dp(56)
-            minimumHeight = dp(52)
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(52))
+            // ~30pt control with a ~17pt glyph, like the iOS photo view.
+            minimumWidth = dp(42)
+            minimumHeight = dp(38)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(38))
             addView(GlyphView(this@ViewerActivity, glyph).apply {
                 tag = "glyph"
-                color = Color.WHITE
-                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+                color = Ui.text(this@ViewerActivity)
+                layoutParams = FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
             setOnClickListener { onClick() }
         }
 
     private fun dp(value: Int): Int = Ui.dp(this, value)
+
+    override fun onBackPressed() {
+        when {
+            editPanelOpen -> closeEditPanel(apply = false)
+            else -> super.onBackPressed()
+        }
+    }
 
     private fun toggleChrome() {
         chromeVisible = !chromeVisible
@@ -801,6 +872,8 @@ class ViewerActivity : Activity() {
 
     private fun onPageChanged(position: Int) {
         if (position !in items.indices) return
+        // Editing is per-photo: leave the toolbox when the page moves.
+        if (editPanelOpen) closeEditPanel(apply = false)
         // Only the visible video keeps playing; neighbours stay paused.
         for ((pos, holder) in pageHolders) {
             val video = holder.root.findViewWithTag<android.widget.VideoView>("video") ?: continue
@@ -820,8 +893,22 @@ class ViewerActivity : Activity() {
 
     private fun updateChromeForCurrent() {
         val item = currentItem() ?: return
-        titleView.text = item.name
         dateView.text = if (item.dateMs > 0) fullDateLabelOf(item.dateMs) else ""
+        locationView.visibility = View.GONE
+        locationView.text = ""
+        val locKey = item.uri.toString()
+        lastLocationKey = locKey
+        runOnExecutor {
+            val place = runCatching { ImageDecoder.readLocation(applicationContext, item.uri) }
+                .getOrNull()
+            if (place.isNullOrBlank()) return@runOnExecutor
+            runOnUiThread {
+                // The pager may have moved on while the EXIF read ran.
+                if (lastLocationKey != locKey || isDestroyed) return@runOnUiThread
+                locationView.text = place
+                locationView.visibility = View.VISIBLE
+            }
+        }
         val fav = repository.isFavorite(item.uri)
         favoriteButton.findViewWithTag<GlyphView>("glyph")?.let { heart ->
             heart.color = if (fav) Ui.favorite else Ui.text(this)
@@ -831,6 +918,7 @@ class ViewerActivity : Activity() {
             getString(if (fav) R.string.favorite_remove else R.string.favorite_add)
         val hasPhoto = currentBitmap() != null || currentItem()?.isVideo == true
         favoriteButton.isEnabled = hasPhoto
+        editButton.isEnabled = item.isVideo.not()
     }
 
     private fun errorMessageFor(e: HeicDecodeException): String {
@@ -904,6 +992,202 @@ class ViewerActivity : Activity() {
                 if (gen == generation && pager.currentItem == pos) infoText.text = text
             }
         }
+    }
+
+    /**
+     * Edit: opens the toolbox (adjustments, filters, transform) over the
+     * current photo.  The preview re-renders on the worker executor and
+     * Done keeps the result in the viewer (Save copy publishes it).
+     * Videos have no bitmap to edit.
+     */
+    private fun editCurrent() {
+        val item = currentItem() ?: return
+        if (item.isVideo) {
+            Toast.makeText(this, getString(R.string.edit_video_unsupported), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val bitmap = currentBitmap() ?: return
+        if (editPanelOpen) return
+        editPanelOpen = true
+        editSource = bitmap
+        // Keep the source alive while the toolbox is open (a page reload
+        // must not recycle the bitmap the preview renders from).
+        protectedBitmaps.add(bitmap)
+        // iOS: the toolbox replaces the bottom bar while editing.
+        bottomBar.visibility = View.GONE
+        editValues.clear()
+        editTool = EditTool.EXPOSURE
+        editValues[editTool] = editTool.defaultValue
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.glass(this@ViewerActivity, 22f)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
+            ).apply { bottomMargin = dp(8) }
+        }
+        // Tool tabs.
+        val toolStrip = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val toolRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        toolStrip.addView(toolRow)
+        val toolButtons = mutableMapOf<EditTool, TextView>()
+        for (tool in EditTool.values()) {
+            val button = TextView(this).apply {
+                text = tool.label
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setTextColor(Ui.subtext(this@ViewerActivity))
+                setOnClickListener {
+                    editTool = tool
+                    if (!editValues.containsKey(tool)) editValues[tool] = tool.defaultValue
+                    syncToolButtons(toolButtons)
+                    syncEditSlider(valueSlider, valueLabel, tool)
+                }
+            }
+            toolButtons[tool] = button
+            toolRow.addView(button)
+        }
+        panel.addView(toolStrip)
+
+        // Value slider + readout.
+        valueLabel = TextView(this).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Ui.text(this@ViewerActivity))
+        }
+        valueSlider = SeekBar(this).apply {
+            max = 1000
+            contentDescription = editTool.label
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val tool = editTool
+                    val value = tool.min + (tool.max - tool.min) * (progress / 1000f)
+                    val snapped = if (tool.isDiscrete) Math.round(value).toFloat() else value
+                    editValues[tool] = snapped
+                    valueLabel.text = tool.valueLabel(snapped)
+                    scheduleEditPreview()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    // Commit the preview once the finger lifts.
+                    scheduleEditPreview(immediate = true)
+                }
+            })
+        }
+        panel.addView(valueLabel)
+        panel.addView(valueSlider)
+        syncToolButtons(toolButtons)
+        syncEditSlider(valueSlider, valueLabel, editTool)
+
+        // Done / Revert / Cancel.
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        actions.addView(editAction(getString(R.string.cancel)) { closeEditPanel(apply = false) })
+        actions.addView(editAction(getString(R.string.revert)) {
+            editValues.clear()
+            editValues[editTool] = editTool.defaultValue
+            syncEditSlider(valueSlider, valueLabel, editTool)
+            scheduleEditPreview(immediate = true)
+        })
+        actions.addView(editAction(getString(R.string.done)) { closeEditPanel(apply = true) })
+        panel.addView(actions)
+
+        editPanel = panel
+        rootView.addView(panel)
+        scheduleEditPreview(immediate = true)
+    }
+
+    private fun editAction(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 14f
+        gravity = Gravity.CENTER
+        setTextColor(Ui.accent)
+        setPadding(dp(16), dp(10), dp(16), dp(10))
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        setOnClickListener { onClick() }
+    }
+
+    private fun syncToolButtons(buttons: Map<EditTool, TextView>) {
+        for ((tool, button) in buttons) {
+            val selected = tool == editTool
+            button.setTextColor(if (selected) Ui.accent else Ui.subtext(this))
+            button.typeface = if (selected) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+        }
+    }
+
+    private fun syncEditSlider(slider: SeekBar, label: TextView, tool: EditTool) {
+        val value = editValues[tool] ?: tool.defaultValue
+        slider.contentDescription = tool.label
+        slider.progress = ((value - tool.min) / (tool.max - tool.min) * 1000f).toInt().coerceIn(0, 1000)
+        label.text = tool.valueLabel(value)
+    }
+
+    private var editPreviewPending: Runnable? = null
+
+    /** Coalesces slider drags into one background render. */
+    private fun scheduleEditPreview(immediate: Boolean = false) {
+        editPreviewPending?.let { mainHandler.removeCallbacks(it) }
+        val run = Runnable { renderEditPreview() }
+        editPreviewPending = run
+        mainHandler.postDelayed(run, if (immediate) 0L else 120L)
+    }
+
+    private fun renderEditPreview() {
+        val source = editSource ?: return
+        val holder = pageHolders[pager.currentItem] ?: return
+        val values = LinkedHashMap(editValues)
+        val gen = ++editGeneration
+        runOnExecutor {
+            val rendered = if (EditEngine.isNeutral(values)) null else EditEngine.render(source, values)
+            runOnUiThread {
+                // A newer slider position superseded this render.
+                if (gen != editGeneration || !editPanelOpen || isDestroyed) {
+                    if (rendered != null && rendered !== source) rendered.recycle()
+                    return@runOnUiThread
+                }
+                val preview = editPreviewBitmap
+                holder.zoom.setPhoto(rendered ?: source)
+                editPreviewBitmap = rendered
+                if (preview != null && preview !== rendered && preview !== source) preview.recycle()
+            }
+        }
+    }
+
+    private fun closeEditPanel(apply: Boolean) {
+        if (!editPanelOpen) return
+        editPanelOpen = false
+        editGeneration++
+        editPreviewPending?.let { mainHandler.removeCallbacks(it) }
+        editPreviewPending = null
+        val holder = pageHolders[pager.currentItem]
+        val preview = editPreviewBitmap
+        val source = editSource
+        if (source != null) protectedBitmaps.remove(source)
+        if (apply && preview != null && preview !== editSource) {
+            val position = pager.currentItem
+            val old = pageBitmaps[position]
+            pageBitmaps[position] = preview
+            pageInfos.remove(position)
+            editPreviewBitmap = null
+            if (old != null && old !== preview && old !in protectedBitmaps) old.recycle()
+            holder?.zoom?.setPhoto(preview)
+            Toast.makeText(this, getString(R.string.edit_applied_hint), Toast.LENGTH_LONG).show()
+        } else {
+            holder?.zoom?.setPhoto(editSource)
+            if (preview != null && preview !== editSource) preview.recycle()
+            editPreviewBitmap = null
+        }
+        editSource = null
+        // Restore the bottom bar unless the chrome is hidden.
+        bottomBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+        (editPanel?.parent as? ViewGroup)?.removeView(editPanel)
+        editPanel = null
     }
 
     private fun formatBytes(size: Long): String = when {

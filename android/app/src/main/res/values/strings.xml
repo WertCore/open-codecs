@@ -16,6 +16,11 @@
     <string name="jpeg_quality_description">JPEG export quality from 10 to 100</string>
 
     <string name="info">Info</string>
+    <string name="edit">Edit</string>
+    <string name="done">Done</string>
+    <string name="revert">Revert</string>
+    <string name="edit_applied_hint">Edit applied. Use More, Save copy to keep it.</string>
+    <string name="edit_video_unsupported">Videos cannot be edited here.</string>
     <string name="close">Close</string>
     <string name="cancel">Cancel</string>
     <string name="back">Back</string>
