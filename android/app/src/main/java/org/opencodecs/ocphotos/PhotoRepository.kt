@@ -44,7 +44,7 @@ fun yearLabelOf(dateMs: Long): String = dateFormat("yyyy").format(dateMs)
 
 fun dayLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d").format(dateMs)
 
-fun fullDateLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d, yyyy · h:mm a").format(dateMs)
+fun fullDateLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d, yyyy, h:mm a").format(dateMs)
 
 /**
  * Library data source: MediaStore (`MediaStore.Images`) merged with
