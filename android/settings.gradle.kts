@@ -25,5 +25,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "oc-heic-viewer"
+rootProject.name = "oc-photos"
 include(":app")

@@ -1,4 +1,4 @@
-package org.opencodecs.heicviewer
+package org.opencodecs.ocphotos
 
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -11,7 +11,8 @@ import android.provider.OpenableColumns
 import java.io.File
 
 /**
- * Serves the PNG re-encoded for a share (`cache/shared/*.png`) as
+ * Serves the image re-encoded for a share (a file under
+ * `cache/shared` with a .png or .jpg name) as
  * `content://<applicationId>.sharecache/<name>` URIs.
  *
  * This is a deliberately minimal, framework-only equivalent of
@@ -31,9 +32,27 @@ class ShareCacheProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
         sortOrder: String?,
-    ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME))
+    ): Cursor {
+        val name = uri.lastPathSegment ?: ""
+        val columns = projection?.toList() ?: listOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val cursor = MatrixCursor(columns.toTypedArray())
+        val file = context?.let { resolve(it, uri) }
+        val row = columns.map { column ->
+            when (column) {
+                OpenableColumns.DISPLAY_NAME -> name
+                OpenableColumns.SIZE -> file?.length() ?: 0L
+                else -> null
+            }
+        }
+        cursor.addRow(row)
+        return cursor
+    }
 
-    override fun getType(uri: Uri): String? = "image/png"
+    override fun getType(uri: Uri): String? =
+        when (uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            else -> "image/png"
+        }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? =
         throw UnsupportedOperationException("Share cache is read-only")

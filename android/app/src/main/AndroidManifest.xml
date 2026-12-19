@@ -2,10 +2,34 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-      No permissions: images arrive via ACTION_VIEW / ACTION_SEND
-      grants or the Storage Access Framework picker, never via broad
-      storage access.  No INTERNET either: decoding is fully on-device.
+      OC Photos permissions:
+      - READ_MEDIA_IMAGES (API 33+) / READ_EXTERNAL_STORAGE (<=32):
+        library access, granted at runtime; the gallery also shows
+        SAF imports without it.
+      - READ_MEDIA_VISUAL_USER_SELECTED (API 34+): "Select photos"
+        partial access; the gallery treats it as granted and reloads
+        on resume.
+      - SET_WALLPAPER: normal permission, used only by the explicit
+        "Wallpaper" action.
+      - WRITE_EXTERNAL_STORAGE maxSdk 28: legacy save-to-Pictures and
+        media delete paths only (API 29+ uses MediaStore with no
+        permission).
+      No INTERNET: decoding and the library are fully on-device.
+      No ACCESS_MEDIA_LOCATION: EXIF GPS is shown as text only.
+      targetSdk 35 enforces edge-to-edge; the activities apply the
+      window insets themselves (Ui.padForBars).
       -->
+
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <application
         android:allowBackup="false"
@@ -13,26 +37,34 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.OcHeicViewer">
+        android:theme="@style/Theme.OcPhotos">
 
+        <!-- Library start screen. -->
         <activity
-            android:name=".MainActivity"
+            android:name=".GalleryActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
             android:label="@string/app_name"
-            android:launchMode="singleTop"
-            android:theme="@style/Theme.OcHeicViewer.FullScreen">
+            android:theme="@style/Theme.OcPhotos">
 
-            <!-- Launcher entry point. -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
 
-            <!-- Open with: iPhone .heic/.heif photos from any app.
-                 MIME types are the primary routing; image/heif-sequence
-                 is declared so sequence files reach the viewer and get
-                 the named "msf1-sequence" error instead of "no app". -->
+        <!-- Full-screen viewer: "Open with" / "Share to" for photos.
+             MIME types are the primary routing; image/heif-sequence
+             is declared so sequence files reach the viewer and get
+             the named "msf1-sequence" error instead of "no app". -->
+        <activity
+            android:name=".ViewerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.OcPhotos.FullScreen">
+
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -41,10 +73,18 @@
                 <data android:mimeType="image/heic" />
                 <data android:mimeType="image/heif" />
                 <data android:mimeType="image/heif-sequence" />
+                <data android:mimeType="image/avif" />
+                <data android:mimeType="image/jpeg" />
+                <data android:mimeType="image/png" />
+                <data android:mimeType="image/webp" />
+                <data android:mimeType="image/gif" />
             </intent-filter>
 
             <!-- Extension fallback for senders that deliver a content
-                 URI without a usable MIME type. -->
+                 URI without a usable MIME type.  In GLOB mode `.*`
+                 matches any sequence of zero or more characters and
+                 `\\.` is a literal period; matching is case-sensitive
+                 (uppercase extensions rely on the MIME filters above). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -71,8 +111,8 @@
                     android:scheme="file" />
             </intent-filter>
 
-            <!-- Share sheet: "Send to OC HEIC Viewer" from gallery or
-                 file-manager apps. -->
+            <!-- Share sheet: "Send to OC Photos" from gallery or
+                 file-manager apps (single + multiple). -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -80,13 +120,32 @@
                 <data android:mimeType="image/heic" />
                 <data android:mimeType="image/heif" />
                 <data android:mimeType="image/heif-sequence" />
+                <data android:mimeType="image/avif" />
+                <data android:mimeType="image/jpeg" />
+                <data android:mimeType="image/png" />
+                <data android:mimeType="image/webp" />
+                <data android:mimeType="image/gif" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:mimeType="image/heic" />
+                <data android:mimeType="image/heif" />
+                <data android:mimeType="image/heif-sequence" />
+                <data android:mimeType="image/avif" />
+                <data android:mimeType="image/jpeg" />
+                <data android:mimeType="image/png" />
+                <data android:mimeType="image/webp" />
+                <data android:mimeType="image/gif" />
             </intent-filter>
         </activity>
 
-        <!-- Serves only the PNG re-encode written under cache/shared
-             for ACTION_SEND shares.  Framework ContentProvider (no
-             AndroidX FileProvider dependency); see ShareCacheProvider.
-             exported=false + grantUriPermissions as FileProvider does. -->
+        <!-- Serves only the re-encoded image written under
+             cache/shared for ACTION_SEND shares.  Framework
+             ContentProvider (no AndroidX FileProvider dependency);
+             see ShareCacheProvider. -->
         <provider
             android:name=".ShareCacheProvider"
             android:authorities="${applicationId}.sharecache"

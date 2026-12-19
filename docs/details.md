@@ -48,12 +48,12 @@ These rules are non-negotiable for all current and future codecs.
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
-| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 11/11 incl. the 7-frame GOP, 20-frame POC wrap and QP0/QP51). Weighted prediction and CU partitioning are next |
+| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM, built on `oc-hevc`/`oc-av1`; no external codec libraries |
-| Android HEIC viewer (`android/`) | Scaffold: framework-Activity app (`org.opencodecs.heicviewer`) that opens `.heic`/`.heif` via VIEW/SEND/SAF and displays `oc-heif` pixels from a hand-rolled zero-dependency JNI bridge (`oc-heic-jni`, workspace-excluded); Rust core host-tested and Android-target type-checked, APK build requires the Android SDK/NDK (see `android/README.md`) and is not yet done |
+| OC Photos gallery (`android/`, `org.opencodecs.ocphotos`) | iPhone-Photos-style framework app: MediaStore library (date-grouped grid, Years/Months/All, pinch density, selection mode), Library/Albums/Search tabs, swipe pager viewer with swipe-down dismiss and info sheet (EXIF), favorites/delete/share/save/wallpaper; HEIC/HEIF/AVIF via hand-rolled zero-external-crate JNI (`oc-heic-jni`, workspace-excluded, 4096 px cap), JPEG/PNG via BitmapFactory; debug + unsigned release APKs build locally with the SDK/NDK — on-device runtime not yet verified (see `android/README.md`) |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres and segmentation; bit exact vs dav1d across the corpus, panic-free on corrupt streams. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu` and MP4 `av01`) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
 | Apple ProRes decoder (`oc-prores`) | Working for 4:2:2/4:4:4 without alpha: frame header (dimensions, 4:2:2/4:4:4 chroma — 10-bit by definition for those codes, no depth byte exists — aspect ratio, colour description, alpha channel type, embedded quantisation matrices, version word and matrix-selection byte resolved by oracle mutation probing) and slice-size table parsing/validation (including the slice-resolution byte), plus DC/AC coefficient reconstruction (signed Exp-Golomb DC prediction with magnitude-categorised diff orders, prev-coefficient-indexed AC level tables with previous-run-length-selected Exp-Golomb run orders, empirical scan-order table, greedy power-of-two slice tiling, dequantisation by slice quantiser and embedded matrices, exact integer inverse DCT (fused dequant input with quantiser mapping, per-format constants and rounding stages) with profile-dependent output saturation). Bit-exact (zero differing samples) on solid-colour oracle streams for Proxy/LT/Standard/HQ 4:2:2 and 4444/4444XQ 4:4:4 at all tested sizes including odd geometries, on all 63 single-coefficient 4:2:2 basis patterns, and on dense clips (`tests/prores.ps1` 24/24, including named rejections for alpha and no-matrix headers and colour-byte regressions). Remaining gaps: alpha planes, profile-default matrices (`headerSize=20` / byte 27 selecting defaults), slice resolutions beyond height 1, interlaced frames and frame versions > 1 are rejected by name; dense encoder streams are bit-exact (differing-0 on dense probe subsets, 27264/27264 and 31808/31808 samples). Not in the codec registry (`oc-media` frames have no alpha plane); `ocproresdecode` (MOV via `oc-mp4`, or raw concatenated frames) drives the crate directly and writes raw planar little-endian `u16` YUV (FFmpeg `yuv422p10le`/`yuv444p10le` layout) |
@@ -63,7 +63,9 @@ Decoded bit-exactness is verified against FFmpeg on a 7K Main 10 clip
 a 2x2 tiled 1280x720 stream (2,763,531 samples over 4 frames, zero
 differences), and across a 63-clip regression suite covering B-pyramids, 4:2:2
 and 4:4:4 chroma, wavefront processing, tiles off, CTU sizes 16/32/64,
-weighted prediction, AMP, intra-only, lossless, and 8- and 10-bit streams.
+weighted-flag streams (corpus tables are default-only; flagged
+luma/chroma weight derivation is verified against libx265 streams in
+`tests/enc.ps1`), AMP, intra-only, lossless, and 8- and 10-bit streams.
 
 MP3 is bit exact against FFmpeg on a synthetic matrix covering mono and stereo
 at 32/64/128/192 kbps (zero differing samples over 1,156 frames) and on the
@@ -306,26 +308,35 @@ decoding them incorrectly. Output channel order follows the WAVE mask
 
 `oc-heif` reads `hvc1`/`hev1`, `av01` and `unci` items and `grid` collections, applies `irot`,
 `imir` and `clap`, and converts YUV to RGB with spec-correct centre-sited
-bilinear chroma upsampling. When the bitstream carries no colour description it
-uses BT.709 for high-definition pictures and BT.601 otherwise. The PNG encoder
+bilinear chroma upsampling. Colour comes from the `colr` nclx property when present,
+then the HEVC SPS VUI (matrix and range) for `hvc1`/`hev1` items, and otherwise
+BT.709 for high-definition pictures and BT.601 below that. The PNG encoder
 uses stored deflate blocks, so no compression library is needed.
 
-## Android HEIC viewer
+## OC Photos gallery (Android)
 
-`android/` holds a Phase-1 Android app so Android users can open
-iPhone `.heic` photos in the system *Open with* / share flow without a
-separate viewer download and regardless of device HEIF/MediaCodec
-support. A standalone Rust crate (`android/oc-heic-jni`,
-workspace-excluded) wraps `oc_heif::decode_rgba` behind a
-hand-rolled, zero-external-crate JNI boundary (packed RGBA + header,
-named `HEIC_UNSUPPORTED[kind]` errors); the Kotlin app is a plain
-framework `Activity` (no AndroidX) with pinch-zoom/pan, SAF picker,
-and PNG share via a minimal cache `ContentProvider`. Orientation is
-applied by the decoder, not again by the app. The Rust core is
-host-tested (`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`)
-and type-checks for `aarch64-linux-android`; the APK build needs the
-Android SDK/NDK and has not been run yet — `android/README.md` has the
-exact steps and the verified/unverified split.
+`android/` holds **OC Photos**, an Android gallery app so users can
+browse and open iPhone `.heic` photos — whether or not the device
+handles HEIF itself — alongside JPEG/PNG/WebP/GIF. A standalone Rust
+crate (`android/oc-heic-jni`, workspace-excluded) wraps
+`oc_heif::decode_rgba` behind a hand-rolled, zero-external-crate JNI
+boundary (downscale-capped packed RGBA + v2 header, named
+`HEIC_UNSUPPORTED[kind]` errors); raster formats decode through the
+framework `BitmapFactory` with `inSampleSize` and EXIF orientation.
+The Kotlin app is plain framework Activities (no AndroidX):
+`GalleryActivity` (MediaStore library with Years/Months/All
+segments, date headers, pinch-to-change density, Albums incl.
+Favorites/Recents/HEIC/JPEG/PNG/Saved/Screenshots, Search, and
+long-press selection) and `ViewerActivity` (hand-rolled swipe pager,
+swipe-down dismiss, tap chrome, info sheet, favorite/delete/share/
+save/wallpaper/slideshow). Orientation for HEIC is applied by the
+decoder, not again by the app. The Rust core is host-tested
+(`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`) and
+type-checks for `aarch64-linux-android`; debug and unsigned release
+APKs have been built locally with the SDK/NDK and contain both ABI
+`.so` files — `android/README.md` has the exact bootstrap/build
+steps and the verified/unverified split (on-device runtime still
+outstanding).
 
 ## Testing
 
@@ -429,8 +440,8 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   by name (zlib/deflate entities decode); image sequences (`msf1` tracks)
   are not read. AVIF, uncompressed (`unci`), `iden` and auxiliary alpha
   items are decoded.
-  Colour management beyond the nclx matrix/range (ICC profiles) is absent;
-  `mini` HDR/gain-map files are rejected by name
+  ICC profiles are not applied (nclx matrix/range and the HEVC VUI colour
+  description are honoured); `mini` HDR/gain-map files are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * Apple ProRes (`oc-prores`): DC/AC

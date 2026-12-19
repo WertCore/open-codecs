@@ -1,27 +1,174 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OC HEIC Viewer</string>
+    <string name="app_name">OC Photos</string>
 
-    <string name="open_image">Open HEIC photo</string>
+    <!-- Gallery -->
+    <string name="open_image">Open</string>
+    <string name="open_image_named">Open %1$s</string>
+    <string name="open_recent">Open recent photo %1$s</string>
+
+    <!-- Viewer toolbar -->
+    <string name="share">Share</string>
     <string name="share_png">Share as PNG</string>
+    <string name="share_jpeg">Share as JPEG</string>
+    <string name="share_failed">Could not prepare the image to share.</string>
+    <string name="jpeg_quality">JPEG quality: %1$d</string>
+    <string name="jpeg_quality_description">JPEG export quality from 10 to 100</string>
+
+    <string name="info">Info</string>
+    <string name="edit">Edit</string>
+    <string name="done">Done</string>
+    <string name="revert">Revert</string>
+    <string name="edit_applied_hint">Edit applied. Use More, Save copy to keep it.</string>
+    <string name="edit_video_unsupported">Videos cannot be edited here.</string>
+    <string name="edit_adjust">Adjust</string>
+    <string name="edit_filters">Filters</string>
+    <string name="edit_crop">Crop</string>
+    <string name="edit_straighten">Straighten</string>
+    <string name="edit_rotate">Rotate</string>
+    <string name="edit_flip">Flip</string>
+    <string name="edit_aspect">Aspect ratio</string>
+    <string name="edit_aspect_value">Aspect: %1$s</string>
+    <string name="edit_adjust_value">Adjustment value</string>
+    <string name="edit_filter_strength">Filter strength</string>
+    <string name="close">Close</string>
+    <string name="cancel">Cancel</string>
+    <string name="back">Back</string>
+    <string name="more">More</string>
+    <string name="yes">yes</string>
+    <string name="no">no</string>
+
+    <!-- Zoom -->
     <string name="zoom_in">Zoom in</string>
     <string name="zoom_out">Zoom out</string>
-    <string name="zoom_reset">Reset zoom</string>
-    <string name="image_description">Decoded HEIC photo</string>
+    <string name="zoom_reset">Fit</string>
+    <string name="zoom_one_to_one">1:1</string>
+    <string name="zoom_slider">Zoom slider</string>
+    <string name="zoom_level">%1$.1fx</string>
+    <string name="zoom_level_description">Current zoom level</string>
 
-    <string name="no_image_title">No photo open</string>
-    <string name="no_image_body">Open a .heic / .heif photo, or find this app in the system share sheet or “Open with” menu for iPhone photos.</string>
+    <!-- Image descriptions -->
+    <string name="image_description">Photo</string>
+    <string name="image_description_dims">Photo, %1$d by %2$d pixels</string>
+    <string name="status_description">Status message</string>
+    <string name="dimensions_description">Image dimensions</string>
+    <string name="loading">Decoding...</string>
 
-    <string name="loading">Decoding photo…</string>
+    <!-- Viewer navigation -->
+    <string name="prev_image">Previous photo</string>
+    <string name="next_image">Next photo</string>
+    <string name="thumbnails">Thumbnails</string>
+    <string name="thumbnail_strip">Photo strip</string>
+    <string name="grid_picker">Photo grid</string>
+    <string name="recent_files">Recent photos</string>
+
+    <!-- More menu -->
+    <string name="save_copy">Save copy</string>
+    <string name="save_copy_action">Save copy to Pictures</string>
+    <string name="save_done">Saved to Pictures/OpenCodecs: %1$s</string>
+    <string name="save_failed">Could not save the image.</string>
+    <string name="save_permission_needed">Storage permission is needed to save on this Android version. Grant it, then tap Save copy again.</string>
+    <string name="set_wallpaper">Wallpaper</string>
+    <string name="wallpaper_done">Wallpaper set.</string>
+    <string name="wallpaper_failed">Could not set the wallpaper.</string>
+    <string name="slideshow_off">Slideshow</string>
+    <string name="slideshow_on">Slideshow %1$d s</string>
+    <string name="slideshow_start">Start slideshow</string>
+    <string name="slideshow_stop">Stop slideshow</string>
+
+    <!-- Info sheet -->
+    <string name="info_description">Image information</string>
+    <string name="info_name">Name: %1$s</string>
+    <string name="info_size">File size: %1$s</string>
+    <string name="info_shown">Shown size: %1$d x %2$d</string>
+    <string name="info_original">Original size: %1$d x %2$d</string>
+    <string name="info_alpha">Alpha channel: %1$s</string>
+    <string name="info_downscaled">Downscaled to the 4096 cap: %1$s</string>
+    <string name="info_queue">Position: %1$d of %2$d</string>
+    <string name="info_format">Format: %1$s</string>
+    <string name="info_orientation">Orientation applied by the decoder; EXIF rotation is not re-applied.</string>
+    <string name="info_native">Native decoder: %1$s</string>
+    <string name="info_exif_heading">Camera details</string>
+    <string name="info_no_exif">No camera details in this file.</string>
+    <string name="bytes_unit">%1$d B</string>
+    <string name="kib_unit">%1$.1f KiB</string>
+    <string name="mib_unit">%1$.2f MiB</string>
+
+    <!-- Format errors -->
+    <string name="unsupported_image">This file is not a supported image.</string>
+    <string name="unsupported_brotli">Unsupported HEIF tail: brotli generic compression.</string>
+    <string name="unsupported_uncC_block">Unsupported HEIF tail: uncC block packing.</string>
+    <string name="unsupported_mini_hdr">Unsupported HEIF tail: mini HDR / gain-map.</string>
+    <string name="unsupported_msf1_sequence">Unsupported HEIF: image sequences are not supported.</string>
+    <string name="unsupported_icc">Unsupported HEIF tail: ICC colour profile.</string>
+    <string name="unsupported_feature">Unsupported HEIF feature.</string>
+    <string name="invalid_file">This file is not a supported image.</string>
+    <string name="native_missing">The native HEIC decoder library is missing from this build.</string>
     <string name="decode_failed">Could not decode this image.</string>
-    <string name="unsupported_brotli">Unsupported HEIF tail: brotli generic compression. This file cannot be decoded yet.</string>
-    <string name="unsupported_uncC_block">Unsupported HEIF tail: uncC block packing. This file cannot be decoded yet.</string>
-    <string name="unsupported_mini_hdr">Unsupported HEIF tail: mini HDR / gain-map image. This file cannot be decoded yet.</string>
-    <string name="unsupported_msf1_sequence">Unsupported HEIF tail: image sequence (msf1). Still-image viewing covers single photos only.</string>
-    <string name="unsupported_icc">Unsupported HEIF tail: ICC colour profile. This file cannot be decoded yet.</string>
-    <string name="unsupported_feature">Unsupported HEIF feature in this file.</string>
-    <string name="invalid_file">This file is not a supported HEIF/HEIC still image.</string>
-    <string name="native_missing">The native HEIC decoder library is missing from this build (liboc_heic_jni.so).</string>
-    <string name="share_failed">Could not prepare the PNG to share.</string>
-    <string name="dimensions">%1$d × %2$d</string>
+    <string name="out_of_memory">Out of memory decoding this image. It may be too large for this device.</string>
+    <string name="dimensions">%1$d x %2$d</string>
+    <string name="dimensions_downscaled">%1$s to %2$d x %3$d (downscaled)</string>
+
+    <!-- Gallery tabs -->
+    <string name="tab_library">Library</string>
+    <string name="tab_collections">Collections</string>
+    <string name="tab_albums">Albums</string>
+    <string name="tab_search">Search</string>
+    <string name="seg_years">Years</string>
+    <string name="seg_months">Months</string>
+    <string name="seg_all">All Photos</string>
+    <string name="search_hint">Search photos</string>
+
+    <!-- Collections -->
+    <string name="section_pinned">Pinned Collections</string>
+    <string name="section_albums">Albums</string>
+    <string name="section_utilities">Utilities</string>
+    <string name="section_media_types">Media Types</string>
+    <string name="collection_favorites">Favorites</string>
+    <string name="collection_recents">Recents</string>
+    <string name="collection_screenshots">Screenshots</string>
+    <string name="collection_saved">Saved by OC Photos</string>
+    <string name="collection_all_photos">All Photos</string>
+    <string name="collection_captured">Captured by Me</string>
+    <string name="collection_shared_folders">Shared Folders</string>
+    <string name="album_favorites">Favorites</string>
+    <string name="album_recents">Recents</string>
+    <string name="album_saved">Saved by OC Photos</string>
+    <string name="album_screenshots">Screenshots</string>
+    <string name="media_photos">Photos</string>
+    <string name="media_videos">Videos</string>
+    <string name="media_gifs">GIFs</string>
+
+    <!-- Empty / permission -->
+    <string name="media_permission_body">Allow photo access to see your library.</string>
+    <string name="grant_permission">Allow photo access</string>
+    <string name="empty_library_title">No photos yet</string>
+    <string name="empty_library_body">Open a photo to get started.</string>
+    <string name="no_search_results">No photos match your search.</string>
+
+    <!-- Selection -->
+    <string name="select">Select</string>
+    <string name="select_all">Select All</string>
+    <string name="favorite_add">Add to Favorites</string>
+    <string name="favorite_remove">Remove from Favorites</string>
+    <string name="favorite_added_count">%1$d added to Favorites</string>
+    <string name="delete">Delete</string>
+    <string name="delete_confirm_title">Delete photos?</string>
+    <string name="delete_confirm_body">These photos will be deleted. This cannot be undone.</string>
+    <string name="delete_done">Deleted.</string>
+    <string name="delete_failed">Could not delete some photos.</string>
+
+    <!-- Accessibility -->
+    <string name="sel_count">%1$d selected</string>
+    <string name="grid_density_description">Pinch the library to change the number of columns</string>
+    <string name="photo_cell_description">Photo %1$s</string>
+    <string name="selected_description">Selected</string>
+    <string name="album_open_description">Open %1$s</string>
+    <string name="one_photo">1 photo</string>
+    <string name="many_photos">%1$d photos</string>
+    <string name="photos_count">%1$d photos</string>
+
+    <!-- Overflow menu -->
+    <string name="action_import">Import photos</string>
+    <string name="action_columns_reset">Reset columns</string>
 </resources>

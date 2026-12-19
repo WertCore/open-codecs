@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dedicated tag slot for ThumbLoader's cache key, so it never
+         clobbers the default `View.tag` used to identify recycled
+         cell children (image/fav/check). -->
+    <item type="id" name="thumb_key" />
+</resources>
