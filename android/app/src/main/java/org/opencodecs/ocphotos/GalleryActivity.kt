@@ -57,6 +57,8 @@ class GalleryActivity : Activity() {
     private lateinit var repository: PhotoRepository
 
     private lateinit var titleView: TextView
+    private lateinit var titleBack: FrameLayout
+    private lateinit var titleBar: LinearLayout
     private lateinit var selectButton: TextView
     private lateinit var menuButton: LinearLayout
     private lateinit var segmentRow: LinearLayout
@@ -104,9 +106,11 @@ class GalleryActivity : Activity() {
         ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 densityScale *= detector.scaleFactor
+                // iPhone Photos: spreading zooms in (fewer, larger tiles),
+                // pinching in zooms out (more images in the grid).
                 when {
-                    densityScale > 1.30f && cols < MAX_COLS -> { cols++; densityScale = 1f; rebuildRows() }
-                    densityScale < 0.72f && cols > MIN_COLS -> { cols--; densityScale = 1f; rebuildRows() }
+                    densityScale > 1.30f && cols > MIN_COLS -> { cols--; densityScale = 1f; rebuildRows() }
+                    densityScale < 0.72f && cols < MAX_COLS -> { cols++; densityScale = 1f; rebuildRows() }
                 }
                 return true
             }
@@ -122,6 +126,9 @@ class GalleryActivity : Activity() {
 
     private var selectionMode = false
     private val selectedUris = LinkedHashSet<String>()
+
+    /** Video lengths measured for items whose row carried no DURATION. */
+    private val durationCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val isNight: Boolean get() = Ui.isNight(this)
     private val fgColor: Int get() = Ui.text(this)
@@ -189,12 +196,25 @@ class GalleryActivity : Activity() {
         // the photo grid can scroll underneath the translucent capsule.
         Ui.padForBars(root, padTop = true)
 
-        val titleBar = LinearLayout(this).apply {
+        titleBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(6), dp(8), dp(6))
             setBackgroundColor(Ui.background(this@GalleryActivity))
         }
+        titleBack = FrameLayout(this).apply {
+            contentDescription = getString(R.string.back)
+            visibility = View.GONE
+            addView(GlyphView(this@GalleryActivity, Glyphs.CHEVRON_RIGHT).apply {
+                color = accentColor
+                rotation = 180f
+                layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+            })
+            setPadding(dp(2), dp(8), dp(8), dp(8))
+            Ui.pressFeedback(this)
+            setOnClickListener { closeAlbumFilter() }
+        }
+        titleBar.addView(titleBack)
         titleView = TextView(this).apply {
             text = getString(R.string.tab_library)
             setTextColor(fgColor)
@@ -226,7 +246,8 @@ class GalleryActivity : Activity() {
         }
         segmentIndicator = View(this).apply {
             background = Ui.rounded(this@GalleryActivity, Ui.indicatorFill(this@GalleryActivity), 15f)
-            if (Build.VERSION.SDK_INT >= 21) elevation = dp(1).toFloat()
+            // No elevation here: a raised pill draws above the button
+            // labels (Z-order) and hides the selected text.
         }
         val segmentButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         segYears = segmentButton(getString(R.string.seg_years)) { setSegment(Segment.YEARS) }
@@ -585,8 +606,31 @@ class GalleryActivity : Activity() {
 
     private fun dp(value: Int): Int = Ui.dp(this, value)
 
+    /** Back from a drilled-in album: return to the list it came from. */
+    private fun closeAlbumFilter() {
+        albumKind = null
+        filterYear = null
+        filterMonth = null
+        rebuildRows()
+    }
+
+    override fun onBackPressed() {
+        when {
+            selectionMode -> exitSelection()
+            tab == Tab.SEARCH -> closeSearch()
+            albumKind != null -> closeAlbumFilter()
+            else -> super.onBackPressed()
+        }
+    }
+
     private fun switchTab(newTab: Tab) {
-        if (tab == newTab) return
+        if (tab == newTab) {
+            // Tapping the active Collections tab pops a drilled-in album.
+            if (newTab == Tab.COLLECTIONS && albumKind != null) closeAlbumFilter()
+            return
+        }
+        // Filters belong to the screen they were opened from.
+        if (albumKind != null) { albumKind = null; filterYear = null; filterMonth = null }
         if (tab == Tab.SEARCH && newTab != Tab.SEARCH) {
             // Leaving search clears the query, like iOS.
             searchOpen = false
@@ -768,80 +812,95 @@ class GalleryActivity : Activity() {
         val built = mutableListOf<Row>()
         currentList = emptyList()
         when (tab) {
-            Tab.COLLECTIONS -> {
-                currentList = emptyList()
-                val recents = recentUriSet()
-                fun itemsOf(kind: AlbumKind) = allItems.filter { albumMatches(kind, it, recents) }
-                // iOS 27 Collections: an Albums grid, Media Types, then Utilities.
-                val albumKinds = listOf(
-                    AlbumKind.FAVORITES, AlbumKind.RECENTS, AlbumKind.SCREENSHOTS,
-                    AlbumKind.SAVED, AlbumKind.SHARED,
-                )
-                val albumCards = albumKinds.map { kind ->
-                    val items = itemsOf(kind)
-                    AlbumCard(kind, albumTitle(kind), items.size, items.firstOrNull())
-                }
-                built.add(Row.SectionHeader(getString(R.string.section_albums)))
-                built.addAll(albumCards.chunked(2).map { Row.AlbumCards(it) })
-                val mediaKinds = listOf(
-                    AlbumKind.MEDIA_PHOTOS, AlbumKind.MEDIA_VIDEOS, AlbumKind.MEDIA_GIFS,
-                )
-                val mediaCards = mediaKinds.map { kind ->
-                    val items = itemsOf(kind)
-                    AlbumCard(kind, albumTitle(kind), items.size, items.firstOrNull())
-                }
-                built.add(Row.SectionHeader(getString(R.string.section_media_types)))
-                built.addAll(mediaCards.chunked(2).map { Row.AlbumCards(it) })
-                built.add(Row.SectionHeader(getString(R.string.section_utilities)))
-                built.add(Row.UtilityRow(Utility(getString(R.string.collection_all_photos), allItems.size, Glyphs.LIBRARY, AlbumKind.ALL)))
-                built.add(Row.UtilityRow(Utility(getString(R.string.collection_captured), itemsOf(AlbumKind.CAPTURED).size, Glyphs.CHECK, AlbumKind.CAPTURED)))
-                built.add(Row.UtilityRow(Utility(getString(R.string.collection_shared_folders), itemsOf(AlbumKind.SHARED).size, Glyphs.CHEVRON_RIGHT, AlbumKind.SHARED)))
-            }
-            Tab.LIBRARY, Tab.SEARCH -> {
-                var base = filteredBase()
-                when (segment) {
-                    Segment.YEARS -> {
-                        val byYear = base.groupBy { yearLabelOf(it.dateMs) }
-                        val sortedYears = byYear.keys.sortedDescending()
-                        val tiles = sortedYears.map { year ->
-                            val items = byYear.getValue(year)
-                            Tile(year, photoCountLabel(items.size), items.firstOrNull(), year, null)
-                        }
-                        built.addAll(tiles.map { Row.TileRow(it) })
+            Tab.COLLECTIONS, Tab.LIBRARY, Tab.SEARCH -> {
+                if (tab == Tab.COLLECTIONS && albumKind == null) {
+                    val recents = recentUriSet()
+                    fun itemsOf(kind: AlbumKind) = allItems.filter { albumMatches(kind, it, recents) }
+                    // iOS 27 Collections: an Albums grid, Media Types, then
+                    // Utilities.  Empty collections are omitted entirely, and a
+                    // section header only appears when its section has rows.
+                    val albumKinds = listOf(
+                        AlbumKind.FAVORITES, AlbumKind.RECENTS, AlbumKind.SCREENSHOTS,
+                        AlbumKind.SAVED, AlbumKind.SHARED,
+                    )
+                    val albumCards = albumKinds.mapNotNull { kind ->
+                        val items = itemsOf(kind)
+                        if (items.isEmpty()) null
+                        else AlbumCard(kind, albumTitle(kind), items.size, items.firstOrNull())
                     }
-                    Segment.MONTHS -> {
-                        filterYear?.let { y -> base = base.filter { yearLabelOf(it.dateMs) == y } }
-                        val byMonth = base.groupBy { monthKeyOf(it.dateMs) }
-                        val sortedKeys = byMonth.keys.sortedDescending()
-                        val tiles = sortedKeys.map { key ->
-                            val items = byMonth.getValue(key)
-                            Tile(monthLabelOf(items.first().dateMs), photoCountLabel(items.size), items.firstOrNull(), null, key)
-                        }
-                        built.addAll(tiles.map { Row.TileRow(it) })
+                    if (albumCards.isNotEmpty()) {
+                        built.add(Row.SectionHeader(getString(R.string.section_albums)))
+                        built.addAll(albumCards.chunked(2).map { Row.AlbumCards(it) })
                     }
-                    Segment.ALL -> {
-                        var filtered = base
-                        filterYear?.let { y -> filtered = filtered.filter { yearLabelOf(it.dateMs) == y } }
-                        filterMonth?.let { m -> filtered = filtered.filter { monthKeyOf(it.dateMs) == m } }
-                        currentList = filtered
-                        var currentMonth: String? = null
-                        val monthItems = mutableListOf<PhotoItem>()
-                        fun flushMonth() {
-                            if (monthItems.isNotEmpty()) {
-                                built.add(Row.Header(monthLabelOf(monthItems.first().dateMs)))
-                                monthItems.chunked(cols).forEach { built.add(Row.PhotoRow(it)) }
-                                monthItems.clear()
+                    val mediaKinds = listOf(
+                        AlbumKind.MEDIA_PHOTOS, AlbumKind.MEDIA_VIDEOS, AlbumKind.MEDIA_GIFS,
+                    )
+                    val mediaCards = mediaKinds.mapNotNull { kind ->
+                        val items = itemsOf(kind)
+                        if (items.isEmpty()) null
+                        else AlbumCard(kind, albumTitle(kind), items.size, items.firstOrNull())
+                    }
+                    if (mediaCards.isNotEmpty()) {
+                        built.add(Row.SectionHeader(getString(R.string.section_media_types)))
+                        built.addAll(mediaCards.chunked(2).map { Row.AlbumCards(it) })
+                    }
+                    val utilities = listOf(
+                        Utility(getString(R.string.collection_all_photos), allItems.size, Glyphs.LIBRARY, AlbumKind.ALL),
+                        Utility(getString(R.string.collection_captured), itemsOf(AlbumKind.CAPTURED).size, Glyphs.CHECK, AlbumKind.CAPTURED),
+                        Utility(getString(R.string.collection_shared_folders), itemsOf(AlbumKind.SHARED).size, Glyphs.CHEVRON_RIGHT, AlbumKind.SHARED),
+                    ).filter { it.count > 0 }
+                    if (utilities.isNotEmpty()) {
+                        built.add(Row.SectionHeader(getString(R.string.section_utilities)))
+                        utilities.forEach { built.add(Row.UtilityRow(it)) }
+                    }
+                } else {
+                    // A tapped collection drills in without leaving its
+                    // tab: the Collections list becomes the album's grid.
+                    var base = filteredBase()
+                    when (segment) {
+                        Segment.YEARS -> {
+                            val byYear = base.groupBy { yearLabelOf(it.dateMs) }
+                            val sortedYears = byYear.keys.sortedDescending()
+                            val tiles = sortedYears.map { year ->
+                                val items = byYear.getValue(year)
+                                Tile(year, photoCountLabel(items.size), items.firstOrNull(), year, null)
                             }
+                            built.addAll(tiles.map { Row.TileRow(it) })
                         }
-                        for (item in filtered) {
-                            val label = monthLabelOf(item.dateMs)
-                            if (label != currentMonth) {
-                                flushMonth()
-                                currentMonth = label
+                        Segment.MONTHS -> {
+                            filterYear?.let { y -> base = base.filter { yearLabelOf(it.dateMs) == y } }
+                            val byMonth = base.groupBy { monthKeyOf(it.dateMs) }
+                            val sortedKeys = byMonth.keys.sortedDescending()
+                            val tiles = sortedKeys.map { key ->
+                                val items = byMonth.getValue(key)
+                                Tile(monthLabelOf(items.first().dateMs), photoCountLabel(items.size), items.firstOrNull(), null, key)
                             }
-                            monthItems.add(item)
+                            built.addAll(tiles.map { Row.TileRow(it) })
                         }
-                        flushMonth()
+                        Segment.ALL -> {
+                            var filtered = base
+                            filterYear?.let { y -> filtered = filtered.filter { yearLabelOf(it.dateMs) == y } }
+                            filterMonth?.let { m -> filtered = filtered.filter { monthKeyOf(it.dateMs) == m } }
+                            currentList = filtered
+                            var currentMonth: String? = null
+                            val monthItems = mutableListOf<PhotoItem>()
+                            fun flushMonth() {
+                                if (monthItems.isNotEmpty()) {
+                                    built.add(Row.Header(monthLabelOf(monthItems.first().dateMs)))
+                                    monthItems.chunked(cols).forEach { built.add(Row.PhotoRow(it)) }
+                                    monthItems.clear()
+                                }
+                            }
+                            for (item in filtered) {
+                                val label = monthLabelOf(item.dateMs)
+                                if (label != currentMonth) {
+                                    flushMonth()
+                                    currentMonth = label
+                                }
+                                monthItems.add(item)
+                            }
+                            flushMonth()
+                        }
                     }
                 }
             }
@@ -865,22 +924,33 @@ class GalleryActivity : Activity() {
 
     private fun updateChrome() {
         if (!::titleView.isInitialized) return
-        titleView.text = when (tab) {
-            Tab.LIBRARY -> albumKind?.let { albumTitle(it) } ?: getString(R.string.tab_library)
-            Tab.COLLECTIONS -> getString(R.string.tab_collections)
-            Tab.SEARCH -> getString(R.string.tab_search)
+        val drilled = albumKind != null
+        titleView.text = when {
+            drilled -> albumTitle(albumKind!!)
+            tab == Tab.COLLECTIONS -> getString(R.string.tab_collections)
+            tab == Tab.SEARCH -> getString(R.string.tab_search)
+            else -> getString(R.string.tab_library)
         }
-        segmentRow.visibility = if (tab == Tab.LIBRARY && albumKind == null) View.VISIBLE else View.GONE
+        titleBack.visibility = if (drilled) View.VISIBLE else View.GONE
+        // A drilled-in album shows its grid; the segment pill belongs to
+        // the plain Library.
+        segmentRow.visibility =
+            if (tab != Tab.COLLECTIONS && !drilled) View.VISIBLE else View.GONE
         searchBar.visibility = if (tab == Tab.SEARCH) View.VISIBLE else View.GONE
         selectButton.visibility = if (selectionMode || tab == Tab.COLLECTIONS) View.GONE else View.VISIBLE
         menuButton.visibility = if (selectionMode) View.GONE else View.VISIBLE
         if (::segYears.isInitialized) {
             val pairs = listOf(segYears to Segment.YEARS, segMonths to Segment.MONTHS, segAll to Segment.ALL)
             for ((button, seg) in pairs) {
-                val selected = segment == seg && tab == Tab.LIBRARY
-                button.setTextColor(if (selected) Ui.text(this) else accentColor)
+                val selected = segment == seg && tab == Tab.LIBRARY && !drilled
+                button.setTextColor(if (selected) Ui.text(this) else subColor)
+                button.typeface = if (selected) {
+                    android.graphics.Typeface.DEFAULT_BOLD
+                } else {
+                    android.graphics.Typeface.DEFAULT
+                }
             }
-            if (tab == Tab.LIBRARY) slideSegmentIndicator()
+            if (tab == Tab.LIBRARY && !drilled) slideSegmentIndicator()
         }
         if (::tabLibrary.isInitialized) {
             for ((button, t) in listOf(tabLibrary to Tab.LIBRARY, tabCollections to Tab.COLLECTIONS)) {
@@ -1030,7 +1100,6 @@ class GalleryActivity : Activity() {
                         albumKind = kind
                         filterYear = null; filterMonth = null
                         segment = Segment.ALL
-                        tab = Tab.LIBRARY
                         rebuildRows()
                         listView.post { listView.setSelection(0) }
                     }
@@ -1100,15 +1169,30 @@ class GalleryActivity : Activity() {
                     .apply { setMargins(dp(6), dp(6), 0, 0) }
                 contentDescription = getString(R.string.favorite_add)
             })
-            // Small play badge marks video rows (iOS shows a duration; the
-            // item carries no duration, so the glyph alone).
-            cell.addView(GlyphView(this@GalleryActivity, Glyphs.PLAY).apply {
+            // Bottom-right badge marks video rows: play glyph + length
+            // ("0:28"), so a video is recognizable at a glance (iOS style).
+            cell.addView(LinearLayout(this@GalleryActivity).apply {
                 tag = "video"
-                color = Color.WHITE
-                layoutParams = FrameLayout.LayoutParams(dp(12), dp(12), Gravity.BOTTOM or Gravity.START)
-                    .apply { setMargins(dp(6), 0, 0, dp(6)) }
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(1), dp(5), dp(1))
+                background = Ui.rounded(this@GalleryActivity, 0x99000000.toInt(), 7f)
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.END,
+                ).apply { setMargins(0, 0, dp(5), dp(5)) }
                 visibility = View.GONE
-                contentDescription = getString(R.string.media_videos)
+                addView(GlyphView(this@GalleryActivity, Glyphs.PLAY).apply {
+                    color = Color.WHITE
+                    layoutParams = LinearLayout.LayoutParams(dp(8), dp(8))
+                })
+                addView(TextView(this@GalleryActivity).apply {
+                    tag = "duration"
+                    setTextColor(Color.WHITE)
+                    textSize = 10f
+                    includeFontPadding = false
+                    setPadding(dp(3), 0, 0, 0)
+                })
             })
             cell.addView(FrameLayout(this@GalleryActivity).apply {
                 tag = "check"
@@ -1122,6 +1206,46 @@ class GalleryActivity : Activity() {
                 })
             })
             return cell
+        }
+
+        /**
+         * Shows the video badge with the clip's length. MediaStore rows
+         * carry DURATION; unindexed files are measured once on the
+         * loader thread and cached in [durationCache].
+         */
+        private fun bindVideoBadge(cell: FrameLayout, item: PhotoItem) {
+            val badge = cell.findViewWithTag<LinearLayout>("video") ?: return
+            // The selection check occupies the same corner; one or the other.
+            if (!item.isVideo || selectionMode) {
+                badge.visibility = View.GONE
+                return
+            }
+            badge.visibility = View.VISIBLE
+            val label = badge.findViewWithTag<TextView>("duration") ?: return
+            val known = item.durationMs.takeIf { it > 0 } ?: durationCache[item.uri.toString()]
+            if (known != null) {
+                label.text = durationLabelOf(known)
+                badge.contentDescription = getString(R.string.media_videos) + " " + label.text
+                return
+            }
+            label.text = ""
+            badge.contentDescription = getString(R.string.media_videos)
+            badge.tag = item.uri.toString()
+            val uri = item.uri
+            val key = uri.toString()
+            runCatching {
+                loadExecutor.execute {
+                    val ms = ImageDecoder.videoDurationMs(applicationContext, uri)
+                    if (ms <= 0) return@execute
+                    runOnUiThread {
+                        durationCache[key] = ms
+                        // The cell may have been recycled meanwhile.
+                        if (badge.tag != key) return@runOnUiThread
+                        label.text = durationLabelOf(ms)
+                        badge.contentDescription = getString(R.string.media_videos) + " " + label.text
+                    }
+                }
+            }
         }
 
         private fun bindPhotoCell(cell: FrameLayout, item: PhotoItem?, cellPx: Int) {
@@ -1148,8 +1272,7 @@ class GalleryActivity : Activity() {
             image.contentDescription = getString(R.string.photo_cell_description, item.name)
             thumbLoader.into(image, item, cellPx.coerceAtMost(512))
             fav.visibility = if (item.uri.toString() in favorites) View.VISIBLE else View.GONE
-            cell.findViewWithTag<GlyphView>("video")?.visibility =
-                if (item.isVideo) View.VISIBLE else View.GONE
+            bindVideoBadge(cell, item)
             check.visibility = if (selectionMode && selected) View.VISIBLE else View.GONE
             cell.setOnClickListener {
                 if (selectionMode) {
@@ -1279,7 +1402,6 @@ class GalleryActivity : Activity() {
                 albumKind = album.kind
                 filterYear = null; filterMonth = null
                 segment = Segment.ALL
-                tab = Tab.LIBRARY
                 rebuildRows()
                 listView.post { listView.setSelection(0) }
             }

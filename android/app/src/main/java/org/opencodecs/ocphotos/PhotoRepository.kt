@@ -27,6 +27,8 @@ data class PhotoItem(
     val fromMediaStore: Boolean,
     /** MediaStore RELATIVE_PATH (API 29+), "" otherwise. */
     val relativePath: String = "",
+    /** Video length in ms (0 when unknown, e.g. an unindexed file). */
+    val durationMs: Long = 0,
 ) {
     val isHeicFamily: Boolean get() = ImageDecoder.isHeicMime(mime, name)
 
@@ -53,6 +55,17 @@ fun yearLabelOf(dateMs: Long): String = dateFormat("yyyy").format(dateMs)
 fun dayLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d").format(dateMs)
 
 fun fullDateLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d, yyyy, h:mm a").format(dateMs)
+
+/** "0:28" / "3:05" / "1:02:33" for a media length in ms. */
+fun durationLabelOf(ms: Long): String {
+    if (ms <= 0) return ""
+    val totalSec = ms / 1000
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(Locale.US, "%d:%02d", m, s)
+}
 
 /**
  * Library data source: MediaStore (`MediaStore.Images`) merged with
@@ -266,6 +279,7 @@ class PhotoRepository(private val context: Context) {
             MediaStore.Video.Media.WIDTH,
             MediaStore.Video.Media.HEIGHT,
             MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.DURATION,
         )
         if (Build.VERSION.SDK_INT >= 29) base.add(MediaStore.Video.Media.RELATIVE_PATH)
         return base.toTypedArray()
@@ -343,6 +357,8 @@ class PhotoRepository(private val context: Context) {
         val hIdx = idx(MediaStore.Images.Media.HEIGHT)
         val bucketIdx = idx(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
         val pathIdx = idx(MediaStore.Images.Media.RELATIVE_PATH)
+        // DURATION only exists in the video projection; images have no such column.
+        val durationIdx = idx(MediaStore.Video.Media.DURATION)
         val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
         val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: itemUri.lastPathSegment ?: "" else ""
         return PhotoItem(
@@ -356,6 +372,7 @@ class PhotoRepository(private val context: Context) {
             bucket = if (bucketIdx >= 0) cursor.getString(bucketIdx) ?: "" else "",
             fromMediaStore = true,
             relativePath = if (pathIdx >= 0) cursor.getString(pathIdx) ?: "" else "",
+            durationMs = if (durationIdx >= 0 && !cursor.isNull(durationIdx)) cursor.getLong(durationIdx) else 0L,
         )
     }
 

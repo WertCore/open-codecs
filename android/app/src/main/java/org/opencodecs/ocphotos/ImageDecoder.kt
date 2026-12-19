@@ -184,6 +184,20 @@ object ImageDecoder {
         }
     }
 
+    /** Video length in ms from the container metadata (0 when unknown). */
+    fun videoDurationMs(context: Context, uri: Uri): Long {
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     /** First frame of a video, via the framework thumbnail extractor. */
     private fun videoThumb(context: Context, uri: Uri, targetPx: Int): Bitmap {
         val retriever = android.media.MediaMetadataRetriever()
@@ -262,6 +276,26 @@ object ImageDecoder {
         val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
         if (rotated !== bitmap) bitmap.recycle()
         return rotated
+    }
+
+    /**
+     * A human-readable place for the viewer's top bar: the EXIF GPS
+     * coordinates when the file carries them ("12.345, 67.890"), else
+     * null.  Reverse geocoding would need a network call, so this is
+     * coordinates only.
+     */
+    fun readLocation(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val exif = ExifInterface(stream)
+                val latLon = FloatArray(2)
+                if (exif.getLatLong(latLon)) {
+                    String.format(Locale.US, "%.4f, %.4f", latLon[0], latLon[1])
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 
     /** EXIF basics for the info sheet; empty map when unavailable. */
