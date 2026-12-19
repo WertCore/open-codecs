@@ -84,6 +84,32 @@ object Ui {
         }
 
     /**
+     * Liquid Glass surface: a translucent fill with a faint 1dp edge,
+     * the framework approximation of iOS 26/27's floating glass bars
+     * (a real backdrop blur needs drawing the content behind the bar,
+     * which a plain Android view hierarchy cannot do cheaply).
+     */
+    fun glass(context: Context, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(context, radiusDp.toInt()).toFloat()
+            setColor(glassFill(context))
+            setStroke(dp(context, 1).coerceAtLeast(1), glassStroke(context))
+        }
+
+    /** Milky translucent bar fill: white glass in light, near-black in dark. */
+    fun glassFill(context: Context): Int =
+        if (isNight(context)) 0xE61C1C1E.toInt() else 0xF2FFFFFF.toInt()
+
+    /** The hairline that separates glass from the content behind it. */
+    fun glassStroke(context: Context): Int =
+        if (isNight(context)) 0x2EFFFFFF else 0x14000000
+
+    /** Fill of the selected pill inside a segmented control. */
+    fun indicatorFill(context: Context): Int =
+        if (isNight(context)) 0xFF48484A.toInt() else Color.WHITE
+
+    /**
      * targetSdk 35 enforces edge-to-edge on Android 15+: draw behind the
      * system bars and pad the content back with the real insets (review
      * finding #8).  Layouts call [padForBars] on their root.
@@ -158,4 +184,148 @@ fun View.roundClip(radiusDp: Float) {
         }
     }
     clipToOutline = true
+}
+
+/**
+ * Framework-drawn glyphs (Canvas paths) for every icon in the gallery
+ * and viewer.  Unicode symbol characters (◉ ▦ ⌕ ♥ …) render as tofu
+ * boxes or mojibake on many devices, so icons are drawn instead.
+ */
+object Glyphs {
+    const val LIBRARY = 0
+    const val COLLECTIONS = 1
+    const val SEARCH = 2
+    const val HEART = 3
+    const val CHECK = 4
+    const val CLOSE = 5
+    const val MORE = 6
+    const val PIN = 7
+    const val CHEVRON_RIGHT = 8
+
+    fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
+        val w = canvas.width.toFloat()
+        val h = canvas.height.toFloat()
+        val s = minOf(w, h)
+        val ox = (w - s) / 2f
+        val oy = (h - s) / 2f
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = if (filled) android.graphics.Paint.Style.FILL else android.graphics.Paint.Style.STROKE
+            strokeWidth = s * 0.09f
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            strokeJoin = android.graphics.Paint.Join.ROUND
+        }
+        fun u(v: Float) = v * s
+        fun x(v: Float) = ox + u(v)
+        fun y(v: Float) = oy + u(v)
+        when (which) {
+            LIBRARY -> {
+                // Photo stack: rounded frame outline with a sun + hill.
+                val r = android.graphics.RectF(x(0.14f), y(0.20f), x(0.86f), y(0.80f))
+                canvas.drawRoundRect(r, u(0.10f), u(0.10f), paint.apply {
+                    style = android.graphics.Paint.Style.STROKE
+                })
+                val fill = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    this.color = paint.color
+                    style = android.graphics.Paint.Style.FILL
+                }
+                canvas.drawCircle(x(0.36f), y(0.40f), u(0.06f), fill)
+                val hill = android.graphics.Path().apply {
+                    moveTo(x(0.24f), y(0.66f))
+                    lineTo(x(0.42f), y(0.50f))
+                    lineTo(x(0.56f), y(0.63f))
+                    lineTo(x(0.66f), y(0.54f))
+                    lineTo(x(0.78f), y(0.66f))
+                }
+                canvas.drawPath(hill, paint)
+            }
+            COLLECTIONS -> {
+                // Four rounded squares (collection grid).
+                val cell = u(0.28f)
+                val gap = u(0.10f)
+                val r = u(0.07f)
+                for (cx in 0..1) for (cy in 0..1) {
+                    val left = x(0.16f) + cx * (cell + gap)
+                    val top = y(0.16f) + cy * (cell + gap)
+                    canvas.drawRoundRect(
+                        android.graphics.RectF(left, top, left + cell, top + cell), r, r, paint,
+                    )
+                }
+            }
+            SEARCH -> {
+                canvas.drawCircle(x(0.42f), y(0.42f), u(0.24f), paint.apply {
+                    style = android.graphics.Paint.Style.STROKE
+                })
+                canvas.drawLine(x(0.60f), y(0.60f), x(0.82f), y(0.82f), paint)
+            }
+            HEART -> {
+                val path = android.graphics.Path().apply {
+                    moveTo(x(0.50f), y(0.84f))
+                    cubicTo(x(0.10f), y(0.56f), x(0.10f), y(0.20f), x(0.32f), y(0.20f))
+                    cubicTo(x(0.44f), y(0.20f), x(0.50f), y(0.32f), x(0.50f), y(0.32f))
+                    cubicTo(x(0.50f), y(0.32f), x(0.56f), y(0.20f), x(0.68f), y(0.20f))
+                    cubicTo(x(0.90f), y(0.20f), x(0.90f), y(0.56f), x(0.50f), y(0.84f))
+                    close()
+                }
+                if (filled) canvas.drawPath(path, paint) else canvas.drawPath(path, paint)
+            }
+            CHECK -> {
+                val path = android.graphics.Path().apply {
+                    moveTo(x(0.22f), y(0.52f))
+                    lineTo(x(0.42f), y(0.72f))
+                    lineTo(x(0.78f), y(0.30f))
+                }
+                canvas.drawPath(path, paint.apply { style = android.graphics.Paint.Style.STROKE })
+            }
+            CLOSE -> {
+                canvas.drawLine(x(0.28f), y(0.28f), x(0.72f), y(0.72f), paint)
+                canvas.drawLine(x(0.72f), y(0.28f), x(0.28f), y(0.72f), paint)
+            }
+            MORE -> {
+                for (i in 0..2) {
+                    canvas.drawCircle(x(0.28f + i * 0.22f), y(0.50f), u(0.055f), paint)
+                }
+            }
+            PIN -> {
+                val path = android.graphics.Path().apply {
+                    moveTo(x(0.30f), y(0.20f))
+                    lineTo(x(0.70f), y(0.20f))
+                    lineTo(x(0.64f), y(0.46f))
+                    lineTo(x(0.80f), y(0.62f))
+                    lineTo(x(0.20f), y(0.62f))
+                    lineTo(x(0.36f), y(0.46f))
+                    close()
+                }
+                canvas.drawPath(path, paint)
+                canvas.drawLine(x(0.50f), y(0.62f), x(0.50f), y(0.84f), paint)
+            }
+            CHEVRON_RIGHT -> {
+                val path = android.graphics.Path().apply {
+                    moveTo(x(0.38f), y(0.24f))
+                    lineTo(x(0.66f), y(0.50f))
+                    lineTo(x(0.38f), y(0.76f))
+                }
+                canvas.drawPath(path, paint.apply { style = android.graphics.Paint.Style.STROKE })
+            }
+        }
+    }
+}
+
+/** A small icon view drawing one of the [Glyphs] paths. */
+class GlyphView(context: android.content.Context, private val which: Int) : View(context) {
+    var color: Int = 0
+        set(value) {
+            field = value
+            invalidate()
+        }
+    var filled: Boolean = true
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        super.onDraw(canvas)
+        Glyphs.draw(canvas, which, color, filled)
+    }
 }
