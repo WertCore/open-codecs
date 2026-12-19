@@ -1,4 +1,4 @@
-package org.opencodecs.ocphotos
+﻿package org.opencodecs.ocphotos
 
 import android.Manifest
 import android.app.Activity
@@ -288,14 +288,12 @@ class ViewerActivity : Activity() {
     private lateinit var pager: PagerLayout
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
-    private lateinit var strip: HorizontalScrollView
-    private lateinit var stripRow: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var dateView: TextView
     private lateinit var statusView: TextView
     private lateinit var infoPanel: LinearLayout
     private lateinit var infoText: TextView
-    private lateinit var favoriteButton: Button
+    private lateinit var favoriteButton: FrameLayout
 
     private class PageHolder(
         val root: FrameLayout,
@@ -405,20 +403,26 @@ class ViewerActivity : Activity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xAA000000.toInt())
-            setPadding(dp(6), dp(6), dp(12), dp(6))
+            background = Ui.glass(this@ViewerActivity, 26f)
+            setPadding(dp(4), dp(4), dp(8), dp(4))
+        }
+        val topWrapper = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP,
             )
+            setPadding(dp(12), dp(8), dp(12), 0)
+            addView(topBar, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
         }
-        Ui.padForBars(topBar, padTop = true)
+        Ui.padForBars(topWrapper, padTop = true)
         val backButton = FrameLayout(this).apply {
             contentDescription = getString(R.string.back)
             minimumWidth = dp(52)
             minimumHeight = dp(52)
             setOnClickListener { finish() }
             addView(GlyphView(this@ViewerActivity, Glyphs.CHEVRON_RIGHT).apply {
-                color = Color.WHITE
+                color = Ui.text(this@ViewerActivity)
                 rotation = 180f
                 layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
             })
@@ -428,35 +432,45 @@ class ViewerActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleView = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 16f
+            setTextColor(Ui.text(this@ViewerActivity)); textSize = 16f
             contentDescription = getString(R.string.info_description)
         }
         dateView = TextView(this).apply {
-            setTextColor(Color.LTGRAY); textSize = 13f
+            setTextColor(Ui.subtext(this@ViewerActivity)); textSize = 13f
         }
         titles.addView(titleView)
         titles.addView(dateView)
         topBar.addView(backButton)
         topBar.addView(titles)
-        rootView.addView(topBar)
+        topBar.addView(FrameLayout(this).apply {
+            contentDescription = getString(R.string.more)
+            minimumWidth = dp(44)
+            minimumHeight = dp(44)
+            addView(GlyphView(this@ViewerActivity, Glyphs.MORE).apply {
+                color = Ui.text(this@ViewerActivity)
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+            })
+            setOnClickListener { showMoreMenu() }
+        })
+        rootView.addView(topWrapper)
 
         infoPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xF2111111.toInt())
+            background = Ui.glass(this@ViewerActivity, 18f)
             setPadding(dp(18), dp(12), dp(18), dp(12))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
-            ).apply { bottomMargin = dp(76) }
+            ).apply { bottomMargin = dp(116) }
             visibility = View.GONE
         }
         infoText = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 14f
+            setTextColor(Ui.text(this@ViewerActivity)); textSize = 14f
             contentDescription = getString(R.string.info_description)
         }
         val infoClose = Button(this).apply {
             text = getString(R.string.close)
             contentDescription = getString(R.string.close)
-            setTextColor(Color.WHITE)
+            setTextColor(Ui.accent)
             minimumHeight = dp(48)
             setBackgroundColor(Color.TRANSPARENT)
             setOnClickListener { infoPanel.visibility = View.GONE }
@@ -467,34 +481,31 @@ class ViewerActivity : Activity() {
 
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
-        bottomRow.addView(toolbarButton(getString(R.string.share)) { showShareDialog() })
-        favoriteButton = toolbarButton(getString(R.string.favorite_add)) { toggleFavorite() }
+        bottomRow.addView(toolbarButton(Glyphs.SHARE, getString(R.string.share)) { showShareDialog() })
+        favoriteButton = toolbarButton(Glyphs.HEART, getString(R.string.favorite_add)) { toggleFavorite() }
         bottomRow.addView(favoriteButton)
-        bottomRow.addView(toolbarButton(getString(R.string.info)) { toggleInfo() })
-        bottomRow.addView(toolbarButton(getString(R.string.delete)) { confirmDeleteCurrent() })
-        bottomRow.addView(toolbarButton(getString(R.string.more)) { showMoreMenu() })
-        stripRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(8), dp(2), dp(8), dp(6))
-        }
-        strip = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            contentDescription = getString(R.string.thumbnail_strip)
-            addView(stripRow)
-        }
+        bottomRow.addView(toolbarButton(Glyphs.INFO, getString(R.string.info)) { toggleInfo() })
+        bottomRow.addView(toolbarButton(Glyphs.TRASH, getString(R.string.delete)) { confirmDeleteCurrent() })
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xAA000000.toInt())
+            background = Ui.glass(this@ViewerActivity, 26f)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply { bottomMargin = dp(18) }
+            addView(bottomRow)
+        }
+        val bottomWrapper = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
             )
-            addView(strip)
-            addView(HorizontalScrollView(this@ViewerActivity).apply { addView(bottomRow) })
+            addView(bottomBar)
         }
-        Ui.padForBars(bottomBar, padBottom = true)
-        rootView.addView(bottomBar)
+        Ui.padForBars(bottomWrapper, padBottom = true)
+        rootView.addView(bottomWrapper)
 
         pager.onDismissProgress = { frac ->
             val alpha = (1f - frac.coerceIn(0f, 1f) * 0.85f)
@@ -506,19 +517,21 @@ class ViewerActivity : Activity() {
         Ui.systemBarIcons(this, true)
     }
 
-    private fun toolbarButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        contentDescription = label
-        setTextColor(Color.WHITE)
-        textSize = 15f
-        minimumHeight = dp(52)
-        minimumWidth = dp(64)
-        setBackgroundColor(Color.TRANSPARENT)
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { marginEnd = dp(4) }
-        setOnClickListener { onClick() }
-    }
+    /** Round glass icon button used in the viewer's floating capsule. */
+    private fun toolbarButton(glyph: Int, description: String, onClick: () -> Unit): FrameLayout =
+        FrameLayout(this).apply {
+            contentDescription = description
+            minimumWidth = dp(56)
+            minimumHeight = dp(52)
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(52))
+            addView(GlyphView(this@ViewerActivity, glyph).apply {
+                tag = "glyph"
+                color = Color.WHITE
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            })
+            Ui.pressFeedback(this)
+            setOnClickListener { onClick() }
+        }
 
     private fun dp(value: Int): Int = Ui.dp(this, value)
 
@@ -539,57 +552,6 @@ class ViewerActivity : Activity() {
         if (!chromeVisible) infoPanel.visibility = View.GONE
     }
 
-    /**
-     * Rebuilds the thumbnail filmstrip: one small rounded thumb per queue
-     * item, the current one ringed with the accent colour.  Rebuilt only
-     * when the queue changes (not on every page change).
-     */
-    private fun refreshStrip() {
-        if (!::stripRow.isInitialized) return
-        stripRow.removeAllViews()
-        val size = dp(44)
-        for ((index, item) in items.withIndex()) {
-            val holder = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                    .apply { marginEnd = dp(4) }
-                setPadding(dp(2), dp(2), dp(2), dp(2))
-                contentDescription = getString(R.string.open_recent, item.name)
-                setOnClickListener {
-                    if (index != pager.currentItem) pager.jumpTo(index)
-                }
-            }
-            val image = ImageView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(Ui.cellPlaceholder(this@ViewerActivity))
-                roundClip(6f)
-            }
-            holder.addView(image)
-            stripRow.addView(holder)
-            thumbLoader.into(image, item, 96)
-        }
-        syncStripSelection()
-    }
-
-    /** Ring + scroll the strip to follow the pager without rebuilding it. */
-    private fun syncStripSelection() {
-        if (!::stripRow.isInitialized) return
-        for (index in 0 until stripRow.childCount) {
-            val child = stripRow.getChildAt(index) as? FrameLayout ?: continue
-            val active = index == pager.currentItem
-            child.isSelected = active
-            child.background = Ui.rounded(
-                this, if (active) Ui.accent else Color.TRANSPARENT, 8f,
-            )
-        }
-        strip.post {
-            stripRow.getChildAt(pager.currentItem)?.let { child ->
-                strip.smoothScrollTo((child.left - strip.width / 2 + child.width / 2).coerceAtLeast(0), 0)
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // Queue setup
@@ -672,7 +634,6 @@ class ViewerActivity : Activity() {
         pager.currentItem = index.coerceIn(0, items.lastIndex)
         pager.ensurePages()
         onPageChanged(pager.currentItem)
-        refreshStrip()
         // Guard against an immediate handoff being superseded.
         if (gen != generation) return
     }
@@ -694,6 +655,7 @@ class ViewerActivity : Activity() {
     // Pages
 
     private fun createPageView(position: Int): View {
+        val item = items.getOrNull(position)
         val zoom = ZoomableImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
@@ -701,6 +663,20 @@ class ViewerActivity : Activity() {
             contentDescription = getString(R.string.image_description)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             onSingleTap = { toggleChrome() }
+        }
+        val video = android.widget.VideoView(this).apply {
+            tag = "video"
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
+            )
+            setMediaController(android.widget.MediaController(this@ViewerActivity).apply {
+                setAnchorView(this@ViewerActivity.rootView)
+            })
+            setOnPreparedListener { mp ->
+                mp.isLooping = true
+                start()
+            }
         }
         val progress = ProgressBar(this).apply {
             visibility = View.GONE
@@ -722,17 +698,30 @@ class ViewerActivity : Activity() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             addView(zoom)
+            addView(video)
             addView(progress)
             addView(error)
         }
         pageHolders[position] = PageHolder(root, zoom, progress, error)
-        loadPage(position)
+        if (item?.isVideo == true) {
+            // Videos play in place, framed by the same chrome; no bitmap
+            // decode or zoom applies to them.
+            zoom.visibility = View.GONE
+            video.visibility = View.VISIBLE
+            video.setVideoURI(item.uri)
+            if (position == pager.currentItem) video.start()
+        } else {
+            loadPage(position)
+        }
         return root
     }
 
     private fun destroyPageView(position: Int, root: FrameLayout) {
         val holder = pageHolders.remove(position)
         holder?.zoom?.setPhoto(null)
+        (root.findViewWithTag<android.widget.VideoView>("video"))?.let {
+            it.stopPlayback()
+        }
         val bmp = pageBitmaps.remove(position)
         pageInfos.remove(position)
         fullLoaded.remove(position)
@@ -742,6 +731,7 @@ class ViewerActivity : Activity() {
     private fun loadPage(position: Int) {
         val holder = pageHolders[position] ?: return
         val item = items.getOrNull(position) ?: return
+        if (item.isVideo) return
         val wantFull = position == pager.currentItem
         if (pageBitmaps[position] != null && (!wantFull || position in fullLoaded)) return
         if (position in loading) return
@@ -811,10 +801,18 @@ class ViewerActivity : Activity() {
 
     private fun onPageChanged(position: Int) {
         if (position !in items.indices) return
+        // Only the visible video keeps playing; neighbours stay paused.
+        for ((pos, holder) in pageHolders) {
+            val video = holder.root.findViewWithTag<android.widget.VideoView>("video") ?: continue
+            if (pos == position) {
+                if (items.getOrNull(pos)?.isVideo == true && !video.isPlaying) video.start()
+            } else if (video.isPlaying) {
+                video.pause()
+            }
+        }
         updateChromeForCurrent()
         loadPage(position)
         if (infoPanel.visibility == View.VISIBLE) refreshInfo()
-        syncStripSelection()
     }
 
     private fun currentItem(): PhotoItem? = items.getOrNull(pager.currentItem)
@@ -825,10 +823,13 @@ class ViewerActivity : Activity() {
         titleView.text = item.name
         dateView.text = if (item.dateMs > 0) fullDateLabelOf(item.dateMs) else ""
         val fav = repository.isFavorite(item.uri)
-        favoriteButton.setTextColor(if (fav) Ui.favorite else Color.WHITE)
+        favoriteButton.findViewWithTag<GlyphView>("glyph")?.let { heart ->
+            heart.color = if (fav) Ui.favorite else Ui.text(this)
+            heart.filled = fav
+        }
         favoriteButton.contentDescription =
             getString(if (fav) R.string.favorite_remove else R.string.favorite_add)
-        val hasPhoto = currentBitmap() != null
+        val hasPhoto = currentBitmap() != null || currentItem()?.isVideo == true
         favoriteButton.isEnabled = hasPhoto
     }
 
@@ -971,7 +972,6 @@ class ViewerActivity : Activity() {
         pager.currentItem = if (wasCurrent) index.coerceAtMost(items.lastIndex) else pager.currentItem
         pager.ensurePages()
         onPageChanged(pager.currentItem)
-        refreshStrip()
         Toast.makeText(this, getString(R.string.delete_done), Toast.LENGTH_SHORT).show()
     }
 
@@ -1019,6 +1019,21 @@ class ViewerActivity : Activity() {
     // Share / save / wallpaper (bitmap captured + protected in flight)
 
     private fun showShareDialog() {
+        val item = currentItem()
+        if (item?.isVideo == true) {
+            // Videos share as-is; there is no bitmap to re-encode.
+            startActivity(
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = item.mime.ifBlank { "video/*" }
+                        putExtra(Intent.EXTRA_STREAM, item.uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    },
+                    getString(R.string.share),
+                ),
+            )
+            return
+        }
         val bitmap = currentBitmap() ?: return
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

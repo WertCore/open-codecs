@@ -99,7 +99,7 @@ object Ui {
 
     /** Milky translucent bar fill: white glass in light, near-black in dark. */
     fun glassFill(context: Context): Int =
-        if (isNight(context)) 0xE61C1C1E.toInt() else 0xF2FFFFFF.toInt()
+        if (isNight(context)) 0xCC1C1C1E.toInt() else 0xCCFFFFFF.toInt()
 
     /** The hairline that separates glass from the content behind it. */
     fun glassStroke(context: Context): Int =
@@ -201,6 +201,10 @@ object Glyphs {
     const val MORE = 6
     const val PIN = 7
     const val CHEVRON_RIGHT = 8
+    const val SHARE = 9
+    const val INFO = 10
+    const val TRASH = 11
+    const val PLAY = 12
 
     fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
         val w = canvas.width.toFloat()
@@ -306,6 +310,56 @@ object Glyphs {
                     lineTo(x(0.38f), y(0.76f))
                 }
                 canvas.drawPath(path, paint.apply { style = android.graphics.Paint.Style.STROKE })
+            }
+            SHARE -> {
+                // Upward arrow out of a tray.
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                canvas.drawLine(x(0.50f), y(0.62f), x(0.50f), y(0.18f), stroke)
+                canvas.drawLine(x(0.50f), y(0.18f), x(0.34f), y(0.34f), stroke)
+                canvas.drawLine(x(0.50f), y(0.18f), x(0.66f), y(0.34f), stroke)
+                val tray = android.graphics.Path().apply {
+                    moveTo(x(0.22f), y(0.44f))
+                    lineTo(x(0.22f), y(0.80f))
+                    lineTo(x(0.78f), y(0.80f))
+                    lineTo(x(0.78f), y(0.44f))
+                }
+                canvas.drawPath(tray, stroke)
+            }
+            INFO -> {
+                // Circled "i".
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                canvas.drawCircle(x(0.50f), y(0.50f), u(0.30f), stroke)
+                canvas.drawCircle(x(0.50f), y(0.32f), u(0.045f), paint)
+                canvas.drawLine(x(0.50f), y(0.44f), x(0.50f), y(0.68f), stroke)
+            }
+            TRASH -> {
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                canvas.drawLine(x(0.22f), y(0.28f), x(0.78f), y(0.28f), stroke)
+                canvas.drawLine(x(0.40f), y(0.20f), x(0.60f), y(0.20f), stroke)
+                val body = android.graphics.Path().apply {
+                    moveTo(x(0.28f), y(0.32f))
+                    lineTo(x(0.34f), y(0.82f))
+                    lineTo(x(0.66f), y(0.82f))
+                    lineTo(x(0.72f), y(0.32f))
+                }
+                canvas.drawPath(body, stroke)
+                canvas.drawLine(x(0.44f), y(0.42f), x(0.44f), y(0.72f), stroke)
+                canvas.drawLine(x(0.56f), y(0.42f), x(0.56f), y(0.72f), stroke)
+            }
+            PLAY -> {
+                val path = android.graphics.Path().apply {
+                    moveTo(x(0.34f), y(0.22f))
+                    lineTo(x(0.78f), y(0.50f))
+                    lineTo(x(0.34f), y(0.78f))
+                    close()
+                }
+                canvas.drawPath(path, paint)
             }
         }
     }

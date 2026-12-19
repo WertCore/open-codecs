@@ -120,10 +120,9 @@
     <string name="album_recents">Recents</string>
     <string name="album_saved">Saved by OC Photos</string>
     <string name="album_screenshots">Screenshots</string>
-    <string name="media_heic">HEIC</string>
-    <string name="media_jpeg">JPEG</string>
-    <string name="media_png">PNG</string>
-    <string name="media_webp">WebP &amp; GIF</string>
+    <string name="media_photos">Photos</string>
+    <string name="media_videos">Videos</string>
+    <string name="media_gifs">GIFs</string>
 
     <!-- Empty / permission -->
     <string name="media_permission_body">Allow photo access to see your library.</string>
