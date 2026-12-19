@@ -1,4 +1,4 @@
-﻿package org.opencodecs.ocphotos
+package org.opencodecs.ocphotos
 
 import android.Manifest
 import android.app.Activity
@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -31,14 +33,23 @@ import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import org.opencodecs.ocphotos.editor.Adjustment
+import org.opencodecs.ocphotos.editor.CropAspect
+import org.opencodecs.ocphotos.editor.CropOverlayView
 import org.opencodecs.ocphotos.editor.EditEngine
+import org.opencodecs.ocphotos.editor.EditSliderView
+import org.opencodecs.ocphotos.editor.EditState
 import org.opencodecs.ocphotos.editor.EditTool
+import org.opencodecs.ocphotos.editor.PhotoFilter
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Hand-rolled swipe pager (no ViewPager/AndroidX): keeps the
@@ -300,16 +311,44 @@ class ViewerActivity : Activity() {
     /** URI the top bar's location line currently belongs to. */
     private var lastLocationKey: String? = null
 
-    // Edit toolbox state.
-    private var editPanelOpen = false
+    // iPhone-style edit session state.
+    @Volatile private var editGeneration = 0
+    private var editSession = 0
+    private var editOpen = false
+    private var editApplying = false
+    private var editPosition = -1
     private var editSource: Bitmap? = null
+    private var editPreviewBase: Bitmap? = null
     private var editPreviewBitmap: Bitmap? = null
-    private var editPanel: LinearLayout? = null
-    private lateinit var valueSlider: SeekBar
-    private lateinit var valueLabel: TextView
-    private var editTool = EditTool.EXPOSURE
-    private val editValues = LinkedHashMap<EditTool, Float>()
-    private var editGeneration = 0
+    private var editFinalBitmap: Bitmap? = null
+    private var editRenderedState: EditState? = null
+    private var editOverlay: LinearLayout? = null
+    private var editZoom: ZoomableImageView? = null
+    private var editCropOverlay: CropOverlayView? = null
+    private var editControlsHost: FrameLayout? = null
+    private var editTopRevert: TextView? = null
+    private var editState = EditState()
+    private var editTool = EditTool.ADJUST
+    private var editAdjustment = Adjustment.EXPOSURE
+    private var editAspectChooserOpen = false
+    private var editAdjustSnapping = false
+    private var editAdjustSettle: Runnable? = null
+    private var editPreviewPending: Runnable? = null
+    private val editToolButtons = mutableMapOf<EditTool, LinearLayout>()
+    private val editAdjustNames = mutableMapOf<Adjustment, TextView>()
+    private var editAdjustScroll: HorizontalScrollView? = null
+    private var editAdjustRow: LinearLayout? = null
+    private var editAdjustSlider: EditSliderView? = null
+    private val editFilterViews = mutableMapOf<PhotoFilter, LinearLayout>()
+    private val editFilterThumbs = mutableMapOf<PhotoFilter, Bitmap>()
+    private val editFilterThumbViews = mutableMapOf<PhotoFilter, ImageView>()
+    private var editThumbSource: Bitmap? = null
+    private var editFilterScroll: HorizontalScrollView? = null
+    private var editFilterSlider: EditSliderView? = null
+    private var editCropSlider: EditSliderView? = null
+    private var editAspectButton: TextView? = null
+    private var editAspectRow: LinearLayout? = null
+    private val editAspectChips = mutableMapOf<CropAspect, TextView>()
 
     private class PageHolder(
         val root: FrameLayout,
@@ -372,11 +411,33 @@ class ViewerActivity : Activity() {
         stopSlideshow()
         generation++
         editGeneration++
-        executor.shutdownNow()
-        if (::thumbLoader.isInitialized) thumbLoader.shutdown()
-        // Release the toolbox's preview; the source belongs to pageBitmaps.
-        editPreviewBitmap?.let { if (it !== editSource && it !in protectedBitmaps) it.recycle() }
+        editSession++
+        editOpen = false
+        editPreviewPending?.let { mainHandler.removeCallbacks(it) }
+        editPreviewPending = null
+        editAdjustSettle?.let { mainHandler.removeCallbacks(it) }
+        editAdjustSettle = null
+        editAdjustSnapping = false
+        editZoom = null
+        editOverlay = null
+        editCropOverlay = null
+        editControlsHost?.removeAllViews()
+        editControlsHost = null
+        editTopRevert = null
+        // Filter thumbnails first: the cache can alias the preview base/source.
+        for (bmp in editFilterThumbs.values.toSet()) {
+            if (bmp !== editSource && bmp !== editPreviewBase && bmp !== editPreviewBitmap && bmp !== editFinalBitmap) {
+                bmp.recycle()
+            }
+        }
+        editFilterThumbs.clear()
+        editThumbSource = null
+        editPreviewBitmap?.let { if (it !== editSource && it !== editPreviewBase) it.recycle() }
         editPreviewBitmap = null
+        editFinalBitmap?.let { if (it !== editSource && it !== editPreviewBase) it.recycle() }
+        editFinalBitmap = null
+        editPreviewBase?.let { if (it !== editSource) it.recycle() }
+        editPreviewBase = null
         editSource?.let { protectedBitmaps.remove(it) }
         editSource = null
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
@@ -604,7 +665,7 @@ class ViewerActivity : Activity() {
 
     override fun onBackPressed() {
         when {
-            editPanelOpen -> closeEditPanel(apply = false)
+            editOpen -> closeEdit(apply = false)
             else -> super.onBackPressed()
         }
     }
@@ -876,7 +937,7 @@ class ViewerActivity : Activity() {
     private fun onPageChanged(position: Int) {
         if (position !in items.indices) return
         // Editing is per-photo: leave the toolbox when the page moves.
-        if (editPanelOpen) closeEditPanel(apply = false)
+        if (editOpen) closeEdit(apply = false)
         // Only the visible video keeps playing; neighbours stay paused.
         for ((pos, holder) in pageHolders) {
             val video = holder.root.findViewWithTag<android.widget.VideoView>("video") ?: continue
@@ -998,10 +1059,12 @@ class ViewerActivity : Activity() {
     }
 
     /**
-     * Edit: opens the toolbox (adjustments, filters, transform) over the
-     * current photo.  The preview re-renders on the worker executor and
-     * Done keeps the result in the viewer (Save copy publishes it).
-     * Videos have no bitmap to edit.
+     * Edit: opens the iPhone-Photos-style full-screen editor over the
+     * current photo: Cancel / Revert / Done on top, a round-tool strip
+     * (Adjust, Filters, Crop) at the bottom, live preview above it.
+     * Done renders the result at full resolution (or reuses an
+     * up-to-date preview) and installs it as the viewer's page bitmap;
+     * Save copy publishes it.  Videos have no bitmap to edit.
      */
     private fun editCurrent() {
         val item = currentItem() ?: return
@@ -1010,187 +1073,966 @@ class ViewerActivity : Activity() {
             return
         }
         val bitmap = currentBitmap() ?: return
-        if (editPanelOpen) return
-        editPanelOpen = true
+        if (editOpen) return
+
+        editSession++
+        editGeneration++
+        editOpen = true
+        editApplying = false
+        editPosition = pager.currentItem
         editSource = bitmap
-        // Keep the source alive while the toolbox is open (a page reload
+        // Keep the source alive while the editor is open (a page reload
         // must not recycle the bitmap the preview renders from).
         protectedBitmaps.add(bitmap)
-        // iOS: the toolbox replaces the bottom bar while editing.
+        editState = EditState()
+        editTool = EditTool.ADJUST
+        editAdjustment = Adjustment.EXPOSURE
+        editAspectChooserOpen = false
+        editAdjustSnapping = false
+        editAdjustSettle?.let { mainHandler.removeCallbacks(it) }
+        editAdjustSettle = null
+        editRenderedState = null
+        editPreviewBitmap = null
+        editFinalBitmap = null
+        editThumbSource = null
+        editFilterThumbs.clear()
+        editFilterViews.clear()
+        editFilterThumbViews.clear()
+        editToolButtons.clear()
+        editAdjustNames.clear()
+        editAspectChips.clear()
+        infoPanel.visibility = View.GONE
+        topBar.visibility = View.GONE
         bottomBar.visibility = View.GONE
-        editValues.clear()
-        editTool = EditTool.EXPOSURE
-        editValues[editTool] = editTool.defaultValue
 
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ui.glass(this@ViewerActivity, 22f)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
-            ).apply { bottomMargin = dp(8) }
-        }
-        // Tool tabs.
-        val toolStrip = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val toolRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        toolStrip.addView(toolRow)
-        val toolButtons = mutableMapOf<EditTool, TextView>()
-        for (tool in EditTool.values()) {
-            val button = TextView(this).apply {
-                text = tool.label
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                setTextColor(Ui.subtext(this@ViewerActivity))
-                setOnClickListener {
-                    editTool = tool
-                    if (!editValues.containsKey(tool)) editValues[tool] = tool.defaultValue
-                    syncToolButtons(toolButtons)
-                    syncEditSlider(valueSlider, valueLabel, tool)
-                }
+        // Preview base: a downscaled copy for large sources so slider drags
+        // stay interactive; Done re-renders the untouched source at full res.
+        val maxDim = max(bitmap.width, bitmap.height)
+        val base = runCatching {
+            if (maxDim > PREVIEW_MAX_PX) {
+                val scale = PREVIEW_MAX_PX.toFloat() / maxDim
+                val bw = max(1, (bitmap.width * scale).roundToInt())
+                val bh = max(1, (bitmap.height * scale).roundToInt())
+                Bitmap.createScaledBitmap(bitmap, bw, bh, true)
+            } else {
+                bitmap
             }
-            toolButtons[tool] = button
-            toolRow.addView(button)
-        }
-        panel.addView(toolStrip)
+        }.getOrDefault(bitmap)
+        editPreviewBase = base
+        editThumbSource = base
 
-        // Value slider + readout.
-        valueLabel = TextView(this).apply {
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setTextColor(Ui.text(this@ViewerActivity))
-        }
-        valueSlider = SeekBar(this).apply {
-            max = 1000
-            contentDescription = editTool.label
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    val tool = editTool
-                    val value = tool.min + (tool.max - tool.min) * (progress / 1000f)
-                    val snapped = if (tool.isDiscrete) Math.round(value).toFloat() else value
-                    editValues[tool] = snapped
-                    valueLabel.text = tool.valueLabel(snapped)
-                    scheduleEditPreview()
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
-                override fun onStopTrackingTouch(sb: SeekBar?) {
-                    // Commit the preview once the finger lifts.
-                    scheduleEditPreview(immediate = true)
-                }
-            })
-        }
-        panel.addView(valueLabel)
-        panel.addView(valueSlider)
-        syncToolButtons(toolButtons)
-        syncEditSlider(valueSlider, valueLabel, editTool)
+        buildEditOverlay()
+        editZoom?.setPhoto(base)
+        editCropOverlay?.setImageSize(base.width, base.height)
+        syncEditTopBar()
+        // The opaque editor covers the viewer chrome; keep the pager from
+        // drawing or receiving touches while editing.
+        pager.visibility = View.INVISIBLE
+    }
 
-        // Done / Revert / Cancel.
-        val actions = LinearLayout(this).apply {
+    // ------------------------------------------------------------------
+    // iPhone-style editor chrome
+
+    private fun buildEditOverlay() {
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            isClickable = true
+        }
+
+        // Top bar: Cancel (blue, left) / Revert (centre, only when edited) / Done (bold blue, right).
+        val topRow = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44))
+        }
+        val cancel = editTopAction(getString(R.string.cancel), editBlue(), false) {
+            closeEdit(apply = false)
+        }
+        topRow.addView(
+            cancel,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.START or Gravity.CENTER_VERTICAL,
+            ).apply { leftMargin = dp(6) },
+        )
+        val revert = editTopAction(getString(R.string.revert), Color.WHITE, false) {
+            if (editApplying) return@editTopAction
+            revertEdit()
+        }.apply { visibility = View.INVISIBLE }
+        editTopRevert = revert
+        topRow.addView(
+            revert,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL,
+            ),
+        )
+        val done = editTopAction(getString(R.string.done), editBlue(), true) { finishEdit() }
+        topRow.addView(
+            done,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.END or Gravity.CENTER_VERTICAL,
+            ).apply { rightMargin = dp(6) },
+        )
+        val topWrapper = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addView(topRow)
+        }
+
+        // Stage: live preview with the crop grid overlay on top in Crop.
+        val stage = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setBackgroundColor(Color.BLACK)
+        }
+        val zoom = ZoomableImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(Color.BLACK)
+            contentDescription = getString(R.string.image_description)
+            onSingleTap = null
+        }
+        val crop = CropOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            visibility = View.GONE
+        }
+        stage.addView(zoom)
+        stage.addView(crop)
+
+        // Bottom black panel: per-tool controls + the three round tool buttons.
+        val bottomWrapper = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val bottomPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val host = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            minimumHeight = dp(150)
+        }
+        editControlsHost = host
+        bottomPanel.addView(host)
+
+        val strip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding(dp(16), dp(4), dp(16), dp(8))
         }
-        actions.addView(editAction(getString(R.string.cancel)) { closeEditPanel(apply = false) })
-        actions.addView(editAction(getString(R.string.revert)) {
-            editValues.clear()
-            editValues[editTool] = editTool.defaultValue
-            syncEditSlider(valueSlider, valueLabel, editTool)
-            scheduleEditPreview(immediate = true)
-        })
-        actions.addView(editAction(getString(R.string.done)) { closeEditPanel(apply = true) })
-        panel.addView(actions)
+        editToolButtons.clear()
+        for (tool in EditTool.values()) {
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                contentDescription = editToolLabel(tool)
+                isClickable = true
+                setOnClickListener {
+                    if (editApplying || editTool == tool) return@setOnClickListener
+                    editTool = tool
+                    editAspectChooserOpen = false
+                    syncToolStrip()
+                    rebuildEditControls()
+                }
+                Ui.pressFeedback(this)
+            }
+            val circle = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                }
+                addView(GlyphView(this@ViewerActivity, editToolGlyph(tool)).apply {
+                    tag = "glyph"
+                    layoutParams = FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER)
+                })
+            }
+            val label = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(4) }
+                text = editToolLabel(tool)
+                textSize = 11f
+                gravity = Gravity.CENTER
+                maxLines = 1
+            }
+            item.addView(circle)
+            item.addView(label)
+            strip.addView(item)
+            editToolButtons[tool] = item
+        }
+        bottomPanel.addView(strip)
+        bottomWrapper.addView(bottomPanel)
 
-        editPanel = panel
-        rootView.addView(panel)
+        overlay.addView(topWrapper)
+        overlay.addView(stage)
+        overlay.addView(bottomWrapper)
+        rootView.addView(overlay)
+        // Attach first: the insets listener only fires once the wrapper is
+        // in the hierarchy (a detached requestApplyInsets is a no-op).
+        Ui.padForBars(topWrapper, padTop = true)
+        Ui.padForBars(bottomWrapper, padBottom = true)
+
+        editOverlay = overlay
+        editZoom = zoom
+        editCropOverlay = crop
+        syncToolStrip()
+        rebuildEditControls()
+    }
+
+    private fun editBlue(): Int = 0xFF0A84FF.toInt()
+
+    private fun editTopAction(label: String, color: Int, bold: Boolean, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = 17f
+            gravity = Gravity.CENTER
+            setTextColor(color)
+            typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            setPadding(dp(12), 0, dp(12), 0)
+            minHeight = dp(44)
+            minWidth = dp(44)
+            isClickable = true
+            setOnClickListener { onClick() }
+            Ui.pressFeedback(this)
+        }
+
+    private fun editToolLabel(tool: EditTool): String = when (tool) {
+        EditTool.ADJUST -> getString(R.string.edit_adjust)
+        EditTool.FILTERS -> getString(R.string.edit_filters)
+        EditTool.CROP -> getString(R.string.edit_crop)
+    }
+
+    private fun editToolGlyph(tool: EditTool): Int = when (tool) {
+        EditTool.ADJUST -> Glyphs.ADJUST
+        EditTool.FILTERS -> Glyphs.FILTERS
+        EditTool.CROP -> Glyphs.CROP
+    }
+
+    private fun syncEditTopBar() {
+        editTopRevert?.visibility = if (editState.isNeutral) View.INVISIBLE else View.VISIBLE
+    }
+
+    private fun syncToolStrip() {
+        for ((tool, item) in editToolButtons) {
+            val selected = tool == editTool
+            val circle = item.getChildAt(0) as? FrameLayout ?: continue
+            circle.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (selected) Color.WHITE else Color.TRANSPARENT)
+            }
+            circle.findViewWithTag<GlyphView>("glyph")?.let { glyph ->
+                glyph.color = if (selected) Color.BLACK else Color.WHITE
+                glyph.filled = true
+            }
+            (item.getChildAt(1) as? TextView)?.let { label ->
+                label.setTextColor(if (selected) Color.WHITE else 0xB3FFFFFF.toInt())
+                label.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            }
+            item.isSelected = selected
+        }
+    }
+
+    private fun syncEditOverlayForTool() {
+        editCropOverlay?.visibility = if (editTool == EditTool.CROP) View.VISIBLE else View.GONE
+    }
+
+    private fun revertEdit() {
+        editState = EditState()
+        editAspectChooserOpen = false
+        editAdjustSnapping = false
+        editAdjustSettle?.let { mainHandler.removeCallbacks(it) }
+        editAdjustSettle = null
+        syncEditTopBar()
+        rebuildEditControls()
         scheduleEditPreview(immediate = true)
     }
 
-    private fun editAction(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = label
-        textSize = 14f
-        gravity = Gravity.CENTER
-        setTextColor(Ui.accent)
-        setPadding(dp(16), dp(10), dp(16), dp(10))
-        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        setOnClickListener { onClick() }
+    // ------------------------------------------------------------------
+    // Per-tool controls
+
+    private fun rebuildEditControls() {
+        val host = editControlsHost ?: return
+        host.removeAllViews()
+        editAdjustNames.clear()
+        editAdjustScroll = null
+        editAdjustRow = null
+        editAdjustSlider = null
+        editFilterViews.clear()
+        editFilterThumbViews.clear()
+        editFilterScroll = null
+        editFilterSlider = null
+        editCropSlider = null
+        editAspectButton = null
+        editAspectRow = null
+        editAspectChips.clear()
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL,
+            )
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        when (editTool) {
+            EditTool.ADJUST -> buildAdjustControls(content)
+            EditTool.FILTERS -> buildFilterControls(content)
+            EditTool.CROP -> buildCropControls(content)
+        }
+        host.addView(content)
+        syncEditOverlayForTool()
     }
 
-    private fun syncToolButtons(buttons: Map<EditTool, TextView>) {
-        for ((tool, button) in buttons) {
-            val selected = tool == editTool
-            button.setTextColor(if (selected) Ui.accent else Ui.subtext(this))
-            button.typeface = if (selected) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+    // ---- Adjust: centered name carousel + ruler slider ----
+
+    private fun adjustmentItemWidth(): Int = dp(104)
+
+    private fun buildAdjustControls(parent: LinearLayout) {
+        val adjustments = Adjustment.values()
+        val itemW = adjustmentItemWidth()
+        val screenW = resources.displayMetrics.widthPixels
+        val sidePad = ((screenW - itemW) / 2).coerceAtLeast(0)
+        val itemH = dp(42)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(sidePad, 0, sidePad, 0)
+        }
+        for (adj in adjustments) {
+            val name = TextView(this).apply {
+                text = adj.label
+                textSize = 13.5f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(itemW, itemH)
+                isClickable = true
+                contentDescription = adj.label
+                setOnClickListener { if (!editApplying) onAdjustmentTapped(adj) }
+            }
+            editAdjustNames[adj] = name
+            row.addView(name)
+        }
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, itemH)
+            addView(row)
+            setOnScrollChangeListener { _, scrollX, _, _, _ ->
+                if (editAdjustSnapping) return@setOnScrollChangeListener
+                val idx = ((scrollX + itemW / 2) / itemW).coerceIn(0, adjustments.lastIndex)
+                val adj = adjustments[idx]
+                if (adj != editAdjustment) {
+                    editAdjustment = adj
+                    syncAdjustSelection()
+                    configureAdjustSlider()
+                }
+            }
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    editAdjustSnapping = false
+                    editAdjustSettle?.let { mainHandler.removeCallbacks(it) }
+                    editAdjustSettle = null
+                }
+                false
+            }
+        }
+        editAdjustScroll = scroll
+        editAdjustRow = row
+        parent.addView(scroll)
+
+        val slider = EditSliderView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) }
+            setPadding(dp(16), 0, dp(16), 0)
+            onValueChanged = { value ->
+                editState = editState.withAdjustment(editAdjustment, value)
+                syncEditTopBar()
+                scheduleEditPreview()
+            }
+            onValueCommitted = { _ -> scheduleEditPreview(immediate = true) }
+        }
+        editAdjustSlider = slider
+        parent.addView(slider)
+        syncAdjustSelection()
+        configureAdjustSlider()
+        val startX = editAdjustment.ordinal * itemW
+        scroll.post { scroll.scrollTo(startX, 0) }
+    }
+
+    private fun onAdjustmentTapped(adj: Adjustment) {
+        if (adj == editAdjustment) return
+        editAdjustment = adj
+        syncAdjustSelection()
+        configureAdjustSlider()
+        val target = adj.ordinal * adjustmentItemWidth()
+        editAdjustSnapping = true
+        editAdjustSettle?.let { mainHandler.removeCallbacks(it) }
+        val settle = Runnable {
+            editAdjustSnapping = false
+            editAdjustSettle = null
+            editAdjustScroll?.scrollTo(target, 0)
+        }
+        editAdjustSettle = settle
+        mainHandler.postDelayed(settle, 320)
+        editAdjustScroll?.smoothScrollTo(target, 0)
+    }
+
+    private fun syncAdjustSelection() {
+        for ((adj, name) in editAdjustNames) {
+            val selected = adj == editAdjustment
+            name.setTextColor(if (selected) Color.WHITE else 0x99FFFFFF.toInt())
+            name.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            name.isSelected = selected
         }
     }
 
-    private fun syncEditSlider(slider: SeekBar, label: TextView, tool: EditTool) {
-        val value = editValues[tool] ?: tool.defaultValue
-        slider.contentDescription = tool.label
-        slider.progress = ((value - tool.min) / (tool.max - tool.min) * 1000f).toInt().coerceIn(0, 1000)
-        label.text = tool.valueLabel(value)
+    private fun configureAdjustSlider() {
+        val slider = editAdjustSlider ?: return
+        val adj = editAdjustment
+        slider.contentDescription = adj.label
+        slider.configure(
+            min = adj.min,
+            max = adj.max,
+            defaultValue = adj.defaultValue,
+            value = editState.adjustment(adj),
+            step = 0.01f,
+            formatter = { v ->
+                if (Adjustment.isNeutral(v)) "0.00" else String.format(Locale.US, "%+.2f", v)
+            },
+        )
     }
 
-    private var editPreviewPending: Runnable? = null
+    // ---- Filters: thumbnail carousel + strength slider ----
 
-    /** Coalesces slider drags into one background render. */
-    private fun scheduleEditPreview(immediate: Boolean = false) {
-        editPreviewPending?.let { mainHandler.removeCallbacks(it) }
-        val run = Runnable { renderEditPreview() }
-        editPreviewPending = run
-        mainHandler.postDelayed(run, if (immediate) 0L else 120L)
-    }
-
-    private fun renderEditPreview() {
-        val source = editSource ?: return
-        val holder = pageHolders[pager.currentItem] ?: return
-        val values = LinkedHashMap(editValues)
-        val gen = ++editGeneration
-        runOnExecutor {
-            val rendered = if (EditEngine.isNeutral(values)) null else EditEngine.render(source, values)
-            runOnUiThread {
-                // A newer slider position superseded this render.
-                if (gen != editGeneration || !editPanelOpen || isDestroyed) {
-                    if (rendered != null && rendered !== source) rendered.recycle()
-                    return@runOnUiThread
+    private fun buildFilterControls(parent: LinearLayout) {
+        val base = editPreviewBase ?: editSource ?: return
+        if (editThumbSource == null) {
+            editThumbSource = runCatching { createThumbSource(base) }.getOrNull()
+        }
+        val thumbSource = editThumbSource ?: base
+        val itemW = dp(76)
+        val ringSize = dp(66)
+        val thumbSize = dp(60)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        for (filter in PhotoFilter.values()) {
+            // 60dp thumbs are generated synchronously: a few milliseconds each.
+            val thumb = editFilterThumbs.getOrPut(filter) {
+                if (filter == PhotoFilter.ORIGINAL) {
+                    thumbSource
+                } else {
+                    runCatching {
+                        EditEngine.render(thumbSource, EditState(filter = filter, filterIntensity = 1f))
+                    }.getOrNull() ?: thumbSource
                 }
-                val preview = editPreviewBitmap
-                holder.zoom.setPhoto(rendered ?: source)
-                editPreviewBitmap = rendered
-                if (preview != null && preview !== rendered && preview !== source) preview.recycle()
+            }
+            val ring = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ringSize, ringSize)
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(9).toFloat()
+                    setColor(Color.TRANSPARENT)
+                }
+            }
+            val thumbView = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(thumbSize, thumbSize, Gravity.CENTER)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(thumb)
+                roundClip(7f)
+            }
+            ring.addView(thumbView)
+            val label = TextView(this).apply {
+                text = filter.label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(itemW, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(4)
+                }
+            }
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(itemW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setPadding(0, dp(2), 0, dp(2))
+                contentDescription = filter.label
+                isClickable = true
+                setOnClickListener { if (!editApplying) onFilterSelected(filter) }
+                addView(ring)
+                addView(label)
+            }
+            Ui.pressFeedback(item)
+            editFilterViews[filter] = item
+            editFilterThumbViews[filter] = thumbView
+            row.addView(item)
+        }
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addView(row)
+        }
+        editFilterScroll = scroll
+        parent.addView(scroll)
+
+        val slider = EditSliderView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) }
+            setPadding(dp(16), 0, dp(16), 0)
+            contentDescription = getString(R.string.edit_filter_strength)
+            configure(
+                min = 0f,
+                max = 1f,
+                defaultValue = 1f,
+                value = editState.filterIntensity,
+                step = 0f,
+                formatter = { v -> "${(v * 100f).roundToInt()}%" },
+            )
+            onValueChanged = { value ->
+                editState = editState.copy(filterIntensity = value)
+                syncEditTopBar()
+                scheduleEditPreview()
+            }
+            onValueCommitted = { _ -> scheduleEditPreview(immediate = true) }
+        }
+        editFilterSlider = slider
+        parent.addView(slider)
+        syncFilterSelection()
+    }
+
+    /** Centre-cropped square thumbnail source (60dp) for the filter carousel. */
+    private fun createThumbSource(base: Bitmap): Bitmap {
+        val sizePx = dp(60)
+        val side = min(base.width, base.height)
+        val x = (base.width - side) / 2
+        val y = (base.height - side) / 2
+        val cropped = Bitmap.createBitmap(base, x, y, side, side)
+        val small = Bitmap.createScaledBitmap(cropped, sizePx, sizePx, true)
+        if (cropped !== small && cropped !== base) cropped.recycle()
+        return small
+    }
+
+    private fun clearFilterThumbnails() {
+        // Several entries can alias editThumbSource when a render fails.
+        for (bmp in editFilterThumbs.values.toSet()) {
+            if (bmp !== editSource && bmp !== editPreviewBase &&
+                bmp !== editPreviewBitmap && bmp !== editFinalBitmap) {
+                bmp.recycle()
+            }
+        }
+        editFilterThumbs.clear()
+        editFilterThumbViews.clear()
+        editThumbSource = null
+    }
+
+    private fun onFilterSelected(filter: PhotoFilter) {
+        if (editState.filter == filter) return
+        editState = editState.copy(filter = filter)
+        syncFilterSelection()
+        syncEditTopBar()
+        scheduleEditPreview(immediate = true)
+    }
+
+    private fun syncFilterSelection() {
+        for ((filter, item) in editFilterViews) {
+            val selected = filter == editState.filter
+            (item.getChildAt(0) as? FrameLayout)?.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(9).toFloat()
+                setColor(Color.TRANSPARENT)
+                if (selected) setStroke(dp(2), Color.WHITE)
+            }
+            (item.getChildAt(1) as? TextView)?.let { label ->
+                label.setTextColor(if (selected) Color.WHITE else 0xB3FFFFFF.toInt())
+                label.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            }
+            item.isSelected = selected
+        }
+        editFilterSlider?.let { slider ->
+            slider.visibility = if (editState.filter == PhotoFilter.ORIGINAL) View.GONE else View.VISIBLE
+            slider.setValue(editState.filterIntensity, notify = false)
+        }
+        val selectedView = editFilterViews[editState.filter]
+        if (selectedView != null) {
+            editFilterScroll?.post {
+                val sv = editFilterScroll ?: return@post
+                if (selectedView.left < sv.scrollX) {
+                    sv.smoothScrollTo(selectedView.left, 0)
+                } else if (selectedView.right > sv.scrollX + sv.width) {
+                    sv.smoothScrollTo(selectedView.right - sv.width, 0)
+                }
             }
         }
     }
 
-    private fun closeEditPanel(apply: Boolean) {
-        if (!editPanelOpen) return
-        editPanelOpen = false
+    // ---- Crop: straighten ruler + Rotate / Flip / Aspect row + ratio chips ----
+
+    private fun buildCropControls(parent: LinearLayout) {
+        val caption = TextView(this).apply {
+            text = getString(R.string.edit_straighten)
+            textSize = 11f
+            setTextColor(0xB3FFFFFF.toInt())
+            gravity = Gravity.CENTER
+        }
+        parent.addView(caption)
+
+        val slider = EditSliderView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            setPadding(dp(16), 0, dp(16), 0)
+            contentDescription = getString(R.string.edit_straighten)
+            configure(
+                min = -45f,
+                max = 45f,
+                defaultValue = 0f,
+                value = editState.straightenDeg,
+                step = 0.1f,
+                formatter = { v ->
+                    if (abs(v) < 0.05f) "0 deg" else String.format(Locale.US, "%+.1f deg", v)
+                },
+            )
+            onValueChanged = { value ->
+                editState = editState.copy(straightenDeg = value)
+                syncEditTopBar()
+                scheduleEditPreview()
+            }
+            onValueCommitted = { _ -> scheduleEditPreview(immediate = true) }
+        }
+        editCropSlider = slider
+        parent.addView(slider)
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) }
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+        actions.addView(editCropPill(Glyphs.ROTATE_LEFT, getString(R.string.edit_rotate), getString(R.string.edit_rotate)) {
+            if (editApplying) return@editCropPill
+            editState = editState.copy(quarterTurns = ((editState.quarterTurns + 3) % 4 + 4) % 4)
+            syncEditTopBar()
+            scheduleEditPreview(immediate = true)
+        })
+        actions.addView(editCropPill(Glyphs.FLIP, getString(R.string.edit_flip), getString(R.string.edit_flip)) {
+            if (editApplying) return@editCropPill
+            editState = editState.copy(flipHorizontal = !editState.flipHorizontal)
+            syncEditTopBar()
+            scheduleEditPreview(immediate = true)
+        })
+        val aspectPill = editCropPill(-1, aspectPillLabel(), getString(R.string.edit_aspect)) {
+            if (editApplying) return@editCropPill
+            editAspectChooserOpen = !editAspectChooserOpen
+            syncCropControls()
+        }
+        editAspectButton = aspectPill.findViewWithTag("label")
+        actions.addView(aspectPill)
+        parent.addView(actions)
+
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+            setPadding(dp(10), 0, dp(10), 0)
+            visibility = if (editAspectChooserOpen) View.VISIBLE else View.GONE
+        }
+        editAspectChips.clear()
+        for (aspect in CropAspect.values()) {
+            val chip = TextView(this).apply {
+                text = aspect.label
+                textSize = 12f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply {
+                    leftMargin = dp(2)
+                    rightMargin = dp(2)
+                }
+                isClickable = true
+                contentDescription = aspect.label
+                setOnClickListener {
+                    if (editApplying) return@setOnClickListener
+                    editState = editState.copy(aspect = aspect)
+                    editAspectChooserOpen = false
+                    syncCropControls()
+                    syncEditTopBar()
+                    scheduleEditPreview(immediate = true)
+                }
+            }
+            editAspectChips[aspect] = chip
+            chipsRow.addView(chip)
+        }
+        editAspectRow = chipsRow
+        parent.addView(chipsRow)
+        syncCropControls()
+    }
+
+    private fun editCropPill(glyph: Int, label: String, description: String, onClick: () -> Unit): LinearLayout {
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            }
+            contentDescription = description
+            isClickable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(0x1FFFFFFF)
+            }
+            setPadding(dp(6), 0, dp(6), 0)
+            Ui.pressFeedback(this)
+            setOnClickListener { onClick() }
+        }
+        if (glyph >= 0) {
+            pill.addView(GlyphView(this, glyph).apply {
+                color = Color.WHITE
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(5) }
+            })
+        }
+        pill.addView(TextView(this).apply {
+            tag = "label"
+            text = label
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        return pill
+    }
+
+    private fun aspectPillLabel(aspect: CropAspect = editState.aspect): String =
+        if (aspect == CropAspect.ORIGINAL) getString(R.string.edit_aspect)
+        else getString(R.string.edit_aspect_value, aspect.label)
+
+    private fun syncCropControls() {
+        editCropSlider?.setValue(editState.straightenDeg, notify = false)
+        val aspectBtn = editAspectButton
+        if (aspectBtn != null) {
+            aspectBtn.text = aspectPillLabel()
+            val pill = aspectBtn.parent as? View
+            val highlighted = editState.aspect != CropAspect.ORIGINAL || editAspectChooserOpen
+            pill?.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(if (highlighted) 0x33FFFFFF else 0x1FFFFFFF)
+            }
+            pill?.isSelected = highlighted
+        }
+        editAspectRow?.visibility = if (editAspectChooserOpen) View.VISIBLE else View.GONE
+        for ((aspect, chip) in editAspectChips) {
+            val selected = aspect == editState.aspect
+            chip.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(if (selected) Color.WHITE else 0x1FFFFFFF)
+            }
+            chip.setTextColor(if (selected) Color.BLACK else Color.WHITE)
+            chip.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            chip.isSelected = selected
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Preview + commit
+
+    /** Coalesces slider drags into one background render. */
+    private fun scheduleEditPreview(immediate: Boolean = false) {
+        // While Done's full-res render runs, don't launch previews that
+        // would supersede (cancel) it via editGeneration.
+        if (!editOpen || editApplying) return
+        editPreviewPending?.let { mainHandler.removeCallbacks(it) }
+        val run = Runnable { renderEditPreview() }
+        editPreviewPending = run
+        mainHandler.postDelayed(run, if (immediate) 0L else 90L)
+    }
+
+    private fun renderEditPreview() {
+        if (!editOpen) return
+        val base = editPreviewBase ?: return
+        val state = editState
+        val session = editSession
+        val gen = ++editGeneration
+        runOnExecutor {
+            val rendered = if (state.isNeutral) {
+                null
+            } else {
+                EditEngine.render(base, state) { gen != editGeneration || session != editSession }
+            }
+            runOnUiThread {
+                // A newer slider position or a closed editor superseded this render.
+                if (session != editSession || gen != editGeneration || !editOpen || isDestroyed) {
+                    if (rendered != null && rendered !== base && rendered !== editSource) rendered.recycle()
+                    return@runOnUiThread
+                }
+                val old = editPreviewBitmap
+                editPreviewBitmap = rendered
+                editRenderedState = if (rendered != null) state else null
+                val shown = rendered ?: base
+                editZoom?.setPhoto(shown)
+                editCropOverlay?.setImageSize(shown.width, shown.height)
+                if (old != null && old !== rendered && old !== base && old !== editSource) old.recycle()
+            }
+        }
+    }
+
+    /**
+     * Done: renders the full-resolution result (unless an up-to-date preview
+     * already is the full-resolution source) and closes applying it.
+     */
+    private fun finishEdit() {
+        if (!editOpen || editApplying) return
+        val source = editSource ?: return
+        val state = editState
+        if (state.isNeutral) {
+            closeEdit(apply = false)
+            return
+        }
+        val base = editPreviewBase ?: source
+        val canReusePreview = base === source &&
+            editPreviewBitmap != null &&
+            editRenderedState == state
+        if (canReusePreview) {
+            closeEdit(apply = true)
+            return
+        }
+
+        val session = editSession
+        val gen = ++editGeneration
+        editPreviewPending?.let { mainHandler.removeCallbacks(it) }
+        editPreviewPending = null
+        editApplying = true
+        editControlsHost?.alpha = 0.5f
+        runOnExecutor {
+            val rendered = EditEngine.render(source, state) { gen != editGeneration || session != editSession }
+            runOnUiThread {
+                if (session != editSession || !editOpen || isDestroyed) {
+                    if (rendered != null && rendered !== source) rendered.recycle()
+                    return@runOnUiThread
+                }
+                editApplying = false
+                editControlsHost?.alpha = 1f
+                if (rendered == null) {
+                    if (state.isNeutral) {
+                        closeEdit(apply = false)
+                    } else {
+                        Toast.makeText(
+                            this@ViewerActivity, getString(R.string.out_of_memory), Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    return@runOnUiThread
+                }
+                editFinalBitmap = rendered
+                closeEdit(apply = true)
+            }
+        }
+    }
+
+    private fun closeEdit(apply: Boolean) {
+        if (!editOpen) return
+        editOpen = false
+        editApplying = false
+        editSession++
         editGeneration++
         editPreviewPending?.let { mainHandler.removeCallbacks(it) }
         editPreviewPending = null
-        val holder = pageHolders[pager.currentItem]
-        val preview = editPreviewBitmap
+        editAdjustSettle?.let { mainHandler.removeCallbacks(it) }
+        editAdjustSettle = null
+        editAdjustSnapping = false
+
+        val position = editPosition
+        val holder = pageHolders[position]
         val source = editSource
-        if (source != null) protectedBitmaps.remove(source)
-        if (apply && preview != null && preview !== editSource) {
-            val position = pager.currentItem
+        source?.let { protectedBitmaps.remove(it) }
+        val base = editPreviewBase
+        val preview = editPreviewBitmap
+        val finalBmp = editFinalBitmap
+        val chosen: Bitmap? = if (apply) (finalBmp ?: preview)?.takeIf { it !== source } else null
+
+        // Drop the filter thumbnail cache before releasing base/source identities.
+        clearFilterThumbnails()
+
+        if (chosen != null) {
             val old = pageBitmaps[position]
-            pageBitmaps[position] = preview
+            pageBitmaps[position] = chosen
             pageInfos.remove(position)
-            editPreviewBitmap = null
-            if (old != null && old !== preview && old !in protectedBitmaps) old.recycle()
-            holder?.zoom?.setPhoto(preview)
+            holder?.zoom?.setPhoto(chosen)
+            holder?.zoom?.contentDescription =
+                getString(R.string.image_description_dims, chosen.width, chosen.height)
+            // Release everything that is not the new page bitmap or still protected.
+            val seen = HashSet<Bitmap>()
+            for (bmp in listOfNotNull(old, source, base, preview, finalBmp)) {
+                if (!seen.add(bmp)) continue
+                if (bmp !== chosen && bmp !== pageBitmaps[position] && bmp !in protectedBitmaps) {
+                    bmp.recycle()
+                }
+            }
             Toast.makeText(this, getString(R.string.edit_applied_hint), Toast.LENGTH_LONG).show()
         } else {
-            holder?.zoom?.setPhoto(editSource)
-            if (preview != null && preview !== editSource) preview.recycle()
-            editPreviewBitmap = null
+            holder?.zoom?.setPhoto(source ?: pageBitmaps[position])
+            val seen = HashSet<Bitmap>()
+            for (bmp in listOfNotNull(base, preview, finalBmp)) {
+                if (!seen.add(bmp)) continue
+                if (bmp !== source && bmp !== pageBitmaps[position] && bmp !in protectedBitmaps) {
+                    bmp.recycle()
+                }
+            }
         }
         editSource = null
-        // Restore the bottom bar unless the chrome is hidden.
+        editPreviewBase = null
+        editPreviewBitmap = null
+        editFinalBitmap = null
+        editRenderedState = null
+        editPosition = -1
+
+        editOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        editOverlay = null
+        editZoom = null
+        editCropOverlay = null
+        editControlsHost?.removeAllViews()
+        editControlsHost = null
+        editTopRevert = null
+        editToolButtons.clear()
+        editAdjustNames.clear()
+        editAdjustScroll = null
+        editAdjustRow = null
+        editAdjustSlider = null
+        editFilterViews.clear()
+        editFilterThumbViews.clear()
+        editFilterScroll = null
+        editFilterSlider = null
+        editCropSlider = null
+        editAspectButton = null
+        editAspectRow = null
+        editAspectChips.clear()
+        pager.visibility = View.VISIBLE
+        topBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
         bottomBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
-        (editPanel?.parent as? ViewGroup)?.removeView(editPanel)
-        editPanel = null
     }
 
     private fun formatBytes(size: Long): String = when {
@@ -1517,5 +2359,7 @@ class ViewerActivity : Activity() {
         const val EXTRA_QUEUE_STAMP = "org.opencodecs.ocphotos.QUEUE_STAMP"
         private const val REQUEST_WRITE_STORAGE = 1002
         private const val REQUEST_DELETE_MEDIA = 3001
+        /** Longest edge of the edit preview base; Done re-renders the source beyond this. */
+        private const val PREVIEW_MAX_PX = 1440
     }
 }

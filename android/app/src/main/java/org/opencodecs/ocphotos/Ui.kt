@@ -206,6 +206,11 @@ object Glyphs {
     const val TRASH = 11
     const val PLAY = 12
     const val EDIT = 13
+    const val ADJUST = 14
+    const val FILTERS = 15
+    const val CROP = 16
+    const val ROTATE_LEFT = 17
+    const val FLIP = 18
 
     fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
         val w = canvas.width.toFloat()
@@ -373,6 +378,91 @@ object Glyphs {
                 canvas.drawCircle(x(0.34f), y(0.30f), u(0.08f), paint)
                 canvas.drawCircle(x(0.66f), y(0.50f), u(0.08f), paint)
                 canvas.drawCircle(x(0.42f), y(0.70f), u(0.08f), paint)
+            }
+            ADJUST -> {
+                // Dial with a needle (the Photos Adjust tool symbol).
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                canvas.drawCircle(x(0.50f), y(0.50f), u(0.31f), stroke)
+                canvas.drawLine(x(0.50f), y(0.50f), x(0.67f), y(0.33f), stroke)
+                canvas.drawCircle(x(0.50f), y(0.50f), u(0.065f), paint)
+            }
+            FILTERS -> {
+                // Three overlapping circles (the Photos Filters symbol).
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                    strokeWidth = s * 0.075f
+                }
+                canvas.drawCircle(x(0.38f), y(0.40f), u(0.21f), stroke)
+                canvas.drawCircle(x(0.62f), y(0.40f), u(0.21f), stroke)
+                canvas.drawCircle(x(0.50f), y(0.62f), u(0.21f), stroke)
+            }
+            CROP -> {
+                // Crop corners (the Photos Crop tool symbol).
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                val first = android.graphics.Path().apply {
+                    moveTo(x(0.30f), y(0.12f))
+                    lineTo(x(0.30f), y(0.70f))
+                    lineTo(x(0.88f), y(0.70f))
+                }
+                val second = android.graphics.Path().apply {
+                    moveTo(x(0.12f), y(0.30f))
+                    lineTo(x(0.70f), y(0.30f))
+                    lineTo(x(0.70f), y(0.88f))
+                }
+                canvas.drawPath(first, stroke)
+                canvas.drawPath(second, stroke)
+            }
+            ROTATE_LEFT -> {
+                // Counter-clockwise circular arrow.
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                val cx = x(0.50f)
+                val cy = y(0.50f)
+                val rr = u(0.29f)
+                val oval = android.graphics.RectF(cx - rr, cy - rr, cx + rr, cy + rr)
+                canvas.drawArc(oval, -30f, -300f, false, stroke)
+                val ang = Math.toRadians(-330.0)
+                val ex = cx + rr * Math.cos(ang).toFloat()
+                val ey = cy + rr * Math.sin(ang).toFloat()
+                // Counter-clockwise tangent at the arc end.
+                val tx = Math.sin(ang).toFloat()
+                val ty = -Math.cos(ang).toFloat()
+                val nx = -ty
+                val ny = tx
+                val h = u(0.11f)
+                val head = android.graphics.Path().apply {
+                    moveTo(ex + tx * h, ey + ty * h)
+                    lineTo(ex - tx * h * 0.55f + nx * h * 0.85f, ey - ty * h * 0.55f + ny * h * 0.85f)
+                    lineTo(ex - tx * h * 0.55f - nx * h * 0.85f, ey - ty * h * 0.55f - ny * h * 0.85f)
+                    close()
+                }
+                canvas.drawPath(head, paint)
+            }
+            FLIP -> {
+                // Mirror across a vertical axis.
+                val stroke = android.graphics.Paint(paint).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                }
+                canvas.drawLine(x(0.50f), y(0.12f), x(0.50f), y(0.88f), stroke)
+                val left = android.graphics.Path().apply {
+                    moveTo(x(0.42f), y(0.30f))
+                    lineTo(x(0.42f), y(0.70f))
+                    lineTo(x(0.14f), y(0.50f))
+                    close()
+                }
+                val right = android.graphics.Path().apply {
+                    moveTo(x(0.58f), y(0.30f))
+                    lineTo(x(0.58f), y(0.70f))
+                    lineTo(x(0.86f), y(0.50f))
+                    close()
+                }
+                canvas.drawPath(left, stroke)
+                canvas.drawPath(right, stroke)
             }
         }
     }

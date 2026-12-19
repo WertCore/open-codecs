@@ -21,6 +21,16 @@
     <string name="revert">Revert</string>
     <string name="edit_applied_hint">Edit applied. Use More, Save copy to keep it.</string>
     <string name="edit_video_unsupported">Videos cannot be edited here.</string>
+    <string name="edit_adjust">Adjust</string>
+    <string name="edit_filters">Filters</string>
+    <string name="edit_crop">Crop</string>
+    <string name="edit_straighten">Straighten</string>
+    <string name="edit_rotate">Rotate</string>
+    <string name="edit_flip">Flip</string>
+    <string name="edit_aspect">Aspect ratio</string>
+    <string name="edit_aspect_value">Aspect: %1$s</string>
+    <string name="edit_adjust_value">Adjustment value</string>
+    <string name="edit_filter_strength">Filter strength</string>
     <string name="close">Close</string>
     <string name="cancel">Cancel</string>
     <string name="back">Back</string>
