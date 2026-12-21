@@ -183,6 +183,13 @@ fn decode_layer1(
     body: &[u8],
     synthesis: &mut [Synthesis; 2],
 ) -> Result<Vec<f32>, &'static str> {
+    // Joint stereo codes one allocation per subband above ound and derives
+    // the second channel by intensity stereo (ISO/IEC 11172-3 2.4.3.4.9).
+    // That layout is not implemented yet, so reject it by name rather than
+    // read the wrong number of bits and return noise.
+    if header.mode == crate::header::ChannelMode::JointStereo {
+        return Err("Layer I joint stereo is not supported");
+    }
     let channels = header.channels;
     let mut reader = BitReader::new(body);
     // ISO/IEC 11172-3 2.4.2.3: for stereo and dual channel the allocation
@@ -214,16 +221,22 @@ fn decode_layer1(
                     continue;
                 }
                 let raw = reader.read(bits).ok_or("Layer I samples are truncated")?;
+                let raw = raw ^ (1 << (bits - 1));
                 let signed = if raw & (1 << (bits - 1)) != 0 {
                     raw as i32 - (1 << bits)
                 } else {
                     raw as i32
                 };
-                let value = signed as f64 * 2.0f64.powi(1 - bits as i32) * factors[ch][sb];
+                // s''' is the fractional value signed / 2^(nb-1), and the standard
+                // requantises it as s'' = s''' * 2^(-nb+1), so the scale on the
+                // integer code is 2^(2 - 2*nb).
+                let value = signed as f64 * 2.0f64.powi(2 - 2 * bits as i32) * factors[ch][sb];
                 subband[ch][sb * 12 + slot] = value;
             }
         }
     }
+
+
     let mut samples = Vec::with_capacity(384 * channels);
     let mut pcm = [[0.0f64; 384]; 2];
     for ch in 0..channels {
