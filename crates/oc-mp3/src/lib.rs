@@ -630,14 +630,21 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_two_stream_is_reported_as_the_wrong_layer() {
-        // `fffd` is MPEG-1 Layer II: a valid sync word, but not Layer III.
+    fn a_layer_two_stream_is_decoded_not_rejected() {
+        // `fffd` is MPEG-1 Layer II: a valid sync word that now decodes.
         let mut data = vec![0u8; 64];
         data[0..4].copy_from_slice(&[0xff, 0xfd, 0x80, 0x04]);
+        // The layer classifier still names Layer II for a buffer that has no
+        // Layer III frames.
         assert_eq!(unsupported_layer(&data), Some(2));
+        // A silent Layer II frame decodes to 1152 samples per channel.
         match decode(&data) {
-            Err(Error::Unsupported(what)) => assert!(what.contains("Layer II")),
-            other => panic!("expected an unsupported-layer error, got {other:?}"),
+            Ok(pcm) => {
+                assert_eq!(pcm.sample_rate, 44100);
+                assert_eq!(pcm.channels, 2);
+                assert_eq!(pcm.samples.len(), 1152 * 2);
+            }
+            other => panic!("expected a decoded Layer II frame, got {other:?}"),
         }
     }
 }
