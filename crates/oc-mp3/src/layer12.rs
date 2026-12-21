@@ -183,23 +183,44 @@ fn decode_layer1(
     body: &[u8],
     synthesis: &mut [Synthesis; 2],
 ) -> Result<Vec<f32>, &'static str> {
-    // Joint stereo codes one allocation per subband above ound and derives
-    // the second channel by intensity stereo (ISO/IEC 11172-3 2.4.3.4.9).
-    // That layout is not implemented yet, so reject it by name rather than
-    // read the wrong number of bits and return noise.
-    if header.mode == crate::header::ChannelMode::JointStereo {
-        return Err("Layer I joint stereo is not supported");
-    }
     let channels = header.channels;
+    let joint = header.mode == crate::header::ChannelMode::JointStereo;
+    // ISO/IEC 11172-3 2.4.2.3: for joint stereo, subbands below ound are
+    // coded per channel; subbands from ound up carry one allocation, two
+    // scalefactors and one sample stream (intensity stereo).
+    let bound = if joint {
+        4 + 4 * (header.mode_extension & 3) as usize
+    } else {
+        MAX_SB
+    };
     let mut reader = BitReader::new(body);
-    // ISO/IEC 11172-3 2.4.2.3: for stereo and dual channel the allocation
-    // and scalefactor loops run subband-outer, channel-inner.
     let mut allocation = [[0u32; MAX_SB]; 2];
-    for sb in 0..MAX_SB {
-        for ch in 0..channels {
-            allocation[ch][sb] = reader.read(4).ok_or("allocation is truncated")?;
-            if layer1_sample_bits(allocation[ch][sb]).is_none() {
+    if joint {
+        for sb in 0..bound {
+            for ch in 0..2 {
+                allocation[ch][sb] = reader.read(4).ok_or("allocation is truncated")?;
+                if layer1_sample_bits(allocation[ch][sb]).is_none() {
+                    return Err("Layer I allocation 15 is reserved");
+                }
+            }
+        }
+        for sb in bound..MAX_SB {
+            let a = reader.read(4).ok_or("allocation is truncated")?;
+            if layer1_sample_bits(a).is_none() {
                 return Err("Layer I allocation 15 is reserved");
+            }
+            allocation[0][sb] = a;
+            allocation[1][sb] = a;
+        }
+    } else {
+        // ISO/IEC 11172-3 2.4.2.3: for stereo and dual channel the allocation
+        // and scalefactor loops run subband-outer, channel-inner.
+        for sb in 0..MAX_SB {
+            for ch in 0..channels {
+                allocation[ch][sb] = reader.read(4).ok_or("allocation is truncated")?;
+                if layer1_sample_bits(allocation[ch][sb]).is_none() {
+                    return Err("Layer I allocation 15 is reserved");
+                }
             }
         }
     }
@@ -215,8 +236,8 @@ fn decode_layer1(
     let mut subband = [[0.0f64; 32 * 12]; 2];
     for slot in 0..12 {
         for sb in 0..MAX_SB {
-            for ch in 0..channels {
-                let bits = layer1_sample_bits(allocation[ch][sb]).unwrap_or(0);
+            if joint && sb >= bound {
+                let bits = layer1_sample_bits(allocation[0][sb]).unwrap_or(0);
                 if bits == 0 {
                     continue;
                 }
@@ -227,11 +248,25 @@ fn decode_layer1(
                 } else {
                     raw as i32
                 };
-                // s''' is the fractional value signed / 2^(nb-1), and the standard
-                // requantises it as s'' = s''' * 2^(-nb+1), so the scale on the
-                // integer code is 2^(2 - 2*nb).
-                let value = signed as f64 * 2.0f64.powi(1 - bits as i32) * factors[ch][sb];
-                subband[ch][sb * 12 + slot] = value;
+                let value = signed as f64 * 2.0f64.powi(1 - bits as i32);
+                subband[0][sb * 12 + slot] = value * factors[0][sb];
+                subband[1][sb * 12 + slot] = value * factors[1][sb];
+            } else {
+                for ch in 0..channels {
+                    let bits = layer1_sample_bits(allocation[ch][sb]).unwrap_or(0);
+                    if bits == 0 {
+                        continue;
+                    }
+                    let raw = reader.read(bits).ok_or("Layer I samples are truncated")?;
+                    let raw = raw ^ (1 << (bits - 1));
+                    let signed = if raw & (1 << (bits - 1)) != 0 {
+                        raw as i32 - (1 << bits)
+                    } else {
+                        raw as i32
+                    };
+                    let value = signed as f64 * 2.0f64.powi(1 - bits as i32) * factors[ch][sb];
+                    subband[ch][sb * 12 + slot] = value;
+                }
             }
         }
     }
@@ -255,33 +290,46 @@ fn decode_layer2(
     body: &[u8],
     synthesis: &mut [Synthesis; 2],
 ) -> Result<Vec<f32>, &'static str> {
-    // Joint stereo codes one allocation per subband above ound and derives
-    // the second channel by intensity stereo (ISO/IEC 11172-3 2.4.3.4.9).
-    // That layout is not implemented yet, so reject it by name rather than
-    // read the wrong number of bits and return noise.
-    if header.mode == crate::header::ChannelMode::JointStereo {
-        return Err("Layer II joint stereo is not supported");
-    }
     let channels = header.channels;
+    let joint = header.mode == crate::header::ChannelMode::JointStereo;
+    // ISO/IEC 11172-3 2.4.1.6: for joint stereo, subbands below ound are
+    // coded per channel; subbands from ound up carry one allocation, scfsi
+    // and scalefactors for both channels, and one sample stream (intensity
+    // stereo).
+    let bound = if joint {
+        4 + 4 * (header.mode_extension & 3) as usize
+    } else {
+        MAX_SB
+    };
     let slots = header.synthesis_slots();
     let table = layer2_table(header);
     let sblimit = layer2_sblimit(table);
     let mut reader = BitReader::new(body);
 
-    // 1. Bit allocation: per subband, per channel.
+    // 1. Bit allocation: per subband, per channel below bound; one value per
+    //    subband from bound up.
     let mut levels = [[0u32; MAX_SB]; 2];
     for sb in 0..sblimit {
         let row = layer2_alloc_row(table, sb).ok_or("Layer II allocation table is invalid")?;
-        for ch in 0..channels {
+        if joint && sb >= bound {
             let value = reader.read(row.width).ok_or("allocation is truncated")? as usize;
             if value >= row.levels.len() {
                 return Err("Layer II allocation is out of range");
             }
-            levels[ch][sb] = row.levels[value];
+            levels[0][sb] = row.levels[value];
+            levels[1][sb] = row.levels[value];
+        } else {
+            for ch in 0..channels {
+                let value = reader.read(row.width).ok_or("allocation is truncated")? as usize;
+                if value >= row.levels.len() {
+                    return Err("Layer II allocation is out of range");
+                }
+                levels[ch][sb] = row.levels[value];
+            }
         }
     }
 
-    // 2. Scalefactor selection: 2 bits per allocated subband.
+    // 2. Scalefactor selection: 2 bits per allocated subband, per channel.
     let mut scfsi = [[0u32; MAX_SB]; 2];
     for sb in 0..sblimit {
         for ch in 0..channels {
@@ -291,7 +339,7 @@ fn decode_layer2(
         }
     }
 
-    // 3. Scalefactors: 6 bits each, three parts per subband.
+    // 3. Scalefactors: 6 bits each, three parts per subband, per channel.
     let mut factors = [[[0.0f64; 3]; MAX_SB]; 2];
     for sb in 0..sblimit {
         for ch in 0..channels {
@@ -326,12 +374,16 @@ fn decode_layer2(
         }
     }
 
-    // 4. Samples: 12 granules of 3 samples per subband, per channel.
+    // 4. Samples: 12 granules of 3 samples per subband, per channel.  In joint
+    //    stereo, subbands from ound up carry one sample stream that feeds
+    //    both channels through their own scalefactors (intensity stereo).
     let mut subband = [[0.0f64; 32 * 36]; 2];
     for gr in 0..12 {
         let part = gr / 4;
         for sb in 0..sblimit {
-            for ch in 0..channels {
+            let shared = joint && sb >= bound;
+            let last_ch = if shared { 0 } else { channels - 1 };
+            for ch in 0..=last_ch {
                 let nlevels = levels[ch][sb];
                 if nlevels == 0 {
                     continue;
@@ -363,7 +415,14 @@ fn decode_layer2(
                 for (i, v) in values.iter().enumerate() {
                     let s_fraction = *v as f64 / scale;
                     let s_double_prime = c * (s_fraction + d);
-                    subband[ch][sb * slots + gr * 3 + i] = factor * s_double_prime;
+                    let value = factor * s_double_prime;
+                    subband[ch][sb * slots + gr * 3 + i] = value;
+                    if shared {
+                        // The second channel gets the same samples scaled by
+                        // its own scalefactor.
+                        let other = factors[1][sb][part];
+                        subband[1][sb * slots + gr * 3 + i] = other * s_double_prime;
+                    }
                 }
             }
         }

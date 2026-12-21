@@ -636,24 +636,32 @@ mod tests {
     }
 
     #[test]
-    fn a_joint_stereo_layer_one_frame_is_rejected_by_name() {
+    fn a_joint_stereo_layer_one_frame_decodes() {
         // MPEG-1 Layer I, 128 kbps, 44.1 kHz, joint stereo (mode 01).
         let mut data = vec![0u8; 136];
         data[0..4].copy_from_slice(&[0xff, 0xff, 0x90, 0x44]);
         match decode(&data) {
-            Err(Error::Unsupported(what)) => assert!(what.contains("joint stereo")),
-            other => panic!("expected a joint-stereo rejection, got {other:?}"),
+            Ok(pcm) => {
+                assert_eq!(pcm.sample_rate, 44100);
+                assert_eq!(pcm.channels, 2);
+                assert_eq!(pcm.samples.len(), 384 * 2);
+            }
+            other => panic!("expected a decoded joint-stereo frame, got {other:?}"),
         }
     }
 
     #[test]
-    fn a_joint_stereo_layer_two_frame_is_rejected_by_name() {
+    fn a_joint_stereo_layer_two_frame_decodes() {
         // MPEG-1 Layer II, 128 kbps, 44.1 kHz, joint stereo (mode 01).
         let mut data = vec![0u8; 417];
         data[0..4].copy_from_slice(&[0xff, 0xfd, 0x90, 0x44]);
         match decode(&data) {
-            Err(Error::Unsupported(what)) => assert!(what.contains("joint stereo")),
-            other => panic!("expected a joint-stereo rejection, got {other:?}"),
+            Ok(pcm) => {
+                assert_eq!(pcm.sample_rate, 44100);
+                assert_eq!(pcm.channels, 2);
+                assert_eq!(pcm.samples.len(), 1152 * 2);
+            }
+            other => panic!("expected a decoded joint-stereo frame, got {other:?}"),
         }
     }
 
