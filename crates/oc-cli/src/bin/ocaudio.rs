@@ -84,6 +84,30 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
     decode_adts(data)
 }
 
+/// Decode an MPEG audio track (.mp3 / mp3  sample entry) of an MP4 file.
+fn decode_mp4_mpeg_audio(data: &[u8], track: &oc_mp4::Track) -> Result<Wav, String> {
+    let mut joined: Vec<u8> = Vec::new();
+    for (offset, size) in track.sample_table() {
+        let start = offset as usize;
+        let end = start
+            .checked_add(size as usize)
+            .filter(|&end| end <= data.len())
+            .ok_or_else(|| format!("sample at {offset} runs past the end of the file"))?;
+        joined.extend_from_slice(&data[start..end]);
+    }
+    let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+    eprintln!(
+        "decoded {} MPEG audio sample(s) from track {}",
+        pcm.frames(),
+        track.id
+    );
+    Ok(Wav {
+        channels: pcm.channels as u16,
+        sample_rate: pcm.sample_rate,
+        format: Format::F32,
+        samples: pcm.samples,
+    })
+}
 /// Decode the AAC audio track of an MP4/M4A file.
 ///
 /// The demuxer gives us sample offsets and sizes; the codec configuration
@@ -100,6 +124,12 @@ fn decode_mp4(data: &[u8]) -> Result<Wav, String> {
         .ok_or_else(|| "audio track has no sample entry".to_string())?;
     if !entry.is_mpeg_audio() {
         return Err(format!("unsupported audio sample entry {}", entry.codec_name()));
+    }
+    // An .mp3 / mp3  sample entry carries MPEG audio frames, not an AAC
+    // AudioSpecificConfig: route those to oc-mp3 instead of parsing esds as
+    // AAC.
+    if entry.fourcc == *b".mp3" || entry.fourcc == *b"mp3 " {
+        return decode_mp4_mpeg_audio(data, track);
     }
     let asc = entry
         .audio_specific_config()
