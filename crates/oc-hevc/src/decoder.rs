@@ -123,6 +123,12 @@ pub struct Decoder {
     /// Pictures that are decoded but not yet emitted, because the display
     /// order puts a picture of a smaller picture order count behind them.
     pending: Vec<Picture>,
+    /// Coded video sequence number of each pending picture.  An IDR resets
+    /// the picture order count to zero, so display order must be compared
+    /// within a sequence first and by picture order count second.
+    pending_seq: Vec<u32>,
+    /// Coded video sequence counter, incremented at every IDR or BLA.
+    seq: u32,
     /// Picture whose slice segments are still arriving.
     partial: Option<Partial>,
     /// Stage timings accumulated since the decoder was created.
@@ -172,7 +178,11 @@ impl Decoder {
                 let Some(pic) = self.decode_vcl(nal, &hdr)? else {
                     return Ok(None);
                 };
+                if is_idr(hdr.nal_unit_type) || crate::nal::is_bla(hdr.nal_unit_type) {
+                    self.seq = self.seq.wrapping_add(1);
+                }
                 self.pending.push(pic);
+                self.pending_seq.push(self.seq);
                 let reorder = self
                     .sps
                     .last()
@@ -180,10 +190,13 @@ impl Decoder {
                     .unwrap_or(0) as usize;
                 // Bumping process (H.265 8.3.2): a picture leaves the buffer
                 // once the pictures that are displayed before it are known.
+                // Pictures of an earlier coded video sequence always precede
+                // the current one, because an IDR resets the order count.
                 if self.pending.len() > reorder {
                     let idx = (0..self.pending.len())
-                        .min_by_key(|&i| self.pending[i].poc)
+                        .min_by_key(|&i| (self.pending_seq[i], self.pending[i].poc))
                         .unwrap();
+                    self.pending_seq.remove(idx);
                     Ok(Some(self.pending.remove(idx)))
                 } else {
                     Ok(None)
@@ -226,9 +239,13 @@ impl Decoder {
 
     /// Emits every picture still held back for display order.
     pub fn flush(&mut self) -> Vec<Picture> {
-        let mut out = std::mem::take(&mut self.pending);
-        out.sort_by_key(|p| p.poc);
-        out
+        let mut out: Vec<(u32, Picture)> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .zip(std::mem::take(&mut self.pending_seq))
+            .map(|(p, s)| (s, p))
+            .collect();
+        out.sort_by_key(|(s, p)| (*s, p.poc));
+        out.into_iter().map(|(_, p)| p).collect()
     }
 
     fn decode_vcl(&mut self, nal: &[u8], hdr: &NalHeader) -> Result<Option<Picture>> {
@@ -2273,7 +2290,14 @@ impl<'a> Dec<'a> {
             (self.intra_luma[0], self.intra_chroma)
         };
         let max_tb_log2 = self.sps.log2_min_tb + self.sps.log2_diff_max_min_tb;
-        let forced = log2_tb > max_tb_log2 || (self.intra_split && trafo_depth == 0);
+        // H.265 7.3.8.8: interSplitFlag forces a split at the root of an
+        // inter CU whose partition is not 2Nx2N when the transform hierarchy
+        // depth is zero.  The flag is inferred, not coded.
+        let inter_split = self.sps.max_transform_hierarchy_depth_inter == 0
+            && trafo_depth == 0
+            && self.pred_mode == PRED_INTER
+            && self.part != PART_2NX2N;
+        let forced = log2_tb > max_tb_log2 || (self.intra_split && trafo_depth == 0) || inter_split;
         let split = if !forced
             && log2_tb > self.sps.log2_min_tb
             && trafo_depth < self.max_trafo_depth
