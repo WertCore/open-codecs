@@ -185,9 +185,11 @@ fn decode_layer1(
 ) -> Result<Vec<f32>, &'static str> {
     let channels = header.channels;
     let mut reader = BitReader::new(body);
+    // ISO/IEC 11172-3 2.4.2.3: for stereo and dual channel the allocation
+    // and scalefactor loops run subband-outer, channel-inner.
     let mut allocation = [[0u32; MAX_SB]; 2];
-    for ch in 0..channels {
-        for sb in 0..MAX_SB {
+    for sb in 0..MAX_SB {
+        for ch in 0..channels {
             allocation[ch][sb] = reader.read(4).ok_or("allocation is truncated")?;
             if layer1_sample_bits(allocation[ch][sb]).is_none() {
                 return Err("Layer I allocation 15 is reserved");
@@ -195,8 +197,8 @@ fn decode_layer1(
         }
     }
     let mut factors = [[0.0f64; MAX_SB]; 2];
-    for ch in 0..channels {
-        for sb in 0..MAX_SB {
+    for sb in 0..MAX_SB {
+        for ch in 0..channels {
             if allocation[ch][sb] != 0 {
                 let index = reader.read(6).ok_or("scalefactor is truncated")?;
                 factors[ch][sb] = scalefactor(index);
