@@ -478,8 +478,8 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
     if found.is_empty() {
         return Err(match unsupported_layer(data) {
             Some(layer) => Error::Unsupported(match layer {
-                1 => "MPEG audio Layer I, not Layer III",
-                2 => "MPEG audio Layer II, not Layer III",
+                1 => "MPEG audio Layer I frame could not be decoded",
+                2 => "MPEG audio Layer II frame could not be decoded",
                 _ => "not MPEG audio Layer III",
             }),
             None => Error::NoFrames,
@@ -500,7 +500,9 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
             let bytes = &data[frame.offset..(frame.offset + frame.header.frame_len).min(data.len())];
             match layer12::decode_frame(&frame.header, bytes, &mut decoder.synthesis) {
                 Ok(mut pcm) => samples.append(&mut pcm),
-                Err(what) => return Err(Error::Malformed(what)),
+                // A malformed frame is skipped, as the Layer III path does,
+                // so one bad frame does not lose the rest of the stream.
+                Err(_) => continue,
             }
         }
         return Ok(Pcm {

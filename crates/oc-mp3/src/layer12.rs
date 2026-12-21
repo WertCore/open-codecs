@@ -242,6 +242,13 @@ fn decode_layer2(
     body: &[u8],
     synthesis: &mut [Synthesis; 2],
 ) -> Result<Vec<f32>, &'static str> {
+    // Joint stereo codes one allocation per subband above ound and derives
+    // the second channel by intensity stereo (ISO/IEC 11172-3 2.4.3.4.9).
+    // That layout is not implemented yet, so reject it by name rather than
+    // read the wrong number of bits and return noise.
+    if header.mode == crate::header::ChannelMode::JointStereo {
+        return Err("Layer II joint stereo is not supported");
+    }
     let channels = header.channels;
     let slots = header.synthesis_slots();
     let table = layer2_table(header);
