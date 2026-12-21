@@ -20,6 +20,7 @@ pub mod header;
 pub mod huffman;
 pub mod imdct;
 pub mod imdct_fold;
+pub mod layer12;
 pub mod requantize;
 pub mod scalefac;
 pub mod side_info;
@@ -201,6 +202,14 @@ fn frame_at(data: &[u8], position: usize, header: FrameHeader) -> Option<Frame<'
     if position + overhead > end {
         return None;
     }
+    if header.layer != header::Layer::Layer3 {
+        return Some(Frame {
+            offset: position,
+            header,
+            side_info: SideInfo::default(),
+            main_data: &data[position + overhead..end],
+        });
+    }
     let side_info = SideInfo::parse(&header, &data[position + 4 + if header.crc { 2 } else { 0 }..])?;
     // A random byte pair that happens to look like a header almost always
     // carries side information claiming far more bits than the frame could
@@ -320,6 +329,16 @@ impl Decoder {
         let header = FrameHeader::parse(frame).ok_or(Error::NotAFrame)?;
         if frame.len() < header.frame_len {
             return Err(Error::Malformed("frame shorter than its header says"));
+        }
+        if header.layer != header::Layer::Layer3 {
+            if self.sample_rate == 0 {
+                self.sample_rate = header.sample_rate;
+                self.channels = header.channels;
+            }
+            let samples = layer12::decode_frame(&header, frame, &mut self.synthesis)
+                .map_err(Error::Malformed)?;
+            self.decoded_frames += 1;
+            return Ok(samples);
         }
         let crc = if header.crc { 2 } else { 0 };
         let side_bytes = frame
@@ -470,6 +489,27 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
     let mut decoder = Decoder::new();
     decoder.sample_rate = header.sample_rate;
     decoder.channels = header.channels;
+
+    // Layers I and II have no bit reservoir and no side information: every
+    // frame is self contained, so decode them straight from their bytes.
+    if header.layer != header::Layer::Layer3 {
+        let mut samples = Vec::with_capacity(
+            found.len() * header.samples_per_frame * header.channels,
+        );
+        for frame in &found {
+            let bytes = &data[frame.offset..(frame.offset + frame.header.frame_len).min(data.len())];
+            match layer12::decode_frame(&frame.header, bytes, &mut decoder.synthesis) {
+                Ok(mut pcm) => samples.append(&mut pcm),
+                Err(what) => return Err(Error::Malformed(what)),
+            }
+        }
+        return Ok(Pcm {
+            sample_rate: header.sample_rate,
+            channels: header.channels,
+            samples,
+            gapless: gapless_info,
+        });
+    }
 
     // Concatenate every frame's main data once, then let each frame read from
     // wherever its `main_data_begin` points.  This is what makes a granule
