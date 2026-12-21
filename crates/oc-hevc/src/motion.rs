@@ -182,6 +182,11 @@ impl<'a> Ctx<'a> {
         if self.info.slice_id[self.info.index(xn, yn)] != slice {
             return false;
         }
+        // Tiles are independent for motion prediction too (H.265 8.5.3.2.2):
+        // a neighbour in another tile is unavailable.
+        if self.info.tile_id[self.info.index(xn, yn)] != self.info.tile_id[self.info.index(xp, yp)] {
+            return false;
+        }
         let same_cb = xc <= xn && xn < xc + ncs && yc <= yn && yn < yc + ncs;
         let avail = if same_cb {
             !(npbw * 2 == ncs && npbh * 2 == ncs && part_idx == 1 && yn >= yc + npbh && xn < xc + npbw)
