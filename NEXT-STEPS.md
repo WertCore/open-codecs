@@ -287,8 +287,9 @@ DirectShow half still installs per user without admin.
   stereo, short-block reordering, alias reduction, long/short IMDCT over a
   folded 9-value overlap, the polyphase synthesis filterbank, frame
   resynchronisation, and LAME/Xing gapless trimming. Bit exact vs FFmpeg on a
-  synthetic matrix and on the corpus; Layer I and Layer II are rejected by
-  name.
+  synthetic matrix and on the corpus. Layer I and Layer II are decoded too:
+  Layer II is bit-exact to f32 rounding on the corpus MP2 stream; Layer I is
+  implemented but not yet oracle-verified.
 * `crates/oc-heif` — HEIF/HEIC still reader (`hvc1`/`hev1`, `av01`, `unci`
   incl. zlib/deflate generic compression, `grid`, `iden`, auxiliary alpha;
   `irot`, `imir`, `clap`) built on `oc-hevc`/`oc-av1`, with a from-scratch PNG
@@ -311,7 +312,7 @@ including the 529-sample filterbank delay. One corpus stream is bit exact in
 that over-claim the frame, which FFmpeg repairs with a private rewind the
 standard does not define, so that file is held to a bounded check instead.
 Two further corpus files are damaged on purpose and decode until the frame
-chain breaks, and one is Layer II and is rejected by name.
+chain breaks, and one is Layer II and now decodes.
 
 **Matroska/WebM demuxing. Done.** `crates/oc-mkv` is a dependency-free EBML
 demuxer: header/Info/Tracks parsing, cluster walking with
