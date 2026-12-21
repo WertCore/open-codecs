@@ -51,7 +51,7 @@ output proven against reference-oracle decoders.
 | | **VVC / H.266** (header-only so far: NAL framing, VPS/SPS/PPS + picture/slice header prefixes validated on JVET conformance streams incl. DMVR_B_4, 8b420_A_2, ALF_B_3, RAP_A_1 and IBC_E_1 (`max_sub_layers_minus1=0`); CABAC slice decoding not yet implemented — slices rejected by name, see `tests/vvc.ps1`) | `oc-vvc` |
 | Video encode | **HEVC intra encoder** + MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
 | Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, `mini` | `oc-heif` |
-| Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MPEG audio** (MPEG-1/2/2.5 Layer III bit-exact; Layer II bit-exact to f32 rounding; Layer I implemented, not yet oracle-verified) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
+| Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MPEG audio** (MPEG-1/2/2.5 Layer III bit-exact; Layer II bit-exact to f32 rounding; Layer I plain stereo decodes, not yet bit-exact; joint stereo rejected by name for Layers I and II) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
 | Platform | Shared media types, MP4 + Matroska/WebM containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-media`, `oc-mp4`, `oc-mkv`, `oc-codecs`, `oc-mf`, `oc-dshow` |
 
 Full status matrix, corpus description and per-codec notes:
