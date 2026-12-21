@@ -57,6 +57,7 @@ impl Codec for Vp9 {
             length_size: 0,
             parameter_sets: Vec::new(),
             bit_depth,
+            display_size: None,
         })
     }
 

@@ -44,6 +44,7 @@ impl Codec for Vp8 {
             length_size: 0,
             parameter_sets: Vec::new(),
             bit_depth: Some(8),
+            display_size: None,
         })
     }
 

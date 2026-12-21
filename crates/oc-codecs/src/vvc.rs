@@ -42,6 +42,7 @@ impl Codec for Vvc {
                 length_size: 4,
                 parameter_sets: Vec::new(),
                 bit_depth: None,
+                display_size: None,
             });
         }
         if oc_vvc::nal::starts_annex_b(extradata) {
@@ -68,6 +69,7 @@ impl Codec for Vvc {
                 length_size: 4,
                 parameter_sets,
                 bit_depth,
+                display_size: None,
             });
         }
         Err("vvcC extradata parsing not implemented; use in-band Annex-B parameter sets".to_string())

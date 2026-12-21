@@ -100,6 +100,10 @@ pub struct Config {
     pub parameter_sets: Vec<Vec<u8>>,
     /// Luma bit depth parsed out of the parameter sets, when available.
     pub bit_depth: Option<u8>,
+    /// Visible (cropped) picture size parsed out of the parameter sets.  A
+    /// decoder that reports this up front lets a player negotiate the display
+    /// size before the first frame instead of renegotiating on a stream change.
+    pub display_size: Option<(u32, u32)>,
 }
 
 /// One decoder instance for one stream.

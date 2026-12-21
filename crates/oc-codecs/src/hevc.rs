@@ -153,10 +153,23 @@ fn config_of(length_size: usize, parameter_sets: Vec<Vec<u8>>) -> Config {
             None
         }
     });
+    let display_size = parameter_sets.iter().find_map(|nal| {
+        if nal_type(nal) == Some(33) {
+            oc_hevc::param::Sps::parse_nal(nal)
+                .ok()
+                .map(|sps| {
+                    let (width, height) = sps.crop_window();
+                    (width, height)
+                })
+        } else {
+            None
+        }
+    });
     Config {
         length_size,
         parameter_sets,
         bit_depth,
+        display_size,
     }
 }
 
