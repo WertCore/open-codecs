@@ -56,11 +56,17 @@ pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
         std::slice::from_raw_parts_mut(ptr, n * n)
     };
 
+    if n == 4 {
+        idct4_add(coeffs, bit_depth, dst);
+        return;
+    }
+
     #[cfg(target_arch = "x86_64")]
     {
         // The SIMD path works on eight 32 bit lanes, so only 8, 16 and 32
-        // point transforms qualify; 4 point blocks keep the scalar path.
-        if n >= 8 && std::is_x86_feature_detected!("avx2") {
+        // point transforms qualify; 4 point blocks use the specialised path
+        // above.
+        if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the feature was checked above.
             unsafe {
                 idct_add_avx2(coeffs, n, fact, bit_depth, g, dst);
@@ -70,6 +76,37 @@ pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
     }
 
     idct_add_scalar(coeffs, n, fact, bit_depth, g, dst);
+}
+
+/// 4x4 inverse DCT, the most common transform block size.  The 4 point basis
+/// is DCT32 rows 0, 8, 16 and 24; the loops are unrolled and the coefficients
+/// are read once, which removes the bounds checks and index arithmetic of the
+/// generic path.
+fn idct4_add(coeffs: &[i32], bit_depth: u32, dst: &mut [i32]) {
+    // Rows 0, 8, 16, 24 of the 32 point basis.
+    const B: [[i32; 4]; 4] = [
+        [64, 64, 64, 64],
+        [83, 36, -36, -83],
+        [64, -64, -64, 64],
+        [36, -83, 83, -36],
+    ];
+    let mut g = [0i32; 16];
+    for c in 0..4 {
+        let (c0, c1, c2, c3) = (coeffs[c], coeffs[c + 4], coeffs[c + 8], coeffs[c + 12]);
+        for i in 0..4 {
+            let sum = B[0][i] * c0 + B[1][i] * c1 + B[2][i] * c2 + B[3][i] * c3;
+            g[i * 4 + c] = ((sum + 64) >> 7).clamp(-32768, 32767);
+        }
+    }
+    let post_shift = 20 - bit_depth as i32;
+    let rnd = 1i32 << (post_shift - 1);
+    for y in 0..4 {
+        let (g0, g1, g2, g3) = (g[y * 4], g[y * 4 + 1], g[y * 4 + 2], g[y * 4 + 3]);
+        for i in 0..4 {
+            let sum = B[0][i] * g0 + B[1][i] * g1 + B[2][i] * g2 + B[3][i] * g3;
+            dst[y * 4 + i] += (sum + rnd) >> post_shift;
+        }
+    }
 }
 
 fn idct_add_scalar(
