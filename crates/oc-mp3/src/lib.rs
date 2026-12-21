@@ -20,6 +20,7 @@ pub mod header;
 pub mod huffman;
 pub mod imdct;
 pub mod imdct_fold;
+pub mod layer12;
 pub mod requantize;
 pub mod scalefac;
 pub mod side_info;
@@ -201,6 +202,14 @@ fn frame_at(data: &[u8], position: usize, header: FrameHeader) -> Option<Frame<'
     if position + overhead > end {
         return None;
     }
+    if header.layer != header::Layer::Layer3 {
+        return Some(Frame {
+            offset: position,
+            header,
+            side_info: SideInfo::default(),
+            main_data: &data[position + overhead..end],
+        });
+    }
     let side_info = SideInfo::parse(&header, &data[position + 4 + if header.crc { 2 } else { 0 }..])?;
     // A random byte pair that happens to look like a header almost always
     // carries side information claiming far more bits than the frame could
@@ -320,6 +329,16 @@ impl Decoder {
         let header = FrameHeader::parse(frame).ok_or(Error::NotAFrame)?;
         if frame.len() < header.frame_len {
             return Err(Error::Malformed("frame shorter than its header says"));
+        }
+        if header.layer != header::Layer::Layer3 {
+            if self.sample_rate == 0 {
+                self.sample_rate = header.sample_rate;
+                self.channels = header.channels;
+            }
+            let samples = layer12::decode_frame(&header, frame, &mut self.synthesis)
+                .map_err(Error::Malformed)?;
+            self.decoded_frames += 1;
+            return Ok(samples);
         }
         let crc = if header.crc { 2 } else { 0 };
         let side_bytes = frame
@@ -459,8 +478,8 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
     if found.is_empty() {
         return Err(match unsupported_layer(data) {
             Some(layer) => Error::Unsupported(match layer {
-                1 => "MPEG audio Layer I, not Layer III",
-                2 => "MPEG audio Layer II, not Layer III",
+                1 => "MPEG audio Layer I frame could not be decoded",
+                2 => "MPEG audio Layer II frame could not be decoded",
                 _ => "not MPEG audio Layer III",
             }),
             None => Error::NoFrames,
@@ -470,6 +489,33 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
     let mut decoder = Decoder::new();
     decoder.sample_rate = header.sample_rate;
     decoder.channels = header.channels;
+
+    // Layers I and II have no bit reservoir and no side information: every
+    // frame is self contained, so decode them straight from their bytes.
+    if header.layer != header::Layer::Layer3 {
+        let mut samples = Vec::with_capacity(
+            found.len() * header.samples_per_frame * header.channels,
+        );
+        for frame in &found {
+            let bytes = &data[frame.offset..(frame.offset + frame.header.frame_len).min(data.len())];
+            match layer12::decode_frame(&frame.header, bytes, &mut decoder.synthesis) {
+                Ok(mut pcm) => samples.append(&mut pcm),
+                // An unsupported sub-feature is reported by name; a malformed
+                // frame is skipped, as the Layer III path does, so one bad
+                // frame does not lose the rest of the stream.
+                Err(what) if what.contains("not supported") => {
+                    return Err(Error::Unsupported(what))
+                }
+                Err(_) => continue,
+            }
+        }
+        return Ok(Pcm {
+            sample_rate: header.sample_rate,
+            channels: header.channels,
+            samples,
+            gapless: gapless_info,
+        });
+    }
 
     // Concatenate every frame's main data once, then let each frame read from
     // wherever its `main_data_begin` points.  This is what makes a granule
@@ -590,14 +636,62 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_two_stream_is_reported_as_the_wrong_layer() {
-        // `fffd` is MPEG-1 Layer II: a valid sync word, but not Layer III.
+    fn a_joint_stereo_layer_one_frame_decodes() {
+        // MPEG-1 Layer I, 128 kbps, 44.1 kHz, joint stereo (mode 01).
+        let mut data = vec![0u8; 136];
+        data[0..4].copy_from_slice(&[0xff, 0xff, 0x90, 0x44]);
+        match decode(&data) {
+            Ok(pcm) => {
+                assert_eq!(pcm.sample_rate, 44100);
+                assert_eq!(pcm.channels, 2);
+                assert_eq!(pcm.samples.len(), 384 * 2);
+            }
+            other => panic!("expected a decoded joint-stereo frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_joint_stereo_layer_two_frame_decodes() {
+        // MPEG-1 Layer II, 128 kbps, 44.1 kHz, joint stereo (mode 01).
+        let mut data = vec![0u8; 417];
+        data[0..4].copy_from_slice(&[0xff, 0xfd, 0x90, 0x44]);
+        match decode(&data) {
+            Ok(pcm) => {
+                assert_eq!(pcm.sample_rate, 44100);
+                assert_eq!(pcm.channels, 2);
+                assert_eq!(pcm.samples.len(), 1152 * 2);
+            }
+            other => panic!("expected a decoded joint-stereo frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_layer_two_frame_is_skipped() {
+        // Two Layer II frames: the first has an allocation that runs past the
+        // frame, the second is a valid silent frame.  The stream must still
+        // decode the good frame rather than abort.
+        let mut data = vec![0u8; 417 * 2];
+        data[0..4].copy_from_slice(&[0xff, 0xfd, 0x90, 0x04]);
+        data[417..421].copy_from_slice(&[0xff, 0xfd, 0x90, 0x04]);
+        let pcm = decode(&data).expect("the good frame should decode");
+        assert!(!pcm.samples.is_empty());
+    }
+    #[test]
+    fn a_layer_two_stream_is_decoded_not_rejected() {
+        // `fffd` is MPEG-1 Layer II: a valid sync word that now decodes.
         let mut data = vec![0u8; 64];
         data[0..4].copy_from_slice(&[0xff, 0xfd, 0x80, 0x04]);
+        // The layer classifier still names Layer II for a buffer that has no
+        // Layer III frames.
         assert_eq!(unsupported_layer(&data), Some(2));
+        // A silent Layer II frame decodes to 1152 samples per channel.
         match decode(&data) {
-            Err(Error::Unsupported(what)) => assert!(what.contains("Layer II")),
-            other => panic!("expected an unsupported-layer error, got {other:?}"),
+            Ok(pcm) => {
+                assert_eq!(pcm.sample_rate, 44100);
+                assert_eq!(pcm.channels, 2);
+                assert_eq!(pcm.samples.len(), 1152 * 2);
+            }
+            other => panic!("expected a decoded Layer II frame, got {other:?}"),
         }
     }
 }

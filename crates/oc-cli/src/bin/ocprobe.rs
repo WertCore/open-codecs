@@ -129,6 +129,68 @@ fn scan_samples(
     Ok((histogram, types, sizes, sync_every))
 }
 
+fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
+    let data = std::fs::read(path)?;
+    let mut position = oc_mp3::skip_id3v2(&data);
+    let mut frames = 0usize;
+    let mut first: Option<oc_mp3::header::FrameHeader> = None;
+    let mut total_bytes = 0usize;
+    while position + 4 <= data.len() {
+        let Some(frame) = oc_mp3::next_frame(&data, position) else {
+            break;
+        };
+        if first.is_none() {
+            first = Some(frame.header);
+        }
+        frames += 1;
+        total_bytes += frame.header.frame_len;
+        position = frame.offset + frame.header.frame_len;
+    }
+    let Some(header) = first else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not an MP4, Matroska or MPEG audio file",
+        ));
+    };
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
+    println!();
+    println!("=== MPEG AUDIO ===");
+    field("layer", &format!("Layer {}", header.layer.number()));
+    field(
+        "version",
+        match header.version {
+            oc_mp3::header::Version::Mpeg1 => "MPEG-1",
+            oc_mp3::header::Version::Mpeg2 => "MPEG-2",
+            oc_mp3::header::Version::Mpeg25 => "MPEG-2.5",
+        },
+    );
+    field("bitrate", &format!("{} kbps", header.bitrate_kbps));
+    field("sample rate", &format!("{} Hz", header.sample_rate));
+    field("channels", &header.channels.to_string());
+    field(
+        "mode",
+        match header.mode {
+            oc_mp3::header::ChannelMode::Stereo => "stereo",
+            oc_mp3::header::ChannelMode::JointStereo => "joint stereo",
+            oc_mp3::header::ChannelMode::DualChannel => "dual channel",
+            oc_mp3::header::ChannelMode::Mono => "mono",
+        },
+    );
+    field("frames", &frames.to_string());
+    field("samples per frame", &header.samples_per_frame.to_string());
+    field(
+        "duration",
+        &format!(
+            "{:.3} s",
+            (frames * header.samples_per_frame) as f64 / header.sample_rate as f64
+        ),
+    );
+    field("audio bytes", &format!("{} ({})", total_bytes, human(total_bytes as u64)));
+    Ok(())
+}
+
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
     {
         use std::io::Read;
@@ -137,6 +199,15 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             if f.read_exact(&mut head).is_ok() && oc_mkv::is_mkv(&head) {
                 return probe_mkv(path);
             }
+        }
+    }
+    // A raw MPEG audio stream (Layer I, II or III) has no container: look
+    // for a frame header before giving up on the MP4 reader.
+    {
+        let data = std::fs::read(path)?;
+        let start = oc_mp3::skip_id3v2(&data);
+        if oc_mp3::next_frame(&data, start).is_some() {
+            return probe_mpeg_audio(path);
         }
     }
     let movie = oc_mp4::open(path)?;
