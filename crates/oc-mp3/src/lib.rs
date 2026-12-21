@@ -500,8 +500,12 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
             let bytes = &data[frame.offset..(frame.offset + frame.header.frame_len).min(data.len())];
             match layer12::decode_frame(&frame.header, bytes, &mut decoder.synthesis) {
                 Ok(mut pcm) => samples.append(&mut pcm),
-                // A malformed frame is skipped, as the Layer III path does,
-                // so one bad frame does not lose the rest of the stream.
+                // An unsupported sub-feature is reported by name; a malformed
+                // frame is skipped, as the Layer III path does, so one bad
+                // frame does not lose the rest of the stream.
+                Err(what) if what.contains("not supported") => {
+                    return Err(Error::Unsupported(what))
+                }
                 Err(_) => continue,
             }
         }
@@ -631,6 +635,39 @@ mod tests {
         assert!(matches!(decode(&[]), Err(Error::NoFrames)));
     }
 
+    #[test]
+    fn a_joint_stereo_layer_one_frame_is_rejected_by_name() {
+        // MPEG-1 Layer I, 128 kbps, 44.1 kHz, joint stereo (mode 01).
+        let mut data = vec![0u8; 136];
+        data[0..4].copy_from_slice(&[0xff, 0xff, 0x90, 0x44]);
+        match decode(&data) {
+            Err(Error::Unsupported(what)) => assert!(what.contains("joint stereo")),
+            other => panic!("expected a joint-stereo rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_joint_stereo_layer_two_frame_is_rejected_by_name() {
+        // MPEG-1 Layer II, 128 kbps, 44.1 kHz, joint stereo (mode 01).
+        let mut data = vec![0u8; 417];
+        data[0..4].copy_from_slice(&[0xff, 0xfd, 0x90, 0x44]);
+        match decode(&data) {
+            Err(Error::Unsupported(what)) => assert!(what.contains("joint stereo")),
+            other => panic!("expected a joint-stereo rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_layer_two_frame_is_skipped() {
+        // Two Layer II frames: the first has an allocation that runs past the
+        // frame, the second is a valid silent frame.  The stream must still
+        // decode the good frame rather than abort.
+        let mut data = vec![0u8; 417 * 2];
+        data[0..4].copy_from_slice(&[0xff, 0xfd, 0x90, 0x04]);
+        data[417..421].copy_from_slice(&[0xff, 0xfd, 0x90, 0x04]);
+        let pcm = decode(&data).expect("the good frame should decode");
+        assert!(!pcm.samples.is_empty());
+    }
     #[test]
     fn a_layer_two_stream_is_decoded_not_rejected() {
         // `fffd` is MPEG-1 Layer II: a valid sync word that now decodes.
