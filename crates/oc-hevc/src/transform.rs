@@ -45,8 +45,16 @@ pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
     debug_assert!(n == 4 || n == 8 || n == 16 || n == 32);
     let log2 = n.trailing_zeros();
     let fact = 1usize << (5 - log2);
-    let mut g_buf = [0i32; 1024];
-    let g = &mut g_buf[..n * n];
+    // The vertical pass writes every entry of g before the horizontal pass
+    // reads it, so the buffer needs no initialisation: zeroing 4 KB per
+    // transform block cost more than the transform itself.
+    let mut g_buf = std::mem::MaybeUninit::<[i32; 32 * 32]>::uninit();
+    // SAFETY: every entry of the first n*n elements is written by the
+    // vertical pass before the horizontal pass reads them.
+    let g: &mut [i32] = unsafe {
+        let ptr = g_buf.as_mut_ptr() as *mut i32;
+        std::slice::from_raw_parts_mut(ptr, n * n)
+    };
 
     #[cfg(target_arch = "x86_64")]
     {

@@ -6,9 +6,18 @@
 
 use crate::error::{Error, Result};
 
+#[cfg(feature = "debug-traces")]
 fn trace_cabac() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| crate::trace::enabled("OC_CABAC"))
+}
+
+/// Release builds have no tracing: the check folds away completely instead of
+/// doing a OnceLock load on every bin.
+#[cfg(not(feature = "debug-traces"))]
+#[inline(always)]
+fn trace_cabac() -> bool {
+    false
 }
 
 /// rangeTabLPS: next range for the least probable symbol (H.265 table 9-44).
@@ -154,13 +163,18 @@ impl<'a> CabacDecoder<'a> {
         self.overread = 0;
     }
 
+    /// One bit from the stream, MSB first.  The bounds check is on the byte
+    /// index rather than the bit index, and the byte is read once.
+    #[inline(always)]
     fn read_bit(&mut self) -> u32 {
-        if self.bit_pos >= self.data.len() * 8 {
+        let byte_index = self.bit_pos >> 3;
+        if byte_index >= self.data.len() {
             self.overread += 1;
             self.bit_pos += 1;
             return 0;
         }
-        let byte = self.data[self.bit_pos >> 3];
+        // SAFETY: byte_index < data.len() checked above.
+        let byte = unsafe { *self.data.get_unchecked(byte_index) };
         let shift = 7 - (self.bit_pos & 7);
         self.bit_pos += 1;
         ((byte >> shift) & 1) as u32
@@ -182,6 +196,7 @@ impl<'a> CabacDecoder<'a> {
         value
     }
 
+    #[inline(always)]
     fn renormalize(&mut self) {
         while self.range < 256 {
             self.range <<= 1;

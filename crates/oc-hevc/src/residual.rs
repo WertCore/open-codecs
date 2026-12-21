@@ -264,9 +264,12 @@ fn abs_level_remaining(cabac: &mut CabacDecoder, rice: u32) -> Result<i32> {
 }
 
 /// Everything the residual decoder learned about one transform block.
+///
+/// The dequantized coefficients are written into the caller's scratch buffer
+/// (raster order, n*n entries) instead of being returned in a fresh
+/// allocation: a transform block is decoded millions of times per second and
+/// the per-block heap traffic dominated the residual stage.
 pub struct Residual {
-    /// Dequantized coefficients in raster order.
-    pub coeffs: Vec<i32>,
     pub transform_skip: bool,
     /// True when no coefficient was coded, so no transform has to run.
     pub empty: bool,
@@ -288,6 +291,7 @@ pub fn decode(
     qp: i32,
     transquant_bypass: bool,
     scaling: Option<&[u8]>,
+    coeffs: &mut [i32; 1024],
 ) -> Result<Residual> {
     let bit_depth = if cidx == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
     let n = 1usize << log2_size;
@@ -349,7 +353,9 @@ pub fn decode(
     // groups and 1024 coefficients always fit.  These used to be heap
     // allocated per transform block.
     let mut sig_group = [false; 64];
-    let mut coeffs = [0i32; 1024];
+    // Only the block's own samples are cleared; the rest of the scratch is
+    // never read.
+    coeffs[..n * n].fill(0);
     let mut greater1_ctx = 1usize;
     let mut any = false;
     let mut positions = [0usize; 16];
@@ -548,9 +554,6 @@ pub fn decode(
     }
 
     Ok(Residual {
-        // An empty block needs no coefficient buffer at all, which matters
-        // because most transform blocks in a low bitrate stream are empty.
-        coeffs: if any { Vec::from(&coeffs[..n * n]) } else { Vec::new() },
         transform_skip,
         empty: !any,
     })

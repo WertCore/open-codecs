@@ -777,8 +777,9 @@ fn mc_plane(
     chroma: bool,
     sub_w: usize,
     sub_h: usize,
-) -> Vec<i32> {
-    let mut out = vec![0i32; w * h];
+    out: &mut [i32],
+    tmp: &mut [i32],
+) {
     let shift3 = (14 - bd).max(2);
     let shift1 = (bd - 8).min(4);
     #[cfg(target_arch = "x86_64")]
@@ -831,12 +832,11 @@ fn mc_plane(
                 x += 1;
             }
         }
-        return out;
+        return;
     }
     let (eb, _ea) = (before[xf], after[xf]);
     let (tb, ta) = (before[yf], after[yf]);
     let hh = tb + h + ta;
-    let mut tmp = vec![0i32; w * hh];
     let ht = &taps[xf];
     for r in 0..hh {
         let sy = (yi + r as isize - tb as isize).clamp(0, plane.height as isize - 1);
@@ -869,11 +869,29 @@ fn mc_plane(
                 plane.get_clamped(xi + x as isize, sy) as i32
             } else {
                 let sx = xi + x as isize - eb as isize;
-                let mut acc = 0i32;
-                for k in 0..nh {
-                    acc += ht[k] * plane.get_clamped(sx + k as isize, sy) as i32;
+                // Fast path: the whole tap window is inside the plane, so
+                // the per-tap clamping and bounds checks are not needed.
+                let row = sy as usize * plane.width;
+                let inside = sx >= 0 && sx + (nh as isize - 1) < plane.width as isize;
+                if inside {
+                    let base = row + sx as usize;
+                    let mut acc = 0i32;
+                    // SAFETY: the window was checked against the plane width
+                    // and sy is clamped to the plane height above.
+                    unsafe {
+                        let data = plane.data.as_ptr().add(base);
+                        for k in 0..nh {
+                            acc += ht[k] * *data.add(k) as i32;
+                        }
+                    }
+                    acc >> shift1
+                } else {
+                    let mut acc = 0i32;
+                    for k in 0..nh {
+                        acc += ht[k] * plane.get_clamped(sx + k as isize, sy) as i32;
+                    }
+                    acc >> shift1
                 }
-                acc >> shift1
             };
             tmp[r * w + x] = v;
             x += 1;
@@ -911,14 +929,52 @@ fn mc_plane(
             x += 1;
         }
     }
-    out
 }
 
 /// Prediction samples of one picture unit, one buffer per colour component.
+///
+/// The buffers are reused across prediction units: a 64x64 luma block is the
+/// largest, so the fixed arrays always fit and a prediction unit costs no
+/// allocation.
 pub struct Pred {
     pub w: [usize; 3],
     pub h: [usize; 3],
     pub data: [Vec<u16>; 3],
+}
+
+/// Scratch buffers reused by [predict] across prediction units.
+///
+/// The buffers are boxed so the struct itself is a couple of pointers: the
+/// decoder moves it out and back around each prediction unit and a 36 KB
+/// move per call would cost more than the prediction.
+pub struct Scratch {
+    src: Box<[[i32; 4096]; 2]>,
+    tmp: Box<[i32; 64 * 71]>,
+}
+
+impl Scratch {
+    pub fn new() -> Scratch {
+        Scratch {
+            src: Box::new([[0; 4096]; 2]),
+            tmp: Box::new([0; 64 * 71]),
+        }
+    }
+}
+
+impl Default for Scratch {
+    fn default() -> Scratch {
+        Scratch::new()
+    }
+}
+
+impl Default for Pred {
+    fn default() -> Pred {
+        Pred {
+            w: [0; 3],
+            h: [0; 3],
+            data: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
 }
 
 /// Generates the prediction samples of one prediction unit (8.5.3.3).
@@ -934,18 +990,23 @@ pub fn predict(
     npbw: usize,
     npbh: usize,
     vi: &Motion,
-) -> Pred {
+    pred: &mut Pred,
+    scratch: &mut Scratch,
+) {
     let weighted = match slice_type {
         SliceType::P => pps.weighted_pred,
         SliceType::B => pps.weighted_bipred,
         SliceType::I => false,
     };
     let (sub_w, sub_h) = crate::picture::Picture::subsampling(sps.chroma_format_idc);
-    let mut pred = Pred {
-        w: [npbw, npbw / sub_w, npbw / sub_w],
-        h: [npbh, npbh / sub_h, npbh / sub_h],
-        data: [Vec::new(), Vec::new(), Vec::new()],
-    };
+    pred.w = [npbw, npbw / sub_w, npbw / sub_w];
+    pred.h = [npbh, npbh / sub_h, npbh / sub_h];
+    for c in 0..3 {
+        let n = pred.w[c] * pred.h[c];
+        if pred.data[c].len() < n {
+            pred.data[c].resize(n, 0);
+        }
+    }
     if crate::trace::enabled("OC_MCTRACE") {
         for l in 0..2 {
             if vi.used[l] {
@@ -961,7 +1022,7 @@ pub fn predict(
     for c in 0..3 {
         let bd = if c == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
         let (w, h) = (pred.w[c], pred.h[c]);
-        let mut src: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+        let n = w * h;
         for l in 0..2 {
             if !vi.used[l] {
                 continue;
@@ -970,8 +1031,10 @@ pub fn predict(
             match ctx.ref_picture(l, idx) {
                 Some(pic) => {
                     let plane = if c == 0 { &pic.y } else if c == 1 { &pic.u } else { &pic.v };
-                    src[l] = mc_plane(plane, bd, xp, yp, w, h, vi.mv[l], c != 0, sub_w, sub_h);
+                    let (src, tmp) = (&mut scratch.src[l][..n], &mut scratch.tmp[..]);
+                    mc_plane(plane, bd, xp, yp, w, h, vi.mv[l], c != 0, sub_w, sub_h, src, tmp);
                     if c == 0 && xp == 0 && yp == 0 && crate::trace::enabled("OC_MCPRED") {
+                        let src = &scratch.src[l][..n];
                         for yy in 0..h {
                             eprintln!(
                                 "MCSRC l{} {:?} mv {:?} row {} src {:?} ref {:?}",
@@ -979,13 +1042,16 @@ pub fn predict(
                                 (xp, yp, w, h),
                                 vi.mv[l],
                                 yy,
-                                &src[l][yy * w..yy * w + w],
+                                &src[yy * w..yy * w + w],
                                 (0..w).map(|i| plane.get(xp + i, yp + yy)).collect::<Vec<_>>()
                             );
                         }
                     }
                 }
-                None => src[l] = vec![(1i32 << (bd - 1)) << (14 - bd).max(2); w * h],
+                None => {
+                    let fill = (1i32 << (bd - 1)) << (14 - bd).max(2);
+                    scratch.src[l][..n].fill(fill);
+                }
             }
         }
         let shift1 = (14 - bd).max(2);
@@ -999,10 +1065,12 @@ pub fn predict(
         // Derived offsets from 7.4.7.3 are already scaled by
         // 1 << (bd - 8) in the parser, so both paths below consume
         // them directly (no per-path offset shift).
-        let mut data = vec![0u16; w * h];
-        for i in 0..w * h {
+        let src0 = &scratch.src[0][..n];
+        let src1 = &scratch.src[1][..n];
+        let data = &mut pred.data[c][..n];
+        for i in 0..n {
             let v = if vi.used[0] && vi.used[1] {
-                let (a, b) = (src[0][i], src[1][i]);
+                let (a, b) = (src0[i], src1[i]);
                 if !weighted {
                     let shift2 = (15 - bd).max(3);
                     let off = 1i32 << (shift2 - 1);
@@ -1014,7 +1082,7 @@ pub fn predict(
                 }
             } else {
                 let l = if vi.used[0] { 0 } else { 1 };
-                let a = src[l][i];
+                let a = if l == 0 { src0[i] } else { src1[i] };
                 if !weighted {
                     let off = 1i32 << (shift1 - 1);
                     clip3(0, max, (a + off) >> shift1)
@@ -1025,9 +1093,7 @@ pub fn predict(
             };
             data[i] = v as u16;
         }
-        pred.data[c] = data;
     }
-    pred
 }
 
 /// Single-list weighted combination (8.5.3.7.2): the derived offset
@@ -1224,10 +1290,15 @@ mod tests {
                     [0, 4],
                 ] {
                     for &(xp, yp) in &[(8usize, 8usize), (0, 0), (20, 18)] {
-                        let got = mc_plane(&plane, bd, xp, yp, 20, 16, mv, chroma, sw, sh);
+                        let mut got = [0i32; 20 * 16];
+                        let mut tmp = [0i32; 64 * 71];
+                        mc_plane(
+                            &plane, bd, xp, yp, 20, 16, mv, chroma, sw, sh, &mut got, &mut tmp,
+                        );
                         let want = mc_ref(&plane, bd, xp, yp, 20, 16, mv, chroma, sw, sh);
                         assert_eq!(
-                            got, want,
+                            got.as_slice(),
+                            want.as_slice(),
                             "bd={bd} chroma={chroma} mv={mv:?} at ({xp},{yp})"
                         );
                     }
