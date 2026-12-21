@@ -289,8 +289,9 @@ DirectShow half still installs per user without admin.
   resynchronisation, and LAME/Xing gapless trimming. Bit exact vs FFmpeg on a
   synthetic matrix and on the corpus. Layer I and Layer II are decoded too:
   Layer II is bit-exact to f32 rounding on the corpus MP2 stream; Layer I plain
-  stereo decodes and correlates 0.91 with FFmpeg on the ISO Layer I test vector
-  (not yet bit-exact). Joint stereo is rejected by name for both layers.
+  stereo matches FFmpeg mp1float on the ISO Layer I test vector (correlation
+  1.000000, max diff 3.27e-5, f32 rounding). Joint stereo is rejected by name
+  for both layers.
 * `crates/oc-heif` — HEIF/HEIC still reader (`hvc1`/`hev1`, `av01`, `unci`
   incl. zlib/deflate generic compression, `grid`, `iden`, auxiliary alpha;
   `irot`, `imir`, `clap`) built on `oc-hevc`/`oc-av1`, with a from-scratch PNG
