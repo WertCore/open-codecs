@@ -856,7 +856,15 @@ fn decode_slice(
         let y = (addr / wctb) * ctb;
         // Mark the CTB before decoding it so neighbours decoded later can
         // tell whether they belong to this slice segment.
-        d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| info.slice_id[i] = slice_id);
+        let tile_id = if pps.tiles_enabled {
+            pps.tile_of(wctb as u32, &column_bd, &row_bd, addr as u32)
+        } else {
+            0
+        };
+        d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| {
+            info.slice_id[i] = slice_id;
+            info.tile_id[i] = tile_id;
+        });
         // Tiles start their own CABAC substream at the first row of the tile,
         // with fresh contexts (H.265 9.3.1). A segment may hold several whole
         // tiles; the entry points cover the tiles after the one holding
@@ -882,6 +890,10 @@ fn decode_slice(
                 let at = to_rbsp(&start);
                 d.cabac = CabacDecoder::new(&rbsp[at.min(rbsp.len() - 1)..]);
                 d.models = init_contexts(init_type, slice_qp);
+                // A tile starts a fresh context: the quantization group
+                // predictor restarts from the slice QP (H.265 8.6.1.2).
+                d.first_qp_group = true;
+                d.last_qpy = slice_qp;
                 if crate::trace::enabled("OC_CTU") {
                     eprintln!("TILE {} slot {} start {} rbsp {}", tile, slot, start, at);
                 }

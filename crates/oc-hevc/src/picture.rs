@@ -112,6 +112,9 @@ pub struct PicInfo {
     /// Slice segment each cell belongs to.  Neighbouring samples from a
     /// different slice are unavailable for prediction (H.265 8.4.2).
     pub slice_id: Vec<u32>,
+    /// Tile each cell belongs to.  Neighbouring samples from a different
+    /// tile are unavailable for prediction (H.265 6.4.1 / 8.4.2).
+    pub tile_id: Vec<u32>,
 }
 
 impl PicInfo {
@@ -140,6 +143,7 @@ impl PicInfo {
             bypass: vec![0; n],
             pcm: vec![0; n],
             slice_id: vec![u32::MAX; n],
+            tile_id: vec![u32::MAX; n],
         }
     }
 

@@ -76,12 +76,15 @@ fn build_border(
     };
     let curr_addr = z_addr((x << sx) >> log2_min_tb, (y << sy) >> log2_min_tb);
     let curr_slice = pic.info.slice_id[pic.info.index(x << sx, y << sy)];
+    let curr_tile = pic.info.tile_id[pic.info.index(x << sx, y << sy)];
     let avail_at = |nx: usize, ny: usize| -> bool {
         if nx >= pw || ny >= ph {
             return false;
         }
         let (lx, ly) = (nx << sx, ny << sy);
-        pic.info.slice_id[pic.info.index(lx, ly)] == curr_slice
+        let idx = pic.info.index(lx, ly);
+        pic.info.slice_id[idx] == curr_slice
+            && pic.info.tile_id[idx] == curr_tile
             && z_addr(lx / tb, ly / tb) <= curr_addr
     };
 
