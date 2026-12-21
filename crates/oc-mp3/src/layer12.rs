@@ -230,7 +230,7 @@ fn decode_layer1(
                 // s''' is the fractional value signed / 2^(nb-1), and the standard
                 // requantises it as s'' = s''' * 2^(-nb+1), so the scale on the
                 // integer code is 2^(2 - 2*nb).
-                let value = signed as f64 * 2.0f64.powi(2 - 2 * bits as i32) * factors[ch][sb];
+                let value = signed as f64 * 2.0f64.powi(1 - bits as i32) * factors[ch][sb];
                 subband[ch][sb * 12 + slot] = value;
             }
         }
