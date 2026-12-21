@@ -98,13 +98,28 @@ impl Synthesis {
     }
 
     /// Turn 576 subband samples (32 subbands of 18) into 576 PCM samples.
+    /// This is the Layer III shape; Layers I and II use [`process_slots`].
     pub fn process(&mut self, subband: &[f64; 576], out: &mut [f64; 576]) {
+        self.process_slots(subband, 18, out);
+    }
+
+    /// Turn `slots` time slots of 32 subband samples into `slots * 32` PCM
+    /// samples.  `subband` is laid out as the standard's `S`: 32 subbands of
+    /// `slots` samples each, so `subband[band * slots + time]`.  Layer I uses
+    /// 12 slots (384 samples), Layer II 36 for MPEG-1 and 18 for MPEG-2/2.5,
+    /// Layer III 18.
+    ///
+    /// `subband` must hold at least `32 * slots` values and `out` at least
+    /// `32 * slots`; the caller sizes its buffers, so this never allocates.
+    pub fn process_slots(&mut self, subband: &[f64], slots: usize, out: &mut [f64]) {
+        debug_assert!(subband.len() >= 32 * slots);
+        debug_assert!(out.len() >= 32 * slots);
         let tables = tables();
-        for time in 0..18 {
+        let mut slot = [0.0f64; 32];
+        for time in 0..slots {
             // Gather one time slot: the 32 subbands all at the same instant.
-            let mut slot = [0.0f64; 32];
             for (band, value) in slot.iter_mut().enumerate() {
-                *value = subband[band * 18 + time];
+                *value = subband[band * slots + time];
             }
             self.slot(&slot, &mut out[time * 32..time * 32 + 32], tables);
         }
