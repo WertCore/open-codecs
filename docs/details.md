@@ -242,9 +242,19 @@ Media Foundation enumerates video decoders from
 
 ```
 powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # self-elevates
-regsvr32 /s target\release\oc_mft.dll # or manually, from an elevated prompt
-regsvr32 /s /u target\release\oc_mft.dll
+regsvr32 /s "%ProgramFiles%\open-codecs\bin\oc_mft.dll" # or manually, elevated
+regsvr32 /s /u "%ProgramFiles%\open-codecs\bin\oc_mft.dll"
 ```
+
+The elevated install copies `oc_mft.dll` into
+`%ProgramFiles%\open-codecs\bin` and registers that copy. The DLL must not
+stay under `%LOCALAPPDATA%`: the modern Media Player runs in an AppContainer,
+which cannot traverse a user profile, so the registered path was unloadable
+even though the registry entry was correct. Program Files grants
+`ALL APPLICATION PACKAGES` read/traverse, and the installer adds explicit
+ACEs for both `S-1-15-2-1` and `S-1-15-2-2`. It also unregisters an older
+user-profile copy before registering the machine-wide one, so the player
+never sees two entries for the same transform.
 
 The transform is registered with `MFTRegister` in the
 `MFT_CATEGORY_VIDEO_DECODER` category, so Media Player, Films & TV, Photos
