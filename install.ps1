@@ -159,7 +159,7 @@ $dshowRegistered = $false
 if (Test-Path -LiteralPath $dshowDll) {
 Write-Host 'Registering the DirectShow decoder filter...'
 $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', $dshowDll) -Wait -PassThru
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s "{0}"' -f $dshowDll) -Wait -PassThru
 $dshowRegistered = $process.ExitCode -eq 0
 if (-not $dshowRegistered) {
 Write-Host "warning: regsvr32 returned $($process.ExitCode); the DirectShow filter may not be registered"
@@ -199,9 +199,9 @@ $acl.AddAccessRule($rule)
 # Older installs registered the copy under %LOCALAPPDATA%; packaged apps
 # cannot load that path, so drop its registration before adding the new one.
 $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
-$null = Start-Process -FilePath $regsvr -ArgumentList @('/s', '/u', $mftDll) -Wait -PassThru
+$null = Start-Process -FilePath $regsvr -ArgumentList ('/s /u "{0}"' -f $mftDll) -Wait -PassThru
 Write-Host 'Registering the Media Foundation decoder transform from Program Files...'
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', $machineMft) -Wait -PassThru
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s "{0}"' -f $machineMft) -Wait -PassThru
 $mftRegistered = $process.ExitCode -eq 0
 if ($mftRegistered) { $mftPath = $machineMft }
 else {

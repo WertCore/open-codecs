@@ -198,7 +198,7 @@ $software.Close()
 # Let the DLL remove every filter mapper entry and class id it created.
 if (Test-Path -LiteralPath $dshowDll) {
 $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', '/u', $dshowDll) -Wait -PassThru
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s /u "{0}"' -f $dshowDll) -Wait -PassThru
 if ($process.ExitCode -ne 0) {
 Write-Host "warning: regsvr32 /u returned $($process.ExitCode)"
 }
@@ -212,7 +212,7 @@ $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
 $recordedPath = if ($null -ne $state -and $state.PSObject.Properties['mftPath']) { [string]$state.mftPath } else { '' }
 $paths = @($machineMft, $mftDll, $recordedPath) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
 foreach ($path in $paths) {
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', '/u', $path) -Wait -PassThru
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s /u "{0}"' -f $path) -Wait -PassThru
 if ($process.ExitCode -ne 0) {
 Write-Host "warning: regsvr32 /u returned $($process.ExitCode); Media Foundation may still list the decoders"
 }
