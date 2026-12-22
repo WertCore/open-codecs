@@ -21,6 +21,15 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"H265"),
         fourcc(b"HVC1"),
         fourcc(b"HEV1"),
+        // MP4 sample entries are lowercase (`hvc1`/`hev1`) and the modern
+        // Media Player queries CodecQuery with the exact subtype of the
+        // sample entry.  Without these the app classifies the stream as
+        // UnsupportedSubtype and offers the Store HEVC codec pack even
+        // though this transform is registered and trusted.
+        fourcc(b"hevc"),
+        fourcc(b"h265"),
+        fourcc(b"hvc1"),
+        fourcc(b"hev1"),
     ],
     extensions: &[".hevc", ".h265", ".265"],
 };

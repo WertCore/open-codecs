@@ -95,6 +95,20 @@ mod tests {
             find_by_fourcc(fourcc(b"HEVC")).map(|codec| codec.info().id),
             Some("hevc")
         );
+        // MP4 sample entries are lowercase; the modern Media Player looks
+        // the registered input subtype up by these exact values.
+        assert_eq!(
+            find_by_fourcc(fourcc(b"hvc1")).map(|codec| codec.info().id),
+            Some("hevc")
+        );
+        assert_eq!(
+            find_by_fourcc(fourcc(b"hev1")).map(|codec| codec.info().id),
+            Some("hevc")
+        );
+        assert_eq!(
+            find_by_fourcc(fourcc(b"HVC1")).map(|codec| codec.info().id),
+            Some("hevc")
+        );
         assert!(find("not-a-codec").is_none());
         assert_eq!(find("av1").map(|codec| codec.info().id), Some("av1"));
         assert_eq!(

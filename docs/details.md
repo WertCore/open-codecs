@@ -270,6 +270,16 @@ or DXVA), it advertises NV12 and P010 only, and its timestamps are
 constant-rate. Applications that require a hardware decoder will still
 reject it.
 
+Windows 11's packaged Media Player asks WinRT `CodecQuery` whether a stream
+is `FullySupported`, and `CodecQuery` classifies a stream by the exact
+compressed subtype of the container's sample entry. MP4 sample entries are
+lowercase (`hvc1`/`hev1`), so the registry input types must include the
+lowercase fourcc variants as well as the uppercase ones: `oc-codecs` lists
+both cases for every codec (HEVC registers `HEVC`, `H265`, `HVC1`, `HEV1`,
+`hevc`, `h265`, `hvc1`, `hev1`). Registering only uppercase made the player
+report `UnsupportedSubtype` and offer the Store HEVC pack even with the
+transform registered and trusted.
+
 
 ## Using the decoder
 
