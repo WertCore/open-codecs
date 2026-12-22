@@ -4,9 +4,10 @@ use crate::cabac::{CabacDecoder, ContextModel};
 use crate::contexts::*;
 use crate::error::{Error, Result};
 use crate::param::{Pps, Sps};
-use crate::transform::dequantize;
+use crate::transform::LEVEL_SCALE;
 
 /// Context coded bin inside a residual block, with an optional trace.
+#[inline(always)]
 fn rc(cabac: &mut CabacDecoder, models: &mut [ContextModel], ctx: usize) -> u32 {
     if crate::trace::enabled("OC_RTRACE") {
         eprint!("ctx {}", ctx);
@@ -243,6 +244,7 @@ pub fn last_sig_ctx(cidx: usize, log2_size: u32, bin: u32) -> usize {
 }
 
 /// Decodes coeff_abs_level_remaining (H.265 9.3.3.2).
+#[inline(always)]
 fn abs_level_remaining(cabac: &mut CabacDecoder, rice: u32) -> Result<i32> {
     let mut prefix = 0u32;
     while cabac.decode_bypass() == 1 {
@@ -296,6 +298,7 @@ pub fn decode(
     let bit_depth = if cidx == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
     let n = 1usize << log2_size;
     let cg_n = n / 4;
+    let coeffs: &mut [i32] = &mut coeffs[..n * n];
 
     let mut transform_skip = false;
     let max_skip_log2 = pps.log2_max_transform_skip_block_size_minus2 + 2;
@@ -355,10 +358,40 @@ pub fn decode(
     let mut sig_group = [false; 64];
     // Only the block's own samples are cleared; the rest of the scratch is
     // never read.
-    coeffs[..n * n].fill(0);
+    coeffs.fill(0);
     let mut greater1_ctx = 1usize;
     let mut any = false;
     let mut positions = [0usize; 16];
+
+    // H.265 8.6.3 dequantisation factors are constant for the whole block
+    // (qp, bit depth and transform size are fixed), so the division by six
+    // and the shift are hoisted out of the coefficient loop.  Without a
+    // scaling list every position uses m = 16 and the whole factor is one
+    // value; with one, only the per-position multiplier varies.
+    let dq_shift = (bit_depth as i32 + log2_size as i32 - 5).max(1);
+    let dq_add = 1i64 << (dq_shift - 1);
+    let dq_q = qp.div_euclid(6);
+    let dq_r = qp.rem_euclid(6) as usize;
+    let dq_base = LEVEL_SCALE[dq_r] as i64;
+    let dq_left = dq_q.max(0);
+    let dq_right = (-dq_q).max(0);
+    let dq_flat = if scaling.is_none() {
+        let s = dq_base * 16;
+        Some(if dq_left > 0 { s << dq_left } else { s >> dq_right })
+    } else {
+        None
+    };
+    let dq_scale = |m: i64| -> i64 {
+        let s = dq_base * m;
+        if dq_left > 0 {
+            s << dq_left
+        } else {
+            s >> dq_right
+        }
+    };
+    let dq = |level: i32, factor: i64| -> i32 {
+        (((level as i64 * factor + dq_add) >> dq_shift).clamp(-32768, 32767)) as i32
+    };
 
     for i in (0..=num_last_subset).rev() {
         let (cx, cy) = (order[i * 16].0 as usize / 4, order[i * 16].1 as usize / 4);
@@ -501,18 +534,57 @@ pub fn decode(
             && !transquant_bypass
             && last_nz as i32 - first_nz as i32 >= 4;
         let sign_count = if sign_hidden { nb - 1 } else { nb };
-        let mut signs = 0u32;
-        for _ in 0..sign_count {
-            signs = (signs << 1) | cabac.decode_bypass();
-        }
+        let signs = cabac.read_bypass_bits(sign_count as u32);
 
         let mut rice = 0u32;
         let mut sum_abs = 0i32;
+        let order_cg = &order[i * 16..i * 16 + 16];
+        // Common case: an ordinary transform block without a scaling list.
+        // Hoisting the branch keeps the per-coefficient path free of the
+        // bypass/scaling checks.
+        if !transquant_bypass {
+            if let Some(factor) = dq_flat {
+                for m in 0..nb {
+                    let pos = positions[m & 15];
+                    let mut level: i32;
+                    if m < 8 {
+                        level = 1 + gt1[m & 7] as i32;
+                        let escape = if Some(m) == first_gt1 { 3 } else { 2 };
+                        if level == escape {
+                            level += abs_level_remaining(cabac, rice)?;
+                            if level > (3 << rice) {
+                                rice = (rice + 1).min(4);
+                            }
+                        }
+                    } else {
+                        level = 1 + abs_level_remaining(cabac, rice)?;
+                        if level > (3 << rice) {
+                            rice = (rice + 1).min(4);
+                        }
+                    }
+                    if sign_hidden {
+                        sum_abs += level;
+                    }
+                    let negative = if sign_hidden && pos == first_nz {
+                        (sum_abs & 1) != 0
+                    } else {
+                        ((signs >> (sign_count.saturating_sub(m + 1))) & 1) != 0
+                    };
+                    if negative {
+                        level = -level;
+                    }
+                    let (x, y) = order_cg[pos & 15];
+                    let dst = (y as usize & (n - 1)) * n + (x as usize & (n - 1));
+                    coeffs[dst] = dq(level, factor);
+                }
+                continue;
+            }
+        }
         for m in 0..nb {
-            let pos = positions[m];
+            let pos = positions[m & 15];
             let mut level: i32;
             if m < 8 {
-                level = 1 + gt1[m] as i32;
+                level = 1 + gt1[m & 7] as i32;
                 let escape = if Some(m) == first_gt1 { 3 } else { 2 };
                 if level == escape {
                     level += abs_level_remaining(cabac, rice)?;
@@ -537,20 +609,18 @@ pub fn decode(
             if negative {
                 level = -level;
             }
-            let (x, y) = order[i * 16 + pos];
-            let dst = y as usize * n + x as usize;
+            let (x, y) = order_cg[pos & 15];
+            let dst = (y as usize & (n - 1)) * n + (x as usize & (n - 1));
             coeffs[dst] = if transquant_bypass {
                 // H.265 8.6.2: with the bypass the coded levels are the
                 // residual coefficients, no scaling is applied.
                 level
             } else {
-                let m = match scaling {
-                    Some(sl) => sl[dst] as i32,
-                    None => 16,
-                };
-                dequantize(level, qp, bit_depth, log2_size, m)
+                dq(level, dq_scale(scaling.unwrap()[dst] as i64))
             };
         }
+    }
+    if any {
     }
 
     Ok(Residual {

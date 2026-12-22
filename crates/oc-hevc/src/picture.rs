@@ -62,6 +62,30 @@ impl Plane {
         let y = y.clamp(0, self.height as isize - 1) as usize;
         self.get(x, y)
     }
+
+    /// Copies the rectangle `[x0, x1) x [y0, y1)` from a plane with the same
+    /// dimensions.  Used to stitch the tiles decoded by worker threads back
+    /// into the picture.
+    pub fn copy_rect_from(&mut self, src: &Plane, x0: usize, y0: usize, x1: usize, y1: usize) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for y in y0..y1 {
+            let base = y * self.width;
+            self.data[base + x0..base + x1].copy_from_slice(&src.data[base + x0..base + x1]);
+        }
+    }
+
+    /// Clears the rectangle `[x0, x1) x [y0, y1)` to zero.
+    pub fn clear_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for y in y0..y1 {
+            let base = y * self.width;
+            self.data[base + x0..base + x1].fill(0);
+        }
+    }
 }
 
 /// Prediction mode of a coding block (H.265 7.4.9.5).
@@ -150,6 +174,88 @@ impl PicInfo {
     #[inline]
     pub fn index(&self, x: usize, y: usize) -> usize {
         (y / 4) * self.width4 + (x / 4)
+    }
+
+    /// Restores the cell rectangle `[x0, x1) x [y0, y1)` (in 4x4 cell units)
+    /// to the state of a fresh `PicInfo`.  A worker picture is reused across
+    /// pictures when tiles are decoded in parallel; stale flags (skip, cbf,
+    /// pcm, bypass, ...) must not survive into the next picture.  Only the
+    /// worker's own tile columns are reset.
+    pub fn reset_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        macro_rules! fill_field {
+            ($field:ident, $value:expr) => {{
+                let value = $value;
+                for yy in y0..y1 {
+                    let base = yy * self.width4;
+                    self.$field[base + x0..base + x1].fill(value);
+                }
+            }};
+        }
+        fill_field!(log2_cb, 0);
+        fill_field!(pred_mode, PRED_INTRA);
+        fill_field!(skip, 0);
+        fill_field!(intra_luma, 1);
+        fill_field!(intra_chroma, 0);
+        fill_field!(intra_chroma_dm, 0);
+        fill_field!(cbf_luma, 0);
+        fill_field!(cbf_chroma, 0);
+        fill_field!(qp, 26);
+        fill_field!(mv, [[0, 0]; 2]);
+        fill_field!(ref_idx, [-1; 2]);
+        fill_field!(pred_flag, 0);
+        fill_field!(part_mode, 0);
+        fill_field!(deblock_off, 0);
+        fill_field!(tu_id, 0);
+        fill_field!(bypass, 0);
+        fill_field!(pcm, 0);
+        fill_field!(slice_id, u32::MAX);
+        fill_field!(tile_id, u32::MAX);
+    }
+
+    /// Copies the cell rectangle `[x0, x1) x [y0, y1)` (in 4x4 cell units)
+    /// from a `PicInfo` of the same dimensions.
+    pub fn copy_rect_from(
+        &mut self,
+        src: &PicInfo,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        macro_rules! copy_field {
+            ($field:ident) => {
+                for yy in y0..y1 {
+                    let base = yy * self.width4;
+                    self.$field[base + x0..base + x1]
+                        .copy_from_slice(&src.$field[base + x0..base + x1]);
+                }
+            };
+        }
+        copy_field!(log2_cb);
+        copy_field!(pred_mode);
+        copy_field!(skip);
+        copy_field!(intra_luma);
+        copy_field!(intra_chroma);
+        copy_field!(intra_chroma_dm);
+        copy_field!(cbf_luma);
+        copy_field!(cbf_chroma);
+        copy_field!(qp);
+        copy_field!(mv);
+        copy_field!(ref_idx);
+        copy_field!(pred_flag);
+        copy_field!(part_mode);
+        copy_field!(deblock_off);
+        copy_field!(tu_id);
+        copy_field!(bypass);
+        copy_field!(pcm);
+        copy_field!(slice_id);
+        copy_field!(tile_id);
     }
 
     /// Fills a rectangle of cells with a constant value of one field.

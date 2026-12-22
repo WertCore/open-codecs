@@ -396,6 +396,23 @@ byte-identical output between the two builds. On the 720p mixed clip
 used for the MC work the effect is larger because it is inter-heavy:
 parse 28.7 ms → 13.8 ms per picture, total 33.5 ms → 18.9 ms.
 
+**Tiles are decoded in parallel.** A 1920x1080 Main-profile file with three
+tile columns (24/24/12 CTBs of 32) and one slice used to decode at 41.0 ms
+per picture (34.5 ms in the parse stage), well past the 33.3 ms budget at
+30 fps. With tiles on separate worker threads, a branchless CABAC kernel,
+size-specialised intra prediction and AVX2 residual/4x4 transform paths, the
+same file decodes at 25.5 ms per picture (19.1 ms parse) on the same box,
+minimum of interleaved runs over the first 120 pictures. The full 477-frame
+decode is byte-identical to the reference output. The entropy streams of
+different tiles are independent (H.265 9.3.1) and prediction never crosses a
+tile boundary (6.4.1 / 8.4.2), so each worker writes only its own tile
+rectangle; those rectangles are stitched into the picture after the join.
+Pictures without tiles, with wavefronts or with several slice segments still
+decode on the calling thread. Transform block ids are offset per tile so the
+deblocking filter cannot mistake two tiles' first blocks for one boundary.
+The per-picture `bins` statistic now sums all tile substreams; earlier builds
+counted only the last one.
+
 Deblocking and SAO are now threaded. Deblocking splits the picture into
 8-luma-row bands and runs two passes (all vertical edges, then all
 horizontal) with `thread::scope` as the barrier, because a horizontal edge
@@ -454,13 +471,16 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   (2/3) vs profile-default (0/1) matrices, both resolved by oracle
   mutation probing
 
-Also missing: a GPU backend. The two remaining hot spots,
-intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
-(intra gated to blocks of 16+ samples where chunk dispatch measured
-neutral-to-slower below that), and on the 4K Main 10 clip below parsing and
+Also missing: a GPU backend. Intra angular prediction is AVX2-vectorised
+from 8x8 blocks up, and 8-tap motion compensation is AVX2-vectorised; on
+4:2:0 8-bit 1080p content with tiles, entropy decoding and reconstruction
+now fit the 30 fps budget. Pictures without tiles decode on one thread, and
+the heaviest picture in a tiled stream (an intra-heavy cut) can still exceed
+the budget under load; a GPU backend or finer-grained parallelism would be
+needed to guarantee every frame. On the 4K Main 10 clip below, parsing and
 reconstruction still dominate the profile (~90 % of the time, mostly CABAC
-entropy work on this clip), so gains there come from the entropy loop
-rather than the filters.
+entropy work), so gains there come from the entropy loop rather than the
+filters.
 
 ## Licence
 

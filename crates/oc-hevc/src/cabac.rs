@@ -90,6 +90,14 @@ impl ContextModel {
 
 pub struct CabacDecoder<'a> {
     data: &'a [u8],
+    /// Next byte of `data` that has not been loaded into the bit buffer.
+    next_byte: usize,
+    /// Bit buffer, left aligned: the next bit to consume is bit 63 and the
+    /// `bits` valid bits occupy the top of the word.
+    buf: u64,
+    /// Number of valid bits left in `buf`.
+    bits: u32,
+    /// Bits consumed so far (for diagnostics and PCM alignment).
     bit_pos: usize,
     range: u32,
     offset: u32,
@@ -101,6 +109,9 @@ impl<'a> CabacDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         let mut decoder = CabacDecoder {
             data,
+            next_byte: 0,
+            buf: 0,
+            bits: 0,
             bit_pos: 0,
             range: 510,
             offset: 0,
@@ -163,31 +174,84 @@ impl<'a> CabacDecoder<'a> {
         self.overread = 0;
     }
 
-    /// One bit from the stream, MSB first.  The bounds check is on the byte
-    /// index rather than the bit index, and the byte is read once.
-    #[inline(always)]
-    fn read_bit(&mut self) -> u32 {
-        let byte_index = self.bit_pos >> 3;
-        if byte_index >= self.data.len() {
-            self.overread += 1;
-            self.bit_pos += 1;
-            return 0;
+    /// Loads more bytes into the bit buffer.  The `bits` valid bits occupy
+    /// the top of `buf`; new bytes are appended right below them.
+    #[inline(never)]
+    fn refill(&mut self) {
+        if self.bits < 16 && self.next_byte + 4 <= self.data.len() {
+            // SAFETY: next_byte + 4 <= data.len() checked above.
+            let v = unsafe {
+                let p = self.data.as_ptr().add(self.next_byte);
+                u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+            } as u64;
+            self.buf |= v << (32 - self.bits);
+            self.bits += 32;
+            self.next_byte += 4;
+            return;
         }
-        // SAFETY: byte_index < data.len() checked above.
-        let byte = unsafe { *self.data.get_unchecked(byte_index) };
-        let shift = 7 - (self.bit_pos & 7);
-        self.bit_pos += 1;
-        ((byte >> shift) & 1) as u32
+        while self.bits <= 56 && self.next_byte < self.data.len() {
+            self.buf |= (self.data[self.next_byte] as u64) << (56 - self.bits);
+            self.bits += 8;
+            self.next_byte += 1;
+        }
     }
 
+    /// Reads `n` bits (0..=7) from the bit buffer.  Bits past the end of the
+    /// stream read as zero and are counted in `overread`.
+    #[inline(always)]
+    fn take_bits(&mut self, n: u32) -> u32 {
+        if self.bits < n {
+            self.refill();
+            if self.bits < n {
+                return self.take_bits_slow(n);
+            }
+        }
+        let v = ((self.buf >> 57) as u32) >> (7 - n);
+        self.buf <<= n;
+        self.bits -= n;
+        self.bit_pos += n as usize;
+        v
+    }
+
+    /// Tail path of [`take_bits`] once the bitstream is exhausted: returns
+    /// the remaining real bits left-aligned in an `n` bit field, pads the
+    /// rest with zeros and counts the missing bits as overread.
+    #[cold]
+    #[inline(never)]
+    fn take_bits_slow(&mut self, n: u32) -> u32 {
+        let have = self.bits.min(n);
+        let v = if have > 0 {
+            ((self.buf >> (64 - have)) as u32) & ((1u32 << have) - 1)
+        } else {
+            0
+        };
+        self.buf = 0;
+        self.bits = 0;
+        self.bit_pos += n as usize;
+        self.overread += (n - have) as usize;
+        v << (n - have)
+    }
+
+    /// One bit from the stream, MSB first.
+    #[inline(always)]
+    fn read_bit(&mut self) -> u32 {
+        self.take_bits(1)
+    }
+
+    #[inline(always)]
     pub fn read_bits(&mut self, count: u32) -> u32 {
         let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | self.read_bit();
+        let mut left = count;
+        while left > 0 {
+            let n = left.min(7);
+            value = (value << n) | self.take_bits(n);
+            left -= n;
         }
         value
     }
 
+    /// Reads `count` bypass bins (fixed probability one half) MSB first.
+    #[inline(always)]
     pub fn read_bypass_bits(&mut self, count: u32) -> u32 {
         let mut value = 0u32;
         for _ in 0..count {
@@ -196,69 +260,76 @@ impl<'a> CabacDecoder<'a> {
         value
     }
 
+    /// Renormalises the arithmetic coder after a bin.  The shift is computed
+    /// from the leading zeros of the range instead of a bit loop; the range
+    /// is at least 2 here, so at most seven bits are shifted in.
     #[inline(always)]
     fn renormalize(&mut self) {
-        while self.range < 256 {
-            self.range <<= 1;
-            self.offset = ((self.offset << 1) | self.read_bit()) & 0x1ff;
+        let shift = self.range.leading_zeros().saturating_sub(23);
+        self.range <<= shift;
+        if self.bits < 16 {
+            self.refill();
         }
+        let nbits = if self.bits < shift {
+            self.take_bits_slow(shift)
+        } else {
+            let v = ((self.buf >> 57) as u32) >> (7 - shift);
+            self.buf <<= shift;
+            self.bits -= shift;
+            self.bit_pos += shift as usize;
+            v
+        };
+        self.offset = ((self.offset << shift) | nbits) & 0x1ff;
     }
 
     /// Decodes one bin using an adaptive context.
+    #[inline(always)]
     pub fn decode_bin(&mut self, ctx: &mut ContextModel) -> u32 {
-        let state = ctx.state as usize;
-        let (r0, v0) = (self.range, self.offset);
-        let mps0 = ctx.mps;
+        let state = ctx.state as usize & 63;
+        let mps = ctx.mps;
         let lps = LPS_TABLE[state][((self.range >> 6) & 3) as usize] as u32;
         let range_mps = self.range - lps;
-        let bit;
-        if self.offset < range_mps {
-            self.range = range_mps;
-            bit = ctx.mps as u32;
-            ctx.state = NEXT_MPS[state];
-        } else {
-            self.offset -= range_mps;
-            self.range = lps;
-            bit = 1 - ctx.mps as u32;
-            // An LPS decoded while the model sits in state zero inverts the
-            // most probable symbol (H.265 9.3.4.2.2 / HM updateLPS).  The
-            // inversion keys off the current state, not the next one: state
-            // one also transitions to zero but must not invert.
-            if state == 0 {
-                ctx.mps ^= 1;
-            }
-            ctx.state = NEXT_LPS[state];
-        }
+        let is_lps = (self.offset >= range_mps) as u32;
+        // The MPS/LPS choice is data dependent and unpredictable, so it is
+        // made branchless: subtract, select range and state, and flip the
+        // most probable symbol when an LPS leaves state zero (H.265
+        // 9.3.4.2.2).
+        self.offset -= range_mps & 0u32.wrapping_sub(is_lps);
+        self.range = if is_lps != 0 { lps } else { range_mps };
+        ctx.state = if is_lps != 0 { NEXT_LPS[state] } else { NEXT_MPS[state] };
+        ctx.mps = mps ^ (is_lps & ((state == 0) as u32)) as u8;
         self.renormalize();
         self.bins += 1;
-        if trace_cabac() {
-            eprintln!("[{}] bin r:{:x} v:{:x} st:{} mps:{} bit={} -> r:{:x} v:{:x}", self.bins, r0, v0, state, mps0, bit, self.range, self.offset);
-        }
-        bit
+        (mps ^ is_lps as u8) as u32
     }
 
     /// Decodes a bin with a fixed probability of one half.
+    #[inline(always)]
     pub fn decode_bypass(&mut self) -> u32 {
         // offset stays below range, which is at most 510, so no masking is
         // needed here; the shift keeps the 9 bit invariant.
-        let (r0, v0) = (self.range, self.offset);
-        self.offset = (self.offset << 1) | self.read_bit();
-        let bit = if self.offset >= self.range {
-            self.offset -= self.range;
-            1
-        } else {
-            0
-        };
-        self.bins += 1;
-        if trace_cabac() {
-            eprintln!("[{}] byp r:{:x} v:{:x} bit={} -> r:{:x} v:{:x}", self.bins, r0, v0, bit, self.range, self.offset);
+        if self.bits < 16 {
+            self.refill();
         }
-        bit
+        let bit_in = if self.bits >= 1 {
+            let b = (self.buf >> 63) as u32;
+            self.buf <<= 1;
+            self.bits -= 1;
+            self.bit_pos += 1;
+            b
+        } else {
+            self.take_bits_slow(1)
+        };
+        self.offset = (self.offset << 1) | bit_in;
+        let sub = (self.offset >= self.range) as u32;
+        self.offset -= self.range * sub;
+        self.bins += 1;
+        sub
     }
 
     /// Decodes the end_of_slice_segment_flag style termination bin.
+    #[inline(always)]
     pub fn decode_terminate(&mut self) -> u32 {
-        let (r0, v0) = (self.range, self.offset);
         self.range = self.range.wrapping_sub(2);
         let bit = if self.offset >= self.range {
             1
@@ -267,9 +338,6 @@ impl<'a> CabacDecoder<'a> {
             0
         };
         self.bins += 1;
-        if trace_cabac() {
-            eprintln!("[{}] term r:{:x} v:{:x} bit={} -> r:{:x} v:{:x}", self.bins, r0, v0, bit, self.range, self.offset);
-        }
         bit
     }
 

@@ -45,7 +45,7 @@ output proven against reference-oracle decoders.
 |---|---|---|
 | Video decode | **AV1** (profiles 0–2, intra/inter, tiles, film grain, 8/10/12-bit — bit-exact vs dav1d) | `oc-av1` |
 | | **VP9** (profiles 0–3, intra/inter, tiles, segmentation, 8/10/12-bit — bit-exact vs FFmpeg/libvpx) | `oc-vp9` |
-| | **HEVC / H.265** (intra/inter, tiles/WPP, PCM, separate planes, monochrome — bit-exact vs FFmpeg/libde265) | `oc-hevc` |
+| | **HEVC / H.265** (intra/inter, tiles/WPP, PCM, separate planes, monochrome — bit-exact vs FFmpeg/libde265; tiled 1080p decodes in real time with parallel tiles) | `oc-hevc` |
 | | **H.264 / AVC** (CAVLC subset: Intra16 prediction-only + P-skip, POC/DPB, deblocking — bit-exact vs FFmpeg on accepted streams; CABAC/B/NxN/residuals rejected by name, see `tests/avc.ps1`) | `oc-avc` |
 | | **Apple ProRes** (frame/slice header parsing plus DC/AC coefficient reconstruction for 4:2:2/4:4:4 without alpha; bit-exact on solid content per profile, dense-content gaps remain — see `tests/prores.ps1` and `docs/details.md`) | `oc-prores` |
 | | **VVC / H.266** (header-only so far: NAL framing, VPS/SPS/PPS + picture/slice header prefixes validated on JVET conformance streams incl. DMVR_B_4, 8b420_A_2, ALF_B_3, RAP_A_1 and IBC_E_1 (`max_sub_layers_minus1=0`); CABAC slice decoding not yet implemented — slices rejected by name, see `tests/vvc.ps1`) | `oc-vvc` |
