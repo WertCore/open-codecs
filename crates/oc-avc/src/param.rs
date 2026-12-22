@@ -301,17 +301,18 @@ impl Pps {
         let deblock_present = r.flag()?;
         let constrained = r.flag()?;
         let redundant = r.flag()?;
-        let (mut t8, mut scaling_present, mut second) = (false, false, 0i32);
+        let (mut t8, mut scaling_present, mut second) = (false, false, chroma_qp_off);
         if r.more_rbsp_data() {
             t8 = r.flag()?;
             scaling_present = r.flag()?;
             if scaling_present {
                 return Err(Error::Unsupported("PPS pic_scaling_list_present (custom scaling lists)"));
             }
-            // second_chroma_qp_index_offset is present only when
-            // pic_scaling_list_present_flag is set (handled by the
-            // rejection above), so it remains 0 in accepted streams.
-            let _ = &mut second;
+            // 7.3.2.2: second_chroma_qp_index_offset follows the scaling
+            // list flags whenever more_rbsp_data() is true, independent
+            // of pic_scaling_matrix_present_flag. When absent it is
+            // inferred equal to chroma_qp_index_offset.
+            second = r.se()?;
         }
         Ok(Pps {
             pps_id,
@@ -336,10 +337,8 @@ impl Pps {
     }
 
     pub fn chroma_qp_index_offset_for(&self, comp: usize) -> i32 {
-        // comp 2 (Cr) uses the second offset when present; it is only
-        // signalled together with scaling lists (rejected above), so
-        // accepted streams always take the common offset here. Wiring
-        // for chroma residuals lands with those tables.
+        // comp 2 (Cr) uses second_chroma_qp_index_offset (inferred equal
+        // to chroma_qp_index_offset when not present in the PPS).
         if comp == 2 {
             self.second_chroma_qp_index_offset
         } else {

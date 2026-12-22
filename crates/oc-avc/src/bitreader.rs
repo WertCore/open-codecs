@@ -117,22 +117,19 @@ impl<'a> BitReader<'a> {
     }
 
     /// True if more RBSP data (beyond trailing stop bit and alignment
-    /// zeros) is available.
+    /// zeros) is available. The last '1' bit of the RBSP is the
+    /// rbsp_stop_one_bit; data exists iff the cursor is before it.
     pub fn more_rbsp_data(&self) -> bool {
-        if self.bit_pos >= self.len_bits() {
+        let total = self.len_bits();
+        if self.bit_pos >= total {
             return false;
         }
-        let mut probe = self.clone();
-        while let Ok(bit) = probe.bit() {
-            if bit == 1 {
-                let mut all_zero = true;
-                while let Ok(b) = probe.bit() {
-                    if b != 0 {
-                        all_zero = false;
-                        break;
-                    }
-                }
-                return !(all_zero && probe.bits_left() < 8);
+        let mut p = total;
+        while p > self.bit_pos {
+            p -= 1;
+            let byte = self.data[p >> 3];
+            if (byte >> (7 - (p & 7))) & 1 == 1 {
+                return self.bit_pos < p;
             }
         }
         false

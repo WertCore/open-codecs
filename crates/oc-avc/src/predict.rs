@@ -13,35 +13,92 @@ pub struct IntraCtx<'a> {
     pub cur_mb_y: usize,
     pub slice_id: u32,
     pub is_420: bool,
+    /// constrained_intra_pred_flag: inter neighbour samples are unavailable.
+    pub constrained: bool,
+    /// Bitmask of 4x4 luma blocks of the current MB already reconstructed,
+    /// indexed by luma4x4BlkIdx (6.4.3 scan order). For whole-MB prediction
+    /// (Intra_16x16, chroma) all 16 bits are set.
+    pub cur_decoded: u16,
+}
+
+/// 6.4.3 inverse 4x4 luma block scan: luma4x4BlkIdx -> (bx, by) block
+/// coordinates inside the macroblock (each 4x4 samples).
+pub fn blk4_xy(k: usize) -> (usize, usize) {
+    let i8x8 = k / 4;
+    let i4x4 = k % 4;
+    let bx = (i8x8 % 2) * 2 + (i4x4 % 2);
+    let by = (i8x8 / 2) * 2 + (i4x4 / 2);
+    (bx, by)
+}
+
+/// 6.4.13.1 luma4x4BlkIdx for luma location (xP,yP) relative to the
+/// macroblock origin (0..15).
+pub fn blk4_idx(x: usize, y: usize) -> usize {
+    let x = x & 15;
+    let y = y & 15;
+    8 * (y / 8) + 4 * (x / 8) + 2 * ((y % 8) / 4) + ((x % 8) / 4)
 }
 
 impl<'a> IntraCtx<'a> {
     pub fn new(pic: &'a Picture, mb_infos: &'a [MbInfo], width_mbs: usize, cur_mb_x: usize, cur_mb_y: usize, slice_id: u32) -> Self {
-        IntraCtx { pic, mb_infos, width_mbs, cur_mb_x, cur_mb_y, slice_id, is_420: pic.sub_w == 2 }
+        IntraCtx {
+            pic,
+            mb_infos,
+            width_mbs,
+            cur_mb_x,
+            cur_mb_y,
+            slice_id,
+            is_420: pic.sub_w == 2,
+            constrained: false,
+            cur_decoded: 0xFFFF,
+        }
     }
 
-    fn mb_avail(&self, mb_x: isize, mb_y: isize) -> bool {
+    pub fn with_constrained(mut self, constrained: bool) -> Self {
+        self.constrained = constrained;
+        self
+    }
+
+    pub fn with_cur_decoded(mut self, mask: u16) -> Self {
+        self.cur_decoded = mask;
+        self
+    }
+
+    /// Availability of a neighbour macroblock (6.4.8/6.4.9): decoded,
+    /// in the same slice, inside the picture.
+    fn mb_info_avail(&self, mb_x: isize, mb_y: isize) -> Option<&'a MbInfo> {
         if mb_x < 0 || mb_y < 0 {
-            return false;
+            return None;
         }
         let (mx, my) = (mb_x as usize, mb_y as usize);
         if mx >= self.width_mbs || my * self.width_mbs + mx >= self.mb_infos.len() {
-            return false;
+            return None;
         }
         let info = &self.mb_infos[my * self.width_mbs + mx];
-        if (mx, my) == (self.cur_mb_x, self.cur_mb_y) {
-            return true; // samples already reconstructed in this MB
+        if !info.decoded || info.slice_id != self.slice_id {
+            return None;
         }
-        info.decoded && info.slice_id == self.slice_id
+        Some(info)
     }
 
-    /// Luma sample at picture coordinates, with availability.
+    /// Luma sample at picture coordinates, with availability per 8.3.1.2:
+    /// sample must be in a decoded (or already reconstructed current-MB)
+    /// block, in the same slice, and not in an inter MB when
+    /// constrained_intra_pred_flag is set.
     pub fn luma_sample(&self, x: isize, y: isize) -> Option<i32> {
         if x < 0 || y < 0 || x as usize >= self.pic.width || y as usize >= self.pic.height {
             return None;
         }
         let (mx, my) = ((x >> 4) as usize, (y >> 4) as usize);
-        if !self.mb_avail(mx as isize, my as isize) {
+        if mx == self.cur_mb_x && my == self.cur_mb_y {
+            let k = blk4_idx(x as usize, y as usize);
+            if self.cur_decoded & (1u16 << k) == 0 {
+                return None;
+            }
+            return Some(self.pic.y.get(x as usize, y as usize) as i32);
+        }
+        let info = self.mb_info_avail(mx as isize, my as isize)?;
+        if self.constrained && !info.intra {
             return None;
         }
         Some(self.pic.y.get(x as usize, y as usize) as i32)
@@ -61,52 +118,34 @@ impl<'a> IntraCtx<'a> {
         } else {
             ((x >> 4) as usize, (y >> 4) as usize)
         };
-        if !self.mb_avail(mx as isize, my as isize) {
+        if mx == self.cur_mb_x && my == self.cur_mb_y {
+            return Some(plane.get(x as usize, y as usize) as i32);
+        }
+        let info = self.mb_info_avail(mx as isize, my as isize)?;
+        if self.constrained && !info.intra {
             return None;
         }
         Some(plane.get(x as usize, y as usize) as i32)
     }
 
-    /// Mode derivation helper for Intra_4x4 (8.3.1.3).
-    pub fn pred_mode_4x4(&self, bx: usize, by: usize) -> u8 {
-        // bx,by are 4x4 block coordinates in picture samples /4.
-        // Neighbour A: block to the left; B: block above.
-        let mode_at = |cx: isize, cy: isize| -> Option<u8> {
-            if cx < 0 || cy < 0 {
-                return None;
-            }
-            let (cxu, cyu) = (cx as usize, cy as usize);
-            let (mx, my) = (cxu / 4, cyu / 4);
-            if !self.mb_avail(mx as isize, my as isize) {
-                return None;
-            }
-            if (mx, my) == (self.cur_mb_x, self.cur_mb_y) {
-                let info = &self.mb_infos[my * self.width_mbs + mx];
-                if !info.intra {
-                    return None;
-                }
-                if info.part_mode == crate::mbinfo::PART_INTRA_NXN {
-                    return Some(info.intra4_mode[(cyu % 4) * 4 + (cxu % 4)]);
-                }
-                return Some(2); // intra16: blocks are DC-derived; mode of neighbour block treated as DC? spec: neighbour Intra16 block mode for 4x4 derivation uses the intra16 pred mode mapped
-            }
-            let info = &self.mb_infos[my * self.width_mbs + mx];
-            if !info.decoded || info.slice_id != self.slice_id || !info.intra {
-                return None;
-            }
-            if info.part_mode == crate::mbinfo::PART_INTRA_NXN {
-                Some(info.intra4_mode[(cyu % 4) * 4 + (cxu % 4)])
-            } else {
-                Some(2)
-            }
-        };
-        let a = mode_at(bx as isize - 1, by as isize);
-        let b = mode_at(bx as isize, by as isize - 1);
-        match (a, b) {
-            (Some(ma), Some(mb)) => ma.min(mb),
-            (Some(ma), None) => ma,
-            (None, Some(mb)) => mb,
-            (None, None) => 2,
+    /// Mode of the neighbouring 4x4 block at luma block coordinates
+    /// (bx, by) inside the picture (8.3.1.1: 2 unless the neighbour MB is
+    /// Intra_4x4). Used for the Intra4x4PredMode derivation.
+    pub fn neighbour_mode_4x4(&self, bx: isize, by: isize) -> u8 {
+        if bx < 0 || by < 0 {
+            return 2;
+        }
+        let (cx, cy) = (bx as usize, by as usize);
+        let (mx, my) = (cx / 4, cy / 4);
+        let blk = blk4_idx(cx % 4 * 4, cy % 4 * 4);
+        if mx == self.cur_mb_x && my == self.cur_mb_y {
+            // Current MB is Intra_4x4; callers that need the partial mode
+            // array handle this separately.
+            return 2;
+        }
+        match self.mb_info_avail(mx as isize, my as isize) {
+            Some(info) if info.intra && info.part_mode == crate::mbinfo::PART_INTRA_NXN => info.intra4_mode[blk],
+            _ => 2,
         }
     }
 }
@@ -115,91 +154,65 @@ fn clip255(v: i32) -> u16 {
     v.clamp(0, 255) as u16
 }
 
-/// Predict one luma 4x4 block. `ctx` samples are read from the picture
-/// (already-reconstructed neighbours). Returns 16 samples raster order.
+/// Predict one luma 4x4 block per 8.3.1.2. `x, y` are picture luma
+/// coordinates of the block origin. Returns 16 samples raster order.
 pub fn predict_luma_4x4(ctx: &IntraCtx, x: usize, y: usize, mode_in: u8) -> [u16; 16] {
     let xi = x as isize;
     let yi = y as isize;
-    // Neighbour samples.
     let corner = ctx.luma_sample(xi - 1, yi - 1);
-    let mut top: [Option<i32>; 5] = [None; 5];
-    for i in 0..5 {
+    let mut top: [Option<i32>; 8] = [None; 8];
+    for i in 0..8 {
         top[i] = ctx.luma_sample(xi + i as isize, yi - 1);
     }
     let mut left: [Option<i32>; 4] = [None; 4];
     for j in 0..4 {
         left[j] = ctx.luma_sample(xi - 1, yi + j as isize);
     }
-    let top_avail = top[0].is_some();
-    let left_avail = left[0].is_some();
-    // Mode adjustment for unavailable neighbours (8.3.1.3).
-    let mut mode = mode_in;
-    if !top_avail && left_avail {
-        mode = match mode {
-            0 => 1,
-            3 => 6,
-            5 => 6,
-            7 => 8,
-            4 => 1,
-            m => m,
-        };
-    } else if !left_avail && top_avail {
-        mode = match mode {
-            1 => 0,
-            6 => 5,
-            8 => 7,
-            3 => 7,
-            4 => 0,
-            m => m,
-        };
-    } else if !top_avail && !left_avail {
-        mode = 2;
-    }
-    // Substituted samples.
-    let get_top = |i: usize| -> i32 {
-        // top-right substitution and corner substitution
-        match top[i.min(4)] {
-            Some(v) => v,
-            None => {
-                if i <= 4 && top[3].is_some() {
-                    top[3].unwrap()
-                } else {
-                    128
-                }
+    // 8.3.1.2: when p[x,-1] (x=4..7) are unavailable and p[3,-1] is
+    // available, p[3,-1] is substituted for them.
+    if top[3].is_some() {
+        for i in 4..8 {
+            if top[i].is_none() {
+                top[i] = top[3];
             }
         }
+    }
+    let top_ok = |i: usize| top[i].is_some();
+    let left_ok = |j: usize| left[j].is_some();
+    let all_top4 = (0..4).all(top_ok);
+    let all_left4 = (0..4).all(left_ok);
+    let all_top8 = (0..8).all(top_ok);
+    let all_corner = corner.is_some();
+    // A conformant bitstream only signals modes whose required samples are
+    // available; fall back to DC otherwise.
+    let valid = match mode_in {
+        0 => all_top4,
+        1 => all_left4,
+        2 => true,
+        3 | 7 => all_top8,
+        4 | 5 | 6 => all_corner && all_top4 && all_left4,
+        8 => all_left4,
+        _ => false,
     };
-    let get_left = |j: usize| -> i32 { left[j].unwrap_or(128) };
-    let corner_v = corner.unwrap_or_else(|| {
-        // DC substitute: average of available top/left first samples
-        match (top[0], left[0]) {
-            (Some(t), Some(l)) => (t + l + 1) >> 1,
-            (Some(t), None) => t,
-            (None, Some(l)) => l,
-            (None, None) => 128,
-        }
-    });
+    let mode = if valid { mode_in } else { 2 };
     let t = |i: isize| -> i32 {
         if i < 0 {
-            corner_v
-        } else if i <= 4 {
-            get_top(i as usize)
+            corner.unwrap_or(128)
         } else {
-            get_top(4)
+            top[i as usize].unwrap_or(128)
         }
     };
     let l = |j: isize| -> i32 {
         if j < 0 {
-            corner_v
-        } else if j <= 3 {
-            get_left(j as usize)
+            corner.unwrap_or(128)
         } else {
-            get_left(3)
+            left[j as usize].unwrap_or(128)
         }
     };
     let mut out = [0u16; 16];
     match mode {
         0 => {
+            // Intra_4x4_Vertical (8-46)
             for yy in 0..4 {
                 for xx in 0..4 {
                     out[yy * 4 + xx] = clip255(t(xx as isize));
@@ -207,6 +220,7 @@ pub fn predict_luma_4x4(ctx: &IntraCtx, x: usize, y: usize, mode_in: u8) -> [u16
             }
         }
         1 => {
+            // Intra_4x4_Horizontal (8-47)
             for yy in 0..4 {
                 for xx in 0..4 {
                     out[yy * 4 + xx] = clip255(l(yy as isize));
@@ -214,15 +228,16 @@ pub fn predict_luma_4x4(ctx: &IntraCtx, x: usize, y: usize, mode_in: u8) -> [u16
             }
         }
         2 => {
-            let v = if top_avail && left_avail {
-                let s: i32 = top[0..4].iter().filter_map(|&v| v).sum::<i32>()
-                    + left.iter().filter_map(|&v| v).sum::<i32>();
+            // Intra_4x4_DC (8-48..8-51)
+            let v = if all_top4 && all_left4 {
+                let s: i32 = (0..4).map(|i| top[i].unwrap()).sum::<i32>()
+                    + (0..4).map(|j| left[j].unwrap()).sum::<i32>();
                 (s + 4) >> 3
-            } else if top_avail {
-                let s: i32 = top[0..4].iter().filter_map(|&v| v).sum::<i32>();
+            } else if !all_top4 && all_left4 {
+                let s: i32 = (0..4).map(|j| left[j].unwrap()).sum();
                 (s + 2) >> 2
-            } else if left_avail {
-                let s: i32 = left.iter().filter_map(|&v| v).sum::<i32>();
+            } else if !all_left4 && all_top4 {
+                let s: i32 = (0..4).map(|i| top[i].unwrap()).sum();
                 (s + 2) >> 2
             } else {
                 128
@@ -230,155 +245,120 @@ pub fn predict_luma_4x4(ctx: &IntraCtx, x: usize, y: usize, mode_in: u8) -> [u16
             out = [clip255(v); 16];
         }
         3 => {
-            // DiagonalDownLeft
+            // Intra_4x4_Diagonal_Down_Left (8-52, 8-53)
             for yy in 0..4isize {
                 for xx in 0..4isize {
-                    let s = xx + yy;
-                    let v = if s == 0 {
-                        (corner_v + 2 * t(0) + t(1) + 2) >> 2
-                    } else if s <= 4 {
-                        (t(s - 1) + 2 * t(s) + t(s + 1) + 2) >> 2
-                    } else if s == 5 {
-                        (t(3) + 3 * t(4) + 2) >> 2
+                    let v = if xx == 3 && yy == 3 {
+                        (t(6) + 3 * t(7) + 2) >> 2
                     } else {
-                        t(4)
+                        let s = xx + yy;
+                        (t(s) + 2 * t(s + 1) + t(s + 2) + 2) >> 2
                     };
                     out[yy as usize * 4 + xx as usize] = clip255(v);
                 }
             }
         }
         4 => {
-            // DiagonalDownRight
+            // Intra_4x4_Diagonal_Down_Right (8-54..8-56)
             for yy in 0..4isize {
                 for xx in 0..4isize {
-                    let d = xx - yy;
-                    let v = if d == 0 {
-                        (corner_v + 2 * t(0) + l(0) + 2) >> 2
-                    } else if d > 0 {
-                        (t(d - 1) + 2 * t(d) + t(d + 1) + 2) >> 2
+                    let v = if xx > yy {
+                        let d = xx - yy;
+                        (t(d - 2) + 2 * t(d - 1) + t(d) + 2) >> 2
+                    } else if xx < yy {
+                        let d = yy - xx;
+                        (l(d - 2) + 2 * l(d - 1) + l(d) + 2) >> 2
                     } else {
-                        let k = -d;
-                        (l(k - 1) + 2 * l(k) + l(k + 1) + 2) >> 2
+                        (t(0) + 2 * t(-1) + l(0) + 2) >> 2
                     };
                     out[yy as usize * 4 + xx as usize] = clip255(v);
                 }
             }
         }
         5 => {
-            // VerticalRight
+            // Intra_4x4_Vertical_Right (8-57..8-60)
             for yy in 0..4isize {
                 for xx in 0..4isize {
                     let z = 2 * xx - yy;
                     let v = match z {
-                        -1 => (corner_v + l(0) + 1) >> 1,
-                        -2 => l(0),
-                        -3 => l(1),
-                        -4 => l(2),
-                        -5 => l(3),
-                        0 => (corner_v + 2 * t(0) + t(1) + 2) >> 2,
-                        1..=4 => (t(z - 1) + 2 * t(z) + t(z + 1) + 2) >> 2,
-                        5 => (t(3) + 3 * t(4) + 2) >> 2,
-                        _ => t(4),
+                        0 | 2 | 4 | 6 => {
+                            let k = xx - (yy >> 1);
+                            (t(k - 1) + t(k) + 1) >> 1
+                        }
+                        1 | 3 | 5 => {
+                            let k = xx - (yy >> 1);
+                            (t(k - 2) + 2 * t(k - 1) + t(k) + 2) >> 2
+                        }
+                        -1 => (l(0) + 2 * l(-1) + t(0) + 2) >> 2,
+                        _ => {
+                            // z in {-2, -3}
+                            (l(yy - 1) + 2 * l(yy - 2) + l(yy - 3) + 2) >> 2
+                        }
                     };
                     out[yy as usize * 4 + xx as usize] = clip255(v);
                 }
             }
         }
         6 => {
-            // HorizontalDown
+            // Intra_4x4_Horizontal_Down (8-61..8-64)
             for yy in 0..4isize {
                 for xx in 0..4isize {
                     let z = 2 * yy - xx;
                     let v = match z {
-                        -1 => (corner_v + t(0) + 1) >> 1,
-                        -2 => t(0),
-                        -3 => t(1),
-                        -4 => t(2),
-                        -5 => t(3),
-                        0 => (corner_v + 2 * l(0) + l(1) + 2) >> 2,
-                        1..=4 => (l(z - 1) + 2 * l(z) + l(z + 1) + 2) >> 2,
-                        5 => (l(3) + 3 * l(3) + 2) >> 2,
-                        _ => l(3),
+                        0 | 2 | 4 | 6 => {
+                            let k = yy - (xx >> 1);
+                            (l(k - 1) + l(k) + 1) >> 1
+                        }
+                        1 | 3 | 5 => {
+                            let k = yy - (xx >> 1);
+                            (l(k - 2) + 2 * l(k - 1) + l(k) + 2) >> 2
+                        }
+                        -1 => (l(0) + 2 * l(-1) + t(0) + 2) >> 2,
+                        _ => {
+                            // z in {-2, -3}
+                            (t(xx - 1) + 2 * t(xx - 2) + t(xx - 3) + 2) >> 2
+                        }
                     };
                     out[yy as usize * 4 + xx as usize] = clip255(v);
                 }
             }
         }
         7 => {
-            // VerticalLeft: computed bottom-up using already predicted
-            // samples in the row below (spec 8.3.1.13).
-            let mut pred = [[0i32; 4]; 4];
-            let virt = |xx: isize| -> i32 {
-                // Virtual row y=4 (below block): spec substitutes the
-                // sample at (-1,3)?? Use left[3] for all x in the absence
-                // of a better definition; corrected by tests if needed.
-                let _ = xx;
-                l(3)
-            };
-            for yy in (0..4isize).rev() {
+            // Intra_4x4_Vertical_Left (8-65, 8-66)
+            for yy in 0..4isize {
                 for xx in 0..4isize {
-                    let get = |gx: isize, gy: isize| -> i32 {
-                        if gy == 4 {
-                            virt(gx)
-                        } else if gx >= 3 {
-                            pred[gy as usize][3]
-                        } else if gx == -1 {
-                            l(gy)
-                        } else {
-                            pred[gy as usize][gx as usize]
-                        }
-                    };
-                    let v = if xx == 0 && yy == 0 {
-                        (t(0) + l(0) + 1) >> 1
+                    let k = xx + (yy >> 1);
+                    let v = if yy == 0 || yy == 2 {
+                        (t(k) + t(k + 1) + 1) >> 1
                     } else {
-                        (get(xx - 1, yy + 1) + 2 * get(xx, yy + 1) + get(xx + 1, yy + 1) + 2) >> 2
+                        (t(k) + 2 * t(k + 1) + t(k + 2) + 2) >> 2
                     };
-                    pred[yy as usize][xx as usize] = v;
-                }
-            }
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    out[yy * 4 + xx] = clip255(pred[yy][xx]);
+                    out[yy as usize * 4 + xx as usize] = clip255(v);
                 }
             }
         }
         8 => {
-            // HorizontalUp: transpose of VerticalLeft (right-to-left).
-            let mut pred = [[0i32; 4]; 4];
-            let virt = |yy: isize| -> i32 {
-                let _ = yy;
-                t(3)
-            };
-            for xx in (0..4isize).rev() {
-                for yy in 0..4isize {
-                    let get = |gx: isize, gy: isize| -> i32 {
-                        if gx == 4 {
-                            virt(gy)
-                        } else if gy == -1 {
-                            t(gx)
-                        } else if gy >= 3 {
-                            pred[3][gx.clamp(0, 3) as usize]
-                        } else {
-                            pred[gy as usize][gx as usize]
+            // Intra_4x4_Horizontal_Up (8-67..8-70)
+            for yy in 0..4isize {
+                for xx in 0..4isize {
+                    let z = xx + 2 * yy;
+                    let v = match z {
+                        0 | 2 | 4 => {
+                            let k = yy + (xx >> 1);
+                            (l(k) + l(k + 1) + 1) >> 1
                         }
+                        1 | 3 => {
+                            let k = yy + (xx >> 1);
+                            (l(k) + 2 * l(k + 1) + l(k + 2) + 2) >> 2
+                        }
+                        5 => (l(2) + 3 * l(3) + 2) >> 2,
+                        _ => l(3),
                     };
-                    let v = if xx == 0 && yy == 0 {
-                        (t(0) + l(0) + 1) >> 1
-                    } else {
-                        (get(xx + 1, yy - 1) + 2 * get(xx + 1, yy) + get(xx + 1, yy + 1) + 2) >> 2
-                    };
-                    pred[yy as usize][xx as usize] = v;
-                }
-            }
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    out[yy * 4 + xx] = clip255(pred[yy][xx]);
+                    out[yy as usize * 4 + xx as usize] = clip255(v);
                 }
             }
         }
-        _ => {
-            out = [128; 16];
-        }
+        _ => unreachable!(),
     }
     out
 }
@@ -407,7 +387,7 @@ pub fn predict_luma_16(ctx: &IntraCtx, x: usize, y: usize, mode: u8) -> Vec<u16>
             }
         }
     }
-    let corner = ctx.luma_sample(xi - 1, yi - 1).unwrap_or(128);
+    let _corner = ctx.luma_sample(xi - 1, yi - 1).unwrap_or(128);
     let dc_both = {
         let s: i32 = top.iter().sum::<i32>() + left.iter().sum::<i32>();
         (s + 16) >> 5
@@ -459,20 +439,26 @@ pub fn predict_luma_16(ctx: &IntraCtx, x: usize, y: usize, mode: u8) -> Vec<u16>
             out = vec![clip255(v); 256];
         }
         _ => {
-            // Planar (Intra_16x16 predMode 3 is Planar, not
-            // DiagonalDownLeft -- the latter is a 4x4 mode). Spec
-            // 8.3.2: pred[x][y] interpolates between the corner sample
-            // p[-1,-1] toward the top-right sample p[15,-1] (weight
-            // x+1) and the bottom-left sample p[-1,15] (weight y+1):
-            //   pred = corner + ((x+1)*(pR-corner) + (y+1)*(pB-corner) + 8) >> 4
-            // Unavailable neighbours have been substituted with 128
-            // above (encoders only select Planar when its required
-            // neighbours are available).
-            let diff_r = top[15] - corner;
-            let diff_b = left[15] - corner;
+            // Intra_16x16_Plane (8.3.3.4, 8-122..8-127).
+            // p[-1,-1] (the corner) appears in H at x'=7 and in V at
+            // y'=7: p[6-x',-1] / p[-1,6-y'] reach index -1.
+            let corner = ctx.luma_sample(xi - 1, yi - 1).unwrap_or(128);
+            let a = 16 * (left[15] + top[15]);
+            let mut hsum = 0i32;
+            for xp in 0..8isize {
+                let lo = if 6 - xp < 0 { corner } else { top[(6 - xp) as usize] };
+                hsum += (xp + 1) as i32 * (top[(8 + xp) as usize] - lo);
+            }
+            let mut vsum = 0i32;
+            for yp in 0..8isize {
+                let lo = if 6 - yp < 0 { corner } else { left[(6 - yp) as usize] };
+                vsum += (yp + 1) as i32 * (left[(8 + yp) as usize] - lo);
+            }
+            let b = (5 * hsum + 32) >> 6;
+            let c = (5 * vsum + 32) >> 6;
             for yy in 0..16isize {
                 for xx in 0..16isize {
-                    let v = corner + ((((xx + 1) as i32) * diff_r + ((yy + 1) as i32) * diff_b + 8) >> 4);
+                    let v = (a + b * (xx as i32 - 7) + c * (yy as i32 - 7) + 16) >> 5;
                     out[yy as usize * 16 + xx as usize] = clip255(v);
                 }
             }
@@ -481,144 +467,130 @@ pub fn predict_luma_16(ctx: &IntraCtx, x: usize, y: usize, mode: u8) -> Vec<u16>
     out
 }
 
-/// Chroma 8x8 intra prediction for one component (4:2:0).
+/// Chroma intra prediction for one component, ChromaArrayType == 1
+/// (4:2:0, 8x8 chroma block per MB) per 8.3.4.1..8.3.4.4.
 /// (x,y) are chroma coordinates of the MB's chroma block origin.
 pub fn predict_chroma(ctx: &IntraCtx, comp: usize, x: usize, y: usize, mode: u8) -> [u16; 64] {
     let xi = x as isize;
     let yi = y as isize;
     let mut top = [0i32; 8];
     let mut left = [0i32; 8];
-    let mut top_avail = true;
-    let mut left_avail = true;
+    let mut top_avail = [false; 8];
+    let mut left_avail = [false; 8];
     for i in 0..8 {
         match ctx.chroma_sample(comp, xi + i as isize, yi - 1) {
-            Some(v) => top[i] = v,
-            None => {
-                top_avail = false;
-                top[i] = 128;
+            Some(v) => {
+                top[i] = v;
+                top_avail[i] = true;
             }
+            None => top[i] = 128,
         }
         match ctx.chroma_sample(comp, xi - 1, yi + i as isize) {
-            Some(v) => left[i] = v,
-            None => {
-                left_avail = false;
-                left[i] = 128;
+            Some(v) => {
+                left[i] = v;
+                left_avail[i] = true;
             }
+            None => left[i] = 128,
         }
     }
-    let corner = ctx.chroma_sample(comp, xi - 1, yi - 1).unwrap_or(128);
+    let all_top = top_avail.iter().all(|&a| a);
+    let all_left = left_avail.iter().all(|&a| a);
     let mut out = [0u16; 64];
     match mode {
         1 => {
-            // Horizontal
+            // Intra_Chroma_Horizontal (8.3.4.2)
             for yy in 0..8 {
                 for xx in 0..8 {
-                    let v = if left_avail {
-                        left[yy]
-                    } else if top_avail {
-                        (top.iter().sum::<i32>() + 4) >> 3
-                    } else {
-                        128
-                    };
+                    let v = if all_left { left[yy] } else { 128 };
                     out[yy * 8 + xx] = clip255(v);
                 }
             }
         }
         2 => {
+            // Intra_Chroma_Vertical (8.3.4.3)
             for yy in 0..8 {
                 for xx in 0..8 {
-                    let v = if top_avail {
-                        top[xx]
-                    } else if left_avail {
-                        (left.iter().sum::<i32>() + 4) >> 3
-                    } else {
-                        128
-                    };
+                    let v = if all_top { top[xx] } else { 128 };
                     out[yy * 8 + xx] = clip255(v);
                 }
             }
         }
         3 => {
-            // DiagonalDownLeft
+            // Intra_Chroma_Plane (8.3.4.4), ChromaArrayType == 1:
+            // xCF = 0, yCF = 0. p[-1,-1] appears at x'=3 / y'=3 in H/V.
+            let corner = ctx.chroma_sample(comp, xi - 1, yi - 1).unwrap_or(128);
+            let a = 16 * (left[7] + top[7]);
+            let mut hsum = 0i32;
+            for xp in 0..4isize {
+                let lo = if 2 - xp < 0 { corner } else { top[(2 - xp) as usize] };
+                hsum += (xp + 1) as i32 * (top[(4 + xp) as usize] - lo);
+            }
+            let mut vsum = 0i32;
+            for yp in 0..4isize {
+                let lo = if 2 - yp < 0 { corner } else { left[(2 - yp) as usize] };
+                vsum += (yp + 1) as i32 * (left[(4 + yp) as usize] - lo);
+            }
+            let b = (34 * hsum + 32) >> 6;
+            let c = (34 * vsum + 32) >> 6;
             for yy in 0..8isize {
                 for xx in 0..8isize {
-                    let v = if !top_avail && left_avail {
-                        left[yy as usize]
-                    } else if !top_avail {
-                        128
-                    } else {
-                        let s = xx + yy;
-                        let gt = |i: isize| -> i32 {
-                            if i < 0 {
-                                corner
-                            } else if i <= 7 {
-                                top[i as usize]
-                            } else {
-                                top[7]
-                            }
-                        };
-                        if s == 0 {
-                            (corner + 2 * top[0] + top[1] + 2) >> 2
-                        } else if s <= 7 {
-                            (gt(s - 1) + 2 * gt(s) + gt(s + 1) + 2) >> 2
-                        } else if s == 8 {
-                            (top[6] + 3 * top[7] + 2) >> 2
-                        } else {
-                            top[7]
-                        }
-                    };
+                    let v = (a + b * (xx as i32 - 3) + c * (yy as i32 - 3) + 16) >> 5;
                     out[yy as usize * 8 + xx as usize] = clip255(v);
                 }
             }
         }
         _ => {
-            // DC with quadrant subtypes (8.3.3.2)
-            let dc_left_top = (left[0] + left[1] + left[2] + left[3] + 2) >> 2;
-            let dc_left_bottom = (left[4] + left[5] + left[6] + left[7] + 2) >> 2;
-            let dc_top_left = (top[0] + top[1] + top[2] + top[3] + 2) >> 2;
-            let dc_top_right = (top[4] + top[5] + top[6] + top[7] + 2) >> 2;
-            let dc_all = (top.iter().sum::<i32>() + left.iter().sum::<i32>() + 8) >> 4;
-            for yy in 0..8 {
-                for xx in 0..8 {
-                    let v = match (xx < 4, yy < 4) {
-                        (true, true) => {
-                            if left_avail {
-                                dc_left_top
-                            } else if top_avail {
-                                dc_top_left
-                            } else {
-                                128
-                            }
-                        }
-                        (false, true) => {
-                            if top_avail {
-                                dc_top_left
-                            } else if left_avail {
-                                dc_left_top
-                            } else {
-                                128
-                            }
-                        }
-                        (true, false) => {
-                            if left_avail {
-                                dc_left_bottom
-                            } else if top_avail {
-                                dc_all
-                            } else {
-                                128
-                            }
-                        }
-                        (false, false) => {
-                            if top_avail {
-                                dc_top_right
-                            } else if left_avail {
-                                dc_left_bottom
-                            } else {
-                                128
-                            }
-                        }
-                    };
-                    out[yy * 8 + xx] = clip255(v);
+            // Intra_Chroma_DC (8.3.4.1): per 4x4 chroma block in the
+            // inverse 4x4 chroma block scan (6.4.7: 4 blocks in raster
+            // order for 4:2:0).
+            for idx in 0..4usize {
+                let xo = (idx % 2) * 4;
+                let yo = (idx / 2) * 4;
+                let ta = &top_avail[xo..xo + 4];
+                let la = &left_avail[yo..yo + 4];
+                let top_ok = ta.iter().all(|&a| a);
+                let left_ok = la.iter().all(|&a| a);
+                let v = if idx == 0 || (xo > 0 && yo > 0) {
+                    if top_ok && left_ok {
+                        let s: i32 = top[xo..xo + 4].iter().sum::<i32>()
+                            + left[yo..yo + 4].iter().sum::<i32>();
+                        (s + 4) >> 3
+                    } else if left_ok {
+                        let s: i32 = left[yo..yo + 4].iter().sum::<i32>();
+                        (s + 2) >> 2
+                    } else if top_ok {
+                        let s: i32 = top[xo..xo + 4].iter().sum::<i32>();
+                        (s + 2) >> 2
+                    } else {
+                        128
+                    }
+                } else if xo > 0 {
+                    // xO > 0 and yO == 0
+                    if top_ok {
+                        let s: i32 = top[xo..xo + 4].iter().sum::<i32>();
+                        (s + 2) >> 2
+                    } else if left_ok {
+                        let s: i32 = left[yo..yo + 4].iter().sum::<i32>();
+                        (s + 2) >> 2
+                    } else {
+                        128
+                    }
+                } else {
+                    // xO == 0 and yO > 0
+                    if left_ok {
+                        let s: i32 = left[yo..yo + 4].iter().sum::<i32>();
+                        (s + 2) >> 2
+                    } else if top_ok {
+                        let s: i32 = top[xo..xo + 4].iter().sum::<i32>();
+                        (s + 2) >> 2
+                    } else {
+                        128
+                    }
+                };
+                for yy in 0..4 {
+                    for xx in 0..4 {
+                        out[(yo + yy) * 8 + (xo + xx)] = clip255(v);
+                    }
                 }
             }
         }

@@ -8,7 +8,7 @@ use crate::decoder::{CurrentPicture, Decoder, SliceHeader};
 use crate::error::{Error, Result};
 use crate::mbinfo::*;
 use crate::picture::Picture;
-use crate::predict::{predict_chroma, predict_luma_16, predict_luma_4x4, IntraCtx};
+use crate::predict::{blk4_xy, predict_chroma, predict_luma_16, predict_luma_4x4, IntraCtx};
 use crate::residual::*;
 use crate::tables;
 
@@ -21,6 +21,7 @@ fn ac_scan() -> Vec<usize> {
     ZIGZAG_4X4[1..].to_vec()
 }
 
+#[derive(Clone, Copy)]
 struct Partition {
     x: usize, // luma picture coords of partition origin
     y: usize,
@@ -45,11 +46,17 @@ pub fn decode_slice_data(
     if cur.pps.entropy_coding_mode_flag {
         return Err(Error::Unsupported("CABAC entropy coding"));
     }
-    if sh.slice_type == 1 {
-        // B-slice macroblock types / direct prediction are not yet
-        // validated against the oracle; reject by name rather than
-        // risk silent misdecoding from the guessed mb_type table.
-        return Err(Error::Unsupported("B slices"));
+    if sh.slice_type != 0 && sh.slice_type != 1 && sh.slice_type != 2 {
+        return Err(Error::Unsupported("slice type (SP/SI)"));
+    }
+    if cur.pps.transform_8x8_mode_flag {
+        return Err(Error::Unsupported("8x8 transform (transform_8x8_mode_flag)"));
+    }
+    if cur.sps.chroma_format_idc != 1 {
+        return Err(Error::Unsupported(match cur.sps.chroma_format_idc {
+            0 => "monochrome video (chroma_format_idc=0)",
+            _ => "chroma_format_idc != 1 (non-4:2:0)",
+        }));
     }
     let width_mbs = cur.width_mbs;
     let height_mbs = cur.height_mbs;
@@ -59,39 +66,30 @@ pub fn decode_slice_data(
     let mut r = BitReader::new(rbsp);
     r.set_bit_pos(sh.data_bit_pos);
     let mut mb_idx = sh.first_mb_in_slice as usize;
-    let debug = dec.debug();
-    let mut mb_count = 0usize;
-    while mb_idx < total_mbs {
-        if sh.slice_type == 0 {
-            // P/SP: mb_skip_run
+    // 7.3.4 slice_data: CAVLC moreDataFlag starts true; mb_skip_run is
+    // read at the top of each iteration for P/SP slices; after a
+    // non-empty skip run moreDataFlag = more_rbsp_data(); macroblock_layer
+    // is invoked only when moreDataFlag; at the end of each iteration
+    // moreDataFlag = more_rbsp_data().
+    let mut more = mb_idx < total_mbs;
+    while more && mb_idx < total_mbs {
+        if sh.slice_type == 0 || sh.slice_type == 1 {
             let skip_run = r.ue()? as usize;
-            for _ in 0..skip_run {
-                if mb_idx >= total_mbs {
-                    break;
-                }
+            let mut left = skip_run;
+            while left > 0 && mb_idx < total_mbs {
                 decode_skip_mb(dec, sh, slice_id, mb_idx, prev_qp)?;
                 mb_idx += 1;
-                mb_count += 1;
+                left -= 1;
             }
-            if mb_idx >= total_mbs {
-                break;
+            if skip_run > 0 {
+                more = r.more_rbsp_data();
             }
         }
-        if mb_count > 0 && !r.more_rbsp_data() {
-            break;
+        if more && mb_idx < total_mbs {
+            decode_one_mb(dec, sh, slice_id, &mut r, mb_idx, &mut prev_qp)?;
+            mb_idx += 1;
         }
-        if mb_idx >= total_mbs {
-            break;
-        }
-        if sh.slice_type == 0 {
-            // Non-skip P macroblocks carry residuals whose
-            // total_zeros/run_before tables are not yet calibrated;
-            // reject by name (skip-run MBs above are fully validated).
-            return Err(Error::Unsupported("non-skip P macroblocks (residual P)"));
-        }
-        decode_one_mb(dec, sh, slice_id, &mut r, mb_idx, &mut prev_qp, debug)?;
-        mb_idx += 1;
-        mb_count += 1;
+        more = r.more_rbsp_data();
     }
     Ok(())
 }
@@ -101,7 +99,7 @@ fn mb_xy(cur: &CurrentPicture, mb_idx: usize) -> (usize, usize) {
 }
 
 /// Motion of the cell containing picture sample (sx, sy) in `pic_mb_infos`.
-fn cell_motion_at(
+fn _cell_motion_at(
     mb_infos: &[MbInfo],
     width_mbs: usize,
     height_mbs: usize,
@@ -127,63 +125,181 @@ fn cell_motion_at(
     Some(info.motion[cell])
 }
 
-fn mvp_for(
-    cur: &CurrentPicture,
-    slice_id: u32,
-    part_x: usize,
-    part_y: usize,
-    part_w: usize,
-    part_h: usize,
-    list: usize,
-    ref_idx: i8,
-) -> [i32; 2] {
-    let cand = |sx: isize, sy: isize| -> Option<CellMotion> {
-        // Candidate must not be inside the current partition itself.
-        if sx >= part_x as isize
-            && sx < (part_x + part_w) as isize
-            && sy >= part_y as isize
-            && sy < (part_y + part_h) as isize
-        {
-            return None;
+/// Provisional motion of the cells of the macroblock being decoded. A cell
+/// is `None` until the partition covering it has been decoded; neighbour
+/// lookups use this to mark not-yet-decoded partitions unavailable
+/// (8.4.1.3.2).
+type CellMap = [Option<CellMotion>; 16];
+
+fn store_cells(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usize) {
+    let c0x = (part.x - mb_px) / 4;
+    let c0y = (part.y - mb_py) / 4;
+    let cw = part.w / 4;
+    let ch = part.h / 4;
+    let m = CellMotion {
+        mv0: part.mv0,
+        mv1: part.mv1,
+        ref0: part.ref0,
+        ref1: part.ref1,
+        used0: part.use_l0,
+        used1: part.use_l1,
+    };
+    for cy in c0y..c0y + ch {
+        for cx in c0x..c0x + cw {
+            map[cy * 4 + cx] = Some(m);
         }
-        cell_motion_at(
-            &cur.mb_infos,
-            cur.width_mbs,
-            cur.height_mbs,
-            sx,
-            sy,
-            slice_id,
-            slice_id,
-        )
-    };
-    let a = cand(part_x as isize - 1, (part_y + part_h - 1) as isize);
-    let b = cand((part_x + part_w - 1) as isize, part_y as isize - 1);
-    let mut c = cand((part_x + part_w) as isize, part_y as isize - 1);
-    if c.is_none() {
-        c = cand(part_x as isize - 1, part_y as isize - 1);
     }
-    let get_mv = |m: &Option<CellMotion>| -> Option<([i32; 2], i8)> {
-        let m = m.as_ref()?;
-        let (mv, rf, used) = if list == 0 {
-            (m.mv0, m.ref0, m.used0)
-        } else {
-            (m.mv1, m.ref1, m.used1)
-        };
-        if used { Some((mv, rf)) } else { None }
-    };
-    for cand_m in [&a, &b, &c] {
-        if let Some((mv, rf)) = get_mv(cand_m) {
-            if rf == ref_idx {
-                return mv;
+}
+
+/// Store only one list's motion into the provisional cell map, preserving
+/// the other list's already-derived motion.
+fn store_cell_list(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usize, list: usize) {
+    let c0x = (part.x - mb_px) / 4;
+    let c0y = (part.y - mb_py) / 4;
+    let cw = part.w / 4;
+    let ch = part.h / 4;
+    for cy in c0y..c0y + ch {
+        for cx in c0x..c0x + cw {
+            let cell = map[cy * 4 + cx].get_or_insert_with(CellMotion::default);
+            if list == 0 {
+                cell.mv0 = part.mv0;
+                cell.ref0 = part.ref0;
+                cell.used0 = part.use_l0;
+            } else {
+                cell.mv1 = part.mv1;
+                cell.ref1 = part.ref1;
+                cell.used1 = part.use_l1;
             }
         }
     }
-    for cand_m in [&a, &b, &c] {
-        if let Some((mv, _rf)) = get_mv(cand_m) {
-            return mv;
+}
+
+/// List-0 motion of the neighbouring partition containing picture sample
+/// (sx, sy), derived per 8.4.1.3.2. `available` is the partition
+/// availability (sample in picture, same slice, decoded partition);
+/// unavailable/intra/predFlagL0=0 produce mv (0,0) and refIdx -1.
+fn neighbour_list(
+    cur: &CurrentPicture,
+    mb_cells: &CellMap,
+    mb_x: usize,
+    mb_y: usize,
+    slice_id: u32,
+    sx: isize,
+    sy: isize,
+    list: usize,
+) -> Neighbour {
+    let none = Neighbour { available: false, mv: [0, 0], ref_idx: -1 };
+    if sx < 0 || sy < 0 {
+        return none;
+    }
+    let (sxu, syu) = (sx as usize, sy as usize);
+    let nmx = sxu / 16;
+    let nmy = syu / 16;
+    if nmx >= cur.width_mbs || nmy >= cur.height_mbs {
+        return none;
+    }
+    let cell = ((syu % 16) / 4) * 4 + (sxu % 16) / 4;
+    let motion = if (nmx, nmy) == (mb_x, mb_y) {
+        match mb_cells[cell] {
+            Some(m) => m,
+            None => return none,
+        }
+    } else {
+        let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
+        if !info.decoded || info.slice_id != slice_id {
+            return none;
+        }
+        if info.intra {
+            return Neighbour { available: true, mv: [0, 0], ref_idx: -1 };
+        }
+        info.motion[cell]
+    };
+    let (used, mv, ref_idx) = if list == 0 {
+        (motion.used0, motion.mv0, motion.ref0)
+    } else {
+        (motion.used1, motion.mv1, motion.ref1)
+    };
+    if !used {
+        return Neighbour { available: true, mv: [0, 0], ref_idx: -1 };
+    }
+    Neighbour { available: true, mv, ref_idx }
+}
+
+#[derive(Clone, Copy)]
+struct Neighbour {
+    available: bool,
+    mv: [i32; 2],
+    ref_idx: i8,
+}
+
+/// Luma motion vector prediction for list 0 (8.4.1.3, 8.4.1.3.1) of the
+/// partition `part` (picture luma coordinates). Directional prediction
+/// (8-203..8-206) applies to the two partitions of a 16x8 / 8x16
+/// macroblock type; every other partition uses the median rule.
+fn mvp_list(
+    cur: &CurrentPicture,
+    mb_cells: &CellMap,
+    mb_x: usize,
+    mb_y: usize,
+    slice_id: u32,
+    part: &Partition,
+    ref_idx: i8,
+    list: usize,
+) -> [i32; 2] {
+    let x = part.x as isize;
+    let y = part.y as isize;
+    let w = part.w as isize;
+    let a = neighbour_list(cur, mb_cells, mb_x, mb_y, slice_id, x - 1, y, list);
+    let b = neighbour_list(cur, mb_cells, mb_x, mb_y, slice_id, x, y - 1, list);
+    // Neighbour C is the partition containing the sample above-right of
+    // the partition, i.e. (x + predPartWidth, y - 1) per Table 6-2; when
+    // that partition is unavailable it is replaced by the above-left
+    // partition D (8-214..8-216).
+    let mut c = neighbour_list(cur, mb_cells, mb_x, mb_y, slice_id, x + w, y - 1, list);
+    if !c.available {
+        c = neighbour_list(cur, mb_cells, mb_x, mb_y, slice_id, x - 1, y - 1, list);
+    }
+    let rel_x = part.x - mb_x * 16;
+    let rel_y = part.y - mb_y * 16;
+    if part.w == 16 && part.h == 8 {
+        if rel_y == 0 {
+            if b.ref_idx == ref_idx {
+                return b.mv;
+            }
+        } else if a.ref_idx == ref_idx {
+            return a.mv;
+        }
+    } else if part.w == 8 && part.h == 16 {
+        if rel_x == 0 {
+            if a.ref_idx == ref_idx {
+                return a.mv;
+            }
+        } else if c.ref_idx == ref_idx {
+            return c.mv;
         }
     }
-    [0, 0]
+    // 8.4.1.3.1 median derivation.
+    let (mv_a, ref_a) = (a.mv, a.ref_idx);
+    let (mut mv_b, mut ref_b) = (b.mv, b.ref_idx);
+    let (mut mv_c, mut ref_c) = (c.mv, c.ref_idx);
+    if !b.available && !c.available && a.available {
+        mv_b = mv_a;
+        ref_b = ref_a;
+        mv_c = mv_a;
+        ref_c = ref_a;
+    }
+    let matches = [ref_a == ref_idx, ref_b == ref_idx, ref_c == ref_idx];
+    let count = matches.iter().filter(|&&m| m).count();
+    if count == 1 {
+        if matches[0] {
+            return mv_a;
+        }
+        if matches[1] {
+            return mv_b;
+        }
+        return mv_c;
+    }
+    [median3(mv_a[0], mv_b[0], mv_c[0]), median3(mv_a[1], mv_b[1], mv_c[1])]
 }
 
 /// Component-wise median of three i32 values (computed in i64 so
@@ -194,53 +310,57 @@ fn median3(a: i32, b: i32, c: i32) -> i32 {
     med.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-/// MVP for P_Skip macroblocks (spec 8.4.2.4 family): the component-wise
-/// median of the A/B/C neighbour MVs (list 0) when all three are
-/// available; otherwise the first available of A, B, C; otherwise zero.
-/// (Normal inter partitions use the ref-matching priority rule in
-/// `mvp_for`; only the skip derivation is a median.)
+/// MVP for a P_Skip macroblock (8.4.1.1): refIdxL0 = 0. Zero when the left
+/// or above macroblock is unavailable, or when either derived neighbour
+/// has refIdxL0 == 0 and a zero vector; otherwise the 8.4.1.3 prediction
+/// with refIdxL0 = 0 (median rule).
 fn skip_mvp(cur: &CurrentPicture, slice_id: u32, x: usize, y: usize) -> [i32; 2] {
-    let cand = |sx: isize, sy: isize| -> Option<[i32; 2]> {
-        let m = cell_motion_at(&cur.mb_infos, cur.width_mbs, cur.height_mbs, sx, sy, slice_id, slice_id)?;
-        if m.used0 {
-            Some(m.mv0)
-        } else {
-            None
-        }
+    let (mb_x, mb_y) = (x / 16, y / 16);
+    let empty: CellMap = [None; 16];
+    let a = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x as isize - 1, y as isize, 0);
+    let b = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x as isize, y as isize - 1, 0);
+    if !a.available || !b.available {
+        return [0, 0];
+    }
+    if (a.ref_idx == 0 && a.mv == [0, 0]) || (b.ref_idx == 0 && b.mv == [0, 0]) {
+        return [0, 0];
+    }
+    let part = Partition {
+        x,
+        y,
+        w: 16,
+        h: 16,
+        use_l0: true,
+        use_l1: false,
+        direct: false,
+        mv0: [0, 0],
+        mv1: [0, 0],
+        ref0: 0,
+        ref1: -1,
     };
-    let a = cand(x as isize - 1, (y + 15) as isize);
-    let b = cand((x + 15) as isize, y as isize - 1);
-    let mut c = cand((x + 16) as isize, y as isize - 1);
-    if c.is_none() {
-        c = cand(x as isize - 1, y as isize - 1);
-    }
-    match (a, b, c) {
-        (Some(a), Some(b), Some(c)) => [median3(a[0], b[0], c[0]), median3(a[1], b[1], c[1])],
-        (Some(a), _, _) => a,
-        (_, Some(b), _) => b,
-        (_, _, Some(c)) => c,
-        _ => [0, 0],
-    }
+    mvp_list(cur, &empty, mb_x, mb_y, slice_id, &part, 0, 0)
 }
 
-fn read_ref_idx(r: &mut BitReader, num_refs: usize) -> Result<i8> {
-    if num_refs <= 1 {
+/// Read ref_idx_l0 when the syntax element is present
+/// (`num_ref_idx_l0_active_minus1 > 0`). Descriptor is te(v) (9.1):
+/// when the range x is 1 (num_refs == 2), codeNum = !b for the single
+/// read bit (9-3); otherwise (x > 1) ue(v). Valid values are
+/// 0..=num_ref_idx_l0_active_minus1.
+fn read_ref_idx(r: &mut BitReader, present: bool, num_refs: usize) -> Result<i8> {
+    if !present {
         return Ok(0);
     }
-    let v = r.ue()?;
+    let v = if num_refs == 2 { 1 - r.bit()? } else { r.ue()? };
     if (v as usize) >= num_refs {
-        return Err(Error::Invalid("ref_idx out of range (truncated-ue max case unsupported)"));
+        return Err(Error::Invalid("ref_idx_l0 out of range"));
     }
     Ok(v as i8)
 }
 
-fn read_mvd(r: &mut BitReader) -> Result<i32> {
-    Ok(r.se()?)
-}
-
-/// Neighbour coded status for coeff-token nC of luma block (bx,by)
-/// within the MB at (mb_x,mb_y). `coded` is per-block AC/full coded
-/// flags already parsed in this MB (raster order).
+/// nC for a luma 4x4 block (bx,by) of the MB at mb_idx (9.2.1): the
+/// average TotalCoeff of the left and above neighbouring blocks (AC-only
+/// TotalCoeff for Intra16 neighbours, full TotalCoeff for inter). `coded`
+/// and `tc` are the current MB's per-block values parsed so far.
 fn nc_luma_block(
     cur: &CurrentPicture,
     mb_idx: usize,
@@ -248,47 +368,41 @@ fn nc_luma_block(
     by: usize,
     slice_id: u32,
     coded_in_mb: &[bool; 16],
-    intra16_ac: bool,
-) -> usize {
+    tc_in_mb: &[u8; 16],
+) -> i32 {
     let (mb_x, mb_y) = mb_xy(cur, mb_idx);
-    let neighbour_coded = |gx: isize, gy: isize| -> usize {
-        // gx,gy are 4x4 block coordinates in picture /4 units.
-        // Unavailable neighbours count as coded for luma AC nC (9.5.5.1);
-        // this is what makes the corner block of a slice use the
-        // nC=2..3 coeff_token table.
+    let neighbour = |gx: isize, gy: isize| -> Option<u8> {
         if gx < 0 || gy < 0 {
-            return 1;
+            return None;
         }
         let (gxu, gyu) = (gx as usize, gy as usize);
         let (nmx, nmy) = (gxu / 4, gyu / 4);
+        let cell = (gyu % 4) * 4 + (gxu % 4);
         if (nmx, nmy) == (mb_x, mb_y) {
-            let idx = (gyu % 4) * 4 + (gxu % 4);
-            if coded_in_mb[idx] {
-                return 1;
-            }
-            return 0;
+            return Some(if coded_in_mb[cell] { tc_in_mb[cell] } else { 0 });
         }
         if nmx >= cur.width_mbs || nmy >= cur.height_mbs {
-            return 1;
+            return None;
         }
-        let nidx = nmy * cur.width_mbs + nmx;
-        let info = &cur.mb_infos[nidx];
+        let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
         if !info.decoded || info.slice_id != slice_id {
-            return 1;
+            return None;
         }
-        let cell = (gyu % 4) * 4 + (gxu % 4);
-        let _ = intra16_ac;
-        if info.coeff_luma[cell] {
-            1
-        } else {
-            0
-        }
+        Some(if info.coeff_luma[cell] { info.tc_luma[cell] } else { 0 })
     };
-    let left = neighbour_coded((mb_x * 4 + bx) as isize - 1, (mb_y * 4 + by) as isize);
-    let top = neighbour_coded((mb_x * 4 + bx) as isize, (mb_y * 4 + by) as isize - 1);
-    left + top
+    let na = neighbour((mb_x * 4 + bx) as isize - 1, (mb_y * 4 + by) as isize);
+    let nb = neighbour((mb_x * 4 + bx) as isize, (mb_y * 4 + by) as isize - 1);
+    match (na, nb) {
+        (Some(a), Some(b)) => (a as i32 + b as i32 + 1) >> 1,
+        (Some(a), None) => a as i32,
+        (None, Some(b)) => b as i32,
+        (None, None) => 0,
+    }
 }
 
+/// nC for a chroma 4x4 AC block (bx,by) of component `comp` (0=Cb, 1=Cr)
+/// in the 2x2 chroma grid of the MB (9.2.1). Chroma DC blocks always use
+/// nC = -1 (ChromaArrayType 1) and do not call this.
 fn nc_chroma_block(
     cur: &CurrentPicture,
     mb_idx: usize,
@@ -297,44 +411,107 @@ fn nc_chroma_block(
     by: usize,
     slice_id: u32,
     coded_in_mb: &[[bool; 4]; 2],
-) -> usize {
-    // Chroma AC blocks: 2x2 grid of 4x4 blocks per component.
-    let neighbour_coded = |gx: isize, gy: isize| -> usize {
+    tc_in_mb: &[[u8; 4]; 2],
+) -> i32 {
+    let (mb_x, mb_y) = mb_xy(cur, mb_idx);
+    let neighbour = |gx: isize, gy: isize| -> Option<u8> {
         if gx < 0 || gy < 0 {
-            return 0;
+            return None;
         }
         let (gxu, gyu) = (gx as usize, gy as usize);
-        let (mb_x, mb_y) = mb_xy(cur, mb_idx);
         let (nmx, nmy) = (gxu / 2, gyu / 2);
+        let idx = (gyu % 2) * 2 + (gxu % 2);
         if (nmx, nmy) == (mb_x, mb_y) {
-            let idx = (gyu % 2) * 2 + (gxu % 2);
-            if coded_in_mb[comp][idx] {
-                return 1;
-            }
-            return 0;
+            return Some(if coded_in_mb[comp][idx] { tc_in_mb[comp][idx] } else { 0 });
         }
         if nmx >= cur.width_mbs || nmy >= cur.height_mbs {
-            return 0;
+            return None;
         }
         let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
         if !info.decoded || info.slice_id != slice_id {
-            return 0;
+            return None;
         }
-        // Map chroma block to luma cells: chroma block (gxu%2, gyu%2)
-        // covers luma cells (2*(gxu%2).., 2*(gyu%2)..)
-        let cell_x = (gxu % 2) * 2;
-        let cell_y = (gyu % 2) * 2;
-        let cell = cell_y * 4 + cell_x;
-        if info.coeff_chroma[cell] {
-            1
-        } else {
-            0
-        }
+        Some(info.tc_chroma[comp][idx])
     };
-    let gb_x = mb_idx % cur.width_mbs * 2 + bx;
-    let gb_y = mb_idx / cur.width_mbs * 2 + by;
-    neighbour_coded(gb_x as isize - 1, gb_y as isize)
-        + neighbour_coded(gb_x as isize, gb_y as isize - 1)
+    let gb_x = mb_x * 2 + bx;
+    let gb_y = mb_y * 2 + by;
+    let na = neighbour(gb_x as isize - 1, gb_y as isize);
+    let nb = neighbour(gb_x as isize, gb_y as isize - 1);
+    match (na, nb) {
+        (Some(a), Some(b)) => (a as i32 + b as i32 + 1) >> 1,
+        (Some(a), None) => a as i32,
+        (None, Some(b)) => b as i32,
+        (None, None) => 0,
+    }
+}
+
+/// The 16 4x4 direct-mode partitions of B_Skip / B_Direct_16x16
+/// (8.4.1: mbPartIdx 0..3 over 8x8 quadrants, subMbPartIdx 0..3).
+fn direct_16x16_partitions(mb_px: usize, mb_py: usize) -> Vec<Partition> {
+    let mut v = Vec::with_capacity(16);
+    for mb_part in 0..4 {
+        let qx = mb_px + (mb_part % 2) * 8;
+        let qy = mb_py + (mb_part / 2) * 8;
+        for sub in 0..4 {
+            v.push(Partition {
+                x: qx + (sub % 2) * 4,
+                y: qy + (sub / 2) * 4,
+                w: 4,
+                h: 4,
+                use_l0: false,
+                use_l1: false,
+                direct: true,
+                mv0: [0, 0],
+                mv1: [0, 0],
+                ref0: -1,
+                ref1: -1,
+            });
+        }
+    }
+    v
+}
+
+/// The four 4x4 direct-mode partitions of one B_Direct_8x8 sub-macroblock.
+fn direct_8x8_partitions(sx: usize, sy: usize) -> Vec<Partition> {
+    let mut v = Vec::with_capacity(4);
+    for sub in 0..4 {
+        v.push(Partition {
+            x: sx + (sub % 2) * 4,
+            y: sy + (sub / 2) * 4,
+            w: 4,
+            h: 4,
+            use_l0: false,
+            use_l1: false,
+            direct: true,
+            mv0: [0, 0],
+            mv1: [0, 0],
+            ref0: -1,
+            ref1: -1,
+        });
+    }
+    v
+}
+
+fn fill_motion_from_partitions(info: &mut MbInfo, partitions: &[Partition], mb_px: usize, mb_py: usize) {
+    for part in partitions {
+        let px0 = (part.x - mb_px) / 4;
+        let py0 = (part.y - mb_py) / 4;
+        let pw = part.w / 4;
+        let ph = part.h / 4;
+        let m = CellMotion {
+            mv0: part.mv0,
+            mv1: part.mv1,
+            ref0: part.ref0,
+            ref1: part.ref1,
+            used0: part.use_l0,
+            used1: part.use_l1,
+        };
+        for cy in py0..py0 + ph {
+            for cx in px0..px0 + pw {
+                info.motion[cy * 4 + cx] = m;
+            }
+        }
+    }
 }
 
 fn decode_skip_mb(
@@ -344,18 +521,56 @@ fn decode_skip_mb(
     mb_idx: usize,
     qp: i32,
 ) -> Result<()> {
-    let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
-    let (mb_x, mb_y) = mb_xy(cur, mb_idx);
-    let x = mb_x * 16;
-    let y = mb_y * 16;
-    let mvp = skip_mvp(cur, slice_id, x, y);
-    let partitions = vec![Partition { x, y, w: 16, h: 16, use_l0: true, use_l1: false, direct: false, mv0: mvp, mv1: [0, 0], ref0: 0, ref1: -1 }];
+    let (mb_x, mb_y, partitions) = {
+        let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
+        let (mb_x, mb_y) = mb_xy(cur, mb_idx);
+        let (x, y) = (mb_x * 16, mb_y * 16);
+        let partitions = if sh.slice_type == 1 {
+            let mut parts = direct_16x16_partitions(x, y);
+            resolve_direct(cur, sh, slice_id, mb_idx, x, y, &mut parts)?;
+            parts
+        } else {
+            let mvp = skip_mvp(cur, slice_id, x, y);
+            vec![Partition {
+                x,
+                y,
+                w: 16,
+                h: 16,
+                use_l0: true,
+                use_l1: false,
+                direct: false,
+                mv0: mvp,
+                mv1: [0, 0],
+                ref0: 0,
+                ref1: -1,
+            }]
+        };
+        (mb_x, mb_y, partitions)
+    };
+    let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
     let zero_levels: [[i32; 16]; 16] = [[0; 16]; 16];
     let zero_chroma_ac: [[[i32; 16]; 4]; 2] = [[[0; 16]; 4]; 2];
     let zero_dc: [[i32; 4]; 2] = [[0; 4]; 2];
-    let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
     let mut info = MbInfo::default();
-    reconstruct_inter(cur, sh, mb_idx, &mut info, &partitions, qp, qp, &zero_levels, &zero_chroma_ac, &zero_dc, 0, 0, true)?;
+    let qpc = [
+        chroma_qp(qp, cur.pps.chroma_qp_index_offset),
+        chroma_qp(qp, cur.pps.second_chroma_qp_index_offset),
+    ];
+    reconstruct_inter(
+        cur,
+        sh,
+        mb_idx,
+        &mut info,
+        &partitions,
+        qp,
+        qpc,
+        &zero_levels,
+        &zero_chroma_ac,
+        &zero_dc,
+        0,
+        0,
+        true,
+    )?;
     info.decoded = true;
     info.slice_id = slice_id;
     info.kind = MbKind::Skip;
@@ -363,11 +578,61 @@ fn decode_skip_mb(
     info.intra = false;
     info.qp = qp;
     info.part_mode = PART_16X16;
-    for cell in 0..16 {
-        info.motion[cell] = CellMotion { mv0: mvp, mv1: [0, 0], ref0: 0, ref1: -1, used0: true, used1: false };
-    }
+    fill_motion_from_partitions(&mut info, &partitions, mb_x * 16, mb_y * 16);
     cur.mb_infos[mb_idx] = info;
     Ok(())
+}
+
+/// Neighbour 4x4 block input for the Intra4x4PredMode derivation of
+/// luma4x4BlkIdx `k` in the current I_NxN macroblock (6.4.11.4, 6.4.12.1,
+/// 6.4.13.1, 8.3.1.1). Returns (available, is_inter, is_intra4x4, mode).
+fn intra4x4_neighbour(
+    cur: &CurrentPicture,
+    mb_x: usize,
+    mb_y: usize,
+    slice_id: u32,
+    k: usize,
+    is_a: bool,
+    cur_modes: &[u8; 16],
+) -> (bool, bool, bool, u8) {
+    let (bx, by) = blk4_xy(k);
+    let (x_o, y_o) = ((bx * 4) as isize, (by * 4) as isize);
+    // Table 6-2: xD = -1,yD = 0 for A; xD = 0,yD = -1 for B.
+    let (x_n, y_n) = if is_a { (x_o - 1, y_o) } else { (x_o, y_o - 1) };
+    // 6.4.12.1 Table 6-3 for frame (non-MBAFF) coding.
+    let (nmx, nmy, x_w, y_w): (isize, isize, usize, usize) = if x_n < 0 && y_n < 0 {
+        (mb_x as isize - 1, mb_y as isize - 1, (x_n + 16) as usize, (y_n + 16) as usize)
+    } else if x_n < 0 && (0..16).contains(&y_n) {
+        (mb_x as isize - 1, mb_y as isize, (x_n + 16) as usize, y_n as usize)
+    } else if (0..16).contains(&x_n) && y_n < 0 {
+        (mb_x as isize, mb_y as isize - 1, x_n as usize, (y_n + 16) as usize)
+    } else if (0..16).contains(&x_n) && (0..16).contains(&y_n) {
+        (mb_x as isize, mb_y as isize, x_n as usize, y_n as usize)
+    } else {
+        return (false, false, false, 2);
+    };
+    if nmx < 0 || nmy < 0 {
+        return (false, false, false, 2);
+    }
+    let (nmx, nmy) = (nmx as usize, nmy as usize);
+    if nmx >= cur.width_mbs || nmy >= cur.height_mbs {
+        return (false, false, false, 2);
+    }
+    let blk = crate::predict::blk4_idx(x_w, y_w);
+    if nmx == mb_x && nmy == mb_y {
+        // Current MB is Intra_4x4; the block was derived earlier in scan
+        // order.
+        return (true, false, true, cur_modes[blk]);
+    }
+    let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
+    if !info.decoded || info.slice_id != slice_id {
+        return (false, false, false, 2);
+    }
+    if info.intra && info.part_mode == PART_INTRA_NXN {
+        (true, false, true, info.intra4_mode[blk])
+    } else {
+        (true, !info.intra, false, 2)
+    }
 }
 
 fn decode_one_mb(
@@ -377,399 +642,547 @@ fn decode_one_mb(
     r: &mut BitReader,
     mb_idx: usize,
     prev_qp: &mut i32,
-    debug: bool,
 ) -> Result<()> {
-    // --- mb_type ---
     let slice_type = sh.slice_type;
-    let mut partitions: Vec<Partition> = Vec::new();
-    let mut is_intra = false;
-    let is_nxn = false; // NxN rejected at mb_type (see below)
-    let mut intra16_pred: u8 = 0;
-    let mut intra16_cbp_chroma: u8 = 0;
-    let mut mb_kind = MbKind::Intra;
-    let mut direct16 = false;
-    let mut pred_already_read = false;
-
-    let cur0 = dec.current().ok_or(Error::Invalid("no current picture"))?;
-    let width_mbs = cur0.width_mbs;
-    let (mb_x, mb_y) = (mb_idx % width_mbs, mb_idx / width_mbs);
+    let (mb_x, mb_y) = {
+        let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
+        (mb_idx % cur.width_mbs, mb_idx / cur.width_mbs)
+    };
     let mb_px = mb_x * 16;
     let mb_py = mb_y * 16;
+    let mk = |x: usize, y: usize, w: usize, h: usize| Partition {
+        x,
+        y,
+        w,
+        h,
+        use_l0: true,
+        use_l1: false,
+        direct: false,
+        mv0: [0, 0],
+        mv1: [0, 0],
+        ref0: 0,
+        ref1: -1,
+    };
 
+    // --- mb_type (7.3.5, Tables 7-11 / 7-13 / 7-14) ---
+    let mut is_intra = false;
+    let mut intra16: Option<u8> = None;
+    let mut intra4_modes = [2u8; 16];
+    let mut sub_types: Option<[u8; 4]> = None;
+    let mut p8x8ref0 = false;
+    let mut partitions: Vec<Partition> = Vec::new();
+    let mut part_mode = PART_16X16;
+    let mut b_direct16 = false;
+    let mb_kind;
     match slice_type {
         2 => {
             is_intra = true;
+            mb_kind = MbKind::Intra;
             let idx = r.ue()?;
-            if idx == 0 {
-                // NxN intra subblock-mode / residual tables are not yet
-                // calibrated (rem coding and cbp alignment under
-                // investigation); reject by name.
-                return Err(Error::Unsupported("intra NxN macroblocks"));
-            } else if (1..=12).contains(&idx) {
-                let v = idx - 1;
-                intra16_cbp_chroma = (v / 4) as u8;
-                intra16_pred = (v % 4) as u8;
-            } else if idx == 13 {
-                return Err(Error::Unsupported("I_PCM macroblocks"));
-            } else {
-                return Err(Error::Invalid("I-slice mb_type index out of range"));
+            match idx {
+                0 => {} // I_NxN (Intra_4x4)
+                1..=24 => intra16 = Some((idx - 1) as u8),
+                25 => return Err(Error::Unsupported("I_PCM macroblocks")),
+                _ => return Err(Error::Invalid("I-slice mb_type out of range")),
             }
         }
         0 => {
-            mb_kind = MbKind::Inter;
-            let v = tables::decode_vlc(r, tables::MB_TYPE_P)?;
-            match v {
-                0 => partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: true, use_l1: false, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: -1 }),
+            let mt = r.ue()?;
+            mb_kind = if (5..=29).contains(&mt) { MbKind::Intra } else { MbKind::Inter };
+            match mt {
+                0 => {
+                    partitions.push(mk(mb_px, mb_py, 16, 16));
+                    part_mode = PART_16X16;
+                }
                 1 => {
-                    partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 8, use_l0: true, use_l1: false, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: -1 });
-                    partitions.push(Partition { x: mb_px, y: mb_py + 8, w: 16, h: 8, use_l0: true, use_l1: false, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: -1 });
+                    partitions.push(mk(mb_px, mb_py, 16, 8));
+                    partitions.push(mk(mb_px, mb_py + 8, 16, 8));
+                    part_mode = PART_16X8;
                 }
                 2 => {
-                    partitions.push(Partition { x: mb_px, y: mb_py, w: 8, h: 16, use_l0: true, use_l1: false, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: -1 });
-                    partitions.push(Partition { x: mb_px + 8, y: mb_py, w: 8, h: 16, use_l0: true, use_l1: false, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: -1 });
+                    partitions.push(mk(mb_px, mb_py, 8, 16));
+                    partitions.push(mk(mb_px + 8, mb_py, 8, 16));
+                    part_mode = PART_8X16;
                 }
                 3 | 4 => {
-                    // P_8x8 / P_L0_8x8: sub_mb_type per 8x8 (handled below)
-                    partitions = decode_p_8x8_partitions(r, dec, sh, slice_id, mb_px, mb_py, v == 4)?;
-                    pred_already_read = true;
+                    p8x8ref0 = mt == 4;
+                    let mut st = [0u8; 4];
+                    for s in st.iter_mut() {
+                        let v = r.ue()?;
+                        if v > 3 {
+                            return Err(Error::Invalid("P sub_mb_type out of range"));
+                        }
+                        *s = v as u8;
+                    }
+                    sub_types = Some(st);
+                    part_mode = PART_NXN;
                 }
                 5 => {
-                    // P_skip via mb_type (rare in CAVLC P due to skip_run)
-                    partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: true, use_l1: false, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: -1 });
-                    // MV = MVP, resolved in pred stage (marker: ref0=0, mv set later)
+                    is_intra = true;
                 }
-                _ => {
-                    return Err(Error::Unsupported("P-slice mb_type partition variant"));
+                6..=29 => {
+                    is_intra = true;
+                    intra16 = Some((mt - 6) as u8);
                 }
+                30 => return Err(Error::Unsupported("I_PCM macroblocks")),
+                _ => return Err(Error::Invalid("P-slice mb_type out of range")),
             }
         }
         1 => {
-            mb_kind = MbKind::Inter;
-            let v = tables::decode_vlc(r, tables::MB_TYPE_B)?;
-            match v {
-                15 => {
-                    direct16 = true;
-                    partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: true, use_l1: true, direct: true, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
-                    mb_kind = MbKind::Skip;
-                }
+            // Table 7-14 (B slices): 0..21 inter, 22 = B_8x8, 23..48 =
+            // I types indexed by mt - 23 in Table 7-11.
+            let mt = r.ue()?;
+            mb_kind = if mt >= 23 { MbKind::Intra } else { MbKind::Inter };
+            match mt {
                 0 => {
-                    direct16 = true;
-                    partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: true, use_l1: true, direct: true, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
+                    b_direct16 = true;
+                    partitions = direct_16x16_partitions(mb_px, mb_py);
+                    part_mode = PART_16X16;
                 }
-                1 => partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: true, use_l1: false, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: -1 }),
-                2 => partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: false, use_l1: true, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: -1, ref1: 0 }),
-                3 => partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 16, use_l0: true, use_l1: true, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 }),
-                4..=8 => {
-                    // 16x8: list combos (L0L0, L0L1, L1L0, L1L1, BiBi)
-                    let b_lists = match v {
-                        4 => vec![(true, false), (true, false)],
-                        5 => vec![(true, false), (false, true)],
-                        6 => vec![(false, true), (true, false)],
-                        7 => vec![(false, true), (false, true)],
-                        _ => vec![(true, true), (true, true)],
+                1..=3 => {
+                    let (u0, u1) = match mt {
+                        1 => (true, false),
+                        2 => (false, true),
+                        _ => (true, true),
                     };
-                    partitions.push(Partition { x: mb_px, y: mb_py, w: 16, h: 8, use_l0: b_lists[0].0, use_l1: b_lists[0].1, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
-                    partitions.push(Partition { x: mb_px, y: mb_py + 8, w: 16, h: 8, use_l0: b_lists[1].0, use_l1: b_lists[1].1, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
+                    let mut p = mk(mb_px, mb_py, 16, 16);
+                    p.use_l0 = u0;
+                    p.use_l1 = u1;
+                    p.ref0 = if u0 { 0 } else { -1 };
+                    p.ref1 = if u1 { 0 } else { -1 };
+                    partitions.push(p);
+                    part_mode = PART_16X16;
                 }
-                9..=13 => {
-                    let b_lists = match v {
-                        9 => vec![(true, false), (true, false)],
-                        10 => vec![(true, false), (false, true)],
-                        11 => vec![(false, true), (true, false)],
-                        12 => vec![(false, true), (false, true)],
-                        _ => vec![(true, true), (true, true)],
-                    };
-                    partitions.push(Partition { x: mb_px, y: mb_py, w: 8, h: 16, use_l0: b_lists[0].0, use_l1: b_lists[0].1, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
-                    partitions.push(Partition { x: mb_px + 8, y: mb_py, w: 8, h: 16, use_l0: b_lists[1].0, use_l1: b_lists[1].1, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
+                4..=21 => {
+                    // Two-partition types: pair = (mt - 4) / 2 runs over
+                    // (L0,L0),(L1,L1),(L0,L1),(L1,L0),(L0,Bi),(L1,Bi),
+                    // (Bi,L0),(Bi,L1),(Bi,Bi); even mt = 16x8, odd = 8x16.
+                    let pair = ((mt - 4) / 2) as usize;
+                    // Per pair: (pred of partition 0, pred of partition 1)
+                    // with pairs named L0_L0, L1_L1, L0_L1, L1_L0, L0_Bi,
+                    // L1_Bi, Bi_L0, Bi_L1, Bi_Bi (Table 7-14).
+                    let modes: [((bool, bool), (bool, bool)); 9] = [
+                        ((true, false), (true, false)),
+                        ((false, true), (false, true)),
+                        ((true, false), (false, true)),
+                        ((false, true), (true, false)),
+                        ((true, false), (true, true)),
+                        ((false, true), (true, true)),
+                        ((true, true), (true, false)),
+                        ((true, true), (false, true)),
+                        ((true, true), (true, true)),
+                    ];
+                    let is_16x8 = mt % 2 == 0;
+                    let (p0, p1) = modes[pair];
+                    for k in 0..2 {
+                        let (u0, u1) = if k == 0 { p0 } else { p1 };
+                        let mut p = if is_16x8 {
+                            mk(mb_px, mb_py + k * 8, 16, 8)
+                        } else {
+                            mk(mb_px + k * 8, mb_py, 8, 16)
+                        };
+                        p.use_l0 = u0;
+                        p.use_l1 = u1;
+                        p.ref0 = if u0 { 0 } else { -1 };
+                        p.ref1 = if u1 { 0 } else { -1 };
+                        partitions.push(p);
+                    }
+                    part_mode = if is_16x8 { PART_16X8 } else { PART_8X16 };
                 }
-                14 => {
-                    partitions = decode_b_8x8_partitions(r, dec, sh, slice_id, mb_px, mb_py)?;
-                    pred_already_read = true;
+                22 => {
+                    let mut st = [0u8; 4];
+                    for s in st.iter_mut() {
+                        let v = r.ue()?;
+                        if v > 12 {
+                            return Err(Error::Invalid("B sub_mb_type out of range"));
+                        }
+                        *s = v as u8;
+                    }
+                    sub_types = Some(st);
+                    part_mode = PART_NXN;
                 }
-                _ => {
-                    return Err(Error::Unsupported("B-slice mb_type partition variant"));
+                23 => {} // I_NxN
+                24..=47 => {
+                    is_intra = true;
+                    intra16 = Some((mt - 24) as u8);
                 }
+                48 => return Err(Error::Unsupported("I_PCM macroblocks")),
+                _ => return Err(Error::Invalid("B-slice mb_type out of range")),
             }
         }
         _ => return Err(Error::Unsupported("slice type")),
     }
-    let _ = direct16;
-
-    // --- Intra NxN subblock modes ---
+    let (intra16_pred, intra16_cbp_chroma, intra16_luma_cbp) = match intra16 {
+        Some(v) => {
+            let w = v / 4;
+            (v % 4, w % 3, w >= 3)
+        }
+        None => (0, 0, false),
+    };
     let mut info = MbInfo::default();
     info.slice_id = slice_id;
     info.kind = mb_kind;
+    info.intra = is_intra;
     if is_intra {
-        info.intra = true;
-        info.part_mode = if is_nxn { PART_INTRA_NXN } else { PART_INTRA16 };
+        info.part_mode = if intra16.is_some() { PART_INTRA16 } else { PART_INTRA_NXN };
         info.intra16_mode = intra16_pred;
         info.intra16_chroma_cbp = intra16_cbp_chroma;
+        info.intra16_luma_cbp = intra16_luma_cbp;
     } else {
-        info.intra = false;
-        info.part_mode = if partitions.len() == 1 && partitions[0].w == 16 && partitions[0].h == 16 {
-            PART_16X16
-        } else if partitions.len() == 2 && partitions[0].h == 8 {
-            PART_16X8
-        } else if partitions.len() == 2 && partitions[0].w == 8 {
-            PART_8X16
-        } else {
-            PART_NXN
-        };
-        if direct16 {
-            info.part_mode = PART_16X16;
-        }
+        info.part_mode = part_mode;
     }
-    if is_nxn {
-        let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
-        cur.mb_infos[mb_idx] = info.clone();
-        cur.mb_infos[mb_idx].decoded = true; // modes being filled; neighbours in same MB read modes
-        for by in 0..4usize {
-            for bx in 0..4usize {
-                let flag = r.bit()?;
-                let mode: u8;
-                if flag == 1 {
-                    let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id);
-                    mode = ctx.pred_mode_4x4(mb_x * 4 + bx, mb_y * 4 + by);
-                } else {
-                    let rem = r.u(3)? as u8;
-                    let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id);
-                    let pred_mode = ctx.pred_mode_4x4(mb_x * 4 + bx, mb_y * 4 + by);
-                    mode = (pred_mode + rem + 1) % 8;
+
+    // --- mb_pred / sub_mb_pred (7.3.5.1 / 7.3.5.2) ---
+    let mut chroma_mode: u8 = 0;
+    let mut cells: CellMap = [None; 16];
+    {
+        let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
+        if is_intra {
+            if intra16.is_none() {
+                // Intra_4x4: 16 x (prev_intra4x4_pred_mode_flag,
+                // rem_intra4x4_pred_mode) with Intra4x4PredMode derived
+                // per 8.3.1.1 using neighbours from 6.4.11.4.
+                let constrained = cur.pps.constrained_intra_pred_flag;
+                for k in 0..16usize {
+                    let (avail_a, inter_a, nxn_a, mode_a) =
+                        intra4x4_neighbour(cur, mb_x, mb_y, slice_id, k, true, &intra4_modes);
+                    let (avail_b, inter_b, nxn_b, mode_b) =
+                        intra4x4_neighbour(cur, mb_x, mb_y, slice_id, k, false, &intra4_modes);
+                    let dc_flag = !avail_a
+                        || !avail_b
+                        || (avail_a && inter_a && constrained)
+                        || (avail_b && inter_b && constrained);
+                    let ma = if dc_flag || !nxn_a { 2 } else { mode_a };
+                    let mb_mode = if dc_flag || !nxn_b { 2 } else { mode_b };
+                    let pred = ma.min(mb_mode);
+                    let mode = if r.flag()? {
+                        pred
+                    } else {
+                        let rem = r.u(3)? as u8;
+                        if rem < pred {
+                            rem
+                        } else {
+                            rem + 1
+                        }
+                    };
+                    intra4_modes[k] = mode;
                 }
-                cur.mb_infos[mb_idx].intra4_mode[by * 4 + bx] = mode;
-                info.intra4_mode[by * 4 + bx] = mode;
+                info.intra4_mode = intra4_modes;
             }
-        }
-        // restore decoded flag handling below (final write at end)
-        let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
-        cur.mb_infos[mb_idx].decoded = false;
-    }
-
-    // --- Inter partition prediction (ref_idx / mvd) ---
-    // For 8x8-partitioned MBs the pred elements were already read in
-    // decode_*_8x8_partitions (needs picture access for MVP); for other
-    // inter partitions, read here in raster order.
-    let already_read_pred = pred_already_read;
-    if !is_intra && !already_read_pred {
-        for part in partitions.iter_mut() {
-            if part.direct {
-                continue;
-            }
-            let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
-            if part.use_l0 {
-                let n0 = cur.ref_lists[0].len().max(1);
-                let ref0 = read_ref_idx(r, n0)?;
-                let mvp = mvp_for(cur, slice_id, part.x, part.y, part.w, part.h, 0, ref0);
-                let mvd_x = read_mvd(r)?;
-                let mvd_y = read_mvd(r)?;
-                part.ref0 = ref0;
-                part.mv0 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
-            }
-            if part.use_l1 {
-                let n1 = cur.ref_lists[1].len().max(1);
-                let ref1 = read_ref_idx(r, n1)?;
-                let mvp = mvp_for(cur, slice_id, part.x, part.y, part.w, part.h, 1, ref1);
-                let mvd_x = read_mvd(r)?;
-                let mvd_y = read_mvd(r)?;
-                part.ref1 = ref1;
-                part.mv1 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
-            }
-        }
-    }
-
-    // P_skip via mb_type: MV = MVP (no mvd read above because... in our
-    // P table value5 arrives here with use_l0 and we just read ref/mvd
-    // above, which is wrong for a true skip; CAVLC P uses skip_run, so
-    // value5 should not occur. Treat as error if it does by checking:
-    // (handled naturally: streams using mb_skip_run never reach here)
-
-    // --- Intra chroma pred mode ---
-    let mut chroma_intra_mode: u8 = 0;
-    if is_intra {
-        chroma_intra_mode = r.ue()? as u8;
-        if chroma_intra_mode > 3 {
-            return Err(Error::Invalid("intra_chroma_pred_mode > 3"));
-        }
-        info.chroma_intra_mode = chroma_intra_mode;
-    }
-
-    // --- Coded block patterns ---
-    let is_skip_mb = mb_kind == MbKind::Skip;
-    let mut cbp_chroma: u8 = 0;
-    let mut cbp_luma_pattern: u32 = 0;
-    if !is_skip_mb {
-        if !is_intra || is_nxn {
-            // inter / NxN: cbp_chroma element present (4:2:0)
-            let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
             if cur.sps.chroma_format_idc != 0 {
-                cbp_chroma = tables::decode_vlc(r, tables::CBPC)? as u8;
-                if cbp_chroma > 2 {
-                    return Err(Error::Unsupported("coded_block_pattern_chroma > 2 (non-4:2:0 chroma)"));
+                let m = r.ue()?;
+                if m > 3 {
+                    return Err(Error::Invalid("intra_chroma_pred_mode > 3"));
                 }
+                chroma_mode = m as u8;
             }
-        } else {
-            // Intra16: cbp_chroma from mb_type
-            cbp_chroma = intra16_cbp_chroma;
-        }
-        cbp_luma_pattern = tables::decode_vlc(r, tables::CBPL)? as u32;
-        if cbp_luma_pattern > 15 {
-            return Err(Error::Invalid("coded_block_pattern_luma > 15"));
-        }
-    }
-    info.cbp_chroma = cbp_chroma;
-    // Per-block luma coded flags from pattern quadrants (TL,TR,BL,BR).
-    let mut cbp_luma_blocks = [false; 16];
-    if is_intra && !is_nxn {
-        let coded = cbp_luma_pattern != 0;
-        cbp_luma_blocks = [coded; 16];
-        info.intra16_luma_cbp = coded;
-        info.intra16_chroma_cbp = cbp_chroma;
-    } else {
-        if !is_skip_mb {
-            for q in 0..4usize {
-                let bit = (cbp_luma_pattern >> (3 - q)) & 1;
-                if bit == 1 {
-                    let qx = q % 2;
-                    let qy = q / 2;
-                    for by in 0..2 {
-                        for bx in 0..2 {
-                            for dy in 0..2 {
-                                for dx in 0..2 {
-                                    let blk = (qy * 2 + by) * 4 + (qx * 2 + bx);
-                                    let _ = (dx, dy);
-                                    cbp_luma_blocks[blk] = true;
-                                }
+        } else if !b_direct16 {
+            let num_l0 = sh.num_ref_idx_l0_active_minus1 as usize + 1;
+            let num_l1 = sh.num_ref_idx_l1_active_minus1 as usize + 1;
+            let has_ref_l0 = sh.num_ref_idx_l0_active_minus1 > 0;
+            let has_ref_l1 = sh.num_ref_idx_l1_active_minus1 > 0;
+            // P sub-mb (sub_types Some, slice_type 0): one ref per 8x8.
+            if let Some(st) = sub_types {
+                if slice_type == 0 {
+                    // P sub_mb_type, Table 7-17. One ref_idx_l0 per 8x8.
+                    let mut refs = [0i8; 4];
+                    for s in 0..4 {
+                        refs[s] = read_ref_idx(r, has_ref_l0 && !p8x8ref0, num_l0)?;
+                    }
+                    for s in 0..4usize {
+                        let sx = mb_px + (s % 2) * 8;
+                        let sy = mb_py + (s / 2) * 8;
+                        let (w, h) = match st[s] {
+                            0 => (8, 8),
+                            1 => (8, 4),
+                            2 => (4, 8),
+                            _ => (4, 4),
+                        };
+                        for mut part in sub_partitions(sx, sy, w, h, true, false) {
+                            let mvd_x = r.se()?;
+                            let mvd_y = r.se()?;
+                            let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &part, refs[s], 0);
+                            part.ref0 = refs[s];
+                            part.mv0 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
+                            store_cells(&mut cells, &part, mb_px, mb_py);
+                            partitions.push(part);
+                        }
+                    }
+                } else {
+                    // B_8x8 (mb_type 22): per-sub-macroblock sub_mb_type was
+                    // read in the mb_type arm (sub_types). Per 7.3.5.2:
+                    // ref_idx_l0 for non-Pred_L1 entries, ref_idx_l1 for
+                    // non-Pred_L0, mvd_l0 for non-Pred_L1, mvd_l1 for
+                    // non-Pred_L0. store_cell_list preserves one list while
+                    // the other is derived.
+                    for s in 0..4usize {
+                        let stv = st[s];
+                        if stv == 0 {
+                            // B_Direct_8x8: partition descriptors only; motion
+                            // resolved by resolve_direct after the syntax loop.
+                            let sx = mb_px + (s % 2) * 8;
+                            let sy = mb_py + (s / 2) * 8;
+                            for part in direct_8x8_partitions(sx, sy) {
+                                partitions.push(part);
+                            }
+                            continue;
+                        }
+                        let (use_l0, use_l1, n_parts, w, h) = match stv {
+                            // Table 7-18: (use_l0, use_l1, n_sub_parts, w, h)
+                            1 => (true, false, 1, 8, 8),
+                            2 => (false, true, 1, 8, 8),
+                            3 => (true, true, 1, 8, 8),
+                            4 => (true, false, 2, 8, 4),
+                            5 => (true, false, 2, 4, 8),
+                            6 => (false, true, 2, 8, 4),
+                            7 => (false, true, 2, 4, 8),
+                            8 => (true, true, 2, 8, 4),
+                            9 => (true, true, 2, 4, 8),
+                            10 => (true, false, 4, 4, 4),
+                            11 => (false, true, 4, 4, 4),
+                            12 => (true, true, 4, 4, 4),
+                            _ => unreachable!(),
+                        };
+                        let part_idx = partitions.len();
+                        // Emit partition descriptors before reading mvd
+                        // (so the partition vec is stable for indexing).
+                        for k in 0..n_parts {
+                            let sx = mb_px + (s % 2) * 8;
+                            let sy = mb_py + (s / 2) * 8;
+                            let (px, py) = if w == 8 && h == 8 {
+                                (sx, sy)
+                            } else if w == 8 && h == 4 {
+                                (sx, sy + k * 4)
+                            } else if w == 4 && h == 8 {
+                                (sx + k * 4, sy)
+                            } else {
+                                (sx + (k % 2) * 4, sy + (k / 2) * 4)
+                            };
+                            let mut part = mk(px, py, w, h);
+                            part.use_l0 = use_l0;
+                            part.use_l1 = use_l1;
+                            partitions.push(part);
+                        }
+                        // Read ref_idx_l0 for non-Pred_L1 partitions.
+                        for i in part_idx..partitions.len() {
+                            if !partitions[i].use_l1 {
+                                partitions[i].ref0 = read_ref_idx(r, has_ref_l0, num_l0)?;
+                            }
+                        }
+                        // Read ref_idx_l1 for non-Pred_L0 partitions.
+                        for i in part_idx..partitions.len() {
+                            if !partitions[i].use_l0 {
+                                partitions[i].ref1 = read_ref_idx(r, has_ref_l1, num_l1)?;
+                            }
+                        }
+                        // mvd_l0 for non-Pred_L1 partitions.
+                        for i in part_idx..partitions.len() {
+                            if !partitions[i].use_l1 {
+                                let mvd_x = r.se()?;
+                                let mvd_y = r.se()?;
+                                let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref0, 0);
+                                partitions[i].mv0 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
+                                store_cell_list(&mut cells, &partitions[i], mb_px, mb_py, 0);
+                            }
+                        }
+                        // mvd_l1 for non-Pred_L0 partitions.
+                        for i in part_idx..partitions.len() {
+                            if !partitions[i].use_l0 {
+                                let mvd_x = r.se()?;
+                                let mvd_y = r.se()?;
+                                let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref1, 1);
+                                partitions[i].mv1 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
+                                store_cell_list(&mut cells, &partitions[i], mb_px, mb_py, 1);
                             }
                         }
                     }
                 }
+            } else {
+                // Inter macroblock without sub-partitions: single or two
+                // partitions. 7.3.5.1 order: ref_idx_l0 per non-Pred_L1
+                // partition, ref_idx_l1 per non-Pred_L0, mvd_l0, mvd_l1.
+                let nparts = partitions.len();
+                let present_l0 = has_ref_l0 && partitions.iter().any(|p| p.use_l0);
+                let present_l1 = has_ref_l1 && partitions.iter().any(|p| p.use_l1);
+                // Read ref_idx_l0 for non-Pred_L1.
+                for i in 0..nparts {
+                    if !partitions[i].use_l1 {
+                        partitions[i].ref0 = read_ref_idx(r, present_l0, num_l0)?;
+                    }
+                }
+                // Read ref_idx_l1 for non-Pred_L0.
+                for i in 0..nparts {
+                    if !partitions[i].use_l0 {
+                        partitions[i].ref1 = read_ref_idx(r, present_l1, num_l1)?;
+                    }
+                }
+                // mvd_l0 for non-Pred_L1.
+                for i in 0..nparts {
+                    if !partitions[i].use_l1 {
+                        let mvd_x = r.se()?;
+                        let mvd_y = r.se()?;
+                        let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref0, 0);
+                        partitions[i].mv0 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
+                        store_cells(&mut cells, &partitions[i], mb_px, mb_py);
+                    }
+                }
+                // mvd_l1 for non-Pred_L0.
+                for i in 0..nparts {
+                    if !partitions[i].use_l0 {
+                        let mvd_x = r.se()?;
+                        let mvd_y = r.se()?;
+                        let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref1, 1);
+                        partitions[i].mv1 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
+                        store_cells(&mut cells, &partitions[i], mb_px, mb_py);
+                    }
+                }
             }
         }
+        // For direct macroblocks (B_Direct_16x16, B_Skip reconstructed as
+        // single-partition, or B_8x8 with some B_Direct_8x8 sub-blocks),
+        // derive motion vectors from the co-located picture per 8.4.1.2.
+        // No ref_idx or mvd syntax is read for purely-direct partitions.
+        if b_direct16 || (sub_types.is_some() && slice_type == 1 && partitions.iter().any(|p| p.direct)) {
+            resolve_direct(cur, sh, slice_id, mb_idx, mb_px, mb_py, &mut partitions)?;
+        }
     }
-    info.cbp_luma = cbp_luma_blocks;
+    info.chroma_intra_mode = chroma_mode;
 
-    // --- delta_qp ---
+    // --- coded_block_pattern (7.3.5, Table 9-4(a)) ---
+    let is_intra16 = intra16.is_some();
+    let cbp_luma_pattern: u8;
+    let cbp_chroma: u8;
+    if is_intra16 {
+        cbp_chroma = intra16_cbp_chroma;
+        cbp_luma_pattern = if intra16_luma_cbp { 15 } else { 0 };
+    } else {
+        let code_num = r.ue()? as usize;
+        let cbp = tables::coded_block_pattern_table94(code_num, is_intra)?;
+        cbp_luma_pattern = cbp & 15;
+        cbp_chroma = cbp >> 4;
+    }
+    info.cbp_chroma = cbp_chroma;
+    let mut cbp_luma = [false; 16];
+    for by in 0..4usize {
+        for bx in 0..4usize {
+            let i8x8 = (by / 2) * 2 + (bx / 2);
+            cbp_luma[by * 4 + bx] = (cbp_luma_pattern >> i8x8) & 1 != 0;
+        }
+    }
+    info.cbp_luma = cbp_luma;
+
+    // --- mb_qp_delta (7.4.5, wrapped modulo 52) ---
     let mut mb_qp = *prev_qp;
-    if cbp_luma_pattern != 0 || cbp_chroma != 0 {
+    if cbp_luma_pattern != 0 || cbp_chroma != 0 || is_intra16 {
         let delta = r.se()?;
-        mb_qp = (*prev_qp + delta).clamp(0, 51);
-        *prev_qp = mb_qp;
+        let q = ((*prev_qp as i64 + delta as i64) % 52 + 52) % 52;
+        mb_qp = q as i32;
     }
+    *prev_qp = mb_qp;
     info.qp = mb_qp;
-    if is_intra && !is_nxn {
-        if cbp_luma_pattern != 0 {
-            return Err(Error::Unsupported(
-                "Intra16 DC residual (DC scaling / tz+run tables pending)",
-            ));
-        }
-        if cbp_chroma != 0 {
-            return Err(Error::Unsupported(
-                "chroma DC residual (DC scaling / tz+run tables pending)",
-            ));
-        }
-    }
-    let chroma_qp = (mb_qp + {
-        let cur = dec.current().ok_or(Error::Invalid("no current"))?;
-        cur.pps.chroma_qp_index_offset
-    })
-        .clamp(0, 51);
+    let qpc = {
+        let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
+        [
+            chroma_qp(mb_qp, cur.pps.chroma_qp_index_offset),
+            chroma_qp(mb_qp, cur.pps.second_chroma_qp_index_offset),
+        ]
+    };
 
-    if dec.current().map(|c| c.pps.transform_8x8_mode_flag).unwrap_or(false) && !is_intra {
-        return Err(Error::Unsupported("8x8 transform"));
-    }
-
-    if debug {
-        eprintln!(
-            "MB {} intra={} nxn={} cbpL={:04b} cbpC={} qp={} parts={}",
-            mb_idx, is_intra, is_nxn, cbp_luma_pattern, cbp_chroma, mb_qp, partitions.len()
-        );
-    }
-
-    // --- Residual blocks ---
-    // Luma levels per 4x4 block (raster within MB), chroma per comp.
+    // --- Residual (7.3.5.3) ---
     let mut luma_levels: Vec<[i32; 16]> = vec![[0; 16]; 16];
     let mut chroma_ac_levels: Vec<[[i32; 16]; 4]> = vec![[[0; 16]; 4]; 2];
     let mut luma_dc_levels: [i32; 16] = [0; 16];
     let mut chroma_dc_levels: [[i32; 4]; 2] = [[0; 4]; 2];
     let mut coded_in_mb = [false; 16];
+    let mut tc_in_mb = [0u8; 16];
     let mut chroma_coded_in_mb = [[false; 4]; 2];
-
+    let mut chroma_tc_in_mb = [[0u8; 4]; 2];
     let scan_ac = ac_scan();
-    if !is_skip_mb {
-        // Luma blocks: for Intra16 parse AC blocks; otherwise full blocks.
-        for blk in 0..16usize {
-            let by = blk / 4;
-            let bx = blk % 4;
-            let coded = if is_intra && !is_nxn {
-                cbp_luma_pattern != 0
-            } else {
-                cbp_luma_blocks[blk]
-            };
-            if !coded {
+    {
+        let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
+        // residual_luma: Intra16x16DCLevel first, then the 16 AC/full blocks.
+        if is_intra16 {
+            let nc = nc_luma_block(cur, mb_idx, 0, 0, slice_id, &coded_in_mb, &tc_in_mb);
+            let (dc, _total) = parse_residual_block(r, nc, 16, &ZIGZAG_4X4)?;
+            luma_dc_levels.copy_from_slice(&dc[..16]);
+        }
+        // 6.4.3 inverse 4x4 luma block scanning order: 8x8 raster, then
+        // 4x4 raster inside each 8x8.
+        for k in 0..16usize {
+            let i8x8 = k / 4;
+            let i4x4 = k % 4;
+            let bx = (i8x8 % 2) * 2 + (i4x4 % 2);
+            let by = (i8x8 / 2) * 2 + (i4x4 / 2);
+            let blk = by * 4 + bx;
+            if !cbp_luma[blk] {
                 continue;
             }
-            let cur = dec.current().ok_or(Error::Invalid("no current"))?;
-            let nc = nc_luma_block(cur, mb_idx, bx, by, slice_id, &coded_in_mb, is_intra && !is_nxn);
-            let levels = if is_intra && !is_nxn {
-                parse_residual_block(r, nc, false, &scan_ac)?
+            let nc = nc_luma_block(cur, mb_idx, bx, by, slice_id, &coded_in_mb, &tc_in_mb);
+            let (levels, total) = if is_intra16 {
+                parse_residual_block(r, nc, 15, &scan_ac)?
             } else {
-                parse_residual_block(r, nc, false, &ZIGZAG_4X4)?
+                parse_residual_block(r, nc, 16, &ZIGZAG_4X4)?
             };
-            let any = levels.iter().any(|&v| v != 0);
+            let any = total != 0;
             coded_in_mb[blk] = any;
+            tc_in_mb[blk] = total;
             info.coeff_luma[blk] = any;
+            info.tc_luma[blk] = total;
             luma_levels[blk].copy_from_slice(&levels);
         }
-        // Chroma AC blocks (cbp_chroma == 2)
+        // Chroma DC for both components when CodedBlockPatternChroma != 0.
+        if cbp_chroma != 0 {
+            for comp in 0..2 {
+                let (dc, _total) = parse_residual_block(r, -1, 4, &RASTER_4X4[..4])?;
+                chroma_dc_levels[comp].copy_from_slice(&dc[..4]);
+            }
+        }
+        // Chroma AC when CodedBlockPatternChroma == 2: per component, 2x2.
         if cbp_chroma == 2 {
             for comp in 0..2 {
                 for blk in 0..4usize {
                     let by = blk / 2;
                     let bx = blk % 2;
-                    let cur = dec.current().ok_or(Error::Invalid("no current"))?;
-                    let nc = nc_chroma_block(cur, mb_idx, comp, bx, by, slice_id, &chroma_coded_in_mb);
-                    let levels = parse_residual_block(r, nc, false, &scan_ac)?;
-                    let any = levels.iter().any(|&v| v != 0);
-                    chroma_coded_in_mb[comp][blk] = any;
+                    let nc = nc_chroma_block(
+                        cur,
+                        mb_idx,
+                        comp,
+                        bx,
+                        by,
+                        slice_id,
+                        &chroma_coded_in_mb,
+                        &chroma_tc_in_mb,
+                    );
+                    let (levels, total) = parse_residual_block(r, nc, 15, &scan_ac)?;
+                    chroma_coded_in_mb[comp][blk] = total != 0;
+                    chroma_tc_in_mb[comp][blk] = total;
+                    info.tc_chroma[comp][blk] = total;
                     chroma_ac_levels[comp][blk].copy_from_slice(&levels);
                 }
             }
         }
-        // Luma DC block (Intra16)
-        if is_intra && !is_nxn && cbp_luma_pattern != 0 {
-            let levels = parse_residual_block(r, 15, true, &RASTER_4X4)?;
-            luma_dc_levels.copy_from_slice(&levels[..16]);
-        }
-        // Chroma DC blocks
-        if cbp_chroma != 0 {
-            for comp in 0..2 {
-                let mut scan4 = vec![0usize, 1, 2, 3];
-                scan4.retain(|&v| v < 4);
-                let levels = parse_residual_block(r, 4, true, &scan4)?;
-                chroma_dc_levels[comp].copy_from_slice(&levels[..4]);
+    }
+    // Per-luma-cell chroma non-zero flags (deblocking): a chroma 4x4 block
+    // covers a 2x2 group of luma 4x4 cells; it is non-zero when either
+    // component has AC levels or the component's DC block is non-zero.
+    {
+        let mut comp_nz = [[false; 4]; 2];
+        for comp in 0..2 {
+            let dc_nz = chroma_dc_levels[comp].iter().any(|&v| v != 0);
+            for blk in 0..4 {
+                comp_nz[comp][blk] = dc_nz || chroma_tc_in_mb[comp][blk] != 0;
             }
         }
-    }
-    // Record chroma coded flags into info (per luma cell mapping).
-    for comp_blk in 0..4usize {
-        let cx = comp_blk % 2;
-        let cy = comp_blk / 2;
-        let any_dc = chroma_dc_levels.iter().any(|c| c.iter().any(|&v| v != 0));
-        let _ = any_dc;
-        for dy in 0..2 {
-            for dx in 0..2 {
-                let cell = (cy * 2 + dy) * 4 + (cx * 2 + dx);
-                if chroma_coded_in_mb[0][comp_blk] || chroma_coded_in_mb[1][comp_blk] {
-                    info.coeff_chroma[cell] = true;
+        for blk in 0..4usize {
+            let cx = blk % 2;
+            let cy = blk / 2;
+            if comp_nz[0][blk] || comp_nz[1][blk] {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let cell = (cy * 2 + dy) * 4 + (cx * 2 + dx);
+                        info.coeff_chroma[cell] = true;
+                    }
                 }
-            }
-        }
-    }
-    if cbp_chroma != 0 {
-        let dc_any = chroma_dc_levels.iter().any(|c| c.iter().any(|&v| v != 0));
-        if dc_any {
-            for cell in 0..16 {
-                info.coeff_chroma[cell] = true;
             }
         }
     }
@@ -782,12 +1195,39 @@ fn decode_one_mb(
         info.tu_id[blk] = tu_base + blk as u32;
     }
     if is_intra {
-        reconstruct_intra(cur, mb_idx, slice_id, &mut info, is_nxn, intra16_pred, chroma_intra_mode, mb_qp, chroma_qp, &luma_levels, &luma_dc_levels, &chroma_ac_levels, &chroma_dc_levels, cbp_chroma, cbp_luma_pattern)?;
+        reconstruct_intra(
+            cur,
+            mb_idx,
+            slice_id,
+            &mut info,
+            is_intra16,
+            intra16_pred,
+            &intra4_modes,
+            chroma_mode,
+            mb_qp,
+            qpc,
+            &luma_levels,
+            &luma_dc_levels,
+            &chroma_ac_levels,
+            &chroma_dc_levels,
+            cbp_chroma,
+        )?;
     } else {
-        // Resolve direct partitions.
-        resolve_direct(cur, sh, &mut partitions, mb_px, mb_py)?;
-        reconstruct_inter(cur, sh, mb_idx, &mut info, &partitions, mb_qp, chroma_qp, &luma_levels, &chroma_ac_levels, &chroma_dc_levels, cbp_chroma, cbp_luma_pattern, is_skip_mb)?;
-        // Store motion into info cells.
+        reconstruct_inter(
+            cur,
+            sh,
+            mb_idx,
+            &mut info,
+            &partitions,
+            mb_qp,
+            qpc,
+            &luma_levels,
+            &chroma_ac_levels,
+            &chroma_dc_levels,
+            cbp_chroma,
+            cbp_luma_pattern,
+            false,
+        )?;
         for part in &partitions {
             let px0 = (part.x - mb_px) / 4;
             let py0 = (part.y - mb_py) / 4;
@@ -812,36 +1252,8 @@ fn decode_one_mb(
     Ok(())
 }
 
-fn read_part_pred(
-    r: &mut BitReader,
-    dec: &Decoder,
-    slice_id: u32,
-    part: &mut Partition,
-) -> Result<()> {
-    let cur = dec.current().ok_or(Error::Invalid("no current"))?;
-    if part.use_l0 {
-        let n0 = cur.ref_lists[0].len().max(1);
-        let ref0 = read_ref_idx(r, n0)?;
-        let mvp = mvp_for(cur, slice_id, part.x, part.y, part.w, part.h, 0, ref0);
-        let mdx = read_mvd(r)?;
-        let mdy = read_mvd(r)?;
-        part.ref0 = ref0;
-        part.mv0 = [mvp[0].saturating_add(mdx), mvp[1].saturating_add(mdy)];
-    }
-    if part.use_l1 {
-        let n1 = cur.ref_lists[1].len().max(1);
-        let ref1 = read_ref_idx(r, n1)?;
-        let mvp = mvp_for(cur, slice_id, part.x, part.y, part.w, part.h, 1, ref1);
-        let mdx = read_mvd(r)?;
-        let mdy = read_mvd(r)?;
-        part.ref1 = ref1;
-        part.mv1 = [mvp[0].saturating_add(mdx), mvp[1].saturating_add(mdy)];
-    }
-    Ok(())
-}
-
 /// Constituent partitions for an 8x8 sub-block of shape (w,h) with the
-/// given list usage.
+/// given list usage, in raster order of the sub-partitions.
 fn sub_partitions(x: usize, y: usize, w: usize, h: usize, use_l0: bool, use_l1: bool) -> Vec<Partition> {
     let mk = |px, py, pw, ph| Partition { x: px, y: py, w: pw, h: ph, use_l0, use_l1, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: -1, ref1: -1 };
     match (w, h) {
@@ -853,256 +1265,232 @@ fn sub_partitions(x: usize, y: usize, w: usize, h: usize, use_l0: bool, use_l1: 
     }
 }
 
-fn decode_p_8x8_partitions(
-    r: &mut BitReader,
-    dec: &mut Decoder,
-    _sh: &SliceHeader,
-    slice_id: u32,
-    mb_px: usize,
-    mb_py: usize,
-    l0_only: bool,
-) -> Result<Vec<Partition>> {
-    // Syntax: all sub_mb_type elements first (unless P_L0_8x8), then the
-    // prediction elements for each sub-partition in raster order.
-    let mut shapes: Vec<(usize, usize)> = Vec::with_capacity(4);
-    if l0_only {
-        shapes = vec![(8, 8); 4];
+fn min_positive(x: i8, y: i8) -> i8 {
+    if x >= 0 && y >= 0 {
+        x.min(y)
     } else {
-        for _ in 0..4 {
-            let st = tables::decode_vlc(r, tables::SUB_MB_TYPE_P)?;
-            shapes.push(match st {
-                0 => (8, 8),
-                1 => (8, 4),
-                2 => (4, 8),
-                3 => (4, 4),
-                _ => return Err(Error::Invalid("sub_mb_type P")),
-            });
-        }
+        x.max(y)
     }
-    let mut parts = Vec::new();
-    for (sub, &(w, h)) in shapes.iter().enumerate() {
-        let sx = mb_px + (sub % 2) * 8;
-        let sy = mb_py + (sub / 2) * 8;
-        for mut part in sub_partitions(sx, sy, w, h, true, false) {
-            read_part_pred(r, dec, slice_id, &mut part)?;
-            parts.push(part);
-        }
-    }
-    Ok(parts)
 }
 
-fn decode_b_8x8_partitions(
-    r: &mut BitReader,
-    dec: &mut Decoder,
-    _sh: &SliceHeader,
-    slice_id: u32,
-    mb_px: usize,
-    mb_py: usize,
-) -> Result<Vec<Partition>> {
-    // Syntax: all sub_mb_type elements first, then prediction elements.
-    // sub_mb_type values (internal): 0=Direct_8x8, 1=L0_8x8, 2=L1_8x8,
-    // 3=Bi_8x8, 4..=15 are 8x4/4x8/4x4 list combinations handled below
-    // by list usage per constituent partition (all same lists).
-    let mut infos: Vec<(usize, usize, bool, bool, bool)> = Vec::with_capacity(4);
-    for _ in 0..4 {
-        let st = tables::decode_vlc(r, tables::SUB_MB_TYPE_B)?;
-        infos.push(match st {
-            0 => (8, 8, true, true, true),
-            1 => (8, 8, true, false, false),
-            2 => (8, 8, false, true, false),
-            3 => (8, 8, true, true, false),
-            4 => (8, 4, true, false, false),   // L0_L0_8x4
-            5 => (8, 4, true, true, false),    // L0_L1_8x4 (lists differ per half; handled as Bi per half - see below)
-            6 => (8, 4, true, true, false),
-            7 => (8, 4, false, true, false),
-            8 => (8, 4, true, true, false),    // Bi_Bi_8x4
-            9 => (4, 8, true, false, false),
-            10 => (4, 8, true, true, false),
-            11 => (4, 8, true, true, false),
-            12 => (4, 8, false, true, false),
-            13 => (4, 8, true, true, false),
-            14 => (4, 4, true, false, false),
-            15 => (4, 4, true, true, false),
-            16 => (4, 4, true, true, false),
-            17 => (4, 4, false, true, false),
-            18 => (4, 4, true, true, false),
-            _ => return Err(Error::Invalid("sub_mb_type B")),
-        });
+/// Upper-left luma location of 4x4 block `idx` within a macroblock (6.4.3).
+fn luma4x4_origin(idx: usize) -> (usize, usize) {
+    let i8x8 = idx / 4;
+    let i4 = idx % 4;
+    (
+        (i8x8 % 2) * 8 + (i4 % 2) * 4,
+        (i8x8 / 2) * 8 + (i4 / 2) * 4,
+    )
+}
+
+/// Co-located motion of the partition containing (x_col, y_col) in
+/// macroblock `mb_idx` of `col_pic` (8.4.1.2.1). Returns (mv, refIdx,
+/// used_list0); an intra or unavailable co-located partition yields
+/// refIdx = -1.
+fn col_motion_at(
+    col_pic: &Picture,
+    mb_idx: usize,
+    x_col: usize,
+    y_col: usize,
+) -> ([i32; 2], i8, bool) {
+    let info = match col_pic.mb_infos.get(mb_idx) {
+        Some(i) => i,
+        None => return ([0, 0], -1, false),
+    };
+    if info.intra {
+        return ([0, 0], -1, false);
     }
-    let mut parts = Vec::new();
-    for (sub, &(w, h, use_l0, use_l1, direct)) in infos.iter().enumerate() {
-        let sx = mb_px + (sub % 2) * 8;
-        let sy = mb_py + (sub / 2) * 8;
-        if direct {
-            parts.push(Partition { x: sx, y: sy, w, h, use_l0: true, use_l1: true, direct: true, mv0: [0, 0], mv1: [0, 0], ref0: 0, ref1: 0 });
-            continue;
-        }
-        for mut part in sub_partitions(sx, sy, w, h, use_l0, use_l1) {
-            read_part_pred(r, dec, slice_id, &mut part)?;
-            parts.push(part);
-        }
+    let cell = ((y_col % 16) / 4) * 4 + (x_col % 16) / 4;
+    let m = info.motion[cell];
+    if m.used0 {
+        (m.mv0, m.ref0, true)
+    } else if m.used1 {
+        (m.mv1, m.ref1, false)
+    } else {
+        ([0, 0], -1, false)
     }
-    Ok(parts)
 }
 
 fn resolve_direct(
-    cur: &mut CurrentPicture,
+    cur: &CurrentPicture,
     sh: &SliceHeader,
-    partitions: &mut [Partition],
+    slice_id: u32,
+    mb_idx: usize,
     mb_px: usize,
     mb_py: usize,
+    partitions: &mut [Partition],
 ) -> Result<()> {
-    for part in partitions.iter_mut() {
-        if !part.direct {
-            continue;
+    let col_pic = match cur.ref_lists[1].first() {
+        Some(p) => p.clone(),
+        None => {
+            for part in partitions.iter_mut() {
+                if part.direct {
+                    part.mv0 = [0, 0];
+                    part.mv1 = [0, 0];
+                    part.ref0 = 0;
+                    part.ref1 = 0;
+                    part.use_l0 = true;
+                    part.use_l1 = true;
+                }
+            }
+            return Ok(());
         }
-        let col_pic = match cur.ref_lists[1].first() {
-            Some(p) => p.clone(),
-            None => {
-                part.mv0 = [0, 0];
-                part.mv1 = [0, 0];
-                part.ref0 = 0;
-                part.ref1 = 0;
+    };
+    let (mb_x, mb_y) = (mb_px / 16, mb_py / 16);
+    if sh.direct_spatial_mv_pred_flag {
+        // 8.4.1.2.2: reference indices and directZeroPredictionFlag come
+        // from the current picture's neighbours of partition 0/0 of the
+        // macroblock; identical for every direct partition.
+        let empty: CellMap = [None; 16];
+        let x = mb_px as isize;
+        let y = mb_py as isize;
+        let a0 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x - 1, y, 0);
+        let b0 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x, y - 1, 0);
+        let mut c0 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x + 16, y - 1, 0);
+        if !c0.available {
+            c0 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x - 1, y - 1, 0);
+        }
+        let a1 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x - 1, y, 1);
+        let b1 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x, y - 1, 1);
+        let mut c1 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x + 16, y - 1, 1);
+        if !c1.available {
+            c1 = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x - 1, y - 1, 1);
+        }
+        let mut ref_l0 = min_positive(a0.ref_idx, min_positive(b0.ref_idx, c0.ref_idx));
+        let mut ref_l1 = min_positive(a1.ref_idx, min_positive(b1.ref_idx, c1.ref_idx));
+        let mut direct_zero = false;
+        if ref_l0 < 0 && ref_l1 < 0 {
+            ref_l0 = 0;
+            ref_l1 = 0;
+            direct_zero = true;
+        }
+        let whole = Partition {
+            x: mb_px,
+            y: mb_py,
+            w: 16,
+            h: 16,
+            use_l0: true,
+            use_l1: false,
+            direct: false,
+            mv0: [0, 0],
+            mv1: [0, 0],
+            ref0: 0,
+            ref1: -1,
+        };
+        let col_lt0 = cur.ref_long_term[1].first().copied().unwrap_or(true);
+        for part in partitions.iter_mut() {
+            if !part.direct {
                 continue;
             }
-        };
-        if sh.direct_spatial_mv_pred_flag {
-            spatial_direct(cur, part, &col_pic, mb_px, mb_py);
-        } else {
-            temporal_direct(cur, part, &col_pic);
+            let rel_x = part.x - mb_px;
+            let rel_y = part.y - mb_py;
+            let mb_part_idx = (rel_y / 8) * 2 + rel_x / 8;
+            let sub_mb_part_idx = ((rel_y % 8) / 4) * 2 + (rel_x % 8) / 4;
+            let blk_idx = if cur.sps.direct_8x8_inference_flag {
+                5 * mb_part_idx
+            } else {
+                4 * mb_part_idx + sub_mb_part_idx
+            };
+            let (x_col, y_col) = luma4x4_origin(blk_idx);
+            let (mv_col, ref_col, _) = col_motion_at(&col_pic, mb_idx, x_col, y_col);
+            let col_zero = !col_lt0
+                && ref_col == 0
+                && mv_col[0].abs() <= 1
+                && mv_col[1].abs() <= 1;
+            let mv_l0 = if direct_zero || ref_l0 < 0 || (ref_l0 == 0 && col_zero) {
+                [0, 0]
+            } else {
+                mvp_list(cur, &empty, mb_x, mb_y, slice_id, &whole, ref_l0, 0)
+            };
+            let mv_l1 = if direct_zero || ref_l1 < 0 || (ref_l1 == 0 && col_zero) {
+                [0, 0]
+            } else {
+                mvp_list(cur, &empty, mb_x, mb_y, slice_id, &whole, ref_l1, 1)
+            };
+            part.use_l0 = ref_l0 >= 0;
+            part.use_l1 = ref_l1 >= 0;
+            part.ref0 = if part.use_l0 { ref_l0 } else { -1 };
+            part.ref1 = if part.use_l1 { ref_l1 } else { -1 };
+            part.mv0 = if part.use_l0 { mv_l0 } else { [0, 0] };
+            part.mv1 = if part.use_l1 { mv_l1 } else { [0, 0] };
+        }
+    } else {
+        // 8.4.1.2.3 temporal direct prediction.
+        for part in partitions.iter_mut() {
+            if !part.direct {
+                continue;
+            }
+            let rel_x = part.x - mb_px;
+            let rel_y = part.y - mb_py;
+            let mb_part_idx = (rel_y / 8) * 2 + rel_x / 8;
+            let sub_mb_part_idx = ((rel_y % 8) / 4) * 2 + (rel_x % 8) / 4;
+            let blk_idx = if cur.sps.direct_8x8_inference_flag {
+                5 * mb_part_idx
+            } else {
+                4 * mb_part_idx + sub_mb_part_idx
+            };
+            let (x_col, y_col) = luma4x4_origin(blk_idx);
+            let (mv_col, ref_col, col_used0) = col_motion_at(&col_pic, mb_idx, x_col, y_col);
+            if sh.slice_type == 1 && mb_idx < 2 && blk_idx < 2 {
+                eprintln!("DEBUG temporal direct: col_pic.poc={} col_motion_at=({},{},{}) ref_lists1.len={}", col_pic.poc, mv_col[0], mv_col[1], ref_col, cur.ref_lists[1].len());
+                eprintln!("  col_used0={} col_ref_poc_l0={:?} col_ref_poc_l1={:?}", col_used0, col_pic.ref_poc_l0, col_pic.ref_poc_l1);
+            }
+            let col_ref_poc = if col_used0 {
+                col_pic.ref_poc_l0.get(ref_col as usize).copied()
+            } else {
+                col_pic.ref_poc_l1.get(ref_col as usize).copied()
+            };
+            let col_poc = col_ref_poc.unwrap_or(0);
+            // refIdxL0 = MapColToList0(refIdxCol): find the co-located
+            // reference's POC in the current list 0.
+            let ref_l0: i8 = cur.ref_pocs[0]
+                .iter()
+                .position(|&p| p == col_poc)
+                .unwrap_or(0) as i8;
+            // refIdxL1 = 0 per spec 8-192 (temporal direct mode).
+            let ref_l1: i8 = 0;
+            let pic0 = match cur.ref_lists[0].get(ref_l0 as usize) {
+                Some(p) => p.clone(),
+                None => {
+                    return Err(Error::Invalid(
+                        "temporal direct reference index out of range",
+                    ))
+                }
+            };
+            // pic1 = RefPicList1[0] per spec 8.4.1.2.3 (frame macroblock case).
+            let pic1 = cur.ref_lists[1]
+                .first()
+                .cloned()
+                .unwrap_or_else(|| pic0.clone());
+            let lt0 = cur
+                .ref_long_term[0]
+                .get(ref_l0 as usize)
+                .copied()
+                .unwrap_or(false);
+            let diff = pic1.poc - pic0.poc;
+            let (mv_l0, mv_l1) = if lt0 || diff == 0 {
+                (mv_col, [0, 0])
+            } else {
+                let td = diff.clamp(-128, 127);
+                let tb = (cur.poc - pic0.poc).clamp(-128, 127);
+                let tx = (16384 + (td / 2).abs()) / td;
+                let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+                let m0 = [
+                    (dsf * mv_col[0] + 128) >> 8,
+                    (dsf * mv_col[1] + 128) >> 8,
+                ];
+                let m1 = [m0[0] - mv_col[0], m0[1] - mv_col[1]];
+                (m0, m1)
+            };
+            part.use_l0 = true;
+            part.use_l1 = true;
+            part.ref0 = ref_l0;
+            part.ref1 = ref_l1;
+            part.mv0 = mv_l0;
+            part.mv1 = mv_l1;
         }
     }
     Ok(())
-}
-
-fn col_cell_motion(
-    col_pic: &Picture,
-    sx: isize,
-    sy: isize,
-) -> Option<CellMotion> {
-    if sx < 0 || sy < 0 {
-        return None;
-    }
-    let width_mbs = col_pic.width / 16;
-    let (mx, my) = ((sx >> 4) as usize, (sy >> 4) as usize);
-    let idx = my * width_mbs + mx;
-    let info = col_pic.mb_infos.get(idx)?;
-    if !info.decoded {
-        return None;
-    }
-    let cell = (((sy & 15) / 4) * 4 + (sx & 15) / 4) as usize;
-    Some(info.motion[cell])
-}
-
-fn find_ref_by_poc(pocs: &[i32], poc: i32) -> i8 {
-    for (i, &p) in pocs.iter().enumerate() {
-        if p == poc {
-            return i as i8;
-        }
-    }
-    0
-}
-
-fn spatial_direct(cur: &CurrentPicture, part: &mut Partition, col_pic: &Picture, mb_px: usize, mb_py: usize) {
-    let _ = (mb_px, mb_py);
-    let (px, py, pw, ph) = (part.x as isize, part.y as isize, part.w as isize, part.h as isize);
-    // Collocated neighbours around the collocated partition.
-    let a_s = (px - 1, py + ph - 1);
-    let b_s = (px + pw - 1, py - 1);
-    let c_s = (px + pw, py - 1);
-    let derive = |list: usize, col: &Picture, cur: &CurrentPicture| -> Option<([i32; 2], i8)> {
-        let cm = |sx: isize, sy: isize| -> Option<CellMotion> {
-            let m = col_cell_motion(col, sx, sy)?;
-            let used = if list == 0 { m.used0 } else { m.used1 };
-            if used {
-                Some(m)
-            } else {
-                None
-            }
-        };
-        let mut ccc = cm(c_s.0, c_s.1);
-        if ccc.is_none() {
-            ccc = cm(px - 1, py - 1);
-        }
-        for cand in [cm(a_s.0, a_s.1), cm(b_s.0, b_s.1), ccc] {
-            if let Some(m) = cand {
-                let mv = if list == 0 { m.mv0 } else { m.mv1 };
-                let cref = if list == 0 { m.ref0 } else { m.ref1 };
-                let poc = if list == 0 {
-                    col.ref_poc_l0.get(cref as usize).copied()
-                } else {
-                    col.ref_poc_l1.get(cref as usize).copied()
-                };
-                let ref_idx = match poc {
-                    Some(p) => find_ref_by_poc(&cur.ref_pocs[list], p),
-                    None => 0,
-                };
-                return Some((mv, ref_idx));
-            }
-        }
-        None
-    };
-    if let Some((mv, rf)) = derive(0, col_pic, cur) {
-        part.mv0 = mv;
-        part.ref0 = rf;
-    }
-    if let Some((mv, rf)) = derive(1, col_pic, cur) {
-        part.mv1 = mv;
-        part.ref1 = rf;
-    }
-    // Fallbacks from current-picture neighbours when collocated is intra:
-    // if a list got nothing, use MVP-style neighbour motion of current pic.
-    // (Spec fallback chain; simplified to MVP with ref 0.)
-    if part.mv0 == [0, 0] && part.ref0 == 0 {
-        // check whether collocated derivation actually set it; if the
-        // collocated neighbours were unavailable, derive() returned None
-        // and mv stays (0,0) - try current neighbours via mvp_for logic
-        // is not available here without slice id; leave as zero MV.
-    }
-}
-
-fn temporal_direct(cur: &CurrentPicture, part: &mut Partition, col_pic: &Picture) {
-    let info_cell = col_cell_motion(col_pic, part.x as isize, part.y as isize);
-    let m = match info_cell {
-        Some(m) if m.used0 => m,
-        _ => {
-            part.mv0 = [0, 0];
-            part.mv1 = [0, 0];
-            part.ref0 = 0;
-            part.ref1 = 0;
-            return;
-        }
-    };
-    let mv_col = m.mv0;
-    let col_ref_poc = col_pic
-        .ref_poc_l0
-        .get(m.ref0 as usize)
-        .copied()
-        .unwrap_or(col_pic.poc);
-    let l1poc = cur.ref_pocs[1].first().copied().unwrap_or(col_pic.poc);
-    let td = cur.poc - l1poc;
-    let tb = l1poc - col_ref_poc;
-    if tb == 0 {
-        part.mv0 = [0, 0];
-        part.mv1 = [0, 0];
-        part.ref0 = find_ref_by_poc(&cur.ref_pocs[0], col_ref_poc);
-        part.ref1 = 0;
-        return;
-    }
-    let half_tb = if tb > 0 { tb / 2 } else { -((-tb) / 2) };
-    let dist_scale = ((td * 128 + half_tb) / tb).clamp(-1024, 1023);
-    let mv0 = [
-        ((dist_scale * mv_col[0] + 128) >> 8).clamp(-32768, 32767),
-        ((dist_scale * mv_col[1] + 128) >> 8).clamp(-32768, 32767),
-    ];
-    let mv1 = [
-        (mv_col[0] - mv0[0]).clamp(-32768, 32767),
-        (mv_col[1] - mv0[1]).clamp(-32768, 32767),
-    ];
-    part.mv0 = mv0;
-    part.mv1 = mv1;
-    part.ref0 = find_ref_by_poc(&cur.ref_pocs[0], col_ref_poc);
-    part.ref1 = 0;
 }
 
 fn weighted_sample(sample: i32, w: &crate::decoder::PredWeight, flag: bool, denom: u32, is_chroma: usize) -> i32 {
@@ -1176,102 +1564,97 @@ fn reconstruct_intra(
     cur: &mut CurrentPicture,
     mb_idx: usize,
     slice_id: u32,
-    info: &mut MbInfo,
-    is_nxn: bool,
+    _info: &mut MbInfo,
+    is_intra16: bool,
     intra16_pred: u8,
+    intra4_modes: &[u8; 16],
     chroma_mode: u8,
     qp: i32,
-    chroma_qp: i32,
+    chroma_qp: [i32; 2],
     luma_levels: &[[i32; 16]],
     luma_dc_levels: &[i32; 16],
     chroma_ac_levels: &[[[i32; 16]; 4]],
     chroma_dc_levels: &[[i32; 4]; 2],
-    cbp_chroma: u8,
-    cbp_luma_pattern: u32,
+    _cbp_chroma: u8,
 ) -> Result<()> {
     let (mb_x, mb_y) = mb_xy(cur, mb_idx);
     let x0 = mb_x * 16;
     let y0 = mb_y * 16;
-    // Luma
-    if is_nxn {
+    let constrained = cur.pps.constrained_intra_pred_flag;
+    if is_intra16 {
+        let pred16 = {
+            let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id)
+                .with_constrained(constrained);
+            predict_luma_16(&ctx, x0, y0, intra16_pred)
+        };
+        // 8.5.10: the Intra_16x16 luma DC block is always parsed and scaled.
+        let dc_y = intra16_luma_dc(luma_dc_levels, qp);
         for by in 0..4usize {
             for bx in 0..4usize {
                 let blk = by * 4 + bx;
-                let mode = info.intra4_mode[blk];
-                let pred = {
-                    let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id);
-                    predict_luma_4x4(&ctx, x0 + bx * 4, y0 + by * 4, mode)
-                };
-                let mut w = dequant_4x4(&luma_levels[blk], qp);
-                w[0][0] = 0;
+                let mut w = dequant_4x4(&luma_levels[blk], qp, true);
+                w[0][0] = dc_y[by][bx];
                 let residual = inverse_transform_4x4(&w);
                 for yy in 0..4 {
                     for xx in 0..4 {
-                        let v = pred[yy * 4 + xx] as i32 + residual[yy][xx];
-                        cur.picture.y.set(x0 + bx * 4 + xx, y0 + by * 4 + yy, clip_sample(v));
+                        let p = pred16[(by * 4 + yy) * 16 + (bx * 4 + xx)] as i32;
+                        cur.picture
+                            .y
+                            .set(x0 + bx * 4 + xx, y0 + by * 4 + yy, clip_sample(p + residual[yy][xx]));
                     }
                 }
             }
         }
     } else {
-        let pred16 = {
-            let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id);
-            predict_luma_16(&ctx, x0, y0, intra16_pred)
-        };
-        // DC Hadamard
-        let mut dc_quant = [[0i32; 4]; 4];
-        if cbp_luma_pattern != 0 {
+        // Intra_4x4: each 4x4 block is predicted (8.3.1.2) and
+        // reconstructed in the 6.4.3 inverse scan order, so later blocks
+        // can use earlier blocks of the same macroblock.
+        let mut mask: u16 = 0;
+        for k in 0..16usize {
+            let (bx, by) = blk4_xy(k);
+            let blk = by * 4 + bx;
+            let pred = {
+                let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id)
+                    .with_constrained(constrained)
+                    .with_cur_decoded(mask);
+                predict_luma_4x4(&ctx, x0 + bx * 4, y0 + by * 4, intra4_modes[k])
+            };
+            let w = dequant_4x4(&luma_levels[blk], qp, false);
+            let residual = inverse_transform_4x4(&w);
             for yy in 0..4 {
                 for xx in 0..4 {
-                    let lvl = luma_dc_levels[yy * 4 + xx];
-                    dc_quant[yy][xx] = dequant_dc(lvl, qp);
+                    let p = pred[yy * 4 + xx] as i32;
+                    cur.picture
+                        .y
+                        .set(x0 + bx * 4 + xx, y0 + by * 4 + yy, clip_sample(p + residual[yy][xx]));
                 }
             }
-        }
-        let dc_coeff = inverse_hadamard_4x4(&dc_quant);
-        for by in 0..4usize {
-            for bx in 0..4usize {
-                let blk = by * 4 + bx;
-                let mut w = dequant_4x4(&luma_levels[blk], qp);
-                w[0][0] = if cbp_luma_pattern != 0 { dc_coeff[by][bx] } else { 0 };
-                let residual = inverse_transform_4x4(&w);
-                for yy in 0..4 {
-                    for xx in 0..4 {
-                        let p = pred16[(by * 4 + yy) * 16 + (bx * 4 + xx)] as i32;
-                        cur.picture.y.set(x0 + bx * 4 + xx, y0 + by * 4 + yy, clip_sample(p + residual[yy][xx]));
-                    }
-                }
-            }
+            mask |= 1u16 << k;
         }
     }
-    // Chroma (4:2:0, 8x8 per component)
     if cur.sps.chroma_format_idc == 1 {
         for comp in 1..3usize {
+            let ci = comp - 1;
             let pred = {
-                let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id);
+                let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id)
+                    .with_constrained(constrained);
                 predict_chroma(&ctx, comp, mb_x * 8, mb_y * 8, chroma_mode)
             };
-            // DC Hadamard 2x2
-            let mut dc_quant = [[0i32; 2]; 2];
-            if cbp_chroma != 0 {
-                let lv = &chroma_dc_levels[comp - 1];
-                for yy in 0..2 {
-                    for xx in 0..2 {
-                        dc_quant[yy][xx] = dequant_dc(lv[yy * 2 + xx], chroma_qp);
-                    }
-                }
-            }
-            let dc_coeff = inverse_hadamard_2x2(&dc_quant);
+            let dc = chroma_dc_420(&chroma_dc_levels[ci], chroma_qp[ci]);
             for by in 0..2usize {
                 for bx in 0..2usize {
                     let blk = by * 2 + bx;
-                    let mut w = dequant_4x4(&chroma_ac_levels[comp - 1][blk], chroma_qp);
-                    w[0][0] = if cbp_chroma != 0 { dc_coeff[by][bx] } else { 0 };
+                    let mut w = dequant_4x4(&chroma_ac_levels[ci][blk], chroma_qp[ci], true);
+                    w[0][0] = dc[blk];
                     let residual = inverse_transform_4x4(&w);
                     for yy in 0..4 {
                         for xx in 0..4 {
                             let p = pred[(by * 4 + yy) * 8 + (bx * 4 + xx)] as i32;
-                            cur.picture.plane_mut(comp).set(mb_x * 8 + bx * 4 + xx, mb_y * 8 + by * 4 + yy, clip_sample(p + residual[yy][xx]));
+                            cur.picture.plane_mut(comp).set(
+                                mb_x * 8 + bx * 4 + xx,
+                                mb_y * 8 + by * 4 + yy,
+                                clip_sample(p + residual[yy][xx]),
+                            );
                         }
                     }
                 }
@@ -1288,12 +1671,12 @@ fn reconstruct_inter(
     info: &mut MbInfo,
     partitions: &[Partition],
     qp: i32,
-    chroma_qp: i32,
+    chroma_qp: [i32; 2],
     luma_levels: &[[i32; 16]],
     chroma_ac_levels: &[[[i32; 16]; 4]],
     chroma_dc_levels: &[[i32; 4]; 2],
-    cbp_chroma: u8,
-    _cbp_luma_pattern: u32,
+    _cbp_chroma: u8,
+    _cbp_luma_pattern: u8,
     is_skip: bool,
 ) -> Result<()> {
     let (mb_x, mb_y) = mb_xy(cur, mb_idx);
@@ -1303,7 +1686,7 @@ fn reconstruct_inter(
     // Luma prediction per partition + residual
     let mut luma_residual = [[0i32; 16]; 16];
     for blk in 0..16 {
-        let mut w = dequant_4x4(&luma_levels[blk], qp);
+        let mut w = dequant_4x4(&luma_levels[blk], qp, false);
         let residual = inverse_transform_4x4(&w);
         w[0][0] = w[0][0]; // (kept for clarity; dequant already includes DC)
         luma_residual[blk] = {
@@ -1319,61 +1702,220 @@ fn reconstruct_inter(
     // Build luma prediction image for this MB and add residual.
     let mut pred_luma = vec![0i32; 16 * 16];
     let mut pred_chroma: [[i32; 8 * 8]; 2] = [[0; 64]; 2];
+    // Weighted-prediction mode selection per 8.4.3:
+    // explicit = weighted_pred_flag (P) / weighted_bipred_idc==1 (B);
+    // implicit = weighted_bipred_idc==2 and both lists used.
+    // Note: weighted_bipred_idc=0 uses default bipred (8-273).
+    let explicit_mode = sh.slice_type == 1 && cur.pps.weighted_bipred_idc == 1
+        || sh.slice_type != 1 && cur.pps.weighted_pred_flag;
+    let implicit_mode = sh.slice_type == 1 && cur.pps.weighted_bipred_idc == 2;
     for part in partitions {
         let rel_x = part.x - x0;
         let rel_y = part.y - y0;
         let mut block_luma: Vec<i32> = Vec::new();
         let mut block_chroma: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
-        let mut lists: Vec<(usize, [i32; 2], i8, bool)> = Vec::new(); // list, mv, ref, weighted?
+        let mut lists: Vec<(usize, [i32; 2], i8)> = Vec::new(); // list, mv, ref
         if part.use_l0 {
-            lists.push((0, part.mv0, part.ref0, sh.has_pred_weight_l0));
+            lists.push((0, part.mv0, part.ref0));
         }
         if part.use_l1 {
-            lists.push((1, part.mv1, part.ref1, sh.has_pred_weight_l1));
+            lists.push((1, part.mv1, part.ref1));
         }
         if lists.is_empty() {
-            lists.push((0, [0, 0], 0, false));
+            lists.push((0, [0, 0], 0));
         }
-        for (list, mv, ref_idx, weighted_flag) in &lists {
+        // Both-list flag: drives bipred weighting and implicit weight computation.
+        let both = part.use_l0 && part.use_l1;
+        // Implicit-mode weights (8-282/8-283), derived once per partition.
+        let mut imp_w0 = 32i32;
+        let mut imp_w1 = 32i32;
+        if implicit_mode && both && part.ref0 >= 0 && part.ref1 >= 0 {
+            let pic0 = cur.ref_lists[0].get(part.ref0 as usize);
+            let pic1 = cur.ref_lists[1].get(part.ref1 as usize);
+            if let (Some(p0), Some(p1)) = (pic0, pic1) {
+                let lt0 = cur.ref_long_term[0]
+                    .get(part.ref0 as usize)
+                    .copied()
+                    .unwrap_or(false);
+                let lt1 = cur.ref_long_term[1]
+                    .get(part.ref1 as usize)
+                    .copied()
+                    .unwrap_or(false);
+                let diff = p1.poc - p0.poc;
+                if lt0 || lt1 || diff == 0 {
+                    // (8-280/8-281): both weights 32 for equal-POC or long-term.
+                    imp_w0 = 32;
+                    imp_w1 = 32;
+                } else {
+                    // (8-282/8-283): w0 = 64 - dsf, w1 = dsf where dsf =
+                    // DistScaleFactor >> 2, DistScaleFactor per (8-198/8-201/
+                    // 8-202/8-197).
+                    let td = diff.clamp(-128, 127);
+                    let tb = (cur.poc - p0.poc).clamp(-128, 127);
+                    let tx = (16384 + (td / 2).abs()) / td;
+                    let dsf = (((tb * tx + 32) >> 6).clamp(-1024, 1023)) >> 2;
+                    imp_w0 = 64 - dsf;
+                    imp_w1 = dsf;
+                }
+            }
+        }
+        for (list, mv, ref_idx) in &lists {
             let ref_pic = cur.ref_lists[*list].get(*ref_idx as usize).cloned();
             let rp = match ref_pic {
                 Some(p) => p,
                 None => return Err(Error::Invalid("reference index out of range")),
             };
             let samples = mc_luma(&rp, part.x as i32, part.y as i32, part.w, part.h, mv[0], mv[1]);
-            let weighted_samples: Vec<i32> = if *weighted_flag {
-                let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
-                let w = wtab.get(*ref_idx as usize).copied();
-                match w {
-                    Some(w) => samples.iter().map(|&s| weighted_sample(s, &w, w.luma_flag, sh.luma_log2_weight_denom, 0)).collect(),
-                    None => samples,
+            if block_luma.is_empty() {
+                // First list: either store raw samples (implicit bipred defers
+                // the joint 8-276 to list 2) or apply explicit weighting (8-274).
+                block_luma = if explicit_mode && !both {
+                    let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
+                    match wtab.get(*ref_idx as usize) {
+                        Some(w) => samples
+                            .iter()
+                            .map(|&s| weighted_sample(s, w, w.luma_flag, sh.luma_log2_weight_denom, 0))
+                            .collect(),
+                        None => samples,
+                    }
+                } else {
+                    samples
+                };
+            } else if both {
+                // Second list in a bipred partition: combine with list 0.
+                // In implicit and default mode: both lists are raw MC samples
+                // (no pre-weighting). In explicit mode: spec 8-276 inputs are
+                // the unweighted predPartL0C/predPartL1C, so also raw.
+                let l0_samples = block_luma.clone();
+                // Combine with list 1 (also raw for implicit/default).
+                let l1_samples = samples;
+                let logw = if explicit_mode { sh.luma_log2_weight_denom } else { 5 };
+                let off = if explicit_mode {
+                    let w0tab = sh.pred_weight_l0.get(part.ref0 as usize);
+                    let w1tab = sh.pred_weight_l1.get(*ref_idx as usize);
+                    let o0 = w0tab.map_or(0, |w| w.luma_offset);
+                    let o1 = w1tab.map_or(0, |w| w.luma_offset);
+                    ((o0 + o1 + 1) >> 1) as i32
+                } else {
+                    0 // implicit/default: o0=o1=0
+                };
+                if explicit_mode {
+                    // (8-276): (p0*w0 + p1*w1 + 2^logWDC) >> (logWDC+1) + offset.
+                    for i in 0..block_luma.len() {
+                        let p0 = l0_samples[i] as i64;
+                        let p1 = l1_samples[i] as i64;
+                        let w0 = sh.pred_weight_l0
+                            .get(part.ref0 as usize)
+                            .map_or(1 << logw, |w| w.luma_weight) as i64;
+                        let w1 = sh.pred_weight_l1
+                            .get(*ref_idx as usize)
+                            .map_or(1 << logw, |w| w.luma_weight) as i64;
+                        let two_pow = 1i64 << logw;
+                        let pred = ((p0 * w0 + p1 * w1 + (two_pow << 1)) >> (logw + 1)) + off as i64;
+                        block_luma[i] = pred.clamp(0, 255) as i32;
+                    }
+                } else {
+                    // Implicit: (p0*w0 + p1*w1 + 32) >> 6 (8-276 with logWDC=5, o0=o1=0).
+                    // Default (weighted_bipred_idc=0): (p0 + p1 + 1) >> 1 (8-273).
+                    if implicit_mode {
+                        for i in 0..block_luma.len() {
+                            let p0 = l0_samples[i] as i64;
+                            let p1 = l1_samples[i] as i64;
+                            block_luma[i] = ((p0 * imp_w0 as i64 + p1 * imp_w1 as i64 + 32) >> 6).clamp(0, 255) as i32;
+                        }
+                    } else {
+                        for i in 0..block_luma.len() {
+                            let p0 = l0_samples[i] as i64;
+                            let p1 = l1_samples[i] as i64;
+                            block_luma[i] = ((p0 + p1 + 1) >> 1).clamp(0, 255) as i32;
+                        }
+                    }
                 }
             } else {
-                samples
-            };
-            if block_luma.is_empty() {
-                block_luma = weighted_samples;
-            } else {
+                // Single-list second partition: apply weighting to the sample.
+                let wsamples = if explicit_mode {
+                    let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
+                    match wtab.get(*ref_idx as usize) {
+                        Some(w) => samples
+                            .iter()
+                            .map(|&s| weighted_sample(s, w, w.luma_flag, sh.luma_log2_weight_denom, 0))
+                            .collect(),
+                        None => samples,
+                    }
+                } else {
+                    samples
+                };
                 for i in 0..block_luma.len() {
-                    block_luma[i] = (block_luma[i] + weighted_samples[i] + 1) >> 1;
+                    block_luma[i] = (block_luma[i] + wsamples[i] + 1) >> 1;
                 }
             }
             // Chroma
             for comp in 0..2 {
                 let csamples = mc_chroma(&rp, comp + 1, part.x as i32, part.y as i32, part.w, part.h, mv[0], mv[1]);
-                let wsamples: Vec<i32> = if *weighted_flag {
-                    let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
-                    let w = wtab.get(*ref_idx as usize).copied();
-                    match w {
-                        Some(w) => csamples.iter().map(|&s| weighted_sample(s, &w, w.chroma_flag, sh.chroma_log2_weight_denom, comp + 1)).collect(),
-                        None => csamples,
+                if block_chroma[comp].is_empty() {
+                    block_chroma[comp] = if explicit_mode && !both {
+                        let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
+                        match wtab.get(*ref_idx as usize) {
+                            Some(w) => csamples
+                                .iter()
+                                .map(|&s| weighted_sample(s, w, w.chroma_flag, sh.chroma_log2_weight_denom, comp + 1))
+                                .collect(),
+                            None => csamples,
+                        }
+                    } else {
+                        csamples
+                    };
+                } else if both {
+                    // Both lists are raw MC samples; the 8-276 combine applies
+                    // the weights (explicit from the table, implicit from
+                    // DistScaleFactor, default 50/50 as imp_w=32).
+                    let l0_samp = block_chroma[comp].clone();
+                    // 8-276 inputs are the unweighted list samples for both lists.
+                    let l1_samp = csamples;
+                    let logw = if explicit_mode { sh.chroma_log2_weight_denom } else { 5 };
+                    let off = if explicit_mode {
+                        let w0tab = sh.pred_weight_l0.get(part.ref0 as usize);
+                        let w1tab = sh.pred_weight_l1.get(*ref_idx as usize);
+                        let o0 = w0tab.map_or(0, |w| w.chroma_offset[comp]);
+                        let o1 = w1tab.map_or(0, |w| w.chroma_offset[comp]);
+                        ((o0 + o1 + 1) >> 1) as i32
+                    } else {
+                        0
+                    };
+                    if explicit_mode {
+                        for i in 0..block_chroma[comp].len() {
+                            let p0 = l0_samp[i] as i64;
+                            let p1 = l1_samp[i] as i64;
+                            let w0 = sh.pred_weight_l0
+                                .get(part.ref0 as usize)
+                                .map_or(1 << logw, |w| w.chroma_weight[comp]) as i64;
+                            let w1 = sh.pred_weight_l1
+                                .get(*ref_idx as usize)
+                                .map_or(1 << logw, |w| w.chroma_weight[comp]) as i64;
+                            let two_pow = 1i64 << logw;
+                            let pred = ((p0 * w0 + p1 * w1 + (two_pow << 1)) >> (logw + 1)) + off as i64;
+                            block_chroma[comp][i] = pred.clamp(0, 255) as i32;
+                        }
+                    } else {
+                        for i in 0..block_chroma[comp].len() {
+                            let p0 = l0_samp[i] as i64;
+                            let p1 = l1_samp[i] as i64;
+                            block_chroma[comp][i] = ((p0 * imp_w0 as i64 + p1 * imp_w1 as i64 + 32) >> 6).clamp(0, 255) as i32;
+                        }
                     }
                 } else {
-                    csamples
-                };
-                if block_chroma[comp].is_empty() {
-                    block_chroma[comp] = wsamples;
-                } else {
+                    let wsamples = if explicit_mode {
+                        let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
+                        match wtab.get(*ref_idx as usize) {
+                            Some(w) => csamples
+                                .iter()
+                                .map(|&s| weighted_sample(s, w, w.chroma_flag, sh.chroma_log2_weight_denom, comp + 1))
+                                .collect(),
+                            None => csamples,
+                        }
+                    } else {
+                        csamples
+                    };
                     for i in 0..block_chroma[comp].len() {
                         block_chroma[comp][i] = (block_chroma[comp][i] + wsamples[i] + 1) >> 1;
                     }
@@ -1418,21 +1960,9 @@ fn reconstruct_inter(
             for by in 0..2usize {
                 for bx in 0..2usize {
                     let blk = by * 2 + bx;
-                    let mut w = dequant_4x4(&chroma_ac_levels[comp][blk], chroma_qp);
-                    if cbp_chroma != 0 {
-                        // DC coefficient from the 2x2 Hadamard DC block.
-                        let mut dc_quant = [[0i32; 2]; 2];
-                        let lv = &chroma_dc_levels[comp];
-                        for yy2 in 0..2 {
-                            for xx2 in 0..2 {
-                                dc_quant[yy2][xx2] = dequant_dc(lv[yy2 * 2 + xx2], chroma_qp);
-                            }
-                        }
-                        let dc_coeff = inverse_hadamard_2x2(&dc_quant);
-                        w[0][0] = dc_coeff[by][bx];
-                    } else {
-                        w[0][0] = 0;
-                    }
+                    let mut w = dequant_4x4(&chroma_ac_levels[comp][blk], chroma_qp[comp], true);
+                    let dc = chroma_dc_420(&chroma_dc_levels[comp], chroma_qp[comp]);
+                    w[0][0] = dc[blk];
                     let residual = inverse_transform_4x4(&w);
                     for yy in 0..4 {
                         for xx in 0..4 {
@@ -1449,8 +1979,11 @@ fn reconstruct_inter(
 }
 
 /// Luma motion compensation. mv in quarter-pel units.
-/// Half-pel samples use the 6-tap (1,-5,20,20,-5,1) filter; quarter-pel
-/// samples are averages of neighbouring half-pel-grid samples (8.4.2.5).
+/// Implements 8.4.2.2.1: the 6-tap (1,-5,20,20,-5,1) half-pel filters
+/// b (horizontal), h (vertical) and j (diagonal, computed from the
+/// unrounded half-pel intermediates), Clip1Y on the half-pel results, and
+/// quarter-pel positions averaged with upward rounding from the nearest
+/// integer/half-pel samples.
 fn mc_luma(ref_pic: &Picture, x: i32, y: i32, w: usize, h: usize, mvx: i32, mvy: i32) -> Vec<i32> {
     let plane = &ref_pic.y;
     let get = |sx: i32, sy: i32| -> i32 { plane.get_clamped(sx as isize, sy as isize) as i32 };
@@ -1462,41 +1995,45 @@ fn mc_luma(ref_pic: &Picture, x: i32, y: i32, w: usize, h: usize, mvx: i32, mvy:
     let by = y + iy;
     // Integer sample at offset (dx,dy) from block origin.
     let ii = |dx: i32, dy: i32| -> i32 { get(bx + dx, by + dy) };
-    let hh = |dx: i32, dy: i32| -> i32 {
-        (ii(dx - 2, dy) - 5 * ii(dx - 1, dy) + 20 * ii(dx, dy) + 20 * ii(dx + 1, dy)
-            - 5 * ii(dx + 2, dy) + ii(dx + 3, dy) + 16) >> 5
+    // Unrounded horizontal/vertical 6-tap intermediates (8-241/8-242).
+    let h1 = |dx: i32, dy: i32| -> i32 {
+        ii(dx - 2, dy) - 5 * ii(dx - 1, dy) + 20 * ii(dx, dy) + 20 * ii(dx + 1, dy)
+            - 5 * ii(dx + 2, dy) + ii(dx + 3, dy)
     };
-    let vv = |dx: i32, dy: i32| -> i32 {
-        (ii(dx, dy - 2) - 5 * ii(dx, dy - 1) + 20 * ii(dx, dy) + 20 * ii(dx, dy + 1)
-            - 5 * ii(dx, dy + 2) + ii(dx, dy + 3) + 16) >> 5
+    let v1 = |dx: i32, dy: i32| -> i32 {
+        ii(dx, dy - 2) - 5 * ii(dx, dy - 1) + 20 * ii(dx, dy) + 20 * ii(dx, dy + 1)
+            - 5 * ii(dx, dy + 2) + ii(dx, dy + 3)
     };
-    let dd = |dx: i32, dy: i32| -> i32 {
-        let h = |ey: i32| -> i32 {
-            (ii(dx - 2, ey) - 5 * ii(dx - 1, ey) + 20 * ii(dx, ey) + 20 * ii(dx + 1, ey)
-                - 5 * ii(dx + 2, ey) + ii(dx + 3, ey) + 16) >> 5
-        };
-        (h(dy - 2) - 5 * h(dy - 1) + 20 * h(dy) + 20 * h(dy + 1) - 5 * h(dy + 2) + h(dy + 3) + 16) >> 5
+    let clip1 = |v: i32| -> i32 { v.clamp(0, 255) };
+    // Half-pel b and h (8-243/8-244).
+    let bb = |dx: i32, dy: i32| -> i32 { clip1((h1(dx, dy) + 16) >> 5) };
+    let hh = |dx: i32, dy: i32| -> i32 { clip1((v1(dx, dy) + 16) >> 5) };
+    // Half-pel j (8-245/8-247) from unrounded vertical intermediates.
+    let jj = |dx: i32, dy: i32| -> i32 {
+        let j1 = v1(dx - 2, dy) - 5 * v1(dx - 1, dy) + 20 * v1(dx, dy)
+            + 20 * v1(dx + 1, dy) - 5 * v1(dx + 2, dy) + v1(dx + 3, dy);
+        clip1((j1 + 512) >> 10)
     };
     let mut out = vec![0i32; w * h];
     for yy in 0..h as i32 {
         for xx in 0..w as i32 {
             let v = match (fx, fy) {
                 (0, 0) => ii(xx, yy),
-                (2, 0) => hh(xx, yy),
-                (1, 0) => (ii(xx, yy) + hh(xx, yy) + 1) >> 1,
-                (3, 0) => (ii(xx + 1, yy) + hh(xx, yy) + 1) >> 1,
-                (0, 2) => vv(xx, yy),
-                (0, 1) => (ii(xx, yy) + vv(xx, yy) + 1) >> 1,
-                (0, 3) => (ii(xx, yy + 1) + vv(xx, yy) + 1) >> 1,
-                (2, 2) => dd(xx, yy),
-                (1, 1) => (((ii(xx, yy) + hh(xx, yy) + 1) >> 1) + ((vv(xx, yy) + dd(xx, yy) + 1) >> 1) + 1) >> 1,
-                (1, 2) => (vv(xx, yy) + dd(xx, yy) + 1) >> 1,
-                (1, 3) => (((ii(xx, yy + 1) + hh(xx, yy + 1) + 1) >> 1) + ((vv(xx, yy) + dd(xx, yy) + 1) >> 1) + 1) >> 1,
-                (3, 1) => (((ii(xx + 1, yy) + hh(xx, yy) + 1) >> 1) + ((vv(xx + 1, yy) + dd(xx, yy) + 1) >> 1) + 1) >> 1,
-                (3, 2) => (vv(xx + 1, yy) + dd(xx, yy) + 1) >> 1,
-                (3, 3) => (((ii(xx + 1, yy + 1) + hh(xx, yy + 1) + 1) >> 1) + ((vv(xx + 1, yy) + dd(xx, yy) + 1) >> 1) + 1) >> 1,
-                (2, 1) => (hh(xx, yy) + dd(xx, yy) + 1) >> 1,
-                (2, 3) => (hh(xx, yy + 1) + dd(xx, yy) + 1) >> 1,
+                (2, 0) => bb(xx, yy),
+                (1, 0) => (ii(xx, yy) + bb(xx, yy) + 1) >> 1,
+                (3, 0) => (ii(xx + 1, yy) + bb(xx, yy) + 1) >> 1,
+                (0, 2) => hh(xx, yy),
+                (0, 1) => (ii(xx, yy) + hh(xx, yy) + 1) >> 1,
+                (0, 3) => (ii(xx, yy + 1) + hh(xx, yy) + 1) >> 1,
+                (2, 2) => jj(xx, yy),
+                (1, 1) => (bb(xx, yy) + hh(xx, yy) + 1) >> 1,
+                (1, 2) => (hh(xx, yy) + jj(xx, yy) + 1) >> 1,
+                (1, 3) => (hh(xx, yy) + bb(xx, yy + 1) + 1) >> 1,
+                (3, 1) => (bb(xx, yy) + hh(xx + 1, yy) + 1) >> 1,
+                (3, 2) => (jj(xx, yy) + hh(xx + 1, yy) + 1) >> 1,
+                (3, 3) => (hh(xx + 1, yy) + bb(xx, yy + 1) + 1) >> 1,
+                (2, 1) => (bb(xx, yy) + jj(xx, yy) + 1) >> 1,
+                (2, 3) => (jj(xx, yy) + bb(xx, yy + 1) + 1) >> 1,
                 _ => ii(xx, yy),
             };
             out[yy as usize * w + xx as usize] = v;
@@ -1508,24 +2045,16 @@ fn mc_luma(ref_pic: &Picture, x: i32, y: i32, w: usize, h: usize, mvx: i32, mvy:
 
 
 
-fn chroma_mv_from_luma(mv: i32) -> i32 {
-    // Round mv/2 to nearest, half away from zero (units: 1/4 chroma pel).
-    if mv >= 0 {
-        (mv + 1) >> 1
-    } else {
-        -(((-mv) + 1) >> 1)
-    }
-}
-
 fn mc_chroma(ref_pic: &Picture, comp: usize, x: i32, y: i32, w: usize, h: usize, mvx: i32, mvy: i32) -> Vec<i32> {
+    // 8.4.1.4: for ChromaArrayType 1 in a frame macroblock mvCLX = mvLX
+    // (no rounding). 8.4.2.2: chroma units are 1/(4*SubWidthC), so the
+    // integer part is >>3 and the fractional part is &7 (1/8 chroma pel).
     let plane = ref_pic.plane(comp);
     let get = |sx: i32, sy: i32| -> i32 { plane.get_clamped(sx as isize, sy as isize) as i32 };
-    let cmvx = chroma_mv_from_luma(mvx);
-    let cmvy = chroma_mv_from_luma(mvy);
-    let ix = cmvx >> 2;
-    let iy = cmvy >> 2;
-    let fx = (cmvx & 3) as i32;
-    let fy = (cmvy & 3) as i32;
+    let ix = mvx >> 3;
+    let iy = mvy >> 3;
+    let fx = mvx & 7;
+    let fy = mvy & 7;
     // 4:2:0 chroma block origin
     let cx0 = x / 2;
     let cy0 = y / 2;
@@ -1536,14 +2065,17 @@ fn mc_chroma(ref_pic: &Picture, comp: usize, x: i32, y: i32, w: usize, h: usize,
     let mut out = vec![0i32; (cw * ch) as usize];
     for yy in 0..ch {
         for xx in 0..cw {
-            // bilinear separable with rounding
+            // 8-270: separable bilinear with 1/8 pel weights.
             let s00 = get(bx + xx, by + yy);
             let s10 = get(bx + xx + 1, by + yy);
             let s01 = get(bx + xx, by + yy + 1);
             let s11 = get(bx + xx + 1, by + yy + 1);
-            let top = ((4 - fx) * s00 + fx * s10 + 2) >> 2;
-            let bot = ((4 - fx) * s01 + fx * s11 + 2) >> 2;
-            let v = ((4 - fy) * top + fy * bot + 2) >> 2;
+            let v = ((8 - fx) * (8 - fy) * s00
+                + fx * (8 - fy) * s10
+                + (8 - fx) * fy * s01
+                + fx * fy * s11
+                + 32)
+                >> 6;
             out[(yy * cw + xx) as usize] = v;
         }
     }
@@ -1578,10 +2110,11 @@ mod median_tests {
         ))
         .expect("test SPS parses");
         let pps = crate::param::Pps::parse_nal(&hex_bytes("68cb83cb20")).expect("test PPS parses");
-        let mut infos = vec![MbInfo::default(); 4];
+        let mut infos = vec![MbInfo::default(); 6];
         for info in infos.iter_mut() {
             info.decoded = true;
             info.slice_id = 0;
+            info.intra = false;
         }
         let mut set_mv = |idx: usize, cell: usize, mv: [i32; 2]| {
             infos[idx].motion[cell] = CellMotion {
@@ -1593,15 +2126,16 @@ mod median_tests {
                 used1: false,
             };
         };
-        // Current MB (1,1) at luma (16,16) in a 2x2 MB grid.
-        // A = MB(0,1) bottom-right cell (sample (15,31) -> cell 15): (10, 0)
-        set_mv(2, 15, [10, 0]);
-        // B = MB(1,0) bottom-right cell (sample (31,15) -> cell 15): (0, 20)
-        set_mv(1, 15, [0, 20]);
-        // C falls back to D = MB(0,0) bottom-right cell (sample (15,15)): (5, 5)
-        set_mv(0, 15, [5, 5]);
+        // Current MB (1,1) at luma (16,16) in a 3x2 MB grid.
+        // A = sample (15,16): MB(0,1) cell 3 -> (10,0)
+        set_mv(3, 3, [10, 0]);
+        // B = sample (16,15): MB(1,0) cell 12 -> (0,20)
+        set_mv(1, 12, [0, 20]);
+        // C = sample (32,15) (above-right, Table 6-2 xD = predPartWidth):
+        // MB(2,0) cell 12 -> (5,5)
+        set_mv(2, 12, [5, 5]);
         let cur = CurrentPicture {
-            picture: Picture::new(32, 32, 32, 32, 8, 1),
+            picture: Picture::new(48, 32, 48, 32, 8, 1),
             sps,
             pps,
             frame_num: 0,
@@ -1610,11 +2144,13 @@ mod median_tests {
             is_idr: false,
             nal_ref_idc: 0,
             mb_infos: infos,
-            width_mbs: 2,
+            width_mbs: 3,
             height_mbs: 2,
             next_slice_id: 0,
+            slice_deblock: Vec::new(),
             ref_lists: [Vec::new(), Vec::new()],
             ref_pocs: [Vec::new(), Vec::new()],
+            ref_long_term: [Vec::new(), Vec::new()],
             first_slice: SliceHeader::default(),
             rbsp: Vec::new(),
             tu_counter: 1,

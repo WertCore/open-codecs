@@ -50,8 +50,13 @@ pub struct MbInfo {
     pub tu_id: [u32; 16],
     /// Any non-zero coefficient in the cell's luma block.
     pub coeff_luma: [bool; 16],
+    /// TotalCoeff of the cell's luma block (for nC derivation, 9.2.1).
+    pub tc_luma: [u8; 16],
     /// Any non-zero coefficient in the chroma block covering the cell.
     pub coeff_chroma: [bool; 16],
+    /// TotalCoeff of the chroma AC block per component (0 = Cb, 1 = Cr),
+    /// index = chroma 4x4 block raster within the MB (for nC, 9.2.1).
+    pub tc_chroma: [[u8; 4]; 2],
     pub motion: [CellMotion; 16],
     /// Partition size code for deblocking neighbours:
     /// 0 = 16x16, 1 = 16x8, 2 = 8x16, 3 = NxN (sub-partitions), 4 = intra16, 5 = intraNxN
@@ -77,7 +82,9 @@ impl Default for MbInfo {
             transform_8x8: false,
             tu_id: [0; 16],
             coeff_luma: [false; 16],
+            tc_luma: [0; 16],
             coeff_chroma: [false; 16],
+            tc_chroma: [[0; 4]; 2],
             motion: [CellMotion::default(); 16],
             part_mode: 5,
         }

@@ -392,6 +392,15 @@ pub struct DpbEntry {
     pub is_idr: bool,
 }
 
+/// Per-slice deblocking parameters (7.4.3). `alpha_off` and `beta_off`
+/// already hold FilterOffsetA/FilterOffsetB (slice_*_offset_div2 << 1).
+#[derive(Debug, Clone, Copy)]
+pub struct SliceDeblock {
+    pub disable_deblocking_filter_idc: u32,
+    pub alpha_off: i32,
+    pub beta_off: i32,
+}
+
 /// The picture currently being assembled from slices.
 pub struct CurrentPicture {
     pub picture: Picture,
@@ -407,9 +416,13 @@ pub struct CurrentPicture {
     pub height_mbs: usize,
     /// Slice index per MB (incremented at each slice start).
     pub next_slice_id: u32,
+    /// Deblocking parameters per slice_id.
+    pub slice_deblock: Vec<SliceDeblock>,
     /// Reference lists computed from the first slice header.
     pub ref_lists: [Vec<Arc<Picture>>; 2],
     pub ref_pocs: [Vec<i32>; 2],
+    /// Whether each reference-list entry is a long-term reference (8.4.3).
+    pub ref_long_term: [Vec<bool>; 2],
     pub first_slice: SliceHeader,
     pub rbsp: Vec<u8>,
     pub tu_counter: u32,
@@ -434,7 +447,6 @@ pub struct Decoder {
     has_prev_ref: bool,
     max_long_term_frame_idx_plus1: u32,
     tu_counter: u32,
-    debug: bool,
 }
 
 impl Default for Decoder {
@@ -459,7 +471,6 @@ impl Decoder {
             has_prev_ref: false,
             max_long_term_frame_idx_plus1: 0,
             tu_counter: 1,
-            debug: std::env::var_os("OC_AVC_DEBUG").is_some(),
         }
     }
 
@@ -503,13 +514,6 @@ impl Decoder {
 
     fn decode_slice(&mut self, nal: &[u8], header: NalHeader) -> Result<Option<Picture>> {
         let (sh, sps, pps) = parse_slice_header(nal, header, &self.params)?;
-        if self.debug {
-            eprintln!(
-                "slice type={} first_mb={} frame_num={} poc_lsb={} ref={} idr={} qp_delta={} cabac={} data_bit_pos={}",
-                sh.slice_type, sh.first_mb_in_slice, sh.frame_num, sh.pic_order_cnt_lsb,
-                header.nal_ref_idc, header.nal_unit_type == 5, sh.slice_qp_delta, pps.entropy_coding_mode_flag, sh.data_bit_pos
-            );
-        }
         if sps.chroma_format_idc != 1 && sps.chroma_format_idc != 0 {
             return Err(Error::Unsupported(match sps.chroma_format_idc {
                 2 => "chroma_format_idc=2 (4:2:2)",
@@ -559,6 +563,11 @@ impl Decoder {
             let cur = self.current.as_mut().expect("current picture");
             let id = cur.next_slice_id;
             cur.next_slice_id += 1;
+            cur.slice_deblock.push(SliceDeblock {
+                disable_deblocking_filter_idc: sh.disable_deblocking_filter_idc,
+                alpha_off: sh.slice_alpha_c0_offset_div2 << 1,
+                beta_off: sh.slice_beta_offset_div2 << 1,
+            });
             id
         };
         let rbsp = ebsp_to_rbsp(&nal[1..]);
@@ -640,7 +649,9 @@ impl Decoder {
         let width_mbs = sps.width_mbs();
         let height_mbs = sps.frame_height_mbs();
         // Initial reference lists (before modification).
-        let (ref_lists, ref_pocs) = build_ref_lists(&self.dpb, &sh, poc, pic_num, sps.max_frame_num() as i32);
+        let (ref_lists, ref_pocs, ref_long_term) =
+            build_ref_lists(&self.dpb, &sh, poc, pic_num, sps.max_frame_num() as i32);
+        // Initial mb_infos and current picture setup.
         let mb_infos = vec![MbInfo::default(); width_mbs * height_mbs];
         if is_idr {
             self.epoch_counter += 1;
@@ -659,8 +670,10 @@ impl Decoder {
             width_mbs,
             height_mbs,
             next_slice_id: 0,
+            slice_deblock: Vec::new(),
             ref_lists,
             ref_pocs,
+            ref_long_term,
             first_slice: sh,
             rbsp: Vec::new(),
             tu_counter: 1,
@@ -893,9 +906,6 @@ impl Decoder {
     pub fn params(&self) -> &ParamSets {
         &self.params
     }
-    pub fn debug(&self) -> bool {
-        self.debug
-    }
 }
 
 /// Initial reference picture lists (H.264 8.4.3), before modification.
@@ -905,7 +915,7 @@ pub fn build_ref_lists(
     cur_poc: i32,
     cur_pic_num: i32,
     max_frame_num: i32,
-) -> ([Vec<Arc<Picture>>; 2], [Vec<i32>; 2]) {
+) -> ([Vec<Arc<Picture>>; 2], [Vec<i32>; 2], [Vec<bool>; 2]) {
     let is_b = sh.slice_type == 1;
     let make = |list: u32| -> Vec<DpbEntry> {
         let mut st_before: Vec<&DpbEntry> = Vec::new();
@@ -1044,12 +1054,15 @@ pub fn build_ref_lists(
     let l1 = if is_b { pad(full1, num1, dpb) } else { Vec::new() };
     let pocs0: Vec<i32> = l0.iter().map(|e| e.poc).collect();
     let pocs1: Vec<i32> = l1.iter().map(|e| e.poc).collect();
+    let lt0: Vec<bool> = l0.iter().map(|e| e.is_long_term).collect();
+    let lt1: Vec<bool> = l1.iter().map(|e| e.is_long_term).collect();
     (
         [
             l0.iter().map(|e| e.picture.clone()).collect(),
             l1.iter().map(|e| e.picture.clone()).collect(),
         ],
         [pocs0, pocs1],
+        [lt0, lt1],
     )
 }
 
@@ -1093,18 +1106,18 @@ mod tests {
         };
         // No mods: initial descending-picNum order [pic1, pic0].
         let sh = mk_header(&[]);
-        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
+        let (_, pocs, _) = build_ref_lists(&dpb, &sh, 20, 2, 16);
         assert_eq!(pocs[0], vec![10, 0]);
         // Ops (subtract 0), (subtract 15): picNumPred 2->1 (move pic1 to
         // idx0, unchanged), then 1-16 wraps modulo 16 to 1 (move pic1 to
         // idx1): final [pic0, pic1]. The old insert-at-0 bug kept [1,0].
         let sh = mk_header(&[(0, 0), (0, 15)]);
-        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
+        let (_, pocs, _) = build_ref_lists(&dpb, &sh, 20, 2, 16);
         assert_eq!(pocs[0], vec![0, 10]);
         // Full libx264 fade sequence (subtract 0,15,15,0) ends back at
         // [pic1, pic0] (frame1 first), as the encoder intends.
         let sh = mk_header(&[(0, 0), (0, 15), (0, 15), (0, 0)]);
-        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
+        let (_, pocs, _) = build_ref_lists(&dpb, &sh, 20, 2, 16);
         assert_eq!(pocs[0], vec![10, 0]);
     }
 
