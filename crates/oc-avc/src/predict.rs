@@ -145,6 +145,7 @@ impl<'a> IntraCtx<'a> {
         }
         match self.mb_info_avail(mx as isize, my as isize) {
             Some(info) if info.intra && info.part_mode == crate::mbinfo::PART_INTRA_NXN => info.intra4_mode[blk],
+            Some(info) if info.intra && info.part_mode == crate::mbinfo::PART_INTRA8X8 => info.intra8_mode[blk / 4],
             _ => 2,
         }
     }
@@ -355,6 +356,251 @@ pub fn predict_luma_4x4(ctx: &IntraCtx, x: usize, y: usize, mode_in: u8) -> [u16
                         _ => l(3),
                     };
                     out[yy as usize * 4 + xx as usize] = clip255(v);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    out
+}
+
+/// Intra_8x8 luma prediction (8.3.2.2) for one 8x8 block at picture
+/// luma coordinates (x, y). Modes: 0 Vertical, 1 Horizontal, 2 DC,
+/// 3 Diagonal_Down_Left, 4 Diagonal_Down_Right, 5 Vertical_Right,
+/// 6 Horizontal_Down, 7 Vertical_Left, 8 Horizontal_Up.
+pub fn predict_luma_8x8(ctx: &IntraCtx, x: usize, y: usize, mode_in: u8) -> [u16; 64] {
+    let xi = x as isize;
+    let yi = y as isize;
+    let mut top: [Option<i32>; 16] = [None; 16];
+    for i in 0..16 {
+        top[i] = ctx.luma_sample(xi + i as isize, yi - 1);
+    }
+    let mut left: [Option<i32>; 8] = [None; 8];
+    for j in 0..8 {
+        left[j] = ctx.luma_sample(xi - 1, yi + j as isize);
+    }
+    let corner = ctx.luma_sample(xi - 1, yi - 1);
+    // 8.3.2.2: unavailable top[x,-1] x=8..15 substituted with p[7,-1].
+    if top[7].is_some() {
+        for i in 8..16 {
+            if top[i].is_none() {
+                top[i] = top[7];
+            }
+        }
+    }
+    let top_ok = |i: usize| top[i].is_some();
+    let left_ok = |j: usize| left[j].is_some();
+    let all_top8 = (0..8).all(top_ok);
+    let all_top16 = (0..16).all(top_ok);
+    let all_left8 = (0..8).all(left_ok);
+    let corner_ok = corner.is_some();
+    let valid = match mode_in {
+        0 => all_top8,
+        1 => all_left8,
+        2 => true,
+        3 | 7 => all_top16,
+        4 | 5 | 6 => corner_ok && all_top8 && all_left8,
+        8 => all_left8,
+        _ => false,
+    };
+    let mode = if valid { mode_in } else { 2 };
+    let mut tp: [i32; 16] = [0; 16];
+    for i in 0..16 {
+        tp[i] = top[i].unwrap_or(128);
+    }
+    let mut lf: [i32; 8] = [0; 8];
+    for j in 0..8 {
+        lf[j] = left[j].unwrap_or(128);
+    }
+    let mut cn = corner.unwrap_or(128);
+    // 8.3.2.2.1 Reference sample filtering: all filtered samples are
+    // derived from the original (unfiltered) reference samples.
+    let raw_tp = tp;
+    let raw_lf = lf;
+    let raw_cn = cn;
+    if all_top16 {
+        if corner_ok {
+            tp[0] = (raw_cn + 2 * raw_tp[0] + raw_tp[1] + 2) >> 2;
+        } else {
+            tp[0] = (3 * raw_tp[0] + raw_tp[1] + 2) >> 2;
+        }
+        for i in 1..15 {
+            tp[i] = (raw_tp[i - 1] + 2 * raw_tp[i] + raw_tp[i + 1] + 2) >> 2;
+        }
+        tp[15] = (raw_tp[14] + 3 * raw_tp[15] + 2) >> 2;
+    }
+    if corner_ok {
+        if !top_ok(0) || !left_ok(0) {
+            if top_ok(0) {
+                cn = (3 * raw_cn + raw_tp[0] + 2) >> 2;
+            } else if left_ok(0) {
+                cn = (3 * raw_cn + raw_lf[0] + 2) >> 2;
+            }
+        } else {
+            cn = (raw_tp[0] + 2 * raw_cn + raw_lf[0] + 2) >> 2;
+        }
+    }
+    if all_left8 {
+        if corner_ok {
+            lf[0] = (raw_cn + 2 * raw_lf[0] + raw_lf[1] + 2) >> 2;
+        } else {
+            lf[0] = (3 * raw_lf[0] + raw_lf[1] + 2) >> 2;
+        }
+        for j in 1..7 {
+            lf[j] = (raw_lf[j - 1] + 2 * raw_lf[j] + raw_lf[j + 1] + 2) >> 2;
+        }
+        lf[7] = (raw_lf[6] + 3 * raw_lf[7] + 2) >> 2;
+    }
+    let t = |i: isize| -> i32 {
+        if i < 0 {
+            cn
+        } else {
+            tp[i as usize]
+        }
+    };
+    let l = |j: isize| -> i32 {
+        if j < 0 {
+            cn
+        } else {
+            lf[j as usize]
+        }
+    };
+    let mut out = [0u16; 64];
+    match mode {
+        0 => {
+            // Intra_8x8_Vertical (8-89)
+            for yy in 0..8 {
+                for xx in 0..8 {
+                    out[yy * 8 + xx] = clip255(t(xx as isize));
+                }
+            }
+        }
+        1 => {
+            // Intra_8x8_Horizontal (8-90)
+            for yy in 0..8 {
+                for xx in 0..8 {
+                    out[yy * 8 + xx] = clip255(l(yy as isize));
+                }
+            }
+        }
+        2 => {
+            // Intra_8x8_DC (8-91..8-94)
+            let v = if all_top8 && all_left8 {
+                let s: i32 = (0..8).map(|i| tp[i]).sum::<i32>() + (0..8).map(|j| lf[j]).sum::<i32>();
+                (s + 8) >> 4
+            } else if all_left8 {
+                let s: i32 = (0..8).map(|j| lf[j]).sum();
+                (s + 4) >> 3
+            } else if all_top8 {
+                let s: i32 = (0..8).map(|i| tp[i]).sum();
+                (s + 4) >> 3
+            } else {
+                128
+            };
+            out = [clip255(v); 64];
+        }
+        3 => {
+            // Intra_8x8_Diagonal_Down_Left (8-95, 8-96)
+            for yy in 0..8isize {
+                for xx in 0..8isize {
+                    let v = if xx == 7 && yy == 7 {
+                        (t(14) + 3 * t(15) + 2) >> 2
+                    } else {
+                        let s = xx + yy;
+                        (t(s) + 2 * t(s + 1) + t(s + 2) + 2) >> 2
+                    };
+                    out[yy as usize * 8 + xx as usize] = clip255(v);
+                }
+            }
+        }
+        4 => {
+            // Intra_8x8_Diagonal_Down_Right (8-97..8-99)
+            for yy in 0..8isize {
+                for xx in 0..8isize {
+                    let v = if xx > yy {
+                        let d = xx - yy;
+                        (t(d - 2) + 2 * t(d - 1) + t(d) + 2) >> 2
+                    } else if xx < yy {
+                        let d = yy - xx;
+                        (l(d - 2) + 2 * l(d - 1) + l(d) + 2) >> 2
+                    } else {
+                        (t(0) + 2 * t(-1) + l(0) + 2) >> 2
+                    };
+                    out[yy as usize * 8 + xx as usize] = clip255(v);
+                }
+            }
+        }
+        5 => {
+            // Intra_8x8_Vertical_Right (8-100..8-103)
+            for yy in 0..8isize {
+                for xx in 0..8isize {
+                    let z = 2 * xx - yy;
+                    let v = if z >= 0 && z % 2 == 0 {
+                        let k = xx - (yy >> 1);
+                        (t(k - 1) + t(k) + 1) >> 1
+                    } else if z > 0 {
+                        let k = xx - (yy >> 1);
+                        (t(k - 2) + 2 * t(k - 1) + t(k) + 2) >> 2
+                    } else if z == -1 {
+                        (l(0) + 2 * l(-1) + t(0) + 2) >> 2
+                    } else {
+                        (l(yy - 2 * xx - 1) + 2 * l(yy - 2 * xx - 2) + l(yy - 2 * xx - 3) + 2) >> 2
+                    };
+                    out[yy as usize * 8 + xx as usize] = clip255(v);
+                }
+            }
+        }
+        6 => {
+            // Intra_8x8_Horizontal_Down (8-104..8-107)
+            for yy in 0..8isize {
+                for xx in 0..8isize {
+                    let z = 2 * yy - xx;
+                    let v = if z >= 0 && z % 2 == 0 {
+                        let k = yy - (xx >> 1);
+                        (l(k - 1) + l(k) + 1) >> 1
+                    } else if z > 0 {
+                        let k = yy - (xx >> 1);
+                        (l(k - 2) + 2 * l(k - 1) + l(k) + 2) >> 2
+                    } else if z == -1 {
+                        (l(0) + 2 * l(-1) + t(0) + 2) >> 2
+                    } else {
+                        (t(xx - 2 * yy - 1) + 2 * t(xx - 2 * yy - 2) + t(xx - 2 * yy - 3) + 2) >> 2
+                    };
+                    out[yy as usize * 8 + xx as usize] = clip255(v);
+                }
+            }
+        }
+        7 => {
+            // Intra_8x8_Vertical_Left (8-108, 8-109)
+            for yy in 0..8isize {
+                for xx in 0..8isize {
+                    let k = xx + (yy >> 1);
+                    let v = if yy % 2 == 0 {
+                        (t(k) + t(k + 1) + 1) >> 1
+                    } else {
+                        (t(k) + 2 * t(k + 1) + t(k + 2) + 2) >> 2
+                    };
+                    out[yy as usize * 8 + xx as usize] = clip255(v);
+                }
+            }
+        }
+        8 => {
+            // Intra_8x8_Horizontal_Up (8-110..8-113)
+            for yy in 0..8isize {
+                for xx in 0..8isize {
+                    let z = xx + 2 * yy;
+                    let v = if z <= 12 && z % 2 == 0 {
+                        let k = yy + (xx >> 1);
+                        (l(k) + l(k + 1) + 1) >> 1
+                    } else if z <= 11 {
+                        let k = yy + (xx >> 1);
+                        (l(k) + 2 * l(k + 1) + l(k + 2) + 2) >> 2
+                    } else if z == 13 {
+                        (l(6) + 3 * l(7) + 2) >> 2
+                    } else {
+                        l(7)
+                    };
+                    out[yy as usize * 8 + xx as usize] = clip255(v);
                 }
             }
         }

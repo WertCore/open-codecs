@@ -32,8 +32,10 @@ pub struct MbInfo {
     pub kind: MbKind,
     pub skip: bool,
     pub intra: bool,
-    /// Luma 4x4 intra modes per 4x4 cell (raster within the MB), NxN only.
+    /// Luma 4x4 intra modes per 4x4 cell (6.4.3 scan order), Intra_4x4 only.
     pub intra4_mode: [u8; 16],
+    /// Luma 8x8 intra modes per 8x8 block (raster order), Intra_8x8 only.
+    pub intra8_mode: [u8; 4],
     /// Intra_16x16 luma prediction mode (0..3).
     pub intra16_mode: u8,
     pub intra16_luma_cbp: bool,
@@ -72,6 +74,7 @@ impl Default for MbInfo {
             skip: false,
             intra: true,
             intra4_mode: [2; 16],
+            intra8_mode: [2; 4],
             intra16_mode: 0,
             intra16_luma_cbp: false,
             intra16_chroma_cbp: 0,
@@ -97,3 +100,4 @@ pub const PART_8X16: u8 = 2;
 pub const PART_NXN: u8 = 3;
 pub const PART_INTRA16: u8 = 4;
 pub const PART_INTRA_NXN: u8 = 5;
+pub const PART_INTRA8X8: u8 = 6;

@@ -4,13 +4,14 @@
 # than silently misdecode them.
 #
 # Accepted subset (measured): CAVLC, 4:2:0 8-bit, P-skip macroblocks,
-# Intra16 prediction (including DC residual), intra NxN (Intra_4x4),
-# P/B-slices with residual data, B slices (direct spatial/temporal,
-# default/implicit/explicit bipred, weighted P-skip), Baseline / Main /
-# High SPS parsing, POC types 0 and 2, deblocking.
+# Intra16 prediction (including DC residual), intra NxN (Intra_4x4 and
+# Intra_8x8), 8x8 luma transform (CAVLC residual and inter 8x8), P/B-slices
+# with residual data, B slices (direct spatial/temporal, default/implicit/
+# explicit bipred, weighted P-skip), Baseline / Main / High SPS parsing,
+# POC types 0 and 2, deblocking.
 #
-# Rejected by name: CABAC, 8x8 transform, interlaced, FMO, SP/SI slices,
-# poc-type-1, non-4:2:0 chroma, bit depth != 8.
+# Rejected by name: CABAC, interlaced, FMO, SP/SI slices, poc-type-1,
+# non-4:2:0 chroma, bit depth != 8.
 #
 # Bit-exact vs FFmpeg oracles required.
 $ErrorActionPreference = 'Continue'
@@ -59,6 +60,63 @@ function Test-Exact($name, $encArgs, $rawW, $rawH, $rawFrames, $y, $u, $v, $w, $
     $same = First (& $diff $ref $oc 8 $w $h $frames 2>&1 | Out-String)
     if ($same -match 'differing 0 ') { $script:pass++; Write-Output ('PASS ' + $name) }
     else                             { $script:fail++; Write-Output ('FAIL {0} :: {1}' -f $name, $same) }
+}
+
+# Same exact-oracle check for an existing raw input file.
+function Test-ExactRaw($name, $raw, $encArgs, $w, $h, $frames) {
+    $ann = Join-Path $mk ($name + '.264')
+    $ref = $ann + '.ref.yuv'
+    $oc  = $ann + '.oc.yuv'
+    $ea  = $encArgs -replace '%RAW%', $raw -replace '%ANN%', $ann
+    Invoke-Expression ("& `"$ff`" " + $ea + " 2>`$null") | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ann)) {
+        $script:fail++; Write-Output ("FAIL {0} :: encode failed" -f $name); return
+    }
+    & $ff -hide_banner -loglevel error -y -i $ann -f rawvideo -pix_fmt yuv420p $ref 2>$null
+    $out = & $dec $ann $oc 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        $script:fail++; Write-Output ('FAIL {0} :: ocavcdecode failed: {1}' -f $name, (First $out)); return
+    }
+    $same = First (& $diff $ref $oc 8 $w $h $frames 2>&1 | Out-String)
+    if ($same -match 'differing 0 ') { $script:pass++; Write-Output ('PASS ' + $name) }
+    else                             { $script:fail++; Write-Output ('FAIL {0} :: {1}' -f $name, $same) }
+}
+
+# 64x64 4-frame luma patterns that make x264 use 8x8 luma transforms
+# (checker/diagonal edges, smooth gradient and full-band noise), with
+# chroma gradients so chroma 4x4 residuals are exercised too.
+function New-8x8Raw($path, $kind, $frames) {
+    $w = 64; $h = 64; $ys = $w * $h; $cs = ($w / 2) * ($h / 2); $fs = $ys + 2*$cs
+    $buf = New-Object byte[] ($fs * $frames)
+    for ($f = 0; $f -lt $frames; $f++) {
+        $b = $f * $fs
+        for ($y = 0; $y -lt $h; $y++) {
+            for ($x = 0; $x -lt $w; $x++) {
+                if ($kind -eq 'checker8') {
+                    $v = if ((([int]($x / 8) + [int]($y / 8)) -band 1) -eq 0) { 190 + 7*$f } else { 66 }
+                } elseif ($kind -eq 'diag') {
+                    $v = if ((([int]($x / 4) + [int]($y / 4)) -band 1) -eq 0) { 210 } else { 50 }
+                } elseif ($kind -eq 'grad') {
+                    $v = 40 + [int](80*$x / 64) + [int](55*$y / 64) + 5*$f
+                } else {
+                    $v = ($x*73 + $y*151 + $x*$y*13 + $f*53) % 256
+                }
+                if ($v -lt 0) { $v += 256 }
+                if ($v -gt 255) { $v = 255 }
+                $buf[$b + $y*$w + $x] = [byte]$v
+            }
+        }
+        for ($y = 0; $y -lt $h / 2; $y++) {
+            for ($x = 0; $x -lt $w / 2; $x++) {
+                $u = (100 + 2*$x + 3*$y + 2*$f) % 256
+                $vv = (150 - $x + 4*$y + $f) % 256
+                if ($vv -lt 0) { $vv += 256 }
+                $buf[$b + $ys + $y*($w/2) + $x] = [byte]$u
+                $buf[$b + $ys + $cs + $y*($w/2) + $x] = [byte]$vv
+            }
+        }
+    }
+    [System.IO.File]::WriteAllBytes($path, $buf)
 }
 
 # Rejection case: decode must fail naming the unsupported feature.
@@ -203,6 +261,22 @@ if ($LASTEXITCODE -ne 0) {
     else                             { $fail++; Write-Output ('FAIL b_idc0 :: {0}' -f $same) }
 }
 
+# CAVLC 8x8 luma transform: High profile P-only and B-frame encodes of four
+# residual patterns.  Verifies 8x8 scan/dequant/idct, Intra_8x8 prediction
+# and inter transform_size_8x8_flag parsing/reconstruction against FFmpeg.
+foreach ($kind in @('checker8', 'diag', 'grad', 'noise')) {
+    $raw8 = Join-Path $mk ("cavlc_8x8_$kind.yuv")
+    New-8x8Raw $raw8 $kind 4
+    Test-ExactRaw "cavlc_8x8_${kind}_p" $raw8 (
+        "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 4 " +
+        "-c:v libx264 -profile:v high -x264-params cabac=0:bframes=0:8x8dct=1:scenecut=0:ref=1 -f h264 %ANN%"
+    ) 64 64 4
+    Test-ExactRaw "cavlc_8x8_${kind}_b" $raw8 (
+        "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 4 " +
+        "-c:v libx264 -profile:v high -x264-params cabac=0:bframes=2:8x8dct=1:scenecut=0:ref=1:me=dia -f h264 %ANN%"
+    ) 64 64 4
+}
+
 # Non-skip P with residual data: two frames that force libx264 to code
 # P-macroblocks with cbp != 0 (frame 0 = solid grey, frame 1 = high-frequency
 # checkered pattern).  Verifies that P-frame residual parsing and reconstruction
@@ -247,16 +321,6 @@ Test-Reject 'reject_cabac' (
     "-hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=64x64:rate=5' -frames:v 2 -pix_fmt yuv420p " +
     "-c:v libx264 -profile:v high -f h264 " + (Join-Path $mk 'reject_cabac.264')
 ) 'CABAC entropy coding'
-
-# 8x8 transform: High profile B slices set transform_8x8_mode_flag=1
-# in the PPS, rejected by name.
-$raw128_64 = Join-Path $mk 'ps_solid128_64.yuv'
-New-SolidRaw $raw128_64 64 64 5 128 128 128
-Test-Reject 'reject_8x8' (
-    "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i " + $raw128_64 +
-    " -frames:v 5 -c:v libx264 -profile:v high " +
-    "-x264-params cabac=0:bframes=3:scenecut=0 -f h264 " + (Join-Path $mk 'reject_8x8.264')
-) '8x8 transform'
 
 Write-Output ("avc: {0} passed, {1} failed" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }

@@ -1,15 +1,18 @@
 //! Macroblock layer decoding (CAVLC, H.264 7.3.5 / 9.5): mb_type,
 //! intra modes, motion prediction, coded block patterns, residual
 //! blocks (AC before DC), reconstruction and motion compensation.
-//! CABAC slice data is rejected by name.
+//! CABAC entropy coding and Intra_8x8 prediction are supported below.
 
 use crate::bitreader::BitReader;
 use crate::decoder::{CurrentPicture, Decoder, SliceHeader};
 use crate::error::{Error, Result};
 use crate::mbinfo::*;
 use crate::picture::Picture;
-use crate::predict::{blk4_xy, predict_chroma, predict_luma_16, predict_luma_4x4, IntraCtx};
-use crate::residual::*;
+use crate::predict::{blk4_xy, predict_chroma, predict_luma_16, predict_luma_4x4, predict_luma_8x8, IntraCtx};
+use crate::residual::{
+    chroma_dc_420, chroma_qp, dequant_4x4, dequant_8x8, intra16_luma_dc, inverse_transform_4x4,
+    inverse_transform_8x8, parse_residual_block, RASTER_4X4, ZIGZAG_4X4, ZIGZAG_8X8,
+};
 use crate::tables;
 
 fn clip_sample(v: i32) -> u16 {
@@ -48,9 +51,6 @@ pub fn decode_slice_data(
     }
     if sh.slice_type != 0 && sh.slice_type != 1 && sh.slice_type != 2 {
         return Err(Error::Unsupported("slice type (SP/SI)"));
-    }
-    if cur.pps.transform_8x8_mode_flag {
-        return Err(Error::Unsupported("8x8 transform (transform_8x8_mode_flag)"));
     }
     if cur.sps.chroma_format_idc != 1 {
         return Err(Error::Unsupported(match cur.sps.chroma_format_idc {
@@ -549,6 +549,7 @@ fn decode_skip_mb(
     };
     let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
     let zero_levels: [[i32; 16]; 16] = [[0; 16]; 16];
+    let zero_levels8: [[i32; 64]; 4] = [[0; 64]; 4];
     let zero_chroma_ac: [[[i32; 16]; 4]; 2] = [[[0; 16]; 4]; 2];
     let zero_dc: [[i32; 4]; 2] = [[0; 4]; 2];
     let mut info = MbInfo::default();
@@ -565,6 +566,7 @@ fn decode_skip_mb(
         qp,
         qpc,
         &zero_levels,
+        &zero_levels8,
         &zero_chroma_ac,
         &zero_dc,
         0,
@@ -583,23 +585,26 @@ fn decode_skip_mb(
     Ok(())
 }
 
-/// Neighbour 4x4 block input for the Intra4x4PredMode derivation of
-/// luma4x4BlkIdx `k` in the current I_NxN macroblock (6.4.11.4, 6.4.12.1,
-/// 6.4.13.1, 8.3.1.1). Returns (available, is_inter, is_intra4x4, mode).
-fn intra4x4_neighbour(
+#[derive(Clone, Copy)]
+struct IntraNeighbour {
+    avail: bool,
+    inter: bool,
+    /// Prediction mode of an Intra_4x4/Intra_8x8 neighbour (mapped per
+    /// 8.3.1.1 / 8.3.2.1); None for Intra_16x16 / inter / unavailable.
+    mode: Option<u8>,
+}
+
+/// Map a luma location (x_n, y_n) relative to the current macroblock's
+/// upper-left sample to the neighbouring macroblock and its relative
+/// location (x_w, y_w) for a non-MBAFF frame (6.4.12.1, Table 6-3).
+/// Returns (mb_x, mb_y, x_w, y_w), or None when unavailable.
+fn neighbour_loc(
     cur: &CurrentPicture,
     mb_x: usize,
     mb_y: usize,
-    slice_id: u32,
-    k: usize,
-    is_a: bool,
-    cur_modes: &[u8; 16],
-) -> (bool, bool, bool, u8) {
-    let (bx, by) = blk4_xy(k);
-    let (x_o, y_o) = ((bx * 4) as isize, (by * 4) as isize);
-    // Table 6-2: xD = -1,yD = 0 for A; xD = 0,yD = -1 for B.
-    let (x_n, y_n) = if is_a { (x_o - 1, y_o) } else { (x_o, y_o - 1) };
-    // 6.4.12.1 Table 6-3 for frame (non-MBAFF) coding.
+    x_n: isize,
+    y_n: isize,
+) -> Option<(usize, usize, usize, usize)> {
     let (nmx, nmy, x_w, y_w): (isize, isize, usize, usize) = if x_n < 0 && y_n < 0 {
         (mb_x as isize - 1, mb_y as isize - 1, (x_n + 16) as usize, (y_n + 16) as usize)
     } else if x_n < 0 && (0..16).contains(&y_n) {
@@ -609,30 +614,102 @@ fn intra4x4_neighbour(
     } else if (0..16).contains(&x_n) && (0..16).contains(&y_n) {
         (mb_x as isize, mb_y as isize, x_n as usize, y_n as usize)
     } else {
-        return (false, false, false, 2);
+        return None;
     };
     if nmx < 0 || nmy < 0 {
-        return (false, false, false, 2);
+        return None;
     }
     let (nmx, nmy) = (nmx as usize, nmy as usize);
     if nmx >= cur.width_mbs || nmy >= cur.height_mbs {
-        return (false, false, false, 2);
+        return None;
     }
+    Some((nmx, nmy, x_w, y_w))
+}
+
+/// Neighbour 4x4 block input for the Intra4x4PredMode derivation of
+/// luma4x4BlkIdx `k` in the current I_NxN macroblock (6.4.11.4, 6.4.12.1,
+/// 6.4.13.1, 8.3.1.1).
+fn intra4x4_neighbour(
+    cur: &CurrentPicture,
+    mb_x: usize,
+    mb_y: usize,
+    slice_id: u32,
+    k: usize,
+    is_a: bool,
+    cur_modes: &[u8; 16],
+) -> IntraNeighbour {
+    let none = IntraNeighbour { avail: false, inter: false, mode: None };
+    let (bx, by) = blk4_xy(k);
+    let (x_o, y_o) = ((bx * 4) as isize, (by * 4) as isize);
+    // Table 6-2: xD = -1,yD = 0 for A; xD = 0,yD = -1 for B.
+    let (x_n, y_n) = if is_a { (x_o - 1, y_o) } else { (x_o, y_o - 1) };
+    let (nmx, nmy, x_w, y_w) = match neighbour_loc(cur, mb_x, mb_y, x_n, y_n) {
+        Some(v) => v,
+        None => return none,
+    };
     let blk = crate::predict::blk4_idx(x_w, y_w);
     if nmx == mb_x && nmy == mb_y {
         // Current MB is Intra_4x4; the block was derived earlier in scan
         // order.
-        return (true, false, true, cur_modes[blk]);
+        return IntraNeighbour { avail: true, inter: false, mode: Some(cur_modes[blk]) };
     }
     let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
     if !info.decoded || info.slice_id != slice_id {
-        return (false, false, false, 2);
+        return none;
     }
-    if info.intra && info.part_mode == PART_INTRA_NXN {
-        (true, false, true, info.intra4_mode[blk])
+    if !info.intra {
+        return IntraNeighbour { avail: true, inter: true, mode: None };
+    }
+    let mode = if info.part_mode == PART_INTRA_NXN {
+        Some(info.intra4_mode[blk])
+    } else if info.part_mode == PART_INTRA8X8 {
+        Some(info.intra8_mode[blk / 4])
     } else {
-        (true, !info.intra, false, 2)
+        None
+    };
+    IntraNeighbour { avail: true, inter: false, mode }
+}
+
+/// Neighbour 8x8 block input for the Intra8x8PredMode derivation of
+/// luma8x8BlkIdx `k` (6.4.11.2, 6.4.12.1, 6.4.13.3, 8.3.2.1).
+fn intra8x8_neighbour(
+    cur: &CurrentPicture,
+    mb_x: usize,
+    mb_y: usize,
+    slice_id: u32,
+    k: usize,
+    is_a: bool,
+    cur_modes: &[u8; 4],
+) -> IntraNeighbour {
+    let none = IntraNeighbour { avail: false, inter: false, mode: None };
+    let bx8 = (k % 2) as isize;
+    let by8 = (k / 2) as isize;
+    // xD = -1,yD = 0 for A; xD = 0,yD = -1 for B (Table 6-2).
+    let (x_n, y_n) = if is_a { (bx8 * 8 - 1, by8 * 8) } else { (bx8 * 8, by8 * 8 - 1) };
+    let (nmx, nmy, x_w, y_w) = match neighbour_loc(cur, mb_x, mb_y, x_n, y_n) {
+        Some(v) => v,
+        None => return none,
+    };
+    let idx8 = 2 * (y_w / 8) + x_w / 8;
+    if nmx == mb_x && nmy == mb_y {
+        return IntraNeighbour { avail: true, inter: false, mode: Some(cur_modes[idx8]) };
     }
+    let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
+    if !info.decoded || info.slice_id != slice_id {
+        return none;
+    }
+    if !info.intra {
+        return IntraNeighbour { avail: true, inter: true, mode: None };
+    }
+    let mode = if info.part_mode == PART_INTRA8X8 {
+        Some(info.intra8_mode[idx8])
+    } else if info.part_mode == PART_INTRA_NXN {
+        // 8-72: n = 1 for A, n = 2 for B (frame coding).
+        Some(info.intra4_mode[idx8 * 4 + if is_a { 1 } else { 2 }])
+    } else {
+        None
+    };
+    IntraNeighbour { avail: true, inter: false, mode }
 }
 
 fn decode_one_mb(
@@ -668,8 +745,10 @@ fn decode_one_mb(
     let mut is_intra = false;
     let mut intra16: Option<u8> = None;
     let mut intra4_modes = [2u8; 16];
+    let mut intra8_modes = [2u8; 4];
     let mut sub_types: Option<[u8; 4]> = None;
     let mut p8x8ref0 = false;
+    let mut transform_8x8_flag = false;
     let mut partitions: Vec<Partition> = Vec::new();
     let mut part_mode = PART_16X16;
     let mut b_direct16 = false;
@@ -801,7 +880,7 @@ fn decode_one_mb(
                     sub_types = Some(st);
                     part_mode = PART_NXN;
                 }
-                23 => {} // I_NxN
+                23 => is_intra = true, // I_NxN
                 24..=47 => {
                     is_intra = true;
                     intra16 = Some((mt - 24) as u8);
@@ -812,6 +891,15 @@ fn decode_one_mb(
         }
         _ => return Err(Error::Unsupported("slice type")),
     }
+    // noSubMbPartSizeLessThan8x8Flag (7.3.5): true when every sub_mb_type
+    // uses a single 8x8 sub-partition (B_Direct_8x8 requires
+    // direct_8x8_inference_flag).
+    let direct_8x8_inference = dec.current().map(|c| c.sps.direct_8x8_inference_flag).unwrap_or(false);
+    let no_sub_part_less_than_8x8 = match sub_types {
+        None => true,
+        Some(st) if slice_type == 0 => st.iter().all(|&v| v == 0),
+        Some(st) => st.iter().all(|&v| if v == 0 { direct_8x8_inference } else { v <= 3 }),
+    };
     let (intra16_pred, intra16_cbp_chroma, intra16_luma_cbp) = match intra16 {
         Some(v) => {
             let w = v / 4;
@@ -839,35 +927,68 @@ fn decode_one_mb(
         let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
         if is_intra {
             if intra16.is_none() {
-                // Intra_4x4: 16 x (prev_intra4x4_pred_mode_flag,
-                // rem_intra4x4_pred_mode) with Intra4x4PredMode derived
-                // per 8.3.1.1 using neighbours from 6.4.11.4.
-                let constrained = cur.pps.constrained_intra_pred_flag;
-                for k in 0..16usize {
-                    let (avail_a, inter_a, nxn_a, mode_a) =
-                        intra4x4_neighbour(cur, mb_x, mb_y, slice_id, k, true, &intra4_modes);
-                    let (avail_b, inter_b, nxn_b, mode_b) =
-                        intra4x4_neighbour(cur, mb_x, mb_y, slice_id, k, false, &intra4_modes);
-                    let dc_flag = !avail_a
-                        || !avail_b
-                        || (avail_a && inter_a && constrained)
-                        || (avail_b && inter_b && constrained);
-                    let ma = if dc_flag || !nxn_a { 2 } else { mode_a };
-                    let mb_mode = if dc_flag || !nxn_b { 2 } else { mode_b };
-                    let pred = ma.min(mb_mode);
-                    let mode = if r.flag()? {
-                        pred
-                    } else {
-                        let rem = r.u(3)? as u8;
-                        if rem < pred {
-                            rem
-                        } else {
-                            rem + 1
-                        }
-                    };
-                    intra4_modes[k] = mode;
+                // 7.3.5: transform_size_8x8_flag precedes mb_pred for I_NxN
+                // when transform_8x8_mode_flag is set.
+                if cur.pps.transform_8x8_mode_flag {
+                    transform_8x8_flag = r.flag()?;
                 }
-                info.intra4_mode = intra4_modes;
+                let constrained = cur.pps.constrained_intra_pred_flag;
+                if transform_8x8_flag {
+                    // Intra_8x8: 4 x (prev_intra8x8_pred_mode_flag,
+                    // rem_intra8x8_pred_mode) with Intra8x8PredMode derived
+                    // per 8.3.2.1 using neighbours from 6.4.11.2.
+                    for k in 0..4usize {
+                        let a = intra8x8_neighbour(cur, mb_x, mb_y, slice_id, k, true, &intra8_modes);
+                        let b = intra8x8_neighbour(cur, mb_x, mb_y, slice_id, k, false, &intra8_modes);
+                        let dc_flag = !a.avail
+                            || !b.avail
+                            || (a.avail && a.inter && constrained)
+                            || (b.avail && b.inter && constrained);
+                        let ma = if dc_flag { 2 } else { a.mode.unwrap_or(2) };
+                        let mb_m = if dc_flag { 2 } else { b.mode.unwrap_or(2) };
+                        let pred = ma.min(mb_m);
+                        let mode = if r.flag()? {
+                            pred
+                        } else {
+                            let rem = r.u(3)? as u8;
+                            if rem < pred {
+                                rem
+                            } else {
+                                rem + 1
+                            }
+                        };
+                        intra8_modes[k] = mode;
+                    }
+                    info.part_mode = PART_INTRA8X8;
+                    info.intra8_mode = intra8_modes;
+                } else {
+                    // Intra_4x4: 16 x (prev_intra4x4_pred_mode_flag,
+                    // rem_intra4x4_pred_mode) with Intra4x4PredMode derived
+                    // per 8.3.1.1 using neighbours from 6.4.11.4.
+                    for k in 0..16usize {
+                        let a = intra4x4_neighbour(cur, mb_x, mb_y, slice_id, k, true, &intra4_modes);
+                        let b = intra4x4_neighbour(cur, mb_x, mb_y, slice_id, k, false, &intra4_modes);
+                        let dc_flag = !a.avail
+                            || !b.avail
+                            || (a.avail && a.inter && constrained)
+                            || (b.avail && b.inter && constrained);
+                        let ma = if dc_flag { 2 } else { a.mode.unwrap_or(2) };
+                        let mb_m = if dc_flag { 2 } else { b.mode.unwrap_or(2) };
+                        let pred = ma.min(mb_m);
+                        let mode = if r.flag()? {
+                            pred
+                        } else {
+                            let rem = r.u(3)? as u8;
+                            if rem < pred {
+                                rem
+                            } else {
+                                rem + 1
+                            }
+                        };
+                        intra4_modes[k] = mode;
+                    }
+                    info.intra4_mode = intra4_modes;
+                }
             }
             if cur.sps.chroma_format_idc != 0 {
                 let m = r.ue()?;
@@ -910,90 +1031,125 @@ fn decode_one_mb(
                     }
                 } else {
                     // B_8x8 (mb_type 22): per-sub-macroblock sub_mb_type was
-                    // read in the mb_type arm (sub_types). Per 7.3.5.2:
-                    // ref_idx_l0 for non-Pred_L1 entries, ref_idx_l1 for
-                    // non-Pred_L0, mvd_l0 for non-Pred_L1, mvd_l1 for
-                    // non-Pred_L0. store_cell_list preserves one list while
-                    // the other is derived.
+                    // read in the mb_type arm (sub_types). Per 7.3.5.2 the
+                    // syntax reads ALL ref_idx_l0 (mbPartIdx 0..3), then ALL
+                    // ref_idx_l1, then ALL mvd_l0 (per sub-partition), then
+                    // ALL mvd_l1 -- not interleaved per sub-macroblock.
+                    // First emit all partition descriptors.
+                    let mut sub_recs: Vec<(u8, usize, usize)> = Vec::with_capacity(4);
                     for s in 0..4usize {
                         let stv = st[s];
+                        let sx = mb_px + (s % 2) * 8;
+                        let sy = mb_py + (s / 2) * 8;
+                        let start = partitions.len();
                         if stv == 0 {
                             // B_Direct_8x8: partition descriptors only; motion
                             // resolved by resolve_direct after the syntax loop.
-                            let sx = mb_px + (s % 2) * 8;
-                            let sy = mb_py + (s / 2) * 8;
                             for part in direct_8x8_partitions(sx, sy) {
                                 partitions.push(part);
                             }
+                        } else {
+                            let (use_l0, use_l1, n_parts, w, h) = match stv {
+                                // Table 7-18: (use_l0, use_l1, n_sub_parts, w, h)
+                                1 => (true, false, 1, 8, 8),
+                                2 => (false, true, 1, 8, 8),
+                                3 => (true, true, 1, 8, 8),
+                                4 => (true, false, 2, 8, 4),
+                                5 => (true, false, 2, 4, 8),
+                                6 => (false, true, 2, 8, 4),
+                                7 => (false, true, 2, 4, 8),
+                                8 => (true, true, 2, 8, 4),
+                                9 => (true, true, 2, 4, 8),
+                                10 => (true, false, 4, 4, 4),
+                                11 => (false, true, 4, 4, 4),
+                                12 => (true, true, 4, 4, 4),
+                                _ => unreachable!(),
+                            };
+                            for k in 0..n_parts {
+                                let (px, py) = if w == 8 && h == 8 {
+                                    (sx, sy)
+                                } else if w == 8 && h == 4 {
+                                    (sx, sy + k * 4)
+                                } else if w == 4 && h == 8 {
+                                    (sx + k * 4, sy)
+                                } else {
+                                    (sx + (k % 2) * 4, sy + (k / 2) * 4)
+                                };
+                                let mut part = mk(px, py, w, h);
+                                part.use_l0 = use_l0;
+                                part.use_l1 = use_l1;
+                                partitions.push(part);
+                            }
+                        }
+                        sub_recs.push((stv, start, partitions.len()));
+                    }
+                    // B_Direct_8x8 sub-macroblocks have no mvd syntax, but
+                    // their derived motion is visible to the motion-vector
+                    // prediction of later sub-macroblock partitions in the
+                    // same macroblock (8.4.1.3.2). Resolve them and publish
+                    // them in the provisional cell map before reading mvd.
+                    if sub_recs.iter().any(|&(stv, _, _)| stv == 0) {
+                        resolve_direct(
+                            cur,
+                            sh,
+                            slice_id,
+                            mb_idx,
+                            mb_px,
+                            mb_py,
+                            &mut partitions,
+                        )?;
+                        for p in partitions.iter() {
+                            if p.direct {
+                                store_cells(&mut cells, p, mb_px, mb_py);
+                            }
+                        }
+                    }
+                    // ref_idx_l0: one per non-direct sub-macroblock whose
+                    // SubMbPredMode != Pred_L1 (i.e. use_l0).
+                    for &(stv, start, end) in &sub_recs {
+                        if stv == 0 || !partitions[start].use_l0 {
                             continue;
                         }
-                        let (use_l0, use_l1, n_parts, w, h) = match stv {
-                            // Table 7-18: (use_l0, use_l1, n_sub_parts, w, h)
-                            1 => (true, false, 1, 8, 8),
-                            2 => (false, true, 1, 8, 8),
-                            3 => (true, true, 1, 8, 8),
-                            4 => (true, false, 2, 8, 4),
-                            5 => (true, false, 2, 4, 8),
-                            6 => (false, true, 2, 8, 4),
-                            7 => (false, true, 2, 4, 8),
-                            8 => (true, true, 2, 8, 4),
-                            9 => (true, true, 2, 4, 8),
-                            10 => (true, false, 4, 4, 4),
-                            11 => (false, true, 4, 4, 4),
-                            12 => (true, true, 4, 4, 4),
-                            _ => unreachable!(),
-                        };
-                        let part_idx = partitions.len();
-                        // Emit partition descriptors before reading mvd
-                        // (so the partition vec is stable for indexing).
-                        for k in 0..n_parts {
-                            let sx = mb_px + (s % 2) * 8;
-                            let sy = mb_py + (s / 2) * 8;
-                            let (px, py) = if w == 8 && h == 8 {
-                                (sx, sy)
-                            } else if w == 8 && h == 4 {
-                                (sx, sy + k * 4)
-                            } else if w == 4 && h == 8 {
-                                (sx + k * 4, sy)
-                            } else {
-                                (sx + (k % 2) * 4, sy + (k / 2) * 4)
-                            };
-                            let mut part = mk(px, py, w, h);
-                            part.use_l0 = use_l0;
-                            part.use_l1 = use_l1;
-                            partitions.push(part);
+                        let rv = read_ref_idx(r, has_ref_l0, num_l0)?;
+                        for i in start..end {
+                            partitions[i].ref0 = rv;
                         }
-                        // Read ref_idx_l0 for non-Pred_L1 partitions.
-                        for i in part_idx..partitions.len() {
-                            if !partitions[i].use_l1 {
-                                partitions[i].ref0 = read_ref_idx(r, has_ref_l0, num_l0)?;
-                            }
+                    }
+                    // ref_idx_l1: SubMbPredMode != Pred_L0 (use_l1).
+                    for &(stv, start, end) in &sub_recs {
+                        if stv == 0 || !partitions[start].use_l1 {
+                            continue;
                         }
-                        // Read ref_idx_l1 for non-Pred_L0 partitions.
-                        for i in part_idx..partitions.len() {
-                            if !partitions[i].use_l0 {
-                                partitions[i].ref1 = read_ref_idx(r, has_ref_l1, num_l1)?;
-                            }
+                        let rv = read_ref_idx(r, has_ref_l1, num_l1)?;
+                        for i in start..end {
+                            partitions[i].ref1 = rv;
                         }
-                        // mvd_l0 for non-Pred_L1 partitions.
-                        for i in part_idx..partitions.len() {
-                            if !partitions[i].use_l1 {
-                                let mvd_x = r.se()?;
-                                let mvd_y = r.se()?;
-                                let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref0, 0);
-                                partitions[i].mv0 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
-                                store_cell_list(&mut cells, &partitions[i], mb_px, mb_py, 0);
-                            }
+                    }
+                    // mvd_l0: SubMbPredMode != Pred_L1 (use_l0), per
+                    // sub-partition.
+                    for &(stv, start, end) in &sub_recs {
+                        if stv == 0 || !partitions[start].use_l0 {
+                            continue;
                         }
-                        // mvd_l1 for non-Pred_L0 partitions.
-                        for i in part_idx..partitions.len() {
-                            if !partitions[i].use_l0 {
-                                let mvd_x = r.se()?;
-                                let mvd_y = r.se()?;
-                                let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref1, 1);
-                                partitions[i].mv1 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
-                                store_cell_list(&mut cells, &partitions[i], mb_px, mb_py, 1);
-                            }
+                        for i in start..end {
+                            let mvd_x = r.se()?;
+                            let mvd_y = r.se()?;
+                            let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref0, 0);
+                            partitions[i].mv0 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
+                            store_cell_list(&mut cells, &partitions[i], mb_px, mb_py, 0);
+                        }
+                    }
+                    // mvd_l1: SubMbPredMode != Pred_L0 (use_l1).
+                    for &(stv, start, end) in &sub_recs {
+                        if stv == 0 || !partitions[start].use_l1 {
+                            continue;
+                        }
+                        for i in start..end {
+                            let mvd_x = r.se()?;
+                            let mvd_y = r.se()?;
+                            let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref1, 1);
+                            partitions[i].mv1 = [mvp[0].saturating_add(mvd_x), mvp[1].saturating_add(mvd_y)];
+                            store_cell_list(&mut cells, &partitions[i], mb_px, mb_py, 1);
                         }
                     }
                 }
@@ -1004,21 +1160,21 @@ fn decode_one_mb(
                 let nparts = partitions.len();
                 let present_l0 = has_ref_l0 && partitions.iter().any(|p| p.use_l0);
                 let present_l1 = has_ref_l1 && partitions.iter().any(|p| p.use_l1);
-                // Read ref_idx_l0 for non-Pred_L1.
+                // Read ref_idx_l0 for non-Pred_L1 (Pred_L0 or Bi).
                 for i in 0..nparts {
-                    if !partitions[i].use_l1 {
+                    if partitions[i].use_l0 {
                         partitions[i].ref0 = read_ref_idx(r, present_l0, num_l0)?;
                     }
                 }
-                // Read ref_idx_l1 for non-Pred_L0.
+                // Read ref_idx_l1 for non-Pred_L0 (Pred_L1 or Bi).
                 for i in 0..nparts {
-                    if !partitions[i].use_l0 {
+                    if partitions[i].use_l1 {
                         partitions[i].ref1 = read_ref_idx(r, present_l1, num_l1)?;
                     }
                 }
                 // mvd_l0 for non-Pred_L1.
                 for i in 0..nparts {
-                    if !partitions[i].use_l1 {
+                    if partitions[i].use_l0 {
                         let mvd_x = r.se()?;
                         let mvd_y = r.se()?;
                         let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref0, 0);
@@ -1028,7 +1184,7 @@ fn decode_one_mb(
                 }
                 // mvd_l1 for non-Pred_L0.
                 for i in 0..nparts {
-                    if !partitions[i].use_l0 {
+                    if partitions[i].use_l1 {
                         let mvd_x = r.se()?;
                         let mvd_y = r.se()?;
                         let mvp = mvp_list(cur, &cells, mb_x, mb_y, slice_id, &partitions[i], partitions[i].ref1, 1);
@@ -1070,6 +1226,18 @@ fn decode_one_mb(
         }
     }
     info.cbp_luma = cbp_luma;
+    // 7.3.5: transform_size_8x8_flag for inter macroblocks follows
+    // coded_block_pattern when coded_block_pattern luma is non-zero.
+    if !is_intra && cbp_luma_pattern != 0 {
+        let transform_8x8_mode = dec.current().map(|c| c.pps.transform_8x8_mode_flag).unwrap_or(false);
+        if transform_8x8_mode
+            && no_sub_part_less_than_8x8
+            && (!b_direct16 || direct_8x8_inference)
+        {
+            transform_8x8_flag = r.flag()?;
+        }
+    }
+    info.transform_8x8 = transform_8x8_flag;
 
     // --- mb_qp_delta (7.4.5, wrapped modulo 52) ---
     let mut mb_qp = *prev_qp;
@@ -1090,6 +1258,7 @@ fn decode_one_mb(
 
     // --- Residual (7.3.5.3) ---
     let mut luma_levels: Vec<[i32; 16]> = vec![[0; 16]; 16];
+    let mut luma8x8_levels: [[i32; 64]; 4] = [[0; 64]; 4];
     let mut chroma_ac_levels: Vec<[[i32; 16]; 4]> = vec![[[0; 16]; 4]; 2];
     let mut luma_dc_levels: [i32; 16] = [0; 16];
     let mut chroma_dc_levels: [[i32; 4]; 2] = [[0; 4]; 2];
@@ -1100,12 +1269,50 @@ fn decode_one_mb(
     let scan_ac = ac_scan();
     {
         let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
-        // residual_luma: Intra16x16DCLevel first, then the 16 AC/full blocks.
+        // residual_luma: Intra16x16DCLevel first, then the luma blocks.
         if is_intra16 {
             let nc = nc_luma_block(cur, mb_idx, 0, 0, slice_id, &coded_in_mb, &tc_in_mb);
             let (dc, _total) = parse_residual_block(r, nc, 16, &ZIGZAG_4X4)?;
             luma_dc_levels.copy_from_slice(&dc[..16]);
         }
+        if transform_8x8_flag {
+            // 7.3.5.3.1 CAVLC 8x8: per 8x8 block, four 4x4-list groups
+            // (maxNumCoeff 16) each holding every fourth coefficient of
+            // the 8x8 scan: level8x8[i8x8][4*i + i4x4] = level4x4[..][i].
+            for i8x8 in 0..4usize {
+                if cbp_luma_pattern & (1 << i8x8) == 0 {
+                    continue;
+                }
+                let mut level_scan = [0i32; 64];
+                let mut any8 = false;
+                for i4x4 in 0..4usize {
+                    let k = i8x8 * 4 + i4x4; // luma4x4BlkIdx
+                    let (bx, by) = blk4_xy(k);
+                    let blk = by * 4 + bx;
+                    let nc = nc_luma_block(cur, mb_idx, bx, by, slice_id, &coded_in_mb, &tc_in_mb);
+                    // Identity scan keeps the levels in 4x4 scan order.
+                    let (levels, total) = parse_residual_block(r, nc, 16, &RASTER_4X4)?;
+                    let any = total != 0;
+                    any8 |= any;
+                    coded_in_mb[blk] = any;
+                    tc_in_mb[blk] = total;
+                    info.tc_luma[blk] = total;
+                    for i in 0..16usize {
+                        level_scan[4 * i + i4x4] = levels[i];
+                    }
+                }
+                for i4x4 in 0..4usize {
+                    let (bx, by) = blk4_xy(i8x8 * 4 + i4x4);
+                    info.coeff_luma[by * 4 + bx] = any8;
+                }
+                // 8.5.7 inverse 8x8 zig-zag scan (LumaLevel8x8 -> c).
+                let mut raster = [0i32; 64];
+                for idx in 0..64usize {
+                    raster[ZIGZAG_8X8[idx]] = level_scan[idx];
+                }
+                luma8x8_levels[i8x8] = raster;
+            }
+        } else {
         // 6.4.3 inverse 4x4 luma block scanning order: 8x8 raster, then
         // 4x4 raster inside each 8x8.
         for k in 0..16usize {
@@ -1129,6 +1336,7 @@ fn decode_one_mb(
             info.coeff_luma[blk] = any;
             info.tc_luma[blk] = total;
             luma_levels[blk].copy_from_slice(&levels);
+        }
         }
         // Chroma DC for both components when CodedBlockPatternChroma != 0.
         if cbp_chroma != 0 {
@@ -1203,10 +1411,13 @@ fn decode_one_mb(
             is_intra16,
             intra16_pred,
             &intra4_modes,
+            &intra8_modes,
+            transform_8x8_flag,
             chroma_mode,
             mb_qp,
             qpc,
             &luma_levels,
+            &luma8x8_levels,
             &luma_dc_levels,
             &chroma_ac_levels,
             &chroma_dc_levels,
@@ -1222,6 +1433,7 @@ fn decode_one_mb(
             mb_qp,
             qpc,
             &luma_levels,
+            &luma8x8_levels,
             &chroma_ac_levels,
             &chroma_dc_levels,
             cbp_chroma,
@@ -1431,10 +1643,6 @@ fn resolve_direct(
             };
             let (x_col, y_col) = luma4x4_origin(blk_idx);
             let (mv_col, ref_col, col_used0) = col_motion_at(&col_pic, mb_idx, x_col, y_col);
-            if sh.slice_type == 1 && mb_idx < 2 && blk_idx < 2 {
-                eprintln!("DEBUG temporal direct: col_pic.poc={} col_motion_at=({},{},{}) ref_lists1.len={}", col_pic.poc, mv_col[0], mv_col[1], ref_col, cur.ref_lists[1].len());
-                eprintln!("  col_used0={} col_ref_poc_l0={:?} col_ref_poc_l1={:?}", col_used0, col_pic.ref_poc_l0, col_pic.ref_poc_l1);
-            }
             let col_ref_poc = if col_used0 {
                 col_pic.ref_poc_l0.get(ref_col as usize).copied()
             } else {
@@ -1568,10 +1776,13 @@ fn reconstruct_intra(
     is_intra16: bool,
     intra16_pred: u8,
     intra4_modes: &[u8; 16],
+    intra8_modes: &[u8; 4],
+    transform_8x8: bool,
     chroma_mode: u8,
     qp: i32,
     chroma_qp: [i32; 2],
     luma_levels: &[[i32; 16]],
+    luma8x8_levels: &[[i32; 64]; 4],
     luma_dc_levels: &[i32; 16],
     chroma_ac_levels: &[[[i32; 16]; 4]],
     chroma_dc_levels: &[[i32; 4]; 2],
@@ -1604,6 +1815,32 @@ fn reconstruct_intra(
                     }
                 }
             }
+        }
+    } else if transform_8x8 {
+        // Intra_8x8: four 8x8 blocks in luma8x8BlkIdx = 0..3 decoding
+        // order; each block is predicted (8.3.2.2), inverse transformed
+        // (8.5.3) and constructed before the next block (8.3.2).
+        let mut mask: u16 = 0;
+        for k in 0..4usize {
+            let xo = (k % 2) * 8;
+            let yo = (k / 2) * 8;
+            let pred = {
+                let ctx = IntraCtx::new(&cur.picture, &cur.mb_infos, cur.width_mbs, mb_x, mb_y, slice_id)
+                    .with_constrained(constrained)
+                    .with_cur_decoded(mask);
+                predict_luma_8x8(&ctx, x0 + xo, y0 + yo, intra8_modes[k])
+            };
+            let w = dequant_8x8(&luma8x8_levels[k], qp);
+            let residual = inverse_transform_8x8(&w);
+            for yy in 0..8 {
+                for xx in 0..8 {
+                    let p = pred[yy * 8 + xx] as i32;
+                    cur.picture
+                        .y
+                        .set(x0 + xo + xx, y0 + yo + yy, clip_sample(p + residual[yy][xx]));
+                }
+            }
+            mask |= 0xFu16 << (k * 4);
         }
     } else {
         // Intra_4x4: each 4x4 block is predicted (8.3.1.2) and
@@ -1673,6 +1910,7 @@ fn reconstruct_inter(
     qp: i32,
     chroma_qp: [i32; 2],
     luma_levels: &[[i32; 16]],
+    luma8x8_levels: &[[i32; 64]; 4],
     chroma_ac_levels: &[[[i32; 16]; 4]],
     chroma_dc_levels: &[[i32; 4]; 2],
     _cbp_chroma: u8,
@@ -1682,23 +1920,39 @@ fn reconstruct_inter(
     let (mb_x, mb_y) = mb_xy(cur, mb_idx);
     let x0 = mb_x * 16;
     let y0 = mb_y * 16;
-    let _ = info;
     // Luma prediction per partition + residual
-    let mut luma_residual = [[0i32; 16]; 16];
-    for blk in 0..16 {
-        let mut w = dequant_4x4(&luma_levels[blk], qp, false);
-        let residual = inverse_transform_4x4(&w);
-        w[0][0] = w[0][0]; // (kept for clarity; dequant already includes DC)
-        luma_residual[blk] = {
-            let mut r = [0i32; 16];
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    r[yy * 4 + xx] = residual[yy][xx];
+    let luma_residual: [[i32; 16]; 16] = if info.transform_8x8 {
+        let mut out = [[0i32; 16]; 16];
+        for i8x8 in 0..4usize {
+            let w = dequant_8x8(&luma8x8_levels[i8x8], qp);
+            let residual = inverse_transform_8x8(&w);
+            for cy in 0..2usize {
+                for cx in 0..2usize {
+                    let bx = (i8x8 % 2) * 2 + cx;
+                    let by = (i8x8 / 2) * 2 + cy;
+                    let blk = by * 4 + bx;
+                    for yy in 0..4 {
+                        for xx in 0..4 {
+                            out[blk][yy * 4 + xx] = residual[cy * 4 + yy][cx * 4 + xx];
+                        }
+                    }
                 }
             }
-            r
-        };
-    }
+        }
+        out
+    } else {
+        let mut out = [[0i32; 16]; 16];
+        for blk in 0..16 {
+            let w = dequant_4x4(&luma_levels[blk], qp, false);
+            let residual = inverse_transform_4x4(&w);
+            for yy in 0..4 {
+                for xx in 0..4 {
+                    out[blk][yy * 4 + xx] = residual[yy][xx];
+                }
+            }
+        }
+        out
+    };
     // Build luma prediction image for this MB and add residual.
     let mut pred_luma = vec![0i32; 16 * 16];
     let mut pred_chroma: [[i32; 8 * 8]; 2] = [[0; 64]; 2];

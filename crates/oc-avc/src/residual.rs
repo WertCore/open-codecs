@@ -1,5 +1,6 @@
-﻿//! CAVLC residual decoding (9.2.2-9.2.4), inverse quantization (8.5.12.1)
-//! and inverse integer transforms (8.5.12.2, 8.5.10, 8.5.11).
+﻿//! Residual decoding: CAVLC (9.2) and CABAC (9.3), inverse quantization
+//! (8.5.9, 8.5.12.1, 8.5.13.1) and inverse integer transforms (8.5.10,
+//! 8.5.11, 8.5.12.2, 8.5.13.2).
 
 use crate::bitreader::BitReader;
 use crate::error::{Error, Result};
@@ -8,6 +9,14 @@ use crate::tables;
 /// 4x4 zigzag scan order as raster indices (y*4+x).
 pub const ZIGZAG_4X4: [usize; 16] = [
     0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
+];
+
+/// 8x8 zigzag scan order as raster indices (y*8+x), Table 8-14.
+pub const ZIGZAG_8X8: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 /// Raster scan order (for DC blocks).
@@ -93,14 +102,13 @@ fn decode_total_zeros(r: &mut BitReader, max_num_coeff: usize, tz_vlc_index: usi
     Ok(tables::decode_vlc(r, table)? as usize)
 }
 
-/// Parse one residual block (9.2). `nc` selects the coeff_token VLC
-/// (negative values are the chroma DC cases), `max_num_coeff` is the number
-/// of codeable coefficient positions and `scan` maps scan index -> raster
-/// position within the block (ZIGZAG_4X4 for 16-coeff blocks including the
-/// Intra16 DC block, ZIGZAG_4X4[1..] for 15-coeff AC blocks, raster order
-/// for chroma DC). Returns (16-entry level array indexed by raster
-/// position, TotalCoeff); for AC blocks index 0 (the DC position) is always
-/// 0.
+/// Parse one CAVLC residual block (9.2) with an arbitrary coefficient
+/// count (`max_num_coeff` 4, 8, 15, 16 or 64). `nc` selects the coeff_token
+/// VLC (negative values are the chroma DC cases), `scan` maps scan index ->
+/// raster position within the block and must hold at least `max_num_coeff`
+/// entries. Returns a `max_num_coeff`-long level array indexed by raster
+/// position, plus TotalCoeff. For AC blocks index 0 (the DC position) is
+/// always 0.
 pub fn parse_residual_block(
     r: &mut BitReader,
     nc: i32,
@@ -115,7 +123,10 @@ pub fn parse_residual_block(
     let (total_u8, trailing_u8) = tables::unpack_coeff_token(token);
     let total = total_u8 as usize;
     let trailing = trailing_u8 as usize;
-    let mut out = vec![0i32; 16];
+    // AC blocks are passed maxNumCoeff = 15 (scan 0 maps to raster 1..15);
+    // keep the historical 16-entry raster-indexed layout for those, and
+    // size larger blocks (8x8, 64 coeffs) from maxNumCoeff.
+    let mut out = vec![0i32; max_num_coeff.max(16)];
     if total == 0 {
         return Ok((out, 0));
     }
@@ -217,6 +228,111 @@ pub fn dequant_4x4(levels: &[i32; 16], qp: i32, skip_dc: bool) -> [[i32; 4]; 4] 
         }
     }
     d
+}
+
+/// LevelScale8x8(m, i, j) = weightScale8x8(i, j) * normAdjust8x8(m, i, j)
+/// (8.5.9, 8-316..8-318) for the flat default scaling lists
+/// (weightScale8x8 = 16).
+pub fn level_scale_8x8(qp: i32, x: usize, y: usize) -> i32 {
+    const V: [[i32; 6]; 6] = [
+        [20, 18, 32, 19, 25, 24],
+        [22, 19, 35, 21, 28, 26],
+        [26, 23, 42, 24, 33, 31],
+        [28, 25, 45, 26, 35, 33],
+        [32, 28, 51, 30, 40, 38],
+        [36, 32, 58, 34, 46, 43],
+    ];
+    let m = ((qp % 6) + 6) % 6;
+    let (x4, y4) = (x % 4, y % 4);
+    let cat = if (x4, y4) == (0, 0) {
+        0
+    } else if (x % 2, y % 2) == (1, 1) {
+        1
+    } else if (x4, y4) == (2, 2) {
+        2
+    } else if (x4, y % 2) == (0, 1) || (x % 2, y4) == (1, 0) {
+        3
+    } else if (x4, y4) == (0, 2) || (x4, y4) == (2, 0) {
+        4
+    } else {
+        5
+    };
+    16 * V[m as usize][cat]
+}
+
+/// Scaling process for residual 8x8 blocks (8.5.13.1, 8-356/8-357).
+pub fn dequant_8x8(levels: &[i32; 64], qp: i32) -> [[i32; 8]; 8] {
+    let mut d = [[0i32; 8]; 8];
+    for y in 0..8 {
+        for x in 0..8 {
+            let c = levels[y * 8 + x] as i64;
+            let ls = level_scale_8x8(qp, x, y) as i64;
+            d[y][x] = if qp >= 36 {
+                ((c * ls) << (qp / 6 - 6)) as i32
+            } else {
+                ((c * ls + (1 << (5 - qp / 6))) >> (6 - qp / 6)) as i32
+            };
+        }
+    }
+    d
+}
+
+/// One-dimensional 8-point inverse transform shared by the horizontal
+/// and vertical passes of 8.5.13.2 (8-358..8-381).
+fn idct8_1d(d: &[i32; 8]) -> [i32; 8] {
+    let e0 = d[0] + d[4];
+    let e1 = -d[3] + d[5] - d[7] - (d[7] >> 1);
+    let e2 = d[0] - d[4];
+    let e3 = d[1] + d[7] - d[3] - (d[3] >> 1);
+    let e4 = (d[2] >> 1) - d[6];
+    let e5 = -d[1] + d[7] + d[5] + (d[5] >> 1);
+    let e6 = d[2] + (d[6] >> 1);
+    let e7 = d[3] + d[5] + d[1] + (d[1] >> 1);
+    let f0 = e0 + e6;
+    let f1 = e1 + (e7 >> 2);
+    let f2 = e2 + e4;
+    let f3 = e3 + (e5 >> 2);
+    let f4 = e2 - e4;
+    let f5 = (e3 >> 2) - e5;
+    let f6 = e0 - e6;
+    let f7 = e7 - (e1 >> 2);
+    [
+        f0 + f7,
+        f2 + f5,
+        f4 + f3,
+        f6 + f1,
+        f6 - f1,
+        f4 - f3,
+        f2 - f5,
+        f0 - f7,
+    ]
+}
+
+/// Transformation process for residual 8x8 blocks (8.5.13.2).
+/// Input is the 8x8 scaled coefficient array d; output is the 8x8
+/// residual sample array r (eq 8-406: (mij + 32) >> 6).
+pub fn inverse_transform_8x8(w: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
+    // Horizontal pass on rows.
+    let mut g = [[0i32; 8]; 8];
+    for i in 0..8 {
+        g[i] = idct8_1d(&w[i]);
+    }
+    // Vertical pass on columns of g.
+    let mut m = [[0i32; 8]; 8];
+    for j in 0..8 {
+        let col = [g[0][j], g[1][j], g[2][j], g[3][j], g[4][j], g[5][j], g[6][j], g[7][j]];
+        let out = idct8_1d(&col);
+        for i in 0..8 {
+            m[i][j] = out[i];
+        }
+    }
+    let mut r = [[0i32; 8]; 8];
+    for i in 0..8 {
+        for j in 0..8 {
+            r[i][j] = (m[i][j] + 32) >> 6;
+        }
+    }
+    r
 }
 
 /// Inverse Hadamard transform for the Intra_16x16 luma DC block with
@@ -347,6 +463,57 @@ mod tests {
         assert_eq!(level_scale(0, 1, 1), 256);
         assert_eq!(level_scale(0, 1, 0), 208);
         assert_eq!(level_scale(0, 0, 1), 208);
+    }
+
+    #[test]
+    fn level_scale_8x8_cases() {
+        // qP % 6 == 0: v row [20, 18, 32, 19, 25, 24] times weightScale 16.
+        assert_eq!(level_scale_8x8(0, 0, 0), 16 * 20);
+        assert_eq!(level_scale_8x8(0, 1, 1), 16 * 18);
+        assert_eq!(level_scale_8x8(0, 2, 2), 16 * 32);
+        assert_eq!(level_scale_8x8(0, 0, 1), 16 * 19);
+        assert_eq!(level_scale_8x8(0, 1, 4), 16 * 19);
+        assert_eq!(level_scale_8x8(0, 0, 2), 16 * 25);
+        assert_eq!(level_scale_8x8(0, 2, 0), 16 * 25);
+        // (i%2,j%2)=(1,0) -> v3=19.
+        assert_eq!(level_scale_8x8(0, 1, 0), 16 * 19);
+        assert_eq!(level_scale_8x8(0, 1, 2), 16 * 24);
+        assert_eq!(level_scale_8x8(0, 0, 7), 16 * 19);
+        assert_eq!(level_scale_8x8(0, 7, 7), 16 * 18);
+        assert_eq!(level_scale_8x8(5, 0, 0), 16 * 36);
+    }
+
+    #[test]
+    fn dc_transform_8x8_constant() {
+        // DC-only 8x8 block: the 1-D transform maps [d,0..0] to d in
+        // every output; final rounding (m + 32) >> 6.
+        let mut w = [[0i32; 8]; 8];
+        w[0][0] = 1024;
+        let r = inverse_transform_8x8(&w);
+        let hidct = idct8_1d(&[1024, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(hidct.iter().all(|&v| v == 1024));
+        let expect = (hidct[0] + 32) >> 6;
+        for i in 0..8 {
+            for j in 0..8 {
+                assert_eq!(r[i][j], expect, "r[{i}][{j}]");
+            }
+        }
+    }
+
+    #[test]
+    fn zz8x8_is_bijection() {
+        let mut seen = [false; 64];
+        for &p in ZIGZAG_8X8.iter() {
+            assert!(!seen[p]);
+            seen[p] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+        // Table 8-14 first and last entries.
+        assert_eq!(ZIGZAG_8X8[0], 0);
+        assert_eq!(ZIGZAG_8X8[63], 63);
+        assert_eq!(ZIGZAG_8X8[1], 1);
+        assert_eq!(ZIGZAG_8X8[2], 8);
+        assert_eq!(ZIGZAG_8X8[62], 62);
     }
 }
 
