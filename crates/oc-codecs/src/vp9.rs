@@ -27,6 +27,7 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"vp09"),
     ],
     extensions: &[".vp9", ".ivf"],
+    preferred: true,
 };
 
 pub struct Vp9;

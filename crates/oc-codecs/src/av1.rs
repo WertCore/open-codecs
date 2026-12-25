@@ -25,6 +25,7 @@ static INFO: CodecInfo = CodecInfo {
     ],
     fourccs: &[fourcc(b"AV01"), fourcc(b"av01")],
     extensions: &[".av1", ".obu"],
+    preferred: true,
 };
 
 pub struct Av1;

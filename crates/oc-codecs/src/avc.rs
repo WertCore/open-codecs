@@ -22,6 +22,9 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"DAVC"),
     ],
     extensions: &[".h264", ".264", ".avc"],
+    // CAVLC subset only: registering it as a preferred system decoder would
+    // take H.264 playback away from a complete system decoder.
+    preferred: false,
 };
 
 pub struct Avc;

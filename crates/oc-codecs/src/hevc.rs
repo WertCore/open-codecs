@@ -32,6 +32,7 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"hev1"),
     ],
     extensions: &[".hevc", ".h265", ".265"],
+    preferred: true,
 };
 
 pub struct Hevc;

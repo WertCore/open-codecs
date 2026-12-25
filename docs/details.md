@@ -270,15 +270,26 @@ or DXVA), it advertises NV12 and P010 only, and its timestamps are
 constant-rate. Applications that require a hardware decoder will still
 reject it.
 
-Windows 11's packaged Media Player asks WinRT `CodecQuery` whether a stream
-is `FullySupported`, and `CodecQuery` classifies a stream by the exact
-compressed subtype of the container's sample entry. MP4 sample entries are
-lowercase (`hvc1`/`hev1`), so the registry input types must include the
-lowercase fourcc variants as well as the uppercase ones: `oc-codecs` lists
-both cases for every codec (HEVC registers `HEVC`, `H265`, `HVC1`, `HEV1`,
-`hevc`, `h265`, `hvc1`, `hev1`). Registering only uppercase made the player
-report `UnsupportedSubtype` and offer the Store HEVC pack even with the
-transform registered and trusted.
+Windows 11's packaged Media Player needs two registrations to accept a
+stream. WinRT `CodecQuery` classifies a stream by the exact compressed
+subtype of the container's sample entry; MP4 sample entries are lowercase
+(`hvc1`/`hev1`), so `oc-codecs` lists both cases for every codec (HEVC
+registers `HEVC`, `H265`, `HVC1`, `HEV1`, `hevc`, `h265`, `hvc1`, `hev1`).
+Decoding then goes through `MFTEnumEx` with
+`MFT_ENUM_FLAG_SORTANDFILTER` from the AppContainer, which only sees Store
+decoders and transforms listed under
+`HKLM\Software\Classes\MediaFoundation\Transforms\Preferred`. A custom
+`MFTRegister` entry alone is invisible there: the failing player query
+returned `count=0` for HEVC and offered the Store HEVC pack even though the
+transform was registered and trusted; adding `Preferred` values for the HEVC
+subtypes made the player load `oc_mft.dll` and play the file.
+
+`DllRegisterServer` therefore adds a `Preferred` entry for every subtype of
+a codec marked `preferred` in its `CodecInfo` when the subtype has no entry
+yet (existing system choices such as the inbox H.264 decoder are kept), and
+`DllUnregisterServer` removes only values that point at our class id.
+Incomplete AVC (CAVLC subset) and VVC (intra preview) decoders are not
+marked preferred so they never displace a working system or Store decoder.
 
 
 ## Using the decoder

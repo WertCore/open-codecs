@@ -132,6 +132,12 @@ pub struct CodecInfo {
     pub fourccs: &'static [u32],
     /// Lower case file extensions a player should associate with the codec.
     pub extensions: &'static [&'static str],
+    /// Whether the decoder is complete enough to be advertised as the
+    /// preferred system decoder for its subtypes (Media Foundation's
+    /// `Preferred` list, default-handler selection). Incomplete decoders
+    /// stay registered for explicit use but must not displace a working
+    /// system or Store decoder.
+    pub preferred: bool,
 }
 
 /// A codec the build ships.

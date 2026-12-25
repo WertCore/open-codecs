@@ -130,4 +130,14 @@ mod tests {
             Some("vp9")
         );
     }
+
+    #[test]
+    fn only_complete_decoders_are_marked_preferred() {
+        assert!(find("hevc").unwrap().info().preferred);
+        assert!(find("av1").unwrap().info().preferred);
+        assert!(find("vp9").unwrap().info().preferred);
+        assert!(find("vp8").unwrap().info().preferred);
+        assert!(!find("avc").unwrap().info().preferred);
+        assert!(!find("vvc").unwrap().info().preferred);
+    }
 }

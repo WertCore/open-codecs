@@ -21,6 +21,9 @@ static INFO: CodecInfo = CodecInfo {
     ],
     fourccs: &[fourcc(b"vvc1"), fourcc(b"VVC1")],
     extensions: &[".vvc", ".266"],
+    // Intra-only preview: do not make packaged apps prefer it over a
+    // complete system or Store decoder.
+    preferred: false,
 };
 
 pub struct Vvc;
