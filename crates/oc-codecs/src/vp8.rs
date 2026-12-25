@@ -21,6 +21,7 @@ static INFO: CodecInfo = CodecInfo {
     ],
     fourccs: &[fourcc(b"VP80"), fourcc(b"vp08")],
     extensions: &[".vp8", ".ivf"],
+    preferred: true,
 };
 
 pub struct Vp8;
@@ -44,6 +45,7 @@ impl Codec for Vp8 {
             length_size: 0,
             parameter_sets: Vec::new(),
             bit_depth: Some(8),
+            display_size: None,
         })
     }
 

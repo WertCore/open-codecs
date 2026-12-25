@@ -123,8 +123,17 @@ pub struct Decoder {
     /// Pictures that are decoded but not yet emitted, because the display
     /// order puts a picture of a smaller picture order count behind them.
     pending: Vec<Picture>,
+    /// Coded video sequence number of each pending picture.  An IDR resets
+    /// the picture order count to zero, so display order must be compared
+    /// within a sequence first and by picture order count second.
+    pending_seq: Vec<u32>,
+    /// Coded video sequence counter, incremented at every IDR or BLA.
+    seq: u32,
     /// Picture whose slice segments are still arriving.
     partial: Option<Partial>,
+    /// Worker pictures reused when the tiles of a picture are decoded in
+    /// parallel.  They are allocated once per stream size.
+    tile_scratch: Vec<Picture>,
     /// Stage timings accumulated since the decoder was created.
     pub timings: Timings,
 }
@@ -172,7 +181,11 @@ impl Decoder {
                 let Some(pic) = self.decode_vcl(nal, &hdr)? else {
                     return Ok(None);
                 };
+                if is_idr(hdr.nal_unit_type) || crate::nal::is_bla(hdr.nal_unit_type) {
+                    self.seq = self.seq.wrapping_add(1);
+                }
                 self.pending.push(pic);
+                self.pending_seq.push(self.seq);
                 let reorder = self
                     .sps
                     .last()
@@ -180,10 +193,13 @@ impl Decoder {
                     .unwrap_or(0) as usize;
                 // Bumping process (H.265 8.3.2): a picture leaves the buffer
                 // once the pictures that are displayed before it are known.
+                // Pictures of an earlier coded video sequence always precede
+                // the current one, because an IDR resets the order count.
                 if self.pending.len() > reorder {
                     let idx = (0..self.pending.len())
-                        .min_by_key(|&i| self.pending[i].poc)
+                        .min_by_key(|&i| (self.pending_seq[i], self.pending[i].poc))
                         .unwrap();
+                    self.pending_seq.remove(idx);
                     Ok(Some(self.pending.remove(idx)))
                 } else {
                     Ok(None)
@@ -226,9 +242,13 @@ impl Decoder {
 
     /// Emits every picture still held back for display order.
     pub fn flush(&mut self) -> Vec<Picture> {
-        let mut out = std::mem::take(&mut self.pending);
-        out.sort_by_key(|p| p.poc);
-        out
+        let mut out: Vec<(u32, Picture)> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .zip(std::mem::take(&mut self.pending_seq))
+            .map(|(p, s)| (s, p))
+            .collect();
+        out.sort_by_key(|(s, p)| (*s, p.poc));
+        out.into_iter().map(|(_, p)| p).collect()
     }
 
     fn decode_vcl(&mut self, nal: &[u8], hdr: &NalHeader) -> Result<Option<Picture>> {
@@ -273,7 +293,7 @@ impl Decoder {
             let lists = self.build_ref_lists(&sh, &sps, poc);
             let (seed, timings) = decode_slice(
                 nal, &sps, &pps, &sh, slice_qp, poc, &self.refs, &lists, None,
-                sh.segment_address + 1,
+                sh.segment_address + 1, &mut self.tile_scratch,
             )?;
             self.add_timings(timings);
             if seed.next_addr == 0 || seed.next_addr > ctbs {
@@ -351,7 +371,7 @@ impl Decoder {
         let Partial { seed, sps, pps, sh: first_sh, lists, poc, nal_type } = partial;
         let (seed, timings) = decode_slice(
             nal, &sps, &pps, &effective_sh, slice_qp, poc, &self.refs, &lists,
-            Some(seed), slice_id,
+            Some(seed), slice_id, &mut self.tile_scratch,
         )?;
         self.add_timings(timings);
         if seed.next_addr <= effective_sh.segment_address as usize || seed.next_addr > ctbs {
@@ -603,6 +623,7 @@ fn decode_slice(
     lists: &RefLists,
     seed: Option<PictureSeed>,
     slice_id: u32,
+    scratch: &mut Vec<Picture>,
 ) -> Result<(PictureSeed, Timings)> {
     let started = std::time::Instant::now();
     if crate::trace::enabled("OC_PICMARK") {
@@ -660,6 +681,7 @@ fn decode_slice(
     let n = wctb * sps.pic_height_in_ctbs() as usize;
     // Independent slice segments start with fresh CABAC contexts but share
     // the partially reconstructed picture and its SAO parameters.
+    let fresh_picture = seed.is_none();
     let (mut pic, sao_buf, seed_models) = match seed {
         Some(s) => (s.pic, s.sao, Some(s.models)),
         None => {
@@ -693,45 +715,25 @@ fn decode_slice(
     } else {
         init_contexts(init_type, slice_qp)
     };
-    let mut d = Dec {
+    let (column_bd, row_bd) = if pps.tiles_enabled {
+        pps.tile_layout(wctb as u32, sps.pic_height_in_ctbs())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut d = Dec::new(
         sps,
         pps,
         sh,
         refs,
         lists,
-        cabac: CabacDecoder::new(&rbsp[sh.header_byte_offset..]),
-        models,
-        pic,
         slice_qp,
-        first_qp_group: true,
-        last_qpy: slice_qp,
-        qg_x: usize::MAX,
-        qg_y: usize::MAX,
-        qg_qp: slice_qp,
-        qp_y: slice_qp,
-        cu_qp_delta_coded: false,
-        plane_id: if sps.separate_colour_plane {
-            sh.colour_plane_id as usize
-        } else {
-            0
-        },
-        ctb_count: n,
-        chroma_off_cb: 0,
-        chroma_off_cr: 0,
-        cu_chroma_qp_offset_coded: false,
-        res_scale_val: [0, 0],
-        luma_res: None,
-        pred_mode: PRED_INTRA,
-        part: PART_2NX2N,
-        intra_split: false,
-        intra_luma: [1; 4],
-        intra_chroma: 1,
-        max_trafo_depth: 0,
-        cu_transquant_bypass: false,
-        next_tu: 1,
-        merge_flag: false,
-        sao: sao_buf,
-    };
+        pic,
+        sao_buf,
+        models,
+        CabacDecoder::new(&rbsp[sh.header_byte_offset..]),
+        column_bd.clone(),
+        row_bd.clone(),
+    );
     // Wavefront parallel processing splits the slice data into one CABAC
     // substream per coding tree block row (H.265 7.3.6.1, 9.3.1). Each row
     // starts at its entry point and at the context state left behind after
@@ -740,11 +742,6 @@ fn decode_slice(
     // holding slice_segment_address; those entry points are indexed by
     // `tile_row * tiles_across + tile` over the tile grid.
     let wpp = pps.entropy_coding_sync_enabled;
-    let (column_bd, row_bd) = if pps.tiles_enabled {
-        pps.tile_layout(wctb as u32, sps.pic_height_in_ctbs())
-    } else {
-        (Vec::new(), Vec::new())
-    };
     let ntiles = if pps.tiles_enabled {
         column_bd.len().max(1) * row_bd.len().max(1)
     } else {
@@ -851,12 +848,217 @@ fn decode_slice(
         (tile_order.split_off(sh.segment_address as usize), n)
     };
     debug_assert_eq!(tile_order.first().copied(), Some(sh.segment_address as usize));
+    // Tiles are independent entropy streams and prediction never crosses a
+    // tile boundary (H.265 6.4.1, 8.4.2, 9.3.1), so when a slice segment
+    // covers the whole picture with tiles but without wavefronts, the tiles
+    // decode concurrently.  Tile 0 runs on the calling thread and writes
+    // straight into the picture; the other tiles write into reusable worker
+    // pictures whose tile rectangles are stitched back after the join.
+    let par = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
+    if pps.tiles_enabled
+        && !wpp
+        && !sps.separate_colour_plane
+        && fresh_picture
+        && ntiles > 1
+        && par > 1
+        && tile_order.len() == n
+    {
+        let mut jobs: Vec<TileJob> = Vec::with_capacity(ntiles);
+        for t in start_tile..ntiles {
+            let tx = t % tiles_across;
+            let ty = t / tiles_across;
+            let x_ctb: usize = column_bd[..tx].iter().map(|&w| w as usize).sum();
+            let y_ctb: usize = row_bd[..ty].iter().map(|&h| h as usize).sum();
+            let start = if t == start_tile {
+                sh.header_byte_offset
+            } else {
+                let slot = t - start_tile;
+                let esc = *entry_starts
+                    .get(slot)
+                    .ok_or(Error::Cabac("missing tile entry point"))?;
+                to_rbsp(&esc)
+            };
+            jobs.push(TileJob {
+                tile: t,
+                x_ctb,
+                y_ctb,
+                w_ctb: column_bd[tx] as usize,
+                h_ctb: row_bd[ty] as usize,
+                start,
+            });
+        }
+        let worker_count = (par - 1).min(jobs.len() - 1);
+        while scratch.len() < worker_count {
+            scratch.push(Picture::new(
+                d.pic.width,
+                d.pic.height,
+                sps.bit_depth_luma,
+                sps.chroma_format_idc,
+            ));
+        }
+        // Contiguous ranges of jobs[1..] handed to each worker.
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(worker_count);
+        for w in 0..worker_count {
+            let a = 1 + w * (jobs.len() - 1) / worker_count;
+            let b = 1 + (w + 1) * (jobs.len() - 1) / worker_count;
+            chunks.push((a, b));
+        }
+        let mut worker_pics: Vec<Option<Picture>> =
+            scratch.drain(..worker_count).map(Some).collect();
+        // Every picture plane is fully reconstructed when the coded size is
+        // an exact multiple of the coding tree block, so worker planes only
+        // need clearing for edge-clipped geometries.
+        let exact_grid = d.pic.width == wctb * ctb
+            && d.pic.height == sps.pic_height_in_ctbs() as usize * ctb;
+        for (w, (a, b)) in chunks.iter().enumerate() {
+            let wp = worker_pics[w].as_mut().unwrap();
+            wp.poc = d.pic.poc;
+            wp.visible_width = d.pic.visible_width;
+            wp.visible_height = d.pic.visible_height;
+            for job in &jobs[*a..*b] {
+                let x0 = (job.x_ctb * ctb / 4).min(wp.info.width4);
+                let y0 = (job.y_ctb * ctb / 4).min(wp.info.height4);
+                let x1 = ((job.x_ctb + job.w_ctb) * ctb / 4).min(wp.info.width4);
+                let y1 = ((job.y_ctb + job.h_ctb) * ctb / 4).min(wp.info.height4);
+                wp.info.reset_rect(x0, y0, x1, y1);
+                if !exact_grid {
+                    clear_tile(wp, job, ctb);
+                }
+            }
+        }
+        let (tile0_res, results) = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (w, (a, b)) in chunks.iter().enumerate() {
+                let wp = worker_pics[w].take().unwrap();
+                let jobs_slice = &jobs[*a..*b];
+                let cols = column_bd.clone();
+                let rows = row_bd.clone();
+                let rbsp_ref: &[u8] = &rbsp;
+                handles.push(scope.spawn(move || -> Result<TileChunkResult> {
+                    let sao_local = vec![sao::SaoInfo::default(); n];
+                    let first = &jobs_slice[0];
+                    let mut wd = Dec::new(
+                        sps,
+                        pps,
+                        sh,
+                        refs,
+                        lists,
+                        slice_qp,
+                        wp,
+                        sao_local,
+                        init_contexts(init_type, slice_qp),
+                        CabacDecoder::new(&rbsp_ref[first.start.min(rbsp_ref.len() - 1)..]),
+                        cols,
+                        rows,
+                    );
+                    let mut bins = 0usize;
+                    let mut ended = None;
+                    for (k, job) in jobs_slice.iter().enumerate() {
+                        if k > 0 {
+                            wd.begin_tile(rbsp_ref, job.start, init_type, slice_qp);
+                        }
+                        let end = decode_tile(&mut wd, job, wctb, ctb, slice_id)?;
+                        bins += wd.cabac.bins();
+                        if let Some((row, col)) = end {
+                            ended = Some((job.tile, row, col));
+                            break;
+                        }
+                    }
+                    Ok(TileChunkResult {
+                        pic: wd.pic,
+                        sao: wd.sao,
+                        bins,
+                        ended,
+                        models: wd.models,
+                    })
+                }));
+            }
+            let tile0_res = decode_tile(&mut d, &jobs[0], wctb, ctb, slice_id);
+            let mut results = Vec::with_capacity(handles.len());
+            for h in handles {
+                results.push(match h.join() {
+                    Ok(r) => r,
+                    Err(_) => Err(Error::Decode("tile decode worker panicked")),
+                });
+            }
+            (tile0_res, results)
+        });
+        let (ended0, mut total_bins) = match tile0_res {
+            Ok(ended) => (ended.map(|(r, c)| (0usize, r, c)), d.cabac.bins()),
+            Err(e) => return Err(e),
+        };
+        let mut ended = ended0;
+        let mut ended_models = if ended.is_some() { Some(d.models) } else { None };
+        for (w, res) in results.into_iter().enumerate() {
+            let res = res?;
+            let (a, b) = chunks[w];
+            for job in &jobs[a..b] {
+                merge_tile(&mut d.pic, &res.pic, job, ctb);
+                for row in 0..job.h_ctb {
+                    for col in 0..job.w_ctb {
+                        let addr = (job.y_ctb + row) * wctb + (job.x_ctb + col);
+                        d.sao[addr] = res.sao[addr];
+                    }
+                }
+            }
+            if let Some(e) = res.ended {
+                if ended.map_or(true, |(t, _, _)| e.0 < t) {
+                    ended = Some(e);
+                    ended_models = Some(res.models);
+                }
+            }
+            total_bins += res.bins;
+            scratch.push(res.pic);
+        }
+        if let Some(models) = ended_models {
+            d.models = models;
+        }
+        // Position of the first coding tree block after the segment, in tile
+        // scan order.
+        let mut next_addr = n;
+        if let Some((t, row, col)) = ended {
+            let job = &jobs[t];
+            if col + 1 < job.w_ctb {
+                next_addr = (job.y_ctb + row) * wctb + (job.x_ctb + col + 1);
+            } else if row + 1 < job.h_ctb {
+                next_addr = (job.y_ctb + row + 1) * wctb + job.x_ctb;
+            } else if t + 1 < jobs.len() {
+                next_addr = jobs[t + 1].y_ctb * wctb + jobs[t + 1].x_ctb;
+            }
+        }
+        let timings = Timings {
+            parse_ns: started.elapsed().as_nanos() as u64,
+            bins: total_bins as u64,
+            ..Timings::default()
+        };
+        return Ok((
+            PictureSeed {
+                pic: d.pic,
+                sao: d.sao,
+                models: d.models,
+                slice_id,
+                next_addr,
+            },
+            timings,
+        ));
+    }
+    // Tiles and wavefront rows each start a fresh CabacDecoder; bins read
+    // before the replacement still count towards the picture's total.
+    let mut prev_bins = 0usize;
     for (idx, &addr) in tile_order.iter().enumerate() {
         let x = (addr % wctb) * ctb;
         let y = (addr / wctb) * ctb;
         // Mark the CTB before decoding it so neighbours decoded later can
         // tell whether they belong to this slice segment.
-        d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| info.slice_id[i] = slice_id);
+        let tile_id = if pps.tiles_enabled {
+            pps.tile_of(wctb as u32, &column_bd, &row_bd, addr as u32)
+        } else {
+            0
+        };
+        d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| {
+            info.slice_id[i] = slice_id;
+            info.tile_id[i] = tile_id;
+        });
         // Tiles start their own CABAC substream at the first row of the tile,
         // with fresh contexts (H.265 9.3.1). A segment may hold several whole
         // tiles; the entry points cover the tiles after the one holding
@@ -880,8 +1082,13 @@ fn decode_slice(
                     .get(slot)
                     .ok_or(Error::Cabac("missing tile entry point"))?;
                 let at = to_rbsp(&start);
+                prev_bins += d.cabac.bins();
                 d.cabac = CabacDecoder::new(&rbsp[at.min(rbsp.len() - 1)..]);
                 d.models = init_contexts(init_type, slice_qp);
+                // A tile starts a fresh context: the quantization group
+                // predictor restarts from the slice QP (H.265 8.6.1.2).
+                d.first_qp_group = true;
+                d.last_qpy = slice_qp;
                 if crate::trace::enabled("OC_CTU") {
                     eprintln!("TILE {} slot {} start {} rbsp {}", tile, slot, start, at);
                 }
@@ -916,6 +1123,7 @@ fn decode_slice(
                             eprintln!("WPPCTX row {} state {} mps {}", row, d.models[0].state, d.models[0].mps);
                         }
                     }
+                    prev_bins += d.cabac.bins();
                     d.cabac = CabacDecoder::new(&rbsp[start.min(rbsp.len() - 1)..]);
                 }
             }
@@ -966,7 +1174,7 @@ fn decode_slice(
     }
     let timings = Timings {
         parse_ns: started.elapsed().as_nanos() as u64,
-        bins: d.cabac.bins() as u64,
+        bins: prev_bins as u64 + d.cabac.bins() as u64,
         ..Timings::default()
     };
     if sps.separate_colour_plane {
@@ -1182,6 +1390,106 @@ fn finish_picture(
     (pic, timings)
 }
 
+/// One tile of a picture: its rectangle in coding tree blocks and the RBSP
+/// offset where its CABAC substream starts.
+struct TileJob {
+    tile: usize,
+    x_ctb: usize,
+    y_ctb: usize,
+    w_ctb: usize,
+    h_ctb: usize,
+    start: usize,
+}
+
+/// Result of decoding a chunk of tiles on one worker thread.
+struct TileChunkResult {
+    pic: Picture,
+    sao: Vec<sao::SaoInfo>,
+    bins: usize,
+    /// `(tile, row, col)` of the coding tree block whose
+    /// end_of_slice_segment_flag was one, when the slice ended inside the
+    /// chunk.
+    ended: Option<(usize, usize, usize)>,
+    models: [ContextModel; NUM_CONTEXTS],
+}
+
+/// Decodes one tile into `d`.  Returns the tile-local position of the coding
+/// tree block where end_of_slice_segment_flag fired, if it did.
+fn decode_tile(
+    d: &mut Dec<'_>,
+    job: &TileJob,
+    wctb: usize,
+    ctb: usize,
+    slice_id: u32,
+) -> Result<Option<(usize, usize)>> {
+    let tile_id = job.tile as u32;
+    // Transform block ids are compared across tile boundaries by the
+    // deblocking filter, so each tile gets a disjoint id range.
+    d.next_tu = 1 + tile_id * (d.ctb_count as u32 * 256 + 1);
+    for row in 0..job.h_ctb {
+        for col in 0..job.w_ctb {
+            let addr = (job.y_ctb + row) * wctb + (job.x_ctb + col);
+            let x = (job.x_ctb + col) * ctb;
+            let y = (job.y_ctb + row) * ctb;
+            // Mark the CTB before decoding it so neighbours decoded later can
+            // tell whether they belong to this slice segment.
+            d.pic.info.fill_rect(x, y, ctb, ctb, |info, i| {
+                info.slice_id[i] = slice_id;
+                info.tile_id[i] = tile_id;
+            });
+            if d.sh.sao_luma || d.sh.sao_chroma {
+                d.read_sao(addr)?;
+            }
+            d.coding_quadtree(x, y, d.sps.log2_ctb)?;
+            if d.terminate() != 0 {
+                return Ok(Some((row, col)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Clears the planes of one tile rectangle in a worker picture.
+fn clear_tile(pic: &mut Picture, job: &TileJob, ctb: usize) {
+    let x0 = (job.x_ctb * ctb).min(pic.width);
+    let x1 = ((job.x_ctb + job.w_ctb) * ctb).min(pic.width);
+    let y0 = (job.y_ctb * ctb).min(pic.height);
+    let y1 = ((job.y_ctb + job.h_ctb) * ctb).min(pic.height);
+    pic.y.clear_rect(x0, y0, x1, y1);
+    let (sx, sy) = (pic.sub_w, pic.sub_h);
+    let cx0 = (x0 / sx).min(pic.u.width);
+    let cx1 = (x1 / sx).min(pic.u.width);
+    let cy0 = (y0 / sy).min(pic.u.height);
+    let cy1 = (y1 / sy).min(pic.u.height);
+    pic.u.clear_rect(cx0, cy0, cx1, cy1);
+    pic.v.clear_rect(cx0, cy0, cx1, cy1);
+}
+
+/// Copies the planes and per-cell metadata of one tile from a worker picture
+/// into the output picture.
+fn merge_tile(dst: &mut Picture, src: &Picture, job: &TileJob, ctb: usize) {
+    let x0 = (job.x_ctb * ctb).min(dst.width);
+    let x1 = ((job.x_ctb + job.w_ctb) * ctb).min(dst.width);
+    let y0 = (job.y_ctb * ctb).min(dst.height);
+    let y1 = ((job.y_ctb + job.h_ctb) * ctb).min(dst.height);
+    dst.y.copy_rect_from(&src.y, x0, y0, x1, y1);
+    let (sx, sy) = (dst.sub_w, dst.sub_h);
+    let cx0 = (x0 / sx).min(dst.u.width);
+    let cx1 = (x1 / sx).min(dst.u.width);
+    let cy0 = (y0 / sy).min(dst.u.height);
+    let cy1 = (y1 / sy).min(dst.u.height);
+    dst.u.copy_rect_from(&src.u, cx0, cy0, cx1, cy1);
+    dst.v.copy_rect_from(&src.v, cx0, cy0, cx1, cy1);
+    let (w4, h4) = (dst.info.width4, dst.info.height4);
+    dst.info.copy_rect_from(
+        &src.info,
+        (x0 / 4).min(w4),
+        (y0 / 4).min(h4),
+        (x1 / 4).min(w4),
+        (y1 / 4).min(h4),
+    );
+}
+
 struct Dec<'a> {
     sps: &'a Sps,
     pps: &'a Pps,
@@ -1237,14 +1545,226 @@ struct Dec<'a> {
     next_tu: u32,
     /// Sample adaptive offset parameters of every coding tree block.
     sao: Vec<sao::SaoInfo>,
+    /// Scratch for the coefficients of the transform block being decoded.
+    /// Reused across blocks so a transform block costs no allocation.
+    res_scratch: [i32; 1024],
+    /// Scratch for the reconstructed residual samples of the block.
+    res_out: [i32; 1024],
+    /// Default weight table used when the slice codes none.
+    default_weights: crate::slice_header::PredWeight,
+    /// Reused prediction buffers for inter prediction units.
+    pred: motion::Pred,
+    pred_scratch: motion::Scratch,
+    /// Tile column and row widths, computed once per slice segment.  The
+    /// neighbour availability checks run for every block, and recomputing the
+    /// layout there allocated two vectors per call.
+    tile_columns: Vec<u32>,
+    tile_rows: Vec<u32>,
 }
 
+/// Adds one row of reconstructed residual samples to a plane row, clamped to
+/// the component range `[0, max]`.
+#[inline]
+fn add_residual_row(dst: &mut [u16], src: &[i32], max: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature was checked above.
+        unsafe { add_residual_row_avx2(dst, src, max) };
+        return;
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = (*d as i32 + *s).clamp(0, max) as u16;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_residual_row_avx2(dst: &mut [u16], src: &[i32], max: i32) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let zero = _mm_setzero_si128();
+    let vmax = _mm_set1_epi32(max);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d16 = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+        let lo = _mm_add_epi32(
+            _mm_cvtepu16_epi32(d16),
+            _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i),
+        );
+        let hi = _mm_add_epi32(
+            _mm_cvtepu16_epi32(_mm_srli_si128(d16, 8)),
+            _mm_loadu_si128(src.as_ptr().add(i + 4) as *const __m128i),
+        );
+        let lo = _mm_min_epi32(_mm_max_epi32(lo, zero), vmax);
+        let hi = _mm_min_epi32(_mm_max_epi32(hi, zero), vmax);
+        _mm_storeu_si128(
+            dst.as_mut_ptr().add(i) as *mut __m128i,
+            _mm_packus_epi32(lo, hi),
+        );
+        i += 8;
+    }
+    if i + 4 <= n {
+        let d16 = _mm_loadl_epi64(dst.as_ptr().add(i) as *const __m128i);
+        let v = _mm_add_epi32(
+            _mm_cvtepu16_epi32(d16),
+            _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i),
+        );
+        let v = _mm_min_epi32(_mm_max_epi32(v, zero), vmax);
+        _mm_storel_epi64(
+            dst.as_mut_ptr().add(i) as *mut __m128i,
+            _mm_packus_epi32(v, v),
+        );
+        i += 4;
+    }
+    while i < n {
+        dst[i] = (dst[i] as i32 + src[i]).clamp(0, max) as u16;
+        i += 1;
+    }
+}
+
+/// Copies one prediction unit's samples into the picture, row at a time so
+/// the writes run over contiguous slices instead of one bounds-checked index
+/// per sample.
+fn write_pred(pic: &mut Picture, xp: usize, yp: usize, npbw: usize, npbh: usize, pred: &motion::Pred) {
+    let (w, h) = (pic.width, pic.height);
+    let pw = pred.w[0];
+    let rows = npbh.min(h.saturating_sub(yp));
+    let cols = npbw.min(w.saturating_sub(xp));
+    for y in 0..rows {
+        let src = &pred.data[0][y * pw..y * pw + cols];
+        let base = (yp + y) * w + xp;
+        pic.y.data[base..base + cols].copy_from_slice(src);
+    }
+    let (cw, ch) = (pred.w[1], pred.h[1]);
+    let (sw, sh) = (pic.sub_w, pic.sub_h);
+    let (px, py) = (xp / sw, yp / sh);
+    for c in 1..3usize {
+        let (cpw, cph) = (pic.u.width, pic.u.height);
+        let rows = ch.min(cph.saturating_sub(py));
+        let cols = cw.min(cpw.saturating_sub(px));
+        let plane = if c == 1 { &mut pic.u } else { &mut pic.v };
+        for y in 0..rows {
+            let src = &pred.data[c][y * cw..y * cw + cols];
+            let base = (py + y) * cpw + px;
+            plane.data[base..base + cols].copy_from_slice(src);
+        }
+    }
+}
+
+#[cfg(feature = "debug-traces")]
 fn trace_bins() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| crate::trace::enabled("OC_BINS"))
 }
 
+/// Release builds have no tracing: the check folds away completely instead of
+/// doing a OnceLock load on every bin.
+#[cfg(not(feature = "debug-traces"))]
+#[inline(always)]
+fn trace_bins() -> bool {
+    false
+}
+
 impl<'a> Dec<'a> {
+    /// Builds the decoder state for one tile (or a whole slice segment
+    /// without tiles).  Every field starts from its picture-initial value so
+    /// a worker thread can reuse a `Dec` for several tiles of a picture.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        sps: &'a Sps,
+        pps: &'a Pps,
+        sh: &'a SliceHeader,
+        refs: &'a [Picture],
+        lists: &'a RefLists,
+        slice_qp: i32,
+        pic: Picture,
+        sao: Vec<sao::SaoInfo>,
+        models: [ContextModel; NUM_CONTEXTS],
+        cabac: CabacDecoder<'a>,
+        tile_columns: Vec<u32>,
+        tile_rows: Vec<u32>,
+    ) -> Dec<'a> {
+        let ctb_count = sps.pic_width_in_ctbs() as usize * sps.pic_height_in_ctbs() as usize;
+        Dec {
+            sps,
+            pps,
+            sh,
+            refs,
+            lists,
+            merge_flag: false,
+            cabac,
+            models,
+            pic,
+            slice_qp,
+            first_qp_group: true,
+            last_qpy: slice_qp,
+            qg_x: usize::MAX,
+            qg_y: usize::MAX,
+            qg_qp: slice_qp,
+            qp_y: slice_qp,
+            cu_qp_delta_coded: false,
+            plane_id: if sps.separate_colour_plane {
+                sh.colour_plane_id as usize
+            } else {
+                0
+            },
+            ctb_count,
+            chroma_off_cb: 0,
+            chroma_off_cr: 0,
+            cu_chroma_qp_offset_coded: false,
+            res_scale_val: [0, 0],
+            luma_res: None,
+            pred_mode: PRED_INTRA,
+            part: PART_2NX2N,
+            intra_split: false,
+            intra_luma: [1; 4],
+            intra_chroma: 1,
+            max_trafo_depth: 0,
+            cu_transquant_bypass: false,
+            next_tu: 1,
+            sao,
+            res_scratch: [0; 1024],
+            res_out: [0; 1024],
+            default_weights: crate::slice_header::PredWeight::default(),
+            pred: motion::Pred {
+                w: [0; 3],
+                h: [0; 3],
+                data: [Vec::new(), Vec::new(), Vec::new()],
+            },
+            pred_scratch: motion::Scratch::new(),
+            tile_columns,
+            tile_rows,
+        }
+    }
+
+    /// Restarts the entropy coder and per-tile prediction state at the entry
+    /// point of another tile of the same picture (H.265 9.3.1).
+    fn begin_tile(&mut self, rbsp: &'a [u8], start: usize, init_type: usize, slice_qp: i32) {
+        self.cabac = CabacDecoder::new(&rbsp[start.min(rbsp.len() - 1)..]);
+        self.models = init_contexts(init_type, slice_qp);
+        self.first_qp_group = true;
+        self.last_qpy = slice_qp;
+        self.qg_x = usize::MAX;
+        self.qg_y = usize::MAX;
+        self.qg_qp = slice_qp;
+        self.qp_y = slice_qp;
+        self.cu_qp_delta_coded = false;
+        self.chroma_off_cb = 0;
+        self.chroma_off_cr = 0;
+        self.cu_chroma_qp_offset_coded = false;
+        self.res_scale_val = [0, 0];
+        self.luma_res = None;
+        self.pred_mode = PRED_INTRA;
+        self.part = PART_2NX2N;
+        self.intra_split = false;
+        self.intra_luma = [1; 4];
+        self.intra_chroma = 1;
+        self.max_trafo_depth = 0;
+        self.cu_transquant_bypass = false;
+        self.next_tu = 1;
+        self.merge_flag = false;
+    }
+
     fn bin(&mut self, ctx: usize) -> u32 {
         let before = self.cabac.bit_position();
         let v = self.cabac.decode_bin(&mut self.models[ctx]);
@@ -1310,24 +1830,13 @@ impl<'a> Dec<'a> {
             return false;
         }
         let info = &self.pic.info;
-        if info.slice_id[info.index(x, y)] != info.slice_id[info.index(nx, ny)] {
-            return false;
-        }
-        // With tiles, a sample in another tile is unavailable even inside the
-        // same slice (H.265 8.4.2). Both cells are picture-absolute here.
-        if self.pps.tiles_enabled {
-            let wctb = self.sps.pic_width_in_ctbs() as u32;
-            let ctb = self.sps.ctb_size() as usize;
-            let (column_bd, row_bd) = self.pps.tile_layout(wctb, self.sps.pic_height_in_ctbs());
-            let a = (y / ctb) as u32 * wctb + (x / ctb) as u32;
-            let b = (ny / ctb) as u32 * wctb + (nx / ctb) as u32;
-            if self.pps.tile_of(wctb, &column_bd, &row_bd, a)
-                != self.pps.tile_of(wctb, &column_bd, &row_bd, b)
-            {
-                return false;
-            }
-        }
-        true
+        let a = info.index(x, y);
+        let b = info.index(nx, ny);
+        // Slice and tile are recorded per 4x4 cell when the coding tree
+        // block is tagged before decoding it.  Comparing them directly
+        // avoids recomputing the tile layout (two divisions and a table
+        // walk) on every block of every picture.
+        info.slice_id[a] == info.slice_id[b] && info.tile_id[a] == info.tile_id[b]
     }
 
     /// Reads the sample adaptive offset parameters of one coding tree block
@@ -1338,26 +1847,27 @@ impl<'a> Dec<'a> {
         // Merge flags are only coded when the neighbour exists, belongs to this
         // slice segment and sits in the same tile (7.3.8.3 conditions on
         // CtbAddrInRs and availability, not on the picture row/column index).
-        let (column_bd, row_bd) = if self.pps.tiles_enabled {
-            self.pps
-                .tile_layout(self.sps.pic_width_in_ctbs(), self.sps.pic_height_in_ctbs())
+        let (here, left_tile, up_tile) = if self.pps.tiles_enabled {
+            let wctb32 = self.sps.pic_width_in_ctbs();
+            let of = |a: usize| {
+                self.pps
+                    .tile_of(wctb32, &self.tile_columns, &self.tile_rows, a as u32)
+            };
+            (
+                of(addr),
+                if addr > 0 { of(addr - 1) } else { u32::MAX },
+                if addr >= wctb { of(addr - wctb) } else { u32::MAX },
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (0, 0, 0)
         };
-        let same_tile = |a: usize, b: usize| -> bool {
-            if !self.pps.tiles_enabled {
-                return true;
-            }
-            self.pps.tile_of(self.sps.pic_width_in_ctbs(), &column_bd, &row_bd, a as u32)
-                == self.pps.tile_of(self.sps.pic_width_in_ctbs(), &column_bd, &row_bd, b as u32)
-        };
-        let left_ok = addr > base && addr % wctb > 0 && same_tile(addr, addr - 1);
+        let left_ok = addr > base && addr % wctb > 0 && left_tile == here;
         let mut merge_left = false;
         let mut merge_up = false;
         if left_ok {
             merge_left = self.bin(SAO_MERGE) != 0;
         }
-        let up_ok = addr >= wctb && addr - wctb >= base && same_tile(addr, addr - wctb);
+        let up_ok = addr >= wctb && addr - wctb >= base && up_tile == here;
         if up_ok && !merge_left {
             merge_up = self.bin(SAO_MERGE) != 0;
         }
@@ -2038,12 +2548,33 @@ impl<'a> Dec<'a> {
                 vi.mv[0][0], vi.mv[0][1], vi.mv[1][0], vi.mv[1][1], vi.used[0], vi.used[1]
             );
         }
-        let pred = {
+        // The prediction buffers are owned by the decoder and reused across
+        // prediction units, so they are moved out for the call and put back
+        // afterwards (a pointer move, no allocation).
+        let mut pred = std::mem::take(&mut self.pred);
+        let mut scratch = std::mem::take(&mut self.pred_scratch);
+        {
             let ctx = self.inter_ctx();
-            let pw = self.sh.pred_weight.clone().unwrap_or_default();
-            motion::predict(&ctx, self.sh.slice_type, &pw, self.sps, self.pps, xp, yp, npbw, npbh, &vi)
-        };
-        self.write_pred(xp, yp, npbw, npbh, &pred);
+            // The weight table is borrowed, not cloned: it is the same for
+            // every prediction unit of the slice and cloning four vectors
+            // per unit was a measurable cost.
+            let pw = self.sh.pred_weight.as_ref().unwrap_or(&self.default_weights);
+            motion::predict(
+                &ctx,
+                self.sh.slice_type,
+                pw,
+                self.sps,
+                self.pps,
+                xp,
+                yp,
+                npbw,
+                npbh,
+                &vi,
+                &mut pred,
+                &mut scratch,
+            );
+        }
+        write_pred(&mut self.pic, xp, yp, npbw, npbh, &pred);
         if crate::trace::enabled("OC_WATCH") {
             eprintln!(
                 "MARK pred ({},{}) {}x{} picptr {:p} val7 {} pred7 {}",
@@ -2056,6 +2587,8 @@ impl<'a> Dec<'a> {
                 pred.data[0][7]
             );
         }
+        self.pred = pred;
+        self.pred_scratch = scratch;
         self.pic.info.set_motion(xp, yp, npbw, npbh, vi);
         Ok(())
     }
@@ -2147,43 +2680,6 @@ impl<'a> Dec<'a> {
         out
     }
 
-    /// Copies the prediction samples of one unit into the picture.
-    fn write_pred(&mut self, xp: usize, yp: usize, npbw: usize, npbh: usize, pred: &motion::Pred) {
-        let (w, h) = (self.width(), self.height());
-        for y in 0..npbh {
-            if yp + y >= h {
-                break;
-            }
-            for x in 0..npbw {
-                if xp + x >= w {
-                    break;
-                }
-                self.pic.y.set(xp + x, yp + y, pred.data[0][y * pred.w[0] + x]);
-            }
-        }
-        let (cw, ch) = (pred.w[1], pred.h[1]);
-        let (sw, sh) = (self.pic.sub_w, self.pic.sub_h);
-        let (px, py) = (xp / sw, yp / sh);
-        for c in 1..3usize {
-            let (cpw, cph) = (self.pic.u.width, self.pic.u.height);
-            for y in 0..ch {
-                if py + y >= cph {
-                    break;
-                }
-                for x in 0..cw {
-                    if px + x >= cpw {
-                        break;
-                    }
-                    let v = pred.data[c][y * cw + x];
-                    if c == 1 {
-                        self.pic.u.set(px + x, py + y, v);
-                    } else {
-                        self.pic.v.set(px + x, py + y, v);
-                    }
-                }
-            }
-        }
-    }
     fn derive_qp_pred(&self, xq: usize, yq: usize) -> i32 {
         let ctb_mask = (1usize << self.sps.log2_ctb) - 1;
         let avail_a = xq > 0
@@ -2261,7 +2757,14 @@ impl<'a> Dec<'a> {
             (self.intra_luma[0], self.intra_chroma)
         };
         let max_tb_log2 = self.sps.log2_min_tb + self.sps.log2_diff_max_min_tb;
-        let forced = log2_tb > max_tb_log2 || (self.intra_split && trafo_depth == 0);
+        // H.265 7.3.8.8: interSplitFlag forces a split at the root of an
+        // inter CU whose partition is not 2Nx2N when the transform hierarchy
+        // depth is zero.  The flag is inferred, not coded.
+        let inter_split = self.sps.max_transform_hierarchy_depth_inter == 0
+            && trafo_depth == 0
+            && self.pred_mode == PRED_INTER
+            && self.part != PART_2NX2N;
+        let forced = log2_tb > max_tb_log2 || (self.intra_split && trafo_depth == 0) || inter_split;
         let split = if !forced
             && log2_tb > self.sps.log2_min_tb
             && trafo_depth < self.max_trafo_depth
@@ -2656,6 +3159,7 @@ impl<'a> Dec<'a> {
             qp + qp_bd,
             self.cu_transquant_bypass,
             scaling,
+            &mut self.res_scratch,
         )?;
         if r.empty {
             return Ok(());
@@ -2663,11 +3167,20 @@ impl<'a> Dec<'a> {
 
         let n = 1usize << log2_tb;
         let bd = self.bit_depth(cidx);
-        let mut res = vec![0i32; n * n];
+        // Reused output scratch: no allocation and no full-buffer clear per
+        // transform block.
+        // The 4:4:4 cross-component modification reads the luma residual
+        // saved by the luma block of the same transform unit.
+        let luma_res = if cidx != 0 && self.pic.chroma_format_idc == 3 && self.res_scale_val[cidx - 1] != 0 {
+            self.luma_res.clone()
+        } else {
+            None
+        };
+        let res = &mut self.res_out[..n * n];
         if self.cu_transquant_bypass {
             // H.265 8.6.2: with cu_transquant_bypass_flag the coded levels
             // are the residual samples themselves.
-            res.copy_from_slice(&r.coeffs);
+            res.copy_from_slice(&self.res_scratch[..n * n]);
         } else if r.transform_skip {
             // H.265 8.6.4: the transform is skipped, so the dequantised
             // coefficients are shifted straight into the residual domain.
@@ -2675,40 +3188,47 @@ impl<'a> Dec<'a> {
             let ts_shift = 5 + log2_tb as i32;
             let rnd = 1i32 << (bd_shift - 1);
             for i in 0..n * n {
-                let c = (r.coeffs[i] as i32).wrapping_shl(ts_shift as u32);
+                let c = (self.res_scratch[i] as i32).wrapping_shl(ts_shift as u32);
                 res[i] = c.wrapping_add(rnd) >> bd_shift;
             }
         } else if cidx == 0 && log2_tb == 2 && self.pred_mode == PRED_INTRA {
-            transform::idst4_add(&r.coeffs, bd, &mut res);
+            res.fill(0);
+            transform::idst4_add(&self.res_scratch[..n * n], bd, res);
         } else {
-            transform::idct_add(&r.coeffs, n, bd, &mut res);
+            res.fill(0);
+            transform::idct_add(&self.res_scratch[..n * n], n, bd, res);
         }
         if crate::trace::enabled("OC_TRACE") {
             eprintln!(
                 "tb ({},{}) log2 {} cidx {} qp {} c0 {} res0 {}",
-                x, y, log2_tb, cidx, qp, r.coeffs[0], res[0]
+                x, y, log2_tb, cidx, qp, self.res_scratch[0], res[0]
             );
         }
         if crate::trace::enabled("OC_CTRACE") {
             let mut s = String::new();
             for j in 0..n {
                 for i in 0..n {
-                    s.push_str(&format!("{} ", r.coeffs[j * n + i]));
+                    s.push_str(&format!("{} ", self.res_scratch[j * n + i]));
                 }
                 s.push('\n');
             }
             eprintln!("coeff c{} xy{}:{} log2 {} qp {}\n{}", cidx, x, y, log2_tb, qp, s);
         }
         if cidx == 0 {
-            self.luma_res = Some((x, y, log2_tb, res.clone()));
+            // Only 4:4:4 slices consume the luma residual (cross-component
+            // residual modification).  Cloning it for every luma block in
+            // the other formats was pure waste.
+            if self.pic.chroma_format_idc == 3 {
+                self.luma_res = Some((x, y, log2_tb, res.to_vec()));
+            }
         } else if self.pic.chroma_format_idc == 3 {
             // H.265 8.6.6: r += (ResScaleVal * rY-scaled) >> 3, scaled
             // from the luma to the chroma bit depth first.
             let scale = self.res_scale_val[cidx - 1];
             if scale != 0 {
-                if let Some((lx, ly, ln, lres)) = &self.luma_res {
+                if let Some((lx, ly, ln, lres)) = &luma_res {
                     if *lx == x && *ly == y && *ln == log2_tb {
-                        let bd_y = self.bit_depth(0) as i32;
+                        let bd_y = self.sps.bit_depth_luma as i32;
                         for i in 0..res.len() {
                             let ry = (lres[i] << bd) >> bd_y;
                             res[i] += (scale * ry) >> 3;
@@ -2742,9 +3262,7 @@ impl<'a> Dec<'a> {
                 let base = (py + j) * pw + px;
                 // Row at a time, so the add runs over a contiguous slice
                 // instead of a bounds checked read and write per sample.
-                for (dst, s) in plane.data[base..base + n].iter_mut().zip(src) {
-                    *dst = (*dst as i32 + *s).clamp(0, max) as u16;
-                }
+                add_residual_row(&mut plane.data[base..base + n], src, max);
             } else {
                 for i in 0..n {
                     if px + i >= pw {

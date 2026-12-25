@@ -242,9 +242,19 @@ Media Foundation enumerates video decoders from
 
 ```
 powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # self-elevates
-regsvr32 /s target\release\oc_mft.dll # or manually, from an elevated prompt
-regsvr32 /s /u target\release\oc_mft.dll
+regsvr32 /s "%ProgramFiles%\open-codecs\bin\oc_mft.dll" # or manually, elevated
+regsvr32 /s /u "%ProgramFiles%\open-codecs\bin\oc_mft.dll"
 ```
+
+The elevated install copies `oc_mft.dll` into
+`%ProgramFiles%\open-codecs\bin` and registers that copy. The DLL must not
+stay under `%LOCALAPPDATA%`: the modern Media Player runs in an AppContainer,
+which cannot traverse a user profile, so the registered path was unloadable
+even though the registry entry was correct. Program Files grants
+`ALL APPLICATION PACKAGES` read/traverse, and the installer adds explicit
+ACEs for both `S-1-15-2-1` and `S-1-15-2-2`. It also unregisters an older
+user-profile copy before registering the machine-wide one, so the player
+never sees two entries for the same transform.
 
 The transform is registered with `MFTRegister` in the
 `MFT_CATEGORY_VIDEO_DECODER` category, so Media Player, Films & TV, Photos
@@ -259,6 +269,27 @@ Known gaps: the transform is a synchronous software decoder (no D3D11 manager
 or DXVA), it advertises NV12 and P010 only, and its timestamps are
 constant-rate. Applications that require a hardware decoder will still
 reject it.
+
+Windows 11's packaged Media Player needs two registrations to accept a
+stream. WinRT `CodecQuery` classifies a stream by the exact compressed
+subtype of the container's sample entry; MP4 sample entries are lowercase
+(`hvc1`/`hev1`), so `oc-codecs` lists both cases for every codec (HEVC
+registers `HEVC`, `H265`, `HVC1`, `HEV1`, `hevc`, `h265`, `hvc1`, `hev1`).
+Decoding then goes through `MFTEnumEx` with
+`MFT_ENUM_FLAG_SORTANDFILTER` from the AppContainer, which only sees Store
+decoders and transforms listed under
+`HKLM\Software\Classes\MediaFoundation\Transforms\Preferred`. A custom
+`MFTRegister` entry alone is invisible there: the failing player query
+returned `count=0` for HEVC and offered the Store HEVC pack even though the
+transform was registered and trusted; adding `Preferred` values for the HEVC
+subtypes made the player load `oc_mft.dll` and play the file.
+
+`DllRegisterServer` therefore adds a `Preferred` entry for every subtype of
+a codec marked `preferred` in its `CodecInfo` when the subtype has no entry
+yet (existing system choices such as the inbox H.264 decoder are kept), and
+`DllUnregisterServer` removes only values that point at our class id.
+Incomplete AVC (CAVLC subset) and VVC (intra preview) decoders are not
+marked preferred so they never displace a working system or Store decoder.
 
 
 ## Using the decoder
@@ -396,6 +427,23 @@ byte-identical output between the two builds. On the 720p mixed clip
 used for the MC work the effect is larger because it is inter-heavy:
 parse 28.7 ms → 13.8 ms per picture, total 33.5 ms → 18.9 ms.
 
+**Tiles are decoded in parallel.** A 1920x1080 Main-profile file with three
+tile columns (24/24/12 CTBs of 32) and one slice used to decode at 41.0 ms
+per picture (34.5 ms in the parse stage), well past the 33.3 ms budget at
+30 fps. With tiles on separate worker threads, a branchless CABAC kernel,
+size-specialised intra prediction and AVX2 residual/4x4 transform paths, the
+same file decodes at 25.5 ms per picture (19.1 ms parse) on the same box,
+minimum of interleaved runs over the first 120 pictures. The full 477-frame
+decode is byte-identical to the reference output. The entropy streams of
+different tiles are independent (H.265 9.3.1) and prediction never crosses a
+tile boundary (6.4.1 / 8.4.2), so each worker writes only its own tile
+rectangle; those rectangles are stitched into the picture after the join.
+Pictures without tiles, with wavefronts or with several slice segments still
+decode on the calling thread. Transform block ids are offset per tile so the
+deblocking filter cannot mistake two tiles' first blocks for one boundary.
+The per-picture `bins` statistic now sums all tile substreams; earlier builds
+counted only the last one.
+
 Deblocking and SAO are now threaded. Deblocking splits the picture into
 8-luma-row bands and runs two passes (all vertical edges, then all
 horizontal) with `thread::scope` as the barrier, because a horizontal edge
@@ -454,13 +502,16 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   (2/3) vs profile-default (0/1) matrices, both resolved by oracle
   mutation probing
 
-Also missing: a GPU backend. The two remaining hot spots,
-intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
-(intra gated to blocks of 16+ samples where chunk dispatch measured
-neutral-to-slower below that), and on the 4K Main 10 clip below parsing and
+Also missing: a GPU backend. Intra angular prediction is AVX2-vectorised
+from 8x8 blocks up, and 8-tap motion compensation is AVX2-vectorised; on
+4:2:0 8-bit 1080p content with tiles, entropy decoding and reconstruction
+now fit the 30 fps budget. Pictures without tiles decode on one thread, and
+the heaviest picture in a tiled stream (an intra-heavy cut) can still exceed
+the budget under load; a GPU backend or finer-grained parallelism would be
+needed to guarantee every frame. On the 4K Main 10 clip below, parsing and
 reconstruction still dominate the profile (~90 % of the time, mostly CABAC
-entropy work on this clip), so gains there come from the entropy loop
-rather than the filters.
+entropy work), so gains there come from the entropy loop rather than the
+filters.
 
 ## Licence
 

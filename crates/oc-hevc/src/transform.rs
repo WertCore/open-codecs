@@ -7,7 +7,7 @@
 use crate::dct_table::DCT32;
 
 /// levelScale table (H.265 table 8-15).
-const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
+pub(crate) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
 
 /// 4x4 DST-VII basis used for intra luma 4x4 blocks (H.265 8.6.4.2).
 const DST4: [[i32; 4]; 4] = [
@@ -45,14 +45,34 @@ pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
     debug_assert!(n == 4 || n == 8 || n == 16 || n == 32);
     let log2 = n.trailing_zeros();
     let fact = 1usize << (5 - log2);
-    let mut g_buf = [0i32; 1024];
-    let g = &mut g_buf[..n * n];
+    // The vertical pass writes every entry of g before the horizontal pass
+    // reads it, so the buffer needs no initialisation: zeroing 4 KB per
+    // transform block cost more than the transform itself.
+    let mut g_buf = std::mem::MaybeUninit::<[i32; 32 * 32]>::uninit();
+    // SAFETY: every entry of the first n*n elements is written by the
+    // vertical pass before the horizontal pass reads them.
+    let g: &mut [i32] = unsafe {
+        let ptr = g_buf.as_mut_ptr() as *mut i32;
+        std::slice::from_raw_parts_mut(ptr, n * n)
+    };
+
+    if n == 4 {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature was checked above.
+            unsafe { mat4_add(coeffs, &IDCT4, bit_depth, dst) };
+            return;
+        }
+        idct4_add(coeffs, bit_depth, dst);
+        return;
+    }
 
     #[cfg(target_arch = "x86_64")]
     {
         // The SIMD path works on eight 32 bit lanes, so only 8, 16 and 32
-        // point transforms qualify; 4 point blocks keep the scalar path.
-        if n >= 8 && std::is_x86_feature_detected!("avx2") {
+        // point transforms qualify; 4 point blocks use the specialised path
+        // above.
+        if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the feature was checked above.
             unsafe {
                 idct_add_avx2(coeffs, n, fact, bit_depth, g, dst);
@@ -62,6 +82,87 @@ pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
     }
 
     idct_add_scalar(coeffs, n, fact, bit_depth, g, dst);
+}
+
+/// 4x4 inverse DCT matrix: rows 0, 8, 16 and 24 of the 32 point basis.
+const IDCT4: [[i32; 4]; 4] = [
+    [64, 64, 64, 64],
+    [83, 36, -36, -83],
+    [64, -64, -64, 64],
+    [36, -83, 83, -36],
+];
+
+/// 4x4 matrix transform in two passes, shared by the inverse DCT and DST.
+///
+/// `m` is the transform matrix (output index across columns, input index
+/// down rows).  The vertical pass computes `g = m^T * coeffs` and clamps to
+/// 16 bits; the horizontal pass adds `g * m` into `dst` with the bit depth
+/// rounding.  Both passes run four lanes of an SSE/AVX2 register at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mat4_add(coeffs: &[i32], m: &[[i32; 4]; 4], bit_depth: u32, dst: &mut [i32]) {
+    use std::arch::x86_64::*;
+    let c0 = _mm_loadu_si128(coeffs.as_ptr() as *const __m128i);
+    let c1 = _mm_loadu_si128(coeffs.as_ptr().add(4) as *const __m128i);
+    let c2 = _mm_loadu_si128(coeffs.as_ptr().add(8) as *const __m128i);
+    let c3 = _mm_loadu_si128(coeffs.as_ptr().add(12) as *const __m128i);
+    let mut g = [0i32; 16];
+    let lo = _mm_set1_epi32(-32768);
+    let hi = _mm_set1_epi32(32767);
+    for i in 0..4 {
+        let mut acc = _mm_mullo_epi32(c0, _mm_set1_epi32(m[0][i]));
+        acc = _mm_add_epi32(acc, _mm_mullo_epi32(c1, _mm_set1_epi32(m[1][i])));
+        acc = _mm_add_epi32(acc, _mm_mullo_epi32(c2, _mm_set1_epi32(m[2][i])));
+        acc = _mm_add_epi32(acc, _mm_mullo_epi32(c3, _mm_set1_epi32(m[3][i])));
+        let s = _mm_srai_epi32(_mm_add_epi32(acc, _mm_set1_epi32(64)), 7);
+        let s = _mm_min_epi32(_mm_max_epi32(s, lo), hi);
+        _mm_storeu_si128(g.as_mut_ptr().add(i * 4) as *mut __m128i, s);
+    }
+    let post_shift = 20 - bit_depth as i32;
+    let rnd = _mm_set1_epi32(1 << (post_shift - 1));
+    let sh = _mm_cvtsi32_si128(post_shift);
+    let r0 = _mm_loadu_si128(m[0].as_ptr() as *const __m128i);
+    let r1 = _mm_loadu_si128(m[1].as_ptr() as *const __m128i);
+    let r2 = _mm_loadu_si128(m[2].as_ptr() as *const __m128i);
+    let r3 = _mm_loadu_si128(m[3].as_ptr() as *const __m128i);
+    for y in 0..4 {
+        let gy = g.as_ptr().add(y * 4);
+        let mut acc = _mm_mullo_epi32(r0, _mm_set1_epi32(*gy));
+        acc = _mm_add_epi32(acc, _mm_mullo_epi32(r1, _mm_set1_epi32(*gy.add(1))));
+        acc = _mm_add_epi32(acc, _mm_mullo_epi32(r2, _mm_set1_epi32(*gy.add(2))));
+        acc = _mm_add_epi32(acc, _mm_mullo_epi32(r3, _mm_set1_epi32(*gy.add(3))));
+        let s = _mm_sra_epi32(_mm_add_epi32(acc, rnd), sh);
+        let d = _mm_loadu_si128(dst.as_ptr().add(y * 4) as *const __m128i);
+        _mm_storeu_si128(
+            dst.as_mut_ptr().add(y * 4) as *mut __m128i,
+            _mm_add_epi32(d, s),
+        );
+    }
+}
+
+/// 4x4 inverse DCT, the most common transform block size.  The 4 point basis
+/// is DCT32 rows 0, 8, 16 and 24; the loops are unrolled and the coefficients
+/// are read once, which removes the bounds checks and index arithmetic of the
+/// generic path.
+fn idct4_add(coeffs: &[i32], bit_depth: u32, dst: &mut [i32]) {
+    const B: [[i32; 4]; 4] = IDCT4;
+    let mut g = [0i32; 16];
+    for c in 0..4 {
+        let (c0, c1, c2, c3) = (coeffs[c], coeffs[c + 4], coeffs[c + 8], coeffs[c + 12]);
+        for i in 0..4 {
+            let sum = B[0][i] * c0 + B[1][i] * c1 + B[2][i] * c2 + B[3][i] * c3;
+            g[i * 4 + c] = ((sum + 64) >> 7).clamp(-32768, 32767);
+        }
+    }
+    let post_shift = 20 - bit_depth as i32;
+    let rnd = 1i32 << (post_shift - 1);
+    for y in 0..4 {
+        let (g0, g1, g2, g3) = (g[y * 4], g[y * 4 + 1], g[y * 4 + 2], g[y * 4 + 3]);
+        for i in 0..4 {
+            let sum = B[0][i] * g0 + B[1][i] * g1 + B[2][i] * g2 + B[3][i] * g3;
+            dst[y * 4 + i] += (sum + rnd) >> post_shift;
+        }
+    }
 }
 
 fn idct_add_scalar(
@@ -181,6 +282,12 @@ unsafe fn idct_add_avx2(
 
 /// Inverse 4x4 DST for intra luma blocks.
 pub fn idst4_add(coeffs: &[i32], bit_depth: u32, dst: &mut [i32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature was checked above.
+        unsafe { mat4_add(coeffs, &DST4, bit_depth, dst) };
+        return;
+    }
     let mut g = [0i32; 16];
     for c in 0..4 {
         for i in 0..4 {

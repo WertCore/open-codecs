@@ -100,6 +100,10 @@ pub struct Config {
     pub parameter_sets: Vec<Vec<u8>>,
     /// Luma bit depth parsed out of the parameter sets, when available.
     pub bit_depth: Option<u8>,
+    /// Visible (cropped) picture size parsed out of the parameter sets.  A
+    /// decoder that reports this up front lets a player negotiate the display
+    /// size before the first frame instead of renegotiating on a stream change.
+    pub display_size: Option<(u32, u32)>,
 }
 
 /// One decoder instance for one stream.
@@ -128,6 +132,12 @@ pub struct CodecInfo {
     pub fourccs: &'static [u32],
     /// Lower case file extensions a player should associate with the codec.
     pub extensions: &'static [&'static str],
+    /// Whether the decoder is complete enough to be advertised as the
+    /// preferred system decoder for its subtypes (Media Foundation's
+    /// `Preferred` list, default-handler selection). Incomplete decoders
+    /// stay registered for explicit use but must not displace a working
+    /// system or Store decoder.
+    pub preferred: bool,
 }
 
 /// A codec the build ships.

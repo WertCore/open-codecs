@@ -21,8 +21,18 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"H265"),
         fourcc(b"HVC1"),
         fourcc(b"HEV1"),
+        // MP4 sample entries are lowercase (`hvc1`/`hev1`) and the modern
+        // Media Player queries CodecQuery with the exact subtype of the
+        // sample entry.  Without these the app classifies the stream as
+        // UnsupportedSubtype and offers the Store HEVC codec pack even
+        // though this transform is registered and trusted.
+        fourcc(b"hevc"),
+        fourcc(b"h265"),
+        fourcc(b"hvc1"),
+        fourcc(b"hev1"),
     ],
     extensions: &[".hevc", ".h265", ".265"],
+    preferred: true,
 };
 
 pub struct Hevc;
@@ -153,10 +163,23 @@ fn config_of(length_size: usize, parameter_sets: Vec<Vec<u8>>) -> Config {
             None
         }
     });
+    let display_size = parameter_sets.iter().find_map(|nal| {
+        if nal_type(nal) == Some(33) {
+            oc_hevc::param::Sps::parse_nal(nal)
+                .ok()
+                .map(|sps| {
+                    let (width, height) = sps.crop_window();
+                    (width, height)
+                })
+        } else {
+            None
+        }
+    });
     Config {
         length_size,
         parameter_sets,
         bit_depth,
+        display_size,
     }
 }
 

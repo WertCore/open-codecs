@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::core::{implement, Error, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, E_POINTER,
-    HMODULE, S_FALSE, S_OK,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, ERROR_FILE_NOT_FOUND,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, E_FAIL, E_NOINTERFACE, E_POINTER, HMODULE, S_FALSE, S_OK,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFTransform, MFMediaType_Video, MFTRegister, MFTUnregister, MFVideoFormat_NV12,
@@ -26,8 +26,9 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
-    HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 use oc_media::Codec;
@@ -39,6 +40,12 @@ static LOCKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Per-user class hive, the fallback when HKEY_CLASSES_ROOT is redirected.
 const USER_CLASSES: &str = "Software\\Classes\\";
+
+/// Media Foundation's per-subtype list of preferred decoder class ids. The
+/// enum flag `MFT_ENUM_FLAG_SORTANDFILTER` (which packaged players such as
+/// the modern Media Player pass) only sees registered transforms that appear
+/// here, so `MFTRegister` alone is not enough for a custom DLL.
+const PREFERRED_KEY: &str = "MediaFoundation\\Transforms\\Preferred";
 
 /// The Media Foundation class id of a codec. Media Foundation and DirectShow
 /// would otherwise collide on the same COM class id, so the marker bytes of
@@ -246,10 +253,18 @@ unsafe fn module_path() -> String {
     String::from_utf16_lossy(&buffer[..length])
 }
 
-unsafe fn write_value(root: HKEY, key: &str, name: &str, text: &str) -> Result<()> {
-    let key_wide = to_wide(key);
+unsafe fn write_value_on(handle: HKEY, name: &str, text: &str) -> Result<()> {
     let name_wide = to_wide(name);
     let data = value_bytes(text);
+    let status = RegSetValueExW(handle, PCWSTR(name_wide.as_ptr()), 0, REG_SZ, Some(&data));
+    if status != ERROR_SUCCESS {
+        return Err(Error::from(E_FAIL));
+    }
+    Ok(())
+}
+
+unsafe fn write_value(root: HKEY, key: &str, name: &str, text: &str) -> Result<()> {
+    let key_wide = to_wide(key);
     let mut handle = HKEY::default();
     let status = RegCreateKeyExW(
         root,
@@ -262,15 +277,151 @@ unsafe fn write_value(root: HKEY, key: &str, name: &str, text: &str) -> Result<(
         &mut handle,
         None,
     );
-    if status.0 != 0 {
+    if status != ERROR_SUCCESS {
         return Err(Error::from(E_FAIL));
     }
-    let status = RegSetValueExW(handle, PCWSTR(name_wide.as_ptr()), 0, REG_SZ, Some(&data));
+    let result = write_value_on(handle, name, text);
     let _ = RegCloseKey(handle);
-    if status.0 != 0 {
+    result
+}
+
+/// Read one string value. `Ok(None)` means the value does not exist; a value
+/// of a non-string type is reported as an empty string so callers checking
+/// for a specific string leave it alone.
+unsafe fn query_value(handle: HKEY, name: &str) -> Result<Option<String>> {
+    let name_wide = to_wide(name);
+    let mut kind = REG_SZ;
+    let mut size = 0u32;
+    let status = RegQueryValueExW(
+        handle,
+        PCWSTR(name_wide.as_ptr()),
+        None,
+        Some(&mut kind),
+        None,
+        Some(&mut size),
+    );
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
         return Err(Error::from(E_FAIL));
     }
-    Ok(())
+    let mut data = vec![0u8; size as usize];
+    let mut written = size;
+    let status = RegQueryValueExW(
+        handle,
+        PCWSTR(name_wide.as_ptr()),
+        None,
+        Some(&mut kind),
+        if data.is_empty() {
+            None
+        } else {
+            Some(data.as_mut_ptr())
+        },
+        Some(&mut written),
+    );
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(Error::from(E_FAIL));
+    }
+    data.truncate(written as usize);
+    if kind != REG_SZ {
+        return Ok(Some(String::new()));
+    }
+    let units: Vec<u16> = data
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let length = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    Ok(Some(String::from_utf16_lossy(&units[..length])))
+}
+
+/// Add a Preferred entry for every subtype that has none. Existing system
+/// choices (for example the inbox H.264 decoder) are left untouched.
+unsafe fn add_preferred(root: HKEY, key: &str, subtypes: &[GUID], clsid: &GUID) -> Result<()> {
+    let key_wide = to_wide(key);
+    let mut handle = HKEY::default();
+    let status = RegCreateKeyExW(
+        root,
+        PCWSTR(key_wide.as_ptr()),
+        0,
+        PCWSTR::null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_READ | KEY_WRITE,
+        None,
+        &mut handle,
+        None,
+    );
+    if status != ERROR_SUCCESS {
+        return Err(Error::from(E_FAIL));
+    }
+    let value = guid_string(clsid);
+    let mut result = Ok(());
+    for subtype in subtypes {
+        let name = guid_string(subtype);
+        match query_value(handle, &name) {
+            Ok(None) => {
+                if let Err(error) = write_value_on(handle, &name, &value) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    let _ = RegCloseKey(handle);
+    result
+}
+
+/// Remove Preferred entries that point at our class id. Values installed by
+/// Windows or another decoder (including one for the same subtype) stay.
+unsafe fn remove_preferred(root: HKEY, key: &str, subtypes: &[GUID], clsid: &GUID) -> Result<()> {
+    let key_wide = to_wide(key);
+    let mut handle = HKEY::default();
+    let status = RegOpenKeyExW(
+        root,
+        PCWSTR(key_wide.as_ptr()),
+        0,
+        KEY_READ | KEY_WRITE,
+        &mut handle,
+    );
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        return Ok(());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(Error::from(E_FAIL));
+    }
+    let ours = guid_string(clsid);
+    let mut result = Ok(());
+    for subtype in subtypes {
+        let name = guid_string(subtype);
+        match query_value(handle, &name) {
+            Ok(Some(text)) if text.eq_ignore_ascii_case(&ours) => {
+                let name_wide = to_wide(&name);
+                let status = RegDeleteValueW(handle, PCWSTR(name_wide.as_ptr()));
+                if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+                    result = Err(Error::from(E_FAIL));
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    let _ = RegCloseKey(handle);
+    result
 }
 
 unsafe fn register_codec(codec: &'static dyn Codec, module: &str) -> Result<()> {
@@ -289,13 +440,17 @@ unsafe fn register_codec(codec: &'static dyn Codec, module: &str) -> Result<()> 
         "ThreadingModel",
         "Both",
     )?;
-    let inputs: Vec<MFT_REGISTER_TYPE_INFO> = codec
+    let subtypes: Vec<GUID> = codec
         .info()
         .fourccs
         .iter()
-        .map(|fourcc| MFT_REGISTER_TYPE_INFO {
+        .map(|&fourcc| media::subtype_of(fourcc))
+        .collect();
+    let inputs: Vec<MFT_REGISTER_TYPE_INFO> = subtypes
+        .iter()
+        .map(|&subtype| MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: media::subtype_of(*fourcc),
+            guidSubtype: subtype,
         })
         .collect();
     let outputs = [
@@ -322,6 +477,15 @@ unsafe fn register_codec(codec: &'static dyn Codec, module: &str) -> Result<()> 
         // half written per-user class behind.
         delete_class_keys(&clsid_key);
         return Err(error);
+    }
+    if codec.info().preferred {
+        if let Err(error) = add_preferred(HKEY_CLASSES_ROOT, PREFERRED_KEY, &subtypes, &clsid) {
+            log_line(&format!("preferred {} failed: {error:?}", codec.info().id));
+            let _ = remove_preferred(HKEY_CLASSES_ROOT, PREFERRED_KEY, &subtypes, &clsid);
+            let _ = MFTUnregister(clsid);
+            delete_class_keys(&clsid_key);
+            return Err(error);
+        }
     }
     log_line(&format!("registered {}", codec.info().id));
     Ok(())
@@ -372,6 +536,21 @@ unsafe fn unregister() -> Result<()> {
                 failure = Some(error);
             }
         }
+        let subtypes: Vec<GUID> = codec
+            .info()
+            .fourccs
+            .iter()
+            .map(|&fourcc| media::subtype_of(fourcc))
+            .collect();
+        if let Err(error) = remove_preferred(HKEY_CLASSES_ROOT, PREFERRED_KEY, &subtypes, &clsid) {
+            log_line(&format!(
+                "unregister preferred {} failed: {error:?}",
+                codec.info().id
+            ));
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
         let key = to_wide(&format!("CLSID\\{}", guid_string(&clsid)));
         let _ = RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()));
         let user_key = to_wide(&format!(
@@ -384,5 +563,116 @@ unsafe fn unregister() -> Result<()> {
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempKey(String);
+
+    impl Drop for TempKey {
+        fn drop(&mut self) {
+            unsafe {
+                let key = to_wide(&self.0);
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()));
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_registration_keeps_existing_and_removes_only_ours() {
+        unsafe {
+            let path = format!("Software\\oc-mft-test-{}", std::process::id());
+            let _cleanup = TempKey(path.clone());
+            let wide_path = to_wide(&path);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide_path.as_ptr()));
+
+            let subtypes = [
+                media::subtype_of(oc_media::fourcc(b"HEVC")),
+                media::subtype_of(oc_media::fourcc(b"hvc1")),
+            ];
+            let clsid = GUID::from_u128(0x7a1c5d0e_9b2f_4a63_ebe8_4f0d3c6a9b84);
+            let ours = guid_string(&clsid);
+            let other = "{11111111-1111-1111-1111-111111111111}";
+            let system = "{62CE7E72-4C71-4D20-B15D-452831A87D9D}";
+            let unrelated = "{00000000-0000-0000-0000-000000000000}";
+
+            // An existing choice for one of our subtypes and an unrelated
+            // entry must both survive registration and unregistration.
+            write_value(HKEY_CURRENT_USER, &path, &guid_string(&subtypes[0]), system).unwrap();
+            write_value(HKEY_CURRENT_USER, &path, unrelated, other).unwrap();
+
+            add_preferred(HKEY_CURRENT_USER, &path, &subtypes, &clsid).unwrap();
+            add_preferred(HKEY_CURRENT_USER, &path, &subtypes, &clsid).unwrap();
+
+            let mut handle = HKEY::default();
+            assert_eq!(
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(wide_path.as_ptr()),
+                    0,
+                    KEY_READ,
+                    &mut handle,
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                query_value(handle, &guid_string(&subtypes[0]))
+                    .unwrap()
+                    .as_deref(),
+                Some(system)
+            );
+            assert_eq!(
+                query_value(handle, &guid_string(&subtypes[1]))
+                    .unwrap()
+                    .as_deref(),
+                Some(ours.as_str())
+            );
+            assert_eq!(
+                query_value(handle, unrelated).unwrap().as_deref(),
+                Some(other)
+            );
+            let _ = RegCloseKey(handle);
+
+            remove_preferred(HKEY_CURRENT_USER, &path, &subtypes, &clsid).unwrap();
+
+            let mut handle = HKEY::default();
+            assert_eq!(
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(wide_path.as_ptr()),
+                    0,
+                    KEY_READ,
+                    &mut handle,
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                query_value(handle, &guid_string(&subtypes[0]))
+                    .unwrap()
+                    .as_deref(),
+                Some(system)
+            );
+            assert!(query_value(handle, &guid_string(&subtypes[1]))
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                query_value(handle, unrelated).unwrap().as_deref(),
+                Some(other)
+            );
+            let _ = RegCloseKey(handle);
+
+            // Repeating the removal and removing from a missing key are no-ops.
+            remove_preferred(HKEY_CURRENT_USER, &path, &subtypes, &clsid).unwrap();
+            remove_preferred(
+                HKEY_CURRENT_USER,
+                "Software\\oc-mft-test-missing",
+                &subtypes,
+                &clsid,
+            )
+            .unwrap();
+        }
     }
 }

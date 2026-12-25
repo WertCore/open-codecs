@@ -21,6 +21,9 @@ static INFO: CodecInfo = CodecInfo {
     ],
     fourccs: &[fourcc(b"vvc1"), fourcc(b"VVC1")],
     extensions: &[".vvc", ".266"],
+    // Intra-only preview: do not make packaged apps prefer it over a
+    // complete system or Store decoder.
+    preferred: false,
 };
 
 pub struct Vvc;
@@ -42,6 +45,7 @@ impl Codec for Vvc {
                 length_size: 4,
                 parameter_sets: Vec::new(),
                 bit_depth: None,
+                display_size: None,
             });
         }
         if oc_vvc::nal::starts_annex_b(extradata) {
@@ -68,6 +72,7 @@ impl Codec for Vvc {
                 length_size: 4,
                 parameter_sets,
                 bit_depth,
+                display_size: None,
             });
         }
         Err("vvcC extradata parsing not implemented; use in-band Annex-B parameter sets".to_string())
