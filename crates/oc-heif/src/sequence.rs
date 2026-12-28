@@ -107,7 +107,7 @@ pub(crate) fn parse(data: &[u8]) -> Result<SequenceFile> {
                 }
             }
             b"trak" => {
-                if let Some(track) = parse_trak(b.payload)? {
+                if let Some(track) = parse_trak(b.payload, data.len())? {
                     seq.tracks.push(track);
                 }
             }
@@ -117,7 +117,12 @@ pub(crate) fn parse(data: &[u8]) -> Result<SequenceFile> {
     Ok(seq)
 }
 
-fn parse_trak(data: &[u8]) -> Result<Option<Track>> {
+fn parse_trak(data: &[u8], file_len: usize) -> Result<Option<Track>> {
+    // Every sample occupies at least one byte of the file, so the sample
+    // count of any table in a track cannot exceed the file length. Bounding
+    // by file_len prevents tiny malformed files from requesting gigabytes
+    // of sample-table entries.
+    let max_samples = file_len.max(1);
     let mut track = Track {
         id: 0,
         handler: [0; 4],
@@ -201,7 +206,7 @@ fn parse_trak(data: &[u8]) -> Result<Option<Track>> {
     else {
         return Ok(Some(track));
     };
-    parse_stbl(stbl, &mut track)?;
+    parse_stbl(stbl, &mut track, max_samples)?;
     if track.width == 0 && track.height == 0 {
         if let Some(e) = track.entries.first() {
             track.width = e.width;
@@ -211,7 +216,7 @@ fn parse_trak(data: &[u8]) -> Result<Option<Track>> {
     Ok(Some(track))
 }
 
-fn parse_stbl(stbl: &[u8], track: &mut Track) -> Result<()> {
+fn parse_stbl(stbl: &[u8], track: &mut Track, max_samples: usize) -> Result<()> {
     let mut sizes: Vec<u32> = Vec::new();
     let mut stsc: Vec<(u32, u32, u32)> = Vec::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
@@ -232,11 +237,11 @@ fn parse_stbl(stbl: &[u8], track: &mut Track) -> Result<()> {
                     return err("stsc box is too short");
                 }
                 let count = read_u32(p, 4)? as usize;
+                if count > (p.len() - 8) / 12 {
+                    return err("stsc entries are truncated");
+                }
                 for i in 0..count {
                     let at = 8 + i * 12;
-                    if at + 12 > p.len() {
-                        return err("stsc entries are truncated");
-                    }
                     stsc.push((read_u32(p, at)?, read_u32(p, at + 4)?, read_u32(p, at + 8)?));
                 }
             }
@@ -246,10 +251,13 @@ fn parse_stbl(stbl: &[u8], track: &mut Track) -> Result<()> {
                 }
                 let fixed = read_u32(p, 4)?;
                 let count = read_u32(p, 8)? as usize;
+                if count > max_samples {
+                    return err("stsz sample count exceeds file size");
+                }
                 if fixed != 0 {
                     sizes = vec![fixed; count];
                 } else {
-                    if p.len() < 12 + count * 4 {
+                    if count > (p.len() - 12) / 4 {
                         return err("stsz sample sizes are truncated");
                     }
                     sizes.reserve(count);
@@ -263,7 +271,7 @@ fn parse_stbl(stbl: &[u8], track: &mut Track) -> Result<()> {
                     return err("stco box is too short");
                 }
                 let count = read_u32(p, 4)? as usize;
-                if p.len() < 8 + count * 4 {
+                if count > (p.len() - 8) / 4 {
                     return err("stco chunk offsets are truncated");
                 }
                 for i in 0..count {
@@ -275,7 +283,7 @@ fn parse_stbl(stbl: &[u8], track: &mut Track) -> Result<()> {
                     return err("co64 box is too short");
                 }
                 let count = read_u32(p, 4)? as usize;
-                if p.len() < 8 + count * 8 {
+                if count > (p.len() - 8) / 8 {
                     return err("co64 chunk offsets are truncated");
                 }
                 for i in 0..count {

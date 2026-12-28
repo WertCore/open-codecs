@@ -1690,6 +1690,8 @@ pub(crate) fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
     // Layout of the 24-byte tail (ISO/IEC 23001-17): sampling_type (u8),
     // interleave_type (u8), block_size (u8), flags (u8), pixel_size (u32),
     // row_align_size (u32), tile_align_size (u32), tile cols/rows minus one.
+    let tile_cols = u32at(t + 16).checked_add(1)?;
+    let tile_rows = u32at(t + 20).checked_add(1)?;
     Some(UncConfig {
         profile,
         comps,
@@ -1700,9 +1702,38 @@ pub(crate) fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
         pixel_size: u32at(t + 4),
         row_align: u32at(t + 8),
         tile_align: u32at(t + 12),
-        tile_cols: u32at(t + 16) + 1,
-        tile_rows: u32at(t + 20) + 1,
+        tile_cols,
+        tile_rows,
     })
+}
+
+/// Validates the `uncC` tile grid against the image dimensions and the
+/// available data, returning (cols, rows, tile_width, tile_height).
+///
+/// A tile grid denser than the image cannot address a distinct pixel
+/// rectangle per tile, and the sub-byte sample case bounds the number
+/// of tiles by eight times the number of available data bytes.
+fn unci_tile_grid(
+    cfg: &UncConfig,
+    w: usize,
+    h: usize,
+    raw_len: usize,
+) -> Result<(usize, usize, usize, usize)> {
+    if w == 0 || h == 0 {
+        return err("unci has zero image dimensions");
+    }
+    let cols = cfg.tile_cols.max(1) as usize;
+    let rows = cfg.tile_rows.max(1) as usize;
+    if cols > w || rows > h {
+        return err("unci tile counts exceed image dimensions");
+    }
+    let tiles = rows
+        .checked_mul(cols)
+        .ok_or_else(|| Error("unci tile grid overflows".into()))?;
+    if tiles > raw_len.saturating_mul(8).min(1 << 20) {
+        return err("unci tile count exceeds available data");
+    }
+    Ok((cols, rows, w.div_ceil(cols), h.div_ceil(rows)))
 }
 
 pub(crate) fn parse_cmpd(payload: &[u8]) -> Vec<u16> {
@@ -1871,6 +1902,7 @@ fn decode_unci_blocks(
     if cfg.comps.iter().any(|c| c.bit_depth == 0 || c.bit_depth > 16) {
         return err("unci block packing supports components up to 16 bits");
     }
+    let (cols, rows, tw, th) = unci_tile_grid(cfg, w, h, raw.len())?;
     let subs = |c: usize| comp_subsampling(cfg, types, c);
     let mut planes: Vec<UncPlane> = cfg
         .comps
@@ -1886,10 +1918,6 @@ fn decode_unci_blocks(
             }
         })
         .collect();
-    let cols = cfg.tile_cols.max(1) as usize;
-    let rows = cfg.tile_rows.max(1) as usize;
-    let tw = w.div_ceil(cols);
-    let th = h.div_ceil(rows);
     let align_up = |v: usize, a: usize| -> usize {
         if a == 0 {
             v
@@ -2071,6 +2099,10 @@ fn decode_unci_layout(
     if cfg.comps.iter().any(|c| c.format != 0) {
         return err("unci component format is not supported");
     }
+    if cfg.interleave == 5 {
+        return err("unci multi-Y packing is not supported");
+    }
+    let (cols, rows, tw, th) = unci_tile_grid(cfg, w, h, raw.len())?;
     let little_endian = cfg.flags & 0x80 != 0;
     let subs = |c: usize| comp_subsampling(cfg, types, c);
     let mut planes: Vec<UncPlane> = cfg
@@ -2088,10 +2120,6 @@ fn decode_unci_layout(
         })
         .collect();
 
-    let cols = cfg.tile_cols.max(1) as usize;
-    let rows = cfg.tile_rows.max(1) as usize;
-    let tw = w.div_ceil(cols);
-    let th = h.div_ceil(rows);
     let mut br = BitReader::new(raw);
 
     // Reads one sample of component `c` into its plane at (cx, cy).
@@ -2163,7 +2191,7 @@ fn decode_unci_layout(
                 }
             }
         }
-        1 | 5 => {
+        1 => {
             // Pixel-interleaved within each tile.
             for &(x0, y0) in &tiles {
                 let tile_start = br.pos;
@@ -2255,6 +2283,7 @@ fn decode_unci_layout(
                 }
             }
         }
+        5 => return err("unci multi-Y packing is not supported"),
         other => {
             return err(format!("unsupported unci interleave type {other}"));
         }

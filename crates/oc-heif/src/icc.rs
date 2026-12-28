@@ -356,6 +356,22 @@ fn mul3(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     out
 }
 
+/// Rejects any profile carrying a device-to-PCS LUT tag. Colour management
+/// engines such as lcms2 prefer `A2B0` over the colorant/TRC tags, so a
+/// profile with both must be rejected by name rather than decoded through
+/// the matrix-shaper path.
+fn reject_lut(profile: &Profile<'_>) -> Result<()> {
+    for tag in [b"A2B0", b"A2B1", b"A2B2"] {
+        if profile.tag(tag).is_some() {
+            return ierr(format!(
+                "LUT-based profiles (A2B0/A2B1/A2B2) are not supported: found {}",
+                String::from_utf8_lossy(tag)
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct RgbTransform {
     shaper_in: [[i32; 256]; 3],
     matrix: [[i32; 3]; 3],
@@ -367,20 +383,14 @@ impl RgbTransform {
         if profile.pcs() != *b"XYZ " {
             return ierr("RGB profile PCS is not XYZ");
         }
-        let has_lut = profile.tag(b"A2B0").is_some() || profile.tag(b"A2B1").is_some()
-            || profile.tag(b"A2B2").is_some();
+        reject_lut(profile)?;
         let (r_xyz, g_xyz, b_xyz) = match (
             profile.tag(b"rXYZ"),
             profile.tag(b"gXYZ"),
             profile.tag(b"bXYZ"),
         ) {
             (Some(r), Some(g), Some(b)) => (r, g, b),
-            _ => {
-                if has_lut {
-                    return ierr("LUT-based RGB profiles (A2B0/A2B1/A2B2) are not supported");
-                }
-                return ierr("RGB profile is missing colorant tags");
-            }
+            _ => return ierr("RGB profile is missing colorant tags"),
         };
         let rx = read_xyz(r_xyz)?;
         let gx = read_xyz(g_xyz)?;
@@ -484,6 +494,7 @@ fn convert_gray(rgb: &mut [u8], profile: &Profile<'_>) -> Result<()> {
     if profile.pcs() != *b"XYZ " {
         return ierr("gray profile PCS is not XYZ");
     }
+    reject_lut(profile)?;
     let trc = read_curve(profile.tag(b"kTRC").ok_or_else(|| {
         Error("ICC profile: gray profile is missing kTRC".into())
     })?)?;
