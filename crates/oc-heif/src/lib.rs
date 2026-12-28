@@ -213,11 +213,29 @@ struct UncConfig {
     interleave: u8,
     block_size: u32,
     flags: u8,
-    pixel_size: u8,
+    pixel_size: u32,
     row_align: u32,
     tile_align: u32,
     tile_cols: u32,
     tile_rows: u32,
+}
+
+impl UncConfig {
+    fn components_little_endian(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+
+    fn block_pad_lsb(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+
+    fn block_little_endian(&self) -> bool {
+        self.flags & 0x20 != 0
+    }
+
+    fn block_reversed(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
 }
 
 /// Generic compression configuration (`cmpC` property).
@@ -1336,14 +1354,17 @@ fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
     }
     let t = 12 + 5 * count;
     let u32at = |o: usize| u32::from_be_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+    // Layout of the 24-byte tail (ISO/IEC 23001-17): sampling_type (u8),
+    // interleave_type (u8), block_size (u8), flags (u8), pixel_size (u32),
+    // row_align_size (u32), tile_align_size (u32), tile cols/rows minus one.
     Some(UncConfig {
         profile,
         comps,
         sampling: payload[t],
         interleave: payload[t + 1],
-        block_size: u32at(t + 2),
-        flags: payload[t + 6],
-        pixel_size: payload[t + 7],
+        block_size: payload[t + 2] as u32,
+        flags: payload[t + 3],
+        pixel_size: u32at(t + 4),
         row_align: u32at(t + 8),
         tile_align: u32at(t + 12),
         tile_cols: u32at(t + 16) + 1,
@@ -1417,6 +1438,7 @@ impl<'a> BitReader<'a> {
 }
 
 /// One decoded uncompressed component plane (native bit depth values).
+#[derive(Debug)]
 struct UncPlane {
     width: usize,
     height: usize,
@@ -1485,6 +1507,222 @@ fn read_unci_sample(
     Ok(v)
 }
 
+/// Block-packed uncompressed layouts (`uncC.block_size > 0`, ISO/IEC 23001-17).
+///
+/// Two forms exist: component interleave packs one component sample into each
+/// `block_size`-byte block (planar within a tile), while pixel interleave packs
+/// all components of one pixel into a single `block_size`-byte block.  The
+/// block byte order is selected by `block_little_endian`; `block_pad_lsb`
+/// places the padding bits below the sample bits; `block_reversed` reverses
+/// the component order inside a pixel block.
+fn decode_unci_blocks(
+    cfg: &UncConfig,
+    types: &[u16],
+    raw: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<Vec<UncPlane>> {
+    let block_size = cfg.block_size as usize;
+    if block_size == 0 || block_size > 8 {
+        return err("unci block_size must be between 1 and 8 bytes");
+    }
+    if cfg.comps.is_empty() {
+        return err("unci has no components");
+    }
+    if cfg.comps.iter().any(|c| c.format != 0) {
+        return err("unci component format is not supported");
+    }
+    if cfg.components_little_endian() {
+        return err("unci block packing with components_little_endian is not supported");
+    }
+    if cfg.comps.iter().any(|c| c.bit_depth == 0 || c.bit_depth > 16) {
+        return err("unci block packing supports components up to 16 bits");
+    }
+    let subs = |c: usize| comp_subsampling(cfg, types, c);
+    let mut planes: Vec<UncPlane> = cfg
+        .comps
+        .iter()
+        .enumerate()
+        .map(|(c, _)| {
+            let (sx, sy) = subs(c);
+            let (pw, ph) = (w.div_ceil(sx), h.div_ceil(sy));
+            UncPlane {
+                width: pw,
+                height: ph,
+                data: vec![0u16; pw * ph],
+            }
+        })
+        .collect();
+    let cols = cfg.tile_cols.max(1) as usize;
+    let rows = cfg.tile_rows.max(1) as usize;
+    let tw = w.div_ceil(cols);
+    let th = h.div_ceil(rows);
+    let align_up = |v: usize, a: usize| -> usize {
+        if a == 0 {
+            v
+        } else {
+            v.div_ceil(a) * a
+        }
+    };
+    let block_bits = (block_size * 8) as u32;
+    let little_endian = cfg.block_little_endian();
+    let read_block = |bytes: &[u8]| -> u64 {
+        let mut value = 0u64;
+        if little_endian {
+            for (i, &byte) in bytes.iter().enumerate() {
+                value |= (byte as u64) << (8 * i);
+            }
+        } else {
+            for &byte in bytes {
+                value = (value << 8) | byte as u64;
+            }
+        }
+        value
+    };
+
+    match cfg.interleave {
+        0 => {
+            // Component interleave: each block holds one sample of one
+            // component; tiles hold the components in sequence.
+            if cfg.sampling != 0 {
+                return err("unci block packing with subsampling is not supported");
+            }
+            if cfg.pixel_size != 0 {
+                return err("unci block component interleave requires pixel_size 0");
+            }
+            for (c, comp) in cfg.comps.iter().enumerate() {
+                if comp.bit_depth > block_bits {
+                    return err(format!(
+                        "unci component {c} bit depth exceeds block_size for block packing"
+                    ));
+                }
+            }
+            let mut pos = 0usize;
+            for tr in 0..rows {
+                for tc in 0..cols {
+                    let (x0, y0) = (tc * tw, tr * th);
+                    let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                    let (tile_w, tile_h) = (x1 - x0, y1 - y0);
+                    let tile_start = pos;
+                    for c in 0..cfg.comps.len() {
+                        let row_bytes = tile_w * block_size;
+                        let stride = align_up(row_bytes, cfg.row_align as usize);
+                        let comp_bytes = stride
+                            .checked_mul(tile_h)
+                            .ok_or_else(|| Error("unci block layout overflows".into()))?;
+                        if pos + comp_bytes > raw.len() {
+                            return err("unci data ends unexpectedly");
+                        }
+                        let depth = cfg.comps[c].bit_depth;
+                        let mask = if depth >= 16 {
+                            0xffffu64
+                        } else {
+                            (1u64 << depth) - 1
+                        };
+                        let shift = if cfg.block_pad_lsb() {
+                            block_bits - depth
+                        } else {
+                            0
+                        };
+                        let pw = planes[c].width;
+                        for ly in 0..tile_h {
+                            let row = pos + ly * stride;
+                            for lx in 0..tile_w {
+                                let at = row + lx * block_size;
+                                let block = read_block(&raw[at..at + block_size]);
+                                planes[c].data[(y0 + ly) * pw + (x0 + lx)] =
+                                    ((block >> shift) & mask) as u16;
+                            }
+                        }
+                        pos += comp_bytes;
+                    }
+                    let used = pos - tile_start;
+                    let aligned = align_up(used, cfg.tile_align as usize);
+                    if tile_start + aligned > raw.len() {
+                        return err("unci data ends unexpectedly");
+                    }
+                    pos = tile_start + aligned;
+                }
+            }
+        }
+        1 => {
+            // Pixel interleave: all components of a pixel share one block.
+            if cfg.sampling != 0 {
+                return err("unci block packing with subsampling is not supported");
+            }
+            if cfg.pixel_size as usize != block_size {
+                return err("unci block pixel interleave requires block_size == pixel_size");
+            }
+            let total_bits: u32 = cfg.comps.iter().map(|c| c.bit_depth).sum();
+            if total_bits > block_bits {
+                return err("unci block packing components exceed block_size");
+            }
+            let n = cfg.comps.len();
+            let mut shifts = vec![0u32; n];
+            if cfg.block_pad_lsb() {
+                let mut bit = block_bits;
+                for i in 0..n {
+                    let idx = if cfg.block_reversed() { i } else { n - 1 - i };
+                    bit -= cfg.comps[idx].bit_depth;
+                    shifts[idx] = bit;
+                }
+            } else {
+                let mut bit = 0u32;
+                for i in 0..n {
+                    let idx = if cfg.block_reversed() { i } else { n - 1 - i };
+                    shifts[idx] = bit;
+                    bit += cfg.comps[idx].bit_depth;
+                }
+            }
+            let mut pos = 0usize;
+            for tr in 0..rows {
+                for tc in 0..cols {
+                    let (x0, y0) = (tc * tw, tr * th);
+                    let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                    let (tile_w, tile_h) = (x1 - x0, y1 - y0);
+                    let row_bytes = tile_w * block_size;
+                    let stride = align_up(row_bytes, cfg.row_align as usize);
+                    let tile_size = align_up(
+                        stride
+                            .checked_mul(tile_h)
+                            .ok_or_else(|| Error("unci block layout overflows".into()))?,
+                        cfg.tile_align as usize,
+                    );
+                    if pos + tile_size > raw.len() {
+                        return err("unci data ends unexpectedly");
+                    }
+                    for ly in 0..tile_h {
+                        let row = pos + ly * stride;
+                        for lx in 0..tile_w {
+                            let at = row + lx * block_size;
+                            let block = read_block(&raw[at..at + block_size]);
+                            for c in 0..n {
+                                let depth = cfg.comps[c].bit_depth;
+                                let mask = if depth >= 16 {
+                                    0xffffu64
+                                } else {
+                                    (1u64 << depth) - 1
+                                };
+                                let value = ((block >> shifts[c]) & mask) as u16;
+                                let pw = planes[c].width;
+                                planes[c].data[(y0 + ly) * pw + (x0 + lx)] = value;
+                            }
+                        }
+                    }
+                    pos += tile_size;
+                }
+            }
+        }
+        5 => return err("unci multi-Y block packing is not supported"),
+        other => {
+            return err(format!(
+                "unsupported unci block packing interleave type {other}"
+            ));
+        }
+    }
+    Ok(planes)
+}
+
 /// Decodes the (already decompressed) uncompressed sample layout into
 /// per-component planes.
 fn decode_unci_layout(
@@ -1495,7 +1733,7 @@ fn decode_unci_layout(
     h: usize,
 ) -> Result<Vec<UncPlane>> {
     if cfg.block_size > 0 {
-        return err("unci block_size is not supported");
+        return decode_unci_blocks(cfg, types, raw, w, h);
     }
     if cfg.comps.iter().any(|c| c.format != 0) {
         return err("unci component format is not supported");
@@ -2972,6 +3210,122 @@ mod tests {
         );
         let error = file.decode_alpha_for(1, 64, 48).unwrap_err();
         assert!(error.0.contains("'zzzz'"), "unexpected error: {error}");
+    }
+
+    fn block_cfg(comps: Vec<UncComp>, interleave: u8, block_size: u32, flags: u8, pixel_size: u32) -> UncConfig {
+        UncConfig {
+            profile: 0,
+            comps,
+            sampling: 0,
+            interleave,
+            block_size,
+            flags,
+            pixel_size,
+            row_align: 0,
+            tile_align: 0,
+            tile_cols: 1,
+            tile_rows: 1,
+        }
+    }
+
+    #[test]
+    fn unc_config_parses_block_packing_fields() {
+        // uncC v0 with 3 8-bit components and block_size=3, flags=0x60
+        // (block_pad_lsb | block_little_endian), pixel_size=3.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&3u32.to_be_bytes());
+        for i in 0..3u16 {
+            payload.extend_from_slice(&i.to_be_bytes());
+            payload.extend_from_slice(&[7, 0, 0]);
+        }
+        payload.extend_from_slice(&[0, 1, 3, 0x60]);
+        payload.extend_from_slice(&3u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        let cfg = parse_unc_config(&payload).expect("parse uncC");
+        assert_eq!(cfg.block_size, 3);
+        assert_eq!(cfg.flags, 0x60);
+        assert_eq!(cfg.pixel_size, 3);
+        assert!(cfg.block_pad_lsb());
+        assert!(cfg.block_little_endian());
+        assert!(!cfg.block_reversed());
+        assert!(!cfg.components_little_endian());
+    }
+
+    #[test]
+    fn block_pixel_interleave_unpacks_components() {
+        // 2x1 RGB8 pixels in 3-byte big-endian blocks.
+        let comps = vec![
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+        ];
+        let cfg = block_cfg(comps, 1, 3, 0, 3);
+        let raw = [1, 2, 3, 4, 5, 6];
+        let planes = decode_unci_layout(&cfg, &[4, 5, 6], &raw, 2, 1).unwrap();
+        assert_eq!(planes[0].data, vec![1, 4]);
+        assert_eq!(planes[1].data, vec![2, 5]);
+        assert_eq!(planes[2].data, vec![3, 6]);
+    }
+
+    #[test]
+    fn block_pixel_pad_lsb_reversed_little_endian() {
+        // RGBA8 little-endian, reversed component order and LSB padding.
+        let comps = vec![
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+        ];
+        let cfg = block_cfg(comps, 1, 4, 0x20 | 0x10 | 0x40, 4);
+        // pad_lsb + reversed puts component 0 in the most significant byte;
+        // little-endian blocks therefore store the components in reverse byte order.
+        let raw = [10, 20, 30, 40, 50, 60, 70, 80];
+        let planes = decode_unci_layout(&cfg, &[4, 5, 6, 7], &raw, 2, 1).unwrap();
+        assert_eq!(planes[0].data, vec![40, 80]);
+        assert_eq!(planes[1].data, vec![30, 70]);
+        assert_eq!(planes[2].data, vec![20, 60]);
+        assert_eq!(planes[3].data, vec![10, 50]);
+    }
+
+    #[test]
+    fn block_component_pack_pads_and_aligns() {
+        // Two 12-bit components in 2-byte blocks, pad_lsb, little endian,
+        // row_align 4 bytes and tile_align 8 bytes.
+        let comps = vec![
+            UncComp { bit_depth: 12, format: 0, align_size: 0 },
+            UncComp { bit_depth: 12, format: 0, align_size: 0 },
+        ];
+        let mut cfg = block_cfg(comps, 0, 2, 0x20 | 0x40, 0);
+        cfg.row_align = 4;
+        cfg.tile_align = 8;
+        // 1x2 image: two rows per component, each row 2 bytes padded to 4.
+        // Values 0x123 and 0x456 (shifted left 4 for pad_lsb).
+        let mut raw = Vec::new();
+        for v in [0x123u16, 0x456] {
+            raw.extend_from_slice(&(v << 4).to_le_bytes());
+            raw.extend_from_slice(&[0, 0]);
+        }
+        // tile_align pads the 8-byte component to 8, then next component follows.
+        for v in [0x789u16, 0xabcu16] {
+            raw.extend_from_slice(&(v << 4).to_le_bytes());
+            raw.extend_from_slice(&[0, 0]);
+        }
+        let planes = decode_unci_layout(&cfg, &[4, 5], &raw, 1, 2).unwrap();
+        assert_eq!(planes[0].data, vec![0x123, 0x456]);
+        assert_eq!(planes[1].data, vec![0x789, 0xabc]);
+    }
+
+    #[test]
+    fn block_packing_rejects_multi_y_by_name() {
+        let comps = vec![UncComp { bit_depth: 8, format: 0, align_size: 0 }];
+        let cfg = block_cfg(comps, 5, 1, 0, 1);
+        let err = decode_unci_layout(&cfg, &[1], &[0], 1, 1).unwrap_err();
+        assert!(err.0.contains("multi-Y block packing"), "{err}");
     }
 
     #[test]
