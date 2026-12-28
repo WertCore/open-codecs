@@ -169,11 +169,16 @@ pub fn parse_slice_header(nal: &[u8], header: NalHeader, params: &ParamSets) -> 
     if slice_type == 3 || slice_type == 4 {
         return Err(Error::Unsupported(if slice_type == 3 { "SP slices" } else { "SI slices" }));
     }
-    if !sps.frame_mbs_only_flag {
-        return Err(Error::Unsupported("field pictures / interlaced slices"));
-    }
     let is_idr = header.nal_unit_type == nal::NAL_SLICE_IDR;
     let frame_num = r.u(sps.log2_max_frame_num_minus4 + 4)?;
+    if !sps.frame_mbs_only_flag {
+        if r.flag()? {
+            return Err(Error::Unsupported("field pictures (field_pic_flag=1)"));
+        }
+        if sps.mb_adaptive_frame_field_flag {
+            return Err(Error::Unsupported("MBAFF frames (mb_adaptive_frame_field_flag=1)"));
+        }
+    }
     let mut idr_pic_id = 0u32;
     if is_idr {
         idr_pic_id = r.ue()?;

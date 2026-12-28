@@ -8,6 +8,8 @@
 //!   cqm=jvt scaling matrices and all partitions; High CAVLC 8x8
 //!   transform; explicit weighted-P fade; 3 slices + constrained intra
 //!   + deblocking offsets; odd 50x34 size with cropping.
+//! - libx264 fake-interlaced (frame pictures in a field-capable
+//!   sequence) and 4:0:0 monochrome (High profile).
 //! - VideoToolbox: High profile with B frames (a second encoder).
 //! - Hand-built I_PCM pictures (x264 never emits I_PCM) in CAVLC and
 //!   CABAC, mixed with Intra_16x16 macroblocks predicting from them.
@@ -28,6 +30,9 @@ fn hash_picture(hash: &mut u64, len: &mut usize, p: &Picture) {
         let row = &p.y.data[(y + p.crop_top) * p.y.width + p.crop_left..][..w];
         fnv(hash, row);
         *len += w;
+    }
+    if p.chroma_format_idc == 0 {
+        return; // 4:0:0: compared against FFmpeg's gray output
     }
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     for plane in [&p.u, &p.v] {
@@ -74,6 +79,8 @@ oracle!(explicit_weighted_fade, "fade_weighted", 46080, 0xb10fd9a11aefed26);
 oracle!(slices_constrained_intra, "slices_cip", 27648, 0xcfa612c1148a2733);
 oracle!(odd_size_cropping, "crop_odd", 12750, 0x7b65800ed30aee5c);
 oracle!(videotoolbox_high_b, "vt_high_b", 46080, 0xc7da53844051a247);
+oracle!(frame_pictures_of_field_capable_sequence, "fake_interlaced", 36864, 0x1db4a0f5b73c3c16);
+oracle!(monochrome_4_0_0, "gray", 18432, 0x44ded3e5fd77cd61);
 oracle!(pcm_cavlc, "pcm_cavlc", 2304, 0x065b5b9621c1624b);
 oracle!(pcm_cabac, "pcm_cabac", 1152, 0xd98b10245943ffed);
 

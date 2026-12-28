@@ -3,7 +3,7 @@
 //! Only the fields the decoder needs are kept. The VUI block is not
 //! retained (timing/HRD do not affect reconstruction). Scaling lists
 //! (7.3.2.1.1.1) are parsed with the fall-back rules of Table 7-2.
-//! Interlaced (field / MBAFF) sequences are rejected by name.
+//! Field pictures and MBAFF frames are rejected per slice by name.
 
 use std::collections::HashMap;
 
@@ -212,11 +212,10 @@ impl Sps {
             return Err(Error::InvalidParameterSet("picture size too large"));
         }
         let frame_mbs_only_flag = r.flag()?;
-        let mb_adaptive = false;
-        if !frame_mbs_only_flag {
-            let _ = r.flag()?;
-            return Err(Error::Unsupported("interlaced sequence (frame_mbs_only_flag=0)"));
-        }
+        // Field-capable sequences are accepted here; field pictures and
+        // MBAFF frames are rejected per slice, so frame pictures of such
+        // sequences (e.g. x264 fake-interlaced) still decode.
+        let mb_adaptive = if !frame_mbs_only_flag { r.flag()? } else { false };
         let direct_8x8 = r.flag()?;
         let frame_cropping_flag = r.flag()?;
         let (mut cl, mut cr, mut ct, mut cb) = (0u32, 0u32, 0u32, 0u32);
