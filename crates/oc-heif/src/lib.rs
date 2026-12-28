@@ -4026,6 +4026,58 @@ mod tests {
         assert!(!meta.has_alpha);
     }
 
+    fn synthetic_mini_explicit(infe: &[u8; 4], config: &[u8; 4]) -> Vec<u8> {
+        let mut b = MiniBits::new();
+        b.u(0, 2); // version
+        b.flag(true); // explicit codec types
+        b.flag(false); // float
+        b.flag(true); // full range
+        b.flag(false); // alpha
+        b.flag(false); // explicit cicp (defaults)
+        b.flag(false); // hdr
+        b.flag(false); // icc
+        b.flag(false); // exif
+        b.flag(false); // xmp
+        b.u(0, 2); // chroma 4:4:4
+        b.u(0, 3); // orientation 1
+        b.flag(false); // large dimensions
+        b.u(63, 7); // width 64
+        b.u(47, 7); // height 48
+        b.flag(false); // 8 bit
+        b.u(u32::from_be_bytes(*infe), 32);
+        b.u(u32::from_be_bytes(*config), 32);
+        b.flag(false); // large codec config
+        b.flag(false); // large item data
+        b.u(3, 3); // main config size
+        b.u(10, 15); // main data size - 1 => 11
+        b.align();
+        b.bytes(b"CFG");
+        b.bytes(b"MAIN-DATA11");
+        b.finish()
+    }
+
+    #[test]
+    fn mini_explicit_codec_types_override_and_validate() {
+        // Explicit hvc1/hev1 with hvcC is accepted under an heic brand.
+        for (infe, expected) in [(*b"hvc1", *b"hvc1"), (*b"hev1", *b"hev1")] {
+            let p = synthetic_mini_explicit(&infe, b"hvcC");
+            let img = mini::parse(&p, 0, u32::from_be_bytes(*b"heic")).unwrap();
+            assert_eq!(img.item_type, expected);
+        }
+        // Unsupported infe_type is rejected by name.
+        let p = synthetic_mini_explicit(b"zzzz", b"hvcC");
+        let err = mini::parse(&p, 0, u32::from_be_bytes(*b"heic")).unwrap_err();
+        assert!(err.contains("infe_type"), "unexpected error: {err}");
+        // infe_type/config_type mismatch is rejected.
+        let p = synthetic_mini_explicit(b"av01", b"hvcC");
+        let err = mini::parse(&p, 0, u32::from_be_bytes(*b"av01")).unwrap_err();
+        assert!(err.contains("config_type"), "unexpected error: {err}");
+        // Conflicting explicit type vs ftyp brand is rejected.
+        let p = synthetic_mini_explicit(b"av01", b"av1C");
+        let err = mini::parse(&p, 0, u32::from_be_bytes(*b"heic")).unwrap_err();
+        assert!(err.contains("conflicting"), "unexpected error: {err}");
+    }
+
     fn unc_payload(
         interleave: u8,
         block_size: u8,
