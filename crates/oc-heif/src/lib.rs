@@ -3305,7 +3305,8 @@ pub(crate) fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
                 if pos + 16 > data.len() {
                     return err("truncated extended box size");
                 }
-                read_u64(data, pos + 8)? as usize
+                usize::try_from(read_u64(data, pos + 8)?)
+                    .map_err(|_| Error("extended box size exceeds address space".into()))?
             }
             v => v as usize,
         };
@@ -3315,15 +3316,18 @@ pub(crate) fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
         if &kind == b"uuid" {
             header += 16;
         }
-        if size < header || pos + size > data.len() {
+        if size < header {
             return err("invalid box size");
         }
+        let Some(end) = pos.checked_add(size).filter(|&end| end <= data.len()) else {
+            return err("invalid box size");
+        };
         out.push(BoxRef {
             kind,
-            payload: &data[pos + header..pos + size],
+            payload: &data[pos + header..end],
             payload_start: base + pos + header,
         });
-        pos += size;
+        pos = end;
     }
     Ok(out)
 }
@@ -4122,5 +4126,20 @@ mod tests {
         let cfg = parse_unc_config(&unc_payload(1, 0, 99, 0)).unwrap();
         let err = decode_unci_layout(&cfg, &[4, 5, 6], &[0u8; 64], 8, 6).unwrap_err();
         assert!(err.0.contains("tile counts"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn boxes_reject_overflowing_extended_size() {
+        let mut data = 16u32.to_be_bytes().to_vec();
+        data.extend_from_slice(b"ftyp");
+        data.extend_from_slice(b"mif1\0\0\0\0");
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"free");
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+        data.extend_from_slice(&[0; 8]);
+        let Err(err) = boxes(&data, 0) else {
+            panic!("overflowing extended box size was accepted");
+        };
+        assert!(err.0.contains("invalid box size"), "unexpected error: {err}");
     }
 }

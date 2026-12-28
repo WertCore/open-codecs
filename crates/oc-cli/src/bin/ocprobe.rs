@@ -149,7 +149,7 @@ fn is_heif_sequence_head(path: &str) -> bool {
     let mut has_moov = false;
     let mut has_meta = false;
     let mut is_msf1 = false;
-    while pos + 8 <= len {
+    while len - pos >= 8 {
         let mut hdr = [0u8; 8];
         if f.read_exact(&mut hdr).is_err() {
             return false;
@@ -159,6 +159,9 @@ fn is_heif_sequence_head(path: &str) -> bool {
         let (header, size) = match size32 {
             0 => (8u64, len - pos),
             1 => {
+                if len - pos < 16 {
+                    return false;
+                }
                 let mut ext = [0u8; 8];
                 if f.read_exact(&mut ext).is_err() {
                     return false;
@@ -167,9 +170,12 @@ fn is_heif_sequence_head(path: &str) -> bool {
             }
             v => (8u64, v),
         };
-        if size < header || pos + size > len {
+        if size < header {
             return false;
         }
+        let Some(end) = pos.checked_add(size).filter(|&end| end <= len) else {
+            return false;
+        };
         match kind {
             b"ftyp" => {
                 let payload_len = size - header;
@@ -190,10 +196,10 @@ fn is_heif_sequence_head(path: &str) -> bool {
             b"meta" | b"mini" => has_meta = true,
             _ => {}
         }
-        if f.seek(SeekFrom::Start(pos + size)).is_err() {
+        if f.seek(SeekFrom::Start(end)).is_err() {
             return false;
         }
-        pos += size;
+        pos = end;
     }
     is_msf1 || (has_moov && !has_meta)
 }
@@ -848,6 +854,17 @@ mod seq_tests {
         data.extend_from_slice(&box_bytes(b"meta", b""));
         data.extend_from_slice(&box_bytes(b"mdat", &[0; 8]));
         let path = write_top_boxes("ocprobe_still_test.heif", &data);
+        assert!(!super::is_heif_sequence_head(&path));
+        std::fs::remove_file(&path).unwrap();
+
+        // An extended box size that overflows the offset must be rejected
+        // cleanly (no debug panic, no wrap-around seek).
+        let mut data = box_bytes(b"ftyp", b"mif1\0\0\0\0mif1");
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"free");
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+        data.extend_from_slice(&[0; 8]);
+        let path = write_top_boxes("ocprobe_ext_overflow_test.heif", &data);
         assert!(!super::is_heif_sequence_head(&path));
         std::fs::remove_file(&path).unwrap();
     }
