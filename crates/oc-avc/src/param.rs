@@ -483,6 +483,18 @@ impl Pps {
         let pic_init_qp = r.se()?;
         let pic_init_qs = r.se()?;
         let chroma_qp_off = r.se()?;
+        if !(-26..=25).contains(&pic_init_qp) || !(-26..=25).contains(&pic_init_qs) {
+            return Err(Error::InvalidParameterSet("pic_init_qp/qs_minus26 out of range"));
+        }
+        if !(-12..=12).contains(&chroma_qp_off) {
+            return Err(Error::InvalidParameterSet("chroma_qp_index_offset out of range"));
+        }
+        if l0 > 31 || l1 > 31 {
+            return Err(Error::InvalidParameterSet("num_ref_idx_default_active_minus1 > 31"));
+        }
+        if weighted_bipred_idc > 2 {
+            return Err(Error::InvalidParameterSet("weighted_bipred_idc > 2"));
+        }
         let deblock_present = r.flag()?;
         let constrained = r.flag()?;
         let redundant = r.flag()?;

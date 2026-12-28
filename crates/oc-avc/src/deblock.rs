@@ -309,10 +309,9 @@ mod tests {
     #[test]
     fn strength_rules() {
         let a = inter([0, 0], 7);
-        let mut intra = MbInfo { slice: 0, intra: true, ..MbInfo::default() };
+        let intra = MbInfo { slice: 0, intra: true, ..MbInfo::default() };
         assert_eq!(boundary_strength(&intra, 3, &a, 0, true), 4);
         assert_eq!(boundary_strength(&intra, 3, &a, 0, false), 3);
-        intra.intra = false;
         let mut coded = inter([0, 0], 7);
         coded.nonzero[0] = true;
         assert_eq!(boundary_strength(&a, 3, &coded, 0, true), 2);

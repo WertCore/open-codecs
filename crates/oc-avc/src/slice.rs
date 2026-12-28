@@ -253,6 +253,12 @@ impl<'a> SliceDecoder<'a> {
         let width_mbs = cur.width_mbs;
         let height_mbs = cur.height_mbs;
         let qp = 26 + pps.pic_init_qp_minus26 + sh.slice_qp_delta;
+        if !(0..=51).contains(&qp) {
+            return Err(Error::Invalid("SliceQPY out of range"));
+        }
+        if sps.chroma_format_idc != cur.sps.chroma_format_idc || sps.width_mbs() != cur.width_mbs || sps.frame_height_mbs() != cur.height_mbs {
+            return Err(Error::Invalid("slice parameter sets do not match the current picture"));
+        }
         let chroma = sps.chroma_format_idc == 1;
         Ok(SliceDecoder {
             cur,

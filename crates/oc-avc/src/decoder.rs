@@ -495,16 +495,21 @@ impl Decoder {
         let mut emitted = None;
         if new_picture {
             emitted = self.finish_current_picture()?;
-            self.start_picture(sh.clone(), sps, pps, is_idr, header.nal_ref_idc)?;
+            self.start_picture(sh.clone(), sps.clone(), pps.clone(), is_idr, header.nal_ref_idc)?;
         }
         let cur = self.current.as_mut().expect("current picture");
+        // Every slice of a picture must describe the same frame geometry;
+        // a parameter set re-sent with different content mid-picture is
+        // rejected rather than decoded against mismatched buffers.
+        if sps.width() != cur.sps.width() || sps.height() != cur.sps.height() || sps.chroma_format_idc != cur.sps.chroma_format_idc {
+            return Err(Error::Invalid("slice SPS geometry differs from the current picture"));
+        }
         let slice_num = cur.slices.len() as u32;
         cur.slices.push(SliceInfo {
             disable_deblocking_filter_idc: sh.disable_deblocking_filter_idc,
             filter_offset_a: sh.slice_alpha_c0_offset_div2 * 2,
             filter_offset_b: sh.slice_beta_offset_div2 * 2,
         });
-        let (sps, pps) = (cur.sps.clone(), cur.pps.clone());
         let refs = self.build_ref_lists(&sh)?;
         let rbsp = ebsp_to_rbsp(&nal[1..]);
         let cur = self.current.as_mut().expect("current picture");
@@ -724,7 +729,13 @@ impl Decoder {
             l.truncate(n);
             for e in l.into_iter() {
                 match e {
-                    Some(e) => out[list].push(RefPic { pic: e.picture.clone(), poc: e.poc, long_term: e.long_term }),
+                    Some(e) => {
+                        let p = &e.picture;
+                        if p.width != cur.picture.width || p.height != cur.picture.height || p.chroma_format_idc != cur.picture.chroma_format_idc {
+                            return Err(Error::Invalid("reference picture geometry differs from the current picture"));
+                        }
+                        out[list].push(RefPic { pic: e.picture.clone(), poc: e.poc, long_term: e.long_term })
+                    }
                     None => break,
                 }
             }
@@ -840,22 +851,28 @@ impl Decoder {
                     _ => {}
                 }
             }
-        } else {
-            // Sliding window (8.2.5.3).
-            let max_refs = cur.sps.max_num_ref_frames.max(1) as usize;
-            let fnum = cur.frame_num;
-            while self.dpb.iter().filter(|e| e.is_ref()).count() >= max_refs {
-                let oldest = self
-                    .dpb
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.short_term)
-                    .min_by_key(|(_, e)| if e.frame_num > fnum { e.frame_num as i32 - max_frame_num as i32 } else { e.frame_num as i32 })
-                    .map(|(i, _)| i);
-                match oldest {
-                    Some(i) => self.dpb[i].short_term = false,
+        }
+        // Sliding window (8.2.5.3) when no adaptive marking was sent. A
+        // conforming stream never overflows after adaptive marking
+        // either; for damaged streams the same eviction (falling back to
+        // the lowest long-term index) keeps the DPB within
+        // max_num_ref_frames instead of growing without bound.
+        let max_refs = cur.sps.max_num_ref_frames.max(1) as usize;
+        let fnum = cur.frame_num;
+        while self.dpb.iter().filter(|e| e.is_ref()).count() >= max_refs {
+            let oldest = self
+                .dpb
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.short_term)
+                .min_by_key(|(_, e)| if e.frame_num > fnum { e.frame_num as i32 - max_frame_num as i32 } else { e.frame_num as i32 })
+                .map(|(i, _)| i);
+            match oldest {
+                Some(i) => self.dpb[i].short_term = false,
+                None => match self.dpb.iter().enumerate().filter(|(_, e)| e.long_term).min_by_key(|(_, e)| e.long_term_frame_idx).map(|(i, _)| i) {
+                    Some(i) => self.dpb[i].long_term = false,
                     None => break,
-                }
+                },
             }
         }
         self.dpb.retain(|e| e.is_ref());
