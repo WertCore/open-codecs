@@ -50,7 +50,7 @@ output proven against reference-oracle decoders.
 | | **Apple ProRes** (frame/slice header parsing plus DC/AC coefficient reconstruction for 4:2:2/4:4:4 without alpha; bit-exact on solid content per profile, dense-content gaps remain — see `tests/prores.ps1` and `docs/details.md`) | `oc-prores` |
 | | **VVC / H.266** (header-only so far: NAL framing, VPS/SPS/PPS + picture/slice header prefixes validated on JVET conformance streams incl. DMVR_B_4, 8b420_A_2, ALF_B_3, RAP_A_1 and IBC_E_1 (`max_sub_layers_minus1=0`); CABAC slice decoding not yet implemented — slices rejected by name, see `tests/vvc.ps1`) | `oc-vvc` |
 | Video encode | **HEVC intra encoder** + MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
-| Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, `mini` | `oc-heif` |
+| Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. `uncC` block packing and Brotli/zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, ICC colour management, `mini` (incl. HDR/gain-map), `msf1` image sequences | `oc-heif` |
 | Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MP3** (MPEG-1/2/2.5 Layer III, bit-exact) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
 | Platform | Shared media types, MP4 + Matroska/WebM containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-media`, `oc-mp4`, `oc-mkv`, `oc-codecs`, `oc-mf`, `oc-dshow` |
 
@@ -65,6 +65,9 @@ cargo build --release
 
 # HEIF/HEIC/AVIF stills → PNG (RGBA when an alpha image is present)
 ./target/release/ocheic photo.heic photo.png
+
+# HEIF image sequence (msf1) → numbered PNGs
+./target/release/ocheic --sequence burst.heic frame.png
 
 # AV1 stream → raw planar YUV
 ./target/release/ocav1decode stream.obu out.yuv

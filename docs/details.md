@@ -52,7 +52,7 @@ These rules are non-negotiable for all current and future codecs.
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
-| HEIF/HEIC still images (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, and compact `mini` (Annex O) images; `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM, built on `oc-hevc`/`oc-av1`; no external codec libraries |
+| HEIF/HEIC still images and sequences (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. `uncC` block packing and Brotli/zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, compact `mini` (Annex O, incl. HDR metadata and gain-map signalling), `msf1` image sequences, ICC matrix/TRC colour management, `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM/raw, built on `oc-hevc`/`oc-av1`; no external codec libraries |
 | Android HEIC viewer (`android/`) | Scaffold: framework-Activity app (`org.opencodecs.heicviewer`) that opens `.heic`/`.heif` via VIEW/SEND/SAF and displays `oc-heif` pixels from a hand-rolled zero-dependency JNI bridge (`oc-heic-jni`, workspace-excluded); Rust core host-tested and Android-target type-checked, APK build requires the Android SDK/NDK (see `android/README.md`) and is not yet done |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres and segmentation; bit exact vs dav1d across the corpus, panic-free on corrupt streams. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu` and MP4 `av01`) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
@@ -306,12 +306,17 @@ channels, 960-frame AAC and the Main/LTP/SSR object types by name rather than
 decoding them incorrectly. Output channel order follows the WAVE mask
 (`FL, FR, FC, LFE, BL, BR, ...`) for the standard 1.0–7.1 layouts.
 
-`oc-heif` reads `hvc1`/`hev1`, `av01` and `unci` items and `grid` collections, applies `irot`,
-`imir` and `clap`, and converts YUV to RGB with spec-correct centre-sited
-bilinear chroma upsampling. Colour comes from the `colr` nclx property when present,
-then the HEVC SPS VUI (matrix and range) for `hvc1`/`hev1` items, and otherwise
-BT.709 for high-definition pictures and BT.601 below that. The PNG encoder
-uses stored deflate blocks, so no compression library is needed.
+`oc-heif` reads `hvc1`/`hev1`, `av01` and `unci` items, `grid` collections,
+`msf1` image sequences, and compact `mini` boxes (including HDR static
+metadata and gain-map signalling). It applies `irot`, `imir` and `clap`,
+decodes `uncC` block packing and RFC 7932 Brotli generic-compressed entities,
+and applies ICC matrix/TRC colour profiles to RGB images. YUV-to-RGB follows
+the ISO/IEC 23008-12 colour conversion pipeline (3:1/9:3:3:1 integer bilinear
+chroma upsampling and nearest-chroma full-range integer coefficients for
+8-bit subsampled content); colour comes from the `colr` nclx property when
+present, then the HEVC SPS VUI (matrix and range) for `hvc1`/`hev1` items,
+and otherwise the default nclx (BT.601, full range). The PNG encoder uses
+stored deflate blocks, so no compression library is needed.
 
 ## Android HEIC viewer
 
@@ -428,12 +433,11 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   FFmpeg 9.1 hevcdec does not consume the chroma QP offset syntax)
 * AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
-* HEIF: brotli generic compression and `uncC` block packing are rejected
-  by name (zlib/deflate entities decode); image sequences (`msf1` tracks)
-  are not read. AVIF, uncompressed (`unci`), `iden` and auxiliary alpha
-  items are decoded.
-  ICC profiles are not applied (nclx matrix/range and the HEVC VUI colour
-  description are honoured); `mini` HDR/gain-map files are rejected by name
+* HEIF: Brotli/zlib/deflate generic compression, `uncC` block packing,
+  `msf1` image sequences, ICC matrix/TRC profiles and `mini` HDR/gain-map
+  signalling are supported; gain-map *application* (tone-mapping the SDR
+  output from the gain map), multi-Y block packing, and LUT-based ICC
+  profiles (A2B0/A2B1/A2B2) are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * Apple ProRes (`oc-prores`): DC/AC
