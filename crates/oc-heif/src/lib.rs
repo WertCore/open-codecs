@@ -13,6 +13,7 @@ use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
 
 mod brotli;
+mod icc;
 mod mini;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -257,6 +258,7 @@ struct ItemProps {
     width: Option<usize>,
     height: Option<usize>,
     color: Color,
+    icc: Option<Vec<u8>>,
     rotation: u8,
     mirror: Option<u8>,
     clap: Option<[u32; 8]>,
@@ -664,6 +666,10 @@ impl<'a> File<'a> {
                             matrix: u16::from_be_bytes([p.payload[8], p.payload[9]]),
                             full_range: p.payload[10] & 0x80 != 0,
                         };
+                    } else if p.payload.len() > 4
+                        && (&p.payload[..4] == b"prof" || &p.payload[..4] == b"rICC")
+                    {
+                        out.icc = Some(p.payload[4..].to_vec());
                     }
                 }
                 b"irot" => {
@@ -766,23 +772,21 @@ impl<'a> File<'a> {
     /// Decodes one coded or derived image item (not the display
     /// transforms, which belong to the primary item).
     fn decode_coded_item(&self, item: &Item, depth: usize) -> Result<Image> {
-        match &item.item_type {
-            b"hvc1" | b"hev1" => {
-                let props = self.item_props(item.id);
-                self.decode_hevc_item(item, &props)
-            }
-            b"grid" => {
-                let props = self.item_props(item.id);
-                self.decode_grid(item, &props)
-            }
-            b"av01" => {
-                let props = self.item_props(item.id);
-                self.decode_av1_item(item, &props)
-            }
-            b"unci" => {
-                let props = self.item_props(item.id);
-                self.decode_unci_item(item, &props)
-            }
+        self.decode_coded_item_inner(item, depth, false)
+    }
+
+    fn decode_coded_item_inner(
+        &self,
+        item: &Item,
+        depth: usize,
+        skip_icc: bool,
+    ) -> Result<Image> {
+        let props = self.item_props(item.id);
+        let image = match &item.item_type {
+            b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
+            b"grid" => self.decode_grid(item, &props)?,
+            b"av01" => self.decode_av1_item(item, &props)?,
+            b"unci" => self.decode_unci_item(item, &props)?,
             b"iden" => {
                 if depth >= 8 {
                     return err("iden reference chain is too deep");
@@ -792,12 +796,25 @@ impl<'a> File<'a> {
                     Error(format!("iden item {} has no dimg reference", item.id))
                 })?;
                 let source = self.item(source_id)?;
-                self.decode_coded_item(source, depth + 1)
+                // The iden item's own colour profile wins over the source's.
+                self.decode_coded_item_inner(source, depth + 1, props.icc.is_some())?
             }
-            other => err(format!(
-                "unsupported HEIF primary item type '{}'",
-                fourcc(other)
-            )),
+            other => {
+                return err(format!(
+                    "unsupported HEIF primary item type '{}'",
+                    fourcc(other)
+                ));
+            }
+        };
+        if skip_icc {
+            return Ok(image);
+        }
+        if let Some(profile) = &props.icc {
+            let mut image = image;
+            icc::convert_rgb(&mut image.rgb, profile)?;
+            Ok(image)
+        } else {
+            Ok(image)
         }
     }
 
@@ -1000,9 +1017,13 @@ impl<'a> File<'a> {
             ));
         }
         let mut decoded = Vec::with_capacity(rows * cols);
+        // A grid item's own ICC profile describes the composed image; tile
+        // profiles must not be applied on top of it (that would transform
+        // twice).  If the grid has no profile, each tile's profile applies.
+        let skip_tile_icc = props.icc.is_some();
         for &tile_id in tiles.iter().take(rows * cols) {
             let tile = self.item(tile_id)?;
-            decoded.push(self.decode_coded_item(tile, 0)?);
+            decoded.push(self.decode_coded_item_inner(tile, 0, skip_tile_icc)?);
         }
         let tile_w = decoded.first().map(|i| i.width).unwrap_or(0);
         let tile_h = decoded.first().map(|i| i.height).unwrap_or(0);
