@@ -63,7 +63,9 @@ builds standalone for Android ABIs without disturbing the desktop
    `…[msf1-sequence]`, `…[icc]`, `…[unsupported-feature]`, or
    `HEIC_INVALID: …` — which the UI maps to a specific explanation
    (brotli generic compression, `uncC` block packing, `mini`
-   HDR/gain-map, `msf1` image sequences, ICC profiles).
+   HDR/gain-map, `msf1` image sequences, ICC profiles). Those features
+   now decode through `oc-heif`; the labels remain as a safety net for
+   malformed files that still mention them.
 5. **Orientation is applied by the decoder** (`irot`/`imir`/`clap`),
    exactly as in the desktop `ocheic` tool. The app must not apply
    EXIF rotation on top (that would double-rotate portrait iPhone
@@ -166,9 +168,11 @@ available via `tests/corpus.ps1` downloads for manual checks.
 ## Known gaps / next steps
 
 - APK build and on-device smoke test (not done yet — no SDK here).
-- `msf1` image sequences are routed to the viewer and rejected with
-  the named `msf1-sequence` message; sequence playback is future work.
-- ICC colour management and `mini` HDR/gain-map images are rejected
-  by name, matching `oc-heif`'s current desktop behaviour.
+- `msf1` image sequences decode the first frame through `decode_rgba`;
+  sequence playback in the viewer is future work.
+- ICC colour management, Brotli generic compression, `uncC` block
+  packing and `mini` HDR/gain-map images are decoded through `oc-heif`'s
+  current support. Gain-map tone mapping is not applied (the main image
+  is shown, matching `ocheic`).
 - Very large photos decode fully into memory (input bytes + RGBA +
   Bitmap); downsampling for the grid case is future work.
