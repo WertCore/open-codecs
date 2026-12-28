@@ -252,6 +252,73 @@ pub fn decode_sequence_file(path: &std::path::Path) -> Result<Vec<Image>> {
     decode_sequence(&data)
 }
 
+/// Description of the gain-map auxiliary image in a `mini` HDR file.
+#[derive(Clone, Debug)]
+pub struct MiniGainMapInfo {
+    pub width: usize,
+    pub height: usize,
+    pub matrix: u16,
+    pub full_range: bool,
+    pub data_size: usize,
+    /// CICP description of the tone-mapped (SDR) target image.
+    pub tmap_primaries: u16,
+    pub tmap_transfer: u16,
+    pub tmap_matrix: u16,
+    pub tmap_full_range: bool,
+    /// Embedded tone-mapped ICC profile, if present.
+    pub tmap_icc: Option<Vec<u8>>,
+    /// Raw gain-map metadata bytes, if present.
+    pub metadata: Vec<u8>,
+}
+
+/// HDR metadata and auxiliary image information from a `mini` box.
+#[derive(Clone, Debug)]
+pub struct MiniMetadata {
+    /// Static HDR metadata property boxes (`clli`, `mdcv`, `cclv`, `amve`,
+    /// `reve`, `ndwt`) associated with the main image.
+    pub hdr_properties: Vec<(String, Vec<u8>)>,
+    pub gain_map: Option<MiniGainMapInfo>,
+    pub has_alpha: bool,
+}
+
+/// Read HDR / gain-map metadata from a compact `mini` HEIF file.
+pub fn mini_metadata(data: &[u8]) -> Result<MiniMetadata> {
+    let boxes = boxes(data, 0)?;
+    let mut minor_version = 0u32;
+    let mut mini_box = None;
+    for b in &boxes {
+        match &b.kind {
+            b"ftyp" if b.payload.len() >= 8 => minor_version = read_u32(&b.payload, 4)?,
+            b"mini" => mini_box = Some((b.payload, b.payload_start)),
+            _ => {}
+        }
+    }
+    let (payload, start) = mini_box.ok_or_else(|| Error("not a mini HEIF file".into()))?;
+    let img = mini::parse(payload, start as u64, minor_version)
+        .map_err(|e| Error(format!("invalid mini box: {e}")))?;
+    Ok(MiniMetadata {
+        hdr_properties: img
+            .hdr_props
+            .into_iter()
+            .map(|(kind, payload)| (String::from_utf8_lossy(&kind).into_owned(), payload))
+            .collect(),
+        gain_map: img.gain_map.map(|gm| MiniGainMapInfo {
+            width: gm.aux.width,
+            height: gm.aux.height,
+            matrix: gm.aux.matrix,
+            full_range: gm.aux.full_range,
+            data_size: gm.aux.data_size,
+            tmap_primaries: gm.tmap_primaries,
+            tmap_transfer: gm.tmap_transfer,
+            tmap_matrix: gm.tmap_matrix,
+            tmap_full_range: gm.tmap_full_range,
+            tmap_icc: gm.tmap_icc,
+            metadata: gm.metadata,
+        }),
+        has_alpha: img.alpha.is_some(),
+    })
+}
+
 fn visual_track(seq: &sequence::SequenceFile) -> Option<&sequence::Track> {
     seq.tracks
         .iter()
@@ -554,7 +621,56 @@ impl<'a> File<'a> {
             payload: colr,
             essential: false,
         });
-        self.assoc.push((1, vec![(true, 1), (false, 2), (false, 3)]));
+        let mut assoc = vec![(true, 1), (false, 2), (false, 3)];
+        if let Some(icc) = img.icc {
+            self.props.push(Property {
+                kind: *b"colr",
+                payload: {
+                    let mut p = Vec::with_capacity(icc.len() + 4);
+                    p.extend_from_slice(b"prof");
+                    p.extend_from_slice(&icc);
+                    p
+                },
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        // EXIF orientation (1..8) as irot/imir properties.
+        let (rot_ccw, mirror): (u8, Option<u8>) = match img.orientation {
+            2 => (0, Some(0)),
+            3 => (2, None),
+            4 => (0, Some(1)),
+            5 => (3, Some(0)),
+            6 => (3, None),
+            7 => (3, Some(1)),
+            8 => (1, None),
+            _ => (0, None),
+        };
+        if rot_ccw != 0 {
+            self.props.push(Property {
+                kind: *b"irot",
+                payload: vec![rot_ccw],
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        if let Some(axis) = mirror {
+            self.props.push(Property {
+                kind: *b"imir",
+                payload: vec![axis],
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        for (kind, payload) in img.hdr_props {
+            self.props.push(Property {
+                kind,
+                payload,
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        self.assoc.push((1, assoc));
         Ok(())
     }
 
@@ -3006,11 +3122,11 @@ fn apply_mirror_rotation(image: Image, rotation: u8, mirror: Option<u8>) -> Imag
         return image;
     }
     let mut current = image;
-    if let Some(axis) = mirror {
-        current = mirror_image(current, axis);
-    }
     for _ in 0..(rotation & 3) {
         current = rotate_ccw(current);
+    }
+    if let Some(axis) = mirror {
+        current = mirror_image(current, axis);
     }
     current
 }
@@ -3704,5 +3820,140 @@ mod tests {
         assert_eq!(at(3, 10), 30);
         assert_eq!(at(4, 6), 40);
         assert_eq!(at(6, 10), 40);
+    }
+
+    /// MSB-first bit writer for constructing synthetic `mini` boxes.
+    struct MiniBits {
+        bits: Vec<u8>,
+        bytes: Vec<u8>,
+    }
+
+    impl MiniBits {
+        fn new() -> Self {
+            MiniBits { bits: Vec::new(), bytes: Vec::new() }
+        }
+        fn u(&mut self, v: u32, n: u32) {
+            for i in (0..n).rev() {
+                self.bits.push(((v >> i) & 1) as u8);
+            }
+        }
+        fn flag(&mut self, v: bool) {
+            self.u(u32::from(v), 1);
+        }
+        fn align(&mut self) {
+            while self.bits.len() % 8 != 0 {
+                self.bits.push(0);
+            }
+        }
+        fn bytes(&mut self, data: &[u8]) {
+            self.align();
+            self.bytes.extend_from_slice(data);
+        }
+        fn finish(self) -> Vec<u8> {
+            let mut bits = self.bits;
+            while bits.len() % 8 != 0 {
+                bits.push(0);
+            }
+            let mut out = Vec::with_capacity(bits.len() / 8 + self.bytes.len());
+            for chunk in bits.chunks(8) {
+                let mut v = 0u8;
+                for &bit in chunk {
+                    v = (v << 1) | bit;
+                }
+                out.push(v);
+            }
+            out.extend_from_slice(&self.bytes);
+            out
+        }
+    }
+
+    fn synthetic_mini_hdr() -> Vec<u8> {
+        let mut b = MiniBits::new();
+        b.u(0, 2); // version
+        b.flag(false); // explicit codec types
+        b.flag(false); // float
+        b.flag(true); // full range
+        b.flag(false); // alpha
+        b.flag(true); // explicit cicp
+        b.flag(true); // hdr
+        b.flag(false); // icc
+        b.flag(false); // exif
+        b.flag(false); // xmp
+        b.u(1, 2); // chroma 4:2:0
+        b.u(0, 3); // orientation 1
+        b.flag(false); // large dimensions
+        b.u(63, 7); // width 64
+        b.u(47, 7); // height 48
+        b.flag(true); b.flag(true); // chroma centered
+        b.flag(false); // 8 bit
+        b.u(1, 8); b.u(13, 8); b.u(6, 8); // CICP
+        b.flag(true); // gainmap
+        b.flag(true); // same dimensions
+        b.u(6, 8); // gainmap matrix
+        b.flag(true); // gainmap full range
+        b.u(1, 2); // gainmap chroma 4:2:0
+        b.flag(true); b.flag(true);
+        b.flag(false); // gainmap not float
+        b.flag(false); // gainmap 8 bit
+        b.flag(false); // no tmap icc
+        b.flag(true); // tmap explicit cicp
+        b.u(1, 8); b.u(13, 8); b.u(6, 8);
+        b.flag(true); // tmap full range
+        // Main HDR metadata: flags then payloads (clli and mdcv).
+        b.flag(true); b.flag(true); b.flag(false);
+        b.flag(false); b.flag(false); b.flag(false);
+        b.u(1000, 16); b.u(400, 16); // clli
+        for (x, y) in [(13250u32, 34500u32), (7500, 3000), (34000, 16000)] {
+            b.u(x, 16); b.u(y, 16);
+        }
+        b.u(15635, 16); b.u(16450, 16);
+        b.u(10000000, 32); b.u(1, 32); // mdcv
+        // Tone-mapped HDR metadata: flags then payloads (clli only).
+        b.flag(true); b.flag(false); b.flag(false);
+        b.flag(false); b.flag(false); b.flag(false);
+        b.u(900, 16); b.u(300, 16); // tmap clli
+        // Chunk sizes: large_metadata (gainmap present), config, data.
+        b.flag(false); // large metadata
+        b.flag(true); // large config
+        b.flag(false); // large item data
+        b.u(4, 10); // gainmap metadata size
+        b.u(7, 15); // gainmap data size
+        b.u(0, 12); // gainmap config reuses main
+        b.u(3, 12); // main config size
+        b.u(10, 15); // main data size - 1 => 11
+        b.align();
+        b.bytes(b"CFG");
+        b.bytes(b"GM01");
+        b.bytes(b"GM-DATA");
+        b.bytes(b"MAIN-DATA11");
+        b.finish()
+    }
+
+    #[test]
+    fn mini_hdr_gainmap_parses_metadata_and_offsets() {
+        let payload = synthetic_mini_hdr();
+        let img = mini::parse(&payload, 100, u32::from_be_bytes(*b"heic")).unwrap();
+        assert_eq!((img.width, img.height), (64, 48));
+        assert_eq!(img.codec_config, b"CFG");
+        assert_eq!(img.data_size, 11);
+        assert_eq!(img.hdr_props.len(), 2);
+        assert_eq!(img.hdr_props[0].0, *b"clli");
+        assert_eq!(img.hdr_props[0].1, vec![0x03, 0xe8, 0x01, 0x90]);
+        assert_eq!(img.hdr_props[1].0, *b"mdcv");
+        assert_eq!(img.hdr_props[1].1.len(), 24);
+        let gm = img.gain_map.unwrap();
+        assert_eq!((gm.aux.width, gm.aux.height), (64, 48));
+        assert_eq!(gm.aux.data_size, 7);
+        assert_eq!(gm.aux.codec_config, b"CFG");
+        assert_eq!(gm.metadata, b"GM01");
+        assert_eq!(gm.tmap_matrix, 6);
+        assert_eq!(gm.tmap_full_range, true);
+        // Main data follows the byte-aligned header and the config/metadata/
+        // gain-map chunks in Annex O order.
+        let main_start = img.data_offset as usize - 100;
+        assert_eq!(&payload[main_start..main_start + 11], b"MAIN-DATA11");
+        assert_eq!(&payload[main_start - 7..main_start], b"GM-DATA");
+        assert_eq!(&payload[main_start - 11..main_start - 7], b"GM01");
+        assert_eq!(&payload[main_start - 14..main_start - 11], b"CFG");
     }
 }
