@@ -12,6 +12,7 @@ use std::fmt;
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
 
+mod brotli;
 mod mini;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -2130,9 +2131,7 @@ fn decompress_entities(raw: &[u8], cmp: &CmpConfig) -> Result<Vec<u8>> {
         let (data, used) = match ct {
             b"zlib" => inflate_zlib(&raw[pos..])?,
             b"defl" => inflate_raw(&raw[pos..])?,
-            b"brot" => {
-                return err("unci brotli compression is not supported");
-            }
+            b"brot" => brotli::decompress(&raw[pos..])?,
             other => {
                 return err(format!(
                     "unsupported unci compression type '{}'",
@@ -3027,6 +3026,7 @@ pub mod png {
         }
     }
 }
+
 
 #[cfg(test)]
 mod tests {
