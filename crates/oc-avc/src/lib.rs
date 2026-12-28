@@ -25,7 +25,9 @@ pub mod param;
 pub mod picture;
 pub mod predict;
 pub mod residual;
+pub mod spec_tables;
 pub mod tables;
+pub mod vlc;
 
 pub use decoder::Decoder;
 pub use error::{Error, Result};
