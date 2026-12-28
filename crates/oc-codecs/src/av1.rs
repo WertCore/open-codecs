@@ -25,6 +25,7 @@ static INFO: CodecInfo = CodecInfo {
     ],
     fourccs: &[fourcc(b"AV01"), fourcc(b"av01")],
     extensions: &[".av1", ".obu"],
+    preferred: true,
 };
 
 pub struct Av1;
@@ -184,6 +185,7 @@ fn empty_config() -> Config {
         length_size: 0,
         parameter_sets: Vec::new(),
         bit_depth: None,
+        display_size: None,
     }
 }
 
@@ -202,6 +204,7 @@ fn config_from_obus(data: &[u8]) -> Option<Config> {
         length_size: 0,
         parameter_sets: vec![unit],
         bit_depth: Some(seq.color.bit_depth),
+        display_size: Some((seq.max_frame_width, seq.max_frame_height)),
     })
 }
 

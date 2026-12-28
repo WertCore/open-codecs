@@ -22,6 +22,9 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"DAVC"),
     ],
     extensions: &[".h264", ".264", ".avc"],
+    // CAVLC subset only: registering it as a preferred system decoder would
+    // take H.264 playback away from a complete system decoder.
+    preferred: false,
 };
 
 pub struct Avc;
@@ -144,10 +147,23 @@ fn config_of(length_size: usize, parameter_sets: Vec<Vec<u8>>) -> Config {
             None
         }
     });
+    let display_size = parameter_sets.iter().find_map(|nal| {
+        if nal_type(nal) == Some(7) {
+            oc_avc::param::Sps::parse_nal(nal)
+                .ok()
+                .map(|sps| {
+                    let (width, height) = sps.visible_size();
+                    (width as u32, height as u32)
+                })
+        } else {
+            None
+        }
+    });
     Config {
         length_size,
         parameter_sets,
         bit_depth,
+        display_size,
     }
 }
 

@@ -298,14 +298,22 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         if dwinputstreamid != 0 {
             return Err(MF_E_INVALIDSTREAMNUMBER.into());
         }
-        if dwtypeindex != 0 {
-            return Err(MF_E_NO_MORE_TYPES.into());
-        }
         let state = self.this.lock();
         if let Some(input_type) = &state.input_type {
+            if dwtypeindex != 0 {
+                return Err(MF_E_NO_MORE_TYPES.into());
+            }
             return Ok(input_type.clone());
         }
-        let media_type = media::partial_video_type(media::input_subtype(self.this.codec))?;
+        // Every compressed subtype the codec advertises is offered in turn.
+        // A container hands the decoder the fourcc from its sample entry
+        // (hvc1, hev1, ...), so offering only the first one leaves the
+        // topology unable to connect.
+        let fourccs = self.this.codec.info().fourccs;
+        let Some(&fourcc) = fourccs.get(dwtypeindex as usize) else {
+            return Err(MF_E_NO_MORE_TYPES.into());
+        };
+        let media_type = media::partial_video_type(media::subtype_of(fourcc))?;
         if !state.parameter_sets.is_empty() {
             let mut annex_b = Vec::new();
             for parameter_set in &state.parameter_sets {
@@ -383,6 +391,18 @@ impl IMFTransform_Impl for DecoderMft_Impl {
             4
         } else {
             config.length_size
+        };
+        // Report the visible (cropped) size when the parameter sets carry it,
+        // so the player negotiates the display size before the first frame.
+        // Players such as Windows Media Player Legacy do not renegotiate on
+        // MF_E_TRANSFORM_STREAM_CHANGE.
+        let (width, height) = match config.display_size {
+            Some((display_width, display_height))
+                if display_width > 0 && display_height > 0 =>
+            {
+                (display_width, display_height)
+            }
+            _ => (width, height),
         };
         state.width = width;
         state.height = height;

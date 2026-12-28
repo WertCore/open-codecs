@@ -27,6 +27,7 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"vp09"),
     ],
     extensions: &[".vp9", ".ivf"],
+    preferred: true,
 };
 
 pub struct Vp9;
@@ -57,6 +58,7 @@ impl Codec for Vp9 {
             length_size: 0,
             parameter_sets: Vec::new(),
             bit_depth,
+            display_size: None,
         })
     }
 

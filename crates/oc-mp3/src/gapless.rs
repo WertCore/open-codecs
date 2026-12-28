@@ -93,6 +93,7 @@ mod tests {
     fn header() -> FrameHeader {
         FrameHeader {
             version: Version::Mpeg1,
+            layer: crate::header::Layer::Layer3,
             bitrate_kbps: 128,
             sample_rate: 44100,
             padding: false,

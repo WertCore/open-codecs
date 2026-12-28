@@ -50,7 +50,7 @@ These rules are non-negotiable for all current and future codecs.
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
-| MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. |
+| MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images and sequences (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. `uncC` block packing and Brotli/zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, compact `mini` (Annex O, incl. HDR metadata and gain-map signalling), `msf1` image sequences, ICC matrix/TRC colour management, `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM/raw, built on `oc-hevc`/`oc-av1`; no external codec libraries |
 | Android HEIC viewer (`android/`) | Scaffold: framework-Activity app (`org.opencodecs.heicviewer`) that opens `.heic`/`.heif` via VIEW/SEND/SAF and displays `oc-heif` pixels from a hand-rolled zero-dependency JNI bridge (`oc-heic-jni`, workspace-excluded); Rust core host-tested and Android-target type-checked, APK build requires the Android SDK/NDK (see `android/README.md`) and is not yet done |
@@ -97,8 +97,8 @@ contents: 93 HEIC/HEIF, 5 AAC/MP4, 2 WAV and 13 real MP3 streams.
 blackbox oracle.  Latest run: **pass=38 reject=90 fail=0** — AAC 14/14 bit
 exact, MP4 audio 2/2 sample-identical to FFmpeg's own decode of the same
 container (3 files, 1 rejected as HE-AAC), WAV 6/6 bit exact, and of the 13 MP3
-streams, 10 are bit exact, 1 is cleanly rejected as MPEG Layer II rather than
-Layer III, 1 corrupt-bitstream stream meets the bounded-error check above, and
+streams, 10 are bit exact, 1 is MPEG Layer II and now decodes (bit-exact to f32
+rounding), 1 corrupt-bitstream stream meets the bounded-error check above, and
 2 are damaged on purpose and decode only up to the point where their frame
 chain breaks.  Most of the HEIC
 files are intentionally malformed conformance samples and are cleanly
@@ -110,7 +110,7 @@ rejected.
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
-crates/oc-mp3    MP3 (MPEG-1/2/2.5 Layer III) decoder, bit exact vs FFmpeg
+crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
 crates/oc-wav    RIFF/WAVE reader and 16-bit PCM writer
 crates/oc-heif   HEIF/HEIC still-image reader (hvc1/grid) with PNG/PPM output
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
@@ -242,9 +242,19 @@ Media Foundation enumerates video decoders from
 
 ```
 powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # self-elevates
-regsvr32 /s target\release\oc_mft.dll # or manually, from an elevated prompt
-regsvr32 /s /u target\release\oc_mft.dll
+regsvr32 /s "%ProgramFiles%\open-codecs\bin\oc_mft.dll" # or manually, elevated
+regsvr32 /s /u "%ProgramFiles%\open-codecs\bin\oc_mft.dll"
 ```
+
+The elevated install copies `oc_mft.dll` into
+`%ProgramFiles%\open-codecs\bin` and registers that copy. The DLL must not
+stay under `%LOCALAPPDATA%`: the modern Media Player runs in an AppContainer,
+which cannot traverse a user profile, so the registered path was unloadable
+even though the registry entry was correct. Program Files grants
+`ALL APPLICATION PACKAGES` read/traverse, and the installer adds explicit
+ACEs for both `S-1-15-2-1` and `S-1-15-2-2`. It also unregisters an older
+user-profile copy before registering the machine-wide one, so the player
+never sees two entries for the same transform.
 
 The transform is registered with `MFTRegister` in the
 `MFT_CATEGORY_VIDEO_DECODER` category, so Media Player, Films & TV, Photos
@@ -259,6 +269,27 @@ Known gaps: the transform is a synchronous software decoder (no D3D11 manager
 or DXVA), it advertises NV12 and P010 only, and its timestamps are
 constant-rate. Applications that require a hardware decoder will still
 reject it.
+
+Windows 11's packaged Media Player needs two registrations to accept a
+stream. WinRT `CodecQuery` classifies a stream by the exact compressed
+subtype of the container's sample entry; MP4 sample entries are lowercase
+(`hvc1`/`hev1`), so `oc-codecs` lists both cases for every codec (HEVC
+registers `HEVC`, `H265`, `HVC1`, `HEV1`, `hevc`, `h265`, `hvc1`, `hev1`).
+Decoding then goes through `MFTEnumEx` with
+`MFT_ENUM_FLAG_SORTANDFILTER` from the AppContainer, which only sees Store
+decoders and transforms listed under
+`HKLM\Software\Classes\MediaFoundation\Transforms\Preferred`. A custom
+`MFTRegister` entry alone is invisible there: the failing player query
+returned `count=0` for HEVC and offered the Store HEVC pack even though the
+transform was registered and trusted; adding `Preferred` values for the HEVC
+subtypes made the player load `oc_mft.dll` and play the file.
+
+`DllRegisterServer` therefore adds a `Preferred` entry for every subtype of
+a codec marked `preferred` in its `CodecInfo` when the subtype has no entry
+yet (existing system choices such as the inbox H.264 decoder are kept), and
+`DllUnregisterServer` removes only values that point at our class id.
+Incomplete AVC (CAVLC subset) and VVC (intra preview) decoders are not
+marked preferred so they never displace a working system or Store decoder.
 
 
 ## Using the decoder
@@ -405,6 +436,23 @@ byte-identical output between the two builds. On the 720p mixed clip
 used for the MC work the effect is larger because it is inter-heavy:
 parse 28.7 ms → 13.8 ms per picture, total 33.5 ms → 18.9 ms.
 
+**Tiles are decoded in parallel.** A 1920x1080 Main-profile file with three
+tile columns (24/24/12 CTBs of 32) and one slice used to decode at 41.0 ms
+per picture (34.5 ms in the parse stage), well past the 33.3 ms budget at
+30 fps. With tiles on separate worker threads, a branchless CABAC kernel,
+size-specialised intra prediction and AVX2 residual/4x4 transform paths, the
+same file decodes at 25.5 ms per picture (19.1 ms parse) on the same box,
+minimum of interleaved runs over the first 120 pictures. The full 477-frame
+decode is byte-identical to the reference output. The entropy streams of
+different tiles are independent (H.265 9.3.1) and prediction never crosses a
+tile boundary (6.4.1 / 8.4.2), so each worker writes only its own tile
+rectangle; those rectangles are stitched into the picture after the join.
+Pictures without tiles, with wavefronts or with several slice segments still
+decode on the calling thread. Transform block ids are offset per tile so the
+deblocking filter cannot mistake two tiles' first blocks for one boundary.
+The per-picture `bins` statistic now sums all tile substreams; earlier builds
+counted only the last one.
+
 Deblocking and SAO are now threaded. Deblocking splits the picture into
 8-luma-row bands and runs two passes (all vertical edges, then all
 horizontal) with `thread::scope` as the barrier, because a horizontal edge
@@ -468,13 +516,16 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   (2/3) vs profile-default (0/1) matrices, both resolved by oracle
   mutation probing
 
-Also missing: a GPU backend. The two remaining hot spots,
-intra angular prediction and 8-tap motion compensation, are AVX2-vectorised
-(intra gated to blocks of 16+ samples where chunk dispatch measured
-neutral-to-slower below that), and on the 4K Main 10 clip below parsing and
+Also missing: a GPU backend. Intra angular prediction is AVX2-vectorised
+from 8x8 blocks up, and 8-tap motion compensation is AVX2-vectorised; on
+4:2:0 8-bit 1080p content with tiles, entropy decoding and reconstruction
+now fit the 30 fps budget. Pictures without tiles decode on one thread, and
+the heaviest picture in a tiled stream (an intra-heavy cut) can still exceed
+the budget under load; a GPU backend or finer-grained parallelism would be
+needed to guarantee every frame. On the 4K Main 10 clip below, parsing and
 reconstruction still dominate the profile (~90 % of the time, mostly CABAC
-entropy work on this clip), so gains there come from the entropy loop
-rather than the filters.
+entropy work), so gains there come from the entropy loop rather than the
+filters.
 
 ## Licence
 
