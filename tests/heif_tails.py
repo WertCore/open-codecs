@@ -248,6 +248,48 @@ def make_mini(path, hvcc, main_data, *, hdr=False, gainmap=False, all_hdr=False,
     open(path, "wb").write(box(b"ftyp", b"mif3" + b"heic" + b"mif3heic") + box(b"mini", bytes(body)))
 
 
+def find_box(data, kind, start=0):
+    pos = start
+    while pos + 8 <= len(data):
+        size = struct.unpack(">I", data[pos:pos + 4])[0]
+        k = data[pos + 4:pos + 8]
+        hdr = 8
+        if size == 0:
+            size = len(data) - pos
+        elif size == 1:
+            if pos + 16 > len(data):
+                return None
+            size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            hdr = 16
+        if size < hdr or pos + size > len(data):
+            return None
+        if k == kind:
+            return pos, hdr, size
+        pos += size
+    return None
+
+
+def no_panic(result):
+    stderr = result.stderr.decode(errors="replace")
+    return "panicked" not in stderr and "stack overflow" not in stderr.lower()
+
+
+def make_malformed_stsz(path):
+    """An msf1 file whose stsz declares 0xFFFFFFFF fixed-size samples."""
+    ftyp = box(b"ftyp", b"msf1" + struct.pack(">I", 0) + b"msf1isom")
+    stsd = box(b"stsd", struct.pack(">I", 0))
+    stsc = box(b"stsc", struct.pack(">IIII", 0, 1, 1, 1))
+    stsz = box(b"stsz", struct.pack(">III", 0, 1, 0xFFFFFFFF))
+    stco = box(b"stco", struct.pack(">II", 1, 0))
+    stbl = box(b"stbl", stsd + stsc + stsz + stco)
+    minf = box(b"minf", stbl)
+    mdhd = box(b"mdhd", b"\0" * 24)
+    hdlr = box(b"hdlr", b"\0" * 24)
+    mdia = box(b"mdia", mdhd + hdlr + minf)
+    moov = box(b"moov", box(b"mvhd", b"\0" * 100) + box(b"trak", mdia))
+    open(path, "wb").write(ftyp + moov + box(b"mdat", b"\0" * 16))
+
+
 def lib_rgb(png_path):
     from PIL import Image
     return Image.open(png_path).convert("RGB").tobytes()
@@ -332,6 +374,52 @@ def main():
             if not f.lower().endswith((".heic", ".heif")) or f in skipped:
                 continue
             compare("corpus/" + f, os.path.join(corpus, f), os.path.join(out, f + ".lib.png"))
+
+        # Exclusions are reported explicitly rather than silently hidden.
+        ex_path = os.path.join(corpus, "example.heic")
+        ex_out = os.path.join(out, "example.our.rgb")
+        ex_lib = os.path.join(out, "example.lib.png")
+        r = run([OUR, ex_path, ex_out])
+        check("corpus/example.heic decodes (known colour gap)", r.returncode == 0)
+        if r.returncode == 0 and os.path.isfile(ex_out):
+            rl = run([HEIFDEC, "--output", ex_lib, ex_path])
+            primary = ex_lib if os.path.isfile(ex_lib) else ex_lib[:-4] + "-1.png"
+            if rl.returncode == 0 and os.path.isfile(primary):
+                a = open(ex_out, "rb").read()
+                b = lib_rgb(primary)
+                d = [abs(x - y) for x, y in zip(a, b)]
+                print(f"KNOWN-GAP corpus/example.heic: {sum(1 for x in d if x)} differing bytes, "
+                      f"max {max(d)} vs heif-dec primary (pre-existing colour conversion gap)")
+        print("KNOWN-GAP corpus/pclr_zero_columns.heic: libheif rejects zero-column pclr")
+        print("KNOWN-GAP corpus/moov_size_zero.heif: covered by the msf1 sequence checks below")
+        print("KNOWN-GAP corpus/rgb_generic_compressed_brotli.heif: checked against its zlib twin above")
+
+        # Malformed uncC fields must produce clean named errors (no panic, no
+        # unbounded allocation).  Patch the uncC tail of a real corpus item.
+        unc_src = os.path.join(corpus, "uncompressed_row_RGB.heif")
+        data = open(unc_src, "rb").read() if os.path.isfile(unc_src) else b""
+        fourcc_at = data.find(b"uncC")
+        if fourcc_at >= 4 and fourcc_at + 8 <= len(data):
+            payload = fourcc_at + 4
+            count = struct.unpack(">I", data[payload + 8:payload + 12])[0]
+            tail = payload + 12 + 5 * count
+            mutations = [
+                ("malformed_unc_multi_y", tail + 1, bytes([5]), "multi-Y"),
+                ("malformed_unc_tile_overflow", tail + 16, struct.pack(">I", 0xFFFFFFFF), None),
+                ("malformed_unc_tile_counts", tail + 16, struct.pack(">I", 0xFFFFFFFE), None),
+            ]
+            for name, at, patch, expected in mutations:
+                bad = bytearray(data)
+                bad[at:at + len(patch)] = patch
+                bad_path = os.path.join(out, name + ".heif")
+                open(bad_path, "wb").write(bad)
+                r = run([OUR, bad_path, os.path.join(out, name + ".rgb")])
+                ok = r.returncode != 0 and no_panic(r) and (
+                    expected is None or expected in r.stderr.decode(errors="replace")
+                )
+                check(name, ok, r.stderr.decode(errors="replace").strip()[:160])
+        else:
+            print("SKIP malformed uncC CLI checks (no uncC corpus fixture)")
     else:
         print("SKIP corpus comparison (corpus or heif-dec not present)")
 
@@ -388,6 +476,31 @@ def main():
                     a = open(os.path.join(out, f"seq_hvc1-{i}.rgb"), "rb").read()
                     ok = ok and a == lib_rgb(lib_png)
             check("msf1/hvc1", ok)
+
+    # Malformed stsz counts must be rejected without a multi-gigabyte
+    # allocation, both in the decoder and in the probe path.
+    PROBE = os.path.join(ROOT, "target", "release", "ocprobe.exe")
+    bad_stsz = os.path.join(out, "malformed_stsz.heif")
+    make_malformed_stsz(bad_stsz)
+    for tool, args in [(OUR, ["--sequence", bad_stsz, os.path.join(out, "bad_stsz.rgb")]),
+                       (PROBE, [bad_stsz])]:
+        try:
+            r = run([tool] + args, timeout=20)
+            ok = r.returncode != 0 and no_panic(r)
+            check("malformed_stsz/" + os.path.basename(tool), ok,
+                  r.stderr.decode(errors="replace").strip()[:160])
+        except subprocess.TimeoutExpired:
+            check("malformed_stsz/" + os.path.basename(tool), False, "timed out")
+
+    # ocprobe must classify msf1 sequences and list their tracks.
+    seq_uncv = os.path.join(SCRATCH, "blockfix", "seq_uncv.heif")
+    if os.path.isfile(seq_uncv) and os.path.isfile(PROBE):
+        r = run([PROBE, seq_uncv])
+        text = r.stdout.decode(errors="replace")
+        ok = (r.returncode == 0 and "=== HEIF SEQUENCE (msf1) ===" in text
+              and "sample entry                 uncv" in text
+              and "frames                       2" in text)
+        check("ocprobe/msf1/uncv", ok, text[:200])
 
     print(f"--- pass {PASS} fail {FAIL}")
     return 0 if FAIL == 0 else 1

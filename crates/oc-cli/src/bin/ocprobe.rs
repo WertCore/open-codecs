@@ -170,7 +170,6 @@ fn is_heif_sequence_head(path: &str) -> bool {
         if size < header || pos + size > len {
             return false;
         }
-        let mut consumed = header;
         match kind {
             b"ftyp" => {
                 let payload_len = size - header;
@@ -185,14 +184,13 @@ fn is_heif_sequence_head(path: &str) -> bool {
                     {
                         is_msf1 = true;
                     }
-                    consumed = size;
                 }
             }
             b"moov" => has_moov = true,
             b"meta" | b"mini" => has_meta = true,
             _ => {}
         }
-        if f.seek(SeekFrom::Start(pos + consumed)).is_err() {
+        if f.seek(SeekFrom::Start(pos + size)).is_err() {
             return false;
         }
         pos += size;
@@ -806,5 +804,51 @@ fn main() {
     if let Err(e) = probe(&path, scan) {
         eprintln!("error: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod seq_tests {
+    fn write_top_boxes(name: &str, data: &[u8]) -> String {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, data).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn detects_late_msf1_brand_and_moov_only() {
+        // Compatible brand past the first 64 bytes must still be found.
+        let mut ftyp = b"mif1\0\0\0\0mif1".to_vec();
+        ftyp.extend_from_slice(&[b'x'; 64]);
+        ftyp.extend_from_slice(b"msf1");
+        let mut data = box_bytes(b"ftyp", &ftyp);
+        data.extend_from_slice(&box_bytes(b"moov", b""));
+        data.extend_from_slice(&box_bytes(b"mdat", &[0; 16]));
+        let path = write_top_boxes("ocprobe_late_msf1_test.heif", &data);
+        assert!(super::is_heif_sequence_head(&path));
+        std::fs::remove_file(&path).unwrap();
+
+        // A moov without meta/mini is classified as a sequence even when no
+        // msf1 brand is present, matching oc_heif::sequence::is_sequence.
+        let mut data = box_bytes(b"ftyp", b"mif1\0\0\0\0mif1");
+        data.extend_from_slice(&box_bytes(b"moov", b""));
+        let path = write_top_boxes("ocprobe_moov_only_test.heif", &data);
+        assert!(super::is_heif_sequence_head(&path));
+        std::fs::remove_file(&path).unwrap();
+
+        // Still HEIF files with meta must not be misclassified.
+        let mut data = box_bytes(b"ftyp", b"mif1\0\0\0\0mif1");
+        data.extend_from_slice(&box_bytes(b"meta", b""));
+        data.extend_from_slice(&box_bytes(b"mdat", &[0; 8]));
+        let path = write_top_boxes("ocprobe_still_test.heif", &data);
+        assert!(!super::is_heif_sequence_head(&path));
+        std::fs::remove_file(&path).unwrap();
     }
 }

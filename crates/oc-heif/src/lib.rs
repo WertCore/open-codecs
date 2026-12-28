@@ -3985,6 +3985,9 @@ mod tests {
         assert_eq!(gm.metadata, b"GM01");
         assert_eq!(gm.tmap_matrix, 6);
         assert_eq!(gm.tmap_full_range, true);
+        assert_eq!(gm.tmap_hdr_props.len(), 1);
+        assert_eq!(gm.tmap_hdr_props[0].0, *b"clli");
+        assert_eq!(gm.tmap_hdr_props[0].1, vec![0x03, 0x84, 0x01, 0x2c]);
         // Main data follows the byte-aligned header and the config/metadata/
         // gain-map chunks in Annex O order.
         let main_start = img.data_offset as usize - 100;
@@ -3992,5 +3995,80 @@ mod tests {
         assert_eq!(&payload[main_start - 7..main_start], b"GM-DATA");
         assert_eq!(&payload[main_start - 11..main_start - 7], b"GM01");
         assert_eq!(&payload[main_start - 14..main_start - 11], b"CFG");
+    }
+
+    #[test]
+    fn mini_metadata_exposes_hdr_and_gain_map_properties() {
+        let payload = synthetic_mini_hdr();
+        let mut file = Vec::new();
+        let mut ftyp = b"mif3heicmif3heic".to_vec();
+        ftyp[4..8].copy_from_slice(b"heic");
+        file.extend_from_slice(&((8 + ftyp.len()) as u32).to_be_bytes());
+        file.extend_from_slice(b"ftyp");
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        file.extend_from_slice(b"mini");
+        file.extend_from_slice(&payload);
+        let meta = mini_metadata(&file).unwrap();
+        assert_eq!(meta.hdr_properties.len(), 2);
+        assert_eq!(meta.hdr_properties[0].0, "clli");
+        assert_eq!(meta.hdr_properties[0].1, vec![0x03, 0xe8, 0x01, 0x90]);
+        assert_eq!(meta.hdr_properties[1].0, "mdcv");
+        let gm = meta.gain_map.unwrap();
+        assert_eq!((gm.width, gm.height), (64, 48));
+        assert_eq!(gm.data_size, 7);
+        assert_eq!(gm.metadata, b"GM01");
+        assert_eq!(gm.tmap_matrix, 6);
+        assert!(gm.tmap_full_range);
+        assert_eq!(gm.tmap_hdr_properties.len(), 1);
+        assert_eq!(gm.tmap_hdr_properties[0].0, "clli");
+        assert_eq!(gm.tmap_hdr_properties[0].1, vec![0x03, 0x84, 0x01, 0x2c]);
+        assert!(!meta.has_alpha);
+    }
+
+    fn unc_payload(
+        interleave: u8,
+        block_size: u8,
+        tile_cols_minus_one: u32,
+        tile_rows_minus_one: u32,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+        p.extend_from_slice(&0u32.to_be_bytes()); // profile
+        p.extend_from_slice(&3u32.to_be_bytes()); // component count
+        for i in 0..3u16 {
+            p.extend_from_slice(&i.to_be_bytes());
+            p.extend_from_slice(&[7, 0, 0]); // 8-bit unsigned, align 0
+        }
+        p.extend_from_slice(&[0, interleave, block_size, 0]);
+        p.extend_from_slice(&0u32.to_be_bytes()); // pixel_size
+        p.extend_from_slice(&0u32.to_be_bytes()); // row_align
+        p.extend_from_slice(&0u32.to_be_bytes()); // tile_align
+        p.extend_from_slice(&tile_cols_minus_one.to_be_bytes());
+        p.extend_from_slice(&tile_rows_minus_one.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn unc_config_rejects_tile_count_overflow() {
+        assert!(parse_unc_config(&unc_payload(1, 0, u32::MAX, 0)).is_none());
+        assert!(parse_unc_config(&unc_payload(1, 0, 0, u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn unci_rejects_multi_y_without_block_packing() {
+        let cfg = parse_unc_config(&unc_payload(5, 0, 0, 0)).unwrap();
+        let err = decode_unci_layout(&cfg, &[4, 5, 6], &[0u8; 64], 8, 6).unwrap_err();
+        assert!(err.0.contains("multi-Y"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unci_rejects_tile_counts_exceeding_dimensions() {
+        let cfg = parse_unc_config(&unc_payload(1, 1, 99, 0)).unwrap();
+        let err = decode_unci_blocks(&cfg, &[4, 5, 6], &[0u8; 64], 8, 6).unwrap_err();
+        assert!(err.0.contains("tile counts"), "unexpected error: {err}");
+        let cfg = parse_unc_config(&unc_payload(1, 0, 99, 0)).unwrap();
+        let err = decode_unci_layout(&cfg, &[4, 5, 6], &[0u8; 64], 8, 6).unwrap_err();
+        assert!(err.0.contains("tile counts"), "unexpected error: {err}");
     }
 }

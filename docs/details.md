@@ -443,7 +443,11 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   output from the gain map) is not implemented: `mini_metadata()` exposes
   the gain-map and tone-mapped metadata, and the main image is decoded
   (matching `heif-dec`'s default). Multi-Y block packing (interleave 5)
-  and LUT-based ICC profiles (A2B0/A2B1/A2B2) are rejected by name
+  and LUT-based ICC profiles (A2B0/A2B1/A2B2) are rejected by name. The
+  corpus `example.heic` still differs from `heif-dec`'s primary output
+  (2,607,675 differing bytes, max 51) due to a pre-existing colour
+  conversion gap; `tests/heif_tails.py` reports this explicitly as a
+  known gap rather than skipping the file
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * Apple ProRes (`oc-prores`): DC/AC

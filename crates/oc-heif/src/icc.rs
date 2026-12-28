@@ -644,6 +644,39 @@ mod tests {
     }
 
     #[test]
+    fn lut_profile_with_colorants_is_rejected_by_name() {
+        // A profile carrying both A2B0 and colorant/TRC tags must still be
+        // rejected: colour management engines prefer the LUT tag.
+        let mut tags = vec![(*b"A2B0", b"mAB \0\0\0\0".to_vec())];
+        tags.extend_from_slice(&[
+            (*b"rXYZ", xyz_tag(SRGB_D50[0][0], SRGB_D50[1][0], SRGB_D50[2][0])),
+            (*b"gXYZ", xyz_tag(SRGB_D50[0][1], SRGB_D50[1][1], SRGB_D50[2][1])),
+            (*b"bXYZ", xyz_tag(SRGB_D50[0][2], SRGB_D50[1][2], SRGB_D50[2][2])),
+            (*b"rTRC", para_srgb()),
+            (*b"gTRC", para_srgb()),
+            (*b"bTRC", para_srgb()),
+        ]);
+        let profile = build_profile(b"RGB ", &tags);
+        let mut rgb = [0u8; 3];
+        let err = convert_rgb(&mut rgb, &profile).unwrap_err();
+        assert!(err.0.contains("LUT-based"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn gray_lut_profile_is_rejected_by_name() {
+        let profile = build_profile(
+            b"GRAY",
+            &[
+                (*b"kTRC", para_srgb()),
+                (*b"A2B0", b"mAB \0\0\0\0".to_vec()),
+            ],
+        );
+        let mut rgb = [0u8; 3];
+        let err = convert_rgb(&mut rgb, &profile).unwrap_err();
+        assert!(err.0.contains("LUT-based"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn malformed_profiles_are_rejected_by_name() {
         let mut rgb = [0u8; 3];
         assert!(convert_rgb(&mut rgb, b"short").unwrap_err().0.contains("ICC profile"));
