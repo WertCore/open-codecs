@@ -15,9 +15,11 @@
 //! unimplemented is ever silently misdecoded.
 
 pub mod bitreader;
+pub mod cabac;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
+pub mod intra;
 pub mod mb;
 pub mod mbinfo;
 pub mod nal;
@@ -27,6 +29,7 @@ pub mod predict;
 pub mod residual;
 pub mod spec_tables;
 pub mod tables;
+pub mod transform;
 pub mod vlc;
 
 pub use decoder::Decoder;
