@@ -1,13 +1,11 @@
 //! Picture storage.
 
-/// One image plane. Samples are kept in 16-bit words so 8-bit streams
-/// share the representation used elsewhere in the workspace; only the
-/// low bits are used for 8-bit content.
+/// One 8-bit image plane.
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub width: usize,
     pub height: usize,
-    pub data: Vec<u16>,
+    pub data: Vec<u8>,
 }
 
 impl Plane {
@@ -16,17 +14,17 @@ impl Plane {
     }
 
     #[inline]
-    pub fn get(&self, x: usize, y: usize) -> u16 {
+    pub fn get(&self, x: usize, y: usize) -> u8 {
         self.data[y * self.width + x]
     }
 
     #[inline]
-    pub fn set(&mut self, x: usize, y: usize, v: u16) {
+    pub fn set(&mut self, x: usize, y: usize, v: u8) {
         self.data[y * self.width + x] = v;
     }
 
     #[inline]
-    pub fn get_clamped(&self, x: isize, y: isize) -> u16 {
+    pub fn get_clamped(&self, x: isize, y: isize) -> u8 {
         let x = x.clamp(0, self.width as isize - 1) as usize;
         let y = y.clamp(0, self.height as isize - 1) as usize;
         self.get(x, y)
@@ -53,19 +51,17 @@ pub struct Picture {
     pub u: Plane,
     pub v: Plane,
     pub poc: i32,
+    /// Decoder-unique identity (reference-picture comparisons).
+    pub id: i32,
     /// Per-MB metadata (filled when the picture completes; needed for
-    /// collocated motion derivation in direct prediction).
+    /// collocated motion in direct prediction).
     pub mb_infos: Vec<crate::mbinfo::MbInfo>,
-    /// POCs of this picture's reference lists (for temporal direct).
-    pub ref_poc_l0: Vec<i32>,
-    pub ref_poc_l1: Vec<i32>,
 }
 
 impl Picture {
     pub fn new(width: usize, height: usize, visible_width: usize, visible_height: usize, bit_depth: u32, chroma_format_idc: u32) -> Picture {
         let (sub_w, sub_h) = Self::subsampling(chroma_format_idc);
-        let cw = width.div_ceil(sub_w);
-        let ch = height.div_ceil(sub_h);
+        let (cw, ch) = if chroma_format_idc == 0 { (0, 0) } else { (width.div_ceil(sub_w), height.div_ceil(sub_h)) };
         Picture {
             width,
             height,
@@ -81,9 +77,8 @@ impl Picture {
             u: Plane::new(cw, ch),
             v: Plane::new(cw, ch),
             poc: 0,
+            id: -1,
             mb_infos: Vec::new(),
-            ref_poc_l0: Vec::new(),
-            ref_poc_l1: Vec::new(),
         }
     }
 

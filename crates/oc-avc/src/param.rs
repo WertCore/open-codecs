@@ -1,9 +1,9 @@
 //! Sequence and picture parameter sets (H.264 7.3.2.1 / 7.3.2.2).
 //!
 //! Only the fields the decoder needs are kept. The VUI block is not
-//! retained (timing/HRD do not affect reconstruction), custom scaling
-//! lists are rejected by name rather than parsed, and interlaced
-//! (field / MBAFF) sequences are rejected by name.
+//! retained (timing/HRD do not affect reconstruction). Scaling lists
+//! (7.3.2.1.1.1) are parsed with the fall-back rules of Table 7-2.
+//! Interlaced (field / MBAFF) sequences are rejected by name.
 
 use std::collections::HashMap;
 
@@ -41,8 +41,13 @@ pub struct Sps {
     pub frame_crop_top_offset: u32,
     pub frame_crop_bottom_offset: u32,
     pub vui_parameters_present_flag: bool,
-    /// SPS extension data present (chromatype-specific blocks we do not use).
     pub seq_scaling_matrix_present_flag: bool,
+    /// VUI bitstream_restriction values, when signalled.
+    pub max_num_reorder_frames: Option<u32>,
+    pub max_dec_frame_buffering: Option<u32>,
+    /// Sequence-level scaling lists in scan order (Flat_16 when absent).
+    pub scaling4: [[u8; 16]; 6],
+    pub scaling8: [[u8; 64]; 6],
 }
 
 impl Sps {
@@ -122,6 +127,8 @@ impl Sps {
         let mut bit_depth_chroma = 8u32;
         let mut qpprime = false;
         let mut seq_scaling_present = false;
+        let mut scaling4 = [[16u8; 16]; 6];
+        let mut scaling8 = [[16u8; 64]; 6];
         let is_high = matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135);
         if is_high {
             chroma_format_idc = r.ue()?;
@@ -141,7 +148,8 @@ impl Sps {
             qpprime = r.flag()?;
             seq_scaling_present = r.flag()?;
             if seq_scaling_present {
-                return Err(Error::Unsupported("SPS seq_scaling_matrix_present (custom scaling lists)"));
+                let count = if chroma_format_idc != 3 { 8 } else { 12 };
+                parse_scaling_matrix(&mut r, count, None, &mut scaling4, &mut scaling8)?;
             }
         }
         let log2_max_frame_num_minus4 = r.ue()?;
@@ -219,6 +227,8 @@ impl Sps {
             cb = r.ue()?;
         }
         let vui = r.flag().unwrap_or(false);
+        // A malformed VUI never affects reconstruction: keep what parsed.
+        let (max_num_reorder_frames, max_dec_frame_buffering) = if vui { parse_vui(&mut r).unwrap_or((None, None)) } else { (None, None) };
         Ok(Sps {
             profile_idc,
             level_idc,
@@ -250,8 +260,172 @@ impl Sps {
             frame_crop_bottom_offset: cb,
             vui_parameters_present_flag: vui,
             seq_scaling_matrix_present_flag: seq_scaling_present,
+            max_num_reorder_frames,
+            max_dec_frame_buffering,
+            scaling4,
+            scaling8,
         })
     }
+
+    /// Pictures that may precede another in decoding order but follow
+    /// it in output order: VUI max_num_reorder_frames when present,
+    /// otherwise the level's MaxDpbFrames (Table A-1), or 0 when POC
+    /// type 2 fixes output order to decoding order.
+    pub fn reorder_depth(&self) -> usize {
+        if self.pic_order_cnt_type == 2 {
+            return 0;
+        }
+        if let Some(n) = self.max_num_reorder_frames {
+            return n.min(16) as usize;
+        }
+        let max_dpb_mbs: u64 = match self.level_idc {
+            9 | 10 => 396,
+            11 => 900,
+            12 | 13 | 20 => 2376,
+            21 => 4752,
+            22 | 30 => 8100,
+            31 => 18000,
+            32 => 20480,
+            40 | 41 => 32768,
+            42 => 34816,
+            50 => 110400,
+            51 | 52 => 184320,
+            _ => 696320,
+        };
+        let frame_mbs = (self.width_mbs() * self.frame_height_mbs()).max(1) as u64;
+        (max_dpb_mbs / frame_mbs).clamp(1, 16) as usize
+    }
+}
+
+fn parse_hrd(r: &mut BitReader) -> Result<()> {
+    let cpb_cnt = r.ue()? + 1;
+    if cpb_cnt > 32 {
+        return Err(Error::InvalidParameterSet("cpb_cnt_minus1 too large"));
+    }
+    r.u(8)?;
+    for _ in 0..cpb_cnt {
+        r.ue()?;
+        r.ue()?;
+        r.u(1)?;
+    }
+    r.u(20)?;
+    Ok(())
+}
+
+/// vui_parameters() (E.1.1): only bitstream_restriction is retained.
+fn parse_vui(r: &mut BitReader) -> Result<(Option<u32>, Option<u32>)> {
+    if r.flag()? {
+        let idc = r.u(8)?;
+        if idc == 255 {
+            r.u(32)?;
+        }
+    }
+    if r.flag()? {
+        r.u(1)?;
+    }
+    if r.flag()? {
+        r.u(4)?;
+        if r.flag()? {
+            r.u(24)?;
+        }
+    }
+    if r.flag()? {
+        r.ue()?;
+        r.ue()?;
+    }
+    if r.flag()? {
+        r.u(32)?;
+        r.u(32)?;
+        r.u(1)?;
+    }
+    let nal_hrd = r.flag()?;
+    if nal_hrd {
+        parse_hrd(r)?;
+    }
+    let vcl_hrd = r.flag()?;
+    if vcl_hrd {
+        parse_hrd(r)?;
+    }
+    if nal_hrd || vcl_hrd {
+        r.u(1)?;
+    }
+    r.u(1)?;
+    if r.flag()? {
+        r.u(1)?;
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+        let reorder = r.ue()?;
+        let buffering = r.ue()?;
+        return Ok((Some(reorder), Some(buffering)));
+    }
+    Ok((None, None))
+}
+
+/// scaling_list() (7.3.2.1.1.1). Returns false when the list signals
+/// useDefaultScalingMatrixFlag.
+fn parse_scaling_list(r: &mut BitReader, list: &mut [u8]) -> Result<bool> {
+    let mut last: i32 = 8;
+    let mut next: i32 = 8;
+    for j in 0..list.len() {
+        if next != 0 {
+            let delta = r.se()?;
+            if !(-128..=127).contains(&delta) {
+                return Err(Error::InvalidParameterSet("delta_scale out of range"));
+            }
+            next = (last + delta + 256) % 256;
+            if j == 0 && next == 0 {
+                return Ok(false);
+            }
+        }
+        list[j] = if next == 0 { last as u8 } else { next as u8 };
+        last = list[j] as i32;
+    }
+    Ok(true)
+}
+
+/// Parse `count` scaling-list slots, applying fall-back rule A (no
+/// sequence lists: `seq` is None) or B (inherit from `seq`) of Table 7-2
+/// to the lists that are not present.
+fn parse_scaling_matrix(
+    r: &mut BitReader,
+    count: usize,
+    seq: Option<(&[[u8; 16]; 6], &[[u8; 64]; 6])>,
+    out4: &mut [[u8; 16]; 6],
+    out8: &mut [[u8; 64]; 6],
+) -> Result<()> {
+    use crate::transform::{DEFAULT_4X4_INTER, DEFAULT_4X4_INTRA, DEFAULT_8X8_INTER, DEFAULT_8X8_INTRA};
+    for i in 0..12 {
+        let present = if i < count { r.flag()? } else { false };
+        if i < 6 {
+            let default = if i < 3 { DEFAULT_4X4_INTRA } else { DEFAULT_4X4_INTER };
+            if present {
+                let mut l = [0u8; 16];
+                out4[i] = if parse_scaling_list(r, &mut l)? { l } else { default };
+            } else {
+                out4[i] = match (i, seq) {
+                    (0 | 3, None) => default,
+                    (0 | 3, Some((s4, _))) => s4[i],
+                    _ => out4[i - 1],
+                };
+            }
+        } else {
+            let k = i - 6; // 0 IntraY, 1 InterY, 2 IntraCb, 3 InterCb, 4 IntraCr, 5 InterCr
+            let default = if k % 2 == 0 { DEFAULT_8X8_INTRA } else { DEFAULT_8X8_INTER };
+            if present {
+                let mut l = [0u8; 64];
+                out8[k] = if parse_scaling_list(r, &mut l)? { l } else { default };
+            } else {
+                out8[k] = match (k, seq) {
+                    (0 | 1, None) => default,
+                    (0 | 1, Some((_, s8))) => s8[k],
+                    _ => out8[k - 2],
+                };
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -274,10 +448,21 @@ pub struct Pps {
     pub transform_8x8_mode_flag: bool,
     pub pic_scaling_list_present_flag: bool,
     pub second_chroma_qp_index_offset: i32,
+    /// Picture-level scaling lists (scan order) after fall-back; only
+    /// meaningful when `pic_scaling_list_present_flag` is set.
+    pub scaling4: [[u8; 16]; 6],
+    pub scaling8: [[u8; 64]; 6],
 }
 
 impl Pps {
+    /// Parse assuming a 4:2:0 SPS that carries no scaling matrix.
     pub fn parse_nal(nal: &[u8]) -> Result<Pps> {
+        Self::parse_with(nal, None)
+    }
+
+    /// Parse against the referenced SPS (needed for the scaling-list
+    /// count and fall-back rule of the PPS extension).
+    pub fn parse_with(nal: &[u8], sps_lookup: Option<&HashMap<u32, Sps>>) -> Result<Pps> {
         if nal.len() < 2 {
             return Err(Error::InvalidParameterSet("PPS too short"));
         }
@@ -301,17 +486,36 @@ impl Pps {
         let deblock_present = r.flag()?;
         let constrained = r.flag()?;
         let redundant = r.flag()?;
-        let (mut t8, mut scaling_present, mut second) = (false, false, 0i32);
+        // second_chroma_qp_index_offset defaults to chroma_qp_index_offset
+        // when the PPS extension is absent (7.4.2.2).
+        let (mut t8, mut scaling_present, mut second) = (false, false, chroma_qp_off);
+        let sps = sps_lookup.and_then(|m| m.get(&sps_id));
+        let mut scaling4 = [[16u8; 16]; 6];
+        let mut scaling8 = [[16u8; 64]; 6];
+        if let Some(sps) = sps {
+            scaling4 = sps.scaling4;
+            scaling8 = sps.scaling8;
+        }
         if r.more_rbsp_data() {
             t8 = r.flag()?;
             scaling_present = r.flag()?;
             if scaling_present {
-                return Err(Error::Unsupported("PPS pic_scaling_list_present (custom scaling lists)"));
+                let chroma_format_idc = sps.map(|s| s.chroma_format_idc).unwrap_or(1);
+                let count = 6 + if chroma_format_idc != 3 { 2 } else { 6 } * t8 as usize;
+                let seq = match sps {
+                    Some(s) if s.seq_scaling_matrix_present_flag => Some((&s.scaling4, &s.scaling8)),
+                    _ => None,
+                };
+                let (s4, s8) = match seq {
+                    Some((a, b)) => (*a, *b),
+                    None => ([[16u8; 16]; 6], [[16u8; 64]; 6]),
+                };
+                parse_scaling_matrix(&mut r, count, seq.map(|_| (&s4, &s8)), &mut scaling4, &mut scaling8)?;
             }
-            // second_chroma_qp_index_offset is present only when
-            // pic_scaling_list_present_flag is set (handled by the
-            // rejection above), so it remains 0 in accepted streams.
-            let _ = &mut second;
+            second = r.se()?;
+            if !(-12..=12).contains(&second) {
+                return Err(Error::InvalidParameterSet("second_chroma_qp_index_offset out of range"));
+            }
         }
         Ok(Pps {
             pps_id,
@@ -332,14 +536,13 @@ impl Pps {
             transform_8x8_mode_flag: t8,
             pic_scaling_list_present_flag: scaling_present,
             second_chroma_qp_index_offset: second,
+            scaling4,
+            scaling8,
         })
     }
 
+    /// Chroma QP offset for component 1 (Cb) or 2 (Cr).
     pub fn chroma_qp_index_offset_for(&self, comp: usize) -> i32 {
-        // comp 2 (Cr) uses the second offset when present; it is only
-        // signalled together with scaling lists (rejected above), so
-        // accepted streams always take the common offset here. Wiring
-        // for chroma residuals lands with those tables.
         if comp == 2 {
             self.second_chroma_qp_index_offset
         } else {

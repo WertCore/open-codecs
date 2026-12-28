@@ -98,7 +98,7 @@ impl FrameDecoder for AvcDecoder {
     }
 }
 
-/// Move the decoder's planes into the neutral frame; no pixel is copied here.
+/// Widen the decoder's 8-bit planes into the neutral 16-bit frame.
 fn frame_of(picture: Picture) -> Frame {
     let Picture {
         visible_width,
@@ -122,7 +122,7 @@ fn frame_of(picture: Picture) -> Frame {
     let plane = |source: oc_avc::picture::Plane| Plane {
         stride: source.width,
         height: source.height,
-        data: source.data,
+        data: source.data.into_iter().map(u16::from).collect(),
     };
     let (u, v) = match chroma {
         Chroma::Monochrome => (None, None),

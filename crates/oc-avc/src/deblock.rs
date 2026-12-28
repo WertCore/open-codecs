@@ -1,426 +1,334 @@
-//! Deblocking filter process (H.264 8.4.5): boundary strength
-//! derivation, luma filtering with the strong (bS=2) extra taps, and
-//! chroma filtering. QP threshold tables (alpha/beta/tc) are the
-//! spec tables indexed by the edge-averaged QP.
+//! Deblocking filter process for progressive frames (H.264 8.7):
+//! macroblocks in raster order, luma then chroma, vertical edges left
+//! to right then horizontal edges top to bottom, boundary strength per
+//! 8.7.2.1 and the bS < 4 / bS = 4 filters of 8.7.2.3 / 8.7.2.4.
 
 use crate::decoder::CurrentPicture;
-use crate::mbinfo::MbInfo;
+use crate::mbinfo::{quad_of, MbInfo};
 
+/// alpha' (Table 8-16) by indexA.
 const ALPHA: [i32; 52] = [
-    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 17, 20, 22, 25, 29, 33, 38, 44, 51, 59, 68, 78, 91, 105,
-    121, 140, 162, 187, 216, 250, 288, 332, 384, 443, 512, 591, 683, 789, 911, 1052, 1215, 1403,
-    1620, 1871, 2160, 2495, 2880, 3327, 3843, 4438, 5124,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36, 40, 45, 50, 56,
+    63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255,
 ];
+/// beta' (Table 8-16) by indexB.
 const BETA: [i32; 52] = [
-    2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 14, 16, 18, 21,
-    24, 28, 32, 37, 43, 50, 58, 67, 77, 89, 103, 119, 137, 158, 183, 211, 244, 282, 325, 376, 434,
-    501, 578,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
 ];
-/// tc for bS=1 by QP.
-const TC1: [i32; 52] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4,
-    4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 8, 8, 8, 9, 9, 10, 10, 11,
-];
-/// tc for bS=2 by QP.
-const TC2: [i32; 52] = [
-    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6,
-    6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 11, 11, 12, 12, 13, 14,
-];
-/// Chroma QP mapping (QPC index -> QP for table lookup).
-const QP_CHROMA: [i32; 52] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 38, 38, 39, 39, 40, 40,
-    41, 42,
+/// t'C0 (Table 8-17) by bS - 1 and indexA.
+const TC0: [[i32; 52]; 3] = [
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4,
+        4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5,
+        6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8,
+        9, 10, 11, 13, 14, 16, 18, 20, 23, 25,
+    ],
 ];
 
-fn clip255(v: i32) -> u16 {
-    v.clamp(0, 255) as u16
-}
-
-fn tc_for(qp: i32, bs: i32) -> i32 {
-    let qp = qp.clamp(0, 51) as usize;
-    match bs {
-        1 => TC1[qp],
-        2 => TC2[qp],
+/// Boundary strength between 4x4 blocks `pb` of `p` and `qb` of `q` (8.7.2.1).
+pub fn boundary_strength(p: &MbInfo, pb: usize, q: &MbInfo, qb: usize, mb_edge: bool) -> u8 {
+    if p.intra || q.intra {
+        return if mb_edge { 4 } else { 3 };
+    }
+    if p.nonzero[pb] || q.nonzero[qb] {
+        return 2;
+    }
+    let motion = |m: &MbInfo, b: usize| -> ([(i32, [i32; 2]); 2], usize) {
+        let qd = quad_of(b);
+        let mut v = [(0, [0, 0]); 2];
+        let mut n = 0;
+        for list in 0..2 {
+            if m.ref_idx[list][qd] >= 0 {
+                v[n] = (m.ref_pic[list][qd], m.mv[list][b]);
+                n += 1;
+            }
+        }
+        (v, n)
+    };
+    let far = |a: [i32; 2], b: [i32; 2]| (a[0] - b[0]).abs() >= 4 || (a[1] - b[1]).abs() >= 4;
+    let (pm, pn) = motion(p, pb);
+    let (qm, qn) = motion(q, qb);
+    if pn != qn {
+        return 1;
+    }
+    match pn {
+        1 => (pm[0].0 != qm[0].0 || far(pm[0].1, qm[0].1)) as u8,
+        2 => {
+            let (p0, p1) = (pm[0], pm[1]);
+            let (q0, q1) = (qm[0], qm[1]);
+            let same = (p0.0 == q0.0 && p1.0 == q1.0) || (p0.0 == q1.0 && p1.0 == q0.0);
+            if !same {
+                return 1;
+            }
+            if p0.0 != p1.0 {
+                // Two different pictures: compare the vectors per picture.
+                let (qa, qb2) = if p0.0 == q0.0 { (q0, q1) } else { (q1, q0) };
+                (far(p0.1, qa.1) || far(p1.1, qb2.1)) as u8
+            } else {
+                // Both vectors reference the same picture.
+                let straight = far(p0.1, q0.1) || far(p1.1, q1.1);
+                let cross = far(p0.1, q1.1) || far(p1.1, q0.1);
+                (straight && cross) as u8
+            }
+        }
         _ => 0,
     }
 }
 
-/// Cell info for deblocking at luma sample (x,y) (4x4 cell granularity).
-#[derive(Clone)]
-struct Cell {
-    intra: bool,
-    coeff: bool,
-    chroma_coeff: bool,
-    qp: i32,
-    mv0: [i32; 2],
-    mv1: [i32; 2],
-    ref0: i8,
-    ref1: i8,
-    used0: bool,
-    used1: bool,
+struct EdgeParams {
+    alpha: i32,
+    beta: i32,
+    index_a: usize,
 }
 
-fn cell_at(cur: &CurrentPicture, x: usize, y: usize) -> Cell {
-    let mb_x = x / 16;
-    let mb_y = y / 16;
-    let idx = mb_y * cur.width_mbs + mb_x;
-    let info: &MbInfo = &cur.mb_infos[idx];
-    let cell = ((y % 16) / 4) * 4 + (x % 16) / 4;
-    Cell {
-        intra: info.intra,
-        coeff: info.coeff_luma[cell],
-        chroma_coeff: info.coeff_chroma[cell],
-        qp: info.qp,
-        mv0: info.motion[cell].mv0,
-        mv1: info.motion[cell].mv1,
-        ref0: info.motion[cell].ref0,
-        ref1: info.motion[cell].ref1,
-        used0: info.motion[cell].used0,
-        used1: info.motion[cell].used1,
-    }
+fn params(qp_av: i32, off_a: i32, off_b: i32) -> EdgeParams {
+    let index_a = (qp_av + off_a).clamp(0, 51) as usize;
+    let index_b = (qp_av + off_b).clamp(0, 51) as usize;
+    EdgeParams { alpha: ALPHA[index_a], beta: BETA[index_b], index_a }
 }
 
-fn motion_diff(p: &Cell, q: &Cell) -> bool {
-    // Spec boundary-strength motion test: a difference of at least one
-    // luma sample (4 quarter-pels) in either component, or a different
-    // reference index, for a list used by both blocks.
-    if p.used0 && q.used0
-        && (p.ref0 != q.ref0 || (p.mv0[0] - q.mv0[0]).abs() >= 4 || (p.mv0[1] - q.mv0[1]).abs() >= 4)
-    {
-        return true;
-    }
-    if p.used1 && q.used1
-        && (p.ref1 != q.ref1 || (p.mv1[0] - q.mv1[0]).abs() >= 4 || (p.mv1[1] - q.mv1[1]).abs() >= 4)
-    {
-        return true;
-    }
-    false
-}
-
-fn boundary_strength(p: &Cell, q: &Cell) -> i32 {
-    if p.intra || q.intra {
-        2
-    } else if p.coeff || q.coeff {
-        2
-    } else if motion_diff(p, q) {
-        1
-    } else {
-        0
-    }
-}
-
-fn chroma_boundary_strength(p: &Cell, q: &Cell) -> i32 {
-    if p.intra || q.intra {
-        2
-    } else if p.chroma_coeff || q.chroma_coeff {
-        2
-    } else if motion_diff(p, q) {
-        1
-    } else {
-        0
-    }
-}
-
-/// Filter one luma edge segment. p[0..3] are samples ending at the edge
-/// (p[3] adjacent? No: samples are [p3,p2,p1,p0] with p0 adjacent to
-/// edge) -- here caller passes arrays indexed [3,2,1,0] reversed:
-/// we use explicit indices: pp[i] for i in0..3 where pp[3]=p0 (adjacent),
-/// pp[2]=p1, pp[1]=p2, pp[0]=p3; qq[0]=q0 adjacent, qq[1]=q1, qq[2]=q2.
-fn filter_luma_segment(
-    pp: &mut [i32; 4],
-    qq: &mut [i32; 4],
-    qp_edge: i32,
-    bs: i32,
-    alpha_off: i32,
-    beta_off: i32,
-) {
-    if bs == 0 {
+/// Filter one line of luma samples across an edge. `s` holds the
+/// samples at offsets -4..4 from the edge via `idx(i)`.
+#[inline]
+fn filter_luma(s: &mut [u8], at: impl Fn(isize) -> usize, bs: u8, e: &EdgeParams) {
+    let p = |i: isize| s[at(-1 - i)] as i32;
+    let q = |i: isize| s[at(i)] as i32;
+    let (p0, p1, p2, q0, q1, q2) = (p(0), p(1), p(2), q(0), q(1), q(2));
+    if !((p0 - q0).abs() < e.alpha && (p1 - p0).abs() < e.beta && (q1 - q0).abs() < e.beta) {
         return;
     }
-    let qp_idx = qp_edge.clamp(0, 51) as usize;
-    let alpha = ALPHA[qp_idx] + (alpha_off << 1);
-    let beta = BETA[qp_idx] + (beta_off << 1);
-    let tc = tc_for(qp_edge, bs);
-    let (p0, p1, p2) = (pp[3], pp[2], pp[1]);
-    let (q0, q1, q2) = (qq[0], qq[1], qq[2]);
-    // Joint activity condition (8.4.5.4): all three thresholds must
-    // hold before either edge sample is modified. A single delta0 is
-    // applied +delta0 to p0 and -delta0 to q0 (not two independent
-    // deltas). Strong (bS=2) taps are direct 4-tap averages of the
-    // original samples, assigned without tc clamping:
-    //   p1' = (p2 + p1 + p0 + q0 + 2) >> 2
-    //   q1' = (q2 + q1 + q0 + p0 + 2) >> 2
-    // Both forms preserve constant pictures exactly.
-    if (p0 - q0).abs() < alpha && (p1 - p0).abs() < beta && (q1 - q0).abs() < beta {
-        let delta0 = (((q0 - p0) * 4 + (p1 - q1) + 4) >> 4).clamp(-tc, tc);
-        pp[3] = p0 + delta0;
-        qq[0] = q0 - delta0;
-        if bs == 2 {
-            pp[2] = (p2 + p1 + p0 + q0 + 2) >> 2;
-            qq[1] = (q2 + q1 + q0 + p0 + 2) >> 2;
+    let ap = (p2 - p0).abs();
+    let aq = (q2 - q0).abs();
+    if bs < 4 {
+        let tc0 = TC0[bs as usize - 1][e.index_a];
+        let tc = tc0 + (ap < e.beta) as i32 + (aq < e.beta) as i32;
+        let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
+        s[at(-1)] = (p0 + delta).clamp(0, 255) as u8;
+        s[at(0)] = (q0 - delta).clamp(0, 255) as u8;
+        if ap < e.beta {
+            s[at(-2)] = (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
         }
+        if aq < e.beta {
+            s[at(1)] = (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+        }
+    } else {
+        let p3 = p(3);
+        let q3 = q(3);
+        let strong = (p0 - q0).abs() < ((e.alpha >> 2) + 2);
+        if ap < e.beta && strong {
+            s[at(-1)] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
+            s[at(-2)] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
+            s[at(-3)] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+        } else {
+            s[at(-1)] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+        }
+        if aq < e.beta && strong {
+            s[at(0)] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
+            s[at(1)] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
+            s[at(2)] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+        } else {
+            s[at(0)] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+        }
+    }
+}
+
+#[inline]
+fn filter_chroma(s: &mut [u8], at: impl Fn(isize) -> usize, bs: u8, e: &EdgeParams) {
+    let (p0, p1, q0, q1) = (s[at(-1)] as i32, s[at(-2)] as i32, s[at(0)] as i32, s[at(1)] as i32);
+    if !((p0 - q0).abs() < e.alpha && (p1 - p0).abs() < e.beta && (q1 - q0).abs() < e.beta) {
+        return;
+    }
+    if bs < 4 {
+        let tc = TC0[bs as usize - 1][e.index_a] + 1;
+        let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
+        s[at(-1)] = (p0 + delta).clamp(0, 255) as u8;
+        s[at(0)] = (q0 - delta).clamp(0, 255) as u8;
+    } else {
+        s[at(-1)] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+        s[at(0)] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
     }
 }
 
 pub fn deblock_picture(cur: &mut CurrentPicture) {
-    let sh = &cur.first_slice;
-    if sh.disable_deblocking_filter_idc == 1 {
-        return;
-    }
-    // idc==2 disables filtering only at macroblock boundaries.
-    let disable_mb_edges = sh.disable_deblocking_filter_idc == 2;
-    let width = cur.picture.width;
-    let height = cur.picture.height;
-    let alpha_off = sh.slice_alpha_c0_offset_div2;
-    let beta_off = sh.slice_beta_offset_div2;
-    let chroma_qp_off = cur.pps.chroma_qp_index_offset;
-
-    // Vertical edges.
-    let mut ex = 4usize;
-    while ex < width {
-        if disable_mb_edges && ex % 16 == 0 {
-            ex += 4;
-            continue;
-        }
-        let mut y0 = 0usize;
-        while y0 < height {
-            // p cell at (ex-1, y0), q cell at (ex, y0)
-            let pc = cell_at(cur, ex - 1, y0);
-            let qc = cell_at(cur, ex, y0);
-            let bs = boundary_strength(&pc, &qc);
-            if bs > 0 {
-                let qp_edge = (pc.qp + qc.qp + 1) >> 1;
-                // Gather per-row (4 rows in segment): filter each row's
-                // 1-D edge independently.
-                for row in 0..4usize {
-                    let yy = y0 + row;
-                    if yy >= height {
-                        break;
-                    }
-                    let mut p4 = [0i32; 4];
-                    let mut q4 = [0i32; 4];
-                    for i in 0..4 {
-                        // p4[3]=p0 at ex-1, p4[2]=p1 at ex-2, p4[1]=p2 at ex-3
-                        p4[3 - i] = if ex - 1 - i < width {
-                            cur.picture.y.get(ex - 1 - i, yy) as i32
-                        } else {
-                            0
-                        };
-                        q4[i] = if ex + i < width {
-                            cur.picture.y.get(ex + i, yy) as i32
-                        } else {
-                            0
-                        };
-                    }
-                    if ex >= 4 {
-                        filter_luma_segment(&mut p4, &mut q4, qp_edge, bs, alpha_off, beta_off);
-                        for i in 0..4 {
-                            if ex - 1 - i < width {
-                                cur.picture.y.set(ex - 1 - i, yy, clip255(p4[3 - i]));
-                            }
-                            if ex + i < width {
-                                cur.picture.y.set(ex + i, yy, clip255(q4[i]));
-                            }
-                        }
-                    }
-                }
-            }
-            y0 += 4;
-        }
-        ex += 4;
-    }
-
-    // Horizontal edges.
-    let mut ey = 4usize;
-    while ey < height {
-        if disable_mb_edges && ey % 16 == 0 {
-            ey += 4;
-            continue;
-        }
-        let mut x0 = 0usize;
-        while x0 < width {
-            let pc = cell_at(cur, x0, ey - 1);
-            let qc = cell_at(cur, x0, ey);
-            let bs = boundary_strength(&pc, &qc);
-            if bs > 0 {
-                let qp_edge = (pc.qp + qc.qp + 1) >> 1;
-                for col in 0..4usize {
-                    let xx = x0 + col;
-                    if xx >= width {
-                        break;
-                    }
-                    let mut p4 = [0i32; 4];
-                    let mut q4 = [0i32; 4];
-                    for i in 0..4 {
-                        p4[3 - i] = cur.picture.y.get(xx, ey - 1 - i) as i32;
-                        q4[i] = if ey + i < height {
-                            cur.picture.y.get(xx, ey + i) as i32
-                        } else {
-                            0
-                        };
-                    }
-                    filter_luma_segment(&mut p4, &mut q4, qp_edge, bs, alpha_off, beta_off);
-                    for i in 0..4 {
-                        cur.picture.y.set(xx, ey - 1 - i, clip255(p4[3 - i]));
-                        if ey + i < height {
-                            cur.picture.y.set(xx, ey + i, clip255(q4[i]));
-                        }
-                    }
-                }
-            }
-            x0 += 4;
-        }
-        ey += 4;
-    }
-
-    // Chroma edges (4:2:0: vertical edges at luma x multiples of 8,
-    // horizontal at luma y multiples of 8). Only p0/q0 samples are
-    // adjusted, with the chroma delta formula.
-    if cur.sps.chroma_format_idc == 1 {
-        let cw = cur.picture.u.width;
-        let ch = cur.picture.u.height;
-        let chroma_qp_of = |qp: i32| -> i32 {
-            let qpc = (qp + chroma_qp_off).clamp(0, 51) as usize;
-            QP_CHROMA[qpc]
-        };
-        // Vertical chroma edges.
-        let mut cx = 8usize;
-        while cx < cw * 2 {
-            if disable_mb_edges && cx % 16 == 0 {
-                cx += 8;
+    let w = cur.width_mbs;
+    let h = cur.height_mbs;
+    let chroma = cur.sps.chroma_format_idc == 1;
+    let infos = &cur.mb_infos;
+    let pic = &mut cur.picture;
+    let ys = pic.y.width;
+    let cs = pic.u.width;
+    for my in 0..h {
+        for mx in 0..w {
+            let addr = my * w + mx;
+            let q = &infos[addr];
+            if !q.decoded() {
                 continue;
             }
-            let mut cy = 0usize;
-            while cy < ch {
-                // Adjacent luma cells: (cx-1, cy*2) and (cx, cy*2)
-                let pc = cell_at(cur, cx - 1, cy * 2);
-                let qc = cell_at(cur, cx, cy * 2);
-                let bs = chroma_boundary_strength(&pc, &qc);
-                if bs > 0 {
-                    let qpc_edge = (chroma_qp_of(pc.qp) + chroma_qp_of(qc.qp) + 1) >> 1;
-                    let qp_idx = qpc_edge.clamp(0, 51) as usize;
-                    let alpha = ALPHA[qp_idx] + (alpha_off << 1);
-                    let tc = tc_for(qpc_edge, bs);
-                    for comp in 1..3usize {
-                        let p0 = cur.picture.plane(comp).get(cx / 2 - 1, cy) as i32;
-                        let q0 = cur.picture.plane(comp).get(cx / 2, cy) as i32;
-                        if (p0 - q0).abs() < alpha {
-                            let dp = (((q0 - p0) * 3 + 2) >> 2).clamp(-tc, tc);
-                            let dq = (((p0 - q0) * 3 + 2) >> 2).clamp(-tc, tc);
-                            cur.picture.plane_mut(comp).set(cx / 2 - 1, cy, clip255(p0 + dp));
-                            cur.picture.plane_mut(comp).set(cx / 2, cy, clip255(q0 + dq));
-                        }
-                    }
-                }
-                cy += 1;
-            }
-            cx += 8;
-        }
-        // Horizontal chroma edges.
-        let mut cy2 = 8usize;
-        while cy2 < ch * 2 {
-            if disable_mb_edges && cy2 % 16 == 0 {
-                cy2 += 8;
+            let sl = match cur.slices.get(q.slice as usize) {
+                Some(s) => *s,
+                None => continue,
+            };
+            if sl.disable_deblocking_filter_idc == 1 {
                 continue;
             }
-            let mut cx2 = 0usize;
-            while cx2 < cw {
-                let pc = cell_at(cur, cx2 * 2, cy2 - 1);
-                let qc = cell_at(cur, cx2 * 2, cy2);
-                let bs = chroma_boundary_strength(&pc, &qc);
-                if bs > 0 {
-                    let qpc_edge = (chroma_qp_of(pc.qp) + chroma_qp_of(qc.qp) + 1) >> 1;
-                    let qp_idx = qpc_edge.clamp(0, 51) as i32 as usize;
-                    let alpha = ALPHA[qp_idx] + (alpha_off << 1);
-                    let tc = tc_for(qpc_edge, bs);
-                    for comp in 1..3usize {
-                        let p0 = cur.picture.plane(comp).get(cx2, cy2 / 2 - 1) as i32;
-                        let q0 = cur.picture.plane(comp).get(cx2, cy2 / 2) as i32;
-                        if (p0 - q0).abs() < alpha {
-                            let dp = (((q0 - p0) * 3 + 2) >> 2).clamp(-tc, tc);
-                            let dq = (((p0 - q0) * 3 + 2) >> 2).clamp(-tc, tc);
-                            cur.picture.plane_mut(comp).set(cx2, cy2 / 2 - 1, clip255(p0 + dp));
-                            cur.picture.plane_mut(comp).set(cx2, cy2 / 2, clip255(q0 + dq));
+            let (off_a, off_b) = (sl.filter_offset_a, sl.filter_offset_b);
+            let neighbour = |a: usize| -> Option<&MbInfo> {
+                let m = &infos[a];
+                if !m.decoded() || (sl.disable_deblocking_filter_idc == 2 && m.slice != q.slice) {
+                    None
+                } else {
+                    Some(m)
+                }
+            };
+            let left = if mx > 0 { neighbour(addr - 1) } else { None };
+            let top = if my > 0 { neighbour(addr - w) } else { None };
+            let qp_of = |m: &MbInfo| m.qp as i32;
+            // bS per edge (0..4) per 4-sample segment (0..4), both directions.
+            let mut bs_v = [[0u8; 4]; 4];
+            let mut bs_h = [[0u8; 4]; 4];
+            for e in 0..4 {
+                for k in 0..4 {
+                    // vertical edge e, rows of block row k
+                    let qb = k * 4 + e;
+                    bs_v[e][k] = if e == 0 {
+                        match left {
+                            Some(p) => boundary_strength(p, k * 4 + 3, q, qb, true),
+                            None => 0,
                         }
+                    } else if q.transform8 && e % 2 == 1 {
+                        0
+                    } else {
+                        boundary_strength(q, qb - 1, q, qb, false)
+                    };
+                    let qb = e * 4 + k;
+                    bs_h[e][k] = if e == 0 {
+                        match top {
+                            Some(p) => boundary_strength(p, 12 + k, q, qb, true),
+                            None => 0,
+                        }
+                    } else if q.transform8 && e % 2 == 1 {
+                        0
+                    } else {
+                        boundary_strength(q, qb - 4, q, qb, false)
+                    };
+                }
+            }
+            let (x0, y0) = (mx * 16, my * 16);
+            // Luma vertical edges.
+            for e in 0..4 {
+                let p_mb = if e == 0 { left } else { Some(q) };
+                let Some(p_mb) = p_mb else { continue };
+                let prm = params((qp_of(p_mb) + qp_of(q) + 1) >> 1, off_a, off_b);
+                for k in 0..4 {
+                    let bs = bs_v[e][k];
+                    if bs == 0 {
+                        continue;
+                    }
+                    for r in 0..4 {
+                        let base = (y0 + 4 * k + r) * ys + x0 + 4 * e;
+                        filter_luma(&mut pic.y.data, |i| (base as isize + i) as usize, bs, &prm);
                     }
                 }
-                cx2 += 1;
             }
-            cy2 += 8;
+            // Luma horizontal edges.
+            for e in 0..4 {
+                let p_mb = if e == 0 { top } else { Some(q) };
+                let Some(p_mb) = p_mb else { continue };
+                let prm = params((qp_of(p_mb) + qp_of(q) + 1) >> 1, off_a, off_b);
+                for k in 0..4 {
+                    let bs = bs_h[e][k];
+                    if bs == 0 {
+                        continue;
+                    }
+                    for c in 0..4 {
+                        let base = (y0 + 4 * e) * ys + x0 + 4 * k + c;
+                        filter_luma(&mut pic.y.data, |i| (base as isize + i * ys as isize) as usize, bs, &prm);
+                    }
+                }
+            }
+            if !chroma {
+                continue;
+            }
+            let (cx0, cy0) = (mx * 8, my * 8);
+            for comp in 0..2 {
+                let plane = if comp == 0 { &mut pic.u.data } else { &mut pic.v.data };
+                let qpc = |m: &MbInfo| m.qpc[comp] as i32;
+                // Vertical chroma edges at chroma x = 0 and 4 (luma edges 0 and 2).
+                for (ce, le) in [(0usize, 0usize), (1, 2)] {
+                    let p_mb = if ce == 0 { left } else { Some(q) };
+                    let Some(p_mb) = p_mb else { continue };
+                    let prm = params((qpc(p_mb) + qpc(q) + 1) >> 1, off_a, off_b);
+                    for row in 0..8 {
+                        let bs = bs_v[le][(2 * row) / 4];
+                        if bs == 0 {
+                            continue;
+                        }
+                        let base = (cy0 + row) * cs + cx0 + 4 * ce;
+                        filter_chroma(plane, |i| (base as isize + i) as usize, bs, &prm);
+                    }
+                }
+                for (ce, le) in [(0usize, 0usize), (1, 2)] {
+                    let p_mb = if ce == 0 { top } else { Some(q) };
+                    let Some(p_mb) = p_mb else { continue };
+                    let prm = params((qpc(p_mb) + qpc(q) + 1) >> 1, off_a, off_b);
+                    for col in 0..8 {
+                        let bs = bs_h[le][(2 * col) / 4];
+                        if bs == 0 {
+                            continue;
+                        }
+                        let base = (cy0 + 4 * ce) * cs + cx0 + col;
+                        filter_chroma(plane, |i| (base as isize + i * cs as isize) as usize, bs, &prm);
+                    }
+                }
+            }
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn seg(p: [i32; 4], q: [i32; 4], qp: i32, bs: i32) -> ([i32; 4], [i32; 4]) {
-        let mut pp = p;
-        let mut qq = q;
-        filter_luma_segment(&mut pp, &mut qq, qp, bs, 0, 0);
-        (pp, qq)
+    fn inter(mv: [i32; 2], pic: i32) -> MbInfo {
+        let mut m = MbInfo { slice: 0, ..MbInfo::default() };
+        for b in 0..16 {
+            m.mv[0][b] = mv;
+        }
+        m.ref_idx[0] = [0; 4];
+        m.ref_pic[0] = [pic; 4];
+        m
     }
 
     #[test]
-    fn constant_image_is_unchanged() {
-        // pp[3]=p0 adjacent, pp[2]=p1, pp[1]=p2, pp[0]=p3; qq[0]=q0...
-        let (pp, qq) = seg([128, 128, 128, 128], [128, 128, 128, 128], 28, 2);
-        assert_eq!(pp, [128, 128, 128, 128]);
-        assert_eq!(qq, [128, 128, 128, 128]);
+    fn strength_rules() {
+        let a = inter([0, 0], 7);
+        let mut intra = MbInfo { slice: 0, intra: true, ..MbInfo::default() };
+        assert_eq!(boundary_strength(&intra, 3, &a, 0, true), 4);
+        assert_eq!(boundary_strength(&intra, 3, &a, 0, false), 3);
+        intra.intra = false;
+        let mut coded = inter([0, 0], 7);
+        coded.nonzero[0] = true;
+        assert_eq!(boundary_strength(&a, 3, &coded, 0, true), 2);
+        assert_eq!(boundary_strength(&a, 3, &inter([3, 0], 7), 0, false), 0);
+        assert_eq!(boundary_strength(&a, 3, &inter([4, 0], 7), 0, false), 1);
+        assert_eq!(boundary_strength(&a, 3, &inter([0, 0], 8), 0, false), 1);
     }
 
     #[test]
-    fn joint_beta_condition_gates_both_sides() {
-        // |q1-q0| large => neither p0 nor q0 may change, even though
-        // the p-side beta condition holds.
-        let (pp, qq) = seg([100, 100, 101, 102], [150, 100, 100, 100], 28, 1);
-        assert_eq!(pp[3], 102);
-        assert_eq!(qq[0], 150);
-    }
-
-    #[test]
-    fn step_edge_single_delta0_and_strong_taps() {
-        // Flat p=100, q=150, qp28 (alpha 187, beta 21, tc(bS2)=5):
-        // delta0 = clip(((50)*4 + 0 + 4)>>4) = clip(12) -> 5.
-        // p0=105, q0=145. Strong: p1=(100+100+100+150+2)>>2=113,
-        // q1=(150+150+150+100+2)>>2=138.
-        let (pp, qq) = seg([100, 100, 100, 100], [150, 150, 150, 150], 28, 2);
-        assert_eq!(pp[3], 105);
-        assert_eq!(qq[0], 145);
-        assert_eq!(pp[2], 113);
-        assert_eq!(qq[1], 138);
-    }
-
-    #[test]
-    fn motion_diff_needs_one_pixel_or_ref_change() {
-        let base = Cell {
-            intra: false,
-            coeff: false,
-            chroma_coeff: false,
-            qp: 26,
-            mv0: [0, 0],
-            mv1: [0, 0],
-            ref0: 0,
-            ref1: -1,
-            used0: true,
-            used1: false,
-        };
-        let mut small = base.clone();
-        small.mv0 = [3, 0]; // 3 quarter-pels < 1 sample: no strength
-        assert!(!motion_diff(&base, &small));
-        let mut big = base.clone();
-        big.mv0 = [4, 0];
-        assert!(motion_diff(&base, &big));
-        let mut refchg = base.clone();
-        refchg.ref0 = 1;
-        assert!(motion_diff(&base, &refchg));
-        // Single-sided list use does not count.
-        let mut onesided = base.clone();
-        onesided.used0 = false;
-        onesided.mv0 = [100, 0];
-        assert!(!motion_diff(&base, &onesided));
+    fn strong_filter_smooths_a_step() {
+        let mut s = [100u8, 100, 100, 100, 150, 150, 150, 150];
+        let e = params(40, 0, 0);
+        filter_luma(&mut s, |i| (4 + i) as usize, 4, &e);
+        assert!(s[3] > 100 && s[4] < 150);
+        let mut flat = [90u8; 8];
+        filter_luma(&mut flat, |i| (4 + i) as usize, 4, &e);
+        assert_eq!(flat, [90u8; 8]);
     }
 }
