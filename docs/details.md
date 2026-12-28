@@ -315,8 +315,12 @@ the ISO/IEC 23008-12 colour conversion pipeline (3:1/9:3:3:1 integer bilinear
 chroma upsampling and nearest-chroma full-range integer coefficients for
 8-bit subsampled content); colour comes from the `colr` nclx property when
 present, then the HEVC SPS VUI (matrix and range) for `hvc1`/`hev1` items,
-and otherwise the default nclx (BT.601, full range). The PNG encoder uses
-stored deflate blocks, so no compression library is needed.
+and otherwise the default nclx (BT.601, full range). ICC matrix/TRC
+conversion is bit-exact against lcms2 on `rainbow-451x461.heic` and
+`with-alpha-512x512.heic`; on an embedded linear Display P3 profile a small
+fraction of pixels (~0.03%) differ from lcms2 by 1 LSB due to fixed-point
+rounding. The PNG encoder uses stored deflate blocks, so no compression
+library is needed.
 
 ## Android HEIC viewer
 
@@ -435,9 +439,11 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
 * HEIF: Brotli/zlib/deflate generic compression, `uncC` block packing,
   `msf1` image sequences, ICC matrix/TRC profiles and `mini` HDR/gain-map
-  signalling are supported; gain-map *application* (tone-mapping the SDR
-  output from the gain map), multi-Y block packing, and LUT-based ICC
-  profiles (A2B0/A2B1/A2B2) are rejected by name
+  signalling are supported. Gain-map *application* (tone-mapping the SDR
+  output from the gain map) is not implemented: `mini_metadata()` exposes
+  the gain-map and tone-mapped metadata, and the main image is decoded
+  (matching `heif-dec`'s default). Multi-Y block packing (interleave 5)
+  and LUT-based ICC profiles (A2B0/A2B1/A2B2) are rejected by name
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * Apple ProRes (`oc-prores`): DC/AC

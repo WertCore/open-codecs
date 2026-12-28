@@ -129,25 +129,75 @@ fn scan_samples(
     Ok((histogram, types, sizes, sync_every))
 }
 
+/// Walks top-level box headers to classify a HEIF image sequence using the
+/// same rule as `oc_heif::sequence::is_sequence`: `msf1` in the `ftyp` major
+/// or compatible brands, or a `moov` box without `meta`/`mini`. Seeking past
+/// box payloads keeps this cheap on large files while allowing arbitrarily
+/// long `ftyp` brand lists.
 fn is_heif_sequence_head(path: &str) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 64];
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let Ok(n) = f.read(&mut head) else {
+    let Ok(len) = f.seek(SeekFrom::End(0)) else {
         return false;
     };
-    let head = &head[..n];
-    if head.len() < 16 || &head[4..8] != b"ftyp" {
+    if f.seek(SeekFrom::Start(0)).is_err() {
         return false;
     }
-    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-    let end = size.min(head.len()).max(16);
-    if &head[8..12] == b"msf1" {
-        return true;
+    let mut pos = 0u64;
+    let mut has_moov = false;
+    let mut has_meta = false;
+    let mut is_msf1 = false;
+    while pos + 8 <= len {
+        let mut hdr = [0u8; 8];
+        if f.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = &hdr[4..8];
+        let (header, size) = match size32 {
+            0 => (8u64, len - pos),
+            1 => {
+                let mut ext = [0u8; 8];
+                if f.read_exact(&mut ext).is_err() {
+                    return false;
+                }
+                (16u64, u64::from_be_bytes(ext))
+            }
+            v => (8u64, v),
+        };
+        if size < header || pos + size > len {
+            return false;
+        }
+        let mut consumed = header;
+        match kind {
+            b"ftyp" => {
+                let payload_len = size - header;
+                if payload_len >= 8 {
+                    let read_len = payload_len.min(1 << 20) as usize;
+                    let mut brands = vec![0u8; read_len];
+                    if f.read_exact(&mut brands).is_err() {
+                        return false;
+                    }
+                    if &brands[..4] == b"msf1"
+                        || brands[8..].chunks_exact(4).any(|c| c == b"msf1")
+                    {
+                        is_msf1 = true;
+                    }
+                    consumed = size;
+                }
+            }
+            b"moov" => has_moov = true,
+            b"meta" | b"mini" => has_meta = true,
+            _ => {}
+        }
+        if f.seek(SeekFrom::Start(pos + consumed)).is_err() {
+            return false;
+        }
+        pos += size;
     }
-    head[16..end].chunks_exact(4).any(|c| c == b"msf1")
+    is_msf1 || (has_moov && !has_meta)
 }
 
 fn probe_heif_sequence(path: &str) -> std::io::Result<()> {

@@ -297,8 +297,10 @@ DirectShow half still installs per user without admin.
   `oc-hevc`/`oc-av1`, with a from-scratch PNG encoder (stored deflate) and
   PPM/raw RGB output. YUV-to-RGB matches the ISO/IEC 23008-12 colour
   conversion pipeline; bit-exact against libheif across the HEIC corpus.
-  Remaining HEIF gaps: gain-map tone-mapping application, multi-Y block
-  packing, LUT-based ICC profiles.
+  Remaining HEIF gaps: gain-map tone-mapping application (not implemented;
+  `mini_metadata()` exposes the HDR/gain-map metadata and the main image
+  is decoded), multi-Y block packing (rejected by name), LUT-based ICC
+  profiles (rejected by name).
 
 **MP3 (MPEG-1/2/2.5 Layer III). Done.** `crates/oc-mp3` is a dependency-free
 decoder covering the header, side info, MPEG-1 and MPEG-2 scalefactor coding,

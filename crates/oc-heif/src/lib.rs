@@ -269,6 +269,9 @@ pub struct MiniGainMapInfo {
     pub tmap_icc: Option<Vec<u8>>,
     /// Raw gain-map metadata bytes, if present.
     pub metadata: Vec<u8>,
+    /// Static HDR metadata property boxes associated with the tone-mapped
+    /// (SDR) target image.
+    pub tmap_hdr_properties: Vec<(String, Vec<u8>)>,
 }
 
 /// HDR metadata and auxiliary image information from a `mini` box.
@@ -314,6 +317,11 @@ pub fn mini_metadata(data: &[u8]) -> Result<MiniMetadata> {
             tmap_full_range: gm.tmap_full_range,
             tmap_icc: gm.tmap_icc,
             metadata: gm.metadata,
+            tmap_hdr_properties: gm
+                .tmap_hdr_props
+                .into_iter()
+                .map(|(kind, payload)| (String::from_utf8_lossy(&kind).into_owned(), payload))
+                .collect(),
         }),
         has_alpha: img.alpha.is_some(),
     })

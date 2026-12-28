@@ -33,6 +33,8 @@ pub struct MiniGainMap {
     pub tmap_full_range: bool,
     /// Raw ISO/IEC 23008-12 gain-map metadata (`ColrBox` payload), if present.
     pub metadata: Vec<u8>,
+    /// HDR static metadata properties associated with the tone-mapped image.
+    pub tmap_hdr_props: Vec<([u8; 4], Vec<u8>)>,
 }
 
 /// The expanded contents of a `mini` box.
@@ -273,10 +275,31 @@ pub fn parse(payload: &[u8], payload_start: u64, minor_version: u32) -> Result<M
         (1, 13, if chroma_subsampling == 0 { 2 } else { 6 })
     };
 
-    if explicit_codec_types {
-        let _infe_type = b.bits(32)?;
-        let _config_type = b.bits(32)?;
-    }
+    let explicit_type = if explicit_codec_types {
+        let infe_type = fourcc(b.bits(32)?);
+        let config_type = fourcc(b.bits(32)?);
+        let expected_config: [u8; 4] = match &infe_type {
+            b"hvc1" | b"hev1" => *b"hvcC",
+            b"av01" => *b"av1C",
+            _ => {
+                return Err(format!(
+                    "unsupported mini explicit_codec_types infe_type '{}'",
+                    String::from_utf8_lossy(&infe_type)
+                ))
+            }
+        };
+        if config_type != expected_config {
+            return Err(format!(
+                "mini explicit_codec_types infe_type '{}' requires config_type '{}', found '{}'",
+                String::from_utf8_lossy(&infe_type),
+                String::from_utf8_lossy(&expected_config),
+                String::from_utf8_lossy(&config_type)
+            ));
+        }
+        Some(infe_type)
+    } else {
+        None
+    };
 
     // ISO/IEC 23008-12 Annex O: HDR signalling, optional gain map and
     // HDR static metadata properties.
@@ -483,6 +506,7 @@ pub fn parse(payload: &[u8], payload_start: u64, minor_version: u32) -> Result<M
             tmap_matrix,
             tmap_full_range,
             metadata: gainmap_metadata,
+            tmap_hdr_props,
         })
     } else {
         None
@@ -497,16 +521,30 @@ pub fn parse(payload: &[u8], payload_start: u64, minor_version: u32) -> Result<M
         b.skip_bytes(xmp_size)?;
     }
 
-    // The codec brand in the ftyp minor version selects the item type.
-    let item_type = match fourcc(minor_version) {
-        [b'h', b'e', b'i', b'c'] | [b'h', b'e', b'v', b'1'] => *b"hvc1",
-        [b'a', b'v', b'0', b'1'] => *b"av01",
-        other => return Err(format!("unsupported mini codec brand '{}'", String::from_utf8_lossy(&other))),
+    // `explicit_codec_types` overrides the ftyp minor version, but must not
+    // disagree with a codec brand that is already known.
+    let minor_type = match fourcc(minor_version) {
+        [b'h', b'e', b'i', b'c'] | [b'h', b'e', b'v', b'1'] => Some(*b"hvc1"),
+        [b'a', b'v', b'0', b'1'] => Some(*b"av01"),
+        _ => None,
     };
-
-    // Keep gain-map HDR properties available through the gain_map field; the
-    // main item only receives its own HDR static metadata.
-    let _ = tmap_hdr_props;
+    let item_type = match (explicit_type, minor_type) {
+        (Some(e), Some(m)) if e != m && !(e == *b"hev1" && m == *b"hvc1") => {
+            return Err(format!(
+                "conflicting mini codec types: explicit '{}' vs brand '{}'",
+                String::from_utf8_lossy(&e),
+                String::from_utf8_lossy(&m)
+            ))
+        }
+        (Some(e), _) => e,
+        (None, Some(m)) => m,
+        (None, None) => {
+            return Err(format!(
+                "unsupported mini codec brand '{}'",
+                String::from_utf8_lossy(&fourcc(minor_version))
+            ))
+        }
+    };
 
     Ok(MiniImage {
         item_type,
