@@ -15,6 +15,7 @@ use oc_hevc::picture::Picture;
 mod brotli;
 mod icc;
 mod mini;
+mod sequence;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -127,10 +128,25 @@ pub struct RgbaImage {
     pub has_alpha: bool,
 }
 
-/// Decode the primary image of a HEIF/HEIC byte buffer.
+/// Decode the primary image of a HEIF/HEIC byte buffer.  For an image
+/// sequence (`msf1`) without a still primary item, the first frame of the
+/// first visual track is returned.
 pub fn decode(data: &[u8]) -> Result<Image> {
-    let file = File::parse(data)?;
-    file.decode_primary()
+    match File::parse(data).and_then(|file| file.decode_primary()) {
+        Ok(image) => Ok(image),
+        Err(error) => {
+            if sequence::is_sequence(data) {
+                let mut frames = decode_sequence(data)?;
+                if frames.is_empty() {
+                    err("HEIF sequence has no frames")
+                } else {
+                    Ok(frames.remove(0))
+                }
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Decode the primary image of a HEIF/HEIC byte buffer directly to
@@ -149,8 +165,169 @@ pub fn decode_file(path: &std::path::Path) -> Result<Image> {
 
 /// Return the primary image dimensions without decoding pixel data.
 pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
-    let file = File::parse(data)?;
-    file.primary_size()
+    match File::parse(data).and_then(|file| file.primary_size()) {
+        Ok(size) => Ok(size),
+        Err(error) => {
+            if sequence::is_sequence(data) {
+                let seq = sequence::parse(data)?;
+                let track = visual_track(&seq)
+                    .ok_or_else(|| Error("HEIF sequence has no image track".into()))?;
+                let (w, h) = sequence_track_size(track);
+                Ok((w, h))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Metadata for one track of a HEIF image sequence (`msf1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceTrackInfo {
+    pub id: u32,
+    pub handler: [u8; 4],
+    /// Sample entry fourcc (`hvc1`, `hev1`, `av01`, `uncv`, ...).
+    pub codec: [u8; 4],
+    pub width: usize,
+    pub height: usize,
+    pub frames: usize,
+    pub timescale: u32,
+    pub duration: u64,
+}
+
+/// List the tracks of a HEIF image sequence without decoding pixel data.
+pub fn sequence_tracks(data: &[u8]) -> Result<Vec<SequenceTrackInfo>> {
+    let seq = sequence::parse(data)?;
+    Ok(seq
+        .tracks
+        .iter()
+        .map(|track| {
+            let (w, h) = sequence_track_size(track);
+            SequenceTrackInfo {
+                id: track.id,
+                handler: track.handler,
+                codec: track.entries.first().map(|e| e.fourcc).unwrap_or([0; 4]),
+                width: w,
+                height: h,
+                frames: track.samples.len(),
+                timescale: track.timescale,
+                duration: track.duration,
+            }
+        })
+        .collect())
+}
+
+/// Decode every frame of the first visual track of a HEIF image sequence.
+pub fn decode_sequence(data: &[u8]) -> Result<Vec<Image>> {
+    let seq = sequence::parse(data)?;
+    let track = visual_track(&seq)
+        .ok_or_else(|| Error("HEIF sequence has no image track".into()))?;
+    if track.samples.is_empty() {
+        return err("HEIF sequence track has no samples");
+    }
+    let mut frames = Vec::with_capacity(track.samples.len());
+    for &(offset, size, desc_index) in &track.samples {
+        let start = usize::try_from(offset).map_err(|_| Error("sequence offset is too large".into()))?;
+        let len = size as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error("sequence sample extent overflows".into()))?;
+        if end > data.len() {
+            return err("HEIF sequence sample extends past the file");
+        }
+        let entry = if desc_index == 0 {
+            track.entries.first()
+        } else {
+            track.entries.get(desc_index as usize - 1)
+        }
+        .ok_or_else(|| Error("sequence sample references a missing sample entry".into()))?;
+        frames.push(decode_sequence_sample(&data[start..end], track, entry)?);
+    }
+    Ok(frames)
+}
+
+/// Decode a HEIF image sequence from disk.
+pub fn decode_sequence_file(path: &std::path::Path) -> Result<Vec<Image>> {
+    let data = std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    decode_sequence(&data)
+}
+
+fn visual_track(seq: &sequence::SequenceFile) -> Option<&sequence::Track> {
+    seq.tracks
+        .iter()
+        .find(|t| &t.handler == b"pict" || &t.handler == b"vide")
+        .or_else(|| seq.tracks.first())
+}
+
+fn sequence_track_size(track: &sequence::Track) -> (usize, usize) {
+    if track.width > 0 && track.height > 0 {
+        return (track.width, track.height);
+    }
+    if let Some(entry) = track.entries.first() {
+        if entry.width > 0 && entry.height > 0 {
+            return (entry.width, entry.height);
+        }
+    }
+    (track.width, track.height)
+}
+
+fn decode_sequence_sample(
+    sample: &[u8],
+    track: &sequence::Track,
+    entry: &sequence::SampleEntry,
+) -> Result<Image> {
+    let (w, h) = sequence_track_size(track);
+    let (ew, eh) = if entry.width > 0 && entry.height > 0 {
+        (entry.width, entry.height)
+    } else {
+        (w, h)
+    };
+    match &entry.kind {
+        sequence::EntryKind::Hevc { hvcc } => {
+            let props = ItemProps {
+                width: Some(ew),
+                height: Some(eh),
+                color: entry.color.clone(),
+                icc: entry.icc.clone(),
+                ..Default::default()
+            };
+            let (picture, vui) = decode_hevc_payload(sample, hvcc, &props)?;
+            let mut image = picture_to_image(picture, &hevc_color(&props.color, vui.as_ref()))?;
+            if let Some(profile) = &entry.icc {
+                icc::convert_rgb(&mut image.rgb, profile)?;
+            }
+            Ok(image)
+        }
+        sequence::EntryKind::Av1 { av1c } => {
+            let (decoded, seq) = decode_av1_picture_pub(sample, Some(av1c))?;
+            let mut image = av1_picture_to_image(decoded, &seq, &entry.color)?;
+            if let Some(profile) = &entry.icc {
+                icc::convert_rgb(&mut image.rgb, profile)?;
+            }
+            Ok(image)
+        }
+        sequence::EntryKind::Unc { unc, cmpd } => {
+            let props = ItemProps {
+                width: Some(ew),
+                height: Some(eh),
+                color: entry.color.clone(),
+                icc: entry.icc.clone(),
+                cmpd: cmpd.clone(),
+                ..Default::default()
+            };
+            let types = unci_component_types(unc, &props, unc.comps.len());
+            let planes = decode_unci_layout(unc, &types, sample, ew, eh)?;
+            let mut image = unci_planes_to_image(&planes, unc, &props, ew, eh)?;
+            if let Some(profile) = &entry.icc {
+                icc::convert_rgb(&mut image.rgb, profile)?;
+            }
+            Ok(image)
+        }
+        sequence::EntryKind::Unsupported(kind) => err(format!(
+            "unsupported HEIF sequence sample entry '{}'",
+            fourcc(kind)
+        )),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -170,9 +347,9 @@ struct Item {
 }
 
 #[derive(Clone, Debug, Default)]
-struct HvcC {
-    length_size: usize,
-    parameter_sets: Vec<Vec<u8>>,
+pub(crate) struct HvcC {
+    pub(crate) length_size: usize,
+    pub(crate) parameter_sets: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -183,16 +360,21 @@ struct Property {
 }
 
 #[derive(Clone, Debug)]
-struct Color {
-    matrix: u16,
-    full_range: bool,
+pub(crate) struct Color {
+    pub(crate) primaries: u16,
+    pub(crate) matrix: u16,
+    pub(crate) full_range: bool,
+    /// Whether an explicit `colr` property was present.
+    pub(crate) has_colr: bool,
 }
 
 impl Default for Color {
     fn default() -> Self {
         Color {
+            primaries: 0,
             matrix: 0,
             full_range: false,
+            has_colr: false,
         }
     }
 }
@@ -208,7 +390,7 @@ struct UncComp {
 /// Uncompressed image configuration (`uncC` property, ISO/IEC 23001-17).
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
-struct UncConfig {
+pub(crate) struct UncConfig {
     profile: u32,
     comps: Vec<UncComp>,
     sampling: u8,
@@ -641,18 +823,7 @@ impl<'a> File<'a> {
                     out.cmp_c = parse_cmp_config(&p.payload);
                 }
                 b"hvcC" => {
-                    if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(&p.payload) {
-                        let mut sets = Vec::new();
-                        for nal_type in [32u8, 33, 34] {
-                            for nal in hvcc.nal_units(nal_type) {
-                                sets.push(nal.to_vec());
-                            }
-                        }
-                        out.hvc_c = Some(HvcC {
-                            length_size: hvcc.length_size(),
-                            parameter_sets: sets,
-                        });
-                    }
+                    out.hvc_c = parse_hvcc_property(&p.payload);
                 }
                 b"ispe" => {
                     if p.payload.len() >= 12 {
@@ -661,16 +832,7 @@ impl<'a> File<'a> {
                     }
                 }
                 b"colr" => {
-                    if p.payload.len() >= 4 && &p.payload[..4] == b"nclx" && p.payload.len() >= 11 {
-                        out.color = Color {
-                            matrix: u16::from_be_bytes([p.payload[8], p.payload[9]]),
-                            full_range: p.payload[10] & 0x80 != 0,
-                        };
-                    } else if p.payload.len() > 4
-                        && (&p.payload[..4] == b"prof" || &p.payload[..4] == b"rICC")
-                    {
-                        out.icc = Some(p.payload[4..].to_vec());
-                    }
+                    parse_colr_property(&p.payload, &mut out.color, &mut out.icc);
                 }
                 b"irot" => {
                     if !p.payload.is_empty() {
@@ -1116,6 +1278,39 @@ fn is_alpha_aux_type(aux_type: &str) -> bool {
     )
 }
 
+/// Parse a `colr` property payload into a `Color` and/or an embedded ICC
+/// profile.  Shared by still-image items and sequence sample entries.
+pub(crate) fn parse_colr_property(payload: &[u8], color: &mut Color, icc: &mut Option<Vec<u8>>) {
+    if payload.len() >= 4 && &payload[..4] == b"nclx" && payload.len() >= 11 {
+        *color = Color {
+            primaries: u16::from_be_bytes([payload[4], payload[5]]),
+            matrix: u16::from_be_bytes([payload[8], payload[9]]),
+            full_range: payload[10] & 0x80 != 0,
+            has_colr: true,
+        };
+    } else if payload.len() > 4
+        && (&payload[..4] == b"prof" || &payload[..4] == b"rICC")
+    {
+        *icc = Some(payload[4..].to_vec());
+    }
+}
+
+/// Parse an `hvcC` property/sample-entry payload into the parameter sets
+/// used by the still-image and sequence decoders.
+pub(crate) fn parse_hvcc_property(payload: &[u8]) -> Option<HvcC> {
+    let hvcc = oc_mp4::hvcc::HvcC::parse(payload).ok()?;
+    let mut sets = Vec::new();
+    for nal_type in [32u8, 33, 34] {
+        for nal in hvcc.nal_units(nal_type) {
+            sets.push(nal.to_vec());
+        }
+    }
+    Some(HvcC {
+        length_size: hvcc.length_size(),
+        parameter_sets: sets,
+    })
+}
+
 fn parse_pitm(data: &[u8]) -> Result<u32> {
     let (version, _) = full_box(data)?;
     if version == 0 {
@@ -1353,7 +1548,7 @@ fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
+pub(crate) fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
     // Full box: version/flags (4), profile u32, component_count u32,
     // per-component records (index u16, bit_depth_minus1 u8, format u8,
     // align_size u8), then the 24-byte tail.
@@ -1394,7 +1589,7 @@ fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
     })
 }
 
-fn parse_cmpd(payload: &[u8]) -> Vec<u16> {
+pub(crate) fn parse_cmpd(payload: &[u8]) -> Vec<u16> {
     if payload.len() < 4 {
         return Vec::new();
     }
@@ -1952,7 +2147,8 @@ fn decode_unci_layout(
 }
 
 /// Scales a native-depth sample to 8 bit: bit replication below
-/// 8 bit, rounded shift-down above 8 bit.
+/// 8 bit, truncating shift-down above 8 bit (ISO/IEC 23008-12
+/// colour-conversion output).
 fn scale_to_8bit(v: u16, bit_depth: u32) -> u8 {
     let bd = bit_depth.min(16);
     if bd == 0 {
@@ -1970,9 +2166,7 @@ fn scale_to_8bit(v: u16, bit_depth: u32) -> u8 {
     } else if bd == 8 {
         v.min(255) as u8
     } else {
-        let shift = bd - 8;
-        let rounded = (v as u32 + (1u32 << (shift - 1))) >> shift;
-        rounded.min(255) as u8
+        (v >> (bd - 8)) as u8
     }
 }
 
@@ -2453,18 +2647,158 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
 
 /// Effective colour description for an HEVC item.  A `colr` nclx
 /// property wins; otherwise the SPS VUI supplies matrix and range
-/// (ISO/IEC 23008-12 Annex B/B.3); with neither the defaults apply.
+/// (ISO/IEC 23008-12 Annex B/B.3); with neither the default nclx applies.
 fn hevc_color(props: &Color, vui: Option<&oc_hevc::param::Vui>) -> Color {
-    if props.matrix != 0 {
+    if props.has_colr {
         return props.clone();
     }
     match vui {
         Some(vui) => Color {
+            primaries: vui.colour_primaries.unwrap_or(2) as u16,
             matrix: vui.matrix_coeffs.unwrap_or(2) as u16,
             full_range: vui.video_full_range,
+            has_colr: false,
         },
-        None => props.clone(),
+        None => Color {
+            primaries: 2,
+            matrix: 2,
+            full_range: true,
+            has_colr: false,
+        },
     }
+}
+
+/// CIE xy chromaticity coordinates of a standard colour primary set
+/// (Rx,Ry,Gx,Gy,Bx,By,Wx,Wy), from ISO/IEC 23091-2.
+fn primaries_xy(index: u16) -> Option<[f32; 8]> {
+    match index {
+        1 => Some([0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290]),
+        4 => Some([0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.310, 0.316]),
+        5 => Some([0.640, 0.330, 0.290, 0.600, 0.150, 0.060, 0.3127, 0.3290]),
+        6 => Some([0.640, 0.330, 0.290, 0.600, 0.150, 0.060, 0.3127, 0.3290]),
+        7 => Some([0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290]),
+        9 => Some([0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290]),
+        11 => Some([0.265, 0.690, 0.150, 0.060, 0.680, 0.320, 0.314, 0.351]),
+        12 => Some([0.265, 0.690, 0.150, 0.060, 0.680, 0.320, 0.3127, 0.3290]),
+        22 => Some([0.295, 0.605, 0.155, 0.077, 0.630, 0.340, 0.3127, 0.3290]),
+        _ => None,
+    }
+}
+
+/// Luma coefficients (Kr, Kb) for a `colr` matrix / primaries pair.
+fn ycbcr_kr_kb(matrix: u16, primaries: u16) -> (f32, f32) {
+    if matrix == 12 || matrix == 13 {
+        if let Some([rx, ry, gx, gy, bx, by, wx, wy]) = primaries_xy(primaries) {
+            let zr = 1.0 - rx - ry;
+            let zg = 1.0 - gx - gy;
+            let zb = 1.0 - bx - by;
+            let zw = 1.0 - wx - wy;
+            let denom = wy * (rx * (gy * zb - by * zg) + gx * (by * zr - ry * zb)
+                + bx * (ry * zg - gy * zr));
+            if denom != 0.0 {
+                let kr = (ry * (wx * (gy * zb - by * zg) + wy * (bx * zg - gx * zb)
+                    + zw * (gx * by - gy * bx))) / denom;
+                let kb = (by * (wx * (ry * zg - gx * zr) + wy * (gx * zr - rx * zg)
+                    + zw * (rx * gy - ry * gx))) / denom;
+                return (kr, kb);
+            }
+        }
+    }
+    match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.299, 0.114),
+    }
+}
+
+#[inline]
+fn clip_f_i32(fx: f32, maxi: i32) -> i32 {
+    ((fx + 0.5) as i32).clamp(0, maxi)
+}
+
+/// Upsample one chroma plane from 4:2:0 or 4:2:2 to 4:4:4 using the
+/// integer bilinear weights of ISO/IEC 23008-12 colour conversion
+/// (3:1 on borders, 9:3:3:1 in the interior).
+fn upsample_chroma(
+    plane: &oc_hevc::picture::Plane,
+    w: usize,
+    h: usize,
+    sub_w: usize,
+    sub_h: usize,
+) -> Vec<u32> {
+    let mut out = vec![0u32; w * h];
+    let pw = plane.width.max(1);
+    let ph = plane.height.max(1);
+    let at = |x: usize, y: usize| -> u32 {
+        if plane.data.is_empty() {
+            return 0;
+        }
+        plane.data[(y.min(ph - 1) * pw + x.min(pw - 1)).min(plane.data.len() - 1)] as u32
+    };
+    let mix3_1 = |a: u32, b: u32| -> u32 { (3 * a + b + 2) / 4 };
+    let upsample_row = |cy: usize, out_row: &mut [u32]| {
+        out_row[0] = at(0, cy);
+        let cw = w.div_ceil(2);
+        for cx in 0..(w - 1) / 2 {
+            let a = at(cx, cy);
+            let b = at((cx + 1).min(cw - 1), cy);
+            out_row[2 * cx + 1] = mix3_1(a, b);
+            out_row[2 * cx + 2] = mix3_1(b, a);
+        }
+        if w % 2 == 0 {
+            out_row[w - 1] = at(cw - 1, cy);
+        }
+    };
+    if sub_w == 2 && sub_h == 2 {
+        let ch = h.div_ceil(2);
+        upsample_row(0, &mut out[0..w]);
+        for cy in 0..(h - 1) / 2 {
+            let a = at(0, cy);
+            let b = at(0, (cy + 1).min(ch - 1));
+            out[(2 * cy + 1) * w] = mix3_1(a, b);
+            out[(2 * cy + 2).min(h - 1) * w] = mix3_1(b, a);
+        }
+        if w % 2 == 0 {
+            let cw = w.div_ceil(2);
+            for cy in 0..(h - 1) / 2 {
+                let a = at(cw - 1, cy);
+                let b = at(cw - 1, (cy + 1).min(ch - 1));
+                out[(2 * cy + 1) * w + w - 1] = mix3_1(a, b);
+                out[(2 * cy + 2).min(h - 1) * w + w - 1] = mix3_1(b, a);
+            }
+        }
+        if h % 2 == 0 {
+            upsample_row(ch - 1, &mut out[(h - 1) * w..h * w]);
+        }
+        for y in (1..h.saturating_sub(1)).step_by(2) {
+            for x in (1..w.saturating_sub(1)).step_by(2) {
+                let cx = x / 2;
+                let cy = y / 2;
+                let c00 = at(cx, cy);
+                let c01 = at(cx + 1, cy);
+                let c10 = at(cx, cy + 1);
+                let c11 = at(cx + 1, cy + 1);
+                out[y * w + x] = (9 * c00 + 3 * c01 + 3 * c10 + c11 + 8) / 16;
+                out[y * w + x + 1] = (3 * c00 + 9 * c01 + c10 + 3 * c11 + 8) / 16;
+                out[(y + 1) * w + x] = (3 * c00 + c01 + 9 * c10 + 3 * c11 + 8) / 16;
+                out[(y + 1) * w + x + 1] = (c00 + 3 * c01 + 3 * c10 + 9 * c11 + 8) / 16;
+            }
+        }
+    } else if sub_w == 2 {
+        for y in 0..h {
+            upsample_row(y, &mut out[y * w..(y + 1) * w]);
+        }
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = at(x, y);
+            }
+        }
+    }
+    out
 }
 
 /// Converts tightly packed u16 planes (full-range or limited-range
@@ -2486,98 +2820,101 @@ fn planes_to_image(
     if w == 0 || h == 0 {
         return err("decoded picture is empty");
     }
-    let max = ((1u32 << bit_depth.min(16)) - 1) as f32;
+    let bd = bit_depth.clamp(1, 16);
+    let max = ((1u32 << bd) - 1) as i32;
+    let half = 1i32 << (bd - 1);
+    let limited_offset = 16i32 << bd.saturating_sub(8);
+    let out_shift = bd.saturating_sub(8);
     let (sub_w, sub_h) = if mono { (1, 1) } else { (sub_w.max(1), sub_h.max(1)) };
-    let cw = w.div_ceil(sub_w);
-    let ch = h.div_ceil(sub_h);
     let full = color.full_range;
-    let luma_scale = max / 255.0;
-    let sample = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
-        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
-            return 0.0;
-        }
-        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
-            .min(plane.data.len() - 1);
-        let value = plane.data[idx] as f32;
-        if full {
-            value / max
-        } else {
-            (value - 16.0 * luma_scale) / (219.0 * luma_scale)
-        }
-    };
-    let chroma = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
-        if mono {
-            return 0.0;
-        }
-        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
-            return 0.0;
-        }
-        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
-            .min(plane.data.len() - 1);
-        let value = plane.data[idx] as f32;
-        if full {
-            value / max - 0.5
-        } else {
-            (value - 128.0 * luma_scale) / (224.0 * luma_scale)
-        }
-    };
+    let identity = color.matrix == 0 && full && !mono && bd == 8;
     // Matrix 0 (absent) and 2 (unspecified) both take the same default:
     // BT.709 for high-definition pictures, BT.601 otherwise.
     let matrix = if color.matrix == 0 || color.matrix == 2 {
-        if h >= 576 {
-            1
-        } else {
-            5
-        }
+        if h >= 576 { 1 } else { 5 }
     } else {
         color.matrix
     };
-    let (kr, kb) = match matrix {
-        1 => (0.2126, 0.0722),
-        5 | 6 => (0.299, 0.114),
-        9 | 10 => (0.2627, 0.0593),
-        _ => (0.2126, 0.0722),
-    };
-    let kg = 1.0 - kr - kb;
-    let cr_r = 2.0 * (1.0 - kr);
-    let cb_b = 2.0 * (1.0 - kb);
-    let cb_g = 2.0 * kb * (1.0 - kb) / kg;
-    let cr_g = 2.0 * kr * (1.0 - kr) / kg;
-    let cw1 = cw.saturating_sub(1);
-    let ch1 = ch.saturating_sub(1);
-    let mut rgb = vec![0u8; w * h * 3];
-    for y in 0..h {
-        let fy = ((y as f32 + 0.5) / sub_h as f32 - 0.5).clamp(0.0, ch1 as f32);
-        let y0 = fy as usize;
-        let y1 = (y0 + 1).min(ch1);
-        let ty = fy - y0 as f32;
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5) / sub_w as f32 - 0.5).clamp(0.0, cw1 as f32);
-            let x0 = fx as usize;
-            let x1 = (x0 + 1).min(cw1);
-            let tx = fx - x0 as f32;
-            let w00 = (1.0 - tx) * (1.0 - ty);
-            let w10 = tx * (1.0 - ty);
-            let w01 = (1.0 - tx) * ty;
-            let w11 = tx * ty;
-            let cb = chroma(u_plane, x0, y0) * w00
-                + chroma(u_plane, x1, y0) * w10
-                + chroma(u_plane, x0, y1) * w01
-                + chroma(u_plane, x1, y1) * w11;
-            let cr = chroma(v_plane, x0, y0) * w00
-                + chroma(v_plane, x1, y0) * w10
-                + chroma(v_plane, x0, y1) * w01
-                + chroma(v_plane, x1, y1) * w11;
-            let luma = sample(y_plane, x, y);
-            let r = luma + cr_r * cr;
-            let g = luma - cb_g * cb - cr_g * cr;
-            let b = luma + cb_b * cb;
-            let at = (y * w + x) * 3;
-            rgb[at] = to_u8(r);
-            rgb[at + 1] = to_u8(g);
-            rgb[at + 2] = to_u8(b);
+    let (kr, kb) = ycbcr_kr_kb(matrix, color.primaries);
+    let r_cr = 2.0 * (1.0 - kr);
+    let g_cr = 2.0 * kr * (1.0 - kr) / (kr + kb - 1.0);
+    let g_cb = 2.0 * kb * (1.0 - kb) / (kr + kb - 1.0);
+    let b_cb = 2.0 * (1.0 - kb);
+
+    let plane_at = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> i32 {
+        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
+            return 0;
         }
-    }
+        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
+            .min(plane.data.len() - 1);
+        plane.data[idx] as i32
+    };
+    let rgb = if !identity && !mono && (sub_w > 1 || sub_h > 1) && full && bd == 8
+        && matrix != 0 && matrix != 8 && matrix != 11 && matrix != 14
+    {
+        // Fast integer path for full-range 8-bit subsampled YCbCr:
+        // 3:1 integer coefficients with arithmetic right shift by 8.
+        let r_cr_i = (256.0 * r_cr).round() as i32;
+        let g_cr_i = (256.0 * g_cr).round() as i32;
+        let g_cb_i = (256.0 * g_cb).round() as i32;
+        let b_cb_i = (256.0 * b_cb).round() as i32;
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let cy = y / sub_h;
+            for x in 0..w {
+                let cx = x / sub_w;
+                let yv = plane_at(y_plane, x, y);
+                let cb = plane_at(u_plane, cx, cy) - 128;
+                let cr = plane_at(v_plane, cx, cy) - 128;
+                let at = (y * w + x) * 3;
+                rgb[at] = (yv + ((r_cr_i * cr + 128) >> 8)).clamp(0, 255) as u8;
+                rgb[at + 1] = (yv + ((g_cb_i * cb + g_cr_i * cr + 128) >> 8)).clamp(0, 255) as u8;
+                rgb[at + 2] = (yv + ((b_cb_i * cb + 128) >> 8)).clamp(0, 255) as u8;
+            }
+        }
+        rgb
+    } else {
+        let upsample = !mono && (sub_w > 1 || sub_h > 1);
+        let u444 = if upsample { upsample_chroma(u_plane, w, h, sub_w, sub_h) } else { Vec::new() };
+        let v444 = if upsample { upsample_chroma(v_plane, w, h, sub_w, sub_h) } else { Vec::new() };
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) * 3;
+                if identity {
+                    // Identity matrix (planes already carry R, G, B).
+                    rgb[at] = plane_at(v_plane, x / sub_w, y / sub_h).clamp(0, 255) as u8;
+                    rgb[at + 1] = plane_at(y_plane, x, y).clamp(0, 255) as u8;
+                    rgb[at + 2] = plane_at(u_plane, x / sub_w, y / sub_h).clamp(0, 255) as u8;
+                    continue;
+                }
+                let yv = plane_at(y_plane, x, y) as f32;
+                let (cb, cr) = if mono {
+                    (0.0f32, 0.0f32)
+                } else {
+                    let uc = if upsample { u444[y * w + x] as i32 } else { plane_at(u_plane, x, y) };
+                    let vc = if upsample { v444[y * w + x] as i32 } else { plane_at(v_plane, x, y) };
+                    ((uc - half) as f32, (vc - half) as f32)
+                };
+                let (yv, cb, cr) = if full {
+                    (yv, cb as f32, cr as f32)
+                } else {
+                    (
+                        (yv - limited_offset as f32) * (256.0 / 219.0),
+                        cb as f32 * (256.0 / 224.0),
+                        cr as f32 * (256.0 / 224.0),
+                    )
+                };
+                let r = clip_f_i32(yv + r_cr * cr, max) >> out_shift;
+                let g = clip_f_i32(yv + g_cb * cb + g_cr * cr, max) >> out_shift;
+                let b = clip_f_i32(yv + b_cb * cb, max) >> out_shift;
+                rgb[at] = r as u8;
+                rgb[at + 1] = g as u8;
+                rgb[at + 2] = b as u8;
+            }
+        }
+        rgb
+    };
     Ok(Image {
         width: w,
         height: h,
@@ -2603,8 +2940,10 @@ fn av1_picture_to_image(
         heif_color.clone()
     } else if seq.color.matrix_coefficients != 2 {
         Color {
+            primaries: seq.color.color_primaries as u16,
             matrix: seq.color.matrix_coefficients as u16,
             full_range: seq.color.color_range,
+            has_colr: true,
         }
     } else {
         heif_color.clone()
@@ -2660,10 +2999,6 @@ fn av1_picture_to_image(
         &color,
         seq.color.mono_chrome,
     )
-}
-
-fn to_u8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn apply_mirror_rotation(image: Image, rotation: u8, mirror: Option<u8>) -> Image {
@@ -2797,14 +3132,14 @@ fn resample_nearest(data: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Ve
 // ---------------------------------------------------------------------------
 // Box helpers
 
-struct BoxRef<'a> {
-    kind: [u8; 4],
-    payload: &'a [u8],
+pub(crate) struct BoxRef<'a> {
+    pub(crate) kind: [u8; 4],
+    pub(crate) payload: &'a [u8],
     /// Offset of `payload` from the start of the buffer passed to `boxes`.
-    payload_start: usize,
+    pub(crate) payload_start: usize,
 }
 
-fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
+pub(crate) fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
@@ -2850,20 +3185,20 @@ fn full_box(data: &[u8]) -> Result<(u8, u32)> {
     ))
 }
 
-fn read_u8(data: &[u8], pos: usize) -> Result<u8> {
+pub(crate) fn read_u8(data: &[u8], pos: usize) -> Result<u8> {
     data.get(pos)
         .copied()
         .ok_or_else(|| Error("unexpected end of box".into()))
 }
 
-fn read_u16(data: &[u8], pos: usize) -> Result<u16> {
+pub(crate) fn read_u16(data: &[u8], pos: usize) -> Result<u16> {
     if pos + 2 > data.len() {
         return err("unexpected end of box");
     }
     Ok(u16::from_be_bytes([data[pos], data[pos + 1]]))
 }
 
-fn read_u32(data: &[u8], pos: usize) -> Result<u32> {
+pub(crate) fn read_u32(data: &[u8], pos: usize) -> Result<u32> {
     if pos + 4 > data.len() {
         return err("unexpected end of box");
     }
@@ -2875,7 +3210,7 @@ fn read_u32(data: &[u8], pos: usize) -> Result<u32> {
     ]))
 }
 
-fn read_u64(data: &[u8], pos: usize) -> Result<u64> {
+pub(crate) fn read_u64(data: &[u8], pos: usize) -> Result<u64> {
     if pos + 8 > data.len() {
         return err("unexpected end of box");
     }
@@ -2922,7 +3257,7 @@ fn cstring(data: &[u8], pos: usize) -> String {
     String::from_utf8_lossy(&data[pos.min(data.len())..end]).to_string()
 }
 
-fn fourcc(value: &[u8; 4]) -> String {
+pub(crate) fn fourcc(value: &[u8; 4]) -> String {
     value
         .iter()
         .map(|&b| {

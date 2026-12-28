@@ -129,7 +129,63 @@ fn scan_samples(
     Ok((histogram, types, sizes, sync_every))
 }
 
+fn is_heif_sequence_head(path: &str) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 64];
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    let head = &head[..n];
+    if head.len() < 16 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    let end = size.min(head.len()).max(16);
+    if &head[8..12] == b"msf1" {
+        return true;
+    }
+    head[16..end].chunks_exact(4).any(|c| c == b"msf1")
+}
+
+fn probe_heif_sequence(path: &str) -> std::io::Result<()> {
+    let data = std::fs::read(path)?;
+    let tracks = oc_heif::sequence_tracks(&data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
+    println!();
+    println!("=== HEIF SEQUENCE (msf1) ===");
+    field("tracks", &tracks.len().to_string());
+    for track in &tracks {
+        println!();
+        println!(
+            "=== TRACK {} ({}) ===",
+            track.id,
+            fourcc(&track.handler)
+        );
+        field("handler", &fourcc(&track.handler));
+        field("sample entry", &fourcc(&track.codec));
+        field("resolution", &format!("{}x{}", track.width, track.height));
+        field("frames", &track.frames.to_string());
+        field("timescale", &track.timescale.to_string());
+        let seconds = if track.timescale == 0 {
+            0.0
+        } else {
+            track.duration as f64 / track.timescale as f64
+        };
+        field("duration", &format!("{seconds:.3} s"));
+    }
+    Ok(())
+}
+
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
+    if is_heif_sequence_head(path) {
+        return probe_heif_sequence(path);
+    }
     {
         use std::io::Read;
         let mut head = [0u8; 4];
@@ -597,7 +653,7 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4|file.mkv> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv|file.heif> [--scan N]");
 }
 
 fn probe_mkv(path: &str) -> std::io::Result<()> {
