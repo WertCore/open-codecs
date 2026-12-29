@@ -19,6 +19,10 @@
 # summary says so.
 #
 # Measured: 101 streams bit-exact against FFmpeg, 94 rejected by name.
+# By the -jm rule 93 of the 101 match a JM reference YUV and none differs.
+# The two 4:0:0 streams (HPCAMOLQ, HPCVMOLQ) match in luma, but JM writes
+# neutral chroma planes too, so they are listed as having no reference
+# here. The other six have no package with a byte-identical bitstream.
 param([string]$dir = '', [string]$jm = '')
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot

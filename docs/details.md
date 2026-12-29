@@ -41,7 +41,7 @@ These rules are non-negotiable for all current and future codecs.
 | Area | State |
 |---|---|
 | HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, WPP, tiles, SPS and PPS scaling lists, bit exact vs FFmpeg and libde265 |
-| H.264 / AVC decoder (`oc-avc`) | Baseline, Main and High profiles, progressive 4:2:0 and 4:0:0 at 8 bits: CAVLC and CABAC; I, P and B slices with every partition and sub-partition; intra 4x4/8x8/16x16 and I_PCM; 4x4 and 8x8 transforms with scaling matrices; spatial and temporal direct; explicit, implicit and default weighted prediction; multiple slices, constrained intra, list modification, MMCO, long-term references and gaps in `frame_num`; POC types 0, 1 and 2; frame pictures of field-capable sequences; cropping; deblocking. Bit-exact on every accepted stream: all 101 decodable ITU-T H.264.1 conformance bitstreams match FFmpeg (`tests/avc_conformance.ps1`), 95 of them also the JM reference YUV shipped with them; `tests/avc.ps1` adds 40 libx264 clips (including two SPS switches) and 5 named rejections; eight VideoToolbox-encoded streams match too; `cargo test -p oc-avc` pins 13 committed clips by hash, single- and frame-threaded. Field pictures, MBAFF, 4:2:2/4:4:4, bit depth != 8, lossless transform bypass, FMO/ASO, SP/SI, data partitioning, redundant pictures and SVC/MVC are rejected by name (the other 94 conformance bitstreams). NEON/SSE2 kernels and frame threading; see Design notes. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
+| H.264 / AVC decoder (`oc-avc`) | Baseline, Main and High profiles, progressive 4:2:0 and 4:0:0 at 8 bits: CAVLC and CABAC; I, P and B slices with every partition and sub-partition; intra 4x4/8x8/16x16 and I_PCM; 4x4 and 8x8 transforms with scaling matrices; spatial and temporal direct; explicit, implicit and default weighted prediction; multiple slices, constrained intra, list modification, MMCO, long-term references and gaps in `frame_num`; POC types 0, 1 and 2; frame pictures of field-capable sequences; cropping; deblocking. Bit-exact on every accepted stream: all 101 decodable ITU-T H.264.1 conformance bitstreams match FFmpeg (`tests/avc_conformance.ps1`), 95 of them also the JM reference YUV shipped with them (93 through the script's `-jm` option, two monochrome streams compared in luma by hand); `tests/avc.ps1` adds 40 libx264 and hand-built clips (including two SPS switches), a damaged stream that must be reported and 5 named rejections; eight VideoToolbox-encoded streams match too; `cargo test -p oc-avc` pins 13 committed clips by hash, single- and frame-threaded. Field pictures, MBAFF, 4:2:2/4:4:4, bit depth != 8, lossless transform bypass, FMO/ASO, SP/SI, data partitioning, redundant pictures and SVC/MVC are rejected by name (the other 94 conformance bitstreams). NEON/SSE2 kernels and frame threading, but still slower than FFmpeg, which ground rule 3 does not allow: see Known gaps and Design notes. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset); single-track `hvc1` muxer (`oc_mp4::mux`) used by the encoder |
 | Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
@@ -403,7 +403,10 @@ unsupported formats. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
 conformance bitstreams, as mirrored at
 https://fate-suite.ffmpeg.org/h264-conformance/ and downloaded to
 `tests\clips\h264-conformance`. Each must match FFmpeg exactly or fail
-naming the feature listed for it.
+naming the feature listed for it. With `-jm <directory>` pointing at the
+extracted ITU packages, each decode is also compared with the JM reference
+YUV next to its bitstream; without it the summary says that this second
+oracle was not checked.
 
 `cargo test --release` runs the unit tests, including the inverse
 quantisation with scaling factors, the scaling list tables and derivation
@@ -514,6 +517,24 @@ the next row's top edge may still change. A picture predicts from a
 reference as soon as the rows its interpolation window touches are
 published. Direct prediction waits only for the co-located macroblock
 row. Readers only see published rows, which are never written again.
+
+An error in the slice data costs the picture it is in. Rows that were
+final before it stay valid, and nothing else of that picture is ever
+published: a picture that needs a missing row fails too instead of
+predicting from samples nobody decoded. The same holds for frames inferred
+for a `frame_num` gap and for pictures with macroblocks missing. Each lost
+picture is reported in its place in output order, from `decode_nal` or
+from `flush`, and `ocavcdecode` then exits with a failure. The pictures
+and errors are the same at every thread count, which the tests check on
+damaged, dropped and repeated slices.
+
+Memory follows Annex A: a frame may be as large as level 6.2 allows
+(139,264 macroblocks), and the reference frames, reordering depth and
+pictures in flight are bounded by the decoded picture buffer of that
+level. The signalled level is not enforced, because mislabelled streams
+are common and a crafted one can claim any level. A 176-byte stream that
+made the decoder commit 5 GB is now refused.
+
 The x86_64 kernels were tested under Rosetta (SSE4.2, no AVX2). AVX2
 versions and a buffer pool, to remove the ~0.08 s of system time spent
 faulting in fresh picture memory, are the next steps.
@@ -532,6 +553,16 @@ marks a picture unused exactly when the current RPS stops naming it (C.5.3),
 and keeps RPS entries that only later pictures use.
 
 ## Known gaps
+
+**H.264 is slower than FFmpeg.** At equal thread counts `oc-avc` takes 1.3
+to 2 times as long (table in Design notes), so ground rule 3 of
+`NEXT-STEPS.md`, be faster than the competitors, is not met and the codec
+is not finished. Next steps: AVX2 kernels for x86_64 and a picture buffer
+pool. The comparison was made on an Apple M2 only, not on x86_64 hardware.
+
+**H.264 has no error concealment.** A damaged picture, and those predicted
+from its damaged area, are reported as errors and not output, where FFmpeg
+shows an approximation.
 
 Features that currently return `Unsupported` rather than decoding wrongly:
 
