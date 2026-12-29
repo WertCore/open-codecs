@@ -224,22 +224,19 @@ impl<'m> CabacEncoder<'m> {
     fn encode_bin(&mut self, ctx: usize, bit: u32) {
         let (state, mps) = {
             let m = &self.models[ctx];
-            (m.state, m.mps)
+            (m.state(), m.mps())
         };
         let range9 = (self.width >> 23) as u32;
         let lps = (LPS_TABLE[state as usize][((range9 >> 6) & 3) as usize] as u64) * SCALE;
         let mut add = 0u64;
         if bit as u8 == mps {
             self.width -= lps;
-            self.models[ctx].state = NEXT_MPS[state as usize];
+            self.models[ctx] = ContextModel::new(NEXT_MPS[state as usize], mps);
         } else {
             add = self.width - lps;
             self.width = lps;
-            let model = &mut self.models[ctx];
-            if state == 0 {
-                model.mps ^= 1;
-            }
-            model.state = NEXT_LPS[state as usize];
+            let flipped = if state == 0 { mps ^ 1 } else { mps };
+            self.models[ctx] = ContextModel::new(NEXT_LPS[state as usize], flipped);
         }
         if add != 0 {
             self.add_low(add);

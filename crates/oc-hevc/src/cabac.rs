@@ -6,20 +6,6 @@
 
 use crate::error::{Error, Result};
 
-#[cfg(feature = "debug-traces")]
-fn trace_cabac() -> bool {
-    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ONCE.get_or_init(|| crate::trace::enabled("OC_CABAC"))
-}
-
-/// Release builds have no tracing: the check folds away completely instead of
-/// doing a OnceLock load on every bin.
-#[cfg(not(feature = "debug-traces"))]
-#[inline(always)]
-fn trace_cabac() -> bool {
-    false
-}
-
 /// rangeTabLPS: next range for the least probable symbol (H.265 table 9-44).
 const LPS_TABLE: [[u8; 4]; 64] = [
     [128, 176, 208, 240], [128, 167, 197, 227], [128, 158, 187, 216], [123, 150, 178, 205],
@@ -56,14 +42,58 @@ const NEXT_LPS: [u8; 64] = [
     33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-/// One adaptive binary probability model: 64 states plus the MPS bit.
+/// The state after a bin, for both possible bins, by packed state: `[0]` when
+/// the bin was the most probable one, `[1]` when it was not.
+const NEXT: [[u8; 128]; 2] = {
+    let mut next = [[0; 128]; 2];
+    let mut packed = 0;
+    while packed < 128 {
+        let state = packed >> 1;
+        let mps = (packed & 1) as u8;
+        next[0][packed] = NEXT_MPS[state] << 1 | mps;
+        // The other symbol becomes the probable one below state zero.
+        let flipped = if state == 0 { 1 - mps } else { mps };
+        next[1][packed] = NEXT_LPS[state] << 1 | flipped;
+        packed += 1;
+    }
+    next
+};
+
+/// `LPS_TABLE` for the two range bits in place, `range & 0xc0 | state`.
+const LPS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = LPS_TABLE[i & 63][i >> 6];
+        i += 1;
+    }
+    table
+};
+
+/// One adaptive binary probability model: a state from 0 to 63 and the most
+/// probable symbol, packed into a byte that indexes the transition table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct ContextModel {
-    pub state: u8,
-    pub mps: u8,
-}
+pub struct ContextModel(u8);
 
 impl ContextModel {
+    pub fn new(state: u8, mps: u8) -> ContextModel {
+        ContextModel(state << 1 | mps & 1)
+    }
+
+    pub fn state(self) -> u8 {
+        self.0 >> 1
+    }
+
+    /// The most probable symbol.
+    pub fn mps(self) -> u8 {
+        self.0 & 1
+    }
+
+    /// The whole byte, for the entries that hold a counter instead.
+    pub(crate) fn raw(&mut self) -> &mut u8 {
+        &mut self.0
+    }
+
     /// Initialises the model from the 8 bit initValue of the standard
     /// (clause 9.3.2.2), with slope and intersection derived from SliceQpY.
     pub fn init(&mut self, init_value: u32, qp: i32) {
@@ -73,255 +103,159 @@ impl ContextModel {
         let n = (intercept << 3) - 16;
         let qp = qp.clamp(0, 51);
         let pre = (((m * qp) >> 4) + n).clamp(1, 126);
-        if pre <= 63 {
-            self.mps = 0;
-            self.state = (63 - pre) as u8;
+        *self = if pre <= 63 {
+            ContextModel::new((63 - pre) as u8, 0)
         } else {
-            self.mps = 1;
-            self.state = (pre - 64) as u8;
-        }
-    }
-
-    pub fn set_uninitialised_p(&mut self) {
-        self.state = 0;
-        self.mps = 0;
+            ContextModel::new((pre - 64) as u8, 1)
+        };
     }
 }
 
+/// Position of the least significant bit of ivlOffset in `value`. The bit above
+/// its nine is for doubling it.
+const SCALE: u32 = 54;
+
+/// The arithmetic decoder of 9.3.4.3.
+///
+/// The standard keeps nine bits of offset and reads the stream bit by bit.
+/// Here the offset sits at the top of a 64-bit register with the bits that
+/// follow it in the stream below, so that comparing with the range, scaled to
+/// the same place, gives the same result, and renormalising is one shift.
+#[derive(Clone, Copy)]
 pub struct CabacDecoder<'a> {
     data: &'a [u8],
-    /// Next byte of `data` that has not been loaded into the bit buffer.
-    next_byte: usize,
-    /// Bit buffer, left aligned: the next bit to consume is bit 63 and the
-    /// `bits` valid bits occupy the top of the word.
-    buf: u64,
-    /// Number of valid bits left in `buf`.
-    bits: u32,
-    /// Bits consumed so far (for diagnostics and PCM alignment).
-    bit_pos: usize,
+    /// ivlOffset at bit [`SCALE`], and `ahead` more bits of the stream below.
+    value: u64,
+    /// ivlCurrRange, 256 to 510 between operations.
     range: u32,
-    offset: u32,
-    pub overread: usize,
-    bins: usize,
+    /// Bits read beyond ivlOffset. Always at least 16 between operations.
+    ahead: i32,
+    /// Next byte of `data` to load.
+    next_byte: usize,
 }
 
 impl<'a> CabacDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        let mut decoder = CabacDecoder {
-            data,
-            next_byte: 0,
-            buf: 0,
-            bits: 0,
-            bit_pos: 0,
-            range: 510,
-            offset: 0,
-            overread: 0,
-            bins: 0,
-        };
-        let bits = decoder.read_bits(9);
-        decoder.offset = bits;
-        if trace_cabac() {
-            eprintln!(
-                "init r:{} v:{} bytes {:02x?}",
-                decoder.range,
-                decoder.offset,
-                &data[..data.len().min(8)]
-            );
-        }
+        let mut decoder = CabacDecoder { data, value: 0, range: 510, ahead: 0, next_byte: 0 };
+        decoder.start(0);
         decoder
     }
 
-    pub fn byte_position(&self) -> usize {
-        self.bit_pos >> 3
-    }
-
-    pub fn bit_position(&self) -> usize {
-        self.bit_pos
-    }
-
-    /// Number of bins decoded so far, context-coded and bypass.
-    #[inline]
-    pub fn bins(&self) -> usize {
-        self.bins
-    }
-
-    /// Moves to the raw PCM samples after a pcm_flag of one (9.3.2.5).
-    ///
-    /// The encoder flushes its register after that bin (9.3.4.3.5), and the
-    /// last bit it writes is the last of the nine this decoder has already
-    /// read. The samples start at the next byte boundary.
-    pub fn pcm_align(&mut self) {
-        let target = (self.bit_pos + 7) & !7;
-        while self.bit_pos < target {
-            self.read_bit();
-        }
-    }
-
-    /// Reads raw PCM sample bits after [`pcm_align`].  Samples are packed
-    /// most-significant bit first starting at the byte boundary.
-    pub fn read_pcm_bits(&mut self, count: u32) -> u32 {
-        self.read_bits(count)
-    }
-
-    /// Restarts the arithmetic coder at the current byte position with its
-    /// initial state, as after a PCM block's raw samples (H.265 9.3.4.5).
-    /// Context models are the caller's and keep their evolved state.
-    pub fn pcm_restart(&mut self) {
-        debug_assert!(self.bit_pos & 7 == 0);
+    /// Initialises the engine at a byte position (9.3.2.5).
+    fn start(&mut self, byte: usize) {
+        self.next_byte = byte;
+        self.value = 0;
         self.range = 510;
-        self.offset = self.read_bits(9);
-        self.overread = 0;
+        // The first nine bits are the offset itself.
+        self.ahead = -9;
+        self.refill();
     }
 
-    /// Loads more bytes into the bit buffer.  The `bits` valid bits occupy
-    /// the top of `buf`; new bytes are appended right below them.
-    #[inline(never)]
-    fn refill(&mut self) {
-        if self.bits < 16 {
-            if let Some(&[a, b, c, d]) = self.data.get(self.next_byte..self.next_byte + 4) {
-                let v = u32::from_be_bytes([a, b, c, d]) as u64;
-                self.buf |= v << (32 - self.bits);
-                self.bits += 32;
-                self.next_byte += 4;
-                return;
-            }
-        }
-        while self.bits <= 56 && self.next_byte < self.data.len() {
-            self.buf |= (self.data[self.next_byte] as u64) << (56 - self.bits);
-            self.bits += 8;
-            self.next_byte += 1;
-        }
+    /// Bits of the stream used so far, those in the offset included.
+    pub fn bit_position(&self) -> usize {
+        (self.next_byte * 8).saturating_sub(self.ahead as usize)
     }
 
-    /// Reads `n` bits (0..=7) from the bit buffer.  Bits past the end of the
-    /// stream read as zero and are counted in `overread`.
+    pub fn byte_position(&self) -> usize {
+        self.bit_position() >> 3
+    }
+
+    /// Loads four bytes when fewer than 16 bits are ready. Zeros follow the
+    /// end of the data.
     #[inline(always)]
-    fn take_bits(&mut self, n: u32) -> u32 {
-        if self.bits < n {
-            self.refill();
-            if self.bits < n {
-                return self.take_bits_slow(n);
-            }
+    fn refill(&mut self) {
+        if self.ahead < 16 {
+            let word = match self.data.get(self.next_byte..self.next_byte + 4) {
+                Some(&[a, b, c, d]) => u32::from_be_bytes([a, b, c, d]),
+                _ => self.last_word(),
+            };
+            // Bits ready before this: at most 15, so there is room for 32.
+            self.value |= (word as u64) << (SCALE as i32 - 32 - self.ahead);
+            self.ahead += 32;
+            self.next_byte += 4;
         }
-        let v = ((self.buf >> 57) as u32) >> (7 - n);
-        self.buf <<= n;
-        self.bits -= n;
-        self.bit_pos += n as usize;
-        v
     }
 
-    /// Tail path of [`take_bits`] once the bitstream is exhausted: returns
-    /// the remaining real bits left-aligned in an `n` bit field, pads the
-    /// rest with zeros and counts the missing bits as overread.
     #[cold]
     #[inline(never)]
-    fn take_bits_slow(&mut self, n: u32) -> u32 {
-        let have = self.bits.min(n);
-        let v = if have > 0 {
-            ((self.buf >> (64 - have)) as u32) & ((1u32 << have) - 1)
-        } else {
-            0
-        };
-        self.buf = 0;
-        self.bits = 0;
-        self.bit_pos += n as usize;
-        self.overread += (n - have) as usize;
-        v << (n - have)
+    fn last_word(&self) -> u32 {
+        let byte = |i: usize| self.data.get(self.next_byte + i).copied().unwrap_or(0);
+        u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)])
     }
 
-    /// One bit from the stream, MSB first.
-    #[inline(always)]
-    fn read_bit(&mut self) -> u32 {
-        self.take_bits(1)
-    }
-
-    #[inline(always)]
-    pub fn read_bits(&mut self, count: u32) -> u32 {
-        let mut value = 0u32;
-        let mut left = count;
-        while left > 0 {
-            let n = left.min(7);
-            value = (value << n) | self.take_bits(n);
-            left -= n;
-        }
-        value
-    }
-
-    /// Reads `count` bypass bins (fixed probability one half) MSB first.
-    #[inline(always)]
-    pub fn read_bypass_bits(&mut self, count: u32) -> u32 {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | self.decode_bypass();
-        }
-        value
-    }
-
-    /// Renormalises the arithmetic coder after a bin.  The shift is computed
-    /// from the leading zeros of the range instead of a bit loop; the range
-    /// is at least 2 here, so at most seven bits are shifted in.
-    #[inline(always)]
-    fn renormalize(&mut self) {
-        let shift = self.range.leading_zeros().saturating_sub(23);
-        self.range <<= shift;
-        if self.bits < 16 {
-            self.refill();
-        }
-        let nbits = if self.bits < shift {
-            self.take_bits_slow(shift)
-        } else {
-            let v = ((self.buf >> 57) as u32) >> (7 - shift);
-            self.buf <<= shift;
-            self.bits -= shift;
-            self.bit_pos += shift as usize;
-            v
-        };
-        self.offset = ((self.offset << shift) | nbits) & 0x1ff;
-    }
-
-    /// Decodes one bin using an adaptive context.
+    /// Decodes one bin using an adaptive context (9.3.4.3.2).
+    ///
+    /// Which way a bin goes is hard to predict, so nothing branches on it.
     #[inline(always)]
     pub fn decode_bin(&mut self, ctx: &mut ContextModel) -> u32 {
-        let state = ctx.state as usize & 63;
-        let mps = ctx.mps;
-        let lps = LPS_TABLE[state][((self.range >> 6) & 3) as usize] as u32;
-        let range_mps = self.range - lps;
-        let is_lps = (self.offset >= range_mps) as u32;
-        // The MPS/LPS choice is data dependent and unpredictable, so it is
-        // made branchless: subtract, select range and state, and flip the
-        // most probable symbol when an LPS leaves state zero (H.265
-        // 9.3.4.2.2).
-        self.offset -= range_mps & 0u32.wrapping_sub(is_lps);
-        self.range = if is_lps != 0 { lps } else { range_mps };
-        ctx.state = if is_lps != 0 { NEXT_LPS[state] } else { NEXT_MPS[state] };
-        ctx.mps = mps ^ (is_lps & ((state == 0) as u32)) as u8;
-        self.renormalize();
-        self.bins += 1;
-        (mps ^ is_lps as u8) as u32
+        let packed = ctx.0 as usize & 127;
+        let lps = LPS[(self.range & 0xc0) as usize | packed >> 1] as u32;
+        let mps_range = self.range - lps;
+        let scaled = (mps_range as u64) << SCALE;
+        let is_lps = self.value >= scaled;
+        let range = if is_lps { lps } else { mps_range };
+        self.value -= if is_lps { scaled } else { 0 };
+        ctx.0 = NEXT[is_lps as usize][packed];
+        // Back to nine bits; at most seven are missing.
+        let shift = range.leading_zeros() - 23;
+        self.range = range << shift;
+        self.value <<= shift;
+        self.ahead -= shift as i32;
+        self.refill();
+        (packed as u32 & 1) ^ is_lps as u32
     }
 
-    /// Decodes a bin with a fixed probability of one half.
+    /// Decodes a bin with a fixed probability of one half (9.3.4.3.4).
     #[inline(always)]
     pub fn decode_bypass(&mut self) -> u32 {
-        // offset stays below range, which is at most 510, so no masking is
-        // needed here; the shift keeps the 9 bit invariant.
-        if self.bits < 16 {
-            self.refill();
+        self.value <<= 1;
+        self.ahead -= 1;
+        let scaled = (self.range as u64) << SCALE;
+        let bin = self.value >= scaled;
+        self.value -= if bin { scaled } else { 0 };
+        self.refill();
+        bin as u32
+    }
+
+    /// Reads `count` bypass bins, up to 32, most significant first.
+    ///
+    /// Each bin asks whether the range fits once more into twice the offset,
+    /// which is long division: the bins are the quotient of the offset, with
+    /// `count` more bits of the stream, by the range.
+    #[inline(always)]
+    pub fn read_bypass_bits(&mut self, count: u32) -> u32 {
+        if count > 16 {
+            let high = self.read_bypass_bits(count - 16);
+            return high << 16 | self.read_bypass_bits(16);
         }
-        let bit_in = if self.bits >= 1 {
-            let b = (self.buf >> 63) as u32;
-            self.buf <<= 1;
-            self.bits -= 1;
-            self.bit_pos += 1;
-            b
-        } else {
-            self.take_bits_slow(1)
-        };
-        self.offset = (self.offset << 1) | bit_in;
-        let sub = (self.offset >= self.range) as u32;
-        self.offset -= self.range * sub;
-        self.bins += 1;
-        sub
+        let shift = SCALE - count;
+        let quotient = (self.value >> shift) as u32 / self.range;
+        self.value -= ((quotient * self.range) as u64) << shift;
+        self.value <<= count;
+        self.ahead -= count as i32;
+        self.refill();
+        quotient
+    }
+
+    /// Counts bypass bins of one up to the first zero, which it reads too, or
+    /// up to `max` ones.
+    #[inline(always)]
+    pub fn decode_unary_bypass(&mut self, max: u32) -> u32 {
+        let mut ones = 0;
+        while ones < max && self.decode_bypass() == 1 {
+            ones += 1;
+        }
+        ones
+    }
+
+    /// Exp-Golomb order k with bypass bins (clause 9.3.3.3).
+    pub fn decode_bypass_egk(&mut self, k: u32) -> Result<u32> {
+        let ones = self.decode_unary_bypass(32);
+        let bits = k + ones;
+        if bits > 30 {
+            return Err(Error::Cabac("exp-golomb order overflow"));
+        }
+        Ok(((1 << ones) - 1 << k) + self.read_bypass_bits(bits))
     }
 
     /// Alignment before bypass bins (cabac_bypass_alignment_enabled_flag,
@@ -330,45 +264,40 @@ impl<'a> CabacDecoder<'a> {
         self.range = 256;
     }
 
-    /// Decodes the end_of_slice_segment_flag style termination bin.
+    /// Decodes a bin that ends something: a slice segment, a substream, or
+    /// the entropy coded data before PCM samples (9.3.4.3.5).
     #[inline(always)]
     pub fn decode_terminate(&mut self) -> u32 {
-        self.range = self.range.wrapping_sub(2);
-        let bit = if self.offset >= self.range {
-            1
-        } else {
-            self.renormalize();
-            0
-        };
-        self.bins += 1;
-        bit
+        self.range -= 2;
+        if self.value >= (self.range as u64) << SCALE {
+            return 1;
+        }
+        let shift = self.range.leading_zeros() - 23;
+        self.range <<= shift;
+        self.value <<= shift;
+        self.ahead -= shift as i32;
+        self.refill();
+        0
     }
 
-    /// Unary with bypass bins, used for coeff_abs_level_remaining prefix.
-    pub fn decode_unary_bypass(&mut self, max: u32) -> Result<u32> {
-        let mut value = 0u32;
-        while value < max && self.decode_bypass() == 1 {
-            value += 1;
-        }
-        Ok(value)
+    /// Byte position of the raw PCM samples after a pcm_flag of one (9.3.2.5).
+    ///
+    /// The encoder flushes its register after that bin (9.3.4.3.5), and the
+    /// last bit it writes is the last of the nine this decoder has already
+    /// read. The samples start at the next byte boundary.
+    pub fn pcm_position(&self) -> usize {
+        self.bit_position().div_ceil(8)
     }
 
-    /// Exp-Golomb order k with bypass bins (clause 9.3.3.3).
-    pub fn decode_bypass_egk(&mut self, k: u32) -> Result<u32> {
-        let mut base = 0u32;
-        let mut n = k;
-        loop {
-            if self.decode_bypass() == 0 {
-                break;
-            }
-            if n >= 31 {
-                return Err(Error::Cabac("exp-golomb order overflow"));
-            }
-            base += 1 << n;
-            n += 1;
-        }
-        let suffix = self.read_bypass_bits(n);
-        Ok(base + suffix)
+    /// The data the decoder reads.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Restarts the arithmetic decoder at a byte position, as after raw PCM
+    /// samples. Context models are the caller's and keep their state.
+    pub fn restart(&mut self, byte: usize) {
+        self.start(byte);
     }
 }
 
@@ -390,7 +319,7 @@ mod tests {
         let mut model = ContextModel::default();
         for value in 0..256u32 {
             model.init(value, 26);
-            assert!(model.state <= 63);
+            assert!(model.state() <= 63);
         }
     }
 
@@ -406,11 +335,114 @@ mod tests {
     fn pcm_samples_start_at_the_byte_after_the_bits_already_read() {
         // Nine bits are read at the start; with up to seven more the next
         // whole byte is the third one.
-        for extra in 0..=7 {
+        for extra in 0..=8 {
             let mut cabac = CabacDecoder::new(&[0; 8]);
-            cabac.read_bits(extra);
-            cabac.pcm_align();
-            assert_eq!(cabac.bit_position(), 16, "{extra} bits");
+            cabac.read_bypass_bits(extra);
+            assert_eq!(cabac.pcm_position(), 2 + (extra > 7) as usize, "{extra} bits");
+        }
+    }
+
+    /// The engine as the standard words it: nine bits of offset, and one bit
+    /// of the stream at a time.
+    struct Model<'a> {
+        data: &'a [u8],
+        position: usize,
+        range: u32,
+        offset: u32,
+    }
+
+    impl Model<'_> {
+        fn new(data: &[u8]) -> Model<'_> {
+            let mut model = Model { data, position: 0, range: 510, offset: 0 };
+            (0..9).for_each(|_| model.shift());
+            model
+        }
+
+        fn shift(&mut self) {
+            let byte = self.data.get(self.position / 8).copied().unwrap_or(0);
+            self.offset = self.offset << 1 | (byte >> (7 - self.position % 8) & 1) as u32;
+            self.position += 1;
+        }
+
+        fn renormalise(&mut self) {
+            while self.range < 256 {
+                self.range <<= 1;
+                self.shift();
+            }
+        }
+
+        fn bin(&mut self, state: &mut u8, mps: &mut u8) -> u32 {
+            let lps = LPS_TABLE[*state as usize][(self.range >> 6 & 3) as usize] as u32;
+            self.range -= lps;
+            let mut bin = *mps;
+            if self.offset >= self.range {
+                bin ^= 1;
+                self.offset -= self.range;
+                self.range = lps;
+                *mps ^= (*state == 0) as u8;
+                *state = NEXT_LPS[*state as usize];
+            } else {
+                *state = NEXT_MPS[*state as usize];
+            }
+            self.renormalise();
+            bin as u32
+        }
+
+        fn bypass(&mut self) -> u32 {
+            self.shift();
+            let bin = (self.offset >= self.range) as u32;
+            self.offset -= self.range * bin;
+            bin
+        }
+
+        fn terminate(&mut self) -> u32 {
+            self.range -= 2;
+            if self.offset >= self.range {
+                return 1;
+            }
+            self.renormalise();
+            0
+        }
+    }
+
+    #[test]
+    fn matches_the_engine_of_the_standard() {
+        let mut seed = 12_345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            seed >> 16
+        };
+        for run in 0..200 {
+            let mut data: Vec<u8> = (0..60).map(|_| next() as u8).collect();
+            data[0] &= 0x7f; // an offset below the initial range
+            let mut fast = CabacDecoder::new(&data);
+            let mut slow = Model::new(&data);
+            let mut contexts = [(ContextModel::default(), 0u8, 0u8); 4];
+            // On past the end of the data, where zeros follow.
+            for step in 0..600 {
+                let what = format!("run {run} step {step}");
+                match next() % 8 {
+                    0 => {
+                        let count = next() % 33;
+                        let want = (0..count).fold(0u32, |v, _| v << 1 | slow.bypass());
+                        assert_eq!(fast.read_bypass_bits(count), want, "{what}: {count} bins");
+                    }
+                    1 => assert_eq!(fast.decode_bypass(), slow.bypass(), "{what}"),
+                    2 => {
+                        let bin = slow.terminate();
+                        assert_eq!(fast.decode_terminate(), bin, "{what}");
+                        if bin == 1 {
+                            break;
+                        }
+                    }
+                    _ => {
+                        let (model, state, mps) = &mut contexts[next() as usize % 4];
+                        assert_eq!(fast.decode_bin(model), slow.bin(state, mps), "{what}");
+                        assert_eq!((model.state(), model.mps()), (*state, *mps), "{what}");
+                    }
+                }
+                assert_eq!(fast.bit_position(), slow.position, "{what}");
+            }
         }
     }
 }

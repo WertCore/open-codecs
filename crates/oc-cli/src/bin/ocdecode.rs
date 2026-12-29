@@ -364,10 +364,10 @@ fn main() {
             t.total_ns() as f64 / 1e6 / n,
         );
         eprintln!(
-            "bins {:.1} M per picture, {:.2} ns/bin, {:.1} M bins/s",
-            t.bins as f64 / 1e6 / n,
-            t.ns_per_bin(),
-            if t.ns_per_bin() > 0.0 { 1e3 / t.ns_per_bin() } else { 0.0 },
+            "slice data {:.1} Mbit per picture, {:.2} ns/bit, {:.1} Mbit/s",
+            t.bits as f64 / 1e6 / n,
+            t.ns_per_bit(),
+            if t.ns_per_bit() > 0.0 { 1e3 / t.ns_per_bit() } else { 0.0 },
         );
     }
 }

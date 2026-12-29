@@ -65,9 +65,9 @@ pub struct Timings {
     pub deblock_ns: u64,
     /// Sample adaptive offset.
     pub sao_ns: u64,
-    /// Context-coded and bypass bins read while parsing.  Dividing
+    /// Bits of slice data read while parsing.  Dividing
     /// `parse_ns` by this separates entropy cost from reconstruction cost.
-    pub bins: u64,
+    pub bits: u64,
 }
 
 impl Timings {
@@ -75,19 +75,19 @@ impl Timings {
         self.parse_ns += other.parse_ns;
         self.deblock_ns += other.deblock_ns;
         self.sao_ns += other.sao_ns;
-        self.bins += other.bins;
+        self.bits += other.bits;
     }
 
     pub fn total_ns(&self) -> u64 {
         self.parse_ns + self.deblock_ns + self.sao_ns
     }
 
-    /// Nanoseconds spent per decoded bin, or zero when nothing was decoded.
-    pub fn ns_per_bin(&self) -> f64 {
-        if self.bins == 0 {
+    /// Nanoseconds spent per bit of slice data, or zero when nothing was decoded.
+    pub fn ns_per_bit(&self) -> f64 {
+        if self.bits == 0 {
             0.0
         } else {
-            self.parse_ns as f64 / self.bins as f64
+            self.parse_ns as f64 / self.bits as f64
         }
     }
 }
@@ -395,7 +395,10 @@ impl Decoder {
         }
         let backlog = self.workers.as_ref().map_or(0, Workers::count);
         while let Some(front) = self.ready.front() {
-            if !all && self.ready.len() <= backlog && !front.frame.is_finished() {
+            // Without workers only the picture being decoded is unfinished,
+            // and waiting for that one here would never end.
+            let wait = all || (self.workers.is_some() && self.ready.len() > backlog);
+            if !wait && !front.frame.is_finished() {
                 break;
             }
             let Output { frame, show } = self.ready.pop_front().expect("the front exists");
@@ -1147,14 +1150,14 @@ fn decode_slice(
                         init_contexts(init_type, slice_qp),
                         CabacDecoder::new(&rbsp_ref[first.start.min(rbsp_ref.len() - 1)..]),
                     );
-                    let mut bins = 0usize;
+                    let mut bits = 0usize;
                     let mut ended = None;
                     for (k, job) in jobs_slice.iter().enumerate() {
                         if k > 0 {
                             wd.begin_tile(rbsp_ref, job.start, init_type, slice_qp);
                         }
                         let end = decode_tile(&mut wd, job, wctb, ctb, slice_id)?;
-                        bins += wd.cabac.bins();
+                        bits += wd.cabac.bit_position();
                         if let Some((row, col)) = end {
                             ended = Some((job.tile, row, col));
                             break;
@@ -1163,7 +1166,7 @@ fn decode_slice(
                     Ok(TileChunkResult {
                         pic: wd.pic,
                         sao: wd.sao,
-                        bins,
+                        bits,
                         ended,
                         models: wd.models,
                     })
@@ -1179,8 +1182,8 @@ fn decode_slice(
             }
             (tile0_res, results)
         });
-        let (ended0, mut total_bins) = match tile0_res {
-            Ok(ended) => (ended.map(|(r, c)| (0usize, r, c)), d.cabac.bins()),
+        let (ended0, mut total_bits) = match tile0_res {
+            Ok(ended) => (ended.map(|(r, c)| (0usize, r, c)), d.cabac.bit_position()),
             Err(e) => return Err(e),
         };
         let mut ended = ended0;
@@ -1203,7 +1206,7 @@ fn decode_slice(
                     ended_models = Some(res.models);
                 }
             }
-            total_bins += res.bins;
+            total_bits += res.bits;
             scratch.push(res.pic);
         }
         if let Some(models) = ended_models {
@@ -1235,7 +1238,7 @@ fn decode_slice(
         timings.add(Timings {
             parse_ns: parsed.as_nanos() as u64,
             deblock_ns: (started.elapsed() - parsed).as_nanos() as u64,
-            bins: total_bins as u64,
+            bits: total_bits as u64,
             ..Timings::default()
         });
         return Ok(PictureSeed {
@@ -1249,9 +1252,9 @@ fn decode_slice(
                 next_addr,
         });
     }
-    // Tiles and wavefront rows each start a fresh CabacDecoder; bins read
+    // Tiles and wavefront rows each start a fresh CabacDecoder; bits read
     // before the replacement still count towards the picture's total.
-    let mut prev_bins = 0usize;
+    let mut prev_bits = 0usize;
     let mut substream = 0usize;
     let tile_at = |addr: usize| pps.tile_of(wctb as u32, &column_bd, &row_bd, addr as u32);
     for (idx, &addr) in tile_order.iter().enumerate() {
@@ -1274,7 +1277,7 @@ fn decode_slice(
             }
             substream += 1;
             let start = *substreams.get(substream).ok_or(Error::Cabac("missing entry point"))?;
-            prev_bins += d.cabac.bins();
+            prev_bits += d.cabac.bit_position();
             d.cabac = CabacDecoder::new(&rbsp[start..]);
         }
         let tile_y0: usize =
@@ -1324,7 +1327,7 @@ fn decode_slice(
     }
     timings.add(Timings {
         parse_ns: started.elapsed().as_nanos() as u64,
-        bins: prev_bins as u64 + d.cabac.bins() as u64,
+        bits: prev_bits as u64 + d.cabac.bit_position() as u64,
         ..Timings::default()
     });
     if sps.separate_colour_plane {
@@ -1493,7 +1496,7 @@ struct TileJob {
 struct TileChunkResult {
     pic: Picture,
     sao: Vec<sao::SaoInfo>,
-    bins: usize,
+    bits: usize,
     /// `(tile, row, col)` of the coding tree block whose
     /// end_of_slice_segment_flag was one, when the slice ended inside the
     /// chunk.
@@ -1943,7 +1946,7 @@ impl<'a> Dec<'a> {
             let c_max = (1u32 << (bit_depth.min(10) - 5)) - 1;
             let mut magnitude = [0u32; 4];
             for m in magnitude.iter_mut() {
-                *m = self.cabac.decode_unary_bypass(c_max)?;
+                *m = self.cabac.decode_unary_bypass(c_max);
             }
             if crate::trace::enabled("OC_BINS") {
                 eprintln!("sao c{} type {} abs {:?}", c, ty, magnitude);
@@ -2193,7 +2196,9 @@ impl<'a> Dec<'a> {
     /// the arithmetic coder restarts at the next byte.
     fn decode_pcm_block(&mut self, x0: usize, y0: usize, log2_cb: u32) -> Result<()> {
         let n = 1usize << log2_cb;
-        self.cabac.pcm_align();
+        let start = self.cabac.pcm_position();
+        let mut samples = crate::bitreader::BitReader::new(self.cabac.data());
+        samples.set_bit_pos(start * 8);
         let mono = self.pic.chroma_format_idc == 0;
         for c in 0..3 {
             if c > 0 && mono {
@@ -2211,7 +2216,7 @@ impl<'a> Dec<'a> {
             let plane = self.pic.plane_mut(c);
             for yy in 0..ch {
                 for xx in 0..cw {
-                    let v = self.cabac.read_pcm_bits(pcm_bd) as i32;
+                    let v = samples.u(pcm_bd)? as i32;
                     let scaled = if bd >= pcm_bd {
                         v << (bd - pcm_bd)
                     } else {
@@ -2221,7 +2226,7 @@ impl<'a> Dec<'a> {
                 }
             }
         }
-        self.cabac.pcm_restart();
+        self.cabac.restart(samples.bit_pos().div_ceil(8));
         self.pic.info.set_pcm(x0, y0, n, n);
         Ok(())
     }

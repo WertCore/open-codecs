@@ -122,3 +122,75 @@ fn missing_slices_are_errors_with_any_number_of_threads() {
         }
     }
 }
+
+/// The bits of `data` from `from` to `to`.
+fn bits(data: &[u8], from: usize, to: usize) -> Vec<bool> {
+    (from..to).map(|i| data[i / 8] >> (7 - i % 8) & 1 != 0).collect()
+}
+
+fn bytes(bits: &[bool]) -> Vec<u8> {
+    bits.chunks(8).map(|byte| (0..8).fold(0, |v, i| v << 1 | *byte.get(i).unwrap_or(&false) as u8)).collect()
+}
+
+/// Rewrites a stream so that its pictures have a pic_output_flag of zero.
+fn hide_pictures(stream: &[u8]) -> Vec<u8> {
+    use oc_hevc::bitreader::{ebsp_to_rbsp, rbsp_to_ebsp, BitReader};
+    use oc_hevc::param::{Pps, Sps};
+    let (mut sps, mut pps) = (Sps::default(), Pps::default());
+    let mut out = Vec::new();
+    for nal in oc_hevc::nal::split_annex_b(stream) {
+        let mut rbsp = ebsp_to_rbsp(nal);
+        let nal_type = nal[0] >> 1;
+        match nal_type {
+            33 => sps = Sps::parse_nal(nal).unwrap(),
+            34 => {
+                pps = Pps::parse_nal(nal).unwrap();
+                // Two ids of zero and one flag come before
+                // output_flag_present_flag.
+                assert_eq!((pps.id, pps.sps_id), (0, 0));
+                rbsp[2] |= 0x10;
+            }
+            0..=31 => {
+                let ctbs = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
+                let header = oc_hevc::slice_header::SliceHeader::parse(nal, &sps, &pps, ctbs).unwrap();
+                let mut r = BitReader::new(&rbsp);
+                r.skip(16).unwrap();
+                let first = r.flag().unwrap();
+                if nal_type >= 16 {
+                    r.bit().unwrap();
+                }
+                r.ue().unwrap();
+                if !first {
+                    r.skip(u32::BITS - (ctbs - 1).leading_zeros()).unwrap();
+                }
+                r.ue().unwrap(); // slice_type, which pic_output_flag follows
+                let end = header.header_byte_offset * 8;
+                let mut new = bits(&rbsp, 0, r.bit_pos());
+                new.push(false);
+                // Without the old alignment: a one and the zeros after it.
+                new.extend(bits(&rbsp, r.bit_pos(), end));
+                while new.pop() == Some(false) {}
+                new.push(true);
+                let mut changed = bytes(&new);
+                changed.extend(&rbsp[header.header_byte_offset..]);
+                rbsp = changed;
+            }
+            _ => {}
+        }
+        out.extend([0, 0, 0, 1]);
+        out.extend(rbsp_to_ebsp(&rbsp));
+    }
+    out
+}
+
+/// Pictures that are not output are decoded all the same. Nobody may wait for
+/// one while its slices are still arriving.
+#[test]
+fn hidden_pictures_of_several_slices() {
+    let path = format!("{}/tests/data/wpp_slices.265", env!("CARGO_MANIFEST_DIR"));
+    let hidden = hide_pictures(&std::fs::read(path).unwrap());
+    for threads in [1, 3] {
+        let (pictures, errors) = decode_damaged(&hidden, threads);
+        assert_eq!((pictures.len(), errors), (0, 0), "{threads} threads");
+    }
+}

@@ -589,7 +589,7 @@ pub fn decode(
         // The rice parameter starts from zero and stays below five, or starts
         // from statistics of earlier blocks and is not limited (9.3.3.11).
         let (mut rice, rice_max) = if sps.persistent_rice {
-            (models[rice_stat].state as u32 / 4, u32::MAX)
+            (*models[rice_stat].raw() as u32 / 4, u32::MAX)
         } else {
             (0, 4)
         };
@@ -600,7 +600,7 @@ pub fn decode(
                 if update_stat {
                     // The first one of each sub-block adapts the statistics.
                     update_stat = false;
-                    let stat = &mut models[rice_stat].state;
+                    let stat = models[rice_stat].raw();
                     if value >= 3 << (*stat / 4) {
                         *stat += 1;
                     } else if 2 * value < 1 << (*stat / 4) && *stat > 0 {
