@@ -14,14 +14,13 @@ use crate::inter::{self, Weight};
 use crate::intra::{self, Edge4, Edge8};
 use crate::mbinfo::{quad_of, MbInfo, RASTER_TO_ZORDER, ZORDER_TO_RASTER};
 use crate::param::{Pps, Sps};
-use crate::picture::Picture;
 use crate::transform::{self, LevelScale, ZIGZAG_4X4, ZIGZAG_8X8};
 use crate::vlc;
 
 /// One entry of a reference picture list.
 #[derive(Clone, Debug)]
 pub struct RefPic {
-    pub pic: Arc<Picture>,
+    pub pic: Arc<crate::shared::SharedPicture>,
     pub poc: i32,
     pub long_term: bool,
 }
@@ -537,6 +536,7 @@ impl<'a> SliceDecoder<'a> {
         self.recon_inter(&info)?;
         self.last_dqp_nonzero = false;
         self.cur.mb_infos[self.addr] = info;
+        self.cur.mb_done(self.addr);
         Ok(())
     }
 
@@ -560,6 +560,7 @@ impl<'a> SliceDecoder<'a> {
             info.nonzero = [true; 16];
             self.recon_pcm();
             self.cur.mb_infos[self.addr] = info;
+            self.cur.mb_done(self.addr);
             return Ok(());
         }
         let dqp = self.mb.qp_delta;
@@ -597,6 +598,7 @@ impl<'a> SliceDecoder<'a> {
             self.residual_chroma(&info);
         }
         self.cur.mb_infos[self.addr] = info;
+        self.cur.mb_done(self.addr);
         Ok(())
     }
 
@@ -2172,9 +2174,9 @@ impl<'a> SliceDecoder<'a> {
         let col = self.refs[1]
             .first()
             .ok_or(Error::Invalid("direct prediction without RefPicList1[0]"))?;
-        let infos = &col.pic.mb_infos;
-        let m = infos
-            .get(self.addr)
+        let m = col
+            .pic
+            .info(self.addr)
             .ok_or(Error::Invalid("collocated picture size mismatch"))?;
         let b = if self.sps.direct_8x8_inference_flag {
             let q = quad_of(b4);
@@ -2764,15 +2766,56 @@ impl<'a> SliceDecoder<'a> {
         let (cx, cy) = (gx as usize / 2, gy as usize / 2);
         let lo = gy as usize * ys + gx as usize;
         let co = cy * cs + cx;
-        let rp = |list: usize| &self.refs[list][refs[list] as usize].pic;
+        // A reference may still be decoding on another thread: wait until
+        // every row the interpolation can touch is final. The 6-tap window
+        // reaches 3 rows below the block and the bilinear one 1 row; rows
+        // outside the picture clamp to its edge (8-229, 8-240).
+        let rp = |list: usize| {
+            let r = &self.refs[list][refs[list] as usize].pic;
+            let luma_lines = gy + (mvs[list][1] >> 2) + h as i32 + 3;
+            let chroma_lines = if chroma {
+                cy as i32 + (mvs[list][1] >> 3) + ch as i32 + 1
+            } else {
+                0
+            };
+            r.wait(luma_lines.max(1) as usize, chroma_lines.max(0) as usize);
+            r
+        };
         if let Mode::Copy(list) = mode {
             // Plain prediction: interpolate straight into the picture.
             let r = rp(list);
-            inter::mc_luma(&r.y, gx, gy, w, h, mvs[list], &mut pic.y.data[lo..], ys);
+            inter::mc_luma(
+                r.plane(0),
+                gx,
+                gy,
+                w,
+                h,
+                mvs[list],
+                &mut pic.y.data[lo..],
+                ys,
+            );
             if chroma {
                 let (cxi, cyi) = (cx as i32, cy as i32);
-                inter::mc_chroma(&r.u, cxi, cyi, cw, ch, mvs[list], &mut pic.u.data[co..], cs);
-                inter::mc_chroma(&r.v, cxi, cyi, cw, ch, mvs[list], &mut pic.v.data[co..], cs);
+                inter::mc_chroma(
+                    r.plane(1),
+                    cxi,
+                    cyi,
+                    cw,
+                    ch,
+                    mvs[list],
+                    &mut pic.u.data[co..],
+                    cs,
+                );
+                inter::mc_chroma(
+                    r.plane(2),
+                    cxi,
+                    cyi,
+                    cw,
+                    ch,
+                    mvs[list],
+                    &mut pic.v.data[co..],
+                    cs,
+                );
             }
             return Ok(());
         }
@@ -2783,11 +2826,29 @@ impl<'a> SliceDecoder<'a> {
                 continue;
             }
             let r = rp(list);
-            inter::mc_luma(&r.y, gx, gy, w, h, mvs[list], &mut luma[list], w);
+            inter::mc_luma(r.plane(0), gx, gy, w, h, mvs[list], &mut luma[list], w);
             if chroma {
                 let (cxi, cyi) = (cx as i32, cy as i32);
-                inter::mc_chroma(&r.u, cxi, cyi, cw, ch, mvs[list], &mut cpred[list][0], cw);
-                inter::mc_chroma(&r.v, cxi, cyi, cw, ch, mvs[list], &mut cpred[list][1], cw);
+                inter::mc_chroma(
+                    r.plane(1),
+                    cxi,
+                    cyi,
+                    cw,
+                    ch,
+                    mvs[list],
+                    &mut cpred[list][0],
+                    cw,
+                );
+                inter::mc_chroma(
+                    r.plane(2),
+                    cxi,
+                    cyi,
+                    cw,
+                    ch,
+                    mvs[list],
+                    &mut cpred[list][1],
+                    cw,
+                );
             }
         }
         // Combine the predictions straight into the picture.

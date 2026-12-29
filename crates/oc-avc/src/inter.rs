@@ -12,7 +12,9 @@
 //! boundary is first copied into a small window with clamped
 //! coordinates (8-228/8-229, 8-239/8-240).
 
+#[cfg(test)]
 use crate::picture::Plane;
+use crate::picture::PlaneRef;
 
 /// Bytes a luma kernel may read past column `x + w + 2` of the last
 /// filter row: 16-byte loads that start two columns left of each
@@ -248,7 +250,7 @@ fn chroma_kernel(
 /// quarter-sample motion vector `mv`; output in `out` (stride w).
 #[allow(clippy::too_many_arguments)]
 pub fn mc_luma(
-    plane: &Plane,
+    plane: PlaneRef,
     x: i32,
     y: i32,
     w: usize,
@@ -291,7 +293,7 @@ pub fn mc_luma(
 /// (cx, cy); `mv` is the luma vector, i.e. eighth-sample chroma units.
 #[allow(clippy::too_many_arguments)]
 pub fn mc_chroma(
-    plane: &Plane,
+    plane: PlaneRef,
     cx: i32,
     cy: i32,
     cw: usize,
@@ -1109,7 +1111,7 @@ mod tests {
                         for &(ix, iy) in &[(0, 0), (3, -2), (-3, 5)] {
                             let mv = [ix * 4 + fx, iy * 4 + fy];
                             let mut out = vec![0u8; w * h];
-                            mc_luma(&plane, x, y, w, h, mv, &mut out, w);
+                            mc_luma(plane.view(), x, y, w, h, mv, &mut out, w);
                             assert_eq!(
                                 out,
                                 luma_reference(&plane, x, y, w, h, mv),
@@ -1131,7 +1133,7 @@ mod tests {
                     for &(x, y) in &[(8, 8), (0, 0), (16, 12), (20, 16), (-9, 3), (22, -5)] {
                         let mv = [16 + fx, -8 + fy];
                         let mut out = vec![0u8; w * h];
-                        mc_chroma(&plane, x, y, w, h, mv, &mut out, w);
+                        mc_chroma(plane.view(), x, y, w, h, mv, &mut out, w);
                         assert_eq!(
                             out,
                             chroma_reference(&plane, x, y, w, h, mv),
@@ -1150,7 +1152,7 @@ mod tests {
             for (fx, fy) in [(0, 0), (1, 2), (2, 2), (3, 1)] {
                 let mv = [8 + fx, 4 + fy];
                 let mut big = vec![0xA5u8; 40 * 20];
-                mc_luma(&plane, 9, 7, w, h, mv, &mut big[40 + 3..], 40);
+                mc_luma(plane.view(), 9, 7, w, h, mv, &mut big[40 + 3..], 40);
                 let want = luma_reference(&plane, 9, 7, w, h, mv);
                 for (i, &v) in big.iter().enumerate() {
                     let (r, c) = (i / 40, i % 40);
@@ -1168,7 +1170,7 @@ mod tests {
     fn integer_vector_copies_samples() {
         let p = ramp(32, 32);
         let mut out = [0u8; 16];
-        mc_luma(&p, 8, 8, 4, 4, [8, -4], &mut out, 4);
+        mc_luma(p.view(), 8, 8, 4, 4, [8, -4], &mut out, 4);
         for y in 0..4 {
             for x in 0..4 {
                 assert_eq!(out[y * 4 + x], p.data[(8 + y - 1) * 32 + 8 + x + 2]);
@@ -1183,7 +1185,7 @@ mod tests {
         let mut out = [0u8; 64];
         for fx in 0..4 {
             for fy in 0..4 {
-                mc_luma(&p, 4, 4, 8, 8, [fx, fy], &mut out, 8);
+                mc_luma(p.view(), 4, 4, 8, 8, [fx, fy], &mut out, 8);
                 assert!(out.iter().all(|&v| v == 77), "({fx},{fy})");
             }
         }
@@ -1199,7 +1201,7 @@ mod tests {
         }
         let mut out = [0u8; 2];
         // Position 3 + 4/8: halfway between 0 and 64.
-        mc_chroma(&p, 3, 0, 2, 1, [4, 0], &mut out, 2);
+        mc_chroma(p.view(), 3, 0, 2, 1, [4, 0], &mut out, 2);
         assert_eq!(out[0], 32);
     }
 

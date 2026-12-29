@@ -45,9 +45,13 @@ fn hash_picture(hash: &mut u64, len: &mut usize, p: &Picture) {
 }
 
 fn decode(name: &str) -> (usize, u64) {
+    decode_with(name, 1)
+}
+
+fn decode_with(name: &str, threads: usize) -> (usize, u64) {
     let path = format!("{}/tests/data/{name}.264", env!("CARGO_MANIFEST_DIR"));
     let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let mut dec = Decoder::new();
+    let mut dec = Decoder::with_threads(threads);
     let mut hash = 0xcbf29ce484222325u64;
     let mut len = 0usize;
     for nal in split_annex_b(&data) {
@@ -72,6 +76,13 @@ macro_rules! oracle {
                 decode($name),
                 ($len, $hash),
                 "{} differs from the FFmpeg decode",
+                $name
+            );
+            // Frame threading must not change a single sample.
+            assert_eq!(
+                decode_with($name, 4),
+                ($len, $hash),
+                "{} differs when decoded with 4 threads",
                 $name
             );
         }
@@ -137,8 +148,12 @@ fn every_prefix_and_mutation_fails_cleanly() {
     // Truncations and byte mutations must return errors, never panic.
     let path = format!("{}/tests/data/main_cabac_b.264", env!("CARGO_MANIFEST_DIR"));
     let data = std::fs::read(path).unwrap();
-    let run = |bytes: &[u8]| {
-        let mut dec = Decoder::new();
+    let mut round = 0usize;
+    let mut run = |bytes: &[u8]| {
+        // Alternate single-threaded and frame-threaded decoding: a damaged
+        // reference must neither panic nor leave a waiting thread hanging.
+        round += 1;
+        let mut dec = Decoder::with_threads(if round % 2 == 0 { 1 } else { 3 });
         for nal in split_annex_b(bytes) {
             if dec.decode_nal(nal).is_err() {
                 break;

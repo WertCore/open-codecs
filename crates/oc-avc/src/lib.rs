@@ -41,6 +41,7 @@ pub mod mbinfo;
 pub mod nal;
 pub mod param;
 pub mod picture;
+pub mod shared;
 pub mod slice;
 pub mod spec_tables;
 pub mod transform;

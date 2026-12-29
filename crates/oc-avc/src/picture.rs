@@ -8,7 +8,24 @@ pub struct Plane {
     pub data: Vec<u8>,
 }
 
+/// A read-only view of a plane: `data` may hold only the first rows
+/// (those already final), while `width` and `height` are the plane's.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaneRef<'a> {
+    pub data: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+}
+
 impl Plane {
+    pub fn view(&self) -> PlaneRef<'_> {
+        PlaneRef {
+            data: &self.data,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
     pub fn new(width: usize, height: usize) -> Plane {
         Plane {
             width,

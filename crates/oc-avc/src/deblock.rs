@@ -318,15 +318,24 @@ fn uniform_inter(m: &MbInfo) -> bool {
     })
 }
 
+/// Deblock the whole picture.
 pub fn deblock_picture(cur: &mut CurrentPicture) {
-    let w = cur.width_mbs;
     let h = cur.height_mbs;
+    deblock_rows(cur, 0..h);
+}
+
+/// Deblock macroblock rows `rows`, in raster order (8.7). Rows must be
+/// deblocked in increasing order, and only after the row below each one
+/// is reconstructed, because intra prediction of that row reads
+/// unfiltered samples.
+pub fn deblock_rows(cur: &mut CurrentPicture, rows: std::ops::Range<usize>) {
+    let w = cur.width_mbs;
     let chroma = cur.sps.chroma_format_idc == 1;
     let infos = &cur.mb_infos;
     let pic = &mut cur.picture;
     let ys = pic.y.width;
     let cs = pic.u.width;
-    for my in 0..h {
+    for my in rows {
         for mx in 0..w {
             let addr = my * w + mx;
             let q = &infos[addr];
