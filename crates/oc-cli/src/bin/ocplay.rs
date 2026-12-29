@@ -306,7 +306,8 @@ mod win {
             }
             if !self.done {
                 self.done = true;
-                self.tail = self.decoder.flush();
+                // A damaged picture at the end is left out.
+                self.tail = self.decoder.flush().into_iter().flatten().collect();
                 self.tail.reverse();
             }
             Ok(self.tail.pop())

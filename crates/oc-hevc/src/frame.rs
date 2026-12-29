@@ -215,6 +215,11 @@ impl Frame {
         Ok((motion.flags & 3 != 0).then_some(motion))
     }
 
+    /// Whether decoding has ended, one way or the other.
+    pub fn is_finished(&self) -> bool {
+        self.rows.load(Ordering::Acquire) == DONE || self.failed.load(Ordering::Acquire)
+    }
+
     /// Waits for the end of decoding and returns the error it ended with.
     pub fn finish_wait(&self) -> Result<(), Error> {
         if self.wait(DONE) {
@@ -222,6 +227,11 @@ impl Frame {
         }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Err(state.clone().unwrap_or(INCOMPLETE))
+    }
+
+    /// The error noted on a frame that is complete all the same.
+    pub fn take_note(&self) -> Option<Error> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// The samples inside the conformance window, for output.
@@ -338,6 +348,11 @@ impl Writer {
         assert!(rows >= self.published && rows <= self.frame.format.height);
         self.published = rows;
         self.notify(|frame| frame.rows.store(rows, Ordering::Release));
+    }
+
+    /// Records an error that does not concern the samples of the frame.
+    pub fn note(&self, error: Error) {
+        self.frame.state.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(error);
     }
 
     /// Ends the frame, with the reason if it is not complete.

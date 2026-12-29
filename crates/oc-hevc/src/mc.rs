@@ -2,12 +2,11 @@
 //!
 //! Intermediate samples have 14 bits (8.5.3.3.3), which with the overshoot of
 //! the filters still fits `i16`. The kernels work on groups of eight columns
-//! with loops of constant length, so that compilers turn them into vector
-//! code on every target without `unsafe` or a separate version per CPU.
+//! and are written once, on top of the vectors of [`crate::simd`].
 
 use crate::error::Result;
 use crate::frame::RefPlane;
-use crate::simd::with_avx2;
+use crate::simd::{with_avx2, I16x8, I32x8};
 
 /// Columns a kernel handles at once.
 const GROUP: usize = 8;
@@ -202,16 +201,26 @@ fn filter_taps<const N: usize>(
     match (at.fx != 0, at.fy != 0) {
         (false, false) => {
             for (row, line) in out.chunks_exact_mut(STRIDE).zip(src.chunks(stride)).take(h) {
-                for (o, &s) in row[..cols].iter_mut().zip(&line[..cols]) {
-                    *o = (s << up) as i16;
+                for (o, s) in row[..cols].chunks_exact_mut(GROUP).zip(line[..cols].chunks_exact(GROUP)) {
+                    let s = I16x8::load_samples(eight(s, 0));
+                    s.shl(up).store(o.try_into().expect("a whole group"));
                 }
             }
         }
         (true, false) => horizontal(src, stride, cols, h, tx, shift1, &mut out[..]),
-        (false, true) => vertical_samples(src, stride, cols, h, ty, shift1, &mut out[..]),
+        (false, true) => vertical(|r| &src[r * stride..], cols, h, &mut out[..], |lines: &[&[u16]; N], x| {
+            let sample = |k: usize| I16x8::load_samples(eight(lines[k], x));
+            if shift1 == 0 {
+                sum_narrow(ty, sample)
+            } else {
+                sum_wide(ty, shift1, sample)
+            }
+        }),
         (true, true) => {
             horizontal(src, stride, cols, total_h, tx, shift1, &mut rows[..]);
-            vertical_rows(&rows[..], cols, h, ty, &mut out[..]);
+            vertical(|r| &rows[r * STRIDE..], cols, h, &mut out[..], |lines: &[&[i16]; N], x| {
+                sum_wide(ty, 6, |k| I16x8::load(eight(lines[k], x)))
+            });
         }
     }
 }
@@ -232,44 +241,33 @@ fn pad_row(row: &mut [u16], line: &[u16], x: isize) {
     row[end..].fill(line[line.len() - 1]);
 }
 
-/// The sum of `N` products per column. `sample(k)` gives the eight samples
-/// that tap `k` applies to.
+/// The filter over eight columns. `sample(k)` gives the samples that tap `k`
+/// applies to.
 ///
 /// With 8-bit samples no partial sum leaves 16 bits (the taps' absolute
 /// values add up to 112), which allows twice as many columns per instruction.
 #[inline(always)]
-fn sum_narrow<const N: usize>(taps: &[i16; N], sample: impl Fn(usize) -> [i16; GROUP]) -> [i16; GROUP] {
-    let mut sum = [0i16; GROUP];
+fn sum_narrow<const N: usize>(taps: &[i16; N], sample: impl Fn(usize) -> I16x8) -> I16x8 {
+    let mut sum = I16x8::splat(0);
     for k in 0..N {
-        let s = sample(k);
-        for i in 0..GROUP {
-            sum[i] = sum[i].wrapping_add(taps[k].wrapping_mul(s[i]));
-        }
+        sum = sum.mul_add(sample(k), taps[k]);
     }
     sum
 }
 
 #[inline(always)]
-fn sum_wide<const N: usize>(
-    taps: &[i16; N],
-    shift: u32,
-    sample: impl Fn(usize) -> [i16; GROUP],
-) -> [i16; GROUP] {
-    let mut sum = [0i32; GROUP];
-    for k in 0..N {
-        let s = sample(k);
-        for i in 0..GROUP {
-            sum[i] += taps[k] as i32 * s[i] as i32;
-        }
+fn sum_wide<const N: usize>(taps: &[i16; N], shift: u32, sample: impl Fn(usize) -> I16x8) -> I16x8 {
+    let mut sum = I32x8::zero();
+    for k in (0..N).step_by(2) {
+        sum = sum.add_products(sample(k), taps[k], sample(k + 1), taps[k + 1]);
     }
-    sum.map(|v| (v >> shift) as i16)
+    sum.shr_narrow(shift)
 }
 
-/// Eight samples from `at` on. Samples have at most 12 bits here.
+/// Eight values from `at` on, as an array.
 #[inline(always)]
-fn group(src: &[u16], at: usize) -> [i16; GROUP] {
-    let s: &[u16; GROUP] = src[at..at + GROUP].try_into().expect("the length is constant");
-    s.map(|v| v as i16)
+fn eight<T>(row: &[T], at: usize) -> &[T; GROUP] {
+    row[at..at + GROUP].try_into().expect("the length is constant")
 }
 
 #[inline(always)]
@@ -284,50 +282,29 @@ fn horizontal<const N: usize>(
 ) {
     for (r, row) in out.chunks_exact_mut(STRIDE).take(h).enumerate() {
         let line = &src[r * stride..][..cols + N - 1];
-        for (g, o) in row[..cols].chunks_exact_mut(GROUP).enumerate() {
-            let window: &[u16] = &line[g * GROUP..][..GROUP + N - 1];
-            let sum = if shift == 0 {
-                sum_narrow(taps, |k| group(window, k))
-            } else {
-                sum_wide(taps, shift, |k| group(window, k))
-            };
-            o.copy_from_slice(&sum);
+        for (o, window) in row[..cols].chunks_exact_mut(GROUP).zip(line.windows(GROUP + N - 1).step_by(GROUP)) {
+            let sample = |k: usize| I16x8::load_samples(eight(window, k));
+            let sum = if shift == 0 { sum_narrow(taps, sample) } else { sum_wide(taps, shift, sample) };
+            sum.store(o.try_into().expect("a whole group"));
         }
     }
 }
 
+/// Runs `f` on the first `cols` columns of `N` rows at a time, in groups:
+/// `row(r)` is a row of the source, and row `r` of the output takes rows `r`
+/// to `r + N - 1`.
 #[inline(always)]
-fn vertical_samples<const N: usize>(
-    src: &[u16],
-    stride: usize,
+fn vertical<'a, T: 'a, const N: usize>(
+    row: impl Fn(usize) -> &'a [T],
     cols: usize,
     h: usize,
-    taps: &[i16; N],
-    shift: u32,
     out: &mut [i16],
+    f: impl Fn(&[&'a [T]; N], usize) -> I16x8,
 ) {
-    for (r, row) in out.chunks_exact_mut(STRIDE).take(h).enumerate() {
-        let lines: [&[u16]; N] = std::array::from_fn(|k| &src[(r + k) * stride..][..cols]);
-        for (g, o) in row[..cols].chunks_exact_mut(GROUP).enumerate() {
-            let sum = if shift == 0 {
-                sum_narrow(taps, |k| group(lines[k], g * GROUP))
-            } else {
-                sum_wide(taps, shift, |k| group(lines[k], g * GROUP))
-            };
-            o.copy_from_slice(&sum);
-        }
-    }
-}
-
-#[inline(always)]
-fn vertical_rows<const N: usize>(rows: &[i16], cols: usize, h: usize, taps: &[i16; N], out: &mut [i16]) {
-    for (r, row) in out.chunks_exact_mut(STRIDE).take(h).enumerate() {
-        let lines: [&[i16]; N] = std::array::from_fn(|k| &rows[(r + k) * STRIDE..][..cols]);
-        for (g, o) in row[..cols].chunks_exact_mut(GROUP).enumerate() {
-            let sum = sum_wide(taps, 6, |k| {
-                lines[k][g * GROUP..][..GROUP].try_into().expect("the length is constant")
-            });
-            o.copy_from_slice(&sum);
+    for (r, o) in out.chunks_exact_mut(STRIDE).take(h).enumerate() {
+        let lines: [&[T]; N] = std::array::from_fn(|k| &row(r + k)[..cols]);
+        for (g, o) in o[..cols].chunks_exact_mut(GROUP).enumerate() {
+            f(&lines, g * GROUP).store(o.try_into().expect("a whole group"));
         }
     }
 }
@@ -377,17 +354,15 @@ fn combine_body(
     let single = if used[0] { l0 } else { l1 };
     match (used, combine) {
         ([true, true], Combine::Default) => {
-            let shift = shift1 + 1;
-            let round = 1i32 << (shift - 1);
-            each_row2(dst, stride, l0, l1, w, h, |a, b| {
-                ((a as i32 + b as i32 + round) >> shift).clamp(0, max) as u16
+            // Sums that saturate are beyond `max` after the shift as well.
+            each_group(dst, stride, w, h, |at| {
+                let (a, b) = (I16x8::load(eight(&l0[..], at)), I16x8::load(eight(&l1[..], at)));
+                a.saturating_add(b).round_shr(shift1 + 1).clamp(0, max as i16)
             });
         }
         (_, Combine::Default) => {
-            // The sum cannot leave 16 bits: |a| < 2^14 * 88 / 64.
-            let round = 1i16 << (shift1 - 1);
-            each_row(dst, stride, single, w, h, |a| {
-                ((a + round) >> shift1).clamp(0, max as i16) as u16
+            each_group(dst, stride, w, h, |at| {
+                I16x8::load(eight(&single[..], at)).round_shr(shift1).clamp(0, max as i16)
             });
         }
         ([true, true], Combine::Explicit { weights: [(w0, o0), (w1, o1)], log2_denom }) => {
@@ -405,6 +380,26 @@ fn combine_body(
             each_row(dst, stride, single, w, h, |a| {
                 (((a as i32 * weight + round) >> log2wd) + offset).clamp(0, max) as u16
             });
+        }
+    }
+}
+
+/// Writes `f(at)` to every group of columns, where `at` is the position of the
+/// group in a [`Block`].
+#[inline(always)]
+fn each_group(dst: &mut [u16], stride: usize, w: usize, h: usize, f: impl Fn(usize) -> I16x8) {
+    for (y, row) in dst.chunks_mut(stride).take(h).enumerate() {
+        let mut groups = row[..w].chunks_exact_mut(GROUP);
+        let mut at = y * STRIDE;
+        for d in &mut groups {
+            f(at).store_samples(d.try_into().expect("a whole group"));
+            at += GROUP;
+        }
+        let rest = groups.into_remainder();
+        if !rest.is_empty() {
+            let mut last = [0; GROUP];
+            f(at).store_samples(&mut last);
+            rest.copy_from_slice(&last[..rest.len()]);
         }
     }
 }

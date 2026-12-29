@@ -28,8 +28,11 @@ fn hash(pictures: &[Picture]) -> u64 {
 fn check(name: &str, pictures: usize, expected: u64) {
     let path = format!("{}/tests/data/{name}.265", env!("CARGO_MANIFEST_DIR"));
     let stream = std::fs::read(path).unwrap();
-    let decoded = Decoder::new().decode_annex_b(&stream).unwrap();
-    assert_eq!((decoded.len(), hash(&decoded)), (pictures, expected), "{name}: {:#x}", hash(&decoded));
+    for threads in [1, 4] {
+        let decoded = Decoder::with_threads(threads).decode_annex_b(&stream).unwrap();
+        let hash = hash(&decoded);
+        assert_eq!((decoded.len(), hash), (pictures, expected), "{name}, {threads} threads: {hash:#x}");
+    }
 }
 
 /// Strong intra smoothing is for luma only, also in 4:4:4 (8.4.4.2.3).
@@ -73,4 +76,49 @@ fn temporal_sub_layers() {
 #[test]
 fn intra_modes_of_deep_transform_trees() {
     check("min_cu16", 3, 0x29c9_6285_d237_b318);
+}
+
+/// Decodes as far as possible: the pictures and the number of errors.
+fn decode_damaged(stream: &[u8], threads: usize) -> (Vec<Picture>, usize) {
+    let mut decoder = Decoder::with_threads(threads);
+    let (mut pictures, mut errors) = (Vec::new(), 0);
+    let mut take = |result: oc_hevc::Result<Picture>| match result {
+        Ok(picture) => pictures.push(picture),
+        Err(_) => errors += 1,
+    };
+    for nal in oc_hevc::nal::split_annex_b(stream) {
+        if let Some(result) = decoder.decode_nal(nal).transpose() {
+            take(result);
+        }
+    }
+    decoder.flush().into_iter().for_each(&mut take);
+    (pictures, errors)
+}
+
+/// A stream can end inside a picture, or lose a slice in the middle. That is
+/// an error, never a wait for rows that will not come, and the pictures that
+/// survive do not depend on the number of threads.
+#[test]
+fn missing_slices_are_errors_with_any_number_of_threads() {
+    let path = format!("{}/tests/data/wpp_slices.265", env!("CARGO_MANIFEST_DIR"));
+    let stream = std::fs::read(path).unwrap();
+    let nals = oc_hevc::nal::split_annex_b(&stream);
+    let slices: Vec<usize> = (0..nals.len()).filter(|&i| nals[i][0] >> 1 < 32).collect();
+    for lost in [slices[1], slices[4], slices[5], slices[slices.len() - 1]] {
+        let damaged: Vec<u8> = (0..nals.len())
+            .filter(|&i| i != lost)
+            .flat_map(|i| [&[0, 0, 0, 1], nals[i]].concat())
+            .collect();
+        let (pictures, errors) = decode_damaged(&damaged, 1);
+        assert!(errors > 0, "NAL {lost} is missing");
+        for threads in [2, 5] {
+            let (others, more) = decode_damaged(&damaged, threads);
+            assert!(more > 0);
+            assert_eq!(
+                (others.len(), hash(&others)),
+                (pictures.len(), hash(&pictures)),
+                "NAL {lost} missing, {threads} threads"
+            );
+        }
+    }
 }

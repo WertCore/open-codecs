@@ -6,9 +6,9 @@
 //! incorrectly.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
-use crate::bitreader::{ebsp_to_rbsp, BitReader};
+use crate::bitreader::{BitReader, Rbsp};
 use crate::cabac::{CabacDecoder, ContextModel};
 use crate::contexts::*;
 use crate::error::{Error, Result};
@@ -23,6 +23,7 @@ use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
 use crate::slice_header::SliceHeader;
+use crate::threads::Workers;
 use crate::transform;
 
 /// part_mode values (H.265 table 7-11).
@@ -70,6 +71,13 @@ pub struct Timings {
 }
 
 impl Timings {
+    fn add(&mut self, other: Timings) {
+        self.parse_ns += other.parse_ns;
+        self.deblock_ns += other.deblock_ns;
+        self.sao_ns += other.sao_ns;
+        self.bins += other.bins;
+    }
+
     pub fn total_ns(&self) -> u64 {
         self.parse_ns + self.deblock_ns + self.sao_ns
     }
@@ -92,8 +100,6 @@ impl Timings {
 struct PictureSeed {
     /// The picture as it is before the in-loop filters, with its metadata.
     pic: Picture,
-    /// Where the finished rows go.
-    writer: Writer,
     sao: Vec<sao::SaoInfo>,
     /// Coding tree blocks decoded so far in each row, and the first row that
     /// the in-loop filters have not reached.
@@ -112,15 +118,169 @@ struct PictureSeed {
     next_addr: usize,
 }
 
-/// A picture whose slice segments have not all been decoded yet.
-struct Partial {
+/// One slice segment, ready to be decoded.
+struct SliceJob {
+    rbsp: Rbsp,
+    /// The header, with the fields a dependent segment takes from the slice
+    /// it continues.
+    sh: SliceHeader,
+    lists: Arc<RefLists>,
+}
+
+/// Buffers that go from picture to picture on the same thread.
+#[derive(Default)]
+struct Context {
+    /// Pictures to decode into.
+    spare: Vec<Picture>,
+    /// Worker pictures for tiles that are decoded in parallel.
+    tiles: Vec<Picture>,
+}
+
+/// What a slice segment is that belongs to no picture.
+const STRAY_SLICE: Error = Error::Decode("slice segment without a first slice segment");
+
+/// Decodes the slice segments of one picture, on the caller's thread or on
+/// one of its own.
+struct PictureDecoder {
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
     seed: PictureSeed,
-    sps: Sps,
+    writer: Writer,
+    /// Tiles of a picture are only spread over threads when pictures are not.
+    parallel_tiles: bool,
+}
+
+impl PictureDecoder {
+    fn new(
+        sps: Arc<Sps>,
+        pps: Arc<Pps>,
+        poc: i32,
+        writer: Writer,
+        parallel_tiles: bool,
+        context: &mut Context,
+    ) -> PictureDecoder {
+        let format = format_of(&sps);
+        context.spare.retain(|pic| {
+            (pic.width, pic.height, pic.chroma_format_idc)
+                == (format.width, format.height, format.chroma_format_idc)
+        });
+        let mut pic = match context.spare.pop() {
+            Some(mut pic) => {
+                pic.info.reuse();
+                pic.infos = [None, None, None];
+                pic.slices.clear();
+                pic
+            }
+            None => Picture::new(
+                format.width,
+                format.height,
+                sps.bit_depth_luma,
+                sps.chroma_format_idc,
+            ),
+        };
+        pic.bit_depth = sps.bit_depth_luma;
+        pic.bit_depth_chroma = sps.bit_depth_chroma;
+        pic.poc = poc;
+        pic.constrained_intra = pps.constrained_intra_pred;
+        pic.intra_smoothing_disabled = sps.intra_smoothing_disabled;
+        let ctbs = (sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs()) as usize;
+        let planes = if sps.separate_colour_plane { 3 } else { 1 };
+        let seed = PictureSeed {
+            pic,
+            sao: vec![sao::SaoInfo::default(); planes * ctbs],
+            row_ctbs: vec![0; sps.pic_height_in_ctbs() as usize],
+            next_row: 0,
+            models: [ContextModel::default(); NUM_CONTEXTS],
+            wpp_models: None,
+            last_qpy: 0,
+            next_addr: 0,
+        };
+        PictureDecoder { sps, pps, seed, writer, parallel_tiles }
+    }
+
+    /// Number of coding tree blocks, which is also what `next_addr` is after
+    /// the last one.
+    fn ctbs(&self) -> usize {
+        (self.sps.pic_width_in_ctbs() * self.sps.pic_height_in_ctbs()) as usize
+    }
+
+    /// Decodes the next slice segment. After an error the picture is lost.
+    fn slice(mut self, job: &SliceJob, context: &mut Context, timings: &mut Timings) -> Result<Self> {
+        // Each colour plane of a separate-plane picture starts over.
+        let planes = self.seed.pic.infos.iter().flatten().count();
+        let next = self.seed.next_addr;
+        let restart = next == self.ctbs() && planes < 3 && self.sps.separate_colour_plane;
+        let expected = if restart { 0 } else { next };
+        let result = if job.sh.segment_address as usize != expected {
+            Err(Error::Decode("slice segments are not contiguous"))
+        } else {
+            decode_slice(
+                job,
+                &self.sps,
+                &self.pps,
+                self.seed,
+                &mut self.writer,
+                self.parallel_tiles.then_some(&mut context.tiles),
+                timings,
+            )
+        };
+        match result {
+            Ok(seed) => Ok(PictureDecoder { seed, ..self }),
+            Err(error) => {
+                self.writer.finish(Err(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.seed.next_addr == self.ctbs()
+            && (!self.sps.separate_colour_plane || self.seed.pic.infos.iter().all(Option::is_some))
+    }
+
+    /// Ends the picture, which is an error when slices are missing.
+    fn finish(mut self, context: &mut Context, timings: &mut Timings) -> Result<()> {
+        let mut result = Ok(());
+        if !self.is_complete() {
+            result = Err(Error::Decode("picture ended before all of it was decoded"));
+        } else if self.sps.separate_colour_plane {
+            let started = std::time::Instant::now();
+            filter_separate_planes(&mut self.seed, &self.sps, &self.pps, &mut self.writer);
+            timings.deblock_ns += started.elapsed().as_nanos() as u64;
+        } else if self.seed.next_row != self.seed.row_ctbs.len() {
+            result = Err(Error::Decode("coding tree blocks were decoded twice"));
+        }
+        self.writer.finish(result.clone());
+        context.spare.push(self.seed.pic);
+        result
+    }
+}
+
+/// The picture whose slice segments are arriving.
+struct Current {
+    frame: Arc<Frame>,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
     /// Header of the last independent slice segment, which dependent segments
     /// inherit, and that slice's reference picture lists.
     sh: SliceHeader,
-    lists: RefLists,
-    poc: i32,
+    lists: Arc<RefLists>,
+    work: Work,
+}
+
+/// Where the current picture is decoded.
+enum Work {
+    Here(PictureDecoder),
+    /// On a worker, which gets the slice segments through a channel. The
+    /// picture ends when the channel closes.
+    Worker(mpsc::Sender<SliceJob>),
+}
+
+/// A picture at its place in output order.
+struct Output {
+    frame: Arc<Frame>,
+    /// False for a picture that is only here for its error to be reported.
+    show: bool,
 }
 
 #[derive(Default)]
@@ -143,22 +303,39 @@ pub struct Decoder {
     /// followed each in decoding order (PicLatencyCount, C.5.2.3).
     pending: Vec<(Arc<Frame>, u32)>,
     /// Pictures already due, in output order. One leaves per NAL unit.
-    ready: VecDeque<Arc<Frame>>,
+    ready: VecDeque<Output>,
     /// Picture whose slice segments are still arriving.
-    partial: Option<Partial>,
-    /// Buffers of finished frames, and pictures to decode into, for reuse.
+    current: Option<Current>,
+    /// Buffers of finished frames, for reuse.
     pool: Arc<Pool>,
-    spare: Vec<Picture>,
-    /// Worker pictures reused when the tiles of a picture are decoded in
-    /// parallel.  They are allocated once per stream size.
-    tile_scratch: Vec<Picture>,
-    /// Stage timings accumulated since the decoder was created.
+    context: Context,
+    /// Threads for whole pictures, unless the caller's thread does the work,
+    /// and the frames they have not been seen to finish.
+    workers: Option<Workers<Context>>,
+    in_flight: VecDeque<Arc<Frame>>,
+    /// An error found after the end of the picture returned last.
+    noted: Option<Error>,
+    /// Stage timings accumulated since the decoder was created. With worker
+    /// threads they are complete after [`Decoder::flush`].
     pub timings: Timings,
+    worker_timings: Arc<Mutex<Timings>>,
 }
 
 impl Decoder {
+    /// A decoder that works on the calling thread, except that it decodes the
+    /// tiles of a picture in parallel.
     pub fn new() -> Decoder {
         Decoder::default()
+    }
+
+    /// A decoder that works on up to `threads` pictures at the same time.
+    ///
+    /// The pictures and errors are the same as with [`Decoder::new`], but they
+    /// come later: an error in slice data is reported when its picture is due
+    /// for output, not when the slice arrives.
+    pub fn with_threads(threads: usize) -> Decoder {
+        let workers = (threads > 1).then(|| Workers::new(threads));
+        Decoder { workers, ..Decoder::default() }
     }
 
     pub fn active_sps(&self) -> Option<&Sps> {
@@ -198,43 +375,100 @@ impl Decoder {
                 }
                 // End of sequence and end of bitstream: the next picture
                 // starts a coded video sequence.
-                36 | 37 => self.in_sequence = false,
+                36 | 37 => {
+                    self.end_picture();
+                    self.in_sequence = false;
+                }
                 // The other VCL types are reserved and ignored (7.4.2.2).
                 0..=9 | 16..=21 => self.decode_vcl(nal, &hdr)?,
                 _ => {}
             }
         }
-        Ok(self.ready.pop_front().map(take_picture))
+        self.next_output(false)
+    }
+
+    /// The next picture in output order. Without `all` it is only waited for
+    /// when enough pictures are in flight to keep the threads busy.
+    fn next_output(&mut self, all: bool) -> Result<Option<Picture>> {
+        if let Some(error) = self.noted.take() {
+            return Err(error);
+        }
+        let backlog = self.workers.as_ref().map_or(0, Workers::count);
+        while let Some(front) = self.ready.front() {
+            if !all && self.ready.len() <= backlog && !front.frame.is_finished() {
+                break;
+            }
+            let Output { frame, show } = self.ready.pop_front().expect("the front exists");
+            match frame.finish_wait() {
+                Ok(()) => {
+                    self.noted = frame.take_note();
+                    if show {
+                        return Ok(Some(take_picture(frame)));
+                    }
+                    if let Some(error) = self.noted.take() {
+                        return Err(error);
+                    }
+                }
+                // Without workers the caller got the error from the slice.
+                Err(error) if self.workers.is_some() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Decodes a sequence of NAL units in decoding order.
     pub fn decode_nals(&mut self, nals: &[&[u8]]) -> Result<Vec<Picture>> {
         let mut out = Vec::new();
         for nal in nals {
-            if let Some(pic) = self.decode_nal(nal)? {
-                out.push(pic);
-            }
+            out.extend(self.decode_nal(nal)?);
         }
-        out.extend(self.flush());
+        for picture in self.flush() {
+            out.push(picture?);
+        }
         Ok(out)
     }
 
     /// Decodes a byte stream in Annex B format.
     pub fn decode_annex_b(&mut self, data: &[u8]) -> Result<Vec<Picture>> {
-        let mut out = Vec::new();
-        for nal in crate::nal::split_annex_b(data) {
-            if let Some(pic) = self.decode_nal(nal)? {
-                out.push(pic);
-            }
-        }
-        out.extend(self.flush());
-        Ok(out)
+        self.decode_nals(&crate::nal::split_annex_b(data))
     }
 
-    /// Emits every picture still held back for display order.
-    pub fn flush(&mut self) -> Vec<Picture> {
+    /// Ends the stream: returns every picture still held back, in output
+    /// order, with the errors of those that could not be decoded.
+    pub fn flush(&mut self) -> Vec<Result<Picture>> {
+        // A picture that is not complete by now never will be.
+        let unfinished = match self.current.take() {
+            Some(current) => self.close(current),
+            None => Ok(()),
+        };
         self.output_until(0);
-        self.ready.drain(..).map(take_picture).collect()
+        let mut out: Vec<_> = std::iter::from_fn(|| self.next_output(true).transpose()).collect();
+        out.extend(unfinished.err().map(Err));
+        self.in_flight.clear();
+        let mut done = self.worker_timings.lock().unwrap_or_else(|e| e.into_inner());
+        self.timings.add(std::mem::take(&mut done));
+        out
+    }
+
+    /// Ends the current picture when the next one begins. Whether it was
+    /// complete is known to its decoder alone.
+    fn close(&mut self, current: Current) -> Result<()> {
+        match current.work {
+            Work::Here(decoder) => decoder.finish(&mut self.context, &mut self.timings),
+            Work::Worker(_) => {
+                self.output_due(&current.sps);
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Decoder::close`] where an incomplete picture is not worth an error:
+    /// it fails, and so does whatever refers to it.
+    fn end_picture(&mut self) {
+        if let Some(current) = self.current.take() {
+            let _ = self.close(current);
+        }
     }
 
     /// Moves pending pictures to the output queue, smallest picture order
@@ -244,7 +478,8 @@ impl Decoder {
             let next = (0..self.pending.len())
                 .min_by_key(|&i| self.pending[i].0.poc)
                 .expect("the list is not empty");
-            self.ready.push_back(self.pending.swap_remove(next).0);
+            let (frame, _) = self.pending.swap_remove(next);
+            self.ready.push_back(Output { frame, show: true });
         }
     }
 
@@ -311,200 +546,161 @@ impl Decoder {
         if is_rasl(hdr.nal_unit_type) && self.skip_rasl {
             return Ok(());
         }
-        let pps_id = peek_pps_id(nal, hdr)?;
-        let pps = self
-            .pps
-            .iter()
-            .find(|p| p.id == pps_id)
-            .ok_or(Error::InvalidParameterSet("missing pps"))?;
-        // A picture keeps the SPS it started with, even if another one with
-        // the same id has arrived since.
-        let active = self.partial.as_ref().map(|partial| &partial.sps);
-        let sps = active
-            .into_iter()
-            .chain(&self.sps)
-            .find(|s| s.id == pps.sps_id)
-            .cloned()
-            .ok_or(Error::InvalidParameterSet("missing sps"))?;
-        let pps = pps.activate(&sps)?;
-        let ctbs = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
-        let sh = SliceHeader::parse(nal, &sps, &pps, ctbs)?;
-        if crate::trace::enabled("OC_SLICE") {
-            eprintln!(
-                "slice addr {} tiles {} wpp {} type {:?} poc {} eps {:?}",
-                sh.segment_address, pps.tiles_enabled, pps.entropy_coding_sync_enabled,
-                sh.slice_type, sh.poc_lsb, sh.entry_point_offsets
-            );
+        let rbsp = Rbsp::new(nal);
+        let (first, pps_id) = peek_pps_id(&rbsp.data, hdr)?;
+        if first {
+            // That the last picture is not complete does not stop this one.
+            let closed = match self.current.take() {
+                Some(current) => self.close(current),
+                None => Ok(()),
+            };
+            self.first_slice(rbsp, hdr, pps_id)?;
+            return closed;
         }
-        let ctbs = ctbs as usize;
         // Taken out, so that an error drops the damaged picture and decoding
         // can resume with the next one.
-        let partial = self.partial.take();
-
-        let (seed, sh, lists, poc) = if sh.first_slice_segment {
-            if partial.is_some() {
-                return Err(Error::Decode(
-                    "new picture started before the previous one was complete",
-                ));
-            }
-            let poc = self.start_picture(hdr, &sh, &sps);
-            let lists = self.build_ref_lists(&sh, &sps, poc);
-            (self.new_picture(&sh, &sps, &pps, poc), sh, lists, poc)
-        } else {
-            let partial =
-                partial.ok_or(Error::Decode("slice segment without a first slice segment"))?;
-            if sps.id != partial.sps.id {
-                return Err(Error::InvalidParameterSet(
-                    "parameter set changed inside a picture",
-                ));
-            }
-            // Each colour plane of a separate-plane picture starts over.
-            let expected = if partial.seed.next_addr == ctbs { 0 } else { partial.seed.next_addr };
-            if sh.segment_address as usize != expected {
-                return Err(Error::Decode("slice segments are not contiguous"));
-            }
-            if sh.dependent {
-                // Every field but the address and the entry points is that of
-                // the slice the segment continues.
-                let merged = SliceHeader {
-                    first_slice_segment: false,
-                    dependent: true,
-                    segment_address: sh.segment_address,
-                    header_byte_offset: sh.header_byte_offset,
-                    num_entry_point_offsets: sh.num_entry_point_offsets,
-                    entry_point_offsets: sh.entry_point_offsets,
-                    ..partial.sh
-                };
-                (partial.seed, merged, partial.lists, partial.poc)
-            } else {
-                let lists = self.build_ref_lists(&sh, &sps, partial.poc);
-                (partial.seed, sh, lists, partial.poc)
-            }
-        };
-        let slice_qp = 26 + pps.init_qp_minus26 + sh.slice_qp_delta;
-        let (seed, timings) = decode_slice(
-            nal, &sps, &pps, &sh, slice_qp, &lists, seed, &mut self.tile_scratch,
-        )?;
-        self.add_timings(timings);
-        let more_planes = sps.separate_colour_plane && sh.colour_plane_id != 2;
-        if seed.next_addr == ctbs && !more_planes {
-            self.complete_picture(seed, &sps, &pps);
-        } else {
-            self.partial = Some(Partial { seed, sps, sh, lists, poc });
+        let mut current = self
+            .current
+            .take()
+            .ok_or(STRAY_SLICE)?;
+        // A picture keeps the parameter sets it started with, even if others
+        // with the same ids have arrived since.
+        if pps_id != current.pps.id {
+            return Err(Error::InvalidParameterSet("parameter set changed inside a picture"));
         }
-        Ok(())
+        let (sps, pps) = (&current.sps, &current.pps);
+        let ctbs = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
+        let sh = SliceHeader::parse_rbsp(&rbsp.data, sps, pps, ctbs)?;
+        if sh.dependent {
+            // Every field but the address and the entry points is that of the
+            // slice the segment continues.
+            current.sh = SliceHeader {
+                first_slice_segment: false,
+                dependent: true,
+                segment_address: sh.segment_address,
+                header_byte_offset: sh.header_byte_offset,
+                num_entry_point_offsets: sh.num_entry_point_offsets,
+                entry_point_offsets: sh.entry_point_offsets,
+                ..current.sh
+            };
+        } else {
+            // The picture is among the reference pictures already, but not
+            // for itself.
+            let own = &current.frame;
+            let others = other_frames(&self.refs, own);
+            current.lists = Arc::new(build_ref_lists(&others, &sh, sps, own.poc));
+            current.sh = sh;
+        }
+        self.decode_slice_of(current, rbsp)
     }
 
-    fn add_timings(&mut self, t: Timings) {
-        self.timings.parse_ns = self.timings.parse_ns.saturating_add(t.parse_ns);
-        self.timings.deblock_ns = self.timings.deblock_ns.saturating_add(t.deblock_ns);
-        self.timings.sao_ns = self.timings.sao_ns.saturating_add(t.sao_ns);
-        self.timings.bins = self.timings.bins.saturating_add(t.bins);
-    }
+    /// Starts a picture with its first slice segment.
+    fn first_slice(&mut self, rbsp: Rbsp, hdr: &NalHeader, pps_id: u32) -> Result<()> {
+        let pps = self.pps.iter().find(|p| p.id == pps_id);
+        let pps = pps.ok_or(Error::InvalidParameterSet("missing pps"))?;
+        let sps = self.sps.iter().find(|s| s.id == pps.sps_id);
+        let sps = Arc::new(sps.cloned().ok_or(Error::InvalidParameterSet("missing sps"))?);
+        let pps = Arc::new(pps.activate(&sps)?);
+        let ctbs = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
+        let sh = SliceHeader::parse_rbsp(&rbsp.data, &sps, &pps, ctbs)?;
+        if sh.segment_address != 0 {
+            return Err(Error::Decode("first slice segment does not start at ctb 0"));
+        }
+        let poc = self.start_picture(hdr, &sh, &sps);
+        let lists = Arc::new(build_ref_lists(&self.refs, &sh, &sps, poc));
 
-    /// Creates a picture and stores it for reference and output (C.5.2.3).
-    fn new_picture(&mut self, sh: &SliceHeader, sps: &Sps, pps: &Pps, poc: i32) -> PictureSeed {
-        let format = format_of(sps);
+        // From here on the picture counts for reference and output (C.5.2.3).
         let (left, top) = sps.crop_origin();
         let (width, height) = sps.crop_window();
         let window = [left, top, width, height].map(|v| v as usize);
-        let frame = Arc::new(Frame::new(format, poc, window, sps.log2_ctb, &self.pool));
+        let frame = Arc::new(Frame::new(format_of(&sps), poc, window, sps.log2_ctb, &self.pool));
         let writer = Writer::new(&frame);
         self.refs.push(Arc::clone(&frame));
         if sh.pic_output_flag {
             for (_, latency) in &mut self.pending {
                 *latency += 1;
             }
-            self.pending.push((frame, 0));
+            self.pending.push((Arc::clone(&frame), 0));
+        } else {
+            self.ready.push_back(Output { frame: Arc::clone(&frame), show: false });
         }
-
-        let fits = |pic: &Picture| {
-            (pic.width, pic.height, pic.chroma_format_idc)
-                == (format.width, format.height, format.chroma_format_idc)
-        };
-        self.spare.retain(fits);
-        let mut pic = match self.spare.pop() {
-            Some(mut pic) => {
-                pic.info.reuse();
-                pic.slices.clear();
-                pic
-            }
-            None => Picture::new(
-                format.width,
-                format.height,
-                sps.bit_depth_luma,
-                sps.chroma_format_idc,
-            ),
-        };
-        pic.bit_depth = sps.bit_depth_luma;
-        pic.bit_depth_chroma = sps.bit_depth_chroma;
-        pic.poc = poc;
-        pic.constrained_intra = pps.constrained_intra_pred;
-        pic.intra_smoothing_disabled = sps.intra_smoothing_disabled;
-        let ctbs = (sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs()) as usize;
-        let planes = if sps.separate_colour_plane { 3 } else { 1 };
-        PictureSeed {
-            pic,
-            writer,
-            sao: vec![sao::SaoInfo::default(); planes * ctbs],
-            row_ctbs: vec![0; sps.pic_height_in_ctbs() as usize],
-            next_row: 0,
-            models: [ContextModel::default(); NUM_CONTEXTS],
-            wpp_models: None,
-            last_qpy: 0,
-            next_addr: 0,
-        }
+        let work = self.start_work(&frame, &sps, &pps, poc, writer);
+        self.decode_slice_of(Current { frame, sps, pps, sh, lists, work }, rbsp)
     }
 
-    /// Ends a picture whose slices are all decoded.
-    fn complete_picture(&mut self, mut seed: PictureSeed, sps: &Sps, pps: &Pps) {
-        if sps.separate_colour_plane {
-            let started = std::time::Instant::now();
-            filter_separate_planes(&mut seed, sps, pps);
-            self.timings.deblock_ns += started.elapsed().as_nanos() as u64;
+    /// Finds a thread for a new picture.
+    fn start_work(
+        &mut self,
+        frame: &Arc<Frame>,
+        sps: &Arc<Sps>,
+        pps: &Arc<Pps>,
+        poc: i32,
+        writer: Writer,
+    ) -> Work {
+        let (sps, pps) = (Arc::clone(sps), Arc::clone(pps));
+        let Some(workers) = &self.workers else {
+            return Work::Here(PictureDecoder::new(sps, pps, poc, writer, true, &mut self.context));
+        };
+        // One picture per thread at a time: more would only take memory. All
+        // but the new one have their slices, so waiting for the oldest ends.
+        while self.in_flight.front().is_some_and(|frame| frame.is_finished()) {
+            self.in_flight.pop_front();
         }
-        seed.writer.finish(Ok(()));
-        self.spare.push(seed.pic);
-        self.output_due(sps);
+        if self.in_flight.len() >= workers.count() {
+            if let Some(oldest) = self.in_flight.pop_front() {
+                let _ = oldest.finish_wait();
+            }
+        }
+        self.in_flight.push_back(Arc::clone(frame));
+        let (sender, slices) = mpsc::channel::<SliceJob>();
+        let total = Arc::clone(&self.worker_timings);
+        workers.run(move |context| {
+            let mut timings = Timings::default();
+            let mut decoder = Some(PictureDecoder::new(sps, pps, poc, writer, false, context));
+            for job in slices {
+                decoder = match decoder {
+                    // The start of the next picture is missing, which is no
+                    // fault of this one.
+                    Some(d) if d.is_complete() => {
+                        d.writer.note(STRAY_SLICE);
+                        Some(d)
+                    }
+                    // After an error the rest of the slices is of no use.
+                    decoder => decoder.and_then(|d| d.slice(&job, context, &mut timings).ok()),
+                };
+            }
+            if let Some(decoder) = decoder {
+                let _ = decoder.finish(context, &mut timings);
+            }
+            total.lock().unwrap_or_else(|e| e.into_inner()).add(timings);
+        });
+        Work::Worker(sender)
     }
 
-    /// Builds the reference picture lists of the slice (H.265 8.3.4).
-    fn build_ref_lists(&self, sh: &SliceHeader, sps: &Sps, poc: i32) -> RefLists {
-        let mut lists = RefLists::default();
-        if sh.slice_type == SliceType::I {
-            return lists;
-        }
-        // RefPicSetStCurrBefore, StCurrAfter and LtCurr, in that order.
-        let set = reference_set(sh, sps, poc);
-        let of = |part: SetPart| set.iter().filter(move |entry| entry.used && entry.part == part);
-        let orders = [
-            [SetPart::Before, SetPart::After, SetPart::Long],
-            [SetPart::After, SetPart::Before, SetPart::Long],
-        ];
-        let sizes = [sh.num_ref_idx_l0 as usize, sh.num_ref_idx_l1 as usize];
-        let changes = [&sh.list_modification_l0, &sh.list_modification_l1];
-        let count = if sh.slice_type == SliceType::B { 2 } else { 1 };
-        for l in 0..count {
-            let candidates: Vec<&SetEntry> = orders[l].iter().flat_map(|&part| of(part)).collect();
-            if candidates.is_empty() {
-                continue;
+    /// Decodes a slice segment of the current picture, whose header is in
+    /// `current.sh`, or sends it to the thread that does.
+    fn decode_slice_of(&mut self, current: Current, rbsp: Rbsp) -> Result<()> {
+        let job = SliceJob { rbsp, sh: current.sh.clone(), lists: Arc::clone(&current.lists) };
+        let Current { frame, sps, pps, sh, lists, work } = current;
+        let work = match work {
+            Work::Here(decoder) => {
+                let decoder = decoder.slice(&job, &mut self.context, &mut self.timings)?;
+                if decoder.is_complete() {
+                    let result = decoder.finish(&mut self.context, &mut self.timings);
+                    self.output_due(&sps);
+                    return result;
+                }
+                Work::Here(decoder)
             }
-            for i in 0..sizes[l] {
-                let at = changes[l].get(i).map_or(i, |&entry| entry as usize);
-                let entry = candidates[at % candidates.len()];
-                let index = self.refs.iter().rposition(|pic| entry.matches(pic.poc));
-                // A long term entry may name only the low bits of the order
-                // count; what counts from here on is that of the picture.
-                let frame = index.map(|index| Arc::clone(&self.refs[index]));
-                lists.poc[l].push(frame.as_ref().map_or(entry.poc, |frame| frame.poc));
-                lists.long_term[l].push(entry.part == SetPart::Long);
-                lists.frames[l].push(frame);
+            Work::Worker(sender) => {
+                // The receiver lives as long as the sender, so this only fails
+                // after a panic, which the frame reports.
+                let _ = sender.send(job);
+                Work::Worker(sender)
             }
-        }
-        let l = (sh.slice_type == SliceType::B && !sh.collocated_from_l0) as usize;
-        lists.collocated =
-            lists.frames[l].get(sh.collocated_ref_idx as usize).cloned().flatten();
-        lists
+        };
+        self.current = Some(Current { frame, sps, pps, sh, lists, work });
+        Ok(())
     }
 
     /// Picture order count (8.3.1). `reset` starts over from the low bits.
@@ -600,6 +796,50 @@ impl SetEntry {
     }
 }
 
+/// The reference pictures without the one that is being decoded.
+fn other_frames(refs: &[Arc<Frame>], own: &Arc<Frame>) -> Vec<Arc<Frame>> {
+    refs.iter().filter(|frame| !Arc::ptr_eq(frame, own)).cloned().collect()
+}
+
+/// Builds the reference picture lists of the slice (H.265 8.3.4).
+fn build_ref_lists(refs: &[Arc<Frame>], sh: &SliceHeader, sps: &Sps, poc: i32) -> RefLists {
+    let mut lists = RefLists::default();
+    if sh.slice_type == SliceType::I {
+        return lists;
+    }
+    // RefPicSetStCurrBefore, StCurrAfter and LtCurr, in that order.
+    let set = reference_set(sh, sps, poc);
+    let of = |part: SetPart| set.iter().filter(move |entry| entry.used && entry.part == part);
+    let orders = [
+        [SetPart::Before, SetPart::After, SetPart::Long],
+        [SetPart::After, SetPart::Before, SetPart::Long],
+    ];
+    let sizes = [sh.num_ref_idx_l0 as usize, sh.num_ref_idx_l1 as usize];
+    let changes = [&sh.list_modification_l0, &sh.list_modification_l1];
+    let count = if sh.slice_type == SliceType::B { 2 } else { 1 };
+    for l in 0..count {
+        let candidates: Vec<&SetEntry> = orders[l].iter().flat_map(|&part| of(part)).collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        for i in 0..sizes[l] {
+            let at = changes[l].get(i).map_or(i, |&entry| entry as usize);
+            let entry = candidates[at % candidates.len()];
+            let index = refs.iter().rposition(|pic| entry.matches(pic.poc));
+            // A long term entry may name only the low bits of the order
+            // count; what counts from here on is that of the picture.
+            let frame = index.map(|index| Arc::clone(&refs[index]));
+            lists.poc[l].push(frame.as_ref().map_or(entry.poc, |frame| frame.poc));
+            lists.long_term[l].push(entry.part == SetPart::Long);
+            lists.frames[l].push(frame);
+        }
+    }
+    let l = (sh.slice_type == SliceType::B && !sh.collocated_from_l0) as usize;
+    lists.collocated =
+        lists.frames[l].get(sh.collocated_ref_idx as usize).cloned().flatten();
+    lists
+}
+
 /// The reference picture set of the current picture (8.3.2).
 fn reference_set(sh: &SliceHeader, sps: &Sps, poc: i32) -> Vec<SetEntry> {
     let mut set = Vec::new();
@@ -639,33 +879,33 @@ fn scaling_matrix_id(cidx: usize, intra: bool) -> usize {
     cidx + if intra { 0 } else { 3 }
 }
 
-fn peek_pps_id(nal: &[u8], hdr: &NalHeader) -> Result<u32> {
-    let rbsp = ebsp_to_rbsp(nal);
+/// first_slice_segment_in_pic_flag and slice_pic_parameter_set_id, which have
+/// to be known before the rest of the header can be read.
+fn peek_pps_id(rbsp: &[u8], hdr: &NalHeader) -> Result<(bool, u32)> {
     if rbsp.len() < 3 {
         return Err(Error::UnexpectedEof);
     }
     let mut r = BitReader::new(&rbsp[2..]);
-    r.bit()?;
+    let first = r.flag()?;
     if is_irap(hdr.nal_unit_type) {
         r.bit()?;
     }
-    r.ue()
+    Ok((first, r.ue()?))
 }
 
 fn decode_slice(
-    nal: &[u8],
+    job: &SliceJob,
     sps: &Sps,
     pps: &Pps,
-    sh: &SliceHeader,
-    slice_qp: i32,
-    lists: &RefLists,
     seed: PictureSeed,
-    scratch: &mut Vec<Picture>,
-) -> Result<(PictureSeed, Timings)> {
+    writer: &mut Writer,
+    tile_pictures: Option<&mut Vec<Picture>>,
+    timings: &mut Timings,
+) -> Result<PictureSeed> {
     let started = std::time::Instant::now();
-    if crate::trace::enabled("OC_PICMARK") {
-        eprintln!("PICSTART poc {} type {:?} bytes {}", seed.pic.poc, sh.slice_type, nal.len());
-    }
+    let SliceJob { rbsp: unescaped, sh, lists } = job;
+    let rbsp = &unescaped.data;
+    let slice_qp = 26 + pps.init_qp_minus26 + sh.slice_qp_delta;
     // Monochrome pictures decode through the luma-only paths below
     // (mono_slice() covers both 4:0:0 and separate-plane slices).
 
@@ -686,30 +926,6 @@ fn decode_slice(
             }
         }
     };
-    let rbsp = ebsp_to_rbsp(nal);
-    if crate::trace::enabled("OC_NAL") {
-        eprintln!("ebsp {} bytes: {:02x?}", nal.len(), nal);
-        eprintln!("rbsp {} bytes: {:02x?}", rbsp.len(), rbsp);
-        eprintln!("header_byte_offset {}", sh.header_byte_offset);
-    }
-    if crate::trace::enabled("OC_SLH") {
-        eprintln!(
-            "sh rbsp {:02x?} type {:?} poc_lsb {} num_ref {} {} qp_delta {} hdr {} merge_cand {} tmvp {} collocated_from_l0 {} ref_idx {} rps {:?} lt {}",
-            &rbsp[..rbsp.len().min(12)],
-            sh.slice_type,
-            sh.poc_lsb,
-            sh.num_ref_idx_l0,
-            sh.num_ref_idx_l1,
-            sh.slice_qp_delta,
-            sh.header_byte_offset,
-            sh.max_num_merge_cand,
-            sh.temporal_mvp,
-            sh.collocated_from_l0,
-            sh.collocated_ref_idx,
-            sh.short_term_rps.as_ref().map(|r| (r.num_negative_pics, r.num_positive_pics, r.delta_poc_s0.clone(), r.delta_poc_s1.clone(), r.used_s0.clone(), r.used_s1.clone())),
-            sh.long_term_refs.len()
-        );
-    }
     if sh.header_byte_offset >= rbsp.len() {
         return Err(Error::UnexpectedEof);
     }
@@ -721,7 +937,6 @@ fn decode_slice(
     // also continues are the context models and the QP prediction.
     let PictureSeed {
         mut pic,
-        mut writer,
         sao: sao_buf,
         mut row_ctbs,
         mut next_row,
@@ -785,12 +1000,14 @@ fn decode_slice(
     let ntiles = column_bd.len() * row_bd.len();
     let mut substreams: Vec<usize> = vec![sh.header_byte_offset];
     if !sh.entry_point_offsets.is_empty() {
-        let map = crate::bitreader::ebsp_map(nal);
-        let mut at = map.partition_point(|&rbsp_pos| rbsp_pos < sh.header_byte_offset);
+        let mut at = unescaped.to_nal(sh.header_byte_offset);
         for &offset in &sh.entry_point_offsets {
             at = at.saturating_add(offset as usize).saturating_add(1);
-            let start = *map.get(at).ok_or(Error::Cabac("entry point outside the slice data"))?;
-            substreams.push(start.min(rbsp.len() - 1));
+            let start = unescaped.from_nal(at);
+            if start >= rbsp.len() {
+                return Err(Error::Cabac("entry point outside the slice data"));
+            }
+            substreams.push(start);
         }
     }
     let trace_ctu = crate::trace::enabled("OC_CTU");
@@ -839,7 +1056,9 @@ fn decode_slice(
         && par > 1
         && tile_order.len() == n
         && substreams.len() == ntiles
+        && tile_pictures.is_some()
     {
+        let scratch = tile_pictures.expect("checked above");
         let mut jobs: Vec<TileJob> = Vec::with_capacity(ntiles);
         for t in 0..ntiles {
             let tx = t % tiles_across;
@@ -1010,19 +1229,17 @@ fn decode_slice(
             row_ctbs[row] = (0..wctb).filter(|&col| d.owns(col * ctb, row * ctb)).count();
         }
         while ready_to_filter(&row_ctbs, next_row, wctb) {
-            filter.row(&mut d.pic, None, &d.sao, next_row, &mut writer);
+            filter.row(&mut d.pic, None, &d.sao, next_row, writer);
             next_row += 1;
         }
-        let timings = Timings {
+        timings.add(Timings {
             parse_ns: parsed.as_nanos() as u64,
             deblock_ns: (started.elapsed() - parsed).as_nanos() as u64,
             bins: total_bins as u64,
             ..Timings::default()
-        };
-        return Ok((
-            PictureSeed {
+        });
+        return Ok(PictureSeed {
                 pic: d.pic,
-                writer,
                 sao: d.sao,
                 row_ctbs,
                 next_row,
@@ -1030,9 +1247,7 @@ fn decode_slice(
                 wpp_models,
                 last_qpy: d.qp_y,
                 next_addr,
-            },
-            timings,
-        ));
+        });
     }
     // Tiles and wavefront rows each start a fresh CabacDecoder; bins read
     // before the replacement still count towards the picture's total.
@@ -1094,7 +1309,7 @@ fn decode_slice(
         row_ctbs[cy] += 1;
         if !sps.separate_colour_plane {
             while ready_to_filter(&row_ctbs, next_row, wctb) {
-                filter.row(&mut d.pic, None, &d.sao, next_row, &mut writer);
+                filter.row(&mut d.pic, None, &d.sao, next_row, writer);
                 next_row += 1;
             }
         }
@@ -1107,20 +1322,18 @@ fn decode_slice(
         let used = sh.header_byte_offset * 8 + d.cabac.bit_position();
         eprintln!("cabac end bit {} rbsp bits {} trailing {:?}", used, total, &rbsp[sh.header_byte_offset..]);
     }
-    let timings = Timings {
+    timings.add(Timings {
         parse_ns: started.elapsed().as_nanos() as u64,
         bins: prev_bins as u64 + d.cabac.bins() as u64,
         ..Timings::default()
-    };
+    });
     if sps.separate_colour_plane {
         let plane = sh.colour_plane_id as usize;
         let (w, h) = (d.pic.width, d.pic.height);
         d.pic.infos[plane] = Some(std::mem::replace(&mut d.pic.info, PicInfo::new(w, h)));
     }
-    Ok((
-        PictureSeed {
+    Ok(PictureSeed {
             pic: d.pic,
-            writer,
             sao: d.sao,
             row_ctbs,
             next_row,
@@ -1128,9 +1341,7 @@ fn decode_slice(
             wpp_models,
             last_qpy: d.qp_y,
             next_addr,
-        },
-        timings,
-    ))
+    })
 }
 
 /// Whether the in-loop filters may change row `row`: it is decoded, and so is
@@ -1231,7 +1442,7 @@ impl Filter {
 
 /// Filters a picture whose colour planes were coded as separate monochrome
 /// pictures, each with its own metadata, once all three are decoded.
-fn filter_separate_planes(seed: &mut PictureSeed, sps: &Sps, pps: &Pps) {
+fn filter_separate_planes(seed: &mut PictureSeed, sps: &Sps, pps: &Pps, writer: &mut Writer) {
     let filter = Filter::new(sps, pps);
     let ctbs = seed.sao.len() / 3;
     let infos = std::mem::take(&mut seed.pic.infos);
@@ -1241,7 +1452,7 @@ fn filter_separate_planes(seed: &mut PictureSeed, sps: &Sps, pps: &Pps) {
         for row in 0..rows {
             // Nothing is published in between, so the planes are written from
             // the top each time, up to the row that is final.
-            filter.row(&mut seed.pic, Some((c, info)), &seed.sao[c * ctbs..], row, &mut seed.writer);
+            filter.row(&mut seed.pic, Some((c, info)), &seed.sao[c * ctbs..], row, writer);
         }
     }
 }
@@ -3142,6 +3353,27 @@ mod tests {
         (lt.msb_present, lt.delta_poc_msb_cycle) = (true, 1);
         let entry = set(&lt);
         assert!(entry.matches(19) && !entry.matches(3) && !entry.matches(35));
+    }
+
+    /// A long term entry can name the order count of the current picture
+    /// itself, which must not make the picture wait for its own rows.
+    #[test]
+    fn a_picture_is_never_its_own_reference() {
+        let sps = Sps { log2_max_poc_lsb: 4, ..Sps::default() };
+        let format = Format { width: 16, height: 16, bit_depth: [8, 8], chroma_format_idc: 1 };
+        let frame = |poc| Arc::new(Frame::new(format, poc, [0, 0, 16, 16], 4, &Arc::default()));
+        let (older, own) = (frame(4), frame(5));
+        let lt = |poc_lsb| crate::slice_header::LongTermRef { poc_lsb, used: true, ..Default::default() };
+        let slice = SliceHeader {
+            slice_type: SliceType::P,
+            poc_lsb: 5,
+            num_ref_idx_l0: 2,
+            long_term_refs: vec![lt(4), lt(5)],
+            ..test_slice_header()
+        };
+        let lists = build_ref_lists(&other_frames(&[older, own.clone()], &own), &slice, &sps, 5);
+        let found: Vec<_> = lists.frames[0].iter().map(|f| f.as_ref().map(|f| f.poc)).collect();
+        assert_eq!(found, [Some(4), None]);
     }
 
     fn test_slice_header() -> SliceHeader {

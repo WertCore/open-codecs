@@ -14,7 +14,7 @@ use oc_hevc::Decoder;
 fn usage() -> ! {
     eprintln!(
         "usage: ocdecode <input.mp4|input.mkv> <output.yuv|output.avi> [--frames N] [--preview WxH] \
-         [--fps F] [--stats] [--verbose]"
+         [--fps F] [--threads N] [--stats] [--verbose]"
     );
     std::process::exit(2);
 }
@@ -135,6 +135,7 @@ fn main() {
     let mut preview: Option<(usize, usize)> = None;
     let mut fps_override: Option<f64> = None;
     let mut i = 3;
+    let mut threads: Option<usize> = None;
     while i < args.len() {
         match args[i].as_str() {
             "--frames" => {
@@ -152,6 +153,10 @@ fn main() {
             }
             "--fps" => {
                 fps_override = Some(args[i + 1].parse().expect("bad fps"));
+                i += 2;
+            }
+            "--threads" => {
+                threads = Some(args[i + 1].parse().expect("bad thread count"));
                 i += 2;
             }
             "--stats" => {
@@ -189,7 +194,10 @@ fn main() {
         Sink::Raw(BufWriter::new(File::create(&args[2]).expect("create failed")))
     };
 
-    let mut decoder = Decoder::new();
+    let threads = threads.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    });
+    let mut decoder = Decoder::with_threads(threads);
     let mut written = 0usize;
     let mut complete = true;
     if let (Some(entry), Some(table)) = (&entry, &table) {
@@ -330,6 +338,10 @@ fn main() {
     }
     if complete {
         for pic in decoder.flush() {
+            let pic = pic.unwrap_or_else(|e| {
+                eprintln!("end of stream: {}", e);
+                std::process::exit(1);
+            });
             if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
                 break;
             }

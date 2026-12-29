@@ -26,3 +26,291 @@ macro_rules! with_avx2 {
 }
 
 pub(crate) use with_avx2;
+
+/// Eight 16-bit lanes, with the operations the kernels need. Every target has
+/// the same semantics: NEON on aarch64, SSE2 on x86_64, plain arrays anywhere
+/// else. Loads and stores take arrays, so no operation can go out of bounds.
+#[derive(Clone, Copy)]
+pub struct I16x8(imp::V16);
+
+/// Eight 32-bit lanes, as sums of products of [`I16x8`] lanes.
+#[derive(Clone, Copy)]
+pub struct I32x8(imp::V32, imp::V32);
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+mod imp {
+    use super::{I16x8, I32x8};
+    use std::arch::aarch64::*;
+
+    pub type V16 = int16x8_t;
+    pub type V32 = int32x4_t;
+
+    // SAFETY, for this module: NEON is part of the aarch64 baseline, and the
+    // loads and stores access exactly the eight lanes of their array.
+    impl I16x8 {
+        #[inline(always)]
+        pub fn load(s: &[i16; 8]) -> Self {
+            Self(unsafe { vld1q_s16(s.as_ptr()) })
+        }
+
+        #[inline(always)]
+        pub fn load_samples(s: &[u16; 8]) -> Self {
+            Self(unsafe { vreinterpretq_s16_u16(vld1q_u16(s.as_ptr())) })
+        }
+
+        #[inline(always)]
+        pub fn store(self, d: &mut [i16; 8]) {
+            unsafe { vst1q_s16(d.as_mut_ptr(), self.0) }
+        }
+
+        #[inline(always)]
+        pub fn store_samples(self, d: &mut [u16; 8]) {
+            unsafe { vst1q_u16(d.as_mut_ptr(), vreinterpretq_u16_s16(self.0)) }
+        }
+
+        #[inline(always)]
+        pub fn splat(v: i16) -> Self {
+            Self(unsafe { vdupq_n_s16(v) })
+        }
+
+        /// `self + a * b`, modulo 2^16.
+        #[inline(always)]
+        pub fn mul_add(self, a: Self, b: i16) -> Self {
+            Self(unsafe { vmlaq_n_s16(self.0, a.0, b) })
+        }
+
+        #[inline(always)]
+        pub fn saturating_add(self, o: Self) -> Self {
+            Self(unsafe { vqaddq_s16(self.0, o.0) })
+        }
+
+        /// Shifts left; the bits that leave the lane are lost.
+        #[inline(always)]
+        pub fn shl(self, n: u32) -> Self {
+            Self(unsafe { vshlq_s16(self.0, vdupq_n_s16(n as i16)) })
+        }
+
+        /// `(self + 2^(n - 1)) >> n` for lanes that leave room for the sum.
+        #[inline(always)]
+        pub fn round_shr(self, n: u32) -> Self {
+            Self(unsafe { vrshlq_s16(self.0, vdupq_n_s16(-(n as i16))) })
+        }
+
+        #[inline(always)]
+        pub fn clamp(self, lo: i16, hi: i16) -> Self {
+            Self(unsafe { vminq_s16(vmaxq_s16(self.0, vdupq_n_s16(lo)), vdupq_n_s16(hi)) })
+        }
+    }
+
+    impl I32x8 {
+        #[inline(always)]
+        pub fn zero() -> Self {
+            unsafe { Self(vdupq_n_s32(0), vdupq_n_s32(0)) }
+        }
+
+        /// `self + a * ta + b * tb`.
+        #[inline(always)]
+        pub fn add_products(self, a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+            unsafe {
+                let lo = vmlal_n_s16(self.0, vget_low_s16(a.0), ta);
+                let hi = vmlal_high_n_s16(self.1, a.0, ta);
+                Self(vmlal_n_s16(lo, vget_low_s16(b.0), tb), vmlal_high_n_s16(hi, b.0, tb))
+            }
+        }
+
+        /// `self >> n`, for results that fit 16 bits.
+        #[inline(always)]
+        pub fn shr_narrow(self, n: u32) -> I16x8 {
+            unsafe {
+                let by = vdupq_n_s32(-(n as i32));
+                I16x8(vuzp1q_s16(
+                    vreinterpretq_s16_s32(vshlq_s32(self.0, by)),
+                    vreinterpretq_s16_s32(vshlq_s32(self.1, by)),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod imp {
+    use super::{I16x8, I32x8};
+    use std::arch::x86_64::*;
+
+    pub type V16 = __m128i;
+    pub type V32 = __m128i;
+
+    // SAFETY, for this module: SSE2 is part of the x86_64 baseline, and the
+    // loads and stores access exactly the eight lanes of their array.
+    impl I16x8 {
+        #[inline(always)]
+        pub fn load(s: &[i16; 8]) -> Self {
+            Self(unsafe { _mm_loadu_si128(s.as_ptr() as *const __m128i) })
+        }
+
+        #[inline(always)]
+        pub fn load_samples(s: &[u16; 8]) -> Self {
+            Self(unsafe { _mm_loadu_si128(s.as_ptr() as *const __m128i) })
+        }
+
+        #[inline(always)]
+        pub fn store(self, d: &mut [i16; 8]) {
+            unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
+        }
+
+        #[inline(always)]
+        pub fn store_samples(self, d: &mut [u16; 8]) {
+            unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
+        }
+
+        #[inline(always)]
+        pub fn splat(v: i16) -> Self {
+            Self(unsafe { _mm_set1_epi16(v) })
+        }
+
+        /// `self + a * b`, modulo 2^16.
+        #[inline(always)]
+        pub fn mul_add(self, a: Self, b: i16) -> Self {
+            Self(unsafe { _mm_add_epi16(self.0, _mm_mullo_epi16(a.0, _mm_set1_epi16(b))) })
+        }
+
+        #[inline(always)]
+        pub fn saturating_add(self, o: Self) -> Self {
+            Self(unsafe { _mm_adds_epi16(self.0, o.0) })
+        }
+
+        /// Shifts left; the bits that leave the lane are lost.
+        #[inline(always)]
+        pub fn shl(self, n: u32) -> Self {
+            Self(unsafe { _mm_sll_epi16(self.0, _mm_cvtsi32_si128(n as i32)) })
+        }
+
+        /// `(self + 2^(n - 1)) >> n` for lanes that leave room for the sum.
+        #[inline(always)]
+        pub fn round_shr(self, n: u32) -> Self {
+            unsafe {
+                let sum = _mm_adds_epi16(self.0, _mm_set1_epi16(1 << (n - 1)));
+                Self(_mm_sra_epi16(sum, _mm_cvtsi32_si128(n as i32)))
+            }
+        }
+
+        #[inline(always)]
+        pub fn clamp(self, lo: i16, hi: i16) -> Self {
+            Self(unsafe {
+                _mm_min_epi16(_mm_max_epi16(self.0, _mm_set1_epi16(lo)), _mm_set1_epi16(hi))
+            })
+        }
+    }
+
+    impl I32x8 {
+        #[inline(always)]
+        pub fn zero() -> Self {
+            unsafe { Self(_mm_setzero_si128(), _mm_setzero_si128()) }
+        }
+
+        /// `self + a * ta + b * tb`.
+        #[inline(always)]
+        pub fn add_products(self, a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+            unsafe {
+                let taps = _mm_set1_epi32((ta as u16 as u32 | (tb as u16 as u32) << 16) as i32);
+                let lo = _mm_madd_epi16(_mm_unpacklo_epi16(a.0, b.0), taps);
+                let hi = _mm_madd_epi16(_mm_unpackhi_epi16(a.0, b.0), taps);
+                Self(_mm_add_epi32(self.0, lo), _mm_add_epi32(self.1, hi))
+            }
+        }
+
+        /// `self >> n`, for results that fit 16 bits.
+        #[inline(always)]
+        pub fn shr_narrow(self, n: u32) -> I16x8 {
+            unsafe {
+                let by = _mm_cvtsi32_si128(n as i32);
+                I16x8(_mm_packs_epi32(_mm_sra_epi32(self.0, by), _mm_sra_epi32(self.1, by)))
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod imp {
+    use super::{I16x8, I32x8};
+    use std::array::from_fn;
+
+    pub type V16 = [i16; 8];
+    pub type V32 = [i32; 4];
+
+    impl I16x8 {
+        #[inline(always)]
+        pub fn load(s: &[i16; 8]) -> Self {
+            Self(*s)
+        }
+
+        #[inline(always)]
+        pub fn load_samples(s: &[u16; 8]) -> Self {
+            Self(s.map(|v| v as i16))
+        }
+
+        #[inline(always)]
+        pub fn store(self, d: &mut [i16; 8]) {
+            *d = self.0;
+        }
+
+        #[inline(always)]
+        pub fn store_samples(self, d: &mut [u16; 8]) {
+            *d = self.0.map(|v| v as u16);
+        }
+
+        #[inline(always)]
+        pub fn splat(v: i16) -> Self {
+            Self([v; 8])
+        }
+
+        /// `self + a * b`, modulo 2^16.
+        #[inline(always)]
+        pub fn mul_add(self, a: Self, b: i16) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_add(a.0[i].wrapping_mul(b))))
+        }
+
+        #[inline(always)]
+        pub fn saturating_add(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].saturating_add(o.0[i])))
+        }
+
+        /// Shifts left; the bits that leave the lane are lost.
+        #[inline(always)]
+        pub fn shl(self, n: u32) -> Self {
+            Self(self.0.map(|v| v << n))
+        }
+
+        /// `(self + 2^(n - 1)) >> n` for lanes that leave room for the sum.
+        #[inline(always)]
+        pub fn round_shr(self, n: u32) -> Self {
+            Self(self.0.map(|v| v.saturating_add(1 << (n - 1)) >> n))
+        }
+
+        #[inline(always)]
+        pub fn clamp(self, lo: i16, hi: i16) -> Self {
+            Self(self.0.map(|v| v.clamp(lo, hi)))
+        }
+    }
+
+    impl I32x8 {
+        #[inline(always)]
+        pub fn zero() -> Self {
+            Self([0; 4], [0; 4])
+        }
+
+        /// `self + a * ta + b * tb`.
+        #[inline(always)]
+        pub fn add_products(self, a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+            let sum = |i: usize| a.0[i] as i32 * ta as i32 + b.0[i] as i32 * tb as i32;
+            Self(from_fn(|i| self.0[i] + sum(i)), from_fn(|i| self.1[i] + sum(i + 4)))
+        }
+
+        /// `self >> n`, for results that fit 16 bits.
+        #[inline(always)]
+        pub fn shr_narrow(self, n: u32) -> I16x8 {
+            I16x8(from_fn(|i| (if i < 4 { self.0[i] } else { self.1[i - 4] } >> n) as i16))
+        }
+    }
+}

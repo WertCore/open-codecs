@@ -201,6 +201,7 @@ fn expected(clip: &Clip, ten_bit: bool) -> Vec<Vec<u8>> {
         }
     }
     for picture in decoder.flush() {
+        let picture = picture.expect("decode");
         frames.push(pack(&picture, ten_bit));
     }
     frames

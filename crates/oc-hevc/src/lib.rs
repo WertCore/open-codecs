@@ -34,6 +34,7 @@ pub mod residual;
 pub mod sao;
 pub mod slice;
 pub mod slice_header;
+mod threads;
 pub mod trace;
 pub mod transform;
 

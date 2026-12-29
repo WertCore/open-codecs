@@ -357,6 +357,7 @@ fn expected_frames(
         }
     }
     for picture in decoder.flush() {
+        let picture = picture.expect("decode");
         frames.push(frame_bytes(&picture, ten_bit));
     }
     frames

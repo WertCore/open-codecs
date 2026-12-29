@@ -110,7 +110,9 @@ impl FrameDecoder for HevcDecoder {
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        self.decoder.flush().into_iter().map(frame_of).collect()
+        // The errors are not lost: this decoder has no threads of its own, so
+        // `decode` already returned them.
+        self.decoder.flush().into_iter().flatten().map(frame_of).collect()
     }
 }
 
