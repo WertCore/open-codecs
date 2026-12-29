@@ -1,12 +1,13 @@
 //! Decoding of one frame, on the caller's thread or on a worker.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::cdfs::Cdfs;
 use crate::constants::*;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::filter::Filters;
+use crate::frame::FrameHeader;
 use crate::frame_data::{estimate_motion_field, FrameData, Motion};
 use crate::parse::TileParser;
 use crate::picture::{Parsed, Writer, INCOMPLETE};
@@ -22,9 +23,10 @@ pub struct Task {
     pub data: Vec<u8>,
     pub tiles: Vec<Range<usize>>,
     pub references: References,
-    /// Whether to parse the frame before reconstructing it. That takes more
-    /// memory, but lets frames that wait for the parsed state go on.
-    pub parse_first: bool,
+    /// How many threads there are. With more than one, the frame is parsed
+    /// before it is reconstructed. That takes more memory, but lets frames
+    /// that wait for the parsed state go on.
+    pub threads: usize,
 }
 
 /// Buffers that a thread keeps from frame to frame.
@@ -70,7 +72,7 @@ impl Task {
         let complete = self.references.iter().flatten().all(|picture| picture.finish().is_ok());
         let result = if complete { result } else { Err(INCOMPLETE) };
         let hdr = &self.params.hdr;
-        if result.is_ok() && (hdr.show_frame || self.parse_first && hdr.showable_frame) {
+        if result.is_ok() && (hdr.show_frame || self.threads > 1 && hdr.showable_frame) {
             // Here it takes none of the time of the thread that asks for
             // pictures. Others can refer to this one meanwhile.
             writer.publish(hdr.frame_height as usize);
@@ -106,6 +108,11 @@ impl Task {
         result
     }
 
+    fn parser(&self, frame: &FrameData, cdfs: &Cdfs, tile_row: usize, tile_col: usize) -> Result<TileParser<&[u8]>> {
+        let range = self.tiles[tile_row * frame.params.hdr.tile_cols + tile_col].clone();
+        TileParser::new(frame, &self.data[range], cdfs, tile_row, tile_col)
+    }
+
     /// The CDFs to start from and the segment map to predict from.
     #[allow(clippy::type_complexity)]
     fn previous(&self) -> Result<(Arc<Cdfs>, Option<Arc<crate::grid::Grid<u8>>>)> {
@@ -128,56 +135,129 @@ fn decode_tiles<P: Pixel>(
     records: &mut Vec<Records>,
 ) -> Result<()> {
     let hdr = &frame.params.hdr;
-    let sb4 = frame.params.sb4;
-    let mut saved = Arc::clone(cdfs);
-    let count = hdr.tile_cols * if task.parse_first { frame.params.sb_rows() } else { 1 };
-    if records.len() < count {
-        records.resize_with(count, Default::default);
-    }
+    let (sb4, sb_rows) = (frame.params.sb4, frame.params.sb_rows());
     planes.start(frame, writer);
-    for tile_row in 0..hdr.tile_rows {
-        let mut parsers = Vec::with_capacity(hdr.tile_cols);
-        for tile_col in 0..hdr.tile_cols {
-            let range = task.tiles[tile_row * hdr.tile_cols + tile_col].clone();
-            parsers.push(TileParser::new(frame, &task.data[range], cdfs, tile_row, tile_col)?);
+    if task.threads > 1 {
+        // The rows of one column of tiles after those of the other.
+        records.resize_with((hdr.tile_cols * sb_rows).max(records.len()), Default::default);
+        let saved = parse_tiles(task, frame, cdfs, records)?;
+        publish_parsed(writer, frame, saved);
+        for i in 0..sb_rows {
+            let row = records.iter().skip(i).step_by(sb_rows).take(hdr.tile_cols);
+            // SAFETY: parsing is done.
+            unsafe { planes.superblock_row(frame, &task.references, i * sb4, row, writer) }?;
         }
+        return Ok(());
+    }
+    let mut saved = Arc::clone(cdfs);
+    records.resize_with(hdr.tile_cols.max(records.len()), Default::default);
+    let records = &mut records[..hdr.tile_cols];
+    for tile_row in 0..hdr.tile_rows {
+        let parser = |tile_col| task.parser(frame, cdfs, tile_row, tile_col);
+        let mut parsers = (0..hdr.tile_cols).map(parser).collect::<Result<Vec<_>>>()?;
         for row in (hdr.mi_row_starts[tile_row]..hdr.mi_row_starts[tile_row + 1]).step_by(sb4) {
-            let first = if task.parse_first { row / sb4 * hdr.tile_cols } else { 0 };
-            let records = &mut records[first..first + hdr.tile_cols];
             for (parser, records) in parsers.iter_mut().zip(&mut *records) {
                 // SAFETY: nothing else uses the side information of this
-                // superblock row now, and `estimate_motion_field` is done.
+                // superblock row now, and the motion field is complete.
                 unsafe { parser.parse_row(frame, records) }?;
             }
-            if !task.parse_first {
-                // SAFETY: this thread does the parsing, and is done with
-                // this row.
-                unsafe { planes.superblock_row(frame, &task.references, row, records, writer) }?;
-            }
+            // SAFETY: this thread does the parsing, and is done with this row.
+            unsafe { planes.superblock_row(frame, &task.references, row, records.iter(), writer) }?;
         }
         for (tile_col, parser) in parsers.into_iter().enumerate() {
-            if tile_row * hdr.tile_cols + tile_col == hdr.context_update_tile_id as usize
-                && !hdr.disable_frame_end_update_cdf
-            {
-                let mut cdfs = parser.cdfs().clone();
-                cdfs.reset_counts();
-                saved = Arc::new(cdfs);
+            if let Some(cdfs) = finish_tile(hdr, parser, tile_row, tile_col)? {
+                saved = cdfs;
             }
-            parser.finish()?;
         }
     }
-    writer.publish_parsed(Parsed {
-        cdfs: saved,
-        motion: Arc::clone(&frame.motion),
-        segments: frame.segments.clone(),
-    });
-    if task.parse_first {
-        for (i, records) in records[..count].chunks_mut(hdr.tile_cols).enumerate() {
-            // SAFETY: parsing is done.
-            unsafe { planes.superblock_row(frame, &task.references, i * sb4, records, writer) }?;
-        }
-    }
+    publish_parsed(writer, frame, saved);
     Ok(())
+}
+
+fn publish_parsed(writer: &Writer, frame: &FrameData, cdfs: Arc<Cdfs>) {
+    let motion = Arc::clone(&frame.motion);
+    writer.publish_parsed(Parsed { cdfs, motion, segments: frame.segments.clone() });
+}
+
+/// Checks the end of a tile. Returns its CDFs if they are those that later
+/// frames start from.
+fn finish_tile(
+    hdr: &FrameHeader,
+    parser: TileParser<&[u8]>,
+    tile_row: usize,
+    tile_col: usize,
+) -> Result<Option<Arc<Cdfs>>> {
+    let is_saved = tile_row * hdr.tile_cols + tile_col == hdr.context_update_tile_id as usize
+        && !hdr.disable_frame_end_update_cdf;
+    let cdfs = is_saved.then(|| {
+        let mut cdfs = parser.cdfs().clone();
+        cdfs.reset_counts();
+        Arc::new(cdfs)
+    });
+    parser.finish()?;
+    Ok(cdfs)
+}
+
+/// Parses all tiles, on several threads if there are several. `records` has
+/// the superblock rows of each column of tiles in turn.
+fn parse_tiles(task: &Task, frame: &FrameData, cdfs: &Arc<Cdfs>, records: &mut [Records]) -> Result<Arc<Cdfs>> {
+    let hdr = &frame.params.hdr;
+    let (sb4, sb_rows) = (frame.params.sb4, frame.params.sb_rows());
+    let mut jobs = Vec::with_capacity(hdr.tile_cols * hdr.tile_rows);
+    for (tile_col, mut rest) in records.chunks_mut(sb_rows).take(hdr.tile_cols).enumerate() {
+        for tile_row in 0..hdr.tile_rows {
+            let rows = (hdr.mi_row_starts[tile_row + 1] - hdr.mi_row_starts[tile_row]).div_ceil(sb4);
+            let (records, others) = rest.split_at_mut(rows);
+            rest = others;
+            jobs.push((tile_row, tile_col, records));
+        }
+    }
+    // An error comes with where it was, so that it is the same one as without
+    // threads: that of the first superblock row, and there of the first tile.
+    type Parsed = std::result::Result<Option<Arc<Cdfs>>, ([usize; 3], Error)>;
+    let run = |(tile_row, tile_col, records): (usize, usize, &mut [Records])| -> Parsed {
+        let failed = |row: usize| move |error| ([tile_row, row, tile_col], error);
+        let mut parser = task.parser(frame, cdfs, tile_row, tile_col).map_err(failed(0))?;
+        let count = records.len();
+        for (row, records) in records.iter_mut().enumerate() {
+            // SAFETY: tiles write to separate parts of the side information,
+            // nothing reads it before all are done, and the motion field is
+            // complete.
+            unsafe { parser.parse_row(frame, records) }.map_err(failed(1 + row))?;
+        }
+        finish_tile(hdr, parser, tile_row, tile_col).map_err(failed(1 + count))
+    };
+    let threads = task.threads.min(jobs.len());
+    let results: Vec<Parsed> = if threads > 1 {
+        let jobs = Mutex::new(jobs.into_iter());
+        let work = || -> Vec<Parsed> {
+            let next = || jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+            std::iter::from_fn(next).map(run).collect()
+        };
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+            let mut results = work();
+            for other in others {
+                match other.join() {
+                    Ok(more) => results.extend(more),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            results
+        })
+    } else {
+        jobs.into_iter().map(run).collect()
+    };
+    let (mut saved, mut first) = (Arc::clone(cdfs), None::<([usize; 3], Error)>);
+    for result in results {
+        match result {
+            Ok(Some(cdfs)) => saved = cdfs,
+            Ok(None) => {}
+            Err(error) if first.as_ref().map_or(true, |first| error.0 < first.0) => first = Some(error),
+            Err(_) => {}
+        }
+    }
+    first.map_or(Ok(saved), |(_, error)| Err(error))
 }
 
 impl<P: Pixel> Planes<P> {
@@ -200,12 +280,12 @@ impl<P: Pixel> Planes<P> {
     /// # Safety
     /// Nothing may write the parts of `frame.side` that belong to this
     /// superblock row and those above it.
-    unsafe fn superblock_row(
+    unsafe fn superblock_row<'r>(
         &mut self,
         frame: &FrameData,
         references: &References,
         row: usize,
-        records: &[Records],
+        records: impl Iterator<Item = &'r Records>,
         writer: &mut Writer,
     ) -> Result<()> {
         let params = &frame.params;

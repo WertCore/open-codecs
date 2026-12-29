@@ -227,7 +227,7 @@ impl DecoderState {
         hdr: &FrameHeader,
         data: Vec<u8>,
         tiles: Vec<Range<usize>>,
-        parse_first: bool,
+        threads: usize,
     ) -> Result<(Task, Arc<Picture>)> {
         if hdr.frame_width as u64 * hdr.frame_height as u64 > MAX_FRAME_AREA {
             return Err(Error::Unsupported("frames larger than 67 million samples"));
@@ -252,7 +252,7 @@ impl DecoderState {
             .collect();
         let params = Params::new(seq, hdr, &known);
         let picture = Arc::new(Picture::new(hdr.clone(), seq.color, &self.pool));
-        Ok((Task { params, data, tiles, references, parse_first }, picture))
+        Ok((Task { params, data, tiles, references, threads }, picture))
     }
 }
 
@@ -493,7 +493,8 @@ impl Decoder {
             return Ok(None);
         }
         let PendingFrame { hdr, data, tiles } = frame;
-        let (task, picture) = self.state.prepare(seq, &hdr, data, tiles, self.workers.is_some())?;
+        let threads = self.workers.as_ref().map_or(1, Workers::count);
+        let (task, picture) = self.state.prepare(seq, &hdr, data, tiles, threads)?;
         // Later frames refer to the picture whether it succeeds or not, which
         // is not known yet with several threads.
         self.state.store(&picture);
@@ -578,7 +579,7 @@ pub fn decode_frame_with_state(
         end - tile.len()..end
     });
     let ranges = ranges.collect();
-    let (task, picture) = state.prepare(seq, hdr, tiles.concat(), ranges, false)?;
+    let (task, picture) = state.prepare(seq, hdr, tiles.concat(), ranges, 1)?;
     task.run(Writer::new(&picture), &mut state.context);
     picture.finish()?;
     state.store(&picture);

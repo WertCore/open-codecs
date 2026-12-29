@@ -28,21 +28,57 @@ macro_rules! with_avx2 {
 
 pub(crate) use with_avx2;
 
+/// A factor from -128 to 127 that is ready in a register.
+#[derive(Clone, Copy)]
+pub struct Factor {
+    /// Its magnitude in every lane.
+    bytes: U8x16,
+    value: i16,
+}
+
+impl Factor {
+    #[inline(always)]
+    pub fn new(value: i16) -> Self {
+        Factor { bytes: U8x16::splat(value.unsigned_abs() as u8), value }
+    }
+
+    #[inline(always)]
+    pub fn value(self) -> i16 {
+        self.value
+    }
+}
+
 /// Anything that can be read into [`I16x8`] lanes.
 pub trait Lane: Copy + Default {
     fn load(s: &[Self; 8]) -> I16x8;
 
-    /// `sum + s * by`, modulo 2^16, for `by` from 0 to 255.
+    /// `sum + s * by`, modulo 2^16. `NEGATIVE` tells the sign of the factor,
+    /// which can be 0 in any case.
     #[inline(always)]
-    fn add_product(sum: I16x8, s: &[Self; 8], by: i16) -> I16x8 {
-        sum.mul_add(Self::load(s), by)
+    fn add_product<const NEGATIVE: bool>(sum: I16x8, s: &[Self; 8], by: Factor) -> I16x8 {
+        sum.mul_add(Self::load(s), by.value)
     }
 
-    /// `sum - s * by`.
+    /// [`Lane::add_product`] for sixteen.
     #[inline(always)]
-    fn sub_product(sum: I16x8, s: &[Self; 8], by: i16) -> I16x8 {
-        sum.mul_add(Self::load(s), -by)
+    fn add_products<const NEGATIVE: bool>(sum: [I16x8; 2], s: &[Self; 16], by: Factor) -> [I16x8; 2] {
+        let [lo, hi] = halves(s);
+        [Self::add_product::<NEGATIVE>(sum[0], lo, by), Self::add_product::<NEGATIVE>(sum[1], hi, by)]
     }
+}
+
+/// Both halves of sixteen values.
+#[inline(always)]
+pub fn halves<T>(s: &[T; 16]) -> [&[T; 8]; 2] {
+    let (lo, hi) = s.split_at(8);
+    [lo.try_into().expect("eight values"), hi.try_into().expect("eight values")]
+}
+
+/// The same for writing.
+#[inline(always)]
+pub fn halves_mut<T>(s: &mut [T; 16]) -> [&mut [T; 8]; 2] {
+    let (lo, hi) = s.split_at_mut(8);
+    [lo.try_into().expect("eight values"), hi.try_into().expect("eight values")]
 }
 
 impl Lane for i16 {
@@ -66,13 +102,21 @@ impl Lane for u8 {
     }
 
     #[inline(always)]
-    fn add_product(sum: I16x8, s: &[u8; 8], by: i16) -> I16x8 {
-        sum.add_bytes(s, by as u8)
+    fn add_product<const NEGATIVE: bool>(sum: I16x8, s: &[u8; 8], by: Factor) -> I16x8 {
+        if NEGATIVE {
+            sum.sub_bytes(s, by.bytes)
+        } else {
+            sum.add_bytes(s, by.bytes)
+        }
     }
 
     #[inline(always)]
-    fn sub_product(sum: I16x8, s: &[u8; 8], by: i16) -> I16x8 {
-        sum.sub_bytes(s, by as u8)
+    fn add_products<const NEGATIVE: bool>(sum: [I16x8; 2], s: &[u8; 16], by: Factor) -> [I16x8; 2] {
+        if NEGATIVE {
+            U8x16::load(s).subtract_from(sum, by.bytes)
+        } else {
+            U8x16::load(s).add_to(sum, by.bytes)
+        }
     }
 }
 
@@ -87,6 +131,14 @@ pub trait Pixel: Lane + Send + Sync + 'static {
     fn store(v: I16x8, d: &mut [Self; 8]);
     /// Stores lanes clipped to 0 and `max`, the largest value of a sample.
     fn store_clipped(v: I16x8, max: i16, d: &mut [Self; 8]);
+
+    /// [`Pixel::store_clipped`] for sixteen.
+    #[inline(always)]
+    fn store_both_clipped(v: [I16x8; 2], max: i16, d: &mut [Self; 16]) {
+        let [lo, hi] = halves_mut(d);
+        Self::store_clipped(v[0], max, lo);
+        Self::store_clipped(v[1], max, hi);
+    }
 }
 
 impl Pixel for u16 {
@@ -140,6 +192,11 @@ impl Pixel for u8 {
     #[inline(always)]
     fn store_clipped(v: I16x8, _: i16, d: &mut [u8; 8]) {
         v.store_u8_saturated(d)
+    }
+
+    #[inline(always)]
+    fn store_both_clipped(v: [I16x8; 2], _: i16, d: &mut [u8; 16]) {
+        U8x16::narrow(v).store(d)
     }
 }
 
@@ -364,18 +421,18 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn add_bytes(self, s: &[u8; 8], by: u8) -> Self {
+        pub fn add_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
             unsafe {
                 let sum = vreinterpretq_u16_s16(self.0);
-                Self(vreinterpretq_s16_u16(vmlal_u8(sum, vld1_u8(s.as_ptr()), vdup_n_u8(by))))
+                Self(vreinterpretq_s16_u16(vmlal_u8(sum, vld1_u8(s.as_ptr()), vget_low_u8(by.0))))
             }
         }
 
         #[inline(always)]
-        pub fn sub_bytes(self, s: &[u8; 8], by: u8) -> Self {
+        pub fn sub_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
             unsafe {
                 let sum = vreinterpretq_u16_s16(self.0);
-                Self(vreinterpretq_s16_u16(vmlsl_u8(sum, vld1_u8(s.as_ptr()), vdup_n_u8(by))))
+                Self(vreinterpretq_s16_u16(vmlsl_u8(sum, vld1_u8(s.as_ptr()), vget_low_u8(by.0))))
             }
         }
 
@@ -425,6 +482,45 @@ mod imp {
     }
 
     impl U8x16 {
+        #[inline(always)]
+        pub fn load(s: &[u8; 16]) -> Self {
+            Self(unsafe { vld1q_u8(s.as_ptr()) })
+        }
+
+        /// Clips to 0 and 255.
+        #[inline(always)]
+        pub fn narrow(v: [I16x8; 2]) -> Self {
+            Self(unsafe { vqmovun_high_s16(vqmovun_s16(v[0].0), v[1].0) })
+        }
+
+        /// `(v + 2^4) >> 5`, clipped to 0 and 255.
+        #[inline(always)]
+        pub fn narrow_round_shr5(v: [I16x8; 2]) -> Self {
+            Self(unsafe { vqrshrun_high_n_s16::<5>(vqrshrun_n_s16::<5>(v[0].0), v[1].0) })
+        }
+
+        /// `sum + self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn add_to(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
+            unsafe {
+                let by = by.0;
+                let sum = sum.map(|sum| vreinterpretq_u16_s16(sum.0));
+                let lo = vmlal_u8(sum[0], vget_low_u8(self.0), vget_low_u8(by));
+                [lo, vmlal_high_u8(sum[1], self.0, by)].map(|v| I16x8(vreinterpretq_s16_u16(v)))
+            }
+        }
+
+        /// `sum - self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn subtract_from(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
+            unsafe {
+                let by = by.0;
+                let sum = sum.map(|sum| vreinterpretq_u16_s16(sum.0));
+                let lo = vmlsl_u8(sum[0], vget_low_u8(self.0), vget_low_u8(by));
+                [lo, vmlsl_high_u8(sum[1], self.0, by)].map(|v| I16x8(vreinterpretq_s16_u16(v)))
+            }
+        }
+
         #[inline(always)]
         pub fn halves(lo: &[u8; 8], hi: &[u8; 8]) -> Self {
             Self(unsafe { vcombine_u8(vld1_u8(lo.as_ptr()), vld1_u8(hi.as_ptr())) })
@@ -733,13 +829,13 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn add_bytes(self, s: &[u8; 8], by: u8) -> Self {
-            self.mul_add(Self::load_u8(s), by as i16)
+        pub fn add_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
+            self.mul_lanes(Self::load_u8(s), by.low_half())
         }
 
         #[inline(always)]
-        pub fn sub_bytes(self, s: &[u8; 8], by: u8) -> Self {
-            self.mul_add(Self::load_u8(s), -(by as i16))
+        pub fn sub_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
+            self.sub(Self::splat(0).mul_lanes(Self::load_u8(s), by.low_half()))
         }
 
         /// Stores lanes as bytes, clipped to 0 and 255.
@@ -794,6 +890,51 @@ mod imp {
     }
 
     impl U8x16 {
+        /// The first eight bytes in 16 bits.
+        #[inline(always)]
+        fn low_half(self) -> I16x8 {
+            I16x8(unsafe { _mm_unpacklo_epi8(self.0, _mm_setzero_si128()) })
+        }
+
+        #[inline(always)]
+        pub fn load(s: &[u8; 16]) -> Self {
+            Self(unsafe { _mm_loadu_si128(s.as_ptr() as *const __m128i) })
+        }
+
+        /// Clips to 0 and 255.
+        #[inline(always)]
+        pub fn narrow(v: [I16x8; 2]) -> Self {
+            Self(unsafe { _mm_packus_epi16(v[0].0, v[1].0) })
+        }
+
+        /// `(v + 2^4) >> 5`, clipped to 0 and 255.
+        #[inline(always)]
+        pub fn narrow_round_shr5(v: [I16x8; 2]) -> Self {
+            Self::narrow(v.map(|v| v.round_shr(5)))
+        }
+
+        /// `sum + self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn add_to(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
+            unsafe {
+                let zero = _mm_setzero_si128();
+                let (lo, hi) = (_mm_unpacklo_epi8(self.0, zero), _mm_unpackhi_epi8(self.0, zero));
+                let by = by.low_half();
+                [sum[0].mul_lanes(I16x8(lo), by), sum[1].mul_lanes(I16x8(hi), by)]
+            }
+        }
+
+        /// `sum - self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn subtract_from(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
+            unsafe {
+                let zero = _mm_setzero_si128();
+                let (lo, hi) = (_mm_unpacklo_epi8(self.0, zero), _mm_unpackhi_epi8(self.0, zero));
+                let by = I16x8::splat(0).sub(by.low_half());
+                [sum[0].mul_lanes(I16x8(lo), by), sum[1].mul_lanes(I16x8(hi), by)]
+            }
+        }
+
         #[inline(always)]
         pub fn halves(lo: &[u8; 8], hi: &[u8; 8]) -> Self {
             unsafe {
@@ -1071,13 +1212,13 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn add_bytes(self, s: &[u8; 8], by: u8) -> Self {
-            self.mul_add(Self::load_u8(s), by as i16)
+        pub fn add_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
+            self.mul_lanes(Self::load_u8(s), by.low_half())
         }
 
         #[inline(always)]
-        pub fn sub_bytes(self, s: &[u8; 8], by: u8) -> Self {
-            self.mul_add(Self::load_u8(s), -(by as i16))
+        pub fn sub_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
+            self.sub(Self::splat(0).mul_lanes(Self::load_u8(s), by.low_half()))
         }
 
         /// Stores lanes as bytes, clipped to 0 and 255.
@@ -1126,6 +1267,44 @@ mod imp {
     }
 
     impl U8x16 {
+        /// The first eight bytes in 16 bits.
+        #[inline(always)]
+        fn low_half(self) -> I16x8 {
+            I16x8(from_fn(|i| self.0[i] as i16))
+        }
+
+        #[inline(always)]
+        pub fn load(s: &[u8; 16]) -> Self {
+            Self(*s)
+        }
+
+        /// Clips to 0 and 255.
+        #[inline(always)]
+        pub fn narrow(v: [I16x8; 2]) -> Self {
+            Self(from_fn(|i| v[i / 8].0[i % 8].clamp(0, 255) as u8))
+        }
+
+        /// `(v + 2^4) >> 5`, clipped to 0 and 255.
+        #[inline(always)]
+        pub fn narrow_round_shr5(v: [I16x8; 2]) -> Self {
+            Self::narrow(v.map(|v| v.round_shr(5)))
+        }
+
+        /// `sum + self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn add_to(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
+            let half = |k: usize| I16x8(from_fn(|i| self.0[8 * k + i] as i16));
+            [sum[0].mul_lanes(half(0), by.low_half()), sum[1].mul_lanes(half(1), by.low_half())]
+        }
+
+        /// `sum - self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn subtract_from(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
+            let half = |k: usize| I16x8(from_fn(|i| self.0[8 * k + i] as i16));
+            let by = I16x8::splat(0).sub(by.low_half());
+            [sum[0].mul_lanes(half(0), by), sum[1].mul_lanes(half(1), by)]
+        }
+
         #[inline(always)]
         pub fn halves(lo: &[u8; 8], hi: &[u8; 8]) -> Self {
             Self(from_fn(|i| if i < 8 { lo[i] } else { hi[i - 8] }))
