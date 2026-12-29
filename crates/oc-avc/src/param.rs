@@ -205,13 +205,17 @@ impl Sps {
         if pic_height_in_map_units_minus1 > 8191 {
             return Err(Error::InvalidParameterSet("pic_height_in_map_units_minus1 too large"));
         }
-        let total_mbs = (pic_width_in_mbs_minus1 as u64 + 1)
-            .checked_mul(pic_height_in_map_units_minus1 as u64 + 1)
-            .unwrap_or(u64::MAX);
+        let frame_mbs_only_flag = r.flag()?;
+        // The cap applies to the frame height in macroblocks, which is
+        // twice the map-unit height for field-capable sequences.
+        let frame_height_mbs = (pic_height_in_map_units_minus1 as u64 + 1) * if frame_mbs_only_flag { 1 } else { 2 };
+        if frame_height_mbs > 8192 {
+            return Err(Error::InvalidParameterSet("frame height too large"));
+        }
+        let total_mbs = (pic_width_in_mbs_minus1 as u64 + 1).checked_mul(frame_height_mbs).unwrap_or(u64::MAX);
         if total_mbs > (1u64 << 20) {
             return Err(Error::InvalidParameterSet("picture size too large"));
         }
-        let frame_mbs_only_flag = r.flag()?;
         // Field-capable sequences are accepted here; field pictures and
         // MBAFF frames are rejected per slice, so frame pictures of such
         // sequences (e.g. x264 fake-interlaced) still decode.
@@ -633,13 +637,11 @@ mod tests {
     }
 
     /// Baseline-profile SPS NAL with the given dimension/POC fields.
-    fn crafted_sps(
-        profile: u8,
-        log2_poc_lsb_minus4: u32,
-        width_minus1: u32,
-        height_minus1: u32,
-        bd_luma_minus8: u32,
-    ) -> Vec<u8> {
+    fn crafted_sps(profile: u8, log2_poc_lsb_minus4: u32, width_minus1: u32, height_minus1: u32, bd_luma_minus8: u32) -> Vec<u8> {
+        crafted_sps_fmo(profile, log2_poc_lsb_minus4, width_minus1, height_minus1, bd_luma_minus8, true)
+    }
+
+    fn crafted_sps_fmo(profile: u8, log2_poc_lsb_minus4: u32, width_minus1: u32, height_minus1: u32, bd_luma_minus8: u32, frame_mbs_only: bool) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.bits(profile as u32, 8);
         w.bits(0xe0, 8);
@@ -659,7 +661,10 @@ mod tests {
         w.flag(false); // gaps
         w.ue(width_minus1);
         w.ue(height_minus1);
-        w.flag(true); // frame_mbs_only
+        w.flag(frame_mbs_only);
+        if !frame_mbs_only {
+            w.flag(false); // mb_adaptive_frame_field
+        }
         w.flag(true); // direct_8x8_inference
         w.flag(false); // cropping
         w.flag(false); // vui
@@ -687,6 +692,20 @@ mod tests {
             Sps::parse_nal(&nal),
             Err(Error::InvalidParameterSet(_))
         ));
+    }
+
+    #[test]
+    fn field_capable_sps_caps_the_frame_height() {
+        // 1024 x 1024 map units would pass a map-unit cap but is a
+        // 1024 x 2048 MB frame when frame_mbs_only_flag = 0.
+        let nal = crafted_sps_fmo(66, 0, 1023, 1023, 0, false);
+        assert!(matches!(Sps::parse_nal(&nal), Err(Error::InvalidParameterSet(_))));
+        // At the boundary: 512 x 1024 map units = 512 x 2048 = 2^20 MBs.
+        let nal = crafted_sps_fmo(66, 0, 511, 1023, 0, false);
+        let sps = Sps::parse_nal(&nal).expect("2^20 macroblocks is allowed");
+        assert_eq!(sps.frame_height_mbs(), 2048);
+        let nal = crafted_sps_fmo(66, 0, 3, 4096, 0, false);
+        assert!(Sps::parse_nal(&nal).is_err(), "8194 MB rows exceed the height cap");
     }
 
     #[test]
