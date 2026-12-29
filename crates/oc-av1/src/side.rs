@@ -6,7 +6,7 @@ use crate::restore::Unit;
 use crate::syntax::{Mv, Params};
 
 /// A stored motion vector (section 7.19). Reference 0 means there is none.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct SavedMv {
     pub mv: Mv,
     pub reference: u8,

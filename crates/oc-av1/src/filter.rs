@@ -159,17 +159,19 @@ impl<P: Pixel> Filters<P> {
                             let before = side.levels.row(before, 0..hdr.mi_cols);
                             let back = if pass == 0 { 1 << subx } else { 0 };
                             classes[seen_cols..].fill(0);
-                            for (c, (class, level)) in classes.iter_mut().zip(levels).enumerate() {
-                                if *class == 0 {
+                            for at in (0..cols).step_by(8) {
+                                if deblock::is_empty(classes, at) {
                                     continue;
                                 }
-                                let col = c << subx | subx;
-                                *level = match own[col][channel] {
-                                    0 => before[col - back][channel],
-                                    level => level,
-                                };
-                                if *level == 0 {
-                                    *class = 0;
+                                for c in at..(at + 8).min(cols) {
+                                    let col = c << subx | subx;
+                                    levels[c] = match own[col][channel] {
+                                        0 if classes[c] > 0 => before[col - back][channel],
+                                        level => level,
+                                    };
+                                    if levels[c] == 0 {
+                                        classes[c] = 0;
+                                    }
                                 }
                             }
                         }

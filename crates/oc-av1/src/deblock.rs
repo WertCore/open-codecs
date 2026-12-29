@@ -184,6 +184,12 @@ fn filter(s: &mut [I16x8; 16], edge: Edge, luma: bool, depth_shift: u32) -> usiz
     changed
 }
 
+/// Whether eight cells from `at` on have no edges.
+#[inline(always)]
+pub fn is_empty(classes: &[Class], at: usize) -> bool {
+    classes.get(at..at + 8).is_some_and(|cells| cells == [0; 8])
+}
+
 with_avx2! {
     /// Filters the vertical edges of two rows of cells, whose first sample is
     /// `samples[0]`.
@@ -206,7 +212,14 @@ fn columns_body<P: Pixel>(
 ) {
     let cells = rows[0].classes.len();
     let [a, b] = rows.map(|row| (&row.classes[..cells], &row.levels[..cells]));
-    for cell in 1..cells {
+    let mut next = 1;
+    while next < cells {
+        let cell = next;
+        next += 1;
+        if cell % 8 == 0 && [a.0, b.0].iter().all(|classes| is_empty(classes, cell)) {
+            next += 7;
+            continue;
+        }
         let classes = [a.0[cell], b.0[cell]];
         if classes == [0; 2] {
             continue;
@@ -264,6 +277,9 @@ fn rows_body<P: Pixel>(
 ) {
     let pairs = row.classes.chunks(2).zip(row.levels.chunks(2));
     for (pair, (classes, levels)) in pairs.enumerate() {
+        if classes == [0; 2] {
+            continue;
+        }
         // Planes are wide enough for an even number of cells.
         let classes = [classes[0], classes.get(1).copied().unwrap_or(0)];
         if classes == [0; 2] {

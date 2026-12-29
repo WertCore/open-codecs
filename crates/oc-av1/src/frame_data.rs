@@ -141,19 +141,29 @@ pub fn estimate_motion_field(params: &Params, refs: &[Arc<Motion>], field: &mut 
         }
         for row in 0..rows {
             // SAFETY: the frames referred to are parsed, so nothing writes
-            // their motion any more, and `field` is borrowed for writing.
+            // their motion any more.
             let source = unsafe { motion.saved.row(row, 0..cols) };
+            // Blocks cover many cells, which then move by the same distance.
+            let mut last = SavedMv::default();
+            let mut moved: Option<(i32, i32, Projected)> = None;
             for (col, saved) in source.iter().enumerate() {
-                let distance = covers[saved.reference as usize];
-                if saved.reference == 0 || distance <= 0 || distance > MAX_FRAME_DISTANCE {
+                if saved.reference == 0 {
                     continue;
                 }
-                let mv = project_mv(saved.mv, to_current * sign, distance);
-                let shift = |v: i16| if v >= 0 { v as i32 >> 6 } else { -(-(v as i32) >> 6) };
+                if *saved != last {
+                    last = *saved;
+                    let distance = covers[saved.reference as usize];
+                    moved = (distance > 0 && distance <= MAX_FRAME_DISTANCE).then(|| {
+                        let mv = project_mv(saved.mv, to_current * sign, distance);
+                        let shift = |v: i16| if v >= 0 { v as i32 >> 6 } else { -(-(v as i32) >> 6) };
+                        let cell = Projected { mv: saved.mv, distance: distance as u8 };
+                        (sign * shift(mv.y), sign * shift(mv.x), cell)
+                    });
+                }
+                let Some((down, right, cell)) = moved else { continue };
                 // Vectors may leave their 64x64 block by 64 samples to the
                 // left and right only.
-                let to_row = row as i32 + sign * shift(mv.y);
-                let to_col = col as i32 + sign * shift(mv.x);
+                let (to_row, to_col) = (row as i32 + down, col as i32 + right);
                 let base = (col as i32) & !7;
                 if to_row >> 3 != row as i32 >> 3
                     || to_row >= rows as i32
@@ -162,9 +172,8 @@ pub fn estimate_motion_field(params: &Params, refs: &[Arc<Motion>], field: &mut 
                 {
                     continue;
                 }
-                let (row, col) = (to_row as usize, to_col as usize);
-                // SAFETY: as above.
-                unsafe { field.set(col, row, Projected { mv: saved.mv, distance: distance as u8 }) };
+                // SAFETY: `field` is borrowed for writing.
+                unsafe { field.set(to_col as usize, to_row as usize, cell) };
             }
         }
         true

@@ -31,6 +31,18 @@ pub(crate) use with_avx2;
 /// Anything that can be read into [`I16x8`] lanes.
 pub trait Lane: Copy + Default {
     fn load(s: &[Self; 8]) -> I16x8;
+
+    /// `sum + s * by`, modulo 2^16, for `by` from 0 to 255.
+    #[inline(always)]
+    fn add_product(sum: I16x8, s: &[Self; 8], by: i16) -> I16x8 {
+        sum.mul_add(Self::load(s), by)
+    }
+
+    /// `sum - s * by`.
+    #[inline(always)]
+    fn sub_product(sum: I16x8, s: &[Self; 8], by: i16) -> I16x8 {
+        sum.mul_add(Self::load(s), -by)
+    }
 }
 
 impl Lane for i16 {
@@ -52,6 +64,16 @@ impl Lane for u8 {
     fn load(s: &[u8; 8]) -> I16x8 {
         I16x8::load_u8(s)
     }
+
+    #[inline(always)]
+    fn add_product(sum: I16x8, s: &[u8; 8], by: i16) -> I16x8 {
+        sum.add_bytes(s, by as u8)
+    }
+
+    #[inline(always)]
+    fn sub_product(sum: I16x8, s: &[u8; 8], by: i16) -> I16x8 {
+        sum.sub_bytes(s, by as u8)
+    }
 }
 
 /// A sample as planes store it.
@@ -61,6 +83,8 @@ pub trait Pixel: Lane + Send + Sync + 'static {
     fn put(v: i32) -> Self;
     /// Stores lanes that are within the bit depth.
     fn store(v: I16x8, d: &mut [Self; 8]);
+    /// Stores lanes clipped to 0 and `max`, the largest value of a sample.
+    fn store_clipped(v: I16x8, max: i16, d: &mut [Self; 8]);
 }
 
 impl Pixel for u16 {
@@ -78,6 +102,11 @@ impl Pixel for u16 {
     fn store(v: I16x8, d: &mut [u16; 8]) {
         v.store_u16(d)
     }
+
+    #[inline(always)]
+    fn store_clipped(v: I16x8, max: i16, d: &mut [u16; 8]) {
+        v.clamp(0, max).store_u16(d)
+    }
 }
 
 impl Pixel for u8 {
@@ -94,6 +123,11 @@ impl Pixel for u8 {
     #[inline(always)]
     fn store(v: I16x8, d: &mut [u8; 8]) {
         v.store_u8(d)
+    }
+
+    #[inline(always)]
+    fn store_clipped(v: I16x8, _: i16, d: &mut [u8; 8]) {
+        v.store_u8_saturated(d)
     }
 }
 
@@ -313,6 +347,28 @@ mod imp {
         }
 
         #[inline(always)]
+        pub fn add_bytes(self, s: &[u8; 8], by: u8) -> Self {
+            unsafe {
+                let sum = vreinterpretq_u16_s16(self.0);
+                Self(vreinterpretq_s16_u16(vmlal_u8(sum, vld1_u8(s.as_ptr()), vdup_n_u8(by))))
+            }
+        }
+
+        #[inline(always)]
+        pub fn sub_bytes(self, s: &[u8; 8], by: u8) -> Self {
+            unsafe {
+                let sum = vreinterpretq_u16_s16(self.0);
+                Self(vreinterpretq_s16_u16(vmlsl_u8(sum, vld1_u8(s.as_ptr()), vdup_n_u8(by))))
+            }
+        }
+
+        /// Stores lanes as bytes, clipped to 0 and 255.
+        #[inline(always)]
+        pub fn store_u8_saturated(self, d: &mut [u8; 8]) {
+            unsafe { vst1_u8(d.as_mut_ptr(), vqmovun_s16(self.0)) }
+        }
+
+        #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { vdupq_n_s16(v) })
         }
@@ -419,7 +475,7 @@ mod imp {
             unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
         }
 
-        /// Stores lanes from 0 to 255 as bytes.
+        /// Stores lanes as bytes, which clips them.
         #[inline(always)]
         pub fn store_u8(self, d: &mut [u8; 8]) {
             unsafe { _mm_storel_epi64(d.as_mut_ptr() as *mut _, _mm_packus_epi16(self.0, self.0)) }
@@ -582,6 +638,22 @@ mod imp {
         #[inline(always)]
         pub fn shr_unsigned<const N: i32>(self) -> Self {
             Self(unsafe { _mm_srli_epi16::<N>(self.0) })
+        }
+
+        #[inline(always)]
+        pub fn add_bytes(self, s: &[u8; 8], by: u8) -> Self {
+            self.mul_add(Self::load_u8(s), by as i16)
+        }
+
+        #[inline(always)]
+        pub fn sub_bytes(self, s: &[u8; 8], by: u8) -> Self {
+            self.mul_add(Self::load_u8(s), -(by as i16))
+        }
+
+        /// Stores lanes as bytes, clipped to 0 and 255.
+        #[inline(always)]
+        pub fn store_u8_saturated(self, d: &mut [u8; 8]) {
+            self.store_u8(d)
         }
 
         #[inline(always)]
@@ -823,6 +895,22 @@ mod imp {
         #[inline(always)]
         pub fn shr_unsigned<const N: i32>(self) -> Self {
             Self(self.0.map(|v| (v as u16 >> N) as i16))
+        }
+
+        #[inline(always)]
+        pub fn add_bytes(self, s: &[u8; 8], by: u8) -> Self {
+            self.mul_add(Self::load_u8(s), by as i16)
+        }
+
+        #[inline(always)]
+        pub fn sub_bytes(self, s: &[u8; 8], by: u8) -> Self {
+            self.mul_add(Self::load_u8(s), -(by as i16))
+        }
+
+        /// Stores lanes as bytes, clipped to 0 and 255.
+        #[inline(always)]
+        pub fn store_u8_saturated(self, d: &mut [u8; 8]) {
+            *d = self.0.map(|v| v.clamp(0, 255) as u8);
         }
 
         #[inline(always)]
