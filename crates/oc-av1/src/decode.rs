@@ -476,7 +476,6 @@ fn decode_tiles(
         state.clear();
     }
     let refs = state.refs_for_frame(seq, hdr)?;
-    if std::env::var("DBG").is_ok() { eprintln!("{:?} show={} q={} prim={} err={} nocdf={} noend={} refresh={:08b} idx={:?} oh={} filt={} mms={} mfmv={} hp={} sct={} intmv={} gm={:?} refsel={} skipm={} warp={} tx={:?} {}x{} seg={} tiles={}", hdr.frame_type,hdr.show_frame,hdr.base_q_idx,hdr.primary_ref_frame,hdr.error_resilient_mode,hdr.disable_cdf_update,hdr.disable_frame_end_update_cdf,hdr.refresh_frame_flags,hdr.ref_frame_idx,hdr.order_hint,hdr.interpolation_filter,hdr.is_motion_mode_switchable,hdr.use_ref_frame_mvs,hdr.allow_high_precision_mv,hdr.allow_screen_content_tools,hdr.force_integer_mv,hdr.gm_type,hdr.reference_select,hdr.skip_mode_present,hdr.allow_warped_motion,hdr.tx_mode,hdr.frame_width,hdr.frame_height,hdr.segmentation_enabled,tiles.len()); }
     let mut td = decode_all_tiles(seq, hdr, tiles, &refs)?;
     let ref_data = td.apply_filters_with_superres();
     td.apply_film_grain();
