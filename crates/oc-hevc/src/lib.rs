@@ -22,6 +22,7 @@ pub mod deblock;
 pub mod decoder;
 pub mod error;
 pub mod intra;
+mod mc;
 pub mod motion;
 pub mod nal;
 pub mod param;

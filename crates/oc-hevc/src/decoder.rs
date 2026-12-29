@@ -1366,11 +1366,8 @@ struct Dec<'a> {
     res_scratch: [i32; 1024],
     /// Scratch for the reconstructed residual samples of the block.
     res_out: [i32; 1024],
-    /// Default weight table used when the slice codes none.
-    default_weights: crate::slice_header::PredWeight,
-    /// Reused prediction buffers for inter prediction units.
-    pred: motion::Pred,
-    pred_scratch: motion::Scratch,
+    /// Buffers of the motion compensation, reused from unit to unit.
+    pred_scratch: crate::mc::Scratch,
 }
 
 /// Adds one row of reconstructed residual samples to a plane row, clamped to
@@ -1433,35 +1430,6 @@ unsafe fn add_residual_row_avx2(dst: &mut [u16], src: &[i32], max: i32) {
     }
 }
 
-/// Copies one prediction unit's samples into the picture, row at a time so
-/// the writes run over contiguous slices instead of one bounds-checked index
-/// per sample.
-fn write_pred(pic: &mut Picture, xp: usize, yp: usize, npbw: usize, npbh: usize, pred: &motion::Pred) {
-    let (w, h) = (pic.width, pic.height);
-    let pw = pred.w[0];
-    let rows = npbh.min(h.saturating_sub(yp));
-    let cols = npbw.min(w.saturating_sub(xp));
-    for y in 0..rows {
-        let src = &pred.data[0][y * pw..y * pw + cols];
-        let base = (yp + y) * w + xp;
-        pic.y.data[base..base + cols].copy_from_slice(src);
-    }
-    let (cw, ch) = (pred.w[1], pred.h[1]);
-    let (sw, sh) = (pic.sub_w, pic.sub_h);
-    let (px, py) = (xp / sw, yp / sh);
-    for c in 1..3usize {
-        let (cpw, cph) = (pic.u.width, pic.u.height);
-        let rows = ch.min(cph.saturating_sub(py));
-        let cols = cw.min(cpw.saturating_sub(px));
-        let plane = if c == 1 { &mut pic.u } else { &mut pic.v };
-        for y in 0..rows {
-            let src = &pred.data[c][y * cw..y * cw + cols];
-            let base = (py + y) * cpw + px;
-            plane.data[base..base + cols].copy_from_slice(src);
-        }
-    }
-}
-
 #[cfg(feature = "debug-traces")]
 fn trace_bins() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1474,6 +1442,36 @@ fn trace_bins() -> bool {
 #[inline(always)]
 fn trace_bins() -> bool {
     false
+}
+
+/// What motion compensation needs to know about the slice, borrowed field by
+/// field so that the planes of the picture stay free to be written.
+fn motion_ctx<'c>(
+    store: &'c [Arc<Picture>],
+    info: &'c PicInfo,
+    lists: &'c RefLists,
+    sps: &Sps,
+    pps: &Pps,
+    sh: &SliceHeader,
+    poc: i32,
+) -> motion::Ctx<'c> {
+    motion::Ctx {
+        store,
+        info,
+        lists,
+        width: sps.width as usize,
+        height: sps.height as usize,
+        poc,
+        slice_type: sh.slice_type,
+        log2_ctb: sps.log2_ctb,
+        log2_min_tb: sps.log2_min_tb,
+        ctb_per_row: sps.pic_width_in_ctbs() as usize,
+        log2_parallel_merge: pps.log2_parallel_merge_level,
+        temporal_mvp: sh.temporal_mvp,
+        collocated_from_l0: sh.collocated_from_l0,
+        num_ref_l0: sh.num_ref_idx_l0 as usize,
+        num_ref_l1: sh.num_ref_idx_l1 as usize,
+    }
 }
 
 impl<'a> Dec<'a> {
@@ -1534,13 +1532,7 @@ impl<'a> Dec<'a> {
             sao,
             res_scratch: [0; 1024],
             res_out: [0; 1024],
-            default_weights: crate::slice_header::PredWeight::default(),
-            pred: motion::Pred {
-                w: [0; 3],
-                h: [0; 3],
-                data: [Vec::new(), Vec::new(), Vec::new()],
-            },
-            pred_scratch: motion::Scratch::new(),
+            pred_scratch: Default::default(),
         }
     }
 
@@ -2200,23 +2192,7 @@ impl<'a> Dec<'a> {
     }
     /// A context view of the decoder used by the motion compensation code.
     fn inter_ctx(&self) -> motion::Ctx<'_> {
-        motion::Ctx {
-            store: self.refs,
-            info: &self.pic.info,
-            lists: self.lists,
-            width: self.width(),
-            height: self.height(),
-            poc: self.pic.poc,
-            slice_type: self.sh.slice_type,
-            log2_ctb: self.sps.log2_ctb,
-            log2_min_tb: self.sps.log2_min_tb,
-            ctb_per_row: self.sps.pic_width_in_ctbs() as usize,
-            log2_parallel_merge: self.pps.log2_parallel_merge_level,
-            temporal_mvp: self.sh.temporal_mvp,
-            collocated_from_l0: self.sh.collocated_from_l0,
-            num_ref_l0: self.sh.num_ref_idx_l0 as usize,
-            num_ref_l1: self.sh.num_ref_idx_l1 as usize,
-        }
+        motion_ctx(self.refs, &self.pic.info, self.lists, self.sps, self.pps, self.sh, self.pic.poc)
     }
 
     /// Decodes the syntax of one prediction unit and reconstructs it.
@@ -2330,47 +2306,21 @@ impl<'a> Dec<'a> {
                 vi.mv[0][0], vi.mv[0][1], vi.mv[1][0], vi.mv[1][1], vi.used[0], vi.used[1]
             );
         }
-        // The prediction buffers are owned by the decoder and reused across
-        // prediction units, so they are moved out for the call and put back
-        // afterwards (a pointer move, no allocation).
-        let mut pred = std::mem::take(&mut self.pred);
-        let mut scratch = std::mem::take(&mut self.pred_scratch);
-        {
-            let ctx = self.inter_ctx();
-            // The weight table is borrowed, not cloned: it is the same for
-            // every prediction unit of the slice and cloning four vectors
-            // per unit was a measurable cost.
-            let pw = self.sh.pred_weight.as_ref().unwrap_or(&self.default_weights);
-            motion::predict(
-                &ctx,
-                self.sh.slice_type,
-                pw,
-                self.sps,
-                self.pps,
-                xp,
-                yp,
-                npbw,
-                npbh,
-                &vi,
-                &mut pred,
-                &mut scratch,
-            );
-        }
-        write_pred(&mut self.pic, xp, yp, npbw, npbh, &pred);
-        if crate::trace::enabled("OC_WATCH") {
-            eprintln!(
-                "MARK pred ({},{}) {}x{} picptr {:p} val7 {} pred7 {}",
-                xp,
-                yp,
-                npbw,
-                npbh,
-                self.pic.y.data.as_ptr(),
-                self.pic.y.get(xp.min(7), yp),
-                pred.data[0][7]
-            );
-        }
-        self.pred = pred;
-        self.pred_scratch = scratch;
+        let weighted = match self.sh.slice_type {
+            SliceType::P => self.pps.weighted_pred,
+            _ => self.pps.weighted_bipred,
+        };
+        let ctx = motion_ctx(self.refs, &self.pic.info, self.lists, self.sps, self.pps, self.sh, self.pic.poc);
+        motion::predict(
+            &ctx,
+            self.sh.pred_weight.as_ref().filter(|_| weighted),
+            self.sps,
+            [&mut self.pic.y, &mut self.pic.u, &mut self.pic.v],
+            (xp, yp),
+            (npbw, npbh),
+            &vi,
+            &mut self.pred_scratch,
+        );
         self.pic.info.set_motion(xp, yp, npbw, npbh, vi);
         Ok(())
     }

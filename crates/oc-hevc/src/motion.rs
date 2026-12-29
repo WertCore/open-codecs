@@ -7,7 +7,8 @@
 
 use std::sync::Arc;
 
-use crate::param::{Pps, Sps};
+use crate::mc;
+use crate::param::Sps;
 use crate::picture::{PicInfo, Picture, Plane, PRED_INTRA, PRED_PCM};
 use crate::slice::{SliceType};
 use crate::slice_header::PredWeight;
@@ -689,425 +690,91 @@ pub fn amvp_list(
     out
 }
 
-const QPEL_EXTRA_BEFORE: [usize; 8] = [0, 3, 3, 2, 0, 0, 0, 0];
-const QPEL_EXTRA_AFTER: [usize; 8] = [0, 3, 4, 4, 0, 0, 0, 0];
-/// 8-tap luma interpolation filters, one row per quarter sample fraction.
-const QPEL_TAPS: [[i32; 8]; 8] = [
-    [0; 8],
-    [-1, 4, -10, 58, 17, -5, 1, 0],
-    [-1, 4, -11, 40, 40, -11, 4, -1],
-    [1, -5, 17, 58, -10, 4, -1, 0],
-    [0; 8],
-    [0; 8],
-    [0; 8],
-    [0; 8],
-];
-/// 4-tap chroma interpolation filters, one row per eighth sample fraction.
-const EPEL_TAPS: [[i32; 8]; 8] = [
-    [0; 8],
-    [-2, 58, 10, -2, 0, 0, 0, 0],
-    [-4, 54, 16, -2, 0, 0, 0, 0],
-    [-6, 46, 28, -4, 0, 0, 0, 0],
-    [-4, 36, 36, -4, 0, 0, 0, 0],
-    [-4, 28, 46, -6, 0, 0, 0, 0],
-    [-2, 16, 54, -4, 0, 0, 0, 0],
-    [-2, 10, 58, -2, 0, 0, 0, 0],
-];
-
-/// Motion compensated prediction samples of one plane, before the final
-/// rounding of 8.5.3.3.4 (the samples carry `Max(2, 14 - BitDepth)` fraction
-/// bits).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn mc_copy8_avx2(src: &[u16], shift: i32, dst: &mut [i32]) {
-    use std::arch::x86_64::*;
-    let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(src.as_ptr() as *const __m128i));
-    let r = _mm256_sllv_epi32(v, _mm256_set1_epi32(shift));
-    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, r);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn mc_h8_avx2(src: &[u16], taps: &[i32], shift1: i32, dst: &mut [i32]) {
-    use std::arch::x86_64::*;
-    let mut acc = _mm256_setzero_si256();
-    for t in 0..taps.len() {
-        if taps[t] != 0 {
-            let v =
-                _mm256_cvtepu16_epi32(_mm_loadu_si128(src.as_ptr().add(t) as *const __m128i));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(taps[t])));
-        }
-    }
-    let r = _mm256_srav_epi32(acc, _mm256_set1_epi32(shift1));
-    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, r);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn mc_v8_avx2(
-    tmp: &[i32],
-    w: usize,
-    x: usize,
-    y: usize,
-    vt: &[i32; 8],
-    nh: usize,
-    vshift: i32,
-    dst: &mut [i32],
-) {
-    use std::arch::x86_64::*;
-    let mut acc = _mm256_setzero_si256();
-    for k in 0..nh {
-        if vt[k] != 0 {
-            let v = _mm256_loadu_si256(tmp.as_ptr().add((y + k) * w + x) as *const __m256i);
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(vt[k])));
-        }
-    }
-    let r = _mm256_srav_epi32(acc, _mm256_set1_epi32(vshift));
-    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, r);
-}
-
-#[allow(unused_variables)]
-fn mc_plane(
-    plane: &Plane,
-    bd: u32,
-    xp: usize,
-    yp: usize,
-    w: usize,
-    h: usize,
-    mv: [i16; 2],
-    chroma: bool,
-    sub_w: usize,
-    sub_h: usize,
-    out: &mut [i32],
-    tmp: &mut [i32],
-) {
-    let shift3 = (14 - bd).max(2);
-    let shift1 = (bd - 8).min(4);
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
-    let (xf, yf, xi, yi) = if chroma {
-        // H.265 8.5.3.3.2: the chroma vector is rescaled to eighth samples of
-        // its own component, so the fraction stays finer than the luma one.
-        let mvx = mv[0] as i32 * 2 / sub_w as i32;
-        let mvy = mv[1] as i32 * 2 / sub_h as i32;
-        (
-            (mvx & 7) as usize,
-            (mvy & 7) as usize,
-            (xp / sub_w) as isize + (mvx >> 3) as isize,
-            (yp / sub_h) as isize + (mvy >> 3) as isize,
-        )
-    } else {
-        (
-            (mv[0] as i32 & 3) as usize,
-            (mv[1] as i32 & 3) as usize,
-            xp as isize + (mv[0] as i32 >> 2) as isize,
-            yp as isize + (mv[1] as i32 >> 2) as isize,
-        )
-    };
-    let (taps, nh) = if chroma {
-        (&EPEL_TAPS[..], 4usize)
-    } else {
-        (&QPEL_TAPS[..], 8usize)
-    };
-    let before: [usize; 8] = if chroma { [0, 1, 1, 1, 1, 1, 1, 1] } else { QPEL_EXTRA_BEFORE };
-    let after: [usize; 8] = if chroma { [0, 2, 2, 2, 2, 2, 2, 2] } else { QPEL_EXTRA_AFTER };
-    if xf == 0 && yf == 0 {
-        let x_lo = if xi < 0 { (-xi) as usize } else { 0 };
-        let x_hi = ((plane.width as isize - xi).max(0) as usize).min(w);
-        for y in 0..h {
-            let sy = (yi + y as isize).clamp(0, plane.height as isize - 1) as usize;
-            let mut x = 0usize;
-            while x < w {
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 && x >= x_lo && x + 8 <= x_hi {
-                    let src = &plane.data[sy * plane.width + (xi + x as isize) as usize..];
-                    // SAFETY: in-bounds chunk checked above.
-                    unsafe { mc_copy8_avx2(src, shift3 as i32, &mut out[y * w + x..]) }
-                    x += 8;
-                    continue;
-                }
-                out[y * w + x] =
-                    (plane.get_clamped(xi + x as isize, yi + y as isize) as i32) << shift3;
-                x += 1;
-            }
-        }
-        return;
-    }
-    let (eb, _ea) = (before[xf], after[xf]);
-    let (tb, ta) = (before[yf], after[yf]);
-    let hh = tb + h + ta;
-    let ht = &taps[xf];
-    for r in 0..hh {
-        let sy = (yi + r as isize - tb as isize).clamp(0, plane.height as isize - 1);
-        let mut x = 0usize;
-        while x < w {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 && x + 8 <= w {
-                let sx = xi + x as isize - eb as isize;
-                let ok = if xf == 0 {
-                    xi + x as isize >= 0 && xi + x as isize + 7 < plane.width as isize
-                } else {
-                    sx >= 0 && sx + 7 + (nh as isize - 1) < plane.width as isize
-                };
-                if ok {
-                    if xf == 0 {
-                        let src =
-                            &plane.data[sy as usize * plane.width + (xi + x as isize) as usize..];
-                        // SAFETY: in-bounds chunk checked above.
-                        unsafe { mc_copy8_avx2(src, 0, &mut tmp[r * w + x..]) }
-                    } else {
-                        let src = &plane.data[sy as usize * plane.width + sx as usize..];
-                        // SAFETY: in-bounds chunk checked above.
-                        unsafe { mc_h8_avx2(src, &ht[..nh], shift1 as i32, &mut tmp[r * w + x..]) }
-                    }
-                    x += 8;
-                    continue;
-                }
-            }
-            let v = if xf == 0 {
-                plane.get_clamped(xi + x as isize, sy) as i32
-            } else {
-                let sx = xi + x as isize - eb as isize;
-                // Fast path: the whole tap window is inside the plane, so
-                // the per-tap clamping is not needed.
-                let row = sy as usize * plane.width;
-                let inside = sx >= 0 && sx + (nh as isize - 1) < plane.width as isize;
-                if inside {
-                    let base = row + sx as usize;
-                    let window = &plane.data[base..base + nh];
-                    let acc: i32 =
-                        window.iter().zip(&ht[..nh]).map(|(&s, &tap)| tap * s as i32).sum();
-                    acc >> shift1
-                } else {
-                    let mut acc = 0i32;
-                    for k in 0..nh {
-                        acc += ht[k] * plane.get_clamped(sx + k as isize, sy) as i32;
-                    }
-                    acc >> shift1
-                }
-            };
-            tmp[r * w + x] = v;
-            x += 1;
-        }
-    }
-    let vshift = if xf == 0 { shift1 } else { 6 };
-    let vt = &taps[yf];
-    for y in 0..h {
-        if yf == 0 {
-            out[y * w..(y + 1) * w].copy_from_slice(&tmp[y * w..(y + 1) * w]);
-            continue;
-        }
-        let mut x = 0usize;
-        while x < w {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 && x + 8 <= w {
-                // SAFETY: tmp rows y..y+nh are in bounds by construction
-                // of hh (tb/ta from the same tap table).
-                unsafe {
-                    mc_v8_avx2(&tmp, w, x, y, vt, nh, vshift as i32, &mut out[y * w + x..])
-                }
-                x += 8;
-                continue;
-            }
-            let mut acc = 0i32;
-            for k in 0..nh {
-                // Zero taps are skipped so that the temp buffer only has
-                // to carry the rows the filter really reads.
-                if vt[k] == 0 {
-                    continue;
-                }
-                acc += vt[k] * tmp[(y + k) * w + x];
-            }
-            out[y * w + x] = acc >> vshift;
-            x += 1;
-        }
-    }
-}
-
-/// Prediction samples of one picture unit, one buffer per colour component.
+/// Generates the prediction samples of one prediction unit in place (8.5.3.3).
 ///
-/// The buffers are reused across prediction units: a 64x64 luma block is the
-/// largest, so the fixed arrays always fit and a prediction unit costs no
-/// allocation.
-pub struct Pred {
-    pub w: [usize; 3],
-    pub h: [usize; 3],
-    pub data: [Vec<u16>; 3],
-}
-
-/// Scratch buffers reused by [predict] across prediction units.
-///
-/// The buffers are boxed so the struct itself is a couple of pointers: the
-/// decoder moves it out and back around each prediction unit and a 36 KB
-/// move per call would cost more than the prediction.
-pub struct Scratch {
-    src: Box<[[i32; 4096]; 2]>,
-    tmp: Box<[i32; 64 * 71]>,
-}
-
-impl Scratch {
-    pub fn new() -> Scratch {
-        Scratch {
-            src: Box::new([[0; 4096]; 2]),
-            tmp: Box::new([0; 64 * 71]),
-        }
-    }
-}
-
-impl Default for Scratch {
-    fn default() -> Scratch {
-        Scratch::new()
-    }
-}
-
-impl Default for Pred {
-    fn default() -> Pred {
-        Pred {
-            w: [0; 3],
-            h: [0; 3],
-            data: [Vec::new(), Vec::new(), Vec::new()],
-        }
-    }
-}
-
-/// Generates the prediction samples of one prediction unit (8.5.3.3).
+/// `planes` are the planes of the picture being decoded; `weights` is the
+/// explicit weighting table when the slice uses one.
 #[allow(clippy::too_many_arguments)]
 pub fn predict(
     ctx: &Ctx,
-    slice_type: SliceType,
-    pw: &PredWeight,
+    weights: Option<&PredWeight>,
     sps: &Sps,
-    pps: &Pps,
-    xp: usize,
-    yp: usize,
-    npbw: usize,
-    npbh: usize,
+    planes: [&mut Plane; 3],
+    (xp, yp): (usize, usize),
+    (width, height): (usize, usize),
     vi: &Motion,
-    pred: &mut Pred,
-    scratch: &mut Scratch,
+    scratch: &mut mc::Scratch,
 ) {
-    let weighted = match slice_type {
-        SliceType::P => pps.weighted_pred,
-        SliceType::B => pps.weighted_bipred,
-        SliceType::I => false,
-    };
-    let (sub_w, sub_h) = crate::picture::Picture::subsampling(sps.chroma_format_idc);
-    pred.w = [npbw, npbw / sub_w, npbw / sub_w];
-    pred.h = [npbh, npbh / sub_h, npbh / sub_h];
-    for c in 0..3 {
-        let n = pred.w[c] * pred.h[c];
-        if pred.data[c].len() < n {
-            pred.data[c].resize(n, 0);
+    let (sub_w, sub_h) = Picture::subsampling(sps.chroma_format_idc);
+    let refs: [Option<&Picture>; 2] = std::array::from_fn(|l| {
+        vi.used[l].then(|| ctx.ref_picture(l, vi.ref_idx[l].max(0) as usize)).flatten()
+    });
+    for (c, dst) in planes.into_iter().enumerate() {
+        if dst.width == 0 {
+            continue;
         }
-    }
-    if crate::trace::enabled("OC_MCTRACE") {
-        for l in 0..2 {
-            if vi.used[l] {
-                let idx = vi.ref_idx[l].max(0) as usize;
-                let poc = ctx.ref_picture(l, idx).map(|p| p.poc).unwrap_or(-1);
-                eprintln!(
-                    "do MC: L{} {};{} RefPOC{} ri {} nref {} ({},{}) {}x{}",
-                    l, vi.mv[l][0], vi.mv[l][1], poc, idx, ctx.lists.poc[l].len(), xp, yp, npbw, npbh
-                );
-            }
-        }
-    }
-    for c in 0..3 {
         let bd = if c == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
-        let (w, h) = (pred.w[c], pred.h[c]);
-        let n = w * h;
-        for l in 0..2 {
-            if !vi.used[l] {
+        let (sw, sh) = if c == 0 { (1, 1) } else { (sub_w, sub_h) };
+        let (w, h) = (width / sw, height / sh);
+        let (x, y) = (xp / sw, yp / sh);
+        // Chroma vectors are in units of an eighth sample of their component
+        // (8.5.3.2.10), luma ones in quarters.
+        let position = |mv: [i16; 2]| {
+            let (mx, my, bits) = if c == 0 {
+                (mv[0] as i32, mv[1] as i32, 2)
+            } else {
+                (mv[0] as i32 * 2 / sw as i32, mv[1] as i32 * 2 / sh as i32, 3)
+            };
+            mc::Position {
+                x: x as isize + (mx >> bits) as isize,
+                y: y as isize + (my >> bits) as isize,
+                fx: (mx & ((1 << bits) - 1)) as usize,
+                fy: (my & ((1 << bits) - 1)) as usize,
+            }
+        };
+        let stride = dst.width;
+        let out = &mut dst.data[y * stride + x..];
+        // A plain copy, which many static areas are.
+        if let (None, true) = (weights, vi.used[0] != vi.used[1]) {
+            let l = !vi.used[0] as usize;
+            let source = refs[l].and_then(|pic| mc::whole(pic.plane(c), position(vi.mv[l]), w, h));
+            if let Some(source) = source {
+                for (to, from) in out.chunks_mut(stride).zip(source.chunks(stride)).take(h) {
+                    to[..w].copy_from_slice(&from[..w]);
+                }
                 continue;
             }
-            let idx = vi.ref_idx[l].max(0) as usize;
-            match ctx.ref_picture(l, idx) {
+        }
+        for l in 0..2 {
+            match refs[l] {
                 Some(pic) => {
-                    let plane = if c == 0 { &pic.y } else if c == 1 { &pic.u } else { &pic.v };
-                    let (src, tmp) = (&mut scratch.src[l][..n], &mut scratch.tmp[..]);
-                    mc_plane(plane, bd, xp, yp, w, h, vi.mv[l], c != 0, sub_w, sub_h, src, tmp);
-                    if c == 0 && xp == 0 && yp == 0 && crate::trace::enabled("OC_MCPRED") {
-                        let src = &scratch.src[l][..n];
-                        for yy in 0..h {
-                            eprintln!(
-                                "MCSRC l{} {:?} mv {:?} row {} src {:?} ref {:?}",
-                                l,
-                                (xp, yp, w, h),
-                                vi.mv[l],
-                                yy,
-                                &src[yy * w..yy * w + w],
-                                (0..w).map(|i| plane.get(xp + i, yp + yy)).collect::<Vec<_>>()
-                            );
-                        }
-                    }
+                    mc::interpolate(pic.plane(c), bd, position(vi.mv[l]), w, h, c != 0, scratch, l)
                 }
-                None => {
-                    let fill = (1i32 << (bd - 1)) << (14 - bd).max(2);
-                    scratch.src[l][..n].fill(fill);
-                }
+                // A missing picture counts as mid grey.
+                None if vi.used[l] => scratch.lists[l].fill(1 << 13),
+                None => {}
             }
         }
-        let shift1 = (14 - bd).max(2);
-        let max = (1i32 << bd) - 1;
-        let denom = if c == 0 {
-            pw.luma_log2_weight_denom
-        } else {
-            (pw.luma_log2_weight_denom as i32 + pw.delta_chroma_log2_weight_denom).clamp(0, 7) as u32
+        let how = match weights {
+            None => mc::Combine::Default,
+            Some(table) => mc::Combine::Explicit {
+                weights: [0, 1].map(|l| {
+                    if vi.used[l] { weight_of(table, l, vi.ref_idx[l], c) } else { (1, 0) }
+                }),
+                log2_denom: if c == 0 {
+                    table.luma_log2_weight_denom
+                } else {
+                    let luma = table.luma_log2_weight_denom as i32;
+                    (luma + table.delta_chroma_log2_weight_denom).clamp(0, 7) as u32
+                },
+            },
         };
-        let log2wd = denom + shift1;
-        // Derived offsets from 7.4.7.3 are already scaled by
-        // 1 << (bd - 8) in the parser, so both paths below consume
-        // them directly (no per-path offset shift).
-        let src0 = &scratch.src[0][..n];
-        let src1 = &scratch.src[1][..n];
-        let data = &mut pred.data[c][..n];
-        for i in 0..n {
-            let v = if vi.used[0] && vi.used[1] {
-                let (a, b) = (src0[i], src1[i]);
-                if !weighted {
-                    let shift2 = (15 - bd).max(3);
-                    let off = 1i32 << (shift2 - 1);
-                    clip3(0, max, (a + b + off) >> shift2)
-                } else {
-                    let (w0, o0) = weight_of(pw, 0, vi.ref_idx[0], c);
-                    let (w1, o1) = weight_of(pw, 1, vi.ref_idx[1], c);
-                    apply_weights_bi(a, b, (w0, o0), (w1, o1), log2wd, max)
-                }
-            } else {
-                let l = if vi.used[0] { 0 } else { 1 };
-                let a = if l == 0 { src0[i] } else { src1[i] };
-                if !weighted {
-                    let off = 1i32 << (shift1 - 1);
-                    clip3(0, max, (a + off) >> shift1)
-                } else {
-                    let (wt, o) = weight_of(pw, l, vi.ref_idx[l], c);
-                    apply_weights_single(a, (wt, o), log2wd, max)
-                }
-            };
-            data[i] = v as u16;
-        }
+        mc::combine(scratch, vi.used, how, bd, w, h, out, stride);
     }
 }
 
-/// Single-list weighted combination (8.5.3.7.2): the derived offset
-/// (already scaled by 1 << (bd-8) in the 7.4.7.3 derivation) is added
-/// after the weighted rounding shift.
-fn apply_weights_single(a: i32, wt_o: (i32, i32), log2wd: u32, max: i32) -> i32 {
-    let off = 1i32 << (log2wd - 1);
-    clip3(0, max, ((a * wt_o.0 + off) >> log2wd) + wt_o.1)
-}
-
-/// Bi-predictive weighted combination: both lists' derived
-/// (already scaled) offsets enter through the `(o0 + o1 + 1) <<
-/// log2wd` term, so 10-bit offsets are not under-applied.
-fn apply_weights_bi(a: i32, b: i32, w0: (i32, i32), w1: (i32, i32), log2wd: u32, max: i32) -> i32 {
-    let rnd = (w0.1 + w1.1 + 1) << log2wd;
-    clip3(0, max, (a * w0.0 + b * w1.0 + rnd) >> (log2wd + 1))
-}
-
-/// Weight and offset of one reference index of one colour component.
+/// Weight and offset of one reference index of one colour component. The
+/// offsets are already scaled to the bit depth (7.4.7.3).
 fn weight_of(pw: &PredWeight, list: usize, ref_idx: i8, c: usize) -> (i32, i32) {
     let idx = ref_idx.max(0) as usize;
     if c == 0 {
@@ -1117,188 +784,5 @@ fn weight_of(pw: &PredWeight, list: usize, ref_idx: i8, c: usize) -> (i32, i32) 
             .get(idx)
             .map(|v| v[c - 1])
             .unwrap_or((1, 0))
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Independent scalar reference for mc_plane (spec formulas spelled
-    /// out with per-sample clamping, no chunking).
-    fn mc_ref(
-        plane: &Plane,
-        bd: u32,
-        xp: usize,
-        yp: usize,
-        w: usize,
-        h: usize,
-        mv: [i16; 2],
-        chroma: bool,
-        sub_w: usize,
-        sub_h: usize,
-    ) -> Vec<i32> {
-        let shift3 = (14 - bd).max(2);
-        let shift1 = (bd - 8).min(4);
-        let (xf, yf, xi, yi) = if chroma {
-            let mvx = mv[0] as i32 * 2 / sub_w as i32;
-            let mvy = mv[1] as i32 * 2 / sub_h as i32;
-            (
-                (mvx & 7) as usize,
-                (mvy & 7) as usize,
-                (xp / sub_w) as isize + (mvx >> 3) as isize,
-                (yp / sub_h) as isize + (mvy >> 3) as isize,
-            )
-        } else {
-            (
-                (mv[0] as i32 & 3) as usize,
-                (mv[1] as i32 & 3) as usize,
-                xp as isize + (mv[0] as i32 >> 2) as isize,
-                yp as isize + (mv[1] as i32 >> 2) as isize,
-            )
-        };
-        let (taps, nh) = if chroma {
-            (&EPEL_TAPS[..], 4usize)
-        } else {
-            (&QPEL_TAPS[..], 8usize)
-        };
-        let before: [usize; 8] = if chroma { [0, 1, 1, 1, 1, 1, 1, 1] } else { QPEL_EXTRA_BEFORE };
-        let after: [usize; 8] = if chroma { [0, 2, 2, 2, 2, 2, 2, 2] } else { QPEL_EXTRA_AFTER };
-        let mut out = vec![0i32; w * h];
-        if xf == 0 && yf == 0 {
-            for y in 0..h {
-                for x in 0..w {
-                    out[y * w + x] =
-                        (plane.get_clamped(xi + x as isize, yi + y as isize) as i32) << shift3;
-                }
-            }
-            return out;
-        }
-        let (eb, _ea) = (before[xf], after[xf]);
-        let (tb, ta) = (before[yf], after[yf]);
-        let hh = tb + h + ta;
-        let mut tmp = vec![0i32; w * hh];
-        let ht = &taps[xf];
-        for r in 0..hh {
-            let sy = yi + r as isize - tb as isize;
-            for x in 0..w {
-                tmp[r * w + x] = if xf == 0 {
-                    plane.get_clamped(xi + x as isize, sy) as i32
-                } else {
-                    let sx = xi + x as isize - eb as isize;
-                    let mut acc = 0i32;
-                    for k in 0..nh {
-                        acc += ht[k] * plane.get_clamped(sx + k as isize, sy) as i32;
-                    }
-                    acc >> shift1
-                };
-            }
-        }
-        let vshift = if xf == 0 { shift1 } else { 6 };
-        let vt = &taps[yf];
-        for y in 0..h {
-            for x in 0..w {
-                out[y * w + x] = if yf == 0 {
-                    tmp[y * w + x]
-                } else {
-                    let mut acc = 0i32;
-                    for k in 0..nh {
-                        if vt[k] != 0 {
-                            acc += vt[k] * tmp[(y + k) * w + x];
-                        }
-                    }
-                    acc >> vshift
-                };
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn weighted_at_ten_bit_uses_scaled_offsets() {
-        // bd=10: mc samples are at <<4 precision (shift1 = 4), denom
-        // 5 gives log2wd = 9.  Derived offsets are scaled x4 (e.g.
-        // -128 in 8-bit units is -512 here); both single and bi
-        // paths must consume them at that scale.  Expected values
-        // are the spec formulas spelled out.
-        let (log2wd, max) = (9u32, 1023i32);
-        let a = 400 << 4;
-        let single = apply_weights_single(a, (64, -512), log2wd, max);
-        let expect_single = (((a * 64 + (1 << 8)) >> 9) - 512).clamp(0, max);
-        assert_eq!(single, expect_single);
-        assert_eq!(single, 288);
-        let bi = apply_weights_bi(a, a, (64, -512), (64, -512), log2wd, max);
-        let expect_bi = ((a * 64 + a * 64 + ((-512 - 512 + 1) << 9)) >> 10).clamp(0, max);
-        assert_eq!(bi, expect_bi);
-        assert_eq!(bi, 288);
-        // Default weights at bd=10 reproduce the unweighted
-        // single/bi rounding at <<4 precision.
-        for &s in &[0i32, 1, 400, 1023, -50, 2000] {
-            let a = s << 4;
-            assert_eq!(
-                apply_weights_single(a, (32, 0), log2wd, max),
-                ((a + 8) >> 4).clamp(0, max),
-                "single default s={s}"
-            );
-            for &t in &[0i32, 333, 1023] {
-                let b = t << 4;
-                assert_eq!(
-                    apply_weights_bi(a, b, (32, 0), (32, 0), log2wd, max),
-                    ((a + b + 16) >> 5).clamp(0, max),
-                    "bi default s={s} t={t}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mc_plane_matches_scalar_reference() {
-        let mut seed = 0x9e37_79b9u32;
-        let mut rnd = move || {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 16) & 0xff
-        };
-        let mut plane = Plane::new(48, 40);
-        for v in plane.data.iter_mut() {
-            *v = (rnd() as u16) << 2;
-        }
-        let maxv = 255u16 << 2;
-        for v in plane.data.iter_mut() {
-            *v = (*v).min(maxv);
-        }
-        for &bd in &[8u32, 10] {
-            for &chroma in &[false, true] {
-                let (sw, sh) = if chroma { (2, 2) } else { (1, 1) };
-                for &mv in &[
-                    [0i16, 0],
-                    [1, 0],
-                    [0, 1],
-                    [1, 1],
-                    [2, 3],
-                    [3, 2],
-                    [-5, 7],
-                    [13, -11],
-                    [16, 16],
-                    [-20, -20],
-                    [4, 0],
-                    [0, 4],
-                ] {
-                    for &(xp, yp) in &[(8usize, 8usize), (0, 0), (20, 18)] {
-                        let mut got = [0i32; 20 * 16];
-                        let mut tmp = [0i32; 64 * 71];
-                        mc_plane(
-                            &plane, bd, xp, yp, 20, 16, mv, chroma, sw, sh, &mut got, &mut tmp,
-                        );
-                        let want = mc_ref(&plane, bd, xp, yp, 20, 16, mv, chroma, sw, sh);
-                        assert_eq!(
-                            got.as_slice(),
-                            want.as_slice(),
-                            "bd={bd} chroma={chroma} mv={mv:?} at ({xp},{yp})"
-                        );
-                    }
-                }
-            }
-        }
     }
 }
