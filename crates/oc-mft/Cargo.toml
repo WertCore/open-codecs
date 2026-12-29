@@ -10,8 +10,18 @@ description = "Media Foundation decoder MFT: exposes the oc-codecs registry to W
 name = "oc_mft"
 crate-type = ["cdylib", "rlib"]
 
+# Which codecs the DLL contains; see oc-codecs.
+[features]
+default = ["av1", "avc", "hevc", "vp8", "vp9", "vvc"]
+av1 = ["oc-codecs/av1"]
+avc = ["oc-codecs/avc"]
+hevc = ["oc-codecs/hevc"]
+vp8 = ["oc-codecs/vp8"]
+vp9 = ["oc-codecs/vp9"]
+vvc = ["oc-codecs/vvc"]
+
 [dependencies]
-oc-codecs = { path = "../oc-codecs" }
+oc-codecs = { path = "../oc-codecs", default-features = false }
 oc-media = { path = "../oc-media" }
 windows = { version = "0.58", features = [
     "implement",
@@ -28,3 +38,11 @@ windows-core = "0.58"
 [dev-dependencies]
 oc-hevc = { path = "../oc-hevc" }
 oc-mp4 = { path = "../oc-mp4" }
+
+[[test]]
+name = "transform"
+required-features = ["hevc"]
+
+[[test]]
+name = "source_reader"
+required-features = ["hevc"]

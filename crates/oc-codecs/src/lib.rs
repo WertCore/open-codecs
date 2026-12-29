@@ -10,29 +10,59 @@
 //!
 //! 1. write (or pull in) the pure decoder crate, with no platform dependencies;
 //! 2. add an adapter module implementing [`oc_media::Codec`] for it;
-//! 3. append it to [`ALL`].
+//! 3. give it a cargo feature and append it to [`ALL`].
 //!
 //! The DirectShow filter, its registry classes, the filter mapper entries and
 //! the installer pick the new codec up without being edited.
+//!
+//! Every codec has a feature of its name, and all are on by default. [`ALL`]
+//! refers to each codec it lists, so whatever uses the registry links every
+//! enabled codec. A program for one codec should name it instead, as in
+//! `oc_codecs::hevc::HEVC.create()`, or turn the other features off.
 
+#[cfg(feature = "av1")]
 pub mod av1;
+#[cfg(feature = "avc")]
 pub mod avc;
+#[cfg(feature = "hevc")]
 pub mod hevc;
+#[cfg(feature = "vp8")]
 pub mod vp8;
+#[cfg(feature = "vp9")]
 pub mod vp9;
+#[cfg(feature = "vvc")]
 pub mod vvc;
 
+#[cfg(feature = "av1")]
 pub use av1::AV1;
+#[cfg(feature = "avc")]
 pub use avc::AVC;
+#[cfg(feature = "hevc")]
 pub use hevc::HEVC;
+#[cfg(feature = "vp8")]
 pub use vp8::VP8;
+#[cfg(feature = "vp9")]
 pub use vp9::VP9;
+#[cfg(feature = "vvc")]
 pub use vvc::VVC;
 
 use oc_media::Codec;
 
 /// Every codec the build ships, in registration order.
-pub static ALL: &[&'static dyn Codec] = &[&hevc::HEVC, &av1::AV1, &vp9::VP9, &avc::AVC, &vp8::VP8, &vvc::VVC];
+pub static ALL: &[&'static dyn Codec] = &[
+    #[cfg(feature = "hevc")]
+    &hevc::HEVC,
+    #[cfg(feature = "av1")]
+    &av1::AV1,
+    #[cfg(feature = "vp9")]
+    &vp9::VP9,
+    #[cfg(feature = "avc")]
+    &avc::AVC,
+    #[cfg(feature = "vp8")]
+    &vp8::VP8,
+    #[cfg(feature = "vvc")]
+    &vvc::VVC,
+];
 
 /// Every codec the build ships, in registration order.
 pub fn all() -> &'static [&'static dyn Codec] {
@@ -89,55 +119,28 @@ mod tests {
     }
 
     #[test]
-    fn lookups_go_through_the_registry() {
-        assert_eq!(find("hevc").map(|codec| codec.info().id), Some("hevc"));
-        assert_eq!(
-            find_by_fourcc(fourcc(b"HEVC")).map(|codec| codec.info().id),
-            Some("hevc")
-        );
+    fn lookups_find_exactly_the_enabled_codecs() {
         // MP4 sample entries are lowercase; the modern Media Player looks
         // the registered input subtype up by these exact values.
-        assert_eq!(
-            find_by_fourcc(fourcc(b"hvc1")).map(|codec| codec.info().id),
-            Some("hevc")
-        );
-        assert_eq!(
-            find_by_fourcc(fourcc(b"hev1")).map(|codec| codec.info().id),
-            Some("hevc")
-        );
-        assert_eq!(
-            find_by_fourcc(fourcc(b"HVC1")).map(|codec| codec.info().id),
-            Some("hevc")
-        );
+        let expected: [(&str, bool, bool, &[&[u8; 4]]); 6] = [
+            ("hevc", cfg!(feature = "hevc"), true, &[b"HEVC", b"hvc1", b"hev1", b"HVC1"]),
+            ("av1", cfg!(feature = "av1"), true, &[b"AV01"]),
+            ("vp9", cfg!(feature = "vp9"), true, &[b"VP90", b"vp09"]),
+            ("vp8", cfg!(feature = "vp8"), true, &[]),
+            ("avc", cfg!(feature = "avc"), false, &[b"H264"]),
+            ("vvc", cfg!(feature = "vvc"), false, &[b"vvc1"]),
+        ];
+        for (id, enabled, preferred, fourccs) in expected {
+            let found = find(id).map(|codec| codec.info());
+            assert_eq!(found.map(|info| info.id), enabled.then_some(id));
+            // Only complete decoders are marked preferred.
+            assert_eq!(found.map(|info| info.preferred), enabled.then_some(preferred), "{id}");
+            for code in fourccs {
+                let owner = find_by_fourcc(fourcc(code)).map(|codec| codec.info().id);
+                assert_eq!(owner, enabled.then_some(id), "{}", code.escape_ascii());
+            }
+        }
+        assert_eq!(all().len(), expected.iter().filter(|entry| entry.1).count());
         assert!(find("not-a-codec").is_none());
-        assert_eq!(find("av1").map(|codec| codec.info().id), Some("av1"));
-        assert_eq!(
-            find_by_fourcc(fourcc(b"AV01")).map(|codec| codec.info().id),
-            Some("av1")
-        );
-        assert_eq!(find("vp9").map(|codec| codec.info().id), Some("vp9"));
-        assert_eq!(
-            find_by_fourcc(fourcc(b"VP90")).map(|codec| codec.info().id),
-            Some("vp9")
-        );
-        assert_eq!(find("avc").map(|codec| codec.info().id), Some("avc"));
-        assert_eq!(
-            find_by_fourcc(fourcc(b"H264")).map(|codec| codec.info().id),
-            Some("avc")
-        );
-        assert_eq!(
-            find_by_fourcc(fourcc(b"vp09")).map(|codec| codec.info().id),
-            Some("vp9")
-        );
-    }
-
-    #[test]
-    fn only_complete_decoders_are_marked_preferred() {
-        assert!(find("hevc").unwrap().info().preferred);
-        assert!(find("av1").unwrap().info().preferred);
-        assert!(find("vp9").unwrap().info().preferred);
-        assert!(find("vp8").unwrap().info().preferred);
-        assert!(!find("avc").unwrap().info().preferred);
-        assert!(!find("vvc").unwrap().info().preferred);
     }
 }

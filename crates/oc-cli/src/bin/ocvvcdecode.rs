@@ -18,7 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
 
-use oc_media::Frame;
+use oc_media::{Codec, Frame};
 
 fn usage() -> ExitCode {
     eprintln!("usage: ocvvcdecode <input.vvc|input.266> <output.yuv> [--frames N] [--probe]");
@@ -74,10 +74,8 @@ fn main() -> ExitCode {
         return probe_stream(&nals);
     }
 
-    let codec = match oc_codecs::find("vvc") {
-        Some(codec) => codec,
-        None => return fail("the vvc codec is not registered"),
-    };
+    // Named directly: the registry would link every other codec too.
+    let codec = &oc_codecs::vvc::VVC;
     let mut decoder = codec.create();
     let mut frames: Vec<Frame> = Vec::new();
     for nal in nals {

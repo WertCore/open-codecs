@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(found.info().id, "vp8");
         let found = crate::find_by_fourcc(fourcc(b"VP80")).expect("VP80 resolves");
         assert_eq!(found.info().id, "vp8");
-        let found = crate::find_by_fourcc(fourcc(b"vp09")).expect("vp09 resolves");
-        assert_eq!(found.info().id, "vp9");
+        let vp09 = crate::find_by_fourcc(fourcc(b"vp09")).map(|codec| codec.info().id);
+        assert_eq!(vp09, cfg!(feature = "vp9").then_some("vp9"));
     }
 }
