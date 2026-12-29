@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use crate::error::Result;
+use crate::frame::Frame;
 use crate::mc;
 use crate::param::Sps;
 use crate::picture::{PicInfo, Picture, Plane, PRED_INTRA, PRED_PCM};
@@ -56,10 +58,10 @@ pub struct RefLists {
     pub poc: [Vec<i32>; 2],
     /// Whether the entry is a long term reference.
     pub long_term: [Vec<bool>; 2],
-    /// Index into the picture store, or None when the entry is missing.
-    pub index: [Vec<Option<usize>>; 2],
-    /// Store index of the collocated picture for temporal motion vectors.
-    pub collocated: Option<usize>,
+    /// The picture of every entry, or None when it is missing.
+    pub frames: [Vec<Option<Arc<Frame>>>; 2],
+    /// The collocated picture for temporal motion vectors.
+    pub collocated: Option<Arc<Frame>>,
 }
 
 fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
@@ -99,13 +101,14 @@ pub fn scale_mv(mv: [i16; 2], col_dist: i32, cur_dist: i32) -> [i16; 2] {
 /// Everything candidate derivation and interpolation need to know about the
 /// slice currently being decoded.
 pub struct Ctx<'a> {
-    pub store: &'a [Arc<Picture>],
     pub info: &'a PicInfo,
     pub lists: &'a RefLists,
     pub width: usize,
     pub height: usize,
     pub poc: i32,
     pub slice_type: SliceType,
+    /// Partitioning of the current coding unit.
+    pub part: u8,
     pub log2_ctb: u32,
     pub log2_min_tb: u32,
     /// Coding tree blocks per row, used by the z-scan address of 8.5.3.2.3.
@@ -127,13 +130,14 @@ impl<'a> Ctx<'a> {
         *self.lists.long_term[list].get(idx).unwrap_or(&false)
     }
 
-    fn ref_picture(&self, list: usize, idx: usize) -> Option<&'a Picture> {
-        let i = (*self.lists.index[list].get(idx)?)?;
-        self.store.get(i).map(|pic| &**pic)
+    fn ref_picture(&self, list: usize, idx: usize) -> Option<&'a Frame> {
+        self.lists.frames[list].get(idx)?.as_deref()
     }
 
-    fn collocated_picture(&self) -> Option<&'a Picture> {
-        self.store.get(self.lists.collocated?).map(|pic| &**pic)
+    /// NoBackwardPredFlag (8.5.3.2.9): no picture of the lists comes after the
+    /// current one in output order.
+    fn no_later_reference(&self) -> bool {
+        self.lists.poc.iter().flatten().all(|&poc| poc <= self.poc)
     }
 
     fn ctb_bits(&self) -> u32 {
@@ -227,7 +231,7 @@ fn merge_candidates(
     } else {
         (xp, yp, npbw, npbh, part_idx)
     };
-    let part = ctx.info.part_at(xc, yc);
+    let part = ctx.part;
     let mut out: Vec<Motion> = Vec::with_capacity(max_cand);
     // Index of the position each candidate takes, used for the redundancy
     // checks; None means the candidate was discarded.
@@ -340,60 +344,35 @@ const TABLE_8_19: [[usize; 12]; 2] = [
 #[allow(clippy::too_many_arguments)]
 fn collocated_mv(
     ctx: &Ctx,
-    col: &Picture,
+    col: &Frame,
     xcol: usize,
     ycol: usize,
     ref_idx: usize,
     list: usize,
-) -> Option<[i16; 2]> {
-    if xcol >= col.width || ycol >= col.height {
-        return None;
-    }
-    if matches!(col.info.pred_at(xcol, ycol), PRED_INTRA | PRED_PCM) {
-        return None;
-    }
-    let mvi = col.info.motion_at(xcol, ycol);
-    let (mv, ref_col, list_col) = if !mvi.used[0] {
-        (mvi.mv[1], mvi.ref_idx[1], 1)
-    } else if !mvi.used[1] {
-        (mvi.mv[0], mvi.ref_idx[0], 0)
-    } else {
-        // Both lists are used: prefer the list pointing in the other temporal
-        // direction, else the list the collocated picture was taken from.
-        let mut all_before = true;
-        for l in [1usize, 0] {
-            let n = if l == 0 { ctx.num_ref_l0 } else { ctx.num_ref_l1 };
-            for r in 0..n {
-                if ctx.ref_poc(l, r) > ctx.poc {
-                    all_before = false;
-                }
-            }
-        }
-        if all_before {
-            (mvi.mv[list], mvi.ref_idx[list], list)
-        } else {
-            // The collocated block takes its motion from the list that the
-            // current picture does not take the collocated picture from
-            // (8.5.3.2.8).
-            let n = if ctx.collocated_from_l0 { 1 } else { 0 };
-            (mvi.mv[n], mvi.ref_idx[n], n)
-        }
+) -> Result<Option<[i16; 2]>> {
+    let Some(motion) = col.motion_at(xcol, ycol)? else {
+        return Ok(None);
     };
-    let ref_col = ref_col.max(0) as usize;
-    // The reference index means what it meant in the slice that coded it.
-    let slice = col.slices.get(col.info.slice_id[col.info.index(xcol, ycol)] as usize)?;
-    let col_lt = *slice.lt_ref[list_col].get(ref_col).unwrap_or(&false);
+    let l = match motion.flags & 3 {
+        1 => 0,
+        2 => 1,
+        // Both lists are used. When no reference of the slice follows it in
+        // output order, the list asked for, or else the one that the slice
+        // does not take the collocated picture from.
+        _ if ctx.no_later_reference() => list,
+        _ => ctx.collocated_from_l0 as usize,
+    };
+    let col_lt = motion.flags >> (2 + l) & 1 != 0;
     if ctx.ref_long_term(list, ref_idx) != col_lt {
-        return None;
+        return Ok(None);
     }
-    let col_poc = *slice.ref_poc[list_col].get(ref_col).unwrap_or(&i32::MIN);
-    let col_dist = col.poc.wrapping_sub(col_poc);
+    let col_dist = col.poc.wrapping_sub(motion.poc[l]);
     let cur_dist = ctx.poc.wrapping_sub(ctx.ref_poc(list, ref_idx));
-    if col_lt || col_dist == cur_dist {
-        Some(mv)
+    Ok(Some(if col_lt || col_dist == cur_dist {
+        motion.mv[l]
     } else {
-        Some(scale_mv(mv, col_dist, cur_dist))
-    }
+        scale_mv(motion.mv[l], col_dist, cur_dist)
+    }))
 }
 
 /// Temporal luma motion vector predictor of 8.5.3.1.7.
@@ -405,15 +384,17 @@ fn temporal_mv(
     npbh: usize,
     ref_idx: usize,
     list: usize,
-) -> Option<[i16; 2]> {
+) -> Result<Option<[i16; 2]>> {
     if !ctx.temporal_mvp {
-        return None;
+        return Ok(None);
     }
-    let col = ctx.collocated_picture()?;
+    let Some(col) = ctx.lists.collocated.as_deref() else {
+        return Ok(None);
+    };
     let (xbr, ybr) = (xp + npbw, yp + npbh);
     if (yp >> ctx.log2_ctb) == (ybr >> ctx.log2_ctb) && xbr < ctx.width && ybr < ctx.height {
-        if let Some(mv) = collocated_mv(ctx, col, xbr & !15, ybr & !15, ref_idx, list) {
-            return Some(mv);
+        if let Some(mv) = collocated_mv(ctx, col, xbr & !15, ybr & !15, ref_idx, list)? {
+            return Ok(Some(mv));
         }
     }
     let xc = (xp + (npbw >> 1)) & !15;
@@ -470,7 +451,7 @@ fn zero_mv(ctx: &Ctx, list: &mut Vec<Motion>, max_cand: usize) {
 
 /// Merge candidate list of one prediction unit (8.5.3.2.1).
 #[allow(clippy::too_many_arguments)]
-pub fn merge_list(
+pub fn merge_candidate(
     ctx: &Ctx,
     xc: usize,
     yc: usize,
@@ -481,19 +462,22 @@ pub fn merge_list(
     npbh: usize,
     part_idx: usize,
     max_cand: usize,
-) -> Vec<Motion> {
+    idx: usize,
+) -> Result<Motion> {
     let single_mcl = ctx.log2_parallel_merge > 2 && ncs == 8;
     let (mxp, myp, mw, mh) = if single_mcl { (xc, yc, ncs, ncs) } else { (xp, yp, npbw, npbh) };
     let mut list = merge_candidates(ctx, xc, yc, ncs, mxp, myp, mw, mh, part_idx, max_cand);
-    if list.len() < max_cand {
+    // Later candidates never change earlier ones, so the list only has to
+    // grow as far as the one that is used.
+    if list.len() <= idx && list.len() < max_cand {
         let mut col = Motion::default();
-        if let Some(mv) = temporal_mv(ctx, mxp, myp, mw, mh, 0, 0) {
+        if let Some(mv) = temporal_mv(ctx, mxp, myp, mw, mh, 0, 0)? {
             col.mv[0] = mv;
             col.ref_idx[0] = 0;
             col.used[0] = true;
         }
         if ctx.slice_type == SliceType::B {
-            if let Some(mv) = temporal_mv(ctx, mxp, myp, mw, mh, 0, 1) {
+            if let Some(mv) = temporal_mv(ctx, mxp, myp, mw, mh, 0, 1)? {
                 col.mv[1] = mv;
                 col.ref_idx[1] = 0;
                 col.used[1] = true;
@@ -503,17 +487,19 @@ pub fn merge_list(
             list.push(col);
         }
     }
-    if ctx.slice_type == SliceType::B {
+    if list.len() <= idx && ctx.slice_type == SliceType::B {
         combined_bipred(ctx, &mut list, max_cand);
     }
-    zero_mv(ctx, &mut list, max_cand);
-    for m in list.iter_mut() {
-        if m.used[0] && m.used[1] && npbw + npbh == 12 {
-            m.ref_idx[1] = 0;
-            m.used[1] = false;
-        }
+    if list.len() <= idx {
+        zero_mv(ctx, &mut list, max_cand);
     }
-    list
+    let mut chosen = list.get(idx).copied().unwrap_or_default();
+    // 8x4 and 4x8 blocks predict from one picture only (8.5.3.2.2).
+    if chosen.used[0] && chosen.used[1] && npbw + npbh == 12 {
+        chosen.ref_idx[1] = 0;
+        chosen.used[1] = false;
+    }
+    Ok(chosen)
 }
 
 /// Predicts a motion vector from the neighbouring blocks of 8.5.3.1.6.
@@ -534,7 +520,7 @@ pub fn amvp_list(
     part_idx: usize,
     list: usize,
     ref_idx: usize,
-) -> [[i16; 2]; 2] {
+) -> Result<[[i16; 2]; 2]> {
     let other = 1 - list;
     let target_poc = ctx.ref_poc(list, ref_idx);
     let target_long_term = ctx.ref_long_term(list, ref_idx);
@@ -667,7 +653,7 @@ pub fn amvp_list(
     // candidates are missing or identical.
     let need_temporal = !(avail[0] && avail[1] && (mv[0] != mv[1]));
     let temporal = if need_temporal {
-        temporal_mv(ctx, xp, yp, npbw, npbh, ref_idx, list)
+        temporal_mv(ctx, xp, yp, npbw, npbh, ref_idx, list)?
     } else {
         None
     };
@@ -687,7 +673,7 @@ pub fn amvp_list(
             out[n] = t;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Generates the prediction samples of one prediction unit in place (8.5.3.3).
@@ -704,9 +690,9 @@ pub fn predict(
     (width, height): (usize, usize),
     vi: &Motion,
     scratch: &mut mc::Scratch,
-) {
+) -> Result<()> {
     let (sub_w, sub_h) = Picture::subsampling(sps.chroma_format_idc);
-    let refs: [Option<&Picture>; 2] = std::array::from_fn(|l| {
+    let refs: [Option<&Frame>; 2] = std::array::from_fn(|l| {
         vi.used[l].then(|| ctx.ref_picture(l, vi.ref_idx[l].max(0) as usize)).flatten()
     });
     for (c, dst) in planes.into_iter().enumerate() {
@@ -737,7 +723,10 @@ pub fn predict(
         // A plain copy, which many static areas are.
         if let (None, true) = (weights, vi.used[0] != vi.used[1]) {
             let l = !vi.used[0] as usize;
-            let source = refs[l].and_then(|pic| mc::whole(pic.plane(c), position(vi.mv[l]), w, h));
+            let source = match refs[l] {
+                Some(frame) => mc::whole(frame.plane(c), position(vi.mv[l]), w, h)?,
+                None => None,
+            };
             if let Some(source) = source {
                 for (to, from) in out.chunks_mut(stride).zip(source.chunks(stride)).take(h) {
                     to[..w].copy_from_slice(&from[..w]);
@@ -748,7 +737,7 @@ pub fn predict(
         for l in 0..2 {
             match refs[l] {
                 Some(pic) => {
-                    mc::interpolate(pic.plane(c), bd, position(vi.mv[l]), w, h, c != 0, scratch, l)
+                    mc::interpolate(pic.plane(c), bd, position(vi.mv[l]), w, h, c != 0, scratch, l)?
                 }
                 // A missing picture counts as mid grey.
                 None if vi.used[l] => scratch.lists[l].fill(1 << 13),
@@ -771,6 +760,7 @@ pub fn predict(
         };
         mc::combine(scratch, vi.used, how, bd, w, h, out, stride);
     }
+    Ok(())
 }
 
 /// Weight and offset of one reference index of one colour component. The

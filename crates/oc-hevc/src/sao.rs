@@ -2,13 +2,11 @@
 //!
 //! The syntax is read per coding tree block before its quadtree, and the
 //! offsets are applied to the deblocked picture afterwards. Filtering always
-//! reads the picture as it was before any offset was added, so a copy of the
-//! deblocked planes is kept as the input.
+//! reads the picture as it was before any offset was added, so it goes from
+//! the picture being decoded to the finished frame, in rows of samples.
 
-use crate::picture::{PicInfo, Picture, SliceParams};
-
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::picture::{PicInfo, Plane, SliceParams};
+use crate::simd::with_avx2;
 
 /// Sample adaptive offset parameters of one coding tree block.
 #[derive(Clone, Copy, Default)]
@@ -44,396 +42,320 @@ impl SaoInfo {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn avx2_available() -> bool {
-    std::is_x86_feature_detected!("avx2")
+/// Everything the filter reads.
+pub struct Input<'a> {
+    /// Parameters of the coding tree blocks in raster order, and which of
+    /// their components belongs to the plane being filtered.
+    pub params: &'a [SaoInfo],
+    pub component: usize,
+    pub info: &'a PicInfo,
+    pub slices: &'a [SliceParams],
+    pub filter_across_tiles: bool,
+    /// PCM blocks keep their samples (pcm_loop_filter_disabled_flag).
+    pub keep_pcm: bool,
+    pub log2_ctb: u32,
+    /// Subsampling of the plane.
+    pub sub_w: usize,
+    pub sub_h: usize,
+    pub bit_depth: u32,
 }
 
-/// Edge offsets for as many whole groups of 16 samples as fit; returns how
-/// many samples that was. Samples of up to 15 bits compare as signed.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn edge_row_avx2(
-    dst: &mut [u16],
-    p: &[u16],
-    a: &[u16],
-    b: &[u16],
-    table: &[i32; 5],
-    max: i32,
-) -> usize {
-    let n = dst.len() / 16 * 16;
-    assert!(p.len() >= n && a.len() >= n && b.len() >= n);
-    // Table entries by index 0 to 4; both bytes of a 16-bit offset are looked
-    // up with one shuffle whose control holds the pair of byte positions.
-    let mut bytes = [0i8; 16];
-    for (k, &offset) in table.iter().enumerate() {
-        let [lo, hi] = (offset as i16).to_le_bytes();
-        bytes[2 * k] = lo as i8;
-        bytes[2 * k + 1] = hi as i8;
-    }
-    let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(bytes.as_ptr() as *const __m128i));
-    let two = _mm256_set1_epi16(2);
-    let pair = _mm256_set1_epi16(0x0202);
-    let high = _mm256_set1_epi16(0x0100);
-    let limit = _mm256_set1_epi16(max as i16);
-    for i in (0..n).step_by(16) {
-        // SAFETY: i + 16 <= n, which is within all four slices.
-        let load = |s: &[u16]| _mm256_loadu_si256(s.as_ptr().add(i) as *const __m256i);
-        let (vp, va, vb) = (load(p), load(a), load(b));
-        // cmpgt is -1 for true, so this order gives sign(p - neighbour).
-        let sign = |n: __m256i| _mm256_sub_epi16(_mm256_cmpgt_epi16(n, vp), _mm256_cmpgt_epi16(vp, n));
-        let index = _mm256_add_epi16(_mm256_add_epi16(sign(va), sign(vb)), two);
-        let control = _mm256_add_epi16(_mm256_mullo_epi16(index, pair), high);
-        let sum = _mm256_add_epi16(vp, _mm256_shuffle_epi8(lut, control));
-        let out = _mm256_min_epi16(_mm256_max_epi16(sum, _mm256_setzero_si256()), limit);
-        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, out);
-    }
-    n
-}
-
-/// Applies one component of SAO to a contiguous group of CTB rows.
-///
-/// `source` is the deblocked plane shared immutably by every worker; `dst`
-/// is this worker's exclusive row range of the same plane. SAO always reads
-/// the deblocked input, never a sample already offset by another CTB, so the
-/// source planes can be shared without synchronization.
-#[allow(clippy::too_many_arguments)]
-fn apply_band(
-    infos: &[SaoInfo],
-    c: usize,
-    ctb_row: (usize, usize),
-    wctb: usize,
-    ctb: usize,
-    sub_w: usize,
-    sub_h: usize,
-    bit_depth: u32,
-    max: i32,
-    source: &crate::picture::Plane,
-    dst: &mut [u16],
-    dst_y0: usize,
-    bypass: &[u8],
-    info: &PicInfo,
-    slices: &[SliceParams],
-    filter_across_tiles: bool,
-    use_simd: bool,
-) {
-    // Chroma CTBs cover ctb / SubWidthC by ctb / SubHeightC samples.
-    let (sx, sy) = if c == 0 { (1, 1) } else { (sub_w, sub_h) };
-    let (cs_x, cs_y) = (ctb / sx, ctb / sy);
-    let pw = source.width;
-    let ph = source.height;
-    let width4 = info.width4;
-    let bypass_at = |x: usize, y: usize| -> bool { bypass[(y / 4) * width4 + x / 4] != 0 };
-    let any_bypass = bypass.iter().any(|&b| b != 0);
-    // Whether a sample of CTB `at` may be compared with one of CTB `other`
-    // (8.7.3.2). Slices and tiles only change between CTBs, and of two slices
-    // the one decoded later decides.
-    let cell = ctb / 4;
-    let comparable = |at: (usize, usize), other: (usize, usize)| -> bool {
-        let id = |(x, y): (usize, usize)| y * cell * width4 + x * cell;
+impl Input<'_> {
+    /// Whether a sample of CTB `at` may be compared with one of CTB `other`
+    /// (8.7.3.2). Slices and tiles only change between CTBs, and of two slices
+    /// the one decoded later decides.
+    fn comparable(&self, at: (usize, usize), other: (usize, usize)) -> bool {
+        let info = self.info;
+        let id = |(x, y): (usize, usize)| ((y * info.width4 + x) << self.log2_ctb) >> 2;
         let (a, b) = (id(at), id(other));
         let (sa, sb) = (info.slice_id[a], info.slice_id[b]);
-        (sa == sb || slices.get(sa.max(sb) as usize).is_some_and(|s| s.filter_across))
-            && (filter_across_tiles || info.tile_id[a] == info.tile_id[b])
-    };
-    for ctb_y in ctb_row.0..ctb_row.1 {
-        for ctb_x in 0..wctb {
-            let addr = ctb_y * wctb + ctb_x;
-            if addr >= infos.len() {
+        (sa == sb || self.slices.get(sa.max(sb) as usize).is_some_and(|s| s.filter_across))
+            && (self.filter_across_tiles || info.tile_id[a] == info.tile_id[b])
+    }
+
+    /// Writes the finished rows `rows` of the plane to `dst`, whose first row
+    /// is `rows.start`. In `source` these rows and the one after them have to
+    /// be deblocked.
+    pub fn filter(&self, source: &Plane, dst: &mut [u16], rows: std::ops::Range<usize>) {
+        let ctb_h = (1usize << self.log2_ctb) / self.sub_h;
+        let mut y = rows.start;
+        while y < rows.end {
+            let ctb_y = y / ctb_h;
+            let end = ((ctb_y + 1) * ctb_h).min(rows.end);
+            let part = &mut dst[(y - rows.start) * source.width..(end - rows.start) * source.width];
+            self.filter_ctb_row(source, part, ctb_y, y..end);
+            y = end;
+        }
+    }
+
+    fn filter_ctb_row(&self, source: &Plane, dst: &mut [u16], ctb_y: usize, rows: std::ops::Range<usize>) {
+        let ctb = 1usize << self.log2_ctb;
+        let (ctb_w, ctb_h) = (ctb / self.sub_w, ctb / self.sub_h);
+        let width = source.width;
+        let wctb = width.div_ceil(ctb_w);
+        let params = &self.params[ctb_y * wctb..][..wctb];
+        // Neighbours without an offset are copied together.
+        let mut plain = 0;
+        for ctb_x in 0..=wctb {
+            let filtered = params.get(ctb_x).filter(|sao| sao.offset_type(self.component) != 0);
+            if filtered.is_none() && ctb_x < wctb {
                 continue;
             }
-            let sao = infos[addr];
-            let ty = sao.offset_type(c);
-            if ty == 0 {
-                continue;
-            }
-            let x0 = ctb_x * cs_x;
-            let y0 = ctb_y * cs_y;
-            if x0 >= pw || y0 >= ph {
-                continue;
-            }
-            let cw = cs_x.min(pw - x0);
-            let ch = cs_y.min(ph - y0);
-            if ty == 2 {
-                // Edge offset compares the sample with two neighbours.
-                let (h, v): ([isize; 2], [isize; 2]) = match sao.edge_class(c) {
-                    0 => ([-1, 1], [0, 0]),
-                    1 => ([0, 0], [-1, 1]),
-                    2 => ([-1, 1], [-1, 1]),
-                    _ => ([1, -1], [-1, 1]),
-                };
-                let table = [
-                    sao.offsets[c][0],
-                    sao.offsets[c][1],
-                    0,
-                    sao.offsets[c][2],
-                    sao.offsets[c][3],
-                ];
-                // Rows and columns whose neighbour lies in a CTB that may not
-                // be used, or outside the picture, are left alone.
-                let hctb = info.height4.div_ceil(cell);
-                let mut allowed = [[true; 3]; 3];
-                for (dy, row) in allowed.iter_mut().enumerate() {
-                    for (dx, ok) in row.iter_mut().enumerate() {
-                        let (nx, ny) = (ctb_x + dx, ctb_y + dy);
-                        *ok = nx > 0
-                            && ny > 0
-                            && nx <= wctb
-                            && ny <= hctb
-                            && comparable((ctb_x, ctb_y), (nx - 1, ny - 1));
-                    }
+            let (from, to) = (plain * ctb_w, (ctb_x * ctb_w).min(width));
+            if from < to {
+                for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
+                    row[from..to].copy_from_slice(&source.data[y * width + from..y * width + to]);
                 }
-                let usable = |i: usize, j: usize| {
-                    (0..2).all(|k| {
-                        let (x, y) = (i as isize + h[k], j as isize + v[k]);
-                        let side = |p: isize, size: usize| {
-                            if p < 0 {
-                                0
-                            } else {
-                                1 + (p >= size as isize) as usize
-                            }
-                        };
-                        allowed[side(y, ch)][side(x, cw)]
-                    })
-                };
-                for j in 0..ch {
-                    let y = y0 + j;
-                    // Only the first and last column can differ from the rest.
-                    let mut first = 0;
-                    let mut last = cw;
-                    if !usable(0, j) {
-                        first = 1;
-                    }
-                    if cw > 1 && !usable(cw - 1, j) {
-                        last = cw - 1;
-                    }
-                    if first >= last || (cw > 2 && !usable(1, j)) {
-                        // The middle is unusable; the corners may still be.
-                        first = 0;
-                        last = 0;
-                        for i in [0, cw - 1] {
-                            if usable(i, j) {
-                                let at = y * pw + x0 + i;
-                                let near = |k: usize| {
-                                    source.data[(at as isize + v[k] * pw as isize + h[k]) as usize]
-                                };
-                                dst[(y - dst_y0) * pw + x0 + i] =
-                                    edge_sample(source.data[at], near(0), near(1), &table, max);
-                            }
-                        }
-                    }
-                    let n = last - first;
-                    if n > 0 {
-                        let at = y * pw + x0 + first;
-                        let row = |k: usize| {
-                            let from = (at as isize + v[k] * pw as isize + h[k]) as usize;
-                            &source.data[from..from + n]
-                        };
-                        let to = (y - dst_y0) * pw + x0 + first;
-                        edge_row(
-                            &mut dst[to..to + n],
-                            &source.data[at..at + n],
-                            row(0),
-                            row(1),
-                            &table,
-                            max,
-                            use_simd,
-                        );
-                    }
-                }
+            }
+            plain = ctb_x + 1;
+            let Some(sao) = filtered else { continue };
+            let columns = ctb_x * ctb_w..((ctb_x + 1) * ctb_w).min(width);
+            if sao.offset_type(self.component) == 2 {
+                self.edge(source, dst, (ctb_x, ctb_y), columns.clone(), rows.clone(), ctb_h, sao);
             } else {
-                // Band offset shifts samples that fall into four bands.
-                let shift = bit_depth.saturating_sub(5);
-                let first = sao.band_position[c] as usize;
-                let mut band_table = [0i32; 32];
-                for k in 0..4 {
-                    band_table[(k + first) & 31] = k as i32 + 1;
-                }
-                let offsets: [i32; 32] = std::array::from_fn(|band| match band_table[band] {
-                    0 => 0,
-                    k => sao.offsets[c][k as usize - 1],
-                });
-                for y in y0..y0 + ch {
-                    let from = y * pw + x0;
-                    let to = (y - dst_y0) * pw + x0;
-                    for (d, &p) in dst[to..to + cw].iter_mut().zip(&source.data[from..from + cw]) {
-                        let band = (p >> shift) as usize & 31;
-                        *d = (p as i32 + offsets[band]).clamp(0, max) as u16;
-                    }
+                let offsets = sao.offsets[self.component].map(|v| v as i16);
+                let first = sao.band_position[self.component] as u16;
+                let shift = self.bit_depth - 5;
+                let max = (1i16 << self.bit_depth) - 1;
+                for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
+                    let p = &source.data[y * width..][columns.clone()];
+                    band_row(&mut row[columns.clone()], p, &offsets, first, shift, max);
                 }
             }
-            // Lossless units keep their samples (pcm_loop_filter and
-            // cu_transquant_bypass_flag, 8.7.3.2).
-            if any_bypass {
-                for y in y0..y0 + ch {
-                    for x in x0..x0 + cw {
-                        if bypass_at(x * sx, y * sy) {
-                            dst[(y - dst_y0) * pw + x] = source.data[y * pw + x];
-                        }
-                    }
-                }
+            if self.info.any_lossless {
+                self.restore_lossless(source, dst, columns, rows.clone());
             }
         }
     }
-}
 
-/// The edge offset of one sample, from the signs of its differences with two
-/// neighbours (8.7.3.2).
-#[inline(always)]
-fn edge_sample(p: u16, a: u16, b: u16, table: &[i32; 5], max: i32) -> u16 {
-    let sign = |n: u16| (p > n) as i32 - (p < n) as i32;
-    (p as i32 + table[(sign(a) + sign(b) + 2) as usize]).clamp(0, max) as u16
-}
-
-/// [`edge_sample`] over a row whose neighbours are all usable.
-fn edge_row(
-    dst: &mut [u16],
-    p: &[u16],
-    a: &[u16],
-    b: &[u16],
-    table: &[i32; 5],
-    max: i32,
-    use_simd: bool,
-) {
-    #[allow(unused_mut)]
-    let mut done = 0;
-    #[cfg(target_arch = "x86_64")]
-    if use_simd {
-        // SAFETY: the caller checked for AVX2.
-        done = unsafe { edge_row_avx2(dst, p, a, b, table, max) };
-    }
-    let _ = use_simd;
-    for i in done..dst.len() {
-        dst[i] = edge_sample(p[i], a[i], b[i], table, max);
-    }
-}
-
-/// Applies the sample adaptive offset to every coding tree block of a picture.
-///
-/// `infos` holds one entry per coding tree block in raster scan order, and
-/// `log2_ctb` is the size of a coding tree block in luma samples. CTB rows are
-/// split into worker groups; every worker reads the same deblocked snapshot
-/// and writes only its own rows of the destination planes.
-#[allow(clippy::too_many_arguments)]
-pub fn apply(
-    pic: &mut Picture,
-    infos: &[SaoInfo],
-    log2_ctb: u32,
-    filter_across_tiles: bool,
-    only: Option<usize>,
-    info_override: Option<&crate::picture::PicInfo>,
-) {
-    let ctb = 1usize << log2_ctb;
-    let width = pic.width;
-    let height = pic.height;
-    let wctb = width.div_ceil(ctb);
-    let hctb = height.div_ceil(ctb);
-    let bit_depth = pic.bit_depth;
-    let max = (1i32 << bit_depth) - 1;
-    let info_ref = info_override.unwrap_or(&pic.info);
-    let bypass = &info_ref.bypass;
-    let slices = &pic.slices;
-    // Components no CTB filters are neither copied nor visited.
-    let active: [bool; 3] = std::array::from_fn(|c| {
-        only.map_or(true, |o| o == c) && infos.iter().any(|sao| sao.offset_type(c) != 0)
-    });
-    if active == [false; 3] {
-        return;
-    }
-    let (sub_w, sub_h) = (pic.sub_w, pic.sub_h);
-    // Keep the scalar path when tracing individual samples so Plane::set can
-    // report them; release builds compile watch_target() to None.
-    #[cfg(target_arch = "x86_64")]
-    let use_simd = avx2_available() && crate::trace::watch_target().is_none();
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_simd = false;
-    // Input of the filter: the picture as it stands after deblocking.
-    let input: [Option<crate::picture::Plane>; 3] =
-        std::array::from_fn(|c| active[c].then(|| pic.plane(c).clone()));
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(16);
-    let per = hctb.div_ceil(workers).max(1);
-    let groups = hctb.div_ceil(per).max(1);
-    let bands: Vec<(usize, usize)> = (0..groups)
-        .map(|g| (g * per, ((g + 1) * per).min(hctb)))
-        .collect();
-    let y_ranges: Vec<_> = bands
-        .iter()
-        .map(|&(a, b)| (a * ctb, (b * ctb).min(pic.y.height)))
-        .collect();
-    let c_ranges: Vec<_> = bands
-        .iter()
-        .map(|&(a, b)| (a * (ctb / sub_h), (b * (ctb / sub_h)).min(pic.u.height)))
-        .collect();
-    let y_chunks = crate::picture::split_rows(&mut pic.y.data, pic.y.width, &y_ranges);
-    let u_chunks = crate::picture::split_rows(&mut pic.u.data, pic.u.width, &c_ranges);
-    let v_chunks = crate::picture::split_rows(&mut pic.v.data, pic.v.width, &c_ranges);
-    let info: &PicInfo = info_override.unwrap_or(&pic.info);
-    let filter = |band: (usize, usize), planes: [(&mut [u16], usize); 3]| {
-        for (c, (dst, dst_y0)) in planes.into_iter().enumerate() {
-            let Some(source) = &input[c] else {
-                continue;
+    /// Edge offsets for the part of one CTB that lies in `rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn edge(
+        &self,
+        source: &Plane,
+        dst: &mut [u16],
+        (ctb_x, ctb_y): (usize, usize),
+        columns: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+        ctb_h: usize,
+        sao: &SaoInfo,
+    ) {
+        let (width, height) = (source.width, source.height);
+        let offsets = sao.offsets[self.component].map(|v| v as i16);
+        let max = (1i16 << self.bit_depth) - 1;
+        // The second neighbour mirrors the first.
+        let (dx, dy): (isize, isize) = match sao.edge_class(self.component) {
+            0 => (-1, 0),
+            1 => (0, -1),
+            2 => (-1, -1),
+            _ => (1, -1),
+        };
+        let ctb_w = (1usize << self.log2_ctb) / self.sub_w;
+        // Whether the CTB at an offset of -1, 0 or 1 in each direction exists
+        // and may be used.
+        let usable = |ox: isize, oy: isize| -> bool {
+            let (nx, ny) = (ctb_x as isize + ox, ctb_y as isize + oy);
+            nx >= 0
+                && ny >= 0
+                && (nx as usize) * ctb_w < width
+                && (ny as usize) * ctb_h < height
+                && ((ox, oy) == (0, 0) || self.comparable((ctb_x, ctb_y), (nx as usize, ny as usize)))
+        };
+        let around: [[bool; 3]; 3] =
+            std::array::from_fn(|y| std::array::from_fn(|x| usable(x as isize - 1, y as isize - 1)));
+        let (top, bottom) = (ctb_y * ctb_h, ((ctb_y + 1) * ctb_h).min(height));
+        for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
+            let line = |at: usize| &source.data[at * width..][..width];
+            let here = line(y);
+            // Which CTB row each neighbour is in, as an index into `around`.
+            let above = if dy != 0 && y == top { 0 } else { 1 };
+            let below = if dy != 0 && y + 1 == bottom { 2 } else { 1 };
+            let allowed = |x: usize| {
+                let column = |step: isize| {
+                    let x = x as isize + step;
+                    if x < columns.start as isize {
+                        0
+                    } else {
+                        1 + (x >= columns.end as isize) as usize
+                    }
+                };
+                around[above][column(dx)] && around[below][column(-dx)]
             };
-            apply_band(
-                infos, c, band, wctb, ctb, sub_w, sub_h, bit_depth, max, source, dst, dst_y0,
-                bypass, info, slices, filter_across_tiles, use_simd,
-            );
-        }
-    };
-    let filter = &filter;
-    std::thread::scope(|scope| {
-        let chunks = y_chunks.into_iter().zip(u_chunks).zip(v_chunks);
-        for (g, (&band, ((y, u), v))) in bands.iter().zip(chunks).enumerate() {
-            let planes = [(y, y_ranges[g].0), (u, c_ranges[g].0), (v, c_ranges[g].0)];
-            if groups == 1 {
-                filter(band, planes);
+            let out = &mut row[columns.clone()];
+            out.copy_from_slice(&here[columns.clone()]);
+            // Only the first and the last column can differ from the others.
+            let (mut first, mut last) = (columns.start, columns.end);
+            let inner = columns.len() <= 2 || allowed(columns.start + 1);
+            if !inner || !allowed(first) {
+                first += 1;
+            }
+            if last > first && (!inner || !allowed(last - 1)) {
+                last -= 1;
+            }
+            let (up, down) = if dy == 0 {
+                (here, here)
             } else {
-                scope.spawn(move || filter(band, planes));
+                (line(y.saturating_sub(1)), line((y + 1).min(height - 1)))
+            };
+            let mut apply = |from: usize, to: usize| {
+                let shifted = |step: isize| {
+                    (from as isize + step) as usize..(to as isize + step) as usize
+                };
+                edge_row(
+                    &mut out[from - columns.start..to - columns.start],
+                    &here[from..to],
+                    &up[shifted(dx)],
+                    &down[shifted(-dx)],
+                    &offsets,
+                    max,
+                );
+            };
+            if inner {
+                if first < last {
+                    apply(first, last);
+                }
+            } else {
+                // The middle has no usable neighbours, the corners may.
+                for x in [columns.start, columns.end - 1] {
+                    if allowed(x) {
+                        apply(x, x + 1);
+                    }
+                }
             }
         }
-    });
+    }
+
+    /// Puts back the samples of units that no in-loop filter may change
+    /// (cu_transquant_bypass_flag and pcm_loop_filter_disabled_flag).
+    fn restore_lossless(
+        &self,
+        source: &Plane,
+        dst: &mut [u16],
+        columns: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+    ) {
+        for (y, row) in rows.zip(dst.chunks_exact_mut(source.width)) {
+            let cells = y * self.sub_h / 4 * self.info.width4;
+            for x in columns.clone() {
+                let i = cells + x * self.sub_w / 4;
+                if self.info.bypass[i] != 0 || (self.keep_pcm && self.info.pcm[i] != 0) {
+                    row[x] = source.data[y * source.width + x];
+                }
+            }
+        }
+    }
+}
+
+with_avx2! {
+    /// Edge offsets of a row whose neighbours `a` and `b` are all usable. The
+    /// signs of the two differences add up to the category (8.7.3.2).
+    pub fn edge_row / edge_row_body / edge_row_avx2 (
+        dst: &mut [u16],
+        p: &[u16],
+        a: &[u16],
+        b: &[u16],
+        offsets: &[i16; 4],
+        max: i16,
+    )
+}
+
+#[inline(always)]
+fn edge_row_body(dst: &mut [u16], p: &[u16], a: &[u16], b: &[u16], offsets: &[i16; 4], max: i16) {
+    let [o0, o1, o2, o3] = *offsets;
+    for (((d, &p), &a), &b) in dst.iter_mut().zip(p).zip(a).zip(b) {
+        // Samples have at most 12 bits here, so they compare as signed.
+        let (p, a, b) = (p as i16, a as i16, b as i16);
+        let sign = |n: i16| (p > n) as i16 - (p < n) as i16;
+        let sum = sign(a) + sign(b);
+        // Selections instead of a table look-up, which would not vectorise.
+        let mut offset = 0;
+        offset = if sum == -2 { o0 } else { offset };
+        offset = if sum == -1 { o1 } else { offset };
+        offset = if sum == 1 { o2 } else { offset };
+        offset = if sum == 2 { o3 } else { offset };
+        *d = (p + offset).clamp(0, max) as u16;
+    }
+}
+
+with_avx2! {
+    /// Band offsets of a row: samples in the four bands from `first` on, which
+    /// wrap around, get the offset of their band.
+    pub fn band_row / band_row_body / band_row_avx2 (
+        dst: &mut [u16],
+        p: &[u16],
+        offsets: &[i16; 4],
+        first: u16,
+        shift: u32,
+        max: i16,
+    )
+}
+
+#[inline(always)]
+fn band_row_body(dst: &mut [u16], p: &[u16], offsets: &[i16; 4], first: u16, shift: u32, max: i16) {
+    let [o0, o1, o2, o3] = *offsets;
+    for (d, &p) in dst.iter_mut().zip(p) {
+        let band = (p >> shift).wrapping_sub(first) & 31;
+        let mut offset = 0;
+        offset = if band == 0 { o0 } else { offset };
+        offset = if band == 1 { o1 } else { offset };
+        offset = if band == 2 { o2 } else { offset };
+        offset = if band == 3 { o3 } else { offset };
+        *d = (p as i16 + offset).clamp(0, max) as u16;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The definition of 8.7.3.2, one sample at a time.
-    fn edge_reference(p: u16, a: u16, b: u16, table: &[i32; 5], max: i32) -> u16 {
-        let sign = |v: i32| v.signum();
-        let index = 2 + sign(p as i32 - a as i32) + sign(p as i32 - b as i32);
-        (p as i32 + table[index as usize]).clamp(0, max) as u16
+    fn samples(len: usize, seed: &mut u32, max: u16) -> Vec<u16> {
+        let mut next = || {
+            *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *seed >> 16
+        };
+        // Few distinct values, so that all three signs occur.
+        (0..len).map(|_| [0, 1, max / 2, max - 1, max][next() as usize % 5]).collect()
     }
 
     #[test]
     fn edge_rows_match_the_definition() {
-        let mut seed = 1u32;
-        let mut next = |range: u32| {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (seed >> 16) % range
-        };
-        for (max, table) in [(255, [7, 3, 0, -2, -7]), (4095, [31, 1, 0, -1, -31])] {
-            for len in [1usize, 15, 16, 17, 64] {
-                // Neighbouring values, so that all three signs occur.
-                let mut row = || -> Vec<u16> {
-                    (0..len).map(|_| [0, 1, 2, max as u16 - 1, max as u16][next(5) as usize]).collect()
-                };
-                let (p, a, b) = (row(), row(), row());
-                let want: Vec<u16> =
-                    (0..len).map(|i| edge_reference(p[i], a[i], b[i], &table, max)).collect();
-                #[cfg(target_arch = "x86_64")]
-                let modes = [false, avx2_available()];
-                #[cfg(not(target_arch = "x86_64"))]
-                let modes = [false];
-                for simd in modes {
-                    let mut dst = vec![0; len];
-                    edge_row(&mut dst, &p, &a, &b, &table, max, simd);
-                    assert_eq!(dst, want, "len {len} simd {simd}");
+        let mut seed = 1;
+        for (max, offsets) in [(255, [7, 3, -2, -7]), (4095, [31, 1, -1, -31])] {
+            for len in [1, 7, 16, 33, 64] {
+                let [p, a, b] = [0; 3].map(|_| samples(len, &mut seed, max));
+                let mut got = vec![0; len];
+                edge_row(&mut got, &p, &a, &b, &offsets, max as i16);
+                for i in 0..len {
+                    let sign = |n: u16| (p[i] as i32 - n as i32).signum();
+                    let offset = match sign(a[i]) + sign(b[i]) {
+                        -2 => offsets[0],
+                        -1 => offsets[1],
+                        1 => offsets[2],
+                        2 => offsets[3],
+                        _ => 0,
+                    };
+                    let want = (p[i] as i32 + offset as i32).clamp(0, max as i32);
+                    assert_eq!(got[i] as i32, want, "len {len} at {i}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bands_wrap_around() {
+        let p: Vec<u16> = (0..1024).collect();
+        let mut got = vec![0; 1024];
+        // Bands 30, 31, 0 and 1 of 10-bit samples.
+        band_row(&mut got, &p, &[5, -6, 7, -8], 30, 5, 1023);
+        for (p, got) in p.iter().zip(got) {
+            let offset = match p >> 5 {
+                30 => 5,
+                31 => -6,
+                0 => 7,
+                1 => -8,
+                _ => 0,
+            };
+            assert_eq!(got as i32, (*p as i32 + offset).clamp(0, 1023));
         }
     }
 }

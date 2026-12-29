@@ -5,7 +5,9 @@
 //! with loops of constant length, so that compilers turn them into vector
 //! code on every target without `unsafe` or a separate version per CPU.
 
-use crate::picture::Plane;
+use crate::error::Result;
+use crate::frame::RefPlane;
+use crate::simd::with_avx2;
 
 /// Columns a kernel handles at once.
 const GROUP: usize = 8;
@@ -71,44 +73,63 @@ pub struct Position {
 
 /// The samples of `plane` when the block needs no interpolation and lies
 /// inside the picture: the slice starts at its first sample.
-pub fn whole<'a>(plane: &'a Plane, at: Position, w: usize, h: usize) -> Option<&'a [u16]> {
+pub fn whole<'a>(plane: RefPlane<'a>, at: Position, w: usize, h: usize) -> Result<Option<&'a [u16]>> {
     let inside = at.x >= 0
         && at.y >= 0
         && at.x as usize + w <= plane.width
         && at.y as usize + h <= plane.height;
-    (at.fx == 0 && at.fy == 0 && inside)
-        .then(|| &plane.data[at.y as usize * plane.width + at.x as usize..])
+    if at.fx != 0 || at.fy != 0 || !inside {
+        return Ok(None);
+    }
+    let y = at.y as usize;
+    Ok(Some(&plane.rows(y, y + h)?[at.x as usize..]))
 }
 
-/// Compiles a function a second time with AVX2 enabled, and picks the version
-/// for the CPU at run time. The source is the same, so there is no separate
-/// algorithm to keep correct.
-macro_rules! with_avx2 {
-    ($(#[$meta:meta])* pub fn $name:ident / $body:ident / $avx2:ident ($($arg:ident: $ty:ty),* $(,)?)) => {
-        $(#[$meta])*
-        #[allow(clippy::too_many_arguments)]
-        pub fn $name($($arg: $ty),*) {
-            #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx2") {
-                // SAFETY: the CPU has the feature.
-                return unsafe { $avx2($($arg),*) };
-            }
-            $body($($arg),*)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2")]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn $avx2($($arg: $ty),*) {
-            $body($($arg),*)
-        }
+/// Interpolates a `w` by `h` block into list `list` of the scratch buffers.
+/// Fails when the reference picture ends before the rows the block needs.
+#[allow(clippy::too_many_arguments)]
+pub fn interpolate(
+    plane: RefPlane,
+    bit_depth: u32,
+    at: Position,
+    w: usize,
+    h: usize,
+    chroma: bool,
+    scratch: &mut Scratch,
+    list: usize,
+) -> Result<()> {
+    // Rows outside the picture repeat its first or last one.
+    let last = plane.height as isize - 1;
+    let (before, after) = match (at.fy != 0, chroma) {
+        (false, _) => (0, 0),
+        (true, true) => (1, 2),
+        (true, false) => (3, 4),
     };
+    let top = (at.y - before).clamp(0, last) as usize;
+    let bottom = (at.y + h as isize - 1 + after).clamp(0, last) as usize;
+    let rows = Rows {
+        data: plane.rows(top, bottom + 1)?,
+        top,
+        width: plane.width,
+        height: plane.height,
+    };
+    filter(rows, bit_depth, at, w, h, chroma, scratch, list);
+    Ok(())
+}
+
+/// The rows of a reference plane that a block needs.
+#[derive(Clone, Copy)]
+pub struct Rows<'a> {
+    data: &'a [u16],
+    top: usize,
+    /// Size of the whole plane.
+    width: usize,
+    height: usize,
 }
 
 with_avx2! {
-    /// Interpolates a `w` by `h` block into list `list` of the scratch buffers.
-    pub fn interpolate / interpolate_body / interpolate_avx2 (
-        plane: &Plane,
+    pub fn filter / filter_body / filter_avx2 (
+        rows: Rows,
         bit_depth: u32,
         at: Position,
         w: usize,
@@ -121,8 +142,8 @@ with_avx2! {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn interpolate_body(
-    plane: &Plane,
+fn filter_body(
+    rows: Rows,
     bit_depth: u32,
     at: Position,
     w: usize,
@@ -132,16 +153,16 @@ fn interpolate_body(
     list: usize,
 ) {
     if chroma {
-        filter::<4>(plane, bit_depth, at, w, h, &CHROMA[at.fx], &CHROMA[at.fy], scratch, list);
+        filter_taps::<4>(rows, bit_depth, at, w, h, &CHROMA[at.fx], &CHROMA[at.fy], scratch, list);
     } else {
-        filter::<8>(plane, bit_depth, at, w, h, &LUMA[at.fx], &LUMA[at.fy], scratch, list);
+        filter_taps::<8>(rows, bit_depth, at, w, h, &LUMA[at.fx], &LUMA[at.fy], scratch, list);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn filter<const N: usize>(
-    plane: &Plane,
+fn filter_taps<const N: usize>(
+    plane: Rows,
     bit_depth: u32,
     at: Position,
     w: usize,
@@ -165,12 +186,12 @@ fn filter<const N: usize>(
         && x as usize + total_w <= plane.width
         && y as usize + total_h <= plane.height;
     let (src, stride) = if inside {
-        (&plane.data[y as usize * plane.width + x as usize..], plane.width)
+        (&plane.data[(y as usize - plane.top) * plane.width + x as usize..], plane.width)
     } else {
         // Samples outside the picture repeat its border (8.5.3.3.3.1).
         for (r, row) in edge.chunks_exact_mut(EDGE_STRIDE).take(total_h).enumerate() {
             let sy = (y + r as isize).clamp(0, plane.height as isize - 1) as usize;
-            let line = &plane.data[sy * plane.width..][..plane.width];
+            let line = &plane.data[(sy - plane.top) * plane.width..][..plane.width];
             pad_row(&mut row[..total_w], line, x);
         }
         (&edge[..], EDGE_STRIDE)
@@ -425,6 +446,7 @@ fn each_row2(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::picture::Plane;
 
     /// 8.5.3.3.3 one sample at a time, in 32 bits and with clamped positions.
     fn reference(plane: &Plane, bd: u32, at: Position, x: usize, y: usize, chroma: bool) -> i32 {
@@ -473,7 +495,8 @@ mod tests {
                     for f in 0..fractions * fractions {
                         let at = Position { x, y, fx: f % fractions, fy: f / fractions };
                         for (w, h) in [(2, 4), (4, 8), (12, 16), (8, 8)] {
-                            interpolate(&plane, bd, at, w, h, chroma, &mut scratch, 1);
+                            let rows = Rows { data: &plane.data, top: 0, width: 40, height: 24 };
+                            filter(rows, bd, at, w, h, chroma, &mut scratch, 1);
                             for r in 0..h {
                                 for c in 0..w {
                                     assert_eq!(

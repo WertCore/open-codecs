@@ -12,7 +12,8 @@
 
 // The SIMD kernels are the only place that needs `unsafe`, so deny it
 // everywhere else rather than relying on review to keep it out.
-#![cfg_attr(not(target_arch = "x86_64"), forbid(unsafe_code))]
+// Outside of x86_64 vector instructions, only `frame` uses unsafe code.
+#![cfg_attr(not(target_arch = "x86_64"), deny(unsafe_code))]
 
 pub mod bitreader;
 pub mod cabac;
@@ -21,8 +22,10 @@ pub mod dct_table;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
+mod frame;
 pub mod intra;
 mod mc;
+mod simd;
 pub mod motion;
 pub mod nal;
 pub mod param;

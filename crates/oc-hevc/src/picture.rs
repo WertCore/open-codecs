@@ -1,24 +1,5 @@
 //! Picture storage and the per-block metadata a decoder needs.
 
-/// Splits plane data into mutable row slices. The ranges must be contiguous
-/// and start at row zero: filters partition a picture into disjoint row
-/// bands and hand each worker only the rows it may write.
-pub fn split_rows<'a>(
-    data: &'a mut [u16],
-    width: usize,
-    ranges: &[(usize, usize)],
-) -> Vec<&'a mut [u16]> {
-    let mut rest = data;
-    let mut out = Vec::with_capacity(ranges.len());
-    for &(y0, y1) in ranges {
-        let n = y1.saturating_sub(y0) * width;
-        let (head, tail) = rest.split_at_mut(n);
-        out.push(head);
-        rest = tail;
-    }
-    out
-}
-
 /// One image plane. Samples are kept in 16 bit words so 8 and 10 bit
 /// streams share the same representation; only the low bits are used.
 #[derive(Clone, Debug)]
@@ -112,6 +93,11 @@ pub const PRED_SKIP: u8 = 2;
 /// flagged separately so deblocking can be disabled at its edges.
 pub const PRED_PCM: u8 = 3;
 
+/// Edge of a transform block, for [`PicInfo::edges`].
+pub const EDGE_TU: u8 = 1;
+/// Edge of a prediction block that need not be one of a transform block.
+pub const EDGE_PU: u8 = 2;
+
 /// Per 4x4 luma cell metadata.
 ///
 /// The decoder writes one entry per 4x4 cell of every coding block, which is
@@ -131,7 +117,6 @@ pub struct PicInfo {
     /// cross-component residual syntax (H.265 7.3.8.10).
     pub intra_chroma_dm: Vec<u8>,
     pub cbf_luma: Vec<u8>,
-    pub cbf_chroma: Vec<u8>,
     pub qp: Vec<i16>,
     /// Motion parameters per reference list, shared by every 4x4 cell of a
     /// prediction block (H.265 8.5.3.1).
@@ -139,16 +124,15 @@ pub struct PicInfo {
     pub ref_idx: Vec<[i8; 2]>,
     /// Bit mask of the reference lists a cell actually predicts from.
     pub pred_flag: Vec<u8>,
-    /// Part mode of the coding unit the cell belongs to.
-    pub part_mode: Vec<u8>,
-    pub deblock_off: Vec<u8>,
-    /// Identifier of the transform block each cell belongs to, used to tell
-    /// transform block boundaries from prediction block boundaries.
-    pub tu_id: Vec<u32>,
+    /// Block edges at the left and top side of each cell: [`EDGE_TU`] and
+    /// [`EDGE_PU`], shifted by two for the top side.
+    pub edges: Vec<u8>,
     /// Cells whose residuals were coded with cu_transquant_bypass_flag.
     pub bypass: Vec<u8>,
     /// Cells belonging to a PCM coding unit (H.265 8.4.4.4).
     pub pcm: Vec<u8>,
+    /// Whether any cell is set in `bypass` or `pcm`.
+    pub any_lossless: bool,
     /// Slice each cell belongs to, as an index into [`Picture::slices`].
     /// Dependent slice segments share the slice they continue. Neighbouring
     /// samples from a different slice are unavailable for prediction (6.4.1).
@@ -173,18 +157,33 @@ impl PicInfo {
             intra_chroma: vec![0; n],
             intra_chroma_dm: vec![0; n],
             cbf_luma: vec![0; n],
-            cbf_chroma: vec![0; n],
             qp: vec![26; n],
             mv: vec![[[0, 0]; 2]; n],
             ref_idx: vec![[-1; 2]; n],
             pred_flag: vec![0; n],
-            part_mode: vec![0; n],
-            deblock_off: vec![0; n],
-            tu_id: vec![0; n],
+            edges: vec![0; n],
             bypass: vec![0; n],
             pcm: vec![0; n],
+            any_lossless: false,
             slice_id: vec![u32::MAX; n],
             tile_id: vec![u32::MAX; n],
+        }
+    }
+
+    /// Metadata of a picture that needs none, such as one that is returned.
+    pub fn empty() -> PicInfo {
+        PicInfo::new(0, 0)
+    }
+
+    /// Makes the metadata of an earlier picture of the same size ready for the
+    /// next one. Cells that no slice owns are never read, and those a slice
+    /// decodes are written, except for the flags that few pictures use.
+    pub fn reuse(&mut self) {
+        self.slice_id.fill(u32::MAX);
+        if self.any_lossless {
+            self.bypass.fill(0);
+            self.pcm.fill(0);
+            self.any_lossless = false;
         }
     }
 
@@ -218,14 +217,11 @@ impl PicInfo {
         fill_field!(intra_chroma, 0);
         fill_field!(intra_chroma_dm, 0);
         fill_field!(cbf_luma, 0);
-        fill_field!(cbf_chroma, 0);
         fill_field!(qp, 26);
         fill_field!(mv, [[0, 0]; 2]);
         fill_field!(ref_idx, [-1; 2]);
         fill_field!(pred_flag, 0);
-        fill_field!(part_mode, 0);
-        fill_field!(deblock_off, 0);
-        fill_field!(tu_id, 0);
+        fill_field!(edges, 0);
         fill_field!(bypass, 0);
         fill_field!(pcm, 0);
         fill_field!(slice_id, u32::MAX);
@@ -261,52 +257,61 @@ impl PicInfo {
         copy_field!(intra_chroma);
         copy_field!(intra_chroma_dm);
         copy_field!(cbf_luma);
-        copy_field!(cbf_chroma);
         copy_field!(qp);
         copy_field!(mv);
         copy_field!(ref_idx);
         copy_field!(pred_flag);
-        copy_field!(part_mode);
-        copy_field!(deblock_off);
-        copy_field!(tu_id);
+        copy_field!(edges);
         copy_field!(bypass);
         copy_field!(pcm);
         copy_field!(slice_id);
         copy_field!(tile_id);
+        self.any_lossless |= src.any_lossless;
+    }
+
+    /// The rows of cells that a rectangle of samples covers, each as a range
+    /// of indices.
+    #[inline]
+    fn rows_of(&self, x: usize, y: usize, w: usize, h: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let x1 = ((x + w + 3) / 4).min(self.width4);
+        let y1 = ((y + h + 3) / 4).min(self.height4);
+        let (x0, width4) = (x / 4, self.width4);
+        (y / 4..y1).map(move |row| row * width4 + x0..row * width4 + x1)
     }
 
     /// Fills a rectangle of cells with a constant value of one field.
     pub fn fill_rect<F: Fn(&mut PicInfo, usize)>(&mut self, x: usize, y: usize, w: usize, h: usize, f: F) {
-        let x1 = ((x + w + 3) / 4).min(self.width4);
-        let y1 = ((y + h + 3) / 4).min(self.height4);
-        for yy in y / 4..y1 {
-            for xx in x / 4..x1 {
-                let i = yy * self.width4 + xx;
+        for row in self.rows_of(x, y, w, h) {
+            for i in row {
                 f(self, i);
             }
         }
     }
 
+    /// Records the slice and tile that a coding tree block belongs to.
+    pub fn set_owner(&mut self, x: usize, y: usize, size: usize, slice: u32, tile: u32) {
+        for row in self.rows_of(x, y, size, size) {
+            self.slice_id[row.clone()].fill(slice);
+            self.tile_id[row].fill(tile);
+        }
+    }
+
     pub fn set_pred(&mut self, x: usize, y: usize, w: usize, h: usize, pred: u8, log2_cb: u8) {
-        let width4 = self.width4;
-        let height4 = self.height4;
-        let x1 = ((x + w + 3) / 4).min(width4);
-        let y1 = ((y + h + 3) / 4).min(height4);
-        for yy in y / 4..y1 {
-            for xx in x / 4..x1 {
-                let i = yy * width4 + xx;
-                self.pred_mode[i] = pred;
-                self.log2_cb[i] = log2_cb;
-            }
+        for row in self.rows_of(x, y, w, h) {
+            self.pred_mode[row.clone()].fill(pred);
+            self.log2_cb[row].fill(log2_cb);
         }
     }
 
     pub fn set_skip(&mut self, x: usize, y: usize, w: usize, h: usize, skip: bool) {
         let v = skip as u8;
-        self.fill_rect(x, y, w, h, |s, i| s.skip[i] = v);
+        for row in self.rows_of(x, y, w, h) {
+            self.skip[row].fill(v);
+        }
     }
 
     pub fn set_pcm(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        self.any_lossless = true;
         self.fill_rect(x, y, w, h, |s, i| s.pcm[i] = 1);
     }
 
@@ -333,17 +338,19 @@ impl PicInfo {
     }
 
     pub fn set_qp(&mut self, x: usize, y: usize, w: usize, h: usize, qp: i16) {
-        self.fill_rect(x, y, w, h, |s, i| s.qp[i] = qp);
+        for row in self.rows_of(x, y, w, h) {
+            self.qp[row].fill(qp);
+        }
     }
 
     /// Records the motion parameters of one prediction block.
     pub fn set_motion(&mut self, x: usize, y: usize, w: usize, h: usize, m: crate::motion::Motion) {
         let flag = m.used[0] as u8 | ((m.used[1] as u8) << 1);
-        self.fill_rect(x, y, w, h, |s, i| {
-            s.mv[i] = m.mv;
-            s.ref_idx[i] = m.ref_idx;
-            s.pred_flag[i] = flag;
-        });
+        for row in self.rows_of(x, y, w, h) {
+            self.mv[row.clone()].fill(m.mv);
+            self.ref_idx[row.clone()].fill(m.ref_idx);
+            self.pred_flag[row].fill(flag);
+        }
     }
 
     /// Motion parameters stored for the 4x4 cell containing (x, y).
@@ -356,29 +363,32 @@ impl PicInfo {
         }
     }
 
-    pub fn set_part_mode(&mut self, x: usize, y: usize, w: usize, h: usize, part: u8) {
-        self.fill_rect(x, y, w, h, |s, i| s.part_mode[i] = part);
+    /// Records a transform block, or a coding unit without any: its edges,
+    /// and whether it has luma coefficients.
+    pub fn set_tu(&mut self, x: usize, y: usize, size: usize, cbf_luma: bool) {
+        let mut top = EDGE_TU << 2;
+        for row in self.rows_of(x, y, size, size) {
+            self.cbf_luma[row.clone()].fill(cbf_luma as u8);
+            let edges = &mut self.edges[row];
+            edges.fill(top);
+            if let Some(first) = edges.first_mut() {
+                *first |= EDGE_TU;
+            }
+            top = 0;
+        }
     }
 
-    #[inline]
-    pub fn part_at(&self, x: usize, y: usize) -> u8 {
-        self.part_mode[(y / 4) * self.width4 + x / 4]
-    }
-
-    pub fn set_cbf(&mut self, x: usize, y: usize, w: usize, h: usize, luma: bool, chroma: bool) {
-        let l = luma as u8;
-        let c = chroma as u8;
-        self.fill_rect(x, y, w, h, |s, i| {
-            s.cbf_luma[i] = l;
-            s.cbf_chroma[i] = c;
-        });
-    }
-
-    pub fn set_tu(&mut self, x: usize, y: usize, w: usize, h: usize, id: u32) {
-        self.fill_rect(x, y, w, h, |s, i| s.tu_id[i] = id);
+    /// Records the edge of a prediction block inside a coding unit: `w` or
+    /// `h` is zero, and the edge starts at `(x, y)`.
+    pub fn set_pu_edge(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        let mark = if w == 0 { EDGE_PU } else { EDGE_PU << 2 };
+        for row in self.rows_of(x, y, w.max(4), h.max(4)) {
+            self.edges[row].iter_mut().for_each(|edges| *edges |= mark);
+        }
     }
 
     pub fn set_bypass(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        self.any_lossless = true;
         self.fill_rect(x, y, w, h, |s, i| s.bypass[i] = 1);
     }
 
@@ -409,6 +419,8 @@ pub struct Picture {
     pub visible_width: usize,
     pub visible_height: usize,
     pub bit_depth: u32,
+    /// Bit depth of the chroma planes, which few streams choose differently.
+    pub bit_depth_chroma: u32,
     /// Chroma format from the SPS: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
     pub chroma_format_idc: u32,
     /// Chroma subsampling factors, which follow from the chroma format.
@@ -424,9 +436,6 @@ pub struct Picture {
     /// Empty for ordinary pictures.
     pub infos: [Option<PicInfo>; 3],
     pub poc: i32,
-    /// Top left luma sample of the conformance window. The decoder moves the
-    /// window to the origin before it returns a picture.
-    pub(crate) window_origin: (usize, usize),
     /// The slices of the picture in decoding order.
     pub slices: Vec<SliceParams>,
     /// `constrained_intra_pred_flag`: inter samples are unavailable for intra
@@ -452,6 +461,7 @@ impl Picture {
             visible_width: width,
             visible_height: height,
             bit_depth,
+            bit_depth_chroma: bit_depth,
             chroma_format_idc,
             sub_w,
             sub_h,
@@ -461,27 +471,9 @@ impl Picture {
             info: PicInfo::new(width, height),
             infos: [None, None, None],
             poc: 0,
-            window_origin: (0, 0),
             slices: Vec::new(),
             constrained_intra: false,
             intra_smoothing_disabled: false,
-        }
-    }
-
-    /// Moves the conformance window to the origin of the planes, so that a
-    /// caller needs only its size.
-    pub(crate) fn align_window(&mut self) {
-        let (x, y) = std::mem::take(&mut self.window_origin);
-        if x == 0 && y == 0 {
-            return;
-        }
-        for c in 0..3 {
-            let (x, y) = (x >> self.shift_x(c), y >> self.shift_y(c));
-            let plane = self.plane_mut(c);
-            let (w, h) = (plane.width, plane.height);
-            for row in 0..h.saturating_sub(y) {
-                plane.data.copy_within((row + y) * w + x..(row + y + 1) * w, row * w);
-            }
         }
     }
 
