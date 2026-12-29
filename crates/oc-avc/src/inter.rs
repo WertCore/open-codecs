@@ -50,6 +50,7 @@ pub fn luma_scalar(
     fx: usize,
     fy: usize,
     out: &mut [u8],
+    ostride: usize,
 ) {
     let px = |x: isize, y: isize| -> i32 {
         src[(base as isize + y * stride as isize + x) as usize] as i32
@@ -102,7 +103,7 @@ pub fn luma_scalar(
                 (3, 2) => avg(j(x, y), hh(x + 1, y)),
                 _ => j(x, y),
             };
-            out[yy * w + xx] = v as u8;
+            out[yy * ostride + xx] = v as u8;
         }
     }
 }
@@ -119,6 +120,7 @@ pub fn chroma_scalar(
     fx: i32,
     fy: i32,
     out: &mut [u8],
+    ostride: usize,
 ) {
     let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
     for yy in 0..h {
@@ -130,7 +132,7 @@ pub fn chroma_scalar(
                 + wd * src[k + stride + 1] as i32
                 + 32)
                 >> 6;
-            out[yy * w + xx] = v as u8;
+            out[yy * ostride + xx] = v as u8;
         }
     }
 }
@@ -145,6 +147,7 @@ fn luma_kernel(
     fx: usize,
     fy: usize,
     out: &mut [u8],
+    ostride: usize,
 ) {
     // The SIMD kernels read through raw pointers: check the whole window
     // once here so they can never touch memory outside `src` / `out`.
@@ -153,7 +156,9 @@ fn luma_kernel(
             && h <= 16
             && base >= 2 * stride + 2
             && base + (h + 2) * stride + w + LUMA_OVERREAD <= src.len()
-            && out.len() >= w * h
+            && h >= 1
+            && ostride >= w
+            && out.len() >= (h - 1) * ostride + w
     );
     #[cfg(target_arch = "aarch64")]
     // SAFETY: bounds asserted above; NEON is a baseline aarch64 feature.
@@ -166,6 +171,7 @@ fn luma_kernel(
             fx,
             fy,
             out.as_mut_ptr(),
+            ostride,
         );
     }
     #[cfg(target_arch = "x86_64")]
@@ -179,10 +185,11 @@ fn luma_kernel(
             fx,
             fy,
             out.as_mut_ptr(),
+            ostride,
         );
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    luma_scalar(src, base, stride, w, h, fx, fy, out);
+    luma_scalar(src, base, stride, w, h, fx, fy, out, ostride);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,12 +202,15 @@ fn chroma_kernel(
     fx: i32,
     fy: i32,
     out: &mut [u8],
+    ostride: usize,
 ) {
     assert!(
         matches!(w, 2 | 4 | 8)
             && h <= 8
             && base + h * stride + CHROMA_OVERREAD <= src.len()
-            && out.len() >= w * h
+            && h >= 1
+            && ostride >= w
+            && out.len() >= (h - 1) * ostride + w
     );
     #[cfg(target_arch = "aarch64")]
     // SAFETY: bounds asserted above; NEON is a baseline aarch64 feature.
@@ -213,6 +223,7 @@ fn chroma_kernel(
             fx,
             fy,
             out.as_mut_ptr(),
+            ostride,
         );
     }
     #[cfg(target_arch = "x86_64")]
@@ -226,15 +237,26 @@ fn chroma_kernel(
             fx,
             fy,
             out.as_mut_ptr(),
+            ostride,
         );
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    chroma_scalar(src, base, stride, w, h, fx, fy, out);
+    chroma_scalar(src, base, stride, w, h, fx, fy, out, ostride);
 }
 
 /// Luma prediction for a w x h block at integer position (x, y) with
 /// quarter-sample motion vector `mv`; output in `out` (stride w).
-pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], out: &mut [u8]) {
+#[allow(clippy::too_many_arguments)]
+pub fn mc_luma(
+    plane: &Plane,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    mv: [i32; 2],
+    out: &mut [u8],
+    ostride: usize,
+) {
     let xi = x + (mv[0] >> 2);
     let yi = y + (mv[1] >> 2);
     let fx = (mv[0] & 3) as usize;
@@ -249,7 +271,7 @@ pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], 
             <= plane.data.len();
     if inside {
         let base = yi as usize * plane.width + xi as usize;
-        luma_kernel(&plane.data, base, plane.width, w, h, fx, fy, out);
+        luma_kernel(&plane.data, base, plane.width, w, h, fx, fy, out, ostride);
         return;
     }
     // Window rows/columns -2..w+3 with clamped coordinates.
@@ -262,11 +284,12 @@ pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], 
             win[r * LUMA_WS + c] = row[sx];
         }
     }
-    luma_kernel(&win, 2 * LUMA_WS + 2, LUMA_WS, w, h, fx, fy, out);
+    luma_kernel(&win, 2 * LUMA_WS + 2, LUMA_WS, w, h, fx, fy, out, ostride);
 }
 
 /// 4:2:0 chroma prediction for a cw x ch block at chroma position
 /// (cx, cy); `mv` is the luma vector, i.e. eighth-sample chroma units.
+#[allow(clippy::too_many_arguments)]
 pub fn mc_chroma(
     plane: &Plane,
     cx: i32,
@@ -275,6 +298,7 @@ pub fn mc_chroma(
     ch: usize,
     mv: [i32; 2],
     out: &mut [u8],
+    ostride: usize,
 ) {
     let xi = cx + (mv[0] >> 3);
     let yi = cy + (mv[1] >> 3);
@@ -289,7 +313,7 @@ pub fn mc_chroma(
         && (yi as usize + ch) * plane.width + xi as usize + CHROMA_OVERREAD <= plane.data.len();
     if inside {
         let base = yi as usize * plane.width + xi as usize;
-        chroma_kernel(&plane.data, base, plane.width, cw, ch, fx, fy, out);
+        chroma_kernel(&plane.data, base, plane.width, cw, ch, fx, fy, out, ostride);
         return;
     }
     let mut win = [0u8; CHROMA_WS * 9 + CHROMA_OVERREAD];
@@ -301,7 +325,7 @@ pub fn mc_chroma(
             win[r * CHROMA_WS + c] = row[sx];
         }
     }
-    chroma_kernel(&win, 0, CHROMA_WS, cw, ch, fx, fy, out);
+    chroma_kernel(&win, 0, CHROMA_WS, cw, ch, fx, fy, out, ostride);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -408,6 +432,7 @@ mod neon {
         fx: usize,
         fy: usize,
         out: *mut u8,
+        os: usize,
     ) {
         unsafe {
             let n = w.min(8);
@@ -441,7 +466,7 @@ mod neon {
                         (3, 2) => vrhadd_u8(jv(&t[yy..]), half(v6(r.add(1), s))),
                         _ => jv(&t[yy..]),
                     };
-                    store(o.add(yy * w), v, n);
+                    store(o.add(yy * os), v, n);
                 }
             }
         }
@@ -458,6 +483,7 @@ mod neon {
         fx: i32,
         fy: i32,
         out: *mut u8,
+        os: usize,
     ) {
         unsafe {
             let wa = vdup_n_u8(((8 - fx) * (8 - fy)) as u8);
@@ -475,7 +501,7 @@ mod neon {
                 acc = vmlal_u8(acc, bot_a, wc);
                 acc = vmlal_u8(acc, bot_b, wd);
                 let v = vrshrn_n_u16::<6>(acc);
-                let o = out.add(yy * w);
+                let o = out.add(yy * os);
                 match w {
                     8 => vst1_u8(o, v),
                     4 => {
@@ -641,6 +667,7 @@ mod sse2 {
         fx: usize,
         fy: usize,
         out: *mut u8,
+        os: usize,
     ) {
         unsafe {
             let n = w.min(8);
@@ -673,7 +700,7 @@ mod sse2 {
                         (3, 2) => _mm_avg_epu8(jv(&t[yy..]), half(v6(r.add(1), s))),
                         _ => jv(&t[yy..]),
                     };
-                    store(o.add(yy * w), v, n);
+                    store(o.add(yy * os), v, n);
                 }
             }
         }
@@ -689,6 +716,7 @@ mod sse2 {
         fx: i32,
         fy: i32,
         out: *mut u8,
+        os: usize,
     ) {
         unsafe {
             let wa = _mm_set1_epi16(((8 - fx) * (8 - fy)) as i16);
@@ -707,7 +735,7 @@ mod sse2 {
                 acc = _mm_add_epi16(acc, _mm_mullo_epi16(bot_b, wd));
                 let v = _mm_srli_epi16::<6>(_mm_add_epi16(acc, _mm_set1_epi16(32)));
                 let v = _mm_packus_epi16(v, v);
-                let o = out.add(yy * w);
+                let o = out.add(yy * os);
                 match w {
                     8 => _mm_storel_epi64(o as *mut __m128i, v),
                     4 => (o as *mut i32).write_unaligned(_mm_cvtsi128_si32(v)),
@@ -805,6 +833,7 @@ mod tests {
             (mv[0] & 3) as usize,
             (mv[1] & 3) as usize,
             &mut out,
+            w,
         );
         out
     }
@@ -828,7 +857,7 @@ mod tests {
             }
         }
         let mut out = vec![0u8; w * h];
-        chroma_scalar(&win, 0, ws, w, h, mv[0] & 7, mv[1] & 7, &mut out);
+        chroma_scalar(&win, 0, ws, w, h, mv[0] & 7, mv[1] & 7, &mut out, w);
         out
     }
 
@@ -847,7 +876,7 @@ mod tests {
                         for &(ix, iy) in &[(0, 0), (3, -2), (-3, 5)] {
                             let mv = [ix * 4 + fx, iy * 4 + fy];
                             let mut out = vec![0u8; w * h];
-                            mc_luma(&plane, x, y, w, h, mv, &mut out);
+                            mc_luma(&plane, x, y, w, h, mv, &mut out, w);
                             assert_eq!(
                                 out,
                                 luma_reference(&plane, x, y, w, h, mv),
@@ -869,7 +898,7 @@ mod tests {
                     for &(x, y) in &[(8, 8), (0, 0), (16, 12), (20, 16), (-9, 3), (22, -5)] {
                         let mv = [16 + fx, -8 + fy];
                         let mut out = vec![0u8; w * h];
-                        mc_chroma(&plane, x, y, w, h, mv, &mut out);
+                        mc_chroma(&plane, x, y, w, h, mv, &mut out, w);
                         assert_eq!(
                             out,
                             chroma_reference(&plane, x, y, w, h, mv),
@@ -882,10 +911,31 @@ mod tests {
     }
 
     #[test]
+    fn strided_output_leaves_other_samples_alone() {
+        let plane = noise(48, 40, 3);
+        for &(w, h) in &SHAPES {
+            for (fx, fy) in [(0, 0), (1, 2), (2, 2), (3, 1)] {
+                let mv = [8 + fx, 4 + fy];
+                let mut big = vec![0xA5u8; 40 * 20];
+                mc_luma(&plane, 9, 7, w, h, mv, &mut big[40 + 3..], 40);
+                let want = luma_reference(&plane, 9, 7, w, h, mv);
+                for (i, &v) in big.iter().enumerate() {
+                    let (r, c) = (i / 40, i % 40);
+                    if (1..1 + h).contains(&r) && (3..3 + w).contains(&c) {
+                        assert_eq!(v, want[(r - 1) * w + c - 3]);
+                    } else {
+                        assert_eq!(v, 0xA5, "{w}x{h} wrote outside the block at {r},{c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn integer_vector_copies_samples() {
         let p = ramp(32, 32);
         let mut out = [0u8; 16];
-        mc_luma(&p, 8, 8, 4, 4, [8, -4], &mut out);
+        mc_luma(&p, 8, 8, 4, 4, [8, -4], &mut out, 4);
         for y in 0..4 {
             for x in 0..4 {
                 assert_eq!(out[y * 4 + x], p.data[(8 + y - 1) * 32 + 8 + x + 2]);
@@ -900,7 +950,7 @@ mod tests {
         let mut out = [0u8; 64];
         for fx in 0..4 {
             for fy in 0..4 {
-                mc_luma(&p, 4, 4, 8, 8, [fx, fy], &mut out);
+                mc_luma(&p, 4, 4, 8, 8, [fx, fy], &mut out, 8);
                 assert!(out.iter().all(|&v| v == 77), "({fx},{fy})");
             }
         }
@@ -914,9 +964,9 @@ mod tests {
                 p.data[y * 8 + x] = if x < 4 { 0 } else { 64 };
             }
         }
-        let mut out = [0u8; 1 * 2];
+        let mut out = [0u8; 2];
         // Position 3 + 4/8: halfway between 0 and 64.
-        mc_chroma(&p, 3, 0, 2, 1, [4, 0], &mut out);
+        mc_chroma(&p, 3, 0, 2, 1, [4, 0], &mut out, 2);
         assert_eq!(out[0], 32);
     }
 

@@ -2696,147 +2696,142 @@ impl<'a> SliceDecoder<'a> {
         let refs = [info.ref_idx[0][q], info.ref_idx[1][q]];
         let mvs = [info.mv[0][b4], info.mv[1][b4]];
         let (gx, gy) = ((self.mb_x * 16 + x) as i32, (self.mb_y * 16 + y) as i32);
-        let mut luma = [[0u8; 256]; 2];
-        let mut chroma = [[[0u8; 64]; 2]; 2];
         let (cw, ch) = (w / 2, h / 2);
-        let mut used = [false; 2];
+        let used = [refs[0] >= 0, refs[1] >= 0];
         for list in 0..2 {
-            if refs[list] < 0 {
-                continue;
-            }
-            let rp = self.refs[list]
-                .get(refs[list] as usize)
-                .ok_or(Error::Invalid("reference index has no picture"))?;
-            used[list] = true;
-            inter::mc_luma(&rp.pic.y, gx, gy, w, h, mvs[list], &mut luma[list]);
-            if self.chroma {
-                inter::mc_chroma(
-                    &rp.pic.u,
-                    gx / 2,
-                    gy / 2,
-                    cw,
-                    ch,
-                    mvs[list],
-                    &mut chroma[list][0],
-                );
-                inter::mc_chroma(
-                    &rp.pic.v,
-                    gx / 2,
-                    gy / 2,
-                    cw,
-                    ch,
-                    mvs[list],
-                    &mut chroma[list][1],
-                );
+            if used[list] && self.refs[list].get(refs[list] as usize).is_none() {
+                return Err(Error::Invalid("reference index has no picture"));
             }
         }
-        let mut out = [0u8; 256];
-        let mut cout = [[0u8; 64]; 2];
-        let ln = w * h;
-        let cn = cw * ch;
-        match used {
+        // Weighted sample prediction mode (8.4.2.3): weights are looked up
+        // before the picture is borrowed for writing.
+        let unit = [Weight {
+            w: 1,
+            o: 0,
+            log_wd: 0,
+        }; 3];
+        enum Mode {
+            Copy(usize),
+            Uni(usize, [Weight; 3]),
+            Average,
+            Bi([Weight; 3], [Weight; 3]),
+        }
+        let mode = match used {
             [true, true] => {
                 if self.explicit {
-                    let w0 = self.weights[0].get(refs[0] as usize).copied().unwrap_or(
-                        [Weight {
-                            w: 1,
-                            o: 0,
-                            log_wd: 0,
-                        }; 3],
-                    );
-                    let w1 = self.weights[1].get(refs[1] as usize).copied().unwrap_or(
-                        [Weight {
-                            w: 1,
-                            o: 0,
-                            log_wd: 0,
-                        }; 3],
-                    );
-                    inter::weight_bi(&mut out[..ln], &luma[0][..ln], &luma[1][..ln], w0[0], w1[0]);
-                    for c in 0..2 {
-                        inter::weight_bi(
-                            &mut cout[c][..cn],
-                            &chroma[0][c][..cn],
-                            &chroma[1][c][..cn],
-                            w0[1 + c],
-                            w1[1 + c],
-                        );
-                    }
+                    let w0 = self.weights[0]
+                        .get(refs[0] as usize)
+                        .copied()
+                        .unwrap_or(unit);
+                    let w1 = self.weights[1]
+                        .get(refs[1] as usize)
+                        .copied()
+                        .unwrap_or(unit);
+                    Mode::Bi(w0, w1)
                 } else if self.implicit {
                     let (a, b) = self.implicit_weights(refs[0] as usize, refs[1] as usize);
-                    let w0 = Weight {
+                    let wa = Weight {
                         w: a,
                         o: 0,
                         log_wd: 5,
                     };
-                    let w1 = Weight {
+                    let wb = Weight {
                         w: b,
                         o: 0,
                         log_wd: 5,
                     };
-                    inter::weight_bi(&mut out[..ln], &luma[0][..ln], &luma[1][..ln], w0, w1);
-                    for c in 0..2 {
-                        inter::weight_bi(
-                            &mut cout[c][..cn],
-                            &chroma[0][c][..cn],
-                            &chroma[1][c][..cn],
-                            w0,
-                            w1,
-                        );
-                    }
+                    Mode::Bi([wa; 3], [wb; 3])
                 } else {
-                    inter::average(&mut out[..ln], &luma[0][..ln], &luma[1][..ln]);
-                    for c in 0..2 {
-                        inter::average(
-                            &mut cout[c][..cn],
-                            &chroma[0][c][..cn],
-                            &chroma[1][c][..cn],
-                        );
-                    }
+                    Mode::Average
                 }
             }
             [true, false] | [false, true] => {
                 let list = if used[0] { 0 } else { 1 };
-                if self.explicit {
-                    let wt = self.weights[list].get(refs[list] as usize).copied();
-                    match wt {
-                        Some(wt) => {
-                            inter::weight_uni(&mut out[..ln], &luma[list][..ln], wt[0]);
-                            for c in 0..2 {
-                                inter::weight_uni(
-                                    &mut cout[c][..cn],
-                                    &chroma[list][c][..cn],
-                                    wt[1 + c],
-                                );
-                            }
-                        }
-                        None => {
-                            out[..ln].copy_from_slice(&luma[list][..ln]);
-                            cout[0][..cn].copy_from_slice(&chroma[list][0][..cn]);
-                            cout[1][..cn].copy_from_slice(&chroma[list][1][..cn]);
-                        }
-                    }
-                } else {
-                    out[..ln].copy_from_slice(&luma[list][..ln]);
-                    cout[0][..cn].copy_from_slice(&chroma[list][0][..cn]);
-                    cout[1][..cn].copy_from_slice(&chroma[list][1][..cn]);
+                match self.explicit {
+                    true => match self.weights[list].get(refs[list] as usize).copied() {
+                        Some(wt) => Mode::Uni(list, wt),
+                        None => Mode::Copy(list),
+                    },
+                    false => Mode::Copy(list),
                 }
             }
             _ => return Err(Error::Invalid("inter partition without prediction list")),
-        }
+        };
+        let chroma = self.chroma;
         let pic = &mut self.cur.picture;
-        let stride = pic.y.width;
-        for yy in 0..h {
-            let row = (gy as usize + yy) * stride + gx as usize;
-            pic.y.data[row..row + w].copy_from_slice(&out[yy * w..yy * w + w]);
-        }
-        if self.chroma {
-            let cs = pic.u.width;
-            let (cx, cy) = (gx as usize / 2, gy as usize / 2);
-            for yy in 0..ch {
-                let row = (cy + yy) * cs + cx;
-                pic.u.data[row..row + cw].copy_from_slice(&cout[0][yy * cw..yy * cw + cw]);
-                pic.v.data[row..row + cw].copy_from_slice(&cout[1][yy * cw..yy * cw + cw]);
+        let ys = pic.y.width;
+        let cs = pic.u.width;
+        let (cx, cy) = (gx as usize / 2, gy as usize / 2);
+        let lo = gy as usize * ys + gx as usize;
+        let co = cy * cs + cx;
+        let rp = |list: usize| &self.refs[list][refs[list] as usize].pic;
+        if let Mode::Copy(list) = mode {
+            // Plain prediction: interpolate straight into the picture.
+            let r = rp(list);
+            inter::mc_luma(&r.y, gx, gy, w, h, mvs[list], &mut pic.y.data[lo..], ys);
+            if chroma {
+                let (cxi, cyi) = (cx as i32, cy as i32);
+                inter::mc_chroma(&r.u, cxi, cyi, cw, ch, mvs[list], &mut pic.u.data[co..], cs);
+                inter::mc_chroma(&r.v, cxi, cyi, cw, ch, mvs[list], &mut pic.v.data[co..], cs);
             }
+            return Ok(());
+        }
+        let mut luma = [[0u8; 256]; 2];
+        let mut cpred = [[[0u8; 64]; 2]; 2];
+        for list in 0..2 {
+            if !used[list] {
+                continue;
+            }
+            let r = rp(list);
+            inter::mc_luma(&r.y, gx, gy, w, h, mvs[list], &mut luma[list], w);
+            if chroma {
+                let (cxi, cyi) = (cx as i32, cy as i32);
+                inter::mc_chroma(&r.u, cxi, cyi, cw, ch, mvs[list], &mut cpred[list][0], cw);
+                inter::mc_chroma(&r.v, cxi, cyi, cw, ch, mvs[list], &mut cpred[list][1], cw);
+            }
+        }
+        // Combine one plane's predictions row by row into the picture.
+        let combine = |dst: &mut [u8],
+                       stride: usize,
+                       bw: usize,
+                       bh: usize,
+                       p0: &[u8],
+                       p1: &[u8],
+                       c: usize| {
+            for yy in 0..bh {
+                let d = &mut dst[yy * stride..yy * stride + bw];
+                let a = &p0[yy * bw..yy * bw + bw];
+                let b = &p1[yy * bw..yy * bw + bw];
+                match mode {
+                    Mode::Average => inter::average(d, a, b),
+                    Mode::Bi(w0, w1) => inter::weight_bi(d, a, b, w0[c], w1[c]),
+                    Mode::Uni(list, wt) => {
+                        inter::weight_uni(d, if list == 0 { a } else { b }, wt[c])
+                    }
+                    Mode::Copy(_) => unreachable!(),
+                }
+            }
+        };
+        combine(&mut pic.y.data[lo..], ys, w, h, &luma[0], &luma[1], 0);
+        if chroma {
+            combine(
+                &mut pic.u.data[co..],
+                cs,
+                cw,
+                ch,
+                &cpred[0][0],
+                &cpred[1][0],
+                1,
+            );
+            combine(
+                &mut pic.v.data[co..],
+                cs,
+                cw,
+                ch,
+                &cpred[0][1],
+                &cpred[1][1],
+                2,
+            );
         }
         Ok(())
     }
