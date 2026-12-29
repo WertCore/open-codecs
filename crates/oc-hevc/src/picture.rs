@@ -436,6 +436,10 @@ pub struct Picture {
     /// Empty for ordinary pictures.
     pub infos: [Option<PicInfo>; 3],
     pub poc: i32,
+    /// First luma row that the planes hold, zero for a whole picture. While it
+    /// is decoded a picture needs only a few rows of coding tree blocks: those
+    /// that the in-loop filters have not finished.
+    pub(crate) first_row: usize,
     /// The slices of the picture in decoding order.
     pub slices: Vec<SliceParams>,
     /// `constrained_intra_pred_flag`: inter samples are unavailable for intra
@@ -471,10 +475,45 @@ impl Picture {
             info: PicInfo::new(width, height),
             infos: [None, None, None],
             poc: 0,
+            first_row: 0,
             slices: Vec::new(),
             constrained_intra: false,
             intra_smoothing_disabled: false,
         }
+    }
+
+    /// Makes the planes hold `rows` luma rows at a time, or all of them.
+    pub(crate) fn set_window(&mut self, rows: usize) {
+        let rows = rows.min(self.height);
+        self.first_row = 0;
+        for c in 0..3 {
+            let len = rows.div_ceil(1 << self.shift_y(c)) * self.plane(c).width;
+            let data = &mut self.plane_mut(c).data;
+            if data.len() != len {
+                *data = vec![0; len];
+            }
+        }
+    }
+
+    /// First row of component `c` that its plane holds.
+    #[inline]
+    pub(crate) fn first_row_of(&self, c: usize) -> usize {
+        self.first_row >> self.shift_y(c)
+    }
+
+    /// Makes room for the luma rows before `end`, by moving those from `keep`
+    /// on, which is a multiple of 8, to the start of the planes.
+    pub(crate) fn slide_window(&mut self, keep: usize, end: usize) {
+        let held = self.y.data.len() / self.width;
+        if end <= self.first_row + held {
+            return;
+        }
+        debug_assert!(keep % 8 == 0 && keep >= self.first_row && end <= keep + held);
+        for c in 0..3 {
+            let from = ((keep - self.first_row) >> self.shift_y(c)) * self.plane(c).width;
+            self.plane_mut(c).data.copy_within(from.., 0);
+        }
+        self.first_row = keep;
     }
 
     /// Bit depth of component `c`.

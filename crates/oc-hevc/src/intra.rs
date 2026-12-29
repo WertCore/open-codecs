@@ -80,6 +80,7 @@ fn build_border<const N: usize>(
     };
     let width4 = pic.info.width4;
     let data = plane.data.as_slice();
+    let top = pic.first_row_of(c);
 
     let mut n_avail = 0usize;
     // Left column, indices -(i+1).
@@ -96,7 +97,7 @@ fn build_border<const N: usize>(
                 let mut k = 0;
                 while k < count {
                     let yy = y + i + k;
-                    border[off - (i + k) - 1] = data[yy * pw + col] as i32;
+                    border[off - (i + k) - 1] = data[(yy - top) * pw + col] as i32;
                     n_avail += 1;
                     k += 1;
                 }
@@ -114,7 +115,7 @@ fn build_border<const N: usize>(
             let idx = (ly >> 2) * width4 + (lx >> 2);
             if cell_ok(idx, lx, ly) {
                 let count = chunk.min(2 * N - i).min(pw - (x + i));
-                let row = (y - 1) * pw;
+                let row = (y - 1 - top) * pw;
                 let mut k = 0;
                 while k < count {
                     border[off + i + k + 1] = data[row + x + i + k] as i32;
@@ -131,7 +132,7 @@ fn build_border<const N: usize>(
         let ly = (y - 1) << sy;
         let idx = (ly >> 2) * width4 + (lx >> 2);
         if cell_ok(idx, lx, ly) {
-            border[off] = data[(y - 1) * pw + (x - 1)] as i32;
+            border[off] = data[(y - 1 - top) * pw + (x - 1)] as i32;
             n_avail += 1;
         }
     }
@@ -668,7 +669,7 @@ macro_rules! define_predict_block {
         (p.width, p.height)
     };
     if x + N <= pw && y + N <= ph {
-        let base = y * pw + x;
+        let base = (y - pic.first_row_of(c)) * pw + x;
         let plane = pic.plane_mut(c);
         let out = &mut plane.data[base..];
         $into(
@@ -693,6 +694,7 @@ macro_rules! define_predict_block {
             disable_boundary_filter,
             use_avx2,
         );
+        let top = pic.first_row_of(c);
         let plane = pic.plane_mut(c);
         if x < pw {
             let w = N.min(pw - x);
@@ -700,7 +702,7 @@ macro_rules! define_predict_block {
                 if y + yy >= ph {
                     break;
                 }
-                let base = (y + yy) * pw + x;
+                let base = (y + yy - top) * pw + x;
                 plane.data[base..base + w].copy_from_slice(&edge[yy * N..yy * N + w]);
             }
         }

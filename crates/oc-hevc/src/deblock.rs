@@ -56,6 +56,8 @@ pub struct Input<'a> {
     /// Per slice parameters, indexed by the slice id of a cell.
     pub slices: &'a [SliceParams],
     pub params: &'a Params,
+    /// First luma row that the planes hold.
+    pub first_row: usize,
 }
 
 impl Input<'_> {
@@ -184,7 +186,7 @@ impl Input<'_> {
                     let tc = TC_TABLE[index.clamp(0, 53) as usize] * scale;
                     let max = (1 << params.bit_depth[0]) - 1;
                     if beta > 0 {
-                        luma_segment(planes[0], x4 * 4, y4 * 4, vertical, beta, tc, keep, max);
+                        luma_segment(planes[0], x4 * 4, y4 * 4 - self.first_row, vertical, beta, tc, keep, max);
                     }
                 }
                 // One segment covers four chroma samples along the edge.
@@ -200,7 +202,8 @@ impl Input<'_> {
                         let scale = 1 << (params.bit_depth[1] - 8);
                         let tc = TC_TABLE[(qpc + 2 + slice.tc_offset).clamp(0, 53) as usize] * scale;
                         let max = (1 << params.bit_depth[1]) - 1;
-                        let (x, y) = (x4 * 4 / params.sub_w, y4 * 4 / params.sub_h);
+                        let y = y4 * 4 - self.first_row;
+                        let (x, y) = (x4 * 4 / params.sub_w, y / params.sub_h);
                         if tc > 0 {
                             chroma_segment(planes[c], x, y, vertical, tc, keep, max);
                         }

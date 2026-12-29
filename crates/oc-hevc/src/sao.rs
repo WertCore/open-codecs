@@ -58,6 +58,8 @@ pub struct Input<'a> {
     pub sub_w: usize,
     pub sub_h: usize,
     pub bit_depth: u32,
+    /// First row of the component that the source plane holds.
+    pub first_row: usize,
 }
 
 impl Input<'_> {
@@ -106,7 +108,7 @@ impl Input<'_> {
             let (from, to) = (plain * ctb_w, (ctb_x * ctb_w).min(width));
             if from < to {
                 for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-                    store(&mut row[from..to], &source.data[y * width + from..y * width + to]);
+                    store(&mut row[from..to], &source.data[(y - self.first_row) * width..][from..to]);
                 }
             }
             plain = ctb_x + 1;
@@ -120,7 +122,7 @@ impl Input<'_> {
                 let shift = self.bit_depth - 5;
                 let max = (1i16 << self.bit_depth) - 1;
                 for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-                    let p = &source.data[y * width..][columns.clone()];
+                    let p = &source.data[(y - self.first_row) * width..][columns.clone()];
                     let out = &mut line[..columns.len()];
                     band_row(out, p, &offsets, first, shift, max);
                     store(&mut row[columns.clone()], out);
@@ -169,7 +171,7 @@ impl Input<'_> {
             std::array::from_fn(|y| std::array::from_fn(|x| usable(x as isize - 1, y as isize - 1)));
         let (top, bottom) = (ctb_y * ctb_h, ((ctb_y + 1) * ctb_h).min(height));
         for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-            let line = |at: usize| &source.data[at * width..][..width];
+            let line = |at: usize| &source.data[(at - self.first_row) * width..][..width];
             let here = line(y);
             // Which CTB row each neighbour is in, as an index into `around`.
             let above = if dy != 0 && y == top { 0 } else { 1 };
@@ -200,7 +202,7 @@ impl Input<'_> {
             let (up, down) = if dy == 0 {
                 (here, here)
             } else {
-                (line(y.saturating_sub(1)), line((y + 1).min(height - 1)))
+                (line(y.saturating_sub(1).max(self.first_row)), line((y + 1).min(height - 1)))
             };
             let mut apply = |from: usize, to: usize| {
                 let shifted = |step: isize| {
@@ -245,7 +247,7 @@ impl Input<'_> {
             for x in columns.clone() {
                 let i = cells + x * self.sub_w / 4;
                 if self.info.bypass[i] != 0 || (self.keep_pcm && self.info.pcm[i] != 0) {
-                    row[x] = T::narrow(source.data[y * source.width + x]);
+                    row[x] = T::narrow(source.data[(y - self.first_row) * source.width + x]);
                 }
             }
         }

@@ -673,7 +673,8 @@ pub fn amvp_list(
 
 /// Generates the prediction samples of one prediction unit in place (8.5.3.3).
 ///
-/// `planes` are the planes of the picture being decoded; `weights` is the
+/// `planes` are the planes of the picture being decoded, which begin at the
+/// luma row `first_row`; `weights` is the
 /// explicit weighting table when the slice uses one.
 #[allow(clippy::too_many_arguments)]
 pub fn predict(
@@ -681,6 +682,7 @@ pub fn predict(
     weights: Option<&PredWeight>,
     sps: &Sps,
     planes: [&mut Plane; 3],
+    first_row: usize,
     (xp, yp): (usize, usize),
     (width, height): (usize, usize),
     vi: &Motion,
@@ -714,7 +716,7 @@ pub fn predict(
             }
         };
         let stride = dst.width;
-        let out = &mut dst.data[y * stride + x..];
+        let out = &mut dst.data[(y - first_row / sh) * stride + x..];
         // A plain copy, which many static areas are.
         if let (None, true) = (weights, vi.used[0] != vi.used[1]) {
             let l = !vi.used[0] as usize;

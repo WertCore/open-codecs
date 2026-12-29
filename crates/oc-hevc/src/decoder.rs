@@ -179,6 +179,15 @@ impl PictureDecoder {
                 sps.chroma_format_idc,
             ),
         };
+        // Blocks arrive row by row unless there are tiles or separate planes,
+        // and then two rows of them and what the filters still read are
+        // enough. Twice that makes moving them rare.
+        let rows = if pps.tiles_enabled || sps.separate_colour_plane {
+            format.height
+        } else {
+            4 * sps.ctb_size() as usize + 8
+        };
+        pic.set_window(rows);
         pic.bit_depth = sps.bit_depth_luma;
         pic.bit_depth_chroma = sps.bit_depth_chroma;
         pic.poc = poc;
@@ -769,6 +778,7 @@ fn take_picture(frame: Arc<Frame>) -> Picture {
         infos: [None, None, None],
         poc,
         slices: Vec::new(),
+        first_row: 0,
         constrained_intra: false,
         intra_smoothing_disabled: false,
     }
@@ -1265,6 +1275,12 @@ fn decode_slice(
         // tell whether they belong to this slice.
         let tile_id = tile_at(addr);
         d.pic.info.set_owner(x, y, ctb, slice_id, tile_id);
+        if cx == 0 {
+            // The filters still need the row they reach next, and some lines
+            // above it.
+            let keep = (next_row * ctb).saturating_sub(8);
+            d.pic.slide_window(keep.max(d.pic.first_row), (y + ctb).min(d.pic.height));
+        }
         // `row_start`: first block of a row of its tile. In tile scan order
         // the block before it lies in another row or another tile.
         let new_tile = idx > 0 && tile_id != tile_at(tile_order[idx - 1]);
@@ -1393,12 +1409,14 @@ impl Filter {
     ) {
         let ctb = 1usize << self.log2_ctb;
         let height = pic.height;
+        let first_row = pic.first_row;
+        let first_rows = [0, 1, 2].map(|c| pic.first_row_of(c));
         let Picture { info, slices, y, u, v, .. } = pic;
         let info = only.map_or(&*info, |(_, info)| info);
         let component = only.map(|(c, _)| c);
         let cells = row * ctb / 4..((row + 1) * ctb / 4).min(info.height4);
         if slices.iter().any(|slice| slice.deblock) {
-            let input = deblock::Input { info, slices, params: &self.deblock };
+            let input = deblock::Input { info, slices, params: &self.deblock, first_row };
             input.filter([&mut *y, &mut *u, &mut *v], cells, component);
         }
         if component.map_or(true, |c| c == 0) {
@@ -1429,11 +1447,12 @@ impl Filter {
                 sub_w,
                 sub_h,
                 bit_depth: self.deblock.bit_depth[(c != 0) as usize],
+                first_row: first_rows[c],
             };
             let (from, out) = writer.rows(c, end);
             match out {
-                StoredMut::Bytes(out) => finish_rows(plane, out, from, self.sao.then_some(&input)),
-                StoredMut::Words(out) => finish_rows(plane, out, from, self.sao.then_some(&input)),
+                StoredMut::Bytes(out) => finish_rows(plane, first_rows[c], out, from, self.sao.then_some(&input)),
+                StoredMut::Words(out) => finish_rows(plane, first_rows[c], out, from, self.sao.then_some(&input)),
             }
         }
         if component.is_none() {
@@ -1443,11 +1462,17 @@ impl Filter {
 }
 
 /// Writes finished rows of a plane from row `from` on, through SAO if used.
-fn finish_rows<T: Sample>(plane: &Plane, out: &mut [T], from: usize, sao: Option<&sao::Input>) {
+fn finish_rows<T: Sample>(
+    plane: &Plane,
+    first_row: usize,
+    out: &mut [T],
+    from: usize,
+    sao: Option<&sao::Input>,
+) {
     let rows = from..from + out.len() / plane.width;
     match sao {
         Some(input) => input.filter(plane, out, rows),
-        None => sao::store(out, &plane.data[rows.start * plane.width..rows.end * plane.width]),
+        None => sao::store(out, &plane.data[(from - first_row) * plane.width..][..out.len()]),
     }
 }
 
@@ -2222,6 +2247,7 @@ impl<'a> Dec<'a> {
                 self.sps.pcm_bit_depth_chroma
             };
             let bd = self.bit_depth(c);
+            let cy = cy - self.pic.first_row_of(c);
             let plane = self.pic.plane_mut(c);
             for yy in 0..ch {
                 for xx in 0..cw {
@@ -2609,6 +2635,7 @@ impl<'a> Dec<'a> {
             self.sh.pred_weight.as_ref().filter(|_| weighted),
             self.sps,
             [&mut self.pic.y, &mut self.pic.u, &mut self.pic.v],
+            self.pic.first_row,
             (xp, yp),
             (npbw, npbh),
             &vi,
@@ -3275,6 +3302,7 @@ impl<'a> Dec<'a> {
             let p = self.pic.plane(cidx);
             (p.width, p.height)
         };
+        let top = self.pic.first_row_of(cidx);
         let plane = self.pic.plane_mut(cidx);
         if crate::trace::enabled("OC_PRED") && cidx == 0 && px == 0 && py == 0 {
             eprintln!(
@@ -3291,7 +3319,7 @@ impl<'a> Dec<'a> {
             }
             let src = &res[j * n..j * n + n];
             if px + n <= pw {
-                let base = (py + j) * pw + px;
+                let base = (py + j - top) * pw + px;
                 // Row at a time, so the add runs over a contiguous slice
                 // instead of a bounds checked read and write per sample.
                 add_residual_row(&mut plane.data[base..base + n], src, max);
@@ -3300,8 +3328,8 @@ impl<'a> Dec<'a> {
                     if px + i >= pw {
                         break;
                     }
-                    let v = plane.get(px + i, py + j) as i32 + src[i];
-                    plane.set(px + i, py + j, v.clamp(0, max) as u16);
+                    let v = plane.get(px + i, py + j - top) as i32 + src[i];
+                    plane.set(px + i, py + j - top, v.clamp(0, max) as u16);
                 }
             }
             if crate::trace::enabled("OC_WATCH") && px <= 7 && 7 < px + n && py + j == 0 {
