@@ -68,7 +68,15 @@ impl Task {
         // Whether an incomplete reference was noticed depends on how far it
         // had come, so a frame fails with any of its references.
         let complete = self.references.iter().flatten().all(|picture| picture.finish().is_ok());
-        writer.finish(if complete { result } else { Err(INCOMPLETE) });
+        let result = if complete { result } else { Err(INCOMPLETE) };
+        let hdr = &self.params.hdr;
+        if result.is_ok() && (hdr.show_frame || self.parse_first && hdr.showable_frame) {
+            // Here it takes none of the time of the thread that asks for
+            // pictures. Others can refer to this one meanwhile.
+            writer.publish(hdr.frame_height as usize);
+            writer.picture().prepare_grain();
+        }
+        writer.finish(result);
     }
 
     fn decode<P: Pixel>(

@@ -13,8 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::cdfs::Cdfs;
 use crate::error::{Error, Result};
-use crate::frame::FrameHeader;
+use crate::frame::{FilmGrainParams, FrameHeader};
 use crate::frame_data::Motion;
+use crate::grain;
 use crate::grid::Grid;
 use crate::sequence::ColorConfig;
 use crate::simd::Pixel;
@@ -100,6 +101,8 @@ pub struct Picture {
     error: Mutex<Option<Error>>,
     changed: Condvar,
     pool: Arc<Pool>,
+    /// The picture with film grain, until it is output.
+    grained: Mutex<Option<Arc<Picture>>>,
 }
 
 const DONE: usize = usize::MAX;
@@ -151,6 +154,7 @@ impl Picture {
             error: Mutex::new(None),
             changed: Condvar::new(),
             pool: Arc::clone(pool),
+            grained: Mutex::new(None),
         }
     }
 
@@ -192,6 +196,45 @@ impl Picture {
         }
         // SAFETY: rows before the published count are never written again.
         Some(unsafe { self.slice(plane, rows.start.min(end)..end) })
+    }
+
+    /// The picture as it is shown, with film grain if it has any. That may be
+    /// made already.
+    pub fn shown(self: &Arc<Self>) -> Arc<Picture> {
+        let ready = self.grained.lock().unwrap_or_else(|e| e.into_inner()).take();
+        ready.or_else(|| self.with_grain()).unwrap_or_else(|| Arc::clone(self))
+    }
+
+    /// Makes the picture with film grain in advance. All rows have to be
+    /// published.
+    pub fn prepare_grain(&self) {
+        let grained = self.with_grain();
+        *self.grained.lock().unwrap_or_else(|e| e.into_inner()) = grained;
+    }
+
+    fn with_grain(&self) -> Option<Arc<Picture>> {
+        let params = self.hdr.film_grain.as_ref().filter(|params| params.apply_grain)?;
+        let picture = Arc::new(Picture::new(self.hdr.clone(), self.color, &self.pool));
+        let mut writer = Writer::new(&picture);
+        let done = if self.bytes {
+            self.add_grain::<u8>(params, &mut writer)
+        } else {
+            self.add_grain::<u16>(params, &mut writer)
+        };
+        writer.finish(done.ok_or(INCOMPLETE));
+        done.map(|()| picture)
+    }
+
+    fn add_grain<P: Pixel>(&self, params: &FilmGrainParams, writer: &mut Writer) -> Option<()> {
+        let mut from: [&[P]; 3] = [&[]; 3];
+        for (plane, from) in from.iter_mut().enumerate() {
+            *from = self.rows(plane, 0..self.planes[plane].height)?;
+        }
+        let stride = [0, 1, 2].map(|plane| self.planes[plane].stride);
+        let (width, height) = self.size(0);
+        let planes = grain::Planes { from, to: writer.planes(), stride, width, height };
+        grain::apply(planes, &self.color, params);
+        Some(())
     }
 
     /// Waits until the first `rows` luma rows are final. False if they never

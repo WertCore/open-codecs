@@ -396,6 +396,12 @@ mod imp {
             Self(unsafe { vmlaq_n_s16(self.0, a.0, b) })
         }
 
+        /// `self + a * b`, lane by lane and modulo 2^16.
+        #[inline(always)]
+        pub fn mul_lanes(self, a: Self, b: Self) -> Self {
+            Self(unsafe { vmlaq_s16(self.0, a.0, b.0) })
+        }
+
         #[inline(always)]
         pub fn saturating_add(self, o: Self) -> Self {
             Self(unsafe { vqaddq_s16(self.0, o.0) })
@@ -753,6 +759,12 @@ mod imp {
             Self(unsafe { _mm_add_epi16(self.0, _mm_mullo_epi16(a.0, _mm_set1_epi16(b))) })
         }
 
+        /// `self + a * b`, lane by lane and modulo 2^16.
+        #[inline(always)]
+        pub fn mul_lanes(self, a: Self, b: Self) -> Self {
+            Self(unsafe { _mm_add_epi16(self.0, _mm_mullo_epi16(a.0, b.0)) })
+        }
+
         #[inline(always)]
         pub fn saturating_add(self, o: Self) -> Self {
             Self(unsafe { _mm_adds_epi16(self.0, o.0) })
@@ -1083,6 +1095,12 @@ mod imp {
         #[inline(always)]
         pub fn mul_add(self, a: Self, b: i16) -> Self {
             Self(from_fn(|i| self.0[i].wrapping_add(a.0[i].wrapping_mul(b))))
+        }
+
+        /// `self + a * b`, lane by lane and modulo 2^16.
+        #[inline(always)]
+        pub fn mul_lanes(self, a: Self, b: Self) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_add(a.0[i].wrapping_mul(b.0[i]))))
         }
 
         #[inline(always)]

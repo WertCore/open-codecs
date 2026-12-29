@@ -584,9 +584,7 @@ pub fn add<P: Pixel>(
 ) {
     let Scratch { coefs, narrow, wide } = scratch;
     let [(row, _), (col, _)] = kinds(block.kind);
-    // No value exceeds twice the sum, or four times with an identity
-    // transform, plus rounding.
-    let limit = if row == Kind::Identity || col == Kind::Identity { 8000 } else { 16000 };
+    let limit = narrow_limit(row, tx_w_log2(block.size)).min(narrow_limit(col, tx_h_log2(block.size)));
     if lossless {
         add_wht(coefs, bit_depth, dst, stride);
     } else if block.sum < limit {
@@ -600,6 +598,20 @@ pub fn add<P: Pixel>(
     }
     for col in coefs.chunks_exact_mut(SIDE).take(block.cols) {
         col[..block.rows].fill(0);
+    }
+}
+
+/// Sums of magnitudes below this leave 16 bits enough room in a transform.
+/// Outputs of a DCT or ADST are no larger than the sum, and what is inside no
+/// larger than the sum times the square root of two. Identity transforms
+/// scale by 1.4, 2, 2.8 and 4. A little is left for rounding.
+fn narrow_limit(kind: Kind, log2: usize) -> u32 {
+    match (kind, log2) {
+        // The one that scales by 1.4 does so twice in a 4x4 block.
+        (Kind::Identity, 2 | 3) => 16_000,
+        (Kind::Identity, 4) => 11_400,
+        (Kind::Identity, 5) => 8_000,
+        _ => 22_900,
     }
 }
 
@@ -853,8 +865,9 @@ mod tests {
         for size in 0..TX_SIZES_ALL {
             let (w, h) = ((1usize << tx_w_log2(size)).min(32), (1usize << tx_h_log2(size)).min(32));
             for kind in allowed(size).chain((tx_w_log2(size).max(tx_h_log2(size)) == 5).then_some(IDTX)) {
-                let identity = kinds(kind).iter().any(|(kind, _)| *kind == Kind::Identity);
-                let v = if identity { 7999 } else { 15999 };
+                let [(row, _), (col, _)] = kinds(kind);
+                let limit = narrow_limit(row, tx_w_log2(size)).min(narrow_limit(col, tx_h_log2(size)));
+                let v = limit as i32 - 1;
                 for at in 0..w * h {
                     for v in [v, -v] {
                         check(&[(at / w * 32 + at % w, v)], size, kind, false, 12);

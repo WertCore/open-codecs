@@ -2,7 +2,7 @@
 
 use crate::frame::FilmGrainParams;
 use crate::sequence::ColorConfig;
-use crate::simd::{with_avx2, Pixel};
+use crate::simd::{with_avx2, I16x8, Pixel};
 use crate::tables::GAUSSIAN_SEQUENCE;
 
 const LUMA_WIDTH: usize = 82;
@@ -22,12 +22,53 @@ fn random(state: &mut u32, bits: u32) -> usize {
     (*state >> (16 - bits)) as usize & ((1 << bits) - 1)
 }
 
-/// The samples of a picture that grain is added to, with their strides.
+/// The picture that grain is added to and where the result goes, with the same
+/// strides.
 pub struct Planes<'a, P> {
-    pub samples: [&'a mut [P]; 3],
+    pub from: [&'a [P]; 3],
+    pub to: [&'a mut [P]; 3],
     pub stride: [usize; 3],
     pub width: usize,
     pub height: usize,
+}
+
+/// Auto-regressive filter coefficients for `lag` rows above a sample and as
+/// many samples to its left.
+#[derive(Clone, Copy)]
+struct Filter<'a> {
+    coeffs: &'a [i16],
+    lag: usize,
+    shift: u32,
+    low: i32,
+    high: i32,
+}
+
+impl Filter<'_> {
+    /// Filters a grain template. `extra(x, y)` is what else goes into the sum
+    /// of a sample.
+    fn run(&self, grain: &mut [i16], width: usize, extra: impl Fn(usize, usize) -> i32) {
+        let lag = self.lag;
+        let (above, left) = self.coeffs[..2 * lag * (lag + 1)].split_at(lag * (2 * lag + 1));
+        let columns = 3..width - 3;
+        let mut sums = [0i32; LUMA_WIDTH];
+        for y in 3..grain.len() / width {
+            let (before, row) = grain.split_at_mut(y * width);
+            // The rows above are final, so whole rows are added up at once.
+            sums.fill(0);
+            for (row, coeffs) in before[(y - lag) * width..].chunks_exact(width).zip(above.chunks(2 * lag + 1)) {
+                for (k, &c) in coeffs.iter().enumerate() {
+                    for (sum, &g) in sums[columns.clone()].iter_mut().zip(&row[3 + k - lag..]) {
+                        *sum += g as i32 * c as i32;
+                    }
+                }
+            }
+            for x in columns.clone() {
+                let near: i32 = row[x - lag..x].iter().zip(left).map(|(&g, &c)| g as i32 * c as i32).sum();
+                let sum = sums[x] + near + extra(x, y);
+                row[x] = (row[x] as i32 + round2(sum, self.shift)).clamp(self.low, self.high) as i16;
+            }
+        }
+    }
 }
 
 struct Grain<'a> {
@@ -57,22 +98,9 @@ impl<'a> Grain<'a> {
             (0..count).map(sample).collect()
         };
         let mut luma = noise(params.grain_seed, LUMA_WIDTH * LUMA_HEIGHT, params.num_y_points > 0);
-        // The auto-regressive filter: rows above, then samples to the left.
-        let before = |grain: &[i16], at: usize, width: usize, coeffs: &[i16]| -> i32 {
-            let rows = (0..=lag).flat_map(|r| {
-                let start = at - (lag - r) * width - lag;
-                grain[start..start + if r < lag { 2 * lag + 1 } else { lag }].iter()
-            });
-            rows.zip(coeffs).map(|(&g, &c)| g as i32 * c as i32).sum()
-        };
+        let filter = |coeffs| Filter { coeffs, lag, shift: ar_shift, low, high };
         if params.num_y_points > 0 {
-            for y in 3..LUMA_HEIGHT {
-                for x in 3..LUMA_WIDTH - 3 {
-                    let at = y * LUMA_WIDTH + x;
-                    let sum = before(&luma, at, LUMA_WIDTH, &params.ar_coeffs_y_plus_128);
-                    luma[at] = (luma[at] as i32 + round2(sum, ar_shift)).clamp(low, high) as i16;
-                }
-            }
+            filter(&params.ar_coeffs_y_plus_128).run(&mut luma, LUMA_WIDTH, |_, _| 0);
         }
         let (width, height) = (if subx == 1 { 44 } else { 82 }, if suby == 1 { 38 } else { 73 });
         let planes = [
@@ -80,26 +108,22 @@ impl<'a> Grain<'a> {
             (0x49d8, params.num_cr_points, &params.ar_coeffs_cr_plus_128),
         ];
         let chroma = planes.map(|(seed, points, coeffs)| {
-            if color.num_planes == 1 {
+            let on = points > 0 || params.chroma_scaling_from_luma;
+            if color.num_planes == 1 || !on {
                 return Vec::new();
             }
-            let on = points > 0 || params.chroma_scaling_from_luma;
             let mut grain = noise(params.grain_seed ^ seed, width * height, on);
             // The last coefficient applies to the luma grain.
             let from_luma = coeffs[2 * lag * (lag + 1)] as i32;
-            for y in 3..height {
-                for x in 3..width - 3 {
-                    let at = y * width + x;
-                    let mut sum = before(&grain, at, width, &coeffs[..]);
-                    if params.num_y_points > 0 {
-                        let (lx, ly) = (((x - 3) << subx) + 3, ((y - 3) << suby) + 3);
-                        let cells = (ly..=ly + suby).flat_map(|y| (lx..=lx + subx).map(move |x| (x, y)));
-                        let total: i32 = cells.map(|(x, y)| luma[y * LUMA_WIDTH + x] as i32).sum();
-                        sum += round2(total, (subx + suby) as u32) * from_luma;
-                    }
-                    grain[at] = (grain[at] as i32 + round2(sum, ar_shift)).clamp(low, high) as i16;
+            filter(coeffs).run(&mut grain, width, |x, y| {
+                if params.num_y_points == 0 {
+                    return 0;
                 }
-            }
+                let at = (((y - 3) << suby) + 3) * LUMA_WIDTH + ((x - 3) << subx) + 3;
+                let row = |at: usize| luma[at..=at + subx].iter().map(|&g| g as i32).sum::<i32>();
+                let total = row(at) + if suby == 1 { row(at + LUMA_WIDTH) } else { 0 };
+                round2(total, (subx + suby) as u32) * from_luma
+            });
             grain
         });
         Grain { params, color, low, high, luma, chroma, chroma_width: width }
@@ -140,14 +164,16 @@ impl<'a> Grain<'a> {
             for (y, row) in out.chunks_exact_mut(width).take(ROWS >> suby).enumerate() {
                 let from = &grain[(from_y + y) * grain_width + from_x..][..count];
                 let to = &mut row[start..start + count];
-                let mut mixed = 0;
-                if start > 0 && self.params.overlap_flag {
-                    while let Some(weights) = (mixed < count).then(|| Self::weights(subx, mixed)).flatten() {
-                        to[mixed] = self.overlap(to[mixed], from[mixed], weights);
-                        mixed += 1;
-                    }
+                if start == 0 || !self.params.overlap_flag {
+                    copy(to, from);
+                    continue;
                 }
-                to[mixed..].copy_from_slice(&from[mixed..]);
+                let mut mixed = 0;
+                while let Some(weights) = (mixed < count).then(|| Self::weights(subx, mixed)).flatten() {
+                    to[mixed] = self.overlap(to[mixed], from[mixed], weights);
+                    mixed += 1;
+                }
+                copy(&mut to[mixed..], &from[mixed..]);
             }
         }
     }
@@ -204,7 +230,7 @@ impl<'a> Grain<'a> {
 }
 
 /// Adds the grain that `params` describe.
-pub fn apply<P: Pixel>(mut planes: Planes<P>, color: &ColorConfig, params: &FilmGrainParams) {
+pub fn apply<P: Pixel>(planes: Planes<P>, color: &ColorConfig, params: &FilmGrainParams) {
     let grain = Grain::new(params, color);
     let scaling: [Option<Vec<i16>>; 3] =
         std::array::from_fn(|plane| if plane < color.num_planes { grain.scaling(plane) } else { None });
@@ -225,12 +251,18 @@ pub fn apply<P: Pixel>(mut planes: Planes<P>, color: &ColorConfig, params: &Film
     let mut before = noise.clone();
     let mut average = vec![P::default(); sizes[1].0];
     let shift = params.grain_scaling_minus_8 as u32 + 8;
-    for number in 0..planes.height.div_ceil(32) {
-        // Chroma first, which reads luma without noise.
-        for plane in [1, 2, 0] {
-            let Some(scaling) = &scaling[plane] else { continue };
-            let (subx, suby) = grain.sub(plane);
-            let (width, height) = sizes[plane];
+    for plane in 0..color.num_planes {
+        let (width, height) = sizes[plane];
+        let stride = planes.stride[plane];
+        let (from, to) = (planes.from[plane], &mut *planes.to[plane]);
+        let Some(scaling) = &scaling[plane] else {
+            for (to, from) in to.chunks_mut(stride).zip(from.chunks(stride)).take(height) {
+                to[..width].copy_from_slice(&from[..width]);
+            }
+            continue;
+        };
+        let (subx, suby) = grain.sub(plane);
+        for number in 0..planes.height.div_ceil(32) {
             std::mem::swap(&mut noise[plane], &mut before[plane]);
             let noise = &mut noise[plane][..];
             grain.stripe(plane, number, width, noise);
@@ -244,49 +276,67 @@ pub fn apply<P: Pixel>(mut planes: Planes<P>, color: &ColorConfig, params: &Film
                 }
             }
             let bounds = [low, high[(plane > 0) as usize]];
-            let stride = planes.stride[plane];
             for (y, noise) in (number * rows..height).zip(noise.chunks_exact(width)).take(rows) {
+                let (to, from) = (&mut to[y * stride..][..width], &from[y * stride..][..width]);
                 if plane == 0 {
-                    let row = &mut planes.samples[0][y * stride..][..width];
-                    average.resize(width, P::default());
-                    average.copy_from_slice(row);
-                    add_noise(row, &average, scaling, noise, shift, bounds);
+                    add_noise(to, from, from, scaling, noise, shift, bounds);
                     continue;
                 }
-                let [luma, first, second] = &mut planes.samples;
-                let row = &mut if plane == 1 { first } else { second }[y * stride..][..width];
-                let luma = &luma[(y << suby) * planes.stride[0]..][..planes.width];
-                average.resize(width, P::default());
-                if subx == 1 {
-                    for (to, pair) in average.iter_mut().zip(luma.chunks(2)) {
-                        *to = P::put((pair[0].get() + pair[pair.len() - 1].get() + 1) >> 1);
+                // Chroma goes by the luma around it.
+                let luma = &planes.from[0][(y << suby) * planes.stride[0]..][..planes.width];
+                let by = if subx == 1 {
+                    for (to, pair) in average.iter_mut().zip(luma.chunks_exact(2)) {
+                        *to = P::put((pair[0].get() + pair[1].get() + 1) >> 1);
                     }
+                    if let ([.., to], [.., last], 1) = (&mut average[..], luma, planes.width & 1) {
+                        *to = *last;
+                    }
+                    &average[..]
                 } else {
-                    average.copy_from_slice(luma);
+                    luma
+                };
+                if params.chroma_scaling_from_luma {
+                    add_noise(to, from, by, scaling, noise, shift, bounds);
+                    continue;
                 }
-                if !params.chroma_scaling_from_luma {
-                    let (luma_mult, mult, offset) = if plane == 1 {
-                        (params.cb_luma_mult, params.cb_mult, params.cb_offset)
-                    } else {
-                        (params.cr_luma_mult, params.cr_mult, params.cr_offset)
-                    };
-                    let (luma_mult, mult) = (luma_mult as i32 - 128, mult as i32 - 128);
-                    let offset = (offset as i32 - 256) << up;
-                    for (to, &own) in average.iter_mut().zip(&*row) {
-                        let combined = to.get() * luma_mult + own.get() * mult;
-                        *to = P::put(((combined >> 6) + offset).clamp(0, (1 << depth) - 1));
-                    }
+                let (luma_mult, mult, offset) = if plane == 1 {
+                    (params.cb_luma_mult, params.cb_mult, params.cb_offset)
+                } else {
+                    (params.cr_luma_mult, params.cr_mult, params.cr_offset)
+                };
+                let (luma_mult, mult) = (luma_mult as i32 - 128, mult as i32 - 128);
+                let offset = (offset as i32 - 256) << up;
+                // `to` holds the combination until the noise is added.
+                for ((to, by), own) in to.iter_mut().zip(by).zip(from) {
+                    let combined = by.get() * luma_mult + own.get() * mult;
+                    *to = P::put(((combined >> 6) + offset).max(0).min((1 << depth) - 1));
                 }
-                add_noise(row, &average, scaling, noise, shift, bounds);
+                let by = &mut average[..];
+                by.copy_from_slice(to);
+                add_noise(to, from, by, scaling, noise, shift, bounds);
             }
         }
+    }
+}
+
+/// Copies a short run without calling `memcpy`.
+#[inline(always)]
+fn copy(to: &mut [i16], from: &[i16]) {
+    let (to, to_rest) = to.split_at_mut(to.len() & !7);
+    let (from, from_rest) = from.split_at(to.len());
+    for (to, from) in to.chunks_exact_mut(8).zip(from.chunks_exact(8)) {
+        I16x8::load(from.try_into().expect("eight samples")).store(to.try_into().expect("eight samples"));
+    }
+    for (to, from) in to_rest.iter_mut().zip(from_rest) {
+        *to = *from;
     }
 }
 
 with_avx2! {
     /// Adds noise to a row, scaled by the strength for the samples in `by`.
     pub fn add_noise<P: Pixel> / add_noise_body / add_noise_avx2 (
-        row: &mut [P],
+        to: &mut [P],
+        from: &[P],
         by: &[P],
         scaling: &[i16],
         noise: &[i16],
@@ -297,22 +347,32 @@ with_avx2! {
 
 #[inline(always)]
 fn add_noise_body<P: Pixel>(
-    row: &mut [P],
+    to: &mut [P],
+    from: &[P],
     by: &[P],
     scaling: &[i16],
     noise: &[i16],
     shift: u32,
     bounds: [i32; 2],
 ) {
+    let bytes: Option<&[i16; 256]> = scaling.try_into().ok();
     let half = 1 << (shift - 1);
-    let mut strength = [0i16; 64];
-    for ((row, by), noise) in row.chunks_mut(64).zip(by.chunks(64)).zip(noise.chunks(64)) {
-        for (s, v) in strength.iter_mut().zip(by) {
-            *s = scaling[v.get() as usize];
+    let (low, high) = (I16x8::splat(bounds[0] as i16), I16x8::splat(bounds[1] as i16));
+    let rows = to.chunks_mut(8).zip(from.chunks(8)).zip(by.chunks(8)).zip(noise.chunks(8));
+    for (((to, from), by), noise) in rows {
+        if let (Some(scaling), Some(to), Ok(from), Ok(by), Ok(noise)) =
+            (bytes, to.first_chunk_mut::<8>(), <&[P; 8]>::try_from(from), <&[P; 8]>::try_from(by), noise.try_into())
+        {
+            // Noise of 8-bit video is within a signed byte, and strengths fit
+            // an unsigned one, so that products fit 16 bits.
+            let strength: [i16; 8] = by.map(|v| scaling[v.get() as usize & 255]);
+            let noise = I16x8::splat(0).mul_lanes(I16x8::load(&strength), I16x8::load(noise)).round_shr(shift);
+            P::store(P::load(from).add(noise).max(low).min(high), to);
+            continue;
         }
-        for ((d, &s), &n) in row.iter_mut().zip(&strength).zip(noise) {
-            let noise = (s as i32 * n as i32 + half) >> shift;
-            *d = P::put((d.get() + noise).max(bounds[0]).min(bounds[1]));
+        for (((d, x), v), &n) in to.iter_mut().zip(from).zip(by).zip(noise) {
+            let noise = (scaling[v.get() as usize] as i32 * n as i32 + half) >> shift;
+            *d = P::put((x.get() + noise).max(bounds[0]).min(bounds[1]));
         }
     }
 }

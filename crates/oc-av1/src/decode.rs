@@ -9,14 +9,12 @@ use std::sync::Arc;
 
 use crate::constants::*;
 use crate::error::{Error, Result};
-use crate::frame::{FilmGrainParams, FrameHeader, FrameType, RefContext};
+use crate::frame::{FrameHeader, FrameType, RefContext};
 use crate::frame_data::Reference;
-use crate::grain;
 use crate::obu::{Obu, ObuType};
 use crate::picture::{Picture, Pool, Writer, INCOMPLETE};
 use crate::recon::References;
 use crate::sequence::{ColorConfig, SequenceHeader};
-use crate::simd::Pixel;
 use crate::syntax::Params;
 use crate::task::{Context, Task};
 use crate::threads::Workers;
@@ -52,29 +50,13 @@ pub enum PlaneRef<'a> {
 /// A picture ready for output that still shares its samples with the decoder.
 pub struct Output {
     picture: Arc<Picture>,
-    /// The planes with film grain, if the picture has any.
-    grained: Option<Grained>,
-}
-
-enum Grained {
-    Bytes([Vec<u8>; 3]),
-    Words([Vec<u16>; 3]),
 }
 
 impl Output {
-    /// Applies film grain, which later frames do not see. `None` if the
-    /// picture is not complete.
-    fn new(picture: Arc<Picture>) -> Option<Output> {
+    /// `None` if the picture is not complete.
+    fn new(picture: &Arc<Picture>) -> Option<Output> {
         picture.finish().ok()?;
-        let params = picture.hdr.film_grain.as_ref().filter(|params| params.apply_grain);
-        let grained = params.and_then(|params| {
-            Some(if picture.is_bytes() {
-                Grained::Bytes(add_grain(&picture, params)?)
-            } else {
-                Grained::Words(add_grain(&picture, params)?)
-            })
-        });
-        Some(Output { picture, grained })
+        Some(Output { picture: picture.shown() })
     }
 
     pub fn width(&self) -> usize {
@@ -98,13 +80,10 @@ impl Output {
         let (_, height) = self.picture.size(plane);
         let stride = self.picture.stride(plane);
         // An `Output` is only made of complete pictures.
-        match &self.grained {
-            Some(Grained::Bytes(planes)) => PlaneRef::Bytes { samples: &planes[plane], stride },
-            Some(Grained::Words(planes)) => PlaneRef::Words { samples: &planes[plane], stride },
-            None if self.picture.is_bytes() => {
-                PlaneRef::Bytes { samples: self.picture.rows(plane, 0..height).unwrap_or(&[]), stride }
-            }
-            None => PlaneRef::Words { samples: self.picture.rows(plane, 0..height).unwrap_or(&[]), stride },
+        if self.picture.is_bytes() {
+            PlaneRef::Bytes { samples: self.picture.rows(plane, 0..height).unwrap_or(&[]), stride }
+        } else {
+            PlaneRef::Words { samples: self.picture.rows(plane, 0..height).unwrap_or(&[]), stride }
         }
     }
 
@@ -142,19 +121,6 @@ impl Output {
     }
 }
 
-/// A copy of the picture with film grain.
-fn add_grain<P: Pixel>(picture: &Picture, params: &FilmGrainParams) -> Option<[Vec<P>; 3]> {
-    let mut planes: [Vec<P>; 3] = Default::default();
-    for (plane, copy) in planes.iter_mut().enumerate() {
-        *copy = picture.rows::<P>(plane, 0..picture.size(plane).1)?.to_vec();
-    }
-    let (width, height) = picture.size(0);
-    let stride = [0, 1, 2].map(|plane| picture.stride(plane));
-    let samples = planes.each_mut().map(|plane| &mut plane[..]);
-    grain::apply(grain::Planes { samples, stride, width, height }, &picture.color, params);
-    Some(planes)
-}
-
 /// Decoder state carried across frames: the reference pictures.
 #[derive(Default)]
 pub struct DecoderState {
@@ -176,7 +142,7 @@ impl DecoderState {
     /// The display-ready picture stored in a buffer slot (for
     /// `show_existing_frame` headers).
     pub fn display_frame(&self, slot: u8) -> Option<Decoded> {
-        let picture = self.refs.get(slot as usize)?.clone()?;
+        let picture = self.refs.get(slot as usize)?.as_ref()?;
         Some(Output::new(picture)?.to_shown().picture)
     }
 
@@ -185,7 +151,7 @@ impl DecoderState {
     /// decoding can start from it.
     pub fn show_existing(&mut self, slot: u8) -> Result<Decoded> {
         let picture = self.reload(slot)?;
-        Ok(Output::new(picture).ok_or(INCOMPLETE)?.to_shown().picture)
+        Ok(Output::new(&picture).ok_or(INCOMPLETE)?.to_shown().picture)
     }
 
     fn reload(&mut self, slot: u8) -> Result<Arc<Picture>> {
@@ -395,7 +361,7 @@ impl Decoder {
                 Some(Event::Failed(error)) => return Err(error),
                 // The error of a frame is reported once, where it is decoded.
                 Some(Event::Show(picture)) => {
-                    if let Some(output) = Output::new(picture) {
+                    if let Some(output) = Output::new(&picture) {
                         return Ok(Some(output));
                     }
                 }
@@ -616,5 +582,5 @@ pub fn decode_frame_with_state(
     task.run(Writer::new(&picture), &mut state.context);
     picture.finish()?;
     state.store(&picture);
-    Ok(Output::new(picture).ok_or(INCOMPLETE)?.to_shown().picture)
+    Ok(Output::new(&picture).ok_or(INCOMPLETE)?.to_shown().picture)
 }
