@@ -84,7 +84,11 @@ pub fn residual_block(r: &mut BitReader, nc: i32, max: usize, levels: &mut [i32]
         if i == t1 && t1 < 3 {
             code += 2;
         }
-        let val = if code % 2 == 0 { (code + 2) >> 1 } else { (-code - 1) >> 1 };
+        let val = if code % 2 == 0 {
+            (code + 2) >> 1
+        } else {
+            (-code - 1) >> 1
+        };
         if !(i32::MIN as i64 / 4..=i32::MAX as i64 / 4).contains(&val) {
             return Err(Error::Invalid("coefficient level out of range"));
         }

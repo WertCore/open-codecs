@@ -51,7 +51,10 @@ fn decode(name: &str) -> (usize, u64) {
     let mut hash = 0xcbf29ce484222325u64;
     let mut len = 0usize;
     for nal in split_annex_b(&data) {
-        if let Some(p) = dec.decode_nal(nal).unwrap_or_else(|e| panic!("{name}: {e}")) {
+        if let Some(p) = dec
+            .decode_nal(nal)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+        {
             hash_picture(&mut hash, &mut len, &p);
         }
     }
@@ -65,21 +68,66 @@ macro_rules! oracle {
     ($test:ident, $name:literal, $len:literal, $hash:literal) => {
         #[test]
         fn $test() {
-            assert_eq!(decode($name), ($len, $hash), "{} differs from the FFmpeg decode", $name);
+            assert_eq!(
+                decode($name),
+                ($len, $hash),
+                "{} differs from the FFmpeg decode",
+                $name
+            );
         }
     };
 }
 
-oracle!(baseline_cavlc_multi_ref, "baseline_p", 36864, 0x202081d185d044fd);
-oracle!(main_cabac_b_pyramid_implicit, "main_cabac_b", 46080, 0x0b0169cb19186e1f);
-oracle!(main_cavlc_temporal_direct, "main_cavlc_temporal", 41472, 0xe627dc0b00e59e66);
-oracle!(high_cabac_scaling_matrices, "high_cabac_cqm", 36864, 0x1b4c87e7f76c3dec);
-oracle!(high_cavlc_transform_8x8, "high_cavlc_8x8", 36864, 0xe554f2f7ce507770);
-oracle!(explicit_weighted_fade, "fade_weighted", 46080, 0xb10fd9a11aefed26);
-oracle!(slices_constrained_intra, "slices_cip", 27648, 0xcfa612c1148a2733);
+oracle!(
+    baseline_cavlc_multi_ref,
+    "baseline_p",
+    36864,
+    0x202081d185d044fd
+);
+oracle!(
+    main_cabac_b_pyramid_implicit,
+    "main_cabac_b",
+    46080,
+    0x0b0169cb19186e1f
+);
+oracle!(
+    main_cavlc_temporal_direct,
+    "main_cavlc_temporal",
+    41472,
+    0xe627dc0b00e59e66
+);
+oracle!(
+    high_cabac_scaling_matrices,
+    "high_cabac_cqm",
+    36864,
+    0x1b4c87e7f76c3dec
+);
+oracle!(
+    high_cavlc_transform_8x8,
+    "high_cavlc_8x8",
+    36864,
+    0xe554f2f7ce507770
+);
+oracle!(
+    explicit_weighted_fade,
+    "fade_weighted",
+    46080,
+    0xb10fd9a11aefed26
+);
+oracle!(
+    slices_constrained_intra,
+    "slices_cip",
+    27648,
+    0xcfa612c1148a2733
+);
 oracle!(odd_size_cropping, "crop_odd", 12750, 0x7b65800ed30aee5c);
 oracle!(videotoolbox_high_b, "vt_high_b", 46080, 0xc7da53844051a247);
-oracle!(frame_pictures_of_field_capable_sequence, "fake_interlaced", 36864, 0x1db4a0f5b73c3c16);
+oracle!(
+    frame_pictures_of_field_capable_sequence,
+    "fake_interlaced",
+    36864,
+    0x1db4a0f5b73c3c16
+);
 oracle!(monochrome_4_0_0, "gray", 18432, 0x44ded3e5fd77cd61);
 oracle!(pcm_cavlc, "pcm_cavlc", 2304, 0x065b5b9621c1624b);
 oracle!(pcm_cabac, "pcm_cabac", 1152, 0xd98b10245943ffed);

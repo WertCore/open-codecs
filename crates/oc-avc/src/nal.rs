@@ -42,7 +42,12 @@ pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             starts.push(i);
             i += 3;
-        } else if i + 3 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+        } else if i + 3 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
             starts.push(i);
             i += 4;
         } else {

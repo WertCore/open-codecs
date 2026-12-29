@@ -25,12 +25,22 @@ impl<'a> Cabac<'a> {
     /// (0 = I slices, 1..=3 = cabac_init_idc + 1) and start the engine
     /// at bit `pos` (already byte aligned).
     pub fn new(data: &'a [u8], pos: usize, slice_qp: i32, init_col: usize) -> Result<Cabac<'a>> {
-        let mut c = Cabac { data, pos, range: 510, offset: 0, ctx: [0; NUM_CTX] };
+        let mut c = Cabac {
+            data,
+            pos,
+            range: 510,
+            offset: 0,
+            ctx: [0; NUM_CTX],
+        };
         let qp = slice_qp.clamp(0, 51);
         for (i, row) in CABAC_INIT.iter().enumerate() {
             let (m, n) = row[init_col];
             let pre = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126);
-            c.ctx[i] = if pre <= 63 { ((63 - pre) << 1) as u8 } else { (((pre - 64) << 1) | 1) as u8 };
+            c.ctx[i] = if pre <= 63 {
+                ((63 - pre) << 1) as u8
+            } else {
+                (((pre - 64) << 1) | 1) as u8
+            };
         }
         c.start()?;
         Ok(c)

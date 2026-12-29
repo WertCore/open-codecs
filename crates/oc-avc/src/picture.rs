@@ -10,7 +10,11 @@ pub struct Plane {
 
 impl Plane {
     pub fn new(width: usize, height: usize) -> Plane {
-        Plane { width, height, data: vec![0; width * height] }
+        Plane {
+            width,
+            height,
+            data: vec![0; width * height],
+        }
     }
 
     #[inline]
@@ -59,9 +63,20 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn new(width: usize, height: usize, visible_width: usize, visible_height: usize, bit_depth: u32, chroma_format_idc: u32) -> Picture {
+    pub fn new(
+        width: usize,
+        height: usize,
+        visible_width: usize,
+        visible_height: usize,
+        bit_depth: u32,
+        chroma_format_idc: u32,
+    ) -> Picture {
         let (sub_w, sub_h) = Self::subsampling(chroma_format_idc);
-        let (cw, ch) = if chroma_format_idc == 0 { (0, 0) } else { (width.div_ceil(sub_w), height.div_ceil(sub_h)) };
+        let (cw, ch) = if chroma_format_idc == 0 {
+            (0, 0)
+        } else {
+            (width.div_ceil(sub_w), height.div_ceil(sub_h))
+        };
         Picture {
             width,
             height,

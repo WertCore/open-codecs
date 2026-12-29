@@ -58,11 +58,25 @@ pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], 
     // Full sample G at block (xx, yy): win[(yy + 2) * WW + xx + 2].
     let hor = |r: usize, xx: usize| -> i32 {
         let k = r * WW + xx;
-        tap(win[k], win[k + 1], win[k + 2], win[k + 3], win[k + 4], win[k + 5])
+        tap(
+            win[k],
+            win[k + 1],
+            win[k + 2],
+            win[k + 3],
+            win[k + 4],
+            win[k + 5],
+        )
     };
     let ver = |yy: usize, c: usize| -> i32 {
         let k = yy * WW + c;
-        tap(win[k], win[k + WW], win[k + 2 * WW], win[k + 3 * WW], win[k + 4 * WW], win[k + 5 * WW])
+        tap(
+            win[k],
+            win[k + WW],
+            win[k + 2 * WW],
+            win[k + 3 * WW],
+            win[k + 4 * WW],
+            win[k + 5 * WW],
+        )
     };
     match (fx, fy) {
         (0, 0) => {
@@ -78,7 +92,11 @@ pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], 
             for yy in 0..h {
                 for xx in 0..w {
                     let b = clip((hor(yy + 2, xx) + 16) >> 5);
-                    out[yy * w + xx] = if fx == 2 { b } else { (b + win[(yy + 2) * WW + xx + gx] + 1) >> 1 } as u8;
+                    out[yy * w + xx] = if fx == 2 {
+                        b
+                    } else {
+                        (b + win[(yy + 2) * WW + xx + gx] + 1) >> 1
+                    } as u8;
                 }
             }
         }
@@ -88,7 +106,11 @@ pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], 
             for yy in 0..h {
                 for xx in 0..w {
                     let v = clip((ver(yy, xx + 2) + 16) >> 5);
-                    out[yy * w + xx] = if fy == 2 { v } else { (v + win[(yy + gy) * WW + xx + 2] + 1) >> 1 } as u8;
+                    out[yy * w + xx] = if fy == 2 {
+                        v
+                    } else {
+                        (v + win[(yy + gy) * WW + xx + 2] + 1) >> 1
+                    } as u8;
                 }
             }
         }
@@ -115,7 +137,17 @@ pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], 
             for yy in 0..h {
                 for xx in 0..w {
                     let k = yy * 16 + xx;
-                    let jv = clip((tap(b1[k], b1[k + 16], b1[k + 32], b1[k + 48], b1[k + 64], b1[k + 80]) + 512) >> 10);
+                    let jv = clip(
+                        (tap(
+                            b1[k],
+                            b1[k + 16],
+                            b1[k + 32],
+                            b1[k + 48],
+                            b1[k + 64],
+                            b1[k + 80],
+                        ) + 512)
+                            >> 10,
+                    );
                     let v = match (fx, fy) {
                         (2, 2) => jv,
                         (2, 1) => (jv + clip((b1[(yy + 2) * 16 + xx] + 16) >> 5) + 1) >> 1,
@@ -132,7 +164,15 @@ pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], 
 
 /// 4:2:0 chroma prediction for a cw x ch block at chroma position
 /// (cx, cy); `mv` is the luma vector, i.e. eighth-sample chroma units.
-pub fn mc_chroma(plane: &Plane, cx: i32, cy: i32, cw: usize, ch: usize, mv: [i32; 2], out: &mut [u8]) {
+pub fn mc_chroma(
+    plane: &Plane,
+    cx: i32,
+    cy: i32,
+    cw: usize,
+    ch: usize,
+    mv: [i32; 2],
+    out: &mut [u8],
+) {
     let xi = cx + (mv[0] >> 3);
     let yi = cy + (mv[1] >> 3);
     let fx = mv[0] & 7;
@@ -143,9 +183,17 @@ pub fn mc_chroma(plane: &Plane, cx: i32, cy: i32, cw: usize, ch: usize, mv: [i32
     let mut win = [0i32; 9 * 9];
     let inside = xi >= 0 && yi >= 0 && xi + cw as i32 + 1 <= pw && yi + ch as i32 + 1 <= ph;
     for yy in 0..=ch {
-        let sy = if inside { (yi + yy as i32) as usize } else { (yi + yy as i32).clamp(0, ph - 1) as usize };
+        let sy = if inside {
+            (yi + yy as i32) as usize
+        } else {
+            (yi + yy as i32).clamp(0, ph - 1) as usize
+        };
         for xx in 0..=cw {
-            let sx = if inside { (xi + xx as i32) as usize } else { (xi + xx as i32).clamp(0, pw - 1) as usize };
+            let sx = if inside {
+                (xi + xx as i32) as usize
+            } else {
+                (xi + xx as i32).clamp(0, pw - 1) as usize
+            };
             win[yy * 9 + xx] = plane.data[sy * plane.width + sx] as i32;
         }
     }
@@ -256,7 +304,15 @@ mod tests {
         let src: Vec<u8> = (0..=255).collect();
         let mut dst = vec![0u8; 256];
         for log_wd in 0..8 {
-            weight_uni(&mut dst, &src, Weight { w: 1 << log_wd, o: 0, log_wd });
+            weight_uni(
+                &mut dst,
+                &src,
+                Weight {
+                    w: 1 << log_wd,
+                    o: 0,
+                    log_wd,
+                },
+            );
             assert_eq!(dst, src);
         }
     }

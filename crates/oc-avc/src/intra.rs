@@ -26,7 +26,14 @@ pub type Edge8 = Edge<16, 8>;
 
 impl<const T: usize, const L: usize> Edge<T, L> {
     pub fn new() -> Self {
-        Edge { top: [128; T], left: [128; L], top_left: 128, has_top: false, has_left: false, has_top_left: false }
+        Edge {
+            top: [128; T],
+            left: [128; L],
+            top_left: 128,
+            has_top: false,
+            has_left: false,
+            has_top_left: false,
+        }
     }
 }
 
@@ -49,8 +56,20 @@ fn avg3(a: i32, b: i32, c: i32) -> u8 {
 /// Intra_4x4 prediction (8.3.1.2.1 - 8.3.1.2.9).
 pub fn pred4x4(dst: &mut [u8], stride: usize, mode: u8, e: &Edge4) {
     // p[x,-1] for x = -1..7 and p[-1,y] for y = -1..3.
-    let t = |x: i32| -> i32 { if x < 0 { e.top_left } else { e.top[x as usize] } };
-    let l = |y: i32| -> i32 { if y < 0 { e.top_left } else { e.left[y as usize] } };
+    let t = |x: i32| -> i32 {
+        if x < 0 {
+            e.top_left
+        } else {
+            e.top[x as usize]
+        }
+    };
+    let l = |y: i32| -> i32 {
+        if y < 0 {
+            e.top_left
+        } else {
+            e.left[y as usize]
+        }
+    };
     let mut put = |x: usize, y: usize, v: u8| dst[y * stride + x] = v;
     match mode {
         0 => {
@@ -146,7 +165,11 @@ pub fn pred4x4(dst: &mut [u8], stride: usize, mode: u8, e: &Edge4) {
             for y in 0..4i32 {
                 for x in 0..4i32 {
                     let k = x + (y >> 1);
-                    let v = if y % 2 == 0 { avg2(t(k), t(k + 1)) } else { avg3(t(k), t(k + 1), t(k + 2)) };
+                    let v = if y % 2 == 0 {
+                        avg2(t(k), t(k + 1))
+                    } else {
+                        avg3(t(k), t(k + 1), t(k + 2))
+                    };
                     put(x as usize, y as usize, v);
                 }
             }
@@ -213,8 +236,20 @@ fn filter8(e: &Edge8) -> Edge8 {
 /// Intra_8x8 prediction (8.3.2.2.2 - 8.3.2.2.10), filtering included.
 pub fn pred8x8(dst: &mut [u8], stride: usize, mode: u8, raw: &Edge8) {
     let e = filter8(raw);
-    let t = |x: i32| -> i32 { if x < 0 { e.top_left } else { e.top[x as usize] } };
-    let l = |y: i32| -> i32 { if y < 0 { e.top_left } else { e.left[y as usize] } };
+    let t = |x: i32| -> i32 {
+        if x < 0 {
+            e.top_left
+        } else {
+            e.top[x as usize]
+        }
+    };
+    let l = |y: i32| -> i32 {
+        if y < 0 {
+            e.top_left
+        } else {
+            e.left[y as usize]
+        }
+    };
     let mut put = |x: usize, y: usize, v: u8| dst[y * stride + x] = v;
     match mode {
         0 => {
@@ -310,7 +345,11 @@ pub fn pred8x8(dst: &mut [u8], stride: usize, mode: u8, raw: &Edge8) {
             for y in 0..8i32 {
                 for x in 0..8i32 {
                     let k = x + (y >> 1);
-                    let v = if y % 2 == 0 { avg2(t(k), t(k + 1)) } else { avg3(t(k), t(k + 1), t(k + 2)) };
+                    let v = if y % 2 == 0 {
+                        avg2(t(k), t(k + 1))
+                    } else {
+                        avg3(t(k), t(k + 1), t(k + 2))
+                    };
                     put(x as usize, y as usize, v);
                 }
             }
@@ -338,7 +377,14 @@ pub fn pred8x8(dst: &mut [u8], stride: usize, mode: u8, raw: &Edge8) {
 
 /// Intra_16x16 prediction (8.3.3). `top`/`left` are None when any of
 /// their samples is unavailable.
-pub fn pred16x16(dst: &mut [u8], stride: usize, mode: u8, top: Option<&[i32; 16]>, left: Option<&[i32; 16]>, top_left: Option<i32>) {
+pub fn pred16x16(
+    dst: &mut [u8],
+    stride: usize,
+    mode: u8,
+    top: Option<&[i32; 16]>,
+    left: Option<&[i32; 16]>,
+    top_left: Option<i32>,
+) {
     let fill = |dst: &mut [u8], f: &dyn Fn(usize, usize) -> i32| {
         for y in 0..16 {
             for x in 0..16 {
@@ -379,14 +425,23 @@ pub fn pred16x16(dst: &mut [u8], stride: usize, mode: u8, top: Option<&[i32; 16]
             let a = 16 * (l[15] + t[15]);
             let b = (5 * h + 32) >> 6;
             let c = (5 * v + 32) >> 6;
-            fill(dst, &|x, y| (a + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5);
+            fill(dst, &|x, y| {
+                (a + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5
+            });
         }
     }
 }
 
 /// 4:2:0 chroma intra prediction for one 8x8 component (8.3.4).
 /// Modes: 0 DC, 1 Horizontal, 2 Vertical, 3 Plane.
-pub fn pred_chroma(dst: &mut [u8], stride: usize, mode: u8, top: Option<&[i32; 8]>, left: Option<&[i32; 8]>, top_left: Option<i32>) {
+pub fn pred_chroma(
+    dst: &mut [u8],
+    stride: usize,
+    mode: u8,
+    top: Option<&[i32; 8]>,
+    left: Option<&[i32; 8]>,
+    top_left: Option<i32>,
+) {
     match mode {
         0 => {
             for (bx, by) in [(0usize, 0usize), (1, 0), (0, 1), (1, 1)] {
@@ -452,7 +507,8 @@ pub fn pred_chroma(dst: &mut [u8], stride: usize, mode: u8, top: Option<&[i32; 8
             let c = (34 * v + 32) >> 6;
             for y in 0..8i32 {
                 for x in 0..8i32 {
-                    dst[y as usize * stride + x as usize] = ((a + b * (x - 3) + c * (y - 3) + 16) >> 5).clamp(0, 255) as u8;
+                    dst[y as usize * stride + x as usize] =
+                        ((a + b * (x - 3) + c * (y - 3) + 16) >> 5).clamp(0, 255) as u8;
                 }
             }
         }

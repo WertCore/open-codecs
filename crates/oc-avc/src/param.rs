@@ -59,7 +59,9 @@ impl Sps {
     }
     /// Coded width in luma samples (whole macroblocks).
     pub fn width(&self) -> usize {
-        (self.pic_width_in_mbs_minus1 as usize).saturating_add(1).saturating_mul(16)
+        (self.pic_width_in_mbs_minus1 as usize)
+            .saturating_add(1)
+            .saturating_mul(16)
     }
     /// Coded height in luma samples (whole macroblocks).
     pub fn height(&self) -> usize {
@@ -86,7 +88,11 @@ impl Sps {
     /// Visible (cropped) size.
     pub fn visible_size(&self) -> (usize, usize) {
         let (sub_w, sub_h) = crate::picture::Picture::subsampling(self.chroma_format_idc);
-        let unit_x = if self.chroma_format_idc == 0 { 1 } else { sub_w };
+        let unit_x = if self.chroma_format_idc == 0 {
+            1
+        } else {
+            sub_w
+        };
         let unit_y_factor = if self.frame_mbs_only_flag { 1 } else { 2 };
         let unit_y = if self.chroma_format_idc == 0 {
             unit_y_factor
@@ -101,13 +107,21 @@ impl Sps {
     }
     pub fn crop_left(&self) -> usize {
         let (sub_w, _) = crate::picture::Picture::subsampling(self.chroma_format_idc);
-        let unit_x = if self.chroma_format_idc == 0 { 1 } else { sub_w };
+        let unit_x = if self.chroma_format_idc == 0 {
+            1
+        } else {
+            sub_w
+        };
         self.frame_crop_left_offset as usize * unit_x
     }
     pub fn crop_top(&self) -> usize {
         let (_, sub_h) = crate::picture::Picture::subsampling(self.chroma_format_idc);
         let unit_y_factor = if self.frame_mbs_only_flag { 1 } else { 2 };
-        let unit_y = if self.chroma_format_idc == 0 { unit_y_factor } else { sub_h * unit_y_factor };
+        let unit_y = if self.chroma_format_idc == 0 {
+            unit_y_factor
+        } else {
+            sub_h * unit_y_factor
+        };
         self.frame_crop_top_offset as usize * unit_y
     }
 
@@ -129,7 +143,10 @@ impl Sps {
         let mut seq_scaling_present = false;
         let mut scaling4 = [[16u8; 16]; 6];
         let mut scaling8 = [[16u8; 64]; 6];
-        let is_high = matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135);
+        let is_high = matches!(
+            profile_idc,
+            100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+        );
         if is_high {
             chroma_format_idc = r.ue()?;
             if chroma_format_idc > 3 {
@@ -154,7 +171,9 @@ impl Sps {
         }
         let log2_max_frame_num_minus4 = r.ue()?;
         if log2_max_frame_num_minus4 > 12 {
-            return Err(Error::InvalidParameterSet("log2_max_frame_num_minus4 too large"));
+            return Err(Error::InvalidParameterSet(
+                "log2_max_frame_num_minus4 too large",
+            ));
         }
         let pic_order_cnt_type = r.ue()?;
         let mut log2_max_pic_order_cnt_lsb_minus4 = 0u32;
@@ -200,26 +219,37 @@ impl Sps {
         // cap frame size far below these), the total-MB cap bounds the
         // picture allocation for crafted inputs.
         if pic_width_in_mbs_minus1 > 8191 {
-            return Err(Error::InvalidParameterSet("pic_width_in_mbs_minus1 too large"));
+            return Err(Error::InvalidParameterSet(
+                "pic_width_in_mbs_minus1 too large",
+            ));
         }
         if pic_height_in_map_units_minus1 > 8191 {
-            return Err(Error::InvalidParameterSet("pic_height_in_map_units_minus1 too large"));
+            return Err(Error::InvalidParameterSet(
+                "pic_height_in_map_units_minus1 too large",
+            ));
         }
         let frame_mbs_only_flag = r.flag()?;
         // The cap applies to the frame height in macroblocks, which is
         // twice the map-unit height for field-capable sequences.
-        let frame_height_mbs = (pic_height_in_map_units_minus1 as u64 + 1) * if frame_mbs_only_flag { 1 } else { 2 };
+        let frame_height_mbs =
+            (pic_height_in_map_units_minus1 as u64 + 1) * if frame_mbs_only_flag { 1 } else { 2 };
         if frame_height_mbs > 8192 {
             return Err(Error::InvalidParameterSet("frame height too large"));
         }
-        let total_mbs = (pic_width_in_mbs_minus1 as u64 + 1).checked_mul(frame_height_mbs).unwrap_or(u64::MAX);
+        let total_mbs = (pic_width_in_mbs_minus1 as u64 + 1)
+            .checked_mul(frame_height_mbs)
+            .unwrap_or(u64::MAX);
         if total_mbs > (1u64 << 20) {
             return Err(Error::InvalidParameterSet("picture size too large"));
         }
         // Field-capable sequences are accepted here; field pictures and
         // MBAFF frames are rejected per slice, so frame pictures of such
         // sequences (e.g. x264 fake-interlaced) still decode.
-        let mb_adaptive = if !frame_mbs_only_flag { r.flag()? } else { false };
+        let mb_adaptive = if !frame_mbs_only_flag {
+            r.flag()?
+        } else {
+            false
+        };
         let direct_8x8 = r.flag()?;
         let frame_cropping_flag = r.flag()?;
         let (mut cl, mut cr, mut ct, mut cb) = (0u32, 0u32, 0u32, 0u32);
@@ -231,7 +261,11 @@ impl Sps {
         }
         let vui = r.flag().unwrap_or(false);
         // A malformed VUI never affects reconstruction: keep what parsed.
-        let (max_num_reorder_frames, max_dec_frame_buffering) = if vui { parse_vui(&mut r).unwrap_or((None, None)) } else { (None, None) };
+        let (max_num_reorder_frames, max_dec_frame_buffering) = if vui {
+            parse_vui(&mut r).unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         Ok(Sps {
             profile_idc,
             level_idc,
@@ -398,14 +432,24 @@ fn parse_scaling_matrix(
     out4: &mut [[u8; 16]; 6],
     out8: &mut [[u8; 64]; 6],
 ) -> Result<()> {
-    use crate::transform::{DEFAULT_4X4_INTER, DEFAULT_4X4_INTRA, DEFAULT_8X8_INTER, DEFAULT_8X8_INTRA};
+    use crate::transform::{
+        DEFAULT_4X4_INTER, DEFAULT_4X4_INTRA, DEFAULT_8X8_INTER, DEFAULT_8X8_INTRA,
+    };
     for i in 0..12 {
         let present = if i < count { r.flag()? } else { false };
         if i < 6 {
-            let default = if i < 3 { DEFAULT_4X4_INTRA } else { DEFAULT_4X4_INTER };
+            let default = if i < 3 {
+                DEFAULT_4X4_INTRA
+            } else {
+                DEFAULT_4X4_INTER
+            };
             if present {
                 let mut l = [0u8; 16];
-                out4[i] = if parse_scaling_list(r, &mut l)? { l } else { default };
+                out4[i] = if parse_scaling_list(r, &mut l)? {
+                    l
+                } else {
+                    default
+                };
             } else {
                 out4[i] = match (i, seq) {
                     (0 | 3, None) => default,
@@ -415,10 +459,18 @@ fn parse_scaling_matrix(
             }
         } else {
             let k = i - 6; // 0 IntraY, 1 InterY, 2 IntraCb, 3 InterCb, 4 IntraCr, 5 InterCr
-            let default = if k % 2 == 0 { DEFAULT_8X8_INTRA } else { DEFAULT_8X8_INTER };
+            let default = if k % 2 == 0 {
+                DEFAULT_8X8_INTRA
+            } else {
+                DEFAULT_8X8_INTER
+            };
             if present {
                 let mut l = [0u8; 64];
-                out8[k] = if parse_scaling_list(r, &mut l)? { l } else { default };
+                out8[k] = if parse_scaling_list(r, &mut l)? {
+                    l
+                } else {
+                    default
+                };
             } else {
                 out8[k] = match (k, seq) {
                     (0 | 1, None) => default,
@@ -477,7 +529,9 @@ impl Pps {
         let bottom = r.flag()?;
         let num_slice_groups_minus1 = r.ue()?;
         if num_slice_groups_minus1 > 0 {
-            return Err(Error::Unsupported("FMO slice groups (num_slice_groups_minus1 > 0)"));
+            return Err(Error::Unsupported(
+                "FMO slice groups (num_slice_groups_minus1 > 0)",
+            ));
         }
         let l0 = r.ue()?;
         let l1 = r.ue()?;
@@ -487,13 +541,19 @@ impl Pps {
         let pic_init_qs = r.se()?;
         let chroma_qp_off = r.se()?;
         if !(-26..=25).contains(&pic_init_qp) || !(-26..=25).contains(&pic_init_qs) {
-            return Err(Error::InvalidParameterSet("pic_init_qp/qs_minus26 out of range"));
+            return Err(Error::InvalidParameterSet(
+                "pic_init_qp/qs_minus26 out of range",
+            ));
         }
         if !(-12..=12).contains(&chroma_qp_off) {
-            return Err(Error::InvalidParameterSet("chroma_qp_index_offset out of range"));
+            return Err(Error::InvalidParameterSet(
+                "chroma_qp_index_offset out of range",
+            ));
         }
         if l0 > 31 || l1 > 31 {
-            return Err(Error::InvalidParameterSet("num_ref_idx_default_active_minus1 > 31"));
+            return Err(Error::InvalidParameterSet(
+                "num_ref_idx_default_active_minus1 > 31",
+            ));
         }
         if weighted_bipred_idc > 2 {
             return Err(Error::InvalidParameterSet("weighted_bipred_idc > 2"));
@@ -518,18 +578,28 @@ impl Pps {
                 let chroma_format_idc = sps.map(|s| s.chroma_format_idc).unwrap_or(1);
                 let count = 6 + if chroma_format_idc != 3 { 2 } else { 6 } * t8 as usize;
                 let seq = match sps {
-                    Some(s) if s.seq_scaling_matrix_present_flag => Some((&s.scaling4, &s.scaling8)),
+                    Some(s) if s.seq_scaling_matrix_present_flag => {
+                        Some((&s.scaling4, &s.scaling8))
+                    }
                     _ => None,
                 };
                 let (s4, s8) = match seq {
                     Some((a, b)) => (*a, *b),
                     None => ([[16u8; 16]; 6], [[16u8; 64]; 6]),
                 };
-                parse_scaling_matrix(&mut r, count, seq.map(|_| (&s4, &s8)), &mut scaling4, &mut scaling8)?;
+                parse_scaling_matrix(
+                    &mut r,
+                    count,
+                    seq.map(|_| (&s4, &s8)),
+                    &mut scaling4,
+                    &mut scaling8,
+                )?;
             }
             second = r.se()?;
             if !(-12..=12).contains(&second) {
-                return Err(Error::InvalidParameterSet("second_chroma_qp_index_offset out of range"));
+                return Err(Error::InvalidParameterSet(
+                    "second_chroma_qp_index_offset out of range",
+                ));
             }
         }
         Ok(Pps {
@@ -584,7 +654,10 @@ mod tests {
 
     impl BitWriter {
         fn new() -> Self {
-            BitWriter { bytes: Vec::new(), nbits: 0 }
+            BitWriter {
+                bytes: Vec::new(),
+                nbits: 0,
+            }
         }
         fn bit(&mut self, b: u32) {
             if self.nbits % 8 == 0 {
@@ -637,11 +710,31 @@ mod tests {
     }
 
     /// Baseline-profile SPS NAL with the given dimension/POC fields.
-    fn crafted_sps(profile: u8, log2_poc_lsb_minus4: u32, width_minus1: u32, height_minus1: u32, bd_luma_minus8: u32) -> Vec<u8> {
-        crafted_sps_fmo(profile, log2_poc_lsb_minus4, width_minus1, height_minus1, bd_luma_minus8, true)
+    fn crafted_sps(
+        profile: u8,
+        log2_poc_lsb_minus4: u32,
+        width_minus1: u32,
+        height_minus1: u32,
+        bd_luma_minus8: u32,
+    ) -> Vec<u8> {
+        crafted_sps_fmo(
+            profile,
+            log2_poc_lsb_minus4,
+            width_minus1,
+            height_minus1,
+            bd_luma_minus8,
+            true,
+        )
     }
 
-    fn crafted_sps_fmo(profile: u8, log2_poc_lsb_minus4: u32, width_minus1: u32, height_minus1: u32, bd_luma_minus8: u32, frame_mbs_only: bool) -> Vec<u8> {
+    fn crafted_sps_fmo(
+        profile: u8,
+        log2_poc_lsb_minus4: u32,
+        width_minus1: u32,
+        height_minus1: u32,
+        bd_luma_minus8: u32,
+        frame_mbs_only: bool,
+    ) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.bits(profile as u32, 8);
         w.bits(0xe0, 8);
@@ -699,13 +792,19 @@ mod tests {
         // 1024 x 1024 map units would pass a map-unit cap but is a
         // 1024 x 2048 MB frame when frame_mbs_only_flag = 0.
         let nal = crafted_sps_fmo(66, 0, 1023, 1023, 0, false);
-        assert!(matches!(Sps::parse_nal(&nal), Err(Error::InvalidParameterSet(_))));
+        assert!(matches!(
+            Sps::parse_nal(&nal),
+            Err(Error::InvalidParameterSet(_))
+        ));
         // At the boundary: 512 x 1024 map units = 512 x 2048 = 2^20 MBs.
         let nal = crafted_sps_fmo(66, 0, 511, 1023, 0, false);
         let sps = Sps::parse_nal(&nal).expect("2^20 macroblocks is allowed");
         assert_eq!(sps.frame_height_mbs(), 2048);
         let nal = crafted_sps_fmo(66, 0, 3, 4096, 0, false);
-        assert!(Sps::parse_nal(&nal).is_err(), "8194 MB rows exceed the height cap");
+        assert!(
+            Sps::parse_nal(&nal).is_err(),
+            "8194 MB rows exceed the height cap"
+        );
     }
 
     #[test]

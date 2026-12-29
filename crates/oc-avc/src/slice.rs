@@ -69,7 +69,11 @@ struct Sub {
 }
 
 impl Sub {
-    const DIRECT: Sub = Sub { w: 4, h: 4, pred: Pred::Direct };
+    const DIRECT: Sub = Sub {
+        w: 4,
+        h: 4,
+        pred: Pred::Direct,
+    };
     fn count(&self) -> usize {
         (8 / self.w) * (8 / self.h)
     }
@@ -79,30 +83,39 @@ impl Sub {
 enum Kind {
     I4x4,
     I8x8,
-    I16 { mode: u8 },
+    I16 {
+        mode: u8,
+    },
     Pcm,
     PSkip,
     BSkip,
     /// 16x16 / 16x8 / 8x16 inter, and B_Direct_16x16 (both preds Direct).
-    Inter { shape: Shape, pred: [Pred; 2] },
+    Inter {
+        shape: Shape,
+        pred: [Pred; 2],
+    },
     /// P_8x8, P_8x8ref0 (`ref0`), B_8x8.
-    Sub8x8 { ref0: bool },
+    Sub8x8 {
+        ref0: bool,
+    },
 }
 
 const CBP_INTRA: [u8; 48] = [
-    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1, 2, 4, 8,
-    17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
+    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28,
+    35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
 ];
 const CBP_INTER: [u8; 48] = [
-    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46, 17, 18,
-    20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
+    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 const CBP_INTRA_MONO: [u8; 16] = [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9];
 const CBP_INTER_MONO: [u8; 16] = [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9];
 
 /// Table 8-15: QPC as a function of qPI (0..=51).
 pub fn chroma_qp(qpi: i32) -> i32 {
-    const T: [i32; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39];
+    const T: [i32; 22] = [
+        29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+    ];
     let q = qpi.clamp(0, 51);
     if q < 30 {
         q
@@ -113,12 +126,13 @@ pub fn chroma_qp(qpi: i32) -> i32 {
 
 /// Significance / last context increments for 8x8 frame blocks (Table 9-43).
 const SIG8: [u8; 63] = [
-    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7, 7, 6, 11, 12, 13, 11, 6, 7, 8,
-    9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10, 12,
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
 ];
 const LAST8: [u8; 63] = [
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4,
-    4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
 ];
 
 /// Parsed macroblock syntax (everything needed for reconstruction
@@ -197,7 +211,11 @@ struct NbMotion {
     mv: [i32; 2],
 }
 
-const NB_NONE: NbMotion = NbMotion { avail: false, ref_idx: -1, mv: [0, 0] };
+const NB_NONE: NbMotion = NbMotion {
+    avail: false,
+    ref_idx: -1,
+    mv: [0, 0],
+};
 
 enum Ent<'b> {
     Cavlc(BitReader<'b>),
@@ -229,27 +247,63 @@ pub struct SliceDecoder<'a> {
 }
 
 impl<'a> SliceDecoder<'a> {
-    pub fn new(cur: &'a mut CurrentPicture, sh: &'a SliceHeader, sps: Sps, pps: Pps, slice_num: u32, refs: [Vec<RefPic>; 2]) -> Result<SliceDecoder<'a>> {
+    pub fn new(
+        cur: &'a mut CurrentPicture,
+        sh: &'a SliceHeader,
+        sps: Sps,
+        pps: Pps,
+        slice_num: u32,
+        refs: [Vec<RefPic>; 2],
+    ) -> Result<SliceDecoder<'a>> {
         if sps.chroma_format_idc > 1 {
             return Err(Error::Unsupported("chroma_format_idc 2/3 (4:2:2 / 4:4:4)"));
         }
-        let (lists4, lists8) = if pps.pic_scaling_list_present_flag { (pps.scaling4, pps.scaling8) } else { (sps.scaling4, sps.scaling8) };
+        let (lists4, lists8) = if pps.pic_scaling_list_present_flag {
+            (pps.scaling4, pps.scaling8)
+        } else {
+            (sps.scaling4, sps.scaling8)
+        };
         let ls = LevelScale::new(&lists4, &lists8);
         let slice_type = sh.slice_type;
-        let explicit = (slice_type == 0 && pps.weighted_pred_flag) || (slice_type == 1 && pps.weighted_bipred_idc == 1);
+        let explicit = (slice_type == 0 && pps.weighted_pred_flag)
+            || (slice_type == 1 && pps.weighted_bipred_idc == 1);
         let implicit = slice_type == 1 && pps.weighted_bipred_idc == 2;
         let mut weights: [Vec<[Weight; 3]>; 2] = [Vec::new(), Vec::new()];
         if explicit {
             for list in 0..2 {
-                let table = if list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
+                let table = if list == 0 {
+                    &sh.pred_weight_l0
+                } else {
+                    &sh.pred_weight_l1
+                };
                 for w in table {
                     let ld = sh.luma_log2_weight_denom;
                     let cd = sh.chroma_log2_weight_denom;
-                    let luma = if w.luma_flag { Weight { w: w.luma_weight, o: w.luma_offset, log_wd: ld } } else { Weight { w: 1 << ld, o: 0, log_wd: ld } };
-                    let mut c = [Weight { w: 1 << cd, o: 0, log_wd: cd }; 2];
+                    let luma = if w.luma_flag {
+                        Weight {
+                            w: w.luma_weight,
+                            o: w.luma_offset,
+                            log_wd: ld,
+                        }
+                    } else {
+                        Weight {
+                            w: 1 << ld,
+                            o: 0,
+                            log_wd: ld,
+                        }
+                    };
+                    let mut c = [Weight {
+                        w: 1 << cd,
+                        o: 0,
+                        log_wd: cd,
+                    }; 2];
                     if w.chroma_flag {
                         for k in 0..2 {
-                            c[k] = Weight { w: w.chroma_weight[k], o: w.chroma_offset[k], log_wd: cd };
+                            c[k] = Weight {
+                                w: w.chroma_weight[k],
+                                o: w.chroma_offset[k],
+                                log_wd: cd,
+                            };
                         }
                     }
                     weights[list].push([luma, c[0], c[1]]);
@@ -262,8 +316,13 @@ impl<'a> SliceDecoder<'a> {
         if !(0..=51).contains(&qp) {
             return Err(Error::Invalid("SliceQPY out of range"));
         }
-        if sps.chroma_format_idc != cur.sps.chroma_format_idc || sps.width_mbs() != cur.width_mbs || sps.frame_height_mbs() != cur.height_mbs {
-            return Err(Error::Invalid("slice parameter sets do not match the current picture"));
+        if sps.chroma_format_idc != cur.sps.chroma_format_idc
+            || sps.width_mbs() != cur.width_mbs
+            || sps.frame_height_mbs() != cur.height_mbs
+        {
+            return Err(Error::Invalid(
+                "slice parameter sets do not match the current picture",
+            ));
         }
         let chroma = sps.chroma_format_idc == 1;
         Ok(SliceDecoder {
@@ -299,7 +358,11 @@ impl<'a> SliceDecoder<'a> {
         }
         if self.pps.entropy_coding_mode_flag {
             let pos = bit_pos.div_ceil(8) * 8;
-            let col = if self.slice_type == 2 { 0 } else { self.sh.cabac_init_idc as usize + 1 };
+            let col = if self.slice_type == 2 {
+                0
+            } else {
+                self.sh.cabac_init_idc as usize + 1
+            };
             if col > 3 {
                 return Err(Error::Invalid("cabac_init_idc > 2"));
             }
@@ -310,7 +373,9 @@ impl<'a> SliceDecoder<'a> {
                 }
                 self.set_mb(addr);
                 let skip = if self.slice_type != 2 {
-                    let Ent::Cabac(c) = &mut ent else { unreachable!() };
+                    let Ent::Cabac(c) = &mut ent else {
+                        unreachable!()
+                    };
                     self.cabac_skip_flag(c)
                 } else {
                     false
@@ -320,7 +385,9 @@ impl<'a> SliceDecoder<'a> {
                 } else {
                     self.decode_mb(&mut ent)?;
                 }
-                let Ent::Cabac(c) = &mut ent else { unreachable!() };
+                let Ent::Cabac(c) = &mut ent else {
+                    unreachable!()
+                };
                 if c.terminate() == 1 {
                     break;
                 }
@@ -336,7 +403,9 @@ impl<'a> SliceDecoder<'a> {
             loop {
                 let mut more = true;
                 if self.slice_type != 2 {
-                    let Ent::Cavlc(r) = &mut ent else { unreachable!() };
+                    let Ent::Cavlc(r) = &mut ent else {
+                        unreachable!()
+                    };
                     let run = r.ue()? as usize;
                     for _ in 0..run {
                         if addr >= total {
@@ -450,7 +519,13 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn decode_skip(&mut self) -> Result<()> {
-        let mut info = MbInfo { slice: self.slice_num, skip: true, qp: self.qp as i8, qpc: self.qpc_pair(self.qp), ..MbInfo::default() };
+        let mut info = MbInfo {
+            slice: self.slice_num,
+            skip: true,
+            qp: self.qp as i8,
+            qpc: self.qpc_pair(self.qp),
+            ..MbInfo::default()
+        };
         self.mb.clear();
         if self.slice_type == 1 {
             self.mb.kind = Kind::BSkip;
@@ -467,7 +542,10 @@ impl<'a> SliceDecoder<'a> {
 
     fn decode_mb(&mut self, ent: &mut Ent) -> Result<()> {
         self.mb.clear();
-        let mut info = MbInfo { slice: self.slice_num, ..MbInfo::default() };
+        let mut info = MbInfo {
+            slice: self.slice_num,
+            ..MbInfo::default()
+        };
         match ent {
             Ent::Cavlc(r) => self.parse_cavlc(r, &mut info)?,
             Ent::Cabac(c) => self.parse_cabac(c, &mut info)?,
@@ -535,7 +613,9 @@ impl<'a> SliceDecoder<'a> {
             }
             1..=24 => {
                 let v = t - 1;
-                self.mb.kind = Kind::I16 { mode: (v % 4) as u8 };
+                self.mb.kind = Kind::I16 {
+                    mode: (v % 4) as u8,
+                };
                 info.intra16 = true;
                 info.cbp = (((v / 4) % 3) << 4) as u8 | if t >= 13 { 15 } else { 0 };
             }
@@ -550,9 +630,18 @@ impl<'a> SliceDecoder<'a> {
 
     fn set_p_type(&mut self, t: u32) -> Result<()> {
         self.mb.kind = match t {
-            0 => Kind::Inter { shape: Shape::S16x16, pred: [Pred::L0, Pred::L0] },
-            1 => Kind::Inter { shape: Shape::S16x8, pred: [Pred::L0, Pred::L0] },
-            2 => Kind::Inter { shape: Shape::S8x16, pred: [Pred::L0, Pred::L0] },
+            0 => Kind::Inter {
+                shape: Shape::S16x16,
+                pred: [Pred::L0, Pred::L0],
+            },
+            1 => Kind::Inter {
+                shape: Shape::S16x8,
+                pred: [Pred::L0, Pred::L0],
+            },
+            2 => Kind::Inter {
+                shape: Shape::S8x16,
+                pred: [Pred::L0, Pred::L0],
+            },
             3 => Kind::Sub8x8 { ref0: false },
             4 => Kind::Sub8x8 { ref0: true },
             _ => return Err(Error::Invalid("P mb_type out of range")),
@@ -562,16 +651,45 @@ impl<'a> SliceDecoder<'a> {
 
     fn set_b_type(&mut self, t: u32, info: &mut MbInfo) -> Result<()> {
         use Pred::*;
-        const PAIRS: [[Pred; 2]; 9] = [[L0, L0], [L1, L1], [L0, L1], [L1, L0], [L0, Bi], [L1, Bi], [Bi, L0], [Bi, L1], [Bi, Bi]];
+        const PAIRS: [[Pred; 2]; 9] = [
+            [L0, L0],
+            [L1, L1],
+            [L0, L1],
+            [L1, L0],
+            [L0, Bi],
+            [L1, Bi],
+            [Bi, L0],
+            [Bi, L1],
+            [Bi, Bi],
+        ];
         self.mb.kind = match t {
             0 => {
                 info.direct16 = true;
-                Kind::Inter { shape: Shape::S16x16, pred: [Direct, Direct] }
+                Kind::Inter {
+                    shape: Shape::S16x16,
+                    pred: [Direct, Direct],
+                }
             }
-            1 => Kind::Inter { shape: Shape::S16x16, pred: [L0, L0] },
-            2 => Kind::Inter { shape: Shape::S16x16, pred: [L1, L1] },
-            3 => Kind::Inter { shape: Shape::S16x16, pred: [Bi, Bi] },
-            4..=21 => Kind::Inter { shape: if t % 2 == 0 { Shape::S16x8 } else { Shape::S8x16 }, pred: PAIRS[((t - 4) / 2) as usize] },
+            1 => Kind::Inter {
+                shape: Shape::S16x16,
+                pred: [L0, L0],
+            },
+            2 => Kind::Inter {
+                shape: Shape::S16x16,
+                pred: [L1, L1],
+            },
+            3 => Kind::Inter {
+                shape: Shape::S16x16,
+                pred: [Bi, Bi],
+            },
+            4..=21 => Kind::Inter {
+                shape: if t % 2 == 0 {
+                    Shape::S16x8
+                } else {
+                    Shape::S8x16
+                },
+                pred: PAIRS[((t - 4) / 2) as usize],
+            },
             22 => Kind::Sub8x8 { ref0: false },
             _ => return Err(Error::Invalid("B mb_type out of range")),
         };
@@ -581,17 +699,48 @@ impl<'a> SliceDecoder<'a> {
     fn sub_type(&self, t: u32) -> Result<Sub> {
         if self.slice_type == 0 {
             Ok(match t {
-                0 => Sub { w: 8, h: 8, pred: Pred::L0 },
-                1 => Sub { w: 8, h: 4, pred: Pred::L0 },
-                2 => Sub { w: 4, h: 8, pred: Pred::L0 },
-                3 => Sub { w: 4, h: 4, pred: Pred::L0 },
+                0 => Sub {
+                    w: 8,
+                    h: 8,
+                    pred: Pred::L0,
+                },
+                1 => Sub {
+                    w: 8,
+                    h: 4,
+                    pred: Pred::L0,
+                },
+                2 => Sub {
+                    w: 4,
+                    h: 8,
+                    pred: Pred::L0,
+                },
+                3 => Sub {
+                    w: 4,
+                    h: 4,
+                    pred: Pred::L0,
+                },
                 _ => return Err(Error::Invalid("P sub_mb_type out of range")),
             })
         } else {
             use Pred::*;
-            const T: [(usize, usize, Pred); 13] =
-                [(4, 4, Direct), (8, 8, L0), (8, 8, L1), (8, 8, Bi), (8, 4, L0), (4, 8, L0), (8, 4, L1), (4, 8, L1), (8, 4, Bi), (4, 8, Bi), (4, 4, L0), (4, 4, L1), (4, 4, Bi)];
-            let &(w, h, pred) = T.get(t as usize).ok_or(Error::Invalid("B sub_mb_type out of range"))?;
+            const T: [(usize, usize, Pred); 13] = [
+                (4, 4, Direct),
+                (8, 8, L0),
+                (8, 8, L1),
+                (8, 8, Bi),
+                (8, 4, L0),
+                (4, 8, L0),
+                (8, 4, L1),
+                (4, 8, L1),
+                (8, 4, Bi),
+                (4, 8, Bi),
+                (4, 4, L0),
+                (4, 4, L1),
+                (4, 4, Bi),
+            ];
+            let &(w, h, pred) = T
+                .get(t as usize)
+                .ok_or(Error::Invalid("B sub_mb_type out of range"))?;
             Ok(Sub { w, h, pred })
         }
     }
@@ -599,9 +748,20 @@ impl<'a> SliceDecoder<'a> {
     /// Number of mb partitions and the prediction mode of each.
     fn parts(&self) -> (usize, [Pred; 4]) {
         match self.mb.kind {
-            Kind::Inter { shape: Shape::S16x16, pred } => (1, [pred[0]; 4]),
+            Kind::Inter {
+                shape: Shape::S16x16,
+                pred,
+            } => (1, [pred[0]; 4]),
             Kind::Inter { pred, .. } => (2, [pred[0], pred[1], pred[1], pred[1]]),
-            Kind::Sub8x8 { .. } => (4, [self.mb.subs[0].pred, self.mb.subs[1].pred, self.mb.subs[2].pred, self.mb.subs[3].pred]),
+            Kind::Sub8x8 { .. } => (
+                4,
+                [
+                    self.mb.subs[0].pred,
+                    self.mb.subs[1].pred,
+                    self.mb.subs[2].pred,
+                    self.mb.subs[3].pred,
+                ],
+            ),
             _ => (0, [Pred::Direct; 4]),
         }
     }
@@ -609,8 +769,14 @@ impl<'a> SliceDecoder<'a> {
     /// Partition rectangle (x, y, w, h) inside the macroblock.
     fn part_rect(&self, p: usize) -> (usize, usize, usize, usize) {
         match self.mb.kind {
-            Kind::Inter { shape: Shape::S16x8, .. } => (0, 8 * p, 16, 8),
-            Kind::Inter { shape: Shape::S8x16, .. } => (8 * p, 0, 8, 16),
+            Kind::Inter {
+                shape: Shape::S16x8,
+                ..
+            } => (0, 8 * p, 16, 8),
+            Kind::Inter {
+                shape: Shape::S8x16,
+                ..
+            } => (8 * p, 0, 8, 16),
             Kind::Inter { .. } => (0, 0, 16, 16),
             _ => (8 * (p % 2), 8 * (p / 2), 8, 8),
         }
@@ -620,15 +786,30 @@ impl<'a> SliceDecoder<'a> {
         let (px, py, _, _) = self.part_rect(p);
         let sub = self.mb.subs[p];
         let per_row = 8 / sub.w;
-        (px + (s % per_row) * sub.w, py + (s / per_row) * sub.h, sub.w, sub.h)
+        (
+            px + (s % per_row) * sub.w,
+            py + (s / per_row) * sub.h,
+            sub.w,
+            sub.h,
+        )
     }
 
     fn no_sub_lt_8x8(&self) -> bool {
-        self.mb.subs.iter().all(|s| if s.pred == Pred::Direct { self.sps.direct_8x8_inference_flag } else { s.w == 8 && s.h == 8 })
+        self.mb.subs.iter().all(|s| {
+            if s.pred == Pred::Direct {
+                self.sps.direct_8x8_inference_flag
+            } else {
+                s.w == 8 && s.h == 8
+            }
+        })
     }
 
     fn num_ref(&self, list: usize) -> usize {
-        let n = if list == 0 { self.sh.num_ref_idx_l0_active_minus1 } else { self.sh.num_ref_idx_l1_active_minus1 };
+        let n = if list == 0 {
+            self.sh.num_ref_idx_l0_active_minus1
+        } else {
+            self.sh.num_ref_idx_l1_active_minus1
+        };
         n as usize + 1
     }
 
@@ -676,7 +857,11 @@ impl<'a> SliceDecoder<'a> {
                     let s = self.mb.subs[p];
                     if s.pred.uses(list) {
                         let n = self.num_ref(list);
-                        let v = if n > 1 && !ref0 { vlc::te(r, n as u32 - 1)? } else { 0 };
+                        let v = if n > 1 && !ref0 {
+                            vlc::te(r, n as u32 - 1)?
+                        } else {
+                            0
+                        };
                         if v as usize >= n {
                             return Err(Error::Invalid("ref_idx out of range"));
                         }
@@ -707,9 +892,21 @@ impl<'a> SliceDecoder<'a> {
             let code = r.ue()? as usize;
             let intra = info.intra;
             let cbp = if self.chroma {
-                *(if intra { &CBP_INTRA[..] } else { &CBP_INTER[..] }).get(code).ok_or(Error::Invalid("coded_block_pattern out of range"))?
+                *(if intra {
+                    &CBP_INTRA[..]
+                } else {
+                    &CBP_INTER[..]
+                })
+                .get(code)
+                .ok_or(Error::Invalid("coded_block_pattern out of range"))?
             } else {
-                *(if intra { &CBP_INTRA_MONO[..] } else { &CBP_INTER_MONO[..] }).get(code).ok_or(Error::Invalid("coded_block_pattern out of range"))?
+                *(if intra {
+                    &CBP_INTRA_MONO[..]
+                } else {
+                    &CBP_INTER_MONO[..]
+                })
+                .get(code)
+                .ok_or(Error::Invalid("coded_block_pattern out of range"))?
             };
             info.cbp = cbp;
             if cbp & 15 != 0 && self.transform8_allowed(info) && r.bit()? == 1 {
@@ -729,7 +926,10 @@ impl<'a> SliceDecoder<'a> {
             && !info.intra
             && match self.mb.kind {
                 Kind::Sub8x8 { .. } => self.no_sub_lt_8x8(),
-                Kind::Inter { pred: [Pred::Direct, _], .. } => self.sps.direct_8x8_inference_flag,
+                Kind::Inter {
+                    pred: [Pred::Direct, _],
+                    ..
+                } => self.sps.direct_8x8_inference_flag,
                 _ => true,
             }
     }
@@ -753,7 +953,11 @@ impl<'a> SliceDecoder<'a> {
                     for p in 0..n {
                         if preds[p].uses(list) {
                             let nr = self.num_ref(list);
-                            let v = if nr > 1 { vlc::te(r, nr as u32 - 1)? } else { 0 };
+                            let v = if nr > 1 {
+                                vlc::te(r, nr as u32 - 1)?
+                            } else {
+                                0
+                            };
                             if v as usize >= nr {
                                 return Err(Error::Invalid("ref_idx out of range"));
                             }
@@ -822,8 +1026,16 @@ impl<'a> SliceDecoder<'a> {
                 m.nz_c[comp][b] as i32
             })
         };
-        let a = if bx > 0 { get(Some(Nb::Cur), by * 2) } else { get(self.mb_a().map(Nb::At), by * 2 + 1) };
-        let b = if by > 0 { get(Some(Nb::Cur), bx) } else { get(self.mb_b().map(Nb::At), 2 + bx) };
+        let a = if bx > 0 {
+            get(Some(Nb::Cur), by * 2)
+        } else {
+            get(self.mb_a().map(Nb::At), by * 2 + 1)
+        };
+        let b = if by > 0 {
+            get(Some(Nb::Cur), bx)
+        } else {
+            get(self.mb_b().map(Nb::At), 2 + bx)
+        };
         match (a, b) {
             (Some(a), Some(b)) => (a + b + 1) >> 1,
             (Some(a), None) => a,
@@ -897,7 +1109,8 @@ impl<'a> SliceDecoder<'a> {
     // ------------------------------------------------------------------
 
     fn cabac_skip_flag(&self, c: &mut Cabac) -> bool {
-        let cond = |a: Option<usize>| a.map(|a| !self.cur.mb_infos[a].skip).unwrap_or(false) as usize;
+        let cond =
+            |a: Option<usize>| a.map(|a| !self.cur.mb_infos[a].skip).unwrap_or(false) as usize;
         let inc = cond(self.mb_a()) + cond(self.mb_b());
         let base = if self.slice_type == 1 { 24 } else { 11 };
         c.decision(base + inc) == 1
@@ -906,7 +1119,9 @@ impl<'a> SliceDecoder<'a> {
     fn cabac_mb_type_i(&self, c: &mut Cabac, prefix_ctx: bool, off: usize) -> u32 {
         if prefix_ctx {
             // I slice: ctxIdxOffset 3.
-            let cond = |a: Option<usize>| a.map(|a| !self.cur.mb_infos[a].intra_nxn).unwrap_or(false) as usize;
+            let cond = |a: Option<usize>| {
+                a.map(|a| !self.cur.mb_infos[a].intra_nxn).unwrap_or(false) as usize
+            };
             let inc = cond(self.mb_a()) + cond(self.mb_b());
             if c.decision(3 + inc) == 0 {
                 return 0;
@@ -916,7 +1131,11 @@ impl<'a> SliceDecoder<'a> {
             }
             let luma = c.decision(3 + 3);
             let chroma_nz = c.decision(3 + 4);
-            let chroma = if chroma_nz == 1 { 1 + c.decision(3 + 5) } else { 0 };
+            let chroma = if chroma_nz == 1 {
+                1 + c.decision(3 + 5)
+            } else {
+                0
+            };
             let hi = c.decision(3 + 6);
             let lo = c.decision(3 + 7);
             1 + (hi * 2 + lo) + 4 * chroma + 12 * luma
@@ -929,7 +1148,11 @@ impl<'a> SliceDecoder<'a> {
             }
             let luma = c.decision(off + 1);
             let chroma_nz = c.decision(off + 2);
-            let chroma = if chroma_nz == 1 { 1 + c.decision(off + 2) } else { 0 };
+            let chroma = if chroma_nz == 1 {
+                1 + c.decision(off + 2)
+            } else {
+                0
+            };
             let hi = c.decision(off + 3);
             let lo = c.decision(off + 3);
             1 + (hi * 2 + lo) + 4 * chroma + 12 * luma
@@ -948,7 +1171,11 @@ impl<'a> SliceDecoder<'a> {
                     return self.set_intra_type(t, info);
                 }
                 let t = if c.decision(15) == 0 {
-                    if c.decision(16) == 0 { 0 } else { 3 }
+                    if c.decision(16) == 0 {
+                        0
+                    } else {
+                        3
+                    }
                 } else if c.decision(17) == 1 {
                     1
                 } else {
@@ -957,7 +1184,9 @@ impl<'a> SliceDecoder<'a> {
                 self.set_p_type(t)
             }
             _ => {
-                let cond = |a: Option<usize>| a.map(|a| !self.cur.mb_infos[a].direct16).unwrap_or(false) as usize;
+                let cond = |a: Option<usize>| {
+                    a.map(|a| !self.cur.mb_infos[a].direct16).unwrap_or(false) as usize
+                };
                 let inc = cond(self.mb_a()) + cond(self.mb_b());
                 if c.decision(27 + inc) == 0 {
                     return self.set_b_type(0, info);
@@ -1031,7 +1260,14 @@ impl<'a> SliceDecoder<'a> {
         self.sub_type(t)
     }
 
-    fn cabac_ref_idx(&self, c: &mut Cabac, info: &MbInfo, list: usize, x: usize, y: usize) -> Result<i8> {
+    fn cabac_ref_idx(
+        &self,
+        c: &mut Cabac,
+        info: &MbInfo,
+        list: usize,
+        x: usize,
+        y: usize,
+    ) -> Result<i8> {
         let cond = |dx: i32, dy: i32| -> usize {
             match self.loc(x as i32 + dx, y as i32 + dy) {
                 Some((nb, xw, yw)) => {
@@ -1062,7 +1298,15 @@ impl<'a> SliceDecoder<'a> {
         Ok(v)
     }
 
-    fn cabac_mvd(&self, c: &mut Cabac, info: &MbInfo, list: usize, comp: usize, x: usize, y: usize) -> Result<i32> {
+    fn cabac_mvd(
+        &self,
+        c: &mut Cabac,
+        info: &MbInfo,
+        list: usize,
+        comp: usize,
+        x: usize,
+        y: usize,
+    ) -> Result<i32> {
         let absn = |dx: i32, dy: i32| -> u32 {
             match self.loc(x as i32 + dx, y as i32 + dy) {
                 Some((nb, xw, yw)) => {
@@ -1164,7 +1408,8 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn cabac_transform8(&self, c: &mut Cabac) -> bool {
-        let cond = |a: Option<usize>| a.map(|a| self.cur.mb_infos[a].transform8).unwrap_or(false) as usize;
+        let cond =
+            |a: Option<usize>| a.map(|a| self.cur.mb_infos[a].transform8).unwrap_or(false) as usize;
         c.decision(399 + cond(self.mb_a()) + cond(self.mb_b())) == 1
     }
 
@@ -1195,7 +1440,11 @@ impl<'a> SliceDecoder<'a> {
                     if s.pred.uses(list) {
                         let n = self.num_ref(list);
                         let (x, y) = (8 * (p % 2), 8 * (p / 2));
-                        let v = if n > 1 { self.cabac_ref_idx(c, info, list, x, y)? } else { 0 };
+                        let v = if n > 1 {
+                            self.cabac_ref_idx(c, info, list, x, y)?
+                        } else {
+                            0
+                        };
                         if v as usize >= n {
                             return Err(Error::Invalid("ref_idx out of range"));
                         }
@@ -1245,7 +1494,11 @@ impl<'a> SliceDecoder<'a> {
                             if preds[p].uses(list) {
                                 let nr = self.num_ref(list);
                                 let (x, y, w, h) = self.part_rect(p);
-                                let v = if nr > 1 { self.cabac_ref_idx(c, info, list, x, y)? } else { 0 };
+                                let v = if nr > 1 {
+                                    self.cabac_ref_idx(c, info, list, x, y)?
+                                } else {
+                                    0
+                                };
                                 if v as usize >= nr {
                                     return Err(Error::Invalid("ref_idx out of range"));
                                 }
@@ -1296,7 +1549,11 @@ impl<'a> SliceDecoder<'a> {
                     }
                 }
             }
-            self.mb.qp_delta = if k % 2 == 1 { k.div_ceil(2) as i32 } else { -((k / 2) as i32) };
+            self.mb.qp_delta = if k % 2 == 1 {
+                k.div_ceil(2) as i32
+            } else {
+                -((k / 2) as i32)
+            };
             self.mb.coeffs_dirty = true;
             self.residual_cabac(c, info)?;
         }
@@ -1331,7 +1588,12 @@ impl<'a> SliceDecoder<'a> {
     }
 
     /// coded_block_flag ctxIdxInc condition for a neighbour (9.3.3.1.1.9).
-    fn cbf_cond(&self, info: &MbInfo, nb: Option<Nb>, f: impl Fn(&MbInfo) -> Option<bool>) -> usize {
+    fn cbf_cond(
+        &self,
+        info: &MbInfo,
+        nb: Option<Nb>,
+        f: impl Fn(&MbInfo) -> Option<bool>,
+    ) -> usize {
         match nb {
             None => info.intra as usize,
             Some(nb) => {
@@ -1349,7 +1611,16 @@ impl<'a> SliceDecoder<'a> {
 
     /// residual_block_cabac (7.3.5.3.3). Returns true when coded.
     #[allow(clippy::too_many_arguments)]
-    fn cabac_block(c: &mut Cabac, cat: usize, cbf_inc: Option<usize>, max: usize, levels: &mut [i32], sig_base: usize, last_base: usize, abs_base: usize) -> Result<bool> {
+    fn cabac_block(
+        c: &mut Cabac,
+        cat: usize,
+        cbf_inc: Option<usize>,
+        max: usize,
+        levels: &mut [i32],
+        sig_base: usize,
+        last_base: usize,
+        abs_base: usize,
+    ) -> Result<bool> {
         const CBF_OFF: [usize; 5] = [0, 4, 8, 12, 16];
         if let Some(inc) = cbf_inc {
             if c.decision(85 + CBF_OFF[cat] + inc) == 0 {
@@ -1422,8 +1693,20 @@ impl<'a> SliceDecoder<'a> {
         const ABS_OFF: [usize; 5] = [0, 10, 20, 30, 39];
         let mut levels = [0i32; 64];
         if info.intra16 {
-            let a = self.cbf_cond(info, self.mb_a().map(Nb::At), |m| if m.intra16 { Some(m.cbf_dc & 1 != 0) } else { None });
-            let b = self.cbf_cond(info, self.mb_b().map(Nb::At), |m| if m.intra16 { Some(m.cbf_dc & 1 != 0) } else { None });
+            let a = self.cbf_cond(info, self.mb_a().map(Nb::At), |m| {
+                if m.intra16 {
+                    Some(m.cbf_dc & 1 != 0)
+                } else {
+                    None
+                }
+            });
+            let b = self.cbf_cond(info, self.mb_b().map(Nb::At), |m| {
+                if m.intra16 {
+                    Some(m.cbf_dc & 1 != 0)
+                } else {
+                    None
+                }
+            });
             levels[..16].fill(0);
             if Self::cabac_block(c, 0, Some(a + 2 * b), 16, &mut levels, 105, 166, 227)? {
                 info.cbf_dc |= 1;
@@ -1471,7 +1754,16 @@ impl<'a> SliceDecoder<'a> {
                 let inc = cond(-1, 0) + 2 * cond(0, -1);
                 levels[..16].fill(0);
                 let (cat, max) = if info.intra16 { (1, 15) } else { (2, 16) };
-                if Self::cabac_block(c, cat, Some(inc), max, &mut levels, 105 + SIG_OFF[cat], 166 + SIG_OFF[cat], 227 + ABS_OFF[cat])? {
+                if Self::cabac_block(
+                    c,
+                    cat,
+                    Some(inc),
+                    max,
+                    &mut levels,
+                    105 + SIG_OFF[cat],
+                    166 + SIG_OFF[cat],
+                    227 + ABS_OFF[cat],
+                )? {
                     info.nz[b] = 1;
                     let shift = if info.intra16 { 1 } else { 0 };
                     for i in 0..max {
@@ -1485,10 +1777,27 @@ impl<'a> SliceDecoder<'a> {
             if cbpc != 0 {
                 for comp in 0..2 {
                     let bit = 2 << comp;
-                    let cond = |a: Option<usize>| self.cbf_cond(info, a.map(Nb::At), |m| if m.cbp >> 4 != 0 { Some(m.cbf_dc & bit != 0) } else { None });
+                    let cond = |a: Option<usize>| {
+                        self.cbf_cond(info, a.map(Nb::At), |m| {
+                            if m.cbp >> 4 != 0 {
+                                Some(m.cbf_dc & bit != 0)
+                            } else {
+                                None
+                            }
+                        })
+                    };
                     let inc = cond(self.mb_a()) + 2 * cond(self.mb_b());
                     levels[..4].fill(0);
-                    if Self::cabac_block(c, 3, Some(inc), 4, &mut levels, 105 + SIG_OFF[3], 166 + SIG_OFF[3], 227 + ABS_OFF[3])? {
+                    if Self::cabac_block(
+                        c,
+                        3,
+                        Some(inc),
+                        4,
+                        &mut levels,
+                        105 + SIG_OFF[3],
+                        166 + SIG_OFF[3],
+                        227 + ABS_OFF[3],
+                    )? {
                         info.cbf_dc |= bit;
                         self.mb.cdc[comp].copy_from_slice(&levels[..4]);
                     }
@@ -1501,15 +1810,36 @@ impl<'a> SliceDecoder<'a> {
                         let ca = if bx > 0 {
                             self.cbf_cond(info, Some(Nb::Cur), |m| Some(m.nz_c[comp][b - 1] != 0))
                         } else {
-                            self.cbf_cond(info, self.mb_a().map(Nb::At), |m| if m.cbp >> 4 == 2 { Some(m.nz_c[comp][by * 2 + 1] != 0) } else { None })
+                            self.cbf_cond(info, self.mb_a().map(Nb::At), |m| {
+                                if m.cbp >> 4 == 2 {
+                                    Some(m.nz_c[comp][by * 2 + 1] != 0)
+                                } else {
+                                    None
+                                }
+                            })
                         };
                         let cb = if by > 0 {
                             self.cbf_cond(info, Some(Nb::Cur), |m| Some(m.nz_c[comp][b - 2] != 0))
                         } else {
-                            self.cbf_cond(info, self.mb_b().map(Nb::At), |m| if m.cbp >> 4 == 2 { Some(m.nz_c[comp][2 + bx] != 0) } else { None })
+                            self.cbf_cond(info, self.mb_b().map(Nb::At), |m| {
+                                if m.cbp >> 4 == 2 {
+                                    Some(m.nz_c[comp][2 + bx] != 0)
+                                } else {
+                                    None
+                                }
+                            })
                         };
                         levels[..15].fill(0);
-                        if Self::cabac_block(c, 4, Some(ca + 2 * cb), 15, &mut levels, 105 + SIG_OFF[4], 166 + SIG_OFF[4], 227 + ABS_OFF[4])? {
+                        if Self::cabac_block(
+                            c,
+                            4,
+                            Some(ca + 2 * cb),
+                            15,
+                            &mut levels,
+                            105 + SIG_OFF[4],
+                            166 + SIG_OFF[4],
+                            227 + ABS_OFF[4],
+                        )? {
                             info.nz_c[comp][b] = 1;
                             for i in 0..15 {
                                 self.mb.cac[comp][b][ZIGZAG_4X4[i + 1]] = levels[i];
@@ -1570,7 +1900,11 @@ impl<'a> SliceDecoder<'a> {
                     m.intra_modes[(yw / 4) * 4 + xw / 4]
                 }
             };
-            let pred = if dc_pred { 2 } else { mode_of(&la).min(mode_of(&lb)) };
+            let pred = if dc_pred {
+                2
+            } else {
+                mode_of(&la).min(mode_of(&lb))
+            };
             let mode = if self.mb.prev_mode[k] {
                 pred
             } else if self.mb.rem_mode[k] < pred {
@@ -1604,13 +1938,25 @@ impl<'a> SliceDecoder<'a> {
                 }
                 let m = self.info(info, nb);
                 if m.intra {
-                    return NbMotion { avail: true, ref_idx: -1, mv: [0, 0] };
+                    return NbMotion {
+                        avail: true,
+                        ref_idx: -1,
+                        mv: [0, 0],
+                    };
                 }
                 let r = m.ref_idx[list][quad_of(b4)];
                 if r < 0 {
-                    NbMotion { avail: true, ref_idx: -1, mv: [0, 0] }
+                    NbMotion {
+                        avail: true,
+                        ref_idx: -1,
+                        mv: [0, 0],
+                    }
                 } else {
-                    NbMotion { avail: true, ref_idx: r as i32, mv: m.mv[list][b4] }
+                    NbMotion {
+                        avail: true,
+                        ref_idx: r as i32,
+                        mv: m.mv[list][b4],
+                    }
                 }
             }
         }
@@ -1618,7 +1964,15 @@ impl<'a> SliceDecoder<'a> {
 
     /// Neighbours A, B, C (C replaced by D when unavailable) of a
     /// partition at (x, y) with prediction width w.
-    fn nb_abc(&self, info: &MbInfo, done: u16, list: usize, x: i32, y: i32, w: i32) -> [NbMotion; 3] {
+    fn nb_abc(
+        &self,
+        info: &MbInfo,
+        done: u16,
+        list: usize,
+        x: i32,
+        y: i32,
+        w: i32,
+    ) -> [NbMotion; 3] {
         let a = self.nb_motion(info, done, list, x - 1, y);
         let b = self.nb_motion(info, done, list, x, y - 1);
         let mut c = self.nb_motion(info, done, list, x + w, y - 1);
@@ -1629,7 +1983,18 @@ impl<'a> SliceDecoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mvp(&self, info: &MbInfo, done: u16, list: usize, x: i32, y: i32, w: i32, h: i32, ref_idx: i32, shape: Option<(Shape, usize)>) -> [i32; 2] {
+    fn mvp(
+        &self,
+        info: &MbInfo,
+        done: u16,
+        list: usize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ref_idx: i32,
+        shape: Option<(Shape, usize)>,
+    ) -> [i32; 2] {
         let [a, mut b, mut c] = self.nb_abc(info, done, list, x, y, w);
         let _ = h;
         match shape {
@@ -1643,7 +2008,11 @@ impl<'a> SliceDecoder<'a> {
             b = a;
             c = a;
         }
-        let matches = [a.ref_idx == ref_idx, b.ref_idx == ref_idx, c.ref_idx == ref_idx];
+        let matches = [
+            a.ref_idx == ref_idx,
+            b.ref_idx == ref_idx,
+            c.ref_idx == ref_idx,
+        ];
         let count = matches.iter().filter(|&&m| m).count();
         if count == 1 {
             return if matches[0] {
@@ -1654,10 +2023,23 @@ impl<'a> SliceDecoder<'a> {
                 c.mv
             };
         }
-        [median(a.mv[0], b.mv[0], c.mv[0]), median(a.mv[1], b.mv[1], c.mv[1])]
+        [
+            median(a.mv[0], b.mv[0], c.mv[0]),
+            median(a.mv[1], b.mv[1], c.mv[1]),
+        ]
     }
 
-    fn set_motion(&self, info: &mut MbInfo, done: &mut u16, x: usize, y: usize, w: usize, h: usize, refs: [i8; 2], mvs: [[i32; 2]; 2]) {
+    fn set_motion(
+        &self,
+        info: &mut MbInfo,
+        done: &mut u16,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        refs: [i8; 2],
+        mvs: [[i32; 2]; 2],
+    ) {
         for yy in (y..y + h).step_by(4) {
             for xx in (x..x + w).step_by(4) {
                 let b4 = (yy / 4) * 4 + xx / 4;
@@ -1676,7 +2058,14 @@ impl<'a> SliceDecoder<'a> {
                 let (qx, qy) = (q % 2, q / 2);
                 if qx >= q0 % 2 && qx <= q1 % 2 && qy >= q0 / 2 && qy <= q1 / 2 {
                     info.ref_idx[list][q] = refs[list];
-                    info.ref_pic[list][q] = if refs[list] >= 0 { self.refs[list].get(refs[list] as usize).map(|r| r.pic.id).unwrap_or(-1) } else { -1 };
+                    info.ref_pic[list][q] = if refs[list] >= 0 {
+                        self.refs[list]
+                            .get(refs[list] as usize)
+                            .map(|r| r.pic.id)
+                            .unwrap_or(-1)
+                    } else {
+                        -1
+                    };
                 }
             }
         }
@@ -1692,13 +2081,20 @@ impl<'a> SliceDecoder<'a> {
                 let mut mv = [0, 0];
                 let a = self.nb_motion(info, done, 0, -1, 0);
                 let b = self.nb_motion(info, done, 0, 0, -1);
-                let zero = self.mb_a().is_none() || self.mb_b().is_none() || (a.ref_idx == 0 && a.mv == [0, 0]) || (b.ref_idx == 0 && b.mv == [0, 0]);
+                let zero = self.mb_a().is_none()
+                    || self.mb_b().is_none()
+                    || (a.ref_idx == 0 && a.mv == [0, 0])
+                    || (b.ref_idx == 0 && b.mv == [0, 0]);
                 if !zero {
                     mv = self.mvp(info, done, 0, 0, 0, 16, 16, 0, Some((Shape::S16x16, 0)));
                 }
                 self.set_motion(info, &mut done, 0, 0, 16, 16, [0, -1], [mv, [0, 0]]);
             }
-            Kind::BSkip | Kind::Inter { pred: [Pred::Direct, _], .. } => {
+            Kind::BSkip
+            | Kind::Inter {
+                pred: [Pred::Direct, _],
+                ..
+            } => {
                 self.direct(info, &mut done, &[0, 1, 2, 3])?;
             }
             Kind::Inter { shape, .. } => {
@@ -1711,7 +2107,17 @@ impl<'a> SliceDecoder<'a> {
                         if preds[p].uses(list) {
                             let r = self.mb.ref_idx[list][p];
                             self.check_ref(list, r)?;
-                            let mvp = self.mvp(info, done, list, x as i32, y as i32, w as i32, h as i32, r as i32, Some((shape, p)));
+                            let mvp = self.mvp(
+                                info,
+                                done,
+                                list,
+                                x as i32,
+                                y as i32,
+                                w as i32,
+                                h as i32,
+                                r as i32,
+                                Some((shape, p)),
+                            );
                             let d = self.mb.mvd[list][p * 4];
                             refs[list] = r;
                             mvs[list] = [mvp[0].wrapping_add(d[0]), mvp[1].wrapping_add(d[1])];
@@ -1735,7 +2141,10 @@ impl<'a> SliceDecoder<'a> {
                             if sub.pred.uses(list) {
                                 let r = self.mb.ref_idx[list][p];
                                 self.check_ref(list, r)?;
-                                let mvp = self.mvp(info, done, list, x as i32, y as i32, w as i32, h as i32, r as i32, None);
+                                let mvp = self.mvp(
+                                    info, done, list, x as i32, y as i32, w as i32, h as i32,
+                                    r as i32, None,
+                                );
                                 let d = self.mb.mvd[list][p * 4 + k];
                                 refs[list] = r;
                                 mvs[list] = [mvp[0].wrapping_add(d[0]), mvp[1].wrapping_add(d[1])];
@@ -1760,9 +2169,13 @@ impl<'a> SliceDecoder<'a> {
     /// Collocated motion (8.4.1.2.1) for raster 4x4 block `b4`:
     /// (refIdxCol, mvCol, picture referenced by the collocated block).
     fn collocated(&self, b4: usize) -> Result<(i32, [i32; 2], i32)> {
-        let col = self.refs[1].first().ok_or(Error::Invalid("direct prediction without RefPicList1[0]"))?;
+        let col = self.refs[1]
+            .first()
+            .ok_or(Error::Invalid("direct prediction without RefPicList1[0]"))?;
         let infos = &col.pic.mb_infos;
-        let m = infos.get(self.addr).ok_or(Error::Invalid("collocated picture size mismatch"))?;
+        let m = infos
+            .get(self.addr)
+            .ok_or(Error::Invalid("collocated picture size mismatch"))?;
         let b = if self.sps.direct_8x8_inference_flag {
             let q = quad_of(b4);
             (q / 2) * 12 + (q % 2) * 3
@@ -1783,7 +2196,9 @@ impl<'a> SliceDecoder<'a> {
     /// Direct prediction (8.4.1.2) for the given 8x8 quadrants.
     fn direct(&mut self, info: &mut MbInfo, done: &mut u16, quads: &[usize]) -> Result<()> {
         if self.refs[1].is_empty() || self.refs[0].is_empty() {
-            return Err(Error::Invalid("direct prediction without reference pictures"));
+            return Err(Error::Invalid(
+                "direct prediction without reference pictures",
+            ));
         }
         if self.sh.direct_spatial_mv_pred_flag {
             // Reference indices and predictors from the macroblock-level
@@ -1810,7 +2225,10 @@ impl<'a> SliceDecoder<'a> {
                 for k in 0..4 {
                     let b4 = ZORDER_TO_RASTER[q * 4 + k];
                     let (ref_col, mv_col, _) = self.collocated(b4)?;
-                    let col_zero = l1_short && ref_col == 0 && (-1..=1).contains(&mv_col[0]) && (-1..=1).contains(&mv_col[1]);
+                    let col_zero = l1_short
+                        && ref_col == 0
+                        && (-1..=1).contains(&mv_col[0])
+                        && (-1..=1).contains(&mv_col[1]);
                     let mut r = [-1i8; 2];
                     let mut mv = [[0i32; 2]; 2];
                     for list in 0..2 {
@@ -1830,7 +2248,14 @@ impl<'a> SliceDecoder<'a> {
                 for k in 0..4 {
                     let b4 = ZORDER_TO_RASTER[q * 4 + k];
                     let (ref_col, mv_col, pic_col) = self.collocated(b4)?;
-                    let ref0 = if ref_col < 0 { 0 } else { self.refs[0].iter().position(|r| r.pic.id == pic_col).unwrap_or(0) };
+                    let ref0 = if ref_col < 0 {
+                        0
+                    } else {
+                        self.refs[0]
+                            .iter()
+                            .position(|r| r.pic.id == pic_col)
+                            .unwrap_or(0)
+                    };
                     let (mv0, mv1) = {
                         let p0 = &self.refs[0][ref0];
                         let p1 = &self.refs[1][0];
@@ -1862,7 +2287,8 @@ impl<'a> SliceDecoder<'a> {
         let pic = &mut self.cur.picture;
         for y in 0..16 {
             let w = pic.y.width;
-            pic.y.data[(y0 + y) * w + x0..][..16].copy_from_slice(&self.mb.pcm[y * 16..y * 16 + 16]);
+            pic.y.data[(y0 + y) * w + x0..][..16]
+                .copy_from_slice(&self.mb.pcm[y * 16..y * 16 + 16]);
         }
         if self.chroma {
             for c in 0..2 {
@@ -1870,7 +2296,8 @@ impl<'a> SliceDecoder<'a> {
                 let w = plane.width;
                 for y in 0..8 {
                     let src = 256 + c * 64 + y * 8;
-                    plane.data[(self.mb_y * 8 + y) * w + self.mb_x * 8..][..8].copy_from_slice(&self.mb.pcm[src..src + 8]);
+                    plane.data[(self.mb_y * 8 + y) * w + self.mb_x * 8..][..8]
+                        .copy_from_slice(&self.mb.pcm[src..src + 8]);
                 }
             }
         }
@@ -1901,7 +2328,11 @@ impl<'a> SliceDecoder<'a> {
                         _ => d_ok,
                     };
                     let has_tr = if oy == 0 {
-                        if ox + 4 < 16 { b_ok } else { c_ok }
+                        if ox + 4 < 16 {
+                            b_ok
+                        } else {
+                            c_ok
+                        }
                     } else if ox + 4 >= 16 {
                         false
                     } else {
@@ -1918,7 +2349,11 @@ impl<'a> SliceDecoder<'a> {
                             e.top[i] = plane[(py - 1) * stride + px + i] as i32;
                         }
                         for i in 4..8 {
-                            e.top[i] = if has_tr { plane[(py - 1) * stride + px + i] as i32 } else { e.top[3] };
+                            e.top[i] = if has_tr {
+                                plane[(py - 1) * stride + px + i] as i32
+                            } else {
+                                e.top[3]
+                            };
                         }
                     }
                     if has_left {
@@ -1933,8 +2368,17 @@ impl<'a> SliceDecoder<'a> {
                     intra::pred4x4(dst, stride, info.intra_modes[b], &e);
                     if info.nz[b] != 0 {
                         let mut c = self.mb.luma[z];
-                        transform::scale_4x4(&mut c, &self.ls.ls4[0][(info.qp % 6) as usize], info.qp as i32, false);
-                        transform::idct4_add(&c, &mut self.cur.picture.y.data[py * stride + px..], stride);
+                        transform::scale_4x4(
+                            &mut c,
+                            &self.ls.ls4[0][(info.qp % 6) as usize],
+                            info.qp as i32,
+                            false,
+                        );
+                        transform::idct4_add(
+                            &c,
+                            &mut self.cur.picture.y.data[py * stride + px..],
+                            stride,
+                        );
                     }
                 }
             }
@@ -1966,7 +2410,11 @@ impl<'a> SliceDecoder<'a> {
                             e.top[i] = plane[(py - 1) * stride + px + i] as i32;
                         }
                         for i in 8..16 {
-                            e.top[i] = if has_tr { plane[(py - 1) * stride + px + i] as i32 } else { e.top[7] };
+                            e.top[i] = if has_tr {
+                                plane[(py - 1) * stride + px + i] as i32
+                            } else {
+                                e.top[7]
+                            };
                         }
                     }
                     if has_left {
@@ -1981,8 +2429,16 @@ impl<'a> SliceDecoder<'a> {
                     intra::pred8x8(dst, stride, info.intra_modes[ZORDER_TO_RASTER[q * 4]], &e);
                     if info.cbp >> q & 1 != 0 {
                         let mut c = self.mb.luma8[q];
-                        transform::scale_8x8(&mut c, &self.ls.ls8[0][(info.qp % 6) as usize], info.qp as i32);
-                        transform::idct8_add(&c, &mut self.cur.picture.y.data[py * stride + px..], stride);
+                        transform::scale_8x8(
+                            &mut c,
+                            &self.ls.ls8[0][(info.qp % 6) as usize],
+                            info.qp as i32,
+                        );
+                        transform::idct8_add(
+                            &c,
+                            &mut self.cur.picture.y.data[py * stride + px..],
+                            stride,
+                        );
                     }
                 }
             }
@@ -2000,9 +2456,20 @@ impl<'a> SliceDecoder<'a> {
                         left[j] = plane[(y0 + j) * stride + x0 - 1] as i32;
                     }
                 }
-                let tl = if d_ok { Some(plane[(y0 - 1) * stride + x0 - 1] as i32) } else { None };
+                let tl = if d_ok {
+                    Some(plane[(y0 - 1) * stride + x0 - 1] as i32)
+                } else {
+                    None
+                };
                 let dst = &mut self.cur.picture.y.data[y0 * stride + x0..];
-                intra::pred16x16(dst, stride, mode, if b_ok { Some(&top) } else { None }, if a_ok { Some(&left) } else { None }, tl);
+                intra::pred16x16(
+                    dst,
+                    stride,
+                    mode,
+                    if b_ok { Some(&top) } else { None },
+                    if a_ok { Some(&left) } else { None },
+                    tl,
+                );
                 self.residual_luma(info, true);
             }
             _ => {}
@@ -2021,7 +2488,11 @@ impl<'a> SliceDecoder<'a> {
         let d_ok = self.sample_avail(self.mb_d());
         let (x0, y0) = (self.mb_x * 8, self.mb_y * 8);
         for c in 0..2 {
-            let plane = if c == 0 { &mut self.cur.picture.u } else { &mut self.cur.picture.v };
+            let plane = if c == 0 {
+                &mut self.cur.picture.u
+            } else {
+                &mut self.cur.picture.v
+            };
             let stride = plane.width;
             let mut top = [0i32; 8];
             let mut left = [0i32; 8];
@@ -2035,8 +2506,19 @@ impl<'a> SliceDecoder<'a> {
                     left[j] = plane.data[(y0 + j) * stride + x0 - 1] as i32;
                 }
             }
-            let tl = if d_ok { Some(plane.data[(y0 - 1) * stride + x0 - 1] as i32) } else { None };
-            intra::pred_chroma(&mut plane.data[y0 * stride + x0..], stride, info.chroma_pred_mode, if b_ok { Some(&top) } else { None }, if a_ok { Some(&left) } else { None }, tl);
+            let tl = if d_ok {
+                Some(plane.data[(y0 - 1) * stride + x0 - 1] as i32)
+            } else {
+                None
+            };
+            intra::pred_chroma(
+                &mut plane.data[y0 * stride + x0..],
+                stride,
+                info.chroma_pred_mode,
+                if b_ok { Some(&top) } else { None },
+                if a_ok { Some(&left) } else { None },
+                tl,
+            );
         }
     }
 
@@ -2103,7 +2585,11 @@ impl<'a> SliceDecoder<'a> {
             let list = if info.intra { 1 + comp } else { 4 + comp };
             let mut dc = self.mb.cdc[comp];
             transform::chroma_dc_420(&mut dc, self.ls.ls4[list][m][0], qpc);
-            let plane = if comp == 0 { &mut self.cur.picture.u } else { &mut self.cur.picture.v };
+            let plane = if comp == 0 {
+                &mut self.cur.picture.u
+            } else {
+                &mut self.cur.picture.v
+            };
             let stride = plane.width;
             for b in 0..4 {
                 let mut c = self.mb.cac[comp][b];
@@ -2141,22 +2627,31 @@ impl<'a> SliceDecoder<'a> {
         // 4x4 / 8x8 cells for direct prediction.
         let mut rects: [(usize, usize, usize, usize); 16] = [(0, 0, 0, 0); 16];
         let mut n = 0;
-        let direct_cell = if self.sps.direct_8x8_inference_flag { 8 } else { 4 };
-        let push_direct = |q: usize, rects: &mut [(usize, usize, usize, usize); 16], n: &mut usize| {
-            let (qx, qy) = (8 * (q % 2), 8 * (q / 2));
-            for yy in (qy..qy + 8).step_by(direct_cell) {
-                for xx in (qx..qx + 8).step_by(direct_cell) {
-                    rects[*n] = (xx, yy, direct_cell, direct_cell);
-                    *n += 1;
-                }
-            }
+        let direct_cell = if self.sps.direct_8x8_inference_flag {
+            8
+        } else {
+            4
         };
+        let push_direct =
+            |q: usize, rects: &mut [(usize, usize, usize, usize); 16], n: &mut usize| {
+                let (qx, qy) = (8 * (q % 2), 8 * (q / 2));
+                for yy in (qy..qy + 8).step_by(direct_cell) {
+                    for xx in (qx..qx + 8).step_by(direct_cell) {
+                        rects[*n] = (xx, yy, direct_cell, direct_cell);
+                        *n += 1;
+                    }
+                }
+            };
         match self.mb.kind {
             Kind::PSkip => {
                 rects[0] = (0, 0, 16, 16);
                 n = 1;
             }
-            Kind::BSkip | Kind::Inter { pred: [Pred::Direct, _], .. } => {
+            Kind::BSkip
+            | Kind::Inter {
+                pred: [Pred::Direct, _],
+                ..
+            } => {
                 for q in 0..4 {
                     push_direct(q, &mut rects, &mut n);
                 }
@@ -2188,7 +2683,14 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
-    fn predict_rect(&mut self, info: &MbInfo, x: usize, y: usize, w: usize, h: usize) -> Result<()> {
+    fn predict_rect(
+        &mut self,
+        info: &MbInfo,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) -> Result<()> {
         let b4 = (y / 4) * 4 + x / 4;
         let q = quad_of(b4);
         let refs = [info.ref_idx[0][q], info.ref_idx[1][q]];
@@ -2202,12 +2704,30 @@ impl<'a> SliceDecoder<'a> {
             if refs[list] < 0 {
                 continue;
             }
-            let rp = self.refs[list].get(refs[list] as usize).ok_or(Error::Invalid("reference index has no picture"))?;
+            let rp = self.refs[list]
+                .get(refs[list] as usize)
+                .ok_or(Error::Invalid("reference index has no picture"))?;
             used[list] = true;
             inter::mc_luma(&rp.pic.y, gx, gy, w, h, mvs[list], &mut luma[list]);
             if self.chroma {
-                inter::mc_chroma(&rp.pic.u, gx / 2, gy / 2, cw, ch, mvs[list], &mut chroma[list][0]);
-                inter::mc_chroma(&rp.pic.v, gx / 2, gy / 2, cw, ch, mvs[list], &mut chroma[list][1]);
+                inter::mc_chroma(
+                    &rp.pic.u,
+                    gx / 2,
+                    gy / 2,
+                    cw,
+                    ch,
+                    mvs[list],
+                    &mut chroma[list][0],
+                );
+                inter::mc_chroma(
+                    &rp.pic.v,
+                    gx / 2,
+                    gy / 2,
+                    cw,
+                    ch,
+                    mvs[list],
+                    &mut chroma[list][1],
+                );
             }
         }
         let mut out = [0u8; 256];
@@ -2217,24 +2737,60 @@ impl<'a> SliceDecoder<'a> {
         match used {
             [true, true] => {
                 if self.explicit {
-                    let w0 = self.weights[0].get(refs[0] as usize).copied().unwrap_or([Weight { w: 1, o: 0, log_wd: 0 }; 3]);
-                    let w1 = self.weights[1].get(refs[1] as usize).copied().unwrap_or([Weight { w: 1, o: 0, log_wd: 0 }; 3]);
+                    let w0 = self.weights[0].get(refs[0] as usize).copied().unwrap_or(
+                        [Weight {
+                            w: 1,
+                            o: 0,
+                            log_wd: 0,
+                        }; 3],
+                    );
+                    let w1 = self.weights[1].get(refs[1] as usize).copied().unwrap_or(
+                        [Weight {
+                            w: 1,
+                            o: 0,
+                            log_wd: 0,
+                        }; 3],
+                    );
                     inter::weight_bi(&mut out[..ln], &luma[0][..ln], &luma[1][..ln], w0[0], w1[0]);
                     for c in 0..2 {
-                        inter::weight_bi(&mut cout[c][..cn], &chroma[0][c][..cn], &chroma[1][c][..cn], w0[1 + c], w1[1 + c]);
+                        inter::weight_bi(
+                            &mut cout[c][..cn],
+                            &chroma[0][c][..cn],
+                            &chroma[1][c][..cn],
+                            w0[1 + c],
+                            w1[1 + c],
+                        );
                     }
                 } else if self.implicit {
                     let (a, b) = self.implicit_weights(refs[0] as usize, refs[1] as usize);
-                    let w0 = Weight { w: a, o: 0, log_wd: 5 };
-                    let w1 = Weight { w: b, o: 0, log_wd: 5 };
+                    let w0 = Weight {
+                        w: a,
+                        o: 0,
+                        log_wd: 5,
+                    };
+                    let w1 = Weight {
+                        w: b,
+                        o: 0,
+                        log_wd: 5,
+                    };
                     inter::weight_bi(&mut out[..ln], &luma[0][..ln], &luma[1][..ln], w0, w1);
                     for c in 0..2 {
-                        inter::weight_bi(&mut cout[c][..cn], &chroma[0][c][..cn], &chroma[1][c][..cn], w0, w1);
+                        inter::weight_bi(
+                            &mut cout[c][..cn],
+                            &chroma[0][c][..cn],
+                            &chroma[1][c][..cn],
+                            w0,
+                            w1,
+                        );
                     }
                 } else {
                     inter::average(&mut out[..ln], &luma[0][..ln], &luma[1][..ln]);
                     for c in 0..2 {
-                        inter::average(&mut cout[c][..cn], &chroma[0][c][..cn], &chroma[1][c][..cn]);
+                        inter::average(
+                            &mut cout[c][..cn],
+                            &chroma[0][c][..cn],
+                            &chroma[1][c][..cn],
+                        );
                     }
                 }
             }
@@ -2246,7 +2802,11 @@ impl<'a> SliceDecoder<'a> {
                         Some(wt) => {
                             inter::weight_uni(&mut out[..ln], &luma[list][..ln], wt[0]);
                             for c in 0..2 {
-                                inter::weight_uni(&mut cout[c][..cn], &chroma[list][c][..cn], wt[1 + c]);
+                                inter::weight_uni(
+                                    &mut cout[c][..cn],
+                                    &chroma[list][c][..cn],
+                                    wt[1 + c],
+                                );
                             }
                         }
                         None => {
@@ -2282,7 +2842,16 @@ impl<'a> SliceDecoder<'a> {
     }
 }
 
-fn fill_mvd(info: &mut MbInfo, list: usize, x: usize, y: usize, w: usize, h: usize, mx: i32, my: i32) {
+fn fill_mvd(
+    info: &mut MbInfo,
+    list: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mx: i32,
+    my: i32,
+) {
     let ax = mx.unsigned_abs().min(255) as u8;
     let ay = my.unsigned_abs().min(255) as u8;
     for yy in (y..y + h).step_by(4) {

@@ -8,27 +8,28 @@ use crate::mbinfo::{quad_of, MbInfo};
 
 /// alpha' (Table 8-16) by indexA.
 const ALPHA: [i32; 52] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36, 40, 45, 50, 56,
-    63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20,
+    22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226,
+    255, 255,
 ];
 /// beta' (Table 8-16) by indexB.
 const BETA: [i32; 52] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-    13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
 ];
 /// t'C0 (Table 8-17) by bS - 1 and indexA.
 const TC0: [[i32; 52]; 3] = [
     [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4,
-        4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
     ],
     [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5,
-        6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
     ],
     [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8,
-        9, 10, 11, 13, 14, 16, 18, 20, 23, 25,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2,
+        2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25,
     ],
 ];
 
@@ -91,7 +92,11 @@ struct EdgeParams {
 fn params(qp_av: i32, off_a: i32, off_b: i32) -> EdgeParams {
     let index_a = (qp_av + off_a).clamp(0, 51) as usize;
     let index_b = (qp_av + off_b).clamp(0, 51) as usize;
-    EdgeParams { alpha: ALPHA[index_a], beta: BETA[index_b], index_a }
+    EdgeParams {
+        alpha: ALPHA[index_a],
+        beta: BETA[index_b],
+        index_a,
+    }
 }
 
 /// Filter one line of luma samples across an edge. `s` holds the
@@ -113,7 +118,8 @@ fn filter_luma(s: &mut [u8], at: impl Fn(isize) -> usize, bs: u8, e: &EdgeParams
         s[at(-1)] = (p0 + delta).clamp(0, 255) as u8;
         s[at(0)] = (q0 - delta).clamp(0, 255) as u8;
         if ap < e.beta {
-            s[at(-2)] = (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+            s[at(-2)] =
+                (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
         }
         if aq < e.beta {
             s[at(1)] = (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
@@ -141,7 +147,12 @@ fn filter_luma(s: &mut [u8], at: impl Fn(isize) -> usize, bs: u8, e: &EdgeParams
 
 #[inline]
 fn filter_chroma(s: &mut [u8], at: impl Fn(isize) -> usize, bs: u8, e: &EdgeParams) {
-    let (p0, p1, q0, q1) = (s[at(-1)] as i32, s[at(-2)] as i32, s[at(0)] as i32, s[at(1)] as i32);
+    let (p0, p1, q0, q1) = (
+        s[at(-1)] as i32,
+        s[at(-2)] as i32,
+        s[at(0)] as i32,
+        s[at(1)] as i32,
+    );
     if !((p0 - q0).abs() < e.alpha && (p1 - p0).abs() < e.beta && (q1 - q0).abs() < e.beta) {
         return;
     }
@@ -249,7 +260,12 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
                     }
                     for c in 0..4 {
                         let base = (y0 + 4 * e) * ys + x0 + 4 * k + c;
-                        filter_luma(&mut pic.y.data, |i| (base as isize + i * ys as isize) as usize, bs, &prm);
+                        filter_luma(
+                            &mut pic.y.data,
+                            |i| (base as isize + i * ys as isize) as usize,
+                            bs,
+                            &prm,
+                        );
                     }
                 }
             }
@@ -258,7 +274,11 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
             }
             let (cx0, cy0) = (mx * 8, my * 8);
             for comp in 0..2 {
-                let plane = if comp == 0 { &mut pic.u.data } else { &mut pic.v.data };
+                let plane = if comp == 0 {
+                    &mut pic.u.data
+                } else {
+                    &mut pic.v.data
+                };
                 let qpc = |m: &MbInfo| m.qpc[comp] as i32;
                 // Vertical chroma edges at chroma x = 0 and 4 (luma edges 0 and 2).
                 for (ce, le) in [(0usize, 0usize), (1, 2)] {
@@ -284,7 +304,12 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
                             continue;
                         }
                         let base = (cy0 + 4 * ce) * cs + cx0 + col;
-                        filter_chroma(plane, |i| (base as isize + i * cs as isize) as usize, bs, &prm);
+                        filter_chroma(
+                            plane,
+                            |i| (base as isize + i * cs as isize) as usize,
+                            bs,
+                            &prm,
+                        );
                     }
                 }
             }
@@ -297,7 +322,10 @@ mod tests {
     use super::*;
 
     fn inter(mv: [i32; 2], pic: i32) -> MbInfo {
-        let mut m = MbInfo { slice: 0, ..MbInfo::default() };
+        let mut m = MbInfo {
+            slice: 0,
+            ..MbInfo::default()
+        };
         for b in 0..16 {
             m.mv[0][b] = mv;
         }
@@ -309,7 +337,11 @@ mod tests {
     #[test]
     fn strength_rules() {
         let a = inter([0, 0], 7);
-        let intra = MbInfo { slice: 0, intra: true, ..MbInfo::default() };
+        let intra = MbInfo {
+            slice: 0,
+            intra: true,
+            ..MbInfo::default()
+        };
         assert_eq!(boundary_strength(&intra, 3, &a, 0, true), 4);
         assert_eq!(boundary_strength(&intra, 3, &a, 0, false), 3);
         let mut coded = inter([0, 0], 7);
