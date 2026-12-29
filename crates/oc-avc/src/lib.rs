@@ -17,6 +17,18 @@
 //! bit depths above 8 and lossless transform bypass are rejected with
 //! named `Unsupported` errors; nothing unimplemented is silently
 //! misdecoded.
+//!
+//! Safe Rust is the default. The only `unsafe` code is the SIMD pixel
+//! kernels (NEON on aarch64, SSE2 on x86_64: baseline features of each
+//! target, so no runtime detection is needed). Each kernel's caller
+//! checks the memory it may touch, and unit tests require every kernel
+//! to match its scalar reference.
+
+// Deny `unsafe` everywhere on targets without SIMD kernels.
+#![cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    forbid(unsafe_code)
+)]
 
 pub mod bitreader;
 pub mod cabac;
