@@ -165,11 +165,11 @@ pub fn predict_intra(
     let suby = if plane > 0 && subsampling_y { 1 } else { 0 };
     let max_x = (mi_cols * MI_SIZE >> subx) - 1;
     let max_y = (mi_rows * MI_SIZE >> suby) - 1;
-    // Transform blocks at the bottom/right frame edge may extend past the
-    // padded plane; only the in-frame samples are written (the samples
-    // beyond are discarded by the output crop).
-    let plane_w = max_x + 1;
-    let plane_h = max_y + 1;
+    // Blocks at the frame edge are written whole: chroma from luma may read
+    // the samples outside. An interintra block can also pass the end of the
+    // plane itself, where nothing is read.
+    let plane_w = stride;
+    let plane_h = planes[plane].len() / stride;
 
     let span = w + h;
     let off = 2 * span + 4;
@@ -536,9 +536,6 @@ pub fn predict_chroma_from_luma(
     for i in 0..h {
         for j in 0..w {
             let idx = (start_y + i) * chroma_stride + (start_x + j);
-            if idx >= planes[plane].len() {
-                continue;
-            }
             let dc = planes[plane][idx] as i32;
             let scaled = round2_signed(alpha * (l[i * w + j] - luma_avg), 6);
             planes[plane][idx] = clip1(dc + scaled, bit_depth) as u16;

@@ -33,7 +33,7 @@ pub mod tables;
 pub mod tile;
 pub mod transform;
 
-pub use decode::{decode_frame, decode_frame_with_state, DecoderState};
+pub use decode::{decode_frame, decode_frame_with_state, Decoder, DecoderState, Shown};
 pub use error::{Error, Result};
 pub use frame::{FrameHeader, FrameType};
 pub use obu::{Obu, ObuType};
