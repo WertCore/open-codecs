@@ -717,7 +717,6 @@ fn combine_body<P: Pixel>(
         });
         return;
     }
-    let mut target = target;
     if w >= 16 && w % 16 == 0 && P::bytes(target.samples).is_some() {
         // Sums of two predictions less their bias leave room for adding it
         // back: 8-bit samples come to less than 10000 each.

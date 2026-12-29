@@ -137,8 +137,10 @@ fn predict_body<P: Pixel>(edges: &mut Edges, at: Place, mode: Mode, dst: &mut [P
                 let first = (256 - wy) * bottom + 256 * right + 256;
                 let side = left[y] as u32;
                 for ((d, &a), &wx) in row[..w].iter_mut().zip(above).zip(across) {
-                    // `wx * side + (256 - wx) * right`, without a product more.
-                    let sum = wy * a as u32 + first + (wx as u32 * side).wrapping_sub(wx as u32 * right);
+                    // `wx * side + (256 - wx) * right` with one product, which
+                    // wraps and unwraps again.
+                    let change = (wx as u32).wrapping_mul(side.wrapping_sub(right));
+                    let sum = (wy * a as u32 + first).wrapping_add(change);
                     *d = P::put((sum >> 9) as i32);
                 }
             }

@@ -295,3 +295,93 @@ fn corrupt_streams_neither_panic_nor_hang() {
         }
     }
 }
+
+/// Everything a decoder with some threads reports for a stream, in order.
+fn events(stream: &[u8], threads: usize) -> Vec<Result<Vec<u8>, Error>> {
+    let Ok(obus) = parse_obus(stream) else { return Vec::new() };
+    let mut decoder = Decoder::with_threads(threads);
+    let mut events: Vec<_> =
+        obus.iter().filter_map(|obu| decoder.decode_obu(obu).transpose()).collect();
+    events.extend(std::iter::from_fn(|| decoder.finish().transpose()).map(|r| r.map(|o| o.to_shown())));
+    events.into_iter().map(|event| event.map(|shown| raw(&shown))).collect()
+}
+
+/// Pictures, errors and their order do not depend on the number of threads,
+/// on whole streams or damaged ones.
+#[test]
+fn threads_change_nothing() {
+    let clips = [
+        clip!("low_delay_a"),
+        clip!("low_delay_444"),
+        clip!("inter_444_10bit"),
+        clip!("resize"),
+        clip!("superres"),
+        clip!("grain_422_10bit"),
+        clip!("tile_groups"),
+        clip!("screen_block_copy"),
+    ];
+    let mut seed = 99u64;
+    let mut random = move |below: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    for round in 0..6 * clips.len() {
+        let mut stream = clips[round % clips.len()].to_vec();
+        if round >= clips.len() {
+            // Damage past the first headers, where some frames survive.
+            let at = stream.len() / 3 + random(stream.len() * 2 / 3);
+            stream[at] ^= 1 << random(8);
+        }
+        let expected = events(&stream, 1);
+        assert!(!expected.is_empty());
+        for threads in [2, 5] {
+            assert!(events(&stream, threads) == expected, "round {round}, {threads} threads");
+        }
+    }
+}
+
+/// A frame that refers to one that failed fails too, instead of waiting for
+/// it or using what there is of it.
+#[test]
+fn a_failed_frame_fails_those_that_refer_to_it() {
+    let (sequence, frames) = parts(clip!("low_delay_a"));
+    // Tile data that ends in ones is not a complete tile.
+    let mut damaged = frames[0].to_vec();
+    let half = damaged.len() / 2;
+    damaged[half..].fill(0xff);
+    let stream = [
+        obu(SEQUENCE_HEADER, None, sequence),
+        obu(FRAME, None, &damaged),
+        obu(FRAME, None, frames[1]),
+        obu(FRAME, None, frames[0]),
+        obu(FRAME, None, frames[1]),
+    ]
+    .concat();
+    let good = decode(clip!("low_delay_a")).unwrap();
+    for threads in [1, 4] {
+        let events = events(&stream, threads);
+        assert_eq!(events.len(), 4, "{threads} threads");
+        assert!(events[0].is_err());
+        assert_eq!(events[1], Err(Error::Invalid("reference frame was not decoded")));
+        // The next key frame starts over.
+        assert!(events[2].as_ref() == Ok(&good[0]) && events[3].as_ref() == Ok(&good[1]));
+    }
+}
+
+/// A decoder can be dropped while its threads are at work, and pictures that
+/// were not asked for do not get lost before the end.
+#[test]
+fn threads_end_with_the_decoder() {
+    let stream = clip!("low_delay_a");
+    let obus = parse_obus(stream).unwrap();
+    for count in 0..=obus.len() {
+        let mut decoder = Decoder::with_threads(3);
+        for obu in &obus[..count] {
+            decoder.decode_obu(obu).unwrap();
+        }
+    }
+    let mut decoder = Decoder::with_threads(3);
+    let early = obus.iter().filter(|obu| decoder.decode_obu(obu).unwrap().is_some()).count();
+    let late = std::iter::from_fn(|| decoder.flush()).count();
+    assert_eq!(early + late, decode(stream).unwrap().len());
+}
