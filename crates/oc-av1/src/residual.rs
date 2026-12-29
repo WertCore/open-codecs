@@ -155,14 +155,16 @@ impl Residual {
         size_ctx: usize,
         chroma: usize,
     ) -> usize {
-        // The first three neighbours count for both contexts.
+        // The first three neighbours count for both contexts. In one-dimensional
+        // transforms, the first one is what was just read, if it exists. It is
+        // kept in a register, as every step waits for it.
         const fn at(row: usize, col: usize) -> usize {
             row * LEVEL_STRIDE + col
         }
         let near: [usize; 5] = const {
             match CLASS {
                 TX_CLASS_2D => [at(0, 1), at(1, 0), at(1, 1), at(0, 2), at(2, 0)],
-                TX_CLASS_HORIZ => [at(0, 1), at(1, 0), at(0, 2), at(0, 3), at(0, 4)],
+                TX_CLASS_HORIZ => [at(1, 0), at(0, 1), at(0, 2), at(0, 3), at(0, 4)],
                 _ => [at(0, 1), at(1, 0), at(2, 0), at(3, 0), at(4, 0)],
             }
         };
@@ -170,7 +172,7 @@ impl Residual {
         let range_cdfs = &mut cdf.coeff_br[size_ctx.min(TX_32X32)][chroma];
         let last = steps.len() - 1;
         let area = tx_w(adjusted_tx_size(size)) * tx_h(adjusted_tx_size(size));
-        let mut count = 0;
+        let (mut count, mut previous) = (0, 0u16);
         for (index, step) in steps.iter().enumerate().rev() {
             let place = step.at as usize;
             let window: &[u16; REACH] =
@@ -178,7 +180,8 @@ impl Residual {
                     Some(window) => window,
                     None => unreachable!("the levels have four rows more than any block"),
                 };
-            let three = window[near[0]] + window[near[1]] + window[near[2]];
+            let first = if CLASS == TX_CLASS_2D { window[near[0]] } else { previous & step.follows };
+            let three = window[near[1]] + window[near[2]] + first;
             let mut level = if index == last {
                 let ctx = match index {
                     0 => 0,
@@ -188,7 +191,7 @@ impl Residual {
                 };
                 1 + msac.symbol4(&mut cdf.coeff_base_eob[size_ctx][chroma][ctx], 3)
             } else {
-                let sum = (three + window[near[3]] + window[near[4]]) >> 8;
+                let sum = (window[near[3]] + window[near[4]] + three) >> 8;
                 let ctx = if CLASS == TX_CLASS_2D && index == 0 {
                     0
                 } else {
@@ -207,7 +210,8 @@ impl Residual {
                     }
                 }
             }
-            self.levels[place] = (level | level.min(3) << 8) as u16;
+            previous = (level | level.min(3) << 8) as u16;
+            self.levels[place] = previous;
             // Whether a level is zero is hard to predict, so there is no branch
             // on it: a zero is overwritten by what comes next.
             self.found[count & 1023] = (index as u16, level as u8);

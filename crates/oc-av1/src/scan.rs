@@ -20,6 +20,9 @@ pub struct Step {
     pub raster: u16,
     /// Position in [`crate::itx::Coefs`].
     pub place: u16,
+    /// All ones if the coefficient read just before, the next one of the scan,
+    /// is a neighbour that counts for the contexts of this one.
+    pub follows: u16,
     /// Offsets of the `coeff_base` and `coeff_br` contexts.
     pub base: u8,
     pub range: u8,
@@ -36,9 +39,11 @@ pub fn scan(size: usize, class: usize) -> &'static [Step] {
         let adjusted = adjusted_tx_size(size);
         let log2 = tx_w_log2(adjusted);
         let (mut rows, mut cols) = (0, 0);
-        order(size, class)
+        let order = order(size, class);
+        order
             .iter()
-            .map(|&raster| {
+            .enumerate()
+            .map(|(i, &raster)| {
                 let (row, col) = (raster as usize >> log2, raster as usize & ((1 << log2) - 1));
                 rows = rows.max(row + 1);
                 cols = cols.max(col + 1);
@@ -57,6 +62,16 @@ pub fn scan(size: usize, class: usize) -> &'static [Step] {
                     at: (row * LEVEL_STRIDE + col) as u16,
                     raster,
                     place: (col * 32 + row) as u16,
+                    follows: {
+                        // One further in the direction of the scan.
+                        let next = order.get(i + 1).map(|&next| next as usize);
+                        let neighbour = match class {
+                            TX_CLASS_VERT if col + 1 < 1 << log2 => Some(raster as usize + 1),
+                            TX_CLASS_HORIZ if row + 1 < tx_h(adjusted) => Some(raster as usize + (1 << log2)),
+                            _ => None,
+                        };
+                        if next.is_some() && next == neighbour { u16::MAX } else { 0 }
+                    },
                     base: base as u8,
                     range: if raster == 0 { 0 } else if near { 7 } else { 14 },
                     rows: rows as u8,
