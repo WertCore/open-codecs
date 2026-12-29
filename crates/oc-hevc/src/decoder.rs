@@ -323,6 +323,8 @@ pub struct Decoder {
     /// and the frames they have not been seen to finish.
     workers: Option<Workers<Context>>,
     in_flight: VecDeque<Arc<Frame>>,
+    /// Whether not even tiles may use other threads.
+    one_thread: bool,
     /// An error found after the end of the picture returned last.
     noted: Option<Error>,
     /// Stage timings accumulated since the decoder was created. With worker
@@ -342,10 +344,11 @@ impl Decoder {
     ///
     /// The pictures and errors are the same as with [`Decoder::new`], but they
     /// come later: an error in slice data is reported when its picture is due
-    /// for output, not when the slice arrives.
+    /// for output, not when the slice arrives. With one thread everything
+    /// happens on the calling thread, tiles included.
     pub fn with_threads(threads: usize) -> Decoder {
         let workers = (threads > 1).then(|| Workers::new(threads));
-        Decoder { workers, ..Decoder::default() }
+        Decoder { workers, one_thread: threads <= 1, ..Decoder::default() }
     }
 
     pub fn active_sps(&self) -> Option<&Sps> {
@@ -648,7 +651,8 @@ impl Decoder {
     ) -> Work {
         let (sps, pps) = (Arc::clone(sps), Arc::clone(pps));
         let Some(workers) = &self.workers else {
-            return Work::Here(PictureDecoder::new(sps, pps, poc, writer, true, &mut self.context));
+            let tiles = !self.one_thread;
+            return Work::Here(PictureDecoder::new(sps, pps, poc, writer, tiles, &mut self.context));
         };
         // One picture per thread at a time: more would only take memory. All
         // but the new one have their slices, so waiting for the oldest ends.
