@@ -609,7 +609,7 @@ fn peek_pps_id(nal: &[u8], hdr: &NalHeader) -> Result<u32> {
     if is_irap(hdr.nal_unit_type) {
         r.bit()?;
     }
-    r.ue()
+    Ok(r.ue()?)
 }
 
 fn decode_slice(

@@ -15,6 +15,7 @@ name = "ocprobe"
 path = "src/bin/ocprobe.rs"
 
 [dependencies]
+oc-bitstream = { path = "../oc-bitstream" }
 oc-avc = { path = "../oc-avc" }
 oc-vvc = { path = "../oc-vvc" }
 oc-hevc = { path = "../oc-hevc" }

@@ -15,11 +15,16 @@ name = "oc-avc"
 version = "0.1.0"
 
 [[package]]
+name = "oc-bitstream"
+version = "0.1.0"
+
+[[package]]
 name = "oc-cli"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
  "oc-avc",
+ "oc-bitstream",
  "oc-codecs",
  "oc-heif",
  "oc-hevc",
@@ -38,6 +43,7 @@ version = "0.1.0"
 dependencies = [
  "oc-av1",
  "oc-avc",
+ "oc-bitstream",
  "oc-hevc",
  "oc-media",
  "oc-mp4",
@@ -70,11 +76,15 @@ dependencies = [
 [[package]]
 name = "oc-hevc"
 version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+]
 
 [[package]]
 name = "oc-hevc-enc"
 version = "0.1.0"
 dependencies = [
+ "oc-bitstream",
  "oc-hevc",
  "oc-mp4",
 ]
@@ -107,7 +117,7 @@ version = "0.1.0"
 name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
- "oc-hevc",
+ "oc-bitstream",
 ]
 
 [[package]]
@@ -125,6 +135,9 @@ version = "0.1.0"
 [[package]]
 name = "oc-vvc"
 version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+]
 
 [[package]]
 name = "oc-wav"

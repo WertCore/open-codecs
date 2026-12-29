@@ -1578,7 +1578,7 @@ pub fn tile_boundaries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitreader::BitWriter;
+    use oc_bitstream::BitWriter;
 
     fn nal(unit_type_header: [u8; 2], rbsp: &[u8]) -> Vec<u8> {
         let mut v = unit_type_header.to_vec();

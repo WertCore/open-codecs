@@ -16,6 +16,7 @@
 //! the decoder's inverse transform — so FFmpeg, libde265 and our
 //! decoder all accept the stream and agree on it sample for sample.
 
+use oc_bitstream::BitWriter;
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
     init_contexts, ABS_MVD, CBF_CHROMA, CBF_LUMA, CU_SKIP, INTER_PRED, INTRA_CHROMA_PRED,
@@ -100,73 +101,6 @@ pub struct Config {
     /// unweighted prediction exactly.  `false` writes the pre-stage-6
     /// streams (flags clear, no tables) byte-for-byte.
     pub weighted: bool,
-}
-
-/// MSB-first bit writer for the Exp-Golomb header syntax.
-struct BitWriter {
-    bits: Vec<u8>,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        BitWriter { bits: Vec::new() }
-    }
-
-    fn u(&mut self, v: u32, n: u32) {
-        for k in (0..n).rev() {
-            self.bits.push(((v >> k) & 1) as u8);
-        }
-    }
-
-    fn ue(&mut self, v: u32) {
-        let v = v + 1;
-        let n = 31 - v.leading_zeros();
-        for _ in 0..n {
-            self.bits.push(0);
-        }
-        self.u(v, n + 1);
-    }
-
-    fn se(&mut self, v: i32) {
-        let k = if v == 0 {
-            0
-        } else if v > 0 {
-            2 * v as u32 - 1
-        } else {
-            (-2 * v) as u32
-        };
-        self.ue(k);
-    }
-
-    fn flag(&mut self, b: bool) {
-        self.bits.push(b as u8);
-    }
-
-    /// byte_alignment(): one set bit, then zeros to a byte boundary.
-    fn align_one(&mut self) {
-        self.bits.push(1);
-        while self.bits.len() % 8 != 0 {
-            self.bits.push(0);
-        }
-    }
-
-    /// rbsp_trailing_bits(): one set bit, then zeros to a byte boundary.
-    fn trailing(&mut self) {
-        self.align_one();
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity((self.bits.len() + 7) / 8);
-        for chunk in self.bits.chunks(8) {
-            let mut b = 0u8;
-            for &bit in chunk {
-                b = (b << 1) | bit;
-            }
-            b <<= 8 - chunk.len();
-            out.push(b);
-        }
-        out
-    }
 }
 
 /// CABAC encoder mirroring the decoder's interval process: the low
@@ -301,7 +235,7 @@ impl<'m> CabacEncoder<'m> {
 
 fn nal_unit(nal_type: u8, rbsp: &[u8]) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 1, nal_type << 1, 0x01];
-    out.extend_from_slice(&oc_hevc::bitreader::rbsp_to_ebsp(rbsp));
+    out.extend_from_slice(&oc_bitstream::rbsp::rbsp_to_ebsp(rbsp));
     out
 }
 
@@ -2092,7 +2026,7 @@ fn slice_nal_intra(cfg: &Config, yuv: &[u8]) -> (Vec<u8>, RefPic) {
     hw.ue(0); // slice_pic_parameter_set_id
     hw.ue(2); // slice_type (I)
     hw.se(0); // slice_qp_delta
-    hw.align_one();
+    hw.trailing();
     let header = hw.into_bytes();
 
     let (w, h) = (cfg.width as usize, cfg.height as usize);
@@ -2598,7 +2532,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
     }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
-    hw.align_one();
+    hw.trailing();
     let header = hw.into_bytes();
 
     let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
@@ -2835,7 +2769,7 @@ fn slice_nal_b(
     }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
-    hw.align_one();
+    hw.trailing();
     let header = hw.into_bytes();
 
     let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
