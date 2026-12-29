@@ -787,6 +787,239 @@ pub fn average(dst: &mut [u8], a: &[u8], b: &[u8]) {
     }
 }
 
+/// Which combination of the two prediction blocks to write.
+#[derive(Clone, Copy, Debug)]
+pub enum Combine {
+    /// Default bi-prediction average (8-269).
+    Average,
+    /// Explicit or implicit bi-predictive weights (8-272).
+    Bi(Weight, Weight),
+    /// Single-list explicit weight (8-270, 8-271) applied to block `a`.
+    Uni(Weight),
+}
+
+/// Combine w x h prediction blocks `a` and `b` (rows `w` apart, each
+/// readable for at least 8 bytes per row) into `dst` (rows `ds` apart).
+pub fn combine_block(
+    dst: &mut [u8],
+    ds: usize,
+    a: &[u8],
+    b: &[u8],
+    w: usize,
+    h: usize,
+    op: Combine,
+) {
+    let need = (h - 1) * w + w.max(8);
+    assert!(
+        matches!(w, 2 | 4 | 8 | 16)
+            && h >= 1
+            && a.len() >= need
+            && b.len() >= need
+            && ds >= w
+            && dst.len() >= (h - 1) * ds + w
+    );
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: bounds asserted above; NEON is a baseline aarch64 feature.
+    unsafe {
+        neon_w::combine(dst.as_mut_ptr(), ds, a.as_ptr(), b.as_ptr(), w, h, op)
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature.
+    unsafe {
+        sse2_w::combine(dst.as_mut_ptr(), ds, a.as_ptr(), b.as_ptr(), w, h, op)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    combine_block_scalar(dst, ds, a, b, w, h, op)
+}
+
+/// Scalar reference for [`combine_block`].
+pub fn combine_block_scalar(
+    dst: &mut [u8],
+    ds: usize,
+    a: &[u8],
+    b: &[u8],
+    w: usize,
+    h: usize,
+    op: Combine,
+) {
+    for yy in 0..h {
+        let d = &mut dst[yy * ds..yy * ds + w];
+        let (ra, rb) = (&a[yy * w..yy * w + w], &b[yy * w..yy * w + w]);
+        match op {
+            Combine::Average => average(d, ra, rb),
+            Combine::Bi(w0, w1) => weight_bi(d, ra, rb, w0, w1),
+            Combine::Uni(wt) => weight_uni(d, ra, wt),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_w {
+    use super::{Combine, Weight};
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn store(o: *mut u8, v: uint8x8_t, n: usize) {
+        unsafe {
+            match n {
+                8 => vst1_u8(o, v),
+                4 => (o as *mut u32).write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(v))),
+                _ => (o as *mut u16).write_unaligned(vget_lane_u16::<0>(vreinterpret_u16_u8(v))),
+            }
+        }
+    }
+
+    /// ((a*wa + b*wb + round) >> shift) + off, clipped, for 8 samples.
+    #[inline(always)]
+    unsafe fn weigh(
+        a: uint8x8_t,
+        b: uint8x8_t,
+        wa: i16,
+        wb: i16,
+        round: int32x4_t,
+        shift: int32x4_t,
+        off: int32x4_t,
+    ) -> uint8x8_t {
+        unsafe {
+            let a = vreinterpretq_s16_u16(vmovl_u8(a));
+            let b = vreinterpretq_s16_u16(vmovl_u8(b));
+            let lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(a), wa), vget_low_s16(b), wb);
+            let hi = vmlal_n_s16(vmull_n_s16(vget_high_s16(a), wa), vget_high_s16(b), wb);
+            let lo = vaddq_s32(vshlq_s32(vaddq_s32(lo, round), shift), off);
+            let hi = vaddq_s32(vshlq_s32(vaddq_s32(hi, round), shift), off);
+            vqmovun_s16(vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)))
+        }
+    }
+
+    pub unsafe fn combine(
+        d: *mut u8,
+        ds: usize,
+        a: *const u8,
+        b: *const u8,
+        w: usize,
+        h: usize,
+        op: Combine,
+    ) {
+        unsafe {
+            // Weighted forms as (a*wa + b*wb + round) >> shift, + off.
+            let (wa, wb, round, shift, off) = match op {
+                Combine::Average => (0, 0, 0, 0, 0),
+                Combine::Bi(w0, w1) => (
+                    w0.w,
+                    w1.w,
+                    1 << w0.log_wd,
+                    w0.log_wd as i32 + 1,
+                    (w0.o + w1.o + 1) >> 1,
+                ),
+                Combine::Uni(Weight { w, o, log_wd }) => (
+                    w,
+                    0,
+                    if log_wd >= 1 { 1 << (log_wd - 1) } else { 0 },
+                    log_wd as i32,
+                    o,
+                ),
+            };
+            let (round, shift, off) = (vdupq_n_s32(round), vdupq_n_s32(-shift), vdupq_n_s32(off));
+            let n = w.min(8);
+            for yy in 0..h {
+                for c in (0..w).step_by(8) {
+                    let pa = vld1_u8(a.add(yy * w + c));
+                    let pb = vld1_u8(b.add(yy * w + c));
+                    let v = match op {
+                        Combine::Average => vrhadd_u8(pa, pb),
+                        _ => weigh(pa, pb, wa as i16, wb as i16, round, shift, off),
+                    };
+                    store(d.add(yy * ds + c), v, n);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sse2_w {
+    use super::{Combine, Weight};
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn store(o: *mut u8, v: __m128i, n: usize) {
+        unsafe {
+            match n {
+                8 => _mm_storel_epi64(o as *mut __m128i, v),
+                4 => (o as *mut i32).write_unaligned(_mm_cvtsi128_si32(v)),
+                _ => (o as *mut u16).write_unaligned(_mm_cvtsi128_si32(v) as u16),
+            }
+        }
+    }
+
+    /// 32-bit products of 8 i16 lanes by a constant: (low 4, high 4).
+    #[inline(always)]
+    unsafe fn mul32(x: __m128i, k: __m128i) -> (__m128i, __m128i) {
+        unsafe {
+            let lo = _mm_mullo_epi16(x, k);
+            let hi = _mm_mulhi_epi16(x, k);
+            (_mm_unpacklo_epi16(lo, hi), _mm_unpackhi_epi16(lo, hi))
+        }
+    }
+
+    pub unsafe fn combine(
+        d: *mut u8,
+        ds: usize,
+        a: *const u8,
+        b: *const u8,
+        w: usize,
+        h: usize,
+        op: Combine,
+    ) {
+        unsafe {
+            let (wa, wb, round, shift, off) = match op {
+                Combine::Average => (0, 0, 0, 0, 0),
+                Combine::Bi(w0, w1) => (
+                    w0.w,
+                    w1.w,
+                    1 << w0.log_wd,
+                    w0.log_wd as i64 + 1,
+                    (w0.o + w1.o + 1) >> 1,
+                ),
+                Combine::Uni(Weight { w, o, log_wd }) => (
+                    w,
+                    0,
+                    if log_wd >= 1 { 1 << (log_wd - 1) } else { 0 },
+                    log_wd as i64,
+                    o,
+                ),
+            };
+            let z = _mm_setzero_si128();
+            let (ka, kb) = (_mm_set1_epi16(wa as i16), _mm_set1_epi16(wb as i16));
+            let (round, off) = (_mm_set1_epi32(round), _mm_set1_epi32(off));
+            let count = _mm_cvtsi64_si128(shift);
+            let n = w.min(8);
+            for yy in 0..h {
+                for c in (0..w).step_by(8) {
+                    let pa = _mm_loadl_epi64(a.add(yy * w + c) as *const __m128i);
+                    let pb = _mm_loadl_epi64(b.add(yy * w + c) as *const __m128i);
+                    let v = match op {
+                        Combine::Average => _mm_avg_epu8(pa, pb),
+                        _ => {
+                            let (al, ah) = mul32(_mm_unpacklo_epi8(pa, z), ka);
+                            let (bl, bh) = mul32(_mm_unpacklo_epi8(pb, z), kb);
+                            let f = |p: __m128i, q: __m128i| {
+                                _mm_add_epi32(
+                                    _mm_sra_epi32(_mm_add_epi32(_mm_add_epi32(p, q), round), count),
+                                    off,
+                                )
+                            };
+                            let v = _mm_packs_epi32(f(al, bl), f(ah, bh));
+                            _mm_packus_epi16(v, v)
+                        }
+                    };
+                    store(d.add(yy * ds + c), v, n);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,6 +1201,47 @@ mod tests {
         // Position 3 + 4/8: halfway between 0 and 64.
         mc_chroma(&p, 3, 0, 2, 1, [4, 0], &mut out, 2);
         assert_eq!(out[0], 32);
+    }
+
+    #[test]
+    fn simd_combine_matches_scalar() {
+        let mut seed = 99u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) as i32
+        };
+        for _ in 0..3000 {
+            let (w, h) = [
+                (16, 16),
+                (16, 8),
+                (8, 16),
+                (8, 8),
+                (8, 4),
+                (4, 8),
+                (4, 4),
+                (4, 2),
+                (2, 4),
+                (2, 2),
+            ][rnd() as usize % 10];
+            let a: Vec<u8> = (0..264).map(|_| rnd() as u8).collect();
+            let b: Vec<u8> = (0..264).map(|_| rnd() as u8).collect();
+            let log_wd = (rnd() % 8) as u32;
+            let wt = |r: i32| Weight {
+                w: r % 256 - 128,
+                o: (r >> 8) % 256 - 128,
+                log_wd,
+            };
+            let op = match rnd() % 3 {
+                0 => Combine::Average,
+                1 => Combine::Bi(wt(rnd()), wt(rnd())),
+                _ => Combine::Uni(wt(rnd())),
+            };
+            let mut d1 = vec![7u8; 24 * 16];
+            let mut d2 = d1.clone();
+            combine_block(&mut d1, 24, &a, &b, w, h, op);
+            combine_block_scalar(&mut d2, 24, &a, &b, w, h, op);
+            assert_eq!(d1, d2, "{w}x{h} {op:?}");
+        }
     }
 
     #[test]

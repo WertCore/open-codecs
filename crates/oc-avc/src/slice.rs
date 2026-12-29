@@ -2790,48 +2790,36 @@ impl<'a> SliceDecoder<'a> {
                 inter::mc_chroma(&r.v, cxi, cyi, cw, ch, mvs[list], &mut cpred[list][1], cw);
             }
         }
-        // Combine one plane's predictions row by row into the picture.
-        let combine = |dst: &mut [u8],
-                       stride: usize,
-                       bw: usize,
-                       bh: usize,
-                       p0: &[u8],
-                       p1: &[u8],
-                       c: usize| {
-            for yy in 0..bh {
-                let d = &mut dst[yy * stride..yy * stride + bw];
-                let a = &p0[yy * bw..yy * bw + bw];
-                let b = &p1[yy * bw..yy * bw + bw];
-                match mode {
-                    Mode::Average => inter::average(d, a, b),
-                    Mode::Bi(w0, w1) => inter::weight_bi(d, a, b, w0[c], w1[c]),
-                    Mode::Uni(list, wt) => {
-                        inter::weight_uni(d, if list == 0 { a } else { b }, wt[c])
-                    }
-                    Mode::Copy(_) => unreachable!(),
-                }
-            }
+        // Combine the predictions straight into the picture.
+        let op = |c: usize| match mode {
+            Mode::Average => inter::Combine::Average,
+            Mode::Bi(w0, w1) => inter::Combine::Bi(w0[c], w1[c]),
+            Mode::Uni(_, wt) => inter::Combine::Uni(wt[c]),
+            Mode::Copy(_) => unreachable!(),
         };
-        combine(&mut pic.y.data[lo..], ys, w, h, &luma[0], &luma[1], 0);
+        // Single-list weighting reads the used list as block `a`.
+        let (l0, l1) = match mode {
+            Mode::Uni(1, _) => (1, 0),
+            _ => (0, 1),
+        };
+        inter::combine_block(&mut pic.y.data[lo..], ys, &luma[l0], &luma[l1], w, h, op(0));
         if chroma {
-            combine(
-                &mut pic.u.data[co..],
-                cs,
-                cw,
-                ch,
-                &cpred[0][0],
-                &cpred[1][0],
-                1,
-            );
-            combine(
-                &mut pic.v.data[co..],
-                cs,
-                cw,
-                ch,
-                &cpred[0][1],
-                &cpred[1][1],
-                2,
-            );
+            for c in 0..2 {
+                let plane = if c == 0 {
+                    &mut pic.u.data
+                } else {
+                    &mut pic.v.data
+                };
+                inter::combine_block(
+                    &mut plane[co..],
+                    cs,
+                    &cpred[l0][c],
+                    &cpred[l1][c],
+                    cw,
+                    ch,
+                    op(1 + c),
+                );
+            }
         }
         Ok(())
     }
