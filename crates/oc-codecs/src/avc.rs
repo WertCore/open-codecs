@@ -23,8 +23,8 @@ static INFO: CodecInfo = CodecInfo {
     ],
     extensions: &[".h264", ".264", ".avc"],
     // Progressive 8-bit 4:2:0/4:0:0 only (interlaced, 4:2:2/4:4:4 and high
-    // bit depth are rejected) and slower than the inbox decoder: registering
-    // it as preferred would take H.264 playback away from a complete one.
+    // bit depth are rejected): registering it as preferred would take
+    // H.264 playback away from a decoder that handles every stream.
     preferred: false,
 };
 
@@ -36,8 +36,11 @@ impl Codec for Avc {
     }
 
     fn create(&self) -> Box<dyn FrameDecoder> {
+        // Frame threading: up to one picture per core (at most 8) in
+        // flight, at the cost of that many frames of output latency.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
         Box::new(AvcDecoder {
-            decoder: Decoder::new(),
+            decoder: Decoder::with_threads(threads),
         })
     }
 
