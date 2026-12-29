@@ -10,43 +10,154 @@ use crate::spec_tables::{CABAC_INIT, RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS
 
 pub const NUM_CTX: usize = 460;
 
-/// Context state after an MPS / LPS bin, indexed by (pStateIdx << 1) |
-/// valMPS (Table 9-45, with valMPS flipping on an LPS at pStateIdx 0).
-const fn transitions() -> ([u8; 128], [u8; 128]) {
-    let mut mps = [0u8; 128];
-    let mut lps = [0u8; 128];
+/// rangeTabLPS (Table 9-44) and the state transitions (Table 9-45), indexed
+/// by the context state byte (pStateIdx << 1) | valMPS. valMPS flips on an
+/// LPS at pStateIdx 0.
+const fn tables() -> ([u8; 512], [u8; 256]) {
+    let mut lps = [0u8; 512];
+    let mut next = [0u8; 256];
     let mut s = 0;
     while s < 128 {
         let state = s >> 1;
         let val = (s & 1) as u8;
-        mps[s] = (TRANS_IDX_MPS[state] << 1) | val;
+        let mut q = 0;
+        while q < 4 {
+            lps[s * 4 + q] = RANGE_TAB_LPS[state][q];
+            q += 1;
+        }
+        next[s] = (TRANS_IDX_MPS[state] << 1) | val;
         let flip = if state == 0 { 1 - val } else { val };
-        lps[s] = (TRANS_IDX_LPS[state] << 1) | flip;
+        next[128 + s] = (TRANS_IDX_LPS[state] << 1) | flip;
         s += 1;
     }
-    (mps, lps)
+    (lps, next)
 }
-const NEXT: ([u8; 128], [u8; 128]) = transitions();
+static TABLES: ([u8; 512], [u8; 256]) = tables();
 
-/// Bits below the binary point kept ready before every operation; one
-/// decision or terminate renormalises by at most 7, a bypass by 1.
-const MIN_BITS: u32 = 8;
+/// Position of codIOffset's lowest bit in [`Engine::value`]. The offset has
+/// nine bits, ten for a moment while a bypass bin is decoded.
+const POINT: u32 = 54;
 
-pub struct Cabac<'a> {
+/// The arithmetic decoding engine (9.3.1.2, 9.3.3.2). A copy is cheap, so
+/// loops over many bins keep one in registers.
+#[derive(Clone, Copy)]
+pub struct Engine<'a> {
     data: &'a [u8],
-    /// Next byte to load into `value`.
+    /// First byte of `data` that is not counted in `avail`.
     byte: usize,
     /// codIRange, exactly as in the 9-bit model.
     range: u32,
-    /// codIOffset * 2^bits plus the next `bits` bits of the stream, so
-    /// that `codIOffset >= x` exactly when `value >= x << bits`, and
-    /// renormalising by n bits is `bits -= n`.
+    /// Valid stream bits in `value` below [`POINT`]. Negative for a moment,
+    /// while low bits of the offset are missing.
+    avail: i32,
+    /// codIOffset << POINT, followed by the next bits of the stream. The
+    /// comparison with codIRange needs no variable shift this way, and
+    /// renormalising is one shift.
     value: u64,
-    bits: u32,
+}
+
+impl<'a> Engine<'a> {
+    /// Fill `value` below the valid bits. The bits that do not make a whole
+    /// byte are not counted; the next refill puts the same ones there.
+    #[inline(always)]
+    fn refill(&mut self) {
+        let word = match self.data.get(self.byte..self.byte + 8) {
+            Some(b) => u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            None => self.last_word(),
+        };
+        let shift = (64 - POINT as i32 + self.avail) as u32;
+        self.value |= word >> shift;
+        let bytes = (64 - shift) / 8;
+        self.byte += bytes as usize;
+        self.avail += 8 * bytes as i32;
+    }
+
+    /// Past the end of the data zeros are read; a conforming stream never
+    /// needs them and damaged streams fail on syntax checks.
+    #[cold]
+    fn last_word(&self) -> u64 {
+        let mut b = [0u8; 8];
+        let rest = self.data.get(self.byte..).unwrap_or(&[]);
+        let n = rest.len().min(8);
+        b[..n].copy_from_slice(&rest[..n]);
+        u64::from_be_bytes(b)
+    }
+
+    /// DecodeDecision (9.3.3.2.1) with the context state `ctx`.
+    #[inline(always)]
+    pub fn decision(&mut self, ctx: &mut u8) -> u32 {
+        let s = (*ctx & 127) as usize;
+        let lps = TABLES.0[s * 4 + ((self.range >> 6) & 3) as usize] as u32;
+        let mps_range = self.range - lps;
+        let scaled = (mps_range as u64) << POINT;
+        let is_lps = self.value >= scaled;
+        self.range = if is_lps { lps } else { mps_range };
+        self.value -= if is_lps { scaled } else { 0 };
+        *ctx = TABLES.1[s + ((is_lps as usize) << 7)];
+        self.renorm();
+        (s as u32 & 1) ^ is_lps as u32
+    }
+
+    /// Shift codIRange back into 256..=510 (RenormD, 9.3.3.2.2).
+    #[inline(always)]
+    fn renorm(&mut self) {
+        let n = self.range.leading_zeros() - 23;
+        self.range <<= n;
+        self.value <<= n;
+        self.avail -= n as i32;
+        if self.avail < 0 {
+            self.refill();
+        }
+    }
+
+    /// DecodeBypass (9.3.3.2.3).
+    #[inline(always)]
+    pub fn bypass(&mut self) -> u32 {
+        self.value <<= 1;
+        self.avail -= 1;
+        if self.avail < 0 {
+            self.refill();
+        }
+        let scaled = (self.range as u64) << POINT;
+        let bin = self.value >= scaled;
+        self.value -= if bin { scaled } else { 0 };
+        bin as u32
+    }
+
+    /// `v` with the sign a bypass bin gives: 1 is negative.
+    #[inline(always)]
+    pub fn bypass_sign(&mut self, v: i32) -> i32 {
+        let negative = -(self.bypass() as i32);
+        (v ^ negative) - negative
+    }
+
+    /// Exp-Golomb suffix of order `k` (UEGk, 9.3.2.3), if it is not longer
+    /// than any valid value needs.
+    #[inline(never)]
+    pub fn exp_golomb(&mut self, mut k: u32) -> Option<i32> {
+        let mut v = 0;
+        while self.bypass() == 1 {
+            v += 1 << k;
+            k += 1;
+            if k > 24 {
+                return None;
+            }
+        }
+        while k > 0 {
+            k -= 1;
+            v += (self.bypass() as i32) << k;
+        }
+        Some(v)
+    }
+}
+
+pub struct Cabac<'a> {
+    pub engine: Engine<'a>,
+    /// (pStateIdx << 1) | valMPS per context. The size lets a masked index
+    /// go without a bounds check.
+    pub ctx: [u8; 512],
     /// Bit position for the next `start`.
     restart: usize,
-    /// (pStateIdx << 1) | valMPS per context.
-    ctx: [u8; NUM_CTX],
 }
 
 impl<'a> Cabac<'a> {
@@ -55,13 +166,15 @@ impl<'a> Cabac<'a> {
     /// at bit `pos` (already byte aligned).
     pub fn new(data: &'a [u8], pos: usize, slice_qp: i32, init_col: usize) -> Result<Cabac<'a>> {
         let mut c = Cabac {
-            data,
-            byte: 0,
-            range: 510,
-            value: 0,
-            bits: 0,
+            engine: Engine {
+                data,
+                byte: 0,
+                range: 510,
+                avail: 0,
+                value: 0,
+            },
+            ctx: [0; 512],
             restart: pos,
-            ctx: [0; NUM_CTX],
         };
         let qp = slice_qp.clamp(0, 51);
         for (i, row) in CABAC_INIT.iter().enumerate() {
@@ -77,104 +190,58 @@ impl<'a> Cabac<'a> {
         Ok(c)
     }
 
-    /// Load whole bytes until more than 47 bits sit below the binary
-    /// point. Past the end of the data zeros are read; a conforming stream
-    /// never needs them and damaged streams fail on syntax checks.
-    #[inline]
-    fn refill(&mut self) {
-        while self.bits <= 47 {
-            let b = self.data.get(self.byte).copied().unwrap_or(0);
-            self.byte += 1;
-            self.value = (self.value << 8) | b as u64;
-            self.bits += 8;
-        }
-    }
-
     /// (Re)initialise the arithmetic decoding engine (9.3.1.2): codIRange
     /// = 510 and codIOffset = the next 9 bits.
     pub fn start(&mut self) -> Result<()> {
         let pos = self.restart;
-        if pos + 9 > self.data.len() * 8 {
+        let e = &mut self.engine;
+        if pos + 9 > e.data.len() * 8 {
             return Err(Error::UnexpectedEof);
         }
-        self.byte = pos / 8;
-        self.value = 0;
-        self.bits = 0;
-        self.refill();
+        e.byte = pos / 8;
+        e.value = 0;
+        // Nothing is valid yet, not even the nine bits of the offset.
+        e.avail = -9;
+        e.refill();
         // Drop the bits before `pos` in its first byte.
         let skip = (pos % 8) as u32;
-        self.bits -= skip;
-        self.value &= (1u64 << self.bits) - 1;
-        // The top 9 of the remaining bits are codIOffset.
-        self.bits -= 9;
-        self.range = 510;
-        if self.value >> self.bits >= 510 {
+        e.value = (e.value << skip) & ((1 << (POINT + 9)) - 1);
+        e.avail -= skip as i32;
+        if e.avail < 0 {
+            e.refill();
+        }
+        e.range = 510;
+        if e.value >= 510 << POINT {
             return Err(Error::Invalid("CABAC codIOffset out of range"));
         }
         Ok(())
     }
 
     pub fn exhausted(&self) -> bool {
-        self.position() > self.data.len() * 8 + 64
-    }
-
-    #[inline]
-    fn renorm(&mut self) {
-        // Shift codIRange back into 256..=510 (RenormD, 9.3.3.2.2).
-        let n = self.range.leading_zeros() - 23;
-        self.range <<= n;
-        self.bits -= n;
-        if self.bits < MIN_BITS {
-            self.refill();
-        }
+        self.position() > self.engine.data.len() * 8 + 64
     }
 
     /// DecodeDecision (9.3.3.2.1).
     #[inline]
     pub fn decision(&mut self, ctx_idx: usize) -> u32 {
-        let s = self.ctx[ctx_idx] as usize;
-        let lps = RANGE_TAB_LPS[s >> 1][((self.range >> 6) & 3) as usize] as u32;
-        let mps_range = self.range - lps;
-        let scaled = (mps_range as u64) << self.bits;
-        let bin;
-        if self.value >= scaled {
-            self.value -= scaled;
-            self.range = lps;
-            bin = (s as u32 & 1) ^ 1;
-            self.ctx[ctx_idx] = NEXT.1[s];
-        } else {
-            self.range = mps_range;
-            bin = s as u32 & 1;
-            self.ctx[ctx_idx] = NEXT.0[s];
-        }
-        self.renorm();
-        bin
+        self.engine.decision(&mut self.ctx[ctx_idx & 511])
     }
 
     /// DecodeBypass (9.3.3.2.3).
     #[inline]
     pub fn bypass(&mut self) -> u32 {
-        self.bits -= 1;
-        let scaled = (self.range as u64) << self.bits;
-        let bin = if self.value >= scaled {
-            self.value -= scaled;
-            1
-        } else {
-            0
-        };
-        if self.bits < MIN_BITS {
-            self.refill();
-        }
-        bin
+        self.engine.bypass()
     }
 
     /// DecodeTerminate (9.3.3.2.4).
+    #[inline]
     pub fn terminate(&mut self) -> u32 {
-        self.range -= 2;
-        if self.value >= (self.range as u64) << self.bits {
+        let e = &mut self.engine;
+        e.range -= 2;
+        if e.value >= (e.range as u64) << POINT {
             1
         } else {
-            self.renorm();
+            e.renorm();
             0
         }
     }
@@ -182,7 +249,7 @@ impl<'a> Cabac<'a> {
     /// Bit position of the 9-bit model: right after the last bit it has
     /// consumed.
     pub fn position(&self) -> usize {
-        self.byte * 8 - self.bits as usize
+        self.engine.byte * 8 - self.engine.avail as usize
     }
 
     /// Restart position for the next [`Cabac::start`] (after I_PCM).
@@ -191,7 +258,7 @@ impl<'a> Cabac<'a> {
     }
 
     pub fn data(&self) -> &'a [u8] {
-        self.data
+        self.engine.data
     }
 }
 
@@ -217,7 +284,7 @@ mod tests {
         pos: usize,
         range: u32,
         offset: u32,
-        ctx: [u8; NUM_CTX],
+        ctx: [u8; 512],
     }
 
     impl Model<'_> {
@@ -311,7 +378,7 @@ mod tests {
                     break;
                 }
                 assert_eq!(fast.position(), slow.pos);
-                assert_eq!(fast.range, slow.range);
+                assert_eq!(fast.engine.range, slow.range);
             }
             assert_eq!(fast.ctx, slow.ctx);
         }

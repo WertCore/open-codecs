@@ -18,29 +18,29 @@
 //! named `Unsupported` errors; nothing unimplemented is silently
 //! misdecoded.
 //!
-//! Safe Rust is the default. The only `unsafe` code is the SIMD pixel
-//! kernels (NEON on aarch64, SSE2 on x86_64: baseline features of each
-//! target, so no runtime detection is needed). Each kernel's caller
-//! checks the memory it may touch, and unit tests require every kernel
-//! to match its scalar reference.
-
-// Deny `unsafe` everywhere on targets without SIMD kernels.
-#![cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
-    forbid(unsafe_code)
-)]
+//! Safe Rust is the default. `unsafe` code is confined to two places. One
+//! is the SIMD kernels (NEON on aarch64, SSE2 on x86_64: baseline features
+//! of each target, so no runtime detection is needed): each kernel's caller
+//! checks the memory it may touch, and unit tests require every kernel to
+//! match its scalar reference. The other is [`shared`], where a frame is
+//! split between the thread that decodes it and those that predict from its
+//! finished rows.
 
 pub mod bitreader;
 pub mod cabac;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
+mod frame;
 pub mod inter;
 pub mod intra;
 pub mod mbinfo;
+mod mvpred;
 pub mod nal;
 pub mod param;
 pub mod picture;
+mod recon;
+mod residual;
 pub mod shared;
 pub mod slice;
 pub mod spec_tables;

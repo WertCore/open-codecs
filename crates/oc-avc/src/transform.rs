@@ -16,6 +16,29 @@ pub const ZIGZAG_8X8: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// The transforms start with the rows of the coefficient matrix. Stored
+/// transposed, a row's coefficients are in four (or eight) registers at the
+/// same position, and the first pass runs over all rows at once. These are
+/// the scans to transposed positions.
+pub const ZIGZAG_4X4_T: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut k = 0;
+    while k < 16 {
+        t[k] = (ZIGZAG_4X4[k] % 4 * 4 + ZIGZAG_4X4[k] / 4) as u8;
+        k += 1;
+    }
+    t
+};
+pub const ZIGZAG_8X8_T: [u8; 64] = {
+    let mut t = [0; 64];
+    let mut k = 0;
+    while k < 64 {
+        t[k] = (ZIGZAG_8X8[k] % 8 * 8 + ZIGZAG_8X8[k] / 8) as u8;
+        k += 1;
+    }
+    t
+};
+
 /// Default_4x4_Intra / Default_4x4_Inter in scan order (Table 7-3).
 pub const DEFAULT_4X4_INTRA: [u8; 16] = [
     6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
@@ -83,12 +106,13 @@ fn norm_adjust8(m: usize, i: usize, j: usize) -> i32 {
 }
 
 /// Scaling matrices of the active parameter sets, already expanded to
-/// LevelScale4x4 / LevelScale8x8 (8-313, 8-316) in raster order.
+/// LevelScale4x4 / LevelScale8x8 (8-313, 8-316), transposed like the
+/// coefficients.
 #[derive(Clone, Debug)]
 pub struct LevelScale {
-    /// [list 0..6][qP % 6][raster 16]: Intra Y, Cb, Cr, Inter Y, Cb, Cr.
+    /// [list 0..6][qP % 6][16]: Intra Y, Cb, Cr, Inter Y, Cb, Cr.
     pub ls4: [[[i32; 16]; 6]; 6],
-    /// [list 0..6][qP % 6][raster 64]: Intra Y, Inter Y, Intra Cb, Inter Cb, Intra Cr, Inter Cr.
+    /// [list 0..6][qP % 6][64]: Intra Y, Inter Y, Intra Cb, Inter Cb, Intra Cr, Inter Cr.
     pub ls8: [[[i32; 64]; 6]; 6],
 }
 
@@ -99,8 +123,8 @@ impl LevelScale {
         let mut ls8 = [[[0i32; 64]; 6]; 6];
         for l in 0..6 {
             let mut w = [0i32; 16];
-            for (k, &pos) in ZIGZAG_4X4.iter().enumerate() {
-                w[pos] = lists4[l][k] as i32;
+            for (k, &pos) in ZIGZAG_4X4_T.iter().enumerate() {
+                w[pos as usize] = lists4[l][k] as i32;
             }
             for m in 0..6 {
                 for pos in 0..16 {
@@ -108,8 +132,8 @@ impl LevelScale {
                 }
             }
             let mut w8 = [0i32; 64];
-            for (k, &pos) in ZIGZAG_8X8.iter().enumerate() {
-                w8[pos] = lists8[l][k] as i32;
+            for (k, &pos) in ZIGZAG_8X8_T.iter().enumerate() {
+                w8[pos as usize] = lists8[l][k] as i32;
             }
             for m in 0..6 {
                 for pos in 0..64 {
@@ -128,49 +152,18 @@ impl LevelScale {
 /// Scaled coefficients of 8-bit video fit 16 bits: 8.5.10 to 8.5.13
 /// forbid values outside -2^(7 + bitDepth) to 2^(7 + bitDepth) - 1.
 /// Crafted levels can exceed that, so the products wrap and keep their
-/// low 16 bits. The result is meaningless then, but every sum in the
-/// inverse transforms stays far from overflowing.
+/// low 16 bits. The result is meaningless then, but the same everywhere.
 #[inline]
 fn fit(v: i32) -> i32 {
     v as i16 as i32
 }
 
-/// Scale a 4x4 block in place (8.5.12.1). When `skip_dc` is set the
-/// (0,0) coefficient is left untouched (it already holds a DC value
-/// from the Intra_16x16 or chroma DC path).
-///
-/// No test for zero coefficients: they scale to zero anyway (`add` is
-/// below 1 << sh), and without the branch the loop vectorises.
-pub fn scale_4x4(c: &mut [i32; 16], ls: &[i32; 16], qp: i32, skip_dc: bool) {
-    let start = if skip_dc { 1 } else { 0 };
-    if qp >= 24 {
-        let sh = (qp / 6 - 4) as u32;
-        for k in start..16 {
-            c[k] = fit(c[k].wrapping_mul(ls[k]) << sh);
-        }
-    } else {
-        let sh = (4 - qp / 6) as u32;
-        let add = 1 << (sh - 1);
-        for k in start..16 {
-            c[k] = fit(c[k].wrapping_mul(ls[k]).wrapping_add(add) >> sh);
-        }
-    }
-}
-
-/// Scale an 8x8 block in place (8.5.13.1).
-pub fn scale_8x8(c: &mut [i32; 64], ls: &[i32; 64], qp: i32) {
-    if qp >= 36 {
-        let sh = (qp / 6 - 6) as u32;
-        for k in 0..64 {
-            c[k] = fit(c[k].wrapping_mul(ls[k]) << sh);
-        }
-    } else {
-        let sh = (6 - qp / 6) as u32;
-        let add = 1 << (sh - 1);
-        for k in 0..64 {
-            c[k] = fit(c[k].wrapping_mul(ls[k]).wrapping_add(add) >> sh);
-        }
-    }
+/// Scale one coefficient (8.5.12.1 with `SHIFT` 4, 8.5.13.1 with 6), `per`
+/// being qP / 6. The standard shifts left by qP / 6 - SHIFT, or right with
+/// rounding if that is negative; shifting left first gives the same.
+#[inline(always)]
+pub fn scale<const SHIFT: u32>(level: i32, ls: i32, per: u32) -> i16 {
+    (level.wrapping_mul(ls << per).wrapping_add(1 << (SHIFT - 1)) >> SHIFT) as i16
 }
 
 /// Intra_16x16 luma DC: inverse Hadamard then scaling (8.5.10).
@@ -220,80 +213,411 @@ pub fn chroma_dc_420(c: &mut [i32; 4], ls00: i32, qp: i32) {
     }
 }
 
-/// Inverse 4x4 transform (8.5.12.2) of scaled coefficients `d`,
-/// adding the residual (with the final (x + 32) >> 6) to `pred`.
-pub fn idct4_add(d: &[i32; 16], dst: &mut [u8], stride: usize) {
-    let mut t = [0i32; 16];
-    for i in 0..4 {
-        let r = &d[i * 4..i * 4 + 4];
-        let e0 = r[0] + r[2];
-        let e1 = r[0] - r[2];
-        let e2 = (r[1] >> 1) - r[3];
-        let e3 = r[1] + (r[3] >> 1);
-        t[i * 4] = e0 + e3;
-        t[i * 4 + 1] = e1 + e2;
-        t[i * 4 + 2] = e1 - e2;
-        t[i * 4 + 3] = e0 - e3;
+/// Add the residual of a block whose only coefficient is the DC one, `dc`,
+/// to `n` x `n` samples at `dst[at]`. Both transforms leave it unchanged.
+pub fn dc_add(dc: i16, dst: &mut [u8], at: usize, stride: usize, n: usize) {
+    let v = (dc.wrapping_add(32) >> 6) as i32;
+    if n == 4 {
+        dc_add_n::<4>(v, dst, at, stride)
+    } else {
+        dc_add_n::<8>(v, dst, at, stride)
     }
-    for j in 0..4 {
-        let (g0, g1, g2, g3) = (t[j], t[4 + j], t[8 + j], t[12 + j]);
-        let h0 = g0 + g2;
-        let h1 = g0 - g2;
-        let h2 = (g1 >> 1) - g3;
-        let h3 = g1 + (g3 >> 1);
-        let col = [h0 + h3, h1 + h2, h1 - h2, h0 - h3];
-        for i in 0..4 {
-            let p = &mut dst[i * stride + j];
-            *p = (*p as i32 + ((col[i] + 32) >> 6)).clamp(0, 255) as u8;
+}
+
+#[inline(always)]
+fn dc_add_n<const N: usize>(v: i32, dst: &mut [u8], at: usize, stride: usize) {
+    // One of the two is zero, and saturating bytes vectorise well.
+    let (up, down) = (v.clamp(0, 255) as u8, (-v).clamp(0, 255) as u8);
+    for y in 0..N {
+        let row: &mut [u8; N] = (&mut dst[at + y * stride..][..N])
+            .try_into()
+            .expect("N samples");
+        for p in row {
+            *p = p.saturating_add(up).saturating_sub(down);
         }
     }
 }
 
-/// Inverse 8x8 transform (8.5.13.2), adding the residual to `dst`.
-pub fn idct8_add(d: &[i32; 64], dst: &mut [u8], stride: usize) {
-    fn pass(x: [i32; 8]) -> [i32; 8] {
-        let e0 = x[0] + x[4];
-        let e1 = -x[3] + x[5] - x[7] - (x[7] >> 1);
-        let e2 = x[0] - x[4];
-        let e3 = x[1] + x[7] - x[3] - (x[3] >> 1);
-        let e4 = (x[2] >> 1) - x[6];
-        let e5 = -x[1] + x[7] + x[5] + (x[5] >> 1);
-        let e6 = x[2] + (x[6] >> 1);
-        let e7 = x[3] + x[5] + x[1] + (x[1] >> 1);
-        let f0 = e0 + e6;
-        let f1 = e1 + (e7 >> 2);
-        let f2 = e2 + e4;
-        let f3 = e3 + (e5 >> 2);
-        let f4 = e2 - e4;
-        let f5 = (e3 >> 2) - e5;
-        let f6 = e0 - e6;
-        let f7 = e7 - (e1 >> 2);
-        [
-            f0 + f7,
-            f2 + f5,
-            f4 + f3,
-            f6 + f1,
-            f6 - f1,
-            f4 - f3,
-            f2 - f5,
-            f0 - f7,
-        ]
+/// Inverse 4x4 transform (8.5.12.2) of the scaled, transposed coefficients
+/// `d`, added with the final (x + 32) >> 6 to the samples at `dst[at]`.
+/// Clears `d`.
+pub fn idct4_add(d: &mut [i16; 16], dst: &mut [u8], at: usize, stride: usize) {
+    assert!(at + 3 * stride + 4 <= dst.len());
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the 4x4 samples were bounds-checked above; NEON is a baseline
+    // aarch64 feature.
+    unsafe {
+        neon::idct4(d, dst.as_mut_ptr().add(at), stride);
     }
-    let mut g = [0i32; 64];
-    for i in 0..8 {
-        let mut row = [0i32; 8];
-        row.copy_from_slice(&d[i * 8..i * 8 + 8]);
-        g[i * 8..i * 8 + 8].copy_from_slice(&pass(row));
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above; SSE2 is a baseline x86_64 feature.
+    unsafe {
+        sse2::idct4(d, dst.as_mut_ptr().add(at), stride);
     }
-    for j in 0..8 {
-        let mut col = [0i32; 8];
-        for i in 0..8 {
-            col[i] = g[i * 8 + j];
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    idct4_scalar(d, &mut dst[at..], stride);
+    *d = [0; 16];
+}
+
+/// Inverse 8x8 transform (8.5.13.2); otherwise like [`idct4_add`].
+pub fn idct8_add(d: &mut [i16; 64], dst: &mut [u8], at: usize, stride: usize) {
+    assert!(at + 7 * stride + 8 <= dst.len());
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the 8x8 samples were bounds-checked above; NEON is a baseline
+    // aarch64 feature.
+    unsafe {
+        neon::idct8(d, dst.as_mut_ptr().add(at), stride);
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above; SSE2 is a baseline x86_64 feature.
+    unsafe {
+        sse2::idct8(d, dst.as_mut_ptr().add(at), stride);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    idct8_scalar(d, &mut dst[at..], stride);
+    *d = [0; 64];
+}
+
+/// One 4 point transform (8-338 to 8-345). Sums wrap at 16 bits, which
+/// conforming streams never reach.
+fn pass4(x: [i16; 4]) -> [i16; 4] {
+    let e0 = x[0].wrapping_add(x[2]);
+    let e1 = x[0].wrapping_sub(x[2]);
+    let e2 = (x[1] >> 1).wrapping_sub(x[3]);
+    let e3 = x[1].wrapping_add(x[3] >> 1);
+    [
+        e0.wrapping_add(e3),
+        e1.wrapping_add(e2),
+        e1.wrapping_sub(e2),
+        e0.wrapping_sub(e3),
+    ]
+}
+
+/// One 8 point transform (8-349 to 8-372), wrapping like [`pass4`].
+fn pass8(x: [i16; 8]) -> [i16; 8] {
+    let add = i16::wrapping_add;
+    let sub = i16::wrapping_sub;
+    let e0 = add(x[0], x[4]);
+    let e1 = sub(sub(sub(x[5], x[3]), x[7]), x[7] >> 1);
+    let e2 = sub(x[0], x[4]);
+    let e3 = sub(sub(add(x[1], x[7]), x[3]), x[3] >> 1);
+    let e4 = sub(x[2] >> 1, x[6]);
+    let e5 = add(add(sub(x[7], x[1]), x[5]), x[5] >> 1);
+    let e6 = add(x[2], x[6] >> 1);
+    let e7 = add(add(add(x[3], x[5]), x[1]), x[1] >> 1);
+    let f0 = add(e0, e6);
+    let f1 = add(e1, e7 >> 2);
+    let f2 = add(e2, e4);
+    let f3 = add(e3, e5 >> 2);
+    let f4 = sub(e2, e4);
+    let f5 = sub(e3 >> 2, e5);
+    let f6 = sub(e0, e6);
+    let f7 = sub(e7, e1 >> 2);
+    [
+        add(f0, f7),
+        add(f2, f5),
+        add(f4, f3),
+        add(f6, f1),
+        sub(f6, f1),
+        sub(f4, f3),
+        sub(f2, f5),
+        sub(f0, f7),
+    ]
+}
+
+/// Both passes for an N x N block, written from the equations: the scalar
+/// reference of the kernels, and the code for targets without one.
+fn idct_scalar<const N: usize>(
+    d: &[i16],
+    pass: impl Fn([i16; N]) -> [i16; N],
+    dst: &mut [u8],
+    stride: usize,
+) {
+    // t[i][j]: row i of the matrix after the horizontal pass.
+    let mut t = [[0i16; N]; N];
+    for (i, row) in t.iter_mut().enumerate() {
+        *row = pass(std::array::from_fn(|j| d[j * N + i]));
+    }
+    for x in 0..N {
+        let column = pass(std::array::from_fn(|i| t[i][x]));
+        for (y, v) in column.into_iter().enumerate() {
+            let p = &mut dst[y * stride + x];
+            *p = (*p as i32 + (v.wrapping_add(32) >> 6) as i32).clamp(0, 255) as u8;
         }
-        let m = pass(col);
-        for i in 0..8 {
-            let p = &mut dst[i * stride + j];
-            *p = (*p as i32 + ((m[i] + 32) >> 6)).clamp(0, 255) as u8;
+    }
+}
+
+pub fn idct4_scalar(d: &[i16; 16], dst: &mut [u8], stride: usize) {
+    idct_scalar::<4>(d, pass4, dst, stride);
+}
+
+pub fn idct8_scalar(d: &[i16; 64], dst: &mut [u8], stride: usize) {
+    idct_scalar::<8>(d, pass8, dst, stride);
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+
+    /// [`super::pass4`] on four lanes.
+    #[inline(always)]
+    unsafe fn pass4(x: [int16x4_t; 4]) -> [int16x4_t; 4] {
+        unsafe {
+            let e0 = vadd_s16(x[0], x[2]);
+            let e1 = vsub_s16(x[0], x[2]);
+            let e2 = vsub_s16(vshr_n_s16::<1>(x[1]), x[3]);
+            let e3 = vsra_n_s16::<1>(x[1], x[3]);
+            [
+                vadd_s16(e0, e3),
+                vadd_s16(e1, e2),
+                vsub_s16(e1, e2),
+                vsub_s16(e0, e3),
+            ]
+        }
+    }
+
+    /// # Safety
+    /// `dst` has 4 readable and writable bytes in each of 4 rows.
+    pub unsafe fn idct4(d: &[i16; 16], dst: *mut u8, s: usize) {
+        unsafe {
+            let x = [0, 4, 8, 12].map(|k| vld1_s16(d.as_ptr().add(k)));
+            let t = pass4(x);
+            // Rows of the matrix are lanes; make them registers.
+            let (a, b) = (vtrn_s16(t[0], t[1]), vtrn_s16(t[2], t[3]));
+            let zip = |p: int16x4_t, q: int16x4_t| {
+                let r = vtrn_s32(vreinterpret_s32_s16(p), vreinterpret_s32_s16(q));
+                (vreinterpret_s16_s32(r.0), vreinterpret_s16_s32(r.1))
+            };
+            let ((r0, r2), (r1, r3)) = (zip(a.0, b.0), zip(a.1, b.1));
+            let r = pass4([r0, r1, r2, r3]);
+            let row = |y: usize| dst.add(y * s) as *mut u32;
+            let load = |y0: usize, y1: usize| {
+                let v = vdup_n_u32(row(y0).read_unaligned());
+                vreinterpret_u8_u32(vset_lane_u32::<1>(row(y1).read_unaligned(), v))
+            };
+            let add = |p: uint8x8_t, lo: int16x4_t, hi: int16x4_t| {
+                let v = vrshrq_n_s16_wrapping(vcombine_s16(lo, hi));
+                vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(v), p)))
+            };
+            let p01 = vreinterpret_u32_u8(add(load(0, 1), r[0], r[1]));
+            let p23 = vreinterpret_u32_u8(add(load(2, 3), r[2], r[3]));
+            row(0).write_unaligned(vget_lane_u32::<0>(p01));
+            row(1).write_unaligned(vget_lane_u32::<1>(p01));
+            row(2).write_unaligned(vget_lane_u32::<0>(p23));
+            row(3).write_unaligned(vget_lane_u32::<1>(p23));
+        }
+    }
+
+    /// (v + 32) >> 6. The sum wraps at 16 bits like the other sums, where
+    /// the rounding shift instruction would not.
+    #[inline(always)]
+    unsafe fn vrshrq_n_s16_wrapping(v: int16x8_t) -> int16x8_t {
+        unsafe { vshrq_n_s16::<6>(vaddq_s16(v, vdupq_n_s16(32))) }
+    }
+
+    /// [`super::pass8`] on eight lanes.
+    #[inline(always)]
+    unsafe fn pass8(x: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        unsafe {
+            let e0 = vaddq_s16(x[0], x[4]);
+            let e2 = vsubq_s16(x[0], x[4]);
+            let e4 = vsubq_s16(vshrq_n_s16::<1>(x[2]), x[6]);
+            let e6 = vsraq_n_s16::<1>(x[2], x[6]);
+            let e1 = vsubq_s16(vsubq_s16(x[5], x[3]), vsraq_n_s16::<1>(x[7], x[7]));
+            let e3 = vsubq_s16(vaddq_s16(x[1], x[7]), vsraq_n_s16::<1>(x[3], x[3]));
+            let e5 = vaddq_s16(vsubq_s16(x[7], x[1]), vsraq_n_s16::<1>(x[5], x[5]));
+            let e7 = vaddq_s16(vaddq_s16(x[3], x[5]), vsraq_n_s16::<1>(x[1], x[1]));
+            let f0 = vaddq_s16(e0, e6);
+            let f6 = vsubq_s16(e0, e6);
+            let f2 = vaddq_s16(e2, e4);
+            let f4 = vsubq_s16(e2, e4);
+            let f1 = vsraq_n_s16::<2>(e1, e7);
+            let f7 = vsubq_s16(e7, vshrq_n_s16::<2>(e1));
+            let f3 = vsraq_n_s16::<2>(e3, e5);
+            let f5 = vsubq_s16(vshrq_n_s16::<2>(e3), e5);
+            [
+                vaddq_s16(f0, f7),
+                vaddq_s16(f2, f5),
+                vaddq_s16(f4, f3),
+                vaddq_s16(f6, f1),
+                vsubq_s16(f6, f1),
+                vsubq_s16(f4, f3),
+                vsubq_s16(f2, f5),
+                vsubq_s16(f0, f7),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose8(a: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        unsafe {
+            let t = |i: usize| vtrnq_s16(a[i], a[i + 1]);
+            let (b0, b1, b2, b3) = (t(0), t(2), t(4), t(6));
+            let t = |x: int16x8_t, y: int16x8_t| {
+                vtrnq_s32(vreinterpretq_s32_s16(x), vreinterpretq_s32_s16(y))
+            };
+            let (c0, c1) = (t(b0.0, b1.0), t(b0.1, b1.1));
+            let (c2, c3) = (t(b2.0, b3.0), t(b2.1, b3.1));
+            let lo = |x: int32x4_t, y: int32x4_t| {
+                let (x, y) = (vreinterpretq_s64_s32(x), vreinterpretq_s64_s32(y));
+                vreinterpretq_s16_s64(vtrn1q_s64(x, y))
+            };
+            let hi = |x: int32x4_t, y: int32x4_t| {
+                let (x, y) = (vreinterpretq_s64_s32(x), vreinterpretq_s64_s32(y));
+                vreinterpretq_s16_s64(vtrn2q_s64(x, y))
+            };
+            [
+                lo(c0.0, c2.0),
+                lo(c1.0, c3.0),
+                lo(c0.1, c2.1),
+                lo(c1.1, c3.1),
+                hi(c0.0, c2.0),
+                hi(c1.0, c3.0),
+                hi(c0.1, c2.1),
+                hi(c1.1, c3.1),
+            ]
+        }
+    }
+
+    /// # Safety
+    /// `dst` has 8 readable and writable bytes in each of 8 rows.
+    pub unsafe fn idct8(d: &[i16; 64], dst: *mut u8, s: usize) {
+        unsafe {
+            let x = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| vld1q_s16(d.as_ptr().add(8 * k)));
+            let r = pass8(transpose8(pass8(x)));
+            for (y, v) in r.into_iter().enumerate() {
+                let p = dst.add(y * s);
+                let v = vreinterpretq_u16_s16(vrshrq_n_s16_wrapping(v));
+                let v = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(v, vld1_u8(p))));
+                vst1_u8(p, v);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use std::arch::x86_64::*;
+
+    /// x + (y >> N).
+    macro_rules! sra {
+        ($x:expr, $y:expr, $n:literal) => {
+            _mm_add_epi16($x, _mm_srai_epi16::<$n>($y))
+        };
+    }
+
+    #[inline(always)]
+    unsafe fn pass4(x: [__m128i; 4]) -> [__m128i; 4] {
+        unsafe {
+            let e0 = _mm_add_epi16(x[0], x[2]);
+            let e1 = _mm_sub_epi16(x[0], x[2]);
+            let e2 = _mm_sub_epi16(_mm_srai_epi16::<1>(x[1]), x[3]);
+            let e3 = sra!(x[1], x[3], 1);
+            [
+                _mm_add_epi16(e0, e3),
+                _mm_add_epi16(e1, e2),
+                _mm_sub_epi16(e1, e2),
+                _mm_sub_epi16(e0, e3),
+            ]
+        }
+    }
+
+    /// Add ((v + 32) >> 6) to the samples in the low bytes of `p`.
+    #[inline(always)]
+    unsafe fn add(p: __m128i, v: __m128i) -> __m128i {
+        unsafe {
+            let v = _mm_srai_epi16::<6>(_mm_add_epi16(v, _mm_set1_epi16(32)));
+            let v = _mm_add_epi16(_mm_unpacklo_epi8(p, _mm_setzero_si128()), v);
+            _mm_packus_epi16(v, v)
+        }
+    }
+
+    /// # Safety
+    /// `dst` has 4 readable and writable bytes in each of 4 rows.
+    pub unsafe fn idct4(d: &[i16; 16], dst: *mut u8, s: usize) {
+        unsafe {
+            let x = [0, 4, 8, 12].map(|k| _mm_loadl_epi64(d.as_ptr().add(k) as *const __m128i));
+            let t = pass4(x);
+            let a = _mm_unpacklo_epi16(t[0], t[1]);
+            let b = _mm_unpacklo_epi16(t[2], t[3]);
+            let r01 = _mm_unpacklo_epi32(a, b);
+            let r23 = _mm_unpackhi_epi32(a, b);
+            let high = |v: __m128i| _mm_unpackhi_epi64(v, v);
+            let r = pass4([r01, high(r01), r23, high(r23)]);
+            for (y, v) in r.into_iter().enumerate() {
+                let p = dst.add(y * s) as *mut i32;
+                let v = add(_mm_cvtsi32_si128(p.read_unaligned()), v);
+                p.write_unaligned(_mm_cvtsi128_si32(v));
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pass8(x: [__m128i; 8]) -> [__m128i; 8] {
+        unsafe {
+            let e0 = _mm_add_epi16(x[0], x[4]);
+            let e2 = _mm_sub_epi16(x[0], x[4]);
+            let e4 = _mm_sub_epi16(_mm_srai_epi16::<1>(x[2]), x[6]);
+            let e6 = sra!(x[2], x[6], 1);
+            let e1 = _mm_sub_epi16(_mm_sub_epi16(x[5], x[3]), sra!(x[7], x[7], 1));
+            let e3 = _mm_sub_epi16(_mm_add_epi16(x[1], x[7]), sra!(x[3], x[3], 1));
+            let e5 = _mm_add_epi16(_mm_sub_epi16(x[7], x[1]), sra!(x[5], x[5], 1));
+            let e7 = _mm_add_epi16(_mm_add_epi16(x[3], x[5]), sra!(x[1], x[1], 1));
+            let f0 = _mm_add_epi16(e0, e6);
+            let f6 = _mm_sub_epi16(e0, e6);
+            let f2 = _mm_add_epi16(e2, e4);
+            let f4 = _mm_sub_epi16(e2, e4);
+            let f1 = sra!(e1, e7, 2);
+            let f7 = _mm_sub_epi16(e7, _mm_srai_epi16::<2>(e1));
+            let f3 = sra!(e3, e5, 2);
+            let f5 = _mm_sub_epi16(_mm_srai_epi16::<2>(e3), e5);
+            [
+                _mm_add_epi16(f0, f7),
+                _mm_add_epi16(f2, f5),
+                _mm_add_epi16(f4, f3),
+                _mm_add_epi16(f6, f1),
+                _mm_sub_epi16(f6, f1),
+                _mm_sub_epi16(f4, f3),
+                _mm_sub_epi16(f2, f5),
+                _mm_sub_epi16(f0, f7),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn transpose8(a: [__m128i; 8]) -> [__m128i; 8] {
+        unsafe {
+            let lo16 = |i: usize| _mm_unpacklo_epi16(a[i], a[i + 1]);
+            let hi16 = |i: usize| _mm_unpackhi_epi16(a[i], a[i + 1]);
+            let (l0, l1, l2, l3) = (lo16(0), lo16(2), lo16(4), lo16(6));
+            let (h0, h1, h2, h3) = (hi16(0), hi16(2), hi16(4), hi16(6));
+            let quad = |p: __m128i, q: __m128i, r: __m128i, s: __m128i| {
+                let (a, b) = (_mm_unpacklo_epi32(p, q), _mm_unpackhi_epi32(p, q));
+                let (c, d) = (_mm_unpacklo_epi32(r, s), _mm_unpackhi_epi32(r, s));
+                [
+                    _mm_unpacklo_epi64(a, c),
+                    _mm_unpackhi_epi64(a, c),
+                    _mm_unpacklo_epi64(b, d),
+                    _mm_unpackhi_epi64(b, d),
+                ]
+            };
+            let [r0, r1, r2, r3] = quad(l0, l1, l2, l3);
+            let [r4, r5, r6, r7] = quad(h0, h1, h2, h3);
+            [r0, r1, r2, r3, r4, r5, r6, r7]
+        }
+    }
+
+    /// # Safety
+    /// `dst` has 8 readable and writable bytes in each of 8 rows.
+    pub unsafe fn idct8(d: &[i16; 64], dst: *mut u8, s: usize) {
+        unsafe {
+            let load = |k: usize| _mm_loadu_si128(d.as_ptr().add(8 * k) as *const __m128i);
+            let x = [0, 1, 2, 3, 4, 5, 6, 7].map(load);
+            let r = pass8(transpose8(pass8(x)));
+            for (y, v) in r.into_iter().enumerate() {
+                let p = dst.add(y * s) as *mut __m128i;
+                _mm_storel_epi64(p, add(_mm_loadl_epi64(p), v));
+            }
         }
     }
 }
@@ -302,22 +626,79 @@ pub fn idct8_add(d: &[i32; 64], dst: &mut [u8], stride: usize) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dc_only_4x4_is_constant() {
-        let mut d = [0i32; 16];
-        d[0] = 640;
-        let mut px = [100u8; 16];
-        idct4_add(&d, &mut px, 4);
-        assert!(px.iter().all(|&v| v == 110));
+    fn noise(seed: &mut u32) -> u32 {
+        *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        *seed >> 8
+    }
+
+    /// Coefficients from sparse and small to dense and out of range.
+    fn block<const N: usize>(seed: &mut u32) -> [i16; N] {
+        let dense = 1 + noise(seed) % 16;
+        let range = [2, 60, 2000, 65_536][noise(seed) as usize % 4];
+        std::array::from_fn(|_| {
+            if noise(seed) % 16 < dense {
+                (noise(seed) % range) as i32 as i16
+            } else {
+                0
+            }
+        })
     }
 
     #[test]
-    fn dc_only_8x8_is_constant() {
-        let mut d = [0i32; 64];
-        d[0] = 64 * 7;
-        let mut px = [50u8; 64];
-        idct8_add(&d, &mut px, 8);
-        assert!(px.iter().all(|&v| v == 57));
+    fn kernels_match_the_equations() {
+        let mut seed = 1;
+        for _ in 0..4000 {
+            let px: Vec<u8> = (0..8 * 24).map(|_| noise(&mut seed) as u8).collect();
+            let (mut a, mut b) = (px.clone(), px.clone());
+            let mut d: [i16; 16] = block(&mut seed);
+            idct4_scalar(&d, &mut a[3..], 24);
+            idct4_add(&mut d, &mut b, 3, 24);
+            assert_eq!(a, b);
+            assert_eq!(d, [0; 16]);
+            let mut d: [i16; 64] = block(&mut seed);
+            idct8_scalar(&d, &mut a[5..], 24);
+            idct8_add(&mut d, &mut b, 5, 24);
+            assert_eq!(a, b);
+            assert_eq!(d, [0; 64]);
+        }
+    }
+
+    #[test]
+    fn dc_only_blocks_take_the_short_way() {
+        let mut seed = 2;
+        for dc in -9000..9000i16 {
+            let px: Vec<u8> = (0..64).map(|_| noise(&mut seed) as u8).collect();
+            let (mut a, mut b) = (px.clone(), px.clone());
+            let mut d = [0; 16];
+            d[0] = dc;
+            idct4_scalar(&d, &mut a, 8);
+            dc_add(dc, &mut b, 0, 8, 4);
+            assert_eq!(a, b, "4x4 dc {dc}");
+            let mut d = [0; 64];
+            d[0] = dc;
+            idct8_scalar(&d, &mut a, 8);
+            dc_add(dc, &mut b, 0, 8, 8);
+            assert_eq!(a, b, "8x8 dc {dc}");
+        }
+    }
+
+    #[test]
+    fn scaling_matches_both_forms_of_the_standard() {
+        for level in [-32768i64, -700, -3, 0, 1, 2, 90, 32767] {
+            for ls in [16i64 * 10, 16 * 29, 7 * 13, 255 * 58] {
+                for per in 0..=8u32 {
+                    let shifted = |shift: u32| {
+                        if per >= shift {
+                            (level * ls) << (per - shift)
+                        } else {
+                            (level * ls + (1 << (shift - per - 1))) >> (shift - per)
+                        }
+                    };
+                    assert_eq!(scale::<4>(level as i32, ls as i32, per), shifted(4) as i16);
+                    assert_eq!(scale::<6>(level as i32, ls as i32, per), shifted(6) as i16);
+                }
+            }
+        }
     }
 
     #[test]
@@ -339,31 +720,14 @@ mod tests {
         // scaling-list entries, every qP, all signs aligned.
         use crate::slice::MAX_LEVEL;
         let ls = LevelScale::new(&[[255; 16]; 6], &[[255; 64]; 6]);
-        let mut px = [128u8; 64];
         for qp in 0..=51 {
             let m = (qp % 6) as usize;
             for v in [MAX_LEVEL, -MAX_LEVEL - 1] {
-                let mut c = [v; 16];
-                scale_4x4(&mut c, &ls.ls4[0][m], qp, false);
-                idct4_add(&c, &mut px, 8);
-                idct4_add(&[v; 16], &mut px, 8);
-                let mut c = [v; 64];
-                scale_8x8(&mut c, &ls.ls8[0][m], qp);
-                idct8_add(&c, &mut px, 8);
-                idct8_add(&[v; 64], &mut px, 8);
+                scale::<4>(v, ls.ls4[0][m][5], qp as u32 / 6);
+                scale::<6>(v, ls.ls8[0][m][9], qp as u32 / 6);
                 luma_dc_16x16(&mut [v; 16], ls.ls4[0][m][0], qp);
                 chroma_dc_420(&mut [v; 4], ls.ls4[1][m][0], qp);
             }
         }
-    }
-
-    #[test]
-    fn scaling_rounds_below_qp24() {
-        let ls = LevelScale::flat();
-        let mut c = [0i32; 16];
-        c[1] = 1;
-        // qP 0: (1 * 16*13 + 8) >> 4 = 13
-        scale_4x4(&mut c, &ls.ls4[0][0], 0, false);
-        assert_eq!(c[1], 13);
     }
 }

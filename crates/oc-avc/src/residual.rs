@@ -1,0 +1,393 @@
+//! Residual blocks (H.264 7.3.5.3, 9.2, 9.3): each level goes straight to
+//! its place in the transform's input, already scaled (8.5.12.1, 8.5.13.1).
+//! Scaling touches only the coefficients that exist, and the blocks never
+//! have to be cleared or copied.
+
+use crate::bitreader::BitReader;
+use crate::cabac::{Cabac, Engine};
+use crate::error::{Error, Result};
+use crate::mbinfo::{flag, EdgeCtx, MbInfo, ZORDER_TO_RASTER};
+use crate::slice::{cell, cell_of, SliceDecoder, CELLS, GRID, MAX_LEVEL};
+use crate::transform::{scale, ZIGZAG_4X4, ZIGZAG_4X4_T, ZIGZAG_8X8_T};
+use crate::vlc;
+
+/// Significance / last context increments for 8x8 frame blocks (Table 9-43).
+const SIG8: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+const LAST8: [u8; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+];
+
+/// Context index offsets of a ctxBlockCat: coded_block_flag,
+/// significant_coeff_flag, last_significant_coeff_flag and
+/// coeff_abs_level_minus1 (Tables 9-34 and 9-40), and maxNumCoeff.
+struct Cat {
+    cbf: usize,
+    sig: usize,
+    last: usize,
+    abs: usize,
+    max: usize,
+}
+
+const fn cat(cbf: usize, map: usize, abs: usize, max: usize) -> Cat {
+    Cat {
+        cbf: 85 + cbf,
+        sig: 105 + map,
+        last: 166 + map,
+        abs: 227 + abs,
+        max,
+    }
+}
+
+const LUMA_DC: Cat = cat(0, 0, 0, 16);
+const LUMA_AC: Cat = cat(4, 15, 10, 15);
+const LUMA_4X4: Cat = cat(8, 29, 20, 16);
+const CHROMA_DC: Cat = cat(12, 44, 30, 4);
+const CHROMA_AC: Cat = cat(16, 47, 39, 15);
+const LUMA_8X8: Cat = Cat {
+    cbf: 0, // not coded for this category
+    sig: 402,
+    last: 417,
+    abs: 426,
+    max: 64,
+};
+
+/// Which increment the contexts of a coefficient's significance use.
+#[derive(Clone, Copy, PartialEq)]
+enum Map {
+    /// The coefficient's index.
+    Index,
+    /// The same, but at most 2.
+    ChromaDc,
+    /// Tables, for 8x8 blocks.
+    Block8,
+}
+
+/// The levels of a block known to be coded (7.3.5.3.3): calls `emit` with
+/// the index and value of each, highest index first. Returns the highest.
+#[inline(always)]
+fn levels(c: &mut Cabac, cat: &Cat, map: Map, mut emit: impl FnMut(usize, i32)) -> Result<usize> {
+    // In registers while the loops run.
+    let mut e: Engine = c.engine;
+    let ctx = &mut c.ctx;
+    let mut index = [0u8; 64];
+    let mut n = 0;
+    let mut i = 0;
+    loop {
+        if i == cat.max - 1 {
+            // Not coded, but the only possibility left.
+            index[n & 63] = i as u8;
+            n += 1;
+            break;
+        }
+        let (sig, last) = match map {
+            Map::Index => (i, i),
+            Map::ChromaDc => (i.min(2), i.min(2)),
+            Map::Block8 => (SIG8[i] as usize, LAST8[i] as usize),
+        };
+        if e.decision(&mut ctx[(cat.sig + sig) & 511]) == 1 {
+            index[n & 63] = i as u8;
+            n += 1;
+            if e.decision(&mut ctx[(cat.last + last) & 511]) == 1 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    // ctxIdxInc of the first bin counts levels equal to 1 until one is
+    // greater; that of the others counts the greater ones (9.3.3.1.3).
+    let mut first = 1usize;
+    let mut rest = 5usize;
+    let rest_max = if map == Map::ChromaDc { 8 } else { 9 };
+    for &i in index[..n].iter().rev() {
+        let mut abs = 1i32;
+        if e.decision(&mut ctx[(cat.abs + first) & 511]) == 0 {
+            first += (first != 0 && first < 4) as usize;
+        } else {
+            abs = 2;
+            let state = &mut ctx[(cat.abs + rest) & 511];
+            while abs < 15 && e.decision(state) == 1 {
+                abs += 1;
+            }
+            if abs == 15 {
+                let suffix = e.exp_golomb(0);
+                abs += suffix.ok_or(Error::Invalid("coeff_abs_level suffix too long"))?;
+                // The magnitude 2^15 is legal as a negative level.
+                if abs > MAX_LEVEL + 1 {
+                    return Err(Error::Invalid("coefficient level out of range"));
+                }
+            }
+            first = 0;
+            rest = (rest + 1).min(rest_max);
+        }
+        emit(i as usize, e.bypass_sign(abs));
+    }
+    c.engine = e;
+    Ok(index[(n - 1) & 63] as usize)
+}
+
+#[inline(never)]
+fn block_4x4(
+    c: &mut Cabac,
+    cat: &Cat,
+    out: &mut [i16; 16],
+    ls: &[i32; 16],
+    qp_per: u32,
+) -> Result<usize> {
+    let skip = 16 - cat.max;
+    levels(c, cat, Map::Index, |i, level| {
+        let at = ZIGZAG_4X4_T[(i + skip) & 15] as usize & 15;
+        out[at] = scale::<4>(level, ls[at], qp_per);
+    })
+}
+
+#[inline(never)]
+fn block_8x8(c: &mut Cabac, out: &mut [i16; 64], ls: &[i32; 64], qp_per: u32) -> Result<usize> {
+    levels(c, &LUMA_8X8, Map::Block8, |i, level| {
+        let at = ZIGZAG_8X8_T[i & 63] as usize & 63;
+        out[at] = scale::<6>(level, ls[at], qp_per);
+    })
+}
+
+/// Neighbour value of an unavailable block for the CAVLC grid. Sums with it
+/// tell apart how many neighbours there are.
+const NZ_UNAVAILABLE: u8 = 64;
+
+/// nC (9.2.1) from the grid values of blocks A and B.
+#[inline(always)]
+fn nc(a: u8, b: u8) -> usize {
+    let sum = (a + b) as usize;
+    if sum < NZ_UNAVAILABLE as usize {
+        (sum + 1) >> 1
+    } else {
+        sum & (NZ_UNAVAILABLE as usize - 1)
+    }
+}
+
+impl SliceDecoder<'_> {
+    /// Put the neighbours' coefficient counts around the macroblock, with
+    /// `none` for those of unavailable macroblocks, and clear its own.
+    fn load_nz(&mut self, chroma_ac: bool, none: u8) {
+        let missing = EdgeCtx {
+            nz: [none; 4],
+            nz_c: [[none; 2]; 2],
+            ..EdgeCtx::NONE
+        };
+        let a = if self.nb.flags_a == 0 {
+            &missing
+        } else {
+            &self.left
+        };
+        let b = if self.nb.flags_b == 0 {
+            &missing
+        } else {
+            &self.cur.top[self.mb_x]
+        };
+        let mb = &mut *self.mb;
+        mb.nz = [0; CELLS];
+        mb.nz[cell(0, -1)..][..4].copy_from_slice(&b.nz);
+        for k in 0..4 {
+            mb.nz[cell(-1, k as isize)] = a.nz[k];
+        }
+        if chroma_ac {
+            for (grid, (a, b)) in mb.nz_c.iter_mut().zip(a.nz_c.iter().zip(&b.nz_c)) {
+                *grid = [0, b[0], b[1], 0, a[0], 0, 0, 0, a[1], 0, 0, 0];
+            }
+        }
+    }
+
+    pub(crate) fn residual_cabac(&mut self, c: &mut Cabac, info: &mut MbInfo) -> Result<()> {
+        let intra = info.is(flag::INTRA);
+        let intra16 = info.is(flag::INTRA16);
+        let cbp_chroma = info.cbp >> 4;
+        self.load_nz(cbp_chroma == 2, intra as u8);
+        // coded_block_flag of the neighbours' DC blocks (9.3.3.1.1.9).
+        let cbf_dc = |flags: u16, a: usize| {
+            if flags == 0 {
+                -(intra as i8) as u8
+            } else {
+                self.cur.mb_infos[a].cbf_dc
+            }
+        };
+        let dc_a = cbf_dc(self.nb.flags_a, self.nb.a);
+        let dc_b = cbf_dc(self.nb.flags_b, self.nb.b);
+        let dc_inc = |bit: u8| ((dc_a >> bit & 1) + 2 * (dc_b >> bit & 1)) as usize;
+        let mb = &mut *self.mb;
+        let (qp_rem, qp_per) = (self.qp as usize % 6, self.qp as u32 / 6);
+
+        if intra16 {
+            mb.dc = [0; 16];
+            if c.decision(LUMA_DC.cbf + dc_inc(0)) == 1 {
+                info.cbf_dc |= 1;
+                levels(c, &LUMA_DC, Map::Index, |i, level| {
+                    mb.dc[ZIGZAG_4X4[i & 15]] = level;
+                })?;
+            }
+        }
+        if info.is(flag::TRANSFORM8) {
+            let ls = &self.ls.ls8[!intra as usize][qp_rem];
+            for q in 0..4 {
+                if info.cbp >> q & 1 != 0 {
+                    let out = (&mut mb.luma[q * 64..][..64])
+                        .try_into()
+                        .expect("64 values");
+                    let last = block_8x8(c, out, ls, qp_per)?;
+                    let b = ZORDER_TO_RASTER[q * 4];
+                    mb.coded |= 1 << b;
+                    mb.dc_only |= ((last == 0) as u32) << b;
+                    crate::slice::fill(&mut mb.nz, cell_of(b), 2, 2, 1);
+                }
+            }
+        } else {
+            let ls = &self.ls.ls4[if intra { 0 } else { 3 }][qp_rem];
+            let cat = if intra16 { &LUMA_AC } else { &LUMA_4X4 };
+            for z in 0..16 {
+                if info.cbp >> (z / 4) & 1 == 0 {
+                    continue;
+                }
+                let b = ZORDER_TO_RASTER[z];
+                let at = cell_of(b);
+                let inc = (mb.nz[at - 1] != 0) as usize + 2 * (mb.nz[at - GRID] != 0) as usize;
+                if c.decision(cat.cbf + inc) == 1 {
+                    let out = (&mut mb.luma[z * 16..][..16])
+                        .try_into()
+                        .expect("16 values");
+                    let last = block_4x4(c, cat, out, ls, qp_per)?;
+                    mb.nz[at] = 1;
+                    mb.coded |= 1 << b;
+                    mb.dc_only |= ((last == 0) as u32) << b;
+                }
+            }
+        }
+        if self.chroma && cbp_chroma != 0 {
+            for comp in 0..2 {
+                mb.cdc[comp] = [0; 4];
+                if c.decision(CHROMA_DC.cbf + dc_inc(comp as u8 + 1)) == 1 {
+                    info.cbf_dc |= 2 << comp;
+                    levels(c, &CHROMA_DC, Map::ChromaDc, |i, level| {
+                        mb.cdc[comp][i & 3] = level;
+                    })?;
+                }
+            }
+        }
+        if self.chroma && cbp_chroma == 2 {
+            for comp in 0..2 {
+                let qpc = self.qpc[comp];
+                let ls = &self.ls.ls4[comp + if intra { 1 } else { 4 }][qpc % 6];
+                for b in 0..4 {
+                    let at = 5 + 4 * (b / 2) + b % 2;
+                    let nz = &mut mb.nz_c[comp];
+                    let inc = (nz[at - 1] != 0) as usize + 2 * (nz[at - 4] != 0) as usize;
+                    if c.decision(CHROMA_AC.cbf + inc) == 1 {
+                        nz[at] = 1;
+                        let out = &mut mb.chroma[comp][b * 16..][..16];
+                        let out = out.try_into().expect("16 values");
+                        block_4x4(c, &CHROMA_AC, out, ls, qpc as u32 / 6)?;
+                        mb.coded |= 1 << (16 + 4 * comp + b);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn residual_cavlc(&mut self, r: &mut BitReader, info: &mut MbInfo) -> Result<()> {
+        let intra = info.is(flag::INTRA);
+        let intra16 = info.is(flag::INTRA16);
+        let cbp_chroma = info.cbp >> 4;
+        self.load_nz(cbp_chroma == 2, NZ_UNAVAILABLE);
+        let mb = &mut *self.mb;
+        let (qp_rem, qp_per) = (self.qp as usize % 6, self.qp as u32 / 6);
+        if intra16 {
+            mb.dc = [0; 16];
+            let at = cell(0, 0);
+            let table = vlc::CoeffToken::Nc(nc(mb.nz[at - 1], mb.nz[at - GRID]));
+            vlc::residual_block(r, table, 16, |i, level| {
+                mb.dc[ZIGZAG_4X4[i & 15]] = level;
+            })?;
+        }
+        let ls4 = &self.ls.ls4[if intra { 0 } else { 3 }][qp_rem];
+        let ls8 = &self.ls.ls8[!intra as usize][qp_rem];
+        for z in 0..16 {
+            if info.cbp >> (z / 4) & 1 == 0 {
+                continue;
+            }
+            let b = ZORDER_TO_RASTER[z];
+            let at = cell_of(b);
+            let table = vlc::CoeffToken::Nc(nc(mb.nz[at - 1], mb.nz[at - GRID]));
+            let mut last = 0;
+            let total = if info.is(flag::TRANSFORM8) {
+                // The four blocks interleave the coefficients of the 8x8.
+                let out = &mut mb.luma[z / 4 * 64..][..64];
+                vlc::residual_block(r, table, 16, |i, level| {
+                    let at = ZIGZAG_8X8_T[(4 * i + z % 4) & 63] as usize & 63;
+                    out[at] = scale::<6>(level, ls8[at], qp_per);
+                    last |= 4 * i + z % 4;
+                })?
+            } else {
+                let out = &mut mb.luma[z * 16..][..16];
+                let skip = intra16 as usize;
+                vlc::residual_block(r, table, 16 - skip, |i, level| {
+                    let at = ZIGZAG_4X4_T[(i + skip) & 15] as usize & 15;
+                    out[at] = scale::<4>(level, ls4[at], qp_per);
+                    last |= i;
+                })?
+            };
+            mb.nz[at] = total;
+            if total != 0 {
+                mb.coded |= 1 << b;
+                mb.dc_only |= ((last == 0) as u32) << b;
+            }
+        }
+        if self.chroma && cbp_chroma != 0 {
+            for dc in &mut mb.cdc {
+                *dc = [0; 4];
+                vlc::residual_block(r, vlc::CoeffToken::ChromaDc, 4, |i, level| {
+                    dc[i & 3] = level;
+                })?;
+            }
+        }
+        if self.chroma && cbp_chroma == 2 {
+            for comp in 0..2 {
+                let qpc = self.qpc[comp];
+                let ls = &self.ls.ls4[comp + if intra { 1 } else { 4 }][qpc % 6];
+                for b in 0..4 {
+                    let at = 5 + 4 * (b / 2) + b % 2;
+                    let nz = &mut mb.nz_c[comp];
+                    let table = vlc::CoeffToken::Nc(nc(nz[at - 1], nz[at - 4]));
+                    let out = &mut mb.chroma[comp][b * 16..][..16];
+                    nz[at] = vlc::residual_block(r, table, 15, |i, level| {
+                        let at = ZIGZAG_4X4_T[(i + 1) & 15] as usize & 15;
+                        out[at] = scale::<4>(level, ls[at], qpc as u32 / 6);
+                    })?;
+                    mb.coded |= ((nz[at] != 0) as u32) << (16 + 4 * comp + b);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nc_follows_9_2_1() {
+        const NONE: u8 = NZ_UNAVAILABLE;
+        for (a, b, want) in [
+            (0, 0, 0),
+            (3, 4, 4),
+            (16, 16, 16),
+            (NONE, 5, 5),
+            (7, NONE, 7),
+        ] {
+            assert_eq!(nc(a, b), want);
+        }
+        assert_eq!(nc(NONE, NONE), 0);
+    }
+}

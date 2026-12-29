@@ -8,7 +8,7 @@
 /// VLC entry: (code length, code bits, value).
 pub type Vlc = (u8, u32, u16);
 /// coeff_token, 0 <= nC < 2 (value = TotalCoeff * 4 + TrailingOnes).
-pub static COEFF_TOKEN_NC0: &[Vlc] = &[
+pub const COEFF_TOKEN_NC0: &[Vlc] = &[
     (1, 0b1, 0),
     (6, 0b000101, 4),
     (2, 0b01, 5),
@@ -73,7 +73,7 @@ pub static COEFF_TOKEN_NC0: &[Vlc] = &[
     (16, 0b0000000000001000, 67),
 ];
 /// coeff_token, 2 <= nC < 4 (value = TotalCoeff * 4 + TrailingOnes).
-pub static COEFF_TOKEN_NC2: &[Vlc] = &[
+pub const COEFF_TOKEN_NC2: &[Vlc] = &[
     (2, 0b11, 0),
     (6, 0b001011, 4),
     (2, 0b10, 5),
@@ -138,7 +138,7 @@ pub static COEFF_TOKEN_NC2: &[Vlc] = &[
     (14, 0b00000000000100, 67),
 ];
 /// coeff_token, 4 <= nC < 8 (value = TotalCoeff * 4 + TrailingOnes).
-pub static COEFF_TOKEN_NC4: &[Vlc] = &[
+pub const COEFF_TOKEN_NC4: &[Vlc] = &[
     (4, 0b1111, 0),
     (6, 0b001111, 4),
     (4, 0b1110, 5),
@@ -203,7 +203,7 @@ pub static COEFF_TOKEN_NC4: &[Vlc] = &[
     (10, 0b0000000010, 67),
 ];
 /// coeff_token, 8 <= nC (value = TotalCoeff * 4 + TrailingOnes).
-pub static COEFF_TOKEN_NC8: &[Vlc] = &[
+pub const COEFF_TOKEN_NC8: &[Vlc] = &[
     (6, 0b000011, 0),
     (6, 0b000000, 4),
     (6, 0b000001, 5),
@@ -268,7 +268,7 @@ pub static COEFF_TOKEN_NC8: &[Vlc] = &[
     (6, 0b111111, 67),
 ];
 /// coeff_token, nC == -1 (value = TotalCoeff * 4 + TrailingOnes).
-pub static COEFF_TOKEN_CHROMA_DC420: &[Vlc] = &[
+pub const COEFF_TOKEN_CHROMA_DC420: &[Vlc] = &[
     (2, 0b01, 0),
     (6, 0b000111, 4),
     (1, 0b1, 5),
@@ -285,7 +285,7 @@ pub static COEFF_TOKEN_CHROMA_DC420: &[Vlc] = &[
     (7, 0b0000000, 19),
 ];
 /// coeff_token, nC == -2 (value = TotalCoeff * 4 + TrailingOnes).
-pub static COEFF_TOKEN_CHROMA_DC422: &[Vlc] = &[
+pub const COEFF_TOKEN_CHROMA_DC422: &[Vlc] = &[
     (1, 0b1, 0),
     (7, 0b0001111, 4),
     (2, 0b01, 5),
@@ -319,7 +319,7 @@ pub static COEFF_TOKEN_CHROMA_DC422: &[Vlc] = &[
 ];
 /// total_zeros for 4x4 blocks, indexed by tzVlcIndex - 1.
 /// total_zeros, tzVlcIndex 1.
-pub static TOTAL_ZEROS_1: &[Vlc] = &[
+pub const TOTAL_ZEROS_1: &[Vlc] = &[
     (1, 0b1, 0),
     (3, 0b011, 1),
     (3, 0b010, 2),
@@ -338,7 +338,7 @@ pub static TOTAL_ZEROS_1: &[Vlc] = &[
     (9, 0b000000001, 15),
 ];
 /// total_zeros, tzVlcIndex 2.
-pub static TOTAL_ZEROS_2: &[Vlc] = &[
+pub const TOTAL_ZEROS_2: &[Vlc] = &[
     (3, 0b111, 0),
     (3, 0b110, 1),
     (3, 0b101, 2),
@@ -356,7 +356,7 @@ pub static TOTAL_ZEROS_2: &[Vlc] = &[
     (6, 0b000000, 14),
 ];
 /// total_zeros, tzVlcIndex 3.
-pub static TOTAL_ZEROS_3: &[Vlc] = &[
+pub const TOTAL_ZEROS_3: &[Vlc] = &[
     (4, 0b0101, 0),
     (3, 0b111, 1),
     (3, 0b110, 2),
@@ -373,7 +373,7 @@ pub static TOTAL_ZEROS_3: &[Vlc] = &[
     (6, 0b000000, 13),
 ];
 /// total_zeros, tzVlcIndex 4.
-pub static TOTAL_ZEROS_4: &[Vlc] = &[
+pub const TOTAL_ZEROS_4: &[Vlc] = &[
     (5, 0b00011, 0),
     (3, 0b111, 1),
     (4, 0b0101, 2),
@@ -389,7 +389,7 @@ pub static TOTAL_ZEROS_4: &[Vlc] = &[
     (5, 0b00000, 12),
 ];
 /// total_zeros, tzVlcIndex 5.
-pub static TOTAL_ZEROS_5: &[Vlc] = &[
+pub const TOTAL_ZEROS_5: &[Vlc] = &[
     (4, 0b0101, 0),
     (4, 0b0100, 1),
     (4, 0b0011, 2),
@@ -404,7 +404,7 @@ pub static TOTAL_ZEROS_5: &[Vlc] = &[
     (5, 0b00000, 11),
 ];
 /// total_zeros, tzVlcIndex 6.
-pub static TOTAL_ZEROS_6: &[Vlc] = &[
+pub const TOTAL_ZEROS_6: &[Vlc] = &[
     (6, 0b000001, 0),
     (5, 0b00001, 1),
     (3, 0b111, 2),
@@ -418,7 +418,7 @@ pub static TOTAL_ZEROS_6: &[Vlc] = &[
     (6, 0b000000, 10),
 ];
 /// total_zeros, tzVlcIndex 7.
-pub static TOTAL_ZEROS_7: &[Vlc] = &[
+pub const TOTAL_ZEROS_7: &[Vlc] = &[
     (6, 0b000001, 0),
     (5, 0b00001, 1),
     (3, 0b101, 2),
@@ -431,7 +431,7 @@ pub static TOTAL_ZEROS_7: &[Vlc] = &[
     (6, 0b000000, 9),
 ];
 /// total_zeros, tzVlcIndex 8.
-pub static TOTAL_ZEROS_8: &[Vlc] = &[
+pub const TOTAL_ZEROS_8: &[Vlc] = &[
     (6, 0b000001, 0),
     (4, 0b0001, 1),
     (5, 0b00001, 2),
@@ -443,7 +443,7 @@ pub static TOTAL_ZEROS_8: &[Vlc] = &[
     (6, 0b000000, 8),
 ];
 /// total_zeros, tzVlcIndex 9.
-pub static TOTAL_ZEROS_9: &[Vlc] = &[
+pub const TOTAL_ZEROS_9: &[Vlc] = &[
     (6, 0b000001, 0),
     (6, 0b000000, 1),
     (4, 0b0001, 2),
@@ -454,7 +454,7 @@ pub static TOTAL_ZEROS_9: &[Vlc] = &[
     (5, 0b00001, 7),
 ];
 /// total_zeros, tzVlcIndex 10.
-pub static TOTAL_ZEROS_10: &[Vlc] = &[
+pub const TOTAL_ZEROS_10: &[Vlc] = &[
     (5, 0b00001, 0),
     (5, 0b00000, 1),
     (3, 0b001, 2),
@@ -464,7 +464,7 @@ pub static TOTAL_ZEROS_10: &[Vlc] = &[
     (4, 0b0001, 6),
 ];
 /// total_zeros, tzVlcIndex 11.
-pub static TOTAL_ZEROS_11: &[Vlc] = &[
+pub const TOTAL_ZEROS_11: &[Vlc] = &[
     (4, 0b0000, 0),
     (4, 0b0001, 1),
     (3, 0b001, 2),
@@ -473,7 +473,7 @@ pub static TOTAL_ZEROS_11: &[Vlc] = &[
     (3, 0b011, 5),
 ];
 /// total_zeros, tzVlcIndex 12.
-pub static TOTAL_ZEROS_12: &[Vlc] = &[
+pub const TOTAL_ZEROS_12: &[Vlc] = &[
     (4, 0b0000, 0),
     (4, 0b0001, 1),
     (2, 0b01, 2),
@@ -481,12 +481,12 @@ pub static TOTAL_ZEROS_12: &[Vlc] = &[
     (3, 0b001, 4),
 ];
 /// total_zeros, tzVlcIndex 13.
-pub static TOTAL_ZEROS_13: &[Vlc] = &[(3, 0b000, 0), (3, 0b001, 1), (1, 0b1, 2), (2, 0b01, 3)];
+pub const TOTAL_ZEROS_13: &[Vlc] = &[(3, 0b000, 0), (3, 0b001, 1), (1, 0b1, 2), (2, 0b01, 3)];
 /// total_zeros, tzVlcIndex 14.
-pub static TOTAL_ZEROS_14: &[Vlc] = &[(2, 0b00, 0), (2, 0b01, 1), (1, 0b1, 2)];
+pub const TOTAL_ZEROS_14: &[Vlc] = &[(2, 0b00, 0), (2, 0b01, 1), (1, 0b1, 2)];
 /// total_zeros, tzVlcIndex 15.
-pub static TOTAL_ZEROS_15: &[Vlc] = &[(1, 0b0, 0), (1, 0b1, 1)];
-pub static TOTAL_ZEROS: [&[Vlc]; 15] = [
+pub const TOTAL_ZEROS_15: &[Vlc] = &[(1, 0b0, 0), (1, 0b1, 1)];
+pub const TOTAL_ZEROS: [&[Vlc]; 15] = [
     TOTAL_ZEROS_1,
     TOTAL_ZEROS_2,
     TOTAL_ZEROS_3,
@@ -504,24 +504,24 @@ pub static TOTAL_ZEROS: [&[Vlc]; 15] = [
     TOTAL_ZEROS_15,
 ];
 /// total_zeros for 2x2 chroma DC, tzVlcIndex 1.
-pub static TOTAL_ZEROS_DC420_1: &[Vlc] = &[(1, 0b1, 0), (2, 0b01, 1), (3, 0b001, 2), (3, 0b000, 3)];
+pub const TOTAL_ZEROS_DC420_1: &[Vlc] = &[(1, 0b1, 0), (2, 0b01, 1), (3, 0b001, 2), (3, 0b000, 3)];
 /// total_zeros for 2x2 chroma DC, tzVlcIndex 2.
-pub static TOTAL_ZEROS_DC420_2: &[Vlc] = &[(1, 0b1, 0), (2, 0b01, 1), (2, 0b00, 2)];
+pub const TOTAL_ZEROS_DC420_2: &[Vlc] = &[(1, 0b1, 0), (2, 0b01, 1), (2, 0b00, 2)];
 /// total_zeros for 2x2 chroma DC, tzVlcIndex 3.
-pub static TOTAL_ZEROS_DC420_3: &[Vlc] = &[(1, 0b1, 0), (1, 0b0, 1)];
-pub static TOTAL_ZEROS_DC420: [&[Vlc]; 3] = [
+pub const TOTAL_ZEROS_DC420_3: &[Vlc] = &[(1, 0b1, 0), (1, 0b0, 1)];
+pub const TOTAL_ZEROS_DC420: [&[Vlc]; 3] = [
     TOTAL_ZEROS_DC420_1,
     TOTAL_ZEROS_DC420_2,
     TOTAL_ZEROS_DC420_3,
 ];
 /// run_before, zerosLeft 1.
-pub static RUN_BEFORE_1: &[Vlc] = &[(1, 0b1, 0), (1, 0b0, 1)];
+pub const RUN_BEFORE_1: &[Vlc] = &[(1, 0b1, 0), (1, 0b0, 1)];
 /// run_before, zerosLeft 2.
-pub static RUN_BEFORE_2: &[Vlc] = &[(1, 0b1, 0), (2, 0b01, 1), (2, 0b00, 2)];
+pub const RUN_BEFORE_2: &[Vlc] = &[(1, 0b1, 0), (2, 0b01, 1), (2, 0b00, 2)];
 /// run_before, zerosLeft 3.
-pub static RUN_BEFORE_3: &[Vlc] = &[(2, 0b11, 0), (2, 0b10, 1), (2, 0b01, 2), (2, 0b00, 3)];
+pub const RUN_BEFORE_3: &[Vlc] = &[(2, 0b11, 0), (2, 0b10, 1), (2, 0b01, 2), (2, 0b00, 3)];
 /// run_before, zerosLeft 4.
-pub static RUN_BEFORE_4: &[Vlc] = &[
+pub const RUN_BEFORE_4: &[Vlc] = &[
     (2, 0b11, 0),
     (2, 0b10, 1),
     (2, 0b01, 2),
@@ -529,7 +529,7 @@ pub static RUN_BEFORE_4: &[Vlc] = &[
     (3, 0b000, 4),
 ];
 /// run_before, zerosLeft 5.
-pub static RUN_BEFORE_5: &[Vlc] = &[
+pub const RUN_BEFORE_5: &[Vlc] = &[
     (2, 0b11, 0),
     (2, 0b10, 1),
     (3, 0b011, 2),
@@ -538,7 +538,7 @@ pub static RUN_BEFORE_5: &[Vlc] = &[
     (3, 0b000, 5),
 ];
 /// run_before, zerosLeft 6.
-pub static RUN_BEFORE_6: &[Vlc] = &[
+pub const RUN_BEFORE_6: &[Vlc] = &[
     (2, 0b11, 0),
     (3, 0b000, 1),
     (3, 0b001, 2),
@@ -548,7 +548,7 @@ pub static RUN_BEFORE_6: &[Vlc] = &[
     (3, 0b100, 6),
 ];
 /// run_before, zerosLeft >6.
-pub static RUN_BEFORE_7: &[Vlc] = &[
+pub const RUN_BEFORE_7: &[Vlc] = &[
     (3, 0b111, 0),
     (3, 0b110, 1),
     (3, 0b101, 2),
@@ -565,7 +565,7 @@ pub static RUN_BEFORE_7: &[Vlc] = &[
     (10, 0b0000000001, 13),
     (11, 0b00000000001, 14),
 ];
-pub static RUN_BEFORE: [&[Vlc]; 7] = [
+pub const RUN_BEFORE: [&[Vlc]; 7] = [
     RUN_BEFORE_1,
     RUN_BEFORE_2,
     RUN_BEFORE_3,
@@ -1040,7 +1040,7 @@ pub static CABAC_INIT: [[(i8, i8); 4]; 460] = [
     [(14, 67), (42, 62), (47, 57), (20, 64)],         // 459
 ];
 /// rangeTabLPS[pStateIdx][qCodIRangeIdx] (Table 9-44).
-pub static RANGE_TAB_LPS: [[u8; 4]; 64] = [
+pub const RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [128, 176, 208, 240],
     [128, 167, 197, 227],
     [128, 158, 187, 216],
@@ -1107,13 +1107,13 @@ pub static RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [2, 2, 2, 2],
 ];
 /// transIdxLPS (Table 9-45).
-pub static TRANS_IDX_LPS: [u8; 64] = [
+pub const TRANS_IDX_LPS: [u8; 64] = [
     0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21,
     21, 22, 22, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34,
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 /// transIdxMPS (Table 9-45).
-pub static TRANS_IDX_MPS: [u8; 64] = [
+pub const TRANS_IDX_MPS: [u8; 64] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
     27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63,

@@ -12,13 +12,15 @@
 //! boundary is first copied into a small window with clamped
 //! coordinates (8-228/8-229, 8-239/8-240).
 
+use crate::error::Result;
+use crate::mbinfo::Mv;
 #[cfg(test)]
 use crate::picture::Plane;
 use crate::picture::PlaneRef;
+use crate::shared::SharedPicture;
 
-/// Bytes a luma kernel may read past column `x + w + 2` of the last
-/// filter row: 16-byte loads that start two columns left of each
-/// 8-column chunk.
+/// Bytes a luma kernel may read past the last column of the block, by loads
+/// of 16 bytes.
 const LUMA_OVERREAD: usize = 24;
 /// Row stride of the clamped luma window: (16 + 5) columns plus the
 /// over-read margin.
@@ -139,6 +141,8 @@ pub fn chroma_scalar(
     }
 }
 
+/// Check the memory a kernel may touch and call the target's one. `$dst` is
+/// written, or averaged with if `$avg`.
 #[allow(clippy::too_many_arguments)]
 fn luma_kernel(
     src: &[u8],
@@ -150,48 +154,38 @@ fn luma_kernel(
     fy: usize,
     out: &mut [u8],
     ostride: usize,
+    avg: bool,
 ) {
-    // The SIMD kernels read through raw pointers: check the whole window
-    // once here so they can never touch memory outside `src` / `out`.
+    // The kernels read through raw pointers: check the whole window once
+    // here so they can never touch memory outside `src` / `out`. Rows above
+    // and below are only read to interpolate vertically.
+    let (above, below) = if fy == 0 { (0, 0) } else { (2, 3) };
     assert!(
         matches!(w, 4 | 8 | 16)
-            && h <= 16
-            && base >= 2 * stride + 2
-            && base + (h + 2) * stride + w + LUMA_OVERREAD <= src.len()
-            && h >= 1
+            && (1..=16).contains(&h)
+            && base >= above * stride + 2
+            && base + (h - 1 + below) * stride + w + LUMA_OVERREAD <= src.len()
             && ostride >= w
             && out.len() >= (h - 1) * ostride + w
     );
     #[cfg(target_arch = "aarch64")]
     // SAFETY: bounds asserted above; NEON is a baseline aarch64 feature.
     unsafe {
-        neon::luma(
-            src.as_ptr().add(base),
-            stride,
-            w,
-            h,
-            fx,
-            fy,
-            out.as_mut_ptr(),
-            ostride,
-        );
+        let (src, out) = (src.as_ptr().add(base), out.as_mut_ptr());
+        neon::luma(src, stride, w, h, fx, fy, out, ostride, avg);
     }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature.
     unsafe {
-        sse2::luma(
-            src.as_ptr().add(base),
-            stride,
-            w,
-            h,
-            fx,
-            fy,
-            out.as_mut_ptr(),
-            ostride,
-        );
+        let (src, out) = (src.as_ptr().add(base), out.as_mut_ptr());
+        sse2::luma(src, stride, w, h, fx, fy, out, ostride, avg);
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    luma_scalar(src, base, stride, w, h, fx, fy, out, ostride);
+    {
+        let mut block = [0; 256];
+        luma_scalar(src, base, stride, w, h, fx, fy, &mut block, w);
+        put(out, ostride, &block, w, h, avg);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -205,227 +199,400 @@ fn chroma_kernel(
     fy: i32,
     out: &mut [u8],
     ostride: usize,
+    avg: bool,
 ) {
+    let below = (fy != 0) as usize;
     assert!(
         matches!(w, 2 | 4 | 8)
-            && h <= 8
-            && base + h * stride + CHROMA_OVERREAD <= src.len()
-            && h >= 1
+            && (1..=8).contains(&h)
+            && base + (h - 1 + below) * stride + CHROMA_OVERREAD <= src.len()
             && ostride >= w
             && out.len() >= (h - 1) * ostride + w
     );
     #[cfg(target_arch = "aarch64")]
     // SAFETY: bounds asserted above; NEON is a baseline aarch64 feature.
     unsafe {
-        neon::chroma(
-            src.as_ptr().add(base),
-            stride,
-            w,
-            h,
-            fx,
-            fy,
-            out.as_mut_ptr(),
-            ostride,
-        );
+        let (src, out) = (src.as_ptr().add(base), out.as_mut_ptr());
+        neon::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
     }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature.
     unsafe {
-        sse2::chroma(
-            src.as_ptr().add(base),
-            stride,
+        let (src, out) = (src.as_ptr().add(base), out.as_mut_ptr());
+        sse2::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut block = [0; 64];
+        chroma_scalar(src, base, stride, w, h, fx, fy, &mut block, w);
+        put(out, ostride, &block, w, h, avg);
+    }
+}
+
+/// Write a w x h block, or average it with what is there.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn put(out: &mut [u8], ostride: usize, block: &[u8], w: usize, h: usize, avg: bool) {
+    for y in 0..h {
+        for (o, &v) in out[y * ostride..][..w].iter_mut().zip(&block[y * w..]) {
+            *o = if avg {
+                (*o as u16 + v as u16 + 1 >> 1) as u8
+            } else {
+                v
+            };
+        }
+    }
+}
+
+/// Copy the `w` samples from column `x` of row `y` on, with coordinates
+/// clamped into the plane (8-228, 8-229, 8-239, 8-240).
+fn clamped_row(plane: &PlaneRef, x: i32, y: i32, out: &mut [u8]) {
+    let y = y.clamp(0, plane.height as i32 - 1) as usize;
+    let row = &plane.data[y * plane.width..][..plane.width];
+    if x >= 0 && x as usize + out.len() <= row.len() {
+        out.copy_from_slice(&row[x as usize..][..out.len()]);
+    } else {
+        for (k, v) in out.iter_mut().enumerate() {
+            *v = row[(x + k as i32).clamp(0, plane.width as i32 - 1) as usize];
+        }
+    }
+}
+
+/// A block to predict: its luma position and size.
+#[derive(Clone, Copy, Debug)]
+pub struct Block {
+    pub x: i32,
+    pub y: i32,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Block {
+    /// Predict the block from `pic` with the quarter-sample vector `mv`
+    /// (8.4.2.2) into `luma` and, for 4:2:0, `chroma`, each a buffer with
+    /// its row stride. With `avg` the result is averaged with what the
+    /// buffers hold (8-269).
+    ///
+    /// The picture may still be decoding on another thread, so this waits
+    /// until every row the interpolation reads is final.
+    #[inline]
+    pub fn predict(
+        &self,
+        pic: &SharedPicture,
+        mv: Mv,
+        luma: (&mut [u8], usize),
+        chroma: Option<([&mut [u8]; 2], usize)>,
+        avg: bool,
+    ) -> Result<()> {
+        let my = mv[1] as i32;
+        // Clamping makes every block read at least the first line.
+        let luma_end = self.y + (my >> 2) + self.h as i32 + if my & 3 == 0 { 0 } else { 3 };
+        let chroma_end = self.y / 2 + (my >> 3) + (self.h / 2) as i32 + (my & 7 != 0) as i32;
+        let lines = |end: i32| end.max(1) as usize;
+        let chroma_lines = if chroma.is_some() {
+            lines(chroma_end)
+        } else {
+            0
+        };
+        pic.wait(lines(luma_end), chroma_lines)?;
+        let (out, stride) = luma;
+        mc_luma(pic.plane(0), self, mv, out, stride, avg);
+        if let Some(([cb, cr], stride)) = chroma {
+            mc_chroma(pic.plane(1), self, mv, cb, stride, avg);
+            mc_chroma(pic.plane(2), self, mv, cr, stride, avg);
+        }
+        Ok(())
+    }
+}
+
+/// Luma prediction of `block`.
+#[inline]
+pub fn mc_luma(plane: PlaneRef, block: &Block, mv: Mv, out: &mut [u8], ostride: usize, avg: bool) {
+    let (w, h) = (block.w, block.h);
+    let xi = block.x + (mv[0] >> 2) as i32;
+    let yi = block.y + (mv[1] >> 2) as i32;
+    let (fx, fy) = ((mv[0] & 3) as usize, (mv[1] & 3) as usize);
+    let (above, below) = if fy == 0 { (0, 0) } else { (2, 3) };
+    let inside = xi >= 2
+        && yi >= above
+        && xi as usize + w + 3 <= plane.width
+        && yi + h as i32 + below <= plane.height as i32
+        && (yi as usize + h - 1 + below as usize) * plane.width + xi as usize + w + LUMA_OVERREAD
+            <= plane.data.len();
+    if inside {
+        let base = yi as usize * plane.width + xi as usize;
+        luma_kernel(
+            plane.data,
+            base,
+            plane.width,
             w,
             h,
             fx,
             fy,
-            out.as_mut_ptr(),
+            out,
             ostride,
+            avg,
         );
+    } else {
+        luma_clamped(plane, (xi, yi), (w, h), (fx, fy), out, ostride, avg);
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    chroma_scalar(src, base, stride, w, h, fx, fy, out, ostride);
 }
 
-/// Luma prediction for a w x h block at integer position (x, y) with
-/// quarter-sample motion vector `mv`; output in `out` (stride w).
-#[allow(clippy::too_many_arguments)]
-pub fn mc_luma(
+/// [`mc_luma`] by way of a window with clamped coordinates.
+#[cold]
+#[inline(never)]
+fn luma_clamped(
     plane: PlaneRef,
-    x: i32,
-    y: i32,
-    w: usize,
-    h: usize,
-    mv: [i32; 2],
+    (xi, yi): (i32, i32),
+    (w, h): (usize, usize),
+    (fx, fy): (usize, usize),
     out: &mut [u8],
     ostride: usize,
+    avg: bool,
 ) {
-    let xi = x + (mv[0] >> 2);
-    let yi = y + (mv[1] >> 2);
-    let fx = (mv[0] & 3) as usize;
-    let fy = (mv[1] & 3) as usize;
-    let pw = plane.width as i32;
-    let ph = plane.height as i32;
-    let inside = xi >= 2
-        && yi >= 2
-        && xi + w as i32 + 3 <= pw
-        && yi + h as i32 + 3 <= ph
-        && (yi as usize + h + 2) * plane.width + xi as usize + w + LUMA_OVERREAD
+    let mut win = [0u8; LUMA_WS * 21 + LUMA_OVERREAD];
+    // Rows -2 to h + 3, but only those the interpolation uses: others may
+    // not be decoded yet.
+    let rows = if fy == 0 { 2..h + 2 } else { 0..h + 5 };
+    for r in rows {
+        let out = &mut win[r * LUMA_WS..][..w + 5];
+        clamped_row(&plane, xi - 2, yi - 2 + r as i32, out);
+    }
+    luma_kernel(
+        &win,
+        2 * LUMA_WS + 2,
+        LUMA_WS,
+        w,
+        h,
+        fx,
+        fy,
+        out,
+        ostride,
+        avg,
+    );
+}
+
+/// 4:2:0 chroma prediction of `block` from one chroma plane; `mv` is the
+/// luma vector, i.e. eighth-sample chroma units.
+#[inline]
+pub fn mc_chroma(
+    plane: PlaneRef,
+    block: &Block,
+    mv: Mv,
+    out: &mut [u8],
+    ostride: usize,
+    avg: bool,
+) {
+    let (w, h) = (block.w / 2, block.h / 2);
+    let xi = block.x / 2 + (mv[0] >> 3) as i32;
+    let yi = block.y / 2 + (mv[1] >> 3) as i32;
+    let (fx, fy) = ((mv[0] & 7) as i32, (mv[1] & 7) as i32);
+    let below = (fy != 0) as i32;
+    let inside = xi >= 0
+        && yi >= 0
+        && xi as usize + w < plane.width
+        && yi + h as i32 + below <= plane.height as i32
+        && (yi as usize + h - 1 + below as usize) * plane.width + xi as usize + CHROMA_OVERREAD
             <= plane.data.len();
     if inside {
         let base = yi as usize * plane.width + xi as usize;
-        luma_kernel(&plane.data, base, plane.width, w, h, fx, fy, out, ostride);
-        return;
-    }
-    // Window rows/columns -2..w+3 with clamped coordinates.
-    let mut win = [0u8; LUMA_WS * 21 + LUMA_OVERREAD];
-    for r in 0..h + 5 {
-        let sy = (yi - 2 + r as i32).clamp(0, ph - 1) as usize;
-        let row = &plane.data[sy * plane.width..][..plane.width];
-        for c in 0..w + 5 {
-            let sx = (xi - 2 + c as i32).clamp(0, pw - 1) as usize;
-            win[r * LUMA_WS + c] = row[sx];
-        }
-    }
-    luma_kernel(&win, 2 * LUMA_WS + 2, LUMA_WS, w, h, fx, fy, out, ostride);
-}
-
-/// 4:2:0 chroma prediction for a cw x ch block at chroma position
-/// (cx, cy); `mv` is the luma vector, i.e. eighth-sample chroma units.
-#[allow(clippy::too_many_arguments)]
-pub fn mc_chroma(
-    plane: PlaneRef,
-    cx: i32,
-    cy: i32,
-    cw: usize,
-    ch: usize,
-    mv: [i32; 2],
-    out: &mut [u8],
-    ostride: usize,
-) {
-    let xi = cx + (mv[0] >> 3);
-    let yi = cy + (mv[1] >> 3);
-    let fx = mv[0] & 7;
-    let fy = mv[1] & 7;
-    let pw = plane.width as i32;
-    let ph = plane.height as i32;
-    let inside = xi >= 0
-        && yi >= 0
-        && xi + cw as i32 + 1 <= pw
-        && yi + ch as i32 + 1 <= ph
-        && (yi as usize + ch) * plane.width + xi as usize + CHROMA_OVERREAD <= plane.data.len();
-    if inside {
-        let base = yi as usize * plane.width + xi as usize;
-        chroma_kernel(&plane.data, base, plane.width, cw, ch, fx, fy, out, ostride);
+        chroma_kernel(
+            plane.data,
+            base,
+            plane.width,
+            w,
+            h,
+            fx,
+            fy,
+            out,
+            ostride,
+            avg,
+        );
         return;
     }
     let mut win = [0u8; CHROMA_WS * 9 + CHROMA_OVERREAD];
-    for r in 0..=ch {
-        let sy = (yi + r as i32).clamp(0, ph - 1) as usize;
-        let row = &plane.data[sy * plane.width..][..plane.width];
-        for c in 0..=cw {
-            let sx = (xi + c as i32).clamp(0, pw - 1) as usize;
-            win[r * CHROMA_WS + c] = row[sx];
-        }
+    for r in 0..h + below as usize {
+        let out = &mut win[r * CHROMA_WS..][..w + 1];
+        clamped_row(&plane, xi, yi + r as i32, out);
     }
-    chroma_kernel(&win, 0, CHROMA_WS, cw, ch, fx, fy, out, ostride);
+    chroma_kernel(&win, 0, CHROMA_WS, w, h, fx, fy, out, ostride, avg);
 }
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use std::arch::aarch64::*;
 
-    /// Unrounded horizontal 6-tap sums for the 8 samples starting at `p`
-    /// (reads p-2 .. p+13). Range -2550..=10710 fits i16.
+    /// a - 5b + 20c + 20d - 5e + f, given a + f, b + e and c + d. The range
+    /// -2550..=10710 fits i16.
     #[inline(always)]
-    unsafe fn h6(p: *const u8) -> int16x8_t {
+    unsafe fn tap(af: uint16x8_t, be: uint16x8_t, cd: uint16x8_t) -> int16x8_t {
+        unsafe { vreinterpretq_s16_u16(vmlaq_n_u16(vmlsq_n_u16(af, be, 5), cd, 20)) }
+    }
+
+    /// Unrounded 6-tap sums of the 8 samples at the low half of c and d.
+    #[inline(always)]
+    unsafe fn tap8(s: [uint8x8_t; 6]) -> int16x8_t {
+        unsafe {
+            tap(
+                vaddl_u8(s[0], s[5]),
+                vaddl_u8(s[1], s[4]),
+                vaddl_u8(s[2], s[3]),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn tap16(s: [uint8x16_t; 6]) -> (int16x8_t, int16x8_t) {
+        unsafe {
+            (
+                tap8(s.map(|v| vget_low_u8(v))),
+                tap(
+                    vaddl_high_u8(s[0], s[5]),
+                    vaddl_high_u8(s[1], s[4]),
+                    vaddl_high_u8(s[2], s[3]),
+                ),
+            )
+        }
+    }
+
+    /// Unrounded horizontal sums for the samples from `p` on; these read
+    /// p - 2 to p + 13 and p + 29.
+    #[inline(always)]
+    unsafe fn h8(p: *const u8) -> int16x8_t {
         unsafe {
             let s = vld1q_u8(p.sub(2));
-            let a = vget_low_u8(s);
-            let b = vget_low_u8(vextq_u8::<1>(s, s));
-            let c = vget_low_u8(vextq_u8::<2>(s, s));
-            let d = vget_low_u8(vextq_u8::<3>(s, s));
-            let e = vget_low_u8(vextq_u8::<4>(s, s));
-            let f = vget_low_u8(vextq_u8::<5>(s, s));
-            combine(a, b, c, d, e, f)
-        }
-    }
-
-    /// Unrounded vertical 6-tap sums for the 8 samples starting at `p`.
-    #[inline(always)]
-    unsafe fn v6(p: *const u8, s: usize) -> int16x8_t {
-        unsafe {
-            let a = vld1_u8(p.sub(2 * s));
-            let b = vld1_u8(p.sub(s));
-            let c = vld1_u8(p);
-            let d = vld1_u8(p.add(s));
-            let e = vld1_u8(p.add(2 * s));
-            let f = vld1_u8(p.add(3 * s));
-            combine(a, b, c, d, e, f)
+            tap8([
+                vget_low_u8(s),
+                vget_low_u8(vextq_u8::<1>(s, s)),
+                vget_low_u8(vextq_u8::<2>(s, s)),
+                vget_low_u8(vextq_u8::<3>(s, s)),
+                vget_low_u8(vextq_u8::<4>(s, s)),
+                vget_low_u8(vextq_u8::<5>(s, s)),
+            ])
         }
     }
 
     #[inline(always)]
-    unsafe fn combine(
-        a: uint8x8_t,
-        b: uint8x8_t,
-        c: uint8x8_t,
-        d: uint8x8_t,
-        e: uint8x8_t,
-        f: uint8x8_t,
-    ) -> int16x8_t {
+    unsafe fn h16(p: *const u8) -> (int16x8_t, int16x8_t) {
         unsafe {
-            let af = vreinterpretq_s16_u16(vaddl_u8(a, f));
-            let be = vreinterpretq_s16_u16(vaddl_u8(b, e));
-            let cd = vreinterpretq_s16_u16(vaddl_u8(c, d));
-            vmlaq_n_s16(vmlsq_n_s16(af, be, 5), cd, 20)
+            let (a, b) = (vld1q_u8(p.sub(2)), vld1q_u8(p.add(14)));
+            tap16([
+                a,
+                vextq_u8::<1>(a, b),
+                vextq_u8::<2>(a, b),
+                vextq_u8::<3>(a, b),
+                vextq_u8::<4>(a, b),
+                vextq_u8::<5>(a, b),
+            ])
         }
     }
 
-    /// Centre sample j from six consecutive unrounded horizontal sums
-    /// (8-249, 8-250): widened to i32, rounded by 512 and clipped.
+    /// Unrounded vertical sums for the samples from `p` on.
     #[inline(always)]
-    unsafe fn jv(t: &[int16x8_t]) -> uint8x8_t {
+    unsafe fn v8(p: *const u8, s: usize) -> int16x8_t {
         unsafe {
-            let lo = {
-                let af = vaddl_s16(vget_low_s16(t[0]), vget_low_s16(t[5]));
-                let be = vaddl_s16(vget_low_s16(t[1]), vget_low_s16(t[4]));
-                let cd = vaddl_s16(vget_low_s16(t[2]), vget_low_s16(t[3]));
+            let p = p.sub(2 * s);
+            tap8([0, 1, 2, 3, 4, 5].map(|r| vld1_u8(p.add(r * s))))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn v16(p: *const u8, s: usize) -> (int16x8_t, int16x8_t) {
+        unsafe {
+            let p = p.sub(2 * s);
+            tap16([0, 1, 2, 3, 4, 5].map(|r| vld1q_u8(p.add(r * s))))
+        }
+    }
+
+    /// Rounded and clipped half sample.
+    #[inline(always)]
+    unsafe fn half8(v: int16x8_t) -> uint8x8_t {
+        unsafe { vqrshrun_n_s16::<5>(v) }
+    }
+
+    #[inline(always)]
+    unsafe fn half16(v: (int16x8_t, int16x8_t)) -> uint8x16_t {
+        unsafe { vqrshrun_high_n_s16::<5>(half8(v.0), v.1) }
+    }
+
+    /// Centre samples j from six consecutive rows of unrounded horizontal
+    /// sums (8-249, 8-250): widened to i32, rounded by 512 and clipped.
+    #[inline(always)]
+    unsafe fn centre(t: [int16x8_t; 6]) -> uint8x8_t {
+        unsafe {
+            let sum = |af: int32x4_t, be: int32x4_t, cd: int32x4_t| {
                 vmlaq_n_s32(vmlsq_n_s32(af, be, 5), cd, 20)
             };
-            let hi = {
-                let af = vaddl_high_s16(t[0], t[5]);
-                let be = vaddl_high_s16(t[1], t[4]);
-                let cd = vaddl_high_s16(t[2], t[3]);
-                vmlaq_n_s32(vmlsq_n_s32(af, be, 5), cd, 20)
-            };
-            vqmovn_u16(vcombine_u16(
-                vqrshrun_n_s32::<10>(lo),
-                vqrshrun_n_s32::<10>(hi),
-            ))
+            let lo = |i: usize| vget_low_s16(t[i]);
+            let l = sum(
+                vaddl_s16(lo(0), lo(5)),
+                vaddl_s16(lo(1), lo(4)),
+                vaddl_s16(lo(2), lo(3)),
+            );
+            let h = sum(
+                vaddl_high_s16(t[0], t[5]),
+                vaddl_high_s16(t[1], t[4]),
+                vaddl_high_s16(t[2], t[3]),
+            );
+            vqmovn_u16(vqrshrun_high_n_s32::<10>(vqrshrun_n_s32::<10>(l), h))
         }
     }
 
-    #[inline(always)]
-    unsafe fn half(raw: int16x8_t) -> uint8x8_t {
-        unsafe { vqrshrun_n_s16::<5>(raw) }
+    /// Where the rows of a block go.
+    #[derive(Clone, Copy)]
+    struct Out {
+        p: *mut u8,
+        stride: usize,
+        h: usize,
+        avg: bool,
+        /// Store only 4 samples per row; for [`Out::rows8`].
+        four: bool,
     }
 
-    #[inline(always)]
-    unsafe fn store(out: *mut u8, v: uint8x8_t, n: usize) {
-        unsafe {
-            if n >= 8 {
-                vst1_u8(out, v);
-            } else {
-                let x = vget_lane_u32::<0>(vreinterpret_u32_u8(v));
-                (out as *mut u32).write_unaligned(x);
+    impl Out {
+        /// Store the 16 samples `row(y)` gives for each row.
+        #[inline(always)]
+        unsafe fn rows16(self, row: impl Fn(usize) -> uint8x16_t) {
+            unsafe {
+                for y in 0..self.h {
+                    let o = self.p.add(y * self.stride);
+                    let mut v = row(y);
+                    if self.avg {
+                        v = vrhaddq_u8(vld1q_u8(o), v);
+                    }
+                    vst1q_u8(o, v);
+                }
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn rows8(self, row: impl Fn(usize) -> uint8x8_t) {
+            unsafe {
+                for y in 0..self.h {
+                    let o = self.p.add(y * self.stride);
+                    let mut v = row(y);
+                    if self.four {
+                        let o = o as *mut u32;
+                        if self.avg {
+                            v = vrhadd_u8(vreinterpret_u8_u32(vdup_n_u32(o.read_unaligned())), v);
+                        }
+                        o.write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(v)));
+                    } else {
+                        if self.avg {
+                            v = vrhadd_u8(vld1_u8(o), v);
+                        }
+                        vst1_u8(o, v);
+                    }
+                }
             }
         }
     }
 
     /// # Safety
-    /// `p` points at G of the block's top-left sample, with rows -2..h+3
-    /// and columns -2..w+21 readable; `out` holds w*h bytes; w is 4, 8
-    /// or 16.
+    /// `p` points at G of the block's top-left sample. Of each of the rows
+    /// 0..h, or -2..h+3 if `fy` is not 0, the bytes from 2 before the block
+    /// to 24 after it are readable. `out` has h rows of w bytes; w is 4, 8 or
+    /// 16.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn luma(
         p: *const u8,
         s: usize,
@@ -435,48 +602,107 @@ mod neon {
         fy: usize,
         out: *mut u8,
         os: usize,
+        avg: bool,
     ) {
         unsafe {
-            let n = w.min(8);
-            for c in (0..w).step_by(8) {
-                let p = p.add(c);
-                let o = out.add(c);
-                let mut t = [vdupq_n_s16(0); 21];
-                let needs_j = matches!((fx, fy), (2, 1..=3) | (1 | 3, 2));
-                if needs_j {
-                    for (r, tr) in t.iter_mut().enumerate().take(h + 5) {
-                        *tr = h6(p.add(r * s).sub(2 * s));
+            let o = Out {
+                p: out,
+                stride: os,
+                h,
+                avg,
+                four: w == 4,
+            };
+            if w == 16 {
+                // One loop per kind of loop body, decided outside of it.
+                if avg {
+                    luma16(p, s, fx, fy, Out { avg: true, ..o });
+                } else {
+                    luma16(p, s, fx, fy, Out { avg: false, ..o });
+                }
+            } else {
+                luma8(p, s, fx, fy, o);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn luma16(p: *const u8, s: usize, fx: usize, fy: usize, o: Out) {
+        unsafe {
+            let at = |y: usize| p.add(y * s);
+            // Quarter samples average the two nearest: right of b and below
+            // h they are the next column's or row's.
+            let (right, down) = (fx / 2, fy / 2);
+            match (fx, fy) {
+                (0, 0) => o.rows16(|y| vld1q_u8(at(y))),
+                (2, 0) => o.rows16(|y| half16(h16(at(y)))),
+                (_, 0) => o.rows16(|y| vrhaddq_u8(half16(h16(at(y))), vld1q_u8(at(y).add(right)))),
+                (0, 2) => o.rows16(|y| half16(v16(at(y), s))),
+                (0, _) => o.rows16(|y| vrhaddq_u8(half16(v16(at(y), s)), vld1q_u8(at(y + down)))),
+                (1 | 3, 1 | 3) => o.rows16(|y| {
+                    vrhaddq_u8(half16(h16(at(y + down))), half16(v16(at(y).add(right), s)))
+                }),
+                _ => {
+                    let mut t = [(vdupq_n_s16(0), vdupq_n_s16(0)); 21];
+                    let first = p.sub(2 * s);
+                    for (r, t) in t[..o.h + 5].iter_mut().enumerate() {
+                        *t = h16(first.add(r * s));
+                    }
+                    let j = |y: usize| {
+                        let t = |i: usize| *t.get_unchecked(y + i);
+                        vcombine_u8(
+                            centre([0, 1, 2, 3, 4, 5].map(|i| t(i).0)),
+                            centre([0, 1, 2, 3, 4, 5].map(|i| t(i).1)),
+                        )
+                    };
+                    match (fx, fy) {
+                        (2, 2) => o.rows16(j),
+                        (2, _) => {
+                            o.rows16(|y| vrhaddq_u8(j(y), half16(*t.get_unchecked(y + 2 + down))))
+                        }
+                        _ => o.rows16(|y| vrhaddq_u8(j(y), half16(v16(at(y).add(right), s)))),
                     }
                 }
-                for yy in 0..h {
-                    let r = p.add(yy * s);
-                    let v = match (fx, fy) {
-                        (0, 0) => vld1_u8(r),
-                        (1, 0) => vrhadd_u8(half(h6(r)), vld1_u8(r)),
-                        (2, 0) => half(h6(r)),
-                        (3, 0) => vrhadd_u8(half(h6(r)), vld1_u8(r.add(1))),
-                        (0, 1) => vrhadd_u8(half(v6(r, s)), vld1_u8(r)),
-                        (0, 2) => half(v6(r, s)),
-                        (0, 3) => vrhadd_u8(half(v6(r, s)), vld1_u8(r.add(s))),
-                        (1, 1) => vrhadd_u8(half(h6(r)), half(v6(r, s))),
-                        (3, 1) => vrhadd_u8(half(h6(r)), half(v6(r.add(1), s))),
-                        (1, 3) => vrhadd_u8(half(h6(r.add(s))), half(v6(r, s))),
-                        (3, 3) => vrhadd_u8(half(h6(r.add(s))), half(v6(r.add(1), s))),
-                        (2, 1) => vrhadd_u8(jv(&t[yy..]), half(t[yy + 2])),
-                        (2, 3) => vrhadd_u8(jv(&t[yy..]), half(t[yy + 3])),
-                        (1, 2) => vrhadd_u8(jv(&t[yy..]), half(v6(r, s))),
-                        (3, 2) => vrhadd_u8(jv(&t[yy..]), half(v6(r.add(1), s))),
-                        _ => jv(&t[yy..]),
-                    };
-                    store(o.add(yy * os), v, n);
+            }
+        }
+    }
+
+    unsafe fn luma8(p: *const u8, s: usize, fx: usize, fy: usize, o: Out) {
+        unsafe {
+            let at = |y: usize| p.add(y * s);
+            let (right, down) = (fx / 2, fy / 2);
+            match (fx, fy) {
+                (0, 0) => o.rows8(|y| vld1_u8(at(y))),
+                (2, 0) => o.rows8(|y| half8(h8(at(y)))),
+                (_, 0) => o.rows8(|y| vrhadd_u8(half8(h8(at(y))), vld1_u8(at(y).add(right)))),
+                (0, 2) => o.rows8(|y| half8(v8(at(y), s))),
+                (0, _) => o.rows8(|y| vrhadd_u8(half8(v8(at(y), s)), vld1_u8(at(y + down)))),
+                (1 | 3, 1 | 3) => {
+                    o.rows8(|y| vrhadd_u8(half8(h8(at(y + down))), half8(v8(at(y).add(right), s))))
+                }
+                _ => {
+                    let mut t = [vdupq_n_s16(0); 21];
+                    let first = p.sub(2 * s);
+                    for (r, t) in t[..o.h + 5].iter_mut().enumerate() {
+                        *t = h8(first.add(r * s));
+                    }
+                    let j = |y: usize| centre([0, 1, 2, 3, 4, 5].map(|i| *t.get_unchecked(y + i)));
+                    match (fx, fy) {
+                        (2, 2) => o.rows8(j),
+                        (2, _) => {
+                            o.rows8(|y| vrhadd_u8(j(y), half8(*t.get_unchecked(y + 2 + down))))
+                        }
+                        _ => o.rows8(|y| vrhadd_u8(j(y), half8(v8(at(y).add(right), s)))),
+                    }
                 }
             }
         }
     }
 
     /// # Safety
-    /// `p` points at A of the top-left output, rows 0..=h with 9 bytes
-    /// readable from each; `out` holds w*h bytes; w is 2, 4 or 8.
+    /// `p` points at A of the top-left output; rows 0..h, and row h if `fy`
+    /// is not 0, have 9 readable bytes each. `out` has h rows of w bytes; w
+    /// is 2, 4 or 8.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn chroma(
         p: *const u8,
         s: usize,
@@ -486,35 +712,49 @@ mod neon {
         fy: i32,
         out: *mut u8,
         os: usize,
+        avg: bool,
     ) {
         unsafe {
-            let wa = vdup_n_u8(((8 - fx) * (8 - fy)) as u8);
-            let wb = vdup_n_u8((fx * (8 - fy)) as u8);
-            let wc = vdup_n_u8(((8 - fx) * fy) as u8);
-            let wd = vdup_n_u8((fx * fy) as u8);
-            let mut top_a = vld1_u8(p);
-            let mut top_b = vld1_u8(p.add(1));
-            for yy in 0..h {
-                let r = p.add((yy + 1) * s);
-                let bot_a = vld1_u8(r);
-                let bot_b = vld1_u8(r.add(1));
-                let mut acc = vmull_u8(top_a, wa);
-                acc = vmlal_u8(acc, top_b, wb);
-                acc = vmlal_u8(acc, bot_a, wc);
-                acc = vmlal_u8(acc, bot_b, wd);
-                let v = vrshrn_n_u16::<6>(acc);
-                let o = out.add(yy * os);
-                match w {
-                    8 => vst1_u8(o, v),
-                    4 => {
-                        (o as *mut u32).write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(v)))
-                    }
-                    _ => {
-                        (o as *mut u16).write_unaligned(vget_lane_u16::<0>(vreinterpret_u16_u8(v)))
-                    }
+            let o = Out {
+                p: out,
+                stride: os,
+                h,
+                avg,
+                four: w == 4,
+            };
+            let at = |y: usize| p.add(y * s);
+            let k = |v: i32| vdup_n_u8(v as u8);
+            // Weights of one direction are multiples of 8 of 64ths.
+            let two = |a: uint8x8_t, b: uint8x8_t, f: i32| {
+                vrshrn_n_u16::<3>(vmlal_u8(vmull_u8(a, k(8 - f)), b, k(f)))
+            };
+            let four = |y: usize| {
+                let (r0, r1) = (at(y), at(y + 1));
+                let v = vmull_u8(vld1_u8(r0), k((8 - fx) * (8 - fy)));
+                let v = vmlal_u8(v, vld1_u8(r0.add(1)), k(fx * (8 - fy)));
+                let v = vmlal_u8(v, vld1_u8(r1), k((8 - fx) * fy));
+                vrshrn_n_u16::<6>(vmlal_u8(v, vld1_u8(r1.add(1)), k(fx * fy)))
+            };
+            if w == 2 {
+                // Only for 4 sample wide luma partitions.
+                for y in 0..h {
+                    let v = if fy == 0 {
+                        two(vld1_u8(at(y)), vld1_u8(at(y).add(1)), fx)
+                    } else {
+                        four(y)
+                    };
+                    let o = out.add(y * os) as *mut u16;
+                    let old = vreinterpret_u8_u16(vdup_n_u16(o.read_unaligned()));
+                    let v = if avg { vrhadd_u8(old, v) } else { v };
+                    o.write_unaligned(vget_lane_u16::<0>(vreinterpret_u16_u8(v)));
                 }
-                top_a = bot_a;
-                top_b = bot_b;
+                return;
+            }
+            match (fx, fy) {
+                (0, 0) => o.rows8(|y| vld1_u8(at(y))),
+                (_, 0) => o.rows8(|y| two(vld1_u8(at(y)), vld1_u8(at(y).add(1)), fx)),
+                (0, _) => o.rows8(|y| two(vld1_u8(at(y)), vld1_u8(at(y + 1)), fy)),
+                _ => o.rows8(four),
             }
         }
     }
@@ -648,19 +888,49 @@ mod sse2 {
         }
     }
 
-    #[inline(always)]
-    unsafe fn store(out: *mut u8, v: __m128i, n: usize) {
-        unsafe {
-            if n >= 8 {
-                _mm_storel_epi64(out as *mut __m128i, v);
-            } else {
-                (out as *mut i32).write_unaligned(_mm_cvtsi128_si32(v));
+    /// Where the rows of a block go, `w` (2, 4 or 8) samples each.
+    #[derive(Clone, Copy)]
+    struct Out {
+        p: *mut u8,
+        stride: usize,
+        w: usize,
+        h: usize,
+        avg: bool,
+    }
+
+    impl Out {
+        /// Store the samples `row(y)` gives in its low bytes for each row.
+        #[inline(always)]
+        unsafe fn rows(self, row: impl Fn(usize) -> __m128i) {
+            unsafe {
+                for y in 0..self.h {
+                    let o = self.p.add(y * self.stride);
+                    let v = row(y);
+                    let mix = |old: __m128i| if self.avg { _mm_avg_epu8(old, v) } else { v };
+                    match self.w {
+                        8 => {
+                            let o = o as *mut __m128i;
+                            _mm_storel_epi64(o, mix(_mm_loadl_epi64(o)));
+                        }
+                        4 => {
+                            let o = o as *mut i32;
+                            let v = mix(_mm_cvtsi32_si128(o.read_unaligned()));
+                            o.write_unaligned(_mm_cvtsi128_si32(v));
+                        }
+                        _ => {
+                            let o = o as *mut u16;
+                            let v = mix(_mm_cvtsi32_si128(o.read_unaligned() as i32));
+                            o.write_unaligned(_mm_cvtsi128_si32(v) as u16);
+                        }
+                    }
+                }
             }
         }
     }
 
     /// # Safety
     /// Same contract as the NEON kernel.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn luma(
         p: *const u8,
         s: usize,
@@ -670,39 +940,47 @@ mod sse2 {
         fy: usize,
         out: *mut u8,
         os: usize,
+        avg: bool,
     ) {
         unsafe {
-            let n = w.min(8);
             for c in (0..w).step_by(8) {
-                let p = p.add(c);
-                let o = out.add(c);
-                let mut t = [_mm_setzero_si128(); 21];
-                if matches!((fx, fy), (2, 1..=3) | (1 | 3, 2)) {
-                    for (r, tr) in t.iter_mut().enumerate().take(h + 5) {
-                        *tr = h6(p.add(r * s).sub(2 * s));
-                    }
+                let o = Out {
+                    p: out.add(c),
+                    stride: os,
+                    w: w.min(8),
+                    h,
+                    avg,
+                };
+                luma8(p.add(c), s, fx, fy, o);
+            }
+        }
+    }
+
+    unsafe fn luma8(p: *const u8, s: usize, fx: usize, fy: usize, o: Out) {
+        unsafe {
+            let at = |y: usize| p.add(y * s);
+            let avg = |a: __m128i, b: __m128i| _mm_avg_epu8(a, b);
+            let (right, down) = (fx / 2, fy / 2);
+            match (fx, fy) {
+                (0, 0) => o.rows(|y| load8(at(y))),
+                (2, 0) => o.rows(|y| half(h6(at(y)))),
+                (_, 0) => o.rows(|y| avg(half(h6(at(y))), load8(at(y).add(right)))),
+                (0, 2) => o.rows(|y| half(v6(at(y), s))),
+                (0, _) => o.rows(|y| avg(half(v6(at(y), s)), load8(at(y + down)))),
+                (1 | 3, 1 | 3) => {
+                    o.rows(|y| avg(half(h6(at(y + down))), half(v6(at(y).add(right), s))))
                 }
-                for yy in 0..h {
-                    let r = p.add(yy * s);
-                    let v = match (fx, fy) {
-                        (0, 0) => load8(r),
-                        (1, 0) => _mm_avg_epu8(half(h6(r)), load8(r)),
-                        (2, 0) => half(h6(r)),
-                        (3, 0) => _mm_avg_epu8(half(h6(r)), load8(r.add(1))),
-                        (0, 1) => _mm_avg_epu8(half(v6(r, s)), load8(r)),
-                        (0, 2) => half(v6(r, s)),
-                        (0, 3) => _mm_avg_epu8(half(v6(r, s)), load8(r.add(s))),
-                        (1, 1) => _mm_avg_epu8(half(h6(r)), half(v6(r, s))),
-                        (3, 1) => _mm_avg_epu8(half(h6(r)), half(v6(r.add(1), s))),
-                        (1, 3) => _mm_avg_epu8(half(h6(r.add(s))), half(v6(r, s))),
-                        (3, 3) => _mm_avg_epu8(half(h6(r.add(s))), half(v6(r.add(1), s))),
-                        (2, 1) => _mm_avg_epu8(jv(&t[yy..]), half(t[yy + 2])),
-                        (2, 3) => _mm_avg_epu8(jv(&t[yy..]), half(t[yy + 3])),
-                        (1, 2) => _mm_avg_epu8(jv(&t[yy..]), half(v6(r, s))),
-                        (3, 2) => _mm_avg_epu8(jv(&t[yy..]), half(v6(r.add(1), s))),
-                        _ => jv(&t[yy..]),
-                    };
-                    store(o.add(yy * os), v, n);
+                _ => {
+                    let mut t = [_mm_setzero_si128(); 21];
+                    let first = p.sub(2 * s);
+                    for (r, t) in t[..o.h + 5].iter_mut().enumerate() {
+                        *t = h6(first.add(r * s));
+                    }
+                    match (fx, fy) {
+                        (2, 2) => o.rows(|y| jv(&t[y..])),
+                        (2, _) => o.rows(|y| avg(jv(&t[y..]), half(t[y + 2 + down]))),
+                        _ => o.rows(|y| avg(jv(&t[y..]), half(v6(at(y).add(right), s)))),
+                    }
                 }
             }
         }
@@ -710,6 +988,7 @@ mod sse2 {
 
     /// # Safety
     /// Same contract as the NEON kernel.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn chroma(
         p: *const u8,
         s: usize,
@@ -719,32 +998,32 @@ mod sse2 {
         fy: i32,
         out: *mut u8,
         os: usize,
+        avg: bool,
     ) {
         unsafe {
-            let wa = _mm_set1_epi16(((8 - fx) * (8 - fy)) as i16);
-            let wb = _mm_set1_epi16((fx * (8 - fy)) as i16);
-            let wc = _mm_set1_epi16(((8 - fx) * fy) as i16);
-            let wd = _mm_set1_epi16((fx * fy) as i16);
-            let mut top_a = widen(load8(p));
-            let mut top_b = widen(load8(p.add(1)));
-            for yy in 0..h {
-                let r = p.add((yy + 1) * s);
-                let bot_a = widen(load8(r));
-                let bot_b = widen(load8(r.add(1)));
-                let mut acc = _mm_mullo_epi16(top_a, wa);
-                acc = _mm_add_epi16(acc, _mm_mullo_epi16(top_b, wb));
-                acc = _mm_add_epi16(acc, _mm_mullo_epi16(bot_a, wc));
-                acc = _mm_add_epi16(acc, _mm_mullo_epi16(bot_b, wd));
-                let v = _mm_srli_epi16::<6>(_mm_add_epi16(acc, _mm_set1_epi16(32)));
-                let v = _mm_packus_epi16(v, v);
-                let o = out.add(yy * os);
-                match w {
-                    8 => _mm_storel_epi64(o as *mut __m128i, v),
-                    4 => (o as *mut i32).write_unaligned(_mm_cvtsi128_si32(v)),
-                    _ => (o as *mut u16).write_unaligned(_mm_cvtsi128_si32(v) as u16),
-                }
-                top_a = bot_a;
-                top_b = bot_b;
+            let o = Out {
+                p: out,
+                stride: os,
+                w,
+                h,
+                avg,
+            };
+            let at = |y: usize| p.add(y * s);
+            let times =
+                |p: *const u8, k: i32| _mm_mullo_epi16(widen(load8(p)), _mm_set1_epi16(k as i16));
+            let round = |v: __m128i| {
+                let v = _mm_srli_epi16::<6>(_mm_add_epi16(v, _mm_set1_epi16(32)));
+                _mm_packus_epi16(v, v)
+            };
+            // The samples to the right and below only count, and may only be
+            // readable, if their weight is not 0.
+            let row = |r: *const u8, k: i32| {
+                _mm_add_epi16(times(r, (8 - fx) * k), times(r.add(1), fx * k))
+            };
+            match (fx, fy) {
+                (0, 0) => o.rows(|y| load8(at(y))),
+                (_, 0) => o.rows(|y| round(row(at(y), 8))),
+                _ => o.rows(|y| round(_mm_add_epi16(row(at(y), 8 - fy), row(at(y + 1), fy)))),
             }
         }
     }
@@ -1096,6 +1375,29 @@ mod tests {
         out
     }
 
+    /// [`mc_luma`] and [`mc_chroma`] on a block of the plane they predict.
+    fn luma(p: &Plane, at: (i32, i32), (w, h): (usize, usize), mv: [i32; 2], out: &mut [u8]) {
+        let (x, y) = at;
+        mc_luma(
+            p.view(),
+            &Block { x, y, w, h },
+            mv.map(|c| c as i16),
+            out,
+            w,
+            false,
+        );
+    }
+
+    fn chroma(p: &Plane, at: (i32, i32), (w, h): (usize, usize), mv: [i32; 2], out: &mut [u8]) {
+        let block = Block {
+            x: 2 * at.0,
+            y: 2 * at.1,
+            w: 2 * w,
+            h: 2 * h,
+        };
+        mc_chroma(p.view(), &block, mv.map(|c| c as i16), out, w, false);
+    }
+
     const SHAPES: [(usize, usize); 7] =
         [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)];
 
@@ -1111,7 +1413,7 @@ mod tests {
                         for &(ix, iy) in &[(0, 0), (3, -2), (-3, 5)] {
                             let mv = [ix * 4 + fx, iy * 4 + fy];
                             let mut out = vec![0u8; w * h];
-                            mc_luma(plane.view(), x, y, w, h, mv, &mut out, w);
+                            luma(&plane, (x, y), (w, h), mv, &mut out);
                             assert_eq!(
                                 out,
                                 luma_reference(&plane, x, y, w, h, mv),
@@ -1133,7 +1435,7 @@ mod tests {
                     for &(x, y) in &[(8, 8), (0, 0), (16, 12), (20, 16), (-9, 3), (22, -5)] {
                         let mv = [16 + fx, -8 + fy];
                         let mut out = vec![0u8; w * h];
-                        mc_chroma(plane.view(), x, y, w, h, mv, &mut out, w);
+                        chroma(&plane, (x, y), (w, h), mv, &mut out);
                         assert_eq!(
                             out,
                             chroma_reference(&plane, x, y, w, h, mv),
@@ -1146,21 +1448,41 @@ mod tests {
     }
 
     #[test]
-    fn strided_output_leaves_other_samples_alone() {
+    fn strided_output_is_averaged_and_leaves_other_samples_alone() {
         let plane = noise(48, 40, 3);
+        let before = noise(40, 20, 5).data;
+        let check = |out: &[u8], want: &[u8], (w, h): (usize, usize), avg: bool| {
+            for (i, (&v, &old)) in out.iter().zip(before.iter()).enumerate() {
+                let (r, c) = (i / 40, i % 40);
+                let inside = (1..1 + h).contains(&r) && (3..3 + w).contains(&c);
+                let new = if inside {
+                    want[(r - 1) * w + c - 3]
+                } else {
+                    old
+                };
+                let new = if avg {
+                    ((old as u16 + new as u16 + 1) >> 1) as u8
+                } else {
+                    new
+                };
+                assert_eq!(v, new, "{w}x{h} at {r},{c}, average {avg}");
+            }
+        };
         for &(w, h) in &SHAPES {
-            for (fx, fy) in [(0, 0), (1, 2), (2, 2), (3, 1)] {
-                let mv = [8 + fx, 4 + fy];
-                let mut big = vec![0xA5u8; 40 * 20];
-                mc_luma(plane.view(), 9, 7, w, h, mv, &mut big[40 + 3..], 40);
-                let want = luma_reference(&plane, 9, 7, w, h, mv);
-                for (i, &v) in big.iter().enumerate() {
-                    let (r, c) = (i / 40, i % 40);
-                    if (1..1 + h).contains(&r) && (3..3 + w).contains(&c) {
-                        assert_eq!(v, want[(r - 1) * w + c - 3]);
-                    } else {
-                        assert_eq!(v, 0xA5, "{w}x{h} wrote outside the block at {r},{c}");
-                    }
+            for mv in (0..64).map(|k| [8 + k % 8, 4 + k / 8]) {
+                for avg in [false, true] {
+                    let (x, y) = (10, 8);
+                    let block = Block { x, y, w, h };
+                    let mv16 = mv.map(|c| c as i16);
+                    let mut out = before.clone();
+                    mc_luma(plane.view(), &block, mv16, &mut out[43..], 40, avg);
+                    let want = luma_reference(&plane, x, y, w, h, mv);
+                    check(&out, &want, (w, h), avg);
+                    let mut out = before.clone();
+                    mc_chroma(plane.view(), &block, mv16, &mut out[43..], 40, avg);
+                    let (w, h) = (w / 2, h / 2);
+                    let want = chroma_reference(&plane, x / 2, y / 2, w, h, mv);
+                    check(&out, &want, (w, h), avg);
                 }
             }
         }
@@ -1170,7 +1492,7 @@ mod tests {
     fn integer_vector_copies_samples() {
         let p = ramp(32, 32);
         let mut out = [0u8; 16];
-        mc_luma(p.view(), 8, 8, 4, 4, [8, -4], &mut out, 4);
+        luma(&p, (8, 8), (4, 4), [8, -4], &mut out);
         for y in 0..4 {
             for x in 0..4 {
                 assert_eq!(out[y * 4 + x], p.data[(8 + y - 1) * 32 + 8 + x + 2]);
@@ -1185,7 +1507,7 @@ mod tests {
         let mut out = [0u8; 64];
         for fx in 0..4 {
             for fy in 0..4 {
-                mc_luma(p.view(), 4, 4, 8, 8, [fx, fy], &mut out, 8);
+                luma(&p, (4, 4), (8, 8), [fx, fy], &mut out);
                 assert!(out.iter().all(|&v| v == 77), "({fx},{fy})");
             }
         }
@@ -1201,7 +1523,7 @@ mod tests {
         }
         let mut out = [0u8; 2];
         // Position 3 + 4/8: halfway between 0 and 64.
-        mc_chroma(p.view(), 3, 0, 2, 1, [4, 0], &mut out, 2);
+        chroma(&p, (3, 0), (2, 1), [4, 0], &mut out);
         assert_eq!(out[0], 32);
     }
 
