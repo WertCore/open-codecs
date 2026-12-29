@@ -35,7 +35,7 @@ impl Deref for Samples {
     fn deref(&self) -> &[u8] {
         match &self.0 {
             Store::Owned(data) => data,
-            Store::Frame(frame, i) => frame.plane(*i).data,
+            Store::Frame(frame, i) => frame.planes()[*i].data,
         }
     }
 }

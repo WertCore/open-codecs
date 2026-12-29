@@ -180,10 +180,7 @@ impl SharedPicture {
     pub fn new(desc: FrameDesc, pool: &Arc<Pool>) -> (Arc<SharedPicture>, FrameWriter) {
         let buffers = pool.take(&desc);
         let frame = Arc::new(Self::build(desc, buffers, Some(pool.clone()), false));
-        let writer = FrameWriter {
-            frame: frame.clone(),
-            rows: 0,
-        };
+        let writer = FrameWriter::new(frame.clone());
         (frame, writer)
     }
 
@@ -261,26 +258,33 @@ impl SharedPicture {
         }
     }
 
-    /// The final lines of plane `i` (0 = Y, 1 = Cb, 2 = Cr).
+    /// Wait for these lines like [`SharedPicture::wait`] and give the final
+    /// lines of all planes.
     #[inline]
-    pub fn plane(&self, i: usize) -> PlaneRef<'_> {
+    pub fn wait_for_lines(&self, luma: usize, chroma: usize) -> Result<[PlaneRef<'_>; 3]> {
+        self.wait(luma, chroma)?;
+        Ok(self.planes())
+    }
+
+    /// The final lines of the planes Y, Cb and Cr.
+    #[inline]
+    pub fn planes(&self) -> [PlaneRef<'_>; 3] {
         let (luma, chroma) = self.desc.final_lines(self.rows.load(Ordering::Acquire));
-        let (width, height) = self.desc.plane_size(i);
-        let lines = if i == 0 { luma } else { chroma };
-        let data = if lines * width == 0 {
-            &[][..]
-        } else {
+        [0, 1, 2].map(|i| {
+            let (width, height) = self.desc.plane_size(i);
+            let lines = if i == 0 { luma } else { chroma };
             // SAFETY: these lines were final before the release store that
             // the acquire load above observed, and are never written again.
             // They lie within the plane, which `buffers` keeps alive; a
-            // frame without storage never publishes a row.
-            unsafe { std::slice::from_raw_parts(self.planes[i], lines * width) }
-        };
-        PlaneRef {
-            data,
-            width,
-            height,
-        }
+            // frame without storage never publishes a row, and an empty
+            // vector's pointer will do for no lines.
+            let data = unsafe { std::slice::from_raw_parts(self.planes[i], lines * width) };
+            PlaneRef {
+                data,
+                width,
+                height,
+            }
+        })
     }
 
     /// Motion of macroblock `addr`, once its row is published. Fails if
@@ -352,9 +356,51 @@ pub struct FrameWriter {
     frame: Arc<SharedPicture>,
     /// Published rows, as in the frame.
     rows: usize,
+    rest: Rest,
+}
+
+/// What follows from the number of published rows: where the unpublished
+/// part of each array starts and how long it is.
+#[derive(Default)]
+struct Rest {
+    luma_line: usize,
+    chroma_line: usize,
+    luma: (usize, usize),
+    chroma: (usize, usize),
+    motion: (usize, usize),
+    /// Macroblocks of the row before that: none for the first.
+    above: usize,
+}
+
+impl Rest {
+    fn new(d: &FrameDesc, rows: usize) -> Rest {
+        let (luma_line, chroma_line) = d.final_lines(rows);
+        let part = |i, line| {
+            let (w, h) = d.plane_size(i);
+            (line * w, (h - line) * w)
+        };
+        let done = rows * (d.width / 16);
+        Rest {
+            luma_line,
+            chroma_line,
+            luma: part(0, luma_line),
+            chroma: part(1, chroma_line),
+            motion: (done, d.mbs() - done),
+            above: done.min(d.width / 16),
+        }
+    }
 }
 
 impl FrameWriter {
+    fn new(frame: Arc<SharedPicture>) -> FrameWriter {
+        let rest = Rest::new(&frame.desc, 0);
+        FrameWriter {
+            frame,
+            rows: 0,
+            rest,
+        }
+    }
+
     pub fn desc(&self) -> &FrameDesc {
         &self.frame.desc
     }
@@ -362,35 +408,27 @@ impl FrameWriter {
     /// Everything not published yet.
     #[inline]
     pub fn unpublished(&mut self) -> Unpublished<'_> {
-        let d = &self.frame.desc;
-        let (luma_line, chroma_line) = d.final_lines(self.rows);
-        let part = |i: usize, line: usize| -> &mut [u8] {
-            let (w, h) = d.plane_size(i);
-            // SAFETY: the plane holds w * h samples and line <= h. Readers
-            // only form slices of the published lines before `line`. There
-            // is one writer and the slice borrows it mutably, so nothing
-            // else refers to these samples while it lives.
-            unsafe {
-                std::slice::from_raw_parts_mut(self.frame.planes[i].add(line * w), (h - line) * w)
-            }
+        let f = &*self.frame;
+        let rest = &self.rest;
+        // SAFETY: `rest` divides the planes and the motion, which the frame
+        // keeps alive, where the published part ends. Readers only form
+        // slices before that. There is one writer and these slices borrow it
+        // mutably, so nothing else refers to their contents while they live.
+        let samples = |i: usize, (start, len): (usize, usize)| unsafe {
+            std::slice::from_raw_parts_mut(f.planes[i].add(start), len)
         };
-        let done = self.rows * (d.width / 16);
+        let (start, len) = rest.motion;
         Unpublished {
-            y: part(0, luma_line),
-            c: [part(1, chroma_line), part(2, chroma_line)],
-            luma_line,
-            chroma_line,
-            // SAFETY: as above, for the motion of the rows not published.
-            motion: unsafe {
-                std::slice::from_raw_parts_mut(self.frame.motion.add(done), d.mbs() - done)
-            },
+            y: samples(0, rest.luma),
+            c: [samples(1, rest.chroma), samples(2, rest.chroma)],
+            luma_line: rest.luma_line,
+            chroma_line: rest.chroma_line,
+            // SAFETY: as above.
+            motion: unsafe { std::slice::from_raw_parts_mut(f.motion.add(start), len) },
             row: self.rows,
-            above: match done.checked_sub(d.width / 16) {
-                // SAFETY: published, so it can only be read by now.
-                Some(first) => unsafe {
-                    std::slice::from_raw_parts(self.frame.motion.add(first), d.width / 16)
-                },
-                None => &[],
+            // SAFETY: published, so by now it can only be read.
+            above: unsafe {
+                std::slice::from_raw_parts(f.motion.add(start - rest.above), rest.above)
             },
         }
     }
@@ -401,6 +439,7 @@ impl FrameWriter {
         let rows = rows.min(self.frame.desc.rows());
         if rows > self.rows {
             self.rows = rows;
+            self.rest = Rest::new(&self.frame.desc, rows);
             self.frame.rows.store(rows, Ordering::SeqCst);
             self.frame.wake(rows);
         }
@@ -459,7 +498,7 @@ mod tests {
         // else becomes visible.
         assert!(pic.wait(12, 6).is_ok());
         assert!(pic.motion(0).is_ok());
-        assert_eq!(pic.plane(0).data, &[7u8; 12 * 16][..]);
+        assert_eq!(pic.planes()[0].data, &[7u8; 12 * 16][..]);
         assert_eq!(pic.take_error(), Some(Error::Invalid("damaged")));
     }
 
@@ -469,8 +508,8 @@ mod tests {
         for rows in 0..=3 {
             w.publish(rows);
             let rest = w.unpublished();
-            assert_eq!(pic.plane(0).data.len() + rest.y.len(), 32 * 48);
-            assert_eq!(pic.plane(1).data.len() + rest.c[0].len(), 16 * 24);
+            assert_eq!(pic.planes()[0].data.len() + rest.y.len(), 32 * 48);
+            assert_eq!(pic.planes()[1].data.len() + rest.c[0].len(), 16 * 24);
             assert_eq!(rest.luma_line, [0, 12, 28, 48][rows]);
             assert_eq!(rest.chroma_line, [0, 6, 14, 24][rows]);
             assert_eq!((rest.row, rest.motion.len()), (rows, 2 * (3 - rows)));
@@ -492,7 +531,7 @@ mod tests {
                     std::thread::spawn(move || {
                         for line in 1..=320 {
                             pic.wait(line, 0).unwrap();
-                            assert_eq!(pic.plane(0).data[line * 16 - 1], round);
+                            assert_eq!(pic.planes()[0].data[line * 16 - 1], round);
                         }
                     })
                 })
@@ -526,6 +565,6 @@ mod tests {
         assert!(pic.wait(1, 0).is_err());
         assert!(pic.wait(0, 1).is_err());
         assert!(pic.motion(0).is_err());
-        assert!(pic.plane(0).data.is_empty());
+        assert!(pic.planes()[0].data.is_empty());
     }
 }

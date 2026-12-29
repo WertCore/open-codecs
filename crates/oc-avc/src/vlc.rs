@@ -87,15 +87,43 @@ static ZEROS_DC: [Lookup<16, 2>; 3] = [
     Lookup::new(TOTAL_ZEROS_DC420[2]),
 ];
 
-static RUN: [Lookup<64, 2>; 7] = [
-    Lookup::new(RUN_BEFORE[0]),
-    Lookup::new(RUN_BEFORE[1]),
-    Lookup::new(RUN_BEFORE[2]),
-    Lookup::new(RUN_BEFORE[3]),
-    Lookup::new(RUN_BEFORE[4]),
-    Lookup::new(RUN_BEFORE[5]),
-    Lookup::new(RUN_BEFORE[6]),
-];
+/// run_before by zerosLeft (7 stands for more) and the next three bits: the
+/// length in the high four bits and the value in the low ones. Only codes
+/// that start with 000 are longer; their entry is 0.
+static RUN: [[u8; 8]; 8] = {
+    let mut out = [[0; 8]; 8];
+    let mut zeros = 1;
+    while zeros < 8 {
+        let table = RUN_BEFORE[zeros - 1];
+        let mut i = 0;
+        while i < table.len() {
+            let (len, code, value) = table[i];
+            if len <= 3 {
+                let first = (code << (3 - len)) as usize;
+                let mut k = 0;
+                while k < 1 << (3 - len) {
+                    out[zeros][first + k] = len << 4 | value as u8;
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        zeros += 1;
+    }
+    out
+};
+
+/// run_before (9.2.3) for `zeros` > 0 at the top of `bits`: length and value.
+#[inline(always)]
+fn run_before(bits: u64, zeros: usize) -> (u32, usize) {
+    let entry = RUN[zeros.min(7)][(bits >> 61) as usize];
+    if entry != 0 {
+        return (entry as u32 >> 4, entry as usize & 15);
+    }
+    // 0001 is 7, and each further zero adds one.
+    let prefix = bits.leading_zeros();
+    (prefix + 1, prefix as usize + 4)
+}
 
 /// What selects the coeff_token table (9.2.1).
 #[derive(Clone, Copy, Debug)]
@@ -105,11 +133,10 @@ pub enum CoeffToken {
     ChromaDc,
 }
 
-/// TotalCoeff and TrailingOnes.
+/// TotalCoeff and TrailingOnes at the top of `bits`, after their length.
 #[inline(always)]
-fn coeff_token(r: &mut BitReader, table: CoeffToken) -> Result<(usize, usize)> {
+fn coeff_token(bits: u64, table: CoeffToken) -> Result<(u32, usize, usize)> {
     const BY_NC: [u8; 8] = [0, 0, 1, 1, 2, 2, 2, 2];
-    let bits = r.peek();
     let (len, value) = match table {
         CoeffToken::ChromaDc => COEFF_TOKEN[3].get(bits),
         CoeffToken::Nc(nc) if nc < 8 => COEFF_TOKEN[BY_NC[nc] as usize].get(bits),
@@ -124,8 +151,56 @@ fn coeff_token(r: &mut BitReader, table: CoeffToken) -> Result<(usize, usize)> {
     if len == 0 || ones > total {
         return Err(Error::Invalid("invalid CAVLC codeword"));
     }
-    r.skip(len)?;
-    Ok((total, ones))
+    Ok((len, total, ones))
+}
+
+/// A register of bits from a reader, which is put back in step at the end.
+/// That no codeword went past the end of the data is only checked then.
+struct Window {
+    /// The next bits from the most significant down.
+    bits: u64,
+    /// How many of them are valid.
+    valid: u32,
+    /// Position in the data after the last valid one.
+    end: usize,
+}
+
+impl Window {
+    #[inline(always)]
+    fn new(r: &BitReader) -> Window {
+        let pos = r.bit_pos();
+        let valid = 64 - (pos as u32 & 7);
+        Window {
+            bits: r.peek(),
+            valid,
+            end: pos + valid as usize,
+        }
+    }
+
+    /// Have at least `n` valid bits, 57 at most.
+    #[inline(always)]
+    fn ensure(&mut self, r: &mut BitReader, n: u32) {
+        if self.valid < n {
+            r.set_bit_pos(self.end - self.valid as usize);
+            *self = Window::new(r);
+        }
+    }
+
+    #[inline(always)]
+    fn take(&mut self, n: u32) {
+        self.bits <<= n;
+        self.valid -= n;
+    }
+
+    /// Put `r` where this has got to.
+    #[inline(always)]
+    fn close(self, r: &mut BitReader) -> Result<()> {
+        r.set_bit_pos(self.end - self.valid as usize);
+        if r.bit_pos() > r.len_bits() {
+            return Err(Error::UnexpectedEof);
+        }
+        Ok(())
+    }
 }
 
 /// The non-zero coefficients of a block, highest frequency first.
@@ -144,47 +219,55 @@ pub fn residual_block(
     max: usize,
     mut emit: impl FnMut(usize, i32),
 ) -> Result<u8> {
-    let (total, ones) = coeff_token(r, table)?;
-    if total != 0 {
-        let mut c = Coeffs {
-            level: [0; 16],
-            index: [0; 16],
-        };
-        coeffs(r, total, ones, max, &mut c)?;
-        for (&level, &index) in c.level.iter().zip(&c.index).take(total) {
-            emit(index as usize, level);
-        }
+    let mut w = Window::new(r);
+    let (len, total, ones) = coeff_token(w.bits, table)?;
+    w.take(len);
+    if total == 0 {
+        w.close(r)?;
+        return Ok(0);
+    }
+    let mut c = Coeffs {
+        level: [0; 16],
+        index: [0; 16],
+    };
+    coeffs(r, w, (total, ones), max, &mut c)?;
+    for (&level, &index) in c.level.iter().zip(&c.index).take(total) {
+        emit(index as usize, level);
     }
     Ok(total as u8)
 }
 
 fn coeffs(
     r: &mut BitReader,
-    total: usize,
-    ones: usize,
+    mut w: Window,
+    (total, ones): (usize, usize),
     max: usize,
     out: &mut Coeffs,
 ) -> Result<()> {
     if total > max || total > 16 {
         return Err(Error::Invalid("TotalCoeff exceeds maxNumCoeff"));
     }
-    let signs = r.peek();
-    r.skip(ones as u32)?;
-    for (k, level) in out.level[..ones].iter_mut().enumerate() {
-        *level = 1 - 2 * (signs >> (63 - k) & 1) as i32;
+    // The signs of up to three trailing ones.
+    for (k, level) in out.level[..3].iter_mut().enumerate() {
+        *level = 1 - 2 * (w.bits >> (63 - k) & 1) as i32;
     }
+    w.take(ones as u32);
     let mut suffix_len = (total > 10 && ones < 3) as u32;
     // The first level after fewer than three ones cannot be a one.
     let mut skipped = if ones < 3 { 2 } else { 0 };
     for level in &mut out.level[ones..total] {
-        let bits = r.peek();
-        let prefix = bits.leading_zeros();
+        w.ensure(r, 32);
+        let prefix = w.bits.leading_zeros();
         let code = if prefix < 14 {
-            r.skip(prefix + 1 + suffix_len)?;
-            let suffix = (bits << (prefix + 1) >> 32 >> (32 - suffix_len)) as i32;
+            w.take(prefix + 1);
+            let suffix = (w.bits >> 32 >> (32 - suffix_len)) as i32;
+            w.take(suffix_len);
             (prefix << suffix_len) as i32 + suffix
         } else {
-            long_level_code(r, prefix, suffix_len)?
+            r.set_bit_pos(w.end - w.valid as usize);
+            let code = long_level_code(r, prefix, suffix_len)?;
+            w = Window::new(r);
+            code
         };
         let code = code + skipped;
         skipped = 0;
@@ -198,11 +281,11 @@ fn coeffs(
     }
     let mut zeros = 0;
     if total < max {
-        let bits = r.peek();
+        w.ensure(r, 9);
         let (len, value) = if max == 4 {
-            ZEROS_DC[total - 1].get(bits)
+            ZEROS_DC[total - 1].get(w.bits)
         } else {
-            ZEROS[total - 1].get(bits)
+            ZEROS[total - 1].get(w.bits)
         };
         if len == 0 {
             return Err(Error::Invalid("invalid CAVLC codeword"));
@@ -210,24 +293,30 @@ fn coeffs(
         if value > max - total {
             return Err(Error::Invalid("total_zeros out of range"));
         }
-        r.skip(len)?;
+        w.take(len);
         zeros = value;
     }
-    for (k, index) in out.index[..total].iter_mut().enumerate() {
-        *index = (total - 1 - k + zeros) as u8;
-        if zeros > 0 && k < total - 1 {
-            let (len, run) = RUN[zeros.min(7) - 1].get(r.peek());
-            if len == 0 {
-                return Err(Error::Invalid("invalid CAVLC codeword"));
-            }
+    if zeros > 0 {
+        // Enough for all runs: there are at most 14, of up to 3 bits. Longer
+        // codes only occur among 7 zeros or more, which leave no more than
+        // 8 runs, and take a bit more per zero.
+        w.ensure(r, 57);
+    }
+    let mut at = total - 1 + zeros;
+    for index in out.index[..total].iter_mut() {
+        *index = at as u8;
+        if zeros > 0 && at > zeros {
+            let (len, run) = run_before(w.bits, zeros);
             if run > zeros {
                 return Err(Error::Invalid("run_before exceeds zerosLeft"));
             }
-            r.skip(len)?;
+            w.take(len);
             zeros -= run;
+            at -= run;
         }
+        at = at.wrapping_sub(1);
     }
-    Ok(())
+    w.close(r)
 }
 
 /// levelCode (9.2.2.1) where level_prefix is 14 or more.
@@ -332,17 +421,19 @@ mod tests {
         ZEROS.iter().zip(TOTAL_ZEROS).for_each(|(l, t)| check(l, t));
         let dc = TOTAL_ZEROS_DC420;
         ZEROS_DC.iter().zip(dc).for_each(|(l, t)| check(l, t));
-        RUN.iter().zip(RUN_BEFORE).for_each(|(l, t)| check(l, t));
+        for zeros in 1..=14 {
+            for &(len, code, value) in RUN_BEFORE[zeros.min(7) - 1] {
+                let bits = (code as u64) << (64 - len as u32);
+                assert_eq!(run_before(bits, zeros), (len as u32, value as usize));
+            }
+        }
         for bits in 0..64u8 {
-            let data = [bits << 2, 0, 0, 0];
             let found = COEFF_TOKEN_NC8
                 .iter()
                 .find(|(_, code, _)| *code == bits as u32);
-            let got = coeff_token(&mut BitReader::new(&data), CoeffToken::Nc(8)).ok();
-            assert_eq!(
-                got,
-                found.map(|&(_, _, v)| (v as usize >> 2, v as usize & 3))
-            );
+            let got = coeff_token((bits as u64) << 58, CoeffToken::Nc(8)).ok();
+            let of = |v: u16| (6, v as usize >> 2, v as usize & 3);
+            assert_eq!(got, found.map(|&(_, _, v)| of(v)));
         }
     }
 

@@ -22,13 +22,14 @@ use crate::shared::SharedPicture;
 /// Bytes a luma kernel may read past the last column of the block, by loads
 /// of 16 bytes.
 const LUMA_OVERREAD: usize = 24;
-/// Row stride of the clamped luma window: (16 + 5) columns plus the
-/// over-read margin.
-const LUMA_WS: usize = 32;
+/// Row stride of the clamped luma window, whose rows are 16 + 5 samples and
+/// room for copies of 32 samples at a time.
+const LUMA_WS: usize = 64;
 /// Bytes a chroma kernel reads per row starting at column `x`: two
 /// 8-byte loads at x and x + 1.
 const CHROMA_OVERREAD: usize = 9;
-const CHROMA_WS: usize = 16;
+/// The same for 8 + 1 chroma samples.
+const CHROMA_WS: usize = 32;
 
 #[inline]
 fn tap(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
@@ -188,16 +189,17 @@ fn luma_kernel(
     }
 }
 
+/// The same for a block at the same place in both chroma planes.
 #[allow(clippy::too_many_arguments)]
 fn chroma_kernel(
-    src: &[u8],
+    src: [&[u8]; 2],
     base: usize,
     stride: usize,
     w: usize,
     h: usize,
     fx: i32,
     fy: i32,
-    out: &mut [u8],
+    out: [&mut [u8]; 2],
     ostride: usize,
     avg: bool,
 ) {
@@ -205,24 +207,30 @@ fn chroma_kernel(
     assert!(
         matches!(w, 2 | 4 | 8)
             && (1..=8).contains(&h)
-            && base + (h - 1 + below) * stride + CHROMA_OVERREAD <= src.len()
+            && base + (h - 1 + below) * stride + CHROMA_OVERREAD <= src[0].len().min(src[1].len())
             && ostride >= w
-            && out.len() >= (h - 1) * ostride + w
+            && out[0].len().min(out[1].len()) >= (h - 1) * ostride + w
     );
     #[cfg(target_arch = "aarch64")]
     // SAFETY: bounds asserted above; NEON is a baseline aarch64 feature.
     unsafe {
-        let (src, out) = (src.as_ptr().add(base), out.as_mut_ptr());
+        let (src, out) = (
+            src.map(|s| s.as_ptr().add(base)),
+            out.map(|o| o.as_mut_ptr()),
+        );
         neon::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
     }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature.
     unsafe {
-        let (src, out) = (src.as_ptr().add(base), out.as_mut_ptr());
+        let (src, out) = (
+            src.map(|s| s.as_ptr().add(base)),
+            out.map(|o| o.as_mut_ptr()),
+        );
         sse2::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
+    for (src, out) in src.into_iter().zip(out) {
         let mut block = [0; 64];
         chroma_scalar(src, base, stride, w, h, fx, fy, &mut block, w);
         put(out, ostride, &block, w, h, avg);
@@ -243,16 +251,40 @@ fn put(out: &mut [u8], ostride: usize, block: &[u8], w: usize, h: usize, avg: bo
     }
 }
 
-/// Copy the `w` samples from column `x` of row `y` on, with coordinates
-/// clamped into the plane (8-228, 8-229, 8-239, 8-240).
-fn clamped_row(plane: &PlaneRef, x: i32, y: i32, out: &mut [u8]) {
-    let y = y.clamp(0, plane.height as i32 - 1) as usize;
-    let row = &plane.data[y * plane.width..][..plane.width];
-    if x >= 0 && x as usize + out.len() <= row.len() {
-        out.copy_from_slice(&row[x as usize..][..out.len()]);
-    } else {
-        for (k, v) in out.iter_mut().enumerate() {
-            *v = row[(x + k as i32).clamp(0, plane.width as i32 - 1) as usize];
+/// Rows of `2 * C` samples whose first `w` (up to `C`) are those from (x, y)
+/// on, with coordinates clamped into the plane (8-228, 8-229, 8-239, 8-240).
+/// Of the rows only `rows` are filled in. Copies are of `C` samples each, so
+/// that they need no loop.
+#[inline(always)]
+fn clamped_window<const C: usize>(
+    plane: &PlaneRef,
+    (x, y): (i32, i32),
+    w: usize,
+    rows: std::ops::Range<usize>,
+    win: &mut [u8],
+) {
+    let width = plane.width as i32;
+    // Columns to the left of the plane, and all those before its right end.
+    let left = (-x).clamp(0, w as i32) as usize;
+    let inside = (width - x).clamp(0, w as i32) as usize;
+    let first = x.clamp(0, width - 1) as usize;
+    for r in rows {
+        let y = (y + r as i32).clamp(0, plane.height as i32 - 1) as usize;
+        let row = &plane.data[y * plane.width..];
+        let out = &mut win[r * 2 * C..][..2 * C];
+        if left > 0 {
+            out[..C].copy_from_slice(&[row[0]; C]);
+        }
+        match row.get(first..first + C) {
+            Some(copy) => out[left..left + C].copy_from_slice(copy),
+            None => {
+                let rest = &row[first..plane.width];
+                let n = rest.len().min(C);
+                out[left..left + n].copy_from_slice(&rest[..n]);
+            }
+        }
+        if inside < w {
+            out[inside..inside + C].copy_from_slice(&[row[plane.width - 1]; C]);
         }
     }
 }
@@ -293,12 +325,11 @@ impl Block {
         } else {
             0
         };
-        pic.wait(lines(luma_end), chroma_lines)?;
+        let [y, cb, cr] = pic.wait_for_lines(lines(luma_end), chroma_lines)?;
         let (out, stride) = luma;
-        mc_luma(pic.plane(0), self, mv, out, stride, avg);
-        if let Some(([cb, cr], stride)) = chroma {
-            mc_chroma(pic.plane(1), self, mv, cb, stride, avg);
-            mc_chroma(pic.plane(2), self, mv, cr, stride, avg);
+        mc_luma(y, self, mv, out, stride, avg);
+        if let Some((out, stride)) = chroma {
+            mc_chroma([cb, cr], self, mv, out, stride, avg);
         }
         Ok(())
     }
@@ -349,14 +380,11 @@ fn luma_clamped(
     ostride: usize,
     avg: bool,
 ) {
-    let mut win = [0u8; LUMA_WS * 21 + LUMA_OVERREAD];
+    let mut win = [0u8; LUMA_WS * 21];
     // Rows -2 to h + 3, but only those the interpolation uses: others may
     // not be decoded yet.
     let rows = if fy == 0 { 2..h + 2 } else { 0..h + 5 };
-    for r in rows {
-        let out = &mut win[r * LUMA_WS..][..w + 5];
-        clamped_row(&plane, xi - 2, yi - 2 + r as i32, out);
-    }
+    clamped_window::<{ LUMA_WS / 2 }>(&plane, (xi - 2, yi - 2), w + 5, rows, &mut win);
     luma_kernel(
         &win,
         2 * LUMA_WS + 2,
@@ -371,50 +399,57 @@ fn luma_clamped(
     );
 }
 
-/// 4:2:0 chroma prediction of `block` from one chroma plane; `mv` is the
+/// 4:2:0 chroma prediction of `block` from both chroma planes; `mv` is the
 /// luma vector, i.e. eighth-sample chroma units.
 #[inline]
 pub fn mc_chroma(
-    plane: PlaneRef,
+    planes: [PlaneRef; 2],
     block: &Block,
     mv: Mv,
-    out: &mut [u8],
+    out: [&mut [u8]; 2],
     ostride: usize,
     avg: bool,
 ) {
     let (w, h) = (block.w / 2, block.h / 2);
     let xi = block.x / 2 + (mv[0] >> 3) as i32;
     let yi = block.y / 2 + (mv[1] >> 3) as i32;
-    let (fx, fy) = ((mv[0] & 7) as i32, (mv[1] & 7) as i32);
-    let below = (fy != 0) as i32;
+    let frac = ((mv[0] & 7) as i32, (mv[1] & 7) as i32);
+    let below = (frac.1 != 0) as i32;
+    let PlaneRef { width, height, .. } = planes[0];
+    let len = planes[0].data.len().min(planes[1].data.len());
     let inside = xi >= 0
         && yi >= 0
-        && xi as usize + w < plane.width
-        && yi + h as i32 + below <= plane.height as i32
-        && (yi as usize + h - 1 + below as usize) * plane.width + xi as usize + CHROMA_OVERREAD
-            <= plane.data.len();
+        && xi as usize + w < width
+        && yi + h as i32 + below <= height as i32
+        && (yi as usize + h - 1 + below as usize) * width + xi as usize + CHROMA_OVERREAD <= len;
     if inside {
-        let base = yi as usize * plane.width + xi as usize;
-        chroma_kernel(
-            plane.data,
-            base,
-            plane.width,
-            w,
-            h,
-            fx,
-            fy,
-            out,
-            ostride,
-            avg,
-        );
-        return;
+        let base = yi as usize * width + xi as usize;
+        let src = planes.map(|p| p.data);
+        chroma_kernel(src, base, width, w, h, frac.0, frac.1, out, ostride, avg);
+    } else {
+        chroma_clamped(planes, (xi, yi), (w, h), frac, out, ostride, avg);
     }
-    let mut win = [0u8; CHROMA_WS * 9 + CHROMA_OVERREAD];
-    for r in 0..h + below as usize {
-        let out = &mut win[r * CHROMA_WS..][..w + 1];
-        clamped_row(&plane, xi, yi + r as i32, out);
+}
+
+/// [`mc_chroma`] by way of windows with clamped coordinates.
+#[cold]
+#[inline(never)]
+fn chroma_clamped(
+    planes: [PlaneRef; 2],
+    at: (i32, i32),
+    (w, h): (usize, usize),
+    (fx, fy): (i32, i32),
+    out: [&mut [u8]; 2],
+    ostride: usize,
+    avg: bool,
+) {
+    let mut win = [[0u8; CHROMA_WS * 9]; 2];
+    for (win, plane) in win.iter_mut().zip(&planes) {
+        let rows = 0..h + (fy != 0) as usize;
+        clamped_window::<{ CHROMA_WS / 2 }>(plane, at, w + 1, rows, win);
     }
-    chroma_kernel(&win, 0, CHROMA_WS, w, h, fx, fy, out, ostride, avg);
+    let src = [&win[0][..], &win[1][..]];
+    chroma_kernel(src, 0, CHROMA_WS, w, h, fx, fy, out, ostride, avg);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -704,57 +739,60 @@ mod neon {
     /// is 2, 4 or 8.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn chroma(
-        p: *const u8,
+        p: [*const u8; 2],
         s: usize,
         w: usize,
         h: usize,
         fx: i32,
         fy: i32,
-        out: *mut u8,
+        out: [*mut u8; 2],
         os: usize,
         avg: bool,
     ) {
         unsafe {
-            let o = Out {
-                p: out,
-                stride: os,
-                h,
-                avg,
-                four: w == 4,
-            };
-            let at = |y: usize| p.add(y * s);
             let k = |v: i32| vdup_n_u8(v as u8);
             // Weights of one direction are multiples of 8 of 64ths.
-            let two = |a: uint8x8_t, b: uint8x8_t, f: i32| {
-                vrshrn_n_u16::<3>(vmlal_u8(vmull_u8(a, k(8 - f)), b, k(f)))
+            let two = |r: *const u8, next: usize, f: i32| {
+                let v = vmull_u8(vld1_u8(r), k(8 - f));
+                vrshrn_n_u16::<3>(vmlal_u8(v, vld1_u8(r.add(next)), k(f)))
             };
-            let four = |y: usize| {
-                let (r0, r1) = (at(y), at(y + 1));
-                let v = vmull_u8(vld1_u8(r0), k((8 - fx) * (8 - fy)));
-                let v = vmlal_u8(v, vld1_u8(r0.add(1)), k(fx * (8 - fy)));
-                let v = vmlal_u8(v, vld1_u8(r1), k((8 - fx) * fy));
-                vrshrn_n_u16::<6>(vmlal_u8(v, vld1_u8(r1.add(1)), k(fx * fy)))
+            let four = |r: *const u8| {
+                let below = r.add(s);
+                let v = vmull_u8(vld1_u8(r), k((8 - fx) * (8 - fy)));
+                let v = vmlal_u8(v, vld1_u8(r.add(1)), k(fx * (8 - fy)));
+                let v = vmlal_u8(v, vld1_u8(below), k((8 - fx) * fy));
+                vrshrn_n_u16::<6>(vmlal_u8(v, vld1_u8(below.add(1)), k(fx * fy)))
             };
-            if w == 2 {
-                // Only for 4 sample wide luma partitions.
-                for y in 0..h {
-                    let v = if fy == 0 {
-                        two(vld1_u8(at(y)), vld1_u8(at(y).add(1)), fx)
-                    } else {
-                        four(y)
-                    };
-                    let o = out.add(y * os) as *mut u16;
-                    let old = vreinterpret_u8_u16(vdup_n_u16(o.read_unaligned()));
-                    let v = if avg { vrhadd_u8(old, v) } else { v };
-                    o.write_unaligned(vget_lane_u16::<0>(vreinterpret_u16_u8(v)));
+            for (p, out) in p.into_iter().zip(out) {
+                let o = Out {
+                    p: out,
+                    stride: os,
+                    h,
+                    avg,
+                    four: w == 4,
+                };
+                let at = |y: usize| p.add(y * s);
+                if w == 2 {
+                    // Only for 4 sample wide luma partitions.
+                    for y in 0..h {
+                        let v = if fy == 0 {
+                            two(at(y), 1, fx)
+                        } else {
+                            four(at(y))
+                        };
+                        let o = out.add(y * os) as *mut u16;
+                        let old = vreinterpret_u8_u16(vdup_n_u16(o.read_unaligned()));
+                        let v = if avg { vrhadd_u8(old, v) } else { v };
+                        o.write_unaligned(vget_lane_u16::<0>(vreinterpret_u16_u8(v)));
+                    }
+                    continue;
                 }
-                return;
-            }
-            match (fx, fy) {
-                (0, 0) => o.rows8(|y| vld1_u8(at(y))),
-                (_, 0) => o.rows8(|y| two(vld1_u8(at(y)), vld1_u8(at(y).add(1)), fx)),
-                (0, _) => o.rows8(|y| two(vld1_u8(at(y)), vld1_u8(at(y + 1)), fy)),
-                _ => o.rows8(four),
+                match (fx, fy) {
+                    (0, 0) => o.rows8(|y| vld1_u8(at(y))),
+                    (_, 0) => o.rows8(|y| two(at(y), 1, fx)),
+                    (0, _) => o.rows8(|y| two(at(y), s, fy)),
+                    _ => o.rows8(|y| four(at(y))),
+                }
             }
         }
     }
@@ -990,25 +1028,17 @@ mod sse2 {
     /// Same contract as the NEON kernel.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn chroma(
-        p: *const u8,
+        p: [*const u8; 2],
         s: usize,
         w: usize,
         h: usize,
         fx: i32,
         fy: i32,
-        out: *mut u8,
+        out: [*mut u8; 2],
         os: usize,
         avg: bool,
     ) {
         unsafe {
-            let o = Out {
-                p: out,
-                stride: os,
-                w,
-                h,
-                avg,
-            };
-            let at = |y: usize| p.add(y * s);
             let times =
                 |p: *const u8, k: i32| _mm_mullo_epi16(widen(load8(p)), _mm_set1_epi16(k as i16));
             let round = |v: __m128i| {
@@ -1020,10 +1050,20 @@ mod sse2 {
             let row = |r: *const u8, k: i32| {
                 _mm_add_epi16(times(r, (8 - fx) * k), times(r.add(1), fx * k))
             };
-            match (fx, fy) {
-                (0, 0) => o.rows(|y| load8(at(y))),
-                (_, 0) => o.rows(|y| round(row(at(y), 8))),
-                _ => o.rows(|y| round(_mm_add_epi16(row(at(y), 8 - fy), row(at(y + 1), fy)))),
+            for (p, out) in p.into_iter().zip(out) {
+                let o = Out {
+                    p: out,
+                    stride: os,
+                    w,
+                    h,
+                    avg,
+                };
+                let at = |y: usize| p.add(y * s);
+                match (fx, fy) {
+                    (0, 0) => o.rows(|y| load8(at(y))),
+                    (_, 0) => o.rows(|y| round(row(at(y), 8))),
+                    _ => o.rows(|y| round(_mm_add_epi16(row(at(y), 8 - fy), row(at(y + 1), fy)))),
+                }
             }
         }
     }
@@ -1395,7 +1435,12 @@ mod tests {
             w: 2 * w,
             h: 2 * h,
         };
-        mc_chroma(p.view(), &block, mv.map(|c| c as i16), out, w, false);
+        let other = noise(p.width, p.height, 23);
+        let mut second = vec![0; w * h];
+        let planes = [p.view(), other.view()];
+        let mv16 = mv.map(|c| c as i16);
+        mc_chroma(planes, &block, mv16, [out, &mut second], w, false);
+        assert_eq!(second, chroma_reference(&other, at.0, at.1, w, h, mv));
     }
 
     const SHAPES: [(usize, usize); 7] =
@@ -1479,7 +1524,11 @@ mod tests {
                     let want = luma_reference(&plane, x, y, w, h, mv);
                     check(&out, &want, (w, h), avg);
                     let mut out = before.clone();
-                    mc_chroma(plane.view(), &block, mv16, &mut out[43..], 40, avg);
+                    let mut other = before.clone();
+                    let planes = [plane.view(); 2];
+                    let both = [&mut out[43..], &mut other[43..]];
+                    mc_chroma(planes, &block, mv16, both, 40, avg);
+                    assert_eq!(out[..], other[..]);
                     let (w, h) = (w / 2, h / 2);
                     let want = chroma_reference(&plane, x / 2, y / 2, w, h, mv);
                     check(&out, &want, (w, h), avg);
