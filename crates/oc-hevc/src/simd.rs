@@ -46,6 +46,31 @@ impl I16x8 {
 /// two, and intermediate values.
 pub trait Lane: Copy + Send + Sync + 'static {
     fn load(s: &[Self; 8]) -> I16x8;
+
+    /// `sum + s * by`, modulo 2^16, where `NEGATIVE` tells the sign of `by`.
+    #[inline(always)]
+    fn mul_add<const NEGATIVE: bool>(sum: I16x8, s: &[Self; 8], by: Factor) -> I16x8 {
+        sum.mul_add(Self::load(s), by.signed)
+    }
+}
+
+/// A factor from -255 to 255 for [`Lane::mul_add`].
+#[derive(Clone, Copy)]
+pub struct Factor {
+    signed: I16x8,
+    #[cfg(target_arch = "aarch64")]
+    magnitude: imp::Bytes,
+}
+
+impl Factor {
+    #[inline(always)]
+    pub fn new(v: i16) -> Self {
+        Factor {
+            signed: I16x8::splat(v),
+            #[cfg(target_arch = "aarch64")]
+            magnitude: imp::splat_bytes(v.unsigned_abs() as u8),
+        }
+    }
 }
 
 impl Lane for i16 {
@@ -66,6 +91,18 @@ impl Lane for u8 {
     #[inline(always)]
     fn load(s: &[u8; 8]) -> I16x8 {
         I16x8::load_bytes(s)
+    }
+
+    /// NEON multiplies bytes into 16-bit sums without widening them first,
+    /// but only when both factors are unsigned.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn mul_add<const NEGATIVE: bool>(sum: I16x8, s: &[u8; 8], by: Factor) -> I16x8 {
+        if NEGATIVE {
+            sum.sub_bytes(s, by.magnitude)
+        } else {
+            sum.add_bytes(s, by.magnitude)
+        }
     }
 }
 
@@ -114,6 +151,24 @@ impl I16x8 {
         T::load(unsafe { &*(s.as_ptr().add(at) as *const [T; 8]) })
     }
 
+    /// [`Lane::mul_add`] with the eight values from index `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `at + 8` must not exceed the length of `s`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn mul_add_unchecked<T: Lane, const NEGATIVE: bool>(
+        self,
+        s: &[T],
+        at: usize,
+        by: Factor,
+    ) -> Self {
+        debug_assert!(at + 8 <= s.len());
+        // SAFETY: in bounds by the contract.
+        T::mul_add::<NEGATIVE>(self, unsafe { &*(s.as_ptr().add(at) as *const [T; 8]) }, by)
+    }
+
     /// Stores eight values from index `at` on.
     ///
     /// # Safety
@@ -154,9 +209,34 @@ mod imp {
     pub type V16 = int16x8_t;
     pub type V32 = int32x4_t;
 
+    pub type Bytes = uint8x8_t;
+
     // SAFETY, for this module: NEON is part of the aarch64 baseline, and the
     // loads and stores access exactly the eight lanes of their array.
+    #[inline(always)]
+    pub fn splat_bytes(v: u8) -> Bytes {
+        unsafe { vdup_n_u8(v) }
+    }
+
     impl I16x8 {
+        /// `self + s * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn add_bytes(self, s: &[u8; 8], by: Bytes) -> Self {
+            unsafe {
+                let sum = vreinterpretq_u16_s16(self.0);
+                Self(vreinterpretq_s16_u16(vmlal_u8(sum, vld1_u8(s.as_ptr()), by)))
+            }
+        }
+
+        /// `self - s * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn sub_bytes(self, s: &[u8; 8], by: Bytes) -> Self {
+            unsafe {
+                let sum = vreinterpretq_u16_s16(self.0);
+                Self(vreinterpretq_s16_u16(vmlsl_u8(sum, vld1_u8(s.as_ptr()), by)))
+            }
+        }
+
         #[inline(always)]
         pub fn load(s: &[i16; 8]) -> Self {
             Self(unsafe { vld1q_s16(s.as_ptr()) })
@@ -231,6 +311,17 @@ mod imp {
                 Self(
                     vmlal_s16(lo, vget_low_s16(b.0), vget_low_s16(tb.0)),
                     vmlal_high_s16(hi, b.0, tb.0),
+                )
+            }
+        }
+
+        /// `self + a * ta`.
+        #[inline(always)]
+        pub fn add_product(self, a: I16x8, ta: I16x8) -> Self {
+            unsafe {
+                Self(
+                    vmlal_s16(self.0, vget_low_s16(a.0), vget_low_s16(ta.0)),
+                    vmlal_high_s16(self.1, a.0, ta.0),
                 )
             }
         }
@@ -369,6 +460,12 @@ mod imp {
             }
         }
 
+        /// `self + a * ta`.
+        #[inline(always)]
+        pub fn add_product(self, a: I16x8, ta: I16x8) -> Self {
+            self.add_products(a, ta, I16x8::splat(0), I16x8::splat(0))
+        }
+
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
             unsafe { Self(_mm_set1_epi32(v), _mm_set1_epi32(v)) }
@@ -480,6 +577,12 @@ mod imp {
         pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
             let sum = |i: usize| a.0[i] as i32 * ta.0[i] as i32 + b.0[i] as i32 * tb.0[i] as i32;
             Self(from_fn(|i| self.0[i] + sum(i)), from_fn(|i| self.1[i] + sum(i + 4)))
+        }
+
+        /// `self + a * ta`.
+        #[inline(always)]
+        pub fn add_product(self, a: I16x8, ta: I16x8) -> Self {
+            self.add_products(a, ta, I16x8::splat(0), I16x8::splat(0))
         }
 
         #[inline(always)]

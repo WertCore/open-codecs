@@ -6,7 +6,7 @@
 
 use crate::error::Result;
 use crate::frame::{RefPlane, Stored};
-use crate::simd::{with_avx2, I16x8, I32x8, Lane, Sample};
+use crate::simd::{with_avx2, Factor, I16x8, I32x8, Lane, Sample};
 
 /// Columns a kernel handles at once.
 const GROUP: usize = 8;
@@ -280,13 +280,49 @@ fn pad_row<T: Sample>(row: &mut [u16], line: &[T], x: isize) {
 /// Filters a block: `N` source values, `step` apart, make one result.
 ///
 /// The step is 1 for the horizontal filter and the row length for the vertical
-/// one. `shift` is what the sum has too many bits by. With zero the sums stay
-/// within 16 bits, since then the samples have 8 and the taps' absolute values
-/// add up to 112; that allows twice as many columns per instruction.
+/// one. `shift` is what the sum has too many bits by.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn convolve<T: Lane, const N: usize>(
+    src: &[T],
+    stride: usize,
+    step: usize,
+    cols: usize,
+    h: usize,
+    taps: &[i16; N],
+    shift: u32,
+    out: &mut [i16],
+) {
+    // The filters for quarters of a luma sample have a zero at one end.
+    match taps.as_slice() {
+        [0, rest @ ..] if N == 8 => {
+            let taps: &[i16; 7] = rest.try_into().expect("seven are left");
+            sums::<T, 7, { NEGATIVE_LUMA >> 1 }>(&src[step..], stride, step, cols, h, taps, shift, out);
+        }
+        [rest @ .., 0] if N == 8 => {
+            let taps: &[i16; 7] = rest.try_into().expect("seven are left");
+            sums::<T, 7, NEGATIVE_LUMA>(src, stride, step, cols, h, taps, shift, out);
+        }
+        _ if N == 8 => sums::<T, N, NEGATIVE_LUMA>(src, stride, step, cols, h, taps, shift, out),
+        _ => sums::<T, N, NEGATIVE_CHROMA>(src, stride, step, cols, h, taps, shift, out),
+    }
+}
+
+/// The taps that are never positive, a bit for each. They have the same place
+/// in all filters.
+const NEGATIVE_LUMA: u32 = 0b1010_0101;
+const NEGATIVE_CHROMA: u32 = 0b1001;
+
+/// The sums of [`convolve`] with the taps in `NEGATIVE` not positive and all
+/// others not negative.
+///
+/// With a shift of zero the sums stay within 16 bits, since then the samples
+/// have 8 and the taps' absolute values add up to 112; that allows twice as
+/// many columns per instruction.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 #[allow(unsafe_code)]
-fn convolve<T: Lane, const N: usize>(
+fn sums<T: Lane, const N: usize, const NEGATIVE: u32>(
     src: &[T],
     stride: usize,
     step: usize,
@@ -300,22 +336,34 @@ fn convolve<T: Lane, const N: usize>(
     assert!(cols % GROUP == 0 && cols > 0 && h > 0);
     assert!((h - 1) * stride + (N - 1) * step + cols <= src.len());
     assert!((h - 1) * STRIDE + cols <= out.len());
+    let factors = taps.map(Factor::new);
     let taps = taps.map(I16x8::splat);
     for y in 0..h {
         for x in (0..cols).step_by(GROUP) {
-            // SAFETY: k < N, y < h and x + GROUP <= cols, so the assertions
-            // cover every index.
-            let value = |k: usize| unsafe { I16x8::load_unchecked(src, y * stride + x + k * step) };
+            let at = |k: usize| y * stride + x + k * step;
             let result = if shift == 0 {
                 let mut sum = I16x8::splat(0);
                 for k in 0..N {
-                    sum = sum.mul_add(value(k), taps[k]);
+                    // SAFETY: k < N, y < h and x + GROUP <= cols, so the
+                    // assertions cover every index.
+                    sum = unsafe {
+                        if NEGATIVE >> k & 1 != 0 {
+                            sum.mul_add_unchecked::<T, true>(src, at(k), factors[k])
+                        } else {
+                            sum.mul_add_unchecked::<T, false>(src, at(k), factors[k])
+                        }
+                    };
                 }
                 sum
             } else {
+                // SAFETY: as above.
+                let value = |k: usize| unsafe { I16x8::load_unchecked(src, at(k)) };
                 let mut sum = I32x8::zero();
-                for k in (0..N).step_by(2) {
+                for k in (0..N / 2 * 2).step_by(2) {
                     sum = sum.add_products(value(k), taps[k], value(k + 1), taps[k + 1]);
+                }
+                if N % 2 != 0 {
+                    sum = sum.add_product(value(N - 1), taps[N - 1]);
                 }
                 sum.shr_narrow(shift)
             };
