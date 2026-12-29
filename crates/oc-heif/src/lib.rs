@@ -2804,7 +2804,9 @@ fn planes_to_image(
     let out_shift = bd.saturating_sub(8);
     let (sub_w, sub_h) = if mono { (1, 1) } else { (sub_w.max(1), sub_h.max(1)) };
     let full = color.full_range;
-    let identity = color.matrix == 0 && full && !mono && bd == 8;
+    // Identity: the planes are G, B and R (H.273 Table 4). That takes a chroma
+    // sample for every pixel, so with subsampling the signal must be wrong.
+    let identity = color.matrix == 0 && full && !mono && (sub_w, sub_h) == (1, 1);
     // Matrix 0 (absent) and 2 (unspecified) both take the same default:
     // BT.709 for high-definition pictures, BT.601 otherwise.
     let matrix = if color.matrix == 0 || color.matrix == 2 {
@@ -2859,10 +2861,9 @@ fn planes_to_image(
             for x in 0..w {
                 let at = (y * w + x) * 3;
                 if identity {
-                    // Identity matrix (planes already carry R, G, B).
-                    rgb[at] = plane_at(v_plane, x / sub_w, y / sub_h).clamp(0, 255) as u8;
-                    rgb[at + 1] = plane_at(y_plane, x, y).clamp(0, 255) as u8;
-                    rgb[at + 2] = plane_at(u_plane, x / sub_w, y / sub_h).clamp(0, 255) as u8;
+                    rgb[at] = (plane_at(v_plane, x, y) >> out_shift) as u8;
+                    rgb[at + 1] = (plane_at(y_plane, x, y) >> out_shift) as u8;
+                    rgb[at + 2] = (plane_at(u_plane, x, y) >> out_shift) as u8;
                     continue;
                 }
                 let yv = plane_at(y_plane, x, y) as f32;
@@ -3887,5 +3888,17 @@ mod tests {
             panic!("overflowing extended box size was accepted");
         };
         assert!(err.0.contains("invalid box size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn identity_planes_are_green_blue_red() {
+        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        for (bit_depth, shift) in [(8, 0), (10, 2)] {
+            let plane = |v: u16| oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v << shift] };
+            let image = planes_to_image(
+                &plane(20), &plane(30), &plane(10), 1, 1, 1, 1, bit_depth, &color, false,
+            );
+            assert_eq!(image.unwrap().rgb, [10, 20, 30], "{bit_depth} bits");
+        }
     }
 }

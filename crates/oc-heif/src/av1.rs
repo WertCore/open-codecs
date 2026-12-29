@@ -190,8 +190,7 @@ fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
 
 /// Converts a decoded AV1 frame to RGB.  Planes are tight at the
 /// display size (oc-av1's Decoded contract); the HEIF colr property
-/// wins over the bitstream colour description, and an identity matrix
-/// with full range is copied through per channel.
+/// wins over the bitstream colour description.
 fn to_image(
     decoded: oc_av1::Decoded,
     seq: &oc_av1::SequenceHeader,
@@ -214,7 +213,6 @@ fn to_image(
         heif_color.clone()
     };
     let bit_depth = seq.color.bit_depth as u32;
-    let max = ((1u32 << bit_depth.min(16)) - 1) as f32;
     let to_plane = |data: Vec<u16>, pw: usize, ph: usize| -> oc_hevc::picture::Plane {
         oc_hevc::picture::Plane {
             width: pw,
@@ -234,22 +232,6 @@ fn to_image(
     let pw_c = (w + subx - 1) / subx;
     let ph_c = (h + suby - 1) / suby;
     let y_plane = to_plane(decoded.planes[0].clone(), w, h);
-    if color.matrix == 0 && color.full_range && !seq.color.mono_chrome {
-        // Identity matrix: planes already carry R, G, B.
-        let mut rgb = Vec::with_capacity(w * h * 3);
-        let (r, g, b) = (&decoded.planes[0], &decoded.planes[1], &decoded.planes[2]);
-        for i in 0..w * h {
-            rgb.push((r[i] as f32 / max * 255.0).round() as u8);
-            rgb.push((g[i] as f32 / max * 255.0).round() as u8);
-            rgb.push((b[i] as f32 / max * 255.0).round() as u8);
-        }
-        return Ok(Image {
-            width: w,
-            height: h,
-            rgb,
-            alpha: None,
-        });
-    }
     let u_plane = to_plane(decoded.planes[1].clone(), pw_c, ph_c);
     let v_plane = to_plane(decoded.planes[2].clone(), pw_c, ph_c);
     planes_to_image(
@@ -264,4 +246,24 @@ fn to_image(
         &color,
         seq.color.mono_chrome,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A colr property is not bound to the bitstream it describes, and may
+    /// say identity for a picture without a B and R sample for every pixel.
+    #[test]
+    fn identity_matrix_on_subsampled_planes_falls_back() {
+        let (_, seq) = decode_picture(TINY_420, None).unwrap();
+        assert!(seq.color.subsampling_x && seq.color.subsampling_y);
+        let color = |matrix| Color { primaries: 1, matrix, full_range: true, has_colr: true };
+        let rgb = |matrix| decode_image(TINY_420, None, &color(matrix)).unwrap().rgb;
+        // 2 is "unspecified", which selects the default matrix.
+        assert_eq!(rgb(0), rgb(2));
+    }
+
+    /// One 64x64 picture, 4:2:0, from SVT-AV1.
+    const TINY_420: &[u8] = include_bytes!("../tests/data/tiny_420.obu");
 }
