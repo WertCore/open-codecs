@@ -184,6 +184,63 @@ mod imp {
         }
 
         #[inline(always)]
+        pub fn from_i32(s: &[i32; 8]) -> Self {
+            unsafe {
+                let (lo, hi) = (vld1q_s32(s.as_ptr()), vld1q_s32(s.as_ptr().add(4)));
+                Self(vqmovn_high_s32(vqmovn_s32(lo), hi))
+            }
+        }
+
+        /// `(self * a + o * b + 2^11) >> 12`, for results that fit.
+        #[inline(always)]
+        pub fn rotate(self, o: Self, a: i16, b: i16) -> Self {
+            unsafe {
+                let lo = vmull_n_s16(vget_low_s16(self.0), a);
+                let hi = vmull_high_n_s16(self.0, a);
+                let lo = vmlal_n_s16(lo, vget_low_s16(o.0), b);
+                let hi = vmlal_high_n_s16(hi, o.0, b);
+                Self(vrshrn_high_n_s32::<12>(vrshrn_n_s32::<12>(lo), hi))
+            }
+        }
+
+        /// `(self * a + 2^11) >> 12`, for results that fit.
+        #[inline(always)]
+        pub fn scale(self, a: i16) -> Self {
+            unsafe {
+                let lo = vmull_n_s16(vget_low_s16(self.0), a);
+                let hi = vmull_high_n_s16(self.0, a);
+                Self(vrshrn_high_n_s32::<12>(vrshrn_n_s32::<12>(lo), hi))
+            }
+        }
+
+        /// Exchanges rows and columns of eight vectors.
+        #[inline(always)]
+        pub fn transpose(v: &mut [Self; 8]) {
+            unsafe {
+                let wide = |a: int16x8_t, b: int16x8_t| {
+                    let (lo, hi) = (vtrn1q_s16(a, b), vtrn2q_s16(a, b));
+                    (vreinterpretq_s32_s16(lo), vreinterpretq_s32_s16(hi))
+                };
+                let (a0, a1) = wide(v[0].0, v[1].0);
+                let (a2, a3) = wide(v[2].0, v[3].0);
+                let (a4, a5) = wide(v[4].0, v[5].0);
+                let (a6, a7) = wide(v[6].0, v[7].0);
+                let wide = |a: int32x4_t, b: int32x4_t| {
+                    let (lo, hi) = (vtrn1q_s32(a, b), vtrn2q_s32(a, b));
+                    (vreinterpretq_s64_s32(lo), vreinterpretq_s64_s32(hi))
+                };
+                let (b0, b2) = wide(a0, a2);
+                let (b1, b3) = wide(a1, a3);
+                let (b4, b6) = wide(a4, a6);
+                let (b5, b7) = wide(a5, a7);
+                for (i, (a, b)) in [(b0, b4), (b1, b5), (b2, b6), (b3, b7)].into_iter().enumerate() {
+                    v[i] = Self(vreinterpretq_s16_s64(vtrn1q_s64(a, b)));
+                    v[i + 4] = Self(vreinterpretq_s16_s64(vtrn2q_s64(a, b)));
+                }
+            }
+        }
+
+        #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { vdupq_n_s16(v) })
         }
@@ -204,7 +261,7 @@ mod imp {
             Self(unsafe { vshlq_s16(self.0, vdupq_n_s16(-(n as i16))) })
         }
 
-        /// `(self + 2^(n - 1)) >> n` for lanes that leave room for the sum.
+        /// `(self + 2^(n - 1)) >> n` for `n` of at least 1, without overflow.
         #[inline(always)]
         pub fn round_shr(self, n: u32) -> Self {
             Self(unsafe { vrshlq_s16(self.0, vdupq_n_s16(-(n as i16))) })
@@ -361,6 +418,47 @@ mod imp {
         }
 
         #[inline(always)]
+        pub fn from_i32(s: &[i32; 8]) -> Self {
+            unsafe {
+                let at = s.as_ptr() as *const __m128i;
+                Self(_mm_packs_epi32(_mm_loadu_si128(at), _mm_loadu_si128(at.add(1))))
+            }
+        }
+
+        /// `(self * a + o * b + 2^11) >> 12`, for results that fit.
+        #[inline(always)]
+        pub fn rotate(self, o: Self, a: i16, b: i16) -> Self {
+            I32x8::splat(1 << 11).add_products(self, a, o, b).shr_narrow(12)
+        }
+
+        /// `(self * a + 2^11) >> 12`, for results that fit.
+        #[inline(always)]
+        pub fn scale(self, a: i16) -> Self {
+            // The rounding constant is the second factor of each pair.
+            unsafe {
+                let by = _mm_set1_epi32(a as u16 as i32 | 2048 << 16);
+                let one = _mm_set1_epi16(1);
+                let lo = _mm_madd_epi16(_mm_unpacklo_epi16(self.0, one), by);
+                let hi = _mm_madd_epi16(_mm_unpackhi_epi16(self.0, one), by);
+                Self(_mm_packs_epi32(_mm_srai_epi32::<12>(lo), _mm_srai_epi32::<12>(hi)))
+            }
+        }
+
+        /// Exchanges rows and columns of eight vectors.
+        #[inline(always)]
+        pub fn transpose(v: &mut [Self; 8]) {
+            unsafe {
+                for _ in 0..3 {
+                    let from = *v;
+                    for i in 0..4 {
+                        v[2 * i] = Self(_mm_unpacklo_epi16(from[i].0, from[i + 4].0));
+                        v[2 * i + 1] = Self(_mm_unpackhi_epi16(from[i].0, from[i + 4].0));
+                    }
+                }
+            }
+        }
+
+        #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { _mm_set1_epi16(v) })
         }
@@ -381,12 +479,13 @@ mod imp {
             Self(unsafe { _mm_sra_epi16(self.0, _mm_cvtsi32_si128(n as i32)) })
         }
 
-        /// `(self + 2^(n - 1)) >> n` for lanes that leave room for the sum.
+        /// `(self + 2^(n - 1)) >> n` for `n` of at least 1, without overflow.
         #[inline(always)]
         pub fn round_shr(self, n: u32) -> Self {
             unsafe {
-                let sum = _mm_adds_epi16(self.0, _mm_set1_epi16(1 << (n - 1)));
-                Self(_mm_sra_epi16(sum, _mm_cvtsi32_si128(n as i32)))
+                let half = _mm_sra_epi16(self.0, _mm_cvtsi32_si128(n as i32 - 1));
+                let odd = _mm_and_si128(half, _mm_set1_epi16(1));
+                Self(_mm_add_epi16(_mm_srai_epi16::<1>(half), odd))
             }
         }
 
@@ -525,6 +624,30 @@ mod imp {
         }
 
         #[inline(always)]
+        pub fn from_i32(s: &[i32; 8]) -> Self {
+            Self(s.map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16))
+        }
+
+        /// `(self * a + o * b + 2^11) >> 12`, for results that fit.
+        #[inline(always)]
+        pub fn rotate(self, o: Self, a: i16, b: i16) -> Self {
+            I32x8::splat(1 << 11).add_products(self, a, o, b).shr_narrow(12)
+        }
+
+        /// `(self * a + 2^11) >> 12`, for results that fit.
+        #[inline(always)]
+        pub fn scale(self, a: i16) -> Self {
+            self.rotate(self, a, 0)
+        }
+
+        /// Exchanges rows and columns of eight vectors.
+        #[inline(always)]
+        pub fn transpose(v: &mut [Self; 8]) {
+            let from = *v;
+            *v = from_fn(|i| Self(from_fn(|j| from[j].0[i])));
+        }
+
+        #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self([v; 8])
         }
@@ -545,10 +668,10 @@ mod imp {
             Self(self.0.map(|v| v >> n))
         }
 
-        /// `(self + 2^(n - 1)) >> n` for lanes that leave room for the sum.
+        /// `(self + 2^(n - 1)) >> n` for `n` of at least 1, without overflow.
         #[inline(always)]
         pub fn round_shr(self, n: u32) -> Self {
-            Self(self.0.map(|v| v.saturating_add(1 << (n - 1)) >> n))
+            Self(self.0.map(|v| (v >> n) + (v >> (n - 1) & 1)))
         }
 
         #[inline(always)]

@@ -12,7 +12,7 @@ use crate::scans::*;
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
 use crate::tables::*;
-use crate::transform::{clip3, inv_2d, round2, round2_signed};
+use crate::transform::{clip3, round2, round2_signed};
 use crate::frame::{FrameHeader, GM_IDENTITY, GM_TRANSLATION};
 
 
@@ -534,9 +534,7 @@ pub struct TileDecoder<'a> {
     planes: Planes,
     /// Luma stride after superres upscaling (None before upscaling).
     upscaled_stride: Option<usize>,
-    /// Reusable dequant/residual scratch for the inverse transform.
-    dq_scratch: [[i32; 64]; 64],
-    res_scratch: [[i32; 64]; 64],
+    itx: crate::itx::Scratch,
 
     mi_cols: usize,
     mi_rows: usize,
@@ -1070,8 +1068,7 @@ impl<'a> TileDecoder<'a> {
                 vec![0u16; chroma_w * chroma_h],
             ],
             upscaled_stride: None,
-            dq_scratch: [[0; 64]; 64],
-            res_scratch: [[0; 64]; 64],
+            itx: Default::default(),
             mi_cols,
             mi_rows,
             mi_col_start,
@@ -5247,7 +5244,7 @@ impl<'a> TileDecoder<'a> {
         if !self.skip {
             let eob = self.coeffs(plane, start_x, start_y, tx_sz)?;
             if eob > 0 {
-                self.reconstruct(plane, start_x, start_y, tx_sz)?;
+                self.reconstruct(plane, start_x, start_y, tx_sz, eob);
             }
         }
         // `BlockDecoded` is indexed in plane coordinates: the specification
@@ -5859,146 +5856,48 @@ impl<'a> TileDecoder<'a> {
         Ok(eob as usize)
     }
 
-    /// AVX2 prediction-plus-residual add with clipping (non-flipped,
-    /// fully in-bounds blocks only).
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn reconstruct_add_avx2(
-        pred: &mut [u16],
-        stride: usize,
-        sx: usize,
-        sy: usize,
-        w: usize,
-        h: usize,
-        res: &[[i32; 64]; 64],
-        maxval: i32,
-    ) {
-        use std::arch::x86_64::*;
-        let zero = _mm256_setzero_si256();
-        let maxv = _mm256_set1_epi32(maxval);
-        for i in 0..h {
-            let base = (sy + i) * stride + sx;
-            let mut j = 0usize;
-            while j + 8 <= w {
-                let p = _mm256_cvtepu16_epi32(_mm_loadu_si128(
-                    pred.as_ptr().add(base + j) as *const __m128i,
-                ));
-                let r = _mm256_loadu_si256(res[i].as_ptr().add(j) as *const __m256i);
-                let v = _mm256_min_epi32(
-                    _mm256_max_epi32(_mm256_add_epi32(p, r), zero),
-                    maxv,
-                );
-                let packed = _mm256_packus_epi32(v, zero);
-                let packed = _mm256_permute4x64_epi64(packed, 0xd8);
-                _mm_storeu_si128(
-                    pred.as_mut_ptr().add(base + j) as *mut __m128i,
-                    _mm256_castsi256_si128(packed),
-                );
-                j += 8;
-            }
-            while j < w {
-                let v = clip3(0, maxval, pred[base + j] as i32 + res[i][j]);
-                pred[base + j] = v as u16;
-                j += 1;
-            }
-        }
-    }
-
-    fn reconstruct(&mut self, plane: usize, start_x: usize, start_y: usize, tx_sz: usize) -> Result<()> {
+    /// Dequantisation (section 7.12.3) of the `eob` coefficients that were
+    /// coded, their inverse transform, and the addition to the prediction.
+    fn reconstruct(&mut self, plane: usize, start_x: usize, start_y: usize, tx_sz: usize, eob: usize) {
         let dq_shift: u32 = match tx_sz {
             TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1,
             TX_64X64 | TX_32X64 | TX_64X32 => 2,
             _ => 0,
         };
-        let w = tx_w(tx_sz);
-        let h = tx_h(tx_sz);
-        let tw = w.min(32);
-        let th = h.min(32);
-        let flip_ud = matches!(
-            self.plane_tx_type,
-            FLIPADST_DCT | FLIPADST_ADST | V_FLIPADST | FLIPADST_FLIPADST
-        );
-        let flip_lr = matches!(
-            self.plane_tx_type,
-            DCT_FLIPADST | ADST_FLIPADST | H_FLIPADST | FLIPADST_FLIPADST
-        );
-        let lo = -(1 << (7 + self.bit_depth()));
-        let hi = (1 << (7 + self.bit_depth())) - 1;
-        let q_dc = self.get_dc_quant(plane);
-        let q_ac = self.get_ac_quant(plane);
-        let qm_level = if self.hdr.using_qmatrix && self.plane_tx_type < IDTX {
-            let level = self.seg_qm_level(plane);
-            if level < 15 { Some(level as usize) } else { None }
+        let log2_w = tx_w_log2(adjusted_tx_size(tx_sz));
+        let bit_depth = self.bit_depth() as u32;
+        let limit = 1i64 << (7 + bit_depth);
+        let quantiser = [self.get_dc_quant(plane), self.get_ac_quant(plane)];
+        let level = if self.hdr.using_qmatrix && self.plane_tx_type < IDTX {
+            self.seg_qm_level(plane)
         } else {
-            None
+            15
         };
-        for i in 0..th {
-            for j in 0..tw {
-                let q = if i == 0 && j == 0 { q_dc } else { q_ac };
-                let q2 = if let Some(level) = qm_level {
-                    let m = QUANTIZER_MATRIX[level][(plane > 0) as usize]
-                        [QM_OFFSET[tx_sz] + i * tw + j] as i32;
-                    round2(q * m, 5)
-                } else {
-                    q
-                };
-                // A 20-bit level times the quantiser needs more than 32 bits.
-                let dq = self.quant[i * tw + j] as i64 * q2 as i64;
-                let magnitude = ((dq.abs() & 0xFFFFFF) >> dq_shift) as i32;
-                let dq2 = if dq < 0 { -magnitude } else { magnitude };
-                self.dq_scratch[i][j] = clip3(lo, hi, dq2);
+        let matrix = (level < 15)
+            .then(|| &QUANTIZER_MATRIX[level as usize][(plane > 0) as usize][QM_OFFSET[tx_sz]..]);
+        let mut block = crate::itx::Block { size: tx_sz, kind: self.plane_tx_type, rows: 0, cols: 0, sum: 0 };
+        for &pos in &self.get_scan(tx_sz)[..eob] {
+            let pos = pos as usize;
+            let level = self.quant[pos];
+            if level == 0 {
+                continue;
             }
+            let mut q = quantiser[(pos > 0) as usize];
+            if let Some(matrix) = matrix {
+                q = round2(q * matrix[pos] as i32, 5);
+            }
+            // A 20-bit level times the quantiser needs more than 32 bits.
+            let magnitude = ((level.unsigned_abs() as u64 * q as u64) & 0xFFFFFF) as i64 >> dq_shift;
+            let v = if level < 0 { -magnitude.min(limit) } else { magnitude.min(limit - 1) } as i32;
+            let (row, col) = (pos >> log2_w, pos & ((1 << log2_w) - 1));
+            self.itx.coefs[col * 32 + row] = v;
+            block.rows = block.rows.max(row + 1);
+            block.cols = block.cols.max(col + 1);
+            block.sum = block.sum.saturating_add(v.unsigned_abs());
         }
-        inv_2d(
-            tx_sz,
-            self.plane_tx_type,
-            self.lossless,
-            self.bit_depth(),
-            &self.dq_scratch,
-            &mut self.res_scratch,
-        );
         let stride = self.plane_stride(plane);
-        let plane_h = self.plane_height(plane);
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2_add = !flip_lr
-            && !flip_ud
-            && start_x + w <= stride
-            && start_y + h <= plane_h
-            && is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2_add = false;
-        if use_avx2_add {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                let maxval = (1i32 << self.bit_depth()) - 1;
-            Self::reconstruct_add_avx2(
-                    &mut self.planes[plane],
-                    stride,
-                    start_x,
-                    start_y,
-                    w,
-                    h,
-                    &self.res_scratch,
-                    maxval,
-                );
-            }
-            return Ok(());
-        }
-        for i in 0..h {
-            for j in 0..w {
-                let xx = if flip_lr { w - j - 1 } else { j };
-                let yy = if flip_ud { h - i - 1 } else { i };
-                let py = start_y + yy;
-                let px = start_x + xx;
-                if py >= plane_h || px >= stride {
-                    continue;
-                }
-                let v = self.planes[plane][py * stride + px] as i32 + self.res_scratch[i][j];
-                self.planes[plane][py * stride + px] = self.clip1(v) as u16;
-            }
-        }
-        Ok(())
+        let dst = &mut self.planes[plane][start_y * stride + start_x..];
+        crate::itx::add(&mut self.itx, block, self.lossless, bit_depth, dst, stride);
     }
 
     // ---- post filters (sections 7.14 and 7.15) ---------------------------
