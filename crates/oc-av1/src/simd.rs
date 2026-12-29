@@ -240,6 +240,55 @@ mod imp {
             }
         }
 
+        /// Four lanes of each value.
+        #[inline(always)]
+        pub fn halves(lo: i16, hi: i16) -> Self {
+            Self(unsafe { vcombine_s16(vdup_n_s16(lo), vdup_n_s16(hi)) })
+        }
+
+        #[inline(always)]
+        pub fn times3(self) -> Self {
+            Self(unsafe { vaddq_s16(self.0, vshlq_n_s16::<1>(self.0)) })
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(unsafe { vandq_s16(self.0, o.0) })
+        }
+
+        /// `self & !o`.
+        #[inline(always)]
+        pub fn and_not(self, o: Self) -> Self {
+            Self(unsafe { vbicq_s16(self.0, o.0) })
+        }
+
+        /// All ones in the lanes that are greater than those of `o`.
+        #[inline(always)]
+        pub fn greater(self, o: Self) -> Self {
+            Self(unsafe { vreinterpretq_s16_u16(vcgtq_s16(self.0, o.0)) })
+        }
+
+        /// `self` where `mask` is all ones, `o` where it is 0.
+        #[inline(always)]
+        pub fn select(self, o: Self, mask: Self) -> Self {
+            Self(unsafe { vbslq_s16(vreinterpretq_u16_s16(mask.0), self.0, o.0) })
+        }
+
+        /// Whether any lane of a mask is set.
+        #[inline(always)]
+        pub fn any(self) -> bool {
+            unsafe {
+                let half = vshrn_n_s16::<4>(self.0);
+                vget_lane_s64::<0>(vreinterpret_s64_s8(half)) != 0
+            }
+        }
+
+        /// Shifts lanes right as unsigned numbers.
+        #[inline(always)]
+        pub fn shr_unsigned<const N: i32>(self) -> Self {
+            Self(unsafe { vreinterpretq_s16_u16(vshrq_n_u16::<N>(vreinterpretq_u16_s16(self.0))) })
+        }
+
         #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { vdupq_n_s16(v) })
@@ -458,6 +507,54 @@ mod imp {
             }
         }
 
+        /// Four lanes of each value.
+        #[inline(always)]
+        pub fn halves(lo: i16, hi: i16) -> Self {
+            Self(unsafe { _mm_unpacklo_epi64(_mm_set1_epi16(lo), _mm_set1_epi16(hi)) })
+        }
+
+        #[inline(always)]
+        pub fn times3(self) -> Self {
+            Self(unsafe { _mm_add_epi16(self.0, _mm_add_epi16(self.0, self.0)) })
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(unsafe { _mm_and_si128(self.0, o.0) })
+        }
+
+        /// `self & !o`.
+        #[inline(always)]
+        pub fn and_not(self, o: Self) -> Self {
+            Self(unsafe { _mm_andnot_si128(o.0, self.0) })
+        }
+
+        /// All ones in the lanes that are greater than those of `o`.
+        #[inline(always)]
+        pub fn greater(self, o: Self) -> Self {
+            Self(unsafe { _mm_cmpgt_epi16(self.0, o.0) })
+        }
+
+        /// `self` where `mask` is all ones, `o` where it is 0.
+        #[inline(always)]
+        pub fn select(self, o: Self, mask: Self) -> Self {
+            Self(unsafe {
+                _mm_or_si128(_mm_and_si128(mask.0, self.0), _mm_andnot_si128(mask.0, o.0))
+            })
+        }
+
+        /// Whether any lane of a mask is set.
+        #[inline(always)]
+        pub fn any(self) -> bool {
+            unsafe { _mm_movemask_epi8(self.0) != 0 }
+        }
+
+        /// Shifts lanes right as unsigned numbers.
+        #[inline(always)]
+        pub fn shr_unsigned<const N: i32>(self) -> Self {
+            Self(unsafe { _mm_srli_epi16::<N>(self.0) })
+        }
+
         #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { _mm_set1_epi16(v) })
@@ -645,6 +742,52 @@ mod imp {
         pub fn transpose(v: &mut [Self; 8]) {
             let from = *v;
             *v = from_fn(|i| Self(from_fn(|j| from[j].0[i])));
+        }
+
+        /// Four lanes of each value.
+        #[inline(always)]
+        pub fn halves(lo: i16, hi: i16) -> Self {
+            Self(from_fn(|i| if i < 4 { lo } else { hi }))
+        }
+
+        #[inline(always)]
+        pub fn times3(self) -> Self {
+            Self(self.0.map(|v| v.wrapping_mul(3)))
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] & o.0[i]))
+        }
+
+        /// `self & !o`.
+        #[inline(always)]
+        pub fn and_not(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] & !o.0[i]))
+        }
+
+        /// All ones in the lanes that are greater than those of `o`.
+        #[inline(always)]
+        pub fn greater(self, o: Self) -> Self {
+            Self(from_fn(|i| -((self.0[i] > o.0[i]) as i16)))
+        }
+
+        /// `self` where `mask` is all ones, `o` where it is 0.
+        #[inline(always)]
+        pub fn select(self, o: Self, mask: Self) -> Self {
+            Self(from_fn(|i| if mask.0[i] != 0 { self.0[i] } else { o.0[i] }))
+        }
+
+        /// Whether any lane of a mask is set.
+        #[inline(always)]
+        pub fn any(self) -> bool {
+            self.0.iter().any(|&v| v != 0)
+        }
+
+        /// Shifts lanes right as unsigned numbers.
+        #[inline(always)]
+        pub fn shr_unsigned<const N: i32>(self) -> Self {
+            Self(self.0.map(|v| (v as u16 >> N) as i16))
         }
 
         #[inline(always)]

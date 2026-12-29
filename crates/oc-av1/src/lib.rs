@@ -21,6 +21,7 @@ pub mod bitreader;
 pub mod cdf;
 mod cdef;
 pub mod constants;
+mod deblock;
 pub mod decode;
 pub mod error;
 pub mod frame;

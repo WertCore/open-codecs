@@ -6935,691 +6935,107 @@ const SGR_A2_TABLE: [i32; 255] = {
         (self.mi_rows * MI_SIZE).next_multiple_of(64) >> suby
     }
 
-    #[inline]
-    fn sample(&self, plane: usize, y: usize, x: usize) -> i32 {
-        self.planes[plane][y * self.plane_stride(plane) + x] as i32
-    }
-
-    #[inline]
-    fn set_sample(&mut self, plane: usize, y: usize, x: usize, v: i32) {
-        let stride = self.plane_stride(plane);
-        self.planes[plane][y * stride + x] = v as u16;
-    }
-
     fn seg_feature_active_idx(&self, segment: usize, feature: usize) -> bool {
         self.hdr.segmentation_enabled && self.hdr.seg_feature_enabled[segment][feature]
     }
 
-    fn loop_filter(&mut self) {
-        let bd_shift = (self.bit_depth() - 8) as i32;
-        for plane in 0..self.num_planes() {
-            if plane == 0 && self.hdr.loop_filter_level[0] == 0 && self.hdr.loop_filter_level[1] == 0 {
-                continue;
-            }
-            if plane != 0 && self.hdr.loop_filter_level[1 + plane] == 0 {
-                continue;
-            }
-            let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
-            let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
-            for pass in 0..2usize {
-                let mut str_cache: Vec<Option<[i32; 4]>> = vec![None; self.mi_cols * self.mi_rows];
-                let (dx, dy) = if pass == 0 { (1usize, 0usize) } else { (0usize, 1usize) };
-                let row_step = if plane == 0 { 1 } else { 1 << suby };
-                let col_step = if plane == 0 { 1 } else { 1 << subx };
-                let mut row = 0;
-                while row < self.mi_rows {
-                    let mut col = 0;
-                    while col < self.mi_cols {
-                        self.loop_filter_edge(plane, pass, row, col, dx, dy, subx, suby, bd_shift, &mut str_cache);
-                        col += col_step;
-                    }
-                    row += row_step;
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn loop_filter_edge(
-        &mut self,
-        plane: usize,
-        pass: usize,
-        row0: usize,
-        col0: usize,
-        dx: usize,
-        dy: usize,
-        subx: usize,
-        suby: usize,
-        bd_shift: i32,
-        str_cache: &mut [Option<[i32; 4]>],
-    ) {
-        let x = col0 * MI_SIZE;
-        let y = row0 * MI_SIZE;
-        let on_screen = if x >= self.hdr.frame_width as usize || y >= self.hdr.frame_height as usize {
-            false
-        } else if pass == 0 && x == 0 {
-            false
-        } else if pass == 1 && y == 0 {
-            false
-        } else {
-            true
-        };
-        if !on_screen {
-            return;
-        }
-        let x_p = x >> subx;
-        let y_p = y >> suby;
-        let row = row0 | suby;
-        let col = col0 | subx;
-        if row >= self.mi_rows || col >= self.mi_cols {
-            return;
-        }
-        let prev_row = row - (dy << suby);
-        let prev_col = col - (dx << subx);
-        let mi_idx = row * self.mi_cols + col;
-        let mi_size = self.mi_sizes[mi_idx] as usize;
-        let lf_w = self.mi_cols >> subx;
-        let tx_sz = self.lf_tx_sizes[plane][(row >> suby) * lf_w + (col >> subx)] as usize;
-        let prev_tx_sz =
-            self.lf_tx_sizes[plane][(prev_row >> suby) * lf_w + (prev_col >> subx)] as usize;
-        let plane_size = plane_residual_size(mi_size, plane, subx, suby);
-        let skip = self.skips[mi_idx] != 0;
-        let is_intra = self.is_inters[mi_idx] == 0;
-        // Block/tx dimensions are powers of two, so the edge tests are
-        // mask operations rather than divisions.
-        let is_block_edge = if pass == 0 {
-            x_p & (block_w(plane_size) - 1) == 0
-        } else {
-            y_p & (block_h(plane_size) - 1) == 0
-        };
-        let is_tx_edge = if pass == 0 {
-            x_p & (tx_w(tx_sz) - 1) == 0
-        } else {
-            y_p & (tx_h(tx_sz) - 1) == 0
-        };
-        let apply_filter = if !is_tx_edge {
-            false
-        } else {
-            is_block_edge || !skip || is_intra
-        };
-        let base_size = if pass == 0 {
-            tx_w(prev_tx_sz).min(tx_w(tx_sz))
-        } else {
-            tx_h(prev_tx_sz).min(tx_h(tx_sz))
-        };
-        let filter_size = if plane == 0 {
-            16.min(base_size)
-        } else {
-            8.min(base_size)
-        };
-        let strength_of = |this: &Self, r: usize, c: usize, cache: &mut [Option<[i32; 4]>]| {
-            let ci = r * this.mi_cols + c;
-            match cache[ci] {
-                Some(v) => v,
-                None => {
-                    let t = this.adaptive_filter_strength(r, c, plane, pass);
-                    let v = [t.0, t.1, t.2, t.3];
-                    cache[ci] = Some(v);
-                    v
-                }
-            }
-        };
-        let [mut lvl, mut limit, mut blimit, mut thresh] = strength_of(self, row, col, str_cache);
-        if lvl == 0 {
-            let [l, lim, bl, th] = strength_of(self, prev_row, prev_col, str_cache);
-            lvl = l;
-            limit = lim;
-            blimit = bl;
-            thresh = th;
-        }
-        let filter_len = if filter_size == 4 {
-            4
-        } else if plane != 0 {
-            6
-        } else if filter_size == 8 {
-            8
-        } else {
-            16
-        };
-        #[cfg(target_arch = "x86_64")]
-        let use_sse_narrow = filter_size == 4
-            && apply_filter
-            && lvl > 0
-            && is_x86_feature_detected!("sse4.1");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_sse_narrow = false;
-        if use_sse_narrow && pass == 1 {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                let stride = self.plane_stride(plane);
-                Self::narrow_row_sse41(
-                    &mut self.planes[plane],
-                    stride,
-                    x_p,
-                    y_p,
-                    thresh << bd_shift,
-                    limit << bd_shift,
-                    blimit << bd_shift,
-                    bd_shift,
-                );
-            }
-        } else if use_sse_narrow {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                let stride = self.plane_stride(plane);
-                Self::narrow_col_sse41(
-                    &mut self.planes[plane],
-                    stride,
-                    x_p,
-                    y_p,
-                    thresh << bd_shift,
-                    limit << bd_shift,
-                    blimit << bd_shift,
-                    bd_shift,
-                );
-            }
-        } else {
-            for i in 0..MI_SIZE {
-                if apply_filter && lvl > 0 {
-                    let sx = x_p + dy * i;
-                    let sy = y_p + dx * i;
-                    if pass == 1 {
-                        self.sample_filter::<true>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
-                    } else {
-                        self.sample_filter::<false>(plane, sx, sy, limit, blimit, thresh, filter_size, filter_len, bd_shift);
-                    }
-                }
-            }
-        }
-    }
-
-    fn adaptive_filter_strength(
-        &self,
-        row: usize,
-        col: usize,
-        plane: usize,
-        pass: usize,
-    ) -> (i32, i32, i32, i32) {
-        // When both luma levels are zero the loop filter is disabled for
-        // luma (the intra ref delta does not re-enable it).
-        if plane == 0 && self.hdr.loop_filter_level[0] == 0 && self.hdr.loop_filter_level[1] == 0 {
-            return (0, 1, 7, 0);
-        }
-        let idx = row * self.mi_cols + col;
-        let segment = self.segment_ids[idx] as usize;
-        let delta_lf_i = if self.hdr.delta_lf_multi {
-            if plane == 0 {
-                pass
+    /// The filter level of a block for luma columns, luma rows, U and V
+    /// (section 7.14.4).
+    fn filter_level(&self, idx: usize) -> [u8; 4] {
+        let hdr = &self.hdr;
+        std::array::from_fn(|i| {
+            let on = if i < 2 {
+                hdr.loop_filter_level[0] != 0 || hdr.loop_filter_level[1] != 0
             } else {
-                plane + 1
-            }
-        } else {
-            0
-        };
-        let delta_lf = self.delta_lfs[idx][delta_lf_i] as i32;
-        let i = if plane == 0 { pass } else { plane + 1 };
-        let base = clip3(
-            0,
-            MAX_LOOP_FILTER,
-            delta_lf + self.hdr.loop_filter_level[i] as i32,
-        );
-        let mut lvl_seg = base;
-        let feature = SEG_LVL_ALT_LF_Y_V + i;
-        if self.seg_feature_active_idx(segment, feature) {
-            lvl_seg += self.hdr.seg_feature_data[segment][feature];
-            lvl_seg = clip3(0, MAX_LOOP_FILTER, lvl_seg);
-        }
-        if self.hdr.loop_filter_delta_enabled {
-            let n_shift = lvl_seg >> 5;
-            let ref_frame = self.ref_frames_mv[idx][0];
-            if ref_frame == INTRA_FRAME {
-                lvl_seg += self.hdr.loop_filter_ref_deltas[INTRA_FRAME as usize] << n_shift;
-            } else {
-                let mode = self.y_modes[idx] as usize;
-                
-                let mode_type = if mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV {
-                    1
-                } else {
-                    0
-                };
-                lvl_seg += (self.hdr.loop_filter_ref_deltas[ref_frame as usize] << n_shift)
-                    + (self.hdr.loop_filter_mode_deltas[mode_type] << n_shift);
-            }
-            lvl_seg = clip3(0, MAX_LOOP_FILTER, lvl_seg);
-        }
-        let sharpness = self.hdr.loop_filter_sharpness as i32;
-        let shift = if sharpness > 4 {
-            2
-        } else if sharpness > 0 {
-            1
-        } else {
-            0
-        };
-        let limit = if sharpness > 0 {
-            clip3(1, 9 - sharpness, lvl_seg >> shift)
-        } else {
-            (lvl_seg >> shift).max(1)
-        };
-        let blimit = 2 * (lvl_seg + 2) + limit;
-        let thresh = lvl_seg >> 4;
-        (lvl_seg, limit, blimit, thresh)
-    }
-
-    /// SSE4.1 narrow loop-filter for one horizontal-edge segment of 4
-    /// samples (filter_size == 4): identical arithmetic to the scalar
-    /// mask decision plus `narrow_filter`.
-    /// Shared narrow-filter arithmetic on four sample lanes; returns the
-    /// final (mask-blended) q0/p0/q1/p1 vectors.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn narrow4_sse41(
-        q0v: std::arch::x86_64::__m128i,
-        q1v: std::arch::x86_64::__m128i,
-        p0v: std::arch::x86_64::__m128i,
-        p1v: std::arch::x86_64::__m128i,
-        thresh_bd: i32,
-        limit_bd: i32,
-        blimit_bd: i32,
-        bd_shift: i32,
-    ) -> (
-        std::arch::x86_64::__m128i,
-        std::arch::x86_64::__m128i,
-        std::arch::x86_64::__m128i,
-        std::arch::x86_64::__m128i,
-    ) {
-        use std::arch::x86_64::*;
-        let zero = _mm_setzero_si128();
-        let absdiff = |a: __m128i, b: __m128i| _mm_abs_epi32(_mm_sub_epi32(a, b));
-        let thresh_v = _mm_set1_epi32(thresh_bd);
-        let hev = _mm_or_si128(
-            _mm_cmpgt_epi32(absdiff(p1v, p0v), thresh_v),
-            _mm_cmpgt_epi32(absdiff(q1v, q0v), thresh_v),
-        );
-        let limit_v = _mm_set1_epi32(limit_bd);
-        let mask = _mm_or_si128(
-            _mm_or_si128(
-                _mm_cmpgt_epi32(absdiff(p1v, p0v), limit_v),
-                _mm_cmpgt_epi32(absdiff(q1v, q0v), limit_v),
-            ),
-            _mm_cmpgt_epi32(
-                _mm_add_epi32(
-                    _mm_slli_epi32(absdiff(p0v, q0v), 1),
-                    _mm_srai_epi32(absdiff(p1v, q1v), 1),
-                ),
-                _mm_set1_epi32(blimit_bd),
-            ),
-        );
-        let bd = bd_shift + 8;
-        let fc_lo = _mm_set1_epi32(-(1 << (bd - 1)));
-        let fc_hi = _mm_set1_epi32((1 << (bd - 1)) - 1);
-        let fc = |v: __m128i| _mm_min_epi32(_mm_max_epi32(v, fc_lo), fc_hi);
-        let bias = _mm_set1_epi32(0x80 << bd_shift);
-        let ps1 = _mm_sub_epi32(p1v, bias);
-        let ps0 = _mm_sub_epi32(p0v, bias);
-        let qs0 = _mm_sub_epi32(q0v, bias);
-        let qs1 = _mm_sub_epi32(q1v, bias);
-        let filt0 = _mm_blendv_epi8(zero, fc(_mm_sub_epi32(ps1, qs1)), hev);
-        let filt = fc(_mm_add_epi32(
-            filt0,
-            _mm_mullo_epi32(_mm_sub_epi32(qs0, ps0), _mm_set1_epi32(3)),
-        ));
-        let filter1 = _mm_srai_epi32(fc(_mm_add_epi32(filt, _mm_set1_epi32(4))), 3);
-        let filter2 = _mm_srai_epi32(fc(_mm_add_epi32(filt, _mm_set1_epi32(3))), 3);
-        let oq0 = _mm_add_epi32(fc(_mm_sub_epi32(qs0, filter1)), bias);
-        let op0 = _mm_add_epi32(fc(_mm_add_epi32(ps0, filter2)), bias);
-        let f = _mm_srai_epi32(_mm_add_epi32(filter1, _mm_set1_epi32(1)), 1);
-        let oq1 = _mm_add_epi32(fc(_mm_sub_epi32(qs1, f)), bias);
-        let op1 = _mm_add_epi32(fc(_mm_add_epi32(ps1, f)), bias);
-        let skip_mask = _mm_or_si128(mask, hev);
-        (
-            _mm_blendv_epi8(oq0, q0v, mask),
-            _mm_blendv_epi8(op0, p0v, mask),
-            _mm_blendv_epi8(oq1, q1v, skip_mask),
-            _mm_blendv_epi8(op1, p1v, skip_mask),
-        )
-    }
-
-    /// Horizontal-edge narrow filter (pass 1): contiguous loads/stores.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn narrow_row_sse41(
-        plane_data: &mut [u16],
-        stride: usize,
-        x: usize,
-        y: usize,
-        thresh_bd: i32,
-        limit_bd: i32,
-        blimit_bd: i32,
-        bd_shift: i32,
-    ) {
-        use std::arch::x86_64::*;
-        let load4 = |row: isize| -> __m128i {
-            let ptr = plane_data.as_ptr().add((row as usize) * stride + x);
-            _mm_cvtepu16_epi32(_mm_loadl_epi64(ptr as *const __m128i))
-        };
-        let (q0f, p0f, q1f, p1f) = Self::narrow4_sse41(
-            load4(y as isize),
-            load4(y as isize + 1),
-            load4(y as isize - 1),
-            load4(y as isize - 2),
-            thresh_bd,
-            limit_bd,
-            blimit_bd,
-            bd_shift,
-        );
-        let zero = _mm_setzero_si128();
-        let mut store_row = |row: isize, vals: __m128i| {
-            let packed = _mm_packus_epi32(vals, zero);
-            _mm_storel_epi64(
-                plane_data.as_mut_ptr().add((row as usize) * stride + x) as *mut __m128i,
-                packed,
-            );
-        };
-        store_row(y as isize, q0f);
-        store_row(y as isize - 1, p0f);
-        store_row(y as isize + 1, q1f);
-        store_row(y as isize - 2, p1f);
-    }
-
-    /// Vertical-edge narrow filter (pass 0): strided samples gathered via
-    /// scalar loads into lanes, scattered back via a stack staging array.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn narrow_col_sse41(
-        plane_data: &mut [u16],
-        stride: usize,
-        x: usize,
-        y: usize,
-        thresh_bd: i32,
-        limit_bd: i32,
-        blimit_bd: i32,
-        bd_shift: i32,
-    ) {
-        use std::arch::x86_64::*;
-        let g = |dx: isize| -> __m128i {
-            let c = (x as isize + dx) as usize;
-            _mm_set_epi32(
-                plane_data[(y + 3) * stride + c] as i32,
-                plane_data[(y + 2) * stride + c] as i32,
-                plane_data[(y + 1) * stride + c] as i32,
-                plane_data[y * stride + c] as i32,
-            )
-        };
-        let (q0f, p0f, q1f, p1f) = Self::narrow4_sse41(
-            g(0),
-            g(1),
-            g(-1),
-            g(-2),
-            thresh_bd,
-            limit_bd,
-            blimit_bd,
-            bd_shift,
-        );
-        let mut tmp = [0i32; 4];
-        let put = |vals: __m128i, tmp: &mut [i32; 4]| {
-            _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, vals);
-        };
-        put(q0f, &mut tmp);
-        for i in 0..4 {
-            plane_data[(y + i) * stride + x] = tmp[i] as u16;
-        }
-        put(p0f, &mut tmp);
-        for i in 0..4 {
-            plane_data[(y + i) * stride + x - 1] = tmp[i] as u16;
-        }
-        put(q1f, &mut tmp);
-        for i in 0..4 {
-            plane_data[(y + i) * stride + x + 1] = tmp[i] as u16;
-        }
-        put(p1f, &mut tmp);
-        for i in 0..4 {
-            plane_data[(y + i) * stride + x - 2] = tmp[i] as u16;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn sample_filter<const HORIZ: bool>(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        limit: i32,
-        blimit: i32,
-        thresh: i32,
-        filter_size: usize,
-        filter_len: usize,
-        bd_shift: i32,
-    ) {
-        let dx: usize = if HORIZ { 0 } else { 1 };
-        let dy: usize = if HORIZ { 1 } else { 0 };
-        let stride = self.plane_stride(plane);
-        let q0 = self.planes[plane][y * stride + x] as i32;
-        let q1 = self.planes[plane][(y + dy) * stride + x + dx] as i32;
-        let p0 = self.planes[plane][(y - dy) * stride + x - dx] as i32;
-        let p1 = self.planes[plane][(y - dy * 2) * stride + x - dx * 2] as i32;
-
-        let thresh_bd = thresh << bd_shift;
-        let mut hev_mask = 0;
-        if (p1 - p0).abs() > thresh_bd {
-            hev_mask = 1;
-        }
-        if (q1 - q0).abs() > thresh_bd {
-            hev_mask = 1;
-        }
-
-        let limit_bd = limit << bd_shift;
-        let blimit_bd = blimit << bd_shift;
-        let mut mask = 0;
-        if (p1 - p0).abs() > limit_bd {
-            mask = 1;
-        }
-        if (q1 - q0).abs() > limit_bd {
-            mask = 1;
-        }
-        if (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2 > blimit_bd {
-            mask = 1;
-        }
-        let mut p2 = 0;
-        let mut q2 = 0;
-        let mut p3 = 0;
-        let mut q3 = 0;
-        if filter_len >= 6 {
-            p2 = self.planes[plane][(y - dy * 3) * stride + x - dx * 3] as i32;
-            q2 = self.planes[plane][(y + dy * 2) * stride + x + dx * 2] as i32;
-            if (p2 - p1).abs() > limit_bd {
-                mask = 1;
-            }
-            if (q2 - q1).abs() > limit_bd {
-                mask = 1;
-            }
-        }
-        if filter_len >= 8 {
-            p3 = self.planes[plane][(y - dy * 4) * stride + x - dx * 4] as i32;
-            q3 = self.planes[plane][(y + dy * 3) * stride + x + dx * 3] as i32;
-            if (p3 - p2).abs() > limit_bd {
-                mask = 1;
-            }
-            if (q3 - q2).abs() > limit_bd {
-                mask = 1;
-            }
-        }
-        if mask != 0 {
-            return;
-        }
-
-        let threshold_bd = 1 << bd_shift;
-        let mut flat_mask = true;
-        if filter_size >= 8 {
-            let mut fmask = 0;
-            if (p1 - p0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (q1 - q0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (p2 - p0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (q2 - q0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if filter_len >= 8 {
-                if (p3 - p0).abs() > threshold_bd {
-                    fmask = 1;
-                }
-                if (q3 - q0).abs() > threshold_bd {
-                    fmask = 1;
-                }
-            }
-            flat_mask = fmask == 0;
-        }
-        let mut flat_mask2 = true;
-        if filter_size >= 16 {
-            let p4 = self.planes[plane][(y - dy * 5) * stride + x - dx * 5] as i32;
-            let q4 = self.planes[plane][(y + dy * 4) * stride + x + dx * 4] as i32;
-            let p5 = self.planes[plane][(y - dy * 6) * stride + x - dx * 6] as i32;
-            let q5 = self.planes[plane][(y + dy * 5) * stride + x + dx * 5] as i32;
-            let p6 = self.planes[plane][(y - dy * 7) * stride + x - dx * 7] as i32;
-            let q6 = self.planes[plane][(y + dy * 6) * stride + x + dx * 6] as i32;
-            let mut fmask = 0;
-            if (p6 - p0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (q6 - q0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (p5 - p0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (q5 - q0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (p4 - p0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            if (q4 - q0).abs() > threshold_bd {
-                fmask = 1;
-            }
-            flat_mask2 = fmask == 0;
-        }
-
-        if filter_size == 4 || !flat_mask {
-            self.narrow_filter(plane, x, y, dx, dy, q0, q1, p0, p1, hev_mask, bd_shift);
-        } else {
-            let log2_size = if filter_size == 8 || !flat_mask2 {
-                3
-            } else {
-                4
+                hdr.loop_filter_level[i] != 0
             };
-            self.wide_filter(plane, x, y, dx, dy, log2_size);
-        }
+            if !on {
+                return 0;
+            }
+            let delta = self.delta_lfs[idx][if hdr.delta_lf_multi { i } else { 0 }] as i32;
+            let mut level = clip3(0, MAX_LOOP_FILTER, delta + hdr.loop_filter_level[i] as i32);
+            let segment = self.segment_ids[idx] as usize;
+            if self.seg_feature_active_idx(segment, SEG_LVL_ALT_LF_Y_V + i) {
+                level += hdr.seg_feature_data[segment][SEG_LVL_ALT_LF_Y_V + i];
+                level = clip3(0, MAX_LOOP_FILTER, level);
+            }
+            if hdr.loop_filter_delta_enabled {
+                let shift = level >> 5;
+                let reference = self.ref_frames_mv[idx][0];
+                let mut delta = hdr.loop_filter_ref_deltas[reference as usize];
+                if reference != INTRA_FRAME {
+                    let mode = self.y_modes[idx] as usize;
+                    let moving = mode != GLOBALMV && mode != GLOBAL_GLOBALMV;
+                    delta += hdr.loop_filter_mode_deltas[moving as usize];
+                }
+                level = clip3(0, MAX_LOOP_FILTER, level + (delta << shift));
+            }
+            level as u8
+        })
     }
 
-    #[inline]
-    fn narrow_filter(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        dx: usize,
-        dy: usize,
-        q0: i32,
-        q1: i32,
-        p0: i32,
-        p1: i32,
-        hev_mask: i32,
-        bd_shift: i32,
-    ) {
-        let bias = 0x80 << bd_shift;
-        let ps1 = p1 - bias;
-        let ps0 = p0 - bias;
-        let qs0 = q0 - bias;
-        let qs1 = q1 - bias;
-        let mut filter = if hev_mask != 0 {
-            filter4_clamp(ps1 - qs1, bd_shift)
-        } else {
-            0
-        };
-        filter = filter4_clamp(filter + 3 * (qs0 - ps0), bd_shift);
-        let filter1 = filter4_clamp(filter + 4, bd_shift) >> 3;
-        let filter2 = filter4_clamp(filter + 3, bd_shift) >> 3;
-        let oq0 = filter4_clamp(qs0 - filter1, bd_shift) + bias;
-        let op0 = filter4_clamp(ps0 + filter2, bd_shift) + bias;
-        self.set_sample(plane, y, x, oq0);
-        self.set_sample(plane, y - dy, x - dx, op0);
-        if hev_mask == 0 {
-            let filter = round2(filter1, 1);
-            let oq1 = filter4_clamp(qs1 - filter, bd_shift) + bias;
-            let op1 = filter4_clamp(ps1 + filter, bd_shift) + bias;
-            self.set_sample(plane, y + dy, x + dx, oq1);
-            self.set_sample(plane, y - dy * 2, x - dx * 2, op1);
+    /// Loop filter process (section 7.14), all columns before all rows.
+    fn loop_filter(&mut self) {
+        use crate::deblock::{self, Limits, Row};
+        if self.hdr.loop_filter_level == [0; 4] {
+            return;
         }
-    }
-
-    #[inline]
-    fn wide_filter(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        dx: usize,
-        dy: usize,
-        log2_size: u32,
-    ) {
-        let (n, n2) = if log2_size == 4 {
-            (6i32, 1i32)
-        } else if plane == 0 {
-            (3, 0)
-        } else {
-            (2, 1)
-        };
-        // Cache the 2n+2 distinct samples along the filter line once;
-        // every tap position clamps into this range.
-        let mut line = [0i32; 16];
-        for (k, p) in (-(n + 1)..=n).enumerate() {
-            let sy = (y as i32 + p * dy as i32) as usize;
-            let sx = (x as i32 + p * dx as i32) as usize;
-            line[k] = self.sample(plane, sy, sx);
-        }
-        // Prefix sums turn each output's 2n+1-tap convolution (with the
-        // central taps weighted 2 and edge replication from clamping)
-        // into O(1) range sums: base weight-1 window + central extra +
-        // replicated end taps carrying their full weights.
-        let mut pref = [0i32; 17];
-        for k in 0..(2 * n + 2) as usize {
-            pref[k + 1] = pref[k] + line[k];
-        }
-        let range_sum = |pref: &[i32; 17], a: i32, b: i32, n: i32| -> i32 {
-            pref[(b + n + 2) as usize] - pref[(a + n + 1) as usize]
-        };
-        let mut wpref = [0i32; 14];
-        for (k, j) in (-n..=n).enumerate() {
-            wpref[k + 1] = wpref[k] + if j.abs() <= n2 { 2 } else { 1 };
-        }
-        let mut f = [0i32; 16];
-        for i in -n..n {
-            let mut t = range_sum(&pref, (i - n).max(-(n + 1)), (i + n).min(n), n);
-            t += range_sum(&pref, (i - n2).max(-(n + 1)), (i + n2).min(n), n);
-            let low_j_hi = -(n + 2) - i;
-            if low_j_hi >= -n {
-                let wsum = wpref[(low_j_hi + n + 1) as usize];
-                t += wsum * line[0];
+        let limits = Limits::new(self.hdr.loop_filter_sharpness, self.bit_depth() as u32);
+        let (mi_cols, mi_rows) = (self.mi_cols, self.mi_rows);
+        let levels: Vec<[u8; 4]> = (0..mi_cols * mi_rows).map(|idx| self.filter_level(idx)).collect();
+        let class = |log2: usize| 1 + (log2 - 2).min(2) as u8;
+        for plane in 0..self.num_planes() {
+            let (subx, suby) = self.subsampling(plane);
+            let stride = self.plane_stride(plane);
+            let (cols, rows) = (mi_cols >> subx, mi_rows >> suby);
+            // Cells past the frame's own size are not filtered.
+            let seen_cols = (self.hdr.frame_width as usize).div_ceil(MI_SIZE << subx).min(cols);
+            let seen_rows = (self.hdr.frame_height as usize).div_ceil(MI_SIZE << suby).min(rows);
+            for pass in 0..2 {
+                let channel = if plane == 0 { pass } else { plane + 1 };
+                let mut classes = vec![0u8; cols * (rows + 1)];
+                let mut line_levels = vec![0u8; cols * (rows + 1)];
+                for (r, c) in (0..seen_rows * seen_cols).map(|i| (i / seen_cols, i % seen_cols)) {
+                    if (if pass == 0 { c } else { r }) == 0 {
+                        continue;
+                    }
+                    let (row, col) = (r << suby | suby, c << subx | subx);
+                    let idx = row * mi_cols + col;
+                    let before = if pass == 0 { idx - (1 << subx) } else { idx - (mi_cols << suby) };
+                    let tx = self.lf_tx_sizes[plane][r * cols + c] as usize;
+                    let near = r * cols + c - if pass == 0 { 1 } else { cols };
+                    let near = self.lf_tx_sizes[plane][near] as usize;
+                    let size = plane_residual_size(self.mi_sizes[idx] as usize, plane, subx, suby);
+                    let (at, log2, near, block) = if pass == 0 {
+                        (c * 4, tx_w_log2(tx), tx_w_log2(near), block_w(size))
+                    } else {
+                        (r * 4, tx_h_log2(tx), tx_h_log2(near), block_h(size))
+                    };
+                    let inside = self.skips[idx] != 0 && self.is_inters[idx] != 0 && at & (block - 1) != 0;
+                    let level = match levels[idx][channel] {
+                        0 => levels[before][channel],
+                        level => level,
+                    };
+                    if at & ((1 << log2) - 1) == 0 && !inside && level > 0 {
+                        classes[r * cols + c] = class(log2.min(near));
+                        line_levels[r * cols + c] = level;
+                    }
+                }
+                let line = |r: usize| Row {
+                    classes: &classes[r * cols..][..cols],
+                    levels: &line_levels[r * cols..][..cols],
+                };
+                for r in (0..seen_rows).step_by(2 - pass) {
+                    if pass == 0 {
+                        let samples = &mut self.planes[plane][r * 4 * stride..];
+                        deblock::columns(samples, stride, [line(r), line(r + 1)], plane == 0, &limits);
+                    } else if r > 0 {
+                        let before = if r > 1 { 8 } else { 4 };
+                        let samples = &mut self.planes[plane][(r * 4 - before) * stride..];
+                        deblock::rows(samples, stride, before, line(r), plane == 0, &limits);
+                    }
+                }
             }
-            let high_j_lo = n + 1 - i;
-            if high_j_lo <= n {
-                let wsum = wpref[(2 * n + 1) as usize] - wpref[(high_j_lo + n) as usize];
-                t += wsum * line[(2 * n + 1) as usize];
-            }
-            f[(i + n) as usize] = round2(t, log2_size);
-        }
-        for i in -n..n {
-            let sy = (y as i32 + i * dy as i32) as usize;
-            let sx = (x as i32 + i * dx as i32) as usize;
-            self.set_sample(plane, sy, sx, f[(i + n) as usize]);
         }
     }
 
@@ -7890,12 +7306,6 @@ fn grain_random_number(rr: &mut u32, bits: u32) -> i32 {
     let bit = (((*rr >> 0) ^ (*rr >> 1) ^ (*rr >> 3) ^ (*rr >> 12)) & 1) as i32;
     *rr = (*rr >> 1) | ((bit as u32) << 15);
     ((*rr >> (16 - bits)) & ((1 << bits) - 1)) as i32
-}
-
-/// `filter4_clamp()` from section 7.14.6.3.
-fn filter4_clamp(value: i32, bd_shift: i32) -> i32 {
-    let bd = bd_shift + 8;
-    clip3(-(1 << (bd - 1)), (1 << (bd - 1)) - 1, value)
 }
 
 /// `Cdef_Uv_Dir` (section 7.15.1): `[subx][suby][yDir]`.
