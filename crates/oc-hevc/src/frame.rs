@@ -316,7 +316,8 @@ impl Frame {
 /// A copy of a plane in 16 bits, moved left and up. What enters at the right
 /// and at the bottom is outside the picture and zero.
 fn widen<T: Sample>(source: &[T], width: usize, left: usize, top: usize) -> Vec<u16> {
-    if (left, top) == (0, 0) {
+    // The chroma planes of a monochrome picture have no columns.
+    if (left, top) == (0, 0) || width == 0 {
         return source.iter().map(|v| v.wide()).collect();
     }
     let mut data = vec![0; source.len()];
@@ -441,7 +442,11 @@ mod tests {
     use super::*;
 
     fn frame() -> Arc<Frame> {
-        let format = Format { width: 32, height: 32, bit_depth: [8, 8], chroma_format_idc: 1 };
+        frame_of(1)
+    }
+
+    fn frame_of(chroma_format_idc: u32) -> Arc<Frame> {
+        let format = Format { width: 32, height: 32, bit_depth: [8, 8], chroma_format_idc };
         Arc::new(Frame::new(format, 3, [2, 4, 28, 24], 4, &Arc::new(Pool::default())))
     }
 
@@ -480,6 +485,23 @@ mod tests {
         // The window starts at (2, 4), and moves to the origin.
         let [y, u, _] = frame.into_planes();
         assert_eq!((y.data[0], u.data[0]), (4, 102));
+    }
+
+    #[test]
+    fn the_window_of_a_monochrome_frame_moves_to_the_origin() {
+        let frame = frame_of(0);
+        let mut writer = Writer::new(&frame);
+        let (_, StoredMut::Bytes(rows)) = writer.rows(0, 32) else {
+            panic!("8-bit samples are stored as bytes");
+        };
+        for (i, v) in rows.iter_mut().enumerate() {
+            *v = (i / 32 + i % 32) as u8;
+        }
+        writer.publish(32);
+        writer.finish(Ok(()));
+        let [y, u, v] = frame.into_planes();
+        assert_eq!(y.data[0], 6);
+        assert!(u.data.is_empty() && v.data.is_empty());
     }
 
     #[test]
