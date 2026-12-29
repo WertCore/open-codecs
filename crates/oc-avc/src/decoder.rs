@@ -1440,7 +1440,9 @@ impl Decoder {
     /// they get the same treatment.
     fn fill_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
         let max = sps.max_frame_num();
-        let prev = self.prev_ref_frame_num;
+        // MaxFrameNum changes only at an IDR picture; in a damaged stream
+        // the previous value may be out of the new range.
+        let prev = self.prev_ref_frame_num % max;
         if frame_num == prev || frame_num == (prev + 1) % max {
             return;
         }
@@ -1679,6 +1681,17 @@ mod tests {
             let mods = parse_ref_list_modification(&mut BitReader::new(&bytes), 16);
             assert_eq!(mods.is_ok(), ok, "abs_diff_pic_num_minus1 = {v}");
         }
+    }
+
+    #[test]
+    fn frame_num_gap_survives_a_smaller_max_frame_num() {
+        // A damaged stream can switch to an SPS with a smaller MaxFrameNum
+        // without an IDR picture, leaving PrevRefFrameNum above it.
+        let sps = gap_sps(2);
+        let mut d = Decoder::new();
+        d.prev_ref_frame_num = 250;
+        d.fill_frame_num_gap(&sps, 3);
+        assert_eq!(short_term_nums(&d), vec![1, 2]);
     }
 
     #[test]
