@@ -896,6 +896,58 @@ fn copy_rect<T: Copy>(
     }
 }
 
+/// A block predicted by intra block copy, with all in units of four samples.
+struct BlockCopy {
+    row: usize,
+    col: usize,
+    size: usize,
+    /// Whether the block has chroma that is subsampled.
+    chroma_x: bool,
+    chroma_y: bool,
+    /// The tile.
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+    sb128: bool,
+}
+
+impl BlockCopy {
+    /// Whether the source lies in the part of the tile that is decoded and
+    /// far enough behind (the second half of `is_mv_valid()`).
+    fn allows(&self, mv: [i32; 2]) -> bool {
+        // INTRABC_DELAY_SB64: distance in 64x64 blocks.
+        const DELAY: i32 = 4;
+        if mv[0] & 7 != 0 || mv[1] & 7 != 0 {
+            return false;
+        }
+        let scale = |v: usize| (v * MI_SIZE) as i32;
+        let (w, h) = (block_w(self.size) as i32, block_h(self.size) as i32);
+        let (mut top, mut left) = (scale(self.row) + (mv[0] >> 3), scale(self.col) + (mv[1] >> 3));
+        let (bottom, right) = (top + h, left + w);
+        if w < 8 && self.chroma_x {
+            left -= 4;
+        }
+        if h < 8 && self.chroma_y {
+            top -= 4;
+        }
+        if top < scale(self.rows.start)
+            || left < scale(self.cols.start)
+            || bottom > scale(self.rows.end)
+            || right > scale(self.cols.end)
+        {
+            return false;
+        }
+        let sb_shift = 6 + self.sb128 as u32;
+        let (row, col) = (scale(self.row) >> sb_shift, scale(self.col) >> 6);
+        let (from_row, from_col) = ((bottom - 1) >> sb_shift, (right - 1) >> 6);
+        let per_row = ((self.cols.len() as i32 - 1) >> 4) + 1;
+        if from_row * per_row + from_col >= row * per_row + col - DELAY {
+            return false;
+        }
+        let gradient = 1 + DELAY + self.sb128 as i32;
+        from_row <= row && from_col < col - DELAY + gradient * (row - from_row)
+    }
+}
+
 impl<'a> TileDecoder<'a> {
     pub fn new(
         seq: &SequenceHeader,
@@ -1775,7 +1827,7 @@ impl<'a> TileDecoder<'a> {
             self.is_compound = false;
             let st = self.find_mv_stack()?;
             self.assign_mv(&st, 0);
-            return Ok(());
+            return self.check_mv();
         }
         self.intra_block_mode_info()
     }
@@ -3111,6 +3163,29 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// `is_mv_valid()` (section 6.10.25), without which intra block copy could
+    /// read samples that another tile is still decoding.
+    fn check_mv(&self) -> Result<()> {
+        let mvs = &self.mv_cur[..1 + self.is_compound as usize];
+        if mvs.iter().flatten().any(|v| v.abs() >= 1 << 14) {
+            return Err(Error::Invalid("motion vector is out of range"));
+        }
+        let at = BlockCopy {
+            row: self.mi_row,
+            col: self.mi_col,
+            size: self.mi_size,
+            chroma_x: self.has_chroma && self.subsampling_x(),
+            chroma_y: self.has_chroma && self.subsampling_y(),
+            rows: self.mi_row_start..self.mi_row_end,
+            cols: self.mi_col_start..self.mi_col_end,
+            sb128: self.sb_size4 == 32,
+        };
+        if self.use_intrabc && !at.allows(self.mv_cur[0]) {
+            return Err(Error::Invalid("block copy from samples that are not available"));
+        }
+        Ok(())
+    }
+
     fn has_overlappable_candidates(&self) -> bool {
         if self.avail_u {
             let w4v = bw4(self.mi_size);
@@ -3411,6 +3486,7 @@ impl<'a> TileDecoder<'a> {
             }
         }
         self.assign_mv(&st, ref_mv_idx);
+        self.check_mv()?;
         // read_interintra_mode (section 5.11.27).
         self.interintra = false;
         self.wedge_interintra = false;
@@ -9707,6 +9783,39 @@ fn mcol_scan(tx_sz: usize) -> &'static [u16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_copy_reads_decoded_samples_of_its_tile_only() {
+        // A 16x16 block at (256, 640) of a tile from (128, 64) to (512, 1024),
+        // in superblocks of 64 samples.
+        let block = |size, row, col| BlockCopy {
+            row,
+            col,
+            size,
+            chroma_x: true,
+            chroma_y: true,
+            rows: 32..128,
+            cols: 16..256,
+            sb128: false,
+        };
+        let allows = |dy: i32, dx: i32| block(BLOCK_16X16, 64, 160).allows([dy * 8, dx * 8]);
+        // The last column that is 256 samples behind, and the next.
+        assert!(allows(0, -272) && !allows(0, -271));
+        // Each superblock row further up allows 320 samples more.
+        assert!(allows(-16, 48) && !allows(-16, 49));
+        assert!(allows(-80, 368) && !allows(-80, 369));
+        // The edges of the tile.
+        assert!(allows(-128, 0) && !allows(-129, 0));
+        assert!(allows(0, -576) && !allows(0, -577));
+        assert!(!allows(240, -576) && !allows(241, -576));
+        // Not itself, not below, no fractions.
+        assert!(!allows(0, 0) && !allows(64, -576));
+        assert!(!block(BLOCK_16X16, 64, 160).allows([4, -8 * 400]));
+        // Chroma of a 4x4 block starts four samples earlier.
+        let small = |row, col, dy, dx| block(BLOCK_4X4, row, col).allows([dy * 8, dx * 8]);
+        assert!(small(65, 161, -128, 0) && !small(65, 161, -132, 0));
+        assert!(small(65, 161, 0, -576) && !small(65, 161, 0, -580));
+    }
 
     #[test]
     fn unscaled_filter_matches_its_definition() {
