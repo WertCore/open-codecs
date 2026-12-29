@@ -261,11 +261,7 @@ impl<'a> SliceDecoder<'a> {
         if sps.chroma_format_idc > 1 {
             return Err(Error::Unsupported("chroma_format_idc 2/3 (4:2:2 / 4:4:4)"));
         }
-        let (lists4, lists8) = if pps.pic_scaling_list_present_flag {
-            (pps.scaling4, pps.scaling8)
-        } else {
-            (sps.scaling4, sps.scaling8)
-        };
+        let (lists4, lists8) = pps.scaling_matrices(&sps);
         let ls = LevelScale::new(&lists4, &lists8);
         let slice_type = sh.slice_type;
         let explicit = (slice_type == 0 && pps.weighted_pred_flag)

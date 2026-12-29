@@ -10,6 +10,14 @@ use std::collections::HashMap;
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
 use crate::error::{Error, Result};
 
+/// Largest frame of any level (Table A-1, MaxFS of levels 6 to 6.2).
+const MAX_FRAME_MBS: u64 = 139_264;
+/// Largest frame width and height in macroblocks: Sqrt( MaxFS * 8 )
+/// (A.3.1 f and g).
+const MAX_FRAME_DIM_MBS: u64 = 1055;
+/// Largest decoded picture buffer of any level (Table A-1, MaxDpbMbs).
+const MAX_DPB_MBS: u64 = 696_320;
+
 #[derive(Debug, Clone)]
 pub struct Sps {
     pub profile_idc: u8,
@@ -157,7 +165,7 @@ impl Sps {
         let profile_idc = r.u(8)? as u8;
         let _constraint = r.u(8)?;
         let level_idc = r.u(8)? as u8;
-        let sps_id = r.ue()?;
+        let sps_id = parse_sps_id(&mut r)?;
         let mut chroma_format_idc: u32 = 1;
         let mut separate_colour_plane_flag = false;
         let mut bit_depth_luma = 8u32;
@@ -189,7 +197,7 @@ impl Sps {
             seq_scaling_present = r.flag()?;
             if seq_scaling_present {
                 let count = if chroma_format_idc != 3 { 8 } else { 12 };
-                parse_scaling_matrix(&mut r, count, None, &mut scaling4, &mut scaling8)?;
+                (scaling4, scaling8) = ScalingLists::parse(&mut r, count)?.resolve(None);
             }
         }
         let log2_max_frame_num_minus4 = r.ue()?;
@@ -219,7 +227,13 @@ impl Sps {
                 offset_for_non_ref_pic = r.se()?;
                 offset_for_top_to_bottom_field = r.se()?;
                 num_ref_frames_in_pic_order_cnt_cycle = r.ue()?;
-                for _ in 0..num_ref_frames_in_pic_order_cnt_cycle.min(255) {
+                if num_ref_frames_in_pic_order_cnt_cycle > 255 {
+                    // 7.4.2.1.1
+                    return Err(Error::InvalidParameterSet(
+                        "num_ref_frames_in_pic_order_cnt_cycle > 255",
+                    ));
+                }
+                for _ in 0..num_ref_frames_in_pic_order_cnt_cycle {
                     offset_for_ref_frame.push(r.se()?);
                 }
             }
@@ -231,39 +245,33 @@ impl Sps {
             }
         }
         let max_num_ref_frames = r.ue()?;
-        if max_num_ref_frames > 32 {
-            return Err(Error::InvalidParameterSet("max_num_ref_frames too large"));
-        }
         let gaps = r.flag()?;
         let pic_width_in_mbs_minus1 = r.ue()?;
         let pic_height_in_map_units_minus1 = r.ue()?;
-        // Dimension caps (checked arithmetic, before any allocation):
-        // per-dimension limits accept every conforming stream (levels
-        // cap frame size far below these), the total-MB cap bounds the
-        // picture allocation for crafted inputs.
-        if pic_width_in_mbs_minus1 > 8191 {
-            return Err(Error::InvalidParameterSet(
-                "pic_width_in_mbs_minus1 too large",
-            ));
-        }
-        if pic_height_in_map_units_minus1 > 8191 {
-            return Err(Error::InvalidParameterSet(
-                "pic_height_in_map_units_minus1 too large",
-            ));
-        }
         let frame_mbs_only_flag = r.flag()?;
-        // The cap applies to the frame height in macroblocks, which is
-        // twice the map-unit height for field-capable sequences.
-        let frame_height_mbs =
+        // Bound the frame size before anything is allocated: no level
+        // admits more than MaxFS macroblocks or sides longer than
+        // Sqrt( MaxFS * 8 ) (A.3.1 e to g). The largest level is used, not
+        // level_idc: streams labelled with too low a level are common and
+        // decode, and a crafted stream can signal any level it likes.
+        // FrameHeightInMbs is twice the map-unit height for field-capable
+        // sequences (7-18).
+        let width_mbs = pic_width_in_mbs_minus1 as u64 + 1;
+        let height_mbs =
             (pic_height_in_map_units_minus1 as u64 + 1) * if frame_mbs_only_flag { 1 } else { 2 };
-        if frame_height_mbs > 8192 {
-            return Err(Error::InvalidParameterSet("frame height too large"));
+        if width_mbs > MAX_FRAME_DIM_MBS
+            || height_mbs > MAX_FRAME_DIM_MBS
+            || width_mbs * height_mbs > MAX_FRAME_MBS
+        {
+            return Err(Error::InvalidParameterSet(
+                "picture size exceeds every level (Table A-1)",
+            ));
         }
-        let total_mbs = (pic_width_in_mbs_minus1 as u64 + 1)
-            .checked_mul(frame_height_mbs)
-            .unwrap_or(u64::MAX);
-        if total_mbs > (1u64 << 20) {
-            return Err(Error::InvalidParameterSet("picture size too large"));
+        // 7.4.2.1.1: 0 to MaxDpbFrames, again of the largest level.
+        if max_num_ref_frames > dpb_frames(MAX_DPB_MBS, width_mbs * height_mbs) as u32 {
+            return Err(Error::InvalidParameterSet(
+                "max_num_ref_frames exceeds MaxDpbFrames",
+            ));
         }
         // Field-capable sequences are accepted here; field pictures and
         // MBAFF frames are rejected per slice, so frame pictures of such
@@ -338,7 +346,8 @@ impl Sps {
             return 0;
         }
         if let Some(n) = self.max_num_reorder_frames {
-            return n.min(16) as usize;
+            // E.2.1: at most max_dec_frame_buffering, so MaxDpbFrames.
+            return (n as usize).min(self.max_dpb_frames());
         }
         let max_dpb_mbs: u64 = match self.level_idc {
             9 | 10 => 396,
@@ -352,10 +361,32 @@ impl Sps {
             42 => 34816,
             50 => 110400,
             51 | 52 => 184320,
-            _ => 696320,
+            _ => MAX_DPB_MBS,
         };
-        let frame_mbs = (self.width_mbs() * self.frame_height_mbs()).max(1) as u64;
-        (max_dpb_mbs / frame_mbs).clamp(1, 16) as usize
+        dpb_frames(max_dpb_mbs, self.frame_mbs())
+    }
+
+    fn frame_mbs(&self) -> u64 {
+        self.width_mbs() as u64 * self.frame_height_mbs() as u64
+    }
+
+    /// Frames of this size that the decoded picture buffer of the largest
+    /// level holds: the bound for everything kept per picture.
+    pub fn max_dpb_frames(&self) -> usize {
+        dpb_frames(MAX_DPB_MBS, self.frame_mbs())
+    }
+}
+
+/// MaxDpbFrames (A.3.1 h), at least one frame.
+fn dpb_frames(max_dpb_mbs: u64, frame_mbs: u64) -> usize {
+    (max_dpb_mbs / frame_mbs.max(1)).clamp(1, 16) as usize
+}
+
+/// seq_parameter_set_id, 0 to 31 (7.4.2.1.1 and 7.4.2.2).
+fn parse_sps_id(r: &mut BitReader) -> Result<u32> {
+    match r.ue()? {
+        id @ 0..=31 => Ok(id),
+        _ => Err(Error::InvalidParameterSet("seq_parameter_set_id > 31")),
     }
 }
 
@@ -447,65 +478,76 @@ fn parse_scaling_list(r: &mut BitReader, list: &mut [u8]) -> Result<bool> {
     Ok(true)
 }
 
-/// Parse `count` scaling-list slots, applying fall-back rule A (no
-/// sequence lists: `seq` is None) or B (inherit from `seq`) of Table 7-2
-/// to the lists that are not present.
-fn parse_scaling_matrix(
-    r: &mut BitReader,
-    count: usize,
-    seq: Option<(&[[u8; 16]; 6], &[[u8; 64]; 6])>,
-    out4: &mut [[u8; 16]; 6],
-    out8: &mut [[u8; 64]; 6],
-) -> Result<()> {
-    use crate::transform::{
-        DEFAULT_4X4_INTER, DEFAULT_4X4_INTRA, DEFAULT_8X8_INTER, DEFAULT_8X8_INTRA,
-    };
-    for i in 0..12 {
-        let present = if i < count { r.flag()? } else { false };
-        if i < 6 {
-            let default = if i < 3 {
-                DEFAULT_4X4_INTRA
-            } else {
-                DEFAULT_4X4_INTER
-            };
-            if present {
-                let mut l = [0u8; 16];
-                out4[i] = if parse_scaling_list(r, &mut l)? {
-                    l
-                } else {
-                    default
-                };
-            } else {
-                out4[i] = match (i, seq) {
-                    (0 | 3, None) => default,
-                    (0 | 3, Some((s4, _))) => s4[i],
-                    _ => out4[i - 1],
-                };
+/// The scaling lists of one parameter set as transmitted, in scan order:
+/// Sl_4x4_Intra_Y, Cb, Cr, Inter_Y, Cb, Cr and Sl_8x8_Intra_Y, Inter_Y,
+/// Intra_Cb, Inter_Cb, Intra_Cr, Inter_Cr. `None` is a list that was not
+/// present and takes a fall-back.
+#[derive(Debug, Clone, Default)]
+pub struct ScalingLists {
+    lists4: [Option<[u8; 16]>; 6],
+    lists8: [Option<[u8; 64]>; 6],
+}
+
+impl ScalingLists {
+    /// Parse the presence flags and lists of the first `count` slots.
+    fn parse(r: &mut BitReader, count: usize) -> Result<ScalingLists> {
+        let mut out = ScalingLists::default();
+        for i in 0..count {
+            if !r.flag()? {
+                continue;
             }
-        } else {
-            let k = i - 6; // 0 IntraY, 1 InterY, 2 IntraCb, 3 InterCb, 4 IntraCr, 5 InterCr
-            let default = if k % 2 == 0 {
-                DEFAULT_8X8_INTRA
+            if i < 6 {
+                let mut l = [0u8; 16];
+                let signalled = parse_scaling_list(r, &mut l)?;
+                out.lists4[i] = Some(if signalled { l } else { default4(i) });
             } else {
-                DEFAULT_8X8_INTER
-            };
-            if present {
                 let mut l = [0u8; 64];
-                out8[k] = if parse_scaling_list(r, &mut l)? {
-                    l
-                } else {
-                    default
-                };
-            } else {
-                out8[k] = match (k, seq) {
-                    (0 | 1, None) => default,
-                    (0 | 1, Some((_, s8))) => s8[k],
-                    _ => out8[k - 2],
-                };
+                let signalled = parse_scaling_list(r, &mut l)?;
+                out.lists8[i - 6] = Some(if signalled { l } else { default8(i - 6) });
             }
         }
+        Ok(out)
     }
-    Ok(())
+
+    /// Fill the absent lists by fall-back rule set A of Table 7-2 (`seq`
+    /// is None: the default lists), or B (the sequence-level lists).
+    fn resolve(&self, seq: Option<&Sps>) -> ([[u8; 16]; 6], [[u8; 64]; 6]) {
+        let mut out4 = [[0u8; 16]; 6];
+        let mut out8 = [[0u8; 64]; 6];
+        for i in 0..6 {
+            out4[i] = match (self.lists4[i], i, seq) {
+                (Some(l), _, _) => l,
+                (None, 0 | 3, Some(s)) => s.scaling4[i],
+                (None, 0 | 3, None) => default4(i),
+                _ => out4[i - 1],
+            };
+            out8[i] = match (self.lists8[i], i, seq) {
+                (Some(l), _, _) => l,
+                (None, 0 | 1, Some(s)) => s.scaling8[i],
+                (None, 0 | 1, None) => default8(i),
+                _ => out8[i - 2],
+            };
+        }
+        (out4, out8)
+    }
+}
+
+/// Default_4x4_Intra for slots 0 to 2, Default_4x4_Inter for 3 to 5.
+fn default4(i: usize) -> [u8; 16] {
+    if i < 3 {
+        crate::transform::DEFAULT_4X4_INTRA
+    } else {
+        crate::transform::DEFAULT_4X4_INTER
+    }
+}
+
+/// Default_8x8_Intra for even slots, Default_8x8_Inter for odd ones.
+fn default8(i: usize) -> [u8; 64] {
+    if i % 2 == 0 {
+        crate::transform::DEFAULT_8X8_INTRA
+    } else {
+        crate::transform::DEFAULT_8X8_INTER
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -526,22 +568,24 @@ pub struct Pps {
     pub constrained_intra_pred_flag: bool,
     pub redundant_pic_cnt_present_flag: bool,
     pub transform_8x8_mode_flag: bool,
-    pub pic_scaling_list_present_flag: bool,
     pub second_chroma_qp_index_offset: i32,
-    /// Picture-level scaling lists (scan order) after fall-back; only
-    /// meaningful when `pic_scaling_list_present_flag` is set.
-    pub scaling4: [[u8; 16]; 6],
-    pub scaling8: [[u8; 64]; 6],
+    /// Picture-level lists, when pic_scaling_matrix_present_flag is set.
+    /// Kept as transmitted: their fall-back depends on the SPS active
+    /// when the PPS is used, see [`Pps::scaling_matrices`].
+    pub scaling_lists: Option<ScalingLists>,
 }
 
 impl Pps {
-    /// Parse assuming a 4:2:0 SPS that carries no scaling matrix.
+    /// Parse without knowing the SPS, assuming 4:2:0.
     pub fn parse_nal(nal: &[u8]) -> Result<Pps> {
         Self::parse_with(nal, None)
     }
 
-    /// Parse against the referenced SPS (needed for the scaling-list
-    /// count and fall-back rule of the PPS extension).
+    /// Parse, taking chroma_format_idc (which sets the number of 8x8
+    /// scaling lists) from the referenced SPS if it has been received. A
+    /// PPS may precede its SPS (7.4.1.2.1 only requires both before they
+    /// are activated); 4:2:0 is assumed then, which is wrong only for
+    /// 4:4:4, a format whose slices are rejected anyway.
     pub fn parse_with(nal: &[u8], sps_lookup: Option<&HashMap<u32, Sps>>) -> Result<Pps> {
         if nal.len() < 2 {
             return Err(Error::InvalidParameterSet("PPS too short"));
@@ -549,7 +593,11 @@ impl Pps {
         let rbsp = ebsp_to_rbsp(&nal[1..]);
         let mut r = BitReader::new(&rbsp);
         let pps_id = r.ue()?;
-        let sps_id = r.ue()?;
+        if pps_id > 255 {
+            // 7.4.2.2
+            return Err(Error::InvalidParameterSet("pic_parameter_set_id > 255"));
+        }
+        let sps_id = parse_sps_id(&mut r)?;
         let entropy = r.flag()?;
         let bottom = r.flag()?;
         let num_slice_groups_minus1 = r.ue()?;
@@ -588,37 +636,15 @@ impl Pps {
         let redundant = r.flag()?;
         // second_chroma_qp_index_offset defaults to chroma_qp_index_offset
         // when the PPS extension is absent (7.4.2.2).
-        let (mut t8, mut scaling_present, mut second) = (false, false, chroma_qp_off);
-        let sps = sps_lookup.and_then(|m| m.get(&sps_id));
-        let mut scaling4 = [[16u8; 16]; 6];
-        let mut scaling8 = [[16u8; 64]; 6];
-        if let Some(sps) = sps {
-            scaling4 = sps.scaling4;
-            scaling8 = sps.scaling8;
-        }
+        let (mut t8, mut scaling_lists, mut second) = (false, None, chroma_qp_off);
         if r.more_rbsp_data() {
             t8 = r.flag()?;
-            scaling_present = r.flag()?;
-            if scaling_present {
-                let chroma_format_idc = sps.map(|s| s.chroma_format_idc).unwrap_or(1);
+            if r.flag()? {
+                let chroma_format_idc = sps_lookup
+                    .and_then(|m| m.get(&sps_id))
+                    .map_or(1, |s| s.chroma_format_idc);
                 let count = 6 + if chroma_format_idc != 3 { 2 } else { 6 } * t8 as usize;
-                let seq = match sps {
-                    Some(s) if s.seq_scaling_matrix_present_flag => {
-                        Some((&s.scaling4, &s.scaling8))
-                    }
-                    _ => None,
-                };
-                let (s4, s8) = match seq {
-                    Some((a, b)) => (*a, *b),
-                    None => ([[16u8; 16]; 6], [[16u8; 64]; 6]),
-                };
-                parse_scaling_matrix(
-                    &mut r,
-                    count,
-                    seq.map(|_| (&s4, &s8)),
-                    &mut scaling4,
-                    &mut scaling8,
-                )?;
+                scaling_lists = Some(ScalingLists::parse(&mut r, count)?);
             }
             second = r.se()?;
             if !(-12..=12).contains(&second) {
@@ -644,11 +670,20 @@ impl Pps {
             constrained_intra_pred_flag: constrained,
             redundant_pic_cnt_present_flag: redundant,
             transform_8x8_mode_flag: t8,
-            pic_scaling_list_present_flag: scaling_present,
             second_chroma_qp_index_offset: second,
-            scaling4,
-            scaling8,
+            scaling_lists,
         })
+    }
+
+    /// The 4x4 and 8x8 scaling lists (scan order) for a slice using this
+    /// PPS with `sps` active: the picture-level lists with fall-back rule
+    /// set B if the SPS has a scaling matrix and A if not (Table 7-2), or
+    /// the sequence-level lists when the PPS has none.
+    pub fn scaling_matrices(&self, sps: &Sps) -> ([[u8; 16]; 6], [[u8; 64]; 6]) {
+        match &self.scaling_lists {
+            Some(l) => l.resolve(sps.seq_scaling_matrix_present_flag.then_some(sps)),
+            None => (sps.scaling4, sps.scaling8),
+        }
     }
 
     /// Chroma QP offset for component 1 (Cb) or 2 (Cr).
@@ -840,33 +875,177 @@ mod tests {
             Err(Error::InvalidParameterSet(_)) => {}
             other => panic!("expected InvalidParameterSet, got {other:?}"),
         }
-        // Per-dimension cap alone (8192x8192 MBs passes each dimension
-        // but exceeds the total-MB cap).
-        let nal = crafted_sps(66, 0, 8191, 8191, 0);
-        assert!(matches!(
-            Sps::parse_nal(&nal),
-            Err(Error::InvalidParameterSet(_))
-        ));
+        // Each side is within Sqrt( MaxFS * 8 ), the product is not.
+        assert!(Sps::parse_nal(&crafted_sps(66, 0, 1054, 1054, 0)).is_err());
+        // One side too long for every level, whatever the area.
+        assert!(Sps::parse_nal(&crafted_sps(66, 0, 1055, 0, 0)).is_err());
+        assert!(Sps::parse_nal(&crafted_sps(66, 0, 0, 1055, 0)).is_err());
+    }
+
+    #[test]
+    fn largest_level_6_frame_is_accepted() {
+        // 512 x 272 macroblocks (8192x4352) is exactly MaxFS, and
+        // MaxDpbFrames is then 696320 / 139264 = 5.
+        let sps = Sps::parse_nal(&crafted_sps(66, 0, 511, 271, 0)).unwrap();
+        assert_eq!((sps.width(), sps.height()), (8192, 4352));
+        assert_eq!(sps.max_dpb_frames(), 5);
+        assert!(Sps::parse_nal(&crafted_sps(66, 0, 511, 272, 0)).is_err());
     }
 
     #[test]
     fn field_capable_sps_caps_the_frame_height() {
-        // 1024 x 1024 map units would pass a map-unit cap but is a
-        // 1024 x 2048 MB frame when frame_mbs_only_flag = 0.
-        let nal = crafted_sps_fmo(66, 0, 1023, 1023, 0, false);
-        assert!(matches!(
-            Sps::parse_nal(&nal),
-            Err(Error::InvalidParameterSet(_))
-        ));
-        // At the boundary: 512 x 1024 map units = 512 x 2048 = 2^20 MBs.
-        let nal = crafted_sps_fmo(66, 0, 511, 1023, 0, false);
-        let sps = Sps::parse_nal(&nal).expect("2^20 macroblocks is allowed");
-        assert_eq!(sps.frame_height_mbs(), 2048);
-        let nal = crafted_sps_fmo(66, 0, 3, 4096, 0, false);
-        assert!(
-            Sps::parse_nal(&nal).is_err(),
-            "8194 MB rows exceed the height cap"
-        );
+        // 512 x 272 map units pass as a frame but are 512 x 544
+        // macroblocks when frame_mbs_only_flag = 0.
+        assert!(Sps::parse_nal(&crafted_sps_fmo(66, 0, 511, 271, 0, false)).is_err());
+        let sps = Sps::parse_nal(&crafted_sps_fmo(66, 0, 511, 135, 0, false)).unwrap();
+        assert_eq!(sps.frame_height_mbs(), 272);
+    }
+
+    /// Baseline SPS with the given id, reference frame count and POC type
+    /// 1 cycle length (all offsets 1).
+    fn poc1_sps(id: u32, refs: u32, cycle: u32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(66, 8);
+        w.bits(0xe0, 8);
+        w.bits(30, 8);
+        w.ue(id);
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(1); // pic_order_cnt_type
+        w.flag(true); // delta_pic_order_always_zero_flag
+        w.ue(0); // offset_for_non_ref_pic
+        w.ue(0); // offset_for_top_to_bottom_field
+        w.ue(cycle);
+        for _ in 0..cycle {
+            w.ue(1); // se(v) 1
+        }
+        w.ue(refs);
+        w.flag(false); // gaps
+        w.ue(1);
+        w.ue(1);
+        w.flag(true); // frame_mbs_only
+        w.flag(true); // direct_8x8_inference
+        w.flag(false); // cropping
+        w.flag(false); // vui
+        let mut nal = vec![0x67];
+        nal.extend_from_slice(&w.finish());
+        nal
+    }
+
+    #[test]
+    fn sps_field_ranges_follow_7_4_2_1_1() {
+        let sps = Sps::parse_nal(&poc1_sps(31, 16, 255)).unwrap();
+        assert_eq!(sps.offset_for_ref_frame.len(), 255);
+        for (id, refs, cycle) in [(0, 1, 256), (0, 1, 300), (32, 1, 1), (0, 17, 1)] {
+            assert!(
+                matches!(
+                    Sps::parse_nal(&poc1_sps(id, refs, cycle)),
+                    Err(Error::InvalidParameterSet(_))
+                ),
+                "id {id}, {refs} reference frames, cycle {cycle}"
+            );
+        }
+    }
+
+    /// High-profile SPS whose matrix sends only list 0, all entries `v`
+    /// (or no matrix at all).
+    fn matrix_sps(v: Option<u8>) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(100, 8);
+        w.bits(0, 8);
+        w.bits(30, 8);
+        w.ue(0);
+        w.ue(1); // 4:2:0
+        w.ue(0);
+        w.ue(0);
+        w.flag(false);
+        w.flag(v.is_some());
+        if let Some(v) = v {
+            w.flag(true);
+            flat_list(&mut w, v, 16);
+            for _ in 1..8 {
+                w.flag(false);
+            }
+        }
+        w.ue(0);
+        w.ue(2);
+        w.ue(1);
+        w.flag(false);
+        w.ue(1);
+        w.ue(1);
+        w.flag(true);
+        w.flag(true);
+        w.flag(false);
+        w.flag(false);
+        let mut nal = vec![0x67];
+        nal.extend_from_slice(&w.finish());
+        nal
+    }
+
+    /// scaling_list() with every entry equal to `v` (more than 8).
+    fn flat_list(w: &mut BitWriter, v: u8, n: usize) {
+        w.ue(2 * (v as u32 - 8) - 1); // se(v - 8)
+        for _ in 1..n {
+            w.ue(0);
+        }
+    }
+
+    /// PPS with a scaling matrix that sends only list 3 (Inter Y).
+    fn matrix_pps(id: u32, sps_id: u32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.ue(id);
+        w.ue(sps_id);
+        w.flag(false);
+        w.flag(false);
+        w.ue(0); // one slice group
+        w.ue(0);
+        w.ue(0);
+        w.flag(false);
+        w.bits(0, 2);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.flag(false); // transform_8x8_mode_flag
+        w.flag(true); // pic_scaling_matrix_present_flag
+        for i in 0..6 {
+            w.flag(i == 3);
+            if i == 3 {
+                flat_list(&mut w, 99, 16);
+            }
+        }
+        w.ue(0); // second_chroma_qp_index_offset
+        let mut nal = vec![0x68];
+        nal.extend_from_slice(&w.finish());
+        nal
+    }
+
+    #[test]
+    fn pps_scaling_lists_fall_back_to_the_sps_active_at_use() {
+        // The PPS arrives before any SPS, and the SPS is later re-sent
+        // with another matrix: the fall-back (Table 7-2) must follow the
+        // SPS each slice activates, not what was known at PPS time.
+        let pps = Pps::parse_with(&matrix_pps(0, 0), Some(&HashMap::new())).unwrap();
+        for v in [40, 70] {
+            let sps = Sps::parse_nal(&matrix_sps(Some(v))).unwrap();
+            let (l4, _) = pps.scaling_matrices(&sps);
+            assert_eq!(l4[0], [v; 16], "rule set B: sequence-level list");
+            assert_eq!(l4[2], [v; 16], "list 2 follows list 1 follows list 0");
+            assert_eq!(l4[3], [99; 16], "signalled in the PPS");
+            assert_eq!(l4[5], [99; 16]);
+        }
+        let sps = Sps::parse_nal(&matrix_sps(None)).unwrap();
+        let (l4, l8) = pps.scaling_matrices(&sps);
+        assert_eq!(l4[0], crate::transform::DEFAULT_4X4_INTRA, "rule set A");
+        assert_eq!(l8[1], crate::transform::DEFAULT_8X8_INTER);
+    }
+
+    #[test]
+    fn pps_ids_follow_7_4_2_2() {
+        assert!(Pps::parse_nal(&matrix_pps(255, 31)).is_ok());
+        assert!(Pps::parse_nal(&matrix_pps(256, 0)).is_err());
+        assert!(Pps::parse_nal(&matrix_pps(0, 32)).is_err());
     }
 
     #[test]
