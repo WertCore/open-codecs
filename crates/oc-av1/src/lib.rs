@@ -30,6 +30,7 @@ mod itx;
 mod mc;
 pub mod obu;
 pub mod predict;
+mod restore;
 pub mod scans;
 pub mod sequence;
 mod simd;

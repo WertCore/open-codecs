@@ -502,28 +502,6 @@ fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
     max - (diff + 1)
 }
 
-/// `Round2` on i64 (the SGRProj box filter accumulates beyond i32 range).
-fn round2_i64(x: i64, n: u32) -> i64 {
-    if n == 0 {
-        x
-    } else {
-        (x + (1i64 << (n - 1))) >> n
-    }
-}
-
-/// Wiener coefficient process (section 7.17.5): expand 3 taps to a symmetric
-/// 7-tap filter with unit DC gain.
-fn wiener_coeffs(coeff: [i32; 3]) -> [i32; 7] {
-    let mut filter = [0i32; 7];
-    filter[3] = 128;
-    for i in 0..3 {
-        filter[i] = coeff[i];
-        filter[6 - i] = coeff[i];
-        filter[3] -= 2 * coeff[i];
-    }
-    filter
-}
-
 pub struct TileDecoder<'a> {
     seq: SequenceHeader,
     hdr: FrameHeader,
@@ -6000,561 +5978,57 @@ impl<'a> TileDecoder<'a> {
         self.take_ref_data()
     }
 
-    /// Loop restoration process (section 7.17): filter each 4x4 block whose
-    /// plane has a restoration type. Reads come from the pre/post-CDEF
-    /// snapshots; writes go to a fresh copy of the CDEF frame.
-    fn loop_restoration(&mut self, curr: &Planes) {
-        let cdef = std::mem::take(&mut self.planes);
-        let mut out = cdef.clone();
-        let fw = if self.hdr.use_superres {
-            self.hdr.upscaled_width as usize
-        } else {
-            self.hdr.frame_width as usize
-        };
-        let fh = self.hdr.frame_height as usize;
+    /// Loop restoration process (section 7.17) on the frame after CDEF, with
+    /// `deblocked` the frame before it.
+    fn loop_restoration(&mut self, deblocked: &Planes) {
+        use crate::restore::{self, Lines, Unit};
+        let (width, height) = (self.hdr.upscaled_width as usize, self.hdr.frame_height as usize);
+        let bit_depth = self.bit_depth() as u32;
+        let mut scratch = restore::Scratch::default();
         for plane in 0..self.num_planes() {
             if self.hdr.frame_restoration_type[plane] == RESTORE_NONE {
                 continue;
             }
-            let (subx, suby) = if plane > 0 {
-                (self.subsampling_x() as usize, self.subsampling_y() as usize)
-            } else {
-                (0, 0)
-            };
-            let unit_size = self.hdr.loop_restoration_size[plane].max(1);
-            let pw = (fw + (1 << subx) - 1) >> subx;
-            let ph = (fh + (1 << suby) - 1) >> suby;
-            let unit_rows = count_units_in_frame(unit_size, ph);
-            let unit_cols = count_units_in_frame(unit_size, pw);
-            // Blocks are assigned to units by
-            // `Min(unitRows-1, (((row*MI_SIZE+8) >> subY) / unitSize))`
-            // (section 7.17.1): group band rows by assigned unit row.
-            let bh_px = (MI_SIZE >> suby) as i32;
-            let mut band_y = 0i32;
-            while band_y < ph as i32 {
-                let b = band_y / bh_px;
-                let ur = ((((b * 4) + 8) >> suby) / unit_size as i32).min(unit_rows as i32 - 1);
-                let mut y1 = band_y + bh_px;
-                while y1 < ph as i32 {
-                    let b2 = y1 / bh_px;
-                    let ur2 = ((((b2 * 4) + 8) >> suby) / unit_size as i32).min(unit_rows as i32 - 1);
-                    if ur2 != ur {
-                        break;
-                    }
-                    y1 += bh_px;
-                }
-                let y1 = y1.min(ph as i32);
-                for uc in 0..unit_cols {
-                    let idx = ur as usize * unit_cols + uc;
-                    let x = (uc * unit_size) as i32;
-                    // The last unit also takes what is left of the row.
-                    let w = if uc + 1 == unit_cols { pw - x as usize } else { unit_size };
-                    let h = (y1 - band_y) as usize;
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
-                    match self.lr_types[plane][idx] {
-                        RESTORE_WIENER => self.wiener_filter(
-                            curr, &cdef, &mut out, plane, x, band_y, w, h, idx, suby,
-                            pw as i32 - 1, ph as i32 - 1,
-                        ),
-                        RESTORE_SGRPROJ => self.sgrproj_filter(
-                            curr, &cdef, &mut out, plane, x, band_y, w, h, idx, suby,
-                            pw as i32 - 1, ph as i32 - 1,
-                        ),
-                        _ => {}
-                    }
-                }
-                band_y = y1;
-            }
-        }
-        self.planes = out;
-    }
-
-    /// AVX2 Wiener horizontal pass for one row (interior columns only in
-    /// the vector part; scalar tail for the remaining columns).
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn wiener_h_row_avx2(
-        src: &[u16],
-        row_off: usize,
-        x: usize,
-        w: usize,
-        hfilter: &[i32; 7],
-        inter_row: &mut [i32],
-        inter0: u32,
-        lo: i32,
-        hi: i32,
-    ) {
-        use std::arch::x86_64::*;
-        let round_add = if inter0 == 0 {
-            0
-        } else {
-            1 << (inter0 - 1)
-        };
-        let round_vec = _mm256_set1_epi32(round_add);
-        let shift_vec = _mm256_set1_epi32(inter0 as i32);
-        let lo_vec = _mm256_set1_epi32(lo);
-        let hi_vec = _mm256_set1_epi32(hi);
-        let mut c = 0usize;
-        while c + 8 <= w {
-            let mut acc = _mm256_setzero_si256();
-            for t in 0..7 {
-                let ptr = src.as_ptr().add(row_off + x + c + t - 3);
-                let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr as *const __m128i));
-                acc = _mm256_add_epi32(
-                    acc,
-                    _mm256_mullo_epi32(v, _mm256_set1_epi32(hfilter[t])),
+            let (subx, suby) = self.subsampling(plane);
+            let (width, height) = ((width + subx) >> subx, (height + suby) >> suby);
+            let stride = self.plane_stride(plane);
+            let unit_size = self.hdr.loop_restoration_size[plane];
+            let unit_rows = count_units_in_frame(unit_size, height);
+            let unit_cols = count_units_in_frame(unit_size, width);
+            let units: Vec<Unit> = (0..unit_rows * unit_cols)
+                .map(|i| Unit {
+                    kind: self.lr_types[plane][i],
+                    set: self.lr_sgr_set[plane][i],
+                    wiener: self.lr_wiener[plane][i].map(|t| t.map(|v| v as i8)),
+                    xqd: self.lr_sgr_xqd[plane][i].map(|v| v as i8),
+                })
+                .collect();
+            // Stripes of 64 luma rows, the first of them eight shorter.
+            let mut y = 0;
+            while y < height {
+                let end = ((((y << suby) + 8) / 64 * 64 + 56) >> suby).min(height);
+                let row = ((((y << suby) + 8) >> suby) / unit_size).min(unit_rows - 1);
+                let line = |y: usize| &deblocked[plane][y * stride..][..width];
+                let above = [line(y.saturating_sub(2)), line(y.saturating_sub(1))];
+                let below = [line(end.min(height - 1)), line((end + 1).min(height - 1))];
+                let lines = Lines {
+                    above: if y > 0 { &above } else { &[] },
+                    below: &below[..(height - end).min(2)],
+                };
+                restore::stripe(
+                    &mut self.planes[plane][y * stride..],
+                    stride,
+                    width,
+                    end - y,
+                    lines,
+                    &units[row * unit_cols..][..unit_cols],
+                    unit_size,
+                    bit_depth,
+                    &mut scratch,
                 );
-            }
-            let acc = _mm256_srav_epi32(_mm256_add_epi32(acc, round_vec), shift_vec);
-            let acc = _mm256_min_epi32(_mm256_max_epi32(acc, lo_vec), hi_vec);
-            _mm256_storeu_si256(inter_row.as_mut_ptr().add(c) as *mut __m256i, acc);
-            c += 8;
-        }
-        while c < w {
-            let cx = x + c;
-            let mut sum = 0i32;
-            for t in 0..7 {
-                sum += hfilter[t] * src[row_off + cx + t - 3] as i32;
-            }
-            inter_row[c] = clip3(lo, hi, round2(sum, inter0));
-            c += 1;
-        }
-    }
-
-    /// AVX2 Wiener vertical pass for one stripe chunk.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn wiener_v_avx2(
-        inter: &[i32],
-        out_plane: &mut [u16],
-        w: usize,
-        ch: usize,
-        vfilter: &[i32; 7],
-        inter1: u32,
-        maxval: i32,
-        stride: usize,
-        out_row0: usize,
-        x: usize,
-    ) {
-        use std::arch::x86_64::*;
-        let round_add = if inter1 == 0 {
-            0
-        } else {
-            1 << (inter1 - 1)
-        };
-        let round_vec = _mm256_set1_epi32(round_add);
-        let shift_vec = _mm256_set1_epi32(inter1 as i32);
-        let max_vec = _mm256_set1_epi32(maxval);
-        let zero = _mm256_setzero_si256();
-        for r in 0..ch {
-            let mut c = 0usize;
-            while c + 8 <= w {
-                let mut acc = zero;
-                for t in 0..7 {
-                    let v = _mm256_loadu_si256(
-                        inter.as_ptr().add((r + t) * w + c) as *const __m256i
-                    );
-                    acc = _mm256_add_epi32(
-                        acc,
-                        _mm256_mullo_epi32(v, _mm256_set1_epi32(vfilter[t])),
-                    );
-                }
-                let acc = _mm256_srav_epi32(_mm256_add_epi32(acc, round_vec), shift_vec);
-                let acc = _mm256_min_epi32(_mm256_max_epi32(acc, zero), max_vec);
-                let packed = _mm256_packus_epi32(acc, zero);
-                let packed = _mm256_permute4x64_epi64(packed, 0xd8);
-                _mm_storeu_si128(
-                    out_plane.as_mut_ptr().add(out_row0 + r * stride + x + c) as *mut __m128i,
-                    _mm256_castsi256_si128(packed),
-                );
-                c += 8;
-            }
-            while c < w {
-                let mut sum = 0i32;
-                for t in 0..7 {
-                    sum += vfilter[t] * inter[(r + t) * w + c];
-                }
-                let v = clip3(0, maxval, round2(sum, inter1));
-                out_plane[out_row0 + r * stride + x + c] = v as u16;
-                c += 1;
+                y = end;
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn wiener_filter(
-        &self,
-        curr: &Planes,
-        cdef: &Planes,
-        out: &mut Planes,
-        plane: usize,
-        x: i32,
-        y: i32,
-        w: usize,
-        h: usize,
-        idx: usize,
-        suby: usize,
-        plane_end_x: i32,
-        plane_end_y: i32,
-    ) {
-        let bd = self.bit_depth() as i32;
-        let inter0: u32 = if bd == 12 { 5 } else { 3 };
-        let inter1: u32 = if bd == 12 { 9 } else { 11 };
-        let vfilter = wiener_coeffs(self.lr_wiener[plane][idx][0]);
-        let hfilter = wiener_coeffs(self.lr_wiener[plane][idx][1]);
-        let offset = 1i32 << (bd + FILTER_BITS as i32 - inter0 as i32 - 1);
-        let limit = (1i32 << (bd + 1 + FILTER_BITS as i32 - inter0 as i32)) - 1;
-        let stride = self.plane_stride(plane);
-        let interior = x >= 3 && x + w as i32 + 2 <= plane_end_x;
-        let cend = y + h as i32;
-        let mut cy = y;
-        while cy < cend {
-            let luma_y = cy << suby;
-            let stripe_num = (luma_y + 8) / 64;
-            let stripe_start_y = (-8 + stripe_num * 64) >> suby;
-            let stripe_end_y = stripe_start_y + (64 >> suby) as i32 - 1;
-            let chunk_end = (stripe_end_y + 1).min(cend);
-            let ch = (chunk_end - cy) as usize;
-            let ih = ch + 6;
-            let mut inter = vec![0i32; w * ih];
-            for r in 0..ih {
-                let sy = (cy - 3 + r as i32).clamp(0, plane_end_y);
-                let (src, row_off) = if sy < stripe_start_y {
-                    (&curr[plane], sy.max(stripe_start_y - 2) as usize * stride)
-                } else if sy > stripe_end_y {
-                    (&curr[plane], sy.min(stripe_end_y + 2) as usize * stride)
-                } else {
-                    (&cdef[plane], sy as usize * stride)
-                };
-                #[cfg(target_arch = "x86_64")]
-                let use_avx2_w = interior && is_x86_feature_detected!("avx2");
-                #[cfg(not(target_arch = "x86_64"))]
-                let use_avx2_w = false;
-                if use_avx2_w {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        Self::wiener_h_row_avx2(
-                            src,
-                            row_off,
-                            x as usize,
-                            w,
-                            &hfilter,
-                            &mut inter[r * w..(r + 1) * w],
-                            inter0,
-                            -offset,
-                            limit - offset,
-                        );
-                    }
-                } else {
-                    for c in 0..w {
-                        let mut sum = 0i32;
-                        if interior {
-                            let cx = x as usize + c;
-                            for t in 0..7 {
-                                sum += hfilter[t] * src[row_off + cx + t - 3] as i32;
-                            }
-                        } else {
-                            for t in 0..7 {
-                                let cx = (x + c as i32 + t as i32 - 3).clamp(0, plane_end_x) as usize;
-                                sum += hfilter[t] * src[row_off + cx] as i32;
-                            }
-                        }
-                        inter[r * w + c] = clip3(-offset, limit - offset, round2(sum, inter0));
-                    }
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            let use_avx2_wv = is_x86_feature_detected!("avx2");
-            #[cfg(not(target_arch = "x86_64"))]
-            let use_avx2_wv = false;
-            if use_avx2_wv {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    Self::wiener_v_avx2(
-                        &inter,
-                        &mut out[plane],
-                        w,
-                        ch,
-                        &vfilter,
-                        inter1,
-                        (1i32 << bd) - 1,
-                        stride,
-                        cy as usize * stride,
-                        x as usize,
-                    );
-                }
-            } else {
-                for r in 0..ch {
-                    for c in 0..w {
-                        let mut sum = 0i32;
-                        for t in 0..7 {
-                            sum += vfilter[t] * inter[(r + t) * w + c];
-                        }
-                        let v = self.clip1(round2(sum, inter1));
-                        out[plane][(cy as usize + r) * stride + x as usize + c] = v as u16;
-                    }
-                }
-            }
-            cy = chunk_end;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sgrproj_filter(
-        &self,
-        curr: &Planes,
-        cdef: &Planes,
-        out: &mut Planes,
-        plane: usize,
-        x: i32,
-        y: i32,
-        w: usize,
-        h: usize,
-        idx: usize,
-        suby: usize,
-        plane_end_x: i32,
-        plane_end_y: i32,
-    ) {
-        let set = self.lr_sgr_set[plane][idx] as usize;
-        let w0 = self.lr_sgr_xqd[plane][idx][0];
-        let w1 = self.lr_sgr_xqd[plane][idx][1];
-        let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
-        let r0 = SGR_PARAMS[set][0];
-        let r1 = SGR_PARAMS[set][2];
-        let stride = self.plane_stride(plane);
-        let cend = y + h as i32;
-        let mut cy = y;
-        while cy < cend {
-            let luma_y = cy << suby;
-            let stripe_num = (luma_y + 8) / 64;
-            let stripe_start_y = (-8 + stripe_num * 64) >> suby;
-            let stripe_end_y = stripe_start_y + (64 >> suby) as i32 - 1;
-            let chunk_end = (stripe_end_y + 1).min(cend);
-            let ch = (chunk_end - cy) as usize;
-            let flt0 = self.sgr_box_filter(
-                curr, cdef, plane, x, cy, w, ch, set, 0, stripe_start_y, stripe_end_y,
-                plane_end_x, plane_end_y,
-            );
-            let flt1 = self.sgr_box_filter(
-                curr, cdef, plane, x, cy, w, ch, set, 1, stripe_start_y, stripe_end_y,
-                plane_end_x, plane_end_y,
-            );
-            for i in 0..ch {
-                for j in 0..w {
-                    let u = (cdef[plane][(cy as usize + i) * stride + x as usize + j] as i32)
-                        << SGRPROJ_RST_BITS;
-                    let mut v = w1 * u;
-                    v += if r0 != 0 { w0 * flt0[i * w + j] } else { w0 * u };
-                    v += if r1 != 0 { w2 * flt1[i * w + j] } else { w2 * u };
-                    let sv = round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
-                    out[plane][(cy as usize + i) * stride + x as usize + j] = self.clip1(sv) as u16;
-                }
-            }
-            cy = chunk_end;
-        }
-    }
-
-    /// AVX2 SGRProj box accumulation for one row band (interior columns).
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn sgr_accum_row_avx2(
-        acc_a: &mut [i32],
-        acc_b: &mut [i32],
-        src: &[u16],
-        row_off: usize,
-        x: i32,
-        w: usize,
-        aw: usize,
-        arow: usize,
-        r: i32,
-    ) {
-        use std::arch::x86_64::*;
-        let mut j = -1i32;
-        let j_end = w as i32;
-        while j + 8 <= j_end {
-            let aidx = arow + (j + 1) as usize;
-            let mut acca = _mm256_loadu_si256(acc_a.as_ptr().add(aidx) as *const __m256i);
-            let mut accb = _mm256_loadu_si256(acc_b.as_ptr().add(aidx) as *const __m256i);
-            for dx in -r..=r {
-                let ptr = src.as_ptr().add((row_off as i32 + x + j + dx) as usize);
-                let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr as *const __m128i));
-                accb = _mm256_add_epi32(accb, v);
-                acca = _mm256_add_epi32(acca, _mm256_mullo_epi32(v, v));
-            }
-            _mm256_storeu_si256(acc_a.as_mut_ptr().add(aidx) as *mut __m256i, acca);
-            _mm256_storeu_si256(acc_b.as_mut_ptr().add(aidx) as *mut __m256i, accb);
-            j += 8;
-        }
-        while j <= j_end {
-            let aidx = arow + (j + 1) as usize;
-            let base = row_off as i32 + x + j;
-            for dx in -r..=r {
-                let c = src[(base + dx) as usize] as i32;
-                acc_a[aidx] += c * c;
-                acc_b[aidx] += c;
-            }
-            j += 1;
-        }
-        let _ = aw;
-    }
-
-const SGR_A2_TABLE: [i32; 255] = {
-    let mut t = [0i32; 255];
-    let mut z = 0usize;
-    while z < 255 {
-        t[z] = if z == 0 {
-            1
-        } else {
-            ((((z as i64) << SGRPROJ_SGR_BITS) + (z as i64 / 2)) / (z as i64 + 1)) as i32
-        };
-        z += 1;
-    }
-    t
-};
-
-    /// Box filter process (section 7.17.3) for one SGRProj pass.
-    #[allow(clippy::too_many_arguments)]
-    fn sgr_box_filter(
-        &self,
-        curr: &Planes,
-        cdef: &Planes,
-        plane: usize,
-        x: i32,
-        y: i32,
-        w: usize,
-        h: usize,
-        set: usize,
-        pass: usize,
-        stripe_start_y: i32,
-        stripe_end_y: i32,
-        plane_end_x: i32,
-        plane_end_y: i32,
-    ) -> Vec<i32> {
-        let r = SGR_PARAMS[set][pass * 2];
-        if r == 0 {
-            return vec![0; w * h];
-        }
-        let eps = SGR_PARAMS[set][pass * 2 + 1] as i64;
-        let bd = self.bit_depth() as i64;
-        let n = (2 * r + 1) * (2 * r + 1);
-        let n_i = n as i64;
-        let n2e = n_i * n_i * eps;
-        let s = (((1i64 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e) as i64;
-        let aw = w + 2;
-        let mut a_arr = vec![0i32; aw * (h + 2)];
-        let mut b_arr = vec![0i32; aw * (h + 2)];
-        let one_over_n = ((1i64 << SGRPROJ_RECIP_BITS) + (n_i / 2)) / n_i;
-        let stride = self.plane_stride(plane);
-        let interior_x = x - 1 - r >= 0 && x + w as i32 + r <= plane_end_x;
-        // Phase 1: accumulate per-position sums of c and c*c over the box,
-        // hoisting the per-row source selection out of the tap loop.
-        for i in -1..=(h as i32) {
-            for dy in -r..=r {
-                let sy = (y + i + dy).clamp(0, plane_end_y);
-                let (src, row_off) = if sy < stripe_start_y {
-                    (&curr[plane], sy.max(stripe_start_y - 2) as usize * stride)
-                } else if sy > stripe_end_y {
-                    (&curr[plane], sy.min(stripe_end_y + 2) as usize * stride)
-                } else {
-                    (&cdef[plane], sy as usize * stride)
-                };
-                #[cfg(target_arch = "x86_64")]
-                let use_avx2_sgr = interior_x && is_x86_feature_detected!("avx2");
-                #[cfg(not(target_arch = "x86_64"))]
-                let use_avx2_sgr = false;
-                if use_avx2_sgr {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        Self::sgr_accum_row_avx2(
-                            &mut a_arr,
-                            &mut b_arr,
-                            src,
-                            row_off,
-                            x,
-                            w,
-                            aw,
-                            (i + 1) as usize * aw,
-                            r,
-                        );
-                    }
-                } else {
-                    for j in -1..=(w as i32) {
-                        let aidx = (i + 1) as usize * aw + (j + 1) as usize;
-                        if interior_x {
-                            let base = row_off as i32 + x + j;
-                            for dx in -r..=r {
-                                let c = src[(base + dx) as usize] as i32;
-                                a_arr[aidx] += c * c;
-                                b_arr[aidx] += c;
-                            }
-                        } else {
-                            for dx in -r..=r {
-                                let cx = (x + j + dx).clamp(0, plane_end_x) as usize;
-                                let c = src[row_off + cx] as i32;
-                                a_arr[aidx] += c * c;
-                                b_arr[aidx] += c;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Phase 2: per-position variance scaling (in place over phase 1 sums).
-        for i in -1..=(h as i32) {
-            for j in -1..=(w as i32) {
-                let aidx = (i + 1) as usize * aw + (j + 1) as usize;
-                let a = a_arr[aidx] as i64;
-                let b = b_arr[aidx] as i64;
-                let a_r = round2_i64(a, (2 * (bd - 8)) as u32);
-                let d = round2_i64(b, (bd - 8) as u32);
-                let p = (a_r * n_i - d * d).max(0);
-                let z = round2_i64(p * s, SGRPROJ_MTABLE_BITS);
-                let a2 = if z >= 255 {
-                    256
-                } else {
-                    Self::SGR_A2_TABLE[z as usize] as i64
-                };
-                let b2 = ((1i64 << SGRPROJ_SGR_BITS) - a2) * b * one_over_n;
-                a_arr[aidx] = a2 as i32;
-                b_arr[aidx] = round2_i64(b2, SGRPROJ_RECIP_BITS) as i32;
-            }
-        }
-        let stride = self.plane_stride(plane);
-        let mut f = vec![0i32; w * h];
-        for i in 0..h as i32 {
-            let shift: u32 = if pass == 0 && (i & 1) != 0 { 4 } else { 5 };
-            for j in 0..w as i32 {
-                let (mut a, mut b) = (0i64, 0i64);
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let weight: i64 = if pass == 0 {
-                            if (i + dy) & 1 != 0 {
-                                if dx == 0 { 6 } else { 5 }
-                            } else {
-                                0
-                            }
-                        } else if dx == 0 || dy == 0 {
-                            4
-                        } else {
-                            3
-                        };
-                        let aidx = (i + dy + 1) as usize * aw + (j + dx + 1) as usize;
-                        a += weight * a_arr[aidx] as i64;
-                        b += weight * b_arr[aidx] as i64;
-                    }
-                }
-                let center = cdef[plane][(y + i) as usize * stride + (x + j) as usize] as i64;
-                let v = a * center + b;
-                f[(i as usize) * w + j as usize] =
-                    round2_i64(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS) as i32;
-            }
-        }
-        f
     }
 
     /// Film grain synthesis (section 7.18), applied on the reconstructed
