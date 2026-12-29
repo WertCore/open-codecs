@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 description = "Dependency-free HEIF/HEIC still-image reader and PNG writer"
 
+[features]
+default = ["av1"]
+# AV1 (AVIF) items. Without it only the HEVC decoder is linked.
+av1 = ["dep:oc-av1"]
+
 [dependencies]
-oc-av1 = { path = "../oc-av1" }
+oc-av1 = { path = "../oc-av1", optional = true }
 oc-hevc = { path = "../oc-hevc" }
 oc-mp4 = { path = "../oc-mp4" }
 

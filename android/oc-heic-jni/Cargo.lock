@@ -7,6 +7,10 @@ name = "oc-av1"
 version = "0.1.0"
 
 [[package]]
+name = "oc-bitstream"
+version = "0.1.0"
+
+[[package]]
 name = "oc-heic-jni"
 version = "0.1.0"
 dependencies = [
@@ -25,10 +29,13 @@ dependencies = [
 [[package]]
 name = "oc-hevc"
 version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+]
 
 [[package]]
 name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
- "oc-hevc",
+ "oc-bitstream",
 ]
