@@ -107,6 +107,7 @@ rejected.
 ## Layout
 
 ```
+crates/oc-bitstream shared by the codecs: NAL framing, emulation prevention, bit I/O
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
@@ -141,6 +142,7 @@ a unit test. Non-x86_64 targets forbid `unsafe` outright.
 The codec engines are pure Rust and know nothing about Windows:
 
 ```
+crates/oc-bitstream bit-level mechanism used by more than one codec
 crates/oc-hevc, crates/oc-mp4 pure decoders/demuxer, no platform code
 crates/oc-media the contract: Frame, Plane, Config, Codec, Decoder
                 and CodecInfo (stable uid, FOURCCs, extensions)
@@ -150,10 +152,32 @@ crates/oc-dshow DirectShow integration: walks oc_codecs::all()
 install.ps1 shell registration: walks `occodecs --json`
 ```
 
+Dependencies point one way: shared crates, then codecs, then containers and
+the registry. A codec crate never depends on another codec. Code moves into a
+shared crate when two codecs need exactly the same behaviour, and only the
+mechanism moves: NAL unit types, contexts, code tables and filters stay with
+the codec whose specification defines them. HEVC, VVC, the HEVC encoder and
+the MP4 demuxer use `oc-bitstream`; `oc-avc`, `oc-av1`, `oc-vp8`, `oc-vp9` and
+the audio codecs still carry their own bit readers.
+
+To link only what a program needs, there are two routes. Name the codec
+(`oc_codecs::hevc::HEVC`, or `oc-hevc` itself), as the single-codec tools do.
+Or, for anything that walks the registry, choose its contents with features,
+one per codec and all on by default:
+
+```
+oc-codecs = { path = "...", default-features = false, features = ["hevc"] }
+cargo build --release -p oc-mft --no-default-features --features hevc
+```
+
+`oc-heif` has an `av1` feature for AVIF items; without it, it links only
+`oc-hevc`. `crates/oc-codecs/tests/isolation.rs` asks cargo for the dependency
+tree of each such build and fails if another codec appears in it.
+
 Adding a codec is one adapter plus one line: write the decoder crate, add a
 module under `crates/oc-codecs/src` that implements `oc_media::Codec` (choose a
-stable uid, the FOURCCs it accepts and the extensions it claims), append it to
-`ALL`, and run the tests. The DirectShow filter derives its class id from the
+stable uid, the FOURCCs it accepts and the extensions it claims), give it a
+feature, append it to `ALL`, and run the tests. The DirectShow filter derives its class id from the
 uid and its input subtypes from the FOURCC list, and `install.ps1` creates the
 shell associations from the extension list, so neither the filter nor the
 installer needs editing for a new codec.
