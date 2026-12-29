@@ -130,6 +130,17 @@ Test-Exact 'fakeint' $mandel 320 240 20 "$b`:fake-interlaced=1"
 Test-Exact 'fakeint_cavlc' $mandel 320 240 20 "cabac=0:$b`:fake-interlaced=1"
 Test-Exact 'gray' $testsrc 64 64 6 'bframes=2' '' 'gray'
 
+# SPS switch: two streams with different log2_max_frame_num/POC widths
+# back to back. The second IDR must reset frame_num/POC wrap state and
+# flush the first stream's pictures in order.
+foreach ($pair in @(@('opengop', 'longwrap'), @('longwrap', 'opengop'))) {
+  $name = 'switch_{0}_{1}' -f $pair[0], $pair[1]
+  $ann = Join-Path $mk ($name + '.264')
+  $parts = $pair | ForEach-Object { [System.IO.File]::ReadAllBytes((Join-Path $mk ($_ + '.264'))) }
+  [System.IO.File]::WriteAllBytes($ann, [byte[]]($parts[0] + $parts[1]))
+  Compare-Stream $name $ann 320 240 'yuv420p'
+}
+
 # Committed I_PCM streams (hand-built; libx264 never emits I_PCM).
 Compare-Stream 'pcm_cavlc' (Join-Path $data 'pcm_cavlc.264') 48 32 'yuv420p'
 Compare-Stream 'pcm_cabac' (Join-Path $data 'pcm_cabac.264') 48 16 'yuv420p'
