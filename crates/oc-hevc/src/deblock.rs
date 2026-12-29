@@ -23,24 +23,12 @@ const BETA_TABLE: [i32; 52] = [
 const CHROMA_QP_420: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37];
 
 pub struct Params {
-    /// Twice the slice beta offset.
-    pub beta_offset: i32,
-    /// Twice the slice tc offset.
-    pub tc_offset: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
-    /// Whether the loop filter may cross a slice boundary.
-    pub filter_across_slices: bool,
-    /// Whether the loop filter may cross a tile boundary.  `None` means the
-    /// picture has no tiles.
-    pub filter_across_tiles: Option<bool>,
-    /// Coded width and height in coding tree blocks, used with the tile
-    /// boundaries to decide which edges lie between tiles.
-    pub width_ctb: usize,
-    pub height_ctb: usize,
-    /// Tile column and row boundaries in coding tree blocks, excluding zero.
-    pub tile_columns: Vec<usize>,
-    pub tile_rows: Vec<usize>,
+    /// Per slice parameters, indexed by the slice id of a cell.
+    pub slices: Vec<crate::picture::SliceParams>,
+    /// Whether the loop filter may cross a tile boundary.
+    pub filter_across_tiles: bool,
     /// Chroma subsampling factors, which set the chroma edge grid.
     pub sub_w: usize,
     pub sub_h: usize,
@@ -51,25 +39,8 @@ pub struct Params {
     pub pcm_loop_filter_disabled: bool,
 }
 
-impl Params {
-    /// Whether the edge leaving cell `(x4, y4)` separates two tiles, when the
-    /// picture filters may not cross tile boundaries.
-    fn split_by_tile(&self, x4: usize, y4: usize, vertical: bool) -> bool {
-        match self.filter_across_tiles {
-            // Tiles are disabled, or filtering across them is allowed.
-            None | Some(true) => false,
-            Some(false) => {
-                if vertical {
-                    let x = x4; // Edge position in CTB units.
-                    self.tile_columns.iter().any(|&c| c == x)
-                } else {
-                    let y = y4;
-                    self.tile_rows.iter().any(|&r| r == y)
-                }
-            }
-        }
-    }
-}
+/// Stands for "no reference picture"; -1 is a valid picture order count.
+const NO_POC: i32 = i32::MIN;
 
 fn trace() -> bool {
     crate::trace::enabled("OC_DBTRACE")
@@ -128,37 +99,29 @@ fn prediction_edge(info: &crate::picture::PicInfo, i: usize, vertical: bool) -> 
 /// Tells whether an 8 sample grid edge is filtered at all: an edge takes part
 /// in the process only when it is a transform block or a prediction block
 /// boundary (H.265 8.7.2.3).
-fn edge_marked(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: bool) -> bool {
-    let info = &pic.info;
-    // H.265 8.7.2 applies the loop filter across every edge of the picture
-    // unless the slice or the tile layout forbids it. Both exclusions drop
-    // the edge before any boundary strength is derived.
-    if p.split_by_tile((curr % info.width4) * 4, (curr / info.width4) * 4, vertical) {
-        return false;
-    }
-    if info.tu_id[curr] != info.tu_id[other] {
-        return true;
-    }
-    prediction_edge(info, curr, vertical)
+fn edge_marked(info: &crate::picture::PicInfo, curr: usize, other: usize, vertical: bool) -> bool {
+    info.tu_id[curr] != info.tu_id[other] || prediction_edge(info, curr, vertical)
 }
 
 /// Boundary strength of the edge between two neighbouring 4x4 cells
 /// (H.265 8.7.2.3). `curr` is the block on the q side, `other` the p side.
 fn edge_bs(
-    pic: &Picture,
     info: &crate::picture::PicInfo,
     p: &Params,
     curr: usize,
     other: usize,
     vertical: bool,
 ) -> u8 {
-    // H.265 8.7.2: when either slice disables filtering across its boundary,
-    // every edge between the two slices is left untouched.  Comparing the
-    // per cell slice id covers the whole boundary, not just its CTB corner.
-    if !p.filter_across_slices && info.slice_id[curr] != info.slice_id[other] {
+    // The parameters of an edge come from the slice of the coding block whose
+    // left or top edge it is, which is the q side (8.7.2.3).
+    let Some(slice) = p.slices.get(info.slice_id[curr] as usize) else {
         return 0;
-    }
-    if !edge_marked(pic, p, curr, other, vertical) {
+    };
+    if !slice.deblock
+        || (!slice.filter_across && info.slice_id[curr] != info.slice_id[other])
+        || (!p.filter_across_tiles && info.tile_id[curr] != info.tile_id[other])
+        || !edge_marked(info, curr, other, vertical)
+    {
         return 0;
     }
     let intra = |i: usize| matches!(info.pred_mode[i], PRED_INTRA | PRED_PCM);
@@ -173,10 +136,11 @@ fn edge_bs(
     // Reference pictures are compared by picture order count.
     let ref_poc = |i: usize, l: usize| -> i32 {
         if info.pred_flag[i] & (1 << l) == 0 {
-            return -1;
+            return NO_POC;
         }
         let idx = info.ref_idx[i][l].max(0) as usize;
-        *pic.ref_poc[l].get(idx).unwrap_or(&-1)
+        let slice = p.slices.get(info.slice_id[i] as usize);
+        slice.and_then(|slice| slice.ref_poc[l].get(idx)).copied().unwrap_or(NO_POC)
     };
     let (p0, p1) = (ref_poc(other, 0), ref_poc(other, 1));
     let (q0, q1) = (ref_poc(curr, 0), ref_poc(curr, 1));
@@ -215,7 +179,6 @@ fn edge_bs(
 /// (x4, y4) owns the edge on its left in `vertical` and the edge above it in
 /// `horizontal`.
 fn boundary_strengths(
-    pic: &Picture,
     info: &crate::picture::PicInfo,
     p: &Params,
 ) -> (Vec<u8>, Vec<u8>) {
@@ -226,10 +189,10 @@ fn boundary_strengths(
         for x4 in 0..w4 {
             let i = y4 * w4 + x4;
             if x4 > 0 && x4 % 2 == 0 {
-                vertical[i] = edge_bs(pic, info, p, i, i - 1, true);
+                vertical[i] = edge_bs(info, p, i, i - 1, true);
             }
             if y4 > 0 && y4 % 2 == 0 {
-                horizontal[i] = edge_bs(pic, info, p, i, i - w4, false);
+                horizontal[i] = edge_bs(info, p, i, i - w4, false);
             }
         }
     }
@@ -581,12 +544,13 @@ fn luma_edge(
     let (px, py) = if vertical { (x - 1, y) } else { (x, y - 1) };
     let qp = (qp_at(px, py) + qp_at(x, y) + 1) >> 1;
     let bs = bs as i32;
+    let slice = &p.slices[info.slice_id[(y / 4) * w4 + x / 4] as usize];
     Edge {
         c: 0,
         x,
         y,
-        beta: BETA_TABLE[clip(qp + p.beta_offset, 0, 51) as usize] * scale,
-        tc: TC_TABLE[clip(qp + 2 * (bs - 1) + p.tc_offset, 0, 53) as usize] * scale,
+        beta: BETA_TABLE[clip(qp + slice.beta_offset, 0, 51) as usize] * scale,
+        tc: TC_TABLE[clip(qp + 2 * (bs - 1) + slice.tc_offset, 0, 53) as usize] * scale,
         filter_p: !byp(px, py) && !(p.pcm_loop_filter_disabled && pcm(px, py)),
         filter_q: !byp(x, y) && !(p.pcm_loop_filter_disabled && pcm(x, y)),
     }
@@ -616,12 +580,13 @@ fn chroma_edge(
     } else {
         clip(qp + off, 0, 51)
     };
+    let slice = &p.slices[info.slice_id[(y / 4) * w4 + x / 4] as usize];
     Edge {
         c,
         x,
         y,
         beta: 0,
-        tc: TC_TABLE[clip(qpc + 2 + p.tc_offset, 0, 53) as usize] * scale,
+        tc: TC_TABLE[clip(qpc + 2 + slice.tc_offset, 0, 53) as usize] * scale,
         filter_p: !byp(px, py) && !(p.pcm_loop_filter_disabled && pcm(px, py)),
         filter_q: !byp(x, y) && !(p.pcm_loop_filter_disabled && pcm(x, y)),
     }
@@ -757,7 +722,7 @@ pub fn filter(pic: &mut Picture, p: &Params) {
     if trace() {
         eprintln!("PIC {}", pic.poc);
     }
-    let (bs_v, bs_h) = boundary_strengths(pic, &pic.info, p);
+    let (bs_v, bs_h) = boundary_strengths(&pic.info, p);
     let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
     let max = (1i32 << pic.bit_depth) - 1;
     let workers = std::thread::available_parallelism()
@@ -791,7 +756,7 @@ pub fn filter(pic: &mut Picture, p: &Params) {
 /// threaded: separate-plane pictures are rare and correctness of the
 /// per-plane boundary strengths matters more than the threading here.
 pub fn filter_plane(pic: &mut Picture, p: &Params, c: usize, info: &crate::picture::PicInfo) {
-    let (bs_v, bs_h) = boundary_strengths(pic, info, p);
+    let (bs_v, bs_h) = boundary_strengths(info, p);
     let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
     let max = (1i32 << pic.bit_depth) - 1;
     let band = Band {

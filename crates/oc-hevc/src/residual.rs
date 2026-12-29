@@ -259,6 +259,9 @@ fn abs_level_remaining(cabac: &mut CabacDecoder, rice: u32) -> Result<i32> {
     } else {
         let pm3 = prefix - 3;
         let k = pm3 + rice;
+        if k > 28 {
+            return Err(Error::Cabac("coefficient level out of range"));
+        }
         let suffix = if k > 0 { cabac.read_bypass_bits(k) } else { 0 };
         (((1u32 << pm3) + 2) << rice) + suffix
     };
@@ -275,10 +278,20 @@ pub struct Residual {
     pub transform_skip: bool,
     /// True when no coefficient was coded, so no transform has to run.
     pub empty: bool,
+    /// Residual DPCM and its direction, if used (8.6.8).
+    pub rdpcm: Option<Rdpcm>,
+}
+
+/// Direction in which residual DPCM accumulates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rdpcm {
+    Horizontal,
+    Vertical,
 }
 
 /// Decodes one transform block. qp is the already derived quantisation
 /// parameter of this component, including the bit depth offset, and
+/// `intra_mode` the prediction mode of an intra block, None for inter, and
 /// `scaling` the scaling factors of this block in raster order when the
 /// stream uses scaling lists.
 #[allow(clippy::too_many_arguments)]
@@ -292,6 +305,7 @@ pub fn decode(
     scan: u8,
     qp: i32,
     transquant_bypass: bool,
+    intra_mode: Option<u8>,
     scaling: Option<&[u8]>,
     coeffs: &mut [i32; 1024],
 ) -> Result<Residual> {
@@ -308,6 +322,32 @@ pub fn decode(
         let ctx = TRANSFORM_SKIP + if cidx == 0 { 0 } else { 1 };
         transform_skip = rc(cabac, models, ctx) != 0;
     }
+
+    // Scaling lists apply to skipped transforms of 4x4 only (8.6.4.2).
+    let scaling = scaling.filter(|_| !transform_skip || log2_size == 2);
+
+    // Residual DPCM: signalled for inter blocks, implied by a purely
+    // horizontal or vertical prediction for intra ones (7.3.8.11).
+    let untransformed = transform_skip || transquant_bypass;
+    let rdpcm = match intra_mode {
+        None if untransformed && sps.explicit_rdpcm => {
+            let c = (cidx != 0) as usize;
+            if rc(cabac, models, RDPCM + c) == 0 {
+                None
+            } else if rc(cabac, models, RDPCM_DIR + c) != 0 {
+                Some(Rdpcm::Vertical)
+            } else {
+                Some(Rdpcm::Horizontal)
+            }
+        }
+        Some(10) if untransformed && sps.implicit_rdpcm => Some(Rdpcm::Horizontal),
+        Some(26) if untransformed && sps.implicit_rdpcm => Some(Rdpcm::Vertical),
+        _ => None,
+    };
+    // One context for every sig_coeff_flag of the block (9.3.4.2.5).
+    let single_sig_ctx = (sps.transform_skip_context && untransformed)
+        .then_some(SIG_COEFF + if cidx == 0 { 42 } else { 43 });
+    let rice_stat = RICE_STAT + if cidx == 0 { 2 } else { 0 } + untransformed as usize;
 
     // Last significant coefficient position, split into a prefix and a
     // bypass coded suffix.
@@ -468,7 +508,8 @@ pub fn decode(
             let base = row * 16;
             let mut pos = n_end as usize;
             while pos > 0 {
-                let ctx = SIG_COEFF + map[base + pos] as usize + cg_offset;
+                let ctx = single_sig_ctx
+                    .unwrap_or(SIG_COEFF + map[base + pos] as usize + cg_offset);
                 if rc(cabac, models, ctx) != 0 {
                     positions[nb] = pos;
                     nb += 1;
@@ -488,7 +529,7 @@ pub fn decode(
                 } else {
                     2 + cg_offset
                 };
-                let ctx = SIG_COEFF + dc_offset;
+                let ctx = single_sig_ctx.unwrap_or(SIG_COEFF + dc_offset);
                 if rc(cabac, models, ctx) != 0 {
                     positions[nb] = 0;
                     nb += 1;
@@ -529,14 +570,45 @@ pub fn decode(
 
         let last_nz = positions[0];
         let first_nz = positions[nb - 1];
-        // H.265 7.3.8.11: with cu_transquant_bypass_flag no sign is hidden.
+        // H.265 7.3.8.11: no sign is hidden in lossless blocks or in ones
+        // with residual DPCM.
         let sign_hidden = pps.sign_data_hiding
             && !transquant_bypass
+            && rdpcm.is_none()
             && last_nz as i32 - first_nz as i32 >= 4;
         let sign_count = if sign_hidden { nb - 1 } else { nb };
+        if sps.cabac_bypass_alignment {
+            // Only when a coeff_abs_level_remaining follows (escapeDataPresent).
+            let mut levels = gt1[..nb.min(8)].iter().enumerate();
+            if nb > 8 || levels.any(|(m, &f)| f == if Some(m) == first_gt1 { 2 } else { 1 }) {
+                cabac.align_bypass();
+            }
+        }
         let signs = cabac.read_bypass_bits(sign_count as u32);
 
-        let mut rice = 0u32;
+        // The rice parameter starts from zero and stays below five, or starts
+        // from statistics of earlier blocks and is not limited (9.3.3.11).
+        let (mut rice, rice_max) = if sps.persistent_rice {
+            (models[rice_stat].state as u32 / 4, u32::MAX)
+        } else {
+            (0, 4)
+        };
+        let mut update_stat = sps.persistent_rice;
+        let mut remaining =
+            |cabac: &mut CabacDecoder, models: &mut [ContextModel], rice: u32| -> Result<i32> {
+                let value = abs_level_remaining(cabac, rice)?;
+                if update_stat {
+                    // The first one of each sub-block adapts the statistics.
+                    update_stat = false;
+                    let stat = &mut models[rice_stat].state;
+                    if value >= 3 << (*stat / 4) {
+                        *stat += 1;
+                    } else if 2 * value < 1 << (*stat / 4) && *stat > 0 {
+                        *stat -= 1;
+                    }
+                }
+                Ok(value)
+            };
         let mut sum_abs = 0i32;
         let order_cg = &order[i * 16..i * 16 + 16];
         // Common case: an ordinary transform block without a scaling list.
@@ -551,15 +623,15 @@ pub fn decode(
                         level = 1 + gt1[m & 7] as i32;
                         let escape = if Some(m) == first_gt1 { 3 } else { 2 };
                         if level == escape {
-                            level += abs_level_remaining(cabac, rice)?;
+                            level += remaining(cabac, models, rice)?;
                             if level > (3 << rice) {
-                                rice = (rice + 1).min(4);
+                                rice = (rice + 1).min(rice_max);
                             }
                         }
                     } else {
-                        level = 1 + abs_level_remaining(cabac, rice)?;
+                        level = 1 + remaining(cabac, models, rice)?;
                         if level > (3 << rice) {
-                            rice = (rice + 1).min(4);
+                            rice = (rice + 1).min(rice_max);
                         }
                     }
                     if sign_hidden {
@@ -587,15 +659,15 @@ pub fn decode(
                 level = 1 + gt1[m & 7] as i32;
                 let escape = if Some(m) == first_gt1 { 3 } else { 2 };
                 if level == escape {
-                    level += abs_level_remaining(cabac, rice)?;
+                    level += remaining(cabac, models, rice)?;
                     if level > (3 << rice) {
-                        rice = (rice + 1).min(4);
+                        rice = (rice + 1).min(rice_max);
                     }
                 }
             } else {
-                level = 1 + abs_level_remaining(cabac, rice)?;
+                level = 1 + remaining(cabac, models, rice)?;
                 if level > (3 << rice) {
-                    rice = (rice + 1).min(4);
+                    rice = (rice + 1).min(rice_max);
                 }
             }
             if sign_hidden {
@@ -626,6 +698,7 @@ pub fn decode(
     Ok(Residual {
         transform_skip,
         empty: !any,
+        rdpcm,
     })
 }
 #[cfg(test)]
