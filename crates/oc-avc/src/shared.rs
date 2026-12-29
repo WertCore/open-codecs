@@ -8,12 +8,17 @@
 //! that published prefix, which is never written again. Readers and
 //! the writer therefore never touch the same bytes concurrently, and no
 //! reference to unpublished memory is ever formed.
+//!
+//! A picture that fails keeps the rows it had published and never
+//! publishes more: a reader waiting for any other row gets an error, not
+//! samples nobody decoded. Frames inferred for a `frame_num` gap are
+//! pictures that failed before their first row, so they need no storage.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
-use crate::error::Error;
+use crate::error::{Error, Result};
 use crate::mbinfo::MbInfo;
 use crate::picture::{Picture, PlaneRef};
 
@@ -34,12 +39,15 @@ pub struct SharedPicture {
     pub chroma_format_idc: u32,
     pic: UnsafeCell<Picture>,
     planes: [Raw; 3],
-    /// Published luma / chroma lines.
+    /// Published luma / chroma lines. Final once `done` is set.
     luma_lines: AtomicUsize,
     chroma_lines: AtomicUsize,
+    /// Decoding has ended, successfully or not.
     done: AtomicBool,
     /// Macroblock info, published a macroblock row at a time like the
-    /// samples; `info_ptr` points into `infos`, which is never resized.
+    /// samples. `info_ptr` points into the allocation of `infos`, which
+    /// is never resized; its entries are initialised by publishing, so
+    /// the vector's own length stays 0 for a pending picture.
     #[allow(dead_code)] // owns the storage `info_ptr` points into
     infos: UnsafeCell<Vec<MbInfo>>,
     info_ptr: *mut MbInfo,
@@ -71,12 +79,14 @@ unsafe impl Send for SharedPicture {}
 unsafe impl Sync for SharedPicture {}
 
 impl SharedPicture {
+    /// `lines` and `info_rows` of `pic` and `infos` are already final.
     fn build(
         mut pic: Picture,
         lines: (usize, usize),
         done: bool,
         mut infos: Vec<MbInfo>,
         info_rows: usize,
+        error: Option<Error>,
     ) -> SharedPicture {
         let raw = |p: &mut crate::picture::Plane| Raw {
             ptr: p.data.as_mut_ptr(),
@@ -85,9 +95,7 @@ impl SharedPicture {
         };
         let planes = [raw(&mut pic.y), raw(&mut pic.u), raw(&mut pic.v)];
         let width_mbs = pic.width / 16;
-        // `info` indexes every macroblock of the picture, so the storage
-        // always covers them all (inferred frames come without info).
-        infos.resize(width_mbs * (pic.height / 16), MbInfo::default());
+        assert!(infos.len() >= info_rows * width_mbs);
         let info_ptr = infos.as_mut_ptr();
         SharedPicture {
             id: pic.id,
@@ -103,7 +111,7 @@ impl SharedPicture {
             info_ptr,
             width_mbs,
             info_rows: AtomicUsize::new(info_rows),
-            error: Mutex::new(None),
+            error: Mutex::new(error),
             lock: Mutex::new(()),
             cv: Condvar::new(),
         }
@@ -114,8 +122,52 @@ impl SharedPicture {
     pub fn complete(mut pic: Picture) -> SharedPicture {
         let infos = std::mem::take(&mut pic.mb_infos);
         let lines = (pic.y.height, pic.u.height);
-        let rows = pic.height / 16;
-        Self::build(pic, lines, true, infos, rows)
+        let mbs = (pic.width / 16) * (pic.height / 16);
+        let rows = if infos.len() >= mbs {
+            pic.height / 16
+        } else {
+            0
+        };
+        Self::build(pic, lines, true, infos, rows, None)
+    }
+
+    /// A picture whose decoding failed with `error` after `lines` luma /
+    /// chroma lines and `info_rows` macroblock rows were final.
+    pub fn failed(
+        mut pic: Picture,
+        lines: (usize, usize),
+        info_rows: usize,
+        error: Error,
+    ) -> SharedPicture {
+        let infos = std::mem::take(&mut pic.mb_infos);
+        Self::build(pic, lines, true, infos, info_rows, Some(error))
+    }
+
+    /// A "non-existing" frame inferred for a gap in frame_num (8.2.5.2):
+    /// it takes part in reference marking and list construction, but no
+    /// conforming stream predicts from it, so it holds no samples and
+    /// predicting from it is an error.
+    pub fn non_existing(
+        id: i32,
+        width: usize,
+        height: usize,
+        chroma_format_idc: u32,
+    ) -> SharedPicture {
+        let (sub_w, sub_h) = Picture::subsampling(chroma_format_idc);
+        let mut pic = Picture::new(0, 0, 0, 0, 8, chroma_format_idc);
+        pic.id = id;
+        let mut s = Self::build(pic, (0, 0), true, Vec::new(), 0, None);
+        // The geometry is the real one, so waiting for any row reports
+        // that it is missing; no line is ever published from the empty
+        // storage.
+        (s.width, s.height, s.width_mbs) = (width, height, width / 16);
+        (s.planes[0].width, s.planes[0].height) = (width, height);
+        if chroma_format_idc != 0 {
+            for p in &mut s.planes[1..] {
+                (p.width, p.height) = (width.div_ceil(sub_w), height.div_ceil(sub_h));
+            }
+        }
+        s
     }
 
     /// An empty picture of the given geometry, filled by `publish`.
@@ -133,7 +185,7 @@ impl SharedPicture {
         pic.crop_top = template.crop_top;
         pic.id = template.id;
         let mbs = (template.width / 16) * (template.height / 16);
-        Self::build(pic, (0, 0), false, vec![MbInfo::default(); mbs], 0)
+        Self::build(pic, (0, 0), false, Vec::with_capacity(mbs), 0, None)
     }
 
     fn copy_lines(&self, src: &Picture, from: (usize, usize), to: (usize, usize)) {
@@ -209,54 +261,75 @@ impl SharedPicture {
         self.cv.notify_all();
     }
 
-    /// Publish the whole picture, its macroblock info and the decoding
-    /// outcome; waiting readers are released even after an error.
-    pub fn finish(&self, src: Option<&Picture>, infos: Vec<MbInfo>, error: Option<Error>) {
-        if let Some(src) = src {
-            self.publish(src, usize::MAX, usize::MAX);
-        }
-        self.publish_infos(&infos, usize::MAX);
-        if let Some(e) = error {
-            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-        }
-        self.luma_lines
-            .store(self.planes[0].height, Ordering::Release);
-        self.chroma_lines
-            .store(self.planes[1].height, Ordering::Release);
-        self.info_rows.store(
-            if self.width_mbs == 0 {
-                0
-            } else {
-                self.height / 16
-            },
-            Ordering::Release,
-        );
+    /// Publish the whole, successfully decoded picture.
+    pub fn finish(&self, src: &Picture, infos: &[MbInfo]) {
+        self.publish(src, usize::MAX, usize::MAX);
+        self.publish_infos(infos, usize::MAX);
+        self.end();
+    }
+
+    /// Decoding failed. Rows published so far stay valid; everyone
+    /// waiting for another one is released with an error.
+    pub fn fail(&self, error: Error) {
+        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        self.end();
+    }
+
+    fn end(&self) {
         self.done.store(true, Ordering::Release);
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
-    fn ready(&self, luma: usize, chroma: usize) -> bool {
-        self.done.load(Ordering::Acquire)
-            || (self.luma_lines.load(Ordering::Acquire) >= luma
-                && self.chroma_lines.load(Ordering::Acquire) >= chroma)
+    /// Block until `ready()` holds, or fail if decoding ends without it.
+    #[inline]
+    fn wait_for(&self, ready: impl Fn() -> bool) -> Result<()> {
+        if ready() {
+            return Ok(());
+        }
+        self.wait_slow(&ready)
     }
 
-    /// Block until `luma` luma and `chroma` chroma lines are published.
-    pub fn wait(&self, luma: usize, chroma: usize) {
-        let luma = luma.min(self.planes[0].height);
-        let chroma = chroma.min(self.planes[1].height);
-        if self.ready(luma, chroma) {
-            return;
-        }
+    #[cold]
+    #[inline(never)]
+    fn wait_slow(&self, ready: &dyn Fn() -> bool) -> Result<()> {
+        // `done` is read before `ready`: the published counts are final
+        // once it is set, so a row missing then never arrives.
+        let check = || {
+            let done = self.done.load(Ordering::Acquire);
+            if ready() {
+                Some(Ok(()))
+            } else if done {
+                Some(Err(Error::Invalid(
+                    "prediction from a picture that is missing or failed to decode",
+                )))
+            } else {
+                None
+            }
+        };
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.ready(luma, chroma) {
+        loop {
+            if let Some(r) = check() {
+                return r;
+            }
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 
+    /// Block until `luma` luma and `chroma` chroma lines are published
+    /// (at most the plane's height). Fails if decoding ended before.
+    #[inline]
+    pub fn wait(&self, luma: usize, chroma: usize) -> Result<()> {
+        let luma = luma.min(self.planes[0].height);
+        let chroma = chroma.min(self.planes[1].height);
+        self.wait_for(|| {
+            self.luma_lines.load(Ordering::Acquire) >= luma
+                && self.chroma_lines.load(Ordering::Acquire) >= chroma
+        })
+    }
+
+    /// Block until decoding has ended, successfully or not.
     pub fn wait_done(&self) {
-        self.wait(usize::MAX, usize::MAX);
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         while !self.done.load(Ordering::Acquire) {
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -274,7 +347,7 @@ impl SharedPicture {
         let n = lines.load(Ordering::Acquire).min(r.height);
         // SAFETY: lines 0..n were written before the release store that
         // the acquire load above observed, and are never written again.
-        let data = if r.width == 0 {
+        let data = if r.width == 0 || n == 0 {
             &[][..]
         } else {
             unsafe { std::slice::from_raw_parts(r.ptr, n * r.width) }
@@ -287,24 +360,17 @@ impl SharedPicture {
     }
 
     /// Macroblock info of macroblock `addr`, once its row is published.
-    pub fn info(&self, addr: usize) -> Option<&MbInfo> {
+    /// Fails if decoding ended before that row.
+    pub fn info(&self, addr: usize) -> Result<&MbInfo> {
         let w = self.width_mbs;
-        let total = if w == 0 { 0 } else { self.height / 16 };
-        if addr >= w * total {
-            return None;
+        if addr >= w * (self.height / 16) {
+            return Err(Error::Invalid("collocated picture size mismatch"));
         }
         let row = addr / w;
-        let ready =
-            || self.done.load(Ordering::Acquire) || self.info_rows.load(Ordering::Acquire) > row;
-        if !ready() {
-            let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !ready() {
-                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-        // SAFETY: entry `addr` lies in a published row (or the picture is
-        // finished) and is never written again.
-        Some(unsafe { &*self.info_ptr.add(addr) })
+        self.wait_for(|| self.info_rows.load(Ordering::Acquire) > row)?;
+        // SAFETY: entry `addr` lies in a published row, so it was written
+        // before the count was released and is never written again.
+        Ok(unsafe { &*self.info_ptr.add(addr) })
     }
 
     /// The decoding error, reported once.
@@ -322,5 +388,62 @@ impl SharedPicture {
     /// Take the finished picture out.
     pub fn into_picture(self) -> Picture {
         self.pic.into_inner()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn filled(v: u8) -> Picture {
+        let mut p = Picture::new(16, 32, 16, 32, 8, 1);
+        p.y.data.fill(v);
+        p
+    }
+
+    #[test]
+    fn failure_releases_waiters_with_an_error() {
+        let src = filled(7);
+        let pic = Arc::new(SharedPicture::pending(&src));
+        pic.publish(&src, 13, 7);
+        let reader = {
+            let pic = pic.clone();
+            std::thread::spawn(move || pic.wait(14, 7))
+        };
+        let info_reader = {
+            let pic = pic.clone();
+            std::thread::spawn(move || pic.info(0).map(|_| ()))
+        };
+        pic.fail(Error::Invalid("damaged"));
+        assert!(reader.join().unwrap().is_err());
+        assert!(info_reader.join().unwrap().is_err());
+        // What was final before the failure stays readable, and nothing
+        // else becomes visible.
+        assert!(pic.wait(13, 7).is_ok());
+        assert_eq!(pic.plane(0).data, &[7u8; 13 * 16][..]);
+        assert_eq!(pic.take_error(), Some(Error::Invalid("damaged")));
+    }
+
+    #[test]
+    fn finish_publishes_everything() {
+        let src = filled(9);
+        let pic = SharedPicture::pending(&src);
+        pic.finish(&src, &[MbInfo::default(); 2]);
+        assert!(pic.wait(usize::MAX, usize::MAX).is_ok());
+        assert_eq!(pic.plane(0).data.len(), 16 * 32);
+        assert!(pic.info(1).is_ok());
+        assert!(pic.info(2).is_err());
+        assert_eq!(pic.take_error(), None);
+    }
+
+    #[test]
+    fn non_existing_frames_have_geometry_but_no_samples() {
+        let pic = SharedPicture::non_existing(3, 16, 32, 1);
+        assert_eq!((pic.width, pic.height), (16, 32));
+        assert!(pic.wait(1, 0).is_err());
+        assert!(pic.wait(0, 1).is_err());
+        assert!(pic.info(0).is_err());
+        assert!(pic.plane(0).data.is_empty());
     }
 }

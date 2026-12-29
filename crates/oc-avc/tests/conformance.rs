@@ -63,6 +63,7 @@ fn decode_with(name: &str, threads: usize) -> (usize, u64) {
         }
     }
     for p in dec.flush() {
+        let p = p.unwrap_or_else(|e| panic!("{name}: {e}"));
         hash_picture(&mut hash, &mut len, &p);
     }
     (len, hash)
@@ -143,11 +144,150 @@ oracle!(monochrome_4_0_0, "gray", 18432, 0x44ded3e5fd77cd61);
 oracle!(pcm_cavlc, "pcm_cavlc", 2304, 0x065b5b9621c1624b);
 oracle!(pcm_cabac, "pcm_cabac", 1152, 0xd98b10245943ffed);
 
+fn read_nals(name: &str) -> Vec<Vec<u8>> {
+    let path = format!("{}/tests/data/{name}.264", env!("CARGO_MANIFEST_DIR"));
+    let data = std::fs::read(path).unwrap();
+    split_annex_b(&data).iter().map(|n| n.to_vec()).collect()
+}
+
+fn is_slice(nal: &[u8]) -> bool {
+    matches!(nal[0] & 0x1f, 1 | 5)
+}
+
+/// Everything the decoder reports for `nals`, in order: the hash of each
+/// picture, or the text of each error.
+fn outcomes(nals: &[Vec<u8>], threads: usize) -> Vec<Result<u64, String>> {
+    let mut dec = Decoder::with_threads(threads);
+    let mut out: Vec<_> = nals
+        .iter()
+        .filter_map(|nal| dec.decode_nal(nal).transpose())
+        .collect();
+    out.extend(dec.flush());
+    out.into_iter()
+        .map(|r| {
+            r.map(|p| {
+                let (mut hash, mut len) = (0xcbf29ce484222325u64, 0);
+                hash_picture(&mut hash, &mut len, &p);
+                hash
+            })
+            .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+/// XORshift, so that failures reproduce.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize
+    }
+}
+
+#[test]
+fn damaged_last_slice_is_reported_at_any_thread_count() {
+    // The damage is met only while flushing. It must cost exactly the
+    // damaged picture (nothing refers to the last one) and be reported.
+    let good = read_nals("main_cabac_b");
+    let expected = outcomes(&good, 1);
+    assert_eq!(expected.len(), 10);
+    let mut nals = good;
+    let last = nals.iter().rposition(|n| is_slice(n)).unwrap();
+    let keep = nals[last].len() / 2;
+    nals[last].truncate(keep);
+    nals[last].extend([0xff; 64]);
+    for threads in [1, 2, 3, 8] {
+        let got = outcomes(&nals, threads);
+        assert_eq!(got.len(), 10, "{threads} threads");
+        assert_eq!(got.iter().filter(|r| r.is_err()).count(), 1);
+        for (g, e) in got.iter().zip(&expected) {
+            assert!(g.is_err() || g == e, "{threads} threads: wrong picture");
+        }
+    }
+}
+
+#[test]
+fn damage_gives_the_same_pictures_and_errors_at_any_thread_count() {
+    // Random damage to slices, dropped slices and repeated slices. Frame
+    // threading must report the same errors and output the same pictures
+    // in the same order.
+    let mut rng = Rng(0x9e3779b97f4a7c15);
+    let mut errors = 0;
+    for name in [
+        "main_cabac_b",
+        "main_cavlc_temporal",
+        "slices_cip",
+        "vt_high_b",
+    ] {
+        let good = read_nals(name);
+        for _ in 0..40 {
+            let mut nals = good.clone();
+            let slices: Vec<usize> = (0..nals.len()).filter(|&i| is_slice(&nals[i])).collect();
+            let hit = slices[rng.next() % slices.len()];
+            match rng.next() % 4 {
+                0 => {
+                    nals.remove(hit);
+                }
+                1 => {
+                    let copy = nals[hit].clone();
+                    nals.insert(hit + 1, copy);
+                }
+                _ => {
+                    let len = nals[hit].len();
+                    let at = 8.min(len - 1) + rng.next() % (len - 8.min(len - 1));
+                    nals[hit][at] ^= 1 << (rng.next() % 8);
+                }
+            }
+            // Slice header errors are returned at once and pictures only
+            // when due, which is later with more threads: compare the
+            // pictures in order, and the errors as a set.
+            let split = |threads| {
+                let (ok, err): (Vec<_>, Vec<_>) = outcomes(&nals, threads)
+                    .into_iter()
+                    .partition(|r| r.is_ok());
+                let mut err: Vec<String> = err.into_iter().filter_map(|r| r.err()).collect();
+                err.sort();
+                (ok, err)
+            };
+            let single = split(1);
+            errors += single.1.len();
+            for threads in [2, 4, 8] {
+                assert_eq!(single, split(threads), "{name}, {threads} threads");
+            }
+        }
+    }
+    assert!(errors > 0, "the damage was never noticed");
+}
+
+#[test]
+fn missing_reference_is_an_error_not_a_wrong_picture() {
+    // Without its second slice the stream has lost a reference frame.
+    // Pictures come out right or not at all.
+    let good = read_nals("baseline_p");
+    let expected = outcomes(&good, 1);
+    let mut nals = good;
+    let second = (0..nals.len())
+        .filter(|&i| is_slice(&nals[i]))
+        .nth(1)
+        .unwrap();
+    nals.remove(second);
+    for threads in [1, 4] {
+        let got = outcomes(&nals, threads);
+        assert!(got.iter().any(|r| r.is_err()), "the loss was not reported");
+        for picture in got.iter().filter(|r| r.is_ok()) {
+            assert!(expected.contains(picture), "a wrong picture was output");
+        }
+    }
+}
+
 #[test]
 fn threaded_errors_keep_the_output_queue_bounded() {
-    // Damage every slice of a long stream and keep feeding after each
-    // error: with frame threading the errors surface at output time, and
-    // the decoder must neither hang nor accumulate pictures.
+    // Damage every slice in every other round of a long stream and keep
+    // feeding after each error: the errors surface at output time, and
+    // the decoder must neither hang nor accumulate pictures, and must
+    // recover at the next intact IDR picture.
     let path = format!("{}/tests/data/main_cabac_b.264", env!("CARGO_MANIFEST_DIR"));
     let data = std::fs::read(path).unwrap();
     let nals: Vec<Vec<u8>> = split_annex_b(&data).iter().map(|n| n.to_vec()).collect();
@@ -156,7 +296,7 @@ fn threaded_errors_keep_the_output_queue_bounded() {
     for round in 0..40 {
         for nal in &nals {
             let mut nal = nal.clone();
-            if matches!(nal[0] & 0x1f, 1 | 5) && nal.len() > 8 {
+            if round % 2 == 1 && is_slice(&nal) && nal.len() > 8 {
                 let i = 6 + (round * 7) % (nal.len() - 6);
                 nal[i] ^= 0x5a;
             }
@@ -167,9 +307,15 @@ fn threaded_errors_keep_the_output_queue_bounded() {
             }
         }
     }
-    pictures += dec.flush().len();
+    for p in dec.flush() {
+        match p {
+            Ok(_) => pictures += 1,
+            Err(_) => errors += 1,
+        }
+    }
     assert!(errors > 0, "the damage was never noticed");
-    assert!(pictures > 0);
+    // Each of the 20 intact rounds yields its 10 pictures.
+    assert!(pictures >= 200, "{pictures} pictures");
 }
 
 #[test]

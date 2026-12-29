@@ -481,14 +481,18 @@ pub struct CurrentPicture {
     /// With frame threading, on the parsing thread: the decoding
     /// thread's slice queue and the picture it fills.
     remote: Option<Remote>,
+    /// The first error met in this picture. It is reported in place of
+    /// the picture when its turn for output comes.
+    error: Option<Error>,
 }
 
 struct Remote {
-    tx: mpsc::SyncSender<SliceJob>,
+    /// Slices to decode, or the error that made one undecodable.
+    tx: mpsc::SyncSender<Result<SliceJob>>,
     shared: Arc<SharedPicture>,
 }
 
-/// One slice handed to a decoding thread.
+/// One slice ready to be decoded.
 struct SliceJob {
     sh: SliceHeader,
     sps: Sps,
@@ -533,18 +537,47 @@ impl CurrentPicture {
             crate::deblock::deblock_rows(self, start..r);
             self.rows_deblocked = r;
             if let Some(s) = &self.publish {
-                s.publish(&self.picture, 16 * r - 3, 8 * r - 1);
+                let (luma, chroma) = self.final_lines();
+                s.publish(&self.picture, luma, chroma);
             }
         }
     }
 
-    /// Deblock every row not yet deblocked.
-    pub fn finish_rows(&mut self) {
-        let h = self.height_mbs;
-        if self.rows_deblocked < h {
-            crate::deblock::deblock_rows(self, self.rows_deblocked..h);
-            self.rows_deblocked = h;
+    /// Luma and chroma lines that later deblocking cannot change, while
+    /// the last deblocked row still has a row below it.
+    fn final_lines(&self) -> (usize, usize) {
+        match self.rows_deblocked {
+            0 => (0, 0),
+            r => (16 * r - 3, 8 * r - 1),
         }
+    }
+
+    /// Decode one slice, or record why it cannot be. After the first
+    /// error the picture is lost, so its remaining slices are skipped.
+    fn run_slice(&mut self, job: Result<SliceJob>) {
+        if self.error.is_some() {
+            return;
+        }
+        self.error = job
+            .and_then(|job| {
+                self.slices.push(job.info);
+                SliceDecoder::new(self, &job.sh, job.sps, job.pps, job.slice_num, job.refs)?
+                    .decode(&job.rbsp, job.sh.data_bit_pos)
+            })
+            .err();
+    }
+
+    /// No more slices: check that every macroblock arrived and deblock
+    /// what is left. Returns the picture's error, if any.
+    fn end(&mut self) -> Option<Error> {
+        if self.error.is_none() && !(0..self.height_mbs).all(|r| self.row_complete(r)) {
+            self.error = Some(Error::Invalid("picture is missing macroblocks"));
+        }
+        if self.error.is_none() && self.rows_deblocked < self.height_mbs {
+            crate::deblock::deblock_rows(self, self.rows_deblocked..self.height_mbs);
+            self.rows_deblocked = self.height_mbs;
+        }
+        self.error.take()
     }
 
     /// The header state, without sample or macroblock storage.
@@ -572,24 +605,21 @@ impl CurrentPicture {
             rows_deblocked: 0,
             publish: None,
             remote: None,
+            error: None,
         }
     }
 }
 
 /// Decoding thread body: decode the picture's slices in order, then
-/// deblock what is left and publish the finished picture. The first
-/// error is kept and reported with the picture; a panic still releases
-/// any thread waiting for rows of this picture.
-fn run_worker(mut cur: CurrentPicture, rx: mpsc::Receiver<SliceJob>) {
+/// deblock what is left and publish the finished picture, or its first
+/// error. A panic counts as an error too, so that threads waiting for
+/// rows of this picture are always released.
+fn run_worker(mut cur: CurrentPicture, rx: mpsc::Receiver<Result<SliceJob>>) {
     struct Release(Option<Arc<SharedPicture>>);
     impl Drop for Release {
         fn drop(&mut self) {
             if let Some(s) = self.0.take() {
-                s.finish(
-                    None,
-                    Vec::new(),
-                    Some(Error::Decode("decoding thread panicked".into())),
-                );
+                s.fail(Error::Decode("decoding thread panicked".into()));
             }
         }
     }
@@ -598,29 +628,29 @@ fn run_worker(mut cur: CurrentPicture, rx: mpsc::Receiver<SliceJob>) {
         .clone()
         .expect("threaded picture has a shared buffer");
     let mut release = Release(Some(shared.clone()));
-    let mut first_error = None;
     for job in rx {
-        cur.slices.push(job.info);
-        let result =
-            SliceDecoder::new(&mut cur, &job.sh, job.sps, job.pps, job.slice_num, job.refs)
-                .and_then(|mut d| d.decode(&job.rbsp, job.sh.data_bit_pos));
-        if let Err(e) = result {
-            first_error.get_or_insert(e);
-        }
+        cur.run_slice(job);
     }
-    cur.finish_rows();
-    let infos = std::mem::take(&mut cur.mb_infos);
+    let error = cur.end();
     release.0 = None;
-    shared.finish(Some(&cur.picture), infos, first_error);
+    match error {
+        None => shared.finish(&cur.picture, &cur.mb_infos),
+        Some(e) => shared.fail(e),
+    }
 }
 
 pub struct Decoder {
     pub params: ParamSets,
     dpb: Vec<DpbEntry>,
-    /// Pictures waiting for output: (epoch, POC, picture).
+    /// Pictures waiting for their place in output order: (epoch, POC,
+    /// picture).
     output: Vec<(u32, i32, Arc<SharedPicture>)>,
+    /// Pictures in output order, possibly still being decoded.
+    ready: VecDeque<(i32, Arc<SharedPicture>)>,
     /// Decoding threads (1 = decode on the calling thread).
     threads: usize,
+    /// Pictures decoded at once: `threads`, or fewer if they are huge.
+    in_flight: usize,
     jobs: VecDeque<thread::JoinHandle<()>>,
     epoch_counter: u32,
     current: Option<CurrentPicture>,
@@ -661,7 +691,9 @@ impl Decoder {
             params: ParamSets::default(),
             dpb: Vec::new(),
             output: Vec::new(),
+            ready: VecDeque::new(),
             threads: 1,
+            in_flight: 1,
             jobs: VecDeque::new(),
             epoch_counter: 0,
             current: None,
@@ -681,8 +713,9 @@ impl Decoder {
     /// threading). Parsing, reference marking and output order stay on
     /// the calling thread; each picture's slice data, reconstruction and
     /// deblocking run on their own thread, and a picture predicts from a
-    /// reference as soon as the rows it needs are final. The output is
-    /// identical to single-threaded decoding.
+    /// reference as soon as the rows it needs are final. The sequence of
+    /// pictures and errors is identical to single-threaded decoding; it
+    /// arrives up to `threads - 1` pictures later.
     pub fn with_threads(threads: usize) -> Decoder {
         let mut d = Decoder::new();
         d.threads = threads.max(1);
@@ -691,6 +724,12 @@ impl Decoder {
 
     /// Feed one NAL unit (without start code). Returns a picture that is
     /// due for display, if any; the rest come from [`Decoder::flush`].
+    ///
+    /// Errors in parameter sets and slice headers, including every
+    /// unsupported feature, are returned at once. An error in the slice
+    /// data costs its picture, and those predicted from the damaged part:
+    /// it is returned when that picture is due for display, in its place.
+    /// Decoding continues after either kind.
     pub fn decode_nal(&mut self, nal: &[u8]) -> Result<Option<Picture>> {
         let header = NalHeader::parse(nal)?;
         match header.nal_unit_type {
@@ -765,18 +804,48 @@ impl Decoder {
                     || sh.first_mb_in_slice == 0 && cur.seen_mb0
             }
         };
-        let mut emitted = None;
-        if new_picture {
-            emitted = self.finish_current_picture()?;
+        // The picture this slice completes may be due for output or have
+        // failed; either way the slice itself still has to be decoded.
+        let emitted = if new_picture {
+            let emitted = self.finish_current_picture();
             self.start_picture(
                 sh.clone(),
                 sps.clone(),
                 pps.clone(),
                 is_idr,
                 header.nal_ref_idc,
-            )?;
-        }
+            );
+            emitted
+        } else {
+            Ok(None)
+        };
+        let job = self.prepare_slice(nal, sh, sps, pps);
         let cur = self.current.as_mut().expect("current picture");
+        match &cur.remote {
+            Some(remote) => {
+                if let Ok(job) = &job {
+                    cur.slices.push(job.info);
+                }
+                // A send fails only if the decoding thread is gone; its
+                // outcome is reported with the picture.
+                let _ = remote.tx.send(job);
+            }
+            None => cur.run_slice(job),
+        }
+        emitted
+    }
+
+    /// Everything the slice needs from the decoder's state: checks against
+    /// the current picture, and the reference picture lists.
+    fn prepare_slice(
+        &mut self,
+        nal: &[u8],
+        sh: SliceHeader,
+        sps: Sps,
+        pps: Pps,
+    ) -> Result<SliceJob> {
+        let cur = self.current.as_mut().expect("current picture");
+        cur.seen_mb0 |= sh.first_mb_in_slice == 0;
         // Every slice of a picture must describe the same frame geometry;
         // a parameter set re-sent with different content mid-picture is
         // rejected rather than decoded against mismatched buffers.
@@ -788,68 +857,54 @@ impl Decoder {
                 "slice SPS geometry differs from the current picture",
             ));
         }
-        let info = SliceInfo {
-            disable_deblocking_filter_idc: sh.disable_deblocking_filter_idc,
-            filter_offset_a: sh.slice_alpha_c0_offset_div2 * 2,
-            filter_offset_b: sh.slice_beta_offset_div2 * 2,
-        };
-        cur.seen_mb0 |= sh.first_mb_in_slice == 0;
-        let refs = self.build_ref_lists(&sh)?;
-        let rbsp = ebsp_to_rbsp(&nal[1..]);
-        let cur = self.current.as_mut().expect("current picture");
         if cur.slices.len() >= cur.width_mbs * cur.height_mbs {
             // Every slice holds at least one macroblock.
             return Err(Error::Invalid("more slices than macroblocks in a picture"));
         }
-        if let Some(remote) = &cur.remote {
-            let slice_num = cur.slices.len() as u32;
-            cur.slices.push(info);
-            let job = SliceJob {
-                sh,
-                sps,
-                pps,
-                slice_num,
-                refs,
-                rbsp,
-                info,
-            };
-            // A send fails only if the decoding thread is gone; its
-            // outcome is reported with the picture.
-            let _ = remote.tx.send(job);
-            return Ok(emitted);
-        }
         let slice_num = cur.slices.len() as u32;
-        cur.slices.push(info);
-        let mut dec = SliceDecoder::new(cur, &sh, sps, pps, slice_num, refs)?;
-        dec.decode(&rbsp, sh.data_bit_pos)?;
-        Ok(emitted)
+        let refs = self.build_ref_lists(&sh)?;
+        Ok(SliceJob {
+            info: SliceInfo {
+                disable_deblocking_filter_idc: sh.disable_deblocking_filter_idc,
+                filter_offset_a: sh.slice_alpha_c0_offset_div2 * 2,
+                filter_offset_b: sh.slice_beta_offset_div2 * 2,
+            },
+            sh,
+            sps,
+            pps,
+            slice_num,
+            refs,
+            rbsp: ebsp_to_rbsp(&nal[1..]),
+        })
     }
 
+    /// Picture order count (8.2.1): (POC, PicOrderCntMsb,
+    /// TopFieldOrderCnt, FrameNumOffset). Computed in 64 bits; a stream
+    /// whose values leave the 32-bit range of 8.2.1 is damaged.
     fn compute_poc(
         &self,
         sps: &Sps,
         sh: &SliceHeader,
         is_idr: bool,
         nal_ref_idc: u8,
-    ) -> (i32, i32, i32, i32) {
-        // Returns (POC, PicOrderCntMsb, TopFieldOrderCnt, FrameNumOffset).
-        let max_frame_num = sps.max_frame_num() as i32;
+    ) -> Result<(i32, i32, i32, i32)> {
+        let frame_num = sh.frame_num as i64;
         let frame_num_offset = if is_idr {
             0
         } else if self.prev_frame_num > sh.frame_num {
-            self.prev_frame_num_offset + max_frame_num
+            self.prev_frame_num_offset as i64 + sps.max_frame_num() as i64
         } else {
-            self.prev_frame_num_offset
+            self.prev_frame_num_offset as i64
         };
-        match sps.pic_order_cnt_type {
+        let (top, bottom, msb) = match sps.pic_order_cnt_type {
             0 => {
-                let max_lsb = sps.max_poc_lsb() as i32;
+                let max_lsb = sps.max_poc_lsb() as i64;
                 let (prev_msb, prev_lsb) = if is_idr {
                     (0, 0)
                 } else {
-                    (self.prev_ref_poc_msb, self.prev_ref_poc_lsb)
+                    (self.prev_ref_poc_msb as i64, self.prev_ref_poc_lsb as i64)
                 };
-                let lsb = sh.pic_order_cnt_lsb as i32;
+                let lsb = sh.pic_order_cnt_lsb as i64;
                 let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
                     prev_msb + max_lsb
                 } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
@@ -858,50 +913,57 @@ impl Decoder {
                     prev_msb
                 };
                 let top = msb + lsb;
-                let bottom = top + sh.delta_pic_order_cnt_bottom;
-                (top.min(bottom), msb, top, frame_num_offset)
+                (top, top + sh.delta_pic_order_cnt_bottom as i64, msb)
             }
             1 => {
-                let n = sps.num_ref_frames_in_pic_order_cnt_cycle as i32;
+                // The SPS parser reads exactly this many offsets.
+                let n = sps.offset_for_ref_frame.len() as i64;
                 let mut abs = if n != 0 {
-                    frame_num_offset + sh.frame_num as i32
+                    frame_num_offset + frame_num
                 } else {
                     0
                 };
                 if nal_ref_idc == 0 && abs > 0 {
                     abs -= 1;
                 }
-                let mut expected = 0i32;
+                let mut expected = 0i64;
                 if abs > 0 {
-                    let delta_cycle: i32 = sps.offset_for_ref_frame.iter().sum();
-                    let cycle = (abs - 1) / n;
-                    let in_cycle = (abs - 1) % n;
-                    expected = cycle.wrapping_mul(delta_cycle);
-                    for i in 0..=in_cycle as usize {
-                        expected =
-                            expected.wrapping_add(*sps.offset_for_ref_frame.get(i).unwrap_or(&0));
-                    }
+                    let offsets = || sps.offset_for_ref_frame.iter().map(|&o| o as i64);
+                    // Below 2^32 cycles of at most 255 offsets of 32 bits:
+                    // the product may exceed even 64 bits.
+                    let delta_cycle: i64 = offsets().sum();
+                    expected = ((abs - 1) / n).saturating_mul(delta_cycle);
+                    let in_cycle: i64 = offsets().take(((abs - 1) % n) as usize + 1).sum();
+                    expected = expected.saturating_add(in_cycle);
                 }
                 if nal_ref_idc == 0 {
-                    expected = expected.wrapping_add(sps.offset_for_non_ref_pic);
+                    expected = expected.saturating_add(sps.offset_for_non_ref_pic as i64);
                 }
-                let top = expected.wrapping_add(sh.delta_pic_order_cnt[0]);
+                let top = expected.saturating_add(sh.delta_pic_order_cnt[0] as i64);
                 let bottom = top
-                    .wrapping_add(sps.offset_for_top_to_bottom_field)
-                    .wrapping_add(sh.delta_pic_order_cnt[1]);
-                (top.min(bottom), 0, top, frame_num_offset)
+                    .saturating_add(sps.offset_for_top_to_bottom_field as i64)
+                    .saturating_add(sh.delta_pic_order_cnt[1] as i64);
+                (top, bottom, 0)
             }
             _ => {
                 let poc = if is_idr {
                     0
-                } else if nal_ref_idc == 0 {
-                    2 * (frame_num_offset + sh.frame_num as i32) - 1
                 } else {
-                    2 * (frame_num_offset + sh.frame_num as i32)
+                    2 * (frame_num_offset + frame_num) - (nal_ref_idc == 0) as i64
                 };
-                (poc, 0, poc, frame_num_offset)
+                (poc, poc, 0)
             }
-        }
+        };
+        let narrow = |v: i64| {
+            i32::try_from(v).map_err(|_| Error::Invalid("picture order count out of range"))
+        };
+        let (top, bottom) = (narrow(top)?, narrow(bottom)?);
+        Ok((
+            top.min(bottom),
+            narrow(msb)?,
+            top,
+            narrow(frame_num_offset)?,
+        ))
     }
 
     fn start_picture(
@@ -911,7 +973,7 @@ impl Decoder {
         pps: Pps,
         is_idr: bool,
         nal_ref_idc: u8,
-    ) -> Result<()> {
+    ) {
         if is_idr {
             // IDR: every reference picture becomes unused (8.2.5.1); the
             // pictures still waiting for output belong to the previous epoch.
@@ -920,7 +982,13 @@ impl Decoder {
         } else {
             self.fill_frame_num_gap(&sps, sh.frame_num);
         }
-        let (poc, msb, top, frame_num_offset) = self.compute_poc(&sps, &sh, is_idr, nal_ref_idc);
+        // A picture whose order count is unusable still takes its place in
+        // the decoder's state, but only to report the error.
+        let (order, error) = match self.compute_poc(&sps, &sh, is_idr, nal_ref_idc) {
+            Ok(order) => (order, None),
+            Err(e) => ((0, 0, 0, self.prev_frame_num_offset), Some(e)),
+        };
+        let (poc, msb, top, frame_num_offset) = order;
         let (vw, vh) = sps.visible_size();
         let mut picture = Picture::new(
             sps.width(),
@@ -942,6 +1010,9 @@ impl Decoder {
             self.epoch_counter += 1;
         }
         self.reorder_depth = sps.reorder_depth();
+        // Each picture in flight needs its own buffers, so their number is
+        // bounded like the decoded picture buffer.
+        self.in_flight = self.threads.min(sps.max_dpb_frames());
         self.current = Some(CurrentPicture {
             picture,
             sps,
@@ -965,12 +1036,13 @@ impl Decoder {
             rows_deblocked: 0,
             publish: None,
             remote: None,
+            error,
         });
         if self.threads > 1 {
             // Bound the pictures in flight: the oldest decoding thread
             // depends only on pictures older still, so joining it always
             // completes.
-            while self.jobs.len() >= self.threads {
+            while self.jobs.len() >= self.in_flight {
                 if let Some(j) = self.jobs.pop_front() {
                     let _ = j.join();
                 }
@@ -987,7 +1059,6 @@ impl Decoder {
                 .push_back(thread::spawn(move || run_worker(cur, rx)));
             self.current = Some(header);
         }
-        Ok(())
     }
 
     fn pic_num(&self, e: &DpbEntry, cur_frame_num: u32, max_frame_num: u32) -> i32 {
@@ -1160,6 +1231,8 @@ impl Decoder {
         Ok(out)
     }
 
+    /// Complete the current picture and queue it for output. Returns the
+    /// next picture due, or the error that took its place.
     fn finish_current_picture(&mut self) -> Result<Option<Picture>> {
         let mut cur = match self.current.take() {
             Some(c) => c,
@@ -1176,12 +1249,18 @@ impl Decoder {
             // it finishes the picture on its own.
             Some(remote) => remote.shared,
             None => {
-                cur.finish_rows();
+                let error = cur.end();
                 let mut picture =
                     std::mem::replace(&mut cur.picture, Picture::new(0, 0, 0, 0, 8, 0));
                 picture.mb_infos = std::mem::take(&mut cur.mb_infos);
                 picture.poc = poc;
-                Arc::new(SharedPicture::complete(picture))
+                Arc::new(match error {
+                    None => SharedPicture::complete(picture),
+                    // The same rows a decoding thread would have published.
+                    Some(e) => {
+                        SharedPicture::failed(picture, cur.final_lines(), cur.rows_complete, e)
+                    }
+                })
             }
         };
         // POC / frame_num state for the next pictures (8.2.1).
@@ -1195,7 +1274,7 @@ impl Decoder {
             self.prev_ref_frame_num = if cur.has_mmco5 { 0 } else { cur.frame_num };
             if cur.has_mmco5 {
                 self.prev_ref_poc_msb = 0;
-                self.prev_ref_poc_lsb = cur.top_poc - cur.poc;
+                self.prev_ref_poc_lsb = cur.top_poc.saturating_sub(cur.poc);
             } else {
                 self.prev_ref_poc_msb = cur.poc_msb;
                 self.prev_ref_poc_lsb = cur.first_slice.pic_order_cnt_lsb as i32;
@@ -1203,7 +1282,8 @@ impl Decoder {
             self.mark_references(&cur, rc.clone(), poc);
         }
         self.output.push((cur.epoch, poc, rc));
-        self.bump(false)
+        self.bump(self.reorder_depth);
+        self.next_ready(self.in_flight - 1)
     }
 
     /// Reference picture marking (8.2.5) for the just-decoded picture.
@@ -1354,10 +1434,10 @@ impl Decoder {
     /// inferred as a "non-existing" short-term frame and goes through the
     /// sliding window, so later sliding-window evictions and PicNum-based
     /// list modifications and MMCOs address the same frames as the
-    /// encoder's. Non-existing frames are never output; a conforming
-    /// stream never predicts from them, so their samples are only a
-    /// placeholder. Streams that do not allow gaps get the same
-    /// treatment as the recovery from a lost frame.
+    /// encoder's. Non-existing frames are never output and hold no
+    /// samples: a conforming stream never predicts from them, and doing
+    /// so is an error. Streams that do not allow gaps have lost frames;
+    /// they get the same treatment.
     fn fill_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
         let max = sps.max_frame_num();
         let prev = self.prev_ref_frame_num;
@@ -1365,42 +1445,28 @@ impl Decoder {
             return;
         }
         let gap = (frame_num + max - prev - 1) % max;
-        // Only the last max_num_ref_frames inferred frames can survive
-        // the sliding window, so only those get placeholder samples.
-        let keep = sps.max_num_ref_frames.max(1);
-        let (vw, vh) = sps.visible_size();
-        let mut placeholder: Option<Arc<SharedPicture>> = None;
         for k in 0..gap {
             let unused = (prev + 1 + k) % max;
             let frame_num_offset = if self.prev_frame_num > unused {
-                self.prev_frame_num_offset + max as i32
+                self.prev_frame_num_offset.saturating_add(max as i32)
             } else {
                 self.prev_frame_num_offset
             };
             self.sliding_window(sps.max_num_ref_frames, max, unused);
-            let picture = if gap - k <= keep {
-                let mut p = Picture::new(
-                    sps.width(),
-                    sps.height(),
-                    vw,
-                    vh,
-                    sps.bit_depth_luma,
-                    sps.chroma_format_idc,
-                );
-                p.id = self.next_pic_id;
-                self.next_pic_id = self.next_pic_id.wrapping_add(1) & 0x3fff_ffff;
-                Arc::new(SharedPicture::complete(p))
-            } else {
-                placeholder
-                    .get_or_insert_with(|| {
-                        Arc::new(SharedPicture::complete(Picture::new(0, 0, 0, 0, 8, 0)))
-                    })
-                    .clone()
-            };
+            let id = self.next_pic_id;
+            self.next_pic_id = self.next_pic_id.wrapping_add(1) & 0x3fff_ffff;
+            let picture = Arc::new(SharedPicture::non_existing(
+                id,
+                sps.width(),
+                sps.height(),
+                sps.chroma_format_idc,
+            ));
             // POC of an inferred frame only orders it in B-slice list
             // initialisation; type 1/2 derive it from frame_num (8.2.1).
             let poc = match sps.pic_order_cnt_type {
-                2 => 2 * (frame_num_offset + unused as i32),
+                2 => frame_num_offset
+                    .saturating_add(unused as i32)
+                    .saturating_mul(2),
                 _ => self.dpb.iter().map(|e| e.poc).max().unwrap_or(0),
             };
             self.dpb.push(DpbEntry {
@@ -1417,33 +1483,32 @@ impl Decoder {
         }
     }
 
-    /// Emit the next picture in output order once more pictures are
-    /// buffered than the stream may reorder (or all of them on flush).
-    /// With frame threading this waits for that picture to finish; if
-    /// decoding it failed, the error is returned instead of the picture.
-    fn bump(&mut self, all: bool) -> Result<Option<Picture>> {
-        // With frame threading the newest pictures are usually still
-        // decoding; holding up to `threads` more pictures before output
-        // keeps the parsing thread from waiting on them. Output order is
-        // unchanged: once `reorder_depth` pictures are buffered, no later
-        // picture can precede the earliest of them (C.4.5.3).
-        let depth = self.reorder_depth + self.threads - 1;
-        if self.output.is_empty() || (!all && self.output.len() <= depth) {
+    /// Move pictures into output order until at most `keep` remain that
+    /// a later picture may still precede: once more pictures are buffered
+    /// than the stream may reorder, the earliest can go (C.4.5.3).
+    fn bump(&mut self, keep: usize) {
+        while self.output.len() > keep {
+            let first = (0..self.output.len())
+                .min_by_key(|&i| (self.output[i].0, self.output[i].1))
+                .expect("output is not empty");
+            let (_, poc, pic) = self.output.remove(first);
+            self.ready.push_back((poc, pic));
+        }
+    }
+
+    /// The next picture in output order, if more than `keep` are waiting.
+    /// With frame threading the newest ones are usually still decoding, so
+    /// holding back a few keeps the parsing thread from waiting on them.
+    /// If decoding the picture failed, its error is returned instead.
+    fn next_ready(&mut self, keep: usize) -> Result<Option<Picture>> {
+        if self.ready.len() <= keep {
             return Ok(None);
         }
-        let Some((idx, _)) = self
-            .output
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (epoch, poc, _))| (*epoch, *poc))
-        else {
+        let Some((poc, p)) = self.ready.pop_front() else {
             return Ok(None);
         };
-        self.output[idx].2.wait_done();
-        let (_, poc, p) = self.output.remove(idx);
+        p.wait_done();
         if let Some(e) = p.take_error() {
-            // The damaged picture is dropped, so every picture pushed is
-            // removed exactly once and the queue stays bounded.
             return Err(e);
         }
         let mut pic = match Arc::try_unwrap(p) {
@@ -1455,24 +1520,14 @@ impl Decoder {
         Ok(Some(pic))
     }
 
-    /// Every picture still buffered for reordering, in display order.
-    /// Decoding errors are not reported here; pictures that met one are
-    /// still emitted.
-    pub fn flush(&mut self) -> Vec<Picture> {
+    /// End of stream: every picture still buffered, in display order, with
+    /// the error in place of each picture that could not be decoded.
+    pub fn flush(&mut self) -> Vec<Result<Picture>> {
         let mut out = Vec::new();
-        loop {
-            match self.finish_current_picture() {
-                Ok(Some(pic)) => out.push(pic),
-                Ok(None) => break,
-                Err(_) => continue,
-            }
-        }
-        loop {
-            match self.bump(true) {
-                Ok(Some(p)) => out.push(p),
-                Ok(None) => break,
-                Err(_) => continue,
-            }
+        out.extend(self.finish_current_picture().transpose());
+        self.bump(0);
+        while let Some(next) = self.next_ready(0).transpose() {
+            out.push(next);
         }
         while let Some(j) = self.jobs.pop_front() {
             let _ = j.join();
@@ -1566,6 +1621,78 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn order_counts_outside_32_bits_are_errors() {
+        // 8.2.1 bounds TopFieldOrderCnt, BottomFieldOrderCnt,
+        // PicOrderCntMsb and FrameNumOffset to 32 bits.
+        let mut sps = gap_sps(1);
+        let mut sh = SliceHeader {
+            frame_num: 3,
+            ..Default::default()
+        };
+        let mut d = Decoder::new();
+        // Type 1: absFrameNum 3 over offsets (MAX, MAX) needs 3 * MAX.
+        sps.pic_order_cnt_type = 1;
+        sps.offset_for_ref_frame = vec![1, 2];
+        assert_eq!(d.compute_poc(&sps, &sh, false, 1).unwrap().0, 4);
+        sps.offset_for_ref_frame = vec![i32::MAX; 2];
+        assert!(d.compute_poc(&sps, &sh, false, 1).is_err());
+        // Type 0: the bottom field leaves the range upwards.
+        sps.pic_order_cnt_type = 0;
+        sh.pic_order_cnt_lsb = 1;
+        sh.delta_pic_order_cnt_bottom = i32::MAX - 1;
+        assert!(d.compute_poc(&sps, &sh, true, 1).is_ok());
+        sh.delta_pic_order_cnt_bottom = i32::MAX;
+        assert!(d.compute_poc(&sps, &sh, true, 1).is_err());
+        // Type 2: 2 * ( FrameNumOffset + frame_num ) after endless wraps.
+        sps.pic_order_cnt_type = 2;
+        d.prev_frame_num_offset = i32::MAX - 15;
+        assert!(d.compute_poc(&sps, &sh, false, 1).is_err());
+    }
+
+    /// Exp-Golomb code of `v`, as bits.
+    fn ue_bits(v: u32) -> String {
+        let code = format!("{:b}", v as u64 + 1);
+        "0".repeat(code.len() - 1) + &code
+    }
+
+    fn pack(bits: &str) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(8) + 1];
+        for (i, _) in bits.bytes().enumerate().filter(|(_, b)| *b == b'1') {
+            out[i / 8] |= 0x80 >> (i % 8);
+        }
+        out
+    }
+
+    #[test]
+    fn picture_number_differences_stay_below_max_pic_num() {
+        // 7.4.3.1: abs_diff_pic_num_minus1 is at most MaxPicNum - 1.
+        for (v, ok) in [
+            (15, true),
+            (16, false),
+            (0x7fff_ffff, false),
+            (u32::MAX - 1, false),
+        ] {
+            let bytes = pack(&format!("1{}{}{}", ue_bits(0), ue_bits(v), ue_bits(3)));
+            let mods = parse_ref_list_modification(&mut BitReader::new(&bytes), 16);
+            assert_eq!(mods.is_ok(), ok, "abs_diff_pic_num_minus1 = {v}");
+        }
+    }
+
+    #[test]
+    fn frame_num_gap_allocates_no_samples() {
+        // Inferred frames only need their geometry: predicting from one
+        // is an error, not a zeroed picture.
+        let sps = gap_sps(4);
+        let mut d = Decoder::new();
+        d.fill_frame_num_gap(&sps, 9);
+        assert_eq!(short_term_nums(&d), vec![5, 6, 7, 8]);
+        for e in &d.dpb {
+            assert_eq!(e.picture.width, sps.width());
+            assert!(e.picture.wait(1, 0).is_err());
+        }
     }
 
     #[test]

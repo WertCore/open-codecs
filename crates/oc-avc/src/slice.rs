@@ -367,7 +367,7 @@ impl<'a> SliceDecoder<'a> {
                 if addr >= total {
                     return Err(Error::Invalid("slice runs past the last macroblock"));
                 }
-                self.set_mb(addr);
+                self.set_mb(addr)?;
                 let skip = if self.slice_type != 2 {
                     let Ent::Cabac(c) = &mut ent else {
                         unreachable!()
@@ -407,7 +407,7 @@ impl<'a> SliceDecoder<'a> {
                         if addr >= total {
                             return Err(Error::Invalid("mb_skip_run past the last macroblock"));
                         }
-                        self.set_mb(addr);
+                        self.set_mb(addr)?;
                         self.decode_skip()?;
                         addr += 1;
                     }
@@ -420,7 +420,7 @@ impl<'a> SliceDecoder<'a> {
                     if addr >= total {
                         return Err(Error::Invalid("slice runs past the last macroblock"));
                     }
-                    self.set_mb(addr);
+                    self.set_mb(addr)?;
                     self.decode_mb(&mut ent)?;
                     addr += 1;
                 }
@@ -433,10 +433,18 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
-    fn set_mb(&mut self, addr: usize) {
+    /// Move to macroblock `addr`. Each macroblock is contained in exactly
+    /// one slice (6.3; redundant pictures are rejected), so a second copy
+    /// is damage. Decoding it would also change rows that other threads may
+    /// already be predicting from.
+    fn set_mb(&mut self, addr: usize) -> Result<()> {
+        if self.cur.mb_infos[addr].decoded() {
+            return Err(Error::Invalid("macroblock coded twice in one picture"));
+        }
         self.addr = addr;
         self.mb_x = addr % self.width_mbs;
         self.mb_y = addr / self.width_mbs;
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -2176,10 +2184,7 @@ impl<'a> SliceDecoder<'a> {
         let col = self.refs[1]
             .first()
             .ok_or(Error::Invalid("direct prediction without RefPicList1[0]"))?;
-        let m = col
-            .pic
-            .info(self.addr)
-            .ok_or(Error::Invalid("collocated picture size mismatch"))?;
+        let m = col.pic.info(self.addr)?;
         let b = if self.sps.direct_8x8_inference_flag {
             let q = quad_of(b4);
             (q / 2) * 12 + (q % 2) * 3
@@ -2773,7 +2778,7 @@ impl<'a> SliceDecoder<'a> {
         // every row the interpolation can touch is final. The 6-tap window
         // reaches 3 rows below the block and the bilinear one 1 row; rows
         // outside the picture clamp to its edge (8-229, 8-240).
-        let rp = |list: usize| {
+        let rp = |list: usize| -> Result<&crate::shared::SharedPicture> {
             let r = &self.refs[list][refs[list] as usize].pic;
             let luma_lines = gy + (mvs[list][1] >> 2) + h as i32 + 3;
             let chroma_lines = if chroma {
@@ -2790,12 +2795,12 @@ impl<'a> SliceDecoder<'a> {
                 } else {
                     0
                 },
-            );
-            r
+            )?;
+            Ok(r)
         };
         if let Mode::Copy(list) = mode {
             // Plain prediction: interpolate straight into the picture.
-            let r = rp(list);
+            let r = rp(list)?;
             inter::mc_luma(
                 r.plane(0),
                 gx,
@@ -2837,7 +2842,7 @@ impl<'a> SliceDecoder<'a> {
             if !used[list] {
                 continue;
             }
-            let r = rp(list);
+            let r = rp(list)?;
             inter::mc_luma(r.plane(0), gx, gy, w, h, mvs[list], &mut luma[list], w);
             if chroma {
                 let (cxi, cyi) = (cx as i32, cy as i32);

@@ -98,7 +98,11 @@ impl FrameDecoder for AvcDecoder {
     }
 
     fn flush(&mut self) -> Vec<Result<Frame, String>> {
-        self.decoder.flush().into_iter().map(frame_of).map(Ok).collect()
+        self.decoder
+            .flush()
+            .into_iter()
+            .map(|picture| picture.map(frame_of).map_err(|error| error.to_string()))
+            .collect()
     }
 }
 
@@ -403,6 +407,31 @@ mod tests {
         let u = frame.u.unwrap();
         assert_eq!((u.stride, u.height), (10, 13));
         assert_eq!(u.data[0], picture.u.data[16 + 2] as u16);
+    }
+
+    #[test]
+    fn a_damaged_last_picture_is_reported_by_flush() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../oc-avc/tests/data/main_cabac_b.264"
+        );
+        let mut data = std::fs::read(path).unwrap();
+        let tail = data.len() - 30;
+        data[tail..].fill(0xff);
+        let mut decoder = AVC.create();
+        let mut frames = 0;
+        let mut errors = 0;
+        let mut count = |result: Result<Frame, String>| match result {
+            Ok(_) => frames += 1,
+            Err(_) => errors += 1,
+        };
+        for nal in split_annex_b(&data) {
+            if let Some(result) = decoder.decode(nal).transpose() {
+                count(result);
+            }
+        }
+        decoder.flush().into_iter().for_each(&mut count);
+        assert_eq!((frames, errors), (9, 1));
     }
 
     #[test]
