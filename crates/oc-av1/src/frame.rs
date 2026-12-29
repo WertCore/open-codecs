@@ -1763,8 +1763,19 @@ fn decode_signed_subexp_with_ref(
 fn decode_unsigned_subexp_with_ref(br: &mut BitReader<'_>, mx: u32, r: i32) -> Result<u32> {
     let v = br.subexp(mx)? as i32;
     if (r << 1) <= mx as i32 {
-        Ok(crate::symbol::inverse_recenter(r, v) as u32)
+        Ok(inverse_recenter(r, v) as u32)
     } else {
-        Ok((mx as i32 - 1 - crate::symbol::inverse_recenter(mx as i32 - 1 - r, v)) as u32)
+        Ok((mx as i32 - 1 - inverse_recenter(mx as i32 - 1 - r, v)) as u32)
+    }
+}
+
+/// `inverse_recenter(r, v)` from section 5.11.39.
+pub(crate) fn inverse_recenter(r: i32, v: i32) -> i32 {
+    if v > 2 * r {
+        v
+    } else if v & 1 != 0 {
+        r - ((v + 1) >> 1)
+    } else {
+        r + (v >> 1)
     }
 }

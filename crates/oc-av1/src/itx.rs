@@ -137,7 +137,7 @@ impl Lanes for I16x8 {
 
 /// 32-bit lanes, left to the compiler to vectorise.
 #[derive(Clone, Copy)]
-struct Wide([i32; 8]);
+pub struct Wide([i32; 8]);
 
 impl Lanes for Wide {
     #[inline(always)]

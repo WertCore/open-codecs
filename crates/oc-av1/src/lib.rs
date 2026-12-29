@@ -11,7 +11,6 @@
 //! * [`obu`] — OBU framing for the low-overhead bitstream format.
 //! * [`sequence`] — `sequence_header_obu()` and `color_config()`.
 //! * [`frame`] — `uncompressed_header()` (the intra/keyframe path).
-//! * [`symbol`] — the adaptive range decoder of section 8.2.
 //!
 //! Reconstruction (partition, prediction, transforms, filters) builds on these
 //! layers; a frame that needs a path which is not implemented is rejected by
@@ -20,31 +19,55 @@
 pub mod bitreader;
 pub mod cdf;
 mod cdef;
+mod cdfs;
 pub mod constants;
 mod deblock;
 pub mod decode;
 pub mod error;
+mod filter;
 pub mod frame;
+mod frame_data;
 pub mod geom;
+mod grain;
+mod grid;
+mod intra;
 mod itx;
 mod mc;
+mod msac;
+mod mvstack;
 pub mod obu;
-pub mod predict;
+mod parse;
+mod picture;
+/// A transcription of the specification that tests compare with.
+#[cfg(test)]
+mod predict;
+mod recon;
+mod residual;
 mod restore;
+mod scan;
 pub mod scans;
 pub mod sequence;
+mod side;
 mod simd;
-pub mod symbol;
+/// A transcription of the specification that tests compare with.
+#[cfg(test)]
+mod symbol;
+mod syntax;
 pub mod tables;
-pub mod tile;
-pub mod transform;
+mod task;
+mod threads;
+/// A transcription of the specification that tests compare with.
+#[cfg(test)]
+mod transform;
+mod warp;
 
-pub use decode::{decode_frame, decode_frame_with_state, Decoder, DecoderState, Shown};
+pub use decode::{
+    decode_frame, decode_frame_with_state, Decoded, Decoder, DecoderState, Output, PlaneRef, Shown,
+};
 pub use error::{Error, Result};
 pub use frame::{FrameHeader, FrameType};
 pub use obu::{Obu, ObuType};
 pub use sequence::{ColorConfig, SequenceHeader};
-pub use tile::{Decoded, RefFrameData};
 
 /// A parsed low-overhead AV1 stream: the sequence header plus every frame
 /// header found. Tile data is not reconstructed yet.

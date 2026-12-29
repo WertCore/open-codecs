@@ -80,6 +80,23 @@ impl Pixel for u16 {
     }
 }
 
+impl Pixel for u8 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self as i32
+    }
+
+    #[inline(always)]
+    fn put(v: i32) -> Self {
+        v as u8
+    }
+
+    #[inline(always)]
+    fn store(v: I16x8, d: &mut [u8; 8]) {
+        v.store_u8(d)
+    }
+}
+
 /// Eight 16-bit lanes, with the operations the kernels need. Every target has
 /// the same semantics: NEON on aarch64, SSE2 on x86_64, plain arrays anywhere
 /// else. Loads and stores take arrays, so none can go out of bounds.
@@ -119,6 +136,12 @@ mod imp {
         #[inline(always)]
         pub fn store(self, d: &mut [i16; 8]) {
             unsafe { vst1q_s16(d.as_mut_ptr(), self.0) }
+        }
+
+        /// Stores the lower bytes.
+        #[inline(always)]
+        pub fn store_u8(self, d: &mut [u8; 8]) {
+            unsafe { vst1_u8(d.as_mut_ptr(), vmovn_u16(vreinterpretq_u16_s16(self.0))) }
         }
 
         #[inline(always)]
@@ -396,6 +419,12 @@ mod imp {
             unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
         }
 
+        /// Stores lanes from 0 to 255 as bytes.
+        #[inline(always)]
+        pub fn store_u8(self, d: &mut [u8; 8]) {
+            unsafe { _mm_storel_epi64(d.as_mut_ptr() as *mut _, _mm_packus_epi16(self.0, self.0)) }
+        }
+
         #[inline(always)]
         pub fn store_u16(self, d: &mut [u16; 8]) {
             unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
@@ -659,6 +688,12 @@ mod imp {
         #[inline(always)]
         pub fn store(self, d: &mut [i16; 8]) {
             *d = self.0;
+        }
+
+        /// Stores the lower bytes.
+        #[inline(always)]
+        pub fn store_u8(self, d: &mut [u8; 8]) {
+            *d = self.0.map(|v| v as u8);
         }
 
         #[inline(always)]

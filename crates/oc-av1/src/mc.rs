@@ -7,7 +7,7 @@
 //! of eight columns and are written once, on the vectors of [`crate::simd`].
 
 use crate::simd::{with_avx2, I16x8, I32x8, Lane, Pixel};
-use crate::tables::SUBPEL_FILTERS;
+use crate::tables::{SUBPEL_FILTERS, WARPED_FILTERS};
 
 const GROUP: usize = 8;
 /// Row length of the intermediate blocks: the widest prediction.
@@ -46,7 +46,7 @@ pub struct Scratch<P> {
     /// Rows between the horizontal and the vertical filter.
     rows: Box<[i16; STRIDE * (STRIDE + EXTRA)]>,
     /// Source samples of a block that reaches past the reference.
-    edge: Box<[P; EDGE_STRIDE * (STRIDE + EXTRA)]>,
+    pub edge: Box<[P; WARP_EDGE]>,
 }
 
 impl<P: Pixel> Default for Scratch<P> {
@@ -63,7 +63,9 @@ impl<P: Pixel> Default for Scratch<P> {
 /// A plane to predict from. Positions outside of it repeat its border.
 #[derive(Clone, Copy)]
 pub struct Source<'a, P> {
+    /// The rows that are needed, from row `first` of the plane on.
     pub samples: &'a [P],
+    pub first: usize,
     pub stride: usize,
     pub width: usize,
     pub height: usize,
@@ -257,11 +259,12 @@ fn window<'a, P: Pixel>(
 ) -> (&'a [P], usize) {
     let inside = x >= 0 && y >= 0 && x as usize + w <= source.width && y as usize + h <= source.height;
     if inside {
-        return (&source.samples[y as usize * source.stride + x as usize..], source.stride);
+        return (&source.samples[(y as usize - source.first) * source.stride + x as usize..], source.stride);
     }
     for (r, row) in edge.chunks_exact_mut(EDGE_STRIDE).take(h).enumerate() {
         let from = (y + r as isize).clamp(0, source.height as isize - 1) as usize;
-        pad_row(&mut row[..w], &source.samples[from * source.stride..][..source.width], x);
+        let line = &source.samples[(from - source.first) * source.stride..];
+        pad_row(&mut row[..w], &line[..source.width], x);
     }
     (&edge[..], EDGE_STRIDE)
 }
@@ -416,6 +419,89 @@ fn each_group<P: Pixel>(target: Target<P>, w: usize, h: usize, f: impl Fn(usize)
         let line = &mut target.samples[y * target.stride..][..w];
         for (g, d) in line.chunks_mut(GROUP).enumerate() {
             store_group(f(y * STRIDE + g * GROUP), d);
+        }
+    }
+}
+
+/// Rows of a plane of `height` rows that [`put`] and [`prepare`] may read.
+pub fn rows_needed(y: i32, h: usize, height: usize) -> std::ops::Range<usize> {
+    let (from, to) = if y & 15 == 0 { (0, 0) } else { (3, 4) };
+    let clamp = |row: i32| row.clamp(0, height as i32 - 1) as usize;
+    clamp((y >> 4) - from)..clamp((y >> 4) + h as i32 - 1 + to) + 1
+}
+
+/// `Warped_Filters`.
+static WARP_TAPS: [[i16; 8]; 193] = {
+    let mut out = [[0; 8]; 193];
+    let mut i = 0;
+    while i < 193 * 8 {
+        out[i / 8][i % 8] = WARPED_FILTERS[i / 8][i % 8] as i16;
+        i += 1;
+    }
+    out
+};
+
+/// Rows of a plane that [`warp`] reads for a block that ends up around row
+/// `y4`.
+pub fn warp_rows_needed(y4: [i64; 2], height: usize) -> std::ops::Range<usize> {
+    let clamp = |row: i64| row.clamp(0, height as i64 - 1) as usize;
+    clamp(y4[0].min(y4[1]) - 7)..clamp(y4[0].max(y4[1]) + 7) + 1
+}
+
+with_avx2! {
+    /// Block warp process (section 7.11.3.5) for 8x8 samples. `position` is
+    /// that of their centre in the source, with 16 fractional bits. The
+    /// result is rounded by `InterRound1` and not clipped.
+    pub fn warp<P: Pixel> / warp_body / warp_avx2 (
+        source: Source<P>,
+        position: [i64; 2],
+        shear: [i32; 4],
+        bit_depth: u32,
+        compound: bool,
+        edge: &mut [P; WARP_EDGE],
+        out: &mut [i32; 64],
+    )
+}
+
+/// Room for the samples around a warped block.
+pub const WARP_EDGE: usize = EDGE_STRIDE * (STRIDE + EXTRA);
+
+#[inline(always)]
+fn warp_body<P: Pixel>(
+    source: Source<P>,
+    position: [i64; 2],
+    shear: [i32; 4],
+    bit_depth: u32,
+    compound: bool,
+    edge: &mut [P; WARP_EDGE],
+    out: &mut [i32; 64],
+) {
+    let [alpha, beta, gamma, delta] = shear;
+    let round0 = if bit_depth == 12 { 5 } else { 3 };
+    let round1 = if compound { 7 } else if bit_depth == 12 { 9 } else { 11 };
+    let whole = |v: i64| (v >> 16) as isize;
+    let part = |v: i64| (v & 0xffff) as i32;
+    let (x4, y4) = (whole(position[0]), whole(position[1]));
+    let (sx4, sy4) = (part(position[0]), part(position[1]));
+    let (src, stride) = window(&source, x4 - 7, y4 - 7, 15, 15, edge);
+    let taps = |s: i32| &WARP_TAPS[(((s + 512) >> 10) + 64).clamp(0, 192) as usize];
+    // Turned, so that the vertical filter reads runs as well.
+    let mut middle = [[0i16; 15]; 8];
+    for r in 0..15 {
+        let line = &src[r * stride..][..15];
+        let start = sx4 + beta * (r as i32 - 7);
+        for (c, middle) in middle.iter_mut().enumerate() {
+            let taps = taps(start + alpha * (c as i32 - 4));
+            let sum: i32 = taps.iter().zip(&line[c..c + 8]).map(|(&t, p)| t as i32 * p.get()).sum();
+            middle[r] = ((sum + (1 << (round0 - 1))) >> round0) as i16;
+        }
+    }
+    for (r, out) in out.chunks_exact_mut(8).enumerate() {
+        let start = sy4 + delta * (r as i32 - 4);
+        for (c, (out, middle)) in out.iter_mut().zip(&middle).enumerate() {
+            let taps = taps(start + gamma * (c as i32 - 4));
+            let sum: i32 = taps.iter().zip(&middle[r..r + 8]).map(|(&t, &v)| t as i32 * v as i32).sum();
+            *out = (sum + (1 << (round1 - 1))) >> round1;
         }
     }
 }
@@ -616,7 +702,7 @@ mod tests {
             for row in samples.chunks_exact_mut(stride) {
                 row[..width].iter_mut().for_each(|s| *s = random.sample(bit_depth));
             }
-            let source = Source { samples: &samples, stride, width, height };
+            let source = Source { samples: &samples, first: 0, stride, width, height };
             let mut scratch = Scratch::default();
             for case in 0..6 * 256 {
                 let (w, h) = [(16, 8), (8, 16), (4, 4), (2, 8), (4, 2)][case % 5];
