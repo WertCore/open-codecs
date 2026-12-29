@@ -89,10 +89,12 @@ fn levels(c: &mut Cabac, cat: &Cat, map: Map, mut emit: impl FnMut(usize, i32)) 
             Map::ChromaDc => (i.min(2), i.min(2)),
             Map::Block8 => (SIG8[i] as usize, LAST8[i] as usize),
         };
-        if e.decision(&mut ctx[(cat.sig + sig) & 511]) == 1 {
+        // For both decisions.
+        e.ensure(16);
+        if e.decision_ready(&mut ctx[(cat.sig + sig) & 511]) == 1 {
             index[n & 63] = i as u8;
             n += 1;
-            if e.decision(&mut ctx[(cat.last + last) & 511]) == 1 {
+            if e.decision_ready(&mut ctx[(cat.last + last) & 511]) == 1 {
                 break;
             }
         }
@@ -105,7 +107,8 @@ fn levels(c: &mut Cabac, cat: &Cat, map: Map, mut emit: impl FnMut(usize, i32)) 
     let rest_max = if map == Map::ChromaDc { 8 } else { 9 };
     for &i in index[..n].iter().rev() {
         let mut abs = 1i32;
-        if e.decision(&mut ctx[(cat.abs + first) & 511]) == 0 {
+        e.ensure(16);
+        if e.decision_ready(&mut ctx[(cat.abs + first) & 511]) == 0 {
             first += (first != 0 && first < 4) as usize;
         } else {
             abs = 2;
@@ -114,7 +117,10 @@ fn levels(c: &mut Cabac, cat: &Cat, map: Map, mut emit: impl FnMut(usize, i32)) 
                 abs += 1;
             }
             if abs == 15 {
-                let suffix = e.exp_golomb(0);
+                // By way of a copy, or `e` would have to stay in memory.
+                let mut long = e;
+                let suffix = long.exp_golomb(0);
+                e = long;
                 abs += suffix.ok_or(Error::Invalid("coeff_abs_level suffix too long"))?;
                 // The magnitude 2^15 is legal as a negative level.
                 if abs > MAX_LEVEL + 1 {

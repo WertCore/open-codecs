@@ -272,88 +272,100 @@ fn moved_whole(p: &Motion, q: &Motion) -> u32 {
     !alike as u32 * 15
 }
 
-/// Boundary strengths of the four vertical and four horizontal edges of an
-/// inter macroblock: for each edge the segments with bS = 2 and, among the
-/// others, those with bS = 1. Edges to a neighbour that is intra or not
-/// filtered are left at 0.
-type Strengths = [[(u8, u8); 4]; 2];
+/// Boundary strengths of the four edges of one direction in a macroblock:
+/// bit 4 * e + k is segment k of edge e. Segments in neither mask have
+/// bS = 0. An edge to an intra neighbour is left out.
+#[derive(Clone, Copy, Default)]
+struct Strengths {
+    two: u16,
+    /// Never overlaps with `two`.
+    one: u16,
+}
 
+/// The bits of a 4x4 block mask with rows and columns swapped.
+#[inline(always)]
+fn transpose4(m: u16) -> u16 {
+    let t = (m ^ m >> 3) & 0x0a0a;
+    let m = m ^ t ^ t << 3;
+    let t = (m ^ m >> 6) & 0x00cc;
+    m ^ t ^ t << 6
+}
+
+/// Strengths of the vertical and the horizontal edges of an inter
+/// macroblock.
 #[inline]
 fn strengths(
     (q, qm): (&MbInfo, &Motion),
     left: Option<(&MbInfo, &Motion)>,
     top: Option<(&MbInfo, &Motion)>,
-) -> Strengths {
-    let mut bs = [[(0, 0); 4]; 2];
-    let transform8 = q.is(flag::TRANSFORM8);
-    let inter = |n: &(&MbInfo, &Motion)| !n.0.is(flag::INTRA);
-    // Segments with a coefficient on either side. In `v` they are gathered
-    // from a column, bits k, k + 4, k + 8 and k + 12.
-    let nz = q.nonzero as u32;
-    let column = |m: u32| (m & 0x1111).wrapping_mul(0x1248) >> 12 & 15;
-    if let Some((p, pm)) = left.filter(inter) {
-        let coded = column(p.nonzero as u32 >> 3 | nz);
-        let moved = if coded == 15 {
-            0
-        } else if p.flags & q.flags & flag::UNIFORM != 0 {
-            moved_whole(pm, qm)
-        } else {
-            moved(Side::col(pm, 3), Side::col(qm, 0))
+) -> [Strengths; 2] {
+    // Segments with a coefficient on either side.
+    let nz = [transpose4(q.nonzero), q.nonzero];
+    let edges = if q.is(flag::TRANSFORM8) {
+        0x0f0f
+    } else {
+        0xffff
+    };
+    let mut two = nz.map(|nz| (nz | nz << 4) & edges & 0xfff0);
+    let mut one = [0; 2];
+    for (d, side) in [left, top].into_iter().enumerate() {
+        let Some((p, pm)) = side else {
+            continue;
         };
-        bs[0][0] = (coded as u8, (moved & !coded) as u8);
-    }
-    if let Some((p, pm)) = top.filter(inter) {
-        let coded = (p.nonzero as u32 >> 12 | nz) & 15;
-        let moved = if coded == 15 {
-            0
-        } else if p.flags & q.flags & flag::UNIFORM != 0 {
+        if p.is(flag::INTRA) {
+            continue;
+        }
+        let last = if d == 0 {
+            transpose4(p.nonzero)
+        } else {
+            p.nonzero
+        };
+        let coded = (last >> 12 | nz[d]) & 15;
+        let moved = if p.flags & q.flags & flag::UNIFORM != 0 {
             moved_whole(pm, qm)
+        } else if d == 0 {
+            moved(Side::col(pm, 3), Side::col(qm, 0))
         } else {
             moved(Side::row(pm, 3), Side::row(qm, 0))
         };
-        bs[1][0] = (coded as u8, (moved & !coded) as u8);
+        two[d] |= coded;
+        one[d] = moved as u16;
     }
-    let uniform = q.is(flag::UNIFORM);
-    if uniform && nz == 0 {
-        return bs;
-    }
-    let step = if transform8 { 2 } else { 1 };
-    for e in (step..4).step_by(step) {
-        let coded = [
-            column(nz >> e | nz >> (e - 1)),
-            (nz >> (4 * e) | nz >> (4 * e - 4)) & 15,
-        ];
-        let moved = if uniform || e % 2 == 1 && q.is(flag::WHOLE_8X8) {
-            [0; 2]
+    if !q.is(flag::UNIFORM) {
+        let step = if q.is(flag::TRANSFORM8 | flag::WHOLE_8X8) {
+            2
         } else {
-            [
-                moved(Side::col(qm, e - 1), Side::col(qm, e)),
-                moved(Side::row(qm, e - 1), Side::row(qm, e)),
-            ]
+            1
         };
-        for d in 0..2 {
-            bs[d][e] = (coded[d] as u8, (moved[d] & !coded[d]) as u8);
+        for e in (step..4).step_by(step) {
+            let across = moved(Side::col(qm, e - 1), Side::col(qm, e));
+            let down = moved(Side::row(qm, e - 1), Side::row(qm, e));
+            one[0] |= (across as u16) << (4 * e);
+            one[1] |= (down as u16) << (4 * e);
         }
     }
-    bs
+    [0, 1].map(|d| Strengths {
+        two: two[d],
+        one: one[d] & !two[d],
+    })
 }
 
-/// How to filter an edge of four segments.
+/// How to filter an edge of four segments, for luma or for Cb and Cr.
 #[derive(Clone, Copy, Debug)]
 struct Filter<const N: usize> {
-    /// Thresholds for luma, or for Cb and Cr.
     alpha: [u8; N],
     beta: [u8; N],
     /// t'C0 per segment, or -1 where bS is 0. Not used if bS is 4.
     tc0: [[i8; 4]; N],
 }
 
-/// The offsets of a slice and the quantisers on both sides, looked up.
+/// Tables 8-16 and 8-17 for the offsets of a slice and the quantisers on
+/// both sides.
 #[derive(Clone, Copy)]
 struct Thresholds {
     alpha: u8,
     beta: u8,
-    tc0: [i8; 3],
+    index_a: u8,
 }
 
 impl Thresholds {
@@ -365,7 +377,7 @@ impl Thresholds {
         Thresholds {
             alpha: ALPHA[a],
             beta: BETA[b],
-            tc0: [0, 1, 2].map(|bs| TC0[bs][a] as i8),
+            index_a: a as u8,
         }
     }
 
@@ -375,18 +387,35 @@ impl Thresholds {
         self.alpha == 0 || self.beta == 0
     }
 
+    /// t'C0 for an edge of intra blocks (bS = 3).
+    #[inline(always)]
+    fn three(&self) -> [i8; 4] {
+        [TC0[2][self.index_a as usize % 52] as i8; 4]
+    }
+
     /// t'C0 for segments of strength 2 and 1.
     #[inline(always)]
-    fn segments(&self, (two, one): (u8, u8)) -> [i8; 4] {
-        [0, 1, 2, 3].map(|k| {
-            if two >> k & 1 != 0 {
-                self.tc0[1]
-            } else if one >> k & 1 != 0 {
-                self.tc0[0]
-            } else {
-                -1
+    fn segments(&self, two: u16, one: u16) -> [i8; 4] {
+        /// Four bits as four bytes.
+        const BYTES: [u32; 16] = {
+            let mut t = [0; 16];
+            let mut i = 0;
+            while i < 16 {
+                t[i] = u32::from_le_bytes([
+                    255 * (i & 1) as u8,
+                    255 * (i >> 1 & 1) as u8,
+                    255 * (i >> 2 & 1) as u8,
+                    255 * (i >> 3) as u8,
+                ]);
+                i += 1;
             }
-        })
+            t
+        };
+        let a = self.index_a as usize % 52;
+        let all = |v: u8| v as u32 * 0x0101_0101;
+        let (two, one) = (BYTES[two as usize & 15], BYTES[one as usize & 15]);
+        let tc0 = two & all(TC0[1][a]) | one & all(TC0[0][a]) | !(two | one);
+        tc0.to_le_bytes().map(|b| b as i8)
     }
 }
 
@@ -396,18 +425,17 @@ impl Thresholds {
 pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
     let w = cur.width_mbs;
     let chroma = cur.chroma_format_idc == 1;
-    let infos = &cur.mb_infos;
+    let row = &cur.mb_infos[my * w..][..w];
+    let row_above = &cur.mb_infos[my.saturating_sub(1) * w..][..w];
     let frame = cur.frame.unpublished();
     debug_assert_eq!(frame.row, my);
-    let motion = &*frame.motion;
+    let motion = &frame.motion[..w];
     let (ys, cs) = (w * 16, w * 8);
     let y_row = (my * 16 - frame.luma_line) * ys;
     let c_row = (my * 8 - frame.chroma_line) * cs;
     let y = frame.y;
     let [cb, cr] = frame.c;
-    for mx in 0..w {
-        let addr = my * w + mx;
-        let q = &infos[addr];
+    for (mx, q) in row.iter().enumerate() {
         let Some(sl) = cur.slices.get(q.slice as usize) else {
             continue;
         };
@@ -415,11 +443,11 @@ pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
             continue;
         }
         let filtered = |p: &&MbInfo| sl.disable_deblocking_filter_idc != 2 || p.slice == q.slice;
-        let left = (mx > 0).then(|| &infos[addr - 1]).filter(filtered);
-        let top = (my > 0).then(|| &infos[addr - w]).filter(filtered);
+        let left = (mx > 0).then(|| &row[mx - 1]).filter(filtered);
+        let top = (my > 0).then(|| &row_above[mx]).filter(filtered);
         let intra = q.is(flag::INTRA);
         let bs = if intra {
-            Strengths::default()
+            [Strengths::default(); 2]
         } else {
             strengths(
                 (q, &motion[mx]),
@@ -428,31 +456,37 @@ pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
             )
         };
         let sides = [left, top];
-        let step = if q.is(flag::TRANSFORM8) { 2 } else { 1 };
-        // Filter one kind of edge: `$n` components with quantisers `$qp`.
-        // Gives the filter and whether bS is 4, if there is anything to do.
-        let edge = |d: usize, e: usize| -> Option<(&MbInfo, bool)> {
-            let p = if e == 0 { sides[d]? } else { q };
-            let strong = e == 0 && (intra || p.is(flag::INTRA));
-            (strong || intra || bs[d][e] != (0, 0)).then_some((p, strong))
-        };
-        let segments = |t: &Thresholds, d: usize, e: usize| {
+        // Edges with bS = 4, which are edges to another macroblock.
+        let strong = sides.map(|p| p.is_some_and(|p| intra || p.is(flag::INTRA)));
+        // Segments to look at, those of a whole edge where bS is 3 or 4.
+        let active = [0, 1].map(|d| {
+            let inside = match (intra, q.is(flag::TRANSFORM8)) {
+                (true, true) => 0x0f00,
+                (true, false) => 0xfff0,
+                _ => bs[d].two | bs[d].one,
+            };
+            inside | if strong[d] { 15 } else { 0 }
+        });
+        if active == [0; 2] {
+            continue;
+        }
+        let tc0 = |t: &Thresholds, d: usize, e: u32| {
             if intra {
-                [t.tc0[2]; 4]
+                t.three()
             } else {
-                t.segments(bs[d][e])
+                t.segments(bs[d].two >> (4 * e), bs[d].one >> (4 * e))
             }
         };
         let inner = Thresholds::new(sl, q.qp, q.qp);
+        let inner_mask = if inner.never() { 15 } else { 0xffff };
         for d in 0..2 {
-            for e in (0..4).step_by(step) {
-                let Some((p, strong)) = edge(d, e) else {
-                    continue;
-                };
-                let t = if p.qp == q.qp {
-                    inner
-                } else {
-                    Thresholds::new(sl, p.qp, q.qp)
+            let mut rest = active[d] & inner_mask;
+            while rest != 0 {
+                let e = rest.trailing_zeros() / 4;
+                rest &= !(15 << (4 * e));
+                let t = match sides[d] {
+                    Some(p) if e == 0 && p.qp != q.qp => Thresholds::new(sl, p.qp, q.qp),
+                    _ => inner,
                 };
                 if t.never() {
                     continue;
@@ -460,40 +494,48 @@ pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
                 let filter = Filter {
                     alpha: [t.alpha],
                     beta: [t.beta],
-                    tc0: [segments(&t, d, e)],
+                    tc0: [tc0(&t, d, e)],
                 };
+                let strong = e == 0 && strong[d];
                 let at = y_row + mx * 16;
                 if d == 0 {
-                    luma_edge::<true>(y, at + 4 * e, ys, &filter, strong);
+                    luma_edge::<true>(y, at + 4 * e as usize, ys, &filter, strong);
                 } else {
-                    luma_edge::<false>(y, at + 4 * e * ys, ys, &filter, strong);
+                    luma_edge::<false>(y, at + 4 * e as usize * ys, ys, &filter, strong);
                 }
             }
         }
-        if !chroma {
-            continue;
-        }
         // A chroma edge has the strengths of the luma edge at the same place,
         // which for 4:2:0 are the first and third.
+        if !chroma || (active[0] | active[1]) & 0x0f0f == 0 {
+            continue;
+        }
         for d in 0..2 {
             for e in [0, 2] {
-                let Some((p, strong)) = edge(d, e) else {
+                if active[d] >> (4 * e) & 15 == 0 {
                     continue;
+                }
+                let p = sides[d].filter(|_| e == 0).unwrap_or(q);
+                let t0 = Thresholds::new(sl, p.qpc[0], q.qpc[0]);
+                let t1 = if p.qpc[0] == p.qpc[1] && q.qpc[0] == q.qpc[1] {
+                    t0
+                } else {
+                    Thresholds::new(sl, p.qpc[1], q.qpc[1])
                 };
-                let t = [0, 1].map(|c| Thresholds::new(sl, p.qpc[c], q.qpc[c]));
-                if t[0].never() && t[1].never() {
+                if t0.never() && t1.never() {
                     continue;
                 }
                 let filter = Filter {
-                    alpha: [t[0].alpha, t[1].alpha],
-                    beta: [t[0].beta, t[1].beta],
-                    tc0: [segments(&t[0], d, e), segments(&t[1], d, e)],
+                    alpha: [t0.alpha, t1.alpha],
+                    beta: [t0.beta, t1.beta],
+                    tc0: [tc0(&t0, d, e), tc0(&t1, d, e)],
                 };
+                let strong = e == 0 && strong[d];
                 let at = c_row + mx * 8;
                 if d == 0 {
-                    chroma_edge::<true>([cb, cr], at + 2 * e, cs, &filter, strong);
+                    chroma_edge::<true>([cb, cr], at + 2 * e as usize, cs, &filter, strong);
                 } else {
-                    chroma_edge::<false>([cb, cr], at + 2 * e * cs, cs, &filter, strong);
+                    chroma_edge::<false>([cb, cr], at + 2 * e as usize * cs, cs, &filter, strong);
                 }
             }
         }
@@ -1507,9 +1549,10 @@ mod tests {
                         boundary_strength(q, 4 * e - 4 + k, q, 4 * e + k, false)
                     };
                     for (d, expected) in [v, h].into_iter().enumerate() {
-                        let (two, one) = bs[d][e];
+                        let Strengths { two, one } = bs[d];
                         assert_eq!(two & one, 0);
-                        let got = 2 * (two >> k & 1) + (one >> k & 1);
+                        let bit = 4 * e + k;
+                        let got = 2 * (two >> bit & 1) as u8 + (one >> bit & 1) as u8;
                         assert_eq!(got, expected, "seed {seed} direction {d} edge {e}.{k}");
                         seen[got as usize] += 1;
                     }
