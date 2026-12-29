@@ -125,6 +125,29 @@ impl Sps {
         self.frame_crop_top_offset as usize * unit_y
     }
 
+    /// The crop window must leave at least one sample in each direction
+    /// (7.4.2.1.1: CropUnitX * (left + right) < PicWidthInSamplesL, and
+    /// the same for rows). Computed in 64 bits: the offsets are ue(v).
+    fn check_cropping(&self) -> Result<()> {
+        let (sub_w, sub_h) = crate::picture::Picture::subsampling(self.chroma_format_idc);
+        let (unit_x, unit_y) = if self.chroma_format_idc == 0 {
+            (1u64, 1u64)
+        } else {
+            (sub_w as u64, sub_h as u64)
+        };
+        let unit_y = unit_y * if self.frame_mbs_only_flag { 1 } else { 2 };
+        let horizontal =
+            (self.frame_crop_left_offset as u64 + self.frame_crop_right_offset as u64) * unit_x;
+        let vertical =
+            (self.frame_crop_top_offset as u64 + self.frame_crop_bottom_offset as u64) * unit_y;
+        if horizontal >= self.width() as u64 || vertical >= self.height() as u64 {
+            return Err(Error::InvalidParameterSet(
+                "frame cropping removes the whole picture",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn parse_nal(nal: &[u8]) -> Result<Sps> {
         if nal.len() < 4 {
             return Err(Error::InvalidParameterSet("SPS too short"));
@@ -266,7 +289,7 @@ impl Sps {
         } else {
             (None, None)
         };
-        Ok(Sps {
+        let sps = Sps {
             profile_idc,
             level_idc,
             sps_id,
@@ -301,7 +324,9 @@ impl Sps {
             max_dec_frame_buffering,
             scaling4,
             scaling8,
-        })
+        };
+        sps.check_cropping()?;
+        Ok(sps)
     }
 
     /// Pictures that may precede another in decoding order but follow
@@ -764,6 +789,43 @@ mod tests {
         let mut nal = vec![0x67];
         nal.extend_from_slice(&w.finish());
         nal
+    }
+
+    /// Baseline SPS, 2x2 macroblocks, with the given crop offsets.
+    fn cropped_sps(left: u32, right: u32, top: u32, bottom: u32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(66, 8);
+        w.bits(0xe0, 8);
+        w.bits(30, 8);
+        w.ue(0); // sps_id
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(2); // pic_order_cnt_type = 2
+        w.ue(1); // max_num_ref_frames
+        w.flag(false); // gaps
+        w.ue(1); // 32 samples wide
+        w.ue(1); // 32 samples high
+        w.flag(true); // frame_mbs_only
+        w.flag(true); // direct_8x8_inference
+        w.flag(true); // cropping
+        for v in [left, right, top, bottom] {
+            w.ue(v);
+        }
+        w.flag(false); // vui
+        let mut nal = vec![0x67];
+        nal.extend_from_slice(&w.finish());
+        nal
+    }
+
+    #[test]
+    fn cropping_must_leave_a_picture() {
+        // 4:2:0 crop units are 2 samples: 15 + 0 units leave 2 columns.
+        let sps = Sps::parse_nal(&cropped_sps(15, 0, 1, 2)).unwrap();
+        assert_eq!(sps.visible_size(), (2, 26));
+        assert_eq!((sps.crop_left(), sps.crop_top()), (30, 2));
+        // 16 units remove all 32 columns; huge offsets must not overflow.
+        assert!(Sps::parse_nal(&cropped_sps(16, 0, 0, 0)).is_err());
+        assert!(Sps::parse_nal(&cropped_sps(0, 0, 8, 8)).is_err());
+        assert!(Sps::parse_nal(&cropped_sps(u32::MAX - 1, u32::MAX - 1, 0, 0)).is_err());
     }
 
     #[test]

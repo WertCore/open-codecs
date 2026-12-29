@@ -134,6 +134,7 @@ fn frame_of(picture: Picture) -> Frame {
     };
     // The window of `source` starting at (x0, y0), clipped to the plane.
     let crop = |source: &oc_avc::picture::Plane, x0: usize, y0: usize, w: usize, h: usize| {
+        let (x0, y0) = (x0.min(source.width), y0.min(source.height));
         let w = w.min(source.width.saturating_sub(x0));
         let h = h.min(source.height.saturating_sub(y0));
         let mut data = Vec::with_capacity(w * h);
@@ -155,9 +156,14 @@ fn frame_of(picture: Picture) -> Frame {
             (Some(crop(&u, x0, y0, w, h)), Some(crop(&v, x0, y0, w, h)))
         }
     };
+    let y = crop(&y, crop_left, crop_top, vw, vh);
     Frame {
-        info,
-        y: crop(&y, crop_left, crop_top, vw, vh),
+        info: FrameInfo {
+            width: y.stride,
+            height: y.height,
+            ..info
+        },
+        y,
         u,
         v,
     }
