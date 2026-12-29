@@ -448,20 +448,16 @@ impl Decoder {
     }
 
     /// Ends the stream: returns every picture still held back, in output
-    /// order, with the errors of those that could not be decoded.
-    pub fn flush(&mut self) -> Vec<Result<Picture>> {
+    /// order, with the errors of those that could not be decoded. The pictures
+    /// are made one at a time, and those that the caller leaves are dropped.
+    pub fn flush(&mut self) -> Flush<'_> {
         // A picture that is not complete by now never will be.
         let unfinished = match self.current.take() {
             Some(current) => self.close(current),
             None => Ok(()),
         };
         self.output_until(0);
-        let mut out: Vec<_> = std::iter::from_fn(|| self.next_output(true).transpose()).collect();
-        out.extend(unfinished.err().map(Err));
-        self.in_flight.clear();
-        let mut done = self.worker_timings.lock().unwrap_or_else(|e| e.into_inner());
-        self.timings.add(std::mem::take(&mut done));
-        out
+        Flush { decoder: self, unfinished: unfinished.err() }
     }
 
     /// Ends the current picture when the next one begins. Whether it was
@@ -741,6 +737,31 @@ impl Decoder {
             self.prev_tid0_poc = poc;
         }
         poc
+    }
+}
+
+/// The last pictures of a stream, returned by [`Decoder::flush`].
+pub struct Flush<'a> {
+    decoder: &'a mut Decoder,
+    unfinished: Option<Error>,
+}
+
+impl Iterator for Flush<'_> {
+    type Item = Result<Picture>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.decoder.next_output(true).transpose();
+        next.or_else(|| self.unfinished.take().map(Err))
+    }
+}
+
+impl Drop for Flush<'_> {
+    fn drop(&mut self) {
+        self.decoder.ready.clear();
+        self.decoder.noted = None;
+        self.decoder.in_flight.clear();
+        let mut done = self.decoder.worker_timings.lock().unwrap_or_else(|e| e.into_inner());
+        self.decoder.timings.add(std::mem::take(&mut done));
     }
 }
 

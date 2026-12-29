@@ -38,7 +38,7 @@ mod threads;
 pub mod trace;
 pub mod transform;
 
-pub use decoder::Decoder;
+pub use decoder::{Decoder, Flush};
 pub use error::{Error, Result};
 
 /// HEVC profiles as defined by Annex A of ITU-T H.265.

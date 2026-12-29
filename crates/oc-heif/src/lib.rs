@@ -2767,7 +2767,7 @@ fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<(P
         }
         index += length;
     }
-    if let Some(pic) = decoder.flush().pop() {
+    if let Some(pic) = decoder.flush().last() {
         last = Some(pic.map_err(|e| Error(format!("HEVC item: {e}")))?);
     }
     let mut picture = last.ok_or_else(|| Error("HEVC item produced no picture".into()))?;
