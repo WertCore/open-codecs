@@ -22,8 +22,9 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"DAVC"),
     ],
     extensions: &[".h264", ".264", ".avc"],
-    // CAVLC subset only: registering it as a preferred system decoder would
-    // take H.264 playback away from a complete system decoder.
+    // Progressive 8-bit 4:2:0/4:0:0 only (interlaced, 4:2:2/4:4:4 and high
+    // bit depth are rejected) and slower than the inbox decoder: registering
+    // it as preferred would take H.264 playback away from a complete one.
     preferred: false,
 };
 
