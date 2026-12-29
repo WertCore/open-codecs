@@ -140,24 +140,18 @@ impl<'a> Ctx<'a> {
         self.lists.poc.iter().flatten().all(|&poc| poc <= self.poc)
     }
 
-    fn ctb_bits(&self) -> u32 {
-        self.log2_ctb - self.log2_min_tb
-    }
-
-    /// Address of a 4x4/transform block in z-scan order (8.5.3.2.3).
-    fn zscan_addr(&self, x: usize, y: usize) -> u64 {
-        let bits = self.ctb_bits();
-        let per_ctb = 1usize << bits;
-        let mask = per_ctb - 1;
-        let bx = (x >> self.log2_min_tb) & mask;
-        let by = (y >> self.log2_min_tb) & mask;
-        let mut z = 0usize;
-        for i in 0..bits {
-            z |= ((bx >> i) & 1) << (2 * i);
-            z |= ((by >> i) & 1) << (2 * i + 1);
-        }
+    /// Address of a transform block in z-scan order (6.5.2).
+    fn zscan_addr(&self, x: usize, y: usize) -> usize {
+        // The bits of a coordinate in the even positions. A coding tree block
+        // has at most 16 transform blocks to a side.
+        const SPREAD: [u8; 16] = [0, 1, 4, 5, 16, 17, 20, 21, 64, 65, 68, 69, 80, 81, 84, 85];
+        let bits = self.log2_ctb - self.log2_min_tb;
+        let mask = (1usize << bits) - 1;
+        let bx = (x >> self.log2_min_tb) & mask & 15;
+        let by = (y >> self.log2_min_tb) & mask & 15;
+        let z = SPREAD[bx] as usize | (SPREAD[by] as usize) << 1;
         let ctb = (y >> self.log2_ctb) * self.ctb_per_row + (x >> self.log2_ctb);
-        (ctb << (2 * bits)) as u64 + z as u64
+        ctb << (2 * bits) | z
     }
 
     /// Availability of a neighbouring block for motion prediction (8.5.3.2.3).
@@ -182,13 +176,13 @@ impl<'a> Ctx<'a> {
         if xn >= self.width || yn >= self.height {
             return false;
         }
-        let slice = self.info.slice_id[self.info.index(xp, yp)];
-        if self.info.slice_id[self.info.index(xn, yn)] != slice {
+        let (here, there) = (self.info.index(xp, yp), self.info.index(xn, yn));
+        if self.info.slice_id[there] != self.info.slice_id[here] {
             return false;
         }
         // Tiles are independent for motion prediction too (H.265 8.5.3.2.2):
         // a neighbour in another tile is unavailable.
-        if self.info.tile_id[self.info.index(xn, yn)] != self.info.tile_id[self.info.index(xp, yp)] {
+        if self.info.tile_id[there] != self.info.tile_id[here] {
             return false;
         }
         let same_cb = xc <= xn && xn < xc + ncs && yc <= yn && yn < yc + ncs;
@@ -197,7 +191,7 @@ impl<'a> Ctx<'a> {
         } else {
             self.zscan_addr(xn, yn) <= self.zscan_addr(xp, yp)
         };
-        avail && !matches!(self.info.pred_at(xn, yn), PRED_INTRA | PRED_PCM)
+        avail && !matches!(self.info.pred_mode[there], PRED_INTRA | PRED_PCM)
     }
 
     /// Discards candidates that fall into the same merging estimation region.
@@ -466,9 +460,10 @@ pub fn merge_candidate(
 ) -> Result<Motion> {
     let single_mcl = ctx.log2_parallel_merge > 2 && ncs == 8;
     let (mxp, myp, mw, mh) = if single_mcl { (xc, yc, ncs, ncs) } else { (xp, yp, npbw, npbh) };
-    let mut list = merge_candidates(ctx, xc, yc, ncs, mxp, myp, mw, mh, part_idx, max_cand);
     // Later candidates never change earlier ones, so the list only has to
     // grow as far as the one that is used.
+    let enough = max_cand.min(idx + 1);
+    let mut list = merge_candidates(ctx, xc, yc, ncs, mxp, myp, mw, mh, part_idx, enough);
     if list.len() <= idx && list.len() < max_cand {
         let mut col = Motion::default();
         if let Some(mv) = temporal_mv(ctx, mxp, myp, mw, mh, 0, 0)? {

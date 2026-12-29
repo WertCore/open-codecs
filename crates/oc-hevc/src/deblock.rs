@@ -290,20 +290,27 @@ fn luma_segment(
     keep: [bool; 2],
     max: i32,
 ) {
-    let s = load::<8>(plane, x, y, vertical);
-    let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
-    let dp = [0, 3].map(|i| (p2[i] - 2 * p1[i] + p0[i]).abs());
-    let dq = [0, 3].map(|i| (q2[i] - 2 * q1[i] + q0[i]).abs());
+    // The decisions need two of the four lines, and most segments end here.
+    let w = plane.width;
+    let (along, across) = if vertical { (w, 1) } else { (1, w) };
+    let block = &plane.data[y * w + x - 4 * across..][..3 * along + 7 * across + 1];
+    let line = |i: usize| -> [i32; 8] { std::array::from_fn(|k| block[i * along + k * across] as i32) };
+    let ends = [line(0), line(3)];
+    let bend = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
+    let dp = ends.map(|l| bend(l[1], l[2], l[3]));
+    let dq = ends.map(|l| bend(l[6], l[5], l[4]));
     let d = dp[0] + dq[0] + dp[1] + dq[1];
     if d >= beta {
         return;
     }
-    let strong = [0, 1].iter().all(|&n| {
-        let i = [0, 3][n];
+    let strong = (0..2).all(|n| {
+        let l = &ends[n];
         2 * (dp[n] + dq[n]) < beta >> 2
-            && (p3[i] - p0[i]).abs() + (q0[i] - q3[i]).abs() < beta >> 3
-            && (p0[i] - q0[i]).abs() < (5 * tc + 1) >> 1
+            && (l[0] - l[3]).abs() + (l[4] - l[7]).abs() < beta >> 3
+            && (l[3] - l[4]).abs() < (5 * tc + 1) >> 1
     });
+    let s = load::<8>(plane, x, y, vertical);
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
     let mut out = s;
     let (from, to);
     if strong {
