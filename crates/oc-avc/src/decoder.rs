@@ -458,6 +458,9 @@ pub struct Decoder {
     prev_ref_poc_lsb: i32,
     prev_frame_num: u32,
     prev_frame_num_offset: i32,
+    /// PrevRefFrameNum (7.4.3): frame_num of the last reference picture,
+    /// or of the last frame inferred for a frame_num gap.
+    prev_ref_frame_num: u32,
     max_long_term_frame_idx: Option<u32>,
     reorder_depth: usize,
     debug: bool,
@@ -482,6 +485,7 @@ impl Decoder {
             prev_ref_poc_lsb: 0,
             prev_frame_num: 0,
             prev_frame_num_offset: 0,
+            prev_ref_frame_num: 0,
             max_long_term_frame_idx: None,
             reorder_depth: 16,
             debug: std::env::var_os("OC_AVC_DEBUG").is_some(),
@@ -694,6 +698,8 @@ impl Decoder {
             // pictures still waiting for output belong to the previous epoch.
             self.dpb.clear();
             self.max_long_term_frame_idx = None;
+        } else {
+            self.fill_frame_num_gap(&sps, sh.frame_num);
         }
         let (poc, msb, top, frame_num_offset) = self.compute_poc(&sps, &sh, is_idr, nal_ref_idc);
         let (vw, vh) = sps.visible_size();
@@ -933,6 +939,7 @@ impl Decoder {
             cur.frame_num_offset
         };
         if is_ref {
+            self.prev_ref_frame_num = if cur.has_mmco5 { 0 } else { cur.frame_num };
             if cur.has_mmco5 {
                 self.prev_ref_poc_msb = 0;
                 self.prev_ref_poc_lsb = cur.top_poc - cur.poc;
@@ -1047,8 +1054,17 @@ impl Decoder {
         // either; for damaged streams the same eviction (falling back to
         // the lowest long-term index) keeps the DPB within
         // max_num_ref_frames instead of growing without bound.
-        let max_refs = cur.sps.max_num_ref_frames.max(1) as usize;
-        let fnum = cur.frame_num;
+        self.sliding_window(cur.sps.max_num_ref_frames, max_frame_num, cur.frame_num);
+        self.dpb.retain(|e| e.is_ref());
+        self.dpb.push(entry);
+    }
+
+    /// Make room for one more reference frame (8.2.5.3): evict the
+    /// short-term frame with the smallest FrameNumWrap. A conforming
+    /// stream never needs more; for damaged streams the lowest long-term
+    /// index goes next so the DPB stays within max_num_ref_frames.
+    fn sliding_window(&mut self, max_num_ref_frames: u32, max_frame_num: u32, fnum: u32) {
+        let max_refs = max_num_ref_frames.max(1) as usize;
         while self.dpb.iter().filter(|e| e.is_ref()).count() >= max_refs {
             let oldest = self
                 .dpb
@@ -1079,7 +1095,71 @@ impl Decoder {
             }
         }
         self.dpb.retain(|e| e.is_ref());
-        self.dpb.push(entry);
+    }
+
+    /// Gaps in frame_num (8.2.5.2): every skipped frame_num value is
+    /// inferred as a "non-existing" short-term frame and goes through the
+    /// sliding window, so later sliding-window evictions and PicNum-based
+    /// list modifications and MMCOs address the same frames as the
+    /// encoder's. Non-existing frames are never output; a conforming
+    /// stream never predicts from them, so their samples are only a
+    /// placeholder. Streams that do not allow gaps get the same
+    /// treatment as the recovery from a lost frame.
+    fn fill_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
+        let max = sps.max_frame_num();
+        let prev = self.prev_ref_frame_num;
+        if frame_num == prev || frame_num == (prev + 1) % max {
+            return;
+        }
+        let gap = (frame_num + max - prev - 1) % max;
+        // Only the last max_num_ref_frames inferred frames can survive
+        // the sliding window, so only those get placeholder samples.
+        let keep = sps.max_num_ref_frames.max(1);
+        let (vw, vh) = sps.visible_size();
+        let mut placeholder: Option<Arc<Picture>> = None;
+        for k in 0..gap {
+            let unused = (prev + 1 + k) % max;
+            let frame_num_offset = if self.prev_frame_num > unused {
+                self.prev_frame_num_offset + max as i32
+            } else {
+                self.prev_frame_num_offset
+            };
+            self.sliding_window(sps.max_num_ref_frames, max, unused);
+            let picture = if gap - k <= keep {
+                let mut p = Picture::new(
+                    sps.width(),
+                    sps.height(),
+                    vw,
+                    vh,
+                    sps.bit_depth_luma,
+                    sps.chroma_format_idc,
+                );
+                p.id = self.next_pic_id;
+                self.next_pic_id = self.next_pic_id.wrapping_add(1) & 0x3fff_ffff;
+                Arc::new(p)
+            } else {
+                placeholder
+                    .get_or_insert_with(|| Arc::new(Picture::new(0, 0, 0, 0, 8, 0)))
+                    .clone()
+            };
+            // POC of an inferred frame only orders it in B-slice list
+            // initialisation; type 1/2 derive it from frame_num (8.2.1).
+            let poc = match sps.pic_order_cnt_type {
+                2 => 2 * (frame_num_offset + unused as i32),
+                _ => self.dpb.iter().map(|e| e.poc).max().unwrap_or(0),
+            };
+            self.dpb.push(DpbEntry {
+                picture,
+                frame_num: unused,
+                poc,
+                short_term: true,
+                long_term: false,
+                long_term_frame_idx: 0,
+            });
+            self.prev_frame_num = unused;
+            self.prev_frame_num_offset = frame_num_offset;
+            self.prev_ref_frame_num = unused;
+        }
     }
 
     /// Emit the next picture in output order once more pictures are
@@ -1163,5 +1243,86 @@ mod tests {
         .unwrap();
         let mut r = BitReader::new(&bytes);
         assert!(parse_pred_weight_table(&mut r, &sps, 1, 0, false).is_err());
+    }
+
+    fn gap_sps(max_refs: u32) -> Sps {
+        let mut sps = Sps::parse_nal(&[
+            0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
+            0x03, 0x00, 0x28, 0x3c, 0x48, 0x99, 0x20,
+        ])
+        .unwrap();
+        sps.log2_max_frame_num_minus4 = 0; // MaxFrameNum = 16
+        sps.max_num_ref_frames = max_refs;
+        sps.gaps_in_frame_num_value_allowed_flag = true;
+        sps
+    }
+
+    fn ref_frame(frame_num: u32, long_term_idx: Option<u32>) -> DpbEntry {
+        DpbEntry {
+            picture: Arc::new(Picture::new(16, 16, 16, 16, 8, 1)),
+            frame_num,
+            poc: 2 * frame_num as i32,
+            short_term: long_term_idx.is_none(),
+            long_term: long_term_idx.is_some(),
+            long_term_frame_idx: long_term_idx.unwrap_or(0),
+        }
+    }
+
+    fn short_term_nums(d: &Decoder) -> Vec<u32> {
+        let mut v: Vec<u32> = d
+            .dpb
+            .iter()
+            .filter(|e| e.short_term)
+            .map(|e| e.frame_num)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn frame_num_gap_slides_inferred_frames_past_long_term() {
+        // 8.2.5.2: frame_num jumps 5 -> 9, so frames 6, 7 and 8 are
+        // inferred one by one through the sliding window. The long-term
+        // frame is never evicted while a short-term one remains.
+        let sps = gap_sps(3);
+        let mut d = Decoder::new();
+        d.dpb = vec![
+            ref_frame(3, Some(0)),
+            ref_frame(4, None),
+            ref_frame(5, None),
+        ];
+        d.prev_ref_frame_num = 5;
+        d.prev_frame_num = 5;
+        d.fill_frame_num_gap(&sps, 9);
+        assert_eq!(short_term_nums(&d), vec![7, 8]);
+        assert_eq!(d.dpb.iter().filter(|e| e.long_term).count(), 1);
+        assert_eq!(d.prev_ref_frame_num, 8);
+    }
+
+    #[test]
+    fn frame_num_gap_across_wrap_uses_frame_num_wrap() {
+        // 14 -> 2 with MaxFrameNum 16 infers 15, 0, 1. Eviction order is by
+        // FrameNumWrap (8.2.4.1), so 13 and 14 leave before 15, and
+        // FrameNumOffset advances by MaxFrameNum exactly once.
+        let sps = gap_sps(2);
+        let mut d = Decoder::new();
+        d.dpb = vec![ref_frame(13, None), ref_frame(14, None)];
+        d.prev_ref_frame_num = 14;
+        d.prev_frame_num = 14;
+        d.fill_frame_num_gap(&sps, 2);
+        assert_eq!(short_term_nums(&d), vec![0, 1]);
+        assert_eq!(d.prev_frame_num, 1);
+        assert_eq!(d.prev_frame_num_offset, 16);
+    }
+
+    #[test]
+    fn consecutive_frame_num_infers_nothing() {
+        let sps = gap_sps(2);
+        let mut d = Decoder::new();
+        d.dpb = vec![ref_frame(4, None)];
+        d.prev_ref_frame_num = 4;
+        d.fill_frame_num_gap(&sps, 5);
+        d.fill_frame_num_gap(&sps, 4); // non-reference picture reusing frame_num
+        assert_eq!(short_term_nums(&d), vec![4]);
     }
 }
