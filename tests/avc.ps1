@@ -44,20 +44,15 @@ function Compare-Stream($name, $ann, $w, $h, $pixFmt) {
   & $ff -hide_banner -loglevel error -y -i $ann -f rawvideo -pix_fmt $pixFmt $ref 2>$null
   $out = & $dec $ann $oc 2>&1 | Out-String
   if ($LASTEXITCODE -ne 0) { $script:fail++; Write-Output ('FAIL {0} :: ocavcdecode failed: {1}' -f $name, (First $out)); return }
-  $frames = [int]((Get-Item $oc).Length / ($w * $h * 3 / 2))
   if ($pixFmt -eq 'gray') {
-    # 4:0:0: ocavcdecode writes neutral chroma; compare luma only.
-    $frames = [int]((Get-Item $ref).Length / ($w * $h))
-    $bytes = [System.IO.File]::ReadAllBytes($oc)
-    $ys = $w * $h; $luma = New-Object byte[] ($ys * $frames)
-    for ($f = 0; $f -lt $frames; $f++) { [Array]::Copy($bytes, $f * $ys * 3 / 2, $luma, $f * $ys, $ys) }
-    $lumaRef = [System.IO.File]::ReadAllBytes($ref)
-    $bad = 0; for ($i = 0; $i -lt $luma.Length; $i++) { if ($luma[$i] -ne $lumaRef[$i]) { $bad++ } }
-    if ($bad -eq 0 -and $luma.Length -eq $lumaRef.Length) { $script:pass++; Write-Output ('PASS ' + $name) }
-    else { $script:fail++; Write-Output ('FAIL {0} :: {1} differing luma samples' -f $name, $bad) }
-    return
+    # 4:0:0: ocavcdecode writes luma only, like FFmpeg's gray output, so
+    # the files compare sample for sample without a frame layout.
+    if ((Get-Item $oc).Length -ne (Get-Item $ref).Length) { $script:fail++; Write-Output ('FAIL {0} :: output size differs' -f $name); return }
+    $same = First (& $diff $ref $oc 8 2>&1 | Out-String)
+  } else {
+    $frames = [int]((Get-Item $oc).Length / ($w * $h * 3 / 2))
+    $same = First (& $diff $ref $oc 8 $w $h $frames 2>&1 | Out-String)
   }
-  $same = First (& $diff $ref $oc 8 $w $h $frames 2>&1 | Out-String)
   if ($same -match 'differing 0 ') { $script:pass++; Write-Output ('PASS ' + $name) }
   else { $script:fail++; Write-Output ('FAIL {0} :: {1}' -f $name, $same) }
 }
