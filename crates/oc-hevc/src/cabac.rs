@@ -307,6 +307,88 @@ impl<'a> CabacDecoder<'a> {
     }
 }
 
+/// A run of bypass bins, taken from the decoder many at a time.
+///
+/// One division gives as many bins as fit 32 bits next to the range (see
+/// [`CabacDecoder::read_bypass_bits`]). They are handed out from here, and the
+/// decoder moves on by those that were used. [`BypassBins::end`] has to follow
+/// before the next bin with a context.
+pub struct BypassBins {
+    /// The bins of the last division and how many they are.
+    quotient: u32,
+    count: u32,
+    /// The bins not used yet, from the top bit on, with zeros below.
+    window: u32,
+    left: u32,
+}
+
+impl BypassBins {
+    /// Bins of one division: with the nine bits of the range they fit 32.
+    const MOST: i32 = 23;
+
+    #[inline(always)]
+    pub fn begin(cabac: &CabacDecoder) -> Self {
+        let count = cabac.ahead.min(Self::MOST) as u32;
+        let quotient = (cabac.value >> (SCALE - count)) as u32 / cabac.range;
+        BypassBins { quotient, count, window: quotient << (32 - count), left: count }
+    }
+
+    /// Moves the decoder behind the bins used so far.
+    #[inline(always)]
+    pub fn end(&self, cabac: &mut CabacDecoder) {
+        let used = self.count - self.left;
+        let bins = self.quotient >> self.left;
+        cabac.value -= (bins as u64 * cabac.range as u64) << (SCALE - used);
+        cabac.value <<= used;
+        cabac.ahead -= used as i32;
+        cabac.refill();
+    }
+
+    #[inline(always)]
+    fn more(&mut self, cabac: &mut CabacDecoder) {
+        self.end(cabac);
+        *self = Self::begin(cabac);
+    }
+
+    /// Reads `count` bins, up to 32, most significant first.
+    #[inline(always)]
+    pub fn read(&mut self, cabac: &mut CabacDecoder, count: u32) -> u32 {
+        if count > 16 {
+            let high = self.read(cabac, count - 16);
+            return high << 16 | self.read(cabac, 16);
+        }
+        if count > self.left {
+            // At least 16 are there again.
+            self.more(cabac);
+        }
+        let bins = (self.window as u64) << count;
+        self.window = bins as u32;
+        self.left -= count;
+        (bins >> 32) as u32
+    }
+
+    /// Counts bins of one up to the first zero, which it reads too. Gives up
+    /// at some count above `max`.
+    #[inline(always)]
+    pub fn read_unary(&mut self, cabac: &mut CabacDecoder, max: u32) -> u32 {
+        let mut ones = 0;
+        loop {
+            let run = self.window.leading_ones();
+            ones += run;
+            if run < self.left {
+                self.window <<= run + 1;
+                self.left -= run + 1;
+                return ones;
+            }
+            self.left = 0;
+            if ones > max {
+                return ones;
+            }
+            self.more(cabac);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +539,41 @@ mod tests {
                     }
                 }
                 assert_eq!(fast.bit_position(), slow.position, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_of_bypass_bins_equals_single_ones() {
+        // Any bytes will do, with ones in a row for long prefixes.
+        let mut seed = 1u32;
+        let data: Vec<u8> = (0..4000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i % 97 < 6 && i > 9 { 0xff } else { (seed >> 24) as u8 & 0x7f }
+            })
+            .collect();
+        for align in [false, true] {
+            let mut one = CabacDecoder::new(&data).unwrap();
+            let mut many = CabacDecoder::new(&data).unwrap();
+            let mut models = [ContextModel::new(20, 1); 2];
+            for round in 0..900u32 {
+                assert_eq!(one.decode_bin(&mut models[0]), many.decode_bin(&mut models[1]));
+                // An encoder aligns too, so the offset is below the new range.
+                if align && one.value < 256 << SCALE {
+                    one.align_bypass();
+                    many.align_bypass();
+                }
+                let mut bins = BypassBins::begin(&many);
+                for i in 0..round % 5 {
+                    let count = (round * 7 + i * 5) % 33;
+                    let expected = (0..count).fold(0, |v, _| v << 1 | one.decode_bypass());
+                    assert_eq!(bins.read(&mut many, count), expected);
+                    let ones = one.decode_unary_bypass(u32::MAX);
+                    assert_eq!(bins.read_unary(&mut many, 1000), ones);
+                }
+                bins.end(&mut many);
+                assert_eq!(one.bit_position(), many.bit_position());
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Residual coding (H.265 7.3.8.11) and inverse quantization.
 
-use crate::cabac::{CabacDecoder, ContextModel};
+use crate::cabac::{BypassBins, CabacDecoder, ContextModel};
 use crate::contexts::*;
 use crate::error::{Error, Result};
 use crate::param::{Pps, Sps};
@@ -245,27 +245,19 @@ pub fn last_sig_ctx(cidx: usize, log2_size: u32, bin: u32) -> usize {
 
 /// Decodes coeff_abs_level_remaining (H.265 9.3.3.2).
 #[inline(always)]
-fn abs_level_remaining(cabac: &mut CabacDecoder, rice: u32) -> Result<i32> {
-    let mut prefix = 0u32;
-    while cabac.decode_bypass() == 1 {
-        prefix += 1;
-        if prefix > 32 {
-            return Err(Error::Cabac("coefficient level prefix overflow"));
-        }
+fn abs_level_remaining(cabac: &mut CabacDecoder, bins: &mut BypassBins, rice: u32) -> Result<i32> {
+    let prefix = bins.read_unary(cabac, 32);
+    if prefix > 32 {
+        return Err(Error::Cabac("coefficient level prefix overflow"));
     }
-    let value = if prefix < 3 {
-        let suffix = if rice > 0 { cabac.read_bypass_bits(rice) } else { 0 };
-        (prefix << rice) + suffix
-    } else {
-        let pm3 = prefix - 3;
-        let k = pm3 + rice;
-        if k > 28 {
-            return Err(Error::Cabac("coefficient level out of range"));
-        }
-        let suffix = if k > 0 { cabac.read_bypass_bits(k) } else { 0 };
-        (((1u32 << pm3) + 2) << rice) + suffix
-    };
-    Ok(value as i32)
+    if prefix <= 3 {
+        return Ok(((prefix << rice) + bins.read(cabac, rice)) as i32);
+    }
+    let bits = prefix - 3 + rice;
+    if bits > 28 {
+        return Err(Error::Cabac("coefficient level out of range"));
+    }
+    Ok(((((1 << (prefix - 3)) + 2) << rice) + bins.read(cabac, bits)) as i32)
 }
 
 /// Everything the residual decoder learned about one transform block.
@@ -542,7 +534,8 @@ pub fn decode(
         }
         let sign_count = count - hidden as usize;
         // The sign of the first coefficient goes to the top bit.
-        let mut signs = (engine.read_bypass_bits(sign_count as u32) as u64) << (64 - sign_count);
+        let mut bins = BypassBins::begin(&engine);
+        let mut signs = (bins.read(&mut engine, sign_count as u32) as u64) << (64 - sign_count);
 
         // The rice parameter starts from zero and stays below five, or starts
         // from statistics of earlier blocks and is not limited (9.3.3.11).
@@ -556,7 +549,7 @@ pub fn decode(
         for i in 0..count {
             let mut level = levels[i];
             if open(i, level) {
-                let remaining = abs_level_remaining(&mut engine, rice)?;
+                let remaining = abs_level_remaining(&mut engine, &mut bins, rice)?;
                 level += remaining;
                 if level > 3 << rice {
                     rice = (rice + 1).min(rice_max);
@@ -580,6 +573,7 @@ pub fn decode(
             let at = (y as usize & (n - 1)) * n + (x as usize & (n - 1));
             coeffs[at] = dequant.apply(if negative { -level } else { level }, at);
         }
+        bins.end(&mut engine);
     }
     *cabac = engine;
 
