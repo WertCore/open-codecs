@@ -251,11 +251,10 @@ impl SliceDecoder<'_> {
         } else {
             let ls = &self.ls.ls4[if intra { 0 } else { 3 }][qp_rem];
             let cat = if intra16 { &LUMA_AC } else { &LUMA_4X4 };
-            for z in 0..16 {
+            for (z, b) in ZORDER_TO_RASTER.into_iter().enumerate() {
                 if info.cbp >> (z / 4) & 1 == 0 {
                     continue;
                 }
-                let b = ZORDER_TO_RASTER[z];
                 let at = cell_of(b);
                 let inc = (mb.nz[at - 1] != 0) as usize + 2 * (mb.nz[at - GRID] != 0) as usize;
                 if c.decision(cat.cbf + inc) == 1 {

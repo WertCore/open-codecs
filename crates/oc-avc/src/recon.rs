@@ -63,8 +63,7 @@ impl SliceDecoder<'_> {
                 // Blocks whose above right neighbour is decoded before them;
                 // the others in the macroblock have to do without.
                 const TOP_RIGHT: u16 = 0b0101_0111_0101_0000;
-                for z in 0..16 {
-                    let b4 = ZORDER_TO_RASTER[z];
+                for (z, b4) in ZORDER_TO_RASTER.into_iter().enumerate() {
                     let (x, y) = (b4 % 4, b4 / 4);
                     let avail = Avail {
                         left: x > 0 || a,
@@ -139,8 +138,7 @@ impl SliceDecoder<'_> {
         if intra16 {
             let qp = self.qp;
             transform::luma_dc_16x16(&mut mb.dc, self.ls.ls4[0][qp as usize % 6][0], qp);
-            for z in 0..16 {
-                let b = ZORDER_TO_RASTER[z];
+            for (z, b) in ZORDER_TO_RASTER.into_iter().enumerate() {
                 let at = origin + 4 * (b / 4 * stride + b % 4);
                 let dc = mb.dc[b] as i16;
                 if coded >> b & 1 != 0 {
@@ -157,8 +155,7 @@ impl SliceDecoder<'_> {
                 add_8x8(&mut mb.luma, coded, mb.dc_only, q, u.y, at, stride);
             }
         } else {
-            for z in 0..16 {
-                let b = ZORDER_TO_RASTER[z];
+            for (z, b) in ZORDER_TO_RASTER.into_iter().enumerate() {
                 if coded >> b & 1 != 0 {
                     let at = origin + 4 * (b / 4 * stride + b % 4);
                     let coeffs = &mut mb.luma[16 * z..][..16];

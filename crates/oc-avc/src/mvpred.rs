@@ -243,13 +243,13 @@ impl<'a> SliceDecoder<'a> {
                     (0..lists).for_each(|list| self.load_motion(list));
                     info.flags |= flag::WHOLE_8X8;
                 }
-                for p in 0..n {
+                for (p, pred) in pred[..n].iter().enumerate() {
                     let (x, y, w, h) = self.part_rect(p);
                     let (b, w, h) = (y + x / 4, w / 4, h / 4);
                     let mut refs = [-1i8; 2];
                     let mut mvs = [[0i16; 2]; 2];
                     for list in 0..lists {
-                        if pred[p].uses(list) {
+                        if pred.uses(list) {
                             let r = self.mb.ref_idx[list][p];
                             self.check_ref(list, r)?;
                             let mvp = if n == 1 {

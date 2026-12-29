@@ -126,18 +126,18 @@ impl LevelScale {
             for (k, &pos) in ZIGZAG_4X4_T.iter().enumerate() {
                 w[pos as usize] = lists4[l][k] as i32;
             }
-            for m in 0..6 {
-                for pos in 0..16 {
-                    ls4[l][m][pos] = w[pos] * norm_adjust4(m, pos / 4, pos % 4);
+            for (m, ls) in ls4[l].iter_mut().enumerate() {
+                for (pos, v) in ls.iter_mut().enumerate() {
+                    *v = w[pos] * norm_adjust4(m, pos / 4, pos % 4);
                 }
             }
             let mut w8 = [0i32; 64];
             for (k, &pos) in ZIGZAG_8X8_T.iter().enumerate() {
                 w8[pos as usize] = lists8[l][k] as i32;
             }
-            for m in 0..6 {
-                for pos in 0..64 {
-                    ls8[l][m][pos] = w8[pos] * norm_adjust8(m, pos / 8, pos % 8);
+            for (m, ls) in ls8[l].iter_mut().enumerate() {
+                for (pos, v) in ls.iter_mut().enumerate() {
+                    *v = w8[pos] * norm_adjust8(m, pos / 8, pos % 8);
                 }
             }
         }

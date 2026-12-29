@@ -981,6 +981,19 @@ mod sse2 {
         avg: bool,
     ) {
         unsafe {
+            if (w, fx, fy) == (16, 0, 0) {
+                for y in 0..h {
+                    let o = out.add(y * os) as *mut __m128i;
+                    let v = _mm_loadu_si128(p.add(y * s).cast());
+                    let v = if avg {
+                        _mm_avg_epu8(_mm_loadu_si128(o), v)
+                    } else {
+                        v
+                    };
+                    _mm_storeu_si128(o, v);
+                }
+                return;
+            }
             for c in (0..w).step_by(8) {
                 let o = Out {
                     p: out.add(c),

@@ -998,15 +998,15 @@ impl<'a> SliceDecoder<'a> {
         } else {
             let (n, preds) = self.parts();
             for list in 0..2 {
-                for p in 0..n {
-                    if preds[p].uses(list) {
+                for (p, pred) in preds[..n].iter().enumerate() {
+                    if pred.uses(list) {
                         self.mb.ref_idx[list][p] = te(r, self.num_ref(list))?;
                     }
                 }
             }
             for list in 0..2 {
-                for p in 0..n {
-                    if preds[p].uses(list) {
+                for (p, pred) in preds[..n].iter().enumerate() {
+                    if pred.uses(list) {
                         self.mb.mvd[list][p * 4] = [r.se()?, r.se()?];
                     }
                 }
@@ -1333,8 +1333,8 @@ impl<'a> SliceDecoder<'a> {
                 self.load_mvd();
                 let (n, preds) = self.parts();
                 for list in 0..2 {
-                    for p in 0..n {
-                        if preds[p].uses(list) {
+                    for (p, pred) in preds[..n].iter().enumerate() {
+                        if pred.uses(list) {
                             let (x, y, w, h) = self.part_rect(p);
                             let at = 4 + x / 8 + 3 * (y / 8);
                             let v = self.cabac_ref_idx(c, list, at)?;
@@ -1346,8 +1346,8 @@ impl<'a> SliceDecoder<'a> {
                     }
                 }
                 for list in 0..2 {
-                    for p in 0..n {
-                        if preds[p].uses(list) {
+                    for (p, pred) in preds[..n].iter().enumerate() {
+                        if pred.uses(list) {
                             let rect = self.part_rect(p);
                             self.mb.mvd[list][p * 4] = self.cabac_mvd(c, list, rect)?;
                         }
