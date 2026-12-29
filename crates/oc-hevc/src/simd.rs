@@ -33,6 +33,40 @@ pub(crate) use with_avx2;
 #[derive(Clone, Copy)]
 pub struct I16x8(imp::V16);
 
+/// The 16-bit types that vectors are loaded from: samples and intermediates.
+pub trait Lane: Copy {}
+impl Lane for u16 {}
+impl Lane for i16 {}
+
+impl I16x8 {
+    /// Loads the eight values from index `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `at + 8` must not exceed the length of `s`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn load_unchecked<T: Lane>(s: &[T], at: usize) -> Self {
+        debug_assert!(at + 8 <= s.len());
+        // SAFETY: in bounds by the contract, and u16 and i16 have the same
+        // layout, with any bits being a valid value.
+        unsafe { Self::load(&*(s.as_ptr().add(at) as *const [i16; 8])) }
+    }
+
+    /// Stores eight values from index `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `at + 8` must not exceed the length of `d`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn store_unchecked<T: Lane>(self, d: &mut [T], at: usize) {
+        debug_assert!(at + 8 <= d.len());
+        // SAFETY: as in `load_unchecked`.
+        unsafe { self.store(&mut *(d.as_mut_ptr().add(at) as *mut [i16; 8])) }
+    }
+}
+
 /// Eight 32-bit lanes, as sums of products of [`I16x8`] lanes.
 #[derive(Clone, Copy)]
 pub struct I32x8(imp::V32, imp::V32);
@@ -76,8 +110,8 @@ mod imp {
 
         /// `self + a * b`, modulo 2^16.
         #[inline(always)]
-        pub fn mul_add(self, a: Self, b: i16) -> Self {
-            Self(unsafe { vmlaq_n_s16(self.0, a.0, b) })
+        pub fn mul_add(self, a: Self, b: Self) -> Self {
+            Self(unsafe { vmlaq_s16(self.0, a.0, b.0) })
         }
 
         #[inline(always)]
@@ -111,11 +145,14 @@ mod imp {
 
         /// `self + a * ta + b * tb`.
         #[inline(always)]
-        pub fn add_products(self, a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+        pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
             unsafe {
-                let lo = vmlal_n_s16(self.0, vget_low_s16(a.0), ta);
-                let hi = vmlal_high_n_s16(self.1, a.0, ta);
-                Self(vmlal_n_s16(lo, vget_low_s16(b.0), tb), vmlal_high_n_s16(hi, b.0, tb))
+                let lo = vmlal_s16(self.0, vget_low_s16(a.0), vget_low_s16(ta.0));
+                let hi = vmlal_high_s16(self.1, a.0, ta.0);
+                Self(
+                    vmlal_s16(lo, vget_low_s16(b.0), vget_low_s16(tb.0)),
+                    vmlal_high_s16(hi, b.0, tb.0),
+                )
             }
         }
 
@@ -171,8 +208,8 @@ mod imp {
 
         /// `self + a * b`, modulo 2^16.
         #[inline(always)]
-        pub fn mul_add(self, a: Self, b: i16) -> Self {
-            Self(unsafe { _mm_add_epi16(self.0, _mm_mullo_epi16(a.0, _mm_set1_epi16(b))) })
+        pub fn mul_add(self, a: Self, b: Self) -> Self {
+            Self(unsafe { _mm_add_epi16(self.0, _mm_mullo_epi16(a.0, b.0)) })
         }
 
         #[inline(always)]
@@ -211,11 +248,11 @@ mod imp {
 
         /// `self + a * ta + b * tb`.
         #[inline(always)]
-        pub fn add_products(self, a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+        pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
             unsafe {
-                let taps = _mm_set1_epi32((ta as u16 as u32 | (tb as u16 as u32) << 16) as i32);
-                let lo = _mm_madd_epi16(_mm_unpacklo_epi16(a.0, b.0), taps);
-                let hi = _mm_madd_epi16(_mm_unpackhi_epi16(a.0, b.0), taps);
+                let (ta, tb) = (ta.0, tb.0);
+                let lo = _mm_madd_epi16(_mm_unpacklo_epi16(a.0, b.0), _mm_unpacklo_epi16(ta, tb));
+                let hi = _mm_madd_epi16(_mm_unpackhi_epi16(a.0, b.0), _mm_unpackhi_epi16(ta, tb));
                 Self(_mm_add_epi32(self.0, lo), _mm_add_epi32(self.1, hi))
             }
         }
@@ -267,8 +304,8 @@ mod imp {
 
         /// `self + a * b`, modulo 2^16.
         #[inline(always)]
-        pub fn mul_add(self, a: Self, b: i16) -> Self {
-            Self(from_fn(|i| self.0[i].wrapping_add(a.0[i].wrapping_mul(b))))
+        pub fn mul_add(self, a: Self, b: Self) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_add(a.0[i].wrapping_mul(b.0[i]))))
         }
 
         #[inline(always)]
@@ -302,8 +339,8 @@ mod imp {
 
         /// `self + a * ta + b * tb`.
         #[inline(always)]
-        pub fn add_products(self, a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
-            let sum = |i: usize| a.0[i] as i32 * ta as i32 + b.0[i] as i32 * tb as i32;
+        pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
+            let sum = |i: usize| a.0[i] as i32 * ta.0[i] as i32 + b.0[i] as i32 * tb.0[i] as i32;
             Self(from_fn(|i| self.0[i] + sum(i)), from_fn(|i| self.1[i] + sum(i + 4)))
         }
 

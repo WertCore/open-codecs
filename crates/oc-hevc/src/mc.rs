@@ -6,7 +6,7 @@
 
 use crate::error::Result;
 use crate::frame::RefPlane;
-use crate::simd::{with_avx2, I16x8, I32x8};
+use crate::simd::{with_avx2, I16x8, I32x8, Lane};
 
 /// Columns a kernel handles at once.
 const GROUP: usize = 8;
@@ -207,20 +207,11 @@ fn filter_taps<const N: usize>(
                 }
             }
         }
-        (true, false) => horizontal(src, stride, cols, h, tx, shift1, &mut out[..]),
-        (false, true) => vertical(|r| &src[r * stride..], cols, h, &mut out[..], |lines: &[&[u16]; N], x| {
-            let sample = |k: usize| I16x8::load_samples(eight(lines[k], x));
-            if shift1 == 0 {
-                sum_narrow(ty, sample)
-            } else {
-                sum_wide(ty, shift1, sample)
-            }
-        }),
+        (true, false) => convolve(src, stride, 1, cols, h, tx, shift1, &mut out[..]),
+        (false, true) => convolve(src, stride, stride, cols, h, ty, shift1, &mut out[..]),
         (true, true) => {
-            horizontal(src, stride, cols, total_h, tx, shift1, &mut rows[..]);
-            vertical(|r| &rows[r * STRIDE..], cols, h, &mut out[..], |lines: &[&[i16]; N], x| {
-                sum_wide(ty, 6, |k| I16x8::load(eight(lines[k], x)))
-            });
+            convolve(src, stride, 1, cols, total_h, tx, shift1, &mut rows[..]);
+            convolve(&rows[..], STRIDE, STRIDE, cols, h, ty, 6, &mut out[..]);
         }
     }
 }
@@ -241,72 +232,58 @@ fn pad_row(row: &mut [u16], line: &[u16], x: isize) {
     row[end..].fill(line[line.len() - 1]);
 }
 
-/// The filter over eight columns. `sample(k)` gives the samples that tap `k`
-/// applies to.
+/// Filters a block: `N` source values, `step` apart, make one result.
 ///
-/// With 8-bit samples no partial sum leaves 16 bits (the taps' absolute
-/// values add up to 112), which allows twice as many columns per instruction.
+/// The step is 1 for the horizontal filter and the row length for the vertical
+/// one. `shift` is what the sum has too many bits by. With zero the sums stay
+/// within 16 bits, since then the samples have 8 and the taps' absolute values
+/// add up to 112; that allows twice as many columns per instruction.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn sum_narrow<const N: usize>(taps: &[i16; N], sample: impl Fn(usize) -> I16x8) -> I16x8 {
-    let mut sum = I16x8::splat(0);
-    for k in 0..N {
-        sum = sum.mul_add(sample(k), taps[k]);
-    }
-    sum
-}
-
-#[inline(always)]
-fn sum_wide<const N: usize>(taps: &[i16; N], shift: u32, sample: impl Fn(usize) -> I16x8) -> I16x8 {
-    let mut sum = I32x8::zero();
-    for k in (0..N).step_by(2) {
-        sum = sum.add_products(sample(k), taps[k], sample(k + 1), taps[k + 1]);
-    }
-    sum.shr_narrow(shift)
-}
-
-/// Eight values from `at` on, as an array.
-#[inline(always)]
-fn eight<T>(row: &[T], at: usize) -> &[T; GROUP] {
-    row[at..at + GROUP].try_into().expect("the length is constant")
-}
-
-#[inline(always)]
-fn horizontal<const N: usize>(
-    src: &[u16],
+#[allow(unsafe_code)]
+fn convolve<T: Lane, const N: usize>(
+    src: &[T],
     stride: usize,
+    step: usize,
     cols: usize,
     h: usize,
     taps: &[i16; N],
     shift: u32,
     out: &mut [i16],
 ) {
-    for (r, row) in out.chunks_exact_mut(STRIDE).take(h).enumerate() {
-        let line = &src[r * stride..][..cols + N - 1];
-        for (o, window) in row[..cols].chunks_exact_mut(GROUP).zip(line.windows(GROUP + N - 1).step_by(GROUP)) {
-            let sample = |k: usize| I16x8::load_samples(eight(window, k));
-            let sum = if shift == 0 { sum_narrow(taps, sample) } else { sum_wide(taps, shift, sample) };
-            sum.store(o.try_into().expect("a whole group"));
+    // The last value read and written, once for the whole block.
+    assert!(cols % GROUP == 0 && cols > 0 && h > 0);
+    assert!((h - 1) * stride + (N - 1) * step + cols <= src.len());
+    assert!((h - 1) * STRIDE + cols <= out.len());
+    let taps = taps.map(I16x8::splat);
+    for y in 0..h {
+        for x in (0..cols).step_by(GROUP) {
+            // SAFETY: k < N, y < h and x + GROUP <= cols, so the assertions
+            // cover every index.
+            let value = |k: usize| unsafe { I16x8::load_unchecked(src, y * stride + x + k * step) };
+            let result = if shift == 0 {
+                let mut sum = I16x8::splat(0);
+                for k in 0..N {
+                    sum = sum.mul_add(value(k), taps[k]);
+                }
+                sum
+            } else {
+                let mut sum = I32x8::zero();
+                for k in (0..N).step_by(2) {
+                    sum = sum.add_products(value(k), taps[k], value(k + 1), taps[k + 1]);
+                }
+                sum.shr_narrow(shift)
+            };
+            // SAFETY: as above.
+            unsafe { result.store_unchecked(out, y * STRIDE + x) };
         }
     }
 }
 
-/// Runs `f` on the first `cols` columns of `N` rows at a time, in groups:
-/// `row(r)` is a row of the source, and row `r` of the output takes rows `r`
-/// to `r + N - 1`.
+/// Eight values from `at` on, as an array.
 #[inline(always)]
-fn vertical<'a, T: 'a, const N: usize>(
-    row: impl Fn(usize) -> &'a [T],
-    cols: usize,
-    h: usize,
-    out: &mut [i16],
-    f: impl Fn(&[&'a [T]; N], usize) -> I16x8,
-) {
-    for (r, o) in out.chunks_exact_mut(STRIDE).take(h).enumerate() {
-        let lines: [&[T]; N] = std::array::from_fn(|k| &row(r + k)[..cols]);
-        for (g, o) in o[..cols].chunks_exact_mut(GROUP).enumerate() {
-            f(&lines, g * GROUP).store(o.try_into().expect("a whole group"));
-        }
-    }
+fn eight<T>(row: &[T], at: usize) -> &[T; GROUP] {
+    row[at..at + GROUP].try_into().expect("the length is constant")
 }
 
 /// Weight and offset of one reference picture for one component.
@@ -387,19 +364,21 @@ fn combine_body(
 /// Writes `f(at)` to every group of columns, where `at` is the position of the
 /// group in a [`Block`].
 #[inline(always)]
+#[allow(unsafe_code)]
 fn each_group(dst: &mut [u16], stride: usize, w: usize, h: usize, f: impl Fn(usize) -> I16x8) {
-    for (y, row) in dst.chunks_mut(stride).take(h).enumerate() {
-        let mut groups = row[..w].chunks_exact_mut(GROUP);
-        let mut at = y * STRIDE;
-        for d in &mut groups {
-            f(at).store_samples(d.try_into().expect("a whole group"));
-            at += GROUP;
+    assert!(h > 0 && h <= STRIDE && w <= STRIDE && (h - 1) * stride + w <= dst.len());
+    let whole = w / GROUP * GROUP;
+    for y in 0..h {
+        for x in (0..whole).step_by(GROUP) {
+            // SAFETY: y < h and x + GROUP <= w, which the assertion covers.
+            unsafe { f(y * STRIDE + x).store_unchecked(dst, y * stride + x) };
         }
-        let rest = groups.into_remainder();
-        if !rest.is_empty() {
+        if whole < w {
             let mut last = [0; GROUP];
-            f(at).store_samples(&mut last);
-            rest.copy_from_slice(&last[..rest.len()]);
+            f(y * STRIDE + whole).store_samples(&mut last);
+            for (d, v) in dst[y * stride + whole..][..w - whole].iter_mut().zip(last) {
+                *d = v;
+            }
         }
     }
 }
