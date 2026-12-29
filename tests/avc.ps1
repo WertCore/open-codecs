@@ -27,6 +27,10 @@ $data = Join-Path $root 'crates\oc-avc\tests\data'
 New-Item -ItemType Directory -Force -Path $mk | Out-Null
 $pass = 0; $fail = 0
 function First($text) { (($text -split "`n")[0]).Trim() }
+# Run ocavcdecode; $LASTEXITCODE is its exit code. Each output line is
+# turned into plain text: Windows PowerShell wraps stderr lines in error
+# records, and formatting those breaks long messages over several lines.
+function Invoke-Decoder($in, $yuv) { (& $dec $in $yuv 2>&1 | ForEach-Object { [string]$_ }) -join "`n" }
 
 if (-not (Test-Path $ff)) { Write-Output 'SKIP ffmpeg not found'; exit 0 }
 if (-not (Test-Path $dec)) { Write-Output 'SKIP ocavcdecode not built'; exit 0 }
@@ -42,7 +46,7 @@ function Compare-Stream($name, $ann, $w, $h, $pixFmt) {
   $ref = $ann + '.ref.yuv'
   $oc = $ann + '.oc.yuv'
   & $ff -hide_banner -loglevel error -y -i $ann -f rawvideo -pix_fmt $pixFmt $ref 2>$null
-  $out = & $dec $ann $oc 2>&1 | Out-String
+  $out = Invoke-Decoder $ann $oc
   if ($LASTEXITCODE -ne 0) { $script:fail++; Write-Output ('FAIL {0} :: ocavcdecode failed: {1}' -f $name, (First $out)); return }
   if ($pixFmt -eq 'gray') {
     # 4:0:0: ocavcdecode writes luma only, like FFmpeg's gray output, so
@@ -74,7 +78,7 @@ function Test-Reject($name, $x264, $pixFmt, $needle, $extra = '') {
   $cmd = "-hide_banner -loglevel error -y -f lavfi -i `"$lavfi`" -frames:v 6 -pix_fmt $pixFmt $extra -c:v libx264 -x264-params `"$x264`" -f h264 `"$ann`""
   Invoke-Expression ("& `"$ff`" " + $cmd + " 2>`$null") | Out-Null
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ann)) { $script:fail++; Write-Output ('FAIL {0} :: encode failed' -f $name); return }
-  $out = & $dec $ann ($ann + '.oc.yuv') 2>&1 | Out-String
+  $out = Invoke-Decoder $ann ($ann + '.oc.yuv')
   if ($LASTEXITCODE -ne 0 -and $out -match [regex]::Escape($needle)) { $script:pass++; Write-Output ('PASS {0} (rejected: {1})' -f $name, $needle) }
   else { $script:fail++; Write-Output ('FAIL {0} :: expected rejection [{1}], exit={2} out={3}' -f $name, $needle, $LASTEXITCODE, (First $out)) }
 }
@@ -131,14 +135,29 @@ Test-Exact 'gray' $testsrc 64 64 6 'bframes=2' '' 'gray'
 foreach ($pair in @(@('opengop', 'longwrap'), @('longwrap', 'opengop'))) {
   $name = 'switch_{0}_{1}' -f $pair[0], $pair[1]
   $ann = Join-Path $mk ($name + '.264')
-  $parts = $pair | ForEach-Object { [System.IO.File]::ReadAllBytes((Join-Path $mk ($_ + '.264'))) }
-  [System.IO.File]::WriteAllBytes($ann, [byte[]]($parts[0] + $parts[1]))
+  # No pipeline here: it would unroll the byte arrays into single bytes.
+  [byte[]]$a = [System.IO.File]::ReadAllBytes((Join-Path $mk ($pair[0] + '.264')))
+  [byte[]]$b2 = [System.IO.File]::ReadAllBytes((Join-Path $mk ($pair[1] + '.264')))
+  $joined = New-Object byte[] ($a.Length + $b2.Length)
+  [System.Array]::Copy($a, 0, $joined, 0, $a.Length)
+  [System.Array]::Copy($b2, 0, $joined, $a.Length, $b2.Length)
+  [System.IO.File]::WriteAllBytes($ann, $joined)
   Compare-Stream $name $ann 320 240 'yuv420p'
 }
 
 # Committed I_PCM streams (hand-built; libx264 never emits I_PCM).
 Compare-Stream 'pcm_cavlc' (Join-Path $data 'pcm_cavlc.264') 48 32 'yuv420p'
 Compare-Stream 'pcm_cabac' (Join-Path $data 'pcm_cabac.264') 48 16 'yuv420p'
+
+# A damaged last slice is only met while flushing: it must fail the run,
+# not shorten the output silently.
+$ann = Join-Path $mk 'damaged_tail.264'
+[byte[]]$a = [System.IO.File]::ReadAllBytes((Join-Path $data 'main_cabac_b.264'))
+for ($i = $a.Length - 30; $i -lt $a.Length; $i++) { $a[$i] = 0xff }
+[System.IO.File]::WriteAllBytes($ann, $a)
+$out = Invoke-Decoder $ann ($ann + '.oc.yuv')
+if ($LASTEXITCODE -ne 0 -and $out -match 'H\.264') { $pass++; Write-Output 'PASS damaged_tail (reported)' }
+else { $fail++; Write-Output ('FAIL damaged_tail :: exit={0} out={1}' -f $LASTEXITCODE, (First $out)) }
 
 # Rejections (named Unsupported, never silent misdecoding).
 Test-Reject 'reject_mbaff' 'interlaced=1:bff=1' 'yuv420p' 'MBAFF frames'

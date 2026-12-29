@@ -11,9 +11,15 @@
 # that now decodes, or an unlisted stream that is rejected - fails, so
 # the table has to be updated together with the decoder.
 #
-# Measured: 101 streams bit-exact (95 of them also against the JM
-# reference YUV shipped in the ITU packages), 94 rejected by name.
-param([string]$dir = '')
+# Second oracle, optional: pass -jm <directory> holding the ITU packages
+# (https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/), each
+# extracted into its own subdirectory. A decoded stream whose bitstream is
+# byte-identical to one in a package is then also compared with the JM
+# reference YUV beside it. Without -jm only FFmpeg is checked, and the
+# summary says so.
+#
+# Measured: 101 streams bit-exact against FFmpeg, 94 rejected by name.
+param([string]$dir = '', [string]$jm = '')
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 if ($dir -eq '') { $dir = Join-Path $root 'tests\clips\h264-conformance' }
@@ -28,6 +34,31 @@ foreach ($tool in @($ff, $probe, $dec, $diff)) {
 if (-not (Test-Path $dir)) { Write-Output ('SKIP conformance streams not found in {0}' -f $dir); exit 0 }
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 function First($text) { (($text -split "`n")[0]).Trim() }
+# Run ocavcdecode; $LASTEXITCODE is its exit code. Each output line is
+# turned into plain text: Windows PowerShell wraps stderr lines in error
+# records, and formatting those breaks long messages over several lines.
+function Invoke-Decoder($in, $yuv) { (& $dec $in $yuv 2>&1 | ForEach-Object { [string]$_ }) -join "`n" }
+
+# Bitstream hash -> the package directory it came from.
+$packages = @{}
+if ($jm -ne '') {
+  if (-not (Test-Path $jm)) { Write-Output ('FAIL JM packages not found in {0}' -f $jm); exit 1 }
+  foreach ($f in (Get-ChildItem -Path $jm -Recurse -File | Where-Object { $_.Extension -notmatch '^\.(yuv|zip|txt|doc|pdf)$' })) {
+    $packages[(Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash] = $f.DirectoryName
+  }
+}
+# Compare $oc with the reference YUV of the package the bitstream is from:
+# 'exact', 'none' (no package, or no file of that size in it) or 'differs'.
+function Compare-JM($stream, $oc) {
+  $package = $packages[(Get-FileHash -Algorithm SHA256 -Path $stream).Hash]
+  if (-not $package) { return 'none' }
+  $size = (Get-Item $oc).Length
+  $refs = @(Get-ChildItem -Path $package -File | Where-Object { $_.Length -eq $size })
+  if ($refs.Count -eq 0) { return 'none' }
+  $hash = (Get-FileHash -Algorithm SHA256 -Path $oc).Hash
+  foreach ($r in $refs) { if ((Get-FileHash -Algorithm SHA256 -Path $r.FullName).Hash -eq $hash) { return 'exact' } }
+  return 'differs'
+}
 
 # Streams that use a feature oc-avc rejects, with the feature it names.
 $rejected = @{
@@ -127,14 +158,14 @@ $rejected = @{
   'sp2_bt_b.h264' = 'SP slices'
 }
 
-$pass = 0; $fail = 0; $exact = 0; $named = 0
+$pass = 0; $fail = 0; $exact = 0; $named = 0; $jmExact = 0
 $streams = Get-ChildItem -Path $dir -Recurse -File | Where-Object { $_.Name -ne 'md5sum' }
 foreach ($s in $streams) {
   $name = $s.Name
   $oc = Join-Path $tmp 'oc.yuv'
   $ref = Join-Path $tmp 'ref.yuv'
   Remove-Item -ErrorAction SilentlyContinue $oc, $ref
-  $out = & $dec $s.FullName $oc 2>&1 | Out-String
+  $out = Invoke-Decoder $s.FullName $oc
   $ok = $LASTEXITCODE -eq 0
   if ($rejected.ContainsKey($name)) {
     $needle = $rejected[$name]
@@ -158,9 +189,15 @@ foreach ($s in $streams) {
     if ((Get-Item $oc).Length -ne (Get-Item $ref).Length) { $fail++; Write-Output ('FAIL {0} :: output size differs from FFmpeg' -f $name); continue }
     $same = First (& $diff $ref $oc 8 2>&1 | Out-String)
   }
-  if ($same -match 'differing 0 ') { $pass++; $exact++ }
-  else { $fail++; Write-Output ('FAIL {0} :: {1}' -f $name, $same) }
+  if (-not ($same -match 'differing 0 ')) { $fail++; Write-Output ('FAIL {0} :: {1}' -f $name, $same); continue }
+  if ($jm -ne '') {
+    $verdict = Compare-JM $s.FullName $oc
+    if ($verdict -eq 'differs') { $fail++; Write-Output ('FAIL {0} :: matches FFmpeg but not the JM reference YUV' -f $name); continue }
+    if ($verdict -eq 'exact') { $jmExact++ } else { Write-Output ('NOTE {0} :: no JM reference YUV for this bitstream' -f $name) }
+  }
+  $pass++; $exact++
 }
 Remove-Item -ErrorAction SilentlyContinue (Join-Path $tmp 'oc.yuv'), (Join-Path $tmp 'ref.yuv')
-Write-Output ('avc conformance: {0} bit-exact, {1} rejected by name, {2} failed' -f $exact, $named, $fail)
+$second = if ($jm -ne '') { '{0} also match the JM reference YUV' -f $jmExact } else { 'JM reference YUV not checked, see -jm' }
+Write-Output ('avc conformance: {0} bit-exact against FFmpeg ({1}), {2} rejected by name, {3} failed' -f $exact, $second, $named, $fail)
 if ($fail -gt 0) { exit 1 }
