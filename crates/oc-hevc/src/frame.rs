@@ -10,6 +10,7 @@
 #![allow(unsafe_code)]
 
 use crate::error::Error;
+use crate::simd::Sample;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -43,15 +44,51 @@ impl Pool {
     }
 }
 
+/// Samples of a frame. Those of eight bits take a byte each, which halves the
+/// memory of most frames and the traffic of predicting from them.
+#[derive(Clone, Copy)]
+pub enum Stored<'a> {
+    Bytes(&'a [u8]),
+    Words(&'a [u16]),
+}
+
+/// [`Stored`] rows to be written.
+pub enum StoredMut<'a> {
+    Bytes(&'a mut [u8]),
+    Words(&'a mut [u16]),
+}
+
 /// One component. The samples are held by a raw pointer, since a reference to
 /// all of them would claim the rows that another thread uses.
 struct Samples {
     width: usize,
     height: usize,
+    /// Two samples per element when they are bytes.
     data: *mut [u16],
+    bytes: bool,
 }
 
 impl Samples {
+    /// Rows `from..to`.
+    ///
+    /// # Safety
+    ///
+    /// Nobody may write these rows as long as the result lives.
+    unsafe fn stored<'a>(&self, from: usize, to: usize) -> Stored<'a> {
+        assert!(from <= to && to <= self.height);
+        let (start, len) = (from * self.width, (to - from) * self.width);
+        // SAFETY: in bounds by the assertion, and shared by the contract.
+        unsafe {
+            if self.bytes {
+                let base = self.data as *const u8;
+                Stored::Bytes(std::slice::from_raw_parts(base.add(start), len))
+            } else {
+                let base = self.data as *const u16;
+                Stored::Words(std::slice::from_raw_parts(base.add(start), len))
+            }
+        }
+    }
+
     /// Takes the buffer out and leaves an empty one.
     fn take(&mut self) -> Box<[u16]> {
         let empty = Box::into_raw(Box::<[u16]>::default());
@@ -137,7 +174,9 @@ impl Frame {
     pub fn new(format: Format, poc: i32, window: [usize; 4], log2_ctb: u32, pool: &Arc<Pool>) -> Frame {
         let planes = [0, 1, 2].map(|c| {
             let (width, height) = format.plane_size(c);
-            Samples { width, height, data: Box::into_raw(pool.take(width * height)) }
+            let bytes = format.bit_depth == [8, 8];
+            let len = if bytes { (width * height).div_ceil(2) } else { width * height };
+            Samples { width, height, data: Box::into_raw(pool.take(len)), bytes }
         });
         Frame {
             format,
@@ -166,14 +205,21 @@ impl Frame {
     /// has not published, and the slice must be gone before the next call for
     /// the same rows and before they are published.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn rows_mut(&self, c: usize, from: usize, to: usize) -> &mut [u16] {
+    unsafe fn rows_mut(&self, c: usize, from: usize, to: usize) -> StoredMut<'_> {
         let plane = &self.planes[c];
         let (from, to) = (from.min(plane.height), to.min(plane.height));
         assert!(from <= to);
-        // SAFETY: in bounds by the lines above, exclusive by the contract.
+        let (start, len) = (from * plane.width, (to - from) * plane.width);
+        // SAFETY: in bounds by the lines above, exclusive by the contract. A
+        // byte has no alignment, and the buffer has one for every sample.
         unsafe {
-            let base = plane.data as *mut u16;
-            std::slice::from_raw_parts_mut(base.add(from * plane.width), (to - from) * plane.width)
+            if plane.bytes {
+                let base = plane.data as *mut u8;
+                StoredMut::Bytes(std::slice::from_raw_parts_mut(base.add(start), len))
+            } else {
+                let base = plane.data as *mut u16;
+                StoredMut::Words(std::slice::from_raw_parts_mut(base.add(start), len))
+            }
         }
     }
 
@@ -234,47 +280,52 @@ impl Frame {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    /// The samples inside the conformance window, for output.
+    /// The samples for output, in 16 bits. The conformance window moves to the
+    /// origin, so that the caller needs only its size.
     pub fn into_planes(self: Arc<Self>) -> [crate::picture::Plane; 3] {
         self.wait(DONE);
         let (sub_w, sub_h) = crate::picture::Picture::subsampling(self.format.chroma_format_idc);
-        let shared = match Arc::try_unwrap(self) {
-            Ok(mut frame) if frame.window[..2] == [0, 0] => {
-                return [0, 1, 2].map(|c| {
-                    let plane = &mut frame.planes[c];
-                    crate::picture::Plane {
-                        width: plane.width,
-                        height: plane.height,
-                        data: plane.take().into_vec(),
-                    }
-                });
-            }
-            Ok(frame) => Arc::new(frame),
-            Err(shared) => shared,
-        };
-        // The window moves to the origin, so the caller needs only its size.
+        let origin = [self.window[0], self.window[1]];
+        let mut unique = Arc::try_unwrap(self);
         [0, 1, 2].map(|c| {
-            let plane = shared.plane(c);
-            let (left, top) = match c {
-                0 => (shared.window[0], shared.window[1]),
-                _ => (shared.window[0] / sub_w, shared.window[1] / sub_h),
-            };
-            let (width, height) = (plane.width, plane.height);
-            // SAFETY: decoding has ended, so nobody writes any more.
-            let source: &[u16] = unsafe { &*shared.planes[c].data };
-            let data = if (left, top) == (0, 0) {
-                source.to_vec()
-            } else {
-                let mut data = vec![0; width * height];
-                let rows = source.chunks_exact(width.max(1)).skip(top);
-                for (to, from) in data.chunks_exact_mut(width.max(1)).zip(rows) {
-                    to[..width - left].copy_from_slice(&from[left..]);
+            let (sub_w, sub_h) = if c == 0 { (1, 1) } else { (sub_w, sub_h) };
+            let (left, top) = (origin[0] / sub_w, origin[1] / sub_h);
+            if let Ok(frame) = &mut unique {
+                let samples = &mut frame.planes[c];
+                if (left, top) == (0, 0) && !samples.bytes {
+                    let (width, height) = (samples.width, samples.height);
+                    return crate::picture::Plane { width, height, data: samples.take().into_vec() };
                 }
-                data
+            }
+            let samples = match &unique {
+                Ok(frame) => &frame.planes[c],
+                Err(shared) => &shared.planes[c],
+            };
+            let (width, height) = (samples.width, samples.height);
+            // SAFETY: decoding has ended, so nobody writes any more.
+            let source = unsafe { samples.stored(0, height) };
+            let data = match source {
+                Stored::Bytes(source) => widen(source, width, left, top),
+                Stored::Words(source) => widen(source, width, left, top),
             };
             crate::picture::Plane { width, height, data }
         })
     }
+}
+
+/// A copy of a plane in 16 bits, moved left and up. What enters at the right
+/// and at the bottom is outside the picture and zero.
+fn widen<T: Sample>(source: &[T], width: usize, left: usize, top: usize) -> Vec<u16> {
+    if (left, top) == (0, 0) {
+        return source.iter().map(|v| v.wide()).collect();
+    }
+    let mut data = vec![0; source.len()];
+    for (to, from) in data.chunks_exact_mut(width).zip(source.chunks_exact(width).skip(top)) {
+        for (to, from) in to.iter_mut().zip(&from[left..]) {
+            *to = from.wide();
+        }
+    }
+    data
 }
 
 impl Drop for Frame {
@@ -297,18 +348,14 @@ pub struct RefPlane<'a> {
 impl<'a> RefPlane<'a> {
     /// Rows `from..to`, as soon as they are final.
     #[inline]
-    pub fn rows(&self, from: usize, to: usize) -> Result<&'a [u16], Error> {
+    pub fn rows(&self, from: usize, to: usize) -> Result<Stored<'a>, Error> {
         assert!(from <= to && to <= self.height);
         let sub_h = if self.c == 0 { 1 } else { self.frame.format.height.div_ceil(self.height) };
         if !self.frame.wait((to * sub_h).min(self.frame.format.height)) {
             return Err(INCOMPLETE);
         }
-        // SAFETY: in bounds by the assertion, and final by the wait: rows
-        // before the published count are never written again.
-        unsafe {
-            let base = self.frame.planes[self.c].data as *const u16;
-            Ok(std::slice::from_raw_parts(base.add(from * self.width), (to - from) * self.width))
-        }
+        // SAFETY: rows before the published count are never written again.
+        Ok(unsafe { self.frame.planes[self.c].stored(from, to) })
     }
 }
 
@@ -326,7 +373,7 @@ impl Writer {
 
     /// The rows of component `c` from the first unpublished one up to those
     /// that belong to the luma row `to`, with the index of the first.
-    pub fn rows(&mut self, c: usize, to: usize) -> (usize, &mut [u16]) {
+    pub fn rows(&mut self, c: usize, to: usize) -> (usize, StoredMut<'_>) {
         let height = self.frame.planes[c].height;
         let sub_h = if c == 0 || height == 0 { 1 } else { self.frame.format.height.div_ceil(height) };
         let from = self.published / sub_h;
@@ -407,16 +454,21 @@ mod tests {
                 let plane = frame.plane(c);
                 scope.spawn(move || {
                     for y in 0..plane.height {
-                        assert!(plane.rows(y, y + 1).unwrap().iter().all(|&v| v == (y + 100 * c) as u16));
+                        let Stored::Bytes(row) = plane.rows(y, y + 1).unwrap() else {
+                            panic!("8-bit samples are stored as bytes");
+                        };
+                        assert!(row.iter().all(|&v| v as usize == y + 100 * c));
                     }
                 });
             }
             for to in [6, 16, 28, 32] {
                 for c in 0..3 {
                     let width = frame.plane(c).width;
-                    let (from, rows) = writer.rows(c, to);
+                    let (from, StoredMut::Bytes(rows)) = writer.rows(c, to) else {
+                        panic!("8-bit samples are stored as bytes");
+                    };
                     for (i, row) in rows.chunks_exact_mut(width).enumerate() {
-                        row.fill((from + i + 100 * c) as u16);
+                        row.fill((from + i + 100 * c) as u8);
                     }
                 }
                 writer.publish(to);

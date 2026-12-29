@@ -6,7 +6,7 @@
 //! the picture being decoded to the finished frame, in rows of samples.
 
 use crate::picture::{PicInfo, Plane, SliceParams};
-use crate::simd::with_avx2;
+use crate::simd::{with_avx2, Sample};
 
 /// Sample adaptive offset parameters of one coding tree block.
 #[derive(Clone, Copy, Default)]
@@ -76,7 +76,7 @@ impl Input<'_> {
     /// Writes the finished rows `rows` of the plane to `dst`, whose first row
     /// is `rows.start`. In `source` these rows and the one after them have to
     /// be deblocked.
-    pub fn filter(&self, source: &Plane, dst: &mut [u16], rows: std::ops::Range<usize>) {
+    pub fn filter<T: Sample>(&self, source: &Plane, dst: &mut [T], rows: std::ops::Range<usize>) {
         let ctb_h = (1usize << self.log2_ctb) / self.sub_h;
         let mut y = rows.start;
         while y < rows.end {
@@ -88,12 +88,14 @@ impl Input<'_> {
         }
     }
 
-    fn filter_ctb_row(&self, source: &Plane, dst: &mut [u16], ctb_y: usize, rows: std::ops::Range<usize>) {
+    fn filter_ctb_row<T: Sample>(&self, source: &Plane, dst: &mut [T], ctb_y: usize, rows: std::ops::Range<usize>) {
         let ctb = 1usize << self.log2_ctb;
         let (ctb_w, ctb_h) = (ctb / self.sub_w, ctb / self.sub_h);
         let width = source.width;
         let wctb = width.div_ceil(ctb_w);
         let params = &self.params[ctb_y * wctb..][..wctb];
+        // A row of one block is computed in 16 bits and stored from there.
+        let mut line = [0u16; 64];
         // Neighbours without an offset are copied together.
         let mut plain = 0;
         for ctb_x in 0..=wctb {
@@ -104,7 +106,7 @@ impl Input<'_> {
             let (from, to) = (plain * ctb_w, (ctb_x * ctb_w).min(width));
             if from < to {
                 for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-                    row[from..to].copy_from_slice(&source.data[y * width + from..y * width + to]);
+                    store(&mut row[from..to], &source.data[y * width + from..y * width + to]);
                 }
             }
             plain = ctb_x + 1;
@@ -119,7 +121,9 @@ impl Input<'_> {
                 let max = (1i16 << self.bit_depth) - 1;
                 for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
                     let p = &source.data[y * width..][columns.clone()];
-                    band_row(&mut row[columns.clone()], p, &offsets, first, shift, max);
+                    let out = &mut line[..columns.len()];
+                    band_row(out, p, &offsets, first, shift, max);
+                    store(&mut row[columns.clone()], out);
                 }
             }
             if self.info.any_lossless {
@@ -130,10 +134,10 @@ impl Input<'_> {
 
     /// Edge offsets for the part of one CTB that lies in `rows`.
     #[allow(clippy::too_many_arguments)]
-    fn edge(
+    fn edge<T: Sample>(
         &self,
         source: &Plane,
-        dst: &mut [u16],
+        dst: &mut [T],
         (ctb_x, ctb_y): (usize, usize),
         columns: std::ops::Range<usize>,
         rows: std::ops::Range<usize>,
@@ -181,7 +185,8 @@ impl Input<'_> {
                 };
                 around[above][column(dx)] && around[below][column(-dx)]
             };
-            let out = &mut row[columns.clone()];
+            let mut buffer = [0u16; 64];
+            let out = &mut buffer[..columns.len()];
             out.copy_from_slice(&here[columns.clone()]);
             // Only the first and the last column can differ from the others.
             let (mut first, mut last) = (columns.start, columns.end);
@@ -222,15 +227,16 @@ impl Input<'_> {
                     }
                 }
             }
+            store(&mut row[columns.clone()], out);
         }
     }
 
     /// Puts back the samples of units that no in-loop filter may change
     /// (cu_transquant_bypass_flag and pcm_loop_filter_disabled_flag).
-    fn restore_lossless(
+    fn restore_lossless<T: Sample>(
         &self,
         source: &Plane,
-        dst: &mut [u16],
+        dst: &mut [T],
         columns: std::ops::Range<usize>,
         rows: std::ops::Range<usize>,
     ) {
@@ -239,10 +245,17 @@ impl Input<'_> {
             for x in columns.clone() {
                 let i = cells + x * self.sub_w / 4;
                 if self.info.bypass[i] != 0 || (self.keep_pcm && self.info.pcm[i] != 0) {
-                    row[x] = source.data[y * source.width + x];
+                    row[x] = T::narrow(source.data[y * source.width + x]);
                 }
             }
         }
+    }
+}
+
+/// Stores finished samples in the type of the frame.
+pub fn store<T: Sample>(dst: &mut [T], src: &[u16]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = T::narrow(s);
     }
 }
 

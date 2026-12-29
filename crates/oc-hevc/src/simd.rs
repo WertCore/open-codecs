@@ -42,10 +42,63 @@ impl I16x8 {
     }
 }
 
-/// The 16-bit types that vectors are loaded from: samples and intermediates.
-pub trait Lane: Copy {}
-impl Lane for u16 {}
-impl Lane for i16 {}
+/// A type that eight lanes of 16 bits are loaded from: samples, of one byte or
+/// two, and intermediate values.
+pub trait Lane: Copy + Send + Sync + 'static {
+    fn load(s: &[Self; 8]) -> I16x8;
+}
+
+impl Lane for i16 {
+    #[inline(always)]
+    fn load(s: &[i16; 8]) -> I16x8 {
+        I16x8::load(s)
+    }
+}
+
+impl Lane for u16 {
+    #[inline(always)]
+    fn load(s: &[u16; 8]) -> I16x8 {
+        I16x8::load_samples(s)
+    }
+}
+
+impl Lane for u8 {
+    #[inline(always)]
+    fn load(s: &[u8; 8]) -> I16x8 {
+        I16x8::load_bytes(s)
+    }
+}
+
+/// How the samples of a finished frame are stored.
+pub trait Sample: Lane + Default {
+    fn wide(self) -> u16;
+    /// Drops the bits above those of the type, which samples do not have.
+    fn narrow(v: u16) -> Self;
+}
+
+impl Sample for u8 {
+    #[inline(always)]
+    fn wide(self) -> u16 {
+        self as u16
+    }
+
+    #[inline(always)]
+    fn narrow(v: u16) -> u8 {
+        v as u8
+    }
+}
+
+impl Sample for u16 {
+    #[inline(always)]
+    fn wide(self) -> u16 {
+        self
+    }
+
+    #[inline(always)]
+    fn narrow(v: u16) -> u16 {
+        v
+    }
+}
 
 impl I16x8 {
     /// Loads the eight values from index `at` on.
@@ -57,9 +110,8 @@ impl I16x8 {
     #[allow(unsafe_code)]
     pub unsafe fn load_unchecked<T: Lane>(s: &[T], at: usize) -> Self {
         debug_assert!(at + 8 <= s.len());
-        // SAFETY: in bounds by the contract, and u16 and i16 have the same
-        // layout, with any bits being a valid value.
-        unsafe { Self::load(&*(s.as_ptr().add(at) as *const [i16; 8])) }
+        // SAFETY: in bounds by the contract.
+        T::load(unsafe { &*(s.as_ptr().add(at) as *const [T; 8]) })
     }
 
     /// Stores eight values from index `at` on.
@@ -69,10 +121,23 @@ impl I16x8 {
     /// `at + 8` must not exceed the length of `d`.
     #[inline(always)]
     #[allow(unsafe_code)]
-    pub unsafe fn store_unchecked<T: Lane>(self, d: &mut [T], at: usize) {
+    pub unsafe fn store_unchecked(self, d: &mut [i16], at: usize) {
         debug_assert!(at + 8 <= d.len());
-        // SAFETY: as in `load_unchecked`.
-        unsafe { self.store(&mut *(d.as_mut_ptr().add(at) as *mut [i16; 8])) }
+        // SAFETY: in bounds by the contract.
+        self.store(unsafe { &mut *(d.as_mut_ptr().add(at) as *mut [i16; 8]) })
+    }
+
+    /// [`I16x8::store_unchecked`] for samples.
+    ///
+    /// # Safety
+    ///
+    /// `at + 8` must not exceed the length of `d`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn store_samples_unchecked(self, d: &mut [u16], at: usize) {
+        debug_assert!(at + 8 <= d.len());
+        // SAFETY: in bounds by the contract.
+        self.store_samples(unsafe { &mut *(d.as_mut_ptr().add(at) as *mut [u16; 8]) })
     }
 }
 
@@ -100,6 +165,11 @@ mod imp {
         #[inline(always)]
         pub fn load_samples(s: &[u16; 8]) -> Self {
             Self(unsafe { vreinterpretq_s16_u16(vld1q_u16(s.as_ptr())) })
+        }
+
+        #[inline(always)]
+        pub fn load_bytes(s: &[u8; 8]) -> Self {
+            Self(unsafe { vreinterpretq_s16_u16(vmovl_u8(vld1_u8(s.as_ptr()))) })
         }
 
         #[inline(always)]
@@ -226,6 +296,14 @@ mod imp {
         }
 
         #[inline(always)]
+        pub fn load_bytes(s: &[u8; 8]) -> Self {
+            unsafe {
+                let bytes = _mm_loadl_epi64(s.as_ptr() as *const __m128i);
+                Self(_mm_unpacklo_epi8(bytes, _mm_setzero_si128()))
+            }
+        }
+
+        #[inline(always)]
         pub fn store(self, d: &mut [i16; 8]) {
             unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
         }
@@ -339,6 +417,11 @@ mod imp {
 
         #[inline(always)]
         pub fn load_samples(s: &[u16; 8]) -> Self {
+            Self(s.map(|v| v as i16))
+        }
+
+        #[inline(always)]
+        pub fn load_bytes(s: &[u8; 8]) -> Self {
             Self(s.map(|v| v as i16))
         }
 

@@ -5,8 +5,8 @@
 //! and are written once, on top of the vectors of [`crate::simd`].
 
 use crate::error::Result;
-use crate::frame::RefPlane;
-use crate::simd::{with_avx2, I16x8, I32x8, Lane};
+use crate::frame::{RefPlane, Stored};
+use crate::simd::{with_avx2, I16x8, I32x8, Lane, Sample};
 
 /// Columns a kernel handles at once.
 const GROUP: usize = 8;
@@ -70,18 +70,36 @@ pub struct Position {
     pub fy: usize,
 }
 
-/// The samples of `plane` when the block needs no interpolation and lies
-/// inside the picture: the slice starts at its first sample.
-pub fn whole<'a>(plane: RefPlane<'a>, at: Position, w: usize, h: usize) -> Result<Option<&'a [u16]>> {
+/// Copies a block that needs no interpolation and lies inside the picture to
+/// `dst`, whose rows are `stride` apart. Returns false for any other block.
+pub fn copy_whole(
+    plane: RefPlane,
+    at: Position,
+    w: usize,
+    h: usize,
+    dst: &mut [u16],
+    stride: usize,
+) -> Result<bool> {
     let inside = at.x >= 0
         && at.y >= 0
         && at.x as usize + w <= plane.width
         && at.y as usize + h <= plane.height;
     if at.fx != 0 || at.fy != 0 || !inside {
-        return Ok(None);
+        return Ok(false);
     }
-    let y = at.y as usize;
-    Ok(Some(&plane.rows(y, y + h)?[at.x as usize..]))
+    let (x, y) = (at.x as usize, at.y as usize);
+    fn copy<T: Sample>(src: &[T], width: usize, x: usize, w: usize, dst: &mut [u16], stride: usize) {
+        for (to, from) in dst.chunks_mut(stride).zip(src.chunks_exact(width)) {
+            for (to, from) in to[..w].iter_mut().zip(&from[x..x + w]) {
+                *to = from.wide();
+            }
+        }
+    }
+    match plane.rows(y, y + h)? {
+        Stored::Bytes(src) => copy(src, plane.width, x, w, dst, stride),
+        Stored::Words(src) => copy(src, plane.width, x, w, dst, stride),
+    }
+    Ok(true)
 }
 
 /// Interpolates a `w` by `h` block into list `list` of the scratch buffers.
@@ -119,7 +137,7 @@ pub fn interpolate(
 /// The rows of a reference plane that a block needs.
 #[derive(Clone, Copy)]
 pub struct Rows<'a> {
-    data: &'a [u16],
+    data: Stored<'a>,
     top: usize,
     /// Size of the whole plane.
     width: usize,
@@ -151,23 +169,33 @@ fn filter_body(
     scratch: &mut Scratch,
     list: usize,
 ) {
-    if chroma {
-        filter_taps::<4>(rows, bit_depth, at, w, h, &CHROMA[at.fx], &CHROMA[at.fy], scratch, list);
-    } else {
-        filter_taps::<8>(rows, bit_depth, at, w, h, &LUMA[at.fx], &LUMA[at.fy], scratch, list);
+    macro_rules! filter {
+        ($data:expr) => {
+            if chroma {
+                let taps = [&CHROMA[at.fx], &CHROMA[at.fy]];
+                filter_taps::<_, 4>($data, rows, bit_depth, at, w, h, taps, scratch, list);
+            } else {
+                let taps = [&LUMA[at.fx], &LUMA[at.fy]];
+                filter_taps::<_, 8>($data, rows, bit_depth, at, w, h, taps, scratch, list);
+            }
+        };
+    }
+    match rows.data {
+        Stored::Bytes(data) => filter!(data),
+        Stored::Words(data) => filter!(data),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn filter_taps<const N: usize>(
+fn filter_taps<T: Sample, const N: usize>(
+    data: &[T],
     plane: Rows,
     bit_depth: u32,
     at: Position,
     w: usize,
     h: usize,
-    tx: &[i16; N],
-    ty: &[i16; N],
+    [tx, ty]: [&[i16; N]; 2],
     scratch: &mut Scratch,
     list: usize,
 ) {
@@ -184,26 +212,42 @@ fn filter_taps<const N: usize>(
         && y >= 0
         && x as usize + total_w <= plane.width
         && y as usize + total_h <= plane.height;
-    let (src, stride) = if inside {
-        (&plane.data[(y as usize - plane.top) * plane.width + x as usize..], plane.width)
+    if inside {
+        let src = &data[(y as usize - plane.top) * plane.width + x as usize..];
+        run(src, plane.width, bit_depth, cols, h, total_h, [tx, ty], at, rows, out);
     } else {
         // Samples outside the picture repeat its border (8.5.3.3.3.1).
         for (r, row) in edge.chunks_exact_mut(EDGE_STRIDE).take(total_h).enumerate() {
             let sy = (y + r as isize).clamp(0, plane.height as isize - 1) as usize;
-            let line = &plane.data[(sy - plane.top) * plane.width..][..plane.width];
+            let line = &data[(sy - plane.top) * plane.width..][..plane.width];
             pad_row(&mut row[..total_w], line, x);
         }
-        (&edge[..], EDGE_STRIDE)
-    };
+        run(&edge[..], EDGE_STRIDE, bit_depth, cols, h, total_h, [tx, ty], at, rows, out);
+    }
+}
 
+/// The filters for a block whose samples start at the beginning of `src`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn run<T: Sample, const N: usize>(
+    src: &[T],
+    stride: usize,
+    bit_depth: u32,
+    cols: usize,
+    h: usize,
+    total_h: usize,
+    [tx, ty]: [&[i16; N]; 2],
+    at: Position,
+    rows: &mut [i16; STRIDE * (STRIDE + EXTRA)],
+    out: &mut Block,
+) {
     let shift1 = bit_depth - 8;
-    let up = 14 - bit_depth;
     match (at.fx != 0, at.fy != 0) {
         (false, false) => {
+            let up = 14 - bit_depth;
             for (row, line) in out.chunks_exact_mut(STRIDE).zip(src.chunks(stride)).take(h) {
                 for (o, s) in row[..cols].chunks_exact_mut(GROUP).zip(line[..cols].chunks_exact(GROUP)) {
-                    let s = I16x8::load_samples(eight(s, 0));
-                    s.shl(up).store(o.try_into().expect("a whole group"));
+                    T::load(eight(s, 0)).shl(up).store(o.try_into().expect("a whole group"));
                 }
             }
         }
@@ -218,18 +262,19 @@ fn filter_taps<const N: usize>(
 
 /// Copies `line[x..]` into `row`, repeating the first and last sample of the
 /// line for positions outside it.
-fn pad_row(row: &mut [u16], line: &[u16], x: isize) {
+fn pad_row<T: Sample>(row: &mut [u16], line: &[T], x: isize) {
     let n = row.len() as isize;
     let width = line.len() as isize;
     let left = (-x).clamp(0, n) as usize;
-    let end = (width - x).clamp(0, n) as usize;
-    let end = end.max(left);
-    row[..left].fill(line[0]);
+    let end = ((width - x).clamp(0, n) as usize).max(left);
+    row[..left].fill(line[0].wide());
     if end > left {
         let from = (x + left as isize) as usize;
-        row[left..end].copy_from_slice(&line[from..from + end - left]);
+        for (to, from) in row[left..end].iter_mut().zip(&line[from..]) {
+            *to = from.wide();
+        }
     }
-    row[end..].fill(line[line.len() - 1]);
+    row[end..].fill(line[line.len() - 1].wide());
 }
 
 /// Filters a block: `N` source values, `step` apart, make one result.
@@ -371,7 +416,7 @@ fn each_group(dst: &mut [u16], stride: usize, w: usize, h: usize, f: impl Fn(usi
     for y in 0..h {
         for x in (0..whole).step_by(GROUP) {
             // SAFETY: y < h and x + GROUP <= w, which the assertion covers.
-            unsafe { f(y * STRIDE + x).store_unchecked(dst, y * stride + x) };
+            unsafe { f(y * STRIDE + x).store_samples_unchecked(dst, y * stride + x) };
         }
         if whole < w {
             let mut last = [0; GROUP];
@@ -469,7 +514,13 @@ mod tests {
                     for f in 0..fractions * fractions {
                         let at = Position { x, y, fx: f % fractions, fy: f / fractions };
                         for (w, h) in [(2, 4), (4, 8), (12, 16), (8, 8)] {
-                            let rows = Rows { data: &plane.data, top: 0, width: 40, height: 24 };
+                            let bytes: Vec<u8> = plane.data.iter().map(|&v| v as u8).collect();
+                            let mut stored = vec![Stored::Words(&plane.data)];
+                            if bd == 8 {
+                                stored.push(Stored::Bytes(&bytes));
+                            }
+                            for data in stored {
+                            let rows = Rows { data, top: 0, width: 40, height: 24 };
                             filter(rows, bd, at, w, h, chroma, &mut scratch, 1);
                             for r in 0..h {
                                 for c in 0..w {
@@ -479,6 +530,7 @@ mod tests {
                                         "bd {bd} chroma {chroma} ({x},{y}) f {f} {w}x{h} ({c},{r})"
                                     );
                                 }
+                            }
                             }
                         }
                     }

@@ -718,15 +718,10 @@ pub fn predict(
         // A plain copy, which many static areas are.
         if let (None, true) = (weights, vi.used[0] != vi.used[1]) {
             let l = !vi.used[0] as usize;
-            let source = match refs[l] {
-                Some(frame) => mc::whole(frame.plane(c), position(vi.mv[l]), w, h)?,
-                None => None,
-            };
-            if let Some(source) = source {
-                for (to, from) in out.chunks_mut(stride).zip(source.chunks(stride)).take(h) {
-                    to[..w].copy_from_slice(&from[..w]);
+            if let Some(frame) = refs[l] {
+                if mc::copy_whole(frame.plane(c), position(vi.mv[l]), w, h, out, stride)? {
+                    continue;
                 }
-                continue;
             }
         }
         for l in 0..2 {

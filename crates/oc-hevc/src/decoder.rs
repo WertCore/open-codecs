@@ -12,13 +12,14 @@ use crate::bitreader::{BitReader, Rbsp};
 use crate::cabac::{CabacDecoder, ContextModel};
 use crate::contexts::*;
 use crate::error::{Error, Result};
-use crate::frame::{ColMotion, Format, Frame, Pool, Writer};
+use crate::frame::{ColMotion, Format, Frame, Pool, StoredMut, Writer};
 use crate::intra;
 use crate::motion::{self, Motion, RefLists};
 use crate::nal::{is_idr, is_irap, is_radl, is_rasl, NalHeader};
 use crate::param::{Pps, Sps, Vps};
 use crate::deblock;
-use crate::picture::{PicInfo, Picture, SliceParams, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
+use crate::simd::Sample;
+use crate::picture::{PicInfo, Picture, Plane, SliceParams, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
 use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
@@ -1417,12 +1418,6 @@ impl Filter {
                 continue;
             }
             let (sub_w, sub_h) = if c == 0 { (1, 1) } else { (self.deblock.sub_w, self.deblock.sub_h) };
-            let (from, out) = writer.rows(c, end);
-            let rows = from..from + out.len() / plane.width;
-            if !self.sao {
-                out.copy_from_slice(&plane.data[rows.start * plane.width..rows.end * plane.width]);
-                continue;
-            }
             let input = sao::Input {
                 params,
                 component: if component.is_some() { 0 } else { c },
@@ -1435,11 +1430,24 @@ impl Filter {
                 sub_h,
                 bit_depth: self.deblock.bit_depth[(c != 0) as usize],
             };
-            input.filter(plane, out, rows);
+            let (from, out) = writer.rows(c, end);
+            match out {
+                StoredMut::Bytes(out) => finish_rows(plane, out, from, self.sao.then_some(&input)),
+                StoredMut::Words(out) => finish_rows(plane, out, from, self.sao.then_some(&input)),
+            }
         }
         if component.is_none() {
             writer.publish(end);
         }
+    }
+}
+
+/// Writes finished rows of a plane from row `from` on, through SAO if used.
+fn finish_rows<T: Sample>(plane: &Plane, out: &mut [T], from: usize, sao: Option<&sao::Input>) {
+    let rows = from..from + out.len() / plane.width;
+    match sao {
+        Some(input) => input.filter(plane, out, rows),
+        None => sao::store(out, &plane.data[rows.start * plane.width..rows.end * plane.width]),
     }
 }
 
