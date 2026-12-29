@@ -2770,7 +2770,8 @@ fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<(P
     if let Some(pic) = decoder.flush().pop() {
         last = Some(pic.map_err(|e| Error(format!("HEVC item: {e}")))?);
     }
-    let picture = last.ok_or_else(|| Error("HEVC item produced no picture".into()))?;
+    let mut picture = last.ok_or_else(|| Error("HEVC item produced no picture".into()))?;
+    picture.equalize_depths();
     if let (Some(w), Some(h)) = (props.width, props.height) {
         if w != 0 && h != 0 && (picture.visible_width != w || picture.visible_height != h) {
             // The ispe box is authoritative for display.  HEVC conformance

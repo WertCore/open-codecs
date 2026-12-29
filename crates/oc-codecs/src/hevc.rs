@@ -117,7 +117,8 @@ impl FrameDecoder for HevcDecoder {
 }
 
 /// Move the decoder's planes into the neutral frame; no pixel is copied here.
-fn frame_of(picture: Picture) -> Frame {
+fn frame_of(mut picture: Picture) -> Frame {
+    picture.equalize_depths();
     let Picture {
         visible_width,
         visible_height,

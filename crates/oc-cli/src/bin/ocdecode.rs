@@ -375,9 +375,11 @@ fn main() {
 fn write_picture<W: Write>(out: &mut W, pic: &Picture) {
     let cw = pic.visible_width.div_ceil(pic.sub_w);
     let ch = pic.visible_height.div_ceil(pic.sub_h);
-    write_plane(out, &pic.y, pic.visible_width, pic.visible_height, pic.bit_depth);
-    write_plane(out, &pic.u, cw, ch, pic.bit_depth);
-    write_plane(out, &pic.v, cw, ch, pic.bit_depth);
+    // All samples take two bytes when those of one component need it.
+    let depth = pic.bit_depth.max(pic.bit_depth_chroma);
+    write_plane(out, &pic.y, pic.visible_width, pic.visible_height, depth);
+    write_plane(out, &pic.u, cw, ch, depth);
+    write_plane(out, &pic.v, cw, ch, depth);
 }
 
 fn write_plane<W: Write>(out: &mut W, plane: &Plane, width: usize, height: usize, bit_depth: u32) {
@@ -404,9 +406,9 @@ fn preview_planes(pic: &Picture, dw: usize, dh: usize) -> Preview {
     let sw = pic.visible_width.div_ceil(2);
     let sh = pic.visible_height.div_ceil(2);
     let mut u = vec![0u8; cw * ch];
-    resample(&pic.u, sw, sh, cw, ch, pic.bit_depth, &mut u);
+    resample(&pic.u, sw, sh, cw, ch, pic.bit_depth_chroma, &mut u);
     let mut v = vec![0u8; cw * ch];
-    resample(&pic.v, sw, sh, cw, ch, pic.bit_depth, &mut v);
+    resample(&pic.v, sw, sh, cw, ch, pic.bit_depth_chroma, &mut v);
     Preview { y, u, v }
 }
 

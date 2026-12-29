@@ -477,6 +477,25 @@ impl Picture {
         }
     }
 
+    /// Bit depth of component `c`.
+    #[inline]
+    pub fn depth(&self, c: usize) -> u32 {
+        if c == 0 { self.bit_depth } else { self.bit_depth_chroma }
+    }
+
+    /// Scales the samples of the shallower component up when luma and chroma
+    /// have different bit depths, for users that know only one.
+    pub fn equalize_depths(&mut self) {
+        let depth = self.bit_depth.max(self.bit_depth_chroma);
+        for c in 0..3 {
+            let shift = depth - self.depth(c);
+            if shift != 0 {
+                self.plane_mut(c).data.iter_mut().for_each(|v| *v <<= shift);
+            }
+        }
+        (self.bit_depth, self.bit_depth_chroma) = (depth, depth);
+    }
+
     pub fn plane(&self, c: usize) -> &Plane {
         match c { 0 => &self.y, 1 => &self.u, _ => &self.v }
     }
@@ -504,5 +523,21 @@ impl Picture {
     #[inline]
     pub fn shift_y(&self, c: usize) -> u32 {
         if c == 0 { 0 } else { self.sub_h.trailing_zeros() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_depths_keep_the_deeper_component() {
+        let mut picture = Picture::new(16, 16, 10, 1);
+        picture.bit_depth_chroma = 9;
+        picture.y.data.fill(700);
+        picture.v.data.fill(300);
+        picture.equalize_depths();
+        assert_eq!((picture.bit_depth, picture.bit_depth_chroma), (10, 10));
+        assert_eq!((picture.y.data[0], picture.v.data[0]), (700, 600));
     }
 }

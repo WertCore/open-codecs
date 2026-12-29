@@ -60,9 +60,10 @@ These rules are non-negotiable for all current and future codecs.
 
 The HEVC decoder is checked against the JCT-VC conformance streams mirrored in
 FFmpeg's FATE suite (`tests/hevc_conformance.ps1`): 186 of 188 decode to the
-same bytes as FFmpeg. FFmpeg gives no pictures for the other two. Ours decodes
-`EXT_A_ericsson_3`, matching the MD5s in the stream, and rejects `TSUNEQBD_A_MAIN10_Technicolor_2` by name, since
-its luma and chroma have different bit depths. 121 of the 188 carry an MD5 of
+same bytes as FFmpeg, and FFmpeg gives no pictures for the other two. Ours
+decodes both: `EXT_A_ericsson_3`, and `TSUNEQBD_A_MAIN10_Technicolor_2`, whose
+luma has 10 bits and chroma 9. Their pictures match the MD5s in the streams.
+121 of the 188 carry an MD5 of
 every picture and are not cropped, which allows a second check that does not
 involve another decoder: all of those pictures match.
 That run was made on an x86_64 build under Rosetta, which has no AVX2, with an
@@ -489,9 +490,8 @@ and keeps RPS entries that only later pictures use.
 
 Features that currently return `Unsupported` rather than decoding wrongly:
 
-* HEVC: extended precision processing, more than 12 bits per sample, luma and
-  chroma of different bit depths, and inter prediction in monochrome and
-  separate-plane pictures. Layers above the base layer (multilayer and 3D
+* HEVC: extended precision processing, more than 12 bits per sample, and
+  inter prediction in monochrome and separate-plane pictures. Layers above the base layer (multilayer and 3D
   streams) are skipped
 * the screen content PPS extension (the range
   extension's cross-component residual prediction and chroma QP offset

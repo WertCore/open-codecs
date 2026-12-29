@@ -321,6 +321,7 @@ mod win {
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
         let shift = pic.bit_depth.saturating_sub(8);
+        let shift_c = pic.bit_depth_chroma.saturating_sub(8);
         let mut y = vec![0u8; w * h];
         let mut u = vec![0u8; cw * ch];
         let mut v = vec![0u8; cw * ch];
@@ -331,8 +332,8 @@ mod win {
         }
         for row in 0..ch {
             for col in 0..cw {
-                u[row * cw + col] = (pic.u.get(col, row) >> shift).min(255) as u8;
-                v[row * cw + col] = (pic.v.get(col, row) >> shift).min(255) as u8;
+                u[row * cw + col] = (pic.u.get(col, row) >> shift_c).min(255) as u8;
+                v[row * cw + col] = (pic.v.get(col, row) >> shift_c).min(255) as u8;
             }
         }
         let mut rgb = vec![0u8; w * h * 3];

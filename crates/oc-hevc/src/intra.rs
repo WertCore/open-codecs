@@ -139,7 +139,7 @@ fn build_border<const N: usize>(
     // Clause 8.4.4.2.2: unavailable samples are replaced by propagating the
     // nearest available one, walking from the bottom-left sample upwards and
     // then along the top row.
-    let dc_val = 1i32 << (pic.bit_depth - 1);
+    let dc_val = 1i32 << (pic.depth(c) - 1);
     if n_avail == 0 {
         border[..size].fill(dc_val);
     } else if n_avail != size {
@@ -167,8 +167,8 @@ fn build_border<const N: usize>(
             && N == 32
             // H.265 8.4.4.2.3 compares the corner with the two outermost
             // reference samples, not with the midpoints used for filtering.
-            && (border[off] + border[off + 2 * N] - 2 * border[off + N]).abs() < (1 << (pic.bit_depth - 5))
-            && (border[off] + border[off - 2 * N] - 2 * border[off - N]).abs() < (1 << (pic.bit_depth - 5));
+            && (border[off] + border[off + 2 * N] - 2 * border[off + N]).abs() < (1 << (pic.depth(c) - 5))
+            && (border[off] + border[off - 2 * N] - 2 * border[off - N]).abs() < (1 << (pic.depth(c) - 5));
         if bi_int {
             let corner = border[off];
             let left = border[off - 2 * N];
@@ -653,7 +653,7 @@ macro_rules! define_predict_block {
         }
         eprintln!("ipred c{} xy{}:{} n{} mode{} {}", c, x, y, N, mode, s);
     }
-    let bd = pic.bit_depth;
+    let bd = pic.depth(c);
     let max = (1i32 << bd) - 1;
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = is_x86_feature_detected!("avx2");
