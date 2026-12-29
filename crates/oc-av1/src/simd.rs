@@ -81,6 +81,8 @@ pub trait Pixel: Lane + Send + Sync + 'static {
     fn get(self) -> i32;
     /// Stores a value that is within the bit depth.
     fn put(v: i32) -> Self;
+    /// The samples as bytes, if they are.
+    fn bytes(s: &mut [Self]) -> Option<&mut [u8]>;
     /// Stores lanes that are within the bit depth.
     fn store(v: I16x8, d: &mut [Self; 8]);
     /// Stores lanes clipped to 0 and `max`, the largest value of a sample.
@@ -96,6 +98,11 @@ impl Pixel for u16 {
     #[inline(always)]
     fn put(v: i32) -> Self {
         v as u16
+    }
+
+    #[inline(always)]
+    fn bytes(_: &mut [u16]) -> Option<&mut [u8]> {
+        None
     }
 
     #[inline(always)]
@@ -121,6 +128,11 @@ impl Pixel for u8 {
     }
 
     #[inline(always)]
+    fn bytes(s: &mut [u8]) -> Option<&mut [u8]> {
+        Some(s)
+    }
+
+    #[inline(always)]
     fn store(v: I16x8, d: &mut [u8; 8]) {
         v.store_u8(d)
     }
@@ -137,15 +149,20 @@ impl Pixel for u8 {
 #[derive(Clone, Copy)]
 pub struct I16x8(imp::V16);
 
+/// Sixteen bytes, for filters that can stay in the width of 8-bit samples.
+#[derive(Clone, Copy)]
+pub struct U8x16(imp::V8);
+
 /// Eight 32-bit lanes, as sums of products of [`I16x8`] lanes.
 #[derive(Clone, Copy)]
 pub struct I32x8(imp::V32, imp::V32);
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
-    use super::{I16x8, I32x8};
+    use super::{I16x8, I32x8, U8x16};
     use std::arch::aarch64::*;
 
+    pub type V8 = uint8x16_t;
     pub type V16 = int16x8_t;
     pub type V32 = int32x4_t;
 
@@ -401,6 +418,74 @@ mod imp {
         }
     }
 
+    impl U8x16 {
+        #[inline(always)]
+        pub fn halves(lo: &[u8; 8], hi: &[u8; 8]) -> Self {
+            Self(unsafe { vcombine_u8(vld1_u8(lo.as_ptr()), vld1_u8(hi.as_ptr())) })
+        }
+
+        #[inline(always)]
+        pub fn store(self, d: &mut [u8; 16]) {
+            unsafe { vst1q_u8(d.as_mut_ptr(), self.0) }
+        }
+
+        #[inline(always)]
+        pub fn splat(v: u8) -> Self {
+            Self(unsafe { vdupq_n_u8(v) })
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(unsafe { vminq_u8(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(unsafe { vmaxq_u8(self.0, o.0) })
+        }
+
+        /// `min(|self - o|, max(limit - (|self - o| >> n), 0))` with the sign of
+        /// `self - o`, as signed bytes.
+        #[inline(always)]
+        pub fn constrained(self, o: Self, limit: u8, n: u32) -> Self {
+            unsafe {
+                let size = vabdq_u8(self.0, o.0);
+                let shifted = vshlq_u8(size, vdupq_n_s8(-(n as i8)));
+                let limited = vminq_u8(size, vqsubq_u8(vdupq_n_u8(limit), shifted));
+                let sign = vcltq_u8(self.0, o.0);
+                Self(vsubq_u8(veorq_u8(limited, sign), sign))
+            }
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(unsafe { vaddq_u8(self.0, o.0) })
+        }
+
+        /// `sum + self * by` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn accumulate(self, sum: [I16x8; 2], by: i8) -> [I16x8; 2] {
+            unsafe {
+                let (v, by) = (vreinterpretq_s8_u8(self.0), vdupq_n_s8(by));
+                [
+                    I16x8(vmlal_s8(sum[0].0, vget_low_s8(v), vget_low_s8(by))),
+                    I16x8(vmlal_high_s8(sum[1].0, v, by)),
+                ]
+            }
+        }
+
+        /// `self + v`, clipped, with `v` in 16 bits by halves.
+        #[inline(always)]
+        pub fn add_wide(self, v: [I16x8; 2]) -> Self {
+            unsafe {
+                let lo = vaddw_u8(vreinterpretq_u16_s16(v[0].0), vget_low_u8(self.0));
+                let hi = vaddw_high_u8(vreinterpretq_u16_s16(v[1].0), self.0);
+                let lo = vqmovun_s16(vreinterpretq_s16_u16(lo));
+                Self(vqmovun_high_s16(lo, vreinterpretq_s16_u16(hi)))
+            }
+        }
+    }
+
     impl I32x8 {
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
@@ -444,9 +529,10 @@ mod imp {
 
 #[cfg(target_arch = "x86_64")]
 mod imp {
-    use super::{I16x8, I32x8};
+    use super::{I16x8, I32x8, U8x16};
     use std::arch::x86_64::*;
 
+    pub type V8 = __m128i;
     pub type V16 = __m128i;
     pub type V32 = __m128i;
 
@@ -695,6 +781,80 @@ mod imp {
         }
     }
 
+    impl U8x16 {
+        #[inline(always)]
+        pub fn halves(lo: &[u8; 8], hi: &[u8; 8]) -> Self {
+            unsafe {
+                let lo = _mm_loadl_epi64(lo.as_ptr() as *const _);
+                Self(_mm_unpacklo_epi64(lo, _mm_loadl_epi64(hi.as_ptr() as *const _)))
+            }
+        }
+
+        #[inline(always)]
+        pub fn store(self, d: &mut [u8; 16]) {
+            unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
+        }
+
+        #[inline(always)]
+        pub fn splat(v: u8) -> Self {
+            Self(unsafe { _mm_set1_epi8(v as i8) })
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(unsafe { _mm_min_epu8(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(unsafe { _mm_max_epu8(self.0, o.0) })
+        }
+
+        /// `min(|self - o|, max(limit - (|self - o| >> n), 0))` with the sign of
+        /// `self - o`, as signed bytes.
+        #[inline(always)]
+        pub fn constrained(self, o: Self, limit: u8, n: u32) -> Self {
+            unsafe {
+                let below = _mm_subs_epu8(o.0, self.0);
+                let size = _mm_or_si128(_mm_subs_epu8(self.0, o.0), below);
+                let shifted = _mm_srl_epi16(size, _mm_cvtsi32_si128(n as i32));
+                let shifted = _mm_and_si128(shifted, _mm_set1_epi8((0xffu32 >> n) as i8));
+                let limited = _mm_min_epu8(size, _mm_subs_epu8(_mm_set1_epi8(limit as i8), shifted));
+                // All ones unless `self` is less than `o`.
+                let positive = _mm_cmpeq_epi8(below, _mm_setzero_si128());
+                let sign = _mm_andnot_si128(positive, _mm_set1_epi8(-1));
+                Self(_mm_sub_epi8(_mm_xor_si128(limited, sign), sign))
+            }
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(unsafe { _mm_add_epi8(self.0, o.0) })
+        }
+
+        /// `sum + self * by` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn accumulate(self, sum: [I16x8; 2], by: i8) -> [I16x8; 2] {
+            unsafe {
+                // The bytes in the upper half of a lane, shifted down.
+                let lo = _mm_srai_epi16::<8>(_mm_unpacklo_epi8(self.0, self.0));
+                let hi = _mm_srai_epi16::<8>(_mm_unpackhi_epi8(self.0, self.0));
+                [sum[0].mul_add(I16x8(lo), by as i16), sum[1].mul_add(I16x8(hi), by as i16)]
+            }
+        }
+
+        /// `self + v`, clipped, with `v` in 16 bits by halves.
+        #[inline(always)]
+        pub fn add_wide(self, v: [I16x8; 2]) -> Self {
+            unsafe {
+                let zero = _mm_setzero_si128();
+                let lo = _mm_add_epi16(_mm_unpacklo_epi8(self.0, zero), v[0].0);
+                let hi = _mm_add_epi16(_mm_unpackhi_epi8(self.0, zero), v[1].0);
+                Self(_mm_packus_epi16(lo, hi))
+            }
+        }
+    }
+
     impl I32x8 {
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
@@ -735,9 +895,10 @@ mod imp {
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod imp {
-    use super::{I16x8, I32x8};
+    use super::{I16x8, I32x8, U8x16};
     use std::array::from_fn;
 
+    pub type V8 = [u8; 16];
     pub type V16 = [i16; 8];
     pub type V32 = [i32; 4];
 
@@ -943,6 +1104,62 @@ mod imp {
         #[inline(always)]
         pub fn clamp(self, lo: i16, hi: i16) -> Self {
             Self(self.0.map(|v| v.max(lo).min(hi)))
+        }
+    }
+
+    impl U8x16 {
+        #[inline(always)]
+        pub fn halves(lo: &[u8; 8], hi: &[u8; 8]) -> Self {
+            Self(from_fn(|i| if i < 8 { lo[i] } else { hi[i - 8] }))
+        }
+
+        #[inline(always)]
+        pub fn store(self, d: &mut [u8; 16]) {
+            *d = self.0;
+        }
+
+        #[inline(always)]
+        pub fn splat(v: u8) -> Self {
+            Self([v; 16])
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].min(o.0[i])))
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].max(o.0[i])))
+        }
+
+        /// `min(|self - o|, max(limit - (|self - o| >> n), 0))` with the sign of
+        /// `self - o`, as signed bytes.
+        #[inline(always)]
+        pub fn constrained(self, o: Self, limit: u8, n: u32) -> Self {
+            Self(from_fn(|i| {
+                let size = self.0[i].abs_diff(o.0[i]);
+                let limited = size.min(limit.saturating_sub(size.checked_shr(n).unwrap_or(0)));
+                if self.0[i] < o.0[i] { limited.wrapping_neg() } else { limited }
+            }))
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_add(o.0[i])))
+        }
+
+        /// `sum + self * by` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn accumulate(self, sum: [I16x8; 2], by: i8) -> [I16x8; 2] {
+            let half = |k: usize| I16x8(from_fn(|i| self.0[8 * k + i] as i8 as i16));
+            [sum[0].mul_add(half(0), by as i16), sum[1].mul_add(half(1), by as i16)]
+        }
+
+        /// `self + v`, clipped, with `v` in 16 bits by halves.
+        #[inline(always)]
+        pub fn add_wide(self, v: [I16x8; 2]) -> Self {
+            Self(from_fn(|i| (self.0[i] as i16 + v[i / 8].0[i % 8]).clamp(0, 255) as u8))
         }
     }
 

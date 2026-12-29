@@ -5,7 +5,7 @@
 //! not available hold [`MISSING`] in the copy, which is so far from any real
 //! sample that `constrain()` gives 0 for it.
 
-use crate::simd::{with_avx2, I16x8, Pixel};
+use crate::simd::{with_avx2, I16x8, Lane, Pixel, U8x16};
 
 /// Rows and columns around a block that the filter reads.
 pub const BORDER: usize = 2;
@@ -16,7 +16,8 @@ pub const MISSING: i16 = i16::MAX;
 
 /// The unfiltered samples of a row of 8x8 blocks of a 64x64 block. The first
 /// sample of the row is at [`ORIGIN`].
-pub type Copy = [i16; STRIDE * (8 + 2 * BORDER)];
+pub type Copy<T> = [T; LENGTH];
+pub const LENGTH: usize = STRIDE * (8 + 2 * BORDER);
 pub const ORIGIN: usize = BORDER * STRIDE + BORDER;
 
 /// `Cdef_Directions` as offsets into the copy.
@@ -50,7 +51,7 @@ with_avx2! {
     /// Filters a `w` by `h` block, each 4 or 8, that starts at `at` in the
     /// copy.
     pub fn filter<P: Pixel> / filter_body / filter_avx2 (
-        copy: &Copy,
+        copy: &Copy<i16>,
         at: usize,
         w: usize,
         h: usize,
@@ -62,7 +63,7 @@ with_avx2! {
 
 #[inline(always)]
 fn filter_body<P: Pixel>(
-    copy: &Copy,
+    copy: &Copy<i16>,
     at: usize,
     w: usize,
     h: usize,
@@ -80,7 +81,7 @@ fn filter_body<P: Pixel>(
 
 #[inline(always)]
 fn filter_taps<P: Pixel, const PRIMARY: bool, const SECONDARY: bool>(
-    copy: &Copy,
+    copy: &Copy<i16>,
     at: usize,
     w: usize,
     h: usize,
@@ -89,8 +90,7 @@ fn filter_taps<P: Pixel, const PRIMARY: bool, const SECONDARY: bool>(
     stride: usize,
 ) {
     let Strength { primary, secondary, damping, direction, depth_shift } = strength;
-    let adjust = |strength: i32| (damping - strength.max(1).ilog2() as i32).max(0) as u32;
-    let (primary_shift, secondary_shift) = (adjust(primary), adjust(secondary));
+    let (primary_shift, secondary_shift) = (adjusted(damping, primary), adjusted(damping, secondary));
     let odd = primary >> depth_shift & 1 != 0;
     let primary_taps = if odd { [3, 3] } else { [4, 2] };
     // Blocks of four columns are filtered two rows at a time.
@@ -150,6 +150,109 @@ fn filter_taps<P: Pixel, const PRIMARY: bool, const SECONDARY: bool>(
     }
 }
 
+/// The damping of a strength, as the shift that `constrain()` uses.
+fn adjusted(damping: i32, strength: i32) -> u32 {
+    (damping - strength.max(1).ilog2() as i32).max(0) as u32
+}
+
+with_avx2! {
+    /// [`filter`] for 8-bit samples with none missing.
+    pub fn filter_bytes / bytes_body / bytes_avx2 (
+        copy: &Copy<u8>,
+        at: usize,
+        w: usize,
+        h: usize,
+        strength: Strength,
+        dst: &mut [u8],
+        stride: usize,
+    )
+}
+
+#[inline(always)]
+fn bytes_body(copy: &Copy<u8>, at: usize, w: usize, h: usize, strength: Strength, dst: &mut [u8], stride: usize) {
+    match (w == 8, strength.primary != 0, strength.secondary != 0) {
+        (true, true, true) => bytes_taps::<8, true, true>(copy, at, h, strength, dst, stride),
+        (true, true, false) => bytes_taps::<8, true, false>(copy, at, h, strength, dst, stride),
+        (true, false, true) => bytes_taps::<8, false, true>(copy, at, h, strength, dst, stride),
+        (false, true, true) => bytes_taps::<4, true, true>(copy, at, h, strength, dst, stride),
+        (false, true, false) => bytes_taps::<4, true, false>(copy, at, h, strength, dst, stride),
+        (false, false, true) => bytes_taps::<4, false, true>(copy, at, h, strength, dst, stride),
+        (_, false, false) => {}
+    }
+}
+
+/// Two rows of eight samples or four rows of four.
+#[inline(always)]
+fn load_bytes<const W: usize>(copy: &Copy<u8>, from: usize) -> U8x16 {
+    if W == 8 {
+        let rows: &[u8; STRIDE + 8] = copy[from..from + STRIDE + 8].try_into().expect("a constant length");
+        let row = |r: usize| rows[r * STRIDE..r * STRIDE + 8].try_into().expect("eight samples");
+        return U8x16::halves(row(0), row(1));
+    }
+    let rows: &[u8; 3 * STRIDE + 4] = copy[from..from + 3 * STRIDE + 4].try_into().expect("a constant length");
+    let pair = |r: usize| -> [u8; 8] {
+        let row = |r: usize| u32::from_ne_bytes(rows[r * STRIDE..r * STRIDE + 4].try_into().expect("four samples"));
+        let [a, b] = [row(r), row(r + 1)].map(u32::to_ne_bytes);
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    };
+    U8x16::halves(&pair(0), &pair(2))
+}
+
+/// The same steps as [`filter_taps`], for 16 samples at a time. The limited
+/// differences are 15 at most, so sums of four of them fit a signed byte.
+#[inline(always)]
+fn bytes_taps<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
+    copy: &Copy<u8>,
+    at: usize,
+    h: usize,
+    strength: Strength,
+    dst: &mut [u8],
+    stride: usize,
+) {
+    let Strength { primary, secondary, damping, direction, .. } = strength;
+    let (primary_shift, secondary_shift) = (adjusted(damping, primary), adjusted(damping, secondary));
+    let primary_taps = if primary & 1 != 0 { [3, 3] } else { [4, 2] };
+    let rows = 16 / W;
+    for y in (0..h).step_by(rows) {
+        let base = at + y * STRIDE;
+        let x = load_bytes::<W>(copy, base);
+        let (mut sum, mut low, mut high) = ([I16x8::splat(0); 2], x, x);
+        for k in 0..2 {
+            macro_rules! pair {
+                ($offset:expr, $strength:expr, $shift:expr) => {{
+                    let a = load_bytes::<W>(copy, (base as isize + $offset) as usize);
+                    let b = load_bytes::<W>(copy, (base as isize - $offset) as usize);
+                    if PRIMARY && SECONDARY {
+                        low = low.min(a).min(b);
+                        high = high.max(a).max(b);
+                    }
+                    let strength = $strength as u8;
+                    a.constrained(x, strength, $shift).add(b.constrained(x, strength, $shift))
+                }};
+            }
+            if PRIMARY {
+                let limited = pair!(OFFSETS[direction & 7][k], primary, primary_shift);
+                sum = limited.accumulate(sum, primary_taps[k]);
+            }
+            if SECONDARY {
+                let a = pair!(OFFSETS[(direction + 2) & 7][k], secondary, secondary_shift);
+                let b = pair!(OFFSETS[(direction + 6) & 7][k], secondary, secondary_shift);
+                sum = a.add(b).accumulate(sum, 2 - k as i8);
+            }
+        }
+        let mut v = x.add_wide(sum.map(|sum| sum.add(sum.shr(15)).round_shr(4)));
+        if PRIMARY && SECONDARY {
+            v = v.max(low).min(high);
+        }
+        let mut out = [0; 16];
+        v.store(&mut out);
+        for (r, out) in out.chunks_exact(W).enumerate() {
+            let to: &mut [u8] = &mut dst[(y + r) * stride..][..W];
+            to.copy_from_slice(out);
+        }
+    }
+}
+
 /// `constrain(p - x, strength, damping)`.
 #[inline(always)]
 fn constrain(p: I16x8, x: I16x8, strength: i16, shift: u32) -> I16x8 {
@@ -165,8 +268,8 @@ const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
 with_avx2! {
     /// Direction process (section 7.15.2) for the 8x8 block at `at` in the
     /// copy: the direction and the variance.
-    pub fn direction / direction_body / direction_avx2 (
-        copy: &Copy,
+    pub fn direction<T: Lane> / direction_body / direction_avx2 (
+        copy: &Copy<T>,
         at: usize,
         depth_shift: u32,
         out: &mut (usize, i32),
@@ -174,7 +277,7 @@ with_avx2! {
 }
 
 #[inline(always)]
-fn direction_body(copy: &Copy, at: usize, depth_shift: u32, out: &mut (usize, i32)) {
+fn direction_body<T: Lane>(copy: &Copy<T>, at: usize, depth_shift: u32, out: &mut (usize, i32)) {
     let mut partial = [[0i16; 16]; 8];
     let mut columns = I16x8::splat(0);
     let mut above = I16x8::splat(0);
@@ -184,7 +287,7 @@ fn direction_body(copy: &Copy, at: usize, depth_shift: u32, out: &mut (usize, i3
     };
     for i in 0..8 {
         let from = at + i * STRIDE;
-        let row = I16x8::load(copy[from..from + 8].try_into().expect("eight samples"));
+        let row = T::load(copy[from..from + 8].try_into().expect("eight samples"));
         let row = row.shr(depth_shift).sub(I16x8::splat(128));
         columns = columns.add(row);
         add(&mut partial[0], i, row);
@@ -250,7 +353,7 @@ mod tests {
     }
 
     /// Smooth with noise, extremes or missing samples, by `kind`.
-    fn copy(seed: &mut u32, depth: u32, kind: u32) -> Copy {
+    fn copy(seed: &mut u32, depth: u32, kind: u32) -> Copy<i16> {
         let max = (1 << depth) - 1;
         let base = random(seed) as i32 % (max + 1);
         std::array::from_fn(|i| {
@@ -266,7 +369,7 @@ mod tests {
     }
 
     /// Section 7.15.3 for one sample.
-    fn defined(copy: &Copy, at: usize, s: Strength) -> i32 {
+    fn defined(copy: &Copy<i16>, at: usize, s: Strength) -> i32 {
         let x = copy[at] as i32;
         let (mut sum, mut min, mut max) = (0, x, x);
         let odd = s.primary >> s.depth_shift & 1;
@@ -297,9 +400,13 @@ mod tests {
     #[test]
     fn blocks_match_the_definition() {
         let mut seed = 1;
+        let mut whole = 0;
         for case in 0..6000 {
             let depth = [8, 10, 12][case % 3];
-            let copy = copy(&mut seed, depth, case as u32 / 3 % 3);
+            let mut copy = copy(&mut seed, depth, case as u32 / 3 % 3);
+            if case % 2 == 0 {
+                copy.iter_mut().filter(|v| **v == MISSING).for_each(|v| *v = 77);
+            }
             let shift = depth - 8;
             let strength = Strength {
                 primary: ((random(&mut seed) % 16) << shift) as i32,
@@ -315,11 +422,21 @@ mod tests {
                 *v = copy[at + i / 11 * STRIDE + i % 11] as u16;
             }
             filter(&copy, at, w, h, strength, &mut out, 11);
+            if depth == 8 && !copy.contains(&MISSING) {
+                let bytes: Copy<u8> = copy.map(|v| v as u8);
+                let mut out8 = vec![9u8; 11 * h];
+                filter_bytes(&bytes, at, w, h, strength, &mut out8, 11);
+                if strength.primary | strength.secondary != 0 {
+                    assert!(out8.iter().zip(&out).all(|(&a, &b)| a as u16 == b), "bytes, case {case}");
+                    whole += 1;
+                }
+            }
             for (i, &v) in out.iter().enumerate() {
                 let want = if i % 11 < w { defined(&copy, at + i / 11 * STRIDE + i % 11, strength) } else { 9 };
                 assert_eq!(v as i32, want, "case {case} sample {i}");
             }
         }
+        assert!(whole > 500, "the byte version is hardly tested");
     }
 
     #[test]
