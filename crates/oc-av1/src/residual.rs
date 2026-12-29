@@ -72,15 +72,16 @@ impl Residual {
     /// Reads the coefficients of a block that has some, and appends them to
     /// `out`. Fills in the rest of `record`. Returns the context byte that the
     /// block leaves.
-    pub fn read<D: Deref<Target = [u8]>>(
+    pub fn read<D: Deref<Target = [u8]> + Copy>(
         &mut self,
-        msac: &mut Msac<D>,
+        state: &mut Msac<D>,
         cdf: &mut Cdfs,
         record: &mut Transform,
         size_ctx: usize,
         sign_ctx: usize,
         out: &mut Vec<u32>,
     ) -> Result<u8> {
+        let msac = &mut { *state };
         let (size, kind) = (record.size as usize, record.kind as usize);
         let chroma = (record.plane > 0) as usize;
         let class = match kind {
@@ -137,6 +138,7 @@ impl Residual {
             };
             out.push((value as u32) << 10 | step.place as u32);
         }
+        *state = *msac;
         record.coefs = count as u16;
         Ok(sum.min(63) as u8 | sign_bits << 6)
     }
@@ -194,9 +196,6 @@ impl Residual {
                 };
                 msac.symbol4(&mut base_cdfs[ctx], 4)
             };
-            if level == 0 {
-                continue;
-            }
             if level > NUM_BASE_LEVELS {
                 let ctx = step.range as usize + (((three & 0xff) as usize + 1) >> 1).min(6);
                 let cdf = &mut range_cdfs[ctx];
@@ -209,8 +208,10 @@ impl Residual {
                 }
             }
             self.levels[place] = (level | level.min(3) << 8) as u16;
-            self.found[count] = (index as u16, level as u8);
-            count += 1;
+            // Whether a level is zero is hard to predict, so there is no branch
+            // on it: a zero is overwritten by what comes next.
+            self.found[count & 1023] = (index as u16, level as u8);
+            count += (level != 0) as usize;
         }
         count
     }
@@ -221,6 +222,7 @@ const REACH: usize = 4 * LEVEL_STRIDE + 1;
 
 /// `eob_pt` and what follows it: the number of coefficients up to the last
 /// one that is not zero.
+#[inline(always)]
 fn read_eob<D: Deref<Target = [u8]>>(
     msac: &mut Msac<D>,
     cdf: &mut Cdfs,
@@ -249,7 +251,7 @@ fn read_eob<D: Deref<Target = [u8]>>(
 }
 
 /// `read_golomb()`, plus one.
-#[cold]
+#[inline(always)]
 fn golomb<D: Deref<Target = [u8]>>(msac: &mut Msac<D>) -> Result<u32> {
     let mut length = 0;
     while !msac.bit() {

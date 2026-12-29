@@ -267,7 +267,7 @@ impl BlockCopy {
     }
 }
 
-impl<D: Deref<Target = [u8]>> TileParser<D> {
+impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
     pub fn new(frame: &FrameData, data: D, cdf: &Cdfs, tile_row: usize, tile_col: usize) -> Result<Self> {
         let hdr = &frame.params.hdr;
         let (row_start, row_end) = (hdr.mi_row_starts[tile_row], hdr.mi_row_starts[tile_row + 1]);

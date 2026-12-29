@@ -162,7 +162,7 @@ fn sort(stack: &mut MvStack, start: usize, mut end: usize) {
     }
 }
 
-impl<D: Deref<Target = [u8]>> TileParser<D> {
+impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
     fn scan_row(&self, search: &mut Search, block: &Current, delta: i32, matches: &mut Matches) {
         let w4 = block.w4;
         let end = w4.min(self.frame_cols - block.col).min(16);
