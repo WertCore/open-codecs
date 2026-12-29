@@ -68,7 +68,7 @@ impl Input<'_> {
     /// the one decoded later decides.
     fn comparable(&self, at: (usize, usize), other: (usize, usize)) -> bool {
         let info = self.info;
-        let id = |(x, y): (usize, usize)| ((y * info.width4 + x) << self.log2_ctb) >> 2;
+        let id = |(x, y)| info.index_of_owner(x << self.log2_ctb, y << self.log2_ctb);
         let (a, b) = (id(at), id(other));
         let (sa, sb) = (info.slice_id[a], info.slice_id[b]);
         (sa == sb || self.slices.get(sa.max(sb) as usize).is_some_and(|s| s.filter_across))
@@ -243,7 +243,7 @@ impl Input<'_> {
         rows: std::ops::Range<usize>,
     ) {
         for (y, row) in rows.zip(dst.chunks_exact_mut(source.width)) {
-            let cells = y * self.sub_h / 4 * self.info.width4;
+            let cells = self.info.index(0, y * self.sub_h);
             for x in columns.clone() {
                 let i = cells + x * self.sub_w / 4;
                 if self.info.bypass[i] != 0 || (self.keep_pcm && self.info.pcm[i] != 0) {

@@ -180,8 +180,8 @@ impl PictureDecoder {
             ),
         };
         // Blocks arrive row by row unless there are tiles or separate planes,
-        // and then two rows of them and what the filters still read are
-        // enough. Twice that makes moving them rare.
+        // and then three rows of them and what the filters still read are
+        // enough. A fourth one makes moving them rarer.
         let rows = if pps.tiles_enabled || sps.separate_colour_plane {
             format.height
         } else {
@@ -1298,9 +1298,9 @@ fn decode_slice(
         d.pic.info.set_owner(x, y, ctb, slice_id, tile_id);
         if cx == 0 {
             // The filters still need the row they reach next, and some lines
-            // above it.
+            // above it. Prediction asks whether the row below is available.
             let keep = (next_row * ctb).saturating_sub(8);
-            d.pic.slide_window(keep.max(d.pic.first_row), (y + ctb).min(d.pic.height));
+            d.pic.slide_window(keep.max(d.pic.first_row), (y + 2 * ctb).min(d.pic.height));
         }
         // `row_start`: first block of a row of its tile. In tile scan order
         // the block before it lies in another row or another tile.

@@ -107,6 +107,8 @@ pub const EDGE_PU: u8 = 2;
 pub struct PicInfo {
     pub width4: usize,
     pub height4: usize,
+    /// First luma row that the cells describe, see [`Picture::first_row`].
+    first_row: usize,
     pub log2_cb: Vec<u8>,
     pub pred_mode: Vec<u8>,
     pub skip: Vec<u8>,
@@ -144,12 +146,16 @@ pub struct PicInfo {
 
 impl PicInfo {
     pub fn new(width: usize, height: usize) -> PicInfo {
-        let width4 = (width + 3) / 4;
-        let height4 = (height + 3) / 4;
-        let n = width4 * height4;
+        PicInfo::with_rows(width.div_ceil(4), height.div_ceil(4), height.div_ceil(4))
+    }
+
+    /// Metadata that holds `rows` rows of cells at a time.
+    fn with_rows(width4: usize, height4: usize, rows: usize) -> PicInfo {
+        let n = width4 * rows;
         PicInfo {
             width4,
             height4,
+            first_row: 0,
             log2_cb: vec![0; n],
             pred_mode: vec![PRED_INTRA; n],
             skip: vec![0; n],
@@ -179,6 +185,7 @@ impl PicInfo {
     /// next one. Cells that no slice owns are never read, and those a slice
     /// decodes are written, except for the flags that few pictures use.
     pub fn reuse(&mut self) {
+        self.first_row = 0;
         self.slice_id.fill(u32::MAX);
         if self.any_lossless {
             self.bypass.fill(0);
@@ -189,7 +196,32 @@ impl PicInfo {
 
     #[inline]
     pub fn index(&self, x: usize, y: usize) -> usize {
-        (y / 4) * self.width4 + (x / 4)
+        ((y - self.first_row) / 4) * self.width4 + (x / 4)
+    }
+
+    /// The cell at the top of the coding tree block at (x, y), or the highest
+    /// one of it that is still here. All of them have the same owner.
+    #[inline]
+    pub(crate) fn index_of_owner(&self, x: usize, y: usize) -> usize {
+        self.index(x, y.max(self.first_row))
+    }
+
+    /// Moves the cells from the luma row `keep` on to the start. Those that
+    /// follow them belong to no slice yet.
+    fn slide(&mut self, keep: usize) {
+        let from = self.index(0, keep);
+        macro_rules! slide {
+            ($($field:ident)*) => { $(self.$field.copy_within(from.., 0);)* };
+        }
+        slide!(log2_cb pred_mode skip intra_luma intra_chroma intra_chroma_dm cbf_luma qp mv);
+        slide!(ref_idx pred_flag edges bypass pcm slice_id tile_id);
+        let end = self.slice_id.len() - from;
+        self.slice_id[end..].fill(u32::MAX);
+        if self.any_lossless {
+            self.bypass[end..].fill(0);
+            self.pcm[end..].fill(0);
+        }
+        self.first_row = keep;
     }
 
     /// Restores the cell rectangle `[x0, x1) x [y0, y1)` (in 4x4 cell units)
@@ -275,8 +307,8 @@ impl PicInfo {
     fn rows_of(&self, x: usize, y: usize, w: usize, h: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
         let x1 = ((x + w + 3) / 4).min(self.width4);
         let y1 = ((y + h + 3) / 4).min(self.height4);
-        let (x0, width4) = (x / 4, self.width4);
-        (y / 4..y1).map(move |row| row * width4 + x0..row * width4 + x1)
+        let (x0, width4, first) = (x / 4, self.width4, self.first_row / 4);
+        (y / 4 - first..y1 - first).map(move |row| row * width4 + x0..row * width4 + x1)
     }
 
     /// Fills a rectangle of cells with a constant value of one field.
@@ -355,7 +387,7 @@ impl PicInfo {
 
     /// Motion parameters stored for the 4x4 cell containing (x, y).
     pub fn motion_at(&self, x: usize, y: usize) -> crate::motion::Motion {
-        let i = (y / 4) * self.width4 + x / 4;
+        let i = self.index(x, y);
         crate::motion::Motion {
             mv: self.mv[i],
             ref_idx: self.ref_idx[i],
@@ -394,17 +426,17 @@ impl PicInfo {
 
     #[inline]
     pub fn pred_at(&self, x: usize, y: usize) -> u8 {
-        self.pred_mode[(y / 4) * self.width4 + x / 4]
+        self.pred_mode[self.index(x, y)]
     }
 
     #[inline]
     pub fn intra_luma_at(&self, x: usize, y: usize) -> u8 {
-        self.intra_luma[(y / 4) * self.width4 + x / 4]
+        self.intra_luma[self.index(x, y)]
     }
 
     #[inline]
     pub fn qp_at(&self, x: usize, y: usize) -> i16 {
-        self.qp[(y / 4) * self.width4 + x / 4]
+        self.qp[self.index(x, y)]
     }
 }
 
@@ -436,9 +468,9 @@ pub struct Picture {
     /// Empty for ordinary pictures.
     pub infos: [Option<PicInfo>; 3],
     pub poc: i32,
-    /// First luma row that the planes hold, zero for a whole picture. While it
-    /// is decoded a picture needs only a few rows of coding tree blocks: those
-    /// that the in-loop filters have not finished.
+    /// First luma row that the planes and the metadata hold, zero for a whole
+    /// picture. While it is decoded a picture needs only a few rows of coding
+    /// tree blocks: those that the in-loop filters have not finished.
     pub(crate) first_row: usize,
     /// The slices of the picture in decoding order.
     pub slices: Vec<SliceParams>,
@@ -482,7 +514,8 @@ impl Picture {
         }
     }
 
-    /// Makes the planes hold `rows` luma rows at a time, or all of them.
+    /// Makes the planes and the metadata hold `rows` luma rows at a time, or
+    /// all of them.
     pub(crate) fn set_window(&mut self, rows: usize) {
         let rows = rows.min(self.height);
         self.first_row = 0;
@@ -492,6 +525,10 @@ impl Picture {
             if data.len() != len {
                 *data = vec![0; len];
             }
+        }
+        let (width4, height4) = (self.width.div_ceil(4), self.height.div_ceil(4));
+        if self.info.slice_id.len() != width4 * rows.div_ceil(4) {
+            self.info = PicInfo::with_rows(width4, height4, rows.div_ceil(4));
         }
     }
 
@@ -513,6 +550,7 @@ impl Picture {
             let from = ((keep - self.first_row) >> self.shift_y(c)) * self.plane(c).width;
             self.plane_mut(c).data.copy_within(from.., 0);
         }
+        self.info.slide(keep);
         self.first_row = keep;
     }
 

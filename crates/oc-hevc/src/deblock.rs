@@ -165,12 +165,13 @@ impl Input<'_> {
             if !vertical && y4 == 0 {
                 continue;
             }
-            let marks = &info.edges[y4 * w4..][..w4];
+            let row = info.index(0, y4 * 4);
+            let marks = &info.edges[row..][..w4];
             for x4 in (if vertical { step_x } else { 0 }..w4).step_by(step_x) {
                 if marks[x4] & mask == 0 {
                     continue;
                 }
-                let q = y4 * w4 + x4;
+                let q = row + x4;
                 let p = q - back;
                 let strength = self.strength(q, p, marks[x4] >> shift);
                 if strength == 0 {

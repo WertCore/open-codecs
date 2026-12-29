@@ -68,7 +68,7 @@ fn build_border<const N: usize>(
     let lx0 = x << sx;
     let ly0 = y << sy;
     let curr_addr = z_of(lx0, ly0);
-    let curr_idx = (ly0 >> 2) * pic.info.width4 + (lx0 >> 2);
+    let curr_idx = pic.info.index(lx0, ly0);
     let curr_slice = pic.info.slice_id[curr_idx];
     let curr_tile = pic.info.tile_id[curr_idx];
     let cell_ok = |idx: usize, lx: usize, ly: usize| -> bool {
@@ -78,7 +78,6 @@ fn build_border<const N: usize>(
                 && matches!(pic.info.pred_mode[idx], PRED_INTER | PRED_SKIP))
             && z_of(lx, ly) <= curr_addr
     };
-    let width4 = pic.info.width4;
     let data = plane.data.as_slice();
     let top = pic.first_row_of(c);
 
@@ -90,7 +89,7 @@ fn build_border<const N: usize>(
         let mut i = 0usize;
         while i < 2 * N && y + i < ph {
             let ly = (y + i) << sy;
-            let idx = (ly >> 2) * width4 + (lx >> 2);
+            let idx = pic.info.index(lx, ly);
             if cell_ok(idx, lx, ly) {
                 let count = chunk.min(2 * N - i).min(ph - (y + i));
                 let col = x - 1;
@@ -112,7 +111,7 @@ fn build_border<const N: usize>(
         let mut i = 0usize;
         while i < 2 * N && x + i < pw {
             let lx = (x + i) << sx;
-            let idx = (ly >> 2) * width4 + (lx >> 2);
+            let idx = pic.info.index(lx, ly);
             if cell_ok(idx, lx, ly) {
                 let count = chunk.min(2 * N - i).min(pw - (x + i));
                 let row = (y - 1 - top) * pw;
@@ -130,7 +129,7 @@ fn build_border<const N: usize>(
     if x > 0 && y > 0 {
         let lx = (x - 1) << sx;
         let ly = (y - 1) << sy;
-        let idx = (ly >> 2) * width4 + (lx >> 2);
+        let idx = pic.info.index(lx, ly);
         if cell_ok(idx, lx, ly) {
             border[off] = data[(y - 1 - top) * pw + (x - 1)] as i32;
             n_avail += 1;
