@@ -4442,18 +4442,7 @@ impl<'a> TileDecoder<'a> {
         }
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
         self.predict_warp_plane_buf(plane, ref_rc, x, y, w, h, warp_params, round1, &mut buf);
-        let max_val = (1i32 << self.bit_depth()) - 1;
-        let stride = self.plane_stride(plane);
-        let plane_h = self.plane_height(plane);
-        for r in 0..h {
-            for c in 0..w {
-                let (dx, dy) = (x + c, y + r);
-                if dx < stride && dy < plane_h {
-                    self.planes[plane][dy * stride + dx] =
-                        clip3(0, max_val, buf[r * w + c]) as u16;
-                }
-            }
-        }
+        self.store_prediction(plane, x, y, w, &buf);
         self.pred_scratch = buf;
     }
 
@@ -5587,7 +5576,14 @@ impl<'a> TileDecoder<'a> {
                         }
                         let post_round = 2 * FILTER_BITS - (round0 + round1);
                         let max_val = (1i32 << bit_depth) - 1;
-                        for i in 0..pred_h {
+                        if self.compound_type == COMPOUND_AVERAGE {
+                            for (p0, &p1) in buf0.iter_mut().zip(&buf1v) {
+                                *p0 = round2(*p0 + p1, 1 + post_round);
+                            }
+                            self.store_prediction(plane, base_x + xx, base_y + yy, pred_w, &buf0);
+                        }
+                        let rows = if self.compound_type == COMPOUND_AVERAGE { 0 } else { pred_h };
+                        for i in 0..rows {
                             for j in 0..pred_w {
                                 let (dx, dy) = (base_x + xx + j, base_y + yy + i);
                                 if dx < stride && dy < plane_h {
@@ -5811,6 +5807,20 @@ impl<'a> TileDecoder<'a> {
         Ok(())
     }
 
+    /// Write a prediction of `w` samples a row, clipped to the bit depth. The
+    /// part of a 128 sample block that lies outside the plane is dropped.
+    fn store_prediction(&mut self, plane: usize, x: usize, y: usize, w: usize, pred: &[i32]) {
+        let max_val = (1i32 << self.bit_depth()) - 1;
+        let stride = self.plane_stride(plane);
+        let end = stride.min(x + w);
+        let rows = self.planes[plane].chunks_exact_mut(stride).skip(y);
+        for (row, pred) in rows.zip(pred.chunks_exact(w)) {
+            for (sample, &v) in row[x..end].iter_mut().zip(pred) {
+                *sample = v.clamp(0, max_val) as u16;
+            }
+        }
+    }
+
     fn remap_interp_filter(filter: usize, dim: usize) -> usize {
         if dim <= 4 {
             if filter == 0 || filter == 2 {
@@ -5863,18 +5873,7 @@ impl<'a> TileDecoder<'a> {
             self.pred_scratch = buf;
             return res;
         }
-        let max_val = (1i32 << self.bit_depth()) - 1;
-        let stride = self.plane_stride(plane);
-        let plane_h = self.plane_height(plane);
-        for r in 0..h {
-            for c in 0..w {
-                let (dx, dy) = (x + c, y + r);
-                if dx < stride && dy < plane_h {
-                    self.planes[plane][dy * stride + dx] =
-                        clip3(0, max_val, buf[r * w + c]) as u16;
-                }
-            }
-        }
+        self.store_prediction(plane, x, y, w, &buf);
         self.pred_scratch = buf;
         Ok(())
     }
@@ -6052,6 +6051,24 @@ impl<'a> TileDecoder<'a> {
             >> SCALE_SUBPEL_BITS)
             + 8;
         let intermediate_h = intermediate_h.max(0) as usize;
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+        if step_x == 1024 && step_y == 1024 && !has_avx2 {
+            let phase = |start: i64| ((start >> 6) & 15) as usize;
+            filter_unscaled(
+                (src_plane, ref_stride, last_x, last_y),
+                (start_x >> 10, start_y >> 10),
+                (w, h),
+                &SUBPEL_FILTERS[filt_h][phase(start_x)],
+                &SUBPEL_FILTERS[filt_v][phase(start_y)],
+                (inter_round0, inter_round1),
+                &mut self.inter_scratch,
+                out,
+            );
+            return Ok(());
+        }
         let mut intermediate = std::mem::take(&mut self.inter_scratch);
         intermediate.clear();
         intermediate.reserve(intermediate_h * w);
@@ -9260,25 +9277,33 @@ const SGR_A2_TABLE: [i32; 255] = {
                 }
                 return;
             }
+            // Row by row, so that each tap is a plain loop over samples. A
+            // tap of strength 0 adds nothing, and cannot matter to the final
+            // clip either: the sum never leaves the range of the other taps.
             for i in 0..h {
-                for j in 0..w {
-                    let base = (y0 + i) * stride + x0 + j;
-                    let x = orig[plane][base] as i32;
-                    let mut sum = 0i32;
-                    let mut max = x;
-                    let mut min = x;
-                    for &(off, tap, thr, adj) in &taps {
-                        let p = orig[plane][(base as i32 + off) as usize] as i32;
-                        sum += tap * cdef_constrain_adj(p - x, thr, adj);
-                        if p > max {
-                            max = p;
-                        }
-                        if p < min {
-                            min = p;
-                        }
+                let base = (y0 + i) * stride + x0;
+                let mut x = [0i32; 8];
+                for (x, &v) in x[..w].iter_mut().zip(&orig[plane][base..]) {
+                    *x = v as i32;
+                }
+                let (mut sum, mut min, mut max) = ([0i32; 8], x, x);
+                for &(off, tap, threshold, adj) in taps.iter().filter(|tap| tap.2 != 0) {
+                    let from = (base as i32 + off) as usize;
+                    let source = &orig[plane][from..from + w];
+                    for j in 0..w {
+                        let p = source[j] as i32;
+                        let diff = p - x[j];
+                        let size = diff.abs();
+                        let limited = size.min((threshold - (size >> adj)).max(0));
+                        sum[j] += tap * if diff < 0 { -limited } else { limited };
+                        min[j] = min[j].min(p);
+                        max[j] = max[j].max(p);
                     }
-                    let v = x + ((8 + sum - (sum < 0) as i32) >> 4);
-                    self.planes[plane][base] = clip3(min, max, v) as u16;
+                }
+                let out = &mut self.planes[plane][base..base + w];
+                for j in 0..w {
+                    let v = x[j] + ((8 + sum[j] - (sum[j] < 0) as i32) >> 4);
+                    out[j] = v.clamp(min[j], max[j]) as u16;
                 }
             }
             return;
@@ -9466,6 +9491,66 @@ const SGR_A2_TABLE: [i32; 255] = {
     }
 }
 
+/// Block inter prediction (section 7.11.3.4) for a reference of the frame's
+/// own size: the sample position then steps by one, so a block uses a single
+/// filter in each direction and rows and columns can be whole loops.
+///
+/// `source` is the plane with its stride, last column and last row; `at` the
+/// integer part of the position. The result matches the scaled path exactly.
+#[allow(clippy::too_many_arguments)]
+fn filter_unscaled(
+    source: (&[u16], usize, i64, i64),
+    at: (i64, i64),
+    size: (usize, usize),
+    taps_h: &[i32; 8],
+    taps_v: &[i32; 8],
+    round: (u32, u32),
+    scratch: &mut Vec<i32>,
+    out: &mut [i32],
+) {
+    let (samples, stride, last_x, last_y) = source;
+    let (w, h) = size;
+    // Rows that only zero taps would read are not filtered at all.
+    let used = |tap: &i32| *tap != 0;
+    let first = taps_v.iter().position(used).unwrap_or(0);
+    let last = taps_v.iter().rposition(used).unwrap_or(0);
+    let rows = h + last - first;
+    scratch.clear();
+    scratch.resize(rows * w, (1 << round.0) >> 1);
+    let col = at.0 - 3;
+    let mut edge = [0u16; 128 + 7];
+    for (r, line) in scratch.chunks_exact_mut(w).enumerate() {
+        let row = (at.1 - 3 + (first + r) as i64).clamp(0, last_y) as usize * stride;
+        let line_in = if col >= 0 && col + w as i64 + 6 <= last_x {
+            &samples[row + col as usize..][..w + 7]
+        } else {
+            for (c, sample) in edge[..w + 7].iter_mut().enumerate() {
+                *sample = samples[row + (col + c as i64).clamp(0, last_x) as usize];
+            }
+            &edge[..w + 7]
+        };
+        for (t, &tap) in taps_h.iter().enumerate().filter(|(_, tap)| used(tap)) {
+            for (sum, &sample) in line.iter_mut().zip(&line_in[t..]) {
+                *sum += tap * sample as i32;
+            }
+        }
+        for sum in line {
+            *sum >>= round.0;
+        }
+    }
+    for (r, line) in out.chunks_exact_mut(w).take(h).enumerate() {
+        line.fill((1 << round.1) >> 1);
+        for (t, &tap) in taps_v[first..=last].iter().enumerate() {
+            for (sum, &v) in line.iter_mut().zip(&scratch[(r + t) * w..]) {
+                *sum += tap * v;
+            }
+        }
+        for sum in line {
+            *sum >>= round.1;
+        }
+    }
+}
+
 /// `get_random_number()` from section 7.18.3.2.
 fn grain_random_number(rr: &mut u32, bits: u32) -> i32 {
     let bit = (((*rr >> 0) ^ (*rr >> 1) ^ (*rr >> 3) ^ (*rr >> 12)) & 1) as i32;
@@ -9616,5 +9701,56 @@ fn mcol_scan(tx_sz: usize) -> &'static [u16] {
         TX_4X16 => &MCOL_SCAN_4X16,
         TX_16X4 => &MCOL_SCAN_16X4,
         _ => &MCOL_SCAN_4X4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unscaled_filter_matches_its_definition() {
+        // A plane wider than its frame, with samples outside it that must
+        // never be read.
+        let (stride, width, height) = (48usize, 37i64, 21i64);
+        let mut plane = vec![u16::MAX; stride * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                plane[y * stride + x] = ((x * 97 + y * 389) % 1024) as u16;
+            }
+        }
+        let sample = |x: i64, y: i64| {
+            let (x, y) = (x.clamp(0, width - 1), y.clamp(0, height - 1));
+            plane[y as usize * stride + x as usize] as i32
+        };
+        // Inside, across each edge, and fully outside the frame.
+        for (x0, y0) in [(8, 6), (-5, -3), (30, 14), (-60, 5), (70, 40), (10, 0)] {
+            for (h_filter, v_filter) in [(0, 0), (0, 7), (3, 0), (8, 11)] {
+                for (set, (w, h)) in [(0, (16, 8)), (2, (8, 16)), (4, (4, 4)), (5, (2, 4))] {
+                    let taps_h = &SUBPEL_FILTERS[set][h_filter];
+                    let taps_v = &SUBPEL_FILTERS[set][v_filter];
+                    let mut out = vec![0; w * h];
+                    filter_unscaled(
+                        (&plane, stride, width - 1, height - 1),
+                        (x0, y0),
+                        (w, h),
+                        taps_h,
+                        taps_v,
+                        (3, 11),
+                        &mut vec![7; 3],
+                        &mut out,
+                    );
+                    for (i, &got) in out.iter().enumerate() {
+                        let (x, y) = (x0 + (i % w) as i64, y0 + (i / w) as i64);
+                        let row = |t: i64| {
+                            let sum = (0..8).map(|k| taps_h[k as usize] * sample(x + k - 3, y + t - 3));
+                            round2(sum.sum(), 3)
+                        };
+                        let sum: i32 = (0..8).map(|t| taps_v[t as usize] * row(t)).sum();
+                        assert_eq!(got, round2(sum, 11), "at {x},{y} filters {h_filter},{v_filter}");
+                    }
+                }
+            }
+        }
     }
 }
