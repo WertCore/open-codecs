@@ -66,8 +66,25 @@ luma has 10 bits and chroma 9. Their pictures match the MD5s in the streams.
 121 of the 188 carry an MD5 of
 every picture and are not cropped, which allows a second check that does not
 involve another decoder: all of those pictures match.
-That run was made on an x86_64 build under Rosetta, which has no AVX2, with an
-equivalent script; the PowerShell one has not been run yet.
+That run was made with an equivalent script at one thread and at several, on an
+aarch64 build and on an x86_64 one under Rosetta, which has no AVX2; the
+PowerShell script has not been run yet.
+
+Speed of the HEVC decoder next to FFmpeg 9.1 on an Apple M2, with the lowest of
+ten runs each. Other programs were busy at the time, so the CPU cycles are more
+telling than seconds would be; lower is better:
+
+| 1080p clip | Threads | Cycles, ours / FFmpeg | Peak memory, ours / FFmpeg |
+|---|---|---|---|
+| 7.6 MB, 60 frames | 1 | 1.62 G / 1.68 G | 40 MB / 41 MB |
+| 7.6 MB, 60 frames | 8 | 2.12 G / 2.01 G | 78 MB / 79 MB |
+| 2.2 MB, 90 frames | 1 | 2.09 G / 1.54 G | 33 MB / 39 MB |
+| 2.2 MB, 90 frames | 8 | 3.36 G / 2.30 G | 85 MB / 87 MB |
+
+So it is level with FFmpeg at high bitrates and still behind at low ones, where
+interpolation dominates. Tiled pictures are behind too, by about 1.5 times on
+`PICSIZE_A_Bossen_1`, and take twice the memory with eight threads, because
+each thread keeps a whole working picture for them.
 
 Decoded bit-exactness is also verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -142,10 +159,11 @@ uninstall.ps1    removes every registry key and file the install created
 cargo build --release
 ```
 
-No dependencies. Safe Rust is the default; the only `unsafe` code is the
-AVX2 pixel kernels in `oc-hevc`, each gated behind a runtime
-`is_x86_feature_detected!` check and verified against its scalar reference by
-a unit test. Non-x86_64 targets forbid `unsafe` outright.
+No dependencies. Safe Rust is the default. In `oc-hevc`, `unsafe` code is
+limited to vector instructions (NEON and SSE2, and AVX2 behind a runtime
+check), whose kernels unit tests compare with the definitions in the standard,
+and to `frame.rs`, where one thread reads the rows of a picture that another
+has finished.
 
 ## Architecture
 

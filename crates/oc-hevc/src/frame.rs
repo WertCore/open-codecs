@@ -171,19 +171,36 @@ unsafe impl Send for Frame {}
 unsafe impl Sync for Frame {}
 
 impl Frame {
-    pub fn new(format: Format, poc: i32, window: [usize; 4], log2_ctb: u32, pool: &Arc<Pool>) -> Frame {
+    pub fn new(
+        format: Format,
+        poc: i32,
+        window: [usize; 4],
+        log2_ctb: u32,
+        pool: &Arc<Pool>,
+    ) -> Frame {
         let planes = [0, 1, 2].map(|c| {
             let (width, height) = format.plane_size(c);
             let bytes = format.bit_depth == [8, 8];
-            let len = if bytes { (width * height).div_ceil(2) } else { width * height };
-            Samples { width, height, data: Box::into_raw(pool.take(len)), bytes }
+            let len = if bytes {
+                (width * height).div_ceil(2)
+            } else {
+                width * height
+            };
+            Samples {
+                width,
+                height,
+                data: Box::into_raw(pool.take(len)),
+                bytes,
+            }
         });
         Frame {
             format,
             poc,
             window,
             planes,
-            motion: (0..format.height.div_ceil(1 << log2_ctb)).map(|_| OnceLock::new()).collect(),
+            motion: (0..format.height.div_ceil(1 << log2_ctb))
+                .map(|_| OnceLock::new())
+                .collect(),
             log2_ctb,
             rows: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
@@ -194,7 +211,12 @@ impl Frame {
     }
 
     pub fn plane(&self, c: usize) -> RefPlane<'_> {
-        RefPlane { frame: self, c, width: self.planes[c].width, height: self.planes[c].height }
+        RefPlane {
+            frame: self,
+            c,
+            width: self.planes[c].width,
+            height: self.planes[c].height,
+        }
     }
 
     /// Rows `from..to` of component `c` for the decoding thread to fill.
@@ -294,7 +316,11 @@ impl Frame {
                 let samples = &mut frame.planes[c];
                 if (left, top) == (0, 0) && !samples.bytes {
                     let (width, height) = (samples.width, samples.height);
-                    return crate::picture::Plane { width, height, data: samples.take().into_vec() };
+                    return crate::picture::Plane {
+                        width,
+                        height,
+                        data: samples.take().into_vec(),
+                    };
                 }
             }
             let samples = match &unique {
@@ -308,7 +334,11 @@ impl Frame {
                 Stored::Bytes(source) => widen(source, width, left, top),
                 Stored::Words(source) => widen(source, width, left, top),
             };
-            crate::picture::Plane { width, height, data }
+            crate::picture::Plane {
+                width,
+                height,
+                data,
+            }
         })
     }
 }
@@ -321,7 +351,10 @@ fn widen<T: Sample>(source: &[T], width: usize, left: usize, top: usize) -> Vec<
         return source.iter().map(|v| v.wide()).collect();
     }
     let mut data = vec![0; source.len()];
-    for (to, from) in data.chunks_exact_mut(width).zip(source.chunks_exact(width).skip(top)) {
+    for (to, from) in data
+        .chunks_exact_mut(width)
+        .zip(source.chunks_exact(width).skip(top))
+    {
         for (to, from) in to.iter_mut().zip(&from[left..]) {
             *to = from.wide();
         }
@@ -351,7 +384,11 @@ impl<'a> RefPlane<'a> {
     #[inline]
     pub fn rows(&self, from: usize, to: usize) -> Result<Stored<'a>, Error> {
         assert!(from <= to && to <= self.height);
-        let sub_h = if self.c == 0 { 1 } else { self.frame.format.height.div_ceil(self.height) };
+        let sub_h = if self.c == 0 {
+            1
+        } else {
+            self.frame.format.height.div_ceil(self.height)
+        };
         if !self.frame.wait((to * sub_h).min(self.frame.format.height)) {
             return Err(INCOMPLETE);
         }
@@ -369,19 +406,28 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(frame: &Arc<Frame>) -> Writer {
-        Writer { frame: Arc::clone(frame), published: 0 }
+        Writer {
+            frame: Arc::clone(frame),
+            published: 0,
+        }
     }
 
     /// The rows of component `c` from the first unpublished one up to those
     /// that belong to the luma row `to`, with the index of the first.
     pub fn rows(&mut self, c: usize, to: usize) -> (usize, StoredMut<'_>) {
         let height = self.frame.planes[c].height;
-        let sub_h = if c == 0 || height == 0 { 1 } else { self.frame.format.height.div_ceil(height) };
+        let sub_h = if c == 0 || height == 0 {
+            1
+        } else {
+            self.frame.format.height.div_ceil(height)
+        };
         let from = self.published / sub_h;
         assert!(to >= self.published);
         // SAFETY: a frame has one writer, borrowed mutably for as long as the
         // slice lives, and `published` has not passed these rows.
-        (from, unsafe { self.frame.rows_mut(c, from, to.div_ceil(sub_h)) })
+        (from, unsafe {
+            self.frame.rows_mut(c, from, to.div_ceil(sub_h))
+        })
     }
 
     /// Stores the motion of one coding tree block row. It has to come before
@@ -400,7 +446,11 @@ impl Writer {
 
     /// Records an error that does not concern the samples of the frame.
     pub fn note(&self, error: Error) {
-        self.frame.state.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(error);
+        self.frame
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(error);
     }
 
     /// Ends the frame, with the reason if it is not complete.
@@ -446,8 +496,19 @@ mod tests {
     }
 
     fn frame_of(chroma_format_idc: u32) -> Arc<Frame> {
-        let format = Format { width: 32, height: 32, bit_depth: [8, 8], chroma_format_idc };
-        Arc::new(Frame::new(format, 3, [2, 4, 28, 24], 4, &Arc::new(Pool::default())))
+        let format = Format {
+            width: 32,
+            height: 32,
+            bit_depth: [8, 8],
+            chroma_format_idc,
+        };
+        Arc::new(Frame::new(
+            format,
+            3,
+            [2, 4, 28, 24],
+            4,
+            &Arc::new(Pool::default()),
+        ))
     }
 
     #[test]

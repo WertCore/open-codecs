@@ -53,7 +53,10 @@ const EDGE_STRIDE: usize = STRIDE + EXTRA + GROUP;
 impl Default for Scratch {
     fn default() -> Self {
         Scratch {
-            lists: [Box::new([0; STRIDE * STRIDE]), Box::new([0; STRIDE * STRIDE])],
+            lists: [
+                Box::new([0; STRIDE * STRIDE]),
+                Box::new([0; STRIDE * STRIDE]),
+            ],
             rows: Box::new([0; STRIDE * (STRIDE + EXTRA)]),
             edge: Box::new([0; EDGE_STRIDE * (STRIDE + EXTRA)]),
         }
@@ -88,7 +91,14 @@ pub fn copy_whole(
         return Ok(false);
     }
     let (x, y) = (at.x as usize, at.y as usize);
-    fn copy<T: Sample>(src: &[T], width: usize, x: usize, w: usize, dst: &mut [u16], stride: usize) {
+    fn copy<T: Sample>(
+        src: &[T],
+        width: usize,
+        x: usize,
+        w: usize,
+        dst: &mut [u16],
+        stride: usize,
+    ) {
         for (to, from) in dst.chunks_mut(stride).zip(src.chunks_exact(width)) {
             for (to, from) in to[..w].iter_mut().zip(&from[x..x + w]) {
                 *to = from.wide();
@@ -201,8 +211,10 @@ fn filter_taps<T: Sample, const N: usize>(
 ) {
     let Scratch { lists, rows, edge } = scratch;
     let out = &mut *lists[list];
-    let (before_x, before_y) =
-        (if at.fx != 0 { N / 2 - 1 } else { 0 }, if at.fy != 0 { N / 2 - 1 } else { 0 });
+    let (before_x, before_y) = (
+        if at.fx != 0 { N / 2 - 1 } else { 0 },
+        if at.fy != 0 { N / 2 - 1 } else { 0 },
+    );
     let total_h = h + if at.fy != 0 { N - 1 } else { 0 };
     // Whole groups are read, so up to seven columns more than the block has.
     let cols = w.next_multiple_of(GROUP);
@@ -214,7 +226,18 @@ fn filter_taps<T: Sample, const N: usize>(
         && y as usize + total_h <= plane.height;
     if inside {
         let src = &data[(y as usize - plane.top) * plane.width + x as usize..];
-        run(src, plane.width, bit_depth, cols, h, total_h, [tx, ty], at, rows, out);
+        run(
+            src,
+            plane.width,
+            bit_depth,
+            cols,
+            h,
+            total_h,
+            [tx, ty],
+            at,
+            rows,
+            out,
+        );
     } else {
         // Samples outside the picture repeat its border (8.5.3.3.3.1).
         for (r, row) in edge.chunks_exact_mut(EDGE_STRIDE).take(total_h).enumerate() {
@@ -222,7 +245,18 @@ fn filter_taps<T: Sample, const N: usize>(
             let line = &data[(sy - plane.top) * plane.width..][..plane.width];
             pad_row(&mut row[..total_w], line, x);
         }
-        run(&edge[..], EDGE_STRIDE, bit_depth, cols, h, total_h, [tx, ty], at, rows, out);
+        run(
+            &edge[..],
+            EDGE_STRIDE,
+            bit_depth,
+            cols,
+            h,
+            total_h,
+            [tx, ty],
+            at,
+            rows,
+            out,
+        );
     }
 }
 
@@ -246,8 +280,13 @@ fn run<T: Sample, const N: usize>(
         (false, false) => {
             let up = 14 - bit_depth;
             for (row, line) in out.chunks_exact_mut(STRIDE).zip(src.chunks(stride)).take(h) {
-                for (o, s) in row[..cols].chunks_exact_mut(GROUP).zip(line[..cols].chunks_exact(GROUP)) {
-                    T::load(eight(s, 0)).shl(up).store(o.try_into().expect("a whole group"));
+                for (o, s) in row[..cols]
+                    .chunks_exact_mut(GROUP)
+                    .zip(line[..cols].chunks_exact(GROUP))
+                {
+                    T::load(eight(s, 0))
+                        .shl(up)
+                        .store(o.try_into().expect("a whole group"));
                 }
             }
         }
@@ -297,7 +336,16 @@ fn convolve<T: Lane, const N: usize>(
     match taps.as_slice() {
         [0, rest @ ..] if N == 8 => {
             let taps: &[i16; 7] = rest.try_into().expect("seven are left");
-            sums::<T, 7, { NEGATIVE_LUMA >> 1 }>(&src[step..], stride, step, cols, h, taps, shift, out);
+            sums::<T, 7, { NEGATIVE_LUMA >> 1 }>(
+                &src[step..],
+                stride,
+                step,
+                cols,
+                h,
+                taps,
+                shift,
+                out,
+            );
         }
         [rest @ .., 0] if N == 8 => {
             let taps: &[i16; 7] = rest.try_into().expect("seven are left");
@@ -376,7 +424,9 @@ fn sums<T: Lane, const N: usize, const NEGATIVE: u32>(
 /// Eight values from `at` on, as an array.
 #[inline(always)]
 fn eight<T>(row: &[T], at: usize) -> &[T; GROUP] {
-    row[at..at + GROUP].try_into().expect("the length is constant")
+    row[at..at + GROUP]
+        .try_into()
+        .expect("the length is constant")
 }
 
 /// Weight and offset of one reference picture for one component.
@@ -388,7 +438,10 @@ pub enum Combine {
     /// Default weighting of one list or both.
     Default,
     /// Explicit weights, with the weight denominator of the component.
-    Explicit { weights: [Weight; 2], log2_denom: u32 },
+    Explicit {
+        weights: [Weight; 2],
+        log2_denom: u32,
+    },
 }
 
 with_avx2! {
@@ -426,23 +479,42 @@ fn combine_body(
         ([true, true], Combine::Default) => {
             // Sums that saturate are beyond `max` after the shift as well.
             each_group(dst, stride, w, h, |at| {
-                let (a, b) = (I16x8::load(eight(&l0[..], at)), I16x8::load(eight(&l1[..], at)));
-                a.saturating_add(b).round_shr(shift1 + 1).clamp(0, max as i16)
+                let (a, b) = (
+                    I16x8::load(eight(&l0[..], at)),
+                    I16x8::load(eight(&l1[..], at)),
+                );
+                a.saturating_add(b)
+                    .round_shr(shift1 + 1)
+                    .clamp(0, max as i16)
             });
         }
         (_, Combine::Default) => {
             each_group(dst, stride, w, h, |at| {
-                I16x8::load(eight(&single[..], at)).round_shr(shift1).clamp(0, max as i16)
+                I16x8::load(eight(&single[..], at))
+                    .round_shr(shift1)
+                    .clamp(0, max as i16)
             });
         }
-        ([true, true], Combine::Explicit { weights: [(w0, o0), (w1, o1)], log2_denom }) => {
+        (
+            [true, true],
+            Combine::Explicit {
+                weights: [(w0, o0), (w1, o1)],
+                log2_denom,
+            },
+        ) => {
             let log2wd = log2_denom + shift1;
             let round = (o0 + o1 + 1) << log2wd;
             each_row2(dst, stride, l0, l1, w, h, |a, b| {
                 ((a as i32 * w0 + b as i32 * w1 + round) >> (log2wd + 1)).clamp(0, max) as u16
             });
         }
-        (_, Combine::Explicit { weights, log2_denom }) => {
+        (
+            _,
+            Combine::Explicit {
+                weights,
+                log2_denom,
+            },
+        ) => {
             let (weight, offset) = weights[!used[0] as usize];
             // At least 2, because shift1 is.
             let log2wd = log2_denom + shift1;
@@ -477,14 +549,7 @@ fn each_group(dst: &mut [u16], stride: usize, w: usize, h: usize, f: impl Fn(usi
 }
 
 #[inline(always)]
-fn each_row(
-    dst: &mut [u16],
-    stride: usize,
-    a: &Block,
-    w: usize,
-    h: usize,
-    f: impl Fn(i16) -> u16,
-) {
+fn each_row(dst: &mut [u16], stride: usize, a: &Block, w: usize, h: usize, f: impl Fn(i16) -> u16) {
     for (row, a) in dst.chunks_mut(stride).zip(a.chunks_exact(STRIDE)).take(h) {
         for (d, &a) in row[..w].iter_mut().zip(&a[..w]) {
             *d = f(a);
@@ -529,15 +594,26 @@ mod tests {
         let (x, y) = (at.x + x as isize, at.y + y as isize);
         let sample = |i: isize, j: isize| plane.get_clamped(x + i, y + j) as i32;
         let across = |j: isize| -> i32 {
-            (0..n).map(|k| tx[k as usize] * sample(k - n / 2 + 1, j)).sum::<i32>() >> (bd - 8)
+            (0..n)
+                .map(|k| tx[k as usize] * sample(k - n / 2 + 1, j))
+                .sum::<i32>()
+                >> (bd - 8)
         };
         match (at.fx, at.fy) {
             (0, 0) => sample(0, 0) << (14 - bd),
             (_, 0) => across(0),
             (0, _) => {
-                (0..n).map(|k| ty[k as usize] * sample(0, k - n / 2 + 1)).sum::<i32>() >> (bd - 8)
+                (0..n)
+                    .map(|k| ty[k as usize] * sample(0, k - n / 2 + 1))
+                    .sum::<i32>()
+                    >> (bd - 8)
             }
-            _ => (0..n).map(|k| ty[k as usize] * across(k - n / 2 + 1)).sum::<i32>() >> 6,
+            _ => {
+                (0..n)
+                    .map(|k| ty[k as usize] * across(k - n / 2 + 1))
+                    .sum::<i32>()
+                    >> 6
+            }
         }
     }
 
@@ -558,9 +634,22 @@ mod tests {
             let mut scratch = Scratch::default();
             for chroma in [false, true] {
                 let fractions = if chroma { 8 } else { 4 };
-                for (x, y) in [(8, 8), (-3, -2), (-90, 5), (33, 19), (70, 90), (0, 0), (24, 8)] {
+                for (x, y) in [
+                    (8, 8),
+                    (-3, -2),
+                    (-90, 5),
+                    (33, 19),
+                    (70, 90),
+                    (0, 0),
+                    (24, 8),
+                ] {
                     for f in 0..fractions * fractions {
-                        let at = Position { x, y, fx: f % fractions, fy: f / fractions };
+                        let at = Position {
+                            x,
+                            y,
+                            fx: f % fractions,
+                            fy: f / fractions,
+                        };
                         for (w, h) in [(2, 4), (4, 8), (12, 16), (8, 8)] {
                             let bytes: Vec<u8> = plane.data.iter().map(|&v| v as u8).collect();
                             let mut stored = vec![Stored::Words(&plane.data)];
@@ -568,17 +657,22 @@ mod tests {
                                 stored.push(Stored::Bytes(&bytes));
                             }
                             for data in stored {
-                            let rows = Rows { data, top: 0, width: 40, height: 24 };
-                            filter(rows, bd, at, w, h, chroma, &mut scratch, 1);
-                            for r in 0..h {
-                                for c in 0..w {
-                                    assert_eq!(
+                                let rows = Rows {
+                                    data,
+                                    top: 0,
+                                    width: 40,
+                                    height: 24,
+                                };
+                                filter(rows, bd, at, w, h, chroma, &mut scratch, 1);
+                                for r in 0..h {
+                                    for c in 0..w {
+                                        assert_eq!(
                                         scratch.lists[1][r * STRIDE + c] as i32,
                                         reference(&plane, bd, at, c, r, chroma),
                                         "bd {bd} chroma {chroma} ({x},{y}) f {f} {w}x{h} ({c},{r})"
                                     );
+                                    }
                                 }
-                            }
                             }
                         }
                     }
@@ -601,7 +695,10 @@ mod tests {
             for explicit in [false, true] {
                 let weights = [(-61, 13), (90, -7)];
                 let how = if explicit {
-                    Combine::Explicit { weights, log2_denom: 5 }
+                    Combine::Explicit {
+                        weights,
+                        log2_denom: 5,
+                    }
                 } else {
                     Combine::Default
                 };
@@ -624,10 +721,15 @@ mod tests {
                                 (s[0] * -61 + s[1] * 90 + ((13 - 7 + 1) << log2wd)) >> (log2wd + 1)
                             }
                             (false, true) => {
-                                ((s[l] * weights[l].0 + (1 << (log2wd - 1))) >> log2wd) + weights[l].1
+                                ((s[l] * weights[l].0 + (1 << (log2wd - 1))) >> log2wd)
+                                    + weights[l].1
                             }
                         };
-                        assert_eq!(got as i32, want.clamp(0, max), "bd {bd} {used:?} {explicit}");
+                        assert_eq!(
+                            got as i32,
+                            want.clamp(0, max),
+                            "bd {bd} {used:?} {explicit}"
+                        );
                     }
                 }
             }

@@ -5,14 +5,13 @@
 //!   * nal        - NAL unit headers and Annex-B / length delimited framing.
 //!   * param      - VPS, SPS, PPS, profile-tier-level and VUI parsing.
 //!
-//! Everything is dependency free.  Safe Rust is the default; the only
-//! `unsafe` code in the crate is the AVX2 pixel kernels in `sao` and
-//! `transform`, each of which is gated behind a runtime feature check and
-//! verified against its scalar reference by a unit test.
+//! Everything is dependency free. Safe Rust is the default. `unsafe` code is
+//! in three places: the vector type in `simd` and the kernels that use it, the
+//! AVX2 kernels in `intra` and `transform`, which need a runtime feature
+//! check, and `frame`, where one thread reads rows that another has finished.
 
-// The SIMD kernels are the only place that needs `unsafe`, so deny it
-// everywhere else rather than relying on review to keep it out.
-// Outside of x86_64 vector instructions, only `frame` uses unsafe code.
+// Other modules must not use `unsafe`, which the compiler checks on every
+// target but x86_64, whose AVX2 kernels are spread over more of them.
 #![cfg_attr(not(target_arch = "x86_64"), deny(unsafe_code))]
 
 pub mod bitreader;

@@ -224,7 +224,11 @@ mod imp {
         pub fn add_bytes(self, s: &[u8; 8], by: Bytes) -> Self {
             unsafe {
                 let sum = vreinterpretq_u16_s16(self.0);
-                Self(vreinterpretq_s16_u16(vmlal_u8(sum, vld1_u8(s.as_ptr()), by)))
+                Self(vreinterpretq_s16_u16(vmlal_u8(
+                    sum,
+                    vld1_u8(s.as_ptr()),
+                    by,
+                )))
             }
         }
 
@@ -233,7 +237,11 @@ mod imp {
         pub fn sub_bytes(self, s: &[u8; 8], by: Bytes) -> Self {
             unsafe {
                 let sum = vreinterpretq_u16_s16(self.0);
-                Self(vreinterpretq_s16_u16(vmlsl_u8(sum, vld1_u8(s.as_ptr()), by)))
+                Self(vreinterpretq_s16_u16(vmlsl_u8(
+                    sum,
+                    vld1_u8(s.as_ptr()),
+                    by,
+                )))
             }
         }
 
@@ -438,7 +446,10 @@ mod imp {
         #[inline(always)]
         pub fn clamp(self, lo: i16, hi: i16) -> Self {
             Self(unsafe {
-                _mm_min_epi16(_mm_max_epi16(self.0, _mm_set1_epi16(lo)), _mm_set1_epi16(hi))
+                _mm_min_epi16(
+                    _mm_max_epi16(self.0, _mm_set1_epi16(lo)),
+                    _mm_set1_epi16(hi),
+                )
             })
         }
     }
@@ -492,7 +503,10 @@ mod imp {
         pub fn shr_narrow(self, n: u32) -> I16x8 {
             unsafe {
                 let by = _mm_cvtsi32_si128(n as i32);
-                I16x8(_mm_packs_epi32(_mm_sra_epi32(self.0, by), _mm_sra_epi32(self.1, by)))
+                I16x8(_mm_packs_epi32(
+                    _mm_sra_epi32(self.0, by),
+                    _mm_sra_epi32(self.1, by),
+                ))
             }
         }
     }
@@ -540,7 +554,9 @@ mod imp {
         /// `self + a * b`, modulo 2^16.
         #[inline(always)]
         pub fn mul_add(self, a: Self, b: Self) -> Self {
-            Self(from_fn(|i| self.0[i].wrapping_add(a.0[i].wrapping_mul(b.0[i]))))
+            Self(from_fn(|i| {
+                self.0[i].wrapping_add(a.0[i].wrapping_mul(b.0[i]))
+            }))
         }
 
         #[inline(always)]
@@ -576,7 +592,10 @@ mod imp {
         #[inline(always)]
         pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
             let sum = |i: usize| a.0[i] as i32 * ta.0[i] as i32 + b.0[i] as i32 * tb.0[i] as i32;
-            Self(from_fn(|i| self.0[i] + sum(i)), from_fn(|i| self.1[i] + sum(i + 4)))
+            Self(
+                from_fn(|i| self.0[i] + sum(i)),
+                from_fn(|i| self.1[i] + sum(i + 4)),
+            )
         }
 
         /// `self + a * ta`.
@@ -592,25 +611,35 @@ mod imp {
 
         #[inline(always)]
         pub fn add(self, o: Self) -> Self {
-            Self(from_fn(|i| self.0[i] + o.0[i]), from_fn(|i| self.1[i] + o.1[i]))
+            Self(
+                from_fn(|i| self.0[i] + o.0[i]),
+                from_fn(|i| self.1[i] + o.1[i]),
+            )
         }
 
         #[inline(always)]
         pub fn sub(self, o: Self) -> Self {
-            Self(from_fn(|i| self.0[i] - o.0[i]), from_fn(|i| self.1[i] - o.1[i]))
+            Self(
+                from_fn(|i| self.0[i] - o.0[i]),
+                from_fn(|i| self.1[i] - o.1[i]),
+            )
         }
 
         /// `self >> n`, saturated to 16 bits.
         #[inline(always)]
         pub fn shr_saturate(self, n: u32) -> I16x8 {
             let narrow = |v: i32| (v >> n).clamp(-32768, 32767) as i16;
-            I16x8(from_fn(|i| narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })))
+            I16x8(from_fn(|i| {
+                narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })
+            }))
         }
 
         /// `self >> n`, for results that fit 16 bits.
         #[inline(always)]
         pub fn shr_narrow(self, n: u32) -> I16x8 {
-            I16x8(from_fn(|i| (if i < 4 { self.0[i] } else { self.1[i - 4] } >> n) as i16))
+            I16x8(from_fn(|i| {
+                (if i < 4 { self.0[i] } else { self.1[i - 4] } >> n) as i16
+            }))
         }
     }
 }

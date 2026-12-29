@@ -71,7 +71,11 @@ impl Input<'_> {
         let id = |(x, y)| info.index_of_owner(x << self.log2_ctb, y << self.log2_ctb);
         let (a, b) = (id(at), id(other));
         let (sa, sb) = (info.slice_id[a], info.slice_id[b]);
-        (sa == sb || self.slices.get(sa.max(sb) as usize).is_some_and(|s| s.filter_across))
+        (sa == sb
+            || self
+                .slices
+                .get(sa.max(sb) as usize)
+                .is_some_and(|s| s.filter_across))
             && (self.filter_across_tiles || info.tile_id[a] == info.tile_id[b])
     }
 
@@ -90,7 +94,13 @@ impl Input<'_> {
         }
     }
 
-    fn filter_ctb_row<T: Sample>(&self, source: &Plane, dst: &mut [T], ctb_y: usize, rows: std::ops::Range<usize>) {
+    fn filter_ctb_row<T: Sample>(
+        &self,
+        source: &Plane,
+        dst: &mut [T],
+        ctb_y: usize,
+        rows: std::ops::Range<usize>,
+    ) {
         let ctb = 1usize << self.log2_ctb;
         let (ctb_w, ctb_h) = (ctb / self.sub_w, ctb / self.sub_h);
         let width = source.width;
@@ -101,21 +111,34 @@ impl Input<'_> {
         // Neighbours without an offset are copied together.
         let mut plain = 0;
         for ctb_x in 0..=wctb {
-            let filtered = params.get(ctb_x).filter(|sao| sao.offset_type(self.component) != 0);
+            let filtered = params
+                .get(ctb_x)
+                .filter(|sao| sao.offset_type(self.component) != 0);
             if filtered.is_none() && ctb_x < wctb {
                 continue;
             }
             let (from, to) = (plain * ctb_w, (ctb_x * ctb_w).min(width));
             if from < to {
                 for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-                    store(&mut row[from..to], &source.data[(y - self.first_row) * width..][from..to]);
+                    store(
+                        &mut row[from..to],
+                        &source.data[(y - self.first_row) * width..][from..to],
+                    );
                 }
             }
             plain = ctb_x + 1;
             let Some(sao) = filtered else { continue };
             let columns = ctb_x * ctb_w..((ctb_x + 1) * ctb_w).min(width);
             if sao.offset_type(self.component) == 2 {
-                self.edge(source, dst, (ctb_x, ctb_y), columns.clone(), rows.clone(), ctb_h, sao);
+                self.edge(
+                    source,
+                    dst,
+                    (ctb_x, ctb_y),
+                    columns.clone(),
+                    rows.clone(),
+                    ctb_h,
+                    sao,
+                );
             } else {
                 let offsets = sao.offsets[self.component].map(|v| v as i16);
                 let first = sao.band_position[self.component] as u16;
@@ -165,10 +188,12 @@ impl Input<'_> {
                 && ny >= 0
                 && (nx as usize) * ctb_w < width
                 && (ny as usize) * ctb_h < height
-                && ((ox, oy) == (0, 0) || self.comparable((ctb_x, ctb_y), (nx as usize, ny as usize)))
+                && ((ox, oy) == (0, 0)
+                    || self.comparable((ctb_x, ctb_y), (nx as usize, ny as usize)))
         };
-        let around: [[bool; 3]; 3] =
-            std::array::from_fn(|y| std::array::from_fn(|x| usable(x as isize - 1, y as isize - 1)));
+        let around: [[bool; 3]; 3] = std::array::from_fn(|y| {
+            std::array::from_fn(|x| usable(x as isize - 1, y as isize - 1))
+        });
         let (top, bottom) = (ctb_y * ctb_h, ((ctb_y + 1) * ctb_h).min(height));
         for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
             let line = |at: usize| &source.data[(at - self.first_row) * width..][..width];
@@ -202,12 +227,14 @@ impl Input<'_> {
             let (up, down) = if dy == 0 {
                 (here, here)
             } else {
-                (line(y.saturating_sub(1).max(self.first_row)), line((y + 1).min(height - 1)))
+                (
+                    line(y.saturating_sub(1).max(self.first_row)),
+                    line((y + 1).min(height - 1)),
+                )
             };
             let mut apply = |from: usize, to: usize| {
-                let shifted = |step: isize| {
-                    (from as isize + step) as usize..(to as isize + step) as usize
-                };
+                let shifted =
+                    |step: isize| (from as isize + step) as usize..(to as isize + step) as usize;
                 edge_row(
                     &mut out[from - columns.start..to - columns.start],
                     &here[from..to],
@@ -329,7 +356,9 @@ mod tests {
             *seed >> 16
         };
         // Few distinct values, so that all three signs occur.
-        (0..len).map(|_| [0, 1, max / 2, max - 1, max][next() as usize % 5]).collect()
+        (0..len)
+            .map(|_| [0, 1, max / 2, max - 1, max][next() as usize % 5])
+            .collect()
     }
 
     #[test]

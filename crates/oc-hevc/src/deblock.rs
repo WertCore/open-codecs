@@ -10,9 +10,8 @@ use crate::picture::{PicInfo, Plane, SliceParams, EDGE_PU, EDGE_TU, PRED_INTRA, 
 
 /// H.265 table 8-23, tc prime for QP 0..53.
 const TC_TABLE: [i32; 54] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4,
-    5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+    3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
 ];
 /// H.265 table 8-22, beta prime for QP 0..51.
 const BETA_TABLE: [i32; 52] = [
@@ -106,7 +105,10 @@ impl Input<'_> {
                     return (NO_POC, [0, 0]);
                 }
                 let index = info.ref_idx[i][l].max(0) as usize;
-                (slice.ref_poc[l].get(index).copied().unwrap_or(NO_POC), info.mv[i][l])
+                (
+                    slice.ref_poc[l].get(index).copied().unwrap_or(NO_POC),
+                    info.mv[i][l],
+                )
             })
         };
         let ([(p0, mp0), (p1, mp1)], [(q0, mq0), (q1, mq1)]) = (motion(p), motion(q));
@@ -187,13 +189,26 @@ impl Input<'_> {
                     let tc = TC_TABLE[index.clamp(0, 53) as usize] * scale;
                     let max = (1 << params.bit_depth[0]) - 1;
                     if beta > 0 {
-                        luma_segment(planes[0], x4 * 4, y4 * 4 - self.first_row, vertical, beta, tc, keep, max);
+                        luma_segment(
+                            planes[0],
+                            x4 * 4,
+                            y4 * 4 - self.first_row,
+                            vertical,
+                            beta,
+                            tc,
+                            keep,
+                            max,
+                        );
                     }
                 }
                 // One segment covers four chroma samples along the edge.
                 if strength == 2 && x4 % chroma_x == 0 && y4 % chroma_y == 0 {
                     for &c in chroma {
-                        let offset = if c == 1 { params.cb_qp_offset } else { params.cr_qp_offset };
+                        let offset = if c == 1 {
+                            params.cb_qp_offset
+                        } else {
+                            params.cr_qp_offset
+                        };
                         // Only 4:2:0 maps qPiC through the chroma QP table.
                         let qpc = if params.chroma_420 {
                             chroma_qp_420(qp + offset)
@@ -201,7 +216,8 @@ impl Input<'_> {
                             (qp + offset).min(51)
                         };
                         let scale = 1 << (params.bit_depth[1] - 8);
-                        let tc = TC_TABLE[(qpc + 2 + slice.tc_offset).clamp(0, 53) as usize] * scale;
+                        let tc =
+                            TC_TABLE[(qpc + 2 + slice.tc_offset).clamp(0, 53) as usize] * scale;
                         let max = (1 << params.bit_depth[1]) - 1;
                         let y = y4 * 4 - self.first_row;
                         let (x, y) = (x4 * 4 / params.sub_w, y / params.sub_h);
@@ -275,7 +291,9 @@ fn store<const N: usize>(
     } else {
         let block = &mut plane.data[(y - N / 2) * w + x..];
         for k in from..to {
-            let line: &mut [u16; 4] = (&mut block[k * w..][..4]).try_into().expect("constant length");
+            let line: &mut [u16; 4] = (&mut block[k * w..][..4])
+                .try_into()
+                .expect("constant length");
             *line = s[k].map(|v| v as u16);
         }
     }
@@ -298,7 +316,8 @@ fn luma_segment(
     let w = plane.width;
     let (along, across) = if vertical { (w, 1) } else { (1, w) };
     let block = &plane.data[y * w + x - 4 * across..][..3 * along + 7 * across + 1];
-    let line = |i: usize| -> [i32; 8] { std::array::from_fn(|k| block[i * along + k * across] as i32) };
+    let line =
+        |i: usize| -> [i32; 8] { std::array::from_fn(|k| block[i * along + k * across] as i32) };
     let ends = [line(0), line(3)];
     let bend = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
     let dp = ends.map(|l| bend(l[1], l[2], l[3]));
@@ -320,12 +339,24 @@ fn luma_segment(
     if strong {
         for i in 0..4 {
             let near = |v: i32, sum: i32| v + (sum - v).clamp(-2 * tc, 2 * tc);
-            out[3][i] = near(p0[i], (p2[i] + 2 * p1[i] + 2 * p0[i] + 2 * q0[i] + q1[i] + 4) >> 3);
+            out[3][i] = near(
+                p0[i],
+                (p2[i] + 2 * p1[i] + 2 * p0[i] + 2 * q0[i] + q1[i] + 4) >> 3,
+            );
             out[2][i] = near(p1[i], (p2[i] + p1[i] + p0[i] + q0[i] + 2) >> 2);
-            out[1][i] = near(p2[i], (2 * p3[i] + 3 * p2[i] + p1[i] + p0[i] + q0[i] + 4) >> 3);
-            out[4][i] = near(q0[i], (p1[i] + 2 * p0[i] + 2 * q0[i] + 2 * q1[i] + q2[i] + 4) >> 3);
+            out[1][i] = near(
+                p2[i],
+                (2 * p3[i] + 3 * p2[i] + p1[i] + p0[i] + q0[i] + 4) >> 3,
+            );
+            out[4][i] = near(
+                q0[i],
+                (p1[i] + 2 * p0[i] + 2 * q0[i] + 2 * q1[i] + q2[i] + 4) >> 3,
+            );
             out[5][i] = near(q1[i], (p0[i] + q0[i] + q1[i] + q2[i] + 2) >> 2);
-            out[6][i] = near(q2[i], (p0[i] + q0[i] + q1[i] + 3 * q2[i] + 2 * q3[i] + 4) >> 3);
+            out[6][i] = near(
+                q2[i],
+                (p0[i] + q0[i] + q1[i] + 3 * q2[i] + 2 * q3[i] + 4) >> 3,
+            );
         }
         (from, to) = (1, 7);
     } else {
@@ -350,7 +381,15 @@ fn luma_segment(
     for row in &mut out[from..to] {
         *row = row.map(|v| v.clamp(0, max));
     }
-    store(plane, x, y, vertical, &out, if keep[0] { 4 } else { from }, if keep[1] { 4 } else { to });
+    store(
+        plane,
+        x,
+        y,
+        vertical,
+        &out,
+        if keep[0] { 4 } else { from },
+        if keep[1] { 4 } else { to },
+    );
 }
 
 /// Filters four lines of a chroma edge (8.7.2.5.8).
@@ -370,5 +409,13 @@ fn chroma_segment(
         s[1][i] = (p0[i] + delta).clamp(0, max);
         s[2][i] = (q0[i] - delta).clamp(0, max);
     }
-    store(plane, x, y, vertical, &s, if keep[0] { 2 } else { 1 }, if keep[1] { 2 } else { 3 });
+    store(
+        plane,
+        x,
+        y,
+        vertical,
+        &s,
+        if keep[0] { 2 } else { 1 },
+        if keep[1] { 2 } else { 3 },
+    );
 }
