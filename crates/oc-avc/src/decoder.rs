@@ -3,6 +3,7 @@
 //! picture list initialisation and modification (8.2.4), and output
 //! ordering. Macroblock decoding lives in [`crate::slice`].
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -14,7 +15,7 @@ use crate::nal::{self, NalHeader};
 use crate::param::{ParamSets, Pps, Sps};
 use crate::picture::Picture;
 use crate::shared::SharedPicture;
-use crate::slice::{RefPic, SliceDecoder, SliceInfo};
+use crate::slice::{slice_qp, RefPic, SliceDecoder, SliceInfo};
 
 /// One weighted-prediction entry for a reference index.
 #[derive(Debug, Clone, Copy, Default)]
@@ -85,7 +86,20 @@ pub struct SliceHeader {
     pub data_bit_pos: usize,
 }
 
-fn parse_ref_list_modification(r: &mut BitReader) -> Result<(bool, Vec<RefListMod>)> {
+/// abs_diff_pic_num_minus1 (7.4.3.1) or difference_of_pic_nums_minus1
+/// (7.4.3.3): differences between picture numbers of frames, so below
+/// MaxPicNum = MaxFrameNum.
+fn pic_num_diff_minus1(r: &mut BitReader, max_frame_num: u32) -> Result<u32> {
+    match r.ue()? {
+        v if v < max_frame_num => Ok(v),
+        _ => Err(Error::Invalid("picture number difference out of range")),
+    }
+}
+
+fn parse_ref_list_modification(
+    r: &mut BitReader,
+    max_frame_num: u32,
+) -> Result<(bool, Vec<RefListMod>)> {
     let flag = r.flag()?;
     let mut mods = Vec::new();
     if flag {
@@ -98,7 +112,7 @@ fn parse_ref_list_modification(r: &mut BitReader) -> Result<(bool, Vec<RefListMo
             };
             match idc {
                 3 => break,
-                0 | 1 => m.abs_diff_pic_num_minus1 = r.ue()?,
+                0 | 1 => m.abs_diff_pic_num_minus1 = pic_num_diff_minus1(r, max_frame_num)?,
                 2 => m.long_term_pic_num = r.ue()?,
                 _ => return Err(Error::Invalid("modification_of_pic_nums_idc > 3")),
             }
@@ -270,12 +284,12 @@ pub fn parse_slice_header(
     let num_l0 = num_l0_minus1 as usize + 1;
     let num_l1 = num_l1_minus1 as usize + 1;
     let (mod0_flag, mod_l0) = if slice_type != 2 {
-        parse_ref_list_modification(&mut r)?
+        parse_ref_list_modification(&mut r, sps.max_frame_num())?
     } else {
         (false, Vec::new())
     };
     let (mod1_flag, mod_l1) = if is_b {
-        parse_ref_list_modification(&mut r)?
+        parse_ref_list_modification(&mut r, sps.max_frame_num())?
     } else {
         (false, Vec::new())
     };
@@ -315,13 +329,25 @@ pub fn parse_slice_header(
                         max_long_term_frame_idx_plus1: 0,
                     };
                     match op {
-                        1 => m.diff_of_pic_nums_minus1 = r.ue()?,
+                        1 => {
+                            m.diff_of_pic_nums_minus1 =
+                                pic_num_diff_minus1(&mut r, sps.max_frame_num())?;
+                        }
                         2 => m.long_term_pic_num = r.ue()?,
                         3 => {
-                            m.diff_of_pic_nums_minus1 = r.ue()?;
+                            m.diff_of_pic_nums_minus1 =
+                                pic_num_diff_minus1(&mut r, sps.max_frame_num())?;
                             m.long_term_frame_idx = r.ue()?;
                         }
-                        4 => m.max_long_term_frame_idx_plus1 = r.ue()?,
+                        4 => {
+                            m.max_long_term_frame_idx_plus1 = r.ue()?;
+                            if m.max_long_term_frame_idx_plus1 > sps.max_num_ref_frames {
+                                // 7.4.3.3
+                                return Err(Error::Invalid(
+                                    "max_long_term_frame_idx_plus1 > max_num_ref_frames",
+                                ));
+                            }
+                        }
                         5 => {}
                         6 => m.long_term_frame_idx = r.ue()?,
                         _ => return Err(Error::Invalid("memory_management_control_operation > 6")),
@@ -344,10 +370,7 @@ pub fn parse_slice_header(
         }
     }
     let slice_qp_delta = r.se()?;
-    let pic_qp = 26 + pps.pic_init_qp_minus26 + slice_qp_delta;
-    if !(0..=51).contains(&pic_qp) {
-        return Err(Error::Invalid("SliceQPY out of range"));
-    }
+    slice_qp(&pps, slice_qp_delta)?;
     let mut disable_deblock = 0u32;
     let mut alpha = 0i32;
     let mut beta = 0i32;
@@ -995,7 +1018,7 @@ impl Decoder {
                 short.iter().copied().filter(|e| e.poc < cur.poc).collect();
             let mut after: Vec<&DpbEntry> =
                 short.iter().copied().filter(|e| e.poc > cur.poc).collect();
-            before.sort_by_key(|e| -e.poc);
+            before.sort_by_key(|e| Reverse(e.poc));
             after.sort_by_key(|e| e.poc);
             lists[0] = before
                 .iter()

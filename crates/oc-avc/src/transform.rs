@@ -125,25 +125,34 @@ impl LevelScale {
     }
 }
 
+/// Scaled coefficients of 8-bit video fit 16 bits: 8.5.10 to 8.5.13
+/// forbid values outside -2^(7 + bitDepth) to 2^(7 + bitDepth) - 1.
+/// Crafted levels can exceed that, so the products wrap and keep their
+/// low 16 bits. The result is meaningless then, but every sum in the
+/// inverse transforms stays far from overflowing.
+#[inline]
+fn fit(v: i32) -> i32 {
+    v as i16 as i32
+}
+
 /// Scale a 4x4 block in place (8.5.12.1). When `skip_dc` is set the
 /// (0,0) coefficient is left untouched (it already holds a DC value
 /// from the Intra_16x16 or chroma DC path).
+///
+/// No test for zero coefficients: they scale to zero anyway (`add` is
+/// below 1 << sh), and without the branch the loop vectorises.
 pub fn scale_4x4(c: &mut [i32; 16], ls: &[i32; 16], qp: i32, skip_dc: bool) {
     let start = if skip_dc { 1 } else { 0 };
     if qp >= 24 {
         let sh = (qp / 6 - 4) as u32;
         for k in start..16 {
-            if c[k] != 0 {
-                c[k] = (c[k] * ls[k]) << sh;
-            }
+            c[k] = fit(c[k].wrapping_mul(ls[k]) << sh);
         }
     } else {
         let sh = (4 - qp / 6) as u32;
         let add = 1 << (sh - 1);
         for k in start..16 {
-            if c[k] != 0 {
-                c[k] = (c[k] * ls[k] + add) >> sh;
-            }
+            c[k] = fit(c[k].wrapping_mul(ls[k]).wrapping_add(add) >> sh);
         }
     }
 }
@@ -153,17 +162,13 @@ pub fn scale_8x8(c: &mut [i32; 64], ls: &[i32; 64], qp: i32) {
     if qp >= 36 {
         let sh = (qp / 6 - 6) as u32;
         for k in 0..64 {
-            if c[k] != 0 {
-                c[k] = (c[k] * ls[k]) << sh;
-            }
+            c[k] = fit(c[k].wrapping_mul(ls[k]) << sh);
         }
     } else {
         let sh = (6 - qp / 6) as u32;
         let add = 1 << (sh - 1);
         for k in 0..64 {
-            if c[k] != 0 {
-                c[k] = (c[k] * ls[k] + add) >> sh;
-            }
+            c[k] = fit(c[k].wrapping_mul(ls[k]).wrapping_add(add) >> sh);
         }
     }
 }
@@ -189,13 +194,13 @@ pub fn luma_dc_16x16(c: &mut [i32; 16], ls00: i32, qp: i32) {
     if qp >= 36 {
         let sh = (qp / 6 - 6) as u32;
         for v in c.iter_mut() {
-            *v = (*v * ls00) << sh;
+            *v = fit(v.wrapping_mul(ls00) << sh);
         }
     } else {
         let sh = (6 - qp / 6) as u32;
         let add = 1 << (sh - 1);
         for v in c.iter_mut() {
-            *v = (*v * ls00 + add) >> sh;
+            *v = fit(v.wrapping_mul(ls00).wrapping_add(add) >> sh);
         }
     }
 }
@@ -211,7 +216,7 @@ pub fn chroma_dc_420(c: &mut [i32; 4], ls00: i32, qp: i32) {
     ];
     let sh = (qp / 6) as u32;
     for k in 0..4 {
-        c[k] = ((f[k] * ls00) << sh) >> 5;
+        c[k] = fit((f[k].wrapping_mul(ls00) << sh) >> 5);
     }
 }
 
@@ -326,6 +331,30 @@ mod tests {
         assert_eq!(ls.ls8[1][1][9], 16 * 19);
         assert_eq!(ls.ls8[0][3][2], 16 * 35);
         assert_eq!(ls.ls8[0][3][18], 16 * 45);
+    }
+
+    #[test]
+    fn extreme_levels_do_not_overflow() {
+        // The largest level either parser lets through, the largest
+        // scaling-list entries, every qP, all signs aligned.
+        use crate::slice::MAX_LEVEL;
+        let ls = LevelScale::new(&[[255; 16]; 6], &[[255; 64]; 6]);
+        let mut px = [128u8; 64];
+        for qp in 0..=51 {
+            let m = (qp % 6) as usize;
+            for v in [MAX_LEVEL, -MAX_LEVEL - 1] {
+                let mut c = [v; 16];
+                scale_4x4(&mut c, &ls.ls4[0][m], qp, false);
+                idct4_add(&c, &mut px, 8);
+                idct4_add(&[v; 16], &mut px, 8);
+                let mut c = [v; 64];
+                scale_8x8(&mut c, &ls.ls8[0][m], qp);
+                idct8_add(&c, &mut px, 8);
+                idct8_add(&[v; 64], &mut px, 8);
+                luma_dc_16x16(&mut [v; 16], ls.ls4[0][m][0], qp);
+                chroma_dc_420(&mut [v; 4], ls.ls4[1][m][0], qp);
+            }
+        }
     }
 
     #[test]

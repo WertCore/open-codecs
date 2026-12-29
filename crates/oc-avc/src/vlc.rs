@@ -3,6 +3,7 @@
 
 use crate::bitreader::BitReader;
 use crate::error::{Error, Result};
+use crate::slice::MAX_LEVEL;
 use crate::spec_tables::*;
 
 /// Decode one codeword of `table` (entries: length, code, value).
@@ -89,7 +90,7 @@ pub fn residual_block(r: &mut BitReader, nc: i32, max: usize, levels: &mut [i32]
         } else {
             (-code - 1) >> 1
         };
-        if !(i32::MIN as i64 / 4..=i32::MAX as i64 / 4).contains(&val) {
+        if !(-(MAX_LEVEL as i64) - 1..=MAX_LEVEL as i64).contains(&val) {
             return Err(Error::Invalid("coefficient level out of range"));
         }
         level[i] = val as i32;

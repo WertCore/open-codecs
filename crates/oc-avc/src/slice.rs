@@ -17,6 +17,10 @@ use crate::param::{Pps, Sps};
 use crate::transform::{self, LevelScale, ZIGZAG_4X4, ZIGZAG_8X8};
 use crate::vlc;
 
+/// Largest coefficient level of 8-bit video, 2^(7 + bitDepth) - 1
+/// (8.5.12 and 8.5.13; the smallest is -MAX_LEVEL - 1).
+pub const MAX_LEVEL: i32 = (1 << 15) - 1;
+
 /// One entry of a reference picture list.
 #[derive(Clone, Debug)]
 pub struct RefPic {
@@ -311,10 +315,7 @@ impl<'a> SliceDecoder<'a> {
         }
         let width_mbs = cur.width_mbs;
         let height_mbs = cur.height_mbs;
-        let qp = 26 + pps.pic_init_qp_minus26 + sh.slice_qp_delta;
-        if !(0..=51).contains(&qp) {
-            return Err(Error::Invalid("SliceQPY out of range"));
-        }
+        let qp = slice_qp(&pps, sh.slice_qp_delta)?;
         if sps.chroma_format_idc != cur.sps.chroma_format_idc
             || sps.width_mbs() != cur.width_mbs
             || sps.frame_height_mbs() != cur.height_mbs
@@ -1677,6 +1678,11 @@ impl<'a> SliceDecoder<'a> {
                         k -= 1;
                         v += (c.bypass() as i32) << k;
                     }
+                    // coeff_abs_level_minus1; the magnitude 2^15 is legal as
+                    // a negative level.
+                    if v > MAX_LEVEL {
+                        return Err(Error::Invalid("coefficient level out of range"));
+                    }
                 }
             }
             let abs = v + 1;
@@ -2122,7 +2128,7 @@ impl<'a> SliceDecoder<'a> {
                             );
                             let d = self.mb.mvd[list][p * 4];
                             refs[list] = r;
-                            mvs[list] = [mvp[0].wrapping_add(d[0]), mvp[1].wrapping_add(d[1])];
+                            mvs[list] = add_mvd(mvp, d)?;
                         }
                     }
                     self.set_motion(info, &mut done, x, y, w, h, refs, mvs);
@@ -2149,7 +2155,7 @@ impl<'a> SliceDecoder<'a> {
                                 );
                                 let d = self.mb.mvd[list][p * 4 + k];
                                 refs[list] = r;
-                                mvs[list] = [mvp[0].wrapping_add(d[0]), mvp[1].wrapping_add(d[1])];
+                                mvs[list] = add_mvd(mvp, d)?;
                             }
                         }
                         self.set_motion(info, &mut done, x, y, w, h, refs, mvs);
@@ -2261,15 +2267,16 @@ impl<'a> SliceDecoder<'a> {
                     let (mv0, mv1) = {
                         let p0 = &self.refs[0][ref0];
                         let p1 = &self.refs[1][0];
-                        let td = (p1.poc - p0.poc).clamp(-128, 127);
+                        let td = p1.poc.saturating_sub(p0.poc).clamp(-128, 127);
                         if p0.long_term || td == 0 {
                             (mv_col, [0, 0])
                         } else {
-                            let tb = (self.cur.poc - p0.poc).clamp(-128, 127);
+                            let tb = self.cur.poc.saturating_sub(p0.poc).clamp(-128, 127);
                             let tx = (16384 + (td / 2).abs()) / td;
                             let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
                             let m0 = [(dsf * mv_col[0] + 128) >> 8, (dsf * mv_col[1] + 128) >> 8];
-                            (m0, [m0[0] - mv_col[0], m0[1] - mv_col[1]])
+                            let m1 = [m0[0] - mv_col[0], m0[1] - mv_col[1]];
+                            (check_mv(m0)?, check_mv(m1)?)
                         }
                     };
                     let (x, y) = (4 * (b4 % 4), 4 * (b4 / 4));
@@ -2610,11 +2617,11 @@ impl<'a> SliceDecoder<'a> {
     fn implicit_weights(&self, r0: usize, r1: usize) -> (i32, i32) {
         let p0 = &self.refs[0][r0];
         let p1 = &self.refs[1][r1];
-        let td = (p1.poc - p0.poc).clamp(-128, 127);
+        let td = p1.poc.saturating_sub(p0.poc).clamp(-128, 127);
         if td == 0 || p0.long_term || p1.long_term {
             return (32, 32);
         }
-        let tb = (self.cur.poc - p0.poc).clamp(-128, 127);
+        let tb = self.cur.poc.saturating_sub(p0.poc).clamp(-128, 127);
         let tx = (16384 + (td / 2).abs()) / td;
         let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
         if (dsf >> 2) < -64 || (dsf >> 2) > 128 {
@@ -2895,6 +2902,32 @@ impl<'a> SliceDecoder<'a> {
     }
 }
 
+/// SliceQPY = 26 + pic_init_qp_minus26 + slice_qp_delta, 0 to 51 for
+/// 8-bit luma (7.4.3).
+pub(crate) fn slice_qp(pps: &Pps, slice_qp_delta: i32) -> Result<i32> {
+    match (26 + pps.pic_init_qp_minus26).checked_add(slice_qp_delta) {
+        Some(qp @ 0..=51) => Ok(qp),
+        _ => Err(Error::Invalid("SliceQPY out of range")),
+    }
+}
+
+/// Motion vector components lie within -8192 to 8191.75 luma samples at
+/// every level (A.3.1 l; the vertical limit is no wider), 16 bits in
+/// quarter-sample units.
+fn check_mv(mv: [i32; 2]) -> Result<[i32; 2]> {
+    if mv.iter().all(|&c| i16::try_from(c).is_ok()) {
+        Ok(mv)
+    } else {
+        Err(Error::Invalid("motion vector out of range"))
+    }
+}
+
+/// Predictor plus difference (8.4.1). The predictor is in range, so a sum
+/// that wraps cannot land back in range.
+fn add_mvd(mvp: [i32; 2], d: [i32; 2]) -> Result<[i32; 2]> {
+    check_mv([mvp[0].wrapping_add(d[0]), mvp[1].wrapping_add(d[1])])
+}
+
 fn fill_mvd(
     info: &mut MbInfo,
     list: usize,
@@ -2937,6 +2970,15 @@ mod tests {
         assert_eq!(min_positive(-1, 3), 3);
         assert_eq!(min_positive(2, 1), 1);
         assert_eq!(min_positive(-1, -1), -1);
+    }
+
+    #[test]
+    fn motion_vectors_stay_in_16_bits() {
+        assert_eq!(add_mvd([32000, -5], [767, 5]).unwrap(), [32767, 0]);
+        assert!(add_mvd([32000, 0], [768, 0]).is_err());
+        assert!(add_mvd([-32768, 0], [-1, 0]).is_err());
+        assert!(add_mvd([32767, 0], [i32::MAX, 0]).is_err());
+        assert!(add_mvd([-32768, 0], [i32::MIN + 1, 0]).is_err());
     }
 
     #[test]
