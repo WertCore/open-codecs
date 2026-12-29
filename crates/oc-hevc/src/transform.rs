@@ -5,6 +5,7 @@
 //! columns, which is exactly the construction used by the reference decoder.
 
 use crate::dct_table::DCT32;
+use crate::simd::{I16x8, I32x8};
 
 /// levelScale table (H.265 table 8-15).
 pub(crate) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
@@ -171,13 +172,23 @@ fn idct_add_scalar(coeffs: &[i32], n: usize, bit_depth: u32, g: &mut [i32], dst:
     }
 }
 
+/// `DCT32` in 16 bits, as the vector kernels take it.
+static BASIS: [[i16; 32]; 32] = {
+    let mut basis = [[0; 32]; 32];
+    let mut i = 0;
+    while i < 32 * 32 {
+        basis[i / 32][i % 32] = DCT32[i / 32][i % 32] as i16;
+        i += 1;
+    }
+    basis
+};
+
 /// The inverse transform of an `N` point block, `H` being half of `N`.
 ///
 /// Row `j` of the basis is symmetric for even `j` and antisymmetric for odd
 /// `j`, so the sums over each kind give two outputs at once. Most blocks have
 /// coefficients only in their low frequency corner, and the rows and columns
-/// beyond the last nonzero one are skipped. The inner loops run over whole
-/// rows, which compilers vectorise on any target.
+/// beyond the last nonzero one are skipped.
 fn idct_add_portable<const N: usize, const H: usize>(
     coeffs: &[i32],
     bit_depth: u32,
@@ -185,6 +196,7 @@ fn idct_add_portable<const N: usize, const H: usize>(
     dst: &mut [i32],
 ) {
     let step = 32 / N;
+    // Coefficients have 16 bits after scaling (8.6.4.2).
     let mut rows = 0;
     let mut columns = [0i32; N];
     for (j, row) in coeffs.chunks_exact(N).enumerate() {
@@ -198,37 +210,83 @@ fn idct_add_portable<const N: usize, const H: usize>(
         }
     }
     let columns = columns.iter().rposition(|&seen| seen != 0).map_or(0, |last| last + 1);
+    if rows == 0 {
+        return;
+    }
+    let eight = |row: &[i32], x: usize| -> I16x8 {
+        I16x8::from_wide(row[x..x + 8].try_into().expect("the length is constant"))
+    };
+    // Row `j` of the coefficients, or zeros after the last, so that rows go in
+    // pairs: 0 and 2 to the even sum, 1 and 3 to the odd one, and so on.
+    let zero = I16x8::splat(0);
 
-    // Vertical pass, 7 bit right shift.
-    for i in 0..H {
-        let mut sums = [[0i32; N]; 2];
-        for (j, row) in coeffs.chunks_exact(N).take(rows).enumerate() {
-            let basis = DCT32[step * j][i] as i32;
-            for (sum, &c) in sums[j % 2].iter_mut().zip(row) {
-                *sum += basis * c;
+    // Vertical pass, 7 bit right shift, for the columns that are not zero.
+    for x in (0..columns).step_by(8) {
+        let input: [I16x8; N] =
+            std::array::from_fn(|j| if j < rows { eight(&coeffs[j * N..], x) } else { zero });
+        for i in 0..H {
+            let mut sums = [I32x8::zero(); 2];
+            for j in (0..rows).step_by(4) {
+                for (odd, sum) in sums.iter_mut().enumerate() {
+                    let (a, b) = (j + odd, j + odd + 2);
+                    let taps = [a, b].map(|j| I16x8::splat(BASIS[step * j][i]));
+                    *sum = sum.add_products(input[a], taps[0], input[b], taps[1]);
+                }
             }
-        }
-        let [even, odd] = &sums;
-        for x in 0..N {
-            g[i * N + x] = ((even[x] + odd[x] + 64) >> 7).clamp(-32768, 32767);
-            g[(N - 1 - i) * N + x] = ((even[x] - odd[x] + 64) >> 7).clamp(-32768, 32767);
+            let round = I32x8::splat(64);
+            let even = sums[0].add(round);
+            let mut put = |row: usize, v: I16x8| {
+                let mut out = [0i16; 8];
+                v.store(&mut out);
+                let to = &mut g[row * N + x..][..8];
+                to.iter_mut().zip(out).for_each(|(to, v)| *to = v as i32);
+            };
+            put(i, even.add(sums[1]).shr_saturate(7));
+            put(N - 1 - i, even.sub(sums[1]).shr_saturate(7));
         }
     }
 
     // Horizontal pass, 20 - bit depth right shift.
-    let shift = 20 - bit_depth as i32;
-    let round = 1i32 << (shift - 1);
+    let shift = 20 - bit_depth;
+    let round = I32x8::splat(1 << (shift - 1));
+    let basis = |j: usize, x: usize| -> I16x8 {
+        let row: &[i16; 32] = &BASIS[step * j];
+        I16x8::load(row[x..x + 8].try_into().expect("the length is constant"))
+    };
     for (row, out) in g.chunks_exact(N).zip(dst.chunks_exact_mut(N)) {
-        let mut sums = [[0i32; H]; 2];
-        for (j, &v) in row.iter().take(columns).enumerate() {
-            for (sum, &basis) in sums[j % 2].iter_mut().zip(&DCT32[step * j][..H]) {
-                *sum += basis as i32 * v;
+        let mut add = |x: usize, sum: I32x8| {
+            let mut v = [0i16; 8];
+            sum.add(round).shr_saturate(shift).store(&mut v);
+            out[x..x + 8].iter_mut().zip(v).for_each(|(out, v)| *out += v as i32);
+        };
+        let input = |j: usize| I16x8::splat(if j < columns { row[j] as i16 } else { 0 });
+        if N == 8 {
+            // Eight outputs fill a vector, so symmetry has nothing to save.
+            let mut sum = I32x8::zero();
+            for j in (0..columns).step_by(2) {
+                sum = sum.add_products(basis(j, 0), input(j), basis(j + 1, 0), input(j + 1));
+            }
+            add(0, sum);
+            continue;
+        }
+        let mut mirrored = [0i32; N];
+        for x in (0..H).step_by(8) {
+            let mut sums = [I32x8::zero(); 2];
+            for j in (0..columns).step_by(4) {
+                for (odd, sum) in sums.iter_mut().enumerate() {
+                    let (a, b) = (j + odd, j + odd + 2);
+                    *sum = sum.add_products(basis(a, x), input(a), basis(b, x), input(b));
+                }
+            }
+            add(x, sums[0].add(sums[1]));
+            let mut v = [0i16; 8];
+            sums[0].sub(sums[1]).add(round).shr_saturate(shift).store(&mut v);
+            for (i, v) in v.into_iter().enumerate() {
+                mirrored[N - 1 - x - i] = v as i32;
             }
         }
-        let [even, odd] = &sums;
-        for i in 0..H {
-            out[i] += (even[i] + odd[i] + round) >> shift;
-            out[N - 1 - i] += (even[i] - odd[i] + round) >> shift;
+        for (out, v) in out[H..].iter_mut().zip(&mirrored[H..]) {
+            *out += v;
         }
     }
 }

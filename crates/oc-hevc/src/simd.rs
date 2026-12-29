@@ -33,6 +33,15 @@ pub(crate) use with_avx2;
 #[derive(Clone, Copy)]
 pub struct I16x8(imp::V16);
 
+impl I16x8 {
+    /// The low halves of eight values that fit 16 bits.
+    #[inline(always)]
+    pub fn from_wide(s: &[i32; 8]) -> Self {
+        // Compilers turn this into one narrowing instruction.
+        Self::load(&s.map(|v| v as i16))
+    }
+}
+
 /// The 16-bit types that vectors are loaded from: samples and intermediates.
 pub trait Lane: Copy {}
 impl Lane for u16 {}
@@ -156,6 +165,31 @@ mod imp {
             }
         }
 
+        #[inline(always)]
+        pub fn splat(v: i32) -> Self {
+            unsafe { Self(vdupq_n_s32(v), vdupq_n_s32(v)) }
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            unsafe { Self(vaddq_s32(self.0, o.0), vaddq_s32(self.1, o.1)) }
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            unsafe { Self(vsubq_s32(self.0, o.0), vsubq_s32(self.1, o.1)) }
+        }
+
+        /// `self >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn shr_saturate(self, n: u32) -> I16x8 {
+            unsafe {
+                let by = vdupq_n_s32(-(n as i32));
+                let lo = vqmovn_s32(vshlq_s32(self.0, by));
+                I16x8(vqmovn_high_s32(lo, vshlq_s32(self.1, by)))
+            }
+        }
+
         /// `self >> n`, for results that fit 16 bits.
         #[inline(always)]
         pub fn shr_narrow(self, n: u32) -> I16x8 {
@@ -257,6 +291,27 @@ mod imp {
             }
         }
 
+        #[inline(always)]
+        pub fn splat(v: i32) -> Self {
+            unsafe { Self(_mm_set1_epi32(v), _mm_set1_epi32(v)) }
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            unsafe { Self(_mm_add_epi32(self.0, o.0), _mm_add_epi32(self.1, o.1)) }
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            unsafe { Self(_mm_sub_epi32(self.0, o.0), _mm_sub_epi32(self.1, o.1)) }
+        }
+
+        /// `self >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn shr_saturate(self, n: u32) -> I16x8 {
+            self.shr_narrow(n)
+        }
+
         /// `self >> n`, for results that fit 16 bits.
         #[inline(always)]
         pub fn shr_narrow(self, n: u32) -> I16x8 {
@@ -342,6 +397,28 @@ mod imp {
         pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
             let sum = |i: usize| a.0[i] as i32 * ta.0[i] as i32 + b.0[i] as i32 * tb.0[i] as i32;
             Self(from_fn(|i| self.0[i] + sum(i)), from_fn(|i| self.1[i] + sum(i + 4)))
+        }
+
+        #[inline(always)]
+        pub fn splat(v: i32) -> Self {
+            Self([v; 4], [v; 4])
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] + o.0[i]), from_fn(|i| self.1[i] + o.1[i]))
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] - o.0[i]), from_fn(|i| self.1[i] - o.1[i]))
+        }
+
+        /// `self >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn shr_saturate(self, n: u32) -> I16x8 {
+            let narrow = |v: i32| (v >> n).clamp(-32768, 32767) as i16;
+            I16x8(from_fn(|i| narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })))
         }
 
         /// `self >> n`, for results that fit 16 bits.
