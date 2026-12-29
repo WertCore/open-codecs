@@ -64,6 +64,12 @@ pub fn partition_subsize(partition: usize, bs: usize) -> Option<usize> {
     }
 }
 
+/// Whether `Subsampled_Size` is not `BLOCK_INVALID`. With 4:2:2 sampling a
+/// tall block has no chroma block to go with it, and must not be coded.
+pub fn has_subsampled_size(bs: usize, subx: usize, suby: usize) -> bool {
+    SUBSAMPLED_SIZE[bs][subx][suby] >= 0
+}
+
 /// `Subsampled_Size[bs][subx][suby]`.
 pub fn subsampled_size(bs: usize, subx: usize, suby: usize) -> usize {
     let v = SUBSAMPLED_SIZE[bs][subx][suby];

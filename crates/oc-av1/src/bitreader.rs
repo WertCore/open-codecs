@@ -174,11 +174,13 @@ impl<'a> BitReader<'a> {
 
 /// `leb128()` over a byte slice, returning `(value, bytes_consumed)`.
 pub fn leb128(data: &[u8], pos: usize) -> Result<(u32, usize)> {
-    let mut value = 0u32;
+    let mut value = 0u64;
     for i in 0..8 {
         let byte = *data.get(pos + i).ok_or(Error::UnexpectedEof)?;
-        value |= ((byte & 0x7f) as u32) << (i * 7);
+        value |= ((byte & 0x7f) as u64) << (i * 7);
         if byte & 0x80 == 0 {
+            let value =
+                u32::try_from(value).map_err(|_| Error::Invalid("leb128 value exceeds 32 bits"))?;
             return Ok((value, i + 1));
         }
         if i == 7 {
@@ -198,6 +200,15 @@ mod tests {
         assert_eq!(r.u(3).unwrap(), 0b101);
         assert_eq!(r.u(5).unwrap(), 0b1_0010);
         assert_eq!(r.u(8).unwrap(), 0b0100_0000);
+    }
+
+    #[test]
+    fn leb128_is_limited_to_32_bits() {
+        assert_eq!(leb128(&[0xe5, 0x8e, 0x26], 0), Ok((624_485, 3)));
+        assert_eq!(leb128(&[0xff, 0xff, 0xff, 0xff, 0x0f], 0), Ok((u32::MAX, 5)));
+        assert!(leb128(&[0xff, 0xff, 0xff, 0xff, 0x1f], 0).is_err());
+        assert!(leb128(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], 0).is_err());
+        assert!(leb128(&[0x80; 9], 0).is_err());
     }
 
     #[test]
