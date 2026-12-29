@@ -135,20 +135,26 @@ pub struct CabacDecoder<'a> {
 }
 
 impl<'a> CabacDecoder<'a> {
-    pub fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Result<Self> {
         let mut decoder = CabacDecoder { data, value: 0, range: 510, ahead: 0, next_byte: 0 };
-        decoder.start(0);
-        decoder
+        decoder.start(0)?;
+        Ok(decoder)
     }
 
     /// Initialises the engine at a byte position (9.3.2.5).
-    fn start(&mut self, byte: usize) {
+    fn start(&mut self, byte: usize) -> Result<()> {
         self.next_byte = byte;
         self.value = 0;
         self.range = 510;
         // The first nine bits are the offset itself.
         self.ahead = -9;
         self.refill();
+        // The offset stays below the range from here on, which is what bounds
+        // the result of every read. A stream must not start otherwise.
+        if self.value >= (self.range as u64) << SCALE {
+            return Err(Error::Cabac("initial offset out of range"));
+        }
+        Ok(())
     }
 
     /// Bits of the stream used so far, those in the offset included.
@@ -296,8 +302,8 @@ impl<'a> CabacDecoder<'a> {
 
     /// Restarts the arithmetic decoder at a byte position, as after raw PCM
     /// samples. Context models are the caller's and keep their state.
-    pub fn restart(&mut self, byte: usize) {
-        self.start(byte);
+    pub fn restart(&mut self, byte: usize) -> Result<()> {
+        self.start(byte)
     }
 }
 
@@ -325,7 +331,7 @@ mod tests {
 
     #[test]
     fn bypass_reads_are_msb_first() {
-        let mut decoder = CabacDecoder::new(&[0b1010_0000, 0xff]);
+        let mut decoder = CabacDecoder::new(&[0b1010_0000, 0xff]).unwrap();
         assert_eq!(decoder.decode_bypass(), 1);
         assert_eq!(decoder.decode_bypass(), 0);
         assert_eq!(decoder.decode_bypass(), 1);
@@ -336,10 +342,19 @@ mod tests {
         // Nine bits are read at the start; with up to seven more the next
         // whole byte is the third one.
         for extra in 0..=8 {
-            let mut cabac = CabacDecoder::new(&[0; 8]);
+            let mut cabac = CabacDecoder::new(&[0; 8]).unwrap();
             cabac.read_bypass_bits(extra);
             assert_eq!(cabac.pcm_position(), 2 + (extra > 7) as usize, "{extra} bits");
         }
+    }
+
+    #[test]
+    fn forbidden_initial_offsets_are_refused() {
+        // Nine bits of 510 and 511, and the largest valid value.
+        assert!(CabacDecoder::new(&[0xff, 0x00]).is_err());
+        assert!(CabacDecoder::new(&[0xff, 0xff]).is_err());
+        let mut cabac = CabacDecoder::new(&[0xfe, 0xff, 0xff, 0xff]).unwrap();
+        assert!(cabac.read_bypass_bits(5) < 32);
     }
 
     /// The engine as the standard words it: nine bits of offset, and one bit
@@ -415,7 +430,7 @@ mod tests {
         for run in 0..200 {
             let mut data: Vec<u8> = (0..60).map(|_| next() as u8).collect();
             data[0] &= 0x7f; // an offset below the initial range
-            let mut fast = CabacDecoder::new(&data);
+            let mut fast = CabacDecoder::new(&data).unwrap();
             let mut slow = Model::new(&data);
             let mut contexts = [(ContextModel::default(), 0u8, 0u8); 4];
             // On past the end of the data, where zeros follow.

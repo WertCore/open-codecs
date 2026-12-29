@@ -986,7 +986,7 @@ fn decode_slice(
         pic,
         sao_buf,
         models,
-        CabacDecoder::new(&rbsp[sh.header_byte_offset..]),
+        CabacDecoder::new(&rbsp[sh.header_byte_offset..])?,
     );
     if sh.dependent {
         // Not the first quantization group of its slice (8.6.1).
@@ -1148,13 +1148,13 @@ fn decode_slice(
                         wp,
                         sao_local,
                         init_contexts(init_type, slice_qp),
-                        CabacDecoder::new(&rbsp_ref[first.start.min(rbsp_ref.len() - 1)..]),
+                        CabacDecoder::new(&rbsp_ref[first.start.min(rbsp_ref.len() - 1)..])?,
                     );
                     let mut bits = 0usize;
                     let mut ended = None;
                     for (k, job) in jobs_slice.iter().enumerate() {
                         if k > 0 {
-                            wd.begin_tile(rbsp_ref, job.start, init_type, slice_qp);
+                            wd.begin_tile(rbsp_ref, job.start, init_type, slice_qp)?;
                         }
                         let end = decode_tile(&mut wd, job, wctb, ctb, slice_id)?;
                         bits += wd.cabac.bit_position();
@@ -1278,7 +1278,7 @@ fn decode_slice(
             substream += 1;
             let start = *substreams.get(substream).ok_or(Error::Cabac("missing entry point"))?;
             prev_bits += d.cabac.bit_position();
-            d.cabac = CabacDecoder::new(&rbsp[start..]);
+            d.cabac = CabacDecoder::new(&rbsp[start..])?;
         }
         let tile_y0: usize =
             row_bd.iter().take(tile_id as usize / tiles_across).map(|&h| h as usize).sum();
@@ -1801,9 +1801,10 @@ impl<'a> Dec<'a> {
 
     /// Restarts the entropy coder at the entry point of another tile of the
     /// same picture (H.265 9.3.1).
-    fn begin_tile(&mut self, rbsp: &'a [u8], start: usize, init_type: usize, slice_qp: i32) {
-        self.cabac = CabacDecoder::new(&rbsp[start.min(rbsp.len() - 1)..]);
+    fn begin_tile(&mut self, rbsp: &'a [u8], start: usize, init_type: usize, slice_qp: i32) -> Result<()> {
+        self.cabac = CabacDecoder::new(&rbsp[start.min(rbsp.len() - 1)..])?;
         self.start_substream(init_contexts(init_type, slice_qp));
+        Ok(())
     }
 
     /// Resets what does not carry over into a new tile or wavefront row: the
@@ -2226,7 +2227,7 @@ impl<'a> Dec<'a> {
                 }
             }
         }
-        self.cabac.restart(samples.bit_pos().div_ceil(8));
+        self.cabac.restart(samples.bit_pos().div_ceil(8))?;
         self.pic.info.set_pcm(x0, y0, n, n);
         Ok(())
     }
