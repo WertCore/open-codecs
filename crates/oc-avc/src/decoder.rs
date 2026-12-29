@@ -461,7 +461,7 @@ pub struct CurrentPicture {
 }
 
 struct Remote {
-    tx: mpsc::Sender<SliceJob>,
+    tx: mpsc::SyncSender<SliceJob>,
     shared: Arc<SharedPicture>,
 }
 
@@ -774,6 +774,10 @@ impl Decoder {
         let refs = self.build_ref_lists(&sh)?;
         let rbsp = ebsp_to_rbsp(&nal[1..]);
         let cur = self.current.as_mut().expect("current picture");
+        if cur.slices.len() >= cur.width_mbs * cur.height_mbs {
+            // Every slice holds at least one macroblock.
+            return Err(Error::Invalid("more slices than macroblocks in a picture"));
+        }
         if let Some(remote) = &cur.remote {
             let slice_num = cur.slices.len() as u32;
             cur.slices.push(info);
@@ -952,7 +956,9 @@ impl Decoder {
             let shared = Arc::new(SharedPicture::pending(&cur.picture));
             cur.publish = Some(shared.clone());
             let mut header = cur.header();
-            let (tx, rx) = mpsc::channel();
+            // A short bounded queue: when the decoding thread falls behind,
+            // parsing waits instead of buffering slices without limit.
+            let (tx, rx) = mpsc::sync_channel(4);
             header.remote = Some(Remote { tx, shared });
             self.jobs
                 .push_back(thread::spawn(move || run_worker(cur, rx)));
@@ -1390,9 +1396,8 @@ impl Decoder {
 
     /// Emit the next picture in output order once more pictures are
     /// buffered than the stream may reorder (or all of them on flush).
-    /// With frame threading this waits for that picture to finish; an
-    /// error met while decoding it is returned once, and the picture is
-    /// emitted by the next call.
+    /// With frame threading this waits for that picture to finish; if
+    /// decoding it failed, the error is returned instead of the picture.
     fn bump(&mut self, all: bool) -> Result<Option<Picture>> {
         // With frame threading the newest pictures are usually still
         // decoding; holding up to `threads` more pictures before output
@@ -1412,10 +1417,12 @@ impl Decoder {
             return Ok(None);
         };
         self.output[idx].2.wait_done();
-        if let Some(e) = self.output[idx].2.take_error() {
+        let (_, poc, p) = self.output.remove(idx);
+        if let Some(e) = p.take_error() {
+            // The damaged picture is dropped, so every picture pushed is
+            // removed exactly once and the queue stays bounded.
             return Err(e);
         }
-        let (_, poc, p) = self.output.remove(idx);
         let mut pic = match Arc::try_unwrap(p) {
             Ok(shared) => shared.into_picture(),
             Err(shared) => shared.picture().clone(),

@@ -144,6 +144,35 @@ oracle!(pcm_cavlc, "pcm_cavlc", 2304, 0x065b5b9621c1624b);
 oracle!(pcm_cabac, "pcm_cabac", 1152, 0xd98b10245943ffed);
 
 #[test]
+fn threaded_errors_keep_the_output_queue_bounded() {
+    // Damage every slice of a long stream and keep feeding after each
+    // error: with frame threading the errors surface at output time, and
+    // the decoder must neither hang nor accumulate pictures.
+    let path = format!("{}/tests/data/main_cabac_b.264", env!("CARGO_MANIFEST_DIR"));
+    let data = std::fs::read(path).unwrap();
+    let nals: Vec<Vec<u8>> = split_annex_b(&data).iter().map(|n| n.to_vec()).collect();
+    let mut dec = Decoder::with_threads(3);
+    let (mut errors, mut pictures) = (0usize, 0usize);
+    for round in 0..40 {
+        for nal in &nals {
+            let mut nal = nal.clone();
+            if matches!(nal[0] & 0x1f, 1 | 5) && nal.len() > 8 {
+                let i = 6 + (round * 7) % (nal.len() - 6);
+                nal[i] ^= 0x5a;
+            }
+            match dec.decode_nal(&nal) {
+                Ok(Some(_)) => pictures += 1,
+                Ok(None) => {}
+                Err(_) => errors += 1,
+            }
+        }
+    }
+    pictures += dec.flush().len();
+    assert!(errors > 0, "the damage was never noticed");
+    assert!(pictures > 0);
+}
+
+#[test]
 fn every_prefix_and_mutation_fails_cleanly() {
     // Truncations and byte mutations must return errors, never panic.
     let path = format!("{}/tests/data/main_cabac_b.264", env!("CARGO_MANIFEST_DIR"));

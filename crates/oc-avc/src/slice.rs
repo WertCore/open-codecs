@@ -2778,7 +2778,16 @@ impl<'a> SliceDecoder<'a> {
             } else {
                 0
             };
-            r.wait(luma_lines.max(1) as usize, chroma_lines.max(0) as usize);
+            // Coordinates clamp into the picture, so at least the first line
+            // of each plane is always read.
+            r.wait(
+                luma_lines.max(1) as usize,
+                if chroma {
+                    chroma_lines.max(1) as usize
+                } else {
+                    0
+                },
+            );
             r
         };
         if let Mode::Copy(list) = mode {
