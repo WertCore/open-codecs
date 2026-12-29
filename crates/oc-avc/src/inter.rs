@@ -4,23 +4,24 @@
 
 use crate::picture::Plane;
 
-/// Gather a (w+5)x(h+5) window whose sample (2,2) is reference sample
-/// (x0, y0), clamping coordinates into the picture (8-228/8-229).
-fn gather(plane: &Plane, x0: i32, y0: i32, w: usize, h: usize, out: &mut [i32]) {
-    let ww = w + 5;
+/// Gather a (w+5)x(h+5) window (row stride `ww`) whose sample (2,2) is
+/// reference sample (x0, y0), clamping coordinates into the picture
+/// (8-228/8-229).
+fn gather_stride(plane: &Plane, x0: i32, y0: i32, w: usize, h: usize, out: &mut [i32], ww: usize) {
+    let cols = w + 5;
     let pw = plane.width as i32;
     let ph = plane.height as i32;
     let inside = x0 - 2 >= 0 && y0 - 2 >= 0 && x0 + w as i32 + 3 <= pw && y0 + h as i32 + 3 <= ph;
     for yy in 0..h + 5 {
         let sy = y0 - 2 + yy as i32;
         if inside {
-            let row = &plane.data[sy as usize * plane.width + (x0 - 2) as usize..][..ww];
-            for (o, &s) in out[yy * ww..yy * ww + ww].iter_mut().zip(row) {
+            let row = &plane.data[sy as usize * plane.width + (x0 - 2) as usize..][..cols];
+            for (o, &s) in out[yy * ww..yy * ww + cols].iter_mut().zip(row) {
                 *o = s as i32;
             }
         } else {
             let cy = sy.clamp(0, ph - 1) as usize;
-            for xx in 0..ww {
+            for xx in 0..cols {
                 let cx = (x0 - 2 + xx as i32).clamp(0, pw - 1) as usize;
                 out[yy * ww + xx] = plane.data[cy * plane.width + cx] as i32;
             }
@@ -40,67 +41,91 @@ fn clip(v: i32) -> i32 {
 
 /// Luma prediction for a w x h block at integer position (x, y) with
 /// quarter-sample motion vector `mv`; output in `out` (stride w).
+///
+/// Every sample follows 8.4.2.2.1: b and h are the rounded, clipped
+/// horizontal / vertical 6-tap half samples, j the centre sample from
+/// the vertical 6-tap over the unrounded horizontal sums, and the
+/// quarter positions average two of {G, b, h, j, s, m}. Each fractional
+/// case gets its own loop so no per-sample dispatch remains.
 pub fn mc_luma(plane: &Plane, x: i32, y: i32, w: usize, h: usize, mv: [i32; 2], out: &mut [u8]) {
+    const WW: usize = 21;
     let xi = x + (mv[0] >> 2);
     let yi = y + (mv[1] >> 2);
     let fx = (mv[0] & 3) as usize;
     let fy = (mv[1] & 3) as usize;
-    let ww = w + 5;
-    let mut win = [0i32; 21 * 21];
-    gather(plane, xi, yi, w, h, &mut win);
-    let g = |xx: usize, yy: usize| win[(yy + 2) * ww + xx + 2];
-    if fx == 0 && fy == 0 {
-        for yy in 0..h {
-            for xx in 0..w {
-                out[yy * w + xx] = g(xx, yy) as u8;
+    let mut win = [0i32; WW * WW];
+    gather_stride(plane, xi, yi, w, h, &mut win, WW);
+    // Full sample G at block (xx, yy): win[(yy + 2) * WW + xx + 2].
+    let hor = |r: usize, xx: usize| -> i32 {
+        let k = r * WW + xx;
+        tap(win[k], win[k + 1], win[k + 2], win[k + 3], win[k + 4], win[k + 5])
+    };
+    let ver = |yy: usize, c: usize| -> i32 {
+        let k = yy * WW + c;
+        tap(win[k], win[k + WW], win[k + 2 * WW], win[k + 3 * WW], win[k + 4 * WW], win[k + 5 * WW])
+    };
+    match (fx, fy) {
+        (0, 0) => {
+            for yy in 0..h {
+                for xx in 0..w {
+                    out[yy * w + xx] = win[(yy + 2) * WW + xx + 2] as u8;
+                }
             }
         }
-        return;
-    }
-    // Horizontal half-sample b at (xx + 1/2, yy) for row offset dy, and
-    // vertical half-sample h at (xx, yy + 1/2) for column offset dx.
-    let b1 = |xx: usize, yy: isize| -> i32 {
-        let r = ((yy + 2) as usize) * ww + xx;
-        tap(win[r], win[r + 1], win[r + 2], win[r + 3], win[r + 4], win[r + 5])
-    };
-    let h1 = |xx: isize, yy: usize| -> i32 {
-        let c = (xx + 2) as usize;
-        tap(win[yy * ww + c], win[(yy + 1) * ww + c], win[(yy + 2) * ww + c], win[(yy + 3) * ww + c], win[(yy + 4) * ww + c], win[(yy + 5) * ww + c])
-    };
-    let bh = |xx: usize, yy: usize, dy: isize| clip((b1(xx, yy as isize + dy) + 16) >> 5);
-    let hv = |xx: usize, yy: usize, dx: isize| clip((h1(xx as isize + dx, yy) + 16) >> 5);
-    let j = |xx: usize, yy: usize| -> i32 {
-        // j1 from the unrounded horizontal intermediates of rows -2..+3.
-        let v = tap(
-            b1(xx, yy as isize - 2),
-            b1(xx, yy as isize - 1),
-            b1(xx, yy as isize),
-            b1(xx, yy as isize + 1),
-            b1(xx, yy as isize + 2),
-            b1(xx, yy as isize + 3),
-        );
-        clip((v + 512) >> 10)
-    };
-    for yy in 0..h {
-        for xx in 0..w {
-            let v = match (fx, fy) {
-                (0, 1) => (g(xx, yy) + hv(xx, yy, 0) + 1) >> 1,
-                (0, 2) => hv(xx, yy, 0),
-                (0, 3) => (g(xx, yy + 1) + hv(xx, yy, 0) + 1) >> 1,
-                (1, 0) => (g(xx, yy) + bh(xx, yy, 0) + 1) >> 1,
-                (2, 0) => bh(xx, yy, 0),
-                (3, 0) => (g(xx + 1, yy) + bh(xx, yy, 0) + 1) >> 1,
-                (1, 1) => (bh(xx, yy, 0) + hv(xx, yy, 0) + 1) >> 1,
-                (3, 1) => (bh(xx, yy, 0) + hv(xx, yy, 1) + 1) >> 1,
-                (1, 3) => (hv(xx, yy, 0) + bh(xx, yy, 1) + 1) >> 1,
-                (3, 3) => (hv(xx, yy, 1) + bh(xx, yy, 1) + 1) >> 1,
-                (2, 2) => j(xx, yy),
-                (2, 1) => (bh(xx, yy, 0) + j(xx, yy) + 1) >> 1,
-                (2, 3) => (j(xx, yy) + bh(xx, yy, 1) + 1) >> 1,
-                (1, 2) => (hv(xx, yy, 0) + j(xx, yy) + 1) >> 1,
-                _ => (j(xx, yy) + hv(xx, yy, 1) + 1) >> 1, // (3, 2)
-            };
-            out[yy * w + xx] = v as u8;
+        (_, 0) => {
+            // a / b / c: horizontal half sample, averaged with G or G+1.
+            let gx = if fx == 3 { 3 } else { 2 };
+            for yy in 0..h {
+                for xx in 0..w {
+                    let b = clip((hor(yy + 2, xx) + 16) >> 5);
+                    out[yy * w + xx] = if fx == 2 { b } else { (b + win[(yy + 2) * WW + xx + gx] + 1) >> 1 } as u8;
+                }
+            }
+        }
+        (0, _) => {
+            // d / h / n: vertical half sample, averaged with G or G below.
+            let gy = if fy == 3 { 3 } else { 2 };
+            for yy in 0..h {
+                for xx in 0..w {
+                    let v = clip((ver(yy, xx + 2) + 16) >> 5);
+                    out[yy * w + xx] = if fy == 2 { v } else { (v + win[(yy + gy) * WW + xx + 2] + 1) >> 1 } as u8;
+                }
+            }
+        }
+        (1 | 3, 1 | 3) => {
+            // e / g / p / r: average of b (row yy or yy+1) and h (column xx or xx+1).
+            let by = if fy == 3 { 3 } else { 2 };
+            let hx = if fx == 3 { 3 } else { 2 };
+            for yy in 0..h {
+                for xx in 0..w {
+                    let b = clip((hor(yy + by, xx) + 16) >> 5);
+                    let v = clip((ver(yy, xx + hx) + 16) >> 5);
+                    out[yy * w + xx] = ((b + v + 1) >> 1) as u8;
+                }
+            }
+        }
+        _ => {
+            // Positions involving j: (2, 1..3) and (1 | 3, 2).
+            let mut b1 = [0i32; WW * 16];
+            for r in 0..h + 5 {
+                for xx in 0..w {
+                    b1[r * 16 + xx] = hor(r, xx);
+                }
+            }
+            for yy in 0..h {
+                for xx in 0..w {
+                    let k = yy * 16 + xx;
+                    let jv = clip((tap(b1[k], b1[k + 16], b1[k + 32], b1[k + 48], b1[k + 64], b1[k + 80]) + 512) >> 10);
+                    let v = match (fx, fy) {
+                        (2, 2) => jv,
+                        (2, 1) => (jv + clip((b1[(yy + 2) * 16 + xx] + 16) >> 5) + 1) >> 1,
+                        (2, _) => (jv + clip((b1[(yy + 3) * 16 + xx] + 16) >> 5) + 1) >> 1,
+                        (1, _) => (jv + clip((ver(yy, xx + 2) + 16) >> 5) + 1) >> 1,
+                        _ => (jv + clip((ver(yy, xx + 3) + 16) >> 5) + 1) >> 1,
+                    };
+                    out[yy * w + xx] = v as u8;
+                }
+            }
         }
     }
 }
@@ -114,13 +139,22 @@ pub fn mc_chroma(plane: &Plane, cx: i32, cy: i32, cw: usize, ch: usize, mv: [i32
     let fy = mv[1] & 7;
     let pw = plane.width as i32;
     let ph = plane.height as i32;
-    let at = |x: i32, y: i32| -> i32 { plane.data[y.clamp(0, ph - 1) as usize * plane.width + x.clamp(0, pw - 1) as usize] as i32 };
+    // (cw + 1) x (ch + 1) window with picture-edge clamping (8-239/8-240).
+    let mut win = [0i32; 9 * 9];
+    let inside = xi >= 0 && yi >= 0 && xi + cw as i32 + 1 <= pw && yi + ch as i32 + 1 <= ph;
+    for yy in 0..=ch {
+        let sy = if inside { (yi + yy as i32) as usize } else { (yi + yy as i32).clamp(0, ph - 1) as usize };
+        for xx in 0..=cw {
+            let sx = if inside { (xi + xx as i32) as usize } else { (xi + xx as i32).clamp(0, pw - 1) as usize };
+            win[yy * 9 + xx] = plane.data[sy * plane.width + sx] as i32;
+        }
+    }
     let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
-    for yy in 0..ch as i32 {
-        for xx in 0..cw as i32 {
-            let (x, y) = (xi + xx, yi + yy);
-            let v = (wa * at(x, y) + wb * at(x + 1, y) + wc * at(x, y + 1) + wd * at(x + 1, y + 1) + 32) >> 6;
-            out[(yy as usize) * cw + xx as usize] = v as u8;
+    for yy in 0..ch {
+        for xx in 0..cw {
+            let k = yy * 9 + xx;
+            let v = (wa * win[k] + wb * win[k + 1] + wc * win[k + 9] + wd * win[k + 10] + 32) >> 6;
+            out[yy * cw + xx] = v as u8;
         }
     }
 }

@@ -140,6 +140,8 @@ struct MbData {
     cdc: [[i32; 4]; 2],
     cac: [[[i32; 16]; 4]; 2],
     pcm: [u8; 384],
+    /// Coefficient arrays hold data from a previous macroblock.
+    coeffs_dirty: bool,
 }
 
 impl MbData {
@@ -158,6 +160,7 @@ impl MbData {
             cdc: [[0; 4]; 2],
             cac: [[[0; 16]; 4]; 2],
             pcm: [0; 384],
+            coeffs_dirty: false,
         })
     }
 
@@ -168,11 +171,14 @@ impl MbData {
         self.ref_idx = [[0; 4]; 2];
         self.mvd = [[[0; 2]; 16]; 2];
         self.qp_delta = 0;
-        self.luma = [[0; 16]; 16];
-        self.luma8 = [[0; 64]; 4];
-        self.dc = [0; 16];
-        self.cdc = [[0; 4]; 2];
-        self.cac = [[[0; 16]; 4]; 2];
+        if self.coeffs_dirty {
+            self.luma = [[0; 16]; 16];
+            self.luma8 = [[0; 64]; 4];
+            self.dc = [0; 16];
+            self.cdc = [[0; 4]; 2];
+            self.cac = [[[0; 16]; 4]; 2];
+            self.coeffs_dirty = false;
+        }
     }
 }
 
@@ -712,6 +718,7 @@ impl<'a> SliceDecoder<'a> {
         }
         if info.cbp != 0 || info.intra16 {
             self.mb.qp_delta = r.se()?;
+            self.mb.coeffs_dirty = true;
             self.residual_cavlc(r, info)?;
         }
         Ok(())
@@ -1290,6 +1297,7 @@ impl<'a> SliceDecoder<'a> {
                 }
             }
             self.mb.qp_delta = if k % 2 == 1 { k.div_ceil(2) as i32 } else { -((k / 2) as i32) };
+            self.mb.coeffs_dirty = true;
             self.residual_cabac(c, info)?;
         }
         Ok(())
