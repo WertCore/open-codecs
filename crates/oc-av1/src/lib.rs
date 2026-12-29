@@ -19,6 +19,7 @@
 
 pub mod bitreader;
 pub mod cdf;
+mod cdef;
 pub mod constants;
 pub mod decode;
 pub mod error;

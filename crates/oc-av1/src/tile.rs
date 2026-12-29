@@ -2870,7 +2870,6 @@ impl<'a> TileDecoder<'a> {
             if found_match {
                 found_left = 1;
             }
-            found_match = false;
         }
         let total_matches = found_above + found_left;
         let total_found = st.found;
@@ -6102,34 +6101,6 @@ impl<'a> TileDecoder<'a> {
         self.take_ref_data()
     }
 
-    /// `get_source_sample()` from section 7.17.6.
-    #[allow(clippy::too_many_arguments)]
-    fn lr_source_sample(
-        &self,
-        curr: &Planes,
-        cdef: &Planes,
-        plane: usize,
-        x: i32,
-        y: i32,
-        stripe_start_y: i32,
-        stripe_end_y: i32,
-        plane_end_x: i32,
-        plane_end_y: i32,
-    ) -> i32 {
-        let x = x.clamp(0, plane_end_x);
-        let mut y = y.clamp(0, plane_end_y);
-        let stride = self.plane_stride(plane);
-        if y < stripe_start_y {
-            y = y.max(stripe_start_y - 2);
-            curr[plane][y as usize * stride + x as usize] as i32
-        } else if y > stripe_end_y {
-            y = y.min(stripe_end_y + 2);
-            curr[plane][y as usize * stride + x as usize] as i32
-        } else {
-            cdef[plane][y as usize * stride + x as usize] as i32
-        }
-    }
-
     /// Loop restoration process (section 7.17): filter each 4x4 block whose
     /// plane has a restoration type. Reads come from the pre/post-CDEF
     /// snapshots; writes go to a fresh copy of the CDEF frame.
@@ -7076,11 +7047,6 @@ const SGR_A2_TABLE: [i32; 255] = {
         self.planes[plane][y * stride + x] = v as u16;
     }
 
-    #[inline]
-    fn skip_at(&self, r: usize, c: usize) -> bool {
-        r < self.mi_rows && c < self.mi_cols && self.skips[r * self.mi_cols + c] != 0
-    }
-
     fn seg_feature_active_idx(&self, segment: usize, feature: usize) -> bool {
         self.hdr.segmentation_enabled && self.hdr.seg_feature_enabled[segment][feature]
     }
@@ -7760,378 +7726,116 @@ const SGR_A2_TABLE: [i32; 255] = {
 
     // ---- CDEF -------------------------------------------------------------
 
+    /// CDEF process (section 7.15), in place, one row of 8x8 blocks after the
+    /// other.
     fn cdef(&mut self) {
-        let orig = self.planes.clone();
-        let step4 = 2usize; // Num_4x4_Blocks_Wide[ BLOCK_8X8 ]
-        let cdef_size4 = 16usize;
-        let cdef_mask4 = !(cdef_size4 - 1);
-        let mut r = 0;
-        while r < self.mi_rows {
-            let mut c = 0;
-            while c < self.mi_cols {
-                let base_r = r & cdef_mask4;
-                let base_c = c & cdef_mask4;
-                let idx = self.cdef_idx[base_r * self.mi_cols + base_c];
-                self.cdef_block(r, c, idx, &orig);
-                c += step4;
+        let hdr = &self.hdr;
+        let off = |strengths: &[u8]| strengths.iter().all(|&v| v == 0);
+        if off(&hdr.cdef_y_pri_strength)
+            && off(&hdr.cdef_y_sec_strength)
+            && off(&hdr.cdef_uv_pri_strength)
+            && off(&hdr.cdef_uv_sec_strength)
+        {
+            return;
+        }
+        let planes = self.num_planes();
+        // The last two unfiltered lines of the row above, for each plane.
+        let mut above: Planes = std::array::from_fn(|p| vec![0; 2 * self.plane_stride(p)]);
+        let mut next = above.clone();
+        for row in (0..self.mi_rows).step_by(2) {
+            for plane in 0..planes {
+                let stride = self.plane_stride(plane);
+                let (_, suby) = self.subsampling(plane);
+                let end = ((row + 2) * MI_SIZE >> suby) * stride;
+                next[plane].copy_from_slice(&self.planes[plane][end - 2 * stride..end]);
             }
-            r += step4;
+            self.cdef_row(row, &above);
+            std::mem::swap(&mut above, &mut next);
         }
     }
 
-    fn cdef_block(&mut self, r: usize, c: usize, idx: i8, orig: &Planes) {
-        let subx = self.subsampling_x() as usize;
-        let suby = self.subsampling_y() as usize;
-        // The 8x8 blocks are disjoint and `planes` still holds the original
-        // samples in this block's region, so no copy is needed.
-        if idx < 0 {
-            return;
-        }
-        let idx = idx as usize;
-        let skip = self.skip_at(r, c)
-            && self.skip_at(r + 1, c)
-            && self.skip_at(r, c + 1)
-            && self.skip_at(r + 1, c + 1);
-        let coeff_shift = (self.bit_depth() - 8) as i32;
-        if !skip {
-            let uv_pri_raw = if self.num_planes() > 1 {
-                self.hdr.cdef_uv_pri_strength[idx]
-            } else {
-                0
-            };
-            let (y_dir, var) = if self.hdr.cdef_y_pri_strength[idx] != 0 || uv_pri_raw != 0 {
-                self.cdef_direction(r, c, orig)
-            } else {
-                (0, 0)
-            };
-            let mut pri_str = (self.hdr.cdef_y_pri_strength[idx] as i32) << coeff_shift;
-            let sec_str = (self.hdr.cdef_y_sec_strength[idx] as i32) << coeff_shift;
-            let dir = if pri_str == 0 { 0 } else { y_dir };
-            let var_str = if (var >> 6) != 0 {
-                floor_log2((var >> 6) as u32).min(12) as i32
-            } else {
-                0
-            };
-            pri_str = if var != 0 {
-                (pri_str * (4 + var_str) + 8) >> 4
-            } else {
-                0
-            };
-            let damping = self.hdr.cdef_damping as i32 + coeff_shift;
-            self.cdef_filter(0, r, c, pri_str, sec_str, damping, dir, orig);
-
-            if self.num_planes() > 1 {
-                let pri_str = (self.hdr.cdef_uv_pri_strength[idx] as i32) << coeff_shift;
-                let sec_str = (self.hdr.cdef_uv_sec_strength[idx] as i32) << coeff_shift;
-                let dir = if pri_str == 0 {
-                    0
+    fn cdef_row(&mut self, row: usize, above: &Planes) {
+        use crate::cdef::{self, Strength, BORDER, MISSING, ORIGIN, STRIDE};
+        let depth_shift = self.bit_depth() as u32 - 8;
+        let damping = self.hdr.cdef_damping as i32 + depth_shift as i32;
+        let planes = self.num_planes();
+        let mut copy = [MISSING; STRIDE * (8 + 2 * BORDER)];
+        // The last two unfiltered columns of the 64x64 block to the left.
+        let mut left = [[[0u16; BORDER]; 8]; 3];
+        for unit in (0..self.mi_cols).step_by(16) {
+            let end = (unit + 16).min(self.mi_cols);
+            let index = self.cdef_idx[(row & !15) * self.mi_cols + unit];
+            let coded: u32 = (unit..end).step_by(2).enumerate().fold(0, |bits, (i, col)| {
+                let skip = |r: usize| self.skips[r * self.mi_cols + col] & self.skips[r * self.mi_cols + col + 1];
+                bits | ((skip(row) & skip(row + 1) == 0) as u32) << i
+            });
+            let mut blocks = [(0usize, 0i32); 8];
+            for plane in 0..planes {
+                let (subx, suby) = self.subsampling(plane);
+                let stride = self.plane_stride(plane);
+                let (x0, y0) = (unit * MI_SIZE >> subx, row * MI_SIZE >> suby);
+                let (w, h) = ((end - unit) * MI_SIZE >> subx, 8 >> suby);
+                let mut left_next = [[0; BORDER]; 8];
+                for (y, two) in left_next[..h].iter_mut().enumerate() {
+                    let at = (y0 + y) * stride + x0 + w;
+                    two.copy_from_slice(&self.planes[plane][at - BORDER..at]);
+                }
+                let left = std::mem::replace(&mut left[plane], left_next);
+                if index < 0 || coded == 0 {
+                    continue;
+                }
+                let index = index as usize;
+                let strengths = if plane == 0 {
+                    (self.hdr.cdef_y_pri_strength[index], self.hdr.cdef_y_sec_strength[index])
                 } else {
-                    CDEF_UV_DIR[subx][suby][y_dir]
+                    (self.hdr.cdef_uv_pri_strength[index], self.hdr.cdef_uv_sec_strength[index])
                 };
-                // Unlike luma, chroma primary strength is not variance-scaled.
-                let damping = self.hdr.cdef_damping as i32 + coeff_shift - 1;
-                self.cdef_filter(1, r, c, pri_str, sec_str, damping, dir, orig);
-                self.cdef_filter(2, r, c, pri_str, sec_str, damping, dir, orig);
-            }
-        }
-    }
-
-    fn cdef_direction(&self, r: usize, c: usize, orig: &Planes) -> (usize, i32) {
-        let stride = self.plane_stride(0);
-        let bd_shift = (self.bit_depth() - 8) as i32;
-        let x0 = c * MI_SIZE;
-        let y0 = r * MI_SIZE;
-        let mut partial = [[0i32; 15]; 8];
-        for i in 0..8 {
-            for j in 0..8 {
-                let x = ((orig[0][(y0 + i) * stride + x0 + j] as i32) >> bd_shift) - 128;
-                partial[0][i + j] += x;
-                partial[1][i + j / 2] += x;
-                partial[2][i] += x;
-                partial[3][3 + i - j / 2] += x;
-                partial[4][7 + i - j] += x;
-                partial[5][3 - i / 2 + j] += x;
-                partial[6][j] += x;
-                partial[7][i / 2 + j] += x;
-            }
-        }
-        let mut cost = [0i64; 8];
-        for i in 0..8 {
-            cost[2] += (partial[2][i] as i64) * (partial[2][i] as i64);
-            cost[6] += (partial[6][i] as i64) * (partial[6][i] as i64);
-        }
-        cost[2] *= DIV_TABLE[8] as i64;
-        cost[6] *= DIV_TABLE[8] as i64;
-        for i in 0..7 {
-            cost[0] += ((partial[0][i] as i64) * (partial[0][i] as i64)
-                + (partial[0][14 - i] as i64) * (partial[0][14 - i] as i64))
-                * DIV_TABLE[i + 1] as i64;
-            cost[4] += ((partial[4][i] as i64) * (partial[4][i] as i64)
-                + (partial[4][14 - i] as i64) * (partial[4][14 - i] as i64))
-                * DIV_TABLE[i + 1] as i64;
-        }
-        cost[0] += (partial[0][7] as i64) * (partial[0][7] as i64) * DIV_TABLE[8] as i64;
-        cost[4] += (partial[4][7] as i64) * (partial[4][7] as i64) * DIV_TABLE[8] as i64;
-        let mut i = 1;
-        while i < 8 {
-            for j in 0..5 {
-                cost[i] += (partial[i][3 + j] as i64) * (partial[i][3 + j] as i64);
-            }
-            cost[i] *= DIV_TABLE[8] as i64;
-            for j in 0..3 {
-                cost[i] += ((partial[i][j] as i64) * (partial[i][j] as i64)
-                    + (partial[i][10 - j] as i64) * (partial[i][10 - j] as i64))
-                    * DIV_TABLE[2 * j + 2] as i64;
-            }
-            i += 2;
-        }
-        let mut best_cost = 0i64;
-        let mut y_dir = 0usize;
-        for i in 0..8 {
-            if cost[i] > best_cost {
-                best_cost = cost[i];
-                y_dir = i;
-            }
-        }
-        let var = ((best_cost - cost[(y_dir + 4) & 7]) >> 10) as i32;
-        (y_dir, var)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// AVX2 CDEF interior filtering: identical arithmetic to the scalar
-    /// interior path in `cdef_filter`.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn cdef_filter_avx2(
-        orig_plane: &[u16],
-        out_plane: &mut [u16],
-        x0: usize,
-        y0: usize,
-        w: usize,
-        h: usize,
-        stride: usize,
-        taps: &[(i32, i32, i32, i32); 12],
-    ) {
-        use std::arch::x86_64::*;
-        let zero = _mm256_setzero_si256();
-        let one = _mm256_set1_epi32(1);
-        for i in 0..h {
-            let mut j = 0usize;
-            while j + 8 <= w {
-                let base = (y0 + i) * stride + x0 + j;
-                let xv = _mm256_cvtepu16_epi32(_mm_loadu_si128(
-                    orig_plane.as_ptr().add(base) as *const __m128i,
-                ));
-                let mut acc = zero;
-                let mut mn = xv;
-                let mut mx = xv;
-                for &(off, tap, thr, adj) in taps.iter() {
-                    let pv = _mm256_cvtepu16_epi32(_mm_loadu_si128(
-                        orig_plane.as_ptr().add((base as i32 + off) as usize) as *const __m128i,
-                    ));
-                    mn = _mm256_min_epi32(mn, pv);
-                    mx = _mm256_max_epi32(mx, pv);
-                    if thr == 0 {
-                        continue;
-                    }
-                    let diff = _mm256_sub_epi32(pv, xv);
-                    let a = _mm256_abs_epi32(diff);
-                    let lim0 = _mm256_sub_epi32(
-                        _mm256_set1_epi32(thr),
-                        _mm256_srav_epi32(a, _mm256_set1_epi32(adj)),
-                    );
-                    let lim = _mm256_min_epi32(_mm256_max_epi32(lim0, zero), a);
-                    let signed = _mm256_sign_epi32(lim, diff);
-                    acc = _mm256_add_epi32(
-                        acc,
-                        _mm256_mullo_epi32(signed, _mm256_set1_epi32(tap)),
-                    );
+                let (primary, secondary) = ((strengths.0 as i32) << depth_shift, (strengths.1 as i32) << depth_shift);
+                // The direction is found in luma, for all planes.
+                let direct = plane == 0
+                    && (primary != 0 || (planes > 1 && self.hdr.cdef_uv_pri_strength[index] != 0));
+                if primary == 0 && secondary == 0 && !direct {
+                    continue;
                 }
-                let neg01 = _mm256_and_si256(_mm256_srai_epi32(acc, 31), one);
-                let t1 = _mm256_add_epi32(_mm256_sub_epi32(acc, neg01), _mm256_set1_epi32(8));
-                let v = _mm256_add_epi32(xv, _mm256_srai_epi32(t1, 4));
-                let v = _mm256_min_epi32(_mm256_max_epi32(v, mn), mx);
-                let packed = _mm256_packus_epi32(v, zero);
-                let packed = _mm256_permute4x64_epi64(packed, 0xd8);
-                _mm_storeu_si128(
-                    out_plane.as_mut_ptr().add(base) as *mut __m128i,
-                    _mm256_castsi256_si128(packed),
-                );
-                j += 8;
-            }
-            while j < w {
-                let base = (y0 + i) * stride + x0 + j;
-                let x = orig_plane[base] as i32;
-                let mut sum = 0i32;
-                let mut max = x;
-                let mut min = x;
-                for &(off, tap, thr, adj) in taps.iter() {
-                    let p = orig_plane[(base as i32 + off) as usize] as i32;
-                    sum += tap * cdef_constrain_adj(p - x, thr, adj);
-                    if p > max {
-                        max = p;
+                // Copy the blocks with what is around them.
+                let (from, to) = (x0 - BORDER * (unit > 0) as usize, x0 + w + BORDER * (end < self.mi_cols) as usize);
+                for y in 0..h + 2 * BORDER {
+                    let line = &mut copy[y * STRIDE..][..STRIDE];
+                    let source = if y < BORDER {
+                        (row > 0).then(|| &above[plane][y * stride..])
+                    } else {
+                        let y = y0 + y - BORDER;
+                        (y < self.mi_rows * MI_SIZE >> suby).then(|| &self.planes[plane][y * stride..])
+                    };
+                    line[..w + 2 * BORDER].fill(MISSING);
+                    let Some(source) = source else { continue };
+                    let line = &mut line[BORDER - (x0 - from)..];
+                    for (to, &v) in line.iter_mut().zip(&source[from..to]) {
+                        *to = v as i16;
                     }
-                    if p < min {
-                        min = p;
+                    if unit > 0 && (BORDER..h + BORDER).contains(&y) {
+                        line[..BORDER].copy_from_slice(&left[y - BORDER].map(|v| v as i16));
                     }
                 }
-                let v = x + ((8 + sum - (sum < 0) as i32) >> 4);
-                out_plane[base] = clip3(min, max, v) as u16;
-                j += 1;
-            }
-        }
-    }
-
-    fn cdef_filter(
-        &mut self,
-        plane: usize,
-        r: usize,
-        c: usize,
-        pri_str: i32,
-        sec_str: i32,
-        damping: i32,
-        dir: usize,
-        orig: &Planes,
-    ) {
-        if pri_str == 0 && sec_str == 0 {
-            return;
-        }
-        let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
-        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
-        let x0 = (c * MI_SIZE) >> subx;
-        let y0 = (r * MI_SIZE) >> suby;
-        let w = 8 >> subx;
-        let h = 8 >> suby;
-        let stride = self.plane_stride(plane);
-        let coeff_shift = (self.bit_depth() - 8) as i32;
-        let pri_adj = if pri_str == 0 {
-            0
-        } else {
-            (damping - floor_log2(pri_str as u32) as i32).max(0)
-        };
-        let sec_adj = if sec_str == 0 {
-            0
-        } else {
-            (damping - floor_log2(sec_str as u32) as i32).max(0)
-        };
-        let tap_set = ((pri_str >> coeff_shift) & 1) as usize;
-        let pri_taps = CDEF_PRI_TAPS[tap_set];
-        let sec_taps = CDEF_SEC_TAPS[tap_set];
-        // Interior blocks: every tap sample is available, so the per-tap
-        // bounds checks can be skipped.
-        let plane_w = (self.mi_cols * MI_SIZE) >> subx;
-        let plane_h = (self.mi_rows * MI_SIZE) >> suby;
-        if x0 >= 2 && y0 >= 2 && x0 + w + 1 < plane_w && y0 + h + 1 < plane_h {
-            let mut taps = [(0i32, 0i32, 0i32, 0i32); 12];
-            let mut ti = 0;
-            for k in 0..2usize {
-                for sign in [-1i32, 1i32] {
-                    let dd = CDEF_DIRECTIONS[dir][k];
-                    taps[ti] = (
-                        sign * dd[0] * stride as i32 + sign * dd[1],
-                        pri_taps[k],
-                        pri_str,
-                        pri_adj,
-                    );
-                    ti += 1;
-                    for dir_off in [-2i32, 2i32] {
-                        let d = ((dir as i32 + dir_off) & 7) as usize;
-                        let dd = CDEF_DIRECTIONS[d][k];
-                        taps[ti] = (
-                            sign * dd[0] * stride as i32 + sign * dd[1],
-                            sec_taps[k],
-                            sec_str,
-                            sec_adj,
-                        );
-                        ti += 1;
+                for i in (0..8).filter(|i| coded >> i & 1 != 0) {
+                    let at = i * (8 >> subx);
+                    if direct {
+                        cdef::direction(&copy, ORIGIN + at, depth_shift, &mut blocks[i]);
                     }
+                    let (direction, variance) = blocks[i];
+                    let strength = if plane == 0 {
+                        // The primary strength of luma follows the variance.
+                        let level = if variance >> 6 != 0 { (variance >> 6).ilog2().min(12) as i32 } else { 0 };
+                        let adjusted = if variance != 0 { (primary * (4 + level) + 8) >> 4 } else { 0 };
+                        let direction = if primary == 0 { 0 } else { direction };
+                        Strength { primary: adjusted, secondary, damping, direction, depth_shift }
+                    } else {
+                        let direction = if primary == 0 { 0 } else { CDEF_UV_DIR[subx][suby][direction] };
+                        Strength { primary, secondary, damping: damping - 1, direction, depth_shift }
+                    };
+                    let to = &mut self.planes[plane][y0 * stride + x0 + at..];
+                    cdef::filter(&copy, ORIGIN + at, 8 >> subx, h, strength, to, stride);
                 }
-            }
-            #[cfg(target_arch = "x86_64")]
-            let use_avx2_cdef = is_x86_feature_detected!("avx2");
-            #[cfg(not(target_arch = "x86_64"))]
-            let use_avx2_cdef = false;
-            if use_avx2_cdef {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    Self::cdef_filter_avx2(
-                        &orig[plane],
-                        &mut self.planes[plane],
-                        x0,
-                        y0,
-                        w,
-                        h,
-                        stride,
-                        &taps,
-                    );
-                }
-                return;
-            }
-            // Row by row, so that each tap is a plain loop over samples. A
-            // tap of strength 0 adds nothing, and cannot matter to the final
-            // clip either: the sum never leaves the range of the other taps.
-            for i in 0..h {
-                let base = (y0 + i) * stride + x0;
-                let mut x = [0i32; 8];
-                for (x, &v) in x[..w].iter_mut().zip(&orig[plane][base..]) {
-                    *x = v as i32;
-                }
-                let (mut sum, mut min, mut max) = ([0i32; 8], x, x);
-                for &(off, tap, threshold, adj) in taps.iter().filter(|tap| tap.2 != 0) {
-                    let from = (base as i32 + off) as usize;
-                    let source = &orig[plane][from..from + w];
-                    for j in 0..w {
-                        let p = source[j] as i32;
-                        let diff = p - x[j];
-                        let size = diff.abs();
-                        let limited = size.min((threshold - (size >> adj)).max(0));
-                        sum[j] += tap * if diff < 0 { -limited } else { limited };
-                        min[j] = min[j].min(p);
-                        max[j] = max[j].max(p);
-                    }
-                }
-                let out = &mut self.planes[plane][base..base + w];
-                for j in 0..w {
-                    let v = x[j] + ((8 + sum[j] - (sum[j] < 0) as i32) >> 4);
-                    out[j] = v.clamp(min[j], max[j]) as u16;
-                }
-            }
-            return;
-        }
-        for i in 0..h {
-            for j in 0..w {
-                let x = orig[plane][(y0 + i) * stride + x0 + j] as i32;
-                let mut sum = 0i32;
-                let mut max = x;
-                let mut min = x;
-                for k in 0..2usize {
-                    for sign in [-1i32, 1i32] {
-                        let (p, available) = cdef_get_at(
-                            orig, plane, x0, y0, i, j, dir, k, sign, subx, suby,
-                            self.mi_cols, self.mi_rows, stride,
-                        );
-                        if available {
-                            sum += pri_taps[k] * cdef_constrain_adj(p - x, pri_str, pri_adj);
-                            max = max.max(p);
-                            min = min.min(p);
-                        }
-                        for dir_off in [-2i32, 2i32] {
-                            let d = ((dir as i32 + dir_off) & 7) as usize;
-                            let (s, available) = cdef_get_at(
-                                orig, plane, x0, y0, i, j, d, k, sign, subx, suby,
-                                self.mi_cols, self.mi_rows, stride,
-                            );
-                            if available {
-                                sum += sec_taps[k] * cdef_constrain_adj(s - x, sec_str, sec_adj);
-                                max = max.max(s);
-                                min = min.min(s);
-                            }
-                        }
-                    }
-                }
-                let v = x + ((8 + sum - (sum < 0) as i32) >> 4);
-                self.planes[plane][(y0 + i) * stride + x0 + j] = clip3(min, max, v) as u16;
             }
         }
     }
@@ -8295,73 +7999,11 @@ fn filter4_clamp(value: i32, bd_shift: i32) -> i32 {
     clip3(-(1 << (bd - 1)), (1 << (bd - 1)) - 1, value)
 }
 
-/// `constrain()` from section 7.15.3 with precomputed damping adjustment.
-#[inline]
-fn cdef_constrain_adj(diff: i32, threshold: i32, damping_adj: i32) -> i32 {
-    if threshold == 0 {
-        return 0;
-    }
-    let sign = if diff < 0 { -1 } else { 1 };
-    sign * clip3(0, diff.abs(), threshold - (diff.abs() >> damping_adj))
-}
-
-/// `cdef_get_at()` from section 7.15.3.
-#[allow(clippy::too_many_arguments)]
-fn cdef_get_at(
-    orig: &Planes,
-    plane: usize,
-    x0: usize,
-    y0: usize,
-    i: usize,
-    j: usize,
-    dir: usize,
-    k: usize,
-    sign: i32,
-    subx: usize,
-    suby: usize,
-    mi_cols: usize,
-    mi_rows: usize,
-    stride: usize,
-) -> (i32, bool) {
-    let dir_table = CDEF_DIRECTIONS[dir][k];
-    let dy = dir_table[0];
-    let dx = dir_table[1];
-    let y = y0 as i32 + i as i32 + sign * dy;
-    let x = x0 as i32 + j as i32 + sign * dx;
-    if y < 0 || x < 0 {
-        return (0, false);
-    }
-    let candidate_r = ((y as usize) << suby) >> MI_SIZE_LOG2;
-    let candidate_c = ((x as usize) << subx) >> MI_SIZE_LOG2;
-    if candidate_c < mi_cols && candidate_r < mi_rows {
-        (orig[plane][y as usize * stride + x as usize] as i32, true)
-    } else {
-        (0, false)
-    }
-}
-
-/// `Cdef_Pri_Taps` (section 7.15.3).
-const CDEF_PRI_TAPS: [[i32; 2]; 2] = [[4, 2], [3, 3]];
-/// `Cdef_Sec_Taps` (section 7.15.3).
-const CDEF_SEC_TAPS: [[i32; 2]; 2] = [[2, 1], [2, 1]];
-/// `Cdef_Directions` (section 7.15.3): `[dir][k][dy, dx]`.
-const CDEF_DIRECTIONS: [[[i32; 2]; 2]; 8] = [
-    [[-1, 1], [-2, 2]],
-    [[0, 1], [-1, 2]],
-    [[0, 1], [0, 2]],
-    [[0, 1], [1, 2]],
-    [[1, 1], [2, 2]],
-    [[1, 0], [2, 1]],
-    [[1, 0], [2, 0]],
-    [[1, 0], [2, -1]],
-];
 /// `Cdef_Uv_Dir` (section 7.15.1): `[subx][suby][yDir]`.
 const CDEF_UV_DIR: [[[usize; 8]; 2]; 2] = [
     [[0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 2, 2, 3, 4, 6, 0]],
     [[7, 0, 2, 4, 5, 6, 6, 6], [0, 1, 2, 3, 4, 5, 6, 7]],
 ];
-/// `Div_Table` (section 7.15.2).
-const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
 
 fn is_tx_type_in_set(tx_set: usize, tx_type: usize, is_inter: bool) -> bool {
     if is_inter {

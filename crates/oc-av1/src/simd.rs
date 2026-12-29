@@ -127,6 +127,63 @@ mod imp {
         }
 
         #[inline(always)]
+        pub fn load_halves(lo: &[i16; 4], hi: &[i16; 4]) -> Self {
+            Self(unsafe { vcombine_s16(vld1_s16(lo.as_ptr()), vld1_s16(hi.as_ptr())) })
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(unsafe { vaddq_s16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            Self(unsafe { vsubq_s16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn abs(self) -> Self {
+            Self(unsafe { vabsq_s16(self.0) })
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(unsafe { vminq_s16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(unsafe { vmaxq_s16(self.0, o.0) })
+        }
+
+        /// Zero in the lanes that equal those of `o`.
+        #[inline(always)]
+        pub fn zero_if(self, o: Self) -> Self {
+            Self(unsafe { vbicq_s16(self.0, vreinterpretq_s16_u16(vceqq_s16(self.0, o.0))) })
+        }
+
+        /// `-self` in the lanes where `sign` is negative.
+        #[inline(always)]
+        pub fn negate_if(self, sign: Self) -> Self {
+            unsafe {
+                let mask = vshrq_n_s16::<15>(sign.0);
+                Self(vsubq_s16(veorq_s16(self.0, mask), mask))
+            }
+        }
+
+        /// The sums of neighbouring lanes, then zeros.
+        #[inline(always)]
+        pub fn pair_sums(self) -> Self {
+            Self(unsafe { vpaddq_s16(self.0, vdupq_n_s16(0)) })
+        }
+
+        /// The sum of the first four lanes.
+        #[inline(always)]
+        pub fn sum4(self) -> i16 {
+            unsafe { vaddv_s16(vget_low_s16(self.0)) }
+        }
+
+        #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { vdupq_n_s16(v) })
         }
@@ -239,6 +296,71 @@ mod imp {
         }
 
         #[inline(always)]
+        pub fn load_halves(lo: &[i16; 4], hi: &[i16; 4]) -> Self {
+            unsafe {
+                let lo = _mm_loadl_epi64(lo.as_ptr() as *const _);
+                Self(_mm_unpacklo_epi64(lo, _mm_loadl_epi64(hi.as_ptr() as *const _)))
+            }
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(unsafe { _mm_add_epi16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            Self(unsafe { _mm_sub_epi16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn abs(self) -> Self {
+            Self(unsafe { _mm_max_epi16(self.0, _mm_sub_epi16(_mm_setzero_si128(), self.0)) })
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(unsafe { _mm_min_epi16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(unsafe { _mm_max_epi16(self.0, o.0) })
+        }
+
+        /// Zero in the lanes that equal those of `o`.
+        #[inline(always)]
+        pub fn zero_if(self, o: Self) -> Self {
+            Self(unsafe { _mm_andnot_si128(_mm_cmpeq_epi16(self.0, o.0), self.0) })
+        }
+
+        /// `-self` in the lanes where `sign` is negative.
+        #[inline(always)]
+        pub fn negate_if(self, sign: Self) -> Self {
+            unsafe {
+                let mask = _mm_srai_epi16::<15>(sign.0);
+                Self(_mm_sub_epi16(_mm_xor_si128(self.0, mask), mask))
+            }
+        }
+
+        /// The sums of neighbouring lanes, then zeros.
+        #[inline(always)]
+        pub fn pair_sums(self) -> Self {
+            unsafe {
+                let sums = _mm_madd_epi16(self.0, _mm_set1_epi16(1));
+                Self(_mm_packs_epi32(sums, _mm_setzero_si128()))
+            }
+        }
+
+        /// The sum of the first four lanes.
+        #[inline(always)]
+        pub fn sum4(self) -> i16 {
+            let mut lanes = [0; 8];
+            self.store(&mut lanes);
+            lanes[0] + lanes[1] + lanes[2] + lanes[3]
+        }
+
+        #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { _mm_set1_epi16(v) })
         }
@@ -346,6 +468,60 @@ mod imp {
         #[inline(always)]
         pub fn store_u16(self, d: &mut [u16; 8]) {
             *d = self.0.map(|v| v as u16);
+        }
+
+        #[inline(always)]
+        pub fn load_halves(lo: &[i16; 4], hi: &[i16; 4]) -> Self {
+            Self(from_fn(|i| if i < 4 { lo[i] } else { hi[i - 4] }))
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_add(o.0[i])))
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_sub(o.0[i])))
+        }
+
+        #[inline(always)]
+        pub fn abs(self) -> Self {
+            Self(self.0.map(i16::wrapping_abs))
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].min(o.0[i])))
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].max(o.0[i])))
+        }
+
+        /// Zero in the lanes that equal those of `o`.
+        #[inline(always)]
+        pub fn zero_if(self, o: Self) -> Self {
+            Self(from_fn(|i| if self.0[i] == o.0[i] { 0 } else { self.0[i] }))
+        }
+
+        /// `-self` in the lanes where `sign` is negative.
+        #[inline(always)]
+        pub fn negate_if(self, sign: Self) -> Self {
+            Self(from_fn(|i| if sign.0[i] < 0 { self.0[i].wrapping_neg() } else { self.0[i] }))
+        }
+
+        /// The sums of neighbouring lanes, then zeros.
+        #[inline(always)]
+        pub fn pair_sums(self) -> Self {
+            Self(from_fn(|i| if i < 4 { self.0[2 * i].wrapping_add(self.0[2 * i + 1]) } else { 0 }))
+        }
+
+        /// The sum of the first four lanes.
+        #[inline(always)]
+        pub fn sum4(self) -> i16 {
+            self.0[..4].iter().sum()
         }
 
         #[inline(always)]

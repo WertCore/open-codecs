@@ -67,7 +67,7 @@ enum Output {
 }
 
 impl TileDecoder<'_> {
-    fn subsampling(&self, plane: usize) -> (usize, usize) {
+    pub(super) fn subsampling(&self, plane: usize) -> (usize, usize) {
         if plane == 0 {
             (0, 0)
         } else {
