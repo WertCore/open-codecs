@@ -138,16 +138,22 @@ fn filter(s: &mut [I16x8; 16], edge: Edge, luma: bool, depth_shift: u32) -> usiz
     if !flat.any() {
         return changed;
     }
-    // Wide filter process (section 7.14.6.4).
-    let sum = |v: [I16x8; 8]| {
-        let sum = v.into_iter().fold(I16x8::splat(4), I16x8::add);
-        sum.shr_unsigned::<3>()
+    // Wide filter process (section 7.14.6.4): sums, each from the one before
+    // by adding two samples and taking two away.
+    let start = |v: [I16x8; 8]| v.into_iter().fold(I16x8::splat(4), I16x8::add);
+    let next = |sum: I16x8, more: [I16x8; 2], less: [I16x8; 2]| {
+        sum.add(more[0]).add(more[1]).sub(less[0]).sub(less[1])
     };
     if !luma {
-        s[6] = sum([p2, p2, p2, p1, p1, p0, p0, q0]).select(s[6], flat);
-        s[7] = sum([p2, p1, p1, p0, p0, q0, q0, q1]).select(s[7], flat);
-        s[8] = sum([p1, p0, p0, q0, q0, q1, q1, q2]).select(s[8], flat);
-        s[9] = sum([p0, q0, q0, q1, q1, q2, q2, q2]).select(s[9], flat);
+        let mut put = |i: usize, sum: I16x8| s[i] = sum.shr_unsigned::<3>().select(s[i], flat);
+        let sum = start([p2, p2, p2, p1, p1, p0, p0, q0]);
+        put(6, sum);
+        let sum = next(sum, [q0, q1], [p2, p2]);
+        put(7, sum);
+        let sum = next(sum, [q1, q2], [p2, p1]);
+        put(8, sum);
+        let sum = next(sum, [q2, q2], [p1, p0]);
+        put(9, sum);
         return changed;
     }
     let mut flattest = I16x8::splat(0);
@@ -161,17 +167,25 @@ fn filter(s: &mut [I16x8; 16], edge: Edge, luma: bool, depth_shift: u32) -> usiz
     let shorter = flat.and_not(flattest);
     if shorter.any() {
         changed = 3;
-        s[5] = sum([p3, p3, p3, p2, p2, p1, p0, q0]).select(p2, shorter);
-        s[6] = sum([p3, p3, p2, p1, p1, p0, q0, q1]).select(s[6], shorter);
-        s[7] = sum([p3, p2, p1, p0, p0, q0, q1, q2]).select(s[7], shorter);
-        s[8] = sum([p2, p1, p0, q0, q0, q1, q2, q3]).select(s[8], shorter);
-        s[9] = sum([p1, p0, q0, q1, q1, q2, q3, q3]).select(s[9], shorter);
-        s[10] = sum([p0, q0, q1, q2, q2, q3, q3, q3]).select(q2, shorter);
+        let mut put = |i: usize, sum: I16x8| {
+            s[i] = sum.shr_unsigned::<3>().select(s[i], shorter);
+        };
+        let sum = start([p3, p3, p3, p2, p2, p1, p0, q0]);
+        put(5, sum);
+        let sum = next(sum, [p1, q1], [p3, p2]);
+        put(6, sum);
+        let sum = next(sum, [p0, q2], [p3, p1]);
+        put(7, sum);
+        let sum = next(sum, [q0, q3], [p3, p0]);
+        put(8, sum);
+        let sum = next(sum, [q1, q3], [p2, q0]);
+        put(9, sum);
+        let sum = next(sum, [q2, q3], [p1, q1]);
+        put(10, sum);
     }
     if flattest.any() {
         changed = 6;
-        // Thirteen taps of 1 with 2 for the middle three. The first ones move
-        // along with the output. Where narrower filters apply as well, `s`
+        // Thirteen taps of 1 with 2 for the middle three. Where narrower filters apply as well, `s`
         // holds their output, so the input is what it was before.
         let v = |i: usize| {
             let i = i.clamp(1, 14);
@@ -183,13 +197,17 @@ fn filter(s: &mut [I16x8; 16], edge: Edge, luma: bool, depth_shift: u32) -> usiz
                 _ => original[i],
             }
         };
-        let mut run = I16x8::splat(8).add(v(1).times3()).add(v(1).times3());
-        run = (2..=8).fold(run, |run, i| run.add(v(i)));
+        let mut sum = I16x8::splat(8).mul_add(v(1), 7);
+        for i in [2, 2, 3, 3, 4, 5, 6, 7, 8] {
+            sum = sum.add(v(i));
+        }
         for i in 2..=13 {
-            // `run` covers `i - 6..=i + 6`.
-            let middle = v(i - 1).add(v(i)).add(v(i + 1));
-            s[i] = run.add(middle).shr_unsigned::<4>().select(s[i], flattest);
-            run = run.sub(v(i.saturating_sub(6))).add(v(i + 7));
+            s[i] = sum.shr_unsigned::<4>().select(s[i], flattest);
+            sum = next(
+                sum,
+                [v(i + 7), v(i + 2)],
+                [v(i.saturating_sub(6)), v(i - 1)],
+            );
         }
     }
     changed
@@ -474,6 +492,7 @@ fn columns_of_words<P: Pixel>(
 ) {
     let cells = rows[0].len();
     let (a, b) = (rows[0], &rows[1][..cells]);
+    let mut samples = ViewMut::new(samples, stride, stride, 8);
     for cell in 1..cells {
         let edges = [a[cell], b[cell]];
         if edges == [0; 2] {
@@ -481,34 +500,39 @@ fn columns_of_words<P: Pixel>(
         }
         let edge = Edge::new(edges, limits);
         let x = cell * 4;
-        let mut s = [I16x8::splat(0); 16];
         let wide = luma && edge.class == 3;
-        let tiles: &[usize] = if wide { &[0, 8] } else { &[4] };
-        for &tile in tiles {
-            let mut v: [I16x8; 8] = std::array::from_fn(|r| {
-                let at = r * stride + x + tile - 8;
-                P::load(samples[at..at + 8].try_into().expect("eight samples"))
-            });
+        let reach = if wide { 8 } else { 4 };
+        assert!(x >= reach && x + reach <= stride);
+        // SAFETY, here and below: the columns are inside of the rows by the
+        // assertion, and there are eight rows.
+        let load = |samples: &ViewMut<P>, from: usize| {
+            let mut v = [I16x8::splat(0); 8];
+            for (r, v) in v.iter_mut().enumerate() {
+                *v = P::load(unsafe { samples.get(r, from) });
+            }
             I16x8::transpose(&mut v);
-            s[tile..tile + 8].copy_from_slice(&v);
+            v
+        };
+        let mut s = [I16x8::splat(0); 16];
+        if wide {
+            s[..8].copy_from_slice(&load(&samples, x - 8));
+            s[8..].copy_from_slice(&load(&samples, x));
+        } else {
+            s[4..12].copy_from_slice(&load(&samples, x - 4));
         }
         let changed = filter(&mut s, edge, luma, limits.depth_shift);
-        if changed == 0 {
-            continue;
-        }
-        let tiles: &[usize] = if changed > 3 { &[0, 8] } else { &[4] };
-        for &tile in tiles {
-            let mut v: [I16x8; 8] = s[tile..tile + 8].try_into().expect("eight columns");
+        let mut store = |v: &[I16x8], from: usize| {
+            let mut v: [I16x8; 8] = v.try_into().expect("eight columns");
             I16x8::transpose(&mut v);
             for (r, v) in v.into_iter().enumerate() {
-                let at = r * stride + x + tile - 8;
-                P::store(
-                    v,
-                    (&mut samples[at..at + 8])
-                        .try_into()
-                        .expect("eight samples"),
-                );
+                P::store(v, unsafe { samples.at(r, from) });
             }
+        };
+        if changed > 3 {
+            store(&s[..8], x - 8);
+            store(&s[8..], x);
+        } else if changed > 0 {
+            store(&s[4..12], x - 4);
         }
     }
 }
@@ -538,6 +562,9 @@ fn rows_body<P: Pixel>(
     if let Some(samples) = P::bytes(samples) {
         return rows_of_bytes(samples, stride, before, row, luma, limits);
     }
+    // At the bottom of the plane there may be only the four rows of the cells.
+    let height = (before + 8).min(samples.len() / stride);
+    let mut samples = ViewMut::new(samples, stride, stride, height);
     for (pair, edges) in row.chunks(2).enumerate() {
         // Planes are wide enough for an even number of cells.
         let edges = [edges[0], edges.get(1).copied().unwrap_or(0)];
@@ -545,20 +572,22 @@ fn rows_body<P: Pixel>(
             continue;
         }
         let edge = Edge::new(edges, limits);
-        let reach = if luma && edge.class == 3 { 7 } else { 4 };
+        let reach = match (luma, edge.class) {
+            (true, 3) => 7,
+            (true, _) => 4,
+            _ => 3,
+        };
+        let x = pair * 8;
+        assert!(reach <= before && before + reach <= height && x + 8 <= stride);
         let mut s = [I16x8::splat(0); 16];
-        let at = |i: usize| (before + i - 8) * stride + pair * 8;
-        for (i, v) in s.iter_mut().enumerate().take(8 + reach).skip(8 - reach) {
-            *v = P::load(samples[at(i)..at(i) + 8].try_into().expect("eight samples"));
+        for i in 8 - reach..8 + reach {
+            // SAFETY: the rows and columns are inside by the assertion.
+            s[i] = P::load(unsafe { samples.get(before + i - 8, x) });
         }
         let changed = filter(&mut s, edge, luma, limits.depth_shift);
-        for (i, &v) in s.iter().enumerate().take(8 + changed).skip(8 - changed) {
-            P::store(
-                v,
-                (&mut samples[at(i)..at(i) + 8])
-                    .try_into()
-                    .expect("eight samples"),
-            );
+        for i in 8 - changed..8 + changed {
+            // SAFETY: no more rows change than were read.
+            P::store(s[i], unsafe { samples.at(before + i - 8, x) });
         }
     }
 }

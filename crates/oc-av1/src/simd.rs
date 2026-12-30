@@ -178,25 +178,14 @@ pub trait Pixel: Lane + Send + Sync + 'static {
     fn put(v: i32) -> Self;
     /// The samples as bytes, if they are.
     fn bytes(s: &mut [Self]) -> Option<&mut [u8]>;
-    /// Copies samples of eight bits.
-    #[inline(always)]
-    fn to_bytes<const N: usize>(from: &[Self; N], to: &mut [u8; N]) {
-        for (to, from) in to.iter_mut().zip(from) {
-            *to = from.get() as u8;
-        }
-    }
+    fn from_bytes<const N: usize>(from: [u8; N], to: &mut [Self; N]);
     /// Stores lanes that are within the bit depth.
     fn store(v: I16x8, d: &mut [Self; 8]);
     /// Stores lanes clipped to 0 and `max`, the largest value of a sample.
     fn store_clipped(v: I16x8, max: i16, d: &mut [Self; 8]);
 
     /// Means, rounded up.
-    #[inline(always)]
-    fn means<const N: usize>(a: &[Self; N], b: &[Self; N], to: &mut [Self; N]) {
-        for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
-            *to = Self::put((a.get() + b.get() + 1) >> 1);
-        }
-    }
+    fn means<const N: usize>(a: &[Self; N], b: &[Self; N], to: &mut [Self; N]);
 
     /// Shifts lanes right by `n`, rounding, and stores them clipped.
     #[inline(always)]
@@ -225,6 +214,25 @@ impl Pixel for u16 {
     #[inline(always)]
     fn bytes(_: &mut [u16]) -> Option<&mut [u8]> {
         None
+    }
+
+    #[inline(always)]
+    fn from_bytes<const N: usize>(from: [u8; N], to: &mut [u16; N]) {
+        *to = from.map(u16::from);
+    }
+
+    #[inline(always)]
+    fn means<const N: usize>(a: &[u16; N], b: &[u16; N], to: &mut [u16; N]) {
+        let mut at = 0;
+        while at + 8 <= N {
+            let mean = I16x8::load_u16(part(a, at)).mean(I16x8::load_u16(part(b, at)));
+            mean.store_u16(part_mut(to, at));
+            at += 8;
+        }
+        while at < N {
+            to[at] = (a[at] + b[at] + 1) >> 1;
+            at += 1;
+        }
     }
 
     #[inline(always)]
@@ -268,8 +276,8 @@ impl Pixel for u8 {
     }
 
     #[inline(always)]
-    fn to_bytes<const N: usize>(from: &[u8; N], to: &mut [u8; N]) {
-        *to = *from;
+    fn from_bytes<const N: usize>(from: [u8; N], to: &mut [u8; N]) {
+        *to = from;
     }
 
     #[inline(always)]
@@ -392,21 +400,6 @@ mod imp {
             Self(unsafe { vmaxq_s16(self.0, o.0) })
         }
 
-        /// Zero in the lanes that equal those of `o`.
-        #[inline(always)]
-        pub fn zero_if(self, o: Self) -> Self {
-            Self(unsafe { vbicq_s16(self.0, vreinterpretq_s16_u16(vceqq_s16(self.0, o.0))) })
-        }
-
-        /// `-self` in the lanes where `sign` is negative.
-        #[inline(always)]
-        pub fn negate_if(self, sign: Self) -> Self {
-            unsafe {
-                let mask = vshrq_n_s16::<15>(sign.0);
-                Self(vsubq_s16(veorq_s16(self.0, mask), mask))
-            }
-        }
-
         #[inline(always)]
         pub fn from_i32(s: &[i32; 8]) -> Self {
             unsafe {
@@ -524,6 +517,26 @@ mod imp {
                 );
                 let sum = vmulq_s32(lo, vld1q_s32(weights.as_ptr()));
                 vaddvq_s32(vmlaq_s32(sum, hi, vld1q_s32(weights.as_ptr().add(4))))
+            }
+        }
+
+        /// `(self + o + 1) >> 1`, for lanes of up to 16383.
+        #[inline(always)]
+        pub fn mean(self, o: Self) -> Self {
+            Self(unsafe { vrhaddq_s16(self.0, o.0) })
+        }
+
+        /// `sum` plus `min(|self - o|, max(limit - (|self - o| >> n), 0))` with
+        /// the sign of `self - o`.
+        #[inline(always)]
+        pub fn add_constrained(self, sum: Self, o: Self, limit: Self, n: u32) -> Self {
+            unsafe {
+                let size = vreinterpretq_u16_s16(vabdq_s16(self.0, o.0));
+                let shifted = vshlq_u16(size, vdupq_n_s16(-(n as i16)));
+                let limited = vqsubq_u16(vreinterpretq_u16_s16(limit.0), shifted);
+                let limited = Self(vreinterpretq_s16_u16(vminq_u16(size, limited)));
+                let less = Self(vreinterpretq_s16_u16(vcltq_s16(self.0, o.0)));
+                sum.add(Self(vnegq_s16(limited.0)).select(limited, less))
             }
         }
 
@@ -689,6 +702,22 @@ mod imp {
                     _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
                 }
             }
+        }
+
+        /// The first eight bytes.
+        #[inline(always)]
+        pub fn low(self) -> [u8; 8] {
+            let mut out = [0; 8];
+            self.store_low(&mut out);
+            out
+        }
+
+        /// The last eight bytes.
+        #[inline(always)]
+        pub fn high(self) -> [u8; 8] {
+            let mut out = [0; 8];
+            self.store_high(&mut out);
+            out
         }
 
         /// Stores the first eight bytes.
@@ -1212,12 +1241,6 @@ mod imp {
             Self(unsafe { _mm_max_epi16(self.0, o.0) })
         }
 
-        /// Zero in the lanes that equal those of `o`.
-        #[inline(always)]
-        pub fn zero_if(self, o: Self) -> Self {
-            Self(unsafe { _mm_andnot_si128(_mm_cmpeq_epi16(self.0, o.0), self.0) })
-        }
-
         /// `-self` in the lanes where `sign` is negative.
         #[inline(always)]
         pub fn negate_if(self, sign: Self) -> Self {
@@ -1335,6 +1358,22 @@ mod imp {
                 .zip(weights)
                 .map(|(&v, w)| v as i32 * v as i32 * w)
                 .sum()
+        }
+
+        /// `(self + o + 1) >> 1`, for lanes of up to 16383.
+        #[inline(always)]
+        pub fn mean(self, o: Self) -> Self {
+            Self(unsafe { _mm_avg_epu16(self.0, o.0) })
+        }
+
+        /// `sum` plus `min(|self - o|, max(limit - (|self - o| >> n), 0))` with
+        /// the sign of `self - o`.
+        #[inline(always)]
+        pub fn add_constrained(self, sum: Self, o: Self, limit: Self, n: u32) -> Self {
+            let difference = self.sub(o);
+            let size = difference.abs();
+            let limited = size.min(limit.sub(size.shr(n)).max(Self::splat(0)));
+            sum.add(limited.negate_if(difference))
         }
 
         /// Four lanes of each value.
@@ -1492,6 +1531,22 @@ mod imp {
                 0 => Self::narrow(v),
                 _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
             }
+        }
+
+        /// The first eight bytes.
+        #[inline(always)]
+        pub fn low(self) -> [u8; 8] {
+            let mut out = [0; 8];
+            self.store_low(&mut out);
+            out
+        }
+
+        /// The last eight bytes.
+        #[inline(always)]
+        pub fn high(self) -> [u8; 8] {
+            let mut out = [0; 8];
+            self.store_high(&mut out);
+            out
         }
 
         /// Stores the first eight bytes.
@@ -1993,12 +2048,6 @@ mod imp {
             Self(from_fn(|i| self.0[i].max(o.0[i])))
         }
 
-        /// Zero in the lanes that equal those of `o`.
-        #[inline(always)]
-        pub fn zero_if(self, o: Self) -> Self {
-            Self(from_fn(|i| if self.0[i] == o.0[i] { 0 } else { self.0[i] }))
-        }
-
         /// `-self` in the lanes where `sign` is negative.
         #[inline(always)]
         pub fn negate_if(self, sign: Self) -> Self {
@@ -2083,6 +2132,22 @@ mod imp {
                 .zip(weights)
                 .map(|(&v, w)| v as i32 * v as i32 * w)
                 .sum()
+        }
+
+        /// `(self + o + 1) >> 1`, for lanes of up to 16383.
+        #[inline(always)]
+        pub fn mean(self, o: Self) -> Self {
+            Self(from_fn(|i| (self.0[i] + o.0[i] + 1) >> 1))
+        }
+
+        /// `sum` plus `min(|self - o|, max(limit - (|self - o| >> n), 0))` with
+        /// the sign of `self - o`.
+        #[inline(always)]
+        pub fn add_constrained(self, sum: Self, o: Self, limit: Self, n: u32) -> Self {
+            let difference = self.sub(o);
+            let size = difference.abs();
+            let limited = size.min(limit.sub(size.shr(n)).max(Self::splat(0)));
+            sum.add(limited.negate_if(difference))
         }
 
         /// Four lanes of each value.
@@ -2226,6 +2291,22 @@ mod imp {
                 0 => Self::narrow(v),
                 _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
             }
+        }
+
+        /// The first eight bytes.
+        #[inline(always)]
+        pub fn low(self) -> [u8; 8] {
+            let mut out = [0; 8];
+            self.store_low(&mut out);
+            out
+        }
+
+        /// The last eight bytes.
+        #[inline(always)]
+        pub fn high(self) -> [u8; 8] {
+            let mut out = [0; 8];
+            self.store_high(&mut out);
+            out
         }
 
         /// Stores the first eight bytes.
