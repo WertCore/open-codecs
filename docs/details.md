@@ -70,21 +70,44 @@ That run was made with an equivalent script at one thread and at several, on an
 aarch64 build and on an x86_64 one under Rosetta, which has no AVX2; the
 PowerShell script has not been run yet.
 
-Speed of the HEVC decoder next to FFmpeg 9.1 on an Apple M2, with the lowest of
-ten runs each. Other programs were busy at the time, so the CPU cycles are more
-telling than seconds would be; lower is better:
+Speed of the HEVC decoder next to FFmpeg 9.1 on an Apple M2. Lower is better.
+FFmpeg writes to its null output, and ours hands over its frames without
+converting them (`decode_frame`):
 
-| 1080p clip | Threads | Cycles, ours / FFmpeg | Peak memory, ours / FFmpeg |
-|---|---|---|---|
-| 7.6 MB, 60 frames | 1 | 1.62 G / 1.68 G | 40 MB / 41 MB |
-| 7.6 MB, 60 frames | 8 | 2.12 G / 2.01 G | 78 MB / 79 MB |
-| 2.2 MB, 90 frames | 1 | 2.09 G / 1.54 G | 33 MB / 39 MB |
-| 2.2 MB, 90 frames | 8 | 3.36 G / 2.30 G | 85 MB / 87 MB |
+| Clip | Frames, size | CPU cycles, 1 thread | Time, 1 thread | CPU cycles, 8 threads | Time, 8 threads |
+|---|---|---|---|---|---|
+| 1080p, x265 CRF 25 | 360, 8.9 MB | 5.17 G / 5.46 G | 1.52 s / 1.60 s | 7.37 G / 7.44 G | 0.47 s / 0.52 s |
+| 1080p, x265 CRF 36 | 720, 2.0 MB | 5.18 G / 5.88 G | 1.65 s / 1.76 s | 8.27 G / 8.74 G | 0.62 s / 0.70 s |
+| 1080p, x265 at 30 Mbit/s | 240, 30.3 MB | 4.64 G / 6.29 G | 1.45 s / 1.88 s | 5.51 G / 7.22 G | 0.34 s / 0.50 s |
+| 1080p, intra only | 240, 14.5 MB | 6.05 G / 6.45 G | 1.89 s / 1.97 s | 7.45 G / 7.84 G | 0.46 s / 0.55 s |
+| 1080p, Main 10 | 360, 5.3 MB | 5.37 G / 17.18 G | 1.58 s / 5.05 s | 8.29 G / 21.61 G | 0.60 s / 1.53 s |
+| 720p, x265 CRF 28 | 1080, 3.2 MB | 4.23 G / 4.47 G | 1.27 s / 1.34 s | 6.43 G / 6.28 G | 0.59 s / 0.64 s |
+| `AMP_D_Hisilicon`, 1080p | 400, 2.9 MB | 4.84 G / 5.27 G | 1.52 s / 1.70 s | 7.08 G / 7.08 G | 0.46 s / 0.55 s |
+| `PICSIZE_A_Bossen_1`, 1056x8440 | 40, 1.7 MB | 2.69 G / 2.74 G | 0.79 s / 0.80 s | 3.02 G / 3.00 G | 0.48 s / 0.54 s |
 
-So it is level with FFmpeg at high bitrates and still behind at low ones, where
-interpolation dominates. Tiled pictures are behind too, by about 1.5 times on
-`PICSIZE_A_Bossen_1`, and take twice the memory with eight threads, because
-each thread keeps a whole working picture for them.
+Each cell has ours first and FFmpeg second. Peak memory:
+
+| Clip | 1 thread, ours / FFmpeg | 8 threads, ours / FFmpeg |
+|---|---|---|
+| 1080p, 8 bits | 23 MB / 38 to 42 MB | 50 to 56 MB / 81 to 92 MB |
+| 1080p, intra only | 6 MB / 17 MB | 43 MB / 63 MB |
+| 1080p, Main 10 | 42 MB / 61 MB | 99 MB / 135 MB |
+| 720p | 12 MB / 19 MB | 28 MB / 44 MB |
+| `PICSIZE_A_Bossen_1` | 98 MB / 152 MB | 261 MB / 352 MB |
+
+The numbers are the lowest of 5 runs with one thread and of 12 with eight,
+taking turns with FFmpeg. Each clip is a shorter one repeated, so that starting
+the program counts for little. Other programs were running, most of all during
+the runs with eight threads, so differences of 2 % either way mean nothing
+there. With eight threads the 720p clip takes 2 % more cycles than FFmpeg, and
+two others are even.
+
+`decode_nal` returns pictures with 16 bits per sample whatever the depth of the
+stream. With one thread that costs 2 to 10 % more cycles and up to 26 MB more
+memory. Three of the clips are then level with FFmpeg and the others still ahead.
+
+All this was measured on aarch64. The x86_64 build only ran under Rosetta, which
+has no AVX2, so its speed on real hardware is not known.
 
 Decoded bit-exactness is also verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -160,10 +183,11 @@ cargo build --release
 ```
 
 No dependencies. Safe Rust is the default. In `oc-hevc`, `unsafe` code is
-limited to vector instructions (NEON and SSE2, and AVX2 behind a runtime
-check), whose kernels unit tests compare with the definitions in the standard,
-and to `frame.rs`, where one thread reads the rows of a picture that another
-has finished.
+limited to three places. Vector instructions (NEON and SSE2, and the same
+kernels compiled again for AVX2 behind a runtime check) are compared with the
+definitions in the standard by unit tests. Motion compensation checks the
+bounds of a block once instead of at every load. `frame.rs` lets one thread
+read the rows of a picture that another has finished.
 
 ## Architecture
 
@@ -474,22 +498,23 @@ same file decodes at 25.5 ms per picture (19.1 ms parse) on the same box,
 minimum of interleaved runs over the first 120 pictures. The full 477-frame
 decode is byte-identical to the reference output. The entropy streams of
 different tiles are independent (H.265 9.3.1) and prediction never crosses a
-tile boundary (6.4.1 / 8.4.2), so each worker writes only its own tile
-rectangle; those rectangles are stitched into the picture after the join.
-Pictures without tiles, with wavefronts or with several slice segments still
-decode on the calling thread. Transform block ids are offset per tile so the
-deblocking filter cannot mistake two tiles' first blocks for one boundary.
-The per-picture `bins` statistic now sums all tile substreams; earlier builds
-counted only the last one.
+tile boundary (6.4.1 / 8.4.2), so the first tile is decoded into the picture
+and each worker decodes its tiles into a buffer of its own, from which they are
+copied after the join. Pictures without tiles, with wavefronts or with several
+slice segments still decode on the calling thread. This applies to
+`Decoder::new`. `Decoder::with_threads` decodes several pictures at once
+instead.
 
-Deblocking and SAO are now threaded. Deblocking splits the picture into
-8-luma-row bands and runs two passes (all vertical edges, then all
-horizontal) with `thread::scope` as the barrier, because a horizontal edge
-reads samples a vertical edge may have just written. Workers derive their
-edge parameters from the boundary-strength arrays directly instead of
-sharing a pre-built edge list — building and bucketing ~820k edges cost
-22 ms, more than the parallelism saved. SAO hands each worker an immutable
-snapshot of the deblocked planes and an exclusive destination row range.
+**HEVC pictures are decoded where they stay.** Prediction reads finished rows
+of other frames and writes to the frame itself, and the inverse transform adds
+to it. Deblocking and SAO follow a few rows behind, in place; SAO keeps copies
+of the few rows and columns it still needs from before. Rows that no filter
+will change any more are published for other threads. The thread that decodes a
+picture owns its unpublished rows and has to give them up to publish them, so
+no row is written while another thread can read it. Samples take one byte each
+when both depths are 8, through the same generic code that handles 16 bits.
+What the decoder remembers of a block takes 16 bytes for each 4x4 cell, and
+only for the rows of coding tree blocks that are still needed.
 
 **Chroma block order is taken literally from 7.3.8.9.** In a 4:2:2 stream
 both halves of Cb are coded before the first half of Cr, and prediction and

@@ -6,12 +6,14 @@
 //!   * param      - VPS, SPS, PPS, profile-tier-level and VUI parsing.
 //!
 //! Everything is dependency free. Safe Rust is the default. `unsafe` code is
-//! in three places: the vector type in `simd` and the kernels that use it, the
-//! AVX2 kernels in `intra` and `transform`, which need a runtime feature
-//! check, and `frame`, where one thread reads rows that another has finished.
+//! in three places: the vector types in `simd`, together with its macro that
+//! builds a kernel for AVX2 as well; the loads and stores of `mc`, which are
+//! checked once for a block; and `frame`, where one thread reads rows that
+//! another has finished.
 
 // Other modules must not use `unsafe`, which the compiler checks on every
-// target but x86_64, whose AVX2 kernels are spread over more of them.
+// target but x86_64, where the macro for AVX2 puts some into the modules that
+// use it.
 #![cfg_attr(not(target_arch = "x86_64"), deny(unsafe_code))]
 
 pub mod bitreader;
