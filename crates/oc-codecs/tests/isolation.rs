@@ -53,3 +53,14 @@ fn codec_and_shared_crates_reach_no_other_codec() {
     assert!(codecs_in(&tree("oc-mp4", "")).is_empty());
     assert_eq!(codecs_in(&tree("oc-heif", "")), ["hevc"]);
 }
+
+/// The Windows integrations hand their features on to `oc-codecs`.
+#[test]
+fn a_platform_build_links_only_the_codecs_it_names() {
+    for package in ["oc-dshow", "oc-mft"] {
+        for codec in CODECS {
+            assert_eq!(codecs_in(&tree(package, codec)), [codec], "{package} with {codec}");
+        }
+        assert!(codecs_in(&tree(package, "")).is_empty(), "{package}");
+    }
+}
