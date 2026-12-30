@@ -10,6 +10,10 @@ use crate::slice::SliceType;
 pub struct LongTermRef {
     pub poc_lsb: u32,
     pub used: bool,
+    /// `delta_poc_msb_present_flag`: without it the picture is identified by
+    /// the low bits of its order count alone.
+    pub msb_present: bool,
+    /// DeltaPocMsbCycleLt (7-52), already accumulated over the entries.
     pub delta_poc_msb_cycle: u32,
 }
 
@@ -52,6 +56,7 @@ pub struct SliceHeader {
     pub segment_address: u32,
     pub pps_id: u32,
     pub slice_type: SliceType,
+    pub no_output_of_prior_pics: bool,
     pub pic_output_flag: bool,
     pub colour_plane_id: u32,
     pub poc_lsb: u32,
@@ -114,6 +119,7 @@ impl SliceHeader {
             segment_address: 0,
             pps_id: 0,
             slice_type: SliceType::I,
+            no_output_of_prior_pics: false,
             pic_output_flag: true,
             colour_plane_id: 0,
             poc_lsb: 0,
@@ -148,7 +154,7 @@ impl SliceHeader {
 
         let irap = crate::nal::is_irap(nal_type);
         if irap {
-            let _no_output_of_prior_pics = r.flag()?;
+            h.no_output_of_prior_pics = r.flag()?;
         }
         h.pps_id = r.ue()?;
 
@@ -158,15 +164,9 @@ impl SliceHeader {
             }
             h.segment_address = r.u(ceil_log2(pic_size_in_ctbs))?;
             if h.dependent {
-                // byte_alignment() is still part of a dependent header even
-                // though no other slice syntax follows the address.
-                if r.bits_left() > 0 {
-                    r.bit()?;
-                    while r.bit_pos() & 7 != 0 {
-                        r.bit()?;
-                    }
-                }
-                h.header_byte_offset = r.bit_pos() / 8;
+                // The entry points, the extension and the alignment follow
+                // the address even here (7.3.6.1).
+                h.parse_tail(&mut r, pps)?;
                 return Ok(h);
             }
         }
@@ -213,6 +213,9 @@ impl SliceHeader {
                 };
                 let num_long_term = r.ue()?;
                 let lt_bits = ceil_log2(sps.num_long_term_ref_pics_sps);
+                if num_long_term_sps > 32 || num_long_term > 32 {
+                    return Err(Error::Decode("too many long term reference pictures"));
+                }
                 for i in 0..(num_long_term_sps + num_long_term) {
                     let mut lt = LongTermRef::default();
                     if i < num_long_term_sps {
@@ -228,9 +231,15 @@ impl SliceHeader {
                         lt.poc_lsb = r.u(sps.log2_max_poc_lsb)?;
                         lt.used = r.flag()?;
                     }
-                    let msb_present = r.flag()?;
-                    if msb_present {
+                    lt.msb_present = r.flag()?;
+                    if lt.msb_present {
                         lt.delta_poc_msb_cycle = r.ue()?;
+                    }
+                    // The cycles are coded as differences, separately for the
+                    // entries from the SPS and for the ones coded here.
+                    if i != 0 && i != num_long_term_sps {
+                        let previous = h.long_term_refs[i as usize - 1].delta_poc_msb_cycle;
+                        lt.delta_poc_msb_cycle = lt.delta_poc_msb_cycle.wrapping_add(previous);
                     }
                     h.long_term_refs.push(lt);
                 }
@@ -266,6 +275,9 @@ impl SliceHeader {
                 if h.slice_type == SliceType::B {
                     num_ref_l1 = r.ue()?.saturating_add(1);
                 }
+            }
+            if num_ref_l0 > 15 || num_ref_l1 > 15 {
+                return Err(Error::Decode("too many active reference pictures"));
             }
             h.num_ref_idx_l0 = num_ref_l0;
             h.num_ref_idx_l1 = num_ref_l1;
@@ -333,8 +345,7 @@ impl SliceHeader {
                     num_ref_l0,
                     num_ref_l1,
                     chroma_array_type,
-                    sps.bit_depth_luma,
-                    sps.bit_depth_chroma,
+                    sps,
                 )?);
             }
             h.max_num_merge_cand = 5u32.saturating_sub(r.ue()?);
@@ -378,34 +389,59 @@ impl SliceHeader {
         } else {
             h.loop_filter_across_slices = pps.loop_filter_across_slices;
         }
+        h.parse_tail(&mut r, pps)?;
+        h.validate(sps, pps)?;
+        Ok(h)
+    }
+
+    /// Checks the ranges of 7.4.7.1 that decoding relies on.
+    fn validate(&self, sps: &Sps, pps: &Pps) -> Result<()> {
+        let check = |ok: bool, what: &'static str| {
+            if ok { Ok(()) } else { Err(Error::Decode(what)) }
+        };
+        let qp = (26 + pps.init_qp_minus26).saturating_add(self.slice_qp_delta);
+        let qp_bd_offset = 6 * (sps.bit_depth_luma as i32 - 8);
+        check((-qp_bd_offset..=51).contains(&qp), "slice QP out of range")?;
+        for (pps_offset, offset) in
+            [(pps.cb_qp_offset, self.slice_cb_qp_offset), (pps.cr_qp_offset, self.slice_cr_qp_offset)]
+        {
+            check(pps_offset.saturating_add(offset).abs() <= 12, "slice chroma QP offset")?;
+        }
+        let deblock = [self.beta_offset_div2, self.tc_offset_div2];
+        check(deblock.iter().all(|o| (-6..=6).contains(o)), "slice deblocking offset")?;
+        if self.slice_type != SliceType::I {
+            let used = if self.collocated_from_l0 { self.num_ref_idx_l0 } else { self.num_ref_idx_l1 };
+            check(!self.temporal_mvp || self.collocated_ref_idx < used, "collocated_ref_idx")?;
+        }
+        Ok(())
+    }
+
+    /// The end of the header, common to independent and dependent segments.
+    fn parse_tail(&mut self, r: &mut BitReader, pps: &Pps) -> Result<()> {
         if pps.tiles_enabled || pps.entropy_coding_sync_enabled {
-            h.num_entry_point_offsets = r.ue()?;
-            if h.num_entry_point_offsets > 0 {
+            self.num_entry_point_offsets = r.ue()?;
+            // At most one substream per coding tree block (7.4.7.1).
+            if self.num_entry_point_offsets as usize > r.bits_left() {
+                return Err(Error::Decode("too many entry points"));
+            }
+            if self.num_entry_point_offsets > 0 {
                 let offset_len = r.ue()?.saturating_add(1);
-                for _ in 0..h.num_entry_point_offsets {
-                    h.entry_point_offsets.push(r.u(offset_len)?);
+                for _ in 0..self.num_entry_point_offsets {
+                    self.entry_point_offsets.push(r.u(offset_len)?);
                 }
             }
         }
         if pps.slice_segment_header_extension_present {
             let len = r.ue()?;
-            for _ in 0..len.saturating_mul(8) {
-                r.bit()?;
-            }
-        }
-
-        if crate::trace::enabled("OC_SLH") {
-            eprintln!("hdr bits before alignment {} byte {}", r.bit_pos(), r.bit_pos() / 8);
+            r.skip(len.saturating_mul(8))?;
         }
         // byte_alignment(): one alignment bit then zero bits to a byte boundary.
         if r.bits_left() > 0 {
             r.bit()?;
-            while r.bit_pos() & 7 != 0 {
-                r.bit()?;
-            }
+            r.byte_align()?;
         }
-        h.header_byte_offset = r.bit_pos() / 8;
-        Ok(h)
+        self.header_byte_offset = r.bit_pos() / 8;
+        Ok(())
     }
 }
 
@@ -425,8 +461,7 @@ fn parse_pred_weight_table(
     num_ref_l0: u32,
     num_ref_l1: u32,
     chroma_array_type: u32,
-    bit_depth_luma: u32,
-    bit_depth_chroma: u32,
+    sps: &Sps,
 ) -> Result<PredWeight> {
     let mut table = PredWeight::default();
     table.luma_log2_weight_denom = r.ue()?;
@@ -447,11 +482,19 @@ fn parse_pred_weight_table(
     // component bit depth; motion::predict consumes the derived
     // (already scaled) offsets directly in both single- and
     // bi-predictive combinations.
-    let (bd_l, bd_c) = (bit_depth_luma, bit_depth_chroma);
-    let sh_l = bd_l.saturating_sub(8);
-    let sh_c = bd_c.saturating_sub(8);
-    let off_clip_l = |v: i32| v.clamp(-128 << sh_l, 127 << sh_l);
-    let off_clip_c = |v: i32| v.clamp(-128 << sh_c, 127 << sh_c);
+    // With high_precision_offsets_enabled_flag the offsets are coded at the
+    // bit depth of the samples instead of eight bits.
+    let high = sps.high_precision_offsets;
+    let depths = [sps.bit_depth_luma, sps.bit_depth_chroma];
+    let [sh_l, sh_c] = depths.map(|bd| if high { 0 } else { bd.saturating_sub(8) });
+    let [half_l, half_c] = depths.map(|bd| if high { 1i32 << (bd - 1) } else { 128 });
+    let in_range = |v: i32, half: i32| {
+        if (-half..half).contains(&v) {
+            Ok(v)
+        } else {
+            Err(Error::Decode("pred_weight offset out of range"))
+        }
+    };
 
     let num_lists = if slice_type == SliceType::B { 2 } else { 1 };
     let counts = [num_ref_l0, num_ref_l1];
@@ -479,8 +522,8 @@ fn parse_pred_weight_table(
             // weight 62, offset -120).
             let luma = if luma_flag[i] {
                 let w = sig_range(r.se()?)?;
-                let o = sig_range(r.se()?)?;
-                (w + luma_default_w, off_clip_l(o << sh_l))
+                let o = in_range(r.se()?, half_l)?;
+                (w + luma_default_w, o << sh_l)
             } else {
                 (luma_default_w, 0)
             };
@@ -489,10 +532,13 @@ fn parse_pred_weight_table(
             if chroma && chroma_flag[i] {
                 for c in 0..2 {
                     let w = sig_range(r.se()?)?;
-                    let o = sig_range(r.se()?)?;
-                    let off = (o << sh_c)
-                        - (w << bd_c.saturating_sub(1).saturating_sub(chroma_denom));
-                    pair[c] = (w + chroma_default_w, off_clip_c(off));
+                    // delta_chroma_offset is relative to a prediction from the
+                    // weight, so its range is four times that of an offset.
+                    let delta = in_range(r.se()?, 4 * half_c)?;
+                    let weight = w + chroma_default_w;
+                    let predicted = half_c - ((half_c * weight) >> chroma_denom);
+                    let offset = (predicted + delta).clamp(-half_c, half_c - 1);
+                    pair[c] = (weight, offset << sh_c);
                 }
             }
             table.chroma[list].push(pair);
@@ -530,6 +576,8 @@ mod tests {
     #[test]
     fn skips_list_modification_when_one_reference_available() {
         let mut sps = Sps::default();
+        sps.bit_depth_luma = 8;
+        sps.bit_depth_chroma = 8;
         sps.log2_max_poc_lsb = 7;
         sps.temporal_mvp_enabled = true;
         sps.sao_enabled = false;
@@ -594,6 +642,8 @@ mod tests {
     #[test]
     fn flagged_weight_is_offset_from_default() {
         let mut sps = Sps::default();
+        sps.bit_depth_luma = 8;
+        sps.bit_depth_chroma = 8;
         sps.log2_max_poc_lsb = 7;
         sps.chroma_format_idc = 1;
         sps.num_short_term_ref_pic_sets = 1;
@@ -685,6 +735,8 @@ mod tests {
 
     fn weighted_sps(bd: u32) -> Sps {
         let mut sps = Sps::default();
+        sps.bit_depth_luma = 8;
+        sps.bit_depth_chroma = 8;
         sps.log2_max_poc_lsb = 7;
         sps.chroma_format_idc = 1;
         sps.bit_depth_luma = bd;
@@ -852,6 +904,8 @@ mod tests {
     #[test]
     fn rejects_zero_merge_candidates_as_malformed() {
         let mut sps = Sps::default();
+        sps.bit_depth_luma = 8;
+        sps.bit_depth_chroma = 8;
         sps.log2_max_poc_lsb = 7;
         sps.temporal_mvp_enabled = true;
         sps.sao_enabled = false;
@@ -893,5 +947,24 @@ mod tests {
             Err(Error::Decode(_)) => {}
             other => panic!("expected a decode error, got {:?}", other.map(|h| h.max_num_merge_cand)),
         }
+    }
+
+    #[test]
+    fn dependent_segment_header_has_entry_points_and_extension() {
+        // As above, then num_entry_point_offsets 1 (010), offset_len_minus1 3
+        // (00100), the offset 0101, an extension of one byte (010, 0xff) and
+        // the alignment bit.
+        // 0 1 1 00101 | 010 00100 | 0101 010 1 | 1111111 1
+        let nal = [0x02, 0x01, 0x65, 0x44, 0x55, 0xff];
+        let pps = Pps {
+            dependent_slice_segments_enabled: true,
+            entropy_coding_sync_enabled: true,
+            slice_segment_header_extension_present: true,
+            ..Pps::default()
+        };
+        let sh = SliceHeader::parse(&nal, &Sps::default(), &pps, 20).unwrap();
+        assert_eq!(sh.segment_address, 5);
+        assert_eq!(sh.entry_point_offsets, [5]);
+        assert_eq!(sh.header_byte_offset, 6);
     }
 }
