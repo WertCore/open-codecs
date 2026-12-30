@@ -2862,9 +2862,11 @@ fn planes_to_image(
             for x in 0..w {
                 let at = (y * w + x) * 3;
                 if identity {
-                    rgb[at] = (plane_at(v_plane, x, y) >> out_shift) as u8;
-                    rgb[at + 1] = (plane_at(y_plane, x, y) >> out_shift) as u8;
-                    rgb[at + 2] = (plane_at(u_plane, x, y) >> out_shift) as u8;
+                    // The nearest 8-bit value; samples of eight bits stay.
+                    let scale = |v: i32| ((v.clamp(0, max) * 255 + max / 2) / max) as u8;
+                    rgb[at] = scale(plane_at(v_plane, x, y));
+                    rgb[at + 1] = scale(plane_at(y_plane, x, y));
+                    rgb[at + 2] = scale(plane_at(u_plane, x, y));
                     continue;
                 }
                 let yv = plane_at(y_plane, x, y) as f32;
@@ -3901,5 +3903,24 @@ mod tests {
             );
             assert_eq!(image.unwrap().rgb, [10, 20, 30], "{bit_depth} bits");
         }
+    }
+
+    #[test]
+    fn identity_samples_are_rounded_and_stay_in_range() {
+        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        let gray = |bit_depth: u32, v: u16| {
+            let plane = oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v] };
+            let image = planes_to_image(&plane, &plane, &plane, 1, 1, 1, 1, bit_depth, &color, false);
+            image.unwrap().rgb[0]
+        };
+        for (bit_depth, max) in [(8, 255u16), (10, 1023), (12, 4095), (16, 65535)] {
+            for v in (0..=max).step_by(1 + max as usize / 997) {
+                let want = (v as f64 / max as f64 * 255.0).round() as u8;
+                assert_eq!(gray(bit_depth, v), want, "{v} in {bit_depth} bits");
+            }
+            assert_eq!(gray(bit_depth, max), 255);
+        }
+        // A damaged file can have samples above its depth.
+        assert_eq!((gray(8, 256), gray(10, 1024)), (255, 255));
     }
 }
