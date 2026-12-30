@@ -1,6 +1,8 @@
 //! Inverse transforms (spec section 8.7) and the shared `Round2` helper
 //! (section 4.6: `(x + (1 << (n - 1))) >> n` for `n > 0`).
 
+use std::num::Wrapping;
+
 /// `Round2(x, n)`: add the rounding bias and shift right.
 #[inline]
 pub(crate) fn round2(x: i32, n: u32) -> i32 {
@@ -11,15 +13,27 @@ pub(crate) fn round2(x: i32, n: u32) -> i32 {
     }
 }
 
+/// A value inside a transform. Those of a valid stream fit 32 bits (section
+/// 8.7.2), and damaged ones may wrap around: they are clipped in the end.
+type W = Wrapping<i32>;
+
+fn round2w(x: W, n: u32) -> W {
+    if n == 0 {
+        x
+    } else {
+        (x + Wrapping(1 << (n - 1))) >> n as usize
+    }
+}
+
 const COS64_LOOKUP: [i32; 33] = [
     16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449, 14053, 13623,
     13160, 12665, 12140, 11585, 11003, 10394, 9760, 9102, 8423, 7723, 7005, 6270, 5520, 4756,
     3981, 3196, 2404, 1606, 804, 0,
 ];
 
-fn cos64(angle: i32) -> i32 {
+fn cos64(angle: i32) -> W {
     let a = angle.rem_euclid(128);
-    if a <= 32 {
+    Wrapping(if a <= 32 {
         COS64_LOOKUP[a as usize]
     } else if a <= 64 {
         -COS64_LOOKUP[(64 - a) as usize]
@@ -27,10 +41,10 @@ fn cos64(angle: i32) -> i32 {
         -COS64_LOOKUP[(a - 64) as usize]
     } else {
         COS64_LOOKUP[(128 - a) as usize]
-    }
+    })
 }
 
-fn sin64(angle: i32) -> i32 {
+fn sin64(angle: i32) -> W {
     cos64(angle - 32)
 }
 
@@ -44,7 +58,7 @@ fn brev(num_bits: u32, x: i32) -> i32 {
 }
 
 /// Butterfly rotation `B(a, b, angle, flip)` on the working array `t`.
-fn butterfly(t: &mut [i32], a: usize, b: usize, angle: i32, flip: bool) {
+fn butterfly(t: &mut [W], a: usize, b: usize, angle: i32, flip: bool) {
     let (x, y) = if angle.rem_euclid(64) == 16 || angle.rem_euclid(64) == 48 {
         // Equivalent two-multiplication form (section 8.7.1.1): identical
         // integer results because |cos| == |sin| at these angles.
@@ -60,15 +74,15 @@ fn butterfly(t: &mut [i32], a: usize, b: usize, angle: i32, flip: bool) {
             t[a] * sin64(angle) + t[b] * cos64(angle),
         )
     };
-    t[a] = round2(x, 14);
-    t[b] = round2(y, 14);
+    t[a] = round2w(x, 14);
+    t[b] = round2w(y, 14);
     if flip {
         t.swap(a, b);
     }
 }
 
 /// Hadamard rotation `H(a, b, flip)`.
-fn hadamard(t: &mut [i32], a: usize, b: usize, flip: bool) {
+fn hadamard(t: &mut [W], a: usize, b: usize, flip: bool) {
     if !flip {
         let (x, y) = (t[a], t[b]);
         t[a] = x + y;
@@ -82,7 +96,7 @@ fn hadamard(t: &mut [i32], a: usize, b: usize, flip: bool) {
 }
 
 /// `SB`: butterfly into the high-precision array `s`.
-fn butterfly_s(t: &[i32], s: &mut [i32], a: usize, b: usize, angle: i32, flip: bool) {
+fn butterfly_s(t: &[W], s: &mut [W], a: usize, b: usize, angle: i32, flip: bool) {
     s[a] = t[a] * cos64(angle) - t[b] * sin64(angle);
     s[b] = t[a] * sin64(angle) + t[b] * cos64(angle);
     if flip {
@@ -91,13 +105,13 @@ fn butterfly_s(t: &[i32], s: &mut [i32], a: usize, b: usize, angle: i32, flip: b
 }
 
 /// `SH`: Hadamard rotation from `s` back into `t` with rounding.
-fn hadamard_s(t: &mut [i32], s: &[i32], a: usize, b: usize) {
-    t[a] = round2(s[a] + s[b], 14);
-    t[b] = round2(s[a] - s[b], 14);
+fn hadamard_s(t: &mut [W], s: &[W], a: usize, b: usize) {
+    t[a] = round2w(s[a] + s[b], 14);
+    t[b] = round2w(s[a] - s[b], 14);
 }
 
-fn permute_bit_reverse(t: &mut [i32], n: u32) {
-    let mut copy_buf = [0i32; 32];
+fn permute_bit_reverse(t: &mut [W], n: u32) {
+    let mut copy_buf = [Wrapping(0i32); 32];
     copy_buf[..t.len()].copy_from_slice(t);
     let copy = &copy_buf[..t.len()];
     for (i, slot) in t.iter_mut().enumerate() {
@@ -107,7 +121,7 @@ fn permute_bit_reverse(t: &mut [i32], n: u32) {
 
 /// Inverse DCT process (section 8.7.1.3) on a length-(1<<n) array that
 /// has already been through the bit-reversal permutation.
-fn inv_dct(t: &mut [i32], n: u32) {
+fn inv_dct(t: &mut [W], n: u32) {
     let n0 = 1usize << n;
     let n1 = n0 >> 1;
     let n2 = n0 >> 2;
@@ -184,10 +198,10 @@ fn inv_dct(t: &mut [i32], n: u32) {
     }
 }
 
-fn adst_input_permutation(t: &mut [i32], n: u32) {
+fn adst_input_permutation(t: &mut [W], n: u32) {
     let n0 = 1usize << n;
     let n1 = n0 >> 1;
-    let mut copy_buf = [0i32; 32];
+    let mut copy_buf = [Wrapping(0i32); 32];
     copy_buf[..t.len()].copy_from_slice(t);
     let copy = &copy_buf[..t.len()];
     for i in 0..n1 {
@@ -196,8 +210,8 @@ fn adst_input_permutation(t: &mut [i32], n: u32) {
     }
 }
 
-fn adst_output_permutation(t: &mut [i32], n: u32) {
-    let mut copy_buf = [0i32; 32];
+fn adst_output_permutation(t: &mut [W], n: u32) {
+    let mut copy_buf = [Wrapping(0i32); 32];
     copy_buf[..t.len()].copy_from_slice(t);
     let copy = &copy_buf[..t.len()];
     if n == 4 {
@@ -222,11 +236,11 @@ fn adst_output_permutation(t: &mut [i32], n: u32) {
     }
 }
 
-fn inv_adst4(t: &mut [i32]) {
-    const S1: i32 = 5283;
-    const S2: i32 = 9929;
-    const S3: i32 = 13377;
-    const S4: i32 = 15212;
+fn inv_adst4(t: &mut [W]) {
+    const S1: W = Wrapping(5283);
+    const S2: W = Wrapping(9929);
+    const S3: W = Wrapping(13377);
+    const S4: W = Wrapping(15212);
     let s0 = S1 * t[0];
     let s1 = S2 * t[0];
     let s2 = S3 * t[1];
@@ -240,15 +254,15 @@ fn inv_adst4(t: &mut [i32]) {
     let x1 = s1 - s4 - s6;
     let x2 = s7;
     let x3 = s2;
-    t[0] = round2(x0 + x3, 14);
-    t[1] = round2(x1 + x3, 14);
-    t[2] = round2(x2, 14);
-    t[3] = round2(x0 + x1 - x3, 14);
+    t[0] = round2w(x0 + x3, 14);
+    t[1] = round2w(x1 + x3, 14);
+    t[2] = round2w(x2, 14);
+    t[3] = round2w(x0 + x1 - x3, 14);
 }
 
-fn inv_adst8(t: &mut [i32]) {
+fn inv_adst8(t: &mut [W]) {
     adst_input_permutation(t, 3);
-    let mut s = [0i32; 8];
+    let mut s = [Wrapping(0i32); 8];
     for i in 0..4 {
         butterfly_s(t, &mut s, 2 * i, 1 + 2 * i, 30 - 8 * i as i32, true);
     }
@@ -273,9 +287,9 @@ fn inv_adst8(t: &mut [i32]) {
     }
 }
 
-fn inv_adst16(t: &mut [i32]) {
+fn inv_adst16(t: &mut [W]) {
     adst_input_permutation(t, 4);
-    let mut s = [0i32; 16];
+    let mut s = [Wrapping(0i32); 16];
     for i in 0..8 {
         butterfly_s(t, &mut s, 2 * i, 1 + 2 * i, 31 - 4 * i as i32, true);
     }
@@ -326,7 +340,7 @@ fn inv_adst16(t: &mut [i32]) {
     }
 }
 
-fn inv_adst(t: &mut [i32], n: u32) {
+fn inv_adst(t: &mut [W], n: u32) {
     match n {
         2 => inv_adst4(t),
         3 => inv_adst8(t),
@@ -335,7 +349,7 @@ fn inv_adst(t: &mut [i32], n: u32) {
 }
 
 /// Inverse Walsh-Hadamard transform (section 8.7.1.10) on 4 samples.
-fn inv_wht(t: &mut [i32; 4], shift: u32) {
+fn inv_wht(t: &mut [W; 4], shift: usize) {
     let mut a = t[0] >> shift;
     let mut c = t[1] >> shift;
     let mut d = t[2] >> shift;
@@ -356,10 +370,12 @@ pub fn inverse_transform_2d(block: &mut [i32], n: u32, tx_type: usize, lossless:
     use crate::tables::{ADST_ADST, ADST_DCT, DCT_ADST};
     let n0 = 1usize << n;
     debug_assert_eq!(block.len(), n0 * n0);
-    let mut row = [0i32; 32];
+    let mut row = [Wrapping(0i32); 32];
     // Row transforms.
     for i in 0..n0 {
-        row[..n0].copy_from_slice(&block[i * n0..(i + 1) * n0]);
+        for (value, &coef) in row.iter_mut().zip(&block[i * n0..(i + 1) * n0]) {
+            *value = Wrapping(coef);
+        }
         if lossless {
             let mut t4 = [row[0], row[1], row[2], row[3]];
             inv_wht(&mut t4, 2);
@@ -370,12 +386,14 @@ pub fn inverse_transform_2d(block: &mut [i32], n: u32, tx_type: usize, lossless:
         } else {
             inv_adst(&mut row[..n0], n);
         }
-        block[i * n0..(i + 1) * n0].copy_from_slice(&row[..n0]);
+        for (coef, value) in block[i * n0..(i + 1) * n0].iter_mut().zip(&row) {
+            *coef = value.0;
+        }
     }
     // Column transforms.
     for j in 0..n0 {
         for i in 0..n0 {
-            row[i] = block[i * n0 + j];
+            row[i] = Wrapping(block[i * n0 + j]);
         }
         if lossless {
             let mut t4 = [row[0], row[1], row[2], row[3]];
@@ -390,9 +408,9 @@ pub fn inverse_transform_2d(block: &mut [i32], n: u32, tx_type: usize, lossless:
         }
         for i in 0..n0 {
             block[i * n0 + j] = if lossless {
-                row[i]
+                row[i].0
             } else {
-                round2(row[i], (n + 2).min(6))
+                round2w(row[i], (n + 2).min(6)).0
             };
         }
     }
@@ -411,18 +429,18 @@ mod tests {
 
     #[test]
     fn cos64_known_angles() {
-        assert_eq!(cos64(0), 16384);
-        assert_eq!(cos64(32), 0);
-        assert_eq!(cos64(16), 11585);
-        assert_eq!(sin64(0), 0);
-        assert_eq!(sin64(32), 16384);
+        assert_eq!(cos64(0).0, 16384);
+        assert_eq!(cos64(32).0, 0);
+        assert_eq!(cos64(16).0, 11585);
+        assert_eq!(sin64(0).0, 0);
+        assert_eq!(sin64(32).0, 16384);
     }
 
     #[test]
     fn wht_dc_spreads_evenly() {
-        let mut t = [4, 0, 0, 0];
+        let mut t = [4, 0, 0, 0].map(Wrapping);
         inv_wht(&mut t, 0);
-        assert_eq!(t, [2, 2, 2, 2]);
+        assert_eq!(t, [2, 2, 2, 2].map(Wrapping));
     }
 
     #[test]
@@ -431,10 +449,10 @@ mod tests {
         // tx-size gain in real streams) through the 4-point inverse DCT:
         // permutation leaves [16,0,0,0]; the process must produce a
         // constant block (all rows equal by symmetry of the stages).
-        let mut t = [16i32, 0, 0, 0];
+        let mut t = [16, 0, 0, 0].map(Wrapping);
         permute_bit_reverse(&mut t, 2);
         inv_dct(&mut t, 2);
         assert!(t.iter().all(|&v| v == t[0]), "constant output expected: {t:?}");
-        assert!(t[0] > 0);
+        assert!(t[0].0 > 0);
     }
 }

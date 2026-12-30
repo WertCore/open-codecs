@@ -2726,14 +2726,14 @@ impl<'a> TileDecoder<'a> {
         let dequant = &mut dequant_buf[..n0 * n0];
         if dq_denom == 1 {
             for i in 0..n0 * n0 {
-                dequant[i] = self.tokens[i] * ac_q;
+                dequant[i] = self.tokens[i].wrapping_mul(ac_q);
             }
-            dequant[0] = self.tokens[0] * dc_q;
+            dequant[0] = self.tokens[0].wrapping_mul(dc_q);
         } else {
             for i in 0..n0 * n0 {
-                dequant[i] = self.tokens[i] * ac_q / dq_denom;
+                dequant[i] = self.tokens[i].wrapping_mul(ac_q) / dq_denom;
             }
-            dequant[0] = self.tokens[0] * dc_q / dq_denom;
+            dequant[0] = self.tokens[0].wrapping_mul(dc_q) / dq_denom;
         }
         let tx_type = self.get_tx_type(plane, tx_sz, block_idx);
         inverse_transform_2d(dequant, n, tx_type, self.hdr.lossless);
@@ -2746,7 +2746,7 @@ impl<'a> TileDecoder<'a> {
                 }
                 let idx = (start_y + i) * pw + start_x + j;
                 self.planes[plane][idx] =
-                    (self.planes[plane][idx] + dequant[i * n0 + j]).clamp(0, max_val);
+                    self.planes[plane][idx].saturating_add(dequant[i * n0 + j]).clamp(0, max_val);
             }
         }
     }

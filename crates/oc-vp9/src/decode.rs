@@ -251,6 +251,9 @@ impl DecoderState {
         }
         parse_compressed_header(&hdr, &mut probs, &data[start..end])?;
 
+        // If the tiles fail, these buffers are gone, and the next frame has to
+        // start with new ones.
+        self.have_prev = false;
         let prev_mvs = std::mem::take(&mut self.prev_mvs);
         let prev_ref_frames = std::mem::take(&mut self.prev_ref_frames);
         let prev_segment_ids = std::mem::take(&mut self.prev_segment_ids);
