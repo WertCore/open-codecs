@@ -52,8 +52,8 @@ pub struct Input<'a> {
     pub info: &'a PicInfo,
     pub slices: &'a [SliceParams],
     pub filter_across_tiles: bool,
-    /// PCM blocks keep their samples (pcm_loop_filter_disabled_flag).
-    pub keep_pcm: bool,
+    /// The bits in the mode of a block whose samples stay as they are.
+    pub keep: u8,
     pub log2_ctb: u32,
     /// Subsampling of the plane.
     pub sub_w: usize,
@@ -86,16 +86,15 @@ impl Input<'_> {
     /// (8.7.3.2). Slices and tiles only change between CTBs, and of two slices
     /// the one decoded later decides.
     fn comparable(&self, at: (usize, usize), other: (usize, usize)) -> bool {
-        let info = self.info;
-        let id = |(x, y)| info.index_of_owner(x << self.log2_ctb, y << self.log2_ctb);
-        let (a, b) = (id(at), id(other));
-        let (sa, sb) = (info.slice_id[a], info.slice_id[b]);
+        let owner = |(x, y)| self.info.owner(x << self.log2_ctb, y << self.log2_ctb);
+        let (a, b) = (owner(at), owner(other));
+        let (sa, sb) = (a.slice, b.slice);
         (sa == sb
             || self
                 .slices
                 .get(sa.max(sb) as usize)
                 .is_some_and(|s| s.filter_across))
-            && (self.filter_across_tiles || info.tile_id[a] == info.tile_id[b])
+            && (self.filter_across_tiles || a.tile == b.tile)
     }
 
     /// Finishes the rows of the plane before `to`, which with the row after
@@ -214,7 +213,7 @@ impl Input<'_> {
         let cells = self.info.index(0, y * self.sub_h);
         for x in columns {
             let i = cells + x * self.sub_w / 4;
-            if self.info.bypass[i] != 0 || (self.keep_pcm && self.info.pcm[i] != 0) {
+            if self.info.modes[i] & self.keep != 0 {
                 row[x] = here[x];
             }
         }

@@ -4,7 +4,7 @@
 //! left corner sample, positive indices run along the top row and negative
 //! indices down the left column, exactly as clause 8.4.4.2.2 describes.
 
-use crate::picture::{Canvas, Picture, PRED_INTER, PRED_SKIP};
+use crate::picture::{Canvas, Picture};
 #[cfg(target_arch = "x86_64")]
 use crate::simd::I16x8;
 use crate::simd::Sample;
@@ -71,15 +71,10 @@ fn build_border<T: Sample, const N: usize>(
     let lx0 = x << sx;
     let ly0 = y << sy;
     let curr_addr = z_of(lx0, ly0);
-    let curr_idx = pic.info.index(lx0, ly0);
-    let curr_slice = pic.info.slice_id[curr_idx];
-    let curr_tile = pic.info.tile_id[curr_idx];
-    let cell_ok = |idx: usize, lx: usize, ly: usize| -> bool {
-        pic.info.slice_id[idx] == curr_slice
-            && pic.info.tile_id[idx] == curr_tile
-            && !(pic.constrained_intra
-                && matches!(pic.info.pred_mode[idx], PRED_INTER | PRED_SKIP))
+    let cell_ok = |lx: usize, ly: usize| -> bool {
+        pic.info.same_owner((lx, ly), (lx0, ly0))
             && z_of(lx, ly) <= curr_addr
+            && !(pic.constrained_intra && !pic.info.is_intra(lx, ly))
     };
     let data = plane.data();
 
@@ -91,8 +86,7 @@ fn build_border<T: Sample, const N: usize>(
         let mut i = 0usize;
         while i < 2 * N && y + i < ph {
             let ly = (y + i) << sy;
-            let idx = pic.info.index(lx, ly);
-            if cell_ok(idx, lx, ly) {
+            if cell_ok(lx, ly) {
                 let count = chunk.min(2 * N - i).min(ph - (y + i));
                 let col = x - 1;
                 let mut k = 0;
@@ -113,8 +107,7 @@ fn build_border<T: Sample, const N: usize>(
         let mut i = 0usize;
         while i < 2 * N && x + i < pw {
             let lx = (x + i) << sx;
-            let idx = pic.info.index(lx, ly);
-            if cell_ok(idx, lx, ly) {
+            if cell_ok(lx, ly) {
                 let count = chunk.min(2 * N - i).min(pw - (x + i));
                 let row = plane.at(x, y - 1);
                 let mut k = 0;
@@ -131,8 +124,7 @@ fn build_border<T: Sample, const N: usize>(
     if x > 0 && y > 0 {
         let lx = (x - 1) << sx;
         let ly = (y - 1) << sy;
-        let idx = pic.info.index(lx, ly);
-        if cell_ok(idx, lx, ly) {
+        if cell_ok(lx, ly) {
             border[off] = data[plane.at(x - 1, y - 1)].wide() as i32;
             n_avail += 1;
         }

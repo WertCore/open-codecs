@@ -11,7 +11,7 @@ use crate::error::Result;
 use crate::frame::{Frame, Strip};
 use crate::mc;
 use crate::param::Sps;
-use crate::picture::{PicInfo, Picture, PRED_INTRA, PRED_PCM};
+use crate::picture::{PicInfo, Picture};
 use crate::slice::{SliceType};
 use crate::slice_header::PredWeight;
 
@@ -176,13 +176,8 @@ impl<'a> Ctx<'a> {
         if xn >= self.width || yn >= self.height {
             return false;
         }
-        let (here, there) = (self.info.index(xp, yp), self.info.index(xn, yn));
-        if self.info.slice_id[there] != self.info.slice_id[here] {
-            return false;
-        }
-        // Tiles are independent for motion prediction too (H.265 8.5.3.2.2):
-        // a neighbour in another tile is unavailable.
-        if self.info.tile_id[there] != self.info.tile_id[here] {
+        // Slices and tiles are independent for motion prediction (8.5.3.2.2).
+        if !self.info.same_owner((xn, yn), (xp, yp)) {
             return false;
         }
         let same_cb = xc <= xn && xn < xc + ncs && yc <= yn && yn < yc + ncs;
@@ -191,7 +186,7 @@ impl<'a> Ctx<'a> {
         } else {
             self.zscan_addr(xn, yn) <= self.zscan_addr(xp, yp)
         };
-        avail && !matches!(self.info.pred_mode[there], PRED_INTRA | PRED_PCM)
+        avail && !self.info.is_intra(xn, yn)
     }
 
     /// Discards candidates that fall into the same merging estimation region.

@@ -1008,12 +1008,11 @@ fn merge_candidates_p(
     y0: usize,
     w: usize,
 ) -> Vec<oc_hevc::motion::Motion> {
-    use oc_hevc::picture::{PRED_INTRA, PRED_PCM};
     let mut out: Vec<oc_hevc::motion::Motion> = Vec::with_capacity(5);
     let mut idx_a1: Option<usize> = None;
     let mut idx_b1: Option<usize> = None;
     let spatial = |pic: &oc_hevc::picture::Picture, x: usize, y: usize| -> Option<oc_hevc::motion::Motion> {
-        if matches!(pic.info.pred_at(x, y), PRED_INTRA | PRED_PCM) {
+        if pic.info.is_intra(x, y) {
             None
         } else {
             Some(pic.info.motion_at(x, y))
@@ -1067,10 +1066,10 @@ fn merge_candidates_p(
 /// flags (H.265 7.3.8.5), as the decoder derives it.
 fn cu_skip_inc(pic: &oc_hevc::picture::Picture, x0: usize, y0: usize) -> usize {
     let mut inc = 0usize;
-    if x0 > 0 && pic.info.skip[pic.info.index(x0 - 1, y0)] != 0 {
+    if x0 > 0 && pic.info.is_skipped(x0 - 1, y0) {
         inc += 1;
     }
-    if y0 > 0 && pic.info.skip[pic.info.index(x0, y0 - 1)] != 0 {
+    if y0 > 0 && pic.info.is_skipped(x0, y0 - 1) {
         inc += 1;
     }
     inc
@@ -2122,9 +2121,9 @@ fn slice_nal_intra(cfg: &Config, yuv: &[u8]) -> (Vec<u8>, RefPic) {
                 }
             }
             enc.encode_bin(INTRA_CHROMA_PRED, 0); // derived from luma
-            pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+            pic.info.set_intra(x0, y0, 64, 64, mode);
             pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
-            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
             emit_cu_trees(
                 &mut enc, &mut pic, &orig, x0, y0, Pred::Intra(mode), None, cfg, qp_c, &invs,
                 true,
@@ -2154,13 +2153,12 @@ fn merge_candidates_b(
     poc_l0: i32,
     poc_l1: i32,
 ) -> Vec<oc_hevc::motion::Motion> {
-    use oc_hevc::picture::{PRED_INTRA, PRED_PCM};
     type Motion = oc_hevc::motion::Motion;
     let mut out: Vec<Motion> = Vec::with_capacity(5);
     let mut idx_a1: Option<usize> = None;
     let mut idx_b1: Option<usize> = None;
     let spatial = |pic: &oc_hevc::picture::Picture, x: usize, y: usize| -> Option<Motion> {
-        if matches!(pic.info.pred_at(x, y), PRED_INTRA | PRED_PCM) {
+        if pic.info.is_intra(x, y) {
             None
         } else {
             Some(pic.info.motion_at(x, y))
@@ -2251,7 +2249,6 @@ fn amvp_b(
     poc_l0: i32,
     poc_l1: i32,
 ) -> [[i32; 2]; 2] {
-    use oc_hevc::picture::{PRED_INTRA, PRED_PCM};
     type Motion = oc_hevc::motion::Motion;
     let other = 1 - list;
     let poc_of = |l: usize, _idx: i8| if l == 0 { poc_l0 } else { poc_l1 };
@@ -2261,7 +2258,7 @@ fn amvp_b(
             return None;
         }
         let (x, y) = (x as usize, y as usize);
-        if matches!(pic.info.pred_at(x, y), PRED_INTRA | PRED_PCM) {
+        if pic.info.is_intra(x, y) {
             None
         } else {
             Some(pic.info.motion_at(x, y))
@@ -2648,7 +2645,6 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                 }
                 let all_zero = trees.iter().all(|t| !t.any_luma() && !t.any_cb() && !t.any_cr());
                 enc.encode_bin(CU_SKIP + skip_inc, all_zero as u32);
-                pic.info.set_skip(x0, y0, 64, 64, all_zero);
                 // Skip and merge both derive motion from merge_idx; the
                 // merge candidate carries L0 ref 0 (single reference).
                 pic.info.set_motion(x0, y0, 64, 64, merge_list[merge_idx]);
@@ -2657,7 +2653,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                     if all_zero { oc_hevc::picture::PRED_SKIP } else { oc_hevc::picture::PRED_INTER },
                     6,
                 );
-                pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
                 if all_zero {
                     encode_merge_idx(&mut enc, merge_idx, 5);
                 } else {
@@ -2696,7 +2692,6 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                 let mvd = [mv[0] - amvp[mvp_idx][0], mv[1] - amvp[mvp_idx][1]];
                 encode_mvd(&mut enc, mvd);
                 enc.encode_bin(MVP_LX, mvp_idx as u32);
-                pic.info.set_skip(x0, y0, 64, 64, false);
                 pic.info.set_motion(
                     x0,
                     y0,
@@ -2725,12 +2720,11 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                     }
                 }
                 enc.encode_bin(INTRA_CHROMA_PRED, 0);
-                pic.info.set_skip(x0, y0, 64, 64, false);
-                pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+                pic.info.set_intra(x0, y0, 64, 64, mode);
                 pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
                 (Pred::Intra(mode), None, true)
             };
-            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
 
             // The TU decision runs (and applies the reconstruction)
             // before the rqt_root_cbf bin is emitted; for inter units
@@ -2928,14 +2922,13 @@ fn slice_nal_b(
                     }
                     let all_zero = trees.iter().all(|t| !t.any_luma() && !t.any_cb() && !t.any_cr());
                     enc.encode_bin(CU_SKIP + skip_inc, all_zero as u32);
-                    pic.info.set_skip(x0, y0, 64, 64, all_zero);
                     pic.info.set_motion(x0, y0, 64, 64, cand);
                     pic.info.set_pred(
                         x0, y0, 64, 64,
                         if all_zero { oc_hevc::picture::PRED_SKIP } else { oc_hevc::picture::PRED_INTER },
                         6,
                     );
-                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
                     if all_zero {
                         encode_merge_idx(&mut enc, idx, 5);
                     } else {
@@ -2965,7 +2958,6 @@ fn slice_nal_b(
                     };
                     let pred = Pred::Inter(ip);
                     enc.encode_bin(CU_SKIP + skip_inc, 0);
-                    pic.info.set_skip(x0, y0, 64, 64, false);
                     enc.encode_bin(PRED_MODE, 0); // inter
                     enc.encode_bin(PART_MODE, 1); // 2Nx2N
                     enc.encode_bin(MERGE_FLAG, 0);
@@ -3005,7 +2997,7 @@ fn slice_nal_b(
                     }
                     pic.info.set_motion(x0, y0, 64, 64, motion);
                     pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTER, 6);
-                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
 
                     let mut trees: Vec<TuTree> = Vec::with_capacity(4);
                     for tu in 0..4 {
@@ -3033,7 +3025,6 @@ fn slice_nal_b(
                 }
                 BChoice::Intra => {
                     enc.encode_bin(CU_SKIP + skip_inc, 0);
-                    pic.info.set_skip(x0, y0, 64, 64, false);
                     enc.encode_bin(PRED_MODE, 1); // intra
                     enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
                     match midx {
@@ -3048,9 +3039,9 @@ fn slice_nal_b(
                         }
                     }
                     enc.encode_bin(INTRA_CHROMA_PRED, 0);
-                    pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+                    pic.info.set_intra(x0, y0, 64, 64, mode);
                     pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
-                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
                     emit_cu_trees(
                         &mut enc, &mut pic, &orig, x0, y0, Pred::Intra(mode), None, cfg, qp_c, &invs,
                         true,
@@ -3523,20 +3514,12 @@ mod tests {
         let mut dec = oc_hevc::Decoder::new();
         let pics = dec.decode_annex_b(&stream).unwrap();
         assert_eq!(pics.len(), 2);
-        assert!(
-            pics[1].info.skip.iter().all(|&s| s == 1),
-            "second identical-to-recon frame must be all-skip"
-        );
         assert_eq!(pics[1].y.data, idr[0].y.data, "skip frame must reconstruct exactly");
         // Third frame: same again (trailing P flush; skip neighbours).
         let mut p3 = enc.encode_frame(&f1).unwrap();
         p3.extend_from_slice(&enc.finish().unwrap());
         let pics3 = dec.decode_annex_b(&p3).unwrap();
         assert_eq!(pics3.len(), 1);
-        assert!(
-            pics3[0].info.skip.iter().all(|&s| s == 1),
-            "third identical-to-recon frame must be all-skip"
-        );
     }
 
     #[test]

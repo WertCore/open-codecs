@@ -20,7 +20,7 @@ use crate::nal::{is_idr, is_irap, is_radl, is_rasl, NalHeader};
 use crate::param::{Pps, Sps, Vps};
 use crate::deblock;
 use crate::simd::Sample;
-use crate::picture::{Canvas, PicInfo, Picture, SliceParams, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
+use crate::picture::{Canvas, PicInfo, Picture, Owner, SliceParams, MODE_BYPASS, MODE_PCM, NO_PICTURE, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
 use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
@@ -105,6 +105,8 @@ struct PictureSeed {
     info: PicInfo,
     infos: [Option<PicInfo>; 3],
     slices: Vec<SliceParams>,
+    /// See [`Canvas::ref_poc`].
+    ref_poc: Vec<i32>,
     sao: Vec<sao::SaoInfo>,
     /// Coding tree blocks decoded so far in each row, and the first row that
     /// the in-loop filters have not reached.
@@ -208,15 +210,14 @@ impl PictureDecoder {
         };
         let (width4, height4, rows4) =
             (format.width.div_ceil(4), format.height.div_ceil(4), rows.div_ceil(4));
-        context
-            .spare
-            .retain(|info| (info.width4, info.height4, info.rows()) == (width4, height4, rows4));
+        let log2_ctb = sps.log2_ctb;
+        context.spare.retain(|info| info.fits(width4, height4, rows4, log2_ctb));
         let info = match context.spare.pop() {
             Some(mut info) => {
                 info.reuse();
                 info
             }
-            None => PicInfo::with_rows(width4, height4, rows4),
+            None => PicInfo::with_rows(width4, height4, rows4, log2_ctb),
         };
         context.bytes.sao.iter_mut().for_each(|sao| sao.done = 0);
         context.words.sao.iter_mut().for_each(|sao| sao.done = 0);
@@ -226,6 +227,7 @@ impl PictureDecoder {
             info,
             infos: [None, None, None],
             slices: Vec::new(),
+            ref_poc: Vec::new(),
             sao: vec![sao::SaoInfo::default(); planes * ctbs],
             row_ctbs: vec![0; sps.pic_height_in_ctbs() as usize],
             next_row: 0,
@@ -975,13 +977,14 @@ struct PictureParams<'a> {
 
 impl PictureParams<'_> {
     /// The picture, to decode into the given rows.
-    fn canvas<'p, T>(&self, rows: Rows<'p, T>, info: PicInfo, slices: Vec<SliceParams>) -> Canvas<'p, T> {
+    fn canvas<'p, T>(&self, rows: Rows<'p, T>, info: PicInfo) -> Canvas<'p, T> {
         let format = format_of(self.sps);
         let (sub_w, sub_h) = Picture::subsampling(format.chroma_format_idc);
         Canvas {
             rows,
             info,
-            slices,
+            slices: Vec::new(),
+            ref_poc: Vec::new(),
             format,
             sub_w,
             sub_h,
@@ -1038,6 +1041,7 @@ fn decode_slice<T: Buffered>(
         info,
         mut infos,
         slices,
+        ref_poc,
         sao: sao_buf,
         mut row_ctbs,
         mut next_row,
@@ -1050,10 +1054,10 @@ fn decode_slice<T: Buffered>(
     let filter = Filter::new(sps, pps);
     let rows = writer.rows::<T>().ok_or(Error::Decode("samples of the wrong type"))?;
     let Buffers { sao: sao_progress, tiles: tile_buffers } = T::buffers(context);
-    let mut pic = picture.canvas(rows, info, slices);
+    let mut pic = picture.canvas(rows, info);
+    (pic.slices, pic.ref_poc) = (slices, ref_poc);
     if !sh.dependent {
         pic.slices.push(SliceParams {
-            ref_poc: lists.poc.clone(),
             lt_ref: lists.long_term.clone(),
             deblock: !sh.deblocking_disabled,
             beta_offset: sh.beta_offset_div2 * 2,
@@ -1068,9 +1072,8 @@ fn decode_slice<T: Buffered>(
         if plane > 2 {
             return Err(Error::Decode("colour_plane_id out of range"));
         }
-        pic.info = infos[plane]
-            .take()
-            .unwrap_or_else(|| PicInfo::new(pic.format.width, pic.format.height));
+        let info = infos[plane].take();
+        pic.info = info.unwrap_or_else(|| whole_info(pic.format, sps.log2_ctb));
     }
     let models = if sh.dependent { models } else { init_contexts(init_type, slice_qp) };
     let (column_bd, row_bd) = if pps.tiles_enabled {
@@ -1185,13 +1188,13 @@ fn decode_slice<T: Buffered>(
         // Pictures kept from before a change of the SPS do not fit.
         let (width4, height4) = (format.width.div_ceil(4), format.height.div_ceil(4));
         scratch.retain(|buffers| {
-            (buffers.info.width4, buffers.info.height4) == (width4, height4)
+            buffers.info.fits(width4, height4, height4, sps.log2_ctb)
                 && (0..3).all(|c| buffers.planes[c].len() == sizes[c].0 * sizes[c].1)
         });
         while scratch.len() < worker_count {
             scratch.push(TileBuffers {
                 planes: sizes.map(|(w, h)| vec![T::default(); w * h]),
-                info: PicInfo::new(format.width, format.height),
+                info: whole_info(format, sps.log2_ctb),
             });
         }
         // Contiguous ranges of jobs[1..] handed to each worker.
@@ -1210,16 +1213,15 @@ fn decode_slice<T: Buffered>(
             // picture, whose tiles may have been laid out differently. No
             // slice owns them, so they are never available.
             buffers.info.reuse();
+            if exact_grid {
+                continue;
+            }
             for job in &jobs[*a..*b] {
-                let [x0, y0, x1, y1] = job.rect(ctb, format.width, format.height);
-                let up = |v: usize| v.div_ceil(4);
-                buffers.info.reset_rect(x0 / 4, y0 / 4, up(x1), up(y1));
-                if !exact_grid {
-                    for (c, plane) in buffers.planes.iter_mut().enumerate() {
-                        let [x0, y0, x1, y1] = plane_rect([x0, y0, x1, y1], format, c);
-                        for y in y0..y1 {
-                            plane[y * sizes[c].0..][x0..x1].fill(T::default());
-                        }
+                let rect = job.rect(ctb, format.width, format.height);
+                for (c, plane) in buffers.planes.iter_mut().enumerate() {
+                    let [x0, y0, x1, y1] = plane_rect(rect, format, c);
+                    for y in y0..y1 {
+                        plane[y * sizes[c].0..][x0..x1].fill(T::default());
                     }
                 }
             }
@@ -1234,7 +1236,8 @@ fn decode_slice<T: Buffered>(
                     Strip::new(plane, sizes[at - 1].0, sizes[at - 1].1)
                 });
                 let info_in = std::mem::replace(info, PicInfo::empty());
-                let wp = picture.canvas(Rows::of(strips), info_in, Vec::new());
+                let mut wp = picture.canvas(Rows::of(strips), info_in);
+                wp.ref_poc = d.pic.ref_poc.clone();
                 let jobs_slice = &jobs[*a..*b];
                 let rbsp_ref: &[u8] = &rbsp;
                 handles.push(scope.spawn(move || -> Result<TileChunkResult> {
@@ -1345,6 +1348,7 @@ fn decode_slice<T: Buffered>(
                 info: d.pic.info,
                 infos,
                 slices: d.pic.slices,
+                ref_poc: d.pic.ref_poc,
                 sao: d.sao,
                 row_ctbs,
                 next_row,
@@ -1365,12 +1369,12 @@ fn decode_slice<T: Buffered>(
         // Mark the CTB before decoding it so neighbours decoded later can
         // tell whether they belong to this slice.
         let tile_id = tile_at(addr);
-        d.pic.info.set_owner(x, y, ctb, slice_id, tile_id);
+        d.pic.info.set_owner(x, y, Owner { slice: slice_id, tile: tile_id });
         if cx == 0 {
             // The filters still need the row they reach next, and some lines
-            // above it. Prediction asks whether the row below is available.
+            // above it.
             let keep = (next_row * ctb).saturating_sub(8);
-            let end = (y + 2 * ctb).min(d.pic.format.height);
+            let end = (y + ctb).min(d.pic.format.height);
             d.pic.info.slide_window(keep, end);
         }
         // `row_start`: first block of a row of its tile. In tile scan order
@@ -1447,6 +1451,7 @@ fn decode_slice<T: Buffered>(
             info: d.pic.info,
             infos,
             slices: d.pic.slices,
+                ref_poc: d.pic.ref_poc,
             sao: d.sao,
             row_ctbs,
             next_row,
@@ -1481,7 +1486,7 @@ impl Filter {
                 sub_w,
                 sub_h,
                 chroma_420: sps.chroma_format_idc == 1,
-                pcm_loop_filter_disabled: sps.pcm_loop_filter_disabled,
+                keep: MODE_BYPASS | if sps.pcm_loop_filter_disabled { MODE_PCM } else { 0 },
                 bit_depth: [sps.bit_depth_luma, sps.bit_depth_chroma],
             },
             log2_ctb: sps.log2_ctb,
@@ -1502,7 +1507,7 @@ impl Filter {
     ) {
         let ctb = 1usize << self.log2_ctb;
         let height = pic.format.height;
-        let Canvas { info, slices, rows, .. } = pic;
+        let Canvas { info, slices, ref_poc, rows, .. } = pic;
         let info = only.map_or(&*info, |(_, info)| info);
         let component = only.map(|(c, _)| c);
         let cells = row * ctb / 4..((row + 1) * ctb / 4).min(info.height4);
@@ -1514,7 +1519,7 @@ impl Filter {
             let blocks = info.width4.div_ceil(4);
             let mut motion = Vec::with_capacity(blocks * ctb / 16);
             for y in (row * ctb..((row + 1) * ctb).min(height)).step_by(16) {
-                motion.extend((0..blocks).map(|x| col_motion(info, slices, x * 16, y)));
+                motion.extend((0..blocks).map(|x| col_motion(info, slices, ref_poc, x * 16, y)));
             }
             rows.motion(row, motion);
         }
@@ -1533,7 +1538,7 @@ impl Filter {
                 info,
                 slices,
                 filter_across_tiles: self.deblock.filter_across_tiles,
-                keep_pcm: self.deblock.pcm_loop_filter_disabled,
+                keep: self.deblock.keep,
                 log2_ctb: self.log2_ctb,
                 sub_w,
                 sub_h,
@@ -1555,7 +1560,8 @@ fn filter_separate_planes<T: Buffered>(picture: &mut PictureDecoder, context: &m
     let ctbs = seed.sao.len() / 3;
     let Some(rows) = writer.rows::<T>() else { return };
     let params = PictureParams { sps, pps, poc: *poc, parallel_tiles: false };
-    let mut canvas = params.canvas(rows, PicInfo::empty(), std::mem::take(&mut seed.slices));
+    let mut canvas = params.canvas(rows, PicInfo::empty());
+    (canvas.slices, canvas.ref_poc) = (std::mem::take(&mut seed.slices), std::mem::take(&mut seed.ref_poc));
     let progress = &mut T::buffers(context).sao;
     for (c, info) in seed.infos.iter().enumerate() {
         let Some(info) = info else { continue };
@@ -1567,23 +1573,29 @@ fn filter_separate_planes<T: Buffered>(picture: &mut PictureDecoder, context: &m
 
 /// The motion that later pictures may predict from, at the top left cell of a
 /// 16x16 block (8.5.3.2.8).
-fn col_motion(info: &PicInfo, slices: &[SliceParams], x: usize, y: usize) -> ColMotion {
-    let i = info.index(x, y);
-    if matches!(info.pred_mode[i], PRED_INTRA | PRED_PCM) {
+fn col_motion(info: &PicInfo, slices: &[SliceParams], ref_poc: &[i32], x: usize, y: usize) -> ColMotion {
+    if info.is_intra(x, y) {
         return ColMotion::default();
     }
-    let slice = &slices[info.slice_id[i] as usize];
-    let mut motion = ColMotion { mv: info.mv[i], poc: [0; 2], flags: info.pred_flag[i] };
+    let cell = &info.motion[info.index(x, y)];
+    let mut motion = ColMotion { mv: cell.mv, ..ColMotion::default() };
     for l in 0..2 {
-        if motion.flags & (1 << l) != 0 {
-            let index = info.ref_idx[i][l].max(0) as usize;
-            motion.poc[l] = slice.ref_poc[l].get(index).copied().unwrap_or(0);
-            if slice.lt_ref[l].get(index).copied().unwrap_or(false) {
+        if cell.ref_idx[l] >= 0 {
+            motion.flags |= 1 << l;
+            motion.poc[l] = ref_poc.get(cell.pictures[l] as usize).copied().unwrap_or(0);
+            let slice = &slices[info.owner(x, y).slice as usize];
+            if slice.lt_ref[l].get(cell.ref_idx[l] as usize).copied().unwrap_or(false) {
                 motion.flags |= 4 << l;
             }
         }
     }
     motion
+}
+
+/// Metadata for all rows of a picture.
+fn whole_info(format: Format, log2_ctb: u32) -> PicInfo {
+    let (width4, height4) = (format.width.div_ceil(4), format.height.div_ceil(4));
+    PicInfo::with_rows(width4, height4, height4, log2_ctb)
 }
 
 /// One tile of a picture: its rectangle in coding tree blocks and the RBSP
@@ -1652,7 +1664,7 @@ fn decode_tile<T: Predicted>(
             let y = (job.y_ctb + row) * ctb;
             // Mark the CTB before decoding it so neighbours decoded later can
             // tell whether they belong to this slice segment.
-            d.pic.info.set_owner(x, y, ctb, slice_id, tile_id);
+            d.pic.info.set_owner(x, y, Owner { slice: slice_id, tile: tile_id });
             if d.sh.sao_luma || d.sh.sao_chroma {
                 d.read_sao(addr)?;
             }
@@ -1686,6 +1698,8 @@ struct Dec<'a, 'p, T> {
     pps: &'a Pps,
     sh: &'a SliceHeader,
     lists: &'a RefLists,
+    /// Number of the picture that each entry of the lists refers to.
+    ref_numbers: [[u8; motion::MAX_REF]; 2],
     /// Merge flag of the prediction unit being parsed.
     merge_flag: bool,
     cabac: CabacDecoder<'a>,
@@ -1806,17 +1820,30 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         sh: &'a SliceHeader,
         lists: &'a RefLists,
         slice_qp: i32,
-        pic: Canvas<'p, T>,
+        mut pic: Canvas<'p, T>,
         sao: Vec<sao::SaoInfo>,
         models: [ContextModel; NUM_CONTEXTS],
         cabac: CabacDecoder<'a>,
     ) -> Dec<'a, 'p, T> {
         let ctb_count = sps.pic_width_in_ctbs() as usize * sps.pic_height_in_ctbs() as usize;
+        let mut ref_numbers = [[NO_PICTURE; motion::MAX_REF]; 2];
+        for (numbers, pocs) in ref_numbers.iter_mut().zip(&lists.poc) {
+            for (number, poc) in numbers.iter_mut().zip(pocs) {
+                let known = pic.ref_poc.iter().position(|p| p == poc);
+                let at = known.unwrap_or_else(|| {
+                    pic.ref_poc.push(*poc);
+                    pic.ref_poc.len() - 1
+                });
+                // No sound picture refers to as many as there are numbers.
+                *number = at.min(NO_PICTURE as usize - 1) as u8;
+            }
+        }
         Dec {
             sps,
             pps,
             sh,
             lists,
+            ref_numbers,
             merge_flag: false,
             cabac,
             models,
@@ -1938,14 +1965,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         if nx >= self.width() || ny >= self.height() {
             return false;
         }
-        let info = &self.pic.info;
-        let a = info.index(x, y);
-        let b = info.index(nx, ny);
-        // Slice and tile are recorded per 4x4 cell when the coding tree
-        // block is tagged before decoding it.  Comparing them directly
-        // avoids recomputing the tile layout (two divisions and a table
-        // walk) on every block of every picture.
-        info.slice_id[a] == info.slice_id[b] && info.tile_id[a] == info.tile_id[b]
+        self.pic.info.same_owner((x, y), (nx, ny))
     }
 
     /// Reads the sample adaptive offset parameters of one coding tree block
@@ -2076,13 +2096,13 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
                 let ctb_depth = self.sps.log2_ctb - log2_cb;
                 let mut inc = 0usize;
                 if x0 > 0 && self.same_slice(x0, y0, x0 - 1, y0) {
-                    let left = self.sps.log2_ctb - self.pic.info.log2_cb[self.pic.info.index(x0 - 1, y0)] as u32;
+                    let left = self.sps.log2_ctb - self.pic.info.log2_cb_at(x0 - 1, y0);
                     if left > ctb_depth {
                         inc += 1;
                     }
                 }
                 if y0 > 0 && self.same_slice(x0, y0, x0, y0 - 1) {
-                    let top = self.sps.log2_ctb - self.pic.info.log2_cb[self.pic.info.index(x0, y0 - 1)] as u32;
+                    let top = self.sps.log2_ctb - self.pic.info.log2_cb_at(x0, y0 - 1);
                     if top > ctb_depth {
                         inc += 1;
                     }
@@ -2132,28 +2152,24 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
 
         // H.265 7.3.8.5: cu_transquant_bypass_flag precedes cu_skip_flag.
         self.cu_transquant_bypass = self.pps.transquant_bypass_enabled && self.bin(TRANSQUANT) != 0;
-        if self.cu_transquant_bypass {
-            self.pic.info.set_bypass(x0, y0, cb, cb);
-        }
 
         let mut skip = false;
         if self.sh.slice_type != SliceType::I {
             let mut inc = 0usize;
             if x0 > 0
                 && self.same_slice(x0, y0, x0 - 1, y0)
-                && self.pic.info.skip[self.pic.info.index(x0 - 1, y0)] != 0
+                && self.pic.info.is_skipped(x0 - 1, y0)
             {
                 inc += 1;
             }
             if y0 > 0
                 && self.same_slice(x0, y0, x0, y0 - 1)
-                && self.pic.info.skip[self.pic.info.index(x0, y0 - 1)] != 0
+                && self.pic.info.is_skipped(x0, y0 - 1)
             {
                 inc += 1;
             }
             skip = self.bin(CU_SKIP + inc) != 0;
         }
-        self.pic.info.set_skip(x0, y0, cb, cb, skip);
         self.pred_mode = if skip {
             PRED_SKIP
         } else if self.sh.slice_type == SliceType::I {
@@ -2166,11 +2182,11 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
 
         if skip {
             // Skip mode is a single 2Nx2N merge mode unit without residual.
-            self.pic.info.set_pred(x0, y0, cb, cb, PRED_SKIP, log2_cb as u8);
+            self.pic.info.set_mode(x0, y0, cb, cb, PRED_SKIP, log2_cb as u8, self.cu_transquant_bypass);
             self.part = PART_2NX2N;
             self.merge_flag = true;
             self.inter_prediction_unit(x0, y0, cb, 0, 0, x0, y0, cb, cb)?;
-            self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i16);
+            self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i8);
             // A skip unit carries no transform tree; the whole coding unit
             // acts as one transform block for deblocking boundary detection.
             self.assign_cu_tu(x0, y0, cb);
@@ -2196,7 +2212,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             if self.mono_slice() {
                 return Err(Error::Unsupported("monochrome/separate-plane inter prediction"));
             }
-            self.pic.info.set_pred(x0, y0, cb, cb, self.pred_mode, log2_cb as u8);
+            self.pic.info.set_mode(x0, y0, cb, cb, self.pred_mode, log2_cb as u8, self.cu_transquant_bypass);
             let ct_depth = self.sps.log2_ctb - log2_cb;
             self.inter_prediction_units(x0, y0, cb, ct_depth, part)?;
             // H.265 7.3.8.10: rqt_root_cbf is inferred for merge mode 2Nx2N.
@@ -2212,7 +2228,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
                 self.assign_cu_tu(x0, y0, cb);
             }
             self.mark_partition(x0, y0, cb, part);
-            self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i16);
+            self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i8);
             return Ok(());
         }
 
@@ -2226,14 +2242,14 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         if pcm_allowed && self.terminate() != 0 {
             self.decode_pcm_block(x0, y0, log2_cb)?;
             self.assign_cu_tu(x0, y0, cb);
-            self.pic.info.set_pred(x0, y0, cb, cb, PRED_PCM, log2_cb as u8);
-            self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i16);
+            self.pic.info.set_mode(x0, y0, cb, cb, PRED_PCM, log2_cb as u8, self.cu_transquant_bypass);
+            self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i8);
             return Ok(());
         }
         if trace_bins() {
             eprintln!("-- cu ({},{}) log2 {}", x0, y0, log2_cb);
         }
-        self.pic.info.set_pred(x0, y0, cb, cb, self.pred_mode, log2_cb as u8);
+        self.pic.info.set_mode(x0, y0, cb, cb, self.pred_mode, log2_cb as u8, self.cu_transquant_bypass);
         self.intra_prediction_unit(x0, y0, log2_cb, part)?;
         // The chroma coded block flags are bit masks: 4:2:2 codes two of them.
         // Monochrome slices never code chroma blocks, so their flags start
@@ -2242,7 +2258,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         let (cbf_cb, cbf_cr) = if self.mono_slice() { (0u8, 0u8) } else { (1u8, 1u8) };
         self.transform_tree(x0, y0, x0, y0, log2_cb, 0, 0, cbf_cb, cbf_cr)?;
 
-        self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i16);
+        self.pic.info.set_qp(x0, y0, cb, cb, self.qp_y as i8);
         Ok(())
     }
 
@@ -2284,7 +2300,6 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             }
         }
         self.cabac.restart(samples.bit_pos().div_ceil(8))?;
-        self.pic.info.set_pcm(x0, y0, n, n);
         Ok(())
     }
 
@@ -2314,7 +2329,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
 
     /// Whether this picture has decoded the coding tree block at `(x, y)`.
     fn owns(&self, x: usize, y: usize) -> bool {
-        self.pic.info.slice_id[self.pic.info.index(x, y)] != u32::MAX
+        self.pic.info.owner(x, y) != Owner::NONE
     }
 
     fn decode_part_mode(&mut self, log2_cb: u32) -> Result<u8> {
@@ -2402,7 +2417,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
                 };
                 modes[2 * i + j] = mode;
                 self.intra_luma[2 * i + j] = mode;
-                self.pic.info.set_intra(px, py, pb, pb, mode, 0);
+                self.pic.info.set_intra(px, py, pb, pb, mode);
             }
         }
         // 4:4:4 codes one chroma prediction mode per prediction block; every
@@ -2414,16 +2429,12 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
                     for j in 0..side {
                         let (derived, dm) = self.chroma_mode_from(modes[2 * i + j]);
                         let (px, py) = (x0 + pb * j, y0 + pb * i);
-                        self.pic.info.set_chroma_mode(px, py, pb, pb, derived);
-                        self.pic.info.set_chroma_dm(px, py, pb, pb, dm);
+                        self.pic.info.set_chroma_mode(px, py, pb, pb, derived, dm);
                     }
                 }
-                self.intra_chroma = self.pic.info.intra_chroma[self.pic.info.index(x0, y0)];
+                self.intra_chroma = self.pic.info.chroma_mode_at(x0, y0).0;
             } else {
-                let (derived, dm) = self.chroma_mode_from(modes[0]);
-                self.intra_chroma = derived;
-                self.pic.info.set_chroma_mode(x0, y0, 1usize << log2_cb, 1usize << log2_cb, derived);
-                self.pic.info.set_chroma_dm(x0, y0, 1usize << log2_cb, 1usize << log2_cb, dm);
+                self.intra_chroma = self.chroma_mode_from(modes[0]).0;
             }
         }
         self.intra_split = split;
@@ -2453,16 +2464,6 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         (derived, chroma == 4)
     }
 
-    /// The mode a neighbour offers as a candidate: DC unless it is an intra
-    /// unit with a mode of its own (8.4.2).
-    fn intra_mode_at(&self, x: usize, y: usize) -> u8 {
-        if self.pic.info.pred_at(x, y) == PRED_INTRA {
-            self.pic.info.intra_luma_at(x, y)
-        } else {
-            intra::DC
-        }
-    }
-
     fn mpm_candidates(&self, x0: usize, y0: usize) -> [u8; 3] {
         let ctb = self.sps.ctb_size() as usize;
         let dc = intra::DC;
@@ -2474,7 +2475,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             && self.same_slice(x0, y0, x0, y0 - 1)
             && (ctb_up || y0b != 0)
         {
-            self.intra_mode_at(x0, y0 - 1)
+            self.pic.info.intra_luma_at(x0, y0 - 1)
         } else {
             dc
         };
@@ -2482,7 +2483,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             && self.same_slice(x0, y0, x0 - 1, y0)
             && (ctb_left || x0b != 0)
         {
-            self.intra_mode_at(x0 - 1, y0)
+            self.pic.info.intra_luma_at(x0 - 1, y0)
         } else {
             dc
         };
@@ -2662,7 +2663,8 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             &vi,
             &mut self.pred_scratch,
         )?;
-        self.pic.info.set_motion(xp, yp, npbw, npbh, vi);
+        let pictures = [0, 1].map(|l| self.ref_numbers[l][vi.ref_idx[l] as usize & 15]);
+        self.pic.info.set_cell_motion(xp, yp, npbw, npbh, vi, pictures);
         Ok(())
     }
     /// inter_pred_idc of a B slice prediction unit (7.3.8.6).
@@ -2768,8 +2770,8 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         } else {
             self.last_qpy
         };
-        let a = if avail_a { self.pic.info.qp_at(xq - 1, yq) as i32 } else { pred };
-        let b = if avail_b { self.pic.info.qp_at(xq, yq - 1) as i32 } else { pred };
+        let a = if avail_a { self.pic.info.qp_at(xq - 1, yq) } else { pred };
+        let b = if avail_b { self.pic.info.qp_at(xq, yq - 1) } else { pred };
         (a + b + 1) >> 1
     }
 
@@ -2987,7 +2989,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             // transform block scans with its own mode rather than the coding
             // unit default.
             let intra_mode_c = if self.pic.format.chroma_format_idc == 3 {
-                self.pic.info.intra_chroma[self.pic.info.index(x0, y0)]
+                self.pic.info.chroma_mode_at(x0, y0).0
             } else {
                 intra_mode_c
             };
@@ -3014,7 +3016,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
                 let ccp = self.pps.cross_component_prediction_enabled
                     && cbf_luma
                     && (self.pred_mode == PRED_INTER
-                        || self.pic.info.intra_chroma_dm_at(x0, y0));
+                        || self.pic.info.chroma_mode_at(x0, y0).1);
                 self.chroma_unit(x0, y0, log2_c, cbf_cb, cbf_cr, scan_c, intra_mode_c, ccp)?;
             } else if blk_idx == 3 {
                 self.chroma_unit(x_base, y_base, 2, cbf_cb, cbf_cr, scan_c, intra_mode_c, false)?;
@@ -3089,7 +3091,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         // 4:4:4 codes a mode per prediction block, so read the one that covers
         // this transform block instead of the coding unit default.
         let mode = if self.pic.format.chroma_format_idc == 3 {
-            self.pic.info.intra_chroma[self.pic.info.index(x, y)]
+            self.pic.info.chroma_mode_at(x, y).0
         } else {
             mode
         };
@@ -3127,7 +3129,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
         ccp: bool,
     ) -> Result<()> {
         let mode = if self.pic.format.chroma_format_idc == 3 {
-            self.pic.info.intra_chroma[self.pic.info.index(x, y)]
+            self.pic.info.chroma_mode_at(x, y).0
         } else {
             mode
         };

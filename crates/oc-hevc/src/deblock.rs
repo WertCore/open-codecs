@@ -8,7 +8,7 @@
 
 use crate::frame::Strip;
 use crate::simd::{I16x8, Sample};
-use crate::picture::{PicInfo, SliceParams, EDGE_PU, EDGE_TU, PRED_INTRA, PRED_PCM};
+use crate::picture::{PicInfo, SliceParams, CODED, EDGE_PU, EDGE_TU, MODE_INTRA};
 
 /// H.265 table 8-23, tc prime for QP 0..53.
 const TC_TABLE: [i32; 54] = [
@@ -34,14 +34,10 @@ pub struct Params {
     pub sub_h: usize,
     /// 4:2:0 uses the chroma QP table; every other format keeps qPiC.
     pub chroma_420: bool,
-    /// PCM coding units are exempt from loop filtering (SPS
-    /// pcm_loop_filter_disabled_flag).
-    pub pcm_loop_filter_disabled: bool,
+    /// The bits in the mode of a block whose samples stay as they are.
+    pub keep: u8,
     pub bit_depth: [u32; 2],
 }
-
-/// Stands for "no reference picture"; -1 is a valid picture order count.
-const NO_POC: i32 = i32::MIN;
 
 fn chroma_qp_420(qp: i32) -> i32 {
     match qp {
@@ -61,99 +57,71 @@ pub struct Input<'a> {
 
 impl Input<'_> {
     /// Boundary strength of the edge between two neighbouring 4x4 cells
-    /// (8.7.2.4). `q` is the block right of or below the edge, `marks` what
-    /// the decoder recorded about the edge.
-    #[inline]
+    /// (8.7.2.4), if it may be filtered at all. `q` is the block right of or
+    /// below the edge, `marks` what the decoder recorded about the edge.
+    #[inline(always)]
     fn strength(&self, q: usize, p: usize, marks: u8) -> u8 {
         let info = self.info;
-        // The parameters of an edge come from the slice of the coding block
-        // whose left or top edge it is, which is the q side (8.7.2.3).
-        let (sq, sp) = (info.slice_id[q], info.slice_id[p]);
-        let slice = &self.slices[sq as usize];
-        if !slice.deblock
-            || (!slice.filter_across && sq != sp)
-            || (!self.params.filter_across_tiles && info.tile_id[q] != info.tile_id[p])
-        {
-            return 0;
-        }
-        let intra = |i: usize| matches!(info.pred_mode[i], PRED_INTRA | PRED_PCM);
-        if intra(q) || intra(p) {
+        if (info.modes[q] | info.modes[p]) & MODE_INTRA != 0 {
             return 2;
         }
-        if marks & EDGE_TU != 0 && (info.cbf_luma[q] | info.cbf_luma[p]) != 0 {
+        if marks & EDGE_TU != 0 && (info.edges[q] | info.edges[p]) & CODED != 0 {
             return 1;
         }
-        // Most neighbours that get here move together.
-        if sq == sp
-            && info.mv[q] == info.mv[p]
-            && info.ref_idx[q] == info.ref_idx[p]
-            && info.pred_flag[q] == info.pred_flag[p]
-        {
-            return 0;
-        }
-        self.motion_differs(q, p) as u8
-    }
-
-    /// Whether two inter cells use other pictures or vectors a whole sample
-    /// or more apart. Pictures are told apart by their order count.
-    fn motion_differs(&self, q: usize, p: usize) -> bool {
-        let info = self.info;
-        let motion = |i: usize| {
-            let slice = &self.slices[info.slice_id[i] as usize];
-            [0, 1].map(|l| {
-                if info.pred_flag[i] & (1 << l) == 0 {
-                    return (NO_POC, [0, 0]);
-                }
-                let index = info.ref_idx[i][l].max(0) as usize;
-                (
-                    slice.ref_poc[l].get(index).copied().unwrap_or(NO_POC),
-                    info.mv[i][l],
-                )
-            })
-        };
-        let ([(p0, mp0), (p1, mp1)], [(q0, mq0), (q1, mq1)]) = (motion(p), motion(q));
+        // Vectors a whole sample or more apart, or other pictures. These are
+        // told apart by their order count, which is what the numbers do.
+        let (p, q) = (&info.motion[p], &info.motion[q]);
         let far = |a: [i16; 2], b: [i16; 2]| {
-            (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= 4
+            a[0].abs_diff(b[0]) >= 4 || a[1].abs_diff(b[1]) >= 4
         };
-        let straight = far(mp0, mq0) || far(mp1, mq1);
-        let crossed = far(mp0, mq1) || far(mp1, mq0);
-        if (p0, p1) == (q0, q1) {
-            straight && (p0 != p1 || crossed)
-        } else if (p0, p1) == (q1, q0) {
-            crossed
-        } else {
-            true
+        let [p0, p1] = p.pictures;
+        let straight = far(p.mv[0], q.mv[0]) || far(p.mv[1], q.mv[1]);
+        if p.pictures == q.pictures {
+            if !straight {
+                return 0;
+            }
+            if p0 != p1 {
+                return 1;
+            }
+        } else if [p1, p0] != q.pictures {
+            return 1;
         }
+        (far(p.mv[0], q.mv[1]) || far(p.mv[1], q.mv[0])) as u8
     }
 
-    /// Whether the samples of a cell must stay as they are.
-    #[inline]
-    fn untouched(&self, i: usize) -> bool {
-        let info = self.info;
-        info.any_lossless
-            && (info.bypass[i] != 0 || (self.params.pcm_loop_filter_disabled && info.pcm[i] != 0))
-    }
-
-    /// What the filter needs for one segment of an edge, between the cells `p`
-    /// and `q`, or `None` when it stays as it is.
-    #[inline]
-    fn segment(&self, q: usize, back: usize, marks: u8) -> Option<Segment> {
+    /// What the filter needs for one segment of an edge, between the cell `q`
+    /// at `(x4, y4)` and the one `back` before it, or `None` when it stays as
+    /// it is.
+    #[inline(always)]
+    fn segment(&self, q: usize, back: usize, (x4, y4): (usize, usize), marks: u8) -> Option<Segment> {
         if marks == 0 {
             return None;
         }
+        let info = self.info;
         let p = q - back;
-        let strength = self.strength(q, p, marks);
-        if strength == 0 {
+        // The parameters of an edge come from the slice of the coding block
+        // whose left or top edge it is, which is the q side (8.7.2.3).
+        let (x, y) = (4 * x4, 4 * y4);
+        let owner = info.owner(x, y);
+        let slice = &self.slices[owner.slice as usize];
+        if !slice.deblock {
             return None;
         }
-        let info = self.info;
-        let slice = &self.slices[info.slice_id[q] as usize];
-        Some(Segment {
+        if !slice.filter_across || !self.params.filter_across_tiles {
+            let other = if back == 1 { info.owner(x - 1, y) } else { info.owner(x, y - 1) };
+            if (!slice.filter_across && other.slice != owner.slice)
+                || (!self.params.filter_across_tiles && other.tile != owner.tile)
+            {
+                return None;
+            }
+        }
+        let strength = self.strength(q, p, marks);
+        (strength != 0).then(|| Segment {
             strength,
             qp: (info.qp[q] as i32 + info.qp[p] as i32 + 1) >> 1,
             beta_offset: slice.beta_offset,
             tc_offset: slice.tc_offset,
-            keep: [self.untouched(p), self.untouched(q)],
+            keep: [p, q].map(|i| info.modes[i] & self.params.keep != 0),
         })
     }
 
@@ -180,6 +148,7 @@ impl Input<'_> {
         let (back, shift) = if vertical { (1, 0) } else { (w4, 2) };
         let mask = EDGE_TU | EDGE_PU;
         let end = cells.end;
+        let after = |x4: usize, y4: usize| if vertical { (x4, y4 + 1) } else { (x4 + 1, y4) };
         for y4 in cells.step_by(2) {
             if !vertical && y4 == 0 {
                 continue;
@@ -200,8 +169,8 @@ impl Input<'_> {
                 }
                 let q = row + x4;
                 let segments = [
-                    self.segment(q, back, pair[0]),
-                    self.segment(q + next, back, pair[1]),
+                    self.segment(q, back, (x4, y4), pair[0]),
+                    self.segment(q + next, back, after(x4, y4), pair[1]),
                 ];
                 if segments.iter().all(Option::is_none) {
                     continue;
