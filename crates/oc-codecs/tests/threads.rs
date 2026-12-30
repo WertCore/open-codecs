@@ -57,10 +57,16 @@ fn frames_are_the_same_with_any_number_of_threads() {
         assert!(!one.is_empty(), "{name}");
         // Compared only now, when the decoder is gone and all buffers that it
         // wanted back have been used again.
-        let one: Vec<_> = one.iter().map(|f| contents(f.as_ref().expect(&name))).collect();
+        let one: Vec<_> = one
+            .iter()
+            .map(|f| contents(f.as_ref().expect(&name)))
+            .collect();
         for threads in [Some(2), Some(5), None] {
             let frames = decode(codec, &data, threads);
-            let frames: Vec<_> = frames.iter().map(|f| contents(f.as_ref().expect(&name))).collect();
+            let frames: Vec<_> = frames
+                .iter()
+                .map(|f| contents(f.as_ref().expect(&name)))
+                .collect();
             assert!(frames == one, "{name} with {threads:?} threads");
         }
     }
@@ -88,7 +94,11 @@ fn damage_costs_the_same_pictures_with_any_number_of_threads() {
             let more = split(decode(codec, &data, Some(threads)));
             // HEVC reports a damaged picture once, or with one thread once for
             // each of its slices.
-            assert_eq!(more.1 > 0, one.1 > 0, "errors of {name} with {threads} threads");
+            assert_eq!(
+                more.1 > 0,
+                one.1 > 0,
+                "errors of {name} with {threads} threads"
+            );
             assert!(more.0 == one.0, "{name} with {threads} threads");
         }
         failed += one.1.min(1);
