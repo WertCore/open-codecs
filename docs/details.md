@@ -65,11 +65,15 @@ decodes both: `EXT_A_ericsson_3`, and `TSUNEQBD_A_MAIN10_Technicolor_2`, whose
 luma has 10 bits and chroma 9. Their pictures match the MD5s in the streams,
 which the script checks with `ocdecode --verify`. 124 of the 188 carry an MD5
 of every picture, which allows a second check that does not involve another
-decoder: all of those pictures match.
+decoder: all of those pictures match. It does not check their order, which
+only the comparison with FFmpeg does. The MD5s cover whole coded pictures, not
+only what is to be displayed; `RAP_B_Bossen_1` has pictures where the two
+differ.
 That run was made with an equivalent script at one thread and at several, on an
-aarch64 build and on an x86_64 one under Rosetta, which has no AVX2; the
-PowerShell script has not been run yet. The AVX2 kernels ran on a Windows
-machine: 63 MP4 clips, of 8 and 10 bits and of all chroma formats, match FFmpeg
+aarch64 build and on an x86_64 one under Rosetta; the PowerShell script has not
+been run yet. The x86_64 build gives the same bytes with and without AVX2, which
+Rosetta offers to programs started with `ROSETTA_ADVERTISE_AVX=1`. On a Windows
+machine with AVX2, 63 MP4 clips, of 8 and 10 bits and of all chroma formats, match FFmpeg
 with 1 and 8 threads.
 
 Speed of the HEVC decoder next to FFmpeg 9.1 on an Apple M2. Lower is better.
@@ -299,6 +303,11 @@ per core up to eight, `Codec::create_with_threads` as many as it is told. With
 more than one, the same pictures come a few units later, and so do the errors.
 With one, `decode` does all the work before it returns. A `Frame` does not copy
 the samples; it refers to those of the decoder, which are bytes for eight bits.
+
+NV12 from 8-bit 4:2:0, and P010 from 10-bit 4:2:0, have the same bytes as from
+FFmpeg. Where samples have to be converted the two can differ by 1 or 2: NV12
+from 10 bits is rounded here and cut off there, and 8-bit 4:2:2 and 4:4:4 are
+averaged and scaled to P010 in another way.
 
 Time from a file to frames that a renderer takes (NV12, or P010 for 10 bits), on
 an Apple M2 with 8 threads. Before is one thread for HEVC and AV1, and for all
@@ -595,7 +604,8 @@ test streams for 60 seconds from seed 1, mostly in parameter sets and slice
 headers. It fails if the decoder panics or hangs, or gives other pictures or
 errors with several threads than with one. `fuzz_hevc` in `oc-hevc` and
 `fuzz_av1` in `oc-av1` do the same for the other two; what they share is in
-`crates/oc-fuzz`.
+`crates/oc-fuzz`. For HEVC they only compare whether there were errors: one
+thread reports every damaged slice, and several the first one of a picture.
 
 `cargo test --release` runs the unit tests, including the inverse
 quantisation with scaling factors, the scaling list tables and derivation

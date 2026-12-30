@@ -83,8 +83,8 @@ fn digests(nal: &[u8]) -> Option<Vec<Digest>> {
     None
 }
 
-/// The same MD5s, of a picture that was decoded. They cover all of it, also
-/// what is not to be displayed.
+/// The same MD5s, of a picture that was decoded. They cover all of the coded
+/// picture (D.3.19), also what is outside of the conformance window.
 fn digests_of(frame: &DecodedFrame) -> Vec<Digest> {
     let components = if frame.chroma_format_idc() == 0 { 1 } else { 3 };
     let depths = frame.bit_depths();
@@ -103,7 +103,8 @@ fn digests_of(frame: &DecodedFrame) -> Vec<Digest> {
 
 /// Collects the MD5s of a stream and those of its pictures. The messages are
 /// in decoding order and the pictures in output order, and some may not be
-/// output at all, so they are only compared at the end.
+/// output at all, so they are only compared at the end. That does not tell
+/// whether the pictures are in the right order.
 #[derive(Default)]
 pub struct Verifier {
     expected: HashMap<Vec<Digest>, usize>,

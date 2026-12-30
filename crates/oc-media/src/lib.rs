@@ -304,7 +304,7 @@ pub trait Codec: Send + Sync {
     /// A decoder that works on up to `threads` pictures at the same time. With
     /// one, everything happens in [`Decoder::decode`], and no picture is late
     /// for any reason but reordering. Codecs that cannot use more threads
-    /// ignore the number.
+    /// ignore the number, and 0 counts as 1.
     fn create_with_threads(&self, threads: usize) -> Box<dyn Decoder>;
 
     /// Parse configuration record or Annex B extradata into parameter sets.
