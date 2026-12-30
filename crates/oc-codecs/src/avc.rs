@@ -6,7 +6,7 @@ use oc_avc::decoder::Decoder;
 use oc_avc::nal::{split_annex_b, NalHeader};
 use oc_avc::picture::Picture;
 use oc_media::{
-    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    fourcc, Buffer, Chroma, Codec, Color, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
     Plane, Samples,
 };
 
@@ -129,6 +129,13 @@ fn frame_of(picture: Picture) -> Frame {
     };
     let strides = [&picture.y, &picture.u, &picture.v].map(|plane| plane.width);
     let bit_depth = picture.bit_depth as u8;
+    let ([primaries, transfer, matrix], full_range) = picture.color;
+    let color = Color {
+        primaries,
+        transfer,
+        matrix,
+        full_range,
+    };
     let buffer: Arc<dyn Buffer> = Arc::new(Shared(picture));
     let chroma_plane = |c: usize| {
         let origin = [left / sub_w, top / sub_h];
@@ -144,6 +151,7 @@ fn frame_of(picture: Picture) -> Frame {
             height: y.height(),
             bit_depth,
             chroma,
+            color,
         },
         u: chroma_plane(1),
         v: chroma_plane(2),

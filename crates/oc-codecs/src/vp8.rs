@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
+use oc_media::{fourcc, Chroma, Codec, CodecInfo, Color, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
 
 /// The VP8 codec descriptor.
 pub static VP8: Vp8 = Vp8;
@@ -95,6 +95,11 @@ fn frame_of(img: oc_vp8::Decoded) -> Result<Frame, String> {
             height,
             bit_depth: img.bit_depth,
             chroma: Chroma::Yuv420,
+            // The only one it has (RFC 6386, section 9.2).
+            color: Color {
+                matrix: 6,
+                ..Color::default()
+            },
         },
         y: Plane::new(y, width, height),
         u: Some(Plane::new(u, pw, ph)),

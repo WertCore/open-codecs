@@ -72,7 +72,10 @@ for metadata/orientation only, `AudioTrack` as a PCM sink,
   A file opens with one decoder thread, which is all that a thumbnail
   or a neighbouring page needs; `useAllThreads` changes to one per
   core, up to eight, when the video plays. A damaged picture is left
-  out and playback goes on.
+  out, damaged audio is silent, and playback goes on. Colours follow
+  what the video or its container says; HDR (HLG and PQ) is mapped to
+  SDR. Frames larger than the cap are made smaller before the
+  conversion, which 4K needs to play in time.
 - **Stills in Rust**: JPEG/PNG/WebP/GIF/BMP decode (and PNG/JPEG
   encode for share/save-copy and the on-disk thumbnail cache) go
   through the in-house `oc-image` crate via `ImageNative` JNI — see

@@ -154,6 +154,8 @@ pub struct Frame {
     pub poc: i32,
     /// Conformance window: origin and size in luma samples.
     pub window: [usize; 4],
+    /// See [`DecodedFrame::color`].
+    pub color: ([u8; 3], bool),
     planes: [Samples; 3],
     /// Motion by coding tree block row, in rows of 16x16 blocks.
     motion: Vec<OnceLock<Vec<ColMotion>>>,
@@ -180,6 +182,7 @@ impl Frame {
         format: Format,
         poc: i32,
         window: [usize; 4],
+        color: ([u8; 3], bool),
         log2_ctb: u32,
         pool: &Arc<Pool>,
     ) -> Frame {
@@ -203,6 +206,7 @@ impl Frame {
             format,
             poc,
             window,
+            color,
             planes,
             motion: (0..format.height.div_ceil(1 << log2_ctb))
                 .map(|_| OnceLock::new())
@@ -354,6 +358,13 @@ impl DecodedFrame {
     /// Chroma format from the SPS: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
     pub fn chroma_format_idc(&self) -> u32 {
         self.0.format.chroma_format_idc
+    }
+
+    /// Primaries, transfer characteristics and matrix coefficients from the
+    /// SPS (E.3.1), 2 if there are none, and whether samples use their full
+    /// range.
+    pub fn color(&self) -> ([u8; 3], bool) {
+        self.0.color
     }
 
     /// A picture of its own, with the samples in 16 bits and the part to
@@ -617,6 +628,7 @@ mod tests {
             format,
             3,
             [2, 4, 28, 24],
+            ([2; 3], false),
             4,
             &Arc::new(Pool::default()),
         ))

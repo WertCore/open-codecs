@@ -124,6 +124,9 @@ pub struct Picture {
     pub bit_depth: u32,
     /// SPS chroma_format_idc: 0 mono, 1 4:2:0, 2 4:2:2, 3 4:4:4.
     pub chroma_format_idc: u32,
+    /// Primaries, transfer characteristics and matrix coefficients (E.2.1),
+    /// 2 if there are none, and whether samples use their full range.
+    pub color: ([u8; 3], bool),
     pub sub_w: usize,
     pub sub_h: usize,
     pub y: Plane,
@@ -158,6 +161,7 @@ impl Picture {
             crop_top: 0,
             bit_depth,
             chroma_format_idc,
+            color: ([2; 3], false),
             sub_w,
             sub_h,
             y: Plane::new(width, height),

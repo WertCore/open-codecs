@@ -235,12 +235,13 @@ pub fn pack_video_frame(frame: &VideoFrame, format: u8, max_dim: u32) -> Vec<u8>
         _ => {
             let display_width = frame.display_width() as u32;
             let display_height = frame.display_height() as u32;
-            let rgba = frame.to_rgba();
-            let fits = max_dim == 0 || display_width.max(display_height) <= max_dim;
+            let (width, height, rgba) = frame.to_rgba_near(max_dim as usize);
+            let (width, height) = (width as u32, height as u32);
+            let fits = max_dim == 0 || width.max(height) <= max_dim;
             let (width, height, payload) = if fits {
-                (display_width, display_height, rgba)
+                (width, height, rgba)
             } else {
-                downscale_rgba(display_width, display_height, &rgba, max_dim)
+                downscale_rgba(width, height, &rgba, max_dim)
             };
             (display_width, display_height, width, height, payload)
         }
@@ -380,6 +381,7 @@ mod tests {
                     height: 2,
                     bit_depth: 8,
                     chroma: Chroma::Yuv420,
+                    color: Default::default(),
                 },
                 y: oc_media::Plane::new(vec![16u8, 16, 16, 16, 235, 235, 235, 235], 4, 2),
                 u: Some(oc_media::Plane::new(vec![128u8, 128], 2, 1)),
@@ -413,6 +415,7 @@ mod tests {
                     height: 2,
                     bit_depth: 8,
                     chroma: Chroma::Yuv420,
+                    color: Default::default(),
                 },
                 y: oc_media::Plane::new(vec![16u8, 235, 16, 235], 2, 2),
                 u: Some(oc_media::Plane::new(vec![128u8], 1, 1)),
@@ -438,6 +441,7 @@ mod tests {
                     height: 2,
                     bit_depth: 8,
                     chroma: Chroma::Yuv420,
+                    color: Default::default(),
                 },
                 y: oc_media::Plane::new(vec![16u8, 16, 16, 16, 235, 235, 235, 235], 4, 2),
                 u: Some(oc_media::Plane::new(vec![128u8, 128], 2, 1)),

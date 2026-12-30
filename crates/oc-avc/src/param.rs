@@ -54,6 +54,9 @@ pub struct Sps {
     /// VUI bitstream_restriction values, when signalled.
     pub max_num_reorder_frames: Option<u32>,
     pub max_dec_frame_buffering: Option<u32>,
+    /// Primaries, transfer characteristics and matrix coefficients (E.2.1),
+    /// 2 if there are none, and whether samples use their full range.
+    pub color: ([u8; 3], bool),
     /// Sequence-level scaling lists in scan order (Flat_16 when absent).
     pub scaling4: [[u8; 16]; 6],
     pub scaling8: [[u8; 64]; 6],
@@ -293,8 +296,9 @@ impl Sps {
         }
         let vui = r.flag().unwrap_or(false);
         // A malformed VUI never affects reconstruction: keep what parsed.
+        let mut color = ([2; 3], false);
         let (max_num_reorder_frames, max_dec_frame_buffering) = if vui {
-            parse_vui(&mut r).unwrap_or((None, None))
+            parse_vui(&mut r, &mut color).unwrap_or((None, None))
         } else {
             (None, None)
         };
@@ -331,6 +335,7 @@ impl Sps {
             seq_scaling_matrix_present_flag: seq_scaling_present,
             max_num_reorder_frames,
             max_dec_frame_buffering,
+            color,
             scaling4,
             scaling8,
         };
@@ -406,8 +411,12 @@ fn parse_hrd(r: &mut BitReader) -> Result<()> {
     Ok(())
 }
 
-/// vui_parameters() (E.1.1): only bitstream_restriction is retained.
-fn parse_vui(r: &mut BitReader) -> Result<(Option<u32>, Option<u32>)> {
+/// vui_parameters() (E.1.1): only the colours, which are kept even if the rest
+/// is malformed, and bitstream_restriction are retained.
+fn parse_vui(
+    r: &mut BitReader,
+    color: &mut ([u8; 3], bool),
+) -> Result<(Option<u32>, Option<u32>)> {
     if r.flag()? {
         let idc = r.u(8)?;
         if idc == 255 {
@@ -418,9 +427,12 @@ fn parse_vui(r: &mut BitReader) -> Result<(Option<u32>, Option<u32>)> {
         r.u(1)?;
     }
     if r.flag()? {
-        r.u(4)?;
+        r.u(3)?;
+        color.1 = r.flag()?;
         if r.flag()? {
-            r.u(24)?;
+            for value in &mut color.0 {
+                *value = r.u(8)? as u8;
+            }
         }
     }
     if r.flag()? {

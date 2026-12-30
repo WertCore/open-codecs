@@ -3,6 +3,8 @@
 use std::fs::File;
 use std::io::Read;
 
+use oc_media::Color;
+
 use crate::{Error, MediaInfo, Result};
 
 pub struct Mp4Container {
@@ -79,6 +81,8 @@ pub struct VideoPlan {
     pub fps: f64,
     /// Clockwise display rotation in degrees (`0`, `90`, `180`, `270`).
     pub rotation: u16,
+    /// What the container says about colours.
+    pub color: Color,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -373,6 +377,16 @@ fn mp4_video_plan(movie: &oc_mp4::Movie) -> Result<VideoPlan> {
     }
     offsets.resize(n, 0);
 
+    let color = entry.colr.map_or(Color::default(), |colr| {
+        // The numbers have eight bits everywhere else.
+        let number = |value: u16| value.try_into().unwrap_or(Color::UNSPECIFIED);
+        Color {
+            primaries: number(colr.primaries),
+            transfer: number(colr.transfer),
+            matrix: number(colr.matrix),
+            full_range: colr.full_range,
+        }
+    });
     let shift = track
         .edit_list
         .iter()
@@ -396,6 +410,7 @@ fn mp4_video_plan(movie: &oc_mp4::Movie) -> Result<VideoPlan> {
         height: entry.height as u32,
         fps: track.fps(),
         rotation: track.rotation,
+        color,
     })
 }
 
@@ -511,6 +526,13 @@ fn mkv_video_plan(movie: &oc_mkv::OwnedMovie) -> Result<VideoPlan> {
     let config = codec
         .parse_config(track.codec_private)
         .map_err(Error::new)?;
+    let [primaries, transfer, matrix] = track.color;
+    let color = Color {
+        primaries,
+        transfer,
+        matrix,
+        full_range: track.full_range,
+    };
     let default_duration = track.default_duration_ns as i64;
     let mut samples = Vec::new();
     for (index, sample) in movie.samples().iter().enumerate() {
@@ -541,6 +563,7 @@ fn mkv_video_plan(movie: &oc_mkv::OwnedMovie) -> Result<VideoPlan> {
         height: track.height,
         fps,
         rotation: 0,
+        color,
     })
 }
 

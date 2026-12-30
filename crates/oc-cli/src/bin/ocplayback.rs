@@ -215,8 +215,10 @@ fn main() -> ExitCode {
         );
     }
     let _ = std::io::stdout().flush();
-    match player.lost_pictures() {
-        0 => ExitCode::SUCCESS,
-        lost => fail(format!("{lost} picture(s) could not be decoded")),
+    match (player.lost_pictures(), player.lost_audio()) {
+        (0, 0) => ExitCode::SUCCESS,
+        (pictures, audio) => fail(format!(
+            "{pictures} picture(s) and {audio} audio sample(s) could not be decoded"
+        )),
     }
 }

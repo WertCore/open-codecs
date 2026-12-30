@@ -559,7 +559,18 @@ Video goes through `oc-player`, which reads MP4, Matroska/WebM and WAV
 and decodes with the codec registry. The app opens a video with one
 thread, enough for a thumbnail or the first frame of a neighbouring
 page, and changes to one per core, up to eight, when it plays. Lost
-pictures are left out, and playback goes on.
+pictures are left out and lost audio is silent, and playback goes on.
+
+`oc_media::FrameInfo` says how samples stand for colours: primaries,
+transfer curve, matrix and range, from the video, and what that leaves
+open from the MP4 `colr` box or the Matroska `Colour` element.
+`oc-player` converts to RGB with that. If nobody names a matrix, it is
+that of BT.709 for HD and larger, and else of BT.601. HLG and PQ are
+mapped to a white of 203 cd/m², with highlights up to 1000 cd/m²
+compressed as in BT.2390 and the result cut to the colours of BT.709.
+There is no exact answer for that step, so other players look a little
+different. Dolby Vision and HDR10+ metadata are not used, nor are other
+primaries of SDR video, such as Display P3.
 The Kotlin app is plain framework Activities (no AndroidX):
 `GalleryActivity` (MediaStore library with Years/Months/All
 segments, date headers, pinch-to-change density, Albums incl.

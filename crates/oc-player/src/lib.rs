@@ -17,13 +17,17 @@
 //!   block is still decoded and displayed.
 //!
 //! Video decodes on several threads. A picture that cannot be decoded is left
-//! out, and playback goes on; [`Player::lost_pictures`] counts them.
+//! out, and playback goes on; [`Player::lost_pictures`] counts them. Audio is
+//! silent there.
 
 mod container;
+mod rgba;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use oc_media::{default_threads, Chroma, Codec, Decoder, Frame, Plane, Samples};
+use oc_media::{default_threads, Chroma, Codec, Decoder, Frame};
+
+pub use rgba::to_rgba;
 
 pub use container::{AudioCodecKind, AudioPlan, Container, Opened, VideoPlan, VideoSample};
 
@@ -159,17 +163,29 @@ impl VideoFrame {
         oc_media::convert::to_p010(&self.frame).data
     }
 
-    /// Packed 8-bit RGBA, BT.601 limited range, rotated to presentation
+    /// Packed 8-bit RGBA for a screen (see [`to_rgba`]), rotated to presentation
     /// orientation (`display_width` x `display_height`).
     pub fn to_rgba(&self) -> Vec<u8> {
-        let rgba = to_rgba(&self.frame);
-        rotate_rgba_cw(
-            rgba,
-            self.frame.info.width,
-            self.frame.info.height,
-            self.rotation,
-        )
-        .2
+        self.upright(&self.frame).2
+    }
+
+    /// The same for a screen with no more than `max_dim` pixels along the
+    /// longer side, 0 for any number: width, height and pixels of a frame that
+    /// is smaller than this one if that saves time. It may still be larger than
+    /// `max_dim`, but less than twice for most sizes.
+    pub fn to_rgba_near(&self, max_dim: usize) -> (usize, usize, Vec<u8>) {
+        match max_dim {
+            0 => self.upright(&self.frame),
+            _ => match rgba::reduced(&self.frame, max_dim) {
+                Some(frame) => self.upright(&frame),
+                None => self.upright(&self.frame),
+            },
+        }
+    }
+
+    fn upright(&self, frame: &Frame) -> (usize, usize, Vec<u8>) {
+        let (width, height) = (frame.info.width, frame.info.height);
+        rotate_rgba_cw(to_rgba(frame), width, height, self.rotation)
     }
 }
 
@@ -248,107 +264,6 @@ impl AudioChunk {
             out.extend_from_slice(&value.to_le_bytes());
         }
         out
-    }
-}
-
-/// Convert one decoded frame to packed 8-bit RGBA using BT.601 limited range.
-///
-/// Integer fixed-point arithmetic: each chroma sample is expanded once per
-/// chroma column (a 4:2:0 or 4:2:2 block shares it across two luma columns),
-/// which keeps 1080p conversion to a few milliseconds instead of tens.
-pub fn to_rgba(frame: &Frame) -> Vec<u8> {
-    let width = frame.info.width;
-    let height = frame.info.height;
-    let shift = (frame.info.bit_depth as u32).saturating_sub(8);
-    let (subx, suby) = frame.info.chroma.subsampling();
-    let shift_x = subx.trailing_zeros() as usize;
-    let shift_y = suby.trailing_zeros() as usize;
-    let mut out = vec![0u8; width * height * 4];
-    if width == 0 || height == 0 {
-        return out;
-    }
-    let mut shades = vec![[0i32; 3]; width];
-    let mut shaded = None;
-    for (y, line) in out
-        .chunks_exact_mut(width * 4)
-        .take(frame.y.height())
-        .enumerate()
-    {
-        // Rows with the same chroma follow each other.
-        let row = y >> shift_y;
-        if shaded != Some(row) {
-            shaded = Some(row);
-            match (chroma_row(&frame.u, row), chroma_row(&frame.v, row)) {
-                (Samples::Bytes(u), Samples::Bytes(v)) => shade(u, v, shift, shift_x, &mut shades),
-                (Samples::Words(u), Samples::Words(v)) => shade(u, v, shift, shift_x, &mut shades),
-                // Both planes are of one kind.
-                _ => {}
-            }
-        }
-        match frame.y.row(y) {
-            Samples::Bytes(luma) => rgba_row(luma, &shades, shift, line),
-            Samples::Words(luma) => rgba_row(luma, &shades, shift, line),
-        }
-    }
-    out
-}
-
-/// A row of chroma, the last one again if there are too few.
-fn chroma_row(plane: &Option<Plane>, y: usize) -> Samples<'_> {
-    match plane {
-        Some(plane) if plane.height() > 0 => plane.row(y.min(plane.height() - 1)),
-        _ => Samples::Bytes(&[]),
-    }
-}
-
-// 8.8 fixed-point BT.601 limited-range coefficients:
-// Y' = (y - 16) * 255/219, Cb/Cr = (c - 128) * 255/224,
-// R = Y' + 1.402 Cr, G = Y' - 0.344136 Cb - 0.714136 Cr, B = Y' + 1.772 Cb.
-const Y_COEF: i32 = 298; // (255/219) * 256
-const C_COEF: i32 = 291; // (255/224) * 256
-const R_CR: i32 = 359; // 1.402 * 256
-const G_CB: i32 = 88; // 0.344136 * 256
-const G_CR: i32 = 183; // 0.714136 * 256
-const B_CB: i32 = 454; // 1.772 * 256
-
-/// A sample with `shift` bits more than eight as one of eight.
-#[inline(always)]
-fn eight<T: Copy + Into<u32>>(sample: T, shift: u32) -> i32 {
-    (sample.into() >> shift).min(255) as i32
-}
-
-/// What chroma adds to red, green and blue in each column, of which
-/// `1 << shift_x` share a sample. Without any samples it is neutral.
-fn shade<T: Copy + Into<u32>>(
-    cb: &[T],
-    cr: &[T],
-    shift: u32,
-    shift_x: usize,
-    shades: &mut [[i32; 3]],
-) {
-    let chroma = |row: &[T], x: usize| match row.get(x).or(row.last()) {
-        Some(&v) => (eight(v, shift) - 128) * C_COEF,
-        None => 0,
-    };
-    // Rounded once here, and once more with luma.
-    let part = |v: i32, coef: i32| (v * coef + 128) >> 8;
-    for (x, columns) in shades.chunks_mut(1 << shift_x).enumerate() {
-        let (cb, cr) = (chroma(cb, x), chroma(cr, x));
-        let shade = [
-            part(cr, R_CR) + 128,
-            128 - part(cb, G_CB) - part(cr, G_CR),
-            part(cb, B_CB) + 128,
-        ];
-        columns.fill(shade);
-    }
-}
-
-/// One row of [`to_rgba`], which is simple enough for vector instructions.
-fn rgba_row<T: Copy + Into<u32>>(luma: &[T], shades: &[[i32; 3]], shift: u32, line: &mut [u8]) {
-    for ((pixel, &luma), shade) in line.chunks_exact_mut(4).zip(luma).zip(shades) {
-        let luma = (eight(luma, shift) - 16) * Y_COEF;
-        let [r, g, b] = shade.map(|shade| ((luma + shade) >> 8).clamp(0, 255) as u8);
-        pixel.copy_from_slice(&[r, g, b, 255]);
     }
 }
 
@@ -533,7 +448,8 @@ impl VideoState {
         // More pictures than samples, or several errors for one picture.
         let next = || self.latest.map_or((0, 0), |(pts, duration)| (pts + duration, duration));
         match result {
-            Ok(frame) => {
+            Ok(mut frame) => {
+                frame.info.color = frame.info.color.or(self.plan.color);
                 let (pts_ns, duration_ns) = time.unwrap_or_else(next);
                 self.latest = Some((pts_ns, duration_ns));
                 self.decoded = true;
@@ -659,6 +575,7 @@ struct AudioState {
     base_pts_ns: i64,
     /// Front skip before any seek was applied.
     base_skip_frames: u64,
+    lost: usize,
 }
 
 impl AudioState {
@@ -697,6 +614,7 @@ impl AudioState {
             pts_per_frame_ns,
             base_pts_ns: 0,
             base_skip_frames,
+            lost: 0,
         })
     }
 
@@ -729,47 +647,53 @@ impl AudioState {
         self.plan.channels.max(1)
     }
 
-    /// Decode one container sample into `self.samples`.
-    fn decode_sample(&mut self, index: usize) -> Result<()> {
+    /// Decode one container sample into `self.samples`. One that is damaged
+    /// becomes silence, so that what follows keeps its time.
+    fn decode_sample(&mut self, index: usize) {
         let channels = self.channels();
         let sample = &self.plan.samples[index];
-        match &self.plan.codec {
+        let before = self.samples.len();
+        let decoded = match &self.plan.codec {
             AudioCodecKind::Aac { .. } => {
                 let decoder = self.aac.as_mut().expect("AAC decoder");
-                let before = self.samples.len();
-                decoder
-                    .decode_frame(&sample.data, &mut self.samples)
-                    .map_err(|e| Error::new(format!("audio sample {index}: {e}")))?;
-                let _ = (before, channels);
+                match decoder.decode_frame(&sample.data, &mut self.samples) {
+                    Ok(_) => true,
+                    Err(_) => {
+                        self.samples.truncate(before);
+                        self.samples.resize(before + 1024 * channels, 0.0);
+                        false
+                    }
+                }
             }
             AudioCodecKind::Mp3 => {
                 let decoder = self.mp3.as_mut().expect("MP3 decoder");
                 // MP3 frames may carry ID3 or be concatenated; resync inside
                 // the sample.
-                let pcm = if oc_mp3::header::FrameHeader::parse(&sample.data).is_some() {
-                    decoder
-                        .decode_frame(&sample.data)
-                        .map_err(|e| Error::new(format!("audio sample {index}: {e}")))?
-                } else {
-                    let frames = oc_mp3::frames(&sample.data);
-                    if frames.is_empty() {
-                        return Err(Error::new(format!(
-                            "audio sample {index}: no MP3 frame found"
-                        )));
+                let whole = oc_mp3::header::FrameHeader::parse(&sample.data).is_some();
+                let frames = if whole { Vec::new() } else { oc_mp3::frames(&sample.data) };
+                let mut parts = Vec::new();
+                if whole {
+                    parts.push(&sample.data[..]);
+                }
+                for frame in &frames {
+                    let end = frame.offset + frame.header.frame_len;
+                    parts.push(&sample.data[frame.offset..end.min(sample.data.len())]);
+                }
+                let mut good = !parts.is_empty();
+                for part in parts {
+                    match decoder.decode_frame(part) {
+                        Ok(pcm) => self.samples.extend_from_slice(&pcm),
+                        Err(_) => good = false,
                     }
-                    let mut out = Vec::new();
-                    for frame in frames {
-                        let end = frame.offset + frame.header.frame_len;
-                        let pcm = decoder
-                            .decode_frame(&sample.data[frame.offset..end])
-                            .map_err(|e| Error::new(format!("audio sample {index}: {e}")))?;
-                        out.extend_from_slice(&pcm);
-                    }
-                    out
-                };
-                self.samples.extend_from_slice(&pcm);
+                }
+                if self.samples.len() == before {
+                    let frames = if self.plan.sample_rate >= 32_000 { 1152 } else { 576 };
+                    self.samples.resize(before + frames * channels, 0.0);
+                }
+                good
             }
-        }
+        };
+        self.lost += !decoded as usize;
         if sample.discard_padding_ns > 0 {
             let trim = ((sample.discard_padding_ns as u128
                 * self.plan.sample_rate as u128
@@ -783,7 +707,6 @@ impl AudioState {
                 / 1_000_000_000) as u64;
             self.dropped += drop;
         }
-        Ok(())
     }
 
     fn next(&mut self, max_frames: usize) -> Result<Option<AudioChunk>> {
@@ -866,7 +789,7 @@ impl AudioState {
             // Decode one more sample.
             let index = self.next_sample;
             self.next_sample += 1;
-            self.decode_sample(index)?;
+            self.decode_sample(index);
         }
     }
 }
@@ -944,6 +867,11 @@ impl Player {
     /// the frames.
     pub fn lost_pictures(&self) -> usize {
         self.video.as_ref().map_or(0, |video| video.lost)
+    }
+
+    /// How many samples of audio could not be decoded so far, and are silent.
+    pub fn lost_audio(&self) -> usize {
+        self.audio.as_ref().map_or(0, |audio| audio.lost)
     }
 
     /// Changes the number of threads for video. The frames go on where they
@@ -1071,24 +999,6 @@ mod tests {
         assert_eq!(bits.read(3), Some(0b101));
         assert_eq!(bits.read(5), Some(0b10100));
         assert_eq!(bits.read(1), None);
-    }
-
-    #[test]
-    fn rgba_is_opaque_for_grey() {
-        let frame = Frame {
-            info: oc_media::FrameInfo {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                chroma: Chroma::Yuv420,
-            },
-            y: Plane::new(vec![16u8, 235, 16, 235], 2, 2),
-            u: Some(Plane::new(vec![128u8], 1, 1)),
-            v: Some(Plane::new(vec![128u8], 1, 1)),
-        };
-        let rgba = to_rgba(&frame);
-        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&rgba[4..8], &[255, 255, 255, 255]);
     }
 
     #[test]

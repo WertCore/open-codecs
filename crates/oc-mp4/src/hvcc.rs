@@ -185,7 +185,7 @@ pub struct SampleEntry {
     pub av1_c: Option<Vec<u8>>,
     /// Raw `vpcC` configuration record payload of a `vp09` entry.
     pub vp9_c: Option<Vec<u8>>,
-    pub colr: Option<String>,
+    pub colr: Option<Colr>,
     pub pasp: Option<(u32, u32)>,
     pub btrt: Option<(u32, u32, u32)>,
     pub compressor: String,
@@ -199,6 +199,53 @@ pub struct SampleEntry {
     pub bits_per_sample: Option<u16>,
     /// The `esds` decoder-specific info, when the entry carries one.
     pub esds: Option<Vec<u8>>,
+}
+
+/// A `colr` box that names colours by their numbers in ITU-T H.273, and not
+/// with an ICC profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colr {
+    /// `nclx`, or `nclc` in QuickTime files.
+    pub kind: [u8; 4],
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    /// Only `nclx` has this.
+    pub full_range: bool,
+}
+
+impl Colr {
+    fn parse(payload: &[u8]) -> Option<Colr> {
+        let mut b = Buf::new(payload);
+        let kind = b.fourcc().ok()?;
+        if !matches!(&kind, b"nclx" | b"nclc") {
+            return None;
+        }
+        Some(Colr {
+            kind,
+            primaries: b.u16().ok()?,
+            transfer: b.u16().ok()?,
+            matrix: b.u16().ok()?,
+            full_range: &kind == b"nclx" && payload.get(10)? & 0x80 != 0,
+        })
+    }
+}
+
+impl std::fmt::Display for Colr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} primaries={} transfer={} matrix={}",
+            fourcc(&self.kind),
+            self.primaries,
+            self.transfer,
+            self.matrix
+        )?;
+        match &self.kind {
+            b"nclx" => write!(f, " full_range={}", self.full_range as u8),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl SampleEntry {
@@ -231,22 +278,8 @@ impl SampleEntry {
                 b"avcC" => entry.avc_c = Some(payload.to_vec()),
                 b"av1C" => entry.av1_c = Some(payload.to_vec()),
                 b"vpcC" => entry.vp9_c = Some(payload.to_vec()),
-                b"colr" => {
-                    if payload.len() >= 4 {
-                        let kind = fourcc(&[payload[0], payload[1], payload[2], payload[3]]);
-                        let mut desc = kind;
-                        if payload.len() >= 10 {
-                            desc = format!(
-                                "{} primaries={} transfer={} matrix={}",
-                                desc, payload[4], payload[5], payload[6]
-                            );
-                            if payload.len() >= 11 {
-                                desc.push_str(&format!(" full_range={}", payload[8]));
-                            }
-                        }
-                        entry.colr = Some(desc);
-                    }
-                }
+                // An ICC profile may come first.
+                b"colr" => entry.colr = Colr::parse(payload).or(entry.colr),
                 b"pasp" => {
                     if payload.len() >= 8 {
                         let mut pb = Buf::new(payload);

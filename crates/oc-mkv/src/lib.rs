@@ -75,6 +75,11 @@ pub struct Track<'a> {
     /// Coded pixel width/height for video tracks (0 when absent).
     pub width: u32,
     pub height: u32,
+    /// Primaries, transfer characteristics and matrix coefficients of the
+    /// `Colour` element as numbers of ITU-T H.273, 2 when absent.
+    pub color: [u8; 3],
+    /// Whether its `Range` says that samples use all values.
+    pub full_range: bool,
     /// Audio sampling frequency in Hz (0.0 when absent).
     pub sample_rate: f64,
     pub channels: u32,
@@ -163,6 +168,11 @@ const ID_FLAG_DEFAULT: u32 = 0x88;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_MATRIX: u32 = 0x55B1;
+const ID_RANGE: u32 = 0x55B9;
+const ID_TRANSFER: u32 = 0x55BA;
+const ID_PRIMARIES: u32 = 0x55BB;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
@@ -923,6 +933,25 @@ fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
     Ok(out)
 }
 
+fn parse_colour(data: &[u8], colour: &Elem, track: &mut Track) -> Result<()> {
+    let mut pos = skip_crc(data, colour.start, colour.end)?;
+    while let Some(e) = read_element(data, pos, colour.end)? {
+        let value = elem_uint(data, &e).min(255) as u8;
+        match e.id {
+            ID_PRIMARIES => track.color[0] = value,
+            ID_TRANSFER => track.color[1] = value,
+            ID_MATRIX => track.color[2] = value,
+            ID_RANGE => track.full_range = value == 2,
+            _ => {}
+        }
+        pos = e.end;
+        if e.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
     let mut track = Track {
         number: 0,
@@ -932,6 +961,8 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
         codec_private: &[],
         width: 0,
         height: 0,
+        color: [2; 3],
+        full_range: false,
         sample_rate: 0.0,
         channels: 1,
         bit_depth: 0,
@@ -966,6 +997,7 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
                     match v.id {
                         ID_PIXEL_WIDTH => track.width = elem_uint(data, &v) as u32,
                         ID_PIXEL_HEIGHT => track.height = elem_uint(data, &v) as u32,
+                        ID_COLOUR => parse_colour(data, &v, &mut track)?,
                         _ => {}
                     }
                     p = v.end;

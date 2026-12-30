@@ -107,6 +107,7 @@ fn frame_from_picture(pic: oc_vvc::Picture) -> Frame {
             height: pic.height as usize,
             bit_depth: pic.bit_depth_luma as u8,
             chroma,
+            color: Default::default(),
         },
         y,
         u: if chroma == Chroma::Monochrome {

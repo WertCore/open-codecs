@@ -1405,6 +1405,7 @@ fn frame_desc(sps: &Sps) -> FrameDesc {
         crop_left: sps.crop_left(),
         crop_top: sps.crop_top(),
         chroma_format_idc: sps.chroma_format_idc,
+        color: sps.color,
         id: 0,
     }
 }

@@ -299,7 +299,7 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                 );
             }
             if let Some(colr) = &entry.colr {
-                field("colr", colr);
+                field("colr", &colr.to_string());
             }
             if let Some((hs, vs)) = entry.pasp {
                 field("pasp", &format!("{}:{}", hs, vs));

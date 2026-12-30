@@ -178,6 +178,8 @@ pub struct StoredFrame {
     pub bit_depth: u8,
     pub subsampling_x: bool,
     pub subsampling_y: bool,
+    pub color_space: u8,
+    pub color_range: bool,
 }
 
 /// A `Vec` shared between the sequential decoder and its parallel tile

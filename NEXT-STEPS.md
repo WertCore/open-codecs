@@ -351,8 +351,7 @@ favorite/delete/share/save/wallpaper/slideshow). HEIC/HEIF/AVIF
 decode through the workspace-excluded `oc-heic-jni` crate
 (hand-rolled JNI, downscale-capped packed RGBA, named errors),
 JPEG/PNG/WebP/GIF/BMP through `oc-image` and video through `oc-player`.
-Next for video: colours. RGBA is always converted as BT.601, while most
-HD video is BT.709; frames do not carry the matrix yet. Debug and unsigned
+Debug and unsigned
 release APKs build locally with the SDK/NDK under `E:\softwares`
 (exact steps in `android/README.md`); on-device/emulator runtime is
 still unproven — that smoke test is the remaining step.

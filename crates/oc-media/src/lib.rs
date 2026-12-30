@@ -178,6 +178,48 @@ impl std::fmt::Debug for Plane {
     }
 }
 
+/// How samples stand for colours, in the numbers of ITU-T H.273, where 2 is
+/// for unspecified. The default is a stream that says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+    /// Whether samples use all values of their depth, or 16 to 235 (240 for
+    /// chroma) of 256.
+    pub full_range: bool,
+}
+
+impl Color {
+    pub const UNSPECIFIED: u8 = 2;
+
+    /// Fills in what is not specified, for a stream in a container that says
+    /// more.
+    pub fn or(self, other: Color) -> Color {
+        let or = |value, other| match value {
+            Color::UNSPECIFIED => other,
+            _ => value,
+        };
+        Color {
+            primaries: or(self.primaries, other.primaries),
+            transfer: or(self.transfer, other.transfer),
+            matrix: or(self.matrix, other.matrix),
+            full_range: self.full_range || other.full_range && self == Color::default(),
+        }
+    }
+}
+
+impl Default for Color {
+    fn default() -> Color {
+        Color {
+            primaries: Color::UNSPECIFIED,
+            transfer: Color::UNSPECIFIED,
+            matrix: Color::UNSPECIFIED,
+            full_range: false,
+        }
+    }
+}
+
 /// What a decoded frame says about the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameInfo {
@@ -185,6 +227,7 @@ pub struct FrameInfo {
     pub height: usize,
     pub bit_depth: u8,
     pub chroma: Chroma,
+    pub color: Color,
 }
 
 /// A decoded picture as planar samples. It may share them with the decoder,
@@ -359,6 +402,20 @@ mod tests {
     }
 
     #[test]
+    fn a_container_fills_in_colours() {
+        let color = |primaries, transfer, matrix, full_range| Color {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        };
+        let container = color(9, 18, 9, true);
+        assert_eq!(Color::default().or(container), container);
+        assert_eq!(color(1, 2, 1, false).or(container), color(1, 18, 1, false));
+        assert_eq!(container.or(color(1, 1, 1, false)), container);
+    }
+
+    #[test]
     fn planar_output_takes_as_many_bytes_as_the_depth_needs() {
         let frame = |bit_depth, y: Plane| Frame {
             info: FrameInfo {
@@ -366,6 +423,7 @@ mod tests {
                 height: 1,
                 bit_depth,
                 chroma: Chroma::Yuv420,
+                color: Color::default(),
             },
             y,
             u: Some(Plane::new(vec![3u8], 1, 1)),

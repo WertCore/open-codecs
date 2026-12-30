@@ -3,7 +3,13 @@
 
 use oc_player::{Player, Result, VideoFrame};
 
-const CLIPS: [&str; 4] = ["av1.mp4", "avc.mp4", "hevc_open_gop.mp4", "vp9.webm"];
+const CLIPS: [&str; 5] = [
+    "av1.mp4",
+    "avc.mp4",
+    "hevc_open_gop.mp4",
+    "vp8.webm",
+    "vp9.webm",
+];
 
 /// Every clip has as many frames, ten per second, and a keyframe every eight.
 const FRAMES: usize = 24;
@@ -120,7 +126,7 @@ fn playback_goes_on_after_a_damaged_picture() {
 
 #[test]
 fn damage_anywhere_does_not_panic() {
-    for name in CLIPS {
+    for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mp4"]) {
         let data = clip(name);
         for at in (0..data.len()).step_by(data.len() / 60) {
             let mut data = data.clone();
@@ -131,7 +137,30 @@ fn damage_anywhere_does_not_panic() {
                 continue;
             };
             while let Ok(Some(_)) = player.next_video_frame() {}
+            while let Ok(Some(_)) = player.next_audio(4096) {}
         }
+    }
+}
+
+#[test]
+fn damaged_audio_is_silent_for_as_long() {
+    let all = |data: Vec<u8>| {
+        let mut player = Player::from_bytes(data).unwrap();
+        let next = || player.next_audio(1000).unwrap().map(|chunk| chunk.samples);
+        let samples = std::iter::from_fn(next).flatten().collect::<Vec<f32>>();
+        (samples, player.lost_audio())
+    };
+    for name in ["aac.mp4", "mp3.mp4"] {
+        let mut data = clip(name);
+        let (good, lost) = all(data.clone());
+        assert!(good.len() > 20_000 && lost == 0, "{name}");
+        let movie = oc_mp4::parse(&data).unwrap();
+        let (offset, size) = movie.audio_track().unwrap().sample_table()[5];
+        data[offset as usize..][..size as usize].fill(0xff);
+        let (damaged, lost) = all(data);
+        assert_eq!((damaged.len(), lost), (good.len(), 1), "{name}");
+        // Frames overlap, and those of MP3 borrow bits, but not for long.
+        assert!(damaged[15_000..] == good[15_000..], "{name}");
     }
 }
 

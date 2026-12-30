@@ -19,6 +19,10 @@ pub struct Decoded {
     pub bit_depth: u8,
     pub subsampling_x: bool,
     pub subsampling_y: bool,
+    /// `color_space` (section 7.2.2), 0 for unknown.
+    pub color_space: u8,
+    /// Whether samples use their full range.
+    pub color_range: bool,
 }
 
 /// AVX2 i32→u16 row conversion for `pack_plane` (values already in
@@ -118,6 +122,8 @@ fn pack(stored: &StoredFrame) -> Decoded {
         bit_depth: stored.bit_depth,
         subsampling_x: stored.subsampling_x,
         subsampling_y: stored.subsampling_y,
+        color_space: stored.color_space,
+        color_range: stored.color_range,
     }
 }
 
@@ -177,6 +183,8 @@ impl DecoderState {
             bit_depth: hdr.bit_depth,
             subsampling_x: hdr.subsampling_x,
             subsampling_y: hdr.subsampling_y,
+            color_space: hdr.color_space,
+            color_range: hdr.color_range,
         }
     }
 
