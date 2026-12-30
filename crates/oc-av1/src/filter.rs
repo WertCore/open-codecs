@@ -13,7 +13,7 @@ use crate::picture::Writer;
 use crate::recon::Target;
 use crate::restore::{self, Lines};
 use crate::side::{joined, restoration_units};
-use crate::simd::Pixel;
+use crate::simd::{part, part_mut, Pixel};
 use crate::syntax::Params;
 use crate::tables::UPSCALE_FILTER;
 
@@ -348,12 +348,16 @@ impl<P: Pixel> Filters<P> {
         let mut copy = [MISSING; cdef::LENGTH];
         // The same for samples of bytes.
         let mut bytes = [0u8; cdef::LENGTH];
-        // The last two unfiltered columns of the 64x64 block to the left.
-        let mut left = [[[P::default(); BORDER]; 8]; 3];
+        // The last two columns of the 64x64 block to the left before it was
+        // filtered, if it was.
+        let mut left: [Option<[[P; BORDER]; 8]>; 3] = [None; 3];
         for (unit, (&index, coded)) in indices.iter().zip(coded_blocks.chunks(8)).enumerate() {
             let unit = unit * 16;
             let end = (unit + 16).min(mi_cols);
-            let any = coded.iter().any(|&coded| coded != 0);
+            if index == 0 || coded.iter().all(|&coded| coded == 0) {
+                left = [None; 3];
+                continue;
+            }
             let mut blocks = [(0usize, 0i32); 8];
             for plane in 0..planes {
                 let (subx, suby) = params.sub(plane);
@@ -362,15 +366,6 @@ impl<P: Pixel> Filters<P> {
                 let (x0, y0) = ((unit * MI_SIZE) >> subx, (row * MI_SIZE) >> suby);
                 let start = (y0 - target.first[plane]) * stride;
                 let (w, h) = (((end - unit) * MI_SIZE) >> subx, 8 >> suby);
-                let mut left_next = [[P::default(); BORDER]; 8];
-                for (y, two) in left_next[..h].iter_mut().enumerate() {
-                    let at = start + y * stride + x0 + w;
-                    two.copy_from_slice(&samples[at - BORDER..at]);
-                }
-                let left = std::mem::replace(&mut left[plane], left_next);
-                if index == 0 || !any {
-                    continue;
-                }
                 let index = index as usize - 1;
                 let strengths = if plane == 0 {
                     (
@@ -385,6 +380,15 @@ impl<P: Pixel> Filters<P> {
                 };
                 let primary = (strengths.0 as i32) << depth_shift;
                 let secondary = (strengths.1 as i32) << depth_shift;
+                let mut last = None;
+                if primary != 0 || secondary != 0 {
+                    let last = last.insert([[P::default(); BORDER]; 8]);
+                    for (y, two) in last[..h].iter_mut().enumerate() {
+                        let at = start + y * stride + x0 + w;
+                        *two = *part(samples, at - BORDER);
+                    }
+                }
+                let left = std::mem::replace(&mut left[plane], last);
                 // The direction is found in luma, for all planes.
                 let direct = plane == 0
                     && (primary != 0 || (planes > 1 && hdr.cdef_uv_pri_strength[index] != 0));
@@ -402,8 +406,10 @@ impl<P: Pixel> Filters<P> {
                         (y0 + y < (mi_rows * MI_SIZE) >> suby)
                             .then(|| &samples[start + y * stride..])
                     };
-                    let left =
-                        (unit > 0 && (BORDER..h + BORDER).contains(&y)).then(|| &left[y - BORDER]);
+                    let left = left
+                        .as_ref()
+                        .filter(|_| (BORDER..h + BORDER).contains(&y))
+                        .map(|left| &left[y - BORDER]);
                     let line = y * cdef::STRIDE..(y + 1) * cdef::STRIDE;
                     if P::BYTES {
                         // What is not there is masked for the blocks it
@@ -411,8 +417,13 @@ impl<P: Pixel> Filters<P> {
                         let Some(source) = source else { continue };
                         let line = &mut bytes[line][BORDER - (x0 - from)..];
                         // Whole vectors, which can be more than is needed.
-                        for (to, v) in line.iter_mut().zip(&source[from..]) {
-                            *to = v.get() as u8;
+                        const WHOLE: usize = cdef::STRIDE - BORDER;
+                        if let Some(source) = source.get(from..from + WHOLE) {
+                            P::to_bytes::<WHOLE>(part(source, 0), part_mut(line, 0));
+                        } else {
+                            for (to, v) in line.iter_mut().zip(&source[from..]) {
+                                *to = v.get() as u8;
+                            }
                         }
                         for (to, v) in line.iter_mut().zip(left.into_iter().flatten()) {
                             *to = v.get() as u8;

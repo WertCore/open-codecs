@@ -5,12 +5,23 @@ use crate::frame::FrameHeader;
 use crate::sequence::SequenceHeader;
 
 /// A motion vector in eighths of a sample.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C, align(4))]
 pub struct Mv {
     pub y: i16,
     pub x: i16,
 }
+
+impl PartialEq for Mv {
+    #[inline(always)]
+    fn eq(&self, o: &Mv) -> bool {
+        // At once, and not one after the other.
+        let both = |mv: &Mv| mv.y as u16 as u32 | (mv.x as u16 as u32) << 16;
+        both(self) == both(o)
+    }
+}
+
+impl Eq for Mv {}
 
 impl Mv {
     pub fn new(y: i32, x: i32) -> Mv {

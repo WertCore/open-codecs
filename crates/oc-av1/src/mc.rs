@@ -7,7 +7,7 @@
 //! of eight columns and are written once, on the vectors of [`crate::simd`].
 
 use crate::simd::{
-    halves, halves_mut, part, part_mut, with_avx2, Factor, I16x8, I32x8, Lane, Pixel,
+    halves, halves_mut, part, part_mut, with_avx2, Dots, Factor, I16x8, I32x8, Lane, Pixel,
 };
 use crate::tables::{SUBPEL_FILTERS, WARPED_FILTERS};
 use crate::view::{View, ViewMut};
@@ -1015,76 +1015,117 @@ pub fn warp_rows_needed(y4: [i64; 2], height: usize) -> std::ops::Range<usize> {
     clamp(y4[0].min(y4[1]) - 7)..clamp(y4[0].max(y4[1]) + 7) + 1
 }
 
+/// The model of a warp for one 8x8 block: the position of its centre in the
+/// source, with 16 fractional bits, and how that changes the filters.
+#[derive(Clone, Copy)]
+pub struct Warp {
+    pub position: [i64; 2],
+    pub shear: [i32; 4],
+    pub bit_depth: u32,
+}
+
 with_avx2! {
-    /// Block warp process (section 7.11.3.5) for 8x8 samples. `position` is
-    /// that of their centre in the source, with 16 fractional bits. The
-    /// result is rounded by `InterRound1` and not clipped.
-    pub fn warp<P: Pixel> / warp_body / warp_avx2 (
+    /// Block warp process (section 7.11.3.5) for 8x8 samples.
+    pub fn put_warped<P: Pixel> / put_warped_body / put_warped_avx2 (
         source: Source<P>,
-        position: [i64; 2],
-        shear: [i32; 4],
-        bit_depth: u32,
-        compound: bool,
+        warp: Warp,
         edge: &mut [P; WARP_EDGE],
-        out: &mut [i32; 64],
+        target: Target<P>,
     )
 }
 
-/// Room for the samples around a warped block.
+with_avx2! {
+    /// The same for one half of a compound block, whose rows are `STRIDE`
+    /// apart.
+    pub fn prepare_warped<P: Pixel> / prepare_warped_body / prepare_warped_avx2 (
+        source: Source<P>,
+        warp: Warp,
+        edge: &mut [P; WARP_EDGE],
+        to: &mut [i16],
+    )
+}
+
+/// Room for the samples around a block.
 pub const WARP_EDGE: usize = EDGE_STRIDE * (STRIDE + EXTRA);
 
 #[inline(always)]
-fn warp_body<P: Pixel>(
+fn put_warped_body<P: Pixel>(
     source: Source<P>,
-    position: [i64; 2],
-    shear: [i32; 4],
-    bit_depth: u32,
-    compound: bool,
+    warp: Warp,
     edge: &mut [P; WARP_EDGE],
-    out: &mut [i32; 64],
+    target: Target<P>,
 ) {
-    let [alpha, beta, gamma, delta] = shear;
-    let round0 = if bit_depth == 12 { 5 } else { 3 };
-    let round1 = if compound {
-        7
-    } else if bit_depth == 12 {
-        9
-    } else {
-        11
-    };
-    let whole = |v: i64| (v >> 16) as isize;
-    let part = |v: i64| (v & 0xffff) as i32;
-    let (x4, y4) = (whole(position[0]), whole(position[1]));
-    let (sx4, sy4) = (part(position[0]), part(position[1]));
+    let max = ((1 << warp.bit_depth) - 1) as i16;
+    let shift = if warp.bit_depth == 12 { 9 } else { 11 };
+    let rows = warped(source, warp, edge, 0, shift);
+    for (to, row) in target.samples.chunks_mut(target.stride).zip(rows) {
+        P::store_clipped(row, max, part_mut(to, 0));
+    }
+}
+
+#[inline(always)]
+fn prepare_warped_body<P: Pixel>(
+    source: Source<P>,
+    warp: Warp,
+    edge: &mut [P; WARP_EDGE],
+    to: &mut [i16],
+) {
+    let rows = warped(source, warp, edge, P::BIAS as i32, 7);
+    for (to, row) in to.chunks_mut(STRIDE).zip(rows) {
+        row.store(part_mut(to, 0));
+    }
+}
+
+/// The rows of a warped block, rounded by `shift` (`InterRound1`), less
+/// `bias`.
+#[inline(always)]
+fn warped<P: Pixel>(
+    source: Source<P>,
+    warp: Warp,
+    edge: &mut [P; WARP_EDGE],
+    bias: i32,
+    shift: u32,
+) -> [I16x8; 8] {
+    let [alpha, beta, gamma, delta] = warp.shear;
+    let round0 = if warp.bit_depth == 12 { 5 } else { 3 };
+    let [x4, y4] = warp.position.map(|v| (v >> 16) as isize);
+    let [sx4, sy4] = warp.position.map(|v| (v & 0xffff) as i32);
     let (src, stride) = window(&source, x4 - 7, y4 - 7, 15, 15, edge);
-    let taps = |s: i32| &WARP_TAPS[(((s + 512) >> 10) + 64).clamp(0, 192) as usize];
+    let src = View::new(src, stride, 15, 15);
+    let taps = |s: i32| I16x8::load(&WARP_TAPS[(((s + 512) >> 10) + 64).clamp(0, 192) as usize]);
     // Turned, so that the vertical filter reads runs as well.
-    let mut middle = [[0i16; 15]; 8];
-    for r in 0..15 {
-        let line = &src[r * stride..][..15];
-        let start = sx4 + beta * (r as i32 - 7);
-        for (c, middle) in middle.iter_mut().enumerate() {
-            let taps = taps(start + alpha * (c as i32 - 4));
-            let sum: i32 = taps
-                .iter()
-                .zip(&line[c..c + 8])
-                .map(|(&t, p)| t as i32 * p.get())
-                .sum();
-            middle[r] = ((sum + (1 << (round0 - 1))) >> round0) as i16;
+    let mut middle = [[0i16; 16]; 8];
+    for half in 0..2 {
+        let mut rows = [I16x8::splat(0); 8];
+        for (r, row) in (half * 8..15).zip(&mut rows) {
+            let start = sx4 + beta * (r as i32 - 7) - 4 * alpha;
+            let mut sums = Dots::new(0);
+            for c in 0..8 {
+                // SAFETY: the window has 15 rows of 15 samples.
+                let samples = P::load(unsafe { src.at(r, c) });
+                sums.add(c, samples, taps(start + alpha * c as i32));
+            }
+            *row = sums.finish(round0);
+        }
+        I16x8::transpose(&mut rows);
+        for (to, column) in middle.iter_mut().zip(rows) {
+            column.store(part_mut(to, half * 8));
         }
     }
-    for (r, out) in out.chunks_exact_mut(8).enumerate() {
-        let start = sy4 + delta * (r as i32 - 4);
-        for (c, (out, middle)) in out.iter_mut().zip(&middle).enumerate() {
-            let taps = taps(start + gamma * (c as i32 - 4));
-            let sum: i32 = taps
-                .iter()
-                .zip(&middle[r..r + 8])
-                .map(|(&t, &v)| t as i32 * v as i32)
-                .sum();
-            *out = (sum + (1 << (round1 - 1))) >> round1;
+    let mut out = [I16x8::splat(0); 8];
+    for (r, out) in out.iter_mut().enumerate() {
+        let start = sy4 + delta * (r as i32 - 4) - 4 * gamma;
+        let mut sums = Dots::new(-(bias << shift));
+        for (c, column) in middle.iter().enumerate() {
+            sums.add(
+                c,
+                I16x8::load(part(column, r)),
+                taps(start + gamma * c as i32),
+            );
         }
+        *out = sums.finish(shift);
     }
+    out
 }
 
 with_avx2! {
@@ -1592,16 +1633,42 @@ mod tests {
                 height,
             };
             let mut scratch = Scratch::<u16>::default();
-            let mut out = [0; 64];
-            warp(
-                source,
+            let warp = Warp {
                 position,
                 shear,
                 bit_depth,
-                compound,
-                &mut scratch.edges[0],
-                &mut out,
-            );
+            };
+            let edge = &mut scratch.edges[0];
+            let mut out = [7u16; 9 * 8];
+            let mut lists = [0i16; 8 * STRIDE];
+            if compound {
+                prepare_warped(source, warp, edge, &mut lists);
+            } else {
+                let samples = &mut out[..];
+                put_warped(source, warp, edge, Target { samples, stride: 9 });
+            }
+            if bit_depth == 8 {
+                let bytes: Vec<u8> = samples.iter().map(|&v| v as u8).collect();
+                let source = Source {
+                    samples: &bytes,
+                    first: 0,
+                    stride,
+                    width,
+                    height,
+                };
+                let edge = &mut Scratch::<u8>::default().edges[0];
+                if compound {
+                    let mut lists8 = [0i16; 8 * STRIDE];
+                    prepare_warped(source, warp, edge, &mut lists8);
+                    let mut both = lists8.chunks(STRIDE).zip(lists.chunks(STRIDE));
+                    assert!(both.all(|(a, b)| (0..8).all(|i| a[i] as i32 == b[i] as i32 + BIAS)));
+                } else {
+                    let mut out8 = [7u8; 9 * 8];
+                    let samples = &mut out8[..];
+                    put_warped(source, warp, edge, Target { samples, stride: 9 });
+                    assert!(out8.iter().zip(&out).all(|(&a, &b)| a as u16 == b));
+                }
+            }
 
             let round0 = if bit_depth == 12 { 5 } else { 3 };
             let round1 = if compound {
@@ -1624,13 +1691,22 @@ mod tests {
                 });
                 round2(sum.sum(), round0)
             };
-            for (i, &got) in out.iter().enumerate() {
+            for i in 0..64 {
                 let (i1, i2) = (i as i32 / 8 - 4, i as i32 % 8 - 4);
                 let taps = taps(part[1] + gamma * i2 + delta * i1);
                 let sum = (0..8)
                     .map(|k| taps[k as usize] * across(i1 + k - 3, i2))
                     .sum();
-                assert_eq!(got, round2(sum, round1), "case {case} at {i2},{i1}");
+                let want = round2(sum, round1);
+                let (got, want) = if compound {
+                    (lists[i / 8 * STRIDE + i % 8] as i32 + BIAS, want)
+                } else {
+                    (
+                        out[i / 8 * 9 + i % 8] as i32,
+                        want.clamp(0, (1 << bit_depth) - 1),
+                    )
+                };
+                assert_eq!(got, want, "case {case} at {i2},{i1}");
             }
         }
     }

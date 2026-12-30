@@ -178,6 +178,13 @@ pub trait Pixel: Lane + Send + Sync + 'static {
     fn put(v: i32) -> Self;
     /// The samples as bytes, if they are.
     fn bytes(s: &mut [Self]) -> Option<&mut [u8]>;
+    /// Copies samples of eight bits.
+    #[inline(always)]
+    fn to_bytes<const N: usize>(from: &[Self; N], to: &mut [u8; N]) {
+        for (to, from) in to.iter_mut().zip(from) {
+            *to = from.get() as u8;
+        }
+    }
     /// Stores lanes that are within the bit depth.
     fn store(v: I16x8, d: &mut [Self; 8]);
     /// Stores lanes clipped to 0 and `max`, the largest value of a sample.
@@ -261,6 +268,11 @@ impl Pixel for u8 {
     }
 
     #[inline(always)]
+    fn to_bytes<const N: usize>(from: &[u8; N], to: &mut [u8; N]) {
+        *to = *from;
+    }
+
+    #[inline(always)]
     fn means<const N: usize>(a: &[u8; N], b: &[u8; N], to: &mut [u8; N]) {
         let mut at = 0;
         while at + 16 <= N {
@@ -286,6 +298,12 @@ impl Pixel for u8 {
 #[derive(Clone, Copy)]
 pub struct I16x8(imp::V16);
 
+/// Eight 32-bit sums that are made one after the other, each of eight products.
+pub struct Dots {
+    parts: [imp::V32; 8],
+    start: i32,
+}
+
 /// Sixteen bytes, for filters that can stay in the width of 8-bit samples.
 #[derive(Clone, Copy)]
 pub struct U8x16(imp::V8);
@@ -301,7 +319,7 @@ pub struct I32x8(imp::V32, imp::V32);
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
-    use super::{I16x8, I32x8, Shift, U8x16};
+    use super::{Dots, I16x8, I32x8, Shift, U8x16};
     use std::arch::aarch64::*;
 
     pub type V8 = uint8x16_t;
@@ -994,6 +1012,39 @@ mod imp {
         }
     }
 
+    impl Dots {
+        /// All sums start with `start`.
+        #[inline(always)]
+        pub fn new(start: i32) -> Self {
+            Dots {
+                parts: unsafe { [vdupq_n_s32(0); 8] },
+                start,
+            }
+        }
+
+        /// Makes sum `i` that of `a * b`, lane by lane.
+        #[inline(always)]
+        pub fn add(&mut self, i: usize, a: I16x8, b: I16x8) {
+            self.parts[i] = unsafe {
+                let lo = vmull_s16(vget_low_s16(a.0), vget_low_s16(b.0));
+                vmlal_high_s16(lo, a.0, b.0)
+            };
+        }
+
+        /// The sums, shifted right by `n`, rounded, and saturated to 16 bits.
+        #[inline(always)]
+        pub fn finish(self, n: u32) -> I16x8 {
+            unsafe {
+                let p = self.parts;
+                let four = |a, b, c, d| vpaddq_s32(vpaddq_s32(a, b), vpaddq_s32(c, d));
+                let start = vdupq_n_s32(self.start);
+                let lo = vaddq_s32(four(p[0], p[1], p[2], p[3]), start);
+                let hi = vaddq_s32(four(p[4], p[5], p[6], p[7]), start);
+                I32x8(lo, hi).round_shr_narrow(n)
+            }
+        }
+    }
+
     impl I32x8 {
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
@@ -1077,7 +1128,7 @@ mod imp {
 
 #[cfg(target_arch = "x86_64")]
 mod imp {
-    use super::{I16x8, I32x8, Shift, U8x16};
+    use super::{Dots, I16x8, I32x8, Shift, U8x16};
     use std::arch::x86_64::*;
 
     pub type V8 = __m128i;
@@ -1775,6 +1826,40 @@ mod imp {
         }
     }
 
+    impl Dots {
+        /// All sums start with `start`.
+        #[inline(always)]
+        pub fn new(start: i32) -> Self {
+            Dots {
+                parts: unsafe { [_mm_setzero_si128(); 8] },
+                start,
+            }
+        }
+
+        /// Makes sum `i` that of `a * b`, lane by lane.
+        #[inline(always)]
+        pub fn add(&mut self, i: usize, a: I16x8, b: I16x8) {
+            self.parts[i] = unsafe { _mm_madd_epi16(a.0, b.0) };
+        }
+
+        /// The sums, shifted right by `n`, rounded, and saturated to 16 bits.
+        #[inline(always)]
+        pub fn finish(self, n: u32) -> I16x8 {
+            unsafe {
+                let p = self.parts;
+                let two = |a, b| _mm_add_epi32(_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
+                let four = |a, b, c, d| {
+                    let (a, b) = (two(a, b), two(c, d));
+                    _mm_add_epi32(_mm_unpacklo_epi64(a, b), _mm_unpackhi_epi64(a, b))
+                };
+                let start = _mm_set1_epi32(self.start);
+                let lo = _mm_add_epi32(four(p[0], p[1], p[2], p[3]), start);
+                let hi = _mm_add_epi32(four(p[4], p[5], p[6], p[7]), start);
+                I32x8(lo, hi).round_shr_narrow(n)
+            }
+        }
+    }
+
     impl I32x8 {
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
@@ -1837,7 +1922,7 @@ mod imp {
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod imp {
-    use super::{I16x8, I32x8, Shift, U8x16};
+    use super::{Dots, I16x8, I32x8, Shift, U8x16};
     use std::array::from_fn;
 
     pub type V8 = [u8; 16];
@@ -2387,6 +2472,32 @@ mod imp {
         #[inline(always)]
         pub fn add(self, o: Self) -> Self {
             Self(from_fn(|i| self.0[i].wrapping_add(o.0[i])))
+        }
+    }
+
+    impl Dots {
+        /// All sums start with `start`.
+        #[inline(always)]
+        pub fn new(start: i32) -> Self {
+            Dots {
+                parts: [[0; 4]; 8],
+                start,
+            }
+        }
+
+        /// Makes sum `i` that of `a * b`, lane by lane.
+        #[inline(always)]
+        pub fn add(&mut self, i: usize, a: I16x8, b: I16x8) {
+            for (k, sum) in self.parts[i].iter_mut().enumerate() {
+                *sum = a.0[k] as i32 * b.0[k] as i32 + a.0[k + 4] as i32 * b.0[k + 4] as i32;
+            }
+        }
+
+        /// The sums, shifted right by `n`, rounded, and saturated to 16 bits.
+        #[inline(always)]
+        pub fn finish(self, n: u32) -> I16x8 {
+            let sum = |i: usize| self.parts[i].iter().sum::<i32>() + self.start;
+            I32x8(from_fn(sum), from_fn(|i| sum(i + 4))).round_shr_narrow(n)
         }
     }
 

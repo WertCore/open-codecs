@@ -9,7 +9,7 @@ use crate::frame_data::FrameData;
 use crate::geom::*;
 use crate::intra::{self, Edges, Mode, Place};
 use crate::itx;
-use crate::mc::{self, Fetch, Source};
+use crate::mc::{self, Fetch, Source, Warp};
 use crate::picture::{Picture, INCOMPLETE};
 use crate::simd::Pixel;
 use crate::syntax::*;
@@ -39,7 +39,7 @@ pub struct Recon<P> {
     itx: itx::Scratch,
     /// A second prediction, to blend with the one in the picture.
     other: Box<[P; mc::STRIDE * mc::STRIDE]>,
-    /// Predictions in 32 bits, of warped blocks and from scaled references.
+    /// Predictions in 32 bits, from scaled references.
     wide: Vec<i32>,
     /// Source samples of intra block copy.
     copy: Vec<P>,
@@ -437,13 +437,13 @@ impl<P: Pixel> Recon<P> {
             .as_ref()
             .ok_or(INCOMPLETE)?;
         let compound = matches!(output, Output::List(_));
-        if motion.warp.is_some() || params.scaled[motion.reference as usize] {
+        if let Some(model) = motion.warp {
+            return self.warp(scene, picture, area, model, output, target);
+        }
+        if params.scaled[motion.reference as usize] {
             let mut wide = std::mem::take(&mut self.wide);
             wide.resize(area.w * area.h, 0);
-            let done = match motion.warp {
-                Some(model) => self.warp(scene, picture, area, model, compound, &mut wide),
-                None => predict_scaled::<P>(scene, picture, area, motion, compound, &mut wide),
-            };
+            let done = predict_scaled::<P>(scene, picture, area, motion, compound, &mut wide);
             self.store_wide(area, &wide, params.bit_depth, output, target);
             self.wide = wide;
             return done;
@@ -485,15 +485,15 @@ impl<P: Pixel> Recon<P> {
         }
     }
 
-    /// Warps `area`, whose size is a multiple of eight unless it is cut.
+    /// Warps `area`, whose size is a multiple of eight.
     fn warp(
         &mut self,
         scene: &Scene,
         picture: &Picture,
         area: Area,
         model: [i32; 6],
-        compound: bool,
-        out: &mut [i32],
+        output: Output,
+        target: &mut Target<P>,
     ) -> Result<()> {
         let (subx, suby) = scene.frame.params.sub(area.plane);
         let (width, height) = picture.size(area.plane);
@@ -524,26 +524,22 @@ impl<P: Pixel> Recon<P> {
             width,
             height,
         };
-        let mut block = [0; 64];
         for y in (0..area.h).step_by(8) {
             for x in (0..area.w).step_by(8) {
-                let depth = scene.frame.params.bit_depth;
-                mc::warp(
-                    source,
-                    position(x, y),
+                let warp = Warp {
+                    position: position(x, y),
                     shear,
-                    depth,
-                    compound,
-                    &mut self.mc.edges[0],
-                    &mut block,
-                );
-                let w = (area.w - x).min(8);
-                for (to, from) in out[y * area.w..]
-                    .chunks_mut(area.w)
-                    .zip(block.chunks_exact(8))
-                {
-                    to[x..x + w].copy_from_slice(&from[..w]);
+                    bit_depth: scene.frame.params.bit_depth,
+                };
+                let edge = &mut self.mc.edges[0];
+                if let Output::List(list) = output {
+                    let to = &mut self.mc.lists[list][y * mc::STRIDE + x..];
+                    mc::prepare_warped(source, warp, edge, to);
+                    continue;
                 }
+                let mut to = Self::output(target, &mut self.other[..], &area, output);
+                to.samples = &mut to.samples[y * to.stride + x..];
+                mc::put_warped(source, warp, edge, to);
             }
         }
         Ok(())

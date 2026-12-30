@@ -144,16 +144,23 @@ impl<T: Copy + Default> Writer<'_, T> {
     }
 }
 
-/// Fills a run of cells. Most are short, and lengths that are known save the
-/// call of `memset`.
+/// Fills a run of cells. Most are short, and a store or two that may overlap
+/// cost less than a call.
 #[inline(always)]
 pub fn run<T: Copy>(cells: &mut [T], value: T) {
+    #[inline(always)]
+    fn ends<T: Copy, const N: usize>(cells: &mut [T], value: T) {
+        let len = cells.len();
+        cells[..N].copy_from_slice(&[value; N]);
+        cells[len - N..].copy_from_slice(&[value; N]);
+    }
     match cells.len() {
+        0 => {}
         1 => cells[0] = value,
-        2 => cells.copy_from_slice(&[value; 2]),
-        4 => cells.copy_from_slice(&[value; 4]),
-        8 => cells.copy_from_slice(&[value; 8]),
-        16 => cells.copy_from_slice(&[value; 16]),
+        2 | 3 => ends::<T, 2>(cells, value),
+        4..=7 => ends::<T, 4>(cells, value),
+        8..=15 => ends::<T, 8>(cells, value),
+        16..=32 => ends::<T, 16>(cells, value),
         _ => cells.fill(value),
     }
 }
