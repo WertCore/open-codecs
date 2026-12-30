@@ -830,6 +830,14 @@ fn format_of(sps: &Sps) -> Format {
     }
 }
 
+impl DecodedFrame {
+    /// The picture as [`Decoder::decode_nal`] gives it, with 16 bits per
+    /// sample and what is not to be displayed removed.
+    pub fn into_picture(self) -> Picture {
+        take_picture(self.0)
+    }
+}
+
 /// A frame as the caller gets it: its own buffers when nothing refers to it
 /// any more, or else a copy.
 fn take_picture(frame: Arc<Frame>) -> Picture {
