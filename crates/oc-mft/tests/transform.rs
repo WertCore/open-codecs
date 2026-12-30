@@ -201,7 +201,7 @@ fn expected(clip: &Clip, ten_bit: bool) -> Vec<Vec<u8>> {
         }
     }
     for picture in decoder.flush() {
-        frames.push(pack(&picture, ten_bit));
+        frames.push(pack(&picture.unwrap(), ten_bit));
     }
     frames
 }

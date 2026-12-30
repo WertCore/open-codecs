@@ -147,11 +147,12 @@ impl FrameDecoder for VvcDecoder {
         }
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
         self.decoder
             .flush()
             .into_iter()
             .map(frame_from_picture)
+            .map(Ok)
             .collect()
     }
 }

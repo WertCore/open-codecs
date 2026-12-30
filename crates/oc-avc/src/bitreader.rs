@@ -138,19 +138,21 @@ impl<'a> BitReader<'a> {
         false
     }
 
-    /// Peek the next bits without consuming (returns 0 past end).
+    /// Peek the next `n` (<= 25) bits without consuming (zeros past end).
     pub fn peek_bits(&self, n: u32) -> u32 {
-        let mut v = 0u32;
-        let mut p = self.bit_pos;
-        for _ in 0..n {
-            v <<= 1;
-            if p < self.len_bits() {
-                let byte = self.data[p >> 3];
-                v |= ((byte >> (7 - (p & 7))) & 1) as u32;
-            }
-            p += 1;
+        let byte = self.bit_pos >> 3;
+        let mut word = 0u32;
+        for k in 0..4 {
+            word = (word << 8) | *self.data.get(byte + k).unwrap_or(&0) as u32;
         }
-        v
+        if n == 0 {
+            return 0;
+        }
+        (word << (self.bit_pos & 7)) >> (32 - n)
+    }
+
+    pub fn byte_aligned(&self) -> bool {
+        self.bit_pos % 8 == 0
     }
 }
 
