@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 
 use oc_hevc::nal::{self, NalHeader};
 use oc_hevc::param::{Pps, Sps, Vps};
@@ -129,16 +130,14 @@ fn scan_samples(
     Ok((histogram, types, sizes, sync_every))
 }
 
-/// Walks top-level box headers to classify a HEIF image sequence using the
-/// same rule as `oc_heif::sequence::is_sequence`: `msf1` in the `ftyp` major
-/// or compatible brands, or a `moov` box without `meta`/`mini`. Seeking past
-/// box payloads keeps this cheap on large files while allowing arbitrarily
-/// long `ftyp` brand lists.
-fn is_heif_sequence_head(path: &str) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
+/// Walks top-level box headers to classify a HEIF image sequence: `msf1` in
+/// the `ftyp` major or compatible brands, or another brand of HEIF and a
+/// `moov` box without `meta`/`mini`. Without such a brand it is a movie, which
+/// has a `moov` as well. Seeking past box payloads keeps this cheap on large
+/// files while allowing arbitrarily long `ftyp` brand lists.
+fn is_heif_sequence(mut f: impl Read + Seek) -> bool {
+    const HEIF: [&[u8; 4]; 8] =
+        [b"mif1", b"mif2", b"heic", b"heix", b"hevc", b"hevx", b"avif", b"avis"];
     let Ok(len) = f.seek(SeekFrom::End(0)) else {
         return false;
     };
@@ -149,6 +148,7 @@ fn is_heif_sequence_head(path: &str) -> bool {
     let mut has_moov = false;
     let mut has_meta = false;
     let mut is_msf1 = false;
+    let mut is_heif = false;
     while len - pos >= 8 {
         let mut hdr = [0u8; 8];
         if f.read_exact(&mut hdr).is_err() {
@@ -185,11 +185,12 @@ fn is_heif_sequence_head(path: &str) -> bool {
                     if f.read_exact(&mut brands).is_err() {
                         return false;
                     }
-                    if &brands[..4] == b"msf1"
-                        || brands[8..].chunks_exact(4).any(|c| c == b"msf1")
-                    {
-                        is_msf1 = true;
-                    }
+                    // The major brand, its version, and the compatible brands.
+                    let has = |brand: &[u8; 4]| {
+                        &brands[..4] == brand || brands[8..].chunks_exact(4).any(|c| c == brand)
+                    };
+                    is_msf1 |= has(b"msf1");
+                    is_heif |= HEIF.into_iter().any(has);
                 }
             }
             b"moov" => has_moov = true,
@@ -201,7 +202,7 @@ fn is_heif_sequence_head(path: &str) -> bool {
         }
         pos = end;
     }
-    is_msf1 || (has_moov && !has_meta)
+    is_msf1 || (is_heif && has_moov && !has_meta)
 }
 
 fn probe_heif_sequence(path: &str) -> std::io::Result<()> {
@@ -299,11 +300,10 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
 }
 
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
-    if is_heif_sequence_head(path) {
+    if File::open(path).is_ok_and(is_heif_sequence) {
         return probe_heif_sequence(path);
     }
     {
-        use std::io::Read;
         let mut head = [0u8; 4];
         if let Ok(mut f) = File::open(path) {
             if f.read_exact(&mut head).is_ok() && oc_mkv::is_mkv(&head) {
@@ -885,58 +885,54 @@ fn main() {
 }
 
 #[cfg(test)]
-mod seq_tests {
-    fn write_top_boxes(name: &str, data: &[u8]) -> String {
-        let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, data).unwrap();
-        path.to_string_lossy().into_owned()
+mod tests {
+    use super::is_heif_sequence;
+    use std::io::Cursor;
+
+    fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len() as u32).to_be_bytes();
+        [&size[..], kind, payload].concat()
     }
 
-    fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut out = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(payload);
-        out
+    fn file(brands: &[&[u8; 4]], boxes: &[&[u8; 4]]) -> Cursor<Vec<u8>> {
+        let mut ftyp = [brands[0], &[0; 4][..]].concat();
+        brands.iter().for_each(|brand| ftyp.extend(*brand));
+        let mut data = boxed(b"ftyp", &ftyp);
+        boxes.iter().for_each(|kind| data.extend(boxed(kind, &[0; 12])));
+        Cursor::new(data)
     }
 
     #[test]
-    fn detects_late_msf1_brand_and_moov_only() {
-        // Compatible brand past the first 64 bytes must still be found.
-        let mut ftyp = b"mif1\0\0\0\0mif1".to_vec();
-        ftyp.extend_from_slice(&[b'x'; 64]);
-        ftyp.extend_from_slice(b"msf1");
-        let mut data = box_bytes(b"ftyp", &ftyp);
-        data.extend_from_slice(&box_bytes(b"moov", b""));
-        data.extend_from_slice(&box_bytes(b"mdat", &[0; 16]));
-        let path = write_top_boxes("ocprobe_late_msf1_test.heif", &data);
-        assert!(super::is_heif_sequence_head(&path));
-        std::fs::remove_file(&path).unwrap();
+    fn a_movie_is_no_image_sequence() {
+        let movie: [&[u8; 4]; 3] = [b"free", b"mdat", b"moov"];
+        assert!(!is_heif_sequence(file(&[b"isom", b"iso2", b"mp41"], &movie)));
+        assert!(!is_heif_sequence(file(&[b"mp42", b"hvc1"], &movie)));
+        // QuickTime files may have no `ftyp` at all.
+        assert!(!is_heif_sequence(Cursor::new(boxed(b"moov", &[0; 12]))));
+        assert!(!is_heif_sequence(Cursor::new(Vec::new())));
+    }
 
-        // A moov without meta/mini is classified as a sequence even when no
-        // msf1 brand is present, matching oc_heif::sequence::is_sequence.
-        let mut data = box_bytes(b"ftyp", b"mif1\0\0\0\0mif1");
-        data.extend_from_slice(&box_bytes(b"moov", b""));
-        let path = write_top_boxes("ocprobe_moov_only_test.heif", &data);
-        assert!(super::is_heif_sequence_head(&path));
-        std::fs::remove_file(&path).unwrap();
+    #[test]
+    fn brands_tell_image_sequences() {
+        assert!(is_heif_sequence(file(&[b"msf1", b"hevc"], &[b"moov"])));
+        assert!(is_heif_sequence(file(&[b"heic", b"mif1", b"msf1"], &[b"meta", b"moov"])));
+        assert!(is_heif_sequence(file(&[b"avis", b"iso8"], &[b"moov"])));
+        assert!(is_heif_sequence(file(&[b"mif1"], &[b"moov"])));
+        // Still images, one of them next to a sequence.
+        assert!(!is_heif_sequence(file(&[b"mif1"], &[b"meta", b"mdat"])));
+        assert!(!is_heif_sequence(file(&[b"avif", b"avis"], &[b"meta", b"moov"])));
+        // `msf1` as the last of many brands.
+        let mut brands = vec![b"mif1"; 1025];
+        brands.push(b"msf1");
+        assert!(is_heif_sequence(file(&brands, &[b"meta", b"mdat"])));
+    }
 
-        // Still HEIF files with meta must not be misclassified.
-        let mut data = box_bytes(b"ftyp", b"mif1\0\0\0\0mif1");
-        data.extend_from_slice(&box_bytes(b"meta", b""));
-        data.extend_from_slice(&box_bytes(b"mdat", &[0; 8]));
-        let path = write_top_boxes("ocprobe_still_test.heif", &data);
-        assert!(!super::is_heif_sequence_head(&path));
-        std::fs::remove_file(&path).unwrap();
-
-        // An extended box size that overflows the offset must be rejected
-        // cleanly (no debug panic, no wrap-around seek).
-        let mut data = box_bytes(b"ftyp", b"mif1\0\0\0\0mif1");
-        data.extend_from_slice(&1u32.to_be_bytes());
-        data.extend_from_slice(b"free");
-        data.extend_from_slice(&u64::MAX.to_be_bytes());
-        data.extend_from_slice(&[0; 8]);
-        let path = write_top_boxes("ocprobe_ext_overflow_test.heif", &data);
-        assert!(!super::is_heif_sequence_head(&path));
-        std::fs::remove_file(&path).unwrap();
+    /// A size that overflows the offset is refused, without a panic or a seek
+    /// to somewhere else.
+    #[test]
+    fn a_box_size_that_overflows_is_refused() {
+        let mut data = file(&[b"mif1"], &[b"moov"]).into_inner();
+        data.extend([&[0, 0, 0, 1], &b"free"[..], &[255; 8], &[0; 8]].concat());
+        assert!(!is_heif_sequence(Cursor::new(data)));
     }
 }
