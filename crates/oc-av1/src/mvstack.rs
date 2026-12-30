@@ -6,7 +6,7 @@ use std::ops::Deref;
 
 use crate::constants::*;
 use crate::frame::{GM_IDENTITY, GM_TRANSLATION};
-use crate::frame_data::{project_mv, FrameData};
+use crate::frame_data::{project_mv, FrameData, Projected};
 use crate::geom::*;
 use crate::parse::{Current, Info, TileParser};
 use crate::syntax::{Mv, Params};
@@ -95,6 +95,10 @@ struct Search<'a> {
     refs: [u8; 2],
     compound: bool,
     stack: MvStack,
+    /// Where the last vectors went, past the end if there was no room.
+    last: usize,
+    /// The cell of the motion field that they came from.
+    from: Projected,
 }
 
 impl Search<'_> {
@@ -104,9 +108,11 @@ impl Search<'_> {
         for i in 0..stack.found {
             if stack.mvs[i] == mvs {
                 stack.weights[i] += weight;
+                self.last = i;
                 return;
             }
         }
+        self.last = stack.found;
         if stack.found < MAX_REF_MV_STACK_SIZE {
             stack.mvs[stack.found] = mvs;
             stack.weights[stack.found] = weight;
@@ -279,6 +285,14 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         if from.distance == 0 {
             return;
         }
+        // Most cells of a block have the same motion as the one before.
+        if from == search.from {
+            if let Some(weight) = search.stack.weights.get_mut(search.last) {
+                *weight += 2;
+            }
+            return;
+        }
+        search.from = from;
         let mut mvs = [Mv::default(); 2];
         let mut close = true;
         for list in 0..1 + search.compound as usize {
@@ -402,6 +416,8 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             refs: block.refs,
             compound,
             stack: MvStack::default(),
+            last: 0,
+            from: Projected::default(),
         };
         for list in 0..1 + compound as usize {
             search.stack.global[list] = global_mv(params, block, block.refs[list]);

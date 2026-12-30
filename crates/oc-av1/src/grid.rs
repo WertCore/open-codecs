@@ -13,6 +13,7 @@ use std::cell::UnsafeCell;
 pub struct Grid<T> {
     cells: Box<[UnsafeCell<T>]>,
     cols: usize,
+    rows: usize,
 }
 
 // SAFETY: access goes through `writer` and `row`, whose callers rule out that
@@ -24,7 +25,7 @@ impl<T: Copy + Default> Grid<T> {
         let cells = (0..cols * rows)
             .map(|_| UnsafeCell::new(T::default()))
             .collect();
-        Grid { cells, cols }
+        Grid { cells, cols, rows }
     }
 
     /// Sets the size and clears every cell, reusing the memory if it fits.
@@ -34,6 +35,7 @@ impl<T: Copy + Default> Grid<T> {
                 .iter_mut()
                 .for_each(|c| *c.get_mut() = T::default());
             self.cols = cols;
+            self.rows = rows;
         } else {
             *self = Self::new(cols, rows);
         }
@@ -44,7 +46,7 @@ impl<T: Copy + Default> Grid<T> {
     }
 
     pub fn rows(&self) -> usize {
-        self.cells.len().checked_div(self.cols).unwrap_or(0)
+        self.rows
     }
 
     /// One row, or the part of it in `cols`.
@@ -113,12 +115,45 @@ impl<T: Copy + Default> Writer<'_, T> {
         for row in row..(row + h).min(self.grid.rows()) {
             // SAFETY: the creator of the writer gave it these cells, and
             // `&mut self` rules out a second slice from here.
-            unsafe { self.grid.row_mut(row, col..end) }.fill(value);
+            run(unsafe { self.grid.row_mut(row, col..end) }, value);
         }
     }
 
+    /// Up to `w` cells of a row, cut like in [`Writer::fill`].
     #[inline]
-    pub fn set(&mut self, col: usize, row: usize, value: T) {
-        self.fill(col, row, 1, 1, value);
+    pub fn row(&mut self, col: usize, row: usize, w: usize) -> &mut [T] {
+        let end = (col + w).min(self.cols.end);
+        if col < self.cols.start || col >= end || row >= self.grid.rows() {
+            return &mut [];
+        }
+        // SAFETY: as in `fill`.
+        unsafe { self.grid.row_mut(row, col..end) }
+    }
+
+    /// Sets the cells of a column from `row` down.
+    #[inline]
+    pub fn column(&mut self, col: usize, row: usize, values: impl Iterator<Item = T>) {
+        if !self.cols.contains(&col) || row >= self.grid.rows() {
+            return;
+        }
+        let cells = &self.grid.cells[row * self.grid.cols + col..];
+        for (cell, value) in cells.iter().step_by(self.grid.cols).zip(values) {
+            // SAFETY: as in `fill`.
+            unsafe { *cell.get() = value };
+        }
+    }
+}
+
+/// Fills a run of cells. Most are short, and lengths that are known save the
+/// call of `memset`.
+#[inline(always)]
+pub fn run<T: Copy>(cells: &mut [T], value: T) {
+    match cells.len() {
+        1 => cells[0] = value,
+        2 => cells.copy_from_slice(&[value; 2]),
+        4 => cells.copy_from_slice(&[value; 4]),
+        8 => cells.copy_from_slice(&[value; 8]),
+        16 => cells.copy_from_slice(&[value; 16]),
+        _ => cells.fill(value),
     }
 }

@@ -6,10 +6,10 @@
 
 use crate::simd::{with_avx2, I16x8, Pixel};
 
-/// What to filter at the left or upper side of a 4x4 cell: 0 for nothing,
-/// else 1 plus the binary logarithm of the smaller of the two transforms
-/// there, in units of four samples, and at most 3.
-pub type Class = u8;
+/// The size of a filter: 0 for none, else 1 plus the binary logarithm of the
+/// smaller of the two transforms, in units of four samples, and at most 3. It
+/// is in the low two bits of an [`edge`](crate::side::edge), below the level.
+type Class = u8;
 
 /// The limits of section 7.14.6.2 by filter level.
 pub struct Limits {
@@ -35,13 +35,6 @@ impl Limits {
     }
 }
 
-/// One row of cells: the class of the edge of each, and its level.
-#[derive(Clone, Copy)]
-pub struct Row<'a> {
-    pub classes: &'a [Class],
-    pub levels: &'a [u8],
-}
-
 /// Limits and sizes of two cells as lanes.
 #[derive(Clone, Copy)]
 struct Edge {
@@ -59,8 +52,9 @@ struct Edge {
 
 impl Edge {
     #[inline(always)]
-    fn new(classes: [Class; 2], levels: [u8; 2], limits: &Limits) -> Edge {
-        let of = levels.map(|level| limits.by_level[level as usize & 63]);
+    fn new(edges: [u8; 2], limits: &Limits) -> Edge {
+        let classes = edges.map(|edge| edge & 3);
+        let of = edges.map(|edge| limits.by_level[edge as usize >> 2]);
         let lanes = |k: usize| I16x8::halves(of[0][k], of[1][k]);
         let from = |least: Class| {
             I16x8::halves(
@@ -197,8 +191,8 @@ fn filter(s: &mut [I16x8; 16], edge: Edge, luma: bool, depth_shift: u32) -> usiz
 
 /// Whether eight cells from `at` on have no edges.
 #[inline(always)]
-pub fn is_empty(classes: &[Class], at: usize) -> bool {
-    classes.get(at..at + 8).is_some_and(|cells| cells == [0; 8])
+fn is_empty(edges: &[u8], at: usize) -> bool {
+    edges.get(at..at + 8).is_some_and(|cells| cells == [0; 8])
 }
 
 with_avx2! {
@@ -207,7 +201,7 @@ with_avx2! {
     pub fn columns<P: Pixel> / columns_body / columns_avx2 (
         samples: &mut [P],
         stride: usize,
-        rows: [Row; 2],
+        rows: [&[u8]; 2],
         luma: bool,
         limits: &Limits,
     )
@@ -217,25 +211,25 @@ with_avx2! {
 fn columns_body<P: Pixel>(
     samples: &mut [P],
     stride: usize,
-    rows: [Row; 2],
+    rows: [&[u8]; 2],
     luma: bool,
     limits: &Limits,
 ) {
-    let cells = rows[0].classes.len();
-    let [a, b] = rows.map(|row| (&row.classes[..cells], &row.levels[..cells]));
+    let cells = rows[0].len();
+    let (a, b) = (rows[0], &rows[1][..cells]);
     let mut next = 1;
     while next < cells {
         let cell = next;
         next += 1;
-        if cell % 8 == 0 && [a.0, b.0].iter().all(|classes| is_empty(classes, cell)) {
+        if cell % 8 == 0 && is_empty(a, cell) && is_empty(b, cell) {
             next += 7;
             continue;
         }
-        let classes = [a.0[cell], b.0[cell]];
-        if classes == [0; 2] {
+        let edges = [a[cell], b[cell]];
+        if edges == [0; 2] {
             continue;
         }
-        let edge = Edge::new(classes, [a.1[cell], b.1[cell]], limits);
+        let edge = Edge::new(edges, limits);
         let x = cell * 4;
         let mut s = [I16x8::splat(0); 16];
         let wide = luma && edge.class == 3;
@@ -276,7 +270,7 @@ with_avx2! {
         samples: &mut [P],
         stride: usize,
         before: usize,
-        row: Row,
+        row: &[u8],
         luma: bool,
         limits: &Limits,
     )
@@ -287,25 +281,17 @@ fn rows_body<P: Pixel>(
     samples: &mut [P],
     stride: usize,
     before: usize,
-    row: Row,
+    row: &[u8],
     luma: bool,
     limits: &Limits,
 ) {
-    let pairs = row.classes.chunks(2).zip(row.levels.chunks(2));
-    for (pair, (classes, levels)) in pairs.enumerate() {
-        if classes == [0; 2] {
-            continue;
-        }
+    for (pair, edges) in row.chunks(2).enumerate() {
         // Planes are wide enough for an even number of cells.
-        let classes = [classes[0], classes.get(1).copied().unwrap_or(0)];
-        if classes == [0; 2] {
+        let edges = [edges[0], edges.get(1).copied().unwrap_or(0)];
+        if edges == [0; 2] {
             continue;
         }
-        let edge = Edge::new(
-            classes,
-            [levels[0], levels.get(1).copied().unwrap_or(0)],
-            limits,
-        );
+        let edge = Edge::new(edges, limits);
         let reach = if luma && edge.class == 3 { 7 } else { 4 };
         let mut s = [I16x8::splat(0); 16];
         let at = |i: usize| (before + i - 8) * stride + pair * 8;
@@ -479,11 +465,14 @@ mod tests {
                     .for_each(|(to, v)| *to = v as u16);
             }
             let mut got = samples[..n * 8].to_vec();
-            let row = |r: usize| Row {
-                classes: &across[r],
-                levels: &levels[r],
+            let edges = |classes: &[u8; 12], levels: &[u8; 12]| -> [u8; 12] {
+                std::array::from_fn(|c| match classes[c] {
+                    0 => 0,
+                    class => levels[c] << 2 | class,
+                })
             };
-            columns(&mut got, n, [row(0), row(1)], luma, &limits);
+            let row = [edges(&across[0], &levels[0]), edges(&across[1], &levels[1])];
+            columns(&mut got, n, [&row[0], &row[1]], luma, &limits);
             assert!(got == want, "columns, case {case}");
             // One horizontal edge in the middle of the same samples, turned.
             let turned: Vec<u16> = (0..n * 16).map(|i| samples[i % n * 16 + i / n]).collect();
@@ -509,10 +498,7 @@ mod tests {
                 &mut got,
                 n,
                 8,
-                Row {
-                    classes: &classes[0],
-                    levels: &levels[0],
-                },
+                &edges(&classes[0], &levels[0]),
                 luma,
                 &limits,
             );

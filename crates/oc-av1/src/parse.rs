@@ -13,11 +13,11 @@ use crate::error::{Error, Result};
 use crate::frame::GM_TRANSLATION;
 use crate::frame_data::FrameData;
 use crate::geom::*;
-use crate::grid::Writer;
+use crate::grid::{run, Writer};
 use crate::msac::{Cdf, Msac};
 use crate::residual::Residual;
 use crate::restore::Unit;
-use crate::side::{edge_class, restoration_units, SavedMv};
+use crate::side::{edge, joined, restoration_units, SavedMv};
 use crate::syntax::*;
 use crate::tables::*;
 use crate::warp;
@@ -114,6 +114,8 @@ pub struct Current {
     mask_type: u8,
     interintra: u8,
     wedge_interintra: bool,
+    /// Deblocking levels: luma across vertical and horizontal edges, U and V.
+    levels: [u8; 4],
 }
 
 impl Current {
@@ -136,7 +138,7 @@ struct Contexts<T> {
     /// skipped inter block.
     tx: T,
     segment_predicted: T,
-    /// Per plane, the measure of `Side::edges`.
+    /// Per plane, the [`edge`] of the transform block there.
     edge: [T; 3],
 }
 
@@ -150,23 +152,14 @@ fn new_left() -> Contexts<Side32> {
     }
 }
 
-/// Fills a small run without calling `memset`.
+/// Fills a part of a row.
 #[inline(always)]
 fn span(cells: &mut [u8], at: usize, len: usize, value: u8) {
-    let cells = &mut cells[at..at + len];
-    match len {
-        1 => cells[0] = value,
-        2 => cells.copy_from_slice(&[value; 2]),
-        4 => cells.copy_from_slice(&[value; 4]),
-        8 => cells.copy_from_slice(&[value; 8]),
-        16 => cells.copy_from_slice(&[value; 16]),
-        _ => cells.fill(value),
-    }
+    run(&mut cells[at..at + len], value);
 }
 
 /// Write access to the frame-wide arrays, for one superblock row of a tile.
 struct Writers<'a> {
-    levels: Writer<'a, [u8; 4]>,
     edges: [[Writer<'a, u8>; 2]; 3],
     coded: Writer<'a, u8>,
     saved: Writer<'a, SavedMv>,
@@ -384,7 +377,6 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 })
             };
             Writers {
-                levels: side.levels.writer(cols(side.levels.cols(), 0)),
                 edges: [edges(0), edges(1), edges(2)],
                 coded: side.coded.writer(cols(side.coded.cols(), 1)),
                 saved: frame
@@ -800,6 +792,7 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             mask_type: 0,
             interintra: 0,
             wedge_interintra: false,
+            levels: [0; 4],
         };
         if params.hdr.frame_type.is_intra() {
             self.intra_frame_mode_info(frame, &mut b)?;
@@ -815,6 +808,7 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         }
         self.store_info(&b);
         let mut record = self.record(params, &b, out);
+        b.levels = self.filter_levels(params, &b);
         let first = out.transforms.len();
         self.transforms(frame, w, out, &b)?;
         record.transforms = (out.transforms.len() - first) as u16;
@@ -854,13 +848,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         });
         let at = b.col - self.col_start;
         for row in b.row..b.row + b.h4 {
-            let row = &mut self.cells[(row & 63) * self.stride + at..][..b.w4];
-            match b.w4 {
-                1 => row[0] = cell,
-                2 => row.copy_from_slice(&[cell; 2]),
-                4 => row.copy_from_slice(&[cell; 4]),
-                _ => row.fill(cell),
-            }
+            run(
+                &mut self.cells[(row & 63) * self.stride + at..][..b.w4],
+                cell,
+            );
         }
         span(&mut self.above.partition, at, b.w4, mi_w_log2(b.size) as u8);
         span(
@@ -883,10 +874,6 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
     /// Fills the frame-wide arrays that go by block.
     fn store_frame_data(&mut self, frame: &FrameData, w: &mut Writers, b: &Current) {
         let params = &frame.params;
-        if params.filter_levels {
-            let levels = self.filter_levels(params, b);
-            w.levels.fill(b.col, b.row, b.w4, b.h4, levels);
-        }
         if params.cdef && !b.skip {
             let (col, row) = (b.col >> 1, b.row >> 1);
             w.coded.fill(
@@ -908,25 +895,26 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             if r != INTRA_FRAME && r != NONE_REF_FRAME && params.saves_mv[r as usize] {
                 let mv = b.mv[list];
                 if (mv.y as i32).abs() <= 4095 && (mv.x as i32).abs() <= 4095 {
-                    saved = SavedMv { mv, reference: r };
+                    saved = SavedMv {
+                        mv,
+                        reference: r,
+                        len: 0,
+                    };
                 }
             }
         }
-        if saved.reference != 0 {
-            let (col, row) = (b.col >> 1, b.row >> 1);
-            w.saved.fill(
-                col,
-                row,
-                (b.col + b.w4) / 2 - col,
-                (b.row + b.h4) / 2 - row,
-                saved,
-            );
-        }
+        let (col, row) = (b.col >> 1, b.row >> 1);
+        let (cols, rows) = ((b.col + b.w4) / 2 - col, (b.row + b.h4) / 2 - row);
+        saved.len = cols as u8;
+        w.saved.fill(col, row, cols, rows, saved);
     }
 
     /// The filter levels of section 7.14.4: luma for both directions, U, V.
     fn filter_levels(&self, params: &Params, b: &Current) -> [u8; 4] {
         let hdr = &params.hdr;
+        if !params.filter_levels {
+            return [0; 4];
+        }
         std::array::from_fn(|i| {
             let on = if i < 2 {
                 hdr.loop_filter_level[0] != 0 || hdr.loop_filter_level[1] != 0
@@ -2308,34 +2296,31 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         if params.filter_levels {
             // Inside of a skipped inter block nothing is filtered.
             let inside = b.skip && b.inter;
+            let channels = if plane == 0 { [0, 1] } else { [plane + 1; 2] };
             let (wc, hc) = (
-                edge_class(tx_w_log2(size) - 2),
-                edge_class(tx_h_log2(size) - 2),
+                edge(tx_w_log2(size) - 2, b.levels[channels[0]]),
+                edge(tx_h_log2(size) - 2, b.levels[channels[1]]),
             );
+            // At the edges of the tile the block before is not known, and
+            // `clip_tile_edges()` joins them.
             let [vertical, horizontal] = &mut w.edges[plane];
-            if !inside || x == b.col >> subx {
-                for (i, &before) in self.left.edge[plane][left..left + h4].iter().enumerate() {
-                    let before = if x == 0 {
-                        0
-                    } else if above == 0 {
-                        3
-                    } else {
-                        before
-                    };
-                    vertical.set(x, y + i, wc.min(before));
+            if (!inside || x == b.col >> subx) && x > 0 {
+                let before = &self.left.edge[plane][left..left + h4];
+                if above == 0 {
+                    vertical.column(x, y, before.iter().map(|_| wc));
+                } else {
+                    vertical.column(x, y, before.iter().map(|&before| joined(wc, before)));
                 }
             }
-            if !inside || y == b.row >> suby {
-                let top = y == self.row_start >> suby;
-                for (i, &before) in self.above.edge[plane][above..above + w4].iter().enumerate() {
-                    let before = if y == 0 {
-                        0
-                    } else if top {
-                        3
-                    } else {
-                        before
-                    };
-                    horizontal.set(x + i, y, hc.min(before));
+            if (!inside || y == b.row >> suby) && y > 0 {
+                let before = &self.above.edge[plane][above..above + w4];
+                let cells = horizontal.row(x, y, w4);
+                if y == self.row_start >> suby {
+                    run(cells, hc);
+                } else {
+                    for (cell, &before) in cells.iter_mut().zip(before) {
+                        *cell = joined(hc, before);
+                    }
                 }
             }
             span(&mut self.left.edge[plane], left, h4, wc);

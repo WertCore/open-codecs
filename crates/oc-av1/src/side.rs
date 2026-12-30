@@ -7,22 +7,22 @@ use crate::syntax::{Mv, Params};
 
 /// A stored motion vector (section 7.19). Reference 0 means there is none.
 #[derive(Clone, Copy, Default, PartialEq)]
+#[repr(align(8))]
 pub struct SavedMv {
     pub mv: Mv,
     pub reference: u8,
+    /// In the first cell of a block, how many it covers in this row, or 0 if
+    /// that is not known.
+    pub len: u8,
 }
 
 #[derive(Default)]
 pub struct Side {
-    /// Deblocking levels of each 4x4 block: luma across vertical and
-    /// horizontal edges, then U and V.
-    pub levels: Grid<[u8; 4]>,
-    /// What to filter on the left and on the top side of each 4x4 block of
-    /// each plane: 0 nothing, else 1 plus the binary logarithm of the smaller
-    /// transform in units of four samples, at most 3.
+    /// The [`edge`] on the left and on the top side of each 4x4 block of each
+    /// plane.
     pub edges: [[Grid<u8>; 2]; 3],
-    /// Transform sizes in the same measure to the left of each column of
-    /// tiles, and above each row of them, where the tile itself cannot know.
+    /// The same measure of the blocks to the left of each column of tiles,
+    /// and above each row of them, where the tile itself cannot know.
     pub tile_edges: [[Grid<u8>; 2]; 3],
     /// Whether an 8x8 block has a block that is not skipped.
     pub coded: Grid<u8>,
@@ -43,8 +43,6 @@ impl Side {
         let (cols, rows) = (hdr.mi_cols, hdr.mi_rows);
         let filter = params.filter_levels;
         let size = |on: bool, cols: usize, rows: usize| if on { (cols, rows) } else { (0, 0) };
-        let (c, r) = size(filter, cols, rows);
-        self.levels.reset(c, r);
         for plane in 0..3 {
             let (subx, suby) = params.sub(plane);
             let (c, r) = size(filter && plane < params.planes, cols >> subx, rows >> suby);
@@ -89,7 +87,22 @@ pub fn restoration_units(params: &Params, plane: usize) -> (usize, usize) {
     (count(w), count(h))
 }
 
-/// The measure of [`Side::edges`] for a transform of `4 << log2` samples.
-pub fn edge_class(log2: usize) -> u8 {
-    1 + log2.min(2) as u8
+/// What a transform block brings to the deblocking of its edges: one plus the
+/// binary logarithm of its size in units of four samples, at most 3, and the
+/// filter level times four.
+#[inline(always)]
+pub fn edge(log2: usize, level: u8) -> u8 {
+    1 + log2.min(2) as u8 | level << 2
+}
+
+/// The filter at the edge between two transform blocks: that for the smaller
+/// size, with the level of the block after the edge unless that is 0. The
+/// result is 0 if nothing is filtered.
+#[inline(always)]
+pub fn joined(own: u8, before: u8) -> u8 {
+    let level = if own >= 4 { own } else { before } & !3;
+    if level == 0 {
+        return 0;
+    }
+    level | (own & 3).min(before & 3)
 }

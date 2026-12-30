@@ -7,12 +7,12 @@
 
 use crate::cdef::{self, Strength, BORDER, MISSING, ORIGIN};
 use crate::constants::*;
-use crate::deblock::{self, Limits, Row};
+use crate::deblock::{self, Limits};
 use crate::frame_data::FrameData;
 use crate::picture::Writer;
 use crate::recon::Target;
 use crate::restore::{self, Lines};
-use crate::side::restoration_units;
+use crate::side::{joined, restoration_units};
 use crate::simd::Pixel;
 use crate::syntax::Params;
 use crate::tables::UPSCALE_FILTER;
@@ -29,8 +29,8 @@ pub struct Filters<P> {
     /// that is under way, and those of the stripe before.
     lines: [Vec<P>; 3],
     restore: restore::Scratch,
-    classes: Vec<u8>,
-    levels: Vec<u8>,
+    /// Two rows of edges, joined at the boundaries of tiles.
+    edges: [Vec<u8>; 2],
     /// The luma row up to which everything is done.
     done: usize,
 }
@@ -42,8 +42,7 @@ impl<P: Pixel> Default for Filters<P> {
             next_above: Default::default(),
             lines: Default::default(),
             restore: Default::default(),
-            classes: Vec::new(),
-            levels: Vec::new(),
+            edges: Default::default(),
             done: 0,
         }
     }
@@ -165,63 +164,26 @@ impl<P: Pixel> Filters<P> {
                 .div_ceil(MI_SIZE << suby)
                 .min(to >> suby);
             let stride = target.stride[plane];
-            self.classes.resize(2 * cols, 0);
-            self.levels.resize(2 * cols, 0);
-            for pass in 0..2 {
-                let channel = if plane == 0 { pass } else { plane + 1 };
-                for r in (from >> suby..seen_rows).step_by(2 - pass) {
-                    if pass == 1 && r == 0 {
-                        continue;
-                    }
-                    for (i, r) in (r..seen_rows.min(r + 2 - pass)).enumerate() {
-                        let classes = &mut self.classes[i * cols..][..cols];
-                        let levels = &mut self.levels[i * cols..][..cols];
-                        let row = r << suby | suby;
-                        // SAFETY: passed on to the caller.
-                        unsafe {
-                            classes.copy_from_slice(side.edges[plane][pass].row(r, 0..cols));
-                            clip_tile_edges(frame, plane, pass, r, classes);
-                            let own = side.levels.row(row, 0..hdr.mi_cols);
-                            let before = if pass == 0 { row } else { row - (1 << suby) };
-                            let before = side.levels.row(before, 0..hdr.mi_cols);
-                            let back = if pass == 0 { 1 << subx } else { 0 };
-                            classes[seen_cols..].fill(0);
-                            for at in (0..cols).step_by(8) {
-                                if deblock::is_empty(classes, at) {
-                                    continue;
-                                }
-                                for c in at..(at + 8).min(cols) {
-                                    let col = c << subx | subx;
-                                    levels[c] = match own[col][channel] {
-                                        0 if classes[c] > 0 => before[col - back][channel],
-                                        level => level,
-                                    };
-                                    if levels[c] == 0 {
-                                        classes[c] = 0;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if pass == 0 && r + 1 >= seen_rows {
-                        self.classes[cols..].fill(0);
-                    }
-                    let line = |i: usize| Row {
-                        classes: &self.classes[i * cols..][..cols],
-                        levels: &self.levels[i * cols..][..cols],
-                    };
-                    let y = r * 4 - target.first[plane];
-                    if pass == 0 {
-                        let samples = &mut target.planes[plane][y * stride..];
-                        deblock::columns(samples, stride, [line(0), line(1)], plane == 0, &limits);
-                    } else {
-                        let before = if r > 1 { 8 } else { 4 };
-                        // Chroma reaches no further than four rows.
-                        let before = if plane == 0 { before } else { 4 };
-                        let samples = &mut target.planes[plane][(y - before) * stride..];
-                        deblock::rows(samples, stride, before, line(0), plane == 0, &limits);
-                    }
-                }
+            let [first, second] = &mut self.edges;
+            for r in (from >> suby..seen_rows).step_by(2) {
+                // SAFETY: passed on to the caller.
+                let edges = unsafe {
+                    [
+                        edge_row(frame, plane, 0, r, seen_cols, first),
+                        edge_row(frame, plane, 0, r + 1, seen_cols, second),
+                    ]
+                };
+                let samples = &mut target.planes[plane][(r * 4 - target.first[plane]) * stride..];
+                deblock::columns(samples, stride, edges, plane == 0, &limits);
+            }
+            for r in (from >> suby).max(1)..seen_rows {
+                // SAFETY: passed on to the caller.
+                let edges = unsafe { edge_row(frame, plane, 1, r, seen_cols, first) };
+                // Chroma reaches no further than four rows.
+                let before = if r > 1 && plane == 0 { 8 } else { 4 };
+                let start = (r * 4 - before - target.first[plane]) * stride;
+                let samples = &mut target.planes[plane][start..];
+                deblock::rows(samples, stride, before, edges, plane == 0, &limits);
             }
         }
     }
@@ -543,45 +505,57 @@ fn stripe_end(row: usize) -> usize {
     (row + LAG) / 64 * 64 + 64 - LAG
 }
 
-/// Limits the classes of a row of edges by the transforms on the other side of
-/// tile boundaries, which the tiles themselves could not know.
+/// The first `cols` edges of a row, none if it is below the frame. At the
+/// boundaries of tiles they are joined with what is on the other side, which
+/// the tiles themselves could not know; `copy` is for that.
 ///
 /// # Safety
 /// As for [`Filters::superblock_row`].
-unsafe fn clip_tile_edges(
-    frame: &FrameData,
+unsafe fn edge_row<'a>(
+    frame: &'a FrameData,
     plane: usize,
     pass: usize,
     r: usize,
-    classes: &mut [u8],
-) {
+    cols: usize,
+    copy: &'a mut Vec<u8>,
+) -> &'a [u8] {
     let hdr = &frame.params.hdr;
     let (subx, suby) = frame.params.sub(plane);
+    let grid = &frame.side.edges[plane][pass];
     let known = &frame.side.tile_edges[plane][pass];
-    if known.cols() == 0 {
-        return;
+    copy.clear();
+    if r >= grid.rows() || r >= (hdr.frame_height as usize).div_ceil(MI_SIZE << suby) {
+        copy.resize(cols, 0);
+        return copy;
     }
+    // SAFETY, here and below: passed on to the caller.
+    let edges = unsafe { grid.row(r, 0..cols) };
+    if known.cols() == 0 {
+        return edges;
+    }
+    copy.extend_from_slice(edges);
+    let join = |edge: &mut u8, before: u8| {
+        if *edge != 0 {
+            *edge = joined(*edge, before);
+        }
+    };
     if pass == 0 {
-        for (tile, &col) in hdr.mi_col_starts[..hdr.tile_cols]
-            .iter()
-            .enumerate()
-            .skip(1)
-        {
-            // SAFETY: passed on to the caller.
-            let before = unsafe { known.row(tile - 1, r..r + 1) }[0];
-            let class = &mut classes[col >> subx];
-            *class = (*class).min(before);
+        let starts = &hdr.mi_col_starts[1..hdr.tile_cols];
+        for (tile, &col) in starts.iter().enumerate() {
+            if let Some(edge) = copy.get_mut(col >> subx) {
+                join(edge, unsafe { known.row(tile, r..r + 1) }[0]);
+            }
         }
     } else if let Some(tile) = hdr.mi_row_starts[1..hdr.tile_rows]
         .iter()
         .position(|&row| row >> suby == r)
     {
-        // SAFETY: passed on to the caller.
-        let before = unsafe { known.row(tile, 0..classes.len()) };
-        for (class, &before) in classes.iter_mut().zip(before) {
-            *class = (*class).min(before);
+        let before = unsafe { known.row(tile, 0..cols) };
+        for (edge, &before) in copy.iter_mut().zip(before) {
+            join(edge, before);
         }
     }
+    copy
 }
 
 /// The horizontal upscaler for one plane.

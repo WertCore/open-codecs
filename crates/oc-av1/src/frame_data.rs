@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::constants::*;
 use crate::frame::{get_relative_dist, FrameHeader, FrameType, GM_TRANSLATION};
-use crate::grid::Grid;
+use crate::grid::{run, Grid};
 use crate::sequence::SequenceHeader;
 use crate::side::{SavedMv, Side};
 use crate::syntax::{Mv, Params};
@@ -14,7 +14,8 @@ use crate::warp;
 
 /// Motion of an earlier frame that passes through an 8x8 block of this one
 /// (section 7.9): the vector and the distance it covers, 0 if there is none.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
+#[repr(align(8))]
 pub struct Projected {
     pub mv: Mv,
     pub distance: u8,
@@ -146,15 +147,18 @@ pub fn estimate_motion_field(params: &Params, refs: &[Arc<Motion>], field: &mut 
             // SAFETY: the frames referred to are parsed, so nothing writes
             // their motion any more.
             let source = unsafe { motion.saved.row(row, 0..cols) };
-            // Blocks cover many cells, which then move by the same distance.
             let mut last = SavedMv::default();
             let mut moved: Option<(i32, i32, Projected)> = None;
-            for (col, saved) in source.iter().enumerate() {
+            let mut next = 0;
+            while next < cols {
+                // The cells of a block move by the same distance.
+                let (col, saved) = (next, source[next]);
+                next = (col + saved.len.max(1) as usize).min(cols);
                 if saved.reference == 0 {
                     continue;
                 }
-                if *saved != last {
-                    last = *saved;
+                if (saved.mv, saved.reference) != (last.mv, last.reference) {
+                    last = saved;
                     let distance = covers[saved.reference as usize];
                     moved = (distance > 0 && distance <= MAX_FRAME_DISTANCE).then(|| {
                         let mv = project_mv(saved.mv, to_current * sign, distance);
@@ -175,19 +179,28 @@ pub fn estimate_motion_field(params: &Params, refs: &[Arc<Motion>], field: &mut 
                 let Some((down, right, cell)) = moved else {
                     continue;
                 };
-                // Vectors may leave their 64x64 block by 64 samples to the
-                // left and right only.
-                let (to_row, to_col) = (row as i32 + down, col as i32 + right);
-                let base = (col as i32) & !7;
-                if to_row >> 3 != row as i32 >> 3
-                    || to_row >= rows as i32
-                    || to_col < (base - MAX_OFFSET_WIDTH).max(0)
-                    || to_col >= (base + 8 + MAX_OFFSET_WIDTH).min(cols as i32)
-                {
+                let to_row = row as i32 + down;
+                if to_row >> 3 != row as i32 >> 3 || to_row >= rows as i32 {
                     continue;
                 }
-                // SAFETY: `field` is borrowed for writing.
-                unsafe { field.set(to_col as usize, to_row as usize, cell) };
+                // Vectors may leave their 64x64 block by 64 samples to the
+                // left and right only.
+                let mut from = col;
+                while from < next {
+                    let base = from & !7;
+                    let end = next.min(base + 8);
+                    let (base, cols) = (base as i32, cols as i32);
+                    let first = (from as i32 + right).max(base - MAX_OFFSET_WIDTH).max(0);
+                    let last = (end as i32 + right)
+                        .min(base + 8 + MAX_OFFSET_WIDTH)
+                        .min(cols);
+                    if first < last {
+                        let to = first as usize..last as usize;
+                        // SAFETY: `field` is borrowed for writing.
+                        run(unsafe { field.row_mut(to_row as usize, to) }, cell);
+                    }
+                    from = end;
+                }
             }
         }
         true
