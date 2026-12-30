@@ -132,19 +132,20 @@ Other programs were busy at the time (load 4 to 5 on eight cores), so the CPU
 cycles are more telling than seconds would be; lower is better. Clips are from
 SVT-AV1, 60 or 90 frames.
 
-| Clip | 1 thread: cycles, ours / dav1d | Peak memory | 8 threads: seconds, ours / dav1d | Peak memory |
-|---|---|---|---|---|
-| 1080p, 4.5 MB | 2.36 G / 1.75 G | 39 / 34 MB | 0.19 / 0.20 | 93 / 74 MB |
-| 1080p, 5.4 MB | 1.87 G / 1.47 G | 40 / 34 MB | 0.14 / 0.18 | 91 / 72 MB |
-| 1080p, 0.26 MB | 0.81 G / 0.46 G | 35 / 33 MB | 0.07 / 0.06 | 76 / 73 MB |
-| 1080p, 10-bit | 1.64 G / 1.24 G | 65 / 62 MB | 0.14 / 0.13 | 141 / 129 MB |
-| 1080p, film grain | 1.78 G / 1.26 G | 40 / 37 MB | 0.14 / 0.14 | 110 / 76 MB |
-| 1080p, 8 tiles | 1.43 G / 1.00 G | 37 / 33 MB | 0.09 / 0.07 | 85 / 76 MB |
-| 1080p, screen content | 1.08 G / 0.80 G | 36 / 33 MB | 0.08 / 0.11 | 81 / 77 MB |
-| 720p, 0.43 MB | 0.73 G / 0.44 G | 18 / 17 MB | 0.07 / 0.06 | 43 / 38 MB |
+| Clip | 1 thread: cycles, ours / dav1d | Peak memory | 8 threads: seconds, ours / dav1d | Cycles | Peak memory |
+|---|---|---|---|---|---|
+| 1080p, 4.5 MB | 2.36 G / 1.75 G | 39 / 34 MB | 0.19 / 0.20 | 2.59 G / 1.98 G | 93 / 74 MB |
+| 1080p, 5.4 MB | 1.87 G / 1.47 G | 40 / 34 MB | 0.14 / 0.18 | 2.16 G / 1.62 G | 91 / 72 MB |
+| 1080p, 0.26 MB | 0.81 G / 0.46 G | 35 / 33 MB | 0.07 / 0.06 | 0.97 G / 0.61 G | 76 / 73 MB |
+| 1080p, 10-bit | 1.64 G / 1.24 G | 65 / 62 MB | 0.14 / 0.13 | 2.10 G / 1.49 G | 141 / 129 MB |
+| 1080p, film grain | 1.78 G / 1.26 G | 40 / 37 MB | 0.14 / 0.14 | 2.02 G / 1.56 G | 110 / 76 MB |
+| 1080p, 8 tiles | 1.43 G / 1.00 G | 37 / 33 MB | 0.09 / 0.07 | 1.82 G / 1.39 G | 85 / 76 MB |
+| 1080p, screen content | 1.08 G / 0.80 G | 36 / 33 MB | 0.08 / 0.11 | 1.26 G / 0.95 G | 81 / 77 MB |
+| 720p, 0.43 MB | 0.73 G / 0.44 G | 18 / 17 MB | 0.07 / 0.06 | 0.85 G / 0.57 G | 43 / 38 MB |
 
 So on one thread it takes 1.3 to 1.8 times the cycles of dav1d, most at low
-bitrates. `Decoder::with_threads` decodes several frames at a time. The codec
+bitrates. With eight threads the times are close, but it still takes 1.3 to 1.6
+times the cycles. `Decoder::with_threads` decodes several frames at a time. The codec
 registry uses one thread, since it promises a picture for the unit that
 completes it. The AVX2 builds of the kernels have not been measured, or run at
 all: no machine with AVX2 was at hand. They are compiled from the same source
