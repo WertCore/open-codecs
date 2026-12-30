@@ -458,3 +458,55 @@ fn add_noise_body<P: Pixel>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The noise blending of section 7.18.3.5, for bytes and for words, with
+    /// the largest strengths and noise, and ends that are not whole vectors.
+    #[test]
+    fn noise_matches_the_definition() {
+        let mut state = 0x4321;
+        for case in 0..2000 {
+            let depth = [8, 10, 12][case % 3];
+            let width = 1 + random(&mut state, 7);
+            let mut sample =
+                || (random(&mut state, 11) << 1 | case & 1) as u16 & ((1 << depth) - 1);
+            let from: Vec<u16> = (0..width).map(|_| sample()).collect();
+            let by: Vec<u16> = (0..width).map(|_| sample()).collect();
+            let scaling: Vec<i16> = (0..1usize << depth).map(|i| (i * 7 % 256) as i16).collect();
+            let center = 128 << (depth - 8);
+            let mut grain = || (random(&mut state, 11) as i32 * 5 % (2 * center) - center) as i16;
+            let noise: Vec<i16> = (0..width).map(|_| grain()).collect();
+            let shift = 8 + case as u32 / 3 % 4;
+            let bounds = [
+                [0, (1 << depth) - 1],
+                [16 << (depth - 8), 235 << (depth - 8)],
+            ][case / 12 % 2];
+            let want: Vec<u16> = (0..width)
+                .map(|i| {
+                    let noise = round2(scaling[by[i] as usize] as i32 * noise[i] as i32, shift);
+                    (from[i] as i32 + noise).clamp(bounds[0], bounds[1]) as u16
+                })
+                .collect();
+            let mut got = vec![0u16; width];
+            add_noise(&mut got, &from, &by, &scaling, &noise, shift, bounds);
+            assert_eq!(got, want, "case {case}");
+            if depth == 8 {
+                let bytes = |v: &[u16]| -> Vec<u8> { v.iter().map(|&v| v as u8).collect() };
+                let mut got = vec![0u8; width];
+                add_noise(
+                    &mut got,
+                    &bytes(&from),
+                    &bytes(&by),
+                    &scaling,
+                    &noise,
+                    shift,
+                    bounds,
+                );
+                assert_eq!(got, bytes(&want), "bytes, case {case}");
+            }
+        }
+    }
+}

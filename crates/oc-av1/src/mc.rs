@@ -1195,4 +1195,110 @@ mod tests {
             }
         }
     }
+
+    /// Section 7.11.3.5 one sample at a time, inside, across and outside of
+    /// the edges of the source.
+    #[test]
+    fn warps_match_the_definition() {
+        let (width, height, stride) = (45, 39, 50);
+        let mut random = Random(13);
+        for case in 0..3000 {
+            let bit_depth = [8, 10, 12][case % 3];
+            let mut samples = vec![u16::MAX; stride * height];
+            for row in samples.chunks_exact_mut(stride) {
+                row[..width]
+                    .iter_mut()
+                    .for_each(|s| *s = random.sample(bit_depth));
+            }
+            let mut any = |limit: i32| random.next() as i32 % (2 * limit + 1) - limit;
+            // What `setup_shear()` can return: multiples of 64 in bounds.
+            let shear = [any(100) * 64, any(50) * 64, any(100) * 64, any(100) * 64];
+            let position = [
+                ((20 + any(40)) as i64) << 16 | (any(32767) + 32768) as i64,
+                ((20 + any(40)) as i64) << 16 | (any(32767) + 32768) as i64,
+            ];
+            let compound = case % 2 == 0;
+            let source = Source {
+                samples: &samples,
+                first: 0,
+                stride,
+                width,
+                height,
+            };
+            let mut scratch = Scratch::<u16>::default();
+            let mut out = [0; 64];
+            warp(
+                source,
+                position,
+                shear,
+                bit_depth,
+                compound,
+                &mut scratch.edge,
+                &mut out,
+            );
+
+            let round0 = if bit_depth == 12 { 5 } else { 3 };
+            let round1 = if compound {
+                7
+            } else if bit_depth == 12 {
+                9
+            } else {
+                11
+            };
+            let [alpha, beta, gamma, delta] = shear;
+            let whole = position.map(|v| (v >> 16) as i32);
+            let part = position.map(|v| (v & 0xffff) as i32);
+            let taps = |s: i32| WARPED_FILTERS[(round2(s, 10) + 64) as usize];
+            let across = |i1: i32, i2: i32| {
+                let y = (whole[1] + i1).clamp(0, height as i32 - 1) as usize;
+                let taps = taps(part[0] + alpha * i2 + beta * i1);
+                let sum = (0..8).map(|k| {
+                    let x = (whole[0] + i2 - 3 + k).clamp(0, width as i32 - 1) as usize;
+                    taps[k as usize] * samples[y * stride + x] as i32
+                });
+                round2(sum.sum(), round0)
+            };
+            for (i, &got) in out.iter().enumerate() {
+                let (i1, i2) = (i as i32 / 8 - 4, i as i32 % 8 - 4);
+                let taps = taps(part[1] + gamma * i2 + delta * i1);
+                let sum = (0..8)
+                    .map(|k| taps[k as usize] * across(i1 + k - 3, i2))
+                    .sum();
+                assert_eq!(got, round2(sum, round1), "case {case} at {i2},{i1}");
+            }
+        }
+    }
+
+    #[test]
+    fn blends_match_the_definition() {
+        let mut random = Random(17);
+        for bit_depth in [8, 10, 12] {
+            let mut samples =
+                |n: usize| -> Vec<u16> { (0..n).map(|_| random.sample(bit_depth)).collect() };
+            let (other, before) = (samples(STRIDE * 16), samples(40 * 16));
+            let mut mask = Box::new([0u8; STRIDE * STRIDE]);
+            mask.iter_mut()
+                .enumerate()
+                .for_each(|(i, m)| *m = (i * 37 % 65) as u8);
+            for w in [2, 4, 8, 20, 32] {
+                let mut out = before.clone();
+                blend(
+                    &other,
+                    &mask,
+                    w,
+                    16,
+                    Target {
+                        samples: &mut out,
+                        stride: 40,
+                    },
+                );
+                for (i, &got) in out.iter().enumerate() {
+                    let (x, at) = (i % 40, i / 40 * STRIDE + i % 40);
+                    let m = if x < w { mask[at] as i32 } else { 0 };
+                    let want = round2(m * other[at] as i32 + (64 - m) * before[i] as i32, 6);
+                    assert_eq!(got as i32, want);
+                }
+            }
+        }
+    }
 }
