@@ -324,7 +324,10 @@ const PEAK: f64 = 1000.0;
 impl Hdr {
     fn of(color: Color) -> Option<&'static Hdr> {
         // By curve, and by whether primaries are those of BT.2020 or P3.
-        static TABLES: [[OnceLock<Hdr>; 2]; 2] = [const { [const { OnceLock::new() }; 2] }; 2];
+        static TABLES: [[OnceLock<Hdr>; 2]; 2] = [
+            [OnceLock::new(), OnceLock::new()],
+            [OnceLock::new(), OnceLock::new()],
+        ];
         let hlg = match color.transfer {
             16 => false,
             18 => true,
