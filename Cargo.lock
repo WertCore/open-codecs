@@ -9,10 +9,16 @@ version = "0.1.0"
 [[package]]
 name = "oc-av1"
 version = "0.1.0"
+dependencies = [
+ "oc-fuzz",
+]
 
 [[package]]
 name = "oc-avc"
 version = "0.1.0"
+dependencies = [
+ "oc-fuzz",
+]
 
 [[package]]
 name = "oc-bitstream"
@@ -65,6 +71,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-fuzz"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+]
+
+[[package]]
 name = "oc-heif"
 version = "0.1.0"
 dependencies = [
@@ -78,6 +91,7 @@ name = "oc-hevc"
 version = "0.1.0"
 dependencies = [
  "oc-bitstream",
+ "oc-fuzz",
 ]
 
 [[package]]

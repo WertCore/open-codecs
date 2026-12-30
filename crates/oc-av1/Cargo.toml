@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Dependency-free AV1 bitstream parser and entropy decoder foundation"
 
+[dev-dependencies]
+oc-fuzz = { path = "../oc-fuzz" }
+
 [lib]
 name = "oc_av1"
 path = "src/lib.rs"
