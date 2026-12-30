@@ -12,6 +12,8 @@
 //! boundary is first copied into a small window with clamped
 //! coordinates (8-228/8-229, 8-239/8-240).
 
+#[cfg(target_arch = "x86_64")]
+use crate::avx2;
 use crate::error::Result;
 use crate::mbinfo::Mv;
 #[cfg(test)]
@@ -26,8 +28,8 @@ const LUMA_OVERREAD: usize = 24;
 /// room for copies of 32 samples at a time.
 const LUMA_WS: usize = 64;
 /// Bytes a chroma kernel reads per row starting at column `x`: two
-/// 8-byte loads at x and x + 1.
-const CHROMA_OVERREAD: usize = 9;
+/// 8-byte loads at x and x + 1, or one of 16 bytes with AVX2.
+const CHROMA_OVERREAD: usize = if cfg!(target_arch = "x86_64") { 16 } else { 9 };
 /// The same for 8 + 1 chroma samples.
 const CHROMA_WS: usize = 32;
 
@@ -176,10 +178,15 @@ fn luma_kernel(
         neon::luma(src, stride, w, h, fx, fy, out, ostride, avg);
     }
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature.
+    // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature, and
+    // AVX2 is there if `available` says so.
     unsafe {
         let (src, out) = (src.as_ptr().add(base), out.as_mut_ptr());
-        sse2::luma(src, stride, w, h, fx, fy, out, ostride, avg);
+        if avx2::available() && h % 2 == 0 {
+            avx2::inter::luma(src, stride, w, h, fx, fy, out, ostride, avg);
+        } else {
+            sse2::luma(src, stride, w, h, fx, fy, out, ostride, avg);
+        }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
@@ -221,13 +228,17 @@ fn chroma_kernel(
         neon::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
     }
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature.
+    // SAFETY: as for luma.
     unsafe {
         let (src, out) = (
             src.map(|s| s.as_ptr().add(base)),
             out.map(|o| o.as_mut_ptr()),
         );
-        sse2::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
+        if avx2::available() && h % 2 == 0 {
+            avx2::inter::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
+        } else {
+            sse2::chroma(src, stride, w, h, fx, fy, out, ostride, avg);
+        }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for (src, out) in src.into_iter().zip(out) {
@@ -799,7 +810,7 @@ mod neon {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod sse2 {
+pub(crate) mod sse2 {
     use std::arch::x86_64::*;
 
     #[inline(always)]
@@ -869,59 +880,24 @@ mod sse2 {
         }
     }
 
-    #[inline(always)]
-    unsafe fn tap32(
-        a: __m128i,
-        b: __m128i,
-        c: __m128i,
-        d: __m128i,
-        e: __m128i,
-        f: __m128i,
-    ) -> __m128i {
-        unsafe {
-            let af = _mm_add_epi32(a, f);
-            let be = _mm_add_epi32(b, e);
-            let cd = _mm_add_epi32(c, d);
-            let be5 = _mm_add_epi32(_mm_slli_epi32::<2>(be), be);
-            let cd20 = _mm_add_epi32(_mm_slli_epi32::<4>(cd), _mm_slli_epi32::<2>(cd));
-            _mm_add_epi32(_mm_sub_epi32(af, be5), cd20)
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn lo32(x: __m128i) -> __m128i {
-        unsafe { _mm_srai_epi32::<16>(_mm_unpacklo_epi16(x, x)) }
-    }
-
-    #[inline(always)]
-    unsafe fn hi32(x: __m128i) -> __m128i {
-        unsafe { _mm_srai_epi32::<16>(_mm_unpackhi_epi16(x, x)) }
-    }
-
-    /// Centre sample j from six unrounded horizontal sums.
+    /// Centre sample j from six unrounded horizontal sums (8-249, 8-250).
+    ///
+    /// With A = a + f, B = b + e and C = c + d, the standard wants
+    /// (A - 5B + 20C + 512) >> 10. This is
+    /// ((((A - B) / 4 - B + C) / 4 + C) + 32) >> 6, and rounding the divisions
+    /// down does not change it, since only whole numbers are added after
+    /// them. The one sum that can exceed 16 bits saturates, where the result
+    /// is clipped to 0 or 255 either way.
     #[inline(always)]
     unsafe fn jv(t: &[__m128i]) -> __m128i {
         unsafe {
-            let lo = tap32(
-                lo32(t[0]),
-                lo32(t[1]),
-                lo32(t[2]),
-                lo32(t[3]),
-                lo32(t[4]),
-                lo32(t[5]),
-            );
-            let hi = tap32(
-                hi32(t[0]),
-                hi32(t[1]),
-                hi32(t[2]),
-                hi32(t[3]),
-                hi32(t[4]),
-                hi32(t[5]),
-            );
-            let r = _mm_set1_epi32(512);
-            let lo = _mm_srai_epi32::<10>(_mm_add_epi32(lo, r));
-            let hi = _mm_srai_epi32::<10>(_mm_add_epi32(hi, r));
-            let v = _mm_packs_epi32(lo, hi);
+            let a = _mm_add_epi16(t[0], t[5]);
+            let b = _mm_add_epi16(t[1], t[4]);
+            let c = _mm_add_epi16(t[2], t[3]);
+            let v = _mm_srai_epi16::<2>(_mm_sub_epi16(a, b));
+            let v = _mm_srai_epi16::<2>(_mm_adds_epi16(_mm_subs_epi16(v, b), c));
+            let v = _mm_add_epi16(_mm_add_epi16(v, c), _mm_set1_epi16(32));
+            let v = _mm_srai_epi16::<6>(v);
             _mm_packus_epi16(v, v)
         }
     }
@@ -1158,9 +1134,16 @@ pub fn combine_block(
         neon_w::combine(dst.as_mut_ptr(), ds, a.as_ptr(), b.as_ptr(), w, h, op)
     }
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: bounds asserted above; SSE2 is a baseline x86_64 feature.
+    // SAFETY: bounds asserted above, and here for whole registers. SSE2 is a
+    // baseline x86_64 feature, and AVX2 is there if `available` says so.
     unsafe {
-        sse2_w::combine(dst.as_mut_ptr(), ds, a.as_ptr(), b.as_ptr(), w, h, op)
+        let len = avx2::inter::combine_len(w, h);
+        let (d, pa, pb) = (dst.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+        if avx2::available() && len <= a.len().min(b.len()).min(256) {
+            avx2::inter::combine(d, ds, pa, pb, w, h, op)
+        } else {
+            sse2_w::combine(d, ds, pa, pb, w, h, op)
+        }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     combine_block_scalar(dst, ds, a, b, w, h, op)
@@ -1271,7 +1254,7 @@ mod neon_w {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod sse2_w {
+pub(crate) mod sse2_w {
     use super::{Combine, Weight};
     use std::arch::x86_64::*;
 

@@ -26,6 +26,9 @@
 //! split between the thread that decodes it and those that predict from its
 //! finished rows.
 
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub mod avx2;
 pub mod bitreader;
 pub mod cabac;
 pub mod deblock;
