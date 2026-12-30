@@ -194,3 +194,51 @@ fn hidden_pictures_of_several_slices() {
         assert_eq!((pictures.len(), errors), (0, 0), "{threads} threads");
     }
 }
+
+/// `decode_frame` lends the samples that `decode_nal` copies.
+#[test]
+fn frames_have_the_samples_of_the_pictures() {
+    let directory = format!("{}/tests/data", env!("CARGO_MANIFEST_DIR"));
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        let stream = std::fs::read(&path).unwrap();
+        for threads in [1, 4] {
+            let mut pictures = Decoder::with_threads(threads)
+                .decode_annex_b(&stream)
+                .unwrap()
+                .into_iter();
+            let mut compare = |frame: oc_hevc::DecodedFrame| {
+                let picture = pictures.next().expect("as many pictures as frames");
+                let [left, top, width, height] = frame.window();
+                assert_eq!((frame.poc(), width), (picture.poc, picture.visible_width));
+                assert_eq!(height, picture.visible_height);
+                for c in 0..3 {
+                    let (sx, sy) = (picture.shift_x(c), picture.shift_y(c));
+                    let plane = picture.plane(c);
+                    let stride = frame.plane_size(c).0;
+                    for y in 0..height >> sy {
+                        let from = ((top >> sy) + y) * stride + (left >> sx);
+                        let row: Vec<u16> = match frame.samples(c) {
+                            oc_hevc::Stored::Bytes(s) => {
+                                s[from..][..width >> sx].iter().map(|&v| v.into()).collect()
+                            }
+                            oc_hevc::Stored::Words(s) => s[from..][..width >> sx].to_vec(),
+                        };
+                        assert_eq!(row, plane.data[y * plane.width..][..width >> sx], "{path:?}");
+                    }
+                }
+            };
+            let mut decoder = Decoder::with_threads(threads);
+            for nal in oc_hevc::nal::split_annex_b(&stream) {
+                if let Some(frame) = decoder.decode_frame(nal).unwrap() {
+                    compare(frame);
+                }
+            }
+            let mut rest = decoder.flush();
+            while let Some(frame) = rest.next_frame() {
+                compare(frame.unwrap());
+            }
+            assert!(pictures.next().is_none());
+        }
+    }
+}
