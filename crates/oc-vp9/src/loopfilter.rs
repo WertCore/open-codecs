@@ -647,6 +647,7 @@ fn simd_lf_chunk_pass0(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn simd_lf_chunk_pass0_avx2(
     data: &mut [i32],
@@ -862,6 +863,7 @@ unsafe fn simd_lf_chunk_pass0_avx2(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn lf_wide_avx2_p0(
     data: &mut [i32],

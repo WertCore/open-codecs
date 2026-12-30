@@ -348,6 +348,13 @@ impl SampleEntry {
         // Skip the FullBox version and flags, then walk from the top.
         descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x05)
     }
+
+    /// The `objectTypeIndication` of the `DecoderConfigDescriptor` in
+    /// `esds` (0x40 = MPEG-4 audio/AAC, 0x69/0x6b = MPEG-1/2 audio/MP3).
+    pub fn object_type_indication(&self) -> Option<u8> {
+        descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x04)
+            .and_then(|payload| payload.first().copied())
+    }
 }
 
 /// Find the payload of the first descriptor with `want` inside `data`.

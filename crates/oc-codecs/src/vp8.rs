@@ -86,11 +86,7 @@ fn frame_of(img: oc_vp8::Decoded) -> Result<Frame, String> {
     let (width, height) = (img.width as usize, img.height as usize);
     let pw = (width + 1) / 2;
     let ph = (height + 1) / 2;
-    let plane = |data: Vec<u16>, w: usize, h: usize| Plane {
-        stride: w,
-        height: h,
-        data,
-    };
+    let plane = |data: Vec<u16>, w: usize, h: usize| Plane::new(w, h, data);
     let [y, u, v] = img.planes;
     Ok(Frame {
         info: FrameInfo {

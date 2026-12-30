@@ -1,0 +1,20 @@
+﻿[package]
+name = "oc-player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free host playback core: demux and decode MP4/MKV/WAV to PCM and RGBA"
+
+[lib]
+name = "oc_player"
+path = "src/lib.rs"
+
+[dependencies]
+oc-media = { path = "../oc-media" }
+oc-codecs = { path = "../oc-codecs" }
+oc-mp4 = { path = "../oc-mp4" }
+oc-mkv = { path = "../oc-mkv" }
+oc-aac = { path = "../oc-aac" }
+oc-mp3 = { path = "../oc-mp3" }
+oc-wav = { path = "../oc-wav" }

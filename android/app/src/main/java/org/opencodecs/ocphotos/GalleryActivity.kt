@@ -104,13 +104,26 @@ class GalleryActivity : Activity() {
     private var densityScale = 1f
     private val pinchDetector by lazy {
         ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                densityScale = 1f
+                if (::listView.isInitialized) listView.cancelLongPress()
+                return true
+            }
+
             override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (::listView.isInitialized) listView.cancelLongPress()
                 densityScale *= detector.scaleFactor
                 // iPhone Photos: spreading zooms in (fewer, larger tiles),
                 // pinching in zooms out (more images in the grid).
-                when {
-                    densityScale > 1.30f && cols > MIN_COLS -> { cols--; densityScale = 1f; rebuildRows() }
-                    densityScale < 0.72f && cols < MAX_COLS -> { cols++; densityScale = 1f; rebuildRows() }
+                val nextCols = when {
+                    densityScale > 1.30f && cols > MIN_COLS -> cols - 1
+                    densityScale < 0.72f && cols < MAX_COLS -> cols + 1
+                    else -> cols
+                }
+                if (nextCols != cols) {
+                    cols = nextCols
+                    densityScale = 1f
+                    applyGridDensity()
                 }
                 return true
             }
@@ -125,6 +138,11 @@ class GalleryActivity : Activity() {
     private var reloadGeneration = 0
 
     private var selectionMode = false
+    /** True from the second finger down until every pointer lifts. */
+    private var multiTouchActive = false
+    /** True when the current gesture began inside the photo grid. */
+    private var pinchAllowed = false
+    private val gridRect = android.graphics.Rect()
     private val selectedUris = LinkedHashSet<String>()
 
     /** Video lengths measured for items whose row carried no DURATION. */
@@ -160,6 +178,35 @@ class GalleryActivity : Activity() {
 
     private enum class AlbumKind { FAVORITES, RECENTS, SAVED, SCREENSHOTS, ALL, CAPTURED, SHARED, MEDIA_PHOTOS, MEDIA_VIDEOS, MEDIA_GIFS }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                multiTouchActive = false
+                pinchAllowed = false
+                if (::listView.isInitialized && listView.getGlobalVisibleRect(gridRect)) {
+                    pinchAllowed = gridRect.contains(ev.rawX.toInt(), ev.rawY.toInt())
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                multiTouchActive = true
+                // Cancel any pending long press before the second finger
+                // reaches the grid; a slow pinch must never select a photo.
+                if (::listView.isInitialized) listView.cancelLongPress()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (ev.actionMasked == MotionEvent.ACTION_CANCEL || ev.pointerCount <= 1) {
+                    multiTouchActive = false
+                    pinchAllowed = false
+                }
+            }
+        }
+        // Cells are clickable, so a ListView OnTouchListener never sees the
+        // whole gesture; feed the scale detector at the activity dispatch
+        // level while the gesture stays inside the grid.
+        if (pinchAllowed) pinchDetector.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         repository = PhotoRepository(applicationContext)
@@ -171,6 +218,9 @@ class GalleryActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // Returning from the viewer's immersive mode must restore the
+        // system bars over the gallery's edge-to-edge background.
+        Ui.setSystemBarsHidden(this, false, isNight)
         if (::repository.isInitialized) reloadItems()
     }
 
@@ -350,11 +400,6 @@ class GalleryActivity : Activity() {
             setPadding(0, 0, 0, dp(88))
             adapter = RowAdapter()
             onItemClickListener = null // cell clicks are handled per-view in the adapter
-            setOnTouchListener { _, event ->
-                pinchDetector.onTouchEvent(event)
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) densityScale = 1f
-                false
-            }
         }
         contentFrame.addView(listView)
 
@@ -451,6 +496,7 @@ class GalleryActivity : Activity() {
             addView(root)
             addView(tabWrapper)
         })
+        Ui.systemBarIcons(this, isNight)
         updateChrome()
     }
 
@@ -745,7 +791,7 @@ class GalleryActivity : Activity() {
                     0 -> openPicker()
                     1 -> {
                         cols = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 5 else 3
-                        rebuildRows()
+                        applyGridDensity()
                     }
                 }
             }
@@ -806,6 +852,42 @@ class GalleryActivity : Activity() {
             }
         }
         return list
+    }
+
+    /**
+     * Applies a new [cols] density immediately: re-chunks the rows and
+     * re-binds the visible photo rows so every tile resizes in place.
+     * (`rebuildRows` alone only re-chunks the data; recycled row views
+     * kept their old cell count/height until the row was scrolled away
+     * or the tab was rebuilt, which made pinch appear to zoom only a few
+     * tiles.)  Keeps the first visible photo anchored on screen.
+     */
+    private fun applyGridDensity() {
+        if (!::listView.isInitialized) return
+        val anchor = visibleAnchor()
+        rebuildRows()
+        if (anchor != null) {
+            val rowIndex = rows.indexOfFirst { row ->
+                row is Row.PhotoRow && row.items.any { it.uri == anchor.first }
+            }
+            if (rowIndex >= 0) listView.setSelectionFromTop(rowIndex, anchor.second)
+        }
+        listView.requestLayout()
+    }
+
+    /** First visible photo row's first item URI and the row's top offset. */
+    private fun visibleAnchor(): Pair<Uri, Int>? {
+        val first = listView.firstVisiblePosition
+        val last = rows.size.coerceAtMost(first + 4)
+        for (index in first until last) {
+            val row = rows.getOrNull(index) ?: break
+            if (row is Row.PhotoRow) {
+                val child = listView.getChildAt(index - first) ?: continue
+                val item = row.items.firstOrNull() ?: continue
+                return item.uri to child.top
+            }
+        }
+        return null
     }
 
     private fun rebuildRows() {
@@ -1136,7 +1218,24 @@ class GalleryActivity : Activity() {
                 }
             val metrics = resources.displayMetrics
             val cellPx = (metrics.widthPixels / cols).coerceAtLeast(dp(48))
-            while (rowView.childCount < cols) rowView.addView(newPhotoCell(cellPx))
+            // A recycled row may still carry cells from the previous column
+            // count (e.g. after a pinch); rebuild or resize them so the
+            // whole row matches the current density.
+            if (rowView.childCount != cols) {
+                rowView.removeAllViews()
+                repeat(cols) { rowView.addView(newPhotoCell(cellPx)) }
+            } else {
+                for (i in 0 until cols) {
+                    val child = rowView.getChildAt(i)
+                    val params = child.layoutParams as LinearLayout.LayoutParams
+                    if (params.width != 0 || params.height != cellPx || params.weight != 1f) {
+                        params.width = 0
+                        params.height = cellPx
+                        params.weight = 1f
+                        child.layoutParams = params
+                    }
+                }
+            }
             for (i in 0 until cols) {
                 val cell = rowView.getChildAt(i) as FrameLayout
                 val item = row.items.getOrNull(i)
@@ -1290,7 +1389,9 @@ class GalleryActivity : Activity() {
                 }
             }
             cell.setOnLongClickListener {
-                if (!selectionMode) enterSelection(item)
+                // A pinch can also trip ListView's long press; only enter
+                // selection on a real single-finger press.
+                if (!selectionMode && !pinchDetector.isInProgress && !multiTouchActive) enterSelection(item)
                 true
             }
         }

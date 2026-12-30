@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "2"
 members = [
     "crates/oc-hevc",
@@ -10,6 +10,7 @@ members = [
     "crates/oc-aac",
     "crates/oc-wav",
     "crates/oc-heif",
+    "crates/oc-image",
     "crates/oc-av1",
     "crates/oc-vp9",
     "crates/oc-vp8",
@@ -19,6 +20,7 @@ members = [
     "crates/oc-dshow",
     "crates/oc-media",
     "crates/oc-codecs",
+    "crates/oc-player",
     "crates/oc-mft",
 ]
 # Android JNI bridge: built standalone for Android ABIs (cargo-ndk),
@@ -36,3 +38,4 @@ authors = ["open-codecs contributors"]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+

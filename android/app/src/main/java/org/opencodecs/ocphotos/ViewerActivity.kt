@@ -286,12 +286,14 @@ class PagerLayout(context: Context) : FrameLayout(context) {
  * pager between library photos, pinch/pan/double-tap zoom on the
  * current photo, tap toggles the chrome, swipe-down dismisses.
  * Bottom toolbar: Share, Favorite, Info, Delete, More (save copy,
- * wallpaper, slideshow).  HEIC/AVIF decode via oc-heif JNI;
- * JPEG/PNG/WebP/GIF via BitmapFactory (see [ImageDecoder]).
+ * wallpaper, slideshow).  Every image is decoded and encoded by the
+ * project's own Rust codecs (oc-heif + oc-image via JNI); see
+ * [ImageDecoder].
  */
 class ViewerActivity : Activity() {
 
     private val native = HeicNative()
+    private val playbackNative = PlaybackNative()
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var repository: PhotoRepository
@@ -301,6 +303,19 @@ class ViewerActivity : Activity() {
     private lateinit var pager: PagerLayout
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
+    /** Whole bottom stack (scrubber, filmstrip, toolbar capsules). */
+    private lateinit var bottomChrome: LinearLayout
+    private lateinit var videoControls: LinearLayout
+    private lateinit var videoPlayPause: FrameLayout
+    private lateinit var videoPlayGlyph: GlyphView
+    private lateinit var videoSeekBar: SeekBar
+    private lateinit var videoTime: TextView
+    private lateinit var strip: HorizontalScrollView
+    private lateinit var stripRow: LinearLayout
+    /** Page whose video the bottom scrubber currently drives, or -1. */
+    private var videoControlPage = -1
+    /** True while the user is dragging the scrubber. */
+    private var videoScrubbing = false
     private lateinit var locationView: TextView
     private lateinit var dateView: TextView
     private lateinit var statusView: TextView
@@ -442,7 +457,20 @@ class ViewerActivity : Activity() {
         editSource = null
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
         pageBitmaps.clear()
+        for (holder in pageHolders.values) {
+            holder.root.findViewWithTag<RustVideoView>("rustVideo")?.release()
+        }
+        pageHolders.clear()
         super.onDestroy()
+    }
+
+    override fun onPause() {
+        // Rust video pages pause with the activity; onResume picks
+        // back up only pages the lifecycle itself paused.
+        for (holder in pageHolders.values) {
+            holder.root.findViewWithTag<RustVideoView>("rustVideo")?.pauseForLifecycle()
+        }
+        super.onPause()
     }
 
     // ------------------------------------------------------------------
@@ -552,7 +580,7 @@ class ViewerActivity : Activity() {
             setPadding(dp(18), dp(12), dp(18), dp(12))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
-            ).apply { bottomMargin = dp(116) }
+            ).apply { bottomMargin = dp(152) }
             visibility = View.GONE
         }
         infoText = TextView(this).apply {
@@ -570,6 +598,82 @@ class ViewerActivity : Activity() {
         infoPanel.addView(infoText)
         infoPanel.addView(infoClose)
         rootView.addView(infoPanel)
+
+        // iPhone Photos bottom chrome, top to bottom: the video playback
+        // scrubber (only on a video page), the thumbnail filmstrip, then
+        // the floating action capsules.
+        videoControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x66000000)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        videoPlayGlyph = GlyphView(this, Glyphs.PAUSE).apply {
+            color = Color.WHITE
+            layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
+        }
+        videoPlayPause = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            contentDescription = getString(R.string.video_pause)
+            addView(videoPlayGlyph)
+            setOnClickListener { currentRustVideo()?.togglePlay() }
+            Ui.pressFeedback(this)
+        }
+        videoControls.addView(videoPlayPause)
+        videoSeekBar = SeekBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+                marginEnd = dp(10)
+            }
+            contentDescription = getString(R.string.video_seek)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) videoTime.text = timeLabel(progress * 1_000L)
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    videoScrubbing = true
+                    currentRustVideo()?.setSeeking(true)
+                }
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    videoScrubbing = false
+                    val target = (sb?.progress ?: 0) * 1_000_000L
+                    currentRustVideo()?.let {
+                        it.setSeeking(false)
+                        it.seekTo(target)
+                    }
+                }
+            })
+        }
+        videoControls.addView(videoSeekBar)
+        videoTime = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            includeFontPadding = false
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            setPadding(dp(4), 0, 0, 0)
+            minWidth = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            text = timeLabel(0L)
+        }
+        videoControls.addView(videoTime)
+
+        stripRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(2), dp(8), dp(6))
+        }
+        strip = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            contentDescription = getString(R.string.thumbnail_strip)
+            addView(stripRow)
+        }
 
         // iOS 27 bottom bar: share alone on the left, favourite/info/edit
         // together in the middle, delete alone on the right, each group in
@@ -607,17 +711,20 @@ class ViewerActivity : Activity() {
         )
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-            ).apply { bottomMargin = dp(12) }
             addView(bottomRow)
+        }
+        bottomChrome = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(videoControls)
+            addView(strip)
+            addView(bottomBar)
         }
         val bottomWrapper = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
             )
-            addView(bottomBar)
+            setPadding(0, 0, 0, dp(12))
+            addView(bottomChrome)
         }
         Ui.padForBars(bottomWrapper, padBottom = true)
         rootView.addView(bottomWrapper)
@@ -630,6 +737,25 @@ class ViewerActivity : Activity() {
         setContentView(rootView)
         // The insets controller only exists once the decor view is attached.
         Ui.systemBarIcons(this, true)
+        Ui.setSystemBarsHidden(this, !chromeVisible, true)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // Dialogs, pickers and transient swipes can bring the system
+            // bars back; keep the media page truly full screen.
+            Ui.setSystemBarsHidden(this, !chromeVisible, true)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        pageHolders[pager.currentItem]
+            ?.root
+            ?.findViewWithTag<RustVideoView>("rustVideo")
+            ?.resumeFromLifecycle()
+        Ui.setSystemBarsHidden(this, !chromeVisible, true)
     }
 
     /** One floating glass capsule around an action group. */
@@ -674,17 +800,127 @@ class ViewerActivity : Activity() {
         chromeVisible = !chromeVisible
         if (chromeVisible) {
             topBar.visibility = View.VISIBLE
-            bottomBar.visibility = View.VISIBLE
+            bottomChrome.visibility = View.VISIBLE
         }
         val tv = if (chromeVisible) 0f else -dp(36).toFloat()
         val bv = if (chromeVisible) 0f else dp(36).toFloat()
         topBar.animate().alpha(if (chromeVisible) 1f else 0f)
             .translationY(tv).setDuration(220).setInterpolator(Ui.ease())
             .withEndAction { if (!chromeVisible) topBar.visibility = View.GONE }.start()
-        bottomBar.animate().alpha(if (chromeVisible) 1f else 0f)
+        bottomChrome.animate().alpha(if (chromeVisible) 1f else 0f)
             .translationY(bv).setDuration(220).setInterpolator(Ui.ease())
-            .withEndAction { if (!chromeVisible) bottomBar.visibility = View.GONE }.start()
+            .withEndAction { if (!chromeVisible) bottomChrome.visibility = View.GONE }.start()
         if (!chromeVisible) infoPanel.visibility = View.GONE
+        // Tap once: hide the app chrome AND the system status/navigation
+        // bars for an edge-to-edge full-screen media view. Tap again to
+        // bring both back.
+        Ui.setSystemBarsHidden(this, !chromeVisible, true)
+    }
+
+    /**
+     * Rebuilds the thumbnail filmstrip: one small rounded thumb per queue
+     * item, the current one ringed with the accent colour.  Rebuilt only
+     * when the queue changes (not on every page change).
+     */
+    private fun refreshStrip() {
+        if (!::stripRow.isInitialized) return
+        stripRow.removeAllViews()
+        val size = dp(44)
+        for ((index, item) in items.withIndex()) {
+            val holder = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(size, size)
+                    .apply { marginEnd = dp(4) }
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                contentDescription = getString(R.string.open_recent, item.name)
+                setOnClickListener {
+                    if (index != pager.currentItem) pager.jumpTo(index)
+                }
+            }
+            val image = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(Ui.cellPlaceholder(this@ViewerActivity))
+                roundClip(6f)
+            }
+            holder.addView(image)
+            stripRow.addView(holder)
+            thumbLoader.into(image, item, 96)
+        }
+        syncStripSelection()
+    }
+
+    /** Ring + scroll the strip to follow the pager without rebuilding it. */
+    private fun syncStripSelection() {
+        if (!::stripRow.isInitialized) return
+        for (index in 0 until stripRow.childCount) {
+            val child = stripRow.getChildAt(index) as? FrameLayout ?: continue
+            val active = index == pager.currentItem
+            child.isSelected = active
+            child.background = Ui.rounded(
+                this, if (active) Ui.accent else Color.TRANSPARENT, 8f,
+            )
+        }
+        strip.post {
+            stripRow.getChildAt(pager.currentItem)?.let { child ->
+                strip.smoothScrollTo((child.left - strip.width / 2 + child.width / 2).coerceAtLeast(0), 0)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Video scrubber (bottom chrome)
+
+    private fun currentRustVideo(): RustVideoView? {
+        val pos = pager.currentItem
+        if (pos !in items.indices || items[pos].isVideo.not()) return null
+        val holder = pageHolders[pos] ?: return null
+        return holder.root.findViewWithTag<RustVideoView>("rustVideo")
+    }
+
+    /** Shows the scrubber only on a video page driven by the Rust player. */
+    private fun updateVideoControls() {
+        val rust = currentRustVideo()
+        val visible = rust != null && rust.visibility == View.VISIBLE && rust.hasVideo()
+        videoControls.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) {
+            videoControlPage = -1
+            return
+        }
+        videoControlPage = pager.currentItem
+        val durationMs = (rust.durationNs() / 1_000_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        videoSeekBar.max = durationMs
+        videoSeekBar.progress = 0
+        videoTime.text = timeLabel(0L)
+        updateVideoPlayGlyph(rust.isPlaying)
+    }
+
+    private fun updateVideoPlayGlyph(playing: Boolean) {
+        videoPlayGlyph.which = if (playing) Glyphs.PAUSE else Glyphs.PLAY
+        videoPlayPause.contentDescription =
+            getString(if (playing) R.string.video_pause else R.string.video_play)
+    }
+
+    /** Wires the page's [RustVideoView] to the shared bottom scrubber. */
+    private fun bindVideoControls(rust: RustVideoView) {
+        rust.onProgress = { ptsNs ->
+            if (videoControlPage == pager.currentItem && !videoScrubbing) {
+                val ms = (ptsNs / 1_000_000L).coerceAtLeast(0L).coerceAtMost(videoSeekBar.max.toLong())
+                videoSeekBar.progress = ms.toInt()
+                videoTime.text = timeLabel(ms)
+            }
+        }
+        rust.onPlayStateChanged = { playing ->
+            if (videoControlPage == pager.currentItem) updateVideoPlayGlyph(playing)
+        }
+    }
+
+    private fun timeLabel(ms: Long): String {
+        val totalSeconds = max(0L, ms / 1000L)
+        val minutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+        return "%d:%02d".format(minutes, seconds)
     }
 
 
@@ -765,6 +1001,7 @@ class ViewerActivity : Activity() {
         }
         statusView.visibility = View.GONE
         items.addAll(queue)
+        refreshStrip()
         pager.pageCount = items.size
         pager.currentItem = index.coerceIn(0, items.lastIndex)
         pager.ensurePages()
@@ -799,19 +1036,15 @@ class ViewerActivity : Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             onSingleTap = { toggleChrome() }
         }
-        val video = android.widget.VideoView(this).apply {
-            tag = "video"
+        // Pure-Rust playback page (oc-player via JNI); the only video
+        // path — no platform VideoView/MediaPlayer fallback.
+        val rustVideo = RustVideoView(this).apply {
+            tag = "rustVideo"
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
             )
-            setMediaController(android.widget.MediaController(this@ViewerActivity).apply {
-                setAnchorView(this@ViewerActivity.rootView)
-            })
-            setOnPreparedListener { mp ->
-                mp.isLooping = true
-                start()
-            }
+            onSingleTap = { toggleChrome() }
         }
         val progress = ProgressBar(this).apply {
             visibility = View.GONE
@@ -833,7 +1066,7 @@ class ViewerActivity : Activity() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             addView(zoom)
-            addView(video)
+            addView(rustVideo)
             addView(progress)
             addView(error)
         }
@@ -842,21 +1075,95 @@ class ViewerActivity : Activity() {
             // Videos play in place, framed by the same chrome; no bitmap
             // decode or zoom applies to them.
             zoom.visibility = View.GONE
-            video.visibility = View.VISIBLE
-            video.setVideoURI(item.uri)
-            if (position == pager.currentItem) video.start()
+            loadVideoPage(position, item, rustVideo)
         } else {
             loadPage(position)
         }
         return root
     }
 
+    /**
+     * Opens [item] with the pure-Rust player on the executor and
+     * hands the handle to the page's [RustVideoView] on the UI thread.
+     * Any failure (library missing, unreadable bytes, unsupported
+     * container/codec, out of memory) shows the page's error state;
+     * there is no platform VideoView fallback.
+     */
+    private fun loadVideoPage(
+        position: Int,
+        item: PhotoItem,
+        rustVideo: RustVideoView,
+    ) {
+        val holder = pageHolders[position] ?: return
+        holder.progress.visibility = View.VISIBLE
+        holder.error.visibility = View.GONE
+        val gen = generation
+        runOnExecutor {
+            var handle = 0L
+            var opened: PlaybackInfo? = null
+            var errorText: String? = null
+            try {
+                if (!PlaybackNative.libraryLoaded) {
+                    throw IllegalStateException(getString(R.string.native_missing))
+                }
+                val bytes = contentResolver.openInputStream(item.uri)?.use { it.readBytes() }
+                    ?: throw IllegalArgumentException("PLAYBACK_INVALID: cannot read the video")
+                val result = playbackNative.openWithInfo(bytes)
+                handle = result.first
+                opened = result.second
+            } catch (e: OutOfMemoryError) {
+                errorText = getString(R.string.out_of_memory)
+            } catch (e: Exception) {
+                errorText = e.message ?: getString(R.string.unsupported_image)
+            }
+            val playerHandle = handle
+            val info = opened
+            runOnUiThread {
+                if (gen != generation || pageHolders[position] !== holder) {
+                    if (playerHandle != 0L) {
+                        try {
+                            playbackNative.close(playerHandle)
+                        } catch (e: Exception) {
+                            // Already closed.
+                        }
+                    }
+                    return@runOnUiThread
+                }
+                holder.progress.visibility = View.GONE
+                if (info != null && playerHandle != 0L) {
+                    rustVideo.visibility = View.VISIBLE
+                    rustVideo.onError = { message ->
+                        holder.error.text = message
+                        holder.error.visibility = View.VISIBLE
+                    }
+                    bindVideoControls(rustVideo)
+                    rustVideo.start(
+                        playbackNative,
+                        playerHandle,
+                        info,
+                        playNow = position == pager.currentItem,
+                    )
+                    if (position == pager.currentItem) updateVideoControls()
+                } else {
+                    if (playerHandle != 0L) {
+                        try {
+                            playbackNative.close(playerHandle)
+                        } catch (e: Exception) {
+                            // Already closed.
+                        }
+                    }
+                    rustVideo.visibility = View.GONE
+                    holder.error.text = errorText ?: getString(R.string.unsupported_image)
+                    holder.error.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
     private fun destroyPageView(position: Int, root: FrameLayout) {
         val holder = pageHolders.remove(position)
         holder?.zoom?.setPhoto(null)
-        (root.findViewWithTag<android.widget.VideoView>("video"))?.let {
-            it.stopPlayback()
-        }
+        (root.findViewWithTag<RustVideoView>("rustVideo"))?.release()
         val bmp = pageBitmaps.remove(position)
         pageInfos.remove(position)
         fullLoaded.remove(position)
@@ -940,13 +1247,15 @@ class ViewerActivity : Activity() {
         if (editOpen) closeEdit(apply = false)
         // Only the visible video keeps playing; neighbours stay paused.
         for ((pos, holder) in pageHolders) {
-            val video = holder.root.findViewWithTag<android.widget.VideoView>("video") ?: continue
+            val rustVideo = holder.root.findViewWithTag<RustVideoView>("rustVideo")
             if (pos == position) {
-                if (items.getOrNull(pos)?.isVideo == true && !video.isPlaying) video.start()
-            } else if (video.isPlaying) {
-                video.pause()
+                if (items.getOrNull(pos)?.isVideo == true) rustVideo?.resume()
+            } else {
+                rustVideo?.pause()
             }
         }
+        syncStripSelection()
+        updateVideoControls()
         updateChromeForCurrent()
         loadPage(position)
         if (infoPanel.visibility == View.VISIBLE) refreshInfo()
@@ -1103,7 +1412,7 @@ class ViewerActivity : Activity() {
         editAspectChips.clear()
         infoPanel.visibility = View.GONE
         topBar.visibility = View.GONE
-        bottomBar.visibility = View.GONE
+        bottomChrome.visibility = View.GONE
 
         // Preview base: a downscaled copy for large sources so slider drags
         // stay interactive; Done re-renders the untouched source at full res.
@@ -2032,7 +2341,7 @@ class ViewerActivity : Activity() {
         editAspectChips.clear()
         pager.visibility = View.VISIBLE
         topBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
-        bottomBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+        bottomChrome.visibility = if (chromeVisible) View.VISIBLE else View.GONE
     }
 
     private fun formatBytes(size: Long): String = when {
@@ -2097,6 +2406,7 @@ class ViewerActivity : Activity() {
             finish()
             return
         }
+        refreshStrip()
         pager.pageCount = items.size
         pager.currentItem = if (wasCurrent) index.coerceAtMost(items.lastIndex) else pager.currentItem
         pager.ensurePages()
@@ -2206,16 +2516,22 @@ class ViewerActivity : Activity() {
             .create()
         pngButton.setOnClickListener {
             dialog.dismiss()
-            shareAs(bitmap, Bitmap.CompressFormat.PNG, 100, "png", "image/png")
+            shareAs(bitmap, isJpeg = false, quality = 100, extension = "png", mime = "image/png")
         }
         jpegButton.setOnClickListener {
             dialog.dismiss()
-            shareAs(bitmap, Bitmap.CompressFormat.JPEG, qualityBar.progress, "jpg", "image/jpeg")
+            shareAs(bitmap, isJpeg = true, quality = qualityBar.progress, extension = "jpg", mime = "image/jpeg")
         }
         dialog.show()
     }
 
-    private fun shareAs(bitmap: Bitmap, format: Bitmap.CompressFormat, quality: Int, extension: String, mime: String) {
+    /** Encodes [bitmap] with our own `oc-image` PNG/JPEG encoder (no platform codec). */
+    private fun encodeBitmap(bitmap: Bitmap, isJpeg: Boolean, quality: Int): ByteArray {
+        val image = ImageNative()
+        return if (isJpeg) image.encodeJpeg(bitmap, quality) else image.encodePng(bitmap)
+    }
+
+    private fun shareAs(bitmap: Bitmap, isJpeg: Boolean, quality: Int, extension: String, mime: String) {
         protectedBitmaps.add(bitmap)
         runOnExecutor {
             var uri: Uri? = null
@@ -2224,7 +2540,7 @@ class ViewerActivity : Activity() {
                 // Unique name: a fixed shared.png would overwrite a previous
                 // share a receiver may still be reading (review L16).
                 val file = File(dir, "shared-${System.currentTimeMillis()}.$extension")
-                FileOutputStream(file).use { out -> check(bitmap.compress(format, quality, out)) }
+                FileOutputStream(file).use { out -> out.write(encodeBitmap(bitmap, isJpeg, quality)) }
                 uri = ShareCacheProvider.uriFor(this, file)
             } catch (_: Exception) {
                 uri = null
@@ -2303,9 +2619,10 @@ class ViewerActivity : Activity() {
         var written = false
         try {
             contentResolver.openOutputStream(uri)?.use { out ->
-                written = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.write(encodeBitmap(bitmap, isJpeg = false, quality = 100))
+                written = true
             } ?: throw IllegalStateException("MediaStore output stream unavailable")
-            if (!written) throw IllegalStateException("PNG compression failed")
+            if (!written) throw IllegalStateException("PNG encoding failed")
         } catch (e: Exception) {
             runCatching { contentResolver.delete(uri, null, null) }
             throw e
@@ -2320,7 +2637,7 @@ class ViewerActivity : Activity() {
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "OpenCodecs")
         dir.mkdirs()
         val file = File(dir, fileName)
-        FileOutputStream(file).use { out -> check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) }
+        FileOutputStream(file).use { out -> out.write(encodeBitmap(bitmap, isJpeg = false, quality = 100)) }
         android.media.MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath), arrayOf("image/png"), null)
         return fileName
     }

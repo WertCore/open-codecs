@@ -1,13 +1,13 @@
 //! Macroblock layer decoding (CAVLC, H.264 7.3.5 / 9.5): mb_type,
 //! intra modes, motion prediction, coded block patterns, residual
 //! blocks (AC before DC), reconstruction and motion compensation.
-//! CABAC entropy coding and Intra_8x8 prediction are supported below.
+//! CABAC entropy coding lives in `mb_cabac.rs` (7.3.5 / 9.3).
 
 use crate::bitreader::BitReader;
 use crate::decoder::{CurrentPicture, Decoder, SliceHeader};
 use crate::error::{Error, Result};
 use crate::mbinfo::*;
-use crate::picture::Picture;
+use crate::picture::{Picture, Plane};
 use crate::predict::{blk4_xy, predict_chroma, predict_luma_16, predict_luma_4x4, predict_luma_8x8, IntraCtx};
 use crate::residual::{
     chroma_dc_420, chroma_qp, dequant_4x4, dequant_8x8, intra16_luma_dc, inverse_transform_4x4,
@@ -15,28 +15,28 @@ use crate::residual::{
 };
 use crate::tables;
 
-fn clip_sample(v: i32) -> u16 {
+pub(crate) fn clip_sample(v: i32) -> u16 {
     v.clamp(0, 255) as u16
 }
 
 /// Scan order for AC blocks (zigzag without the DC position).
-fn ac_scan() -> Vec<usize> {
+pub(crate) fn ac_scan() -> Vec<usize> {
     ZIGZAG_4X4[1..].to_vec()
 }
 
 #[derive(Clone, Copy)]
-struct Partition {
-    x: usize, // luma picture coords of partition origin
-    y: usize,
-    w: usize,
-    h: usize,
-    use_l0: bool,
-    use_l1: bool,
-    direct: bool,
-    mv0: [i32; 2],
-    mv1: [i32; 2],
-    ref0: i8,
-    ref1: i8,
+pub(crate) struct Partition {
+    pub(crate) x: usize, // luma picture coords of partition origin
+    pub(crate) y: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) use_l0: bool,
+    pub(crate) use_l1: bool,
+    pub(crate) direct: bool,
+    pub(crate) mv0: [i32; 2],
+    pub(crate) mv1: [i32; 2],
+    pub(crate) ref0: i8,
+    pub(crate) ref1: i8,
 }
 
 pub fn decode_slice_data(
@@ -45,23 +45,28 @@ pub fn decode_slice_data(
     slice_id: u32,
     rbsp: &[u8],
 ) -> Result<()> {
-    let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
-    if cur.pps.entropy_coding_mode_flag {
-        return Err(Error::Unsupported("CABAC entropy coding"));
+    let (is_cabac, width_mbs, height_mbs, slice_qp) = {
+        let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
+        if sh.slice_type != 0 && sh.slice_type != 1 && sh.slice_type != 2 {
+            return Err(Error::Unsupported("slice type (SP/SI)"));
+        }
+        if cur.sps.chroma_format_idc != 1 {
+            return Err(Error::Unsupported(match cur.sps.chroma_format_idc {
+                0 => "monochrome video (chroma_format_idc=0)",
+                _ => "chroma_format_idc != 1 (non-4:2:0)",
+            }));
+        }
+        (
+            cur.pps.entropy_coding_mode_flag,
+            cur.width_mbs,
+            cur.height_mbs,
+            26 + cur.pps.pic_init_qp_minus26 + sh.slice_qp_delta,
+        )
+    };
+    if is_cabac {
+        return crate::mb_cabac::decode_slice_data_cabac(dec, sh, slice_id, rbsp);
     }
-    if sh.slice_type != 0 && sh.slice_type != 1 && sh.slice_type != 2 {
-        return Err(Error::Unsupported("slice type (SP/SI)"));
-    }
-    if cur.sps.chroma_format_idc != 1 {
-        return Err(Error::Unsupported(match cur.sps.chroma_format_idc {
-            0 => "monochrome video (chroma_format_idc=0)",
-            _ => "chroma_format_idc != 1 (non-4:2:0)",
-        }));
-    }
-    let width_mbs = cur.width_mbs;
-    let height_mbs = cur.height_mbs;
     let total_mbs = width_mbs * height_mbs;
-    let slice_qp = 26 + cur.pps.pic_init_qp_minus26 + sh.slice_qp_delta;
     let mut prev_qp = slice_qp;
     let mut r = BitReader::new(rbsp);
     r.set_bit_pos(sh.data_bit_pos);
@@ -94,7 +99,7 @@ pub fn decode_slice_data(
     Ok(())
 }
 
-fn mb_xy(cur: &CurrentPicture, mb_idx: usize) -> (usize, usize) {
+pub(crate) fn mb_xy(cur: &CurrentPicture, mb_idx: usize) -> (usize, usize) {
     (mb_idx % cur.width_mbs, mb_idx / cur.width_mbs)
 }
 
@@ -129,9 +134,9 @@ fn _cell_motion_at(
 /// is `None` until the partition covering it has been decoded; neighbour
 /// lookups use this to mark not-yet-decoded partitions unavailable
 /// (8.4.1.3.2).
-type CellMap = [Option<CellMotion>; 16];
+pub(crate) type CellMap = [Option<CellMotion>; 16];
 
-fn store_cells(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usize) {
+pub(crate) fn store_cells(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usize) {
     let c0x = (part.x - mb_px) / 4;
     let c0y = (part.y - mb_py) / 4;
     let cw = part.w / 4;
@@ -153,7 +158,7 @@ fn store_cells(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usize) 
 
 /// Store only one list's motion into the provisional cell map, preserving
 /// the other list's already-derived motion.
-fn store_cell_list(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usize, list: usize) {
+pub(crate) fn store_cell_list(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usize, list: usize) {
     let c0x = (part.x - mb_px) / 4;
     let c0y = (part.y - mb_py) / 4;
     let cw = part.w / 4;
@@ -172,6 +177,34 @@ fn store_cell_list(map: &mut CellMap, part: &Partition, mb_px: usize, mb_py: usi
             }
         }
     }
+}
+
+/// Availability of the sample location (sx, sy) relative to the current
+/// macroblock (6.4.12.1 / 6.4.11.7 step c). A location in the current MB
+/// is always available because all sub-macroblock types are decoded before
+/// any motion vectors; other macroblocks must be in the picture, same slice,
+/// and already decoded.
+fn loc_available(
+    cur: &CurrentPicture,
+    mb_x: usize,
+    mb_y: usize,
+    slice_id: u32,
+    sx: isize,
+    sy: isize,
+) -> bool {
+    if sx < 0 || sy < 0 {
+        return false;
+    }
+    let (sxu, syu) = (sx as usize, sy as usize);
+    let (nmx, nmy) = (sxu / 16, syu / 16);
+    if nmx >= cur.width_mbs || nmy >= cur.height_mbs {
+        return false;
+    }
+    if nmx == mb_x && nmy == mb_y {
+        return true;
+    }
+    let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
+    info.decoded && info.slice_id == slice_id
 }
 
 /// List-0 motion of the neighbouring partition containing picture sample
@@ -200,9 +233,13 @@ fn neighbour_list(
     }
     let cell = ((syu % 16) / 4) * 4 + (sxu % 16) / 4;
     let motion = if (nmx, nmy) == (mb_x, mb_y) {
+        // A decoded sub-partition of the current MB with predFlagLX == 0
+        // still has an available partition whose mvLXN = (0,0) and
+        // refIdxLXN = -1 (8.4.1.3.2); it must not trigger the C -> D
+        // replacement in 8.4.1.3.2 step 3.
         match mb_cells[cell] {
             Some(m) => m,
-            None => return none,
+            None => return Neighbour { available: true, mv: [0, 0], ref_idx: -1 },
         }
     } else {
         let info = &cur.mb_infos[nmy * cur.width_mbs + nmx];
@@ -236,7 +273,7 @@ struct Neighbour {
 /// partition `part` (picture luma coordinates). Directional prediction
 /// (8-203..8-206) applies to the two partitions of a 16x8 / 8x16
 /// macroblock type; every other partition uses the median rule.
-fn mvp_list(
+pub(crate) fn mvp_list(
     cur: &CurrentPicture,
     mb_cells: &CellMap,
     mb_x: usize,
@@ -254,9 +291,11 @@ fn mvp_list(
     // Neighbour C is the partition containing the sample above-right of
     // the partition, i.e. (x + predPartWidth, y - 1) per Table 6-2; when
     // that partition is unavailable it is replaced by the above-left
-    // partition D (8-214..8-216).
+    // partition D (8-214..8-216). Availability here is location
+    // availability (6.4.11.7): a same-MB partition with predFlagLX == 0
+    // is still available even though it has no motion for `list`.
     let mut c = neighbour_list(cur, mb_cells, mb_x, mb_y, slice_id, x + w, y - 1, list);
-    if !c.available {
+    if !loc_available(cur, mb_x, mb_y, slice_id, x + w, y - 1) {
         c = neighbour_list(cur, mb_cells, mb_x, mb_y, slice_id, x - 1, y - 1, list);
     }
     let rel_x = part.x - mb_x * 16;
@@ -314,7 +353,7 @@ fn median3(a: i32, b: i32, c: i32) -> i32 {
 /// or above macroblock is unavailable, or when either derived neighbour
 /// has refIdxL0 == 0 and a zero vector; otherwise the 8.4.1.3 prediction
 /// with refIdxL0 = 0 (median rule).
-fn skip_mvp(cur: &CurrentPicture, slice_id: u32, x: usize, y: usize) -> [i32; 2] {
+pub(crate) fn skip_mvp(cur: &CurrentPicture, slice_id: u32, x: usize, y: usize) -> [i32; 2] {
     let (mb_x, mb_y) = (x / 16, y / 16);
     let empty: CellMap = [None; 16];
     let a = neighbour_list(cur, &empty, mb_x, mb_y, slice_id, x as isize - 1, y as isize, 0);
@@ -447,13 +486,33 @@ fn nc_chroma_block(
 
 /// The 16 4x4 direct-mode partitions of B_Skip / B_Direct_16x16
 /// (8.4.1: mbPartIdx 0..3 over 8x8 quadrants, subMbPartIdx 0..3).
-fn direct_16x16_partitions(mb_px: usize, mb_py: usize) -> Vec<Partition> {
-    let mut v = Vec::with_capacity(16);
+pub(crate) fn direct_16x16_partitions(mb_px: usize, mb_py: usize) -> Vec<Partition> {
+    let mut buf = [Partition {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 4,
+        use_l0: false,
+        use_l1: false,
+        direct: false,
+        mv0: [0, 0],
+        mv1: [0, 0],
+        ref0: -1,
+        ref1: -1,
+    }; 16];
+    let n = direct_16x16_partitions_into(mb_px, mb_py, &mut buf);
+    buf[..n].to_vec()
+}
+
+/// Fill `out` with the 16 4x4 direct-mode partitions of B_Skip /
+/// B_Direct_16x16 (8.4.1) and return 16.
+pub(crate) fn direct_16x16_partitions_into(mb_px: usize, mb_py: usize, out: &mut [Partition]) -> usize {
+    let mut n = 0usize;
     for mb_part in 0..4 {
         let qx = mb_px + (mb_part % 2) * 8;
         let qy = mb_py + (mb_part / 2) * 8;
         for sub in 0..4 {
-            v.push(Partition {
+            out[n] = Partition {
                 x: qx + (sub % 2) * 4,
                 y: qy + (sub / 2) * 4,
                 w: 4,
@@ -465,14 +524,15 @@ fn direct_16x16_partitions(mb_px: usize, mb_py: usize) -> Vec<Partition> {
                 mv1: [0, 0],
                 ref0: -1,
                 ref1: -1,
-            });
+            };
+            n += 1;
         }
     }
-    v
+    n
 }
 
 /// The four 4x4 direct-mode partitions of one B_Direct_8x8 sub-macroblock.
-fn direct_8x8_partitions(sx: usize, sy: usize) -> Vec<Partition> {
+pub(crate) fn direct_8x8_partitions(sx: usize, sy: usize) -> Vec<Partition> {
     let mut v = Vec::with_capacity(4);
     for sub in 0..4 {
         v.push(Partition {
@@ -492,7 +552,153 @@ fn direct_8x8_partitions(sx: usize, sy: usize) -> Vec<Partition> {
     v
 }
 
-fn fill_motion_from_partitions(info: &mut MbInfo, partitions: &[Partition], mb_px: usize, mb_py: usize) {
+/// Merge adjacent 4x4-aligned partitions that share identical motion
+/// parameters into larger rectangles. Direct prediction is derived per 4x4
+/// cell (16 partitions per macroblock), but with identical motion vectors the
+/// whole block can be motion-compensated in one pass. This is purely a
+/// performance transform: the reconstructed samples and per-cell motion are
+/// unchanged.
+fn same_partition(a: &Partition, b: &Partition) -> bool {
+    a.use_l0 == b.use_l0
+        && a.use_l1 == b.use_l1
+        && a.direct == b.direct
+        && a.mv0 == b.mv0
+        && a.mv1 == b.mv1
+        && a.ref0 == b.ref0
+        && a.ref1 == b.ref1
+}
+
+pub(crate) fn coalesce_partitions(partitions: Vec<Partition>, mb_px: usize, mb_py: usize) -> Vec<Partition> {
+    if partitions.len() <= 1 {
+        return partitions;
+    }
+    let mut buf = [Partition {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 4,
+        use_l0: false,
+        use_l1: false,
+        direct: false,
+        mv0: [0, 0],
+        mv1: [0, 0],
+        ref0: -1,
+        ref1: -1,
+    }; 16];
+    if partitions.len() > buf.len() {
+        return partitions;
+    }
+    buf[..partitions.len()].copy_from_slice(&partitions);
+    let n = coalesce_partitions_into(&mut buf[..partitions.len()], mb_px, mb_py);
+    buf[..n].to_vec()
+}
+
+/// In-place variant of [`coalesce_partitions`]: merges the first `len`
+/// partitions of `parts` and returns the resulting partition count (or the
+/// original count when the partitions do not tile the macroblock cleanly).
+pub(crate) fn coalesce_partitions_into(
+    parts: &mut [Partition],
+    mb_px: usize,
+    mb_py: usize,
+) -> usize {
+    let len = parts.len();
+    if len <= 1 {
+        return len;
+    }
+    let mut grid: [[Option<Partition>; 4]; 4] = [[None; 4]; 4];
+    for p in parts.iter() {
+        if p.x < mb_px || p.y < mb_py {
+            return len;
+        }
+        let rx = p.x - mb_px;
+        let ry = p.y - mb_py;
+        if rx + p.w > 16
+            || ry + p.h > 16
+            || rx % 4 != 0
+            || ry % 4 != 0
+            || p.w % 4 != 0
+            || p.h % 4 != 0
+        {
+            return len;
+        }
+        for cy in ry / 4..(ry + p.h) / 4 {
+            for cx in rx / 4..(rx + p.w) / 4 {
+                if grid[cy][cx].is_some() {
+                    return len;
+                }
+                grid[cy][cx] = Some(*p);
+            }
+        }
+    }
+    if grid.iter().any(|row| row.iter().any(|c| c.is_none())) {
+        return len;
+    }
+    let mut used = [[false; 4]; 4];
+    let mut out = [parts[0]; 16];
+    let mut n = 0usize;
+    for cy in 0..4 {
+        for cx in 0..4 {
+            if used[cy][cx] {
+                continue;
+            }
+            let base = grid[cy][cx].unwrap();
+            let mut w = 1;
+            while cx + w < 4
+                && !used[cy][cx + w]
+                && same_partition(&base, &grid[cy][cx + w].unwrap())
+            {
+                w += 1;
+            }
+            let mut h = 1;
+            'grow: while cy + h < 4 {
+                for x in cx..cx + w {
+                    if used[cy + h][x] || !same_partition(&base, &grid[cy + h][x].unwrap()) {
+                        break 'grow;
+                    }
+                }
+                h += 1;
+            }
+            for y in cy..cy + h {
+                for x in cx..cx + w {
+                    used[y][x] = true;
+                }
+            }
+            let mut p = base;
+            p.x = mb_px + cx * 4;
+            p.y = mb_py + cy * 4;
+            p.w = w * 4;
+            p.h = h * 4;
+            out[n] = p;
+            n += 1;
+        }
+    }
+    parts[..n].copy_from_slice(&out[..n]);
+    n
+}
+
+pub(crate) fn fill_motion_from_partitions_cells(motion: &mut [CellMotion; 16], partitions: &[Partition], mb_px: usize, mb_py: usize) {
+    for part in partitions {
+        let px0 = (part.x - mb_px) / 4;
+        let py0 = (part.y - mb_py) / 4;
+        let pw = part.w / 4;
+        let ph = part.h / 4;
+        let m = CellMotion {
+            mv0: part.mv0,
+            mv1: part.mv1,
+            ref0: part.ref0,
+            ref1: part.ref1,
+            used0: part.use_l0,
+            used1: part.use_l1,
+        };
+        for cy in py0..py0 + ph {
+            for cx in px0..px0 + pw {
+                motion[cy * 4 + cx] = m;
+            }
+        }
+    }
+}
+
+pub(crate) fn fill_motion_from_partitions(info: &mut MbInfo, partitions: &[Partition], mb_px: usize, mb_py: usize) {
     for part in partitions {
         let px0 = (part.x - mb_px) / 4;
         let py0 = (part.y - mb_py) / 4;
@@ -514,91 +720,101 @@ fn fill_motion_from_partitions(info: &mut MbInfo, partitions: &[Partition], mb_p
     }
 }
 
-fn decode_skip_mb(
+pub(crate) fn decode_skip_mb(
     dec: &mut Decoder,
     sh: &SliceHeader,
     slice_id: u32,
     mb_idx: usize,
     qp: i32,
 ) -> Result<()> {
-    let (mb_x, mb_y, partitions) = {
+    decode_skip_mb_inner(dec, sh, slice_id, mb_idx, qp)
+}
+fn decode_skip_mb_inner(
+    dec: &mut Decoder,
+    sh: &SliceHeader,
+    slice_id: u32,
+    mb_idx: usize,
+    qp: i32,
+) -> Result<()> {
+    let (mb_x, mb_y) = {
         let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
-        let (mb_x, mb_y) = mb_xy(cur, mb_idx);
-        let (x, y) = (mb_x * 16, mb_y * 16);
-        let partitions = if sh.slice_type == 1 {
-            let mut parts = direct_16x16_partitions(x, y);
+        mb_xy(cur, mb_idx)
+    };
+    let (x, y) = (mb_x * 16, mb_y * 16);
+    let mut parts = [Partition {
+        x,
+        y,
+        w: 16,
+        h: 16,
+        use_l0: true,
+        use_l1: false,
+        direct: false,
+        mv0: [0, 0],
+        mv1: [0, 0],
+        ref0: 0,
+        ref1: -1,
+    }; 16];
+    let nparts = {
+        let cur = dec.current().ok_or(Error::Invalid("no current picture"))?;
+        if sh.slice_type == 1 {
+            direct_16x16_partitions_into(x, y, &mut parts);
             resolve_direct(cur, sh, slice_id, mb_idx, x, y, &mut parts)?;
-            parts
+            if sh.direct_spatial_mv_pred_flag {
+            } else {
+            }
+            coalesce_partitions_into(&mut parts, x, y)
         } else {
             let mvp = skip_mvp(cur, slice_id, x, y);
-            vec![Partition {
-                x,
-                y,
-                w: 16,
-                h: 16,
-                use_l0: true,
-                use_l1: false,
-                direct: false,
-                mv0: mvp,
-                mv1: [0, 0],
-                ref0: 0,
-                ref1: -1,
-            }]
-        };
-        (mb_x, mb_y, partitions)
+            parts[0].mv0 = mvp;
+            1
+        }
     };
     let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
-    let zero_levels: [[i32; 16]; 16] = [[0; 16]; 16];
-    let zero_levels8: [[i32; 64]; 4] = [[0; 64]; 4];
-    let zero_chroma_ac: [[[i32; 16]; 4]; 2] = [[[0; 16]; 4]; 2];
-    let zero_dc: [[i32; 4]; 2] = [[0; 4]; 2];
-    let mut info = MbInfo::default();
     let qpc = [
         chroma_qp(qp, cur.pps.chroma_qp_index_offset),
         chroma_qp(qp, cur.pps.second_chroma_qp_index_offset),
     ];
-    reconstruct_inter(
-        cur,
-        sh,
-        mb_idx,
-        &mut info,
-        &partitions,
-        qp,
-        qpc,
-        &zero_levels,
-        &zero_levels8,
-        &zero_chroma_ac,
-        &zero_dc,
-        0,
-        0,
-        true,
-    )?;
-    info.decoded = true;
-    info.slice_id = slice_id;
-    info.kind = MbKind::Skip;
-    info.skip = true;
-    info.intra = false;
-    info.qp = qp;
-    info.part_mode = PART_16X16;
-    fill_motion_from_partitions(&mut info, &partitions, mb_x * 16, mb_y * 16);
-    cur.mb_infos[mb_idx] = info;
+    // Update the per-MB metadata slot in place; skip MBs have no residual
+    // and use stack-allocated partitions.
+    {
+        let info = &mut cur.mb_infos[mb_idx];
+        info.decoded = true;
+        info.slice_id = slice_id;
+        info.kind = MbKind::Skip;
+        info.skip = true;
+        info.intra = false;
+        info.qp = qp;
+        info.part_mode = PART_16X16;
+        info.slice_type = sh.slice_type as u8;
+        info.mb_type_raw = 0;
+        info.cbp_luma_pattern = 0;
+        info.cbp_chroma = 0;
+        info.transform_8x8 = false;
+        info.coeff_luma = [false; 16];
+        info.coeff_chroma = [false; 16];
+    }
+    // Motion compensation stays out of the `mb_infos` borrow.
+    let mut motion = [CellMotion::default(); 16];
+    fill_motion_from_partitions_cells(&mut motion, &parts[..nparts], x, y);
+    reconstruct_inter_skip(cur, sh, mb_idx, &parts[..nparts], qp, qpc)?;
+    cur.mb_infos[mb_idx].motion = motion;
     Ok(())
 }
 
 #[derive(Clone, Copy)]
-struct IntraNeighbour {
-    avail: bool,
-    inter: bool,
+pub(crate) struct IntraNeighbour {
+    pub(crate) avail: bool,
+    pub(crate) inter: bool,
     /// Prediction mode of an Intra_4x4/Intra_8x8 neighbour (mapped per
     /// 8.3.1.1 / 8.3.2.1); None for Intra_16x16 / inter / unavailable.
-    mode: Option<u8>,
+    pub(crate) mode: Option<u8>,
 }
 
 /// Map a luma location (x_n, y_n) relative to the current macroblock's
 /// upper-left sample to the neighbouring macroblock and its relative
 /// location (x_w, y_w) for a non-MBAFF frame (6.4.12.1, Table 6-3).
 /// Returns (mb_x, mb_y, x_w, y_w), or None when unavailable.
-fn neighbour_loc(
+pub(crate) fn neighbour_loc(
     cur: &CurrentPicture,
     mb_x: usize,
     mb_y: usize,
@@ -629,7 +845,7 @@ fn neighbour_loc(
 /// Neighbour 4x4 block input for the Intra4x4PredMode derivation of
 /// luma4x4BlkIdx `k` in the current I_NxN macroblock (6.4.11.4, 6.4.12.1,
 /// 6.4.13.1, 8.3.1.1).
-fn intra4x4_neighbour(
+pub(crate) fn intra4x4_neighbour(
     cur: &CurrentPicture,
     mb_x: usize,
     mb_y: usize,
@@ -672,7 +888,7 @@ fn intra4x4_neighbour(
 
 /// Neighbour 8x8 block input for the Intra8x8PredMode derivation of
 /// luma8x8BlkIdx `k` (6.4.11.2, 6.4.12.1, 6.4.13.3, 8.3.2.1).
-fn intra8x8_neighbour(
+pub(crate) fn intra8x8_neighbour(
     cur: &CurrentPicture,
     mb_x: usize,
     mb_y: usize,
@@ -1396,6 +1612,11 @@ fn decode_one_mb(
     }
 
     // --- Reconstruction ---
+    let partitions = if is_intra {
+        partitions
+    } else {
+        coalesce_partitions(partitions, mb_px, mb_py)
+    };
     let cur = dec.current_mut().ok_or(Error::Invalid("no current picture"))?;
     let tu_base = cur.tu_counter;
     cur.tu_counter += 16;
@@ -1466,7 +1687,7 @@ fn decode_one_mb(
 
 /// Constituent partitions for an 8x8 sub-block of shape (w,h) with the
 /// given list usage, in raster order of the sub-partitions.
-fn sub_partitions(x: usize, y: usize, w: usize, h: usize, use_l0: bool, use_l1: bool) -> Vec<Partition> {
+pub(crate) fn sub_partitions(x: usize, y: usize, w: usize, h: usize, use_l0: bool, use_l1: bool) -> Vec<Partition> {
     let mk = |px, py, pw, ph| Partition { x: px, y: py, w: pw, h: ph, use_l0, use_l1, direct: false, mv0: [0, 0], mv1: [0, 0], ref0: -1, ref1: -1 };
     match (w, h) {
         (8, 8) => vec![mk(x, y, 8, 8)],
@@ -1477,7 +1698,7 @@ fn sub_partitions(x: usize, y: usize, w: usize, h: usize, use_l0: bool, use_l1: 
     }
 }
 
-fn min_positive(x: i8, y: i8) -> i8 {
+pub(crate) fn min_positive(x: i8, y: i8) -> i8 {
     if x >= 0 && y >= 0 {
         x.min(y)
     } else {
@@ -1486,7 +1707,7 @@ fn min_positive(x: i8, y: i8) -> i8 {
 }
 
 /// Upper-left luma location of 4x4 block `idx` within a macroblock (6.4.3).
-fn luma4x4_origin(idx: usize) -> (usize, usize) {
+pub(crate) fn luma4x4_origin(idx: usize) -> (usize, usize) {
     let i8x8 = idx / 4;
     let i4 = idx % 4;
     (
@@ -1523,7 +1744,7 @@ fn col_motion_at(
     }
 }
 
-fn resolve_direct(
+pub(crate) fn resolve_direct(
     cur: &CurrentPicture,
     sh: &SliceHeader,
     slice_id: u32,
@@ -1768,7 +1989,30 @@ mod weighted_tests {
     }
 }
 
-fn reconstruct_intra(
+pub(crate) fn reconstruct_intra(
+    __cur: &mut CurrentPicture,
+    __mb_idx: usize,
+    __slice_id: u32,
+    __info: &mut MbInfo,
+    __is_intra16: bool,
+    __intra16_pred: u8,
+    __intra4_modes: &[u8; 16],
+    __intra8_modes: &[u8; 4],
+    __transform_8x8: bool,
+    __chroma_mode: u8,
+    __qp: i32,
+    __chroma_qp: [i32; 2],
+    __luma_levels: &[[i32; 16]],
+    __luma8x8_levels: &[[i32; 64]; 4],
+    __luma_dc_levels: &[i32; 16],
+    __chroma_ac_levels: &[[[i32; 16]; 4]],
+    __chroma_dc_levels: &[[i32; 4]; 2],
+    __cbp_chroma: u8,
+) -> Result<()> {
+    reconstruct_intra_inner(__cur, __mb_idx, __slice_id, __info, __is_intra16, __intra16_pred, __intra4_modes, __intra8_modes, __transform_8x8, __chroma_mode, __qp, __chroma_qp, __luma_levels, __luma8x8_levels, __luma_dc_levels, __chroma_ac_levels, __chroma_dc_levels, __cbp_chroma)
+}
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_intra_inner(
     cur: &mut CurrentPicture,
     mb_idx: usize,
     slice_id: u32,
@@ -1901,61 +2145,14 @@ fn reconstruct_intra(
     Ok(())
 }
 
-fn reconstruct_inter(
+/// Motion compensation of the partitions of one inter macroblock into
+/// `cur.picture`, replacing the existing plane samples.  Shared by the
+/// regular reconstruction path and the skip fast path.
+fn inter_motion_compensation(
     cur: &mut CurrentPicture,
     sh: &SliceHeader,
-    mb_idx: usize,
-    info: &mut MbInfo,
     partitions: &[Partition],
-    qp: i32,
-    chroma_qp: [i32; 2],
-    luma_levels: &[[i32; 16]],
-    luma8x8_levels: &[[i32; 64]; 4],
-    chroma_ac_levels: &[[[i32; 16]; 4]],
-    chroma_dc_levels: &[[i32; 4]; 2],
-    _cbp_chroma: u8,
-    _cbp_luma_pattern: u8,
-    is_skip: bool,
 ) -> Result<()> {
-    let (mb_x, mb_y) = mb_xy(cur, mb_idx);
-    let x0 = mb_x * 16;
-    let y0 = mb_y * 16;
-    // Luma prediction per partition + residual
-    let luma_residual: [[i32; 16]; 16] = if info.transform_8x8 {
-        let mut out = [[0i32; 16]; 16];
-        for i8x8 in 0..4usize {
-            let w = dequant_8x8(&luma8x8_levels[i8x8], qp);
-            let residual = inverse_transform_8x8(&w);
-            for cy in 0..2usize {
-                for cx in 0..2usize {
-                    let bx = (i8x8 % 2) * 2 + cx;
-                    let by = (i8x8 / 2) * 2 + cy;
-                    let blk = by * 4 + bx;
-                    for yy in 0..4 {
-                        for xx in 0..4 {
-                            out[blk][yy * 4 + xx] = residual[cy * 4 + yy][cx * 4 + xx];
-                        }
-                    }
-                }
-            }
-        }
-        out
-    } else {
-        let mut out = [[0i32; 16]; 16];
-        for blk in 0..16 {
-            let w = dequant_4x4(&luma_levels[blk], qp, false);
-            let residual = inverse_transform_4x4(&w);
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    out[blk][yy * 4 + xx] = residual[yy][xx];
-                }
-            }
-        }
-        out
-    };
-    // Build luma prediction image for this MB and add residual.
-    let mut pred_luma = vec![0i32; 16 * 16];
-    let mut pred_chroma: [[i32; 8 * 8]; 2] = [[0; 64]; 2];
     // Weighted-prediction mode selection per 8.4.3:
     // explicit = weighted_pred_flag (P) / weighted_bipred_idc==1 (B);
     // implicit = weighted_bipred_idc==2 and both lists used.
@@ -1963,22 +2160,22 @@ fn reconstruct_inter(
     let explicit_mode = sh.slice_type == 1 && cur.pps.weighted_bipred_idc == 1
         || sh.slice_type != 1 && cur.pps.weighted_pred_flag;
     let implicit_mode = sh.slice_type == 1 && cur.pps.weighted_bipred_idc == 2;
+    // Motion compensation: write predictions directly into the picture planes.
     for part in partitions {
-        let rel_x = part.x - x0;
-        let rel_y = part.y - y0;
-        let mut block_luma: Vec<i32> = Vec::new();
-        let mut block_chroma: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
-        let mut lists: Vec<(usize, [i32; 2], i8)> = Vec::new(); // list, mv, ref
+        let mut lists = [None::<(usize, [i32; 2], i8)>; 2];
+        let mut n = 0usize;
         if part.use_l0 {
-            lists.push((0, part.mv0, part.ref0));
+            lists[n] = Some((0, part.mv0, part.ref0));
+            n += 1;
         }
         if part.use_l1 {
-            lists.push((1, part.mv1, part.ref1));
+            lists[n] = Some((1, part.mv1, part.ref1));
+            n += 1;
         }
-        if lists.is_empty() {
-            lists.push((0, [0, 0], 0));
+        if n == 0 {
+            lists[0] = Some((0, [0, 0], 0));
+            n = 1;
         }
-        // Both-list flag: drives bipred weighting and implicit weight computation.
         let both = part.use_l0 && part.use_l1;
         // Implicit-mode weights (8-282/8-283), derived once per partition.
         let mut imp_w0 = 32i32;
@@ -2013,223 +2210,538 @@ fn reconstruct_inter(
                 }
             }
         }
-        for (list, mv, ref_idx) in &lists {
-            let ref_pic = cur.ref_lists[*list].get(*ref_idx as usize).cloned();
-            let rp = match ref_pic {
+        let px = part.x;
+        let py = part.y;
+        let cx = px / 2;
+        let cy = py / 2;
+        for idx in 0..n {
+            let (list, mv, ref_idx) = lists[idx].unwrap();
+            let rp: &Picture = match cur.ref_lists[list].get(ref_idx as usize) {
                 Some(p) => p,
                 None => return Err(Error::Invalid("reference index out of range")),
             };
-            let samples = mc_luma(&rp, part.x as i32, part.y as i32, part.w, part.h, mv[0], mv[1]);
-            if block_luma.is_empty() {
-                // First list: either store raw samples (implicit bipred defers
-                // the joint 8-276 to list 2) or apply explicit weighting (8-274).
-                block_luma = if explicit_mode && !both {
-                    let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
-                    match wtab.get(*ref_idx as usize) {
-                        Some(w) => samples
-                            .iter()
-                            .map(|&s| weighted_sample(s, w, w.luma_flag, sh.luma_log2_weight_denom, 0))
-                            .collect(),
-                        None => samples,
-                    }
-                } else {
-                    samples
-                };
-            } else if both {
-                // Second list in a bipred partition: combine with list 0.
-                // In implicit and default mode: both lists are raw MC samples
-                // (no pre-weighting). In explicit mode: spec 8-276 inputs are
-                // the unweighted predPartL0C/predPartL1C, so also raw.
-                let l0_samples = block_luma.clone();
-                // Combine with list 1 (also raw for implicit/default).
-                let l1_samples = samples;
-                let logw = if explicit_mode { sh.luma_log2_weight_denom } else { 5 };
-                let off = if explicit_mode {
-                    let w0tab = sh.pred_weight_l0.get(part.ref0 as usize);
-                    let w1tab = sh.pred_weight_l1.get(*ref_idx as usize);
-                    let o0 = w0tab.map_or(0, |w| w.luma_offset);
-                    let o1 = w1tab.map_or(0, |w| w.luma_offset);
-                    ((o0 + o1 + 1) >> 1) as i32
-                } else {
-                    0 // implicit/default: o0=o1=0
-                };
-                if explicit_mode {
-                    // (8-276): (p0*w0 + p1*w1 + 2^logWDC) >> (logWDC+1) + offset.
-                    for i in 0..block_luma.len() {
-                        let p0 = l0_samples[i] as i64;
-                        let p1 = l1_samples[i] as i64;
-                        let w0 = sh.pred_weight_l0
-                            .get(part.ref0 as usize)
-                            .map_or(1 << logw, |w| w.luma_weight) as i64;
-                        let w1 = sh.pred_weight_l1
-                            .get(*ref_idx as usize)
-                            .map_or(1 << logw, |w| w.luma_weight) as i64;
-                        let two_pow = 1i64 << logw;
-                        let pred = ((p0 * w0 + p1 * w1 + (two_pow << 1)) >> (logw + 1)) + off as i64;
-                        block_luma[i] = pred.clamp(0, 255) as i32;
-                    }
-                } else {
-                    // Implicit: (p0*w0 + p1*w1 + 32) >> 6 (8-276 with logWDC=5, o0=o1=0).
-                    // Default (weighted_bipred_idc=0): (p0 + p1 + 1) >> 1 (8-273).
-                    if implicit_mode {
-                        for i in 0..block_luma.len() {
-                            let p0 = l0_samples[i] as i64;
-                            let p1 = l1_samples[i] as i64;
-                            block_luma[i] = ((p0 * imp_w0 as i64 + p1 * imp_w1 as i64 + 32) >> 6).clamp(0, 255) as i32;
-                        }
+            if idx == 0 {
+                let yw = cur.picture.y.width;
+                let yoff = py * yw + px;
+                mc_luma_slice(
+                    &rp.y,
+                    px as i32,
+                    py as i32,
+                    part.w,
+                    part.h,
+                    mv[0],
+                    mv[1],
+                    &mut cur.picture.y.data_mut()[yoff..],
+                    yw,
+                );
+                let uw = cur.picture.u.width;
+                let uoff = cy * uw + cx;
+                mc_chroma_slice(
+                    &rp.u,
+                    px as i32,
+                    py as i32,
+                    part.w,
+                    part.h,
+                    mv[0],
+                    mv[1],
+                    &mut cur.picture.u.data_mut()[uoff..],
+                    uw,
+                );
+                let vw = cur.picture.v.width;
+                let voff = cy * vw + cx;
+                mc_chroma_slice(
+                    &rp.v,
+                    px as i32,
+                    py as i32,
+                    part.w,
+                    part.h,
+                    mv[0],
+                    mv[1],
+                    &mut cur.picture.v.data_mut()[voff..],
+                    vw,
+                );
+                // Single-list explicit weighting (8-274).  With both lists
+                // present, weighting is applied in the joint 8-276 combine
+                // below instead.
+                if n == 1 && explicit_mode {
+                    let wtab = if list == 0 {
+                        &sh.pred_weight_l0
                     } else {
-                        for i in 0..block_luma.len() {
-                            let p0 = l0_samples[i] as i64;
-                            let p1 = l1_samples[i] as i64;
-                            block_luma[i] = ((p0 + p1 + 1) >> 1).clamp(0, 255) as i32;
-                        }
+                        &sh.pred_weight_l1
+                    };
+                    if let Some(w) = wtab.get(ref_idx as usize) {
+                        weight_rect(
+                            &mut cur.picture.y,
+                            px,
+                            py,
+                            part.w,
+                            part.h,
+                            w,
+                            w.luma_flag,
+                            sh.luma_log2_weight_denom,
+                            0,
+                        );
+                        weight_rect(
+                            &mut cur.picture.u,
+                            cx,
+                            cy,
+                            part.w / 2,
+                            part.h / 2,
+                            w,
+                            w.chroma_flag,
+                            sh.chroma_log2_weight_denom,
+                            1,
+                        );
+                        weight_rect(
+                            &mut cur.picture.v,
+                            cx,
+                            cy,
+                            part.w / 2,
+                            part.h / 2,
+                            w,
+                            w.chroma_flag,
+                            sh.chroma_log2_weight_denom,
+                            2,
+                        );
                     }
                 }
             } else {
-                // Single-list second partition: apply weighting to the sample.
-                let wsamples = if explicit_mode {
-                    let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
-                    match wtab.get(*ref_idx as usize) {
-                        Some(w) => samples
-                            .iter()
-                            .map(|&s| weighted_sample(s, w, w.luma_flag, sh.luma_log2_weight_denom, 0))
-                            .collect(),
-                        None => samples,
-                    }
-                } else {
-                    samples
-                };
-                for i in 0..block_luma.len() {
-                    block_luma[i] = (block_luma[i] + wsamples[i] + 1) >> 1;
-                }
-            }
-            // Chroma
-            for comp in 0..2 {
-                let csamples = mc_chroma(&rp, comp + 1, part.x as i32, part.y as i32, part.w, part.h, mv[0], mv[1]);
-                if block_chroma[comp].is_empty() {
-                    block_chroma[comp] = if explicit_mode && !both {
-                        let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
-                        match wtab.get(*ref_idx as usize) {
-                            Some(w) => csamples
-                                .iter()
-                                .map(|&s| weighted_sample(s, w, w.chroma_flag, sh.chroma_log2_weight_denom, comp + 1))
-                                .collect(),
-                            None => csamples,
-                        }
-                    } else {
-                        csamples
-                    };
-                } else if both {
-                    // Both lists are raw MC samples; the 8-276 combine applies
-                    // the weights (explicit from the table, implicit from
-                    // DistScaleFactor, default 50/50 as imp_w=32).
-                    let l0_samp = block_chroma[comp].clone();
-                    // 8-276 inputs are the unweighted list samples for both lists.
-                    let l1_samp = csamples;
-                    let logw = if explicit_mode { sh.chroma_log2_weight_denom } else { 5 };
-                    let off = if explicit_mode {
-                        let w0tab = sh.pred_weight_l0.get(part.ref0 as usize);
-                        let w1tab = sh.pred_weight_l1.get(*ref_idx as usize);
-                        let o0 = w0tab.map_or(0, |w| w.chroma_offset[comp]);
-                        let o1 = w1tab.map_or(0, |w| w.chroma_offset[comp]);
-                        ((o0 + o1 + 1) >> 1) as i32
-                    } else {
-                        0
-                    };
-                    if explicit_mode {
-                        for i in 0..block_chroma[comp].len() {
-                            let p0 = l0_samp[i] as i64;
-                            let p1 = l1_samp[i] as i64;
-                            let w0 = sh.pred_weight_l0
-                                .get(part.ref0 as usize)
-                                .map_or(1 << logw, |w| w.chroma_weight[comp]) as i64;
-                            let w1 = sh.pred_weight_l1
-                                .get(*ref_idx as usize)
-                                .map_or(1 << logw, |w| w.chroma_weight[comp]) as i64;
-                            let two_pow = 1i64 << logw;
-                            let pred = ((p0 * w0 + p1 * w1 + (two_pow << 1)) >> (logw + 1)) + off as i64;
-                            block_chroma[comp][i] = pred.clamp(0, 255) as i32;
-                        }
-                    } else {
-                        for i in 0..block_chroma[comp].len() {
-                            let p0 = l0_samp[i] as i64;
-                            let p1 = l1_samp[i] as i64;
-                            block_chroma[comp][i] = ((p0 * imp_w0 as i64 + p1 * imp_w1 as i64 + 32) >> 6).clamp(0, 255) as i32;
-                        }
-                    }
-                } else {
-                    let wsamples = if explicit_mode {
-                        let wtab = if *list == 0 { &sh.pred_weight_l0 } else { &sh.pred_weight_l1 };
-                        match wtab.get(*ref_idx as usize) {
-                            Some(w) => csamples
-                                .iter()
-                                .map(|&s| weighted_sample(s, w, w.chroma_flag, sh.chroma_log2_weight_denom, comp + 1))
-                                .collect(),
-                            None => csamples,
-                        }
-                    } else {
-                        csamples
-                    };
-                    for i in 0..block_chroma[comp].len() {
-                        block_chroma[comp][i] = (block_chroma[comp][i] + wsamples[i] + 1) >> 1;
-                    }
-                }
+                // Second list of a bipred partition: compensate into a
+                // temporary block, then combine with list 0 in place.
+                let mut tmp_l = [0u16; 256];
+                mc_luma_slice(
+                    &rp.y,
+                    px as i32,
+                    py as i32,
+                    part.w,
+                    part.h,
+                    mv[0],
+                    mv[1],
+                    &mut tmp_l[..part.w * part.h],
+                    part.w,
+                );
+                combine_bipred_luma(
+                    &mut cur.picture.y,
+                    px,
+                    py,
+                    part.w,
+                    part.h,
+                    &tmp_l,
+                    part.w,
+                    sh,
+                    part,
+                    explicit_mode,
+                    implicit_mode,
+                    imp_w0,
+                    imp_w1,
+                );
+                let cw = part.w / 2;
+                let ch = part.h / 2;
+                let mut tmp_u = [0u16; 64];
+                mc_chroma_slice(
+                    &rp.u,
+                    px as i32,
+                    py as i32,
+                    part.w,
+                    part.h,
+                    mv[0],
+                    mv[1],
+                    &mut tmp_u[..cw * ch],
+                    cw,
+                );
+                combine_bipred_chroma(
+                    &mut cur.picture.u,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    &tmp_u,
+                    cw,
+                    sh,
+                    part,
+                    0,
+                    explicit_mode,
+                    imp_w0,
+                    imp_w1,
+                );
+                let mut tmp_v = [0u16; 64];
+                mc_chroma_slice(
+                    &rp.v,
+                    px as i32,
+                    py as i32,
+                    part.w,
+                    part.h,
+                    mv[0],
+                    mv[1],
+                    &mut tmp_v[..cw * ch],
+                    cw,
+                );
+                combine_bipred_chroma(
+                    &mut cur.picture.v,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    &tmp_v,
+                    cw,
+                    sh,
+                    part,
+                    1,
+                    explicit_mode,
+                    imp_w0,
+                    imp_w1,
+                );
             }
         }
-        for yy in 0..part.h {
-            for xx in 0..part.w {
-                pred_luma[(rel_y + yy) * 16 + (rel_x + xx)] = block_luma[yy * part.w + xx];
+    }
+    Ok(())
+}
+
+/// Skip-macroblock reconstruction: motion compensation plus marking the
+/// metadata.  Skipped macroblocks have no residual.
+fn reconstruct_inter_skip(
+    cur: &mut CurrentPicture,
+    sh: &SliceHeader,
+    _mb_idx: usize,
+    partitions: &[Partition],
+    _qp: i32,
+    _chroma_qp: [i32; 2],
+) -> Result<()> {
+    inter_motion_compensation(cur, sh, partitions)
+}
+
+pub(crate) fn reconstruct_inter(
+    __cur: &mut CurrentPicture,
+    __sh: &SliceHeader,
+    __mb_idx: usize,
+    __info: &mut MbInfo,
+    __partitions: &[Partition],
+    __qp: i32,
+    __chroma_qp: [i32; 2],
+    __luma_levels: &[[i32; 16]],
+    __luma8x8_levels: &[[i32; 64]; 4],
+    __chroma_ac_levels: &[[[i32; 16]; 4]],
+    __chroma_dc_levels: &[[i32; 4]; 2],
+    __cbp_chroma: u8,
+    __cbp_luma_pattern: u8,
+    __is_skip: bool,
+) -> Result<()> {
+    reconstruct_inter_inner(__cur, __sh, __mb_idx, __info, __partitions, __qp, __chroma_qp, __luma_levels, __luma8x8_levels, __chroma_ac_levels, __chroma_dc_levels, __cbp_chroma, __cbp_luma_pattern, __is_skip)
+}
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_inter_inner(
+    cur: &mut CurrentPicture,
+    sh: &SliceHeader,
+    mb_idx: usize,
+    info: &mut MbInfo,
+    partitions: &[Partition],
+    qp: i32,
+    chroma_qp: [i32; 2],
+    luma_levels: &[[i32; 16]],
+    luma8x8_levels: &[[i32; 64]; 4],
+    chroma_ac_levels: &[[[i32; 16]; 4]],
+    chroma_dc_levels: &[[i32; 4]; 2],
+    cbp_chroma: u8,
+    cbp_luma_pattern: u8,
+    _is_skip: bool,
+) -> Result<()> {
+    let (mb_x, mb_y) = mb_xy(cur, mb_idx);
+    let x0 = mb_x * 16;
+    let y0 = mb_y * 16;
+    inter_motion_compensation(cur, sh, partitions)?;
+    reconstruct_inter_residual(cur, info, mb_x, mb_y, x0, y0, qp, chroma_qp, luma_levels, luma8x8_levels, chroma_ac_levels, chroma_dc_levels, cbp_chroma, cbp_luma_pattern)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_inter_residual(
+    cur: &mut CurrentPicture,
+    info: &mut MbInfo,
+    mb_x: usize,
+    mb_y: usize,
+    x0: usize,
+    y0: usize,
+    qp: i32,
+    chroma_qp: [i32; 2],
+    luma_levels: &[[i32; 16]],
+    luma8x8_levels: &[[i32; 64]; 4],
+    chroma_ac_levels: &[[[i32; 16]; 4]],
+    chroma_dc_levels: &[[i32; 4]; 2],
+    cbp_chroma: u8,
+    cbp_luma_pattern: u8,
+) -> Result<()> {
+    // Add residuals in place, only for coded blocks.
+    if cbp_luma_pattern != 0 {
+        if info.transform_8x8 {
+            for i8x8 in 0..4usize {
+                if cbp_luma_pattern & (1 << i8x8) == 0 {
+                    continue;
+                }
+                let levels = &luma8x8_levels[i8x8];
+                if levels.iter().all(|&v| v == 0) {
+                    continue;
+                }
+                let w = dequant_8x8(levels, qp);
+                let residual = inverse_transform_8x8(&w);
+                let px0 = x0 + (i8x8 % 2) * 8;
+                let py0 = y0 + (i8x8 / 2) * 8;
+                let stride = cur.picture.y.width;
+                let ydata = cur.picture.y.data_mut();
+                for yy in 0..8usize {
+                    let row = (py0 + yy) * stride + px0;
+                    for xx in 0..8usize {
+                        let v = ydata[row + xx] as i32 + residual[yy][xx];
+                        ydata[row + xx] = clip_sample(v);
+                    }
+                }
             }
-        }
-        // Chroma block dims: half resolution (420)
-        let cw = part.w / 2;
-        let ch = part.h / 2;
-        for comp in 0..2 {
-            for yy in 0..ch {
-                for xx in 0..cw {
-                    pred_chroma[comp][(rel_y / 2 + yy) * 8 + (rel_x / 2 + xx)] = block_chroma[comp][yy * cw + xx];
+        } else {
+            let stride = cur.picture.y.width;
+            let ydata = cur.picture.y.data_mut();
+            for blk in 0..16usize {
+                let bx = blk % 4;
+                let by = blk / 4;
+                let i8x8 = (by / 2) * 2 + (bx / 2);
+                if cbp_luma_pattern & (1 << i8x8) == 0 {
+                    continue;
+                }
+                let levels = &luma_levels[blk];
+                if levels.iter().all(|&v| v == 0) {
+                    continue;
+                }
+                let w = dequant_4x4(levels, qp, false);
+                let residual = inverse_transform_4x4(&w);
+                let px0 = x0 + bx * 4;
+                let py0 = y0 + by * 4;
+                for yy in 0..4usize {
+                    let row = (py0 + yy) * stride + px0;
+                    for xx in 0..4usize {
+                        let v = ydata[row + xx] as i32 + residual[yy][xx];
+                        ydata[row + xx] = clip_sample(v);
+                    }
                 }
             }
         }
     }
-    let _ = is_skip;
-    // Write luma with residual
-    for by in 0..4usize {
-        for bx in 0..4usize {
-            let blk = by * 4 + bx;
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    let v = pred_luma[(by * 4 + yy) * 16 + (bx * 4 + xx)] + luma_residual[blk][yy * 4 + xx];
-                    cur.picture.y.set(x0 + bx * 4 + xx, y0 + by * 4 + yy, clip_sample(v));
-                }
-            }
-        }
-    }
-    // Chroma with residual (AC blocks + DC handled in caller via levels;
-    // inter chroma DC levels are passed through chroma_ac_levels DC
-    // positions by decode_one_mb only for cbp_chroma==2 AC; the DC-only
-    // case (cbp_chroma==1) has no AC residual.)
-    if cur.sps.chroma_format_idc == 1 {
-        for comp in 0..2 {
-            for by in 0..2usize {
-                for bx in 0..2usize {
-                    let blk = by * 2 + bx;
+    if cbp_chroma != 0 && cur.sps.chroma_format_idc == 1 {
+        for comp in 0..2usize {
+            let dc = chroma_dc_420(&chroma_dc_levels[comp], chroma_qp[comp]);
+            let (plane, cbase_x, cbase_y) = if comp == 0 {
+                (&mut cur.picture.u, mb_x * 8, mb_y * 8)
+            } else {
+                (&mut cur.picture.v, mb_x * 8, mb_y * 8)
+            };
+            let stride = plane.width;
+            let cdata = plane.data_mut();
+            for blk in 0..4usize {
+                let bx = blk % 2;
+                let by = blk / 2;
+                let px0 = cbase_x + bx * 4;
+                let py0 = cbase_y + by * 4;
+                if cbp_chroma == 1 {
+                    // DC-only: the 4x4 inverse transform of a DC-only block
+                    // is the constant (dc + 32) >> 6.
+                    if dc[blk] == 0 {
+                        continue;
+                    }
+                    let r = (dc[blk] + 32) >> 6;
+                    for yy in 0..4usize {
+                        let row = (py0 + yy) * stride + px0;
+                        for xx in 0..4usize {
+                            let v = cdata[row + xx] as i32 + r;
+                            cdata[row + xx] = clip_sample(v);
+                        }
+                    }
+                } else {
+                    if dc[blk] == 0
+                        && chroma_ac_levels[comp][blk].iter().all(|&v| v == 0)
+                    {
+                        continue;
+                    }
                     let mut w = dequant_4x4(&chroma_ac_levels[comp][blk], chroma_qp[comp], true);
-                    let dc = chroma_dc_420(&chroma_dc_levels[comp], chroma_qp[comp]);
                     w[0][0] = dc[blk];
                     let residual = inverse_transform_4x4(&w);
-                    for yy in 0..4 {
-                        for xx in 0..4 {
-                            let p = pred_chroma[comp][(by * 4 + yy) * 8 + (bx * 4 + xx)];
-                            cur.picture.plane_mut(comp + 1).set(mb_x * 8 + bx * 4 + xx, mb_y * 8 + by * 4 + yy, clip_sample(p + residual[yy][xx]));
+                    for yy in 0..4usize {
+                        let row = (py0 + yy) * stride + px0;
+                        for xx in 0..4usize {
+                            let v = cdata[row + xx] as i32 + residual[yy][xx];
+                            cdata[row + xx] = clip_sample(v);
                         }
                     }
-                    let _ = &mut w;
                 }
             }
         }
     }
     Ok(())
+}
+
+#[inline(always)]
+fn clip1(v: i32) -> i32 {
+    v.clamp(0, 255)
+}
+
+/// Apply explicit weighted prediction (8-274) in place to a rectangle.
+#[allow(clippy::too_many_arguments)]
+fn weight_rect(
+    plane: &mut Plane,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    wtab: &crate::decoder::PredWeight,
+    flag: bool,
+    denom: u32,
+    is_chroma: usize,
+) {
+    if !flag {
+        return;
+    }
+    let stride = plane.width;
+    let data = plane.data_mut();
+    for yy in 0..h {
+        let row = (y + yy) * stride + x;
+        for xx in 0..w {
+            let s = data[row + xx] as i32;
+            data[row + xx] = weighted_sample(s, wtab, true, denom, is_chroma) as u16;
+        }
+    }
+}
+
+/// Joint bipred combine (8-276) for luma; `plane` holds raw list 0 and
+/// `tmp` holds raw list 1.
+#[allow(clippy::too_many_arguments)]
+fn combine_bipred_luma(
+    plane: &mut Plane,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    tmp: &[u16],
+    tmp_stride: usize,
+    sh: &SliceHeader,
+    part: &Partition,
+    explicit_mode: bool,
+    implicit_mode: bool,
+    imp_w0: i32,
+    imp_w1: i32,
+) {
+    let stride = plane.width;
+    let data = plane.data_mut();
+    if explicit_mode {
+        let logw = sh.luma_log2_weight_denom;
+        let w0 = sh
+            .pred_weight_l0
+            .get(part.ref0 as usize)
+            .map_or(1 << logw, |w| w.luma_weight) as i64;
+        let w1 = sh
+            .pred_weight_l1
+            .get(part.ref1 as usize)
+            .map_or(1 << logw, |w| w.luma_weight) as i64;
+        let o0 = sh
+            .pred_weight_l0
+            .get(part.ref0 as usize)
+            .map_or(0, |w| w.luma_offset);
+        let o1 = sh
+            .pred_weight_l1
+            .get(part.ref1 as usize)
+            .map_or(0, |w| w.luma_offset);
+        let off = ((o0 + o1 + 1) >> 1) as i64;
+        let two_pow = 1i64 << logw;
+        for yy in 0..h {
+            let row = (y + yy) * stride + x;
+            let trow = yy * tmp_stride;
+            for xx in 0..w {
+                let p0 = data[row + xx] as i64;
+                let p1 = tmp[trow + xx] as i64;
+                let pred = ((p0 * w0 + p1 * w1 + (two_pow << 1)) >> (logw + 1)) + off;
+                data[row + xx] = pred.clamp(0, 255) as u16;
+            }
+        }
+    } else if implicit_mode {
+        for yy in 0..h {
+            let row = (y + yy) * stride + x;
+            let trow = yy * tmp_stride;
+            for xx in 0..w {
+                let p0 = data[row + xx] as i64;
+                let p1 = tmp[trow + xx] as i64;
+                let pred = (p0 * imp_w0 as i64 + p1 * imp_w1 as i64 + 32) >> 6;
+                data[row + xx] = pred.clamp(0, 255) as u16;
+            }
+        }
+    } else {
+        for yy in 0..h {
+            let row = (y + yy) * stride + x;
+            let trow = yy * tmp_stride;
+            for xx in 0..w {
+                let p0 = data[row + xx] as i64;
+                let p1 = tmp[trow + xx] as i64;
+                let pred = (p0 + p1 + 1) >> 1;
+                data[row + xx] = pred.clamp(0, 255) as u16;
+            }
+        }
+    }
+}
+
+/// Joint bipred combine (8-276) for one chroma component.
+#[allow(clippy::too_many_arguments)]
+fn combine_bipred_chroma(
+    plane: &mut Plane,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    tmp: &[u16],
+    tmp_stride: usize,
+    sh: &SliceHeader,
+    part: &Partition,
+    comp: usize,
+    explicit_mode: bool,
+    imp_w0: i32,
+    imp_w1: i32,
+) {
+    let stride = plane.width;
+    let data = plane.data_mut();
+    if explicit_mode {
+        let logw = sh.chroma_log2_weight_denom;
+        let w0 = sh
+            .pred_weight_l0
+            .get(part.ref0 as usize)
+            .map_or(1 << logw, |w| w.chroma_weight[comp]) as i64;
+        let w1 = sh
+            .pred_weight_l1
+            .get(part.ref1 as usize)
+            .map_or(1 << logw, |w| w.chroma_weight[comp]) as i64;
+        let o0 = sh
+            .pred_weight_l0
+            .get(part.ref0 as usize)
+            .map_or(0, |w| w.chroma_offset[comp]);
+        let o1 = sh
+            .pred_weight_l1
+            .get(part.ref1 as usize)
+            .map_or(0, |w| w.chroma_offset[comp]);
+        let off = ((o0 + o1 + 1) >> 1) as i64;
+        let two_pow = 1i64 << logw;
+        for yy in 0..h {
+            let row = (y + yy) * stride + x;
+            let trow = yy * tmp_stride;
+            for xx in 0..w {
+                let p0 = data[row + xx] as i64;
+                let p1 = tmp[trow + xx] as i64;
+                let pred = ((p0 * w0 + p1 * w1 + (two_pow << 1)) >> (logw + 1)) + off;
+                data[row + xx] = pred.clamp(0, 255) as u16;
+            }
+        }
+    } else {
+        for yy in 0..h {
+            let row = (y + yy) * stride + x;
+            let trow = yy * tmp_stride;
+            for xx in 0..w {
+                let p0 = data[row + xx] as i64;
+                let p1 = tmp[trow + xx] as i64;
+                let pred = (p0 * imp_w0 as i64 + p1 * imp_w1 as i64 + 32) >> 6;
+                data[row + xx] = pred.clamp(0, 255) as u16;
+            }
+        }
+    }
 }
 
 /// Luma motion compensation. mv in quarter-pel units.
@@ -2238,37 +2750,223 @@ fn reconstruct_inter(
 /// unrounded half-pel intermediates), Clip1Y on the half-pel results, and
 /// quarter-pel positions averaged with upward rounding from the nearest
 /// integer/half-pel samples.
-fn mc_luma(ref_pic: &Picture, x: i32, y: i32, w: usize, h: usize, mvx: i32, mvy: i32) -> Vec<i32> {
-    let plane = &ref_pic.y;
-    let get = |sx: i32, sy: i32| -> i32 { plane.get_clamped(sx as isize, sy as isize) as i32 };
+fn mc_luma_slice(
+    plane: &Plane,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    mvx: i32,
+    mvy: i32,
+    out: &mut [u16],
+    out_stride: usize,
+) {
     let ix = mvx >> 2;
     let iy = mvy >> 2;
     let fx = mvx & 3;
     let fy = mvy & 3;
     let bx = x + ix;
     let by = y + iy;
-    // Integer sample at offset (dx,dy) from block origin.
+    let sw = plane.width as i32;
+    let sh = plane.height as i32;
+    if bx >= 2 && by >= 2 && bx + w as i32 + 2 < sw && by + h as i32 + 2 < sh {
+        mc_luma_interior(plane, bx as usize, by as usize, w, h, fx, fy, out, out_stride);
+    } else {
+        mc_luma_clamped(plane, bx, by, w, h, fx, fy, out, out_stride);
+    }
+}
+
+/// Interior luma MC: all filter taps are inside the reference plane, so
+/// rows can be indexed directly without per-tap clamping.
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_interior(
+    plane: &Plane,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    fx: i32,
+    fy: i32,
+    out: &mut [u16],
+    out_stride: usize,
+) {
+    let sw = plane.width;
+    let src = &plane.data;
+    let mut v1 = [0i32; 24];
+    for yy in 0..h {
+        let out_row = yy * out_stride;
+        if fy == 0 {
+            let r = &src[(by + yy) * sw..];
+            match fx {
+                0 => {
+                    out[out_row..out_row + w].copy_from_slice(&r[bx..bx + w]);
+                }
+                2 => {
+                    for xx in 0..w {
+                        let i = bx + xx;
+                        let h1 = r[i - 2] as i32 - 5 * r[i - 1] as i32 + 20 * r[i] as i32
+                            + 20 * r[i + 1] as i32
+                            - 5 * r[i + 2] as i32
+                            + r[i + 3] as i32;
+                        out[out_row + xx] = clip1((h1 + 16) >> 5) as u16;
+                    }
+                }
+                1 => {
+                    for xx in 0..w {
+                        let i = bx + xx;
+                        let h1 = r[i - 2] as i32 - 5 * r[i - 1] as i32 + 20 * r[i] as i32
+                            + 20 * r[i + 1] as i32
+                            - 5 * r[i + 2] as i32
+                            + r[i + 3] as i32;
+                        let b = clip1((h1 + 16) >> 5);
+                        out[out_row + xx] = ((r[i] as i32 + b + 1) >> 1) as u16;
+                    }
+                }
+                _ => {
+                    for xx in 0..w {
+                        let i = bx + xx;
+                        let h1 = r[i - 2] as i32 - 5 * r[i - 1] as i32 + 20 * r[i] as i32
+                            + 20 * r[i + 1] as i32
+                            - 5 * r[i + 2] as i32
+                            + r[i + 3] as i32;
+                        let b = clip1((h1 + 16) >> 5);
+                        out[out_row + xx] = ((r[i + 1] as i32 + b + 1) >> 1) as u16;
+                    }
+                }
+            }
+            continue;
+        }
+        // fy != 0: unrounded vertical 6-tap intermediates for columns
+        // bx-2 .. bx+w+2 (the horizontal filter for jj/bb needs 3 columns
+        // on each side).
+        let c0 = bx - 2;
+        let n = w + 5;
+        let base_row = by + yy;
+        let r0 = &src[(base_row - 2) * sw + c0..];
+        let r1 = &src[(base_row - 1) * sw + c0..];
+        let r2 = &src[base_row * sw + c0..];
+        let r3 = &src[(base_row + 1) * sw + c0..];
+        let r4 = &src[(base_row + 2) * sw + c0..];
+        let r5 = &src[(base_row + 3) * sw + c0..];
+        for j in 0..n {
+            v1[j] = r0[j] as i32 - 5 * r1[j] as i32 + 20 * r2[j] as i32
+                + 20 * r3[j] as i32
+                - 5 * r4[j] as i32
+                + r5[j] as i32;
+        }
+        let hh = |xx: usize| -> i32 { clip1((v1[xx + 2] + 16) >> 5) };
+        let jj = |xx: usize| -> i32 {
+            let j1 = v1[xx] - 5 * v1[xx + 1] + 20 * v1[xx + 2] + 20 * v1[xx + 3]
+                - 5 * v1[xx + 4]
+                + v1[xx + 5];
+            clip1((j1 + 512) >> 10)
+        };
+        match (fy, fx) {
+            (1, 0) => {
+                let r = &src[base_row * sw..];
+                for xx in 0..w {
+                    out[out_row + xx] = ((r[bx + xx] as i32 + hh(xx) + 1) >> 1) as u16;
+                }
+            }
+            (1, 1) | (1, 2) | (1, 3) => {
+                let r = &src[base_row * sw..];
+                for xx in 0..w {
+                    let i = bx + xx;
+                    let h1 = r[i - 2] as i32 - 5 * r[i - 1] as i32 + 20 * r[i] as i32
+                        + 20 * r[i + 1] as i32
+                        - 5 * r[i + 2] as i32
+                        + r[i + 3] as i32;
+                    let b = clip1((h1 + 16) >> 5);
+                    let other = match fx {
+                        1 => hh(xx),
+                        2 => jj(xx),
+                        _ => hh(xx + 1),
+                    };
+                    out[out_row + xx] = ((b + other + 1) >> 1) as u16;
+                }
+            }
+            (2, 0) => {
+                for xx in 0..w {
+                    out[out_row + xx] = hh(xx) as u16;
+                }
+            }
+            (2, 1) => {
+                for xx in 0..w {
+                    out[out_row + xx] = ((hh(xx) + jj(xx) + 1) >> 1) as u16;
+                }
+            }
+            (2, 2) => {
+                for xx in 0..w {
+                    out[out_row + xx] = jj(xx) as u16;
+                }
+            }
+            (2, 3) => {
+                for xx in 0..w {
+                    out[out_row + xx] = ((jj(xx) + hh(xx + 1) + 1) >> 1) as u16;
+                }
+            }
+            (3, 0) => {
+                let r = &src[(base_row + 1) * sw..];
+                for xx in 0..w {
+                    out[out_row + xx] = ((r[bx + xx] as i32 + hh(xx) + 1) >> 1) as u16;
+                }
+            }
+            (3, 1) | (3, 2) | (3, 3) => {
+                let r = &src[(base_row + 1) * sw..];
+                for xx in 0..w {
+                    let i = bx + xx;
+                    let h1 = r[i - 2] as i32 - 5 * r[i - 1] as i32 + 20 * r[i] as i32
+                        + 20 * r[i + 1] as i32
+                        - 5 * r[i + 2] as i32
+                        + r[i + 3] as i32;
+                    let b = clip1((h1 + 16) >> 5);
+                    let first = match fx {
+                        1 => hh(xx),
+                        2 => jj(xx),
+                        _ => hh(xx + 1),
+                    };
+                    out[out_row + xx] = ((first + b + 1) >> 1) as u16;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Boundary luma MC with per-tap clamping (8.4.2.2.1).
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_clamped(
+    plane: &Plane,
+    bx: i32,
+    by: i32,
+    w: usize,
+    h: usize,
+    fx: i32,
+    fy: i32,
+    out: &mut [u16],
+    out_stride: usize,
+) {
+    let get = |sx: i32, sy: i32| -> i32 { plane.get_clamped(sx as isize, sy as isize) as i32 };
     let ii = |dx: i32, dy: i32| -> i32 { get(bx + dx, by + dy) };
-    // Unrounded horizontal/vertical 6-tap intermediates (8-241/8-242).
     let h1 = |dx: i32, dy: i32| -> i32 {
         ii(dx - 2, dy) - 5 * ii(dx - 1, dy) + 20 * ii(dx, dy) + 20 * ii(dx + 1, dy)
-            - 5 * ii(dx + 2, dy) + ii(dx + 3, dy)
+            - 5 * ii(dx + 2, dy)
+            + ii(dx + 3, dy)
     };
     let v1 = |dx: i32, dy: i32| -> i32 {
         ii(dx, dy - 2) - 5 * ii(dx, dy - 1) + 20 * ii(dx, dy) + 20 * ii(dx, dy + 1)
-            - 5 * ii(dx, dy + 2) + ii(dx, dy + 3)
+            - 5 * ii(dx, dy + 2)
+            + ii(dx, dy + 3)
     };
-    let clip1 = |v: i32| -> i32 { v.clamp(0, 255) };
-    // Half-pel b and h (8-243/8-244).
     let bb = |dx: i32, dy: i32| -> i32 { clip1((h1(dx, dy) + 16) >> 5) };
     let hh = |dx: i32, dy: i32| -> i32 { clip1((v1(dx, dy) + 16) >> 5) };
-    // Half-pel j (8-245/8-247) from unrounded vertical intermediates.
     let jj = |dx: i32, dy: i32| -> i32 {
         let j1 = v1(dx - 2, dy) - 5 * v1(dx - 1, dy) + 20 * v1(dx, dy)
-            + 20 * v1(dx + 1, dy) - 5 * v1(dx + 2, dy) + v1(dx + 3, dy);
+            + 20 * v1(dx + 1, dy)
+            - 5 * v1(dx + 2, dy)
+            + v1(dx + 3, dy);
         clip1((j1 + 512) >> 10)
     };
-    let mut out = vec![0i32; w * h];
     for yy in 0..h as i32 {
         for xx in 0..w as i32 {
             let v = match (fx, fy) {
@@ -2290,33 +2988,106 @@ fn mc_luma(ref_pic: &Picture, x: i32, y: i32, w: usize, h: usize, mvx: i32, mvy:
                 (2, 3) => (jj(xx, yy) + bb(xx, yy + 1) + 1) >> 1,
                 _ => ii(xx, yy),
             };
-            out[yy as usize * w + xx as usize] = v;
+            out[yy as usize * out_stride + xx as usize] = v as u16;
         }
     }
-    out
 }
 
-
-
-
-fn mc_chroma(ref_pic: &Picture, comp: usize, x: i32, y: i32, w: usize, h: usize, mvx: i32, mvy: i32) -> Vec<i32> {
+/// Chroma motion compensation into `out` (8.4.2.2.2): 1/8-pel separable
+/// bilinear with rounding (+32)>>6.
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_slice(
+    plane: &Plane,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    mvx: i32,
+    mvy: i32,
+    out: &mut [u16],
+    out_stride: usize,
+) {
     // 8.4.1.4: for ChromaArrayType 1 in a frame macroblock mvCLX = mvLX
     // (no rounding). 8.4.2.2: chroma units are 1/(4*SubWidthC), so the
     // integer part is >>3 and the fractional part is &7 (1/8 chroma pel).
-    let plane = ref_pic.plane(comp);
-    let get = |sx: i32, sy: i32| -> i32 { plane.get_clamped(sx as isize, sy as isize) as i32 };
     let ix = mvx >> 3;
     let iy = mvy >> 3;
     let fx = mvx & 7;
     let fy = mvy & 7;
-    // 4:2:0 chroma block origin
     let cx0 = x / 2;
     let cy0 = y / 2;
     let cw = (w / 2) as i32;
     let ch = (h / 2) as i32;
     let bx = cx0 + ix;
     let by = cy0 + iy;
-    let mut out = vec![0i32; (cw * ch) as usize];
+    let sw = plane.width as i32;
+    let sh = plane.height as i32;
+    if bx >= 0 && by >= 0 && bx + cw < sw && by + ch < sh {
+        let bxs = bx as usize;
+        let bys = by as usize;
+        let cwu = cw as usize;
+        let chu = ch as usize;
+        let stride = plane.width;
+        let src = &plane.data;
+        if fx == 0 && fy == 0 {
+            for yy in 0..chu {
+                let s = (bys + yy) * stride + bxs;
+                let d = yy * out_stride;
+                out[d..d + cwu].copy_from_slice(&src[s..s + cwu]);
+            }
+            return;
+        }
+        for yy in 0..chu {
+            let s0 = (bys + yy) * stride + bxs;
+            let d = yy * out_stride;
+            if fy == 0 {
+                for xx in 0..cwu {
+                    let v = ((8 - fx) * src[s0 + xx] as i32
+                        + fx * src[s0 + xx + 1] as i32
+                        + 4)
+                        >> 3;
+                    out[d + xx] = v as u16;
+                }
+            } else if fx == 0 {
+                let s1 = (bys + yy + 1) * stride + bxs;
+                for xx in 0..cwu {
+                    let v = ((8 - fy) * src[s0 + xx] as i32
+                        + fy * src[s1 + xx] as i32
+                        + 4)
+                        >> 3;
+                    out[d + xx] = v as u16;
+                }
+            } else {
+                let s1 = (bys + yy + 1) * stride + bxs;
+                for xx in 0..cwu {
+                    let h0 =
+                        (8 - fx) * src[s0 + xx] as i32 + fx * src[s0 + xx + 1] as i32;
+                    let h1 =
+                        (8 - fx) * src[s1 + xx] as i32 + fx * src[s1 + xx + 1] as i32;
+                    let v = ((8 - fy) * h0 + fy * h1 + 32) >> 6;
+                    out[d + xx] = v as u16;
+                }
+            }
+        }
+    } else {
+        mc_chroma_clamped(plane, bx, by, cw, ch, fx, fy, out, out_stride);
+    }
+}
+
+/// Boundary chroma MC with per-tap clamping.
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_clamped(
+    plane: &Plane,
+    bx: i32,
+    by: i32,
+    cw: i32,
+    ch: i32,
+    fx: i32,
+    fy: i32,
+    out: &mut [u16],
+    out_stride: usize,
+) {
+    let get = |sx: i32, sy: i32| -> i32 { plane.get_clamped(sx as isize, sy as isize) as i32 };
     for yy in 0..ch {
         for xx in 0..cw {
             // 8-270: separable bilinear with 1/8 pel weights.
@@ -2330,16 +3101,16 @@ fn mc_chroma(ref_pic: &Picture, comp: usize, x: i32, y: i32, w: usize, h: usize,
                 + fx * fy * s11
                 + 32)
                 >> 6;
-            out[(yy * cw + xx) as usize] = v;
+            out[yy as usize * out_stride + xx as usize] = v as u16;
         }
     }
-    out
 }
 
 
 #[cfg(test)]
 mod median_tests {
     use super::*;
+    use std::sync::Arc;
 
     fn hex_bytes(s: &str) -> Vec<u8> {
         (0..s.len())

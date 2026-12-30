@@ -1,0 +1,145 @@
+//! Still-image bridge for the JNI layer: `oc-image` behind the same
+//! packed v2 buffer layout Kotlin already parses for HEIC.
+//!
+//! Decodes PNG / JPEG / GIF / BMP / WebP (first frame) to RGBA with the
+//! same longest-edge box-downscale cap as [`crate::decode_heif_capped`],
+//! and encodes RGBA to PNG / baseline JPEG so the app never needs a
+//! platform image codec.
+
+use crate::{downscale_rgba, DecodedImage};
+
+/// Longest edge accepted by the encoders (keeps `w * h * 4` in range).
+pub const MAX_ENCODE_DIM: u32 = 32768;
+
+/// Decode any `oc-image` format to packed RGBA, downscaling so the
+/// longest edge is at most `max_dim` (`0` = no cap).
+pub fn decode_image_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, String> {
+    let image = oc_image::decode(bytes).map_err(|e| format!("IMAGE_INVALID: {e}"))?;
+    let original_width = u32::try_from(image.width).map_err(|_| "IMAGE_INVALID: too wide")?;
+    let original_height = u32::try_from(image.height).map_err(|_| "IMAGE_INVALID: too tall")?;
+    if original_width == 0 || original_height == 0 {
+        return Err("IMAGE_INVALID: zero dimensions".into());
+    }
+    let expected = (original_width as usize)
+        .checked_mul(original_height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "IMAGE_INVALID: dimensions overflow".to_string())?;
+    if image.rgba.len() != expected {
+        return Err("IMAGE_INVALID: pixel buffer size mismatch".into());
+    }
+    let (width, height, rgba) =
+        downscale_rgba(original_width, original_height, &image.rgba, max_dim);
+    Ok(DecodedImage {
+        width,
+        height,
+        original_width,
+        original_height,
+        has_alpha: image.has_alpha,
+        downscaled: width != original_width || height != original_height,
+        rgba,
+    })
+}
+
+fn check_rgba(width: i32, height: i32, rgba: &[u8]) -> Result<(usize, usize), String> {
+    if width <= 0 || height <= 0 {
+        return Err("IMAGE_INVALID: invalid dimensions".into());
+    }
+    let (w, h) = (width as u32, height as u32);
+    if w > MAX_ENCODE_DIM || h > MAX_ENCODE_DIM {
+        return Err("IMAGE_INVALID: dimensions exceed the encoder limit".into());
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "IMAGE_INVALID: dimensions overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "IMAGE_INVALID: expected {expected} RGBA bytes, got {}",
+            rgba.len()
+        ));
+    }
+    Ok((w as usize, h as usize))
+}
+
+/// Encode RGBA as an 8-bit RGBA PNG.
+pub fn encode_png_rgba(width: i32, height: i32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let (w, h) = check_rgba(width, height, rgba)?;
+    Ok(oc_image::encode_png_rgba(w, h, rgba))
+}
+
+/// Encode RGBA as a baseline 4:4:4 JPEG; `quality` is clamped to 1..=100.
+pub fn encode_jpeg_rgba(
+    width: i32,
+    height: i32,
+    rgba: &[u8],
+    quality: i32,
+) -> Result<Vec<u8>, String> {
+    let (w, h) = check_rgba(width, height, rgba)?;
+    let q = quality.clamp(1, 100) as u8;
+    Ok(oc_image::encode_jpeg_rgba(w, h, rgba, q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_png() -> Vec<u8> {
+        // 2x1 opaque red/blue via our own encoder.
+        let rgba = [255u8, 0, 0, 255, 0, 0, 255, 255];
+        oc_image::encode_png_rgba(2, 1, &rgba)
+    }
+
+    #[test]
+    fn decodes_png_with_v2_header_fields_and_cap() {
+        let bytes = tiny_png();
+        let full = decode_image_capped(&bytes, 0).unwrap();
+        assert_eq!((full.width, full.height), (2, 1));
+        assert_eq!((full.original_width, full.original_height), (2, 1));
+        assert!(!full.downscaled && !full.was_downscaled());
+        // `has_alpha` reports an alpha channel actually carrying non-255.
+        assert!(!full.has_alpha);
+        assert_eq!(&full.rgba[0..4], &[255, 0, 0, 255]);
+        let translucent = oc_image::encode_png_rgba(2, 1, &[255, 0, 0, 128, 0, 0, 255, 255]);
+        assert!(decode_image_capped(&translucent, 0).unwrap().has_alpha);
+        let capped = decode_image_capped(&bytes, 1).unwrap();
+        assert_eq!((capped.width, capped.height), (1, 1));
+        assert_eq!((capped.original_width, capped.original_height), (2, 1));
+        assert!(capped.downscaled && capped.was_downscaled());
+        assert_eq!(capped.rgba.len(), 4);
+    }
+
+    #[test]
+    fn rejects_garbage_and_unsupported_formats() {
+        assert!(decode_image_capped(b"not an image", 0).is_err());
+        assert!(decode_image_capped(b"", 0).is_err());
+    }
+
+    #[test]
+    fn png_roundtrip_is_lossless() {
+        let rgba: Vec<u8> = (0..(5 * 3 * 4)).map(|i| (i * 7) as u8).collect();
+        let png = encode_png_rgba(5, 3, &rgba).unwrap();
+        let back = decode_image_capped(&png, 0).unwrap();
+        assert_eq!((back.width, back.height), (5, 3));
+        assert_eq!(back.rgba, rgba);
+    }
+
+    #[test]
+    fn jpeg_encode_decodes_and_clamps_quality() {
+        let rgba = vec![200u8; 16 * 16 * 4];
+        let jpg = encode_jpeg_rgba(16, 16, &rgba, 250).unwrap();
+        assert_eq!(&jpg[0..2], &[0xff, 0xd8]);
+        let back = decode_image_capped(&jpg, 0).unwrap();
+        assert_eq!((back.width, back.height), (16, 16));
+        assert!(!back.has_alpha);
+        let low = encode_jpeg_rgba(16, 16, &rgba, -5).unwrap();
+        assert_eq!(&low[0..2], &[0xff, 0xd8]);
+    }
+
+    #[test]
+    fn encoder_validates_dimensions_and_length() {
+        assert!(encode_png_rgba(0, 1, &[]).is_err());
+        assert!(encode_png_rgba(2, 1, &[0u8; 4]).is_err());
+        assert!(encode_jpeg_rgba(1, 1, &[0u8; 3], 90).is_err());
+        assert!(encode_png_rgba(MAX_ENCODE_DIM as i32 + 1, 1, &[]).is_err());
+    }
+}

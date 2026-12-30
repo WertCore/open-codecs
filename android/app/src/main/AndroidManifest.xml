@@ -78,6 +78,12 @@
                 <data android:mimeType="image/png" />
                 <data android:mimeType="image/webp" />
                 <data android:mimeType="image/gif" />
+                <!-- Videos play through the pure-Rust oc-player core
+                     (VideoView fallback), so route them here too. -->
+                <data android:mimeType="video/mp4" />
+                <data android:mimeType="video/x-matroska" />
+                <data android:mimeType="video/webm" />
+                <data android:mimeType="video/quicktime" />
             </intent-filter>
 
             <!-- Extension fallback for senders that deliver a content
@@ -125,6 +131,10 @@
                 <data android:mimeType="image/png" />
                 <data android:mimeType="image/webp" />
                 <data android:mimeType="image/gif" />
+                <data android:mimeType="video/mp4" />
+                <data android:mimeType="video/x-matroska" />
+                <data android:mimeType="video/webm" />
+                <data android:mimeType="video/quicktime" />
             </intent-filter>
 
             <intent-filter>

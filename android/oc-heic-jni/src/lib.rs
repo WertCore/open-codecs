@@ -27,6 +27,11 @@
 //! photo, and Kotlin additionally catches `OutOfMemoryError` as a
 //! named error state rather than crashing.
 //!
+//! The crate also bridges the pure-Rust `oc-player` playback core
+//! (MP4/Matroska/WebM/WAV demux + AVC/HEVC/AV1/VP8/VP9/VVC video and
+//! AAC/MP3 audio decode) for the viewer's video pages; see [`playback`]
+//! for the packed info / video-frame / audio-chunk wire formats.
+//!
 //! Errors are thrown as `java.lang.IllegalArgumentException` whose
 //! message starts with a named kind, e.g.
 //! `HEIC_UNSUPPORTED[brotli]: unci brotli compression is not supported`,
@@ -34,7 +39,9 @@
 //! of a generic failure.  Orientation (`irot`/`imir`/`clap`) is already
 //! applied by `oc-heif`; Kotlin must not apply EXIF rotation again.
 
+pub mod image;
 pub mod jni;
+pub mod playback;
 
 /// Default cap on the longest edge of a decoded image handed to
 /// Kotlin (review M1).  `0` passed to [`decode_heif_capped`] means

@@ -2,12 +2,9 @@ package org.opencodecs.ocphotos
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
-import android.os.Build
-import android.util.Size
 import java.util.Locale
 
 /** A decoded bitmap plus the metadata the info panel shows. */
@@ -23,16 +20,14 @@ data class DecodedResult(
 /**
  * Format dispatch for full-size and thumbnail decodes.
  *
- * HEIC/HEIF/AVIF go through the Rust `oc-heif` JNI decoder (the
- * project's own engine, with the 4096 px box-downscale cap).  JPEG /
- * PNG / WebP / GIF go through the framework `BitmapFactory` with
- * `inSampleSize` computed from a bounds pass, plus EXIF orientation
- * where present (HEIC orientation is already applied by oc-heif and
- * is never re-applied).  Thumbnails for HEIC first try the platform
- * thumbnail cache (`ContentResolver.loadThumbnail`, API 29+) and
- * fall back to our decoder at a small cap — the full HEVC decode per
- * HEIC thumbnail is the expensive path, bounded by the thumb
- * loader's worker pool and LRU cache.
+ * Every pixel is decoded by the project's own Rust codecs: HEIC/HEIF/
+ * AVIF through `oc-heif`, PNG / JPEG / GIF / BMP / WebP through
+ * `oc-image`, and videos through `oc-player` ([PlaybackNative]).
+ * Nothing goes through a platform codec (`BitmapFactory`,
+ * `MediaMetadataRetriever`, `ContentResolver.loadThumbnail`).  EXIF
+ * orientation is applied for JPEG/WebP (HEIC orientation is already
+ * applied by oc-heif and is never re-applied).  All decodes are capped
+ * on the longest edge by box-downscaling in Rust.
  *
  * All functions block: call them from a background executor only.
  */
@@ -81,6 +76,25 @@ object ImageDecoder {
         context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw HeicDecodeException("invalid", "Could not open the image Uri")
 
+    /** Label from the leading magic bytes (falls back to the MIME hint). */
+    private fun sniffFormatLabel(bytes: ByteArray, mime: String): String {
+        fun startsWith(vararg prefix: Int): Boolean {
+            if (bytes.size < prefix.size) return false
+            for (i in prefix.indices) if ((bytes[i].toInt() and 0xFF) != prefix[i]) return false
+            return true
+        }
+        return when {
+            startsWith(0x89, 0x50, 0x4E, 0x47) -> "PNG"
+            startsWith(0xFF, 0xD8, 0xFF) -> "JPEG"
+            startsWith(0x47, 0x49, 0x46, 0x38) -> "GIF"
+            startsWith(0x42, 0x4D) -> "BMP"
+            bytes.size >= 12 && startsWith(0x52, 0x49, 0x46, 0x46) &&
+                bytes[8].toInt() == 0x57 && bytes[9].toInt() == 0x45 &&
+                bytes[10].toInt() == 0x42 && bytes[11].toInt() == 0x50 -> "WEBP"
+            else -> formatLabelOf(mime)
+        }
+    }
+
     /**
      * Full-size decode capped so the longest edge is at most [maxDim].
      * Throws [HeicDecodeException] with a named kind, or
@@ -93,16 +107,17 @@ object ImageDecoder {
         native: HeicNative,
         maxDim: Int = HeicNative.DEFAULT_MAX_DIM,
     ): DecodedResult {
+        if (!HeicNative.libraryLoaded) {
+            throw HeicDecodeException(
+                "invalid", "The native decoder library is missing from this build (liboc_heic_jni.so)",
+            )
+        }
         val mime = resolveMime(context, uri, mimeHint)
         val name = uri.lastPathSegment
-        return if (isHeicMime(mime, name)) {
-            if (!HeicNative.libraryLoaded) {
-                throw HeicDecodeException(
-                    "invalid", "The native HEIC decoder library is missing from this build (liboc_heic_jni.so)",
-                )
-            }
-            val photo = native.decodeDetailed(readBytes(context, uri), maxDim)
-            DecodedResult(
+        val bytes = readBytes(context, uri)
+        if (isHeicMime(mime, name)) {
+            val photo = native.decodeDetailed(bytes, maxDim)
+            return DecodedResult(
                 bitmap = photo.bitmap,
                 originalWidth = photo.originalWidth,
                 originalHeight = photo.originalHeight,
@@ -110,31 +125,20 @@ object ImageDecoder {
                 downscaled = photo.downscaled,
                 formatLabel = "HEIF",
             )
-        } else {
-            val bounds = decodeBounds(context, uri)
-                ?: throw HeicDecodeException("invalid", "Unsupported image format")
-            val sample = computeSampleSize(bounds.first, bounds.second, maxDim)
-            val options = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, options)
-            } ?: throw HeicDecodeException("invalid", "Could not decode this image")
-            // Capture alpha before rotation may recycle the source (review L14).
-            val hadAlpha = bitmap.hasAlpha()
-            val rotated = applyExifOrientation(context, uri, bitmap)
-            // A 90/270 rotation transposes the shown size vs the bounds.
-            val transposed = rotated.width != bounds.first && rotated.width == bounds.second
-            DecodedResult(
-                bitmap = rotated,
-                originalWidth = if (transposed) bounds.second else bounds.first,
-                originalHeight = if (transposed) bounds.first else bounds.second,
-                hasAlpha = hadAlpha,
-                downscaled = sample > 1,
-                formatLabel = formatLabelOf(mime),
-            )
         }
+        val image = ImageNative().decodeDetailed(bytes, maxDim)
+        val hadAlpha = image.hasAlpha
+        val rotated = applyExifOrientation(context, uri, image.bitmap)
+        // A 90/270 rotation transposes the shown size vs the decoded frame.
+        val transposed = rotated.width != image.bitmap.width || rotated.height != image.bitmap.height
+        return DecodedResult(
+            bitmap = rotated,
+            originalWidth = if (transposed) image.originalHeight else image.originalWidth,
+            originalHeight = if (transposed) image.originalWidth else image.originalHeight,
+            hasAlpha = hadAlpha,
+            downscaled = image.downscaled,
+            formatLabel = sniffFormatLabel(bytes, mime),
+        )
     }
 
     /** Thumbnail decode (~[targetPx] longest edge).  See class doc. */
@@ -145,33 +149,21 @@ object ImageDecoder {
         native: HeicNative?,
         targetPx: Int = 256,
     ): Bitmap {
+        if (!HeicNative.libraryLoaded) {
+            throw HeicDecodeException("invalid", "The native decoder library is missing from this build")
+        }
         val mime = resolveMime(context, uri, mimeHint)
         val name = uri.lastPathSegment
         if (mime.startsWith("video/", ignoreCase = true)) {
-            // Videos thumb by a one-frame extract, not a bitmap decode.
             return videoThumb(context, uri, targetPx)
         }
+        val bytes = readBytes(context, uri)
         if (isHeicMime(mime, name)) {
-            // Prefer the platform thumbnail cache when available
-            // (often a device HEIF decode, much cheaper than ours).
-            if (Build.VERSION.SDK_INT >= 29) {
-                runCatching {
-                    context.contentResolver.loadThumbnail(uri, Size(targetPx, targetPx), null)
-                }.getOrNull()?.let { return it }
-            }
-            if (native != null && HeicNative.libraryLoaded) {
-                return native.decodeDetailed(readBytes(context, uri), targetPx).bitmap
-            }
-            throw HeicDecodeException("invalid", "Native HEIC decoder unavailable")
+            val decoder = native ?: HeicNative()
+            return decoder.decodeDetailed(bytes, targetPx).bitmap
         }
-        val bounds = decodeBounds(context, uri)
-            ?: throw HeicDecodeException("invalid", "Unsupported image format")
-        val sample = computeSampleSize(bounds.first, bounds.second, targetPx)
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, options)
-        } ?: throw HeicDecodeException("invalid", "Could not decode thumbnail")
-        return applyExifOrientation(context, uri, bitmap)
+        val image = ImageNative().decodeDetailed(bytes, targetPx)
+        return applyExifOrientation(context, uri, image.bitmap)
     }
 
     fun formatLabelOf(mime: String): String {
@@ -184,75 +176,55 @@ object ImageDecoder {
         }
     }
 
-    /** Video length in ms from the container metadata (0 when unknown). */
+    /** Video length in ms from the container metadata via `oc-player` (0 when unknown). */
     fun videoDurationMs(context: Context, uri: Uri): Long {
-        val retriever = android.media.MediaMetadataRetriever()
+        if (!PlaybackNative.libraryLoaded) return 0L
+        val native = PlaybackNative()
+        var handle = 0L
         return try {
-            retriever.setDataSource(context, uri)
-            retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
+            handle = native.open(readBytes(context, uri))
+            if (handle == 0L) 0L else native.info(handle).let { bytes ->
+                val info = PlaybackNative.parseInfo(bytes)
+                info.durationNs / 1_000_000L
+            }
         } catch (_: Exception) {
             0L
         } finally {
-            runCatching { retriever.release() }
+            if (handle != 0L) runCatching { native.close(handle) }
         }
     }
 
-    /** First frame of a video, via the framework thumbnail extractor. */
+    /** First frame of a video, via the pure-Rust `oc-player` core. */
     private fun videoThumb(context: Context, uri: Uri, targetPx: Int): Bitmap {
-        val retriever = android.media.MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(context, uri)
-            val frame = retriever.getFrameAtTime(0L)
-            if (frame != null) {
-                val longest = maxOf(frame.width, frame.height)
-                if (longest <= targetPx) return frame
-                val scale = targetPx.toFloat() / longest
-                val scaled = Bitmap.createScaledBitmap(
-                    frame,
-                    (frame.width * scale).toInt().coerceAtLeast(1),
-                    (frame.height * scale).toInt().coerceAtLeast(1),
-                    true,
-                )
-                if (scaled !== frame) frame.recycle()
-                return scaled
-            }
-        } catch (_: Exception) {
-            // Unreadable video: fall through to the named error.
-        } finally {
-            runCatching { retriever.release() }
-        }
+        rustVideoThumb(context, uri, targetPx)?.let { return it }
         throw HeicDecodeException("invalid", "Could not decode video thumbnail")
     }
 
-    private fun decodeBounds(context: Context, uri: Uri): Pair<Int, Int>? {
-        return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeStream(stream, null, opts)
-                if (opts.outWidth > 0 && opts.outHeight > 0) Pair(opts.outWidth, opts.outHeight) else null
-            }
-        }.getOrNull()
-    }
-
-    /** Largest power of two such that both sides stay >= the cap when
-     *  halving once more would drop the longest edge below [maxDim]. */
-    fun computeSampleSize(width: Int, height: Int, maxDim: Int): Int {
-        if (width <= 0 || height <= 0 || maxDim <= 0) return 1
-        var sample = 1
-        var w = width
-        var h = height
-        while (maxOf(w, h) > maxDim) {
-            val nw = w / 2
-            val nh = h / 2
-            if (nw < 1 || nh < 1) break
-            // Halve only while the result still covers the cap-ish
-            // target with headroom; standard power-of-two sampling.
-            if (maxOf(nw, nh) < maxDim / 2 && sample > 1) break
-            w = nw; h = nh; sample *= 2
-            if (maxOf(w, h) <= maxDim) break
+    /** First decoded frame of [uri] as a small RGBA bitmap, or null. */
+    private fun rustVideoThumb(context: Context, uri: Uri, targetPx: Int): Bitmap? {
+        if (!PlaybackNative.libraryLoaded) return null
+        val native = PlaybackNative()
+        var handle = 0L
+        try {
+            val bytes = readBytes(context, uri)
+            handle = native.open(bytes)
+            if (handle == 0L) return null
+            val cap = targetPx.coerceIn(64, 512)
+            val packet = native.nextVideoPacket(handle, PlaybackNative.FORMAT_RGBA, cap) ?: return null
+            if (packet.format != PlaybackNative.FORMAT_RGBA ||
+                packet.width <= 0 || packet.height <= 0 ||
+                packet.pixels.size < packet.width * packet.height * 4
+            ) return null
+            val bitmap = Bitmap.createBitmap(packet.width, packet.height, Bitmap.Config.ARGB_8888)
+            bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(packet.pixels))
+            return bitmap
+        } catch (_: Exception) {
+            return null
+        } catch (_: OutOfMemoryError) {
+            return null
+        } finally {
+            if (handle != 0L) runCatching { native.close(handle) }
         }
-        return sample
     }
 
     /** Apply JPEG/WebP EXIF orientation (never correct for HEIC — not called there). */

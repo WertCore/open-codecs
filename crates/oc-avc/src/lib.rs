@@ -6,20 +6,24 @@
 //! to copy from. See the "Hard rules" section in the repository README.
 //!
 //! Current state: SPS/PPS/slice-header parsing, POC (types 0 and 2),
-//! DPB management and reference list construction, CAVLC Intra16 and
-//! intra NxN prediction, intra and inter residuals, P-skip and B-slice
+//! DPB management and reference list construction, CAVLC and CABAC
+//! entropy decoding, Intra16, Intra_4x4 and Intra_8x8 prediction, 4x4
+//! and 8x8 transforms, intra and inter residuals, P-skip and B-slice
 //! reconstruction (direct spatial/temporal, default/implicit/explicit
 //! weighted prediction), and deblocking are in place and bit-exact
-//! against FFmpeg on the accepted subset (`tests/avc.ps1`). CABAC, 8x8
-//! transform, interlaced, FMO, SP/SI and poc-type-1 are rejected with
-//! named `Unsupported` errors; nothing unimplemented is ever silently
+//! against FFmpeg on the accepted subset (`tests/avc.ps1`). Interlaced,
+//! FMO, SP/SI, I_PCM, non-4:2:0 and poc-type-1 are rejected with named
+//! `Unsupported` errors; nothing unimplemented is ever silently
 //! misdecoded.
 
 pub mod bitreader;
+pub mod cabac;
+pub mod cabac_tables;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
 pub mod mb;
+pub mod mb_cabac;
 pub mod mbinfo;
 pub mod nal;
 pub mod param;

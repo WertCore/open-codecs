@@ -101,17 +101,11 @@ struct VvcDecoder {
 fn frame_from_picture(pic: oc_vvc::Picture) -> Frame {
     let chroma = Chroma::from_idc(pic.chroma_format_idc);
     let make_plane = |idx: usize| -> Option<Plane> {
-        pic.planes.get(idx).map(|(w, h, data)| Plane {
-            stride: *w as usize,
-            height: *h as usize,
-            data: data.clone(),
-        })
+        pic.planes
+            .get(idx)
+            .map(|(w, h, data)| Plane::new(*w as usize, *h as usize, data.clone()))
     };
-    let y = make_plane(0).unwrap_or(Plane {
-        stride: 0,
-        height: 0,
-        data: Vec::new(),
-    });
+    let y = make_plane(0).unwrap_or_else(Plane::empty);
     Frame {
         info: FrameInfo {
             width: pic.width as usize,

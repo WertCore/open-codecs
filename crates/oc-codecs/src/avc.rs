@@ -116,10 +116,8 @@ fn frame_of(picture: Picture) -> Frame {
         bit_depth: bit_depth as u8,
         chroma,
     };
-    let plane = |source: oc_avc::picture::Plane| Plane {
-        stride: source.width,
-        height: source.height,
-        data: source.data,
+    let plane = |source: oc_avc::picture::Plane| {
+        Plane::from_shared(source.width, source.height, source.data)
     };
     let (u, v) = match chroma {
         Chroma::Monochrome => (None, None),

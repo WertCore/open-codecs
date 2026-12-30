@@ -27,6 +27,7 @@ dependencies = [
  "oc-mkv",
  "oc-mp3",
  "oc-mp4",
+ "oc-player",
  "oc-prores",
  "oc-vvc",
  "oc-wav",
@@ -80,6 +81,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-image"
+version = "0.1.0"
+dependencies = [
+ "oc-vp8",
+]
+
+[[package]]
 name = "oc-media"
 version = "0.1.0"
 
@@ -108,6 +116,19 @@ name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
  "oc-hevc",
+]
+
+[[package]]
+name = "oc-player"
+version = "0.1.0"
+dependencies = [
+ "oc-aac",
+ "oc-codecs",
+ "oc-media",
+ "oc-mkv",
+ "oc-mp3",
+ "oc-mp4",
+ "oc-wav",
 ]
 
 [[package]]

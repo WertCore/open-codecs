@@ -44,6 +44,9 @@ impl Chroma {
 
 /// One plane of a decoded frame. Samples are always 16-bit wide, whatever the
 /// stream's bit depth, so a codec never has to narrow on the way out.
+/// The sample buffer is shared (`Arc`) so cloning a frame or handing its
+/// planes to a consumer never copies pixels; every producer allocates fresh
+/// storage per frame, so shared planes are immutable once published.
 #[derive(Clone, Debug)]
 pub struct Plane {
     /// Samples per row in `data`.
@@ -51,10 +54,31 @@ pub struct Plane {
     /// Stored rows.
     pub height: usize,
     /// Stored samples, at least `stride * height`.
-    pub data: Vec<u16>,
+    pub data: std::sync::Arc<Vec<u16>>,
 }
 
 impl Plane {
+    pub fn new(stride: usize, height: usize, data: Vec<u16>) -> Plane {
+        Plane {
+            stride,
+            height,
+            data: std::sync::Arc::new(data),
+        }
+    }
+
+    /// Adopt an already-shared sample buffer without copying.
+    pub fn from_shared(stride: usize, height: usize, data: std::sync::Arc<Vec<u16>>) -> Plane {
+        Plane {
+            stride,
+            height,
+            data,
+        }
+    }
+
+    pub fn empty() -> Plane {
+        Plane::new(0, 0, Vec::new())
+    }
+
     pub fn row(&self, y: usize) -> &[u16] {
         let start = y * self.stride;
         &self.data[start..start + self.stride]

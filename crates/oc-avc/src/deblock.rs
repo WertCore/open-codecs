@@ -132,6 +132,22 @@ fn collect_motion(m: &CellMotion, l0_ids: &[usize], l1_ids: &[usize]) -> ([(usiz
 /// Returns 1 when the prediction parameters differ enough to require
 /// filtering, otherwise 0.
 fn motion_bs(p: &CellMotion, q: &CellMotion, l0_ids: &[usize], l1_ids: &[usize]) -> i32 {
+    // Common case: both cells use list 0 only (single reference in typical
+    // P streams).  Compare reference picture identity and motion vectors
+    // directly without building the temporary lists.
+    if p.used0 && !p.used1 && q.used0 && !q.used1 {
+        let p_id = if p.ref0 >= 0 {
+            *l0_ids.get(p.ref0 as usize).unwrap_or(&usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let q_id = if q.ref0 >= 0 {
+            *l0_ids.get(q.ref0 as usize).unwrap_or(&usize::MAX)
+        } else {
+            usize::MAX
+        };
+        return if p_id != q_id || mv_diff(p.mv0, q.mv0) { 1 } else { 0 };
+    }
     let (pe, pn) = collect_motion(p, l0_ids, l1_ids);
     let (qe, qn) = collect_motion(q, l0_ids, l1_ids);
     if pn != qn {
@@ -191,32 +207,24 @@ fn motion_bs(p: &CellMotion, q: &CellMotion, l0_ids: &[usize], l1_ids: &[usize])
     }
 }
 
-/// Luma boundary strength at the luma edge sample whose q0 sample is at
-/// (qx, qy). `vertical` selects the edge orientation; `is_mb_edge` is true
-/// when the edge is also a macroblock boundary.
-fn bs_luma(
+/// Boundary strength between the 4x4 cells `p_cell` (of macroblock `p_idx`)
+/// and `q_cell` (of macroblock `q_idx`) for one edge (8.7.2.1).
+#[inline]
+fn bs_cells(
     mb_infos: &[MbInfo],
-    width_mbs: usize,
     l0_ids: &[usize],
     l1_ids: &[usize],
-    qx: usize,
-    qy: usize,
-    vertical: bool,
+    p_idx: usize,
+    p_cell: usize,
+    q_idx: usize,
+    q_cell: usize,
     is_mb_edge: bool,
 ) -> i32 {
-    let (px, py) = if vertical { (qx - 1, qy) } else { (qx, qy - 1) };
-    let p_idx = (py >> 4) * width_mbs + (px >> 4);
-    let q_idx = (qy >> 4) * width_mbs + (qx >> 4);
     let pi = &mb_infos[p_idx];
     let qi = &mb_infos[q_idx];
-    // 8.7.2.1: intra macroblocks (SP/SI are not decoded by this decoder).
     if pi.intra || qi.intra {
         return if is_mb_edge { 4 } else { 3 };
     }
-    let p_cell = ((py & 15) >> 2) * 4 + ((px & 15) >> 2);
-    let q_cell = ((qy & 15) >> 2) * 4 + ((qx & 15) >> 2);
-    // Non-zero luma transform coefficients (transform_8x8 is rejected by
-    // the slice decoder, so the 4x4 cells are the transform blocks).
     if pi.coeff_luma[p_cell] || qi.coeff_luma[q_cell] {
         return 2;
     }
@@ -227,26 +235,24 @@ fn bs_luma(
 /// q0 at the first sample location is at absolute luma (qx, qy); the edge
 /// extends 16 samples along the picture in the direction perpendicular to
 /// `across` (rows for a vertical edge, columns for a horizontal edge).
+/// `bss` holds the per-4x4-block boundary strengths along the edge.
 #[allow(clippy::too_many_arguments)]
 fn filter_luma_edge(
     plane: &mut Plane,
     mb_infos: &[MbInfo],
-    width_mbs: usize,
-    l0_ids: &[usize],
-    l1_ids: &[usize],
     qx: usize,
     qy: usize,
     vertical: bool,
-    is_mb_edge: bool,
     p_mb: usize,
     q_mb: usize,
     filter_offset_a: i32,
     filter_offset_b: i32,
+    bss: &[i32; 4],
 ) {
+    if bss[0] == 0 && bss[1] == 0 && bss[2] == 0 && bss[3] == 0 {
+        return;
+    }
     let stride = plane.width;
-    let across = if vertical { 1usize } else { stride };
-    let along = if vertical { stride } else { 1usize };
-    let q0_start = qy * stride + qx;
 
     // 8.7.2.2: qPp and qPq are the luma QP values of the MBs containing
     // p0 and q0. They are constant along the 16-sample edge.
@@ -259,106 +265,79 @@ fn filter_luma_edge(
         return;
     }
 
-    // bS is constant over each 4x4 block along the edge.
-    let mut bss = [0i32; 4];
-    for g in 0..4 {
-        let (sqx, sqy) = if vertical {
-            (qx, qy + g * 4)
-        } else {
-            (qx + g * 4, qy)
-        };
-        bss[g] = bs_luma(mb_infos, width_mbs, l0_ids, l1_ids, sqx, sqy, vertical, is_mb_edge);
-    }
-    if bss.iter().all(|&b| b == 0) {
-        return;
-    }
-
-    for g in 0..4 {
-        let bs = bss[g];
-        if bs == 0 {
-            continue;
-        }
+    let data = plane.data_mut();
+    let apply = |data: &mut [u16],
+                     qi: usize,
+                     across: usize,
+                     bs: i32| {
         let tc0 = if bs < 4 { TC0[index_a][bs as usize] } else { 0 };
-        for j in 0..4 {
-            let qi = q0_start + (g * 4 + j) * along;
-            let p0 = plane.data[qi - across] as i32;
-            let p1 = plane.data[qi - 2 * across] as i32;
-            let p2 = plane.data[qi - 3 * across] as i32;
-            let q0 = plane.data[qi] as i32;
-            let q1 = plane.data[qi + across] as i32;
-            let q2 = plane.data[qi + 2 * across] as i32;
-            // 8-460: filterSamplesFlag.
-            if (p0 - q0).abs() >= alpha
-                || (p1 - p0).abs() >= beta
-                || (q1 - q0).abs() >= beta
-            {
-                continue;
+        let p0 = data[qi - across] as i32;
+        let p1 = data[qi - 2 * across] as i32;
+        let p2 = data[qi - 3 * across] as i32;
+        let q0 = data[qi] as i32;
+        let q1 = data[qi + across] as i32;
+        let q2 = data[qi + 2 * across] as i32;
+        // 8-460: filterSamplesFlag.
+        if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+            return;
+        }
+        if bs < 4 {
+            // 8.7.2.3 normal filter.
+            let ap = (p2 - p0).abs();
+            let aq = (q2 - q0).abs();
+            let tc = tc0 + (ap < beta) as i32 + (aq < beta) as i32;
+            let delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
+            if ap < beta {
+                let d = clip3(-tc0, tc0, (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1);
+                data[qi - 2 * across] = clip1(p1 + d);
             }
-            if bs < 4 {
-                // 8.7.2.3 normal filter.
-                let ap = (p2 - p0).abs();
-                let aq = (q2 - q0).abs();
-                let tc = tc0 + (ap < beta) as i32 + (aq < beta) as i32;
-                let delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
-                if ap < beta {
-                    let d = clip3(-tc0, tc0, (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1);
-                    plane.data[qi - 2 * across] = clip1(p1 + d);
-                }
-                if aq < beta {
-                    let d = clip3(-tc0, tc0, (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1);
-                    plane.data[qi + across] = clip1(q1 + d);
-                }
-                plane.data[qi - across] = clip1(p0 + delta);
-                plane.data[qi] = clip1(q0 - delta);
+            if aq < beta {
+                let d = clip3(-tc0, tc0, (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1);
+                data[qi + across] = clip1(q1 + d);
+            }
+            data[qi - across] = clip1(p0 + delta);
+            data[qi] = clip1(q0 - delta);
+        } else {
+            // 8.7.2.4 strong filter (bS == 4, luma).
+            let p3 = data[qi - 4 * across] as i32;
+            let q3 = data[qi + 3 * across] as i32;
+            let cond = (p0 - q0).abs() < ((alpha >> 2) + 2);
+            if cond && (p2 - p0).abs() < beta {
+                data[qi - across] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u16;
+                data[qi - 2 * across] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u16;
+                data[qi - 3 * across] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u16;
             } else {
-                // 8.7.2.4 strong filter (bS == 4, luma).
-                let p3 = plane.data[qi - 4 * across] as i32;
-                let q3 = plane.data[qi + 3 * across] as i32;
-                let cond = (p0 - q0).abs() < ((alpha >> 2) + 2);
-                if cond && (p2 - p0).abs() < beta {
-                    plane.data[qi - across] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u16;
-                    plane.data[qi - 2 * across] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u16;
-                    plane.data[qi - 3 * across] =
-                        ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u16;
-                } else {
-                    plane.data[qi - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
-                }
-                if cond && (q2 - q0).abs() < beta {
-                    plane.data[qi] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u16;
-                    plane.data[qi + across] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u16;
-                    plane.data[qi + 2 * across] =
-                        ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u16;
-                } else {
-                    plane.data[qi] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
-                }
+                data[qi - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
+            }
+            if cond && (q2 - q0).abs() < beta {
+                data[qi] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u16;
+                data[qi + across] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u16;
+                data[qi + 2 * across] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u16;
+            } else {
+                data[qi] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
+            }
+        }
+    };
+
+    if vertical {
+        // Edge runs down a column: process each row (adjacent samples are
+        // at -3..+3 around the edge inside the same row).
+        let mut base = qy * stride + qx;
+        for row in 0..16usize {
+            if bss[row >> 2] != 0 {
+                apply(data, base, 1, bss[row >> 2]);
+            }
+            base += stride;
+        }
+    } else {
+        // Edge runs across columns: adjacent samples are on rows -3..+3.
+        let base = qy * stride + qx;
+        for col in 0..16usize {
+            if bss[col >> 2] != 0 {
+                apply(data, base + col, stride, bss[col >> 2]);
             }
         }
     }
-}
-
-/// Chroma boundary strength for the 8 chroma samples along an edge
-/// (4:2:0, SubWidthC = SubHeightC = 2). The bS of each chroma sample is
-/// the luma bS at the luma sample (2*x, 2*y) of the same orientation.
-fn chroma_edge_bs(
-    mb_infos: &[MbInfo],
-    width_mbs: usize,
-    l0_ids: &[usize],
-    l1_ids: &[usize],
-    luma_qx: usize,
-    luma_qy: usize,
-    vertical: bool,
-    is_mb_edge: bool,
-) -> [i32; 8] {
-    let mut bss = [0i32; 8];
-    for k in 0..8 {
-        let (qx, qy) = if vertical {
-            (luma_qx, luma_qy + 2 * k)
-        } else {
-            (luma_qx + 2 * k, luma_qy)
-        };
-        bss[k] = bs_luma(mb_infos, width_mbs, l0_ids, l1_ids, qx, qy, vertical, is_mb_edge);
-    }
-    bss
 }
 
 /// Filter one 4:2:0 chroma block edge (8.7.1 with chromaEdgeFlag = 1).
@@ -396,16 +375,17 @@ fn filter_chroma_edge(
         return;
     }
 
+    let data = plane.data_mut();
     for k in 0..8 {
         let bs = bss[k];
         if bs == 0 {
             continue;
         }
         let qi = q0_start + k * along;
-        let p0 = plane.data[qi - across] as i32;
-        let p1 = plane.data[qi - 2 * across] as i32;
-        let q0 = plane.data[qi] as i32;
-        let q1 = plane.data[qi + across] as i32;
+        let p0 = data[qi - across] as i32;
+        let p1 = data[qi - 2 * across] as i32;
+        let q0 = data[qi] as i32;
+        let q1 = data[qi + across] as i32;
         if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
             continue;
         }
@@ -413,12 +393,12 @@ fn filter_chroma_edge(
             // 8.7.2.3 chroma style: tC = tC0 + 1, p1/q1 unchanged.
             let tc = TC0[index_a][bs as usize] + 1;
             let delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
-            plane.data[qi - across] = clip1(p0 + delta);
-            plane.data[qi] = clip1(q0 - delta);
+            data[qi - across] = clip1(p0 + delta);
+            data[qi] = clip1(q0 - delta);
         } else {
             // 8.7.2.4 chroma style (8-480, 8-487).
-            plane.data[qi - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
-            plane.data[qi] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
+            data[qi - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
+            data[qi] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
         }
     }
 }
@@ -468,72 +448,144 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
             let mb_px = mb_x * 16;
             let mb_py = mb_y * 16;
             let transform_8x8 = info.transform_8x8;
+            let intra = info.intra;
+            let left_intra = left_ok && mb_infos[mb_idx - 1].intra;
+            let top_intra = top_ok && mb_infos[mb_idx - width_mbs].intra;
+
+            // Boundary strengths: vbs[edge][cell row] for luma vertical
+            // edges x = 0, 4, 8, 12; hbs[edge][cell col] for luma
+            // horizontal edges y = 0, 4, 8, 12.  Chroma boundary strength
+            // is the luma bS at the matching 4:2:0 sample location.
+            let mut vbs = [[0i32; 4]; 4];
+            let mut hbs = [[0i32; 4]; 4];
+            for row in 0..4usize {
+                if left_ok {
+                    vbs[0][row] = if intra || left_intra {
+                        4
+                    } else {
+                        bs_cells(
+                            mb_infos,
+                            &l0_ids,
+                            &l1_ids,
+                            mb_idx - 1,
+                            row * 4 + 3,
+                            mb_idx,
+                            row * 4,
+                            true,
+                        )
+                    };
+                }
+                for e in 1..4usize {
+                    if e % 2 == 1 && transform_8x8 {
+                        continue;
+                    }
+                    vbs[e][row] = if intra {
+                        3
+                    } else {
+                        bs_cells(
+                            mb_infos,
+                            &l0_ids,
+                            &l1_ids,
+                            mb_idx,
+                            row * 4 + e - 1,
+                            mb_idx,
+                            row * 4 + e,
+                            false,
+                        )
+                    };
+                }
+            }
+            for col in 0..4usize {
+                if top_ok {
+                    hbs[0][col] = if intra || top_intra {
+                        4
+                    } else {
+                        bs_cells(
+                            mb_infos,
+                            &l0_ids,
+                            &l1_ids,
+                            mb_idx - width_mbs,
+                            12 + col,
+                            mb_idx,
+                            col,
+                            true,
+                        )
+                    };
+                }
+                for e in 1..4usize {
+                    if e % 2 == 1 && transform_8x8 {
+                        continue;
+                    }
+                    hbs[e][col] = if intra {
+                        3
+                    } else {
+                        bs_cells(
+                            mb_infos,
+                            &l0_ids,
+                            &l1_ids,
+                            mb_idx,
+                            (e - 1) * 4 + col,
+                            mb_idx,
+                            e * 4 + col,
+                            false,
+                        )
+                    };
+                }
+            }
 
             // --- Luma vertical edges (8.7 step 3a/3b) ---
             if left_ok {
                 filter_luma_edge(
                     &mut picture.y,
                     mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
                     mb_px,
                     mb_py,
-                    true,
                     true,
                     mb_idx - 1,
                     mb_idx,
                     fo_a,
                     fo_b,
+                    &vbs[0],
                 );
             }
             if !transform_8x8 {
                 filter_luma_edge(
                     &mut picture.y,
                     mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
                     mb_px + 4,
                     mb_py,
                     true,
-                    false,
                     mb_idx,
                     mb_idx,
                     fo_a,
                     fo_b,
+                    &vbs[1],
                 );
             }
             filter_luma_edge(
                 &mut picture.y,
                 mb_infos,
-                width_mbs,
-                &l0_ids,
-                &l1_ids,
                 mb_px + 8,
                 mb_py,
                 true,
-                false,
                 mb_idx,
                 mb_idx,
                 fo_a,
                 fo_b,
+                &vbs[2],
             );
             if !transform_8x8 {
                 filter_luma_edge(
                     &mut picture.y,
                     mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
                     mb_px + 12,
                     mb_py,
                     true,
-                    false,
                     mb_idx,
                     mb_idx,
                     fo_a,
                     fo_b,
+                    &vbs[3],
                 );
             }
 
@@ -542,66 +594,54 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
                 filter_luma_edge(
                     &mut picture.y,
                     mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
                     mb_px,
                     mb_py,
                     false,
-                    true,
                     mb_idx - width_mbs,
                     mb_idx,
                     fo_a,
                     fo_b,
+                    &hbs[0],
                 );
             }
             if !transform_8x8 {
                 filter_luma_edge(
                     &mut picture.y,
                     mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
                     mb_px,
                     mb_py + 4,
-                    false,
                     false,
                     mb_idx,
                     mb_idx,
                     fo_a,
                     fo_b,
+                    &hbs[1],
                 );
             }
             filter_luma_edge(
                 &mut picture.y,
                 mb_infos,
-                width_mbs,
-                &l0_ids,
-                &l1_ids,
                 mb_px,
                 mb_py + 8,
-                false,
                 false,
                 mb_idx,
                 mb_idx,
                 fo_a,
                 fo_b,
+                &hbs[2],
             );
             if !transform_8x8 {
                 filter_luma_edge(
                     &mut picture.y,
                     mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
                     mb_px,
                     mb_py + 12,
-                    false,
                     false,
                     mb_idx,
                     mb_idx,
                     fo_a,
                     fo_b,
+                    &hbs[3],
                 );
             }
 
@@ -610,16 +650,10 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
             let cb_y = mb_y * 8;
             // Left vertical chroma edge.
             if left_ok {
-                let bss = chroma_edge_bs(
-                    mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
-                    mb_px,
-                    mb_py,
-                    true,
-                    true,
-                );
+                let bss = [
+                    vbs[0][0], vbs[0][0], vbs[0][1], vbs[0][1], vbs[0][2], vbs[0][2],
+                    vbs[0][3], vbs[0][3],
+                ];
                 filter_chroma_edge(
                     &mut picture.u, mb_infos, pps, 1, &bss, cb_x, cb_y, true, mb_idx - 1, mb_idx,
                     fo_a, fo_b,
@@ -631,57 +665,25 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
             }
             // Internal vertical chroma edge (x = 4 in chroma samples).
             {
-                let bss = chroma_edge_bs(
-                    mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
-                    mb_px + 8,
-                    mb_py,
-                    true,
-                    false,
+                let bss = [
+                    vbs[2][0], vbs[2][0], vbs[2][1], vbs[2][1], vbs[2][2], vbs[2][2],
+                    vbs[2][3], vbs[2][3],
+                ];
+                filter_chroma_edge(
+                    &mut picture.u, mb_infos, pps, 1, &bss, cb_x + 4, cb_y, true, mb_idx, mb_idx,
+                    fo_a, fo_b,
                 );
                 filter_chroma_edge(
-                    &mut picture.u,
-                    mb_infos,
-                    pps,
-                    1,
-                    &bss,
-                    cb_x + 4,
-                    cb_y,
-                    true,
-                    mb_idx,
-                    mb_idx,
-                    fo_a,
-                    fo_b,
-                );
-                filter_chroma_edge(
-                    &mut picture.v,
-                    mb_infos,
-                    pps,
-                    2,
-                    &bss,
-                    cb_x + 4,
-                    cb_y,
-                    true,
-                    mb_idx,
-                    mb_idx,
-                    fo_a,
-                    fo_b,
+                    &mut picture.v, mb_infos, pps, 2, &bss, cb_x + 4, cb_y, true, mb_idx, mb_idx,
+                    fo_a, fo_b,
                 );
             }
             // Top horizontal chroma edge.
             if top_ok {
-                let bss = chroma_edge_bs(
-                    mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
-                    mb_px,
-                    mb_py,
-                    false,
-                    true,
-                );
+                let bss = [
+                    hbs[0][0], hbs[0][0], hbs[0][1], hbs[0][1], hbs[0][2], hbs[0][2],
+                    hbs[0][3], hbs[0][3],
+                ];
                 filter_chroma_edge(
                     &mut picture.u, mb_infos, pps, 1, &bss, cb_x, cb_y, false, mb_idx - width_mbs,
                     mb_idx, fo_a, fo_b,
@@ -693,43 +695,17 @@ pub fn deblock_picture(cur: &mut CurrentPicture) {
             }
             // Internal horizontal chroma edge (y = 4 in chroma samples).
             {
-                let bss = chroma_edge_bs(
-                    mb_infos,
-                    width_mbs,
-                    &l0_ids,
-                    &l1_ids,
-                    mb_px,
-                    mb_py + 8,
-                    false,
-                    false,
+                let bss = [
+                    hbs[2][0], hbs[2][0], hbs[2][1], hbs[2][1], hbs[2][2], hbs[2][2],
+                    hbs[2][3], hbs[2][3],
+                ];
+                filter_chroma_edge(
+                    &mut picture.u, mb_infos, pps, 1, &bss, cb_x, cb_y + 4, false, mb_idx, mb_idx,
+                    fo_a, fo_b,
                 );
                 filter_chroma_edge(
-                    &mut picture.u,
-                    mb_infos,
-                    pps,
-                    1,
-                    &bss,
-                    cb_x,
-                    cb_y + 4,
-                    false,
-                    mb_idx,
-                    mb_idx,
-                    fo_a,
-                    fo_b,
-                );
-                filter_chroma_edge(
-                    &mut picture.v,
-                    mb_infos,
-                    pps,
-                    2,
-                    &bss,
-                    cb_x,
-                    cb_y + 4,
-                    false,
-                    mb_idx,
-                    mb_idx,
-                    fo_a,
-                    fo_b,
+                    &mut picture.v, mb_infos, pps, 2, &bss, cb_x, cb_y + 4, false, mb_idx, mb_idx,
+                    fo_a, fo_b,
                 );
             }
         }
@@ -843,7 +819,8 @@ mod tests {
 
         // Edge between the two MBs: both inter, no residual, no MV diff ->
         // bS = 0, picture unchanged.
-        filter_luma_edge(&mut plane, &infos, 2, &l0, &l1, 16, 0, true, true, 0, 1, 0, 0);
+        let bss = [bs_cells(&infos, &l0, &l1, 0, 3, 1, 0, true); 4];
+        filter_luma_edge(&mut plane, &infos, 16, 0, true, 0, 1, 0, 0, &bss);
         for y in 0..16 {
             assert_eq!(plane.get(15, y), 100);
             assert_eq!(plane.get(16, y), 150);
@@ -856,14 +833,16 @@ mod tests {
         intra.qp = 26;
         intra.kind = MbKind::Intra;
         let infos_intra = vec![intra.clone(), intra.clone()];
-        filter_luma_edge(&mut plane, &infos_intra, 2, &l0, &l1, 16, 0, true, true, 0, 1, 0, 0);
+        let bss = [bs_cells(&infos_intra, &l0, &l1, 0, 3, 1, 0, true); 4];
+        filter_luma_edge(&mut plane, &infos_intra, 16, 0, true, 0, 1, 0, 0, &bss);
         // Flat step p=100, q=150, qp 26: alpha=9? beta=3? -> |p0-q0|=50
         // fails filterSamplesFlag (alpha at index 26 = 15 < 50), so no
         // change at qp 26. Verify using a high QP where alpha is large.
         let mut hi = intra.clone();
         hi.qp = 51;
         let infos_hi = vec![hi.clone(), hi];
-        filter_luma_edge(&mut plane, &infos_hi, 2, &l0, &l1, 16, 0, true, true, 0, 1, 0, 0);
+        let bss = [bs_cells(&infos_hi, &l0, &l1, 0, 3, 1, 0, true); 4];
+        filter_luma_edge(&mut plane, &infos_hi, 16, 0, true, 0, 1, 0, 0, &bss);
         // With alpha=255, beta=18, strong filter at the step edge:
         // p0' = (p2+2p1+2p0+2q0+q1+4)>>3 = (100+200+200+300+150+4)>>3 = 119
         // q0' = (p1+2p0+2q0+2q1+q2+4)>>3 = (100+200+300+300+150+4)>>3 = 131
@@ -888,7 +867,8 @@ mod tests {
         intra.decoded = true;
         intra.qp = 51;
         let infos = vec![intra.clone(), intra];
-        filter_luma_edge(&mut plane, &infos, 2, &[], &[], 16, 0, true, true, 0, 1, 0, 0);
+        let bss = [bs_cells(&infos, &[], &[], 0, 3, 1, 0, true); 4];
+        filter_luma_edge(&mut plane, &infos, 16, 0, true, 0, 1, 0, 0, &bss);
         for y in 0..16 {
             for x in 0..32 {
                 assert_eq!(plane.get(x, y), 128);

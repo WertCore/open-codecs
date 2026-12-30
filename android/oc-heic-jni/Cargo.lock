@@ -3,14 +3,39 @@
 version = 3
 
 [[package]]
+name = "oc-aac"
+version = "0.1.0"
+
+[[package]]
 name = "oc-av1"
 version = "0.1.0"
+
+[[package]]
+name = "oc-avc"
+version = "0.1.0"
+
+[[package]]
+name = "oc-codecs"
+version = "0.1.0"
+dependencies = [
+ "oc-av1",
+ "oc-avc",
+ "oc-hevc",
+ "oc-media",
+ "oc-mp4",
+ "oc-vp8",
+ "oc-vp9",
+ "oc-vvc",
+]
 
 [[package]]
 name = "oc-heic-jni"
 version = "0.1.0"
 dependencies = [
  "oc-heif",
+ "oc-image",
+ "oc-media",
+ "oc-player",
 ]
 
 [[package]]
@@ -27,8 +52,56 @@ name = "oc-hevc"
 version = "0.1.0"
 
 [[package]]
+name = "oc-image"
+version = "0.1.0"
+dependencies = [
+ "oc-vp8",
+]
+
+[[package]]
+name = "oc-media"
+version = "0.1.0"
+
+[[package]]
+name = "oc-mkv"
+version = "0.1.0"
+
+[[package]]
+name = "oc-mp3"
+version = "0.1.0"
+
+[[package]]
 name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
  "oc-hevc",
 ]
+
+[[package]]
+name = "oc-player"
+version = "0.1.0"
+dependencies = [
+ "oc-aac",
+ "oc-codecs",
+ "oc-media",
+ "oc-mkv",
+ "oc-mp3",
+ "oc-mp4",
+ "oc-wav",
+]
+
+[[package]]
+name = "oc-vp8"
+version = "0.1.0"
+
+[[package]]
+name = "oc-vp9"
+version = "0.1.0"
+
+[[package]]
+name = "oc-vvc"
+version = "0.1.0"
+
+[[package]]
+name = "oc-wav"
+version = "0.1.0"

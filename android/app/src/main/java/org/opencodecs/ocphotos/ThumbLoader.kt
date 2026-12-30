@@ -2,7 +2,6 @@ package org.opencodecs.ocphotos
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
@@ -21,7 +20,8 @@ import java.util.concurrent.TimeUnit
  * Async thumbnail loader for the grid: a small fixed worker pool
  * (HEIC thumbs via oc-heif are full HEVC decodes, so concurrency is
  * capped at 3), a two-level cache (an `LruCache` keyed by URI +
- * target size over a disk cache of JPEG thumbs), and tag-based
+ * target size over a disk cache of PNG thumbs encoded/decoded by our
+ * own `oc-image` codecs), and tag-based
  * delivery: a recycled cell whose tag no longer matches the finished
  * decode simply drops the result (the bitmap still lands in the
  * caches for a future bind).
@@ -197,19 +197,22 @@ private class ThumbDiskCache(
         val file = fileFor(key)
         if (!file.isFile) return null
         runCatching { file.setLastModified(System.currentTimeMillis()) }
-        return BitmapFactory.decodeFile(file.path)
+        if (!HeicNative.libraryLoaded) return null
+        return runCatching {
+            ImageNative().decodeDetailed(file.readBytes(), 0).bitmap
+        }.getOrNull()
     }
 
     fun put(key: String, bitmap: Bitmap) {
         val file = fileFor(key)
+        if (!HeicNative.libraryLoaded) return
+        val png = runCatching { ImageNative().encodePng(bitmap) }.getOrNull() ?: return
         try {
             writer.execute {
                 try {
                     if (!file.exists()) {
                         val tmp = File(file.path + ".tmp")
-                        FileOutputStream(tmp).use {
-                            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, it)
-                        }
+                        FileOutputStream(tmp).use { it.write(png) }
                         tmp.renameTo(file)
                     }
                 } catch (_: Exception) {
@@ -243,7 +246,7 @@ private class ThumbDiskCache(
 
     private fun fileFor(key: String): File {
         dir.mkdirs()
-        return File(dir, sha1(key) + ".jpg")
+        return File(dir, sha1(key) + ".png")
     }
 
     private fun sha1(text: String): String {

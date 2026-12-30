@@ -3,16 +3,31 @@
 /// One image plane. Samples are kept in 16-bit words so 8-bit streams
 /// share the representation used elsewhere in the workspace; only the
 /// low bits are used for 8-bit content.
+///
+/// The sample buffer is shared (`Arc`) so referencing a completed picture
+/// (DPB, output queue) or handing its planes to a consumer never copies
+/// pixels.  A picture under construction always owns its buffer uniquely.
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub width: usize,
     pub height: usize,
-    pub data: Vec<u16>,
+    pub data: std::sync::Arc<Vec<u16>>,
 }
 
 impl Plane {
     pub fn new(width: usize, height: usize) -> Plane {
-        Plane { width, height, data: vec![0; width * height] }
+        Plane {
+            width,
+            height,
+            data: std::sync::Arc::new(vec![0; width * height]),
+        }
+    }
+
+    /// Mutable access to the samples (copy-on-write if ever shared; the
+    /// current picture is unique so this is a plain borrow on the hot path).
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut [u16] {
+        std::sync::Arc::make_mut(&mut self.data).as_mut_slice()
     }
 
     #[inline]
@@ -22,7 +37,8 @@ impl Plane {
 
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, v: u16) {
-        self.data[y * self.width + x] = v;
+        let width = self.width;
+        self.data_mut()[y * width + x] = v;
     }
 
     #[inline]
@@ -54,8 +70,9 @@ pub struct Picture {
     pub v: Plane,
     pub poc: i32,
     /// Per-MB metadata (filled when the picture completes; needed for
-    /// collocated motion derivation in direct prediction).
-    pub mb_infos: Vec<crate::mbinfo::MbInfo>,
+    /// collocated motion derivation in direct prediction).  Shared so
+    /// handing out a completed picture never copies the array.
+    pub mb_infos: std::sync::Arc<Vec<crate::mbinfo::MbInfo>>,
     /// POCs of this picture's reference lists (for temporal direct).
     pub ref_poc_l0: Vec<i32>,
     pub ref_poc_l1: Vec<i32>,
@@ -81,7 +98,7 @@ impl Picture {
             u: Plane::new(cw, ch),
             v: Plane::new(cw, ch),
             poc: 0,
-            mb_infos: Vec::new(),
+            mb_infos: std::sync::Arc::new(Vec::new()),
             ref_poc_l0: Vec::new(),
             ref_poc_l1: Vec::new(),
         }

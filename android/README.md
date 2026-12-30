@@ -1,24 +1,36 @@
 # OC Photos (Android)
 
 An Android gallery app — **OC Photos** — in the spirit of iPhone
-Photos: it opens iPhone `.heic` / `.heif` / `.avif` photos (decoded by
-our own pure-Rust `oc-heif` via `oc-hevc` / `oc-av1`, regardless of
-device MediaCodec HEIF support) plus JPEG/PNG/WebP/GIF (framework
-`BitmapFactory`), in the system **Open with** / **Share to** flow and
-in its own MediaStore-backed library.
+Photos: it opens iPhone `.heic` / `.heif` / `.avif` photos, plus
+JPEG/PNG/WebP/GIF/BMP stills and MP4/Matroska/WebM videos, in the
+system **Open with** / **Share to** flow and in its own
+MediaStore-backed library.
 
-> **Status: full gallery app; APK builds verified locally.**
-> Debug (`assembleDebug`, 6,879,590 bytes) and unsigned release
-> (`assembleRelease`, 4,655,476 bytes) APKs were built on a Windows
-> machine whose whole toolchain lives under `E:\softwares\`
-> (see “Build steps”); both contain `liboc_heic_jni.so` for
-> arm64-v8a and x86_64. Host tests are green
-> (`cargo test -p oc-heif`: 10 passed;
-> `cargo test --manifest-path android/oc-heic-jni/Cargo.toml`: 9 passed).
-> **Not verified:** on-device/emulator runtime behaviour — no device
-> or emulator was available on the build machine, so the library,
-> pager gestures, permissions, and share/delete round-trips still
-> need a device smoke test (see “Known gaps”).
+**Every pixel is decoded and encoded by the project's own pure-Rust
+codecs — no platform/system codec is used anywhere.** HEIC/HEIF/AVIF
+decode via `oc-heif` (HEVC/AV1), stills via `oc-image`
+(PNG/JPEG/GIF/BMP/WebP decode, PNG/JPEG encode), and video/audio via
+`oc-player`. There is no `VideoView`/`MediaCodec`, no
+`BitmapFactory`/`loadThumbnail`/`MediaMetadataRetriever`, and no
+`Bitmap.compress` in the app. (Framework pieces that remain are not
+codecs: `Bitmap` as an in-memory pixel surface, `ExifInterface` read
+for metadata/orientation only, `AudioTrack` as a PCM sink,
+`MediaStore`/`MediaScannerConnection`/`WallpaperManager` plumbing.)
+
+> **Status: full gallery app; build- and emulator-verified.**
+> Debug (`assembleDebug`) and unsigned release (`assembleRelease`)
+> APKs were built on a Windows machine whose whole toolchain lives
+> under `E:\softwares\` (see “Build steps”); both contain
+> `liboc_heic_jni.so` for arm64-v8a and x86_64, carrying the
+> `oc-heif`, `oc-image` and `oc-player` JNI bridges. Host tests are
+> green (`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`:
+> 19 passed; `tests/image.ps1`: 21 passed, 0 failed;
+> `tests/playback.ps1`: all checks passed; `tests/avc.ps1`: 35
+> passed). The viewer (JPEG/PNG/WebP lossy+lossless/GIF/BMP/
+> progressive+grayscale JPEG/HEIC stills, and MP4 video with the
+> bottom scrubber + filmstrip) was exercised on the MuMu emulator
+> (Android 12, x86_64) with screenshots; see “Known gaps” for what
+> remains unverified.
 
 ## Features
 
@@ -43,7 +55,25 @@ in its own MediaStore-backed library.
   **swipe-down-to-dismiss** with scale/fade, tap-to-toggle chrome
   (back, filename, date; Share / Favorite / Info / Delete / More),
   double-tap zoom cycle, pinch/pan/fling on the photo itself
-  (existing `ZoomableImageView`, no zoom slider — Photos-style).
+  (existing `ZoomableImageView`, no zoom slider - Photos-style).
+- **Video playback in Rust**: video pages play through the pure-Rust
+  `oc-player` core (MP4/Matroska/WebM/WAV demux; AVC/HEVC/AV1/VP8/VP9/VVC
+  video and AAC/MP3 audio) via `PlaybackNative` JNI + `RustVideoView`
+  (SurfaceView blit + AudioTrack PCM sink, PTS pacing, bottom seek
+  bar above the thumbnail filmstrip, loop, tap to play/pause). If the
+  native library or stream is unavailable the page shows a named
+  error state — there is no platform `VideoView` fallback. The file
+  is read into memory for the Rust player (gallery clips; streaming
+  is future work) and RGBA frames are capped at 1920 px on the
+  longest edge. The MP4 `tkhd` display matrix (0/90/180/270°) is
+  applied to RGBA output, so portrait phone videos and their
+  thumbnails render upright. Audio is pumped with non-blocking
+  `AudioTrack` writes so a full audio buffer never stalls video pacing.
+- **Stills in Rust**: JPEG/PNG/WebP/GIF/BMP decode (and PNG/JPEG
+  encode for share/save-copy and the on-disk thumbnail cache) go
+  through the in-house `oc-image` crate via `ImageNative` JNI — see
+  `tests/image.ps1` (21 oracle checks vs FFmpeg, bit-exact for the
+  lossless formats).
 - **Info sheet**: filename, date, file size, shown vs original
   dimensions, alpha/downscale flags, format note, orientation note,
   framework `ExifInterface` basics (date, camera make/model,
@@ -54,6 +84,19 @@ in its own MediaStore-backed library.
   slider) via the share-cache provider; save copy to
   `Pictures/OpenCodecs` (MediaStore on API 29+, legacy path on
   26–28); set wallpaper; slideshow (3 s advance in the viewer).
+- **Edge-to-edge with transparent system bars**: the app draws behind
+  the status and navigation bars from first frame on API 26+
+  (`Ui.edgeToEdge`: `setDecorFitsSystemWindows(false)` on API 30+,
+  transparent `statusBarColor`/`navigationBarColor`, contrast
+  enforcement off, short-edges cutout mode), so the system icons sit
+  over the app background. Status/navigation icon tint follows the
+  theme (`Ui.systemBarIcons`); the dark viewer clears light icons.
+- **Immersive viewer full screen**: tapping a photo or video in the
+  viewer hides the app chrome AND the system status/navigation bars
+  (API 30+ `WindowInsetsController` with transient-bars-by-swipe;
+  legacy immersive-sticky flags below 30). A second tap restores both;
+  `onResume`/`onWindowFocusChanged` re-apply the state after dialogs
+  or transient swipes.
 - Follows the system light/dark setting (light `values/` theme,
   dark `values-night/` theme; viewer/photo canvas stays black).
 - Accessibility: content descriptions on tabs, cells, controls and
@@ -77,27 +120,33 @@ org.opencodecs.ocphotos
 │                      delete, share/save/wallpaper/slideshow
 ├── PhotoRepository    MediaStore query merged with SAF recents,
 │                      favorites persistence, URI resolution, delete
-├── ImageDecoder       format dispatch: HEIC/HEIF/AVIF → oc-heif JNI
-│                      (capped); JPEG/PNG/WebP/GIF → BitmapFactory
-│                      (inSampleSize + EXIF rotation); EXIF basics
-├── ThumbLoader        3-worker pool + LruCache; tag-based cancel on
-│                      cell recycle; HEIC thumbs try
-│                      ContentResolver.loadThumbnail (API 29+,
-│                      platform cache) and fall back to our decoder
-│                      at a 256 px cap
+├── ImageDecoder       format dispatch: HEIC/HEIF/AVIF → oc-heif JNI;
+│                      JPEG/PNG/WebP/GIF/BMP → oc-image JNI (both
+│                      capped, EXIF rotation for the latter); video
+│                      thumbs + durations via oc-player; EXIF basics
+├── ThumbLoader        3-worker pool + LruCache + on-disk PNG cache
+│                      (oc-image encode/decode); tag-based cancel on
+│                      cell recycle; thumbs decode in Rust at a
+│                      256 px cap
 ├── HeicNative         JNI bridge → Bitmap + metadata, named errors
+├── ImageNative        JNI bridge → oc-image decode/encode (PNG/JPEG)
+├── PlaybackNative     JNI bridge → oc-player handle, packed info /
+│                      video (RGBA/NV12/P010) / audio (PCM16) packets
+├── RustVideoView      video page: decode thread, PTS pacing,
+│                      SurfaceView blit, AudioTrack, seek bar
 ├── ZoomableImageView  pinch/pan/fling, double-tap cycle, single-tap
 └── ShareCacheProvider serves shared PNG/JPEG from cache/shared
 ```
 
 Thumbnail honesty: HEIC thumbnails are the expensive path — oc-heif
-has no partial decode, so a fallback HEIC thumbnail is a full HEVC
-decode downscaled to 256 px in Rust. That is bounded by the
-3-worker pool, the LRU cache, and (where available) the platform
-`loadThumbnail` cache; the grid shows placeholders meanwhile and
-never decodes on the main thread. Full-size viewer pages decode the
-current photo at the 4096 cap and neighbours at 512 px until they
-become current.
+has no partial decode, so a HEIC thumbnail is a full HEVC
+decode downscaled to 256 px in Rust (there is no platform
+`loadThumbnail` cache anymore). That is bounded by the
+3-worker pool, the LRU cache, and the on-disk PNG thumbnail cache
+(our own `oc-image` encoder/decoder); the grid shows placeholders
+meanwhile and never decodes on the main thread. Full-size viewer
+pages decode the current photo at the 4096 cap and neighbours at
+512 px until they become current.
 
 ## Layout
 
@@ -118,6 +167,10 @@ android/
 │   │                          downscale-capped decode + box downscale,
 │   │                          v2 packed header, host tests
 │   ├── src/jni.rs             hand-rolled JNI glue (raw JNIEnv pointers)
+│   ├── src/playback.rs        oc-player handle + packed info/video/
+│                              audio wire formats, host tests
+│   ├── src/image.rs           oc-image decode (capped) + PNG/JPEG
+│                              encode behind the same v2 buffer, tests
 │   └── tests/fixtures/tiny.heic   generated 64×48 HEIC still (test fixture)
 └── app/                       Gradle Android app module
     ├── build.gradle.kts       namespace org.opencodecs.ocphotos,
@@ -132,9 +185,12 @@ android/
             ├── GalleryActivity.kt     library/tabs/albums/search/selection
             ├── ViewerActivity.kt      swipe pager viewer + PagerLayout
             ├── PhotoRepository.kt     MediaStore + imports + favorites
-            ├── ImageDecoder.kt        HEIC-JNI / BitmapFactory dispatch
-            ├── ThumbLoader.kt         async thumbnails (pool + LRU)
+            ├── ImageDecoder.kt        HEIC/oc-image/oc-player dispatch
+            ├── ThumbLoader.kt         async thumbnails (pool + LRU + disk)
             ├── HeicNative.kt          JNI bridge → Bitmap, named errors
+            ├── ImageNative.kt         oc-image JNI: stills decode/encode
+            ├── PlaybackNative.kt      oc-player JNI: open/info/frames/audio
+            ├── RustVideoView.kt       video page: pacing, SurfaceView, PCM
             ├── ZoomableImageView.kt   pinch/pan/fling, double-tap, tap
             └── ShareCacheProvider.kt  serves shared PNG/JPEG from cache/shared
 ```
@@ -143,10 +199,10 @@ The Rust crate is **excluded from the root Cargo workspace**
 (`exclude = ["android/oc-heic-jni"]` in the repository-root
 `Cargo.toml`) and carries its own empty `[workspace]` table, so it
 builds standalone for Android ABIs without disturbing the desktop
-`cargo build`. Its only dependency is the path dependency on
-`crates/oc-heif` — “zero-dependency” means zero *external*
-(crates.io) crates; the in-repo codec crates come along via the path
-dependency.
+`cargo build`. Its dependencies are path dependencies on the in-repo
+crates `crates/oc-heif`, `crates/oc-image` and `crates/oc-player`
+(plus their transitive in-repo deps) — “zero-dependency” means zero
+*external* (crates.io) crates.
 
 ### How decoding reaches the screen
 
@@ -160,11 +216,15 @@ dependency.
    BE u32, original width/height BE u32, has-alpha byte, downscaled
    byte) in front of the RGBA plane; Kotlin validates the length and
    copies the plane into an `ARGB_8888` `Bitmap`.
-   JPEG/PNG/WebP/GIF take the framework path instead: a
-   `BitmapFactory` bounds pass picks an `inSampleSize` for the cap,
-   then EXIF orientation is applied (HEIC orientation is already
+   JPEG/PNG/WebP/GIF/BMP take the same-shaped path through
+   `ImageNative.decode(bytes, maxDim)` → `oc_image::decode` in
+   `crates/oc-image`, box-downscaled in Rust to the same cap, then
+   EXIF orientation is applied (HEIC orientation is already
    applied by oc-heif and never re-applied). MIME is sniffed from
-   the resolver type, falling back to the file extension.
+   the resolver type, falling back to the file extension. Video
+   thumbnails and durations come from `oc-player` via
+   `PlaybackNative` (first frame / container info), never from a
+   platform retriever.
 4. Failures throw `IllegalArgumentException` with a named message —
    `HEIC_UNSUPPORTED[brotli]: …`, `…[uncC-block]`, `…[mini-hdr]`,
    `…[msf1-sequence]`, `…[icc]`, `…[unsupported-feature]`, or
@@ -335,14 +395,23 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 
 | Check | Where | Command / result |
 |---|---|---|
-| `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → 6 passed |
-| JNI core decode, downscale, classify, v2 packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 9 passed |
-| JNI crate type-checks for Android ARM64 | host | `cargo check --target aarch64-linux-android --release` → ok |
+| `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
+| JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
+| `oc-image` still codecs vs FFmpeg oracles (PNG/JPEG/GIF/BMP/WebP decode + PNG/JPEG encode round-trips) | host | `tests/image.ps1` → 21 passed, 0 failed |
+| Playback packing (info/video/audio) + `oc-player` host oracle | host | same crate tests + `tests/playback.ps1` → all checks passed (byte-exact video vs FFmpeg, audio ≤1e-4, timings ≤1 µs) |
+| JNI crate type-checks for Android ARM64 + x86_64 | host | `cargo check --target aarch64-linux-android --release` (and x86_64) → ok |
 | `.so` link for arm64-v8a + x86_64 | this machine (NDK 27.2.12479018) | `cargo ndk … build --release` → ok |
 | Gradle wrapper generation (8.9) | this machine | `gradle wrapper --gradle-version 8.9` → ok, jar/scripts committed |
 | Debug APK build + `.so` packaging | this machine | `./gradlew assembleDebug` → `BUILD SUCCESSFUL`; `aapt2 dump badging`: label `OC Photos`, package `org.opencodecs.ocphotos`, launcher `GalleryActivity`; both `.so` files in the APK |
-| Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 4,655,476 bytes) |
+| Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 7,974,304 bytes) |
+| Rust video playback on device | MuMu emulator (Android 12, x86_64) | 640×480 H.264 MP4 pages play in `RustVideoView` with the bottom scrubber + filmstrip advancing (screenshots); 1080p clip plays all frames (~90 ms/frame, CPU-bound on the emulator); 90°/270° `tkhd`-rotated clips render upright (frame + thumbnail) |
+| Rust video playback on real phone | Samsung SM-A505F (Android 11, arm64-v8a, 1080×2340) | debug APK installed; 5 pushed MP4s (H.264 480p/720p/1080p, HEVC 1080p 8-bit, H.264+AAC) play in `RustVideoView` with the bottom scrubber row (play/pause, seek bar, right-aligned elapsed/total time) visible (screenshots); same APK also installed on the device after adding rotation support; latest debug APK (rotation + in-place gallery pinch density) installed and opened on the unlocked device (`real_gal_base.png`); two-finger injection is not possible there without root, so pinch feel remains a manual phone check |
+| `oc-player` rotation | host | `ocplayback --rgba` on FFmpeg `-display_rotation 90/180/270` remuxes matches the expected clockwise rotation pixel-exactly and the orientation of FFmpeg's auto-rotated output; unit tests cover the `tkhd` matrix and RGBA rotation mapping |
+| `oc-image` stills on device | MuMu emulator | viewer pages for JPEG, PNG (incl. alpha/palette), WebP (lossy + lossless-alpha), GIF, BMP, progressive JPEG and grayscale JPEG all render, with filmstrip thumbnails generated by `oc-image` |
 | On-device/emulator runtime | this machine (MuMu emulator, Android 12 / API 32, x86_64) | installed and exercised end to end: Library (all segments), Collections, album drill-down, search, selection mode, viewer, info panel, dark mode; no crashes in `logcat -s AndroidRuntime:E` |
+| Gallery pinch-to-zoom density | this machine (MuMu emulator, synthetic two-finger `sendevent` injection) | grid zooms in place: 3→2 columns on spread (`final_pinch_out.png`), 2→3→4 columns on repeated pinch-in (`final_pinch_in_4cols.png`), and 4→2 in a drilled collection (`final_recents_pinch_out.png`); every visible tile resizes uniformly, the first visible photo stays anchored, and selection mode is never entered during the pinch |
+| Edge-to-edge + transparent system bars | real Samsung SM-A505F (Android 11, light theme) and MuMu (Android 12, dark theme) | Gallery draws under the status bar (dark icons over the white app background; nav icons on a transparent bar) on the phone (`real3_gallery.png`), and white icons over the dark background on MuMu (`dbg_gallery.png`); `Ui.edgeToEdge` + XML themes carry the transparent bar colours |
+| Viewer tap → full screen (chrome + system bars) | real Samsung SM-A505F and MuMu | one tap on a video page hides the app top/bottom chrome and the status + navigation bars (`real5_video_full.png`, `dbg2_video_full.png`); a second tap restores both (`real6_video_restored.png`, `dbg2_video_restored.png`); the same tap-toggle works on a photo page (`real8_photo_chrome.png` → `real9_photo_full.png`); touch listener sits on the `RustVideoView` container so the SurfaceView cannot swallow the tap |
 
 The `tiny.heic` fixture (64×48, generated from a colour test pattern
 HEVC still wrapped as HEIF) is committed so the host test decodes a
@@ -351,13 +420,16 @@ available via `tests/corpus.ps1` downloads for manual checks.
 
 ## Known gaps / next steps
 
-- **On-device/emulator smoke test still outstanding**: install the
-  APK and check the library (MediaStore permission grant/deny,
+- **On-device smoke test still outstanding (partial)**: the viewer
+  stills/video pass above was done on the MuMu emulator via pushed
+  files + `--esal URIS` intents. Still to check on a real device:
+  the library (MediaStore permission grant/deny,
   Pictures/DCIM/Download contents, grid scrolling with hundreds of
   photos, pinch-density feel), Years/Months/All navigation, albums
   and search, selection mode, viewer pager + swipe-down-dismiss
   gesture arbitration vs pinch/pan, double-tap, tap-chrome, info
-  sheet EXIF, favorite persistence, PNG/JPEG share round-trip,
+  sheet EXIF, favorite persistence, PNG/JPEG share round-trip
+  (encoder is host-verified; the chooser round-trip is not),
   MediaStore save + delete confirmation flow, wallpaper, slideshow,
   SAF import + recents reopen, process-death restore, portrait HEIC
   `irot` photos (no double-rotate), and the extension-only fallback
@@ -365,13 +437,11 @@ available via `tests/corpus.ps1` downloads for manual checks.
   `<data>` docs — `.*` is any sequence and `\\.` a literal period
   in GLOB mode — but content-URI paths vary by provider and matching
   is case-sensitive).
-- No emulator was installed on the build machine (no
-  `emulator`/system-image packages), so headless emulator boot was
-  not attempted; a device or emulator run is the remaining gap.
-- HEIC grid thumbnails on devices without a platform thumbnail
-  cache fall back to full oc-heif decodes (bounded pool + LRU, see
-  “Architecture / thumbnail strategy”); a persistent on-disk
-  thumbnail cache is future work if large libraries scroll slowly.
+- HEIC grid thumbnails are full oc-heif decodes downscaled in Rust
+  (bounded pool + LRU + on-disk PNG cache, see
+  “Architecture / thumbnail strategy”); if large libraries scroll
+  slowly on a real device, a partial/sample-size HEVC decode would
+  be the next optimisation.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not
   exist (by design — everything is on-device); in-viewer rotate is
   future work if wanted.
@@ -382,3 +452,12 @@ available via `tests/corpus.ps1` downloads for manual checks.
   work (no oc-heif error currently names ICC — see the classifier).
 - Source chroma/bit depth are not exposed by oc-heif's RGBA API, so
   the info panel reports the 8-bit RGBA output honestly instead.
+- Rust video playback (`RustVideoView`) is verified on the MuMu
+  emulator and on a real SM-A505F for H.264/HEVC MP4 (silent and with
+  AAC audio, rotated and unrotated); long-video seeking, non-MP4
+  containers on device, and real-device audio output still deserve a
+  pass. The player also reads
+  the whole file into memory (`open_path` exists for real filesystem
+  paths, but MediaStore/SAF URIs go through bytes), RGBA frames are
+  capped at 1920 px, and audio layouts other than mono/stereo/5.1/7.1
+  play silently instead of being downmixed.

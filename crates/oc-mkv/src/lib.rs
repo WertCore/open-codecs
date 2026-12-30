@@ -105,6 +105,10 @@ pub struct Sample<'a> {
     /// The block's Discardable flag was set: the frame is not needed
     /// to decode any other frame and may be dropped by consumers.
     pub discardable: bool,
+    /// BlockGroup DiscardPadding in nanoseconds: positive values are
+    /// silent samples added at the end of the block (gapless trimming),
+    /// negative values are samples to drop at its start.
+    pub discard_padding_ns: i64,
 }
 
 /// One Cues entry: a keyframe-ish position for seeking.
@@ -169,6 +173,7 @@ const ID_SIMPLE_BLOCK: u32 = 0xA3;
 const ID_BLOCK_GROUP: u32 = 0xA0;
 const ID_BLOCK: u32 = 0xA1;
 const ID_BLOCK_DURATION: u32 = 0x9B;
+const ID_DISCARD_PADDING: u32 = 0x75A2;
 const ID_CUES: u32 = 0x1C53_BB6B;
 const ID_CUE_POINT: u32 = 0xBB;
 const ID_CUE_TIME: u32 = 0xB3;
@@ -254,6 +259,24 @@ fn elem_uint(data: &[u8], e: &Elem) -> u64 {
         v = (v << 8) | b as u64;
     }
     v
+}
+
+/// Reads a big-endian signed integer element (two's complement).
+fn elem_int(data: &[u8], e: &Elem) -> i64 {
+    let bytes = &data[e.start..e.end.min(data.len())];
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut value = 0u64;
+    for &b in bytes {
+        value = (value << 8) | b as u64;
+    }
+    let bits = bytes.len().min(8) * 8;
+    if bits < 64 && (value >> (bits - 1)) & 1 != 0 {
+        (value | (!0u64 << bits)) as i64
+    } else {
+        value as i64
+    }
 }
 
 fn elem_float(data: &[u8], e: &Elem) -> f64 {
@@ -671,11 +694,12 @@ fn parse_cluster<'a>(
             }
             ID_SIMPLE_BLOCK => {
                 let payload = &data[child.start..child.end.min(data.len())];
-                parse_block(payload, cluster_units, None, track_base, movie);
+                parse_block(payload, cluster_units, None, 0, track_base, movie);
             }
             ID_BLOCK_GROUP => {
                 let mut block: Option<&'a [u8]> = None;
                 let mut duration_ns: Option<u64> = None;
+                let mut discard_padding_ns: i64 = 0;
                 let mut p = skip_crc(data, child.start, child.end)?;
                 while let Some(f) = read_element(data, p, child.end)? {
                     match f.id {
@@ -689,6 +713,9 @@ fn parse_cluster<'a>(
                                         .saturating_mul(movie.timestamp_scale_ns),
                                 );
                         }
+                        ID_DISCARD_PADDING => {
+                            discard_padding_ns = elem_int(data, &f);
+                        }
                         _ => {}
                     }
                     p = f.end;
@@ -697,7 +724,14 @@ fn parse_cluster<'a>(
                     }
                 }
                 if let Some(payload) = block {
-                    parse_block(payload, cluster_units, duration_ns, track_base, movie);
+                    parse_block(
+                        payload,
+                        cluster_units,
+                        duration_ns,
+                        discard_padding_ns,
+                        track_base,
+                        movie,
+                    );
                 }
             }
             _ => {}
@@ -716,6 +750,7 @@ fn parse_block<'a>(
     payload: &'a [u8],
     cluster_units: i64,
     duration_ns: Option<u64>,
+    discard_padding_ns: i64,
     track_base: usize,
     movie: &mut Movie<'a>,
 ) {
@@ -848,6 +883,17 @@ fn parse_block<'a>(
         if cursor + size > payload.len() {
             return;
         }
+        // Positive DiscardPadding trims the end of the block (the last
+        // lace frame), negative padding trims the start (the first frame).
+        let padding = if frame_sizes.len() == 1 {
+            discard_padding_ns
+        } else if i + 1 == frame_sizes.len() && discard_padding_ns > 0 {
+            discard_padding_ns
+        } else if i == 0 && discard_padding_ns < 0 {
+            discard_padding_ns
+        } else {
+            0
+        };
         movie.samples.push(Sample {
             track: track_idx,
             track_number,
@@ -856,6 +902,7 @@ fn parse_block<'a>(
             duration_ns: if i == 0 { duration_ns } else { None },
             keyframe,
             discardable,
+            discard_padding_ns: padding,
         });
         cursor += size;
     }

@@ -3,15 +3,15 @@
 # reject still-pending features by name (named Unsupported error) rather
 # than silently misdecode them.
 #
-# Accepted subset (measured): CAVLC, 4:2:0 8-bit, P-skip macroblocks,
-# Intra16 prediction (including DC residual), intra NxN (Intra_4x4 and
-# Intra_8x8), 8x8 luma transform (CAVLC residual and inter 8x8), P/B-slices
-# with residual data, B slices (direct spatial/temporal, default/implicit/
-# explicit bipred, weighted P-skip), Baseline / Main / High SPS parsing,
-# POC types 0 and 2, deblocking.
+# Accepted subset (measured): CAVLC and CABAC, 4:2:0 8-bit, P-skip
+# macroblocks, Intra16 prediction (including DC residual), intra NxN
+# (Intra_4x4 and Intra_8x8), 8x8 luma transform (CAVLC/CABAC residual and
+# inter 8x8), P/B-slices with residual data, B slices (direct spatial/
+# temporal, default/implicit/explicit bipred, weighted P-skip), Baseline /
+# Main / High SPS parsing, POC types 0 and 2, deblocking.
 #
-# Rejected by name: CABAC, interlaced, FMO, SP/SI slices, poc-type-1,
-# non-4:2:0 chroma, bit depth != 8.
+# Rejected by name: interlaced, FMO, SP/SI slices, poc-type-1, non-4:2:0
+# chroma, bit depth != 8.
 #
 # Bit-exact vs FFmpeg oracles required.
 $ErrorActionPreference = 'Continue'
@@ -314,13 +314,57 @@ if ($LASTEXITCODE -ne 0) {
     else                             { $fail++; Write-Output ('FAIL reject-nonskip-p :: {0}' -f $same) }
 }
 
-# --- Rejection cases (named Unsupported, never silent misdecode) ---
+# --- CABAC exact-oracle cases ---
 
-# CABAC: High profile defaults to CABAC entropy coding, rejected by name.
-Test-Reject 'reject_cabac' (
-    "-hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=64x64:rate=5' -frames:v 2 -pix_fmt yuv420p " +
-    "-c:v libx264 -profile:v high -f h264 " + (Join-Path $mk 'reject_cabac.264')
-) 'CABAC entropy coding'
+# CABAC P-skip: Main profile static sequence (IDR + P-skip macroblocks).
+Test-Exact 'cabac_p_static' (
+    "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 5 " +
+    "-c:v libx264 -profile:v main -x264-params cabac=1:bframes=0 -f h264 %ANN%"
+) 64 64 5 128 128 128 64 64 5
+
+# CABAC 4x4 residual: non-skip P macroblocks with luma/chroma residual.
+Test-ExactRaw 'cabac_p_residual' $rawScene (
+    "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 2 " +
+    "-c:v libx264 -profile:v high -x264-params cabac=1:bframes=0:8x8dct=0 -f h264 %ANN%"
+) 64 64 2
+
+# CABAC B slices: direct/implicit bipred and residual with P frames.
+Test-ExactRaw 'cabac_b_ramp' $rawRb (
+    "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 6 " +
+    "-c:v libx264 -profile:v main -x264-params cabac=1:bframes=2:scenecut=0:ref=1:me=dia -f h264 %ANN%"
+) 64 64 6
+
+# CABAC Intra_4x4 modes and 4x4 residual (noise frame, 8x8 transform disabled).
+$rawCab4 = Join-Path $mk 'cavlc_8x8_noise.yuv'
+Test-ExactRaw 'cabac_i_4x4' $rawCab4 (
+    "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 1 " +
+    "-c:v libx264 -profile:v high -x264-params cabac=1:bframes=0:8x8dct=0:scenecut=0:ref=1 -f h264 %ANN%"
+) 64 64 1
+
+# CABAC 8x8 luma transform: I (Intra_8x8 + CAT5 residual), P and B streams
+# over the four residual patterns.
+foreach ($kind in @('checker8', 'diag', 'grad', 'noise')) {
+    $rawCab8 = Join-Path $mk ("cavlc_8x8_$kind.yuv")
+    Test-ExactRaw "cabac_8x8_${kind}_i" $rawCab8 (
+        "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 1 " +
+        "-c:v libx264 -profile:v high -x264-params cabac=1:bframes=0:8x8dct=1:scenecut=0:ref=1 -f h264 %ANN%"
+    ) 64 64 1
+    Test-ExactRaw "cabac_8x8_${kind}_p" $rawCab8 (
+        "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 4 " +
+        "-c:v libx264 -profile:v high -x264-params cabac=1:bframes=0:8x8dct=1:scenecut=0:ref=1 -f h264 %ANN%"
+    ) 64 64 4
+    Test-ExactRaw "cabac_8x8_${kind}_b" $rawCab8 (
+        "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 4 " +
+        "-c:v libx264 -profile:v high -x264-params cabac=1:bframes=2:8x8dct=1:scenecut=0:ref=1:me=dia -f h264 %ANN%"
+    ) 64 64 4
+}
+
+# Multi-frame CABAC with an IDR at every picture (repeated SPS/PPS and IDR
+# slices with the same frame_num/POC but distinct idr_pic_id).
+Test-Exact 'cabac_multi_idr' (
+    "-hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 64x64 -r 5 -i %RAW% -frames:v 4 " +
+    "-c:v libx264 -profile:v high -x264-params cabac=1:bframes=0:keyint=1:scenecut=0 -f h264 %ANN%"
+) 64 64 4 128 128 128 64 64 4
 
 Write-Output ("avc: {0} passed, {1} failed" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }

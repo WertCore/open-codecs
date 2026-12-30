@@ -104,6 +104,10 @@
     <string name="unsupported_feature">Unsupported HEIF feature.</string>
     <string name="invalid_file">This file is not a supported image.</string>
     <string name="native_missing">The native HEIC decoder library is missing from this build.</string>
+    <string name="video_play">Play video</string>
+    <string name="video_pause">Pause video</string>
+    <string name="video_seek">Seek</string>
+    <string name="video_description">Video</string>
     <string name="decode_failed">Could not decode this image.</string>
     <string name="out_of_memory">Out of memory decoding this image. It may be too large for this device.</string>
     <string name="dimensions">%1$d x %2$d</string>

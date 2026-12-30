@@ -28,3 +28,6 @@ path = "src/lib.rs"
 
 [dependencies]
 oc-heif = { path = "../../crates/oc-heif" }
+oc-image = { path = "../../crates/oc-image" }
+oc-player = { path = "../../crates/oc-player" }
+oc-media = { path = "../../crates/oc-media" }

@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 
 /**
  * Shared iPhone-Photos-style palette and small view helpers.
@@ -110,12 +111,37 @@ object Ui {
         if (isNight(context)) 0xFF48484A.toInt() else Color.WHITE
 
     /**
-     * targetSdk 35 enforces edge-to-edge on Android 15+: draw behind the
-     * system bars and pad the content back with the real insets (review
-     * finding #8).  Layouts call [padForBars] on their root.
+     * Draws the app background edge to edge behind translucent/transparent
+     * system bars (the status bar with network/battery icons and the bottom
+     * navigation bar), then pads content back with the real insets via
+     * [padForBars].  Works on API 26+ (targetSdk 35 enforces this on 15+).
      */
     fun edgeToEdge(activity: Activity) {
-        activity.window.setDecorFitsSystemWindows(false)
+        val window = activity.window
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 29) {
+            // Do not paint an opaque scrim behind the transparent bars.
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
     }
 
     /** Pads [view] by the status/navigation bar insets once they arrive. */
@@ -169,8 +195,48 @@ object Ui {
             val flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-            activity.window.decorView.systemUiVisibility = if (darkBackground) flags else
-                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            val hidden = activity.window.decorView.systemUiVisibility and
+                (View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
+            activity.window.decorView.systemUiVisibility = if (darkBackground) flags or hidden else
+                flags or hidden or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+    }
+
+    /**
+     * Shows or hides every system bar (status bar + navigation bar) for an
+     * immersive full-screen media view.  Hidden bars return transiently on
+     * an edge swipe and auto-hide again; [systemBarIcons] should be called
+     * after showing them so icon contrast matches the canvas.
+     */
+    fun setSystemBarsHidden(activity: Activity, hidden: Boolean, darkBackground: Boolean = true) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val controller = runCatching { activity.window.insetsController }.getOrNull() ?: return
+            if (hidden) {
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsets.Type.systemBars())
+            } else {
+                controller.show(WindowInsets.Type.systemBars())
+                systemBarIcons(activity, darkBackground)
+            }
+            return
+        }
+        val decor = activity.window.decorView
+        val base = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        @Suppress("DEPRECATION")
+        decor.systemUiVisibility = if (hidden) {
+            base or View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        } else if (darkBackground) {
+            base
+        } else {
+            base or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }
     }
 }
@@ -211,6 +277,7 @@ object Glyphs {
     const val CROP = 16
     const val ROTATE_LEFT = 17
     const val FLIP = 18
+    const val PAUSE = 19
 
     fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
         val w = canvas.width.toFloat()
@@ -367,6 +434,10 @@ object Glyphs {
                 }
                 canvas.drawPath(path, paint)
             }
+            PAUSE -> {
+                canvas.drawRect(x(0.30f), y(0.22f), x(0.46f), y(0.78f), paint)
+                canvas.drawRect(x(0.54f), y(0.22f), x(0.70f), y(0.78f), paint)
+            }
             EDIT -> {
                 // Adjustments sliders (the iOS Photos edit symbol).
                 val stroke = android.graphics.Paint(paint).apply {
@@ -469,7 +540,12 @@ object Glyphs {
 }
 
 /** A small icon view drawing one of the [Glyphs] paths. */
-class GlyphView(context: android.content.Context, private val which: Int) : View(context) {
+class GlyphView(context: android.content.Context, which: Int) : View(context) {
+    var which: Int = which
+        set(value) {
+            field = value
+            invalidate()
+        }
     var color: Int = 0
         set(value) {
             field = value

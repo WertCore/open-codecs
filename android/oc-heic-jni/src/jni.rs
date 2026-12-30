@@ -14,6 +14,7 @@
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 
+use crate::playback::{PlaybackHandle, FORMAT_P010, FORMAT_RGBA};
 use crate::{decode_heif_capped, pack, DEFAULT_MAX_DIM};
 
 /// Opaque JNI environment handle; only the vtable pointer is read.
@@ -38,6 +39,10 @@ const IDX_SET_BYTE_ARRAY_REGION: usize = 208;
 /// (`JNINativeInterface_` entries counted from the 4 reserved slots:
 /// `ExceptionCheck` is entry 228, `ExceptionClear` entry 17).
 const IDX_EXCEPTION_CHECK: usize = 228;
+/// `GetStringUTFChars` / `ReleaseStringUTFChars` (entries 169/170,
+/// verified the same way; used only for the playback `openPath` entry).
+const IDX_GET_STRING_UTF_CHARS: usize = 169;
+const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
 
 type FnFindClass = unsafe extern "system" fn(*mut JNIEnv, *const c_char) -> JObject;
 type FnThrowNew =
@@ -56,6 +61,10 @@ type FnSetByteArrayRegion = unsafe extern "system" fn(
 );
 type FnExceptionCheck = unsafe extern "system" fn(*mut JNIEnv) -> u8;
 type FnExceptionClear = unsafe extern "system" fn(*mut JNIEnv);
+type FnGetStringUtfChars =
+    unsafe extern "system" fn(*mut JNIEnv, JObject, *mut u8) -> *const c_char;
+type FnReleaseStringUtfChars =
+    unsafe extern "system" fn(*mut JNIEnv, JObject, *const c_char);
 
 /// Load one vtable slot as the requested function-pointer type.
 unsafe fn slot<T>(env: *mut JNIEnv, index: usize) -> T {
@@ -211,5 +220,449 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_version(
     let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
     let text = CString::new(concat!("oc-heic-jni ", env!("CARGO_PKG_VERSION")))
         .unwrap_or_else(|_| CString::new("oc-heic-jni").unwrap());
+    unsafe { new_string_utf(env, text.as_ptr()) }
+}
+
+// ---------------------------------------------------------------------
+// Playback: org.opencodecs.ocphotos.PlaybackNative
+//
+// The handle is a `Box<PlaybackHandle>` handed to Kotlin as a jlong
+// and returned on every call; `close` drops it.  Packing layouts live
+// in `crate::playback`.  `nextVideo`/`nextAudio` return null at end
+// of stream; failures throw IllegalArgumentException with a
+// `PLAYBACK_INVALID: ...` message and return null/0.
+
+/// Copy a Java byte array into a Vec; throws on null/unreadable input.
+unsafe fn read_byte_array(env: *mut JNIEnv, input: JArray) -> Option<Vec<u8>> {
+    if input.is_null() {
+        unsafe { throw_illegal_argument(env, "PLAYBACK_INVALID: null input") };
+        return None;
+    }
+    let get_array_length: FnGetArrayLength = unsafe { slot(env, IDX_GET_ARRAY_LENGTH) };
+    let length = unsafe { get_array_length(env, input) };
+    if length < 0 {
+        unsafe { throw_illegal_argument(env, "PLAYBACK_INVALID: unreadable input array") };
+        return None;
+    }
+    let mut bytes = vec![0u8; length as usize];
+    if length > 0 {
+        let get_region: FnGetByteArrayRegion = unsafe { slot(env, IDX_GET_BYTE_ARRAY_REGION) };
+        unsafe { get_region(env, input, 0, length, bytes.as_mut_ptr()) };
+        if unsafe { exception_pending(env) } {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+/// Copy a Java string (modified UTF-8) into a Rust String.
+unsafe fn read_java_string(env: *mut JNIEnv, input: JObject) -> Option<String> {
+    if input.is_null() {
+        unsafe { throw_illegal_argument(env, "PLAYBACK_INVALID: null path") };
+        return None;
+    }
+    let get_chars: FnGetStringUtfChars = unsafe { slot(env, IDX_GET_STRING_UTF_CHARS) };
+    let release: FnReleaseStringUtfChars = unsafe { slot(env, IDX_RELEASE_STRING_UTF_CHARS) };
+    let ptr = unsafe { get_chars(env, input, std::ptr::null_mut()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { release(env, input, ptr) };
+    Some(text)
+}
+
+/// Wrap Rust bytes in a Java byte array; null on failure.
+unsafe fn to_java_bytes(env: *mut JNIEnv, bytes: &[u8]) -> JArray {
+    let Ok(len) = std::os::raw::c_int::try_from(bytes.len()) else {
+        unsafe { throw_illegal_argument(env, "PLAYBACK_INVALID: frame is too large") };
+        return std::ptr::null_mut();
+    };
+    let new_byte_array: FnNewByteArray = unsafe { slot(env, IDX_NEW_BYTE_ARRAY) };
+    let out = unsafe { new_byte_array(env, len) };
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if len > 0 {
+        let set_region: FnSetByteArrayRegion = unsafe { slot(env, IDX_SET_BYTE_ARRAY_REGION) };
+        unsafe { set_region(env, out, 0, len, bytes.as_ptr()) };
+        if unsafe { exception_pending(env) } {
+            return std::ptr::null_mut();
+        }
+    }
+    out
+}
+
+/// Reborrow the boxed handle behind a jlong; null handle -> throw.
+unsafe fn handle_ref<'a>(env: *mut JNIEnv, handle: i64) -> Option<&'a PlaybackHandle> {
+    if handle == 0 {
+        unsafe { throw_illegal_argument(env, "PLAYBACK_INVALID: closed player handle") };
+        return None;
+    }
+    Some(unsafe { &*(handle as *const PlaybackHandle) })
+}
+
+fn playback_error(env: *mut JNIEnv, message: &str) {
+    let mut text = String::from("PLAYBACK_INVALID: ");
+    text.push_str(message);
+    unsafe { throw_illegal_argument(env, &text) };
+}
+
+/// Kotlin: `PlaybackNative.open(ByteArray): Long`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_open(
+    env: *mut JNIEnv,
+    _this: JObject,
+    input: JArray,
+) -> i64 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { read_byte_array(env, input) }) else {
+        return 0;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        PlaybackHandle::open_bytes(bytes)
+    }));
+    match result {
+        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)) as i64,
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            0
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            0
+        }
+    }
+}
+
+/// Kotlin: `PlaybackNative.openPath(String): Long`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_openPath(
+    env: *mut JNIEnv,
+    _this: JObject,
+    input: JObject,
+) -> i64 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(path) = (unsafe { read_java_string(env, input) }) else {
+        return 0;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        PlaybackHandle::open_path(&path)
+    }));
+    match result {
+        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)) as i64,
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            0
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            0
+        }
+    }
+}
+
+/// Kotlin: `PlaybackNative.info(Long): ByteArray`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_info(
+    env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+        return std::ptr::null_mut();
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.info_packed()));
+    match result {
+        Ok(Ok(packed)) => unsafe { to_java_bytes(env, &packed) },
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Kotlin: `PlaybackNative.nextVideo(Long, Int, Int): ByteArray?`
+///
+/// `format`: 0 = RGBA (box-downscaled to `maxDim` longest edge,
+/// 0 = no cap), 1 = NV12, 2 = P010 (planar formats ignore `maxDim`).
+/// Returns null at end of stream.
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextVideo(
+    env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+    format: std::os::raw::c_int,
+    max_dim: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+        return std::ptr::null_mut();
+    };
+    let format = match format {
+        1 => 1,
+        2 => FORMAT_P010,
+        _ => FORMAT_RGBA,
+    };
+    let cap = if max_dim > 0 { max_dim as u32 } else { 0 };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.next_video_packed(format, cap)
+    }));
+    match result {
+        Ok(Ok(Some(packed))) => unsafe { to_java_bytes(env, &packed) },
+        Ok(Ok(None)) => std::ptr::null_mut(),
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Kotlin: `PlaybackNative.nextAudio(Long, Int): ByteArray?`
+///
+/// Returns null at end of stream.
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextAudio(
+    env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+    max_frames: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+        return std::ptr::null_mut();
+    };
+    let want = if max_frames > 0 { max_frames as usize } else { 1 };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.next_audio_packed(want)
+    }));
+    match result {
+        Ok(Ok(Some(packed))) => unsafe { to_java_bytes(env, &packed) },
+        Ok(Ok(None)) => std::ptr::null_mut(),
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Kotlin: `PlaybackNative.seek(Long, Long): Boolean`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_seek(
+    env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+    pts_ns: i64,
+) -> u8 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+        return 0;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.seek(pts_ns)
+    }));
+    match result {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            0
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            0
+        }
+    }
+}
+
+/// Kotlin: `PlaybackNative.close(Long)`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_close(
+    _env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+) {
+    if handle != 0 {
+        drop(unsafe { Box::from_raw(handle as *mut PlaybackHandle) });
+    }
+}
+
+/// Kotlin: `org.opencodecs.ocphotos.PlaybackNative.version(): String`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_version(
+    env: *mut JNIEnv,
+    _this: JObject,
+) -> JObject {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
+    let text = CString::new(concat!("oc-player-jni ", env!("CARGO_PKG_VERSION")))
+        .unwrap_or_else(|_| CString::new("oc-player-jni").unwrap());
+    unsafe { new_string_utf(env, text.as_ptr()) }
+}
+
+// ---------------------------------------------------------------------
+// Still images: org.opencodecs.ocphotos.ImageNative
+//
+// `decode` uses the same 19-byte v2 packed buffer as HeicNative.
+// `encodePng` / `encodeJpeg` take tightly packed RGBA plus width and
+// height and return the encoded file bytes.  Failures throw
+// IllegalArgumentException with an `IMAGE_INVALID: ...` message.
+
+/// Copy a Java byte array, throwing `IMAGE_INVALID` on null/unreadable input.
+unsafe fn read_image_bytes(env: *mut JNIEnv, input: JArray) -> Option<Vec<u8>> {
+    if input.is_null() {
+        unsafe { throw_illegal_argument(env, "IMAGE_INVALID: null input") };
+        return None;
+    }
+    let get_array_length: FnGetArrayLength = unsafe { slot(env, IDX_GET_ARRAY_LENGTH) };
+    let length = unsafe { get_array_length(env, input) };
+    if length < 0 {
+        unsafe { throw_illegal_argument(env, "IMAGE_INVALID: unreadable input array") };
+        return None;
+    }
+    let mut bytes = vec![0u8; length as usize];
+    if length > 0 {
+        let get_region: FnGetByteArrayRegion = unsafe { slot(env, IDX_GET_BYTE_ARRAY_REGION) };
+        unsafe { get_region(env, input, 0, length, bytes.as_mut_ptr()) };
+        if unsafe { exception_pending(env) } {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+/// Run an image operation that returns encoded/decoded bytes and wrap
+/// the result in a Java byte array.
+unsafe fn image_result_to_array<F>(env: *mut JNIEnv, op: F) -> JArray
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op));
+    match result {
+        Ok(Ok(bytes)) => unsafe { to_java_bytes(env, &bytes) },
+        Ok(Err(e)) => {
+            unsafe { throw_illegal_argument(env, &e) };
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            unsafe { throw_illegal_argument(env, "IMAGE_INVALID: decoder failed on corrupt input") };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Kotlin: `ImageNative.decode(ByteArray, Int): ByteArray`
+///
+/// Decodes PNG / JPEG / GIF / BMP / WebP (first frame) to the packed
+/// 19-byte v2 RGBA buffer, downscaled so the longest edge is at most
+/// `max_dim` (`0` = no cap).
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_decode(
+    env: *mut JNIEnv,
+    _this: JObject,
+    input: JArray,
+    max_dim: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(bytes) = (unsafe { read_image_bytes(env, input) }) else {
+        return std::ptr::null_mut();
+    };
+    let cap = if max_dim > 0 { max_dim as u32 } else { 0 };
+    unsafe {
+        image_result_to_array(env, || {
+            crate::image::decode_image_capped(&bytes, cap).map(|decoded| crate::pack(&decoded))
+        })
+    }
+}
+
+/// Kotlin: `ImageNative.encodePng(ByteArray, Int, Int): ByteArray`
+///
+/// Encodes packed RGBA (width * height * 4 bytes) as an RGBA PNG.
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodePng(
+    env: *mut JNIEnv,
+    _this: JObject,
+    rgba: JArray,
+    width: std::os::raw::c_int,
+    height: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(bytes) = (unsafe { read_image_bytes(env, rgba) }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        image_result_to_array(env, || crate::image::encode_png_rgba(width, height, &bytes))
+    }
+}
+
+/// Kotlin: `ImageNative.encodeJpeg(ByteArray, Int, Int, Int): ByteArray`
+///
+/// Encodes packed RGBA as a baseline 4:4:4 JPEG at `quality` (1..=100).
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodeJpeg(
+    env: *mut JNIEnv,
+    _this: JObject,
+    rgba: JArray,
+    width: std::os::raw::c_int,
+    height: std::os::raw::c_int,
+    quality: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(bytes) = (unsafe { read_image_bytes(env, rgba) }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        image_result_to_array(env, || {
+            crate::image::encode_jpeg_rgba(width, height, &bytes, quality)
+        })
+    }
+}
+
+/// Kotlin: `ImageNative.version(): String`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_version(
+    env: *mut JNIEnv,
+    _this: JObject,
+) -> JObject {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
+    let text = CString::new(concat!("oc-image-jni ", env!("CARGO_PKG_VERSION")))
+        .unwrap_or_else(|_| CString::new("oc-image-jni").unwrap());
     unsafe { new_string_utf(env, text.as_ptr()) }
 }

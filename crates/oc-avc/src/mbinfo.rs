@@ -63,6 +63,19 @@ pub struct MbInfo {
     /// Partition size code for deblocking neighbours:
     /// 0 = 16x16, 1 = 16x8, 2 = 8x16, 3 = NxN (sub-partitions), 4 = intra16, 5 = intraNxN
     pub part_mode: u8,
+    /// CABAC metadata for slice-level reconstruction.
+    pub mb_type_raw: u8,
+    pub slice_type: u8,
+    pub mb_qp_delta: i32,
+    pub cbp_luma_pattern: u8,
+    pub sub_mb_type: [u8; 4],
+    pub ref_idx: [[i8; 4]; 2],
+    pub mvd: [[[[i32; 2]; 4]; 4]; 2],
+    pub cbf_luma_dc: bool,
+    pub cbf_luma4: [bool; 16],
+    pub cbf_luma8: [bool; 4],
+    pub cbf_chroma_dc: [bool; 2],
+    pub cbf_chroma_ac: [[bool; 4]; 2],
 }
 
 impl Default for MbInfo {
@@ -90,6 +103,18 @@ impl Default for MbInfo {
             tc_chroma: [[0; 4]; 2],
             motion: [CellMotion::default(); 16],
             part_mode: 5,
+            mb_type_raw: 0,
+            slice_type: 2,
+            mb_qp_delta: 0,
+            cbp_luma_pattern: 0,
+            sub_mb_type: [0; 4],
+            ref_idx: [[-1; 4]; 2],
+            mvd: [[[[0; 2]; 4]; 4]; 2],
+            cbf_luma_dc: false,
+            cbf_luma4: [false; 16],
+            cbf_luma8: [false; 4],
+            cbf_chroma_dc: [false; 2],
+            cbf_chroma_ac: [[false; 4]; 2],
         }
     }
 }

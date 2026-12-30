@@ -435,7 +435,9 @@ pub struct CurrentPicture {
 pub struct Decoder {
     pub params: ParamSets,
     dpb: Vec<DpbEntry>,
-    output_buffer: Vec<(u32, Arc<Picture>)>,
+    /// Pictures waiting for output, with the epoch and reorder bound they
+    /// were decoded under.
+    output_buffer: Vec<(u32, Arc<Picture>, usize)>,
     epoch_counter: u32,
     current: Option<CurrentPicture>,
     // POC / frame_num wrap state (previous reference picture).
@@ -534,13 +536,16 @@ impl Decoder {
                 Some(cur) => {
                     cur.frame_num != sh.frame_num
                         || cur.is_idr != is_idr
+                        || (is_idr && cur.first_slice.idr_pic_id != sh.idr_pic_id)
                         || cur.poc != self.compute_poc(&sps, &sh, header)
                 }
             };
         let mut emitted = None;
         if is_new_picture {
             if is_idr {
-                emitted = self.finish_current_picture()?;
+                // Finish the previous picture, then start a new epoch; the
+                // oldest epoch can now be drained in display order.
+                let _ = self.finish_current_picture()?;
                 // IDR clears the DPB before its own reference marking.
                 self.dpb.clear();
                 self.prev_ref_frame_num = 0;
@@ -550,10 +555,13 @@ impl Decoder {
                 self.prev_ref_poc = 0;
                 self.has_prev_ref = false;
                 self.max_long_term_frame_idx_plus1 = 0;
-            } else if let Some(pic) = self.finish_current_picture()? {
-                emitted = Some(pic);
+            } else {
+                emitted = self.finish_current_picture_and_emit()?;
             }
             self.start_picture(sh.clone(), sps, pps, is_idr, header.nal_ref_idc)?;
+            if emitted.is_none() {
+                emitted = self.pop_output_picture();
+            }
         } else if self.current.is_none() {
             self.start_picture(sh.clone(), sps, pps, is_idr, header.nal_ref_idc)?;
         }
@@ -571,7 +579,6 @@ impl Decoder {
             id
         };
         let rbsp = ebsp_to_rbsp(&nal[1..]);
-        self.current.as_mut().expect("current picture").rbsp = rbsp.clone();
         crate::mb::decode_slice_data(self, &sh, cur_slice_id, &rbsp)?;
         Ok(emitted)
     }
@@ -683,16 +690,36 @@ impl Decoder {
     }
 
     fn finish_current_picture(&mut self) -> Result<Option<Picture>> {
+        self.finish_current_picture_inner()?;
+        Ok(None)
+    }
+
+    /// Finish the current picture and return the next picture that is now
+    /// certain to be first in display order, if any.
+    fn finish_current_picture_and_emit(&mut self) -> Result<Option<Picture>> {
+        self.finish_current_picture_inner()?;
+        Ok(self.pop_output_picture())
+    }
+
+    fn finish_current_picture_inner(&mut self) -> Result<()> {
         let mut cur = match self.current.take() {
             Some(c) => c,
-            None => return Ok(None),
+            None => return Ok(()),
         };
         // Deblocking + reference marking.
         crate::deblock::deblock_picture(&mut cur);
-        cur.picture.mb_infos = cur.mb_infos.clone();
-        cur.picture.ref_poc_l0 = cur.ref_pocs[0].clone();
-        cur.picture.ref_poc_l1 = cur.ref_pocs[1].clone();
-        let picture = cur.picture.clone();
+        // Move per-picture metadata into the picture instead of cloning the
+        // whole `MbInfo` array (tens of KB per frame).
+        let mb_infos = std::mem::take(&mut cur.mb_infos);
+        let ref_pocs = std::mem::replace(&mut cur.ref_pocs, [Vec::new(), Vec::new()]);
+        let mut picture = std::mem::replace(
+            &mut cur.picture,
+            Picture::new(0, 0, 0, 0, 8, 1),
+        );
+        picture.mb_infos = Arc::new(mb_infos);
+        picture.ref_poc_l0 = ref_pocs[0].clone();
+        picture.ref_poc_l1 = ref_pocs[1].clone();
+        cur.ref_pocs = ref_pocs;
         // Update POC/frame_num wrap state for reference pictures.
         let is_ref = cur.nal_ref_idc != 0;
         if is_ref {
@@ -709,9 +736,18 @@ impl Decoder {
             self.prev_ref_frame_num = cur.frame_num;
             self.has_prev_ref = true;
         }
-        // Push to DPB / output buffer.
-        let rc = Arc::new(picture.clone());
-        self.output_buffer.push((cur.epoch, rc.clone()));
+        // Push to DPB / output buffer.  The VUI's max_num_reorder_frames is
+        // the exact hold-back bound; without it, one more than the reference
+        // count is a safe bound for conforming streams (every delayed picture
+        // has to be kept until its reference frame arrives).
+        let reorder = cur
+            .sps
+            .max_num_reorder_frames
+            .map(|n| n as usize)
+            .unwrap_or(cur.sps.max_num_ref_frames as usize + 1)
+            .min(16);
+        let rc = Arc::new(picture);
+        self.output_buffer.push((cur.epoch, rc.clone(), reorder));
         if is_ref {
             self.apply_ref_marking(&cur)?;
             // (Releasing the Rc above was only to keep borrows simple; the
@@ -742,13 +778,39 @@ impl Decoder {
                 self.sliding_window(&cur.sps);
             }
         }
-        // Emit the oldest displayed picture when an IDR starts a new CRA-like
-        // boundary: callers flush at stream end; here we return the picture
-        // if the buffer holds a completed pre-IDR picture and this call is
-        // the IDR boundary handled by decode_slice (emitted there). For the
-        // general finish path we return None and rely on flush().
-        let _ = &picture;
-        Ok(None)
+        Ok(())
+    }
+
+    /// The next picture that is certain to be first in display order, if any.
+    ///
+    /// The oldest epoch is drained in POC order before anything from a newer
+    /// epoch.  Inside the oldest epoch, at most `reorder` decoded pictures are
+    /// held back: once a picture would exceed that bound, the one with the
+    /// smallest POC can no longer be preceded by a future picture.  A closed
+    /// epoch (one with a newer epoch after it) is drained completely.
+    fn pop_output_picture(&mut self) -> Option<Picture> {
+        let oldest_epoch = self.output_buffer.iter().map(|(e, _, _)| *e).min()?;
+        let newest_epoch = self.output_buffer.iter().map(|(e, _, _)| *e).max()?;
+        let closed = oldest_epoch < newest_epoch;
+        let mut count = 0usize;
+        let mut limit = 0usize;
+        let mut best: Option<(usize, i32)> = None;
+        for (index, (epoch, picture, reorder)) in self.output_buffer.iter().enumerate() {
+            if *epoch != oldest_epoch {
+                continue;
+            }
+            count += 1;
+            limit = limit.max(*reorder);
+            if best.map_or(true, |(_, best_poc)| picture.poc < best_poc) {
+                best = Some((index, picture.poc));
+            }
+        }
+        if !closed && count <= limit {
+            return None;
+        }
+        let (index, _) = best?;
+        let (_, picture, _) = self.output_buffer.remove(index);
+        Some((*picture).clone())
     }
 
     fn apply_ref_marking(&mut self, cur: &CurrentPicture) -> Result<()> {
@@ -767,7 +829,7 @@ impl Decoder {
         }
         // The new picture has not been pushed yet when this runs in
         // finish_current_picture (it is pushed by the caller after this
-        // returns? No: caller pushes before calling apply_mmco — see
+        // returns? No: caller pushes before calling apply_mmco â€” see
         // finish_current_picture; the entry exists). Operations 1/2 mark
         // older pictures unused; 3 converts a short-term picture;
         // 4 bounds long-term indices; 5 marks everything unused;
@@ -875,7 +937,7 @@ impl Decoder {
             }
         }
         // Drop entries that are neither references nor awaiting output.
-        let output_pocs: Vec<i32> = self.output_buffer.iter().map(|(_, p)| p.poc).collect();
+        let output_pocs: Vec<i32> = self.output_buffer.iter().map(|(_, p, _)| p.poc).collect();
         self.dpb.retain(|e| e.used_for_reference || output_pocs.contains(&e.poc));
     }
 
@@ -885,12 +947,12 @@ impl Decoder {
         if let Ok(Some(pic)) = self.finish_current_picture() {
             let _ = pic;
         }
-        let mut pics: Vec<(u32, Arc<Picture>)> = std::mem::take(&mut self.output_buffer);
+        let mut pics: Vec<(u32, Arc<Picture>, usize)> = std::mem::take(&mut self.output_buffer);
         // Display order is decode order across IDR epochs and POC order
         // inside each epoch; a global POC sort would scramble pictures
         // across an IDR boundary (POC resets at IDR).
-        pics.sort_by_key(|(epoch, p)| (*epoch, p.poc));
-        for (_, p) in pics.iter() {
+        pics.sort_by_key(|(epoch, p, _)| (*epoch, p.poc));
+        for (_, p, _) in pics.iter() {
             out.push((**p).clone());
         }
         self.output_buffer.clear();
@@ -1207,6 +1269,7 @@ mod tests {
             frame_crop_top_offset: 0,
             frame_crop_bottom_offset: 0,
             vui_parameters_present_flag: false,
+            max_num_reorder_frames: None,
             seq_scaling_matrix_present_flag: false,
         };
         let mut sh = SliceHeader::default();

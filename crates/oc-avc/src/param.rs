@@ -41,6 +41,10 @@ pub struct Sps {
     pub frame_crop_top_offset: u32,
     pub frame_crop_bottom_offset: u32,
     pub vui_parameters_present_flag: bool,
+    /// `max_num_reorder_frames` from the VUI bitstream restriction, when the
+    /// stream declares one.  Bounds how many decoded pictures a player may
+    /// have to hold before outputting in display order.
+    pub max_num_reorder_frames: Option<u32>,
     /// SPS extension data present (chromatype-specific blocks we do not use).
     pub seq_scaling_matrix_present_flag: bool,
 }
@@ -218,7 +222,14 @@ impl Sps {
             ct = r.ue()?;
             cb = r.ue()?;
         }
+        // Some streams omit the trailing VUI (or the SPS ends right after the
+        // cropping flag); a truncated tail simply leaves the VUI unknown.
         let vui = r.flag().unwrap_or(false);
+        let max_num_reorder_frames = if vui {
+            parse_vui_max_num_reorder_frames(&mut r).ok().flatten()
+        } else {
+            None
+        };
         Ok(Sps {
             profile_idc,
             level_idc,
@@ -249,9 +260,86 @@ impl Sps {
             frame_crop_top_offset: ct,
             frame_crop_bottom_offset: cb,
             vui_parameters_present_flag: vui,
+            max_num_reorder_frames,
             seq_scaling_matrix_present_flag: seq_scaling_present,
         })
     }
+}
+
+/// Skip one `hrd_parameters()` syntax structure (7.3.2.1.1 / E.1.2).
+fn skip_hrd_parameters(r: &mut BitReader) -> Result<()> {
+    let cpb_cnt_minus1 = r.ue()?;
+    if cpb_cnt_minus1 > 31 {
+        return Err(Error::InvalidParameterSet("cpb_cnt_minus1 too large"));
+    }
+    r.skip(4)?; // bit_rate_scale
+    r.skip(4)?; // cpb_size_scale
+    for _ in 0..=cpb_cnt_minus1 {
+        let _ = r.ue()?; // bit_rate_value_minus1
+        let _ = r.ue()?; // cpb_size_value_minus1
+        r.skip(1)?; // cbr_flag
+    }
+    r.skip(5)?; // initial_cpb_removal_delay_length_minus1
+    r.skip(5)?; // cpb_removal_delay_length_minus1
+    r.skip(5)?; // dpb_output_delay_length_minus1
+    r.skip(5)?; // time_offset_length
+    Ok(())
+}
+
+/// Parse `vui_parameters()` far enough to read the bitstream restriction's
+/// `max_num_reorder_frames`.  Returns `None` when the VUI has no restriction.
+fn parse_vui_max_num_reorder_frames(r: &mut BitReader) -> Result<Option<u32>> {
+    if r.flag()? {
+        let aspect_ratio_idc = r.u(8)?;
+        if aspect_ratio_idc == 255 {
+            r.skip(16)?; // sar_width
+            r.skip(16)?; // sar_height
+        }
+    }
+    if r.flag()? {
+        r.skip(1)?; // overscan_appropriate_flag
+    }
+    if r.flag()? {
+        r.skip(3)?; // video_format
+        r.skip(1)?; // video_full_range_flag
+        if r.flag()? {
+            r.skip(8)?; // colour_primaries
+            r.skip(8)?; // transfer_characteristics
+            r.skip(8)?; // matrix_coefficients
+        }
+    }
+    if r.flag()? {
+        let _ = r.ue()?; // chroma_sample_loc_type_top_field
+        let _ = r.ue()?; // chroma_sample_loc_type_bottom_field
+    }
+    if r.flag()? {
+        r.skip(32)?; // num_units_in_tick
+        r.skip(32)?; // time_scale
+        r.skip(1)?; // fixed_frame_rate_flag
+    }
+    let nal_hrd = r.flag()?;
+    if nal_hrd {
+        skip_hrd_parameters(r)?;
+    }
+    let vcl_hrd = r.flag()?;
+    if vcl_hrd {
+        skip_hrd_parameters(r)?;
+    }
+    if nal_hrd || vcl_hrd {
+        r.skip(1)?; // low_delay_hrd_flag
+    }
+    r.skip(1)?; // pic_struct_present_flag
+    if !r.flag()? {
+        return Ok(None);
+    }
+    r.skip(1)?; // motion_vectors_over_pic_boundaries_flag
+    let _ = r.ue()?; // max_bytes_per_pic_denom
+    let _ = r.ue()?; // max_bits_per_mb_denom
+    let _ = r.ue()?; // log2_max_mv_length_horizontal
+    let _ = r.ue()?; // log2_max_mv_length_vertical
+    let max_num_reorder_frames = r.ue()?;
+    let _ = r.ue()?; // max_dec_frame_buffering
+    Ok(Some(max_num_reorder_frames))
 }
 
 #[derive(Debug, Clone)]

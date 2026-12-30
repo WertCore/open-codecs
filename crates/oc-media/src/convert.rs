@@ -152,11 +152,7 @@ mod tests {
                 data.push(sample(x, y));
             }
         }
-        Plane {
-            stride: width,
-            height,
-            data,
-        }
+        Plane::new(width, height, data)
     }
 
     fn frame(width: usize, height: usize, bit_depth: u8, chroma: Chroma) -> Frame {

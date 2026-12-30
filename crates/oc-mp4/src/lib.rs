@@ -15,6 +15,17 @@ use hvcc::SampleEntry;
 
 pub type Result<T> = io::Result<T>;
 
+/// One `elst` entry: a presentation edit for a track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Edit {
+    /// Duration of the edit in movie timescale units (0 means "until next edit").
+    pub segment_duration: u64,
+    /// Start of the edit in the track's media timescale; -1 is an empty edit.
+    pub media_time: i64,
+    pub rate_integer: i16,
+    pub rate_fraction: i16,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Track {
     pub id: u32,
@@ -22,6 +33,9 @@ pub struct Track {
     pub enabled: bool,
     pub width: u32,
     pub height: u32,
+    /// Display rotation from the `tkhd` matrix, clockwise, in degrees
+    /// (`0`, `90`, `180` or `270`).  The coded samples are unrotated.
+    pub rotation: u16,
     pub timescale: u32,
     pub duration: u64,
     pub sample_entry: Option<SampleEntry>,
@@ -32,6 +46,8 @@ pub struct Track {
     pub stsc: Vec<(u32, u32, u32)>,
     pub stss: Vec<u32>,
     pub default_sample_size: u32,
+    /// Edit list (`edts`/`elst`) in file order; empty when the track has none.
+    pub edit_list: Vec<Edit>,
 }
 
 impl Track {
@@ -299,6 +315,23 @@ fn parse_moov(data: &[u8], movie: &mut Movie) {
     }
 }
 
+/// Clockwise display rotation in degrees from the `a`/`b` entries of a
+/// `tkhd` transform matrix.  Anything that is not a right angle is
+/// treated as unrotated (the player only supports right angles).
+fn display_rotation(a: i32, b: i32) -> u16 {
+    if a == 0 && b == 0 {
+        return 0;
+    }
+    let degrees = (b as f64).atan2(a as f64).to_degrees();
+    let rounded = ((degrees.round() as i32) % 360 + 360) % 360;
+    match rounded {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
 fn parse_trak(data: &[u8]) -> Option<Track> {
     let mut track = Track::default();
     if let Some(tkhd) = find_child(data, "tkhd") {
@@ -309,20 +342,49 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
                 let _ = b.u64();
                 let _ = b.u64();
                 track.id = b.u32().unwrap_or(0);
+                let _ = b.skip(4); // reserved
+                let _ = b.skip(8); // duration
             } else {
                 let _ = b.u32();
                 let _ = b.u32();
                 track.id = b.u32().unwrap_or(0);
+                let _ = b.skip(4); // reserved
+                let _ = b.skip(4); // duration
             }
-            let _ = b.skip(4);
-            let _ = b.skip(8);
-            let _ = b.skip(6);
-            let _ = b.skip(2);
-            let _ = b.skip(2);
-            let _ = b.skip(2);
-            let _ = b.skip(36);
+            let _ = b.skip(8); // reserved
+            let _ = b.skip(8); // layer, alternate group, volume, reserved
+            // Matrix rows: [a b u; c d v; x y w] in 16.16 fixed point.
+            // atan2(b, a) is the clockwise display rotation.
+            let a = b.u32().unwrap_or(0) as i32;
+            let bb = b.u32().unwrap_or(0) as i32;
+            let _ = b.skip(28); // u, c, d, v, x, y, w
             track.width = b.u32().unwrap_or(0) >> 16;
             track.height = b.u32().unwrap_or(0) >> 16;
+            track.rotation = display_rotation(a, bb);
+        }
+    }
+    if let Some(edts) = find_child(data, "edts") {
+        if let Some(elst) = find_child(edts, "elst") {
+            let mut b = Buf::new(elst);
+            if let Ok((version, _)) = b.full_box() {
+                let count = b.u32().unwrap_or(0);
+                for _ in 0..count.min(1_000_000) {
+                    let (segment_duration, media_time) = if version == 1 {
+                        // media_time is a signed 64-bit value in v1 elst.
+                        (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
+                    } else {
+                        (b.u32().unwrap_or(0) as u64, b.u32().unwrap_or(0) as i32 as i64)
+                    };
+                    let rate_integer = b.u16().unwrap_or(0) as i16;
+                    let rate_fraction = b.u16().unwrap_or(0) as i16;
+                    track.edit_list.push(Edit {
+                        segment_duration,
+                        media_time,
+                        rate_integer,
+                        rate_fraction,
+                    });
+                }
+            }
         }
     }
     let mdia = find_child(data, "mdia")?;
@@ -500,4 +562,19 @@ pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|n| n.to_vec())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_rotation;
+
+    #[test]
+    fn tkhd_matrix_rotation_right_angles() {
+        assert_eq!(display_rotation(0x0001_0000, 0), 0);
+        assert_eq!(display_rotation(0x0001_0000, 0x0001_0000), 0);
+        assert_eq!(display_rotation(0, 0x0001_0000), 90);
+        assert_eq!(display_rotation(-0x0001_0000, 0), 180);
+        assert_eq!(display_rotation(0, -0x0001_0000), 270);
+        assert_eq!(display_rotation(0, 0), 0);
+    }
 }

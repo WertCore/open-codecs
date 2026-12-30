@@ -152,11 +152,7 @@ fn frame_of(img: oc_av1::Decoded, seq: &oc_av1::SequenceHeader) -> Frame {
     let (subx, suby) = chroma.subsampling();
     let shift_x = subx.trailing_zeros() as usize;
     let shift_y = suby.trailing_zeros() as usize;
-    let plane = |data: Vec<u16>, pw: usize, ph: usize| Plane {
-        stride: pw,
-        height: ph,
-        data,
-    };
+    let plane = |data: Vec<u16>, pw: usize, ph: usize| Plane::new(pw, ph, data);
     let (width, height) = (img.width, img.height);
     let pw = (width + (1 << shift_x) - 1) >> shift_x;
     let ph = (height + (1 << shift_y) - 1) >> shift_y;
