@@ -295,7 +295,8 @@ fn transpose4(m: u16) -> u16 {
 
 /// Strengths of the vertical and the horizontal edges of an inter
 /// macroblock.
-#[inline]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn strengths(
     (q, qm): (&MbInfo, &Motion),
     left: Option<(&MbInfo, &Motion)>,

@@ -303,7 +303,8 @@ impl<'a> Cabac<'a> {
     }
 
     /// DecodeDecision (9.3.3.2.1).
-    #[inline]
+    #[cfg_attr(not(target_arch = "x86_64"), inline)]
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     pub fn decision(&mut self, ctx_idx: usize) -> u32 {
         self.engine.decision(&mut self.ctx[ctx_idx & 511])
     }
