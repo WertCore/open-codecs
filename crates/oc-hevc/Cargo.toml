@@ -10,6 +10,9 @@ description = "Pure-Rust HEVC (H.265) bitstream and decoding library"
 oc-threads = { path = "../oc-threads" }
 oc-bitstream = { path = "../oc-bitstream" }
 
+[dev-dependencies]
+oc-fuzz = { path = "../oc-fuzz" }
+
 [lib]
 name = "oc_hevc"
 path = "src/lib.rs"

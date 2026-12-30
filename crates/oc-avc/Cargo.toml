@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Dependency-free H.264/AVC bitstream parser and decoder (in progress)"
 
+[dev-dependencies]
+oc-fuzz = { path = "../oc-fuzz" }
+
 [lib]
 name = "oc_avc"
 path = "src/lib.rs"
