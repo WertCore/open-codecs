@@ -293,8 +293,7 @@ unsafe fn luma_of<const W: usize>(
                         _mm256_packus_epi16(a, a)
                     }
                 };
-                // The register of the row after y is only needed if it is
-                // not the other half of the one of y.
+                // For less than 16 columns the first register has both rows.
                 let j = |y: usize| {
                     let first = six(y);
                     pack(first, if W == 16 { six(y + 1) } else { first })
