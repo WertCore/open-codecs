@@ -145,41 +145,62 @@ impl Input<'_> {
         };
         // Luma edges lie on a grid of 8 samples, and chroma edges on a grid of
         // 8 samples of their component. The cells along an edge go in pairs.
-        let (back, shift) = if vertical { (1, 0) } else { (w4, 2) };
+        let (back, shift, next) = if vertical { (1, 0, w4) } else { (w4, 2, 1) };
         let mask = EDGE_TU | EDGE_PU;
+        // The marks of eight cells in one number. Of a row that ends before,
+        // the rest is zero.
+        let eight = |row: &[u8]| match row.try_into() {
+            Ok(whole) => u64::from_le_bytes(whole),
+            Err(_) => {
+                let mut whole = [0; 8];
+                whole[..row.len()].copy_from_slice(row);
+                u64::from_le_bytes(whole)
+            }
+        };
         let end = cells.end;
-        let after = |x4: usize, y4: usize| if vertical { (x4, y4 + 1) } else { (x4 + 1, y4) };
         for y4 in cells.step_by(2) {
             if !vertical && y4 == 0 {
                 continue;
             }
             let row = info.index(0, y4 * 4);
             let marks = &info.edges[row..][..w4];
-            // The second cell of each pair, if the picture has one.
-            let (next, second) = if vertical {
-                let below = if y4 + 1 < end { &info.edges[row + w4..][..w4] } else { &[][..] };
-                (w4, below)
-            } else {
-                (1, &marks[1..])
-            };
-            for x4 in (if vertical { 2 } else { 0 }..w4).step_by(2) {
-                let pair = [marks[x4], second.get(x4).copied().unwrap_or(0)].map(|m| m >> shift & mask);
-                if pair == [0; 2] {
-                    continue;
+            // The other cells of the pairs, if they are in another row.
+            let others = if vertical && y4 + 1 < end { &info.edges[row + w4..][..w4] } else { marks };
+            for x8 in (0..w4).step_by(8) {
+                let part = x8..(x8 + 8).min(w4);
+                // Most cells have no edge. What is left of this has two bits
+                // for each pair that has one, at the first of its cells.
+                let mut pairs = eight(&marks[part.clone()]) >> shift;
+                pairs |= if vertical { eight(&others[part]) } else { pairs >> 8 };
+                pairs &= 0x0003_0003_0003_0003;
+                if vertical && x8 == 0 {
+                    pairs &= !3;
                 }
-                let q = row + x4;
-                let segments = [
-                    self.segment(q, back, (x4, y4), pair[0]),
-                    self.segment(q + next, back, after(x4, y4), pair[1]),
-                ];
-                if segments.iter().all(Option::is_none) {
-                    continue;
-                }
-                if luma {
-                    self.luma(&mut planes[0], (x4 * 4, y4 * 4), vertical, &segments);
-                }
-                for &c in chroma {
-                    self.chroma(&mut planes[c], c, (x4, y4), vertical, &segments);
+                while pairs != 0 {
+                    let at = pairs.trailing_zeros() as usize / 16;
+                    pairs &= !(3 << (16 * at));
+                    let x4 = x8 + 2 * at;
+                    let q = row + x4;
+                    // The second one is missing at the end of some pictures.
+                    let (second, there) = if vertical {
+                        ((x4, y4 + 1), y4 + 1 < end)
+                    } else {
+                        ((x4 + 1, y4), x4 + 1 < w4)
+                    };
+                    let marks = |q: usize| info.edges[q] >> shift & mask;
+                    let segments = [
+                        self.segment(q, back, (x4, y4), marks(q)),
+                        if there { self.segment(q + next, back, second, marks(q + next)) } else { None },
+                    ];
+                    if segments.iter().all(Option::is_none) {
+                        continue;
+                    }
+                    if luma {
+                        self.luma(&mut planes[0], (x4 * 4, y4 * 4), vertical, &segments);
+                    }
+                    for &c in chroma {
+                        self.chroma(&mut planes[c], c, (x4, y4), vertical, &segments);
+                    }
                 }
             }
         }
