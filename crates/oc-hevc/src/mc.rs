@@ -147,6 +147,43 @@ pub fn predict<T: Predicted>(
     Ok(())
 }
 
+/// Predicts a block from two pictures with vectors of whole samples: their
+/// rounded mean. Returns false when that takes more, and nothing is written.
+pub fn average_whole<T: Predicted>(
+    planes: [RefPlane; 2],
+    at: [Position; 2],
+    (w, h): (usize, usize),
+    dst: &mut [T],
+    stride: usize,
+) -> Result<bool> {
+    let inside = |at: Position, plane: RefPlane| {
+        (at.fx, at.fy) == (0, 0)
+            && at.x >= 0
+            && at.y >= 0
+            && at.x as usize + w <= plane.width
+            && at.y as usize + h <= plane.height
+    };
+    if !(inside(at[0], planes[0]) && inside(at[1], planes[1])) {
+        return Ok(false);
+    }
+    let rows = |l: usize| -> Result<Option<&[T]>> {
+        let y = at[l].y as usize;
+        let rows = T::of(planes[l].rows(y, y + h)?);
+        Ok(rows.map(|rows| &rows[at[l].x as usize..]))
+    };
+    let (Some(a), Some(b)) = (rows(0)?, rows(1)?) else {
+        return Ok(false);
+    };
+    let sources = a.chunks(planes[0].width).zip(b.chunks(planes[1].width));
+    for (to, (a, b)) in dst.chunks_mut(stride).zip(sources).take(h) {
+        for ((to, a), b) in to[..w].iter_mut().zip(&a[..w]).zip(&b[..w]) {
+            // Both have all their bits, so nothing is lost before this.
+            *to = T::narrow((a.wide() + b.wide() + 1) >> 1);
+        }
+    }
+    Ok(true)
+}
+
 /// The rows of a reference plane that a block needs.
 #[derive(Clone, Copy)]
 pub struct Source<'a, T> {
@@ -242,6 +279,13 @@ trait Sink {
     /// They have to belong to a block for which `holds` was true, with `x` a
     /// multiple of eight.
     unsafe fn take(&mut self, x: usize, y: usize, n: usize, v: I16x8);
+
+    /// The same for sixteen samples that all belong to the block.
+    ///
+    /// # Safety
+    ///
+    /// That of [`Sink::take`].
+    unsafe fn take2(&mut self, x: usize, y: usize, v: [I16x8; 2]);
 }
 
 /// Intermediate samples that are needed again, `STRIDE` apart from row to row.
@@ -258,6 +302,15 @@ impl Sink for Keep<'_> {
         // SAFETY: `STRIDE` is a multiple of eight, so even a group that is
         // only begun ends in its row, which `holds` found to be there.
         unsafe { v.store_unchecked(self.0, y * STRIDE + x) }
+    }
+
+    #[inline(always)]
+    unsafe fn take2(&mut self, x: usize, y: usize, [a, b]: [I16x8; 2]) {
+        // SAFETY: as above.
+        unsafe {
+            a.store_unchecked(self.0, y * STRIDE + x);
+            b.store_unchecked(self.0, y * STRIDE + x + GROUP);
+        }
     }
 }
 
@@ -293,6 +346,13 @@ impl<T: Sample> Sink for Put<'_, T> {
             _ => to.copy_from_slice(&whole[..n]),
         }
     }
+
+    #[inline(always)]
+    unsafe fn take2(&mut self, x: usize, y: usize, v: [I16x8; 2]) {
+        // SAFETY: the samples lie in the block, which `holds` checked.
+        let to = unsafe { I16x8::sixteen_mut(self.dst, y * self.stride + x) };
+        T::store_rounded2(v, self.shift, self.bit_depth, to);
+    }
 }
 
 /// [`Put`] for the average with the block of the first list.
@@ -315,6 +375,15 @@ impl<T: Sample> Sink for Average<'_, T> {
         // well.
         // SAFETY: the contract is the same.
         unsafe { self.put.take(x, y, n, first.saturating_add(v)) }
+    }
+
+    #[inline(always)]
+    unsafe fn take2(&mut self, x: usize, y: usize, [a, b]: [I16x8; 2]) {
+        // SAFETY: as above.
+        unsafe {
+            let [c, d] = <i16 as Lane>::load2(I16x8::sixteen(&self.first[..], y * STRIDE + x));
+            self.put.take2(x, y, [c.saturating_add(a), d.saturating_add(b)]);
+        }
     }
 }
 
@@ -351,7 +420,17 @@ impl<T: Sample> Fraction<'_, T> {
                 assert!((h - 1) * stride + w.next_multiple_of(GROUP) <= src.len());
                 assert!(sink.holds(w, h));
                 let up = 14 - bit_depth;
-                for x in (0..w).step_by(GROUP) {
+                let wide = w / (2 * GROUP) * (2 * GROUP);
+                for x in (0..wide).step_by(2 * GROUP) {
+                    for y in 0..h {
+                        // SAFETY: by the assertions.
+                        unsafe {
+                            let v = T::load2(I16x8::sixteen(src, y * stride + x));
+                            sink.take2(x, y, v.map(|v| v.shl(up)));
+                        }
+                    }
+                }
+                for x in (wide..w).step_by(GROUP) {
                     for y in 0..h {
                         // SAFETY: by the assertions.
                         unsafe {
@@ -484,13 +563,35 @@ fn sums<T: Lane, S: Sink, const N: usize, const NEGATIVE: u32>(
     assert!((h - 1) * stride + (N - 1) * step + cols <= src.len());
     let factors = taps.map(Factor::new);
     let taps = taps.map(I16x8::splat);
-    for x in (0..w).step_by(GROUP) {
+    // One of the first two taps is not negative.
+    let first = NEGATIVE.trailing_ones() as usize;
+    let mut done = 0;
+    while shift == 0 && done + 2 * GROUP <= w {
+        for y in 0..h {
+            // SAFETY: k < N, y < h and done + 16 <= cols, so the assertions
+            // cover every index.
+            let from = |k: usize| unsafe { I16x8::sixteen(src, y * stride + done + k * step) };
+            let mut sum = T::mul2(from(first), factors[first]);
+            for k in 0..N {
+                if k == first {
+                    continue;
+                }
+                sum = if NEGATIVE >> k & 1 != 0 {
+                    T::mul_add2::<true>(sum, from(k), factors[k])
+                } else {
+                    T::mul_add2::<false>(sum, from(k), factors[k])
+                };
+            }
+            // SAFETY: done + 16 <= w and y < h, and `holds` was asserted.
+            unsafe { sink.take2(done, y, sum) };
+        }
+        done += 2 * GROUP;
+    }
+    for x in (done..w).step_by(GROUP) {
         let n = (w - x).min(GROUP);
         for y in 0..h {
             let at = |k: usize| y * stride + x + k * step;
             let result = if shift == 0 {
-                // One of the first two taps is not negative.
-                let first = NEGATIVE.trailing_ones() as usize;
                 // SAFETY: k < N, y < h and x + GROUP <= cols, so the
                 // assertions cover every index.
                 let mut sum = unsafe { I16x8::mul_unchecked(src, at(first), factors[first]) };

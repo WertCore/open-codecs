@@ -12,7 +12,7 @@ use crate::bitreader::{BitReader, Rbsp};
 use crate::cabac::{CabacDecoder, ContextModel};
 use crate::contexts::*;
 use crate::error::{Error, Result};
-use crate::frame::{ColMotion, Format, Frame, Pool, Rows, Strip, Writer};
+use crate::frame::{ColMotion, DecodedFrame, Format, Frame, Pool, Rows, Strip, Writer};
 use crate::intra;
 use crate::mc::Predicted;
 use crate::motion::{self, Motion, RefLists};
@@ -400,6 +400,12 @@ impl Decoder {
     /// any. Pictures leave in output order, so the one returned is usually not
     /// the one this NAL unit completed; [`Decoder::flush`] returns the rest.
     pub fn decode_nal(&mut self, nal: &[u8]) -> Result<Option<Picture>> {
+        Ok(self.decode_frame(nal)?.map(|frame| take_picture(frame.0)))
+    }
+
+    /// [`Decoder::decode_nal`] for those who can use the samples as they are,
+    /// which spares widening them to 16 bits.
+    pub fn decode_frame(&mut self, nal: &[u8]) -> Result<Option<DecodedFrame>> {
         let hdr = NalHeader::parse(nal).ok_or(Error::UnexpectedEof)?;
         // Only the base layer is decoded; units of other layers are ignored
         // as clause F.8 asks of a single layer decoder.
@@ -439,7 +445,7 @@ impl Decoder {
 
     /// The next picture in output order. Without `all` it is only waited for
     /// when enough pictures are in flight to keep the threads busy.
-    fn next_output(&mut self, all: bool) -> Result<Option<Picture>> {
+    fn next_output(&mut self, all: bool) -> Result<Option<DecodedFrame>> {
         if let Some(error) = self.noted.take() {
             return Err(error);
         }
@@ -456,7 +462,7 @@ impl Decoder {
                 Ok(()) => {
                     self.noted = frame.take_note();
                     if show {
-                        return Ok(Some(take_picture(frame)));
+                        return Ok(Some(DecodedFrame(frame)));
                     }
                     if let Some(error) = self.noted.take() {
                         return Err(error);
@@ -787,12 +793,20 @@ pub struct Flush<'a> {
     unfinished: Option<Error>,
 }
 
+impl Flush<'_> {
+    /// The next picture as [`Decoder::decode_frame`] gives it.
+    pub fn next_frame(&mut self) -> Option<Result<DecodedFrame>> {
+        let next = self.decoder.next_output(true).transpose();
+        next.or_else(|| self.unfinished.take().map(Err))
+    }
+}
+
 impl Iterator for Flush<'_> {
     type Item = Result<Picture>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.decoder.next_output(true).transpose();
-        next.or_else(|| self.unfinished.take().map(Err))
+        let next = self.next_frame()?;
+        Some(next.map(|frame| take_picture(frame.0)))
     }
 }
 
@@ -1517,11 +1531,9 @@ impl Filter {
         }
         if component.map_or(true, |c| c == 0) {
             let blocks = info.width4.div_ceil(4);
-            let mut motion = Vec::with_capacity(blocks * ctb / 16);
-            for y in (row * ctb..((row + 1) * ctb).min(height)).step_by(16) {
-                motion.extend((0..blocks).map(|x| col_motion(info, slices, ref_poc, x * 16, y)));
-            }
-            rows.motion(row, motion);
+            let lines = (row * ctb..((row + 1) * ctb).min(height)).step_by(16);
+            let at = |y| (0..blocks).map(move |x| (x * 16, y));
+            rows.motion(row, lines.flat_map(at).map(|(x, y)| col_motion(info, slices, ref_poc, x, y)));
         }
         // Deblocking the next row changes up to three luma rows of this one,
         // and SAO looks one row further. In 4:2:0 chroma that is one and one.

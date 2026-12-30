@@ -69,6 +69,34 @@ pub trait Lane: Copy + Send + Sync + 'static {
     fn mul(s: &[Self; 8], by: Factor) -> I16x8 {
         Self::mul_add::<false>(I16x8::splat(0), s, by)
     }
+
+    /// [`Lane::load`] for twice as many.
+    #[inline(always)]
+    fn load2(s: &[Self; 16]) -> [I16x8; 2] {
+        let [a, b] = split(s);
+        [Self::load(a), Self::load(b)]
+    }
+
+    /// [`Lane::mul_add`] for twice as many.
+    #[inline(always)]
+    fn mul_add2<const NEGATIVE: bool>([a, b]: [I16x8; 2], s: &[Self; 16], by: Factor) -> [I16x8; 2] {
+        let [s, t] = split(s);
+        [Self::mul_add::<NEGATIVE>(a, s, by), Self::mul_add::<NEGATIVE>(b, t, by)]
+    }
+
+    /// [`Lane::mul`] for twice as many.
+    #[inline(always)]
+    fn mul2(s: &[Self; 16], by: Factor) -> [I16x8; 2] {
+        let [a, b] = split(s);
+        [Self::mul(a, by), Self::mul(b, by)]
+    }
+}
+
+/// The two halves of sixteen values.
+#[inline(always)]
+fn split<T>(s: &[T; 16]) -> [&[T; 8]; 2] {
+    let (a, b) = s.split_at(8);
+    [a.try_into().expect("eight"), b.try_into().expect("eight")]
 }
 
 /// A factor from -255 to 255 for [`Lane::mul_add`].
@@ -127,6 +155,28 @@ impl Lane for u8 {
     fn mul(s: &[u8; 8], by: Factor) -> I16x8 {
         I16x8::mul_bytes(s, by.magnitude)
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn load2(s: &[u8; 16]) -> [I16x8; 2] {
+        I16x8::load_bytes2(s)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn mul_add2<const NEGATIVE: bool>(sum: [I16x8; 2], s: &[u8; 16], by: Factor) -> [I16x8; 2] {
+        if NEGATIVE {
+            I16x8::sub_bytes2(sum, s, by.magnitude)
+        } else {
+            I16x8::add_bytes2(sum, s, by.magnitude)
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn mul2(s: &[u8; 16], by: Factor) -> [I16x8; 2] {
+        I16x8::mul_bytes2(s, by.magnitude)
+    }
 }
 
 /// How the samples of a finished frame are stored.
@@ -142,6 +192,14 @@ pub trait Sample: Lane + Default {
     fn store_rounded(v: I16x8, shift: u32, depth: u32, d: &mut [Self; 8]) {
         Self::store(v.round_shr(shift).clamp(0, ((1u32 << depth) - 1) as i16), d);
     }
+    /// [`Sample::store_rounded`] for twice as many.
+    #[inline(always)]
+    fn store_rounded2([a, b]: [I16x8; 2], shift: u32, depth: u32, d: &mut [Self; 16]) {
+        let (c, d) = d.split_at_mut(8);
+        Self::store_rounded(a, shift, depth, c.try_into().expect("eight"));
+        Self::store_rounded(b, shift, depth, d.try_into().expect("eight"));
+    }
+
     /// Adds residual samples and clamps the results to `depth` bits.
     #[inline(always)]
     fn add(d: &mut [Self; 8], v: I16x8, depth: u32) {
@@ -166,6 +224,20 @@ impl Sample for u8 {
     #[inline(always)]
     fn store(v: I16x8, d: &mut [u8; 8]) {
         v.store_bytes(d);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn store_rounded2(v: [I16x8; 2], shift: u32, depth: u32, d: &mut [u8; 16]) {
+        match shift {
+            6 => I16x8::store_rounded_bytes2::<6>(v, d),
+            7 => I16x8::store_rounded_bytes2::<7>(v, d),
+            _ => {
+                let (c, d) = d.split_at_mut(8);
+                Self::store_rounded(v[0], shift, depth, c.try_into().expect("eight"));
+                Self::store_rounded(v[1], shift, depth, d.try_into().expect("eight"));
+            }
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -264,6 +336,32 @@ impl I16x8 {
         T::mul(unsafe { &*(s.as_ptr().add(at) as *const [T; 8]) }, by)
     }
 
+    /// Sixteen values from index `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `at + 16` must not exceed the length of `s`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn sixteen<T: Lane>(s: &[T], at: usize) -> &[T; 16] {
+        debug_assert!(at + 16 <= s.len());
+        // SAFETY: in bounds by the contract.
+        unsafe { &*(s.as_ptr().add(at) as *const [T; 16]) }
+    }
+
+    /// [`I16x8::sixteen`] to be written.
+    ///
+    /// # Safety
+    ///
+    /// `at + 16` must not exceed the length of `d`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn sixteen_mut<T: Lane>(d: &mut [T], at: usize) -> &mut [T; 16] {
+        debug_assert!(at + 16 <= d.len());
+        // SAFETY: in bounds by the contract.
+        unsafe { &mut *(d.as_mut_ptr().add(at) as *mut [T; 16]) }
+    }
+
     /// Stores eight values from index `at` on.
     ///
     /// # Safety
@@ -350,6 +448,56 @@ mod imp {
         #[inline(always)]
         pub fn store_rounded_bytes<const N: i32>(self, d: &mut [u8; 8]) {
             unsafe { vst1_u8(d.as_mut_ptr(), vqrshrun_n_s16::<N>(self.0)) }
+        }
+
+        #[inline(always)]
+        pub fn load_bytes2(s: &[u8; 16]) -> [Self; 2] {
+            unsafe {
+                let s = vld1q_u8(s.as_ptr());
+                let (a, b) = (vmovl_u8(vget_low_u8(s)), vmovl_high_u8(s));
+                [Self(vreinterpretq_s16_u16(a)), Self(vreinterpretq_s16_u16(b))]
+            }
+        }
+
+        /// `s * by`, for sixteen values.
+        #[inline(always)]
+        pub fn mul_bytes2(s: &[u8; 16], by: Bytes) -> [Self; 2] {
+            unsafe {
+                let (s, by) = (vld1q_u8(s.as_ptr()), vcombine_u8(by, by));
+                let (a, b) = (vmull_u8(vget_low_u8(s), vget_low_u8(by)), vmull_high_u8(s, by));
+                [Self(vreinterpretq_s16_u16(a)), Self(vreinterpretq_s16_u16(b))]
+            }
+        }
+
+        /// `sum + s * by`, modulo 2^16, for sixteen values.
+        #[inline(always)]
+        pub fn add_bytes2(sum: [Self; 2], s: &[u8; 16], by: Bytes) -> [Self; 2] {
+            unsafe {
+                let (s, by) = (vld1q_u8(s.as_ptr()), vcombine_u8(by, by));
+                let [a, b] = sum.map(|v| vreinterpretq_u16_s16(v.0));
+                let (a, b) = (vmlal_u8(a, vget_low_u8(s), vget_low_u8(by)), vmlal_high_u8(b, s, by));
+                [Self(vreinterpretq_s16_u16(a)), Self(vreinterpretq_s16_u16(b))]
+            }
+        }
+
+        /// `sum - s * by`, modulo 2^16, for sixteen values.
+        #[inline(always)]
+        pub fn sub_bytes2(sum: [Self; 2], s: &[u8; 16], by: Bytes) -> [Self; 2] {
+            unsafe {
+                let (s, by) = (vld1q_u8(s.as_ptr()), vcombine_u8(by, by));
+                let [a, b] = sum.map(|v| vreinterpretq_u16_s16(v.0));
+                let (a, b) = (vmlsl_u8(a, vget_low_u8(s), vget_low_u8(by)), vmlsl_high_u8(b, s, by));
+                [Self(vreinterpretq_s16_u16(a)), Self(vreinterpretq_s16_u16(b))]
+            }
+        }
+
+        /// [`I16x8::store_rounded_bytes`] for sixteen values.
+        #[inline(always)]
+        pub fn store_rounded_bytes2<const N: i32>([a, b]: [Self; 2], d: &mut [u8; 16]) {
+            unsafe {
+                let v = vqrshrun_high_n_s16::<N>(vqrshrun_n_s16::<N>(a.0), b.0);
+                vst1q_u8(d.as_mut_ptr(), v);
+            }
         }
 
         /// Stores the values clamped to 8 bits.

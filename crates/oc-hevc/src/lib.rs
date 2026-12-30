@@ -39,6 +39,7 @@ pub mod transform;
 
 pub use decoder::{Decoder, Flush};
 pub use error::{Error, Result};
+pub use frame::{DecodedFrame, Stored};
 
 /// HEVC profiles as defined by Annex A of ITU-T H.265.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

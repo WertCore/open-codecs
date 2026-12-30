@@ -175,7 +175,16 @@ fn fill<T: Copy>(cells: &mut [T], width: usize, at: usize, w: usize, h: usize, v
         1 => rows!(1),
         2 => rows!(2),
         4 => rows!(4),
-        8 => rows!(8),
+        _ if w % 4 == 0 => {
+            // Four at a time is a whole number of vectors, of any type.
+            let four = [value; 4];
+            for _ in 0..h {
+                for cells in cells[row..row + w].chunks_exact_mut(4) {
+                    cells.copy_from_slice(&four);
+                }
+                row += width;
+            }
+        }
         _ => rows!(w),
     }
 }

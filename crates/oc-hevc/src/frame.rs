@@ -16,19 +16,30 @@ use crate::simd::Sample;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// Sample buffers of frames that are no longer needed.
+/// Buffers of frames that are no longer needed.
 ///
 /// A new buffer costs a page fault for every 4 or 16 KB, which adds up to a
 /// noticeable part of the decoding time of a simple picture.
 #[derive(Default)]
-pub struct Pool(Mutex<Vec<Box<[u16]>>>);
+pub struct Pool(Mutex<Free>);
+
+#[derive(Default)]
+struct Free {
+    samples: Vec<Box<[u16]>>,
+    /// Motion of rows of coding tree blocks.
+    motion: Vec<Vec<ColMotion>>,
+}
 
 impl Pool {
     /// Buffers kept: a few frames' worth. More would only hold memory.
     const LIMIT: usize = 12;
 
+    fn free(&self) -> std::sync::MutexGuard<'_, Free> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn take(&self, len: usize) -> Box<[u16]> {
-        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let free = &mut self.free().samples;
         match free.iter().position(|buffer| buffer.len() == len) {
             Some(at) => free.swap_remove(at),
             None => vec![0; len].into_boxed_slice(),
@@ -36,7 +47,7 @@ impl Pool {
     }
 
     fn give(&self, buffer: Box<[u16]>) {
-        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let free = &mut self.free().samples;
         if !buffer.is_empty() {
             if free.len() == Self::LIMIT {
                 free.remove(0);
@@ -355,6 +366,48 @@ impl Frame {
     }
 }
 
+/// A decoded picture in the buffers of the decoder, to look at its samples
+/// without a copy. The decoder may still refer to it, and gets the buffers back
+/// when it is dropped.
+pub struct DecodedFrame(pub(crate) Arc<Frame>);
+
+impl DecodedFrame {
+    /// Size of the planes, which are those of component `c`.
+    pub fn plane_size(&self, c: usize) -> (usize, usize) {
+        self.0.format.plane_size(c)
+    }
+
+    /// The part to display: its origin and its size, in luma samples.
+    pub fn window(&self) -> [usize; 4] {
+        self.0.window
+    }
+
+    /// Bit depths of luma and chroma.
+    pub fn bit_depths(&self) -> [u32; 2] {
+        self.0.format.bit_depth
+    }
+
+    /// Chroma format from the SPS: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+    pub fn chroma_format_idc(&self) -> u32 {
+        self.0.format.chroma_format_idc
+    }
+
+    /// Picture order count.
+    pub fn poc(&self) -> i32 {
+        self.0.poc
+    }
+
+    /// The rows of component `c`, without gaps between them. They are bytes
+    /// when luma and chroma both have eight bits.
+    pub fn samples(&self, c: usize) -> Stored<'_> {
+        self.0.wait(DONE);
+        let plane = &self.0.planes[c];
+        // SAFETY: decoding has ended, so nobody writes any more. A frame of
+        // which it has ended with an error is not made into one of these.
+        unsafe { plane.stored(0, plane.height) }
+    }
+}
+
 /// A copy of a plane in 16 bits, moved left and up. What enters at the right
 /// and at the bottom is outside the picture and zero.
 fn widen<T: Sample>(source: &[T], width: usize, left: usize, top: usize) -> Vec<u16> {
@@ -374,11 +427,20 @@ fn widen<T: Sample>(source: &[T], width: usize, left: usize, top: usize) -> Vec<
     data
 }
 
+impl Frame {
+    /// Rows of motion that wait for reuse at most.
+    const ROWS_KEPT: usize = 4 * 135;
+}
+
 impl Drop for Frame {
     fn drop(&mut self) {
         for plane in &mut self.planes {
             self.pool.give(plane.take());
         }
+        let motion = &mut self.pool.free().motion;
+        let rows = self.motion.iter_mut().filter_map(OnceLock::take);
+        // A few frames' worth here, too.
+        motion.extend(rows.take((Self::ROWS_KEPT).saturating_sub(motion.len())));
     }
 }
 
@@ -470,9 +532,12 @@ impl<'a, T: Sample> Rows<'a, T> {
 
     /// Stores the motion of one coding tree block row. It has to come before
     /// the last sample rows of that coding tree block row are published.
-    pub fn motion(&mut self, row: usize, motion: Vec<ColMotion>) {
+    pub fn motion(&mut self, row: usize, motion: impl Iterator<Item = ColMotion>) {
         if let Some((frame, _)) = &self.progress {
-            let _ = frame.motion[row].set(motion);
+            let mut buffer = frame.pool.free().motion.pop().unwrap_or_default();
+            buffer.clear();
+            buffer.extend(motion);
+            let _ = frame.motion[row].set(buffer);
         }
     }
 

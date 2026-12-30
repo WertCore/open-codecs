@@ -725,6 +725,12 @@ pub fn predict<T: mc::Predicted>(
         if weights.is_none() && !missing {
             match vi.used {
                 [true, true] => {
+                    if let [Some(a), Some(b)] = refs {
+                        let at = [position(vi.mv[0]), position(vi.mv[1])];
+                        if mc::average_whole([a.plane(c), b.plane(c)], at, (w, h), out, stride)? {
+                            continue;
+                        }
+                    }
                     from(0, mc::Target::Keep(0), scratch, out)?;
                     from(1, mc::Target::Average, scratch, out)?;
                 }
