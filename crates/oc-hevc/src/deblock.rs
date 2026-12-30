@@ -7,7 +7,7 @@
 //! above.
 
 use crate::frame::Strip;
-use crate::simd::Sample;
+use crate::simd::{I16x8, Sample};
 use crate::picture::{PicInfo, SliceParams, EDGE_PU, EDGE_TU, PRED_INTRA, PRED_PCM};
 
 /// H.265 table 8-23, tc prime for QP 0..53.
@@ -134,6 +134,29 @@ impl Input<'_> {
             && (info.bypass[i] != 0 || (self.params.pcm_loop_filter_disabled && info.pcm[i] != 0))
     }
 
+    /// What the filter needs for one segment of an edge, between the cells `p`
+    /// and `q`, or `None` when it stays as it is.
+    #[inline]
+    fn segment(&self, q: usize, back: usize, marks: u8) -> Option<Segment> {
+        if marks == 0 {
+            return None;
+        }
+        let p = q - back;
+        let strength = self.strength(q, p, marks);
+        if strength == 0 {
+            return None;
+        }
+        let info = self.info;
+        let slice = &self.slices[info.slice_id[q] as usize];
+        Some(Segment {
+            strength,
+            qp: (info.qp[q] as i32 + info.qp[p] as i32 + 1) >> 1,
+            beta_offset: slice.beta_offset,
+            tc_offset: slice.tc_offset,
+            keep: [self.untouched(p), self.untouched(q)],
+        })
+    }
+
     /// Filters the edges of the rows of cells `cells` in one direction.
     /// `only` limits the filter to one component.
     fn edges<T: Sample>(
@@ -143,7 +166,7 @@ impl Input<'_> {
         vertical: bool,
         only: Option<usize>,
     ) {
-        let Input { info, params, .. } = *self;
+        let info = self.info;
         let w4 = info.width4;
         let luma = only.map_or(true, |c| c == 0);
         let chroma: &[usize] = match only {
@@ -153,79 +176,117 @@ impl Input<'_> {
             _ => &[],
         };
         // Luma edges lie on a grid of 8 samples, and chroma edges on a grid of
-        // 8 samples of their component.
-        let (step_x, step_y) = if vertical { (2, 1) } else { (1, 2) };
-        let (chroma_x, chroma_y) = if vertical {
-            (2 * params.sub_w, params.sub_h)
-        } else {
-            (params.sub_w, 2 * params.sub_h)
-        };
-        let back = if vertical { 1 } else { w4 };
-        let shift = if vertical { 0 } else { 2 };
-        let mask = (EDGE_TU | EDGE_PU) << shift;
-        for y4 in cells.step_by(step_y) {
+        // 8 samples of their component. The cells along an edge go in pairs.
+        let (back, shift) = if vertical { (1, 0) } else { (w4, 2) };
+        let mask = EDGE_TU | EDGE_PU;
+        let end = cells.end;
+        for y4 in cells.step_by(2) {
             if !vertical && y4 == 0 {
                 continue;
             }
             let row = info.index(0, y4 * 4);
             let marks = &info.edges[row..][..w4];
-            for x4 in (if vertical { step_x } else { 0 }..w4).step_by(step_x) {
-                if marks[x4] & mask == 0 {
+            // The second cell of each pair, if the picture has one.
+            let (next, second) = if vertical {
+                let below = if y4 + 1 < end { &info.edges[row + w4..][..w4] } else { &[][..] };
+                (w4, below)
+            } else {
+                (1, &marks[1..])
+            };
+            for x4 in (if vertical { 2 } else { 0 }..w4).step_by(2) {
+                let pair = [marks[x4], second.get(x4).copied().unwrap_or(0)].map(|m| m >> shift & mask);
+                if pair == [0; 2] {
                     continue;
                 }
                 let q = row + x4;
-                let p = q - back;
-                let strength = self.strength(q, p, marks[x4] >> shift);
-                if strength == 0 {
+                let segments = [
+                    self.segment(q, back, pair[0]),
+                    self.segment(q + next, back, pair[1]),
+                ];
+                if segments.iter().all(Option::is_none) {
                     continue;
                 }
-                let qp = (info.qp[q] as i32 + info.qp[p] as i32 + 1) >> 1;
-                let slice = &self.slices[info.slice_id[q] as usize];
-                let keep = [self.untouched(p), self.untouched(q)];
                 if luma {
-                    let scale = 1 << (params.bit_depth[0] - 8);
-                    let beta = BETA_TABLE[(qp + slice.beta_offset).clamp(0, 51) as usize] * scale;
-                    let index = qp + 2 * (strength as i32 - 1) + slice.tc_offset;
-                    let tc = TC_TABLE[index.clamp(0, 53) as usize] * scale;
-                    let max = (1 << params.bit_depth[0]) - 1;
-                    if beta > 0 {
-                        luma_segment(
-                            &mut planes[0],
-                            x4 * 4,
-                            y4 * 4,
-                            vertical,
-                            beta,
-                            tc,
-                            keep,
-                            max,
-                        );
-                    }
+                    self.luma(&mut planes[0], (x4 * 4, y4 * 4), vertical, &segments);
                 }
-                // One segment covers four chroma samples along the edge.
-                if strength == 2 && x4 % chroma_x == 0 && y4 % chroma_y == 0 {
-                    for &c in chroma {
-                        let offset = if c == 1 {
-                            params.cb_qp_offset
-                        } else {
-                            params.cr_qp_offset
-                        };
-                        // Only 4:2:0 maps qPiC through the chroma QP table.
-                        let qpc = if params.chroma_420 {
-                            chroma_qp_420(qp + offset)
-                        } else {
-                            (qp + offset).min(51)
-                        };
-                        let scale = 1 << (params.bit_depth[1] - 8);
-                        let tc =
-                            TC_TABLE[(qpc + 2 + slice.tc_offset).clamp(0, 53) as usize] * scale;
-                        let max = (1 << params.bit_depth[1]) - 1;
-                        let (x, y) = (x4 * 4 / params.sub_w, y4 * 4 / params.sub_h);
-                        if tc > 0 {
-                            chroma_segment(&mut planes[c], x, y, vertical, tc, keep, max);
-                        }
-                    }
+                for &c in chroma {
+                    self.chroma(&mut planes[c], c, (x4, y4), vertical, &segments);
                 }
             }
+        }
+    }
+
+    /// Filters a pair of segments of a luma edge from `(x, y)` on.
+    #[inline]
+    fn luma<T: Sample>(
+        &self,
+        plane: &mut Strip<T>,
+        (x, y): (usize, usize),
+        vertical: bool,
+        segments: &[Option<Segment>; 2],
+    ) {
+        let depth = self.params.bit_depth[0];
+        let scale = 1 << (depth - 8);
+        let limits = segments.map(|segment| {
+            let Some(s) = segment else {
+                return Limits::NONE;
+            };
+            let beta = BETA_TABLE[(s.qp + s.beta_offset).clamp(0, 51) as usize] * scale;
+            let index = s.qp + 2 * (s.strength as i32 - 1) + s.tc_offset;
+            let tc = TC_TABLE[index.clamp(0, 53) as usize] * scale;
+            Limits { beta: beta as i16, tc: tc as i16, keep: s.keep }
+        });
+        if limits[0].beta | limits[1].beta != 0 {
+            pair::<T, 8>(plane, x, y, vertical, |s| luma_lines(s, &limits, depth));
+        }
+    }
+
+    /// Filters the segments of a chroma edge that begin at a pair of cells. A
+    /// segment covers four samples of the component, and has the strength of
+    /// the cell at its start (8.7.2.5).
+    #[inline]
+    fn chroma<T: Sample>(
+        &self,
+        plane: &mut Strip<T>,
+        c: usize,
+        (x4, y4): (usize, usize),
+        vertical: bool,
+        segments: &[Option<Segment>; 2],
+    ) {
+        let params = self.params;
+        // Across the edge only every second one counts with subsampling, and
+        // along it every second cell starts a segment.
+        let (across, along) = if vertical {
+            (x4 % (2 * params.sub_w), params.sub_h)
+        } else {
+            (y4 % (2 * params.sub_h), params.sub_w)
+        };
+        if across != 0 || !segments.iter().flatten().any(|s| s.strength == 2) {
+            return;
+        }
+        let depth = params.bit_depth[1];
+        let offset = if c == 1 { params.cb_qp_offset } else { params.cr_qp_offset };
+        let limits = |segment: &Option<Segment>| {
+            let Some(s) = segment.as_ref().filter(|s| s.strength == 2) else {
+                return Limits::NONE;
+            };
+            // Only 4:2:0 maps qPiC through the chroma QP table.
+            let qpc = if params.chroma_420 {
+                chroma_qp_420(s.qp + offset)
+            } else {
+                (s.qp + offset).min(51)
+            };
+            let tc = TC_TABLE[(qpc + 2 + s.tc_offset).clamp(0, 53) as usize] << (depth - 8);
+            Limits { beta: 0, tc: tc as i16, keep: s.keep }
+        };
+        let (x, y) = (x4 * 4 / params.sub_w, y4 * 4 / params.sub_h);
+        let limits = match along {
+            1 => [limits(&segments[0]), limits(&segments[1])],
+            // The pair is one segment.
+            _ => [limits(&segments[0]), Limits::NONE],
+        };
+        if limits[0].tc | limits[1].tc != 0 {
+            pair::<T, 4>(plane, x, y, vertical, |s| chroma_lines(s, &limits, depth));
         }
     }
 
@@ -243,185 +304,348 @@ impl Input<'_> {
     }
 }
 
-/// Reads `N` samples across the edge at `(x, y)` for four lines along it:
-/// `[k][i]` is sample `k`, counted from the p side, of line `i`.
-#[inline(always)]
-fn load<T: Sample, const N: usize>(
-    plane: &Strip<T>,
-    x: usize,
-    y: usize,
-    vertical: bool,
-) -> [[i32; 4]; N] {
-    let w = plane.width();
-    let mut s = [[0i32; 4]; N];
-    if vertical {
-        let block = &plane.data()[plane.at(x, y) - N / 2..];
-        for i in 0..4 {
-            let line: &[T; N] = block[i * w..][..N].try_into().expect("constant length");
-            for k in 0..N {
-                s[k][i] = line[k].wide() as i32;
-            }
-        }
-    } else {
-        let block = &plane.data()[plane.at(x, y - N / 2)..];
-        for (k, s) in s.iter_mut().enumerate() {
-            let line: &[T; 4] = block[k * w..][..4].try_into().expect("constant length");
-            *s = line.map(|v| v.wide() as i32);
-        }
-    }
-    s
+/// One segment of an edge that may change.
+#[derive(Clone, Copy)]
+struct Segment {
+    strength: u8,
+    qp: i32,
+    beta_offset: i32,
+    tc_offset: i32,
+    /// The sides, p and q, that must not change.
+    keep: [bool; 2],
 }
 
-/// Writes back the samples `from..to` of what [`load`] returned.
+/// How far the filter goes in one segment (8.7.2.5.3).
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    beta: i16,
+    tc: i16,
+    keep: [bool; 2],
+}
+
+impl Limits {
+    /// For a segment that stays as it is.
+    const NONE: Limits = Limits { beta: 0, tc: 0, keep: [false; 2] };
+}
+
+/// Filters eight lines across an edge at `(x, y)`: `f` gets the `N` samples of
+/// each line, half of them on each side, in vectors by their distance to the
+/// edge, and gives back the new ones, or `None` if nothing changes. Four lines
+/// at the end of a picture are followed by copies of the last one.
 #[inline(always)]
-fn store<T: Sample, const N: usize>(
+fn pair<T: Sample, const N: usize>(
     plane: &mut Strip<T>,
     x: usize,
     y: usize,
     vertical: bool,
-    s: &[[i32; 4]; N],
-    from: usize,
-    to: usize,
+    f: impl FnOnce([I16x8; N]) -> Option<[I16x8; N]>,
 ) {
     let w = plane.width();
+    let zero = I16x8::splat(0);
     if vertical {
-        let at = plane.at(x, y) - N / 2;
+        // Always eight samples across, for the transposition.
+        let at = plane.at(x, y) - 4;
         let block = &mut plane.data_mut()[at..];
-        for i in 0..4 {
-            let line = &mut block[i * w..][..N];
-            for k in from..to {
-                line[k] = T::narrow(s[k][i] as u16);
-            }
+        let lines = if 7 * w + 8 <= block.len() { 8 } else { 4 };
+        let row = |i: usize| &block[i.min(lines - 1) * w..][..8];
+        let rows = std::array::from_fn(|i| T::load(row(i).try_into().expect("eight samples")));
+        let mut columns = I16x8::transpose8(rows);
+        let first = 4 - N / 2;
+        let Some(new) = f(std::array::from_fn(|k| columns[first + k])) else {
+            return;
+        };
+        columns[first..first + N].copy_from_slice(&new);
+        for (i, v) in I16x8::transpose8(columns).into_iter().take(lines).enumerate() {
+            let to = &mut block[i * w..][..8];
+            T::store(v, to.try_into().expect("eight samples"));
         }
     } else {
         let at = plane.at(x, y - N / 2);
+        let n = (w - x).min(8);
         let block = &mut plane.data_mut()[at..];
-        for k in from..to {
-            let line: &mut [T; 4] = (&mut block[k * w..][..4])
-                .try_into()
-                .expect("constant length");
-            *line = s[k].map(|v| T::narrow(v as u16));
+        let mut old = [zero; N];
+        for (k, v) in old.iter_mut().enumerate() {
+            let from = &block[k * w..][..n];
+            *v = match from.try_into() {
+                Ok(whole) => T::load(whole),
+                Err(_) => T::load(&std::array::from_fn(|i| from[i.min(n - 1)])),
+            };
+        }
+        let Some(new) = f(old) else {
+            return;
+        };
+        for (k, v) in new.into_iter().enumerate() {
+            let to = &mut block[k * w..][..n];
+            if let Ok(whole) = (&mut *to).try_into() {
+                T::store(v, whole);
+            } else {
+                let mut whole = [T::default(); 8];
+                T::store(v, &mut whole);
+                to.copy_from_slice(&whole[..n]);
+            }
         }
     }
 }
 
-/// Filters four lines of a luma edge (8.7.2.5.3, 8.7.2.5.6, 8.7.2.5.7).
-/// `keep` names the sides, p and q, that must not change.
-#[allow(clippy::too_many_arguments)]
-fn luma_segment<T: Sample>(
-    plane: &mut Strip<T>,
-    x: usize,
-    y: usize,
-    vertical: bool,
-    beta: i32,
-    tc: i32,
-    keep: [bool; 2],
-    max: i32,
-) {
-    // The decisions need two of the four lines, and most segments end here.
-    let w = plane.width();
-    let (along, across) = if vertical { (w, 1) } else { (1, w) };
-    let block = &plane.data()[plane.at(x, y) - 4 * across..][..3 * along + 7 * across + 1];
-    let line =
-        |i: usize| -> [i32; 8] { std::array::from_fn(|k| block[i * along + k * across].wide() as i32) };
-    let ends = [line(0), line(3)];
-    let bend = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
-    let dp = ends.map(|l| bend(l[1], l[2], l[3]));
-    let dq = ends.map(|l| bend(l[6], l[5], l[4]));
-    let d = dp[0] + dq[0] + dp[1] + dq[1];
-    if d >= beta {
-        return;
-    }
-    let strong = (0..2).all(|n| {
-        let l = &ends[n];
-        2 * (dp[n] + dq[n]) < beta >> 2
-            && (l[0] - l[3]).abs() + (l[4] - l[7]).abs() < beta >> 3
-            && (l[3] - l[4]).abs() < (5 * tc + 1) >> 1
-    });
-    let s = load::<T, 8>(plane, x, y, vertical);
+/// The value of each of two segments in its four lanes.
+#[inline(always)]
+fn by_segment(limits: &[Limits; 2], f: impl Fn(&Limits) -> i16) -> I16x8 {
+    I16x8::halves(f(&limits[0]), f(&limits[1]))
+}
+
+/// Filters two segments of a luma edge (8.7.2.5.3, 8.7.2.5.6, 8.7.2.5.7).
+#[inline(always)]
+fn luma_lines(s: [I16x8; 8], limits: &[Limits; 2], depth: u32) -> Option<[I16x8; 8]> {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+    let beta = by_segment(limits, |l| l.beta);
+    let tc = by_segment(limits, |l| l.tc);
+    // The decisions are made on the first and the last line of a segment,
+    // which are the first lane and, reversed, the last one of each half.
+    let both = |v: I16x8| v.add(v.reverse_halves()).first_of_halves();
+    let bend = |a: I16x8, b: I16x8, c: I16x8| a.add(c).abs_diff(b.add(b));
+    let (dp, dq) = (bend(p2, p1, p0), bend(q2, q1, q0));
+    let (smooth_p, smooth_q) = (both(dp), both(dq));
+    let on = smooth_p.add(smooth_q).less(beta);
+    if on.is_zero() {
+        return None;
+    }
+    let d = dp.add(dq);
+    let flat = p3.abs_diff(p0).add(q0.abs_diff(q3)).less(beta.shr::<3>());
+    let (tc2, tc5) = (tc.add(tc), tc.add(tc).add(tc.add(tc)).add(tc));
+    let near = p0.abs_diff(q0).less(tc5.add(I16x8::splat(1)).shr::<1>());
+    let strong = d.add(d).less(beta.shr::<2>()).and(flat).and(near);
+    let strong = strong.and(strong.reverse_halves()).first_of_halves().and(on);
+
+    let two = I16x8::splat(2);
+    let zero = I16x8::splat(0);
+    let clip = |v: I16x8, limit: I16x8| v.max(zero.sub(limit)).min(limit);
     let mut out = s;
-    let (from, to);
-    if strong {
-        for i in 0..4 {
-            let near = |v: i32, sum: i32| v + (sum - v).clamp(-2 * tc, 2 * tc);
-            out[3][i] = near(
-                p0[i],
-                (p2[i] + 2 * p1[i] + 2 * p0[i] + 2 * q0[i] + q1[i] + 4) >> 3,
-            );
-            out[2][i] = near(p1[i], (p2[i] + p1[i] + p0[i] + q0[i] + 2) >> 2);
-            out[1][i] = near(
-                p2[i],
-                (2 * p3[i] + 3 * p2[i] + p1[i] + p0[i] + q0[i] + 4) >> 3,
-            );
-            out[4][i] = near(
-                q0[i],
-                (p1[i] + 2 * p0[i] + 2 * q0[i] + 2 * q1[i] + q2[i] + 4) >> 3,
-            );
-            out[5][i] = near(q1[i], (p0[i] + q0[i] + q1[i] + q2[i] + 2) >> 2);
-            out[6][i] = near(
-                q2[i],
-                (p0[i] + q0[i] + q1[i] + 3 * q2[i] + 2 * q3[i] + 4) >> 3,
-            );
-        }
-        (from, to) = (1, 7);
-    } else {
-        // The second sample of a side changes only where the side is smooth.
-        let side = (beta + (beta >> 1)) >> 3;
-        let (inner_p, inner_q) = (dp[0] + dp[1] < side, dq[0] + dq[1] < side);
-        for i in 0..4 {
-            let delta = (9 * (q0[i] - p0[i]) - 3 * (q1[i] - p1[i]) + 8) >> 4;
-            // Lines that differ this much show an edge of the picture itself.
-            let on = (delta.abs() < tc * 10) as i32;
-            let delta = delta.clamp(-tc, tc);
-            out[3][i] = p0[i] + delta * on;
-            out[4][i] = q0[i] - delta * on;
-            let half = tc >> 1;
-            let dp = ((((p2[i] + p0[i] + 1) >> 1) - p1[i] + delta) >> 1).clamp(-half, half);
-            let dq = ((((q2[i] + q0[i] + 1) >> 1) - q1[i] - delta) >> 1).clamp(-half, half);
-            out[2][i] = p1[i] + dp * on * inner_p as i32;
-            out[5][i] = q1[i] + dq * on * inner_q as i32;
-        }
-        (from, to) = (2, 6);
+    if !on.without(strong).is_zero() {
+        // delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4
+        let (step, outer) = (q0.sub(p0), q1.sub(p1));
+        let three = |v: I16x8| v.add(v).add(v);
+        let third = three(step).sub(outer);
+        let delta = if depth < 12 {
+            three(third).add(I16x8::splat(8)).shr::<4>()
+        } else {
+            // Three times this may not fit, so 16ths and the rest apart.
+            let rest = third.and(I16x8::splat(15));
+            three(third.shr::<4>()).add(three(rest).add(I16x8::splat(8)).shr::<4>())
+        };
+        // Lines that differ this much show an edge of the picture itself.
+        let on = on.and(delta.abs_diff(zero).less(tc5.add(tc5)));
+        let delta = clip(delta, tc);
+        let half = tc.shr::<1>();
+        let side = beta.add(beta.shr::<1>()).shr::<3>();
+        let inner = |p2: I16x8, p1: I16x8, p0: I16x8, delta: I16x8| {
+            let middle = p2.add(p0).add(I16x8::splat(1)).shr::<1>();
+            clip(middle.sub(p1).add(delta).shr::<1>(), half)
+        };
+        let dp = inner(p2, p1, p0, delta).and(on).and(smooth_p.less(side));
+        let dq = inner(q2, q1, q0, zero.sub(delta)).and(on).and(smooth_q.less(side));
+        let delta = delta.and(on);
+        out[2] = p1.add(dp);
+        out[3] = p0.add(delta);
+        out[4] = q0.sub(delta);
+        out[5] = q1.add(dq);
     }
-    for row in &mut out[from..to] {
-        *row = row.map(|v| v.clamp(0, max));
+    if !strong.is_zero() {
+        let sum = p1.add(p0).add(q0);
+        let sum_q = p0.add(q0).add(q1);
+        let new = |old: I16x8, v: I16x8| old.add(clip(v.sub(old), tc2));
+        let four = I16x8::splat(4);
+        // Each is the rounded mean that 8.7.2.5.7 has, from shared parts.
+        out[3] = strong.select(new(p0, sum.add(sum).add(p2).add(q1).add(four).shr::<3>()), out[3]);
+        out[2] = strong.select(new(p1, sum.add(p2).add(two).shr::<2>()), out[2]);
+        let far = p3.add(p2).add(p3).add(p2).add(p2);
+        out[1] = strong.select(new(p2, far.add(sum).add(four).shr::<3>()), out[1]);
+        out[4] = strong.select(new(q0, sum_q.add(sum_q).add(q2).add(p1).add(four).shr::<3>()), out[4]);
+        out[5] = strong.select(new(q1, sum_q.add(q2).add(two).shr::<2>()), out[5]);
+        let far = q3.add(q2).add(q3).add(q2).add(q2);
+        out[6] = strong.select(new(q2, far.add(sum_q).add(four).shr::<3>()), out[6]);
     }
-    store(
-        plane,
-        x,
-        y,
-        vertical,
-        &out,
-        if keep[0] { 4 } else { from },
-        if keep[1] { 4 } else { to },
-    );
+    Some(finish(s, out, limits, depth))
 }
 
-/// Filters four lines of a chroma edge (8.7.2.5.8).
-fn chroma_segment<T: Sample>(
-    plane: &mut Strip<T>,
-    x: usize,
-    y: usize,
-    vertical: bool,
-    tc: i32,
-    keep: [bool; 2],
-    max: i32,
-) {
-    let mut s = load::<T, 4>(plane, x, y, vertical);
+/// Filters two segments of a chroma edge (8.7.2.5.8).
+#[inline(always)]
+fn chroma_lines(s: [I16x8; 4], limits: &[Limits; 2], depth: u32) -> Option<[I16x8; 4]> {
     let [p1, p0, q0, q1] = s;
-    for i in 0..4 {
-        let delta = ((((q0[i] - p0[i]) * 4) + p1[i] - q1[i] + 4) >> 3).clamp(-tc, tc);
-        s[1][i] = (p0[i] + delta).clamp(0, max);
-        s[2][i] = (q0[i] - delta).clamp(0, max);
+    let tc = by_segment(limits, |l| l.tc);
+    let step = q0.sub(p0);
+    let step = step.add(step);
+    let delta = step.add(step).add(p1).sub(q1).add(I16x8::splat(4)).shr::<3>();
+    let delta = delta.max(I16x8::splat(0).sub(tc)).min(tc);
+    Some(finish(s, [p1, p0.add(delta), q0.sub(delta), q1], limits, depth))
+}
+
+/// Clamps new samples to their range, and puts back the sides that must not
+/// change.
+#[inline(always)]
+fn finish<const N: usize>(
+    old: [I16x8; N],
+    mut new: [I16x8; N],
+    limits: &[Limits; 2],
+    depth: u32,
+) -> [I16x8; N] {
+    let max = ((1u32 << depth) - 1) as i16;
+    for v in &mut new[1..N - 1] {
+        *v = v.clamp(0, max);
     }
-    store(
-        plane,
-        x,
-        y,
-        vertical,
-        &s,
-        if keep[0] { 2 } else { 1 },
-        if keep[1] { 2 } else { 3 },
-    );
+    for side in 0..2 {
+        if limits.iter().any(|l| l.keep[side]) {
+            let keep = by_segment(limits, |l| -(l.keep[side] as i16));
+            for k in side * N / 2..(side + 1) * N / 2 {
+                new[k] = keep.select(old[k], new[k]);
+            }
+        }
+    }
+    new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One line of a luma segment (8.7.2.5.6, 8.7.2.5.7) after its decisions.
+    fn line(s: [i32; 8], strong: bool, inner: [bool; 2], tc: i32) -> [i32; 8] {
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+        if strong {
+            let near = |v: i32, sum: i32| v + (sum - v).clamp(-2 * tc, 2 * tc);
+            return [
+                p3,
+                near(p2, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3),
+                near(p1, (p2 + p1 + p0 + q0 + 2) >> 2),
+                near(p0, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3),
+                near(q0, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3),
+                near(q1, (p0 + q0 + q1 + q2 + 2) >> 2),
+                near(q2, (p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3),
+                q3,
+            ];
+        }
+        let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+        if delta.abs() >= tc * 10 {
+            return s;
+        }
+        let delta = delta.clamp(-tc, tc);
+        let half = tc >> 1;
+        let dp = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-half, half);
+        let dq = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-half, half);
+        [
+            p3,
+            p2,
+            p1 + dp * inner[0] as i32,
+            p0 + delta,
+            q0 - delta,
+            q1 + dq * inner[1] as i32,
+            q2,
+            q3,
+        ]
+    }
+
+    /// Four lines of a luma edge as 8.7.2.5.3 has them.
+    fn luma_segment(lines: [[i32; 8]; 4], limits: Limits, max: i32) -> [[i32; 8]; 4] {
+        let (beta, tc) = (limits.beta as i32, limits.tc as i32);
+        let bend = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
+        let ends = [lines[0], lines[3]];
+        let dp = ends.map(|l| bend(l[1], l[2], l[3]));
+        let dq = ends.map(|l| bend(l[6], l[5], l[4]));
+        if dp[0] + dq[0] + dp[1] + dq[1] >= beta {
+            return lines;
+        }
+        let strong = (0..2).all(|n| {
+            let l = &ends[n];
+            2 * (dp[n] + dq[n]) < beta >> 2
+                && (l[0] - l[3]).abs() + (l[4] - l[7]).abs() < beta >> 3
+                && (l[3] - l[4]).abs() < (5 * tc + 1) >> 1
+        });
+        let side = (beta + (beta >> 1)) >> 3;
+        let inner = [dp[0] + dp[1] < side, dq[0] + dq[1] < side];
+        lines.map(|old| {
+            let mut new = line(old, strong, inner, tc).map(|v| v.clamp(0, max));
+            for side in 0..2 {
+                if limits.keep[side] {
+                    new[4 * side..][..4].copy_from_slice(&old[4 * side..][..4]);
+                }
+            }
+            new
+        })
+    }
+
+    fn chroma_line([p1, p0, q0, q1]: [i32; 4], limits: Limits, max: i32) -> [i32; 4] {
+        let tc = limits.tc as i32;
+        let delta = (((q0 - p0) * 4 + p1 - q1 + 4) >> 3).clamp(-tc, tc);
+        let new = [(p0 + delta).clamp(0, max), (q0 - delta).clamp(0, max)];
+        [p1, if limits.keep[0] { p0 } else { new[0] }, if limits.keep[1] { q0 } else { new[1] }, q1]
+    }
+
+    /// Eight lines across an edge in the middle of a plane, in both directions,
+    /// for steps and noise that lead to all decisions.
+    #[test]
+    fn edges_match_the_definition() {
+        let mut seed = 5u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) % n) as i32
+        };
+        let mut seen = [0; 2];
+        for round in 0..12_000 {
+            let depth = [8, 10, 12][round % 3];
+            let (max, scale) = ((1 << depth) - 1, 1 << (depth - 8));
+            let base = [0, 128 * scale, max][next(3) as usize];
+            let (step, noise) = ((next(80) - 40) * scale, 1 + next(6) * scale);
+            let mut samples = vec![0u16; 16 * 16];
+            for (i, v) in samples.iter_mut().enumerate() {
+                let side = if i % 16 < 8 { 0 } else { step };
+                *v = (base + side + next(noise as u32)).clamp(0, max) as u16;
+            }
+            let limits = [0; 2].map(|_| Limits {
+                beta: (next(65) * scale) as i16,
+                tc: (next(25) * scale) as i16,
+                keep: [next(8) == 0, next(8) == 0],
+            });
+            let old: [[i32; 16]; 8] =
+                std::array::from_fn(|y| std::array::from_fn(|x| samples[(y + 4) * 16 + x] as i32));
+            let across = |y: usize| -> [i32; 8] { old[y][4..12].try_into().unwrap() };
+            let mut luma = old;
+            for half in 0..2 {
+                let lines = std::array::from_fn(|i| across(4 * half + i));
+                let new = luma_segment(lines, limits[half], max);
+                seen[(new != lines) as usize] += 1;
+                for i in 0..4 {
+                    luma[4 * half + i][4..12].copy_from_slice(&new[i]);
+                }
+            }
+            let mut chroma = old;
+            for (y, row) in chroma.iter_mut().enumerate() {
+                let new = chroma_line(row[6..10].try_into().unwrap(), limits[y / 4], max);
+                row[6..10].copy_from_slice(&new);
+            }
+            for vertical in [true, false] {
+                let turned: Vec<u16> = (0..256)
+                    .map(|i| if vertical { samples[i] } else { samples[i % 16 * 16 + i / 16] })
+                    .collect();
+                let (x, y) = if vertical { (8, 4) } else { (4, 8) };
+                for (want, is_luma) in [(&luma, true), (&chroma, false)] {
+                    let mut got = turned.clone();
+                    let mut plane = Strip::new(&mut got, 16, 16);
+                    if is_luma {
+                        pair::<_, 8>(&mut plane, x, y, vertical, |s| luma_lines(s, &limits, depth));
+                    } else {
+                        pair::<_, 4>(&mut plane, x, y, vertical, |s| chroma_lines(s, &limits, depth));
+                    }
+                    for i in 0..256 {
+                        let (line, at) = if vertical { (i / 16, i % 16) } else { (i % 16, i / 16) };
+                        let want = match line {
+                            4..=11 => want[line - 4][at],
+                            _ => turned[i] as i32,
+                        };
+                        let place = (round, vertical, is_luma, line, at);
+                        assert_eq!(got[i] as i32, want, "{place:?} {limits:?}");
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 3000), "{seen:?}");
+    }
 }

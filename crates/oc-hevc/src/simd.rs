@@ -358,6 +358,82 @@ mod imp {
             unsafe { vst1_u8(d.as_mut_ptr(), vqmovun_s16(self.0)) }
         }
 
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(unsafe { vaddq_s16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            Self(unsafe { vsubq_s16(self.0, o.0) })
+        }
+
+        /// The distance to `o`, for values less than 2^15 apart.
+        #[inline(always)]
+        pub fn abs_diff(self, o: Self) -> Self {
+            Self(unsafe { vabdq_s16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(unsafe { vminq_s16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(unsafe { vmaxq_s16(self.0, o.0) })
+        }
+
+        /// `self >> N`.
+        #[inline(always)]
+        pub fn shr<const N: i32>(self) -> Self {
+            Self(unsafe { vshrq_n_s16::<N>(self.0) })
+        }
+
+        /// All bits of the lanes that are less than those of `o`.
+        #[inline(always)]
+        pub fn less(self, o: Self) -> Self {
+            Self(unsafe { vreinterpretq_s16_u16(vcltq_s16(self.0, o.0)) })
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(unsafe { vandq_s16(self.0, o.0) })
+        }
+
+        /// `self` without the bits of `mask`.
+        #[inline(always)]
+        pub fn without(self, mask: Self) -> Self {
+            Self(unsafe { vbicq_s16(self.0, mask.0) })
+        }
+
+        /// The lanes of `a` where those of `self` are ones, and of `b` where
+        /// they are zero.
+        #[inline(always)]
+        pub fn select(self, a: Self, b: Self) -> Self {
+            Self(unsafe { vbslq_s16(vreinterpretq_u16_s16(self.0), a.0, b.0) })
+        }
+
+        #[inline(always)]
+        pub fn is_zero(self) -> bool {
+            unsafe { vmaxvq_u32(vreinterpretq_u32_s16(self.0)) == 0 }
+        }
+
+        /// Each half in reverse order.
+        #[inline(always)]
+        pub fn reverse_halves(self) -> Self {
+            Self(unsafe { vrev64q_s16(self.0) })
+        }
+
+        /// The first lane of each half in all of its lanes.
+        #[inline(always)]
+        pub fn first_of_halves(self) -> Self {
+            unsafe {
+                let pairs = vreinterpretq_s32_s16(vtrn1q_s16(self.0, self.0));
+                Self(vreinterpretq_s16_s32(vtrn1q_s32(pairs, pairs)))
+            }
+        }
+
         /// Four lanes of `a` and then four of `b`.
         #[inline(always)]
         pub fn halves(a: i16, b: i16) -> Self {
@@ -620,6 +696,79 @@ mod imp {
             Self(unsafe { _mm_set1_epi16(v) })
         }
 
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(unsafe { _mm_add_epi16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            Self(unsafe { _mm_sub_epi16(self.0, o.0) })
+        }
+
+        /// The distance to `o`, for values less than 2^15 apart.
+        #[inline(always)]
+        pub fn abs_diff(self, o: Self) -> Self {
+            self.max(o).sub(self.min(o))
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(unsafe { _mm_min_epi16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(unsafe { _mm_max_epi16(self.0, o.0) })
+        }
+
+        /// `self >> N`.
+        #[inline(always)]
+        pub fn shr<const N: i32>(self) -> Self {
+            Self(unsafe { _mm_srai_epi16::<N>(self.0) })
+        }
+
+        /// All bits of the lanes that are less than those of `o`.
+        #[inline(always)]
+        pub fn less(self, o: Self) -> Self {
+            Self(unsafe { _mm_cmplt_epi16(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(unsafe { _mm_and_si128(self.0, o.0) })
+        }
+
+        /// `self` without the bits of `mask`.
+        #[inline(always)]
+        pub fn without(self, mask: Self) -> Self {
+            Self(unsafe { _mm_andnot_si128(mask.0, self.0) })
+        }
+
+        /// The lanes of `a` where those of `self` are ones, and of `b` where
+        /// they are zero.
+        #[inline(always)]
+        pub fn select(self, a: Self, b: Self) -> Self {
+            Self(unsafe { _mm_or_si128(a.and(self).0, b.without(self).0) })
+        }
+
+        #[inline(always)]
+        pub fn is_zero(self) -> bool {
+            unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(self.0, _mm_setzero_si128())) == 0xffff }
+        }
+
+        /// Each half in reverse order.
+        #[inline(always)]
+        pub fn reverse_halves(self) -> Self {
+            Self(unsafe { _mm_shufflehi_epi16::<0b00_01_10_11>(_mm_shufflelo_epi16::<0b00_01_10_11>(self.0)) })
+        }
+
+        /// The first lane of each half in all of its lanes.
+        #[inline(always)]
+        pub fn first_of_halves(self) -> Self {
+            Self(unsafe { _mm_shufflehi_epi16::<0>(_mm_shufflelo_epi16::<0>(self.0)) })
+        }
+
         /// Four lanes of `a` and then four of `b`.
         #[inline(always)]
         pub fn halves(a: i16, b: i16) -> Self {
@@ -795,6 +944,79 @@ mod imp {
         #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self([v; 8])
+        }
+
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_add(o.0[i])))
+        }
+
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].wrapping_sub(o.0[i])))
+        }
+
+        /// The distance to `o`, for values less than 2^15 apart.
+        #[inline(always)]
+        pub fn abs_diff(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].abs_diff(o.0[i]) as i16))
+        }
+
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].min(o.0[i])))
+        }
+
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].max(o.0[i])))
+        }
+
+        /// `self >> N`.
+        #[inline(always)]
+        pub fn shr<const N: i32>(self) -> Self {
+            Self(self.0.map(|v| v >> N))
+        }
+
+        /// All bits of the lanes that are less than those of `o`.
+        #[inline(always)]
+        pub fn less(self, o: Self) -> Self {
+            Self(from_fn(|i| -((self.0[i] < o.0[i]) as i16)))
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] & o.0[i]))
+        }
+
+        /// `self` without the bits of `mask`.
+        #[inline(always)]
+        pub fn without(self, mask: Self) -> Self {
+            Self(from_fn(|i| self.0[i] & !mask.0[i]))
+        }
+
+        /// The lanes of `a` where those of `self` are ones, and of `b` where
+        /// they are zero.
+        #[inline(always)]
+        pub fn select(self, a: Self, b: Self) -> Self {
+            Self(from_fn(|i| if self.0[i] != 0 { a.0[i] } else { b.0[i] }))
+        }
+
+        #[inline(always)]
+        pub fn is_zero(self) -> bool {
+            self.0 == [0; 8]
+        }
+
+        /// Each half in reverse order.
+        #[inline(always)]
+        pub fn reverse_halves(self) -> Self {
+            Self(from_fn(|i| self.0[i ^ 3]))
+        }
+
+        /// The first lane of each half in all of its lanes.
+        #[inline(always)]
+        pub fn first_of_halves(self) -> Self {
+            Self(from_fn(|i| self.0[i & 4]))
         }
 
         /// Four lanes of `a` and then four of `b`.
