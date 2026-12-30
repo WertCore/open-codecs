@@ -136,8 +136,8 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
     unsafe {
         buffer.Lock(
             &mut pointer,
-            Some(std::ptr::from_mut(&mut maximum)),
-            Some(std::ptr::from_mut(&mut current)),
+            Some(&mut maximum),
+            Some(&mut current),
         )?
     };
     if pointer.is_null() || current as usize > maximum as usize {
@@ -165,8 +165,8 @@ fn write_sample(sample: &IMFSample, data: &[u8]) -> Result<()> {
     unsafe {
         buffer.Lock(
             &mut pointer,
-            Some(std::ptr::from_mut(&mut maximum)),
-            Some(std::ptr::from_mut(&mut current)),
+            Some(&mut maximum),
+            Some(&mut current),
         )?
     };
     if pointer.is_null() || (maximum as usize) < data.len() {

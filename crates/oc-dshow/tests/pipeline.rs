@@ -282,7 +282,7 @@ fn input_media_type(width: u32, height: u32, extradata: &[u8]) -> AM_MEDIA_TYPE 
             ..Default::default()
         };
         (*memory).cbSequenceHeader = extradata.len() as u32;
-        let destination = (memory as *mut u8).add(std::mem::offset_of!(MPEG2VIDEOINFO, dwSequenceHeader));
+        let destination = std::ptr::addr_of_mut!((*(memory as *mut MPEG2VIDEOINFO)).dwSequenceHeader) as *mut u8;
         std::ptr::copy_nonoverlapping(extradata.as_ptr(), destination, extradata.len());
         AM_MEDIA_TYPE {
             majortype: MEDIATYPE_Video,

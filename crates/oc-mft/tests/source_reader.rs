@@ -149,10 +149,10 @@ fn source_reader_decodes_through_the_local_transform() {
             let result = reader.ReadSample(
                 FIRST_VIDEO,
                 0,
-                Some(std::ptr::from_mut(&mut actual_stream)),
-                Some(std::ptr::from_mut(&mut flags)),
-                Some(std::ptr::from_mut(&mut timestamp)),
-                Some(std::ptr::from_mut(&mut sample)),
+                Some(&mut actual_stream),
+                Some(&mut flags),
+                Some(&mut timestamp),
+                Some(&mut sample),
             );
             if result.is_err() {
                 break;
