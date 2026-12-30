@@ -62,6 +62,107 @@ impl Place {
 /// same slice and tile, and with constrained intra prediction in an intra
 /// block.
 fn gather<T: Sample>(pic: &Canvas<T>, place: Place, border: &mut Border<T>) {
+    // The samples come in runs that are there or not as a whole: those beside
+    // the block, and those that belong to the next blocks of the same size.
+    // Only constrained intra prediction, and blocks that are not square in
+    // luma, have to ask for every cell.
+    let square = pic.shift_x(place.c) == pic.shift_y(place.c);
+    if pic.constrained_intra || !square {
+        gather_cells(pic, place, border);
+    } else {
+        gather_blocks(pic, place, border);
+    }
+}
+
+/// [`gather`] where neighbouring blocks are available as a whole.
+fn gather_blocks<T: Sample>(pic: &Canvas<T>, place: Place, border: &mut Border<T>) {
+    let Place { c, x, y, n, .. } = place;
+    let shift = pic.shift_x(c);
+    let plane = pic.plane(c);
+    let (data, stride) = (plane.data(), plane.width());
+    let width_in_ctbs = pic.format.width.div_ceil(1 << place.log2_ctb);
+    let here = (x << shift, y << shift);
+    let owned = |x: usize, y: usize| pic.info.same_owner((x << shift, y << shift), here);
+    // Whether the block at a position comes before this one.
+    let earlier = |x: usize, y: usize| {
+        owned(x, y)
+            && place.address(width_in_ctbs, x << shift, y << shift)
+                <= place.address(width_in_ctbs, here.0, here.1)
+    };
+    // The blocks at the left and above are, if they are there at all.
+    let left = x > 0 && owned(x - 1, y);
+    let above = y > 0 && owned(x, y - 1);
+    let below = if x > 0 && y + n < plane.height() && earlier(x - 1, y + n) {
+        n.min(plane.height() - y - n)
+    } else {
+        0
+    };
+    let right = if y > 0 && x + n < plane.width() && earlier(x + n, y - 1) {
+        n.min(plane.width() - x - n)
+    } else {
+        0
+    };
+    let corner = 2 * n;
+    // The rows at the left that count, `left` and `below` being either both
+    // there, or one of them, next to each other.
+    let rows = if left { 0 } else { n }..if below > 0 { n + below } else { n };
+    let count = rows.len();
+    let start = corner - rows.end.max(rows.start);
+    if count > 0 {
+        let column = &data[plane.at(x - 1, y + rows.start)..][..(count - 1) * stride + 1];
+        let to = &mut border[start..start + count];
+        for (i, to) in to.iter_mut().rev().enumerate() {
+            *to = column[i * stride];
+        }
+    }
+    let has_corner = x > 0 && y > 0 && owned(x - 1, y - 1);
+    if has_corner {
+        border[corner] = data[plane.at(x - 1, y - 1)];
+    }
+    if above {
+        let from = plane.at(x, y - 1);
+        border[corner + 1..][..n].copy_from_slice(&data[from..from + n]);
+    }
+    if right > 0 {
+        let from = plane.at(x + n, y - 1);
+        border[corner + 1 + n..][..right].copy_from_slice(&data[from..from + right]);
+    }
+    // What is missing repeats what is before it, and at the start what is
+    // after it.
+    let first = if count > 0 {
+        start
+    } else if has_corner {
+        corner
+    } else if above {
+        corner + 1
+    } else if right > 0 {
+        corner + 1 + n
+    } else {
+        border[..=4 * n].fill(T::narrow(1 << (pic.depth(c) - 1)));
+        return;
+    };
+    let sample = border[first];
+    border[..first].fill(sample);
+    let mut repeat = |from: usize, to: usize| {
+        let sample = border[from - 1];
+        border[from..to].fill(sample);
+    };
+    if count > 0 && !left {
+        repeat(n, corner);
+    }
+    if first < corner && !has_corner {
+        repeat(corner, corner + 1);
+    }
+    if first <= corner && !above {
+        repeat(corner + 1, corner + 1 + n);
+    }
+    if right < n {
+        repeat(corner + 1 + n + right, 4 * n + 1);
+    }
+}
+
+/// [`gather`] cell by cell.
+fn gather_cells<T: Sample>(pic: &Canvas<T>, place: Place, border: &mut Border<T>) {
     let Place { c, x, y, n, .. } = place;
     let (sx, sy) = (pic.shift_x(c), pic.shift_y(c));
     let plane = pic.plane(c);
@@ -79,12 +180,7 @@ fn gather<T: Sample>(pic: &Canvas<T>, place: Place, border: &mut Border<T>) {
     // How many samples from the block on down and to the right exist at all.
     let below = plane.height().saturating_sub(y);
     let right = plane.width().saturating_sub(x);
-    // The samples come in runs that are there or not as a whole: those beside
-    // the block, and those that belong to the next blocks of the same size.
-    // Only constrained intra prediction, and blocks that are not square in
-    // luma, have to ask for every cell.
-    let by_cell = pic.constrained_intra || sx != sy;
-    let step = |shift: u32| if by_cell { (4 >> shift).max(1) } else { n };
+    let step = |shift: u32| (4 >> shift).max(1);
 
     // From the lowest sample at the left to the last one at the top, missing
     // ones repeat the one before them, and those at the start the first that
@@ -594,6 +690,48 @@ mod tests {
         smooth(&mut border, 32, true, 8);
         assert_eq!((border[1], border[64], border[127]), (107, 100, 93));
         assert_eq!((border[32], border[96]), (104, 97));
+    }
+
+    /// Asking for every cell and for whole blocks comes to the same.
+    #[test]
+    fn whole_blocks_are_there_like_their_cells() {
+        use crate::picture::Owner;
+        let mut picture = Picture::new(80, 72, 8, 1);
+        for c in 0..3 {
+            for (i, v) in picture.plane_mut(c).data.iter_mut().enumerate() {
+                *v = (i * 7919 % 251) as u16;
+            }
+        }
+        for (log2_ctb, slices) in [(4, false), (4, true), (6, false)] {
+            picture.info = crate::picture::PicInfo::with_rows(20, 18, 18, log2_ctb);
+            for (i, y) in (0..72).step_by(1 << log2_ctb).enumerate() {
+                for (k, x) in (0..80).step_by(1 << log2_ctb).enumerate() {
+                    // The second slice begins in the middle of a row.
+                    let slice = (slices && (i, k) >= (1, 2)) as u32;
+                    picture.info.set_owner(x, y, Owner { slice, tile: 0 });
+                }
+            }
+            picture.with_canvas(|canvas| {
+                for c in 0..2 {
+                    let (width, height) = (canvas.plane(c).width(), canvas.plane(c).height());
+                    for n in [4, 8, 16, 32] {
+                        if n << canvas.shift_x(c) > 1 << log2_ctb {
+                            continue;
+                        }
+                        for (x, y) in (0..height / n * n)
+                            .step_by(n)
+                            .flat_map(|y| (0..width / n * n).step_by(n).map(move |x| (x, y)))
+                        {
+                            let place = Place { c, x, y, n, log2_ctb, log2_min_tb: 2 };
+                            let mut got = [[0u16; BORDER]; 2];
+                            gather_cells(canvas, place, &mut got[0]);
+                            gather_blocks(canvas, place, &mut got[1]);
+                            assert_eq!(got[0], got[1], "{c} ({x},{y}) {n} {log2_ctb} {slices}");
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /// Blocks in the middle of a picture whose samples say where they are.
