@@ -6,12 +6,11 @@
 //! only 16-bit sums across, and 16-bit factors down. Kernels work on groups
 //! of eight columns and are written once, on the vectors of [`crate::simd`].
 
-use std::marker::PhantomData;
-
 use crate::simd::{
     halves, halves_mut, part, part_mut, with_avx2, Factor, I16x8, I32x8, Lane, Pixel,
 };
 use crate::tables::{SUBPEL_FILTERS, WARPED_FILTERS};
+use crate::view::{View, ViewMut};
 
 const GROUP: usize = 8;
 /// Row length of the intermediate blocks: the widest prediction.
@@ -118,75 +117,6 @@ pub struct Fetch {
 pub struct Target<'a, P> {
     pub samples: &'a mut [P],
     pub stride: usize,
-}
-
-/// Rows of values, with the bounds of all of them checked at once.
-#[derive(Clone, Copy)]
-struct View<'a, T> {
-    start: *const T,
-    stride: usize,
-    w: usize,
-    h: usize,
-    values: PhantomData<&'a [T]>,
-}
-
-impl<'a, T> View<'a, T> {
-    #[inline(always)]
-    fn new(values: &'a [T], stride: usize, w: usize, h: usize) -> Self {
-        assert!(h > 0 && (h - 1) * stride + w <= values.len());
-        View {
-            start: values.as_ptr(),
-            stride,
-            w,
-            h,
-            values: PhantomData,
-        }
-    }
-
-    /// `N` values of row `y` from `x` on.
-    ///
-    /// # Safety
-    /// They have to be inside of the view.
-    #[inline(always)]
-    unsafe fn at<const N: usize>(&self, y: usize, x: usize) -> &'a [T; N] {
-        debug_assert!(y < self.h && x + N <= self.w);
-        // SAFETY: `new` checked the last row, and the others come before it.
-        unsafe { &*self.start.add(y * self.stride + x).cast() }
-    }
-}
-
-/// [`View`] for writing.
-struct ViewMut<'a, T> {
-    start: *mut T,
-    stride: usize,
-    w: usize,
-    h: usize,
-    values: PhantomData<&'a mut [T]>,
-}
-
-impl<'a, T> ViewMut<'a, T> {
-    #[inline(always)]
-    fn new(values: &'a mut [T], stride: usize, w: usize, h: usize) -> Self {
-        assert!(h > 0 && (h - 1) * stride + w <= values.len());
-        ViewMut {
-            start: values.as_mut_ptr(),
-            stride,
-            w,
-            h,
-            values: PhantomData,
-        }
-    }
-
-    /// As for [`View::at`].
-    ///
-    /// # Safety
-    /// The values have to be inside of the view.
-    #[inline(always)]
-    unsafe fn at<const N: usize>(&mut self, y: usize, x: usize) -> &mut [T; N] {
-        debug_assert!(y < self.h && x + N <= self.w);
-        // SAFETY: as above, and `&mut self` rules out a second reference.
-        unsafe { &mut *self.start.add(y * self.stride + x).cast() }
-    }
 }
 
 /// Calls `$f::<N>` for the width `$w` of a block.

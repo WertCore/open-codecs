@@ -29,8 +29,8 @@ pub struct Filters<P> {
     /// that is under way, and those of the stripe before.
     lines: [Vec<P>; 3],
     restore: restore::Scratch,
-    /// Two rows of edges, joined at the boundaries of tiles.
-    edges: [Vec<u8>; 2],
+    /// Four rows of edges, joined at the boundaries of tiles.
+    edges: [Vec<u8>; 4],
     /// The luma row up to which everything is done.
     done: usize,
 }
@@ -164,13 +164,16 @@ impl<P: Pixel> Filters<P> {
                 .div_ceil(MI_SIZE << suby)
                 .min(to >> suby);
             let stride = target.stride[plane];
-            let [first, second] = &mut self.edges;
-            for r in (from >> suby..seen_rows).step_by(2) {
+            let copies = &mut self.edges;
+            for r in (from >> suby..seen_rows).step_by(4) {
+                let [a, b, c, d] = &mut *copies;
                 // SAFETY: passed on to the caller.
                 let edges = unsafe {
                     [
-                        edge_row(frame, plane, 0, r, seen_cols, first),
-                        edge_row(frame, plane, 0, r + 1, seen_cols, second),
+                        edge_row(frame, plane, 0, r, seen_cols, a),
+                        edge_row(frame, plane, 0, r + 1, seen_cols, b),
+                        edge_row(frame, plane, 0, r + 2, seen_cols, c),
+                        edge_row(frame, plane, 0, r + 3, seen_cols, d),
                     ]
                 };
                 let samples = &mut target.planes[plane][(r * 4 - target.first[plane]) * stride..];
@@ -178,7 +181,7 @@ impl<P: Pixel> Filters<P> {
             }
             for r in (from >> suby).max(1)..seen_rows {
                 // SAFETY: passed on to the caller.
-                let edges = unsafe { edge_row(frame, plane, 1, r, seen_cols, first) };
+                let edges = unsafe { edge_row(frame, plane, 1, r, seen_cols, &mut copies[0]) };
                 // Chroma reaches no further than four rows.
                 let before = if r > 1 && plane == 0 { 8 } else { 4 };
                 let start = (r * 4 - before - target.first[plane]) * stride;

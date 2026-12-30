@@ -17,8 +17,8 @@
 //! name rather than decoded wrongly.
 
 pub mod bitreader;
-pub mod cdf;
 mod cdef;
+pub mod cdf;
 mod cdfs;
 pub mod constants;
 mod deblock;
@@ -59,6 +59,7 @@ mod threads;
 /// A transcription of the specification that tests compare with.
 #[cfg(test)]
 mod transform;
+mod view;
 mod warp;
 
 pub use decode::{
@@ -83,7 +84,10 @@ impl StreamInfo {
         self.frames
             .first()
             .map(|f| (f.frame_width, f.frame_height))
-            .unwrap_or((self.sequence.max_frame_width, self.sequence.max_frame_height))
+            .unwrap_or((
+                self.sequence.max_frame_width,
+                self.sequence.max_frame_height,
+            ))
     }
 }
 

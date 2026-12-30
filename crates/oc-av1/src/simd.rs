@@ -602,10 +602,172 @@ mod imp {
             unsafe {
                 match n {
                     0 => Self::narrow(v),
+                    3 => Self(narrow!(3)),
                     4 => Self(narrow!(4)),
                     5 => Self(narrow!(5)),
                     6 => Self(narrow!(6)),
                     _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
+                }
+            }
+        }
+
+        /// Stores the first eight bytes.
+        #[inline(always)]
+        pub fn store_low(self, d: &mut [u8; 8]) {
+            unsafe { vst1_u8(d.as_mut_ptr(), vget_low_u8(self.0)) }
+        }
+
+        /// Stores the last eight bytes.
+        #[inline(always)]
+        pub fn store_high(self, d: &mut [u8; 8]) {
+            unsafe { vst1_u8(d.as_mut_ptr(), vget_high_u8(self.0)) }
+        }
+
+        /// Each value four times.
+        #[inline(always)]
+        pub fn spread(v: [u8; 4]) -> Self {
+            unsafe {
+                let v = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes(v)));
+                let v = vzip1q_u8(v, v);
+                let v = vreinterpretq_u16_u8(v);
+                Self(vreinterpretq_u8_u16(vzip1q_u16(v, v)))
+            }
+        }
+
+        /// Shifts bytes right as unsigned numbers.
+        #[inline(always)]
+        pub fn shr<const N: i32>(self) -> Self {
+            Self(unsafe { vshrq_n_u8::<N>(self.0) })
+        }
+
+        /// Shifts signed bytes right.
+        #[inline(always)]
+        pub fn shr_signed<const N: i32>(self) -> Self {
+            Self(unsafe { vreinterpretq_u8_s8(vshrq_n_s8::<N>(vreinterpretq_s8_u8(self.0))) })
+        }
+
+        /// `|self - o|`.
+        #[inline(always)]
+        pub fn distance(self, o: Self) -> Self {
+            Self(unsafe { vabdq_u8(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(unsafe { vandq_u8(self.0, o.0) })
+        }
+
+        /// `self & !o`.
+        #[inline(always)]
+        pub fn and_not(self, o: Self) -> Self {
+            Self(unsafe { vbicq_u8(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub fn xor(self, o: Self) -> Self {
+            Self(unsafe { veorq_u8(self.0, o.0) })
+        }
+
+        /// `self` where `mask` is all ones, `o` where it is 0.
+        #[inline(always)]
+        pub fn select(self, o: Self, mask: Self) -> Self {
+            Self(unsafe { vbslq_u8(mask.0, self.0, o.0) })
+        }
+
+        /// All ones in the lanes that are at most those of `o`.
+        #[inline(always)]
+        pub fn at_most(self, o: Self) -> Self {
+            Self(unsafe { vcleq_u8(self.0, o.0) })
+        }
+
+        /// Whether any lane of a mask is set.
+        #[inline(always)]
+        pub fn any(self) -> bool {
+            unsafe {
+                let half = vshrn_n_u16::<4>(vreinterpretq_u16_u8(self.0));
+                vget_lane_u64::<0>(vreinterpret_u64_u8(half)) != 0
+            }
+        }
+
+        /// `self + o`, at most 255.
+        #[inline(always)]
+        pub fn saturating_add(self, o: Self) -> Self {
+            Self(unsafe { vqaddq_u8(self.0, o.0) })
+        }
+
+        /// `self + o` for signed bytes, saturated.
+        #[inline(always)]
+        pub fn add_signed(self, o: Self) -> Self {
+            unsafe {
+                let sum = vqaddq_s8(vreinterpretq_s8_u8(self.0), vreinterpretq_s8_u8(o.0));
+                Self(vreinterpretq_u8_s8(sum))
+            }
+        }
+
+        /// `self - o` for signed bytes, saturated.
+        #[inline(always)]
+        pub fn sub_signed(self, o: Self) -> Self {
+            unsafe {
+                let sum = vqsubq_s8(vreinterpretq_s8_u8(self.0), vreinterpretq_s8_u8(o.0));
+                Self(vreinterpretq_u8_s8(sum))
+            }
+        }
+
+        /// `sum + self`, by halves.
+        #[inline(always)]
+        pub fn add_bytes_to(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            unsafe {
+                let [lo, hi] = [
+                    vreinterpretq_u16_s16(sum[0].0),
+                    vreinterpretq_u16_s16(sum[1].0),
+                ];
+                [
+                    I16x8(vreinterpretq_s16_u16(vaddw_u8(lo, vget_low_u8(self.0)))),
+                    I16x8(vreinterpretq_s16_u16(vaddw_high_u8(hi, self.0))),
+                ]
+            }
+        }
+
+        /// `sum - self`, by halves.
+        #[inline(always)]
+        pub fn sub_bytes_from(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            unsafe {
+                let [lo, hi] = [
+                    vreinterpretq_u16_s16(sum[0].0),
+                    vreinterpretq_u16_s16(sum[1].0),
+                ];
+                [
+                    I16x8(vreinterpretq_s16_u16(vsubw_u8(lo, vget_low_u8(self.0)))),
+                    I16x8(vreinterpretq_s16_u16(vsubw_high_u8(hi, self.0))),
+                ]
+            }
+        }
+
+        /// Exchanges rows and columns of the 8x8 bytes in the first halves, and
+        /// of those in the second halves.
+        #[inline(always)]
+        pub fn transpose(v: &mut [Self; 8]) {
+            unsafe {
+                for i in [0, 2, 4, 6] {
+                    let (a, b) = (v[i].0, v[i + 1].0);
+                    v[i].0 = vtrn1q_u8(a, b);
+                    v[i + 1].0 = vtrn2q_u8(a, b);
+                }
+                for i in [0, 1, 4, 5] {
+                    let (a, b) = (
+                        vreinterpretq_u16_u8(v[i].0),
+                        vreinterpretq_u16_u8(v[i + 2].0),
+                    );
+                    v[i].0 = vreinterpretq_u8_u16(vtrn1q_u16(a, b));
+                    v[i + 2].0 = vreinterpretq_u8_u16(vtrn2q_u16(a, b));
+                }
+                for i in [0, 1, 2, 3] {
+                    let (a, b) = (
+                        vreinterpretq_u32_u8(v[i].0),
+                        vreinterpretq_u32_u8(v[i + 4].0),
+                    );
+                    v[i].0 = vreinterpretq_u8_u32(vtrn1q_u32(a, b));
+                    v[i + 4].0 = vreinterpretq_u8_u32(vtrn2q_u32(a, b));
                 }
             }
         }
@@ -1110,6 +1272,162 @@ mod imp {
             }
         }
 
+        /// Stores the first eight bytes.
+        #[inline(always)]
+        pub fn store_low(self, d: &mut [u8; 8]) {
+            unsafe { _mm_storel_epi64(d.as_mut_ptr() as *mut _, self.0) }
+        }
+
+        /// Stores the last eight bytes.
+        #[inline(always)]
+        pub fn store_high(self, d: &mut [u8; 8]) {
+            unsafe {
+                _mm_storel_epi64(d.as_mut_ptr() as *mut _, _mm_unpackhi_epi64(self.0, self.0))
+            }
+        }
+
+        /// Each value four times.
+        #[inline(always)]
+        pub fn spread(v: [u8; 4]) -> Self {
+            unsafe {
+                let v = _mm_cvtsi32_si128(i32::from_ne_bytes(v));
+                let v = _mm_unpacklo_epi8(v, v);
+                Self(_mm_unpacklo_epi16(v, v))
+            }
+        }
+
+        /// Shifts bytes right as unsigned numbers.
+        #[inline(always)]
+        pub fn shr<const N: i32>(self) -> Self {
+            unsafe {
+                let shifted = _mm_srli_epi16::<N>(self.0);
+                Self(_mm_and_si128(shifted, _mm_set1_epi8((0xffu32 >> N) as i8)))
+            }
+        }
+
+        /// Shifts signed bytes right.
+        #[inline(always)]
+        pub fn shr_signed<const N: i32>(self) -> Self {
+            unsafe {
+                let offset = Self::splat(0x80);
+                let shifted = self.xor(offset).shr::<N>();
+                Self(_mm_sub_epi8(shifted.0, offset.shr::<N>().0))
+            }
+        }
+
+        /// `|self - o|`.
+        #[inline(always)]
+        pub fn distance(self, o: Self) -> Self {
+            Self(unsafe { _mm_or_si128(_mm_subs_epu8(self.0, o.0), _mm_subs_epu8(o.0, self.0)) })
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(unsafe { _mm_and_si128(self.0, o.0) })
+        }
+
+        /// `self & !o`.
+        #[inline(always)]
+        pub fn and_not(self, o: Self) -> Self {
+            Self(unsafe { _mm_andnot_si128(o.0, self.0) })
+        }
+
+        #[inline(always)]
+        pub fn xor(self, o: Self) -> Self {
+            Self(unsafe { _mm_xor_si128(self.0, o.0) })
+        }
+
+        /// `self` where `mask` is all ones, `o` where it is 0.
+        #[inline(always)]
+        pub fn select(self, o: Self, mask: Self) -> Self {
+            Self(unsafe {
+                _mm_or_si128(_mm_and_si128(mask.0, self.0), _mm_andnot_si128(mask.0, o.0))
+            })
+        }
+
+        /// All ones in the lanes that are at most those of `o`.
+        #[inline(always)]
+        pub fn at_most(self, o: Self) -> Self {
+            Self(unsafe { _mm_cmpeq_epi8(_mm_min_epu8(self.0, o.0), self.0) })
+        }
+
+        /// Whether any lane of a mask is set.
+        #[inline(always)]
+        pub fn any(self) -> bool {
+            unsafe { _mm_movemask_epi8(self.0) != 0 }
+        }
+
+        /// `self + o`, at most 255.
+        #[inline(always)]
+        pub fn saturating_add(self, o: Self) -> Self {
+            Self(unsafe { _mm_adds_epu8(self.0, o.0) })
+        }
+
+        /// `self + o` for signed bytes, saturated.
+        #[inline(always)]
+        pub fn add_signed(self, o: Self) -> Self {
+            Self(unsafe { _mm_adds_epi8(self.0, o.0) })
+        }
+
+        /// `self - o` for signed bytes, saturated.
+        #[inline(always)]
+        pub fn sub_signed(self, o: Self) -> Self {
+            Self(unsafe { _mm_subs_epi8(self.0, o.0) })
+        }
+
+        /// `sum + self`, by halves.
+        #[inline(always)]
+        pub fn add_bytes_to(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            unsafe {
+                let zero = _mm_setzero_si128();
+                [
+                    I16x8(_mm_add_epi16(sum[0].0, _mm_unpacklo_epi8(self.0, zero))),
+                    I16x8(_mm_add_epi16(sum[1].0, _mm_unpackhi_epi8(self.0, zero))),
+                ]
+            }
+        }
+
+        /// `sum - self`, by halves.
+        #[inline(always)]
+        pub fn sub_bytes_from(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            unsafe {
+                let zero = _mm_setzero_si128();
+                [
+                    I16x8(_mm_sub_epi16(sum[0].0, _mm_unpacklo_epi8(self.0, zero))),
+                    I16x8(_mm_sub_epi16(sum[1].0, _mm_unpackhi_epi8(self.0, zero))),
+                ]
+            }
+        }
+
+        /// Exchanges rows and columns of the 8x8 bytes in the first halves, and
+        /// of those in the second halves.
+        #[inline(always)]
+        pub fn transpose(v: &mut [Self; 8]) {
+            unsafe {
+                let half = |a: [__m128i; 4]| {
+                    let b = [
+                        _mm_unpacklo_epi16(a[0], a[1]),
+                        _mm_unpackhi_epi16(a[0], a[1]),
+                        _mm_unpacklo_epi16(a[2], a[3]),
+                        _mm_unpackhi_epi16(a[2], a[3]),
+                    ];
+                    [
+                        _mm_unpacklo_epi32(b[0], b[2]),
+                        _mm_unpackhi_epi32(b[0], b[2]),
+                        _mm_unpacklo_epi32(b[1], b[3]),
+                        _mm_unpackhi_epi32(b[1], b[3]),
+                    ]
+                };
+                let from = *v;
+                let lo = half([0, 2, 4, 6].map(|i| _mm_unpacklo_epi8(from[i].0, from[i + 1].0)));
+                let hi = half([0, 2, 4, 6].map(|i| _mm_unpackhi_epi8(from[i].0, from[i + 1].0)));
+                for i in 0..4 {
+                    v[2 * i].0 = _mm_unpacklo_epi64(lo[i], hi[i]);
+                    v[2 * i + 1].0 = _mm_unpackhi_epi64(lo[i], hi[i]);
+                }
+            }
+        }
+
         /// `(self + o + 1) >> 1`.
         #[inline(always)]
         pub fn mean(self, o: Self) -> Self {
@@ -1562,6 +1880,128 @@ mod imp {
             match n {
                 0 => Self::narrow(v),
                 _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
+            }
+        }
+
+        /// Stores the first eight bytes.
+        #[inline(always)]
+        pub fn store_low(self, d: &mut [u8; 8]) {
+            d.copy_from_slice(&self.0[..8]);
+        }
+
+        /// Stores the last eight bytes.
+        #[inline(always)]
+        pub fn store_high(self, d: &mut [u8; 8]) {
+            d.copy_from_slice(&self.0[8..]);
+        }
+
+        /// Each value four times.
+        #[inline(always)]
+        pub fn spread(v: [u8; 4]) -> Self {
+            Self(from_fn(|i| v[i / 4]))
+        }
+
+        /// Shifts bytes right as unsigned numbers.
+        #[inline(always)]
+        pub fn shr<const N: i32>(self) -> Self {
+            Self(self.0.map(|v| v >> N))
+        }
+
+        /// Shifts signed bytes right.
+        #[inline(always)]
+        pub fn shr_signed<const N: i32>(self) -> Self {
+            Self(self.0.map(|v| (v as i8 >> N) as u8))
+        }
+
+        /// `|self - o|`.
+        #[inline(always)]
+        pub fn distance(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].abs_diff(o.0[i])))
+        }
+
+        #[inline(always)]
+        pub fn and(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] & o.0[i]))
+        }
+
+        /// `self & !o`.
+        #[inline(always)]
+        pub fn and_not(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] & !o.0[i]))
+        }
+
+        #[inline(always)]
+        pub fn xor(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i] ^ o.0[i]))
+        }
+
+        /// `self` where `mask` is all ones, `o` where it is 0.
+        #[inline(always)]
+        pub fn select(self, o: Self, mask: Self) -> Self {
+            Self(from_fn(|i| self.0[i] & mask.0[i] | o.0[i] & !mask.0[i]))
+        }
+
+        /// All ones in the lanes that are at most those of `o`.
+        #[inline(always)]
+        pub fn at_most(self, o: Self) -> Self {
+            Self(from_fn(|i| if self.0[i] <= o.0[i] { 255 } else { 0 }))
+        }
+
+        /// Whether any lane of a mask is set.
+        #[inline(always)]
+        pub fn any(self) -> bool {
+            self.0 != [0; 16]
+        }
+
+        /// `self + o`, at most 255.
+        #[inline(always)]
+        pub fn saturating_add(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].saturating_add(o.0[i])))
+        }
+
+        /// `self + o` for signed bytes, saturated.
+        #[inline(always)]
+        pub fn add_signed(self, o: Self) -> Self {
+            Self(from_fn(|i| {
+                (self.0[i] as i8).saturating_add(o.0[i] as i8) as u8
+            }))
+        }
+
+        /// `self - o` for signed bytes, saturated.
+        #[inline(always)]
+        pub fn sub_signed(self, o: Self) -> Self {
+            Self(from_fn(|i| {
+                (self.0[i] as i8).saturating_sub(o.0[i] as i8) as u8
+            }))
+        }
+
+        /// `sum + self`, by halves.
+        #[inline(always)]
+        pub fn add_bytes_to(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            [0, 1].map(|half| {
+                I16x8(from_fn(|i| {
+                    sum[half].0[i].wrapping_add(self.0[8 * half + i] as i16)
+                }))
+            })
+        }
+
+        /// `sum - self`, by halves.
+        #[inline(always)]
+        pub fn sub_bytes_from(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            [0, 1].map(|half| {
+                I16x8(from_fn(|i| {
+                    sum[half].0[i].wrapping_sub(self.0[8 * half + i] as i16)
+                }))
+            })
+        }
+
+        /// Exchanges rows and columns of the 8x8 bytes in the first halves, and
+        /// of those in the second halves.
+        #[inline(always)]
+        pub fn transpose(v: &mut [Self; 8]) {
+            let from = *v;
+            for (r, to) in v.iter_mut().enumerate() {
+                to.0 = from_fn(|i| from[i % 8].0[i / 8 * 8 + r]);
             }
         }
 
