@@ -408,6 +408,23 @@ mod imp {
             }
         }
 
+        /// The same value. The compiler no longer sees that it was put together
+        /// from two halves, or it would go on with each on its own, and often
+        /// with both of them and the whole.
+        #[inline(always)]
+        fn whole(self) -> Self {
+            let mut v = self.0;
+            // SAFETY: there is no instruction.
+            unsafe {
+                std::arch::asm!(
+                    "/* {0:v} */",
+                    inout(vreg) v,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            Self(v)
+        }
+
         /// `(self * a + o * b + 2^11) >> 12`, for results that fit.
         #[inline(always)]
         pub fn rotate(self, o: Self, a: i16, b: i16) -> Self {
@@ -416,7 +433,7 @@ mod imp {
                 let hi = vmull_high_n_s16(self.0, a);
                 let lo = vmlal_n_s16(lo, vget_low_s16(o.0), b);
                 let hi = vmlal_high_n_s16(hi, o.0, b);
-                Self(vrshrn_high_n_s32::<12>(vrshrn_n_s32::<12>(lo), hi))
+                Self(vrshrn_high_n_s32::<12>(vrshrn_n_s32::<12>(lo), hi)).whole()
             }
         }
 
@@ -426,7 +443,7 @@ mod imp {
             unsafe {
                 let lo = vmull_n_s16(vget_low_s16(self.0), a);
                 let hi = vmull_high_n_s16(self.0, a);
-                Self(vrshrn_high_n_s32::<12>(vrshrn_n_s32::<12>(lo), hi))
+                Self(vrshrn_high_n_s32::<12>(vrshrn_n_s32::<12>(lo), hi)).whole()
             }
         }
 
@@ -889,6 +906,12 @@ mod imp {
         #[inline(always)]
         pub fn saturating_add(self, o: Self) -> Self {
             Self(unsafe { vqaddq_u8(self.0, o.0) })
+        }
+
+        /// `self - o`, at least 0.
+        #[inline(always)]
+        pub fn saturating_sub(self, o: Self) -> Self {
+            Self(unsafe { vqsubq_u8(self.0, o.0) })
         }
 
         /// `self + o` for signed bytes, saturated.
@@ -1733,6 +1756,12 @@ mod imp {
             Self(unsafe { _mm_adds_epu8(self.0, o.0) })
         }
 
+        /// `self - o`, at least 0.
+        #[inline(always)]
+        pub fn saturating_sub(self, o: Self) -> Self {
+            Self(unsafe { _mm_subs_epu8(self.0, o.0) })
+        }
+
         /// `self + o` for signed bytes, saturated.
         #[inline(always)]
         pub fn add_signed(self, o: Self) -> Self {
@@ -2445,6 +2474,12 @@ mod imp {
         #[inline(always)]
         pub fn saturating_add(self, o: Self) -> Self {
             Self(from_fn(|i| self.0[i].saturating_add(o.0[i])))
+        }
+
+        /// `self - o`, at least 0.
+        #[inline(always)]
+        pub fn saturating_sub(self, o: Self) -> Self {
+            Self(from_fn(|i| self.0[i].saturating_sub(o.0[i])))
         }
 
         /// `self + o` for signed bytes, saturated.

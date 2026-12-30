@@ -108,7 +108,8 @@ impl Residual {
             .chunks_exact_mut(LEVEL_STRIDE)
             .take(last.rows as usize)
         {
-            row[..last.cols as usize].fill(0);
+            // The whole row, since its length is known.
+            row.copy_from_slice(&[0; LEVEL_STRIDE]);
         }
 
         let plane = record.plane as usize;

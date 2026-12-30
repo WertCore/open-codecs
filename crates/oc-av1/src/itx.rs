@@ -10,8 +10,9 @@
 
 use crate::constants::*;
 use crate::geom::{tx_h_log2, tx_w_log2};
-use crate::simd::{with_avx2, I16x8, Pixel};
+use crate::simd::{part, with_avx2, I16x8, Pixel, U8x16};
 use crate::tables::COS128_LOOKUP;
+use crate::view::ViewMut;
 
 /// Side of the largest block of coefficients.
 const SIDE: usize = 32;
@@ -23,16 +24,33 @@ pub type Coefs = [i32; SIDE * SIDE];
 pub struct Scratch {
     pub coefs: Box<Coefs>,
     /// Between the row and the column transforms: groups of eight columns.
-    narrow: Box<[[I16x8; 8]; 64]>,
-    wide: Box<[[Wide; 8]; 64]>,
+    narrow: Box<Middle<I16x8>>,
+    wide: Box<Middle<Wide>>,
+}
+
+/// What a transform works on.
+pub struct Middle<V> {
+    rows: [[V; 8]; 64],
+    /// The values that are transformed. They are here since clearing them for
+    /// each block takes longer than some transforms.
+    t: [V; 64],
+}
+
+impl<V: Lanes> Default for Middle<V> {
+    fn default() -> Self {
+        Middle {
+            rows: [[V::zero(); 8]; 64],
+            t: [V::zero(); 64],
+        }
+    }
 }
 
 impl Default for Scratch {
     fn default() -> Self {
         Scratch {
             coefs: Box::new([0; SIDE * SIDE]),
-            narrow: Box::new([[I16x8::splat(0); 8]; 64]),
-            wide: Box::new([[Wide([0; 8]); 8]; 64]),
+            narrow: Default::default(),
+            wide: Default::default(),
         }
     }
 }
@@ -52,7 +70,7 @@ pub struct Block {
 
 /// Eight lanes with the operations of section 7.13.2. `max` is the largest
 /// value of the clamping range `r`.
-trait Lanes: Copy {
+pub trait Lanes: Copy {
     fn zero() -> Self;
     fn load(from: &[i32; 8]) -> Self;
     fn add(self, o: Self, max: i32) -> Self;
@@ -312,9 +330,11 @@ fn fold_flip<V: Lanes>(t: &mut [V; 64], from: usize, n: usize, max: i32) {
 #[inline(always)]
 fn dct<V: Lanes, const LOW: bool>(t: &mut [V; 64], log2: u32, max: i32) {
     let n = 1usize << log2;
-    let input = *t;
     for i in 0..n {
-        t[i] = input[reverse(log2, i) & 63];
+        let j = reverse(log2, i) & 63;
+        if i < j {
+            t.swap(i, j);
+        }
     }
     // The upper input of the smallest rotation, that of input 0 and n / 2.
     let (x, y) = (t[0], t[1]);
@@ -475,7 +495,7 @@ fn adst4<V: Lanes>(t: &mut [V; 64]) {
 /// Inverse ADST8 process (section 7.13.2.7).
 #[inline(always)]
 fn adst8<V: Lanes>(t: &mut [V; 64], max: i32) {
-    let v = *t;
+    let v: [V; 8] = *part(t, 0);
     for i in 0..4 {
         (t[2 * i], t[2 * i + 1]) = (v[7 - 2 * i], v[2 * i]);
     }
@@ -493,7 +513,7 @@ fn adst8<V: Lanes>(t: &mut [V; 64], max: i32) {
     }
     turn_flip::<V, 32>(t, 2, 3);
     turn_flip::<V, 32>(t, 6, 7);
-    let v = *t;
+    let v: [V; 8] = *part(t, 0);
     t[0] = v[0];
     t[1] = v[4].negate();
     t[2] = v[6];
@@ -507,7 +527,7 @@ fn adst8<V: Lanes>(t: &mut [V; 64], max: i32) {
 /// Inverse ADST16 process (section 7.13.2.8).
 #[inline(always)]
 fn adst16<V: Lanes>(t: &mut [V; 64], max: i32) {
-    let v = *t;
+    let v: [V; 16] = *part(t, 0);
     for i in 0..8 {
         (t[2 * i], t[2 * i + 1]) = (v[15 - 2 * i], v[2 * i]);
     }
@@ -539,7 +559,7 @@ fn adst16<V: Lanes>(t: &mut [V; 64], max: i32) {
     for i in [2, 6, 10, 14] {
         turn_flip::<V, 32>(t, i, i + 1);
     }
-    let v = *t;
+    let v: [V; 16] = *part(t, 0);
     const ORDER: [usize; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15, 7, 5, 13, 9, 1];
     for i in 0..8 {
         t[2 * i] = v[ORDER[2 * i]];
@@ -572,22 +592,32 @@ fn kinds(kind: usize) -> [(Kind, bool); 2] {
     [row, col]
 }
 
+/// Runs `f` on a copy of the first `N` values. As nothing but `f` uses the
+/// copy, and only with constant indices, it stays in registers if it is small.
+#[inline(always)]
+fn within<V: Lanes, const N: usize>(t: &mut [V; 64], f: impl FnOnce(&mut [V; 64])) {
+    let mut copy = [V::zero(); 64];
+    copy[..N].copy_from_slice(&t[..N]);
+    f(&mut copy);
+    t[..N].copy_from_slice(&copy[..N]);
+}
+
 /// One transform of `1 << log2` values, of which those from `used` on are 0.
 #[inline(always)]
 fn run<V: Lanes>(t: &mut [V; 64], kind: Kind, log2: u32, used: usize, max: i32) {
     let low = used <= 1 << (log2 - 1);
     match (kind, log2) {
-        (Kind::Dct, 2) => dct::<V, false>(t, 2, max),
-        (Kind::Dct, 3) if low => dct::<V, true>(t, 3, max),
-        (Kind::Dct, 3) => dct::<V, false>(t, 3, max),
+        (Kind::Dct, 2) => within::<V, 4>(t, |t| dct::<V, false>(t, 2, max)),
+        (Kind::Dct, 3) if low => within::<V, 8>(t, |t| dct::<V, true>(t, 3, max)),
+        (Kind::Dct, 3) => within::<V, 8>(t, |t| dct::<V, false>(t, 3, max)),
         (Kind::Dct, 4) if low => dct::<V, true>(t, 4, max),
         (Kind::Dct, 4) => dct::<V, false>(t, 4, max),
         (Kind::Dct, 5) if low => dct::<V, true>(t, 5, max),
         (Kind::Dct, 5) => dct::<V, false>(t, 5, max),
         // Coefficients past the 32nd are never coded.
         (Kind::Dct, _) => dct::<V, true>(t, 6, max),
-        (Kind::Adst, 2) => adst4(t),
-        (Kind::Adst, 3) => adst8(t, max),
+        (Kind::Adst, 2) => within::<V, 4>(t, |t| adst4(t)),
+        (Kind::Adst, 3) => within::<V, 8>(t, |t| adst8(t, max)),
         (Kind::Adst, _) => adst16(t, max),
         (Kind::Identity, 2) => t[..4].iter_mut().for_each(|v| *v = v.scale(5793)),
         (Kind::Identity, 3) => t[..8].iter_mut().for_each(|v| *v = v.scale(8192)),
@@ -629,7 +659,10 @@ pub fn add<P: Pixel>(
         add_wide(coefs, wide, block, bit_depth, dst, stride);
     }
     for col in coefs.chunks_exact_mut(SIDE).take(block.cols) {
-        col[..block.rows].fill(0);
+        // Eight at a time, which takes less than a call for the right number.
+        for eight in col.chunks_exact_mut(8).take(block.rows.div_ceil(8)) {
+            eight.copy_from_slice(&[0; 8]);
+        }
     }
 }
 
@@ -650,7 +683,7 @@ fn narrow_limit(kind: Kind, log2: usize) -> u32 {
 with_avx2! {
     pub fn add_narrow<P: Pixel> / narrow_body / narrow_avx2 (
         coefs: &Coefs,
-        middle: &mut [[I16x8; 8]; 64],
+        middle: &mut Middle<I16x8>,
         block: Block,
         bit_depth: u32,
         dst: &mut [P],
@@ -661,7 +694,7 @@ with_avx2! {
 #[inline(always)]
 fn narrow_body<P: Pixel>(
     coefs: &Coefs,
-    middle: &mut [[I16x8; 8]; 64],
+    middle: &mut Middle<I16x8>,
     block: Block,
     bit_depth: u32,
     dst: &mut [P],
@@ -673,7 +706,7 @@ fn narrow_body<P: Pixel>(
 with_avx2! {
     pub fn add_wide<P: Pixel> / wide_body / wide_avx2 (
         coefs: &Coefs,
-        middle: &mut [[Wide; 8]; 64],
+        middle: &mut Middle<Wide>,
         block: Block,
         bit_depth: u32,
         dst: &mut [P],
@@ -684,7 +717,7 @@ with_avx2! {
 #[inline(always)]
 fn wide_body<P: Pixel>(
     coefs: &Coefs,
-    middle: &mut [[Wide; 8]; 64],
+    middle: &mut Middle<Wide>,
     block: Block,
     bit_depth: u32,
     dst: &mut [P],
@@ -698,7 +731,7 @@ fn wide_body<P: Pixel>(
 #[inline(always)]
 fn transform<P: Pixel, V: Lanes>(
     coefs: &Coefs,
-    middle: &mut [[V; 8]; 64],
+    middle: &mut Middle<V>,
     block: Block,
     bit_depth: u32,
     dst: &mut [P],
@@ -711,7 +744,7 @@ fn transform<P: Pixel, V: Lanes>(
     let col_max = (1 << ((bit_depth + 6).max(16) - 1)) - 1;
     let row_shift = ROW_SHIFT[block.size];
     let rectangular = log2_w.abs_diff(log2_h) == 1;
-    let mut t = [V::zero(); 64];
+    let Middle { rows: middle, t } = middle;
     for first in (0..block.rows).step_by(8) {
         for (j, v) in t[..w].iter_mut().enumerate() {
             *v = V::zero();
@@ -723,7 +756,7 @@ fn transform<P: Pixel, V: Lanes>(
                 }
             }
         }
-        run(&mut t, row_kind, log2_w, block.cols, row_max);
+        run(t, row_kind, log2_w, block.cols, row_max);
         for g in 0..w.div_ceil(8) {
             let mut tile: [V; 8] = std::array::from_fn(|k| {
                 let j = g * 8 + k;
@@ -745,6 +778,7 @@ fn transform<P: Pixel, V: Lanes>(
         }
     }
     let max = ((1 << bit_depth) - 1) as i16;
+    let mut dst = ViewMut::new(dst, stride, w, h);
     for g in 0..w.div_ceil(8) {
         for (i, v) in t[..h].iter_mut().enumerate() {
             *v = if i < block.rows {
@@ -753,26 +787,29 @@ fn transform<P: Pixel, V: Lanes>(
                 V::zero()
             };
         }
-        run(&mut t, col_kind, log2_h, block.rows, col_max);
+        run(t, col_kind, log2_h, block.rows, col_max);
         for i in 0..h {
             let v = t[if flip_y { h - 1 - i } else { i }].residual();
-            let row = &mut dst[i * stride + g * 8..];
-            if w == 4 {
-                add_four(&mut row[..4], v, max);
-            } else {
-                let row: &mut [P; 8] = (&mut row[..8]).try_into().expect("eight samples");
-                P::store(P::load(row).saturating_add(v).clamp(0, max), row);
+            // SAFETY: the view is as large as the block, which is four or a
+            // multiple of eight samples wide.
+            unsafe {
+                if w == 4 {
+                    add_four(dst.at(i, 0), v, max);
+                } else {
+                    let row = dst.at(i, g * 8);
+                    P::store(P::load(row).saturating_add(v).clamp(0, max), row);
+                }
             }
         }
     }
 }
 
 #[inline(always)]
-fn add_four<P: Pixel>(row: &mut [P], v: I16x8, max: i16) {
-    let mut eight = [P::default(); 8];
-    eight[..4].copy_from_slice(row);
+fn add_four<P: Pixel>(row: &mut [P; 4], v: I16x8, max: i16) {
+    let [a, b, c, d] = *row;
+    let mut eight = [a, b, c, d, a, b, c, d];
     P::store(P::load(&eight).saturating_add(v).clamp(0, max), &mut eight);
-    row.copy_from_slice(&eight[..4]);
+    *row = *part(&eight, 0);
 }
 
 /// The transform of a block with nothing but the first coefficient, which
@@ -782,15 +819,47 @@ fn add_dc<P: Pixel>(coef: i32, size: usize, bit_depth: u32, dst: &mut [P], strid
     let round = |v: i32, n: u32| (v + ((1 << n) >> 1)) >> n;
     let rectangular = tx_w_log2(size).abs_diff(tx_h_log2(size)) == 1;
     let v = if rectangular { scale(coef) } else { coef };
-    let v = I16x8::splat(round(scale(round(scale(v), ROW_SHIFT[size])), 4) as i16);
+    let v = round(scale(round(scale(v), ROW_SHIFT[size])), 4) as i16;
     let max = ((1 << bit_depth) - 1) as i16;
     let (w, h) = (1 << tx_w_log2(size), 1 << tx_h_log2(size));
-    for row in dst.chunks_mut(stride).take(h) {
-        for row in row[..w].chunks_mut(8) {
-            match <&mut [P; 8]>::try_from(&mut *row) {
-                Ok(row) => P::store(P::load(row).saturating_add(v).clamp(0, max), row),
-                Err(_) => add_four(row, v, max),
+    if w >= 16 {
+        if let Some(dst) = P::bytes(dst) {
+            return add_to_bytes(ViewMut::new(dst, stride, w, h), v);
+        }
+    }
+    let v = I16x8::splat(v);
+    let mut dst = ViewMut::new(dst, stride, w, h);
+    for y in 0..h {
+        // SAFETY: as in `transform`.
+        unsafe {
+            if w == 4 {
+                add_four(dst.at(y, 0), v, max);
+                continue;
             }
+            for x in (0..w).step_by(8) {
+                let row = dst.at(y, x);
+                P::store(P::load(row).saturating_add(v).clamp(0, max), row);
+            }
+        }
+    }
+}
+
+/// Adds the same to all bytes of a block, whose width is a multiple of 16.
+fn add_to_bytes(mut dst: ViewMut<u8>, v: i16) {
+    // More than 255 makes no difference.
+    let by = U8x16::splat(v.unsigned_abs().min(255) as u8);
+    assert!(dst.w % 16 == 0);
+    for y in 0..dst.h {
+        for x in (0..dst.w).step_by(16) {
+            // SAFETY: inside of the view by the assertion.
+            let to = unsafe { dst.at(y, x) };
+            let samples = U8x16::load(to);
+            let samples = if v < 0 {
+                samples.saturating_sub(by)
+            } else {
+                samples.saturating_add(by)
+            };
+            samples.store(to);
         }
     }
 }
