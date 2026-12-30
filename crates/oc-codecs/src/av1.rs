@@ -88,9 +88,9 @@ impl FrameDecoder for Av1Decoder {
         Ok(self.pending.pop_front())
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
         self.pending.extend(self.decoder.flush().map(frame_of));
-        self.pending.drain(..).collect()
+        self.pending.drain(..).map(Ok).collect()
     }
 }
 

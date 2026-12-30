@@ -109,8 +109,13 @@ impl FrameDecoder for HevcDecoder {
             .map_err(|error| error.to_string())
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
-        self.decoder.flush().into_iter().map(frame_of).collect()
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
+        self.decoder
+            .flush()
+            .into_iter()
+            .map(frame_of)
+            .map(Ok)
+            .collect()
     }
 }
 

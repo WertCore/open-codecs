@@ -145,14 +145,13 @@ impl<'a> CabacDecoder<'a> {
         self.bins
     }
 
-    /// Byte-aligns the bit reader for raw PCM samples (H.265 9.3.4.5): the
-    /// arithmetic coder's lookahead is discarded and alignment bits are
-    /// skipped to the byte boundary the encoder flushed to.  This decoder
-    /// holds a 9-bit lookahead; the spec flush convention (two flush bytes
-    /// plus one-bits to a byte boundary) assumes a 16-bit lookahead, so
-    /// alignment targets the boundary 7 fetched bits beyond that.
+    /// Moves to the raw PCM samples after a pcm_flag of one (9.3.2.5).
+    ///
+    /// The encoder flushes its register after that bin (9.3.4.3.5), and the
+    /// last bit it writes is the last of the nine this decoder has already
+    /// read. The samples start at the next byte boundary.
     pub fn pcm_align(&mut self) {
-        let target = (self.bit_pos + 14) & !7;
+        let target = (self.bit_pos + 7) & !7;
         while self.bit_pos < target {
             self.read_bit();
         }
@@ -178,16 +177,14 @@ impl<'a> CabacDecoder<'a> {
     /// the top of `buf`; new bytes are appended right below them.
     #[inline(never)]
     fn refill(&mut self) {
-        if self.bits < 16 && self.next_byte + 4 <= self.data.len() {
-            // SAFETY: next_byte + 4 <= data.len() checked above.
-            let v = unsafe {
-                let p = self.data.as_ptr().add(self.next_byte);
-                u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
-            } as u64;
-            self.buf |= v << (32 - self.bits);
-            self.bits += 32;
-            self.next_byte += 4;
-            return;
+        if self.bits < 16 {
+            if let Some(&[a, b, c, d]) = self.data.get(self.next_byte..self.next_byte + 4) {
+                let v = u32::from_be_bytes([a, b, c, d]) as u64;
+                self.buf |= v << (32 - self.bits);
+                self.bits += 32;
+                self.next_byte += 4;
+                return;
+            }
         }
         while self.bits <= 56 && self.next_byte < self.data.len() {
             self.buf |= (self.data[self.next_byte] as u64) << (56 - self.bits);
@@ -327,6 +324,12 @@ impl<'a> CabacDecoder<'a> {
         sub
     }
 
+    /// Alignment before bypass bins (cabac_bypass_alignment_enabled_flag,
+    /// 9.3.4.3.6): with a range of 256 each bin is one bit of the offset.
+    pub fn align_bypass(&mut self) {
+        self.range = 256;
+    }
+
     /// Decodes the end_of_slice_segment_flag style termination bin.
     #[inline(always)]
     pub fn decode_terminate(&mut self) -> u32 {
@@ -397,5 +400,17 @@ mod tests {
         assert_eq!(decoder.decode_bypass(), 1);
         assert_eq!(decoder.decode_bypass(), 0);
         assert_eq!(decoder.decode_bypass(), 1);
+    }
+
+    #[test]
+    fn pcm_samples_start_at_the_byte_after_the_bits_already_read() {
+        // Nine bits are read at the start; with up to seven more the next
+        // whole byte is the third one.
+        for extra in 0..=7 {
+            let mut cabac = CabacDecoder::new(&[0; 8]);
+            cabac.read_bits(extra);
+            cabac.pcm_align();
+            assert_eq!(cabac.bit_position(), 16, "{extra} bits");
+        }
     }
 }
