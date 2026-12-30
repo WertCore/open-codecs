@@ -290,16 +290,23 @@ pub struct I16x8(imp::V16);
 #[derive(Clone, Copy)]
 pub struct U8x16(imp::V8);
 
+/// A shift of bytes that is ready in a register, with the bits that are left
+/// where that takes a mask.
+#[derive(Clone, Copy)]
+pub struct Shift(imp::VShift, imp::VMask);
+
 /// Eight 32-bit lanes, as sums of products of [`I16x8`] lanes.
 #[derive(Clone, Copy)]
 pub struct I32x8(imp::V32, imp::V32);
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
-    use super::{I16x8, I32x8, U8x16};
+    use super::{I16x8, I32x8, Shift, U8x16};
     use std::arch::aarch64::*;
 
     pub type V8 = uint8x16_t;
+    pub type VShift = int8x16_t;
+    pub type VMask = ();
     pub type V16 = int16x8_t;
     pub type V32 = int32x4_t;
 
@@ -382,18 +389,6 @@ mod imp {
             }
         }
 
-        /// The sums of neighbouring lanes, then zeros.
-        #[inline(always)]
-        pub fn pair_sums(self) -> Self {
-            Self(unsafe { vpaddq_s16(self.0, vdupq_n_s16(0)) })
-        }
-
-        /// The sum of the first four lanes.
-        #[inline(always)]
-        pub fn sum4(self) -> i16 {
-            unsafe { vaddv_s16(vget_low_s16(self.0)) }
-        }
-
         #[inline(always)]
         pub fn from_i32(s: &[i32; 8]) -> Self {
             unsafe {
@@ -451,6 +446,66 @@ mod imp {
                     v[i] = Self(vreinterpretq_s16_s64(vtrn1q_s64(a, b)));
                     v[i + 4] = Self(vreinterpretq_s16_s64(vtrn2q_s64(a, b)));
                 }
+            }
+        }
+
+        /// The sums of neighbouring lanes, of `self` and then of `o`.
+        #[inline(always)]
+        pub fn pair_sums(self, o: Self) -> Self {
+            Self(unsafe { vpaddq_s16(self.0, o.0) })
+        }
+
+        /// Lanes moved up by `n`, from 1 to 7, and those that this moves out,
+        /// with zeros for the others.
+        #[inline(always)]
+        pub fn moved_up(self, n: u32) -> [Self; 2] {
+            macro_rules! moved {
+                ($n:literal) => {{
+                    let zero = vdupq_n_s16(0);
+                    [
+                        Self(vextq_s16::<$n>(zero, self.0)),
+                        Self(vextq_s16::<$n>(self.0, zero)),
+                    ]
+                }};
+            }
+            unsafe {
+                match n {
+                    1 => moved!(7),
+                    2 => moved!(6),
+                    3 => moved!(5),
+                    4 => moved!(4),
+                    5 => moved!(3),
+                    6 => moved!(2),
+                    _ => moved!(1),
+                }
+            }
+        }
+
+        /// The first four lanes, then zeros.
+        #[inline(always)]
+        pub fn low_half(self) -> Self {
+            Self(unsafe { vcombine_s16(vget_low_s16(self.0), vdup_n_s16(0)) })
+        }
+
+        /// The last four lanes, moved to the second to fifth, and zeros.
+        #[inline(always)]
+        pub fn moved_down_3(self) -> Self {
+            unsafe {
+                let half = vcombine_s16(vget_high_s16(self.0), vdup_n_s16(0));
+                Self(vextq_s16::<7>(half, half))
+            }
+        }
+
+        /// The sum of all squares, each times its weight.
+        #[inline(always)]
+        pub fn weigh_squares(self, weights: &[i32; 8]) -> i32 {
+            unsafe {
+                let (lo, hi) = (
+                    vmull_s16(vget_low_s16(self.0), vget_low_s16(self.0)),
+                    vmull_high_s16(self.0, self.0),
+                );
+                let sum = vmulq_s32(lo, vld1q_s32(weights.as_ptr()));
+                vaddvq_s32(vmlaq_s32(sum, hi, vld1q_s32(weights.as_ptr().add(4))))
             }
         }
 
@@ -578,6 +633,13 @@ mod imp {
         }
     }
 
+    impl Shift {
+        #[inline(always)]
+        pub fn right(n: u32) -> Self {
+            Self(unsafe { vdupq_n_s8(-(n as i8)) }, ())
+        }
+    }
+
     impl U8x16 {
         #[inline(always)]
         pub fn load(s: &[u8; 16]) -> Self {
@@ -621,6 +683,93 @@ mod imp {
         #[inline(always)]
         pub fn store_high(self, d: &mut [u8; 8]) {
             unsafe { vst1_u8(d.as_mut_ptr(), vget_high_u8(self.0)) }
+        }
+
+        /// `sum` plus `min(|self - o|, max(limit - (|self - o| >> shift), 0))`
+        /// with the sign of `self - o`, all as signed bytes.
+        #[inline(always)]
+        pub fn add_constrained(self, sum: Self, o: Self, limit: Self, shift: Shift) -> Self {
+            unsafe {
+                let size = vabdq_u8(self.0, o.0);
+                let limited = vminq_u8(size, vqsubq_u8(limit.0, vshlq_u8(size, shift.0)));
+                // 1 or -1.
+                let sign = vorrq_u8(vcltq_u8(self.0, o.0), vdupq_n_u8(1));
+                Self(vmlaq_u8(sum.0, limited, sign))
+            }
+        }
+
+        #[inline(always)]
+        pub fn quarters(rows: [&[u8; 4]; 4]) -> Self {
+            unsafe {
+                let [a, b, c, d] = rows.map(|row| u32::from_ne_bytes(*row));
+                let v = vsetq_lane_u32::<1>(
+                    b,
+                    vcombine_u32(vset_lane_u32::<0>(a, vdup_n_u32(0)), vdup_n_u32(0)),
+                );
+                Self(vreinterpretq_u8_u32(vsetq_lane_u32::<3>(
+                    d,
+                    vsetq_lane_u32::<2>(c, v),
+                )))
+            }
+        }
+
+        #[inline(always)]
+        pub fn to_quarters(self) -> [[u8; 4]; 4] {
+            unsafe {
+                let v = vreinterpretq_u32_u8(self.0);
+                [
+                    vgetq_lane_u32::<0>(v),
+                    vgetq_lane_u32::<1>(v),
+                    vgetq_lane_u32::<2>(v),
+                    vgetq_lane_u32::<3>(v),
+                ]
+                .map(u32::to_ne_bytes)
+            }
+        }
+
+        /// `(self + 2^(N - 1)) >> N` for signed bytes.
+        #[inline(always)]
+        pub fn round_shr_signed<const N: i32>(self) -> Self {
+            Self(unsafe { vreinterpretq_u8_s8(vrshrq_n_s8::<N>(vreinterpretq_s8_u8(self.0))) })
+        }
+
+        /// `self * by` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn times_signed(self, by: i8) -> [I16x8; 2] {
+            unsafe {
+                let (v, by) = (vreinterpretq_s8_u8(self.0), vdupq_n_s8(by));
+                [
+                    I16x8(vmull_s8(vget_low_s8(v), vget_low_s8(by))),
+                    I16x8(vmull_high_s8(v, by)),
+                ]
+            }
+        }
+
+        /// `sum + self` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn add_signed_to(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            unsafe {
+                let v = vreinterpretq_s8_u8(self.0);
+                [
+                    I16x8(vaddw_s8(sum[0].0, vget_low_s8(v))),
+                    I16x8(vaddw_high_s8(sum[1].0, v)),
+                ]
+            }
+        }
+
+        /// `(v + 2^3) >> 4`, for results that fit signed bytes.
+        #[inline(always)]
+        pub fn narrow_signed_round_shr4(v: [I16x8; 2]) -> Self {
+            unsafe {
+                let v = vrshrn_high_n_s16::<4>(vrshrn_n_s16::<4>(v[0].0), v[1].0);
+                Self(vreinterpretq_u8_s8(v))
+            }
+        }
+
+        /// `self + by`, clipped to 0 and 255, where `by` is signed.
+        #[inline(always)]
+        pub fn move_by(self, by: Self) -> Self {
+            Self(unsafe { vsqaddq_u8(self.0, vreinterpretq_s8_u8(by.0)) })
         }
 
         /// Each value four times.
@@ -839,45 +988,9 @@ mod imp {
             Self(unsafe { vmaxq_u8(self.0, o.0) })
         }
 
-        /// `min(|self - o|, max(limit - (|self - o| >> n), 0))` with the sign of
-        /// `self - o`, as signed bytes.
-        #[inline(always)]
-        pub fn constrained(self, o: Self, limit: u8, n: u32) -> Self {
-            unsafe {
-                let size = vabdq_u8(self.0, o.0);
-                let shifted = vshlq_u8(size, vdupq_n_s8(-(n as i8)));
-                let limited = vminq_u8(size, vqsubq_u8(vdupq_n_u8(limit), shifted));
-                let sign = vcltq_u8(self.0, o.0);
-                Self(vsubq_u8(veorq_u8(limited, sign), sign))
-            }
-        }
-
         #[inline(always)]
         pub fn add(self, o: Self) -> Self {
             Self(unsafe { vaddq_u8(self.0, o.0) })
-        }
-
-        /// `sum + self * by` for signed bytes, by halves.
-        #[inline(always)]
-        pub fn accumulate(self, sum: [I16x8; 2], by: i8) -> [I16x8; 2] {
-            unsafe {
-                let (v, by) = (vreinterpretq_s8_u8(self.0), vdupq_n_s8(by));
-                [
-                    I16x8(vmlal_s8(sum[0].0, vget_low_s8(v), vget_low_s8(by))),
-                    I16x8(vmlal_high_s8(sum[1].0, v, by)),
-                ]
-            }
-        }
-
-        /// `self + v`, clipped, with `v` in 16 bits by halves.
-        #[inline(always)]
-        pub fn add_wide(self, v: [I16x8; 2]) -> Self {
-            unsafe {
-                let lo = vaddw_u8(vreinterpretq_u16_s16(v[0].0), vget_low_u8(self.0));
-                let hi = vaddw_high_u8(vreinterpretq_u16_s16(v[1].0), self.0);
-                let lo = vqmovun_s16(vreinterpretq_s16_u16(lo));
-                Self(vqmovun_high_s16(lo, vreinterpretq_s16_u16(hi)))
-            }
         }
     }
 
@@ -964,10 +1077,12 @@ mod imp {
 
 #[cfg(target_arch = "x86_64")]
 mod imp {
-    use super::{I16x8, I32x8, U8x16};
+    use super::{I16x8, I32x8, Shift, U8x16};
     use std::arch::x86_64::*;
 
     pub type V8 = __m128i;
+    pub type VShift = __m128i;
+    pub type VMask = __m128i;
     pub type V16 = __m128i;
     pub type V32 = __m128i;
 
@@ -1061,23 +1176,6 @@ mod imp {
             }
         }
 
-        /// The sums of neighbouring lanes, then zeros.
-        #[inline(always)]
-        pub fn pair_sums(self) -> Self {
-            unsafe {
-                let sums = _mm_madd_epi16(self.0, _mm_set1_epi16(1));
-                Self(_mm_packs_epi32(sums, _mm_setzero_si128()))
-            }
-        }
-
-        /// The sum of the first four lanes.
-        #[inline(always)]
-        pub fn sum4(self) -> i16 {
-            let mut lanes = [0; 8];
-            self.store(&mut lanes);
-            lanes[0] + lanes[1] + lanes[2] + lanes[3]
-        }
-
         #[inline(always)]
         pub fn from_i32(s: &[i32; 8]) -> Self {
             unsafe {
@@ -1125,6 +1223,67 @@ mod imp {
                     }
                 }
             }
+        }
+
+        /// The sums of neighbouring lanes, of `self` and then of `o`.
+        #[inline(always)]
+        pub fn pair_sums(self, o: Self) -> Self {
+            unsafe {
+                let one = _mm_set1_epi16(1);
+                Self(_mm_packs_epi32(
+                    _mm_madd_epi16(self.0, one),
+                    _mm_madd_epi16(o.0, one),
+                ))
+            }
+        }
+
+        /// Lanes moved up by `n`, from 1 to 7, and those that this moves out,
+        /// with zeros for the others.
+        #[inline(always)]
+        pub fn moved_up(self, n: u32) -> [Self; 2] {
+            macro_rules! moved {
+                ($up:literal, $down:literal) => {
+                    [
+                        Self(_mm_slli_si128::<$up>(self.0)),
+                        Self(_mm_srli_si128::<$down>(self.0)),
+                    ]
+                };
+            }
+            unsafe {
+                match n {
+                    1 => moved!(2, 14),
+                    2 => moved!(4, 12),
+                    3 => moved!(6, 10),
+                    4 => moved!(8, 8),
+                    5 => moved!(10, 6),
+                    6 => moved!(12, 4),
+                    _ => moved!(14, 2),
+                }
+            }
+        }
+
+        /// The first four lanes, then zeros.
+        #[inline(always)]
+        pub fn low_half(self) -> Self {
+            Self(unsafe { _mm_move_epi64(self.0) })
+        }
+
+        /// The last four lanes, moved to the second to fifth, and zeros.
+        #[inline(always)]
+        pub fn moved_down_3(self) -> Self {
+            Self(unsafe { _mm_slli_si128::<2>(_mm_srli_si128::<8>(self.0)) })
+        }
+
+        /// The sum of all squares, each times its weight.
+        #[inline(always)]
+        pub fn weigh_squares(self, weights: &[i32; 8]) -> i32 {
+            let mut lanes = [0i16; 8];
+            self.store(&mut lanes);
+            lanes
+                .iter()
+                .zip(weights)
+                .map(|(&v, w)| v as i32 * v as i32 * w)
+                .sum()
         }
 
         /// Four lanes of each value.
@@ -1245,6 +1404,18 @@ mod imp {
         }
     }
 
+    impl Shift {
+        #[inline(always)]
+        pub fn right(n: u32) -> Self {
+            unsafe {
+                Self(
+                    _mm_cvtsi32_si128(n as i32),
+                    _mm_set1_epi8((0xffu32 >> n) as i8),
+                )
+            }
+        }
+    }
+
     impl U8x16 {
         /// The first eight bytes in 16 bits.
         #[inline(always)]
@@ -1283,6 +1454,99 @@ mod imp {
         pub fn store_high(self, d: &mut [u8; 8]) {
             unsafe {
                 _mm_storel_epi64(d.as_mut_ptr() as *mut _, _mm_unpackhi_epi64(self.0, self.0))
+            }
+        }
+
+        /// `sum` plus `min(|self - o|, max(limit - (|self - o| >> shift), 0))`
+        /// with the sign of `self - o`, all as signed bytes.
+        #[inline(always)]
+        pub fn add_constrained(self, sum: Self, o: Self, limit: Self, shift: Shift) -> Self {
+            unsafe {
+                let below = _mm_subs_epu8(o.0, self.0);
+                let size = _mm_or_si128(_mm_subs_epu8(self.0, o.0), below);
+                let shifted = _mm_and_si128(_mm_srl_epi16(size, shift.0), shift.1);
+                let limited = _mm_min_epu8(size, _mm_subs_epu8(limit.0, shifted));
+                // All ones unless `self` is less than `o`.
+                let positive = _mm_cmpeq_epi8(below, _mm_setzero_si128());
+                let sign = _mm_andnot_si128(positive, _mm_set1_epi8(-1));
+                sum.add(Self(_mm_sub_epi8(_mm_xor_si128(limited, sign), sign)))
+            }
+        }
+
+        #[inline(always)]
+        pub fn quarters(rows: [&[u8; 4]; 4]) -> Self {
+            unsafe {
+                let [a, b, c, d] = rows.map(|row| _mm_cvtsi32_si128(i32::from_ne_bytes(*row)));
+                Self(_mm_unpacklo_epi64(
+                    _mm_unpacklo_epi32(a, b),
+                    _mm_unpacklo_epi32(c, d),
+                ))
+            }
+        }
+
+        #[inline(always)]
+        pub fn to_quarters(self) -> [[u8; 4]; 4] {
+            unsafe {
+                let v = self.0;
+                [
+                    _mm_cvtsi128_si32(v),
+                    _mm_cvtsi128_si32(_mm_srli_si128::<4>(v)),
+                    _mm_cvtsi128_si32(_mm_srli_si128::<8>(v)),
+                    _mm_cvtsi128_si32(_mm_srli_si128::<12>(v)),
+                ]
+                .map(i32::to_ne_bytes)
+            }
+        }
+
+        /// `(self + 2^(N - 1)) >> N` for signed bytes.
+        #[inline(always)]
+        pub fn round_shr_signed<const N: i32>(self) -> Self {
+            {
+                let half = Self::splat(1 << (N - 1));
+                self.add(half).shr_signed::<N>()
+            }
+        }
+
+        /// `self * by` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn times_signed(self, by: i8) -> [I16x8; 2] {
+            unsafe {
+                // The bytes in the upper half of a lane, shifted down.
+                let lo = _mm_srai_epi16::<8>(_mm_unpacklo_epi8(self.0, self.0));
+                let hi = _mm_srai_epi16::<8>(_mm_unpackhi_epi8(self.0, self.0));
+                let zero = I16x8::splat(0);
+                [
+                    zero.mul_add(I16x8(lo), by as i16),
+                    zero.mul_add(I16x8(hi), by as i16),
+                ]
+            }
+        }
+
+        /// `sum + self` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn add_signed_to(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            unsafe {
+                let lo = _mm_srai_epi16::<8>(_mm_unpacklo_epi8(self.0, self.0));
+                let hi = _mm_srai_epi16::<8>(_mm_unpackhi_epi8(self.0, self.0));
+                [sum[0].add(I16x8(lo)), sum[1].add(I16x8(hi))]
+            }
+        }
+
+        /// `(v + 2^3) >> 4`, for results that fit signed bytes.
+        #[inline(always)]
+        pub fn narrow_signed_round_shr4(v: [I16x8; 2]) -> Self {
+            unsafe {
+                let round = |v: I16x8| _mm_srai_epi16::<4>(_mm_add_epi16(v.0, _mm_set1_epi16(8)));
+                Self(_mm_packs_epi16(round(v[0]), round(v[1])))
+            }
+        }
+
+        /// `self + by`, clipped to 0 and 255, where `by` is signed.
+        #[inline(always)]
+        pub fn move_by(self, by: Self) -> Self {
+            {
+                let sign = Self::splat(0x80);
+                self.xor(sign).add_signed(by).xor(sign)
             }
         }
 
@@ -1505,52 +1769,9 @@ mod imp {
             Self(unsafe { _mm_max_epu8(self.0, o.0) })
         }
 
-        /// `min(|self - o|, max(limit - (|self - o| >> n), 0))` with the sign of
-        /// `self - o`, as signed bytes.
-        #[inline(always)]
-        pub fn constrained(self, o: Self, limit: u8, n: u32) -> Self {
-            unsafe {
-                let below = _mm_subs_epu8(o.0, self.0);
-                let size = _mm_or_si128(_mm_subs_epu8(self.0, o.0), below);
-                let shifted = _mm_srl_epi16(size, _mm_cvtsi32_si128(n as i32));
-                let shifted = _mm_and_si128(shifted, _mm_set1_epi8((0xffu32 >> n) as i8));
-                let limited =
-                    _mm_min_epu8(size, _mm_subs_epu8(_mm_set1_epi8(limit as i8), shifted));
-                // All ones unless `self` is less than `o`.
-                let positive = _mm_cmpeq_epi8(below, _mm_setzero_si128());
-                let sign = _mm_andnot_si128(positive, _mm_set1_epi8(-1));
-                Self(_mm_sub_epi8(_mm_xor_si128(limited, sign), sign))
-            }
-        }
-
         #[inline(always)]
         pub fn add(self, o: Self) -> Self {
             Self(unsafe { _mm_add_epi8(self.0, o.0) })
-        }
-
-        /// `sum + self * by` for signed bytes, by halves.
-        #[inline(always)]
-        pub fn accumulate(self, sum: [I16x8; 2], by: i8) -> [I16x8; 2] {
-            unsafe {
-                // The bytes in the upper half of a lane, shifted down.
-                let lo = _mm_srai_epi16::<8>(_mm_unpacklo_epi8(self.0, self.0));
-                let hi = _mm_srai_epi16::<8>(_mm_unpackhi_epi8(self.0, self.0));
-                [
-                    sum[0].mul_add(I16x8(lo), by as i16),
-                    sum[1].mul_add(I16x8(hi), by as i16),
-                ]
-            }
-        }
-
-        /// `self + v`, clipped, with `v` in 16 bits by halves.
-        #[inline(always)]
-        pub fn add_wide(self, v: [I16x8; 2]) -> Self {
-            unsafe {
-                let zero = _mm_setzero_si128();
-                let lo = _mm_add_epi16(_mm_unpacklo_epi8(self.0, zero), v[0].0);
-                let hi = _mm_add_epi16(_mm_unpackhi_epi8(self.0, zero), v[1].0);
-                Self(_mm_packus_epi16(lo, hi))
-            }
         }
     }
 
@@ -1616,10 +1837,12 @@ mod imp {
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod imp {
-    use super::{I16x8, I32x8, U8x16};
+    use super::{I16x8, I32x8, Shift, U8x16};
     use std::array::from_fn;
 
     pub type V8 = [u8; 16];
+    pub type VShift = u32;
+    pub type VMask = ();
     pub type V16 = [i16; 8];
     pub type V32 = [i32; 4];
 
@@ -1703,24 +1926,6 @@ mod imp {
             }))
         }
 
-        /// The sums of neighbouring lanes, then zeros.
-        #[inline(always)]
-        pub fn pair_sums(self) -> Self {
-            Self(from_fn(|i| {
-                if i < 4 {
-                    self.0[2 * i].wrapping_add(self.0[2 * i + 1])
-                } else {
-                    0
-                }
-            }))
-        }
-
-        /// The sum of the first four lanes.
-        #[inline(always)]
-        pub fn sum4(self) -> i16 {
-            self.0[..4].iter().sum()
-        }
-
         #[inline(always)]
         pub fn from_i32(s: &[i32; 8]) -> Self {
             Self(s.map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16))
@@ -1745,6 +1950,54 @@ mod imp {
         pub fn transpose(v: &mut [Self; 8]) {
             let from = *v;
             *v = from_fn(|i| Self(from_fn(|j| from[j].0[i])));
+        }
+
+        /// The sums of neighbouring lanes, of `self` and then of `o`.
+        #[inline(always)]
+        pub fn pair_sums(self, o: Self) -> Self {
+            Self(from_fn(|i| {
+                let from = if i < 4 { self.0 } else { o.0 };
+                from[i % 4 * 2] + from[i % 4 * 2 + 1]
+            }))
+        }
+
+        /// Lanes moved up by `n`, from 1 to 7, and those that this moves out,
+        /// with zeros for the others.
+        #[inline(always)]
+        pub fn moved_up(self, n: u32) -> [Self; 2] {
+            let n = n as usize;
+            [
+                Self(from_fn(|i| if i < n { 0 } else { self.0[i - n] })),
+                Self(from_fn(|i| if i < n { self.0[8 - n + i] } else { 0 })),
+            ]
+        }
+
+        /// The first four lanes, then zeros.
+        #[inline(always)]
+        pub fn low_half(self) -> Self {
+            Self(from_fn(|i| if i < 4 { self.0[i] } else { 0 }))
+        }
+
+        /// The last four lanes, moved to the second to fifth, and zeros.
+        #[inline(always)]
+        pub fn moved_down_3(self) -> Self {
+            Self(from_fn(|i| {
+                if (1..5).contains(&i) {
+                    self.0[i + 3]
+                } else {
+                    0
+                }
+            }))
+        }
+
+        /// The sum of all squares, each times its weight.
+        #[inline(always)]
+        pub fn weigh_squares(self, weights: &[i32; 8]) -> i32 {
+            self.0
+                .iter()
+                .zip(weights)
+                .map(|(&v, w)| v as i32 * v as i32 * w)
+                .sum()
         }
 
         /// Four lanes of each value.
@@ -1856,6 +2109,13 @@ mod imp {
         }
     }
 
+    impl Shift {
+        #[inline(always)]
+        pub fn right(n: u32) -> Self {
+            Self(n, ())
+        }
+    }
+
     impl U8x16 {
         /// The first eight bytes in 16 bits.
         #[inline(always)]
@@ -1893,6 +2153,68 @@ mod imp {
         #[inline(always)]
         pub fn store_high(self, d: &mut [u8; 8]) {
             d.copy_from_slice(&self.0[8..]);
+        }
+
+        /// `sum` plus `min(|self - o|, max(limit - (|self - o| >> shift), 0))`
+        /// with the sign of `self - o`, all as signed bytes.
+        #[inline(always)]
+        pub fn add_constrained(self, sum: Self, o: Self, limit: Self, shift: Shift) -> Self {
+            sum.add(Self(from_fn(|i| {
+                let size = self.0[i].abs_diff(o.0[i]);
+                let limited = size.min(limit.0[i].saturating_sub(size >> shift.0));
+                if self.0[i] < o.0[i] {
+                    limited.wrapping_neg()
+                } else {
+                    limited
+                }
+            })))
+        }
+
+        #[inline(always)]
+        pub fn quarters(rows: [&[u8; 4]; 4]) -> Self {
+            Self(from_fn(|i| rows[i / 4][i % 4]))
+        }
+
+        #[inline(always)]
+        pub fn to_quarters(self) -> [[u8; 4]; 4] {
+            from_fn(|r| from_fn(|i| self.0[4 * r + i]))
+        }
+
+        /// `(self + 2^(N - 1)) >> N` for signed bytes.
+        #[inline(always)]
+        pub fn round_shr_signed<const N: i32>(self) -> Self {
+            Self(
+                self.0
+                    .map(|v| ((v as i8 as i16 + (1 << (N - 1))) >> N) as u8),
+            )
+        }
+
+        /// `self * by` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn times_signed(self, by: i8) -> [I16x8; 2] {
+            [0, 1].map(|half| I16x8(from_fn(|i| self.0[8 * half + i] as i8 as i16 * by as i16)))
+        }
+
+        /// `sum + self` for signed bytes, by halves.
+        #[inline(always)]
+        pub fn add_signed_to(self, sum: [I16x8; 2]) -> [I16x8; 2] {
+            [0, 1].map(|half| {
+                I16x8(from_fn(|i| {
+                    sum[half].0[i] + self.0[8 * half + i] as i8 as i16
+                }))
+            })
+        }
+
+        /// `(v + 2^3) >> 4`, for results that fit signed bytes.
+        #[inline(always)]
+        pub fn narrow_signed_round_shr4(v: [I16x8; 2]) -> Self {
+            Self(from_fn(|i| ((v[i / 8].0[i % 8] + 8) >> 4) as u8))
+        }
+
+        /// `self + by`, clipped to 0 and 255, where `by` is signed.
+        #[inline(always)]
+        pub fn move_by(self, by: Self) -> Self {
+            Self(from_fn(|i| self.0[i].saturating_add_signed(by.0[i] as i8)))
         }
 
         /// Each value four times.
@@ -2062,42 +2384,9 @@ mod imp {
             Self(from_fn(|i| self.0[i].max(o.0[i])))
         }
 
-        /// `min(|self - o|, max(limit - (|self - o| >> n), 0))` with the sign of
-        /// `self - o`, as signed bytes.
-        #[inline(always)]
-        pub fn constrained(self, o: Self, limit: u8, n: u32) -> Self {
-            Self(from_fn(|i| {
-                let size = self.0[i].abs_diff(o.0[i]);
-                let limited = size.min(limit.saturating_sub(size.checked_shr(n).unwrap_or(0)));
-                if self.0[i] < o.0[i] {
-                    limited.wrapping_neg()
-                } else {
-                    limited
-                }
-            }))
-        }
-
         #[inline(always)]
         pub fn add(self, o: Self) -> Self {
             Self(from_fn(|i| self.0[i].wrapping_add(o.0[i])))
-        }
-
-        /// `sum + self * by` for signed bytes, by halves.
-        #[inline(always)]
-        pub fn accumulate(self, sum: [I16x8; 2], by: i8) -> [I16x8; 2] {
-            let half = |k: usize| I16x8(from_fn(|i| self.0[8 * k + i] as i8 as i16));
-            [
-                sum[0].mul_add(half(0), by as i16),
-                sum[1].mul_add(half(1), by as i16),
-            ]
-        }
-
-        /// `self + v`, clipped, with `v` in 16 bits by halves.
-        #[inline(always)]
-        pub fn add_wide(self, v: [I16x8; 2]) -> Self {
-            Self(from_fn(|i| {
-                (self.0[i] as i16 + v[i / 8].0[i % 8]).clamp(0, 255) as u8
-            }))
         }
     }
 

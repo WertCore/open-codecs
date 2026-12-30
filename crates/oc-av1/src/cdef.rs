@@ -5,7 +5,8 @@
 //! not available hold [`MISSING`] in the copy, which is so far from any real
 //! sample that `constrain()` gives 0 for it.
 
-use crate::simd::{with_avx2, I16x8, Lane, Pixel, U8x16};
+use crate::simd::{part, with_avx2, I16x8, Lane, Pixel, Shift, U8x16};
+use crate::view::ViewMut;
 
 /// Rows and columns around a block that the filter reads.
 pub const BORDER: usize = 2;
@@ -157,15 +158,31 @@ fn filter_taps<P: Pixel, const PRIMARY: bool, const SECONDARY: bool>(
     }
 }
 
+/// What `constrain()` needs of a strength, in registers.
+#[derive(Clone, Copy)]
+struct Limit(U8x16, Shift);
+
+impl Limit {
+    #[inline(always)]
+    fn new(strength: i32, damping: i32) -> Limit {
+        Limit(
+            U8x16::splat(strength as u8),
+            Shift::right(adjusted(damping, strength)),
+        )
+    }
+}
+
 /// The damping of a strength, as the shift that `constrain()` uses.
 fn adjusted(damping: i32, strength: i32) -> u32 {
     (damping - strength.max(1).ilog2() as i32).max(0) as u32
 }
 
 with_avx2! {
-    /// [`filter`] for 8-bit samples with none missing.
+    /// [`filter`] for 8-bit samples. If any are missing, `missing` tells
+    /// where: all ones for those, and else 0, around a block at [`ORIGIN`].
     pub fn filter_bytes / bytes_body / bytes_avx2 (
         copy: &Copy<u8>,
+        missing: Option<&Copy<u8>>,
         at: usize,
         w: usize,
         h: usize,
@@ -175,9 +192,11 @@ with_avx2! {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn bytes_body(
     copy: &Copy<u8>,
+    missing: Option<&Copy<u8>>,
     at: usize,
     w: usize,
     h: usize,
@@ -185,58 +204,101 @@ fn bytes_body(
     dst: &mut [u8],
     stride: usize,
 ) {
+    let from = Around::new(copy, at, w, h);
+    let missing = missing.map(|missing| Around::new(missing, ORIGIN, w, h));
+    let dst = ViewMut::new(dst, stride, w, h);
+    macro_rules! taps {
+        ($w:literal, $primary:literal, $secondary:literal) => {
+            match missing {
+                None => taps::<$w, $primary, $secondary, false>(from, from, h, strength, dst),
+                Some(missing) => {
+                    taps::<$w, $primary, $secondary, true>(from, missing, h, strength, dst)
+                }
+            }
+        };
+    }
     match (w == 8, strength.primary != 0, strength.secondary != 0) {
-        (true, true, true) => bytes_taps::<8, true, true>(copy, at, h, strength, dst, stride),
-        (true, true, false) => bytes_taps::<8, true, false>(copy, at, h, strength, dst, stride),
-        (true, false, true) => bytes_taps::<8, false, true>(copy, at, h, strength, dst, stride),
-        (false, true, true) => bytes_taps::<4, true, true>(copy, at, h, strength, dst, stride),
-        (false, true, false) => bytes_taps::<4, true, false>(copy, at, h, strength, dst, stride),
-        (false, false, true) => bytes_taps::<4, false, true>(copy, at, h, strength, dst, stride),
+        (true, true, true) => taps!(8, true, true),
+        (true, true, false) => taps!(8, true, false),
+        (true, false, true) => taps!(8, false, true),
+        (false, true, true) => taps!(4, true, true),
+        (false, true, false) => taps!(4, true, false),
+        (false, false, true) => taps!(4, false, true),
         (_, false, false) => {}
     }
 }
 
-/// Two rows of eight samples or four rows of four.
-#[inline(always)]
-fn load_bytes<const W: usize>(copy: &Copy<u8>, from: usize) -> U8x16 {
-    if W == 8 {
-        let rows: &[u8; STRIDE + 8] = copy[from..from + STRIDE + 8]
-            .try_into()
-            .expect("a constant length");
-        let row = |r: usize| {
-            rows[r * STRIDE..r * STRIDE + 8]
-                .try_into()
-                .expect("eight samples")
-        };
-        return U8x16::halves(row(0), row(1));
+/// The mask of missing samples around a `w` by `h` block at the edges of the
+/// picture that are set: the upper, lower, left and right one.
+pub fn missing_around(edges: [bool; 4], w: usize, h: usize) -> Copy<u8> {
+    let [up, down, left, right] = edges;
+    let mut mask = [0; LENGTH];
+    for (y, row) in mask.chunks_exact_mut(STRIDE).enumerate() {
+        if up && y < BORDER || down && y >= BORDER + h {
+            row.fill(255);
+        }
+        if left {
+            row[..BORDER].fill(255);
+        }
+        if right {
+            row[BORDER + w..2 * BORDER + w].fill(255);
+        }
     }
-    let rows: &[u8; 3 * STRIDE + 4] = copy[from..from + 3 * STRIDE + 4]
-        .try_into()
-        .expect("a constant length");
-    let pair = |r: usize| -> [u8; 8] {
-        let row = |r: usize| {
-            u32::from_ne_bytes(
-                rows[r * STRIDE..r * STRIDE + 4]
-                    .try_into()
-                    .expect("four samples"),
-            )
-        };
-        let [a, b] = [row(r), row(r + 1)].map(u32::to_ne_bytes);
-        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
-    };
-    U8x16::halves(&pair(0), &pair(2))
+    mask
 }
 
-/// The same steps as [`filter_taps`], for 16 samples at a time. The limited
-/// differences are 15 at most, so sums of four of them fit a signed byte.
-#[inline(always)]
-fn bytes_taps<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
-    copy: &Copy<u8>,
+/// A block in a copy, with `BORDER` samples on each side of it.
+#[derive(Clone, Copy)]
+struct Around<'a> {
+    copy: &'a Copy<u8>,
     at: usize,
+    w: usize,
+    h: usize,
+}
+
+impl<'a> Around<'a> {
+    #[inline(always)]
+    fn new(copy: &'a Copy<u8>, at: usize, w: usize, h: usize) -> Self {
+        assert!(at >= BORDER * STRIDE + BORDER);
+        assert!((w == 4 || w == 8) && at + (h - 1 + BORDER) * STRIDE + w + BORDER <= LENGTH);
+        Around { copy, at, w, h }
+    }
+
+    /// Two rows of eight samples or four rows of four, from row `y` on and
+    /// moved by one of [`OFFSETS`].
+    ///
+    /// # Safety
+    /// `W` has to be the width of the block, and the rows have to be in it.
+    #[inline(always)]
+    unsafe fn load<const W: usize>(&self, y: usize, offset: isize) -> U8x16 {
+        debug_assert!(W == self.w && y + 16 / W <= self.h);
+        let from = (self.at + y * STRIDE) as isize + offset;
+        // SAFETY: offsets reach no further than the border, which is in the
+        // copy as `new` checked.
+        unsafe {
+            let row = |r: usize| self.copy.as_ptr().offset(from + (r * STRIDE) as isize);
+            if W == 8 {
+                U8x16::halves(&*row(0).cast(), &*row(1).cast())
+            } else {
+                U8x16::quarters([
+                    &*row(0).cast(),
+                    &*row(1).cast(),
+                    &*row(2).cast(),
+                    &*row(3).cast(),
+                ])
+            }
+        }
+    }
+}
+
+/// The same steps as [`filter_taps`], for sixteen samples at a time.
+#[inline(always)]
+fn taps<const W: usize, const PRIMARY: bool, const SECONDARY: bool, const EDGE: bool>(
+    from: Around,
+    missing: Around,
     h: usize,
     strength: Strength,
-    dst: &mut [u8],
-    stride: usize,
+    mut dst: ViewMut<u8>,
 ) {
     let Strength {
         primary,
@@ -245,47 +307,94 @@ fn bytes_taps<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
         direction,
         ..
     } = strength;
-    let (primary_shift, secondary_shift) =
-        (adjusted(damping, primary), adjusted(damping, secondary));
-    let primary_taps = if primary & 1 != 0 { [3, 3] } else { [4, 2] };
+    let first = Limit::new(primary, damping);
+    let second = Limit::new(secondary, damping);
+    let odd = primary & 1 != 0;
     let rows = 16 / W;
+    assert!(from.w == W && from.h >= h && missing.h >= h && h % rows == 0);
+    assert!(dst.w >= W && dst.h >= h);
     for y in (0..h).step_by(rows) {
-        let base = at + y * STRIDE;
-        let x = load_bytes::<W>(copy, base);
-        let (mut sum, mut low, mut high) = ([I16x8::splat(0); 2], x, x);
-        for k in 0..2 {
-            macro_rules! pair {
-                ($offset:expr, $strength:expr, $shift:expr) => {{
-                    let a = load_bytes::<W>(copy, (base as isize + $offset) as usize);
-                    let b = load_bytes::<W>(copy, (base as isize - $offset) as usize);
-                    if PRIMARY && SECONDARY {
-                        low = low.min(a).min(b);
-                        high = high.max(a).max(b);
+        // SAFETY, for all loads: by the assertions.
+        let x = unsafe { from.load::<W>(y, 0) };
+        let (mut low, mut high) = (x, x);
+        // The limited differences of the samples on opposite sides.
+        macro_rules! pair {
+            ($sum:expr, $offset:expr, $limit:expr) => {{
+                let offset: isize = $offset;
+                let (mut a, mut b) =
+                    unsafe { (from.load::<W>(y, offset), from.load::<W>(y, -offset)) };
+                if EDGE {
+                    // The sample itself has no difference, and is in the
+                    // range already.
+                    unsafe {
+                        a = x.select(a, missing.load::<W>(y, offset));
+                        b = x.select(b, missing.load::<W>(y, -offset));
                     }
-                    let strength = $strength as u8;
-                    a.constrained(x, strength, $shift)
-                        .add(b.constrained(x, strength, $shift))
-                }};
-            }
-            if PRIMARY {
-                let limited = pair!(OFFSETS[direction & 7][k], primary, primary_shift);
-                sum = limited.accumulate(sum, primary_taps[k]);
-            }
-            if SECONDARY {
-                let a = pair!(OFFSETS[(direction + 2) & 7][k], secondary, secondary_shift);
-                let b = pair!(OFFSETS[(direction + 6) & 7][k], secondary, secondary_shift);
-                sum = a.add(b).accumulate(sum, 2 - k as i8);
+                }
+                if PRIMARY && SECONDARY {
+                    low = low.min(a).min(b);
+                    high = high.max(a).max(b);
+                }
+                let sum = a.add_constrained($sum, x, $limit.0, $limit.1);
+                b.add_constrained(sum, x, $limit.0, $limit.1)
+            }};
+        }
+        // Limited differences are at most 15 for primary taps and at most 4
+        // for secondary ones, so that these sums fit signed bytes: 90 and 48.
+        let zero = U8x16::splat(0);
+        let (mut by_two, mut thirds, mut single) = (zero, zero, zero);
+        if PRIMARY {
+            let near = pair!(zero, OFFSETS[direction & 7][0], first);
+            let far = pair!(zero, OFFSETS[direction & 7][1], first);
+            // Taps of 3 and 3, or of 4 and 2.
+            if odd {
+                thirds = near.add(far);
+            } else {
+                by_two = near.add(near).add(far);
             }
         }
-        let mut v = x.add_wide(sum.map(|sum| sum.add(sum.shr(15)).round_shr(4)));
+        if SECONDARY {
+            let near = pair!(zero, OFFSETS[(direction + 2) & 7][0], second);
+            let near = pair!(near, OFFSETS[(direction + 6) & 7][0], second);
+            let far = pair!(zero, OFFSETS[(direction + 2) & 7][1], second);
+            let far = pair!(far, OFFSETS[(direction + 6) & 7][1], second);
+            single = near.add(near).add(far);
+        }
+        // Sixteenths, rounded with halves away from zero.
+        let change = if !PRIMARY {
+            single.add(single.shr_signed::<7>()).round_shr_signed::<4>()
+        } else if !SECONDARY && !odd {
+            by_two.add(by_two.shr_signed::<7>()).round_shr_signed::<3>()
+        } else {
+            let sums = if odd {
+                thirds.times_signed(3)
+            } else {
+                by_two.times_signed(2)
+            };
+            let sums = single.add_signed_to(sums);
+            U8x16::narrow_signed_round_shr4([
+                sums[0].add(sums[0].shr(15)),
+                sums[1].add(sums[1].shr(15)),
+            ])
+        };
+        let mut v = x.move_by(change);
+        // The taps of one kind add up to 12 of 16, so that they alone never
+        // leave the range of the samples they read.
         if PRIMARY && SECONDARY {
             v = v.max(low).min(high);
         }
-        let mut out = [0; 16];
-        v.store(&mut out);
-        for (r, out) in out.chunks_exact(W).enumerate() {
-            let to: &mut [u8] = &mut dst[(y + r) * stride..][..W];
-            to.copy_from_slice(out);
+        // SAFETY: by the assertions.
+        unsafe {
+            if W == 8 {
+                v.store_low(dst.at(y, 0));
+                v.store_high(dst.at(y + 1, 0));
+            } else {
+                let [a, b, c, d] = v.to_quarters();
+                *dst.at(y, 0) = a;
+                *dst.at(y + 1, 0) = b;
+                *dst.at(y + 2, 0) = c;
+                *dst.at(y + 3, 0) = d;
+            }
         }
     }
 }
@@ -301,9 +410,6 @@ fn constrain(p: I16x8, x: I16x8, strength: i16, shift: u32) -> I16x8 {
     size.min(limit).negate_if(difference)
 }
 
-/// `Div_Table`, by the number of samples on a line.
-const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
-
 with_avx2! {
     /// Direction process (section 7.15.2) for the 8x8 block at `at` in the
     /// copy: the direction and the variance.
@@ -317,53 +423,46 @@ with_avx2! {
 
 #[inline(always)]
 fn direction_body<T: Lane>(copy: &Copy<T>, at: usize, depth_shift: u32, out: &mut (usize, i32)) {
-    let mut partial = [[0i16; 16]; 8];
-    let mut columns = I16x8::splat(0);
-    let mut above = I16x8::splat(0);
-    let add = |to: &mut [i16; 16], at: usize, v: I16x8| {
-        let to: &mut [i16; 8] = (&mut to[at..at + 8]).try_into().expect("eight sums");
-        I16x8::load(to).add(v).store(to);
-    };
-    for i in 0..8 {
-        let from = at + i * STRIDE;
-        let row = T::load(copy[from..from + 8].try_into().expect("eight samples"));
-        let row = row.shr(depth_shift).sub(I16x8::splat(128));
-        columns = columns.add(row);
-        add(&mut partial[0], i, row);
-        // Line 7 + i - j, counted from the other end.
-        add(&mut partial[4], 7 - i, row);
-        // Pairs of columns in the lower half, zeros in the upper.
-        let pairs = row.pair_sums();
-        partial[2][i] = pairs.sum4();
-        add(&mut partial[1], i, pairs);
-        // Line 3 + i - j / 2, counted from the other end.
-        add(&mut partial[3], 7 - i, pairs);
-        if i & 1 == 1 {
-            let rows = above.add(row);
-            add(&mut partial[5], 3 - i / 2, rows);
-            add(&mut partial[7], i / 2, rows);
-        }
-        above = row;
+    let from: &[T; 7 * STRIDE + 8] = copy[at..at + 7 * STRIDE + 8]
+        .try_into()
+        .expect("the length is constant");
+    let mut rows = [I16x8::splat(0); 8];
+    for (i, row) in rows.iter_mut().enumerate() {
+        let samples = T::load(part(from, i * STRIDE));
+        let samples = if depth_shift > 0 {
+            samples.shr(depth_shift)
+        } else {
+            samples
+        };
+        *row = samples.sub(I16x8::splat(128));
     }
-    columns.store((&mut partial[6][..8]).try_into().expect("eight sums"));
-
-    let square = |v: i16| v as i32 * v as i32;
+    let [a, b, c, d, e, f, g, h] = rows;
+    // Sums of two rows, and of pairs of columns in each.
+    let two = [a.add(b), c.add(d), e.add(f), g.add(h)];
+    let pairs = [
+        a.pair_sums(b),
+        c.pair_sums(d),
+        e.pair_sums(f),
+        g.pair_sums(h),
+    ];
+    // Lines of rows and of columns have eight samples each.
+    let across = pairs[0]
+        .pair_sums(pairs[1])
+        .pair_sums(pairs[2].pair_sums(pairs[3]));
+    let down = two[0].add(two[1]).add(two[2].add(two[3]));
     let mut cost = [0i32; 8];
-    for d in [2, 6] {
-        cost[d] = partial[d][..8].iter().map(|&v| square(v)).sum::<i32>() * DIV_TABLE[8];
-    }
-    for d in [0, 4] {
-        // Line i has i + 1 samples up to the middle and as many from the end.
-        let ends =
-            |i: usize| (square(partial[d][i]) + square(partial[d][14 - i])) * DIV_TABLE[i + 1];
-        cost[d] = (0..7).map(ends).sum::<i32>() + square(partial[d][7]) * DIV_TABLE[8];
-    }
-    for d in [1, 3, 5, 7] {
-        let middle: i32 = partial[d][3..8].iter().map(|&v| square(v)).sum();
-        let ends =
-            |i: usize| (square(partial[d][i]) + square(partial[d][10 - i])) * DIV_TABLE[2 * i + 2];
-        cost[d] = middle * DIV_TABLE[8] + (0..3).map(ends).sum::<i32>();
-    }
+    cost[2] = across.weigh_squares(&EVEN);
+    cost[6] = down.weigh_squares(&EVEN);
+    [cost[0], cost[1], cost[7]] = slanted(rows, two, pairs);
+    // The others are the same directions in the block upside down.
+    let [w, x, y, z] = two;
+    let upside_down = [
+        h.pair_sums(g),
+        f.pair_sums(e),
+        d.pair_sums(c),
+        b.pair_sums(a),
+    ];
+    [cost[4], cost[3], cost[5]] = slanted([h, g, f, e, d, c, b, a], [z, y, x, w], upside_down);
     let (mut best, mut best_cost) = (0, 0);
     for (d, &cost) in cost.iter().enumerate() {
         if cost > best_cost {
@@ -373,9 +472,60 @@ fn direction_body<T: Lane>(copy: &Copy<T>, at: usize, depth_shift: u32, out: &mu
     *out = (best, (best_cost - cost[(best + 4) & 7]) >> 10);
 }
 
+/// 840 over the number of samples on each line of a direction.
+const EVEN: [i32; 8] = [105; 8];
+const DIAGONAL: [[i32; 8]; 2] = [
+    [840, 420, 280, 210, 168, 140, 120, 105],
+    [120, 140, 168, 210, 280, 420, 840, 0],
+];
+const STEEP: [[i32; 8]; 2] = [
+    [420, 210, 140, 105, 105, 105, 105, 105],
+    [140, 210, 420, 0, 0, 0, 0, 0],
+];
+
+/// The costs of the directions whose lines are, for row i and column j, i + j,
+/// i + j / 2 and i / 2 + j.
+#[inline(always)]
+fn slanted(rows: [I16x8; 8], two: [I16x8; 4], pairs: [I16x8; 4]) -> [i32; 3] {
+    let zero = I16x8::splat(0);
+    let add = |sums: &mut [I16x8; 2], v: I16x8, by: u32| {
+        let [lo, hi] = v.moved_up(by);
+        *sums = [sums[0].add(lo), sums[1].add(hi)];
+    };
+    let mut diagonal = [rows[0], zero];
+    add(&mut diagonal, rows[1], 1);
+    add(&mut diagonal, rows[2], 2);
+    add(&mut diagonal, rows[3], 3);
+    add(&mut diagonal, rows[4], 4);
+    add(&mut diagonal, rows[5], 5);
+    add(&mut diagonal, rows[6], 6);
+    add(&mut diagonal, rows[7], 7);
+    let mut flat = [two[0], zero];
+    add(&mut flat, two[1], 1);
+    add(&mut flat, two[2], 2);
+    add(&mut flat, two[3], 3);
+    // Each of `pairs` has a row in the lower and the next in the upper half.
+    let line = |v: I16x8| v.low_half().add(v.moved_down_3());
+    let mut steep = [line(pairs[0]), zero];
+    add(&mut steep, line(pairs[1]), 2);
+    add(&mut steep, line(pairs[2]), 4);
+    add(&mut steep, line(pairs[3]), 6);
+    let cost = |sums: [I16x8; 2], weights: &[[i32; 8]; 2]| {
+        sums[0].weigh_squares(&weights[0]) + sums[1].weigh_squares(&weights[1])
+    };
+    [
+        cost(diagonal, &DIAGONAL),
+        cost(steep, &STEEP),
+        cost(flat, &STEEP),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Div_Table`, by the number of samples on a line.
+    const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
 
     const DIRECTIONS: [[[i32; 2]; 2]; 8] = [
         [[-1, 1], [-2, 2]],
@@ -481,10 +631,17 @@ mod tests {
                 *v = copy[at + i / 11 * STRIDE + i % 11] as u16;
             }
             filter(&copy, at, w, h, strength, &mut out, 11);
-            if depth == 8 && !copy.contains(&MISSING) {
+            if depth == 8 {
                 let bytes: Copy<u8> = copy.map(|v| v as u8);
+                // `missing` goes with a block at the origin.
+                let mut missing = [0; LENGTH];
+                for (i, to) in missing.iter_mut().enumerate() {
+                    let v = copy.get(at - ORIGIN + i);
+                    *to = if v == Some(&MISSING) { 255 } else { 0 };
+                }
+                let missing = missing.contains(&255).then_some(&missing);
                 let mut out8 = vec![9u8; 11 * h];
-                filter_bytes(&bytes, at, w, h, strength, &mut out8, 11);
+                filter_bytes(&bytes, missing, at, w, h, strength, &mut out8, 11);
                 if strength.primary | strength.secondary != 0 {
                     assert!(
                         out8.iter().zip(&out).all(|(&a, &b)| a as u16 == b),

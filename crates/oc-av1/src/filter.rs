@@ -346,7 +346,7 @@ impl<P: Pixel> Filters<P> {
             )
         };
         let mut copy = [MISSING; cdef::LENGTH];
-        // The same for samples of bytes where none is missing.
+        // The same for samples of bytes.
         let mut bytes = [0u8; cdef::LENGTH];
         // The last two unfiltered columns of the 64x64 block to the left.
         let mut left = [[[P::default(); BORDER]; 8]; 3];
@@ -394,8 +394,6 @@ impl<P: Pixel> Filters<P> {
                 // Copy the blocks with what is around them.
                 let from = x0 - BORDER * (unit > 0) as usize;
                 let to = x0 + w + BORDER * (end < mi_cols) as usize;
-                let whole = P::bytes(&mut []).is_some()
-                    && (unit > 0 && end < mi_cols && row > 0 && row + 2 < mi_rows);
                 for y in 0..h + 2 * BORDER {
                     let source = if y < BORDER {
                         (row > 0).then(|| &self.above[plane][y * stride..])
@@ -407,14 +405,13 @@ impl<P: Pixel> Filters<P> {
                     let left =
                         (unit > 0 && (BORDER..h + BORDER).contains(&y)).then(|| &left[y - BORDER]);
                     let line = y * cdef::STRIDE..(y + 1) * cdef::STRIDE;
-                    if whole {
-                        let line = &mut bytes[line];
-                        let source = source.map_or(&[][..], |source| &source[from..]);
+                    if P::BYTES {
+                        // What is not there is masked for the blocks it
+                        // matters to.
+                        let Some(source) = source else { continue };
+                        let line = &mut bytes[line][BORDER - (x0 - from)..];
                         // Whole vectors, which can be more than is needed.
-                        for (to, v) in line
-                            .iter_mut()
-                            .zip(&source[..source.len().min(cdef::STRIDE)])
-                        {
+                        for (to, v) in line.iter_mut().zip(&source[from..]) {
                             *to = v.get() as u8;
                         }
                         for (to, v) in line.iter_mut().zip(left.into_iter().flatten()) {
@@ -439,7 +436,7 @@ impl<P: Pixel> Filters<P> {
                 }
                 for (i, _) in coded.iter().enumerate().filter(|(_, &coded)| coded != 0) {
                     let at = i * (8 >> subx);
-                    if direct && whole {
+                    if direct && P::BYTES {
                         cdef::direction(&bytes, ORIGIN + at, depth_shift, &mut blocks[i]);
                     } else if direct {
                         cdef::direction(&copy, ORIGIN + at, depth_shift, &mut blocks[i]);
@@ -476,20 +473,18 @@ impl<P: Pixel> Filters<P> {
                         }
                     };
                     let to = &mut samples[start + x0 + at..];
-                    match P::bytes(to) {
-                        Some(to) if whole => {
-                            cdef::filter_bytes(
-                                &bytes,
-                                ORIGIN + at,
-                                8 >> subx,
-                                h,
-                                strength,
-                                to,
-                                stride,
-                            );
-                        }
-                        _ => cdef::filter(&copy, ORIGIN + at, 8 >> subx, h, strength, to, stride),
-                    }
+                    let w = 8 >> subx;
+                    let Some(to) = P::bytes(to) else {
+                        cdef::filter(&copy, ORIGIN + at, w, h, strength, to, stride);
+                        continue;
+                    };
+                    let col = unit + 2 * i;
+                    let edges = [row == 0, row + 2 >= mi_rows, col == 0, col + 2 >= mi_cols];
+                    let missing = edges
+                        .contains(&true)
+                        .then(|| cdef::missing_around(edges, w, h));
+                    let at = ORIGIN + at;
+                    cdef::filter_bytes(&bytes, missing.as_ref(), at, w, h, strength, to, stride);
                 }
             }
         }
