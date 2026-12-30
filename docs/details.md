@@ -60,13 +60,54 @@ These rules are non-negotiable for all current and future codecs.
 
 The HEVC decoder is checked against the JCT-VC conformance streams mirrored in
 FFmpeg's FATE suite (`tests/hevc_conformance.ps1`): 186 of 188 decode to the
-same bytes as FFmpeg. FFmpeg gives no pictures for the other two. Ours decodes
-`EXT_A_ericsson_3`, matching the MD5s in the stream, and rejects `TSUNEQBD_A_MAIN10_Technicolor_2` by name, since
-its luma and chroma have different bit depths. 121 of the 188 carry an MD5 of
+same bytes as FFmpeg, and FFmpeg gives no pictures for the other two. Ours
+decodes both: `EXT_A_ericsson_3`, and `TSUNEQBD_A_MAIN10_Technicolor_2`, whose
+luma has 10 bits and chroma 9. Their pictures match the MD5s in the streams.
+121 of the 188 carry an MD5 of
 every picture and are not cropped, which allows a second check that does not
 involve another decoder: all of those pictures match.
-That run was made on an x86_64 build under Rosetta, which has no AVX2, with an
-equivalent script; the PowerShell one has not been run yet.
+That run was made with an equivalent script at one thread and at several, on an
+aarch64 build and on an x86_64 one under Rosetta, which has no AVX2; the
+PowerShell script has not been run yet.
+
+Speed of the HEVC decoder next to FFmpeg 9.1 on an Apple M2. Lower is better.
+FFmpeg writes to its null output, and ours hands over its frames without
+converting them (`decode_frame`):
+
+| Clip | Frames, size | CPU cycles, 1 thread | Time, 1 thread | CPU cycles, 8 threads | Time, 8 threads |
+|---|---|---|---|---|---|
+| 1080p, x265 CRF 25 | 360, 8.9 MB | 5.17 G / 5.46 G | 1.52 s / 1.60 s | 7.37 G / 7.44 G | 0.47 s / 0.52 s |
+| 1080p, x265 CRF 36 | 720, 2.0 MB | 5.18 G / 5.88 G | 1.65 s / 1.76 s | 8.27 G / 8.74 G | 0.62 s / 0.70 s |
+| 1080p, x265 at 30 Mbit/s | 240, 30.3 MB | 4.64 G / 6.29 G | 1.45 s / 1.88 s | 5.51 G / 7.22 G | 0.34 s / 0.50 s |
+| 1080p, intra only | 240, 14.5 MB | 6.05 G / 6.45 G | 1.89 s / 1.97 s | 7.45 G / 7.84 G | 0.46 s / 0.55 s |
+| 1080p, Main 10 | 360, 5.3 MB | 5.37 G / 17.18 G | 1.58 s / 5.05 s | 8.29 G / 21.61 G | 0.60 s / 1.53 s |
+| 720p, x265 CRF 28 | 1080, 3.2 MB | 4.23 G / 4.47 G | 1.27 s / 1.34 s | 6.43 G / 6.28 G | 0.59 s / 0.64 s |
+| `AMP_D_Hisilicon`, 1080p | 400, 2.9 MB | 4.84 G / 5.27 G | 1.52 s / 1.70 s | 7.08 G / 7.08 G | 0.46 s / 0.55 s |
+| `PICSIZE_A_Bossen_1`, 1056x8440 | 40, 1.7 MB | 2.69 G / 2.74 G | 0.79 s / 0.80 s | 3.02 G / 3.00 G | 0.48 s / 0.54 s |
+
+Each cell has ours first and FFmpeg second. Peak memory:
+
+| Clip | 1 thread, ours / FFmpeg | 8 threads, ours / FFmpeg |
+|---|---|---|
+| 1080p, 8 bits | 23 MB / 38 to 42 MB | 50 to 56 MB / 81 to 92 MB |
+| 1080p, intra only | 6 MB / 17 MB | 43 MB / 63 MB |
+| 1080p, Main 10 | 42 MB / 61 MB | 99 MB / 135 MB |
+| 720p | 12 MB / 19 MB | 28 MB / 44 MB |
+| `PICSIZE_A_Bossen_1` | 98 MB / 152 MB | 261 MB / 352 MB |
+
+The numbers are the lowest of 5 runs with one thread and of 12 with eight,
+taking turns with FFmpeg. Each clip is a shorter one repeated, so that starting
+the program counts for little. Other programs were running, most of all during
+the runs with eight threads, so differences of 2 % either way mean nothing
+there. With eight threads the 720p clip takes 2 % more cycles than FFmpeg, and
+two others are even.
+
+`decode_nal` returns pictures with 16 bits per sample whatever the depth of the
+stream. With one thread that costs 2 to 10 % more cycles and up to 26 MB more
+memory. Three of the clips are then level with FFmpeg and the others still ahead.
+
+All this was measured on aarch64. The x86_64 build only ran under Rosetta, which
+has no AVX2, so its speed on real hardware is not known.
 
 Decoded bit-exactness is also verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -141,10 +182,12 @@ uninstall.ps1    removes every registry key and file the install created
 cargo build --release
 ```
 
-No dependencies. Safe Rust is the default; the only `unsafe` code is the
-AVX2 pixel kernels in `oc-hevc`, each gated behind a runtime
-`is_x86_feature_detected!` check and verified against its scalar reference by
-a unit test. Non-x86_64 targets forbid `unsafe` outright.
+No dependencies. Safe Rust is the default. In `oc-hevc`, `unsafe` code is
+limited to three places. Vector instructions (NEON and SSE2, and the same
+kernels compiled again for AVX2 behind a runtime check) are compared with the
+definitions in the standard by unit tests. Motion compensation checks the
+bounds of a block once instead of at every load. `frame.rs` lets one thread
+read the rows of a picture that another has finished.
 
 ## Architecture
 
@@ -471,22 +514,23 @@ same file decodes at 25.5 ms per picture (19.1 ms parse) on the same box,
 minimum of interleaved runs over the first 120 pictures. The full 477-frame
 decode is byte-identical to the reference output. The entropy streams of
 different tiles are independent (H.265 9.3.1) and prediction never crosses a
-tile boundary (6.4.1 / 8.4.2), so each worker writes only its own tile
-rectangle; those rectangles are stitched into the picture after the join.
-Pictures without tiles, with wavefronts or with several slice segments still
-decode on the calling thread. Transform block ids are offset per tile so the
-deblocking filter cannot mistake two tiles' first blocks for one boundary.
-The per-picture `bins` statistic now sums all tile substreams; earlier builds
-counted only the last one.
+tile boundary (6.4.1 / 8.4.2), so the first tile is decoded into the picture
+and each worker decodes its tiles into a buffer of its own, from which they are
+copied after the join. Pictures without tiles, with wavefronts or with several
+slice segments still decode on the calling thread. This applies to
+`Decoder::new`. `Decoder::with_threads` decodes several pictures at once
+instead.
 
-Deblocking and SAO are now threaded. Deblocking splits the picture into
-8-luma-row bands and runs two passes (all vertical edges, then all
-horizontal) with `thread::scope` as the barrier, because a horizontal edge
-reads samples a vertical edge may have just written. Workers derive their
-edge parameters from the boundary-strength arrays directly instead of
-sharing a pre-built edge list — building and bucketing ~820k edges cost
-22 ms, more than the parallelism saved. SAO hands each worker an immutable
-snapshot of the deblocked planes and an exclusive destination row range.
+**HEVC pictures are decoded where they stay.** Prediction reads finished rows
+of other frames and writes to the frame itself, and the inverse transform adds
+to it. Deblocking and SAO follow a few rows behind, in place; SAO keeps copies
+of the few rows and columns it still needs from before. Rows that no filter
+will change any more are published for other threads. The thread that decodes a
+picture owns its unpublished rows and has to give them up to publish them, so
+no row is written while another thread can read it. Samples take one byte each
+when both depths are 8, through the same generic code that handles 16 bits.
+What the decoder remembers of a block takes 16 bytes for each 4x4 cell, and
+only for the rows of coding tree blocks that are still needed.
 
 **H.264: one frame, touched once.** Before → after / FFmpeg 9.1
 (`-threads N -f null -`) on an Apple M2 with 4 performance and 4 efficiency
@@ -607,9 +651,8 @@ shows an approximation.
 
 Features that currently return `Unsupported` rather than decoding wrongly:
 
-* HEVC: extended precision processing, more than 12 bits per sample, luma and
-  chroma of different bit depths, and inter prediction in monochrome and
-  separate-plane pictures. Layers above the base layer (multilayer and 3D
+* HEVC: extended precision processing, more than 12 bits per sample, and
+  inter prediction in monochrome and separate-plane pictures. Layers above the base layer (multilayer and 3D
   streams) are skipped
 * the screen content PPS extension (the range
   extension's cross-component residual prediction and chroma QP offset

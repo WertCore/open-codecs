@@ -5,14 +5,16 @@
 //!   * nal        - NAL unit headers and Annex-B / length delimited framing.
 //!   * param      - VPS, SPS, PPS, profile-tier-level and VUI parsing.
 //!
-//! Everything is dependency free.  Safe Rust is the default; the only
-//! `unsafe` code in the crate is the AVX2 pixel kernels in `sao` and
-//! `transform`, each of which is gated behind a runtime feature check and
-//! verified against its scalar reference by a unit test.
+//! Everything is dependency free. Safe Rust is the default. `unsafe` code is
+//! in three places: the vector types in `simd`, together with its macro that
+//! builds a kernel for AVX2 as well; the loads and stores of `mc`, which are
+//! checked once for a block; and `frame`, where one thread reads rows that
+//! another has finished.
 
-// The SIMD kernels are the only place that needs `unsafe`, so deny it
-// everywhere else rather than relying on review to keep it out.
-#![cfg_attr(not(target_arch = "x86_64"), forbid(unsafe_code))]
+// Other modules must not use `unsafe`, which the compiler checks on every
+// target but x86_64, where the macro for AVX2 puts some into the modules that
+// use it.
+#![cfg_attr(not(target_arch = "x86_64"), deny(unsafe_code))]
 
 pub mod bitreader;
 pub mod cabac;
@@ -21,7 +23,10 @@ pub mod dct_table;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
+mod frame;
 pub mod intra;
+mod mc;
+mod simd;
 pub mod motion;
 pub mod nal;
 pub mod param;
@@ -30,11 +35,13 @@ pub mod residual;
 pub mod sao;
 pub mod slice;
 pub mod slice_header;
+mod threads;
 pub mod trace;
 pub mod transform;
 
-pub use decoder::Decoder;
+pub use decoder::{Decoder, Flush};
 pub use error::{Error, Result};
+pub use frame::{DecodedFrame, Stored};
 
 /// HEVC profiles as defined by Annex A of ITU-T H.265.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
