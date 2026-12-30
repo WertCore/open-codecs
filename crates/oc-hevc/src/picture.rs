@@ -88,6 +88,22 @@ impl Plane {
     }
 }
 
+/// What the loop filters and later pictures need to know about one slice.
+#[derive(Debug, Clone, Default)]
+pub struct SliceParams {
+    /// Picture order counts of the slice's reference picture lists, which
+    /// give its reference indices a meaning outside the slice.
+    pub ref_poc: [Vec<i32>; 2],
+    /// Long term flags matching `ref_poc`.
+    pub lt_ref: [Vec<bool>; 2],
+    pub deblock: bool,
+    /// Twice `slice_beta_offset_div2` and `slice_tc_offset_div2`.
+    pub beta_offset: i32,
+    pub tc_offset: i32,
+    /// `slice_loop_filter_across_slices_enabled_flag`.
+    pub filter_across: bool,
+}
+
 /// Prediction mode of a coding block (H.265 7.4.9.5).
 pub const PRED_INTRA: u8 = 0;
 pub const PRED_INTER: u8 = 1;
@@ -133,8 +149,9 @@ pub struct PicInfo {
     pub bypass: Vec<u8>,
     /// Cells belonging to a PCM coding unit (H.265 8.4.4.4).
     pub pcm: Vec<u8>,
-    /// Slice segment each cell belongs to.  Neighbouring samples from a
-    /// different slice are unavailable for prediction (H.265 8.4.2).
+    /// Slice each cell belongs to, as an index into [`Picture::slices`].
+    /// Dependent slice segments share the slice they continue. Neighbouring
+    /// samples from a different slice are unavailable for prediction (6.4.1).
     pub slice_id: Vec<u32>,
     /// Tile each cell belongs to.  Neighbouring samples from a different
     /// tile are unavailable for prediction (H.265 6.4.1 / 8.4.2).
@@ -407,12 +424,16 @@ pub struct Picture {
     /// Empty for ordinary pictures.
     pub infos: [Option<PicInfo>; 3],
     pub poc: i32,
-    /// Picture order counts of the reference picture lists this picture was
-    /// decoded with; the collocated picture needs them to scale motion
-    /// vectors (H.265 8.5.3.2.8).
-    pub ref_poc: [Vec<i32>; 2],
-    /// Long term flags matching `ref_poc`.
-    pub lt_ref: [Vec<bool>; 2],
+    /// Top left luma sample of the conformance window. The decoder moves the
+    /// window to the origin before it returns a picture.
+    pub(crate) window_origin: (usize, usize),
+    /// The slices of the picture in decoding order.
+    pub slices: Vec<SliceParams>,
+    /// `constrained_intra_pred_flag`: inter samples are unavailable for intra
+    /// prediction (8.4.4.2.2).
+    pub constrained_intra: bool,
+    /// `intra_smoothing_disabled_flag` (8.4.4.2.3).
+    pub intra_smoothing_disabled: bool,
 }
 
 impl Picture {
@@ -440,8 +461,27 @@ impl Picture {
             info: PicInfo::new(width, height),
             infos: [None, None, None],
             poc: 0,
-            ref_poc: [Vec::new(), Vec::new()],
-            lt_ref: [Vec::new(), Vec::new()],
+            window_origin: (0, 0),
+            slices: Vec::new(),
+            constrained_intra: false,
+            intra_smoothing_disabled: false,
+        }
+    }
+
+    /// Moves the conformance window to the origin of the planes, so that a
+    /// caller needs only its size.
+    pub(crate) fn align_window(&mut self) {
+        let (x, y) = std::mem::take(&mut self.window_origin);
+        if x == 0 && y == 0 {
+            return;
+        }
+        for c in 0..3 {
+            let (x, y) = (x >> self.shift_x(c), y >> self.shift_y(c));
+            let plane = self.plane_mut(c);
+            let (w, h) = (plane.width, plane.height);
+            for row in 0..h.saturating_sub(y) {
+                plane.data.copy_within((row + y) * w + x..(row + y + 1) * w, row * w);
+            }
         }
     }
 

@@ -4,7 +4,7 @@
 //! left corner sample, positive indices run along the top row and negative
 //! indices down the left column, exactly as clause 8.4.4.2.2 describes.
 
-use crate::picture::Picture;
+use crate::picture::{Picture, PRED_INTER, PRED_SKIP};
 
 pub const PLANAR: u8 = 0;
 pub const DC: u8 = 1;
@@ -74,6 +74,8 @@ fn build_border<const N: usize>(
     let cell_ok = |idx: usize, lx: usize, ly: usize| -> bool {
         pic.info.slice_id[idx] == curr_slice
             && pic.info.tile_id[idx] == curr_tile
+            && !(pic.constrained_intra
+                && matches!(pic.info.pred_mode[idx], PRED_INTER | PRED_SKIP))
             && z_of(lx, ly) <= curr_addr
     };
     let width4 = pic.info.width4;
@@ -158,9 +160,10 @@ fn build_border<const N: usize>(
     // The filter runs in place: each output reads only the corner and the
     // outer endpoints, which are left untouched.
     let filtered_component = c == 0 || pic.chroma_format_idc == 3;
-    if filtered_component && N > 4 && mode != DC && filter_flag(N, mode) {
+    if filtered_component && !pic.intra_smoothing_disabled && N > 4 && mode != DC && filter_flag(N, mode) {
+        // Strong smoothing is for luma only, even with 4:4:4 sampling.
         let bi_int = strong
-            && filtered_component
+            && c == 0
             && N == 32
             // H.265 8.4.4.2.3 compares the corner with the two outermost
             // reference samples, not with the midpoints used for filtering.

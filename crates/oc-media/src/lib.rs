@@ -113,8 +113,11 @@ pub trait Decoder: Send {
     /// reordering and a player pulls in display order).
     fn decode(&mut self, nal: &[u8]) -> Result<Option<Frame>, String>;
 
-    /// Every picture still buffered for reordering, in display order.
-    fn flush(&mut self) -> Vec<Frame>;
+    /// Every picture still buffered for reordering, in display order. A
+    /// decoder that reports errors at output time returns them here in
+    /// place of the pictures they cost, so a caller must not take the end
+    /// of the stream as proof that everything decoded.
+    fn flush(&mut self) -> Vec<Result<Frame, String>>;
 }
 
 /// Static description of a codec, used by every integration point: the

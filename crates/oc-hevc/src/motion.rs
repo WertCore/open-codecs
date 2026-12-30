@@ -5,6 +5,8 @@
 //! The arithmetic follows the reference implementation the rest of this crate
 //! is verified against, so that predictions are bit identical.
 
+use std::sync::Arc;
+
 use crate::param::{Pps, Sps};
 use crate::picture::{PicInfo, Picture, Plane, PRED_INTRA, PRED_PCM};
 use crate::slice::{SliceType};
@@ -57,9 +59,6 @@ pub struct RefLists {
     pub index: [Vec<Option<usize>>; 2],
     /// Store index of the collocated picture for temporal motion vectors.
     pub collocated: Option<usize>,
-    /// Picture order counts of the whole reference picture set, which decides
-    /// which pictures stay in the decoded picture buffer (H.265 C.5.2).
-    pub rps: Vec<i32>,
 }
 
 fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
@@ -99,7 +98,7 @@ pub fn scale_mv(mv: [i16; 2], col_dist: i32, cur_dist: i32) -> [i16; 2] {
 /// Everything candidate derivation and interpolation need to know about the
 /// slice currently being decoded.
 pub struct Ctx<'a> {
-    pub store: &'a [Picture],
+    pub store: &'a [Arc<Picture>],
     pub info: &'a PicInfo,
     pub lists: &'a RefLists,
     pub width: usize,
@@ -129,11 +128,11 @@ impl<'a> Ctx<'a> {
 
     fn ref_picture(&self, list: usize, idx: usize) -> Option<&'a Picture> {
         let i = (*self.lists.index[list].get(idx)?)?;
-        self.store.get(i)
+        self.store.get(i).map(|pic| &**pic)
     }
 
     fn collocated_picture(&self) -> Option<&'a Picture> {
-        self.store.get(self.lists.collocated?)
+        self.store.get(self.lists.collocated?).map(|pic| &**pic)
     }
 
     fn ctb_bits(&self) -> u32 {
@@ -380,13 +379,15 @@ fn collocated_mv(
         }
     };
     let ref_col = ref_col.max(0) as usize;
-    let col_lt = *col.lt_ref[list_col].get(ref_col).unwrap_or(&false);
+    // The reference index means what it meant in the slice that coded it.
+    let slice = col.slices.get(col.info.slice_id[col.info.index(xcol, ycol)] as usize)?;
+    let col_lt = *slice.lt_ref[list_col].get(ref_col).unwrap_or(&false);
     if ctx.ref_long_term(list, ref_idx) != col_lt {
         return None;
     }
-    let col_poc = *col.ref_poc[list_col].get(ref_col).unwrap_or(&i32::MIN);
-    let col_dist = col.poc - col_poc;
-    let cur_dist = ctx.poc - ctx.ref_poc(list, ref_idx);
+    let col_poc = *slice.ref_poc[list_col].get(ref_col).unwrap_or(&i32::MIN);
+    let col_dist = col.poc.wrapping_sub(col_poc);
+    let cur_dist = ctx.poc.wrapping_sub(ctx.ref_poc(list, ref_idx));
     if col_lt || col_dist == cur_dist {
         Some(mv)
     } else {
@@ -593,7 +594,7 @@ pub fn amvp_list(
         if avail[0] {
             let long_a = ctx.ref_long_term(cand_list[0], cand_ref[0]);
             if !long_a && !target_long_term {
-                let dist_a = ctx.poc - ctx.ref_poc(cand_list[0], cand_ref[0]);
+                let dist_a = ctx.poc.wrapping_sub(ctx.ref_poc(cand_list[0], cand_ref[0]));
                 let dist_x = ctx.poc - target_poc;
                 mv[0] = scale_mv(mv[0], dist_a, dist_x);
             }
@@ -653,7 +654,7 @@ pub fn amvp_list(
             if avail[1] {
                 let long_b = ctx.ref_long_term(cand_list[1], cand_ref[1]);
                 if ctx.ref_poc(cand_list[1], cand_ref[1]) != target_poc && !long_b && !target_long_term {
-                    let dist_b = ctx.poc - ctx.ref_poc(cand_list[1], cand_ref[1]);
+                    let dist_b = ctx.poc.wrapping_sub(ctx.ref_poc(cand_list[1], cand_ref[1]));
                     let dist_x = ctx.poc - target_poc;
                     mv[1] = scale_mv(mv[1], dist_b, dist_x);
                 }
@@ -870,20 +871,14 @@ fn mc_plane(
             } else {
                 let sx = xi + x as isize - eb as isize;
                 // Fast path: the whole tap window is inside the plane, so
-                // the per-tap clamping and bounds checks are not needed.
+                // the per-tap clamping is not needed.
                 let row = sy as usize * plane.width;
                 let inside = sx >= 0 && sx + (nh as isize - 1) < plane.width as isize;
                 if inside {
                     let base = row + sx as usize;
-                    let mut acc = 0i32;
-                    // SAFETY: the window was checked against the plane width
-                    // and sy is clamped to the plane height above.
-                    unsafe {
-                        let data = plane.data.as_ptr().add(base);
-                        for k in 0..nh {
-                            acc += ht[k] * *data.add(k) as i32;
-                        }
-                    }
+                    let window = &plane.data[base..base + nh];
+                    let acc: i32 =
+                        window.iter().zip(&ht[..nh]).map(|(&s, &tap)| tap * s as i32).sum();
                     acc >> shift1
                 } else {
                     let mut acc = 0i32;

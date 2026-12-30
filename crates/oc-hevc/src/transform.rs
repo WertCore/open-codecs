@@ -43,19 +43,6 @@ pub fn dequantize(level: i32, qp: i32, bit_depth: u32, log2_size: u32, m: i32) -
 /// n terms is at most 32 * 90 * 32767 = 94,344,960, far below `i32::MAX`.
 pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
     debug_assert!(n == 4 || n == 8 || n == 16 || n == 32);
-    let log2 = n.trailing_zeros();
-    let fact = 1usize << (5 - log2);
-    // The vertical pass writes every entry of g before the horizontal pass
-    // reads it, so the buffer needs no initialisation: zeroing 4 KB per
-    // transform block cost more than the transform itself.
-    let mut g_buf = std::mem::MaybeUninit::<[i32; 32 * 32]>::uninit();
-    // SAFETY: every entry of the first n*n elements is written by the
-    // vertical pass before the horizontal pass reads them.
-    let g: &mut [i32] = unsafe {
-        let ptr = g_buf.as_mut_ptr() as *mut i32;
-        std::slice::from_raw_parts_mut(ptr, n * n)
-    };
-
     if n == 4 {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
@@ -66,9 +53,20 @@ pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
         idct4_add(coeffs, bit_depth, dst);
         return;
     }
+    // The scratch has the size of the block: clearing 4 KB for every one cost
+    // more than the transform itself.
+    match n {
+        8 => idct_add_large(coeffs, n, bit_depth, &mut [0; 8 * 8], dst),
+        16 => idct_add_large(coeffs, n, bit_depth, &mut [0; 16 * 16], dst),
+        _ => idct_add_large(coeffs, n, bit_depth, &mut [0; 32 * 32], dst),
+    }
+}
 
+/// The transforms from 8x8 up; `g` holds the result of the vertical pass.
+fn idct_add_large(coeffs: &[i32], n: usize, bit_depth: u32, g: &mut [i32], dst: &mut [i32]) {
     #[cfg(target_arch = "x86_64")]
     {
+        let fact = 1usize << (5 - n.trailing_zeros());
         // The SIMD path works on eight 32 bit lanes, so only 8, 16 and 32
         // point transforms qualify; 4 point blocks use the specialised path
         // above.
@@ -81,7 +79,7 @@ pub fn idct_add(coeffs: &[i32], n: usize, bit_depth: u32, dst: &mut [i32]) {
         }
     }
 
-    idct_add_scalar(coeffs, n, fact, bit_depth, g, dst);
+    idct_add_scalar(coeffs, n, bit_depth, g, dst);
 }
 
 /// 4x4 inverse DCT matrix: rows 0, 8, 16 and 24 of the 32 point basis.
@@ -165,42 +163,72 @@ fn idct4_add(coeffs: &[i32], bit_depth: u32, dst: &mut [i32]) {
     }
 }
 
-fn idct_add_scalar(
+fn idct_add_scalar(coeffs: &[i32], n: usize, bit_depth: u32, g: &mut [i32], dst: &mut [i32]) {
+    match n {
+        8 => idct_add_portable::<8, 4>(coeffs, bit_depth, g, dst),
+        16 => idct_add_portable::<16, 8>(coeffs, bit_depth, g, dst),
+        _ => idct_add_portable::<32, 16>(coeffs, bit_depth, g, dst),
+    }
+}
+
+/// The inverse transform of an `N` point block, `H` being half of `N`.
+///
+/// Row `j` of the basis is symmetric for even `j` and antisymmetric for odd
+/// `j`, so the sums over each kind give two outputs at once. Most blocks have
+/// coefficients only in their low frequency corner, and the rows and columns
+/// beyond the last nonzero one are skipped. The inner loops run over whole
+/// rows, which compilers vectorise on any target.
+fn idct_add_portable<const N: usize, const H: usize>(
     coeffs: &[i32],
-    n: usize,
-    fact: usize,
     bit_depth: u32,
     g: &mut [i32],
     dst: &mut [i32],
 ) {
-    // Vertical pass, 7 bit right shift.  g ends up transposed.
-    for c in 0..n {
-        for i in 0..n {
-            let mut sum = 0i32;
-            for j in 0..n {
-                let v = coeffs[c + j * n];
-                if v != 0 {
-                    sum += DCT32[fact * j][i] as i32 * v;
-                }
+    let step = 32 / N;
+    let mut rows = 0;
+    let mut columns = [0i32; N];
+    for (j, row) in coeffs.chunks_exact(N).enumerate() {
+        let mut any = 0;
+        for (seen, &c) in columns.iter_mut().zip(row) {
+            *seen |= c;
+            any |= c;
+        }
+        if any != 0 {
+            rows = j + 1;
+        }
+    }
+    let columns = columns.iter().rposition(|&seen| seen != 0).map_or(0, |last| last + 1);
+
+    // Vertical pass, 7 bit right shift.
+    for i in 0..H {
+        let mut sums = [[0i32; N]; 2];
+        for (j, row) in coeffs.chunks_exact(N).take(rows).enumerate() {
+            let basis = DCT32[step * j][i] as i32;
+            for (sum, &c) in sums[j % 2].iter_mut().zip(row) {
+                *sum += basis * c;
             }
-            g[c + i * n] = ((sum + 64) >> 7).clamp(-32768, 32767);
+        }
+        let [even, odd] = &sums;
+        for x in 0..N {
+            g[i * N + x] = ((even[x] + odd[x] + 64) >> 7).clamp(-32768, 32767);
+            g[(N - 1 - i) * N + x] = ((even[x] - odd[x] + 64) >> 7).clamp(-32768, 32767);
         }
     }
 
-    let post_shift = 20 - bit_depth as i32;
-    let rnd = 1i32 << (post_shift - 1);
-
     // Horizontal pass, 20 - bit depth right shift.
-    for y in 0..n {
-        for i in 0..n {
-            let mut sum = 0i32;
-            for j in 0..n {
-                let v = g[y * n + j];
-                if v != 0 {
-                    sum += DCT32[fact * j][i] as i32 * v;
-                }
+    let shift = 20 - bit_depth as i32;
+    let round = 1i32 << (shift - 1);
+    for (row, out) in g.chunks_exact(N).zip(dst.chunks_exact_mut(N)) {
+        let mut sums = [[0i32; H]; 2];
+        for (j, &v) in row.iter().take(columns).enumerate() {
+            for (sum, &basis) in sums[j % 2].iter_mut().zip(&DCT32[step * j][..H]) {
+                *sum += basis as i32 * v;
             }
-            dst[y * n + i] += (sum + rnd) >> post_shift;
+        }
+        let [even, odd] = &sums;
+        for i in 0..H {
+            out[i] += (even[i] + odd[i] + round) >> shift;
+            out[N - 1 - i] += (even[i] - odd[i] + round) >> shift;
         }
     }
 }
@@ -331,8 +359,73 @@ mod tests {
         ((*seed >> 33) as i32 % 2001) - 1000
     }
 
+    /// The two passes of 8.6.4.2 written out as matrix products.
+    fn idct_by_definition(
+        coeffs: &[i32],
+        n: usize,
+        fact: usize,
+        bit_depth: u32,
+        dst: &mut [i32],
+    ) {
+        let mut g = vec![0i32; n * n];
+        for c in 0..n {
+            for i in 0..n {
+                let mut sum = 0i32;
+                for j in 0..n {
+                    let v = coeffs[c + j * n];
+                    if v != 0 {
+                        sum += DCT32[fact * j][i] as i32 * v;
+                    }
+                }
+                g[c + i * n] = ((sum + 64) >> 7).clamp(-32768, 32767);
+            }
+        }
+
+        let post_shift = 20 - bit_depth as i32;
+        let rnd = 1i32 << (post_shift - 1);
+
+        // Horizontal pass, 20 - bit depth right shift.
+        for y in 0..n {
+            for i in 0..n {
+                let mut sum = 0i32;
+                for j in 0..n {
+                    let v = g[y * n + j];
+                    if v != 0 {
+                        sum += DCT32[fact * j][i] as i32 * v;
+                    }
+                }
+                dst[y * n + i] += (sum + rnd) >> post_shift;
+            }
+        }
+    }
+
+    #[test]
+    fn portable_idct_matches_the_definition() {
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        for n in [8usize, 16, 32] {
+            // Every extent of the nonzero corner, and extreme coefficients.
+            for corner in 0..=n {
+                for scale in [1, 40] {
+                    let mut coeffs = vec![0i32; n * n];
+                    for y in 0..corner {
+                        for x in 0..corner.div_ceil(1 + corner % 3) {
+                            coeffs[y * n + x] =
+                                (pseudo_random(&mut seed) * scale).clamp(-32768, 32767);
+                        }
+                    }
+                    let fact = 32 / n;
+                    let (mut want, mut got) = (vec![7i32; n * n], vec![7i32; n * n]);
+                    idct_by_definition(&coeffs, n, fact, 8, &mut want);
+                    idct_add_scalar(&coeffs, n, 8, &mut vec![0; n * n], &mut got);
+                    assert_eq!(got, want, "n {n} corner {corner} scale {scale}");
+                }
+            }
+        }
+    }
+
     /// The SIMD path must match the scalar reference exactly, for every
     /// supported size and both bit depths.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_idct_matches_scalar() {
         if !std::is_x86_feature_detected!("avx2") {
@@ -352,7 +445,7 @@ mod tests {
                 let fact = 1usize << (5 - n.trailing_zeros());
                 {
                     let mut g = vec![0i32; n * n];
-                    idct_add_scalar(&coeffs, n, fact, bd, &mut g, &mut want);
+                    idct_add_scalar(&coeffs, n, bd, &mut g, &mut want);
                 }
                 {
                     let mut g = vec![0i32; n * n];
