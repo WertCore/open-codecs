@@ -20,9 +20,10 @@ pub struct Residual {
     /// contexts take the same additions. Four rows and columns more than a
     /// block has stay zero.
     levels: Box<[u16; LEVEL_STRIDE * 36]>,
-    /// Coefficients that are not zero, last one first: index in the scan and
-    /// level.
-    found: Box<[(u16, u8); 1024]>,
+    /// Coefficients that are not zero, last one first: place in
+    /// [`crate::itx::Coefs`] in the low ten bits, level above, and the sign on
+    /// top.
+    found: Box<[u32; 1024]>,
     /// DC and AC quantiser of each plane.
     quantiser: [[u32; 2]; 3],
     matrix: [usize; 3],
@@ -35,7 +36,7 @@ impl Residual {
     pub fn new() -> Self {
         Residual {
             levels: Box::new([0; LEVEL_STRIDE * 36]),
-            found: Box::new([(0, 0); 1024]),
+            found: Box::new([0; 1024]),
             quantiser: [[0; 2]; 3],
             matrix: [15; 3],
             key: None,
@@ -118,41 +119,58 @@ impl Residual {
         };
         let matrix = (self.matrix[plane] < 15 && kind < IDTX)
             .then(|| &QUANTIZER_MATRIX[self.matrix[plane]][chroma][QM_OFFSET[size]..]);
-        let mut sum = 0u32;
+        // Signs, and what is left of the levels. The coefficient at 0, if there
+        // is one, comes first.
+        let found = &mut self.found[..count];
         let mut sign_bits = 0;
-        out.reserve(count);
-        for &(index, level) in self.found[..count].iter().rev() {
-            let step = steps[index as usize];
-            let first = step.raster == 0;
-            let negative = if first {
-                msac.bool(&mut cdf.dc_sign[chroma][sign_ctx])
-            } else {
-                msac.bit()
-            };
-            let mut level = level as u32;
-            if level == MOST as u32 {
-                level = (golomb(msac)? + MOST as u32 - 1) & 0xF_FFFF;
+        let mut rest = found.len();
+        if found.last().is_some_and(|coef| coef & 1023 == 0) {
+            rest -= 1;
+            let negative = msac.bool(&mut cdf.dc_sign[chroma][sign_ctx]);
+            sign_bits = if negative { 1 } else { 2 };
+            found[rest] |= (negative as u32) << 31;
+            if found[rest] << 1 >> 11 == MOST as u32 {
+                let level = (golomb(msac)? + MOST as u32 - 1) & 0xF_FFFF;
+                found[rest] = (negative as u32) << 31 | level << 10;
+                // A level can come out as 0, which has no sign.
+                sign_bits = if level > 0 { sign_bits } else { 0 };
             }
-            if first && level > 0 {
-                sign_bits = if negative { 1 } else { 2 };
+        }
+        for coef in found[..rest].iter_mut().rev() {
+            let negative = msac.bit() as u32;
+            if *coef >> 10 == MOST as u32 {
+                let level = (golomb(msac)? + MOST as u32 - 1) & 0xF_FFFF;
+                *coef = *coef & 1023 | level << 10;
             }
-            sum = sum.saturating_add(level);
-            let mut q = self.quantiser[plane][!first as usize];
-            if let Some(matrix) = matrix {
-                q = (q * matrix[step.raster as usize] as u32 + 16) >> 5;
-            }
-            // Levels have up to 20 bits and quantisers 15.
-            let value = ((level as u64 * q as u64) as u32 & 0xFF_FFFF) >> shift;
-            let value = if negative {
-                (value.min(self.limit) as i32).wrapping_neg()
-            } else {
-                value.min(self.limit - 1) as i32
-            };
-            out.push((value as u32) << 10 | step.place as u32);
+            *coef |= negative << 31;
         }
         *state = *msac;
+
+        let start = out.len();
+        out.resize(start + count, 0);
+        let (ac, dc) = out[start..].split_at_mut(rest);
+        let [dc_quantiser, quantiser] = self.quantiser[plane];
+        let sums = if let Some(matrix) = matrix {
+            let log2 = tx_w_log2(adjusted_tx_size(size));
+            let weigh = |quantiser: u32| {
+                move |place: u32| {
+                    let raster = (place as usize & 31) << log2 | place as usize >> 5;
+                    (quantiser * matrix[raster] as u32 + 16) >> 5
+                }
+            };
+            [
+                dequantise(&found[..rest], ac, weigh(quantiser), shift, self.limit),
+                dequantise(&found[rest..], dc, weigh(dc_quantiser), shift, self.limit),
+            ]
+        } else {
+            [
+                dequantise(&found[..rest], ac, |_| quantiser, shift, self.limit),
+                dequantise(&found[rest..], dc, |_| dc_quantiser, shift, self.limit),
+            ]
+        };
         record.coefs = count as u16;
-        Ok(sum.min(63) as u8 | sign_bits << 6)
+        record.sum = (sums[0].1 + sums[1].1).min(u16::MAX as u32) as u16;
+        Ok((sums[0].0 + sums[1].0).min(63) as u8 | sign_bits << 6)
     }
 
     /// Reads the levels of all coefficients, last one first, up to [`MOST`].
@@ -219,11 +237,37 @@ impl Residual {
             self.levels[place] = previous;
             // Whether a level is zero is hard to predict, so there is no branch
             // on it: a zero is overwritten by what comes next.
-            self.found[count & 1023] = (index as u16, level as u8);
+            self.found[count & 1023] = step.place as u32 | (level as u32) << 10;
             count += (level != 0) as usize;
         }
         count
     }
+}
+
+/// Dequantises coefficients into the form of [`Records::coefs`]. Returns the
+/// sums of their levels and of the magnitudes of the results.
+///
+/// [`Records::coefs`]: crate::syntax::Records::coefs
+#[inline(always)]
+fn dequantise(
+    found: &[u32],
+    out: &mut [u32],
+    quantiser: impl Fn(u32) -> u32,
+    shift: u32,
+    limit: u32,
+) -> (u32, u32) {
+    let (mut levels, mut sum) = (0u32, 0u32);
+    for (out, &coef) in out.iter_mut().zip(found) {
+        let (place, level, negative) = (coef & 1023, coef << 1 >> 11, coef >> 31);
+        // There are at most 1024 levels of 20 bits, and values of 20.
+        levels = levels.wrapping_add(level);
+        // Of the product, the lower 24 bits count.
+        let value = (level.wrapping_mul(quantiser(place)) & 0xFF_FFFF) >> shift;
+        let value = value.min(limit - 1 + negative);
+        sum = sum.wrapping_add(value);
+        *out = ((value ^ negative.wrapping_neg()).wrapping_add(negative)) << 10 | place;
+    }
+    (levels, sum)
 }
 
 /// Where the neighbours of a level are that its contexts depend on.

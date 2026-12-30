@@ -113,6 +113,8 @@ pub struct Transform {
     /// Rows and columns up to the last coefficient the scan can have reached.
     pub rows: u8,
     pub cols: u8,
+    /// The sum of their magnitudes, or the largest number.
+    pub sum: u16,
 }
 
 /// Everything parsed from one superblock row of a tile. The lists are in

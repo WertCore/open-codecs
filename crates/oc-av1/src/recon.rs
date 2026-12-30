@@ -355,11 +355,8 @@ impl<P: Pixel> Recon<P> {
         coefs: &mut &[u32],
         target: &mut Target<P>,
     ) {
-        let mut sum = 0u32;
         for &coef in split(coefs, transform.coefs as usize) {
-            let v = coef as i32 >> 10;
-            self.itx.coefs[coef as usize & 1023] = v;
-            sum = sum.saturating_add(v.unsigned_abs());
+            self.itx.coefs[coef as usize & 1023] = coef as i32 >> 10;
         }
         let plane = transform.plane as usize;
         let at = target.at(plane, transform.x as usize * 4, transform.y as usize * 4);
@@ -368,7 +365,7 @@ impl<P: Pixel> Recon<P> {
             kind: transform.kind as usize,
             rows: transform.rows as usize,
             cols: transform.cols as usize,
-            sum,
+            sum: transform.sum as u32,
         };
         let stride = target.stride[plane];
         let depth = scene.frame.params.bit_depth;

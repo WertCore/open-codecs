@@ -16,8 +16,6 @@ pub const LEVEL_STRIDE: usize = 36;
 pub struct Step {
     /// Position in the padded level buffer.
     pub at: u16,
-    /// Position in the coefficient block, rows of up to 32.
-    pub raster: u16,
     /// Position in [`crate::itx::Coefs`].
     pub place: u16,
     /// All ones if the coefficient read just before, the next one of the scan,
@@ -62,7 +60,6 @@ pub fn scan(size: usize, class: usize) -> &'static [Step] {
                 };
                 Step {
                     at: (row * LEVEL_STRIDE + col) as u16,
-                    raster,
                     place: (col * 32 + row) as u16,
                     follows: {
                         // One further in the direction of the scan.
@@ -148,9 +145,11 @@ mod tests {
                 assert_eq!(steps.len(), area, "size {size}");
                 let mut seen = vec![false; area];
                 for step in steps {
-                    assert!(!std::mem::replace(&mut seen[step.raster as usize], true));
+                    let (row, col) = (step.place as usize & 31, step.place as usize >> 5);
+                    let raster = row * tx_w(adjusted_tx_size(size)) + col;
+                    assert!(!std::mem::replace(&mut seen[raster], true));
                 }
-                assert_eq!(steps[0].raster, 0);
+                assert_eq!(steps[0].place, 0);
             }
         }
     }
