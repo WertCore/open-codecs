@@ -102,12 +102,18 @@ impl Input<'_> {
         // The parameters of an edge come from the slice of the coding block
         // whose left or top edge it is, which is the q side (8.7.2.3).
         let (x, y) = (4 * x4, 4 * y4);
-        let owner = info.owner(x, y);
-        let slice = &self.slices[owner.slice as usize];
+        let (owner, slice) = match self.slices {
+            // Most pictures have one slice, and then only tiles can matter.
+            [slice] if self.params.filter_across_tiles => (None, slice),
+            slices => {
+                let owner = info.owner(x, y);
+                (Some(owner), &slices[owner.slice as usize])
+            }
+        };
         if !slice.deblock {
             return None;
         }
-        if !slice.filter_across || !self.params.filter_across_tiles {
+        if let Some(owner) = owner.filter(|_| !(slice.filter_across && self.params.filter_across_tiles)) {
             let other = if back == 1 { info.owner(x - 1, y) } else { info.owner(x, y - 1) };
             if (!slice.filter_across && other.slice != owner.slice)
                 || (!self.params.filter_across_tiles && other.tile != owner.tile)
