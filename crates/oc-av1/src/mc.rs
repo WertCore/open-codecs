@@ -684,8 +684,13 @@ fn length(taps: &[i16; 8], fraction: usize) -> usize {
 
 /// Filters down or across. Row and column 0 of `from` are those of the first
 /// tap, and the filter has `n` taps in the middle of `taps`.
+///
+/// Builds without optimisation keep every inlined copy's variables apart, so
+/// a caller would need megabytes of stack for all of its filters. They call
+/// this instead, and then do without AVX2 here.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn filter<T: Lane, const DOWN: bool>(
     from: View<T>,
     taps: &[i16; 8],
