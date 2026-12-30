@@ -1,0 +1,151 @@
+//! What a player shows must not depend on its threads, on seeks or on damage
+//! to other pictures. `tests/playback.ps1` compares the same with FFmpeg.
+
+use oc_player::{Player, Result, VideoFrame};
+
+const CLIPS: [&str; 4] = ["av1.mp4", "avc.mp4", "hevc_open_gop.mp4", "vp9.webm"];
+
+/// Every clip has as many frames, ten per second, and a keyframe every eight.
+const FRAMES: usize = 24;
+
+fn clip(name: &str) -> Vec<u8> {
+    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(path).unwrap()
+}
+
+fn open(name: &str, threads: usize) -> Player {
+    Player::from_bytes_with_threads(clip(name), threads).unwrap()
+}
+
+/// Time and samples.
+type Shown = (i64, Vec<u8>);
+
+fn shown(frame: VideoFrame) -> Shown {
+    (frame.pts_ns, frame.to_planar())
+}
+
+fn rest(player: &mut Player) -> Vec<Shown> {
+    let next = || player.next_video_frame().unwrap().map(shown);
+    std::iter::from_fn(next).collect()
+}
+
+#[test]
+fn frames_and_times_are_the_same_with_any_number_of_threads() {
+    for name in CLIPS {
+        let one = rest(&mut open(name, 1));
+        assert_eq!(one.len(), FRAMES, "{name}");
+        for (i, (pts_ns, samples)) in one.iter().enumerate() {
+            // Matroska rounds to milliseconds.
+            let off = pts_ns - i as i64 * 100_000_000;
+            assert!(off.abs() <= 1_000_000, "{name}: frame {i} at {pts_ns}");
+            assert_eq!(samples.len(), 96 * 64 * 3 / 2, "{name}");
+        }
+        for threads in [2, 8] {
+            let mut player = open(name, threads);
+            assert!(rest(&mut player) == one, "{name} with {threads} threads");
+            assert_eq!(player.lost_pictures(), 0, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_seek_goes_to_the_frame_at_that_time() {
+    for name in CLIPS {
+        let all = rest(&mut open(name, 1));
+        for threads in [1, 3] {
+            let mut player = open(name, threads);
+            // Back and forth, and to the start and the end.
+            for i in [13, 5, 23, 0, 8, 7, 16, 15] {
+                player.seek(all[i].0).unwrap();
+                for (k, wanted) in all[i..].iter().enumerate().take(3) {
+                    let frame = player.next_video_frame().unwrap().map(shown);
+                    let same = frame.as_ref() == Some(wanted);
+                    assert!(same, "{name}: {k} after a seek to {i}, {threads} threads");
+                }
+            }
+            assert_eq!(player.lost_pictures(), 0, "{name}");
+            player.seek(all[FRAMES - 1].0 + 1).unwrap();
+            assert!(player.next_video_frame().unwrap().is_none(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn threads_can_change_between_any_two_frames() {
+    for name in CLIPS {
+        let all = rest(&mut open(name, 1));
+        for at in [0, 1, 6, 11, FRAMES] {
+            let mut player = open(name, 1);
+            for wanted in &all[..at] {
+                let frame = player.next_video_frame().unwrap().map(shown);
+                assert!(frame.as_ref() == Some(wanted), "{name}");
+            }
+            player.set_threads(4).unwrap();
+            assert!(rest(&mut player) == all[at..], "{name} after {at} frames");
+        }
+    }
+}
+
+/// Damages the last bytes of a sample of an MP4 file.
+fn damaged(name: &str, sample: usize) -> Vec<u8> {
+    let mut data = clip(name);
+    let movie = oc_mp4::parse(&data).unwrap();
+    let (offset, size) = movie.video_track().unwrap().sample_table()[sample];
+    let end = offset as usize + size as usize;
+    data[end - size as usize / 2..end].fill(0xff);
+    data
+}
+
+#[test]
+fn playback_goes_on_after_a_damaged_picture() {
+    for name in ["av1.mp4", "avc.mp4", "hevc_open_gop.mp4"] {
+        let all = rest(&mut open(name, 1));
+        for threads in [1, 4] {
+            // The second keyframe is a while after it.
+            let data = damaged(name, 1);
+            let mut player = Player::from_bytes_with_threads(data, threads).unwrap();
+            let frames = rest(&mut player);
+            assert!(player.lost_pictures() > 0, "{name}");
+            assert!(frames.len() < FRAMES, "{name}");
+            // Later frames are all there, at their own times.
+            let after = |frames: &[Shown]| -> Vec<Shown> {
+                let late = frames.iter().filter(|(pts_ns, _)| *pts_ns >= 1_600_000_000);
+                late.cloned().collect()
+            };
+            assert_eq!(after(&all).len(), 8);
+            assert!(after(&frames) == after(&all), "{name} with {threads} threads");
+        }
+    }
+}
+
+#[test]
+fn damage_anywhere_does_not_panic() {
+    for name in CLIPS {
+        let data = clip(name);
+        for at in (0..data.len()).step_by(data.len() / 60) {
+            let mut data = data.clone();
+            data[at] ^= 0x55;
+            let threads = 1 + at % 3;
+            // Whether there is anything to see depends on the place.
+            let Ok(mut player) = Player::from_bytes_with_threads(data, threads) else {
+                continue;
+            };
+            while let Ok(Some(_)) = player.next_video_frame() {}
+        }
+    }
+}
+
+#[test]
+fn a_file_without_any_picture_is_an_error() {
+    let mut data = clip("avc.mp4");
+    let movie = oc_mp4::parse(&data).unwrap();
+    for (offset, size) in movie.video_track().unwrap().sample_table() {
+        // Behind the length and the header of the first unit.
+        data[offset as usize + 5..][..size as usize - 5].fill(0xff);
+    }
+    for threads in [1, 4] {
+        let mut player = Player::from_bytes_with_threads(data.clone(), threads).unwrap();
+        let next: Result<_> = player.next_video_frame();
+        assert!(next.is_err());
+    }
+}
