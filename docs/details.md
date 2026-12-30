@@ -159,6 +159,7 @@ rejected.
 
 ```
 crates/oc-bitstream shared by the codecs: NAL framing, emulation prevention, bit I/O
+crates/oc-threads shared by the codecs: worker threads, progress of a picture
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
@@ -198,8 +199,8 @@ better. Clips are from SVT-AV1, 60 or 90 frames.
 So on one thread it takes 1.06 to 1.20 times the cycles of dav1d, most at low
 bitrates. With eight threads it takes 1.01 to 1.12 times the cycles, no longer
 on any clip but the one with eight tiles, and less memory on six of the eight.
-`Decoder::with_threads` decodes several frames at a time. The codec registry
-uses one thread, since it promises a picture for the unit that completes it.
+`Decoder::with_threads` decodes several frames at a time, and so does the codec
+registry.
 The AVX2 builds of the kernels have not been measured, or run at all: no
 machine with AVX2 was at hand. They are compiled from the same source as the
 ones that were tested.
@@ -258,6 +259,7 @@ The codec engines are pure Rust and know nothing about Windows:
 
 ```
 crates/oc-bitstream bit-level mechanism used by more than one codec
+crates/oc-threads frame threading used by more than one codec
 crates/oc-hevc, crates/oc-mp4 pure decoders/demuxer, no platform code
 crates/oc-media the contract: Frame, Plane, Config, Codec, Decoder
                 and CodecInfo (stable uid, FOURCCs, extensions)
@@ -274,6 +276,23 @@ mechanism moves: NAL unit types, contexts, code tables and filters stay with
 the codec whose specification defines them. HEVC, VVC, the HEVC encoder and
 the MP4 demuxer use `oc-bitstream`; `oc-avc`, `oc-av1`, `oc-vp8`, `oc-vp9` and
 the audio codecs still carry their own bit readers.
+
+HEVC, H.264 and AV1 decode several pictures at once with `oc-threads`, which has
+the two parts of that which do not depend on the codec. `Workers` are threads
+that take pictures in decoding order and keep their buffers; one is started only
+when a picture has no free thread, so a still image does not pay for eight.
+`Progress` counts the final rows of a picture and lets other pictures wait for
+them; a picture that fails releases them with an error. It has no `unsafe` code.
+How a picture is stored, and which of its rows are final, stays with the codec.
+`oc-vp8`, `oc-vp9` and `oc-vvc` still decode on one thread. To use these parts, a
+decoder has to parse headers apart from the rest of a picture, and to publish
+rows as its filters finish them.
+
+An application gets the threads through the registry: `Codec::create` uses one
+per core up to eight, `Codec::create_with_threads` as many as it is told. With
+more than one, pictures and errors come a few units later, in the same order.
+With one, `decode` does all the work before it returns. A `Frame` does not copy
+the samples; it refers to those of the decoder, which are bytes for eight bits.
 
 To link only what a program needs, there are two routes. Name the codec
 (`oc_codecs::hevc::HEVC`, or `oc-hevc` itself), as the single-codec tools do.
