@@ -62,13 +62,15 @@ The HEVC decoder is checked against the JCT-VC conformance streams mirrored in
 FFmpeg's FATE suite (`tests/hevc_conformance.ps1`): 186 of 188 decode to the
 same bytes as FFmpeg, and FFmpeg gives no pictures for the other two. Ours
 decodes both: `EXT_A_ericsson_3`, and `TSUNEQBD_A_MAIN10_Technicolor_2`, whose
-luma has 10 bits and chroma 9. Their pictures match the MD5s in the streams.
-121 of the 188 carry an MD5 of
-every picture and are not cropped, which allows a second check that does not
-involve another decoder: all of those pictures match.
+luma has 10 bits and chroma 9. Their pictures match the MD5s in the streams,
+which the script checks with `ocdecode --verify`. 124 of the 188 carry an MD5
+of every picture, which allows a second check that does not involve another
+decoder: all of those pictures match.
 That run was made with an equivalent script at one thread and at several, on an
 aarch64 build and on an x86_64 one under Rosetta, which has no AVX2; the
-PowerShell script has not been run yet.
+PowerShell script has not been run yet. The AVX2 kernels ran on a Windows
+machine: 63 MP4 clips, of 8 and 10 bits and of all chroma formats, match FFmpeg
+with 1 and 8 threads.
 
 Speed of the HEVC decoder next to FFmpeg 9.1 on an Apple M2. Lower is better.
 FFmpeg writes to its null output, and ours hands over its frames without
@@ -106,8 +108,9 @@ two others are even.
 stream. With one thread that costs 2 to 10 % more cycles and up to 26 MB more
 memory. Three of the clips are then level with FFmpeg and the others still ahead.
 
-All this was measured on aarch64. The x86_64 build only ran under Rosetta, which
-has no AVX2, so its speed on real hardware is not known.
+All this was measured on aarch64. On x86_64 with AVX2 there is only one
+measurement, on Windows: 60 frames of a 1080p clip through `ocdecode` took
+1.34 s with one thread and 0.71 s with eight, and FFmpeg took 1.65 s and 1.33 s.
 
 Decoded bit-exactness is also verified against FFmpeg on a 7K Main 10 clip
 (1,581,228,000 samples over 40 frames, zero differences), against libde265 on
@@ -169,6 +172,7 @@ crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, D
 crates/oc-codecs codec registry: adapters implementing oc-media::Codec, and ALL
 crates/oc-mft Media Foundation decoder transform (oc_mft.dll)
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
+crates/oc-fuzz   what the fuzz examples of the codecs share
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
                  ocaudio (AAC/MP4/WAV to WAV/raw), ocheic (HEIC to PNG/PPM), ocmp3decode
@@ -200,9 +204,11 @@ bitrates. With eight threads it takes 1.01 to 1.12 times the cycles, no longer
 on any clip but the one with eight tiles, and less memory on six of the eight.
 `Decoder::with_threads` decodes several frames at a time. The codec registry
 uses one thread, since it promises a picture for the unit that completes it.
-The AVX2 builds of the kernels have not been measured, or run at all: no
-machine with AVX2 was at hand. They are compiled from the same source as the
-ones that were tested.
+The AVX2 builds of the kernels are compiled from the same source as the others.
+On a Windows machine with AVX2, all 54 libaom test vectors match FFmpeg with 1,
+3 and 8 threads. The only measurement there is of 60 frames at 1080p, through
+`ocav1decode` when it still used one thread: 0.79 s, and dav1d 1.68 s with one
+thread and 1.39 s with eight. Its cycles have not been compared.
 
 At high bitrates, 39% of the time goes to coefficients. Each symbol needs the
 range that the one before it left. On this CPU that takes about 20 cycles per
@@ -435,6 +441,7 @@ the VVC intra preview are not marked preferred so they never displace a working 
 
 ```
 ocdecode input.mp4 output.yuv --frames 120 --stats
+ocdecode input.265 output.yuv --verify      # compare with the MD5s in the stream
 ocprobe input.mp4                 # container and stream properties
 ocpsdump input.mp4                # PPS syntax with bit positions
 ```
@@ -547,10 +554,12 @@ extracted ITU packages, each decode is also compared with the JM reference
 YUV next to its bitstream; without it the summary says that this second
 oracle was not checked.
 
-`cargo run --release -p oc-avc --example fuzz -- 60 1` damages the H.264 test
-streams for 60 seconds from seed 1, mostly in parameter sets and slice headers.
-It fails if the decoder panics or hangs, or gives other pictures or errors with
-several threads than with one.
+`cargo run --release -p oc-avc --example fuzz_avc -- 60 1` damages the H.264
+test streams for 60 seconds from seed 1, mostly in parameter sets and slice
+headers. It fails if the decoder panics or hangs, or gives other pictures or
+errors with several threads than with one. `fuzz_hevc` in `oc-hevc` and
+`fuzz_av1` in `oc-av1` do the same for the other two; what they share is in
+`crates/oc-fuzz`.
 
 `cargo test --release` runs the unit tests, including the inverse
 quantisation with scaling factors, the scaling list tables and derivation
@@ -727,9 +736,10 @@ and keeps RPS entries that only later pictures use.
 
 ## Known gaps
 
-**H.264 speed is not verified on x86_64 hardware.** The comparison with
-FFmpeg was made on an Apple M2 only. FFmpeg has AVX2 kernels for x86_64 and
-`oc-avc` has only SSE2 ones, so nothing is claimed for that platform.
+**H.264 is slower than FFmpeg on x86_64 with AVX2.** FFmpeg has AVX2 kernels
+there and `oc-avc` has only SSE2 ones. On one 1080p clip of 60 frames, on
+Windows, FFmpeg took 1.05 s with one thread and `ocavcdecode` 1.69 s. The
+speeds given for H.264 are those on an Apple M2.
 
 **H.264 has no error concealment.** A damaged picture, and those predicted
 from its damaged area, are reported as errors and not output, where FFmpeg
