@@ -9,3 +9,6 @@ description = "Dependency-free AV1 bitstream parser and entropy decoder foundati
 [lib]
 name = "oc_av1"
 path = "src/lib.rs"
+
+[dependencies]
+oc-threads = { path = "../oc-threads" }

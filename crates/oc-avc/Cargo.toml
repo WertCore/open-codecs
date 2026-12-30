@@ -9,3 +9,6 @@ description = "Dependency-free H.264/AVC bitstream parser and decoder (in progre
 [lib]
 name = "oc_avc"
 path = "src/lib.rs"
+
+[dependencies]
+oc-threads = { path = "../oc-threads" }

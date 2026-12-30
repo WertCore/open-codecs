@@ -8,6 +8,8 @@
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 
+use oc_threads::Workers;
+
 use crate::bitreader::{BitReader, Rbsp};
 use crate::cabac::{CabacDecoder, ContextModel};
 use crate::contexts::*;
@@ -25,7 +27,6 @@ use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
 use crate::slice_header::SliceHeader;
-use crate::threads::Workers;
 use crate::transform;
 
 /// part_mode values (H.265 table 7-11).
@@ -693,7 +694,7 @@ impl Decoder {
         writer: Writer,
     ) -> Work {
         let (sps, pps) = (Arc::clone(sps), Arc::clone(pps));
-        let Some(workers) = &self.workers else {
+        let Some(workers) = &mut self.workers else {
             let tiles = !self.one_thread;
             return Work::Here(PictureDecoder::new(sps, pps, poc, writer, tiles, &mut self.context));
         };

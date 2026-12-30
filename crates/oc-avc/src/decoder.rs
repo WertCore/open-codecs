@@ -5,8 +5,9 @@
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
+use std::sync::{mpsc, Arc};
+
+use oc_threads::Workers;
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
 use crate::error::{Error, Result};
@@ -15,7 +16,7 @@ use crate::mbinfo::NO_PIC;
 use crate::nal::{self, NalHeader};
 use crate::param::{ParamSets, Pps, Sps};
 use crate::picture::Picture;
-use crate::shared::{FrameDesc, FrameWriter, Pool, SharedPicture};
+use crate::shared::{FrameDesc, Pool, SharedPicture};
 use crate::slice::{slice_qp, RefPic, SliceInfo};
 
 /// One weighted-prediction entry for a reference index.
@@ -493,69 +494,6 @@ impl Work {
     }
 }
 
-/// A picture for a decoding thread: its frame, its order count and where its
-/// slices come from.
-type PictureJob = (FrameWriter, i32, mpsc::Receiver<Result<SliceJob>>);
-
-/// Threads that each decode one picture at a time. They live as long as the
-/// decoder and keep their buffers from picture to picture.
-#[derive(Default)]
-struct Workers {
-    queue: Option<mpsc::Sender<PictureJob>>,
-    jobs: Option<Arc<Mutex<mpsc::Receiver<PictureJob>>>>,
-    threads: Vec<thread::JoinHandle<()>>,
-}
-
-impl Workers {
-    /// Start decoding a picture. No more than `count` may be unfinished,
-    /// this one included, so that one of the threads takes it.
-    fn start(&mut self, job: PictureJob, count: usize) {
-        if self.queue.is_none() {
-            let (queue, jobs) = mpsc::channel();
-            self.queue = Some(queue);
-            self.jobs = Some(Arc::new(Mutex::new(jobs)));
-        }
-        // Threads leave only by a panic, after which more are started.
-        self.threads.retain(|t| !t.is_finished());
-        while self.threads.len() < count {
-            let jobs = self.jobs.clone().expect("set with the queue");
-            self.threads.push(thread::spawn(move || work(&jobs)));
-        }
-        let queue = self.queue.as_ref().expect("set above");
-        // `jobs` keeps the receiving end alive.
-        let _ = queue.send(job);
-    }
-}
-
-impl Drop for Workers {
-    fn drop(&mut self) {
-        self.queue = None;
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
-    }
-}
-
-/// Decoding thread body.
-fn work(jobs: &Mutex<mpsc::Receiver<PictureJob>>) {
-    let mut scratch = Scratch::default();
-    loop {
-        // The lock is only held while waiting for a picture, not while
-        // decoding one.
-        let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
-        let Ok((frame, poc, slices)) = next else {
-            return;
-        };
-        // If this panics the frame's writer reports it, and releases the
-        // threads that wait for rows of this picture.
-        let mut picture = PictureDecoder::new(frame, poc, &mut scratch);
-        for job in slices {
-            picture.run_slice(job);
-        }
-        picture.end(&mut scratch);
-    }
-}
-
 pub struct Decoder {
     pub params: ParamSets,
     dpb: Vec<DpbEntry>,
@@ -568,7 +506,8 @@ pub struct Decoder {
     threads: usize,
     /// The same, or fewer if they are huge.
     in_flight: usize,
-    workers: Workers,
+    /// Threads that each decode one picture at a time, unused with one.
+    workers: Workers<Scratch>,
     /// Pictures handed to the workers, oldest first.
     decoding: VecDeque<Arc<SharedPicture>>,
     /// Buffers for decoding on the calling thread.
@@ -606,14 +545,26 @@ impl Drop for Decoder {
 
 impl Decoder {
     pub fn new() -> Decoder {
+        Decoder::with_threads(1)
+    }
+
+    /// A decoder that decodes up to `threads` pictures at once (frame
+    /// threading). Parsing, reference marking and output order stay on
+    /// the calling thread; each picture's slice data, reconstruction and
+    /// deblocking run on their own thread, and a picture predicts from a
+    /// reference as soon as the rows it needs are final. The sequence of
+    /// pictures and errors is identical to single-threaded decoding; it
+    /// arrives up to `threads - 1` pictures later.
+    pub fn with_threads(threads: usize) -> Decoder {
+        let threads = threads.max(1);
         Decoder {
             params: ParamSets::default(),
             dpb: Vec::new(),
             output: Vec::new(),
             ready: VecDeque::new(),
-            threads: 1,
+            threads,
             in_flight: 1,
-            workers: Workers::default(),
+            workers: Workers::new(threads),
             decoding: VecDeque::new(),
             scratch: Scratch::default(),
             pool: Arc::default(),
@@ -629,19 +580,6 @@ impl Decoder {
             reorder_depth: 16,
             debug: std::env::var_os("OC_AVC_DEBUG").is_some(),
         }
-    }
-
-    /// A decoder that decodes up to `threads` pictures at once (frame
-    /// threading). Parsing, reference marking and output order stay on
-    /// the calling thread; each picture's slice data, reconstruction and
-    /// deblocking run on their own thread, and a picture predicts from a
-    /// reference as soon as the rows it needs are final. The sequence of
-    /// pictures and errors is identical to single-threaded decoding; it
-    /// arrives up to `threads - 1` pictures later.
-    pub fn with_threads(threads: usize) -> Decoder {
-        let mut d = Decoder::new();
-        d.threads = threads.max(1);
-        d
     }
 
     /// Feed one NAL unit (without start code). Returns a picture that is
@@ -928,7 +866,15 @@ impl Decoder {
             // A short bounded queue: when the decoding thread falls behind,
             // parsing waits instead of buffering slices without limit.
             let (tx, rx) = mpsc::sync_channel(4);
-            self.workers.start((writer, poc, rx), self.in_flight);
+            // If this panics the frame's writer reports it, and releases the
+            // threads that wait for rows of this picture.
+            self.workers.run(move |scratch| {
+                let mut picture = PictureDecoder::new(writer, poc, scratch);
+                for job in rx {
+                    picture.run_slice(job);
+                }
+                picture.end(scratch);
+            });
             self.decoding.push_back(frame.clone());
             Work::Thread(tx)
         } else {
@@ -1395,12 +1341,13 @@ impl Decoder {
         }
     }
 
-    /// The next picture in output order, if more than `keep` are waiting.
-    /// With frame threading the newest ones are usually still decoding, so
-    /// holding back a few keeps the parsing thread from waiting on them.
+    /// The next picture in output order, if it is decoded or more than `keep`
+    /// are waiting. With frame threading the newest ones are usually still
+    /// decoding, and the parsing thread has better things to do than to wait.
     /// If decoding the picture failed, its error is returned instead.
     fn next_ready(&mut self, keep: usize) -> Result<Option<Picture>> {
-        if self.ready.len() <= keep {
+        let due = |(_, p): &(i32, Arc<SharedPicture>)| self.ready.len() > keep || p.is_done();
+        if !self.ready.front().is_some_and(due) {
             return Ok(None);
         }
         let Some((poc, p)) = self.ready.pop_front() else {

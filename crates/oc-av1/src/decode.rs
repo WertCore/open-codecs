@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
+use oc_threads::Workers;
+
 use crate::constants::*;
 use crate::error::{Error, Result};
 use crate::frame::{FrameHeader, FrameType, RefContext};
@@ -17,7 +19,6 @@ use crate::recon::References;
 use crate::sequence::{ColorConfig, SequenceHeader};
 use crate::syntax::Params;
 use crate::task::{Context, Task};
-use crate::threads::Workers;
 
 /// Largest coded frame accepted, in luma samples: about twice the 35.7
 /// million of level 6.3. Header fields alone allow 65536x65536, which a
@@ -389,12 +390,15 @@ impl Decoder {
         self.next_output(0)
     }
 
-    /// The next thing to report, leaving up to `ahead` frames undecided.
+    /// The next thing to report. Up to `ahead` frames may still be decoded, and
+    /// it waits only if there are more.
     fn next_output(&mut self, ahead: usize) -> Result<Option<Output>> {
         while let Some(event) = self.events.front() {
-            if let Event::Decoding(_) = event {
+            if let Event::Decoding(picture) = event {
                 let undecided = |event: &&Event| matches!(event, Event::Decoding(_));
-                if self.events.iter().filter(undecided).count() <= ahead {
+                if !picture.is_finished()
+                    && self.events.iter().filter(undecided).count() <= ahead
+                {
                     return Ok(None);
                 }
             }
@@ -546,7 +550,7 @@ impl Decoder {
         self.state.store(&picture);
         self.events.push_back(Event::Decoding(Arc::clone(&picture)));
         let writer = Writer::new(&picture);
-        match &self.workers {
+        match &mut self.workers {
             Some(workers) => workers.run(move |context| task.run(writer, context)),
             None => task.run(writer, &mut self.state.context),
         }

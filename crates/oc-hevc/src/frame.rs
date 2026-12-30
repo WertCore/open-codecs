@@ -13,8 +13,9 @@
 
 use crate::error::Error;
 use crate::simd::Sample;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use oc_threads::Progress;
 
 /// Buffers of frames that are no longer needed.
 ///
@@ -157,25 +158,20 @@ pub struct Frame {
     /// Motion by coding tree block row, in rows of 16x16 blocks.
     motion: Vec<OnceLock<Vec<ColMotion>>>,
     log2_ctb: u32,
-    /// Luma rows that are final. `DONE` once the frame is complete.
-    rows: AtomicUsize,
-    /// Set when decoding stopped early: no further rows will come.
-    failed: AtomicBool,
-    state: Mutex<Option<Error>>,
-    changed: Condvar,
+    /// Luma rows that are final, and all of them once the frame is complete.
+    progress: Progress,
+    /// Why the frame ended early, or something noted on a complete one.
+    error: Mutex<Option<Error>>,
     pool: Arc<Pool>,
 }
-
-const DONE: usize = usize::MAX;
 
 /// What predicting from rows that were never decoded ends in.
 const INCOMPLETE: Error = Error::Decode("reference picture is incomplete");
 
 // SAFETY: the pointers in `planes` are all that keeps a frame from being Send
 // and Sync. They own their memory, like the boxes they come from. The writer
-// touches rows at or past `rows`, readers only get rows before it, and the
-// counter is stored with Release and loaded with Acquire ordering, so whoever
-// sees the count sees the samples.
+// touches rows at or past the published count and readers only get rows before
+// it. `Progress` promises that whoever sees the count sees the samples.
 unsafe impl Send for Frame {}
 unsafe impl Sync for Frame {}
 
@@ -212,10 +208,8 @@ impl Frame {
                 .map(|_| OnceLock::new())
                 .collect(),
             log2_ctb,
-            rows: AtomicUsize::new(0),
-            failed: AtomicBool::new(false),
-            state: Mutex::new(None),
-            changed: Condvar::new(),
+            progress: Progress::new(),
+            error: Mutex::new(None),
             pool: Arc::clone(pool),
         }
     }
@@ -253,36 +247,6 @@ impl Frame {
         Some(Strip { data, width, height, first_row: from })
     }
 
-    /// Waits until the first `rows` luma rows are final. False if they never
-    /// will be.
-    #[inline]
-    fn wait(&self, rows: usize) -> bool {
-        self.rows.load(Ordering::Acquire) >= rows || self.wait_slow(rows)
-    }
-
-    #[cold]
-    fn wait_slow(&self, rows: usize) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if self.rows.load(Ordering::Acquire) >= rows {
-                return true;
-            }
-            if self.failed.load(Ordering::Acquire) {
-                return false;
-            }
-            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Changes the progress under the lock, which keeps a reader from missing
-    /// the wake-up between its check and its sleep.
-    fn notify(&self, change: impl Fn(&Frame)) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        change(self);
-        drop(state);
-        self.changed.notify_all();
-    }
-
     /// Rows of luma for one of component `c`.
     #[inline]
     fn sub_h(&self, c: usize) -> usize {
@@ -297,7 +261,7 @@ impl Frame {
             Some(motion) => motion,
             None => {
                 // The motion of a row is stored before its last sample rows.
-                self.wait(((row + 1) << self.log2_ctb).min(self.format.height));
+                self.progress.wait(((row + 1) << self.log2_ctb).min(self.format.height));
                 self.motion[row].get().ok_or(INCOMPLETE)?
             }
         };
@@ -308,27 +272,27 @@ impl Frame {
 
     /// Whether decoding has ended, one way or the other.
     pub fn is_finished(&self) -> bool {
-        self.rows.load(Ordering::Acquire) == DONE || self.failed.load(Ordering::Acquire)
+        self.progress.is_ended()
     }
 
     /// Waits for the end of decoding and returns the error it ended with.
     pub fn finish_wait(&self) -> Result<(), Error> {
-        if self.wait(DONE) {
+        if self.progress.wait(Progress::ALL) {
             return Ok(());
         }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Err(state.clone().unwrap_or(INCOMPLETE))
+        let error = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        Err(error.clone().unwrap_or(INCOMPLETE))
     }
 
     /// The error noted on a frame that is complete all the same.
     pub fn take_note(&self) -> Option<Error> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// The samples for output, in 16 bits. The conformance window moves to the
     /// origin, so that the caller needs only its size.
     pub fn into_planes(self: Arc<Self>) -> [crate::picture::Plane; 3] {
-        self.wait(DONE);
+        self.progress.wait_ended();
         let (sub_w, sub_h) = crate::picture::Picture::subsampling(self.format.chroma_format_idc);
         let origin = [self.window[0], self.window[1]];
         let mut unique = Arc::try_unwrap(self);
@@ -400,7 +364,7 @@ impl DecodedFrame {
     /// The rows of component `c`, without gaps between them. They are bytes
     /// when luma and chroma both have eight bits.
     pub fn samples(&self, c: usize) -> Stored<'_> {
-        self.0.wait(DONE);
+        self.0.progress.wait_ended();
         let plane = &self.0.planes[c];
         // SAFETY: decoding has ended, so nobody writes any more. A frame of
         // which it has ended with an error is not made into one of these.
@@ -459,7 +423,7 @@ impl<'a> RefPlane<'a> {
     pub fn rows(&self, from: usize, to: usize) -> Result<Stored<'a>, Error> {
         assert!(from <= to && to <= self.height);
         let sub_h = self.frame.sub_h(self.c);
-        if !self.frame.wait((to * sub_h).min(self.frame.format.height)) {
+        if !self.frame.progress.wait((to * sub_h).min(self.frame.format.height)) {
             return Err(INCOMPLETE);
         }
         // SAFETY: rows before the published count are never written again.
@@ -552,7 +516,7 @@ impl<'a, T: Sample> Rows<'a, T> {
             plane.release(rows.div_ceil(frame.sub_h(c)));
         }
         **published = rows;
-        frame.notify(|frame| frame.rows.store(rows, Ordering::Release));
+        frame.progress.publish(rows);
     }
 }
 
@@ -597,7 +561,7 @@ impl Writer {
     /// Records an error that does not concern the samples of the frame.
     pub fn note(&self, error: Error) {
         self.frame
-            .state
+            .error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert(error);
@@ -609,24 +573,20 @@ impl Writer {
     }
 
     fn end(&mut self, result: Result<(), Error>) {
-        self.published = DONE;
+        self.published = Progress::ALL;
         match result {
-            Ok(()) => self.notify(|frame| frame.rows.store(DONE, Ordering::Release)),
+            Ok(()) => self.frame.progress.publish(Progress::ALL),
             Err(error) => {
-                *self.frame.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-                self.notify(|frame| frame.failed.store(true, Ordering::Release));
+                *self.frame.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
             }
         }
-    }
-
-    fn notify(&self, change: impl Fn(&Frame)) {
-        self.frame.notify(change);
+        self.frame.progress.end();
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if self.published != DONE {
+        if self.published != Progress::ALL {
             self.end(Err(Error::Decode("picture was not completed")));
         }
     }
