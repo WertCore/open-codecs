@@ -1733,9 +1733,9 @@ struct Dec<'a, 'p, T> {
     cu_transquant_bypass: bool,
     /// Sample adaptive offset parameters of every coding tree block.
     sao: Vec<sao::SaoInfo>,
-    /// Scratch for the coefficients of the transform block being decoded.
-    /// Reused across blocks so a transform block costs no allocation.
-    res_scratch: [i32; 1024],
+    /// The coefficients of the transform block being decoded, zero between
+    /// blocks.
+    levels: [i16; 1024],
     /// Scratch for the reconstructed residual samples of the block.
     res_out: [i32; 1024],
     /// Buffers of the motion compensation, reused from unit to unit.
@@ -1848,7 +1848,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             max_trafo_depth: 0,
             cu_transquant_bypass: false,
             sao,
-            res_scratch: [0; 1024],
+            levels: [0; 1024],
             res_out: [0; 1024],
             pred_scratch: Default::default(),
         }
@@ -3224,61 +3224,60 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             self.cu_transquant_bypass,
             intra_mode,
             scaling,
-            &mut self.res_scratch,
+            &mut self.levels,
         )?;
-        if r.empty {
+        if r.rows == 0 {
             return Ok(());
         }
-
         let n = 1usize << log2_tb;
         let bd = self.bit_depth(cidx);
-        // Reused output scratch: no allocation and no full-buffer clear per
-        // transform block.
-        // Untransformed 4x4 intra blocks are turned by half a circle (8.6.2).
-        if self.sps.transform_skip_rotation
-            && log2_tb == 2
-            && intra_mode.is_some()
-            && (r.transform_skip || self.cu_transquant_bypass)
-        {
-            self.res_scratch[..16].reverse();
+        let block = transform::Coefficients {
+            levels: &mut self.levels,
+            n,
+            columns: r.columns,
+            rows: r.rows,
+        };
+        let kind = if cidx == 0 && log2_tb == 2 && self.pred_mode == PRED_INTRA {
+            transform::Kind::Dst
+        } else {
+            transform::Kind::Dct
+        };
+        let transformed = !(self.cu_transquant_bypass || r.transform_skip);
+        let cross_component = self.pps.cross_component_prediction_enabled;
+        if transformed && !cross_component {
+            // Nothing else needs the residual, so it goes to the picture.
+            let (px, py) = (x >> self.pic.shift_x(cidx), y >> self.pic.shift_y(cidx));
+            let plane = self.pic.plane_mut(cidx);
+            if px + n <= plane.width() && py + n <= plane.height() {
+                let (at, stride) = (plane.at(px, py), plane.width());
+                transform::add_to_picture(block, kind, bd, &mut plane.data_mut()[at..], stride);
+                return Ok(());
+            }
         }
         let res = &mut self.res_out[..n * n];
-        if self.cu_transquant_bypass {
-            // H.265 8.6.2: with cu_transquant_bypass_flag the coded levels
-            // are the residual samples themselves.
-            res.copy_from_slice(&self.res_scratch[..n * n]);
-        } else if r.transform_skip {
-            // H.265 8.6.4: the transform is skipped, so the dequantised
-            // coefficients are shifted straight into the residual domain.
-            let bd_shift = (20 - bd as i32).max(0);
-            let ts_shift = 5 + log2_tb as i32;
-            let rnd = 1i32 << (bd_shift - 1);
-            for i in 0..n * n {
-                let c = (self.res_scratch[i] as i32).wrapping_shl(ts_shift as u32);
-                res[i] = c.wrapping_add(rnd) >> bd_shift;
-            }
-        } else if cidx == 0 && log2_tb == 2 && self.pred_mode == PRED_INTRA {
+        if transformed {
             res.fill(0);
-            transform::idst4_add(&self.res_scratch[..n * n], bd, res);
+            transform::add_to_residual(block, kind, bd, res);
         } else {
-            res.fill(0);
-            transform::idct_add(&self.res_scratch[..n * n], n, bd, res);
-        }
-        if crate::trace::enabled("OC_TRACE") {
-            eprintln!(
-                "tb ({},{}) log2 {} cidx {} qp {} c0 {} res0 {}",
-                x, y, log2_tb, cidx, qp, self.res_scratch[0], res[0]
-            );
-        }
-        if crate::trace::enabled("OC_CTRACE") {
-            let mut s = String::new();
-            for j in 0..n {
-                for i in 0..n {
-                    s.push_str(&format!("{} ", self.res_scratch[j * n + i]));
-                }
-                s.push('\n');
+            // Untransformed 4x4 intra blocks are turned by half a circle
+            // (8.6.2).
+            if self.sps.transform_skip_rotation && log2_tb == 2 && intra_mode.is_some() {
+                block.levels[..16].reverse();
             }
-            eprintln!("coeff c{} xy{}:{} log2 {} qp {}\n{}", cidx, x, y, log2_tb, qp, s);
+            if self.cu_transquant_bypass {
+                // The coded levels are the residual samples themselves (8.6.2).
+                res.iter_mut().zip(&*block.levels).for_each(|(r, &c)| *r = c as i32);
+            } else {
+                // The dequantised coefficients are shifted straight into the
+                // residual domain (8.6.4).
+                let bd_shift = 20 - bd;
+                let ts_shift = 5 + log2_tb;
+                let rnd = 1i32 << (bd_shift - 1);
+                for (r, &c) in res.iter_mut().zip(&*block.levels) {
+                    *r = (c as i32).wrapping_shl(ts_shift).wrapping_add(rnd) >> bd_shift;
+                }
+            }
+            block.levels[..n * n].fill(0);
         }
         match r.rdpcm {
             Some(residual::Rdpcm::Horizontal) => {
@@ -3295,7 +3294,7 @@ impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
             }
             None => {}
         }
-        if cidx == 0 && self.pps.cross_component_prediction_enabled {
+        if cidx == 0 && cross_component {
             self.luma_res[..n * n].copy_from_slice(res);
         }
         self.add_residual(x, y, log2_tb, cidx);

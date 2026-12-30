@@ -262,14 +262,14 @@ fn abs_level_remaining(cabac: &mut CabacDecoder, bins: &mut BypassBins, rice: u3
 
 /// Everything the residual decoder learned about one transform block.
 ///
-/// The dequantized coefficients are written into the caller's scratch buffer
-/// (raster order, n*n entries) instead of being returned in a fresh
-/// allocation: a transform block is decoded millions of times per second and
-/// the per-block heap traffic dominated the residual stage.
+/// The dequantized coefficients are written into the caller's buffer, in raster
+/// order. It has to be zero before, and what uses the coefficients clears it.
 pub struct Residual {
     pub transform_skip: bool,
-    /// True when no coefficient was coded, so no transform has to run.
-    pub empty: bool,
+    /// Columns and rows from the first on that hold all coefficients, zero
+    /// when there are none.
+    pub columns: usize,
+    pub rows: usize,
     /// Residual DPCM and its direction, if used (8.6.8).
     pub rdpcm: Option<Rdpcm>,
 }
@@ -303,12 +303,12 @@ impl<'a> Dequant<'a> {
     }
 
     #[inline(always)]
-    fn apply(&self, level: i32, at: usize) -> i32 {
+    fn apply(&self, level: i32, at: usize) -> i16 {
         let factor = match self.list {
             Some(list) => self.factor * list[at] as i64,
             None => self.factor,
         };
-        ((level as i64 * factor + self.round) >> self.shift).clamp(-32768, 32767) as i32
+        ((level as i64 * factor + self.round) >> self.shift).clamp(-32768, 32767) as i16
     }
 }
 
@@ -330,11 +330,10 @@ pub fn decode(
     transquant_bypass: bool,
     intra_mode: Option<u8>,
     scaling: Option<&[u8]>,
-    coeffs: &mut [i32; 1024],
+    coeffs: &mut [i16; 1024],
 ) -> Result<Residual> {
     let bit_depth = if cidx == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
     let n = 1usize << log2_size;
-    let coeffs: &mut [i32] = &mut coeffs[..n * n];
 
     let mut transform_skip = false;
     let max_skip_log2 = pps.log2_max_transform_skip_block_size_minus2 + 2;
@@ -412,9 +411,6 @@ pub fn decode(
     let num_coeff = scan_pos(log2_size, scan, last_x, last_y);
     let last_group = num_coeff >> 4;
 
-    // Only the block's own samples are cleared; the rest of the scratch is
-    // never read.
-    coeffs.fill(0);
     let dequant = Dequant::new(qp, bit_depth, log2_size, transquant_bypass, scaling);
     let hide_signs = pps.sign_data_hiding && !transquant_bypass && rdpcm.is_none();
     let chroma = cidx != 0;
@@ -423,7 +419,8 @@ pub fn decode(
     // row of zeros at the right and at the bottom.
     let mut coded_groups = [0u16; 9];
     let mut previous_greater1 = false;
-    let mut any = false;
+    // The last column and row of groups with a coefficient, counted from one.
+    let mut extent = (0, 0);
     // The engine and what it reads stay in registers for the whole block.
     let mut engine = *cabac;
 
@@ -491,7 +488,7 @@ pub fn decode(
         if count == 0 {
             continue;
         }
-        any = true;
+        extent = (extent.0.max(gx + 1), extent.1.max(gy + 1));
         let found = &found[..count];
 
         // coeff_abs_level_greater1_flag for up to eight coefficients, and
@@ -571,7 +568,7 @@ pub fn decode(
             signs <<= 1;
             let (x, y) = positions[found[i] as usize & 15];
             let at = (y as usize & (n - 1)) * n + (x as usize & (n - 1));
-            coeffs[at] = dequant.apply(if negative { -level } else { level }, at);
+            coeffs[at & 1023] = dequant.apply(if negative { -level } else { level }, at);
         }
         bins.end(&mut engine);
     }
@@ -579,7 +576,9 @@ pub fn decode(
 
     Ok(Residual {
         transform_skip,
-        empty: !any,
+        // Often there is only the DC coefficient.
+        columns: if num_coeff == 0 { extent.0.min(1) } else { 4 * extent.0 },
+        rows: if num_coeff == 0 { extent.1.min(1) } else { 4 * extent.1 },
         rdpcm,
     })
 }

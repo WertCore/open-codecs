@@ -6,10 +6,10 @@ use crate::frame::Stored;
 /// for the CPU at run time. The source is the same, so there is no separate
 /// algorithm to keep correct. `$body` has to be `#[inline(always)]`.
 macro_rules! with_avx2 {
-    ($(#[$meta:meta])* pub fn $name:ident / $body:ident / $avx2:ident $(<$t:ident: $bound:ident>)? ($($arg:ident: $ty:ty),* $(,)?)) => {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident / $body:ident / $avx2:ident $(<$t:ident: $bound:ident>)? ($($arg:ident: $ty:ty),* $(,)?)) => {
         $(#[$meta])*
         #[allow(clippy::too_many_arguments)]
-        pub fn $name$(<$t: $bound>)?($($arg: $ty),*) {
+        $vis fn $name$(<$t: $bound>)?($($arg: $ty),*) {
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
                 // SAFETY: the CPU has the feature.
@@ -142,6 +142,12 @@ pub trait Sample: Lane + Default {
     fn store_rounded(v: I16x8, shift: u32, depth: u32, d: &mut [Self; 8]) {
         Self::store(v.round_shr(shift).clamp(0, ((1u32 << depth) - 1) as i16), d);
     }
+    /// Adds residual samples and clamps the results to `depth` bits.
+    #[inline(always)]
+    fn add(d: &mut [Self; 8], v: I16x8, depth: u32) {
+        let sum = Self::load(d).saturating_add(v);
+        Self::store(sum.clamp(0, ((1u32 << depth) - 1) as i16), d);
+    }
     /// Rows of a frame whose samples are of this type.
     fn of(rows: Stored<'_>) -> Option<&[Self]>;
 }
@@ -160,6 +166,12 @@ impl Sample for u8 {
     #[inline(always)]
     fn store(v: I16x8, d: &mut [u8; 8]) {
         v.store_bytes(d);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn add(d: &mut [u8; 8], v: I16x8, _: u32) {
+        Self::load(d).saturating_add(v).store_saturated_bytes(d);
     }
 
     /// Only the shifts of intermediate samples with 14 bits occur, 6 and 7.
@@ -340,6 +352,69 @@ mod imp {
             unsafe { vst1_u8(d.as_mut_ptr(), vqrshrun_n_s16::<N>(self.0)) }
         }
 
+        /// Stores the values clamped to 8 bits.
+        #[inline(always)]
+        pub fn store_saturated_bytes(self, d: &mut [u8; 8]) {
+            unsafe { vst1_u8(d.as_mut_ptr(), vqmovun_s16(self.0)) }
+        }
+
+        /// Four lanes of `a` and then four of `b`.
+        #[inline(always)]
+        pub fn halves(a: i16, b: i16) -> Self {
+            Self(unsafe { vcombine_s16(vdup_n_s16(a), vdup_n_s16(b)) })
+        }
+
+        /// The first half, twice.
+        #[inline(always)]
+        pub fn low_twice(self) -> Self {
+            Self(unsafe { vcombine_s16(vget_low_s16(self.0), vget_low_s16(self.0)) })
+        }
+
+        /// The second half, twice.
+        #[inline(always)]
+        pub fn high_twice(self) -> Self {
+            Self(unsafe { vcombine_s16(vget_high_s16(self.0), vget_high_s16(self.0)) })
+        }
+
+        /// Rows and columns of four by four values swapped.
+        #[inline(always)]
+        pub fn transpose4([a, b]: [Self; 2]) -> [Self; 2] {
+            unsafe {
+                // a0 b0 a1 b1 .., twice.
+                let (x, y) = (vuzp1q_s16(a.0, b.0), vuzp2q_s16(a.0, b.0));
+                let (x, y) = (vuzp1q_s16(x, y), vuzp2q_s16(x, y));
+                // Rows 0 and 1, then 2 and 3.
+                [Self(x), Self(y)]
+            }
+        }
+
+        /// Rows and columns of eight by eight values swapped.
+        #[inline(always)]
+        pub fn transpose8(v: [Self; 8]) -> [Self; 8] {
+            unsafe {
+                let two = |a: Self, b: Self| {
+                    let (lo, hi) = (vtrn1q_s16(a.0, b.0), vtrn2q_s16(a.0, b.0));
+                    (vreinterpretq_s32_s16(lo), vreinterpretq_s32_s16(hi))
+                };
+                let (a0, a1) = two(v[0], v[1]);
+                let (a2, a3) = two(v[2], v[3]);
+                let (a4, a5) = two(v[4], v[5]);
+                let (a6, a7) = two(v[6], v[7]);
+                let four = |a: int32x4_t, b: int32x4_t| {
+                    let (lo, hi) = (vtrn1q_s32(a, b), vtrn2q_s32(a, b));
+                    (vreinterpretq_s64_s32(lo), vreinterpretq_s64_s32(hi))
+                };
+                let ((b0, b2), (b1, b3)) = (four(a0, a2), four(a1, a3));
+                let ((b4, b6), (b5, b7)) = (four(a4, a6), four(a5, a7));
+                let lo = |a, b| Self(vreinterpretq_s16_s64(vtrn1q_s64(a, b)));
+                let hi = |a, b| Self(vreinterpretq_s16_s64(vtrn2q_s64(a, b)));
+                [
+                    lo(b0, b4), lo(b1, b5), lo(b2, b6), lo(b3, b7),
+                    hi(b0, b4), hi(b1, b5), hi(b2, b6), hi(b3, b7),
+                ]
+            }
+        }
+
         /// `self - s * by`, modulo 2^16.
         #[inline(always)]
         pub fn sub_bytes(self, s: &[u8; 8], by: Bytes) -> Self {
@@ -449,11 +524,6 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn splat(v: i32) -> Self {
-            unsafe { Self(vdupq_n_s32(v), vdupq_n_s32(v)) }
-        }
-
-        #[inline(always)]
         pub fn add(self, o: Self) -> Self {
             unsafe { Self(vaddq_s32(self.0, o.0), vaddq_s32(self.1, o.1)) }
         }
@@ -463,13 +533,20 @@ mod imp {
             unsafe { Self(vsubq_s32(self.0, o.0), vsubq_s32(self.1, o.1)) }
         }
 
-        /// `self >> n`, saturated to 16 bits.
+        /// `(self + 2^(n - 1)) >> n`, saturated to 16 bits.
         #[inline(always)]
-        pub fn shr_saturate(self, n: u32) -> I16x8 {
+        pub fn round_shr_saturate(self, n: u32) -> I16x8 {
             unsafe {
-                let by = vdupq_n_s32(-(n as i32));
-                let lo = vqmovn_s32(vshlq_s32(self.0, by));
-                I16x8(vqmovn_high_s32(lo, vshlq_s32(self.1, by)))
+                // Those of the inverse transform for samples of 8 bits.
+                match n {
+                    7 => I16x8(vqrshrn_high_n_s32::<7>(vqrshrn_n_s32::<7>(self.0), self.1)),
+                    12 => I16x8(vqrshrn_high_n_s32::<12>(vqrshrn_n_s32::<12>(self.0), self.1)),
+                    _ => {
+                        let by = vdupq_n_s32(-(n as i32));
+                        let lo = vqmovn_s32(vrshlq_s32(self.0, by));
+                        I16x8(vqmovn_high_s32(lo, vrshlq_s32(self.1, by)))
+                    }
+                }
             }
         }
 
@@ -543,6 +620,47 @@ mod imp {
             Self(unsafe { _mm_set1_epi16(v) })
         }
 
+        /// Four lanes of `a` and then four of `b`.
+        #[inline(always)]
+        pub fn halves(a: i16, b: i16) -> Self {
+            Self(unsafe { _mm_unpacklo_epi64(_mm_set1_epi16(a), _mm_set1_epi16(b)) })
+        }
+
+        /// The first half, twice.
+        #[inline(always)]
+        pub fn low_twice(self) -> Self {
+            Self(unsafe { _mm_unpacklo_epi64(self.0, self.0) })
+        }
+
+        /// The second half, twice.
+        #[inline(always)]
+        pub fn high_twice(self) -> Self {
+            Self(unsafe { _mm_unpackhi_epi64(self.0, self.0) })
+        }
+
+        /// Rows and columns of four by four values swapped.
+        #[inline(always)]
+        pub fn transpose4([a, b]: [Self; 2]) -> [Self; 2] {
+            unsafe {
+                let (x, y) = (_mm_unpacklo_epi16(a.0, b.0), _mm_unpackhi_epi16(a.0, b.0));
+                [Self(_mm_unpacklo_epi16(x, y)), Self(_mm_unpackhi_epi16(x, y))]
+            }
+        }
+
+        /// Rows and columns of eight by eight values swapped.
+        #[inline(always)]
+        pub fn transpose8(v: [Self; 8]) -> [Self; 8] {
+            // Interleaving the two halves three times moves every value to
+            // its place.
+            let once = |v: [Self; 8]| -> [Self; 8] {
+                std::array::from_fn(|i| unsafe {
+                    let (a, b) = (v[i / 2].0, v[i / 2 + 4].0);
+                    Self(if i % 2 == 0 { _mm_unpacklo_epi16(a, b) } else { _mm_unpackhi_epi16(a, b) })
+                })
+            };
+            once(once(once(v)))
+        }
+
         /// `self + a * b`, modulo 2^16.
         #[inline(always)]
         pub fn mul_add(self, a: Self, b: Self) -> Self {
@@ -604,11 +722,6 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn splat(v: i32) -> Self {
-            unsafe { Self(_mm_set1_epi32(v), _mm_set1_epi32(v)) }
-        }
-
-        #[inline(always)]
         pub fn add(self, o: Self) -> Self {
             unsafe { Self(_mm_add_epi32(self.0, o.0), _mm_add_epi32(self.1, o.1)) }
         }
@@ -618,10 +731,11 @@ mod imp {
             unsafe { Self(_mm_sub_epi32(self.0, o.0), _mm_sub_epi32(self.1, o.1)) }
         }
 
-        /// `self >> n`, saturated to 16 bits.
+        /// `(self + 2^(n - 1)) >> n`, saturated to 16 bits.
         #[inline(always)]
-        pub fn shr_saturate(self, n: u32) -> I16x8 {
-            self.shr_narrow(n)
+        pub fn round_shr_saturate(self, n: u32) -> I16x8 {
+            let round = unsafe { _mm_set1_epi32(1 << (n - 1)) };
+            self.add(Self(round, round)).shr_narrow(n)
         }
 
         /// `self >> n`, for results that fit 16 bits.
@@ -683,6 +797,37 @@ mod imp {
             Self([v; 8])
         }
 
+        /// Four lanes of `a` and then four of `b`.
+        #[inline(always)]
+        pub fn halves(a: i16, b: i16) -> Self {
+            Self([a, a, a, a, b, b, b, b])
+        }
+
+        /// The first half, twice.
+        #[inline(always)]
+        pub fn low_twice(self) -> Self {
+            Self(from_fn(|i| self.0[i % 4]))
+        }
+
+        /// The second half, twice.
+        #[inline(always)]
+        pub fn high_twice(self) -> Self {
+            Self(from_fn(|i| self.0[4 + i % 4]))
+        }
+
+        /// Rows and columns of four by four values swapped.
+        #[inline(always)]
+        pub fn transpose4([a, b]: [Self; 2]) -> [Self; 2] {
+            let at = |row: usize, column: usize| [a, b][row / 2].0[row % 2 * 4 + column];
+            [0, 2].map(|row| Self(from_fn(|i| at(i % 4, row + i / 4))))
+        }
+
+        /// Rows and columns of eight by eight values swapped.
+        #[inline(always)]
+        pub fn transpose8(v: [Self; 8]) -> [Self; 8] {
+            from_fn(|row| Self(from_fn(|column| v[column].0[row])))
+        }
+
         /// `self + a * b`, modulo 2^16.
         #[inline(always)]
         pub fn mul_add(self, a: Self, b: Self) -> Self {
@@ -737,11 +882,6 @@ mod imp {
         }
 
         #[inline(always)]
-        pub fn splat(v: i32) -> Self {
-            Self([v; 4], [v; 4])
-        }
-
-        #[inline(always)]
         pub fn add(self, o: Self) -> Self {
             Self(
                 from_fn(|i| self.0[i] + o.0[i]),
@@ -757,10 +897,10 @@ mod imp {
             )
         }
 
-        /// `self >> n`, saturated to 16 bits.
+        /// `(self + 2^(n - 1)) >> n`, saturated to 16 bits.
         #[inline(always)]
-        pub fn shr_saturate(self, n: u32) -> I16x8 {
-            let narrow = |v: i32| (v >> n).clamp(-32768, 32767) as i16;
+        pub fn round_shr_saturate(self, n: u32) -> I16x8 {
+            let narrow = |v: i32| ((v + (1 << (n - 1))) >> n).clamp(-32768, 32767) as i16;
             I16x8(from_fn(|i| {
                 narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })
             }))
