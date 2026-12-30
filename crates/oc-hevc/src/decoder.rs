@@ -1244,11 +1244,9 @@ fn decode_slice<T: Buffered>(
             let mut handles = Vec::new();
             for (buffers, (a, b)) in scratch.iter_mut().zip(&chunks) {
                 let TileBuffers { planes, info } = buffers;
-                let mut at = 0;
-                let strips = planes.each_mut().map(|plane| {
-                    at += 1;
-                    Strip::new(plane, sizes[at - 1].0, sizes[at - 1].1)
-                });
+                let [luma, cb, cr] = planes;
+                let strip = |plane, (width, height)| Strip::new(plane, width, height);
+                let strips = [strip(luma, sizes[0]), strip(cb, sizes[1]), strip(cr, sizes[2])];
                 let info_in = std::mem::replace(info, PicInfo::empty());
                 let mut wp = picture.canvas(Rows::of(strips), info_in);
                 wp.ref_poc = d.pic.ref_poc.clone();
