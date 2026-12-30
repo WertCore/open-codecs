@@ -49,7 +49,7 @@ branches where the change is invasive, and merge when the suite is green.
   (so DirectShow, MFT and installers pick it up) and decoded by `ocav1decode`
   from `.obu` streams and MP4 `av01` tracks (`oc-mp4` now surfaces the `av1C`
   record). Ground rule 3 is still open: on one
-  thread it takes 1.3 to 1.8 times the cycles of dav1d (`docs/details.md`).
+  thread it takes 1.06 to 1.20 times the cycles of dav1d (`docs/details.md`).
 * `crates/oc-mp4` — MP4/ISOBMFF demuxer.
 * `crates/oc-cli` — `ocdecode`, `ocprobe`, `ocpsdump`, `ocbitdump`,
   `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`

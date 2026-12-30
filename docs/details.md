@@ -54,7 +54,7 @@ These rules are non-negotiable for all current and future codecs.
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images and sequences (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. `uncC` block packing and Brotli/zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, compact `mini` (Annex O, incl. HDR metadata and gain-map signalling), `msf1` image sequences, ICC matrix/TRC colour management, `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM/raw, built on `oc-hevc`/`oc-av1`; no external codec libraries |
 | Android HEIC viewer (`android/`) | Scaffold: framework-Activity app (`org.opencodecs.heicviewer`) that opens `.heic`/`.heif` via VIEW/SEND/SAF and displays `oc-heif` pixels from a hand-rolled zero-dependency JNI bridge (`oc-heic-jni`, workspace-excluded); Rust core host-tested and Android-target type-checked, APK build requires the Android SDK/NDK (see `android/README.md`) and is not yet done |
-| AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres, scaled references and segmentation; frame headers with separate tile groups; for scalable streams, the highest spatial layer of operating point 0. Bit exact vs FFmpeg (dav1d) on 54/54 libaom test vectors, which also match libaom's own checksums, and on 124 clips from libaom and SVT-AV1 covering the above (`tests/av1_conformance.ps1` for the vectors, `crates/oc-av1/tests/decode.rs` for committed clips). No panic in 98,000 mutated streams with overflow checks on, each with the same pictures and errors at one thread and at three. Not supported: large scale tile decoding, choosing another operating point, and frames over 2^26 samples. Slower than dav1d on one thread, level with it or faster on some clips with eight; see [Speed of the AV1 decoder](#speed-of-the-av1-decoder). Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu`, MP4 `av01` and MKV) |
+| AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres, scaled references and segmentation; frame headers with separate tile groups; for scalable streams, the highest spatial layer of operating point 0. Bit exact vs FFmpeg (dav1d) on 54/54 libaom test vectors, which also match libaom's own checksums, and on 124 clips from libaom and SVT-AV1 covering the above (`tests/av1_conformance.ps1` for the vectors, `crates/oc-av1/tests/decode.rs` for committed clips). No panic in 148,000 mutated streams with overflow checks on, each with the same pictures and errors at one thread and at three. Not supported: large scale tile decoding, choosing another operating point, and frames over 2^26 samples. Slower than dav1d on one thread, level with it or faster on some clips with eight; see [Speed of the AV1 decoder](#speed-of-the-av1-decoder). Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu`, MP4 `av01` and MKV) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
 | Apple ProRes decoder (`oc-prores`) | Working for 4:2:2/4:4:4 without alpha: frame header (dimensions, 4:2:2/4:4:4 chroma — 10-bit by definition for those codes, no depth byte exists — aspect ratio, colour description, alpha channel type, embedded quantisation matrices, version word and matrix-selection byte resolved by oracle mutation probing) and slice-size table parsing/validation (including the slice-resolution byte), plus DC/AC coefficient reconstruction (signed Exp-Golomb DC prediction with magnitude-categorised diff orders, prev-coefficient-indexed AC level tables with previous-run-length-selected Exp-Golomb run orders, empirical scan-order table, greedy power-of-two slice tiling, dequantisation by slice quantiser and embedded matrices, exact integer inverse DCT (fused dequant input with quantiser mapping, per-format constants and rounding stages) with profile-dependent output saturation). Bit-exact (zero differing samples) on solid-colour oracle streams for Proxy/LT/Standard/HQ 4:2:2 and 4444/4444XQ 4:4:4 at all tested sizes including odd geometries, on all 63 single-coefficient 4:2:2 basis patterns, and on dense clips (`tests/prores.ps1` 24/24, including named rejections for alpha and no-matrix headers and colour-byte regressions). Remaining gaps: alpha planes, profile-default matrices (`headerSize=20` / byte 27 selecting defaults), slice resolutions beyond height 1, interlaced frames and frame versions > 1 are rejected by name; dense encoder streams are bit-exact (differing-0 on dense probe subsets, 27264/27264 and 31808/31808 samples). Not in the codec registry (`oc-media` frames have no alpha plane); `ocproresdecode` (MOV via `oc-mp4`, or raw concatenated frames) drives the crate directly and writes raw planar little-endian `u16` YUV (FFmpeg `yuv422p10le`/`yuv444p10le` layout) |
 
@@ -127,29 +127,37 @@ uninstall.ps1    removes every registry key and file the install created
 
 ## Speed of the AV1 decoder
 
-`oc-av1` next to dav1d 1.5.5 on an Apple M2, with the lowest of seven runs each.
-Other programs were busy at the time (load 4 to 5 on eight cores), so the CPU
-cycles are more telling than seconds would be; lower is better. Clips are from
-SVT-AV1, 60 or 90 frames.
+`oc-av1` next to dav1d 1.5.5 on an Apple M2, with the lowest of nine runs each,
+taken in turns. Other programs were busy at the time (load 4 to 5 on eight
+cores), so the CPU cycles are more telling than seconds would be; lower is
+better. Clips are from SVT-AV1, 60 or 90 frames.
 
 | Clip | 1 thread: cycles, ours / dav1d | Peak memory | 8 threads: seconds, ours / dav1d | Cycles | Peak memory |
 |---|---|---|---|---|---|
-| 1080p, 4.5 MB | 2.36 G / 1.75 G | 39 / 34 MB | 0.19 / 0.20 | 2.59 G / 1.98 G | 93 / 74 MB |
-| 1080p, 5.4 MB | 1.87 G / 1.47 G | 40 / 34 MB | 0.14 / 0.18 | 2.16 G / 1.62 G | 91 / 72 MB |
-| 1080p, 0.26 MB | 0.81 G / 0.46 G | 35 / 33 MB | 0.07 / 0.06 | 0.97 G / 0.61 G | 76 / 73 MB |
-| 1080p, 10-bit | 1.64 G / 1.24 G | 65 / 62 MB | 0.14 / 0.13 | 2.10 G / 1.49 G | 141 / 129 MB |
-| 1080p, film grain | 1.78 G / 1.26 G | 40 / 37 MB | 0.14 / 0.14 | 2.02 G / 1.56 G | 110 / 76 MB |
-| 1080p, 8 tiles | 1.43 G / 1.00 G | 37 / 33 MB | 0.09 / 0.07 | 1.82 G / 1.39 G | 85 / 76 MB |
-| 1080p, screen content | 1.08 G / 0.80 G | 36 / 33 MB | 0.08 / 0.11 | 1.26 G / 0.95 G | 81 / 77 MB |
-| 720p, 0.43 MB | 0.73 G / 0.44 G | 18 / 17 MB | 0.07 / 0.06 | 0.85 G / 0.57 G | 43 / 38 MB |
+| 1080p, 4.5 MB | 1.89 G / 1.75 G | 35 / 34 MB | 0.17 / 0.20 | 2.04 G / 2.01 G | 68 / 74 MB |
+| 1080p, 5.4 MB | 1.56 G / 1.46 G | 35 / 34 MB | 0.12 / 0.18 | 1.76 G / 1.59 G | 74 / 72 MB |
+| 1080p, 0.26 MB | 0.54 G / 0.45 G | 35 / 33 MB | 0.05 / 0.05 | 0.67 G / 0.60 G | 67 / 73 MB |
+| 1080p, 10-bit | 1.30 G / 1.23 G | 63 / 62 MB | 0.11 / 0.12 | 1.47 G / 1.46 G | 108 / 129 MB |
+| 1080p, film grain | 1.45 G / 1.25 G | 38 / 37 MB | 0.12 / 0.13 | 1.58 G / 1.53 G | 78 / 76 MB |
+| 1080p, 8 tiles | 1.11 G / 0.99 G | 35 / 33 MB | 0.07 / 0.06 | 1.38 G / 1.36 G | 68 / 76 MB |
+| 1080p, screen content | 0.90 G / 0.79 G | 34 / 33 MB | 0.07 / 0.10 | 1.04 G / 0.95 G | 69 / 77 MB |
+| 720p, 0.43 MB | 0.51 G / 0.43 G | 18 / 17 MB | 0.05 / 0.05 | 0.58 G / 0.57 G | 35 / 38 MB |
 
-So on one thread it takes 1.3 to 1.8 times the cycles of dav1d, most at low
-bitrates. With eight threads the times are close, but it still takes 1.3 to 1.6
-times the cycles. `Decoder::with_threads` decodes several frames at a time. The codec
-registry uses one thread, since it promises a picture for the unit that
-completes it. The AVX2 builds of the kernels have not been measured, or run at
-all: no machine with AVX2 was at hand. They are compiled from the same source
-as the ones that were tested.
+So on one thread it takes 1.06 to 1.20 times the cycles of dav1d, most at low
+bitrates. With eight threads it takes 1.01 to 1.12 times the cycles, no longer
+on any clip but the one with eight tiles, and less memory on six of the eight.
+`Decoder::with_threads` decodes several frames at a time. The codec registry
+uses one thread, since it promises a picture for the unit that completes it.
+The AVX2 builds of the kernels have not been measured, or run at all: no
+machine with AVX2 was at hand. They are compiled from the same source as the
+ones that were tested.
+
+At high bitrates, 39% of the time goes to coefficients. Each symbol needs the
+range that the one before it left. On this CPU that takes about 20 cycles per
+symbol in the decoder and 14 in the best hand-written sequence that was tried,
+and none of these made real streams faster: selecting without branches in
+assembly, refilling the window without a branch, keeping the last CDF in a
+register, and a loop that takes 7% off all instructions of the decoder.
 
 What makes the difference to a direct reading of the specification:
 
@@ -158,6 +166,12 @@ What makes the difference to a direct reading of the specification:
   are filtered in place a few rows behind, and other threads predict from the
   finished rows, as in overlapped wavefronts
   ([Chi et al.](https://www.academia.edu/89147079/Improving_the_parallelization_efficiency_of_HEVC_decoding)).
+* Kernels check the bounds of a whole block once. Checks for each vector took
+  as long as some of the filters, and kept the compiler from inlining them.
+* A compound block is averaged straight into the picture. If both references
+  are at whole samples, that is one instruction for sixteen samples.
+* Pictures get their memory once they are parsed, which with eight threads
+  saves that of several pictures.
 * 8-bit samples are stored as bytes, and filters, transforms and predictions
   compute in 16 bits wherever the ranges allow it. CDEF was designed for that
   ([Midtskogen and Valin](https://arxiv.org/abs/1602.05975)).
@@ -179,8 +193,10 @@ AVX2 pixel kernels in `oc-hevc`, each gated behind a runtime
 a unit test. Non-x86_64 targets forbid `unsafe` outright. In `oc-av1`, `unsafe`
 code is limited to vector instructions (NEON and SSE2, and AVX2 behind a
 runtime check), whose kernels unit tests compare with the definitions in the
-specification, and to `picture.rs` and `grid.rs`, through which threads share
-the parts of a frame that are finished.
+specification, to the views of `view.rs`, whose accesses are unchecked after one
+check of the whole rectangle and are all verified in builds with debug
+assertions, and to `picture.rs` and `grid.rs`, through which threads share the
+parts of a frame that are finished.
 
 ## Architecture
 
