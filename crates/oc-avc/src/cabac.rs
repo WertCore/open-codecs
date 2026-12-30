@@ -15,12 +15,15 @@ struct Tables {
     /// The four rangeTabLPS values of the state (Table 9-44), 16 bits each
     /// from qCodIRangeIdx 0 up. All of them are loaded at once, before
     /// codIRange is known: picking one is then a shift, not another load in
-    /// the chain from one bin to the next.
+    /// the chain from one bin to the next. From bit [`LPS_SHIFT`] on is how
+    /// far RenormD shifts that value.
     lps: [u64; 128],
     /// The next state byte (Table 9-45): after an MPS at the state byte, and
     /// after an LPS at its complement. valMPS flips on an LPS at pStateIdx 0.
     next: [u8; 256],
 }
+
+const LPS_SHIFT: u32 = 9;
 
 static TABLES: Tables = {
     let mut lps = [0; 128];
@@ -31,7 +34,11 @@ static TABLES: Tables = {
         let val = (s & 1) as u8;
         let mut q = 0;
         while q < 4 {
-            lps[s] |= (RANGE_TAB_LPS[state][q] as u64) << (16 * q);
+            let range = RANGE_TAB_LPS[state][q] as u64;
+            let shift = range.leading_zeros() as u64 - (63 - 8);
+            lps[s] |= (range | shift << LPS_SHIFT) << (16 * q);
+            // What [`Engine::choose`] counts on.
+            assert!((256 + 64 * q) as u64 - range >= 128 && shift < 8);
             q += 1;
         }
         next[s] = (TRANS_IDX_MPS[state] << 1) | val;
@@ -113,16 +120,68 @@ impl<'a> Engine<'a> {
     pub fn decision_ready(&mut self, ctx: &mut u8) -> u32 {
         // qCodIRangeIdx is bits 6 and 7 of codIRange, here times 16.
         let index = self.range >> (POINT + 6 - 4) & 0x30;
-        let lps = TABLES.lps[*ctx as usize & 127] >> index << POINT;
+        let word = TABLES.lps[*ctx as usize & 127] >> index;
+        let lps = word << POINT;
         let mps_range = self.range - lps;
-        let is_lps = self.value >= mps_range;
-        self.range = if is_lps { lps } else { mps_range };
-        self.value -= if is_lps { mps_range } else { 0 };
-        // The complement has the other lowest bit, too.
-        let s = if is_lps { !*ctx } else { *ctx };
-        *ctx = TABLES.next[s as usize];
-        self.renorm();
-        s as u32 & 1
+        // In both forms the complement stands for the LPS. It has the other
+        // lowest bit, too.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let s = !(*ctx ^ self.choose(mps_range, lps, word >> LPS_SHIFT & 7));
+            *ctx = TABLES.next[s as usize];
+            s as u32 & 1
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let is_lps = self.value >= mps_range;
+            self.range = if is_lps { lps } else { mps_range };
+            self.value -= if is_lps { mps_range } else { 0 };
+            let s = if is_lps { !*ctx } else { *ctx };
+            *ctx = TABLES.next[s as usize];
+            self.renorm();
+            s as u32 & 1
+        }
+    }
+
+    /// Take the subrange the offset is in and renormalise. Returns 255 for
+    /// that of the MPS and 0 for that of the LPS.
+    ///
+    /// Counting zeros takes three cycles on x86_64 and could only start when
+    /// the bin is known, with the next bin waiting for it. So both outcomes
+    /// are shifted before that: an MPS by one bit or none, as at least 128 of
+    /// the range is left for it, and an LPS by what the table says.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn choose(&mut self, mps_range: u64, lps: u64, lps_shift: u64) -> u8 {
+        let mps_shift = mps_range >> 63 ^ 1;
+        let (mut range, mut shift) = (mps_range << mps_shift, mps_shift);
+        let mut value = self.value;
+        let is_mps: u64;
+        // SAFETY: only registers are used. This is written out because the
+        // compiler makes a branch of it otherwise, which is as hard to
+        // predict as the stream is well compressed.
+        unsafe {
+            std::arch::asm!(
+                "mov {rest}, {value}",
+                "sub {rest}, {mps_range}",
+                "cmovae {value}, {rest}",
+                "cmovae {range}, {lps}",
+                "cmovae {shift}, {lps_shift}",
+                "sbb {mps_range}, {mps_range}",
+                rest = out(reg) _,
+                value = inout(reg) value,
+                range = inout(reg) range,
+                shift = inout(reg) shift,
+                mps_range = inout(reg) mps_range => is_mps,
+                lps = in(reg) lps << lps_shift,
+                lps_shift = in(reg) lps_shift,
+                options(pure, nomem, nostack),
+            );
+        }
+        self.range = range;
+        self.value = value << shift;
+        self.avail -= shift as i32;
+        is_mps as u8
     }
 
     /// Shift codIRange back into 256..=510 (RenormD, 9.3.3.2.2).

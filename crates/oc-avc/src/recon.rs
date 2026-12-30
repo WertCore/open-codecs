@@ -7,6 +7,7 @@ use crate::intra::{self, Avail};
 use crate::mbinfo::{flag, quad_of, MbInfo, Mv, ZORDER_TO_RASTER};
 use crate::slice::{cell_of, Kind, Pred, Shape, SliceDecoder};
 use crate::transform;
+use crate::versions::versions;
 
 /// How to combine the predictions from the two lists (8.4.2.3), or to weigh
 /// the only one, for each component.
@@ -39,7 +40,12 @@ impl SliceDecoder<'_> {
     // Intra
     // ------------------------------------------------------------------
 
-    pub(crate) fn recon_intra(&mut self, info: &MbInfo) -> Result<()> {
+    versions! {
+        pub(crate) fn recon_intra / recon_intra_as(&mut self, info: &MbInfo) -> Result<()>
+    }
+
+    #[inline(always)]
+    fn recon_intra_as<const AVX2: bool>(&mut self, info: &MbInfo) -> Result<()> {
         self.mb.motion = crate::mbinfo::Motion::INTRA;
         self.store_motion();
         // Neighbours whose samples intra prediction may use (8.3.1.2).
@@ -125,8 +131,13 @@ impl SliceDecoder<'_> {
     // Residual
     // ------------------------------------------------------------------
 
-    /// Luma residual for Intra_16x16 (with DC) and inter macroblocks.
-    pub(crate) fn residual_luma(&mut self, info: &MbInfo, intra16: bool) {
+    versions! {
+        /// Luma residual for Intra_16x16 (with DC) and inter macroblocks.
+        pub(crate) fn residual_luma / residual_luma_as(&mut self, info: &MbInfo, intra16: bool)
+    }
+
+    #[inline(always)]
+    fn residual_luma_as<const AVX2: bool>(&mut self, info: &MbInfo, intra16: bool) {
         let mb = &mut *self.mb;
         let coded = mb.coded & 0xffff;
         if coded == 0 && (!intra16 || info.cbf_dc & 1 == 0 && self.pps.entropy_coding_mode_flag) {
@@ -165,7 +176,12 @@ impl SliceDecoder<'_> {
         }
     }
 
-    pub(crate) fn residual_chroma(&mut self, info: &MbInfo) {
+    versions! {
+        pub(crate) fn residual_chroma / residual_chroma_as(&mut self, info: &MbInfo)
+    }
+
+    #[inline(always)]
+    fn residual_chroma_as<const AVX2: bool>(&mut self, info: &MbInfo) {
         if !self.chroma || info.cbp >> 4 == 0 {
             return;
         }

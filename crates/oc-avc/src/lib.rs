@@ -48,6 +48,7 @@ pub mod shared;
 pub mod slice;
 pub mod spec_tables;
 pub mod transform;
+mod versions;
 pub mod vlc;
 
 pub use decoder::Decoder;
