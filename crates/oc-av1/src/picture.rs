@@ -23,14 +23,20 @@ use crate::simd::Pixel;
 /// Sample buffers of pictures that are no longer needed. A new buffer costs a
 /// page fault for every 4 or 16 KB.
 #[derive(Default)]
-pub struct Pool(Mutex<Vec<Box<[u16]>>>);
+pub struct Pool {
+    free: Mutex<Vec<Box<[u16]>>>,
+    /// Pictures with film grain that wait to be shown.
+    grained: AtomicUsize,
+}
 
 impl Pool {
     /// Buffers kept: those of a few pictures.
     const LIMIT: usize = 12;
+    /// Pictures that get their film grain in advance.
+    const GRAINED: usize = 3;
 
     fn take(&self, len: usize) -> Box<[u16]> {
-        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         match free.iter().position(|buffer| buffer.len() == len) {
             Some(at) => free.swap_remove(at),
             None => {
@@ -42,7 +48,7 @@ impl Pool {
     }
 
     fn give(&self, buffer: Box<[u16]>) {
-        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         if !buffer.is_empty() {
             if free.len() == Self::LIMIT {
                 free.remove(0);
@@ -61,22 +67,30 @@ struct Samples {
     /// Rows are longer and more than that, to end with whole blocks.
     stride: usize,
     rows: usize,
-    data: *mut [u16],
+    /// Set by [`Writer::allocate`]. It comes from `Box::into_raw`.
+    data: OnceLock<*mut [u16]>,
 }
 
 impl Samples {
-    fn take(&mut self) -> Box<[u16]> {
-        let empty = Box::into_raw(Box::<[u16]>::default());
-        // SAFETY: `data` always comes from `Box::into_raw`, here or in
-        // `Picture::new`, and `&mut self` rules out slices borrowed from it.
-        unsafe { Box::from_raw(std::mem::replace(&mut self.data, empty)) }
+    /// The first sample.
+    #[inline(always)]
+    fn start(&self) -> *mut u16 {
+        match self.data.get() {
+            Some(&data) => data.cast(),
+            None => panic!("a picture is written only once it has memory"),
+        }
+    }
+
+    fn take(&mut self) -> Option<Box<[u16]>> {
+        // SAFETY: the pointer comes from `Box::into_raw` and is gone now, and
+        // `&mut self` rules out slices borrowed from it.
+        self.data.take().map(|data| unsafe { Box::from_raw(data) })
     }
 }
 
 impl Drop for Samples {
     fn drop(&mut self) {
-        // SAFETY: as in `take`; nothing uses the pointer afterwards.
-        drop(unsafe { Box::from_raw(self.data) });
+        drop(self.take());
     }
 }
 
@@ -111,7 +125,8 @@ const DONE: usize = usize::MAX;
 pub const INCOMPLETE: Error = Error::Invalid("reference frame was not decoded");
 
 // SAFETY: the pointers in `planes` are all that keeps a picture from being
-// Send and Sync. They own their memory, like the boxes they come from. The
+// Send and Sync. They own their memory, like the boxes they come from, and are
+// set once. The
 // writer touches rows at or past `rows`, readers only get rows before it, and
 // the counter is stored with Release and loaded with Acquire ordering, so
 // whoever sees the count sees the samples.
@@ -147,17 +162,12 @@ impl Picture {
                 whole(hdr.upscaled_width, subx),
                 whole(hdr.frame_height, suby),
             );
-            let len = if bytes {
-                (stride * rows).div_ceil(2)
-            } else {
-                stride * rows
-            };
             Samples {
                 width: size(hdr.upscaled_width, subx),
                 height: size(hdr.frame_height, suby),
                 stride,
                 rows,
-                data: Box::into_raw(pool.take(len)),
+                data: OnceLock::new(),
             }
         });
         Picture {
@@ -199,7 +209,7 @@ impl Picture {
         let (start, len) = (rows.start * samples.stride, rows.len() * samples.stride);
         // SAFETY: in bounds of the buffer by the assertions, aligned since it
         // is one of `u16`, and shared by the contract.
-        unsafe { std::slice::from_raw_parts((samples.data as *const P).add(start), len) }
+        unsafe { std::slice::from_raw_parts(samples.start().cast::<P>().add(start), len) }
     }
 
     /// Rows of a plane as soon as they are final, with rows outside of the
@@ -218,21 +228,32 @@ impl Picture {
     /// The picture as it is shown, with film grain if it has any. That may be
     /// made already.
     pub fn shown(self: &Arc<Self>) -> Arc<Picture> {
-        let ready = self
-            .grained
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        ready
+        self.take_grained()
             .or_else(|| self.with_grain())
             .unwrap_or_else(|| Arc::clone(self))
     }
 
-    /// Makes the picture with film grain in advance. All rows have to be
-    /// published.
+    fn take_grained(&self) -> Option<Arc<Picture>> {
+        let mut grained = self.grained.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = grained.take();
+        if ready.is_some() {
+            self.pool.grained.fetch_sub(1, Ordering::Relaxed);
+        }
+        ready
+    }
+
+    /// Makes the picture with film grain in advance, unless there are a few
+    /// already that take up memory until it is their turn. All rows have to
+    /// be published.
     pub fn prepare_grain(&self) {
-        let grained = self.with_grain();
-        *self.grained.lock().unwrap_or_else(|e| e.into_inner()) = grained;
+        let waiting = &self.pool.grained;
+        if waiting.fetch_add(1, Ordering::Relaxed) < Pool::GRAINED {
+            if let Some(grained) = self.with_grain() {
+                *self.grained.lock().unwrap_or_else(|e| e.into_inner()) = Some(grained);
+                return;
+            }
+        }
+        waiting.fetch_sub(1, Ordering::Relaxed);
     }
 
     fn with_grain(&self) -> Option<Arc<Picture>> {
@@ -243,6 +264,7 @@ impl Picture {
             .filter(|params| params.apply_grain)?;
         let picture = Arc::new(Picture::new(self.hdr.clone(), self.color, &self.pool));
         let mut writer = Writer::new(&picture);
+        writer.allocate();
         let done = if self.bytes {
             self.add_grain::<u8>(params, &mut writer)
         } else {
@@ -312,8 +334,11 @@ impl Picture {
 
 impl Drop for Picture {
     fn drop(&mut self) {
+        self.take_grained();
         for plane in &mut self.planes {
-            self.pool.give(plane.take());
+            if let Some(buffer) = plane.take() {
+                self.pool.give(buffer);
+            }
         }
     }
 }
@@ -337,6 +362,20 @@ impl Writer {
         &self.picture
     }
 
+    /// Gives the picture its memory, which has to happen before anything is
+    /// written. Waiting with that until the frame is parsed saves the memory
+    /// of a few pictures with several threads.
+    pub fn allocate(&self) {
+        let picture = &*self.picture;
+        for samples in &picture.planes {
+            let len = samples.stride * samples.rows;
+            let len = if picture.bytes { len.div_ceil(2) } else { len };
+            samples
+                .data
+                .get_or_init(|| Box::into_raw(picture.pool.take(len)));
+        }
+    }
+
     /// The first row of a plane that is not published.
     pub fn first_row(&self, plane: usize) -> usize {
         self.published >> (plane > 0 && self.picture.color.subsampling_y) as usize
@@ -355,7 +394,7 @@ impl Writer {
             // writer, borrowed mutably for as long as the slices live, the
             // planes are separate buffers, and readers only get rows before
             // `published`.
-            unsafe { std::slice::from_raw_parts_mut((samples.data as *mut P).add(start), len) }
+            unsafe { std::slice::from_raw_parts_mut(samples.start().cast::<P>().add(start), len) }
         })
     }
 

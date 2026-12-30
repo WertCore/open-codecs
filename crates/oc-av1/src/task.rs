@@ -162,7 +162,6 @@ fn decode_tiles<P: Pixel>(
 ) -> Result<()> {
     let hdr = &frame.params.hdr;
     let (sb4, sb_rows) = (frame.params.sb4, frame.params.sb_rows());
-    planes.start(frame, writer);
     if task.threads > 1 {
         // The rows of one column of tiles after those of the other.
         records.resize_with(
@@ -171,6 +170,7 @@ fn decode_tiles<P: Pixel>(
         );
         let saved = parse_tiles(task, frame, cdfs, records)?;
         publish_parsed(writer, frame, saved);
+        planes.start(frame, writer);
         for i in 0..sb_rows {
             let row = records.iter().skip(i).step_by(sb_rows).take(hdr.tile_cols);
             // SAFETY: parsing is done.
@@ -178,6 +178,7 @@ fn decode_tiles<P: Pixel>(
         }
         return Ok(());
     }
+    planes.start(frame, writer);
     let mut saved = Arc::clone(cdfs);
     records.resize_with(hdr.tile_cols.max(records.len()), Default::default);
     let records = &mut records[..hdr.tile_cols];
@@ -305,6 +306,7 @@ fn parse_tiles(
 
 impl<P: Pixel> Planes<P> {
     fn start(&mut self, frame: &FrameData, writer: &mut Writer) {
+        writer.allocate();
         self.filters.start();
         let hdr = &frame.params.hdr;
         for (plane, coded) in self.coded.iter_mut().enumerate() {
