@@ -7,6 +7,7 @@ license.workspace = true
 description = "Pure-Rust HEVC (H.265) bitstream and decoding library"
 
 [dependencies]
+oc-threads = { path = "../oc-threads" }
 oc-bitstream = { path = "../oc-bitstream" }
 
 [lib]

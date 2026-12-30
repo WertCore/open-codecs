@@ -9,10 +9,16 @@ version = "0.1.0"
 [[package]]
 name = "oc-av1"
 version = "0.1.0"
+dependencies = [
+ "oc-threads",
+]
 
 [[package]]
 name = "oc-avc"
 version = "0.1.0"
+dependencies = [
+ "oc-threads",
+]
 
 [[package]]
 name = "oc-bitstream"
@@ -78,6 +84,7 @@ name = "oc-hevc"
 version = "0.1.0"
 dependencies = [
  "oc-bitstream",
+ "oc-threads",
 ]
 
 [[package]]
@@ -122,6 +129,10 @@ dependencies = [
 
 [[package]]
 name = "oc-prores"
+version = "0.1.0"
+
+[[package]]
+name = "oc-threads"
 version = "0.1.0"
 
 [[package]]

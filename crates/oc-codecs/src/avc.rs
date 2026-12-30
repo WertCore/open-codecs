@@ -1,9 +1,14 @@
 //! H.264/AVC adapter over `oc-avc`.
 
+use std::sync::Arc;
+
 use oc_avc::decoder::Decoder;
 use oc_avc::nal::{split_annex_b, NalHeader};
 use oc_avc::picture::Picture;
-use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
+use oc_media::{
+    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    Plane, Samples,
+};
 
 /// The AVC codec descriptor.
 pub static AVC: Avc = Avc;
@@ -35,10 +40,7 @@ impl Codec for Avc {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
-        // Frame threading: up to one picture per core (at most 8) in
-        // flight, at the cost of that many frames of output latency.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    fn create_with_threads(&self, threads: usize) -> Box<dyn FrameDecoder> {
         Box::new(AvcDecoder {
             decoder: Decoder::with_threads(threads),
         })
@@ -106,70 +108,46 @@ impl FrameDecoder for AvcDecoder {
     }
 }
 
-/// Crop the decoder's picture to its display window (7.4.2.1.1,
-/// frame_crop_*_offset) and widen the 8-bit samples into the neutral
-/// 16-bit frame.
+/// The samples of a picture where the decoder has them.
+struct Shared(Picture);
+
+impl Buffer for Shared {
+    fn samples(&self, component: usize) -> Samples<'_> {
+        let planes = [&self.0.y, &self.0.u, &self.0.v];
+        Samples::Bytes(&planes[component].data)
+    }
+}
+
+/// The display window of a picture (7.4.2.1.1, frame_crop_*_offset).
 fn frame_of(picture: Picture) -> Frame {
-    let Picture {
-        visible_width,
-        visible_height,
-        width,
-        height,
-        bit_depth,
-        chroma_format_idc,
-        crop_left,
-        crop_top,
-        y,
-        u,
-        v,
-        ..
-    } = picture;
-    let chroma = Chroma::from_idc(chroma_format_idc);
-    let (vw, vh) = if visible_width == 0 {
-        (width, height)
-    } else {
-        (visible_width, visible_height)
+    let chroma = Chroma::from_idc(picture.chroma_format_idc);
+    let (sub_w, sub_h) = chroma.subsampling();
+    let (left, top) = (picture.crop_left, picture.crop_top);
+    let (width, height) = match picture.visible_width {
+        0 => (picture.width, picture.height),
+        width => (width, picture.visible_height),
     };
-    let info = FrameInfo {
-        width: vw,
-        height: vh,
-        bit_depth: bit_depth as u8,
-        chroma,
+    let strides = [&picture.y, &picture.u, &picture.v].map(|plane| plane.width);
+    let bit_depth = picture.bit_depth as u8;
+    let buffer: Arc<dyn Buffer> = Arc::new(Shared(picture));
+    let chroma_plane = |c: usize| {
+        let origin = [left / sub_w, top / sub_h];
+        let size = [width.div_ceil(sub_w), height.div_ceil(sub_h)];
+        let window = [origin[0], origin[1], size[0], size[1]];
+        (chroma != Chroma::Monochrome)
+            .then(|| Plane::of(Arc::clone(&buffer), c, strides[c], window))
     };
-    // The window of `source` starting at (x0, y0), clipped to the plane.
-    let crop = |source: &oc_avc::picture::Plane, x0: usize, y0: usize, w: usize, h: usize| {
-        let (x0, y0) = (x0.min(source.width), y0.min(source.height));
-        let w = w.min(source.width.saturating_sub(x0));
-        let h = h.min(source.height.saturating_sub(y0));
-        let mut data = Vec::with_capacity(w * h);
-        for row in source.data.chunks_exact(source.width.max(1)).skip(y0).take(h) {
-            data.extend(row[x0..x0 + w].iter().map(|&s| u16::from(s)));
-        }
-        Plane {
-            stride: w,
-            height: h,
-            data,
-        }
-    };
-    let (sx, sy) = chroma.subsampling();
-    let (u, v) = match chroma {
-        Chroma::Monochrome => (None, None),
-        _ => {
-            let (x0, y0) = (crop_left / sx, crop_top / sy);
-            let (w, h) = (vw.div_ceil(sx), vh.div_ceil(sy));
-            (Some(crop(&u, x0, y0, w, h)), Some(crop(&v, x0, y0, w, h)))
-        }
-    };
-    let y = crop(&y, crop_left, crop_top, vw, vh);
+    let y = Plane::of(Arc::clone(&buffer), 0, strides[0], [left, top, width, height]);
     Frame {
         info: FrameInfo {
-            width: y.stride,
-            height: y.height,
-            ..info
+            width: y.width(),
+            height: y.height(),
+            bit_depth,
+            chroma,
         },
+        u: chroma_plane(1),
+        v: chroma_plane(2),
         y,
-        u,
-        v,
     }
 }
 
@@ -401,12 +379,12 @@ mod tests {
         }
         let frame = frame_of(picture.clone());
         assert_eq!((frame.info.width, frame.info.height), (20, 26));
-        assert_eq!((frame.y.stride, frame.y.height), (20, 26));
-        assert_eq!(frame.y.data[0], picture.y.data[2 * 32 + 4] as u16);
-        assert_eq!(frame.y.data[25 * 20 + 19], picture.y.data[27 * 32 + 23] as u16);
+        assert_eq!((frame.y.width(), frame.y.height()), (20, 26));
+        assert_eq!(frame.y.row(0).get(0), picture.y.data[2 * 32 + 4] as u16);
+        assert_eq!(frame.y.row(25).get(19), picture.y.data[27 * 32 + 23] as u16);
         let u = frame.u.unwrap();
-        assert_eq!((u.stride, u.height), (10, 13));
-        assert_eq!(u.data[0], picture.u.data[16 + 2] as u16);
+        assert_eq!((u.width(), u.height()), (10, 13));
+        assert_eq!(u.row(0).get(0), picture.u.data[16 + 2] as u16);
     }
 
     #[test]

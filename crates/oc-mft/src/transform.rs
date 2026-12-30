@@ -565,6 +565,7 @@ impl IMFTransform_Impl for DecoderMft_Impl {
             return Err(MF_E_INVALIDTYPE.into());
         };
         let mut produced = Vec::new();
+        let mut result = Ok(());
         {
             let decoder = state
                 .decoder
@@ -574,15 +575,17 @@ impl IMFTransform_Impl for DecoderMft_Impl {
                 match decoder.decode(nal) {
                     Ok(Some(frame)) => produced.push(frame),
                     Ok(None) => {}
+                    // It may belong to an earlier picture than this sample
+                    // does, so the rest of the sample is decoded all the same.
                     Err(error) => {
                         crate::log_line(&format!("decode failed: {error}"));
-                        return Err(E_FAIL.into());
+                        result = Err(E_FAIL.into());
                     }
                 }
             }
         }
         state.pending.extend(produced);
-        Ok(())
+        result
     }
 
     fn ProcessOutput(

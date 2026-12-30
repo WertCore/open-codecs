@@ -49,6 +49,7 @@ fn codec_and_shared_crates_reach_no_other_codec() {
         assert!(codecs_in(&tree(&package, "")).is_empty(), "{package}");
     }
     assert!(tree("oc-bitstream", "").is_empty());
+    assert!(tree("oc-threads", "").is_empty());
     assert!(codecs_in(&tree("oc-mp4", "")).is_empty());
     assert_eq!(codecs_in(&tree("oc-heif", "")), ["hevc"]);
 }
