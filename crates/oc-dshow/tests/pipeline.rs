@@ -357,7 +357,7 @@ fn expected_frames(
         }
     }
     for picture in decoder.flush() {
-        frames.push(frame_bytes(&picture, ten_bit));
+        frames.push(frame_bytes(&picture.unwrap(), ten_bit));
     }
     frames
 }

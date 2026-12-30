@@ -754,21 +754,16 @@ impl ScalingList {
     factors[size_id][matrix_id] = f.into_boxed_slice();
     }
     if size_id == 3 {
-    // No 32x32 chroma list is transmitted: the chroma matrices
-    // repeat the 8x8 chroma list over 4x4 blocks (7.4.5).
+    // No 32x32 chroma list is transmitted. These matrices, which only
+    // 4:4:4 uses, repeat the 16x16 chroma list and its DC (7.4.5).
     for m in [1usize, 2, 4, 5] {
-    let src: [u8; 64] = factors[1][m][..64].try_into().unwrap();
-    let mut f = vec![0u8; 32 * 32];
-    for y in 0..8 {
-    for x in 0..8 {
+    for (i, &(x, y)) in diagonal_scan(8).iter().enumerate() {
     for dy in 0..4 {
-    for dx in 0..4 {
-    f[(4 * y + dy) * 32 + 4 * x + dx] = src[y * 8 + x];
+    let row = (4 * y as usize + dy) * 32 + 4 * x as usize;
+    factors[3][m][row..row + 4].fill(raw[2][m][i]);
     }
     }
-    }
-    }
-    factors[3][m] = f.into_boxed_slice();
+    factors[3][m][0] = dc[2][m];
     }
     }
     }
@@ -793,6 +788,18 @@ pub struct Sps {
     pub log2_max_poc_lsb: u32,
     pub max_dec_pic_buffering: Vec<u32>,
     pub max_num_reorder: Vec<u32>,
+    // Range extension tools (7.4.3.2.2).
+    pub transform_skip_rotation: bool,
+    pub transform_skip_context: bool,
+    pub implicit_rdpcm: bool,
+    pub explicit_rdpcm: bool,
+    pub extended_precision: bool,
+    pub intra_smoothing_disabled: bool,
+    pub high_precision_offsets: bool,
+    pub persistent_rice: bool,
+    pub cabac_bypass_alignment: bool,
+    /// `sps_max_latency_increase_plus1`; zero means no limit.
+    pub max_latency_plus1: Vec<u32>,
     pub log2_min_cb: u32,
     pub log2_diff_max_min_cb: u32,
     pub log2_ctb: u32,
@@ -854,6 +861,17 @@ impl Sps {
             let t = r.ue()?;
             let b = r.ue()?;
             sps.conf_win = Some((l, rr, t, b));
+            let (sub_w, sub_h) = match sps.chroma_format_idc {
+                1 => (2, 2),
+                2 => (2, 1),
+                _ => (1, 1),
+            };
+            let inside = |a: u32, b: u32, unit: u64, size: u32| {
+                unit * (a as u64 + b as u64) < size as u64
+            };
+            if !inside(l, rr, sub_w, sps.width) || !inside(t, b, sub_h, sps.height) {
+                return Err(Error::InvalidParameterSet("conformance window exceeds the picture"));
+            }
         }
         sps.bit_depth_luma = r.ue()?.saturating_add(8);
         sps.bit_depth_chroma = r.ue()?.saturating_add(8);
@@ -864,17 +882,18 @@ impl Sps {
             for _ in 0..=sps.max_sub_layers_minus1 as usize {
                 sps.max_dec_pic_buffering.push(r.ue()?.saturating_add(1));
                 sps.max_num_reorder.push(r.ue()?);
-                r.ue()?;
+                sps.max_latency_plus1.push(r.ue()?);
             }
         } else {
             // Only the highest sub-layer's values are present; lower
             // layers infer the same values (7.3.3.1).
             let buffering = r.ue()?.saturating_add(1);
             let reorder = r.ue()?;
-            r.ue()?;
+            let latency = r.ue()?;
             for _ in 0..=sps.max_sub_layers_minus1 as usize {
                 sps.max_dec_pic_buffering.push(buffering);
                 sps.max_num_reorder.push(reorder);
+                sps.max_latency_plus1.push(latency);
             }
         }
 
@@ -925,6 +944,9 @@ impl Sps {
         sps.long_term_ref_pics_present = r.flag()?;
         if sps.long_term_ref_pics_present {
             sps.num_long_term_ref_pics_sps = r.ue()?;
+            if sps.num_long_term_ref_pics_sps > 32 {
+                return Err(Error::InvalidParameterSet("too many long term pictures"));
+            }
             for _ in 0..sps.num_long_term_ref_pics_sps {
                 sps.lt_ref_pic_poc_lsb
                     .push(r.u(sps.log2_max_poc_lsb)?);
@@ -934,12 +956,85 @@ impl Sps {
         sps.temporal_mvp_enabled = r.flag()?;
         sps.strong_intra_smoothing = r.flag()?;
 
+        sps.validate()?;
         if r.flag()? {
-            if let Ok(vui) = Vui::parse(r, sps.max_sub_layers_minus1) {
-                sps.vui = Some(vui);
+            match Vui::parse(r, sps.max_sub_layers_minus1) {
+                Ok(vui) => sps.vui = Some(vui),
+                // Where the VUI ends is unknown, and so is what follows it.
+                Err(_) => return Ok(sps),
             }
         }
+        sps.parse_extension(r)?;
         Ok(sps)
+    }
+
+    /// Checks the ranges of 7.4.3.2.1 that decoding relies on: every size and
+    /// shift derived from the SPS is in bounds once this returns.
+    fn validate(&self) -> Result<()> {
+        let check = |ok: bool, what: &'static str| {
+            if ok { Ok(()) } else { Err(Error::InvalidParameterSet(what)) }
+        };
+        check(self.id < 16, "SPS id")?;
+        check(self.chroma_format_idc <= 3, "chroma_format_idc")?;
+        if self.bit_depth_luma > 12 || self.bit_depth_chroma > 12 {
+            return Err(Error::Unsupported("more than 12 bits per sample"));
+        }
+        check(self.log2_max_poc_lsb <= 16, "log2_max_pic_order_cnt_lsb")?;
+        let log2_max_tb = self.log2_min_tb.saturating_add(self.log2_diff_max_min_tb);
+        check(self.log2_diff_max_min_cb <= 3, "coding block sizes")?;
+        check((4..=6).contains(&self.log2_ctb), "coding tree block size")?;
+        check(self.log2_min_tb < self.log2_min_cb, "transform block sizes")?;
+        check(log2_max_tb <= self.log2_ctb.min(5), "transform block sizes")?;
+        let max_depth = self.log2_ctb - self.log2_min_tb;
+        check(self.max_transform_hierarchy_depth_inter <= max_depth, "transform depth")?;
+        check(self.max_transform_hierarchy_depth_intra <= max_depth, "transform depth")?;
+        // Level 6.2 allows 35,651,584 luma samples and level 7.2 four times
+        // that; a side is at most sqrt(8 * MaxLumaPs) (A.4.1).
+        let sides = [self.width, self.height];
+        let min_cb = self.min_cb_size();
+        check(sides.iter().all(|&n| n > 0 && n % min_cb == 0), "picture size")?;
+        check(sides.iter().all(|&n| n <= 33_776), "picture size exceeds every level")?;
+        let samples = self.width as u64 * self.height as u64;
+        check(samples <= 142_606_336, "picture size exceeds every level")?;
+        if self.pcm_enabled {
+            check(self.pcm_bit_depth_luma <= self.bit_depth_luma, "PCM bit depth")?;
+            check(self.pcm_bit_depth_chroma <= self.bit_depth_chroma, "PCM bit depth")?;
+        }
+        Ok(())
+    }
+
+    /// sps_extension_4bits and the range extension (7.3.2.2.2).
+    fn parse_extension(&mut self, r: &mut BitReader) -> Result<()> {
+        if r.bits_left() < 9 || !r.flag()? {
+            return Ok(());
+        }
+        let range = r.flag()?;
+        r.skip(7)?;
+        // Decoders of the version 1 profiles ignore extension data (7.4.3.2.1).
+        if range && self.uses_range_extensions() {
+            self.transform_skip_rotation = r.flag()?;
+            self.transform_skip_context = r.flag()?;
+            self.implicit_rdpcm = r.flag()?;
+            self.explicit_rdpcm = r.flag()?;
+            self.extended_precision = r.flag()?;
+            self.intra_smoothing_disabled = r.flag()?;
+            self.high_precision_offsets = r.flag()?;
+            self.persistent_rice = r.flag()?;
+            self.cabac_bypass_alignment = r.flag()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the stream conforms to one of the profiles from 4 on, which
+    /// came with the range extensions, rather than to a version 1 profile.
+    pub fn uses_range_extensions(&self) -> bool {
+        self.has_profile(4..=31)
+    }
+
+    fn has_profile(&self, mut range: std::ops::RangeInclusive<u8>) -> bool {
+        let ptl = &self.profile_tier_level;
+        range.contains(&ptl.profile_idc)
+            || range.any(|profile| ptl.compatibility_flags >> (31 - profile) & 1 != 0)
     }
 
     pub fn ctb_size(&self) -> u32 {
@@ -977,6 +1072,14 @@ impl Sps {
         }
     }
 
+    /// Top left luma sample of the conformance window.
+    pub fn crop_origin(&self) -> (u32, u32) {
+        let (left, _, top, _) = self.conf_win.unwrap_or_default();
+        let sub_w = if matches!(self.chroma_format_idc, 1 | 2) { 2 } else { 1 };
+        let sub_h = if self.chroma_format_idc == 1 { 2 } else { 1 };
+        (sub_w * left, sub_h * top)
+    }
+
     pub fn crop_window(&self) -> (u32, u32) {
         if let Some((l, rr, t, b)) = self.conf_win {
             let sub_w = if self.chroma_format_idc == 1 || self.chroma_format_idc == 2 {
@@ -1001,6 +1104,10 @@ impl Sps {
 
 #[derive(Debug, Clone, Default)]
 pub struct Pps {
+    /// Why the range extension could not be read, if it was present.
+    pub(crate) extension_error: Option<Error>,
+    /// `pps_scc_extension_flag`.
+    pub scc_extension: bool,
     pub id: u32,
     pub sps_id: u32,
     pub dependent_slice_segments_enabled: bool,
@@ -1121,40 +1228,114 @@ impl Pps {
         pps.slice_segment_header_extension_present = r.flag()?;
         if r.flag()? {
             let range_ext = r.flag()?;
-            let multilayer_ext = r.flag()?;
-            let ext_3d = r.flag()?;
-            let scc_ext = r.flag()?;
+            let _multilayer_ext = r.flag()?;
+            let _ext_3d = r.flag()?;
+            pps.scc_extension = r.flag()?;
             r.skip(4)?;
-            if multilayer_ext {
-                return Err(Error::Unsupported("multilayer PPS extension"));
-            }
-            if ext_3d {
-                return Err(Error::Unsupported("3D PPS extension"));
-            }
-            if scc_ext {
-                return Err(Error::Unsupported("screen content coding PPS extension"));
-            }
             if range_ext {
-                // log2_max_transform_skip_block_size_minus2 is present
-                // only when transform skip is enabled in the base PPS.
-                if pps.transform_skip_enabled {
-                    pps.log2_max_transform_skip_block_size_minus2 = r.ue()?;
+                // In a version 1 stream these bits may be anything, so an
+                // error only counts once the SPS says they are used.
+                let mut extended = pps.clone();
+                match extended.parse_range_extension(r) {
+                    Ok(()) => pps = extended,
+                    Err(error) => pps.extension_error = Some(error),
                 }
-                pps.cross_component_prediction_enabled = r.flag()?;
-                pps.chroma_qp_offset_list_enabled = r.flag()?;
-                if pps.chroma_qp_offset_list_enabled {
-                    pps.diff_cu_chroma_qp_offset_depth = r.ue()?;
-                    let len = r.ue()?.saturating_add(1);
-                    for _ in 0..len {
-                        let cb_off = r.se()?;
-                        let cr_off = r.se()?;
-                        pps.chroma_qp_offset_list.push((cb_off, cr_off));
-                    }
-                }
-                pps.log2_sao_offset_scale_luma = r.ue()?;
-                pps.log2_sao_offset_scale_chroma = r.ue()?;
             }
         }
+        Ok(pps)
+    }
+
+    /// pps_range_extension() (7.3.2.3.2).
+    fn parse_range_extension(&mut self, r: &mut BitReader) -> Result<()> {
+        // log2_max_transform_skip_block_size_minus2 is present only when
+        // transform skip is enabled in the base PPS.
+        if self.transform_skip_enabled {
+            self.log2_max_transform_skip_block_size_minus2 = r.ue()?;
+        }
+        self.cross_component_prediction_enabled = r.flag()?;
+        self.chroma_qp_offset_list_enabled = r.flag()?;
+        if self.chroma_qp_offset_list_enabled {
+            self.diff_cu_chroma_qp_offset_depth = r.ue()?;
+            let len = r.ue()?.saturating_add(1);
+            if len > 6 {
+                return Err(Error::InvalidParameterSet("chroma QP offset list too long"));
+            }
+            for _ in 0..len {
+                let offsets = (r.se()?, r.se()?);
+                self.chroma_qp_offset_list.push(offsets);
+            }
+        }
+        self.log2_sao_offset_scale_luma = r.ue()?;
+        self.log2_sao_offset_scale_chroma = r.ue()?;
+        Ok(())
+    }
+
+    /// Checks the ranges of 7.4.3.3 that decoding relies on. Some depend on
+    /// the SPS, which may arrive after the PPS.
+    fn validate(&self, sps: &Sps) -> Result<()> {
+        let check = |ok: bool, what: &'static str| {
+            if ok { Ok(()) } else { Err(Error::InvalidParameterSet(what)) }
+        };
+        let qp_bd_offset = 6 * (sps.bit_depth_luma as i32 - 8);
+        check((-26 - qp_bd_offset..=25).contains(&self.init_qp_minus26), "init_qp")?;
+        check(self.num_ref_idx_l0_default_active <= 15, "default reference count")?;
+        check(self.num_ref_idx_l1_default_active <= 15, "default reference count")?;
+        check(self.diff_cu_qp_delta_depth <= sps.log2_diff_max_min_cb, "QP delta depth")?;
+        let offsets = [self.cb_qp_offset, self.cr_qp_offset];
+        check(offsets.iter().all(|o| (-12..=12).contains(o)), "chroma QP offset")?;
+        let deblock = [self.beta_offset_div2, self.tc_offset_div2];
+        check(deblock.iter().all(|o| (-6..=6).contains(o)), "deblocking offset")?;
+        check(self.log2_parallel_merge_level <= sps.log2_ctb, "parallel merge level")?;
+        if self.tiles_enabled {
+            let (width, height) = (sps.pic_width_in_ctbs(), sps.pic_height_in_ctbs());
+            let (cols, rows) = (self.num_tile_columns, self.num_tile_rows);
+            check(cols <= width && rows <= height, "more tiles than coding tree blocks")?;
+            if !self.uniform_spacing {
+                // The last column and row, which are not coded, need room too.
+                let sum = |sizes: &[u32]| sizes.iter().map(|&n| n as u64).sum::<u64>();
+                check(sum(&self.column_widths) < width as u64, "tile column widths")?;
+                check(sum(&self.row_heights) < height as u64, "tile row heights")?;
+            }
+        }
+        if sps.uses_range_extensions() {
+            // Conforming streams exceed MaxTbLog2SizeY here, which is harmless.
+            let skip = self.log2_max_transform_skip_block_size_minus2;
+            check(skip <= 28, "transform skip block size")?;
+            check(self.diff_cu_chroma_qp_offset_depth <= sps.log2_diff_max_min_cb, "chroma QP depth")?;
+            let in_range = |&(cb, cr): &(i32, i32)| cb.abs() <= 12 && cr.abs() <= 12;
+            check(self.chroma_qp_offset_list.iter().all(in_range), "chroma QP offset list")?;
+            check(self.log2_sao_offset_scale_luma <= sps.bit_depth_luma.max(10) - 10, "SAO scale")?;
+            check(self.log2_sao_offset_scale_chroma <= sps.bit_depth_chroma.max(10) - 10, "SAO scale")?;
+        }
+        Ok(())
+    }
+
+    /// The PPS as a picture using `sps` sees it: extension data counts only
+    /// for the profiles that define it. Tools that are not implemented are
+    /// refused here, by name.
+    pub(crate) fn activate(&self, sps: &Sps) -> Result<Pps> {
+        if sps.extended_precision {
+            return Err(Error::Unsupported("extended precision processing"));
+        }
+        if sps.cabac_bypass_alignment {
+            return Err(Error::Unsupported("CABAC bypass alignment"));
+        }
+        if self.scc_extension && (sps.has_profile(9..=9) || sps.has_profile(11..=11)) {
+            return Err(Error::Unsupported("screen content coding PPS extension"));
+        }
+        let mut pps = self.clone();
+        pps.validate(sps)?;
+        if !sps.uses_range_extensions() {
+            pps.log2_max_transform_skip_block_size_minus2 = 0;
+            pps.cross_component_prediction_enabled = false;
+            pps.chroma_qp_offset_list_enabled = false;
+            pps.log2_sao_offset_scale_luma = 0;
+            pps.log2_sao_offset_scale_chroma = 0;
+        } else if let Some(error) = &self.extension_error {
+            return Err(error.clone());
+        }
+        // The flag is only coded with tiles and is inferred to be 1.
+        pps.loop_filter_across_tiles |= !pps.tiles_enabled;
         Ok(pps)
     }
 
@@ -1167,24 +1348,19 @@ impl Pps {
     /// (H.265 6.5.1). Returns one entry per tile column and per tile row, so
     /// `columns.len()` and `rows.len()` are the counts from the PPS.
     ///
-    /// The last column and row absorb the remainder of the picture, which is
-    /// why an explicit layout may list fewer widths than there are columns.
+    /// The PPS leaves out the last explicit width and height, which take what
+    /// is left of the picture.
     pub fn tile_layout(&self, pic_width_in_ctbs: u32, pic_height_in_ctbs: u32) -> (Vec<u32>, Vec<u32>) {
         let cols = self.num_tile_columns.max(1);
         let rows = self.num_tile_rows.max(1);
         let mut widths = Vec::with_capacity(cols as usize);
         let mut heights = Vec::with_capacity(rows as usize);
         if self.uniform_spacing {
-            // Every tile gets an equal share, with the remainder going to the
-            // last column or row (H.265 6.5.1 equation 6-1).
-            let w = pic_width_in_ctbs / cols;
-            let h = pic_height_in_ctbs / rows;
-            for i in 0..cols {
-                widths.push(if i + 1 == cols { pic_width_in_ctbs - w * (cols - 1) } else { w });
-            }
-            for i in 0..rows {
-                heights.push(if i + 1 == rows { pic_height_in_ctbs - h * (rows - 1) } else { h });
-            }
+            // The boundaries, not the sizes, are spaced evenly, so a remainder
+            // spreads over the tiles (H.265 6.5.1, equations 6-3 and 6-4).
+            let share = |size: u32, n: u32, i: u32| (i + 1) * size / n - i * size / n;
+            widths.extend((0..cols).map(|i| share(pic_width_in_ctbs, cols, i)));
+            heights.extend((0..rows).map(|i| share(pic_height_in_ctbs, rows, i)));
         } else {
             let mut used_w = 0u32;
             for &w in self.column_widths.iter().take(cols as usize - 1) {
@@ -1259,6 +1435,19 @@ mod tests {
 
     /// Uniform spacing gives the remainder to the last column and row
     /// (H.265 6.5.1). A 10x8 CTB picture split 2x2 is 5+5 by 4+4.
+    #[test]
+    fn uniform_tile_boundaries_are_spaced_evenly() {
+        let pps = Pps {
+            tiles_enabled: true,
+            uniform_spacing: true,
+            num_tile_columns: 4,
+            num_tile_rows: 3,
+            ..Pps::default()
+        };
+        // 30 * i / 4 is 0, 7, 15, 22, 30 and 17 * i / 3 is 0, 5, 11, 17.
+        assert_eq!(pps.tile_layout(30, 17), (vec![7, 8, 7, 8], vec![5, 6, 6]));
+    }
+
     #[test]
     fn uniform_tiles_absorb_the_remainder() {
         let mut pps = Pps::default();

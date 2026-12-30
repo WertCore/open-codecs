@@ -1,92 +1,156 @@
-//! Per-macroblock metadata retained for prediction availability,
-//! motion-vector prediction and deblocking.
+//! Macroblock state that outlives the macroblock.
+//!
+//! [`MbInfo`] is what deblocking and the entropy coder's context selection
+//! ask about a neighbour, [`Motion`] what motion prediction, deblocking and
+//! the direct modes of later pictures need. What only the next macroblocks
+//! to the right and below need is in [`EdgeCtx`], one per column and one for
+//! the left neighbour.
+//!
+//! 4x4 block arrays are raster order inside the macroblock
+//! (index = y4 * 4 + x4); 8x8 arrays are raster order of the four
+//! 8x8 quadrants.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MbKind {
-    Intra,
-    Inter,
-    Skip,
+/// Bits of [`MbInfo::flags`].
+pub mod flag {
+    pub const INTRA: u16 = 1;
+    pub const PCM: u16 = 2;
+    /// P_Skip or B_Skip.
+    pub const SKIP: u16 = 4;
+    pub const INTRA16: u16 = 8;
+    /// Intra_4x4 or Intra_8x8 (mb_type I_NxN).
+    pub const INTRA_NXN: u16 = 16;
+    /// B_Skip or B_Direct_16x16.
+    pub const DIRECT16: u16 = 32;
+    pub const TRANSFORM8: u16 = 64;
+    /// Set in every decoded macroblock, so that the flags of an unavailable
+    /// neighbour are 0.
+    pub const AVAILABLE: u16 = 128;
+    /// The whole macroblock has one motion.
+    pub const UNIFORM: u16 = 256;
+    /// No motion changes inside an 8x8 quadrant.
+    pub const WHOLE_8X8: u16 = 512;
 }
 
-/// Motion parameters of one 4x4 cell (shared by every cell of a partition).
 #[derive(Debug, Clone, Copy)]
-pub struct CellMotion {
-    pub mv0: [i32; 2],
-    pub mv1: [i32; 2],
-    pub ref0: i8,
-    pub ref1: i8,
-    pub used0: bool,
-    pub used1: bool,
-}
-
-impl Default for CellMotion {
-    fn default() -> Self {
-        CellMotion { mv0: [0, 0], mv1: [0, 0], ref0: -1, ref1: -1, used0: false, used1: false }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub struct MbInfo {
-    pub decoded: bool,
-    pub slice_id: u32,
-    pub kind: MbKind,
-    pub skip: bool,
-    pub intra: bool,
-    /// Luma 4x4 intra modes per 4x4 cell (raster within the MB), NxN only.
-    pub intra4_mode: [u8; 16],
-    /// Intra_16x16 luma prediction mode (0..3).
-    pub intra16_mode: u8,
-    pub intra16_luma_cbp: bool,
-    pub intra16_chroma_cbp: u8,
-    /// Chroma intra prediction mode (0..3) for the MB.
-    pub chroma_intra_mode: u8,
-    pub qp: i32,
-    /// Coded-block-pattern luma: bit per 4x4 block in raster order.
-    pub cbp_luma: [bool; 16],
-    /// Coded-block-pattern chroma idc: 0 none, 1 DC only, 2 AC+DC.
-    pub cbp_chroma: u8,
-    pub transform_8x8: bool,
-    /// Transform unit id per 4x4 cell (incremented per coded 8x8/4x4 TU).
-    pub tu_id: [u32; 16],
-    /// Any non-zero coefficient in the cell's luma block.
-    pub coeff_luma: [bool; 16],
-    /// Any non-zero coefficient in the chroma block covering the cell.
-    pub coeff_chroma: [bool; 16],
-    pub motion: [CellMotion; 16],
-    /// Partition size code for deblocking neighbours:
-    /// 0 = 16x16, 1 = 16x8, 2 = 8x16, 3 = NxN (sub-partitions), 4 = intra16, 5 = intraNxN
-    pub part_mode: u8,
+    /// Slice number inside the picture; `u32::MAX` while not decoded.
+    pub slice: u32,
+    pub flags: u16,
+    /// Blocks with a non-zero luma coefficient, one bit per 4x4 block (all
+    /// four of an 8x8 transform), for the deblocking bS = 2 test.
+    pub nonzero: u16,
+    /// coded_block_pattern: luma bits 0..3, chroma in bits 4..5. All set
+    /// for I_PCM, which is how context selection treats it.
+    pub cbp: u8,
+    /// QPY (0 for I_PCM) and QPC for Cb / Cr.
+    pub qp: i8,
+    pub qpc: [i8; 2],
+    pub chroma_pred_mode: u8,
+    /// CABAC coded_block_flag of the DC blocks: bit 0 luma, 1 Cb, 2 Cr.
+    pub cbf_dc: u8,
 }
 
-impl Default for MbInfo {
-    fn default() -> Self {
-        MbInfo {
-            decoded: false,
-            slice_id: u32::MAX,
-            kind: MbKind::Intra,
-            skip: false,
-            intra: true,
-            intra4_mode: [2; 16],
-            intra16_mode: 0,
-            intra16_luma_cbp: false,
-            intra16_chroma_cbp: 0,
-            chroma_intra_mode: 0,
-            qp: 26,
-            cbp_luma: [false; 16],
-            cbp_chroma: 0,
-            transform_8x8: false,
-            tu_id: [0; 16],
-            coeff_luma: [false; 16],
-            coeff_chroma: [false; 16],
-            motion: [CellMotion::default(); 16],
-            part_mode: 5,
-        }
+impl MbInfo {
+    pub const NONE: MbInfo = MbInfo {
+        slice: u32::MAX,
+        flags: 0,
+        nonzero: 0,
+        cbp: 0,
+        qp: 0,
+        qpc: [0; 2],
+        chroma_pred_mode: 0,
+        cbf_dc: 0,
+    };
+
+    #[inline]
+    pub fn decoded(&self) -> bool {
+        self.slice != u32::MAX
+    }
+
+    #[inline]
+    pub fn is(&self, flags: u16) -> bool {
+        self.flags & flags != 0
     }
 }
 
-pub const PART_16X16: u8 = 0;
-pub const PART_16X8: u8 = 1;
-pub const PART_8X16: u8 = 2;
-pub const PART_NXN: u8 = 3;
-pub const PART_INTRA16: u8 = 4;
-pub const PART_INTRA_NXN: u8 = 5;
+/// A motion vector in quarter samples: horizontal, vertical.
+pub type Mv = [i16; 2];
+
+/// Motion of one macroblock. Vectors of an unused list are zero.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct Motion {
+    pub mv: [[Mv; 16]; 2],
+    /// refIdxLX per 8x8 (-1 when list X is not used, as in intra
+    /// macroblocks).
+    pub ref_idx: [[i8; 4]; 2],
+    /// Identity of the referenced picture per 8x8 and list.
+    pub ref_pic: [[u8; 4]; 2],
+}
+
+/// [`Motion::ref_pic`] of an unused list.
+pub const NO_PIC: u8 = u8::MAX;
+
+impl Motion {
+    pub const INTRA: Motion = Motion {
+        mv: [[[0; 2]; 16]; 2],
+        ref_idx: [[-1; 4]; 2],
+        ref_pic: [[NO_PIC; 4]; 2],
+    };
+
+    #[inline]
+    pub fn is_intra(&self) -> bool {
+        self.ref_idx[0][0] < 0 && self.ref_idx[1][0] < 0
+    }
+}
+
+/// The side of a macroblock facing the next one: its bottom blocks from left
+/// to right, or its right ones from top to bottom.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeCtx {
+    /// Luma TotalCoeff (CAVLC) or coded_block_flag (CABAC) per 4x4 block.
+    pub nz: [u8; 4],
+    /// The same for chroma AC, per component.
+    pub nz_c: [[u8; 2]; 2],
+    /// Intra4x4PredMode; 2 where another prediction applies.
+    pub modes: [i8; 4],
+    /// CABAC absolute mvd per list (0 where not coded), saturated.
+    pub mvd: [[[u8; 2]; 4]; 2],
+    /// CABAC ref_idx condTermFlag per list and 8x8: list used, not direct
+    /// and ref_idx > 0.
+    pub ref_gt0: [[u8; 2]; 2],
+}
+
+impl EdgeCtx {
+    pub const NONE: EdgeCtx = EdgeCtx {
+        nz: [0; 4],
+        nz_c: [[0; 2]; 2],
+        modes: [2; 4],
+        mvd: [[[0; 2]; 4]; 2],
+        ref_gt0: [[0; 2]; 2],
+    };
+}
+
+/// 8x8 quadrant (raster) containing 4x4 block `b4` (raster).
+#[inline]
+pub fn quad_of(b4: usize) -> usize {
+    (b4 / 8) * 2 + (b4 % 4) / 2
+}
+
+/// Raster 4x4 index of z-order (luma4x4BlkIdx) block `z`. The mapping is
+/// its own inverse.
+pub const ZORDER_TO_RASTER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zorder_is_an_involution() {
+        for z in 0..16 {
+            assert_eq!(ZORDER_TO_RASTER[ZORDER_TO_RASTER[z]], z);
+        }
+        assert_eq!(quad_of(ZORDER_TO_RASTER[7]), 1);
+        assert_eq!(quad_of(ZORDER_TO_RASTER[11]), 2);
+    }
+}

@@ -1,15 +1,22 @@
-//! Slice header parsing, picture order counts, the decoded picture
-//! buffer and reference list construction (H.264 7.3.3, 8.2, 8.4.3,
-//! 8.4.4). Macroblock reconstruction lives in [`crate::mb`].
+//! Slice header parsing (7.3.3), picture order count (8.2.1), the
+//! decoded picture buffer with reference marking (8.2.5), reference
+//! picture list initialisation and modification (8.2.4), and output
+//! ordering. Macroblock decoding lives in [`crate::slice`].
 
-use std::sync::Arc;
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
 use crate::error::{Error, Result};
-use crate::mbinfo::MbInfo;
+use crate::frame::{PictureDecoder, Scratch, SliceJob};
+use crate::mbinfo::NO_PIC;
 use crate::nal::{self, NalHeader};
 use crate::param::{ParamSets, Pps, Sps};
 use crate::picture::Picture;
+use crate::shared::{FrameDesc, FrameWriter, Pool, SharedPicture};
+use crate::slice::{slice_qp, RefPic, SliceInfo};
 
 /// One weighted-prediction entry for a reference index.
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,84 +87,128 @@ pub struct SliceHeader {
     pub data_bit_pos: usize,
 }
 
+/// abs_diff_pic_num_minus1 (7.4.3.1) or difference_of_pic_nums_minus1
+/// (7.4.3.3): differences between picture numbers of frames, so below
+/// MaxPicNum = MaxFrameNum.
+fn pic_num_diff_minus1(r: &mut BitReader, max_frame_num: u32) -> Result<u32> {
+    match r.ue()? {
+        v if v < max_frame_num => Ok(v),
+        _ => Err(Error::Invalid("picture number difference out of range")),
+    }
+}
+
+/// LongTermFrameIdx, or LongTermPicNum, which is the same for frames
+/// (8.2.4.1). There are never more long-term frames than reference frames
+/// (7.4.3.1, 7.4.3.3).
+fn long_term_idx(r: &mut BitReader, max_num_ref_frames: u32) -> Result<u32> {
+    match r.ue()? {
+        v if v < max_num_ref_frames => Ok(v),
+        _ => Err(Error::Invalid("long-term frame index out of range")),
+    }
+}
+
 fn parse_ref_list_modification(
     r: &mut BitReader,
-    slice_type: u32,
-    list: u32,
+    max_frame_num: u32,
+    max_num_ref_frames: u32,
 ) -> Result<(bool, Vec<RefListMod>)> {
-    // Caller decides whether the flag is present at all.
-    let _ = (slice_type, list);
     let flag = r.flag()?;
     let mut mods = Vec::new();
     if flag {
         loop {
             let idc = r.ue()?;
-            let mut m = RefListMod { idc, abs_diff_pic_num_minus1: 0, long_term_pic_num: 0 };
-            // modification_of_pic_nums_idc: 0=subtract abs_diff, 1=add
-            // abs_diff, 2=long_term_pic_num, 3=terminator (7.3.3.1).
+            let mut m = RefListMod {
+                idc,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            };
             match idc {
                 3 => break,
-                0 | 1 => m.abs_diff_pic_num_minus1 = r.ue()?,
-                2 => m.long_term_pic_num = r.ue()?,
+                0 | 1 => m.abs_diff_pic_num_minus1 = pic_num_diff_minus1(r, max_frame_num)?,
+                2 => m.long_term_pic_num = long_term_idx(r, max_num_ref_frames)?,
                 _ => return Err(Error::Invalid("modification_of_pic_nums_idc > 3")),
             }
             mods.push(m);
+            if mods.len() > 64 {
+                return Err(Error::Invalid("too many reference list modifications"));
+            }
         }
     }
     Ok((flag, mods))
 }
 
+/// pred_weight_table() (7.3.3.2). Unflagged entries carry the default
+/// weight 2^denom and offset 0; signalled values are range-checked
+/// (7.4.3.2) so crafted headers cannot overflow later arithmetic.
+#[allow(clippy::type_complexity)]
 fn parse_pred_weight_table(
     r: &mut BitReader,
     sps: &Sps,
     num_l0: usize,
     num_l1: usize,
     is_b: bool,
-) -> Result<(u32, u32, Vec<PredWeight>, Vec<PredWeight>, bool, bool)> {
+) -> Result<(u32, u32, Vec<PredWeight>, Vec<PredWeight>)> {
     let luma_denom = r.ue()?;
-    let chroma_denom = if sps.chroma_format_idc != 0 { r.ue()? } else { 0 };
-    let read_list = |r: &mut BitReader, n: usize| -> Result<(Vec<PredWeight>, bool)> {
+    let chroma_denom = if sps.chroma_format_idc != 0 {
+        r.ue()?
+    } else {
+        0
+    };
+    if luma_denom > 7 || chroma_denom > 7 {
+        return Err(Error::Invalid("log2_weight_denom > 7"));
+    }
+    let bounded = |v: i32| -> Result<i32> {
+        if (-128..=127).contains(&v) {
+            Ok(v)
+        } else {
+            Err(Error::Invalid("prediction weight or offset out of range"))
+        }
+    };
+    let read_list = |r: &mut BitReader, n: usize| -> Result<Vec<PredWeight>> {
         let mut v = Vec::with_capacity(n);
-        let mut any_flag = n > 0;
         for _ in 0..n {
-            let mut w = PredWeight::default();
+            let mut w = PredWeight {
+                luma_weight: 1 << luma_denom,
+                chroma_weight: [1 << chroma_denom; 2],
+                ..Default::default()
+            };
             w.luma_flag = r.flag()?;
             if w.luma_flag {
-                w.luma_weight = r.se()?;
-                w.luma_offset = r.se()?;
+                w.luma_weight = bounded(r.se()?)?;
+                w.luma_offset = bounded(r.se()?)?;
             }
             if sps.chroma_format_idc != 0 {
                 w.chroma_flag = r.flag()?;
                 if w.chroma_flag {
                     for c in 0..2 {
-                        w.chroma_weight[c] = r.se()?;
-                        w.chroma_offset[c] = r.se()?;
+                        w.chroma_weight[c] = bounded(r.se()?)?;
+                        w.chroma_offset[c] = bounded(r.se()?)?;
                     }
                 }
             }
-            if !w.luma_flag && !w.chroma_flag {
-                any_flag = false;
-            }
             v.push(w);
         }
-        Ok((v, any_flag || n == 0 && false))
+        Ok(v)
     };
-    let (l0, has0) = read_list(r, num_l0)?;
-    let (l1, has1) = if is_b { read_list(r, num_l1)? } else { (Vec::new(), false) };
-    // has_* means "a table is present (possibly all-default entries)".
-    Ok((luma_denom, chroma_denom, l0, l1, has0 || num_l0 > 0, has1 || num_l1 > 0))
+    let l0 = read_list(r, num_l0)?;
+    let l1 = if is_b {
+        read_list(r, num_l1)?
+    } else {
+        Vec::new()
+    };
+    Ok((luma_denom, chroma_denom, l0, l1))
 }
 
+/// Parse the header at the start of `rbsp`, the payload of a slice NAL unit.
 pub fn parse_slice_header(
-    nal: &[u8],
+    rbsp: &[u8],
     header: NalHeader,
     params: &ParamSets,
-) -> Result<(SliceHeader, Sps, Pps)> {
-    if nal.len() < 2 {
+) -> Result<(SliceHeader, Arc<Sps>, Arc<Pps>)> {
+    if rbsp.is_empty() {
         return Err(Error::Invalid("slice NAL too short"));
     }
-    let rbsp = ebsp_to_rbsp(&nal[1..]);
-    let mut r = BitReader::new(&rbsp);
+    let mut r = BitReader::new(rbsp);
     let first_mb = r.ue()?;
     let slice_type_raw = r.ue()?;
     if slice_type_raw > 9 {
@@ -179,31 +230,22 @@ pub fn parse_slice_header(
     }
     let slice_type = slice_type_raw % 5;
     if slice_type == 3 || slice_type == 4 {
-        // SP/SI slices carry extra header fields; rejected by name for now.
-        return Err(Error::Unsupported(match slice_type {
-            3 => "SP slices",
-            _ => "SI slices",
+        return Err(Error::Unsupported(if slice_type == 3 {
+            "SP slices"
+        } else {
+            "SI slices"
         }));
     }
-    if sps.pic_order_cnt_type == 1 {
-        return Err(Error::Unsupported("pic_order_cnt_type=1"));
-    }
-    if !sps.frame_mbs_only_flag {
-        return Err(Error::Unsupported("field pictures / interlaced slices"));
-    }
     let is_idr = header.nal_unit_type == nal::NAL_SLICE_IDR;
-    let _colour_plane = if sps.separate_colour_plane_flag {
-        r.u(2)?
-    } else {
-        0
-    };
     let frame_num = r.u(sps.log2_max_frame_num_minus4 + 4)?;
-    let mut field_pic_flag = false;
-    let mut bottom_field_flag = false;
     if !sps.frame_mbs_only_flag {
-        field_pic_flag = r.flag()?;
-        if field_pic_flag {
-            bottom_field_flag = r.flag()?;
+        if r.flag()? {
+            return Err(Error::Unsupported("field pictures (field_pic_flag=1)"));
+        }
+        if sps.mb_adaptive_frame_field_flag {
+            return Err(Error::Unsupported(
+                "MBAFF frames (mb_adaptive_frame_field_flag=1)",
+            ));
         }
     }
     let mut idr_pic_id = 0u32;
@@ -212,19 +254,25 @@ pub fn parse_slice_header(
     }
     let mut poc_lsb = 0u32;
     let mut delta_bottom = 0i32;
+    let mut delta_poc = [0i32; 2];
     if sps.pic_order_cnt_type == 0 {
         poc_lsb = r.u(sps.log2_max_pic_order_cnt_lsb_minus4 + 4)?;
-        if pps.bottom_field_pic_order_in_frame_present_flag && !field_pic_flag {
+        if pps.bottom_field_pic_order_in_frame_present_flag {
             delta_bottom = r.se()?;
         }
-    } else if sps.pic_order_cnt_type == 1 {
-        unreachable!("pic_order_cnt_type=1 rejected above")
+    } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero_flag {
+        delta_poc[0] = r.se()?;
+        if pps.bottom_field_pic_order_in_frame_present_flag {
+            delta_poc[1] = r.se()?;
+        }
     }
     let mut redundant = 0u32;
     if pps.redundant_pic_cnt_present_flag {
         redundant = r.ue()?;
         if redundant != 0 {
-            return Err(Error::Unsupported("redundant pictures (redundant_pic_cnt != 0)"));
+            return Err(Error::Unsupported(
+                "redundant pictures (redundant_pic_cnt != 0)",
+            ));
         }
     }
     let is_b = slice_type == 1;
@@ -242,39 +290,32 @@ pub fn parse_slice_header(
             }
         }
     }
-    let num_l0 = (num_l0_minus1 as usize + 1).min(32);
-    let num_l1 = (num_l1_minus1 as usize + 1).min(32);
+    if num_l0_minus1 > 31 || num_l1_minus1 > 31 {
+        return Err(Error::Invalid("num_ref_idx_active_minus1 > 31"));
+    }
+    let num_l0 = num_l0_minus1 as usize + 1;
+    let num_l1 = num_l1_minus1 as usize + 1;
     let (mod0_flag, mod_l0) = if slice_type != 2 {
-        parse_ref_list_modification(&mut r, slice_type, 0)?
+        parse_ref_list_modification(&mut r, sps.max_frame_num(), sps.max_num_ref_frames)?
     } else {
         (false, Vec::new())
     };
     let (mod1_flag, mod_l1) = if is_b {
-        parse_ref_list_modification(&mut r, slice_type, 1)?
+        parse_ref_list_modification(&mut r, sps.max_frame_num(), sps.max_num_ref_frames)?
     } else {
         (false, Vec::new())
     };
-    // Weighted prediction tables.
     let mut luma_denom = 0u32;
     let mut chroma_denom = 0u32;
     let mut wl0: Vec<PredWeight> = Vec::new();
     let mut wl1: Vec<PredWeight> = Vec::new();
-    let mut has_wl0 = false;
-    let mut has_wl1 = false;
-    let want_l0 = pps.weighted_pred_flag && is_p;
-    // weighted_bipred_idc: 1 = explicit weighted prediction (table
-    // present); 0 and 2 = implicit (no table). Verified against
-    // libx264 streams (idc=2 B slices carry no pred_weight_table).
-    let want_b = pps.weighted_bipred_idc == 1 && is_b;
-    if want_l0 || want_b {
-        let (ld, cd, a, b, h0, h1) =
-            parse_pred_weight_table(&mut r, &sps, num_l0, num_l1, is_b)?;
+    let want = (pps.weighted_pred_flag && is_p) || (pps.weighted_bipred_idc == 1 && is_b);
+    if want {
+        let (ld, cd, a, b) = parse_pred_weight_table(&mut r, &sps, num_l0, num_l1, is_b)?;
         luma_denom = ld;
         chroma_denom = cd;
         wl0 = a;
         wl1 = b;
-        has_wl0 = h0;
-        has_wl1 = h1 && is_b;
     }
     let mut no_output = false;
     let mut lt_ref = false;
@@ -300,18 +341,35 @@ pub fn parse_slice_header(
                         max_long_term_frame_idx_plus1: 0,
                     };
                     match op {
-                        1 => m.diff_of_pic_nums_minus1 = r.ue()?,
-                        2 => m.long_term_pic_num = r.ue()?,
-                        3 => {
-                            m.diff_of_pic_nums_minus1 = r.ue()?;
-                            m.long_term_frame_idx = r.ue()?;
+                        1 => {
+                            m.diff_of_pic_nums_minus1 =
+                                pic_num_diff_minus1(&mut r, sps.max_frame_num())?;
                         }
-                        4 => m.max_long_term_frame_idx_plus1 = r.ue()?,
+                        2 => m.long_term_pic_num = long_term_idx(&mut r, sps.max_num_ref_frames)?,
+                        3 => {
+                            m.diff_of_pic_nums_minus1 =
+                                pic_num_diff_minus1(&mut r, sps.max_frame_num())?;
+                            m.long_term_frame_idx = long_term_idx(&mut r, sps.max_num_ref_frames)?;
+                        }
+                        4 => {
+                            m.max_long_term_frame_idx_plus1 = r.ue()?;
+                            if m.max_long_term_frame_idx_plus1 > sps.max_num_ref_frames {
+                                // 7.4.3.3
+                                return Err(Error::Invalid(
+                                    "max_long_term_frame_idx_plus1 > max_num_ref_frames",
+                                ));
+                            }
+                        }
                         5 => {}
-                        6 => m.long_term_frame_idx = r.ue()?,
+                        6 => m.long_term_frame_idx = long_term_idx(&mut r, sps.max_num_ref_frames)?,
                         _ => return Err(Error::Invalid("memory_management_control_operation > 6")),
                     }
                     mmco.push(m);
+                    if mmco.len() > 66 {
+                        return Err(Error::Invalid(
+                            "too many memory_management_control_operations",
+                        ));
+                    }
                 }
             }
         }
@@ -319,20 +377,26 @@ pub fn parse_slice_header(
     let mut cabac_init_idc = 0u32;
     if pps.entropy_coding_mode_flag && slice_type != 2 {
         cabac_init_idc = r.ue()?;
+        if cabac_init_idc > 2 {
+            return Err(Error::Invalid("cabac_init_idc > 2"));
+        }
     }
     let slice_qp_delta = r.se()?;
-    let pic_qp = 26 + pps.pic_init_qp_minus26 + slice_qp_delta;
-    if !(0..=51).contains(&pic_qp) {
-        return Err(Error::Invalid("SliceQPY out of range"));
-    }
+    slice_qp(&pps, slice_qp_delta)?;
     let mut disable_deblock = 0u32;
     let mut alpha = 0i32;
     let mut beta = 0i32;
     if pps.deblocking_filter_control_present_flag {
         disable_deblock = r.ue()?;
+        if disable_deblock > 2 {
+            return Err(Error::Invalid("disable_deblocking_filter_idc > 2"));
+        }
         if disable_deblock != 1 {
             alpha = r.se()?;
             beta = r.se()?;
+            if !(-6..=6).contains(&alpha) || !(-6..=6).contains(&beta) {
+                return Err(Error::Invalid("deblocking filter offset out of range"));
+            }
         }
     }
     Ok((
@@ -342,12 +406,12 @@ pub fn parse_slice_header(
             slice_type,
             pps_id,
             frame_num,
-            field_pic_flag,
-            bottom_field_flag,
+            field_pic_flag: false,
+            bottom_field_flag: false,
             idr_pic_id,
             pic_order_cnt_lsb: poc_lsb,
             delta_pic_order_cnt_bottom: delta_bottom,
-            delta_pic_order_cnt: [0, delta_bottom],
+            delta_pic_order_cnt: delta_poc,
             redundant_pic_cnt: redundant,
             direct_spatial_mv_pred_flag: direct_spatial,
             num_ref_idx_active_override_flag: num_override,
@@ -359,10 +423,10 @@ pub fn parse_slice_header(
             ref_list_mod_l1: mod_l1,
             luma_log2_weight_denom: luma_denom,
             chroma_log2_weight_denom: chroma_denom,
+            has_pred_weight_l0: !wl0.is_empty(),
+            has_pred_weight_l1: !wl1.is_empty(),
             pred_weight_l0: wl0,
             pred_weight_l1: wl1,
-            has_pred_weight_l0: has_wl0,
-            has_pred_weight_l1: has_wl1,
             no_output_of_prior_pics_flag: no_output,
             long_term_reference_flag: lt_ref,
             adaptive_ref_pic_marking_mode_flag: adaptive,
@@ -379,61 +443,161 @@ pub fn parse_slice_header(
     ))
 }
 
-/// One decoded picture buffer entry.
+/// One decoded picture buffer entry (frames only).
 #[derive(Debug, Clone)]
 pub struct DpbEntry {
-    pub picture: Arc<Picture>,
+    pub picture: Arc<SharedPicture>,
     pub frame_num: u32,
-    pub pic_num: i32,
     pub poc: i32,
-    pub used_for_reference: bool,
-    pub is_long_term: bool,
+    pub short_term: bool,
+    pub long_term: bool,
     pub long_term_frame_idx: u32,
-    pub is_idr: bool,
 }
 
-/// The picture currently being assembled from slices.
-pub struct CurrentPicture {
-    pub picture: Picture,
-    pub sps: Sps,
-    pub pps: Pps,
-    pub frame_num: u32,
-    pub pic_num: i32,
-    pub poc: i32,
-    pub is_idr: bool,
-    pub nal_ref_idc: u8,
-    pub mb_infos: Vec<MbInfo>,
-    pub width_mbs: usize,
-    pub height_mbs: usize,
-    /// Slice index per MB (incremented at each slice start).
-    pub next_slice_id: u32,
-    /// Reference lists computed from the first slice header.
-    pub ref_lists: [Vec<Arc<Picture>>; 2],
-    pub ref_pocs: [Vec<i32>; 2],
-    pub first_slice: SliceHeader,
-    pub rbsp: Vec<u8>,
-    pub tu_counter: u32,
-    /// IDR epoch this picture belongs to (incremented at each IDR).
-    /// POC resets at IDR, so display order is (epoch, poc), never a
-    /// global POC sort across an IDR boundary.
-    pub epoch: u32,
+impl DpbEntry {
+    fn is_ref(&self) -> bool {
+        self.short_term || self.long_term
+    }
+}
+
+/// The picture currently being assembled from slices, as the parsing thread
+/// sees it.
+struct CurrentPicture {
+    frame: Arc<SharedPicture>,
+    work: Work,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+    frame_num: u32,
+    frame_num_offset: i32,
+    poc: i32,
+    poc_msb: i32,
+    top_poc: i32,
+    is_idr: bool,
+    nal_ref_idc: u8,
+    first_slice: SliceHeader,
+    has_mmco5: bool,
+    /// Output epoch (incremented at IDR / MMCO 5): display order is
+    /// (epoch, POC), never a global POC sort.
+    epoch: u32,
+    /// A slice starting at macroblock 0 has been seen.
+    seen_mb0: bool,
+    /// Slices handed over so far.
+    slices: u32,
+}
+
+/// Where the slices of the current picture are decoded.
+enum Work {
+    Here(Box<PictureDecoder>),
+    /// On a decoding thread, which takes them from this queue. A slice may
+    /// be the error that made it undecodable.
+    Thread(mpsc::SyncSender<Result<SliceJob>>),
+}
+
+impl Work {
+    fn slice(&mut self, job: Result<SliceJob>) {
+        match self {
+            Work::Here(picture) => picture.run_slice(job),
+            // Sending fails only if the decoding thread panicked, which is
+            // reported with the picture.
+            Work::Thread(queue) => drop(queue.send(job)),
+        }
+    }
+}
+
+/// A picture for a decoding thread: its frame, its order count and where its
+/// slices come from.
+type PictureJob = (FrameWriter, i32, mpsc::Receiver<Result<SliceJob>>);
+
+/// Threads that each decode one picture at a time. They live as long as the
+/// decoder and keep their buffers from picture to picture.
+#[derive(Default)]
+struct Workers {
+    queue: Option<mpsc::Sender<PictureJob>>,
+    jobs: Option<Arc<Mutex<mpsc::Receiver<PictureJob>>>>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Workers {
+    /// Start decoding a picture. No more than `count` may be unfinished,
+    /// this one included, so that one of the threads takes it.
+    fn start(&mut self, job: PictureJob, count: usize) {
+        if self.queue.is_none() {
+            let (queue, jobs) = mpsc::channel();
+            self.queue = Some(queue);
+            self.jobs = Some(Arc::new(Mutex::new(jobs)));
+        }
+        // Threads leave only by a panic, after which more are started.
+        self.threads.retain(|t| !t.is_finished());
+        while self.threads.len() < count {
+            let jobs = self.jobs.clone().expect("set with the queue");
+            self.threads.push(thread::spawn(move || work(&jobs)));
+        }
+        let queue = self.queue.as_ref().expect("set above");
+        // `jobs` keeps the receiving end alive.
+        let _ = queue.send(job);
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.queue = None;
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Decoding thread body.
+fn work(jobs: &Mutex<mpsc::Receiver<PictureJob>>) {
+    let mut scratch = Scratch::default();
+    loop {
+        // The lock is only held while waiting for a picture, not while
+        // decoding one.
+        let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        let Ok((frame, poc, slices)) = next else {
+            return;
+        };
+        // If this panics the frame's writer reports it, and releases the
+        // threads that wait for rows of this picture.
+        let mut picture = PictureDecoder::new(frame, poc, &mut scratch);
+        for job in slices {
+            picture.run_slice(job);
+        }
+        picture.end(&mut scratch);
+    }
 }
 
 pub struct Decoder {
     pub params: ParamSets,
     dpb: Vec<DpbEntry>,
-    output_buffer: Vec<(u32, Arc<Picture>)>,
+    /// Pictures waiting for their place in output order: (epoch, POC,
+    /// picture).
+    output: Vec<(u32, i32, Arc<SharedPicture>)>,
+    /// Pictures in output order, possibly still being decoded.
+    ready: VecDeque<(i32, Arc<SharedPicture>)>,
+    /// Pictures decoded at once (1 = decode on the calling thread).
+    threads: usize,
+    /// The same, or fewer if they are huge.
+    in_flight: usize,
+    workers: Workers,
+    /// Pictures handed to the workers, oldest first.
+    decoding: VecDeque<Arc<SharedPicture>>,
+    /// Buffers for decoding on the calling thread.
+    scratch: Scratch,
+    pool: Arc<Pool>,
     epoch_counter: u32,
     current: Option<CurrentPicture>,
-    // POC / frame_num wrap state (previous reference picture).
-    prev_ref_frame_num: u32,
-    prev_ref_frame_num_offset: i32,
-    prev_ref_poc_lsb: u32,
+    next_pic_id: u8,
+    // POC state.
     prev_ref_poc_msb: i32,
-    prev_ref_poc: i32,
-    has_prev_ref: bool,
-    max_long_term_frame_idx_plus1: u32,
-    tu_counter: u32,
+    prev_ref_poc_lsb: i32,
+    prev_frame_num: u32,
+    prev_frame_num_offset: i32,
+    /// PrevRefFrameNum (7.4.3): frame_num of the last reference picture,
+    /// or of the last frame inferred for a frame_num gap.
+    prev_ref_frame_num: u32,
+    max_long_term_frame_idx: Option<u32>,
+    reorder_depth: usize,
     debug: bool,
 }
 
@@ -443,453 +607,838 @@ impl Default for Decoder {
     }
 }
 
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // Close the open picture's slice queue: the workers, dropped after
+        // this, finish what they have before they go.
+        self.current = None;
+    }
+}
+
 impl Decoder {
     pub fn new() -> Decoder {
         Decoder {
             params: ParamSets::default(),
             dpb: Vec::new(),
-            output_buffer: Vec::new(),
+            output: Vec::new(),
+            ready: VecDeque::new(),
+            threads: 1,
+            in_flight: 1,
+            workers: Workers::default(),
+            decoding: VecDeque::new(),
+            scratch: Scratch::default(),
+            pool: Arc::default(),
             epoch_counter: 0,
             current: None,
-            prev_ref_frame_num: 0,
-            prev_ref_frame_num_offset: 0,
-            prev_ref_poc_lsb: 0,
+            next_pic_id: 0,
             prev_ref_poc_msb: 0,
-            prev_ref_poc: 0,
-            has_prev_ref: false,
-            max_long_term_frame_idx_plus1: 0,
-            tu_counter: 1,
+            prev_ref_poc_lsb: 0,
+            prev_frame_num: 0,
+            prev_frame_num_offset: 0,
+            prev_ref_frame_num: 0,
+            max_long_term_frame_idx: None,
+            reorder_depth: 16,
             debug: std::env::var_os("OC_AVC_DEBUG").is_some(),
         }
     }
 
-    pub fn next_tu(&mut self) -> u32 {
-        let id = self.tu_counter;
-        self.tu_counter = self.tu_counter.wrapping_add(1).max(1);
-        id
+    /// A decoder that decodes up to `threads` pictures at once (frame
+    /// threading). Parsing, reference marking and output order stay on
+    /// the calling thread; each picture's slice data, reconstruction and
+    /// deblocking run on their own thread, and a picture predicts from a
+    /// reference as soon as the rows it needs are final. The sequence of
+    /// pictures and errors is identical to single-threaded decoding; it
+    /// arrives up to `threads - 1` pictures later.
+    pub fn with_threads(threads: usize) -> Decoder {
+        let mut d = Decoder::new();
+        d.threads = threads.max(1);
+        d
     }
 
-    /// Feed one NAL unit (without start code). Returns a picture emitted
-    /// for display, if any (pictures are normally emitted on flush or at
-    /// the next IDR, when their display position is certain).
+    /// Feed one NAL unit (without start code). Returns a picture that is
+    /// due for display, if any; the rest come from [`Decoder::flush`].
+    ///
+    /// Errors in parameter sets and slice headers, including every
+    /// unsupported feature, are returned at once. An error in the slice
+    /// data costs its picture, and those predicted from the damaged part:
+    /// it is returned when that picture is due for display, in its place.
+    /// Decoding continues after either kind.
     pub fn decode_nal(&mut self, nal: &[u8]) -> Result<Option<Picture>> {
         let header = NalHeader::parse(nal)?;
         match header.nal_unit_type {
             nal::NAL_SPS => {
                 let sps = Sps::parse_nal(nal)?;
-                self.params.sps.insert(sps.sps_id, sps);
+                self.params.sps.insert(sps.sps_id, Arc::new(sps));
                 Ok(None)
             }
             nal::NAL_PPS => {
-                let pps = Pps::parse_nal(nal)?;
-                // Chroma formats other than 4:2:0 / monochrome are handled
-                // by the SPS check at slice time; PPS itself is generic.
-                self.params.pps.insert(pps.pps_id, pps);
+                let pps = Pps::parse_with(nal, Some(&self.params.sps))?;
+                self.params.pps.insert(pps.pps_id, Arc::new(pps));
                 Ok(None)
             }
-            nal::NAL_AUD | nal::NAL_SEI | nal::NAL_SPS_EXT => Ok(None),
+            nal::NAL_AUD | nal::NAL_SEI | nal::NAL_SPS_EXT | 10 | 11 | 12 => {
+                if header.nal_unit_type == nal::NAL_AUD
+                    || header.nal_unit_type == 10
+                    || header.nal_unit_type == 11
+                {
+                    // Access unit boundary: complete the pending picture.
+                    return self.finish_current_picture();
+                }
+                Ok(None)
+            }
             nal::NAL_SLICE | nal::NAL_SLICE_IDR => self.decode_slice(nal, header),
-            other => Err(Error::Unsupported(match other {
-                10 => "end_of_sequence NAL",
-                11 => "end_of_stream NAL",
-                12 => "filler_data NAL",
-                14 => "prefix NAL unit (SVC)",
-                15 => "subset SPS NAL",
-                20..=29 => "partition/runtime reserved NAL",
-                _ => "unknown NAL unit type",
-            })),
+            2..=4 => Err(Error::Unsupported(
+                "slice data partitioning (Extended profile)",
+            )),
+            14 | 15 | 20 => Err(Error::Unsupported("SVC/MVC NAL units")),
+            _ => Ok(None),
         }
     }
 
     fn decode_slice(&mut self, nal: &[u8], header: NalHeader) -> Result<Option<Picture>> {
-        let (sh, sps, pps) = parse_slice_header(nal, header, &self.params)?;
+        let rbsp = ebsp_to_rbsp(nal.get(1..).unwrap_or_default());
+        let (sh, sps, pps) = parse_slice_header(&rbsp, header, &self.params)?;
         if self.debug {
             eprintln!(
-                "slice type={} first_mb={} frame_num={} poc_lsb={} ref={} idr={} qp_delta={} cabac={} data_bit_pos={}",
-                sh.slice_type, sh.first_mb_in_slice, sh.frame_num, sh.pic_order_cnt_lsb,
-                header.nal_ref_idc, header.nal_unit_type == 5, sh.slice_qp_delta, pps.entropy_coding_mode_flag, sh.data_bit_pos
+                "slice type={} first_mb={} frame_num={} poc_lsb={} ref={} idr={} qp_delta={} cabac={}",
+                sh.slice_type, sh.first_mb_in_slice, sh.frame_num, sh.pic_order_cnt_lsb, header.nal_ref_idc, header.nal_unit_type == 5, sh.slice_qp_delta, pps.entropy_coding_mode_flag
             );
         }
-        if sps.chroma_format_idc != 1 && sps.chroma_format_idc != 0 {
+        if sps.chroma_format_idc > 1 {
             return Err(Error::Unsupported(match sps.chroma_format_idc {
                 2 => "chroma_format_idc=2 (4:2:2)",
-                3 => "chroma_format_idc=3 (4:4:4)",
-                _ => "unknown chroma_format_idc",
+                _ => "chroma_format_idc=3 (4:4:4)",
             }));
         }
         if sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
             return Err(Error::Unsupported("bit depth != 8"));
         }
         if sps.qpprime_y_zero_transform_bypass_flag {
-            return Err(Error::Unsupported("qpprime_y_zero_transform_bypass (lossless transform bypass)"));
+            return Err(Error::Unsupported(
+                "qpprime_y_zero_transform_bypass (lossless transform bypass)",
+            ));
+        }
+        if pps.num_slice_groups_minus1 > 0 {
+            return Err(Error::Unsupported(
+                "FMO slice groups (num_slice_groups_minus1 > 0)",
+            ));
         }
         let is_idr = header.nal_unit_type == nal::NAL_SLICE_IDR;
-        let is_new_picture = sh.first_mb_in_slice == 0
-            && match &self.current {
-                None => true,
-                Some(cur) => {
-                    cur.frame_num != sh.frame_num
-                        || cur.is_idr != is_idr
-                        || cur.poc != self.compute_poc(&sps, &sh, header)
-                }
-            };
-        let mut emitted = None;
-        if is_new_picture {
-            if is_idr {
-                emitted = self.finish_current_picture()?;
-                // IDR clears the DPB before its own reference marking.
-                self.dpb.clear();
-                self.prev_ref_frame_num = 0;
-                self.prev_ref_frame_num_offset = 0;
-                self.prev_ref_poc_lsb = 0;
-                self.prev_ref_poc_msb = 0;
-                self.prev_ref_poc = 0;
-                self.has_prev_ref = false;
-                self.max_long_term_frame_idx_plus1 = 0;
-            } else if let Some(pic) = self.finish_current_picture()? {
-                emitted = Some(pic);
+        let new_picture = match &self.current {
+            None => true,
+            Some(cur) => {
+                cur.frame_num != sh.frame_num
+                    || cur.pps.pps_id != sh.pps_id
+                    || cur.is_idr != is_idr
+                    || (cur.nal_ref_idc == 0) != (header.nal_ref_idc == 0)
+                    || (is_idr && cur.first_slice.idr_pic_id != sh.idr_pic_id)
+                    || cur.first_slice.pic_order_cnt_lsb != sh.pic_order_cnt_lsb
+                    || cur.first_slice.delta_pic_order_cnt_bottom != sh.delta_pic_order_cnt_bottom
+                    || cur.first_slice.delta_pic_order_cnt != sh.delta_pic_order_cnt
+                    || sh.first_mb_in_slice == 0 && cur.seen_mb0
             }
-            self.start_picture(sh.clone(), sps, pps, is_idr, header.nal_ref_idc)?;
-        } else if self.current.is_none() {
-            self.start_picture(sh.clone(), sps, pps, is_idr, header.nal_ref_idc)?;
-        }
-        // Re-parse against the current picture SPS/PPS is unnecessary:
-        // parse_slice_header already resolved them.
-        let cur_slice_id = {
-            let cur = self.current.as_mut().expect("current picture");
-            let id = cur.next_slice_id;
-            cur.next_slice_id += 1;
-            id
         };
-        let rbsp = ebsp_to_rbsp(&nal[1..]);
-        self.current.as_mut().expect("current picture").rbsp = rbsp.clone();
-        crate::mb::decode_slice_data(self, &sh, cur_slice_id, &rbsp)?;
-        Ok(emitted)
+        // The picture this slice completes may be due for output or have
+        // failed; either way the slice itself still has to be decoded.
+        let emitted = if new_picture {
+            let emitted = self.finish_current_picture();
+            let (sh, sps, pps) = (sh.clone(), sps.clone(), pps.clone());
+            self.start_picture(sh, sps, pps, is_idr, header.nal_ref_idc);
+            emitted
+        } else {
+            Ok(None)
+        };
+        let job = self.prepare_slice(rbsp, sh, sps, pps);
+        let cur = self.current.as_mut().expect("current picture");
+        cur.slices += job.is_ok() as u32;
+        cur.work.slice(job);
+        emitted
     }
 
-    fn compute_poc(&self, sps: &Sps, sh: &SliceHeader, header: NalHeader) -> i32 {
-        match sps.pic_order_cnt_type {
+    /// Everything the slice needs from the decoder's state: checks against
+    /// the current picture, and the reference picture lists.
+    fn prepare_slice(
+        &mut self,
+        rbsp: Vec<u8>,
+        sh: SliceHeader,
+        sps: Arc<Sps>,
+        pps: Arc<Pps>,
+    ) -> Result<SliceJob> {
+        let cur = self.current.as_mut().expect("current picture");
+        cur.seen_mb0 |= sh.first_mb_in_slice == 0;
+        // Every slice of a picture must describe the same frame geometry;
+        // a parameter set re-sent with different content mid-picture is
+        // rejected rather than decoded against mismatched buffers.
+        if sps.width() != cur.sps.width()
+            || sps.height() != cur.sps.height()
+            || sps.chroma_format_idc != cur.sps.chroma_format_idc
+        {
+            return Err(Error::Invalid(
+                "slice SPS geometry differs from the current picture",
+            ));
+        }
+        if cur.slices as usize >= sps.width_mbs() * sps.frame_height_mbs() {
+            // Every slice holds at least one macroblock.
+            return Err(Error::Invalid("more slices than macroblocks in a picture"));
+        }
+        let slice_num = cur.slices;
+        let refs = self.build_ref_lists(&sh)?;
+        Ok(SliceJob {
+            info: SliceInfo {
+                disable_deblocking_filter_idc: sh.disable_deblocking_filter_idc,
+                filter_offset_a: sh.slice_alpha_c0_offset_div2 * 2,
+                filter_offset_b: sh.slice_beta_offset_div2 * 2,
+            },
+            sh,
+            sps,
+            pps,
+            slice_num,
+            refs,
+            rbsp,
+        })
+    }
+
+    /// Picture order count (8.2.1): (POC, PicOrderCntMsb,
+    /// TopFieldOrderCnt, FrameNumOffset). Computed in 64 bits; a stream
+    /// whose values leave the 32-bit range of 8.2.1 is damaged.
+    fn compute_poc(
+        &self,
+        sps: &Sps,
+        sh: &SliceHeader,
+        is_idr: bool,
+        nal_ref_idc: u8,
+    ) -> Result<(i32, i32, i32, i32)> {
+        let frame_num = sh.frame_num as i64;
+        let frame_num_offset = if is_idr {
+            0
+        } else if self.prev_frame_num > sh.frame_num {
+            self.prev_frame_num_offset as i64 + sps.max_frame_num() as i64
+        } else {
+            self.prev_frame_num_offset as i64
+        };
+        let (top, bottom, msb) = match sps.pic_order_cnt_type {
             0 => {
-                let max_lsb = sps.max_poc_lsb() as i32;
-                let (prev_lsb, prev_msb) = if header.nal_unit_type == nal::NAL_SLICE_IDR || !self.has_prev_ref {
+                let max_lsb = sps.max_poc_lsb() as i64;
+                let (prev_msb, prev_lsb) = if is_idr {
                     (0, 0)
                 } else {
-                    (self.prev_ref_poc_lsb, self.prev_ref_poc_msb)
+                    (self.prev_ref_poc_msb as i64, self.prev_ref_poc_lsb as i64)
                 };
-                let lsb = sh.pic_order_cnt_lsb as i32;
-                let mut msb = prev_msb;
-                if (lsb as i32) < (prev_lsb as i32) && (prev_lsb as i32 - lsb) >= max_lsb / 2 {
-                    msb = prev_msb + max_lsb;
-                } else if (lsb as i32) > (prev_lsb as i32) && (lsb - prev_lsb as i32) > max_lsb / 2 {
-                    msb = prev_msb - max_lsb;
-                }
-                msb + lsb
+                let lsb = sh.pic_order_cnt_lsb as i64;
+                let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
+                    prev_msb + max_lsb
+                } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
+                    prev_msb - max_lsb
+                } else {
+                    prev_msb
+                };
+                let top = msb + lsb;
+                (top, top + sh.delta_pic_order_cnt_bottom as i64, msb)
             }
-            2 => {
-                if header.nal_unit_type == nal::NAL_SLICE_IDR {
+            1 => {
+                // The SPS parser reads exactly this many offsets.
+                let n = sps.offset_for_ref_frame.len() as i64;
+                let mut abs = if n != 0 {
+                    frame_num_offset + frame_num
+                } else {
+                    0
+                };
+                if nal_ref_idc == 0 && abs > 0 {
+                    abs -= 1;
+                }
+                let mut expected = 0i64;
+                if abs > 0 {
+                    let offsets = || sps.offset_for_ref_frame.iter().map(|&o| o as i64);
+                    // Below 2^32 cycles of at most 255 offsets of 32 bits:
+                    // the product may exceed even 64 bits.
+                    let delta_cycle: i64 = offsets().sum();
+                    expected = ((abs - 1) / n).saturating_mul(delta_cycle);
+                    let in_cycle: i64 = offsets().take(((abs - 1) % n) as usize + 1).sum();
+                    expected = expected.saturating_add(in_cycle);
+                }
+                if nal_ref_idc == 0 {
+                    expected = expected.saturating_add(sps.offset_for_non_ref_pic as i64);
+                }
+                let top = expected.saturating_add(sh.delta_pic_order_cnt[0] as i64);
+                let bottom = top
+                    .saturating_add(sps.offset_for_top_to_bottom_field as i64)
+                    .saturating_add(sh.delta_pic_order_cnt[1] as i64);
+                (top, bottom, 0)
+            }
+            _ => {
+                let poc = if is_idr {
                     0
                 } else {
-                    let temp = self.frame_num_offset_for(sh.frame_num, sps.max_frame_num() as i32) + sh.frame_num as i32;
-                    if header.nal_ref_idc != 0 {
-                        2 * temp
-                    } else {
-                        2 * (temp - 1) + sps.offset_for_non_ref_pic
-                    }
-                }
+                    2 * (frame_num_offset + frame_num) - (nal_ref_idc == 0) as i64
+                };
+                (poc, poc, 0)
             }
-            _ => 0,
-        }
-    }
-
-    fn frame_num_offset_for(&self, frame_num: u32, max_frame_num: i32) -> i32 {
-        // Offset to add to frame_num to unwrap it relative to the previous
-        // reference picture (H.264 8.2.5.3-style), using the current
-        // picture's own SPS MaxFrameNum (never an arbitrary stored SPS).
-        if self.has_prev_ref && frame_num < self.prev_ref_frame_num {
-            self.prev_ref_frame_num_offset + max_frame_num
-        } else {
-            self.prev_ref_frame_num_offset
-        }
+        };
+        let narrow = |v: i64| {
+            i32::try_from(v).map_err(|_| Error::Invalid("picture order count out of range"))
+        };
+        let (top, bottom) = (narrow(top)?, narrow(bottom)?);
+        Ok((
+            top.min(bottom),
+            narrow(msb)?,
+            top,
+            narrow(frame_num_offset)?,
+        ))
     }
 
     fn start_picture(
         &mut self,
         sh: SliceHeader,
-        sps: Sps,
-        pps: Pps,
+        sps: Arc<Sps>,
+        pps: Arc<Pps>,
         is_idr: bool,
         nal_ref_idc: u8,
-    ) -> Result<()> {
-        let header = NalHeader { nal_ref_idc, nal_unit_type: if is_idr { 5 } else { 1 } };
-        let poc = self.compute_poc(&sps, &sh, header);
-        // picNum / frameNumOffset for this picture.
-        let max_frame_num = sps.max_frame_num() as i32;
-        let mut frame_num_offset = self.prev_ref_frame_num_offset;
-        if !is_idr && self.has_prev_ref && sh.frame_num < self.prev_ref_frame_num {
-            frame_num_offset = self.prev_ref_frame_num_offset + max_frame_num;
-        }
+    ) {
         if is_idr {
-            frame_num_offset = 0;
+            // IDR: every reference picture becomes unused (8.2.5.1); the
+            // pictures still waiting for output belong to the previous epoch.
+            self.dpb.clear();
+            self.max_long_term_frame_idx = None;
+        } else {
+            self.fill_frame_num_gap(&sps, sh.frame_num);
         }
-        let pic_num = frame_num_offset + sh.frame_num as i32;
-        let (vw, vh) = sps.visible_size();
-        let mut picture = Picture::new(sps.width(), sps.height(), vw, vh, sps.bit_depth_luma, sps.chroma_format_idc);
-        picture.poc = poc;
-        picture.crop_left = sps.crop_left();
-        picture.crop_top = sps.crop_top();
-        let width_mbs = sps.width_mbs();
-        let height_mbs = sps.frame_height_mbs();
-        // Initial reference lists (before modification).
-        let (ref_lists, ref_pocs) = build_ref_lists(&self.dpb, &sh, poc, pic_num, sps.max_frame_num() as i32);
-        let mb_infos = vec![MbInfo::default(); width_mbs * height_mbs];
-        if is_idr {
+        // A picture whose order count is unusable still takes its place in
+        // the decoder's state, but only to report the error.
+        let (order, error) = match self.compute_poc(&sps, &sh, is_idr, nal_ref_idc) {
+            Ok(order) => (order, None),
+            Err(e) => ((0, 0, 0, self.prev_frame_num_offset), Some(e)),
+        };
+        let (poc, msb, top, frame_num_offset) = order;
+        let desc = FrameDesc {
+            id: self.new_pic_id(),
+            ..frame_desc(&sps)
+        };
+        let has_mmco5 = sh.mmco.iter().any(|m| m.op == 5);
+        if is_idr || has_mmco5 {
             self.epoch_counter += 1;
         }
-        let epoch = self.epoch_counter;
+        self.reorder_depth = sps.reorder_depth();
+        // Each picture in flight needs its own buffers, so their number is
+        // bounded like the decoded picture buffer.
+        self.in_flight = self.threads.min(sps.max_dpb_frames()).max(1);
+        // The oldest picture depends only on pictures older still, so
+        // waiting for it always comes to an end. This is done before the
+        // new frame is taken from the pool, as it may free one.
+        let others = if self.threads > 1 {
+            self.in_flight - 1
+        } else {
+            0
+        };
+        while self.decoding.len() > others {
+            if let Some(oldest) = self.decoding.pop_front() {
+                oldest.wait_done();
+            }
+        }
+        let (frame, writer) = SharedPicture::new(desc, &self.pool);
+        let mut work = if self.threads > 1 {
+            // A short bounded queue: when the decoding thread falls behind,
+            // parsing waits instead of buffering slices without limit.
+            let (tx, rx) = mpsc::sync_channel(4);
+            self.workers.start((writer, poc, rx), self.in_flight);
+            self.decoding.push_back(frame.clone());
+            Work::Thread(tx)
+        } else {
+            Work::Here(Box::new(PictureDecoder::new(
+                writer,
+                poc,
+                &mut self.scratch,
+            )))
+        };
+        if let Some(e) = error {
+            work.slice(Err(e));
+        }
         self.current = Some(CurrentPicture {
-            picture,
+            frame,
+            work,
             sps,
             pps,
             frame_num: sh.frame_num,
-            pic_num,
+            frame_num_offset,
             poc,
+            poc_msb: msb,
+            top_poc: top,
             is_idr,
             nal_ref_idc,
-            mb_infos,
-            width_mbs,
-            height_mbs,
-            next_slice_id: 0,
-            ref_lists,
-            ref_pocs,
             first_slice: sh,
-            rbsp: Vec::new(),
-            tu_counter: 1,
-            epoch,
+            has_mmco5,
+            epoch: self.epoch_counter,
+            seen_mb0: false,
+            slices: 0,
         });
-        Ok(())
     }
 
+    /// A number for a new picture that none of the reference pictures has.
+    fn new_pic_id(&mut self) -> u8 {
+        loop {
+            let id = self.next_pic_id;
+            // 255 stands for "no picture". There are far fewer than 255
+            // reference pictures.
+            self.next_pic_id = (id + 1) % NO_PIC;
+            if self.dpb.iter().all(|e| e.picture.id() != id) {
+                return id;
+            }
+        }
+    }
+
+    fn pic_num(&self, e: &DpbEntry, cur_frame_num: u32, max_frame_num: u32) -> i32 {
+        if e.frame_num > cur_frame_num {
+            e.frame_num as i32 - max_frame_num as i32
+        } else {
+            e.frame_num as i32
+        }
+    }
+
+    /// Reference picture lists for a slice (8.2.4).
+    fn build_ref_lists(&self, sh: &SliceHeader) -> Result<[Vec<RefPic>; 2]> {
+        let cur = self.current.as_ref().expect("current picture");
+        if sh.slice_type == 2 {
+            return Ok([Vec::new(), Vec::new()]);
+        }
+        let max_frame_num = cur.sps.max_frame_num();
+        let short: Vec<&DpbEntry> = self.dpb.iter().filter(|e| e.short_term).collect();
+        let mut long: Vec<&DpbEntry> = self.dpb.iter().filter(|e| e.long_term).collect();
+        long.sort_by_key(|e| e.long_term_frame_idx);
+        let mut lists: [Vec<&DpbEntry>; 2] = [Vec::new(), Vec::new()];
+        if sh.slice_type == 0 {
+            let mut s = short.clone();
+            s.sort_by_key(|e| -self.pic_num(e, cur.frame_num, max_frame_num));
+            lists[0] = s.into_iter().chain(long.iter().copied()).collect();
+        } else {
+            let mut before: Vec<&DpbEntry> =
+                short.iter().copied().filter(|e| e.poc < cur.poc).collect();
+            let mut after: Vec<&DpbEntry> =
+                short.iter().copied().filter(|e| e.poc > cur.poc).collect();
+            before.sort_by_key(|e| Reverse(e.poc));
+            after.sort_by_key(|e| e.poc);
+            lists[0] = before
+                .iter()
+                .chain(after.iter())
+                .copied()
+                .chain(long.iter().copied())
+                .collect();
+            lists[1] = after
+                .iter()
+                .chain(before.iter())
+                .copied()
+                .chain(long.iter().copied())
+                .collect();
+            if lists[1].len() > 1
+                && lists[0]
+                    .iter()
+                    .zip(lists[1].iter())
+                    .all(|(a, b)| Arc::ptr_eq(&a.picture, &b.picture))
+                && lists[0].len() == lists[1].len()
+            {
+                lists[1].swap(0, 1);
+            }
+        }
+        let nums = [
+            sh.num_ref_idx_l0_active_minus1 as usize + 1,
+            sh.num_ref_idx_l1_active_minus1 as usize + 1,
+        ];
+        let mods = [&sh.ref_list_mod_l0, &sh.ref_list_mod_l1];
+        let mut out: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
+        let curr_pic_num = cur.frame_num as i32;
+        for list in 0..if sh.slice_type == 1 { 2 } else { 1 } {
+            let n = nums[list];
+            let mut l: Vec<Option<&DpbEntry>> = lists[list].iter().copied().map(Some).collect();
+            l.truncate(n);
+            l.resize(n + 1, None);
+            let mut pred = curr_pic_num;
+            let mut ref_idx = 0usize;
+            for m in mods[list].iter() {
+                let target: Option<&DpbEntry>;
+                let is_target: Box<dyn Fn(&DpbEntry) -> bool>;
+                match m.idc {
+                    0 | 1 => {
+                        let d = m.abs_diff_pic_num_minus1 as i32 + 1;
+                        let max = max_frame_num as i32;
+                        let no_wrap = if m.idc == 0 {
+                            if pred - d < 0 {
+                                pred - d + max
+                            } else {
+                                pred - d
+                            }
+                        } else if pred + d >= max {
+                            pred + d - max
+                        } else {
+                            pred + d
+                        };
+                        pred = no_wrap;
+                        let pn = if no_wrap > curr_pic_num {
+                            no_wrap - max
+                        } else {
+                            no_wrap
+                        };
+                        target = short
+                            .iter()
+                            .copied()
+                            .find(|e| self.pic_num(e, cur.frame_num, max_frame_num) == pn);
+                        let fnum = cur.frame_num;
+                        is_target = Box::new(move |e: &DpbEntry| {
+                            e.short_term && {
+                                let p = if e.frame_num > fnum {
+                                    e.frame_num as i32 - max
+                                } else {
+                                    e.frame_num as i32
+                                };
+                                p == pn
+                            }
+                        });
+                    }
+                    2 => {
+                        let lt = m.long_term_pic_num;
+                        target = long.iter().copied().find(|e| e.long_term_frame_idx == lt);
+                        is_target = Box::new(move |e: &DpbEntry| {
+                            e.long_term && e.long_term_frame_idx == lt
+                        });
+                    }
+                    _ => continue,
+                }
+                let Some(t) = target else {
+                    return Err(Error::Invalid(
+                        "reference list modification names a missing picture",
+                    ));
+                };
+                if ref_idx > n {
+                    break;
+                }
+                for c in (ref_idx + 1..=n).rev() {
+                    l[c] = l[c - 1];
+                }
+                l[ref_idx] = Some(t);
+                ref_idx += 1;
+                let mut nidx = ref_idx;
+                for c in ref_idx..=n {
+                    if let Some(e) = l[c] {
+                        if !is_target(e) {
+                            l[nidx] = Some(e);
+                            nidx += 1;
+                        }
+                    } else {
+                        l[nidx] = None;
+                        nidx += 1;
+                    }
+                }
+                for item in l.iter_mut().take(n + 1).skip(nidx) {
+                    *item = None;
+                }
+            }
+            l.truncate(n);
+            for e in l.into_iter() {
+                match e {
+                    Some(e) => {
+                        let p = e.picture.desc();
+                        if p.width != cur.sps.width()
+                            || p.height != cur.sps.height()
+                            || p.chroma_format_idc != cur.sps.chroma_format_idc
+                        {
+                            return Err(Error::Invalid(
+                                "reference picture geometry differs from the current picture",
+                            ));
+                        }
+                        out[list].push(RefPic {
+                            pic: e.picture.clone(),
+                            poc: e.poc,
+                            long_term: e.long_term,
+                        })
+                    }
+                    None => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Complete the current picture and queue it for output. Returns the
+    /// next picture due, or the error that took its place.
     fn finish_current_picture(&mut self) -> Result<Option<Picture>> {
-        let mut cur = match self.current.take() {
+        let cur = match self.current.take() {
             Some(c) => c,
             None => return Ok(None),
         };
-        // Deblocking + reference marking.
-        crate::deblock::deblock_picture(&mut cur);
-        cur.picture.mb_infos = cur.mb_infos.clone();
-        cur.picture.ref_poc_l0 = cur.ref_pocs[0].clone();
-        cur.picture.ref_poc_l1 = cur.ref_pocs[1].clone();
-        let picture = cur.picture.clone();
-        // Update POC/frame_num wrap state for reference pictures.
         let is_ref = cur.nal_ref_idc != 0;
-        if is_ref {
-            if cur.sps.pic_order_cnt_type == 0 {
-                self.prev_ref_poc_lsb = cur.first_slice.pic_order_cnt_lsb;
-                self.prev_ref_poc_msb = cur.poc - cur.first_slice.pic_order_cnt_lsb as i32;
-            }
-            self.prev_ref_poc = cur.poc;
-            if cur.is_idr {
-                self.prev_ref_frame_num_offset = 0;
-            } else if cur.frame_num < self.prev_ref_frame_num && self.has_prev_ref {
-                self.prev_ref_frame_num_offset += cur.sps.max_frame_num() as i32;
-            }
-            self.prev_ref_frame_num = cur.frame_num;
-            self.has_prev_ref = true;
+        let mut poc = cur.poc;
+        if cur.has_mmco5 {
+            // 8.2.1: after MMCO 5 the picture's order counts are rebased.
+            poc -= cur.poc;
         }
-        // Push to DPB / output buffer.
-        let rc = Arc::new(picture.clone());
-        self.output_buffer.push((cur.epoch, rc.clone()));
+        let rc = cur.frame.clone();
+        // POC / frame_num state for the next pictures (8.2.1).
+        self.prev_frame_num = if cur.has_mmco5 { 0 } else { cur.frame_num };
+        self.prev_frame_num_offset = if cur.has_mmco5 {
+            0
+        } else {
+            cur.frame_num_offset
+        };
         if is_ref {
-            self.apply_ref_marking(&cur)?;
-            // (Releasing the Rc above was only to keep borrows simple; the
-            // entry stores its own clone.)
-            let entry = DpbEntry {
-                picture: rc,
-                frame_num: cur.frame_num,
-                pic_num: cur.pic_num,
-                poc: cur.poc,
-                used_for_reference: true,
-                is_long_term: false,
-                long_term_frame_idx: 0,
-                is_idr: cur.is_idr,
-            };
-            self.dpb.push(entry);
-            if cur.is_idr {
-                if cur.first_slice.long_term_reference_flag {
-                    let idx = self.dpb.len() - 1;
-                    self.dpb[idx].is_long_term = true;
-                    self.dpb[idx].long_term_frame_idx = 0;
-                    self.max_long_term_frame_idx_plus1 = 1;
-                }
+            self.prev_ref_frame_num = if cur.has_mmco5 { 0 } else { cur.frame_num };
+            if cur.has_mmco5 {
+                self.prev_ref_poc_msb = 0;
+                self.prev_ref_poc_lsb = cur.top_poc.saturating_sub(cur.poc);
+            } else {
+                self.prev_ref_poc_msb = cur.poc_msb;
+                self.prev_ref_poc_lsb = cur.first_slice.pic_order_cnt_lsb as i32;
             }
-            self.apply_mmco(&cur);
-            // Sliding-window marking applies only when the picture
-            // carries no adaptive reference-picture marking (8.4.3.2).
-            if !cur.first_slice.adaptive_ref_pic_marking_mode_flag {
-                self.sliding_window(&cur.sps);
-            }
+            self.mark_references(&cur, rc.clone(), poc);
         }
-        // Emit the oldest displayed picture when an IDR starts a new CRA-like
-        // boundary: callers flush at stream end; here we return the picture
-        // if the buffer holds a completed pre-IDR picture and this call is
-        // the IDR boundary handled by decode_slice (emitted there). For the
-        // general finish path we return None and rely on flush().
-        let _ = &picture;
-        Ok(None)
+        match cur.work {
+            Work::Here(picture) => picture.end(&mut self.scratch),
+            // Closing the queue tells the decoding thread to finish.
+            Work::Thread(queue) => drop(queue),
+        }
+        self.output.push((cur.epoch, poc, rc));
+        self.bump(self.reorder_depth);
+        self.next_ready(self.in_flight - 1)
     }
 
-    fn apply_ref_marking(&mut self, cur: &CurrentPicture) -> Result<()> {
+    /// Reference picture marking (8.2.5) for the just-decoded picture.
+    fn mark_references(&mut self, cur: &CurrentPicture, pic: Arc<SharedPicture>, poc: i32) {
+        let max_frame_num = cur.sps.max_frame_num();
+        let mut entry = DpbEntry {
+            picture: pic,
+            frame_num: if cur.has_mmco5 { 0 } else { cur.frame_num },
+            poc,
+            short_term: true,
+            long_term: false,
+            long_term_frame_idx: 0,
+        };
         if cur.is_idr {
-            // no_output_of_prior_pics_flag only affects output timing in
-            // the reference decoder model; our output is POC-sorted at
-            // flush, so the pictures already emitted remain correct.
-            return Ok(());
-        }
-        Ok(())
-    }
-
-    fn apply_mmco(&mut self, cur: &CurrentPicture) {
-        if cur.is_idr || !cur.first_slice.adaptive_ref_pic_marking_mode_flag {
+            if cur.first_slice.long_term_reference_flag {
+                entry.short_term = false;
+                entry.long_term = true;
+                self.max_long_term_frame_idx = Some(0);
+            } else {
+                self.max_long_term_frame_idx = None;
+            }
+            self.dpb.push(entry);
             return;
         }
-        // The new picture has not been pushed yet when this runs in
-        // finish_current_picture (it is pushed by the caller after this
-        // returns? No: caller pushes before calling apply_mmco — see
-        // finish_current_picture; the entry exists). Operations 1/2 mark
-        // older pictures unused; 3 converts a short-term picture;
-        // 4 bounds long-term indices; 5 marks everything unused;
-        // 6 marks the current picture long-term (handled by caller flag
-        // in the general path below via first_slice.mmco scan).
-        let cur_pic_num = cur.pic_num;
-        for op in &cur.first_slice.mmco {
-            match op.op {
-                1 => {
-                    let target = cur_pic_num - (op.diff_of_pic_nums_minus1 as i32 + 1);
-                    for e in self.dpb.iter_mut() {
-                        if !e.is_long_term && e.pic_num == target {
-                            e.used_for_reference = false;
+        if cur.first_slice.adaptive_ref_pic_marking_mode_flag {
+            let curr_pic_num = cur.frame_num as i32;
+            for op in &cur.first_slice.mmco {
+                match op.op {
+                    1 | 3 => {
+                        let pn = curr_pic_num - (op.diff_of_pic_nums_minus1 as i32 + 1);
+                        let fnum = cur.frame_num;
+                        if op.op == 3 {
+                            for e in self.dpb.iter_mut() {
+                                if e.long_term && e.long_term_frame_idx == op.long_term_frame_idx {
+                                    e.long_term = false;
+                                }
+                            }
+                        }
+                        for e in self.dpb.iter_mut() {
+                            let p = if e.frame_num > fnum {
+                                e.frame_num as i32 - max_frame_num as i32
+                            } else {
+                                e.frame_num as i32
+                            };
+                            if e.short_term && p == pn {
+                                e.short_term = false;
+                                if op.op == 3 {
+                                    e.long_term = true;
+                                    e.long_term_frame_idx = op.long_term_frame_idx;
+                                }
+                            }
                         }
                     }
-                }
-                2 => {
-                    for e in self.dpb.iter_mut() {
-                        if e.is_long_term && e.long_term_frame_idx == op.long_term_pic_num {
-                            e.used_for_reference = false;
-                            e.is_long_term = false;
+                    2 => {
+                        for e in self.dpb.iter_mut() {
+                            if e.long_term && e.long_term_frame_idx == op.long_term_pic_num {
+                                e.long_term = false;
+                            }
                         }
                     }
-                }
-                3 => {
-                    let target = cur_pic_num - (op.diff_of_pic_nums_minus1 as i32 + 1);
-                    // Demote any existing long-term entry with the target idx.
-                    for e in self.dpb.iter_mut() {
-                        if e.is_long_term && e.long_term_frame_idx == op.long_term_frame_idx {
-                            e.used_for_reference = false;
-                            e.is_long_term = false;
+                    4 => {
+                        self.max_long_term_frame_idx = if op.max_long_term_frame_idx_plus1 == 0 {
+                            None
+                        } else {
+                            Some(op.max_long_term_frame_idx_plus1 - 1)
+                        };
+                        for e in self.dpb.iter_mut() {
+                            if e.long_term
+                                && self
+                                    .max_long_term_frame_idx
+                                    .map(|m| e.long_term_frame_idx > m)
+                                    .unwrap_or(true)
+                            {
+                                e.long_term = false;
+                            }
                         }
                     }
-                    let mut converted = false;
-                    for e in self.dpb.iter_mut() {
-                        if !e.is_long_term && e.pic_num == target {
-                            e.is_long_term = true;
-                            e.long_term_frame_idx = op.long_term_frame_idx;
-                            converted = true;
+                    5 => {
+                        for e in self.dpb.iter_mut() {
+                            e.short_term = false;
+                            e.long_term = false;
                         }
+                        self.max_long_term_frame_idx = None;
                     }
-                    let _ = converted;
-                }
-                4 => {
-                    self.max_long_term_frame_idx_plus1 = op.max_long_term_frame_idx_plus1;
-                    for e in self.dpb.iter_mut() {
-                        if e.is_long_term && e.long_term_frame_idx >= op.max_long_term_frame_idx_plus1 {
-                            e.used_for_reference = false;
-                            e.is_long_term = false;
+                    6 => {
+                        for e in self.dpb.iter_mut() {
+                            if e.long_term && e.long_term_frame_idx == op.long_term_frame_idx {
+                                e.long_term = false;
+                            }
                         }
+                        entry.short_term = false;
+                        entry.long_term = true;
+                        entry.long_term_frame_idx = op.long_term_frame_idx;
                     }
+                    _ => {}
                 }
-                5 => {
-                    for e in self.dpb.iter_mut() {
-                        e.used_for_reference = false;
-                    }
-                }
-                6 => {
-                    for e in self.dpb.iter_mut() {
-                        if e.is_long_term && e.long_term_frame_idx == op.long_term_frame_idx && e.poc != cur.poc {
-                            e.used_for_reference = false;
-                            e.is_long_term = false;
-                        }
-                    }
-                    if let Some(last) = self.dpb.last_mut() {
-                        last.is_long_term = true;
-                        last.long_term_frame_idx = op.long_term_frame_idx;
-                    }
-                }
-                _ => {}
             }
+        }
+        // Sliding window (8.2.5.3) when no adaptive marking was sent. A
+        // conforming stream never overflows after adaptive marking
+        // either; for damaged streams the same eviction (falling back to
+        // the lowest long-term index) keeps the DPB within
+        // max_num_ref_frames instead of growing without bound.
+        self.sliding_window(cur.sps.max_num_ref_frames, max_frame_num, cur.frame_num);
+        self.dpb.retain(|e| e.is_ref());
+        self.dpb.push(entry);
+    }
+
+    /// Make room for one more reference frame (8.2.5.3): evict the
+    /// short-term frame with the smallest FrameNumWrap. A conforming
+    /// stream never needs more; for damaged streams the lowest long-term
+    /// index goes next so the DPB stays within max_num_ref_frames.
+    fn sliding_window(&mut self, max_num_ref_frames: u32, max_frame_num: u32, fnum: u32) {
+        let max_refs = max_num_ref_frames.max(1) as usize;
+        while self.dpb.iter().filter(|e| e.is_ref()).count() >= max_refs {
+            let oldest = self
+                .dpb
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.short_term)
+                .min_by_key(|(_, e)| {
+                    if e.frame_num > fnum {
+                        e.frame_num as i32 - max_frame_num as i32
+                    } else {
+                        e.frame_num as i32
+                    }
+                })
+                .map(|(i, _)| i);
+            match oldest {
+                Some(i) => self.dpb[i].short_term = false,
+                None => match self
+                    .dpb
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.long_term)
+                    .min_by_key(|(_, e)| e.long_term_frame_idx)
+                    .map(|(i, _)| i)
+                {
+                    Some(i) => self.dpb[i].long_term = false,
+                    None => break,
+                },
+            }
+        }
+        self.dpb.retain(|e| e.is_ref());
+    }
+
+    /// Gaps in frame_num (8.2.5.2): every skipped frame_num value is
+    /// inferred as a "non-existing" short-term frame and goes through the
+    /// sliding window, so later sliding-window evictions and PicNum-based
+    /// list modifications and MMCOs address the same frames as the
+    /// encoder's. Non-existing frames are never output and hold no
+    /// samples: a conforming stream never predicts from them, and doing
+    /// so is an error. Streams that do not allow gaps have lost frames;
+    /// they get the same treatment.
+    fn fill_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
+        let max = sps.max_frame_num();
+        // MaxFrameNum changes only at an IDR picture; in a damaged stream
+        // the previous value may be out of the new range.
+        let prev = self.prev_ref_frame_num % max;
+        if frame_num == prev || frame_num == (prev + 1) % max {
+            return;
+        }
+        let gap = (frame_num + max - prev - 1) % max;
+        for k in 0..gap {
+            let unused = (prev + 1 + k) % max;
+            let frame_num_offset = if self.prev_frame_num > unused {
+                self.prev_frame_num_offset.saturating_add(max as i32)
+            } else {
+                self.prev_frame_num_offset
+            };
+            self.sliding_window(sps.max_num_ref_frames, max, unused);
+            let desc = FrameDesc {
+                id: self.new_pic_id(),
+                ..frame_desc(sps)
+            };
+            let picture = Arc::new(SharedPicture::non_existing(desc));
+            // POC of an inferred frame only orders it in B-slice list
+            // initialisation; type 1/2 derive it from frame_num (8.2.1).
+            let poc = match sps.pic_order_cnt_type {
+                2 => frame_num_offset
+                    .saturating_add(unused as i32)
+                    .saturating_mul(2),
+                _ => self.dpb.iter().map(|e| e.poc).max().unwrap_or(0),
+            };
+            self.dpb.push(DpbEntry {
+                picture,
+                frame_num: unused,
+                poc,
+                short_term: true,
+                long_term: false,
+                long_term_frame_idx: 0,
+            });
+            self.prev_frame_num = unused;
+            self.prev_frame_num_offset = frame_num_offset;
+            self.prev_ref_frame_num = unused;
         }
     }
 
-    fn sliding_window(&mut self, sps: &Sps) {
-        let max_refs = sps.max_num_ref_frames as usize;
-        loop {
-            let st_count = self
-                .dpb
-                .iter()
-                .filter(|e| e.used_for_reference && !e.is_long_term)
-                .count();
-            if st_count <= max_refs || max_refs == 0 && st_count == 0 {
-                break;
-            }
-            if max_refs == 0 {
-                break;
-            }
-            // Mark the short-term reference with the smallest picNum unused.
-            let oldest_pic_num = self
-                .dpb
-                .iter()
-                .filter(|e| e.used_for_reference && !e.is_long_term)
-                .map(|e| e.pic_num)
-                .min();
-            match oldest_pic_num {
-                Some(p) => {
-                    for e in self.dpb.iter_mut() {
-                        if e.used_for_reference && !e.is_long_term && e.pic_num == p {
-                            e.used_for_reference = false;
-                        }
-                    }
-                }
-                None => break,
-            }
+    /// Move pictures into output order until at most `keep` remain that
+    /// a later picture may still precede: once more pictures are buffered
+    /// than the stream may reorder, the earliest can go (C.4.5.3).
+    fn bump(&mut self, keep: usize) {
+        while self.output.len() > keep {
+            let first = (0..self.output.len())
+                .min_by_key(|&i| (self.output[i].0, self.output[i].1))
+                .expect("output is not empty");
+            let (_, poc, pic) = self.output.remove(first);
+            self.ready.push_back((poc, pic));
         }
-        // Drop entries that are neither references nor awaiting output.
-        let output_pocs: Vec<i32> = self.output_buffer.iter().map(|(_, p)| p.poc).collect();
-        self.dpb.retain(|e| e.used_for_reference || output_pocs.contains(&e.poc));
     }
 
-    /// Every picture still buffered for reordering, in display (POC) order.
-    pub fn flush(&mut self) -> Vec<Picture> {
+    /// The next picture in output order, if more than `keep` are waiting.
+    /// With frame threading the newest ones are usually still decoding, so
+    /// holding back a few keeps the parsing thread from waiting on them.
+    /// If decoding the picture failed, its error is returned instead.
+    fn next_ready(&mut self, keep: usize) -> Result<Option<Picture>> {
+        if self.ready.len() <= keep {
+            return Ok(None);
+        }
+        let Some((poc, p)) = self.ready.pop_front() else {
+            return Ok(None);
+        };
+        p.wait_done();
+        if let Some(e) = p.take_error() {
+            return Err(e);
+        }
+        Ok(Some(p.picture(poc)))
+    }
+
+    /// End of stream: every picture still buffered, in display order, with
+    /// the error in place of each picture that could not be decoded.
+    pub fn flush(&mut self) -> Vec<Result<Picture>> {
         let mut out = Vec::new();
-        if let Ok(Some(pic)) = self.finish_current_picture() {
-            let _ = pic;
+        out.extend(self.finish_current_picture().transpose());
+        self.bump(0);
+        while let Some(next) = self.next_ready(0).transpose() {
+            out.push(next);
         }
-        let mut pics: Vec<(u32, Arc<Picture>)> = std::mem::take(&mut self.output_buffer);
-        // Display order is decode order across IDR epochs and POC order
-        // inside each epoch; a global POC sort would scramble pictures
-        // across an IDR boundary (POC resets at IDR).
-        pics.sort_by_key(|(epoch, p)| (*epoch, p.poc));
-        for (_, p) in pics.iter() {
-            out.push((**p).clone());
+        while let Some(p) = self.decoding.pop_front() {
+            p.wait_done();
         }
-        self.output_buffer.clear();
         out
     }
 
-    pub fn current_mut(&mut self) -> Option<&mut CurrentPicture> {
-        self.current.as_mut()
-    }
-    pub fn current(&self) -> Option<&CurrentPicture> {
-        self.current.as_ref()
-    }
     pub fn params(&self) -> &ParamSets {
         &self.params
     }
@@ -898,159 +1447,19 @@ impl Decoder {
     }
 }
 
-/// Initial reference picture lists (H.264 8.4.3), before modification.
-pub fn build_ref_lists(
-    dpb: &[DpbEntry],
-    sh: &SliceHeader,
-    cur_poc: i32,
-    cur_pic_num: i32,
-    max_frame_num: i32,
-) -> ([Vec<Arc<Picture>>; 2], [Vec<i32>; 2]) {
-    let is_b = sh.slice_type == 1;
-    let make = |list: u32| -> Vec<DpbEntry> {
-        let mut st_before: Vec<&DpbEntry> = Vec::new();
-        let mut st_after: Vec<&DpbEntry> = Vec::new();
-        let mut lt: Vec<&DpbEntry> = Vec::new();
-        for e in dpb.iter().filter(|e| e.used_for_reference) {
-            if e.is_long_term {
-                lt.push(e);
-            } else {
-                st_before.push(e);
-            }
-        }
-        let _ = &mut st_after;
-        let _ = list;
-        // Short-term first, in the list's preferred POC direction.
-        if is_b && list == 0 {
-            st_before.sort_by_key(|e| -e.poc);
-            // POC > cur pictures belong after POC < cur in list 0? The
-            // initial list for B slices places POC<=cur first (descending),
-            // then POC>cur (ascending). Sorting by poc descending puts
-            // future first, which is wrong; partition instead:
-            let mut before: Vec<&DpbEntry> = st_before.iter().copied().filter(|e| e.poc <= cur_poc).collect();
-            let mut after: Vec<&DpbEntry> = st_before.iter().copied().filter(|e| e.poc > cur_poc).collect();
-            before.sort_by_key(|e| -e.poc);
-            after.sort_by_key(|e| e.poc);
-            before.extend(after);
-            lt.sort_by_key(|e| e.long_term_frame_idx);
-            before.into_iter().cloned().chain(lt.into_iter().cloned()).collect()
-        } else if is_b && list == 1 {
-            let mut before: Vec<&DpbEntry> = st_before.iter().copied().filter(|e| e.poc >= cur_poc).collect();
-            let mut after: Vec<&DpbEntry> = st_before.iter().copied().filter(|e| e.poc < cur_poc).collect();
-            before.sort_by_key(|e| e.poc);
-            after.sort_by_key(|e| -e.poc);
-            before.extend(after);
-            lt.sort_by_key(|e| e.long_term_frame_idx);
-            before.into_iter().cloned().chain(lt.into_iter().cloned()).collect()
-        } else {
-            let mut v: Vec<&DpbEntry> = st_before.clone();
-            v.sort_by_key(|e| -e.pic_num);
-            lt.sort_by_key(|e| e.long_term_frame_idx);
-            v.into_iter().cloned().chain(lt.into_iter().cloned()).collect()
-        }
-    };
-    let entries0 = make(0);
-    let entries1 = if is_b { make(1) } else { Vec::new() };
-
-    // Apply reference list modification (8.4.3.1): picNumPred starts at
-    // CurrPicNum; subtract (idc=0) / add (idc=1) ops move the entry whose
-    // picture number (modulo MaxFrameNum) equals picNumPred to the
-    // current modification index; long-term ops (idc=2) do the same for
-    // the long-term picture with the given index and set picNumPred to
-    // its picNum. DPB picNums are stored unwrapped, so matching is done
-    // modulo MaxFrameNum on both sides. Arithmetic is in i64 so crafted
-    // abs_diff values cannot overflow.
-    let apply_mod = |initial: &[DpbEntry], mods: &[RefListMod], dpb: &[DpbEntry], cur_pic_num: i32, max_frame_num: i32| -> Vec<DpbEntry> {
-        if mods.is_empty() {
-            return initial.to_vec();
-        }
-        let modulo = |v: i64| -> i64 {
-            if max_frame_num > 0 {
-                v.rem_euclid(max_frame_num as i64)
-            } else {
-                v
-            }
-        };
-        let mut list: Vec<DpbEntry> = initial.to_vec();
-        let mut pic_num_pred: i64 = cur_pic_num as i64;
-        for (mod_idx, m) in mods.iter().enumerate() {
-            let found = match m.idc {
-                0 => {
-                    pic_num_pred -= m.abs_diff_pic_num_minus1 as i64 + 1;
-                    let target = modulo(pic_num_pred);
-                    list.iter().position(|e| modulo(e.pic_num as i64) == target)
-                }
-                1 => {
-                    pic_num_pred += m.abs_diff_pic_num_minus1 as i64 + 1;
-                    let target = modulo(pic_num_pred);
-                    list.iter().position(|e| modulo(e.pic_num as i64) == target)
-                }
-                2 => {
-                    match dpb
-                        .iter()
-                        .find(|e| e.is_long_term && e.long_term_frame_idx == m.long_term_pic_num)
-                    {
-                        Some(e) => {
-                            pic_num_pred = e.pic_num as i64;
-                            let pos = list
-                                .iter()
-                                .position(|x| Arc::ptr_eq(&x.picture, &e.picture));
-                            match pos {
-                                Some(pos) => Some(pos),
-                                None => {
-                                    let ins = mod_idx.min(list.len());
-                                    list.insert(ins, e.clone());
-                                    continue;
-                                }
-                            }
-                        }
-                        None => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some(pos) = found {
-                let entry = list.remove(pos);
-                let ins = mod_idx.min(list.len());
-                list.insert(ins, entry);
-            }
-            // No matching entry: leave the list unchanged (conforming
-            // streams always match; crafted ops cannot desync us).
-        }
-        list
-    };
-
-    let num0 = (sh.num_ref_idx_l0_active_minus1 as usize + 1).min(32);
-    let num1 = (sh.num_ref_idx_l1_active_minus1 as usize + 1).min(32);
-    let full0 = apply_mod(&entries0, &sh.ref_list_mod_l0, dpb, cur_pic_num, max_frame_num);
-    let full1 = apply_mod(&entries1, &sh.ref_list_mod_l1, dpb, cur_pic_num, max_frame_num);
-    // pad/truncate to active counts using the DPB order as filler
-    let pad = |mut v: Vec<DpbEntry>, n: usize, dpb: &[DpbEntry]| -> Vec<DpbEntry> {
-        v.truncate(n);
-        if v.len() < n {
-            for e in dpb.iter().filter(|e| e.used_for_reference) {
-                if v.len() >= n {
-                    break;
-                }
-                if !v.iter().any(|x| Arc::ptr_eq(&x.picture, &e.picture)) {
-                    v.push(e.clone());
-                }
-            }
-        }
-        v.truncate(n);
-        v
-    };
-    let l0 = pad(full0, num0, dpb);
-    let l1 = if is_b { pad(full1, num1, dpb) } else { Vec::new() };
-    let pocs0: Vec<i32> = l0.iter().map(|e| e.poc).collect();
-    let pocs1: Vec<i32> = l1.iter().map(|e| e.poc).collect();
-    (
-        [
-            l0.iter().map(|e| e.picture.clone()).collect(),
-            l1.iter().map(|e| e.picture.clone()).collect(),
-        ],
-        [pocs0, pocs1],
-    )
+/// The frame a sequence parameter set describes.
+fn frame_desc(sps: &Sps) -> FrameDesc {
+    let (visible_width, visible_height) = sps.visible_size();
+    FrameDesc {
+        width: sps.width(),
+        height: sps.height(),
+        visible_width,
+        visible_height,
+        crop_left: sps.crop_left(),
+        crop_top: sps.crop_top(),
+        chroma_format_idc: sps.chroma_format_idc,
+        id: 0,
+    }
 }
 
 #[cfg(test)]
@@ -1058,102 +1467,211 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ref_list_modification_moves_entries_to_mod_index() {
-        use std::sync::Arc as StdArc;
-        let mk_pic = |poc: i32| {
-            let mut pic = Picture::new(16, 16, 16, 16, 8, 1);
-            pic.poc = poc;
-            StdArc::new(pic)
+    fn crafted_weight_out_of_range_is_rejected() {
+        // luma_log2_weight_denom 0, chroma 0, one entry with luma flag and
+        // weight 200 (se 200 -> codeNum 399).
+        let mut bits = String::new();
+        let ue = |v: u32, s: &mut String| {
+            let code = v + 1;
+            let len = 32 - code.leading_zeros();
+            for _ in 0..len - 1 {
+                s.push('0');
+            }
+            for i in (0..len).rev() {
+                s.push(if code >> i & 1 == 1 { '1' } else { '0' });
+            }
         };
-        let entry = |pic_num: i32, poc: i32| DpbEntry {
-            picture: mk_pic(poc),
-            frame_num: pic_num as u32,
-            pic_num,
-            poc,
-            used_for_reference: true,
-            is_long_term: false,
-            long_term_frame_idx: 0,
-            is_idr: pic_num == 0,
-        };
-        // DPB: pic0 (IDR, poc 0) and pic1 (poc 10). CurrPicNum = 2.
-        let dpb = vec![entry(0, 0), entry(1, 10)];
-        let mk_header = |ops: &[(u32, u32)]| -> SliceHeader {
-            let mut sh = SliceHeader::default();
-            sh.slice_type = 0; // P
-            sh.num_ref_idx_l0_active_minus1 = 3; // active = 4 (only 2 refs exist)
-            sh.ref_list_mod_l0 = ops
-                .iter()
-                .map(|&(idc, d)| RefListMod {
-                    idc,
-                    abs_diff_pic_num_minus1: d,
-                    long_term_pic_num: 0,
-                })
-                .collect();
-            sh
-        };
-        // No mods: initial descending-picNum order [pic1, pic0].
-        let sh = mk_header(&[]);
-        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
-        assert_eq!(pocs[0], vec![10, 0]);
-        // Ops (subtract 0), (subtract 15): picNumPred 2->1 (move pic1 to
-        // idx0, unchanged), then 1-16 wraps modulo 16 to 1 (move pic1 to
-        // idx1): final [pic0, pic1]. The old insert-at-0 bug kept [1,0].
-        let sh = mk_header(&[(0, 0), (0, 15)]);
-        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
-        assert_eq!(pocs[0], vec![0, 10]);
-        // Full libx264 fade sequence (subtract 0,15,15,0) ends back at
-        // [pic1, pic0] (frame1 first), as the encoder intends.
-        let sh = mk_header(&[(0, 0), (0, 15), (0, 15), (0, 0)]);
-        let (_, pocs) = build_ref_lists(&dpb, &sh, 20, 2, 16);
-        assert_eq!(pocs[0], vec![10, 0]);
+        ue(0, &mut bits);
+        ue(0, &mut bits);
+        bits.push('1');
+        ue(399, &mut bits);
+        ue(0, &mut bits);
+        bits.push('0');
+        let mut bytes = vec![0u8; bits.len().div_ceil(8) + 2];
+        for (i, c) in bits.bytes().enumerate() {
+            if c == b'1' {
+                bytes[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+        let sps = Sps::parse_nal(&[
+            0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
+            0x03, 0x00, 0x28, 0x3c, 0x48, 0x99, 0x20,
+        ])
+        .unwrap();
+        let mut r = BitReader::new(&bytes);
+        assert!(parse_pred_weight_table(&mut r, &sps, 1, 0, false).is_err());
+    }
+
+    fn gap_sps(max_refs: u32) -> Sps {
+        let mut sps = Sps::parse_nal(&[
+            0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
+            0x03, 0x00, 0x28, 0x3c, 0x48, 0x99, 0x20,
+        ])
+        .unwrap();
+        sps.log2_max_frame_num_minus4 = 0; // MaxFrameNum = 16
+        sps.max_num_ref_frames = max_refs;
+        sps.gaps_in_frame_num_value_allowed_flag = true;
+        sps
+    }
+
+    fn ref_frame(frame_num: u32, long_term_idx: Option<u32>) -> DpbEntry {
+        DpbEntry {
+            picture: Arc::new(SharedPicture::non_existing(FrameDesc::default())),
+            frame_num,
+            poc: 2 * frame_num as i32,
+            short_term: long_term_idx.is_none(),
+            long_term: long_term_idx.is_some(),
+            long_term_frame_idx: long_term_idx.unwrap_or(0),
+        }
+    }
+
+    fn short_term_nums(d: &Decoder) -> Vec<u32> {
+        let mut v: Vec<u32> = d
+            .dpb
+            .iter()
+            .filter(|e| e.short_term)
+            .map(|e| e.frame_num)
+            .collect();
+        v.sort();
+        v
     }
 
     #[test]
-    fn poc_lsb_wrap_math() {
-        // Directly exercise compute_poc via a decoder with crafted state.
-        let mut dec = Decoder::new();
-        dec.has_prev_ref = true;
-        dec.prev_ref_poc_lsb = 14;
-        dec.prev_ref_poc_msb = 0;
-        let sps = Sps {
-            profile_idc: 66,
-            level_idc: 30,
-            sps_id: 0,
-            chroma_format_idc: 1,
-            separate_colour_plane_flag: false,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            qpprime_y_zero_transform_bypass_flag: false,
-            log2_max_frame_num_minus4: 0,
-            pic_order_cnt_type: 0,
-            log2_max_pic_order_cnt_lsb_minus4: 0,
-            delta_pic_order_always_zero_flag: false,
-            offset_for_non_ref_pic: 0,
-            offset_for_top_to_bottom_field: 0,
-            num_ref_frames_in_pic_order_cnt_cycle: 0,
-            offset_for_ref_frame: vec![],
-            max_num_ref_frames: 4,
-            gaps_in_frame_num_value_allowed_flag: false,
-            pic_width_in_mbs_minus1: 3,
-            pic_height_in_map_units_minus1: 3,
-            frame_mbs_only_flag: true,
-            mb_adaptive_frame_field_flag: false,
-            direct_8x8_inference_flag: true,
-            frame_cropping_flag: false,
-            frame_crop_left_offset: 0,
-            frame_crop_right_offset: 0,
-            frame_crop_top_offset: 0,
-            frame_crop_bottom_offset: 0,
-            vui_parameters_present_flag: false,
-            seq_scaling_matrix_present_flag: false,
+    fn order_counts_outside_32_bits_are_errors() {
+        // 8.2.1 bounds TopFieldOrderCnt, BottomFieldOrderCnt,
+        // PicOrderCntMsb and FrameNumOffset to 32 bits.
+        let mut sps = gap_sps(1);
+        let mut sh = SliceHeader {
+            frame_num: 3,
+            ..Default::default()
         };
-        let mut sh = SliceHeader::default();
-        sh.pic_order_cnt_lsb = 15;
-        let hdr = NalHeader { nal_ref_idc: 2, nal_unit_type: 1 };
-        // lsb 15, prev 14, max 16: no wrap -> poc 15
-        assert_eq!(dec.compute_poc(&sps, &sh, hdr), 15);
+        let mut d = Decoder::new();
+        // Type 1: absFrameNum 3 over offsets (MAX, MAX) needs 3 * MAX.
+        sps.pic_order_cnt_type = 1;
+        sps.offset_for_ref_frame = vec![1, 2];
+        assert_eq!(d.compute_poc(&sps, &sh, false, 1).unwrap().0, 4);
+        sps.offset_for_ref_frame = vec![i32::MAX; 2];
+        assert!(d.compute_poc(&sps, &sh, false, 1).is_err());
+        // Type 0: the bottom field leaves the range upwards.
+        sps.pic_order_cnt_type = 0;
         sh.pic_order_cnt_lsb = 1;
-        // prev 14, diff 13 >= 8 -> msb wraps to 16 -> poc 17
-        assert_eq!(dec.compute_poc(&sps, &sh, hdr), 17);
+        sh.delta_pic_order_cnt_bottom = i32::MAX - 1;
+        assert!(d.compute_poc(&sps, &sh, true, 1).is_ok());
+        sh.delta_pic_order_cnt_bottom = i32::MAX;
+        assert!(d.compute_poc(&sps, &sh, true, 1).is_err());
+        // Type 2: 2 * ( FrameNumOffset + frame_num ) after endless wraps.
+        sps.pic_order_cnt_type = 2;
+        d.prev_frame_num_offset = i32::MAX - 15;
+        assert!(d.compute_poc(&sps, &sh, false, 1).is_err());
+    }
+
+    /// Exp-Golomb code of `v`, as bits.
+    fn ue_bits(v: u32) -> String {
+        let code = format!("{:b}", v as u64 + 1);
+        "0".repeat(code.len() - 1) + &code
+    }
+
+    fn pack(bits: &str) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(8) + 1];
+        for (i, _) in bits.bytes().enumerate().filter(|(_, b)| *b == b'1') {
+            out[i / 8] |= 0x80 >> (i % 8);
+        }
+        out
+    }
+
+    #[test]
+    fn picture_number_differences_stay_below_max_pic_num() {
+        // 7.4.3.1: abs_diff_pic_num_minus1 is at most MaxPicNum - 1.
+        for (v, ok) in [
+            (15, true),
+            (16, false),
+            (0x7fff_ffff, false),
+            (u32::MAX - 1, false),
+        ] {
+            let bytes = pack(&format!("1{}{}{}", ue_bits(0), ue_bits(v), ue_bits(3)));
+            let mods = parse_ref_list_modification(&mut BitReader::new(&bytes), 16, 4);
+            assert_eq!(mods.is_ok(), ok, "abs_diff_pic_num_minus1 = {v}");
+        }
+    }
+
+    #[test]
+    fn long_term_indices_stay_below_the_number_of_reference_frames() {
+        for (v, ok) in [(0, true), (3, true), (4, false), (u32::MAX - 1, false)] {
+            let bytes = pack(&format!("1{}{}{}", ue_bits(2), ue_bits(v), ue_bits(3)));
+            let mods = parse_ref_list_modification(&mut BitReader::new(&bytes), 16, 4);
+            assert_eq!(mods.is_ok(), ok, "long_term_pic_num = {v}");
+        }
+    }
+
+    #[test]
+    fn frame_num_gap_survives_a_smaller_max_frame_num() {
+        // A damaged stream can switch to an SPS with a smaller MaxFrameNum
+        // without an IDR picture, leaving PrevRefFrameNum above it.
+        let sps = gap_sps(2);
+        let mut d = Decoder::new();
+        d.prev_ref_frame_num = 250;
+        d.fill_frame_num_gap(&sps, 3);
+        assert_eq!(short_term_nums(&d), vec![1, 2]);
+    }
+
+    #[test]
+    fn frame_num_gap_allocates_no_samples() {
+        // Inferred frames only need their geometry: predicting from one
+        // is an error, not a zeroed picture.
+        let sps = gap_sps(4);
+        let mut d = Decoder::new();
+        d.fill_frame_num_gap(&sps, 9);
+        assert_eq!(short_term_nums(&d), vec![5, 6, 7, 8]);
+        for e in &d.dpb {
+            assert_eq!(e.picture.desc().width, sps.width());
+            assert!(e.picture.wait(1, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn frame_num_gap_slides_inferred_frames_past_long_term() {
+        // 8.2.5.2: frame_num jumps 5 -> 9, so frames 6, 7 and 8 are
+        // inferred one by one through the sliding window. The long-term
+        // frame is never evicted while a short-term one remains.
+        let sps = gap_sps(3);
+        let mut d = Decoder::new();
+        d.dpb = vec![
+            ref_frame(3, Some(0)),
+            ref_frame(4, None),
+            ref_frame(5, None),
+        ];
+        d.prev_ref_frame_num = 5;
+        d.prev_frame_num = 5;
+        d.fill_frame_num_gap(&sps, 9);
+        assert_eq!(short_term_nums(&d), vec![7, 8]);
+        assert_eq!(d.dpb.iter().filter(|e| e.long_term).count(), 1);
+        assert_eq!(d.prev_ref_frame_num, 8);
+    }
+
+    #[test]
+    fn frame_num_gap_across_wrap_uses_frame_num_wrap() {
+        // 14 -> 2 with MaxFrameNum 16 infers 15, 0, 1. Eviction order is by
+        // FrameNumWrap (8.2.4.1), so 13 and 14 leave before 15, and
+        // FrameNumOffset advances by MaxFrameNum exactly once.
+        let sps = gap_sps(2);
+        let mut d = Decoder::new();
+        d.dpb = vec![ref_frame(13, None), ref_frame(14, None)];
+        d.prev_ref_frame_num = 14;
+        d.prev_frame_num = 14;
+        d.fill_frame_num_gap(&sps, 2);
+        assert_eq!(short_term_nums(&d), vec![0, 1]);
+        assert_eq!(d.prev_frame_num, 1);
+        assert_eq!(d.prev_frame_num_offset, 16);
+    }
+
+    #[test]
+    fn consecutive_frame_num_infers_nothing() {
+        let sps = gap_sps(2);
+        let mut d = Decoder::new();
+        d.dpb = vec![ref_frame(4, None)];
+        d.prev_ref_frame_num = 4;
+        d.fill_frame_num_gap(&sps, 5);
+        d.fill_frame_num_gap(&sps, 4); // non-reference picture reusing frame_num
+        assert_eq!(short_term_nums(&d), vec![4]);
     }
 }

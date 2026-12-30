@@ -185,11 +185,23 @@ impl Core {
         Ok(frames)
     }
 
+    /// The frames left at the end of the stream. A picture that failed is
+    /// skipped and its error kept, as `feed` failures are.
     fn flush_frames(&mut self) -> Vec<Frame> {
-        self.decoder
-            .as_mut()
-            .map(|decoder| decoder.flush())
-            .unwrap_or_default()
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Vec::new();
+        };
+        let mut frames = Vec::new();
+        for frame in decoder.flush() {
+            match frame {
+                Ok(frame) => frames.push(frame),
+                Err(error) => {
+                    log_line(&format!("decode error: {error}"));
+                    self.last_error = Some(error);
+                }
+            }
+        }
+        frames
     }
 
     fn reset(&mut self) {

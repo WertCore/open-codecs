@@ -77,8 +77,8 @@ impl FrameDecoder for Vp8Decoder {
         Ok(self.pending.pop_front())
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
-        self.pending.drain(..).collect()
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
+        self.pending.drain(..).map(Ok).collect()
     }
 }
 

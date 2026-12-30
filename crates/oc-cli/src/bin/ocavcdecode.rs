@@ -128,7 +128,15 @@ fn main() -> ExitCode {
     } else {
         return fail("input is neither an MP4 file nor an Annex-B H.264 stream");
     }
-    frames.extend(decoder.flush());
+    for frame in decoder.flush() {
+        if frames.len() >= limit {
+            break;
+        }
+        match frame {
+            Ok(frame) => frames.push(frame),
+            Err(error) => return fail(error),
+        }
+    }
     frames.truncate(limit);
 
     let mut out: Vec<u8> = Vec::new();
