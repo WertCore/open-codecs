@@ -37,7 +37,7 @@ impl Codec for Vp9 {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, _: usize) -> Box<dyn FrameDecoder> {
         Box::new(Vp9Decoder {
             state: oc_vp9::DecoderState::new(),
             pending: VecDeque::new(),
@@ -108,11 +108,6 @@ fn frame_of(img: oc_vp9::Decoded) -> Result<Frame, String> {
     let (width, height) = (img.width as usize, img.height as usize);
     let pw = (width + (1 << shift_x) - 1) >> shift_x;
     let ph = (height + (1 << shift_y) - 1) >> shift_y;
-    let plane = |data: Vec<u16>, w: usize, h: usize| Plane {
-        stride: w,
-        height: h,
-        data,
-    };
     let [y, u, v] = img.planes;
     Ok(Frame {
         info: FrameInfo {
@@ -121,9 +116,9 @@ fn frame_of(img: oc_vp9::Decoded) -> Result<Frame, String> {
             bit_depth: img.bit_depth,
             chroma,
         },
-        y: plane(y, width, height),
-        u: Some(plane(u, pw, ph)),
-        v: Some(plane(v, pw, ph)),
+        y: Plane::new(y, width, height),
+        u: Some(Plane::new(u, pw, ph)),
+        v: Some(Plane::new(v, pw, ph)),
     })
 }
 
@@ -152,8 +147,9 @@ mod tests {
         assert_eq!((frame.info.width, frame.info.height), (64, 64));
         assert_eq!(frame.info.bit_depth, 8);
         assert_eq!(frame.info.chroma, Chroma::Yuv420);
-        assert_eq!(frame.y.data.len(), 64 * 64);
-        assert_eq!(frame.u.expect("chroma plane present").data.len(), 32 * 32);
+        let u = frame.u.expect("chroma plane present");
+        assert_eq!((frame.y.width(), frame.y.height()), (64, 64));
+        assert_eq!((u.width(), u.height()), (32, 32));
     }
 
     #[test]
@@ -173,7 +169,7 @@ mod tests {
         let frame = frame_of(img).unwrap();
         assert_eq!(frame.info.chroma, Chroma::Yuv440);
         let u = frame.u.expect("chroma plane present");
-        assert_eq!((u.stride, u.height), (4, 2));
+        assert_eq!((u.width(), u.height()), (4, 2));
     }
 
     #[test]

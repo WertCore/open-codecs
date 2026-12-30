@@ -8,6 +8,8 @@
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 
+use oc_threads::Workers;
+
 use crate::bitreader::{BitReader, Rbsp};
 use crate::cabac::{CabacDecoder, ContextModel};
 use crate::contexts::*;
@@ -25,7 +27,6 @@ use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
 use crate::slice_header::SliceHeader;
-use crate::threads::Workers;
 use crate::transform;
 
 /// part_mode values (H.265 table 7-11).
@@ -379,10 +380,10 @@ impl Decoder {
 
     /// A decoder that works on up to `threads` pictures at the same time.
     ///
-    /// The pictures and errors are the same as with [`Decoder::new`], but they
-    /// come later: an error in slice data is reported when its picture is due
-    /// for output, not when the slice arrives. With one thread everything
-    /// happens on the calling thread, tiles included.
+    /// The pictures are the same as with [`Decoder::new`], but they come later.
+    /// An error in slice data is reported once for its picture, when that is due
+    /// for output, and not for each of its slices as they arrive. With one
+    /// thread everything happens on the calling thread, tiles included.
     pub fn with_threads(threads: usize) -> Decoder {
         let workers = (threads > 1).then(|| Workers::new(threads));
         Decoder { workers, one_thread: threads <= 1, ..Decoder::default() }
@@ -693,7 +694,7 @@ impl Decoder {
         writer: Writer,
     ) -> Work {
         let (sps, pps) = (Arc::clone(sps), Arc::clone(pps));
-        let Some(workers) = &self.workers else {
+        let Some(workers) = &mut self.workers else {
             let tiles = !self.one_thread;
             return Work::Here(PictureDecoder::new(sps, pps, poc, writer, tiles, &mut self.context));
         };
@@ -830,17 +831,9 @@ fn format_of(sps: &Sps) -> Format {
     }
 }
 
-impl DecodedFrame {
-    /// The picture as [`Decoder::decode_nal`] gives it, with 16 bits per
-    /// sample and what is not to be displayed removed.
-    pub fn into_picture(self) -> Picture {
-        take_picture(self.0)
-    }
-}
-
 /// A frame as the caller gets it: its own buffers when nothing refers to it
 /// any more, or else a copy.
-fn take_picture(frame: Arc<Frame>) -> Picture {
+pub(crate) fn take_picture(frame: Arc<Frame>) -> Picture {
     let Format { width, height, bit_depth, chroma_format_idc } = frame.format;
     let (poc, [_, _, visible_width, visible_height]) = (frame.poc, frame.window);
     let [y, u, v] = frame.into_planes();

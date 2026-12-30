@@ -6,6 +6,8 @@
 //! outside that scope are rejected with named unsupported errors
 //! which this adapter surfaces verbatim.
 
+use std::sync::Arc;
+
 use oc_bitstream::nal::{split_annex_b, split_sample, starts_annex_b};
 use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
 use oc_vvc::nal::{NAL_PPS, NAL_SPS, NAL_VPS};
@@ -34,7 +36,7 @@ impl Codec for Vvc {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, _: usize) -> Box<dyn FrameDecoder> {
         Box::new(VvcDecoder {
             decoder: Decoder::new(),
         })
@@ -91,17 +93,14 @@ struct VvcDecoder {
 fn frame_from_picture(pic: oc_vvc::Picture) -> Frame {
     let chroma = Chroma::from_idc(pic.chroma_format_idc);
     let make_plane = |idx: usize| -> Option<Plane> {
-        pic.planes.get(idx).map(|(w, h, data)| Plane {
-            stride: *w as usize,
-            height: *h as usize,
-            data: data.clone(),
-        })
+        let (stride, _, data) = pic.planes.get(idx)?;
+        let (sub_w, sub_h) = if idx == 0 { (1, 1) } else { chroma.subsampling() };
+        let width = (pic.width as usize).div_ceil(sub_w);
+        let height = (pic.height as usize).div_ceil(sub_h);
+        let window = [0, 0, width, height];
+        Some(Plane::of(Arc::new(data.clone()), 0, *stride as usize, window))
     };
-    let y = make_plane(0).unwrap_or(Plane {
-        stride: 0,
-        height: 0,
-        data: Vec::new(),
-    });
+    let y = make_plane(0).unwrap_or(Plane::new(Vec::<u16>::new(), 0, 0));
     Frame {
         info: FrameInfo {
             width: pic.width as usize,

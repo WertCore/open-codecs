@@ -8,8 +8,10 @@
 //! once, as soon as the picture itself is parsed.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use oc_threads::Progress;
 
 use crate::cdfs::Cdfs;
 use crate::error::{Error, Result};
@@ -108,28 +110,25 @@ pub struct Picture {
     /// Samples of eight bits take a byte each.
     bytes: bool,
     parsed: OnceLock<Parsed>,
-    /// Luma rows that are final. `DONE` once the picture is complete.
-    rows: AtomicUsize,
-    /// Set if decoding stopped early: nothing further will come.
-    failed: AtomicBool,
+    /// Published once `parsed` is there.
+    parsing: Progress,
+    /// Luma rows that are final, and all of them once the picture is complete.
+    progress: Progress,
+    /// Why the picture is not complete.
     error: Mutex<Option<Error>>,
-    changed: Condvar,
     pool: Arc<Pool>,
     /// The picture with film grain, until it is output.
     grained: Mutex<Option<Arc<Picture>>>,
 }
-
-const DONE: usize = usize::MAX;
 
 /// What anything that refers to a picture ends in if that was not decoded.
 pub const INCOMPLETE: Error = Error::Invalid("reference frame was not decoded");
 
 // SAFETY: the pointers in `planes` are all that keeps a picture from being
 // Send and Sync. They own their memory, like the boxes they come from, and are
-// set once. The
-// writer touches rows at or past `rows`, readers only get rows before it, and
-// the counter is stored with Release and loaded with Acquire ordering, so
-// whoever sees the count sees the samples.
+// set once. The writer touches rows at or past the published count and readers
+// only get rows before it. `Progress` promises that whoever sees the count sees
+// the samples.
 unsafe impl Send for Picture {}
 unsafe impl Sync for Picture {}
 
@@ -176,10 +175,9 @@ impl Picture {
             planes,
             bytes,
             parsed: OnceLock::new(),
-            rows: AtomicUsize::new(0),
-            failed: AtomicBool::new(false),
+            parsing: Progress::new(),
+            progress: Progress::new(),
             error: Mutex::new(None),
-            changed: Condvar::new(),
             pool: Arc::clone(pool),
             grained: Mutex::new(None),
         }
@@ -218,7 +216,7 @@ impl Picture {
         let height = self.planes[plane].height;
         let end = rows.end.min(height);
         let suby = (plane > 0 && self.color.subsampling_y) as usize;
-        if !self.wait((end << suby).min(self.hdr.frame_height as usize)) {
+        if !self.progress.wait((end << suby).min(self.hdr.frame_height as usize)) {
             return None;
         }
         // SAFETY: rows before the published count are never written again.
@@ -292,39 +290,20 @@ impl Picture {
         Some(())
     }
 
-    /// Waits until the first `rows` luma rows are final. False if they never
-    /// will be.
-    #[inline]
-    fn wait(&self, rows: usize) -> bool {
-        self.rows.load(Ordering::Acquire) >= rows
-            || self.sleep(|| self.rows.load(Ordering::Acquire) >= rows)
-    }
-
-    #[cold]
-    fn sleep(&self, ready: impl Fn() -> bool) -> bool {
-        let mut guard = self.error.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if ready() {
-                return true;
-            }
-            if self.failed.load(Ordering::Acquire) {
-                return false;
-            }
-            guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
+    /// Whether decoding has ended, one way or the other.
+    pub fn is_finished(&self) -> bool {
+        self.progress.is_ended()
     }
 
     /// Waits for what later pictures need for parsing.
     pub fn parsed(&self) -> Result<&Parsed> {
-        if self.parsed.get().is_none() {
-            self.sleep(|| self.parsed.get().is_some());
-        }
+        self.parsing.wait(Progress::ALL);
         self.parsed.get().ok_or(INCOMPLETE)
     }
 
     /// Waits for the end of decoding and returns the error it ended with.
     pub fn finish(&self) -> Result<()> {
-        if self.wait(DONE) {
+        if self.progress.wait(Progress::ALL) {
             return Ok(());
         }
         let error = self.error.lock().unwrap_or_else(|e| e.into_inner());
@@ -399,17 +378,16 @@ impl Writer {
     }
 
     pub fn publish_parsed(&self, parsed: Parsed) {
-        self.notify(|picture| {
-            let _ = picture.parsed.set(parsed);
-        });
+        let _ = self.picture.parsed.set(parsed);
+        self.picture.parsing.publish(Progress::ALL);
     }
 
     /// Makes all luma rows before `rows`, and the chroma rows that go with
     /// them, available to readers.
     pub fn publish(&mut self, rows: usize) {
-        assert!(rows >= self.published && rows != DONE);
+        assert!(rows >= self.published && rows != Progress::ALL);
         self.published = rows;
-        self.notify(|picture| picture.rows.store(rows, Ordering::Release));
+        self.picture.progress.publish(rows);
     }
 
     /// Ends the picture, with the reason if it is not complete.
@@ -418,29 +396,21 @@ impl Writer {
     }
 
     fn end(&mut self, result: Result<()>) {
-        self.published = DONE;
+        self.published = Progress::ALL;
         match result {
-            Ok(()) => self.notify(|picture| picture.rows.store(DONE, Ordering::Release)),
+            Ok(()) => self.picture.progress.publish(Progress::ALL),
             Err(error) => {
                 *self.picture.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-                self.notify(|picture| picture.failed.store(true, Ordering::Release));
             }
         }
-    }
-
-    /// Changes the progress under the lock, which keeps a reader from missing
-    /// the wake-up between its check and its sleep.
-    fn notify(&self, change: impl FnOnce(&Picture)) {
-        let guard = self.picture.error.lock().unwrap_or_else(|e| e.into_inner());
-        change(&self.picture);
-        drop(guard);
-        self.picture.changed.notify_all();
+        self.picture.parsing.end();
+        self.picture.progress.end();
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if self.published != DONE {
+        if self.published != Progress::ALL {
             self.end(Err(Error::Invalid("frame was not completed")));
         }
     }

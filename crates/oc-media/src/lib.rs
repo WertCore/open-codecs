@@ -9,6 +9,8 @@
 
 pub mod convert;
 
+use std::sync::Arc;
+
 /// Chroma sampling of decoded frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chroma {
@@ -42,22 +44,137 @@ impl Chroma {
     }
 }
 
-/// One plane of a decoded frame. Samples are always 16-bit wide, whatever the
-/// stream's bit depth, so a codec never has to narrow on the way out.
-#[derive(Clone, Debug)]
+/// Samples as a decoder stores them. Which it is does not say how many bits
+/// they have: some decoders keep eight bits in words, too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Samples<'a> {
+    Bytes(&'a [u8]),
+    Words(&'a [u16]),
+}
+
+impl<'a> Samples<'a> {
+    pub fn len(self) -> usize {
+        match self {
+            Samples::Bytes(samples) => samples.len(),
+            Samples::Words(samples) => samples.len(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Sample `i`.
+    ///
+    /// # Panics
+    /// If there are not that many.
+    pub fn get(self, i: usize) -> u16 {
+        match self {
+            Samples::Bytes(samples) => samples[i].into(),
+            Samples::Words(samples) => samples[i],
+        }
+    }
+
+    fn range(self, range: std::ops::Range<usize>) -> Samples<'a> {
+        match self {
+            Samples::Bytes(samples) => Samples::Bytes(&samples[range]),
+            Samples::Words(samples) => Samples::Words(&samples[range]),
+        }
+    }
+}
+
+/// Where the samples of a picture are.
+///
+/// Decoders implement this for their own pictures, so that a frame can refer
+/// to them instead of taking a copy. What it returns must not change.
+pub trait Buffer: Send + Sync {
+    /// All samples of a component: 0 is luma, 1 Cb and 2 Cr.
+    fn samples(&self, component: usize) -> Samples<'_>;
+}
+
+/// A buffer for one component, whichever is asked for.
+impl Buffer for Vec<u8> {
+    fn samples(&self, _: usize) -> Samples<'_> {
+        Samples::Bytes(self)
+    }
+}
+
+impl Buffer for Vec<u16> {
+    fn samples(&self, _: usize) -> Samples<'_> {
+        Samples::Words(self)
+    }
+}
+
+/// One plane of a decoded frame: the rows to display, in a buffer that may
+/// have more around them. Clones share the buffer.
+#[derive(Clone)]
 pub struct Plane {
-    /// Samples per row in `data`.
-    pub stride: usize,
-    /// Stored rows.
-    pub height: usize,
-    /// Stored samples, at least `stride * height`.
-    pub data: Vec<u16>,
+    buffer: Arc<dyn Buffer>,
+    component: usize,
+    /// Position of the first sample.
+    start: usize,
+    /// Samples from one row to the next.
+    stride: usize,
+    width: usize,
+    height: usize,
 }
 
 impl Plane {
-    pub fn row(&self, y: usize) -> &[u16] {
-        let start = y * self.stride;
-        &self.data[start..start + self.stride]
+    /// A plane with a buffer of its own that holds nothing but its rows.
+    pub fn new(samples: impl Buffer + 'static, width: usize, height: usize) -> Plane {
+        Plane::of(Arc::new(samples), 0, width, [0, 0, width, height])
+    }
+
+    /// The part of a component that starts at column `x` and row `y` and has
+    /// the given width and height, `[x, y, width, height]`. Rows are `stride`
+    /// samples apart in the buffer. What is not in the buffer is cut off.
+    pub fn of(
+        buffer: Arc<dyn Buffer>,
+        component: usize,
+        stride: usize,
+        [x, y, width, height]: [usize; 4],
+    ) -> Plane {
+        let rows = match stride {
+            0 => 0,
+            stride => buffer.samples(component).len() / stride,
+        };
+        let (x, y) = (x.min(stride), y.min(rows));
+        Plane {
+            buffer,
+            component,
+            start: y * stride + x,
+            stride,
+            width: width.min(stride - x),
+            height: height.min(rows - y),
+        }
+    }
+
+    /// Samples in a row.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Rows.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The samples of row `y`.
+    ///
+    /// # Panics
+    /// If there is no such row.
+    pub fn row(&self, y: usize) -> Samples<'_> {
+        assert!(y < self.height, "row {y} of a plane of {}", self.height);
+        let start = self.start + y * self.stride;
+        self.buffer
+            .samples(self.component)
+            .range(start..start + self.width)
+    }
+}
+
+impl std::fmt::Debug for Plane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Plane({}x{})", self.width, self.height)
     }
 }
 
@@ -70,7 +187,8 @@ pub struct FrameInfo {
     pub chroma: Chroma,
 }
 
-/// A decoded picture as planar 16-bit samples.
+/// A decoded picture as planar samples. It may share them with the decoder,
+/// which gets their memory back when the frame and its clones are gone.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub info: FrameInfo,
@@ -87,6 +205,23 @@ impl Frame {
             1 => self.u.as_ref(),
             2 => self.v.as_ref(),
             _ => None,
+        }
+    }
+
+    /// Appends the planes, one after the other and without gaps, as a raw
+    /// video file has them: a byte for each sample of up to eight bits, and
+    /// two bytes, the low one first, for any other.
+    pub fn write_planar(&self, out: &mut Vec<u8>) {
+        let narrow = self.info.bit_depth <= 8;
+        for plane in (0..3).filter_map(|component| self.plane(component)) {
+            for y in 0..plane.height() {
+                match plane.row(y) {
+                    Samples::Bytes(row) if narrow => out.extend_from_slice(row),
+                    Samples::Bytes(row) => out.extend(row.iter().flat_map(|&v| [v, 0])),
+                    Samples::Words(row) if narrow => out.extend(row.iter().map(|&v| v as u8)),
+                    Samples::Words(row) => out.extend(row.iter().flat_map(|v| v.to_le_bytes())),
+                }
+            }
         }
     }
 }
@@ -107,17 +242,31 @@ pub struct Config {
 }
 
 /// One decoder instance for one stream.
+///
+/// Units go in in the order of the stream, pictures come out in the order of
+/// display. The two are not in step: a decoder holds pictures back to reorder
+/// them, and one with several threads also returns while it still works on the
+/// last few. So a unit may return a picture or an error that belongs to an
+/// earlier one.
 pub trait Decoder: Send {
-    /// Feed one NAL unit. Returns the picture it completes, if any, which keeps
-    /// the caller in charge of presentation order (a decoder buffers for
-    /// reordering and a player pulls in display order).
-    fn decode(&mut self, nal: &[u8]) -> Result<Option<Frame>, String>;
+    /// Feed one unit, as [`Codec::split`] returns them, and get the next
+    /// picture that is ready, if any.
+    ///
+    /// An error costs the picture it belongs to and those predicted from it,
+    /// but not the decoder: go on with the next unit.
+    fn decode(&mut self, unit: &[u8]) -> Result<Option<Frame>, String>;
 
-    /// Every picture still buffered for reordering, in display order. A
-    /// decoder that reports errors at output time returns them here in
-    /// place of the pictures they cost, so a caller must not take the end
-    /// of the stream as proof that everything decoded.
+    /// Every picture that is left at the end of the stream, in display order,
+    /// with the errors in place of those that could not be decoded. A caller
+    /// must not take the end of the stream as proof that everything decoded.
     fn flush(&mut self) -> Vec<Result<Frame, String>>;
+}
+
+/// Threads that [`Codec::create`] uses: one per core, but no more than eight.
+/// Each costs the memory of a picture and delays the output by one, and a
+/// picture has only so many rows that the next one need not wait for.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().min(8))
 }
 
 /// Static description of a codec, used by every integration point: the
@@ -147,7 +296,16 @@ pub struct CodecInfo {
 pub trait Codec: Send + Sync {
     fn info(&self) -> &'static CodecInfo;
 
-    fn create(&self) -> Box<dyn Decoder>;
+    /// A decoder for playback, with [`default_threads`].
+    fn create(&self) -> Box<dyn Decoder> {
+        self.create_with_threads(default_threads())
+    }
+
+    /// A decoder that works on up to `threads` pictures at the same time. With
+    /// one, everything happens in [`Decoder::decode`], and no picture is late
+    /// for any reason but reordering. Codecs that cannot use more threads
+    /// ignore the number.
+    fn create_with_threads(&self, threads: usize) -> Box<dyn Decoder>;
 
     /// Parse configuration record or Annex B extradata into parameter sets.
     fn parse_config(&self, extradata: &[u8]) -> Result<Config, String>;
@@ -175,4 +333,49 @@ pub fn fourcc_text(value: u32) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plane_shows_its_part_of_the_buffer() {
+        // Six samples in a row, numbered through, and four rows.
+        let buffer: Arc<dyn Buffer> = Arc::new((0..24u16).collect::<Vec<_>>());
+        let part = |rect| Plane::of(Arc::clone(&buffer), 0, 6, rect);
+        let plane = part([1, 2, 3, 2]);
+        assert_eq!((plane.width(), plane.height()), (3, 2));
+        assert_eq!(plane.row(0), Samples::Words(&[13, 14, 15]));
+        assert_eq!(plane.row(1), Samples::Words(&[19, 20, 21]));
+        // Outside of the buffer there is nothing.
+        let plane = part([4, 3, 9, 9]);
+        assert_eq!((plane.width(), plane.height()), (2, 1));
+        assert_eq!(plane.row(0), Samples::Words(&[22, 23]));
+        let plane = part([7, 5, 1, 1]);
+        assert_eq!((plane.width(), plane.height()), (0, 0));
+        let empty = Plane::of(buffer, 0, 0, [0, 0, 4, 4]);
+        assert_eq!((empty.width(), empty.height()), (0, 0));
+    }
+
+    #[test]
+    fn planar_output_takes_as_many_bytes_as_the_depth_needs() {
+        let frame = |bit_depth, y: Plane| Frame {
+            info: FrameInfo {
+                width: 2,
+                height: 1,
+                bit_depth,
+                chroma: Chroma::Yuv420,
+            },
+            y,
+            u: Some(Plane::new(vec![3u8], 1, 1)),
+            v: Some(Plane::new(vec![4u16], 1, 1)),
+        };
+        let mut out = Vec::new();
+        frame(8, Plane::new(vec![1u16, 2], 2, 1)).write_planar(&mut out);
+        assert_eq!(out, [1, 2, 3, 4]);
+        out.clear();
+        frame(10, Plane::new(vec![0x201u16, 2], 2, 1)).write_planar(&mut out);
+        assert_eq!(out, [1, 2, 2, 0, 3, 0, 4, 0]);
+    }
 }

@@ -17,8 +17,9 @@
 //! Storage goes back to a [`Pool`] when the last user of a frame is gone,
 //! so decoding settles into a fixed set of buffers.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use oc_threads::Progress;
 
 use crate::error::{Error, Result};
 use crate::mbinfo::Motion;
@@ -123,20 +124,15 @@ pub struct SharedPicture {
     pool: Option<Arc<Pool>>,
     /// Published macroblock rows. The samples of a row are final up to
     /// [`FrameDesc::final_lines`], its motion completely.
-    rows: AtomicUsize,
-    /// Fewest rows any waiting thread needs; `usize::MAX` if none waits.
-    wanted: AtomicUsize,
-    /// Decoding has ended, successfully or not.
-    done: AtomicBool,
+    /// It ends when decoding does, successfully or not.
+    progress: Progress,
     error: Mutex<Option<Error>>,
-    lock: Mutex<()>,
-    cv: Condvar,
 }
 
 // SAFETY: the memory behind `planes` and `motion` is written only through
 // the one `FrameWriter`, in rows that are not published, and read by others
-// only in published rows, after an acquire load of the count that the writer
-// released. Everything else is immutable or synchronised.
+// only in published rows, whose contents `Progress` makes visible with their
+// count. Everything else is immutable or synchronised.
 unsafe impl Send for SharedPicture {}
 unsafe impl Sync for SharedPicture {}
 
@@ -152,8 +148,7 @@ impl std::fmt::Debug for SharedPicture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedPicture")
             .field("desc", &self.desc)
-            .field("rows", &self.rows.load(Ordering::Relaxed))
-            .field("done", &self.done.load(Ordering::Relaxed))
+            .field("progress", &self.progress)
             .finish()
     }
 }
@@ -161,18 +156,18 @@ impl std::fmt::Debug for SharedPicture {
 impl SharedPicture {
     fn build(desc: FrameDesc, mut buffers: Buffers, pool: Option<Arc<Pool>>, done: bool) -> Self {
         let [y, u, v] = &mut buffers.planes;
+        let progress = Progress::new();
+        if done {
+            progress.end();
+        }
         SharedPicture {
             planes: [y.as_mut_ptr(), u.as_mut_ptr(), v.as_mut_ptr()],
             motion: buffers.motion.as_mut_ptr(),
             desc,
             buffers,
             pool,
-            rows: AtomicUsize::new(0),
-            wanted: AtomicUsize::new(usize::MAX),
-            done: AtomicBool::new(done),
+            progress,
             error: Mutex::new(None),
-            lock: Mutex::new(()),
-            cv: Condvar::new(),
         }
     }
 
@@ -203,44 +198,12 @@ impl SharedPicture {
     /// Block until `rows` rows are published. Fails if decoding ends first.
     #[inline]
     fn wait_rows(&self, rows: usize) -> Result<()> {
-        if self.rows.load(Ordering::Acquire) >= rows {
+        if self.progress.wait(rows) {
             return Ok(());
         }
-        self.wait_slow(rows)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn wait_slow(&self, rows: usize) -> Result<()> {
-        let mut guard = lock(&self.lock);
-        loop {
-            // Announced before the count is read, and the writer publishes
-            // before it reads the announcement: one of the two sees the
-            // other. This needs one total order, hence SeqCst.
-            self.wanted.fetch_min(rows, Ordering::SeqCst);
-            // `done` is read before the count, which is final once it is
-            // set, so a row missing then never arrives.
-            let done = self.done.load(Ordering::SeqCst);
-            if self.rows.load(Ordering::SeqCst) >= rows {
-                return Ok(());
-            }
-            if done {
-                return Err(Error::Invalid(
-                    "prediction from a picture that is missing or failed to decode",
-                ));
-            }
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Wake the waiting threads if one of them needs no more than `rows`.
-    fn wake(&self, rows: usize) {
-        if self.wanted.load(Ordering::SeqCst) <= rows {
-            let _guard = lock(&self.lock);
-            // Whoever has to wait on announces it again.
-            self.wanted.store(usize::MAX, Ordering::SeqCst);
-            self.cv.notify_all();
-        }
+        Err(Error::Invalid(
+            "prediction from a picture that is missing or failed to decode",
+        ))
     }
 
     /// Block until the first `luma` luma and `chroma` chroma lines (at most
@@ -250,12 +213,14 @@ impl SharedPicture {
         self.wait_rows(self.desc.rows_for(luma, chroma))
     }
 
+    /// Whether decoding has ended, successfully or not.
+    pub fn is_done(&self) -> bool {
+        self.progress.is_ended()
+    }
+
     /// Block until decoding has ended, successfully or not.
     pub fn wait_done(&self) {
-        if !self.done.load(Ordering::Acquire) {
-            // More rows than there are: returns when decoding ends.
-            let _ = self.wait_slow(usize::MAX - 1);
-        }
+        self.progress.wait_ended();
     }
 
     /// Wait for these lines like [`SharedPicture::wait`] and give the final
@@ -269,12 +234,12 @@ impl SharedPicture {
     /// The final lines of the planes Y, Cb and Cr.
     #[inline]
     pub fn planes(&self) -> [PlaneRef<'_>; 3] {
-        let (luma, chroma) = self.desc.final_lines(self.rows.load(Ordering::Acquire));
+        let (luma, chroma) = self.desc.final_lines(self.progress.rows());
         [0, 1, 2].map(|i| {
             let (width, height) = self.desc.plane_size(i);
             let lines = if i == 0 { luma } else { chroma };
-            // SAFETY: these lines were final before the release store that
-            // the acquire load above observed, and are never written again.
+            // SAFETY: these lines were final before their rows were published,
+            // which was seen above, and are never written again.
             // They lie within the plane, which `buffers` keeps alive; a
             // frame without storage never publishes a row, and an empty
             // vector's pointer will do for no lines.
@@ -440,8 +405,7 @@ impl FrameWriter {
         if rows > self.rows {
             self.rows = rows;
             self.rest = Rest::new(&self.frame.desc, rows);
-            self.frame.rows.store(rows, Ordering::SeqCst);
-            self.frame.wake(rows);
+            self.frame.progress.publish(rows);
         }
     }
 
@@ -458,8 +422,7 @@ impl Drop for FrameWriter {
         if std::thread::panicking() {
             *lock(&self.frame.error) = Some(Error::Decode("decoding thread panicked".into()));
         }
-        self.frame.done.store(true, Ordering::SeqCst);
-        self.frame.wake(usize::MAX - 1);
+        self.frame.progress.end();
     }
 }
 

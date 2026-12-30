@@ -205,9 +205,7 @@ fn main() {
         Sink::Raw(BufWriter::new(File::create(&args[2]).expect("create failed")))
     };
 
-    let threads = threads.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
-    });
+    let threads = threads.unwrap_or_else(oc_media::default_threads);
     let mut decoder = Decoder::with_threads(threads);
     let mut written = 0usize;
     let mut complete = true;

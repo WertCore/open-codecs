@@ -12,3 +12,6 @@ oc-fuzz = { path = "../oc-fuzz" }
 [lib]
 name = "oc_avc"
 path = "src/lib.rs"
+
+[dependencies]
+oc-threads = { path = "../oc-threads" }

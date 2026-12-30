@@ -55,7 +55,6 @@ mod symbol;
 mod syntax;
 pub mod tables;
 mod task;
-mod threads;
 /// A transcription of the specification that tests compare with.
 #[cfg(test)]
 mod transform;
