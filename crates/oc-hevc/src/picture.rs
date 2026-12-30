@@ -1,5 +1,8 @@
 //! Picture storage and the per-block metadata a decoder needs.
 
+use crate::frame::{Format, Rows, Strip};
+use crate::simd::Sample;
+
 /// One image plane. Samples are kept in 16 bit words so 8 and 10 bit
 /// streams share the same representation; only the low bits are used.
 #[derive(Clone, Debug)]
@@ -43,30 +46,6 @@ impl Plane {
         let y = y.clamp(0, self.height as isize - 1) as usize;
         self.get(x, y)
     }
-
-    /// Copies the rectangle `[x0, x1) x [y0, y1)` from a plane with the same
-    /// dimensions.  Used to stitch the tiles decoded by worker threads back
-    /// into the picture.
-    pub fn copy_rect_from(&mut self, src: &Plane, x0: usize, y0: usize, x1: usize, y1: usize) {
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        for y in y0..y1 {
-            let base = y * self.width;
-            self.data[base + x0..base + x1].copy_from_slice(&src.data[base + x0..base + x1]);
-        }
-    }
-
-    /// Clears the rectangle `[x0, x1) x [y0, y1)` to zero.
-    pub fn clear_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        for y in y0..y1 {
-            let base = y * self.width;
-            self.data[base + x0..base + x1].fill(0);
-        }
-    }
 }
 
 /// What the loop filters and later pictures need to know about one slice.
@@ -107,7 +86,9 @@ pub const EDGE_PU: u8 = 2;
 pub struct PicInfo {
     pub width4: usize,
     pub height4: usize,
-    /// First luma row that the cells describe, see [`Picture::first_row`].
+    /// First luma row that the cells describe, zero for a whole picture. While
+    /// it is decoded a picture needs only a few rows of coding tree blocks:
+    /// those that the in-loop filters have not finished.
     first_row: usize,
     pub log2_cb: Vec<u8>,
     pub pred_mode: Vec<u8>,
@@ -150,7 +131,7 @@ impl PicInfo {
     }
 
     /// Metadata that holds `rows` rows of cells at a time.
-    fn with_rows(width4: usize, height4: usize, rows: usize) -> PicInfo {
+    pub(crate) fn with_rows(width4: usize, height4: usize, rows: usize) -> PicInfo {
         let n = width4 * rows;
         PicInfo {
             width4,
@@ -204,6 +185,22 @@ impl PicInfo {
     #[inline]
     pub(crate) fn index_of_owner(&self, x: usize, y: usize) -> usize {
         self.index(x, y.max(self.first_row))
+    }
+
+    /// Rows of cells held at a time.
+    pub(crate) fn rows(&self) -> usize {
+        self.slice_id.len() / self.width4.max(1)
+    }
+
+    /// Makes room for the luma rows before `end`, by moving the cells from the
+    /// row `keep` on, which is a multiple of 8, to the start.
+    pub(crate) fn slide_window(&mut self, keep: usize, end: usize) {
+        let keep = keep.max(self.first_row);
+        let held = 4 * self.rows();
+        if end > self.first_row + held {
+            debug_assert!(keep % 8 == 0 && end <= keep + held);
+            self.slide(keep);
+        }
     }
 
     /// Moves the cells from the luma row `keep` on to the start. Those that
@@ -462,16 +459,7 @@ pub struct Picture {
     pub u: Plane,
     pub v: Plane,
     pub info: PicInfo,
-    /// Per-plane PicInfo snapshots for separate-colour-plane pictures:
-    /// each monochrome slice decodes with its own info (TU partitioning,
-    /// modes, QP) which the loop filters then apply plane by plane.
-    /// Empty for ordinary pictures.
-    pub infos: [Option<PicInfo>; 3],
     pub poc: i32,
-    /// First luma row that the planes and the metadata hold, zero for a whole
-    /// picture. While it is decoded a picture needs only a few rows of coding
-    /// tree blocks: those that the in-loop filters have not finished.
-    pub(crate) first_row: usize,
     /// The slices of the picture in decoding order.
     pub slices: Vec<SliceParams>,
     /// `constrained_intra_pred_flag`: inter samples are unavailable for intra
@@ -505,53 +493,11 @@ impl Picture {
             u: Plane::new(cw, ch),
             v: Plane::new(cw, ch),
             info: PicInfo::new(width, height),
-            infos: [None, None, None],
             poc: 0,
-            first_row: 0,
             slices: Vec::new(),
             constrained_intra: false,
             intra_smoothing_disabled: false,
         }
-    }
-
-    /// Makes the planes and the metadata hold `rows` luma rows at a time, or
-    /// all of them.
-    pub(crate) fn set_window(&mut self, rows: usize) {
-        let rows = rows.min(self.height);
-        self.first_row = 0;
-        for c in 0..3 {
-            let len = rows.div_ceil(1 << self.shift_y(c)) * self.plane(c).width;
-            let data = &mut self.plane_mut(c).data;
-            if data.len() != len {
-                *data = vec![0; len];
-            }
-        }
-        let (width4, height4) = (self.width.div_ceil(4), self.height.div_ceil(4));
-        if self.info.slice_id.len() != width4 * rows.div_ceil(4) {
-            self.info = PicInfo::with_rows(width4, height4, rows.div_ceil(4));
-        }
-    }
-
-    /// First row of component `c` that its plane holds.
-    #[inline]
-    pub(crate) fn first_row_of(&self, c: usize) -> usize {
-        self.first_row >> self.shift_y(c)
-    }
-
-    /// Makes room for the luma rows before `end`, by moving those from `keep`
-    /// on, which is a multiple of 8, to the start of the planes.
-    pub(crate) fn slide_window(&mut self, keep: usize, end: usize) {
-        let held = self.y.data.len() / self.width;
-        if end <= self.first_row + held {
-            return;
-        }
-        debug_assert!(keep % 8 == 0 && keep >= self.first_row && end <= keep + held);
-        for c in 0..3 {
-            let from = ((keep - self.first_row) >> self.shift_y(c)) * self.plane(c).width;
-            self.plane_mut(c).data.copy_within(from.., 0);
-        }
-        self.info.slide(keep);
-        self.first_row = keep;
     }
 
     /// Bit depth of component `c`.
@@ -598,6 +544,78 @@ impl Picture {
     }
 
     #[inline]
+    pub fn shift_y(&self, c: usize) -> u32 {
+        if c == 0 { 0 } else { self.sub_h.trailing_zeros() }
+    }
+
+    /// Runs `f` on this picture as the decoder sees one.
+    pub(crate) fn with_canvas<R>(&mut self, f: impl FnOnce(&mut Canvas<u16>) -> R) -> R {
+        let Picture { y, u, v, info, .. } = self;
+        let planes = [y, u, v].map(|p| Strip::new(&mut p.data, p.width, p.height));
+        let mut canvas = Canvas {
+            rows: Rows::of(planes),
+            info: std::mem::replace(info, PicInfo::empty()),
+            slices: Vec::new(),
+            format: Format {
+                width: self.width,
+                height: self.height,
+                bit_depth: [self.bit_depth, self.bit_depth_chroma],
+                chroma_format_idc: self.chroma_format_idc,
+            },
+            sub_w: self.sub_w,
+            sub_h: self.sub_h,
+            poc: self.poc,
+            constrained_intra: self.constrained_intra,
+            intra_smoothing_disabled: self.intra_smoothing_disabled,
+        };
+        let result = f(&mut canvas);
+        *info = canvas.info;
+        result
+    }
+}
+
+/// A picture while it is decoded: the samples that no thread may read yet,
+/// which are those of its frame, with all that prediction and the in-loop
+/// filters need to know.
+pub struct Canvas<'p, T> {
+    pub rows: Rows<'p, T>,
+    pub info: PicInfo,
+    /// The slices of the picture in decoding order.
+    pub slices: Vec<SliceParams>,
+    pub format: Format,
+    /// Chroma subsampling factors.
+    pub sub_w: usize,
+    pub sub_h: usize,
+    pub poc: i32,
+    /// See the fields of [`Picture`].
+    pub constrained_intra: bool,
+    pub intra_smoothing_disabled: bool,
+}
+
+impl<'p, T: Sample> Canvas<'p, T> {
+    #[inline(always)]
+    pub fn plane(&self, c: usize) -> &Strip<'p, T> {
+        &self.rows.planes[c]
+    }
+
+    #[inline(always)]
+    pub fn plane_mut(&mut self, c: usize) -> &mut Strip<'p, T> {
+        &mut self.rows.planes[c]
+    }
+
+    /// Bit depth of component `c`.
+    #[inline(always)]
+    pub fn depth(&self, c: usize) -> u32 {
+        self.format.bit_depth[(c != 0) as usize]
+    }
+
+    /// Horizontal and vertical shift from luma to component `c` coordinates.
+    #[inline(always)]
+    pub fn shift_x(&self, c: usize) -> u32 {
+        if c == 0 { 0 } else { self.sub_w.trailing_zeros() }
+    }
+
+    #[inline(always)]
     pub fn shift_y(&self, c: usize) -> u32 {
         if c == 0 { 0 } else { self.sub_h.trailing_zeros() }
     }

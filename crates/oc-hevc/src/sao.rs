@@ -2,10 +2,11 @@
 //!
 //! The syntax is read per coding tree block before its quadtree, and the
 //! offsets are applied to the deblocked picture afterwards. Filtering always
-//! reads the picture as it was before any offset was added, so it goes from
-//! the picture being decoded to the finished frame, in rows of samples.
+//! reads the picture as it was before any offset was added. It works in place,
+//! row by row, and keeps copies of the last two rows it has changed.
 
-use crate::picture::{PicInfo, Plane, SliceParams};
+use crate::frame::Strip;
+use crate::picture::{PicInfo, SliceParams};
 use crate::simd::{with_avx2, Sample};
 
 /// Sample adaptive offset parameters of one coding tree block.
@@ -58,8 +59,26 @@ pub struct Input<'a> {
     pub sub_w: usize,
     pub sub_h: usize,
     pub bit_depth: u32,
-    /// First row of the component that the source plane holds.
-    pub first_row: usize,
+}
+
+/// Where the filter is in one plane, with the rows it needs to go on.
+#[derive(Default)]
+pub struct Progress<T> {
+    /// Rows that are finished.
+    pub done: usize,
+    /// The last finished row and the current one without offsets.
+    above: Vec<T>,
+    here: Vec<T>,
+    /// What to do with each coding tree block of the current row of them.
+    blocks: Vec<Block>,
+}
+
+/// The offsets of one coding tree block, for the component being filtered.
+#[derive(Clone, Copy)]
+enum Block {
+    None,
+    Band { offsets: [i16; 4], first: u16 },
+    Edge { offsets: [i16; 4], dx: isize, dy: isize, around: [[bool; 3]; 3] },
 }
 
 impl Input<'_> {
@@ -79,234 +98,205 @@ impl Input<'_> {
             && (self.filter_across_tiles || info.tile_id[a] == info.tile_id[b])
     }
 
-    /// Writes the finished rows `rows` of the plane to `dst`, whose first row
-    /// is `rows.start`. In `source` these rows and the one after them have to
-    /// be deblocked.
-    pub fn filter<T: Sample>(&self, source: &Plane, dst: &mut [T], rows: std::ops::Range<usize>) {
+    /// Finishes the rows of the plane before `to`, which with the row after
+    /// them have to be deblocked.
+    pub fn filter<T: Sample>(&self, plane: &mut Strip<T>, state: &mut Progress<T>, to: usize) {
         let ctb_h = (1usize << self.log2_ctb) / self.sub_h;
-        let mut y = rows.start;
-        while y < rows.end {
-            let ctb_y = y / ctb_h;
-            let end = ((ctb_y + 1) * ctb_h).min(rows.end);
-            let part = &mut dst[(y - rows.start) * source.width..(end - rows.start) * source.width];
-            self.filter_ctb_row(source, part, ctb_y, y..end);
-            y = end;
+        while state.done < to {
+            let ctb_y = state.done / ctb_h;
+            let end = ((ctb_y + 1) * ctb_h).min(to);
+            self.filter_ctb_row(plane, state, ctb_y, end);
+            state.done = end;
         }
     }
 
+    /// Finishes the rows from `state.done` to `end`, which all belong to one
+    /// row of coding tree blocks.
     fn filter_ctb_row<T: Sample>(
         &self,
-        source: &Plane,
-        dst: &mut [T],
+        plane: &mut Strip<T>,
+        state: &mut Progress<T>,
         ctb_y: usize,
-        rows: std::ops::Range<usize>,
+        end: usize,
     ) {
         let ctb = 1usize << self.log2_ctb;
         let (ctb_w, ctb_h) = (ctb / self.sub_w, ctb / self.sub_h);
-        let width = source.width;
+        let (width, height) = (plane.width(), plane.height());
         let wctb = width.div_ceil(ctb_w);
         let params = &self.params[ctb_y * wctb..][..wctb];
-        // A row of one block is computed in 16 bits and stored from there.
-        let mut line = [0u16; 64];
-        // Neighbours without an offset are copied together.
-        let mut plain = 0;
-        for ctb_x in 0..=wctb {
-            let filtered = params
-                .get(ctb_x)
-                .filter(|sao| sao.offset_type(self.component) != 0);
-            if filtered.is_none() && ctb_x < wctb {
-                continue;
-            }
-            let (from, to) = (plain * ctb_w, (ctb_x * ctb_w).min(width));
-            if from < to {
-                for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-                    store(
-                        &mut row[from..to],
-                        &source.data[(y - self.first_row) * width..][from..to],
-                    );
+        let Progress { done, above, here, blocks } = state;
+        above.resize(width, T::default());
+        here.resize(width, T::default());
+        if params.iter().all(|sao| sao.offset_type(self.component) == 0) {
+            let last = plane.at(0, end - 1);
+            above.copy_from_slice(&plane.data()[last..][..width]);
+            return;
+        }
+        blocks.clear();
+        blocks.extend((0..wctb).map(|x| self.block(&params[x], (x, ctb_y), (wctb, height.div_ceil(ctb_h)))));
+        let (top, bottom) = (ctb_y * ctb_h, ((ctb_y + 1) * ctb_h).min(height));
+        let max = (1i16 << self.bit_depth) - 1;
+        for y in *done..end {
+            let (at, next) = (plane.at(0, y), plane.at(0, y + 1));
+            let (row, below) = plane.data_mut().split_at_mut(next);
+            let row = &mut row[at..];
+            here.copy_from_slice(row);
+            for (x, block) in blocks.iter().enumerate() {
+                let columns = x * ctb_w..((x + 1) * ctb_w).min(width);
+                match *block {
+                    Block::None => continue,
+                    Block::Band { offsets, first } => band_row(
+                        &mut row[columns.clone()],
+                        &here[columns.clone()],
+                        &offsets,
+                        first,
+                        self.bit_depth - 5,
+                        max,
+                    ),
+                    Block::Edge { offsets, dx, dy, around } => {
+                        // Which CTB row each neighbour is in, as an index
+                        // into `around`.
+                        let up = &around[(dy == 0 || y != top) as usize];
+                        let down = &around[1 + (dy != 0 && y + 1 == bottom) as usize];
+                        // Without a row below, `down` allows nothing.
+                        let (above, below) = match dy {
+                            0 => (&here[..], &here[..]),
+                            _ => (&above[..], below.get(..width).unwrap_or(&here[..])),
+                        };
+                        edge_columns(row, here, above, below, columns.clone(), dx, up, down, &offsets, max);
+                    }
+                }
+                if self.info.any_lossless {
+                    self.restore_lossless(row, here, columns, y);
                 }
             }
-            plain = ctb_x + 1;
-            let Some(sao) = filtered else { continue };
-            let columns = ctb_x * ctb_w..((ctb_x + 1) * ctb_w).min(width);
-            if sao.offset_type(self.component) == 2 {
-                self.edge(
-                    source,
-                    dst,
-                    (ctb_x, ctb_y),
-                    columns.clone(),
-                    rows.clone(),
-                    ctb_h,
-                    sao,
-                );
-            } else {
-                let offsets = sao.offsets[self.component].map(|v| v as i16);
-                let first = sao.band_position[self.component] as u16;
-                let shift = self.bit_depth - 5;
-                let max = (1i16 << self.bit_depth) - 1;
-                for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-                    let p = &source.data[(y - self.first_row) * width..][columns.clone()];
-                    let out = &mut line[..columns.len()];
-                    band_row(out, p, &offsets, first, shift, max);
-                    store(&mut row[columns.clone()], out);
-                }
-            }
-            if self.info.any_lossless {
-                self.restore_lossless(source, dst, columns, rows.clone());
-            }
+            std::mem::swap(here, above);
         }
     }
 
-    /// Edge offsets for the part of one CTB that lies in `rows`.
-    #[allow(clippy::too_many_arguments)]
-    fn edge<T: Sample>(
-        &self,
-        source: &Plane,
-        dst: &mut [T],
-        (ctb_x, ctb_y): (usize, usize),
-        columns: std::ops::Range<usize>,
-        rows: std::ops::Range<usize>,
-        ctb_h: usize,
-        sao: &SaoInfo,
-    ) {
-        let (width, height) = (source.width, source.height);
+    /// Prepares the offsets of the CTB `at` in a picture of `size` of them.
+    fn block(&self, sao: &SaoInfo, at: (usize, usize), size: (usize, usize)) -> Block {
         let offsets = sao.offsets[self.component].map(|v| v as i16);
-        let max = (1i16 << self.bit_depth) - 1;
+        match sao.offset_type(self.component) {
+            0 => return Block::None,
+            2 => {}
+            _ => {
+                let first = sao.band_position[self.component] as u16;
+                return Block::Band { offsets, first };
+            }
+        }
         // The second neighbour mirrors the first.
-        let (dx, dy): (isize, isize) = match sao.edge_class(self.component) {
+        let (dx, dy) = match sao.edge_class(self.component) {
             0 => (-1, 0),
             1 => (0, -1),
             2 => (-1, -1),
             _ => (1, -1),
         };
-        let ctb_w = (1usize << self.log2_ctb) / self.sub_w;
         // Whether the CTB at an offset of -1, 0 or 1 in each direction exists
         // and may be used.
-        let usable = |ox: isize, oy: isize| -> bool {
-            let (nx, ny) = (ctb_x as isize + ox, ctb_y as isize + oy);
-            nx >= 0
-                && ny >= 0
-                && (nx as usize) * ctb_w < width
-                && (ny as usize) * ctb_h < height
-                && ((ox, oy) == (0, 0)
-                    || self.comparable((ctb_x, ctb_y), (nx as usize, ny as usize)))
+        let usable = |x: usize, y: usize| {
+            let (nx, ny) = ((at.0 + x).wrapping_sub(1), (at.1 + y).wrapping_sub(1));
+            nx < size.0 && ny < size.1 && ((x, y) == (1, 1) || self.comparable(at, (nx, ny)))
         };
-        let around: [[bool; 3]; 3] = std::array::from_fn(|y| {
-            std::array::from_fn(|x| usable(x as isize - 1, y as isize - 1))
-        });
-        let (top, bottom) = (ctb_y * ctb_h, ((ctb_y + 1) * ctb_h).min(height));
-        for (y, row) in rows.clone().zip(dst.chunks_exact_mut(width)) {
-            let line = |at: usize| &source.data[(at - self.first_row) * width..][..width];
-            let here = line(y);
-            // Which CTB row each neighbour is in, as an index into `around`.
-            let above = if dy != 0 && y == top { 0 } else { 1 };
-            let below = if dy != 0 && y + 1 == bottom { 2 } else { 1 };
-            let allowed = |x: usize| {
-                let column = |step: isize| {
-                    let x = x as isize + step;
-                    if x < columns.start as isize {
-                        0
-                    } else {
-                        1 + (x >= columns.end as isize) as usize
-                    }
-                };
-                around[above][column(dx)] && around[below][column(-dx)]
-            };
-            let mut buffer = [0u16; 64];
-            let out = &mut buffer[..columns.len()];
-            out.copy_from_slice(&here[columns.clone()]);
-            // Only the first and the last column can differ from the others.
-            let (mut first, mut last) = (columns.start, columns.end);
-            let inner = columns.len() <= 2 || allowed(columns.start + 1);
-            if !inner || !allowed(first) {
-                first += 1;
-            }
-            if last > first && (!inner || !allowed(last - 1)) {
-                last -= 1;
-            }
-            let (up, down) = if dy == 0 {
-                (here, here)
-            } else {
-                (
-                    line(y.saturating_sub(1).max(self.first_row)),
-                    line((y + 1).min(height - 1)),
-                )
-            };
-            let mut apply = |from: usize, to: usize| {
-                let shifted =
-                    |step: isize| (from as isize + step) as usize..(to as isize + step) as usize;
-                edge_row(
-                    &mut out[from - columns.start..to - columns.start],
-                    &here[from..to],
-                    &up[shifted(dx)],
-                    &down[shifted(-dx)],
-                    &offsets,
-                    max,
-                );
-            };
-            if inner {
-                if first < last {
-                    apply(first, last);
-                }
-            } else {
-                // The middle has no usable neighbours, the corners may.
-                for x in [columns.start, columns.end - 1] {
-                    if allowed(x) {
-                        apply(x, x + 1);
-                    }
-                }
-            }
-            store(&mut row[columns.clone()], out);
-        }
+        let around = std::array::from_fn(|y| std::array::from_fn(|x| usable(x, y)));
+        Block::Edge { offsets, dx, dy, around }
     }
 
     /// Puts back the samples of units that no in-loop filter may change
     /// (cu_transquant_bypass_flag and pcm_loop_filter_disabled_flag).
     fn restore_lossless<T: Sample>(
         &self,
-        source: &Plane,
-        dst: &mut [T],
+        row: &mut [T],
+        here: &[T],
         columns: std::ops::Range<usize>,
-        rows: std::ops::Range<usize>,
+        y: usize,
     ) {
-        for (y, row) in rows.zip(dst.chunks_exact_mut(source.width)) {
-            let cells = self.info.index(0, y * self.sub_h);
-            for x in columns.clone() {
-                let i = cells + x * self.sub_w / 4;
-                if self.info.bypass[i] != 0 || (self.keep_pcm && self.info.pcm[i] != 0) {
-                    row[x] = T::narrow(source.data[(y - self.first_row) * source.width + x]);
-                }
+        let cells = self.info.index(0, y * self.sub_h);
+        for x in columns {
+            let i = cells + x * self.sub_w / 4;
+            if self.info.bypass[i] != 0 || (self.keep_pcm && self.info.pcm[i] != 0) {
+                row[x] = here[x];
             }
         }
     }
 }
 
-/// Stores finished samples in the type of the frame.
-pub fn store<T: Sample>(dst: &mut [T], src: &[u16]) {
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = T::narrow(s);
+/// Edge offsets for the part of one row that lies in one CTB. `up` and `down`
+/// tell for the CTBs left of it, at it and right of it whether the first and
+/// the second neighbour may lie there.
+#[allow(clippy::too_many_arguments)]
+fn edge_columns<T: Sample>(
+    row: &mut [T],
+    here: &[T],
+    above: &[T],
+    below: &[T],
+    columns: std::ops::Range<usize>,
+    dx: isize,
+    up: &[bool; 3],
+    down: &[bool; 3],
+    offsets: &[i16; 4],
+    max: i16,
+) {
+    let allowed = |x: usize| {
+        let column = |step: isize| {
+            let x = x as isize + step;
+            if x < columns.start as isize {
+                0
+            } else {
+                1 + (x >= columns.end as isize) as usize
+            }
+        };
+        up[column(dx)] && down[column(-dx)]
+    };
+    let mut apply = |from: usize, to: usize| {
+        let shifted = |step: isize| (from as isize + step) as usize..(to as isize + step) as usize;
+        let (a, b) = (&above[shifted(dx)], &below[shifted(-dx)]);
+        edge_row(&mut row[from..to], &here[from..to], a, b, offsets, max);
+    };
+    // Only the first and the last column can differ from the others.
+    let (mut first, mut last) = (columns.start, columns.end);
+    if columns.len() > 2 && !allowed(first + 1) {
+        // The middle has no usable neighbours, the corners may.
+        for x in [first, last - 1] {
+            if allowed(x) {
+                apply(x, x + 1);
+            }
+        }
+        return;
+    }
+    first += !allowed(first) as usize;
+    last -= (last > first && !allowed(last - 1)) as usize;
+    if first < last {
+        apply(first, last);
     }
 }
 
 with_avx2! {
     /// Edge offsets of a row whose neighbours `a` and `b` are all usable. The
     /// signs of the two differences add up to the category (8.7.3.2).
-    pub fn edge_row / edge_row_body / edge_row_avx2 (
-        dst: &mut [u16],
-        p: &[u16],
-        a: &[u16],
-        b: &[u16],
+    pub fn edge_row / edge_row_body / edge_row_avx2 <T: Sample> (
+        dst: &mut [T],
+        p: &[T],
+        a: &[T],
+        b: &[T],
         offsets: &[i16; 4],
         max: i16,
     )
 }
 
 #[inline(always)]
-fn edge_row_body(dst: &mut [u16], p: &[u16], a: &[u16], b: &[u16], offsets: &[i16; 4], max: i16) {
+fn edge_row_body<T: Sample>(
+    dst: &mut [T],
+    p: &[T],
+    a: &[T],
+    b: &[T],
+    offsets: &[i16; 4],
+    max: i16,
+) {
     let [o0, o1, o2, o3] = *offsets;
     for (((d, &p), &a), &b) in dst.iter_mut().zip(p).zip(a).zip(b) {
         // Samples have at most 12 bits here, so they compare as signed.
-        let (p, a, b) = (p as i16, a as i16, b as i16);
+        let (p, a, b) = (p.wide() as i16, a.wide() as i16, b.wide() as i16);
         let sign = |n: i16| (p > n) as i16 - (p < n) as i16;
         let sum = sign(a) + sign(b);
         // Selections instead of a table look-up, which would not vectorise.
@@ -315,16 +305,16 @@ fn edge_row_body(dst: &mut [u16], p: &[u16], a: &[u16], b: &[u16], offsets: &[i1
         offset = if sum == -1 { o1 } else { offset };
         offset = if sum == 1 { o2 } else { offset };
         offset = if sum == 2 { o3 } else { offset };
-        *d = (p + offset).clamp(0, max) as u16;
+        *d = T::narrow((p + offset).clamp(0, max) as u16);
     }
 }
 
 with_avx2! {
     /// Band offsets of a row: samples in the four bands from `first` on, which
     /// wrap around, get the offset of their band.
-    pub fn band_row / band_row_body / band_row_avx2 (
-        dst: &mut [u16],
-        p: &[u16],
+    pub fn band_row / band_row_body / band_row_avx2 <T: Sample> (
+        dst: &mut [T],
+        p: &[T],
         offsets: &[i16; 4],
         first: u16,
         shift: u32,
@@ -333,16 +323,24 @@ with_avx2! {
 }
 
 #[inline(always)]
-fn band_row_body(dst: &mut [u16], p: &[u16], offsets: &[i16; 4], first: u16, shift: u32, max: i16) {
+fn band_row_body<T: Sample>(
+    dst: &mut [T],
+    p: &[T],
+    offsets: &[i16; 4],
+    first: u16,
+    shift: u32,
+    max: i16,
+) {
     let [o0, o1, o2, o3] = *offsets;
     for (d, &p) in dst.iter_mut().zip(p) {
+        let p = p.wide();
         let band = (p >> shift).wrapping_sub(first) & 31;
         let mut offset = 0;
         offset = if band == 0 { o0 } else { offset };
         offset = if band == 1 { o1 } else { offset };
         offset = if band == 2 { o2 } else { offset };
         offset = if band == 3 { o3 } else { offset };
-        *d = (p as i16 + offset).clamp(0, max) as u16;
+        *d = T::narrow((p as i16 + offset).clamp(0, max) as u16);
     }
 }
 

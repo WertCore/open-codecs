@@ -6,7 +6,9 @@
 //! then its horizontal ones, which change up to three luma rows of the row
 //! above.
 
-use crate::picture::{PicInfo, Plane, SliceParams, EDGE_PU, EDGE_TU, PRED_INTRA, PRED_PCM};
+use crate::frame::Strip;
+use crate::simd::Sample;
+use crate::picture::{PicInfo, SliceParams, EDGE_PU, EDGE_TU, PRED_INTRA, PRED_PCM};
 
 /// H.265 table 8-23, tc prime for QP 0..53.
 const TC_TABLE: [i32; 54] = [
@@ -55,8 +57,6 @@ pub struct Input<'a> {
     /// Per slice parameters, indexed by the slice id of a cell.
     pub slices: &'a [SliceParams],
     pub params: &'a Params,
-    /// First luma row that the planes hold.
-    pub first_row: usize,
 }
 
 impl Input<'_> {
@@ -136,9 +136,9 @@ impl Input<'_> {
 
     /// Filters the edges of the rows of cells `cells` in one direction.
     /// `only` limits the filter to one component.
-    fn edges(
+    fn edges<T: Sample>(
         &self,
-        planes: &mut [&mut Plane; 3],
+        planes: &mut [Strip<T>; 3],
         cells: std::ops::Range<usize>,
         vertical: bool,
         only: Option<usize>,
@@ -147,7 +147,7 @@ impl Input<'_> {
         let w4 = info.width4;
         let luma = only.map_or(true, |c| c == 0);
         let chroma: &[usize] = match only {
-            None if planes[1].width != 0 => &[1, 2],
+            None if planes[1].width() != 0 => &[1, 2],
             Some(1) => &[1],
             Some(2) => &[2],
             _ => &[],
@@ -190,9 +190,9 @@ impl Input<'_> {
                     let max = (1 << params.bit_depth[0]) - 1;
                     if beta > 0 {
                         luma_segment(
-                            planes[0],
+                            &mut planes[0],
                             x4 * 4,
-                            y4 * 4 - self.first_row,
+                            y4 * 4,
                             vertical,
                             beta,
                             tc,
@@ -219,10 +219,9 @@ impl Input<'_> {
                         let tc =
                             TC_TABLE[(qpc + 2 + slice.tc_offset).clamp(0, 53) as usize] * scale;
                         let max = (1 << params.bit_depth[1]) - 1;
-                        let y = y4 * 4 - self.first_row;
-                        let (x, y) = (x4 * 4 / params.sub_w, y / params.sub_h);
+                        let (x, y) = (x4 * 4 / params.sub_w, y4 * 4 / params.sub_h);
                         if tc > 0 {
-                            chroma_segment(planes[c], x, y, vertical, tc, keep, max);
+                            chroma_segment(&mut planes[c], x, y, vertical, tc, keep, max);
                         }
                     }
                 }
@@ -233,36 +232,41 @@ impl Input<'_> {
     /// Filters all edges that belong to the rows of cells `cells`, which are
     /// those of one coding tree block row. The rows have to be decoded, and
     /// the ones above them filtered.
-    pub fn filter(
+    pub fn filter<T: Sample>(
         &self,
-        mut planes: [&mut Plane; 3],
+        planes: &mut [Strip<T>; 3],
         cells: std::ops::Range<usize>,
         only: Option<usize>,
     ) {
-        self.edges(&mut planes, cells.clone(), true, only);
-        self.edges(&mut planes, cells, false, only);
+        self.edges(planes, cells.clone(), true, only);
+        self.edges(planes, cells, false, only);
     }
 }
 
 /// Reads `N` samples across the edge at `(x, y)` for four lines along it:
 /// `[k][i]` is sample `k`, counted from the p side, of line `i`.
 #[inline(always)]
-fn load<const N: usize>(plane: &Plane, x: usize, y: usize, vertical: bool) -> [[i32; 4]; N] {
-    let w = plane.width;
+fn load<T: Sample, const N: usize>(
+    plane: &Strip<T>,
+    x: usize,
+    y: usize,
+    vertical: bool,
+) -> [[i32; 4]; N] {
+    let w = plane.width();
     let mut s = [[0i32; 4]; N];
     if vertical {
-        let block = &plane.data[y * w + x - N / 2..];
+        let block = &plane.data()[plane.at(x, y) - N / 2..];
         for i in 0..4 {
-            let line: &[u16; N] = block[i * w..][..N].try_into().expect("constant length");
+            let line: &[T; N] = block[i * w..][..N].try_into().expect("constant length");
             for k in 0..N {
-                s[k][i] = line[k] as i32;
+                s[k][i] = line[k].wide() as i32;
             }
         }
     } else {
-        let block = &plane.data[(y - N / 2) * w + x..];
+        let block = &plane.data()[plane.at(x, y - N / 2)..];
         for (k, s) in s.iter_mut().enumerate() {
-            let line: &[u16; 4] = block[k * w..][..4].try_into().expect("constant length");
-            *s = line.map(|v| v as i32);
+            let line: &[T; 4] = block[k * w..][..4].try_into().expect("constant length");
+            *s = line.map(|v| v.wide() as i32);
         }
     }
     s
@@ -270,8 +274,8 @@ fn load<const N: usize>(plane: &Plane, x: usize, y: usize, vertical: bool) -> [[
 
 /// Writes back the samples `from..to` of what [`load`] returned.
 #[inline(always)]
-fn store<const N: usize>(
-    plane: &mut Plane,
+fn store<T: Sample, const N: usize>(
+    plane: &mut Strip<T>,
     x: usize,
     y: usize,
     vertical: bool,
@@ -279,22 +283,24 @@ fn store<const N: usize>(
     from: usize,
     to: usize,
 ) {
-    let w = plane.width;
+    let w = plane.width();
     if vertical {
-        let block = &mut plane.data[y * w + x - N / 2..];
+        let at = plane.at(x, y) - N / 2;
+        let block = &mut plane.data_mut()[at..];
         for i in 0..4 {
             let line = &mut block[i * w..][..N];
             for k in from..to {
-                line[k] = s[k][i] as u16;
+                line[k] = T::narrow(s[k][i] as u16);
             }
         }
     } else {
-        let block = &mut plane.data[(y - N / 2) * w + x..];
+        let at = plane.at(x, y - N / 2);
+        let block = &mut plane.data_mut()[at..];
         for k in from..to {
-            let line: &mut [u16; 4] = (&mut block[k * w..][..4])
+            let line: &mut [T; 4] = (&mut block[k * w..][..4])
                 .try_into()
                 .expect("constant length");
-            *line = s[k].map(|v| v as u16);
+            *line = s[k].map(|v| T::narrow(v as u16));
         }
     }
 }
@@ -302,8 +308,8 @@ fn store<const N: usize>(
 /// Filters four lines of a luma edge (8.7.2.5.3, 8.7.2.5.6, 8.7.2.5.7).
 /// `keep` names the sides, p and q, that must not change.
 #[allow(clippy::too_many_arguments)]
-fn luma_segment(
-    plane: &mut Plane,
+fn luma_segment<T: Sample>(
+    plane: &mut Strip<T>,
     x: usize,
     y: usize,
     vertical: bool,
@@ -313,11 +319,11 @@ fn luma_segment(
     max: i32,
 ) {
     // The decisions need two of the four lines, and most segments end here.
-    let w = plane.width;
+    let w = plane.width();
     let (along, across) = if vertical { (w, 1) } else { (1, w) };
-    let block = &plane.data[y * w + x - 4 * across..][..3 * along + 7 * across + 1];
+    let block = &plane.data()[plane.at(x, y) - 4 * across..][..3 * along + 7 * across + 1];
     let line =
-        |i: usize| -> [i32; 8] { std::array::from_fn(|k| block[i * along + k * across] as i32) };
+        |i: usize| -> [i32; 8] { std::array::from_fn(|k| block[i * along + k * across].wide() as i32) };
     let ends = [line(0), line(3)];
     let bend = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
     let dp = ends.map(|l| bend(l[1], l[2], l[3]));
@@ -332,7 +338,7 @@ fn luma_segment(
             && (l[0] - l[3]).abs() + (l[4] - l[7]).abs() < beta >> 3
             && (l[3] - l[4]).abs() < (5 * tc + 1) >> 1
     });
-    let s = load::<8>(plane, x, y, vertical);
+    let s = load::<T, 8>(plane, x, y, vertical);
     let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
     let mut out = s;
     let (from, to);
@@ -393,8 +399,8 @@ fn luma_segment(
 }
 
 /// Filters four lines of a chroma edge (8.7.2.5.8).
-fn chroma_segment(
-    plane: &mut Plane,
+fn chroma_segment<T: Sample>(
+    plane: &mut Strip<T>,
     x: usize,
     y: usize,
     vertical: bool,
@@ -402,7 +408,7 @@ fn chroma_segment(
     keep: [bool; 2],
     max: i32,
 ) {
-    let mut s = load::<4>(plane, x, y, vertical);
+    let mut s = load::<T, 4>(plane, x, y, vertical);
     let [p1, p0, q0, q1] = s;
     for i in 0..4 {
         let delta = ((((q0[i] - p0[i]) * 4) + p1[i] - q1[i] + 4) >> 3).clamp(-tc, tc);

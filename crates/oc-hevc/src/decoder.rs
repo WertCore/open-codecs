@@ -12,14 +12,14 @@ use crate::bitreader::{BitReader, Rbsp};
 use crate::cabac::{CabacDecoder, ContextModel};
 use crate::contexts::*;
 use crate::error::{Error, Result};
-use crate::frame::{ColMotion, Format, Frame, Pool, StoredMut, Writer};
+use crate::frame::{ColMotion, Format, Frame, Pool, Rows, Strip, Writer};
 use crate::intra;
 use crate::motion::{self, Motion, RefLists};
 use crate::nal::{is_idr, is_irap, is_radl, is_rasl, NalHeader};
 use crate::param::{Pps, Sps, Vps};
 use crate::deblock;
 use crate::simd::Sample;
-use crate::picture::{PicInfo, Picture, Plane, SliceParams, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
+use crate::picture::{Canvas, PicInfo, Picture, SliceParams, PRED_INTRA, PRED_INTER, PRED_PCM, PRED_SKIP};
 use crate::residual::{self, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use crate::sao;
 use crate::slice::{SliceType};
@@ -99,8 +99,11 @@ impl Timings {
 /// segment has its own CABAC engine and context models, but all of them write
 /// into the same reconstructed picture and share its SAO parameters.
 struct PictureSeed {
-    /// The picture as it is before the in-loop filters, with its metadata.
-    pic: Picture,
+    /// Metadata of the blocks, and of each colour plane when they are coded
+    /// as separate monochrome pictures.
+    info: PicInfo,
+    infos: [Option<PicInfo>; 3],
+    slices: Vec<SliceParams>,
     sao: Vec<sao::SaoInfo>,
     /// Coding tree blocks decoded so far in each row, and the first row that
     /// the in-loop filters have not reached.
@@ -131,10 +134,42 @@ struct SliceJob {
 /// Buffers that go from picture to picture on the same thread.
 #[derive(Default)]
 struct Context {
-    /// Pictures to decode into.
-    spare: Vec<Picture>,
-    /// Worker pictures for tiles that are decoded in parallel.
-    tiles: Vec<Picture>,
+    /// Metadata of finished pictures.
+    spare: Vec<PicInfo>,
+    /// Buffers of samples, for each type that these can have.
+    bytes: Buffers<u8>,
+    words: Buffers<u16>,
+}
+
+#[derive(Default)]
+struct Buffers<T> {
+    /// The progress of SAO in the picture being decoded, by component.
+    sao: [sao::Progress<T>; 3],
+    /// For tiles that are decoded in parallel.
+    tiles: Vec<TileBuffers<T>>,
+}
+
+/// What a thread decodes tiles into, before they are copied to the frame.
+struct TileBuffers<T> {
+    planes: [Vec<T>; 3],
+    info: PicInfo,
+}
+
+/// Finds the buffers for a type of samples.
+trait Buffered: Sample {
+    fn buffers(context: &mut Context) -> &mut Buffers<Self>;
+}
+
+impl Buffered for u8 {
+    fn buffers(context: &mut Context) -> &mut Buffers<u8> {
+        &mut context.bytes
+    }
+}
+
+impl Buffered for u16 {
+    fn buffers(context: &mut Context) -> &mut Buffers<u16> {
+        &mut context.words
+    }
 }
 
 /// What a slice segment is that belongs to no picture.
@@ -145,6 +180,7 @@ const STRAY_SLICE: Error = Error::Decode("slice segment without a first slice se
 struct PictureDecoder {
     sps: Arc<Sps>,
     pps: Arc<Pps>,
+    poc: i32,
     seed: PictureSeed,
     writer: Writer,
     /// Tiles of a picture are only spread over threads when pictures are not.
@@ -161,42 +197,34 @@ impl PictureDecoder {
         context: &mut Context,
     ) -> PictureDecoder {
         let format = format_of(&sps);
-        context.spare.retain(|pic| {
-            (pic.width, pic.height, pic.chroma_format_idc)
-                == (format.width, format.height, format.chroma_format_idc)
-        });
-        let mut pic = match context.spare.pop() {
-            Some(mut pic) => {
-                pic.info.reuse();
-                pic.infos = [None, None, None];
-                pic.slices.clear();
-                pic
-            }
-            None => Picture::new(
-                format.width,
-                format.height,
-                sps.bit_depth_luma,
-                sps.chroma_format_idc,
-            ),
-        };
         // Blocks arrive row by row unless there are tiles or separate planes,
-        // and then three rows of them and what the filters still read are
-        // enough. A fourth one makes moving them rarer.
+        // and then the metadata of three rows of them and what the filters
+        // still read are enough. A fourth one makes moving them rarer.
         let rows = if pps.tiles_enabled || sps.separate_colour_plane {
             format.height
         } else {
-            4 * sps.ctb_size() as usize + 8
+            format.height.min(4 * sps.ctb_size() as usize + 8)
         };
-        pic.set_window(rows);
-        pic.bit_depth = sps.bit_depth_luma;
-        pic.bit_depth_chroma = sps.bit_depth_chroma;
-        pic.poc = poc;
-        pic.constrained_intra = pps.constrained_intra_pred;
-        pic.intra_smoothing_disabled = sps.intra_smoothing_disabled;
+        let (width4, height4, rows4) =
+            (format.width.div_ceil(4), format.height.div_ceil(4), rows.div_ceil(4));
+        context
+            .spare
+            .retain(|info| (info.width4, info.height4, info.rows()) == (width4, height4, rows4));
+        let info = match context.spare.pop() {
+            Some(mut info) => {
+                info.reuse();
+                info
+            }
+            None => PicInfo::with_rows(width4, height4, rows4),
+        };
+        context.bytes.sao.iter_mut().for_each(|sao| sao.done = 0);
+        context.words.sao.iter_mut().for_each(|sao| sao.done = 0);
         let ctbs = (sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs()) as usize;
         let planes = if sps.separate_colour_plane { 3 } else { 1 };
         let seed = PictureSeed {
-            pic,
+            info,
+            infos: [None, None, None],
+            slices: Vec::new(),
             sao: vec![sao::SaoInfo::default(); planes * ctbs],
             row_ctbs: vec![0; sps.pic_height_in_ctbs() as usize],
             next_row: 0,
@@ -205,7 +233,7 @@ impl PictureDecoder {
             last_qpy: 0,
             next_addr: 0,
         };
-        PictureDecoder { sps, pps, seed, writer, parallel_tiles }
+        PictureDecoder { sps, pps, poc, seed, writer, parallel_tiles }
     }
 
     /// Number of coding tree blocks, which is also what `next_addr` is after
@@ -217,22 +245,24 @@ impl PictureDecoder {
     /// Decodes the next slice segment. After an error the picture is lost.
     fn slice(mut self, job: &SliceJob, context: &mut Context, timings: &mut Timings) -> Result<Self> {
         // Each colour plane of a separate-plane picture starts over.
-        let planes = self.seed.pic.infos.iter().flatten().count();
+        let planes = self.seed.infos.iter().flatten().count();
         let next = self.seed.next_addr;
         let restart = next == self.ctbs() && planes < 3 && self.sps.separate_colour_plane;
         let expected = if restart { 0 } else { next };
         let result = if job.sh.segment_address as usize != expected {
             Err(Error::Decode("slice segments are not contiguous"))
         } else {
-            decode_slice(
-                job,
-                &self.sps,
-                &self.pps,
-                self.seed,
-                &mut self.writer,
-                self.parallel_tiles.then_some(&mut context.tiles),
-                timings,
-            )
+            let picture = PictureParams {
+                sps: &self.sps,
+                pps: &self.pps,
+                poc: self.poc,
+                parallel_tiles: self.parallel_tiles,
+            };
+            if self.writer.is_bytes() {
+                decode_slice::<u8>(job, picture, self.seed, &mut self.writer, context, timings)
+            } else {
+                decode_slice::<u16>(job, picture, self.seed, &mut self.writer, context, timings)
+            }
         };
         match result {
             Ok(seed) => Ok(PictureDecoder { seed, ..self }),
@@ -245,7 +275,7 @@ impl PictureDecoder {
 
     fn is_complete(&self) -> bool {
         self.seed.next_addr == self.ctbs()
-            && (!self.sps.separate_colour_plane || self.seed.pic.infos.iter().all(Option::is_some))
+            && (!self.sps.separate_colour_plane || self.seed.infos.iter().all(Option::is_some))
     }
 
     /// Ends the picture, which is an error when slices are missing.
@@ -255,13 +285,17 @@ impl PictureDecoder {
             result = Err(Error::Decode("picture ended before all of it was decoded"));
         } else if self.sps.separate_colour_plane {
             let started = std::time::Instant::now();
-            filter_separate_planes(&mut self.seed, &self.sps, &self.pps, &mut self.writer);
+            if self.writer.is_bytes() {
+                filter_separate_planes::<u8>(&mut self, context);
+            } else {
+                filter_separate_planes::<u16>(&mut self, context);
+            }
             timings.deblock_ns += started.elapsed().as_nanos() as u64;
         } else if self.seed.next_row != self.seed.row_ctbs.len() {
             result = Err(Error::Decode("coding tree blocks were decoded twice"));
         }
         self.writer.finish(result.clone());
-        context.spare.push(self.seed.pic);
+        context.spare.push(self.seed.info);
         result
     }
 }
@@ -800,10 +834,8 @@ fn take_picture(frame: Arc<Frame>) -> Picture {
         u,
         v,
         info: PicInfo::empty(),
-        infos: [None, None, None],
         poc,
         slices: Vec::new(),
-        first_row: 0,
         constrained_intra: false,
         intra_smoothing_disabled: false,
     }
@@ -932,15 +964,42 @@ fn peek_pps_id(rbsp: &[u8], hdr: &NalHeader) -> Result<(bool, u32)> {
     Ok((first, r.ue()?))
 }
 
-fn decode_slice(
+/// What stays the same for all slices of a picture.
+struct PictureParams<'a> {
+    sps: &'a Sps,
+    pps: &'a Pps,
+    poc: i32,
+    parallel_tiles: bool,
+}
+
+impl PictureParams<'_> {
+    /// The picture, to decode into the given rows.
+    fn canvas<'p, T>(&self, rows: Rows<'p, T>, info: PicInfo, slices: Vec<SliceParams>) -> Canvas<'p, T> {
+        let format = format_of(self.sps);
+        let (sub_w, sub_h) = Picture::subsampling(format.chroma_format_idc);
+        Canvas {
+            rows,
+            info,
+            slices,
+            format,
+            sub_w,
+            sub_h,
+            poc: self.poc,
+            constrained_intra: self.pps.constrained_intra_pred,
+            intra_smoothing_disabled: self.sps.intra_smoothing_disabled,
+        }
+    }
+}
+
+fn decode_slice<T: Buffered>(
     job: &SliceJob,
-    sps: &Sps,
-    pps: &Pps,
+    picture: PictureParams,
     seed: PictureSeed,
     writer: &mut Writer,
-    tile_pictures: Option<&mut Vec<Picture>>,
+    context: &mut Context,
     timings: &mut Timings,
 ) -> Result<PictureSeed> {
+    let PictureParams { sps, pps, .. } = picture;
     let started = std::time::Instant::now();
     let SliceJob { rbsp: unescaped, sh, lists } = job;
     let rbsp = &unescaped.data;
@@ -975,7 +1034,9 @@ fn decode_slice(
     // Every slice segment writes into the same picture. What a dependent one
     // also continues are the context models and the QP prediction.
     let PictureSeed {
-        mut pic,
+        info,
+        mut infos,
+        slices,
         sao: sao_buf,
         mut row_ctbs,
         mut next_row,
@@ -984,8 +1045,11 @@ fn decode_slice(
         last_qpy,
         next_addr: _,
     } = seed;
-    let fresh_picture = pic.slices.is_empty();
+    let fresh_picture = slices.is_empty();
     let filter = Filter::new(sps, pps);
+    let rows = writer.rows::<T>().ok_or(Error::Decode("samples of the wrong type"))?;
+    let Buffers { sao: sao_progress, tiles: tile_buffers } = T::buffers(context);
+    let mut pic = picture.canvas(rows, info, slices);
     if !sh.dependent {
         pic.slices.push(SliceParams {
             ref_poc: lists.poc.clone(),
@@ -1003,9 +1067,9 @@ fn decode_slice(
         if plane > 2 {
             return Err(Error::Decode("colour_plane_id out of range"));
         }
-        pic.info = pic.infos[plane]
+        pic.info = infos[plane]
             .take()
-            .unwrap_or_else(|| PicInfo::new(pic.width, pic.height));
+            .unwrap_or_else(|| PicInfo::new(pic.format.width, pic.format.height));
     }
     let models = if sh.dependent { models } else { init_contexts(init_type, slice_qp) };
     let (column_bd, row_bd) = if pps.tiles_enabled {
@@ -1084,8 +1148,8 @@ fn decode_slice(
     // tile boundary (H.265 6.4.1, 8.4.2, 9.3.1), so when a slice segment
     // covers the whole picture with tiles but without wavefronts, the tiles
     // decode concurrently.  Tile 0 runs on the calling thread and writes
-    // straight into the picture; the other tiles write into reusable worker
-    // pictures whose tile rectangles are stitched back after the join.
+    // straight into the picture; the other tiles write into buffers whose tile
+    // rectangles are copied after the join.
     let par = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
     if pps.tiles_enabled
         && !wpp
@@ -1095,9 +1159,11 @@ fn decode_slice(
         && par > 1
         && tile_order.len() == n
         && substreams.len() == ntiles
-        && tile_pictures.is_some()
+        && picture.parallel_tiles
     {
-        let scratch = tile_pictures.expect("checked above");
+        let scratch = tile_buffers;
+        let format = d.pic.format;
+        let sizes = [0, 1, 2].map(|c| format.plane_size(c));
         let mut jobs: Vec<TileJob> = Vec::with_capacity(ntiles);
         for t in 0..ntiles {
             let tx = t % tiles_across;
@@ -1116,17 +1182,16 @@ fn decode_slice(
         }
         let worker_count = (par - 1).min(jobs.len() - 1);
         // Pictures kept from before a change of the SPS do not fit.
-        scratch.retain(|p| {
-            (p.width, p.height, p.bit_depth, p.chroma_format_idc)
-                == (d.pic.width, d.pic.height, d.pic.bit_depth, d.pic.chroma_format_idc)
+        let (width4, height4) = (format.width.div_ceil(4), format.height.div_ceil(4));
+        scratch.retain(|buffers| {
+            (buffers.info.width4, buffers.info.height4) == (width4, height4)
+                && (0..3).all(|c| buffers.planes[c].len() == sizes[c].0 * sizes[c].1)
         });
         while scratch.len() < worker_count {
-            scratch.push(Picture::new(
-                d.pic.width,
-                d.pic.height,
-                sps.bit_depth_luma,
-                sps.chroma_format_idc,
-            ));
+            scratch.push(TileBuffers {
+                planes: sizes.map(|(w, h)| vec![T::default(); w * h]),
+                info: PicInfo::new(format.width, format.height),
+            });
         }
         // Contiguous ranges of jobs[1..] handed to each worker.
         let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(worker_count);
@@ -1135,41 +1200,40 @@ fn decode_slice(
             let b = 1 + (w + 1) * (jobs.len() - 1) / worker_count;
             chunks.push((a, b));
         }
-        let mut worker_pics: Vec<Option<Picture>> =
-            scratch.drain(..worker_count).map(Some).collect();
-        // Every picture plane is fully reconstructed when the coded size is
-        // an exact multiple of the coding tree block, so worker planes only
-        // need clearing for edge-clipped geometries.
-        let exact_grid = d.pic.width == wctb * ctb
-            && d.pic.height == sps.pic_height_in_ctbs() as usize * ctb;
-        for (w, (a, b)) in chunks.iter().enumerate() {
-            let wp = worker_pics[w].as_mut().unwrap();
-            wp.poc = d.pic.poc;
-            wp.bit_depth_chroma = d.pic.bit_depth_chroma;
-            wp.constrained_intra = d.pic.constrained_intra;
-            wp.intra_smoothing_disabled = d.pic.intra_smoothing_disabled;
+        // Every plane is fully reconstructed when the coded size is an exact
+        // multiple of the coding tree block, so the buffers only need
+        // clearing for edge-clipped geometries.
+        let exact_grid = format.width == wctb * ctb && format.height == hctb * ctb;
+        for (buffers, (a, b)) in scratch.iter_mut().zip(&chunks) {
             // Cells outside this worker's tiles still describe an earlier
             // picture, whose tiles may have been laid out differently. No
             // slice owns them, so they are never available.
-            wp.info.slice_id.fill(u32::MAX);
-            wp.visible_width = d.pic.visible_width;
-            wp.visible_height = d.pic.visible_height;
-            wp.info.reuse();
+            buffers.info.reuse();
             for job in &jobs[*a..*b] {
-                let x0 = (job.x_ctb * ctb / 4).min(wp.info.width4);
-                let y0 = (job.y_ctb * ctb / 4).min(wp.info.height4);
-                let x1 = ((job.x_ctb + job.w_ctb) * ctb / 4).min(wp.info.width4);
-                let y1 = ((job.y_ctb + job.h_ctb) * ctb / 4).min(wp.info.height4);
-                wp.info.reset_rect(x0, y0, x1, y1);
+                let [x0, y0, x1, y1] = job.rect(ctb, format.width, format.height);
+                let up = |v: usize| v.div_ceil(4);
+                buffers.info.reset_rect(x0 / 4, y0 / 4, up(x1), up(y1));
                 if !exact_grid {
-                    clear_tile(wp, job, ctb);
+                    for (c, plane) in buffers.planes.iter_mut().enumerate() {
+                        let [x0, y0, x1, y1] = plane_rect([x0, y0, x1, y1], format, c);
+                        for y in y0..y1 {
+                            plane[y * sizes[c].0..][x0..x1].fill(T::default());
+                        }
+                    }
                 }
             }
         }
         let (tile0_res, results) = std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for (w, (a, b)) in chunks.iter().enumerate() {
-                let wp = worker_pics[w].take().unwrap();
+            for (buffers, (a, b)) in scratch.iter_mut().zip(&chunks) {
+                let TileBuffers { planes, info } = buffers;
+                let mut at = 0;
+                let strips = planes.each_mut().map(|plane| {
+                    at += 1;
+                    Strip::new(plane, sizes[at - 1].0, sizes[at - 1].1)
+                });
+                let info_in = std::mem::replace(info, PicInfo::empty());
+                let wp = picture.canvas(Rows::of(strips), info_in, Vec::new());
                 let jobs_slice = &jobs[*a..*b];
                 let rbsp_ref: &[u8] = &rbsp;
                 handles.push(scope.spawn(move || -> Result<TileChunkResult> {
@@ -1199,8 +1263,8 @@ fn decode_slice(
                             break;
                         }
                     }
+                    *info = wd.pic.info;
                     Ok(TileChunkResult {
-                        pic: wd.pic,
                         sao: wd.sao,
                         bits,
                         ended,
@@ -1228,7 +1292,7 @@ fn decode_slice(
             let res = res?;
             let (a, b) = chunks[w];
             for job in &jobs[a..b] {
-                merge_tile(&mut d.pic, &res.pic, job, ctb);
+                merge_tile(&mut d.pic, &scratch[w], job, ctb);
                 for row in 0..job.h_ctb {
                     for col in 0..job.w_ctb {
                         let addr = (job.y_ctb + row) * wctb + (job.x_ctb + col);
@@ -1243,7 +1307,6 @@ fn decode_slice(
                 }
             }
             total_bits += res.bits;
-            scratch.push(res.pic);
         }
         if let Some(models) = ended_models {
             d.models = models;
@@ -1268,7 +1331,7 @@ fn decode_slice(
             row_ctbs[row] = (0..wctb).filter(|&col| d.owns(col * ctb, row * ctb)).count();
         }
         while ready_to_filter(&row_ctbs, next_row, wctb) {
-            filter.row(&mut d.pic, None, &d.sao, next_row, writer);
+            filter.row(&mut d.pic, None, &d.sao, next_row, sao_progress);
             next_row += 1;
         }
         timings.add(Timings {
@@ -1278,7 +1341,9 @@ fn decode_slice(
             ..Timings::default()
         });
         return Ok(PictureSeed {
-                pic: d.pic,
+                info: d.pic.info,
+                infos,
+                slices: d.pic.slices,
                 sao: d.sao,
                 row_ctbs,
                 next_row,
@@ -1304,7 +1369,8 @@ fn decode_slice(
             // The filters still need the row they reach next, and some lines
             // above it. Prediction asks whether the row below is available.
             let keep = (next_row * ctb).saturating_sub(8);
-            d.pic.slide_window(keep.max(d.pic.first_row), (y + 2 * ctb).min(d.pic.height));
+            let end = (y + 2 * ctb).min(d.pic.format.height);
+            d.pic.info.slide_window(keep, end);
         }
         // `row_start`: first block of a row of its tile. In tile scan order
         // the block before it lies in another row or another tile.
@@ -1354,7 +1420,7 @@ fn decode_slice(
         row_ctbs[cy] += 1;
         if !sps.separate_colour_plane {
             while ready_to_filter(&row_ctbs, next_row, wctb) {
-                filter.row(&mut d.pic, None, &d.sao, next_row, writer);
+                filter.row(&mut d.pic, None, &d.sao, next_row, sao_progress);
                 next_row += 1;
             }
         }
@@ -1374,11 +1440,12 @@ fn decode_slice(
     });
     if sps.separate_colour_plane {
         let plane = sh.colour_plane_id as usize;
-        let (w, h) = (d.pic.width, d.pic.height);
-        d.pic.infos[plane] = Some(std::mem::replace(&mut d.pic.info, PicInfo::new(w, h)));
+        infos[plane] = Some(std::mem::replace(&mut d.pic.info, PicInfo::empty()));
     }
     Ok(PictureSeed {
-            pic: d.pic,
+            info: d.pic.info,
+            infos,
+            slices: d.pic.slices,
             sao: d.sao,
             row_ctbs,
             next_row,
@@ -1424,25 +1491,23 @@ impl Filter {
     /// Filters row `row`, once it and every row above are decoded, and
     /// publishes the samples that no later row can change. For a picture of
     /// separate colour planes `only` names the plane; it is not published.
-    fn row(
+    fn row<T: Sample>(
         &self,
-        pic: &mut Picture,
+        pic: &mut Canvas<T>,
         only: Option<(usize, &PicInfo)>,
         params: &[sao::SaoInfo],
         row: usize,
-        writer: &mut Writer,
+        progress: &mut [sao::Progress<T>; 3],
     ) {
         let ctb = 1usize << self.log2_ctb;
-        let height = pic.height;
-        let first_row = pic.first_row;
-        let first_rows = [0, 1, 2].map(|c| pic.first_row_of(c));
-        let Picture { info, slices, y, u, v, .. } = pic;
+        let height = pic.format.height;
+        let Canvas { info, slices, rows, .. } = pic;
         let info = only.map_or(&*info, |(_, info)| info);
         let component = only.map(|(c, _)| c);
         let cells = row * ctb / 4..((row + 1) * ctb / 4).min(info.height4);
         if slices.iter().any(|slice| slice.deblock) {
-            let input = deblock::Input { info, slices, params: &self.deblock, first_row };
-            input.filter([&mut *y, &mut *u, &mut *v], cells, component);
+            let input = deblock::Input { info, slices, params: &self.deblock };
+            input.filter(&mut rows.planes, cells, component);
         }
         if component.map_or(true, |c| c == 0) {
             let blocks = info.width4.div_ceil(4);
@@ -1450,14 +1515,14 @@ impl Filter {
             for y in (row * ctb..((row + 1) * ctb).min(height)).step_by(16) {
                 motion.extend((0..blocks).map(|x| col_motion(info, slices, x * 16, y)));
             }
-            writer.motion(row, motion);
+            rows.motion(row, motion);
         }
         // Deblocking the next row changes up to three luma rows of this one,
         // and SAO looks one row further. In 4:2:0 chroma that is one and one.
         let last = (row + 1) * ctb >= height;
         let end = if last { height } else { (row + 1) * ctb - 4 };
-        for (c, plane) in [&*y, &*u, &*v].into_iter().enumerate() {
-            if plane.width == 0 || component.map_or(false, |only| only != c) {
+        for (c, plane) in rows.planes.iter_mut().enumerate() {
+            if !self.sao || plane.width() == 0 || component.map_or(false, |only| only != c) {
                 continue;
             }
             let (sub_w, sub_h) = if c == 0 { (1, 1) } else { (self.deblock.sub_w, self.deblock.sub_h) };
@@ -1472,48 +1537,29 @@ impl Filter {
                 sub_w,
                 sub_h,
                 bit_depth: self.deblock.bit_depth[(c != 0) as usize],
-                first_row: first_rows[c],
             };
-            let (from, out) = writer.rows(c, end);
-            match out {
-                StoredMut::Bytes(out) => finish_rows(plane, first_rows[c], out, from, self.sao.then_some(&input)),
-                StoredMut::Words(out) => finish_rows(plane, first_rows[c], out, from, self.sao.then_some(&input)),
-            }
+            input.filter(plane, &mut progress[c], end.div_ceil(sub_h));
         }
         if component.is_none() {
-            writer.publish(end);
+            rows.publish(end);
         }
-    }
-}
-
-/// Writes finished rows of a plane from row `from` on, through SAO if used.
-fn finish_rows<T: Sample>(
-    plane: &Plane,
-    first_row: usize,
-    out: &mut [T],
-    from: usize,
-    sao: Option<&sao::Input>,
-) {
-    let rows = from..from + out.len() / plane.width;
-    match sao {
-        Some(input) => input.filter(plane, out, rows),
-        None => sao::store(out, &plane.data[(from - first_row) * plane.width..][..out.len()]),
     }
 }
 
 /// Filters a picture whose colour planes were coded as separate monochrome
 /// pictures, each with its own metadata, once all three are decoded.
-fn filter_separate_planes(seed: &mut PictureSeed, sps: &Sps, pps: &Pps, writer: &mut Writer) {
+fn filter_separate_planes<T: Buffered>(picture: &mut PictureDecoder, context: &mut Context) {
+    let PictureDecoder { sps, pps, poc, seed, writer, .. } = picture;
     let filter = Filter::new(sps, pps);
     let ctbs = seed.sao.len() / 3;
-    let infos = std::mem::take(&mut seed.pic.infos);
-    let rows = seed.row_ctbs.len();
-    for (c, info) in infos.iter().enumerate() {
+    let Some(rows) = writer.rows::<T>() else { return };
+    let params = PictureParams { sps, pps, poc: *poc, parallel_tiles: false };
+    let mut canvas = params.canvas(rows, PicInfo::empty(), std::mem::take(&mut seed.slices));
+    let progress = &mut T::buffers(context).sao;
+    for (c, info) in seed.infos.iter().enumerate() {
         let Some(info) = info else { continue };
-        for row in 0..rows {
-            // Nothing is published in between, so the planes are written from
-            // the top each time, up to the row that is final.
-            filter.row(&mut seed.pic, Some((c, info)), &seed.sao[c * ctbs..], row, writer);
+        for row in 0..seed.row_ctbs.len() {
+            filter.row(&mut canvas, Some((c, info)), &seed.sao[c * ctbs..], row, progress);
         }
     }
 }
@@ -1550,9 +1596,35 @@ struct TileJob {
     start: usize,
 }
 
+impl TileJob {
+    /// The tile in luma samples: its first and its end in both directions.
+    fn rect(&self, ctb: usize, width: usize, height: usize) -> [usize; 4] {
+        [
+            (self.x_ctb * ctb).min(width),
+            (self.y_ctb * ctb).min(height),
+            ((self.x_ctb + self.w_ctb) * ctb).min(width),
+            ((self.y_ctb + self.h_ctb) * ctb).min(height),
+        ]
+    }
+}
+
+/// The part of component `c` that belongs to a rectangle in luma samples.
+fn plane_rect([x0, y0, x1, y1]: [usize; 4], format: Format, c: usize) -> [usize; 4] {
+    let (sub_w, sub_h) = match c {
+        0 => (1, 1),
+        _ => Picture::subsampling(format.chroma_format_idc),
+    };
+    let (width, height) = format.plane_size(c);
+    [
+        (x0 / sub_w).min(width),
+        (y0 / sub_h).min(height),
+        x1.div_ceil(sub_w).min(width),
+        y1.div_ceil(sub_h).min(height),
+    ]
+}
+
 /// Result of decoding a chunk of tiles on one worker thread.
 struct TileChunkResult {
-    pic: Picture,
     sao: Vec<sao::SaoInfo>,
     bits: usize,
     /// `(tile, row, col)` of the coding tree block whose
@@ -1564,8 +1636,8 @@ struct TileChunkResult {
 
 /// Decodes one tile into `d`.  Returns the tile-local position of the coding
 /// tree block where end_of_slice_segment_flag fired, if it did.
-fn decode_tile(
-    d: &mut Dec<'_>,
+fn decode_tile<T: Sample>(
+    d: &mut Dec<'_, '_, T>,
     job: &TileJob,
     wctb: usize,
     ctb: usize,
@@ -1592,48 +1664,23 @@ fn decode_tile(
     Ok(None)
 }
 
-/// Clears the planes of one tile rectangle in a worker picture.
-fn clear_tile(pic: &mut Picture, job: &TileJob, ctb: usize) {
-    let x0 = (job.x_ctb * ctb).min(pic.width);
-    let x1 = ((job.x_ctb + job.w_ctb) * ctb).min(pic.width);
-    let y0 = (job.y_ctb * ctb).min(pic.height);
-    let y1 = ((job.y_ctb + job.h_ctb) * ctb).min(pic.height);
-    pic.y.clear_rect(x0, y0, x1, y1);
-    let (sx, sy) = (pic.sub_w, pic.sub_h);
-    let cx0 = (x0 / sx).min(pic.u.width);
-    let cx1 = (x1 / sx).min(pic.u.width);
-    let cy0 = (y0 / sy).min(pic.u.height);
-    let cy1 = (y1 / sy).min(pic.u.height);
-    pic.u.clear_rect(cx0, cy0, cx1, cy1);
-    pic.v.clear_rect(cx0, cy0, cx1, cy1);
+/// Copies the planes and per-cell metadata of one tile from the buffers of a
+/// worker into the picture.
+fn merge_tile<T: Sample>(dst: &mut Canvas<T>, src: &TileBuffers<T>, job: &TileJob, ctb: usize) {
+    let format = dst.format;
+    let rect = job.rect(ctb, format.width, format.height);
+    for (c, plane) in dst.rows.planes.iter_mut().enumerate() {
+        let [x0, y0, x1, y1] = plane_rect(rect, format, c);
+        for y in y0..y1 {
+            let (from, to) = (y * plane.width(), plane.at(x0, y));
+            plane.data_mut()[to..][..x1 - x0].copy_from_slice(&src.planes[c][from..][x0..x1]);
+        }
+    }
+    let [x0, y0, x1, y1] = rect;
+    dst.info.copy_rect_from(&src.info, x0 / 4, y0 / 4, x1.div_ceil(4), y1.div_ceil(4));
 }
 
-/// Copies the planes and per-cell metadata of one tile from a worker picture
-/// into the output picture.
-fn merge_tile(dst: &mut Picture, src: &Picture, job: &TileJob, ctb: usize) {
-    let x0 = (job.x_ctb * ctb).min(dst.width);
-    let x1 = ((job.x_ctb + job.w_ctb) * ctb).min(dst.width);
-    let y0 = (job.y_ctb * ctb).min(dst.height);
-    let y1 = ((job.y_ctb + job.h_ctb) * ctb).min(dst.height);
-    dst.y.copy_rect_from(&src.y, x0, y0, x1, y1);
-    let (sx, sy) = (dst.sub_w, dst.sub_h);
-    let cx0 = (x0 / sx).min(dst.u.width);
-    let cx1 = (x1 / sx).min(dst.u.width);
-    let cy0 = (y0 / sy).min(dst.u.height);
-    let cy1 = (y1 / sy).min(dst.u.height);
-    dst.u.copy_rect_from(&src.u, cx0, cy0, cx1, cy1);
-    dst.v.copy_rect_from(&src.v, cx0, cy0, cx1, cy1);
-    let (w4, h4) = (dst.info.width4, dst.info.height4);
-    dst.info.copy_rect_from(
-        &src.info,
-        (x0 / 4).min(w4),
-        (y0 / 4).min(h4),
-        (x1 / 4).min(w4),
-        (y1 / 4).min(h4),
-    );
-}
-
-struct Dec<'a> {
+struct Dec<'a, 'p, T> {
     sps: &'a Sps,
     pps: &'a Pps,
     sh: &'a SliceHeader,
@@ -1642,7 +1689,7 @@ struct Dec<'a> {
     merge_flag: bool,
     cabac: CabacDecoder<'a>,
     models: [ContextModel; NUM_CONTEXTS],
-    pic: Picture,
+    pic: Canvas<'p, T>,
     slice_qp: i32,
     first_qp_group: bool,
     /// QP of the last completed quantization group, used as the prediction
@@ -1697,60 +1744,9 @@ struct Dec<'a> {
 /// Adds one row of reconstructed residual samples to a plane row, clamped to
 /// the component range `[0, max]`.
 #[inline]
-fn add_residual_row(dst: &mut [u16], src: &[i32], max: i32) {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the feature was checked above.
-        unsafe { add_residual_row_avx2(dst, src, max) };
-        return;
-    }
+fn add_residual_row<T: Sample>(dst: &mut [T], src: &[i32], max: i32) {
     for (d, s) in dst.iter_mut().zip(src) {
-        *d = (*d as i32 + *s).clamp(0, max) as u16;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn add_residual_row_avx2(dst: &mut [u16], src: &[i32], max: i32) {
-    use std::arch::x86_64::*;
-    let n = src.len();
-    let zero = _mm_setzero_si128();
-    let vmax = _mm_set1_epi32(max);
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let d16 = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
-        let lo = _mm_add_epi32(
-            _mm_cvtepu16_epi32(d16),
-            _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i),
-        );
-        let hi = _mm_add_epi32(
-            _mm_cvtepu16_epi32(_mm_srli_si128(d16, 8)),
-            _mm_loadu_si128(src.as_ptr().add(i + 4) as *const __m128i),
-        );
-        let lo = _mm_min_epi32(_mm_max_epi32(lo, zero), vmax);
-        let hi = _mm_min_epi32(_mm_max_epi32(hi, zero), vmax);
-        _mm_storeu_si128(
-            dst.as_mut_ptr().add(i) as *mut __m128i,
-            _mm_packus_epi32(lo, hi),
-        );
-        i += 8;
-    }
-    if i + 4 <= n {
-        let d16 = _mm_loadl_epi64(dst.as_ptr().add(i) as *const __m128i);
-        let v = _mm_add_epi32(
-            _mm_cvtepu16_epi32(d16),
-            _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i),
-        );
-        let v = _mm_min_epi32(_mm_max_epi32(v, zero), vmax);
-        _mm_storel_epi64(
-            dst.as_mut_ptr().add(i) as *mut __m128i,
-            _mm_packus_epi32(v, v),
-        );
-        i += 4;
-    }
-    while i < n {
-        dst[i] = (dst[i] as i32 + src[i]).clamp(0, max) as u16;
-        i += 1;
+        *d = T::narrow((d.wide() as i32 + *s).clamp(0, max) as u16);
     }
 }
 
@@ -1798,7 +1794,7 @@ fn motion_ctx<'c>(
     }
 }
 
-impl<'a> Dec<'a> {
+impl<'a, 'p, T: Sample> Dec<'a, 'p, T> {
     /// Builds the decoder state for one tile (or a whole slice segment
     /// without tiles).  Every field starts from its picture-initial value so
     /// a worker thread can reuse a `Dec` for several tiles of a picture.
@@ -1809,11 +1805,11 @@ impl<'a> Dec<'a> {
         sh: &'a SliceHeader,
         lists: &'a RefLists,
         slice_qp: i32,
-        pic: Picture,
+        pic: Canvas<'p, T>,
         sao: Vec<sao::SaoInfo>,
         models: [ContextModel; NUM_CONTEXTS],
         cabac: CabacDecoder<'a>,
-    ) -> Dec<'a> {
+    ) -> Dec<'a, 'p, T> {
         let ctb_count = sps.pic_width_in_ctbs() as usize * sps.pic_height_in_ctbs() as usize;
         Dec {
             sps,
@@ -2258,7 +2254,7 @@ impl<'a> Dec<'a> {
         let start = self.cabac.pcm_position();
         let mut samples = crate::bitreader::BitReader::new(self.cabac.data());
         samples.set_bit_pos(start * 8);
-        let mono = self.pic.chroma_format_idc == 0;
+        let mono = self.pic.format.chroma_format_idc == 0;
         for c in 0..3 {
             if c > 0 && mono {
                 break;
@@ -2272,7 +2268,6 @@ impl<'a> Dec<'a> {
                 self.sps.pcm_bit_depth_chroma
             };
             let bd = self.bit_depth(c);
-            let cy = cy - self.pic.first_row_of(c);
             let plane = self.pic.plane_mut(c);
             for yy in 0..ch {
                 for xx in 0..cw {
@@ -2282,7 +2277,8 @@ impl<'a> Dec<'a> {
                     } else {
                         v >> (pcm_bd - bd)
                     };
-                    plane.set(cx + xx, cy + yy, scaled.max(0) as u16);
+                    let at = plane.at(cx + xx, cy + yy);
+                    plane.data_mut()[at] = T::narrow(scaled.max(0) as u16);
                 }
             }
         }
@@ -2412,7 +2408,7 @@ impl<'a> Dec<'a> {
         // 4:2:x format codes a single mode for the whole coding unit.
         // Monochrome slices of a separate-plane picture code no chroma mode.
         if !self.mono_slice() {
-            if self.pic.chroma_format_idc == 3 {
+            if self.pic.format.chroma_format_idc == 3 {
                 for i in 0..side {
                     for j in 0..side {
                         let (derived, dm) = self.chroma_mode_from(modes[2 * i + j]);
@@ -2450,7 +2446,7 @@ impl<'a> Dec<'a> {
             INTRA_CHROMA_TABLE[chroma as usize]
         };
         // 4:2:2 remaps the direction to account for the unequal subsampling.
-        if self.pic.chroma_format_idc == 2 {
+        if self.pic.format.chroma_format_idc == 2 {
             derived = MAP_CHROMA_422[derived as usize];
         }
         (derived, chroma == 4)
@@ -2659,8 +2655,7 @@ impl<'a> Dec<'a> {
             &ctx,
             self.sh.pred_weight.as_ref().filter(|_| weighted),
             self.sps,
-            [&mut self.pic.y, &mut self.pic.u, &mut self.pic.v],
-            self.pic.first_row,
+            &mut self.pic.rows.planes,
             (xp, yp),
             (npbw, npbh),
             &vi,
@@ -2844,7 +2839,7 @@ impl<'a> Dec<'a> {
         } else {
             forced
         };
-        let chroma_coding = !self.mono_slice() && (log2_tb > 2 || self.pic.chroma_format_idc == 3);
+        let chroma_coding = !self.mono_slice() && (log2_tb > 2 || self.pic.format.chroma_format_idc == 3);
         if chroma_coding {
             if trafo_depth == 0 || cbf_cb != 0 {
                 cbf_cb = self.bin(CBF_CHROMA + trafo_depth as usize) as u8;
@@ -2926,7 +2921,7 @@ impl<'a> Dec<'a> {
             // Monochrome slices of a separate-plane picture predict their
             // own colour plane with the luma intra mode.
             let comp = if self.mono_slice() { self.plane_id } else { 0 };
-            intra::predict(
+            intra::predict_on(
                 &mut self.pic,
                 comp,
                 x0,
@@ -2990,7 +2985,7 @@ impl<'a> Dec<'a> {
             // 4:4:4 codes a chroma mode per prediction block, so the chroma
             // transform block scans with its own mode rather than the coding
             // unit default.
-            let intra_mode_c = if self.pic.chroma_format_idc == 3 {
+            let intra_mode_c = if self.pic.format.chroma_format_idc == 3 {
                 self.pic.info.intra_chroma[self.pic.info.index(x0, y0)]
             } else {
                 intra_mode_c
@@ -3011,7 +3006,7 @@ impl<'a> Dec<'a> {
             if cbf_luma {
                 self.residual_block(x0, y0, log2_tb, 0, scan_l, self.qp_y, intra.then_some(intra_mode))?;
             }
-            if log2_tb > 2 || self.pic.chroma_format_idc == 3 {
+            if log2_tb > 2 || self.pic.format.chroma_format_idc == 3 {
                 let log2_c = log2_tb - self.pic.shift_x(1);
                 // cross_comp_pred syntax gate (7.3.8.10): CCP enabled,
                 // luma coded, and inter or derived (DM) chroma mode.
@@ -3024,7 +3019,7 @@ impl<'a> Dec<'a> {
                 self.chroma_unit(x_base, y_base, 2, cbf_cb, cbf_cr, scan_c, intra_mode_c, false)?;
             }
         } else if intra && !self.mono_slice() {
-            if log2_tb > 2 || self.pic.chroma_format_idc == 3 {
+            if log2_tb > 2 || self.pic.format.chroma_format_idc == 3 {
                 let log2_c = log2_tb - self.pic.shift_x(1);
                 self.chroma_predict(x0, y0, log2_c, intra_mode_c);
             } else if blk_idx == 3 {
@@ -3092,7 +3087,7 @@ impl<'a> Dec<'a> {
     fn chroma_predict(&mut self, x: usize, y: usize, log2_c: u32, mode: u8) {
         // 4:4:4 codes a mode per prediction block, so read the one that covers
         // this transform block instead of the coding unit default.
-        let mode = if self.pic.chroma_format_idc == 3 {
+        let mode = if self.pic.format.chroma_format_idc == 3 {
             self.pic.info.intra_chroma[self.pic.info.index(x, y)]
         } else {
             mode
@@ -3102,7 +3097,7 @@ impl<'a> Dec<'a> {
         let halves = if self.two_chroma_tbs() { 2 } else { 1 };
         for c in 1..3 {
             for h in 0..halves {
-                intra::predict(
+                intra::predict_on(
                     &mut self.pic,
                     c,
                     cx,
@@ -3130,7 +3125,7 @@ impl<'a> Dec<'a> {
         mode: u8,
         ccp: bool,
     ) -> Result<()> {
-        let mode = if self.pic.chroma_format_idc == 3 {
+        let mode = if self.pic.format.chroma_format_idc == 3 {
             self.pic.info.intra_chroma[self.pic.info.index(x, y)]
         } else {
             mode
@@ -3163,7 +3158,7 @@ impl<'a> Dec<'a> {
                 let ly = y + (h * n << sy);
                 let cyy = cy + h * n;
                 if intra {
-                    intra::predict(
+                    intra::predict_on(
                         &mut self.pic,
                         c,
                         cx,
@@ -3323,52 +3318,13 @@ impl<'a> Dec<'a> {
         }
         let (px, py) = (x >> self.pic.shift_x(cidx), y >> self.pic.shift_y(cidx));
         let max = (1i32 << bd) - 1;
-        let (pw, ph) = {
-            let p = self.pic.plane(cidx);
-            (p.width, p.height)
-        };
-        let top = self.pic.first_row_of(cidx);
         let plane = self.pic.plane_mut(cidx);
-        if crate::trace::enabled("OC_PRED") && cidx == 0 && px == 0 && py == 0 {
-            eprintln!(
-                "PREADD log2 {} mode {} part {} predrow {:?}",
-                log2_tb,
-                self.pred_mode,
-                self.part,
-                (0..n).map(|i| plane.get(px + i, py)).collect::<Vec<_>>()
-            );
-        }
-        for j in 0..n {
-            if py + j >= ph {
-                break;
-            }
-            let src = &res[j * n..j * n + n];
-            if px + n <= pw {
-                let base = (py + j - top) * pw + px;
-                // Row at a time, so the add runs over a contiguous slice
-                // instead of a bounds checked read and write per sample.
-                add_residual_row(&mut plane.data[base..base + n], src, max);
-            } else {
-                for i in 0..n {
-                    if px + i >= pw {
-                        break;
-                    }
-                    let v = plane.get(px + i, py + j - top) as i32 + src[i];
-                    plane.set(px + i, py + j - top, v.clamp(0, max) as u16);
-                }
-            }
-            if crate::trace::enabled("OC_WATCH") && px <= 7 && 7 < px + n && py + j == 0 {
-                eprintln!("MARK add (7,0) c{} = {} ptr {:p}", cidx, plane.get(7, 0), plane.data.as_ptr());
-            }
-        }
-        if crate::trace::enabled("OC_RECO") {
-            for j in 0..n {
-                let mut s = String::new();
-                for i in 0..n {
-                    s.push_str(&format!("*{:03x} ", plane.get(px + i, py + j)));
-                }
-                eprintln!("RECO-{:3}-{:3}-{} {}", px, py + j, cidx, s);
-            }
+        // Blocks may reach past the right and the lower side.
+        let w = n.min(plane.width().saturating_sub(px));
+        let h = n.min(plane.height().saturating_sub(py));
+        for (j, src) in res.chunks_exact(n).take(h).enumerate() {
+            let at = plane.at(px, py + j);
+            add_residual_row(&mut plane.data_mut()[at..at + w], &src[..w], max);
         }
     }
 

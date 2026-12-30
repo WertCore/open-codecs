@@ -8,10 +8,11 @@
 use std::sync::Arc;
 
 use crate::error::Result;
-use crate::frame::Frame;
+use crate::frame::{Frame, Strip};
 use crate::mc;
 use crate::param::Sps;
-use crate::picture::{PicInfo, Picture, Plane, PRED_INTRA, PRED_PCM};
+use crate::picture::{PicInfo, Picture, PRED_INTRA, PRED_PCM};
+use crate::simd::Sample;
 use crate::slice::{SliceType};
 use crate::slice_header::PredWeight;
 
@@ -673,16 +674,14 @@ pub fn amvp_list(
 
 /// Generates the prediction samples of one prediction unit in place (8.5.3.3).
 ///
-/// `planes` are the planes of the picture being decoded, which begin at the
-/// luma row `first_row`; `weights` is the
-/// explicit weighting table when the slice uses one.
+/// `planes` are those of the picture being decoded; `weights` is the explicit
+/// weighting table when the slice uses one.
 #[allow(clippy::too_many_arguments)]
-pub fn predict(
+pub fn predict<T: Sample>(
     ctx: &Ctx,
     weights: Option<&PredWeight>,
     sps: &Sps,
-    planes: [&mut Plane; 3],
-    first_row: usize,
+    planes: &mut [Strip<T>; 3],
     (xp, yp): (usize, usize),
     (width, height): (usize, usize),
     vi: &Motion,
@@ -692,8 +691,8 @@ pub fn predict(
     let refs: [Option<&Frame>; 2] = std::array::from_fn(|l| {
         vi.used[l].then(|| ctx.ref_picture(l, vi.ref_idx[l].max(0) as usize)).flatten()
     });
-    for (c, dst) in planes.into_iter().enumerate() {
-        if dst.width == 0 {
+    for (c, dst) in planes.iter_mut().enumerate() {
+        if dst.width() == 0 {
             continue;
         }
         let bd = if c == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
@@ -715,8 +714,9 @@ pub fn predict(
                 fy: (my & ((1 << bits) - 1)) as usize,
             }
         };
-        let stride = dst.width;
-        let out = &mut dst.data[(y - first_row / sh) * stride + x..];
+        let stride = dst.width();
+        let at = dst.at(x, y);
+        let out = &mut dst.data_mut()[at..];
         // A plain copy, which many static areas are.
         if let (None, true) = (weights, vi.used[0] != vi.used[1]) {
             let l = !vi.used[0] as usize;

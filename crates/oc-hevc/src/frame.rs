@@ -1,8 +1,10 @@
 //! Finished pictures, shared between the thread that decodes one and the ones
 //! that predict from it.
 //!
-//! A frame receives its samples row by row, after all in-loop filters. The
-//! rows below the published count belong to the writer alone, the ones above
+//! A picture is decoded where it stays: prediction, residuals and the in-loop
+//! filters all work on the samples of its frame. The rows from the published
+//! count on belong to the thread that decodes it, which holds them as
+//! [`Rows`]. To publish some it has to give them up first, and after that they
 //! never change again, so readers need no lock: they compare a counter and
 //! sleep only when the rows are not there yet. This is the one place in the
 //! crate that needs `unsafe` for more than vector instructions.
@@ -50,12 +52,6 @@ impl Pool {
 pub enum Stored<'a> {
     Bytes(&'a [u8]),
     Words(&'a [u16]),
-}
-
-/// [`Stored`] rows to be written.
-pub enum StoredMut<'a> {
-    Bytes(&'a mut [u8]),
-    Words(&'a mut [u16]),
 }
 
 /// One component. The samples are held by a raw pointer, since a reference to
@@ -219,30 +215,28 @@ impl Frame {
         }
     }
 
-    /// Rows `from..to` of component `c` for the decoding thread to fill.
+    /// Rows from `from` on of component `c`, for the thread that decodes the
+    /// frame. `None` if its samples are of another type.
     ///
     /// # Safety
     ///
-    /// Only the thread that decodes the frame may call this, only for rows it
-    /// has not published, and the slice must be gone before the next call for
-    /// the same rows and before they are published.
+    /// Nobody else may use these rows as long as the result lives.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn rows_mut(&self, c: usize, from: usize, to: usize) -> StoredMut<'_> {
-        let plane = &self.planes[c];
-        let (from, to) = (from.min(plane.height), to.min(plane.height));
-        assert!(from <= to);
-        let (start, len) = (from * plane.width, (to - from) * plane.width);
-        // SAFETY: in bounds by the lines above, exclusive by the contract. A
-        // byte has no alignment, and the buffer has one for every sample.
-        unsafe {
-            if plane.bytes {
-                let base = plane.data as *mut u8;
-                StoredMut::Bytes(std::slice::from_raw_parts_mut(base.add(start), len))
-            } else {
-                let base = plane.data as *mut u16;
-                StoredMut::Words(std::slice::from_raw_parts_mut(base.add(start), len))
-            }
+    unsafe fn rows_mut<T: Sample>(&self, c: usize, from: usize) -> Option<Strip<'_, T>> {
+        let Samples { width, height, data, bytes } = &self.planes[c];
+        let (width, height, data, bytes) = (*width, *height, *data, *bytes);
+        if bytes != (std::mem::size_of::<T>() == 1) {
+            return None;
         }
+        let from = from.min(height);
+        // SAFETY: in bounds by the lines above, exclusive by the contract. The
+        // buffer is aligned for 16 bits, and `T` is u8 or u16, which have no
+        // invalid values.
+        let data = unsafe {
+            let first = (data as *mut T).add(from * width);
+            std::slice::from_raw_parts_mut(first, (height - from) * width)
+        };
+        Some(Strip { data, width, height, first_row: from })
     }
 
     /// Waits until the first `rows` luma rows are final. False if they never
@@ -263,6 +257,23 @@ impl Frame {
                 return false;
             }
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Changes the progress under the lock, which keeps a reader from missing
+    /// the wake-up between its check and its sleep.
+    fn notify(&self, change: impl Fn(&Frame)) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        change(self);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Rows of luma for one of component `c`.
+    fn sub_h(&self, c: usize) -> usize {
+        match self.planes[c].height {
+            0 => 1,
+            height => self.format.height.div_ceil(height),
         }
     }
 
@@ -384,16 +395,98 @@ impl<'a> RefPlane<'a> {
     #[inline]
     pub fn rows(&self, from: usize, to: usize) -> Result<Stored<'a>, Error> {
         assert!(from <= to && to <= self.height);
-        let sub_h = if self.c == 0 {
-            1
-        } else {
-            self.frame.format.height.div_ceil(self.height)
-        };
+        let sub_h = self.frame.sub_h(self.c);
         if !self.frame.wait((to * sub_h).min(self.frame.format.height)) {
             return Err(INCOMPLETE);
         }
         // SAFETY: rows before the published count are never written again.
         Ok(unsafe { self.frame.planes[self.c].stored(from, to) })
+    }
+}
+
+/// Rows of one component that belong to a thread, from `first_row` on.
+pub struct Strip<'a, T> {
+    data: &'a mut [T],
+    width: usize,
+    height: usize,
+    first_row: usize,
+}
+
+impl<'a, T: Sample> Strip<'a, T> {
+    /// A whole plane.
+    pub fn new(data: &'a mut [T], width: usize, height: usize) -> Self {
+        assert!(data.len() == width * height);
+        Strip { data, width, height, first_row: 0 }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Rows of the whole plane.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Index of a sample of the plane in what [`Strip::data`] returns.
+    #[inline(always)]
+    pub fn at(&self, x: usize, y: usize) -> usize {
+        (y - self.first_row) * self.width + x
+    }
+
+    #[inline(always)]
+    pub fn data(&self) -> &[T] {
+        self.data
+    }
+
+    #[inline(always)]
+    pub fn data_mut(&mut self) -> &mut [T] {
+        self.data
+    }
+
+    /// Gives up the rows before `row`.
+    fn release(&mut self, row: usize) {
+        let row = row.clamp(self.first_row, self.height);
+        let gone = (row - self.first_row) * self.width;
+        self.data = &mut std::mem::take(&mut self.data)[gone..];
+        self.first_row = row;
+    }
+}
+
+/// The rows of a frame that are not published yet, or of a part of a picture
+/// that is put together later.
+pub struct Rows<'a, T> {
+    pub planes: [Strip<'a, T>; 3],
+    /// The frame and its writer's count of published rows, if they have one.
+    progress: Option<(&'a Frame, &'a mut usize)>,
+}
+
+impl<'a, T: Sample> Rows<'a, T> {
+    /// Rows that do not belong to a frame.
+    pub fn of(planes: [Strip<'a, T>; 3]) -> Self {
+        Rows { planes, progress: None }
+    }
+
+    /// Stores the motion of one coding tree block row. It has to come before
+    /// the last sample rows of that coding tree block row are published.
+    pub fn motion(&mut self, row: usize, motion: Vec<ColMotion>) {
+        if let Some((frame, _)) = &self.progress {
+            let _ = frame.motion[row].set(motion);
+        }
+    }
+
+    /// Makes all luma rows before `rows`, and the chroma rows that go with
+    /// them, available to readers. They cannot be changed any more.
+    pub fn publish(&mut self, rows: usize) {
+        let Some((frame, published)) = &mut self.progress else {
+            return;
+        };
+        assert!(rows >= **published && rows <= frame.format.height);
+        for (c, plane) in self.planes.iter_mut().enumerate() {
+            plane.release(rows.div_ceil(frame.sub_h(c)));
+        }
+        **published = rows;
+        frame.notify(|frame| frame.rows.store(rows, Ordering::Release));
     }
 }
 
@@ -412,36 +505,27 @@ impl Writer {
         }
     }
 
-    /// The rows of component `c` from the first unpublished one up to those
-    /// that belong to the luma row `to`, with the index of the first.
-    pub fn rows(&mut self, c: usize, to: usize) -> (usize, StoredMut<'_>) {
-        let height = self.frame.planes[c].height;
-        let sub_h = if c == 0 || height == 0 {
-            1
-        } else {
-            self.frame.format.height.div_ceil(height)
-        };
-        let from = self.published / sub_h;
-        assert!(to >= self.published);
+    /// Whether the samples take a byte each.
+    pub fn is_bytes(&self) -> bool {
+        self.frame.planes[0].bytes
+    }
+
+    /// The rows that are not published, if the samples are of type `T`.
+    pub fn rows<T: Sample>(&mut self) -> Option<Rows<'_, T>> {
+        let frame = &*self.frame;
+        let row = |c: usize| self.published.div_ceil(frame.sub_h(c));
         // SAFETY: a frame has one writer, borrowed mutably for as long as the
-        // slice lives, and `published` has not passed these rows.
-        (from, unsafe {
-            self.frame.rows_mut(c, from, to.div_ceil(sub_h))
-        })
-    }
-
-    /// Stores the motion of one coding tree block row. It has to come before
-    /// the last sample rows of that coding tree block row are published.
-    pub fn motion(&mut self, row: usize, motion: Vec<ColMotion>) {
-        let _ = self.frame.motion[row].set(motion);
-    }
-
-    /// Makes all luma rows before `rows`, and the chroma rows that go with
-    /// them, available to readers.
-    pub fn publish(&mut self, rows: usize) {
-        assert!(rows >= self.published && rows <= self.frame.format.height);
-        self.published = rows;
-        self.notify(|frame| frame.rows.store(rows, Ordering::Release));
+        // rows live. Readers only get rows before the published count, which
+        // meanwhile only `Rows::publish` changes, and it gives up the rows.
+        let planes = unsafe {
+            [
+                frame.rows_mut(0, row(0))?,
+                frame.rows_mut(1, row(1))?,
+                frame.rows_mut(2, row(2))?,
+            ]
+        };
+        let progress = Some((frame, &mut self.published));
+        Some(Rows { planes, progress })
     }
 
     /// Records an error that does not concern the samples of the frame.
@@ -469,13 +553,8 @@ impl Writer {
         }
     }
 
-    /// Changes the progress under the lock, which keeps a reader from missing
-    /// the wake-up between its check and its sleep.
     fn notify(&self, change: impl Fn(&Frame)) {
-        let state = self.frame.state.lock().unwrap_or_else(|e| e.into_inner());
-        change(&self.frame);
-        drop(state);
-        self.frame.changed.notify_all();
+        self.frame.notify(change);
     }
 }
 
@@ -527,18 +606,20 @@ mod tests {
                     }
                 });
             }
-            for to in [6, 16, 28, 32] {
-                for c in 0..3 {
-                    let width = frame.plane(c).width;
-                    let (from, StoredMut::Bytes(rows)) = writer.rows(c, to) else {
-                        panic!("8-bit samples are stored as bytes");
-                    };
-                    for (i, row) in rows.chunks_exact_mut(width).enumerate() {
-                        row.fill((from + i + 100 * c) as u8);
+            assert!(writer.rows::<u16>().is_none());
+            for part in [[6, 16], [28, 32]] {
+                let mut rows = writer.rows::<u8>().unwrap();
+                for to in part {
+                    for (c, plane) in rows.planes.iter_mut().enumerate() {
+                        let (from, width) = (plane.first_row, plane.width);
+                        for (i, row) in plane.data_mut().chunks_exact_mut(width).enumerate() {
+                            row.fill((from + i + 100 * c) as u8);
+                        }
                     }
+                    rows.publish(to);
+                    assert_eq!(rows.planes[1].first_row, to / 2);
+                    std::thread::yield_now();
                 }
-                writer.publish(to);
-                std::thread::yield_now();
             }
         });
         writer.finish(Ok(()));
@@ -552,13 +633,11 @@ mod tests {
     fn the_window_of_a_monochrome_frame_moves_to_the_origin() {
         let frame = frame_of(0);
         let mut writer = Writer::new(&frame);
-        let (_, StoredMut::Bytes(rows)) = writer.rows(0, 32) else {
-            panic!("8-bit samples are stored as bytes");
-        };
-        for (i, v) in rows.iter_mut().enumerate() {
+        let mut rows = writer.rows::<u8>().unwrap();
+        for (i, v) in rows.planes[0].data_mut().iter_mut().enumerate() {
             *v = (i / 32 + i % 32) as u8;
         }
-        writer.publish(32);
+        rows.publish(32);
         writer.finish(Ok(()));
         let [y, u, v] = frame.into_planes();
         assert_eq!(y.data[0], 6);

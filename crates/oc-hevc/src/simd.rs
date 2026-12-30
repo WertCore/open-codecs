@@ -1,13 +1,15 @@
 //! Loops that compilers vectorise, built for more than one instruction set.
 
+use crate::frame::Stored;
+
 /// Compiles a function a second time with AVX2 enabled, and picks the version
 /// for the CPU at run time. The source is the same, so there is no separate
 /// algorithm to keep correct. `$body` has to be `#[inline(always)]`.
 macro_rules! with_avx2 {
-    ($(#[$meta:meta])* pub fn $name:ident / $body:ident / $avx2:ident ($($arg:ident: $ty:ty),* $(,)?)) => {
+    ($(#[$meta:meta])* pub fn $name:ident / $body:ident / $avx2:ident $(<$t:ident: $bound:ident>)? ($($arg:ident: $ty:ty),* $(,)?)) => {
         $(#[$meta])*
         #[allow(clippy::too_many_arguments)]
-        pub fn $name($($arg: $ty),*) {
+        pub fn $name$(<$t: $bound>)?($($arg: $ty),*) {
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
                 // SAFETY: the CPU has the feature.
@@ -19,7 +21,7 @@ macro_rules! with_avx2 {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "avx2")]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn $avx2($($arg: $ty),*) {
+        unsafe fn $avx2$(<$t: $bound>)?($($arg: $ty),*) {
             $body($($arg),*)
         }
     };
@@ -111,6 +113,10 @@ pub trait Sample: Lane + Default {
     fn wide(self) -> u16;
     /// Drops the bits above those of the type, which samples do not have.
     fn narrow(v: u16) -> Self;
+    /// Stores eight values that are in the range of the type.
+    fn store(v: I16x8, d: &mut [Self; 8]);
+    /// Rows of a frame whose samples are of this type.
+    fn of(rows: Stored<'_>) -> Option<&[Self]>;
 }
 
 impl Sample for u8 {
@@ -123,6 +129,19 @@ impl Sample for u8 {
     fn narrow(v: u16) -> u8 {
         v as u8
     }
+
+    #[inline(always)]
+    fn store(v: I16x8, d: &mut [u8; 8]) {
+        v.store_bytes(d);
+    }
+
+    #[inline(always)]
+    fn of(rows: Stored<'_>) -> Option<&[u8]> {
+        match rows {
+            Stored::Bytes(rows) => Some(rows),
+            Stored::Words(_) => None,
+        }
+    }
 }
 
 impl Sample for u16 {
@@ -134,6 +153,19 @@ impl Sample for u16 {
     #[inline(always)]
     fn narrow(v: u16) -> u16 {
         v
+    }
+
+    #[inline(always)]
+    fn store(v: I16x8, d: &mut [u16; 8]) {
+        v.store_samples(d);
+    }
+
+    #[inline(always)]
+    fn of(rows: Stored<'_>) -> Option<&[u16]> {
+        match rows {
+            Stored::Words(rows) => Some(rows),
+            Stored::Bytes(_) => None,
+        }
     }
 }
 
@@ -189,10 +221,10 @@ impl I16x8 {
     /// `at + 8` must not exceed the length of `d`.
     #[inline(always)]
     #[allow(unsafe_code)]
-    pub unsafe fn store_samples_unchecked(self, d: &mut [u16], at: usize) {
+    pub unsafe fn store_samples_unchecked<T: Sample>(self, d: &mut [T], at: usize) {
         debug_assert!(at + 8 <= d.len());
         // SAFETY: in bounds by the contract.
-        self.store_samples(unsafe { &mut *(d.as_mut_ptr().add(at) as *mut [u16; 8]) })
+        T::store(self, unsafe { &mut *(d.as_mut_ptr().add(at) as *mut [T; 8]) })
     }
 }
 
@@ -268,6 +300,12 @@ mod imp {
         #[inline(always)]
         pub fn store_samples(self, d: &mut [u16; 8]) {
             unsafe { vst1q_u16(d.as_mut_ptr(), vreinterpretq_u16_s16(self.0)) }
+        }
+
+        /// Stores the low bytes.
+        #[inline(always)]
+        pub fn store_bytes(self, d: &mut [u8; 8]) {
+            unsafe { vst1_u8(d.as_mut_ptr(), vmovn_u16(vreinterpretq_u16_s16(self.0))) }
         }
 
         #[inline(always)]
@@ -412,6 +450,12 @@ mod imp {
             unsafe { _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, self.0) }
         }
 
+        /// Stores values from 0 to 255.
+        #[inline(always)]
+        pub fn store_bytes(self, d: &mut [u8; 8]) {
+            unsafe { _mm_storel_epi64(d.as_mut_ptr() as *mut __m128i, _mm_packus_epi16(self.0, self.0)) }
+        }
+
         #[inline(always)]
         pub fn splat(v: i16) -> Self {
             Self(unsafe { _mm_set1_epi16(v) })
@@ -544,6 +588,12 @@ mod imp {
         #[inline(always)]
         pub fn store_samples(self, d: &mut [u16; 8]) {
             *d = self.0.map(|v| v as u16);
+        }
+
+        /// Stores values from 0 to 255.
+        #[inline(always)]
+        pub fn store_bytes(self, d: &mut [u8; 8]) {
+            *d = self.0.map(|v| v as u8);
         }
 
         #[inline(always)]

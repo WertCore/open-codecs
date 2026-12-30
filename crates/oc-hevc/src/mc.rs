@@ -75,12 +75,12 @@ pub struct Position {
 
 /// Copies a block that needs no interpolation and lies inside the picture to
 /// `dst`, whose rows are `stride` apart. Returns false for any other block.
-pub fn copy_whole(
+pub fn copy_whole<T: Sample>(
     plane: RefPlane,
     at: Position,
     w: usize,
     h: usize,
-    dst: &mut [u16],
+    dst: &mut [T],
     stride: usize,
 ) -> Result<bool> {
     let inside = at.x >= 0
@@ -91,23 +91,12 @@ pub fn copy_whole(
         return Ok(false);
     }
     let (x, y) = (at.x as usize, at.y as usize);
-    fn copy<T: Sample>(
-        src: &[T],
-        width: usize,
-        x: usize,
-        w: usize,
-        dst: &mut [u16],
-        stride: usize,
-    ) {
-        for (to, from) in dst.chunks_mut(stride).zip(src.chunks_exact(width)) {
-            for (to, from) in to[..w].iter_mut().zip(&from[x..x + w]) {
-                *to = from.wide();
-            }
-        }
-    }
-    match plane.rows(y, y + h)? {
-        Stored::Bytes(src) => copy(src, plane.width, x, w, dst, stride),
-        Stored::Words(src) => copy(src, plane.width, x, w, dst, stride),
+    // The references have the format of the picture.
+    let Some(src) = T::of(plane.rows(y, y + h)?) else {
+        return Ok(false);
+    };
+    for (to, from) in dst.chunks_mut(stride).zip(src.chunks_exact(plane.width)) {
+        to[..w].copy_from_slice(&from[x..x + w]);
     }
     Ok(true)
 }
@@ -447,28 +436,28 @@ pub enum Combine {
 with_avx2! {
     /// Writes the prediction of a `w` by `h` block to `dst`, whose rows are
     /// `stride` apart. `used` names the lists that take part.
-    pub fn combine / combine_body / combine_avx2 (
+    pub fn combine / combine_body / combine_avx2 <T: Sample> (
         scratch: &Scratch,
         used: [bool; 2],
         combine: Combine,
         bit_depth: u32,
         w: usize,
         h: usize,
-        dst: &mut [u16],
+        dst: &mut [T],
         stride: usize,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn combine_body(
+fn combine_body<T: Sample>(
     scratch: &Scratch,
     used: [bool; 2],
     combine: Combine,
     bit_depth: u32,
     w: usize,
     h: usize,
-    dst: &mut [u16],
+    dst: &mut [T],
     stride: usize,
 ) {
     let max = (1i32 << bit_depth) - 1;
@@ -505,7 +494,7 @@ fn combine_body(
             let log2wd = log2_denom + shift1;
             let round = (o0 + o1 + 1) << log2wd;
             each_row2(dst, stride, l0, l1, w, h, |a, b| {
-                ((a as i32 * w0 + b as i32 * w1 + round) >> (log2wd + 1)).clamp(0, max) as u16
+                ((a as i32 * w0 + b as i32 * w1 + round) >> (log2wd + 1)).clamp(0, max)
             });
         }
         (
@@ -520,7 +509,7 @@ fn combine_body(
             let log2wd = log2_denom + shift1;
             let round = 1i32 << (log2wd - 1);
             each_row(dst, stride, single, w, h, |a| {
-                (((a as i32 * weight + round) >> log2wd) + offset).clamp(0, max) as u16
+                (((a as i32 * weight + round) >> log2wd) + offset).clamp(0, max)
             });
         }
     }
@@ -530,7 +519,7 @@ fn combine_body(
 /// group in a [`Block`].
 #[inline(always)]
 #[allow(unsafe_code)]
-fn each_group(dst: &mut [u16], stride: usize, w: usize, h: usize, f: impl Fn(usize) -> I16x8) {
+fn each_group<T: Sample>(dst: &mut [T], stride: usize, w: usize, h: usize, f: impl Fn(usize) -> I16x8) {
     assert!(h > 0 && h <= STRIDE && w <= STRIDE && (h - 1) * stride + w <= dst.len());
     let whole = w / GROUP * GROUP;
     for y in 0..h {
@@ -539,8 +528,8 @@ fn each_group(dst: &mut [u16], stride: usize, w: usize, h: usize, f: impl Fn(usi
             unsafe { f(y * STRIDE + x).store_samples_unchecked(dst, y * stride + x) };
         }
         if whole < w {
-            let mut last = [0; GROUP];
-            f(y * STRIDE + whole).store_samples(&mut last);
+            let mut last = [T::default(); GROUP];
+            T::store(f(y * STRIDE + whole), &mut last);
             for (d, v) in dst[y * stride + whole..][..w - whole].iter_mut().zip(last) {
                 *d = v;
             }
@@ -549,28 +538,35 @@ fn each_group(dst: &mut [u16], stride: usize, w: usize, h: usize, f: impl Fn(usi
 }
 
 #[inline(always)]
-fn each_row(dst: &mut [u16], stride: usize, a: &Block, w: usize, h: usize, f: impl Fn(i16) -> u16) {
+fn each_row<T: Sample>(
+    dst: &mut [T],
+    stride: usize,
+    a: &Block,
+    w: usize,
+    h: usize,
+    f: impl Fn(i16) -> i32,
+) {
     for (row, a) in dst.chunks_mut(stride).zip(a.chunks_exact(STRIDE)).take(h) {
         for (d, &a) in row[..w].iter_mut().zip(&a[..w]) {
-            *d = f(a);
+            *d = T::narrow(f(a) as u16);
         }
     }
 }
 
 #[inline(always)]
-fn each_row2(
-    dst: &mut [u16],
+fn each_row2<T: Sample>(
+    dst: &mut [T],
     stride: usize,
     a: &Block,
     b: &Block,
     w: usize,
     h: usize,
-    f: impl Fn(i16, i16) -> u16,
+    f: impl Fn(i16, i16) -> i32,
 ) {
     let rows = a.chunks_exact(STRIDE).zip(b.chunks_exact(STRIDE));
     for (row, (a, b)) in dst.chunks_mut(stride).zip(rows).take(h) {
         for ((d, &a), &b) in row[..w].iter_mut().zip(&a[..w]).zip(&b[..w]) {
-            *d = f(a, b);
+            *d = T::narrow(f(a, b) as u16);
         }
     }
 }

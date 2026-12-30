@@ -4,7 +4,10 @@
 //! left corner sample, positive indices run along the top row and negative
 //! indices down the left column, exactly as clause 8.4.4.2.2 describes.
 
-use crate::picture::{Picture, PRED_INTER, PRED_SKIP};
+use crate::picture::{Canvas, Picture, PRED_INTER, PRED_SKIP};
+#[cfg(target_arch = "x86_64")]
+use crate::simd::I16x8;
+use crate::simd::Sample;
 
 pub const PLANAR: u8 = 0;
 pub const DC: u8 = 1;
@@ -27,8 +30,8 @@ const INV_ANGLE: [i32; 15] = [
 /// the coding tree block: clause 8.4.4.2.2 never reaches below the current CTB
 /// row, because the samples there are not reconstructed yet.
 #[allow(clippy::too_many_arguments)]
-fn build_border<const N: usize>(
-    pic: &Picture,
+fn build_border<T: Sample, const N: usize>(
+    pic: &Canvas<T>,
     c: usize,
     x: usize,
     y: usize,
@@ -40,8 +43,8 @@ fn build_border<const N: usize>(
 ) {
     let (sx, sy) = (pic.shift_x(c), pic.shift_y(c));
     let plane = pic.plane(c);
-    let pw = plane.width;
-    let ph = plane.height;
+    let pw = plane.width();
+    let ph = plane.height();
     let size = 4 * N + 1;
     let off = 2 * N;
 
@@ -54,7 +57,7 @@ fn build_border<const N: usize>(
     // Availability is a property of the 4x4 luma cell (slice, tile and z
     // order), so the border is walked one cell run at a time and the z
     // address is one table lookup for the interleaved cell coordinates.
-    let width_in_ctbs = pic.width.div_ceil(1usize << log2_ctb);
+    let width_in_ctbs = pic.format.width.div_ceil(1usize << log2_ctb);
     let tb_per_ctb = 1usize << (log2_ctb - log2_min_tb);
     let tb_mask = tb_per_ctb - 1;
     let ctb_tb_area = tb_per_ctb * tb_per_ctb;
@@ -78,8 +81,7 @@ fn build_border<const N: usize>(
                 && matches!(pic.info.pred_mode[idx], PRED_INTER | PRED_SKIP))
             && z_of(lx, ly) <= curr_addr
     };
-    let data = plane.data.as_slice();
-    let top = pic.first_row_of(c);
+    let data = plane.data();
 
     let mut n_avail = 0usize;
     // Left column, indices -(i+1).
@@ -96,7 +98,7 @@ fn build_border<const N: usize>(
                 let mut k = 0;
                 while k < count {
                     let yy = y + i + k;
-                    border[off - (i + k) - 1] = data[(yy - top) * pw + col] as i32;
+                    border[off - (i + k) - 1] = data[plane.at(col, yy)].wide() as i32;
                     n_avail += 1;
                     k += 1;
                 }
@@ -114,10 +116,10 @@ fn build_border<const N: usize>(
             let idx = pic.info.index(lx, ly);
             if cell_ok(idx, lx, ly) {
                 let count = chunk.min(2 * N - i).min(pw - (x + i));
-                let row = (y - 1 - top) * pw;
+                let row = plane.at(x, y - 1);
                 let mut k = 0;
                 while k < count {
-                    border[off + i + k + 1] = data[row + x + i + k] as i32;
+                    border[off + i + k + 1] = data[row + i + k].wide() as i32;
                     n_avail += 1;
                     k += 1;
                 }
@@ -131,7 +133,7 @@ fn build_border<const N: usize>(
         let ly = (y - 1) << sy;
         let idx = pic.info.index(lx, ly);
         if cell_ok(idx, lx, ly) {
-            border[off] = data[(y - 1 - top) * pw + (x - 1)] as i32;
+            border[off] = data[plane.at(x - 1, y - 1)].wide() as i32;
             n_avail += 1;
         }
     }
@@ -159,7 +161,7 @@ fn build_border<const N: usize>(
     // Clause 8.4.4.2.2 filters luma and, with 4:4:4 sampling, chroma too.
     // The filter runs in place: each output reads only the corner and the
     // outer endpoints, which are left untouched.
-    let filtered_component = c == 0 || pic.chroma_format_idc == 3;
+    let filtered_component = c == 0 || pic.format.chroma_format_idc == 3;
     if filtered_component && !pic.intra_smoothing_disabled && N > 4 && mode != DC && filter_flag(N, mode) {
         // Strong smoothing is for luma only, even with 4:4:4 sampling.
         let bi_int = strong
@@ -231,47 +233,44 @@ fn filter_flag(n: usize, mode: u8) -> bool {
     }
 }
 
-/// Store 8 clamped i32 lanes as u16 (AVX2 shuffle pack, identical to
-/// per-sample `clamp(0, max) as u16` for in-range results).
+/// Stores 8 lanes, clamped to the sample range.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn store8_u16_avx2(
+unsafe fn store8_avx2<T: Sample>(
     v: std::arch::x86_64::__m256i,
     maxv: std::arch::x86_64::__m256i,
-    dst: *mut u16,
+    dst: *mut T,
 ) {
     use std::arch::x86_64::*;
     let v = _mm256_max_epi32(_mm256_setzero_si256(), _mm256_min_epi32(v, maxv));
-    let shuf = _mm256_setr_epi8(
-        0, 1, 4, 5, 8, 9, 12, 13, -128, -128, -128, -128, -128, -128, -128, -128,
-        0, 1, 4, 5, 8, 9, 12, 13, -128, -128, -128, -128, -128, -128, -128, -128,
-    );
-    let packed = _mm256_shuffle_epi8(v, shuf);
-    let compact = _mm256_permute4x64_epi64(packed, 0b00_00_10_00);
-    _mm_storeu_si128(dst as *mut __m128i, _mm256_castsi256_si128(compact));
-}
-
-/// Fill a slice with one u16 value (AVX2 stores, scalar tail).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn fill_u16_avx2(out: &mut [u16], val: u16) {
-    use std::arch::x86_64::*;
-    let v = _mm256_set1_epi16(val as i16);
-    let mut c = 0usize;
-    while c + 16 <= out.len() {
-        _mm256_storeu_si256(out.as_mut_ptr().add(c) as *mut __m256i, v);
-        c += 16;
-    }
-    while c < out.len() {
-        out[c] = val;
-        c += 1;
-    }
+    let mut lanes = [0i32; 8];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, v);
+    T::store(I16x8::from_wide(&lanes), &mut *(dst as *mut [T; 8]));
 }
 
 /// Predicts one square transform block of `n` component samples at (x, y).
 #[allow(clippy::too_many_arguments)]
 pub fn predict(
     pic: &mut Picture,
+    c: usize,
+    x: usize,
+    y: usize,
+    n: usize,
+    mode: u8,
+    strong: bool,
+    disable_boundary_filter: bool,
+    log2_ctb: u32,
+    log2_min_tb: u32,
+) {
+    pic.with_canvas(|canvas| {
+        predict_on(canvas, c, x, y, n, mode, strong, disable_boundary_filter, log2_ctb, log2_min_tb)
+    });
+}
+
+/// [`predict`] on a picture that is being decoded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_on<T: Sample>(
+    pic: &mut Canvas<T>,
     c: usize,
     x: usize,
     y: usize,
@@ -298,8 +297,8 @@ pub fn predict(
 macro_rules! define_predict_into {
     ($name:ident, $n:expr) => {
         #[allow(clippy::too_many_arguments)]
-        fn $name(
-            out: &mut [u16],
+        fn $name<T: Sample>(
+            out: &mut [T],
             stride: usize,
             border: &[i32; 4 * $n + 1],
             mode: u8,
@@ -313,8 +312,8 @@ macro_rules! define_predict_into {
     let _ = use_avx2;
     let off = 2 * N;
     #[inline(always)]
-    fn clip_to(v: i32, max: i32) -> u16 {
-        v.clamp(0, max) as u16
+    fn clip_to<T: Sample>(v: i32, max: i32) -> T {
+        T::narrow(v.clamp(0, max) as u16)
     }
 
     match mode {
@@ -378,7 +377,7 @@ macro_rules! define_predict_into {
                                 v,
                                 _mm256_set1_epi32((log2 + 1) as i32),
                             );
-                            store8_u16_avx2(
+                            store8_avx2(
                                 v,
                                 _mm256_set1_epi32(max),
                                 out.as_mut_ptr().add(yy * stride + xx),
@@ -405,21 +404,9 @@ macro_rules! define_predict_into {
                 dc += border[off - i - 1];
             }
             dc = (dc + N as i32) >> (N.trailing_zeros() + 1);
-            let dc16 = clip_to(dc, max);
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 && N >= 16 {
-                // SAFETY: AVX2 checked; whole-row helpers.
-                for yy in 0..N {
-                    unsafe { fill_u16_avx2(&mut out[yy * stride..yy * stride + N], dc16) }
-                }
-            } else {
-                for yy in 0..N {
-                    out[yy * stride..yy * stride + N].fill(dc16);
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
+            let flat = clip_to(dc, max);
             for yy in 0..N {
-                out[yy * stride..yy * stride + N].fill(dc16);
+                out[yy * stride..yy * stride + N].fill(flat);
             }
             if c == 0 && N < 32 {
                 out[0] = clip_to((border[off - 1] + 2 * dc + border[off + 1] + 2) >> 2, max);
@@ -496,7 +483,7 @@ macro_rules! define_predict_into {
                                 } else {
                                     r1
                                 };
-                                store8_u16_avx2(
+                                store8_avx2(
                                     v,
                                     _mm256_set1_epi32(max),
                                     out.as_mut_ptr().add(yy * stride + xx),
@@ -584,8 +571,8 @@ macro_rules! define_predict_into {
                                 } else {
                                     r1
                                 };
-                                let mut tmp = [0u16; 8];
-                                store8_u16_avx2(
+                                let mut tmp = [T::default(); 8];
+                                store8_avx2(
                                     v,
                                     _mm256_set1_epi32(max),
                                     tmp.as_mut_ptr(),
@@ -628,8 +615,8 @@ macro_rules! define_predict_into {
 macro_rules! define_predict_block {
     ($name:ident, $into:ident, $n:expr) => {
         #[allow(clippy::too_many_arguments)]
-        fn $name(
-            pic: &mut Picture,
+        fn $name<T: Sample>(
+            pic: &mut Canvas<T>,
             c: usize,
             x: usize,
             y: usize,
@@ -642,7 +629,7 @@ macro_rules! define_predict_block {
             const N: usize = $n;
 
     let mut border = [-1i32; 4 * N + 1];
-    build_border::<N>(pic, c, x, y, strong, mode, log2_ctb, log2_min_tb, &mut border);
+    build_border::<T, N>(pic, c, x, y, strong, mode, log2_ctb, log2_min_tb, &mut border);
     let off = 2 * N;
     if crate::trace::enabled("OC_ITRACE") {
         let mut s = String::new();
@@ -665,12 +652,12 @@ macro_rules! define_predict_block {
     // edge uses a stack buffer of exactly the block size.
     let (pw, ph) = {
         let p = pic.plane(c);
-        (p.width, p.height)
+        (p.width(), p.height())
     };
     if x + N <= pw && y + N <= ph {
-        let base = (y - pic.first_row_of(c)) * pw + x;
         let plane = pic.plane_mut(c);
-        let out = &mut plane.data[base..];
+        let base = plane.at(x, y);
+        let out = &mut plane.data_mut()[base..];
         $into(
             out,
             pw,
@@ -682,7 +669,7 @@ macro_rules! define_predict_block {
             use_avx2,
         );
     } else {
-        let mut edge = [0u16; N * N];
+        let mut edge = [T::default(); N * N];
         $into(
             &mut edge,
             N,
@@ -693,7 +680,6 @@ macro_rules! define_predict_block {
             disable_boundary_filter,
             use_avx2,
         );
-        let top = pic.first_row_of(c);
         let plane = pic.plane_mut(c);
         if x < pw {
             let w = N.min(pw - x);
@@ -701,8 +687,8 @@ macro_rules! define_predict_block {
                 if y + yy >= ph {
                     break;
                 }
-                let base = (y + yy - top) * pw + x;
-                plane.data[base..base + w].copy_from_slice(&edge[yy * N..yy * N + w]);
+                let base = plane.at(x, y + yy);
+                plane.data_mut()[base..base + w].copy_from_slice(&edge[yy * N..yy * N + w]);
             }
         }
     }
