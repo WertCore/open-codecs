@@ -408,6 +408,11 @@ extracted ITU packages, each decode is also compared with the JM reference
 YUV next to its bitstream; without it the summary says that this second
 oracle was not checked.
 
+`cargo run --release -p oc-avc --example fuzz -- 60 1` damages the H.264 test
+streams for 60 seconds from seed 1, mostly in parameter sets and slice headers.
+It fails if the decoder panics or hangs, or gives other pictures or errors with
+several threads than with one.
+
 `cargo test --release` runs the unit tests, including the inverse
 quantisation with scaling factors, the scaling list tables and derivation
 rules from clause 7.4.5, and a round trip of the list writer against the
