@@ -6,6 +6,7 @@
 //! Field pictures and MBAFF frames are rejected per slice by name.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::bitreader::{ebsp_to_rbsp, BitReader};
 use crate::error::{Error, Result};
@@ -586,7 +587,7 @@ impl Pps {
     /// PPS may precede its SPS (7.4.1.2.1 only requires both before they
     /// are activated); 4:2:0 is assumed then, which is wrong only for
     /// 4:4:4, a format whose slices are rejected anyway.
-    pub fn parse_with(nal: &[u8], sps_lookup: Option<&HashMap<u32, Sps>>) -> Result<Pps> {
+    pub fn parse_with(nal: &[u8], sps_lookup: Option<&HashMap<u32, Arc<Sps>>>) -> Result<Pps> {
         if nal.len() < 2 {
             return Err(Error::InvalidParameterSet("PPS too short"));
         }
@@ -699,8 +700,8 @@ impl Pps {
 /// Parameter set store keyed by id.
 #[derive(Debug, Clone, Default)]
 pub struct ParamSets {
-    pub sps: HashMap<u32, Sps>,
-    pub pps: HashMap<u32, Pps>,
+    pub sps: HashMap<u32, Arc<Sps>>,
+    pub pps: HashMap<u32, Arc<Pps>>,
 }
 
 #[cfg(test)]

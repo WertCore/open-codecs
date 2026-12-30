@@ -1,11 +1,69 @@
 //! Picture storage.
 
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
+use crate::shared::SharedPicture;
+
+/// The samples of one plane: either owned, or those of a decoded frame the
+/// decoder may still be predicting from. Reads as a byte slice; writing to
+/// a decoder's frame copies it first.
+#[derive(Clone)]
+pub struct Samples(Store);
+
+#[derive(Clone)]
+enum Store {
+    Owned(Vec<u8>),
+    Frame(Arc<SharedPicture>, usize),
+}
+
+impl Samples {
+    /// Plane `i` of `frame`, which must be completely decoded.
+    pub(crate) fn of(frame: &Arc<SharedPicture>, i: usize) -> Samples {
+        Samples(Store::Frame(frame.clone(), i))
+    }
+}
+
+impl From<Vec<u8>> for Samples {
+    fn from(data: Vec<u8>) -> Samples {
+        Samples(Store::Owned(data))
+    }
+}
+
+impl Deref for Samples {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Store::Owned(data) => data,
+            Store::Frame(frame, i) => frame.planes()[*i].data,
+        }
+    }
+}
+
+impl DerefMut for Samples {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if let Store::Frame(..) = self.0 {
+            self.0 = Store::Owned(self.to_vec());
+        }
+        match &mut self.0 {
+            Store::Owned(data) => data,
+            Store::Frame(..) => unreachable!("replaced by a copy above"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Samples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{} samples]", self.len())
+    }
+}
+
 /// One 8-bit image plane.
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub width: usize,
     pub height: usize,
-    pub data: Vec<u8>,
+    pub data: Samples,
 }
 
 /// A read-only view of a plane: `data` may hold only the first rows
@@ -30,7 +88,7 @@ impl Plane {
         Plane {
             width,
             height,
-            data: vec![0; width * height],
+            data: vec![0; width * height].into(),
         }
     }
 
@@ -72,11 +130,8 @@ pub struct Picture {
     pub u: Plane,
     pub v: Plane,
     pub poc: i32,
-    /// Decoder-unique identity (reference-picture comparisons).
+    /// Identity among the pictures the decoder holds at one time.
     pub id: i32,
-    /// Per-MB metadata (filled when the picture completes; needed for
-    /// collocated motion in direct prediction).
-    pub mb_infos: Vec<crate::mbinfo::MbInfo>,
 }
 
 impl Picture {
@@ -110,7 +165,6 @@ impl Picture {
             v: Plane::new(cw, ch),
             poc: 0,
             id: -1,
-            mb_infos: Vec::new(),
         }
     }
 
