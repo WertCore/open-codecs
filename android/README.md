@@ -13,9 +13,11 @@ decode via `oc-heif` (HEVC/AV1), stills via `oc-image`
 `oc-player`. There is no `VideoView`/`MediaCodec`, no
 `BitmapFactory`/`loadThumbnail`/`MediaMetadataRetriever`, and no
 `Bitmap.compress` in the app. (Framework pieces that remain are not
-codecs: `Bitmap` as an in-memory pixel surface, `ExifInterface` read
-for metadata/orientation only, `AudioTrack` as a PCM sink,
-`MediaStore`/`MediaScannerConnection`/`WallpaperManager` plumbing.)
+codecs: `Bitmap` as an in-memory pixel surface for stills and video
+thumbnails, `ExifInterface` read for metadata/orientation only,
+`SurfaceView`/`ANativeWindow` for video output composition and `AAudio`
+as the PCM sink, `MediaStore`/`MediaScannerConnection`/`WallpaperManager`
+plumbing.)
 
 > **Status: full gallery app; build- and emulator-verified.**
 > Debug (`assembleDebug`) and unsigned release (`assembleRelease`)
@@ -24,10 +26,12 @@ for metadata/orientation only, `AudioTrack` as a PCM sink,
 > `liboc_heic_jni.so` for arm64-v8a and x86_64, carrying the
 > `oc-heif`, `oc-image` and `oc-player` JNI bridges. Host tests are
 > green (`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`:
-> 19 passed; `tests/image.ps1`: 21 passed, 0 failed;
-> `tests/playback.ps1`: all checks passed; `tests/avc.ps1`: 35
-> passed). The viewer (JPEG/PNG/WebP lossy+lossless/GIF/BMP/
-> progressive+grayscale JPEG/HEIC stills, and MP4 video with the
+> 20 passed; `cargo test --release -p oc-player`: 13 unit + 7
+> integration passed; `tests/image.ps1`: 21 passed, 0 failed;
+> `tests/playback.ps1`: all checks passed; `tests/avc.ps1`: 37
+> passed, 9 unchanged known gaps). The viewer (JPEG/PNG/WebP
+> lossy+lossless/GIF/BMP/progressive+grayscale JPEG/HEIC stills, and
+> MP4 video over the native `ANativeWindow` + AAudio path with the
 > bottom scrubber + filmstrip) was exercised on the MuMu emulator
 > (Android 12, x86_64) with screenshots; see “Known gaps” for what
 > remains unverified.
@@ -58,24 +62,32 @@ for metadata/orientation only, `AudioTrack` as a PCM sink,
   (existing `ZoomableImageView`, no zoom slider - Photos-style).
 - **Video playback in Rust**: video pages play through the pure-Rust
   `oc-player` core (MP4/Matroska/WebM/WAV demux; AVC/HEVC/AV1/VP8/VP9/VVC
-  video and AAC/MP3 audio) via `PlaybackNative` JNI + `RustVideoView`
-  (SurfaceView blit + AudioTrack PCM sink, PTS pacing, bottom seek
-  bar above the thumbnail filmstrip, loop, tap to play/pause). If the
-  native library or stream is unavailable the page shows a named
-  error state — there is no platform `VideoView` fallback. The file
-  is read into memory for the Rust player (gallery clips; streaming
-  is future work) and RGBA frames are capped at 1920 px on the
-  longest edge. The MP4 `tkhd` display matrix (0/90/180/270°) is
-  applied to RGBA output, so portrait phone videos and their
-  thumbnails render upright. Audio is pumped with non-blocking
-  `AudioTrack` writes so a full audio buffer never stalls video pacing.
-  A file opens with one decoder thread, which is all that a thumbnail
-  or a neighbouring page needs; `useAllThreads` changes to one per
-  core, up to eight, when the video plays. A damaged picture is left
-  out, damaged audio is silent, and playback goes on. Colours follow
-  what the video or its container says; HDR (HLG and PQ) is mapped to
-  SDR. Frames larger than the cap are made smaller before the
-  conversion, which 4K needs to play in time.
+  video and AAC/MP3 audio) with a **native playback engine**: `nativeStart`
+  hands the opened `PlaybackHandle` and the SurfaceView's `Surface` to a
+  Rust playback thread (`android/oc-heic-jni/src/native.rs`), which owns
+  decoding, PTS pacing, frame presentation and audio output end to end.
+  There are **no per-frame JNI calls**, no Java byte arrays, no `Bitmap`
+  and no `Canvas` on the playback path. Each converted RGBA frame is
+  copied straight into a locked `ANativeWindow` buffer; SurfaceFlinger
+  scales and rotates it while compositing (`ANativeWindow_setBuffersTransform`
+  from the MP4 `tkhd` display matrix, 0/90/180/270°), so no scalar
+  rotation/downscale pass is needed. PCM16 is written to an `AAudio` stream
+  from the same thread with non-blocking writes, so a full audio buffer
+  never stalls video pacing. Kotlin (`RustVideoView`) aspect-fits the
+  `SurfaceView`, forwards play/pause/seek/surface commands, and polls
+  progress/state at ~30 Hz on the main thread. If the native library or
+  stream is unavailable the page shows a named error state — there is no
+  platform `VideoView` fallback. The file is read into memory for the Rust
+  player (gallery clips; streaming is future work) and RGBA frames are
+  capped at 1920 px on the longest edge. SDR colour conversion is
+  vectorised (AVX2/NEON) and threaded (`oc-player/src/rgba.rs`,
+  `rgba_simd.rs`). A file opens with one decoder thread, which is all that
+  a thumbnail or a neighbouring page needs; playback switches to one per
+  core, up to eight. A damaged picture is left out, damaged audio is
+  silent, and playback goes on. Colours follow what the video or its
+  container says; HDR (HLG and PQ) is mapped to SDR. Frames larger than
+  the cap are downscaled before the conversion, which 4K needs to play in
+  time.
 - **Stills in Rust**: JPEG/PNG/WebP/GIF/BMP decode (and PNG/JPEG
   encode for share/save-copy and the on-disk thumbnail cache) go
   through the in-house `oc-image` crate via `ImageNative` JNI — see
@@ -137,10 +149,11 @@ org.opencodecs.ocphotos
 │                      256 px cap
 ├── HeicNative         JNI bridge → Bitmap + metadata, named errors
 ├── ImageNative        JNI bridge → oc-image decode/encode (PNG/JPEG)
-├── PlaybackNative     JNI bridge → oc-player handle, packed info /
-│                      video (RGBA/NV12/P010) / audio (PCM16) packets
-├── RustVideoView      video page: decode thread, PTS pacing,
-│                      SurfaceView blit, AudioTrack, seek bar
+├── PlaybackNative     JNI bridge → oc-player handles/packets (still-image
+│                      thumbnails+durations) and native session control
+│                      (start/surface/play/pause/seek/poll/release)
+├── RustVideoView      video page: aspect-fitted SurfaceView + native
+│                      session; main-thread event/progress poll, seek bar
 ├── ZoomableImageView  pinch/pan/fling, double-tap cycle, single-tap
 └── ShareCacheProvider serves shared PNG/JPEG from cache/shared
 ```
@@ -174,6 +187,9 @@ android/
 │   │                          downscale-capped decode + box downscale,
 │   │                          v2 packed header, host tests
 │   ├── src/jni.rs             hand-rolled JNI glue (raw JNIEnv pointers)
+│   ├── src/native.rs          Android-only native playback engine:
+│   │                          ANativeWindow render + AAudio sink +
+│   │                          decode/pacing thread (no per-frame JNI)
 │   ├── src/playback.rs        oc-player handle + packed info/video/
 │                              audio wire formats, host tests
 │   ├── src/image.rs           oc-image decode (capped) + PNG/JPEG
@@ -196,8 +212,8 @@ android/
             ├── ThumbLoader.kt         async thumbnails (pool + LRU + disk)
             ├── HeicNative.kt          JNI bridge → Bitmap, named errors
             ├── ImageNative.kt         oc-image JNI: stills decode/encode
-            ├── PlaybackNative.kt      oc-player JNI: open/info/frames/audio
-            ├── RustVideoView.kt       video page: pacing, SurfaceView, PCM
+            ├── PlaybackNative.kt      oc-player JNI: open/frames/audio + native session
+            ├── RustVideoView.kt       video page: native session, poll, SurfaceView
             ├── ZoomableImageView.kt   pinch/pan/fling, double-tap, tap
             └── ShareCacheProvider.kt  serves shared PNG/JPEG from cache/shared
 ```
@@ -410,15 +426,16 @@ again, so the APK needs a new build and a pass on a device.
 | `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
 | JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
 | `oc-image` still codecs vs FFmpeg oracles (PNG/JPEG/GIF/BMP/WebP decode + PNG/JPEG encode round-trips) | host | `tests/image.ps1` → 21 passed, 0 failed |
-| `oc-player` threads, seeks and damaged files | host | `cargo test --release -p oc-player` → passed |
+| `oc-player` threads, seeks and damaged files | host | `cargo test --release -p oc-player` → 13 unit + 7 integration passed |
 | Playback packing (info/video/audio) + `oc-player` host oracle | host | same crate tests + `tests/playback.ps1` → all checks passed (byte-exact video vs FFmpeg, audio ≤1e-4, timings ≤1 µs) |
+| `oc-player` decode + SIMD RGBA speed | host (i5-12500T) | `examples/bench` release: 1080p H.264 3.76 ms/f (decode 0.32 + RGBA 3.44), 1080p HEVC 4.25 ms/f, 1080p HEVC 10-bit 6.45 ms/f, 720p H.264 2.12 ms/f — comfortably above 60/120 fps frame budgets |
 | JNI crate type-checks for Android ARM64 + x86_64 | host | `cargo check --target aarch64-linux-android --release` (and x86_64) → ok |
 | `.so` link for arm64-v8a + x86_64 | this machine (NDK 27.2.12479018) | `cargo ndk … build --release` → ok |
 | Gradle wrapper generation (8.9) | this machine | `gradle wrapper --gradle-version 8.9` → ok, jar/scripts committed |
 | Debug APK build + `.so` packaging | this machine | `./gradlew assembleDebug` → `BUILD SUCCESSFUL`; `aapt2 dump badging`: label `OC Photos`, package `org.opencodecs.ocphotos`, launcher `GalleryActivity`; both `.so` files in the APK |
 | Unsigned release APK build | this machine | `./gradlew assembleRelease` → `BUILD SUCCESSFUL` (`app-release-unsigned.apk`, 7,974,304 bytes) |
-| Rust video playback on device | MuMu emulator (Android 12, x86_64) | 640×480 H.264 MP4 pages play in `RustVideoView` with the bottom scrubber + filmstrip advancing (screenshots); 1080p clip plays all frames (~90 ms/frame, CPU-bound on the emulator); 90°/270° `tkhd`-rotated clips render upright (frame + thumbnail) |
-| Rust video playback on real phone | Samsung SM-A505F (Android 11, arm64-v8a, 1080×2340) | debug APK installed; 5 pushed MP4s (H.264 480p/720p/1080p, HEVC 1080p 8-bit, H.264+AAC) play in `RustVideoView` with the bottom scrubber row (play/pause, seek bar, right-aligned elapsed/total time) visible (screenshots); same APK also installed on the device after adding rotation support; latest debug APK (rotation + in-place gallery pinch density) installed and opened on the unlocked device (`real_gal_base.png`); two-finger injection is not possible there without root, so pinch feel remains a manual phone check |
+| Native Rust video playback (ANativeWindow + AAudio, zero per-frame JNI) | MuMu emulator (Android 12, x86_64, 4 cores) | debug APK: 1080p H.264, 1080p HEVC 8-bit, 1080p HEVC 10-bit, 720p H.264, 90°/270° `tkhd` clips (upright via `setBuffersTransform`) and H.264+AAC clip all render correctly (screenshots); pause freezes the frame and flips the glyph, seek while paused renders the target frame and resumes from it, loop wraps at the clip end, HOME/back-to-foreground resumes; `logcat` has no playback/AAudio errors; playback thread ~18% of one core at 1080p30 with the decoder threads nearly idle |
+| Rust video playback on real phone | Samsung SM-A505F (Android 11, arm64-v8a, 1080×2340) | earlier SurfaceView+AudioTrack path: debug APK installed, 5 pushed MP4s (H.264 480p/720p/1080p, HEVC 1080p 8-bit, H.264+AAC) played in `RustVideoView` with the bottom scrubber row visible (screenshots), including 90°/270° rotation; native ANativeWindow+AAudio APK still needs a real-phone pass |
 | `oc-player` rotation | host | `ocplayback --rgba` on FFmpeg `-display_rotation 90/180/270` remuxes matches the expected clockwise rotation pixel-exactly and the orientation of FFmpeg's auto-rotated output; unit tests cover the `tkhd` matrix and RGBA rotation mapping |
 | `oc-image` stills on device | MuMu emulator | viewer pages for JPEG, PNG (incl. alpha/palette), WebP (lossy + lossless-alpha), GIF, BMP, progressive JPEG and grayscale JPEG all render, with filmstrip thumbnails generated by `oc-image` |
 | On-device/emulator runtime | this machine (MuMu emulator, Android 12 / API 32, x86_64) | installed and exercised end to end: Library (all segments), Collections, album drill-down, search, selection mode, viewer, info panel, dark mode; no crashes in `logcat -s AndroidRuntime:E` |
@@ -466,12 +483,13 @@ available via `tests/corpus.ps1` downloads for manual checks.
   is shown, matching `ocheic`).
 - Source chroma/bit depth are not exposed by oc-heif's RGBA API, so
   the info panel reports the 8-bit RGBA output honestly instead.
-- Rust video playback (`RustVideoView`) is verified on the MuMu
-  emulator and on a real SM-A505F for H.264/HEVC MP4 (silent and with
-  AAC audio, rotated and unrotated); long-video seeking, non-MP4
-  containers on device, and real-device audio output still deserve a
-  pass. The player also reads
-  the whole file into memory (`open_path` exists for real filesystem
-  paths, but MediaStore/SAF URIs go through bytes), RGBA frames are
-  capped at 1920 px, and audio layouts other than mono/stereo/5.1/7.1
+- Rust video playback (`RustVideoView`) uses the native `ANativeWindow` +
+  `AAudio` engine and is verified on the MuMu emulator for H.264/HEVC
+  MP4 (8- and 10-bit), 90°/270° rotation and AAC audio; pause/resume,
+  seek, loop and background/foreground were exercised there. A real-phone
+  pass of this native path, long-video seeking, non-MP4 containers on
+  device, and audible real-device audio still deserve a check. The player
+  also reads the whole file into memory (`open_path` exists for real
+  filesystem paths, but MediaStore/SAF URIs go through bytes), RGBA frames
+  are capped at 1920 px, and audio layouts other than mono/stereo/5.1/7.1
   play silently instead of being downmixed.

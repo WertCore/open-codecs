@@ -99,6 +99,14 @@ impl PlaybackHandle {
             .map_err(|_| "playback handle lock poisoned".to_string())
     }
 
+    /// Take the underlying player for the native playback thread, which owns
+    /// it exclusively for the rest of the session.
+    pub fn into_player(self) -> Player {
+        self.player
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Packed media info; see the module docs for the layout.
     pub fn info_packed(&self) -> Result<Vec<u8>, String> {
         Ok(pack_info(self.lock()?.info()))

@@ -1,5 +1,7 @@
 package org.opencodecs.ocphotos
 
+import android.view.Surface
+
 /**
  * Media metadata returned by [PlaybackNative.info] (77-byte v1 buffer,
  * big-endian; see the Rust `playback` module in `android/oc-heic-jni`).
@@ -52,13 +54,13 @@ class AudioPacket(
  * (pure-Rust MP4/Matroska/WebM/WAV demux plus AVC/HEVC/AV1/VP8/VP9/VVC
  * video and AAC/MP3 audio decode; no platform codecs are used).
  *
- * [open] returns an opaque handle (0 on failure, after throwing
- * `IllegalArgumentException` with a `PLAYBACK_INVALID: ...` message);
- * every other call takes that handle, and [close] releases it.
- * [nextVideo] and [nextAudio] return `null` at end of stream.
- * Calls are thread-safe: the native side serialises access to the
- * player, so seeking from the UI thread while a decode thread is
- * pulling frames is safe (it simply waits for the current call).
+ * Two layers share this bridge: legacy handle calls for still-image
+ * thumbnails and durations ([open]/[info]/[nextVideo]/[nextAudio]/[close],
+ * serialised on the Rust side) and the native playback session
+ * ([nativeStart] ... [nativeRelease]), which hands the player to a Rust
+ * thread that decodes, paces, writes RGBA into an `ANativeWindow` and
+ * pumps PCM16 to AAudio without any per-frame JNI.  Kotlin only sends
+ * control commands and polls progress/events on the main thread.
  */
 class PlaybackNative {
     /** Opens media already in memory; returns the player handle. */
@@ -97,6 +99,43 @@ class PlaybackNative {
     /** Releases the player behind [handle]; 0 is a no-op. */
     external fun close(handle: Long)
 
+    /**
+     * Starts a native playback session that takes ownership of
+     * [playerHandle] (never call [close] on it afterwards) and renders
+     * directly to [surface] through an `ANativeWindow`, playing audio
+     * through AAudio.  No per-frame JNI calls are made; progress and
+     * state events are polled from the main thread.  Returns a session
+     * handle (0 after throwing; the player handle is closed either way).
+     */
+    external fun nativeStart(
+        playerHandle: Long,
+        surface: Surface?,
+        playNow: Boolean,
+        loop: Boolean,
+    ): Long
+
+    /** Attaches, replaces or (null) detaches the output surface. */
+    external fun nativeSetSurface(session: Long, surface: Surface?): Boolean
+
+    /** Packed `(displayWidth << 32) | displayHeight` after rotation. */
+    external fun nativeDisplaySize(session: Long): Long
+
+    external fun nativePlay(session: Long)
+    external fun nativePause(session: Long)
+    external fun nativeSeek(session: Long, ptsNs: Long): Boolean
+
+    /** Latest unread presented PTS (ns), or [Long.MIN_VALUE] if none. */
+    external fun nativeTakeProgress(session: Long): Long
+
+    /** Unread event bits: [EVENT_STATE_CHANGED] / [EVENT_PLAYING] / [EVENT_ENDED] / [EVENT_ERROR]. */
+    external fun nativeTakeEvents(session: Long): Int
+
+    /** Consumes the pending error message, if any. */
+    external fun nativeTakeError(session: Long): String?
+
+    /** Stops the playback thread and releases the player, window and audio. */
+    external fun nativeRelease(session: Long)
+
     /** Smoke test: returns e.g. `oc-player-jni 0.1.0`. */
     external fun version(): String
 
@@ -123,6 +162,11 @@ class PlaybackNative {
         const val FORMAT_RGBA = 0
         const val FORMAT_NV12 = 1
         const val FORMAT_P010 = 2
+
+        const val EVENT_STATE_CHANGED = 1
+        const val EVENT_PLAYING = 2
+        const val EVENT_ENDED = 4
+        const val EVENT_ERROR = 8
 
         const val INFO_VERSION = 1
         const val INFO_SIZE = 77

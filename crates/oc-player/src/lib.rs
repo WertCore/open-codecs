@@ -183,6 +183,27 @@ impl VideoFrame {
         }
     }
 
+    /// Like [`Self::to_rgba_near`], but returns the frame in coded orientation
+    /// without applying [`Self::rotation`]; the renderer applies the rotation
+    /// when presenting (for example with an `ANativeWindow` buffer transform).
+    pub fn to_rgba_near_unrotated(&self, max_dim: usize) -> (usize, usize, Vec<u8>) {
+        let whole = || {
+            let width = self.frame.info.width;
+            let height = self.frame.info.height;
+            (width, height, to_rgba(&self.frame))
+        };
+        match max_dim {
+            0 => whole(),
+            _ => match rgba::reduced(&self.frame, max_dim) {
+                Some(frame) => {
+                    let (width, height) = (frame.info.width, frame.info.height);
+                    (width, height, to_rgba(&frame))
+                }
+                None => whole(),
+            },
+        }
+    }
+
     fn upright(&self, frame: &Frame) -> (usize, usize, Vec<u8>) {
         let (width, height) = (frame.info.width, frame.info.height);
         rotate_rgba_cw(to_rgba(frame), width, height, self.rotation)

@@ -41,6 +41,8 @@
 
 pub mod image;
 pub mod jni;
+#[cfg(target_os = "android")]
+pub mod native;
 pub mod playback;
 
 /// Default cap on the longest edge of a decoded image handed to

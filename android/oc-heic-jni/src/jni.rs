@@ -558,6 +558,235 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_version(
 }
 
 // ---------------------------------------------------------------------
+// Native playback session: org.opencodecs.ocphotos.PlaybackNative
+//
+// Kotlin hands over the opened PlaybackHandle (ownership transfers to the
+// session) plus a Surface; the Rust playback thread then owns decoding,
+// pacing, ANativeWindow rendering and AAudio output with no per-frame JNI.
+
+#[cfg(target_os = "android")]
+unsafe fn session_ref<'a>(
+    env: *mut JNIEnv,
+    handle: i64,
+) -> Option<&'a crate::native::NativeSession> {
+    if handle == 0 {
+        playback_error(env, "closed playback session");
+        return None;
+    }
+    Some(unsafe { &*(handle as *const crate::native::NativeSession) })
+}
+
+#[cfg(target_os = "android")]
+unsafe fn new_java_string(env: *mut JNIEnv, text: &str) -> JObject {
+    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
+    let clean = text.replace('\0', " ");
+    let c = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
+    unsafe { new_string_utf(env, c.as_ptr()) }
+}
+
+/// Kotlin: `PlaybackNative.nativeStart(Long, Surface?, Boolean, Boolean): Long`
+///
+/// Takes ownership of `player_handle` even when starting fails (the handle is
+/// closed/dropped).  `surface` may be null; attach it later with
+/// `nativeSetSurface`.  Returns the session handle, or 0 after throwing.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeStart(
+    env: *mut JNIEnv,
+    _this: JObject,
+    player_handle: i64,
+    surface: JObject,
+    play_now: u8,
+    loop_video: u8,
+) -> i64 {
+    if env.is_null() {
+        return 0;
+    }
+    if player_handle == 0 {
+        playback_error(env, "closed player handle");
+        return 0;
+    }
+    let playback = unsafe { Box::from_raw(player_handle as *mut PlaybackHandle) };
+    let window = unsafe {
+        crate::native::window_from_surface(env as *mut c_void, surface as *mut c_void)
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        crate::native::NativeSession::start(*playback, window, play_now != 0, loop_video != 0)
+    }));
+    match result {
+        Ok(Ok(session)) => Box::into_raw(Box::new(session)) as i64,
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            0
+        }
+        Err(_) => {
+            playback_error(env, "native playback failed to start");
+            0
+        }
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativeSetSurface(Long, Surface?): Boolean`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetSurface(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+    surface: JObject,
+) -> u8 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(session) = (unsafe { session_ref(env, session) }) else {
+        return 0;
+    };
+    let window = unsafe {
+        crate::native::window_from_surface(env as *mut c_void, surface as *mut c_void)
+    };
+    session.set_surface(window);
+    1
+}
+
+/// Kotlin: `PlaybackNative.nativeDisplaySize(Long): Long`
+///
+/// Packed `(width << 32) | height` of the presentation-orientation video.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeDisplaySize(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+) -> i64 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(session) = (unsafe { session_ref(env, session) }) else {
+        return 0;
+    };
+    let (width, height) = session.display_size();
+    ((width as u64) << 32 | height as u64) as i64
+}
+
+/// Kotlin: `PlaybackNative.nativePlay(Long)`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePlay(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+) {
+    if env.is_null() {
+        return;
+    }
+    if let Some(session) = unsafe { session_ref(env, session) } {
+        session.play();
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativePause(Long)`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePause(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+) {
+    if env.is_null() {
+        return;
+    }
+    if let Some(session) = unsafe { session_ref(env, session) } {
+        session.pause();
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativeSeek(Long, Long): Boolean`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSeek(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+    pts_ns: i64,
+) -> u8 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(session) = (unsafe { session_ref(env, session) }) else {
+        return 0;
+    };
+    session.seek(pts_ns);
+    1
+}
+
+/// Kotlin: `PlaybackNative.nativeTakeProgress(Long): Long`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeProgress(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+) -> i64 {
+    if env.is_null() {
+        return i64::MIN;
+    }
+    match unsafe { session_ref(env, session) } {
+        Some(session) => session.take_progress(),
+        None => i64::MIN,
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativeTakeEvents(Long): Int`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeEvents(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+) -> std::os::raw::c_int {
+    if env.is_null() {
+        return 0;
+    }
+    match unsafe { session_ref(env, session) } {
+        Some(session) => session.take_events(),
+        None => 0,
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativeTakeError(Long): String?`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeError(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+) -> JObject {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(session) = (unsafe { session_ref(env, session) }) else {
+        return std::ptr::null_mut();
+    };
+    match session.take_error() {
+        Some(text) => unsafe { new_java_string(env, &text) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativeRelease(Long)`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeRelease(
+    _env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+) {
+    if session != 0 {
+        drop(unsafe { Box::from_raw(session as *mut crate::native::NativeSession) });
+    }
+}
+
+// ---------------------------------------------------------------------
 // Still images: org.opencodecs.ocphotos.ImageNative
 //
 // `decode` uses the same 19-byte v2 packed buffer as HeicNative.
