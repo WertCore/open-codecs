@@ -173,16 +173,20 @@ impl Core {
         self.fed_parameter_sets = false;
     }
 
-    fn feed(&mut self, nals: &[&[u8]]) -> std::result::Result<Vec<Frame>, String> {
+    /// Decodes all units and adds the frames that are ready to `frames`. The
+    /// error may belong to an earlier picture than these units do, so it does
+    /// not keep the others from being decoded.
+    fn feed(&mut self, nals: &[&[u8]], frames: &mut Vec<Frame>) -> std::result::Result<(), String> {
         let codec = self.codec;
         let decoder = self.decoder.get_or_insert_with(|| codec.create());
-        let mut frames = Vec::new();
+        let mut result = Ok(());
         for nal in nals {
-            if let Some(frame) = decoder.decode(nal)? {
-                frames.push(frame);
+            match decoder.decode(nal) {
+                Ok(frame) => frames.extend(frame),
+                Err(error) => result = result.and(Err(error)),
             }
         }
-        Ok(frames)
+        result
     }
 
     /// The frames left at the end of the stream. A picture that failed is
@@ -364,26 +368,25 @@ fn receive(&self, data: &[u8]) -> Result<()> {
         return Err(E_FAIL.into());
     };
     let mut frames = Vec::new();
+    let mut result = Ok(());
     {
         let mut core = self.core.lock().unwrap();
         if !core.fed_parameter_sets {
             let parameter_sets = std::mem::take(&mut core.parameter_sets);
             let sets: Vec<&[u8]> = parameter_sets.iter().map(|set| set.as_slice()).collect();
-            match core.feed(&sets) {
-                Ok(mut pictures) => frames.append(&mut pictures),
-                Err(error) => return Self::fail(&mut core, error),
+            if let Err(error) = core.feed(&sets, &mut frames) {
+                return Self::fail(&mut core, error);
             }
             core.fed_parameter_sets = true;
         }
-        match core.feed(&nals) {
-            Ok(mut pictures) => frames.append(&mut pictures),
-            Err(error) => return Self::fail(&mut core, error),
+        if let Err(error) = core.feed(&nals, &mut frames) {
+            result = Self::fail(&mut core, error);
         }
     }
     for frame in &frames {
         self.push_picture(frame)?;
     }
-    Ok(())
+    result
 }
 
 fn fail(core: &mut Core, error: String) -> Result<()> {
