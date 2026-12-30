@@ -448,25 +448,7 @@ impl<P: Pixel> Recon<P> {
             self.wide = wide;
             return done;
         }
-        let (subx, suby) = params.sub(area.plane);
-        let (width, height) = picture.size(area.plane);
-        let fetch = Fetch {
-            x: ((area.x as i32) << SUBPEL_BITS) + ((2 * motion.mv.x as i32) >> subx),
-            y: ((area.y as i32) << SUBPEL_BITS) + ((2 * motion.mv.y as i32) >> suby),
-            w: area.w,
-            h: area.h,
-            filter_x: remap_filter(motion.filters[1], area.full_w),
-            filter_y: remap_filter(motion.filters[0], area.full_h),
-            bit_depth: params.bit_depth,
-        };
-        let rows = mc::rows_needed(fetch.y, area.h, height);
-        let source = Source {
-            first: rows.start,
-            samples: picture.rows(area.plane, rows).ok_or(INCOMPLETE)?,
-            stride: picture.stride(area.plane),
-            width,
-            height,
-        };
+        let (source, fetch) = fetch(scene, picture, area, motion)?;
         if let Output::List(list) = output {
             mc::prepare(source, fetch, &mut self.mc, list);
         } else {
@@ -490,7 +472,7 @@ impl<P: Pixel> Recon<P> {
         if let Output::List(list) = output {
             for (to, from) in self.mc.lists[list].chunks_exact_mut(mc::STRIDE).zip(rows) {
                 for (to, &v) in to.iter_mut().zip(from) {
-                    *to = (v - mc::BIAS) as i16;
+                    *to = (v - P::BIAS as i32) as i16;
                 }
             }
             return;
@@ -552,7 +534,7 @@ impl<P: Pixel> Recon<P> {
                     shear,
                     depth,
                     compound,
-                    &mut self.mc.edge,
+                    &mut self.mc.edges[0],
                     &mut block,
                 );
                 let w = (area.w - x).min(8);
@@ -687,6 +669,9 @@ impl<P: Pixel> Recon<P> {
                     warp,
                 }
             };
+            if compound && self.predict_mean(scene, block, area, [motion(0), motion(1)], target)? {
+                continue;
+            }
             if compound {
                 self.predict_motion(scene, area, motion(0), Output::List(0), target)?;
                 self.predict_motion(scene, area, motion(1), Output::List(1), target)?;
@@ -719,6 +704,33 @@ impl<P: Pixel> Recon<P> {
             }
         }
         Ok(())
+    }
+
+    /// Predicts a compound block from the mean of two references, if that is
+    /// what it takes and both only have to be moved.
+    fn predict_mean(
+        &mut self,
+        scene: &Scene,
+        block: &Block,
+        area: Area,
+        motions: [Motion; 2],
+        target: &mut Target<P>,
+    ) -> Result<bool> {
+        let picture = |motion: Motion| scene.references[motion.reference as usize - 1].as_deref();
+        let moved = |motion: Motion| {
+            motion.warp.is_none() && !scene.frame.params.scaled[motion.reference as usize]
+        };
+        if block.compound != COMPOUND_AVERAGE || !motions.into_iter().all(moved) {
+            return Ok(false);
+        }
+        let [a, b] = motions.map(|motion| {
+            let picture = picture(motion).ok_or(INCOMPLETE)?;
+            fetch(scene, picture, area, motion)
+        });
+        let ((a, fetch_a), (b, fetch_b)) = (a?, b?);
+        let to = Self::output(target, &mut [], &area, Output::Picture);
+        mc::mean([a, b], [fetch_a, fetch_b], &mut self.mc, to);
+        Ok(true)
     }
 
     /// Combines the two predictions of a compound block.
@@ -891,6 +903,36 @@ impl<P: Pixel> Recon<P> {
         }
         Ok(())
     }
+}
+
+/// Where a prediction from a reference of the frame's own size comes from.
+fn fetch<'a, P: Pixel>(
+    scene: &Scene,
+    picture: &'a Picture,
+    area: Area,
+    motion: Motion,
+) -> Result<(Source<'a, P>, Fetch)> {
+    let params = &scene.frame.params;
+    let (subx, suby) = params.sub(area.plane);
+    let (width, height) = picture.size(area.plane);
+    let fetch = Fetch {
+        x: ((area.x as i32) << SUBPEL_BITS) + ((2 * motion.mv.x as i32) >> subx),
+        y: ((area.y as i32) << SUBPEL_BITS) + ((2 * motion.mv.y as i32) >> suby),
+        w: area.w,
+        h: area.h,
+        filter_x: remap_filter(motion.filters[1], area.full_w),
+        filter_y: remap_filter(motion.filters[0], area.full_h),
+        bit_depth: params.bit_depth,
+    };
+    let rows = mc::rows_needed(fetch.y, area.h, height);
+    let source = Source {
+        first: rows.start,
+        samples: picture.rows(area.plane, rows).ok_or(INCOMPLETE)?,
+        stride: picture.stride(area.plane),
+        width,
+        height,
+    };
+    Ok((source, fetch))
 }
 
 /// Distance weights process (section 7.11.3.15).

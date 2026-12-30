@@ -5,10 +5,10 @@
 /// for the CPU at run time. The source is the same, so there is no separate
 /// algorithm to keep correct. `$body` has to be `#[inline(always)]`.
 macro_rules! with_avx2 {
-    ($(#[$meta:meta])* pub fn $name:ident $(<$($g:ident: $bound:path),*>)? / $body:ident / $avx2:ident ($($arg:ident: $ty:ty),* $(,)?)) => {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident $(<$($g:ident: $bound:path),*>)? / $body:ident / $avx2:ident ($($arg:ident: $ty:ty),* $(,)?)) => {
         $(#[$meta])*
         #[allow(clippy::too_many_arguments)]
-        pub fn $name $(<$($g: $bound),*>)? ($($arg: $ty),*) {
+        $vis fn $name $(<$($g: $bound),*>)? ($($arg: $ty),*) {
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
                 // SAFETY: the CPU has the feature.
@@ -53,7 +53,16 @@ impl Factor {
 
 /// Anything that can be read into [`I16x8`] lanes.
 pub trait Lane: Copy + Default {
+    /// Whether a filter over these values leaves room in 16 bits.
+    const NARROW: bool = false;
+
     fn load(s: &[Self; 8]) -> I16x8;
+
+    /// Products of sixteen with a factor that is not negative, modulo 2^16.
+    #[inline(always)]
+    fn products(s: &[Self; 16], by: Factor) -> [I16x8; 2] {
+        Self::add_products::<false>([I16x8::splat(0); 2], s, by)
+    }
 
     /// `sum + s * by`, modulo 2^16. `NEGATIVE` tells the sign of the factor,
     /// which can be 0 in any case.
@@ -97,6 +106,20 @@ pub fn halves_mut<T>(s: &mut [T; 16]) -> [&mut [T; 8]; 2] {
     ]
 }
 
+/// `M` values from `at` on.
+#[inline(always)]
+pub fn part<T, const M: usize>(s: &[T], at: usize) -> &[T; M] {
+    s[at..at + M].try_into().expect("the length is constant")
+}
+
+/// The same for writing.
+#[inline(always)]
+pub fn part_mut<T, const M: usize>(s: &mut [T], at: usize) -> &mut [T; M] {
+    (&mut s[at..at + M])
+        .try_into()
+        .expect("the length is constant")
+}
+
 impl Lane for i16 {
     #[inline(always)]
     fn load(s: &[i16; 8]) -> I16x8 {
@@ -112,6 +135,13 @@ impl Lane for u16 {
 }
 
 impl Lane for u8 {
+    const NARROW: bool = true;
+
+    #[inline(always)]
+    fn products(s: &[u8; 16], by: Factor) -> [I16x8; 2] {
+        U8x16::load(s).products(by.bytes)
+    }
+
     #[inline(always)]
     fn load(s: &[u8; 8]) -> I16x8 {
         I16x8::load_u8(s)
@@ -138,6 +168,11 @@ impl Lane for u8 {
 
 /// A sample as planes store it.
 pub trait Pixel: Lane + Send + Sync + 'static {
+    /// Whether samples are bytes.
+    const BYTES: bool;
+    /// What is taken from intermediate predictions, which makes the range of
+    /// high bit depths, -20588 to 33823, fit 16 bits.
+    const BIAS: i16;
     fn get(self) -> i32;
     /// Stores a value that is within the bit depth.
     fn put(v: i32) -> Self;
@@ -148,16 +183,28 @@ pub trait Pixel: Lane + Send + Sync + 'static {
     /// Stores lanes clipped to 0 and `max`, the largest value of a sample.
     fn store_clipped(v: I16x8, max: i16, d: &mut [Self; 8]);
 
-    /// [`Pixel::store_clipped`] for sixteen.
+    /// Means, rounded up.
     #[inline(always)]
-    fn store_both_clipped(v: [I16x8; 2], max: i16, d: &mut [Self; 16]) {
+    fn means<const N: usize>(a: &[Self; N], b: &[Self; N], to: &mut [Self; N]) {
+        for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
+            *to = Self::put((a.get() + b.get() + 1) >> 1);
+        }
+    }
+
+    /// Shifts lanes right by `n`, rounding, and stores them clipped.
+    #[inline(always)]
+    fn store_both_rounded(v: [I16x8; 2], n: u32, max: i16, d: &mut [Self; 16]) {
         let [lo, hi] = halves_mut(d);
-        Self::store_clipped(v[0], max, lo);
-        Self::store_clipped(v[1], max, hi);
+        let round = |v: I16x8| if n > 0 { v.round_shr(n) } else { v };
+        Self::store_clipped(round(v[0]), max, lo);
+        Self::store_clipped(round(v[1]), max, hi);
     }
 }
 
 impl Pixel for u16 {
+    const BYTES: bool = false;
+    const BIAS: i16 = 8192;
+
     #[inline(always)]
     fn get(self) -> i32 {
         self as i32
@@ -185,6 +232,9 @@ impl Pixel for u16 {
 }
 
 impl Pixel for u8 {
+    const BYTES: bool = true;
+    const BIAS: i16 = 0;
+
     #[inline(always)]
     fn get(self) -> i32 {
         self as i32
@@ -211,8 +261,22 @@ impl Pixel for u8 {
     }
 
     #[inline(always)]
-    fn store_both_clipped(v: [I16x8; 2], _: i16, d: &mut [u8; 16]) {
-        U8x16::narrow(v).store(d)
+    fn means<const N: usize>(a: &[u8; N], b: &[u8; N], to: &mut [u8; N]) {
+        let mut at = 0;
+        while at + 16 <= N {
+            let mean = U8x16::load(part(a, at)).mean(U8x16::load(part(b, at)));
+            mean.store(part_mut(to, at));
+            at += 16;
+        }
+        while at < N {
+            to[at] = ((a[at] as u16 + b[at] as u16 + 1) >> 1) as u8;
+            at += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn store_both_rounded(v: [I16x8; 2], n: u32, _: i16, d: &mut [u8; 16]) {
+        U8x16::narrow_round(v, n).store(d)
     }
 }
 
@@ -491,6 +555,12 @@ mod imp {
             Self(unsafe { vqaddq_s16(self.0, o.0) })
         }
 
+        /// Shifts lanes left, modulo 2^16.
+        #[inline(always)]
+        pub fn shl(self, n: u32) -> Self {
+            Self(unsafe { vshlq_s16(self.0, vdupq_n_s16(n as i16)) })
+        }
+
         #[inline(always)]
         pub fn shr(self, n: u32) -> Self {
             Self(unsafe { vshlq_s16(self.0, vdupq_n_s16(-(n as i16))) })
@@ -520,10 +590,44 @@ mod imp {
             Self(unsafe { vqmovun_high_s16(vqmovun_s16(v[0].0), v[1].0) })
         }
 
-        /// `(v + 2^4) >> 5`, clipped to 0 and 255.
+        /// Shifts right by `n`, rounding, and clips to 0 and 255.
         #[inline(always)]
-        pub fn narrow_round_shr5(v: [I16x8; 2]) -> Self {
-            Self(unsafe { vqrshrun_high_n_s16::<5>(vqrshrun_n_s16::<5>(v[0].0), v[1].0) })
+        pub fn narrow_round(v: [I16x8; 2], n: u32) -> Self {
+            // One instruction does all of it, if the shift is a constant.
+            macro_rules! narrow {
+                ($n:literal) => {
+                    vqrshrun_high_n_s16::<$n>(vqrshrun_n_s16::<$n>(v[0].0), v[1].0)
+                };
+            }
+            unsafe {
+                match n {
+                    0 => Self::narrow(v),
+                    4 => Self(narrow!(4)),
+                    5 => Self(narrow!(5)),
+                    6 => Self(narrow!(6)),
+                    _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
+                }
+            }
+        }
+
+        /// `(self + o + 1) >> 1`.
+        #[inline(always)]
+        pub fn mean(self, o: Self) -> Self {
+            Self(unsafe { vrhaddq_u8(self.0, o.0) })
+        }
+
+        /// `self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn products(self, by: U8x16) -> [I16x8; 2] {
+            unsafe {
+                [
+                    I16x8(vreinterpretq_s16_u16(vmull_u8(
+                        vget_low_u8(self.0),
+                        vget_low_u8(by.0),
+                    ))),
+                    I16x8(vreinterpretq_s16_u16(vmull_high_u8(self.0, by.0))),
+                ]
+            }
         }
 
         /// `sum + self * by`, modulo 2^16.
@@ -619,6 +723,43 @@ mod imp {
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
             unsafe { Self(vdupq_n_s32(v), vdupq_n_s32(v)) }
+        }
+
+        /// `a * ta + b * tb`.
+        #[inline(always)]
+        pub fn products(a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+            unsafe {
+                let lo = vmull_n_s16(vget_low_s16(a.0), ta);
+                let hi = vmull_high_n_s16(a.0, ta);
+                Self(
+                    vmlal_n_s16(lo, vget_low_s16(b.0), tb),
+                    vmlal_high_n_s16(hi, b.0, tb),
+                )
+            }
+        }
+
+        /// `(self + 2^(n - 1)) >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn round_shr_narrow(self, n: u32) -> I16x8 {
+            macro_rules! narrow {
+                ($n:literal) => {
+                    vqrshrn_high_n_s32::<$n>(vqrshrn_n_s32::<$n>(self.0), self.1)
+                };
+            }
+            unsafe {
+                I16x8(match n {
+                    2 => narrow!(2),
+                    4 => narrow!(4),
+                    6 => narrow!(6),
+                    8 => narrow!(8),
+                    10 => narrow!(10),
+                    _ => {
+                        let by = vdupq_n_s32(-(n as i32));
+                        let lo = vqmovn_s32(vrshlq_s32(self.0, by));
+                        vqmovn_high_s32(lo, vrshlq_s32(self.1, by))
+                    }
+                })
+            }
         }
 
         /// `self + a * ta + b * tb`.
@@ -910,6 +1051,12 @@ mod imp {
             Self(unsafe { _mm_adds_epi16(self.0, o.0) })
         }
 
+        /// Shifts lanes left, modulo 2^16.
+        #[inline(always)]
+        pub fn shl(self, n: u32) -> Self {
+            Self(unsafe { _mm_sll_epi16(self.0, _mm_cvtsi32_si128(n as i32)) })
+        }
+
         #[inline(always)]
         pub fn shr(self, n: u32) -> Self {
             Self(unsafe { _mm_sra_epi16(self.0, _mm_cvtsi32_si128(n as i32)) })
@@ -954,10 +1101,25 @@ mod imp {
             Self(unsafe { _mm_packus_epi16(v[0].0, v[1].0) })
         }
 
-        /// `(v + 2^4) >> 5`, clipped to 0 and 255.
+        /// Shifts right by `n`, rounding, and clips to 0 and 255.
         #[inline(always)]
-        pub fn narrow_round_shr5(v: [I16x8; 2]) -> Self {
-            Self::narrow(v.map(|v| v.round_shr(5)))
+        pub fn narrow_round(v: [I16x8; 2], n: u32) -> Self {
+            match n {
+                0 => Self::narrow(v),
+                _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
+            }
+        }
+
+        /// `(self + o + 1) >> 1`.
+        #[inline(always)]
+        pub fn mean(self, o: Self) -> Self {
+            Self(unsafe { _mm_avg_epu8(self.0, o.0) })
+        }
+
+        /// `self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn products(self, by: U8x16) -> [I16x8; 2] {
+            self.add_to([I16x8::splat(0); 2], by)
         }
 
         /// `sum + self * by`, modulo 2^16.
@@ -1078,6 +1240,23 @@ mod imp {
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
             unsafe { Self(_mm_set1_epi32(v), _mm_set1_epi32(v)) }
+        }
+
+        /// `a * ta + b * tb`.
+        #[inline(always)]
+        pub fn products(a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+            Self::splat(0).add_products(a, ta, b, tb)
+        }
+
+        /// `(self + 2^(n - 1)) >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn round_shr_narrow(self, n: u32) -> I16x8 {
+            self.add(Self::splat(1 << (n - 1))).shr_narrow(n)
+        }
+
+        #[inline(always)]
+        fn add(self, o: Self) -> Self {
+            unsafe { Self(_mm_add_epi32(self.0, o.0), _mm_add_epi32(self.1, o.1)) }
         }
 
         /// `self + a * ta + b * tb`.
@@ -1336,6 +1515,12 @@ mod imp {
             Self(from_fn(|i| self.0[i].saturating_add(o.0[i])))
         }
 
+        /// Shifts lanes left, modulo 2^16.
+        #[inline(always)]
+        pub fn shl(self, n: u32) -> Self {
+            Self(self.0.map(|v| v << n))
+        }
+
         #[inline(always)]
         pub fn shr(self, n: u32) -> Self {
             Self(self.0.map(|v| v >> n))
@@ -1371,10 +1556,27 @@ mod imp {
             Self(from_fn(|i| v[i / 8].0[i % 8].clamp(0, 255) as u8))
         }
 
-        /// `(v + 2^4) >> 5`, clipped to 0 and 255.
+        /// Shifts right by `n`, rounding, and clips to 0 and 255.
         #[inline(always)]
-        pub fn narrow_round_shr5(v: [I16x8; 2]) -> Self {
-            Self::narrow(v.map(|v| v.round_shr(5)))
+        pub fn narrow_round(v: [I16x8; 2], n: u32) -> Self {
+            match n {
+                0 => Self::narrow(v),
+                _ => Self::narrow([v[0].round_shr(n), v[1].round_shr(n)]),
+            }
+        }
+
+        /// `(self + o + 1) >> 1`.
+        #[inline(always)]
+        pub fn mean(self, o: Self) -> Self {
+            Self(from_fn(|i| {
+                ((self.0[i] as u16 + o.0[i] as u16 + 1) >> 1) as u8
+            }))
+        }
+
+        /// `self * by`, modulo 2^16.
+        #[inline(always)]
+        pub fn products(self, by: U8x16) -> [I16x8; 2] {
+            self.add_to([I16x8::splat(0); 2], by)
         }
 
         /// `sum + self * by`, modulo 2^16.
@@ -1463,6 +1665,26 @@ mod imp {
         #[inline(always)]
         pub fn splat(v: i32) -> Self {
             Self([v; 4], [v; 4])
+        }
+
+        /// `a * ta + b * tb`.
+        #[inline(always)]
+        pub fn products(a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
+            Self::splat(0).add_products(a, ta, b, tb)
+        }
+
+        /// `(self + 2^(n - 1)) >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn round_shr_narrow(self, n: u32) -> I16x8 {
+            self.add(Self::splat(1 << (n - 1))).shr_narrow(n)
+        }
+
+        #[inline(always)]
+        fn add(self, o: Self) -> Self {
+            Self(
+                from_fn(|i| self.0[i].wrapping_add(o.0[i])),
+                from_fn(|i| self.1[i].wrapping_add(o.1[i])),
+            )
         }
 
         /// `self + a * ta + b * tb`.
