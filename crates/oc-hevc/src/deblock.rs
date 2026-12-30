@@ -74,16 +74,16 @@ impl Input<'_> {
         let far = |a: [i16; 2], b: [i16; 2]| {
             a[0].abs_diff(b[0]) >= 4 || a[1].abs_diff(b[1]) >= 4
         };
-        let [p0, p1] = p.pictures;
+        let [p0, p1] = p.pictures();
         let straight = far(p.mv[0], q.mv[0]) || far(p.mv[1], q.mv[1]);
-        if p.pictures == q.pictures {
+        if p.pictures() == q.pictures() {
             if !straight {
                 return 0;
             }
             if p0 != p1 {
                 return 1;
             }
-        } else if [p1, p0] != q.pictures {
+        } else if [p1, p0] != q.pictures() {
             return 1;
         }
         (far(p.mv[0], q.mv[1]) || far(p.mv[1], q.mv[0])) as u8

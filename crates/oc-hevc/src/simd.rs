@@ -795,6 +795,11 @@ mod imp {
             unsafe { Self(vdupq_n_s32(0), vdupq_n_s32(0)) }
         }
 
+        #[inline(always)]
+        pub fn splat(v: i32) -> Self {
+            unsafe { Self(vdupq_n_s32(v), vdupq_n_s32(v)) }
+        }
+
         /// `self + a * ta + b * tb`.
         #[inline(always)]
         pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
@@ -850,6 +855,16 @@ mod imp {
         #[inline(always)]
         pub fn shr_narrow_by<const N: i32>(self) -> I16x8 {
             unsafe { I16x8(vshrn_high_n_s32::<N>(vshrn_n_s32::<N>(self.0), self.1)) }
+        }
+
+        /// `self >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn shr_saturate(self, n: u32) -> I16x8 {
+            unsafe {
+                let by = vdupq_n_s32(-(n as i32));
+                let lo = vqmovn_s32(vshlq_s32(self.0, by));
+                I16x8(vqmovn_high_s32(lo, vshlq_s32(self.1, by)))
+            }
         }
 
         /// `self >> n`, for results that fit 16 bits.
@@ -1073,6 +1088,11 @@ mod imp {
             unsafe { Self(_mm_setzero_si128(), _mm_setzero_si128()) }
         }
 
+        #[inline(always)]
+        pub fn splat(v: i32) -> Self {
+            unsafe { Self(_mm_set1_epi32(v), _mm_set1_epi32(v)) }
+        }
+
         /// `self + a * ta + b * tb`.
         #[inline(always)]
         pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
@@ -1105,6 +1125,12 @@ mod imp {
         pub fn round_shr_saturate(self, n: u32) -> I16x8 {
             let round = unsafe { _mm_set1_epi32(1 << (n - 1)) };
             self.add(Self(round, round)).shr_narrow(n)
+        }
+
+        /// `self >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn shr_saturate(self, n: u32) -> I16x8 {
+            self.shr_narrow(n)
         }
 
         /// `self >> n`, for results that fit 16 bits.
@@ -1307,6 +1333,11 @@ mod imp {
             Self([0; 4], [0; 4])
         }
 
+        #[inline(always)]
+        pub fn splat(v: i32) -> Self {
+            Self([v; 4], [v; 4])
+        }
+
         /// `self + a * ta + b * tb`.
         #[inline(always)]
         pub fn add_products(self, a: I16x8, ta: I16x8, b: I16x8, tb: I16x8) -> Self {
@@ -1346,6 +1377,13 @@ mod imp {
             I16x8(from_fn(|i| {
                 narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })
             }))
+        }
+
+        /// `self >> n`, saturated to 16 bits.
+        #[inline(always)]
+        pub fn shr_saturate(self, n: u32) -> I16x8 {
+            let narrow = |v: i32| (v >> n).clamp(-32768, 32767) as i16;
+            I16x8(from_fn(|i| narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })))
         }
 
         /// `self >> n`, for results that fit 16 bits.

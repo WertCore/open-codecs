@@ -1592,11 +1592,11 @@ fn col_motion(info: &PicInfo, slices: &[SliceParams], ref_poc: &[i32], x: usize,
     let cell = &info.motion[info.index(x, y)];
     let mut motion = ColMotion { mv: cell.mv, ..ColMotion::default() };
     for l in 0..2 {
-        if cell.ref_idx[l] >= 0 {
+        if cell.ref_idx()[l] >= 0 {
             motion.flags |= 1 << l;
-            motion.poc[l] = ref_poc.get(cell.pictures[l] as usize).copied().unwrap_or(0);
+            motion.poc[l] = ref_poc.get(cell.pictures()[l] as usize).copied().unwrap_or(0);
             let slice = &slices[info.owner(x, y).slice as usize];
-            if slice.lt_ref[l].get(cell.ref_idx[l] as usize).copied().unwrap_or(false) {
+            if slice.lt_ref[l].get(cell.ref_idx()[l] as usize).copied().unwrap_or(false) {
                 motion.flags |= 4 << l;
             }
         }

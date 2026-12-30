@@ -174,13 +174,27 @@ pub fn average_whole<T: Predicted>(
     let (Some(a), Some(b)) = (rows(0)?, rows(1)?) else {
         return Ok(false);
     };
-    for y in 0..h {
-        let (a, b) = (&a[y * planes[0].width..][..w], &b[y * planes[1].width..][..w]);
-        for ((to, a), b) in dst[y * stride..][..w].iter_mut().zip(a).zip(b) {
-            // Both have all their bits, so nothing is lost before this.
-            *to = T::narrow((a.wide() + b.wide() + 1) >> 1);
-        }
+    let (stride_a, stride_b) = (planes[0].width, planes[1].width);
+    let mut x = 0;
+    macro_rules! strips {
+        ($size:literal) => {
+            while x + $size <= w {
+                for y in 0..h {
+                    let a: &[T; $size] = a[y * stride_a + x..][..$size].try_into().expect("whole");
+                    let b: &[T; $size] = b[y * stride_b + x..][..$size].try_into().expect("whole");
+                    // Both have all their bits, so nothing is lost before this.
+                    let mean = |i: usize| T::narrow((a[i].wide() + b[i].wide() + 1) >> 1);
+                    let mean: [T; $size] = std::array::from_fn(mean);
+                    dst[y * stride + x..][..$size].copy_from_slice(&mean);
+                }
+                x += $size;
+            }
+        };
     }
+    strips!(16);
+    strips!(8);
+    strips!(4);
+    strips!(2);
     Ok(true)
 }
 
@@ -580,8 +594,17 @@ fn sums<T: Lane, S: Sink, const N: usize, const NEGATIVE: u32>(
     let cols = w.next_multiple_of(GROUP);
     assert!((1..=STRIDE).contains(&w) && h > 0 && sink.holds(w, h));
     assert!((h - 1) * stride + (N - 1) * step + cols <= src.len());
-    let factors = taps.map(Factor::new);
-    let taps = taps.map(I16x8::splat);
+    // Written out, since `map` is not always inlined.
+    let mut factors = [Factor::new(0); N];
+    let mut splats = [I16x8::splat(0); N];
+    for k in 0..N {
+        if shift == 0 {
+            factors[k] = Factor::new(taps[k]);
+        } else {
+            splats[k] = I16x8::splat(taps[k]);
+        }
+    }
+    let taps = splats;
     // One of the first two taps is not negative.
     let first = NEGATIVE.trailing_ones() as usize;
     let mut done = 0;
@@ -730,10 +753,17 @@ fn combine_body<T: Sample>(
                 log2_denom,
             },
         ) => {
+            // At most 6 + 7, so one more is less than 16.
             let log2wd = log2_denom + shift1;
-            let round = (o0 + o1 + 1) << log2wd;
-            each_row2(dst, stride, l0, l1, w, h, |a, b| {
-                ((a as i32 * w0 + b as i32 * w1 + round) >> (log2wd + 1)).clamp(0, max)
+            let round = I32x8::splat((o0 + o1 + 1) << log2wd);
+            let (w0, w1) = (I16x8::splat(w0 as i16), I16x8::splat(w1 as i16));
+            each_group(dst, stride, w, h, |at| {
+                let (a, b) = (
+                    I16x8::load(eight(&l0[..], at)),
+                    I16x8::load(eight(&l1[..], at)),
+                );
+                // Beyond 16 bits is beyond any sample.
+                round.add_products(a, w0, b, w1).shr_saturate(log2wd + 1).clamp(0, max as i16)
             });
         }
         (
@@ -746,9 +776,11 @@ fn combine_body<T: Sample>(
             let (weight, offset) = weights[!used[0] as usize];
             // At least 2, because shift1 is.
             let log2wd = log2_denom + shift1;
-            let round = 1i32 << (log2wd - 1);
-            each_row(dst, stride, single, w, h, |a| {
-                (((a as i32 * weight + round) >> log2wd) + offset).clamp(0, max)
+            let (weight, offset) = (I16x8::splat(weight as i16), I16x8::splat(offset as i16));
+            each_group(dst, stride, w, h, |at| {
+                let a = I16x8::load(eight(&single[..], at));
+                let scaled = I32x8::zero().add_product(a, weight).round_shr_saturate(log2wd);
+                scaled.saturating_add(offset).clamp(0, max as i16)
             });
         }
     }
@@ -772,40 +804,6 @@ fn each_group<T: Sample>(dst: &mut [T], stride: usize, w: usize, h: usize, f: im
             for (d, v) in dst[y * stride + whole..][..w - whole].iter_mut().zip(last) {
                 *d = v;
             }
-        }
-    }
-}
-
-#[inline(always)]
-fn each_row<T: Sample>(
-    dst: &mut [T],
-    stride: usize,
-    a: &Block,
-    w: usize,
-    h: usize,
-    f: impl Fn(i16) -> i32,
-) {
-    for (row, a) in dst.chunks_mut(stride).zip(a.chunks_exact(STRIDE)).take(h) {
-        for (d, &a) in row[..w].iter_mut().zip(&a[..w]) {
-            *d = T::narrow(f(a) as u16);
-        }
-    }
-}
-
-#[inline(always)]
-fn each_row2<T: Sample>(
-    dst: &mut [T],
-    stride: usize,
-    a: &Block,
-    b: &Block,
-    w: usize,
-    h: usize,
-    f: impl Fn(i16, i16) -> i32,
-) {
-    let rows = a.chunks_exact(STRIDE).zip(b.chunks_exact(STRIDE));
-    for (row, (a, b)) in dst.chunks_mut(stride).zip(rows).take(h) {
-        for ((d, &a), &b) in row[..w].iter_mut().zip(&a[..w]).zip(&b[..w]) {
-            *d = T::narrow(f(a, b) as u16);
         }
     }
 }

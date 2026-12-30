@@ -722,7 +722,20 @@ pub fn predict<T: mc::Predicted>(
             }
             None => Ok(()),
         };
-        if weights.is_none() && !missing {
+        // Weights that change nothing, as components have them for which no
+        // others are coded.
+        let log2_denom = weights.map_or(0, |table| {
+            let luma = table.luma_log2_weight_denom;
+            if c == 0 {
+                luma
+            } else {
+                (luma as i32 + table.delta_chroma_log2_weight_denom).clamp(0, 7) as u32
+            }
+        });
+        let plain = weights.map_or(true, |table| {
+            (0..2).all(|l| !vi.used[l] || weight_of(table, l, vi.ref_idx[l], c) == (1 << log2_denom, 0))
+        });
+        if plain && !missing {
             match vi.used {
                 [true, true] => {
                     if let [Some(a), Some(b)] = refs {
@@ -750,12 +763,7 @@ pub fn predict<T: mc::Predicted>(
                 weights: [0, 1].map(|l| {
                     if vi.used[l] { weight_of(table, l, vi.ref_idx[l], c) } else { (1, 0) }
                 }),
-                log2_denom: if c == 0 {
-                    table.luma_log2_weight_denom
-                } else {
-                    let luma = table.luma_log2_weight_denom as i32;
-                    (luma + table.delta_chroma_log2_weight_denom).clamp(0, 7) as u32
-                },
+                log2_denom,
             },
         };
         mc::combine(scratch, vi.used, how, bd, w, h, out, stride);

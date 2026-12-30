@@ -90,15 +90,31 @@ pub const MODE_BYPASS: u8 = 64;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CellMotion {
     pub mv: [[i16; 2]; 2],
-    /// Reference index of each list, -1 if it is not used.
-    pub ref_idx: [i8; 2],
-    /// Number of the picture that each list refers to, see
-    /// [`Canvas::ref_poc`].
-    pub pictures: [u8; 2],
+    /// The reference index of each list, and then the numbers of the pictures:
+    /// one word, as many of these are written.
+    refs: u32,
 }
 
 impl CellMotion {
-    const NONE: CellMotion = CellMotion { mv: [[0; 2]; 2], ref_idx: [-1; 2], pictures: [NO_PICTURE; 2] };
+    const NONE: CellMotion = CellMotion::new([[0; 2]; 2], [-1; 2], [NO_PICTURE; 2]);
+
+    const fn new(mv: [[i16; 2]; 2], ref_idx: [i8; 2], pictures: [u8; 2]) -> CellMotion {
+        let refs = [ref_idx[0] as u8, ref_idx[1] as u8, pictures[0], pictures[1]];
+        CellMotion { mv, refs: u32::from_le_bytes(refs) }
+    }
+
+    /// Reference index of each list, -1 if it is not used.
+    #[inline(always)]
+    pub fn ref_idx(&self) -> [i8; 2] {
+        [self.refs as i8, (self.refs >> 8) as i8]
+    }
+
+    /// Number of the picture that each list refers to, see
+    /// [`Canvas::ref_poc`].
+    #[inline(always)]
+    pub fn pictures(&self) -> [u8; 2] {
+        [(self.refs >> 16) as u8, (self.refs >> 24) as u8]
+    }
 }
 
 /// The picture number of a list that is not used.
@@ -372,12 +388,13 @@ impl PicInfo {
         m: crate::motion::Motion,
         pictures: [u8; 2],
     ) {
-        let mut cell = CellMotion::NONE;
+        let (mut mv, mut ref_idx, mut numbers) = ([[0; 2]; 2], [-1; 2], [NO_PICTURE; 2]);
         for l in 0..2 {
             if m.used[l] {
-                (cell.mv[l], cell.ref_idx[l], cell.pictures[l]) = (m.mv[l], m.ref_idx[l], pictures[l]);
+                (mv[l], ref_idx[l], numbers[l]) = (m.mv[l], m.ref_idx[l], pictures[l]);
             }
         }
+        let cell = CellMotion::new(mv, ref_idx, numbers);
         let (at, w, h) = self.cells(x, y, w, h);
         fill(&mut self.motion, self.width4, at, w, h, cell);
     }
@@ -388,8 +405,8 @@ impl PicInfo {
         let cell = &self.motion[self.index(x, y)];
         crate::motion::Motion {
             mv: cell.mv,
-            ref_idx: cell.ref_idx,
-            used: cell.ref_idx.map(|idx| idx >= 0),
+            ref_idx: cell.ref_idx(),
+            used: cell.ref_idx().map(|idx| idx >= 0),
         }
     }
 
