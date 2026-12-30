@@ -234,8 +234,8 @@ pub unsafe fn luma<const V: bool>(at: *mut u8, s: usize, f: &Filter<1>, bs4: boo
             if V {
                 store_columns(first, s, r);
             } else {
-                for i in 1..7 {
-                    _mm_storeu_si128(first.add(i * s).cast(), r[i]);
+                for (i, &v) in r[1..7].iter().enumerate() {
+                    _mm_storeu_si128(first.add((i + 1) * s).cast(), v);
                 }
             }
             return;

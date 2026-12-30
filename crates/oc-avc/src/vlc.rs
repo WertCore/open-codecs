@@ -211,9 +211,10 @@ struct Coeffs {
 
 /// residual_block_cavlc (7.3.5.3.2, 9.2) for up to `max` coefficients: calls
 /// `emit` with the index in the coefficient list and the value of each one
-/// that is not zero, and returns how many there are (TotalCoeff).
+/// that is not zero, and returns how many there are (TotalCoeff). `AVX2` may
+/// only be set if the CPU has it and what came with it.
 #[inline(always)]
-pub fn residual_block(
+pub(crate) fn residual_block<const AVX2: bool>(
     r: &mut BitReader,
     table: CoeffToken,
     max: usize,
@@ -230,14 +231,54 @@ pub fn residual_block(
         level: [0; 16],
         index: [0; 16],
     };
-    coeffs(r, w, (total, ones), max, &mut c)?;
+    coeffs::<AVX2>(r, w, (total, ones), max, &mut c)?;
     for (&level, &index) in c.level.iter().zip(&c.index).take(total) {
         emit(index as usize, level);
     }
     Ok(total as u8)
 }
 
-fn coeffs(
+#[inline(always)]
+fn coeffs<const AVX2: bool>(
+    r: &mut BitReader,
+    w: Window,
+    counts: (usize, usize),
+    max: usize,
+    out: &mut Coeffs,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        /// # Safety
+        /// The CPU has the features. The shifts of BMI2 are what matters.
+        #[inline(never)]
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        unsafe fn with_avx2(
+            r: &mut BitReader,
+            w: Window,
+            counts: (usize, usize),
+            max: usize,
+            out: &mut Coeffs,
+        ) -> Result<()> {
+            read_coeffs(r, w, counts, max, out)
+        }
+        // SAFETY: the caller vouches for them.
+        return unsafe { with_avx2(r, w, counts, max, out) };
+    }
+    #[inline(never)]
+    fn any(
+        r: &mut BitReader,
+        w: Window,
+        counts: (usize, usize),
+        max: usize,
+        out: &mut Coeffs,
+    ) -> Result<()> {
+        read_coeffs(r, w, counts, max, out)
+    }
+    any(r, w, counts, max, out)
+}
+
+#[inline(always)]
+fn read_coeffs(
     r: &mut BitReader,
     mut w: Window,
     (total, ones): (usize, usize),
@@ -360,6 +401,24 @@ pub fn te(r: &mut BitReader, max: u32) -> Result<u32> {
 mod tests {
     use super::*;
 
+    /// [`residual_block`], checked to be the same with AVX2 if there is any.
+    fn read(
+        r: &mut BitReader,
+        table: CoeffToken,
+        max: usize,
+        mut emit: impl FnMut(usize, i32),
+    ) -> Result<u8> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::avx2::tested("CAVLC residuals") {
+            let (mut r, mut again) = (r.clone(), r.clone());
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let total = residual_block::<false>(&mut r, table, max, |i, l| a.push((i, l)));
+            let same = residual_block::<true>(&mut again, table, max, |i, l| b.push((i, l)));
+            assert_eq!((total, a, r.bit_pos()), (same, b, again.bit_pos()));
+        }
+        residual_block::<false>(r, table, max, &mut emit)
+    }
+
     struct W {
         bits: Vec<u8>,
     }
@@ -393,7 +452,7 @@ mod tests {
         let mut r = BitReader::new(&data);
         let mut levels = [0i32; 16];
         let table = CoeffToken::Nc(0);
-        let total = residual_block(&mut r, table, 16, |i, level| levels[i] = level).unwrap();
+        let total = read(&mut r, table, 16, |i, level| levels[i] = level).unwrap();
         assert_eq!(total, 5);
         assert_eq!(&levels[..8], &[0, 3, -1, 0, 0, -1, 1, 1]);
     }
@@ -458,7 +517,7 @@ mod tests {
             let mut got = Vec::new();
             let mut r = BitReader::new(&data);
             let table = CoeffToken::Nc(0);
-            residual_block(&mut r, table, 16, |i, l| got.push((i, l))).unwrap();
+            read(&mut r, table, 16, |i, l| got.push((i, l))).unwrap();
             assert_eq!(got, [(0, level)], "{code}");
         }
     }

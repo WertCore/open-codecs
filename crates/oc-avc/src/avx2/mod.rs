@@ -3,6 +3,10 @@
 //! (x86-64-v3 has both). Without them the kernels next to the scalar code
 //! run instead.
 
+// Intrinsics are safe to call here since Rust 1.86, but not with the oldest
+// version these crates support.
+#![allow(unused_unsafe)]
+
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub(crate) mod deblock;

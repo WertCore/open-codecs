@@ -1240,6 +1240,7 @@ impl<'a> SliceDecoder<'a> {
         Ok(mvd)
     }
 
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn cabac_cbp(&self, c: &mut Cabac, info: &mut MbInfo) {
         // An unavailable neighbour counts as having luma coefficients and no
         // chroma ones.
@@ -1433,7 +1434,8 @@ impl<'a> SliceDecoder<'a> {
 }
 
 /// One component of an mvd (UEG3 with signedValFlag 1 and uCoff 9, 9.3.2.3).
-#[inline]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn cabac_mvd_comp(c: &mut Cabac, base: usize, inc: usize) -> Result<i32> {
     if c.decision(base + inc) == 0 {
         return Ok(0);

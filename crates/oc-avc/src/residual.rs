@@ -391,7 +391,7 @@ impl SliceDecoder<'_> {
             mb.dc = [0; 16];
             let at = cell(0, 0);
             let table = vlc::CoeffToken::Nc(nc(mb.nz[at - 1], mb.nz[at - GRID]));
-            vlc::residual_block(r, table, 16, |i, level| {
+            vlc::residual_block::<AVX2>(r, table, 16, |i, level| {
                 mb.dc[ZIGZAG_4X4[i & 15]] = level;
             })?;
         }
@@ -408,7 +408,7 @@ impl SliceDecoder<'_> {
             let total = if info.is(flag::TRANSFORM8) {
                 // The four blocks interleave the coefficients of the 8x8.
                 let out = &mut mb.luma[z / 4 * 64..][..64];
-                vlc::residual_block(r, table, 16, |i, level| {
+                vlc::residual_block::<AVX2>(r, table, 16, |i, level| {
                     let at = ZIGZAG_8X8_T[(4 * i + z % 4) & 63] as usize & 63;
                     out[at] = scale::<6>(level, ls8[at], qp_per);
                     last |= 4 * i + z % 4;
@@ -416,7 +416,7 @@ impl SliceDecoder<'_> {
             } else {
                 let out = &mut mb.luma[z * 16..][..16];
                 let skip = intra16 as usize;
-                vlc::residual_block(r, table, 16 - skip, |i, level| {
+                vlc::residual_block::<AVX2>(r, table, 16 - skip, |i, level| {
                     let at = ZIGZAG_4X4_T[(i + skip) & 15] as usize & 15;
                     out[at] = scale::<4>(level, ls4[at], qp_per);
                     last |= i;
@@ -431,7 +431,7 @@ impl SliceDecoder<'_> {
         if self.chroma && cbp_chroma != 0 {
             for dc in &mut mb.cdc {
                 *dc = [0; 4];
-                vlc::residual_block(r, vlc::CoeffToken::ChromaDc, 4, |i, level| {
+                vlc::residual_block::<AVX2>(r, vlc::CoeffToken::ChromaDc, 4, |i, level| {
                     dc[i & 3] = level;
                 })?;
             }
@@ -445,7 +445,7 @@ impl SliceDecoder<'_> {
                     let nz = &mut mb.nz_c[comp];
                     let table = vlc::CoeffToken::Nc(nc(nz[at - 1], nz[at - 4]));
                     let out = &mut mb.chroma[comp][b * 16..][..16];
-                    nz[at] = vlc::residual_block(r, table, 15, |i, level| {
+                    nz[at] = vlc::residual_block::<AVX2>(r, table, 15, |i, level| {
                         let at = ZIGZAG_4X4_T[(i + 1) & 15] as usize & 15;
                         out[at] = scale::<4>(level, ls[at], qpc as u32 / 6);
                     })?;
