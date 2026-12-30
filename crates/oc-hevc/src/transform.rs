@@ -112,13 +112,10 @@ impl<T: Sample> Residual for Picture<'_, T> {
 
     #[inline(always)]
     fn add_two_fours(&mut self, y: usize, v: I16x8) {
-        let mut both = [T::default(); 8];
-        let (a, b) = (y * self.stride, (y + 1) * self.stride);
-        both[..4].copy_from_slice(&self.dst[a..a + 4]);
-        both[4..].copy_from_slice(&self.dst[b..b + 4]);
-        T::add(&mut both, v, self.bit_depth);
-        self.dst[a..a + 4].copy_from_slice(&both[..4]);
-        self.dst[b..b + 4].copy_from_slice(&both[4..]);
+        let (a, b) = self.dst[y * self.stride..].split_at_mut(self.stride);
+        let a = (&mut a[..4]).try_into().expect("the length is constant");
+        let b = (&mut b[..4]).try_into().expect("the length is constant");
+        T::add_fours(a, b, v, self.bit_depth);
     }
 }
 

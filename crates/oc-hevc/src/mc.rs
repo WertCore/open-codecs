@@ -174,9 +174,9 @@ pub fn average_whole<T: Predicted>(
     let (Some(a), Some(b)) = (rows(0)?, rows(1)?) else {
         return Ok(false);
     };
-    let sources = a.chunks(planes[0].width).zip(b.chunks(planes[1].width));
-    for (to, (a, b)) in dst.chunks_mut(stride).zip(sources).take(h) {
-        for ((to, a), b) in to[..w].iter_mut().zip(&a[..w]).zip(&b[..w]) {
+    for y in 0..h {
+        let (a, b) = (&a[y * planes[0].width..][..w], &b[y * planes[1].width..][..w]);
+        for ((to, a), b) in dst[y * stride..][..w].iter_mut().zip(a).zip(b) {
             // Both have all their bits, so nothing is lost before this.
             *to = T::narrow((a.wide() + b.wide() + 1) >> 1);
         }
@@ -248,9 +248,7 @@ fn filter_body<T: Predicted>(
         (&edge[..], EDGE_STRIDE)
     };
     if (at.fx, at.fy, target) == (0, 0, Target::Put) {
-        for (to, from) in dst.chunks_mut(stride).zip(src.chunks(src_stride)).take(h) {
-            copy_row(&mut to[..w], &from[..w]);
-        }
+        copy_block(dst, stride, src, src_stride, w, h);
         return;
     }
     let block = Fraction { src, stride: src_stride, w, h, total_h, at, bit_depth };
@@ -336,15 +334,7 @@ impl<T: Sample> Sink for Put<'_, T> {
             unsafe { v.store_rounded_unchecked(self.dst, at, self.shift, self.bit_depth) };
             return;
         }
-        let mut whole = [T::default(); GROUP];
-        T::store_rounded(v, self.shift, self.bit_depth, &mut whole);
-        // The widths that blocks have beyond a multiple of eight.
-        let to = &mut self.dst[at..at + n];
-        match n {
-            4 => to.copy_from_slice(&whole[..4]),
-            2 => to.copy_from_slice(&whole[..2]),
-            _ => to.copy_from_slice(&whole[..n]),
-        }
+        T::store_rounded_part(v, self.shift, self.bit_depth, &mut self.dst[at..at + n]);
     }
 
     #[inline(always)]
@@ -476,6 +466,35 @@ fn pad_row<T: Sample>(row: &mut [T], n: usize, line: &[T], x: isize) {
     if n > end {
         fill(&mut row[end..][..(n - end).next_multiple_of(CHUNK)], line[line.len() - 1]);
     }
+}
+
+/// Copies a block in strips of constant width.
+#[inline(always)]
+fn copy_block<T: Sample>(
+    to: &mut [T],
+    to_stride: usize,
+    from: &[T],
+    from_stride: usize,
+    w: usize,
+    h: usize,
+) {
+    let mut x = 0;
+    macro_rules! strips {
+        ($size:literal) => {
+            while x + $size <= w {
+                for y in 0..h {
+                    to[y * to_stride + x..][..$size]
+                        .copy_from_slice(&from[y * from_stride + x..][..$size]);
+                }
+                x += $size;
+            }
+        };
+    }
+    strips!(16);
+    strips!(8);
+    strips!(4);
+    strips!(2);
+    strips!(1);
 }
 
 /// Copies a row of a block, without a call.

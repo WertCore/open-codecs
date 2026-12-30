@@ -192,6 +192,19 @@ pub trait Sample: Lane + Default {
     fn store_rounded(v: I16x8, shift: u32, depth: u32, d: &mut [Self; 8]) {
         Self::store(v.round_shr(shift).clamp(0, ((1u32 << depth) - 1) as i16), d);
     }
+    /// [`Sample::store_rounded`] for the first four or two values, which `d`
+    /// has room for.
+    #[inline(always)]
+    fn store_rounded_part(v: I16x8, shift: u32, depth: u32, d: &mut [Self]) {
+        let mut whole = [Self::default(); 8];
+        Self::store_rounded(v, shift, depth, &mut whole);
+        match d.len() {
+            4 => d.copy_from_slice(&whole[..4]),
+            2 => d.copy_from_slice(&whole[..2]),
+            n => d.copy_from_slice(&whole[..n]),
+        }
+    }
+
     /// [`Sample::store_rounded`] for twice as many.
     #[inline(always)]
     fn store_rounded2([a, b]: [I16x8; 2], shift: u32, depth: u32, d: &mut [Self; 16]) {
@@ -205,6 +218,16 @@ pub trait Sample: Lane + Default {
     fn add(d: &mut [Self; 8], v: I16x8, depth: u32) {
         let sum = Self::load(d).saturating_add(v);
         Self::store(sum.clamp(0, ((1u32 << depth) - 1) as i16), d);
+    }
+    /// [`Sample::add`] for the first four values in `a` and the others in `b`.
+    #[inline(always)]
+    fn add_fours(a: &mut [Self; 4], b: &mut [Self; 4], v: I16x8, depth: u32) {
+        let mut both = [Self::default(); 8];
+        both[..4].copy_from_slice(a);
+        both[4..].copy_from_slice(b);
+        Self::add(&mut both, v, depth);
+        a.copy_from_slice(&both[..4]);
+        b.copy_from_slice(&both[4..]);
     }
     /// Rows of a frame whose samples are of this type.
     fn of(rows: Stored<'_>) -> Option<&[Self]>;
@@ -226,6 +249,27 @@ impl Sample for u8 {
         v.store_bytes(d);
     }
 
+    /// By way of a register, as memory that was just written in another size
+    /// is slow to read.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn store_rounded_part(v: I16x8, shift: u32, depth: u32, d: &mut [u8]) {
+        let whole = match shift {
+            6 => v.rounded_bytes::<6>(),
+            7 => v.rounded_bytes::<7>(),
+            _ => {
+                let mut whole = [0; 8];
+                Self::store_rounded(v, shift, depth, &mut whole);
+                u64::from_le_bytes(whole)
+            }
+        };
+        match d.len() {
+            4 => d.copy_from_slice(&(whole as u32).to_le_bytes()),
+            2 => d.copy_from_slice(&(whole as u16).to_le_bytes()),
+            n => d.copy_from_slice(&whole.to_le_bytes()[..n]),
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn store_rounded2(v: [I16x8; 2], shift: u32, depth: u32, d: &mut [u8; 16]) {
@@ -244,6 +288,16 @@ impl Sample for u8 {
     #[inline(always)]
     fn add(d: &mut [u8; 8], v: I16x8, _: u32) {
         Self::load(d).saturating_add(v).store_saturated_bytes(d);
+    }
+
+    /// By way of a register, like [`Sample::store_rounded_part`].
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn add_fours(a: &mut [u8; 4], b: &mut [u8; 4], v: I16x8, _: u32) {
+        let both = u32::from_le_bytes(*a) as u64 | (u32::from_le_bytes(*b) as u64) << 32;
+        let sum = I16x8::from_bytes(both).saturating_add(v).saturated_bytes();
+        *a = (sum as u32).to_le_bytes();
+        *b = ((sum >> 32) as u32).to_le_bytes();
     }
 
     /// Only the shifts of intermediate samples with 14 bits occur, 6 and 7.
@@ -637,6 +691,24 @@ mod imp {
                     hi(b0, b4), hi(b1, b5), hi(b2, b6), hi(b3, b7),
                 ]
             }
+        }
+
+        /// The bytes of a number, the lowest first.
+        #[inline(always)]
+        pub fn from_bytes(v: u64) -> Self {
+            Self(unsafe { vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(v))) })
+        }
+
+        /// The values clamped to 8 bits as a number, the first lowest.
+        #[inline(always)]
+        pub fn saturated_bytes(self) -> u64 {
+            unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(self.0))) }
+        }
+
+        /// [`I16x8::store_rounded_bytes`] into a number, the first byte lowest.
+        #[inline(always)]
+        pub fn rounded_bytes<const N: i32>(self) -> u64 {
+            unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vqrshrun_n_s16::<N>(self.0))) }
         }
 
         /// `self - s * by`, modulo 2^16.
