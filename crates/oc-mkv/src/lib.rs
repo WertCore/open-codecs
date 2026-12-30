@@ -243,6 +243,11 @@ fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
     let all_ones = value == (1u64 << (7 * size_len)) - 1;
     let size = if all_ones { UNKNOWN_SIZE } else { value };
     let start = spos + size_len;
+    // The header belongs to the parent as well. Else a payload up to the end
+    // of the parent, as one of unknown size has, would end before it starts.
+    if start > limit {
+        return Err(Error::Truncated("element size"));
+    }
     let end = if size == UNKNOWN_SIZE {
         limit
     } else {
@@ -1067,6 +1072,31 @@ mod tests {
             v.to_be_bytes()[(8 - n)..].to_vec()
         };
         elem(id, &bytes)
+    }
+
+    /// The size of the last child lies behind the end of its parent, and says
+    /// that it is unknown.
+    #[test]
+    fn an_element_header_across_the_end_of_its_parent_is_an_error() {
+        let colour = [0x55, 0xB0, 0x82, 0x55, 0xB1]; // MatrixCoefficients
+        let width = [0x81, 0xB0]; // PixelWidth
+        let video = [&[0xE0, 0x85][..], &colour].concat();
+        for (track, after) in [
+            (video, vec![0xFF, 0, 0, 0]),
+            ([&[0xE0][..], &width].concat(), vec![0xFF, 0, 0, 0]),
+            ([&[0xE0][..], &width].concat(), vec![0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]),
+        ] {
+            let entry = [&[0xAE, 0x80 | track.len() as u8][..], &track].concat();
+            let data = [&entry[..], &after].concat();
+            let tracks = Elem {
+                pos: 0,
+                id: ID_TRACKS,
+                size: entry.len() as u64,
+                start: 0,
+                end: entry.len(),
+            };
+            assert!(matches!(parse_tracks(&data, &tracks), Err(Error::Truncated(_))));
+        }
     }
 
     fn sample_file() -> Vec<u8> {
