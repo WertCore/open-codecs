@@ -41,7 +41,7 @@ These rules are non-negotiable for all current and future codecs.
 | Area | State |
 |---|---|
 | HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, slices and dependent slice segments, WPP, tiles, SPS and PPS scaling lists, PCM, and the range extension tools except extended precision, up to 12 bits; bit exact vs FFmpeg on all 186 JCT-VC conformance streams of the FATE suite that FFmpeg decodes |
-| H.264 / AVC decoder (`oc-avc`) | In progress: SPS/PPS/slice headers (ref-list modification, weighted-prediction tables, MMCO), POC types 0/2, DPB with sliding-window/MMCO marking, CAVLC Intra16 prediction-only and P-skip reconstruction (MVP + fractional-pel MC), deblocking; bit-exact vs FFmpeg on accepted streams (`tests/avc.ps1` 10/10). CABAC, B slices, intra NxN, Intra16/chroma DC residuals and non-skip P residuals are rejected by name pending tz/run/DC table calibration. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
+| H.264 / AVC decoder (`oc-avc`) | Baseline, Main and High profiles, progressive 4:2:0 and 4:0:0 at 8 bits: CAVLC and CABAC; I, P and B slices with every partition and sub-partition; intra 4x4/8x8/16x16 and I_PCM; 4x4 and 8x8 transforms with scaling matrices; spatial and temporal direct; explicit, implicit and default weighted prediction; multiple slices, constrained intra, list modification, MMCO, long-term references and gaps in `frame_num`; POC types 0, 1 and 2; frame pictures of field-capable sequences; cropping; deblocking. Bit-exact on every accepted stream: all 101 decodable ITU-T H.264.1 conformance bitstreams match FFmpeg (`tests/avc_conformance.ps1`), 95 of them also the JM reference YUV shipped with them (93 through the script's `-jm` option, two monochrome streams compared in luma by hand); `tests/avc.ps1` adds 40 libx264 and hand-built clips (including two SPS switches), a damaged stream that must be reported and 5 named rejections; eight VideoToolbox-encoded streams match too; `cargo test -p oc-avc` pins 13 committed clips by hash, single- and frame-threaded. Field pictures, MBAFF, 4:2:2/4:4:4, bit depth != 8, lossless transform bypass, FMO/ASO, SP/SI, data partitioning, redundant pictures and SVC/MVC are rejected by name (the other 94 conformance bitstreams). NEON/SSE2 kernels and frame threading; needs fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, x86_64 not compared: see Design notes and Known gaps. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset); single-track `hvc1` muxer (`oc_mp4::mux`) used by the encoder |
 | Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
@@ -341,8 +341,8 @@ subtypes made the player load `oc_mft.dll` and play the file.
 a codec marked `preferred` in its `CodecInfo` when the subtype has no entry
 yet (existing system choices such as the inbox H.264 decoder are kept), and
 `DllUnregisterServer` removes only values that point at our class id.
-Incomplete AVC (CAVLC subset) and VVC (intra preview) decoders are not
-marked preferred so they never displace a working system or Store decoder.
+The AVC decoder (no interlaced support) and
+the VVC intra preview are not marked preferred so they never displace a working system or Store decoder.
 
 
 ## Using the decoder
@@ -450,6 +450,22 @@ prediction chains) and requires zero differing samples against `dec265` for
 all 32 combinations. The patched streams decode to visibly different pictures
 than the originals, so a decoder that silently ignored the lists would fail.
 
+`tests\avc.ps1` encodes 40 H.264 clips with libx264 and requires zero
+differing samples against FFmpeg, plus named rejections of the
+unsupported formats. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
+conformance bitstreams, as mirrored at
+https://fate-suite.ffmpeg.org/h264-conformance/ and downloaded to
+`tests\clips\h264-conformance`. Each must match FFmpeg exactly or fail
+naming the feature listed for it. With `-jm <directory>` pointing at the
+extracted ITU packages, each decode is also compared with the JM reference
+YUV next to its bitstream; without it the summary says that this second
+oracle was not checked.
+
+`cargo run --release -p oc-avc --example fuzz -- 60 1` damages the H.264 test
+streams for 60 seconds from seed 1, mostly in parameter sets and slice headers.
+It fails if the decoder panics or hangs, or gives other pictures or errors with
+several threads than with one.
+
 `cargo test --release` runs the unit tests, including the inverse
 quantisation with scaling factors, the scaling list tables and derivation
 rules from clause 7.4.5, and a round trip of the list writer against the
@@ -516,6 +532,100 @@ when both depths are 8, through the same generic code that handles 16 bits.
 What the decoder remembers of a block takes 16 bytes for each 4x4 cell, and
 only for the rows of coding tree blocks that are still needed.
 
+**H.264: one frame, touched once.** Before → after / FFmpeg 9.1
+(`-threads N -f null -`) on an Apple M2 with 4 performance and 4 efficiency
+cores. The clips are eight libx264 encodes of 40 to 90 frames, each repeated
+until it runs for a second or more so that start-up does not count. Runs were
+interleaved, and each figure is the minimum of 5 (1 thread) or 7 (8 threads).
+Other work was running on the machine, so cycles say more than time:
+
+| 1 thread | cycles (G) | time (s) | peak memory (MB) |
+|---|---|---|---|
+| 1080p B-pyramid, CABAC | 16.3 → **6.7** / 8.1 | 4.82 → **1.98** / 2.37 | 42 → **28** / 32 |
+| 1080p baseline, CAVLC, P only | 10.5 → **4.5** / 5.3 | 3.08 → **1.33** / 1.56 | 29 → **15** / 20 |
+| 1080p main, CAVLC, B | 14.3 → **4.5** / 5.1 | 4.23 → **1.31** / 1.48 | 42 → **28** / 32 |
+| 1080p high bitrate, CABAC | 11.7 → **7.4** / 9.3 | 3.48 → **2.20** / 2.75 | 42 → **31** / 42 |
+| 1080p intra only | 8.3 → **4.4** / 5.2 | 2.45 → **1.29** / 1.53 | 13 → **11** / 19 |
+| 1080p low bitrate | 18.8 → **5.3** / 6.2 | 6.69 → **1.97** / 2.01 | 42 → **28** / 31 |
+| 720p B-pyramid | 11.9 → **4.2** / 5.0 | 5.06 → **1.81** / 2.02 | 37 → **16** / 19 |
+| 1080p synthetic | 17.4 → **5.6** / 6.5 | 6.75 → **2.16** / 2.68 | 51 → **28** / 32 |
+
+| 8 threads | cycles (G) | time (s) | peak memory (MB) |
+|---|---|---|---|
+| 1080p B-pyramid, CABAC | 22.8 → **9.2** / 10.7 | 1.59 → **0.75** / 0.88 | 214 → **62** / 85 |
+| 1080p baseline, CAVLC, P only | 17.3 → **7.2** / 8.2 | 1.29 → **0.65** / 0.76 | 191 → **53** / 71 |
+| 1080p main, CAVLC, B | 21.2 → **7.2** / 7.7 | 1.68 → **0.65** / 0.68 | 218 → **62** / 85 |
+| 1080p high bitrate, CABAC | 13.5 → **8.5** / 9.9 | 1.06 → **0.68** / 1.13 | 196 → **76** / 106 |
+| 1080p intra only | 10.5 → **5.2** / 5.9 | 0.80 → **0.41** / 0.60 | 174 → **45** / 71 |
+| 1080p low bitrate | 28.6 → **8.3** / 9.4 | 2.12 → **0.66** / 0.72 | 214 → **60** / 82 |
+| 720p B-pyramid | 17.3 → **6.6** / 7.6 | 1.47 → **0.70** / 0.88 | 141 → **31** / 44 |
+| 1080p synthetic | 25.4 → **7.9** / 8.9 | 2.13 → **0.80** / 0.93 | 198 → **56** / 88 |
+
+What the decoder does to get there:
+
+* There is one copy of a picture. It is reconstructed and deblocked in
+  place, in storage that is recycled. `shared.rs` splits it between the
+  thread that writes it and those that predict from its final rows. This
+  replaced a private copy, a copy for the other threads and about 400
+  bytes of state per macroblock.
+* A macroblock's neighbours are looked up once. Prediction of modes,
+  vectors and contexts then works in small grids with the neighbours
+  around the edge, so no block has to ask where its neighbour is.
+* Levels are scaled when they are parsed and written straight to their
+  place in the transform's input. Blocks with only a DC coefficient, and
+  macroblocks with one motion, take short cuts.
+* CABAC keeps codIRange and codIOffset at the top of 64-bit registers. The
+  four `rangeTabLPS` values of a state are loaded as one word, so the
+  choice between them is a shift instead of a load in the chain from bin
+  to bin. The decision has no branch, which on the M2 beat a version with
+  one by 4 %. A unit test runs the engine next to a literal 9-bit model.
+* CAVLC codes are looked up by their number of leading zeros and the two
+  or three bits after them.
+* Deblocking finds the strengths of a macroblock as bit masks, four
+  segments at a time, and visits only the edges that have any. Edges
+  inside a partition are skipped without a test, an idea described for
+  H.264 on the Cortex-A9 by
+  [PathPartner](https://design-reuse.com/articles/40202/efficient-simd-and-algorithmic-optimization-techniques-for-h264-decoder-on-cortex-a9.html).
+  The filters load, filter and store in registers.
+* Motion compensation is 16 samples wide on NEON, chooses its loop once
+  per block, and averages a second prediction directly into the frame.
+* Decoding threads and their buffers live as long as the decoder.
+
+What suits the M2 was measured, with
+[Dougall Johnson's Firestorm notes](https://dougallj.github.io/applecpu/firestorm.html)
+as a guide to latencies.
+
+Frame threading (`Decoder::with_threads`, used by the registry adapter
+with one thread per core up to 8) keeps parameter sets, slice headers, POC,
+reference marking and output order on the calling thread. Each picture is
+decoded by one thread, and its rows are deblocked once the row below
+exists. Rows are published as they become final: everything except the
+bottom 4 luma and 2 chroma lines of the last deblocked row, which filtering
+the next row's top edge reads and may change. A picture predicts from a
+reference as soon as the rows its interpolation window touches are
+published. Direct prediction waits only for the co-located macroblock
+row. Readers only see published rows, which are never written again.
+
+An error in the slice data costs the picture it is in. Rows that were
+final before it stay valid, and nothing else of that picture is ever
+published: a picture that needs a missing row fails too instead of
+predicting from samples nobody decoded. The same holds for frames inferred
+for a `frame_num` gap and for pictures with macroblocks missing. Each lost
+picture is reported in its place in output order, from `decode_nal` or
+from `flush`, and `ocavcdecode` then exits with a failure. The pictures
+and errors are the same at every thread count, which the tests check on
+damaged, dropped and repeated slices.
+
+Memory follows Annex A: a frame may be as large as level 6.2 allows
+(139,264 macroblocks), and the reference frames, reordering depth and
+pictures in flight are bounded by the decoded picture buffer of that
+level. The signalled level is not enforced, because mislabelled streams
+are common and a crafted one can claim any level. A 176-byte stream that
+made the decoder commit 5 GB is now refused.
+
+The x86_64 kernels use SSE2 and were tested under Rosetta. There, on one
+thread, this work took 31 to 68 % of the cycles off, depending on the clip.
+
 **Chroma block order is taken literally from 7.3.8.9.** In a 4:2:2 stream
 both halves of Cb are coded before the first half of Cr, and prediction and
 residual decoding follow the same order. Interleaving the halves keeps the
@@ -531,6 +641,14 @@ and keeps RPS entries that only later pictures use.
 
 ## Known gaps
 
+**H.264 speed is not verified on x86_64 hardware.** The comparison with
+FFmpeg was made on an Apple M2 only. FFmpeg has AVX2 kernels for x86_64 and
+`oc-avc` has only SSE2 ones, so nothing is claimed for that platform.
+
+**H.264 has no error concealment.** A damaged picture, and those predicted
+from its damaged area, are reported as errors and not output, where FFmpeg
+shows an approximation.
+
 Features that currently return `Unsupported` rather than decoding wrongly:
 
 * HEVC: extended precision processing, more than 12 bits per sample, and
@@ -540,6 +658,14 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   extension's cross-component residual prediction and chroma QP offset
   list are implemented; `tests/ccp.ps1` covers them against libde265 —
   FFmpeg 9.1 hevcdec does not consume the chroma QP offset syntax)
+* H.264 (`oc-avc`): field pictures and MBAFF (`field_pic_flag`,
+  `mb_adaptive_frame_field_flag`), 4:2:2 and 4:4:4 chroma, bit depth other
+  than 8, lossless transform bypass, FMO/ASO slice groups, SP/SI slices,
+  data partitioning (Extended profile), redundant pictures and SVC/MVC NAL
+  units. Together these are the 94 ITU-T conformance bitstreams that
+  `tests/avc_conformance.ps1` expects to be rejected by name. Frame
+  pictures in sequences that allow fields (`frame_mbs_only_flag=0`)
+  decode
 * AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
 * HEIF: Brotli/zlib/deflate generic compression, `uncC` block packing,

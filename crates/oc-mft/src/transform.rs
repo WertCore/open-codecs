@@ -520,7 +520,10 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         {
             if let Some(decoder) = state.decoder.as_mut() {
                 for frame in decoder.flush() {
-                    state.pending.push_back(frame);
+                    match frame {
+                        Ok(frame) => state.pending.push_back(frame),
+                        Err(error) => crate::log_line(&format!("decode failed: {error}")),
+                    }
                 }
             }
         }

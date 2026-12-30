@@ -109,10 +109,11 @@ impl FrameDecoder for HevcDecoder {
             .map_err(|error| error.to_string())
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
-        // The errors are not lost: this decoder has no threads of its own, so
-        // `decode` already returned them.
-        self.decoder.flush().into_iter().flatten().map(frame_of).collect()
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
+        self.decoder
+            .flush()
+            .map(|picture| picture.map(frame_of).map_err(|error| error.to_string()))
+            .collect()
     }
 }
 

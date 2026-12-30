@@ -180,7 +180,12 @@ fn main() -> ExitCode {
             }
         }
     }
-    frames.extend(decoder.flush());
+    for frame in decoder.flush() {
+        match frame {
+            Ok(frame) => frames.push(frame),
+            Err(error) => return fail(error),
+        }
+    }
     frames.truncate(limit);
 
     let mut out: Vec<u8> = Vec::new();
