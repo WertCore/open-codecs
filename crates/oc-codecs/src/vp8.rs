@@ -21,6 +21,7 @@ static INFO: CodecInfo = CodecInfo {
     ],
     fourccs: &[fourcc(b"VP80"), fourcc(b"vp08")],
     extensions: &[".vp8", ".ivf"],
+    preferred: true,
 };
 
 pub struct Vp8;
@@ -30,7 +31,7 @@ impl Codec for Vp8 {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, _: usize) -> Box<dyn FrameDecoder> {
         Box::new(Vp8Decoder {
             state: oc_vp8::DecoderState::new(),
             pending: VecDeque::new(),
@@ -44,6 +45,7 @@ impl Codec for Vp8 {
             length_size: 0,
             parameter_sets: Vec::new(),
             bit_depth: Some(8),
+            display_size: None,
         })
     }
 
@@ -75,8 +77,8 @@ impl FrameDecoder for Vp8Decoder {
         Ok(self.pending.pop_front())
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
-        self.pending.drain(..).collect()
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
+        self.pending.drain(..).map(Ok).collect()
     }
 }
 
@@ -86,7 +88,6 @@ fn frame_of(img: oc_vp8::Decoded) -> Result<Frame, String> {
     let (width, height) = (img.width as usize, img.height as usize);
     let pw = (width + 1) / 2;
     let ph = (height + 1) / 2;
-    let plane = |data: Vec<u16>, w: usize, h: usize| Plane::new(w, h, data);
     let [y, u, v] = img.planes;
     Ok(Frame {
         info: FrameInfo {
@@ -95,9 +96,9 @@ fn frame_of(img: oc_vp8::Decoded) -> Result<Frame, String> {
             bit_depth: img.bit_depth,
             chroma: Chroma::Yuv420,
         },
-        y: plane(y, width, height),
-        u: Some(plane(u, pw, ph)),
-        v: Some(plane(v, pw, ph)),
+        y: Plane::new(y, width, height),
+        u: Some(Plane::new(u, pw, ph)),
+        v: Some(Plane::new(v, pw, ph)),
     })
 }
 
@@ -126,8 +127,9 @@ mod tests {
         assert_eq!((frame.info.width, frame.info.height), (64, 64));
         assert_eq!(frame.info.bit_depth, 8);
         assert_eq!(frame.info.chroma, Chroma::Yuv420);
-        assert_eq!(frame.y.data.len(), 64 * 64);
-        assert_eq!(frame.u.expect("chroma plane present").data.len(), 32 * 32);
+        let u = frame.u.expect("chroma plane present");
+        assert_eq!((frame.y.width(), frame.y.height()), (64, 64));
+        assert_eq!((u.width(), u.height()), (32, 32));
     }
 
     #[test]
@@ -152,7 +154,7 @@ mod tests {
         assert_eq!(found.info().id, "vp8");
         let found = crate::find_by_fourcc(fourcc(b"VP80")).expect("VP80 resolves");
         assert_eq!(found.info().id, "vp8");
-        let found = crate::find_by_fourcc(fourcc(b"vp09")).expect("vp09 resolves");
-        assert_eq!(found.info().id, "vp9");
+        let vp09 = crate::find_by_fourcc(fourcc(b"vp09")).map(|codec| codec.info().id);
+        assert_eq!(vp09, cfg!(feature = "vp9").then_some("vp9"));
     }
 }

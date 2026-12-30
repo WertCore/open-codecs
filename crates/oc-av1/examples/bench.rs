@@ -2,78 +2,30 @@
 //!
 //! Usage: `cargo run --release -p oc-av1 --example bench -- <file.obu> <iterations>`
 
+use std::time::Instant;
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: bench <file.obu> <iterations>");
     let iters: usize = args.next().expect("iterations").parse().expect("number");
     let data = std::fs::read(&path).expect("read input");
     let obus = oc_av1::obu::parse_obus(&data).expect("parse OBUs");
-    let seq = obus
-        .iter()
-        .find_map(|o| {
-            if o.obu_type == oc_av1::ObuType::SequenceHeader {
-                oc_av1::sequence::parse_sequence_header(o.payload).ok()
-            } else {
-                None
-            }
-        })
-        .expect("sequence header");
 
-    let run = |state: &mut oc_av1::DecoderState| -> u64 {
-        let mut sum: u64 = 0;
-        for obu in &obus {
-            match obu.obu_type {
-                oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
-                    if oc_av1::frame::peek_show_existing(&seq, obu.payload).is_some() {
-                        continue;
-                    }
-                    let ctx = state.ref_context();
-                    let hdr = oc_av1::frame::parse_uncompressed_header_with_refs(
-                        &seq,
-                        obu.payload,
-                        obu.temporal_id,
-                        obu.spatial_id,
-                        &ctx,
-                    )
-                    .expect("header");
-                    let img = oc_av1::decode_frame_with_state(&seq, &hdr, obu.payload, state)
-                        .expect("decode");
-                    if hdr.show_frame {
-                        for p in &img.planes {
-                            sum = sum.wrapping_add(p.iter().map(|&v| v as u64).sum::<u64>());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        sum
+    let run = || -> usize {
+        let mut decoder = oc_av1::Decoder::new();
+        let shown = obus
+            .iter()
+            .filter_map(|obu| decoder.decode_obu(obu).expect("decode"))
+            .map(std::hint::black_box)
+            .count();
+        shown + decoder.flush().is_some() as usize
     };
 
-    let mut state = oc_av1::DecoderState::new();
-    let warm = run(&mut state);
-    std::hint::black_box(warm);
-    let t0 = std::time::Instant::now();
-    let mut total = 0u64;
+    let frames = run();
+    let start = Instant::now();
     for _ in 0..iters {
-        let mut st = oc_av1::DecoderState::new();
-        total = total.wrapping_add(run(&mut st));
+        run();
     }
-    let dt = t0.elapsed();
-    std::hint::black_box(total);
-    let frames = obus
-        .iter()
-        .filter(|o| {
-            matches!(o.obu_type, oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader)
-                && oc_av1::frame::peek_show_existing(&seq, o.payload).is_none()
-        })
-        .count();
-    println!(
-        "iters={} stream_frames={} total_ms={:.2} ms_per_iter={:.2} ms_per_stream_frame={:.3}",
-        iters,
-        frames,
-        dt.as_secs_f64() * 1000.0,
-        dt.as_secs_f64() * 1000.0 / iters.max(1) as f64,
-        dt.as_secs_f64() * 1000.0 / (iters.max(1) * frames.max(1)) as f64,
-    );
+    let ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    println!("{frames} frames, {ms:.1} ms per run, {:.2} ms per frame", ms / frames.max(1) as f64);
 }

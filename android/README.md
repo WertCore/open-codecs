@@ -69,6 +69,10 @@ for metadata/orientation only, `AudioTrack` as a PCM sink,
   applied to RGBA output, so portrait phone videos and their
   thumbnails render upright. Audio is pumped with non-blocking
   `AudioTrack` writes so a full audio buffer never stalls video pacing.
+  A file opens with one decoder thread, which is all that a thumbnail
+  or a neighbouring page needs; `useAllThreads` changes to one per
+  core, up to eight, when the video plays. A damaged picture is left
+  out and playback goes on.
 - **Stills in Rust**: JPEG/PNG/WebP/GIF/BMP decode (and PNG/JPEG
   encode for share/save-copy and the on-disk thumbnail cache) go
   through the in-house `oc-image` crate via `ImageNative` JNI — see
@@ -228,12 +232,13 @@ crates `crates/oc-heif`, `crates/oc-image` and `crates/oc-player`
 4. Failures throw `IllegalArgumentException` with a named message —
    `HEIC_UNSUPPORTED[brotli]: …`, `…[uncC-block]`, `…[mini-hdr]`,
    `…[msf1-sequence]`, `…[icc]`, `…[unsupported-feature]`, or
-   `HEIC_INVALID: …` — which the UI maps to a specific explanation.
-   The `msf1` tail matches only the msf1 item-type name (AV1
-   “sequence header” parse errors are corrupt input, not sequences),
-   and the `icc` tail matches the full “icc profile” phrase: no
-   oc-heif error currently contains “icc”, so that tail is named for
-   future errors rather than describing current desktop behaviour.
+   `HEIC_INVALID: …` — which the UI maps to a specific explanation
+   (brotli generic compression, `uncC` block packing, `mini`
+   HDR/gain-map, `msf1` image sequences, ICC profiles). Those features
+   now decode through `oc-heif`; the labels remain as a safety net for
+   malformed files that still mention them.
+   The `msf1` tail matches only the item-type name (an AV1 "sequence
+   header" error is corrupt input, not a sequence).
 5. **Orientation is applied by the decoder** (`irot`/`imir`/`clap`),
    exactly as in the desktop `ocheic` tool. The app must not apply
    EXIF rotation on top (that would double-rotate portrait iPhone
@@ -393,11 +398,16 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 
 ## What is verified where
 
+The device, emulator and APK rows are from before the app moved to the
+threaded decoders of `oc-codecs`. Since then only host checks were run
+again, so the APK needs a new build and a pass on a device.
+
 | Check | Where | Command / result |
 |---|---|---|
 | `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
 | JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
 | `oc-image` still codecs vs FFmpeg oracles (PNG/JPEG/GIF/BMP/WebP decode + PNG/JPEG encode round-trips) | host | `tests/image.ps1` → 21 passed, 0 failed |
+| `oc-player` threads, seeks and damaged files | host | `cargo test --release -p oc-player` → passed |
 | Playback packing (info/video/audio) + `oc-player` host oracle | host | same crate tests + `tests/playback.ps1` → all checks passed (byte-exact video vs FFmpeg, audio ≤1e-4, timings ≤1 µs) |
 | JNI crate type-checks for Android ARM64 + x86_64 | host | `cargo check --target aarch64-linux-android --release` (and x86_64) → ok |
 | `.so` link for arm64-v8a + x86_64 | this machine (NDK 27.2.12479018) | `cargo ndk … build --release` → ok |
@@ -445,11 +455,12 @@ available via `tests/corpus.ps1` downloads for manual checks.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not
   exist (by design — everything is on-device); in-viewer rotate is
   future work if wanted.
-- `msf1` image sequences are routed to the viewer and rejected with
-  the named `msf1-sequence` message; sequence playback is future work.
-- ICC colour management and `mini` HDR/gain-map images are rejected
-  by name where oc-heif rejects them; ICC handling itself is future
-  work (no oc-heif error currently names ICC — see the classifier).
+- `msf1` image sequences decode the first frame through `decode_rgba`;
+  sequence playback in the viewer is future work.
+- ICC colour management, Brotli generic compression, `uncC` block
+  packing and `mini` HDR/gain-map images are decoded through `oc-heif`'s
+  current support. Gain-map tone mapping is not applied (the main image
+  is shown, matching `ocheic`).
 - Source chroma/bit depth are not exposed by oc-heif's RGBA API, so
   the info panel reports the 8-bit RGBA output honestly instead.
 - Rust video playback (`RustVideoView`) is verified on the MuMu

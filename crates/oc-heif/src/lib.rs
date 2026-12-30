@@ -6,13 +6,27 @@
 //! decoder and converted to 8-bit RGB using the image's `colr` matrix, range,
 //! rotation and mirror properties.  No platform or external codec library is
 //! involved.
+//!
+//! AV1 (`av01`) items are decoded with `oc-av1` behind the `av1` feature, on
+//! by default; without it they are rejected by name and only HEVC is linked.
 
 use std::fmt;
+use std::io::Cursor;
 
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
 
+#[cfg(feature = "av1")]
+mod av1;
+#[cfg(not(feature = "av1"))]
+#[path = "av1_disabled.rs"]
+mod av1;
+mod brotli;
+mod icc;
 mod mini;
+mod sequence;
+
+pub use sequence::is_sequence;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -141,10 +155,25 @@ pub struct RgbaImage {
     pub has_alpha: bool,
 }
 
-/// Decode the primary image of a HEIF/HEIC byte buffer.
+/// Decode the primary image of a HEIF/HEIC byte buffer.  For an image
+/// sequence (`msf1`) without a still primary item, the first frame of the
+/// first visual track is returned.
 pub fn decode(data: &[u8]) -> Result<Image> {
-    let file = File::parse(data)?;
-    file.decode_primary()
+    match File::parse(data).and_then(|file| file.decode_primary()) {
+        Ok(image) => Ok(image),
+        Err(error) => {
+            if is_sequence(Cursor::new(data)) {
+                let mut frames = decode_sequence(data)?;
+                if frames.is_empty() {
+                    err("HEIF sequence has no frames")
+                } else {
+                    Ok(frames.remove(0))
+                }
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Decode the primary image of a HEIF/HEIC byte buffer directly to
@@ -163,8 +192,243 @@ pub fn decode_file(path: &std::path::Path) -> Result<Image> {
 
 /// Return the primary image dimensions without decoding pixel data.
 pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
-    let file = File::parse(data)?;
-    file.primary_size()
+    match File::parse(data).and_then(|file| file.primary_size()) {
+        Ok(size) => Ok(size),
+        Err(error) => {
+            if is_sequence(Cursor::new(data)) {
+                let seq = sequence::parse(data)?;
+                let track = visual_track(&seq)
+                    .ok_or_else(|| Error("HEIF sequence has no image track".into()))?;
+                let (w, h) = sequence_track_size(track);
+                Ok((w, h))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Metadata for one track of a HEIF image sequence (`msf1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceTrackInfo {
+    pub id: u32,
+    pub handler: [u8; 4],
+    /// Sample entry fourcc (`hvc1`, `hev1`, `av01`, `uncv`, ...).
+    pub codec: [u8; 4],
+    pub width: usize,
+    pub height: usize,
+    pub frames: usize,
+    pub timescale: u32,
+    pub duration: u64,
+}
+
+/// List the tracks of a HEIF image sequence without decoding pixel data.
+pub fn sequence_tracks(data: &[u8]) -> Result<Vec<SequenceTrackInfo>> {
+    let seq = sequence::parse(data)?;
+    Ok(seq
+        .tracks
+        .iter()
+        .map(|track| {
+            let (w, h) = sequence_track_size(track);
+            SequenceTrackInfo {
+                id: track.id,
+                handler: track.handler,
+                codec: track.entries.first().map(|e| e.fourcc).unwrap_or([0; 4]),
+                width: w,
+                height: h,
+                frames: track.samples.len(),
+                timescale: track.timescale,
+                duration: track.duration,
+            }
+        })
+        .collect())
+}
+
+/// Decode every frame of the first visual track of a HEIF image sequence.
+pub fn decode_sequence(data: &[u8]) -> Result<Vec<Image>> {
+    let seq = sequence::parse(data)?;
+    let track = visual_track(&seq)
+        .ok_or_else(|| Error("HEIF sequence has no image track".into()))?;
+    if track.samples.is_empty() {
+        return err("HEIF sequence track has no samples");
+    }
+    let mut frames = Vec::with_capacity(track.samples.len());
+    for &(offset, size, desc_index) in &track.samples {
+        let start = usize::try_from(offset).map_err(|_| Error("sequence offset is too large".into()))?;
+        let len = size as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error("sequence sample extent overflows".into()))?;
+        if end > data.len() {
+            return err("HEIF sequence sample extends past the file");
+        }
+        let entry = if desc_index == 0 {
+            track.entries.first()
+        } else {
+            track.entries.get(desc_index as usize - 1)
+        }
+        .ok_or_else(|| Error("sequence sample references a missing sample entry".into()))?;
+        frames.push(decode_sequence_sample(&data[start..end], track, entry)?);
+    }
+    Ok(frames)
+}
+
+/// Decode a HEIF image sequence from disk.
+pub fn decode_sequence_file(path: &std::path::Path) -> Result<Vec<Image>> {
+    let data = std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    decode_sequence(&data)
+}
+
+/// Description of the gain-map auxiliary image in a `mini` HDR file.
+#[derive(Clone, Debug)]
+pub struct MiniGainMapInfo {
+    pub width: usize,
+    pub height: usize,
+    pub matrix: u16,
+    pub full_range: bool,
+    pub data_size: usize,
+    /// CICP description of the tone-mapped (SDR) target image.
+    pub tmap_primaries: u16,
+    pub tmap_transfer: u16,
+    pub tmap_matrix: u16,
+    pub tmap_full_range: bool,
+    /// Embedded tone-mapped ICC profile, if present.
+    pub tmap_icc: Option<Vec<u8>>,
+    /// Raw gain-map metadata bytes, if present.
+    pub metadata: Vec<u8>,
+    /// Static HDR metadata property boxes associated with the tone-mapped
+    /// (SDR) target image.
+    pub tmap_hdr_properties: Vec<(String, Vec<u8>)>,
+}
+
+/// HDR metadata and auxiliary image information from a `mini` box.
+#[derive(Clone, Debug)]
+pub struct MiniMetadata {
+    /// Static HDR metadata property boxes (`clli`, `mdcv`, `cclv`, `amve`,
+    /// `reve`, `ndwt`) associated with the main image.
+    pub hdr_properties: Vec<(String, Vec<u8>)>,
+    pub gain_map: Option<MiniGainMapInfo>,
+    pub has_alpha: bool,
+}
+
+/// Read HDR / gain-map metadata from a compact `mini` HEIF file.
+pub fn mini_metadata(data: &[u8]) -> Result<MiniMetadata> {
+    let boxes = boxes(data, 0)?;
+    let mut minor_version = 0u32;
+    let mut mini_box = None;
+    for b in &boxes {
+        match &b.kind {
+            b"ftyp" if b.payload.len() >= 8 => minor_version = read_u32(&b.payload, 4)?,
+            b"mini" => mini_box = Some((b.payload, b.payload_start)),
+            _ => {}
+        }
+    }
+    let (payload, start) = mini_box.ok_or_else(|| Error("not a mini HEIF file".into()))?;
+    let img = mini::parse(payload, start as u64, minor_version)
+        .map_err(|e| Error(format!("invalid mini box: {e}")))?;
+    Ok(MiniMetadata {
+        hdr_properties: img
+            .hdr_props
+            .into_iter()
+            .map(|(kind, payload)| (String::from_utf8_lossy(&kind).into_owned(), payload))
+            .collect(),
+        gain_map: img.gain_map.map(|gm| MiniGainMapInfo {
+            width: gm.aux.width,
+            height: gm.aux.height,
+            matrix: gm.aux.matrix,
+            full_range: gm.aux.full_range,
+            data_size: gm.aux.data_size,
+            tmap_primaries: gm.tmap_primaries,
+            tmap_transfer: gm.tmap_transfer,
+            tmap_matrix: gm.tmap_matrix,
+            tmap_full_range: gm.tmap_full_range,
+            tmap_icc: gm.tmap_icc,
+            metadata: gm.metadata,
+            tmap_hdr_properties: gm
+                .tmap_hdr_props
+                .into_iter()
+                .map(|(kind, payload)| (String::from_utf8_lossy(&kind).into_owned(), payload))
+                .collect(),
+        }),
+        has_alpha: img.alpha.is_some(),
+    })
+}
+
+fn visual_track(seq: &sequence::SequenceFile) -> Option<&sequence::Track> {
+    seq.tracks
+        .iter()
+        .find(|t| &t.handler == b"pict" || &t.handler == b"vide")
+        .or_else(|| seq.tracks.first())
+}
+
+fn sequence_track_size(track: &sequence::Track) -> (usize, usize) {
+    if track.width > 0 && track.height > 0 {
+        return (track.width, track.height);
+    }
+    if let Some(entry) = track.entries.first() {
+        if entry.width > 0 && entry.height > 0 {
+            return (entry.width, entry.height);
+        }
+    }
+    (track.width, track.height)
+}
+
+fn decode_sequence_sample(
+    sample: &[u8],
+    track: &sequence::Track,
+    entry: &sequence::SampleEntry,
+) -> Result<Image> {
+    let (w, h) = sequence_track_size(track);
+    let (ew, eh) = if entry.width > 0 && entry.height > 0 {
+        (entry.width, entry.height)
+    } else {
+        (w, h)
+    };
+    match &entry.kind {
+        sequence::EntryKind::Hevc { hvcc } => {
+            let props = ItemProps {
+                width: Some(ew),
+                height: Some(eh),
+                color: entry.color.clone(),
+                icc: entry.icc.clone(),
+                ..Default::default()
+            };
+            let (picture, vui) = decode_hevc_payload(sample, hvcc, &props)?;
+            let mut image = picture_to_image(picture, &hevc_color(&props.color, vui.as_ref()))?;
+            if let Some(profile) = &entry.icc {
+                icc::convert_rgb(&mut image.rgb, profile)?;
+            }
+            Ok(image)
+        }
+        sequence::EntryKind::Av1 { av1c } => {
+            let mut image = av1::decode_image(sample, Some(av1c), &entry.color)?;
+            if let Some(profile) = &entry.icc {
+                icc::convert_rgb(&mut image.rgb, profile)?;
+            }
+            Ok(image)
+        }
+        sequence::EntryKind::Unc { unc, cmpd } => {
+            let props = ItemProps {
+                width: Some(ew),
+                height: Some(eh),
+                color: entry.color.clone(),
+                icc: entry.icc.clone(),
+                cmpd: cmpd.clone(),
+                ..Default::default()
+            };
+            let types = unci_component_types(unc, &props, unc.comps.len());
+            let planes = decode_unci_layout(unc, &types, sample, ew, eh)?;
+            let mut image = unci_planes_to_image(&planes, unc, &props, ew, eh)?;
+            if let Some(profile) = &entry.icc {
+                icc::convert_rgb(&mut image.rgb, profile)?;
+            }
+            Ok(image)
+        }
+        sequence::EntryKind::Unsupported(kind) => err(format!(
+            "unsupported HEIF sequence sample entry '{}'",
+            fourcc(kind)
+        )),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,9 +448,9 @@ struct Item {
 }
 
 #[derive(Clone, Debug, Default)]
-struct HvcC {
-    length_size: usize,
-    parameter_sets: Vec<Vec<u8>>,
+pub(crate) struct HvcC {
+    pub(crate) length_size: usize,
+    pub(crate) parameter_sets: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,16 +461,21 @@ struct Property {
 }
 
 #[derive(Clone, Debug)]
-struct Color {
-    matrix: u16,
-    full_range: bool,
+pub(crate) struct Color {
+    pub(crate) primaries: u16,
+    pub(crate) matrix: u16,
+    pub(crate) full_range: bool,
+    /// Whether an explicit `colr` property was present.
+    pub(crate) has_colr: bool,
 }
 
 impl Default for Color {
     fn default() -> Self {
         Color {
+            primaries: 0,
             matrix: 0,
             full_range: false,
+            has_colr: false,
         }
     }
 }
@@ -222,18 +491,36 @@ struct UncComp {
 /// Uncompressed image configuration (`uncC` property, ISO/IEC 23001-17).
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
-struct UncConfig {
+pub(crate) struct UncConfig {
     profile: u32,
     comps: Vec<UncComp>,
     sampling: u8,
     interleave: u8,
     block_size: u32,
     flags: u8,
-    pixel_size: u8,
+    pixel_size: u32,
     row_align: u32,
     tile_align: u32,
     tile_cols: u32,
     tile_rows: u32,
+}
+
+impl UncConfig {
+    fn components_little_endian(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+
+    fn block_pad_lsb(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+
+    fn block_little_endian(&self) -> bool {
+        self.flags & 0x20 != 0
+    }
+
+    fn block_reversed(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
 }
 
 /// Generic compression configuration (`cmpC` property).
@@ -254,6 +541,7 @@ struct ItemProps {
     width: Option<usize>,
     height: Option<usize>,
     color: Color,
+    icc: Option<Vec<u8>>,
     rotation: u8,
     mirror: Option<u8>,
     clap: Option<[u32; 8]>,
@@ -367,7 +655,56 @@ impl<'a> File<'a> {
             payload: colr,
             essential: false,
         });
-        self.assoc.push((1, vec![(true, 1), (false, 2), (false, 3)]));
+        let mut assoc = vec![(true, 1), (false, 2), (false, 3)];
+        if let Some(icc) = img.icc {
+            self.props.push(Property {
+                kind: *b"colr",
+                payload: {
+                    let mut p = Vec::with_capacity(icc.len() + 4);
+                    p.extend_from_slice(b"prof");
+                    p.extend_from_slice(&icc);
+                    p
+                },
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        // EXIF orientation (1..8) as irot/imir properties.
+        let (rot_ccw, mirror): (u8, Option<u8>) = match img.orientation {
+            2 => (0, Some(0)),
+            3 => (2, None),
+            4 => (0, Some(1)),
+            5 => (3, Some(0)),
+            6 => (3, None),
+            7 => (3, Some(1)),
+            8 => (1, None),
+            _ => (0, None),
+        };
+        if rot_ccw != 0 {
+            self.props.push(Property {
+                kind: *b"irot",
+                payload: vec![rot_ccw],
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        if let Some(axis) = mirror {
+            self.props.push(Property {
+                kind: *b"imir",
+                payload: vec![axis],
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        for (kind, payload) in img.hdr_props {
+            self.props.push(Property {
+                kind,
+                payload,
+                essential: false,
+            });
+            assoc.push((false, self.props.len()));
+        }
+        self.assoc.push((1, assoc));
         Ok(())
     }
 
@@ -636,18 +973,7 @@ impl<'a> File<'a> {
                     out.cmp_c = parse_cmp_config(&p.payload);
                 }
                 b"hvcC" => {
-                    if let Ok(hvcc) = oc_mp4::hvcc::HvcC::parse(&p.payload) {
-                        let mut sets = Vec::new();
-                        for nal_type in [32u8, 33, 34] {
-                            for nal in hvcc.nal_units(nal_type) {
-                                sets.push(nal.to_vec());
-                            }
-                        }
-                        out.hvc_c = Some(HvcC {
-                            length_size: hvcc.length_size(),
-                            parameter_sets: sets,
-                        });
-                    }
+                    out.hvc_c = parse_hvcc_property(&p.payload);
                 }
                 b"ispe" => {
                     if p.payload.len() >= 12 {
@@ -656,12 +982,7 @@ impl<'a> File<'a> {
                     }
                 }
                 b"colr" => {
-                    if p.payload.len() >= 4 && &p.payload[..4] == b"nclx" && p.payload.len() >= 11 {
-                        out.color = Color {
-                            matrix: u16::from_be_bytes([p.payload[8], p.payload[9]]),
-                            full_range: p.payload[10] & 0x80 != 0,
-                        };
-                    }
+                    parse_colr_property(&p.payload, &mut out.color, &mut out.icc);
                 }
                 b"irot" => {
                     if !p.payload.is_empty() {
@@ -763,23 +1084,23 @@ impl<'a> File<'a> {
     /// Decodes one coded or derived image item (not the display
     /// transforms, which belong to the primary item).
     fn decode_coded_item(&self, item: &Item, depth: usize) -> Result<Image> {
-        match &item.item_type {
-            b"hvc1" | b"hev1" => {
-                let props = self.item_props(item.id);
-                self.decode_hevc_item(item, &props)
-            }
-            b"grid" => {
-                let props = self.item_props(item.id);
-                self.decode_grid(item, &props)
-            }
+        self.decode_coded_item_inner(item, depth, false)
+    }
+
+    fn decode_coded_item_inner(
+        &self,
+        item: &Item,
+        depth: usize,
+        skip_icc: bool,
+    ) -> Result<Image> {
+        let props = self.item_props(item.id);
+        let image = match &item.item_type {
+            b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
+            b"grid" => self.decode_grid(item, &props)?,
             b"av01" => {
-                let props = self.item_props(item.id);
-                self.decode_av1_item(item, &props)
+                av1::decode_image(&self.item_payload(item)?, props.av1_c.as_deref(), &props.color)?
             }
-            b"unci" => {
-                let props = self.item_props(item.id);
-                self.decode_unci_item(item, &props)
-            }
+            b"unci" => self.decode_unci_item(item, &props)?,
             b"iden" => {
                 if depth >= 8 {
                     return err("iden reference chain is too deep");
@@ -789,12 +1110,25 @@ impl<'a> File<'a> {
                     Error(format!("iden item {} has no dimg reference", item.id))
                 })?;
                 let source = self.item(source_id)?;
-                self.decode_coded_item(source, depth + 1)
+                // The iden item's own colour profile wins over the source's.
+                self.decode_coded_item_inner(source, depth + 1, props.icc.is_some())?
             }
-            other => err(format!(
-                "unsupported HEIF primary item type '{}'",
-                fourcc(other)
-            )),
+            other => {
+                return err(format!(
+                    "unsupported HEIF primary item type '{}'",
+                    fourcc(other)
+                ));
+            }
+        };
+        if skip_icc {
+            return Ok(image);
+        }
+        if let Some(profile) = &props.icc {
+            let mut image = image;
+            icc::convert_rgb(&mut image.rgb, profile)?;
+            Ok(image)
+        } else {
+            Ok(image)
         }
     }
 
@@ -874,13 +1208,7 @@ impl<'a> File<'a> {
                 }
             }
             b"av01" => {
-                let (decoded, seq) = self.decode_av1_picture(item, props)?;
-                let max = ((1u32 << seq.color.bit_depth.min(16)) - 1) as f32;
-                let v = decoded.planes[0]
-                    .iter()
-                    .map(|&s| (s as f32 / max * 255.0).round() as u8)
-                    .collect();
-                Ok((decoded.width, decoded.height, v))
+                av1::decode_luma(&self.item_payload(item)?, props.av1_c.as_deref())
             }
             b"grid" => {
                 if depth >= 4 {
@@ -942,20 +1270,6 @@ impl<'a> File<'a> {
         Ok(out)
     }
 
-    fn decode_av1_picture(
-        &self,
-        item: &Item,
-        props: &ItemProps,
-    ) -> Result<(oc_av1::Decoded, oc_av1::SequenceHeader)> {
-        let payload = self.item_payload(item)?;
-        decode_av1_picture_pub(&payload, props.av1_c.as_deref())
-    }
-
-    fn decode_av1_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
-        let (decoded, seq) = self.decode_av1_picture(item, props)?;
-        av1_picture_to_image(decoded, &seq, &props.color)
-    }
-
     fn decode_unci_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
         let cfg = props
             .unc
@@ -997,9 +1311,13 @@ impl<'a> File<'a> {
             ));
         }
         let mut decoded = Vec::with_capacity(rows * cols);
+        // A grid item's own ICC profile describes the composed image; tile
+        // profiles must not be applied on top of it (that would transform
+        // twice).  If the grid has no profile, each tile's profile applies.
+        let skip_tile_icc = props.icc.is_some();
         for &tile_id in tiles.iter().take(rows * cols) {
             let tile = self.item(tile_id)?;
-            decoded.push(self.decode_coded_item(tile, 0)?);
+            decoded.push(self.decode_coded_item_inner(tile, 0, skip_tile_icc)?);
         }
         let tile_w = decoded.first().map(|i| i.width).unwrap_or(0);
         let tile_h = decoded.first().map(|i| i.height).unwrap_or(0);
@@ -1092,6 +1410,39 @@ fn is_alpha_aux_type(aux_type: &str) -> bool {
     )
 }
 
+/// Parse a `colr` property payload into a `Color` and/or an embedded ICC
+/// profile.  Shared by still-image items and sequence sample entries.
+pub(crate) fn parse_colr_property(payload: &[u8], color: &mut Color, icc: &mut Option<Vec<u8>>) {
+    if payload.len() >= 4 && &payload[..4] == b"nclx" && payload.len() >= 11 {
+        *color = Color {
+            primaries: u16::from_be_bytes([payload[4], payload[5]]),
+            matrix: u16::from_be_bytes([payload[8], payload[9]]),
+            full_range: payload[10] & 0x80 != 0,
+            has_colr: true,
+        };
+    } else if payload.len() > 4
+        && (&payload[..4] == b"prof" || &payload[..4] == b"rICC")
+    {
+        *icc = Some(payload[4..].to_vec());
+    }
+}
+
+/// Parse an `hvcC` property/sample-entry payload into the parameter sets
+/// used by the still-image and sequence decoders.
+pub(crate) fn parse_hvcc_property(payload: &[u8]) -> Option<HvcC> {
+    let hvcc = oc_mp4::hvcc::HvcC::parse(payload).ok()?;
+    let mut sets = Vec::new();
+    for nal_type in [32u8, 33, 34] {
+        for nal in hvcc.nal_units(nal_type) {
+            sets.push(nal.to_vec());
+        }
+    }
+    Some(HvcC {
+        length_size: hvcc.length_size(),
+        parameter_sets: sets,
+    })
+}
+
 fn parse_pitm(data: &[u8]) -> Result<u32> {
     let (version, _) = full_box(data)?;
     if version == 0 {
@@ -1164,172 +1515,7 @@ fn grid_dimensions(data: &[u8]) -> Result<(usize, usize)> {
     Ok((w, h))
 }
 
-/// Decodes the (single) picture of an AV1 image item: configuration
-/// OBUs from the av1C property seed the sequence header, then the item
-/// payload's OBUs (framed or leb128-length-prefixed) are decoded with
-/// the oc-av1 still-picture flow.  Returns the first shown frame, or
-/// the last decoded frame when none is marked shown.
-fn decode_av1_picture_pub(
-    payload: &[u8],
-    config: Option<&[u8]>,
-) -> Result<(oc_av1::Decoded, oc_av1::SequenceHeader)> {
-    let mut seq: Option<oc_av1::SequenceHeader> = None;
-    let mut state = oc_av1::DecoderState::new();
-    let mut shown: Option<(oc_av1::Decoded, oc_av1::SequenceHeader)> = None;
-    let mut hidden: Option<(oc_av1::Decoded, oc_av1::SequenceHeader)> = None;
-
-    fn process(
-        obu: &oc_av1::Obu<'_>,
-        seq: &mut Option<oc_av1::SequenceHeader>,
-        state: &mut oc_av1::DecoderState,
-        shown: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
-        hidden: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
-    ) -> Result<()> {
-        match obu.obu_type {
-            oc_av1::ObuType::SequenceHeader => {
-                *seq = Some(
-                    oc_av1::sequence::parse_sequence_header(obu.payload)
-                        .map_err(|e| Error(format!("AV1 sequence header: {e}")))?,
-                );
-                Ok(())
-            }
-            oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
-                let seq_ref = seq
-                    .as_ref()
-                    .ok_or_else(|| Error("AV1 frame before the sequence header".into()))?;
-                if let Some(slot) = oc_av1::frame::peek_show_existing(seq_ref, obu.payload) {
-                    let img = state
-                        .display_frame(slot)
-                        .ok_or_else(|| Error("show_existing_frame with no stored frame".into()))?;
-                    *shown = Some((img, seq_ref.clone()));
-                    return Ok(());
-                }
-                let ctx = state.ref_context();
-                let hdr = oc_av1::frame::parse_uncompressed_header_with_refs(
-                    seq_ref,
-                    obu.payload,
-                    obu.temporal_id,
-                    obu.spatial_id,
-                    &ctx,
-                )
-                .map_err(|e| Error(format!("AV1 frame header: {e}")))?;
-                let show = hdr.show_frame;
-                let img = oc_av1::decode_frame_with_state(seq_ref, &hdr, obu.payload, state)
-                    .map_err(|e| Error(format!("AV1 frame: {e}")))?;
-                if show {
-                    *shown = Some((img, seq_ref.clone()));
-                } else {
-                    *hidden = Some((img, seq_ref.clone()));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    if let Some(cfg) = config {
-        for start in [4usize, 0] {
-            if cfg.len() > start {
-                if let Ok(obus) = oc_av1::obu::parse_obus(&cfg[start..]) {
-                    for obu in &obus {
-                        process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    let units = walk_framed_obus(payload)
-        .or_else(|| walk_leb128_obus(payload))
-        .ok_or_else(|| Error("unrecognised AV1 item framing".into()))?;
-    for unit in units {
-        let obus = oc_av1::obu::parse_obus(unit)
-            .map_err(|e| Error(format!("AV1 item OBU: {e}")))?;
-        for obu in &obus {
-            process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
-        }
-        if shown.is_some() {
-            break;
-        }
-    }
-    shown.or(hidden).ok_or_else(|| Error("AV1 item produced no picture".into()))
-}
-
-fn walk_framed_obus(sample: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < sample.len() {
-        let start = index;
-        let header = sample[index];
-        index += 1;
-        if header & 0x81 != 0 || (header >> 3) & 0x0f == 0 {
-            return None;
-        }
-        if header & 0x04 != 0 {
-            index += 1;
-            if index > sample.len() {
-                return None;
-            }
-        }
-        if header & 0x02 != 0 {
-            let (size, used) = read_leb128(&sample[index..])?;
-            index += used;
-            index += size;
-        } else {
-            index = sample.len();
-        }
-        if index > sample.len() {
-            return None;
-        }
-        out.push(&sample[start..index]);
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-fn walk_leb128_obus(sample: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < sample.len() {
-        let (size, used) = read_leb128(&sample[index..])?;
-        index += used;
-        if size == 0 || index + size > sample.len() {
-            return None;
-        }
-        let header = sample[index];
-        if header & 0x81 != 0 || (header >> 3) & 0x0f == 0 {
-            return None;
-        }
-        out.push(&sample[index..index + size]);
-        index += size;
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
-    let mut value = 0usize;
-    let mut shift = 0u32;
-    for (i, byte) in data.iter().enumerate() {
-        if i == 8 {
-            return None;
-        }
-        value |= ((byte & 0x7f) as usize) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return Some((value, i + 1));
-        }
-    }
-    None
-}
-
-fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
+pub(crate) fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
     // Full box: version/flags (4), profile u32, component_count u32,
     // per-component records (index u16, bit_depth_minus1 u8, format u8,
     // align_size u8), then the 24-byte tail.
@@ -1352,22 +1538,56 @@ fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
     }
     let t = 12 + 5 * count;
     let u32at = |o: usize| u32::from_be_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+    // Layout of the 24-byte tail (ISO/IEC 23001-17): sampling_type (u8),
+    // interleave_type (u8), block_size (u8), flags (u8), pixel_size (u32),
+    // row_align_size (u32), tile_align_size (u32), tile cols/rows minus one.
+    let tile_cols = u32at(t + 16).checked_add(1)?;
+    let tile_rows = u32at(t + 20).checked_add(1)?;
     Some(UncConfig {
         profile,
         comps,
         sampling: payload[t],
         interleave: payload[t + 1],
-        block_size: u32at(t + 2),
-        flags: payload[t + 6],
-        pixel_size: payload[t + 7],
+        block_size: payload[t + 2] as u32,
+        flags: payload[t + 3],
+        pixel_size: u32at(t + 4),
         row_align: u32at(t + 8),
         tile_align: u32at(t + 12),
-        tile_cols: u32at(t + 16) + 1,
-        tile_rows: u32at(t + 20) + 1,
+        tile_cols,
+        tile_rows,
     })
 }
 
-fn parse_cmpd(payload: &[u8]) -> Vec<u16> {
+/// Validates the `uncC` tile grid against the image dimensions and the
+/// available data, returning (cols, rows, tile_width, tile_height).
+///
+/// A tile grid denser than the image cannot address a distinct pixel
+/// rectangle per tile, and the sub-byte sample case bounds the number
+/// of tiles by eight times the number of available data bytes.
+fn unci_tile_grid(
+    cfg: &UncConfig,
+    w: usize,
+    h: usize,
+    raw_len: usize,
+) -> Result<(usize, usize, usize, usize)> {
+    if w == 0 || h == 0 {
+        return err("unci has zero image dimensions");
+    }
+    let cols = cfg.tile_cols.max(1) as usize;
+    let rows = cfg.tile_rows.max(1) as usize;
+    if cols > w || rows > h {
+        return err("unci tile counts exceed image dimensions");
+    }
+    let tiles = rows
+        .checked_mul(cols)
+        .ok_or_else(|| Error("unci tile grid overflows".into()))?;
+    if tiles > raw_len.saturating_mul(8).min(1 << 20) {
+        return err("unci tile count exceeds available data");
+    }
+    Ok((cols, rows, w.div_ceil(cols), h.div_ceil(rows)))
+}
+
+pub(crate) fn parse_cmpd(payload: &[u8]) -> Vec<u16> {
     if payload.len() < 4 {
         return Vec::new();
     }
@@ -1433,6 +1653,7 @@ impl<'a> BitReader<'a> {
 }
 
 /// One decoded uncompressed component plane (native bit depth values).
+#[derive(Debug)]
 struct UncPlane {
     width: usize,
     height: usize,
@@ -1501,6 +1722,219 @@ fn read_unci_sample(
     Ok(v)
 }
 
+/// Block-packed uncompressed layouts (`uncC.block_size > 0`, ISO/IEC 23001-17).
+///
+/// Two forms exist: component interleave packs one component sample into each
+/// `block_size`-byte block (planar within a tile), while pixel interleave packs
+/// all components of one pixel into a single `block_size`-byte block.  The
+/// block byte order is selected by `block_little_endian`; `block_pad_lsb`
+/// places the padding bits below the sample bits; `block_reversed` reverses
+/// the component order inside a pixel block.
+fn decode_unci_blocks(
+    cfg: &UncConfig,
+    types: &[u16],
+    raw: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<Vec<UncPlane>> {
+    let block_size = cfg.block_size as usize;
+    if block_size == 0 || block_size > 8 {
+        return err("unci block_size must be between 1 and 8 bytes");
+    }
+    if cfg.comps.is_empty() {
+        return err("unci has no components");
+    }
+    if cfg.comps.iter().any(|c| c.format != 0) {
+        return err("unci component format is not supported");
+    }
+    if cfg.components_little_endian() {
+        return err("unci block packing with components_little_endian is not supported");
+    }
+    if cfg.comps.iter().any(|c| c.bit_depth == 0 || c.bit_depth > 16) {
+        return err("unci block packing supports components up to 16 bits");
+    }
+    let (cols, rows, tw, th) = unci_tile_grid(cfg, w, h, raw.len())?;
+    let subs = |c: usize| comp_subsampling(cfg, types, c);
+    let mut planes: Vec<UncPlane> = cfg
+        .comps
+        .iter()
+        .enumerate()
+        .map(|(c, _)| {
+            let (sx, sy) = subs(c);
+            let (pw, ph) = (w.div_ceil(sx), h.div_ceil(sy));
+            UncPlane {
+                width: pw,
+                height: ph,
+                data: vec![0u16; pw * ph],
+            }
+        })
+        .collect();
+    let align_up = |v: usize, a: usize| -> usize {
+        if a == 0 {
+            v
+        } else {
+            v.div_ceil(a) * a
+        }
+    };
+    let block_bits = (block_size * 8) as u32;
+    let little_endian = cfg.block_little_endian();
+    let read_block = |bytes: &[u8]| -> u64 {
+        let mut value = 0u64;
+        if little_endian {
+            for (i, &byte) in bytes.iter().enumerate() {
+                value |= (byte as u64) << (8 * i);
+            }
+        } else {
+            for &byte in bytes {
+                value = (value << 8) | byte as u64;
+            }
+        }
+        value
+    };
+
+    match cfg.interleave {
+        0 => {
+            // Component interleave: each block holds one sample of one
+            // component; tiles hold the components in sequence.
+            if cfg.sampling != 0 {
+                return err("unci block packing with subsampling is not supported");
+            }
+            if cfg.pixel_size != 0 {
+                return err("unci block component interleave requires pixel_size 0");
+            }
+            for (c, comp) in cfg.comps.iter().enumerate() {
+                if comp.bit_depth > block_bits {
+                    return err(format!(
+                        "unci component {c} bit depth exceeds block_size for block packing"
+                    ));
+                }
+            }
+            let mut pos = 0usize;
+            for tr in 0..rows {
+                for tc in 0..cols {
+                    let (x0, y0) = (tc * tw, tr * th);
+                    let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                    let (tile_w, tile_h) = (x1 - x0, y1 - y0);
+                    let tile_start = pos;
+                    for c in 0..cfg.comps.len() {
+                        let row_bytes = tile_w * block_size;
+                        let stride = align_up(row_bytes, cfg.row_align as usize);
+                        let comp_bytes = stride
+                            .checked_mul(tile_h)
+                            .ok_or_else(|| Error("unci block layout overflows".into()))?;
+                        if pos + comp_bytes > raw.len() {
+                            return err("unci data ends unexpectedly");
+                        }
+                        let depth = cfg.comps[c].bit_depth;
+                        let mask = if depth >= 16 {
+                            0xffffu64
+                        } else {
+                            (1u64 << depth) - 1
+                        };
+                        let shift = if cfg.block_pad_lsb() {
+                            block_bits - depth
+                        } else {
+                            0
+                        };
+                        let pw = planes[c].width;
+                        for ly in 0..tile_h {
+                            let row = pos + ly * stride;
+                            for lx in 0..tile_w {
+                                let at = row + lx * block_size;
+                                let block = read_block(&raw[at..at + block_size]);
+                                planes[c].data[(y0 + ly) * pw + (x0 + lx)] =
+                                    ((block >> shift) & mask) as u16;
+                            }
+                        }
+                        pos += comp_bytes;
+                    }
+                    let used = pos - tile_start;
+                    let aligned = align_up(used, cfg.tile_align as usize);
+                    if tile_start + aligned > raw.len() {
+                        return err("unci data ends unexpectedly");
+                    }
+                    pos = tile_start + aligned;
+                }
+            }
+        }
+        1 => {
+            // Pixel interleave: all components of a pixel share one block.
+            if cfg.sampling != 0 {
+                return err("unci block packing with subsampling is not supported");
+            }
+            if cfg.pixel_size as usize != block_size {
+                return err("unci block pixel interleave requires block_size == pixel_size");
+            }
+            let total_bits: u32 = cfg.comps.iter().map(|c| c.bit_depth).sum();
+            if total_bits > block_bits {
+                return err("unci block packing components exceed block_size");
+            }
+            let n = cfg.comps.len();
+            let mut shifts = vec![0u32; n];
+            if cfg.block_pad_lsb() {
+                let mut bit = block_bits;
+                for i in 0..n {
+                    let idx = if cfg.block_reversed() { i } else { n - 1 - i };
+                    bit -= cfg.comps[idx].bit_depth;
+                    shifts[idx] = bit;
+                }
+            } else {
+                let mut bit = 0u32;
+                for i in 0..n {
+                    let idx = if cfg.block_reversed() { i } else { n - 1 - i };
+                    shifts[idx] = bit;
+                    bit += cfg.comps[idx].bit_depth;
+                }
+            }
+            let mut pos = 0usize;
+            for tr in 0..rows {
+                for tc in 0..cols {
+                    let (x0, y0) = (tc * tw, tr * th);
+                    let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                    let (tile_w, tile_h) = (x1 - x0, y1 - y0);
+                    let row_bytes = tile_w * block_size;
+                    let stride = align_up(row_bytes, cfg.row_align as usize);
+                    let tile_size = align_up(
+                        stride
+                            .checked_mul(tile_h)
+                            .ok_or_else(|| Error("unci block layout overflows".into()))?,
+                        cfg.tile_align as usize,
+                    );
+                    if pos + tile_size > raw.len() {
+                        return err("unci data ends unexpectedly");
+                    }
+                    for ly in 0..tile_h {
+                        let row = pos + ly * stride;
+                        for lx in 0..tile_w {
+                            let at = row + lx * block_size;
+                            let block = read_block(&raw[at..at + block_size]);
+                            for c in 0..n {
+                                let depth = cfg.comps[c].bit_depth;
+                                let mask = if depth >= 16 {
+                                    0xffffu64
+                                } else {
+                                    (1u64 << depth) - 1
+                                };
+                                let value = ((block >> shifts[c]) & mask) as u16;
+                                let pw = planes[c].width;
+                                planes[c].data[(y0 + ly) * pw + (x0 + lx)] = value;
+                            }
+                        }
+                    }
+                    pos += tile_size;
+                }
+            }
+        }
+        5 => return err("unci multi-Y block packing is not supported"),
+        other => {
+            return err(format!(
+                "unsupported unci block packing interleave type {other}"
+            ));
+        }
+    }
+    Ok(planes)
+}
+
 /// Decodes the (already decompressed) uncompressed sample layout into
 /// per-component planes.
 fn decode_unci_layout(
@@ -1511,11 +1945,15 @@ fn decode_unci_layout(
     h: usize,
 ) -> Result<Vec<UncPlane>> {
     if cfg.block_size > 0 {
-        return err("unci block_size is not supported");
+        return decode_unci_blocks(cfg, types, raw, w, h);
     }
     if cfg.comps.iter().any(|c| c.format != 0) {
         return err("unci component format is not supported");
     }
+    if cfg.interleave == 5 {
+        return err("unci multi-Y packing is not supported");
+    }
+    let (cols, rows, tw, th) = unci_tile_grid(cfg, w, h, raw.len())?;
     let little_endian = cfg.flags & 0x80 != 0;
     let subs = |c: usize| comp_subsampling(cfg, types, c);
     let mut planes: Vec<UncPlane> = cfg
@@ -1533,10 +1971,6 @@ fn decode_unci_layout(
         })
         .collect();
 
-    let cols = cfg.tile_cols.max(1) as usize;
-    let rows = cfg.tile_rows.max(1) as usize;
-    let tw = w.div_ceil(cols);
-    let th = h.div_ceil(rows);
     let mut br = BitReader::new(raw);
 
     // Reads one sample of component `c` into its plane at (cx, cy).
@@ -1608,7 +2042,7 @@ fn decode_unci_layout(
                 }
             }
         }
-        1 | 5 => {
+        1 => {
             // Pixel-interleaved within each tile.
             for &(x0, y0) in &tiles {
                 let tile_start = br.pos;
@@ -1700,6 +2134,7 @@ fn decode_unci_layout(
                 }
             }
         }
+        5 => return err("unci multi-Y packing is not supported"),
         other => {
             return err(format!("unsupported unci interleave type {other}"));
         }
@@ -1708,7 +2143,8 @@ fn decode_unci_layout(
 }
 
 /// Scales a native-depth sample to 8 bit: bit replication below
-/// 8 bit, rounded shift-down above 8 bit.
+/// 8 bit, truncating shift-down above 8 bit (ISO/IEC 23008-12
+/// colour-conversion output).
 fn scale_to_8bit(v: u16, bit_depth: u32) -> u8 {
     let bd = bit_depth.min(16);
     if bd == 0 {
@@ -1726,9 +2162,7 @@ fn scale_to_8bit(v: u16, bit_depth: u32) -> u8 {
     } else if bd == 8 {
         v.min(255) as u8
     } else {
-        let shift = bd - 8;
-        let rounded = (v as u32 + (1u32 << (shift - 1))) >> shift;
-        rounded.min(255) as u8
+        (v >> (bd - 8)) as u8
     }
 }
 
@@ -1908,9 +2342,7 @@ fn decompress_entities(raw: &[u8], cmp: &CmpConfig) -> Result<Vec<u8>> {
         let (data, used) = match ct {
             b"zlib" => inflate_zlib(&raw[pos..])?,
             b"defl" => inflate_raw(&raw[pos..])?,
-            b"brot" => {
-                return err("unci brotli compression is not supported");
-            }
+            b"brot" => brotli::decompress(&raw[pos..])?,
             other => {
                 return err(format!(
                     "unsupported unci compression type '{}'",
@@ -2178,10 +2610,11 @@ fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<(P
         }
         index += length;
     }
-    if let Some(pic) = decoder.flush().pop() {
-        last = Some(pic);
+    if let Some(pic) = decoder.flush().last() {
+        last = Some(pic.map_err(|e| Error(format!("HEVC item: {e}")))?);
     }
-    let picture = last.ok_or_else(|| Error("HEVC item produced no picture".into()))?;
+    let mut picture = last.ok_or_else(|| Error("HEVC item produced no picture".into()))?;
+    picture.equalize_depths();
     if let (Some(w), Some(h)) = (props.width, props.height) {
         if w != 0 && h != 0 && (picture.visible_width != w || picture.visible_height != h) {
             // The ispe box is authoritative for display.  HEVC conformance
@@ -2211,18 +2644,158 @@ fn picture_to_image(picture: Picture, color: &Color) -> Result<Image> {
 
 /// Effective colour description for an HEVC item.  A `colr` nclx
 /// property wins; otherwise the SPS VUI supplies matrix and range
-/// (ISO/IEC 23008-12 Annex B/B.3); with neither the defaults apply.
+/// (ISO/IEC 23008-12 Annex B/B.3); with neither the default nclx applies.
 fn hevc_color(props: &Color, vui: Option<&oc_hevc::param::Vui>) -> Color {
-    if props.matrix != 0 {
+    if props.has_colr {
         return props.clone();
     }
     match vui {
         Some(vui) => Color {
+            primaries: vui.colour_primaries.unwrap_or(2) as u16,
             matrix: vui.matrix_coeffs.unwrap_or(2) as u16,
             full_range: vui.video_full_range,
+            has_colr: false,
         },
-        None => props.clone(),
+        None => Color {
+            primaries: 2,
+            matrix: 2,
+            full_range: true,
+            has_colr: false,
+        },
     }
+}
+
+/// CIE xy chromaticity coordinates of a standard colour primary set
+/// (Rx,Ry,Gx,Gy,Bx,By,Wx,Wy), from ISO/IEC 23091-2.
+fn primaries_xy(index: u16) -> Option<[f32; 8]> {
+    match index {
+        1 => Some([0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290]),
+        4 => Some([0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.310, 0.316]),
+        5 => Some([0.640, 0.330, 0.290, 0.600, 0.150, 0.060, 0.3127, 0.3290]),
+        6 => Some([0.640, 0.330, 0.290, 0.600, 0.150, 0.060, 0.3127, 0.3290]),
+        7 => Some([0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290]),
+        9 => Some([0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290]),
+        11 => Some([0.265, 0.690, 0.150, 0.060, 0.680, 0.320, 0.314, 0.351]),
+        12 => Some([0.265, 0.690, 0.150, 0.060, 0.680, 0.320, 0.3127, 0.3290]),
+        22 => Some([0.295, 0.605, 0.155, 0.077, 0.630, 0.340, 0.3127, 0.3290]),
+        _ => None,
+    }
+}
+
+/// Luma coefficients (Kr, Kb) for a `colr` matrix / primaries pair.
+fn ycbcr_kr_kb(matrix: u16, primaries: u16) -> (f32, f32) {
+    if matrix == 12 || matrix == 13 {
+        if let Some([rx, ry, gx, gy, bx, by, wx, wy]) = primaries_xy(primaries) {
+            let zr = 1.0 - rx - ry;
+            let zg = 1.0 - gx - gy;
+            let zb = 1.0 - bx - by;
+            let zw = 1.0 - wx - wy;
+            let denom = wy * (rx * (gy * zb - by * zg) + gx * (by * zr - ry * zb)
+                + bx * (ry * zg - gy * zr));
+            if denom != 0.0 {
+                let kr = (ry * (wx * (gy * zb - by * zg) + wy * (bx * zg - gx * zb)
+                    + zw * (gx * by - gy * bx))) / denom;
+                let kb = (by * (wx * (ry * zg - gx * zr) + wy * (gx * zr - rx * zg)
+                    + zw * (rx * gy - ry * gx))) / denom;
+                return (kr, kb);
+            }
+        }
+    }
+    match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.299, 0.114),
+    }
+}
+
+#[inline]
+fn clip_f_i32(fx: f32, maxi: i32) -> i32 {
+    ((fx + 0.5) as i32).clamp(0, maxi)
+}
+
+/// Upsample one chroma plane from 4:2:0 or 4:2:2 to 4:4:4 using the
+/// integer bilinear weights of ISO/IEC 23008-12 colour conversion
+/// (3:1 on borders, 9:3:3:1 in the interior).
+fn upsample_chroma(
+    plane: &oc_hevc::picture::Plane,
+    w: usize,
+    h: usize,
+    sub_w: usize,
+    sub_h: usize,
+) -> Vec<u32> {
+    let mut out = vec![0u32; w * h];
+    let pw = plane.width.max(1);
+    let ph = plane.height.max(1);
+    let at = |x: usize, y: usize| -> u32 {
+        if plane.data.is_empty() {
+            return 0;
+        }
+        plane.data[(y.min(ph - 1) * pw + x.min(pw - 1)).min(plane.data.len() - 1)] as u32
+    };
+    let mix3_1 = |a: u32, b: u32| -> u32 { (3 * a + b + 2) / 4 };
+    let upsample_row = |cy: usize, out_row: &mut [u32]| {
+        out_row[0] = at(0, cy);
+        let cw = w.div_ceil(2);
+        for cx in 0..(w - 1) / 2 {
+            let a = at(cx, cy);
+            let b = at((cx + 1).min(cw - 1), cy);
+            out_row[2 * cx + 1] = mix3_1(a, b);
+            out_row[2 * cx + 2] = mix3_1(b, a);
+        }
+        if w % 2 == 0 {
+            out_row[w - 1] = at(cw - 1, cy);
+        }
+    };
+    if sub_w == 2 && sub_h == 2 {
+        let ch = h.div_ceil(2);
+        upsample_row(0, &mut out[0..w]);
+        for cy in 0..(h - 1) / 2 {
+            let a = at(0, cy);
+            let b = at(0, (cy + 1).min(ch - 1));
+            out[(2 * cy + 1) * w] = mix3_1(a, b);
+            out[(2 * cy + 2).min(h - 1) * w] = mix3_1(b, a);
+        }
+        if w % 2 == 0 {
+            let cw = w.div_ceil(2);
+            for cy in 0..(h - 1) / 2 {
+                let a = at(cw - 1, cy);
+                let b = at(cw - 1, (cy + 1).min(ch - 1));
+                out[(2 * cy + 1) * w + w - 1] = mix3_1(a, b);
+                out[(2 * cy + 2).min(h - 1) * w + w - 1] = mix3_1(b, a);
+            }
+        }
+        if h % 2 == 0 {
+            upsample_row(ch - 1, &mut out[(h - 1) * w..h * w]);
+        }
+        for y in (1..h.saturating_sub(1)).step_by(2) {
+            for x in (1..w.saturating_sub(1)).step_by(2) {
+                let cx = x / 2;
+                let cy = y / 2;
+                let c00 = at(cx, cy);
+                let c01 = at(cx + 1, cy);
+                let c10 = at(cx, cy + 1);
+                let c11 = at(cx + 1, cy + 1);
+                out[y * w + x] = (9 * c00 + 3 * c01 + 3 * c10 + c11 + 8) / 16;
+                out[y * w + x + 1] = (3 * c00 + 9 * c01 + c10 + 3 * c11 + 8) / 16;
+                out[(y + 1) * w + x] = (3 * c00 + c01 + 9 * c10 + 3 * c11 + 8) / 16;
+                out[(y + 1) * w + x + 1] = (c00 + 3 * c01 + 3 * c10 + 9 * c11 + 8) / 16;
+            }
+        }
+    } else if sub_w == 2 {
+        for y in 0..h {
+            upsample_row(y, &mut out[y * w..(y + 1) * w]);
+        }
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = at(x, y);
+            }
+        }
+    }
+    out
 }
 
 /// Converts tightly packed u16 planes (full-range or limited-range
@@ -2244,98 +2817,104 @@ fn planes_to_image(
     if w == 0 || h == 0 {
         return err("decoded picture is empty");
     }
-    let max = ((1u32 << bit_depth.min(16)) - 1) as f32;
+    let bd = bit_depth.clamp(1, 16);
+    let max = ((1u32 << bd) - 1) as i32;
+    let half = 1i32 << (bd - 1);
+    let limited_offset = 16i32 << bd.saturating_sub(8);
+    let out_shift = bd.saturating_sub(8);
     let (sub_w, sub_h) = if mono { (1, 1) } else { (sub_w.max(1), sub_h.max(1)) };
-    let cw = w.div_ceil(sub_w);
-    let ch = h.div_ceil(sub_h);
     let full = color.full_range;
-    let luma_scale = max / 255.0;
-    let sample = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
-        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
-            return 0.0;
-        }
-        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
-            .min(plane.data.len() - 1);
-        let value = plane.data[idx] as f32;
-        if full {
-            value / max
-        } else {
-            (value - 16.0 * luma_scale) / (219.0 * luma_scale)
-        }
-    };
-    let chroma = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> f32 {
-        if mono {
-            return 0.0;
-        }
-        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
-            return 0.0;
-        }
-        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
-            .min(plane.data.len() - 1);
-        let value = plane.data[idx] as f32;
-        if full {
-            value / max - 0.5
-        } else {
-            (value - 128.0 * luma_scale) / (224.0 * luma_scale)
-        }
-    };
+    // Identity: the planes are G, B and R (H.273 Table 4). That takes a chroma
+    // sample for every pixel, so with subsampling the signal must be wrong.
+    let identity = color.matrix == 0 && full && !mono && (sub_w, sub_h) == (1, 1);
     // Matrix 0 (absent) and 2 (unspecified) both take the same default:
     // BT.709 for high-definition pictures, BT.601 otherwise.
     let matrix = if color.matrix == 0 || color.matrix == 2 {
-        if h >= 576 {
-            1
-        } else {
-            5
-        }
+        if h >= 576 { 1 } else { 5 }
     } else {
         color.matrix
     };
-    let (kr, kb) = match matrix {
-        1 => (0.2126, 0.0722),
-        5 | 6 => (0.299, 0.114),
-        9 | 10 => (0.2627, 0.0593),
-        _ => (0.2126, 0.0722),
-    };
-    let kg = 1.0 - kr - kb;
-    let cr_r = 2.0 * (1.0 - kr);
-    let cb_b = 2.0 * (1.0 - kb);
-    let cb_g = 2.0 * kb * (1.0 - kb) / kg;
-    let cr_g = 2.0 * kr * (1.0 - kr) / kg;
-    let cw1 = cw.saturating_sub(1);
-    let ch1 = ch.saturating_sub(1);
-    let mut rgb = vec![0u8; w * h * 3];
-    for y in 0..h {
-        let fy = ((y as f32 + 0.5) / sub_h as f32 - 0.5).clamp(0.0, ch1 as f32);
-        let y0 = fy as usize;
-        let y1 = (y0 + 1).min(ch1);
-        let ty = fy - y0 as f32;
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5) / sub_w as f32 - 0.5).clamp(0.0, cw1 as f32);
-            let x0 = fx as usize;
-            let x1 = (x0 + 1).min(cw1);
-            let tx = fx - x0 as f32;
-            let w00 = (1.0 - tx) * (1.0 - ty);
-            let w10 = tx * (1.0 - ty);
-            let w01 = (1.0 - tx) * ty;
-            let w11 = tx * ty;
-            let cb = chroma(u_plane, x0, y0) * w00
-                + chroma(u_plane, x1, y0) * w10
-                + chroma(u_plane, x0, y1) * w01
-                + chroma(u_plane, x1, y1) * w11;
-            let cr = chroma(v_plane, x0, y0) * w00
-                + chroma(v_plane, x1, y0) * w10
-                + chroma(v_plane, x0, y1) * w01
-                + chroma(v_plane, x1, y1) * w11;
-            let luma = sample(y_plane, x, y);
-            let r = luma + cr_r * cr;
-            let g = luma - cb_g * cb - cr_g * cr;
-            let b = luma + cb_b * cb;
-            let at = (y * w + x) * 3;
-            rgb[at] = to_u8(r);
-            rgb[at + 1] = to_u8(g);
-            rgb[at + 2] = to_u8(b);
+    let (kr, kb) = ycbcr_kr_kb(matrix, color.primaries);
+    let r_cr = 2.0 * (1.0 - kr);
+    let g_cr = 2.0 * kr * (1.0 - kr) / (kr + kb - 1.0);
+    let g_cb = 2.0 * kb * (1.0 - kb) / (kr + kb - 1.0);
+    let b_cb = 2.0 * (1.0 - kb);
+
+    let plane_at = |plane: &oc_hevc::picture::Plane, x: usize, y: usize| -> i32 {
+        if plane.data.is_empty() || plane.width == 0 || plane.height == 0 {
+            return 0;
         }
-    }
+        let idx = (y.min(plane.height - 1) * plane.width + x.min(plane.width - 1))
+            .min(plane.data.len() - 1);
+        plane.data[idx] as i32
+    };
+    let rgb = if !identity && !mono && (sub_w > 1 || sub_h > 1) && full && bd == 8
+        && matrix != 0 && matrix != 8 && matrix != 11 && matrix != 14
+    {
+        // Fast integer path for full-range 8-bit subsampled YCbCr:
+        // 3:1 integer coefficients with arithmetic right shift by 8.
+        let r_cr_i = (256.0 * r_cr).round() as i32;
+        let g_cr_i = (256.0 * g_cr).round() as i32;
+        let g_cb_i = (256.0 * g_cb).round() as i32;
+        let b_cb_i = (256.0 * b_cb).round() as i32;
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let cy = y / sub_h;
+            for x in 0..w {
+                let cx = x / sub_w;
+                let yv = plane_at(y_plane, x, y);
+                let cb = plane_at(u_plane, cx, cy) - 128;
+                let cr = plane_at(v_plane, cx, cy) - 128;
+                let at = (y * w + x) * 3;
+                rgb[at] = (yv + ((r_cr_i * cr + 128) >> 8)).clamp(0, 255) as u8;
+                rgb[at + 1] = (yv + ((g_cb_i * cb + g_cr_i * cr + 128) >> 8)).clamp(0, 255) as u8;
+                rgb[at + 2] = (yv + ((b_cb_i * cb + 128) >> 8)).clamp(0, 255) as u8;
+            }
+        }
+        rgb
+    } else {
+        let upsample = !mono && (sub_w > 1 || sub_h > 1);
+        let u444 = if upsample { upsample_chroma(u_plane, w, h, sub_w, sub_h) } else { Vec::new() };
+        let v444 = if upsample { upsample_chroma(v_plane, w, h, sub_w, sub_h) } else { Vec::new() };
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) * 3;
+                if identity {
+                    // The nearest 8-bit value; samples of eight bits stay.
+                    let scale = |v: i32| ((v.clamp(0, max) * 255 + max / 2) / max) as u8;
+                    rgb[at] = scale(plane_at(v_plane, x, y));
+                    rgb[at + 1] = scale(plane_at(y_plane, x, y));
+                    rgb[at + 2] = scale(plane_at(u_plane, x, y));
+                    continue;
+                }
+                let yv = plane_at(y_plane, x, y) as f32;
+                let (cb, cr) = if mono {
+                    (0.0f32, 0.0f32)
+                } else {
+                    let uc = if upsample { u444[y * w + x] as i32 } else { plane_at(u_plane, x, y) };
+                    let vc = if upsample { v444[y * w + x] as i32 } else { plane_at(v_plane, x, y) };
+                    ((uc - half) as f32, (vc - half) as f32)
+                };
+                let (yv, cb, cr) = if full {
+                    (yv, cb as f32, cr as f32)
+                } else {
+                    (
+                        (yv - limited_offset as f32) * (256.0 / 219.0),
+                        cb as f32 * (256.0 / 224.0),
+                        cr as f32 * (256.0 / 224.0),
+                    )
+                };
+                let r = clip_f_i32(yv + r_cr * cr, max) >> out_shift;
+                let g = clip_f_i32(yv + g_cb * cb + g_cr * cr, max) >> out_shift;
+                let b = clip_f_i32(yv + b_cb * cb, max) >> out_shift;
+                rgb[at] = r as u8;
+                rgb[at + 1] = g as u8;
+                rgb[at + 2] = b as u8;
+            }
+        }
+        rgb
+    };
     Ok(Image {
         width: w,
         height: h,
@@ -2344,96 +2923,16 @@ fn planes_to_image(
     })
 }
 
-/// Converts a decoded AV1 frame to RGB.  Planes are tight at the
-/// display size (oc-av1's Decoded contract); the HEIF colr property
-/// wins over the bitstream colour description, and an identity matrix
-/// with full range is copied through per channel.
-fn av1_picture_to_image(
-    decoded: oc_av1::Decoded,
-    seq: &oc_av1::SequenceHeader,
-    heif_color: &Color,
-) -> Result<Image> {
-    let (w, h) = (decoded.width, decoded.height);
-    if w == 0 || h == 0 {
-        return err("decoded AV1 picture is empty");
-    }
-    let color = if heif_color.matrix != 0 {
-        heif_color.clone()
-    } else if seq.color.matrix_coefficients != 2 {
-        Color {
-            matrix: seq.color.matrix_coefficients as u16,
-            full_range: seq.color.color_range,
-        }
-    } else {
-        heif_color.clone()
-    };
-    let bit_depth = seq.color.bit_depth as u32;
-    let max = ((1u32 << bit_depth.min(16)) - 1) as f32;
-    let to_plane = |data: Vec<u16>, pw: usize, ph: usize| -> oc_hevc::picture::Plane {
-        oc_hevc::picture::Plane {
-            width: pw,
-            height: ph,
-            data,
-        }
-    };
-    let (subx, suby) = if seq.color.mono_chrome {
-        (1usize, 1usize)
-    } else if seq.color.subsampling_x && seq.color.subsampling_y {
-        (2, 2)
-    } else if seq.color.subsampling_x {
-        (2, 1)
-    } else {
-        (1, 1)
-    };
-    let pw_c = (w + subx - 1) / subx;
-    let ph_c = (h + suby - 1) / suby;
-    let y_plane = to_plane(decoded.planes[0].clone(), w, h);
-    if color.matrix == 0 && color.full_range && !seq.color.mono_chrome {
-        // Identity matrix: planes already carry R, G, B.
-        let mut rgb = Vec::with_capacity(w * h * 3);
-        let (r, g, b) = (&decoded.planes[0], &decoded.planes[1], &decoded.planes[2]);
-        for i in 0..w * h {
-            rgb.push((r[i] as f32 / max * 255.0).round() as u8);
-            rgb.push((g[i] as f32 / max * 255.0).round() as u8);
-            rgb.push((b[i] as f32 / max * 255.0).round() as u8);
-        }
-        return Ok(Image {
-            width: w,
-            height: h,
-            rgb,
-            alpha: None,
-        });
-    }
-    let u_plane = to_plane(decoded.planes[1].clone(), pw_c, ph_c);
-    let v_plane = to_plane(decoded.planes[2].clone(), pw_c, ph_c);
-    planes_to_image(
-        &y_plane,
-        &u_plane,
-        &v_plane,
-        w,
-        h,
-        subx,
-        suby,
-        bit_depth,
-        &color,
-        seq.color.mono_chrome,
-    )
-}
-
-fn to_u8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
 fn apply_mirror_rotation(image: Image, rotation: u8, mirror: Option<u8>) -> Image {
     if rotation == 0 && mirror.is_none() {
         return image;
     }
     let mut current = image;
-    if let Some(axis) = mirror {
-        current = mirror_image(current, axis);
-    }
     for _ in 0..(rotation & 3) {
         current = rotate_ccw(current);
+    }
+    if let Some(axis) = mirror {
+        current = mirror_image(current, axis);
     }
     current
 }
@@ -2555,14 +3054,14 @@ fn resample_nearest(data: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Ve
 // ---------------------------------------------------------------------------
 // Box helpers
 
-struct BoxRef<'a> {
-    kind: [u8; 4],
-    payload: &'a [u8],
+pub(crate) struct BoxRef<'a> {
+    pub(crate) kind: [u8; 4],
+    pub(crate) payload: &'a [u8],
     /// Offset of `payload` from the start of the buffer passed to `boxes`.
-    payload_start: usize,
+    pub(crate) payload_start: usize,
 }
 
-fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
+pub(crate) fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
@@ -2575,7 +3074,8 @@ fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
                 if pos + 16 > data.len() {
                     return err("truncated extended box size");
                 }
-                read_u64(data, pos + 8)? as usize
+                usize::try_from(read_u64(data, pos + 8)?)
+                    .map_err(|_| Error("extended box size exceeds address space".into()))?
             }
             v => v as usize,
         };
@@ -2585,15 +3085,18 @@ fn boxes(data: &[u8], base: usize) -> Result<Vec<BoxRef<'_>>> {
         if &kind == b"uuid" {
             header += 16;
         }
-        if size < header || pos + size > data.len() {
+        if size < header {
             return err("invalid box size");
         }
+        let Some(end) = pos.checked_add(size).filter(|&end| end <= data.len()) else {
+            return err("invalid box size");
+        };
         out.push(BoxRef {
             kind,
-            payload: &data[pos + header..pos + size],
+            payload: &data[pos + header..end],
             payload_start: base + pos + header,
         });
-        pos += size;
+        pos = end;
     }
     Ok(out)
 }
@@ -2608,20 +3111,20 @@ fn full_box(data: &[u8]) -> Result<(u8, u32)> {
     ))
 }
 
-fn read_u8(data: &[u8], pos: usize) -> Result<u8> {
+pub(crate) fn read_u8(data: &[u8], pos: usize) -> Result<u8> {
     data.get(pos)
         .copied()
         .ok_or_else(|| Error("unexpected end of box".into()))
 }
 
-fn read_u16(data: &[u8], pos: usize) -> Result<u16> {
+pub(crate) fn read_u16(data: &[u8], pos: usize) -> Result<u16> {
     if pos + 2 > data.len() {
         return err("unexpected end of box");
     }
     Ok(u16::from_be_bytes([data[pos], data[pos + 1]]))
 }
 
-fn read_u32(data: &[u8], pos: usize) -> Result<u32> {
+pub(crate) fn read_u32(data: &[u8], pos: usize) -> Result<u32> {
     if pos + 4 > data.len() {
         return err("unexpected end of box");
     }
@@ -2633,7 +3136,7 @@ fn read_u32(data: &[u8], pos: usize) -> Result<u32> {
     ]))
 }
 
-fn read_u64(data: &[u8], pos: usize) -> Result<u64> {
+pub(crate) fn read_u64(data: &[u8], pos: usize) -> Result<u64> {
     if pos + 8 > data.len() {
         return err("unexpected end of box");
     }
@@ -2680,7 +3183,7 @@ fn cstring(data: &[u8], pos: usize) -> String {
     String::from_utf8_lossy(&data[pos.min(data.len())..end]).to_string()
 }
 
-fn fourcc(value: &[u8; 4]) -> String {
+pub(crate) fn fourcc(value: &[u8; 4]) -> String {
     value
         .iter()
         .map(|&b| {
@@ -2805,6 +3308,7 @@ pub mod png {
         }
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -3007,6 +3511,122 @@ mod tests {
         assert!(error.0.contains("'zzzz'"), "unexpected error: {error}");
     }
 
+    fn block_cfg(comps: Vec<UncComp>, interleave: u8, block_size: u32, flags: u8, pixel_size: u32) -> UncConfig {
+        UncConfig {
+            profile: 0,
+            comps,
+            sampling: 0,
+            interleave,
+            block_size,
+            flags,
+            pixel_size,
+            row_align: 0,
+            tile_align: 0,
+            tile_cols: 1,
+            tile_rows: 1,
+        }
+    }
+
+    #[test]
+    fn unc_config_parses_block_packing_fields() {
+        // uncC v0 with 3 8-bit components and block_size=3, flags=0x60
+        // (block_pad_lsb | block_little_endian), pixel_size=3.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&3u32.to_be_bytes());
+        for i in 0..3u16 {
+            payload.extend_from_slice(&i.to_be_bytes());
+            payload.extend_from_slice(&[7, 0, 0]);
+        }
+        payload.extend_from_slice(&[0, 1, 3, 0x60]);
+        payload.extend_from_slice(&3u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        let cfg = parse_unc_config(&payload).expect("parse uncC");
+        assert_eq!(cfg.block_size, 3);
+        assert_eq!(cfg.flags, 0x60);
+        assert_eq!(cfg.pixel_size, 3);
+        assert!(cfg.block_pad_lsb());
+        assert!(cfg.block_little_endian());
+        assert!(!cfg.block_reversed());
+        assert!(!cfg.components_little_endian());
+    }
+
+    #[test]
+    fn block_pixel_interleave_unpacks_components() {
+        // 2x1 RGB8 pixels in 3-byte big-endian blocks.
+        let comps = vec![
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+        ];
+        let cfg = block_cfg(comps, 1, 3, 0, 3);
+        let raw = [1, 2, 3, 4, 5, 6];
+        let planes = decode_unci_layout(&cfg, &[4, 5, 6], &raw, 2, 1).unwrap();
+        assert_eq!(planes[0].data, vec![1, 4]);
+        assert_eq!(planes[1].data, vec![2, 5]);
+        assert_eq!(planes[2].data, vec![3, 6]);
+    }
+
+    #[test]
+    fn block_pixel_pad_lsb_reversed_little_endian() {
+        // RGBA8 little-endian, reversed component order and LSB padding.
+        let comps = vec![
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+            UncComp { bit_depth: 8, format: 0, align_size: 0 },
+        ];
+        let cfg = block_cfg(comps, 1, 4, 0x20 | 0x10 | 0x40, 4);
+        // pad_lsb + reversed puts component 0 in the most significant byte;
+        // little-endian blocks therefore store the components in reverse byte order.
+        let raw = [10, 20, 30, 40, 50, 60, 70, 80];
+        let planes = decode_unci_layout(&cfg, &[4, 5, 6, 7], &raw, 2, 1).unwrap();
+        assert_eq!(planes[0].data, vec![40, 80]);
+        assert_eq!(planes[1].data, vec![30, 70]);
+        assert_eq!(planes[2].data, vec![20, 60]);
+        assert_eq!(planes[3].data, vec![10, 50]);
+    }
+
+    #[test]
+    fn block_component_pack_pads_and_aligns() {
+        // Two 12-bit components in 2-byte blocks, pad_lsb, little endian,
+        // row_align 4 bytes and tile_align 8 bytes.
+        let comps = vec![
+            UncComp { bit_depth: 12, format: 0, align_size: 0 },
+            UncComp { bit_depth: 12, format: 0, align_size: 0 },
+        ];
+        let mut cfg = block_cfg(comps, 0, 2, 0x20 | 0x40, 0);
+        cfg.row_align = 4;
+        cfg.tile_align = 8;
+        // 1x2 image: two rows per component, each row 2 bytes padded to 4.
+        // Values 0x123 and 0x456 (shifted left 4 for pad_lsb).
+        let mut raw = Vec::new();
+        for v in [0x123u16, 0x456] {
+            raw.extend_from_slice(&(v << 4).to_le_bytes());
+            raw.extend_from_slice(&[0, 0]);
+        }
+        // tile_align pads the 8-byte component to 8, then next component follows.
+        for v in [0x789u16, 0xabcu16] {
+            raw.extend_from_slice(&(v << 4).to_le_bytes());
+            raw.extend_from_slice(&[0, 0]);
+        }
+        let planes = decode_unci_layout(&cfg, &[4, 5], &raw, 1, 2).unwrap();
+        assert_eq!(planes[0].data, vec![0x123, 0x456]);
+        assert_eq!(planes[1].data, vec![0x789, 0xabc]);
+    }
+
+    #[test]
+    fn block_packing_rejects_multi_y_by_name() {
+        let comps = vec![UncComp { bit_depth: 8, format: 0, align_size: 0 }];
+        let cfg = block_cfg(comps, 5, 1, 0, 1);
+        let err = decode_unci_layout(&cfg, &[1], &[0], 1, 1).unwrap_err();
+        assert!(err.0.contains("multi-Y block packing"), "{err}");
+    }
+
     #[test]
     fn alpha_grid_tiles_are_stitched_and_cropped() {
         let tiles = vec![
@@ -3027,5 +3647,316 @@ mod tests {
         assert_eq!(at(3, 10), 30);
         assert_eq!(at(4, 6), 40);
         assert_eq!(at(6, 10), 40);
+    }
+
+    /// MSB-first bit writer for constructing synthetic `mini` boxes.
+    struct MiniBits {
+        bits: Vec<u8>,
+        bytes: Vec<u8>,
+    }
+
+    impl MiniBits {
+        fn new() -> Self {
+            MiniBits { bits: Vec::new(), bytes: Vec::new() }
+        }
+        fn u(&mut self, v: u32, n: u32) {
+            for i in (0..n).rev() {
+                self.bits.push(((v >> i) & 1) as u8);
+            }
+        }
+        fn flag(&mut self, v: bool) {
+            self.u(u32::from(v), 1);
+        }
+        fn align(&mut self) {
+            while self.bits.len() % 8 != 0 {
+                self.bits.push(0);
+            }
+        }
+        fn bytes(&mut self, data: &[u8]) {
+            self.align();
+            self.bytes.extend_from_slice(data);
+        }
+        fn finish(self) -> Vec<u8> {
+            let mut bits = self.bits;
+            while bits.len() % 8 != 0 {
+                bits.push(0);
+            }
+            let mut out = Vec::with_capacity(bits.len() / 8 + self.bytes.len());
+            for chunk in bits.chunks(8) {
+                let mut v = 0u8;
+                for &bit in chunk {
+                    v = (v << 1) | bit;
+                }
+                out.push(v);
+            }
+            out.extend_from_slice(&self.bytes);
+            out
+        }
+    }
+
+    fn synthetic_mini_hdr() -> Vec<u8> {
+        let mut b = MiniBits::new();
+        b.u(0, 2); // version
+        b.flag(false); // explicit codec types
+        b.flag(false); // float
+        b.flag(true); // full range
+        b.flag(false); // alpha
+        b.flag(true); // explicit cicp
+        b.flag(true); // hdr
+        b.flag(false); // icc
+        b.flag(false); // exif
+        b.flag(false); // xmp
+        b.u(1, 2); // chroma 4:2:0
+        b.u(0, 3); // orientation 1
+        b.flag(false); // large dimensions
+        b.u(63, 7); // width 64
+        b.u(47, 7); // height 48
+        b.flag(true); b.flag(true); // chroma centered
+        b.flag(false); // 8 bit
+        b.u(1, 8); b.u(13, 8); b.u(6, 8); // CICP
+        b.flag(true); // gainmap
+        b.flag(true); // same dimensions
+        b.u(6, 8); // gainmap matrix
+        b.flag(true); // gainmap full range
+        b.u(1, 2); // gainmap chroma 4:2:0
+        b.flag(true); b.flag(true);
+        b.flag(false); // gainmap not float
+        b.flag(false); // gainmap 8 bit
+        b.flag(false); // no tmap icc
+        b.flag(true); // tmap explicit cicp
+        b.u(1, 8); b.u(13, 8); b.u(6, 8);
+        b.flag(true); // tmap full range
+        // Main HDR metadata: flags then payloads (clli and mdcv).
+        b.flag(true); b.flag(true); b.flag(false);
+        b.flag(false); b.flag(false); b.flag(false);
+        b.u(1000, 16); b.u(400, 16); // clli
+        for (x, y) in [(13250u32, 34500u32), (7500, 3000), (34000, 16000)] {
+            b.u(x, 16); b.u(y, 16);
+        }
+        b.u(15635, 16); b.u(16450, 16);
+        b.u(10000000, 32); b.u(1, 32); // mdcv
+        // Tone-mapped HDR metadata: flags then payloads (clli only).
+        b.flag(true); b.flag(false); b.flag(false);
+        b.flag(false); b.flag(false); b.flag(false);
+        b.u(900, 16); b.u(300, 16); // tmap clli
+        // Chunk sizes: large_metadata (gainmap present), config, data.
+        b.flag(false); // large metadata
+        b.flag(true); // large config
+        b.flag(false); // large item data
+        b.u(4, 10); // gainmap metadata size
+        b.u(7, 15); // gainmap data size
+        b.u(0, 12); // gainmap config reuses main
+        b.u(3, 12); // main config size
+        b.u(10, 15); // main data size - 1 => 11
+        b.align();
+        b.bytes(b"CFG");
+        b.bytes(b"GM01");
+        b.bytes(b"GM-DATA");
+        b.bytes(b"MAIN-DATA11");
+        b.finish()
+    }
+
+    #[test]
+    fn mini_hdr_gainmap_parses_metadata_and_offsets() {
+        let payload = synthetic_mini_hdr();
+        let img = mini::parse(&payload, 100, u32::from_be_bytes(*b"heic")).unwrap();
+        assert_eq!((img.width, img.height), (64, 48));
+        assert_eq!(img.codec_config, b"CFG");
+        assert_eq!(img.data_size, 11);
+        assert_eq!(img.hdr_props.len(), 2);
+        assert_eq!(img.hdr_props[0].0, *b"clli");
+        assert_eq!(img.hdr_props[0].1, vec![0x03, 0xe8, 0x01, 0x90]);
+        assert_eq!(img.hdr_props[1].0, *b"mdcv");
+        assert_eq!(img.hdr_props[1].1.len(), 24);
+        let gm = img.gain_map.unwrap();
+        assert_eq!((gm.aux.width, gm.aux.height), (64, 48));
+        assert_eq!(gm.aux.data_size, 7);
+        assert_eq!(gm.aux.codec_config, b"CFG");
+        assert_eq!(gm.metadata, b"GM01");
+        assert_eq!(gm.tmap_matrix, 6);
+        assert_eq!(gm.tmap_full_range, true);
+        assert_eq!(gm.tmap_hdr_props.len(), 1);
+        assert_eq!(gm.tmap_hdr_props[0].0, *b"clli");
+        assert_eq!(gm.tmap_hdr_props[0].1, vec![0x03, 0x84, 0x01, 0x2c]);
+        // Main data follows the byte-aligned header and the config/metadata/
+        // gain-map chunks in Annex O order.
+        let main_start = img.data_offset as usize - 100;
+        assert_eq!(&payload[main_start..main_start + 11], b"MAIN-DATA11");
+        assert_eq!(&payload[main_start - 7..main_start], b"GM-DATA");
+        assert_eq!(&payload[main_start - 11..main_start - 7], b"GM01");
+        assert_eq!(&payload[main_start - 14..main_start - 11], b"CFG");
+    }
+
+    #[test]
+    fn mini_metadata_exposes_hdr_and_gain_map_properties() {
+        let payload = synthetic_mini_hdr();
+        let mut file = Vec::new();
+        let mut ftyp = b"mif3heicmif3heic".to_vec();
+        ftyp[4..8].copy_from_slice(b"heic");
+        file.extend_from_slice(&((8 + ftyp.len()) as u32).to_be_bytes());
+        file.extend_from_slice(b"ftyp");
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        file.extend_from_slice(b"mini");
+        file.extend_from_slice(&payload);
+        let meta = mini_metadata(&file).unwrap();
+        assert_eq!(meta.hdr_properties.len(), 2);
+        assert_eq!(meta.hdr_properties[0].0, "clli");
+        assert_eq!(meta.hdr_properties[0].1, vec![0x03, 0xe8, 0x01, 0x90]);
+        assert_eq!(meta.hdr_properties[1].0, "mdcv");
+        let gm = meta.gain_map.unwrap();
+        assert_eq!((gm.width, gm.height), (64, 48));
+        assert_eq!(gm.data_size, 7);
+        assert_eq!(gm.metadata, b"GM01");
+        assert_eq!(gm.tmap_matrix, 6);
+        assert!(gm.tmap_full_range);
+        assert_eq!(gm.tmap_hdr_properties.len(), 1);
+        assert_eq!(gm.tmap_hdr_properties[0].0, "clli");
+        assert_eq!(gm.tmap_hdr_properties[0].1, vec![0x03, 0x84, 0x01, 0x2c]);
+        assert!(!meta.has_alpha);
+    }
+
+    fn synthetic_mini_explicit(infe: &[u8; 4], config: &[u8; 4]) -> Vec<u8> {
+        let mut b = MiniBits::new();
+        b.u(0, 2); // version
+        b.flag(true); // explicit codec types
+        b.flag(false); // float
+        b.flag(true); // full range
+        b.flag(false); // alpha
+        b.flag(false); // explicit cicp (defaults)
+        b.flag(false); // hdr
+        b.flag(false); // icc
+        b.flag(false); // exif
+        b.flag(false); // xmp
+        b.u(0, 2); // chroma 4:4:4
+        b.u(0, 3); // orientation 1
+        b.flag(false); // large dimensions
+        b.u(63, 7); // width 64
+        b.u(47, 7); // height 48
+        b.flag(false); // 8 bit
+        b.u(u32::from_be_bytes(*infe), 32);
+        b.u(u32::from_be_bytes(*config), 32);
+        b.flag(false); // large codec config
+        b.flag(false); // large item data
+        b.u(3, 3); // main config size
+        b.u(10, 15); // main data size - 1 => 11
+        b.align();
+        b.bytes(b"CFG");
+        b.bytes(b"MAIN-DATA11");
+        b.finish()
+    }
+
+    #[test]
+    fn mini_explicit_codec_types_override_and_validate() {
+        // Explicit hvc1/hev1 with hvcC is accepted under an heic brand.
+        for (infe, expected) in [(*b"hvc1", *b"hvc1"), (*b"hev1", *b"hev1")] {
+            let p = synthetic_mini_explicit(&infe, b"hvcC");
+            let img = mini::parse(&p, 0, u32::from_be_bytes(*b"heic")).unwrap();
+            assert_eq!(img.item_type, expected);
+        }
+        // Unsupported infe_type is rejected by name.
+        let p = synthetic_mini_explicit(b"zzzz", b"hvcC");
+        let err = mini::parse(&p, 0, u32::from_be_bytes(*b"heic")).unwrap_err();
+        assert!(err.contains("infe_type"), "unexpected error: {err}");
+        // infe_type/config_type mismatch is rejected.
+        let p = synthetic_mini_explicit(b"av01", b"hvcC");
+        let err = mini::parse(&p, 0, u32::from_be_bytes(*b"av01")).unwrap_err();
+        assert!(err.contains("config_type"), "unexpected error: {err}");
+        // Conflicting explicit type vs ftyp brand is rejected.
+        let p = synthetic_mini_explicit(b"av01", b"av1C");
+        let err = mini::parse(&p, 0, u32::from_be_bytes(*b"heic")).unwrap_err();
+        assert!(err.contains("conflicting"), "unexpected error: {err}");
+    }
+
+    fn unc_payload(
+        interleave: u8,
+        block_size: u8,
+        tile_cols_minus_one: u32,
+        tile_rows_minus_one: u32,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+        p.extend_from_slice(&0u32.to_be_bytes()); // profile
+        p.extend_from_slice(&3u32.to_be_bytes()); // component count
+        for i in 0..3u16 {
+            p.extend_from_slice(&i.to_be_bytes());
+            p.extend_from_slice(&[7, 0, 0]); // 8-bit unsigned, align 0
+        }
+        p.extend_from_slice(&[0, interleave, block_size, 0]);
+        p.extend_from_slice(&0u32.to_be_bytes()); // pixel_size
+        p.extend_from_slice(&0u32.to_be_bytes()); // row_align
+        p.extend_from_slice(&0u32.to_be_bytes()); // tile_align
+        p.extend_from_slice(&tile_cols_minus_one.to_be_bytes());
+        p.extend_from_slice(&tile_rows_minus_one.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn unc_config_rejects_tile_count_overflow() {
+        assert!(parse_unc_config(&unc_payload(1, 0, u32::MAX, 0)).is_none());
+        assert!(parse_unc_config(&unc_payload(1, 0, 0, u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn unci_rejects_multi_y_without_block_packing() {
+        let cfg = parse_unc_config(&unc_payload(5, 0, 0, 0)).unwrap();
+        let err = decode_unci_layout(&cfg, &[4, 5, 6], &[0u8; 64], 8, 6).unwrap_err();
+        assert!(err.0.contains("multi-Y"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unci_rejects_tile_counts_exceeding_dimensions() {
+        let cfg = parse_unc_config(&unc_payload(1, 1, 99, 0)).unwrap();
+        let err = decode_unci_blocks(&cfg, &[4, 5, 6], &[0u8; 64], 8, 6).unwrap_err();
+        assert!(err.0.contains("tile counts"), "unexpected error: {err}");
+        let cfg = parse_unc_config(&unc_payload(1, 0, 99, 0)).unwrap();
+        let err = decode_unci_layout(&cfg, &[4, 5, 6], &[0u8; 64], 8, 6).unwrap_err();
+        assert!(err.0.contains("tile counts"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn boxes_reject_overflowing_extended_size() {
+        let mut data = 16u32.to_be_bytes().to_vec();
+        data.extend_from_slice(b"ftyp");
+        data.extend_from_slice(b"mif1\0\0\0\0");
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"free");
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+        data.extend_from_slice(&[0; 8]);
+        let Err(err) = boxes(&data, 0) else {
+            panic!("overflowing extended box size was accepted");
+        };
+        assert!(err.0.contains("invalid box size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn identity_planes_are_green_blue_red() {
+        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        for (bit_depth, shift) in [(8, 0), (10, 2)] {
+            let plane = |v: u16| oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v << shift] };
+            let image = planes_to_image(
+                &plane(20), &plane(30), &plane(10), 1, 1, 1, 1, bit_depth, &color, false,
+            );
+            assert_eq!(image.unwrap().rgb, [10, 20, 30], "{bit_depth} bits");
+        }
+    }
+
+    #[test]
+    fn identity_samples_are_rounded_and_stay_in_range() {
+        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        let gray = |bit_depth: u32, v: u16| {
+            let plane = oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v] };
+            let image = planes_to_image(&plane, &plane, &plane, 1, 1, 1, 1, bit_depth, &color, false);
+            image.unwrap().rgb[0]
+        };
+        for (bit_depth, max) in [(8, 255u16), (10, 1023), (12, 4095), (16, 65535)] {
+            for v in (0..=max).step_by(1 + max as usize / 997) {
+                let want = (v as f64 / max as f64 * 255.0).round() as u8;
+                assert_eq!(gray(bit_depth, v), want, "{v} in {bit_depth} bits");
+            }
+            assert_eq!(gray(bit_depth, max), 255);
+        }
+        // A damaged file can have samples above its depth.
+        assert_eq!((gray(8, 256), gray(10, 1024)), (255, 255));
     }
 }

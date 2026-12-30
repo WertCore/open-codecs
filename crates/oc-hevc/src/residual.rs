@@ -1,12 +1,13 @@
 //! Residual coding (H.265 7.3.8.11) and inverse quantization.
 
-use crate::cabac::{CabacDecoder, ContextModel};
+use crate::cabac::{BypassBins, CabacDecoder, ContextModel};
 use crate::contexts::*;
 use crate::error::{Error, Result};
 use crate::param::{Pps, Sps};
-use crate::transform::dequantize;
+use crate::transform::LEVEL_SCALE;
 
 /// Context coded bin inside a residual block, with an optional trace.
+#[inline(always)]
 fn rc(cabac: &mut CabacDecoder, models: &mut [ContextModel], ctx: usize) -> u32 {
     if crate::trace::enabled("OC_RTRACE") {
         eprint!("ctx {}", ctx);
@@ -243,43 +244,83 @@ pub fn last_sig_ctx(cidx: usize, log2_size: u32, bin: u32) -> usize {
 }
 
 /// Decodes coeff_abs_level_remaining (H.265 9.3.3.2).
-fn abs_level_remaining(cabac: &mut CabacDecoder, rice: u32) -> Result<i32> {
-    let mut prefix = 0u32;
-    while cabac.decode_bypass() == 1 {
-        prefix += 1;
-        if prefix > 32 {
-            return Err(Error::Cabac("coefficient level prefix overflow"));
-        }
+#[inline(always)]
+fn abs_level_remaining(cabac: &mut CabacDecoder, bins: &mut BypassBins, rice: u32) -> Result<i32> {
+    let prefix = bins.read_unary(cabac, 32);
+    if prefix > 32 {
+        return Err(Error::Cabac("coefficient level prefix overflow"));
     }
-    let value = if prefix < 3 {
-        let suffix = if rice > 0 { cabac.read_bypass_bits(rice) } else { 0 };
-        (prefix << rice) + suffix
-    } else {
-        let pm3 = prefix - 3;
-        let k = pm3 + rice;
-        let suffix = if k > 0 { cabac.read_bypass_bits(k) } else { 0 };
-        (((1u32 << pm3) + 2) << rice) + suffix
-    };
-    Ok(value as i32)
+    if prefix <= 3 {
+        return Ok(((prefix << rice) + bins.read(cabac, rice)) as i32);
+    }
+    let bits = prefix - 3 + rice;
+    if bits > 28 {
+        return Err(Error::Cabac("coefficient level out of range"));
+    }
+    Ok(((((1 << (prefix - 3)) + 2) << rice) + bins.read(cabac, bits)) as i32)
 }
 
 /// Everything the residual decoder learned about one transform block.
+///
+/// The dequantized coefficients are written into the caller's buffer, in raster
+/// order. It has to be zero before, and what uses the coefficients clears it.
 pub struct Residual {
-    /// Dequantized coefficients in raster order.
-    pub coeffs: Vec<i32>,
     pub transform_skip: bool,
-    /// True when no coefficient was coded, so no transform has to run.
-    pub empty: bool,
+    /// Columns and rows from the first on that hold all coefficients, zero
+    /// when there are none.
+    pub columns: usize,
+    pub rows: usize,
+    /// Residual DPCM and its direction, if used (8.6.8).
+    pub rdpcm: Option<Rdpcm>,
+}
+
+/// Direction in which residual DPCM accumulates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rdpcm {
+    Horizontal,
+    Vertical,
+}
+
+/// The scaling process of 8.6.4.2 for one block.
+struct Dequant<'a> {
+    /// `levelScale << (qP / 6)`, times 16 when no scaling list applies.
+    factor: i64,
+    round: i64,
+    shift: u32,
+    list: Option<&'a [u8]>,
+}
+
+impl<'a> Dequant<'a> {
+    fn new(qp: i32, bit_depth: u32, log2_size: u32, bypass: bool, list: Option<&'a [u8]>) -> Self {
+        if bypass {
+            // The levels are the residual (8.6.2).
+            return Dequant { factor: 1, round: 0, shift: 0, list: None };
+        }
+        let shift = bit_depth + log2_size - 5;
+        let scale = LEVEL_SCALE[qp.rem_euclid(6) as usize] as i64;
+        let factor = scale << qp.div_euclid(6).max(0);
+        Dequant { factor: if list.is_some() { factor } else { factor * 16 }, round: 1 << (shift - 1), shift, list }
+    }
+
+    #[inline(always)]
+    fn apply(&self, level: i32, at: usize) -> i16 {
+        let factor = match self.list {
+            Some(list) => self.factor * list[at] as i64,
+            None => self.factor,
+        };
+        ((level as i64 * factor + self.round) >> self.shift).clamp(-32768, 32767) as i16
+    }
 }
 
 /// Decodes one transform block. qp is the already derived quantisation
 /// parameter of this component, including the bit depth offset, and
+/// `intra_mode` the prediction mode of an intra block, None for inter, and
 /// `scaling` the scaling factors of this block in raster order when the
 /// stream uses scaling lists.
 #[allow(clippy::too_many_arguments)]
 pub fn decode(
     cabac: &mut CabacDecoder,
-    models: &mut [ContextModel],
+    models: &mut [ContextModel; NUM_CONTEXTS],
     sps: &Sps,
     pps: &Pps,
     log2_size: u32,
@@ -287,11 +328,12 @@ pub fn decode(
     scan: u8,
     qp: i32,
     transquant_bypass: bool,
+    intra_mode: Option<u8>,
     scaling: Option<&[u8]>,
+    coeffs: &mut [i16; 1024],
 ) -> Result<Residual> {
     let bit_depth = if cidx == 0 { sps.bit_depth_luma } else { sps.bit_depth_chroma };
     let n = 1usize << log2_size;
-    let cg_n = n / 4;
 
     let mut transform_skip = false;
     let max_skip_log2 = pps.log2_max_transform_skip_block_size_minus2 + 2;
@@ -301,6 +343,32 @@ pub fn decode(
         let ctx = TRANSFORM_SKIP + if cidx == 0 { 0 } else { 1 };
         transform_skip = rc(cabac, models, ctx) != 0;
     }
+
+    // Scaling lists apply to skipped transforms of 4x4 only (8.6.4.2).
+    let scaling = scaling.filter(|_| !transform_skip || log2_size == 2);
+
+    // Residual DPCM: signalled for inter blocks, implied by a purely
+    // horizontal or vertical prediction for intra ones (7.3.8.11).
+    let untransformed = transform_skip || transquant_bypass;
+    let rdpcm = match intra_mode {
+        None if untransformed && sps.explicit_rdpcm => {
+            let c = (cidx != 0) as usize;
+            if rc(cabac, models, RDPCM + c) == 0 {
+                None
+            } else if rc(cabac, models, RDPCM_DIR + c) != 0 {
+                Some(Rdpcm::Vertical)
+            } else {
+                Some(Rdpcm::Horizontal)
+            }
+        }
+        Some(10) if untransformed && sps.implicit_rdpcm => Some(Rdpcm::Horizontal),
+        Some(26) if untransformed && sps.implicit_rdpcm => Some(Rdpcm::Vertical),
+        _ => None,
+    };
+    // One context for every sig_coeff_flag of the block (9.3.4.2.5).
+    let single_sig_ctx = (sps.transform_skip_context && untransformed)
+        .then_some(SIG_COEFF + if cidx == 0 { 42 } else { 43 });
+    let rice_stat = RICE_STAT + if cidx == 0 { 2 } else { 0 } + untransformed as usize;
 
     // Last significant coefficient position, split into a prefix and a
     // bypass coded suffix.
@@ -341,218 +409,198 @@ pub fn decode(
 
     let order = scan_order(log2_size, scan);
     let num_coeff = scan_pos(log2_size, scan, last_x, last_y);
-    let num_last_subset = num_coeff >> 4;
-    let last_pos_in_cg = num_coeff & 15;
-    let (lx_cg, ly_cg) = (last_x / 4, last_y / 4);
+    let last_group = num_coeff >> 4;
 
-    // Fixed size scratch: a 32x32 block is the largest, so 8x8 coefficient
-    // groups and 1024 coefficients always fit.  These used to be heap
-    // allocated per transform block.
-    let mut sig_group = [false; 64];
-    let mut coeffs = [0i32; 1024];
-    let mut greater1_ctx = 1usize;
-    let mut any = false;
-    let mut positions = [0usize; 16];
+    let dequant = Dequant::new(qp, bit_depth, log2_size, transquant_bypass, scaling);
+    let hide_signs = pps.sign_data_hiding && !transquant_bypass && rdpcm.is_none();
+    let chroma = cidx != 0;
 
-    for i in (0..=num_last_subset).rev() {
-        let (cx, cy) = (order[i * 16].0 as usize / 4, order[i * 16].1 as usize / 4);
-        let last_subset = i == num_last_subset;
+    // One bit per coefficient group: coded_sub_block_flag, with a column and a
+    // row of zeros at the right and at the bottom.
+    let mut coded_groups = [0u16; 9];
+    let mut previous_greater1 = false;
+    // The last column and row of groups with a coefficient, counted from one.
+    let mut extent = (0, 0);
+    // The engine and what it reads stay in registers for the whole block.
+    let mut engine = *cabac;
 
-        let mut implicit_non_zero = false;
-        let coded = if !last_subset && i > 0 {
-            let mut ctx_cg = 0;
-            if cx + 1 < cg_n && sig_group[cy * cg_n + cx + 1] {
-                ctx_cg += 1;
+    for group in (0..=last_group).rev() {
+        let positions: &[(u8, u8); 16] =
+            order[group * 16..group * 16 + 16].try_into().expect("a group has 16 positions");
+        let (gx, gy) = (positions[0].0 as usize / 4, positions[0].1 as usize / 4);
+        let right = coded_groups[gy] >> (gx + 1) & 1;
+        let below = coded_groups[gy + 1] >> gx & 1;
+        let is_last = group == last_group;
+        // Inferred for the group of the last coefficient and for the first.
+        let signalled = !is_last && group > 0;
+        if signalled {
+            let ctx = CODED_SUB_BLOCK + (right | below) as usize + if chroma { 2 } else { 0 };
+            if engine.decode_bin(&mut models[ctx]) == 0 {
+                continue;
             }
-            if cy + 1 < cg_n && sig_group[(cy + 1) * cg_n + cx] {
-                ctx_cg += 1;
-            }
-            let ctx = CODED_SUB_BLOCK + ctx_cg.min(1) + if cidx > 0 { 2 } else { 0 };
-            let flag = rc(cabac, models, ctx) != 0;
-            implicit_non_zero = flag;
-            flag
+        }
+        coded_groups[gy] |= 1 << gx;
+
+        // Scan positions of the significant coefficients, highest first.
+        let mut found = [0u8; 16];
+        let mut count = 0usize;
+        let first_unknown = if is_last {
+            found[0] = (num_coeff & 15) as u8;
+            count = 1;
+            num_coeff & 15
         } else {
-            (cx == lx_cg && cy == ly_cg) || (cx == 0 && cy == 0)
+            16
         };
-        sig_group[cy * cg_n + cx] = coded;
-        if !coded {
+        // Contexts of sig_coeff_flag by scan position (9.3.4.2.5). The DC of
+        // the block has one of its own.
+        let row = if log2_size == 2 { 0 } else { 1 + right as usize + 2 * below as usize };
+        let offsets: &[u8; 16] =
+            CTX_IDX_MAP[scan as usize][row * 16..][..16].try_into().expect("a row has 16 entries");
+        let not_first = if group > 0 { 3 } else { 0 };
+        let base = SIG_COEFF
+            + match (chroma, log2_size) {
+                (false, 2) => 0,
+                (false, 3) if scan == SCAN_DIAG => 9 + not_first,
+                (false, 3) => 15 + not_first,
+                (false, _) => 21 + not_first,
+                (true, 2) => 27,
+                (true, 3) => 27 + 9,
+                (true, _) => 27 + 12,
+            };
+        let (base, offsets) = match single_sig_ctx {
+            Some(ctx) => (ctx, &[0; 16]),
+            None => (base, offsets),
+        };
+        // Neighbouring positions often share a context, and then its state is
+        // here sooner than from where it was just stored.
+        let mut at = base & 255;
+        let mut model = models[at];
+        for position in (1..first_unknown).rev() {
+            let ctx = (base + offsets[position & 15] as usize) & 255;
+            if ctx != at {
+                models[at] = model;
+                (at, model) = (ctx, models[ctx]);
+            }
+            // Written always and counted only when significant, since whether
+            // it is cannot be predicted.
+            found[count & 15] = position as u8;
+            count += engine.decode_bin(&mut model) as usize;
+        }
+        models[at] = model;
+        if first_unknown > 0 {
+            // A coded group without any other coefficient has this one.
+            let inferred = signalled && count == 0;
+            let dc = SIG_COEFF + if chroma { 27 } else { 0 };
+            // sigCtx is 2 for the first position of any other group.
+            let ctx = if group == 0 { dc } else { base + 2 };
+            if inferred || engine.decode_bin(&mut models[single_sig_ctx.unwrap_or(ctx)]) != 0 {
+                found[count & 15] = 0;
+                count += 1;
+            }
+        }
+        if count == 0 {
             continue;
         }
+        extent = (extent.0.max(gx + 1), extent.1.max(gy + 1));
+        let found = &found[..count];
 
-        let mut prev_sig = 0usize;
-        if cx + 1 < cg_n && sig_group[cy * cg_n + cx + 1] {
-            prev_sig += 1;
-        }
-        if cy + 1 < cg_n && sig_group[(cy + 1) * cg_n + cx] {
-            prev_sig += 2;
-        }
-
-        let row = if log2_size == 2 {
-            0
-        } else {
-            prev_sig + 1
-        };
-        let cg_offset = if cidx != 0 { 27 } else { 0 };
-        let cg_offset = if log2_size != 2 {
-            if cidx == 0 {
-                let extra = if cx > 0 || cy > 0 { 3 } else { 0 };
-                let size_extra = if log2_size == 3 {
-                    if scan == SCAN_DIAG {
-                        9
-                    } else {
-                        15
-                    }
-                } else {
-                    21
-                };
-                cg_offset + extra + size_extra
-            } else if log2_size == 3 {
-                cg_offset + 9
-            } else {
-                cg_offset + 12
-            }
-        } else {
-            cg_offset
-        };
-
-        let mut nb = 0usize;
-        let n_end: i32 = if last_subset {
-            positions[0] = last_pos_in_cg;
-            nb = 1;
-            last_pos_in_cg as i32 - 1
-        } else {
-            15
-        };
-
-        if n_end >= 0 {
-            let map = &CTX_IDX_MAP[scan as usize];
-            let base = row * 16;
-            let mut pos = n_end as usize;
-            while pos > 0 {
-                let ctx = SIG_COEFF + map[base + pos] as usize + cg_offset;
-                if rc(cabac, models, ctx) != 0 {
-                    positions[nb] = pos;
-                    nb += 1;
-                }
-                pos -= 1;
-            }
-            if implicit_non_zero && nb == 0 {
-                positions[0] = 0;
-                nb = 1;
-            } else {
-                let dc_offset = if i == 0 {
-                    if cidx == 0 {
-                        0
-                    } else {
-                        27
-                    }
-                } else {
-                    2 + cg_offset
-                };
-                let ctx = SIG_COEFF + dc_offset;
-                if rc(cabac, models, ctx) != 0 {
-                    positions[nb] = 0;
-                    nb += 1;
-                }
-            }
-        }
-
-        if nb == 0 {
-            continue;
-        }
-        any = true;
-
-        let mut ctx_set = if i > 0 && cidx == 0 { 2 } else { 0 };
-        if i != num_last_subset && greater1_ctx == 0 {
+        // coeff_abs_level_greater1_flag for up to eight coefficients, and
+        // greater2 for the first that is (9.3.4.2.6, 9.3.4.2.7).
+        let mut ctx_set = if group > 0 && !chroma { 2 } else { 0 };
+        if !is_last && previous_greater1 {
             ctx_set += 1;
         }
-        greater1_ctx = 1;
-
-        let mut gt1 = [0u32; 8];
-        for m in 0..nb.min(8) {
-            let ctx = GT1 + if cidx > 0 { 16 } else { 0 } + (ctx_set << 2) + greater1_ctx;
-            let flag = rc(cabac, models, ctx) as u32;
-            gt1[m] = flag;
-            // H.265 9.3.4.2.4: the context only advances while it is non zero, so
-            // after a coefficient with an absolute level above one every following
-            // flag in the sub block reuses context 0.
-            if flag == 1 {
-                greater1_ctx = 0;
-            } else if greater1_ctx > 0 && greater1_ctx < 3 {
-                greater1_ctx += 1;
+        let greater1 = GT1 + if chroma { 16 } else { 0 } + ctx_set * 4;
+        let mut levels = [1i32; 16];
+        let mut first_greater1 = 16;
+        let mut ctx = 1;
+        let flags = count.min(8);
+        let mut held = 1;
+        let mut model = models[(greater1 + 1) & 255];
+        for (i, level) in levels[..flags].iter_mut().enumerate() {
+            // As above.
+            if ctx != held {
+                models[(greater1 + held) & 255] = model;
+                (held, model) = (ctx, models[(greater1 + ctx) & 255]);
+            }
+            if engine.decode_bin(&mut model) != 0 {
+                *level = 2;
+                first_greater1 = first_greater1.min(i);
+                ctx = 0;
+            } else if ctx > 0 && ctx < 3 {
+                ctx += 1;
             }
         }
-        let first_gt1 = gt1[..nb.min(8)].iter().position(|&f| f == 1);
-        if let Some(f) = first_gt1 {
-            let ctx = GT2 + if cidx > 0 { 4 } else { 0 } + ctx_set;
-            gt1[f] += rc(cabac, models, ctx) as u32;
+        models[(greater1 + held) & 255] = model;
+        previous_greater1 = ctx == 0;
+        if first_greater1 < 16 {
+            let ctx = GT2 + if chroma { 4 } else { 0 } + ctx_set;
+            levels[first_greater1] += engine.decode_bin(&mut models[ctx]) as i32;
         }
+        // A level goes on in coeff_abs_level_remaining when its flags say all
+        // that they can: 3, 2 or 1, for the first one greater than 1, the
+        // others with a flag, and those without.
+        let open = |i: usize, level: i32| match i {
+            _ if i == first_greater1 => level == 3,
+            0..=7 => level == 2,
+            _ => true,
+        };
 
-        let last_nz = positions[0];
-        let first_nz = positions[nb - 1];
-        // H.265 7.3.8.11: with cu_transquant_bypass_flag no sign is hidden.
-        let sign_hidden = pps.sign_data_hiding
-            && !transquant_bypass
-            && last_nz as i32 - first_nz as i32 >= 4;
-        let sign_count = if sign_hidden { nb - 1 } else { nb };
-        let mut signs = 0u32;
-        for _ in 0..sign_count {
-            signs = (signs << 1) | cabac.decode_bypass();
+        let hidden = hide_signs && found[0] as i32 - found[count - 1] as i32 > 3;
+        if sps.cabac_bypass_alignment && (0..count).any(|i| open(i, levels[i])) {
+            engine.align_bypass();
         }
+        let sign_count = count - hidden as usize;
+        // The sign of the first coefficient goes to the top bit.
+        let mut bins = BypassBins::begin(&engine);
+        let mut signs = (bins.read(&mut engine, sign_count as u32) as u64) << (64 - sign_count);
 
-        let mut rice = 0u32;
-        let mut sum_abs = 0i32;
-        for m in 0..nb {
-            let pos = positions[m];
-            let mut level: i32;
-            if m < 8 {
-                level = 1 + gt1[m] as i32;
-                let escape = if Some(m) == first_gt1 { 3 } else { 2 };
-                if level == escape {
-                    level += abs_level_remaining(cabac, rice)?;
-                    if level > (3 << rice) {
-                        rice = (rice + 1).min(4);
+        // The rice parameter starts from zero and stays below five, or starts
+        // from statistics of earlier blocks and is not limited (9.3.3.11).
+        let (mut rice, rice_max) = if sps.persistent_rice {
+            (*models[rice_stat].raw() as u32 / 4, u32::MAX)
+        } else {
+            (0, 4)
+        };
+        let mut update_stat = sps.persistent_rice;
+        let mut sum = 0;
+        for i in 0..count {
+            let mut level = levels[i];
+            if open(i, level) {
+                let remaining = abs_level_remaining(&mut engine, &mut bins, rice)?;
+                level += remaining;
+                if level > 3 << rice {
+                    rice = (rice + 1).min(rice_max);
+                }
+                if update_stat {
+                    // The first one of each group adapts the statistics.
+                    update_stat = false;
+                    let stat = models[rice_stat].raw();
+                    if remaining >= 3 << (*stat / 4) {
+                        *stat += 1;
+                    } else if 2 * remaining < 1 << (*stat / 4) && *stat > 0 {
+                        *stat -= 1;
                     }
                 }
-            } else {
-                level = 1 + abs_level_remaining(cabac, rice)?;
-                if level > (3 << rice) {
-                    rice = (rice + 1).min(4);
-                }
             }
-            if sign_hidden {
-                sum_abs += level;
-            }
-            let negative = if sign_hidden && pos == first_nz {
-                (sum_abs & 1) != 0
-            } else {
-                ((signs >> (sign_count.saturating_sub(m + 1))) & 1) != 0
-            };
-            if negative {
-                level = -level;
-            }
-            let (x, y) = order[i * 16 + pos];
-            let dst = y as usize * n + x as usize;
-            coeffs[dst] = if transquant_bypass {
-                // H.265 8.6.2: with the bypass the coded levels are the
-                // residual coefficients, no scaling is applied.
-                level
-            } else {
-                let m = match scaling {
-                    Some(sl) => sl[dst] as i32,
-                    None => 16,
-                };
-                dequantize(level, qp, bit_depth, log2_size, m)
-            };
+            sum += level;
+            // The hidden sign, of the last coefficient, is the parity.
+            let negative = if hidden && i == count - 1 { sum & 1 != 0 } else { signs >> 63 != 0 };
+            signs <<= 1;
+            let (x, y) = positions[found[i] as usize & 15];
+            let at = (y as usize & (n - 1)) * n + (x as usize & (n - 1));
+            coeffs[at & 1023] = dequant.apply(if negative { -level } else { level }, at);
         }
+        bins.end(&mut engine);
     }
+    *cabac = engine;
 
     Ok(Residual {
-        // An empty block needs no coefficient buffer at all, which matters
-        // because most transform blocks in a low bitrate stream are empty.
-        coeffs: if any { Vec::from(&coeffs[..n * n]) } else { Vec::new() },
         transform_skip,
-        empty: !any,
+        // Often there is only the DC coefficient.
+        columns: if num_coeff == 0 { extent.0.min(1) } else { 4 * extent.0 },
+        rows: if num_coeff == 0 { extent.1.min(1) } else { 4 * extent.1 },
+        rdpcm,
     })
 }
 #[cfg(test)]

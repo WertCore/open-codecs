@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "oc-cli"
 version.workspace = true
 edition.workspace = true
@@ -15,6 +15,7 @@ name = "ocprobe"
 path = "src/bin/ocprobe.rs"
 
 [dependencies]
+oc-bitstream = { path = "../oc-bitstream" }
 oc-avc = { path = "../oc-avc" }
 oc-vvc = { path = "../oc-vvc" }
 oc-hevc = { path = "../oc-hevc" }
@@ -28,4 +29,3 @@ oc-aac = { path = "../oc-aac" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
 oc-player = { path = "../oc-player" }
-

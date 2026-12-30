@@ -3,18 +3,22 @@
 //! With `--preview WxH` the output is 8 bit 4:2:0 resampled to the requested
 //! size.  An output path ending in `.avi` is written as uncompressed BGR AVI
 //! instead of raw planes, so any player can open the result directly.
+//!
+//! With `--verify` the pictures are also compared with the MD5s in the stream,
+//! and it is an error if one of them has none that matches.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use oc_cli::avi::AviWriter;
+use oc_cli::picture_hash::Verifier;
 use oc_hevc::picture::{Picture, Plane};
-use oc_hevc::Decoder;
+use oc_hevc::{DecodedFrame, Decoder, Stored};
 
 fn usage() -> ! {
     eprintln!(
         "usage: ocdecode <input.mp4|input.mkv> <output.yuv|output.avi> [--frames N] [--preview WxH] \
-         [--fps F] [--stats] [--verbose]"
+         [--fps F] [--threads N] [--verify] [--stats] [--verbose]"
     );
     std::process::exit(2);
 }
@@ -40,21 +44,22 @@ enum Sink {
 }
 
 impl Sink {
-    fn write(&mut self, pic: &Picture, preview: Option<(usize, usize)>) -> std::io::Result<()> {
+    fn write(&mut self, frame: DecodedFrame, preview: Option<(usize, usize)>) -> std::io::Result<()> {
         match self {
             Sink::Raw(out) => {
                 match preview {
                     Some((w, h)) => {
-                        let p = preview_planes(pic, w, h);
+                        let p = preview_planes(&frame.into_picture(), w, h);
                         out.write_all(&p.y)?;
                         out.write_all(&p.u)?;
                         out.write_all(&p.v)?;
                     }
-                    None => write_picture(out, pic),
+                    None => write_frame(out, &frame)?,
                 }
                 Ok(())
             }
             Sink::Avi { path, fps, size, writer } => {
+                let pic = &frame.into_picture();
                 let (w, h) = match size {
                     Some(s) => *s,
                     None => {
@@ -108,18 +113,19 @@ fn is_mkv(path: &str) -> bool {
 fn emit(
     sink: &mut Sink,
     preview: Option<(usize, usize)>,
-    pic: &Picture,
+    frame: DecodedFrame,
     written: &mut usize,
     frames: usize,
     verbose: bool,
 ) -> bool {
-    if let Err(e) = sink.write(pic, preview) {
+    let (poc, (width, height)) = (frame.poc(), frame.plane_size(0));
+    if let Err(e) = sink.write(frame, preview) {
         eprintln!("write failed: {}", e);
         std::process::exit(1);
     }
     *written += 1;
     if verbose {
-        eprintln!("picture {} poc {} size {}x{}", written, pic.poc, pic.width, pic.height);
+        eprintln!("picture {} poc {} size {}x{}", written, poc, width, height);
     }
     *written < frames
 }
@@ -132,9 +138,11 @@ fn main() {
     let mut frames: usize = usize::MAX;
     let mut verbose = false;
     let mut stats = false;
+    let mut verifier: Option<Verifier> = None;
     let mut preview: Option<(usize, usize)> = None;
     let mut fps_override: Option<f64> = None;
     let mut i = 3;
+    let mut threads: Option<usize> = None;
     while i < args.len() {
         match args[i].as_str() {
             "--frames" => {
@@ -153,6 +161,14 @@ fn main() {
             "--fps" => {
                 fps_override = Some(args[i + 1].parse().expect("bad fps"));
                 i += 2;
+            }
+            "--threads" => {
+                threads = Some(args[i + 1].parse().expect("bad thread count"));
+                i += 2;
+            }
+            "--verify" => {
+                verifier = Some(Verifier::default());
+                i += 1;
             }
             "--stats" => {
                 stats = true;
@@ -189,7 +205,8 @@ fn main() {
         Sink::Raw(BufWriter::new(File::create(&args[2]).expect("create failed")))
     };
 
-    let mut decoder = Decoder::new();
+    let threads = threads.unwrap_or_else(oc_media::default_threads);
+    let mut decoder = Decoder::with_threads(threads);
     let mut written = 0usize;
     let mut complete = true;
     if let (Some(entry), Some(table)) = (&entry, &table) {
@@ -197,7 +214,7 @@ fn main() {
         if let Some(hvcc) = &entry.hvc_c {
             for (nal_type, _complete, nalus) in &hvcc.arrays {
                 for nal in nalus {
-                    if let Err(e) = decoder.decode_nal(nal) {
+                    if let Err(e) = decoder.decode_frame(nal) {
                         eprintln!("parameter set array {} ({} bytes): {}", nal_type, nal.len(), e);
                         std::process::exit(1);
                     }
@@ -207,7 +224,10 @@ fn main() {
         'samples: for (idx, &(offset, size)) in table.iter().enumerate() {
             let data = oc_mp4::read_at(&mut file, offset, size as usize).expect("read sample");
             for nal in oc_mp4::sample_nals(&data, entry) {
-                let pic = match decoder.decode_nal(&nal) {
+                if let Some(verifier) = &mut verifier {
+                    verifier.unit(&nal);
+                }
+                let pic = match decoder.decode_frame(&nal) {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!("sample {}: {}", idx, e);
@@ -215,7 +235,10 @@ fn main() {
                     }
                 };
                 if let Some(pic) = pic {
-                    if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
+                    if let Some(verifier) = &mut verifier {
+                        verifier.frame(&pic);
+                    }
+                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
                         complete = false;
                         break 'samples;
                     }
@@ -257,7 +280,7 @@ fn main() {
         };
         for (nal_type, _complete, nalus) in &hvcc.arrays {
             for nal in nalus {
-                if let Err(e) = decoder.decode_nal(nal) {
+                if let Err(e) = decoder.decode_frame(nal) {
                     eprintln!("parameter set array {} ({} bytes): {}", nal_type, nal.len(), e);
                     std::process::exit(1);
                 }
@@ -288,7 +311,11 @@ fn main() {
                     eprintln!("sample {}: truncated NAL", idx);
                     std::process::exit(1);
                 }
-                let pic = match decoder.decode_nal(&sample.data[pos..pos + nlen]) {
+                let nal = &sample.data[pos..pos + nlen];
+                if let Some(verifier) = &mut verifier {
+                    verifier.unit(nal);
+                }
+                let pic = match decoder.decode_frame(nal) {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!("sample {}: {}", idx, e);
@@ -297,7 +324,10 @@ fn main() {
                 };
                 pos += nlen;
                 if let Some(pic) = pic {
-                    if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
+                    if let Some(verifier) = &mut verifier {
+                        verifier.frame(&pic);
+                    }
+                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
                         complete = false;
                         break 'mkv_samples;
                     }
@@ -309,7 +339,10 @@ fn main() {
         let mut found = 0usize;
         'nals: for (idx, nal) in oc_hevc::nal::split_annex_b(&data).into_iter().enumerate() {
             found += 1;
-            let pic = match decoder.decode_nal(nal) {
+            if let Some(verifier) = &mut verifier {
+                verifier.unit(nal);
+            }
+            let pic = match decoder.decode_frame(nal) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("NAL {}: {}", idx, e);
@@ -317,7 +350,10 @@ fn main() {
                 }
             };
             if let Some(pic) = pic {
-                if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
+                if let Some(verifier) = &mut verifier {
+                    verifier.frame(&pic);
+                }
+                if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
                     complete = false;
                     break 'nals;
                 }
@@ -329,8 +365,16 @@ fn main() {
         }
     }
     if complete {
-        for pic in decoder.flush() {
-            if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
+        let mut rest = decoder.flush();
+        while let Some(pic) = rest.next_frame() {
+            let pic = pic.unwrap_or_else(|e| {
+                eprintln!("end of stream: {}", e);
+                std::process::exit(1);
+            });
+            if let Some(verifier) = &mut verifier {
+                verifier.frame(&pic);
+            }
+            if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
                 break;
             }
         }
@@ -340,6 +384,13 @@ fn main() {
         std::process::exit(1);
     }
     eprintln!("decoded {} pictures", written);
+    if let Some(verifier) = verifier {
+        let (pictures, matching) = verifier.finish();
+        eprintln!("{matching} of {pictures} pictures match an MD5 in the stream");
+        if matching < pictures || pictures == 0 {
+            std::process::exit(1);
+        }
+    }
     if stats {
         let t = decoder.timings;
         let n = written.max(1) as f64;
@@ -352,36 +403,52 @@ fn main() {
             t.total_ns() as f64 / 1e6 / n,
         );
         eprintln!(
-            "bins {:.1} M per picture, {:.2} ns/bin, {:.1} M bins/s",
-            t.bins as f64 / 1e6 / n,
-            t.ns_per_bin(),
-            if t.ns_per_bin() > 0.0 { 1e3 / t.ns_per_bin() } else { 0.0 },
+            "slice data {:.1} Mbit per picture, {:.2} ns/bit, {:.1} Mbit/s",
+            t.bits as f64 / 1e6 / n,
+            t.ns_per_bit(),
+            if t.ns_per_bit() > 0.0 { 1e3 / t.ns_per_bit() } else { 0.0 },
         );
     }
 }
 
-fn write_picture<W: Write>(out: &mut W, pic: &Picture) {
-    let cw = pic.visible_width.div_ceil(pic.sub_w);
-    let ch = pic.visible_height.div_ceil(pic.sub_h);
-    write_plane(out, &pic.y, pic.visible_width, pic.visible_height, pic.bit_depth);
-    write_plane(out, &pic.u, cw, ch, pic.bit_depth);
-    write_plane(out, &pic.v, cw, ch, pic.bit_depth);
-}
-
-fn write_plane<W: Write>(out: &mut W, plane: &Plane, width: usize, height: usize, bit_depth: u32) {
-    let mut bytes = Vec::with_capacity(width * height * 2);
-    for y in 0..height {
-        let row = &plane.data[y * plane.width..y * plane.width + width];
-        if bit_depth <= 8 {
-            bytes.extend(row.iter().map(|v| *v as u8));
-        } else {
-            for v in row {
-                bytes.push(*v as u8);
-                bytes.push((*v >> 8) as u8);
+/// Writes the part to display. All samples take two bytes when those of one
+/// component need it. Monochrome pictures have luma only.
+fn write_frame<W: Write>(out: &mut W, frame: &DecodedFrame) -> std::io::Result<()> {
+    let (sub_w, sub_h) = Picture::subsampling(frame.chroma_format_idc());
+    let [left, top, width, height] = frame.window();
+    for c in 0..3 {
+        let (stride, _) = frame.plane_size(c);
+        if stride == 0 {
+            continue;
+        }
+        let (sub_w, sub_h) = if c == 0 { (1, 1) } else { (sub_w, sub_h) };
+        let (left, width) = (left / sub_w, width.div_ceil(sub_w));
+        let first = top / sub_h * stride;
+        let rows = height.div_ceil(sub_h);
+        match frame.samples(c) {
+            Stored::Bytes(samples) => {
+                let samples = &samples[first..first + rows * stride];
+                if width == stride {
+                    out.write_all(samples)?;
+                    continue;
+                }
+                for row in samples.chunks_exact(stride) {
+                    out.write_all(&row[left..left + width])?;
+                }
+            }
+            Stored::Words(samples) => {
+                let mut bytes = vec![0; 2 * width];
+                for row in samples[first..].chunks_exact(stride).take(rows) {
+                    let row = &row[left..left + width];
+                    for (to, from) in bytes.chunks_exact_mut(2).zip(row) {
+                        to.copy_from_slice(&from.to_le_bytes());
+                    }
+                    out.write_all(&bytes)?;
+                }
             }
         }
     }
-    out.write_all(&bytes).expect("write");
+    Ok(())
 }
 
 /// Resamples one picture to 8 bit 4:2:0 at `dw`x`dh`.
@@ -389,12 +456,16 @@ fn preview_planes(pic: &Picture, dw: usize, dh: usize) -> Preview {
     let (cw, ch) = (dw.div_ceil(2), dh.div_ceil(2));
     let mut y = vec![0u8; dw * dh];
     resample(&pic.y, pic.visible_width, pic.visible_height, dw, dh, pic.bit_depth, &mut y);
-    let sw = pic.visible_width.div_ceil(2);
-    let sh = pic.visible_height.div_ceil(2);
+    if pic.chroma_format_idc == 0 {
+        // Without colour.
+        return Preview { y, u: vec![128; cw * ch], v: vec![128; cw * ch] };
+    }
+    let sw = pic.visible_width.div_ceil(pic.sub_w);
+    let sh = pic.visible_height.div_ceil(pic.sub_h);
     let mut u = vec![0u8; cw * ch];
-    resample(&pic.u, sw, sh, cw, ch, pic.bit_depth, &mut u);
+    resample(&pic.u, sw, sh, cw, ch, pic.bit_depth_chroma, &mut u);
     let mut v = vec![0u8; cw * ch];
-    resample(&pic.v, sw, sh, cw, ch, pic.bit_depth, &mut v);
+    resample(&pic.v, sw, sh, cw, ch, pic.bit_depth_chroma, &mut v);
     Preview { y, u, v }
 }
 

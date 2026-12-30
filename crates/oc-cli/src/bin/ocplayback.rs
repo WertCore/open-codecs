@@ -215,5 +215,8 @@ fn main() -> ExitCode {
         );
     }
     let _ = std::io::stdout().flush();
-    ExitCode::SUCCESS
+    match player.lost_pictures() {
+        0 => ExitCode::SUCCESS,
+        lost => fail(format!("{lost} picture(s) could not be decoded")),
+    }
 }

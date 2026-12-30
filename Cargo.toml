@@ -1,6 +1,8 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
+    "crates/oc-bitstream",
+    "crates/oc-threads",
     "crates/oc-hevc",
     "crates/oc-hevc-enc",
     "crates/oc-avc",
@@ -22,6 +24,7 @@ members = [
     "crates/oc-codecs",
     "crates/oc-player",
     "crates/oc-mft",
+    "crates/oc-fuzz",
 ]
 # Android JNI bridge: built standalone for Android ABIs (cargo-ndk),
 # never as part of the host workspace.  See android/README.md.
@@ -38,4 +41,3 @@ authors = ["open-codecs contributors"]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-

@@ -4,6 +4,7 @@
 //! into `oc_hevc::Decoder`, and decoded pictures are painted into a Win32
 //! window. No FFmpeg, Media Foundation decoder or intermediate file is used.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
@@ -239,14 +240,15 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Decoder and sample cursor. Each `advance` decodes exactly one picture.
+    /// Decoder and sample cursor. Each `advance` returns exactly one picture.
     struct Player {
         decoder: oc_hevc::Decoder,
         file: File,
         table: Vec<(u64, u32)>,
         entry: oc_mp4::hvcc::SampleEntry,
         next: usize,
-        tail: Vec<oc_hevc::picture::Picture>,
+        /// Pictures the decoder returned and nobody has shown yet.
+        ready: VecDeque<oc_hevc::picture::Picture>,
         done: bool,
     }
 
@@ -262,7 +264,7 @@ mod win {
             })?;
             let table = track.sample_table();
             let file = File::open(path)?;
-            let mut decoder = oc_hevc::Decoder::new();
+            let mut decoder = oc_hevc::Decoder::with_threads(oc_media::default_threads());
             if let Some(hvcc) = &entry.hvc_c {
                 for (_, _, nalus) in &hvcc.arrays {
                     for nal in nalus {
@@ -280,21 +282,19 @@ mod win {
                     "not an HEVC track (no hvcC configuration)",
                 ));
             }
-            Ok(Player { decoder, file, table, entry, next: 0, tail: Vec::new(), done: false })
+            Ok(Player { decoder, file, table, entry, next: 0, ready: VecDeque::new(), done: false })
         }
 
         fn advance(&mut self) -> io::Result<Option<oc_hevc::picture::Picture>> {
-            if let Some(pic) = self.tail.pop() {
-                return Ok(Some(pic));
-            }
-            while self.next < self.table.len() {
+            while self.ready.is_empty() && self.next < self.table.len() {
                 let (offset, size) = self.table[self.next];
                 self.next += 1;
                 let data = oc_mp4::read_at(&mut self.file, offset, size as usize)?;
+                // Always the whole sample: a picture may come out before the
+                // last slice of the next one is in.
                 for nal in oc_mp4::sample_nals(&data, &self.entry) {
                     match self.decoder.decode_nal(&nal) {
-                        Ok(Some(pic)) => return Ok(Some(pic)),
-                        Ok(None) => {}
+                        Ok(pic) => self.ready.extend(pic),
                         Err(e) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -304,12 +304,12 @@ mod win {
                     }
                 }
             }
-            if !self.done {
+            if self.ready.is_empty() && !self.done {
                 self.done = true;
-                self.tail = self.decoder.flush();
-                self.tail.reverse();
+                // A damaged picture at the end is left out.
+                self.ready.extend(self.decoder.flush().flatten());
             }
-            Ok(self.tail.pop())
+            Ok(self.ready.pop_front())
         }
     }
 
@@ -320,6 +320,7 @@ mod win {
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
         let shift = pic.bit_depth.saturating_sub(8);
+        let shift_c = pic.bit_depth_chroma.saturating_sub(8);
         let mut y = vec![0u8; w * h];
         let mut u = vec![0u8; cw * ch];
         let mut v = vec![0u8; cw * ch];
@@ -330,8 +331,8 @@ mod win {
         }
         for row in 0..ch {
             for col in 0..cw {
-                u[row * cw + col] = (pic.u.get(col, row) >> shift).min(255) as u8;
-                v[row * cw + col] = (pic.v.get(col, row) >> shift).min(255) as u8;
+                u[row * cw + col] = (pic.u.get(col, row) >> shift_c).min(255) as u8;
+                v[row * cw + col] = (pic.v.get(col, row) >> shift_c).min(255) as u8;
             }
         }
         let mut rgb = vec![0u8; w * h * 3];

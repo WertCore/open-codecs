@@ -86,6 +86,14 @@ class PlaybackNative {
     /** Seeks to [ptsNs] (presentation time, nanoseconds). */
     external fun seek(handle: Long, ptsNs: Long): Boolean
 
+    /**
+     * Decodes video on all cores from now on.  Files open with one
+     * thread, which is best for a thumbnail or a single frame: each
+     * further thread takes the memory of a picture.  Playback goes on
+     * at the next frame.
+     */
+    external fun useAllThreads(handle: Long): Boolean
+
     /** Releases the player behind [handle]; 0 is a no-op. */
     external fun close(handle: Long)
 

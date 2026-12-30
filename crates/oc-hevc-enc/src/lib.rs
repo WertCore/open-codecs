@@ -16,6 +16,7 @@
 //! the decoder's inverse transform — so FFmpeg, libde265 and our
 //! decoder all accept the stream and agree on it sample for sample.
 
+use oc_bitstream::BitWriter;
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
     init_contexts, ABS_MVD, CBF_CHROMA, CBF_LUMA, CU_SKIP, INTER_PRED, INTRA_CHROMA_PRED,
@@ -102,73 +103,6 @@ pub struct Config {
     pub weighted: bool,
 }
 
-/// MSB-first bit writer for the Exp-Golomb header syntax.
-struct BitWriter {
-    bits: Vec<u8>,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        BitWriter { bits: Vec::new() }
-    }
-
-    fn u(&mut self, v: u32, n: u32) {
-        for k in (0..n).rev() {
-            self.bits.push(((v >> k) & 1) as u8);
-        }
-    }
-
-    fn ue(&mut self, v: u32) {
-        let v = v + 1;
-        let n = 31 - v.leading_zeros();
-        for _ in 0..n {
-            self.bits.push(0);
-        }
-        self.u(v, n + 1);
-    }
-
-    fn se(&mut self, v: i32) {
-        let k = if v == 0 {
-            0
-        } else if v > 0 {
-            2 * v as u32 - 1
-        } else {
-            (-2 * v) as u32
-        };
-        self.ue(k);
-    }
-
-    fn flag(&mut self, b: bool) {
-        self.bits.push(b as u8);
-    }
-
-    /// byte_alignment(): one set bit, then zeros to a byte boundary.
-    fn align_one(&mut self) {
-        self.bits.push(1);
-        while self.bits.len() % 8 != 0 {
-            self.bits.push(0);
-        }
-    }
-
-    /// rbsp_trailing_bits(): one set bit, then zeros to a byte boundary.
-    fn trailing(&mut self) {
-        self.align_one();
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity((self.bits.len() + 7) / 8);
-        for chunk in self.bits.chunks(8) {
-            let mut b = 0u8;
-            for &bit in chunk {
-                b = (b << 1) | bit;
-            }
-            b <<= 8 - chunk.len();
-            out.push(b);
-        }
-        out
-    }
-}
-
 /// CABAC encoder mirroring the decoder's interval process: the low
 /// register is 32 bits, the range is the 9-bit spec range scaled by
 /// 2^23, renormalisation emits the top bit of `low`, and additions that
@@ -224,22 +158,19 @@ impl<'m> CabacEncoder<'m> {
     fn encode_bin(&mut self, ctx: usize, bit: u32) {
         let (state, mps) = {
             let m = &self.models[ctx];
-            (m.state, m.mps)
+            (m.state(), m.mps())
         };
         let range9 = (self.width >> 23) as u32;
         let lps = (LPS_TABLE[state as usize][((range9 >> 6) & 3) as usize] as u64) * SCALE;
         let mut add = 0u64;
         if bit as u8 == mps {
             self.width -= lps;
-            self.models[ctx].state = NEXT_MPS[state as usize];
+            self.models[ctx] = ContextModel::new(NEXT_MPS[state as usize], mps);
         } else {
             add = self.width - lps;
             self.width = lps;
-            let model = &mut self.models[ctx];
-            if state == 0 {
-                model.mps ^= 1;
-            }
-            model.state = NEXT_LPS[state as usize];
+            let flipped = if state == 0 { mps ^ 1 } else { mps };
+            self.models[ctx] = ContextModel::new(NEXT_LPS[state as usize], flipped);
         }
         if add != 0 {
             self.add_low(add);
@@ -301,7 +232,7 @@ impl<'m> CabacEncoder<'m> {
 
 fn nal_unit(nal_type: u8, rbsp: &[u8]) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 1, nal_type << 1, 0x01];
-    out.extend_from_slice(&oc_hevc::bitreader::rbsp_to_ebsp(rbsp));
+    out.extend_from_slice(&oc_bitstream::rbsp::rbsp_to_ebsp(rbsp));
     out
 }
 
@@ -1011,12 +942,11 @@ fn merge_candidates_p(
     y0: usize,
     w: usize,
 ) -> Vec<oc_hevc::motion::Motion> {
-    use oc_hevc::picture::{PRED_INTRA, PRED_PCM};
     let mut out: Vec<oc_hevc::motion::Motion> = Vec::with_capacity(5);
     let mut idx_a1: Option<usize> = None;
     let mut idx_b1: Option<usize> = None;
     let spatial = |pic: &oc_hevc::picture::Picture, x: usize, y: usize| -> Option<oc_hevc::motion::Motion> {
-        if matches!(pic.info.pred_at(x, y), PRED_INTRA | PRED_PCM) {
+        if pic.info.is_intra(x, y) {
             None
         } else {
             Some(pic.info.motion_at(x, y))
@@ -1070,10 +1000,10 @@ fn merge_candidates_p(
 /// flags (H.265 7.3.8.5), as the decoder derives it.
 fn cu_skip_inc(pic: &oc_hevc::picture::Picture, x0: usize, y0: usize) -> usize {
     let mut inc = 0usize;
-    if x0 > 0 && pic.info.skip[pic.info.index(x0 - 1, y0)] != 0 {
+    if x0 > 0 && pic.info.is_skipped(x0 - 1, y0) {
         inc += 1;
     }
-    if y0 > 0 && pic.info.skip[pic.info.index(x0, y0 - 1)] != 0 {
+    if y0 > 0 && pic.info.is_skipped(x0, y0 - 1) {
         inc += 1;
     }
     inc
@@ -2092,7 +2022,7 @@ fn slice_nal_intra(cfg: &Config, yuv: &[u8]) -> (Vec<u8>, RefPic) {
     hw.ue(0); // slice_pic_parameter_set_id
     hw.ue(2); // slice_type (I)
     hw.se(0); // slice_qp_delta
-    hw.align_one();
+    hw.trailing();
     let header = hw.into_bytes();
 
     let (w, h) = (cfg.width as usize, cfg.height as usize);
@@ -2125,9 +2055,9 @@ fn slice_nal_intra(cfg: &Config, yuv: &[u8]) -> (Vec<u8>, RefPic) {
                 }
             }
             enc.encode_bin(INTRA_CHROMA_PRED, 0); // derived from luma
-            pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+            pic.info.set_intra(x0, y0, 64, 64, mode);
             pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
-            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
             emit_cu_trees(
                 &mut enc, &mut pic, &orig, x0, y0, Pred::Intra(mode), None, cfg, qp_c, &invs,
                 true,
@@ -2157,13 +2087,12 @@ fn merge_candidates_b(
     poc_l0: i32,
     poc_l1: i32,
 ) -> Vec<oc_hevc::motion::Motion> {
-    use oc_hevc::picture::{PRED_INTRA, PRED_PCM};
     type Motion = oc_hevc::motion::Motion;
     let mut out: Vec<Motion> = Vec::with_capacity(5);
     let mut idx_a1: Option<usize> = None;
     let mut idx_b1: Option<usize> = None;
     let spatial = |pic: &oc_hevc::picture::Picture, x: usize, y: usize| -> Option<Motion> {
-        if matches!(pic.info.pred_at(x, y), PRED_INTRA | PRED_PCM) {
+        if pic.info.is_intra(x, y) {
             None
         } else {
             Some(pic.info.motion_at(x, y))
@@ -2254,7 +2183,6 @@ fn amvp_b(
     poc_l0: i32,
     poc_l1: i32,
 ) -> [[i32; 2]; 2] {
-    use oc_hevc::picture::{PRED_INTRA, PRED_PCM};
     type Motion = oc_hevc::motion::Motion;
     let other = 1 - list;
     let poc_of = |l: usize, _idx: i8| if l == 0 { poc_l0 } else { poc_l1 };
@@ -2264,7 +2192,7 @@ fn amvp_b(
             return None;
         }
         let (x, y) = (x as usize, y as usize);
-        if matches!(pic.info.pred_at(x, y), PRED_INTRA | PRED_PCM) {
+        if pic.info.is_intra(x, y) {
             None
         } else {
             Some(pic.info.motion_at(x, y))
@@ -2598,7 +2526,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
     }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
-    hw.align_one();
+    hw.trailing();
     let header = hw.into_bytes();
 
     let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
@@ -2651,7 +2579,6 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                 }
                 let all_zero = trees.iter().all(|t| !t.any_luma() && !t.any_cb() && !t.any_cr());
                 enc.encode_bin(CU_SKIP + skip_inc, all_zero as u32);
-                pic.info.set_skip(x0, y0, 64, 64, all_zero);
                 // Skip and merge both derive motion from merge_idx; the
                 // merge candidate carries L0 ref 0 (single reference).
                 pic.info.set_motion(x0, y0, 64, 64, merge_list[merge_idx]);
@@ -2660,7 +2587,7 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                     if all_zero { oc_hevc::picture::PRED_SKIP } else { oc_hevc::picture::PRED_INTER },
                     6,
                 );
-                pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
                 if all_zero {
                     encode_merge_idx(&mut enc, merge_idx, 5);
                 } else {
@@ -2699,7 +2626,6 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                 let mvd = [mv[0] - amvp[mvp_idx][0], mv[1] - amvp[mvp_idx][1]];
                 encode_mvd(&mut enc, mvd);
                 enc.encode_bin(MVP_LX, mvp_idx as u32);
-                pic.info.set_skip(x0, y0, 64, 64, false);
                 pic.info.set_motion(
                     x0,
                     y0,
@@ -2728,12 +2654,11 @@ fn slice_nal_inter(cfg: &Config, yuv: &[u8], poc: u32, ref_poc: u32, refpic: &Re
                     }
                 }
                 enc.encode_bin(INTRA_CHROMA_PRED, 0);
-                pic.info.set_skip(x0, y0, 64, 64, false);
-                pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+                pic.info.set_intra(x0, y0, 64, 64, mode);
                 pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
                 (Pred::Intra(mode), None, true)
             };
-            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+            pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
 
             // The TU decision runs (and applies the reconstruction)
             // before the rqt_root_cbf bin is emitted; for inter units
@@ -2835,7 +2760,7 @@ fn slice_nal_b(
     }
     hw.ue(0); // five_minus_max_num_merge_cand (max = 5)
     hw.se(0); // slice_qp_delta
-    hw.align_one();
+    hw.trailing();
     let header = hw.into_bytes();
 
     let mut pic = oc_hevc::picture::Picture::new(w, h, 8, 1);
@@ -2931,14 +2856,13 @@ fn slice_nal_b(
                     }
                     let all_zero = trees.iter().all(|t| !t.any_luma() && !t.any_cb() && !t.any_cr());
                     enc.encode_bin(CU_SKIP + skip_inc, all_zero as u32);
-                    pic.info.set_skip(x0, y0, 64, 64, all_zero);
                     pic.info.set_motion(x0, y0, 64, 64, cand);
                     pic.info.set_pred(
                         x0, y0, 64, 64,
                         if all_zero { oc_hevc::picture::PRED_SKIP } else { oc_hevc::picture::PRED_INTER },
                         6,
                     );
-                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
                     if all_zero {
                         encode_merge_idx(&mut enc, idx, 5);
                     } else {
@@ -2968,7 +2892,6 @@ fn slice_nal_b(
                     };
                     let pred = Pred::Inter(ip);
                     enc.encode_bin(CU_SKIP + skip_inc, 0);
-                    pic.info.set_skip(x0, y0, 64, 64, false);
                     enc.encode_bin(PRED_MODE, 0); // inter
                     enc.encode_bin(PART_MODE, 1); // 2Nx2N
                     enc.encode_bin(MERGE_FLAG, 0);
@@ -3008,7 +2931,7 @@ fn slice_nal_b(
                     }
                     pic.info.set_motion(x0, y0, 64, 64, motion);
                     pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTER, 6);
-                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
 
                     let mut trees: Vec<TuTree> = Vec::with_capacity(4);
                     for tu in 0..4 {
@@ -3036,7 +2959,6 @@ fn slice_nal_b(
                 }
                 BChoice::Intra => {
                     enc.encode_bin(CU_SKIP + skip_inc, 0);
-                    pic.info.set_skip(x0, y0, 64, 64, false);
                     enc.encode_bin(PRED_MODE, 1); // intra
                     enc.encode_bin(PREV_INTRA_LUMA_PRED, 1);
                     match midx {
@@ -3051,9 +2973,9 @@ fn slice_nal_b(
                         }
                     }
                     enc.encode_bin(INTRA_CHROMA_PRED, 0);
-                    pic.info.set_intra(x0, y0, 64, 64, mode, 0);
+                    pic.info.set_intra(x0, y0, 64, 64, mode);
                     pic.info.set_pred(x0, y0, 64, 64, oc_hevc::picture::PRED_INTRA, 6);
-                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i16);
+                    pic.info.set_qp(x0, y0, 64, 64, cfg.qp as i8);
                     emit_cu_trees(
                         &mut enc, &mut pic, &orig, x0, y0, Pred::Intra(mode), None, cfg, qp_c, &invs,
                         true,
@@ -3526,20 +3448,12 @@ mod tests {
         let mut dec = oc_hevc::Decoder::new();
         let pics = dec.decode_annex_b(&stream).unwrap();
         assert_eq!(pics.len(), 2);
-        assert!(
-            pics[1].info.skip.iter().all(|&s| s == 1),
-            "second identical-to-recon frame must be all-skip"
-        );
         assert_eq!(pics[1].y.data, idr[0].y.data, "skip frame must reconstruct exactly");
         // Third frame: same again (trailing P flush; skip neighbours).
         let mut p3 = enc.encode_frame(&f1).unwrap();
         p3.extend_from_slice(&enc.finish().unwrap());
         let pics3 = dec.decode_annex_b(&p3).unwrap();
         assert_eq!(pics3.len(), 1);
-        assert!(
-            pics3[0].info.skip.iter().all(|&s| s == 1),
-            "third identical-to-recon frame must be all-skip"
-        );
     }
 
     #[test]

@@ -1,17 +1,19 @@
 //! Deblocking filter (H.265 8.7.2).
 //!
-//! Boundary strengths are derived from the per 4x4 metadata recorded while the
-//! coding tree was rebuilt: whether the edge is a transform block boundary,
-//! whether either side is intra predicted and whether either side carries
-//! non zero coefficients. The filter itself follows 8.7.2.5.
+//! The decoder marks the edges of transform and prediction blocks while it
+//! rebuilds the coding tree, so the filter only visits those. It works on one
+//! row of coding tree blocks at a time: first the vertical edges of the row,
+//! then its horizontal ones, which change up to three luma rows of the row
+//! above.
 
-use crate::picture::{split_rows, Picture, PRED_INTRA, PRED_PCM};
+use crate::frame::Strip;
+use crate::simd::{I16x8, Sample};
+use crate::picture::{PicInfo, SliceParams, CODED, EDGE_PU, EDGE_TU, MODE_INTRA};
 
 /// H.265 table 8-23, tc prime for QP 0..53.
 const TC_TABLE: [i32; 54] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4,
-    5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+    3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
 ];
 /// H.265 table 8-22, beta prime for QP 0..51.
 const BETA_TABLE: [i32; 52] = [
@@ -23,793 +25,623 @@ const BETA_TABLE: [i32; 52] = [
 const CHROMA_QP_420: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37];
 
 pub struct Params {
-    /// Twice the slice beta offset.
-    pub beta_offset: i32,
-    /// Twice the slice tc offset.
-    pub tc_offset: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
-    /// Whether the loop filter may cross a slice boundary.
-    pub filter_across_slices: bool,
-    /// Whether the loop filter may cross a tile boundary.  `None` means the
-    /// picture has no tiles.
-    pub filter_across_tiles: Option<bool>,
-    /// Coded width and height in coding tree blocks, used with the tile
-    /// boundaries to decide which edges lie between tiles.
-    pub width_ctb: usize,
-    pub height_ctb: usize,
-    /// Tile column and row boundaries in coding tree blocks, excluding zero.
-    pub tile_columns: Vec<usize>,
-    pub tile_rows: Vec<usize>,
+    /// Whether the loop filter may cross a tile boundary.
+    pub filter_across_tiles: bool,
     /// Chroma subsampling factors, which set the chroma edge grid.
     pub sub_w: usize,
     pub sub_h: usize,
     /// 4:2:0 uses the chroma QP table; every other format keeps qPiC.
     pub chroma_420: bool,
-    /// PCM coding units are exempt from loop filtering (SPS
-    /// pcm_loop_filter_disabled_flag).
-    pub pcm_loop_filter_disabled: bool,
-}
-
-impl Params {
-    /// Whether the edge leaving cell `(x4, y4)` separates two tiles, when the
-    /// picture filters may not cross tile boundaries.
-    fn split_by_tile(&self, x4: usize, y4: usize, vertical: bool) -> bool {
-        match self.filter_across_tiles {
-            // Tiles are disabled, or filtering across them is allowed.
-            None | Some(true) => false,
-            Some(false) => {
-                if vertical {
-                    let x = x4; // Edge position in CTB units.
-                    self.tile_columns.iter().any(|&c| c == x)
-                } else {
-                    let y = y4;
-                    self.tile_rows.iter().any(|&r| r == y)
-                }
-            }
-        }
-    }
-}
-
-fn trace() -> bool {
-    crate::trace::enabled("OC_DBTRACE")
-}
-
-fn clip(a: i32, lo: i32, hi: i32) -> i32 {
-    a.clamp(lo, hi)
+    /// The bits in the mode of a block whose samples stay as they are.
+    pub keep: u8,
+    pub bit_depth: [u32; 2],
 }
 
 fn chroma_qp_420(qp: i32) -> i32 {
-    if qp < 30 {
-        qp
-    } else if qp > 43 {
-        qp - 6
-    } else {
-        CHROMA_QP_420[(qp - 30) as usize]
+    match qp {
+        ..=29 => qp,
+        30..=43 => CHROMA_QP_420[(qp - 30) as usize],
+        _ => qp - 6,
     }
 }
 
-/// Tells whether the edge leaving a 4x4 cell on its left (`vertical`) or top
-/// side is the boundary of a prediction block (H.265 8.7.2.2).
-fn prediction_edge(info: &crate::picture::PicInfo, i: usize, vertical: bool) -> bool {
-    use crate::decoder::{
-        PART_2NXND, PART_2NXNU, PART_2NXN, PART_NLX2N, PART_NRX2N, PART_NX2N, PART_NXN,
-    };
-    let x = (i % info.width4) * 4;
-    let y = (i / info.width4) * 4;
-    let cb = 1usize << info.log2_cb[i];
-    if cb < 8 {
-        return false;
-    }
-    let part = info.part_mode[i];
-    if vertical {
-        let off = x & (cb - 1);
-        match part {
-            PART_NXN | PART_NX2N => off == cb / 2,
-            PART_NLX2N => off == cb / 4,
-            PART_NRX2N => off == 3 * cb / 4,
-            _ => false,
-        }
-    } else {
-        let off = y & (cb - 1);
-        match part {
-            // 2NxN splits a coding unit horizontally, so its prediction
-            // boundary is the horizontal line through the middle.  Leaving it
-            // out makes the edge look like the inside of a transform block,
-            // which suppresses filtering and shifts those samples.
-            PART_NXN | PART_2NXN => off == cb / 2,
-            PART_2NXNU => off == cb / 4,
-            PART_2NXND => off == 3 * cb / 4,
-            _ => false,
-        }
-    }
+/// Everything the filter reads.
+pub struct Input<'a> {
+    pub info: &'a PicInfo,
+    /// Per slice parameters, indexed by the slice id of a cell.
+    pub slices: &'a [SliceParams],
+    pub params: &'a Params,
 }
 
-/// Tells whether an 8 sample grid edge is filtered at all: an edge takes part
-/// in the process only when it is a transform block or a prediction block
-/// boundary (H.265 8.7.2.3).
-fn edge_marked(pic: &Picture, p: &Params, curr: usize, other: usize, vertical: bool) -> bool {
-    let info = &pic.info;
-    // H.265 8.7.2 applies the loop filter across every edge of the picture
-    // unless the slice or the tile layout forbids it. Both exclusions drop
-    // the edge before any boundary strength is derived.
-    if p.split_by_tile((curr % info.width4) * 4, (curr / info.width4) * 4, vertical) {
-        return false;
-    }
-    if info.tu_id[curr] != info.tu_id[other] {
-        return true;
-    }
-    prediction_edge(info, curr, vertical)
-}
-
-/// Boundary strength of the edge between two neighbouring 4x4 cells
-/// (H.265 8.7.2.3). `curr` is the block on the q side, `other` the p side.
-fn edge_bs(
-    pic: &Picture,
-    info: &crate::picture::PicInfo,
-    p: &Params,
-    curr: usize,
-    other: usize,
-    vertical: bool,
-) -> u8 {
-    // H.265 8.7.2: when either slice disables filtering across its boundary,
-    // every edge between the two slices is left untouched.  Comparing the
-    // per cell slice id covers the whole boundary, not just its CTB corner.
-    if !p.filter_across_slices && info.slice_id[curr] != info.slice_id[other] {
-        return 0;
-    }
-    if !edge_marked(pic, p, curr, other, vertical) {
-        return 0;
-    }
-    let intra = |i: usize| matches!(info.pred_mode[i], PRED_INTRA | PRED_PCM);
-    if intra(curr) || intra(other) {
-        return 2;
-    }
-    if info.tu_id[curr] != info.tu_id[other]
-        && (info.cbf_luma[curr] != 0 || info.cbf_luma[other] != 0)
-    {
-        return 1;
-    }
-    // Reference pictures are compared by picture order count.
-    let ref_poc = |i: usize, l: usize| -> i32 {
-        if info.pred_flag[i] & (1 << l) == 0 {
-            return -1;
+impl Input<'_> {
+    /// Boundary strength of the edge between two neighbouring 4x4 cells
+    /// (8.7.2.4), if it may be filtered at all. `q` is the block right of or
+    /// below the edge, `marks` what the decoder recorded about the edge.
+    #[inline(always)]
+    fn strength(&self, q: usize, p: usize, marks: u8) -> u8 {
+        let info = self.info;
+        if (info.modes[q] | info.modes[p]) & MODE_INTRA != 0 {
+            return 2;
         }
-        let idx = info.ref_idx[i][l].max(0) as usize;
-        *pic.ref_poc[l].get(idx).unwrap_or(&-1)
-    };
-    let (p0, p1) = (ref_poc(other, 0), ref_poc(other, 1));
-    let (q0, q1) = (ref_poc(curr, 0), ref_poc(curr, 1));
-    let same_pics = (p0 == q0 && p1 == q1) || (p0 == q1 && p1 == q0);
-    if !same_pics {
-        return 1;
-    }
-    let mv = |i: usize, l: usize| -> [i32; 2] {
-        if info.pred_flag[i] & (1 << l) == 0 {
-            [0, 0]
-        } else {
-            [info.mv[i][l][0] as i32, info.mv[i][l][1] as i32]
+        if marks & EDGE_TU != 0 && (info.edges[q] | info.edges[p]) & CODED != 0 {
+            return 1;
         }
-    };
-    let (mp0, mp1) = (mv(other, 0), mv(other, 1));
-    let (mq0, mq1) = (mv(curr, 0), mv(curr, 1));
-    let far = |a: [i32; 2], b: [i32; 2]| {
-        (a[0] - b[0]).abs() >= 4 || (a[1] - b[1]).abs() >= 4
-    };
-    let mut bs = 0;
-    if p0 != p1 {
-        // Two different reference pictures, or a single one.
-        if p0 == q0 {
-            if far(mp0, mq0) || far(mp1, mq1) {
-                bs = 1;
-            }
-        } else if far(mp0, mq1) || far(mp1, mq0) {
-            bs = 1;
-        }
-    } else if (far(mp0, mq0) || far(mp1, mq1)) && (far(mp0, mq1) || far(mp1, mq0)) {
-        bs = 1;
-    }
-    bs
-}
-/// Computes the two boundary strength tables, one per edge direction. Cell
-/// (x4, y4) owns the edge on its left in `vertical` and the edge above it in
-/// `horizontal`.
-fn boundary_strengths(
-    pic: &Picture,
-    info: &crate::picture::PicInfo,
-    p: &Params,
-) -> (Vec<u8>, Vec<u8>) {
-    let (w4, h4) = (info.width4, info.height4);
-    let mut vertical = vec![0u8; w4 * h4];
-    let mut horizontal = vec![0u8; w4 * h4];
-    for y4 in 0..h4 {
-        for x4 in 0..w4 {
-            let i = y4 * w4 + x4;
-            if x4 > 0 && x4 % 2 == 0 {
-                vertical[i] = edge_bs(pic, info, p, i, i - 1, true);
-            }
-            if y4 > 0 && y4 % 2 == 0 {
-                horizontal[i] = edge_bs(pic, info, p, i, i - w4, false);
-            }
-        }
-    }
-    (vertical, horizontal)
-}
-/// Reads one line of the eight samples around an edge. `k` selects the line,
-/// `i` the sample: p3..p0 are at distances 4..1 on the p side.
-///
-/// The kernels work on a plain sample slice rather than a `Plane`: a worker
-/// owns a band of rows, so its slice starts at that band's first row and the
-/// caller passes row coordinates relative to it.  `Plane::set` also carries a
-/// trace hook that recomputes `y * width + x` for every one of the eight
-/// samples of every line segment, which is far too expensive here.
-#[allow(clippy::too_many_arguments)]
-fn gather(d: &[u16], w: usize, x: usize, y: usize, vertical: bool, k: usize) -> ([i32; 4], [i32; 4]) {
-    let mut p = [0i32; 4];
-    let mut q = [0i32; 4];
-    if vertical {
-        // One row, so the base is computed once.
-        let row = (y + k) * w;
-        for i in 0..4 {
-            p[i] = d[row + x - 1 - i] as i32;
-            q[i] = d[row + x + i] as i32;
-        }
-    } else {
-        // A column, so every sample is on a different row.
-        let col = x + k;
-        for i in 0..4 {
-            p[i] = d[(y - 1 - i) * w + col] as i32;
-            q[i] = d[(y + i) * w + col] as i32;
-        }
-    }
-    (p, q)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scatter(
-    d: &mut [u16],
-    w: usize,
-    x: usize,
-    y: usize,
-    vertical: bool,
-    k: usize,
-    p: [i32; 4],
-    q: [i32; 4],
-    mod_p: [bool; 4],
-    mod_q: [bool; 4],
-    max: i32,
-) {
-    if vertical {
-        let row = (y + k) * w;
-        for i in 0..4 {
-            if mod_p[i] {
-                d[row + x - 1 - i] = p[i].clamp(0, max) as u16;
-            }
-            if mod_q[i] {
-                d[row + x + i] = q[i].clamp(0, max) as u16;
-            }
-        }
-    } else {
-        let col = x + k;
-        for i in 0..4 {
-            if mod_p[i] {
-                d[(y - 1 - i) * w + col] = p[i].clamp(0, max) as u16;
-            }
-            if mod_q[i] {
-                d[(y + i) * w + col] = q[i].clamp(0, max) as u16;
-            }
-        }
-    }
-}
-
-/// Luma filtering of one 4 line edge segment (H.265 8.7.2.5.3, 8.7.2.5.6 and
-/// 8.7.2.5.7). `d` is the luma plane restricted to this worker's row band;
-/// `w` is the full plane width and `y` is relative to the band.
-#[allow(clippy::too_many_arguments)]
-fn filter_luma_edge(
-    d: &mut [u16],
-    w: usize,
-    max: i32,
-    x: usize,
-    y: usize,
-    vertical: bool,
-    beta: i32,
-    tc: i32,
-    filter_p: bool,
-    filter_q: bool,
-) {
-    let mut lines = [([0i32; 4], [0i32; 4]); 4];
-    for k in 0..4 {
-        lines[k] = gather(d, w, x, y, vertical, k);
-    }
-    let diff = |(p, q): ([i32; 4], [i32; 4])| -> (i32, i32, i32, i32) {
-        let dp = (p[2] - 2 * p[1] + p[0]).abs();
-        let dq = (q[2] - 2 * q[1] + q[0]).abs();
-        (dp, dq, dp + dq, 0)
-    };
-    let (dp0, dq0, dpq0, _) = diff(lines[0]);
-    let (dp3, dq3, dpq3, _) = diff(lines[3]);
-    let dd = dpq0 + dpq3;
-    let dp = dp0 + dp3;
-    let dq = dq0 + dq3;
-    let de_p = dp < ((beta + (beta >> 1)) >> 3);
-    let de_q = dq < ((beta + (beta >> 1)) >> 3);
-    if trace() {
-        eprintln!(
-            "  DEC {} {} {} d {} beta {} tc {} dp {} dq {}",
-            if vertical { 'V' } else { 'H' },
-            x,
-            y,
-            dd,
-            beta,
-            tc,
-            dp,
-            dq
-        );
-    }
-    if dd >= beta {
-        return;
-    }
-    let beta3 = beta >> 3;
-    let tc25 = (5 * tc + 1) >> 1;
-    let strong = |(p, q): ([i32; 4], [i32; 4])| -> bool {
-        (p[3] - p[0]).abs() + (q[0] - q[3]).abs() < beta3 && (p[0] - q[0]).abs() < tc25
-    };
-    let strong_filter =
-        strong(lines[0]) && strong(lines[3]) && (dpq0 << 1) < (beta >> 2) && (dpq3 << 1) < (beta >> 2);
-    if trace() {
-        eprintln!(
-            "  SAMP {} {} {} dE {} dEp {} dEq {}",
-            if vertical { 'V' } else { 'H' },
-            x,
-            y,
-            if strong_filter { 2 } else { 1 },
-            de_p as i32,
-            de_q as i32
-        );
-    }
-    for k in 0..4 {
-        let (p, q) = lines[k];
-        let mut pn = p;
-        let mut qn = q;
-        let mut mod_p = [false; 4];
-        let mut mod_q = [false; 4];
-        if strong_filter {
-            let tc2 = tc << 1;
-            pn[0] = clip((p[2] + 2 * p[1] + 2 * p[0] + 2 * q[0] + q[1] + 4) >> 3, p[0] - tc2, p[0] + tc2);
-            pn[1] = clip((p[2] + p[1] + p[0] + q[0] + 2) >> 2, p[1] - tc2, p[1] + tc2);
-            pn[2] = clip((2 * p[3] + 3 * p[2] + p[1] + p[0] + q[0] + 4) >> 3, p[2] - tc2, p[2] + tc2);
-            qn[0] = clip((p[1] + 2 * p[0] + 2 * q[0] + 2 * q[1] + q[2] + 4) >> 3, q[0] - tc2, q[0] + tc2);
-            qn[1] = clip((p[0] + q[0] + q[1] + q[2] + 2) >> 2, q[1] - tc2, q[1] + tc2);
-            qn[2] = clip((p[0] + q[0] + q[1] + 3 * q[2] + 2 * q[3] + 4) >> 3, q[2] - tc2, q[2] + tc2);
-            mod_p = [filter_p; 4];
-            mod_q = [filter_q; 4];
-            mod_p[3] = false;
-            mod_q[3] = false;
-        } else {
-            let mut delta = (9 * (q[0] - p[0]) - 3 * (q[1] - p[1]) + 8) >> 4;
-            if delta.abs() < tc * 10 {
-                delta = clip(delta, -tc, tc);
-                pn[0] = p[0] + delta;
-                qn[0] = q[0] - delta;
-                mod_p[0] = filter_p;
-                mod_q[0] = filter_q;
-                if de_p {
-                    let dpv = clip((((p[2] + p[0] + 1) >> 1) - p[1] + delta) >> 1, -(tc >> 1), tc >> 1);
-                    pn[1] = p[1] + dpv;
-                    mod_p[1] = filter_p;
-                }
-                if de_q {
-                    let dqv = clip((((q[2] + q[0] + 1) >> 1) - q[1] - delta) >> 1, -(tc >> 1), tc >> 1);
-                    qn[1] = q[1] + dqv;
-                    mod_q[1] = filter_q;
-                }
-            }
-        }
-        scatter(d, w, x, y, vertical, k, pn, qn, mod_p, mod_q, max);
-    }
-}
-
-/// Chroma filtering of one 4 line edge segment (H.265 8.7.2.5.5). `d` is a
-/// chroma plane restricted to this worker's row band and `cx`, `cy` are
-/// relative to that band, in chroma samples.
-#[allow(clippy::too_many_arguments)]
-fn filter_chroma_edge(
-    d: &mut [u16],
-    w: usize,
-    max: i32,
-    cx: usize,
-    cy: usize,
-    vertical: bool,
-    tc: i32,
-    filter_p: bool,
-    filter_q: bool,
-) {
-    let mut lines = [(0i32, 0i32, 0i32, 0i32); 4];
-    for k in 0..4 {
-        lines[k] = if vertical {
-            let row = (cy + k) * w;
-            (
-                d[row + cx - 1] as i32,
-                d[row + cx - 2] as i32,
-                d[row + cx] as i32,
-                d[row + cx + 1] as i32,
-            )
-        } else {
-            let col = cx + k;
-            (
-                d[(cy - 1) * w + col] as i32,
-                d[(cy - 2) * w + col] as i32,
-                d[cy * w + col] as i32,
-                d[(cy + 1) * w + col] as i32,
-            )
+        // Vectors a whole sample or more apart, or other pictures. These are
+        // told apart by their order count, which is what the numbers do.
+        let (p, q) = (&info.motion[p], &info.motion[q]);
+        let far = |a: [i16; 2], b: [i16; 2]| {
+            a[0].abs_diff(b[0]) >= 4 || a[1].abs_diff(b[1]) >= 4
         };
-    }
-    for k in 0..4 {
-        let (p0, p1, q0, q1) = lines[k];
-        let delta = clip((((q0 - p0) * 4) + p1 - q1 + 4) >> 3, -tc, tc);
-        if filter_p {
-            let idx = if vertical { (cy + k) * w + cx - 1 } else { (cy - 1) * w + cx + k };
-            d[idx] = (p0 + delta).clamp(0, max) as u16;
-        }
-        if filter_q {
-            let idx = if vertical { (cy + k) * w + cx } else { cy * w + cx + k };
-            d[idx] = (q0 - delta).clamp(0, max) as u16;
-        }
-    }
-}
-
-/// One edge of the picture that needs filtering.
-struct Edge {
-    c: usize,
-    x: usize,
-    y: usize,
-    beta: i32,
-    tc: i32,
-    filter_p: bool,
-    filter_q: bool,
-}
-
-/// A contiguous group of 8 luma row bands owned by one worker.
-///
-/// Two edge segments of the same pass whose edges lie on different 8 sample
-/// grid points touch disjoint sample rectangles, so a group needs only its
-/// own rows of each plane and no synchronization with the other workers. The
-/// vertical pass must finish before the horizontal pass starts, because the
-/// latter reads the vertically filtered samples; `thread::scope` supplies
-/// that barrier.
-struct Band {
-    first: usize,
-    end: usize,
-    /// Luma rows owned in the vertical pass.
-    luma_v: (usize, usize),
-    /// Chroma rows owned in the vertical pass.
-    chroma_v: (usize, usize),
-    /// Luma rows owned in the horizontal pass.
-    luma_h: (usize, usize),
-    /// Chroma rows owned in the horizontal pass.
-    chroma_h: (usize, usize),
-}
-
-fn apply_edge(
-    e: Edge,
-    vertical: bool,
-    ly: &mut [u16],
-    yw: usize,
-    y0: usize,
-    cu: &mut [u16],
-    cv: &mut [u16],
-    cw: usize,
-    c0: usize,
-    max: i32,
-    sub_w: usize,
-    sub_h: usize,
-) {
-    if e.c == 0 {
-        filter_luma_edge(
-            ly,
-            yw,
-            max,
-            e.x,
-            e.y - y0,
-            vertical,
-            e.beta,
-            e.tc,
-            e.filter_p,
-            e.filter_q,
-        );
-    } else if e.tc > 0 {
-        let d = if e.c == 1 { &mut *cu } else { &mut *cv };
-        filter_chroma_edge(
-            d,
-            cw,
-            max,
-            e.x / sub_w,
-            (e.y / sub_h) - c0,
-            vertical,
-            e.tc,
-            e.filter_p,
-            e.filter_q,
-        );
-    }
-}
-
-/// Partitions the picture into worker groups of 8 luma row bands. A
-/// horizontal edge at luma row `y` reads and writes rows `y-4 .. y+3`, so
-/// band `k` owns rows `8k-4 .. 8k+3` and band `k+1` starts at `8k+4`.
-fn make_bands(height: usize, workers: usize, sub_h: usize) -> Vec<Band> {
-    let n = height.div_ceil(8);
-    let per = n.div_ceil(workers).max(1);
-    let groups = n.div_ceil(per).max(1);
-    let ch = height.div_ceil(sub_h);
-    (0..groups)
-        .map(|g| {
-            let first = g * per;
-            let end = (first + per).min(n);
-            Band {
-                first,
-                end,
-                luma_v: (first * 8, (end * 8).min(height)),
-                chroma_v: (first * 8 / sub_h, (end * 8 / sub_h).min(ch)),
-                luma_h: (
-                    (first * 8).saturating_sub(4),
-                    (end * 8).saturating_sub(4).min(height),
-                ),
-                chroma_h: (
-                    (first * 8).saturating_sub(4) / sub_h,
-                    ((end * 8).saturating_sub(4) / sub_h).min(ch),
-                ),
+        let [p0, p1] = p.pictures();
+        let straight = far(p.mv[0], q.mv[0]) || far(p.mv[1], q.mv[1]);
+        if p.pictures() == q.pictures() {
+            if !straight {
+                return 0;
             }
+            if p0 != p1 {
+                return 1;
+            }
+        } else if [p1, p0] != q.pictures() {
+            return 1;
+        }
+        (far(p.mv[0], q.mv[1]) || far(p.mv[1], q.mv[0])) as u8
+    }
+
+    /// What the filter needs for one segment of an edge, between the cell `q`
+    /// at `(x4, y4)` and the one `back` before it, or `None` when it stays as
+    /// it is.
+    #[inline(always)]
+    fn segment(&self, q: usize, back: usize, (x4, y4): (usize, usize), marks: u8) -> Option<Segment> {
+        if marks == 0 {
+            return None;
+        }
+        let info = self.info;
+        let p = q - back;
+        // The parameters of an edge come from the slice of the coding block
+        // whose left or top edge it is, which is the q side (8.7.2.3).
+        let (x, y) = (4 * x4, 4 * y4);
+        let (owner, slice) = match self.slices {
+            // Most pictures have one slice, and then only tiles can matter.
+            [slice] if self.params.filter_across_tiles => (None, slice),
+            slices => {
+                let owner = info.owner(x, y);
+                (Some(owner), &slices[owner.slice as usize])
+            }
+        };
+        if !slice.deblock {
+            return None;
+        }
+        if let Some(owner) = owner.filter(|_| !(slice.filter_across && self.params.filter_across_tiles)) {
+            let other = if back == 1 { info.owner(x - 1, y) } else { info.owner(x, y - 1) };
+            if (!slice.filter_across && other.slice != owner.slice)
+                || (!self.params.filter_across_tiles && other.tile != owner.tile)
+            {
+                return None;
+            }
+        }
+        let strength = self.strength(q, p, marks);
+        (strength != 0).then(|| Segment {
+            strength,
+            qp: (info.qp[q] as i32 + info.qp[p] as i32 + 1) >> 1,
+            beta_offset: slice.beta_offset,
+            tc_offset: slice.tc_offset,
+            keep: [p, q].map(|i| info.modes[i] & self.params.keep != 0),
         })
-        .collect()
-}
-
-/// Filter parameters of one luma edge.
-fn luma_edge(
-    info: &crate::picture::PicInfo,
-    p: &Params,
-    bs: u8,
-    x: usize,
-    y: usize,
-    vertical: bool,
-    scale: i32,
-) -> Edge {
-    let w4 = info.width4;
-    let qp_at = |x: usize, y: usize| info.qp[(y / 4) * w4 + x / 4] as i32;
-    let byp = |x: usize, y: usize| info.bypass[(y / 4) * w4 + x / 4] != 0;
-    let pcm = |x: usize, y: usize| info.pcm[(y / 4) * w4 + x / 4] != 0;
-    let (px, py) = if vertical { (x - 1, y) } else { (x, y - 1) };
-    let qp = (qp_at(px, py) + qp_at(x, y) + 1) >> 1;
-    let bs = bs as i32;
-    Edge {
-        c: 0,
-        x,
-        y,
-        beta: BETA_TABLE[clip(qp + p.beta_offset, 0, 51) as usize] * scale,
-        tc: TC_TABLE[clip(qp + 2 * (bs - 1) + p.tc_offset, 0, 53) as usize] * scale,
-        filter_p: !byp(px, py) && !(p.pcm_loop_filter_disabled && pcm(px, py)),
-        filter_q: !byp(x, y) && !(p.pcm_loop_filter_disabled && pcm(x, y)),
     }
-}
 
-/// Filter parameters of one chroma edge. Chroma edges are filtered only at
-/// boundary strength 2, with a tc derived from the mapped chroma QP.
-fn chroma_edge(
-    info: &crate::picture::PicInfo,
-    p: &Params,
-    c: usize,
-    x: usize,
-    y: usize,
-    vertical: bool,
-    scale: i32,
-) -> Edge {
-    let w4 = info.width4;
-    let qp_at = |x: usize, y: usize| info.qp[(y / 4) * w4 + x / 4] as i32;
-    let byp = |x: usize, y: usize| info.bypass[(y / 4) * w4 + x / 4] != 0;
-    let pcm = |x: usize, y: usize| info.pcm[(y / 4) * w4 + x / 4] != 0;
-    let (px, py) = if vertical { (x - 1, y) } else { (x, y - 1) };
-    let qp = (qp_at(px, py) + qp_at(x, y) + 1) >> 1;
-    let off = if c == 1 { p.cb_qp_offset } else { p.cr_qp_offset };
-    // H.265 8.7.2.4.3: only 4:2:0 maps qPiC through the chroma QP table.
-    let qpc = if p.chroma_420 {
-        clip(chroma_qp_420(clip(qp + off, 0, 57)), 0, 57)
-    } else {
-        clip(qp + off, 0, 51)
-    };
-    Edge {
-        c,
-        x,
-        y,
-        beta: 0,
-        tc: TC_TABLE[clip(qpc + 2 + p.tc_offset, 0, 53) as usize] * scale,
-        filter_p: !byp(px, py) && !(p.pcm_loop_filter_disabled && pcm(px, py)),
-        filter_q: !byp(x, y) && !(p.pcm_loop_filter_disabled && pcm(x, y)),
-    }
-}
-
-/// Derives and filters every edge owned by one band in one pass.
-///
-/// Workers derive their own edge parameters from the boundary strength maps
-/// instead of receiving a global edge list: a list of nearly a million edges
-/// cost more to build, bucket and walk than to recompute in parallel.
-#[allow(clippy::too_many_arguments)]
-fn filter_band(
-    info: &crate::picture::PicInfo,
-    p: &Params,
-    bs_v: &[u8],
-    bs_h: &[u8],
-    band: &Band,
-    vertical: bool,
-    ly: &mut [u16],
-    yw: usize,
-    y0: usize,
-    cu: &mut [u16],
-    cv: &mut [u16],
-    cw: usize,
-    c0: usize,
-    max: i32,
-    scale: i32,
-    only_comp: Option<usize>,
-) {
-    let w4 = info.width4;
-    let h4 = info.height4;
-    let (sub_w, sub_h) = (p.sub_w, p.sub_h);
-    let chroma_x_step = 2 * sub_w;
-    let chroma_y_step = 2 * sub_h;
-    let tr = trace();
-    for y4 in (band.first * 2)..(band.end * 2).min(h4) {
-        let y = y4 * 4;
-        for x4 in 0..w4 {
-            let x = x4 * 4;
-            let i = y4 * w4 + x4;
-            let bs = if vertical { bs_v[i] } else { bs_h[i] };
-            let luma_eligible = if vertical {
-                x4 > 0 && x4 % 2 == 0
-            } else {
-                y4 > 0 && y4 % 2 == 0
-            };
-            if luma_eligible && bs > 0 && only_comp.map_or(true, |o| o == 0) {
-                let e = luma_edge(info, p, bs, x, y, vertical, scale);
-                if tr {
-                    eprintln!(
-                        "EDGE {} {} {} bS {} beta {} tc {}",
-                        if vertical { 'V' } else { 'H' }, x, y, bs, e.beta, e.tc
-                    );
-                }
-                apply_edge(e, vertical, ly, yw, y0, cu, cv, cw, c0, max, sub_w, sub_h);
+    /// Filters the edges of the rows of cells `cells` in one direction.
+    /// `only` limits the filter to one component.
+    fn edges<T: Sample>(
+        &self,
+        planes: &mut [Strip<T>; 3],
+        cells: std::ops::Range<usize>,
+        vertical: bool,
+        only: Option<usize>,
+    ) {
+        let info = self.info;
+        let w4 = info.width4;
+        let luma = only.map_or(true, |c| c == 0);
+        let chroma: &[usize] = match only {
+            None if planes[1].width() != 0 => &[1, 2],
+            Some(1) => &[1],
+            Some(2) => &[2],
+            _ => &[],
+        };
+        // Luma edges lie on a grid of 8 samples, and chroma edges on a grid of
+        // 8 samples of their component. The cells along an edge go in pairs.
+        let (back, shift, next) = if vertical { (1, 0, w4) } else { (w4, 2, 1) };
+        let mask = EDGE_TU | EDGE_PU;
+        // The marks of eight cells in one number. Of a row that ends before,
+        // the rest is zero.
+        let eight = |row: &[u8]| match row.try_into() {
+            Ok(whole) => u64::from_le_bytes(whole),
+            Err(_) => {
+                let mut whole = [0; 8];
+                whole[..row.len()].copy_from_slice(row);
+                u64::from_le_bytes(whole)
             }
-            // Chroma edges sit on an 8 sample grid of the component itself, so
-            // their luma spacing is 8 * sub_w horizontally and 8 * sub_h
-            // vertically; each filtered segment covers 4x4 chroma samples.
-            let chroma_eligible = if vertical {
-                y4 % sub_h == 0 && x4 > 0 && x4 % chroma_x_step == 0
-            } else {
-                y4 > 0 && y4 % chroma_y_step == 0 && x4 % sub_w == 0
-            };
-            if chroma_eligible && bs == 2 {
-                for c in 1..3 {
-                    if !only_comp.map_or(true, |o| o == c) {
+        };
+        let end = cells.end;
+        for y4 in cells.step_by(2) {
+            if !vertical && y4 == 0 {
+                continue;
+            }
+            let row = info.index(0, y4 * 4);
+            let marks = &info.edges[row..][..w4];
+            // The other cells of the pairs, if they are in another row.
+            let others = if vertical && y4 + 1 < end { &info.edges[row + w4..][..w4] } else { marks };
+            for x8 in (0..w4).step_by(8) {
+                let part = x8..(x8 + 8).min(w4);
+                // Most cells have no edge. What is left of this has two bits
+                // for each pair that has one, at the first of its cells.
+                let mut pairs = eight(&marks[part.clone()]) >> shift;
+                pairs |= if vertical { eight(&others[part]) } else { pairs >> 8 };
+                pairs &= 0x0003_0003_0003_0003;
+                if vertical && x8 == 0 {
+                    pairs &= !3;
+                }
+                while pairs != 0 {
+                    let at = pairs.trailing_zeros() as usize / 16;
+                    pairs &= !(3 << (16 * at));
+                    let x4 = x8 + 2 * at;
+                    let q = row + x4;
+                    // The second one is missing at the end of some pictures.
+                    let (second, there) = if vertical {
+                        ((x4, y4 + 1), y4 + 1 < end)
+                    } else {
+                        ((x4 + 1, y4), x4 + 1 < w4)
+                    };
+                    let marks = |q: usize| info.edges[q] >> shift & mask;
+                    let segments = [
+                        self.segment(q, back, (x4, y4), marks(q)),
+                        if there { self.segment(q + next, back, second, marks(q + next)) } else { None },
+                    ];
+                    if segments.iter().all(Option::is_none) {
                         continue;
                     }
-                    let e = chroma_edge(info, p, c, x, y, vertical, scale);
-                    if tr {
-                        eprintln!(
-                            "CHROMA c{} {} {} tc {}",
-                            c,
-                            if vertical { 'V' } else { 'H' },
-                            x,
-                            e.tc
-                        );
+                    if luma {
+                        self.luma(&mut planes[0], (x4 * 4, y4 * 4), vertical, &segments);
                     }
-                    apply_edge(e, vertical, ly, yw, y0, cu, cv, cw, c0, max, sub_w, sub_h);
+                    for &c in chroma {
+                        self.chroma(&mut planes[c], c, (x4, y4), vertical, &segments);
+                    }
                 }
+            }
+        }
+    }
+
+    /// Filters a pair of segments of a luma edge from `(x, y)` on.
+    #[inline]
+    fn luma<T: Sample>(
+        &self,
+        plane: &mut Strip<T>,
+        (x, y): (usize, usize),
+        vertical: bool,
+        segments: &[Option<Segment>; 2],
+    ) {
+        let depth = self.params.bit_depth[0];
+        let scale = 1 << (depth - 8);
+        let limits = segments.map(|segment| {
+            let Some(s) = segment else {
+                return Limits::NONE;
+            };
+            let beta = BETA_TABLE[(s.qp + s.beta_offset).clamp(0, 51) as usize] * scale;
+            let index = s.qp + 2 * (s.strength as i32 - 1) + s.tc_offset;
+            let tc = TC_TABLE[index.clamp(0, 53) as usize] * scale;
+            Limits { beta: beta as i16, tc: tc as i16, keep: s.keep }
+        });
+        if limits[0].beta | limits[1].beta != 0 {
+            pair::<T, 8>(plane, x, y, vertical, |s| luma_lines(s, &limits, depth));
+        }
+    }
+
+    /// Filters the segments of a chroma edge that begin at a pair of cells. A
+    /// segment covers four samples of the component, and has the strength of
+    /// the cell at its start (8.7.2.5).
+    #[inline]
+    fn chroma<T: Sample>(
+        &self,
+        plane: &mut Strip<T>,
+        c: usize,
+        (x4, y4): (usize, usize),
+        vertical: bool,
+        segments: &[Option<Segment>; 2],
+    ) {
+        let params = self.params;
+        // Across the edge only every second one counts with subsampling, and
+        // along it every second cell starts a segment.
+        let (across, along) = if vertical {
+            (x4 % (2 * params.sub_w), params.sub_h)
+        } else {
+            (y4 % (2 * params.sub_h), params.sub_w)
+        };
+        if across != 0 || !segments.iter().flatten().any(|s| s.strength == 2) {
+            return;
+        }
+        let depth = params.bit_depth[1];
+        let offset = if c == 1 { params.cb_qp_offset } else { params.cr_qp_offset };
+        let limits = |segment: &Option<Segment>| {
+            let Some(s) = segment.as_ref().filter(|s| s.strength == 2) else {
+                return Limits::NONE;
+            };
+            // Only 4:2:0 maps qPiC through the chroma QP table.
+            let qpc = if params.chroma_420 {
+                chroma_qp_420(s.qp + offset)
+            } else {
+                (s.qp + offset).min(51)
+            };
+            let tc = TC_TABLE[(qpc + 2 + s.tc_offset).clamp(0, 53) as usize] << (depth - 8);
+            Limits { beta: 0, tc: tc as i16, keep: s.keep }
+        };
+        let (x, y) = (x4 * 4 / params.sub_w, y4 * 4 / params.sub_h);
+        let limits = match along {
+            1 => [limits(&segments[0]), limits(&segments[1])],
+            // The pair is one segment.
+            _ => [limits(&segments[0]), Limits::NONE],
+        };
+        if limits[0].tc | limits[1].tc != 0 {
+            pair::<T, 4>(plane, x, y, vertical, |s| chroma_lines(s, &limits, depth));
+        }
+    }
+
+    /// Filters all edges that belong to the rows of cells `cells`, which are
+    /// those of one coding tree block row. The rows have to be decoded, and
+    /// the ones above them filtered.
+    pub fn filter<T: Sample>(
+        &self,
+        planes: &mut [Strip<T>; 3],
+        cells: std::ops::Range<usize>,
+        only: Option<usize>,
+    ) {
+        self.edges(planes, cells.clone(), true, only);
+        self.edges(planes, cells, false, only);
+    }
+}
+
+/// One segment of an edge that may change.
+#[derive(Clone, Copy)]
+struct Segment {
+    strength: u8,
+    qp: i32,
+    beta_offset: i32,
+    tc_offset: i32,
+    /// The sides, p and q, that must not change.
+    keep: [bool; 2],
+}
+
+/// How far the filter goes in one segment (8.7.2.5.3).
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    beta: i16,
+    tc: i16,
+    keep: [bool; 2],
+}
+
+impl Limits {
+    /// For a segment that stays as it is.
+    const NONE: Limits = Limits { beta: 0, tc: 0, keep: [false; 2] };
+}
+
+/// Filters eight lines across an edge at `(x, y)`: `f` gets the `N` samples of
+/// each line, half of them on each side, in vectors by their distance to the
+/// edge, and gives back the new ones, or `None` if nothing changes. Four lines
+/// at the end of a picture are followed by copies of the last one.
+#[inline(always)]
+fn pair<T: Sample, const N: usize>(
+    plane: &mut Strip<T>,
+    x: usize,
+    y: usize,
+    vertical: bool,
+    f: impl FnOnce([I16x8; N]) -> Option<[I16x8; N]>,
+) {
+    let w = plane.width();
+    let zero = I16x8::splat(0);
+    if vertical {
+        // Always eight samples across, for the transposition.
+        let at = plane.at(x, y) - 4;
+        let block = &mut plane.data_mut()[at..];
+        let lines = if 7 * w + 8 <= block.len() { 8 } else { 4 };
+        let row = |i: usize| &block[i.min(lines - 1) * w..][..8];
+        let rows = std::array::from_fn(|i| T::load(row(i).try_into().expect("eight samples")));
+        let mut columns = I16x8::transpose8(rows);
+        let first = 4 - N / 2;
+        let Some(new) = f(std::array::from_fn(|k| columns[first + k])) else {
+            return;
+        };
+        columns[first..first + N].copy_from_slice(&new);
+        for (i, v) in I16x8::transpose8(columns).into_iter().take(lines).enumerate() {
+            let to = &mut block[i * w..][..8];
+            T::store(v, to.try_into().expect("eight samples"));
+        }
+    } else {
+        let at = plane.at(x, y - N / 2);
+        let n = (w - x).min(8);
+        let block = &mut plane.data_mut()[at..];
+        let mut old = [zero; N];
+        for (k, v) in old.iter_mut().enumerate() {
+            let from = &block[k * w..][..n];
+            *v = match from.try_into() {
+                Ok(whole) => T::load(whole),
+                Err(_) => T::load(&std::array::from_fn(|i| from[i.min(n - 1)])),
+            };
+        }
+        let Some(new) = f(old) else {
+            return;
+        };
+        for (k, v) in new.into_iter().enumerate() {
+            let to = &mut block[k * w..][..n];
+            if let Ok(whole) = (&mut *to).try_into() {
+                T::store(v, whole);
+            } else {
+                let mut whole = [T::default(); 8];
+                T::store(v, &mut whole);
+                to.copy_from_slice(&whole[..n]);
             }
         }
     }
 }
 
-/// Runs one pass over all band groups. Each worker gets disjoint row slices
-/// of the three planes; `thread::scope` joins every worker before returning,
-/// which is the barrier between the vertical and horizontal passes.
-fn apply_band_pass(
-    pic: &mut Picture,
-    p: &Params,
-    bs_v: &[u8],
-    bs_h: &[u8],
-    bands: &[Band],
-    vertical: bool,
-    max: i32,
-    scale: i32,
-) {
-    let yw = pic.y.width;
-    let cw = pic.u.width;
-    let luma_ranges: Vec<_> = bands
-        .iter()
-        .map(|b| if vertical { b.luma_v } else { b.luma_h })
-        .collect();
-    let chroma_ranges: Vec<_> = bands
-        .iter()
-        .map(|b| if vertical { b.chroma_v } else { b.chroma_h })
-        .collect();
-    let y_chunks = split_rows(&mut pic.y.data, yw, &luma_ranges);
-    let u_chunks = split_rows(&mut pic.u.data, cw, &chroma_ranges);
-    let v_chunks = split_rows(&mut pic.v.data, cw, &chroma_ranges);
-    let info = &pic.info;
-    std::thread::scope(|scope| {
-        for (((band, ly), cu), cv) in bands.iter().zip(y_chunks).zip(u_chunks).zip(v_chunks) {
-            scope.spawn(move || {
-                let (y0, c0) = if vertical {
-                    (band.luma_v.0, band.chroma_v.0)
-                } else {
-                    (band.luma_h.0, band.chroma_h.0)
-                };
-                filter_band(
-                    info, p, bs_v, bs_h, band, vertical, ly, yw, y0, cu, cv, cw, c0, max, scale,
-                    None,
-                );
-            });
-        }
-    });
+/// The value of each of two segments in its four lanes.
+#[inline(always)]
+fn by_segment(limits: &[Limits; 2], f: impl Fn(&Limits) -> i16) -> I16x8 {
+    I16x8::halves(f(&limits[0]), f(&limits[1]))
 }
 
-/// Applies the deblocking filter to a decoded picture (H.265 8.7.2).
-pub fn filter(pic: &mut Picture, p: &Params) {
-    if trace() {
-        eprintln!("PIC {}", pic.poc);
+/// Filters two segments of a luma edge (8.7.2.5.3, 8.7.2.5.6, 8.7.2.5.7).
+#[inline(always)]
+fn luma_lines(s: [I16x8; 8], limits: &[Limits; 2], depth: u32) -> Option<[I16x8; 8]> {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+    let beta = by_segment(limits, |l| l.beta);
+    let tc = by_segment(limits, |l| l.tc);
+    // The decisions are made on the first and the last line of a segment,
+    // which are the first lane and, reversed, the last one of each half.
+    let both = |v: I16x8| v.add(v.reverse_halves()).first_of_halves();
+    let bend = |a: I16x8, b: I16x8, c: I16x8| a.add(c).abs_diff(b.add(b));
+    let (dp, dq) = (bend(p2, p1, p0), bend(q2, q1, q0));
+    let (smooth_p, smooth_q) = (both(dp), both(dq));
+    let on = smooth_p.add(smooth_q).less(beta);
+    if on.is_zero() {
+        return None;
     }
-    let (bs_v, bs_h) = boundary_strengths(pic, &pic.info, p);
-    let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
-    let max = (1i32 << pic.bit_depth) - 1;
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(16);
-    // Thread creation costs more than the filter on a small picture.
-    if workers <= 1 || pic.width * pic.height < 1_000_000 {
-        let band = Band {
-            first: 0,
-            end: pic.info.height4.div_ceil(2),
-            luma_v: (0, pic.height),
-            chroma_v: (0, pic.u.height),
-            luma_h: (0, pic.height),
-            chroma_h: (0, pic.u.height),
+    let d = dp.add(dq);
+    let flat = p3.abs_diff(p0).add(q0.abs_diff(q3)).less(beta.shr::<3>());
+    let (tc2, tc5) = (tc.add(tc), tc.add(tc).add(tc.add(tc)).add(tc));
+    let near = p0.abs_diff(q0).less(tc5.add(I16x8::splat(1)).shr::<1>());
+    let strong = d.add(d).less(beta.shr::<2>()).and(flat).and(near);
+    let strong = strong.and(strong.reverse_halves()).first_of_halves().and(on);
+
+    let two = I16x8::splat(2);
+    let zero = I16x8::splat(0);
+    let clip = |v: I16x8, limit: I16x8| v.max(zero.sub(limit)).min(limit);
+    let mut out = s;
+    if !on.without(strong).is_zero() {
+        // delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4
+        let (step, outer) = (q0.sub(p0), q1.sub(p1));
+        let three = |v: I16x8| v.add(v).add(v);
+        let third = three(step).sub(outer);
+        let delta = if depth < 12 {
+            three(third).add(I16x8::splat(8)).shr::<4>()
+        } else {
+            // Three times this may not fit, so 16ths and the rest apart.
+            let rest = third.and(I16x8::splat(15));
+            three(third.shr::<4>()).add(three(rest).add(I16x8::splat(8)).shr::<4>())
         };
-        let info = &pic.info;
-        let (yw, cw) = (pic.y.width, pic.u.width);
-        let (ly, cu, cv) = (&mut pic.y.data, &mut pic.u.data, &mut pic.v.data);
-        filter_band(info, p, &bs_v, &bs_h, &band, true, ly, yw, 0, cu, cv, cw, 0, max, scale, None);
-        filter_band(info, p, &bs_v, &bs_h, &band, false, ly, yw, 0, cu, cv, cw, 0, max, scale, None);
-        return;
+        // Lines that differ this much show an edge of the picture itself.
+        let on = on.and(delta.abs_diff(zero).less(tc5.add(tc5)));
+        let delta = clip(delta, tc);
+        let half = tc.shr::<1>();
+        let side = beta.add(beta.shr::<1>()).shr::<3>();
+        let inner = |p2: I16x8, p1: I16x8, p0: I16x8, delta: I16x8| {
+            let middle = p2.add(p0).add(I16x8::splat(1)).shr::<1>();
+            clip(middle.sub(p1).add(delta).shr::<1>(), half)
+        };
+        let dp = inner(p2, p1, p0, delta).and(on).and(smooth_p.less(side));
+        let dq = inner(q2, q1, q0, zero.sub(delta)).and(on).and(smooth_q.less(side));
+        let delta = delta.and(on);
+        out[2] = p1.add(dp);
+        out[3] = p0.add(delta);
+        out[4] = q0.sub(delta);
+        out[5] = q1.add(dq);
     }
-    let bands = make_bands(pic.height, workers, p.sub_h);
-    apply_band_pass(pic, p, &bs_v, &bs_h, &bands, true, max, scale);
-    apply_band_pass(pic, p, &bs_v, &bs_h, &bands, false, max, scale);
+    if !strong.is_zero() {
+        let sum = p1.add(p0).add(q0);
+        let sum_q = p0.add(q0).add(q1);
+        let new = |old: I16x8, v: I16x8| old.add(clip(v.sub(old), tc2));
+        let four = I16x8::splat(4);
+        // Each is the rounded mean that 8.7.2.5.7 has, from shared parts.
+        out[3] = strong.select(new(p0, sum.add(sum).add(p2).add(q1).add(four).shr::<3>()), out[3]);
+        out[2] = strong.select(new(p1, sum.add(p2).add(two).shr::<2>()), out[2]);
+        let far = p3.add(p2).add(p3).add(p2).add(p2);
+        out[1] = strong.select(new(p2, far.add(sum).add(four).shr::<3>()), out[1]);
+        out[4] = strong.select(new(q0, sum_q.add(sum_q).add(q2).add(p1).add(four).shr::<3>()), out[4]);
+        out[5] = strong.select(new(q1, sum_q.add(q2).add(two).shr::<2>()), out[5]);
+        let far = q3.add(q2).add(q3).add(q2).add(q2);
+        out[6] = strong.select(new(q2, far.add(sum_q).add(four).shr::<3>()), out[6]);
+    }
+    Some(finish(s, out, limits, depth))
 }
 
-/// Deblocks one colour plane of a separate-plane picture against that
-/// plane's own PicInfo (its TU partitioning, modes and QP).  Single
-/// threaded: separate-plane pictures are rare and correctness of the
-/// per-plane boundary strengths matters more than the threading here.
-pub fn filter_plane(pic: &mut Picture, p: &Params, c: usize, info: &crate::picture::PicInfo) {
-    let (bs_v, bs_h) = boundary_strengths(pic, info, p);
-    let scale = 1i32 << (pic.bit_depth.saturating_sub(8));
-    let max = (1i32 << pic.bit_depth) - 1;
-    let band = Band {
-        first: 0,
-        end: info.height4.div_ceil(2),
-        luma_v: (0, pic.height),
-        chroma_v: (0, pic.u.height),
-        luma_h: (0, pic.height),
-        chroma_h: (0, pic.u.height),
-    };
-    let (yw, cw) = (pic.y.width, pic.u.width);
-    let (ly, cu, cv) = (&mut pic.y.data, &mut pic.u.data, &mut pic.v.data);
-    filter_band(
-        info, p, &bs_v, &bs_h, &band, true, ly, yw, 0, cu, cv, cw, 0, max, scale,
-        Some(c),
-    );
-    filter_band(
-        info, p, &bs_v, &bs_h, &band, false, ly, yw, 0, cu, cv, cw, 0, max, scale,
-        Some(c),
-    );
+/// Filters two segments of a chroma edge (8.7.2.5.8).
+#[inline(always)]
+fn chroma_lines(s: [I16x8; 4], limits: &[Limits; 2], depth: u32) -> Option<[I16x8; 4]> {
+    let [p1, p0, q0, q1] = s;
+    let tc = by_segment(limits, |l| l.tc);
+    let step = q0.sub(p0);
+    let step = step.add(step);
+    let delta = step.add(step).add(p1).sub(q1).add(I16x8::splat(4)).shr::<3>();
+    let delta = delta.max(I16x8::splat(0).sub(tc)).min(tc);
+    Some(finish(s, [p1, p0.add(delta), q0.sub(delta), q1], limits, depth))
+}
+
+/// Clamps new samples to their range, and puts back the sides that must not
+/// change.
+#[inline(always)]
+fn finish<const N: usize>(
+    old: [I16x8; N],
+    mut new: [I16x8; N],
+    limits: &[Limits; 2],
+    depth: u32,
+) -> [I16x8; N] {
+    let max = ((1u32 << depth) - 1) as i16;
+    for v in &mut new[1..N - 1] {
+        *v = v.clamp(0, max);
+    }
+    for side in 0..2 {
+        if limits.iter().any(|l| l.keep[side]) {
+            let keep = by_segment(limits, |l| -(l.keep[side] as i16));
+            for k in side * N / 2..(side + 1) * N / 2 {
+                new[k] = keep.select(old[k], new[k]);
+            }
+        }
+    }
+    new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One line of a luma segment (8.7.2.5.6, 8.7.2.5.7) after its decisions.
+    fn line(s: [i32; 8], strong: bool, inner: [bool; 2], tc: i32) -> [i32; 8] {
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+        if strong {
+            let near = |v: i32, sum: i32| v + (sum - v).clamp(-2 * tc, 2 * tc);
+            return [
+                p3,
+                near(p2, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3),
+                near(p1, (p2 + p1 + p0 + q0 + 2) >> 2),
+                near(p0, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3),
+                near(q0, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3),
+                near(q1, (p0 + q0 + q1 + q2 + 2) >> 2),
+                near(q2, (p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3),
+                q3,
+            ];
+        }
+        let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+        if delta.abs() >= tc * 10 {
+            return s;
+        }
+        let delta = delta.clamp(-tc, tc);
+        let half = tc >> 1;
+        let dp = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-half, half);
+        let dq = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-half, half);
+        [
+            p3,
+            p2,
+            p1 + dp * inner[0] as i32,
+            p0 + delta,
+            q0 - delta,
+            q1 + dq * inner[1] as i32,
+            q2,
+            q3,
+        ]
+    }
+
+    /// Four lines of a luma edge as 8.7.2.5.3 has them.
+    fn luma_segment(lines: [[i32; 8]; 4], limits: Limits, max: i32) -> [[i32; 8]; 4] {
+        let (beta, tc) = (limits.beta as i32, limits.tc as i32);
+        let bend = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
+        let ends = [lines[0], lines[3]];
+        let dp = ends.map(|l| bend(l[1], l[2], l[3]));
+        let dq = ends.map(|l| bend(l[6], l[5], l[4]));
+        if dp[0] + dq[0] + dp[1] + dq[1] >= beta {
+            return lines;
+        }
+        let strong = (0..2).all(|n| {
+            let l = &ends[n];
+            2 * (dp[n] + dq[n]) < beta >> 2
+                && (l[0] - l[3]).abs() + (l[4] - l[7]).abs() < beta >> 3
+                && (l[3] - l[4]).abs() < (5 * tc + 1) >> 1
+        });
+        let side = (beta + (beta >> 1)) >> 3;
+        let inner = [dp[0] + dp[1] < side, dq[0] + dq[1] < side];
+        lines.map(|old| {
+            let mut new = line(old, strong, inner, tc).map(|v| v.clamp(0, max));
+            for side in 0..2 {
+                if limits.keep[side] {
+                    new[4 * side..][..4].copy_from_slice(&old[4 * side..][..4]);
+                }
+            }
+            new
+        })
+    }
+
+    fn chroma_line([p1, p0, q0, q1]: [i32; 4], limits: Limits, max: i32) -> [i32; 4] {
+        let tc = limits.tc as i32;
+        let delta = (((q0 - p0) * 4 + p1 - q1 + 4) >> 3).clamp(-tc, tc);
+        let new = [(p0 + delta).clamp(0, max), (q0 - delta).clamp(0, max)];
+        [p1, if limits.keep[0] { p0 } else { new[0] }, if limits.keep[1] { q0 } else { new[1] }, q1]
+    }
+
+    /// Eight lines across an edge in the middle of a plane, in both directions,
+    /// for steps and noise that lead to all decisions.
+    #[test]
+    fn edges_match_the_definition() {
+        let mut seed = 5u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) % n) as i32
+        };
+        let mut seen = [0; 2];
+        for round in 0..12_000 {
+            let depth = [8, 10, 12][round % 3];
+            let (max, scale) = ((1 << depth) - 1, 1 << (depth - 8));
+            let base = [0, 128 * scale, max][next(3) as usize];
+            let (step, noise) = ((next(80) - 40) * scale, 1 + next(6) * scale);
+            let mut samples = vec![0u16; 16 * 16];
+            for (i, v) in samples.iter_mut().enumerate() {
+                let side = if i % 16 < 8 { 0 } else { step };
+                *v = (base + side + next(noise as u32)).clamp(0, max) as u16;
+            }
+            let limits = [0; 2].map(|_| Limits {
+                beta: (next(65) * scale) as i16,
+                tc: (next(25) * scale) as i16,
+                keep: [next(8) == 0, next(8) == 0],
+            });
+            let old: [[i32; 16]; 8] =
+                std::array::from_fn(|y| std::array::from_fn(|x| samples[(y + 4) * 16 + x] as i32));
+            let across = |y: usize| -> [i32; 8] { old[y][4..12].try_into().unwrap() };
+            let mut luma = old;
+            for half in 0..2 {
+                let lines = std::array::from_fn(|i| across(4 * half + i));
+                let new = luma_segment(lines, limits[half], max);
+                seen[(new != lines) as usize] += 1;
+                for i in 0..4 {
+                    luma[4 * half + i][4..12].copy_from_slice(&new[i]);
+                }
+            }
+            let mut chroma = old;
+            for (y, row) in chroma.iter_mut().enumerate() {
+                let new = chroma_line(row[6..10].try_into().unwrap(), limits[y / 4], max);
+                row[6..10].copy_from_slice(&new);
+            }
+            for vertical in [true, false] {
+                let turned: Vec<u16> = (0..256)
+                    .map(|i| if vertical { samples[i] } else { samples[i % 16 * 16 + i / 16] })
+                    .collect();
+                let (x, y) = if vertical { (8, 4) } else { (4, 8) };
+                for (want, is_luma) in [(&luma, true), (&chroma, false)] {
+                    let mut got = turned.clone();
+                    let mut plane = Strip::new(&mut got, 16, 16);
+                    if is_luma {
+                        pair::<_, 8>(&mut plane, x, y, vertical, |s| luma_lines(s, &limits, depth));
+                    } else {
+                        pair::<_, 4>(&mut plane, x, y, vertical, |s| chroma_lines(s, &limits, depth));
+                    }
+                    for i in 0..256 {
+                        let (line, at) = if vertical { (i / 16, i % 16) } else { (i % 16, i / 16) };
+                        let want = match line {
+                            4..=11 => want[line - 4][at],
+                            _ => turned[i] as i32,
+                        };
+                        let place = (round, vertical, is_luma, line, at);
+                        assert_eq!(got[i] as i32, want, "{place:?} {limits:?}");
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 3000), "{seen:?}");
+    }
 }

@@ -15,12 +15,15 @@
 //!   the end, matching gapless playback.
 //! * Matroska block `discardable` only means "not needed as a reference"; the
 //!   block is still decoded and displayed.
+//!
+//! Video decodes on several threads. A picture that cannot be decoded is left
+//! out, and playback goes on; [`Player::lost_pictures`] counts them.
 
 mod container;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
-use oc_media::{Chroma, Codec, Decoder, Frame};
+use oc_media::{default_threads, Chroma, Codec, Decoder, Frame, Plane, Samples};
 
 pub use container::{AudioCodecKind, AudioPlan, Container, Opened, VideoPlan, VideoSample};
 
@@ -141,7 +144,9 @@ impl VideoFrame {
     /// Tightly packed planar YUV in the codec's own bit depth: one byte per
     /// sample at 8 bits, little-endian u16 above that.
     pub fn to_planar(&self) -> Vec<u8> {
-        planar_bytes(&self.frame)
+        let mut out = Vec::new();
+        self.frame.write_planar(&mut out);
+        out
     }
 
     /// NV12 (8-bit 4:2:0 semi-planar) for a renderer surface.
@@ -159,7 +164,7 @@ impl VideoFrame {
     pub fn to_rgba(&self) -> Vec<u8> {
         let rgba = to_rgba(&self.frame);
         rotate_rgba_cw(
-            &rgba,
+            rgba,
             self.frame.info.width,
             self.frame.info.height,
             self.rotation,
@@ -171,14 +176,14 @@ impl VideoFrame {
 /// Rotate packed RGBA clockwise by a multiple of 90 degrees, returning
 /// `(width, height, pixels)` in the new orientation.
 fn rotate_rgba_cw(
-    src: &[u8],
+    src: Vec<u8>,
     width: usize,
     height: usize,
     rotation: u16,
 ) -> (usize, usize, Vec<u8>) {
     let pixels = width * height;
     if src.len() < pixels * 4 {
-        return (width, height, src.to_vec());
+        return (width, height, src);
     }
     match rotation % 360 {
         90 => {
@@ -216,7 +221,7 @@ fn rotate_rgba_cw(
             }
             (dw, dh, out)
         }
-        _ => (width, height, src.to_vec()),
+        _ => (width, height, src),
     }
 }
 
@@ -246,43 +251,6 @@ impl AudioChunk {
     }
 }
 
-/// Tightly packed planar YUV of one frame.
-pub fn planar_bytes(frame: &Frame) -> Vec<u8> {
-    let (subx, suby) = frame.info.chroma.subsampling();
-    let shift_x = subx.trailing_zeros() as usize;
-    let shift_y = suby.trailing_zeros() as usize;
-    let dims = [
-        (frame.info.width, frame.info.height),
-        (
-            (frame.info.width + (1 << shift_x) - 1) >> shift_x,
-            (frame.info.height + (1 << shift_y) - 1) >> shift_y,
-        ),
-        (
-            (frame.info.width + (1 << shift_x) - 1) >> shift_x,
-            (frame.info.height + (1 << shift_y) - 1) >> shift_y,
-        ),
-    ];
-    let mut out = Vec::new();
-    for (component, plane) in [Some(&frame.y), frame.u.as_ref(), frame.v.as_ref()]
-        .into_iter()
-        .enumerate()
-    {
-        let Some(plane) = plane else { continue };
-        let (pw, ph) = dims[component];
-        for row in 0..ph.min(plane.height) {
-            let line = &plane.row(row)[..pw.min(plane.stride)];
-            if frame.info.bit_depth <= 8 {
-                out.extend(line.iter().map(|&v| v as u8));
-            } else {
-                for &v in line {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Convert one decoded frame to packed 8-bit RGBA using BT.601 limited range.
 ///
 /// Integer fixed-point arithmetic: each chroma sample is expanded once per
@@ -299,71 +267,89 @@ pub fn to_rgba(frame: &Frame) -> Vec<u8> {
     if width == 0 || height == 0 {
         return out;
     }
-    // 8.8 fixed-point BT.601 limited-range coefficients:
-    // Y' = (y - 16) * 255/219, Cb/Cr = (c - 128) * 255/224,
-    // R = Y' + 1.402 Cr, G = Y' - 0.344136 Cb - 0.714136 Cr, B = Y' + 1.772 Cb.
-    const Y_COEF: i32 = 298; // (255/219) * 256
-    const C_COEF: i32 = 291; // (255/224) * 256
-    const R_CR: i32 = 359; // 1.402 * 256
-    const G_CB: i32 = 88; // 0.344136 * 256
-    const G_CR: i32 = 183; // 0.714136 * 256
-    const B_CB: i32 = 454; // 1.772 * 256
-
-    fn chroma_row(plane: Option<&oc_media::Plane>, row: usize) -> Option<&[u16]> {
-        let plane = plane?;
-        if plane.stride == 0 || plane.height == 0 {
-            return None;
-        }
-        let row = row.min(plane.height - 1);
-        let start = row * plane.stride;
-        plane.data.get(start..start + plane.stride)
-    }
-    let ydata = &frame.y.data;
-    let ystride = frame.y.stride;
-    let mut index = 0usize;
-    let step = 1usize << shift_x;
-    for y in 0..height {
-        let ystart = y * ystride;
-        let yrow = match ydata.get(ystart..ystart + width) {
-            Some(row) => row,
-            None => continue,
-        };
-        let crow = y >> shift_y;
-        let urow = chroma_row(frame.u.as_ref(), crow);
-        let vrow = chroma_row(frame.v.as_ref(), crow);
-        let mut x = 0usize;
-        while x < width {
-            let cx = x >> shift_x;
-            let cb = match urow {
-                Some(r) if !r.is_empty() => {
-                    let v = r.get(cx).or_else(|| r.last()).copied().unwrap_or(128 << shift) as u32;
-                    ((v >> shift).min(255) as i32 - 128) * C_COEF
-                }
-                _ => 0,
-            };
-            let cr = match vrow {
-                Some(r) if !r.is_empty() => {
-                    let v = r.get(cx).or_else(|| r.last()).copied().unwrap_or(128 << shift) as u32;
-                    ((v >> shift).min(255) as i32 - 128) * C_COEF
-                }
-                _ => 0,
-            };
-            let cr_term = (cr * R_CR + 128) >> 8;
-            let g_sub = ((cb * G_CB + 128) >> 8) + ((cr * G_CR + 128) >> 8);
-            let cb_term = (cb * B_CB + 128) >> 8;
-            let end = (x + step).min(width);
-            for &yv in &yrow[x..end] {
-                let l = ((yv >> shift).min(255) as i32 - 16) * Y_COEF;
-                out[index] = ((l + cr_term + 128) >> 8).clamp(0, 255) as u8;
-                out[index + 1] = ((l - g_sub + 128) >> 8).clamp(0, 255) as u8;
-                out[index + 2] = ((l + cb_term + 128) >> 8).clamp(0, 255) as u8;
-                out[index + 3] = 255;
-                index += 4;
+    let mut shades = vec![[0i32; 3]; width];
+    let mut shaded = None;
+    for (y, line) in out
+        .chunks_exact_mut(width * 4)
+        .take(frame.y.height())
+        .enumerate()
+    {
+        // Rows with the same chroma follow each other.
+        let row = y >> shift_y;
+        if shaded != Some(row) {
+            shaded = Some(row);
+            match (chroma_row(&frame.u, row), chroma_row(&frame.v, row)) {
+                (Samples::Bytes(u), Samples::Bytes(v)) => shade(u, v, shift, shift_x, &mut shades),
+                (Samples::Words(u), Samples::Words(v)) => shade(u, v, shift, shift_x, &mut shades),
+                // Both planes are of one kind.
+                _ => {}
             }
-            x = end;
+        }
+        match frame.y.row(y) {
+            Samples::Bytes(luma) => rgba_row(luma, &shades, shift, line),
+            Samples::Words(luma) => rgba_row(luma, &shades, shift, line),
         }
     }
     out
+}
+
+/// A row of chroma, the last one again if there are too few.
+fn chroma_row(plane: &Option<Plane>, y: usize) -> Samples<'_> {
+    match plane {
+        Some(plane) if plane.height() > 0 => plane.row(y.min(plane.height() - 1)),
+        _ => Samples::Bytes(&[]),
+    }
+}
+
+// 8.8 fixed-point BT.601 limited-range coefficients:
+// Y' = (y - 16) * 255/219, Cb/Cr = (c - 128) * 255/224,
+// R = Y' + 1.402 Cr, G = Y' - 0.344136 Cb - 0.714136 Cr, B = Y' + 1.772 Cb.
+const Y_COEF: i32 = 298; // (255/219) * 256
+const C_COEF: i32 = 291; // (255/224) * 256
+const R_CR: i32 = 359; // 1.402 * 256
+const G_CB: i32 = 88; // 0.344136 * 256
+const G_CR: i32 = 183; // 0.714136 * 256
+const B_CB: i32 = 454; // 1.772 * 256
+
+/// A sample with `shift` bits more than eight as one of eight.
+#[inline(always)]
+fn eight<T: Copy + Into<u32>>(sample: T, shift: u32) -> i32 {
+    (sample.into() >> shift).min(255) as i32
+}
+
+/// What chroma adds to red, green and blue in each column, of which
+/// `1 << shift_x` share a sample. Without any samples it is neutral.
+fn shade<T: Copy + Into<u32>>(
+    cb: &[T],
+    cr: &[T],
+    shift: u32,
+    shift_x: usize,
+    shades: &mut [[i32; 3]],
+) {
+    let chroma = |row: &[T], x: usize| match row.get(x).or(row.last()) {
+        Some(&v) => (eight(v, shift) - 128) * C_COEF,
+        None => 0,
+    };
+    // Rounded once here, and once more with luma.
+    let part = |v: i32, coef: i32| (v * coef + 128) >> 8;
+    for (x, columns) in shades.chunks_mut(1 << shift_x).enumerate() {
+        let (cb, cr) = (chroma(cb, x), chroma(cr, x));
+        let shade = [
+            part(cr, R_CR) + 128,
+            128 - part(cb, G_CB) - part(cr, G_CR),
+            part(cb, B_CB) + 128,
+        ];
+        columns.fill(shade);
+    }
+}
+
+/// One row of [`to_rgba`], which is simple enough for vector instructions.
+fn rgba_row<T: Copy + Into<u32>>(luma: &[T], shades: &[[i32; 3]], shift: u32, line: &mut [u8]) {
+    for ((pixel, &luma), shade) in line.chunks_exact_mut(4).zip(luma).zip(shades) {
+        let luma = (eight(luma, shift) - 16) * Y_COEF;
+        let [r, g, b] = shade.map(|shade| ((luma + shade) >> 8).clamp(0, 255) as u8);
+        pixel.copy_from_slice(&[r, g, b, 255]);
+    }
 }
 
 /// A decoded video frame waiting to be emitted together with its timing.
@@ -378,161 +364,272 @@ struct VideoState {
     plan: VideoPlan,
     codec: &'static dyn Codec,
     decoder: Box<dyn Decoder>,
+    threads: usize,
     next_sample: usize,
     /// Decoded frames not yet handed out, in display order.
     ready: VecDeque<PendingFrame>,
-    /// Presentation times of fed samples whose frames have not been emitted
-    /// yet, for codecs that reorder (AVC/HEVC/VVC): the decoder emits pictures
-    /// in display order, so each emitted picture takes the smallest pending
-    /// PTS.
-    pending_pts: std::collections::BTreeMap<(i64, u64), i64>,
-    pending_seq: u64,
-    /// Whether `flush()` drains the reorder buffer (true) or only buffered
-    /// duplicate frames from the last packet (false, VP8/VP9/AV1).
-    reorders: bool,
+    /// Whether pictures come out later than their samples go in, because the
+    /// decoder reorders them or works on several at a time. Then a picture
+    /// takes the smallest time in `pending`, as they come in display order.
+    delayed: bool,
+    /// Times and durations of samples whose pictures did not come out yet, by
+    /// time and order of decoding.
+    pending: BTreeMap<(i64, usize), i64>,
+    /// Time and duration of the last picture that got one.
+    latest: Option<(i64, i64)>,
+    /// Time of the last frame that was handed out.
+    shown: Option<i64>,
+    leading: LeadingPictures,
     flushed: bool,
+    /// Whether times may be off since a picture was lost, for which there can
+    /// be more than one error.
+    damaged: bool,
+    lost: usize,
+    /// The first error, until there is a picture. A stream without any is not
+    /// one that the decoder supports.
+    failure: Option<String>,
+    decoded: bool,
 }
 
-fn codec_reorders(codec_id: &str) -> bool {
-    matches!(codec_id, "avc" | "hevc" | "vvc")
+/// Samples that may fail before the first picture is there.
+const PATIENCE: usize = 60;
+
+/// Finds pictures that the HEVC decoder skips without a word: those that
+/// follow the picture it started from but use others before it (RASL, 8.1.3).
+struct LeadingPictures {
+    first: bool,
+    skipped: bool,
+}
+
+impl LeadingPictures {
+    fn new() -> Self {
+        LeadingPictures {
+            first: true,
+            skipped: false,
+        }
+    }
+
+    /// Whether the picture in these units is skipped.
+    fn skips(&mut self, units: &[&[u8]]) -> bool {
+        let kinds = units.iter().filter(|unit| !unit.is_empty()).map(|unit| unit[0] >> 1 & 63);
+        let mut skips = false;
+        for kind in kinds {
+            match kind {
+                8 | 9 => skips = self.skipped,
+                // Broken links are like the start of a stream.
+                16..=23 => {
+                    self.skipped = self.first || kind <= 18;
+                    self.first = false;
+                }
+                // The end of a sequence or of the stream.
+                36 | 37 => self.first = true,
+                _ => {}
+            }
+        }
+        skips
+    }
 }
 
 impl VideoState {
-    fn new(plan: VideoPlan) -> Result<Self> {
+    fn new(plan: VideoPlan, threads: usize) -> Result<Self> {
         let codec = oc_codecs::find(plan.codec_id)
             .ok_or_else(|| Error::new(format!("codec {} is not registered", plan.codec_id)))?;
-        let mut decoder = codec.create();
-        for parameter_set in &plan.config.parameter_sets {
-            decoder.decode(parameter_set).map_err(Error::new)?;
-        }
-        let reorders = codec_reorders(plan.codec_id);
-        Ok(VideoState {
+        let mut state = VideoState {
+            delayed: !matches!(plan.codec_id, "vp8" | "vp9"),
             plan,
             codec,
-            decoder,
+            decoder: codec.create_with_threads(threads),
+            threads,
             next_sample: 0,
             ready: VecDeque::new(),
-            pending_pts: std::collections::BTreeMap::new(),
-            pending_seq: 0,
-            reorders,
+            pending: BTreeMap::new(),
+            latest: None,
+            shown: None,
+            leading: LeadingPictures::new(),
             flushed: false,
-        })
+            damaged: false,
+            lost: 0,
+            failure: None,
+            decoded: false,
+        };
+        state.restart(0);
+        Ok(state)
     }
 
-    fn reset(&mut self) -> Result<()> {
-        self.decoder = self.codec.create();
+    /// Starts over with sample `from`.
+    fn restart(&mut self, from: usize) {
+        self.decoder = self.codec.create_with_threads(self.threads);
         for parameter_set in &self.plan.config.parameter_sets {
-            self.decoder.decode(parameter_set).map_err(Error::new)?;
+            // If it is needed after all, pictures will fail.
+            if let Err(error) = self.decoder.decode(parameter_set) {
+                self.failure.get_or_insert(error);
+            }
         }
-        self.next_sample = 0;
+        self.next_sample = from;
         self.ready.clear();
-        self.pending_pts.clear();
-        self.pending_seq = 0;
+        self.pending.clear();
+        self.latest = None;
+        self.leading = LeadingPictures::new();
         self.flushed = false;
+        self.damaged = false;
+    }
+
+    /// Starts over with the next sample, a keyframe, after what is left of the
+    /// ones before it. That puts times right again.
+    fn resume(&mut self) {
+        for result in self.decoder.flush() {
+            self.take(result, None);
+        }
+        let ready = std::mem::take(&mut self.ready);
+        self.restart(self.next_sample);
+        self.ready = ready;
+    }
+
+    /// Goes to the first frame that is not before `target`.
+    fn seek(&mut self, container: &mut Container, target: i64) -> Result<()> {
+        let mut from = 0;
+        for (index, sample) in self.plan.samples.iter().enumerate().rev() {
+            if sample.pts_ns <= target && keyframe_at(container, self.plan.codec_id, sample)? {
+                from = index;
+                break;
+            }
+        }
+        self.restart(from);
+        // Pictures before the target are not missing in what follows, such as
+        // those of an open GOP that need the one before it.
+        let lost = self.lost;
+        while let Some(frame) = self.next_frame(container)? {
+            if frame.pts_ns >= target {
+                self.ready.push_front(frame);
+                break;
+            }
+        }
+        self.lost = lost;
         Ok(())
     }
 
-    fn take_pending_pts(&mut self) -> (i64, i64) {
-        let Some((key, duration)) = self.pending_pts.pop_first() else {
-            return (0, 0);
-        };
-        (key.0, duration)
+    fn set_threads(&mut self, container: &mut Container, threads: usize) -> Result<()> {
+        if threads == self.threads {
+            return Ok(());
+        }
+        self.threads = threads;
+        // The new decoder needs all that the next frame refers to.
+        match self.shown {
+            Some(shown) => self.seek(container, shown + 1),
+            None => {
+                self.restart(0);
+                Ok(())
+            }
+        }
     }
 
-    fn push_reordered(&mut self, pts_ns: i64, duration_ns: i64) {
-        let seq = self.pending_seq;
-        self.pending_seq += 1;
-        self.pending_pts.insert((pts_ns, seq), duration_ns);
+    /// Takes what became of a picture. `time` is that of a decoder without
+    /// delay, and otherwise it is the next one in order.
+    fn take(&mut self, result: std::result::Result<Frame, String>, time: Option<(i64, i64)>) {
+        let time = time.or_else(|| {
+            let ((pts_ns, _), duration_ns) = self.pending.pop_first()?;
+            Some((pts_ns, duration_ns))
+        });
+        // More pictures than samples, or several errors for one picture.
+        let next = || self.latest.map_or((0, 0), |(pts, duration)| (pts + duration, duration));
+        match result {
+            Ok(frame) => {
+                let (pts_ns, duration_ns) = time.unwrap_or_else(next);
+                self.latest = Some((pts_ns, duration_ns));
+                self.decoded = true;
+                self.ready.push_back(PendingFrame {
+                    pts_ns,
+                    duration_ns,
+                    frame,
+                });
+            }
+            Err(error) => {
+                self.latest = time.or(self.latest);
+                self.lose(error);
+            }
+        }
+    }
+
+    fn lose(&mut self, error: String) {
+        self.lost += 1;
+        self.damaged = true;
+        self.failure.get_or_insert(error);
     }
 
     fn next(&mut self, container: &mut Container) -> Result<Option<VideoFrame>> {
+        let rotation = self.plan.rotation;
+        let next = self.next_frame(container)?;
+        self.shown = next.as_ref().map(|frame| frame.pts_ns).or(self.shown);
+        Ok(next.map(|frame| VideoFrame {
+            pts_ns: frame.pts_ns,
+            duration_ns: frame.duration_ns,
+            frame: frame.frame,
+            rotation,
+        }))
+    }
+
+    fn next_frame(&mut self, container: &mut Container) -> Result<Option<PendingFrame>> {
         loop {
             if let Some(frame) = self.ready.pop_front() {
-                return Ok(Some(VideoFrame {
-                    pts_ns: frame.pts_ns,
-                    duration_ns: frame.duration_ns,
-                    frame: frame.frame,
-                    rotation: self.plan.rotation,
-                }));
+                return Ok(Some(frame));
             }
-            if self.next_sample >= self.plan.samples.len() {
-                if !self.flushed {
-                    self.flushed = true;
-                    let frames = self.decoder.flush();
-                    for frame in frames {
-                        let (pts_ns, duration_ns) = if self.reorders {
-                            self.take_pending_pts()
-                        } else {
-                            let last = self
-                                .plan
-                                .samples
-                                .last()
-                                .map(|s| (s.pts_ns, s.duration_ns))
-                                .unwrap_or((0, 0));
-                            last
-                        };
-                        self.ready.push_back(PendingFrame {
-                            pts_ns,
-                            duration_ns,
-                            frame,
-                        });
-                    }
-                    continue;
+            if !self.decoded && (self.flushed || self.lost >= PATIENCE) {
+                if let Some(error) = self.failure.take() {
+                    return Err(Error(error));
                 }
+            }
+            if self.flushed {
                 return Ok(None);
             }
-            let sample = self.plan.samples[self.next_sample];
-            self.next_sample += 1;
-            let data = container.video_sample(sample.source_index)?;
-            let units = self
-                .codec
-                .split(&data, self.plan.config.length_size)
-                .ok_or_else(|| {
-                    Error::new(format!(
-                        "sample {}: unrecognized framing",
-                        sample.source_index
-                    ))
-                })?;
-            if self.reorders {
-                self.push_reordered(sample.pts_ns, sample.duration_ns);
-                for unit in units {
-                    if let Some(frame) = self.decoder.decode(unit).map_err(Error::new)? {
-                        let (pts_ns, duration_ns) = self.take_pending_pts();
-                        self.ready.push_back(PendingFrame {
-                            pts_ns,
-                            duration_ns,
-                            frame,
-                        });
+            match self.plan.samples.get(self.next_sample).copied() {
+                Some(sample) => {
+                    if self.damaged && keyframe_at(container, self.plan.codec_id, &sample)? {
+                        self.resume();
+                        continue;
                     }
+                    self.next_sample += 1;
+                    self.feed(container, sample)?;
                 }
-            } else {
-                // Non-reordering codecs may emit several frames from one
-                // packet (superframes, show_existing_frame).  The adapter
-                // buffers extras until flush(), so drain them here and give
-                // the first frame the sample's PTS.
-                let mut produced = 0usize;
-                for unit in units {
-                    if let Some(frame) = self.decoder.decode(unit).map_err(Error::new)? {
-                        let (pts_ns, duration_ns) = frame_pts(sample, produced);
-                        self.ready.push_back(PendingFrame {
-                            pts_ns,
-                            duration_ns,
-                            frame,
-                        });
-                        produced += 1;
+                None => {
+                    self.flushed = true;
+                    for result in self.decoder.flush() {
+                        self.take(result, None);
                     }
-                }
-                for frame in self.decoder.flush() {
-                    let (pts_ns, duration_ns) = frame_pts(sample, produced);
-                    self.ready.push_back(PendingFrame {
-                        pts_ns,
-                        duration_ns,
-                        frame,
-                    });
-                    produced += 1;
                 }
             }
         }
+    }
+
+    fn feed(&mut self, container: &mut Container, sample: VideoSample) -> Result<()> {
+        let data = container.video_sample(sample.source_index)?;
+        let Some(units) = self.codec.split(&data, self.plan.config.length_size) else {
+            self.lose(format!("sample {}: unrecognized framing", sample.source_index));
+            return Ok(());
+        };
+        if self.delayed {
+            let skipped = self.plan.codec_id == "hevc" && self.leading.skips(&units);
+            if !skipped {
+                let key = (sample.pts_ns, sample.source_index);
+                self.pending.insert(key, sample.duration_ns);
+            }
+            for unit in units {
+                if let Some(result) = self.decoder.decode(unit).transpose() {
+                    self.take(result, None);
+                }
+            }
+            return Ok(());
+        }
+        // These decode right away, and may have several frames in one packet
+        // (superframes), of which all but the first are left for `flush`.
+        let mut results = Vec::new();
+        for unit in units {
+            results.extend(self.decoder.decode(unit).transpose());
+        }
+        results.extend(self.decoder.flush());
+        for (produced, result) in results.into_iter().enumerate() {
+            self.take(result, Some(frame_pts(sample, produced)));
+        }
+        Ok(())
     }
 }
 
@@ -780,26 +877,35 @@ pub struct Player {
     info: MediaInfo,
     video: Option<VideoState>,
     audio: Option<AudioState>,
-    video_index: usize,
-    audio_index: usize,
 }
 
 impl Player {
-    /// Open an MP4, Matroska/WebM or WAV file from disk.
+    /// Open an MP4, Matroska/WebM or WAV file from disk, for playback: video
+    /// decodes on [`default_threads`].
     pub fn open(path: &str) -> Result<Self> {
-        let opened = container::open_path(path)?;
-        Player::from_opened(opened)
+        Player::open_with_threads(path, default_threads())
+    }
+
+    /// Open a file with a number of threads for video. Each one costs the
+    /// memory of a picture, and the first frame waits until all have work, so
+    /// one is best for a preview. [`Player::set_threads`] changes the number.
+    pub fn open_with_threads(path: &str, threads: usize) -> Result<Self> {
+        Player::from_opened(container::open_path(path)?, threads)
     }
 
     /// Open a media file already in memory.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
-        let opened = container::open_bytes(data)?;
-        Player::from_opened(opened)
+        Player::from_bytes_with_threads(data, default_threads())
     }
 
-    fn from_opened(opened: Opened) -> Result<Self> {
+    /// [`Player::open_with_threads`] for a file in memory.
+    pub fn from_bytes_with_threads(data: Vec<u8>, threads: usize) -> Result<Self> {
+        Player::from_opened(container::open_bytes(data)?, threads)
+    }
+
+    fn from_opened(opened: Opened, threads: usize) -> Result<Self> {
         let video = match opened.video {
-            Some(plan) => Some(VideoState::new(plan)?),
+            Some(plan) => Some(VideoState::new(plan, threads)?),
             None => None,
         };
         let audio = match opened.audio {
@@ -811,8 +917,6 @@ impl Player {
             info: opened.info,
             video,
             audio,
-            video_index: 0,
-            audio_index: 0,
         })
     }
 
@@ -833,11 +937,22 @@ impl Player {
         let Some(video) = self.video.as_mut() else {
             return Ok(None);
         };
-        let frame = video.next(&mut self.container)?;
-        if frame.is_some() {
-            self.video_index += 1;
+        video.next(&mut self.container)
+    }
+
+    /// How many pictures could not be decoded so far, and are missing between
+    /// the frames.
+    pub fn lost_pictures(&self) -> usize {
+        self.video.as_ref().map_or(0, |video| video.lost)
+    }
+
+    /// Changes the number of threads for video. The frames go on where they
+    /// were, but those since the last keyframe are decoded once more.
+    pub fn set_threads(&mut self, threads: usize) -> Result<()> {
+        match self.video.as_mut() {
+            Some(video) => video.set_threads(&mut self.container, threads.max(1)),
+            None => Ok(()),
         }
-        Ok(frame)
     }
 
     /// Decode up to `max_frames` audio frames per channel and return them as
@@ -846,11 +961,7 @@ impl Player {
         let Some(audio) = self.audio.as_mut() else {
             return Ok(None);
         };
-        let chunk = audio.next(max_frames)?;
-        if let Some(chunk) = &chunk {
-            self.audio_index += chunk.frames();
-        }
-        Ok(chunk)
+        audio.next(max_frames)
     }
 
     /// Seek to `pts_ns` (presentation time).  Video restarts from the nearest
@@ -859,49 +970,14 @@ impl Player {
     pub fn seek(&mut self, pts_ns: i64) -> Result<()> {
         let target = pts_ns.max(0);
         if let Some(video) = self.video.as_mut() {
-            video.reset()?;
-            // Find the last keyframe at or before the target, then decode
-            // forward, dropping frames until the target is reached.
-            let mut start = 0usize;
-            let mut need_restart = false;
-            for (index, sample) in video.plan.samples.iter().enumerate() {
-                if sample.pts_ns > target {
-                    break;
-                }
-                if keyframe_at(&mut self.container, video.plan.codec_id, sample)? {
-                    start = index;
-                } else if index == 0 {
-                    need_restart = true;
-                }
-            }
-            let _ = need_restart;
-            video.next_sample = start;
-            self.video_index = start;
-            // Decode and discard frames before the target.
-            loop {
-                match video.next(&mut self.container)? {
-                    Some(frame) if frame.pts_ns < target => {
-                        self.video_index += 1;
-                    }
-                    Some(frame) => {
-                        // Put it back by rotating the ready queue.
-                        video.ready.push_front(PendingFrame {
-                            pts_ns: frame.pts_ns,
-                            duration_ns: frame.duration_ns,
-                            frame: frame.frame,
-                        });
-                        break;
-                    }
-                    None => break,
-                }
-            }
+            video.shown = None;
+            video.seek(&mut self.container, target)?;
         }
         if let Some(audio) = self.audio.as_mut() {
             audio.reset()?;
             let frames = (target as f64 / audio.pts_per_frame_ns).round() as u64;
             audio.plan.skip_frames = audio.base_skip_frames + frames;
             audio.base_pts_ns = target;
-            self.audio_index = frames as usize;
         }
         Ok(())
     }
@@ -929,16 +1005,12 @@ fn keyframe_at(container: &mut Container, codec_id: &str, sample: &VideoSample) 
                 .video_track()
                 .map(|track| track.is_sync(sample.source_index as u32))
                 .unwrap_or(true);
-            if is_sync {
-                return Ok(true);
-            }
-            // VP9/AV1 in MP4 may mark all samples sync; fall back to the
-            // bitstream's keyframe flag where the codec exposes it.
-            if codec_id == "vp9" || codec_id == "av1" {
+            // Files without a list of keyframes claim that all samples are.
+            if is_sync && codec_id == "vp9" {
                 let data = container.video_sample(sample.source_index)?;
-                return Ok(keyframe_flag(codec_id, &data));
+                return Ok(vp9_keyframe(&data));
             }
-            Ok(false)
+            Ok(is_sync)
         }
         Container::Mkv(mkv) => Ok(mkv
             .movie
@@ -950,34 +1022,21 @@ fn keyframe_at(container: &mut Container, codec_id: &str, sample: &VideoSample) 
     }
 }
 
-/// Best-effort keyframe probe for VP9/AV1 samples whose container does not
-/// mark sync samples.
-fn keyframe_flag(codec_id: &str, data: &[u8]) -> bool {
-    match codec_id {
-        "vp9" => {
-            // Uncompressed header: frame marker (2), profile (3), show_existing
-            // (1), frame_type (1).  Key frame when frame_type == 0.
-            if data.is_empty() {
-                return false;
-            }
-            let mut bits = BitReader::new(data);
-            if bits.read(2) != Some(2) {
-                return false;
-            }
-            let profile = bits.read(3).unwrap_or(0);
-            if profile == 3 {
-                bits.read(1);
-            }
-            let _show_existing = bits.read(1);
-            bits.read(1) == Some(0)
+/// Whether a VP9 packet starts with a keyframe, by its uncompressed header.
+fn vp9_keyframe(data: &[u8]) -> bool {
+    let mut bits = BitReader::new(data);
+    let mut key = || {
+        let marker = bits.read(2)?;
+        // Its low bit is first. Profile 3 has a reserved bit after it.
+        let profile = bits.read(1)? | bits.read(1)? << 1;
+        if profile == 3 {
+            bits.read(1)?;
         }
-        "av1" => {
-            // Look for a sequence header or a keyframe OBU is too involved;
-            // an AV1 keyframe carries a frame_type 0 in the frame header.
-            data.len() >= 2
-        }
-        _ => true,
-    }
+        let show_existing_frame = bits.read(1)?;
+        let frame_type = bits.read(1)?;
+        Some(marker == 2 && show_existing_frame == 0 && frame_type == 0)
+    };
+    key().unwrap_or(false)
 }
 
 struct BitReader<'a> {
@@ -1023,9 +1082,9 @@ mod tests {
                 bit_depth: 8,
                 chroma: Chroma::Yuv420,
             },
-            y: oc_media::Plane::new(2, 2, vec![16, 235, 16, 235]),
-            u: Some(oc_media::Plane::new(1, 1, vec![128])),
-            v: Some(oc_media::Plane::new(1, 1, vec![128])),
+            y: Plane::new(vec![16u8, 235, 16, 235], 2, 2),
+            u: Some(Plane::new(vec![128u8], 1, 1)),
+            v: Some(Plane::new(vec![128u8], 1, 1)),
         };
         let rgba = to_rgba(&frame);
         assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
@@ -1050,16 +1109,16 @@ mod tests {
             assert_eq!(out.len(), w * h);
             out
         };
-        let (w, h, d90) = rotate_rgba_cw(&src, 2, 3, 90);
+        let (w, h, d90) = rotate_rgba_cw(src.clone(), 2, 3, 90);
         assert_eq!((w, h), (3, 2));
         assert_eq!(labels(w, h, &d90), vec![5, 3, 1, 6, 4, 2]);
-        let (w, h, d180) = rotate_rgba_cw(&src, 2, 3, 180);
+        let (w, h, d180) = rotate_rgba_cw(src.clone(), 2, 3, 180);
         assert_eq!((w, h), (2, 3));
         assert_eq!(labels(w, h, &d180), vec![6, 5, 4, 3, 2, 1]);
-        let (w, h, d270) = rotate_rgba_cw(&src, 2, 3, 270);
+        let (w, h, d270) = rotate_rgba_cw(src.clone(), 2, 3, 270);
         assert_eq!((w, h), (3, 2));
         assert_eq!(labels(w, h, &d270), vec![2, 4, 6, 1, 3, 5]);
-        let (w, h, d0) = rotate_rgba_cw(&src, 2, 3, 0);
+        let (w, h, d0) = rotate_rgba_cw(src.clone(), 2, 3, 0);
         assert_eq!((w, h), (2, 3));
         assert_eq!(labels(w, h, &d0), vec![1, 2, 3, 4, 5, 6]);
     }

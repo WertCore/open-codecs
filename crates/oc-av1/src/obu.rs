@@ -55,6 +55,8 @@ pub struct Obu<'a> {
     pub obu_type: ObuType,
     pub temporal_id: u8,
     pub spatial_id: u8,
+    /// Whether the header had the extension that carries the two ids.
+    pub has_extension: bool,
     pub payload: &'a [u8],
     /// Offset of the payload in the original buffer.
     pub offset: usize,
@@ -111,6 +113,7 @@ pub fn parse_obus(data: &[u8]) -> Result<Vec<Obu<'_>>> {
             obu_type,
             temporal_id,
             spatial_id,
+            has_extension: extension_flag,
             payload: &data[offset..end],
             offset,
         });

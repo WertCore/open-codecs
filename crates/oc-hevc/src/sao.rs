@@ -2,13 +2,12 @@
 //!
 //! The syntax is read per coding tree block before its quadtree, and the
 //! offsets are applied to the deblocked picture afterwards. Filtering always
-//! reads the picture as it was before any offset was added, so a copy of the
-//! deblocked planes is kept as the input.
+//! reads the picture as it was before any offset was added. It works in place,
+//! row by row, and keeps copies of the last two rows it has changed.
 
-use crate::picture::Picture;
-
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::frame::Strip;
+use crate::picture::{PicInfo, SliceParams};
+use crate::simd::{with_avx2, Sample};
 
 /// Sample adaptive offset parameters of one coding tree block.
 #[derive(Clone, Copy, Default)]
@@ -44,521 +43,360 @@ impl SaoInfo {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn avx2_available() -> bool {
-    std::is_x86_feature_detected!("avx2")
+/// Everything the filter reads.
+pub struct Input<'a> {
+    /// Parameters of the coding tree blocks in raster order, and which of
+    /// their components belongs to the plane being filtered.
+    pub params: &'a [SaoInfo],
+    pub component: usize,
+    pub info: &'a PicInfo,
+    pub slices: &'a [SliceParams],
+    pub filter_across_tiles: bool,
+    /// The bits in the mode of a block whose samples stay as they are.
+    pub keep: u8,
+    pub log2_ctb: u32,
+    /// Subsampling of the plane.
+    pub sub_w: usize,
+    pub sub_h: usize,
+    pub bit_depth: u32,
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn band_chunk_avx2(
-    source: &[u16],
-    dst: &mut [u16],
-    src_base: usize,
-    dst_base: usize,
-    shift: i32,
-    first: usize,
-    offsets: &[i32; 4],
-    max: i32,
-    bypass: &[bool; 16],
-) {
-    let vp = _mm256_loadu_si256(source.as_ptr().add(src_base) as *const __m256i);
-    let bands = _mm256_and_si256(
-        _mm256_sra_epi16(vp, _mm_cvtsi32_si128(shift)),
-        _mm256_set1_epi16(31),
-    );
-    let mut result = vp;
-    for k in 0..4 {
-        if offsets[k] == 0 {
-            continue;
+/// Where the filter is in one plane, with the rows it needs to go on.
+#[derive(Default)]
+pub struct Progress<T> {
+    /// Rows that are finished.
+    pub done: usize,
+    /// The last finished row and the current one without offsets.
+    above: Vec<T>,
+    here: Vec<T>,
+    /// What to do with each coding tree block of the current row of them.
+    blocks: Vec<Block>,
+}
+
+/// The offsets of one coding tree block, for the component being filtered.
+#[derive(Clone, Copy)]
+enum Block {
+    None,
+    Band { offsets: [i16; 4], first: u16 },
+    Edge { offsets: [i16; 4], dx: isize, dy: isize, around: [[bool; 3]; 3] },
+}
+
+impl Input<'_> {
+    /// Whether a sample of CTB `at` may be compared with one of CTB `other`
+    /// (8.7.3.2). Slices and tiles only change between CTBs, and of two slices
+    /// the one decoded later decides.
+    fn comparable(&self, at: (usize, usize), other: (usize, usize)) -> bool {
+        let owner = |(x, y)| self.info.owner(x << self.log2_ctb, y << self.log2_ctb);
+        let (a, b) = (owner(at), owner(other));
+        let (sa, sb) = (a.slice, b.slice);
+        (sa == sb
+            || self
+                .slices
+                .get(sa.max(sb) as usize)
+                .is_some_and(|s| s.filter_across))
+            && (self.filter_across_tiles || a.tile == b.tile)
+    }
+
+    /// Finishes the rows of the plane before `to`, which with the row after
+    /// them have to be deblocked.
+    pub fn filter<T: Sample>(&self, plane: &mut Strip<T>, state: &mut Progress<T>, to: usize) {
+        let ctb_h = (1usize << self.log2_ctb) / self.sub_h;
+        while state.done < to {
+            let ctb_y = state.done / ctb_h;
+            let end = ((ctb_y + 1) * ctb_h).min(to);
+            self.filter_ctb_row(plane, state, ctb_y, end);
+            state.done = end;
         }
-        let target = _mm256_set1_epi16(((k + first) & 31) as i16);
-        let mask = _mm256_cmpeq_epi16(bands, target);
-        let add = _mm256_and_si256(mask, _mm256_set1_epi16(offsets[k] as i16));
-        result = _mm256_add_epi16(result, add);
     }
-    let zero = _mm256_set1_epi16(0);
-    let limit = _mm256_set1_epi16(max as i16);
-    result = _mm256_min_epi16(_mm256_max_epi16(result, zero), limit);
 
-    let mut blend = [0i16; 16];
-    for (i, flag) in bypass.iter().enumerate() {
-        blend[i] = if *flag { 0 } else { -1 };
-    }
-    let mask = _mm256_loadu_si256(blend.as_ptr() as *const __m256i);
-    result = _mm256_blendv_epi8(vp, result, mask);
-    _mm256_storeu_si256(dst.as_mut_ptr().add(dst_base) as *mut __m256i, result);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn edge_chunk_avx2(
-    dst: &mut [u16],
-    base: usize,
-    p: [i16; 16],
-    a: [i16; 16],
-    b: [i16; 16],
-    valid: [bool; 16],
-    bypass: [bool; 16],
-    table: &[i32; 5],
-    max: i32,
-) {
-    let vp = _mm256_loadu_si256(p.as_ptr() as *const __m256i);
-    let va = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
-    let vb = _mm256_loadu_si256(b.as_ptr() as *const __m256i);
-    // cmpgt returns all ones or zero; subtracting the two comparisons gives
-    // the same -1 / 0 / +1 sign function as the scalar path.
-    // cmpgt yields -1 for true, so subtract in the opposite order to obtain
-    // sign(p - neighbour) = +1 / 0 / -1.
-    let s1 = _mm256_sub_epi16(
-        _mm256_cmpgt_epi16(va, vp),
-        _mm256_cmpgt_epi16(vp, va),
-    );
-    let s2 = _mm256_sub_epi16(
-        _mm256_cmpgt_epi16(vb, vp),
-        _mm256_cmpgt_epi16(vp, vb),
-    );
-    let idx = _mm256_add_epi16(_mm256_add_epi16(s1, s2), _mm256_set1_epi16(2));
-    let mut result = vp;
-    for n in 0..5 {
-        if table[n] == 0 {
-            continue;
+    /// Finishes the rows from `state.done` to `end`, which all belong to one
+    /// row of coding tree blocks.
+    fn filter_ctb_row<T: Sample>(
+        &self,
+        plane: &mut Strip<T>,
+        state: &mut Progress<T>,
+        ctb_y: usize,
+        end: usize,
+    ) {
+        let ctb = 1usize << self.log2_ctb;
+        let (ctb_w, ctb_h) = (ctb / self.sub_w, ctb / self.sub_h);
+        let (width, height) = (plane.width(), plane.height());
+        let wctb = width.div_ceil(ctb_w);
+        let params = &self.params[ctb_y * wctb..][..wctb];
+        let Progress { done, above, here, blocks } = state;
+        above.resize(width, T::default());
+        here.resize(width, T::default());
+        if params.iter().all(|sao| sao.offset_type(self.component) == 0) {
+            let last = plane.at(0, end - 1);
+            above.copy_from_slice(&plane.data()[last..][..width]);
+            return;
         }
-        let mask = _mm256_cmpeq_epi16(idx, _mm256_set1_epi16(n as i16));
-        let add = _mm256_and_si256(mask, _mm256_set1_epi16(table[n] as i16));
-        result = _mm256_add_epi16(result, add);
-    }
-    let zero = _mm256_set1_epi16(0);
-    let limit = _mm256_set1_epi16(max as i16);
-    result = _mm256_min_epi16(_mm256_max_epi16(result, zero), limit);
-
-    let mut blend = [0i16; 16];
-    for i in 0..16 {
-        blend[i] = if valid[i] && !bypass[i] { -1 } else { 0 };
-    }
-    let mask = _mm256_loadu_si256(blend.as_ptr() as *const __m256i);
-    result = _mm256_blendv_epi8(vp, result, mask);
-    _mm256_storeu_si256(dst.as_mut_ptr().add(base) as *mut __m256i, result);
-}
-
-/// Applies one component of SAO to a contiguous group of CTB rows.
-///
-/// `source` is the deblocked plane shared immutably by every worker; `dst`
-/// is this worker's exclusive row range of the same plane. SAO always reads
-/// the deblocked input, never a sample already offset by another CTB, so the
-/// source planes can be shared without synchronization.
-#[allow(clippy::too_many_arguments)]
-fn apply_band(
-    infos: &[SaoInfo],
-    c: usize,
-    ctb_row: (usize, usize),
-    wctb: usize,
-    ctb: usize,
-    sub_w: usize,
-    sub_h: usize,
-    bit_depth: u32,
-    max: i32,
-    source: &crate::picture::Plane,
-    dst: &mut [u16],
-    dst_y0: usize,
-    bypass: &[u8],
-    slice_id: &[u32],
-    width4: usize,
-    filter_across_slices: bool,
-    use_simd: bool,
-) {
-    // Chroma CTBs cover ctb / SubWidthC by ctb / SubHeightC samples.
-    let (sx, sy) = if c == 0 { (1, 1) } else { (sub_w, sub_h) };
-    let (cs_x, cs_y) = (ctb / sx, ctb / sy);
-    let pw = source.width;
-    let ph = source.height;
-    let bypass_at = |x: usize, y: usize| -> bool { bypass[(y / 4) * width4 + x / 4] != 0 };
-    let slice_at = |x: usize, y: usize| -> u32 { slice_id[(y / 4) * width4 + x / 4] };
-    let put = |d: &mut [u16], x: usize, y: usize, v: u16| {
-        d[(y - dst_y0) * pw + x] = v;
-    };
-    for ctb_y in ctb_row.0..ctb_row.1 {
-        for ctb_x in 0..wctb {
-            let addr = ctb_y * wctb + ctb_x;
-            if addr >= infos.len() {
-                continue;
-            }
-            let info = infos[addr];
-            let ty = info.offset_type(c);
-            if ty == 0 {
-                continue;
-            }
-            let x0 = ctb_x * cs_x;
-            let y0 = ctb_y * cs_y;
-            if x0 >= pw || y0 >= ph {
-                continue;
-            }
-            let cw = cs_x.min(pw - x0);
-            let ch = cs_y.min(ph - y0);
-            if ty == 2 {
-                // Edge offset compares the sample with two neighbours.
-                let (h, v): ([isize; 2], [isize; 2]) = match info.edge_class(c) {
-                    0 => ([-1, 1], [0, 0]),
-                    1 => ([0, 0], [-1, 1]),
-                    2 => ([-1, 1], [-1, 1]),
-                    _ => ([1, -1], [-1, 1]),
-                };
-                let table = [
-                    info.offsets[c][0],
-                    info.offsets[c][1],
-                    0,
-                    info.offsets[c][2],
-                    info.offsets[c][3],
-                ];
-                for j in 0..ch {
-                    let y = y0 + j;
-                    let mut i = 0usize;
-                    while i < cw {
-                        #[cfg(target_arch = "x86_64")]
-                        if use_simd && i + 16 <= cw {
-                            let mut pv = [0i16; 16];
-                            let mut av = [0i16; 16];
-                            let mut bv = [0i16; 16];
-                            let mut valid = [true; 16];
-                            let mut byp = [false; 16];
-                            for k in 0..16 {
-                                let x = x0 + i + k;
-                                pv[k] = source.get(x, y) as i16;
-                                byp[k] = bypass_at(x * sx, y * sy);
-                                let luma_id = slice_at(x * sx, y * sy);
-                                for n in 0..2 {
-                                    let xs = x as isize + h[n];
-                                    let ys = y as isize + v[n];
-                                    let mut ok =
-                                        xs >= 0 && ys >= 0 && xs < pw as isize && ys < ph as isize;
-                                    if ok && !filter_across_slices {
-                                        ok = slice_at((xs as usize) * sx, (ys as usize) * sy)
-                                            == luma_id;
-                                    }
-                                    if !ok {
-                                        valid[k] = false;
-                                        continue;
-                                    }
-                                    let value = source.get(xs as usize, ys as usize) as i16;
-                                    if n == 0 {
-                                        av[k] = value
-                                    } else {
-                                        bv[k] = value
-                                    }
-                                }
-                            }
-                            unsafe {
-                                edge_chunk_avx2(
-                                    dst,
-                                    (y - dst_y0) * pw + x0 + i,
-                                    pv,
-                                    av,
-                                    bv,
-                                    valid,
-                                    byp,
-                                    &table,
-                                    max,
-                                );
-                            }
-                            i += 16;
-                            continue;
-                        }
-                        let x = x0 + i;
-                        if bypass_at(x * sx, y * sy) {
-                            i += 1;
-                            continue;
-                        }
-                        let mut outside = false;
-                        let luma_id = slice_at(x * sx, y * sy);
-                        for k in 0..2 {
-                            let xs = x as isize + h[k];
-                            let ys = y as isize + v[k];
-                            if xs < 0 || ys < 0 || xs >= pw as isize || ys >= ph as isize {
-                                outside = true;
-                                break;
-                            }
-                            // SAO edge offsets may not use a neighbour from a
-                            // different slice when cross slice filtering is
-                            // disabled (H.265 8.7.3, edge classification).
-                            if !filter_across_slices
-                                && slice_at((xs as usize) * sx, (ys as usize) * sy) != luma_id
-                            {
-                                outside = true;
-                                break;
-                            }
-                        }
-                        if outside {
-                            i += 1;
-                            continue;
-                        }
-                        let p = source.get(x, y) as i32;
-                        let a = source.get((x as isize + h[0]) as usize, (y as isize + v[0]) as usize)
-                            as i32;
-                        let b = source.get((x as isize + h[1]) as usize, (y as isize + v[1]) as usize)
-                            as i32;
-                        let off = table[(sign(p - a) + sign(p - b) + 2) as usize];
-                        if off != 0 {
-                            put(dst, x, y, (p + off).clamp(0, max) as u16);
-                        }
-                        i += 1;
+        blocks.clear();
+        blocks.extend((0..wctb).map(|x| self.block(&params[x], (x, ctb_y), (wctb, height.div_ceil(ctb_h)))));
+        let (top, bottom) = (ctb_y * ctb_h, ((ctb_y + 1) * ctb_h).min(height));
+        let max = (1i16 << self.bit_depth) - 1;
+        for y in *done..end {
+            let (at, next) = (plane.at(0, y), plane.at(0, y + 1));
+            let (row, below) = plane.data_mut().split_at_mut(next);
+            let row = &mut row[at..];
+            here.copy_from_slice(row);
+            for (x, block) in blocks.iter().enumerate() {
+                let columns = x * ctb_w..((x + 1) * ctb_w).min(width);
+                match *block {
+                    Block::None => continue,
+                    Block::Band { offsets, first } => band_row(
+                        &mut row[columns.clone()],
+                        &here[columns.clone()],
+                        &offsets,
+                        first,
+                        self.bit_depth - 5,
+                        max,
+                    ),
+                    Block::Edge { offsets, dx, dy, around } => {
+                        // Which CTB row each neighbour is in, as an index
+                        // into `around`.
+                        let up = &around[(dy == 0 || y != top) as usize];
+                        let down = &around[1 + (dy != 0 && y + 1 == bottom) as usize];
+                        // Without a row below, `down` allows nothing.
+                        let (above, below) = match dy {
+                            0 => (&here[..], &here[..]),
+                            _ => (&above[..], below.get(..width).unwrap_or(&here[..])),
+                        };
+                        edge_columns(row, here, above, below, columns.clone(), dx, up, down, &offsets, max);
                     }
                 }
+                if self.info.any_lossless {
+                    self.restore_lossless(row, here, columns, y);
+                }
+            }
+            std::mem::swap(here, above);
+        }
+    }
+
+    /// Prepares the offsets of the CTB `at` in a picture of `size` of them.
+    fn block(&self, sao: &SaoInfo, at: (usize, usize), size: (usize, usize)) -> Block {
+        let offsets = sao.offsets[self.component].map(|v| v as i16);
+        match sao.offset_type(self.component) {
+            0 => return Block::None,
+            2 => {}
+            _ => {
+                let first = sao.band_position[self.component] as u16;
+                return Block::Band { offsets, first };
+            }
+        }
+        // The second neighbour mirrors the first.
+        let (dx, dy) = match sao.edge_class(self.component) {
+            0 => (-1, 0),
+            1 => (0, -1),
+            2 => (-1, -1),
+            _ => (1, -1),
+        };
+        // Whether the CTB at an offset of -1, 0 or 1 in each direction exists
+        // and may be used.
+        let usable = |x: usize, y: usize| {
+            let (nx, ny) = ((at.0 + x).wrapping_sub(1), (at.1 + y).wrapping_sub(1));
+            nx < size.0 && ny < size.1 && ((x, y) == (1, 1) || self.comparable(at, (nx, ny)))
+        };
+        let around = std::array::from_fn(|y| std::array::from_fn(|x| usable(x, y)));
+        Block::Edge { offsets, dx, dy, around }
+    }
+
+    /// Puts back the samples of units that no in-loop filter may change
+    /// (cu_transquant_bypass_flag and pcm_loop_filter_disabled_flag).
+    fn restore_lossless<T: Sample>(
+        &self,
+        row: &mut [T],
+        here: &[T],
+        columns: std::ops::Range<usize>,
+        y: usize,
+    ) {
+        let cells = self.info.index(0, y * self.sub_h);
+        for x in columns {
+            let i = cells + x * self.sub_w / 4;
+            if self.info.modes[i] & self.keep != 0 {
+                row[x] = here[x];
+            }
+        }
+    }
+}
+
+/// Edge offsets for the part of one row that lies in one CTB. `up` and `down`
+/// tell for the CTBs left of it, at it and right of it whether the first and
+/// the second neighbour may lie there.
+#[allow(clippy::too_many_arguments)]
+fn edge_columns<T: Sample>(
+    row: &mut [T],
+    here: &[T],
+    above: &[T],
+    below: &[T],
+    columns: std::ops::Range<usize>,
+    dx: isize,
+    up: &[bool; 3],
+    down: &[bool; 3],
+    offsets: &[i16; 4],
+    max: i16,
+) {
+    let allowed = |x: usize| {
+        let column = |step: isize| {
+            let x = x as isize + step;
+            if x < columns.start as isize {
+                0
             } else {
-                // Band offset shifts samples that fall into four bands.
-                let shift = bit_depth.saturating_sub(5);
-                let first = info.band_position[c] as usize;
-                let mut band_table = [0i32; 32];
-                for k in 0..4 {
-                    band_table[(k + first) & 31] = k as i32 + 1;
-                }
-                for j in 0..ch {
-                    let y = y0 + j;
-                    let mut i = 0usize;
-                    while i < cw {
-                        #[cfg(target_arch = "x86_64")]
-                        if use_simd && i + 16 <= cw {
-                            let mut byp = [false; 16];
-                            let mut any = false;
-                            for k in 0..16 {
-                                byp[k] = bypass_at((x0 + i + k) * sx, y * sy);
-                                any |= byp[k];
-                            }
-                            if !any {
-                                unsafe {
-                                    band_chunk_avx2(
-                                        &source.data,
-                                        dst,
-                                        y * pw + x0 + i,
-                                        (y - dst_y0) * pw + x0 + i,
-                                        shift as i32,
-                                        first,
-                                        &info.offsets[c],
-                                        max,
-                                        &byp,
-                                    );
-                                }
-                                i += 16;
-                                continue;
-                            }
-                        }
-                        let x = x0 + i;
-                        if bypass_at(x * sx, y * sy) {
-                            i += 1;
-                            continue;
-                        }
-                        let p = source.get(x, y) as i32;
-                        let band = band_table[(p >> shift).min(31) as usize];
-                        if band > 0 {
-                            let off = info.offsets[c][(band - 1) as usize];
-                            put(dst, x, y, (p + off).clamp(0, max) as u16);
-                        }
-                        i += 1;
-                    }
-                }
+                1 + (x >= columns.end as isize) as usize
             }
-        }
-    }
-}
-
-/// Applies the sample adaptive offset to every coding tree block of a picture.
-///
-/// `infos` holds one entry per coding tree block in raster scan order, and
-/// `log2_ctb` is the size of a coding tree block in luma samples. CTB rows are
-/// split into worker groups; every worker reads the same deblocked snapshot
-/// and writes only its own rows of the destination planes.
-#[allow(clippy::too_many_arguments)]
-pub fn apply(
-    pic: &mut Picture,
-    infos: &[SaoInfo],
-    log2_ctb: u32,
-    sao_luma: bool,
-    sao_chroma: bool,
-    filter_across_slices: bool,
-    only: Option<usize>,
-    info_override: Option<&crate::picture::PicInfo>,
-) {
-    let ctb = 1usize << log2_ctb;
-    let width = pic.width;
-    let height = pic.height;
-    let wctb = width.div_ceil(ctb);
-    let hctb = height.div_ceil(ctb);
-    let bit_depth = pic.bit_depth;
-    let max = (1i32 << bit_depth) - 1;
-    let info_ref = info_override.unwrap_or(&pic.info);
-    let bypass = info_ref.bypass.clone();
-    let slice_id = info_ref.slice_id.clone();
-    let width4 = info_ref.width4;
-    let (sub_w, sub_h) = (pic.sub_w, pic.sub_h);
-    // Keep the scalar path when tracing individual samples so Plane::set can
-    // report them; release builds compile watch_target() to None.
-    #[cfg(target_arch = "x86_64")]
-    let use_simd = avx2_available() && crate::trace::watch_target().is_none();
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_simd = false;
-    // Input of the filter: the picture as it stands after deblocking.
-    let input = [pic.y.clone(), pic.u.clone(), pic.v.clone()];
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(16);
-    let per = hctb.div_ceil(workers).max(1);
-    let groups = hctb.div_ceil(per).max(1);
-    let bands: Vec<(usize, usize)> = (0..groups)
-        .map(|g| (g * per, ((g + 1) * per).min(hctb)))
-        .collect();
-    if workers <= 1 || groups <= 1 || only.is_some() || crate::trace::watch_target().is_some() {
-        for c in 0..3 {
-            if (c == 0 && !sao_luma) || (c > 0 && !sao_chroma) || only.map_or(false, |o| o != c) {
-                continue;
+        };
+        up[column(dx)] && down[column(-dx)]
+    };
+    let mut apply = |from: usize, to: usize| {
+        let shifted = |step: isize| (from as isize + step) as usize..(to as isize + step) as usize;
+        let (a, b) = (&above[shifted(dx)], &below[shifted(-dx)]);
+        edge_row(&mut row[from..to], &here[from..to], a, b, offsets, max);
+    };
+    // Only the first and the last column can differ from the others.
+    let (mut first, mut last) = (columns.start, columns.end);
+    if columns.len() > 2 && !allowed(first + 1) {
+        // The middle has no usable neighbours, the corners may.
+        for x in [first, last - 1] {
+            if allowed(x) {
+                apply(x, x + 1);
             }
-            let dst = pic.plane_mut(c);
-            apply_band(
-                infos,
-                c,
-                (0, hctb),
-                wctb,
-                ctb,
-                sub_w,
-                sub_h,
-                bit_depth,
-                max,
-                &input[c],
-                &mut dst.data,
-                0,
-                &bypass,
-                &slice_id,
-                width4,
-                filter_across_slices,
-                use_simd,
-            );
         }
         return;
     }
-    let y_ranges: Vec<_> = bands
-        .iter()
-        .map(|&(a, b)| (a * ctb, (b * ctb).min(pic.y.height)))
-        .collect();
-    let c_ranges: Vec<_> = bands
-        .iter()
-        .map(|&(a, b)| (a * (ctb / sub_h), (b * (ctb / sub_h)).min(pic.u.height)))
-        .collect();
-    let y_chunks = crate::picture::split_rows(&mut pic.y.data, pic.y.width, &y_ranges);
-    let u_chunks = crate::picture::split_rows(&mut pic.u.data, pic.u.width, &c_ranges);
-    let v_chunks = crate::picture::split_rows(&mut pic.v.data, pic.v.width, &c_ranges);
-    // Borrow before spawning: the closures are `move` so each loop iteration
-    // must capture a Copy reference rather than move the owned allocation.
-    let input = &input;
-    let bypass = &bypass;
-    let slice_id = &slice_id;
-    let y_ranges = &y_ranges;
-    let c_ranges = &c_ranges;
-    std::thread::scope(|scope| {
-        for (g, (((band, yd), ud), vd)) in bands
-            .iter()
-            .zip(y_chunks)
-            .zip(u_chunks)
-            .zip(v_chunks)
-            .enumerate()
-        {
-            scope.spawn(move || {
-                for c in 0..3 {
-                    if (c == 0 && !sao_luma) || (c > 0 && !sao_chroma) {
-                        continue;
-                    }
-                    let (d, dst_y0) = match c {
-                        0 => (&mut *yd, y_ranges[g].0),
-                        1 => (&mut *ud, c_ranges[g].0),
-                        _ => (&mut *vd, c_ranges[g].0),
-                    };
-                    apply_band(
-                        infos,
-                        c,
-                        *band,
-                        wctb,
-                        ctb,
-                        sub_w,
-                        sub_h,
-                        bit_depth,
-                        max,
-                        &input[c],
-                        d,
-                        dst_y0,
-                        &bypass,
-                        &slice_id,
-                        width4,
-                        filter_across_slices,
-                        use_simd,
-                    );
-                }
-            });
-        }
-    });
-}
-
-fn sign(v: i32) -> i32 {
-    if v < 0 {
-        -1
-    } else if v > 0 {
-        1
-    } else {
-        0
+    first += !allowed(first) as usize;
+    last -= (last > first && !allowed(last - 1)) as usize;
+    if first < last {
+        apply(first, last);
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+with_avx2! {
+    /// Edge offsets of a row whose neighbours `a` and `b` are all usable. The
+    /// signs of the two differences add up to the category (8.7.3.2).
+    pub fn edge_row / edge_row_body / edge_row_avx2 <T: Sample> (
+        dst: &mut [T],
+        p: &[T],
+        a: &[T],
+        b: &[T],
+        offsets: &[i16; 4],
+        max: i16,
+    )
+}
+
+#[inline(always)]
+fn edge_row_body<T: Sample>(
+    dst: &mut [T],
+    p: &[T],
+    a: &[T],
+    b: &[T],
+    offsets: &[i16; 4],
+    max: i16,
+) {
+    let [o0, o1, o2, o3] = *offsets;
+    for (((d, &p), &a), &b) in dst.iter_mut().zip(p).zip(a).zip(b) {
+        // Samples have at most 12 bits here, so they compare as signed.
+        let (p, a, b) = (p.wide() as i16, a.wide() as i16, b.wide() as i16);
+        let sign = |n: i16| (p > n) as i16 - (p < n) as i16;
+        let sum = sign(a) + sign(b);
+        // Selections instead of a table look-up, which would not vectorise.
+        let mut offset = 0;
+        offset = if sum == -2 { o0 } else { offset };
+        offset = if sum == -1 { o1 } else { offset };
+        offset = if sum == 1 { o2 } else { offset };
+        offset = if sum == 2 { o3 } else { offset };
+        *d = T::narrow((p + offset).clamp(0, max) as u16);
+    }
+}
+
+with_avx2! {
+    /// Band offsets of a row: samples in the four bands from `first` on, which
+    /// wrap around, get the offset of their band.
+    pub fn band_row / band_row_body / band_row_avx2 <T: Sample> (
+        dst: &mut [T],
+        p: &[T],
+        offsets: &[i16; 4],
+        first: u16,
+        shift: u32,
+        max: i16,
+    )
+}
+
+#[inline(always)]
+fn band_row_body<T: Sample>(
+    dst: &mut [T],
+    p: &[T],
+    offsets: &[i16; 4],
+    first: u16,
+    shift: u32,
+    max: i16,
+) {
+    let [o0, o1, o2, o3] = *offsets;
+    for (d, &p) in dst.iter_mut().zip(p) {
+        let p = p.wide();
+        let band = (p >> shift).wrapping_sub(first) & 31;
+        let mut offset = 0;
+        offset = if band == 0 { o0 } else { offset };
+        offset = if band == 1 { o1 } else { offset };
+        offset = if band == 2 { o2 } else { offset };
+        offset = if band == 3 { o3 } else { offset };
+        *d = T::narrow((p as i16 + offset).clamp(0, max) as u16);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn samples(len: usize, seed: &mut u32, max: u16) -> Vec<u16> {
+        let mut next = || {
+            *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *seed >> 16
+        };
+        // Few distinct values, so that all three signs occur.
+        (0..len)
+            .map(|_| [0, 1, max / 2, max - 1, max][next() as usize % 5])
+            .collect()
+    }
+
     #[test]
-    fn avx2_band_matches_scalar() {
-        if !avx2_available() {
-            return;
-        }
-        // The source is a full plane row band while dst is a worker slice,
-        // so the two bases deliberately differ. Reading from dst_base here
-        // silently produced the deblocked value instead of the offset one.
-        let source: Vec<u16> = (0..32).map(|i| 300 + i * 17).collect();
-        let mut dst = vec![0u16; 16];
-        let offsets = [1, -2, 0, 4];
-        let bypass = [false; 16];
-        unsafe {
-            band_chunk_avx2(&source, &mut dst, 16, 0, 5, 3, &offsets, 1023, &bypass);
-        }
-        for i in 0..16 {
-            let p = source[16 + i] as i32;
-            let band = (p >> 5).min(31) as usize;
-            let mut expected = p;
-            for k in 0..4 {
-                if (k + 3) & 31 == band {
-                    expected += offsets[k];
+    fn edge_rows_match_the_definition() {
+        let mut seed = 1;
+        for (max, offsets) in [(255, [7, 3, -2, -7]), (4095, [31, 1, -1, -31])] {
+            for len in [1, 7, 16, 33, 64] {
+                let [p, a, b] = [0; 3].map(|_| samples(len, &mut seed, max));
+                let mut got = vec![0; len];
+                edge_row(&mut got, &p, &a, &b, &offsets, max as i16);
+                for i in 0..len {
+                    let sign = |n: u16| (p[i] as i32 - n as i32).signum();
+                    let offset = match sign(a[i]) + sign(b[i]) {
+                        -2 => offsets[0],
+                        -1 => offsets[1],
+                        1 => offsets[2],
+                        2 => offsets[3],
+                        _ => 0,
+                    };
+                    let want = (p[i] as i32 + offset as i32).clamp(0, max as i32);
+                    assert_eq!(got[i] as i32, want, "len {len} at {i}");
                 }
             }
-            assert_eq!(dst[i], expected.clamp(0, 1023) as u16);
         }
     }
 
     #[test]
-    fn avx2_edge_matches_scalar() {
-        if !avx2_available() {
-            return;
-        }
-        let p: [i16; 16] = core::array::from_fn(|i| 100 + i as i16);
-        let a: [i16; 16] = core::array::from_fn(|i| 100 + (i % 3) as i16);
-        let b: [i16; 16] = core::array::from_fn(|i| 100 + (i % 5) as i16);
-        let valid = [true; 16];
-        let bypass = [false; 16];
-        let table = [1, 2, 0, -3, 4];
-        let mut dst = vec![0u16; 16];
-        unsafe {
-            edge_chunk_avx2(&mut dst, 0, p, a, b, valid, bypass, &table, 1023);
-        }
-        for i in 0..16 {
-            let idx = (sign(p[i] as i32 - a[i] as i32)
-                + sign(p[i] as i32 - b[i] as i32)
-                + 2) as usize;
-            let expected = (p[i] as i32 + table[idx]).clamp(0, 1023) as u16;
-            assert_eq!(dst[i], expected);
+    fn bands_wrap_around() {
+        let p: Vec<u16> = (0..1024).collect();
+        let mut got = vec![0; 1024];
+        // Bands 30, 31, 0 and 1 of 10-bit samples.
+        band_row(&mut got, &p, &[5, -6, 7, -8], 30, 5, 1023);
+        for (p, got) in p.iter().zip(got) {
+            let offset = match p >> 5 {
+                30 => 5,
+                31 => -6,
+                0 => 7,
+                1 => -8,
+                _ => 0,
+            };
+            assert_eq!(got as i32, (*p as i32 + offset).clamp(0, 1023));
         }
     }
 }

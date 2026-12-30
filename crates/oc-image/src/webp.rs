@@ -1,4 +1,4 @@
-﻿//! WebP container decoder: lossy VP8 (`VP8 `, via `oc-vp8`), lossless
+//! WebP container decoder: lossy VP8 (`VP8 `, via `oc-vp8`), lossless
 //! VP8L (RFC 9649), and the `VP8X` extended container with an `ALPH`
 //! chunk or the first `ANMF` animation frame.
 

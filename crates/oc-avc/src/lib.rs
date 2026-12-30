@@ -1,36 +1,51 @@
-//! oc-avc: a dependency-free H.264/AVC bitstream parser and decoder.
+//! oc-avc: a dependency-free H.264/AVC decoder.
 //!
 //! This is an independent implementation written from the normative
 //! H.264 specification (ITU-T Rec. H.264). FFmpeg/libx264 are used only
 //! as black-box oracles for bit-exactness testing - never as a source
 //! to copy from. See the "Hard rules" section in the repository README.
 //!
-//! Current state: SPS/PPS/slice-header parsing, POC (types 0 and 2),
-//! DPB management and reference list construction, CAVLC and CABAC
-//! entropy decoding, Intra16, Intra_4x4 and Intra_8x8 prediction, 4x4
-//! and 8x8 transforms, intra and inter residuals, P-skip and B-slice
-//! reconstruction (direct spatial/temporal, default/implicit/explicit
-//! weighted prediction), and deblocking are in place and bit-exact
-//! against FFmpeg on the accepted subset (`tests/avc.ps1`). Interlaced,
-//! FMO, SP/SI, I_PCM, non-4:2:0 and poc-type-1 are rejected with named
-//! `Unsupported` errors; nothing unimplemented is ever silently
+//! Scope: progressive (frame) pictures, 8-bit 4:2:0 and 4:0:0, CAVLC
+//! and CABAC, I/P/B slices with every macroblock and sub-macroblock
+//! type, Intra 4x4 / 8x8 / 16x16 and I_PCM, the 8x8 transform, custom
+//! scaling matrices, spatial and temporal direct prediction, explicit
+//! and implicit weighted prediction, long-term references and
+//! reference list modification, POC types 0/1/2, multiple slices, and
+//! the deblocking filter (Baseline, Main and progressive High
+//! profiles). Interlaced coding (field pictures / MBAFF), FMO/ASO
+//! slice groups, SP/SI slices, data partitioning, 4:2:2/4:4:4,
+//! bit depths above 8 and lossless transform bypass are rejected with
+//! named `Unsupported` errors; nothing unimplemented is silently
 //! misdecoded.
+//!
+//! Safe Rust is the default. `unsafe` code is confined to two places. One
+//! is the SIMD kernels (NEON on aarch64, SSE2 on x86_64: baseline features
+//! of each target, so no runtime detection is needed): each kernel's caller
+//! checks the memory it may touch, and unit tests require every kernel to
+//! match its scalar reference. The other is [`shared`], where a frame is
+//! split between the thread that decodes it and those that predict from its
+//! finished rows.
 
 pub mod bitreader;
 pub mod cabac;
-pub mod cabac_tables;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
-pub mod mb;
-pub mod mb_cabac;
+mod frame;
+pub mod inter;
+pub mod intra;
 pub mod mbinfo;
+mod mvpred;
 pub mod nal;
 pub mod param;
 pub mod picture;
-pub mod predict;
-pub mod residual;
-pub mod tables;
+mod recon;
+mod residual;
+pub mod shared;
+pub mod slice;
+pub mod spec_tables;
+pub mod transform;
+pub mod vlc;
 
 pub use decoder::Decoder;
 pub use error::{Error, Result};

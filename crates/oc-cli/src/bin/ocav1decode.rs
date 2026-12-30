@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
 
-use oc_media::Frame;
+use oc_media::{Codec, Frame};
 
 fn usage() -> ExitCode {
     eprintln!("usage: ocav1decode <input.obu|input.mp4|input.mkv> <output.yuv> [--frames N]");
@@ -51,10 +51,8 @@ fn main() -> ExitCode {
         }
     }
 
-    let codec = match oc_codecs::find("av1") {
-        Some(codec) => codec,
-        None => return fail("the av1 codec is not registered"),
-    };
+    // Named directly: the registry would link every other codec too.
+    let codec = &oc_codecs::av1::AV1;
     let mut decoder = codec.create();
     let mut frames: Vec<Frame> = Vec::new();
 
@@ -180,42 +178,17 @@ fn main() -> ExitCode {
             }
         }
     }
-    frames.extend(decoder.flush());
+    for frame in decoder.flush() {
+        match frame {
+            Ok(frame) => frames.push(frame),
+            Err(error) => return fail(error),
+        }
+    }
     frames.truncate(limit);
 
     let mut out: Vec<u8> = Vec::new();
     for frame in &frames {
-        let (subx, suby) = frame.info.chroma.subsampling();
-        let shift_x = subx.trailing_zeros() as usize;
-        let shift_y = suby.trailing_zeros() as usize;
-        let dims = [
-            (frame.info.width, frame.info.height),
-            (
-                (frame.info.width + (1 << shift_x) - 1) >> shift_x,
-                (frame.info.height + (1 << shift_y) - 1) >> shift_y,
-            ),
-            (
-                (frame.info.width + (1 << shift_x) - 1) >> shift_x,
-                (frame.info.height + (1 << shift_y) - 1) >> shift_y,
-            ),
-        ];
-        for (component, plane) in [Some(&frame.y), frame.u.as_ref(), frame.v.as_ref()]
-            .into_iter()
-            .enumerate()
-        {
-            let Some(plane) = plane else { continue };
-            let (pw, ph) = dims[component];
-            for row in 0..ph.min(plane.height) {
-                let line = &plane.row(row)[..pw.min(plane.stride)];
-                if frame.info.bit_depth <= 8 {
-                    out.extend(line.iter().map(|&v| v as u8));
-                } else {
-                    for &v in line {
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-            }
-        }
+        frame.write_planar(&mut out);
     }
 
     if let Err(error) = fs::write(&args[1], &out).and_then(|_| std::io::stdout().flush()) {

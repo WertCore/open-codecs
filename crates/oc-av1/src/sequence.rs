@@ -2,7 +2,7 @@
 
 use crate::bitreader::BitReader;
 use crate::constants::*;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimingInfo {
@@ -45,7 +45,7 @@ pub struct ColorConfig {
     pub separate_uv_delta_q: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceHeader {
     pub seq_profile: u8,
     pub still_picture: bool,
@@ -334,7 +334,7 @@ fn parse_color_config(br: &mut BitReader<'_>, seq_profile: u8) -> Result<ColorCo
             8
         }
     } else {
-        return Err(crate::error::Error::Invalid("invalid seq_profile"));
+        return Err(Error::Invalid("invalid seq_profile"));
     };
 
     let mono_chrome = if seq_profile == 1 { false } else { br.flag()? };
@@ -387,6 +387,11 @@ fn parse_color_config(br: &mut BitReader<'_>, seq_profile: u8) -> Result<ColorCo
         }
         separate_uv_delta_q = br.flag()?;
     }
+    // Section 6.4.2: R, G and B planes cannot be subsampled. A monochrome
+    // stream has no other planes, so the value is harmless there.
+    if matrix_coefficients == MC_IDENTITY && (subsampling_x || subsampling_y) && !mono_chrome {
+        return Err(Error::Invalid("identity matrix coefficients with subsampled chroma"));
+    }
 
     Ok(ColorConfig {
         bit_depth,
@@ -406,6 +411,40 @@ fn parse_color_config(br: &mut BitReader<'_>, seq_profile: u8) -> Result<ColorCo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// color_config() of an 8-bit stream with a colour description.
+    fn color_config(profile: u8, mono: bool, description: [u8; 3]) -> Result<ColorConfig> {
+        let mut bits = vec![false];
+        if profile != 1 {
+            bits.push(mono);
+        }
+        bits.push(true);
+        for value in description {
+            bits.extend((0..8).rev().map(|i| value >> i & 1 != 0));
+        }
+        bits.resize(64, false);
+        let bytes: Vec<u8> = bits
+            .chunks(8)
+            .map(|byte| byte.iter().fold(0, |v, &bit| v << 1 | bit as u8))
+            .collect();
+        parse_color_config(&mut BitReader::new(&bytes), profile)
+    }
+
+    #[test]
+    fn identity_matrix_needs_full_resolution_chroma() {
+        const BT_601: u8 = 6;
+        let color = |matrix| [CP_BT_709, BT_601, matrix];
+        assert!(color_config(0, false, color(MC_IDENTITY)).is_err());
+        assert!(color_config(2, false, color(MC_IDENTITY)).is_err());
+        assert!(color_config(0, false, color(BT_601)).is_ok());
+        let rgb = color_config(1, false, color(MC_IDENTITY)).unwrap();
+        assert!(!rgb.subsampling_x && !rgb.subsampling_y);
+        // sRGB is 4:4:4 whatever the profile.
+        let srgb = color_config(0, false, [CP_BT_709, TC_SRGB, MC_IDENTITY]).unwrap();
+        assert!(!srgb.subsampling_x);
+        // There is no chroma to subsample in a monochrome stream.
+        assert!(color_config(0, true, color(MC_IDENTITY)).is_ok());
+    }
 
     #[test]
     fn parses_the_generated_64x64_sequence_header() {

@@ -624,7 +624,7 @@ fn num_ref_entries(st: &RplStruct) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitreader::BitWriter;
+    use oc_bitstream::BitWriter;
     use crate::param::Sps;
 
     fn minimal_sps_pps() -> (Sps, Pps) {

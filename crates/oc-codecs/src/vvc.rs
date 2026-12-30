@@ -6,6 +6,9 @@
 //! outside that scope are rejected with named unsupported errors
 //! which this adapter surfaces verbatim.
 
+use std::sync::Arc;
+
+use oc_bitstream::nal::{split_annex_b, split_sample, starts_annex_b};
 use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
 use oc_vvc::nal::{NAL_PPS, NAL_SPS, NAL_VPS};
 use oc_vvc::Decoder;
@@ -21,6 +24,9 @@ static INFO: CodecInfo = CodecInfo {
     ],
     fourccs: &[fourcc(b"vvc1"), fourcc(b"VVC1")],
     extensions: &[".vvc", ".266"],
+    // Intra-only preview: do not make packaged apps prefer it over a
+    // complete system or Store decoder.
+    preferred: false,
 };
 
 pub struct Vvc;
@@ -30,7 +36,7 @@ impl Codec for Vvc {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, _: usize) -> Box<dyn FrameDecoder> {
         Box::new(VvcDecoder {
             decoder: Decoder::new(),
         })
@@ -42,10 +48,11 @@ impl Codec for Vvc {
                 length_size: 4,
                 parameter_sets: Vec::new(),
                 bit_depth: None,
+                display_size: None,
             });
         }
-        if oc_vvc::nal::starts_annex_b(extradata) {
-            let parameter_sets: Vec<Vec<u8>> = oc_vvc::nal::split_annex_b(extradata)
+        if starts_annex_b(extradata) {
+            let parameter_sets: Vec<Vec<u8>> = split_annex_b(extradata)
                 .into_iter()
                 .filter(|nal| {
                     matches!(
@@ -68,29 +75,14 @@ impl Codec for Vvc {
                 length_size: 4,
                 parameter_sets,
                 bit_depth,
+                display_size: None,
             });
         }
         Err("vvcC extradata parsing not implemented; use in-band Annex-B parameter sets".to_string())
     }
 
     fn split<'a>(&self, sample: &'a [u8], length_size: usize) -> Option<Vec<&'a [u8]>> {
-        let mut tried = [false; 5];
-        for width in [length_size, 4, 2, 1] {
-            if width == 0 || width > 4 || tried[width] {
-                continue;
-            }
-            tried[width] = true;
-            if let Some(nals) = walk_nals(sample, width) {
-                return Some(nals);
-            }
-        }
-        if oc_vvc::nal::starts_annex_b(sample) {
-            let nals = oc_vvc::nal::split_annex_b(sample);
-            if !nals.is_empty() {
-                return Some(nals);
-            }
-        }
-        None
+        split_sample(sample, length_size, is_nal)
     }
 }
 
@@ -101,11 +93,14 @@ struct VvcDecoder {
 fn frame_from_picture(pic: oc_vvc::Picture) -> Frame {
     let chroma = Chroma::from_idc(pic.chroma_format_idc);
     let make_plane = |idx: usize| -> Option<Plane> {
-        pic.planes
-            .get(idx)
-            .map(|(w, h, data)| Plane::new(*w as usize, *h as usize, data.clone()))
+        let (stride, _, data) = pic.planes.get(idx)?;
+        let (sub_w, sub_h) = if idx == 0 { (1, 1) } else { chroma.subsampling() };
+        let width = (pic.width as usize).div_ceil(sub_w);
+        let height = (pic.height as usize).div_ceil(sub_h);
+        let window = [0, 0, width, height];
+        Some(Plane::of(Arc::new(data.clone()), 0, *stride as usize, window))
     };
-    let y = make_plane(0).unwrap_or_else(Plane::empty);
+    let y = make_plane(0).unwrap_or(Plane::new(Vec::<u16>::new(), 0, 0));
     Frame {
         info: FrameInfo {
             width: pic.width as usize,
@@ -136,45 +131,20 @@ impl FrameDecoder for VvcDecoder {
         }
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
         self.decoder
             .flush()
             .into_iter()
             .map(frame_from_picture)
+            .map(Ok)
             .collect()
     }
 }
 
-/// Every NAL unit of `data`, or `None` when `width` does not fit.
-fn walk_nals(data: &[u8], width: usize) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < data.len() {
-        if index + width > data.len() {
-            return None;
-        }
-        let mut length = 0usize;
-        for offset in 0..width {
-            length = (length << 8) | data[index + offset] as usize;
-        }
-        index += width;
-        if length < 2 || index + length > data.len() {
-            return None;
-        }
-        let nal = &data[index..index + length];
-        // A VVC NAL header is two bytes: forbidden_zero_bit must be
-        // clear and nuh_temporal_id_plus1 must be non-zero.
-        if nal[0] & 0x80 != 0 || nal[1] & 0x07 == 0 {
-            return None;
-        }
-        out.push(nal);
-        index += length;
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+/// A unit whose two byte header can be a VVC one: forbidden_zero_bit clear
+/// and nuh_temporal_id_plus1 not zero (7.4.2.2).
+fn is_nal(unit: &[u8]) -> bool {
+    unit.len() >= 2 && unit[0] & 0x80 == 0 && unit[1] & 0x07 != 0
 }
 
 #[cfg(test)]

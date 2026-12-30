@@ -501,6 +501,35 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_seek(
     }
 }
 
+/// Kotlin: `PlaybackNative.useAllThreads(Long): Boolean`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_useAllThreads(
+    env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+) -> u8 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+        return 0;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.use_all_threads()
+    }));
+    match result {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            0
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            0
+        }
+    }
+}
+
 /// Kotlin: `PlaybackNative.close(Long)`
 #[no_mangle]
 pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_close(

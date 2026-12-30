@@ -1,0 +1,13 @@
+[package]
+name = "oc-threads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Frame threading shared by the video codecs: a pool of workers and the progress of a picture that others predict from"
+
+[lib]
+name = "oc_threads"
+path = "src/lib.rs"
+
+[dependencies]

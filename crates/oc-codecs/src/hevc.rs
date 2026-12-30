@@ -1,9 +1,15 @@
 //! HEVC (H.265) adapter over `oc-hevc`.
 
+use std::sync::Arc;
+
+use oc_bitstream::nal::{split_annex_b, split_length_prefixed, split_sample, starts_annex_b};
 use oc_hevc::decoder::Decoder;
-use oc_hevc::nal::{split_annex_b, NalHeader};
-use oc_hevc::picture::Picture;
-use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
+use oc_hevc::nal::NalHeader;
+use oc_hevc::{DecodedFrame, Stored};
+use oc_media::{
+    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    Plane, Samples,
+};
 
 /// The HEVC codec descriptor. The uid matches the DirectShow class id this
 /// project has always registered, so upgrades keep working.
@@ -21,8 +27,18 @@ static INFO: CodecInfo = CodecInfo {
         fourcc(b"H265"),
         fourcc(b"HVC1"),
         fourcc(b"HEV1"),
+        // MP4 sample entries are lowercase (`hvc1`/`hev1`) and the modern
+        // Media Player queries CodecQuery with the exact subtype of the
+        // sample entry.  Without these the app classifies the stream as
+        // UnsupportedSubtype and offers the Store HEVC codec pack even
+        // though this transform is registered and trusted.
+        fourcc(b"hevc"),
+        fourcc(b"h265"),
+        fourcc(b"hvc1"),
+        fourcc(b"hev1"),
     ],
     extensions: &[".hevc", ".h265", ".265"],
+    preferred: true,
 };
 
 pub struct Hevc;
@@ -32,9 +48,9 @@ impl Codec for Hevc {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, threads: usize) -> Box<dyn FrameDecoder> {
         Box::new(HevcDecoder {
-            decoder: Decoder::new(),
+            decoder: Decoder::with_threads(threads),
         })
     }
 
@@ -64,27 +80,18 @@ impl Codec for Hevc {
     }
 
     fn split<'a>(&self, sample: &'a [u8], length_size: usize) -> Option<Vec<&'a [u8]>> {
-        // A sample may be length prefixed (hvcC) or Annex B, and a four byte
-        // length such as 00 00 01 89 looks exactly like a start code, so the
-        // width walks get the first try and Annex B only when none fits.
-        let mut tried = [false; 5];
-        for width in [length_size, 4, 2, 1] {
-            if width == 0 || width > 4 || tried[width] {
-                continue;
-            }
-            tried[width] = true;
-            if let Some(nals) = walk_nals(sample, width) {
-                return Some(nals);
-            }
-        }
-        if starts_annex_b(sample) {
-            let nals = split_annex_b(sample);
-            if !nals.is_empty() {
-                return Some(nals);
-            }
-        }
-        walk_prefixes(sample, length_size)
+        split_sample(sample, length_size, is_nal).or_else(|| {
+            // No framing fits: keep what parses, up to the first bad length.
+            let nals = split_length_prefixed(sample, length_size.clamp(1, 4));
+            (!nals.is_empty()).then_some(nals)
+        })
     }
+}
+
+/// A unit whose two byte header can be an HEVC one: forbidden_zero_bit clear
+/// and nuh_temporal_id_plus1 not zero (7.4.2.2).
+fn is_nal(unit: &[u8]) -> bool {
+    unit.len() >= 2 && unit[0] & 0x80 == 0 && unit[1] & 0x07 != 0
 }
 
 struct HevcDecoder {
@@ -94,49 +101,67 @@ struct HevcDecoder {
 impl FrameDecoder for HevcDecoder {
     fn decode(&mut self, nal: &[u8]) -> Result<Option<Frame>, String> {
         self.decoder
-            .decode_nal(nal)
-            .map(|picture| picture.map(frame_of))
+            .decode_frame(nal)
+            .map(|frame| frame.map(frame_of))
             .map_err(|error| error.to_string())
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
-        self.decoder.flush().into_iter().map(frame_of).collect()
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
+        let mut rest = self.decoder.flush();
+        std::iter::from_fn(|| rest.next_frame())
+            .map(|frame| frame.map(frame_of).map_err(|error| error.to_string()))
+            .collect()
     }
 }
 
-/// Move the decoder's planes into the neutral frame; no pixel is copied here.
-fn frame_of(picture: Picture) -> Frame {
-    let Picture {
-        visible_width,
-        visible_height,
-        width,
-        height,
-        bit_depth,
-        chroma_format_idc,
-        y,
-        u,
-        v,
-        ..
-    } = picture;
-    let chroma = Chroma::from_idc(chroma_format_idc);
-    let info = FrameInfo {
-        width: if visible_width == 0 { width } else { visible_width },
-        height: if visible_height == 0 { height } else { visible_height },
-        bit_depth: bit_depth as u8,
-        chroma,
+/// The samples of a frame where the decoder has them.
+struct Shared(DecodedFrame);
+
+impl Buffer for Shared {
+    fn samples(&self, component: usize) -> Samples<'_> {
+        match self.0.samples(component) {
+            Stored::Bytes(samples) => Samples::Bytes(samples),
+            Stored::Words(samples) => Samples::Words(samples),
+        }
+    }
+}
+
+fn frame_of(frame: DecodedFrame) -> Frame {
+    let chroma = Chroma::from_idc(frame.chroma_format_idc());
+    let (sub_w, sub_h) = chroma.subsampling();
+    let [left, top, width, height] = frame.window();
+    let window = |c: usize| match c {
+        0 => [left, top, width, height],
+        _ => [left / sub_w, top / sub_h, width.div_ceil(sub_w), height.div_ceil(sub_h)],
     };
-    let plane = |source: oc_hevc::picture::Plane| {
-        Plane::new(source.width, source.height, source.data)
-    };
-    let (u, v) = match chroma {
-        Chroma::Monochrome => (None, None),
-        _ => (Some(plane(u)), Some(plane(v))),
+    let has_chroma = chroma != Chroma::Monochrome;
+    let [mut bit_depth, other] = frame.bit_depths();
+    let [y, u, v] = if !has_chroma || bit_depth == other {
+        let strides = [0, 1, 2].map(|c| frame.plane_size(c).0);
+        let buffer: Arc<dyn Buffer> = Arc::new(Shared(frame));
+        [0, 1, 2].map(|c| Plane::of(Arc::clone(&buffer), c, strides[c], window(c)))
+    } else {
+        // A frame has one depth, so this rare case takes a copy, in which the
+        // window is at the origin.
+        bit_depth = bit_depth.max(other);
+        let mut picture = frame.into_picture();
+        picture.equalize_depths();
+        let own = |plane: oc_hevc::picture::Plane, c: usize| {
+            let [_, _, width, height] = window(c);
+            Plane::of(Arc::new(plane.data), 0, plane.width, [0, 0, width, height])
+        };
+        [own(picture.y, 0), own(picture.u, 1), own(picture.v, 2)]
     };
     Frame {
-        info,
-        y: plane(y),
-        u,
-        v,
+        info: FrameInfo {
+            width,
+            height,
+            bit_depth: bit_depth as u8,
+            chroma,
+        },
+        y,
+        u: has_chroma.then_some(u),
+        v: has_chroma.then_some(v),
     }
 }
 
@@ -151,76 +176,28 @@ fn config_of(length_size: usize, parameter_sets: Vec<Vec<u8>>) -> Config {
             None
         }
     });
+    let display_size = parameter_sets.iter().find_map(|nal| {
+        if nal_type(nal) == Some(33) {
+            oc_hevc::param::Sps::parse_nal(nal)
+                .ok()
+                .map(|sps| {
+                    let (width, height) = sps.crop_window();
+                    (width, height)
+                })
+        } else {
+            None
+        }
+    });
     Config {
         length_size,
         parameter_sets,
         bit_depth,
+        display_size,
     }
-}
-
-fn starts_annex_b(data: &[u8]) -> bool {
-    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
 }
 
 fn nal_type(nal: &[u8]) -> Option<u8> {
     NalHeader::parse(nal).map(|header| header.nal_unit_type)
-}
-
-/// Every NAL unit of `data`, or `None` when `width` does not fit the sample.
-fn walk_nals(data: &[u8], width: usize) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < data.len() {
-        if index + width > data.len() {
-            return None;
-        }
-        let mut length = 0usize;
-        for offset in 0..width {
-            length = (length << 8) | data[index + offset] as usize;
-        }
-        index += width;
-        if length == 0 || index + length > data.len() {
-            return None;
-        }
-        let nal = &data[index..index + length];
-        // Reject lengths that cannot be NAL units: a forbidden zero bit or a
-        // zero temporal id means the width guess is wrong.
-        if length < 2 || nal[0] & 0x80 != 0 || nal[1] & 0x07 == 0 {
-            return None;
-        }
-        out.push(nal);
-        index += length;
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-/// The tolerant walk used when no width fits: keep what parses, stop at the
-/// first length that runs past the end.
-fn walk_prefixes(data: &[u8], width: usize) -> Option<Vec<&[u8]>> {
-    let width = width.clamp(1, 4);
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index + width <= data.len() {
-        let mut length = 0usize;
-        for offset in 0..width {
-            length = (length << 8) | data[index + offset] as usize;
-        }
-        index += width;
-        if length == 0 || index + length > data.len() {
-            break;
-        }
-        out.push(&data[index..index + length]);
-        index += length;
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
 }
 
 #[cfg(test)]

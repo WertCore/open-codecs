@@ -1,519 +1,532 @@
-﻿//! Residual decoding: CAVLC (9.2) and CABAC (9.3), inverse quantization
-//! (8.5.9, 8.5.12.1, 8.5.13.1) and inverse integer transforms (8.5.10,
-//! 8.5.11, 8.5.12.2, 8.5.13.2).
+//! Residual blocks (H.264 7.3.5.3, 9.2, 9.3): each level goes straight to
+//! its place in the transform's input, already scaled (8.5.12.1, 8.5.13.1).
+//! Scaling touches only the coefficients that exist, and the blocks never
+//! have to be cleared or copied.
 
 use crate::bitreader::BitReader;
+use crate::cabac::{Cabac, Engine};
 use crate::error::{Error, Result};
-use crate::tables;
+use crate::mbinfo::{flag, EdgeCtx, MbInfo, ZORDER_TO_RASTER};
+use crate::slice::{cell, cell_of, SliceDecoder, CELLS, GRID, MAX_LEVEL};
+use crate::transform::{scale, ZIGZAG_4X4, ZIGZAG_4X4_T, ZIGZAG_8X8_T};
+use crate::vlc;
 
-/// 4x4 zigzag scan order as raster indices (y*4+x).
-pub const ZIGZAG_4X4: [usize; 16] = [
-    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
+const LEVEL_RANGE: Error = Error::Invalid("coefficient level out of range");
+
+/// Significance / last context increments for 8x8 frame blocks (Table 9-43).
+const SIG8: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+const LAST8: [u8; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
 ];
 
-/// 8x8 zigzag scan order as raster indices (y*8+x), Table 8-14.
-pub const ZIGZAG_8X8: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-];
+/// Context index offsets of a ctxBlockCat: coded_block_flag,
+/// significant_coeff_flag, last_significant_coeff_flag and
+/// coeff_abs_level_minus1 (Tables 9-34 and 9-40), and maxNumCoeff.
+struct Cat {
+    cbf: usize,
+    sig: usize,
+    last: usize,
+    abs: usize,
+    max: usize,
+}
 
-/// Raster scan order (for DC blocks).
-pub const RASTER_4X4: [usize; 16] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-];
-
-/// Parse the level information (9.2.2) returning levels in coded order
-/// and the adapted suffix length.
-fn read_levels(r: &mut BitReader, total: usize, trailing: usize) -> Result<(Vec<i32>, u32)> {
-    let mut levels: Vec<i32> = Vec::with_capacity(total);
-    let mut i = 0usize;
-    // Trailing ones: sign only, magnitude 1.
-    while i < trailing {
-        let sign_flag = r.bit()?;
-        levels.push(if sign_flag == 0 { 1 } else { -1 });
-        i += 1;
+const fn cat(cbf: usize, map: usize, abs: usize, max: usize) -> Cat {
+    Cat {
+        cbf: 85 + cbf,
+        sig: 105 + map,
+        last: 166 + map,
+        abs: 227 + abs,
+        max,
     }
-    let mut suffix_len: u32 = if total > 10 && trailing < 3 { 1 } else { 0 };
-    while i < total {
-        // level_prefix: number of leading zeros before the '1'.
-        let mut prefix: u32 = 0;
-        loop {
-            if r.bit()? == 1 {
+}
+
+const LUMA_DC: Cat = cat(0, 0, 0, 16);
+const LUMA_AC: Cat = cat(4, 15, 10, 15);
+const LUMA_4X4: Cat = cat(8, 29, 20, 16);
+const CHROMA_DC: Cat = cat(12, 44, 30, 4);
+const CHROMA_AC: Cat = cat(16, 47, 39, 15);
+const LUMA_8X8: Cat = Cat {
+    cbf: 0, // not coded for this category
+    sig: 402,
+    last: 417,
+    abs: 426,
+    max: 64,
+};
+
+/// Which increment the contexts of a coefficient's significance use.
+#[derive(Clone, Copy, PartialEq)]
+enum Map {
+    /// The coefficient's index.
+    Index,
+    /// The same, but at most 2.
+    ChromaDc,
+    /// Tables, for 8x8 blocks.
+    Block8,
+}
+
+/// The levels of a block known to be coded (7.3.5.3.3): calls `emit` with
+/// the index and value of each, highest index first. Returns the highest.
+#[inline(always)]
+fn levels(c: &mut Cabac, cat: &Cat, map: Map, mut emit: impl FnMut(usize, i32)) -> Result<usize> {
+    // In registers while the loops run.
+    let mut e: Engine = c.engine;
+    let ctx = &mut c.ctx;
+    let mut index = [0u8; 64];
+    let mut n = 0;
+    let mut i = 0;
+    loop {
+        if i == cat.max - 1 {
+            // Not coded, but the only possibility left.
+            index[n & 63] = i as u8;
+            n += 1;
+            break;
+        }
+        let (sig, last) = match map {
+            Map::Index => (i, i),
+            Map::ChromaDc => (i.min(2), i.min(2)),
+            Map::Block8 => (SIG8[i] as usize, LAST8[i] as usize),
+        };
+        // For both decisions.
+        e.ensure(16);
+        if e.decision_ready(&mut ctx[(cat.sig + sig) & 511]) == 1 {
+            index[n & 63] = i as u8;
+            n += 1;
+            if e.decision_ready(&mut ctx[(cat.last + last) & 511]) == 1 {
                 break;
             }
-            prefix += 1;
-            if prefix > 31 {
-                return Err(Error::Invalid("level_prefix too long"));
-            }
-        }
-        // 9.2.2 steps 2-4: levelSuffixSize is 4 for prefix==14 with
-        // suffixLength==0, level_prefix-3 for prefix>=15, else
-        // suffixLength. levelCode = (Min(15, prefix) << suffixLength) + suffix.
-        let suffix_size: u32 = if prefix == 14 && suffix_len == 0 {
-            4
-        } else if prefix >= 15 {
-            prefix - 3
-        } else {
-            suffix_len
-        };
-        let mut level_code: i64 = (prefix.min(15) as i64) << suffix_len;
-        if suffix_size > 0 {
-            level_code += r.u(suffix_size)? as i64;
-        }
-        if prefix >= 15 && suffix_len == 0 {
-            level_code += 15;
-        }
-        if prefix >= 16 {
-            level_code += (1i64 << (prefix - 3)) - 4096;
-        }
-        if i == trailing && trailing < 3 {
-            level_code += 2;
-        }
-        let level = if level_code % 2 == 0 {
-            (level_code + 2) >> 1
-        } else {
-            (-(level_code) - 1) >> 1
-        } as i32;
-        levels.push(level);
-        if suffix_len == 0 {
-            suffix_len = 1;
-        }
-        if (level as i64).abs() > (3i64 << (suffix_len - 1)) && suffix_len < 6 {
-            suffix_len += 1;
         }
         i += 1;
     }
-    Ok((levels, suffix_len))
-}
-
-fn decode_total_zeros(r: &mut BitReader, max_num_coeff: usize, tz_vlc_index: usize) -> Result<usize> {
-    if tz_vlc_index >= max_num_coeff {
-        return Ok(0);
-    }
-    let table = if max_num_coeff == 4 {
-        tables::total_zeros_chroma_dc_2x2(tz_vlc_index)
-    } else if max_num_coeff == 8 {
-        tables::total_zeros_chroma_dc_2x4(tz_vlc_index)
-    } else {
-        tables::total_zeros_table(tz_vlc_index)
-    };
-    Ok(tables::decode_vlc(r, table)? as usize)
-}
-
-/// Parse one CAVLC residual block (9.2) with an arbitrary coefficient
-/// count (`max_num_coeff` 4, 8, 15, 16 or 64). `nc` selects the coeff_token
-/// VLC (negative values are the chroma DC cases), `scan` maps scan index ->
-/// raster position within the block and must hold at least `max_num_coeff`
-/// entries. Returns a `max_num_coeff`-long level array indexed by raster
-/// position, plus TotalCoeff. For AC blocks index 0 (the DC position) is
-/// always 0.
-pub fn parse_residual_block(
-    r: &mut BitReader,
-    nc: i32,
-    max_num_coeff: usize,
-    scan: &[usize],
-) -> Result<(Vec<i32>, u8)> {
-    if scan.len() < max_num_coeff {
-        return Err(Error::Invalid("scan shorter than max_num_coeff"));
-    }
-    let table = tables::coeff_token_table(nc);
-    let token = tables::decode_vlc(r, table)?;
-    let (total_u8, trailing_u8) = tables::unpack_coeff_token(token);
-    let total = total_u8 as usize;
-    let trailing = trailing_u8 as usize;
-    // AC blocks are passed maxNumCoeff = 15 (scan 0 maps to raster 1..15);
-    // keep the historical 16-entry raster-indexed layout for those, and
-    // size larger blocks (8x8, 64 coeffs) from maxNumCoeff.
-    let mut out = vec![0i32; max_num_coeff.max(16)];
-    if total == 0 {
-        return Ok((out, 0));
-    }
-    if total > max_num_coeff || total > 16 {
-        return Err(Error::Invalid("TotalCoeff exceeds maxNumCoeff"));
-    }
-    let (levels, _suffix_len) = read_levels(r, total, trailing)?;
-    // total_zeros (9.2.3)
-    let mut zeros_left = if total < max_num_coeff {
-        decode_total_zeros(r, max_num_coeff, total)?
-    } else {
-        0
-    };
-    // runVal[i] for i in 0..total-1, and the final value is the leftover.
-    let mut runs = vec![0usize; total];
-    for run in runs.iter_mut().take(total.saturating_sub(1)) {
-        if zeros_left > 0 {
-            let table = tables::run_before_table(zeros_left);
-            let v = tables::decode_vlc(r, table)? as usize;
-            if v > zeros_left {
-                return Err(Error::Invalid("run_before exceeds zerosLeft"));
+    // ctxIdxInc of the first bin counts levels equal to 1 until one is
+    // greater; that of the others counts the greater ones (9.3.3.1.3).
+    let mut first = 1usize;
+    let mut rest = 5usize;
+    let rest_max = if map == Map::ChromaDc { 8 } else { 9 };
+    for &i in index[..n].iter().rev() {
+        let mut abs = 1i32;
+        e.ensure(16);
+        if e.decision_ready(&mut ctx[(cat.abs + first) & 511]) == 0 {
+            first += (first != 0 && first < 4) as usize;
+        } else {
+            abs = 2;
+            let state = &mut ctx[(cat.abs + rest) & 511];
+            while abs < 15 && e.decision(state) == 1 {
+                abs += 1;
             }
-            *run = v;
+            if abs == 15 {
+                // By way of a copy, or `e` would have to stay in memory.
+                let mut long = e;
+                let suffix = long.exp_golomb(0);
+                e = long;
+                abs += suffix.ok_or(Error::Invalid("coeff_abs_level suffix too long"))?;
+                if abs > MAX_LEVEL + 1 {
+                    return Err(LEVEL_RANGE);
+                }
+            }
+            first = 0;
+            rest = (rest + 1).min(rest_max);
         }
-        zeros_left -= *run;
-    }
-    if total > 0 {
-        runs[total - 1] = zeros_left;
-    }
-    // Combine level and run information (9.2.4).
-    let mut coeff_num: i32 = -1;
-    for i in (0..total).rev() {
-        coeff_num += runs[i] as i32 + 1;
-        if coeff_num < 0 || coeff_num as usize >= max_num_coeff {
-            return Err(Error::Invalid("coefficient position out of range"));
+        let level = e.bypass_sign(abs);
+        // The magnitude 2^15 is legal only as a negative level.
+        if level > MAX_LEVEL {
+            return Err(LEVEL_RANGE);
         }
-        let raster = scan[coeff_num as usize];
-        if raster >= out.len() {
-            return Err(Error::Invalid("coefficient raster position out of range"));
-        }
-        out[raster] = levels[i];
+        emit(i as usize, level);
     }
-    Ok((out, total_u8))
+    c.engine = e;
+    Ok(index[(n - 1) & 63] as usize)
 }
 
-/// LevelScale4x4(m, i, j) = weightScale4x4(i, j) * normAdjust4x4(m, i, j)
-/// (8.5.9, 8-313..8-315) for the flat default scaling lists
-/// (weightScale4x4 = 16): the (m, position) matrix selected by the
-/// coefficient parity, multiplied by 16.
-pub fn level_scale(qp: i32, x: usize, y: usize) -> i32 {
-    const V: [[i32; 3]; 6] = [
-        [10, 16, 13],
-        [11, 18, 14],
-        [13, 20, 16],
-        [14, 23, 18],
-        [16, 25, 20],
-        [18, 29, 23],
-    ];
-    let m = ((qp % 6) + 6) % 6;
-    let cat = match (x % 2, y % 2) {
-        (0, 0) => 0,
-        (1, 1) => 1,
-        _ => 2,
-    };
-    16 * V[m as usize][cat]
+#[inline(never)]
+fn block_4x4(
+    c: &mut Cabac,
+    cat: &Cat,
+    out: &mut [i16; 16],
+    ls: &[i32; 16],
+    qp_per: u32,
+) -> Result<usize> {
+    let skip = 16 - cat.max;
+    levels(c, cat, Map::Index, |i, level| {
+        let at = ZIGZAG_4X4_T[(i + skip) & 15] as usize & 15;
+        out[at] = scale::<4>(level, ls[at], qp_per);
+    })
 }
 
-/// Chroma QP table (Table 8-15): QPC as a function of qPI (0..=51)
-/// generated from the spec PDF; QPC = qPI for qPI < 30.
-pub const CHROMA_QP_TABLE: [i32; 52] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 29, 30,
-    31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38,
-    39, 39, 39, 39,
-];
-
-/// Derive QPC for a chroma component from QPY (8.5.8, 8-bit).
-pub fn chroma_qp(qpy: i32, offset: i32) -> i32 {
-    let qpi = (qpy + offset).clamp(0, 51) as usize;
-    CHROMA_QP_TABLE[qpi]
+#[inline(never)]
+fn block_8x8(c: &mut Cabac, out: &mut [i16; 64], ls: &[i32; 64], qp_per: u32) -> Result<usize> {
+    levels(c, &LUMA_8X8, Map::Block8, |i, level| {
+        let at = ZIGZAG_8X8_T[i & 63] as usize & 63;
+        out[at] = scale::<6>(level, ls[at], qp_per);
+    })
 }
 
-/// Scaling process for residual 4x4 blocks (8.5.12.1). `skip_dc` is true
-/// when c00 is handled by another process (Intra_16x16 luma or chroma DC):
-/// d00 is then just c00, passed through.
-pub fn dequant_4x4(levels: &[i32; 16], qp: i32, skip_dc: bool) -> [[i32; 4]; 4] {
-    let mut d = [[0i32; 4]; 4];
-    for y in 0..4 {
-        for x in 0..4 {
-            let c = levels[y * 4 + x] as i64;
-            let ls = level_scale(qp, x, y) as i64;
-            d[y][x] = if skip_dc && x == 0 && y == 0 {
-                c as i32
-            } else if qp >= 24 {
-                ((c * ls) << (qp / 6 - 4)) as i32
-            } else {
-                ((c * ls + (1 << (3 - qp / 6))) >> (4 - qp / 6)) as i32
-            };
-        }
-    }
-    d
-}
+/// Neighbour value of an unavailable block for the CAVLC grid. Sums with it
+/// tell apart how many neighbours there are.
+const NZ_UNAVAILABLE: u8 = 64;
 
-/// LevelScale8x8(m, i, j) = weightScale8x8(i, j) * normAdjust8x8(m, i, j)
-/// (8.5.9, 8-316..8-318) for the flat default scaling lists
-/// (weightScale8x8 = 16).
-pub fn level_scale_8x8(qp: i32, x: usize, y: usize) -> i32 {
-    const V: [[i32; 6]; 6] = [
-        [20, 18, 32, 19, 25, 24],
-        [22, 19, 35, 21, 28, 26],
-        [26, 23, 42, 24, 33, 31],
-        [28, 25, 45, 26, 35, 33],
-        [32, 28, 51, 30, 40, 38],
-        [36, 32, 58, 34, 46, 43],
-    ];
-    let m = ((qp % 6) + 6) % 6;
-    let (x4, y4) = (x % 4, y % 4);
-    let cat = if (x4, y4) == (0, 0) {
-        0
-    } else if (x % 2, y % 2) == (1, 1) {
-        1
-    } else if (x4, y4) == (2, 2) {
-        2
-    } else if (x4, y % 2) == (0, 1) || (x % 2, y4) == (1, 0) {
-        3
-    } else if (x4, y4) == (0, 2) || (x4, y4) == (2, 0) {
-        4
+/// nC (9.2.1) from the grid values of blocks A and B.
+#[inline(always)]
+fn nc(a: u8, b: u8) -> usize {
+    let sum = (a + b) as usize;
+    if sum < NZ_UNAVAILABLE as usize {
+        (sum + 1) >> 1
     } else {
-        5
-    };
-    16 * V[m as usize][cat]
+        sum & (NZ_UNAVAILABLE as usize - 1)
+    }
 }
 
-/// Scaling process for residual 8x8 blocks (8.5.13.1, 8-356/8-357).
-pub fn dequant_8x8(levels: &[i32; 64], qp: i32) -> [[i32; 8]; 8] {
-    let mut d = [[0i32; 8]; 8];
-    for y in 0..8 {
-        for x in 0..8 {
-            let c = levels[y * 8 + x] as i64;
-            let ls = level_scale_8x8(qp, x, y) as i64;
-            d[y][x] = if qp >= 36 {
-                ((c * ls) << (qp / 6 - 6)) as i32
+impl SliceDecoder<'_> {
+    /// Put the neighbours' coefficient counts around the macroblock, with
+    /// `none` for those of unavailable macroblocks, and clear its own.
+    fn load_nz(&mut self, chroma_ac: bool, none: u8) {
+        let missing = EdgeCtx {
+            nz: [none; 4],
+            nz_c: [[none; 2]; 2],
+            ..EdgeCtx::NONE
+        };
+        let a = if self.nb.flags_a == 0 {
+            &missing
+        } else {
+            &self.left
+        };
+        let b = if self.nb.flags_b == 0 {
+            &missing
+        } else {
+            &self.cur.top[self.mb_x]
+        };
+        let mb = &mut *self.mb;
+        mb.nz = [0; CELLS];
+        mb.nz[cell(0, -1)..][..4].copy_from_slice(&b.nz);
+        for k in 0..4 {
+            mb.nz[cell(-1, k as isize)] = a.nz[k];
+        }
+        if chroma_ac {
+            for (grid, (a, b)) in mb.nz_c.iter_mut().zip(a.nz_c.iter().zip(&b.nz_c)) {
+                *grid = [0, b[0], b[1], 0, a[0], 0, 0, 0, a[1], 0, 0, 0];
+            }
+        }
+    }
+
+    pub(crate) fn residual_cabac(&mut self, c: &mut Cabac, info: &mut MbInfo) -> Result<()> {
+        let intra = info.is(flag::INTRA);
+        let intra16 = info.is(flag::INTRA16);
+        let cbp_chroma = info.cbp >> 4;
+        self.load_nz(cbp_chroma == 2, intra as u8);
+        // coded_block_flag of the neighbours' DC blocks (9.3.3.1.1.9).
+        let cbf_dc = |flags: u16, a: usize| {
+            if flags == 0 {
+                -(intra as i8) as u8
             } else {
-                ((c * ls + (1 << (5 - qp / 6))) >> (6 - qp / 6)) as i32
-            };
-        }
-    }
-    d
-}
+                self.cur.mb_infos[a].cbf_dc
+            }
+        };
+        let dc_a = cbf_dc(self.nb.flags_a, self.nb.a);
+        let dc_b = cbf_dc(self.nb.flags_b, self.nb.b);
+        let dc_inc = |bit: u8| ((dc_a >> bit & 1) + 2 * (dc_b >> bit & 1)) as usize;
+        let mb = &mut *self.mb;
+        let (qp_rem, qp_per) = (self.qp as usize % 6, self.qp as u32 / 6);
 
-/// One-dimensional 8-point inverse transform shared by the horizontal
-/// and vertical passes of 8.5.13.2 (8-358..8-381).
-fn idct8_1d(d: &[i32; 8]) -> [i32; 8] {
-    let e0 = d[0] + d[4];
-    let e1 = -d[3] + d[5] - d[7] - (d[7] >> 1);
-    let e2 = d[0] - d[4];
-    let e3 = d[1] + d[7] - d[3] - (d[3] >> 1);
-    let e4 = (d[2] >> 1) - d[6];
-    let e5 = -d[1] + d[7] + d[5] + (d[5] >> 1);
-    let e6 = d[2] + (d[6] >> 1);
-    let e7 = d[3] + d[5] + d[1] + (d[1] >> 1);
-    let f0 = e0 + e6;
-    let f1 = e1 + (e7 >> 2);
-    let f2 = e2 + e4;
-    let f3 = e3 + (e5 >> 2);
-    let f4 = e2 - e4;
-    let f5 = (e3 >> 2) - e5;
-    let f6 = e0 - e6;
-    let f7 = e7 - (e1 >> 2);
-    [
-        f0 + f7,
-        f2 + f5,
-        f4 + f3,
-        f6 + f1,
-        f6 - f1,
-        f4 - f3,
-        f2 - f5,
-        f0 - f7,
-    ]
-}
+        if intra16 {
+            mb.dc = [0; 16];
+            if c.decision(LUMA_DC.cbf + dc_inc(0)) == 1 {
+                info.cbf_dc |= 1;
+                levels(c, &LUMA_DC, Map::Index, |i, level| {
+                    mb.dc[ZIGZAG_4X4[i & 15]] = level;
+                })?;
+            }
+        }
+        if info.is(flag::TRANSFORM8) {
+            let ls = &self.ls.ls8[!intra as usize][qp_rem];
+            for q in 0..4 {
+                if info.cbp >> q & 1 != 0 {
+                    let out = (&mut mb.luma[q * 64..][..64])
+                        .try_into()
+                        .expect("64 values");
+                    let last = block_8x8(c, out, ls, qp_per)?;
+                    let b = ZORDER_TO_RASTER[q * 4];
+                    mb.coded |= 1 << b;
+                    mb.dc_only |= ((last == 0) as u32) << b;
+                    crate::slice::fill(&mut mb.nz, cell_of(b), 2, 2, 1);
+                }
+            }
+        } else {
+            let ls = &self.ls.ls4[if intra { 0 } else { 3 }][qp_rem];
+            let cat = if intra16 { &LUMA_AC } else { &LUMA_4X4 };
+            for (z, b) in ZORDER_TO_RASTER.into_iter().enumerate() {
+                if info.cbp >> (z / 4) & 1 == 0 {
+                    continue;
+                }
+                let at = cell_of(b);
+                let inc = (mb.nz[at - 1] != 0) as usize + 2 * (mb.nz[at - GRID] != 0) as usize;
+                if c.decision(cat.cbf + inc) == 1 {
+                    let out = (&mut mb.luma[z * 16..][..16])
+                        .try_into()
+                        .expect("16 values");
+                    let last = block_4x4(c, cat, out, ls, qp_per)?;
+                    mb.nz[at] = 1;
+                    mb.coded |= 1 << b;
+                    mb.dc_only |= ((last == 0) as u32) << b;
+                }
+            }
+        }
+        if self.chroma && cbp_chroma != 0 {
+            for comp in 0..2 {
+                mb.cdc[comp] = [0; 4];
+                if c.decision(CHROMA_DC.cbf + dc_inc(comp as u8 + 1)) == 1 {
+                    info.cbf_dc |= 2 << comp;
+                    levels(c, &CHROMA_DC, Map::ChromaDc, |i, level| {
+                        mb.cdc[comp][i & 3] = level;
+                    })?;
+                }
+            }
+        }
+        if self.chroma && cbp_chroma == 2 {
+            for comp in 0..2 {
+                let qpc = self.qpc[comp];
+                let ls = &self.ls.ls4[comp + if intra { 1 } else { 4 }][qpc % 6];
+                for b in 0..4 {
+                    let at = 5 + 4 * (b / 2) + b % 2;
+                    let nz = &mut mb.nz_c[comp];
+                    let inc = (nz[at - 1] != 0) as usize + 2 * (nz[at - 4] != 0) as usize;
+                    if c.decision(CHROMA_AC.cbf + inc) == 1 {
+                        nz[at] = 1;
+                        let out = &mut mb.chroma[comp][b * 16..][..16];
+                        let out = out.try_into().expect("16 values");
+                        block_4x4(c, &CHROMA_AC, out, ls, qpc as u32 / 6)?;
+                        mb.coded |= 1 << (16 + 4 * comp + b);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
-/// Transformation process for residual 8x8 blocks (8.5.13.2).
-/// Input is the 8x8 scaled coefficient array d; output is the 8x8
-/// residual sample array r (eq 8-406: (mij + 32) >> 6).
-pub fn inverse_transform_8x8(w: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
-    // Horizontal pass on rows.
-    let mut g = [[0i32; 8]; 8];
-    for i in 0..8 {
-        g[i] = idct8_1d(&w[i]);
-    }
-    // Vertical pass on columns of g.
-    let mut m = [[0i32; 8]; 8];
-    for j in 0..8 {
-        let col = [g[0][j], g[1][j], g[2][j], g[3][j], g[4][j], g[5][j], g[6][j], g[7][j]];
-        let out = idct8_1d(&col);
-        for i in 0..8 {
-            m[i][j] = out[i];
+    pub(crate) fn residual_cavlc(&mut self, r: &mut BitReader, info: &mut MbInfo) -> Result<()> {
+        let intra = info.is(flag::INTRA);
+        let intra16 = info.is(flag::INTRA16);
+        let cbp_chroma = info.cbp >> 4;
+        self.load_nz(cbp_chroma == 2, NZ_UNAVAILABLE);
+        let mb = &mut *self.mb;
+        let (qp_rem, qp_per) = (self.qp as usize % 6, self.qp as u32 / 6);
+        if intra16 {
+            mb.dc = [0; 16];
+            let at = cell(0, 0);
+            let table = vlc::CoeffToken::Nc(nc(mb.nz[at - 1], mb.nz[at - GRID]));
+            vlc::residual_block(r, table, 16, |i, level| {
+                mb.dc[ZIGZAG_4X4[i & 15]] = level;
+            })?;
         }
-    }
-    let mut r = [[0i32; 8]; 8];
-    for i in 0..8 {
-        for j in 0..8 {
-            r[i][j] = (m[i][j] + 32) >> 6;
-        }
-    }
-    r
-}
-
-/// Inverse Hadamard transform for the Intra_16x16 luma DC block with
-/// scaling (8.5.10). Returns the 16 scaled DC values dcY.
-pub fn intra16_luma_dc(dc_levels: &[i32; 16], qp: i32) -> [[i32; 4]; 4] {
-    let mut c = [[0i64; 4]; 4];
-    for y in 0..4 {
-        for x in 0..4 {
-            c[y][x] = dc_levels[y * 4 + x] as i64;
-        }
-    }
-    // f = H * c * H (H rows: [1 1 1 1], [1 1 -1 -1], [1 -1 -1 1], [1 -1 1 -1])
-    let mut tmp = [[0i64; 4]; 4];
-    for i in 0..4 {
-        let (a, b, cc, d) = (c[i][0], c[i][1], c[i][2], c[i][3]);
-        tmp[i][0] = a + b + cc + d;
-        tmp[i][1] = a + b - cc - d;
-        tmp[i][2] = a - b - cc + d;
-        tmp[i][3] = a - b + cc - d;
-    }
-    let mut f = [[0i64; 4]; 4];
-    for j in 0..4 {
-        let (a, b, cc, d) = (tmp[0][j], tmp[1][j], tmp[2][j], tmp[3][j]);
-        f[0][j] = a + b + cc + d;
-        f[1][j] = a + b - cc - d;
-        f[2][j] = a - b - cc + d;
-        f[3][j] = a - b + cc - d;
-    }
-    let ls = level_scale(qp, 0, 0) as i64;
-    let mut out = [[0i32; 4]; 4];
-    for y in 0..4 {
-        for x in 0..4 {
-            out[y][x] = if qp >= 36 {
-                ((f[y][x] * ls) << (qp / 6 - 6)) as i32
+        let ls4 = &self.ls.ls4[if intra { 0 } else { 3 }][qp_rem];
+        let ls8 = &self.ls.ls8[!intra as usize][qp_rem];
+        for z in 0..16 {
+            if info.cbp >> (z / 4) & 1 == 0 {
+                continue;
+            }
+            let b = ZORDER_TO_RASTER[z];
+            let at = cell_of(b);
+            let table = vlc::CoeffToken::Nc(nc(mb.nz[at - 1], mb.nz[at - GRID]));
+            let mut last = 0;
+            let total = if info.is(flag::TRANSFORM8) {
+                // The four blocks interleave the coefficients of the 8x8.
+                let out = &mut mb.luma[z / 4 * 64..][..64];
+                vlc::residual_block(r, table, 16, |i, level| {
+                    let at = ZIGZAG_8X8_T[(4 * i + z % 4) & 63] as usize & 63;
+                    out[at] = scale::<6>(level, ls8[at], qp_per);
+                    last |= 4 * i + z % 4;
+                })?
             } else {
-                ((f[y][x] * ls + (1 << (5 - qp / 6))) >> (6 - qp / 6)) as i32
+                let out = &mut mb.luma[z * 16..][..16];
+                let skip = intra16 as usize;
+                vlc::residual_block(r, table, 16 - skip, |i, level| {
+                    let at = ZIGZAG_4X4_T[(i + skip) & 15] as usize & 15;
+                    out[at] = scale::<4>(level, ls4[at], qp_per);
+                    last |= i;
+                })?
             };
+            mb.nz[at] = total;
+            if total != 0 {
+                mb.coded |= 1 << b;
+                mb.dc_only |= ((last == 0) as u32) << b;
+            }
         }
-    }
-    out
-}
-
-/// Transformation process for chroma DC coefficients (8.5.11.1) and
-/// scaling (8.5.11.2) for 4:2:0 (2x2). Returns the 4 scaled DC values
-/// dcC[0..4] in raster order.
-pub fn chroma_dc_420(dc_levels: &[i32; 4], qp: i32) -> [i32; 4] {
-    let c = [[dc_levels[0] as i64, dc_levels[1] as i64], [dc_levels[2] as i64, dc_levels[3] as i64]];
-    let mut f = [[0i64; 2]; 2];
-    for i in 0..2 {
-        f[i][0] = c[i][0] + c[i][1];
-        f[i][1] = c[i][0] - c[i][1];
-    }
-    for j in 0..2 {
-        let (a, b) = (f[0][j], f[1][j]);
-        f[0][j] = a + b;
-        f[1][j] = a - b;
-    }
-    let ls = level_scale(qp, 0, 0) as i64;
-    let mut out = [0i32; 4];
-    for y in 0..2 {
-        for x in 0..2 {
-            out[y * 2 + x] = (((f[y][x] * ls) << (qp / 6)) >> 5) as i32;
+        if self.chroma && cbp_chroma != 0 {
+            for dc in &mut mb.cdc {
+                *dc = [0; 4];
+                vlc::residual_block(r, vlc::CoeffToken::ChromaDc, 4, |i, level| {
+                    dc[i & 3] = level;
+                })?;
+            }
         }
-    }
-    out
-}
-
-/// 4x4 inverse core transform (8.5.12.2) on a dequantized block.
-/// Returns residual samples.
-pub fn inverse_transform_4x4(w: &[[i32; 4]; 4]) -> [[i32; 4]; 4] {
-    // Horizontal pass: rows transformed with the 1-D inverse transform.
-    let mut f = [[0i32; 4]; 4];
-    for i in 0..4 {
-        let (d0, d1, d2, d3) = (w[i][0], w[i][1], w[i][2], w[i][3]);
-        let e0 = d0 + d2;
-        let e1 = d0 - d2;
-        let e2 = (d1 >> 1) - d3;
-        let e3 = d1 + (d3 >> 1);
-        f[i][0] = e0 + e3;
-        f[i][1] = e1 + e2;
-        f[i][2] = e1 - e2;
-        f[i][3] = e0 - e3;
-    }
-    // Vertical pass on columns.
-    let mut h = [[0i32; 4]; 4];
-    for j in 0..4 {
-        let (f0, f1, f2, f3) = (f[0][j], f[1][j], f[2][j], f[3][j]);
-        let g0 = f0 + f2;
-        let g1 = f0 - f2;
-        let g2 = (f1 >> 1) - f3;
-        let g3 = f1 + (f3 >> 1);
-        h[0][j] = g0 + g3;
-        h[1][j] = g1 + g2;
-        h[2][j] = g1 - g2;
-        h[3][j] = g0 - g3;
-    }
-    let mut out = [[0i32; 4]; 4];
-    for y in 0..4 {
-        for x in 0..4 {
-            out[y][x] = (h[y][x] + 32) >> 6;
+        if self.chroma && cbp_chroma == 2 {
+            for comp in 0..2 {
+                let qpc = self.qpc[comp];
+                let ls = &self.ls.ls4[comp + if intra { 1 } else { 4 }][qpc % 6];
+                for b in 0..4 {
+                    let at = 5 + 4 * (b / 2) + b % 2;
+                    let nz = &mut mb.nz_c[comp];
+                    let table = vlc::CoeffToken::Nc(nc(nz[at - 1], nz[at - 4]));
+                    let out = &mut mb.chroma[comp][b * 16..][..16];
+                    nz[at] = vlc::residual_block(r, table, 15, |i, level| {
+                        let at = ZIGZAG_4X4_T[(i + 1) & 15] as usize & 15;
+                        out[at] = scale::<4>(level, ls[at], qpc as u32 / 6);
+                    })?;
+                    mb.coded |= ((nz[at] != 0) as u32) << (16 + 4 * comp + b);
+                }
+            }
         }
+        Ok(())
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec_tables::{RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
 
     #[test]
-    fn dc_transform_constant() {
-        // DC-only dequantized block -> constant residual after transform.
-        let mut w = [[0i32; 4]; 4];
-        w[0][0] = 640;
-        let e = inverse_transform_4x4(&w);
-        for row in e.iter() {
-            for &v in row.iter() {
-                assert_eq!(v, 10);
+    fn nc_follows_9_2_1() {
+        const NONE: u8 = NZ_UNAVAILABLE;
+        for (a, b, want) in [
+            (0, 0, 0),
+            (3, 4, 4),
+            (16, 16, 16),
+            (NONE, 5, 5),
+            (7, NONE, 7),
+        ] {
+            assert_eq!(nc(a, b), want);
+        }
+        assert_eq!(nc(NONE, NONE), 0);
+    }
+
+    /// The encoder of 9.3.4.2, with the contexts of a decoder that starts.
+    struct Encoder {
+        low: u32,
+        range: u32,
+        outstanding: u32,
+        first: bool,
+        bits: Vec<u8>,
+        ctx: [u8; 512],
+    }
+
+    impl Encoder {
+        fn put(&mut self, bit: u8) {
+            if !std::mem::take(&mut self.first) {
+                self.bits.push(bit);
+            }
+            for _ in 0..std::mem::take(&mut self.outstanding) {
+                self.bits.push(1 - bit);
             }
         }
-    }
-
-    #[test]
-    fn level_scale_parity() {
-        // qP % 6 == 0: weightScale (16) times normAdjust (even,even)=10,
-        // (odd,odd)=16, mixed=13.
-        assert_eq!(level_scale(0, 0, 0), 160);
-        assert_eq!(level_scale(0, 1, 1), 256);
-        assert_eq!(level_scale(0, 1, 0), 208);
-        assert_eq!(level_scale(0, 0, 1), 208);
-    }
-
-    #[test]
-    fn level_scale_8x8_cases() {
-        // qP % 6 == 0: v row [20, 18, 32, 19, 25, 24] times weightScale 16.
-        assert_eq!(level_scale_8x8(0, 0, 0), 16 * 20);
-        assert_eq!(level_scale_8x8(0, 1, 1), 16 * 18);
-        assert_eq!(level_scale_8x8(0, 2, 2), 16 * 32);
-        assert_eq!(level_scale_8x8(0, 0, 1), 16 * 19);
-        assert_eq!(level_scale_8x8(0, 1, 4), 16 * 19);
-        assert_eq!(level_scale_8x8(0, 0, 2), 16 * 25);
-        assert_eq!(level_scale_8x8(0, 2, 0), 16 * 25);
-        // (i%2,j%2)=(1,0) -> v3=19.
-        assert_eq!(level_scale_8x8(0, 1, 0), 16 * 19);
-        assert_eq!(level_scale_8x8(0, 1, 2), 16 * 24);
-        assert_eq!(level_scale_8x8(0, 0, 7), 16 * 19);
-        assert_eq!(level_scale_8x8(0, 7, 7), 16 * 18);
-        assert_eq!(level_scale_8x8(5, 0, 0), 16 * 36);
-    }
-
-    #[test]
-    fn dc_transform_8x8_constant() {
-        // DC-only 8x8 block: the 1-D transform maps [d,0..0] to d in
-        // every output; final rounding (m + 32) >> 6.
-        let mut w = [[0i32; 8]; 8];
-        w[0][0] = 1024;
-        let r = inverse_transform_8x8(&w);
-        let hidct = idct8_1d(&[1024, 0, 0, 0, 0, 0, 0, 0]);
-        assert!(hidct.iter().all(|&v| v == 1024));
-        let expect = (hidct[0] + 32) >> 6;
-        for i in 0..8 {
-            for j in 0..8 {
-                assert_eq!(r[i][j], expect, "r[{i}][{j}]");
+        fn renorm(&mut self) {
+            while self.range < 256 {
+                self.shift();
+                self.range <<= 1;
+                self.low <<= 1;
             }
         }
+        /// Outputs a bit of `low`, or notes that it is not known yet.
+        fn shift(&mut self) {
+            if self.low < 256 {
+                self.put(0);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put(1);
+            } else {
+                self.low -= 256;
+                self.outstanding += 1;
+            }
+        }
+        fn decision(&mut self, at: usize, bin: u8) {
+            let (state, mps) = ((self.ctx[at] >> 1) as usize, self.ctx[at] & 1);
+            let lps = RANGE_TAB_LPS[state][(self.range >> 6 & 3) as usize] as u32;
+            self.range -= lps;
+            self.ctx[at] = if bin == mps {
+                TRANS_IDX_MPS[state] << 1 | mps
+            } else {
+                self.low += self.range;
+                self.range = lps;
+                TRANS_IDX_LPS[state] << 1 | if state == 0 { bin } else { mps }
+            };
+            self.renorm();
+        }
+        fn bypass(&mut self, bin: u8) {
+            // As 9.3.4.4, but doubling after the choice of the bit.
+            self.low = 2 * self.low + bin as u32 * self.range;
+            if self.low >= 1024 {
+                self.put(1);
+                self.low -= 1024;
+            } else if self.low < 512 {
+                self.put(0);
+            } else {
+                self.low -= 512;
+                self.outstanding += 1;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            for _ in 0..10 {
+                self.shift();
+                self.low <<= 1;
+            }
+            let byte = |bits: &[u8]| (0..8).fold(0, |v, i| v << 1 | bits.get(i).unwrap_or(&0));
+            let mut out: Vec<u8> = self.bits.chunks(8).map(byte).collect();
+            out.extend([0; 16]);
+            out
+        }
+    }
+
+    /// A block with nothing but this level at index 0.
+    fn one_level(cat: &Cat, level: i32) -> Vec<u8> {
+        let ctx = Cabac::new(&[0; 16], 0, 26, 0).unwrap().ctx;
+        let mut e = Encoder {
+            low: 0,
+            range: 510,
+            outstanding: 0,
+            first: true,
+            bits: Vec::new(),
+            ctx: std::array::from_fn(|i| ctx[i]),
+        };
+        e.decision(cat.sig, 1);
+        e.decision(cat.last, 1);
+        // coeff_abs_level_minus1: 14 ones, then Exp-Golomb of order 0.
+        let rest = level.unsigned_abs() - 1 - 14;
+        e.decision(cat.abs + 1, 1);
+        (0..13).for_each(|_| e.decision(cat.abs + 5, 1));
+        let k = (rest + 1).ilog2();
+        (0..k).for_each(|_| e.bypass(1));
+        e.bypass(0);
+        (0..k)
+            .rev()
+            .for_each(|i| e.bypass((rest + 1 >> i & 1) as u8));
+        e.bypass((level < 0) as u8);
+        e.finish()
     }
 
     #[test]
-    fn zz8x8_is_bijection() {
-        let mut seen = [false; 64];
-        for &p in ZIGZAG_8X8.iter() {
-            assert!(!seen[p]);
-            seen[p] = true;
+    fn levels_end_where_16_bits_do() {
+        let cat = &LUMA_4X4;
+        for (level, ok) in [
+            (15, true),
+            (-300, true),
+            (MAX_LEVEL, true),
+            (-MAX_LEVEL - 1, true),
+            (MAX_LEVEL + 1, false),
+            (MAX_LEVEL + 2, false),
+            (-MAX_LEVEL - 2, false),
+        ] {
+            let data = one_level(cat, level);
+            let mut c = Cabac::new(&data, 0, 26, 0).unwrap();
+            let mut got = Vec::new();
+            let result = levels(&mut c, cat, Map::Index, |i, v| got.push((i, v)));
+            if ok {
+                assert_eq!((result.ok(), got), (Some(0), vec![(0, level)]));
+            } else {
+                assert_eq!((result.err(), got), (Some(LEVEL_RANGE), vec![]), "{level}");
+            }
         }
-        assert!(seen.iter().all(|&s| s));
-        // Table 8-14 first and last entries.
-        assert_eq!(ZIGZAG_8X8[0], 0);
-        assert_eq!(ZIGZAG_8X8[63], 63);
-        assert_eq!(ZIGZAG_8X8[1], 1);
-        assert_eq!(ZIGZAG_8X8[2], 8);
-        assert_eq!(ZIGZAG_8X8[62], 62);
     }
 }
-

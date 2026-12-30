@@ -40,6 +40,13 @@ $ocplay = Join-Path $binDir 'ocplay.exe'
 $occodecs = Join-Path $binDir 'occodecs.exe'
 $dshowDll = Join-Path $binDir 'oc_dshow.dll'
 $mftDll = Join-Path $binDir 'oc_mft.dll'
+# The Media Foundation transform must be loadable by AppContainer apps such
+# as the modern Media Player.  A DLL under %LOCALAPPDATA% is not: packaged
+# apps cannot traverse a user profile.  Install the transform machine-wide
+# instead; Program Files grants ALL APPLICATION PACKAGES read/traverse.
+$machineDir = Join-Path ${env:ProgramFiles} 'open-codecs'
+$machineBin = Join-Path $machineDir 'bin'
+$machineMft = Join-Path $machineBin 'oc_mft.dll'
 $command = '"{0}" "%1"' -f $ocplay
 
 function Test-Administrator {
@@ -152,7 +159,7 @@ $dshowRegistered = $false
 if (Test-Path -LiteralPath $dshowDll) {
 Write-Host 'Registering the DirectShow decoder filter...'
 $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', $dshowDll) -Wait -PassThru
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s "{0}"' -f $dshowDll) -Wait -PassThru
 $dshowRegistered = $process.ExitCode -eq 0
 if (-not $dshowRegistered) {
 Write-Host "warning: regsvr32 returned $($process.ExitCode); the DirectShow filter may not be registered"
@@ -162,15 +169,42 @@ Write-Host 'warning: oc_dshow.dll was not built; skipping DirectShow registratio
 }
 
 # Media Foundation registration is machine-wide (HKLM); it makes Media
-# Player, Films & TV and every other MF application see the codecs.
+# Player, Films & TV and every other MF application see the codecs.  The DLL
+# itself must also live where a packaged app can load it, hence Program Files.
 $mftRegistered = $false
+$mftPath = $null
 if (Test-Path -LiteralPath $mftDll) {
 if ($registerMft) {
-Write-Host 'Registering the Media Foundation decoder transform...'
+New-Item -ItemType Directory -Force -Path $machineBin | Out-Null
+Copy-Item -LiteralPath $mftDll -Destination $machineMft -Force
+# Explicit ACEs make the requirement auditable even on systems where the
+# inherited Program Files rules were tightened.
+$appPackages = @(
+[Security.Principal.SecurityIdentifier]'S-1-15-2-1',
+[Security.Principal.SecurityIdentifier]'S-1-15-2-2'
+)
+foreach ($path in @($machineDir, $machineBin)) {
+$acl = Get-Acl -LiteralPath $path
+foreach ($sid in $appPackages) {
+$rule = [Security.AccessControl.FileSystemAccessRule]::new(
+$sid,
+[Security.AccessControl.FileSystemRights]::ReadAndExecute,
+[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit,
+[Security.AccessControl.PropagationFlags]::None,
+[Security.AccessControl.AccessControlType]::Allow)
+$acl.AddAccessRule($rule)
+}
+[System.IO.Directory]::SetAccessControl($path, $acl)
+}
+# Older installs registered the copy under %LOCALAPPDATA%; packaged apps
+# cannot load that path, so drop its registration before adding the new one.
 $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', $mftDll) -Wait -PassThru
+$null = Start-Process -FilePath $regsvr -ArgumentList ('/s /u "{0}"' -f $mftDll) -Wait -PassThru
+Write-Host 'Registering the Media Foundation decoder transform from Program Files...'
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s "{0}"' -f $machineMft) -Wait -PassThru
 $mftRegistered = $process.ExitCode -eq 0
-if (-not $mftRegistered) {
+if ($mftRegistered) { $mftPath = $machineMft }
+else {
 Write-Host "warning: regsvr32 returned $($process.ExitCode); Media Foundation will not see the decoders"
 }
 } else {
@@ -188,6 +222,7 @@ codecs = @($codecs | ForEach-Object {
 })
 directshow = $dshowRegistered
 mediaFoundation = $mftRegistered
+mftPath = $mftPath
 }
 $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $installDir 'installed.json') -Encoding UTF8
 

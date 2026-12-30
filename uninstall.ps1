@@ -22,6 +22,9 @@ $installDir = Join-Path $env:LOCALAPPDATA 'open-codecs'
 $binDir = Join-Path $installDir 'bin'
 $dshowDll = Join-Path $binDir 'oc_dshow.dll'
 $mftDll = Join-Path $binDir 'oc_mft.dll'
+$machineDir = Join-Path ${env:ProgramFiles} 'open-codecs'
+$machineBin = Join-Path $machineDir 'bin'
+$machineMft = Join-Path $machineBin 'oc_mft.dll'
 $statePath = Join-Path $installDir 'installed.json'
 
 function Test-Administrator {
@@ -195,17 +198,21 @@ $software.Close()
 # Let the DLL remove every filter mapper entry and class id it created.
 if (Test-Path -LiteralPath $dshowDll) {
 $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', '/u', $dshowDll) -Wait -PassThru
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s /u "{0}"' -f $dshowDll) -Wait -PassThru
 if ($process.ExitCode -ne 0) {
 Write-Host "warning: regsvr32 /u returned $($process.ExitCode)"
 }
 }
 
-# The transform is registered machine-wide under HKLM.
-if (Test-Path -LiteralPath $mftDll) {
+# The transform is registered machine-wide under HKLM.  New installs keep
+# the DLL in Program Files so packaged apps can load it; older installs left
+# it under %LOCALAPPDATA%.  Unregister both when either exists.
 if ($mftWasRegistered -or $MediaFoundation) {
 $regsvr = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
-$process = Start-Process -FilePath $regsvr -ArgumentList @('/s', '/u', $mftDll) -Wait -PassThru
+$recordedPath = if ($null -ne $state -and $state.PSObject.Properties['mftPath']) { [string]$state.mftPath } else { '' }
+$paths = @($machineMft, $mftDll, $recordedPath) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+foreach ($path in $paths) {
+$process = Start-Process -FilePath $regsvr -ArgumentList ('/s /u "{0}"' -f $path) -Wait -PassThru
 if ($process.ExitCode -ne 0) {
 Write-Host "warning: regsvr32 /u returned $($process.ExitCode); Media Foundation may still list the decoders"
 }
@@ -220,6 +227,15 @@ $environment.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValue
 $environment.Close()
 }
 
+if (Test-Path -LiteralPath $machineMft) {
+Remove-Item -LiteralPath $machineMft -Force
+}
+if (Test-Path -LiteralPath $machineBin -and -not (Get-ChildItem -LiteralPath $machineBin -Force)) {
+Remove-Item -LiteralPath $machineBin -Force
+}
+if (Test-Path -LiteralPath $machineDir -and -not (Get-ChildItem -LiteralPath $machineDir -Force)) {
+Remove-Item -LiteralPath $machineDir -Force
+}
 if (Test-Path -LiteralPath $installDir) {
 Remove-Item -LiteralPath $installDir -Recurse -Force
 }

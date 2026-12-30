@@ -9,9 +9,19 @@ version = "0.1.0"
 [[package]]
 name = "oc-av1"
 version = "0.1.0"
+dependencies = [
+ "oc-threads",
+]
 
 [[package]]
 name = "oc-avc"
+version = "0.1.0"
+dependencies = [
+ "oc-threads",
+]
+
+[[package]]
+name = "oc-bitstream"
 version = "0.1.0"
 
 [[package]]
@@ -20,6 +30,7 @@ version = "0.1.0"
 dependencies = [
  "oc-av1",
  "oc-avc",
+ "oc-bitstream",
  "oc-hevc",
  "oc-media",
  "oc-mp4",
@@ -50,6 +61,10 @@ dependencies = [
 [[package]]
 name = "oc-hevc"
 version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+ "oc-threads",
+]
 
 [[package]]
 name = "oc-image"
@@ -74,7 +89,7 @@ version = "0.1.0"
 name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
- "oc-hevc",
+ "oc-bitstream",
 ]
 
 [[package]]
@@ -91,6 +106,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-threads"
+version = "0.1.0"
+
+[[package]]
 name = "oc-vp8"
 version = "0.1.0"
 
@@ -101,6 +120,9 @@ version = "0.1.0"
 [[package]]
 name = "oc-vvc"
 version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+]
 
 [[package]]
 name = "oc-wav"

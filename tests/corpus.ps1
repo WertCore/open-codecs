@@ -215,9 +215,10 @@ foreach ($c in $wavCases) {
 # cleanly rejected malformed file is acceptable; anything else must match the
 # oracle's waveform.
 #
-# Two of these files are damaged on purpose and one is MPEG Layer II, so a
-# failure on them says nothing about the decoder.  They are named here rather
-# than being silently skipped, so a regression on them is still visible.
+# Two of these files are damaged on purpose, so a failure on them says
+# nothing about the decoder.  They are named here rather than being silently
+# skipped, so a regression on them is still visible.  One file is MPEG Layer II
+# and now decodes like any other stream.
 #
 # Ed_Rush has 6 of its 16,835 frames whose four `part2_3_length` values claim
 # roughly 12,000 bits from a frame that holds about 7,100, i.e. a corrupt

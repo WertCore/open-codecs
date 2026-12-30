@@ -43,12 +43,13 @@ branches where the change is invasive, and merge when the suite is green.
 * `crates/oc-av1` — AV1 decoder: entropy decoding, intra/inter prediction
   (compound, wedge, interintra, intra block copy, global/warped motion, OBMC),
   transforms, loop filter, CDEF, loop restoration, film grain, superres and
-  segmentation. Bit-exact vs dav1d across the intra/inter corpus, with SIMD
-  acceleration and parallel multi-tile decoding. Registered in `oc-codecs`
+  segmentation. Bit-exact vs dav1d on all 54 libaom test vectors tried and on
+  124 clips encoded with libaom and SVT-AV1, with SIMD acceleration and
+  frame and tile threads. Registered in `oc-codecs`
   (so DirectShow, MFT and installers pick it up) and decoded by `ocav1decode`
   from `.obu` streams and MP4 `av01` tracks (`oc-mp4` now surfaces the `av1C`
-  record). One known gap: no encoder here emits superres inter streams, so
-  that path is validated against spliced streams rather than a genuine one.
+  record). Ground rule 3 is still open: on one
+  thread it takes 1.06 to 1.20 times the cycles of dav1d (`docs/details.md`).
 * `crates/oc-mp4` — MP4/ISOBMFF demuxer.
 * `crates/oc-cli` — `ocdecode`, `ocprobe`, `ocpsdump`, `ocbitdump`,
   `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`
@@ -287,16 +288,23 @@ DirectShow half still installs per user without admin.
   stereo, short-block reordering, alias reduction, long/short IMDCT over a
   folded 9-value overlap, the polyphase synthesis filterbank, frame
   resynchronisation, and LAME/Xing gapless trimming. Bit exact vs FFmpeg on a
-  synthetic matrix and on the corpus; Layer I and Layer II are rejected by
-  name.
-* `crates/oc-heif` — HEIF/HEIC still reader (`hvc1`/`hev1`, `av01`, `unci`
-  incl. zlib/deflate generic compression, `grid`, `iden`, auxiliary alpha;
-  `irot`, `imir`, `clap`) built on `oc-hevc`/`oc-av1`, with a from-scratch PNG
-  encoder (stored deflate) and PPM/raw RGB output. Chroma upsampling is
-  spec-correct centre-sited bilinear; unspecified colour uses BT.709 for HD
-  and BT.601 otherwise. Validated bit-exact against libheif on the 84-file
-  unci corpus (brotli entity rejected by name in both). Remaining HEIF gaps:
-  brotli generic compression, `uncC` block packing, `msf1` image sequences.
+  synthetic matrix and on the corpus. Layer I and Layer II are decoded too:
+  Layer II is bit-exact to f32 rounding on the corpus MP2 stream; Layer I plain
+  stereo matches FFmpeg mp1float on the ISO Layer I test vector (correlation
+  1.000000, max diff 3.27e-5, f32 rounding). Joint stereo (intensity stereo above
+  bound) decodes for both layers and matches FFmpeg (correlation 1.000000).
+* `crates/oc-heif` — HEIF/HEIC still and sequence reader (`hvc1`/`hev1`,
+  `av01`, `unci` incl. `uncC` block packing and RFC 7932 Brotli/zlib/deflate
+  generic compression, `grid`, `iden`, auxiliary alpha, `msf1` image
+  sequences, `mini` Annex O incl. HDR metadata and gain-map signalling,
+  ICC matrix/TRC colour management; `irot`, `imir`, `clap`) built on
+  `oc-hevc`/`oc-av1`, with a from-scratch PNG encoder (stored deflate) and
+  PPM/raw RGB output. YUV-to-RGB matches the ISO/IEC 23008-12 colour
+  conversion pipeline; bit-exact against libheif across the HEIC corpus.
+  Remaining HEIF gaps: gain-map tone-mapping application (not implemented;
+  `mini_metadata()` exposes the HDR/gain-map metadata and the main image
+  is decoded), multi-Y block packing (rejected by name), LUT-based ICC
+  profiles (rejected by name).
 
 **MP3 (MPEG-1/2/2.5 Layer III). Done.** `crates/oc-mp3` is a dependency-free
 decoder covering the header, side info, MPEG-1 and MPEG-2 scalefactor coding,
@@ -311,7 +319,7 @@ including the 529-sample filterbank delay. One corpus stream is bit exact in
 that over-claim the frame, which FFmpeg repairs with a private rewind the
 standard does not define, so that file is held to a bounded check instead.
 Two further corpus files are damaged on purpose and decode until the frame
-chain breaks, and one is Layer II and is rejected by name.
+chain breaks, and one is Layer II and now decodes.
 
 **Matroska/WebM demuxing. Done.** `crates/oc-mkv` is a dependency-free EBML
 demuxer: header/Info/Tracks parsing, cluster walking with
@@ -341,13 +349,17 @@ Saved, Screenshots), long-press selection, and a full-screen swipe
 viewer (swipe-down dismiss, tap chrome, info sheet with EXIF,
 favorite/delete/share/save/wallpaper/slideshow). HEIC/HEIF/AVIF
 decode through the workspace-excluded `oc-heic-jni` crate
-(hand-rolled JNI, downscale-capped packed RGBA, named errors);
-JPEG/PNG/WebP/GIF via framework `BitmapFactory`. Debug and unsigned
+(hand-rolled JNI, downscale-capped packed RGBA, named errors),
+JPEG/PNG/WebP/GIF/BMP through `oc-image` and video through `oc-player`.
+Next for video: colours. RGBA is always converted as BT.601, while most
+HD video is BT.709; frames do not carry the matrix yet. Debug and unsigned
 release APKs build locally with the SDK/NDK under `E:\softwares`
 (exact steps in `android/README.md`); on-device/emulator runtime is
 still unproven — that smoke test is the remaining step.
 
-AV1 is done (`crates/oc-av1`, above, merged and wired into the registry).
+AV1 decodes correctly (`crates/oc-av1`, above, merged and wired into the
+registry) but is still slower than dav1d on one thread. Most of its time goes
+to reading coefficients at high bitrates and to motion compensation at low ones.
 VP9 is done (`crates/oc-vp9`, merged and wired into the registry):
 full intra/inter decoding bit-exact vs FFmpeg/libvpx across the corpus
 (keyframes, GOPs, tiles, 4:2:2/4:4:4/4:4:0, 10/12-bit, lossless, odd

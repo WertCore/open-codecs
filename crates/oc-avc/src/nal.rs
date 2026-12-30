@@ -36,34 +36,37 @@ impl NalHeader {
 
 /// Split an Annex B byte stream into NAL units (without start codes).
 pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+    // Positions after each 00 00 01.
     let mut starts: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    while i + 2 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i);
-            i += 3;
-        } else if i + 3 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
-            starts.push(i);
-            i += 4;
-        } else {
+    let mut i = 2;
+    while let Some(&byte) = data.get(i) {
+        if byte == 0 {
             i += 1;
+            continue;
         }
+        if byte == 1 && data[i - 1] == 0 && data[i - 2] == 0 {
+            starts.push(i + 1);
+        }
+        // This byte is not zero, so neither of the next two ends a start
+        // code.
+        i += 3;
     }
     let mut out = Vec::with_capacity(starts.len());
-    for (idx, &s) in starts.iter().enumerate() {
-        let payload_start = if data[s + 2] == 1 { s + 3 } else { s + 4 };
-        let end = if idx + 1 < starts.len() {
-            let mut e = starts[idx + 1];
-            // strip trailing zeros that belong to the next start code prefix
-            while e > payload_start && data[e - 1] == 0 {
-                e -= 1;
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = match starts.get(idx + 1) {
+            // Zeros before a start code belong to it.
+            Some(&next) => {
+                let unit = &data[start..next - 3];
+                start
+                    + unit
+                        .iter()
+                        .rposition(|&b| b != 0)
+                        .map_or(0, |last| last + 1)
             }
-            e
-        } else {
-            data.len()
+            None => data.len(),
         };
-        if payload_start < end {
-            out.push(&data[payload_start..end]);
+        if start < end {
+            out.push(&data[start..end]);
         }
     }
     out
@@ -71,4 +74,20 @@ pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
 
 pub fn starts_annex_b(data: &[u8]) -> bool {
     data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annex_b_units() {
+        let data = [
+            9, 0, 0, 0, 1, 7, 0, 0, 3, 0, 0, 0, 0, 1, 8, 0, 0, 1, 0, 0, 1, 5, 1, 0, 0,
+        ];
+        let want: [&[u8]; 3] = [&[7, 0, 0, 3], &[8], &[5, 1, 0, 0]];
+        assert_eq!(split_annex_b(&data), want);
+        assert!(split_annex_b(&[0, 0]).is_empty());
+        assert!(split_annex_b(&[0, 0, 1]).is_empty());
+    }
 }

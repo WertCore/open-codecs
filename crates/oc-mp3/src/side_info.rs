@@ -215,6 +215,17 @@ impl SideInfo {
     }
 }
 
+impl Default for SideInfo {
+    fn default() -> Self {
+        SideInfo {
+            main_data_begin: 0,
+            scfsi: [[false; 4]; 2],
+            granules: [[GranuleInfo::default(); 2]; 2],
+            granule_count: 0,
+            channels: 0,
+        }
+    }
+}
 impl Default for GranuleInfo {
     fn default() -> Self {
         GranuleInfo {

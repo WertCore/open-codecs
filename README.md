@@ -45,14 +45,14 @@ output proven against reference-oracle decoders.
 |---|---|---|
 | Video decode | **AV1** (profiles 0–2, intra/inter, tiles, film grain, 8/10/12-bit — bit-exact vs dav1d) | `oc-av1` |
 | | **VP9** (profiles 0–3, intra/inter, tiles, segmentation, 8/10/12-bit — bit-exact vs FFmpeg/libvpx) | `oc-vp9` |
-| | **HEVC / H.265** (intra/inter, tiles/WPP, PCM, separate planes, monochrome — bit-exact vs FFmpeg/libde265) | `oc-hevc` |
-| | **H.264 / AVC** (CAVLC subset: intra, inter residuals, P-skip, B slices with direct/weighted prediction, POC/DPB, deblocking — bit-exact vs FFmpeg on accepted streams; CABAC and 8x8 transform rejected by name, see `tests/avc.ps1`) | `oc-avc` |
+| | **HEVC / H.265** (intra/inter, tiles/WPP, PCM, separate planes, monochrome — bit-exact vs FFmpeg/libde265; tiled 1080p decodes in real time with parallel tiles) | `oc-hevc` |
+| | **H.264 / AVC** (Baseline/Main/High, CAVLC + CABAC, I/P/B, intra 4x4/8x8/16x16, I_PCM, 8x8 transform, direct, weighted prediction, long-term refs, scaling matrices, 4:2:0 + monochrome 8-bit, NEON/SSE2 kernels and frame threading — bit-exact vs FFmpeg on all 101 decodable ITU-T conformance bitstreams (95 also vs the JM reference YUV); fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, not yet compared on x86_64; interlaced fields/MBAFF, 4:2:2/4:4:4, high bit depth and lossless rejected by name, see `tests/avc.ps1` and `tests/avc_conformance.ps1`) | `oc-avc` |
 | | **Apple ProRes** (frame/slice header parsing plus DC/AC coefficient reconstruction for 4:2:2/4:4:4 without alpha; bit-exact on solid content per profile, dense-content gaps remain — see `tests/prores.ps1` and `docs/details.md`) | `oc-prores` |
 | | **VVC / H.266** (header-only so far: NAL framing, VPS/SPS/PPS + picture/slice header prefixes validated on JVET conformance streams incl. DMVR_B_4, 8b420_A_2, ALF_B_3, RAP_A_1 and IBC_E_1 (`max_sub_layers_minus1=0`); CABAC slice decoding not yet implemented — slices rejected by name, see `tests/vvc.ps1`) | `oc-vvc` |
 | Video encode | **HEVC intra encoder** + MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
-| Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, `mini` | `oc-heif` |
-| Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MP3** (MPEG-1/2/2.5 Layer III, bit-exact) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
-| Platform | Shared media types, MP4 + Matroska/WebM containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-media`, `oc-mp4`, `oc-mkv`, `oc-codecs`, `oc-mf`, `oc-dshow` |
+| Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. `uncC` block packing and Brotli/zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, ICC colour management, `mini` (incl. HDR/gain-map), `msf1` image sequences | `oc-heif` |
+| Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MPEG audio** (MPEG-1/2/2.5 Layer III bit-exact; Layer II bit-exact to f32 rounding; Layer I matches mp1float to f32 rounding; joint stereo decodes for both layers) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
+| Platform | Shared bitstream code, shared frame threading, shared media types, MP4 + Matroska/WebM containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-bitstream`, `oc-threads`, `oc-media`, `oc-mp4`, `oc-mkv`, `oc-codecs`, `oc-mft`, `oc-dshow` |
 
 Full status matrix, corpus description and per-codec notes:
 [docs/details.md](docs/details.md#status).
@@ -65,6 +65,9 @@ cargo build --release
 
 # HEIF/HEIC/AVIF stills → PNG (RGBA when an alpha image is present)
 ./target/release/ocheic photo.heic photo.png
+
+# HEIF image sequence (msf1) → numbered PNGs
+./target/release/ocheic --sequence burst.heic frame.png
 
 # AV1 stream → raw planar YUV
 ./target/release/ocav1decode stream.obu out.yuv
@@ -93,11 +96,3 @@ Code is dual-licensed under **MIT OR Apache-2.0** — see
 
 Brand assets under [`assets/`](assets/README.md) are licensed under
 **CC BY 4.0** (see the assets README for attribution).
-
-## Contributors
-
-Everybody who has landed code in this repository (generated
-dynamically from GitHub's contributor data, so it stays current on
-its own):
-
-<a href="https://github.com/WertCore/open-codecs/graphs/contributors"><img src="https://contrib.rocks/image?repo=WertCore/open-codecs&columns=4" width="240" alt="Open-Codecs contributors" /></a>

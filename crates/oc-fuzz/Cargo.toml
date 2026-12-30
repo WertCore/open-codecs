@@ -1,0 +1,11 @@
+[package]
+name = "oc-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What the fuzz examples of the codecs share; never part of a build that ships"
+publish = false
+
+[dependencies]
+oc-bitstream = { path = "../oc-bitstream" }

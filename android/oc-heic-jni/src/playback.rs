@@ -67,6 +67,11 @@ pub const VIDEO_HEADER_SIZE: usize = 36;
 pub const AUDIO_HEADER_SIZE: usize = 19;
 
 /// An opened media file, shared between threads by the JNI layer.
+///
+/// Files open with one thread for video, which is all that a thumbnail, the
+/// duration or a neighbouring page of the viewer needs. Each further thread
+/// takes the memory of a picture; [`PlaybackHandle::use_all_threads`] starts
+/// them when playback does.
 pub struct PlaybackHandle {
     player: Mutex<Player>,
 }
@@ -74,7 +79,7 @@ pub struct PlaybackHandle {
 impl PlaybackHandle {
     /// Open media already in memory (MP4, Matroska/WebM or WAV bytes).
     pub fn open_bytes(data: Vec<u8>) -> Result<Self, String> {
-        let player = Player::from_bytes(data).map_err(|e| e.to_string())?;
+        let player = Player::from_bytes_with_threads(data, 1).map_err(|e| e.to_string())?;
         Ok(PlaybackHandle {
             player: Mutex::new(player),
         })
@@ -82,7 +87,7 @@ impl PlaybackHandle {
 
     /// Open media from a filesystem path.
     pub fn open_path(path: &str) -> Result<Self, String> {
-        let player = Player::open(path).map_err(|e| e.to_string())?;
+        let player = Player::open_with_threads(path, 1).map_err(|e| e.to_string())?;
         Ok(PlaybackHandle {
             player: Mutex::new(player),
         })
@@ -123,6 +128,13 @@ impl PlaybackHandle {
             .next_audio(max_frames.max(1))
             .map_err(|e| e.to_string())?;
         Ok(chunk.map(|c| pack_audio_chunk(&c)))
+    }
+
+    /// Decodes video on as many threads as playback should use.
+    pub fn use_all_threads(&self) -> Result<(), String> {
+        self.lock()?
+            .set_threads(oc_media::default_threads())
+            .map_err(|e| e.to_string())
     }
 
     /// Seek to a presentation time in nanoseconds.
@@ -224,8 +236,12 @@ pub fn pack_video_frame(frame: &VideoFrame, format: u8, max_dim: u32) -> Vec<u8>
             let display_width = frame.display_width() as u32;
             let display_height = frame.display_height() as u32;
             let rgba = frame.to_rgba();
-            let (width, height, payload) =
-                downscale_rgba(display_width, display_height, &rgba, max_dim);
+            let fits = max_dim == 0 || display_width.max(display_height) <= max_dim;
+            let (width, height, payload) = if fits {
+                (display_width, display_height, rgba)
+            } else {
+                downscale_rgba(display_width, display_height, &rgba, max_dim)
+            };
             (display_width, display_height, width, height, payload)
         }
     };
@@ -365,9 +381,9 @@ mod tests {
                     bit_depth: 8,
                     chroma: Chroma::Yuv420,
                 },
-                y: oc_media::Plane::new(4, 2, vec![16, 16, 16, 16, 235, 235, 235, 235]),
-                u: Some(oc_media::Plane::new(2, 1, vec![128, 128])),
-                v: Some(oc_media::Plane::new(2, 1, vec![128, 128])),
+                y: oc_media::Plane::new(vec![16u8, 16, 16, 16, 235, 235, 235, 235], 4, 2),
+                u: Some(oc_media::Plane::new(vec![128u8, 128], 2, 1)),
+                v: Some(oc_media::Plane::new(vec![128u8, 128], 2, 1)),
             },
             rotation: 0,
         };
@@ -398,9 +414,9 @@ mod tests {
                     bit_depth: 8,
                     chroma: Chroma::Yuv420,
                 },
-                y: oc_media::Plane::new(2, 2, vec![16, 235, 16, 235]),
-                u: Some(oc_media::Plane::new(1, 1, vec![128])),
-                v: Some(oc_media::Plane::new(1, 1, vec![128])),
+                y: oc_media::Plane::new(vec![16u8, 235, 16, 235], 2, 2),
+                u: Some(oc_media::Plane::new(vec![128u8], 1, 1)),
+                v: Some(oc_media::Plane::new(vec![128u8], 1, 1)),
             },
             rotation: 0,
         };
@@ -423,9 +439,9 @@ mod tests {
                     bit_depth: 8,
                     chroma: Chroma::Yuv420,
                 },
-                y: oc_media::Plane::new(4, 2, vec![16, 16, 16, 16, 235, 235, 235, 235]),
-                u: Some(oc_media::Plane::new(2, 1, vec![128, 128])),
-                v: Some(oc_media::Plane::new(2, 1, vec![128, 128])),
+                y: oc_media::Plane::new(vec![16u8, 16, 16, 16, 235, 235, 235, 235], 4, 2),
+                u: Some(oc_media::Plane::new(vec![128u8, 128], 2, 1)),
+                v: Some(oc_media::Plane::new(vec![128u8, 128], 2, 1)),
             },
             rotation: 90,
         };

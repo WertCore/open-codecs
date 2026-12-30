@@ -12,14 +12,60 @@ use std::process::ExitCode;
 use oc_heif::Image;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocheic <input.heic> <output.png|output.ppm|output.rgb>");
+    eprintln!(
+        "usage: ocheic [--sequence] <input.heic> <output.png|output.ppm|output.rgb>\n\
+         \n\
+         With --sequence an msf1 image sequence is decoded frame by frame;\n\
+         numbered outputs (<stem>-1.png, <stem>-2.png, ...) are written."
+    );
     ExitCode::from(2)
 }
 
+fn numbered_path(path: &str, index: usize) -> String {
+    let p = Path::new(path);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+    let name = match p.extension().and_then(|s| s.to_str()) {
+        Some(ext) => format!("{stem}-{index}.{ext}"),
+        None => format!("{stem}-{index}"),
+    };
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().into_owned()
+        }
+        _ => name,
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let sequence = args.iter().any(|a| a == "--sequence");
+    args.retain(|a| a != "--sequence");
     if args.len() < 2 {
         return usage();
+    }
+    if sequence {
+        let frames = match oc_heif::decode_sequence_file(Path::new(&args[0])) {
+            Ok(frames) => frames,
+            Err(error) => {
+                eprintln!("{}: {error}", args[0]);
+                return ExitCode::FAILURE;
+            }
+        };
+        if frames.is_empty() {
+            eprintln!("{}: image sequence has no frames", args[0]);
+            return ExitCode::FAILURE;
+        }
+        let total = frames.len();
+        for (i, image) in frames.iter().enumerate() {
+            let out = numbered_path(&args[1], i + 1);
+            eprintln!("{}: {}x{} frame {}/{}", args[0], image.width, image.height, i + 1, total);
+            let bytes = encode(image, &out);
+            if let Err(error) = fs::write(&out, &bytes) {
+                eprintln!("{}: {error}", out);
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
     }
     let image = match oc_heif::decode_file(Path::new(&args[0])) {
         Ok(image) => image,

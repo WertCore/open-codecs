@@ -70,6 +70,9 @@ class RustVideoView(context: Context) : FrameLayout(context) {
     @Volatile private var pausedAtNs = 0L
     @Volatile private var audioPtsNs = Long.MIN_VALUE
     @Volatile private var needsFirstFrame = false
+
+    /** Whether the player decodes on all cores, which it does once it plays. */
+    @Volatile private var allThreads = false
     @Volatile private var pendingVideo: VideoPacket? = null
     @Volatile private var pendingAudio: AudioPacket? = null
     @Volatile private var pendingAudioOffset = 0
@@ -147,6 +150,7 @@ class RustVideoView(context: Context) : FrameLayout(context) {
             pendingAudio = null
             pendingAudioOffset = 0
             needsFirstFrame = true
+            allThreads = false
             startNs = System.nanoTime()
             pausedAtNs = startNs
             isPlaying = playNow
@@ -383,6 +387,16 @@ class RustVideoView(context: Context) : FrameLayout(context) {
                 continue
             }
             val gen = generation
+            if (!allThreads) {
+                allThreads = true
+                try {
+                    n.useAllThreads(h)
+                } catch (e: Exception) {
+                    postError(e)
+                    pause()
+                    continue
+                }
+            }
             // Audio-only media has no video pump driver.
             val mediaInfo = info
             if (mediaInfo != null && !mediaInfo.hasVideo) {
