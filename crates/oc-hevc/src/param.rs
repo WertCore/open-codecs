@@ -1431,6 +1431,7 @@ impl Pps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oc_bitstream::BitWriter;
 
     /// Uniform spacing gives the remainder to the last column and row
     /// (H.265 6.5.1). A 10x8 CTB picture split 2x2 is 5+5 by 4+4.
@@ -1513,53 +1514,9 @@ mod tests {
         assert!(covered.iter().all(|&c| c), "tiles must cover the picture exactly");
     }
 
-    /// A minimal RBSP bit writer for building scaling_list_data() payloads.
-    struct Bits {
-        bits: Vec<bool>,
-    }
-
-    impl Bits {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-
-        fn bit(&mut self, b: bool) {
-            self.bits.push(b);
-        }
-
-        fn ue(&mut self, value: u32) {
-            let v = value + 1;
-            let len = 32 - v.leading_zeros();
-            for _ in 0..len - 1 {
-                self.bits.push(false);
-            }
-            for i in (0..len).rev() {
-                self.bits.push((v >> i) & 1 == 1);
-            }
-        }
-
-        fn se(&mut self, value: i32) {
-            if value > 0 {
-                self.ue((2 * value - 1) as u32);
-            } else {
-                self.ue((-2 * value) as u32);
-            }
-        }
-
-        fn bytes(&self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, b) in self.bits.iter().enumerate() {
-                if *b {
-                    out[i / 8] |= 0x80 >> (i % 8);
-                }
-            }
-            out
-        }
-    }
-
     /// Appends one explicitly coded matrix with the given DC and factors.
-    fn explicit_matrix(w: &mut Bits, size_id: usize, dc: i32, values: &[i32]) {
-        w.bit(true);
+    fn explicit_matrix(w: &mut BitWriter, size_id: usize, dc: i32, values: &[i32]) {
+        w.flag(true);
         let mut next = 8;
         if size_id > 1 {
             w.se(dc - 8);
@@ -1641,26 +1598,26 @@ mod tests {
     fn scaling_lists_follow_the_block_diagonal_scan() {
         // The transmitted list is laid out in the up-right diagonal scan of
         // the whole block, so the matrix is its inverse permutation.
-        let mut w = Bits::new();
+        let mut w = BitWriter::new();
         explicit_matrix(&mut w, 0, 0, &(1..=16).collect::<Vec<_>>());
         for _ in 1..6 {
-            w.bit(false);
+            w.flag(false);
             w.ue(1);
         }
         explicit_matrix(&mut w, 1, 0, &(1..=64).collect::<Vec<_>>());
         for _ in 1..6 {
-            w.bit(false);
+            w.flag(false);
             w.ue(1);
         }
         for _ in 0..6 {
-            w.bit(false);
+            w.flag(false);
             w.ue(0);
         }
         for _ in 0..2 {
-            w.bit(false);
+            w.flag(false);
             w.ue(0);
         }
-        let bytes = w.bytes();
+        let bytes = w.into_bytes();
         let mut r = BitReader::new(&bytes);
         let sl = ScalingList::parse(&mut r).unwrap();
         for (side, size_id) in [(4usize, 0usize), (8, 1)] {
@@ -1679,31 +1636,31 @@ mod tests {
 
     #[test]
     fn scaling_list_data_is_parsed_in_scan_order() {
-        let mut w = Bits::new();
+        let mut w = BitWriter::new();
         // sizeId 0: matrix 0 explicit with a non flat DC, the rest copied.
         explicit_matrix(&mut w, 0, 0, &[20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 19]);
         for _ in 1..6 {
-            w.bit(false);
+            w.flag(false);
             w.ue(1);
         }
         // sizeId 1: matrix 0 explicit, the rest copied.
         explicit_matrix(&mut w, 1, 0, &[18; 64]);
         for _ in 1..6 {
-            w.bit(false);
+            w.flag(false);
             w.ue(1);
         }
         // sizeId 2: matrix 0 explicit with a separate DC, the rest copied.
         explicit_matrix(&mut w, 2, 12, &[30; 64]);
         for _ in 1..6 {
-            w.bit(false);
+            w.flag(false);
             w.ue(1);
         }
         // sizeId 3: matrix 0 explicit, matrix 3 copies it.
         explicit_matrix(&mut w, 3, 40, &[50; 64]);
-        w.bit(false);
+        w.flag(false);
         w.ue(1);
 
-        let bytes = w.bytes();
+        let bytes = w.into_bytes();
         let mut r = BitReader::new(&bytes);
         let sl = ScalingList::parse(&mut r).unwrap();
         // 4x4: the DC comes from the first transmitted factor; the

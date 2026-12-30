@@ -21,7 +21,7 @@ fn main() {
             println!("NAL type {} ({} bytes):", nal_type, nal.len());
             let hex: Vec<String> = nal.iter().map(|b| format!("{:02x}", b)).collect();
             println!("  {}", hex.join(" "));
-            let rbsp = oc_hevc::bitreader::ebsp_to_rbsp(nal);
+            let rbsp = oc_bitstream::rbsp::ebsp_to_rbsp(nal);
             let mut bits = String::new();
             for (i, b) in rbsp.iter().enumerate().skip(2) {
                 for k in (0..8).rev() {

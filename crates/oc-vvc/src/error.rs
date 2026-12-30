@@ -29,4 +29,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<oc_bitstream::Error> for Error {
+    fn from(error: oc_bitstream::Error) -> Error {
+        match error {
+            oc_bitstream::Error::UnexpectedEof => Error::UnexpectedEof,
+            oc_bitstream::Error::InvalidUe => Error::InvalidUe,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;

@@ -6,12 +6,20 @@
 //! decoder and converted to 8-bit RGB using the image's `colr` matrix, range,
 //! rotation and mirror properties.  No platform or external codec library is
 //! involved.
+//!
+//! AV1 (`av01`) items are decoded with `oc-av1` behind the `av1` feature, on
+//! by default; without it they are rejected by name and only HEVC is linked.
 
 use std::fmt;
 
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
 
+#[cfg(feature = "av1")]
+mod av1;
+#[cfg(not(feature = "av1"))]
+#[path = "av1_disabled.rs"]
+mod av1;
 mod brotli;
 mod icc;
 mod mini;
@@ -374,8 +382,7 @@ fn decode_sequence_sample(
             Ok(image)
         }
         sequence::EntryKind::Av1 { av1c } => {
-            let (decoded, seq) = decode_av1_picture_pub(sample, Some(av1c))?;
-            let mut image = av1_picture_to_image(decoded, &seq, &entry.color)?;
+            let mut image = av1::decode_image(sample, Some(av1c), &entry.color)?;
             if let Some(profile) = &entry.icc {
                 icc::convert_rgb(&mut image.rgb, profile)?;
             }
@@ -1071,7 +1078,9 @@ impl<'a> File<'a> {
         let image = match &item.item_type {
             b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
             b"grid" => self.decode_grid(item, &props)?,
-            b"av01" => self.decode_av1_item(item, &props)?,
+            b"av01" => {
+                av1::decode_image(&self.item_payload(item)?, props.av1_c.as_deref(), &props.color)?
+            }
             b"unci" => self.decode_unci_item(item, &props)?,
             b"iden" => {
                 if depth >= 8 {
@@ -1180,13 +1189,7 @@ impl<'a> File<'a> {
                 }
             }
             b"av01" => {
-                let (decoded, seq) = self.decode_av1_picture(item, props)?;
-                let max = ((1u32 << seq.color.bit_depth.min(16)) - 1) as f32;
-                let v = decoded.planes[0]
-                    .iter()
-                    .map(|&s| (s as f32 / max * 255.0).round() as u8)
-                    .collect();
-                Ok((decoded.width, decoded.height, v))
+                av1::decode_luma(&self.item_payload(item)?, props.av1_c.as_deref())
             }
             b"grid" => {
                 if depth >= 4 {
@@ -1246,20 +1249,6 @@ impl<'a> File<'a> {
             out.extend_from_slice(&self.data[start..end]);
         }
         Ok(out)
-    }
-
-    fn decode_av1_picture(
-        &self,
-        item: &Item,
-        props: &ItemProps,
-    ) -> Result<(oc_av1::Decoded, oc_av1::SequenceHeader)> {
-        let payload = self.item_payload(item)?;
-        decode_av1_picture_pub(&payload, props.av1_c.as_deref())
-    }
-
-    fn decode_av1_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
-        let (decoded, seq) = self.decode_av1_picture(item, props)?;
-        av1_picture_to_image(decoded, &seq, &props.color)
     }
 
     fn decode_unci_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
@@ -1505,171 +1494,6 @@ fn grid_layout(data: &[u8]) -> Result<(usize, usize, usize, usize)> {
 fn grid_dimensions(data: &[u8]) -> Result<(usize, usize)> {
     let (w, h, _, _) = grid_layout(data)?;
     Ok((w, h))
-}
-
-/// Decodes the (single) picture of an AV1 image item: configuration
-/// OBUs from the av1C property seed the sequence header, then the item
-/// payload's OBUs (framed or leb128-length-prefixed) are decoded with
-/// the oc-av1 still-picture flow.  Returns the first shown frame, or
-/// the last decoded frame when none is marked shown.
-fn decode_av1_picture_pub(
-    payload: &[u8],
-    config: Option<&[u8]>,
-) -> Result<(oc_av1::Decoded, oc_av1::SequenceHeader)> {
-    let mut seq: Option<oc_av1::SequenceHeader> = None;
-    let mut state = oc_av1::DecoderState::new();
-    let mut shown: Option<(oc_av1::Decoded, oc_av1::SequenceHeader)> = None;
-    let mut hidden: Option<(oc_av1::Decoded, oc_av1::SequenceHeader)> = None;
-
-    fn process(
-        obu: &oc_av1::Obu<'_>,
-        seq: &mut Option<oc_av1::SequenceHeader>,
-        state: &mut oc_av1::DecoderState,
-        shown: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
-        hidden: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
-    ) -> Result<()> {
-        match obu.obu_type {
-            oc_av1::ObuType::SequenceHeader => {
-                *seq = Some(
-                    oc_av1::sequence::parse_sequence_header(obu.payload)
-                        .map_err(|e| Error(format!("AV1 sequence header: {e}")))?,
-                );
-                Ok(())
-            }
-            oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
-                let seq_ref = seq
-                    .as_ref()
-                    .ok_or_else(|| Error("AV1 frame before the sequence header".into()))?;
-                if let Some(slot) = oc_av1::frame::peek_show_existing(seq_ref, obu.payload) {
-                    let img = state
-                        .display_frame(slot)
-                        .ok_or_else(|| Error("show_existing_frame with no stored frame".into()))?;
-                    *shown = Some((img, seq_ref.clone()));
-                    return Ok(());
-                }
-                let ctx = state.ref_context();
-                let hdr = oc_av1::frame::parse_uncompressed_header_with_refs(
-                    seq_ref,
-                    obu.payload,
-                    obu.temporal_id,
-                    obu.spatial_id,
-                    &ctx,
-                )
-                .map_err(|e| Error(format!("AV1 frame header: {e}")))?;
-                let show = hdr.show_frame;
-                let img = oc_av1::decode_frame_with_state(seq_ref, &hdr, obu.payload, state)
-                    .map_err(|e| Error(format!("AV1 frame: {e}")))?;
-                if show {
-                    *shown = Some((img, seq_ref.clone()));
-                } else {
-                    *hidden = Some((img, seq_ref.clone()));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    if let Some(cfg) = config {
-        for start in [4usize, 0] {
-            if cfg.len() > start {
-                if let Ok(obus) = oc_av1::obu::parse_obus(&cfg[start..]) {
-                    for obu in &obus {
-                        process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    let units = walk_framed_obus(payload)
-        .or_else(|| walk_leb128_obus(payload))
-        .ok_or_else(|| Error("unrecognised AV1 item framing".into()))?;
-    for unit in units {
-        let obus = oc_av1::obu::parse_obus(unit)
-            .map_err(|e| Error(format!("AV1 item OBU: {e}")))?;
-        for obu in &obus {
-            process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
-        }
-        if shown.is_some() {
-            break;
-        }
-    }
-    shown.or(hidden).ok_or_else(|| Error("AV1 item produced no picture".into()))
-}
-
-fn walk_framed_obus(sample: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < sample.len() {
-        let start = index;
-        let header = sample[index];
-        index += 1;
-        if header & 0x81 != 0 || (header >> 3) & 0x0f == 0 {
-            return None;
-        }
-        if header & 0x04 != 0 {
-            index += 1;
-            if index > sample.len() {
-                return None;
-            }
-        }
-        if header & 0x02 != 0 {
-            let (size, used) = read_leb128(&sample[index..])?;
-            index += used;
-            index += size;
-        } else {
-            index = sample.len();
-        }
-        if index > sample.len() {
-            return None;
-        }
-        out.push(&sample[start..index]);
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-fn walk_leb128_obus(sample: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < sample.len() {
-        let (size, used) = read_leb128(&sample[index..])?;
-        index += used;
-        if size == 0 || index + size > sample.len() {
-            return None;
-        }
-        let header = sample[index];
-        if header & 0x81 != 0 || (header >> 3) & 0x0f == 0 {
-            return None;
-        }
-        out.push(&sample[index..index + size]);
-        index += size;
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
-    let mut value = 0usize;
-    let mut shift = 0u32;
-    for (i, byte) in data.iter().enumerate() {
-        if i == 8 {
-            return None;
-        }
-        value |= ((byte & 0x7f) as usize) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return Some((value, i + 1));
-        }
-    }
-    None
 }
 
 pub(crate) fn parse_unc_config(payload: &[u8]) -> Option<UncConfig> {
@@ -2981,7 +2805,9 @@ fn planes_to_image(
     let out_shift = bd.saturating_sub(8);
     let (sub_w, sub_h) = if mono { (1, 1) } else { (sub_w.max(1), sub_h.max(1)) };
     let full = color.full_range;
-    let identity = color.matrix == 0 && full && !mono && bd == 8;
+    // Identity: the planes are G, B and R (H.273 Table 4). That takes a chroma
+    // sample for every pixel, so with subsampling the signal must be wrong.
+    let identity = color.matrix == 0 && full && !mono && (sub_w, sub_h) == (1, 1);
     // Matrix 0 (absent) and 2 (unspecified) both take the same default:
     // BT.709 for high-definition pictures, BT.601 otherwise.
     let matrix = if color.matrix == 0 || color.matrix == 2 {
@@ -3036,10 +2862,11 @@ fn planes_to_image(
             for x in 0..w {
                 let at = (y * w + x) * 3;
                 if identity {
-                    // Identity matrix (planes already carry R, G, B).
-                    rgb[at] = plane_at(v_plane, x / sub_w, y / sub_h).clamp(0, 255) as u8;
-                    rgb[at + 1] = plane_at(y_plane, x, y).clamp(0, 255) as u8;
-                    rgb[at + 2] = plane_at(u_plane, x / sub_w, y / sub_h).clamp(0, 255) as u8;
+                    // The nearest 8-bit value; samples of eight bits stay.
+                    let scale = |v: i32| ((v.clamp(0, max) * 255 + max / 2) / max) as u8;
+                    rgb[at] = scale(plane_at(v_plane, x, y));
+                    rgb[at + 1] = scale(plane_at(y_plane, x, y));
+                    rgb[at + 2] = scale(plane_at(u_plane, x, y));
                     continue;
                 }
                 let yv = plane_at(y_plane, x, y) as f32;
@@ -3075,84 +2902,6 @@ fn planes_to_image(
         rgb,
         alpha: None,
     })
-}
-
-/// Converts a decoded AV1 frame to RGB.  Planes are tight at the
-/// display size (oc-av1's Decoded contract); the HEIF colr property
-/// wins over the bitstream colour description, and an identity matrix
-/// with full range is copied through per channel.
-fn av1_picture_to_image(
-    decoded: oc_av1::Decoded,
-    seq: &oc_av1::SequenceHeader,
-    heif_color: &Color,
-) -> Result<Image> {
-    let (w, h) = (decoded.width, decoded.height);
-    if w == 0 || h == 0 {
-        return err("decoded AV1 picture is empty");
-    }
-    let color = if heif_color.matrix != 0 {
-        heif_color.clone()
-    } else if seq.color.matrix_coefficients != 2 {
-        Color {
-            primaries: seq.color.color_primaries as u16,
-            matrix: seq.color.matrix_coefficients as u16,
-            full_range: seq.color.color_range,
-            has_colr: true,
-        }
-    } else {
-        heif_color.clone()
-    };
-    let bit_depth = seq.color.bit_depth as u32;
-    let max = ((1u32 << bit_depth.min(16)) - 1) as f32;
-    let to_plane = |data: Vec<u16>, pw: usize, ph: usize| -> oc_hevc::picture::Plane {
-        oc_hevc::picture::Plane {
-            width: pw,
-            height: ph,
-            data,
-        }
-    };
-    let (subx, suby) = if seq.color.mono_chrome {
-        (1usize, 1usize)
-    } else if seq.color.subsampling_x && seq.color.subsampling_y {
-        (2, 2)
-    } else if seq.color.subsampling_x {
-        (2, 1)
-    } else {
-        (1, 1)
-    };
-    let pw_c = (w + subx - 1) / subx;
-    let ph_c = (h + suby - 1) / suby;
-    let y_plane = to_plane(decoded.planes[0].clone(), w, h);
-    if color.matrix == 0 && color.full_range && !seq.color.mono_chrome {
-        // Identity matrix: planes already carry R, G, B.
-        let mut rgb = Vec::with_capacity(w * h * 3);
-        let (r, g, b) = (&decoded.planes[0], &decoded.planes[1], &decoded.planes[2]);
-        for i in 0..w * h {
-            rgb.push((r[i] as f32 / max * 255.0).round() as u8);
-            rgb.push((g[i] as f32 / max * 255.0).round() as u8);
-            rgb.push((b[i] as f32 / max * 255.0).round() as u8);
-        }
-        return Ok(Image {
-            width: w,
-            height: h,
-            rgb,
-            alpha: None,
-        });
-    }
-    let u_plane = to_plane(decoded.planes[1].clone(), pw_c, ph_c);
-    let v_plane = to_plane(decoded.planes[2].clone(), pw_c, ph_c);
-    planes_to_image(
-        &y_plane,
-        &u_plane,
-        &v_plane,
-        w,
-        h,
-        subx,
-        suby,
-        bit_depth,
-        &color,
-        seq.color.mono_chrome,
-    )
 }
 
 fn apply_mirror_rotation(image: Image, rotation: u8, mirror: Option<u8>) -> Image {
@@ -4142,5 +3891,36 @@ mod tests {
             panic!("overflowing extended box size was accepted");
         };
         assert!(err.0.contains("invalid box size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn identity_planes_are_green_blue_red() {
+        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        for (bit_depth, shift) in [(8, 0), (10, 2)] {
+            let plane = |v: u16| oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v << shift] };
+            let image = planes_to_image(
+                &plane(20), &plane(30), &plane(10), 1, 1, 1, 1, bit_depth, &color, false,
+            );
+            assert_eq!(image.unwrap().rgb, [10, 20, 30], "{bit_depth} bits");
+        }
+    }
+
+    #[test]
+    fn identity_samples_are_rounded_and_stay_in_range() {
+        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        let gray = |bit_depth: u32, v: u16| {
+            let plane = oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v] };
+            let image = planes_to_image(&plane, &plane, &plane, 1, 1, 1, 1, bit_depth, &color, false);
+            image.unwrap().rgb[0]
+        };
+        for (bit_depth, max) in [(8, 255u16), (10, 1023), (12, 4095), (16, 65535)] {
+            for v in (0..=max).step_by(1 + max as usize / 997) {
+                let want = (v as f64 / max as f64 * 255.0).round() as u8;
+                assert_eq!(gray(bit_depth, v), want, "{v} in {bit_depth} bits");
+            }
+            assert_eq!(gray(bit_depth, max), 255);
+        }
+        // A damaged file can have samples above its depth.
+        assert_eq!((gray(8, 256), gray(10, 1024)), (255, 255));
     }
 }

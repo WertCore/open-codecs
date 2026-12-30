@@ -1,6 +1,7 @@
 //! ocpsdump: walk the PPS syntax field by field and print bit positions.
 
-use oc_hevc::bitreader::{ebsp_to_rbsp, BitReader};
+use oc_bitstream::rbsp::ebsp_to_rbsp;
+use oc_bitstream::BitReader;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

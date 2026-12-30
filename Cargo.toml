@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/oc-bitstream",
     "crates/oc-hevc",
     "crates/oc-hevc-enc",
     "crates/oc-avc",

@@ -1,0 +1,13 @@
+[package]
+name = "oc-bitstream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bit-level building blocks shared by the codec crates: NAL framing, emulation prevention, bit reader and writer"
+
+[lib]
+name = "oc_bitstream"
+path = "src/lib.rs"
+
+[dependencies]

@@ -344,7 +344,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitreader::BitWriter;
+    use oc_bitstream::BitWriter;
 
     fn sps_nal() -> Vec<u8> {
         sps_nal_wh(128, 128)

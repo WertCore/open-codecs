@@ -9,7 +9,8 @@
 
 use std::error::Error as StdError;
 
-use oc_hevc::bitreader::{ebsp_to_rbsp, rbsp_to_ebsp, BitReader};
+use oc_bitstream::rbsp::{ebsp_to_rbsp, rbsp_to_ebsp};
+use oc_bitstream::{BitReader, BitWriter};
 use oc_hevc::nal::{split_annex_b, NalHeader};
 use oc_hevc::param::{Pps, Sps};
 
@@ -152,18 +153,18 @@ fn patch_nal(rbsp: &[u8], pos: usize, write_flags: usize, skip: usize, mode: &st
 
     let mut w = BitWriter::new();
     for i in 0..pos {
-        w.bit(bit_at(rbsp, i));
+        w.flag(bit_at(rbsp, i));
     }
     for _ in 0..write_flags {
-        w.bit(true);
+        w.flag(true);
     }
     write_scaling_lists(&mut w, mode);
     for i in pos + skip..stop {
-        w.bit(bit_at(rbsp, i));
+        w.flag(bit_at(rbsp, i));
     }
-    w.bit(true); // rbsp_stop_one_bit
-    while w.bits.len() % 8 != 0 {
-        w.bit(false);
+    w.flag(true); // rbsp_stop_one_bit
+    while w.bit_len() % 8 != 0 {
+        w.flag(false);
     }
     Ok(rbsp_to_ebsp(&w.into_bytes()))
 }
@@ -191,7 +192,7 @@ fn write_scaling_lists(w: &mut BitWriter, mode: &str) {
                 _ => true,
             };
             if explicit {
-                w.bit(true);
+                w.flag(true);
                 let coef_num = if size_id == 0 { 16 } else { 64 };
                 let mut next = if size_id > 1 {
                     let dc = dc_value(size_id, matrix_id, mode);
@@ -210,7 +211,7 @@ fn write_scaling_lists(w: &mut BitWriter, mode: &str) {
                     next = (next + delta).rem_euclid(256);
                 }
             } else {
-                w.bit(false);
+                w.flag(false);
                 // Predict from an earlier matrix to exercise the chain and
                 // the DC propagation, otherwise fall back to the defaults.
                 let delta = match (mode, size_id, matrix_id) {
@@ -246,54 +247,6 @@ fn dc_value(size_id: u32, matrix_id: u32, mode: &str) -> i32 {
     (22 + 2 * matrix_id as i32 + 3 * size_id as i32).clamp(1, 255)
 }
 
-struct BitWriter {
-    bits: Vec<bool>,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        Self { bits: Vec::new() }
-    }
-
-    fn bit(&mut self, value: bool) {
-        self.bits.push(value);
-    }
-
-    fn u(&mut self, value: u32, n: u32) {
-        for i in (0..n).rev() {
-            self.bits.push((value >> i) & 1 == 1);
-        }
-    }
-
-    fn ue(&mut self, value: u32) {
-        let v = value + 1;
-        let len = 32 - v.leading_zeros();
-        for _ in 0..len - 1 {
-            self.bits.push(false);
-        }
-        self.u(v, len);
-    }
-
-    fn se(&mut self, value: i32) {
-        let code = if value > 0 {
-            (2 * value - 1) as u32
-        } else {
-            (-2 * value) as u32
-        };
-        self.ue(code);
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-        for (i, bit) in self.bits.iter().enumerate() {
-            if *bit {
-                out[i / 8] |= 0x80 >> (i % 8);
-            }
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,7 +259,7 @@ mod tests {
         for mode in ["noop", "const", "explicit", "default", "mixed"] {
             let mut w = BitWriter::new();
             write_scaling_lists(&mut w, mode);
-            let written = w.bits.len();
+            let written = w.bit_len();
             let bytes = w.into_bytes();
             let mut r = BitReader::new(&bytes);
             let list = ScalingList::parse(&mut r).expect("the lists must parse");
