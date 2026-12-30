@@ -41,17 +41,8 @@ impl<'a> SymbolDecoder<'a> {
         })
     }
 
-    pub fn position(&self) -> usize {
-        self.bit_pos
-    }
 
 
-
-
-    /// Rewind/seek the underlying bit position (test helper).
-    pub fn set_position(&mut self, bit_pos: usize) {
-        self.bit_pos = bit_pos;
-    }
 
     fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
@@ -198,16 +189,6 @@ impl<'a> SymbolDecoder<'a> {
         x
     }
 
-    /// `read_signed_literal(n)`: a literal plus a sign bit.
-    pub fn read_signed_literal(&mut self, n: u32) -> i32 {
-        let value = self.read_literal(n) as i32;
-        if self.read_bool() != 0 {
-            -value
-        } else {
-            value
-        }
-    }
-
     /// `NS(n)`: arithmetic-coded non-symmetric unsigned integer in `0..n`.
     pub fn read_ns(&mut self, n: u32) -> u32 {
         if n <= 1 {
@@ -249,9 +230,9 @@ impl<'a> SymbolDecoder<'a> {
     pub fn decode_unsigned_subexp_with_ref_bool(&mut self, mx: u32, k: u32, r: i32) -> u32 {
         let v = self.decode_subexp_bool(mx, k) as i32;
         if (r << 1) <= mx as i32 {
-            inverse_recenter(r, v) as u32
+            crate::frame::inverse_recenter(r, v) as u32
         } else {
-            (mx as i32 - 1 - inverse_recenter(mx as i32 - 1 - r, v)) as u32
+            (mx as i32 - 1 - crate::frame::inverse_recenter(mx as i32 - 1 - r, v)) as u32
         }
     }
 
@@ -294,16 +275,6 @@ impl<'a> SymbolDecoder<'a> {
     }
 }
 
-/// `inverse_recenter(r, v)` from section 5.11.39.
-pub(crate) fn inverse_recenter(r: i32, v: i32) -> i32 {
-    if v > 2 * r {
-        v
-    } else if v & 1 != 0 {
-        r - ((v + 1) >> 1)
-    } else {
-        r + (v >> 1)
-    }
-}
 
 /// `update_cdf()`: move the decoded symbol's cumulative probability toward the
 /// extremes at a rate that slows as the counter saturates.

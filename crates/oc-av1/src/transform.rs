@@ -29,12 +29,6 @@ pub fn round2_signed(x: i32, n: u32) -> i32 {
     }
 }
 
-/// `Clip1(x)` for 8-bit samples; the caller scales for other bit depths.
-#[inline]
-pub fn clip1(x: i32) -> i32 {
-    clip3(0, 255, x)
-}
-
 /// `brev(numBits, x)`: bit-reversal of `numBits` bits of `x`.
 fn brev(num_bits: u32, x: u32) -> u32 {
     let mut t = 0u32;

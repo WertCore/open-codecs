@@ -1,144 +1,35 @@
-//! Frame decoding: OBUs in, colour planes out.
+//! Frame decoding: OBUs in, pictures out.
 //!
 //! [`Decoder`] takes a whole stream one OBU at a time. The functions below it
 //! decode a single `OBU_FRAME` for callers that parse headers themselves.
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::constants::*;
 use crate::error::{Error, Result};
 use crate::frame::{FrameHeader, FrameType, RefContext};
+use crate::frame_data::Reference;
 use crate::obu::{Obu, ObuType};
+use crate::picture::{Picture, Pool, Writer, INCOMPLETE};
+use crate::recon::References;
 use crate::sequence::{ColorConfig, SequenceHeader};
-use crate::tile::{Decoded, RefFrameData, TileDecoder};
+use crate::syntax::Params;
+use crate::task::{Context, Task};
+use crate::threads::Workers;
 
 /// Largest coded frame accepted, in luma samples: about twice the 35.7
 /// million of level 6.3. Header fields alone allow 65536x65536, which a
 /// few bytes of input could otherwise turn into gigabytes of buffers.
 const MAX_FRAME_AREA: u64 = 1 << 26;
 
-/// Decoder state carried across frames: reference frame buffers and their
-/// order hints (section 5.5 / frame header processing state).
-#[derive(Default)]
-pub struct DecoderState {
-    refs: [Option<Arc<RefFrameData>>; NUM_REF_FRAMES],
-    ref_order_hint: [u32; NUM_REF_FRAMES],
-    display: [Option<Arc<Decoded>>; NUM_REF_FRAMES],
-    /// Sample format of everything stored above.
-    color: Option<ColorConfig>,
-}
-
-impl DecoderState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Forget all reference frames (key frame with show_frame semantics).
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    /// The display-ready picture stored in a buffer slot (for
-    /// `show_existing_frame` headers).
-    pub fn display_frame(&self, slot: u8) -> Option<Decoded> {
-        self.display
-            .get(slot as usize)
-            .and_then(|stored| stored.as_deref().cloned())
-    }
-
-    /// Show the picture in `slot` (`show_existing_frame`). Showing a key
-    /// frame also reloads its state into every slot (section 7.21), so that
-    /// decoding can start from it.
-    pub fn show_existing(&mut self, slot: u8) -> Result<Decoded> {
-        let slot = slot as usize;
-        let picture = self.display_frame(slot as u8).ok_or(Error::Invalid(
-            "show_existing_frame with no stored frame",
-        ))?;
-        if let Some(key) = self.refs[slot]
-            .clone()
-            .filter(|stored| stored.frame_type_code == KEY_FRAME)
-        {
-            let display = self.display[slot].clone();
-            self.ref_order_hint = [key.order_hint; NUM_REF_FRAMES];
-            self.refs = std::array::from_fn(|_| Some(key.clone()));
-            self.display = std::array::from_fn(|_| display.clone());
-        }
-        Ok(picture)
-    }
-
-    /// Build the parse-time reference context from the stored buffers.
-    pub fn ref_context(&self) -> RefContext {
-        let mut ctx = RefContext::default();
-        ctx.ref_order_hint = self.ref_order_hint;
-        for (i, slot) in self.refs.iter().enumerate() {
-            if let Some(r) = slot {
-                ctx.ref_upscaled_width[i] = r.upscaled_width;
-                ctx.ref_frame_height[i] = r.frame_height;
-                ctx.ref_gm_params[i] = r.gm_params;
-                ctx.seg_feature_enabled[i] = r.seg_feature_enabled;
-                ctx.seg_feature_data[i] = r.seg_feature_data;
-                ctx.ref_render_width[i] = r.render_width;
-                ctx.ref_render_height[i] = r.render_height;
-                ctx.ref_film_grain_params[i] = r.film_grain.clone();
-                ctx.ref_lf_ref_deltas[i] = r.loop_filter_ref_deltas;
-                ctx.ref_lf_mode_deltas[i] = r.loop_filter_mode_deltas;
-            }
-        }
-        ctx
-    }
-
-    fn store_frame(&mut self, hdr: &FrameHeader, data: RefFrameData, picture: &Decoded) {
-        if hdr.refresh_frame_flags == 0 {
-            return;
-        }
-        let data = Arc::new(data);
-        let picture = Arc::new(picture.clone());
-        for i in 0..NUM_REF_FRAMES {
-            if hdr.refresh_frame_flags & (1u8 << i) != 0 {
-                self.refs[i] = Some(data.clone());
-                self.display[i] = Some(picture.clone());
-                self.ref_order_hint[i] = hdr.order_hint;
-            }
-        }
-    }
-
-    /// The reference frames of `hdr` by buffer slot, checked against what
-    /// prediction relies on: they exist, hold samples of the current format,
-    /// and are within the scaling range (section 7.11.3.3).
-    fn refs_for_frame(
-        &self,
-        seq: &SequenceHeader,
-        hdr: &FrameHeader,
-    ) -> Result<Vec<Option<Arc<RefFrameData>>>> {
-        let mut out: Vec<Option<Arc<RefFrameData>>> = vec![None; NUM_REF_FRAMES];
-        if hdr.frame_type.is_intra() {
-            return Ok(out);
-        }
-        for &slot in &hdr.ref_frame_idx {
-            let slot = slot as usize;
-            let stored = self.refs[slot]
-                .as_ref()
-                .ok_or(Error::Invalid("reference to a frame that was not decoded"))?;
-            if !same_samples(&stored.color, &seq.color) {
-                return Err(Error::Invalid("reference frame has another sample format"));
-            }
-            if 2 * hdr.frame_width < stored.upscaled_width
-                || 2 * hdr.frame_height < stored.frame_height
-                || hdr.frame_width > 16 * stored.upscaled_width
-                || hdr.frame_height > 16 * stored.frame_height
-            {
-                return Err(Error::Invalid("reference frame size is out of scaling range"));
-            }
-            out[slot] = Some(stored.clone());
-        }
-        Ok(out)
-    }
-}
-
-/// Whether planes of one format can be read as the other.
-fn same_samples(a: &ColorConfig, b: &ColorConfig) -> bool {
-    (a.bit_depth, a.mono_chrome, a.subsampling_x, a.subsampling_y)
-        == (b.bit_depth, b.mono_chrome, b.subsampling_x, b.subsampling_y)
+/// A decoded frame: the colour planes, tightly packed, and their luma size.
+#[derive(Clone)]
+pub struct Decoded {
+    pub planes: [Vec<u16>; 3],
+    pub width: usize,
+    pub height: usize,
 }
 
 /// A picture ready for output, with the format of its samples.
@@ -148,11 +39,279 @@ pub struct Shown {
     pub color: ColorConfig,
 }
 
+/// A plane of an [`Output`]: rows are `stride` samples apart.
+#[derive(Clone, Copy)]
+pub enum PlaneRef<'a> {
+    /// Samples of eight bits.
+    Bytes {
+        samples: &'a [u8],
+        stride: usize,
+    },
+    Words {
+        samples: &'a [u16],
+        stride: usize,
+    },
+}
+
+/// A picture ready for output that still shares its samples with the decoder.
+pub struct Output {
+    picture: Arc<Picture>,
+}
+
+impl Output {
+    /// `None` if the picture is not complete.
+    fn new(picture: &Arc<Picture>) -> Option<Output> {
+        picture.finish().ok()?;
+        Some(Output {
+            picture: picture.shown(),
+        })
+    }
+
+    pub fn width(&self) -> usize {
+        self.picture.hdr.upscaled_width as usize
+    }
+
+    pub fn height(&self) -> usize {
+        self.picture.hdr.frame_height as usize
+    }
+
+    pub fn color(&self) -> ColorConfig {
+        self.picture.color
+    }
+
+    /// Width and height of a plane, zero for one that does not exist.
+    pub fn plane_size(&self, plane: usize) -> (usize, usize) {
+        self.picture.size(plane)
+    }
+
+    pub fn plane(&self, plane: usize) -> PlaneRef<'_> {
+        let (_, height) = self.picture.size(plane);
+        let stride = self.picture.stride(plane);
+        // An `Output` is only made of complete pictures.
+        if self.picture.is_bytes() {
+            PlaneRef::Bytes {
+                samples: self.picture.rows(plane, 0..height).unwrap_or(&[]),
+                stride,
+            }
+        } else {
+            PlaneRef::Words {
+                samples: self.picture.rows(plane, 0..height).unwrap_or(&[]),
+                stride,
+            }
+        }
+    }
+
+    /// A copy in 16 bits. The chroma planes of a monochrome picture are 0.
+    pub fn to_shown(&self) -> Shown {
+        let color = self.color();
+        let planes = [0, 1, 2].map(|plane| {
+            let (width, height) = self.plane_size(plane);
+            let mut out = Vec::new();
+            if width == 0 {
+                let size = |size: usize, sub: bool| (size + sub as usize) >> sub as usize;
+                out.resize(
+                    size(self.width(), color.subsampling_x)
+                        * size(self.height(), color.subsampling_y),
+                    0,
+                );
+                return out;
+            }
+            out.reserve_exact(width * height);
+            match self.plane(plane) {
+                PlaneRef::Bytes { samples, stride } => {
+                    for row in samples.chunks(stride).take(height) {
+                        out.extend(row[..width].iter().map(|&v| v as u16));
+                    }
+                }
+                PlaneRef::Words { samples, stride } => {
+                    for row in samples.chunks(stride).take(height) {
+                        out.extend_from_slice(&row[..width]);
+                    }
+                }
+            }
+            out
+        });
+        let picture = Decoded {
+            planes,
+            width: self.width(),
+            height: self.height(),
+        };
+        Shown { picture, color }
+    }
+}
+
+/// Decoder state carried across frames: the reference pictures.
+#[derive(Default)]
+pub struct DecoderState {
+    refs: [Option<Arc<Picture>>; NUM_REF_FRAMES],
+    pool: Arc<Pool>,
+    context: Context,
+}
+
+impl DecoderState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget all reference frames (key frame with show_frame semantics).
+    pub fn clear(&mut self) {
+        self.refs = Default::default();
+    }
+
+    /// The display-ready picture stored in a buffer slot (for
+    /// `show_existing_frame` headers).
+    pub fn display_frame(&self, slot: u8) -> Option<Decoded> {
+        let picture = self.refs.get(slot as usize)?.as_ref()?;
+        Some(Output::new(picture)?.to_shown().picture)
+    }
+
+    /// Show the picture in `slot` (`show_existing_frame`). Showing a key
+    /// frame also reloads its state into every slot (section 7.21), so that
+    /// decoding can start from it.
+    pub fn show_existing(&mut self, slot: u8) -> Result<Decoded> {
+        let picture = self.reload(slot)?;
+        Ok(Output::new(&picture).ok_or(INCOMPLETE)?.to_shown().picture)
+    }
+
+    fn reload(&mut self, slot: u8) -> Result<Arc<Picture>> {
+        let picture = self.refs[slot as usize]
+            .clone()
+            .ok_or(Error::Invalid("show_existing_frame with no stored frame"))?;
+        if picture.hdr.frame_type == FrameType::Key {
+            self.refs = std::array::from_fn(|_| Some(picture.clone()));
+        }
+        Ok(picture)
+    }
+
+    /// Build the parse-time reference context from the stored buffers.
+    pub fn ref_context(&self) -> RefContext {
+        let mut ctx = RefContext::default();
+        for (i, picture) in self.refs.iter().enumerate() {
+            let Some(hdr) = picture.as_ref().map(|picture| &picture.hdr) else {
+                continue;
+            };
+            ctx.ref_order_hint[i] = hdr.order_hint;
+            ctx.ref_upscaled_width[i] = hdr.upscaled_width;
+            ctx.ref_frame_height[i] = hdr.frame_height;
+            ctx.ref_gm_params[i] = hdr.gm_params;
+            ctx.seg_feature_enabled[i] = hdr.seg_feature_enabled;
+            ctx.seg_feature_data[i] = hdr.seg_feature_data;
+            ctx.ref_render_width[i] = hdr.render_width;
+            ctx.ref_render_height[i] = hdr.render_height;
+            ctx.ref_film_grain_params[i] = hdr.film_grain.clone();
+            ctx.ref_lf_ref_deltas[i] = hdr.loop_filter_ref_deltas;
+            ctx.ref_lf_mode_deltas[i] = hdr.loop_filter_mode_deltas;
+        }
+        ctx
+    }
+
+    fn store(&mut self, picture: &Arc<Picture>) {
+        for (i, slot) in self.refs.iter_mut().enumerate() {
+            if picture.hdr.refresh_frame_flags >> i & 1 != 0 {
+                *slot = Some(Arc::clone(picture));
+            }
+        }
+    }
+
+    /// The reference pictures of `hdr`, checked against what prediction
+    /// relies on: they exist, hold samples of the current format, and are
+    /// within the scaling range (section 7.11.3.3).
+    fn references(&self, seq: &SequenceHeader, hdr: &FrameHeader) -> Result<References> {
+        let mut out = References::default();
+        if hdr.frame_type.is_intra() {
+            return Ok(out);
+        }
+        for (out, &slot) in out.iter_mut().zip(&hdr.ref_frame_idx) {
+            let stored = self.refs[slot as usize]
+                .as_ref()
+                .ok_or(Error::Invalid("reference to a frame that was not decoded"))?;
+            if !same_samples(&stored.color, &seq.color) {
+                return Err(Error::Invalid("reference frame has another sample format"));
+            }
+            let (width, height) = (stored.hdr.upscaled_width, stored.hdr.frame_height);
+            if 2 * hdr.frame_width < width
+                || 2 * hdr.frame_height < height
+                || hdr.frame_width > 16 * width
+                || hdr.frame_height > 16 * height
+            {
+                return Err(Error::Invalid(
+                    "reference frame size is out of scaling range",
+                ));
+            }
+            *out = Some(Arc::clone(stored));
+        }
+        Ok(out)
+    }
+
+    /// Everything that can be checked and set up before decoding a frame.
+    fn prepare(
+        &mut self,
+        seq: &SequenceHeader,
+        hdr: &FrameHeader,
+        data: Vec<u8>,
+        tiles: Vec<Range<usize>>,
+        threads: usize,
+    ) -> Result<(Task, Arc<Picture>)> {
+        if hdr.frame_width as u64 * hdr.frame_height as u64 > MAX_FRAME_AREA {
+            return Err(Error::Unsupported("frames larger than 67 million samples"));
+        }
+        if hdr.context_update_tile_id as usize >= tiles.len() {
+            return Err(Error::Invalid(
+                "context_update_tile_id is outside the frame",
+            ));
+        }
+        // Pictures of another format cannot be shown or referred to.
+        let other = |picture: &Arc<Picture>| !same_samples(&picture.color, &seq.color);
+        if (hdr.frame_type == FrameType::Key && hdr.show_frame)
+            || self.refs.iter().flatten().any(other)
+        {
+            self.clear();
+        }
+        let references = self.references(seq, hdr)?;
+        let known: Vec<Reference> = references
+            .iter()
+            .flatten()
+            .map(|picture| Reference {
+                order_hint: picture.hdr.order_hint,
+                width: picture.hdr.upscaled_width,
+                height: picture.hdr.frame_height,
+            })
+            .collect();
+        let params = Params::new(seq, hdr, &known);
+        let picture = Arc::new(Picture::new(hdr.clone(), seq.color, &self.pool));
+        Ok((
+            Task {
+                params,
+                data,
+                tiles,
+                references,
+                threads,
+            },
+            picture,
+        ))
+    }
+}
+
+/// Whether planes of one format can be read as the other.
+fn same_samples(a: &ColorConfig, b: &ColorConfig) -> bool {
+    (a.bit_depth, a.mono_chrome, a.subsampling_x, a.subsampling_y)
+        == (b.bit_depth, b.mono_chrome, b.subsampling_x, b.subsampling_y)
+}
+
 /// A frame whose header has arrived but not yet all of its tiles.
 struct PendingFrame {
     hdr: FrameHeader,
     /// Tile payloads in tile order, gathered from the tile groups.
-    tiles: Vec<Vec<u8>>,
+    data: Vec<u8>,
+    tiles: Vec<Range<usize>>,
+}
+
+/// What the decoder has to report, in the order of the stream.
+enum Event {
+    /// The frame was handed out for decoding, and may still fail.
+    Decoding(Arc<Picture>),
+    Show(Arc<Picture>),
+    Failed(Error),
 }
 
 /// Decodes a stream of OBUs.
@@ -160,18 +319,33 @@ struct PendingFrame {
 /// Frames may arrive as `OBU_FRAME` or as a frame header followed by any
 /// number of tile groups. For a scalable stream, operating point 0 is decoded
 /// and only its highest spatial layer present in each temporal unit is output.
+///
+/// With more than one thread, pictures and errors come out some calls later,
+/// but the same ones and in the same order. Call [`Decoder::flush`] until it
+/// returns `None` at the end of the stream.
 #[derive(Default)]
 pub struct Decoder {
     seq: Option<SequenceHeader>,
     state: DecoderState,
     pending: Option<PendingFrame>,
     /// Best picture so far of a temporal unit with spatial layers.
-    held: Option<Shown>,
+    held: Option<Arc<Picture>>,
+    events: VecDeque<Event>,
+    workers: Option<Workers<Context>>,
 }
 
 impl Decoder {
+    /// A decoder that works on the calling thread.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A decoder with `threads` threads, each of which decodes a frame.
+    pub fn with_threads(threads: usize) -> Self {
+        Decoder {
+            workers: (threads > 1).then(|| Workers::new(threads)),
+            ..Self::default()
+        }
     }
 
     /// The active sequence header.
@@ -179,8 +353,67 @@ impl Decoder {
         self.seq.as_ref()
     }
 
-    /// Decode one OBU and return the picture it completes, if any.
+    /// Decode one OBU and return a picture that is ready, if any.
     pub fn decode_obu(&mut self, obu: &Obu<'_>) -> Result<Option<Shown>> {
+        Ok(self.decode_output(obu)?.map(|output| output.to_shown()))
+    }
+
+    /// The next picture that is left at the end of the stream. Frames that
+    /// failed are passed over; [`Decoder::finish`] reports them.
+    pub fn flush(&mut self) -> Option<Shown> {
+        loop {
+            match self.finish() {
+                Ok(output) => return output.map(|output| output.to_shown()),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Like [`Decoder::decode_obu`], without a copy of the samples.
+    pub fn decode_output(&mut self, obu: &Obu<'_>) -> Result<Option<Output>> {
+        if let Err(error) = self.take(obu) {
+            self.events.push_back(Event::Failed(error));
+        }
+        // Every thread has a frame, and there is one to take up next.
+        let ahead = self
+            .workers
+            .as_ref()
+            .map_or(0, |workers| workers.count() + 1);
+        self.next_output(ahead)
+    }
+
+    /// The next picture or error that is left at the end of the stream.
+    pub fn finish(&mut self) -> Result<Option<Output>> {
+        self.pending = None;
+        self.events.extend(self.held.take().map(Event::Show));
+        self.next_output(0)
+    }
+
+    /// The next thing to report, leaving up to `ahead` frames undecided.
+    fn next_output(&mut self, ahead: usize) -> Result<Option<Output>> {
+        while let Some(event) = self.events.front() {
+            if let Event::Decoding(_) = event {
+                let undecided = |event: &&Event| matches!(event, Event::Decoding(_));
+                if self.events.iter().filter(undecided).count() <= ahead {
+                    return Ok(None);
+                }
+            }
+            match self.events.pop_front() {
+                Some(Event::Decoding(picture)) => picture.finish()?,
+                Some(Event::Failed(error)) => return Err(error),
+                // The error of a frame is reported once, where it is decoded.
+                Some(Event::Show(picture)) => {
+                    if let Some(output) = Output::new(&picture) {
+                        return Ok(Some(output));
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn take(&mut self, obu: &Obu<'_>) -> Result<()> {
         match obu.obu_type {
             ObuType::SequenceHeader => {
                 let seq = crate::sequence::parse_sequence_header(obu.payload)?;
@@ -191,16 +424,17 @@ impl Decoder {
                     self.pending = None;
                     self.seq = Some(seq);
                 }
-                return Ok(None);
+                return Ok(());
             }
             ObuType::TemporalDelimiter => {
                 self.pending = None;
-                return Ok(self.held.take());
+                self.events.extend(self.held.take().map(Event::Show));
+                return Ok(());
             }
             _ => {}
         }
         if !self.in_operating_point(obu) {
-            return Ok(None);
+            return Ok(());
         }
         let shown = match obu.obu_type {
             ObuType::Frame => {
@@ -223,24 +457,15 @@ impl Decoder {
             }
             _ => None,
         };
-        let top_layer = self.top_spatial_layer();
-        Ok(match shown {
-            Some(shown) if obu.spatial_id < top_layer => {
+        if let Some(shown) = shown {
+            if obu.spatial_id < self.top_spatial_layer() {
                 self.held = Some(shown);
-                None
-            }
-            Some(shown) => {
+            } else {
                 self.held = None;
-                Some(shown)
+                self.events.push_back(Event::Show(shown));
             }
-            None => None,
-        })
-    }
-
-    /// The last picture of the stream, if it was waiting for another layer.
-    pub fn flush(&mut self) -> Option<Shown> {
-        self.pending = None;
-        self.held.take()
+        }
+        Ok(())
     }
 
     fn operating_point_idc(&self) -> u16 {
@@ -265,7 +490,7 @@ impl Decoder {
 
     /// Parse a frame header. Either the frame then waits for its tiles, or
     /// the header showed an existing frame, which is returned.
-    fn frame_header(&mut self, obu: &Obu<'_>) -> Result<Option<Shown>> {
+    fn frame_header(&mut self, obu: &Obu<'_>) -> Result<Option<Arc<Picture>>> {
         self.pending = None;
         let seq = self
             .seq
@@ -279,15 +504,19 @@ impl Decoder {
             &self.state.ref_context(),
         )?;
         if hdr.show_existing_frame {
-            let picture = self.state.show_existing(hdr.frame_to_show_idx)?;
-            return Ok(Some(Shown { picture, color: seq.color }));
+            return self.state.reload(hdr.frame_to_show_idx).map(Some);
         }
-        self.pending = Some(PendingFrame { hdr, tiles: Vec::new() });
+        self.pending = Some(PendingFrame {
+            hdr,
+            data: Vec::new(),
+            tiles: Vec::new(),
+        });
         Ok(None)
     }
 
     /// Take in a tile group, and decode the frame when it was the last one.
-    fn tile_group(&mut self, data: &[u8]) -> Result<Option<Shown>> {
+    /// Returns the picture if it is to be shown.
+    fn tile_group(&mut self, data: &[u8]) -> Result<Option<Arc<Picture>>> {
         let mut frame = self
             .pending
             .take()
@@ -300,14 +529,28 @@ impl Decoder {
         if first != frame.tiles.len() {
             return Err(Error::Invalid("tile groups are out of order"));
         }
-        frame.tiles.extend(tiles.iter().map(|tile| tile.to_vec()));
+        for tile in tiles {
+            let start = frame.data.len();
+            frame.data.extend_from_slice(tile);
+            frame.tiles.push(start..frame.data.len());
+        }
         if frame.tiles.len() < frame.hdr.tile_cols * frame.hdr.tile_rows {
             self.pending = Some(frame);
             return Ok(None);
         }
-        let tiles: Vec<&[u8]> = frame.tiles.iter().map(Vec::as_slice).collect();
-        let picture = decode_tiles(seq, &frame.hdr, &tiles, &mut self.state)?;
-        Ok(frame.hdr.show_frame.then_some(Shown { picture, color: seq.color }))
+        let PendingFrame { hdr, data, tiles } = frame;
+        let threads = self.workers.as_ref().map_or(1, Workers::count);
+        let (task, picture) = self.state.prepare(seq, &hdr, data, tiles, threads)?;
+        // Later frames refer to the picture whether it succeeds or not, which
+        // is not known yet with several threads.
+        self.state.store(&picture);
+        self.events.push_back(Event::Decoding(Arc::clone(&picture)));
+        let writer = Writer::new(&picture);
+        match &self.workers {
+            Some(workers) => workers.run(move |context| task.run(writer, context)),
+            None => task.run(writer, &mut self.state.context),
+        }
+        Ok(hdr.show_frame.then_some(picture))
     }
 }
 
@@ -331,7 +574,11 @@ fn split_tile_group<'a>(hdr: &FrameHeader, data: &'a [u8]) -> Result<(usize, Vec
         let bytes = rest
             .get(..hdr.tile_size_bytes)
             .ok_or(Error::Invalid("tile size is truncated"))?;
-        let size = bytes.iter().rev().fold(0usize, |n, &b| (n << 8) | b as usize) + 1;
+        let size = bytes
+            .iter()
+            .rev()
+            .fold(0usize, |n, &b| (n << 8) | b as usize)
+            + 1;
         rest = &rest[hdr.tile_size_bytes..];
         if size > rest.len() {
             return Err(Error::Invalid("tile data is truncated"));
@@ -374,131 +621,19 @@ pub fn decode_frame_with_state(
         .ok_or(Error::Invalid("frame payload is truncated"))?;
     let (first, tiles) = split_tile_group(hdr, data)?;
     if first != 0 || tiles.len() != hdr.tile_cols * hdr.tile_rows {
-        return Err(Error::Unsupported("frame split over tile groups; use Decoder"));
+        return Err(Error::Unsupported(
+            "frame split over tile groups; use Decoder",
+        ));
     }
-    decode_tiles(seq, hdr, &tiles, state)
-}
-
-/// Bounds of a tile in 4x4 units: columns, then rows.
-fn tile_bounds(hdr: &FrameHeader, tile_num: usize) -> (usize, usize, usize, usize) {
-    let col = tile_num % hdr.tile_cols;
-    let row = tile_num / hdr.tile_cols;
-    (
-        hdr.mi_col_starts[col],
-        hdr.mi_col_starts[col + 1],
-        hdr.mi_row_starts[row],
-        hdr.mi_row_starts[row + 1],
-    )
-}
-
-/// Decode every tile and return a decoder that holds the whole frame.
-///
-/// Tiles are independent (section 5.11.1), so they are shared out between
-/// threads; each thread decodes its tiles into a frame of its own, and the
-/// tile rectangles are then merged into the first thread's.
-fn decode_all_tiles<'a>(
-    seq: &SequenceHeader,
-    hdr: &FrameHeader,
-    tiles: &[&'a [u8]],
-    refs: &[Option<Arc<RefFrameData>>],
-) -> Result<Box<TileDecoder<'a>>> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(tiles.len());
-    let run = |worker: usize| -> Result<Box<TileDecoder<'a>>> {
-        let (c0, c1, r0, r1) = tile_bounds(hdr, worker);
-        let mut td =
-            Box::new(TileDecoder::new(seq, hdr, tiles[worker], c0, c1, r0, r1, refs.to_vec())?);
-        let mut saved_cdf = None;
-        for tile_num in (worker..tiles.len()).step_by(workers) {
-            let (c0, c1, r0, r1) = tile_bounds(hdr, tile_num);
-            td.set_tile_range(tiles[tile_num], c0, c1, r0, r1)?;
-            td.decode_tile()?;
-            td.finish()?;
-            if tile_num == hdr.context_update_tile_id as usize {
-                saved_cdf = Some(td.snapshot_cdf());
-            }
-        }
-        if let Some(cdf) = &saved_cdf {
-            td.restore_cdf(cdf);
-        }
-        Ok(td)
-    };
-    if workers == 1 {
-        return run(0);
-    }
-    let results: Vec<Result<Box<TileDecoder<'a>>>> = std::thread::scope(|scope| {
-        let run = &run;
-        let handles: Vec<_> = (0..workers).map(|worker| scope.spawn(move || run(worker))).collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or(Err(Error::Invalid("tile thread panicked")))
-            })
-            .collect()
+    let mut end = 0;
+    let ranges = tiles.iter().map(|tile| {
+        end += tile.len();
+        end - tile.len()..end
     });
-    let mut decoders = results.into_iter().collect::<Result<Vec<_>>>()?;
-    let others = decoders.split_off(1);
-    let mut frame = decoders.remove(0);
-    for (i, other) in others.iter().enumerate() {
-        let worker = i + 1;
-        for tile_num in (worker..tiles.len()).step_by(workers) {
-            let (c0, c1, r0, r1) = tile_bounds(hdr, tile_num);
-            frame.merge_tile(other, c0, c1, r0, r1);
-        }
-        if hdr.context_update_tile_id as usize % workers == worker {
-            frame.restore_cdf(&other.snapshot_cdf());
-        }
-    }
-    Ok(frame)
-}
-
-/// Decode a frame from all of its tiles and store it where the header asks.
-fn decode_tiles(
-    seq: &SequenceHeader,
-    hdr: &FrameHeader,
-    tiles: &[&[u8]],
-    state: &mut DecoderState,
-) -> Result<Decoded> {
-    if hdr.frame_width as u64 * hdr.frame_height as u64 > MAX_FRAME_AREA {
-        return Err(Error::Unsupported("frames larger than 67 million samples"));
-    }
-    if hdr.context_update_tile_id as usize >= tiles.len() {
-        return Err(Error::Invalid("context_update_tile_id is outside the frame"));
-    }
-    if hdr.frame_type == FrameType::Key && hdr.show_frame {
-        state.clear();
-    }
-    // Stored pictures of another format cannot be shown or referred to.
-    if state.color.is_some_and(|color| !same_samples(&color, &seq.color)) {
-        state.clear();
-    }
-    let refs = state.refs_for_frame(seq, hdr)?;
-    let mut td = decode_all_tiles(seq, hdr, tiles, &refs)?;
-    let ref_data = td.apply_filters_with_superres();
-    td.apply_film_grain();
-    let strides = [td.plane_stride(0), td.plane_stride(1), td.plane_stride(2)];
-    let mut picture = td.into_decoded();
-    // The decoder works on planes padded to whole 8x8 blocks; the picture is
-    // UpscaledWidth x FrameHeight, tightly packed.
-    picture.width = hdr.upscaled_width as usize;
-    picture.height = hdr.frame_height as usize;
-    for (p, stride) in strides.into_iter().enumerate() {
-        let subx = (p > 0 && seq.color.subsampling_x) as usize;
-        let suby = (p > 0 && seq.color.subsampling_y) as usize;
-        let width = (picture.width + subx) >> subx;
-        let height = (picture.height + suby) >> suby;
-        let plane = &mut picture.planes[p];
-        if stride != width {
-            for y in 1..height {
-                plane.copy_within(y * stride..y * stride + width, y * width);
-            }
-        }
-        plane.truncate(width * height);
-    }
-    state.store_frame(hdr, ref_data, &picture);
-    state.color = Some(seq.color);
-    Ok(picture)
+    let ranges = ranges.collect();
+    let (task, picture) = state.prepare(seq, hdr, tiles.concat(), ranges, 1)?;
+    task.run(Writer::new(&picture), &mut state.context);
+    picture.finish()?;
+    state.store(&picture);
+    Ok(Output::new(&picture).ok_or(INCOMPLETE)?.to_shown().picture)
 }

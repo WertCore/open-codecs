@@ -28,7 +28,9 @@ fn decode(stream: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
 }
 
 fn raw(shown: &Shown) -> Vec<u8> {
-    let planes = shown.picture.planes[..shown.color.num_planes].iter().flatten();
+    let planes = shown.picture.planes[..shown.color.num_planes]
+        .iter()
+        .flatten();
     if shown.color.bit_depth == 8 {
         planes.map(|&v| v as u8).collect()
     } else {
@@ -38,9 +40,9 @@ fn raw(shown: &Shown) -> Vec<u8> {
 
 /// 64-bit FNV-1a.
 fn hash(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 #[test]
@@ -48,25 +50,72 @@ fn clips_match_the_reference_decoders() {
     let clips: [(&str, &[u8], usize, u64); 14] = [
         ("kf64", clip!("kf64"), 6144, 0xfda5420e7a3fc5e8),
         // Quantiser and loop filter deltas per superblock, and segments.
-        ("delta_q_lf", clip!("delta_q_lf"), 126750, 0x035ab85fb5c16cb2),
-        ("grain_422_10bit", clip!("grain_422_10bit"), 103488, 0xe90a6958b415cbf0),
-        ("inter_444_10bit", clip!("inter_444_10bit"), 155232, 0x3eccb9ca683ddbdd),
+        (
+            "delta_q_lf",
+            clip!("delta_q_lf"),
+            126750,
+            0x035ab85fb5c16cb2,
+        ),
+        (
+            "grain_422_10bit",
+            clip!("grain_422_10bit"),
+            103488,
+            0xe90a6958b415cbf0,
+        ),
+        (
+            "inter_444_10bit",
+            clip!("inter_444_10bit"),
+            155232,
+            0x3eccb9ca683ddbdd,
+        ),
         ("lossless", clip!("lossless"), 9966, 0x3fe14f8ee33735be),
-        ("low_delay_444", clip!("low_delay_444"), 19800, 0xf52f54d74c35e87d),
-        ("low_delay_a", clip!("low_delay_a"), 9900, 0x8f7ddb163ba3f01e),
-        ("low_delay_b", clip!("low_delay_b"), 9900, 0x611804a37142ee26),
+        (
+            "low_delay_444",
+            clip!("low_delay_444"),
+            19800,
+            0xf52f54d74c35e87d,
+        ),
+        (
+            "low_delay_a",
+            clip!("low_delay_a"),
+            9900,
+            0x8f7ddb163ba3f01e,
+        ),
+        (
+            "low_delay_b",
+            clip!("low_delay_b"),
+            9900,
+            0x611804a37142ee26,
+        ),
         ("mono", clip!("mono"), 84500, 0x5b3f2a1771b2ab71),
         // 67x49 in 128x128 superblocks: every block passes the frame edge.
-        ("odd_size_128sb", clip!("odd_size_128sb"), 24915, 0xab4e1a5c1bcd6728),
+        (
+            "odd_size_128sb",
+            clip!("odd_size_128sb"),
+            24915,
+            0xab4e1a5c1bcd6728,
+        ),
         // A key frame of 130x130, then smaller frames that refer to it.
         ("resize", clip!("resize"), 71114, 0xa7c100ce07cc0c7e),
-        ("screen_block_copy", clip!("screen_block_copy"), 122880, 0x4247b613fa0b1f82),
+        (
+            "screen_block_copy",
+            clip!("screen_block_copy"),
+            122880,
+            0x4247b613fa0b1f82,
+        ),
         ("superres", clip!("superres"), 126750, 0x53a7dd6e20ee04e9),
         // Frame headers and tile groups in OBUs of their own.
-        ("tile_groups", clip!("tile_groups"), 150930, 0x7556f0cc28ca2fea),
+        (
+            "tile_groups",
+            clip!("tile_groups"),
+            150930,
+            0x7556f0cc28ca2fea,
+        ),
     ];
     for (name, stream, size, expected) in clips {
-        let output = decode(stream).unwrap_or_else(|e| panic!("{name}: {e}")).concat();
+        let output = decode(stream)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .concat();
         assert_eq!(output.len(), size, "{name}");
         assert_eq!(hash(&output), expected, "{name}");
     }
@@ -77,7 +126,11 @@ struct Bits(Vec<bool>);
 
 impl Bits {
     fn of(bytes: &[u8], range: std::ops::Range<usize>) -> Bits {
-        Bits(range.map(|i| bytes[i / 8] >> (7 - i % 8) & 1 != 0).collect())
+        Bits(
+            range
+                .map(|i| bytes[i / 8] >> (7 - i % 8) & 1 != 0)
+                .collect(),
+        )
     }
 
     fn put(&mut self, value: u32, n: u32) {
@@ -115,7 +168,11 @@ fn obu(obu_type: u8, layer: Option<u8>, payload: &[u8]) -> Vec<u8> {
 /// The sequence header and the frames of a clip.
 fn parts(stream: &[u8]) -> (&[u8], Vec<&[u8]>) {
     let obus = parse_obus(stream).unwrap();
-    let of = |wanted| obus.iter().filter(move |o| o.obu_type == wanted).map(|o| o.payload);
+    let of = |wanted| {
+        obus.iter()
+            .filter(move |o| o.obu_type == wanted)
+            .map(|o| o.payload)
+    };
     let sequence = of(ObuType::SequenceHeader).next().unwrap();
     let frames = of(ObuType::Frame).collect();
     (sequence, frames)
@@ -170,7 +227,10 @@ fn showing_a_hidden_key_frame_restarts_prediction_from_it() {
 fn a_new_sample_format_drops_the_old_references() {
     let (_, i420) = parts(clip!("low_delay_a"));
     let (_, i444) = parts(clip!("low_delay_444"));
-    let sequences = [parts(clip!("low_delay_a")).0, parts(clip!("low_delay_444")).0];
+    let sequences = [
+        parts(clip!("low_delay_a")).0,
+        parts(clip!("low_delay_444")).0,
+    ];
     for (before, after, frames) in [(0, 1, [i420[0], i444[1]]), (1, 0, [i444[0], i420[1]])] {
         // An inter frame that would predict from planes of another size.
         let stream = [
@@ -205,7 +265,11 @@ fn a_new_sample_format_drops_the_old_references() {
 #[test]
 fn an_inter_frame_needs_its_references() {
     let (sequence, frames) = parts(clip!("low_delay_a"));
-    let stream = [obu(SEQUENCE_HEADER, None, sequence), obu(FRAME, None, frames[1])].concat();
+    let stream = [
+        obu(SEQUENCE_HEADER, None, sequence),
+        obu(FRAME, None, frames[1]),
+    ]
+    .concat();
     assert_eq!(
         decode(&stream),
         Err(Error::Invalid("reference to a frame that was not decoded"))
@@ -224,7 +288,10 @@ fn only_the_top_layer_of_the_operating_point_is_output() {
     let sequence = obu(SEQUENCE_HEADER, None, &bits.bytes());
     let all = decode(clip!("low_delay_a")).unwrap();
     let delimiter = obu(TEMPORAL_DELIMITER, None, &[]);
-    let (base, top) = (obu(FRAME, Some(0), frames[0]), obu(FRAME, Some(1), frames[1]));
+    let (base, top) = (
+        obu(FRAME, Some(0), frames[0]),
+        obu(FRAME, Some(1), frames[1]),
+    );
 
     let both = [&delimiter[..], &sequence, &base, &top].concat();
     assert_eq!(decode(&both).unwrap(), all[1..]);
@@ -243,11 +310,14 @@ fn only_the_top_layer_of_the_operating_point_is_output() {
 fn damaged_tile_groups_are_errors() {
     let stream = clip!("tile_groups");
     let obus = parse_obus(stream).unwrap();
-    let groups: Vec<usize> =
-        (0..obus.len()).filter(|&i| obus[i].obu_type == ObuType::TileGroup).collect();
+    let groups: Vec<usize> = (0..obus.len())
+        .filter(|&i| obus[i].obu_type == ObuType::TileGroup)
+        .collect();
     let feed = |order: &[usize]| {
         let mut decoder = Decoder::new();
-        order.iter().try_for_each(|&i| decoder.decode_obu(&obus[i]).map(drop))
+        order
+            .iter()
+            .try_for_each(|&i| decoder.decode_obu(&obus[i]).map(drop))
     };
     let first = groups[0];
     // The second group before the first, a group twice, and one on its own.
@@ -257,8 +327,9 @@ fn damaged_tile_groups_are_errors() {
     let mut twice: Vec<usize> = (0..=first).collect();
     twice.push(first);
     assert!(feed(&twice).is_err());
-    let headless: Vec<usize> =
-        (0..=first).filter(|&i| obus[i].obu_type != ObuType::FrameHeader).collect();
+    let headless: Vec<usize> = (0..=first)
+        .filter(|&i| obus[i].obu_type != ObuType::FrameHeader)
+        .collect();
     assert!(feed(&headless).is_err());
 }
 
@@ -284,7 +355,9 @@ fn corrupt_streams_neither_panic_nor_hang() {
             let at = random(stream.len());
             stream[at] = random(256) as u8;
         }
-        let Ok(obus) = parse_obus(&stream) else { continue };
+        let Ok(obus) = parse_obus(&stream) else {
+            continue;
+        };
         let mut decoder = Decoder::new();
         for obu in &obus {
             // An error must leave the decoder usable for what follows.
@@ -294,4 +367,114 @@ fn corrupt_streams_neither_panic_nor_hang() {
             }
         }
     }
+}
+
+/// Everything a decoder with some threads reports for a stream, in order.
+fn events(stream: &[u8], threads: usize) -> Vec<Result<Vec<u8>, Error>> {
+    let Ok(obus) = parse_obus(stream) else {
+        return Vec::new();
+    };
+    let mut decoder = Decoder::with_threads(threads);
+    let mut events: Vec<_> = obus
+        .iter()
+        .filter_map(|obu| decoder.decode_obu(obu).transpose())
+        .collect();
+    events.extend(
+        std::iter::from_fn(|| decoder.finish().transpose()).map(|r| r.map(|o| o.to_shown())),
+    );
+    events
+        .into_iter()
+        .map(|event| event.map(|shown| raw(&shown)))
+        .collect()
+}
+
+/// Pictures, errors and their order do not depend on the number of threads,
+/// on whole streams or damaged ones.
+#[test]
+fn threads_change_nothing() {
+    let clips = [
+        clip!("low_delay_a"),
+        clip!("low_delay_444"),
+        clip!("inter_444_10bit"),
+        clip!("resize"),
+        clip!("superres"),
+        clip!("grain_422_10bit"),
+        clip!("tile_groups"),
+        clip!("screen_block_copy"),
+    ];
+    let mut seed = 99u64;
+    let mut random = move |below: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    for round in 0..6 * clips.len() {
+        let mut stream = clips[round % clips.len()].to_vec();
+        if round >= clips.len() {
+            // Damage past the first headers, where some frames survive.
+            let at = stream.len() / 3 + random(stream.len() * 2 / 3);
+            stream[at] ^= 1 << random(8);
+        }
+        let expected = events(&stream, 1);
+        assert!(!expected.is_empty());
+        for threads in [2, 5] {
+            assert!(
+                events(&stream, threads) == expected,
+                "round {round}, {threads} threads"
+            );
+        }
+    }
+}
+
+/// A frame that refers to one that failed fails too, instead of waiting for
+/// it or using what there is of it.
+#[test]
+fn a_failed_frame_fails_those_that_refer_to_it() {
+    let (sequence, frames) = parts(clip!("low_delay_a"));
+    // Tile data that ends in ones is not a complete tile.
+    let mut damaged = frames[0].to_vec();
+    let half = damaged.len() / 2;
+    damaged[half..].fill(0xff);
+    let stream = [
+        obu(SEQUENCE_HEADER, None, sequence),
+        obu(FRAME, None, &damaged),
+        obu(FRAME, None, frames[1]),
+        obu(FRAME, None, frames[0]),
+        obu(FRAME, None, frames[1]),
+    ]
+    .concat();
+    let good = decode(clip!("low_delay_a")).unwrap();
+    for threads in [1, 4] {
+        let events = events(&stream, threads);
+        assert_eq!(events.len(), 4, "{threads} threads");
+        assert!(events[0].is_err());
+        assert_eq!(
+            events[1],
+            Err(Error::Invalid("reference frame was not decoded"))
+        );
+        // The next key frame starts over.
+        assert!(events[2].as_ref() == Ok(&good[0]) && events[3].as_ref() == Ok(&good[1]));
+    }
+}
+
+/// A decoder can be dropped while its threads are at work, and pictures that
+/// were not asked for do not get lost before the end.
+#[test]
+fn threads_end_with_the_decoder() {
+    let stream = clip!("low_delay_a");
+    let obus = parse_obus(stream).unwrap();
+    for count in 0..=obus.len() {
+        let mut decoder = Decoder::with_threads(3);
+        for obu in &obus[..count] {
+            decoder.decode_obu(obu).unwrap();
+        }
+    }
+    let mut decoder = Decoder::with_threads(3);
+    let early = obus
+        .iter()
+        .filter(|obu| decoder.decode_obu(obu).unwrap().is_some())
+        .count();
+    let late = std::iter::from_fn(|| decoder.flush()).count();
+    assert_eq!(early + late, decode(stream).unwrap().len());
 }
