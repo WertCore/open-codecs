@@ -97,9 +97,20 @@ fn pic_num_diff_minus1(r: &mut BitReader, max_frame_num: u32) -> Result<u32> {
     }
 }
 
+/// LongTermFrameIdx, or LongTermPicNum, which is the same for frames
+/// (8.2.4.1). There are never more long-term frames than reference frames
+/// (7.4.3.1, 7.4.3.3).
+fn long_term_idx(r: &mut BitReader, max_num_ref_frames: u32) -> Result<u32> {
+    match r.ue()? {
+        v if v < max_num_ref_frames => Ok(v),
+        _ => Err(Error::Invalid("long-term frame index out of range")),
+    }
+}
+
 fn parse_ref_list_modification(
     r: &mut BitReader,
     max_frame_num: u32,
+    max_num_ref_frames: u32,
 ) -> Result<(bool, Vec<RefListMod>)> {
     let flag = r.flag()?;
     let mut mods = Vec::new();
@@ -114,7 +125,7 @@ fn parse_ref_list_modification(
             match idc {
                 3 => break,
                 0 | 1 => m.abs_diff_pic_num_minus1 = pic_num_diff_minus1(r, max_frame_num)?,
-                2 => m.long_term_pic_num = r.ue()?,
+                2 => m.long_term_pic_num = long_term_idx(r, max_num_ref_frames)?,
                 _ => return Err(Error::Invalid("modification_of_pic_nums_idc > 3")),
             }
             mods.push(m);
@@ -285,12 +296,12 @@ pub fn parse_slice_header(
     let num_l0 = num_l0_minus1 as usize + 1;
     let num_l1 = num_l1_minus1 as usize + 1;
     let (mod0_flag, mod_l0) = if slice_type != 2 {
-        parse_ref_list_modification(&mut r, sps.max_frame_num())?
+        parse_ref_list_modification(&mut r, sps.max_frame_num(), sps.max_num_ref_frames)?
     } else {
         (false, Vec::new())
     };
     let (mod1_flag, mod_l1) = if is_b {
-        parse_ref_list_modification(&mut r, sps.max_frame_num())?
+        parse_ref_list_modification(&mut r, sps.max_frame_num(), sps.max_num_ref_frames)?
     } else {
         (false, Vec::new())
     };
@@ -334,11 +345,11 @@ pub fn parse_slice_header(
                             m.diff_of_pic_nums_minus1 =
                                 pic_num_diff_minus1(&mut r, sps.max_frame_num())?;
                         }
-                        2 => m.long_term_pic_num = r.ue()?,
+                        2 => m.long_term_pic_num = long_term_idx(&mut r, sps.max_num_ref_frames)?,
                         3 => {
                             m.diff_of_pic_nums_minus1 =
                                 pic_num_diff_minus1(&mut r, sps.max_frame_num())?;
-                            m.long_term_frame_idx = r.ue()?;
+                            m.long_term_frame_idx = long_term_idx(&mut r, sps.max_num_ref_frames)?;
                         }
                         4 => {
                             m.max_long_term_frame_idx_plus1 = r.ue()?;
@@ -350,7 +361,7 @@ pub fn parse_slice_header(
                             }
                         }
                         5 => {}
-                        6 => m.long_term_frame_idx = r.ue()?,
+                        6 => m.long_term_frame_idx = long_term_idx(&mut r, sps.max_num_ref_frames)?,
                         _ => return Err(Error::Invalid("memory_management_control_operation > 6")),
                     }
                     mmco.push(m);
@@ -1578,8 +1589,17 @@ mod tests {
             (u32::MAX - 1, false),
         ] {
             let bytes = pack(&format!("1{}{}{}", ue_bits(0), ue_bits(v), ue_bits(3)));
-            let mods = parse_ref_list_modification(&mut BitReader::new(&bytes), 16);
+            let mods = parse_ref_list_modification(&mut BitReader::new(&bytes), 16, 4);
             assert_eq!(mods.is_ok(), ok, "abs_diff_pic_num_minus1 = {v}");
+        }
+    }
+
+    #[test]
+    fn long_term_indices_stay_below_the_number_of_reference_frames() {
+        for (v, ok) in [(0, true), (3, true), (4, false), (u32::MAX - 1, false)] {
+            let bytes = pack(&format!("1{}{}{}", ue_bits(2), ue_bits(v), ue_bits(3)));
+            let mods = parse_ref_list_modification(&mut BitReader::new(&bytes), 16, 4);
+            assert_eq!(mods.is_ok(), ok, "long_term_pic_num = {v}");
         }
     }
 
