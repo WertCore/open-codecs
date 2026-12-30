@@ -216,7 +216,8 @@ impl<'a, P: Pixel> Around<'a, P> {
 }
 
 /// CDEF filter process (section 7.15.3), for sixteen bytes at a time.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn taps<P: Pixel, const W: usize, const PRIMARY: bool, const SECONDARY: bool, const EDGE: bool>(
     from: Around<P>,
     missing: Around<P>,
@@ -322,7 +323,8 @@ fn taps<P: Pixel, const W: usize, const PRIMARY: bool, const SECONDARY: bool, co
 }
 
 /// [`taps`] for eight samples of 16 bits at a time.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn wide_taps<
     P: Pixel,
     const W: usize,

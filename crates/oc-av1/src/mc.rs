@@ -7,7 +7,7 @@
 //! of eight columns and are written once, on the vectors of [`crate::simd`].
 
 use crate::simd::{
-    halves, halves_mut, part, part_mut, with_avx2, Dots, Factor, I16x8, I32x8, Lane, Pixel,
+    halves, halves_mut, part, part_mut, with_avx2, zeros, Dots, Factor, I16x8, I32x8, Lane, Pixel,
 };
 use crate::tables::{SUBPEL_FILTERS, WARPED_FILTERS};
 use crate::view::{View, ViewMut};
@@ -76,14 +76,14 @@ impl<P: Pixel> Default for Scratch<P> {
     fn default() -> Self {
         Scratch {
             lists: [
-                Box::new([0; STRIDE * STRIDE]),
-                Box::new([0; STRIDE * STRIDE]),
+                zeros(),
+                zeros(),
             ],
-            mask: Box::new([0; STRIDE * STRIDE]),
-            rows: Box::new([0; STRIDE * (STRIDE + EXTRA)]),
+            mask: zeros(),
+            rows: zeros(),
             edges: [
-                Box::new([P::default(); WARP_EDGE]),
-                Box::new([P::default(); WARP_EDGE]),
+                zeros(),
+                zeros(),
             ],
         }
     }
@@ -687,7 +687,8 @@ fn length(taps: &[i16; 8], fraction: usize) -> usize {
 ///
 /// Builds without optimisation keep every inlined copy's variables apart, so
 /// a caller would need megabytes of stack for all of its filters. They call
-/// this instead, and then do without AVX2 here.
+/// this instead. AVX2 versions then share what is built for every CPU, as in
+/// all functions that are only inlined with optimisation.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline(never))]

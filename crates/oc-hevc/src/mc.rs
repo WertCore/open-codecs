@@ -414,7 +414,8 @@ impl<T: Sample> Fraction<'_, T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
     #[allow(unsafe_code)]
     fn taps<S: Sink, const N: usize>(&self, [tx, ty]: [&[i16; N]; 2], rows: &mut Rows, sink: &mut S) {
         let &Fraction { src, stride, w, h, total_h, at, bit_depth } = self;
@@ -539,7 +540,8 @@ fn copy_row<T: Sample>(to: &mut [T], from: &[T]) {
 /// The step is 1 for the horizontal filter and the row length for the vertical
 /// one. `shift` is what the sum has too many bits by.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn convolve<T: Lane, S: Sink, const N: usize>(
     src: &[T],
     stride: usize,

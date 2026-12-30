@@ -327,7 +327,8 @@ fn fold_flip<V: Lanes>(t: &mut [V; 64], from: usize, n: usize, max: i32) {
 /// Inverse DCT process (section 7.13.2.3). In the bit-reversed order of the
 /// specification, a transform is one of half the size on the lower half of
 /// the array, something on the upper half, and a fold of both.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn dct<V: Lanes, const LOW: bool>(t: &mut [V; 64], log2: u32, max: i32) {
     let n = 1usize << log2;
     for i in 0..n {
@@ -368,7 +369,8 @@ fn dct<V: Lanes, const LOW: bool>(t: &mut [V; 64], log2: u32, max: i32) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn dct_upper_16<V: Lanes, const LOW: bool>(t: &mut [V; 64], max: i32) {
     turn_input::<V, LOW, 60>(t, 8, 15, true);
     turn_input::<V, LOW, 28>(t, 9, 14, false);
@@ -386,7 +388,8 @@ fn dct_upper_16<V: Lanes, const LOW: bool>(t: &mut [V; 64], max: i32) {
     turn_flip::<V, 32>(t, 12, 11);
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn dct_upper_32<V: Lanes, const LOW: bool>(t: &mut [V; 64], max: i32) {
     turn_input::<V, LOW, 62>(t, 16, 31, true);
     turn_input::<V, LOW, 30>(t, 17, 30, false);
@@ -420,7 +423,8 @@ fn dct_upper_32<V: Lanes, const LOW: bool>(t: &mut [V; 64], max: i32) {
     turn_flip::<V, 32>(t, 24, 23);
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn dct_upper_64<V: Lanes, const LOW: bool>(t: &mut [V; 64], max: i32) {
     turn_input::<V, LOW, 63>(t, 32, 63, true);
     turn_input::<V, LOW, 31>(t, 33, 62, false);
@@ -493,7 +497,8 @@ fn adst4<V: Lanes>(t: &mut [V; 64]) {
 }
 
 /// Inverse ADST8 process (section 7.13.2.7).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn adst8<V: Lanes>(t: &mut [V; 64], max: i32) {
     let v: [V; 8] = *part(t, 0);
     for i in 0..4 {
@@ -525,7 +530,8 @@ fn adst8<V: Lanes>(t: &mut [V; 64], max: i32) {
 }
 
 /// Inverse ADST16 process (section 7.13.2.8).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn adst16<V: Lanes>(t: &mut [V; 64], max: i32) {
     let v: [V; 16] = *part(t, 0);
     for i in 0..8 {
@@ -603,7 +609,8 @@ fn within<V: Lanes, const N: usize>(t: &mut [V; 64], f: impl FnOnce(&mut [V; 64]
 }
 
 /// One transform of `1 << log2` values, of which those from `used` on are 0.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
 fn run<V: Lanes>(t: &mut [V; 64], kind: Kind, log2: u32, used: usize, max: i32) {
     let low = used <= 1 << (log2 - 1);
     match (kind, log2) {
