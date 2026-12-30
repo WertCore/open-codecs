@@ -34,8 +34,12 @@ impl Random {
         from[self.below(from.len())]
     }
 
-    /// Changes one bit of the first `within` bytes, or one byte.
+    /// Changes one bit of the first `within` bytes, or one byte. There is
+    /// nothing to change in an empty stream.
     pub fn hit(&mut self, data: &mut [u8], within: usize) {
+        if data.is_empty() || within == 0 {
+            return;
+        }
         let at = self.below(data.len().min(within));
         match self.below(2) {
             0 => data[at] ^= 1 << self.below(8),
