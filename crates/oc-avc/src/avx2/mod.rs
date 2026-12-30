@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub(crate) mod deblock;
-pub mod inter;
+pub(crate) mod inter;
 
 const UNKNOWN: u8 = 0;
 const BASELINE: u8 = 1;
@@ -35,11 +35,14 @@ fn detect() -> bool {
         && std::is_x86_feature_detected!("bmi1")
         && std::is_x86_feature_detected!("bmi2")
         && std::is_x86_feature_detected!("lzcnt");
-    LEVEL.store(if all { AVX2 } else { BASELINE }, Relaxed);
-    all
+    let found = if all { AVX2 } else { BASELINE };
+    // Unless another thread was first, and maybe chose to go on without.
+    let level = LEVEL.compare_exchange(UNKNOWN, found, Relaxed, Relaxed);
+    level.map_or_else(|level| level, |_| found) == AVX2
 }
 
-/// Go on without AVX2, to compare the two.
+/// Go on without AVX2, to compare the two. Pictures that are being decoded may
+/// still finish with it.
 pub fn disable() {
     LEVEL.store(BASELINE, Relaxed);
 }
