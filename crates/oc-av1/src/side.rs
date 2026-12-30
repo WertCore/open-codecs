@@ -92,7 +92,7 @@ pub fn restoration_units(params: &Params, plane: usize) -> (usize, usize) {
 /// filter level times four.
 #[inline(always)]
 pub fn edge(log2: usize, level: u8) -> u8 {
-    1 + log2.min(2) as u8 | level << 2
+    (1 + log2.min(2) as u8) | (level << 2)
 }
 
 /// The filter at the edge between two transform blocks: that for the smaller
