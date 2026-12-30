@@ -88,32 +88,36 @@ const NEXT_LPS: [u8; 64] = [
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-/// The state after a bin, for both possible bins, by packed state: `[0]` when
-/// the bin was the most probable one, `[1]` when it was not.
-const NEXT: [[u8; 128]; 2] = {
-    let mut next = [[0; 128]; 2];
+/// What a bin needs to know about the state of its context, indexed by the
+/// packed state.
+struct Tables {
+    /// `LPS_TABLE` for the four values of qRangeIdx, 16 bits each from the
+    /// lowest up. All are loaded at once, before the range is known: picking
+    /// one is then a shift, not another load in the chain from bin to bin.
+    lps: [u64; 128],
+    /// The state after the bin: at the packed state when the bin was the most
+    /// probable one, and at its complement when it was not.
+    next: [u8; 256],
+}
+
+static TABLES: Tables = {
+    let (mut lps, mut next) = ([0; 128], [0; 256]);
     let mut packed = 0;
     while packed < 128 {
         let state = packed >> 1;
         let mps = (packed & 1) as u8;
-        next[0][packed] = NEXT_MPS[state] << 1 | mps;
+        let mut q = 0;
+        while q < 4 {
+            lps[packed] |= (LPS_TABLE[state][q] as u64) << (16 * q);
+            q += 1;
+        }
+        next[packed] = NEXT_MPS[state] << 1 | mps;
         // The other symbol becomes the probable one below state zero.
         let flipped = if state == 0 { 1 - mps } else { mps };
-        next[1][packed] = NEXT_LPS[state] << 1 | flipped;
+        next[255 - packed] = NEXT_LPS[state] << 1 | flipped;
         packed += 1;
     }
-    next
-};
-
-/// `LPS_TABLE` for the two range bits in place, `range & 0xc0 | state`.
-const LPS: [u8; 256] = {
-    let mut table = [0; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = LPS_TABLE[i & 63][i >> 6];
-        i += 1;
-    }
-    table
+    Tables { lps, next }
 };
 
 /// One adaptive binary probability model: a state from 0 to 63 and the most
@@ -157,27 +161,37 @@ impl ContextModel {
     }
 }
 
-/// Position of the least significant bit of ivlOffset in `value`. The bit above
-/// its nine is for doubling it.
-const SCALE: u32 = 54;
+/// Position of the least significant bit of ivlOffset and ivlCurrRange in the
+/// registers of the decoder, whose top nine bits they are.
+const SCALE: u32 = 55;
 
 /// The arithmetic decoder of 9.3.4.3.
 ///
 /// The standard keeps nine bits of offset and reads the stream bit by bit.
 /// Here the offset sits at the top of a 64-bit register with the bits that
-/// follow it in the stream below, so that comparing with the range, scaled to
-/// the same place, gives the same result, and renormalising is one shift.
+/// follow it in the stream below, so that comparing with the range, which is
+/// at the same place, gives the same result, and renormalising is one shift.
 #[derive(Clone, Copy)]
 pub struct CabacDecoder<'a> {
     data: &'a [u8],
     /// ivlOffset at bit [`SCALE`], and `ahead` more bits of the stream below.
     value: u64,
-    /// ivlCurrRange, 256 to 510 between operations.
-    range: u32,
+    /// ivlCurrRange at bit [`SCALE`], 256 to 510 between operations.
+    range: u64,
     /// Bits read beyond ivlOffset. Always at least 16 between operations.
     ahead: i32,
     /// Next byte of `data` to load.
     next_byte: usize,
+}
+
+#[cold]
+#[inline(never)]
+fn last_word(data: &[u8], at: usize) -> u64 {
+    let mut word = [0; 8];
+    for (byte, &v) in word.iter_mut().zip(data.iter().skip(at)) {
+        *byte = v;
+    }
+    u64::from_be_bytes(word)
 }
 
 impl<'a> CabacDecoder<'a> {
@@ -185,7 +199,7 @@ impl<'a> CabacDecoder<'a> {
         let mut decoder = CabacDecoder {
             data,
             value: 0,
-            range: 510,
+            range: 510 << SCALE,
             ahead: 0,
             next_byte: 0,
         };
@@ -197,13 +211,13 @@ impl<'a> CabacDecoder<'a> {
     fn start(&mut self, byte: usize) -> Result<()> {
         self.next_byte = byte;
         self.value = 0;
-        self.range = 510;
+        self.range = 510 << SCALE;
         // The first nine bits are the offset itself.
         self.ahead = -9;
         self.refill();
         // The offset stays below the range from here on, which is what bounds
         // the result of every read. A stream must not start otherwise.
-        if self.value >= (self.range as u64) << SCALE {
+        if self.value >= self.range {
             return Err(Error::Cabac("initial offset out of range"));
         }
         Ok(())
@@ -218,27 +232,22 @@ impl<'a> CabacDecoder<'a> {
         self.bit_position() >> 3
     }
 
-    /// Loads four bytes when fewer than 16 bits are ready. Zeros follow the
-    /// end of the data.
+    /// Loads as many bytes as there is room for when fewer than 16 bits are
+    /// ready. Zeros follow the end of the data.
     #[inline(always)]
     fn refill(&mut self) {
         if self.ahead < 16 {
-            let word = match self.data.get(self.next_byte..self.next_byte + 4) {
-                Some(&[a, b, c, d]) => u32::from_be_bytes([a, b, c, d]),
-                _ => self.last_word(),
+            let word = match self.data.get(self.next_byte..self.next_byte + 8) {
+                Some(&[a, b, c, d, e, f, g, h]) => u64::from_be_bytes([a, b, c, d, e, f, g, h]),
+                _ => last_word(self.data, self.next_byte),
             };
-            // Bits ready before this: at most 15, so there is room for 32.
-            self.value |= (word as u64) << (SCALE as i32 - 32 - self.ahead);
-            self.ahead += 32;
-            self.next_byte += 4;
+            // The bits of a byte that does not fit are loaded here as well as
+            // the next time, to the same place.
+            self.value |= word >> (64 - SCALE as i32 + self.ahead);
+            let bytes = (SCALE as i32 - self.ahead) / 8;
+            self.ahead += 8 * bytes;
+            self.next_byte += bytes as usize;
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn last_word(&self) -> u32 {
-        let byte = |i: usize| self.data.get(self.next_byte + i).copied().unwrap_or(0);
-        u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)])
     }
 
     /// Decodes one bin using an adaptive context (9.3.4.3.2).
@@ -246,33 +255,48 @@ impl<'a> CabacDecoder<'a> {
     /// Which way a bin goes is hard to predict, so nothing branches on it.
     #[inline(always)]
     pub fn decode_bin(&mut self, ctx: &mut ContextModel) -> u32 {
-        let packed = ctx.0 as usize & 127;
-        let lps = LPS[(self.range & 0xc0) as usize | packed >> 1] as u32;
+        // qRangeIdx is bits 6 and 7 of the range, here times 16.
+        let index = self.range >> (SCALE + 6 - 4) & 0x30;
+        let lps = TABLES.lps[ctx.0 as usize & 127] >> index << SCALE;
         let mps_range = self.range - lps;
-        let scaled = (mps_range as u64) << SCALE;
-        let is_lps = self.value >= scaled;
-        let range = if is_lps { lps } else { mps_range };
-        self.value -= if is_lps { scaled } else { 0 };
-        ctx.0 = NEXT[is_lps as usize][packed];
-        // Back to nine bits; at most seven are missing.
-        let shift = range.leading_zeros() - 23;
+        let is_lps = self.value >= mps_range;
+        self.value -= if is_lps { mps_range } else { 0 };
+        // The complement has the other lowest bit, too.
+        let packed = if is_lps { !ctx.0 } else { ctx.0 };
+        ctx.0 = TABLES.next[packed as usize];
+        self.renormalise(if is_lps { lps } else { mps_range });
+        packed as u32 & 1
+    }
+
+    /// Makes `range` the current one, back at nine bits.
+    #[inline(always)]
+    fn renormalise(&mut self, range: u64) {
+        // At most seven bits are missing.
+        let shift = range.leading_zeros();
         self.range = range << shift;
         self.value <<= shift;
         self.ahead -= shift as i32;
         self.refill();
-        (packed as u32 & 1) ^ is_lps as u32
     }
 
     /// Decodes a bin with a fixed probability of one half (9.3.4.3.4).
     #[inline(always)]
     pub fn decode_bypass(&mut self) -> u32 {
+        // Half the range against the offset, instead of the range against
+        // twice the offset, which would need a tenth bit.
+        let half = self.range >> 1;
+        let bin = self.value >= half;
+        self.value -= if bin { half } else { 0 };
         self.value <<= 1;
         self.ahead -= 1;
-        let scaled = (self.range as u64) << SCALE;
-        let bin = self.value >= scaled;
-        self.value -= if bin { scaled } else { 0 };
         self.refill();
         bin as u32
+    }
+
+    /// ivlCurrRange itself.
+    #[inline(always)]
+    fn small_range(&self) -> u32 {
+        (self.range >> SCALE) as u32
     }
 
     /// Reads `count` bypass bins, up to 32, most significant first.
@@ -287,8 +311,8 @@ impl<'a> CabacDecoder<'a> {
             return high << 16 | self.read_bypass_bits(16);
         }
         let shift = SCALE - count;
-        let quotient = (self.value >> shift) as u32 / self.range;
-        self.value -= ((quotient * self.range) as u64) << shift;
+        let quotient = (self.value >> shift) as u32 / self.small_range();
+        self.value -= ((quotient * self.small_range()) as u64) << shift;
         self.value <<= count;
         self.ahead -= count as i32;
         self.refill();
@@ -319,22 +343,18 @@ impl<'a> CabacDecoder<'a> {
     /// Alignment before bypass bins (cabac_bypass_alignment_enabled_flag,
     /// 9.3.4.3.6): with a range of 256 each bin is one bit of the offset.
     pub fn align_bypass(&mut self) {
-        self.range = 256;
+        self.range = 256 << SCALE;
     }
 
     /// Decodes a bin that ends something: a slice segment, a substream, or
     /// the entropy coded data before PCM samples (9.3.4.3.5).
     #[inline(always)]
     pub fn decode_terminate(&mut self) -> u32 {
-        self.range -= 2;
-        if self.value >= (self.range as u64) << SCALE {
+        self.range -= 2 << SCALE;
+        if self.value >= self.range {
             return 1;
         }
-        let shift = self.range.leading_zeros() - 23;
-        self.range <<= shift;
-        self.value <<= shift;
-        self.ahead -= shift as i32;
-        self.refill();
+        self.renormalise(self.range);
         0
     }
 
@@ -381,7 +401,7 @@ impl BypassBins {
     #[inline(always)]
     pub fn begin(cabac: &CabacDecoder) -> Self {
         let count = cabac.ahead.min(Self::MOST) as u32;
-        let quotient = (cabac.value >> (SCALE - count)) as u32 / cabac.range;
+        let quotient = (cabac.value >> (SCALE - count)) as u32 / cabac.small_range();
         BypassBins {
             quotient,
             count,
@@ -395,7 +415,7 @@ impl BypassBins {
     pub fn end(&self, cabac: &mut CabacDecoder) {
         let used = self.count - self.left;
         let bins = self.quotient >> self.left;
-        cabac.value -= (bins as u64 * cabac.range as u64) << (SCALE - used);
+        cabac.value -= (bins as u64 * cabac.small_range() as u64) << (SCALE - used);
         cabac.value <<= used;
         cabac.ahead -= used as i32;
         cabac.refill();
