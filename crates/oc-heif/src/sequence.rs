@@ -5,6 +5,8 @@
 //! lives in the parent module so the sequence path shares the still-image
 //! decoders, colour handling and ICC conversion.
 
+use std::io::{Read, Seek, SeekFrom};
+
 use crate::{
     boxes, parse_cmpd, parse_colr_property, parse_hvcc_property, parse_unc_config, read_u16,
     read_u32, read_u64, fourcc, Color, Error, HvcC, Result, UncConfig,
@@ -52,33 +54,81 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
     Err(Error(message.into()))
 }
 
-/// Whether the buffer is a HEIF image sequence container: an `ftyp` whose
-/// major or compatible brand is `msf1`, or a `moov` without `meta`/`mini`.
-pub(crate) fn is_sequence(data: &[u8]) -> bool {
-    let Ok(top) = boxes(data, 0) else {
+/// Walks top-level box headers to classify a HEIF image sequence: `msf1` in
+/// the `ftyp` major or compatible brands, or another brand of HEIF and a
+/// `moov` box without `meta`/`mini`. Without such a brand it is a movie, which
+/// has a `moov` as well. Seeking past box payloads keeps this cheap on large
+/// files while allowing arbitrarily long `ftyp` brand lists.
+pub fn is_sequence(mut f: impl Read + Seek) -> bool {
+    const HEIF: [&[u8; 4]; 12] = [
+        b"mif1", b"mif2", b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs",
+        b"avif", b"avis",
+    ];
+    let Ok(len) = f.seek(SeekFrom::End(0)) else {
         return false;
     };
+    if f.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut pos = 0u64;
     let mut has_moov = false;
     let mut has_meta = false;
     let mut is_msf1 = false;
-    for b in &top {
-        match &b.kind {
+    let mut is_heif = false;
+    while len - pos >= 8 {
+        let mut hdr = [0u8; 8];
+        if f.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = &hdr[4..8];
+        let (header, size) = match size32 {
+            0 => (8u64, len - pos),
+            1 => {
+                if len - pos < 16 {
+                    return false;
+                }
+                let mut ext = [0u8; 8];
+                if f.read_exact(&mut ext).is_err() {
+                    return false;
+                }
+                (16u64, u64::from_be_bytes(ext))
+            }
+            v => (8u64, v),
+        };
+        if size < header {
+            return false;
+        }
+        let Some(end) = pos.checked_add(size).filter(|&end| end <= len) else {
+            return false;
+        };
+        match kind {
             b"ftyp" => {
-                if b.payload.len() >= 8 {
-                    let brands = &b.payload[8..];
-                    if &b.payload[..4] == b"msf1"
-                        || brands.chunks_exact(4).any(|c| c == b"msf1")
-                    {
-                        is_msf1 = true;
+                let payload_len = size - header;
+                if payload_len >= 8 {
+                    let read_len = payload_len.min(1 << 20) as usize;
+                    let mut brands = vec![0u8; read_len];
+                    if f.read_exact(&mut brands).is_err() {
+                        return false;
                     }
+                    // The major brand, its version, and the compatible brands.
+                    let has = |brand: &[u8; 4]| {
+                        &brands[..4] == brand || brands[8..].chunks_exact(4).any(|c| c == brand)
+                    };
+                    is_msf1 |= has(b"msf1");
+                    is_heif |= HEIF.into_iter().any(has);
                 }
             }
             b"moov" => has_moov = true,
             b"meta" | b"mini" => has_meta = true,
             _ => {}
         }
+        if f.seek(SeekFrom::Start(end)).is_err() {
+            return false;
+        }
+        pos = end;
     }
-    is_msf1 || (has_moov && !has_meta)
+    is_msf1 || (is_heif && has_moov && !has_meta)
 }
 
 pub(crate) fn parse(data: &[u8]) -> Result<SequenceFile> {
@@ -392,4 +442,57 @@ fn parse_sample_entry(kind: [u8; 4], payload: &[u8]) -> Result<SampleEntry> {
         color,
         icc,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_sequence;
+    use std::io::Cursor;
+
+    fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len() as u32).to_be_bytes();
+        [&size[..], kind, payload].concat()
+    }
+
+    fn file(brands: &[&[u8; 4]], boxes: &[&[u8; 4]]) -> Cursor<Vec<u8>> {
+        let mut ftyp = [brands[0], &[0; 4][..]].concat();
+        brands.iter().for_each(|brand| ftyp.extend(*brand));
+        let mut data = boxed(b"ftyp", &ftyp);
+        boxes.iter().for_each(|kind| data.extend(boxed(kind, &[0; 12])));
+        Cursor::new(data)
+    }
+
+    #[test]
+    fn a_movie_is_no_image_sequence() {
+        let movie: [&[u8; 4]; 3] = [b"free", b"mdat", b"moov"];
+        assert!(!is_sequence(file(&[b"isom", b"iso2", b"mp41"], &movie)));
+        assert!(!is_sequence(file(&[b"mp42", b"hvc1"], &movie)));
+        // QuickTime files may have no `ftyp` at all.
+        assert!(!is_sequence(Cursor::new(boxed(b"moov", &[0; 12]))));
+        assert!(!is_sequence(Cursor::new(Vec::new())));
+    }
+
+    #[test]
+    fn brands_tell_image_sequences() {
+        assert!(is_sequence(file(&[b"msf1", b"hevc"], &[b"moov"])));
+        assert!(is_sequence(file(&[b"heic", b"mif1", b"msf1"], &[b"meta", b"moov"])));
+        assert!(is_sequence(file(&[b"avis", b"iso8"], &[b"moov"])));
+        assert!(is_sequence(file(&[b"mif1"], &[b"moov"])));
+        // Still images, one of them next to a sequence.
+        assert!(!is_sequence(file(&[b"mif1"], &[b"meta", b"mdat"])));
+        assert!(!is_sequence(file(&[b"avif", b"avis"], &[b"meta", b"moov"])));
+        // `msf1` as the last of many brands.
+        let mut brands = vec![b"mif1"; 1025];
+        brands.push(b"msf1");
+        assert!(is_sequence(file(&brands, &[b"meta", b"mdat"])));
+    }
+
+    /// A size that overflows the offset is refused, without a panic or a seek
+    /// to somewhere else.
+    #[test]
+    fn a_box_size_that_overflows_is_refused() {
+        let mut data = file(&[b"mif1"], &[b"moov"]).into_inner();
+        data.extend([&[0, 0, 0, 1], &b"free"[..], &[255; 8], &[0; 8]].concat());
+        assert!(!is_sequence(Cursor::new(data)));
+    }
 }
