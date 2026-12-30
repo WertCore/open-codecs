@@ -23,10 +23,3 @@ mod workers;
 
 pub use progress::Progress;
 pub use workers::Workers;
-
-/// Threads worth using for one video: one per core, but no more than eight.
-/// Every one costs a picture of memory and of delay, and a picture has only so
-/// many rows that the next one does not have to wait for.
-pub fn default_count() -> usize {
-    std::thread::available_parallelism().map_or(1, |cores| cores.get().min(8))
-}

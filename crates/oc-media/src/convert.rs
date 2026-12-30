@@ -2,7 +2,7 @@
 //! accepts. These are plain pixel format conversions, not platform APIs, so
 //! every integration shares them.
 
-use crate::{Chroma, Frame, Plane};
+use crate::{Chroma, Frame, Plane, Samples};
 
 /// A packed output frame: tight rows, no padding.
 pub struct PackedFrame {
@@ -22,122 +22,107 @@ pub fn frame_size(width: usize, height: usize, ten_bit: bool) -> usize {
 
 /// Shift one sample from the source depth onto the target depth, rounding when
 /// reducing.
-fn to_depth(value: u16, bit_depth: u32, target: u32) -> u32 {
-    let value = value as u32;
-    if bit_depth > target {
+#[inline(always)]
+fn to_depth(value: impl Into<u32>, bit_depth: u32, target: u32) -> u16 {
+    let value = value.into();
+    let value = if bit_depth > target {
         let shift = bit_depth - target;
         ((value + (1 << (shift - 1))) >> shift).min((1 << target) - 1)
-    } else if bit_depth < target {
-        value << (target - bit_depth)
     } else {
-        value
-    }
+        value << (target - bit_depth)
+    };
+    value as u16
 }
 
-/// One 4:2:0 chroma sample of output `(cx, cy)` from the source plane, averaged
-/// over exactly the area the format subsamples.
-fn chroma_sample(frame: &Frame, plane: Option<&Plane>, cx: usize, cy: usize) -> u16 {
-    let depth = frame.info.bit_depth as u32;
-    let Some(plane) = plane else {
-        return (1u16 << (depth - 1)).min(plane_max(depth));
+/// Evaluates an expression with a row as a slice of its own sample type.
+macro_rules! with_row {
+    ($samples:expr, $row:ident => $body:expr) => {
+        match $samples {
+            Samples::Bytes($row) => $body,
+            Samples::Words($row) => $body,
+        }
     };
-    let (horizontal, vertical) = match frame.info.chroma {
-        Chroma::Yuv420 => (1, 1),
-        Chroma::Yuv422 => (2, 1),
+}
+
+/// Row `cy` of the chroma of a 4:2:0 picture, in the depth of the stream. A
+/// sample is the average of exactly the area it covers in `plane`.
+fn chroma_row(plane: &Plane, chroma: Chroma, cy: usize, sums: &mut [u32], out: &mut [u16]) {
+    let (across, down) = match chroma {
+        Chroma::Yuv420 | Chroma::Monochrome => (1, 1),
+        Chroma::Yuv422 => (1, 2),
         Chroma::Yuv440 => (2, 1),
         Chroma::Yuv444 => (2, 2),
-        Chroma::Monochrome => {
-            return (1u16 << (depth - 1)).min(plane_max(depth));
-        }
     };
-    let mut sum = 0u32;
-    let mut count = 0u32;
-    for dy in 0..vertical {
-        for dx in 0..horizontal {
-            let x = (cx * horizontal + dx).min(plane.stride.saturating_sub(1));
-            let y = (cy * vertical + dy).min(plane.height.saturating_sub(1));
-            if let Some(&value) = plane.data.get(y * plane.stride + x) {
-                sum += value as u32;
-                count += 1;
-            }
+    sums.fill(0);
+    for y in cy * down..(cy + 1) * down {
+        if y >= plane.height() {
+            break;
         }
+        with_row!(plane.row(y), row => {
+            if across == 1 {
+                for (sum, &value) in sums.iter_mut().zip(row) {
+                    *sum += u32::from(value);
+                }
+            } else {
+                for (sum, pair) in sums.iter_mut().zip(row.chunks_exact(2)) {
+                    *sum += u32::from(pair[0]) + u32::from(pair[1]);
+                }
+            }
+        });
     }
-    if count == 0 {
-        return 0;
+    // Two or four samples, or only one.
+    let shift = (across * down as u32).trailing_zeros();
+    for (to, &sum) in out.iter_mut().zip(&*sums) {
+        *to = ((sum + (1 << shift >> 1)) >> shift) as u16;
     }
-    ((sum + count / 2) / count) as u16
 }
 
-fn plane_max(depth: u32) -> u16 {
-    ((1u32 << depth) - 1) as u16
+/// Packs a frame as luma, followed by chroma at half resolution in both
+/// directions, Cb and Cr in turn. Each sample takes the `N` bytes that `put`
+/// makes of it once it has the given depth.
+fn pack<const N: usize>(frame: &Frame, depth: u32, put: impl Fn(u16) -> [u8; N]) -> PackedFrame {
+    let (width, height) = (frame.info.width, frame.info.height);
+    let source = frame.info.bit_depth as u32;
+    let stride = width * N;
+    let mut data = vec![0u8; frame_size(width, height, N == 2)];
+    let (luma, chroma) = data.split_at_mut(stride * height);
+    let rows = frame.y.height().min(height);
+    for (y, out) in (0..rows).zip(luma.chunks_exact_mut(stride.max(1))) {
+        with_row!(frame.y.row(y), row => {
+            for (to, &from) in out.chunks_exact_mut(N).zip(row) {
+                to.copy_from_slice(&put(to_depth(from, source, depth)));
+            }
+        });
+    }
+    let (cw, ch) = (width / 2, height / 2);
+    // Without chroma there is no colour, which is the middle of the range.
+    let mut planes = [&frame.u, &frame.v].map(|plane| (plane, vec![1u16 << (source - 1); cw]));
+    let mut sums = vec![0u32; cw];
+    for (cy, out) in (0..ch).zip(chroma.chunks_exact_mut(stride.max(1))) {
+        for (plane, row) in &mut planes {
+            if let (Some(plane), true) = (plane, frame.info.chroma != Chroma::Monochrome) {
+                chroma_row(plane, frame.info.chroma, cy, &mut sums, row);
+            }
+        }
+        let [(_, u), (_, v)] = &planes;
+        for ((to, &u), &v) in out.chunks_exact_mut(2 * N).zip(u).zip(v) {
+            to[..N].copy_from_slice(&put(to_depth(u, source, depth)));
+            to[N..].copy_from_slice(&put(to_depth(v, source, depth)));
+        }
+    }
+    PackedFrame { stride, data }
 }
 
 /// NV12: full luma, then interleaved U and V at half resolution in both
 /// directions. Chroma is downsampled from whatever the stream carries, so a
 /// 4:2:2 or 4:4:4 picture still renders correctly in a 4:2:0 renderer.
 pub fn to_nv12(frame: &Frame) -> PackedFrame {
-    let width = frame.info.width;
-    let height = frame.info.height;
-    let depth = frame.info.bit_depth as u32;
-    let mut data = vec![0u8; frame_size(width, height, false)];
-    for y in 0..height {
-        let src = frame.y.row(y);
-        let row = &mut data[y * width..y * width + width];
-        for (dst, &value) in row.iter_mut().zip(src.iter()) {
-            *dst = to_depth(value, depth, 8) as u8;
-        }
-    }
-    let cw = width / 2;
-    let ch = height / 2;
-    let base = width * height;
-    for cy in 0..ch {
-        for cx in 0..cw {
-            let uu = to_depth(chroma_sample(frame, frame.u.as_ref(), cx, cy), depth, 8) as u8;
-            let vv = to_depth(chroma_sample(frame, frame.v.as_ref(), cx, cy), depth, 8) as u8;
-            let index = base + cy * width + cx * 2;
-            data[index] = uu;
-            data[index + 1] = vv;
-        }
-    }
-    PackedFrame {
-        stride: width,
-        data,
-    }
+    pack(frame, 8, |value| [value as u8])
 }
 
 /// P010: 10-bit samples left aligned in 16-bit words, chroma interleaved.
 pub fn to_p010(frame: &Frame) -> PackedFrame {
-    let width = frame.info.width;
-    let height = frame.info.height;
-    let depth = frame.info.bit_depth as u32;
-    let mut data = vec![0u8; frame_size(width, height, true)];
-    let mut put = |offset: usize, value: u32| {
-        let word = ((value as u16).min(1023)) << 6;
-        data[offset..offset + 2].copy_from_slice(&word.to_le_bytes());
-    };
-    for y in 0..height {
-        let src = frame.y.row(y);
-        for (x, &value) in src.iter().enumerate() {
-            put((y * width + x) * 2, to_depth(value, depth, 10));
-        }
-    }
-    let cw = width / 2;
-    let ch = height / 2;
-    let base = width * height * 2;
-    for cy in 0..ch {
-        for cx in 0..cw {
-            let index = base + (cy * width + cx * 2) * 2;
-            put(index, to_depth(chroma_sample(frame, frame.u.as_ref(), cx, cy), depth, 10));
-            put(
-                index + 2,
-                to_depth(chroma_sample(frame, frame.v.as_ref(), cx, cy), depth, 10),
-            );
-        }
-    }
-    PackedFrame {
-        stride: width * 2,
-        data,
-    }
+    pack(frame, 10, |value| (value << 6).to_le_bytes())
 }
 
 #[cfg(test)]
@@ -152,11 +137,7 @@ mod tests {
                 data.push(sample(x, y));
             }
         }
-        Plane {
-            stride: width,
-            height,
-            data,
-        }
+        Plane::new(data, width, height)
     }
 
     fn frame(width: usize, height: usize, bit_depth: u8, chroma: Chroma) -> Frame {
@@ -186,11 +167,11 @@ mod tests {
     }
 
     #[test]
-    fn four_two_two_chroma_is_averaged_horizontally() {
+    fn four_two_two_chroma_is_averaged_vertically() {
         let mut picture = frame(4, 4, 8, Chroma::Yuv422);
-        picture.u = Some(plane(2, 4, |x, _| if x == 0 { 10 } else { 20 }));
+        picture.u = Some(plane(2, 4, |x, y| (10 * y + x) as u16));
         let packed = to_nv12(&picture);
-        assert_eq!(packed.data[16], 15);
+        assert_eq!([16, 18, 20, 22].map(|i| packed.data[i]), [5, 6, 25, 26]);
     }
 
     #[test]
@@ -233,5 +214,76 @@ mod tests {
     fn frame_size_matches_the_packed_layout() {
         assert_eq!(frame_size(4, 4, false), 24);
         assert_eq!(frame_size(4, 4, true), 48);
+    }
+
+    /// One chroma sample by its definition: the average of what it covers.
+    fn chroma_at(plane: &dyn Fn(usize, usize) -> u16, chroma: Chroma, cx: usize, cy: usize) -> u16 {
+        let (sub_w, sub_h) = chroma.subsampling();
+        let (across, down) = (2 / sub_w, 2 / sub_h);
+        let area = (0..down).flat_map(|dy| (0..across).map(move |dx| (dx, dy)));
+        let sum: usize = area
+            .map(|(dx, dy)| plane(across * cx + dx, down * cy + dy) as usize)
+            .sum();
+        let count = across * down;
+        ((sum + count / 2) / count) as u16
+    }
+
+    #[test]
+    fn every_format_matches_the_definition() {
+        let formats = [Chroma::Yuv420, Chroma::Yuv422, Chroma::Yuv440, Chroma::Yuv444];
+        for chroma in formats {
+            for depth in [8u8, 9, 10, 12] {
+                for (width, height) in [(2usize, 2usize), (34, 6), (48, 4), (35, 7)] {
+                    let max = (1usize << depth) - 1;
+                    let value = move |seed: usize| {
+                        move |x: usize, y: usize| ((x * 7919 + y * 104_729 + seed * 31) % (max + 1)) as u16
+                    };
+                    let (sub_w, sub_h) = chroma.subsampling();
+                    let (cw, ch) = (width.div_ceil(sub_w), height.div_ceil(sub_h));
+                    let mut picture = frame(width, height, depth, chroma);
+                    picture.y = plane(width, height, value(1));
+                    picture.u = Some(plane(cw, ch, value(2)));
+                    picture.v = Some(plane(cw, ch, value(3)));
+                    let mut frames = vec![picture];
+                    if depth == 8 {
+                        // The same in bytes, and in the middle of a larger buffer.
+                        let mut picture = frames[0].clone();
+                        let bytes = |w: usize, h: usize, seed| {
+                            let mut data = vec![0xee; (w + 5) * (h + 3)];
+                            for (y, row) in data.chunks_mut(w + 5).skip(2).take(h).enumerate() {
+                                for (x, to) in row[3..3 + w].iter_mut().enumerate() {
+                                    *to = value(seed)(x, y) as u8;
+                                }
+                            }
+                            Plane::of(std::sync::Arc::new(data), 0, w + 5, [3, 2, w, h])
+                        };
+                        picture.y = bytes(width, height, 1);
+                        picture.u = Some(bytes(cw, ch, 2));
+                        picture.v = Some(bytes(cw, ch, 3));
+                        frames.push(picture);
+                    }
+                    for picture in &frames {
+                        let (nv12, p010) = (to_nv12(picture), to_p010(picture));
+                        let check = |at: usize, value: u16| {
+                            let word = u16::from_le_bytes([p010.data[2 * at], p010.data[2 * at + 1]]);
+                            assert_eq!(nv12.data[at] as u16, to_depth(value, depth as u32, 8));
+                            assert_eq!(word, to_depth(value, depth as u32, 10) << 6);
+                        };
+                        for y in 0..height {
+                            for x in 0..width {
+                                check(y * width + x, value(1)(x, y));
+                            }
+                        }
+                        for cy in 0..height / 2 {
+                            for cx in 0..width / 2 {
+                                let at = height * width + cy * width + 2 * cx;
+                                check(at, chroma_at(&value(2), chroma, cx, cy));
+                                check(at + 1, chroma_at(&value(3), chroma, cx, cy));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

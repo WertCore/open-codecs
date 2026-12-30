@@ -833,7 +833,7 @@ fn format_of(sps: &Sps) -> Format {
 
 /// A frame as the caller gets it: its own buffers when nothing refers to it
 /// any more, or else a copy.
-fn take_picture(frame: Arc<Frame>) -> Picture {
+pub(crate) fn take_picture(frame: Arc<Frame>) -> Picture {
     let Format { width, height, bit_depth, chroma_format_idc } = frame.format;
     let (poc, [_, _, visible_width, visible_height]) = (frame.poc, frame.window);
     let [y, u, v] = frame.into_planes();

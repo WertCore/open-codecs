@@ -1,10 +1,15 @@
 //! HEVC (H.265) adapter over `oc-hevc`.
 
+use std::sync::Arc;
+
 use oc_bitstream::nal::{split_annex_b, split_length_prefixed, split_sample, starts_annex_b};
 use oc_hevc::decoder::Decoder;
 use oc_hevc::nal::NalHeader;
-use oc_hevc::picture::Picture;
-use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
+use oc_hevc::{DecodedFrame, Stored};
+use oc_media::{
+    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    Plane, Samples,
+};
 
 /// The HEVC codec descriptor. The uid matches the DirectShow class id this
 /// project has always registered, so upgrades keep working.
@@ -43,9 +48,9 @@ impl Codec for Hevc {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, threads: usize) -> Box<dyn FrameDecoder> {
         Box::new(HevcDecoder {
-            decoder: Decoder::new(),
+            decoder: Decoder::with_threads(threads),
         })
     }
 
@@ -96,55 +101,67 @@ struct HevcDecoder {
 impl FrameDecoder for HevcDecoder {
     fn decode(&mut self, nal: &[u8]) -> Result<Option<Frame>, String> {
         self.decoder
-            .decode_nal(nal)
-            .map(|picture| picture.map(frame_of))
+            .decode_frame(nal)
+            .map(|frame| frame.map(frame_of))
             .map_err(|error| error.to_string())
     }
 
     fn flush(&mut self) -> Vec<Result<Frame, String>> {
-        self.decoder
-            .flush()
-            .map(|picture| picture.map(frame_of).map_err(|error| error.to_string()))
+        let mut rest = self.decoder.flush();
+        std::iter::from_fn(|| rest.next_frame())
+            .map(|frame| frame.map(frame_of).map_err(|error| error.to_string()))
             .collect()
     }
 }
 
-/// Move the decoder's planes into the neutral frame; no pixel is copied here.
-fn frame_of(mut picture: Picture) -> Frame {
-    picture.equalize_depths();
-    let Picture {
-        visible_width,
-        visible_height,
-        width,
-        height,
-        bit_depth,
-        chroma_format_idc,
-        y,
-        u,
-        v,
-        ..
-    } = picture;
-    let chroma = Chroma::from_idc(chroma_format_idc);
-    let info = FrameInfo {
-        width: if visible_width == 0 { width } else { visible_width },
-        height: if visible_height == 0 { height } else { visible_height },
-        bit_depth: bit_depth as u8,
-        chroma,
+/// The samples of a frame where the decoder has them.
+struct Shared(DecodedFrame);
+
+impl Buffer for Shared {
+    fn samples(&self, component: usize) -> Samples<'_> {
+        match self.0.samples(component) {
+            Stored::Bytes(samples) => Samples::Bytes(samples),
+            Stored::Words(samples) => Samples::Words(samples),
+        }
+    }
+}
+
+fn frame_of(frame: DecodedFrame) -> Frame {
+    let chroma = Chroma::from_idc(frame.chroma_format_idc());
+    let (sub_w, sub_h) = chroma.subsampling();
+    let [left, top, width, height] = frame.window();
+    let window = |c: usize| match c {
+        0 => [left, top, width, height],
+        _ => [left / sub_w, top / sub_h, width.div_ceil(sub_w), height.div_ceil(sub_h)],
     };
-    let plane = |source: oc_hevc::picture::Plane| Plane {
-        stride: source.width,
-        height: source.height,
-        data: source.data,
-    };
-    let (u, v) = match chroma {
-        Chroma::Monochrome => (None, None),
-        _ => (Some(plane(u)), Some(plane(v))),
+    let has_chroma = chroma != Chroma::Monochrome;
+    let [mut bit_depth, other] = frame.bit_depths();
+    let [y, u, v] = if !has_chroma || bit_depth == other {
+        let strides = [0, 1, 2].map(|c| frame.plane_size(c).0);
+        let buffer: Arc<dyn Buffer> = Arc::new(Shared(frame));
+        [0, 1, 2].map(|c| Plane::of(Arc::clone(&buffer), c, strides[c], window(c)))
+    } else {
+        // A frame has one depth, so this rare case takes a copy, in which the
+        // window is at the origin.
+        bit_depth = bit_depth.max(other);
+        let mut picture = frame.into_picture();
+        picture.equalize_depths();
+        let own = |plane: oc_hevc::picture::Plane, c: usize| {
+            let [_, _, width, height] = window(c);
+            Plane::of(Arc::new(plane.data), 0, plane.width, [0, 0, width, height])
+        };
+        [own(picture.y, 0), own(picture.u, 1), own(picture.v, 2)]
     };
     Frame {
-        info,
-        y: plane(y),
-        u,
-        v,
+        info: FrameInfo {
+            width,
+            height,
+            bit_depth: bit_depth as u8,
+            chroma,
+        },
+        y,
+        u: has_chroma.then_some(u),
+        v: has_chroma.then_some(v),
     }
 }
 

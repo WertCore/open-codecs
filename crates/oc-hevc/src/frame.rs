@@ -356,6 +356,12 @@ impl DecodedFrame {
         self.0.format.chroma_format_idc
     }
 
+    /// A picture of its own, with the samples in 16 bits and the part to
+    /// display at the origin.
+    pub fn into_picture(self) -> crate::picture::Picture {
+        crate::decoder::take_picture(self.0)
+    }
+
     /// Picture order count.
     pub fn poc(&self) -> i32 {
         self.0.poc

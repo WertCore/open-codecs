@@ -8,9 +8,12 @@
 //! leb128-length-prefixed OBUs whose headers carry no size field.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
+use oc_av1::{Output, PlaneRef};
 use oc_media::{
-    fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane,
+    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    Plane, Samples,
 };
 
 /// The AV1 codec descriptor.
@@ -35,9 +38,9 @@ impl Codec for Av1 {
         &INFO
     }
 
-    fn create(&self) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, threads: usize) -> Box<dyn FrameDecoder> {
         Box::new(Av1Decoder {
-            decoder: oc_av1::Decoder::new(),
+            decoder: oc_av1::Decoder::with_threads(threads),
             pending: VecDeque::new(),
         })
     }
@@ -75,70 +78,69 @@ impl Codec for Av1 {
 
 struct Av1Decoder {
     decoder: oc_av1::Decoder,
-    pending: VecDeque<Frame>,
+    /// What a unit of several OBUs had to report beyond its first picture.
+    pending: VecDeque<Result<Frame, String>>,
 }
 
 impl FrameDecoder for Av1Decoder {
     fn decode(&mut self, unit: &[u8]) -> Result<Option<Frame>, String> {
         let obus = oc_av1::obu::parse_obus(unit).map_err(|error| error.to_string())?;
         for obu in &obus {
-            let shown = self.decoder.decode_obu(obu).map_err(|error| error.to_string())?;
-            self.pending.extend(shown.map(frame_of));
+            let next = self.decoder.decode_output(obu).transpose();
+            self.pending.extend(next.map(reported));
         }
-        Ok(self.pending.pop_front())
+        self.pending.pop_front().transpose()
     }
 
     fn flush(&mut self) -> Vec<Result<Frame, String>> {
-        let mut frames: Vec<_> = self.pending.drain(..).map(Ok).collect();
-        while let Some(next) = self.decoder.finish().transpose() {
-            frames.push(
-                next.map(|output| frame_of(output.to_shown()))
-                    .map_err(|error| error.to_string()),
-            );
-        }
-        frames
+        let rest = std::iter::from_fn(|| self.decoder.finish().transpose()).map(reported);
+        self.pending.drain(..).chain(rest).collect()
     }
 }
 
-/// Move the decoder's tightly packed planes into the neutral frame.
-fn frame_of(shown: oc_av1::Shown) -> Frame {
-    let oc_av1::Shown { picture: img, color } = shown;
-    let chroma = if color.mono_chrome {
-        Chroma::Monochrome
-    } else if color.subsampling_x && color.subsampling_y {
-        Chroma::Yuv420
-    } else if color.subsampling_x {
-        Chroma::Yuv422
-    } else {
-        Chroma::Yuv444
+fn reported(output: oc_av1::Result<Output>) -> Result<Frame, String> {
+    output.map(frame_of).map_err(|error| error.to_string())
+}
+
+/// The samples of a picture where the decoder has them.
+struct Shared(Output);
+
+impl Buffer for Shared {
+    fn samples(&self, component: usize) -> Samples<'_> {
+        match self.0.plane(component) {
+            PlaneRef::Bytes { samples, .. } => Samples::Bytes(samples),
+            PlaneRef::Words { samples, .. } => Samples::Words(samples),
+        }
+    }
+}
+
+fn frame_of(output: Output) -> Frame {
+    let color = output.color();
+    let chroma = match (color.mono_chrome, color.subsampling_x, color.subsampling_y) {
+        (true, ..) => Chroma::Monochrome,
+        (_, true, true) => Chroma::Yuv420,
+        (_, true, false) => Chroma::Yuv422,
+        _ => Chroma::Yuv444,
     };
-    let (subx, suby) = chroma.subsampling();
-    let shift_x = subx.trailing_zeros() as usize;
-    let shift_y = suby.trailing_zeros() as usize;
-    let plane = |data: Vec<u16>, pw: usize, ph: usize| Plane {
-        stride: pw,
-        height: ph,
-        data,
+    let info = FrameInfo {
+        width: output.width(),
+        height: output.height(),
+        bit_depth: color.bit_depth,
+        chroma,
     };
-    let (width, height) = (img.width, img.height);
-    let pw = (width + (1 << shift_x) - 1) >> shift_x;
-    let ph = (height + (1 << shift_y) - 1) >> shift_y;
-    let [y, u, v] = img.planes;
-    let (u, v) = if chroma == Chroma::Monochrome {
-        (None, None)
-    } else {
-        (Some(plane(u, pw, ph)), Some(plane(v, pw, ph)))
-    };
+    let layout = [0, 1, 2].map(|c| {
+        let (PlaneRef::Bytes { stride, .. } | PlaneRef::Words { stride, .. }) = output.plane(c);
+        let (width, height) = output.plane_size(c);
+        (stride, [0, 0, width, height])
+    });
+    let buffer: Arc<dyn Buffer> = Arc::new(Shared(output));
+    let plane = |c: usize| Plane::of(Arc::clone(&buffer), c, layout[c].0, layout[c].1);
+    let has_chroma = chroma != Chroma::Monochrome;
     Frame {
-        info: FrameInfo {
-            width,
-            height,
-            bit_depth: color.bit_depth,
-            chroma,
-        },
-        y: plane(y, width, height),
-        u,
-        v,
+        info,
+        y: plane(0),
+        u: has_chroma.then(|| plane(1)),
+        v: has_chroma.then(|| plane(2)),
     }
 }
 
@@ -293,16 +295,19 @@ mod tests {
         let units = AV1.split(&data, 0).expect("the asset splits as OBUs");
         assert!(units.len() >= 3, "TD, sequence header and frame expected");
         let mut decoder = AV1.create();
-        let mut frame = None;
+        let mut frames: Vec<Frame> = Vec::new();
         for unit in units {
-            frame = decoder.decode(unit).unwrap().or(frame);
+            frames.extend(decoder.decode(unit).unwrap());
         }
-        let frame = frame.expect("the keyframe is shown");
+        frames.extend(decoder.flush().into_iter().map(Result::unwrap));
+        assert_eq!(frames.len(), 1, "the keyframe is shown");
+        let frame = frames.remove(0);
         assert_eq!((frame.info.width, frame.info.height), (64, 64));
         assert_eq!(frame.info.bit_depth, 8);
         assert_eq!(frame.info.chroma, Chroma::Yuv420);
-        assert_eq!(frame.y.data.len(), 64 * 64);
-        assert_eq!(frame.u.expect("chroma plane present").data.len(), 32 * 32);
+        let u = frame.u.expect("chroma plane present");
+        assert_eq!((frame.y.width(), frame.y.height()), (64, 64));
+        assert_eq!((u.width(), u.height()), (32, 32));
     }
 
     #[test]

@@ -174,37 +174,7 @@ fn main() -> ExitCode {
 
     let mut out: Vec<u8> = Vec::new();
     for frame in &frames {
-        let (subx, suby) = frame.info.chroma.subsampling();
-        let shift_x = subx.trailing_zeros() as usize;
-        let shift_y = suby.trailing_zeros() as usize;
-        let dims = [
-            (frame.info.width, frame.info.height),
-            (
-                (frame.info.width + (1 << shift_x) - 1) >> shift_x,
-                (frame.info.height + (1 << shift_y) - 1) >> shift_y,
-            ),
-            (
-                (frame.info.width + (1 << shift_x) - 1) >> shift_x,
-                (frame.info.height + (1 << shift_y) - 1) >> shift_y,
-            ),
-        ];
-        for (component, plane) in [Some(&frame.y), frame.u.as_ref(), frame.v.as_ref()]
-            .into_iter()
-            .enumerate()
-        {
-            let Some(plane) = plane else { continue };
-            let (pw, ph) = dims[component];
-            for row in 0..ph.min(plane.height) {
-                let line = &plane.row(row)[..pw.min(plane.stride)];
-                if frame.info.bit_depth <= 8 {
-                    out.extend(line.iter().map(|&v| v as u8));
-                } else {
-                    for &v in line {
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-            }
-        }
+        frame.write_planar(&mut out);
     }
 
     if let Err(error) = fs::write(&args[1], &out) {
