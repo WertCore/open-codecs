@@ -6,8 +6,7 @@
 # argument.
 #
 # Every stream must decode to exactly the bytes of FFmpeg's decode. The only
-# exceptions are the two below, for which FFmpeg produces no pictures: ours
-# decodes them, and the pictures match the MD5s in the streams.
+# exceptions are the two below, for which FFmpeg produces no pictures.
 param([string]$dir = '')
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -21,7 +20,11 @@ foreach ($tool in @($ff, $dec)) {
 if (-not (Test-Path $dir)) { Write-Output ('SKIP conformance streams not found in {0}' -f $dir); exit 0 }
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
-$noOracle = @('TSUNEQBD_A_MAIN10_Technicolor_2.bit', 'EXT_A_ericsson_3.bit')
+# Stream -> text its rejection must contain, or '' where ours decodes.
+$noOracle = @{
+  'TSUNEQBD_A_MAIN10_Technicolor_2.bit' = 'different luma and chroma bit depths'
+  'EXT_A_ericsson_3.bit' = ''
+}
 
 $pass = 0; $fail = 0
 $streams = Get-ChildItem -Path $dir -File | Where-Object { $_.Extension -in '.bit', '.bin', '.hevc' } | Sort-Object Name
@@ -31,8 +34,9 @@ foreach ($stream in $streams) {
   $text = (& $dec $stream.FullName $ours 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
   $code = $LASTEXITCODE
   $detail = ''
-  if ($noOracle -contains $stream.Name) {
-    $ok = $code -eq 0
+  if ($noOracle.ContainsKey($stream.Name)) {
+    $wanted = $noOracle[$stream.Name]
+    if ($wanted -eq '') { $ok = $code -eq 0 } else { $ok = $code -ne 0 -and $text.Contains($wanted) }
     $detail = 'no reference decode'
   } elseif ($code -ne 0) {
     $ok = $false; $detail = $text

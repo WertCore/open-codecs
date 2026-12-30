@@ -106,19 +106,10 @@ impl SliceHeader {
         pps: &Pps,
         pic_size_in_ctbs: u32,
     ) -> Result<SliceHeader> {
-        Self::parse_rbsp(&ebsp_to_rbsp(nal), sps, pps, pic_size_in_ctbs)
-    }
-
-    /// [`SliceHeader::parse`] for a NAL unit without emulation prevention.
-    pub fn parse_rbsp(
-        rbsp: &[u8],
-        sps: &Sps,
-        pps: &Pps,
-        pic_size_in_ctbs: u32,
-    ) -> Result<SliceHeader> {
-        let header = NalHeader::parse(rbsp).ok_or(Error::UnexpectedEof)?;
+        let header = NalHeader::parse(nal).ok_or(Error::UnexpectedEof)?;
         let nal_type = header.nal_unit_type;
-        let mut r = BitReader::new(rbsp);
+        let rbsp = ebsp_to_rbsp(nal);
+        let mut r = BitReader::new(&rbsp);
         r.skip(16)?;
 
         let mut h = SliceHeader {

@@ -1320,6 +1320,9 @@ impl Pps {
         if sps.cabac_bypass_alignment {
             return Err(Error::Unsupported("CABAC bypass alignment"));
         }
+        if sps.bit_depth_luma != sps.bit_depth_chroma && sps.chroma_format_idc != 0 {
+            return Err(Error::Unsupported("different luma and chroma bit depths"));
+        }
         if self.scc_extension && (sps.has_profile(9..=9) || sps.has_profile(11..=11)) {
             return Err(Error::Unsupported("screen content coding PPS extension"));
         }

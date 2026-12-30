@@ -14,7 +14,7 @@ use oc_hevc::Decoder;
 fn usage() -> ! {
     eprintln!(
         "usage: ocdecode <input.mp4|input.mkv> <output.yuv|output.avi> [--frames N] [--preview WxH] \
-         [--fps F] [--threads N] [--stats] [--verbose]"
+         [--fps F] [--stats] [--verbose]"
     );
     std::process::exit(2);
 }
@@ -135,7 +135,6 @@ fn main() {
     let mut preview: Option<(usize, usize)> = None;
     let mut fps_override: Option<f64> = None;
     let mut i = 3;
-    let mut threads: Option<usize> = None;
     while i < args.len() {
         match args[i].as_str() {
             "--frames" => {
@@ -153,10 +152,6 @@ fn main() {
             }
             "--fps" => {
                 fps_override = Some(args[i + 1].parse().expect("bad fps"));
-                i += 2;
-            }
-            "--threads" => {
-                threads = Some(args[i + 1].parse().expect("bad thread count"));
                 i += 2;
             }
             "--stats" => {
@@ -194,10 +189,7 @@ fn main() {
         Sink::Raw(BufWriter::new(File::create(&args[2]).expect("create failed")))
     };
 
-    let threads = threads.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
-    });
-    let mut decoder = Decoder::with_threads(threads);
+    let mut decoder = Decoder::new();
     let mut written = 0usize;
     let mut complete = true;
     if let (Some(entry), Some(table)) = (&entry, &table) {
@@ -338,10 +330,6 @@ fn main() {
     }
     if complete {
         for pic in decoder.flush() {
-            let pic = pic.unwrap_or_else(|e| {
-                eprintln!("end of stream: {}", e);
-                std::process::exit(1);
-            });
             if !emit(&mut sink, preview, &pic, &mut written, frames, verbose) {
                 break;
             }
@@ -364,10 +352,10 @@ fn main() {
             t.total_ns() as f64 / 1e6 / n,
         );
         eprintln!(
-            "slice data {:.1} Mbit per picture, {:.2} ns/bit, {:.1} Mbit/s",
-            t.bits as f64 / 1e6 / n,
-            t.ns_per_bit(),
-            if t.ns_per_bit() > 0.0 { 1e3 / t.ns_per_bit() } else { 0.0 },
+            "bins {:.1} M per picture, {:.2} ns/bin, {:.1} M bins/s",
+            t.bins as f64 / 1e6 / n,
+            t.ns_per_bin(),
+            if t.ns_per_bin() > 0.0 { 1e3 / t.ns_per_bin() } else { 0.0 },
         );
     }
 }
@@ -375,11 +363,9 @@ fn main() {
 fn write_picture<W: Write>(out: &mut W, pic: &Picture) {
     let cw = pic.visible_width.div_ceil(pic.sub_w);
     let ch = pic.visible_height.div_ceil(pic.sub_h);
-    // All samples take two bytes when those of one component need it.
-    let depth = pic.bit_depth.max(pic.bit_depth_chroma);
-    write_plane(out, &pic.y, pic.visible_width, pic.visible_height, depth);
-    write_plane(out, &pic.u, cw, ch, depth);
-    write_plane(out, &pic.v, cw, ch, depth);
+    write_plane(out, &pic.y, pic.visible_width, pic.visible_height, pic.bit_depth);
+    write_plane(out, &pic.u, cw, ch, pic.bit_depth);
+    write_plane(out, &pic.v, cw, ch, pic.bit_depth);
 }
 
 fn write_plane<W: Write>(out: &mut W, plane: &Plane, width: usize, height: usize, bit_depth: u32) {
@@ -406,9 +392,9 @@ fn preview_planes(pic: &Picture, dw: usize, dh: usize) -> Preview {
     let sw = pic.visible_width.div_ceil(2);
     let sh = pic.visible_height.div_ceil(2);
     let mut u = vec![0u8; cw * ch];
-    resample(&pic.u, sw, sh, cw, ch, pic.bit_depth_chroma, &mut u);
+    resample(&pic.u, sw, sh, cw, ch, pic.bit_depth, &mut u);
     let mut v = vec![0u8; cw * ch];
-    resample(&pic.v, sw, sh, cw, ch, pic.bit_depth_chroma, &mut v);
+    resample(&pic.v, sw, sh, cw, ch, pic.bit_depth, &mut v);
     Preview { y, u, v }
 }
 

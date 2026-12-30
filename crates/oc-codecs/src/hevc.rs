@@ -112,14 +112,15 @@ impl FrameDecoder for HevcDecoder {
     fn flush(&mut self) -> Vec<Result<Frame, String>> {
         self.decoder
             .flush()
-            .map(|picture| picture.map(frame_of).map_err(|error| error.to_string()))
+            .into_iter()
+            .map(frame_of)
+            .map(Ok)
             .collect()
     }
 }
 
 /// Move the decoder's planes into the neutral frame; no pixel is copied here.
-fn frame_of(mut picture: Picture) -> Frame {
-    picture.equalize_depths();
+fn frame_of(picture: Picture) -> Frame {
     let Picture {
         visible_width,
         visible_height,
