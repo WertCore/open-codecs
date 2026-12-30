@@ -204,6 +204,45 @@ impl VideoFrame {
         }
     }
 
+    /// Dimensions that [`Self::write_rgba_near_unrotated`] will produce.
+    pub fn rgba_near_unrotated_size(&self, max_dim: usize) -> (usize, usize) {
+        match max_dim {
+            0 => (self.frame.info.width, self.frame.info.height),
+            _ => rgba::reduced_dims(&self.frame, max_dim),
+        }
+    }
+
+    /// Write packed RGBA in coded orientation directly into `dst` (row stride
+    /// `stride` bytes, at least `width * 4`, with at least `stride * height`
+    /// bytes available) without allocating a frame-sized buffer. Returns the
+    /// width and height written.
+    pub fn write_rgba_near_unrotated(
+        &self,
+        max_dim: usize,
+        dst: &mut [u8],
+        stride: usize,
+    ) -> (usize, usize) {
+        match max_dim {
+            0 => {
+                let (width, height) = (self.frame.info.width, self.frame.info.height);
+                rgba::write_rgba(&self.frame, dst, stride);
+                (width, height)
+            }
+            _ => match rgba::reduced(&self.frame, max_dim) {
+                Some(frame) => {
+                    let (width, height) = (frame.info.width, frame.info.height);
+                    rgba::write_rgba(&frame, dst, stride);
+                    (width, height)
+                }
+                None => {
+                    let (width, height) = (self.frame.info.width, self.frame.info.height);
+                    rgba::write_rgba(&self.frame, dst, stride);
+                    (width, height)
+                }
+            },
+        }
+    }
+
     fn upright(&self, frame: &Frame) -> (usize, usize, Vec<u8>) {
         let (width, height) = (frame.info.width, frame.info.height);
         rotate_rgba_cw(to_rgba(frame), width, height, self.rotation)

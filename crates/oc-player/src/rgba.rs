@@ -23,6 +23,20 @@ pub fn to_rgba(frame: &Frame) -> Vec<u8> {
     if width == 0 || height == 0 {
         return out;
     }
+    write_rgba(frame, &mut out, width * 4);
+    out
+}
+
+/// Convert one decoded frame into `out` with `stride` bytes between rows
+/// (at least `width * 4`, and `out` at least `stride * height` long).
+/// Lets a renderer write straight into a locked window buffer.
+pub(crate) fn write_rgba(frame: &Frame, out: &mut [u8], stride: usize) {
+    let info = &frame.info;
+    let (width, height) = (info.width, info.height);
+    if width == 0 || height == 0 || stride < width * 4 || out.len() < stride * height {
+        return;
+    }
+    let out = &mut out[..stride * height];
     // HDR takes several times as long, which is worth a few threads for more
     // than a thumbnail. SDR at full size is worth them too: a phone screen
     // fills a frame faster than one core turns it into RGBA.
@@ -33,20 +47,19 @@ pub fn to_rgba(frame: &Frame) -> Vec<u8> {
     // Rows that share chroma stay together.
     let rows = height.div_ceil(bands).next_multiple_of(2);
     std::thread::scope(|scope| {
-        let mut bands = out.chunks_mut(rows * width * 4).enumerate();
+        let mut bands = out.chunks_mut(rows * stride).enumerate();
         let first = bands.next();
         for (i, band) in bands {
-            scope.spawn(move || convert(frame, i * rows, band));
+            scope.spawn(move || convert(frame, i * rows, band, stride));
         }
         if let Some((_, band)) = first {
-            convert(frame, 0, band);
+            convert(frame, 0, band, stride);
         }
     });
-    out
 }
 
 /// The rows from `top` on, as many as `out` has room for.
-fn convert(frame: &Frame, top: usize, out: &mut [u8]) {
+fn convert(frame: &Frame, top: usize, out: &mut [u8], stride: usize) {
     let info = &frame.info;
     let hdr = Hdr::of(info.color);
     let weights = Weights::of(info, if hdr.is_some() { HDR_MAX } else { 255 });
@@ -65,7 +78,7 @@ fn convert(frame: &Frame, top: usize, out: &mut [u8]) {
         (Vec::new(), Vec::new(), Vec::new())
     };
     let mut shaded = None;
-    for (y, line) in (top..frame.y.height()).zip(out.chunks_exact_mut(info.width * 4)) {
+    for (y, line) in (top..frame.y.height()).zip(out.chunks_mut(stride)) {
         // Rows with the same chroma follow each other.
         let row = y / sub_h;
         if shaded != Some(row) {
@@ -83,6 +96,7 @@ fn convert(frame: &Frame, top: usize, out: &mut [u8]) {
                 _ => {}
             }
         }
+        let line = &mut line[..info.width * 4];
         match frame.y.row(y) {
             Samples::Bytes(luma) if planar => weights.sdr_u8(
                 luma,
@@ -104,17 +118,37 @@ fn convert(frame: &Frame, top: usize, out: &mut [u8]) {
     }
 }
 
+/// How many samples each side are averaged into one when reducing to fit
+/// `max_dim` on the longer side; 0 when the frame is already small enough.
+fn reduce_factor(info: &FrameInfo, max_dim: usize) -> usize {
+    let by = info.width.max(info.height) / max_dim.max(1) / 2 * 2;
+    if by == 0 || info.width / by == 0 || info.height / by == 0 {
+        0
+    } else {
+        by
+    }
+}
+
+/// Dimensions of the frame [`reduced`] would produce (or the whole frame).
+pub(crate) fn reduced_dims(frame: &Frame, max_dim: usize) -> (usize, usize) {
+    let info = &frame.info;
+    match reduce_factor(info, max_dim) {
+        0 => (info.width, info.height),
+        by => (info.width / by, info.height / by),
+    }
+}
+
 /// A frame of half the size, a quarter, a sixth and so on, but still with at
 /// least `max_dim` samples along its longer side; `None` if that is not even
 /// half. Samples are averages. Converting only what is left takes much less
 /// time than making a frame smaller afterwards.
 pub(crate) fn reduced(frame: &Frame, max_dim: usize) -> Option<Frame> {
     let info = &frame.info;
-    let by = info.width.max(info.height) / max_dim.max(1) / 2 * 2;
-    let (width, height) = (info.width / by.max(1), info.height / by.max(1));
-    if by == 0 || width == 0 || height == 0 {
+    let by = reduce_factor(info, max_dim);
+    if by == 0 {
         return None;
     }
+    let (width, height) = (info.width / by, info.height / by);
     // All chroma is as large as luma now.
     let (sub_w, sub_h) = info.chroma.subsampling();
     let chroma = |plane: &Option<Plane>| {
@@ -681,8 +715,21 @@ mod tests {
         large.y = Plane::new(samples(1024, 1023), 1024, 1023);
         large.u = Some(Plane::new(samples(512, 512), 512, 512));
         let mut alone = vec![0; 1024 * 1023 * 4];
-        convert(&large, 0, &mut alone);
+        convert(&large, 0, &mut alone, 1024 * 4);
         assert!(to_rgba(&large) == alone);
+    }
+
+    #[test]
+    fn writing_with_a_stride_keeps_rows_and_padding_apart() {
+        let f = frame((33, 17), 8, Chroma::Yuv420, Color::default(), [0; 3]);
+        let flat = to_rgba(&f);
+        let stride = 33 * 4 + 64;
+        let mut out = vec![0xAAu8; stride * 17];
+        write_rgba(&f, &mut out, stride);
+        for y in 0..17 {
+            assert_eq!(&out[y * stride..y * stride + 33 * 4], &flat[y * 33 * 4..(y + 1) * 33 * 4]);
+            assert!(out[y * stride + 33 * 4..(y + 1) * stride].iter().all(|&b| b == 0xAA));
+        }
     }
 
     #[test]

@@ -220,56 +220,32 @@ struct WindowConfig {
     format: i32,
 }
 
-/// One converted frame, still in coded orientation; `rotation` is applied by
-/// the compositor via `ANativeWindow_setBuffersTransform`.
-struct RenderedFrame {
-    width: usize,
-    height: usize,
-    rotation: u16,
-    pts_ns: i64,
-    rgba: Vec<u8>,
-}
-
-impl RenderedFrame {
-    fn prepare(frame: &VideoFrame) -> RenderedFrame {
-        let (width, height, rgba) = frame.to_rgba_near_unrotated(MAX_DIM);
-        RenderedFrame {
-            width,
-            height,
-            rotation: frame.rotation,
-            pts_ns: frame.pts_ns,
-            rgba,
-        }
-    }
-
-    fn transform(&self) -> i32 {
-        match self.rotation % 360 {
-            90 => TRANSFORM_ROTATE_90,
-            180 => TRANSFORM_ROTATE_180,
-            270 => TRANSFORM_ROTATE_270,
-            _ => TRANSFORM_IDENTITY,
-        }
+fn transform_of(rotation: u16) -> i32 {
+    match rotation % 360 {
+        90 => TRANSFORM_ROTATE_90,
+        180 => TRANSFORM_ROTATE_180,
+        270 => TRANSFORM_ROTATE_270,
+        _ => TRANSFORM_IDENTITY,
     }
 }
 
-/// Copy a rendered frame into the window's next buffer and post it.
-/// Geometry and transform are set only when they change; SurfaceFlinger scales
-/// (and rotates) the buffer to the SurfaceView bounds while compositing.
+/// Convert a frame straight into the window's next buffer (in coded
+/// orientation, capped at `MAX_DIM`) and post it. Geometry and transform are
+/// set only when they change; SurfaceFlinger scales (and rotates) the buffer
+/// to the SurfaceView bounds while compositing.
 fn present(
     window: &mut Window,
     config: &mut Option<WindowConfig>,
-    frame: &RenderedFrame,
+    frame: &VideoFrame,
 ) -> bool {
-    if frame.width == 0
-        || frame.height == 0
-        || frame.rgba.len() < frame.width * frame.height * 4
-    {
+    let (width, height) = frame.rgba_near_unrotated_size(MAX_DIM);
+    if width == 0 || height == 0 {
         return false;
     }
     let want = WindowConfig {
-        width: frame.width,
-        height: frame.height,
-        transform: frame.transform(),
+        width,
+        height,
+        transform: transform_of(frame.rotation),
         format: WINDOW_FORMAT_RGBA_8888,
     };
     if *config != Some(want) {
@@ -305,34 +281,25 @@ fn present(
         log_line(6, &format!("ANativeWindow_lock failed: {lock}"));
         return false;
     }
-    if buffer.bits.is_null()
-        || (buffer.width as usize) < frame.width
-        || (buffer.height as usize) < frame.height
-        || (buffer.stride as usize) < frame.width
+    let mut written = false;
+    if !buffer.bits.is_null()
+        && (buffer.width as usize) >= width
+        && (buffer.height as usize) >= height
+        && (buffer.stride as usize) >= width
     {
-        unsafe {
-            ANativeWindow_unlockAndPost(window.raw);
-        }
-        return false;
-    }
-    let row_bytes = frame.width * 4;
-    let dst_stride = buffer.stride as usize * 4;
-    let dst = buffer.bits as *mut u8;
-    for y in 0..frame.height {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                frame.rgba.as_ptr().add(y * row_bytes),
-                dst.add(y * dst_stride),
-                row_bytes,
-            );
-        }
+        let stride = buffer.stride as usize * 4;
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(buffer.bits as *mut u8, stride * height)
+        };
+        let (got_w, got_h) = frame.write_rgba_near_unrotated(MAX_DIM, dst, stride);
+        written = got_w == width && got_h == height;
     }
     let post = unsafe { ANativeWindow_unlockAndPost(window.raw) };
     if post != 0 {
         log_line(6, &format!("ANativeWindow_unlockAndPost failed: {post}"));
         false
     } else {
-        true
+        written
     }
 }
 
@@ -981,7 +948,7 @@ fn run_session(
     let mut paused_at = clock_start;
     let mut all_threads = false;
     let mut pending_video: Option<VideoFrame> = None;
-    let mut last_frame: Option<RenderedFrame> = None;
+    let mut last_frame: Option<VideoFrame> = None;
     let mut needs_preview = !play_now;
 
     if thread_playing {
@@ -1052,12 +1019,11 @@ fn run_session(
                 if has_video {
                     match player.next_video_frame() {
                         Ok(Some(frame)) => {
-                            let rendered = RenderedFrame::prepare(&frame);
-                            shared.progress.store(rendered.pts_ns, Ordering::Release);
+                            shared.progress.store(frame.pts_ns, Ordering::Release);
                             if let Some(win) = active_window.as_mut() {
-                                let _ = present(win, &mut window_config, &rendered);
+                                let _ = present(win, &mut window_config, &frame);
                             }
-                            last_frame = Some(rendered);
+                            last_frame = Some(frame);
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -1162,12 +1128,11 @@ fn run_session(
                 }
             }
             let frame = pending_video.take().unwrap();
-            let rendered = RenderedFrame::prepare(&frame);
-            shared.progress.store(rendered.pts_ns, Ordering::Release);
+            shared.progress.store(frame.pts_ns, Ordering::Release);
             if let Some(win) = active_window.as_mut() {
-                let _ = present(win, &mut window_config, &rendered);
+                let _ = present(win, &mut window_config, &frame);
             }
-            last_frame = Some(rendered);
+            last_frame = Some(frame);
         } else if has_audio {
             match audio.pump(&mut player, i64::MAX / 2, true) {
                 Ok(true) => {

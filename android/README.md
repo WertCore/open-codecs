@@ -26,7 +26,7 @@ plumbing.)
 > `liboc_heic_jni.so` for arm64-v8a and x86_64, carrying the
 > `oc-heif`, `oc-image` and `oc-player` JNI bridges. Host tests are
 > green (`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`:
-> 20 passed; `cargo test --release -p oc-player`: 13 unit + 7
+> 20 passed; `cargo test --release -p oc-player`: 14 unit + 7
 > integration passed; `tests/image.ps1`: 21 passed, 0 failed;
 > `tests/playback.ps1`: all checks passed; `tests/avc.ps1`: 37
 > passed, 9 unchanged known gaps). The viewer (JPEG/PNG/WebP
@@ -81,7 +81,9 @@ plumbing.)
   player (gallery clips; streaming is future work) and RGBA frames are
   capped at 1920 px on the longest edge. SDR colour conversion is
   vectorised (AVX2/NEON) and threaded (`oc-player/src/rgba.rs`,
-  `rgba_simd.rs`). A file opens with one decoder thread, which is all that
+  `rgba_simd.rs`). The frame is converted straight into the locked window
+  buffer (respecting its row stride), so there is no frame-sized RGBA
+  allocation or extra copy per frame. A file opens with one decoder thread, which is all that
   a thumbnail or a neighbouring page needs; playback switches to one per
   core, up to eight. A damaged picture is left out, damaged audio is
   silent, and playback goes on. Colours follow what the video or its
@@ -426,9 +428,9 @@ again, so the APK needs a new build and a pass on a device.
 | `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
 | JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
 | `oc-image` still codecs vs FFmpeg oracles (PNG/JPEG/GIF/BMP/WebP decode + PNG/JPEG encode round-trips) | host | `tests/image.ps1` → 21 passed, 0 failed |
-| `oc-player` threads, seeks and damaged files | host | `cargo test --release -p oc-player` → 13 unit + 7 integration passed |
+| `oc-player` threads, seeks and damaged files | host | `cargo test --release -p oc-player` → 14 unit + 7 integration passed |
 | Playback packing (info/video/audio) + `oc-player` host oracle | host | same crate tests + `tests/playback.ps1` → all checks passed (byte-exact video vs FFmpeg, audio ≤1e-4, timings ≤1 µs) |
-| `oc-player` decode + SIMD RGBA speed | host (i5-12500T) | `examples/bench` release: 1080p H.264 3.76 ms/f (decode 0.32 + RGBA 3.44), 1080p HEVC 4.25 ms/f, 1080p HEVC 10-bit 6.45 ms/f, 720p H.264 2.12 ms/f — comfortably above 60/120 fps frame budgets |
+| `oc-player` decode + SIMD RGBA speed | host (i5-12500T) | `examples/bench` release: 1080p H.264 3.40 ms/f (decode 0.32 + RGBA 3.07), 1080p HEVC 3.43 ms/f, 1080p HEVC 10-bit 4.72 ms/f, 720p H.264 1.56 ms/f — comfortably above 60/120 fps frame budgets; the native path writes conversion output straight into the window buffer (no extra 8 MiB alloc/copy at 1080p) |
 | JNI crate type-checks for Android ARM64 + x86_64 | host | `cargo check --target aarch64-linux-android --release` (and x86_64) → ok |
 | `.so` link for arm64-v8a + x86_64 | this machine (NDK 27.2.12479018) | `cargo ndk … build --release` → ok |
 | Gradle wrapper generation (8.9) | this machine | `gradle wrapper --gradle-version 8.9` → ok, jar/scripts committed |
