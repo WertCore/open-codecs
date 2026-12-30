@@ -48,7 +48,9 @@ impl Side {
         for plane in 0..3 {
             let (subx, suby) = params.sub(plane);
             let (c, r) = size(filter && plane < params.planes, cols >> subx, rows >> suby);
-            self.edges[plane].iter_mut().for_each(|grid| grid.reset(c, r));
+            self.edges[plane]
+                .iter_mut()
+                .for_each(|grid| grid.reset(c, r));
             let used = c > 0;
             let [left, above] = &mut self.tile_edges[plane];
             let (c0, r0) = size(used && hdr.tile_cols > 1, hdr.tile_cols, r);
@@ -72,7 +74,10 @@ impl Side {
 /// Size of a plane after superresolution.
 pub fn plane_size(params: &Params, plane: usize) -> (usize, usize) {
     let (subx, suby) = params.sub(plane);
-    let (w, h) = (params.hdr.upscaled_width as usize, params.hdr.frame_height as usize);
+    let (w, h) = (
+        params.hdr.upscaled_width as usize,
+        params.hdr.frame_height as usize,
+    );
     ((w + subx) >> subx, (h + suby) >> suby)
 }
 

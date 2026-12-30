@@ -21,14 +21,18 @@ unsafe impl<T: Send> Sync for Grid<T> {}
 
 impl<T: Copy + Default> Grid<T> {
     pub fn new(cols: usize, rows: usize) -> Self {
-        let cells = (0..cols * rows).map(|_| UnsafeCell::new(T::default())).collect();
+        let cells = (0..cols * rows)
+            .map(|_| UnsafeCell::new(T::default()))
+            .collect();
         Grid { cells, cols }
     }
 
     /// Sets the size and clears every cell, reusing the memory if it fits.
     pub fn reset(&mut self, cols: usize, rows: usize) {
         if self.cells.len() == cols * rows {
-            self.cells.iter_mut().for_each(|c| *c.get_mut() = T::default());
+            self.cells
+                .iter_mut()
+                .for_each(|c| *c.get_mut() = T::default());
             self.cols = cols;
         } else {
             *self = Self::new(cols, rows);
@@ -64,7 +68,9 @@ impl<T: Copy + Default> Grid<T> {
         assert!(cols.end <= self.cols);
         let cells = &self.cells[row * self.cols + cols.start..row * self.cols + cols.end];
         // SAFETY: as above, and the caller rules out any other access.
-        unsafe { std::slice::from_raw_parts_mut(UnsafeCell::raw_get(cells.as_ptr()).cast(), cells.len()) }
+        unsafe {
+            std::slice::from_raw_parts_mut(UnsafeCell::raw_get(cells.as_ptr()).cast(), cells.len())
+        }
     }
 
     /// Writes one cell.

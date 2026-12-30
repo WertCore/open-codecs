@@ -55,7 +55,10 @@ impl Filter<'_> {
             let (before, row) = grain.split_at_mut(y * width);
             // The rows above are final, so whole rows are added up at once.
             sums.fill(0);
-            for (row, coeffs) in before[(y - lag) * width..].chunks_exact(width).zip(above.chunks(2 * lag + 1)) {
+            for (row, coeffs) in before[(y - lag) * width..]
+                .chunks_exact(width)
+                .zip(above.chunks(2 * lag + 1))
+            {
                 for (k, &c) in coeffs.iter().enumerate() {
                     for (sum, &g) in sums[columns.clone()].iter_mut().zip(&row[3 + k - lag..]) {
                         *sum += g as i32 * c as i32;
@@ -63,9 +66,14 @@ impl Filter<'_> {
                 }
             }
             for x in columns.clone() {
-                let near: i32 = row[x - lag..x].iter().zip(left).map(|(&g, &c)| g as i32 * c as i32).sum();
+                let near: i32 = row[x - lag..x]
+                    .iter()
+                    .zip(left)
+                    .map(|(&g, &c)| g as i32 * c as i32)
+                    .sum();
                 let sum = sums[x] + near + extra(x, y);
-                row[x] = (row[x] as i32 + round2(sum, self.shift)).clamp(self.low, self.high) as i16;
+                row[x] =
+                    (row[x] as i32 + round2(sum, self.shift)).clamp(self.low, self.high) as i16;
             }
         }
     }
@@ -94,15 +102,34 @@ impl<'a> Grain<'a> {
         let lag = params.ar_coeff_lag as usize;
         let noise = |seed: u16, count: usize, on: bool| -> Vec<i16> {
             let mut state = seed as u32;
-            let sample = |_| if on { round2(GAUSSIAN_SEQUENCE[random(&mut state, 11)], shift) as i16 } else { 0 };
+            let sample = |_| {
+                if on {
+                    round2(GAUSSIAN_SEQUENCE[random(&mut state, 11)], shift) as i16
+                } else {
+                    0
+                }
+            };
             (0..count).map(sample).collect()
         };
-        let mut luma = noise(params.grain_seed, LUMA_WIDTH * LUMA_HEIGHT, params.num_y_points > 0);
-        let filter = |coeffs| Filter { coeffs, lag, shift: ar_shift, low, high };
+        let mut luma = noise(
+            params.grain_seed,
+            LUMA_WIDTH * LUMA_HEIGHT,
+            params.num_y_points > 0,
+        );
+        let filter = |coeffs| Filter {
+            coeffs,
+            lag,
+            shift: ar_shift,
+            low,
+            high,
+        };
         if params.num_y_points > 0 {
             filter(&params.ar_coeffs_y_plus_128).run(&mut luma, LUMA_WIDTH, |_, _| 0);
         }
-        let (width, height) = (if subx == 1 { 44 } else { 82 }, if suby == 1 { 38 } else { 73 });
+        let (width, height) = (
+            if subx == 1 { 44 } else { 82 },
+            if suby == 1 { 38 } else { 73 },
+        );
         let planes = [
             (0xb524, params.num_cb_points, &params.ar_coeffs_cb_plus_128),
             (0x49d8, params.num_cr_points, &params.ar_coeffs_cr_plus_128),
@@ -126,7 +153,15 @@ impl<'a> Grain<'a> {
             });
             grain
         });
-        Grain { params, color, low, high, luma, chroma, chroma_width: width }
+        Grain {
+            params,
+            color,
+            low,
+            high,
+            luma,
+            chroma,
+            chroma_width: width,
+        }
     }
 
     /// Mixes the grain of two blocks or stripes where they overlap.
@@ -169,7 +204,10 @@ impl<'a> Grain<'a> {
                     continue;
                 }
                 let mut mixed = 0;
-                while let Some(weights) = (mixed < count).then(|| Self::weights(subx, mixed)).flatten() {
+                while let Some(weights) = (mixed < count)
+                    .then(|| Self::weights(subx, mixed))
+                    .flatten()
+                {
                     to[mixed] = self.overlap(to[mixed], from[mixed], weights);
                     mixed += 1;
                 }
@@ -182,7 +220,10 @@ impl<'a> Grain<'a> {
         if plane == 0 {
             (0, 0)
         } else {
-            (self.color.subsampling_x as usize, self.color.subsampling_y as usize)
+            (
+                self.color.subsampling_x as usize,
+                self.color.subsampling_y as usize,
+            )
         }
     }
 
@@ -232,21 +273,43 @@ impl<'a> Grain<'a> {
 /// Adds the grain that `params` describe.
 pub fn apply<P: Pixel>(planes: Planes<P>, color: &ColorConfig, params: &FilmGrainParams) {
     let grain = Grain::new(params, color);
-    let scaling: [Option<Vec<i16>>; 3] =
-        std::array::from_fn(|plane| if plane < color.num_planes { grain.scaling(plane) } else { None });
+    let scaling: [Option<Vec<i16>>; 3] = std::array::from_fn(|plane| {
+        if plane < color.num_planes {
+            grain.scaling(plane)
+        } else {
+            None
+        }
+    });
     let depth = color.bit_depth as u32;
     let up = depth - 8;
     let (low, high) = if params.clip_to_restricted_range {
-        (16 << up, [235 << up, if color.matrix_coefficients == 0 { 235 } else { 240 } << up])
+        (
+            16 << up,
+            [
+                235 << up,
+                if color.matrix_coefficients == 0 {
+                    235
+                } else {
+                    240
+                } << up,
+            ],
+        )
     } else {
         (0, [(256 << up) - 1; 2])
     };
     let sizes: [(usize, usize); 3] = std::array::from_fn(|plane| {
         let (subx, suby) = grain.sub(plane);
-        ((planes.width + subx) >> subx, (planes.height + suby) >> suby)
+        (
+            (planes.width + subx) >> subx,
+            (planes.height + suby) >> suby,
+        )
     });
     let mut noise: [Vec<i16>; 3] = std::array::from_fn(|plane| {
-        if scaling[plane].is_some() { vec![0; sizes[plane].0 * ROWS] } else { Vec::new() }
+        if scaling[plane].is_some() {
+            vec![0; sizes[plane].0 * ROWS]
+        } else {
+            Vec::new()
+        }
     });
     let mut before = noise.clone();
     let mut average = vec![P::default(); sizes[1].0];
@@ -269,14 +332,19 @@ pub fn apply<P: Pixel>(planes: Planes<P>, color: &ColorConfig, params: &FilmGrai
             let rows = 32 >> suby;
             if number > 0 && params.overlap_flag {
                 for (y, row) in noise.chunks_exact_mut(width).enumerate() {
-                    let Some(weights) = Grain::weights(suby, y) else { break };
+                    let Some(weights) = Grain::weights(suby, y) else {
+                        break;
+                    };
                     for (new, &old) in row.iter_mut().zip(&before[plane][(rows + y) * width..]) {
                         *new = grain.overlap(old, *new, weights);
                     }
                 }
             }
             let bounds = [low, high[(plane > 0) as usize]];
-            for (y, noise) in (number * rows..height).zip(noise.chunks_exact(width)).take(rows) {
+            for (y, noise) in (number * rows..height)
+                .zip(noise.chunks_exact(width))
+                .take(rows)
+            {
                 let (to, from) = (&mut to[y * stride..][..width], &from[y * stride..][..width]);
                 if plane == 0 {
                     add_noise(to, from, from, scaling, noise, shift, bounds);
@@ -325,7 +393,8 @@ fn copy(to: &mut [i16], from: &[i16]) {
     let (to, to_rest) = to.split_at_mut(to.len() & !7);
     let (from, from_rest) = from.split_at(to.len());
     for (to, from) in to.chunks_exact_mut(8).zip(from.chunks_exact(8)) {
-        I16x8::load(from.try_into().expect("eight samples")).store(to.try_into().expect("eight samples"));
+        I16x8::load(from.try_into().expect("eight samples"))
+            .store(to.try_into().expect("eight samples"));
     }
     for (to, from) in to_rest.iter_mut().zip(from_rest) {
         *to = *from;
@@ -357,16 +426,29 @@ fn add_noise_body<P: Pixel>(
 ) {
     let bytes: Option<&[i16; 256]> = scaling.try_into().ok();
     let half = 1 << (shift - 1);
-    let (low, high) = (I16x8::splat(bounds[0] as i16), I16x8::splat(bounds[1] as i16));
-    let rows = to.chunks_mut(8).zip(from.chunks(8)).zip(by.chunks(8)).zip(noise.chunks(8));
+    let (low, high) = (
+        I16x8::splat(bounds[0] as i16),
+        I16x8::splat(bounds[1] as i16),
+    );
+    let rows = to
+        .chunks_mut(8)
+        .zip(from.chunks(8))
+        .zip(by.chunks(8))
+        .zip(noise.chunks(8));
     for (((to, from), by), noise) in rows {
-        if let (Some(scaling), Some(to), Ok(from), Ok(by), Ok(noise)) =
-            (bytes, to.first_chunk_mut::<8>(), <&[P; 8]>::try_from(from), <&[P; 8]>::try_from(by), noise.try_into())
-        {
+        if let (Some(scaling), Ok(to), Ok(from), Ok(by), Ok(noise)) = (
+            bytes,
+            <&mut [P; 8]>::try_from(&mut *to),
+            <&[P; 8]>::try_from(from),
+            <&[P; 8]>::try_from(by),
+            noise.try_into(),
+        ) {
             // Noise of 8-bit video is within a signed byte, and strengths fit
             // an unsigned one, so that products fit 16 bits.
             let strength: [i16; 8] = by.map(|v| scaling[v.get() as usize & 255]);
-            let noise = I16x8::splat(0).mul_lanes(I16x8::load(&strength), I16x8::load(noise)).round_shr(shift);
+            let noise = I16x8::splat(0)
+                .mul_lanes(I16x8::load(&strength), I16x8::load(noise))
+                .round_shr(shift);
             P::store(P::load(from).add(noise).max(low).min(high), to);
             continue;
         }

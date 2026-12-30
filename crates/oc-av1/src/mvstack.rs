@@ -36,7 +36,11 @@ fn lower_precision(params: &Params, mv: Mv) -> Mv {
         } else {
             v.abs() & !1
         };
-        if v > 0 { magnitude } else { -magnitude }
+        if v > 0 {
+            magnitude
+        } else {
+            -magnitude
+        }
     };
     Mv::new(lower(mv.y), lower(mv.x))
 }
@@ -49,7 +53,10 @@ fn global_mv(params: &Params, block: &Current, reference: u8) -> Mv {
     }
     let gm = params.hdr.gm_params[reference as usize].map(i64::from);
     let (y, x) = if kind == GM_TRANSLATION {
-        (gm[0] >> (WARPEDMODEL_PREC_BITS - 3), gm[1] >> (WARPEDMODEL_PREC_BITS - 3))
+        (
+            gm[0] >> (WARPEDMODEL_PREC_BITS - 3),
+            gm[1] >> (WARPEDMODEL_PREC_BITS - 3),
+        )
     } else {
         let one = 1 << WARPEDMODEL_PREC_BITS;
         let x = (block.col * 4 + block_w(block.size) / 2) as i64 - 1;
@@ -140,7 +147,11 @@ impl Search<'_> {
             let global = matches!(info.y_mode as usize, GLOBALMV | GLOBAL_GLOBALMV)
                 && warped(self.refs[0])
                 && bw4(info.size as usize).min(bh4(info.size as usize)) >= 2;
-            let mv = if global { self.stack.global[0] } else { info.mv[list] };
+            let mv = if global {
+                self.stack.global[0]
+            } else {
+                info.mv[list]
+            };
             matches.any = true;
             matches.new |= is_new(info.y_mode);
             self.push([lower_precision(self.params, mv), Mv::default()], weight);
@@ -175,7 +186,13 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         if row < self.row_start as i32 {
             return;
         }
-        let least = if w4 >= 16 { 4 } else if far { 2 } else { 1 };
+        let least = if w4 >= 16 {
+            4
+        } else if far {
+            2
+        } else {
+            1
+        };
         let mut i = 0;
         while i < end && col + i < self.col_end {
             let info = self.info(row as usize, col + i);
@@ -197,7 +214,13 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         if col < self.col_start as i32 {
             return;
         }
-        let least = if h4 >= 16 { 4 } else if far { 2 } else { 1 };
+        let least = if h4 >= 16 {
+            4
+        } else if far {
+            2
+        } else {
+            1
+        };
         let mut i = 0;
         while i < end && row + i < self.row_end {
             let info = self.info(row + i, col as usize);
@@ -261,7 +284,7 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         for list in 0..1 + search.compound as usize {
             let distance = frame.params.distance[search.refs[list] as usize];
             let mv = project_mv(from.mv, distance, from.distance as i32);
-            mvs[list] = lower_precision(&frame.params, mv);
+            mvs[list] = lower_precision(frame.params, mv);
             let global = search.stack.global[list];
             close &= (mvs[list].y as i32 - global.y as i32).abs() < 16
                 && (mvs[list].x as i32 - global.x as i32).abs() < 16;
@@ -354,7 +377,9 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         });
         let mut combined = [stack.global; 2];
         for list in 0..2 {
-            let found = same[list][..same_count[list]].iter().chain(&other[list][..other_count[list]]);
+            let found = same[list][..same_count[list]]
+                .iter()
+                .chain(&other[list][..other_count[list]]);
             for (pair, &mv) in combined.iter_mut().zip(found) {
                 pair[list] = mv;
             }
@@ -372,8 +397,12 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
     pub fn mv_stack(&self, frame: &FrameData, block: &Current) -> MvStack {
         let params = &frame.params;
         let compound = block.is_compound();
-        let mut search =
-            Search { params, refs: block.refs, compound, stack: MvStack::default() };
+        let mut search = Search {
+            params,
+            refs: block.refs,
+            compound,
+            stack: MvStack::default(),
+        };
         for list in 0..1 + compound as usize {
             search.stack.global[list] = global_mv(params, block, block.refs[list]);
         }
@@ -421,7 +450,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         // Clamp to a border around the frame.
         let range = |at: usize, size: usize, end: usize| {
             let border = MV_BORDER + size as i32 * 32;
-            (-(at as i32 * 32) - border, (end as i32 - size as i32 - at as i32) * 32 + border)
+            (
+                -(at as i32 * 32) - border,
+                (end as i32 - size as i32 - at as i32) * 32 + border,
+            )
         };
         let rows = range(block.row, h4, self.frame_rows);
         let cols = range(block.col, w4, self.frame_cols);
@@ -455,7 +487,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             if info.refs != [block.refs[0], NONE_REF_FRAME] {
                 return;
             }
-            let (w, h) = (bw4(info.size as usize) as i32, bh4(info.size as usize) as i32);
+            let (w, h) = (
+                bw4(info.size as usize) as i32,
+                bh4(info.size as usize) as i32,
+            );
             let mv = info.mv[0];
             let distance = (mv.y as i32 - block.mv[0].y as i32).abs()
                 + (mv.x as i32 - block.mv[0].x as i32).abs();

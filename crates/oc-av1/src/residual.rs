@@ -59,8 +59,10 @@ impl Residual {
         let depth = (params.bit_depth as usize - 8) >> 1;
         for plane in 0..3 {
             let at = |delta: i32| (qindex + delta).clamp(0, 255) as usize;
-            self.quantiser[plane] =
-                [DC_QLOOKUP[depth][at(dc[plane])] as u32, AC_QLOOKUP[depth][at(ac[plane])] as u32];
+            self.quantiser[plane] = [
+                DC_QLOOKUP[depth][at(dc[plane])] as u32,
+                AC_QLOOKUP[depth][at(ac[plane])] as u32,
+            ];
             self.matrix[plane] = if !hdr.using_qmatrix || params.lossless[segment] {
                 15
             } else {
@@ -93,12 +95,18 @@ impl Residual {
         let steps = &scan(size, class)[..eob];
         let count = match class {
             TX_CLASS_2D => self.levels::<D, TX_CLASS_2D>(msac, cdf, steps, size, size_ctx, chroma),
-            TX_CLASS_HORIZ => self.levels::<D, TX_CLASS_HORIZ>(msac, cdf, steps, size, size_ctx, chroma),
+            TX_CLASS_HORIZ => {
+                self.levels::<D, TX_CLASS_HORIZ>(msac, cdf, steps, size, size_ctx, chroma)
+            }
             _ => self.levels::<D, TX_CLASS_VERT>(msac, cdf, steps, size, size_ctx, chroma),
         };
         let last = steps[eob - 1];
         (record.rows, record.cols) = (last.rows, last.cols);
-        for row in self.levels.chunks_exact_mut(LEVEL_STRIDE).take(last.rows as usize) {
+        for row in self
+            .levels
+            .chunks_exact_mut(LEVEL_STRIDE)
+            .take(last.rows as usize)
+        {
             row[..last.cols as usize].fill(0);
         }
 
@@ -116,7 +124,11 @@ impl Residual {
         for &(index, level) in self.found[..count].iter().rev() {
             let step = steps[index as usize];
             let first = step.raster == 0;
-            let negative = if first { msac.bool(&mut cdf.dc_sign[chroma][sign_ctx]) } else { msac.bit() };
+            let negative = if first {
+                msac.bool(&mut cdf.dc_sign[chroma][sign_ctx])
+            } else {
+                msac.bit()
+            };
             let mut level = level as u32;
             if level == MOST as u32 {
                 level = (golomb(msac)? + MOST as u32 - 1) & 0xF_FFFF;
@@ -158,16 +170,7 @@ impl Residual {
         // The first three neighbours count for both contexts. In one-dimensional
         // transforms, the first one is what was just read, if it exists. It is
         // kept in a register, as every step waits for it.
-        const fn at(row: usize, col: usize) -> usize {
-            row * LEVEL_STRIDE + col
-        }
-        let near: [usize; 5] = const {
-            match CLASS {
-                TX_CLASS_2D => [at(0, 1), at(1, 0), at(1, 1), at(0, 2), at(2, 0)],
-                TX_CLASS_HORIZ => [at(1, 0), at(0, 1), at(0, 2), at(0, 3), at(0, 4)],
-                _ => [at(0, 1), at(1, 0), at(2, 0), at(3, 0), at(4, 0)],
-            }
-        };
+        let near = Near::<CLASS>::PLACES;
         let base_cdfs = &mut cdf.coeff_base[size_ctx][chroma];
         let range_cdfs = &mut cdf.coeff_br[size_ctx.min(TX_32X32)][chroma];
         let last = steps.len() - 1;
@@ -175,12 +178,14 @@ impl Residual {
         let (mut count, mut previous) = (0, 0u16);
         for (index, step) in steps.iter().enumerate().rev() {
             let place = step.at as usize;
-            let window: &[u16; REACH] =
-                match self.levels[place..].first_chunk() {
-                    Some(window) => window,
-                    None => unreachable!("the levels have four rows more than any block"),
-                };
-            let first = if CLASS == TX_CLASS_2D { window[near[0]] } else { previous & step.follows };
+            let window: &[u16; REACH] = self.levels[place..place + REACH]
+                .try_into()
+                .expect("the length is constant");
+            let first = if CLASS == TX_CLASS_2D {
+                window[near[0]]
+            } else {
+                previous & step.follows
+            };
             let three = window[near[1]] + window[near[2]] + first;
             let mut level = if index == last {
                 let ctx = match index {
@@ -219,6 +224,22 @@ impl Residual {
         }
         count
     }
+}
+
+/// Where the neighbours of a level are that its contexts depend on.
+struct Near<const CLASS: usize>;
+
+impl<const CLASS: usize> Near<CLASS> {
+    const PLACES: [usize; 5] = {
+        const fn at(row: usize, col: usize) -> usize {
+            row * LEVEL_STRIDE + col
+        }
+        match CLASS {
+            TX_CLASS_2D => [at(0, 1), at(1, 0), at(1, 1), at(0, 2), at(2, 0)],
+            TX_CLASS_HORIZ => [at(1, 0), at(0, 1), at(0, 2), at(0, 3), at(0, 4)],
+            _ => [at(0, 1), at(1, 0), at(2, 0), at(3, 0), at(4, 0)],
+        }
+    };
 }
 
 /// From a level to past the furthest of its neighbours.

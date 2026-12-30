@@ -66,8 +66,13 @@ impl<P: Pixel> Default for Recon<P> {
 /// The wedge mask of a block size, by rows (section 7.11.3.11).
 fn wedge_mask(size: usize, index: usize, sign: bool) -> &'static [u8] {
     type Mask = OnceLock<Box<[u8]>>;
-    static MASKS: [[[Mask; 2]; 16]; 22] =
-        [const { [const { [const { OnceLock::new() }; 2] }; 16] }; 22];
+    #[allow(clippy::declare_interior_mutable_const)] // Only to fill the array.
+    const EMPTY: [[Mask; 2]; 16] = {
+        const EMPTY: Mask = OnceLock::new();
+        const PAIR: [Mask; 2] = [EMPTY; 2];
+        [PAIR; 16]
+    };
+    static MASKS: [[[Mask; 2]; 16]; 22] = [EMPTY; 22];
     MASKS[size][index][sign as usize].get_or_init(|| {
         let (w, h) = (block_w(size), block_h(size));
         let shape = match h.cmp(&w) {
@@ -83,7 +88,8 @@ fn wedge_mask(size: usize, index: usize, sign: bool) -> &'static [u8] {
         let count = (w + h - 1) as i32;
         let flip = (top + left + count / 2) / count < 32;
         let rows = master[y..y + h].iter().flat_map(|row| &row[x..x + w]);
-        rows.map(|&v| if sign == flip { v } else { 64 - v } as u8).collect()
+        rows.map(|&v| if sign == flip { v } else { 64 - v } as u8)
+            .collect()
     })
 }
 
@@ -171,7 +177,11 @@ impl<P: Pixel> Recon<P> {
         records: &Records,
         target: &mut Target<P>,
     ) -> Result<()> {
-        let scene = Scene { frame, references, start: row * MI_SIZE };
+        let scene = Scene {
+            frame,
+            references,
+            start: row * MI_SIZE,
+        };
         let mut cursor = Cursor {
             transforms: &records.transforms,
             coefs: &records.coefs,
@@ -210,7 +220,13 @@ impl<P: Pixel> Recon<P> {
 
     // ---- intra ---------------------------------------------------------------
 
-    fn intra_block(&mut self, scene: &Scene, block: &Block, cursor: &mut Cursor, target: &mut Target<P>) {
+    fn intra_block(
+        &mut self,
+        scene: &Scene,
+        block: &Block,
+        cursor: &mut Cursor,
+        target: &mut Target<P>,
+    ) {
         let params = &scene.frame.params;
         let (mut palettes, mut maps): ([&[[u16; 8]]; 2], [&[u8]; 2]) = Default::default();
         for i in 0..2 {
@@ -234,10 +250,13 @@ impl<P: Pixel> Recon<P> {
                 // Palette prediction process (section 7.11.4).
                 let colors = &palettes[chroma as usize][plane.saturating_sub(1)];
                 let map = maps[chroma as usize];
-                let map_stride = block_w(plane_residual_size(block.size as usize, plane, subx, suby));
+                let map_stride =
+                    block_w(plane_residual_size(block.size as usize, plane, subx, suby));
                 let from = (y - (block.row as usize >> suby) * 4) * map_stride + x
                     - (block.col as usize >> subx) * 4;
-                let rows = target.planes[plane][at..].chunks_mut(stride).zip(map[from..].chunks(map_stride));
+                let rows = target.planes[plane][at..]
+                    .chunks_mut(stride)
+                    .zip(map[from..].chunks(map_stride));
                 for (row, map) in rows.take(h) {
                     for (d, &index) in row[..w].iter_mut().zip(map) {
                         *d = P::put(colors[index as usize & 7] as i32);
@@ -250,7 +269,8 @@ impl<P: Pixel> Recon<P> {
                     mode: if from_luma { DC_PRED } else { coded },
                     angle: MODE_TO_ANGLE[if from_luma { DC_PRED } else { coded }]
                         + block.angle[chroma as usize] as i32 * ANGLE_STEP,
-                    filter: (!chroma && block.filter_intra > 0).then(|| block.filter_intra as usize - 1),
+                    filter: (!chroma && block.filter_intra > 0)
+                        .then(|| block.filter_intra as usize - 1),
                     edge_filter: params.seq.enable_intra_edge_filter,
                     smooth: block.smooth[chroma as usize],
                     bit_depth: params.bit_depth,
@@ -317,7 +337,13 @@ impl<P: Pixel> Recon<P> {
             &samples[at - stride..at]
         };
         let mut edges = Edges::new(top, &samples[at..], stride, place, flags, params.bit_depth);
-        intra::predict(&mut edges, place, mode, &mut target.planes[plane][at + x..], stride);
+        intra::predict(
+            &mut edges,
+            place,
+            mode,
+            &mut target.planes[plane][at + x..],
+            stride,
+        );
     }
 
     /// Adds the inverse transform of the next coefficients.
@@ -346,7 +372,14 @@ impl<P: Pixel> Recon<P> {
         };
         let stride = target.stride[plane];
         let depth = scene.frame.params.bit_depth;
-        itx::add(&mut self.itx, shape, block.lossless, depth, &mut target.planes[plane][at..], stride);
+        itx::add(
+            &mut self.itx,
+            shape,
+            block.lossless,
+            depth,
+            &mut target.planes[plane][at..],
+            stride,
+        );
     }
 
     // ---- inter ---------------------------------------------------------------
@@ -357,7 +390,15 @@ impl<P: Pixel> Recon<P> {
         let hdr = &scene.frame.params.hdr;
         let width = (hdr.mi_cols * MI_SIZE).next_multiple_of(64) >> subx;
         let height = (hdr.mi_rows * MI_SIZE).next_multiple_of(64) >> suby;
-        Area { plane, x, y, full_w: w, full_h: h, w: w.min(width - x), h: h.min(height - y) }
+        Area {
+            plane,
+            x,
+            y,
+            full_w: w,
+            full_h: h,
+            w: w.min(width - x),
+            h: h.min(height - y),
+        }
     }
 
     /// The samples and the row stride that a prediction goes to.
@@ -370,9 +411,15 @@ impl<P: Pixel> Recon<P> {
         if let Output::Picture = output {
             let at = target.at(area.plane, area.x, area.y);
             let stride = target.stride[area.plane];
-            mc::Target { samples: &mut target.planes[area.plane][at..], stride }
+            mc::Target {
+                samples: &mut target.planes[area.plane][at..],
+                stride,
+            }
         } else {
-            mc::Target { samples: other, stride: mc::STRIDE }
+            mc::Target {
+                samples: other,
+                stride: mc::STRIDE,
+            }
         }
     }
 
@@ -386,7 +433,9 @@ impl<P: Pixel> Recon<P> {
         target: &mut Target<P>,
     ) -> Result<()> {
         let params = &scene.frame.params;
-        let picture = scene.references[motion.reference as usize - 1].as_ref().ok_or(INCOMPLETE)?;
+        let picture = scene.references[motion.reference as usize - 1]
+            .as_ref()
+            .ok_or(INCOMPLETE)?;
         let compound = matches!(output, Output::List(_));
         if motion.warp.is_some() || params.scaled[motion.reference as usize] {
             let mut wide = std::mem::take(&mut self.wide);
@@ -428,7 +477,14 @@ impl<P: Pixel> Recon<P> {
     }
 
     /// Stores a prediction that was made in 32 bits.
-    fn store_wide(&mut self, area: Area, wide: &[i32], bit_depth: u32, output: Output, target: &mut Target<P>) {
+    fn store_wide(
+        &mut self,
+        area: Area,
+        wide: &[i32],
+        bit_depth: u32,
+        output: Output,
+        target: &mut Target<P>,
+    ) {
         let max = (1i32 << bit_depth) - 1;
         let rows = wide.chunks_exact(area.w);
         if let Output::List(list) = output {
@@ -465,12 +521,19 @@ impl<P: Pixel> Recon<P> {
         let position = |x: usize, y: usize| {
             let x = ((area.x + x + 4) << subx) as i64;
             let y = ((area.y + y + 4) << suby) as i64;
-            [(model[2] * x + model[3] * y + model[0]) >> subx, (model[4] * x + model[5] * y + model[1]) >> suby]
+            [
+                (model[2] * x + model[3] * y + model[0]) >> subx,
+                (model[4] * x + model[5] * y + model[1]) >> suby,
+            ]
         };
         let (last_x, last_y) = ((area.w - 1) & !7, (area.h - 1) & !7);
         // The position is linear, so the corners need the outermost rows.
-        let corners = [(0, 0), (last_x, 0), (0, last_y), (last_x, last_y)].map(|(x, y)| position(x, y)[1] >> 16);
-        let range = [corners.into_iter().min().unwrap_or(0), corners.into_iter().max().unwrap_or(0)];
+        let corners = [(0, 0), (last_x, 0), (0, last_y), (last_x, last_y)]
+            .map(|(x, y)| position(x, y)[1] >> 16);
+        let range = [
+            corners.into_iter().min().unwrap_or(0),
+            corners.into_iter().max().unwrap_or(0),
+        ];
         let rows = mc::warp_rows_needed(range, height);
         let source = Source {
             first: rows.start,
@@ -483,9 +546,20 @@ impl<P: Pixel> Recon<P> {
         for y in (0..area.h).step_by(8) {
             for x in (0..area.w).step_by(8) {
                 let depth = scene.frame.params.bit_depth;
-                mc::warp(source, position(x, y), shear, depth, compound, &mut self.mc.edge, &mut block);
+                mc::warp(
+                    source,
+                    position(x, y),
+                    shear,
+                    depth,
+                    compound,
+                    &mut self.mc.edge,
+                    &mut block,
+                );
                 let w = (area.w - x).min(8);
-                for (to, from) in out[y * area.w..].chunks_mut(area.w).zip(block.chunks_exact(8)) {
+                for (to, from) in out[y * area.w..]
+                    .chunks_mut(area.w)
+                    .zip(block.chunks_exact(8))
+                {
                     to[x..x + w].copy_from_slice(&from[..w]);
                 }
             }
@@ -499,7 +573,10 @@ impl<P: Pixel> Recon<P> {
         let params = &scene.frame.params;
         for plane in 0..if block.has_chroma { 3 } else { 1 } {
             let (subx, suby) = params.sub(plane);
-            let (x, y) = ((block.col as usize >> subx) * MI_SIZE, (block.row as usize >> suby) * MI_SIZE);
+            let (x, y) = (
+                (block.col as usize >> subx) * MI_SIZE,
+                (block.row as usize >> suby) * MI_SIZE,
+            );
             // The candidate counts as intra, so chroma of a block narrower
             // than 8 samples is predicted whole with this block's vector.
             let size = plane_residual_size(block.size as usize, plane, subx, suby);
@@ -507,17 +584,35 @@ impl<P: Pixel> Recon<P> {
             // The source is copied, with the row and the column that a filter
             // may add, since it lies in the plane that is written.
             let hdr = &params.hdr;
-            let (width, height) = ((hdr.mi_cols * MI_SIZE) >> subx, (hdr.mi_rows * MI_SIZE) >> suby);
-            let (dx, dy) = ((2 * block.mv[0].x as i32) >> subx, (2 * block.mv[0].y as i32) >> suby);
+            let (width, height) = (
+                (hdr.mi_cols * MI_SIZE) >> subx,
+                (hdr.mi_rows * MI_SIZE) >> suby,
+            );
+            let (dx, dy) = (
+                (2 * block.mv[0].x as i32) >> subx,
+                (2 * block.mv[0].y as i32) >> suby,
+            );
             let from_x = (x as i32 + (dx >> 4)).clamp(0, width as i32 - 1) as usize;
             let from_y = (y as i32 + (dy >> 4)).clamp(0, height as i32 - 1) as usize;
-            let (copy_w, copy_h) = ((area.w + 1).min(width - from_x), (area.h + 1).min(height - from_y));
+            let (copy_w, copy_h) = (
+                (area.w + 1).min(width - from_x),
+                (area.h + 1).min(height - from_y),
+            );
             self.copy.clear();
             let start = target.at(plane, 0, from_y);
-            for row in target.planes[plane][start..].chunks(target.stride[plane]).take(copy_h) {
+            for row in target.planes[plane][start..]
+                .chunks(target.stride[plane])
+                .take(copy_h)
+            {
                 self.copy.extend_from_slice(&row[from_x..from_x + copy_w]);
             }
-            let source = Source { samples: &self.copy, first: 0, stride: copy_w, width: copy_w, height: copy_h };
+            let source = Source {
+                samples: &self.copy,
+                first: 0,
+                stride: copy_w,
+                width: copy_w,
+                height: copy_h,
+            };
             let fetch = Fetch {
                 x: dx & 15,
                 y: dy & 15,
@@ -549,7 +644,10 @@ impl<P: Pixel> Recon<P> {
         for plane in 0..if block.has_chroma { 3 } else { 1 } {
             let (subx, suby) = params.sub(plane);
             let plane_size = plane_residual_size(size, plane, subx, suby);
-            let (x, y) = ((block.col as usize >> subx) * MI_SIZE, (block.row as usize >> suby) * MI_SIZE);
+            let (x, y) = (
+                (block.col as usize >> subx) * MI_SIZE,
+                (block.row as usize >> suby) * MI_SIZE,
+            );
             let (w, h) = (block_w(plane_size), block_h(plane_size));
             if plane > 0 && block.motion != MOTION_OBMC && !neighbours.is_empty() {
                 // Chroma of blocks narrower than eight samples is predicted in
@@ -557,8 +655,12 @@ impl<P: Pixel> Recon<P> {
                 let (part_w, part_h) = (block_w(size) >> subx, block_h(size) >> suby);
                 let cols = w / part_w;
                 for (i, part) in neighbours.iter().enumerate() {
-                    let motion =
-                        Motion { reference: part.reference, mv: part.mv, filters: part.filters, warp: None };
+                    let motion = Motion {
+                        reference: part.reference,
+                        mv: part.mv,
+                        filters: part.filters,
+                        warp: None,
+                    };
                     let (px, py) = (x + i % cols * part_w, y + i / cols * part_h);
                     let area = Self::area(scene, plane, px, py, part_w, part_h);
                     self.predict_motion(scene, area, motion, Output::Picture, target)?;
@@ -578,7 +680,12 @@ impl<P: Pixel> Recon<P> {
                     (global && params.global_warp[reference as usize])
                         .then(|| params.hdr.gm_params[reference as usize])
                 };
-                Motion { reference, mv: block.mv[list], filters: block.filters, warp }
+                Motion {
+                    reference,
+                    mv: block.mv[list],
+                    filters: block.filters,
+                    warp,
+                }
             };
             if compound {
                 self.predict_motion(scene, area, motion(0), Output::List(0), target)?;
@@ -594,7 +701,14 @@ impl<P: Pixel> Recon<P> {
                     smooth: false,
                     bit_depth: params.bit_depth,
                 };
-                self.predict_intra(scene, target, plane, [x, y, w, h], block.interintra_edge[plane], mode);
+                self.predict_intra(
+                    scene,
+                    target,
+                    plane,
+                    [x, y, w, h],
+                    block.interintra_edge[plane],
+                    mode,
+                );
                 self.predict_motion(scene, area, motion(0), Output::Other, target)?;
                 self.blend_interintra(scene, block, area, target);
             } else {
@@ -624,7 +738,11 @@ impl<P: Pixel> Recon<P> {
             }
             compound => {
                 let weights = (compound == COMPOUND_DISTANCE).then(|| {
-                    distance_weights(block.refs.map(|r| params.distance[r as usize].abs().min(MAX_FRAME_DISTANCE)))
+                    distance_weights(
+                        block
+                            .refs
+                            .map(|r| params.distance[r as usize].abs().min(MAX_FRAME_DISTANCE)),
+                    )
                 });
                 mc::combine(&self.mc.lists, weights, depth, area.w, area.h, to);
             }
@@ -649,7 +767,13 @@ impl<P: Pixel> Recon<P> {
 
     /// Blends the inter prediction in `other` over the intra prediction in
     /// the picture (sections 7.11.3.13 and 7.11.3.14).
-    fn blend_interintra(&mut self, scene: &Scene, block: &Block, area: Area, target: &mut Target<P>) {
+    fn blend_interintra(
+        &mut self,
+        scene: &Scene,
+        block: &Block,
+        area: Area,
+        target: &mut Target<P>,
+    ) {
         if block.wedge_interintra {
             if area.plane < 2 {
                 // The mean for chroma is rounded before it is inverted, so it
@@ -663,7 +787,13 @@ impl<P: Pixel> Recon<P> {
             }
         } else {
             let scale = 128 / area.full_w.max(area.full_h);
-            for (y, row) in self.mc.mask.chunks_exact_mut(mc::STRIDE).take(area.h).enumerate() {
+            for (y, row) in self
+                .mc
+                .mask
+                .chunks_exact_mut(mc::STRIDE)
+                .take(area.h)
+                .enumerate()
+            {
                 for (x, m) in row[..area.w].iter_mut().enumerate() {
                     let intra = match block.interintra - 1 {
                         II_V_PRED => II_WEIGHTS_1D[y * scale],
@@ -696,17 +826,37 @@ impl<P: Pixel> Recon<P> {
         let (subx, suby) = scene.frame.params.sub(plane);
         let size = plane_residual_size(block.size as usize, plane, subx, suby);
         let (w, h) = (block_w(size), block_h(size));
-        let (x, y) = ((block.col as usize * MI_SIZE) >> subx, (block.row as usize * MI_SIZE) >> suby);
+        let (x, y) = (
+            (block.col as usize * MI_SIZE) >> subx,
+            (block.row as usize * MI_SIZE) >> suby,
+        );
         for (i, neighbour) in neighbours.iter().enumerate() {
             let above = i < block.neighbours[0] as usize;
-            let (at, len) = (neighbour.at as usize * MI_SIZE, neighbour.len as usize * MI_SIZE);
+            let (at, len) = (
+                neighbour.at as usize * MI_SIZE,
+                neighbour.len as usize * MI_SIZE,
+            );
             let area = if above {
                 if size < BLOCK_8X8 {
                     continue;
                 }
-                Self::area(scene, plane, x + (at >> subx), y, w.min(len >> subx), (h >> 1).min(32 >> suby))
+                Self::area(
+                    scene,
+                    plane,
+                    x + (at >> subx),
+                    y,
+                    w.min(len >> subx),
+                    (h >> 1).min(32 >> suby),
+                )
             } else {
-                Self::area(scene, plane, x, y + (at >> suby), (w >> 1).min(32 >> subx), h.min(len >> suby))
+                Self::area(
+                    scene,
+                    plane,
+                    x,
+                    y + (at >> suby),
+                    (w >> 1).min(32 >> subx),
+                    h.min(len >> suby),
+                )
             };
             let weights: &[i32] = match if above { area.full_h } else { area.full_w } {
                 2 => &OBMC_MASK_2,
@@ -715,7 +865,13 @@ impl<P: Pixel> Recon<P> {
                 16 => &OBMC_MASK_16,
                 _ => &OBMC_MASK_32,
             };
-            for (y, row) in self.mc.mask.chunks_exact_mut(mc::STRIDE).take(area.h).enumerate() {
+            for (y, row) in self
+                .mc
+                .mask
+                .chunks_exact_mut(mc::STRIDE)
+                .take(area.h)
+                .enumerate()
+            {
                 if above {
                     row[..area.w].fill(64 - weights[y] as u8);
                 } else {
@@ -747,7 +903,11 @@ fn distance_weights([d1, d0]: [i32; 2]) -> [i16; 2] {
     } else {
         let done = |weight: &[i32; 2]| {
             let (a, b) = (d0 * weight[order], d1 * weight[1 - order]);
-            if order == 1 { a > b } else { a < b }
+            if order == 1 {
+                a > b
+            } else {
+                a < b
+            }
         };
         WEIGHT.iter().position(done).unwrap_or(3)
     };
@@ -775,22 +935,46 @@ fn predict_scaled<P: Pixel>(
         let base = at * scale - (half_sample << REF_SCALE_SHIFT);
         let offset = (1 << (SCALE_SUBPEL_BITS - SUBPEL_BITS)) / 2;
         let start = round2_signed(base, REF_SCALE_SHIFT + SUBPEL_BITS - SCALE_SUBPEL_BITS) + offset;
-        (start, round2_signed(scale, REF_SCALE_SHIFT - SCALE_SUBPEL_BITS))
+        (
+            start,
+            round2_signed(scale, REF_SCALE_SHIFT - SCALE_SUBPEL_BITS),
+        )
     };
     let (from, to) = (&picture.hdr, &params.hdr);
-    let (start_x, step_x) = position(area.x, motion.mv.x, subx, from.upscaled_width, to.frame_width);
-    let (start_y, step_y) = position(area.y, motion.mv.y, suby, from.frame_height, to.frame_height);
+    let (start_x, step_x) = position(
+        area.x,
+        motion.mv.x,
+        subx,
+        from.upscaled_width,
+        to.frame_width,
+    );
+    let (start_y, step_y) = position(
+        area.y,
+        motion.mv.y,
+        suby,
+        from.frame_height,
+        to.frame_height,
+    );
     let (width, height) = picture.size(plane);
     let (last_x, last_y) = (width as i64 - 1, height as i64 - 1);
     let round0 = if params.bit_depth == 12 { 5 } else { 3 };
-    let round1 = if compound { 7 } else if params.bit_depth == 12 { 9 } else { 11 };
+    let round1 = if compound {
+        7
+    } else if params.bit_depth == 12 {
+        9
+    } else {
+        11
+    };
     let filter_x = remap_filter(motion.filters[1], area.full_w);
     let filter_y = remap_filter(motion.filters[0], area.full_h);
     let one = 1i64 << SCALE_SUBPEL_BITS;
     let rows = (((h as i64 - 1) * step_y + one - 1) >> SCALE_SUBPEL_BITS) as usize + 8;
-    let row_of = |y: usize| ((start_y >> SCALE_SUBPEL_BITS) + y as i64 - 3).clamp(0, last_y) as usize;
+    let row_of =
+        |y: usize| ((start_y >> SCALE_SUBPEL_BITS) + y as i64 - 3).clamp(0, last_y) as usize;
     let first = row_of(0);
-    let samples: &[P] = picture.rows(plane, first..row_of(rows - 1) + 1).ok_or(INCOMPLETE)?;
+    let samples: &[P] = picture
+        .rows(plane, first..row_of(rows - 1) + 1)
+        .ok_or(INCOMPLETE)?;
     let stride = picture.stride(plane);
     let mut lines = vec![0i32; rows * w];
     let mut columns = [0usize; 8];
@@ -802,7 +986,11 @@ fn predict_scaled<P: Pixel>(
         }
         for y in 0..rows {
             let row = &samples[(row_of(y) - first) * stride..];
-            let sum = taps.iter().zip(&columns).map(|(tap, &c)| tap * row[c].get()).sum();
+            let sum = taps
+                .iter()
+                .zip(&columns)
+                .map(|(tap, &c)| tap * row[c].get())
+                .sum();
             lines[y * w + x] = round2(sum, round0);
         }
     }
@@ -811,7 +999,11 @@ fn predict_scaled<P: Pixel>(
         let taps = &SUBPEL_FILTERS[filter_y][(at >> 6 & 15) as usize];
         let row = (at >> SCALE_SUBPEL_BITS) as usize;
         for (x, v) in line.iter_mut().enumerate() {
-            let sum = taps.iter().enumerate().map(|(k, tap)| tap * lines[(row + k) * w + x]).sum();
+            let sum = taps
+                .iter()
+                .enumerate()
+                .map(|(k, tap)| tap * lines[(row + k) * w + x])
+                .sum();
             *v = round2(sum, round1);
         }
     }

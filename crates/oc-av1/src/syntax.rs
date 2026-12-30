@@ -15,7 +15,10 @@ pub struct Mv {
 impl Mv {
     pub fn new(y: i32, x: i32) -> Mv {
         let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        Mv { y: clamp(y), x: clamp(x) }
+        Mv {
+            y: clamp(y),
+            x: clamp(x),
+        }
     }
 
     pub fn is_zero(self) -> bool {

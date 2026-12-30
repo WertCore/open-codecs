@@ -128,13 +128,30 @@ impl Picture {
                 (0, 0)
             };
             let used = plane < color.num_planes;
-            let size = |luma: u32, sub: usize| if used { (luma as usize + sub) >> sub } else { 0 };
+            let size = |luma: u32, sub: usize| {
+                if used {
+                    (luma as usize + sub) >> sub
+                } else {
+                    0
+                }
+            };
             // Blocks at the edges are predicted and transformed whole.
             let whole = |luma: u32, sub: usize| {
-                if used { (luma as usize).next_multiple_of(64) >> sub } else { 0 }
+                if used {
+                    (luma as usize).next_multiple_of(64) >> sub
+                } else {
+                    0
+                }
             };
-            let (stride, rows) = (whole(hdr.upscaled_width, subx), whole(hdr.frame_height, suby));
-            let len = if bytes { (stride * rows).div_ceil(2) } else { stride * rows };
+            let (stride, rows) = (
+                whole(hdr.upscaled_width, subx),
+                whole(hdr.frame_height, suby),
+            );
+            let len = if bytes {
+                (stride * rows).div_ceil(2)
+            } else {
+                stride * rows
+            };
             Samples {
                 width: size(hdr.upscaled_width, subx),
                 height: size(hdr.frame_height, suby),
@@ -201,8 +218,14 @@ impl Picture {
     /// The picture as it is shown, with film grain if it has any. That may be
     /// made already.
     pub fn shown(self: &Arc<Self>) -> Arc<Picture> {
-        let ready = self.grained.lock().unwrap_or_else(|e| e.into_inner()).take();
-        ready.or_else(|| self.with_grain()).unwrap_or_else(|| Arc::clone(self))
+        let ready = self
+            .grained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        ready
+            .or_else(|| self.with_grain())
+            .unwrap_or_else(|| Arc::clone(self))
     }
 
     /// Makes the picture with film grain in advance. All rows have to be
@@ -213,7 +236,11 @@ impl Picture {
     }
 
     fn with_grain(&self) -> Option<Arc<Picture>> {
-        let params = self.hdr.film_grain.as_ref().filter(|params| params.apply_grain)?;
+        let params = self
+            .hdr
+            .film_grain
+            .as_ref()
+            .filter(|params| params.apply_grain)?;
         let picture = Arc::new(Picture::new(self.hdr.clone(), self.color, &self.pool));
         let mut writer = Writer::new(&picture);
         let done = if self.bytes {
@@ -232,7 +259,13 @@ impl Picture {
         }
         let stride = [0, 1, 2].map(|plane| self.planes[plane].stride);
         let (width, height) = self.size(0);
-        let planes = grain::Planes { from, to: writer.planes(), stride, width, height };
+        let planes = grain::Planes {
+            from,
+            to: writer.planes(),
+            stride,
+            width,
+            height,
+        };
         grain::apply(planes, &self.color, params);
         Some(())
     }
@@ -294,7 +327,10 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(picture: &Arc<Picture>) -> Writer {
-        Writer { picture: Arc::clone(picture), published: 0 }
+        Writer {
+            picture: Arc::clone(picture),
+            published: 0,
+        }
     }
 
     pub fn picture(&self) -> &Picture {

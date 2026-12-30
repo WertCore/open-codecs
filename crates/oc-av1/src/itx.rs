@@ -111,7 +111,8 @@ impl Lanes for I16x8 {
     fn products(v: [Self; 4], by: [i32; 4]) -> Self {
         use crate::simd::I32x8;
         let sum = I32x8::splat(1 << 11).add_products(v[0], by[0] as i16, v[1], by[1] as i16);
-        sum.add_products(v[2], by[2] as i16, v[3], by[3] as i16).shr_narrow(12)
+        sum.add_products(v[2], by[2] as i16, v[3], by[3] as i16)
+            .shr_narrow(12)
     }
 
     #[inline(always)]
@@ -152,12 +153,16 @@ impl Lanes for Wide {
 
     #[inline(always)]
     fn add(self, o: Self, max: i32) -> Self {
-        Wide(std::array::from_fn(|i| (self.0[i] + o.0[i]).max(-max - 1).min(max)))
+        Wide(std::array::from_fn(|i| {
+            (self.0[i] + o.0[i]).max(-max - 1).min(max)
+        }))
     }
 
     #[inline(always)]
     fn sub(self, o: Self, max: i32) -> Self {
-        Wide(std::array::from_fn(|i| (self.0[i] - o.0[i]).max(-max - 1).min(max)))
+        Wide(std::array::from_fn(|i| {
+            (self.0[i] - o.0[i]).max(-max - 1).min(max)
+        }))
     }
 
     #[inline(always)]
@@ -168,19 +173,28 @@ impl Lanes for Wide {
     // Streams that break the rules can leave the 32 bits; they wrap.
     #[inline(always)]
     fn rotate(self, o: Self, a: i32, b: i32) -> Self {
-        let sum = |i: usize| self.0[i].wrapping_mul(a).wrapping_add(o.0[i].wrapping_mul(b));
+        let sum = |i: usize| {
+            self.0[i]
+                .wrapping_mul(a)
+                .wrapping_add(o.0[i].wrapping_mul(b))
+        };
         Wide(std::array::from_fn(|i| sum(i).wrapping_add(1 << 11) >> 12))
     }
 
     #[inline(always)]
     fn scale(self, a: i32) -> Self {
-        Wide(self.0.map(|v| v.wrapping_mul(a).wrapping_add(1 << 11) >> 12))
+        Wide(
+            self.0
+                .map(|v| v.wrapping_mul(a).wrapping_add(1 << 11) >> 12),
+        )
     }
 
     #[inline(always)]
     fn products(v: [Self; 4], by: [i32; 4]) -> Self {
         Wide(std::array::from_fn(|i| {
-            let sum = (0..4).fold(1i32 << 11, |sum, k| sum.wrapping_add(v[k].0[i].wrapping_mul(by[k])));
+            let sum = (0..4).fold(1i32 << 11, |sum, k| {
+                sum.wrapping_add(v[k].0[i].wrapping_mul(by[k]))
+            });
             sum >> 12
         }))
     }
@@ -218,6 +232,14 @@ const fn cos128(angle: i32) -> i32 {
     }
 }
 
+/// Values for an angle that are known when compiling.
+struct Angle<const ANGLE: i32>;
+
+impl<const ANGLE: i32> Angle<ANGLE> {
+    /// `cos128` and `sin128`.
+    const COS_SIN: (i32, i32) = (cos128(ANGLE), cos128(ANGLE - 64));
+}
+
 /// `brev(bits, x)`.
 const fn reverse(bits: u32, x: usize) -> usize {
     x.reverse_bits() >> (usize::BITS - bits)
@@ -226,7 +248,7 @@ const fn reverse(bits: u32, x: usize) -> usize {
 /// The butterfly rotation `B(a, b, ANGLE, 0)`.
 #[inline(always)]
 fn turn<V: Lanes, const ANGLE: i32>(t: &mut [V; 64], a: usize, b: usize) {
-    let (cos, sin) = const { (cos128(ANGLE), cos128(ANGLE - 64)) };
+    let (cos, sin) = Angle::<ANGLE>::COS_SIN;
     let (x, y) = (t[a], t[b]);
     t[a] = x.rotate(y, cos, -sin);
     t[b] = x.rotate(y, sin, cos);
@@ -235,7 +257,7 @@ fn turn<V: Lanes, const ANGLE: i32>(t: &mut [V; 64], a: usize, b: usize) {
 /// `B(a, b, ANGLE, 1)`, which exchanges the results.
 #[inline(always)]
 fn turn_flip<V: Lanes, const ANGLE: i32>(t: &mut [V; 64], a: usize, b: usize) {
-    let (cos, sin) = const { (cos128(ANGLE), cos128(ANGLE - 64)) };
+    let (cos, sin) = Angle::<ANGLE>::COS_SIN;
     let (x, y) = (t[a], t[b]);
     t[b] = x.rotate(y, cos, -sin);
     t[a] = x.rotate(y, sin, cos);
@@ -245,11 +267,16 @@ fn turn_flip<V: Lanes, const ANGLE: i32>(t: &mut [V; 64], a: usize, b: usize) {
 /// the inputs can be nonzero (`LOW`), one of the two is zero: the second one
 /// if `first`.
 #[inline(always)]
-fn turn_input<V: Lanes, const LOW: bool, const ANGLE: i32>(t: &mut [V; 64], a: usize, b: usize, first: bool) {
+fn turn_input<V: Lanes, const LOW: bool, const ANGLE: i32>(
+    t: &mut [V; 64],
+    a: usize,
+    b: usize,
+    first: bool,
+) {
     if !LOW {
         return turn::<V, ANGLE>(t, a, b);
     }
-    let (cos, sin) = const { (cos128(ANGLE), cos128(ANGLE - 64)) };
+    let (cos, sin) = Angle::<ANGLE>::COS_SIN;
     if first {
         (t[a], t[b]) = (t[a].scale(cos), t[a].scale(sin));
     } else {
@@ -291,7 +318,7 @@ fn dct<V: Lanes, const LOW: bool>(t: &mut [V; 64], log2: u32, max: i32) {
     }
     // The upper input of the smallest rotation, that of input 0 and n / 2.
     let (x, y) = (t[0], t[1]);
-    let cos = const { cos128(32) };
+    let (cos, _) = Angle::<32>::COS_SIN;
     (t[0], t[1]) = if LOW {
         (x.scale(cos), x.scale(cos))
     } else {
@@ -582,9 +609,14 @@ pub fn add<P: Pixel>(
     dst: &mut [P],
     stride: usize,
 ) {
-    let Scratch { coefs, narrow, wide } = scratch;
+    let Scratch {
+        coefs,
+        narrow,
+        wide,
+    } = scratch;
     let [(row, _), (col, _)] = kinds(block.kind);
-    let limit = narrow_limit(row, tx_w_log2(block.size)).min(narrow_limit(col, tx_h_log2(block.size)));
+    let limit =
+        narrow_limit(row, tx_w_log2(block.size)).min(narrow_limit(col, tx_h_log2(block.size)));
     if lossless {
         add_wht(coefs, bit_depth, dst, stride);
     } else if block.sum < limit {
@@ -699,7 +731,12 @@ fn transform<P: Pixel, V: Lanes>(
                     return V::zero();
                 }
                 let v = t[if flip_x { w - 1 - j } else { j }];
-                (if row_shift > 0 { v.round_shr(row_shift) } else { v }).clamp(col_max)
+                (if row_shift > 0 {
+                    v.round_shr(row_shift)
+                } else {
+                    v
+                })
+                .clamp(col_max)
             });
             V::transpose(&mut tile);
             for (row, v) in middle[first..first + 8].iter_mut().zip(tile) {
@@ -710,7 +747,11 @@ fn transform<P: Pixel, V: Lanes>(
     let max = ((1 << bit_depth) - 1) as i16;
     for g in 0..w.div_ceil(8) {
         for (i, v) in t[..h].iter_mut().enumerate() {
-            *v = if i < block.rows { middle[i][g] } else { V::zero() };
+            *v = if i < block.rows {
+                middle[i][g]
+            } else {
+                V::zero()
+            };
         }
         run(&mut t, col_kind, log2_h, block.rows, col_max);
         for i in 0..h {
@@ -746,9 +787,9 @@ fn add_dc<P: Pixel>(coef: i32, size: usize, bit_depth: u32, dst: &mut [P], strid
     let (w, h) = (1 << tx_w_log2(size), 1 << tx_h_log2(size));
     for row in dst.chunks_mut(stride).take(h) {
         for row in row[..w].chunks_mut(8) {
-            match row.first_chunk_mut::<8>() {
-                Some(row) => P::store(P::load(row).saturating_add(v).clamp(0, max), row),
-                None => add_four(row, v, max),
+            match <&mut [P; 8]>::try_from(&mut *row) {
+                Ok(row) => P::store(P::load(row).saturating_add(v).clamp(0, max), row),
+                Err(_) => add_four(row, v, max),
             }
         }
     }
@@ -793,7 +834,13 @@ mod tests {
         let (w, h) = (1 << tx_w_log2(size), 1 << tx_h_log2(size));
         let mut scratch = Scratch::default();
         let mut plain = [[0; 64]; 64];
-        let mut block = Block { size, kind, rows: 1, cols: 1, sum: 0 };
+        let mut block = Block {
+            size,
+            kind,
+            rows: 1,
+            cols: 1,
+            sum: 0,
+        };
         for &(at, v) in coefs {
             let (i, j) = (at / 32, at % 32);
             block.sum += v.unsigned_abs();
@@ -803,8 +850,14 @@ mod tests {
         }
         let mut residual = [[0; 64]; 64];
         inv_2d(size, kind, lossless, bit_depth as u8, &plain, &mut residual);
-        let flip_y = matches!(kind, FLIPADST_DCT | FLIPADST_ADST | V_FLIPADST | FLIPADST_FLIPADST);
-        let flip_x = matches!(kind, DCT_FLIPADST | ADST_FLIPADST | H_FLIPADST | FLIPADST_FLIPADST);
+        let flip_y = matches!(
+            kind,
+            FLIPADST_DCT | FLIPADST_ADST | V_FLIPADST | FLIPADST_FLIPADST
+        );
+        let flip_x = matches!(
+            kind,
+            DCT_FLIPADST | ADST_FLIPADST | H_FLIPADST | FLIPADST_FLIPADST
+        );
         let start = 1u16 << (bit_depth - 1);
         let mut out = vec![start; 70 * h];
         add(&mut scratch, block, lossless, bit_depth, &mut out, 70);
@@ -812,10 +865,16 @@ mod tests {
             let (y, x) = (at / 70, at % 70);
             let mut want = start as i32;
             if x < w {
-                let (y, x) = (if flip_y { h - 1 - y } else { y }, if flip_x { w - 1 - x } else { x });
+                let (y, x) = (
+                    if flip_y { h - 1 - y } else { y },
+                    if flip_x { w - 1 - x } else { x },
+                );
                 want = (want + residual[y][x]).clamp(0, (1 << bit_depth) - 1);
             }
-            assert_eq!(got as i32, want, "size {size} kind {kind} depth {bit_depth} at {x},{y}");
+            assert_eq!(
+                got as i32, want,
+                "size {size} kind {kind} depth {bit_depth} at {x},{y}"
+            );
         }
         assert!(scratch.coefs.iter().all(|&v| v == 0));
     }
@@ -832,7 +891,10 @@ mod tests {
     fn transforms_match_the_specification() {
         let mut seed = 11;
         for size in 0..TX_SIZES_ALL {
-            let (w, h) = ((1usize << tx_w_log2(size)).min(32), (1usize << tx_h_log2(size)).min(32));
+            let (w, h) = (
+                (1usize << tx_w_log2(size)).min(32),
+                (1usize << tx_h_log2(size)).min(32),
+            );
             let kinds = allowed(size).chain((w.max(h) == 32).then_some(IDTX));
             for kind in kinds {
                 if kind == IDTX && tx_w_log2(size).max(tx_h_log2(size)) == 6 {
@@ -843,11 +905,16 @@ mod tests {
                     // Few and many coefficients, close to the origin or not,
                     // with sums on both sides of the limit of 16 bits.
                     let count = [1, 3, 40, 200][case / 3 % 4];
-                    let (w, h) = if case % 2 == 0 { (w, h) } else { (w.div_ceil(3), h.div_ceil(3)) };
+                    let (w, h) = if case % 2 == 0 {
+                        (w, h)
+                    } else {
+                        (w.div_ceil(3), h.div_ceil(3))
+                    };
                     let size_limit = [60, 900, 7000][case / 12 % 3];
                     let mut coefs = std::collections::BTreeMap::new();
                     for _ in 0..count {
-                        let at = (random(&mut seed) as usize % h) * 32 + random(&mut seed) as usize % w;
+                        let at =
+                            (random(&mut seed) as usize % h) * 32 + random(&mut seed) as usize % w;
                         let v = (random(&mut seed) % (2 * size_limit)) as i32 - size_limit as i32;
                         coefs.insert(at, v / count);
                     }
@@ -863,10 +930,16 @@ mod tests {
     #[test]
     fn narrow_lanes_have_room_for_their_limit() {
         for size in 0..TX_SIZES_ALL {
-            let (w, h) = ((1usize << tx_w_log2(size)).min(32), (1usize << tx_h_log2(size)).min(32));
-            for kind in allowed(size).chain((tx_w_log2(size).max(tx_h_log2(size)) == 5).then_some(IDTX)) {
+            let (w, h) = (
+                (1usize << tx_w_log2(size)).min(32),
+                (1usize << tx_h_log2(size)).min(32),
+            );
+            for kind in
+                allowed(size).chain((tx_w_log2(size).max(tx_h_log2(size)) == 5).then_some(IDTX))
+            {
                 let [(row, _), (col, _)] = kinds(kind);
-                let limit = narrow_limit(row, tx_w_log2(size)).min(narrow_limit(col, tx_h_log2(size)));
+                let limit =
+                    narrow_limit(row, tx_w_log2(size)).min(narrow_limit(col, tx_h_log2(size)));
                 let v = limit as i32 - 1;
                 for at in 0..w * h {
                     for v in [v, -v] {

@@ -240,7 +240,10 @@ impl BlockCopy {
         }
         let scale = |v: usize| (v * MI_SIZE) as i32;
         let (w, h) = (block_w(self.size) as i32, block_h(self.size) as i32);
-        let (mut top, mut left) = (scale(self.row) + (mv.y as i32 >> 3), scale(self.col) + (mv.x as i32 >> 3));
+        let (mut top, mut left) = (
+            scale(self.row) + (mv.y as i32 >> 3),
+            scale(self.col) + (mv.x as i32 >> 3),
+        );
         let (bottom, right) = (top + h, left + w);
         if w < 8 && self.chroma_x {
             left -= 4;
@@ -268,7 +271,13 @@ impl BlockCopy {
 }
 
 impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
-    pub fn new(frame: &FrameData, data: D, cdf: &Cdfs, tile_row: usize, tile_col: usize) -> Result<Self> {
+    pub fn new(
+        frame: &FrameData,
+        data: D,
+        cdf: &Cdfs,
+        tile_row: usize,
+        tile_col: usize,
+    ) -> Result<Self> {
         let hdr = &frame.params.hdr;
         let (row_start, row_end) = (hdr.mi_row_starts[tile_row], hdr.mi_row_starts[tile_row + 1]);
         let (col_start, col_end) = (hdr.mi_col_starts[tile_col], hdr.mi_col_starts[tile_col + 1]);
@@ -378,7 +387,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 levels: side.levels.writer(cols(side.levels.cols(), 0)),
                 edges: [edges(0), edges(1), edges(2)],
                 coded: side.coded.writer(cols(side.coded.cols(), 1)),
-                saved: frame.motion.saved.writer(cols(frame.motion.saved.cols(), 1)),
+                saved: frame
+                    .motion
+                    .saved
+                    .writer(cols(frame.motion.saved.cols(), 1)),
                 segments: match &frame.segments {
                     Some(grid) if frame.params.hdr.seg_update_map => {
                         Some(grid.writer(self.col_start..self.col_end))
@@ -387,11 +399,15 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 },
             }
         };
-        let size = if sb4 == 32 { BLOCK_128X128 } else { BLOCK_64X64 };
+        let size = if sb4 == 32 {
+            BLOCK_128X128
+        } else {
+            BLOCK_64X64
+        };
         for col in (self.col_start..self.col_end).step_by(sb4) {
             self.read_deltas = frame.params.hdr.delta_q_present;
             self.cdef_idx = [None; 4];
-            self.clear_decoded(&frame.params, row, col);
+            self.clear_decoded(frame.params, row, col);
             self.read_lr(frame, row, col);
             self.partition(frame, &mut w, out, Place { row, col, size })?;
             self.store_cdef(frame, row, col);
@@ -466,7 +482,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             let unit = hdr.loop_restoration_size[plane].max(1);
             let (unit_cols, unit_rows) = restoration_units(params, plane);
             let (mul, div) = if hdr.use_superres {
-                ((MI_SIZE >> subx) * hdr.superres_denom as usize, unit * SUPERRES_NUM as usize)
+                (
+                    (MI_SIZE >> subx) * hdr.superres_denom as usize,
+                    unit * SUPERRES_NUM as usize,
+                )
             } else {
                 (MI_SIZE >> subx, unit)
             };
@@ -491,7 +510,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             RESTORE_SWITCHABLE => msac.symbol4(&mut cdf.restoration_type, 3) as u8,
             _ => RESTORE_NONE,
         };
-        let mut unit = Unit { kind, ..Unit::default() };
+        let mut unit = Unit {
+            kind,
+            ..Unit::default()
+        };
         if kind == RESTORE_WIENER {
             for pass in 0..2 {
                 for i in (plane > 0) as usize..WIENER_COEFFS {
@@ -540,18 +562,40 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             };
             let entry = |i: usize| if i + 1 < count { cdf[i] } else { 0 };
             let sum = |partitions: &[usize]| -> u16 {
-                partitions.iter().filter(|&&p| p < count).map(|&p| entry(p - 1) - entry(p)).sum()
+                partitions
+                    .iter()
+                    .filter(|&&p| p < count)
+                    .map(|&p| entry(p - 1) - entry(p))
+                    .sum()
             };
             let (other, split) = if has_cols {
                 use self::PARTITION_VERT as VERT;
-                let of = [VERT, PARTITION_SPLIT, PARTITION_HORZ_A, PARTITION_VERT_A, PARTITION_VERT_B, PARTITION_VERT_4];
+                let of = [
+                    VERT,
+                    PARTITION_SPLIT,
+                    PARTITION_HORZ_A,
+                    PARTITION_VERT_A,
+                    PARTITION_VERT_B,
+                    PARTITION_VERT_4,
+                ];
                 (PARTITION_HORZ, sum(&of))
             } else {
                 use self::PARTITION_HORZ as HORZ;
-                let of = [HORZ, PARTITION_SPLIT, PARTITION_HORZ_A, PARTITION_HORZ_B, PARTITION_VERT_A, PARTITION_HORZ_4];
+                let of = [
+                    HORZ,
+                    PARTITION_SPLIT,
+                    PARTITION_HORZ_A,
+                    PARTITION_HORZ_B,
+                    PARTITION_VERT_A,
+                    PARTITION_HORZ_4,
+                ];
                 (PARTITION_VERT, sum(&of))
             };
-            return if msac.bool(&mut Cdf([split, 0])) { PARTITION_SPLIT } else { other };
+            return if msac.bool(&mut Cdf([split, 0])) {
+                PARTITION_SPLIT
+            } else {
+                other
+            };
         }
         match log2 {
             1 => msac.symbol4(&mut cdf.partition_w8[ctx], 4),
@@ -562,7 +606,13 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         }
     }
 
-    fn partition(&mut self, frame: &FrameData, w: &mut Writers, out: &mut Records, at: Place) -> Result<()> {
+    fn partition(
+        &mut self,
+        frame: &FrameData,
+        w: &mut Writers,
+        out: &mut Records,
+        at: Place,
+    ) -> Result<()> {
         let Place { row, col, size } = at;
         if row >= self.frame_rows || col >= self.frame_cols {
             return Ok(());
@@ -578,15 +628,25 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         } else {
             PARTITION_SPLIT
         };
-        let sub = partition_subsize(kind, size)
-            .ok_or(Error::Invalid("partition is not allowed for the block size"))?;
+        let sub = partition_subsize(kind, size).ok_or(Error::Invalid(
+            "partition is not allowed for the block size",
+        ))?;
         let params = &frame.params;
         if params.planes > 1 && !has_subsampled_size(sub, params.subx, params.suby) {
             return Err(Error::Invalid("partition has no matching chroma block"));
         }
         let split = partition_subsize(PARTITION_SPLIT, size).unwrap_or(sub);
         let mut block = |down: usize, right: usize, size: usize| {
-            self.block(frame, w, out, Place { row: row + down, col: col + right, size })
+            self.block(
+                frame,
+                w,
+                out,
+                Place {
+                    row: row + down,
+                    col: col + right,
+                    size,
+                },
+            )
         };
         match kind {
             PARTITION_NONE => block(0, 0, sub)?,
@@ -604,7 +664,16 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             }
             PARTITION_SPLIT => {
                 for (down, right) in [(0, 0), (0, half), (half, 0), (half, half)] {
-                    self.partition(frame, w, out, Place { row: row + down, col: col + right, size: sub })?;
+                    self.partition(
+                        frame,
+                        w,
+                        out,
+                        Place {
+                            row: row + down,
+                            col: col + right,
+                            size: sub,
+                        },
+                    )?;
                 }
             }
             PARTITION_HORZ_A => {
@@ -630,14 +699,32 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             PARTITION_HORZ_4 => {
                 for i in 0..4 {
                     if i < 3 || row + 3 * quarter < self.frame_rows {
-                        self.block(frame, w, out, Place { row: row + i * quarter, col, size: sub })?;
+                        self.block(
+                            frame,
+                            w,
+                            out,
+                            Place {
+                                row: row + i * quarter,
+                                col,
+                                size: sub,
+                            },
+                        )?;
                     }
                 }
             }
             _ => {
                 for i in 0..4 {
                     if i < 3 || col + 3 * quarter < self.frame_cols {
-                        self.block(frame, w, out, Place { row, col: col + i * quarter, size: sub })?;
+                        self.block(
+                            frame,
+                            w,
+                            out,
+                            Place {
+                                row,
+                                col: col + i * quarter,
+                                size: sub,
+                            },
+                        )?;
                     }
                 }
             }
@@ -647,7 +734,13 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
 
     // ---- block -------------------------------------------------------------
 
-    fn block(&mut self, frame: &FrameData, w: &mut Writers, out: &mut Records, at: Place) -> Result<()> {
+    fn block(
+        &mut self,
+        frame: &FrameData,
+        w: &mut Writers,
+        out: &mut Records,
+        at: Place,
+    ) -> Result<()> {
         let Place { row, col, size } = at;
         let params = &frame.params;
         let (w4, h4) = (bw4(size), bh4(size));
@@ -666,8 +759,16 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             h4,
             has_above,
             has_left,
-            above: if has_above { *self.info(row - 1, col) } else { NO_BLOCK },
-            left: if has_left { *self.info(row, col - 1) } else { NO_BLOCK },
+            above: if has_above {
+                *self.info(row - 1, col)
+            } else {
+                NO_BLOCK
+            },
+            left: if has_left {
+                *self.info(row, col - 1)
+            } else {
+                NO_BLOCK
+            },
             refs: [INTRA_FRAME, NONE_REF_FRAME],
             mv: Default::default(),
             has_chroma,
@@ -737,7 +838,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             filters: b.filters,
             size: b.size as u8,
             y_mode: b.y_mode as u8,
-            uv_mode: if b.has_chroma && !b.inter { b.uv_mode as u8 } else { 0 },
+            uv_mode: if b.has_chroma && !b.inter {
+                b.uv_mode as u8
+            } else {
+                0
+            },
             segment: b.segment as u8,
             palette: b.palette,
             skip: b.skip,
@@ -758,10 +863,20 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             }
         }
         span(&mut self.above.partition, at, b.w4, mi_w_log2(b.size) as u8);
-        span(&mut self.left.partition, b.row & 31, b.h4, mi_h_log2(b.size) as u8);
+        span(
+            &mut self.left.partition,
+            b.row & 31,
+            b.h4,
+            mi_h_log2(b.size) as u8,
+        );
         if b.skip && b.inter {
             span(&mut self.above.tx, at, b.w4, mi_w_log2(b.size) as u8 + 2);
-            span(&mut self.left.tx, b.row & 31, b.h4, mi_h_log2(b.size) as u8 + 2);
+            span(
+                &mut self.left.tx,
+                b.row & 31,
+                b.h4,
+                mi_h_log2(b.size) as u8 + 2,
+            );
         }
     }
 
@@ -774,7 +889,13 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         }
         if params.cdef && !b.skip {
             let (col, row) = (b.col >> 1, b.row >> 1);
-            w.coded.fill(col, row, (b.col + b.w4).div_ceil(2) - col, (b.row + b.h4).div_ceil(2) - row, 1);
+            w.coded.fill(
+                col,
+                row,
+                (b.col + b.w4).div_ceil(2) - col,
+                (b.row + b.h4).div_ceil(2) - row,
+                1,
+            );
         }
         if let Some(segments) = &mut w.segments {
             segments.fill(b.col, b.row, b.w4, b.h4, b.segment as u8);
@@ -793,7 +914,13 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         }
         if saved.reference != 0 {
             let (col, row) = (b.col >> 1, b.row >> 1);
-            w.saved.fill(col, row, (b.col + b.w4) / 2 - col, (b.row + b.h4) / 2 - row, saved);
+            w.saved.fill(
+                col,
+                row,
+                (b.col + b.w4) / 2 - col,
+                (b.row + b.h4) / 2 - row,
+                saved,
+            );
         }
     }
 
@@ -899,8 +1026,15 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             for plane in 0..if b.has_chroma { 3 } else { 1 } {
                 let (subx, suby) = params.sub(plane);
                 let size = plane_residual_size(b.size, plane, subx, suby);
-                record.interintra_edge[plane] =
-                    self.edge_flags(params, b, plane, b.col >> subx, b.row >> suby, bw4(size), bh4(size));
+                record.interintra_edge[plane] = self.edge_flags(
+                    params,
+                    b,
+                    plane,
+                    b.col >> subx,
+                    b.row >> suby,
+                    bw4(size),
+                    bh4(size),
+                );
             }
         }
         match b.motion {
@@ -987,7 +1121,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         // Eight-tap filters read four samples below the block, which are
         // eight luma rows in subsampled chroma; rounding adds up to two.
         let mut need = |reference: u8, row: i32| {
-            let row = if params.scaled[reference as usize] { height } else { row };
+            let row = if params.scaled[reference as usize] {
+                height
+            } else {
+                row
+            };
             let need = &mut out.need[reference as usize];
             *need = (*need).max(row.clamp(1, height));
         };
@@ -1083,7 +1221,9 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             sb128: params.sb4 == 32,
         };
         if b.intrabc && !at.allows(b.mv[0]) {
-            return Err(Error::Invalid("block copy from samples that are not available"));
+            return Err(Error::Invalid(
+                "block copy from samples that are not available",
+            ));
         }
         Ok(())
     }
@@ -1174,8 +1314,16 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         if !params.hdr.segmentation_enabled {
             return 0;
         }
-        let above = if b.has_above { b.above.segment as i32 } else { -1 };
-        let left = if b.has_left { b.left.segment as i32 } else { -1 };
+        let above = if b.has_above {
+            b.above.segment as i32
+        } else {
+            -1
+        };
+        let left = if b.has_left {
+            b.left.segment as i32
+        } else {
+            -1
+        };
         let corner = if b.has_above && b.has_left {
             self.info(b.row - 1, b.col - 1).segment as i32
         } else {
@@ -1226,13 +1374,19 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         let (at, row) = (b.col - self.col_start, b.row & 31);
         let mut flag = false;
         if !pre_skip && b.skip {
-            b.segment = self.read_segment_id(&frame.params, b);
+            b.segment = self.read_segment_id(frame.params, b);
         } else if hdr.seg_temporal_update {
             let ctx = self.left.segment_predicted[row] + self.above.segment_predicted[at];
-            flag = self.msac.bool(&mut self.cdf.segment_id_predicted[ctx as usize]);
-            b.segment = if flag { predicted } else { self.read_segment_id(&frame.params, b) };
+            flag = self
+                .msac
+                .bool(&mut self.cdf.segment_id_predicted[ctx as usize]);
+            b.segment = if flag {
+                predicted
+            } else {
+                self.read_segment_id(frame.params, b)
+            };
         } else {
-            b.segment = self.read_segment_id(&frame.params, b);
+            b.segment = self.read_segment_id(frame.params, b);
             return;
         }
         span(&mut self.above.segment_predicted, at, b.w4, flag as u8);
@@ -1268,10 +1422,16 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             true
         } else if let Some(reference) = params.segment_feature(b.segment, SEG_LVL_REF_FRAME) {
             reference != INTRA_FRAME as i32
-        } else if params.segment_feature(b.segment, SEG_LVL_GLOBALMV).is_some() {
+        } else if params
+            .segment_feature(b.segment, SEG_LVL_GLOBALMV)
+            .is_some()
+        {
             true
         } else {
-            let (above, left) = (b.above.refs[0] == INTRA_FRAME, b.left.refs[0] == INTRA_FRAME);
+            let (above, left) = (
+                b.above.refs[0] == INTRA_FRAME,
+                b.left.refs[0] == INTRA_FRAME,
+            );
             let ctx = match (b.has_above, b.has_left) {
                 (true, true) if above && left => 3,
                 (true, true) => (above || left) as usize,
@@ -1397,7 +1557,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 NEWMV if stack.found <= 1 => stack.mvs[0][list],
                 _ => stack.mvs[index][list],
             };
-            b.mv[list] = if mode == NEWMV { self.read_mv(params, pred, false) } else { pred };
+            b.mv[list] = if mode == NEWMV {
+                self.read_mv(params, pred, false)
+            } else {
+                pred
+            };
         }
         self.check_mv(params, b)?;
         self.read_interintra(params, b);
@@ -1481,7 +1645,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 return;
             }
             let first = if !msac.bool(&mut cdf.comp_ref[ctx(&[LAST, LAST2], &[LAST3, GOLD])][0]) {
-                if msac.bool(&mut cdf.comp_ref[ctx(&[LAST], &[LAST2])][1]) { LAST2 } else { LAST }
+                if msac.bool(&mut cdf.comp_ref[ctx(&[LAST], &[LAST2])][1]) {
+                    LAST2
+                } else {
+                    LAST
+                }
             } else if msac.bool(&mut cdf.comp_ref[ctx(&[LAST3], &[GOLD])][2]) {
                 GOLD
             } else {
@@ -1506,7 +1674,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 BWD
             }
         } else if msac.bool(&mut cdf.single_ref[ctx(&[LAST, LAST2], &[LAST3, GOLD])][2]) {
-            if msac.bool(&mut cdf.single_ref[ctx(&[LAST3], &[GOLD])][4]) { GOLD } else { LAST3 }
+            if msac.bool(&mut cdf.single_ref[ctx(&[LAST3], &[GOLD])][4]) {
+                GOLD
+            } else {
+                LAST3
+            }
         } else if msac.bool(&mut cdf.single_ref[ctx(&[LAST], &[LAST2])][3]) {
             LAST2
         } else {
@@ -1520,7 +1692,14 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         let hdr = &params.hdr;
         let msac = &mut self.msac;
         let c = &mut *self.cdf;
-        let joint = msac.symbol4(if intrabc { &mut c.mv_joint_ib } else { &mut c.mv_joint }, 4);
+        let joint = msac.symbol4(
+            if intrabc {
+                &mut c.mv_joint_ib
+            } else {
+                &mut c.mv_joint
+            },
+            4,
+        );
         let mut component = |comp: usize| -> i32 {
             let (sign, classes, class0_bit, class0_fr, class0_hp, bits, fr, hp) = if intrabc {
                 (
@@ -1557,10 +1736,22 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 }
                 (CLASS0_SIZE << (class + 2), whole, fr, hp)
             };
-            let fr = if hdr.force_integer_mv { 3 } else { msac.symbol4(fr, 4) as i32 };
-            let hp = if hdr.allow_high_precision_mv { msac.bool(hp) as i32 } else { 1 };
+            let fr = if hdr.force_integer_mv {
+                3
+            } else {
+                msac.symbol4(fr, 4) as i32
+            };
+            let hp = if hdr.allow_high_precision_mv {
+                msac.bool(hp) as i32
+            } else {
+                1
+            };
             let magnitude = base + (whole << 3 | fr << 1 | hp) + 1;
-            if negative { -magnitude } else { magnitude }
+            if negative {
+                -magnitude
+            } else {
+                magnitude
+            }
         };
         let y = if joint >= 2 { component(0) } else { 0 };
         let x = if joint & 1 != 0 { component(1) } else { 0 };
@@ -1636,7 +1827,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         }
         if !b.is_compound() {
             if b.interintra != 0 {
-                b.compound = if b.wedge_interintra { COMPOUND_WEDGE } else { COMPOUND_INTRA };
+                b.compound = if b.wedge_interintra {
+                    COMPOUND_WEDGE
+                } else {
+                    COMPOUND_INTRA
+                };
             }
             return;
         }
@@ -1726,7 +1921,9 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 *color = value as u16;
             }
         } else {
-            colors.iter_mut().for_each(|color| *color = msac.literal(bits) as u16);
+            colors
+                .iter_mut()
+                .for_each(|color| *color = msac.literal(bits) as u16);
         }
     }
 
@@ -1738,7 +1935,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             if !used || size == 0 {
                 return ([0; 8], 0);
             }
-            (self.colors[info.colors as usize & 1][info.colors as usize >> 1][plane], size)
+            (
+                self.colors[info.colors as usize & 1][info.colors as usize >> 1][plane],
+                size,
+            )
         };
         let (above, above_len) = colors(&b.above, b.row & 15 != 0);
         let (left, left_len) = colors(&b.left, true);
@@ -1822,7 +2022,8 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             for row in 0..h {
                 let from = &self.color_map[row.min(sh - 1) * 64..][..sw];
                 out.color_maps.extend_from_slice(from);
-                out.color_maps.extend(std::iter::repeat_n(from[sw - 1], w - sw));
+                let length = out.color_maps.len() + w - sw;
+                out.color_maps.resize(length, from[sw - 1]);
             }
         }
     }
@@ -1874,8 +2075,16 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         }
         b.tx_size = if b.lossless { TX_4X4 } else { largest };
         if select && !(b.skip && b.inter) {
-            let above = if b.above.inter { bw4(b.above.size as usize) * 4 } else { 1 << self.above.tx[at] };
-            let left = if b.left.inter { bh4(b.left.size as usize) * 4 } else { 1 << self.left.tx[row] };
+            let above = if b.above.inter {
+                bw4(b.above.size as usize) * 4
+            } else {
+                1 << self.above.tx[at]
+            };
+            let left = if b.left.inter {
+                bh4(b.left.size as usize) * 4
+            } else {
+                1 << self.left.tx[row]
+            };
             let ctx = (b.has_above && above >= tx_w(largest)) as usize
                 + (b.has_left && left >= tx_h(largest)) as usize;
             let (msac, cdf) = (&mut self.msac, &mut *self.cdf);
@@ -1918,14 +2127,30 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             }
         }
         self.tx_map[row & 31][col & 31] = size as u8;
-        span(&mut self.above.tx, at, tx_w(size) / 4, tx_w_log2(size) as u8);
-        span(&mut self.left.tx, row & 31, tx_h(size) / 4, tx_h_log2(size) as u8);
+        span(
+            &mut self.above.tx,
+            at,
+            tx_w(size) / 4,
+            tx_w_log2(size) as u8,
+        );
+        span(
+            &mut self.left.tx,
+            row & 31,
+            tx_h(size) / 4,
+            tx_h_log2(size) as u8,
+        );
     }
 
     // ---- residual ----------------------------------------------------------
 
     /// `residual()`: every transform block of the block, in 64x64 pieces.
-    fn transforms(&mut self, frame: &FrameData, w: &mut Writers, out: &mut Records, b: &Current) -> Result<()> {
+    fn transforms(
+        &mut self,
+        frame: &FrameData,
+        w: &mut Writers,
+        out: &mut Records,
+        b: &Current,
+    ) -> Result<()> {
         let params = &frame.params;
         self.residual.set_quantiser(params, b.segment, self.qindex);
         let planes = if b.has_chroma { 3 } else { 1 };
@@ -1984,7 +2209,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         if w4 * 4 <= tx_w(size) && h4 * 4 <= tx_h(size) {
             return self.transform(frame, w, out, b, 0, col, row, size);
         }
-        let (w2, h2) = (if w4 >= h4 { w4 / 2 } else { w4 }, if h4 >= w4 { h4 / 2 } else { h4 });
+        let (w2, h2) = (
+            if w4 >= h4 { w4 / 2 } else { w4 },
+            if h4 >= w4 { h4 / 2 } else { h4 },
+        );
         for r in (row..row + h4).step_by(h2) {
             for c in (col..col + w4).step_by(w2) {
                 self.transform_tree(frame, w, out, b, r, c, w2, h2)?;
@@ -1997,7 +2225,16 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
     /// units of four samples.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn edge_flags(&self, params: &Params, b: &Current, plane: usize, x: usize, y: usize, w4: usize, h4: usize) -> u8 {
+    fn edge_flags(
+        &self,
+        params: &Params,
+        b: &Current,
+        plane: usize,
+        x: usize,
+        y: usize,
+        w4: usize,
+        h4: usize,
+    ) -> u8 {
         let (subx, suby) = params.sub(plane);
         let (up, left) = if plane == 0 {
             (b.has_above, b.has_left)
@@ -2007,8 +2244,8 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         let mask = params.sb4 - 1;
         let (row, col) = (y & (mask >> suby), x & (mask >> subx));
         let decoded = &self.decoded[plane];
-        let up_right = decoded[row] >> (col + w4 + 1) & 1 != 0;
-        let down_left = decoded[row + h4 + 1] >> col & 1 != 0;
+        let up_right = (decoded[row] >> (col + w4 + 1)) & 1 != 0;
+        let down_left = (decoded[row + h4 + 1] >> col) & 1 != 0;
         (up || y > b.row >> suby) as u8 * EDGE_UP
             | (left || x > b.col >> subx) as u8 * EDGE_LEFT
             | up_right as u8 * EDGE_UP_RIGHT
@@ -2071,18 +2308,33 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         if params.filter_levels {
             // Inside of a skipped inter block nothing is filtered.
             let inside = b.skip && b.inter;
-            let (wc, hc) = (edge_class(tx_w_log2(size) - 2), edge_class(tx_h_log2(size) - 2));
+            let (wc, hc) = (
+                edge_class(tx_w_log2(size) - 2),
+                edge_class(tx_h_log2(size) - 2),
+            );
             let [vertical, horizontal] = &mut w.edges[plane];
             if !inside || x == b.col >> subx {
                 for (i, &before) in self.left.edge[plane][left..left + h4].iter().enumerate() {
-                    let before = if x == 0 { 0 } else if above == 0 { 3 } else { before };
+                    let before = if x == 0 {
+                        0
+                    } else if above == 0 {
+                        3
+                    } else {
+                        before
+                    };
                     vertical.set(x, y + i, wc.min(before));
                 }
             }
             if !inside || y == b.row >> suby {
                 let top = y == self.row_start >> suby;
                 for (i, &before) in self.above.edge[plane][above..above + w4].iter().enumerate() {
-                    let before = if y == 0 { 0 } else if top { 3 } else { before };
+                    let before = if y == 0 {
+                        0
+                    } else if top {
+                        3
+                    } else {
+                        before
+                    };
                     horizontal.set(x + i, y, hc.min(before));
                 }
             }
@@ -2111,7 +2363,10 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         let block = plane_residual_size(b.size, plane, subx, suby);
         let whole = bw4(block) == w4 && bh4(block) == h4;
         let ctx = if plane == 0 {
-            let (some, large) = ((up_any != 0, side_any != 0), (up_any & 0x3c != 0, side_any & 0x3c != 0));
+            let (some, large) = (
+                (up_any != 0, side_any != 0),
+                (up_any & 0x3c != 0, side_any & 0x3c != 0),
+            );
             match (some, large) {
                 _ if whole => 0,
                 ((false, false), _) => 1,
@@ -2128,7 +2383,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         let all_zero = self.msac.bool(&mut self.cdf.txb_skip[size_ctx][ctx]);
         let mut kind = DCT_DCT;
         if !all_zero {
-            kind = if plane == 0 { self.transform_type(params, b, size) } else { self.chroma_type(params, b, record) };
+            kind = if plane == 0 {
+                self.transform_type(params, b, size)
+            } else {
+                self.chroma_type(params, b, record)
+            };
         }
         let (row, col) = (record.y as usize, record.x as usize);
         if plane == 0 && b.inter && b.has_chroma {
@@ -2181,9 +2440,16 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
         let square = tx_size_sqr(size);
         let kind = if b.inter {
             match set {
-                TX_SET_INTER_1 => TX_TYPE_INTER_INV_SET1[msac.symbol(&mut cdf.inter_tx_type_set1[square.min(1)], 16)],
-                TX_SET_INTER_2 => TX_TYPE_INTER_INV_SET2[msac.symbol(&mut cdf.inter_tx_type_set2, 12)],
-                _ => TX_TYPE_INTER_INV_SET3[msac.bool(&mut cdf.inter_tx_type_set3[square]) as usize],
+                TX_SET_INTER_1 => {
+                    TX_TYPE_INTER_INV_SET1
+                        [msac.symbol(&mut cdf.inter_tx_type_set1[square.min(1)], 16)]
+                }
+                TX_SET_INTER_2 => {
+                    TX_TYPE_INTER_INV_SET2[msac.symbol(&mut cdf.inter_tx_type_set2, 12)]
+                }
+                _ => {
+                    TX_TYPE_INTER_INV_SET3[msac.bool(&mut cdf.inter_tx_type_set3[square]) as usize]
+                }
             }
         } else {
             let direction = match b.filter_intra {
@@ -2191,9 +2457,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
                 mode => FILTER_INTRA_MODE_TO_INTRA_DIR[mode as usize - 1],
             };
             if set == TX_SET_INTRA_1 {
-                TX_TYPE_INTRA_INV_SET1[msac.symbol(&mut cdf.intra_tx_type_set1[square][direction], 7)]
+                TX_TYPE_INTRA_INV_SET1
+                    [msac.symbol(&mut cdf.intra_tx_type_set1[square][direction], 7)]
             } else {
-                TX_TYPE_INTRA_INV_SET2[msac.symbol(&mut cdf.intra_tx_type_set2[square][direction], 5)]
+                TX_TYPE_INTRA_INV_SET2
+                    [msac.symbol(&mut cdf.intra_tx_type_set2[square][direction], 5)]
             }
         };
         kind as usize
@@ -2218,7 +2486,11 @@ impl<D: Deref<Target = [u8]> + Copy> TileParser<D> {
             TX_SET_INTER_3 => kind == DCT_DCT || kind == IDTX,
             set => TX_TYPE_IN_SET_INTRA[set][kind] != 0,
         };
-        if allowed { kind } else { DCT_DCT }
+        if allowed {
+            kind
+        } else {
+            DCT_DCT
+        }
     }
 }
 
@@ -2299,7 +2571,11 @@ fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
         }
     };
     if 2 * reference < max {
-        if diff <= 2 * reference { near(diff) } else { diff }
+        if diff <= 2 * reference {
+            near(diff)
+        } else {
+            diff
+        }
     } else if diff <= 2 * (max - reference - 1) {
         near(diff)
     } else {
@@ -2325,7 +2601,11 @@ fn comp_mode_ctx(b: &Current) -> usize {
         (false, false) => 1,
         (has_above, _) => {
             let info = if has_above { above } else { left };
-            if is_single(info) { backward(info) as usize } else { 3 }
+            if is_single(info) {
+                backward(info) as usize
+            } else {
+                3
+            }
         }
     }
 }
@@ -2344,8 +2624,20 @@ fn comp_ref_type_ctx(b: &Current) -> usize {
         let same = (backward(above.refs[0]) == backward(left.refs[0])) as usize;
         match (above_comp, left_comp) {
             (false, false) => 1 + 2 * same,
-            (false, true) => if left_uni { 3 + same } else { 1 },
-            (true, false) => if above_uni { 3 + same } else { 1 },
+            (false, true) => {
+                if left_uni {
+                    3 + same
+                } else {
+                    1
+                }
+            }
+            (true, false) => {
+                if above_uni {
+                    3 + same
+                } else {
+                    1
+                }
+            }
             (true, true) => match (above_uni, left_uni) {
                 (false, false) => 0,
                 (true, true) => {
@@ -2373,7 +2665,11 @@ fn comp_ref_type_ctx(b: &Current) -> usize {
 
 fn interp_filter_ctx(b: &Current, dir: usize) -> usize {
     let kind = |info: &Info| {
-        if info.refs.contains(&b.refs[0]) { info.filters[dir] as usize } else { 3 }
+        if info.refs.contains(&b.refs[0]) {
+            info.filters[dir] as usize
+        } else {
+            3
+        }
     };
     let (above, left) = (kind(&b.above), kind(&b.left));
     let base = (dir * 2 + b.is_compound() as usize) * 4;

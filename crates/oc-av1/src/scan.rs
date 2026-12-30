@@ -33,8 +33,10 @@ pub struct Step {
 
 /// The scan of a transform size for one transform class.
 pub fn scan(size: usize, class: usize) -> &'static [Step] {
-    static TABLES: [[OnceLock<Box<[Step]>>; 3]; TX_SIZES_ALL] =
-        [const { [const { OnceLock::new() }; 3] }; TX_SIZES_ALL];
+    type Table = OnceLock<Box<[Step]>>;
+    #[allow(clippy::declare_interior_mutable_const)] // Only to fill the array.
+    const EMPTY: [Table; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    static TABLES: [[Table; 3]; TX_SIZES_ALL] = [EMPTY; TX_SIZES_ALL];
     TABLES[size][class].get_or_init(|| {
         let adjusted = adjusted_tx_size(size);
         let log2 = tx_w_log2(adjusted);
@@ -67,13 +69,25 @@ pub fn scan(size: usize, class: usize) -> &'static [Step] {
                         let next = order.get(i + 1).map(|&next| next as usize);
                         let neighbour = match class {
                             TX_CLASS_VERT if col + 1 < 1 << log2 => Some(raster as usize + 1),
-                            TX_CLASS_HORIZ if row + 1 < tx_h(adjusted) => Some(raster as usize + (1 << log2)),
+                            TX_CLASS_HORIZ if row + 1 < tx_h(adjusted) => {
+                                Some(raster as usize + (1 << log2))
+                            }
                             _ => None,
                         };
-                        if next.is_some() && next == neighbour { u16::MAX } else { 0 }
+                        if next.is_some() && next == neighbour {
+                            u16::MAX
+                        } else {
+                            0
+                        }
                     },
                     base: base as u8,
-                    range: if raster == 0 { 0 } else if near { 7 } else { 14 },
+                    range: if raster == 0 {
+                        0
+                    } else if near {
+                        7
+                    } else {
+                        14
+                    },
                     rows: rows as u8,
                     cols: cols as u8,
                 }

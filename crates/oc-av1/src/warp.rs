@@ -41,7 +41,12 @@ pub fn shear(params: &[i32; 6]) -> Option<[i32; 4]> {
     let delta = params[5]
         .wrapping_sub(round2_signed(w.wrapping_mul(factor), shift) as i32)
         .wrapping_sub(ONE);
-    let exact = [(params[2] as i64) - ONE as i64, params[3] as i64, gamma as i64, delta as i64];
+    let exact = [
+        (params[2] as i64) - ONE as i64,
+        params[3] as i64,
+        gamma as i64,
+        delta as i64,
+    ];
     let reduced = exact.map(|v| {
         (round2_signed(clamp(v), WARP_PARAM_REDUCE_BITS) as i32) << WARP_PARAM_REDUCE_BITS
     });
@@ -104,5 +109,12 @@ pub fn estimate(samples: &[Sample], mid_y: i32, mid_x: i32, mv: Mv) -> Option<[i
         let v = mv as i64 * (1 << (WARPEDMODEL_PREC_BITS - 3)) - (mx * a as i64 + my * b as i64);
         v.clamp(-WARPEDMODEL_TRANS_CLAMP, WARPEDMODEL_TRANS_CLAMP - 1) as i32
     };
-    Some([offset(mv.x, p2 - ONE, p3), offset(mv.y, p4, p5 - ONE), p2, p3, p4, p5])
+    Some([
+        offset(mv.x, p2 - ONE, p3),
+        offset(mv.y, p4, p5 - ONE),
+        p2,
+        p3,
+        p4,
+        p5,
+    ])
 }

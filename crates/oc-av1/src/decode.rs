@@ -43,8 +43,14 @@ pub struct Shown {
 #[derive(Clone, Copy)]
 pub enum PlaneRef<'a> {
     /// Samples of eight bits.
-    Bytes { samples: &'a [u8], stride: usize },
-    Words { samples: &'a [u16], stride: usize },
+    Bytes {
+        samples: &'a [u8],
+        stride: usize,
+    },
+    Words {
+        samples: &'a [u16],
+        stride: usize,
+    },
 }
 
 /// A picture ready for output that still shares its samples with the decoder.
@@ -56,7 +62,9 @@ impl Output {
     /// `None` if the picture is not complete.
     fn new(picture: &Arc<Picture>) -> Option<Output> {
         picture.finish().ok()?;
-        Some(Output { picture: picture.shown() })
+        Some(Output {
+            picture: picture.shown(),
+        })
     }
 
     pub fn width(&self) -> usize {
@@ -81,9 +89,15 @@ impl Output {
         let stride = self.picture.stride(plane);
         // An `Output` is only made of complete pictures.
         if self.picture.is_bytes() {
-            PlaneRef::Bytes { samples: self.picture.rows(plane, 0..height).unwrap_or(&[]), stride }
+            PlaneRef::Bytes {
+                samples: self.picture.rows(plane, 0..height).unwrap_or(&[]),
+                stride,
+            }
         } else {
-            PlaneRef::Words { samples: self.picture.rows(plane, 0..height).unwrap_or(&[]), stride }
+            PlaneRef::Words {
+                samples: self.picture.rows(plane, 0..height).unwrap_or(&[]),
+                stride,
+            }
         }
     }
 
@@ -96,7 +110,8 @@ impl Output {
             if width == 0 {
                 let size = |size: usize, sub: bool| (size + sub as usize) >> sub as usize;
                 out.resize(
-                    size(self.width(), color.subsampling_x) * size(self.height(), color.subsampling_y),
+                    size(self.width(), color.subsampling_x)
+                        * size(self.height(), color.subsampling_y),
                     0,
                 );
                 return out;
@@ -116,7 +131,11 @@ impl Output {
             }
             out
         });
-        let picture = Decoded { planes, width: self.width(), height: self.height() };
+        let picture = Decoded {
+            planes,
+            width: self.width(),
+            height: self.height(),
+        };
         Shown { picture, color }
     }
 }
@@ -168,7 +187,9 @@ impl DecoderState {
     pub fn ref_context(&self) -> RefContext {
         let mut ctx = RefContext::default();
         for (i, picture) in self.refs.iter().enumerate() {
-            let Some(hdr) = picture.as_ref().map(|picture| &picture.hdr) else { continue };
+            let Some(hdr) = picture.as_ref().map(|picture| &picture.hdr) else {
+                continue;
+            };
             ctx.ref_order_hint[i] = hdr.order_hint;
             ctx.ref_upscaled_width[i] = hdr.upscaled_width;
             ctx.ref_frame_height[i] = hdr.frame_height;
@@ -213,7 +234,9 @@ impl DecoderState {
                 || hdr.frame_width > 16 * width
                 || hdr.frame_height > 16 * height
             {
-                return Err(Error::Invalid("reference frame size is out of scaling range"));
+                return Err(Error::Invalid(
+                    "reference frame size is out of scaling range",
+                ));
             }
             *out = Some(Arc::clone(stored));
         }
@@ -233,11 +256,15 @@ impl DecoderState {
             return Err(Error::Unsupported("frames larger than 67 million samples"));
         }
         if hdr.context_update_tile_id as usize >= tiles.len() {
-            return Err(Error::Invalid("context_update_tile_id is outside the frame"));
+            return Err(Error::Invalid(
+                "context_update_tile_id is outside the frame",
+            ));
         }
         // Pictures of another format cannot be shown or referred to.
         let other = |picture: &Arc<Picture>| !same_samples(&picture.color, &seq.color);
-        if (hdr.frame_type == FrameType::Key && hdr.show_frame) || self.refs.iter().flatten().any(other) {
+        if (hdr.frame_type == FrameType::Key && hdr.show_frame)
+            || self.refs.iter().flatten().any(other)
+        {
             self.clear();
         }
         let references = self.references(seq, hdr)?;
@@ -252,7 +279,16 @@ impl DecoderState {
             .collect();
         let params = Params::new(seq, hdr, &known);
         let picture = Arc::new(Picture::new(hdr.clone(), seq.color, &self.pool));
-        Ok((Task { params, data, tiles, references, threads }, picture))
+        Ok((
+            Task {
+                params,
+                data,
+                tiles,
+                references,
+                threads,
+            },
+            picture,
+        ))
     }
 }
 
@@ -306,7 +342,10 @@ impl Decoder {
 
     /// A decoder with `threads` threads, each of which decodes a frame.
     pub fn with_threads(threads: usize) -> Self {
-        Decoder { workers: (threads > 1).then(|| Workers::new(threads)), ..Self::default() }
+        Decoder {
+            workers: (threads > 1).then(|| Workers::new(threads)),
+            ..Self::default()
+        }
     }
 
     /// The active sequence header.
@@ -336,7 +375,10 @@ impl Decoder {
             self.events.push_back(Event::Failed(error));
         }
         // Every thread has a frame, and there is one to take up next.
-        let ahead = self.workers.as_ref().map_or(0, |workers| workers.count() + 1);
+        let ahead = self
+            .workers
+            .as_ref()
+            .map_or(0, |workers| workers.count() + 1);
         self.next_output(ahead)
     }
 
@@ -464,7 +506,11 @@ impl Decoder {
         if hdr.show_existing_frame {
             return self.state.reload(hdr.frame_to_show_idx).map(Some);
         }
-        self.pending = Some(PendingFrame { hdr, data: Vec::new(), tiles: Vec::new() });
+        self.pending = Some(PendingFrame {
+            hdr,
+            data: Vec::new(),
+            tiles: Vec::new(),
+        });
         Ok(None)
     }
 
@@ -528,7 +574,11 @@ fn split_tile_group<'a>(hdr: &FrameHeader, data: &'a [u8]) -> Result<(usize, Vec
         let bytes = rest
             .get(..hdr.tile_size_bytes)
             .ok_or(Error::Invalid("tile size is truncated"))?;
-        let size = bytes.iter().rev().fold(0usize, |n, &b| (n << 8) | b as usize) + 1;
+        let size = bytes
+            .iter()
+            .rev()
+            .fold(0usize, |n, &b| (n << 8) | b as usize)
+            + 1;
         rest = &rest[hdr.tile_size_bytes..];
         if size > rest.len() {
             return Err(Error::Invalid("tile data is truncated"));
@@ -571,7 +621,9 @@ pub fn decode_frame_with_state(
         .ok_or(Error::Invalid("frame payload is truncated"))?;
     let (first, tiles) = split_tile_group(hdr, data)?;
     if first != 0 || tiles.len() != hdr.tile_cols * hdr.tile_rows {
-        return Err(Error::Unsupported("frame split over tile groups; use Decoder"));
+        return Err(Error::Unsupported(
+            "frame split over tile groups; use Decoder",
+        ));
     }
     let mut end = 0;
     let ranges = tiles.iter().map(|tile| {

@@ -89,8 +89,15 @@ fn filter_taps<P: Pixel, const PRIMARY: bool, const SECONDARY: bool>(
     dst: &mut [P],
     stride: usize,
 ) {
-    let Strength { primary, secondary, damping, direction, depth_shift } = strength;
-    let (primary_shift, secondary_shift) = (adjusted(damping, primary), adjusted(damping, secondary));
+    let Strength {
+        primary,
+        secondary,
+        damping,
+        direction,
+        depth_shift,
+    } = strength;
+    let (primary_shift, secondary_shift) =
+        (adjusted(damping, primary), adjusted(damping, secondary));
     let odd = primary >> depth_shift & 1 != 0;
     let primary_taps = if odd { [3, 3] } else { [4, 2] };
     // Blocks of four columns are filtered two rows at a time.
@@ -169,7 +176,15 @@ with_avx2! {
 }
 
 #[inline(always)]
-fn bytes_body(copy: &Copy<u8>, at: usize, w: usize, h: usize, strength: Strength, dst: &mut [u8], stride: usize) {
+fn bytes_body(
+    copy: &Copy<u8>,
+    at: usize,
+    w: usize,
+    h: usize,
+    strength: Strength,
+    dst: &mut [u8],
+    stride: usize,
+) {
     match (w == 8, strength.primary != 0, strength.secondary != 0) {
         (true, true, true) => bytes_taps::<8, true, true>(copy, at, h, strength, dst, stride),
         (true, true, false) => bytes_taps::<8, true, false>(copy, at, h, strength, dst, stride),
@@ -185,13 +200,27 @@ fn bytes_body(copy: &Copy<u8>, at: usize, w: usize, h: usize, strength: Strength
 #[inline(always)]
 fn load_bytes<const W: usize>(copy: &Copy<u8>, from: usize) -> U8x16 {
     if W == 8 {
-        let rows: &[u8; STRIDE + 8] = copy[from..from + STRIDE + 8].try_into().expect("a constant length");
-        let row = |r: usize| rows[r * STRIDE..r * STRIDE + 8].try_into().expect("eight samples");
+        let rows: &[u8; STRIDE + 8] = copy[from..from + STRIDE + 8]
+            .try_into()
+            .expect("a constant length");
+        let row = |r: usize| {
+            rows[r * STRIDE..r * STRIDE + 8]
+                .try_into()
+                .expect("eight samples")
+        };
         return U8x16::halves(row(0), row(1));
     }
-    let rows: &[u8; 3 * STRIDE + 4] = copy[from..from + 3 * STRIDE + 4].try_into().expect("a constant length");
+    let rows: &[u8; 3 * STRIDE + 4] = copy[from..from + 3 * STRIDE + 4]
+        .try_into()
+        .expect("a constant length");
     let pair = |r: usize| -> [u8; 8] {
-        let row = |r: usize| u32::from_ne_bytes(rows[r * STRIDE..r * STRIDE + 4].try_into().expect("four samples"));
+        let row = |r: usize| {
+            u32::from_ne_bytes(
+                rows[r * STRIDE..r * STRIDE + 4]
+                    .try_into()
+                    .expect("four samples"),
+            )
+        };
         let [a, b] = [row(r), row(r + 1)].map(u32::to_ne_bytes);
         [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
     };
@@ -209,8 +238,15 @@ fn bytes_taps<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
     dst: &mut [u8],
     stride: usize,
 ) {
-    let Strength { primary, secondary, damping, direction, .. } = strength;
-    let (primary_shift, secondary_shift) = (adjusted(damping, primary), adjusted(damping, secondary));
+    let Strength {
+        primary,
+        secondary,
+        damping,
+        direction,
+        ..
+    } = strength;
+    let (primary_shift, secondary_shift) =
+        (adjusted(damping, primary), adjusted(damping, secondary));
     let primary_taps = if primary & 1 != 0 { [3, 3] } else { [4, 2] };
     let rows = 16 / W;
     for y in (0..h).step_by(rows) {
@@ -227,7 +263,8 @@ fn bytes_taps<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
                         high = high.max(a).max(b);
                     }
                     let strength = $strength as u8;
-                    a.constrained(x, strength, $shift).add(b.constrained(x, strength, $shift))
+                    a.constrained(x, strength, $shift)
+                        .add(b.constrained(x, strength, $shift))
                 }};
             }
             if PRIMARY {
@@ -258,7 +295,9 @@ fn bytes_taps<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
 fn constrain(p: I16x8, x: I16x8, strength: i16, shift: u32) -> I16x8 {
     let difference = p.sub(x);
     let size = difference.abs();
-    let limit = I16x8::splat(strength).sub(size.shr(shift)).max(I16x8::splat(0));
+    let limit = I16x8::splat(strength)
+        .sub(size.shr(shift))
+        .max(I16x8::splat(0));
     size.min(limit).negate_if(difference)
 }
 
@@ -315,12 +354,14 @@ fn direction_body<T: Lane>(copy: &Copy<T>, at: usize, depth_shift: u32, out: &mu
     }
     for d in [0, 4] {
         // Line i has i + 1 samples up to the middle and as many from the end.
-        let ends = |i: usize| (square(partial[d][i]) + square(partial[d][14 - i])) * DIV_TABLE[i + 1];
+        let ends =
+            |i: usize| (square(partial[d][i]) + square(partial[d][14 - i])) * DIV_TABLE[i + 1];
         cost[d] = (0..7).map(ends).sum::<i32>() + square(partial[d][7]) * DIV_TABLE[8];
     }
     for d in [1, 3, 5, 7] {
         let middle: i32 = partial[d][3..8].iter().map(|&v| square(v)).sum();
-        let ends = |i: usize| (square(partial[d][i]) + square(partial[d][10 - i])) * DIV_TABLE[2 * i + 2];
+        let ends =
+            |i: usize| (square(partial[d][i]) + square(partial[d][10 - i])) * DIV_TABLE[2 * i + 2];
         cost[d] = middle * DIV_TABLE[8] + (0..3).map(ends).sum::<i32>();
     }
     let (mut best, mut best_cost) = (0, 0);
@@ -360,11 +401,21 @@ mod tests {
             let r = random(seed);
             let v = match kind {
                 0 => base + (r % 64) as i32 - 32,
-                1 => if r & 1 == 0 { 0 } else { max },
+                1 => {
+                    if r & 1 == 0 {
+                        0
+                    } else {
+                        max
+                    }
+                }
                 _ => base + (r % 24) as i32 * (i / STRIDE) as i32 - (i % STRIDE) as i32,
             };
             let border = i < 2 * STRIDE || i % STRIDE < 2 || i / STRIDE >= 10;
-            if border && r & 0x300 == 0 { MISSING } else { v.clamp(0, max) as i16 }
+            if border && r & 0x300 == 0 {
+                MISSING
+            } else {
+                v.clamp(0, max) as i16
+            }
         })
     }
 
@@ -389,7 +440,13 @@ mod tests {
         };
         for k in 0..2 {
             for sign in [-1, 1] {
-                tap(s.direction, k, sign, s.primary, [[4, 2], [3, 3]][odd as usize][k]);
+                tap(
+                    s.direction,
+                    k,
+                    sign,
+                    s.primary,
+                    [[4, 2], [3, 3]][odd as usize][k],
+                );
                 tap(s.direction + 6, k, sign, s.secondary, 2 - k as i32);
                 tap(s.direction + 2, k, sign, s.secondary, 2 - k as i32);
             }
@@ -405,7 +462,9 @@ mod tests {
             let depth = [8, 10, 12][case % 3];
             let mut copy = copy(&mut seed, depth, case as u32 / 3 % 3);
             if case % 2 == 0 {
-                copy.iter_mut().filter(|v| **v == MISSING).for_each(|v| *v = 77);
+                copy.iter_mut()
+                    .filter(|v| **v == MISSING)
+                    .for_each(|v| *v = 77);
             }
             let shift = depth - 8;
             let strength = Strength {
@@ -427,12 +486,19 @@ mod tests {
                 let mut out8 = vec![9u8; 11 * h];
                 filter_bytes(&bytes, at, w, h, strength, &mut out8, 11);
                 if strength.primary | strength.secondary != 0 {
-                    assert!(out8.iter().zip(&out).all(|(&a, &b)| a as u16 == b), "bytes, case {case}");
+                    assert!(
+                        out8.iter().zip(&out).all(|(&a, &b)| a as u16 == b),
+                        "bytes, case {case}"
+                    );
                     whole += 1;
                 }
             }
             for (i, &v) in out.iter().enumerate() {
-                let want = if i % 11 < w { defined(&copy, at + i / 11 * STRIDE + i % 11, strength) } else { 9 };
+                let want = if i % 11 < w {
+                    defined(&copy, at + i / 11 * STRIDE + i % 11, strength)
+                } else {
+                    9
+                };
                 assert_eq!(v as i32, want, "case {case} sample {i}");
             }
         }
@@ -451,28 +517,53 @@ mod tests {
             let mut partial = [[0i64; 15]; 8];
             for (i, j) in (0..64).map(|n| (n / 8, n % 8)) {
                 let x = (copy[ORIGIN + i * STRIDE + j] as i64 >> (depth - 8)) - 128;
-                let lines =
-                    [i + j, i + j / 2, i, 3 + i - j / 2, 7 + i - j, 3 - i / 2 + j, j, i / 2 + j];
+                let lines = [
+                    i + j,
+                    i + j / 2,
+                    i,
+                    3 + i - j / 2,
+                    7 + i - j,
+                    3 - i / 2 + j,
+                    j,
+                    i / 2 + j,
+                ];
                 for (sums, line) in partial.iter_mut().zip(lines) {
                     sums[line] += x;
                 }
             }
             // Every line weighs 840 over its number of samples.
             let count = |d: usize, line: usize| {
-                (0..64).filter(|n| {
-                    let (i, j) = (n / 8, n % 8);
-                    [i + j, i + j / 2, i, 3 + i - j / 2, 7 + i - j, 3 - i / 2 + j, j, i / 2 + j][d] == line
-                }).count()
+                (0..64)
+                    .filter(|n| {
+                        let (i, j) = (n / 8, n % 8);
+                        [
+                            i + j,
+                            i + j / 2,
+                            i,
+                            3 + i - j / 2,
+                            7 + i - j,
+                            3 - i / 2 + j,
+                            j,
+                            i / 2 + j,
+                        ][d] == line
+                    })
+                    .count()
             };
             let cost: Vec<i64> = (0..8)
                 .map(|d| {
-                    (0..15).map(|line| partial[d][line].pow(2) * DIV_TABLE[count(d, line)] as i64).sum()
+                    (0..15)
+                        .map(|line| partial[d][line].pow(2) * DIV_TABLE[count(d, line)] as i64)
+                        .sum()
                 })
                 .collect();
             let best = (0..8).rev().max_by_key(|&d| cost[d]).unwrap();
             let mut got = (9, 0);
             direction(&copy, ORIGIN, depth - 8, &mut got);
-            assert_eq!(got, (best, (cost[best] - cost[(best + 4) & 7] >> 10) as i32), "case {case}");
+            assert_eq!(
+                got,
+                (best, (cost[best] - cost[(best + 4) & 7] >> 10) as i32),
+                "case {case}"
+            );
         }
     }
 }

@@ -28,7 +28,10 @@ impl Limits {
             let limit = (level >> shift).min(most).max(1);
             [2 * (level + 2) + limit, limit, level >> 4].map(|v| v << (bit_depth - 8))
         });
-        Limits { by_level, depth_shift: bit_depth - 8 }
+        Limits {
+            by_level,
+            depth_shift: bit_depth - 8,
+        }
     }
 }
 
@@ -60,7 +63,10 @@ impl Edge {
         let of = levels.map(|level| limits.by_level[level as usize & 63]);
         let lanes = |k: usize| I16x8::halves(of[0][k], of[1][k]);
         let from = |least: Class| {
-            I16x8::halves(-((classes[0] >= least) as i16), -((classes[1] >= least) as i16))
+            I16x8::halves(
+                -((classes[0] >= least) as i16),
+                -((classes[1] >= least) as i16),
+            )
         };
         Edge {
             blimit: lanes(0),
@@ -91,8 +97,13 @@ fn filter(s: &mut [I16x8; 16], edge: Edge, luma: bool, depth_shift: u32) -> usiz
         }
         within = within.max(outer.and(edge.long));
     }
-    let across = difference(p0, q0).add(difference(p0, q0)).add(difference(p1, q1).shr(1));
-    let mask = edge.any.and_not(within.greater(edge.limit)).and_not(across.greater(edge.blimit));
+    let across = difference(p0, q0)
+        .add(difference(p0, q0))
+        .add(difference(p1, q1).shr(1));
+    let mask = edge
+        .any
+        .and_not(within.greater(edge.limit))
+        .and_not(across.greater(edge.blimit));
     if !mask.any() {
         return 0;
     }
@@ -247,7 +258,12 @@ fn columns_body<P: Pixel>(
             I16x8::transpose(&mut v);
             for (r, v) in v.into_iter().enumerate() {
                 let at = r * stride + x + tile - 8;
-                P::store(v, (&mut samples[at..at + 8]).try_into().expect("eight samples"));
+                P::store(
+                    v,
+                    (&mut samples[at..at + 8])
+                        .try_into()
+                        .expect("eight samples"),
+                );
             }
         }
     }
@@ -285,7 +301,11 @@ fn rows_body<P: Pixel>(
         if classes == [0; 2] {
             continue;
         }
-        let edge = Edge::new(classes, [levels[0], levels.get(1).copied().unwrap_or(0)], limits);
+        let edge = Edge::new(
+            classes,
+            [levels[0], levels.get(1).copied().unwrap_or(0)],
+            limits,
+        );
         let reach = if luma && edge.class == 3 { 7 } else { 4 };
         let mut s = [I16x8::splat(0); 16];
         let at = |i: usize| (before + i - 8) * stride + pair * 8;
@@ -294,7 +314,12 @@ fn rows_body<P: Pixel>(
         }
         let changed = filter(&mut s, edge, luma, limits.depth_shift);
         for (i, &v) in s.iter().enumerate().take(8 + changed).skip(8 - changed) {
-            P::store(v, (&mut samples[at(i)..at(i) + 8]).try_into().expect("eight samples"));
+            P::store(
+                v,
+                (&mut samples[at(i)..at(i) + 8])
+                    .try_into()
+                    .expect("eight samples"),
+            );
         }
     }
 }
@@ -309,16 +334,38 @@ mod tests {
     }
 
     /// Section 7.14.6 for one line of samples across an edge at `line[at]`.
-    fn defined(line: &mut [i32], at: usize, size: i32, luma: bool, level: i32, sharpness: i32, depth: u32) {
-        let shift = if sharpness > 4 { 2 } else { (sharpness > 0) as i32 };
-        let limit = if sharpness > 0 { (level >> shift).clamp(1, 9 - sharpness) } else { (level >> shift).max(1) };
+    fn defined(
+        line: &mut [i32],
+        at: usize,
+        size: i32,
+        luma: bool,
+        level: i32,
+        sharpness: i32,
+        depth: u32,
+    ) {
+        let shift = if sharpness > 4 {
+            2
+        } else {
+            (sharpness > 0) as i32
+        };
+        let limit = if sharpness > 0 {
+            (level >> shift).clamp(1, 9 - sharpness)
+        } else {
+            (level >> shift).max(1)
+        };
         let blimit = 2 * (level + 2) + limit;
         let thresh = level >> 4;
         let up = depth - 8;
         let old = line.to_vec();
         let x = |i: i32| old[(at as i32 + i) as usize];
         let size = if luma { size } else { size.min(8) };
-        let length = if size == 4 { 4 } else if !luma { 6 } else { size };
+        let length = if size == 4 {
+            4
+        } else if !luma {
+            6
+        } else {
+            size
+        };
         let hev = (x(-2) - x(-1)).abs().max((x(1) - x(0)).abs()) > thresh << up;
         let mut most = (x(-2) - x(-1)).abs().max((x(1) - x(0)).abs());
         if length >= 6 {
@@ -327,7 +374,8 @@ mod tests {
         if length >= 8 {
             most = most.max((x(-4) - x(-3)).abs()).max((x(3) - x(2)).abs());
         }
-        if most > limit << up || (x(-1) - x(0)).abs() * 2 + (x(-2) - x(1)).abs() / 2 > blimit << up {
+        if most > limit << up || (x(-1) - x(0)).abs() * 2 + (x(-2) - x(1)).abs() / 2 > blimit << up
+        {
             return;
         }
         let flat = |from: i32, to: i32| {
@@ -336,14 +384,20 @@ mod tests {
         let mut wide = |n: i32, n2: i32, log2: u32| {
             for i in -n..n {
                 let tap = |j: i32| if j.abs() <= n2 { 2 } else { 1 };
-                let sum: i32 = (-n..=n).map(|j| x((i + j).clamp(-(n + 1), n)) * tap(j)).sum();
+                let sum: i32 = (-n..=n)
+                    .map(|j| x((i + j).clamp(-(n + 1), n)) * tap(j))
+                    .sum();
                 line[(at as i32 + i) as usize] = (sum + (1 << log2 >> 1)) >> log2;
             }
         };
         if size >= 16 && flat(1, 3) && flat(4, 6) {
             wide(6, 1, 4);
         } else if size >= 8 && flat(1, if luma { 3 } else { 2 }) {
-            if luma { wide(3, 0, 3) } else { wide(2, 1, 3) }
+            if luma {
+                wide(3, 0, 3)
+            } else {
+                wide(2, 1, 3)
+            }
         } else {
             let half = 128 << up;
             let clamp = |v: i32| v.clamp(-half, half - 1);
@@ -375,7 +429,11 @@ mod tests {
             let limits = Limits::new(sharpness, depth);
             let mut classes = [[0u8; 12]; 2];
             let mut levels = [[0u8; 12]; 2];
-            for (class, level) in classes.iter_mut().flatten().zip(levels.iter_mut().flatten()) {
+            for (class, level) in classes
+                .iter_mut()
+                .flatten()
+                .zip(levels.iter_mut().flatten())
+            {
                 *class = (random(&mut seed) % 4) as u8;
                 *level = 1 + (random(&mut seed) % 63) as u8;
             }
@@ -390,22 +448,41 @@ mod tests {
                 })
                 .collect();
             // Vertical edges in cells 2, 6 and 10, for two rows of cells.
-            let across: [[u8; 12]; 2] =
-                std::array::from_fn(|r| std::array::from_fn(|c| if c % 4 == 2 { classes[r][c] } else { 0 }));
+            let across: [[u8; 12]; 2] = std::array::from_fn(|r| {
+                std::array::from_fn(|c| if c % 4 == 2 { classes[r][c] } else { 0 })
+            });
             let mut want = samples[..n * 8].to_vec();
             for (y, line) in want.chunks_exact_mut(n).enumerate() {
                 let mut plain: Vec<i32> = line.iter().map(|&v| v as i32).collect();
                 for c in (2..cells).step_by(4) {
                     let class = across[y / 4][c];
                     if class > 0 {
-                        defined(&mut plain, c * 4, 2 << class, luma, levels[y / 4][c] as i32, sharpness as i32, depth);
+                        defined(
+                            &mut plain,
+                            c * 4,
+                            2 << class,
+                            luma,
+                            levels[y / 4][c] as i32,
+                            sharpness as i32,
+                            depth,
+                        );
                     }
                 }
-                wide += (plain.iter().zip(&*line).filter(|(a, b)| **a != **b as i32).count() > 6) as i32;
-                line.iter_mut().zip(plain).for_each(|(to, v)| *to = v as u16);
+                wide += (plain
+                    .iter()
+                    .zip(&*line)
+                    .filter(|(a, b)| **a != **b as i32)
+                    .count()
+                    > 6) as i32;
+                line.iter_mut()
+                    .zip(plain)
+                    .for_each(|(to, v)| *to = v as u16);
             }
             let mut got = samples[..n * 8].to_vec();
-            let row = |r: usize| Row { classes: &across[r], levels: &levels[r] };
+            let row = |r: usize| Row {
+                classes: &across[r],
+                levels: &levels[r],
+            };
             columns(&mut got, n, [row(0), row(1)], luma, &limits);
             assert!(got == want, "columns, case {case}");
             // One horizontal edge in the middle of the same samples, turned.
@@ -415,12 +492,30 @@ mod tests {
                 let mut plain: Vec<i32> = (0..16).map(|y| turned[y * n + x] as i32).collect();
                 let class = classes[0][x / 4];
                 if class > 0 {
-                    defined(&mut plain, 8, 2 << class, luma, levels[0][x / 4] as i32, sharpness as i32, depth);
+                    defined(
+                        &mut plain,
+                        8,
+                        2 << class,
+                        luma,
+                        levels[0][x / 4] as i32,
+                        sharpness as i32,
+                        depth,
+                    );
                 }
                 (0..16).for_each(|y| want[y * n + x] = plain[y] as u16);
             }
             let mut got = turned;
-            rows(&mut got, n, 8, Row { classes: &classes[0], levels: &levels[0] }, luma, &limits);
+            rows(
+                &mut got,
+                n,
+                8,
+                Row {
+                    classes: &classes[0],
+                    levels: &levels[0],
+                },
+                luma,
+                &limits,
+            );
             assert!(got == want, "rows, case {case}");
         }
         assert!(wide > 100, "the longest filters are hardly tested");

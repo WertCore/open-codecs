@@ -1561,7 +1561,7 @@ fn set_frame_refs(
     ref_order_hint: &[u32; NUM_REF_FRAMES],
 ) -> [u8; REFS_PER_FRAME] {
     let mut idx = [-1i32; REFS_PER_FRAME];
-    idx[(LAST_FRAME - LAST_FRAME) as usize] = last_frame_idx as i32;
+    idx[0] = last_frame_idx as i32;
     idx[(GOLDEN_FRAME - LAST_FRAME) as usize] = gold_frame_idx as i32;
     let mut used = [false; NUM_REF_FRAMES];
     used[last_frame_idx as usize] = true;

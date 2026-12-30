@@ -79,9 +79,22 @@ impl<P: Pixel> Filters<P> {
         let last = end >= coded_height;
         if params.filter_levels {
             // SAFETY: passed on to the caller.
-            unsafe { self.deblock(frame, start / MI_SIZE, end.min(coded_height) / MI_SIZE, target) };
+            unsafe {
+                self.deblock(
+                    frame,
+                    start / MI_SIZE,
+                    end.min(coded_height) / MI_SIZE,
+                    target,
+                )
+            };
         }
-        let to = if last { coded_height } else if is_active(params) { end - LAG } else { end };
+        let to = if last {
+            coded_height
+        } else if is_active(params) {
+            end - LAG
+        } else {
+            end
+        };
         let from = std::mem::replace(&mut self.done, to);
         let restores = params.hdr.uses_lr;
         if restores {
@@ -105,7 +118,11 @@ impl<P: Pixel> Filters<P> {
                 if restores {
                     let stride = [0, 1, 2].map(|plane| writer.picture().stride(plane));
                     let first = [0, 1, 2].map(|plane| writer.first_row(plane));
-                    let mut target = Target { planes: writer.planes(), stride, first };
+                    let mut target = Target {
+                        planes: writer.planes(),
+                        stride,
+                        first,
+                    };
                     // SAFETY: passed on to the caller.
                     unsafe { self.restore(frame, from, to, &mut target) };
                 }
@@ -119,7 +136,13 @@ impl<P: Pixel> Filters<P> {
 
     /// Deblocking filter process for the rows `rows`, in units of four luma
     /// samples: all columns, then all rows.
-    unsafe fn deblock(&mut self, frame: &FrameData, from: usize, to: usize, target: &mut Target<P>) {
+    unsafe fn deblock(
+        &mut self,
+        frame: &FrameData,
+        from: usize,
+        to: usize,
+        target: &mut Target<P>,
+    ) {
         let (params, side) = (&frame.params, &frame.side);
         let hdr = &params.hdr;
         let limits = Limits::new(hdr.loop_filter_sharpness, params.bit_depth);
@@ -135,8 +158,12 @@ impl<P: Pixel> Filters<P> {
             let (subx, suby) = params.sub(plane);
             let cols = side.edges[plane][0].cols();
             // Cells past the frame's own size are not filtered.
-            let seen_cols = (hdr.frame_width as usize).div_ceil(MI_SIZE << subx).min(cols);
-            let seen_rows = (hdr.frame_height as usize).div_ceil(MI_SIZE << suby).min(to >> suby);
+            let seen_cols = (hdr.frame_width as usize)
+                .div_ceil(MI_SIZE << subx)
+                .min(cols);
+            let seen_rows = (hdr.frame_height as usize)
+                .div_ceil(MI_SIZE << suby)
+                .min(to >> suby);
             let stride = target.stride[plane];
             self.classes.resize(2 * cols, 0);
             self.levels.resize(2 * cols, 0);
@@ -202,7 +229,14 @@ impl<P: Pixel> Filters<P> {
     /// Keeps the deblocked rows around the end of each stripe between two luma
     /// rows, before CDEF changes them. The first four rows in `lines` are
     /// those of the stripe that ended at `from`, with rows of `kept` samples.
-    fn save_lines(&mut self, params: &Params, from: usize, to: usize, target: &Target<P>, kept: [usize; 3]) {
+    fn save_lines(
+        &mut self,
+        params: &Params,
+        from: usize,
+        to: usize,
+        target: &Target<P>,
+        kept: [usize; 3],
+    ) {
         for plane in 0..params.planes {
             let (_, suby) = params.sub(plane);
             let stride = target.stride[plane];
@@ -223,7 +257,13 @@ impl<P: Pixel> Filters<P> {
     }
 
     /// Loop restoration process for the stripes between two luma rows.
-    unsafe fn restore(&mut self, frame: &FrameData, from: usize, to: usize, target: &mut Target<P>) {
+    unsafe fn restore(
+        &mut self,
+        frame: &FrameData,
+        from: usize,
+        to: usize,
+        target: &mut Target<P>,
+    ) {
         let params = &frame.params;
         let hdr = &params.hdr;
         for plane in 0..params.planes {
@@ -236,7 +276,10 @@ impl<P: Pixel> Filters<P> {
             let stride = target.stride[plane];
             let unit_size = hdr.loop_restoration_size[plane];
             let (unit_cols, unit_rows) = restoration_units(params, plane);
-            let lines: Vec<&[P]> = self.lines[plane].chunks_exact(stride).map(|line| &line[..width]).collect();
+            let lines: Vec<&[P]> = self.lines[plane]
+                .chunks_exact(stride)
+                .map(|line| &line[..width])
+                .collect();
             let mut start = from;
             for stripe in 0.. {
                 let y = start >> suby;
@@ -245,7 +288,11 @@ impl<P: Pixel> Filters<P> {
                 }
                 let end = (stripe_end(start) >> suby).min(height);
                 let row = ((y + (8 >> suby)) / unit_size).min(unit_rows - 1);
-                let above = if start > 0 { &lines[4 * stripe..4 * stripe + 2] } else { &[] };
+                let above = if start > 0 {
+                    &lines[4 * stripe..4 * stripe + 2]
+                } else {
+                    &[]
+                };
                 let below = if end < height {
                     &lines[4 * stripe + 6..4 * stripe + 6 + (height - end).min(2)]
                 } else {
@@ -321,7 +368,7 @@ impl<P: Pixel> Filters<P> {
         for plane in 0..planes {
             let stride = target.stride[plane];
             let (_, suby) = params.sub(plane);
-            let end = (((row + 2) * MI_SIZE >> suby) - target.first[plane]) * stride;
+            let end = ((((row + 2) * MI_SIZE) >> suby) - target.first[plane]) * stride;
             let last = &target.planes[plane][end - 2 * stride..end];
             self.next_above[plane].clear();
             self.next_above[plane].extend_from_slice(last);
@@ -347,9 +394,9 @@ impl<P: Pixel> Filters<P> {
                 let (subx, suby) = params.sub(plane);
                 let stride = target.stride[plane];
                 let samples = &mut *target.planes[plane];
-                let (x0, y0) = (unit * MI_SIZE >> subx, row * MI_SIZE >> suby);
+                let (x0, y0) = ((unit * MI_SIZE) >> subx, (row * MI_SIZE) >> suby);
                 let start = (y0 - target.first[plane]) * stride;
-                let (w, h) = ((end - unit) * MI_SIZE >> subx, 8 >> suby);
+                let (w, h) = (((end - unit) * MI_SIZE) >> subx, 8 >> suby);
                 let mut left_next = [[P::default(); BORDER]; 8];
                 for (y, two) in left_next[..h].iter_mut().enumerate() {
                     let at = start + y * stride + x0 + w;
@@ -361,9 +408,15 @@ impl<P: Pixel> Filters<P> {
                 }
                 let index = index as usize - 1;
                 let strengths = if plane == 0 {
-                    (hdr.cdef_y_pri_strength[index], hdr.cdef_y_sec_strength[index])
+                    (
+                        hdr.cdef_y_pri_strength[index],
+                        hdr.cdef_y_sec_strength[index],
+                    )
                 } else {
-                    (hdr.cdef_uv_pri_strength[index], hdr.cdef_uv_sec_strength[index])
+                    (
+                        hdr.cdef_uv_pri_strength[index],
+                        hdr.cdef_uv_sec_strength[index],
+                    )
                 };
                 let primary = (strengths.0 as i32) << depth_shift;
                 let secondary = (strengths.1 as i32) << depth_shift;
@@ -383,15 +436,20 @@ impl<P: Pixel> Filters<P> {
                         (row > 0).then(|| &self.above[plane][y * stride..])
                     } else {
                         let y = y - BORDER;
-                        (y0 + y < mi_rows * MI_SIZE >> suby).then(|| &samples[start + y * stride..])
+                        (y0 + y < (mi_rows * MI_SIZE) >> suby)
+                            .then(|| &samples[start + y * stride..])
                     };
-                    let left = (unit > 0 && (BORDER..h + BORDER).contains(&y)).then(|| &left[y - BORDER]);
+                    let left =
+                        (unit > 0 && (BORDER..h + BORDER).contains(&y)).then(|| &left[y - BORDER]);
                     let line = y * cdef::STRIDE..(y + 1) * cdef::STRIDE;
                     if whole {
                         let line = &mut bytes[line];
                         let source = source.map_or(&[][..], |source| &source[from..]);
                         // Whole vectors, which can be more than is needed.
-                        for (to, v) in line.iter_mut().zip(&source[..source.len().min(cdef::STRIDE)]) {
+                        for (to, v) in line
+                            .iter_mut()
+                            .zip(&source[..source.len().min(cdef::STRIDE)])
+                        {
                             *to = v.get() as u8;
                         }
                         for (to, v) in line.iter_mut().zip(left.into_iter().flatten()) {
@@ -425,17 +483,45 @@ impl<P: Pixel> Filters<P> {
                     let strength = if plane == 0 {
                         // The primary strength of luma follows the variance.
                         let level = (variance >> 6).max(1).ilog2().min(12) as i32;
-                        let adjusted = if variance != 0 { (primary * (4 + level) + 8) >> 4 } else { 0 };
+                        let adjusted = if variance != 0 {
+                            (primary * (4 + level) + 8) >> 4
+                        } else {
+                            0
+                        };
                         let direction = if primary == 0 { 0 } else { direction };
-                        Strength { primary: adjusted, secondary, damping, direction, depth_shift }
+                        Strength {
+                            primary: adjusted,
+                            secondary,
+                            damping,
+                            direction,
+                            depth_shift,
+                        }
                     } else {
-                        let direction = if primary == 0 { 0 } else { UV_DIRECTION[subx][suby][direction] };
-                        Strength { primary, secondary, damping: damping - 1, direction, depth_shift }
+                        let direction = if primary == 0 {
+                            0
+                        } else {
+                            UV_DIRECTION[subx][suby][direction]
+                        };
+                        Strength {
+                            primary,
+                            secondary,
+                            damping: damping - 1,
+                            direction,
+                            depth_shift,
+                        }
                     };
                     let to = &mut samples[start + x0 + at..];
                     match P::bytes(to) {
                         Some(to) if whole => {
-                            cdef::filter_bytes(&bytes, ORIGIN + at, 8 >> subx, h, strength, to, stride);
+                            cdef::filter_bytes(
+                                &bytes,
+                                ORIGIN + at,
+                                8 >> subx,
+                                h,
+                                strength,
+                                to,
+                                stride,
+                            );
                         }
                         _ => cdef::filter(&copy, ORIGIN + at, 8 >> subx, h, strength, to, stride),
                     }
@@ -462,7 +548,13 @@ fn stripe_end(row: usize) -> usize {
 ///
 /// # Safety
 /// As for [`Filters::superblock_row`].
-unsafe fn clip_tile_edges(frame: &FrameData, plane: usize, pass: usize, r: usize, classes: &mut [u8]) {
+unsafe fn clip_tile_edges(
+    frame: &FrameData,
+    plane: usize,
+    pass: usize,
+    r: usize,
+    classes: &mut [u8],
+) {
     let hdr = &frame.params.hdr;
     let (subx, suby) = frame.params.sub(plane);
     let known = &frame.side.tile_edges[plane][pass];
@@ -470,13 +562,20 @@ unsafe fn clip_tile_edges(frame: &FrameData, plane: usize, pass: usize, r: usize
         return;
     }
     if pass == 0 {
-        for (tile, &col) in hdr.mi_col_starts[..hdr.tile_cols].iter().enumerate().skip(1) {
+        for (tile, &col) in hdr.mi_col_starts[..hdr.tile_cols]
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
             // SAFETY: passed on to the caller.
             let before = unsafe { known.row(tile - 1, r..r + 1) }[0];
             let class = &mut classes[col >> subx];
             *class = (*class).min(before);
         }
-    } else if let Some(tile) = hdr.mi_row_starts[1..hdr.tile_rows].iter().position(|&row| row >> suby == r) {
+    } else if let Some(tile) = hdr.mi_row_starts[1..hdr.tile_rows]
+        .iter()
+        .position(|&row| row >> suby == r)
+    {
         // SAFETY: passed on to the caller.
         let before = unsafe { known.row(tile, 0..classes.len()) };
         for (class, &before) in classes.iter_mut().zip(before) {
@@ -500,10 +599,14 @@ impl Upscaler {
         const EXTRA_BITS: i32 = 8;
         let (subx, _) = params.sub(plane);
         let size = |width: u32| (width as i32 + subx as i32) >> subx;
-        let (down, up) = (size(params.hdr.frame_width), size(params.hdr.upscaled_width));
+        let (down, up) = (
+            size(params.hdr.frame_width),
+            size(params.hdr.upscaled_width),
+        );
         let step = ((down << SCALE_BITS) + up / 2) / up;
         let error = up * step - (down << SCALE_BITS);
-        let initial = (-((up - down) << (SCALE_BITS - 1)) + up / 2) / up + (1 << (EXTRA_BITS - 1)) - error / 2;
+        let initial = (-((up - down) << (SCALE_BITS - 1)) + up / 2) / up + (1 << (EXTRA_BITS - 1))
+            - error / 2;
         Upscaler {
             down_width: (params.hdr.mi_cols >> subx) * MI_SIZE,
             up_width: up as usize,
@@ -517,13 +620,18 @@ impl Upscaler {
         let last = self.down_width as i32 - 1;
         let mut position = self.initial - (1 << 14);
         for to in &mut to[..self.up_width] {
-            let (at, taps) = (position >> 14, &UPSCALE_FILTER[((position & 0x3fff) >> 8) as usize]);
+            let (at, taps) = (
+                position >> 14,
+                &UPSCALE_FILTER[((position & 0x3fff) >> 8) as usize],
+            );
             let first = at - 3;
             let sum: i32 = if first >= 0 && first + 7 <= last {
                 let window = &from[first as usize..first as usize + 8];
                 window.iter().zip(taps).map(|(v, t)| v.get() * t).sum()
             } else {
-                (0..8).map(|k| from[(first + k).clamp(0, last) as usize].get() * taps[k as usize]).sum()
+                (0..8)
+                    .map(|k| from[(first + k).clamp(0, last) as usize].get() * taps[k as usize])
+                    .sum()
             };
             *to = P::put(((sum + 64) >> 7).clamp(0, self.max));
             position += self.step;

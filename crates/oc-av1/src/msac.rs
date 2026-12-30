@@ -42,8 +42,8 @@ pub struct Msac<D> {
 /// table that starts at `16 - n`.
 #[cfg(target_arch = "aarch64")]
 static MIN_PROBS: [u16; 32] = [
-    60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0,
+    60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
 ];
 
 impl<D: Deref<Target = [u8]>> Msac<D> {
@@ -52,7 +52,14 @@ impl<D: Deref<Target = [u8]>> Msac<D> {
             return Err(Error::UnexpectedEof);
         }
         // 15 bits of value; the 16th, on top, is the zero it can grow into.
-        let mut msac = Msac { data, pos: 0, window: 0, range: 1 << 15, avail: -15, adapt };
+        let mut msac = Msac {
+            data,
+            pos: 0,
+            window: 0,
+            range: 1 << 15,
+            avail: -15,
+            adapt,
+        };
         msac.refill();
         Ok(msac)
     }
@@ -97,7 +104,11 @@ impl<D: Deref<Target = [u8]>> Msac<D> {
         let split = ((self.range >> 8) << 7) + MIN_PROB;
         let value = (self.window >> 48) as u32;
         let bit = value < split;
-        let (low, range) = if bit { (0, split) } else { (split, self.range - split) };
+        let (low, range) = if bit {
+            (0, split)
+        } else {
+            (split, self.range - split)
+        };
         self.renorm(low, range);
         bit
     }
@@ -115,12 +126,20 @@ impl<D: Deref<Target = [u8]>> Msac<D> {
         let split = (((self.range >> 8) * (prob as u32 >> 6)) >> 1) + MIN_PROB;
         let value = (self.window >> 48) as u32;
         let bit = value < split;
-        let (low, range) = if bit { (0, split) } else { (split, self.range - split) };
+        let (low, range) = if bit {
+            (0, split)
+        } else {
+            (split, self.range - split)
+        };
         self.renorm(low, range);
         if self.adapt {
             let rate = 4 + (count > 15) as u32 + (count > 31) as u32;
             cdf.0 = [
-                if bit { prob + ((32768 - prob) >> rate) } else { prob - (prob >> rate) },
+                if bit {
+                    prob + ((32768 - prob) >> rate)
+                } else {
+                    prob - (prob >> rate)
+                },
                 count + (count < 32) as u16,
             ];
         }
@@ -143,9 +162,8 @@ impl<D: Deref<Target = [u8]>> Msac<D> {
         let [l0, l1, l2, l3] = cdf.0.map(u64::from);
         let word = l0 | l1 << 16 | l2 << 32 | l3 << 48;
         // Three symbols have no third entry, which makes the third split 0.
-        let split = |lane: u32, least: u32| {
-            ((r * ((word >> (16 * lane + 6)) as u32 & 0x3ff)) >> 1) + least
-        };
+        let split =
+            |lane: u32, least: u32| ((r * ((word >> (16 * lane + 6)) as u32 & 0x3ff)) >> 1) + least;
         let (s1, s2, s3) = (split(0, least), split(1, least - 4), split(2, least - 8));
         let symbol = (value < s1) as u32 + (value < s2) as u32 + (value < s3) as u32;
         // All bounds in one register, so that a shift selects. Selections
@@ -167,8 +185,8 @@ impl<D: Deref<Target = [u8]>> Msac<D> {
             let mask = MASKS[rate as usize & 3];
             let entries = word & (LANES * 0xffff);
             let count = ((count + (count < 32) as u32) as u64) << 48;
-            let raised = entries + ((LANES * 0x8000 - entries) >> rate & mask) | count;
-            let lowered = entries - (entries >> rate & mask) | count;
+            let raised = (entries + (((LANES * 0x8000 - entries) >> rate) & mask)) | count;
+            let lowered = (entries - ((entries >> rate) & mask)) | count;
             let up = !(!0u64 << (16 * symbol));
             let word = lowered ^ ((lowered ^ raised) & up);
             cdf.0 = [0, 16, 32, 48].map(|shift| (word >> shift) as u16);
@@ -227,7 +245,11 @@ impl<D: Deref<Target = [u8]>> Msac<D> {
                 r + (v >> 1)
             }
         };
-        let x = if r << 1 <= max { recenter(r, v) } else { max - 1 - recenter(max - 1 - r, v) };
+        let x = if r << 1 <= max {
+            recenter(r, v)
+        } else {
+            max - 1 - recenter(max - 1 - r, v)
+        };
         x + low
     }
 
@@ -381,7 +403,11 @@ fn adapt<const M: usize>(cdf: &mut [u16; M], symbol: usize, rate: u32, count: u1
         return;
     }
     for (i, p) in cdf.iter_mut().enumerate() {
-        *p = if i < symbol { *p + ((32768 - *p) >> rate) } else { *p - (*p >> rate) };
+        *p = if i < symbol {
+            *p + ((32768 - *p) >> rate)
+        } else {
+            *p - (*p >> rate)
+        };
     }
     cdf[M - 1] = count;
 }
@@ -411,8 +437,9 @@ mod tests {
             // One CDF of each number of symbols.
             let mut plain: Vec<Vec<u16>> = (2..=16usize)
                 .map(|n| {
-                    let mut cdf: Vec<u16> =
-                        (1..n).map(|i| (32768 * i / n + random(&mut seed) as usize % 900) as u16).collect();
+                    let mut cdf: Vec<u16> = (1..n)
+                        .map(|i| (32768 * i / n + random(&mut seed) as usize % 900) as u16)
+                        .collect();
                     cdf.sort_unstable();
                     cdf.extend([32768, 0]);
                     cdf
@@ -424,7 +451,8 @@ mod tests {
                 }
             };
             let mut two = Cdf([0; 2]);
-            let (mut four, mut eight, mut wide) = ([Cdf([0; 4]); 5], [Cdf([0; 8]); 9], [Cdf([0; 16]); 17]);
+            let (mut four, mut eight, mut wide) =
+                ([Cdf([0; 4]); 5], [Cdf([0; 8]); 9], [Cdf([0; 16]); 17]);
             invert(&plain[0], &mut two.0);
             for n in 3..=16 {
                 match n {
@@ -452,7 +480,10 @@ mod tests {
                     let n = 1 + (random(&mut seed) >> 8) as u32 % 300;
                     assert_eq!(fast.non_symmetric(n), slow.read_ns(n));
                     let k = (random(&mut seed) >> 8) as u32 % 5;
-                    let (low, high) = (-(random(&mut seed) as i32 & 63), 1 + (random(&mut seed) as i32 & 63));
+                    let (low, high) = (
+                        -(random(&mut seed) as i32 & 63),
+                        1 + (random(&mut seed) as i32 & 63),
+                    );
                     let reference = low + (random(&mut seed) % 1000) as i32 * (high - low) / 1000;
                     let reference = reference.clamp(low, high - 1);
                     assert_eq!(

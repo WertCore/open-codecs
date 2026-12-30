@@ -6,7 +6,7 @@
 //! only 16-bit sums across, and 16-bit factors down. Kernels work on groups
 //! of eight columns and are written once, on the vectors of [`crate::simd`].
 
-use crate::simd::{halves, Factor, halves_mut, with_avx2, I16x8, I32x8, Lane, Pixel, U8x16};
+use crate::simd::{halves, halves_mut, with_avx2, Factor, I16x8, I32x8, Lane, Pixel, U8x16};
 use crate::tables::{SUBPEL_FILTERS, WARPED_FILTERS};
 
 const GROUP: usize = 8;
@@ -43,7 +43,9 @@ const HALF_TAPS: [[[i16; 8]; 16]; 6] = {
 const fn alternates(taps: &[i16; 8]) -> bool {
     let negative = taps[0] < 0 || taps[2] < 0 || taps[5] < 0 || taps[7] < 0;
     let sign = if negative { -1 } else { 1 };
-    assert!(taps[0] * sign >= 0 && taps[2] * sign >= 0 && taps[5] * sign >= 0 && taps[7] * sign >= 0);
+    assert!(
+        taps[0] * sign >= 0 && taps[2] * sign >= 0 && taps[5] * sign >= 0 && taps[7] * sign >= 0
+    );
     assert!(taps[3] >= 0 && taps[4] >= 0 && (!negative || taps[1] >= 0 && taps[6] >= 0));
     negative
 }
@@ -73,7 +75,10 @@ pub struct Scratch<P> {
 impl<P: Pixel> Default for Scratch<P> {
     fn default() -> Self {
         Scratch {
-            lists: [Box::new([0; STRIDE * STRIDE]), Box::new([0; STRIDE * STRIDE])],
+            lists: [
+                Box::new([0; STRIDE * STRIDE]),
+                Box::new([0; STRIDE * STRIDE]),
+            ],
             mask: Box::new([0; STRIDE * STRIDE]),
             rows: Box::new([0; STRIDE * (STRIDE + EXTRA)]),
             edge: Box::new([P::default(); EDGE_STRIDE * (STRIDE + EXTRA)]),
@@ -144,10 +149,20 @@ fn whole<'a, P: Pixel>(source: &Source<'a, P>, fetch: &Fetch) -> Option<&'a [P]>
 }
 
 #[inline(always)]
-fn put_body<P: Pixel>(source: Source<P>, fetch: Fetch, scratch: &mut Scratch<P>, target: Target<P>) {
-    let Fetch { w, h, bit_depth, .. } = fetch;
+fn put_body<P: Pixel>(
+    source: Source<P>,
+    fetch: Fetch,
+    scratch: &mut Scratch<P>,
+    target: Target<P>,
+) {
+    let Fetch {
+        w, h, bit_depth, ..
+    } = fetch;
     if let Some(samples) = whole(&source, &fetch) {
-        let rows = target.samples.chunks_mut(target.stride).zip(samples.chunks(source.stride));
+        let rows = target
+            .samples
+            .chunks_mut(target.stride)
+            .zip(samples.chunks(source.stride));
         for (to, from) in rows.take(h) {
             to[..w].copy_from_slice(&from[..w]);
         }
@@ -160,11 +175,17 @@ fn put_body<P: Pixel>(source: Source<P>, fetch: Fetch, scratch: &mut Scratch<P>,
 
 #[inline(always)]
 fn prepare_body<P: Pixel>(source: Source<P>, fetch: Fetch, scratch: &mut Scratch<P>, list: usize) {
-    let Scratch { rows, edge, lists, .. } = scratch;
+    let Scratch {
+        rows, edge, lists, ..
+    } = scratch;
     let out = &mut *lists[list];
     if let Some(samples) = whole(&source, &fetch) {
         let up = post_round(fetch.bit_depth);
-        for (to, from) in out.chunks_exact_mut(STRIDE).zip(samples.chunks(source.stride)).take(fetch.h) {
+        for (to, from) in out
+            .chunks_exact_mut(STRIDE)
+            .zip(samples.chunks(source.stride))
+            .take(fetch.h)
+        {
             for (to, from) in to[..fetch.w].iter_mut().zip(&from[..fetch.w]) {
                 *to = ((from.get() << up) - BIAS) as i16;
             }
@@ -191,7 +212,9 @@ impl Sink for ToRows<'_> {
 
     #[inline(always)]
     fn groups(&mut self, y: usize, x: usize, v: [I16x8; 2]) {
-        let to: &mut [i16; 16] = self.0[y * STRIDE + x..].first_chunk_mut().expect("two groups");
+        let to: &mut [i16; 16] = (&mut self.0[y * STRIDE + x..][..16])
+            .try_into()
+            .expect("two groups");
         let [lo, hi] = halves_mut(to);
         v[0].store(lo);
         v[1].store(hi);
@@ -215,9 +238,9 @@ impl<P: Pixel> Sink for ToPlane<'_, P> {
     #[inline(always)]
     fn groups(&mut self, y: usize, x: usize, v: [I16x8; 2]) {
         let line = &mut self.target.samples[y * self.target.stride + x..];
-        match line[..(self.w - x).min(16)].first_chunk_mut::<16>() {
-            Some(line) => P::store_both_clipped(v, self.max, line),
-            None => {
+        match <&mut [P; 16]>::try_from(&mut line[..(self.w - x).min(16)]) {
+            Ok(line) => P::store_both_clipped(v, self.max, line),
+            Err(_) => {
                 self.group(y, x, v[0]);
                 self.group(y, x + GROUP, v[1]);
             }
@@ -254,7 +277,7 @@ fn store_group<P: Pixel>(v: I16x8, max: i16, line: &mut [P]) {
 
 #[inline(always)]
 fn first<T>(line: &mut [T]) -> &mut [T; GROUP] {
-    line.first_chunk_mut().expect("a whole group")
+    (&mut line[..GROUP]).try_into().expect("a whole group")
 }
 
 /// Sixteen values from `at` on, as an array.
@@ -266,7 +289,9 @@ fn sixteen<T>(row: &[T], at: usize) -> &[T; 16] {
 /// Eight values from `at` on, as an array.
 #[inline(always)]
 fn eight<T>(row: &[T], at: usize) -> &[T; GROUP] {
-    row[at..at + GROUP].try_into().expect("the length is constant")
+    row[at..at + GROUP]
+        .try_into()
+        .expect("the length is constant")
 }
 
 /// Runs the filters and hands every group of eight columns to `store`:
@@ -298,9 +323,15 @@ fn filter_depth<P: Pixel, const PUT: bool, const HIGH: bool, const TWELVE: bool>
     mut store: impl Sink,
 ) {
     let (fx, fy) = ((fetch.x & 15) as usize, (fetch.y & 15) as usize);
-    let (tx, ty) = (&HALF_TAPS[fetch.filter_x][fx], &HALF_TAPS[fetch.filter_y][fy]);
+    let (tx, ty) = (
+        &HALF_TAPS[fetch.filter_x][fx],
+        &HALF_TAPS[fetch.filter_y][fy],
+    );
     let (nx, ny) = (length(tx, fx), length(ty, fy));
-    let (alt_x, alt_y) = (ALTERNATES[fetch.filter_x][fx], ALTERNATES[fetch.filter_y][fy]);
+    let (alt_x, alt_y) = (
+        ALTERNATES[fetch.filter_x][fx],
+        ALTERNATES[fetch.filter_y][fy],
+    );
     // Whole groups are read, so up to seven columns more than the block has.
     let cols = fetch.w.next_multiple_of(GROUP);
     let (total_w, total_h) = (cols + nx - 1, h + ny - 1);
@@ -311,7 +342,13 @@ fn filter_depth<P: Pixel, const PUT: bool, const HIGH: bool, const TWELVE: bool>
     // InterRound0 less one for the halved taps; then InterRound1 less one, for
     // filters in both directions.
     let shift_x = if TWELVE { 4 } else { 2 };
-    let shift_xy = if !PUT { 6 } else if TWELVE { 8 } else { 10 };
+    let shift_xy = if !PUT {
+        6
+    } else if TWELVE {
+        8
+    } else {
+        10
+    };
     // What is left to shift after a filter across only or down only, or none.
     let up = if TWELVE { 2 } else { 4 };
     let shift_y = if PUT { 6 } else { 6 - up };
@@ -324,16 +361,34 @@ fn filter_depth<P: Pixel, const PUT: bool, const HIGH: bool, const TWELVE: bool>
                 let line = &src[r * stride..][..cols];
                 for c in (0..cols).step_by(GROUP) {
                     let s = sample(line, c);
-                    let v = if PUT { s } else { I16x8::splat(-bias).mul_add(s, 1 << up) };
+                    let v = if PUT {
+                        s
+                    } else {
+                        I16x8::splat(-bias).mul_add(s, 1 << up)
+                    };
                     store.group(r, c, v);
                 }
             }
         }
         (_, 1) => {
             let finish = |v: I16x8| {
-                if PUT { v.round_shr(up) } else { v.saturating_add(I16x8::splat(-bias)) }
+                if PUT {
+                    v.round_shr(up)
+                } else {
+                    v.saturating_add(I16x8::splat(-bias))
+                }
             };
-            across::<P, HIGH>(src, stride, cols, h, tx, nx, alt_x, shift_x, &mut Then(&mut store, finish));
+            across::<P, HIGH>(
+                src,
+                stride,
+                cols,
+                h,
+                tx,
+                nx,
+                alt_x,
+                shift_x,
+                &mut Then(&mut store, finish),
+            );
         }
         (1, _) => {
             let row = |r: usize| &src[r * stride..][..cols];
@@ -344,7 +399,17 @@ fn filter_depth<P: Pixel, const PUT: bool, const HIGH: bool, const TWELVE: bool>
             }
         }
         _ => {
-            across::<P, HIGH>(src, stride, cols, total_h, tx, nx, alt_x, shift_x, &mut ToRows(&mut rows[..]));
+            across::<P, HIGH>(
+                src,
+                stride,
+                cols,
+                total_h,
+                tx,
+                nx,
+                alt_x,
+                shift_x,
+                &mut ToRows(&mut rows[..]),
+            );
             let row = |r: usize| &rows[r * STRIDE..][..cols];
             down::<i16, false>(ny, ty, alt_y, h, cols, shift_xy, bias, row, &mut store);
         }
@@ -372,9 +437,13 @@ fn window<'a, P: Pixel>(
     h: usize,
     edge: &'a mut [P; EDGE_STRIDE * (STRIDE + EXTRA)],
 ) -> (&'a [P], usize) {
-    let inside = x >= 0 && y >= 0 && x as usize + w <= source.width && y as usize + h <= source.height;
+    let inside =
+        x >= 0 && y >= 0 && x as usize + w <= source.width && y as usize + h <= source.height;
     if inside {
-        return (&source.samples[(y as usize - source.first) * source.stride + x as usize..], source.stride);
+        return (
+            &source.samples[(y as usize - source.first) * source.stride + x as usize..],
+            source.stride,
+        );
     }
     for (r, row) in edge.chunks_exact_mut(EDGE_STRIDE).take(h).enumerate() {
         let from = (y + r as isize).clamp(0, source.height as isize - 1) as usize;
@@ -432,7 +501,10 @@ fn sums_narrow<'a, T: Lane + 'a, const N: usize, const ALT: bool>(
             0 | 2 | 5 | 7 if ALT => T::add_products::<true>(sum, samples(k), taps[k]),
             1 | 6 if !ALT => {
                 let [lo, hi] = halves(samples(k));
-                [sum[0].mul_add(T::load(lo), taps[k].value()), sum[1].mul_add(T::load(hi), taps[k].value())]
+                [
+                    sum[0].mul_add(T::load(lo), taps[k].value()),
+                    sum[1].mul_add(T::load(hi), taps[k].value()),
+                ]
             }
             _ => T::add_products::<false>(sum, samples(k), taps[k]),
         };
@@ -474,10 +546,18 @@ fn across<P: Pixel, const HIGH: bool>(
 ) {
     // The signs only matter where bytes are multiplied.
     match (n, alt && !HIGH) {
-        (4, true) => across_taps::<P, HIGH, 4, true>(src, stride, cols, h, &middle(taps), shift, store),
-        (4, _) => across_taps::<P, HIGH, 4, false>(src, stride, cols, h, &middle(taps), shift, store),
-        (6, true) => across_taps::<P, HIGH, 6, true>(src, stride, cols, h, &middle(taps), shift, store),
-        (6, _) => across_taps::<P, HIGH, 6, false>(src, stride, cols, h, &middle(taps), shift, store),
+        (4, true) => {
+            across_taps::<P, HIGH, 4, true>(src, stride, cols, h, &middle(taps), shift, store)
+        }
+        (4, _) => {
+            across_taps::<P, HIGH, 4, false>(src, stride, cols, h, &middle(taps), shift, store)
+        }
+        (6, true) => {
+            across_taps::<P, HIGH, 6, true>(src, stride, cols, h, &middle(taps), shift, store)
+        }
+        (6, _) => {
+            across_taps::<P, HIGH, 6, false>(src, stride, cols, h, &middle(taps), shift, store)
+        }
         (_, true) => across_taps::<P, HIGH, 8, true>(src, stride, cols, h, taps, shift, store),
         (_, _) => across_taps::<P, HIGH, 8, false>(src, stride, cols, h, taps, shift, store),
     }
@@ -536,9 +616,13 @@ fn down<'a, T: Lane + 'a, const NARROW: bool>(
     store: &mut impl Sink,
 ) {
     match (n, alt && NARROW) {
-        (4, true) => down_taps::<T, NARROW, 4, true>(&middle(taps), h, cols, shift, bias, row, store),
+        (4, true) => {
+            down_taps::<T, NARROW, 4, true>(&middle(taps), h, cols, shift, bias, row, store)
+        }
         (4, _) => down_taps::<T, NARROW, 4, false>(&middle(taps), h, cols, shift, bias, row, store),
-        (6, true) => down_taps::<T, NARROW, 6, true>(&middle(taps), h, cols, shift, bias, row, store),
+        (6, true) => {
+            down_taps::<T, NARROW, 6, true>(&middle(taps), h, cols, shift, bias, row, store)
+        }
         (6, _) => down_taps::<T, NARROW, 6, false>(&middle(taps), h, cols, shift, bias, row, store),
         (_, true) => down_taps::<T, NARROW, 8, true>(taps, h, cols, shift, bias, row, store),
         (_, _) => down_taps::<T, NARROW, 8, false>(taps, h, cols, shift, bias, row, store),
@@ -567,7 +651,8 @@ fn down_taps<'a, T: Lane + 'a, const NARROW: bool, const N: usize, const ALT: bo
                 let sums = sums_narrow::<T, N, ALT>(half, &factors, |k| sixteen(lines[k], c));
                 sums.map(|v| v.shr(shift).saturating_add(I16x8::splat(-bias)))
             } else {
-                let rows: [[&[T; GROUP]; 2]; N] = std::array::from_fn(|k| halves(sixteen(lines[k], c)));
+                let rows: [[&[T; GROUP]; 2]; N] =
+                    std::array::from_fn(|k| halves(sixteen(lines[k], c)));
                 [0, 1].map(|half| wide(taps, shift, bias, |k| T::load(rows[k][half])))
             };
             store.groups(r, c, v);
@@ -588,12 +673,22 @@ fn down_taps<'a, T: Lane + 'a, const NARROW: bool, const N: usize, const ALT: bo
 
 /// `InterPostRound`.
 fn post_round(bit_depth: u32) -> u32 {
-    if bit_depth == 12 { 2 } else { 4 }
+    if bit_depth == 12 {
+        2
+    } else {
+        4
+    }
 }
 
 /// Writes `f(at)`, clipped, to every group of columns of a block; `at` is the position of the group in a [`Block`].
 #[inline(always)]
-fn each_group<P: Pixel>(target: Target<P>, w: usize, h: usize, max: i16, f: impl Fn(usize) -> I16x8) {
+fn each_group<P: Pixel>(
+    target: Target<P>,
+    w: usize,
+    h: usize,
+    max: i16,
+    f: impl Fn(usize) -> I16x8,
+) {
     for y in 0..h {
         let line = &mut target.samples[y * target.stride..][..w];
         for (g, d) in line.chunks_mut(GROUP).enumerate() {
@@ -657,7 +752,13 @@ fn warp_body<P: Pixel>(
 ) {
     let [alpha, beta, gamma, delta] = shear;
     let round0 = if bit_depth == 12 { 5 } else { 3 };
-    let round1 = if compound { 7 } else if bit_depth == 12 { 9 } else { 11 };
+    let round1 = if compound {
+        7
+    } else if bit_depth == 12 {
+        9
+    } else {
+        11
+    };
     let whole = |v: i64| (v >> 16) as isize;
     let part = |v: i64| (v & 0xffff) as i32;
     let (x4, y4) = (whole(position[0]), whole(position[1]));
@@ -671,7 +772,11 @@ fn warp_body<P: Pixel>(
         let start = sx4 + beta * (r as i32 - 7);
         for (c, middle) in middle.iter_mut().enumerate() {
             let taps = taps(start + alpha * (c as i32 - 4));
-            let sum: i32 = taps.iter().zip(&line[c..c + 8]).map(|(&t, p)| t as i32 * p.get()).sum();
+            let sum: i32 = taps
+                .iter()
+                .zip(&line[c..c + 8])
+                .map(|(&t, p)| t as i32 * p.get())
+                .sum();
             middle[r] = ((sum + (1 << (round0 - 1))) >> round0) as i16;
         }
     }
@@ -679,7 +784,11 @@ fn warp_body<P: Pixel>(
         let start = sy4 + delta * (r as i32 - 4);
         for (c, (out, middle)) in out.iter_mut().zip(&middle).enumerate() {
             let taps = taps(start + gamma * (c as i32 - 4));
-            let sum: i32 = taps.iter().zip(&middle[r..r + 8]).map(|(&t, &v)| t as i32 * v as i32).sum();
+            let sum: i32 = taps
+                .iter()
+                .zip(&middle[r..r + 8])
+                .map(|(&t, &v)| t as i32 * v as i32)
+                .sum();
             *out = (sum + (1 << (round1 - 1))) >> round1;
         }
     }
@@ -725,7 +834,11 @@ fn combine_body<P: Pixel>(
         let samples = P::bytes(target.samples).unwrap_or(&mut []);
         for (y, line) in samples.chunks_mut(stride).take(h).enumerate() {
             let (a, b) = (&a[y * STRIDE..][..w], &b[y * STRIDE..][..w]);
-            for ((d, a), b) in line[..w].chunks_exact_mut(16).zip(a.chunks_exact(16)).zip(b.chunks_exact(16)) {
+            for ((d, a), b) in line[..w]
+                .chunks_exact_mut(16)
+                .zip(a.chunks_exact(16))
+                .zip(b.chunks_exact(16))
+            {
                 let (a, b) = (halves(sixteen(a, 0)), halves(sixteen(b, 0)));
                 let sum = [0, 1].map(|k| I16x8::load(a[k]).add(I16x8::load(b[k])).add(bias));
                 U8x16::narrow_round_shr5(sum).store(d.try_into().expect("sixteen samples"));
@@ -734,7 +847,7 @@ fn combine_body<P: Pixel>(
         return;
     }
     let shift = 1 + post_round(bit_depth);
-    let bias = I16x8::splat((2 * BIAS >> shift) as i16);
+    let bias = I16x8::splat(((2 * BIAS) >> shift) as i16);
     // Sums that saturate are beyond the range of samples in any case.
     each_group(target, w, h, max, |at| {
         let (a, b) = (I16x8::load(eight(a, at)), I16x8::load(eight(b, at)));
@@ -767,7 +880,10 @@ fn masked_body<P: Pixel>(
     let shift = 6 + post_round(bit_depth);
     let start = I32x8::splat((1 << (shift - 1)) + 64 * BIAS);
     each_group(target, w, h, max, |at| {
-        let (a, b) = (I16x8::load(eight(&lists[0][..], at)), I16x8::load(eight(&lists[1][..], at)));
+        let (a, b) = (
+            I16x8::load(eight(&lists[0][..], at)),
+            I16x8::load(eight(&lists[1][..], at)),
+        );
         let m = I16x8::load_u8(eight(&mask[..], at));
         let rest = I16x8::splat(64).mul_add(m, -1);
         start.add_lanes(a, m, b, rest).shr_narrow(shift)
@@ -797,7 +913,9 @@ fn difference_mask_body(
 ) {
     let shift = bit_depth - 8 + post_round(bit_depth);
     let half = 1 << (shift - 1);
-    let rows = lists[0].chunks_exact(STRIDE).zip(lists[1].chunks_exact(STRIDE));
+    let rows = lists[0]
+        .chunks_exact(STRIDE)
+        .zip(lists[1].chunks_exact(STRIDE));
     for (out, (a, b)) in mask.chunks_exact_mut(STRIDE).zip(rows).take(h) {
         for ((m, &a), &b) in out[..w].iter_mut().zip(&a[..w]).zip(&b[..w]) {
             let difference = (a as i32 - b as i32).abs();
@@ -872,7 +990,13 @@ mod tests {
     /// Section 7.11.3.4 one sample at a time, in 32 bits.
     fn defined(source: &Source<u16>, fetch: &Fetch, x: i32, y: i32, compound: bool) -> i32 {
         let round0 = if fetch.bit_depth == 12 { 5 } else { 3 };
-        let round1 = if compound { 7 } else if fetch.bit_depth == 12 { 9 } else { 11 };
+        let round1 = if compound {
+            7
+        } else if fetch.bit_depth == 12 {
+            9
+        } else {
+            11
+        };
         let taps_x = SUBPEL_FILTERS[fetch.filter_x][(fetch.x & 15) as usize];
         let taps_y = SUBPEL_FILTERS[fetch.filter_y][(fetch.y & 15) as usize];
         let sample = |x: i32, y: i32| {
@@ -881,7 +1005,12 @@ mod tests {
         };
         let (x, y) = ((fetch.x >> 4) + x, (fetch.y >> 4) + y);
         let row = |t: i32| {
-            round2((0..8).map(|k| taps_x[k as usize] * sample(x + k - 3, y + t - 3)).sum(), round0)
+            round2(
+                (0..8)
+                    .map(|k| taps_x[k as usize] * sample(x + k - 3, y + t - 3))
+                    .sum(),
+                round0,
+            )
         };
         round2((0..8).map(|t| taps_y[t as usize] * row(t)).sum(), round1)
     }
@@ -895,9 +1024,17 @@ mod tests {
         for bit_depth in [8, 10, 12] {
             let mut samples = vec![u16::MAX; stride * height];
             for row in samples.chunks_exact_mut(stride) {
-                row[..width].iter_mut().for_each(|s| *s = random.sample(bit_depth));
+                row[..width]
+                    .iter_mut()
+                    .for_each(|s| *s = random.sample(bit_depth));
             }
-            let source = Source { samples: &samples, first: 0, stride, width, height };
+            let source = Source {
+                samples: &samples,
+                first: 0,
+                stride,
+                width,
+                height,
+            };
             let mut scratch = Scratch::default();
             for case in 0..6 * 256 {
                 let (w, h) = [(16, 8), (8, 16), (4, 4), (2, 8), (4, 2)][case % 5];
@@ -912,18 +1049,46 @@ mod tests {
                     bit_depth,
                 };
                 let mut out = vec![7u16; 20 * h];
-                put(source, fetch, &mut scratch, Target { samples: &mut out, stride: 20 });
+                put(
+                    source,
+                    fetch,
+                    &mut scratch,
+                    Target {
+                        samples: &mut out,
+                        stride: 20,
+                    },
+                );
                 prepare(source, fetch, &mut scratch, 1);
                 if bit_depth == 8 {
                     let bytes: Vec<u8> = samples.iter().map(|&v| v as u8).collect();
-                    let source = Source { samples: &bytes, first: 0, stride, width, height };
+                    let source = Source {
+                        samples: &bytes,
+                        first: 0,
+                        stride,
+                        width,
+                        height,
+                    };
                     let (mut scratch8, mut out8) = (Scratch::default(), vec![7u8; 20 * h]);
-                    put(source, fetch, &mut scratch8, Target { samples: &mut out8, stride: 20 });
+                    put(
+                        source,
+                        fetch,
+                        &mut scratch8,
+                        Target {
+                            samples: &mut out8,
+                            stride: 20,
+                        },
+                    );
                     prepare(source, fetch, &mut scratch8, 1);
-                    assert!(out8.iter().zip(&out).all(|(&a, &b)| a as u16 == b), "bytes, case {case}");
+                    assert!(
+                        out8.iter().zip(&out).all(|(&a, &b)| a as u16 == b),
+                        "bytes, case {case}"
+                    );
                     for r in 0..h {
                         let row = r * STRIDE..r * STRIDE + w;
-                        assert!(scratch8.lists[1][row.clone()] == scratch.lists[1][row], "bytes, case {case}");
+                        assert!(
+                            scratch8.lists[1][row.clone()] == scratch.lists[1][row],
+                            "bytes, case {case}"
+                        );
                     }
                 }
                 for (i, &got) in out.iter().enumerate() {
@@ -934,7 +1099,10 @@ mod tests {
                     }
                     let want = |compound| defined(&source, &fetch, c as i32, r as i32, compound);
                     let clipped = want(false).clamp(0, (1 << bit_depth) - 1);
-                    assert_eq!(got as i32, clipped, "{bit_depth} bits, case {case} at {c},{r}");
+                    assert_eq!(
+                        got as i32, clipped,
+                        "{bit_depth} bits, case {case} at {c},{r}"
+                    );
                     let got = scratch.lists[1][r * STRIDE + c] as i32 + BIAS;
                     assert_eq!(got, want(true), "{bit_depth} bits, case {case} at {c},{r}");
                 }
@@ -961,9 +1129,7 @@ mod tests {
                 *m = (random.next() % 65) as u8;
             }
             let lists = &scratch.lists;
-            let value = |list: usize, i: usize| {
-                lists[list][i / 24 * STRIDE + i % 24] as i32 + BIAS
-            };
+            let value = |list: usize, i: usize| lists[list][i / 24 * STRIDE + i % 24] as i32 + BIAS;
             let check = |out: &[u16], want: &dyn Fn(i32, i32, usize) -> i32| {
                 for (i, &got) in out.iter().enumerate().filter(|(i, _)| i % 24 < 12) {
                     let want = want(value(0, i), value(1, i), i / 24 * STRIDE + i % 24);
@@ -972,11 +1138,21 @@ mod tests {
             };
             let mut out = vec![0u16; 24 * 40];
             fn target(samples: &mut [u16]) -> Target<'_, u16> {
-                Target { samples, stride: 24 }
+                Target {
+                    samples,
+                    stride: 24,
+                }
             }
             combine(lists, None, bit_depth, 12, 40, target(&mut out[..]));
             check(&out, &|a, b, _| round2(a + b, 1 + post));
-            combine(lists, Some([13, 3]), bit_depth, 12, 40, target(&mut out[..]));
+            combine(
+                lists,
+                Some([13, 3]),
+                bit_depth,
+                12,
+                40,
+                target(&mut out[..]),
+            );
             check(&out, &|a, b, _| round2(13 * a + 3 * b, 4 + post));
             let mask = &scratch.mask;
             combine_masked(lists, mask, bit_depth, 12, 40, target(&mut out[..]));
@@ -988,7 +1164,8 @@ mod tests {
             for inverse in [false, true] {
                 difference_mask(lists, inverse, bit_depth, 16, 40, &mut mask);
                 for i in (0..out.len()).filter(|i| i % 24 < 16) {
-                    let difference = round2((value(0, i) - value(1, i)).abs(), bit_depth - 8 + post);
+                    let difference =
+                        round2((value(0, i) - value(1, i)).abs(), bit_depth - 8 + post);
                     let m = (38 + difference / 16).clamp(0, 64);
                     let want = if inverse { 64 - m } else { m };
                     assert_eq!(mask[i / 24 * STRIDE + i % 24] as i32, want);
@@ -1001,12 +1178,14 @@ mod tests {
     fn chroma_masks_are_means_of_luma_masks() {
         let mut random = Random(5);
         let mut luma = Box::new([0u8; STRIDE * STRIDE]);
-        luma.iter_mut().for_each(|m| *m = (random.next() % 65) as u8);
+        luma.iter_mut()
+            .for_each(|m| *m = (random.next() % 65) as u8);
         for suby in [0, 1] {
             let mut chroma = luma.clone();
             subsample_mask(&mut chroma, suby, 16, 16);
             for (y, x) in (0..256).map(|i| (i / 16, i % 16)) {
-                let at = |dy: usize, dx: usize| luma[((y << suby) + dy) * STRIDE + 2 * x + dx] as i32;
+                let at =
+                    |dy: usize, dx: usize| luma[((y << suby) + dy) * STRIDE + 2 * x + dx] as i32;
                 let want = if suby == 1 {
                     round2(at(0, 0) + at(0, 1) + at(1, 0) + at(1, 1), 2)
                 } else {

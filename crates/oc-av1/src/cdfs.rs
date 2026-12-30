@@ -266,7 +266,9 @@ impl Cdfs {
     /// The defaults for a frame with `base_q_idx`, which selects one of four
     /// sets of coefficient CDFs (`init_coeff_cdfs()`).
     pub fn defaults(base_q_idx: u8) -> &'static Cdfs {
-        static SETS: [OnceLock<Box<Cdfs>>; 4] = [const { OnceLock::new() }; 4];
+        #[allow(clippy::declare_interior_mutable_const)] // Only to fill the array.
+        const EMPTY: OnceLock<Box<Cdfs>> = OnceLock::new();
+        static SETS: [OnceLock<Box<Cdfs>>; 4] = [EMPTY; 4];
         let q = match base_q_idx {
             0..=20 => 0,
             21..=60 => 1,

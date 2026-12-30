@@ -48,7 +48,11 @@ struct Planes<P> {
 
 impl<P: Pixel> Default for Planes<P> {
     fn default() -> Self {
-        Planes { recon: Default::default(), filters: Default::default(), coded: Default::default() }
+        Planes {
+            recon: Default::default(),
+            filters: Default::default(),
+            coded: Default::default(),
+        }
     }
 }
 
@@ -58,18 +62,32 @@ impl Task {
     pub fn run(self, mut writer: Writer, context: &mut Context) {
         let result = if writer.picture().is_bytes() {
             let mut planes = context.bytes.take().unwrap_or_default();
-            let result = self.decode(&mut writer, &mut planes, &mut context.side, &mut context.records);
+            let result = self.decode(
+                &mut writer,
+                &mut planes,
+                &mut context.side,
+                &mut context.records,
+            );
             context.bytes = Some(planes);
             result
         } else {
             let mut planes = context.words.take().unwrap_or_default();
-            let result = self.decode(&mut writer, &mut planes, &mut context.side, &mut context.records);
+            let result = self.decode(
+                &mut writer,
+                &mut planes,
+                &mut context.side,
+                &mut context.records,
+            );
             context.words = Some(planes);
             result
         };
         // Whether an incomplete reference was noticed depends on how far it
         // had come, so a frame fails with any of its references.
-        let complete = self.references.iter().flatten().all(|picture| picture.finish().is_ok());
+        let complete = self
+            .references
+            .iter()
+            .flatten()
+            .all(|picture| picture.finish().is_ok());
         let result = if complete { result } else { Err(INCOMPLETE) };
         let hdr = &self.params.hdr;
         if result.is_ok() && (hdr.show_frame || self.threads > 1 && hdr.showable_frame) {
@@ -108,7 +126,13 @@ impl Task {
         result
     }
 
-    fn parser(&self, frame: &FrameData, cdfs: &Cdfs, tile_row: usize, tile_col: usize) -> Result<TileParser<&[u8]>> {
+    fn parser(
+        &self,
+        frame: &FrameData,
+        cdfs: &Cdfs,
+        tile_row: usize,
+        tile_col: usize,
+    ) -> Result<TileParser<&[u8]>> {
         let range = self.tiles[tile_row * frame.params.hdr.tile_cols + tile_col].clone();
         TileParser::new(frame, &self.data[range], cdfs, tile_row, tile_col)
     }
@@ -120,7 +144,9 @@ impl Task {
         if hdr.primary_ref_frame == PRIMARY_REF_NONE {
             return Ok((Arc::new(Cdfs::defaults(hdr.base_q_idx).clone()), None));
         }
-        let picture = self.references[hdr.primary_ref_frame as usize].as_ref().ok_or(INCOMPLETE)?;
+        let picture = self.references[hdr.primary_ref_frame as usize]
+            .as_ref()
+            .ok_or(INCOMPLETE)?;
         let parsed = picture.parsed()?;
         Ok((Arc::clone(&parsed.cdfs), parsed.segments.clone()))
     }
@@ -139,7 +165,10 @@ fn decode_tiles<P: Pixel>(
     planes.start(frame, writer);
     if task.threads > 1 {
         // The rows of one column of tiles after those of the other.
-        records.resize_with((hdr.tile_cols * sb_rows).max(records.len()), Default::default);
+        records.resize_with(
+            (hdr.tile_cols * sb_rows).max(records.len()),
+            Default::default,
+        );
         let saved = parse_tiles(task, frame, cdfs, records)?;
         publish_parsed(writer, frame, saved);
         for i in 0..sb_rows {
@@ -176,7 +205,11 @@ fn decode_tiles<P: Pixel>(
 
 fn publish_parsed(writer: &Writer, frame: &FrameData, cdfs: Arc<Cdfs>) {
     let motion = Arc::clone(&frame.motion);
-    writer.publish_parsed(Parsed { cdfs, motion, segments: frame.segments.clone() });
+    writer.publish_parsed(Parsed {
+        cdfs,
+        motion,
+        segments: frame.segments.clone(),
+    });
 }
 
 /// Checks the end of a tile. Returns its CDFs if they are those that later
@@ -200,13 +233,19 @@ fn finish_tile(
 
 /// Parses all tiles, on several threads if there are several. `records` has
 /// the superblock rows of each column of tiles in turn.
-fn parse_tiles(task: &Task, frame: &FrameData, cdfs: &Arc<Cdfs>, records: &mut [Records]) -> Result<Arc<Cdfs>> {
+fn parse_tiles(
+    task: &Task,
+    frame: &FrameData,
+    cdfs: &Arc<Cdfs>,
+    records: &mut [Records],
+) -> Result<Arc<Cdfs>> {
     let hdr = &frame.params.hdr;
     let (sb4, sb_rows) = (frame.params.sb4, frame.params.sb_rows());
     let mut jobs = Vec::with_capacity(hdr.tile_cols * hdr.tile_rows);
     for (tile_col, mut rest) in records.chunks_mut(sb_rows).take(hdr.tile_cols).enumerate() {
         for tile_row in 0..hdr.tile_rows {
-            let rows = (hdr.mi_row_starts[tile_row + 1] - hdr.mi_row_starts[tile_row]).div_ceil(sb4);
+            let rows =
+                (hdr.mi_row_starts[tile_row + 1] - hdr.mi_row_starts[tile_row]).div_ceil(sb4);
             let (records, others) = rest.split_at_mut(rows);
             rest = others;
             jobs.push((tile_row, tile_col, records));
@@ -217,7 +256,9 @@ fn parse_tiles(task: &Task, frame: &FrameData, cdfs: &Arc<Cdfs>, records: &mut [
     type Parsed = std::result::Result<Option<Arc<Cdfs>>, ([usize; 3], Error)>;
     let run = |(tile_row, tile_col, records): (usize, usize, &mut [Records])| -> Parsed {
         let failed = |row: usize| move |error| ([tile_row, row, tile_col], error);
-        let mut parser = task.parser(frame, cdfs, tile_row, tile_col).map_err(failed(0))?;
+        let mut parser = task
+            .parser(frame, cdfs, tile_row, tile_col)
+            .map_err(failed(0))?;
         let count = records.len();
         for (row, records) in records.iter_mut().enumerate() {
             // SAFETY: tiles write to separate parts of the side information,
@@ -253,7 +294,9 @@ fn parse_tiles(task: &Task, frame: &FrameData, cdfs: &Arc<Cdfs>, records: &mut [
         match result {
             Ok(Some(cdfs)) => saved = cdfs,
             Ok(None) => {}
-            Err(error) if first.as_ref().map_or(true, |first| error.0 < first.0) => first = Some(error),
+            Err(error) if first.as_ref().map_or(true, |first| error.0 < first.0) => {
+                first = Some(error)
+            }
             Err(_) => {}
         }
     }
@@ -267,7 +310,10 @@ impl<P: Pixel> Planes<P> {
         for (plane, coded) in self.coded.iter_mut().enumerate() {
             if hdr.use_superres && plane < frame.params.planes {
                 let stride = coded_stride(frame, plane);
-                coded.resize(stride * writer.planes::<P>()[plane].len() / writer.picture().stride(plane), P::default());
+                coded.resize(
+                    stride * writer.planes::<P>()[plane].len() / writer.picture().stride(plane),
+                    P::default(),
+                );
             } else if !hdr.use_superres {
                 *coded = Vec::new();
             }
@@ -292,10 +338,19 @@ impl<P: Pixel> Planes<P> {
         let hdr = &params.hdr;
         let end = (row + params.sb4).min(hdr.mi_rows) * MI_SIZE;
         let start = row * MI_SIZE;
-        let Planes { recon, filters, coded } = self;
+        let Planes {
+            recon,
+            filters,
+            coded,
+        } = self;
         let done = if hdr.use_superres {
             let stride = [0, 1, 2].map(|plane| coded_stride(frame, plane));
-            let mut target = Target { planes: coded.each_mut().map(|v| &mut v[..]), stride, first: [0; 3] };
+            let [y, u, v] = coded;
+            let mut target = Target {
+                planes: [&mut y[..], &mut u[..], &mut v[..]],
+                stride,
+                first: [0; 3],
+            };
             for records in records {
                 recon.tile_row(frame, references, row, records, &mut target)?;
             }
@@ -305,7 +360,11 @@ impl<P: Pixel> Planes<P> {
         } else {
             let stride = [0, 1, 2].map(|plane| writer.picture().stride(plane));
             let first = [0, 1, 2].map(|plane| writer.first_row(plane));
-            let mut target = Target { planes: writer.planes(), stride, first };
+            let mut target = Target {
+                planes: writer.planes(),
+                stride,
+                first,
+            };
             for records in records {
                 recon.tile_row(frame, references, row, records, &mut target)?;
             }

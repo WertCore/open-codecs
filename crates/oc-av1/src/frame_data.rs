@@ -117,7 +117,10 @@ pub fn project_mv(mv: Mv, numerator: i32, denominator: i32) -> Mv {
         let rounded = (product.abs() + (1 << 13)) >> 14;
         (if product < 0 { -rounded } else { rounded }).clamp(-16383, 16383) as i16
     };
-    Mv { y: scale(mv.y), x: scale(mv.x) }
+    Mv {
+        y: scale(mv.y),
+        x: scale(mv.x),
+    }
 }
 
 /// Motion field estimation (section 7.9.2). `refs` are indexed like
@@ -155,12 +158,23 @@ pub fn estimate_motion_field(params: &Params, refs: &[Arc<Motion>], field: &mut 
                     let distance = covers[saved.reference as usize];
                     moved = (distance > 0 && distance <= MAX_FRAME_DISTANCE).then(|| {
                         let mv = project_mv(saved.mv, to_current * sign, distance);
-                        let shift = |v: i16| if v >= 0 { v as i32 >> 6 } else { -(-(v as i32) >> 6) };
-                        let cell = Projected { mv: saved.mv, distance: distance as u8 };
+                        let shift = |v: i16| {
+                            if v >= 0 {
+                                v as i32 >> 6
+                            } else {
+                                -(-(v as i32) >> 6)
+                            }
+                        };
+                        let cell = Projected {
+                            mv: saved.mv,
+                            distance: distance as u8,
+                        };
                         (sign * shift(mv.y), sign * shift(mv.x), cell)
                     });
                 }
-                let Some((down, right, cell)) = moved else { continue };
+                let Some((down, right, cell)) = moved else {
+                    continue;
+                };
                 // Vectors may leave their 64x64 block by 64 samples to the
                 // left and right only.
                 let (to_row, to_col) = (row as i32 + down, col as i32 + right);
@@ -200,14 +214,18 @@ impl<'a> FrameData<'a> {
     pub fn new(params: &'a Params, mut side: Side, prev_segments: Option<Arc<Grid<u8>>>) -> Self {
         let hdr = &params.hdr;
         // load_previous_segment_ids(): a map of another size is not used.
-        let prev_segments = prev_segments
-            .filter(|map| (map.cols(), map.rows()) == (hdr.mi_cols, hdr.mi_rows));
+        let prev_segments =
+            prev_segments.filter(|map| (map.cols(), map.rows()) == (hdr.mi_cols, hdr.mi_rows));
         side.reset(params);
         let inter = !matches!(hdr.frame_type, FrameType::Key | FrameType::IntraOnly);
         let (cols, rows) = (hdr.mi_cols >> 1, hdr.mi_rows >> 1);
         // Intra frames have no size here, which rules out projecting them.
         let motion = Motion {
-            saved: if inter { Grid::new(cols, rows) } else { Grid::default() },
+            saved: if inter {
+                Grid::new(cols, rows)
+            } else {
+                Grid::default()
+            },
             cols: if inter { cols } else { 0 },
             rows: if inter { rows } else { 0 },
             order_hint: hdr.order_hint,

@@ -39,7 +39,10 @@ pub struct Factor {
 impl Factor {
     #[inline(always)]
     pub fn new(value: i16) -> Self {
-        Factor { bytes: U8x16::splat(value.unsigned_abs() as u8), value }
+        Factor {
+            bytes: U8x16::splat(value.unsigned_abs() as u8),
+            value,
+        }
     }
 
     #[inline(always)]
@@ -61,9 +64,16 @@ pub trait Lane: Copy + Default {
 
     /// [`Lane::add_product`] for sixteen.
     #[inline(always)]
-    fn add_products<const NEGATIVE: bool>(sum: [I16x8; 2], s: &[Self; 16], by: Factor) -> [I16x8; 2] {
+    fn add_products<const NEGATIVE: bool>(
+        sum: [I16x8; 2],
+        s: &[Self; 16],
+        by: Factor,
+    ) -> [I16x8; 2] {
         let [lo, hi] = halves(s);
-        [Self::add_product::<NEGATIVE>(sum[0], lo, by), Self::add_product::<NEGATIVE>(sum[1], hi, by)]
+        [
+            Self::add_product::<NEGATIVE>(sum[0], lo, by),
+            Self::add_product::<NEGATIVE>(sum[1], hi, by),
+        ]
     }
 }
 
@@ -71,14 +81,20 @@ pub trait Lane: Copy + Default {
 #[inline(always)]
 pub fn halves<T>(s: &[T; 16]) -> [&[T; 8]; 2] {
     let (lo, hi) = s.split_at(8);
-    [lo.try_into().expect("eight values"), hi.try_into().expect("eight values")]
+    [
+        lo.try_into().expect("eight values"),
+        hi.try_into().expect("eight values"),
+    ]
 }
 
 /// The same for writing.
 #[inline(always)]
 pub fn halves_mut<T>(s: &mut [T; 16]) -> [&mut [T; 8]; 2] {
     let (lo, hi) = s.split_at_mut(8);
-    [lo.try_into().expect("eight values"), hi.try_into().expect("eight values")]
+    [
+        lo.try_into().expect("eight values"),
+        hi.try_into().expect("eight values"),
+    ]
 }
 
 impl Lane for i16 {
@@ -364,7 +380,10 @@ mod imp {
                 let (b1, b3) = wide(a1, a3);
                 let (b4, b6) = wide(a4, a6);
                 let (b5, b7) = wide(a5, a7);
-                for (i, (a, b)) in [(b0, b4), (b1, b5), (b2, b6), (b3, b7)].into_iter().enumerate() {
+                for (i, (a, b)) in [(b0, b4), (b1, b5), (b2, b6), (b3, b7)]
+                    .into_iter()
+                    .enumerate()
+                {
                     v[i] = Self(vreinterpretq_s16_s64(vtrn1q_s64(a, b)));
                     v[i + 4] = Self(vreinterpretq_s16_s64(vtrn2q_s64(a, b)));
                 }
@@ -424,7 +443,11 @@ mod imp {
         pub fn add_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
             unsafe {
                 let sum = vreinterpretq_u16_s16(self.0);
-                Self(vreinterpretq_s16_u16(vmlal_u8(sum, vld1_u8(s.as_ptr()), vget_low_u8(by.0))))
+                Self(vreinterpretq_s16_u16(vmlal_u8(
+                    sum,
+                    vld1_u8(s.as_ptr()),
+                    vget_low_u8(by.0),
+                )))
             }
         }
 
@@ -432,7 +455,11 @@ mod imp {
         pub fn sub_bytes(self, s: &[u8; 8], by: U8x16) -> Self {
             unsafe {
                 let sum = vreinterpretq_u16_s16(self.0);
-                Self(vreinterpretq_s16_u16(vmlsl_u8(sum, vld1_u8(s.as_ptr()), vget_low_u8(by.0))))
+                Self(vreinterpretq_s16_u16(vmlsl_u8(
+                    sum,
+                    vld1_u8(s.as_ptr()),
+                    vget_low_u8(by.0),
+                )))
             }
         }
 
@@ -600,7 +627,10 @@ mod imp {
             unsafe {
                 let lo = vmlal_n_s16(self.0, vget_low_s16(a.0), ta);
                 let hi = vmlal_high_n_s16(self.1, a.0, ta);
-                Self(vmlal_n_s16(lo, vget_low_s16(b.0), tb), vmlal_high_n_s16(hi, b.0, tb))
+                Self(
+                    vmlal_n_s16(lo, vget_low_s16(b.0), tb),
+                    vmlal_high_n_s16(hi, b.0, tb),
+                )
             }
         }
 
@@ -654,7 +684,10 @@ mod imp {
         #[inline(always)]
         pub fn load_u8(s: &[u8; 8]) -> Self {
             unsafe {
-                Self(_mm_unpacklo_epi8(_mm_loadl_epi64(s.as_ptr() as *const _), _mm_setzero_si128()))
+                Self(_mm_unpacklo_epi8(
+                    _mm_loadl_epi64(s.as_ptr() as *const _),
+                    _mm_setzero_si128(),
+                ))
             }
         }
 
@@ -678,7 +711,10 @@ mod imp {
         pub fn load_halves(lo: &[i16; 4], hi: &[i16; 4]) -> Self {
             unsafe {
                 let lo = _mm_loadl_epi64(lo.as_ptr() as *const _);
-                Self(_mm_unpacklo_epi64(lo, _mm_loadl_epi64(hi.as_ptr() as *const _)))
+                Self(_mm_unpacklo_epi64(
+                    lo,
+                    _mm_loadl_epi64(hi.as_ptr() as *const _),
+                ))
             }
         }
 
@@ -743,14 +779,19 @@ mod imp {
         pub fn from_i32(s: &[i32; 8]) -> Self {
             unsafe {
                 let at = s.as_ptr() as *const __m128i;
-                Self(_mm_packs_epi32(_mm_loadu_si128(at), _mm_loadu_si128(at.add(1))))
+                Self(_mm_packs_epi32(
+                    _mm_loadu_si128(at),
+                    _mm_loadu_si128(at.add(1)),
+                ))
             }
         }
 
         /// `(self * a + o * b + 2^11) >> 12`, for results that fit.
         #[inline(always)]
         pub fn rotate(self, o: Self, a: i16, b: i16) -> Self {
-            I32x8::splat(1 << 11).add_products(self, a, o, b).shr_narrow(12)
+            I32x8::splat(1 << 11)
+                .add_products(self, a, o, b)
+                .shr_narrow(12)
         }
 
         /// `(self * a + 2^11) >> 12`, for results that fit.
@@ -762,7 +803,10 @@ mod imp {
                 let one = _mm_set1_epi16(1);
                 let lo = _mm_madd_epi16(_mm_unpacklo_epi16(self.0, one), by);
                 let hi = _mm_madd_epi16(_mm_unpackhi_epi16(self.0, one), by);
-                Self(_mm_packs_epi32(_mm_srai_epi32::<12>(lo), _mm_srai_epi32::<12>(hi)))
+                Self(_mm_packs_epi32(
+                    _mm_srai_epi32::<12>(lo),
+                    _mm_srai_epi32::<12>(hi),
+                ))
             }
         }
 
@@ -884,7 +928,10 @@ mod imp {
         #[inline(always)]
         pub fn clamp(self, lo: i16, hi: i16) -> Self {
             Self(unsafe {
-                _mm_min_epi16(_mm_max_epi16(self.0, _mm_set1_epi16(lo)), _mm_set1_epi16(hi))
+                _mm_min_epi16(
+                    _mm_max_epi16(self.0, _mm_set1_epi16(lo)),
+                    _mm_set1_epi16(hi),
+                )
             })
         }
     }
@@ -918,9 +965,15 @@ mod imp {
         pub fn add_to(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
             unsafe {
                 let zero = _mm_setzero_si128();
-                let (lo, hi) = (_mm_unpacklo_epi8(self.0, zero), _mm_unpackhi_epi8(self.0, zero));
+                let (lo, hi) = (
+                    _mm_unpacklo_epi8(self.0, zero),
+                    _mm_unpackhi_epi8(self.0, zero),
+                );
                 let by = by.low_half();
-                [sum[0].mul_lanes(I16x8(lo), by), sum[1].mul_lanes(I16x8(hi), by)]
+                [
+                    sum[0].mul_lanes(I16x8(lo), by),
+                    sum[1].mul_lanes(I16x8(hi), by),
+                ]
             }
         }
 
@@ -929,9 +982,15 @@ mod imp {
         pub fn subtract_from(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
             unsafe {
                 let zero = _mm_setzero_si128();
-                let (lo, hi) = (_mm_unpacklo_epi8(self.0, zero), _mm_unpackhi_epi8(self.0, zero));
+                let (lo, hi) = (
+                    _mm_unpacklo_epi8(self.0, zero),
+                    _mm_unpackhi_epi8(self.0, zero),
+                );
                 let by = I16x8::splat(0).sub(by.low_half());
-                [sum[0].mul_lanes(I16x8(lo), by), sum[1].mul_lanes(I16x8(hi), by)]
+                [
+                    sum[0].mul_lanes(I16x8(lo), by),
+                    sum[1].mul_lanes(I16x8(hi), by),
+                ]
             }
         }
 
@@ -939,7 +998,10 @@ mod imp {
         pub fn halves(lo: &[u8; 8], hi: &[u8; 8]) -> Self {
             unsafe {
                 let lo = _mm_loadl_epi64(lo.as_ptr() as *const _);
-                Self(_mm_unpacklo_epi64(lo, _mm_loadl_epi64(hi.as_ptr() as *const _)))
+                Self(_mm_unpacklo_epi64(
+                    lo,
+                    _mm_loadl_epi64(hi.as_ptr() as *const _),
+                ))
             }
         }
 
@@ -972,7 +1034,8 @@ mod imp {
                 let size = _mm_or_si128(_mm_subs_epu8(self.0, o.0), below);
                 let shifted = _mm_srl_epi16(size, _mm_cvtsi32_si128(n as i32));
                 let shifted = _mm_and_si128(shifted, _mm_set1_epi8((0xffu32 >> n) as i8));
-                let limited = _mm_min_epu8(size, _mm_subs_epu8(_mm_set1_epi8(limit as i8), shifted));
+                let limited =
+                    _mm_min_epu8(size, _mm_subs_epu8(_mm_set1_epi8(limit as i8), shifted));
                 // All ones unless `self` is less than `o`.
                 let positive = _mm_cmpeq_epi8(below, _mm_setzero_si128());
                 let sign = _mm_andnot_si128(positive, _mm_set1_epi8(-1));
@@ -992,7 +1055,10 @@ mod imp {
                 // The bytes in the upper half of a lane, shifted down.
                 let lo = _mm_srai_epi16::<8>(_mm_unpacklo_epi8(self.0, self.0));
                 let hi = _mm_srai_epi16::<8>(_mm_unpackhi_epi8(self.0, self.0));
-                [sum[0].mul_add(I16x8(lo), by as i16), sum[1].mul_add(I16x8(hi), by as i16)]
+                [
+                    sum[0].mul_add(I16x8(lo), by as i16),
+                    sum[1].mul_add(I16x8(hi), by as i16),
+                ]
             }
         }
 
@@ -1029,8 +1095,10 @@ mod imp {
         #[inline(always)]
         pub fn add_lanes(self, a: I16x8, ma: I16x8, b: I16x8, mb: I16x8) -> Self {
             unsafe {
-                let lo = _mm_madd_epi16(_mm_unpacklo_epi16(a.0, b.0), _mm_unpacklo_epi16(ma.0, mb.0));
-                let hi = _mm_madd_epi16(_mm_unpackhi_epi16(a.0, b.0), _mm_unpackhi_epi16(ma.0, mb.0));
+                let lo =
+                    _mm_madd_epi16(_mm_unpacklo_epi16(a.0, b.0), _mm_unpacklo_epi16(ma.0, mb.0));
+                let hi =
+                    _mm_madd_epi16(_mm_unpackhi_epi16(a.0, b.0), _mm_unpackhi_epi16(ma.0, mb.0));
                 Self(_mm_add_epi32(self.0, lo), _mm_add_epi32(self.1, hi))
             }
         }
@@ -1040,7 +1108,10 @@ mod imp {
         pub fn shr_narrow(self, n: u32) -> I16x8 {
             unsafe {
                 let by = _mm_cvtsi32_si128(n as i32);
-                I16x8(_mm_packs_epi32(_mm_sra_epi32(self.0, by), _mm_sra_epi32(self.1, by)))
+                I16x8(_mm_packs_epi32(
+                    _mm_sra_epi32(self.0, by),
+                    _mm_sra_epi32(self.1, by),
+                ))
             }
         }
     }
@@ -1126,13 +1197,25 @@ mod imp {
         /// `-self` in the lanes where `sign` is negative.
         #[inline(always)]
         pub fn negate_if(self, sign: Self) -> Self {
-            Self(from_fn(|i| if sign.0[i] < 0 { self.0[i].wrapping_neg() } else { self.0[i] }))
+            Self(from_fn(|i| {
+                if sign.0[i] < 0 {
+                    self.0[i].wrapping_neg()
+                } else {
+                    self.0[i]
+                }
+            }))
         }
 
         /// The sums of neighbouring lanes, then zeros.
         #[inline(always)]
         pub fn pair_sums(self) -> Self {
-            Self(from_fn(|i| if i < 4 { self.0[2 * i].wrapping_add(self.0[2 * i + 1]) } else { 0 }))
+            Self(from_fn(|i| {
+                if i < 4 {
+                    self.0[2 * i].wrapping_add(self.0[2 * i + 1])
+                } else {
+                    0
+                }
+            }))
         }
 
         /// The sum of the first four lanes.
@@ -1149,7 +1232,9 @@ mod imp {
         /// `(self * a + o * b + 2^11) >> 12`, for results that fit.
         #[inline(always)]
         pub fn rotate(self, o: Self, a: i16, b: i16) -> Self {
-            I32x8::splat(1 << 11).add_products(self, a, o, b).shr_narrow(12)
+            I32x8::splat(1 << 11)
+                .add_products(self, a, o, b)
+                .shr_narrow(12)
         }
 
         /// `(self * a + 2^11) >> 12`, for results that fit.
@@ -1241,7 +1326,9 @@ mod imp {
         /// `self + a * b`, lane by lane and modulo 2^16.
         #[inline(always)]
         pub fn mul_lanes(self, a: Self, b: Self) -> Self {
-            Self(from_fn(|i| self.0[i].wrapping_add(a.0[i].wrapping_mul(b.0[i]))))
+            Self(from_fn(|i| {
+                self.0[i].wrapping_add(a.0[i].wrapping_mul(b.0[i]))
+            }))
         }
 
         #[inline(always)]
@@ -1294,7 +1381,10 @@ mod imp {
         #[inline(always)]
         pub fn add_to(self, sum: [I16x8; 2], by: U8x16) -> [I16x8; 2] {
             let half = |k: usize| I16x8(from_fn(|i| self.0[8 * k + i] as i16));
-            [sum[0].mul_lanes(half(0), by.low_half()), sum[1].mul_lanes(half(1), by.low_half())]
+            [
+                sum[0].mul_lanes(half(0), by.low_half()),
+                sum[1].mul_lanes(half(1), by.low_half()),
+            ]
         }
 
         /// `sum - self * by`, modulo 2^16.
@@ -1337,7 +1427,11 @@ mod imp {
             Self(from_fn(|i| {
                 let size = self.0[i].abs_diff(o.0[i]);
                 let limited = size.min(limit.saturating_sub(size.checked_shr(n).unwrap_or(0)));
-                if self.0[i] < o.0[i] { limited.wrapping_neg() } else { limited }
+                if self.0[i] < o.0[i] {
+                    limited.wrapping_neg()
+                } else {
+                    limited
+                }
             }))
         }
 
@@ -1350,13 +1444,18 @@ mod imp {
         #[inline(always)]
         pub fn accumulate(self, sum: [I16x8; 2], by: i8) -> [I16x8; 2] {
             let half = |k: usize| I16x8(from_fn(|i| self.0[8 * k + i] as i8 as i16));
-            [sum[0].mul_add(half(0), by as i16), sum[1].mul_add(half(1), by as i16)]
+            [
+                sum[0].mul_add(half(0), by as i16),
+                sum[1].mul_add(half(1), by as i16),
+            ]
         }
 
         /// `self + v`, clipped, with `v` in 16 bits by halves.
         #[inline(always)]
         pub fn add_wide(self, v: [I16x8; 2]) -> Self {
-            Self(from_fn(|i| (self.0[i] as i16 + v[i / 8].0[i % 8]).clamp(0, 255) as u8))
+            Self(from_fn(|i| {
+                (self.0[i] as i16 + v[i / 8].0[i % 8]).clamp(0, 255) as u8
+            }))
         }
     }
 
@@ -1370,21 +1469,29 @@ mod imp {
         #[inline(always)]
         pub fn add_products(self, a: I16x8, ta: i16, b: I16x8, tb: i16) -> Self {
             let sum = |i: usize| a.0[i] as i32 * ta as i32 + b.0[i] as i32 * tb as i32;
-            Self(from_fn(|i| self.0[i] + sum(i)), from_fn(|i| self.1[i] + sum(i + 4)))
+            Self(
+                from_fn(|i| self.0[i] + sum(i)),
+                from_fn(|i| self.1[i] + sum(i + 4)),
+            )
         }
 
         /// `self + a * ma + b * mb`, lane by lane.
         #[inline(always)]
         pub fn add_lanes(self, a: I16x8, ma: I16x8, b: I16x8, mb: I16x8) -> Self {
             let sum = |i: usize| a.0[i] as i32 * ma.0[i] as i32 + b.0[i] as i32 * mb.0[i] as i32;
-            Self(from_fn(|i| self.0[i] + sum(i)), from_fn(|i| self.1[i] + sum(i + 4)))
+            Self(
+                from_fn(|i| self.0[i] + sum(i)),
+                from_fn(|i| self.1[i] + sum(i + 4)),
+            )
         }
 
         /// `self >> n`, saturated to 16 bits.
         #[inline(always)]
         pub fn shr_narrow(self, n: u32) -> I16x8 {
             let narrow = |v: i32| (v >> n).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            I16x8(from_fn(|i| narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })))
+            I16x8(from_fn(|i| {
+                narrow(if i < 4 { self.0[i] } else { self.1[i - 4] })
+            }))
         }
     }
 }

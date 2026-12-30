@@ -75,7 +75,11 @@ pub fn stripe<P: Pixel>(
     for (i, unit) in units.iter().enumerate() {
         let x = i * unit_size;
         // The last unit also takes what is left of the row.
-        let end = if i + 1 == units.len() { width } else { x + unit_size };
+        let end = if i + 1 == units.len() {
+            width
+        } else {
+            x + unit_size
+        };
         let w = end - x;
         let mut left_next = [[P::default(); BORDER]; 64];
         if i + 1 < units.len() {
@@ -87,7 +91,12 @@ pub fn stripe<P: Pixel>(
         if unit.kind == RESTORE_NONE {
             continue;
         }
-        for (r, to) in scratch.source.chunks_exact_mut(STRIDE).take(h + 2 * BORDER).enumerate() {
+        for (r, to) in scratch
+            .source
+            .chunks_exact_mut(STRIDE)
+            .take(h + 2 * BORDER)
+            .enumerate()
+        {
             // Two lines are kept on each side, and the outer one is repeated.
             let (from, inside) = if r < BORDER {
                 match lines.above {
@@ -117,7 +126,15 @@ pub fn stripe<P: Pixel>(
             }
         }
         if unit.kind == RESTORE_WIENER {
-            wiener(scratch, unit.wiener, w, h, bit_depth, &mut samples[x..], stride);
+            wiener(
+                scratch,
+                unit.wiener,
+                w,
+                h,
+                bit_depth,
+                &mut samples[x..],
+                stride,
+            );
         } else {
             self_guided(scratch, *unit, w, h, bit_depth, &mut samples[x..], stride);
         }
@@ -165,14 +182,19 @@ fn wiener_body<P: Pixel>(
     let limit = (1i32 << (bit_depth + 1 + FILTER_BITS - round0)) - 1;
     let (low, high) = (-offset as i16, (limit - offset) as i16);
     let start = I32x8::splat(1 << (round0 - 1));
-    let lines = source.chunks_exact(STRIDE).zip(rows.chunks_exact_mut(STRIDE));
+    let lines = source
+        .chunks_exact(STRIDE)
+        .zip(rows.chunks_exact_mut(STRIDE));
     for (line, out) in lines.take(h + 2 * BORDER) {
         for x in (0..w).step_by(8) {
             let pair = |k: usize| load(line, x + k).add(load(line, x + 2 * BORDER - k));
             let [t0, t1, t2, t3] = horizontal;
-            let sum = start
-                .add_products(pair(0), t0, pair(1), t1)
-                .add_products(pair(2), t2, load(line, x + BORDER), t3);
+            let sum = start.add_products(pair(0), t0, pair(1), t1).add_products(
+                pair(2),
+                t2,
+                load(line, x + BORDER),
+                t3,
+            );
             let v = sum.shr_narrow(round0).clamp(low, high);
             v.store((&mut out[x..x + 8]).try_into().expect("eight lanes"));
         }
@@ -186,7 +208,9 @@ fn wiener_body<P: Pixel>(
             let [t0, t1, t2, t3] = vertical;
             let sum = if bit_depth == 8 {
                 let pair = |k: usize| v(k).add(v(6 - k));
-                start.add_products(pair(0), t0, pair(1), t1).add_products(pair(2), t2, v(3), t3)
+                start
+                    .add_products(pair(0), t0, pair(1), t1)
+                    .add_products(pair(2), t2, v(3), t3)
             } else {
                 // Two values together can take more than 16 bits.
                 start
@@ -196,9 +220,9 @@ fn wiener_body<P: Pixel>(
                     .add_products(v(3), t3, v(3), 0)
             };
             let v = sum.shr_narrow(round1).clamp(0, max);
-            match out.first_chunk_mut::<8>() {
-                Some(out) => P::store(v, out),
-                None => {
+            match <&mut [P; 8]>::try_from(&mut *out) {
+                Ok(out) => P::store(v, out),
+                Err(_) => {
                     let mut last = [P::default(); 8];
                     P::store(v, &mut last);
                     out.copy_from_slice(&last[..out.len()]);
@@ -313,7 +337,11 @@ fn box_sums<const R: usize>(scratch: &mut Scratch, eps: u32, w: usize, h: usize,
             let mean = (sum + ((1 << up) >> 1)) >> up;
             let p = (square * n).saturating_sub(mean * mean);
             // At most 2^32, as the variance of samples is limited.
-            z[x] = (p.wrapping_mul(s).wrapping_add(1 << (SGRPROJ_MTABLE_BITS - 1)) >> SGRPROJ_MTABLE_BITS).min(255);
+            z[x] = (p
+                .wrapping_mul(s)
+                .wrapping_add(1 << (SGRPROJ_MTABLE_BITS - 1))
+                >> SGRPROJ_MTABLE_BITS)
+                .min(255);
             b[x] = sum;
         }
         let a = &mut a[y * STRIDE..][..cols];
@@ -328,7 +356,13 @@ fn box_sums<const R: usize>(scratch: &mut Scratch, eps: u32, w: usize, h: usize,
 /// The output of the box filter process for one pass.
 #[inline(always)]
 fn box_filter<const PASS: usize>(scratch: &mut Scratch, w: usize, h: usize) {
-    let Scratch { source, a, b, boxes, .. } = scratch;
+    let Scratch {
+        source,
+        a,
+        b,
+        boxes,
+        ..
+    } = scratch;
     for y in 0..h {
         let out = &mut boxes[PASS][y * STRIDE..][..w];
         let center = &source[(y + BORDER) * STRIDE + BORDER..][..w];
@@ -342,8 +376,10 @@ fn box_filter<const PASS: usize>(scratch: &mut Scratch, w: usize, h: usize) {
         if PASS == 1 {
             for (x, (out, &center)) in out.iter_mut().zip(center).enumerate() {
                 let cross = |v: [u32; 5]| 4 * v.iter().sum::<u32>();
-                let sum_a = cross([a[0][x + 1], a[1][x], a[1][x + 1], a[1][x + 2], a[2][x + 1]].map(u32::from))
-                    + 3 * (a[0][x] as u32 + a[0][x + 2] as u32 + a[2][x] as u32 + a[2][x + 2] as u32);
+                let sum_a = cross(
+                    [a[0][x + 1], a[1][x], a[1][x + 1], a[1][x + 2], a[2][x + 1]].map(u32::from),
+                ) + 3
+                    * (a[0][x] as u32 + a[0][x + 2] as u32 + a[2][x] as u32 + a[2][x + 2] as u32);
                 let sum_b = cross([b[0][x + 1], b[1][x], b[1][x + 1], b[1][x + 2], b[2][x + 1]])
                     + 3 * (b[0][x] + b[0][x + 2] + b[2][x] + b[2][x + 2]);
                 *out = finish(sum_a, sum_b, center, SHIFT + 5) as u16;
@@ -352,8 +388,12 @@ fn box_filter<const PASS: usize>(scratch: &mut Scratch, w: usize, h: usize) {
             // The rows above and below hold values, this one does not.
             for (x, (out, &center)) in out.iter_mut().zip(center).enumerate() {
                 let sum_a = 6 * (a[0][x + 1] as u32 + a[2][x + 1] as u32)
-                    + 5 * (a[0][x] as u32 + a[0][x + 2] as u32 + a[2][x] as u32 + a[2][x + 2] as u32);
-                let sum_b = 6 * (b[0][x + 1] + b[2][x + 1]) + 5 * (b[0][x] + b[0][x + 2] + b[2][x] + b[2][x + 2]);
+                    + 5 * (a[0][x] as u32
+                        + a[0][x + 2] as u32
+                        + a[2][x] as u32
+                        + a[2][x + 2] as u32);
+                let sum_b = 6 * (b[0][x + 1] + b[2][x + 1])
+                    + 5 * (b[0][x] + b[0][x + 2] + b[2][x] + b[2][x + 2]);
                 *out = finish(sum_a, sum_b, center, SHIFT + 5) as u16;
             }
         } else {
@@ -406,12 +446,22 @@ mod tests {
             let (round0, round1) = if depth == 12 { (5, 9) } else { (3, 11) };
             let taps = unit.wiener.map(|t| {
                 let t = t.map(i64::from);
-                [t[0], t[1], t[2], 128 - 2 * (t[0] + t[1] + t[2]), t[2], t[1], t[0]]
+                [
+                    t[0],
+                    t[1],
+                    t[2],
+                    128 - 2 * (t[0] + t[1] + t[2]),
+                    t[2],
+                    t[1],
+                    t[0],
+                ]
             });
             let offset = 1i64 << (depth + 7 - round0 - 1);
             let limit = (1i64 << (depth + 1 + 7 - round0)) - 1;
             let row = |r: i64| {
-                let sum = (0..7).map(|t| taps[1][t as usize] * self.at(x + t - 3, y + r - 3)).sum();
+                let sum = (0..7)
+                    .map(|t| taps[1][t as usize] * self.at(x + t - 3, y + r - 3))
+                    .sum();
                 round2(sum, round0).clamp(-offset, limit - offset)
             };
             round2((0..7).map(|t| taps[0][t as usize] * row(t)).sum(), round1)
@@ -432,7 +482,13 @@ mod tests {
                 }
                 let (rounded, d) = (round2(a, 2 * (depth - 8)), round2(b, depth - 8));
                 let z = round2((rounded * n - d * d).max(0) * s, 20);
-                let a2 = if z >= 255 { 256 } else if z == 0 { 1 } else { ((z << 8) + z / 2) / (z + 1) };
+                let a2 = if z >= 255 {
+                    256
+                } else if z == 0 {
+                    1
+                } else {
+                    ((z << 8) + z / 2) / (z + 1)
+                };
                 (a2, round2((256 - a2) * b * (((1 << 12) + n / 2) / n), 12))
             };
             let i = y - self.stripe.start.max(0);
@@ -440,9 +496,19 @@ mod tests {
             let (mut a, mut b) = (0, 0);
             for (dy, dx) in (0..9).map(|k| (k / 3 - 1, k % 3 - 1)) {
                 let weight = if pass == 0 {
-                    if (i + dy) & 1 == 0 { continue }
-                    if dx == 0 { 6 } else { 5 }
-                } else if dx == 0 || dy == 0 { 4 } else { 3 };
+                    if (i + dy) & 1 == 0 {
+                        continue;
+                    }
+                    if dx == 0 {
+                        6
+                    } else {
+                        5
+                    }
+                } else if dx == 0 || dy == 0 {
+                    4
+                } else {
+                    3
+                };
                 let (a2, b2) = ab(x + dx, y + dy);
                 (a, b) = (a + weight * a2, b + weight * b2);
             }
@@ -454,7 +520,11 @@ mod tests {
             let [w0, w1] = unit.xqd.map(i64::from);
             let u = self.at(x, y) << 4;
             let pass = |pass: usize| {
-                if SGR_PARAMS[set][pass * 2] == 0 { u } else { self.boxed(set, pass, x, y, depth) }
+                if SGR_PARAMS[set][pass * 2] == 0 {
+                    u
+                } else {
+                    self.boxed(set, pass, x, y, depth)
+                }
             };
             round2(w1 * u + w0 * pass(0) + (128 - w0 - w1) * pass(1), 11)
         }
@@ -469,18 +539,30 @@ mod tests {
             let max = (1i32 << depth) - 1;
             // At the top, in the middle, and at the bottom with one line or
             // none after it.
-            let (width, height) = ([70i64, 41, 97][case / 3 % 3], [40i64, 21, 26, 25][case / 9 % 4]);
+            let (width, height) = (
+                [70i64, 41, 97][case / 3 % 3],
+                [40i64, 21, 26, 25][case / 9 % 4],
+            );
             let stripe = if case % 2 == 0 { 9..25 } else { 0..12 };
             let noise = [3, 40, 2 * max][case / 5 % 3];
             let mut frame = || -> Vec<u16> {
                 let base = random(&mut seed) as i32 % (max + 1);
                 (0..width * height)
-                    .map(|_| (base + random(&mut seed) as i32 % (2 * noise) - noise).clamp(0, max) as u16)
+                    .map(|_| {
+                        (base + random(&mut seed) as i32 % (2 * noise) - noise).clamp(0, max) as u16
+                    })
                     .collect()
             };
             let (cdef, deblocked) = (frame(), frame());
-            let frame = Frame { cdef, deblocked, width, height, stripe: stripe.clone() };
-            let mut value = |low: i32, high: i32| (low + random(&mut seed) as i32 % (high - low + 1)) as i8;
+            let frame = Frame {
+                cdef,
+                deblocked,
+                width,
+                height,
+                stripe: stripe.clone(),
+            };
+            let mut value =
+                |low: i32, high: i32| (low + random(&mut seed) as i32 % (high - low + 1)) as i8;
             let units: Vec<Unit> = (0..width as usize / 32)
                 .map(|i| Unit {
                     kind: ((case + i) % 3) as u8,
@@ -492,14 +574,30 @@ mod tests {
                 })
                 .collect();
             let line = |y: i64| &frame.deblocked[(y * width) as usize..][..width as usize];
-            let above: Vec<&[u16]> = (stripe.start - 2..stripe.start).filter(|&y| y >= 0).map(line).collect();
+            let above: Vec<&[u16]> = (stripe.start - 2..stripe.start)
+                .filter(|&y| y >= 0)
+                .map(line)
+                .collect();
             let end = stripe.end.min(height);
             let below: Vec<&[u16]> = (end..(end + 2).min(height)).map(line).collect();
             let mut got = frame.cdef.clone();
             let start = (stripe.start * width) as usize;
             let h = (end - stripe.start) as usize;
-            let lines = Lines { above: &above, below: &below };
-            super::stripe(&mut got[start..], width as usize, width as usize, h, lines, &units, 32, depth, &mut scratch);
+            let lines = Lines {
+                above: &above,
+                below: &below,
+            };
+            super::stripe(
+                &mut got[start..],
+                width as usize,
+                width as usize,
+                h,
+                lines,
+                &units,
+                32,
+                depth,
+                &mut scratch,
+            );
             for (i, &got) in got.iter().enumerate() {
                 let (x, y) = (i as i64 % width, i as i64 / width);
                 let unit = &units[(x as usize / 32).min(units.len() - 1)];
@@ -509,7 +607,11 @@ mod tests {
                     RESTORE_SGRPROJ => frame.guided(unit, x, y, depth).clamp(0, max as i64),
                     _ => frame.cdef[i] as i64,
                 };
-                assert_eq!(got as i64, want, "case {case}, unit kind {} at {x},{y}", unit.kind);
+                assert_eq!(
+                    got as i64, want,
+                    "case {case}, unit kind {} at {x},{y}",
+                    unit.kind
+                );
             }
         }
     }

@@ -52,15 +52,35 @@ impl Edges {
     /// Collects the edges of a block (section 7.11.2). `top` is the row above
     /// it from the start of the plane, and `samples` starts with the first
     /// one of the block's row, `stride` apart from the next.
-    pub fn new<P: Pixel>(top: &[P], samples: &[P], stride: usize, at: Place, flags: u8, bit_depth: u32) -> Edges {
-        let Place { x, y, w, h, width, height } = at;
+    pub fn new<P: Pixel>(
+        top: &[P],
+        samples: &[P],
+        stride: usize,
+        at: Place,
+        flags: u8,
+        bit_depth: u32,
+    ) -> Edges {
+        let Place {
+            x,
+            y,
+            w,
+            h,
+            width,
+            height,
+        } = at;
         let (up, side) = (flags & EDGE_UP != 0, flags & EDGE_LEFT != 0);
-        let mut edges = Edges { above: [0; LENGTH], left: [0; LENGTH], flags };
+        let mut edges = Edges {
+            above: [0; LENGTH],
+            left: [0; LENGTH],
+            flags,
+        };
         let span = w + h;
         let value = |p: P| p.get() as u16;
         let above = &mut edges.above[START..][..span];
         if up {
-            let end = (x + if flags & EDGE_UP_RIGHT != 0 { 2 * w } else { w }).min(width).min(x + span);
+            let end = (x + if flags & EDGE_UP_RIGHT != 0 { 2 * w } else { w })
+                .min(width)
+                .min(x + span);
             for (to, &from) in above.iter_mut().zip(&top[x..end]) {
                 *to = value(from);
             }
@@ -72,7 +92,13 @@ impl Edges {
         }
         let left = &mut edges.left[START..][..span];
         if side {
-            let rows = (if flags & EDGE_DOWN_LEFT != 0 { 2 * h } else { h }).min(height - y).min(span);
+            let rows = (if flags & EDGE_DOWN_LEFT != 0 {
+                2 * h
+            } else {
+                h
+            })
+            .min(height - y)
+            .min(span);
             for (i, to) in left[..rows].iter_mut().enumerate() {
                 *to = value(samples[i * stride + x - 1]);
             }
@@ -175,7 +201,11 @@ fn predict_body<P: Pixel>(edges: &mut Edges, at: Place, mode: Mode, dst: &mut [P
                     let to_above = (l - corner).abs();
                     let to_corner = (a + l - 2 * corner).abs();
                     let other = if to_above <= to_corner { a } else { corner };
-                    let nearest = if to_left <= to_above && to_left <= to_corner { l } else { other };
+                    let nearest = if to_left <= to_above && to_left <= to_corner {
+                        l
+                    } else {
+                        other
+                    };
                     *d = P::put(nearest as i32);
                 }
             }
@@ -232,11 +262,22 @@ fn recursive<P: Pixel>(
         *to = from as i32;
     }
     for y in (0..h).step_by(2) {
-        let left = [edges.left[START + y] as i32, edges.left[START + y + 1] as i32];
+        let left = [
+            edges.left[START + y] as i32,
+            edges.left[START + y + 1] as i32,
+        ];
         let next_corner = left[1];
         let (mut l0, mut l1) = (left[0], left[1]);
         for x in (0..w).step_by(4) {
-            let p = [above[x], above[x + 1], above[x + 2], above[x + 3], above[x + 4], l0, l1];
+            let p = [
+                above[x],
+                above[x + 1],
+                above[x + 2],
+                above[x + 3],
+                above[x + 4],
+                l0,
+                l1,
+            ];
             let mut out = [0i32; 8];
             for (out, taps) in out.iter_mut().zip(&INTRA_FILTER_TAPS[filter]) {
                 let sum: i32 = taps.iter().zip(&p).map(|(t, p)| t * p).sum();
@@ -265,13 +306,25 @@ fn recursive<P: Pixel>(
 /// Directional intra prediction process (section 7.11.2.4).
 #[inline(always)]
 fn directional<P: Pixel>(edges: &mut Edges, at: Place, mode: Mode, dst: &mut [P], stride: usize) {
-    let Place { x, y, w, h, width, height } = at;
+    let Place {
+        x,
+        y,
+        w,
+        h,
+        width,
+        height,
+    } = at;
     let angle = mode.angle;
     let (mut twice_above, mut twice_left) = (false, false);
     if mode.edge_filter && angle != 90 && angle != 180 {
         if angle > 90 && angle < 180 && w + h >= 24 {
             // Filter corner process (section 7.11.2.7).
-            let [corner, a, l] = [edges.above[START - 1], edges.above[START], edges.left[START]].map(u32::from);
+            let [corner, a, l] = [
+                edges.above[START - 1],
+                edges.above[START],
+                edges.left[START],
+            ]
+            .map(u32::from);
             let corner = ((l * 5 + corner * 6 + a * 5 + 8) >> 4) as u16;
             edges.above[START - 1] = corner;
             edges.left[START - 1] = corner;
@@ -288,11 +341,19 @@ fn directional<P: Pixel>(edges: &mut Edges, at: Place, mode: Mode, dst: &mut [P]
         }
         twice_above = use_upsample(w + h, mode.smooth, (angle - 90).abs());
         if twice_above {
-            upsample(&mut edges.above, w + if angle < 90 { h } else { 0 }, mode.bit_depth);
+            upsample(
+                &mut edges.above,
+                w + if angle < 90 { h } else { 0 },
+                mode.bit_depth,
+            );
         }
         twice_left = use_upsample(w + h, mode.smooth, (angle - 180).abs());
         if twice_left {
-            upsample(&mut edges.left, h + if angle > 180 { w } else { 0 }, mode.bit_depth);
+            upsample(
+                &mut edges.left,
+                h + if angle > 180 { w } else { 0 },
+                mode.bit_depth,
+            );
         }
     }
     let step = |angle: i32| DR_INTRA_DERIVATIVE[angle as usize];
@@ -309,11 +370,27 @@ fn directional<P: Pixel>(edges: &mut Edges, at: Place, mode: Mode, dst: &mut [P]
                 row[..w].fill(P::put(l as i32));
             }
         }
-        ..90 => along(&mut edges.above, w, h, step(angle), twice_above, dst, stride),
+        ..=89 => along(
+            &mut edges.above,
+            w,
+            h,
+            step(angle),
+            twice_above,
+            dst,
+            stride,
+        ),
         181.. => {
             // The same with rows and columns exchanged.
             let mut turned = [P::default(); 64 * 64];
-            along(&mut edges.left, h, w, step(270 - angle), twice_left, &mut turned, 64);
+            along(
+                &mut edges.left,
+                h,
+                w,
+                step(270 - angle),
+                twice_left,
+                &mut turned,
+                64,
+            );
             transpose(&turned, dst, stride, w, h);
         }
         _ => {
@@ -329,7 +406,8 @@ fn directional<P: Pixel>(edges: &mut Edges, at: Place, mode: Mode, dst: &mut [P]
                     let position = i * 64 - (j as i32 + 1) * dy;
                     let base = (position >> (6 - ups_l)) + START as i32;
                     let part = ((position << ups_l) >> 1) & 31;
-                    let [a, b] = [edges.left[base as usize], edges.left[base as usize + 1]].map(i32::from);
+                    let [a, b] =
+                        [edges.left[base as usize], edges.left[base as usize + 1]].map(i32::from);
                     *d = P::put((a * (32 - part) + b * part + 16) >> 5);
                 }
                 if split == w {
@@ -348,7 +426,8 @@ fn directional<P: Pixel>(edges: &mut Edges, at: Place, mode: Mode, dst: &mut [P]
 /// every other pair if it is upsampled.
 #[inline(always)]
 fn blend<P: Pixel>(edge: &[u16], twice: bool, part: u32, out: &mut [P]) {
-    let mix = |a: u16, b: u16| P::put(((a as u32 * (32 - part) + b as u32 * part + 16) >> 5) as i32);
+    let mix =
+        |a: u16, b: u16| P::put(((a as u32 * (32 - part) + b as u32 * part + 16) >> 5) as i32);
     if twice {
         for (d, pair) in out.iter_mut().zip(edge.chunks_exact(2)) {
             *d = mix(pair[0], pair[1]);
@@ -399,7 +478,10 @@ fn transpose<P: Pixel>(from: &[P; 64 * 64], dst: &mut [P], stride: usize, w: usi
         }
         return;
     }
-    for (i, j) in (0..h).step_by(8).flat_map(|i| (0..w).step_by(8).map(move |j| (i, j))) {
+    for (i, j) in (0..h)
+        .step_by(8)
+        .flat_map(|i| (0..w).step_by(8).map(move |j| (i, j)))
+    {
         let mut tile: [I16x8; 8] = std::array::from_fn(|k| {
             let at = (j + k) * 64 + i;
             P::load(from[at..at + 8].try_into().expect("eight samples"))
@@ -416,7 +498,11 @@ fn transpose<P: Pixel>(from: &[P; 64 * 64], dst: &mut [P], stride: usize, w: usi
 /// sum of width and height and the distance to a right angle.
 fn filter_strength(size: usize, smooth: bool, d: i32) -> usize {
     let above = |limits: &[(i32, usize)]| {
-        limits.iter().rev().find(|(limit, _)| d >= *limit).map_or(0, |&(_, strength)| strength)
+        limits
+            .iter()
+            .rev()
+            .find(|(limit, _)| d >= *limit)
+            .map_or(0, |&(_, strength)| strength)
     };
     match (smooth, size) {
         (false, ..=8) => above(&[(56, 1)]),
@@ -488,6 +574,7 @@ with_avx2! {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn cfl_body<P: Pixel>(
     luma: &[P],
@@ -513,7 +600,11 @@ fn cfl_body<P: Pixel>(
         match (subx, suby) {
             (1, 1) => {
                 let next = &luma[(2 * y + 1) * luma_stride..];
-                for ((o, a), b) in out[..seen_w].iter_mut().zip(row.chunks_exact(2)).zip(next.chunks_exact(2)) {
+                for ((o, a), b) in out[..seen_w]
+                    .iter_mut()
+                    .zip(row.chunks_exact(2))
+                    .zip(next.chunks_exact(2))
+                {
                     *o = ((a[0].get() + a[1].get() + b[0].get() + b[1].get()) << shift) as i16;
                 }
             }
@@ -567,17 +658,25 @@ mod tests {
         let (width, height) = (160usize, 160usize);
         for case in 0..30_000 {
             let bit_depth = [8, 10, 12][case % 3];
-            let (log2_w, log2_h) = (2 + random(&mut seed) as usize % 5, 2 + random(&mut seed) as usize % 5);
+            let (log2_w, log2_h) = (
+                2 + random(&mut seed) as usize % 5,
+                2 + random(&mut seed) as usize % 5,
+            );
             if log2_w.abs_diff(log2_h) > 2 {
                 continue;
             }
             let (w, h) = (1usize << log2_w, 1usize << log2_h);
-            let (x, y) = (random(&mut seed) as usize % (160 / w) * w, random(&mut seed) as usize % (160 / h) * h);
+            let (x, y) = (
+                random(&mut seed) as usize % (160 / w) * w,
+                random(&mut seed) as usize % (160 / h) * h,
+            );
             let base = random(&mut seed) as i32 % (1 << bit_depth);
             let noise = [2, 30, 2 << bit_depth][case / 3 % 3];
             let max = (1 << bit_depth) - 1;
             let plane: Vec<u16> = (0..width * height)
-                .map(|_| (base + random(&mut seed) as i32 % (2 * noise) - noise).clamp(0, max) as u16)
+                .map(|_| {
+                    (base + random(&mut seed) as i32 % (2 * noise) - noise).clamp(0, max) as u16
+                })
                 .collect();
             let bit = |seed: &mut u32| random(seed) & 1 != 0;
             let flags = [
@@ -590,18 +689,49 @@ mod tests {
             .sum::<u8>();
             let mode = random(&mut seed) as usize % INTRA_MODES;
             let delta = random(&mut seed) as i32 % 7 - 3;
-            let filter = (w.max(h) <= 32 && random(&mut seed) % 8 == 0).then(|| random(&mut seed) as usize % 5);
+            let filter = (w.max(h) <= 32 && random(&mut seed) % 8 == 0)
+                .then(|| random(&mut seed) as usize % 5);
             let (edge_filter, smooth) = (random(&mut seed) % 4 != 0, bit(&mut seed));
             let mut want = [plane.clone(), vec![], vec![]];
             predict::predict_intra(
-                &mut want, 0, x, y, flags & EDGE_LEFT != 0, flags & EDGE_UP != 0,
-                flags & EDGE_UP_RIGHT != 0, flags & EDGE_DOWN_LEFT != 0, mode, log2_w, log2_h,
-                bit_depth as u8, false, false, width / 4, height / 4, width, delta, 0,
-                filter.is_some(), filter.unwrap_or(0), edge_filter, smooth as u8,
+                &mut want,
+                0,
+                x,
+                y,
+                flags & EDGE_LEFT != 0,
+                flags & EDGE_UP != 0,
+                flags & EDGE_UP_RIGHT != 0,
+                flags & EDGE_DOWN_LEFT != 0,
+                mode,
+                log2_w,
+                log2_h,
+                bit_depth as u8,
+                false,
+                false,
+                width / 4,
+                height / 4,
+                width,
+                delta,
+                0,
+                filter.is_some(),
+                filter.unwrap_or(0),
+                edge_filter,
+                smooth as u8,
             )
             .unwrap();
-            let at = Place { x, y, w, h, width, height };
-            let top = if y > 0 { &plane[(y - 1) * width..][..width] } else { &[] };
+            let at = Place {
+                x,
+                y,
+                w,
+                h,
+                width,
+                height,
+            };
+            let top = if y > 0 {
+                &plane[(y - 1) * width..][..width]
+            } else {
+                &[]
+            };
             let mut edges = Edges::new(top, &plane[y * width..], width, at, flags, bit_depth);
             let mut got = plane.clone();
             let mode = Mode {
@@ -613,7 +743,12 @@ mod tests {
                 bit_depth,
             };
             predict(&mut edges, at, mode, &mut got[y * width + x..], width);
-            assert!(got == want[0], "case {case}: {w}x{h} mode {} angle {} filter {filter:?}", mode.mode, mode.angle);
+            assert!(
+                got == want[0],
+                "case {case}: {w}x{h} mode {} angle {} filter {filter:?}",
+                mode.mode,
+                mode.angle
+            );
         }
     }
 
@@ -629,7 +764,9 @@ mod tests {
                 continue;
             }
             let samples = |seed: &mut u32| -> Vec<u16> {
-                (0..64 * 64).map(|_| (random(seed) & ((1 << bit_depth) - 1)) as u16).collect()
+                (0..64 * 64)
+                    .map(|_| (random(seed) & ((1 << bit_depth) - 1)) as u16)
+                    .collect()
             };
             let mut want = [samples(&mut seed), samples(&mut seed), vec![]];
             let mut got = want[1].clone();
@@ -639,11 +776,33 @@ mod tests {
             let luma_size = [seen(subx, w, &mut seed), seen(suby, h, &mut seed)];
             let alpha = random(&mut seed) as i32 % 33 - 16;
             predict::predict_chroma_from_luma(
-                &mut want, 1, 0, 0, size, alpha, 0, luma_size[0], luma_size[1], bit_depth as u8,
-                subx == 1, suby == 1, 64, 64,
+                &mut want,
+                1,
+                0,
+                0,
+                size,
+                alpha,
+                0,
+                luma_size[0],
+                luma_size[1],
+                bit_depth as u8,
+                subx == 1,
+                suby == 1,
+                64,
+                64,
             )
             .unwrap();
-            chroma_from_luma(&want[0], 64, luma_size, [subx, suby], [w, h], alpha, bit_depth, &mut got, 64);
+            chroma_from_luma(
+                &want[0],
+                64,
+                luma_size,
+                [subx, suby],
+                [w, h],
+                alpha,
+                bit_depth,
+                &mut got,
+                64,
+            );
             assert!(got == want[1], "case {case}: {w}x{h}");
         }
     }
