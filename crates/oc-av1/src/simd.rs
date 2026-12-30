@@ -86,6 +86,12 @@ pub trait Lane: Copy + Default {
     }
 }
 
+/// Allocates an array without a copy of it on the stack.
+pub fn zeros<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
+    let values = vec![T::default(); N].into_boxed_slice();
+    values.try_into().ok().expect("N values")
+}
+
 /// Both halves of sixteen values.
 #[inline(always)]
 pub fn halves<T>(s: &[T; 16]) -> [&[T; 8]; 2] {

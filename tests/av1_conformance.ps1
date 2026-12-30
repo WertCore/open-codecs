@@ -33,13 +33,15 @@ if ($Fetch) {
   }
 }
 
+if (-not (Test-Path $dir)) { Write-Output ('SKIP vectors not found in {0} (-Fetch downloads them)' -f $dir); exit 0 }
+
 $work = Join-Path $root '.scratch\av1conf'
 $null = New-Item -ItemType Directory -Force $work
 $obu = Join-Path $work 'in.obu'; $ours = Join-Path $work 'ours.yuv'; $ref = Join-Path $work 'ref.yuv'
 $pass = 0; $fail = 0; $skip = 0
 foreach ($name in $names) {
   $path = Join-Path $dir $name
-  if (-not (Test-Path $path)) { $skip++; continue }
+  if (-not (Test-Path $path)) { $skip++; Write-Output "MISSING $name"; continue }
   Remove-Item $obu, $ours, $ref -ErrorAction SilentlyContinue
   & $ff -nostdin -v error -y -i $path -c copy -f obu $obu
   # Frames of a stream that changes size must keep their own size.
@@ -51,4 +53,5 @@ foreach ($name in $names) {
 }
 Remove-Item $obu, $ours, $ref -ErrorAction SilentlyContinue
 Write-Output ('{0} passed, {1} failed, {2} not found under {3}' -f $pass, $fail, $skip, $dir)
-if ($fail -gt 0) { exit 1 }
+# A run that leaves out vectors must not look like one that passed.
+if ($fail -gt 0 -or $skip -gt 0) { exit 1 }

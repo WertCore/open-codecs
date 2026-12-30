@@ -11,6 +11,7 @@
 //! by default; without it they are rejected by name and only HEVC is linked.
 
 use std::fmt;
+use std::io::Cursor;
 
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
@@ -24,6 +25,8 @@ mod brotli;
 mod icc;
 mod mini;
 mod sequence;
+
+pub use sequence::is_sequence;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -143,7 +146,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     match File::parse(data).and_then(|file| file.decode_primary()) {
         Ok(image) => Ok(image),
         Err(error) => {
-            if sequence::is_sequence(data) {
+            if is_sequence(Cursor::new(data)) {
                 let mut frames = decode_sequence(data)?;
                 if frames.is_empty() {
                     err("HEIF sequence has no frames")
@@ -176,7 +179,7 @@ pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
     match File::parse(data).and_then(|file| file.primary_size()) {
         Ok(size) => Ok(size),
         Err(error) => {
-            if sequence::is_sequence(data) {
+            if is_sequence(Cursor::new(data)) {
                 let seq = sequence::parse(data)?;
                 let track = visual_track(&seq)
                     .ok_or_else(|| Error("HEIF sequence has no image track".into()))?;

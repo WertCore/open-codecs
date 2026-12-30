@@ -6,8 +6,8 @@
 # argument.
 #
 # Every stream must decode to exactly the bytes of FFmpeg's decode. The only
-# exceptions are the two below, for which FFmpeg produces no pictures: ours
-# decodes them, and the pictures match the MD5s in the streams.
+# exceptions are the two below, for which FFmpeg produces no pictures: every
+# picture of ours must match an MD5 in the stream instead (ocdecode --verify).
 param([string]$dir = '')
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -28,12 +28,14 @@ $streams = Get-ChildItem -Path $dir -File | Where-Object { $_.Extension -in '.bi
 foreach ($stream in $streams) {
   $ours = Join-Path $tmp 'ours.yuv'; $ref = Join-Path $tmp 'ref.yuv'
   Remove-Item -Force -ErrorAction SilentlyContinue $ours, $ref
-  $text = (& $dec $stream.FullName $ours 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+  $options = @()
+  if ($noOracle -contains $stream.Name) { $options = @('--verify') }
+  $text = (& $dec $stream.FullName $ours @options 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
   $code = $LASTEXITCODE
   $detail = ''
   if ($noOracle -contains $stream.Name) {
-    $ok = $code -eq 0
-    $detail = 'no reference decode'
+    $ok = $code -eq 0 -and $text -match 'pictures match an MD5 in the stream'
+    $detail = if ($ok) { 'against the MD5s in the stream' } else { $text }
   } elseif ($code -ne 0) {
     $ok = $false; $detail = $text
   } else {

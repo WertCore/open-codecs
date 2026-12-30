@@ -6,7 +6,7 @@
 //! unit's part of the stripe is all the memory it takes.
 
 use crate::constants::*;
-use crate::simd::{with_avx2, I16x8, I32x8, Pixel};
+use crate::simd::{with_avx2, zeros, I16x8, I32x8, Pixel};
 
 /// Parameters of a restoration unit.
 #[derive(Clone, Copy, Default)]
@@ -39,11 +39,11 @@ pub struct Scratch {
 impl Default for Scratch {
     fn default() -> Self {
         Scratch {
-            source: Box::new([0; STRIDE * ROWS]),
-            rows: Box::new([0; STRIDE * ROWS]),
-            a: Box::new([0; STRIDE * ROWS]),
-            b: Box::new([0; STRIDE * ROWS]),
-            boxes: [Box::new([0; STRIDE * 64]), Box::new([0; STRIDE * 64])],
+            source: zeros(),
+            rows: zeros(),
+            a: zeros(),
+            b: zeros(),
+            boxes: [zeros(), zeros()],
         }
     }
 }
