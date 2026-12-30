@@ -6,16 +6,22 @@
 const COSPI8_SQRT2_MINUS_1: i32 = 20091;
 const SINPI8_SQRT2: i32 = 35468;
 
+/// `x` times a constant in 16.16 fixed point. Values of a valid stream leave
+/// room for this. Damaged ones may wrap around, and samples are clipped later.
+fn scaled(x: i32, by: i32) -> i32 {
+    x.wrapping_mul(by) >> 16
+}
+
 /// 1-D inverse DCT pass on one column (spec section 14.4 first pass):
 /// inputs are the four coefficients in column order.
 fn idct_col(x0: i32, x1: i32, x2: i32, x3: i32) -> [i32; 4] {
     let a1 = x0 + x2;
     let b1 = x0 - x2;
-    let temp1 = (x1 * SINPI8_SQRT2) >> 16;
-    let temp2 = x3 + ((x3 * COSPI8_SQRT2_MINUS_1) >> 16);
+    let temp1 = scaled(x1, SINPI8_SQRT2);
+    let temp2 = x3 + scaled(x3, COSPI8_SQRT2_MINUS_1);
     let c1 = temp1 - temp2;
-    let temp1 = x1 + ((x1 * COSPI8_SQRT2_MINUS_1) >> 16);
-    let temp2 = (x3 * SINPI8_SQRT2) >> 16;
+    let temp1 = x1 + scaled(x1, COSPI8_SQRT2_MINUS_1);
+    let temp2 = scaled(x3, SINPI8_SQRT2);
     let d1 = temp1 + temp2;
     [a1 + d1, b1 + c1, b1 - c1, a1 - d1]
 }
@@ -25,11 +31,11 @@ fn idct_col(x0: i32, x1: i32, x2: i32, x3: i32) -> [i32; 4] {
 fn idct_row(x0: i32, x1: i32, x2: i32, x3: i32) -> [i32; 4] {
     let a1 = x0 + x2;
     let b1 = x0 - x2;
-    let temp1 = (x1 * SINPI8_SQRT2) >> 16;
-    let temp2 = x3 + ((x3 * COSPI8_SQRT2_MINUS_1) >> 16);
+    let temp1 = scaled(x1, SINPI8_SQRT2);
+    let temp2 = x3 + scaled(x3, COSPI8_SQRT2_MINUS_1);
     let c1 = temp1 - temp2;
-    let temp1 = x1 + ((x1 * COSPI8_SQRT2_MINUS_1) >> 16);
-    let temp2 = (x3 * SINPI8_SQRT2) >> 16;
+    let temp1 = x1 + scaled(x1, COSPI8_SQRT2_MINUS_1);
+    let temp2 = scaled(x3, SINPI8_SQRT2);
     let d1 = temp1 + temp2;
     [
         (a1 + d1 + 4) >> 3,

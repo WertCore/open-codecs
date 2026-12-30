@@ -153,10 +153,16 @@ impl DecoderState {
         let (width, height) = if key {
             self.width = wtag;
             self.height = htag;
+            // The old ones may have another size, and nothing may use them if
+            // this frame turns out to be damaged.
+            self.refs = Default::default();
             (wtag, htag)
         } else {
             if self.width == 0 {
                 return Err(Error::Invalid("inter frame before keyframe"));
+            }
+            if self.refs[REF_LAST..=REF_ALTREF].iter().any(Option::is_none) {
+                return Err(Error::Invalid("missing reference frame"));
             }
             (self.width, self.height)
         };
