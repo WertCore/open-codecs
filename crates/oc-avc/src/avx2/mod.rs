@@ -5,6 +5,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+pub(crate) mod deblock;
 pub mod inter;
 
 const UNKNOWN: u8 = 0;

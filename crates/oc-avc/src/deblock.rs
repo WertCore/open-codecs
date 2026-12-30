@@ -8,6 +8,8 @@
 //! segments at a time, edges inside a partition are not looked at, and the
 //! kernels stop after the sample test if no line passes it.
 
+#[cfg(target_arch = "x86_64")]
+use crate::avx2;
 use crate::frame::PictureDecoder;
 #[cfg(test)]
 use crate::mbinfo::quad_of;
@@ -352,11 +354,11 @@ fn strengths(
 
 /// How to filter an edge of four segments, for luma or for Cb and Cr.
 #[derive(Clone, Copy, Debug)]
-struct Filter<const N: usize> {
-    alpha: [u8; N],
-    beta: [u8; N],
+pub(crate) struct Filter<const N: usize> {
+    pub alpha: [u8; N],
+    pub beta: [u8; N],
     /// t'C0 per segment, or -1 where bS is 0. Not used if bS is 4.
-    tc0: [[i8; 4]; N],
+    pub tc0: [[i8; 4]; N],
 }
 
 /// Tables 8-16 and 8-17 for the offsets of a slice and the quantisers on
@@ -423,6 +425,25 @@ impl Thresholds {
 /// from top to bottom, each only after the row below it is reconstructed,
 /// because intra prediction of that row reads unfiltered samples.
 pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::available() {
+        /// # Safety
+        /// The CPU has the features.
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        unsafe fn with_avx2(cur: &mut PictureDecoder, my: usize) {
+            deblock_row_as::<true>(cur, my)
+        }
+        // SAFETY: `available` says so.
+        return unsafe { with_avx2(cur, my) };
+    }
+    deblock_row_as::<false>(cur, my)
+}
+
+/// [`deblock_row`], with the kernels for `AVX2` or the ones every CPU of the
+/// target can run. Compiled into both, so that the search for edges can use
+/// the same instructions as the kernels.
+#[inline(always)]
+fn deblock_row_as<const AVX2: bool>(cur: &mut PictureDecoder, my: usize) {
     let w = cur.width_mbs;
     let chroma = cur.chroma_format_idc == 1;
     let row = &cur.mb_infos[my * w..][..w];
@@ -499,9 +520,9 @@ pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
                 let strong = e == 0 && strong[d];
                 let at = y_row + mx * 16;
                 if d == 0 {
-                    luma_edge::<true>(y, at + 4 * e as usize, ys, &filter, strong);
+                    luma_edge::<true, AVX2>(y, at + 4 * e as usize, ys, &filter, strong);
                 } else {
-                    luma_edge::<false>(y, at + 4 * e as usize * ys, ys, &filter, strong);
+                    luma_edge::<false, AVX2>(y, at + 4 * e as usize * ys, ys, &filter, strong);
                 }
             }
         }
@@ -533,9 +554,15 @@ pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
                 let strong = e == 0 && strong[d];
                 let at = c_row + mx * 8;
                 if d == 0 {
-                    chroma_edge::<true>([cb, cr], at + 2 * e as usize, cs, &filter, strong);
+                    chroma_edge::<true, AVX2>([cb, cr], at + 2 * e as usize, cs, &filter, strong);
                 } else {
-                    chroma_edge::<false>([cb, cr], at + 2 * e as usize * cs, cs, &filter, strong);
+                    chroma_edge::<false, AVX2>(
+                        [cb, cr],
+                        at + 2 * e as usize * cs,
+                        cs,
+                        &filter,
+                        strong,
+                    );
                 }
             }
         }
@@ -545,7 +572,7 @@ pub fn deblock_row(cur: &mut PictureDecoder, my: usize) {
 /// Filter 16 lines across the luma edge before sample `at`: a vertical edge
 /// (between columns) if `V`, else a horizontal one.
 #[inline]
-fn luma_edge<const V: bool>(
+fn luma_edge<const V: bool, const AVX2: bool>(
     data: &mut [u8],
     at: usize,
     stride: usize,
@@ -560,6 +587,15 @@ fn luma_edge<const V: bool>(
             (4 * stride, 3 * stride + 16)
         };
         assert!(before <= at && at + after <= data.len());
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 && (!V || at + 15 * stride + 12 <= data.len()) {
+            // SAFETY: the kernel changes only the samples checked above. It
+            // also reads the 12 after the edge, checked just now. `AVX2` is
+            // only set if the CPU has it.
+            return unsafe {
+                avx2::deblock::luma::<V>(data.as_mut_ptr().add(at), stride, f, strong)
+            };
+        }
         // SAFETY: the kernel changes and reads only the 16 lines of 8
         // samples checked above. SSE2 and NEON are baseline features.
         unsafe { simd::luma::<V>(data.as_mut_ptr().add(at), stride, f, strong) }
@@ -570,7 +606,7 @@ fn luma_edge<const V: bool>(
 
 /// The same for the 8 lines of an edge in both chroma planes.
 #[inline]
-fn chroma_edge<const V: bool>(
+fn chroma_edge<const V: bool, const AVX2: bool>(
     [cb, cr]: [&mut [u8]; 2],
     at: usize,
     stride: usize,
@@ -585,6 +621,14 @@ fn chroma_edge<const V: bool>(
             (2 * stride, stride + 8)
         };
         assert!(before <= at && at + after <= cb.len().min(cr.len()));
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 && (!V || at + 7 * stride + 14 <= cb.len().min(cr.len())) {
+            // SAFETY: as for luma, but with 14 samples after the edge.
+            return unsafe {
+                let (cb, cr) = (cb.as_mut_ptr().add(at), cr.as_mut_ptr().add(at));
+                avx2::deblock::chroma::<V>(cb, cr, stride, f, strong)
+            };
+        }
         // SAFETY: the kernel changes and reads only the 8 lines of 8 (V) or
         // 4 samples checked above. SSE2 and NEON are baseline features.
         unsafe {
@@ -1580,7 +1624,9 @@ mod tests {
     /// A step of random height at sample 8 of 16 in both directions plus
     /// small noise, so that every branch is taken.
     fn step_block(r: &mut impl FnMut() -> u32, vertical: bool, stride: usize) -> Vec<u8> {
-        let step = r() as i32 % 64 - 32;
+        // Now and then so large that differences leave 8 bits.
+        let height = if r() % 8 == 0 { 255 } else { 32 };
+        let step = r() as i32 % (2 * height) - height;
         let base = [0, 40 + r() as i32 % 170, 255][r() as usize % 3];
         let spread = 1 + r() as i32 % 24;
         (0..16 * stride)
@@ -1592,8 +1638,18 @@ mod tests {
             .collect()
     }
 
-    fn check_edges<const V: bool>() {
-        let stride = 16;
+    /// Whether the kernels for AVX2 can be tested.
+    fn has_avx2() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return avx2::tested("deblocking");
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    fn check_edges<const V: bool, const AVX2: bool>() {
+        // Room for 16 samples after the edge, which AVX2 needs to be used
+        // for vertical edges.
+        let stride = 32;
         let at = if V { 8 } else { 8 * stride };
         for seed in 1..6000u32 {
             let mut r = rng(seed);
@@ -1614,7 +1670,7 @@ mod tests {
                 beta: [f.1],
                 tc0: [f.2],
             };
-            luma_edge::<V>(&mut a, at, stride, &one, strong);
+            luma_edge::<V, AVX2>(&mut a, at, stride, &one, strong);
             luma_edge_scalar::<V>(&mut b, at, stride, &one, strong);
             assert_eq!(a, b, "luma, seed {seed} strong {strong}");
 
@@ -1626,7 +1682,7 @@ mod tests {
             };
             let (mut a, mut b) = ([src.clone(), other.clone()], [src, other]);
             let [cb, cr] = &mut a;
-            chroma_edge::<V>([cb, cr], at, stride, &two, strong);
+            chroma_edge::<V, AVX2>([cb, cr], at, stride, &two, strong);
             for (c, plane) in b.iter_mut().enumerate() {
                 chroma_edge_scalar::<V>(plane, at, stride, c, &two, strong);
             }
@@ -1636,11 +1692,17 @@ mod tests {
 
     #[test]
     fn simd_vertical_edges_match_scalar() {
-        check_edges::<true>();
+        check_edges::<true, false>();
+        if has_avx2() {
+            check_edges::<true, true>();
+        }
     }
 
     #[test]
     fn simd_horizontal_edges_match_scalar() {
-        check_edges::<false>();
+        check_edges::<false, false>();
+        if has_avx2() {
+            check_edges::<false, true>();
+        }
     }
 }
