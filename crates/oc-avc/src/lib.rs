@@ -18,13 +18,15 @@
 //! named `Unsupported` errors; nothing unimplemented is silently
 //! misdecoded.
 //!
-//! Safe Rust is the default. `unsafe` code is confined to two places. One
-//! is the SIMD kernels (NEON on aarch64, SSE2 on x86_64: baseline features
-//! of each target, so no runtime detection is needed): each kernel's caller
-//! checks the memory it may touch, and unit tests require every kernel to
-//! match its scalar reference. The other is [`shared`], where a frame is
-//! split between the thread that decodes it and those that predict from its
-//! finished rows.
+//! Safe Rust is the default. `unsafe` code is confined to three places. One
+//! is the SIMD kernels, NEON on aarch64 and SSE2 on x86_64, which are
+//! baseline features of these targets, and AVX2 where the CPU has it: each
+//! kernel's caller checks the memory it may touch, and unit tests require
+//! every kernel to match its scalar reference. Functions that are compiled a
+//! second time for AVX2 are called through the same check of the CPU. The
+//! second is a CABAC bin on x86_64, whose conditional moves are written out.
+//! The third is [`shared`], where a frame is split between the thread that
+//! decodes it and those that predict from its finished rows.
 
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]

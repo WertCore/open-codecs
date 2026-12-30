@@ -252,6 +252,11 @@ in the specification, to the views of `view.rs`, whose accesses are unchecked
 after one check of the whole rectangle and are all verified in builds with
 debug assertions, and to `picture.rs` and `grid.rs`, through which threads share
 the parts of a frame that are finished.
+In `oc-avc`, it is limited to vector instructions (NEON, SSE2 and AVX2 behind a
+runtime check), whose kernels unit tests compare with the equations of the
+standard and whose callers check the memory they touch, to calls of functions
+compiled for AVX2, to the few conditional moves of a CABAC bin on x86_64, and
+to `shared.rs`, which splits a frame between its writer and its readers.
 
 ## Architecture
 
@@ -745,8 +750,49 @@ level. The signalled level is not enforced, because mislabelled streams
 are common and a crafted one can claim any level. A 176-byte stream that
 made the decoder commit 5 GB is now refused.
 
-The x86_64 kernels use SSE2 and were tested under Rosetta. There, on one
+The x86_64 kernels used SSE2 then and were tested under Rosetta. There, on one
 thread, this work took 31 to 68 % of the cycles off, depending on the clip.
+
+**H.264 on x86_64: AVX2 where there is AVX2.** With SSE2 alone a reviewer's
+machine took 1.69 s for a 60 frame 1080p clip that FFmpeg decodes in 1.05 s.
+Two things were behind that:
+
+* `ocavcdecode` kept every frame, made a second copy of all of them and wrote
+  that to a file, where `ffmpeg -f null -` drops them. With 90 frames of
+  1080p on the M2, eight threads decode for 0.09 s, but the program ran for at
+  least 0.28 s and took 680 MB. It now writes frames as they come, with 67 MB
+  at the peak, and without an output file it only decodes.
+* There were only the kernels for SSE2, which make 8 columns of a row at a
+  time. With AVX2 they now make 16 columns of two rows, for luma and for both
+  chroma planes. Weighted prediction and the deblocking filter have AVX2
+  kernels as well. CABAC and CAVLC residuals, intra prediction and the search
+  for edges are compiled a second time for AVX2, BMI2 and LZCNT.
+
+The CPU is asked once and the answer kept, so choosing costs a load and a
+comparison per block, or per macroblock for what is compiled twice.
+`ocavcdecode --no-avx2` turns it off.
+
+For every x86_64 CPU, renormalisation no longer waits for the CABAC bin: both
+outcomes are shifted while it is worked out. On the M2, which counts zeros in
+one cycle instead of three, that was slower, so aarch64 keeps the other form.
+The centre half sample is made with 16-bit sums on all targets.
+
+How much faster this is on a CPU with AVX2 has not been measured. Rosetta can
+run AVX2 (`ROSETTA_ADVERTISE_AVX=1`), which is how the kernels were tested, but
+it is slower with it than without: it has only the 16 byte registers of the
+M2 to run it on. What can be said is what a model of the CPU makes of the
+inner loops, with all data in the first cache and no branch predicted wrong.
+Cycles for one block by `llvm-mca` 21, SSE2 → AVX2:
+
+| Block | Alder Lake | Skylake |
+|---|---|---|
+| luma 16x16, half sample between columns | 269 → 69 | 387 → 80 |
+| luma 16x16, half sample between rows | 230 → 58 | 262 → 67 |
+| luma 16x16, centre sample | 1033 → 140 | 1429 → 138 |
+| chroma 8x8 in both planes | 82 → 28 | 86 → 36 |
+
+In a profile of the SSE2 build under Rosetta, interpolation is 8 % of the
+samples at a high bitrate and 39 % at a low one.
 
 **Chroma block order is taken literally from 7.3.8.9.** In a 4:2:2 stream
 both halves of Cb are coded before the first half of Cr, and prediction and
@@ -764,8 +810,16 @@ and keeps RPS entries that only later pictures use.
 ## Known gaps
 
 **H.264 speed is not verified on x86_64 hardware.** The comparison with
-FFmpeg was made on an Apple M2 only. FFmpeg has AVX2 kernels for x86_64 and
-`oc-avc` has only SSE2 ones, so nothing is claimed for that platform.
+FFmpeg was made on an Apple M2 only. `oc-avc` has AVX2 kernels as FFmpeg does,
+but no machine with AVX2 was at hand to measure them on, so nothing is claimed
+for that platform. To compare them on one:
+
+```
+cargo build --release -p oc-cli --bin ocavcdecode
+target/release/ocavcdecode clip.264 --threads 1 --stats
+target/release/ocavcdecode clip.264 --threads 1 --stats --no-avx2
+ffmpeg -benchmark -threads 1 -i clip.264 -f null -
+```
 
 **H.264 has no error concealment.** A damaged picture, and those predicted
 from its damaged area, are reported as errors and not output, where FFmpeg
