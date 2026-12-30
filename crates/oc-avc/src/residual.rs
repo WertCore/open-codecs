@@ -11,6 +11,8 @@ use crate::slice::{cell, cell_of, SliceDecoder, CELLS, GRID, MAX_LEVEL};
 use crate::transform::{scale, ZIGZAG_4X4, ZIGZAG_4X4_T, ZIGZAG_8X8_T};
 use crate::vlc;
 
+const LEVEL_RANGE: Error = Error::Invalid("coefficient level out of range");
+
 /// Significance / last context increments for 8x8 frame blocks (Table 9-43).
 const SIG8: [u8; 63] = [
     0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
@@ -122,15 +124,19 @@ fn levels(c: &mut Cabac, cat: &Cat, map: Map, mut emit: impl FnMut(usize, i32)) 
                 let suffix = long.exp_golomb(0);
                 e = long;
                 abs += suffix.ok_or(Error::Invalid("coeff_abs_level suffix too long"))?;
-                // The magnitude 2^15 is legal as a negative level.
                 if abs > MAX_LEVEL + 1 {
-                    return Err(Error::Invalid("coefficient level out of range"));
+                    return Err(LEVEL_RANGE);
                 }
             }
             first = 0;
             rest = (rest + 1).min(rest_max);
         }
-        emit(i as usize, e.bypass_sign(abs));
+        let level = e.bypass_sign(abs);
+        // The magnitude 2^15 is legal only as a negative level.
+        if level > MAX_LEVEL {
+            return Err(LEVEL_RANGE);
+        }
+        emit(i as usize, level);
     }
     c.engine = e;
     Ok(index[(n - 1) & 63] as usize)
@@ -380,6 +386,7 @@ impl SliceDecoder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec_tables::{RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
 
     #[test]
     fn nc_follows_9_2_1() {
@@ -394,5 +401,132 @@ mod tests {
             assert_eq!(nc(a, b), want);
         }
         assert_eq!(nc(NONE, NONE), 0);
+    }
+
+    /// The encoder of 9.3.4.2, with the contexts of a decoder that starts.
+    struct Encoder {
+        low: u32,
+        range: u32,
+        outstanding: u32,
+        first: bool,
+        bits: Vec<u8>,
+        ctx: [u8; 512],
+    }
+
+    impl Encoder {
+        fn put(&mut self, bit: u8) {
+            if !std::mem::take(&mut self.first) {
+                self.bits.push(bit);
+            }
+            for _ in 0..std::mem::take(&mut self.outstanding) {
+                self.bits.push(1 - bit);
+            }
+        }
+        fn renorm(&mut self) {
+            while self.range < 256 {
+                self.shift();
+                self.range <<= 1;
+                self.low <<= 1;
+            }
+        }
+        /// Outputs a bit of `low`, or notes that it is not known yet.
+        fn shift(&mut self) {
+            if self.low < 256 {
+                self.put(0);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put(1);
+            } else {
+                self.low -= 256;
+                self.outstanding += 1;
+            }
+        }
+        fn decision(&mut self, at: usize, bin: u8) {
+            let (state, mps) = ((self.ctx[at] >> 1) as usize, self.ctx[at] & 1);
+            let lps = RANGE_TAB_LPS[state][(self.range >> 6 & 3) as usize] as u32;
+            self.range -= lps;
+            self.ctx[at] = if bin == mps {
+                TRANS_IDX_MPS[state] << 1 | mps
+            } else {
+                self.low += self.range;
+                self.range = lps;
+                TRANS_IDX_LPS[state] << 1 | if state == 0 { bin } else { mps }
+            };
+            self.renorm();
+        }
+        fn bypass(&mut self, bin: u8) {
+            // As 9.3.4.4, but doubling after the choice of the bit.
+            self.low = 2 * self.low + bin as u32 * self.range;
+            if self.low >= 1024 {
+                self.put(1);
+                self.low -= 1024;
+            } else if self.low < 512 {
+                self.put(0);
+            } else {
+                self.low -= 512;
+                self.outstanding += 1;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            for _ in 0..10 {
+                self.shift();
+                self.low <<= 1;
+            }
+            let byte = |bits: &[u8]| (0..8).fold(0, |v, i| v << 1 | bits.get(i).unwrap_or(&0));
+            let mut out: Vec<u8> = self.bits.chunks(8).map(byte).collect();
+            out.extend([0; 16]);
+            out
+        }
+    }
+
+    /// A block with nothing but this level at index 0.
+    fn one_level(cat: &Cat, level: i32) -> Vec<u8> {
+        let ctx = Cabac::new(&[0; 16], 0, 26, 0).unwrap().ctx;
+        let mut e = Encoder {
+            low: 0,
+            range: 510,
+            outstanding: 0,
+            first: true,
+            bits: Vec::new(),
+            ctx: std::array::from_fn(|i| ctx[i]),
+        };
+        e.decision(cat.sig, 1);
+        e.decision(cat.last, 1);
+        // coeff_abs_level_minus1: 14 ones, then Exp-Golomb of order 0.
+        let rest = level.unsigned_abs() - 1 - 14;
+        e.decision(cat.abs + 1, 1);
+        (0..13).for_each(|_| e.decision(cat.abs + 5, 1));
+        let k = (rest + 1).ilog2();
+        (0..k).for_each(|_| e.bypass(1));
+        e.bypass(0);
+        (0..k)
+            .rev()
+            .for_each(|i| e.bypass((rest + 1 >> i & 1) as u8));
+        e.bypass((level < 0) as u8);
+        e.finish()
+    }
+
+    #[test]
+    fn levels_end_where_16_bits_do() {
+        let cat = &LUMA_4X4;
+        for (level, ok) in [
+            (15, true),
+            (-300, true),
+            (MAX_LEVEL, true),
+            (-MAX_LEVEL - 1, true),
+            (MAX_LEVEL + 1, false),
+            (MAX_LEVEL + 2, false),
+            (-MAX_LEVEL - 2, false),
+        ] {
+            let data = one_level(cat, level);
+            let mut c = Cabac::new(&data, 0, 26, 0).unwrap();
+            let mut got = Vec::new();
+            let result = levels(&mut c, cat, Map::Index, |i, v| got.push((i, v)));
+            if ok {
+                assert_eq!((result.ok(), got), (Some(0), vec![(0, level)]));
+            } else {
+                assert_eq!((result.err(), got), (Some(LEVEL_RANGE), vec![]), "{level}");
+            }
+        }
     }
 }
