@@ -106,6 +106,21 @@ object Ui {
     fun glassStroke(context: Context): Int =
         if (isNight(context)) 0x2EFFFFFF else 0x14000000
 
+    /**
+     * Dark Liquid Glass used over the always-black photo/video canvas:
+     * a top-to-bottom specular gradient (white 24% -> 10%) with a bright
+     * 1dp rim, independent of the system light/dark theme.  The viewer
+     * and editor are always dark so their icons stay white.
+     */
+    fun glassDark(context: Context, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(context, radiusDp.toInt()).toFloat()
+            orientation = GradientDrawable.Orientation.TOP_BOTTOM
+            colors = intArrayOf(0x40FFFFFF, 0x1FFFFFFF)
+            setStroke(dp(context, 1).coerceAtLeast(1), 0x4DFFFFFF)
+        }
+
     /** Fill of the selected pill inside a segmented control. */
     fun indicatorFill(context: Context): Int =
         if (isNight(context)) 0xFF48484A.toInt() else Color.WHITE
@@ -278,6 +293,11 @@ object Glyphs {
     const val ROTATE_LEFT = 17
     const val FLIP = 18
     const val PAUSE = 19
+    const val CHEVRON_LEFT = 20
+    const val SPEAKER = 21
+    const val SPEAKER_MUTE = 22
+    const val VIDEO = 23
+    const val AUDIO_MIX = 24
 
     fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
         val w = canvas.width.toFloat()
@@ -287,10 +307,20 @@ object Glyphs {
         val oy = (h - s) / 2f
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color
-            style = if (filled) android.graphics.Paint.Style.FILL else android.graphics.Paint.Style.STROKE
-            strokeWidth = s * 0.09f
+            style = if (filled && which != SHARE && which != INFO && which != TRASH &&
+                which != SPEAKER && which != SPEAKER_MUTE && which != AUDIO_MIX &&
+                which != CHEVRON_RIGHT && which != CHEVRON_LEFT && which != CHECK &&
+                which != CLOSE && which != FILTERS
+            ) android.graphics.Paint.Style.FILL else android.graphics.Paint.Style.STROKE
+            strokeWidth = s * 0.115f
             strokeCap = android.graphics.Paint.Cap.ROUND
             strokeJoin = android.graphics.Paint.Join.ROUND
+        }
+        val stroke = android.graphics.Paint(paint).apply {
+            style = android.graphics.Paint.Style.STROKE
+        }
+        val fill = android.graphics.Paint(paint).apply {
+            style = android.graphics.Paint.Style.FILL
         }
         fun u(v: Float) = v * s
         fun x(v: Float) = ox + u(v)
@@ -337,30 +367,32 @@ object Glyphs {
             }
             HEART -> {
                 val path = android.graphics.Path().apply {
-                    moveTo(x(0.50f), y(0.84f))
-                    cubicTo(x(0.10f), y(0.56f), x(0.10f), y(0.20f), x(0.32f), y(0.20f))
-                    cubicTo(x(0.44f), y(0.20f), x(0.50f), y(0.32f), x(0.50f), y(0.32f))
-                    cubicTo(x(0.50f), y(0.32f), x(0.56f), y(0.20f), x(0.68f), y(0.20f))
-                    cubicTo(x(0.90f), y(0.20f), x(0.90f), y(0.56f), x(0.50f), y(0.84f))
+                    moveTo(x(0.50f), y(0.86f))
+                    cubicTo(x(0.08f), y(0.58f), x(0.06f), y(0.18f), x(0.30f), y(0.18f))
+                    cubicTo(x(0.42f), y(0.18f), x(0.50f), y(0.30f), x(0.50f), y(0.30f))
+                    cubicTo(x(0.50f), y(0.30f), x(0.58f), y(0.18f), x(0.70f), y(0.18f))
+                    cubicTo(x(0.94f), y(0.18f), x(0.92f), y(0.58f), x(0.50f), y(0.86f))
                     close()
                 }
-                if (filled) canvas.drawPath(path, paint) else canvas.drawPath(path, paint)
+                if (filled) canvas.drawPath(path, fill) else {
+                    canvas.drawPath(path, stroke.apply { strokeWidth = s * 0.095f })
+                }
             }
             CHECK -> {
                 val path = android.graphics.Path().apply {
-                    moveTo(x(0.22f), y(0.52f))
-                    lineTo(x(0.42f), y(0.72f))
-                    lineTo(x(0.78f), y(0.30f))
+                    moveTo(x(0.20f), y(0.52f))
+                    lineTo(x(0.42f), y(0.74f))
+                    lineTo(x(0.80f), y(0.28f))
                 }
-                canvas.drawPath(path, paint.apply { style = android.graphics.Paint.Style.STROKE })
+                canvas.drawPath(path, stroke)
             }
             CLOSE -> {
-                canvas.drawLine(x(0.28f), y(0.28f), x(0.72f), y(0.72f), paint)
-                canvas.drawLine(x(0.72f), y(0.28f), x(0.28f), y(0.72f), paint)
+                canvas.drawLine(x(0.26f), y(0.26f), x(0.74f), y(0.74f), stroke)
+                canvas.drawLine(x(0.74f), y(0.26f), x(0.26f), y(0.74f), stroke)
             }
             MORE -> {
                 for (i in 0..2) {
-                    canvas.drawCircle(x(0.28f + i * 0.22f), y(0.50f), u(0.055f), paint)
+                    canvas.drawCircle(x(0.24f + i * 0.26f), y(0.50f), u(0.068f), fill)
                 }
             }
             PIN -> {
@@ -378,114 +410,181 @@ object Glyphs {
             }
             CHEVRON_RIGHT -> {
                 val path = android.graphics.Path().apply {
-                    moveTo(x(0.38f), y(0.24f))
+                    moveTo(x(0.40f), y(0.24f))
                     lineTo(x(0.66f), y(0.50f))
-                    lineTo(x(0.38f), y(0.76f))
+                    lineTo(x(0.40f), y(0.76f))
                 }
-                canvas.drawPath(path, paint.apply { style = android.graphics.Paint.Style.STROKE })
+                canvas.drawPath(path, stroke)
+            }
+            CHEVRON_LEFT -> {
+                val path = android.graphics.Path().apply {
+                    moveTo(x(0.60f), y(0.24f))
+                    lineTo(x(0.34f), y(0.50f))
+                    lineTo(x(0.60f), y(0.76f))
+                }
+                canvas.drawPath(path, stroke)
             }
             SHARE -> {
-                // Upward arrow out of a tray.
-                val stroke = android.graphics.Paint(paint).apply {
-                    style = android.graphics.Paint.Style.STROKE
+                // SF Symbol square.and.arrow.up: arrow rising out of an open tray.
+                canvas.drawLine(x(0.50f), y(0.60f), x(0.50f), y(0.14f), stroke)
+                val head = android.graphics.Path().apply {
+                    moveTo(x(0.33f), y(0.30f))
+                    lineTo(x(0.50f), y(0.13f))
+                    lineTo(x(0.67f), y(0.30f))
                 }
-                canvas.drawLine(x(0.50f), y(0.62f), x(0.50f), y(0.18f), stroke)
-                canvas.drawLine(x(0.50f), y(0.18f), x(0.34f), y(0.34f), stroke)
-                canvas.drawLine(x(0.50f), y(0.18f), x(0.66f), y(0.34f), stroke)
+                canvas.drawPath(head, stroke)
                 val tray = android.graphics.Path().apply {
-                    moveTo(x(0.22f), y(0.44f))
-                    lineTo(x(0.22f), y(0.80f))
-                    lineTo(x(0.78f), y(0.80f))
-                    lineTo(x(0.78f), y(0.44f))
+                    moveTo(x(0.24f), y(0.42f))
+                    lineTo(x(0.24f), y(0.82f))
+                    lineTo(x(0.76f), y(0.82f))
+                    lineTo(x(0.76f), y(0.42f))
                 }
                 canvas.drawPath(tray, stroke)
             }
             INFO -> {
-                // Circled "i".
-                val stroke = android.graphics.Paint(paint).apply {
-                    style = android.graphics.Paint.Style.STROKE
-                }
-                canvas.drawCircle(x(0.50f), y(0.50f), u(0.30f), stroke)
-                canvas.drawCircle(x(0.50f), y(0.32f), u(0.045f), paint)
-                canvas.drawLine(x(0.50f), y(0.44f), x(0.50f), y(0.68f), stroke)
+                // SF Symbol info.circle: ring, dot and stem.
+                canvas.drawCircle(x(0.50f), y(0.50f), u(0.33f), stroke)
+                canvas.drawCircle(x(0.50f), y(0.32f), u(0.058f), fill)
+                canvas.drawLine(x(0.50f), y(0.45f), x(0.50f), y(0.68f), stroke)
             }
             TRASH -> {
-                val stroke = android.graphics.Paint(paint).apply {
-                    style = android.graphics.Paint.Style.STROKE
+                // SF Symbol trash: lid, handle, tapered can with two ribs.
+                canvas.drawLine(x(0.18f), y(0.27f), x(0.82f), y(0.27f), stroke)
+                val handle = android.graphics.Path().apply {
+                    moveTo(x(0.38f), y(0.27f))
+                    lineTo(x(0.38f), y(0.18f))
+                    lineTo(x(0.62f), y(0.18f))
+                    lineTo(x(0.62f), y(0.27f))
                 }
-                canvas.drawLine(x(0.22f), y(0.28f), x(0.78f), y(0.28f), stroke)
-                canvas.drawLine(x(0.40f), y(0.20f), x(0.60f), y(0.20f), stroke)
+                canvas.drawPath(handle, stroke)
                 val body = android.graphics.Path().apply {
-                    moveTo(x(0.28f), y(0.32f))
-                    lineTo(x(0.34f), y(0.82f))
-                    lineTo(x(0.66f), y(0.82f))
-                    lineTo(x(0.72f), y(0.32f))
+                    moveTo(x(0.27f), y(0.32f))
+                    lineTo(x(0.33f), y(0.84f))
+                    lineTo(x(0.67f), y(0.84f))
+                    lineTo(x(0.73f), y(0.32f))
                 }
                 canvas.drawPath(body, stroke)
-                canvas.drawLine(x(0.44f), y(0.42f), x(0.44f), y(0.72f), stroke)
-                canvas.drawLine(x(0.56f), y(0.42f), x(0.56f), y(0.72f), stroke)
+                canvas.drawLine(x(0.43f), y(0.42f), x(0.43f), y(0.74f), stroke)
+                canvas.drawLine(x(0.57f), y(0.42f), x(0.57f), y(0.74f), stroke)
             }
             PLAY -> {
                 val path = android.graphics.Path().apply {
-                    moveTo(x(0.34f), y(0.22f))
-                    lineTo(x(0.78f), y(0.50f))
-                    lineTo(x(0.34f), y(0.78f))
+                    moveTo(x(0.32f), y(0.19f))
+                    lineTo(x(0.80f), y(0.50f))
+                    lineTo(x(0.32f), y(0.81f))
                     close()
                 }
-                canvas.drawPath(path, paint)
+                canvas.drawPath(path, fill)
             }
             PAUSE -> {
-                canvas.drawRect(x(0.30f), y(0.22f), x(0.46f), y(0.78f), paint)
-                canvas.drawRect(x(0.54f), y(0.22f), x(0.70f), y(0.78f), paint)
+                canvas.drawRoundRect(
+                    android.graphics.RectF(x(0.28f), y(0.20f), x(0.44f), y(0.80f)),
+                    u(0.05f), u(0.05f), fill,
+                )
+                canvas.drawRoundRect(
+                    android.graphics.RectF(x(0.56f), y(0.20f), x(0.72f), y(0.80f)),
+                    u(0.05f), u(0.05f), fill,
+                )
+            }
+            SPEAKER -> {
+                // SF Symbol speaker.wave.2.fill: cone plus two arcs.
+                val cone = android.graphics.Path().apply {
+                    moveTo(x(0.14f), y(0.39f))
+                    lineTo(x(0.30f), y(0.39f))
+                    lineTo(x(0.50f), y(0.22f))
+                    lineTo(x(0.50f), y(0.78f))
+                    lineTo(x(0.30f), y(0.61f))
+                    lineTo(x(0.14f), y(0.61f))
+                    close()
+                }
+                canvas.drawPath(cone, fill)
+                val arc = android.graphics.RectF(x(0.46f), y(0.30f), x(0.78f), y(0.70f))
+                canvas.drawArc(arc, -50f, 100f, false, stroke.apply { strokeWidth = s * 0.085f })
+                val arc2 = android.graphics.RectF(x(0.44f), y(0.16f), x(0.96f), y(0.84f))
+                canvas.drawArc(arc2, -48f, 96f, false, stroke)
+            }
+            SPEAKER_MUTE -> {
+                // SF Symbol speaker.slash.fill.
+                val cone = android.graphics.Path().apply {
+                    moveTo(x(0.13f), y(0.39f))
+                    lineTo(x(0.29f), y(0.39f))
+                    lineTo(x(0.49f), y(0.22f))
+                    lineTo(x(0.49f), y(0.78f))
+                    lineTo(x(0.29f), y(0.61f))
+                    lineTo(x(0.13f), y(0.61f))
+                    close()
+                }
+                canvas.drawPath(cone, fill)
+                canvas.drawLine(x(0.58f), y(0.36f), x(0.86f), y(0.64f), stroke)
+                canvas.drawLine(x(0.86f), y(0.36f), x(0.58f), y(0.64f), stroke)
+            }
+            VIDEO -> {
+                // SF Symbol video.fill: rounded body + lens wedge.
+                canvas.drawRoundRect(
+                    android.graphics.RectF(x(0.10f), y(0.28f), x(0.64f), y(0.72f)),
+                    u(0.09f), u(0.09f), fill,
+                )
+                val lens = android.graphics.Path().apply {
+                    moveTo(x(0.66f), y(0.44f))
+                    lineTo(x(0.90f), y(0.30f))
+                    lineTo(x(0.90f), y(0.70f))
+                    lineTo(x(0.66f), y(0.56f))
+                    close()
+                }
+                canvas.drawPath(lens, fill)
+            }
+            AUDIO_MIX -> {
+                // SF Symbol waveform: five rounded bars of varied height.
+                val heights = floatArrayOf(0.28f, 0.56f, 0.80f, 0.50f, 0.30f)
+                for (i in heights.indices) {
+                    val cx = 0.16f + i * 0.17f
+                    val hh = heights[i] * 0.42f
+                    canvas.drawRoundRect(
+                        android.graphics.RectF(
+                            x(cx - 0.055f), y(0.5f - hh), x(cx + 0.055f), y(0.5f + hh),
+                        ),
+                        u(0.055f), u(0.055f), fill,
+                    )
+                }
             }
             EDIT -> {
-                // Adjustments sliders (the iOS Photos edit symbol).
-                val stroke = android.graphics.Paint(paint).apply {
-                    style = android.graphics.Paint.Style.STROKE
-                }
-                canvas.drawLine(x(0.16f), y(0.30f), x(0.84f), y(0.30f), stroke)
-                canvas.drawLine(x(0.16f), y(0.50f), x(0.84f), y(0.50f), stroke)
-                canvas.drawLine(x(0.16f), y(0.70f), x(0.84f), y(0.70f), stroke)
-                canvas.drawCircle(x(0.34f), y(0.30f), u(0.08f), paint)
-                canvas.drawCircle(x(0.66f), y(0.50f), u(0.08f), paint)
-                canvas.drawCircle(x(0.42f), y(0.70f), u(0.08f), paint)
+                // SF Symbol slider.horizontal.3: three rails with white knobs.
+                canvas.drawLine(x(0.12f), y(0.28f), x(0.88f), y(0.28f), stroke)
+                canvas.drawLine(x(0.12f), y(0.50f), x(0.88f), y(0.50f), stroke)
+                canvas.drawLine(x(0.12f), y(0.72f), x(0.88f), y(0.72f), stroke)
+                canvas.drawCircle(x(0.34f), y(0.28f), u(0.095f), fill)
+                canvas.drawCircle(x(0.64f), y(0.50f), u(0.095f), fill)
+                canvas.drawCircle(x(0.42f), y(0.72f), u(0.095f), fill)
             }
             ADJUST -> {
                 // Dial with a needle (the Photos Adjust tool symbol).
-                val stroke = android.graphics.Paint(paint).apply {
-                    style = android.graphics.Paint.Style.STROKE
-                }
-                canvas.drawCircle(x(0.50f), y(0.50f), u(0.31f), stroke)
-                canvas.drawLine(x(0.50f), y(0.50f), x(0.67f), y(0.33f), stroke)
-                canvas.drawCircle(x(0.50f), y(0.50f), u(0.065f), paint)
+                val dial = android.graphics.Paint(stroke).apply { strokeWidth = s * 0.10f }
+                canvas.drawCircle(x(0.50f), y(0.50f), u(0.32f), dial)
+                canvas.drawLine(x(0.50f), y(0.50f), x(0.68f), y(0.32f), dial)
+                canvas.drawCircle(x(0.50f), y(0.50f), u(0.07f), fill)
             }
             FILTERS -> {
                 // Three overlapping circles (the Photos Filters symbol).
-                val stroke = android.graphics.Paint(paint).apply {
-                    style = android.graphics.Paint.Style.STROKE
-                    strokeWidth = s * 0.075f
-                }
-                canvas.drawCircle(x(0.38f), y(0.40f), u(0.21f), stroke)
-                canvas.drawCircle(x(0.62f), y(0.40f), u(0.21f), stroke)
-                canvas.drawCircle(x(0.50f), y(0.62f), u(0.21f), stroke)
+                val rings = android.graphics.Paint(stroke).apply { strokeWidth = s * 0.085f }
+                canvas.drawCircle(x(0.38f), y(0.39f), u(0.215f), rings)
+                canvas.drawCircle(x(0.62f), y(0.39f), u(0.215f), rings)
+                canvas.drawCircle(x(0.50f), y(0.62f), u(0.215f), rings)
             }
             CROP -> {
-                // Crop corners (the Photos Crop tool symbol).
-                val stroke = android.graphics.Paint(paint).apply {
-                    style = android.graphics.Paint.Style.STROKE
-                }
+                // SF Symbol crop: two overlapping corner brackets.
+                val cropPaint = android.graphics.Paint(stroke).apply { strokeWidth = s * 0.10f }
                 val first = android.graphics.Path().apply {
-                    moveTo(x(0.30f), y(0.12f))
+                    moveTo(x(0.30f), y(0.10f))
                     lineTo(x(0.30f), y(0.70f))
-                    lineTo(x(0.88f), y(0.70f))
+                    lineTo(x(0.90f), y(0.70f))
                 }
                 val second = android.graphics.Path().apply {
-                    moveTo(x(0.12f), y(0.30f))
+                    moveTo(x(0.10f), y(0.30f))
                     lineTo(x(0.70f), y(0.30f))
-                    lineTo(x(0.70f), y(0.88f))
+                    lineTo(x(0.70f), y(0.90f))
                 }
-                canvas.drawPath(first, stroke)
-                canvas.drawPath(second, stroke)
+                canvas.drawPath(first, cropPaint)
+                canvas.drawPath(second, cropPaint)
             }
             ROTATE_LEFT -> {
                 // Counter-clockwise circular arrow.
@@ -560,5 +659,117 @@ class GlyphView(context: android.content.Context, which: Int) : View(context) {
     override fun onDraw(canvas: android.graphics.Canvas) {
         super.onDraw(canvas)
         Glyphs.draw(canvas, which, color, filled)
+    }
+}
+
+/**
+ * iPhone-Photos-style playback scrubber: a thin translucent track, a white
+ * played portion and a round white thumb.  Replaces the framework SeekBar
+ * whose Material thumb and padded track do not match the iOS viewer.
+ */
+class IosScrubberView(context: android.content.Context) : View(context) {
+    var max: Int = 0
+        set(value) {
+            field = value.coerceAtLeast(0)
+            invalidate()
+        }
+    var progress: Int = 0
+        set(value) {
+            field = value.coerceIn(0, max)
+            invalidate()
+        }
+    var onScrubStart: (() -> Unit)? = null
+    var onScrub: ((Int) -> Unit)? = null
+    var onScrubEnd: ((Int) -> Unit)? = null
+
+    private val density = resources.displayMetrics.density
+    private val trackPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x66FFFFFF
+        style = android.graphics.Paint.Style.FILL
+    }
+    private val playedPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        style = android.graphics.Paint.Style.FILL
+    }
+    private val thumbPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        style = android.graphics.Paint.Style.FILL
+    }
+    private val thumbShadow = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x55000000
+        style = android.graphics.Paint.Style.FILL
+    }
+    private var dragging = false
+
+    init {
+        isClickable = true
+        contentDescription = context.getString(R.string.video_seek)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = (40 * density).toInt().coerceAtLeast(suggestedMinimumHeight)
+        setMeasuredDimension(w, resolveSize(h, heightMeasureSpec))
+    }
+
+    private fun fraction(): Float =
+        if (max <= 0) 0f else (progress.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        super.onDraw(canvas)
+        val inset = 9f * density
+        val left = inset
+        val right = width - inset
+        if (right <= left) return
+        val cy = height / 2f
+        val half = 2.25f * density
+        canvas.drawRoundRect(android.graphics.RectF(left, cy - half, right, cy + half), half, half, trackPaint)
+        val x = left + (right - left) * fraction()
+        if (x > left) {
+            canvas.drawRoundRect(android.graphics.RectF(left, cy - half, x, cy + half), half, half, playedPaint)
+        }
+        canvas.drawCircle(x, cy + 0.5f * density, 9f * density, thumbShadow)
+        canvas.drawCircle(x, cy, 7.5f * density, thumbPaint)
+    }
+
+    private fun seekFromX(x: Float): Int {
+        val inset = 9f * density
+        val left = inset
+        val right = width - inset
+        if (right <= left) return progress
+        val f = ((x - left) / (right - left)).coerceIn(0f, 1f)
+        return (f * max).toInt().coerceIn(0, max)
+    }
+
+    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+        when (event.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                if (max <= 0) return false
+                parent?.requestDisallowInterceptTouchEvent(true)
+                dragging = true
+                progress = seekFromX(event.x)
+                onScrubStart?.invoke()
+                onScrub?.invoke(progress)
+                invalidate()
+                return true
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                if (!dragging) return false
+                progress = seekFromX(event.x)
+                onScrub?.invoke(progress)
+                invalidate()
+                return true
+            }
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                if (!dragging) return false
+                dragging = false
+                if (event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                    onScrubEnd?.invoke(progress)
+                }
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 }

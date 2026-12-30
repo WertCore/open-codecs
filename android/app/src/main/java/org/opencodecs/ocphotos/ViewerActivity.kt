@@ -308,10 +308,11 @@ class ViewerActivity : Activity() {
     private lateinit var videoControls: LinearLayout
     private lateinit var videoPlayPause: FrameLayout
     private lateinit var videoPlayGlyph: GlyphView
-    private lateinit var videoSeekBar: SeekBar
+    private lateinit var videoSeekBar: IosScrubberView
     private lateinit var videoTime: TextView
     private lateinit var strip: HorizontalScrollView
     private lateinit var stripRow: LinearLayout
+    private val stripThumbs = mutableListOf<FrameLayout>()
     /** Page whose video the bottom scrubber currently drives, or -1. */
     private var videoControlPage = -1
     /** True while the user is dragging the scrubber. */
@@ -511,9 +512,9 @@ class ViewerActivity : Activity() {
         }
         rootView.addView(statusView)
 
-        // iOS 27 top bar: back in its own glass on the left, the date
-        // (location above it when known) in the middle, more in its own
-        // glass on the right.
+        // iOS 26 top bar: a round glass back button on the left, the date
+        // (location above it when known) inside a centered glass capsule, and
+        // a round glass ellipsis button on the right.
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -522,69 +523,61 @@ class ViewerActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP,
             )
-            setPadding(dp(12), dp(8), dp(12), 0)
+            setPadding(dp(14), dp(6), dp(14), 0)
             addView(topBar, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
         }
         Ui.padForBars(topWrapper, padTop = true)
-        val backButton = FrameLayout(this).apply {
-            contentDescription = getString(R.string.back)
-            minimumWidth = dp(34)
-            minimumHeight = dp(32)
-            setOnClickListener { finish() }
-            addView(GlyphView(this@ViewerActivity, Glyphs.CHEVRON_RIGHT).apply {
-                color = Ui.text(this@ViewerActivity)
-                rotation = 180f
-                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
-            })
-            Ui.pressFeedback(this)
-        }
-        topBar.addView(glassCapsule(backButton))
+        topBar.addView(circleButton(Glyphs.CHEVRON_LEFT, getString(R.string.back)) { finish() })
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(10), 0, dp(10), 0)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dp(11), dp(6), dp(11), dp(6))
         }
         locationView = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 12f
+            setTextColor(0xE6FFFFFF.toInt()); textSize = 11f
             gravity = Gravity.CENTER
-            setShadowLayer(4f, 0f, 1f, 0x99000000.toInt())
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             visibility = View.GONE
         }
         dateView = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 13f
+            setTextColor(Color.WHITE); textSize = 12.5f
             gravity = Gravity.CENTER
-            setShadowLayer(4f, 0f, 1f, 0x99000000.toInt())
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
         titles.addView(locationView)
         titles.addView(dateView)
-        topBar.addView(titles)
-        topBar.addView(glassCapsule(FrameLayout(this).apply {
-            contentDescription = getString(R.string.more)
-            minimumWidth = dp(34)
-            minimumHeight = dp(32)
-            addView(GlyphView(this@ViewerActivity, Glyphs.MORE).apply {
-                color = Ui.text(this@ViewerActivity)
-                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
-            })
-            Ui.pressFeedback(this)
-            setOnClickListener { showMoreMenu() }
-        }))
+        val titleWrap = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(
+                glassCapsule(titles),
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+                ),
+            )
+        }
+        topBar.addView(titleWrap)
+        topBar.addView(circleButton(Glyphs.MORE, getString(R.string.more)) { showMoreMenu() })
         rootView.addView(topWrapper)
 
         infoPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.glass(this@ViewerActivity, 18f)
+            background = Ui.glassDark(this@ViewerActivity, 20f)
             setPadding(dp(18), dp(12), dp(18), dp(12))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
-            ).apply { bottomMargin = dp(152) }
+            ).apply {
+                leftMargin = dp(14)
+                rightMargin = dp(14)
+                bottomMargin = dp(146)
+            }
             visibility = View.GONE
         }
         infoText = TextView(this).apply {
-            setTextColor(Ui.text(this@ViewerActivity)); textSize = 14f
+            setTextColor(Color.WHITE); textSize = 14f
             contentDescription = getString(R.string.info_description)
         }
         val infoClose = Button(this).apply {
@@ -605,50 +598,48 @@ class ViewerActivity : Activity() {
         videoControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0x66000000)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = Ui.glassDark(this@ViewerActivity, 20f)
+            setPadding(dp(6), dp(4), dp(14), dp(4))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
+            ).apply {
+                leftMargin = dp(14)
+                rightMargin = dp(14)
+                bottomMargin = dp(8)
+            }
         }
         videoPlayGlyph = GlyphView(this, Glyphs.PAUSE).apply {
             color = Color.WHITE
-            layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
+            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
         }
         videoPlayPause = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
             contentDescription = getString(R.string.video_pause)
             addView(videoPlayGlyph)
             setOnClickListener { currentRustVideo()?.togglePlay() }
             Ui.pressFeedback(this)
         }
         videoControls.addView(videoPlayPause)
-        videoSeekBar = SeekBar(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(10)
-                marginEnd = dp(10)
+        videoSeekBar = IosScrubberView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                marginStart = dp(4)
+                marginEnd = dp(6)
             }
-            contentDescription = getString(R.string.video_seek)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) videoTime.text = timeLabel(progress * 1_000L)
+            onScrubStart = {
+                videoScrubbing = true
+                currentRustVideo()?.setSeeking(true)
+            }
+            onScrub = { ms ->
+                videoTime.text = timeLabel(ms.toLong())
+            }
+            onScrubEnd = { ms ->
+                videoScrubbing = false
+                currentRustVideo()?.let {
+                    it.setSeeking(false)
+                    it.seekTo(ms * 1_000_000L)
                 }
-
-                override fun onStartTrackingTouch(sb: SeekBar?) {
-                    videoScrubbing = true
-                    currentRustVideo()?.setSeeking(true)
-                }
-
-                override fun onStopTrackingTouch(sb: SeekBar?) {
-                    videoScrubbing = false
-                    val target = (sb?.progress ?: 0) * 1_000_000L
-                    currentRustVideo()?.let {
-                        it.setSeeking(false)
-                        it.seekTo(target)
-                    }
-                }
-            })
+            }
         }
         videoControls.addView(videoSeekBar)
         videoTime = TextView(this).apply {
@@ -656,8 +647,7 @@ class ViewerActivity : Activity() {
             textSize = 12f
             includeFontPadding = false
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            setPadding(dp(4), 0, 0, 0)
-            minWidth = dp(48)
+            minWidth = dp(38)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
@@ -667,7 +657,8 @@ class ViewerActivity : Activity() {
 
         stripRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(8), dp(2), dp(8), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(10), dp(8))
         }
         strip = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -675,12 +666,11 @@ class ViewerActivity : Activity() {
             addView(stripRow)
         }
 
-        // iOS 27 bottom bar: share alone on the left, favourite/info/edit
-        // together in the middle, delete alone on the right, each group in
-        // its own glass capsule.
+        // iOS 26 bottom bar: round glass share on the left, heart/info/edit
+        // together in a center glass pill, round glass trash on the right.
         val bottomRow = FrameLayout(this).apply {
             // Keep the floating capsules clear of the screen edges.
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(14), 0, dp(14), dp(4))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
@@ -701,12 +691,12 @@ class ViewerActivity : Activity() {
         editButton = toolbarButton(Glyphs.EDIT, getString(R.string.edit)) { editCurrent() }
         middleRow.addView(editButton)
         bottomRow.addView(
-            glassCapsule(toolbarButton(Glyphs.SHARE, getString(R.string.share)) { showShareDialog() }),
+            circleButton(Glyphs.SHARE, getString(R.string.share)) { showShareDialog() },
             leftParams(Gravity.START),
         )
         bottomRow.addView(glassCapsule(middleRow), leftParams(Gravity.CENTER_HORIZONTAL))
         bottomRow.addView(
-            glassCapsule(toolbarButton(Glyphs.TRASH, getString(R.string.delete)) { confirmDeleteCurrent() }),
+            circleButton(Glyphs.TRASH, getString(R.string.delete)) { confirmDeleteCurrent() },
             leftParams(Gravity.END),
         )
         bottomBar = LinearLayout(this).apply {
@@ -723,7 +713,7 @@ class ViewerActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
             )
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(8))
             addView(bottomChrome)
         }
         Ui.padForBars(bottomWrapper, padBottom = true)
@@ -763,25 +753,37 @@ class ViewerActivity : Activity() {
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = Ui.glass(this@ViewerActivity, 18f)
-            // iOS 27 Liquid Glass hugs the glyph: 1dp hairline only.
-            setPadding(dp(1), dp(1), dp(1), dp(1))
+            background = Ui.glassDark(this@ViewerActivity, 24f)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
             addView(content)
         }
 
-    /** Round glass icon button used in the viewer's floating capsule. */
+    /** Round 44dp dark-glass button with a 24dp SF-style glyph. */
+    private fun circleButton(glyph: Int, description: String, onClick: () -> Unit): FrameLayout =
+        FrameLayout(this).apply {
+            contentDescription = description
+            background = Ui.glassDark(this@ViewerActivity, 22f)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            addView(GlyphView(this@ViewerActivity, glyph).apply {
+                tag = "glyph"
+                color = Color.WHITE
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+            })
+            Ui.pressFeedback(this)
+            setOnClickListener { onClick() }
+        }
+
+    /** Glass-pill icon button (no own background: the capsule provides it). */
     private fun toolbarButton(glyph: Int, description: String, onClick: () -> Unit): FrameLayout =
         FrameLayout(this).apply {
             contentDescription = description
-            // Tight iOS control: ~34dp button with a ~21dp glyph, so the
-            // glass sits close around the icon instead of floating in space.
-            minimumWidth = dp(34)
-            minimumHeight = dp(32)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(32))
+            minimumWidth = dp(44)
+            minimumHeight = dp(44)
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(44))
             addView(GlyphView(this@ViewerActivity, glyph).apply {
                 tag = "glyph"
-                color = Ui.text(this@ViewerActivity)
-                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
+                color = Color.WHITE
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
             setOnClickListener { onClick() }
@@ -818,18 +820,37 @@ class ViewerActivity : Activity() {
     }
 
     /**
-     * Rebuilds the thumbnail filmstrip: one small rounded thumb per queue
-     * item, the current one ringed with the accent colour.  Rebuilt only
-     * when the queue changes (not on every page change).
+     * Rebuilds the iOS 26 thumbnail filmstrip: tiny rounded-square thumbs
+     * with soft "more" dot indicators, the current one ringed in white.
      */
     private fun refreshStrip() {
         if (!::stripRow.isInitialized) return
         stripRow.removeAllViews()
-        val size = dp(44)
+        stripThumbs.clear()
+        val size = dp(34)
+        fun addDots() {
+            for (i in 0..2) {
+                stripRow.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(4), dp(4)).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        marginStart = dp(4)
+                        marginEnd = dp(4)
+                    }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(0x73FFFFFF)
+                    }
+                })
+            }
+        }
+        if (items.isNotEmpty()) addDots()
         for ((index, item) in items.withIndex()) {
             val holder = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                    .apply { marginEnd = dp(4) }
+                layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                }
                 setPadding(dp(2), dp(2), dp(2), dp(2))
                 contentDescription = getString(R.string.open_recent, item.name)
                 setOnClickListener {
@@ -846,24 +867,28 @@ class ViewerActivity : Activity() {
             }
             holder.addView(image)
             stripRow.addView(holder)
-            thumbLoader.into(image, item, 96)
+            stripThumbs.add(holder)
+            thumbLoader.into(image, item, 80)
         }
+        if (items.isNotEmpty()) addDots()
         syncStripSelection()
     }
 
-    /** Ring + scroll the strip to follow the pager without rebuilding it. */
+    /** White ring + scroll the strip to follow the pager without rebuilding it. */
     private fun syncStripSelection() {
         if (!::stripRow.isInitialized) return
-        for (index in 0 until stripRow.childCount) {
-            val child = stripRow.getChildAt(index) as? FrameLayout ?: continue
+        for ((index, child) in stripThumbs.withIndex()) {
             val active = index == pager.currentItem
             child.isSelected = active
-            child.background = Ui.rounded(
-                this, if (active) Ui.accent else Color.TRANSPARENT, 8f,
-            )
+            child.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(9).toFloat()
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), if (active) Color.WHITE else Color.TRANSPARENT)
+            }
         }
         strip.post {
-            stripRow.getChildAt(pager.currentItem)?.let { child ->
+            stripThumbs.getOrNull(pager.currentItem)?.let { child ->
                 strip.smoothScrollTo((child.left - strip.width / 2 + child.width / 2).coerceAtLeast(0), 0)
             }
         }
@@ -1284,7 +1309,7 @@ class ViewerActivity : Activity() {
         }
         val fav = repository.isFavorite(item.uri)
         favoriteButton.findViewWithTag<GlyphView>("glyph")?.let { heart ->
-            heart.color = if (fav) Ui.favorite else Ui.text(this)
+            heart.color = if (fav) Ui.favorite else Color.WHITE
             heart.filled = fav
         }
         favoriteButton.contentDescription =
