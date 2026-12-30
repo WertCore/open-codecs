@@ -42,7 +42,12 @@ pub const RES_SCALE_SIGN: usize = RES_SCALE_ABS + 8;
 /// it is reset, stored and synchronised with them, so its four counters live
 /// in the `state` of the last four entries.
 pub const RICE_STAT: usize = RES_SCALE_SIGN + 2;
-pub const NUM_CONTEXTS: usize = RICE_STAT + 4;
+const USED_CONTEXTS: usize = RICE_STAT + 4;
+
+/// Room for the context models: more than are used, so that any index of eight
+/// bits is one of them.
+pub const NUM_CONTEXTS: usize = 256;
+const _: () = assert!(USED_CONTEXTS <= NUM_CONTEXTS);
 
 const SPLIT_CU_INIT: [[u8; 3]; 3] = [[139, 141, 157], [107, 139, 126], [107, 139, 126]];
 const CU_SKIP_INIT: [[u8; 3]; 2] = [[197, 185, 201], [197, 185, 201]];

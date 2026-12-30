@@ -467,13 +467,26 @@ pub fn decode(
                 (true, 3) => 27 + 9,
                 (true, _) => 27 + 12,
             };
+        let (base, offsets) = match single_sig_ctx {
+            Some(ctx) => (ctx, &[0; 16]),
+            None => (base, offsets),
+        };
+        // Neighbouring positions often share a context, and then its state is
+        // here sooner than from where it was just stored.
+        let mut at = base & 255;
+        let mut model = models[at];
         for position in (1..first_unknown).rev() {
-            let ctx = single_sig_ctx.unwrap_or(base + offsets[position] as usize);
+            let ctx = (base + offsets[position & 15] as usize) & 255;
+            if ctx != at {
+                models[at] = model;
+                (at, model) = (ctx, models[ctx]);
+            }
             // Written always and counted only when significant, since whether
             // it is cannot be predicted.
             found[count & 15] = position as u8;
-            count += engine.decode_bin(&mut models[ctx]) as usize;
+            count += engine.decode_bin(&mut model) as usize;
         }
+        models[at] = model;
         if first_unknown > 0 {
             // A coded group without any other coefficient has this one.
             let inferred = signalled && count == 0;
@@ -502,8 +515,15 @@ pub fn decode(
         let mut first_greater1 = 16;
         let mut ctx = 1;
         let flags = count.min(8);
+        let mut held = 1;
+        let mut model = models[(greater1 + 1) & 255];
         for (i, level) in levels[..flags].iter_mut().enumerate() {
-            if engine.decode_bin(&mut models[greater1 + ctx]) != 0 {
+            // As above.
+            if ctx != held {
+                models[(greater1 + held) & 255] = model;
+                (held, model) = (ctx, models[(greater1 + ctx) & 255]);
+            }
+            if engine.decode_bin(&mut model) != 0 {
                 *level = 2;
                 first_greater1 = first_greater1.min(i);
                 ctx = 0;
@@ -511,6 +531,7 @@ pub fn decode(
                 ctx += 1;
             }
         }
+        models[(greater1 + held) & 255] = model;
         previous_greater1 = ctx == 0;
         if first_greater1 < 16 {
             let ctx = GT2 + if chroma { 4 } else { 0 } + ctx_set;
