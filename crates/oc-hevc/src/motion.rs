@@ -12,7 +12,6 @@ use crate::frame::{Frame, Strip};
 use crate::mc;
 use crate::param::Sps;
 use crate::picture::{PicInfo, Picture, PRED_INTRA, PRED_PCM};
-use crate::simd::Sample;
 use crate::slice::{SliceType};
 use crate::slice_header::PredWeight;
 
@@ -677,7 +676,7 @@ pub fn amvp_list(
 /// `planes` are those of the picture being decoded; `weights` is the explicit
 /// weighting table when the slice uses one.
 #[allow(clippy::too_many_arguments)]
-pub fn predict<T: Sample>(
+pub fn predict<T: mc::Predicted>(
     ctx: &Ctx,
     weights: Option<&PredWeight>,
     sps: &Sps,
@@ -691,6 +690,8 @@ pub fn predict<T: Sample>(
     let refs: [Option<&Frame>; 2] = std::array::from_fn(|l| {
         vi.used[l].then(|| ctx.ref_picture(l, vi.ref_idx[l].max(0) as usize)).flatten()
     });
+    // A missing picture counts as mid grey, which the general way deals with.
+    let missing = (0..2).any(|l| vi.used[l] && refs[l].is_none());
     for (c, dst) in planes.iter_mut().enumerate() {
         if dst.width() == 0 {
             continue;
@@ -701,39 +702,45 @@ pub fn predict<T: Sample>(
         let (x, y) = (xp / sw, yp / sh);
         // Chroma vectors are in units of an eighth sample of their component
         // (8.5.3.2.10), luma ones in quarters.
+        let (scale_x, scale_y, bits) = if c == 0 {
+            (1, 1, 2)
+        } else {
+            (2 / sw as i32, 2 / sh as i32, 3)
+        };
         let position = |mv: [i16; 2]| {
-            let (mx, my, bits) = if c == 0 {
-                (mv[0] as i32, mv[1] as i32, 2)
-            } else {
-                (mv[0] as i32 * 2 / sw as i32, mv[1] as i32 * 2 / sh as i32, 3)
-            };
+            let (mx, my) = (mv[0] as i32 * scale_x, mv[1] as i32 * scale_y);
+            let mask = (1 << bits) - 1;
             mc::Position {
                 x: x as isize + (mx >> bits) as isize,
                 y: y as isize + (my >> bits) as isize,
-                fx: (mx & ((1 << bits) - 1)) as usize,
-                fy: (my & ((1 << bits) - 1)) as usize,
+                fx: (mx & mask) as usize,
+                fy: (my & mask) as usize,
             }
         };
         let stride = dst.width();
         let at = dst.at(x, y);
         let out = &mut dst.data_mut()[at..];
-        // A plain copy, which many static areas are.
-        if let (None, true) = (weights, vi.used[0] != vi.used[1]) {
-            let l = !vi.used[0] as usize;
-            if let Some(frame) = refs[l] {
-                if mc::copy_whole(frame.plane(c), position(vi.mv[l]), w, h, out, stride)? {
-                    continue;
-                }
+        let from = |l: usize, target, scratch: &mut mc::Scratch, out: &mut [T]| match refs[l] {
+            Some(frame) => {
+                let at = position(vi.mv[l]);
+                mc::predict(frame.plane(c), bd, at, (w, h), c != 0, scratch, target, out, stride)
             }
+            None => Ok(()),
+        };
+        if weights.is_none() && !missing {
+            match vi.used {
+                [true, true] => {
+                    from(0, mc::Target::Keep(0), scratch, out)?;
+                    from(1, mc::Target::Average, scratch, out)?;
+                }
+                [first, _] => from(!first as usize, mc::Target::Put, scratch, out)?,
+            }
+            continue;
         }
         for l in 0..2 {
-            match refs[l] {
-                Some(pic) => {
-                    mc::interpolate(pic.plane(c), bd, position(vi.mv[l]), w, h, c != 0, scratch, l)?
-                }
-                // A missing picture counts as mid grey.
-                None if vi.used[l] => scratch.lists[l].fill(1 << 13),
-                None => {}
+            from(l, mc::Target::Keep(l), scratch, out)?;
+            if vi.used[l] && refs[l].is_none() {
+                scratch.lists[l].fill(1 << 13);
             }
         }
         let how = match weights {

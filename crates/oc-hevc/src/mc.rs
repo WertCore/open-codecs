@@ -1,11 +1,16 @@
 //! Fractional sample interpolation and weighted prediction (H.265 8.5.3.3).
 //!
 //! Intermediate samples have 14 bits (8.5.3.3.3), which with the overshoot of
-//! the filters still fits `i16`. The kernels work on groups of eight columns
-//! and are written once, on top of the vectors of [`crate::simd`].
+//! the filters still fits `i16`. They are only stored where they are needed
+//! again, by a second list or explicit weights: the last filter rounds its
+//! results and writes them to the picture, or averages them with the block of
+//! the first list on the way.
+//!
+//! The kernels work on strips of eight columns and are written once, on top of
+//! the vectors of [`crate::simd`].
 
-use crate::error::Result;
-use crate::frame::{RefPlane, Stored};
+use crate::error::{Error, Result};
+use crate::frame::RefPlane;
 use crate::simd::{with_avx2, Factor, I16x8, I32x8, Lane, Sample};
 
 /// Columns a kernel handles at once.
@@ -43,12 +48,17 @@ pub struct Scratch {
     /// Intermediate samples of the two reference lists.
     pub lists: [Box<Block>; 2],
     /// Rows between the horizontal and the vertical filter.
-    rows: Box<[i16; STRIDE * (STRIDE + EXTRA)]>,
+    rows: Box<Rows>,
     /// Reference samples of a block that reaches past the picture.
-    edge: Box<[u16; EDGE_STRIDE * (STRIDE + EXTRA)]>,
+    bytes: Box<Edge<u8>>,
+    words: Box<Edge<u16>>,
 }
 
-const EDGE_STRIDE: usize = STRIDE + EXTRA + GROUP;
+type Rows = [i16; STRIDE * (STRIDE + EXTRA)];
+type Edge<T> = [T; EDGE_STRIDE * (STRIDE + EXTRA)];
+
+/// Room for whole copies of [`CHUNK`] samples past the widest row.
+const EDGE_STRIDE: usize = STRIDE + EXTRA + GROUP + CHUNK + 1;
 
 impl Default for Scratch {
     fn default() -> Self {
@@ -58,8 +68,26 @@ impl Default for Scratch {
                 Box::new([0; STRIDE * STRIDE]),
             ],
             rows: Box::new([0; STRIDE * (STRIDE + EXTRA)]),
-            edge: Box::new([0; EDGE_STRIDE * (STRIDE + EXTRA)]),
+            bytes: Box::new([0; EDGE_STRIDE * (STRIDE + EXTRA)]),
+            words: Box::new([0; EDGE_STRIDE * (STRIDE + EXTRA)]),
         }
+    }
+}
+
+/// A type of samples that blocks are predicted in.
+pub trait Predicted: Sample {
+    fn edge(scratch: &mut Scratch) -> (&mut [Box<Block>; 2], &mut Rows, &mut Edge<Self>);
+}
+
+impl Predicted for u8 {
+    fn edge(scratch: &mut Scratch) -> (&mut [Box<Block>; 2], &mut Rows, &mut Edge<u8>) {
+        (&mut scratch.lists, &mut scratch.rows, &mut scratch.bytes)
+    }
+}
+
+impl Predicted for u16 {
+    fn edge(scratch: &mut Scratch) -> (&mut [Box<Block>; 2], &mut Rows, &mut Edge<u16>) {
+        (&mut scratch.lists, &mut scratch.rows, &mut scratch.words)
     }
 }
 
@@ -73,46 +101,31 @@ pub struct Position {
     pub fy: usize,
 }
 
-/// Copies a block that needs no interpolation and lies inside the picture to
-/// `dst`, whose rows are `stride` apart. Returns false for any other block.
-pub fn copy_whole<T: Sample>(
-    plane: RefPlane,
-    at: Position,
-    w: usize,
-    h: usize,
-    dst: &mut [T],
-    stride: usize,
-) -> Result<bool> {
-    let inside = at.x >= 0
-        && at.y >= 0
-        && at.x as usize + w <= plane.width
-        && at.y as usize + h <= plane.height;
-    if at.fx != 0 || at.fy != 0 || !inside {
-        return Ok(false);
-    }
-    let (x, y) = (at.x as usize, at.y as usize);
-    // The references have the format of the picture.
-    let Some(src) = T::of(plane.rows(y, y + h)?) else {
-        return Ok(false);
-    };
-    for (to, from) in dst.chunks_mut(stride).zip(src.chunks_exact(plane.width)) {
-        to[..w].copy_from_slice(&from[x..x + w]);
-    }
-    Ok(true)
+/// Where a predicted block goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// Into list `l` of the scratch buffers, with 14 bits.
+    Keep(usize),
+    /// To the picture.
+    Put,
+    /// To the picture, averaged with what list 0 of the scratch buffers has.
+    Average,
 }
 
-/// Interpolates a `w` by `h` block into list `list` of the scratch buffers.
-/// Fails when the reference picture ends before the rows the block needs.
+/// Predicts a `w` by `h` block from one reference picture. `dst` begins at the
+/// block in the picture, whose rows are `stride` apart. Fails when the
+/// reference picture ends before the rows the block needs.
 #[allow(clippy::too_many_arguments)]
-pub fn interpolate(
+pub fn predict<T: Predicted>(
     plane: RefPlane,
     bit_depth: u32,
     at: Position,
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     chroma: bool,
     scratch: &mut Scratch,
-    list: usize,
+    target: Target,
+    dst: &mut [T],
+    stride: usize,
 ) -> Result<()> {
     // Rows outside the picture repeat its first or last one.
     let last = plane.height as isize - 1;
@@ -123,20 +136,21 @@ pub fn interpolate(
     };
     let top = (at.y - before).clamp(0, last) as usize;
     let bottom = (at.y + h as isize - 1 + after).clamp(0, last) as usize;
-    let rows = Rows {
-        data: plane.rows(top, bottom + 1)?,
+    let data = T::of(plane.rows(top, bottom + 1)?);
+    let source = Source {
+        data: data.ok_or(Error::Decode("reference picture of another format"))?,
         top,
         width: plane.width,
         height: plane.height,
     };
-    filter(rows, bit_depth, at, w, h, chroma, scratch, list);
+    filter(source, bit_depth, at, (w, h), chroma, scratch, target, dst, stride);
     Ok(())
 }
 
 /// The rows of a reference plane that a block needs.
 #[derive(Clone, Copy)]
-pub struct Rows<'a> {
-    data: Stored<'a>,
+pub struct Source<'a, T> {
+    data: &'a [T],
     top: usize,
     /// Size of the whole plane.
     width: usize,
@@ -144,165 +158,268 @@ pub struct Rows<'a> {
 }
 
 with_avx2! {
-    pub fn filter / filter_body / filter_avx2 (
-        rows: Rows,
+    pub fn filter / filter_body / filter_avx2 <T: Predicted> (
+        source: Source<T>,
         bit_depth: u32,
         at: Position,
-        w: usize,
-        h: usize,
+        size: (usize, usize),
         chroma: bool,
         scratch: &mut Scratch,
-        list: usize,
+        target: Target,
+        dst: &mut [T],
+        stride: usize,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn filter_body(
-    rows: Rows,
+fn filter_body<T: Predicted>(
+    source: Source<T>,
     bit_depth: u32,
     at: Position,
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     chroma: bool,
     scratch: &mut Scratch,
-    list: usize,
+    target: Target,
+    dst: &mut [T],
+    stride: usize,
 ) {
-    macro_rules! filter {
-        ($data:expr) => {
-            if chroma {
-                let taps = [&CHROMA[at.fx], &CHROMA[at.fy]];
-                filter_taps::<_, 4>($data, rows, bit_depth, at, w, h, taps, scratch, list);
-            } else {
-                let taps = [&LUMA[at.fx], &LUMA[at.fy]];
-                filter_taps::<_, 8>($data, rows, bit_depth, at, w, h, taps, scratch, list);
-            }
-        };
-    }
-    match rows.data {
-        Stored::Bytes(data) => filter!(data),
-        Stored::Words(data) => filter!(data),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn filter_taps<T: Sample, const N: usize>(
-    data: &[T],
-    plane: Rows,
-    bit_depth: u32,
-    at: Position,
-    w: usize,
-    h: usize,
-    [tx, ty]: [&[i16; N]; 2],
-    scratch: &mut Scratch,
-    list: usize,
-) {
-    let Scratch { lists, rows, edge } = scratch;
-    let out = &mut *lists[list];
-    let (before_x, before_y) = (
-        if at.fx != 0 { N / 2 - 1 } else { 0 },
-        if at.fy != 0 { N / 2 - 1 } else { 0 },
-    );
-    let total_h = h + if at.fy != 0 { N - 1 } else { 0 };
+    assert!((1..=STRIDE).contains(&w) && (1..=STRIDE).contains(&h));
+    // Bytes always have 8 bits, which settles all shifts.
+    let bit_depth = if std::mem::size_of::<T>() == 1 { 8 } else { bit_depth };
+    let (lists, rows, edge) = T::edge(scratch);
+    let n = if chroma { 4 } else { 8 };
+    let before = |fraction: usize| if fraction != 0 { n / 2 - 1 } else { 0 };
+    let longer = |fraction: usize| if fraction != 0 { n - 1 } else { 0 };
     // Whole groups are read, so up to seven columns more than the block has.
-    let cols = w.next_multiple_of(GROUP);
-    let total_w = cols + if at.fx != 0 { N - 1 } else { 0 };
-    let (x, y) = (at.x - before_x as isize, at.y - before_y as isize);
+    let total_w = w.next_multiple_of(GROUP) + longer(at.fx);
+    let total_h = h + longer(at.fy);
+    let (x, y) = (at.x - before(at.fx) as isize, at.y - before(at.fy) as isize);
     let inside = x >= 0
         && y >= 0
-        && x as usize + total_w <= plane.width
-        && y as usize + total_h <= plane.height;
-    if inside {
-        let src = &data[(y as usize - plane.top) * plane.width + x as usize..];
-        run(
-            src,
-            plane.width,
-            bit_depth,
-            cols,
-            h,
-            total_h,
-            [tx, ty],
-            at,
-            rows,
-            out,
-        );
+        && x as usize + total_w <= source.width
+        && y as usize + total_h <= source.height;
+    let (src, src_stride) = if inside {
+        (&source.data[(y as usize - source.top) * source.width + x as usize..], source.width)
     } else {
         // Samples outside the picture repeat its border (8.5.3.3.3.1).
         for (r, row) in edge.chunks_exact_mut(EDGE_STRIDE).take(total_h).enumerate() {
-            let sy = (y + r as isize).clamp(0, plane.height as isize - 1) as usize;
-            let line = &data[(sy - plane.top) * plane.width..][..plane.width];
-            pad_row(&mut row[..total_w], line, x);
+            let sy = (y + r as isize).clamp(0, source.height as isize - 1) as usize;
+            let line = &source.data[(sy - source.top) * source.width..][..source.width];
+            pad_row(row, total_w, line, x);
         }
-        run(
-            &edge[..],
-            EDGE_STRIDE,
-            bit_depth,
-            cols,
-            h,
-            total_h,
-            [tx, ty],
-            at,
-            rows,
-            out,
-        );
+        (&edge[..], EDGE_STRIDE)
+    };
+    if (at.fx, at.fy, target) == (0, 0, Target::Put) {
+        for (to, from) in dst.chunks_mut(stride).zip(src.chunks(src_stride)).take(h) {
+            copy_row(&mut to[..w], &from[..w]);
+        }
+        return;
+    }
+    let block = Fraction { src, stride: src_stride, w, h, total_h, at, bit_depth };
+    let put = |dst, shift| Put { dst, stride, shift, bit_depth };
+    match target {
+        Target::Keep(l) => block.run(chroma, rows, &mut Keep(&mut lists[l][..])),
+        Target::Put => block.run(chroma, rows, &mut put(dst, 14 - bit_depth)),
+        Target::Average => {
+            let put = put(dst, 15 - bit_depth);
+            block.run(chroma, rows, &mut Average { first: &lists[0], put });
+        }
     }
 }
 
-/// The filters for a block whose samples start at the beginning of `src`.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn run<T: Sample, const N: usize>(
-    src: &[T],
+/// Takes the results of the last filter, eight at a time.
+#[allow(unsafe_code)]
+trait Sink {
+    /// Whether results for a whole block of this size may be stored.
+    fn holds(&self, w: usize, h: usize) -> bool;
+
+    /// `v` are the intermediate samples from column `x` of row `y` on, of
+    /// which `n` belong to the block.
+    ///
+    /// # Safety
+    ///
+    /// They have to belong to a block for which `holds` was true, with `x` a
+    /// multiple of eight.
+    unsafe fn take(&mut self, x: usize, y: usize, n: usize, v: I16x8);
+}
+
+/// Intermediate samples that are needed again, `STRIDE` apart from row to row.
+struct Keep<'a>(&'a mut [i16]);
+
+#[allow(unsafe_code)]
+impl Sink for Keep<'_> {
+    fn holds(&self, w: usize, h: usize) -> bool {
+        w <= STRIDE && h * STRIDE <= self.0.len()
+    }
+
+    #[inline(always)]
+    unsafe fn take(&mut self, x: usize, y: usize, _: usize, v: I16x8) {
+        // SAFETY: `STRIDE` is a multiple of eight, so even a group that is
+        // only begun ends in its row, which `holds` found to be there.
+        unsafe { v.store_unchecked(self.0, y * STRIDE + x) }
+    }
+}
+
+/// The place of a block in the picture, and how its samples are rounded.
+struct Put<'a, T> {
+    dst: &'a mut [T],
     stride: usize,
+    shift: u32,
     bit_depth: u32,
-    cols: usize,
+}
+
+#[allow(unsafe_code)]
+impl<T: Sample> Sink for Put<'_, T> {
+    fn holds(&self, w: usize, h: usize) -> bool {
+        w <= self.stride && (h - 1) * self.stride + w <= self.dst.len()
+    }
+
+    #[inline(always)]
+    unsafe fn take(&mut self, x: usize, y: usize, n: usize, v: I16x8) {
+        let at = y * self.stride + x;
+        if n == GROUP {
+            // SAFETY: the group lies in the block, which `holds` checked.
+            unsafe { v.store_rounded_unchecked(self.dst, at, self.shift, self.bit_depth) };
+            return;
+        }
+        let mut whole = [T::default(); GROUP];
+        T::store_rounded(v, self.shift, self.bit_depth, &mut whole);
+        // The widths that blocks have beyond a multiple of eight.
+        let to = &mut self.dst[at..at + n];
+        match n {
+            4 => to.copy_from_slice(&whole[..4]),
+            2 => to.copy_from_slice(&whole[..2]),
+            _ => to.copy_from_slice(&whole[..n]),
+        }
+    }
+}
+
+/// [`Put`] for the average with the block of the first list.
+struct Average<'a, T> {
+    first: &'a Block,
+    put: Put<'a, T>,
+}
+
+#[allow(unsafe_code)]
+impl<T: Sample> Sink for Average<'_, T> {
+    fn holds(&self, w: usize, h: usize) -> bool {
+        w <= STRIDE && h <= STRIDE && self.put.holds(w, h)
+    }
+
+    #[inline(always)]
+    unsafe fn take(&mut self, x: usize, y: usize, n: usize, v: I16x8) {
+        // SAFETY: `holds` compared the size with that of the first block.
+        let first = unsafe { I16x8::load_unchecked(&self.first[..], y * STRIDE + x) };
+        // Sums that saturate are beyond the largest sample after the shift as
+        // well.
+        // SAFETY: the contract is the same.
+        unsafe { self.put.take(x, y, n, first.saturating_add(v)) }
+    }
+}
+
+/// A block whose first sample to read is the first of `src`.
+struct Fraction<'a, T> {
+    src: &'a [T],
+    stride: usize,
+    w: usize,
     h: usize,
+    /// Rows to read, more than `h` with a vertical fraction.
     total_h: usize,
-    [tx, ty]: [&[i16; N]; 2],
     at: Position,
-    rows: &mut [i16; STRIDE * (STRIDE + EXTRA)],
-    out: &mut Block,
-) {
-    let shift1 = bit_depth - 8;
-    match (at.fx != 0, at.fy != 0) {
-        (false, false) => {
-            let up = 14 - bit_depth;
-            for (row, line) in out.chunks_exact_mut(STRIDE).zip(src.chunks(stride)).take(h) {
-                for (o, s) in row[..cols]
-                    .chunks_exact_mut(GROUP)
-                    .zip(line[..cols].chunks_exact(GROUP))
-                {
-                    T::load(eight(s, 0))
-                        .shl(up)
-                        .store(o.try_into().expect("a whole group"));
+    bit_depth: u32,
+}
+
+impl<T: Sample> Fraction<'_, T> {
+    #[inline(always)]
+    fn run<S: Sink>(&self, chroma: bool, rows: &mut Rows, sink: &mut S) {
+        let Position { fx, fy, .. } = self.at;
+        if chroma {
+            self.taps::<S, 4>([&CHROMA[fx], &CHROMA[fy]], rows, sink);
+        } else {
+            self.taps::<S, 8>([&LUMA[fx], &LUMA[fy]], rows, sink);
+        }
+    }
+
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn taps<S: Sink, const N: usize>(&self, [tx, ty]: [&[i16; N]; 2], rows: &mut Rows, sink: &mut S) {
+        let &Fraction { src, stride, w, h, total_h, at, bit_depth } = self;
+        let shift1 = bit_depth - 8;
+        match (at.fx != 0, at.fy != 0) {
+            (false, false) => {
+                assert!((h - 1) * stride + w.next_multiple_of(GROUP) <= src.len());
+                assert!(sink.holds(w, h));
+                let up = 14 - bit_depth;
+                for x in (0..w).step_by(GROUP) {
+                    for y in 0..h {
+                        // SAFETY: by the assertions.
+                        unsafe {
+                            let v = I16x8::load_unchecked(src, y * stride + x).shl(up);
+                            sink.take(x, y, (w - x).min(GROUP), v);
+                        }
+                    }
                 }
             }
-        }
-        (true, false) => convolve(src, stride, 1, cols, h, tx, shift1, &mut out[..]),
-        (false, true) => convolve(src, stride, stride, cols, h, ty, shift1, &mut out[..]),
-        (true, true) => {
-            convolve(src, stride, 1, cols, total_h, tx, shift1, &mut rows[..]);
-            convolve(&rows[..], STRIDE, STRIDE, cols, h, ty, 6, &mut out[..]);
+            (true, false) => convolve(src, stride, 1, w, h, tx, shift1, sink),
+            (false, true) => convolve(src, stride, stride, w, h, ty, shift1, sink),
+            (true, true) => {
+                convolve(src, stride, 1, w, total_h, tx, shift1, &mut Keep(&mut rows[..]));
+                convolve(&rows[..], STRIDE, STRIDE, w, h, ty, 6, sink);
+            }
         }
     }
 }
 
-/// Copies `line[x..]` into `row`, repeating the first and last sample of the
-/// line for positions outside it.
-fn pad_row<T: Sample>(row: &mut [u16], line: &[T], x: isize) {
-    let n = row.len() as isize;
+/// Samples that [`pad_row`] copies at once.
+const CHUNK: usize = 16;
+
+/// Copies `n` samples from `line[x..]` into `row`, repeating the first and last
+/// sample of the line for positions outside it. What follows them in `row` may
+/// change.
+#[inline(always)]
+fn pad_row<T: Sample>(row: &mut [T], n: usize, line: &[T], x: isize) {
     let width = line.len() as isize;
-    let left = (-x).clamp(0, n) as usize;
-    let end = ((width - x).clamp(0, n) as usize).max(left);
-    row[..left].fill(line[0].wide());
-    if end > left {
-        let from = (x + left as isize) as usize;
-        for (to, from) in row[left..end].iter_mut().zip(&line[from..]) {
-            *to = from.wide();
+    let left = (-x).clamp(0, n as isize) as usize;
+    let end = ((width - x).clamp(0, n as isize) as usize).max(left);
+    let fill = |row: &mut [T], v: T| {
+        // At least a whole chunk, and chunks as long as any sample is left.
+        for chunk in row.chunks_exact_mut(CHUNK) {
+            chunk.copy_from_slice(&[v; CHUNK]);
         }
+    };
+    if left > 0 {
+        fill(&mut row[..left.next_multiple_of(CHUNK)], line[0]);
     }
-    row[end..].fill(line[line.len() - 1].wide());
+    if end > left {
+        copy_row(&mut row[left..end], &line[(x + left as isize) as usize..][..end - left]);
+    }
+    if n > end {
+        fill(&mut row[end..][..(n - end).next_multiple_of(CHUNK)], line[line.len() - 1]);
+    }
+}
+
+/// Copies a row of a block, without a call.
+#[inline(always)]
+fn copy_row<T: Sample>(to: &mut [T], from: &[T]) {
+    let n = to.len();
+    let from = &from[..n];
+    let mut at = 0;
+    macro_rules! copy {
+        ($repeat:tt $size:literal) => {
+            $repeat at + $size <= n {
+                to[at..at + $size].copy_from_slice(&from[at..at + $size]);
+                at += $size;
+            }
+        };
+    }
+    copy!(while 16);
+    copy!(if 8);
+    copy!(if 4);
+    copy!(if 2);
+    if at < n {
+        to[at] = from[at];
+    }
 }
 
 /// Filters a block: `N` source values, `step` apart, make one result.
@@ -311,37 +428,29 @@ fn pad_row<T: Sample>(row: &mut [u16], line: &[T], x: isize) {
 /// one. `shift` is what the sum has too many bits by.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn convolve<T: Lane, const N: usize>(
+fn convolve<T: Lane, S: Sink, const N: usize>(
     src: &[T],
     stride: usize,
     step: usize,
-    cols: usize,
+    w: usize,
     h: usize,
     taps: &[i16; N],
     shift: u32,
-    out: &mut [i16],
+    sink: &mut S,
 ) {
     // The filters for quarters of a luma sample have a zero at one end.
     match taps.as_slice() {
         [0, rest @ ..] if N == 8 => {
             let taps: &[i16; 7] = rest.try_into().expect("seven are left");
-            sums::<T, 7, { NEGATIVE_LUMA >> 1 }>(
-                &src[step..],
-                stride,
-                step,
-                cols,
-                h,
-                taps,
-                shift,
-                out,
-            );
+            let src = &src[step..];
+            sums::<T, S, 7, { NEGATIVE_LUMA >> 1 }>(src, stride, step, w, h, taps, shift, sink);
         }
         [rest @ .., 0] if N == 8 => {
             let taps: &[i16; 7] = rest.try_into().expect("seven are left");
-            sums::<T, 7, NEGATIVE_LUMA>(src, stride, step, cols, h, taps, shift, out);
+            sums::<T, S, 7, NEGATIVE_LUMA>(src, stride, step, w, h, taps, shift, sink);
         }
-        _ if N == 8 => sums::<T, N, NEGATIVE_LUMA>(src, stride, step, cols, h, taps, shift, out),
-        _ => sums::<T, N, NEGATIVE_CHROMA>(src, stride, step, cols, h, taps, shift, out),
+        _ if N == 8 => sums::<T, S, N, NEGATIVE_LUMA>(src, stride, step, w, h, taps, shift, sink),
+        _ => sums::<T, S, N, NEGATIVE_CHROMA>(src, stride, step, w, h, taps, shift, sink),
     }
 }
 
@@ -359,30 +468,37 @@ const NEGATIVE_CHROMA: u32 = 0b1001;
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 #[allow(unsafe_code)]
-fn sums<T: Lane, const N: usize, const NEGATIVE: u32>(
+fn sums<T: Lane, S: Sink, const N: usize, const NEGATIVE: u32>(
     src: &[T],
     stride: usize,
     step: usize,
-    cols: usize,
+    w: usize,
     h: usize,
     taps: &[i16; N],
     shift: u32,
-    out: &mut [i16],
+    sink: &mut S,
 ) {
-    // The last value read and written, once for the whole block.
-    assert!(cols % GROUP == 0 && cols > 0 && h > 0);
+    // The last value read, once for the whole block.
+    let cols = w.next_multiple_of(GROUP);
+    assert!((1..=STRIDE).contains(&w) && h > 0 && sink.holds(w, h));
     assert!((h - 1) * stride + (N - 1) * step + cols <= src.len());
-    assert!((h - 1) * STRIDE + cols <= out.len());
     let factors = taps.map(Factor::new);
     let taps = taps.map(I16x8::splat);
-    for y in 0..h {
-        for x in (0..cols).step_by(GROUP) {
+    for x in (0..w).step_by(GROUP) {
+        let n = (w - x).min(GROUP);
+        for y in 0..h {
             let at = |k: usize| y * stride + x + k * step;
             let result = if shift == 0 {
-                let mut sum = I16x8::splat(0);
+                // One of the first two taps is not negative.
+                let first = NEGATIVE.trailing_ones() as usize;
+                // SAFETY: k < N, y < h and x + GROUP <= cols, so the
+                // assertions cover every index.
+                let mut sum = unsafe { I16x8::mul_unchecked(src, at(first), factors[first]) };
                 for k in 0..N {
-                    // SAFETY: k < N, y < h and x + GROUP <= cols, so the
-                    // assertions cover every index.
+                    if k == first {
+                        continue;
+                    }
+                    // SAFETY: as above.
                     sum = unsafe {
                         if NEGATIVE >> k & 1 != 0 {
                             sum.mul_add_unchecked::<T, true>(src, at(k), factors[k])
@@ -402,10 +518,13 @@ fn sums<T: Lane, const N: usize, const NEGATIVE: u32>(
                 if N % 2 != 0 {
                     sum = sum.add_product(value(N - 1), taps[N - 1]);
                 }
-                sum.shr_narrow(shift)
+                match shift {
+                    6 => sum.shr_narrow_by::<6>(),
+                    _ => sum.shr_narrow(shift),
+                }
             };
-            // SAFETY: as above.
-            unsafe { result.store_unchecked(out, y * STRIDE + x) };
+            // SAFETY: x < w and y < h, and `holds` was asserted.
+            unsafe { sink.take(x, y, n, result) };
         }
     }
 }
@@ -613,6 +732,51 @@ mod tests {
         }
     }
 
+    /// Compares a block with [`reference`], for all targets.
+    fn check<T: Predicted>(
+        source: Source<T>,
+        plane: &Plane,
+        bd: u32,
+        at: Position,
+        (w, h): (usize, usize),
+        chroma: bool,
+        scratch: &mut Scratch,
+    ) {
+        let max = (1 << bd) - 1;
+        // Larger than the block, to see what is written outside of it.
+        let stride = w + 3;
+        for target in [Target::Keep(1), Target::Put, Target::Average] {
+            let mut dst = vec![T::narrow(77); stride * (h + 1)];
+            for (i, v) in scratch.lists[0].iter_mut().enumerate() {
+                *v = ((i * 7919) % 20_000) as i16 - 2_000;
+            }
+            filter(source, bd, at, (w, h), chroma, scratch, target, &mut dst, stride);
+            for (i, &got) in dst.iter().enumerate() {
+                let (r, c) = (i / stride, i % stride);
+                if target == Target::Keep(1) || r >= h || c >= w {
+                    assert_eq!(got.wide(), 77, "written outside the block");
+                    continue;
+                }
+                let sample = reference(plane, bd, at, c, r, chroma);
+                let first = scratch.lists[0][r * STRIDE + c] as i32;
+                let want = match target {
+                    Target::Put => (sample + (1 << (13 - bd))) >> (14 - bd),
+                    _ => (sample + first + (1 << (14 - bd))) >> (15 - bd),
+                };
+                let place = format!("{target:?} bd {bd} {chroma} {w}x{h} ({c},{r})");
+                assert_eq!(got.wide() as i32, want.clamp(0, max), "{place}");
+            }
+            for r in 0..h {
+                for c in 0..w {
+                    if target == Target::Keep(1) {
+                        let got = scratch.lists[1][r * STRIDE + c] as i32;
+                        assert_eq!(got, reference(plane, bd, at, c, r, chroma), "{w}x{h} ({c},{r})");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn interpolation_matches_the_definition() {
         let mut seed = 7u32;
@@ -646,29 +810,18 @@ mod tests {
                             fx: f % fractions,
                             fy: f / fractions,
                         };
-                        for (w, h) in [(2, 4), (4, 8), (12, 16), (8, 8)] {
-                            let bytes: Vec<u8> = plane.data.iter().map(|&v| v as u8).collect();
-                            let mut stored = vec![Stored::Words(&plane.data)];
+                        for (w, h) in [(2, 4), (4, 8), (12, 16), (8, 8), (6, 5)] {
+                            let source = Source {
+                                data: &plane.data[..],
+                                top: 0,
+                                width: 40,
+                                height: 24,
+                            };
+                            check(source, &plane, bd, at, (w, h), chroma, &mut scratch);
                             if bd == 8 {
-                                stored.push(Stored::Bytes(&bytes));
-                            }
-                            for data in stored {
-                                let rows = Rows {
-                                    data,
-                                    top: 0,
-                                    width: 40,
-                                    height: 24,
-                                };
-                                filter(rows, bd, at, w, h, chroma, &mut scratch, 1);
-                                for r in 0..h {
-                                    for c in 0..w {
-                                        assert_eq!(
-                                        scratch.lists[1][r * STRIDE + c] as i32,
-                                        reference(&plane, bd, at, c, r, chroma),
-                                        "bd {bd} chroma {chroma} ({x},{y}) f {f} {w}x{h} ({c},{r})"
-                                    );
-                                    }
-                                }
+                                let bytes: Vec<u8> = plane.data.iter().map(|&v| v as u8).collect();
+                                let source = Source { data: &bytes[..], top: 0, width: 40, height: 24 };
+                                check(source, &plane, bd, at, (w, h), chroma, &mut scratch);
                             }
                         }
                     }

@@ -14,6 +14,7 @@ use crate::contexts::*;
 use crate::error::{Error, Result};
 use crate::frame::{ColMotion, Format, Frame, Pool, Rows, Strip, Writer};
 use crate::intra;
+use crate::mc::Predicted;
 use crate::motion::{self, Motion, RefLists};
 use crate::nal::{is_idr, is_irap, is_radl, is_rasl, NalHeader};
 use crate::param::{Pps, Sps, Vps};
@@ -156,7 +157,7 @@ struct TileBuffers<T> {
 }
 
 /// Finds the buffers for a type of samples.
-trait Buffered: Sample {
+trait Buffered: Predicted {
     fn buffers(context: &mut Context) -> &mut Buffers<Self>;
 }
 
@@ -1636,7 +1637,7 @@ struct TileChunkResult {
 
 /// Decodes one tile into `d`.  Returns the tile-local position of the coding
 /// tree block where end_of_slice_segment_flag fired, if it did.
-fn decode_tile<T: Sample>(
+fn decode_tile<T: Predicted>(
     d: &mut Dec<'_, '_, T>,
     job: &TileJob,
     wctb: usize,
@@ -1794,7 +1795,7 @@ fn motion_ctx<'c>(
     }
 }
 
-impl<'a, 'p, T: Sample> Dec<'a, 'p, T> {
+impl<'a, 'p, T: Predicted> Dec<'a, 'p, T> {
     /// Builds the decoder state for one tile (or a whole slice segment
     /// without tiles).  Every field starts from its picture-initial value so
     /// a worker thread can reuse a `Dec` for several tiles of a picture.

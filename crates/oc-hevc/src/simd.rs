@@ -35,6 +35,15 @@ pub(crate) use with_avx2;
 #[derive(Clone, Copy)]
 pub struct I16x8(imp::V16);
 
+#[cfg(not(target_arch = "aarch64"))]
+impl I32x8 {
+    /// [`I32x8::shr_narrow`] by a constant.
+    #[inline(always)]
+    pub fn shr_narrow_by<const N: i32>(self) -> I16x8 {
+        self.shr_narrow(N as u32)
+    }
+}
+
 impl I16x8 {
     /// The low halves of eight values that fit 16 bits.
     #[inline(always)]
@@ -53,6 +62,12 @@ pub trait Lane: Copy + Send + Sync + 'static {
     #[inline(always)]
     fn mul_add<const NEGATIVE: bool>(sum: I16x8, s: &[Self; 8], by: Factor) -> I16x8 {
         sum.mul_add(Self::load(s), by.signed)
+    }
+
+    /// `s * by`, modulo 2^16, for `by` that is not negative.
+    #[inline(always)]
+    fn mul(s: &[Self; 8], by: Factor) -> I16x8 {
+        Self::mul_add::<false>(I16x8::splat(0), s, by)
     }
 }
 
@@ -106,6 +121,12 @@ impl Lane for u8 {
             sum.add_bytes(s, by.magnitude)
         }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn mul(s: &[u8; 8], by: Factor) -> I16x8 {
+        I16x8::mul_bytes(s, by.magnitude)
+    }
 }
 
 /// How the samples of a finished frame are stored.
@@ -115,6 +136,12 @@ pub trait Sample: Lane + Default {
     fn narrow(v: u16) -> Self;
     /// Stores eight values that are in the range of the type.
     fn store(v: I16x8, d: &mut [Self; 8]);
+    /// Stores `(v + 2^(shift - 1)) >> shift`, clamped to `depth` bits, for a
+    /// shift of at least 1 that is constant in most callers.
+    #[inline(always)]
+    fn store_rounded(v: I16x8, shift: u32, depth: u32, d: &mut [Self; 8]) {
+        Self::store(v.round_shr(shift).clamp(0, ((1u32 << depth) - 1) as i16), d);
+    }
     /// Rows of a frame whose samples are of this type.
     fn of(rows: Stored<'_>) -> Option<&[Self]>;
 }
@@ -133,6 +160,17 @@ impl Sample for u8 {
     #[inline(always)]
     fn store(v: I16x8, d: &mut [u8; 8]) {
         v.store_bytes(d);
+    }
+
+    /// Only the shifts of intermediate samples with 14 bits occur, 6 and 7.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn store_rounded(v: I16x8, shift: u32, _: u32, d: &mut [u8; 8]) {
+        match shift {
+            6 => v.store_rounded_bytes::<6>(d),
+            7 => v.store_rounded_bytes::<7>(d),
+            _ => v.round_shr(shift).clamp(0, 255).store_bytes(d),
+        }
     }
 
     #[inline(always)]
@@ -201,6 +239,19 @@ impl I16x8 {
         T::mul_add::<NEGATIVE>(self, unsafe { &*(s.as_ptr().add(at) as *const [T; 8]) }, by)
     }
 
+    /// [`Lane::mul`] with the eight values from index `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `at + 8` must not exceed the length of `s`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn mul_unchecked<T: Lane>(s: &[T], at: usize, by: Factor) -> Self {
+        debug_assert!(at + 8 <= s.len());
+        // SAFETY: in bounds by the contract.
+        T::mul(unsafe { &*(s.as_ptr().add(at) as *const [T; 8]) }, by)
+    }
+
     /// Stores eight values from index `at` on.
     ///
     /// # Safety
@@ -212,6 +263,19 @@ impl I16x8 {
         debug_assert!(at + 8 <= d.len());
         // SAFETY: in bounds by the contract.
         self.store(unsafe { &mut *(d.as_mut_ptr().add(at) as *mut [i16; 8]) })
+    }
+
+    /// [`Sample::store_rounded`] from index `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `at + 8` must not exceed the length of `d`.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub unsafe fn store_rounded_unchecked<T: Sample>(self, d: &mut [T], at: usize, shift: u32, depth: u32) {
+        debug_assert!(at + 8 <= d.len());
+        // SAFETY: in bounds by the contract.
+        T::store_rounded(self, shift, depth, unsafe { &mut *(d.as_mut_ptr().add(at) as *mut [T; 8]) })
     }
 
     /// [`I16x8::store_unchecked`] for samples.
@@ -262,6 +326,18 @@ mod imp {
                     by,
                 )))
             }
+        }
+
+        /// `s * by`.
+        #[inline(always)]
+        pub fn mul_bytes(s: &[u8; 8], by: Bytes) -> Self {
+            Self(unsafe { vreinterpretq_s16_u16(vmull_u8(vld1_u8(s.as_ptr()), by)) })
+        }
+
+        /// Stores `(self + 2^(N - 1)) >> N`, clamped to 8 bits.
+        #[inline(always)]
+        pub fn store_rounded_bytes<const N: i32>(self, d: &mut [u8; 8]) {
+            unsafe { vst1_u8(d.as_mut_ptr(), vqrshrun_n_s16::<N>(self.0)) }
         }
 
         /// `self - s * by`, modulo 2^16.
@@ -395,6 +471,12 @@ mod imp {
                 let lo = vqmovn_s32(vshlq_s32(self.0, by));
                 I16x8(vqmovn_high_s32(lo, vshlq_s32(self.1, by)))
             }
+        }
+
+        /// [`I32x8::shr_narrow`] by a constant.
+        #[inline(always)]
+        pub fn shr_narrow_by<const N: i32>(self) -> I16x8 {
+            unsafe { I16x8(vshrn_high_n_s32::<N>(vshrn_n_s32::<N>(self.0), self.1)) }
         }
 
         /// `self >> n`, for results that fit 16 bits.

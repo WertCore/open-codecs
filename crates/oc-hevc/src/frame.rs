@@ -62,6 +62,8 @@ struct Samples {
     /// Two samples per element when they are bytes.
     data: *mut [u16],
     bytes: bool,
+    /// Rows of luma for one of this component.
+    sub_h: usize,
 }
 
 impl Samples {
@@ -187,6 +189,7 @@ impl Frame {
                 height,
                 data: Box::into_raw(pool.take(len)),
                 bytes,
+                sub_h: if height == 0 { 1 } else { format.height.div_ceil(height) },
             }
         });
         Frame {
@@ -223,7 +226,7 @@ impl Frame {
     /// Nobody else may use these rows as long as the result lives.
     #[allow(clippy::mut_from_ref)]
     unsafe fn rows_mut<T: Sample>(&self, c: usize, from: usize) -> Option<Strip<'_, T>> {
-        let Samples { width, height, data, bytes } = &self.planes[c];
+        let Samples { width, height, data, bytes, .. } = &self.planes[c];
         let (width, height, data, bytes) = (*width, *height, *data, *bytes);
         if bytes != (std::mem::size_of::<T>() == 1) {
             return None;
@@ -270,11 +273,9 @@ impl Frame {
     }
 
     /// Rows of luma for one of component `c`.
+    #[inline]
     fn sub_h(&self, c: usize) -> usize {
-        match self.planes[c].height {
-            0 => 1,
-            height => self.format.height.div_ceil(height),
-        }
+        self.planes[c].sub_h
     }
 
     /// Motion of the 16x16 block that covers the luma sample `(x, y)`, or
