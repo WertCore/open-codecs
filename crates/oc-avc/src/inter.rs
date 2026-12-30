@@ -561,25 +561,23 @@ mod neon {
     }
 
     /// Centre samples j from six consecutive rows of unrounded horizontal
-    /// sums (8-249, 8-250): widened to i32, rounded by 512 and clipped.
+    /// sums (8-249, 8-250).
+    ///
+    /// With A = a + f, B = b + e and C = c + d, the standard wants
+    /// (A - 5B + 20C + 512) >> 10. This is
+    /// ((((A - B) / 4 - B + C) / 4 + C) + 32) >> 6, and rounding the divisions
+    /// down does not change it, since only whole numbers are added after
+    /// them. The one sum that can exceed 16 bits saturates, where the result
+    /// is clipped to 0 or 255 either way.
     #[inline(always)]
     unsafe fn centre(t: [int16x8_t; 6]) -> uint8x8_t {
         unsafe {
-            let sum = |af: int32x4_t, be: int32x4_t, cd: int32x4_t| {
-                vmlaq_n_s32(vmlsq_n_s32(af, be, 5), cd, 20)
-            };
-            let lo = |i: usize| vget_low_s16(t[i]);
-            let l = sum(
-                vaddl_s16(lo(0), lo(5)),
-                vaddl_s16(lo(1), lo(4)),
-                vaddl_s16(lo(2), lo(3)),
-            );
-            let h = sum(
-                vaddl_high_s16(t[0], t[5]),
-                vaddl_high_s16(t[1], t[4]),
-                vaddl_high_s16(t[2], t[3]),
-            );
-            vqmovn_u16(vqrshrun_high_n_s32::<10>(vqrshrun_n_s32::<10>(l), h))
+            let a = vaddq_s16(t[0], t[5]);
+            let b = vaddq_s16(t[1], t[4]);
+            let c = vaddq_s16(t[2], t[3]);
+            let v = vshrq_n_s16::<2>(vsubq_s16(a, b));
+            let v = vshrq_n_s16::<2>(vqaddq_s16(vqsubq_s16(v, b), c));
+            vqrshrun_n_s16::<6>(vaddq_s16(v, c))
         }
     }
 
@@ -880,14 +878,8 @@ pub(crate) mod sse2 {
         }
     }
 
-    /// Centre sample j from six unrounded horizontal sums (8-249, 8-250).
-    ///
-    /// With A = a + f, B = b + e and C = c + d, the standard wants
-    /// (A - 5B + 20C + 512) >> 10. This is
-    /// ((((A - B) / 4 - B + C) / 4 + C) + 32) >> 6, and rounding the divisions
-    /// down does not change it, since only whole numbers are added after
-    /// them. The one sum that can exceed 16 bits saturates, where the result
-    /// is clipped to 0 or 255 either way.
+    /// Centre sample j from six unrounded horizontal sums (8-249, 8-250), as
+    /// in the NEON kernel.
     #[inline(always)]
     unsafe fn jv(t: &[__m128i]) -> __m128i {
         unsafe {
@@ -1446,7 +1438,21 @@ mod tests {
     fn simd_luma_matches_scalar_for_every_position_and_shape() {
         // Saturating noise exercises the clipping paths; positions near and
         // past every edge exercise the clamped window.
-        let plane = noise(48, 40, 7);
+        let mut steep = noise(48, 40, 9);
+        // Rows with the largest and the smallest horizontal sums there are,
+        // for the vertical filter to add up.
+        for row in steep.data.chunks_exact_mut(48) {
+            let (phase, flip) = (row[0] as usize % 3, row[1] % 2 == 0);
+            for (x, v) in row.iter_mut().enumerate() {
+                *v = 255 * (((x + phase) % 3 == 0) == flip) as u8;
+            }
+        }
+        for plane in [noise(48, 40, 7), steep] {
+            luma_matches_scalar(&plane);
+        }
+    }
+
+    fn luma_matches_scalar(plane: &Plane) {
         for &(w, h) in &SHAPES {
             for fx in 0..4 {
                 for fy in 0..4 {
@@ -1454,10 +1460,10 @@ mod tests {
                         for &(ix, iy) in &[(0, 0), (3, -2), (-3, 5)] {
                             let mv = [ix * 4 + fx, iy * 4 + fy];
                             let mut out = vec![0u8; w * h];
-                            luma(&plane, (x, y), (w, h), mv, &mut out);
+                            luma(plane, (x, y), (w, h), mv, &mut out);
                             assert_eq!(
                                 out,
-                                luma_reference(&plane, x, y, w, h, mv),
+                                luma_reference(plane, x, y, w, h, mv),
                                 "{w}x{h} at ({x},{y}) mv {mv:?}"
                             );
                         }

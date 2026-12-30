@@ -68,7 +68,7 @@ unsafe fn half(v: __m256i) -> __m256i {
 }
 
 /// Centre samples from six rows of horizontal sums (8-249, 8-250), before
-/// they are clipped. The SSE2 kernel says why 16 bits do.
+/// they are clipped. The NEON kernel says why 16 bits do.
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn centre(t: [__m256i; 6]) -> __m256i {
