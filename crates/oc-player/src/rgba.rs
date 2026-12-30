@@ -10,6 +10,9 @@ use std::sync::OnceLock;
 
 use oc_media::{default_threads, Chroma, Color, Frame, FrameInfo, Plane, Samples};
 
+#[path = "rgba_simd.rs"]
+mod rgba_simd;
+
 /// Convert one decoded frame to packed 8-bit RGBA.
 ///
 /// Columns and rows that share a sample of chroma get the same one.
@@ -21,9 +24,10 @@ pub fn to_rgba(frame: &Frame) -> Vec<u8> {
         return out;
     }
     // HDR takes several times as long, which is worth a few threads for more
-    // than a thumbnail.
-    let bands = match Hdr::of(info.color) {
-        Some(_) if width * height >= 1 << 19 => default_threads().min(4),
+    // than a thumbnail. SDR at full size is worth them too: a phone screen
+    // fills a frame faster than one core turns it into RGBA.
+    let bands = match width * height {
+        n if n >= 1 << 18 => default_threads().min(4),
         _ => 1,
     };
     // Rows that share chroma stay together.
@@ -48,6 +52,18 @@ fn convert(frame: &Frame, top: usize, out: &mut [u8]) {
     let weights = Weights::of(info, if hdr.is_some() { HDR_MAX } else { 255 });
     let (sub_w, sub_h) = info.chroma.subsampling();
     let mut shades = vec![[0i32; 3]; info.width];
+    // The SDR path works on separate colour channels so that it can be
+    // vectorised without interleaving.
+    let planar = hdr.is_none() && weights.max == 255;
+    let (mut channel_r, mut channel_g, mut channel_b) = if planar {
+        (
+            vec![0i32; info.width],
+            vec![0i32; info.width],
+            vec![0i32; info.width],
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     let mut shaded = None;
     for (y, line) in (top..frame.y.height()).zip(out.chunks_exact_mut(info.width * 4)) {
         // Rows with the same chroma follow each other.
@@ -55,6 +71,12 @@ fn convert(frame: &Frame, top: usize, out: &mut [u8]) {
         if shaded != Some(row) {
             shaded = Some(row);
             match (chroma_row(&frame.u, row), chroma_row(&frame.v, row)) {
+                (Samples::Bytes(u), Samples::Bytes(v)) if planar => {
+                    weights.shade_planar(u, v, sub_w, &mut channel_r, &mut channel_g, &mut channel_b)
+                }
+                (Samples::Words(u), Samples::Words(v)) if planar => {
+                    weights.shade_planar(u, v, sub_w, &mut channel_r, &mut channel_g, &mut channel_b)
+                }
                 (Samples::Bytes(u), Samples::Bytes(v)) => weights.shade(u, v, sub_w, &mut shades),
                 (Samples::Words(u), Samples::Words(v)) => weights.shade(u, v, sub_w, &mut shades),
                 // Both planes are of one kind.
@@ -62,6 +84,20 @@ fn convert(frame: &Frame, top: usize, out: &mut [u8]) {
             }
         }
         match frame.y.row(y) {
+            Samples::Bytes(luma) if planar => weights.sdr_u8(
+                luma,
+                &channel_r,
+                &channel_g,
+                &channel_b,
+                line,
+            ),
+            Samples::Words(luma) if planar => weights.sdr_u16(
+                luma,
+                &channel_r,
+                &channel_g,
+                &channel_b,
+                line,
+            ),
             Samples::Bytes(luma) => weights.row(luma, &shades, hdr, line),
             Samples::Words(luma) => weights.row(luma, &shades, hdr, line),
         }
@@ -261,6 +297,52 @@ impl Weights {
         }
     }
 
+    /// The same, into one array per colour channel for the vector
+    /// pixel loop.  The result is bit-identical to [`Weights::shade`].
+    fn shade_planar<T: Copy + Into<i32>>(
+        &self,
+        cb: &[T],
+        cr: &[T],
+        sub_w: usize,
+        r: &mut [i32],
+        g: &mut [i32],
+        b: &mut [i32],
+    ) {
+        let sample = |row: &[T], x: usize| match row.get(x).or(row.last()) {
+            Some(&v) => v.into() - self.neutral,
+            None => 0,
+        };
+        let [wr, wg, wb] = self.chroma;
+        let offset = self.offset;
+        let sub_w = sub_w.max(1);
+        for (x, trio) in r
+            .chunks_mut(sub_w)
+            .zip(g.chunks_mut(sub_w))
+            .zip(b.chunks_mut(sub_w))
+            .enumerate()
+            .map(|(x, ((r, g), b))| (x, (r, g, b)))
+        {
+            let (cb, cr) = (sample(cb, x), sample(cr, x));
+            trio.0.fill(wr[0] * cb + wr[1] * cr + offset);
+            trio.1.fill(wg[0] * cb + wg[1] * cr + offset);
+            trio.2.fill(wb[0] * cb + wb[1] * cr + offset);
+        }
+    }
+
+    fn sdr_u8(&self, luma: &[u8], r: &[i32], g: &[i32], b: &[i32], line: &mut [u8]) {
+        let n = luma.len().min(r.len()).min(line.len() / 4);
+        let weight = self.luma;
+        let others = if self.rgb { 0 } else { weight };
+        rgba_simd::pixels_u8(luma, r, g, b, weight, others, line, n);
+    }
+
+    fn sdr_u16(&self, luma: &[u16], r: &[i32], g: &[i32], b: &[i32], line: &mut [u8]) {
+        let n = luma.len().min(r.len()).min(line.len() / 4);
+        let weight = self.luma;
+        let others = if self.rgb { 0 } else { weight };
+        rgba_simd::pixels_u16(luma, r, g, b, weight, others, line, n);
+    }
+
     fn row<T: Copy + Into<i32>>(
         &self,
         luma: &[T],
@@ -316,7 +398,7 @@ struct Hdr {
     primaries: [[f32; 3]; 3],
 }
 
-/// Light of the white of SDR in HDR video, in cd/m² (BT.2408).
+/// Light of the white of SDR in HDR video, in cd/mÃ‚Â² (BT.2408).
 const SDR_WHITE: f64 = 203.0;
 /// The brightest light that HDR video is expected to have. That above is cut.
 const PEAK: f64 = 1000.0;
@@ -339,7 +421,7 @@ impl Hdr {
 
     fn new(hlg: bool, p3: bool) -> Hdr {
         // Linear light, 1 being the white of SDR for PQ, and the peak for HLG
-        // before the gamma of the screen; and light in cd/m².
+        // before the gamma of the screen; and light in cd/mÃ‚Â².
         let light = |sample: usize| {
             let v = sample as f64 / HDR_MAX as f64;
             if hlg {
@@ -419,7 +501,7 @@ const PQ: [f64; 5] = [
     2392.0 / 128.0,
 ];
 
-/// The PQ curve (BT.2100, table 4): light in cd/m² of a value from 0 to 1.
+/// The PQ curve (BT.2100, table 4): light in cd/mÃ‚Â² of a value from 0 to 1.
 fn pq_to_light(v: f64) -> f64 {
     let [m1, m2, c1, c2, c3] = PQ;
     let v = v.powf(1.0 / m2);
@@ -629,7 +711,7 @@ mod tests {
         assert!((pq_to_light(light_to_pq(203.0)) - 203.0).abs() < 1e-6);
         assert!((hlg_to_linear(0.5) - 1.0 / 12.0).abs() < 1e-9);
         assert!((hlg_to_linear(1.0) - 1.0).abs() < 1e-6);
-        // White of SDR is at 75 % of HLG on a screen of 1000 cd/m² (BT.2408).
+        // White of SDR is at 75 % of HLG on a screen of 1000 cd/mÃ‚Â² (BT.2408).
         assert!((PEAK * hlg_to_linear(0.75).powf(1.2) - 203.0).abs() < 1.0);
     }
 
@@ -654,6 +736,55 @@ mod tests {
             // Red stays red, in the narrower primaries too.
             let [r, g, b] = of(0.4, [450, 700]);
             assert!(r > 150 && g < r / 2 && b < r / 2, "{:?}", [r, g, b]);
+        }
+    }
+
+    #[test]
+    fn the_vector_loop_matches_the_scalar_one_pixel_for_pixel() {
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as i32
+        };
+        for (depth, max) in [(8u8, 255i32), (10, 1023), (12, 1023)] {
+            let high = if depth == 8 { 255 } else { 1023 };
+            for &full_range in &[false, true] {
+                for matrix in [0, 1, 4, 5, 6, 7, 8, 9, 10] {
+                    let chroma = if matrix == 0 { Chroma::Yuv444 } else { Chroma::Yuv420 };
+                    let info = FrameInfo {
+                        width: 64,
+                        height: 2,
+                        bit_depth: depth,
+                        chroma,
+                        color: color(1, 1, matrix, full_range),
+                    };
+                    let weights = Weights::of(&info, max);
+                    let cb: Vec<i32> = (0..32).map(|_| next() % (high + 1)).collect();
+                    let cr: Vec<i32> = (0..32).map(|_| next() % (high + 1)).collect();
+                    let luma: Vec<i32> = (0..64).map(|_| next() % (high + 1)).collect();
+                    let mut shades = vec![[0i32; 3]; 64];
+                    weights.shade(&cb, &cr, 2, &mut shades);
+                    let (mut r, mut g, mut b) = (vec![0; 64], vec![0; 64], vec![0; 64]);
+                    weights.shade_planar(&cb, &cr, 2, &mut r, &mut g, &mut b);
+                    for i in 0..64 {
+                        assert_eq!([r[i], g[i], b[i]], shades[i], "{depth} {full_range} {matrix}");
+                    }
+                    let w = weights.luma;
+                    let o = if weights.rgb { 0 } else { w };
+                    let mut scalar = vec![0u8; 64 * 4];
+                    let mut vector = vec![0u8; 64 * 4];
+                    if depth == 8 {
+                        let luma8: Vec<u8> = luma.iter().map(|&v| v as u8).collect();
+                        rgba_simd::scalar_u8(&luma8, &r, &g, &b, w, o, &mut scalar, 64);
+                        rgba_simd::pixels_u8(&luma8, &r, &g, &b, w, o, &mut vector, 64);
+                    } else {
+                        let luma16: Vec<u16> = luma.iter().map(|&v| v as u16).collect();
+                        rgba_simd::scalar_u16(&luma16, &r, &g, &b, w, o, &mut scalar, 64);
+                        rgba_simd::pixels_u16(&luma16, &r, &g, &b, w, o, &mut vector, 64);
+                    }
+                    assert_eq!(vector, scalar, "{depth} {full_range} {matrix}");
+                }
+            }
         }
     }
 
