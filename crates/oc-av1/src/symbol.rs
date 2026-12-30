@@ -59,15 +59,16 @@ impl<'a> SymbolDecoder<'a> {
         }
         let byte_pos = self.bit_pos >> 3;
         let bit_off = (self.bit_pos & 7) as u32;
-        let mut buf: u64 = 0;
-        for i in 0..8 {
-            let b = if byte_pos + i < self.data.len() {
-                self.data[byte_pos + i] as u64
-            } else {
-                0
-            };
-            buf = (buf << 8) | b;
+        // Bytes past the end of the tile read as zero.
+        let mut bytes = [0u8; 8];
+        match self.data.get(byte_pos..byte_pos + 8) {
+            Some(window) => bytes.copy_from_slice(window),
+            None => {
+                let tail = self.data.get(byte_pos..).unwrap_or(&[]);
+                bytes[..tail.len()].copy_from_slice(tail);
+            }
         }
+        let buf = u64::from_be_bytes(bytes);
         self.bit_pos += n as usize;
         Ok(((buf >> (64 - n - bit_off)) & ((1u64 << n) - 1)) as u32)
     }

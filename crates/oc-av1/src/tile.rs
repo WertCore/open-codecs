@@ -38,6 +38,9 @@ fn reset_cdf_counts(cdf: &mut CdfContext) {
         cdf.cfl_alpha[i0][16] = 0;
     }
     cdf.cfl_sign[8] = 0;
+    for cdf in &mut cdf.delta_lf_multi {
+        cdf[4] = 0;
+    }
     for i0 in 0..4 {
         for i1 in 0..5 {
             for i2 in 0..2 {
@@ -416,6 +419,48 @@ pub struct RefFrameData {
     pub film_grain: Option<crate::frame::FilmGrainParams>,
     pub render_width: u32,
     pub render_height: u32,
+    /// Sample format of `planes`; a frame may only refer to its own format.
+    pub color: crate::sequence::ColorConfig,
+    pub loop_filter_ref_deltas: [i32; TOTAL_REFS_PER_FRAME],
+    pub loop_filter_mode_deltas: [i32; 2],
+}
+
+/// The samples motion compensation reads: one stored frame, or the current
+/// one for intra block copy.
+#[derive(Clone, Copy)]
+struct RefPlanes<'r> {
+    planes: &'r Planes,
+    strides: [usize; 3],
+    /// Luma size that sample positions are clamped to.
+    width: u32,
+    height: u32,
+}
+
+impl RefFrameData {
+    fn view(&self) -> RefPlanes<'_> {
+        RefPlanes {
+            planes: &self.planes,
+            strides: self.plane_strides,
+            width: self.upscaled_width,
+            height: self.frame_height,
+        }
+    }
+}
+
+impl<'r> RefPlanes<'r> {
+    /// One plane with its stride and its last column and row. The SIMD
+    /// kernels read any sample up to those without further checks, so this
+    /// is where the plane is proven to hold them.
+    fn plane(self, plane: usize, subx: usize, suby: usize) -> (&'r [u16], usize, i64, i64) {
+        let width = (self.width as usize + subx) >> subx;
+        let height = (self.height as usize + suby) >> suby;
+        let (samples, stride) = (&self.planes[plane][..], self.strides[plane]);
+        assert!(
+            width > 0 && height > 0 && width <= stride && (height - 1) * stride + width <= samples.len(),
+            "reference plane is smaller than its frame"
+        );
+        (samples, stride, width as i64 - 1, height as i64 - 1)
+    }
 }
 
 const MAG_REF_OFFSET: [[[i32; 2]; 3]; 3] = [
@@ -605,7 +650,6 @@ pub struct TileDecoder<'a> {
     current_qindex: i32,
     delta_lf: [i32; FRAME_LF_COUNT],
     quant: Vec<i32>,
-    qctx: usize,
     cfl_alpha_u: i32,
     cfl_alpha_v: i32,
     max_luma_w: usize,
@@ -872,8 +916,11 @@ impl<'a> TileDecoder<'a> {
         for p in 0..3 {
             block_decoded[p] = vec![vec![0u8; bd]; bd];
         }
-        let luma_w = mi_cols * MI_SIZE;
-        let luma_h = mi_rows * MI_SIZE;
+        // A transform block that starts inside the frame is predicted and
+        // reconstructed whole, and chroma from luma reads the part outside
+        // (section 7.11.5), so planes extend to whole 64x64 blocks.
+        let luma_w = (mi_cols * MI_SIZE).next_multiple_of(64);
+        let luma_h = (mi_rows * MI_SIZE).next_multiple_of(64);
         let subx = if seq.color.subsampling_x { 1 } else { 0 };
         let suby = if seq.color.subsampling_y { 1 } else { 0 };
         let chroma_w = luma_w >> subx;
@@ -905,8 +952,12 @@ impl<'a> TileDecoder<'a> {
         }
         let prev_segment_ids = if hdr.primary_ref_frame != PRIMARY_REF_NONE {
             let buf = hdr.ref_frame_idx[hdr.primary_ref_frame as usize] as usize;
+            // load_previous_segment_ids()
             refs.get(buf)
                 .and_then(|o| o.as_ref())
+                .filter(|r| {
+                    hdr.segmentation_enabled && r.mi_cols == mi_cols && r.mi_rows == mi_rows
+                })
                 .map(|r| r.segment_ids.clone())
                 .unwrap_or_else(|| vec![0; n])
         } else {
@@ -940,7 +991,9 @@ impl<'a> TileDecoder<'a> {
                 })
                 .unwrap_or_default()
         } else {
-            CdfContext::default()
+            let mut c = CdfContext::default();
+            c.init_coeff_cdfs(hdr.base_q_idx);
+            c
         };
         let motion_field = if hdr.use_ref_frame_mvs {
             estimate_motion_field(hdr, &refs, seq.order_hint_bits as u32)
@@ -1064,12 +1117,6 @@ impl<'a> TileDecoder<'a> {
             current_qindex: hdr.base_q_idx as i32,
             delta_lf: [0; FRAME_LF_COUNT],
             quant: vec![0; 1024],
-            qctx: match hdr.base_q_idx {
-                0..=20 => 0,
-                21..=60 => 1,
-                61..=120 => 2,
-                _ => 3,
-            },
             cfl_alpha_u: 0,
             cfl_alpha_v: 0,
             max_luma_w: 0,
@@ -1093,12 +1140,12 @@ impl<'a> TileDecoder<'a> {
         self.seq.color.num_planes
     }
 
-    fn plane_stride(&self, plane: usize) -> usize {
+    pub(crate) fn plane_stride(&self, plane: usize) -> usize {
         let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
         if let Some(w) = self.upscaled_stride {
-            w >> subx
+            (w + subx) >> subx
         } else {
-            (self.mi_cols * MI_SIZE) >> subx
+            (self.mi_cols * MI_SIZE).next_multiple_of(64) >> subx
         }
     }
 
@@ -1162,6 +1209,8 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
+    /// `reset_block_context(bw4, bh4)`. A block may extend past the frame
+    /// edge; contexts out there are never read, so none are kept for them.
     fn reset_block_context(&mut self, bw4: usize, bh4: usize) {
         for plane in 0..self.num_planes() {
             if plane > 0 && !self.has_chroma {
@@ -1169,14 +1218,14 @@ impl<'a> TileDecoder<'a> {
             }
             let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
             let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
-            for i in (self.mi_col >> subx)..((self.mi_col + bw4) >> subx) {
-                self.above_level[plane][i] = 0;
-                self.above_dc[plane][i] = 0;
-            }
-            for i in (self.mi_row >> suby)..((self.mi_row + bh4) >> suby) {
-                self.left_level[plane][i] = 0;
-                self.left_dc[plane][i] = 0;
-            }
+            let col_end = ((self.mi_col + bw4) >> subx).min(self.above_level[plane].len());
+            let row_end = ((self.mi_row + bh4) >> suby).min(self.left_level[plane].len());
+            let cols = (self.mi_col >> subx)..col_end;
+            let rows = (self.mi_row >> suby)..row_end;
+            self.above_level[plane][cols.clone()].fill(0);
+            self.above_dc[plane][cols].fill(0);
+            self.left_level[plane][rows.clone()].fill(0);
+            self.left_dc[plane][rows].fill(0);
         }
     }
 
@@ -1283,15 +1332,12 @@ impl<'a> TileDecoder<'a> {
         Ok(())
     }
 
+    /// `clear_cdef(r, c)`, for the 64x64 blocks that lie in the frame.
     fn clear_cdef(&mut self, r: usize, c: usize) {
-        let size4 = 16;
-        if self.seq.use_128x128_superblock {
-            self.cdef_idx[r * self.mi_cols + c] = -1;
-            self.cdef_idx[r * self.mi_cols + c + size4] = -1;
-            self.cdef_idx[(r + size4) * self.mi_cols + c] = -1;
-            self.cdef_idx[(r + size4) * self.mi_cols + c + size4] = -1;
-        } else {
-            self.cdef_idx[r * self.mi_cols + c] = -1;
+        for row in (r..(r + self.sb_size4).min(self.mi_rows)).step_by(16) {
+            for col in (c..(c + self.sb_size4).min(self.mi_cols)).step_by(16) {
+                self.cdef_idx[row * self.mi_cols + col] = -1;
+            }
         }
     }
 
@@ -1437,7 +1483,17 @@ impl<'a> TileDecoder<'a> {
             partition = PARTITION_SPLIT;
         }
 
-        let sub_size = partition_subsize(partition, b_size).unwrap();
+        let sub_size = partition_subsize(partition, b_size)
+            .ok_or(Error::Invalid("partition is not allowed for the block size"))?;
+        if self.num_planes() > 1
+            && !has_subsampled_size(
+                sub_size,
+                self.subsampling_x() as usize,
+                self.subsampling_y() as usize,
+            )
+        {
+            return Err(Error::Invalid("partition has no matching chroma block"));
+        }
         let split_size = partition_subsize(PARTITION_SPLIT, b_size).unwrap_or(sub_size);
 
         match partition {
@@ -1779,8 +1835,8 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn intra_segment_id(&mut self) {
-        self.lossless = self.hdr.all_lossless;
         self.segment_id = self.read_segment_id_value();
+        self.lossless = self.lossless_for_segment(self.segment_id);
     }
 
     fn read_segment_id_value(&mut self) -> usize {
@@ -1824,8 +1880,10 @@ impl<'a> TileDecoder<'a> {
             0
         };
         let diff = self.sd.read_symbol(&mut self.cdf.segment_id[ctx]) as i32;
-        let max = self.hdr.last_active_seg_id as i32 + 1;
-        neg_deinterleave(diff, pred, max) as usize
+        let last = self.hdr.last_active_seg_id as i32;
+        // Conforming streams stay in range; the clamp keeps others from
+        // indexing past the feature tables.
+        clip3(0, last, neg_deinterleave(diff, pred, last + 1)) as usize
     }
 
     fn get_segment_id_pred(&self) -> usize {
@@ -3086,7 +3144,7 @@ impl<'a> TileDecoder<'a> {
         let Some(r) = self.refs.get(buf).and_then(|o| o.as_ref()) else {
             return false;
         };
-        let x_scale = ((r.frame_width << REF_SCALE_SHIFT)
+        let x_scale = ((r.upscaled_width << REF_SCALE_SHIFT)
             + (self.hdr.frame_width / 2))
             / self.hdr.frame_width.max(1);
         let y_scale = ((r.frame_height << REF_SCALE_SHIFT)
@@ -3492,7 +3550,12 @@ impl<'a> TileDecoder<'a> {
             1
         };
         for i in 0..frame_lf_count {
-            let mut delta_lf_abs = self.sd.read_symbol(&mut self.cdf.delta_lf) as i32;
+            let cdf = if self.hdr.delta_lf_multi {
+                &mut self.cdf.delta_lf_multi[i]
+            } else {
+                &mut self.cdf.delta_lf
+            };
+            let mut delta_lf_abs = self.sd.read_symbol(cdf) as i32;
             if delta_lf_abs == DELTA_LF_SMALL {
                 let rem = self.sd.read_literal(3) as i32 + 1;
                 delta_lf_abs = self.sd.read_literal(rem as u32) as i32 + (1 << rem) + 1;
@@ -4379,18 +4442,7 @@ impl<'a> TileDecoder<'a> {
         }
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
         self.predict_warp_plane_buf(plane, ref_rc, x, y, w, h, warp_params, round1, &mut buf);
-        let max_val = (1i32 << self.bit_depth()) - 1;
-        let stride = self.plane_stride(plane);
-        let plane_h = self.plane_height(plane);
-        for r in 0..h {
-            for c in 0..w {
-                let (dx, dy) = (x + c, y + r);
-                if dx < stride && dy < plane_h {
-                    self.planes[plane][dy * stride + dx] =
-                        clip3(0, max_val, buf[r * w + c]) as u16;
-                }
-            }
-        }
+        self.store_prediction(plane, x, y, w, &buf);
         self.pred_scratch = buf;
     }
 
@@ -4584,9 +4636,7 @@ impl<'a> TileDecoder<'a> {
     ) {
         let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
-        let last_x = (((ref_rc.upscaled_width as i64) + subx as i64) >> subx) - 1;
-        let last_y = (((ref_rc.frame_height as i64) + suby as i64) >> suby) - 1;
-        let ref_stride = ref_rc.plane_strides[plane];
+        let (src_plane, ref_stride, last_x, last_y) = ref_rc.view().plane(plane, subx, suby);
         let bit_depth = self.bit_depth() as u32;
         let mut inter_round0: u32 = 3;
         if bit_depth == 12 {
@@ -4624,7 +4674,6 @@ impl<'a> TileDecoder<'a> {
                 let iy4 = y4 >> wp;
                 let sy4 = y4 & ((1i64 << wp) - 1);
                 let mut intermediate = [[0i32; 8]; 15];
-                let src_plane = &ref_rc.planes[plane];
                 #[cfg(target_arch = "x86_64")]
                 let use_avx2_wh = alpha == 0
                     && ix4 >= 7
@@ -5282,60 +5331,34 @@ impl<'a> TileDecoder<'a> {
     /// Intra block copy prediction (section 7.11.3.1 with refIdx = -1):
     /// block inter prediction from the current frame's decoded samples.
     fn compute_prediction_intrabc(&mut self) -> Result<()> {
-        let n = self.mi_cols * self.mi_rows;
-        let tmp = std::sync::Arc::new(RefFrameData {
-            planes: self.planes.clone(),
-            mi_cols: self.mi_cols,
-            mi_rows: self.mi_rows,
-            frame_width: self.hdr.frame_width,
-            frame_height: self.hdr.frame_height,
-            upscaled_width: (self.mi_cols * MI_SIZE) as u32,
-            order_hint: self.hdr.order_hint,
-            frame_id: self.hdr.current_frame_id,
-            segment_ids: vec![0; n],
-            mv: vec![[[0, 0]; 2]; n],
-            ref_frames_mv: vec![[INTRA_FRAME, NONE_REF_FRAME]; n],
-            mf_refs: vec![NONE_REF_FRAME; n],
-            mf_mvs: vec![[0, 0]; n],
-            y_modes: vec![0; n],
-            comp_groups: vec![0; n],
-            compound_idxs: vec![0; n],
-            cdfs: self.cdf.clone(),
-            gm_params: self.hdr.gm_params,
-            seg_feature_enabled: self.hdr.seg_feature_enabled,
-            seg_feature_data: self.hdr.seg_feature_data,
-            plane_strides: [
-                self.plane_stride(0),
-                self.plane_stride(1),
-                self.plane_stride(2),
-            ],
-            saved_order_hints: [0; TOTAL_REFS_PER_FRAME],
-            frame_type_code: KEY_FRAME,
-            film_grain: None,
-            render_width: self.hdr.render_width,
-            render_height: self.hdr.render_height,
-        });
         let mv = self.mv_cur[0];
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
+        let max_val = (1i32 << self.bit_depth()) - 1;
+        let strides = [self.plane_stride(0), self.plane_stride(1), self.plane_stride(2)];
         let plane_count = 1 + if self.has_chroma { 2 } else { 0 };
         for plane in 0..plane_count {
-            let plane_sz = plane_residual_size(
-                self.mi_size,
-                plane,
-                self.subsampling_x() as usize,
-                self.subsampling_y() as usize,
-            );
-            let subx = if plane > 0 && self.subsampling_x() { 1 } else { 0 };
-            let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
+            let subx = (plane > 0 && self.subsampling_x()) as usize;
+            let suby = (plane > 0 && self.subsampling_y()) as usize;
             let base_x = (self.mi_col >> subx) * MI_SIZE;
             let base_y = (self.mi_row >> suby) * MI_SIZE;
-            let pred_w = block_w(self.mi_size) >> subx;
-            let pred_h = block_h(self.mi_size) >> suby;
-            let _ = plane_sz;
-            let mut buf = vec![0i32; pred_w * pred_h];
-            self.predict_inter_plane_buf(
+            // The candidate counts as intra, so chroma of a block narrower
+            // than 8 samples is predicted whole with this block's vector.
+            let plane_sz = plane_residual_size(self.mi_size, plane, subx, suby);
+            let (pred_w, pred_h) = (block_w(plane_sz), block_h(plane_sz));
+            let mut buf = std::mem::take(&mut self.pred_scratch);
+            buf.clear();
+            buf.resize(pred_w * pred_h, 0);
+            let mut planes = std::mem::take(&mut self.planes);
+            // The source is the coded area, not cropped to the frame.
+            let source = RefPlanes {
+                planes: &planes,
+                strides,
+                width: (self.mi_cols * MI_SIZE) as u32,
+                height: (self.mi_rows * MI_SIZE) as u32,
+            };
+            let result = self.predict_inter_plane_buf(
                 plane,
-                &tmp,
+                source,
                 base_x,
                 base_y,
                 pred_w,
@@ -5346,19 +5369,18 @@ impl<'a> TileDecoder<'a> {
                 &mut buf,
                 self.hdr.frame_width as i64,
                 self.hdr.frame_height as i64,
-            )?;
-            let max_val = (1i32 << self.bit_depth()) - 1;
-            let stride = self.plane_stride(plane);
-            let plane_h = self.plane_height(plane);
-            for r in 0..pred_h {
-                for c in 0..pred_w {
-                    let (dx, dy) = (base_x + c, base_y + r);
-                    if dx < stride && dy < plane_h {
-                        self.planes[plane][dy * stride + dx] =
-                            clip3(0, max_val, buf[r * pred_w + c]) as u16;
-                    }
+            );
+            let stride = strides[plane];
+            let width = pred_w.min(stride - base_x);
+            let rows = planes[plane].chunks_exact_mut(stride).skip(base_y);
+            for (row, pred) in rows.zip(buf.chunks_exact(pred_w)) {
+                for (sample, &v) in row[base_x..base_x + width].iter_mut().zip(pred) {
+                    *sample = clip3(0, max_val, v) as u16;
                 }
             }
+            self.planes = planes;
+            self.pred_scratch = buf;
+            result?;
         }
         Ok(())
     }
@@ -5528,7 +5550,7 @@ impl<'a> TileDecoder<'a> {
                             );
                         } else {
                             self.predict_inter_plane_buf(
-                                plane, &ref_rc, base_x + xx, base_y + yy, pred_w, pred_h, mv, interp, 7, &mut buf0,
+                                plane, ref_rc.view(), base_x + xx, base_y + yy, pred_w, pred_h, mv, interp, 7, &mut buf0,
                                 ref_rc.upscaled_width as i64, ref_rc.frame_height as i64,
                             )?;
                         }
@@ -5539,7 +5561,7 @@ impl<'a> TileDecoder<'a> {
                             );
                         } else {
                             self.predict_inter_plane_buf(
-                                plane, &ref_rc1, base_x + xx, base_y + yy, pred_w, pred_h,
+                                plane, ref_rc1.view(), base_x + xx, base_y + yy, pred_w, pred_h,
                                 self.mv[cand_idx][1], interp, 7, &mut buf1v,
                                 ref_rc1.upscaled_width as i64, ref_rc1.frame_height as i64,
                             )?;
@@ -5554,7 +5576,14 @@ impl<'a> TileDecoder<'a> {
                         }
                         let post_round = 2 * FILTER_BITS - (round0 + round1);
                         let max_val = (1i32 << bit_depth) - 1;
-                        for i in 0..pred_h {
+                        if self.compound_type == COMPOUND_AVERAGE {
+                            for (p0, &p1) in buf0.iter_mut().zip(&buf1v) {
+                                *p0 = round2(*p0 + p1, 1 + post_round);
+                            }
+                            self.store_prediction(plane, base_x + xx, base_y + yy, pred_w, &buf0);
+                        }
+                        let rows = if self.compound_type == COMPOUND_AVERAGE { 0 } else { pred_h };
+                        for i in 0..rows {
                             for j in 0..pred_w {
                                 let (dx, dy) = (base_x + xx + j, base_y + yy + i);
                                 if dx < stride && dy < plane_h {
@@ -5778,6 +5807,20 @@ impl<'a> TileDecoder<'a> {
         Ok(())
     }
 
+    /// Write a prediction of `w` samples a row, clipped to the bit depth. The
+    /// part of a 128 sample block that lies outside the plane is dropped.
+    fn store_prediction(&mut self, plane: usize, x: usize, y: usize, w: usize, pred: &[i32]) {
+        let max_val = (1i32 << self.bit_depth()) - 1;
+        let stride = self.plane_stride(plane);
+        let end = stride.min(x + w);
+        let rows = self.planes[plane].chunks_exact_mut(stride).skip(y);
+        for (row, pred) in rows.zip(pred.chunks_exact(w)) {
+            for (sample, &v) in row[x..end].iter_mut().zip(pred) {
+                *sample = v.clamp(0, max_val) as u16;
+            }
+        }
+    }
+
     fn remap_interp_filter(filter: usize, dim: usize) -> usize {
         if dim <= 4 {
             if filter == 0 || filter == 2 {
@@ -5814,7 +5857,7 @@ impl<'a> TileDecoder<'a> {
         let round1 = if self.bit_depth() == 12 { 9 } else { 11 };
         let res = self.predict_inter_plane_buf(
             plane,
-            ref_rc,
+            ref_rc.view(),
             x,
             y,
             w,
@@ -5830,18 +5873,7 @@ impl<'a> TileDecoder<'a> {
             self.pred_scratch = buf;
             return res;
         }
-        let max_val = (1i32 << self.bit_depth()) - 1;
-        let stride = self.plane_stride(plane);
-        let plane_h = self.plane_height(plane);
-        for r in 0..h {
-            for c in 0..w {
-                let (dx, dy) = (x + c, y + r);
-                if dx < stride && dy < plane_h {
-                    self.planes[plane][dy * stride + dx] =
-                        clip3(0, max_val, buf[r * w + c]) as u16;
-                }
-            }
-        }
+        self.store_prediction(plane, x, y, w, &buf);
         self.pred_scratch = buf;
         Ok(())
     }
@@ -5975,7 +6007,7 @@ impl<'a> TileDecoder<'a> {
     fn predict_inter_plane_buf(
         &mut self,
         plane: usize,
-        ref_rc: &std::sync::Arc<RefFrameData>,
+        ref_rc: RefPlanes<'_>,
         x: usize,
         y: usize,
         w: usize,
@@ -6007,9 +6039,7 @@ impl<'a> TileDecoder<'a> {
         let step_x = round2_signed_i64(x_scale, (REF_SCALE_SHIFT - SCALE_SUBPEL_BITS) as u32);
         let step_y = round2_signed_i64(y_scale, (REF_SCALE_SHIFT - SCALE_SUBPEL_BITS) as u32);
 
-        let last_x = (((ref_rc.upscaled_width as i64) + subx as i64) >> subx) - 1;
-        let last_y = (((ref_rc.frame_height as i64) + suby as i64) >> suby) - 1;
-        let ref_stride = ref_rc.plane_strides[plane];
+        let (src_plane, ref_stride, last_x, last_y) = ref_rc.plane(plane, subx, suby);
         let bit_depth = self.bit_depth() as u32;
         let mut inter_round0: u32 = 3;
         if bit_depth == 12 {
@@ -6021,6 +6051,24 @@ impl<'a> TileDecoder<'a> {
             >> SCALE_SUBPEL_BITS)
             + 8;
         let intermediate_h = intermediate_h.max(0) as usize;
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+        if step_x == 1024 && step_y == 1024 && !has_avx2 {
+            let phase = |start: i64| ((start >> 6) & 15) as usize;
+            filter_unscaled(
+                (src_plane, ref_stride, last_x, last_y),
+                (start_x >> 10, start_y >> 10),
+                (w, h),
+                &SUBPEL_FILTERS[filt_h][phase(start_x)],
+                &SUBPEL_FILTERS[filt_v][phase(start_y)],
+                (inter_round0, inter_round1),
+                &mut self.inter_scratch,
+                out,
+            );
+            return Ok(());
+        }
         let mut intermediate = std::mem::take(&mut self.inter_scratch);
         intermediate.clear();
         intermediate.reserve(intermediate_h * w);
@@ -6041,7 +6089,6 @@ impl<'a> TileDecoder<'a> {
             col_base[c] = bc;
             col_interior[c] = bc >= 0 && bc + 7 <= last_x;
         }
-        let src_plane = &ref_rc.planes[plane];
         #[cfg(target_arch = "x86_64")]
         let use_avx2_h = step_x == 1024 && is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
@@ -6349,9 +6396,7 @@ impl<'a> TileDecoder<'a> {
                         1 => self.palette_colors_u[idx],
                         _ => self.palette_colors_v[idx],
                     };
-                    if start_y + i < max_y && start_x + j < max_x {
-                        self.planes[plane][(start_y + i) * stride + (start_x + j)] = v as u16;
-                    }
+                    self.planes[plane][(start_y + i) * stride + (start_x + j)] = v as u16;
                 }
             }
         } else {
@@ -6462,18 +6507,7 @@ impl<'a> TileDecoder<'a> {
         if !self.hdr.using_qmatrix {
             return 15;
         }
-        let seg = self.segment_id;
-        let mut qindex = self.hdr.base_q_idx as i32;
-        if self.seg_feature_active_idx(seg, SEG_LVL_ALT_Q) {
-            qindex += self.hdr.seg_feature_data[seg][SEG_LVL_ALT_Q];
-        }
-        let lossless_seg = qindex == 0
-            && self.hdr.delta_q_y_dc == 0
-            && self.hdr.delta_q_u_dc == 0
-            && self.hdr.delta_q_u_ac == 0
-            && self.hdr.delta_q_v_dc == 0
-            && self.hdr.delta_q_v_ac == 0;
-        if lossless_seg {
+        if self.lossless_for_segment(self.segment_id) {
             15
         } else {
             match plane {
@@ -6859,7 +6893,7 @@ impl<'a> TileDecoder<'a> {
         let mut dc_category = 0i32;
 
         let ctx = self.all_zero_ctx(plane, tx_sz, x4, y4);
-        let all_zero = self.sd.read_symbol(&mut self.cdf.txb_skip[self.qctx][tx_sz_ctx][ctx]) != 0;
+        let all_zero = self.sd.read_symbol(&mut self.cdf.txb_skip[0][tx_sz_ctx][ctx]) != 0;
         if all_zero {
             // Section 5.11.39: even a skipped transform block writes its
             // (zero) level and DC-sign contexts for the neighbouring blocks,
@@ -6907,13 +6941,13 @@ impl<'a> TileDecoder<'a> {
             1
         };
         let eob_pt = match eob_multisize {
-            0 => self.sd.read_symbol(&mut self.cdf.eob_pt_16[self.qctx][ptype][eob_ctx]) as usize + 1,
-            1 => self.sd.read_symbol(&mut self.cdf.eob_pt_32[self.qctx][ptype][eob_ctx]) as usize + 1,
-            2 => self.sd.read_symbol(&mut self.cdf.eob_pt_64[self.qctx][ptype][eob_ctx]) as usize + 1,
-            3 => self.sd.read_symbol(&mut self.cdf.eob_pt_128[self.qctx][ptype][eob_ctx]) as usize + 1,
-            4 => self.sd.read_symbol(&mut self.cdf.eob_pt_256[self.qctx][ptype][eob_ctx]) as usize + 1,
-            5 => self.sd.read_symbol(&mut self.cdf.eob_pt_512[self.qctx][ptype]) as usize + 1,
-            _ => self.sd.read_symbol(&mut self.cdf.eob_pt_1024[self.qctx][ptype]) as usize + 1,
+            0 => self.sd.read_symbol(&mut self.cdf.eob_pt_16[0][ptype][eob_ctx]) as usize + 1,
+            1 => self.sd.read_symbol(&mut self.cdf.eob_pt_32[0][ptype][eob_ctx]) as usize + 1,
+            2 => self.sd.read_symbol(&mut self.cdf.eob_pt_64[0][ptype][eob_ctx]) as usize + 1,
+            3 => self.sd.read_symbol(&mut self.cdf.eob_pt_128[0][ptype][eob_ctx]) as usize + 1,
+            4 => self.sd.read_symbol(&mut self.cdf.eob_pt_256[0][ptype][eob_ctx]) as usize + 1,
+            5 => self.sd.read_symbol(&mut self.cdf.eob_pt_512[0][ptype]) as usize + 1,
+            _ => self.sd.read_symbol(&mut self.cdf.eob_pt_1024[0][ptype]) as usize + 1,
         };
 
         let mut eob = if eob_pt < 2 {
@@ -6925,7 +6959,7 @@ impl<'a> TileDecoder<'a> {
         if eob_shift >= 0 {
             let sym = self
                 .sd
-                .read_symbol(&mut self.cdf.eob_extra[self.qctx][tx_sz_ctx][ptype][(eob_pt - 3) as usize]);
+                .read_symbol(&mut self.cdf.eob_extra[0][tx_sz_ctx][ptype][(eob_pt - 3) as usize]);
             if sym != 0 {
                 eob += 1 << eob_shift;
             }
@@ -6948,13 +6982,13 @@ impl<'a> TileDecoder<'a> {
                     - SIG_COEF_CONTEXTS;
                 let sym = self
                     .sd
-                    .read_symbol(&mut self.cdf.coeff_base_eob[self.qctx][tx_sz_ctx][ptype][ctx]);
+                    .read_symbol(&mut self.cdf.coeff_base_eob[0][tx_sz_ctx][ptype][ctx]);
                 level = sym as i32 + 1;
             } else {
                 let ctx = self.get_coeff_base_ctx(tx_sz, tx_class, pos, c as usize, false, bwl, adj_w, adj_h);
                 level = self
                     .sd
-                    .read_symbol(&mut self.cdf.coeff_base[self.qctx][tx_sz_ctx][ptype][ctx])
+                    .read_symbol(&mut self.cdf.coeff_base[0][tx_sz_ctx][ptype][ctx])
                     as i32;
             }
             let mut level = level;
@@ -6962,7 +6996,7 @@ impl<'a> TileDecoder<'a> {
                 for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
                     let ctx = self.coeff_br_ctx(tx_class, pos, bwl, adj_w, adj_h);
                     let sym = self.sd.read_symbol(
-                        &mut self.cdf.coeff_br[self.qctx][tx_sz_ctx.min(TX_32X32)][ptype][ctx],
+                        &mut self.cdf.coeff_br[0][tx_sz_ctx.min(TX_32X32)][ptype][ctx],
                     );
                     level += sym as i32;
                     if sym < (BR_CDF_SIZE - 1) as u8 {
@@ -6980,7 +7014,7 @@ impl<'a> TileDecoder<'a> {
             if self.quant[pos] != 0 {
                 if c == 0 {
                     let ctx = self.dc_sign_ctx(plane, tx_sz, x4, y4);
-                    sign = self.sd.read_symbol(&mut self.cdf.dc_sign[self.qctx][ptype][ctx]) as i32;
+                    sign = self.sd.read_symbol(&mut self.cdf.dc_sign[0][ptype][ctx]) as i32;
                 } else {
                     sign = self.sd.read_literal(1) as i32;
                 }
@@ -6991,7 +7025,8 @@ impl<'a> TileDecoder<'a> {
                 let mut length = 0;
                 loop {
                     length += 1;
-                    if length > 32 {
+                    // Levels keep 20 bits, so a longer code has no meaning.
+                    if length > 20 {
                         return Err(Error::Invalid("coefficient level overflow"));
                     }
                     let bit = self.sd.read_literal(1);
@@ -7118,9 +7153,10 @@ impl<'a> TileDecoder<'a> {
                 } else {
                     q
                 };
-                let dq = self.quant[i * tw + j] * q2;
-                let sign = if dq < 0 { -1 } else { 1 };
-                let dq2 = sign * ((dq.abs() & 0xFFFFFF) >> dq_shift);
+                // A 20-bit level times the quantiser needs more than 32 bits.
+                let dq = self.quant[i * tw + j] as i64 * q2 as i64;
+                let magnitude = ((dq.abs() & 0xFFFFFF) >> dq_shift) as i32;
+                let dq2 = if dq < 0 { -magnitude } else { magnitude };
                 self.dq_scratch[i][j] = clip3(lo, hi, dq2);
             }
         }
@@ -7133,8 +7169,7 @@ impl<'a> TileDecoder<'a> {
             &mut self.res_scratch,
         );
         let stride = self.plane_stride(plane);
-        let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
-        let plane_h = (self.mi_rows * MI_SIZE) >> suby;
+        let plane_h = self.plane_height(plane);
         #[cfg(target_arch = "x86_64")]
         let use_avx2_add = !flip_lr
             && !flip_ud
@@ -7351,7 +7386,8 @@ impl<'a> TileDecoder<'a> {
                 for uc in 0..unit_cols {
                     let idx = ur as usize * unit_cols + uc;
                     let x = (uc * unit_size) as i32;
-                    let w = unit_size.min(pw - x as usize);
+                    // The last unit also takes what is left of the row.
+                    let w = if uc + 1 == unit_cols { pw - x as usize } else { unit_size };
                     let h = (y1 - band_y) as usize;
                     if w == 0 || h == 0 {
                         continue;
@@ -8235,7 +8271,7 @@ const SGR_A2_TABLE: [i32; 255] = {
 
     fn plane_height(&self, plane: usize) -> usize {
         let suby = if plane > 0 && self.subsampling_y() { 1 } else { 0 };
-        (self.mi_rows * MI_SIZE) >> suby
+        (self.mi_rows * MI_SIZE).next_multiple_of(64) >> suby
     }
 
     #[inline]
@@ -9193,8 +9229,9 @@ const SGR_A2_TABLE: [i32; 255] = {
         let sec_taps = CDEF_SEC_TAPS[tap_set];
         // Interior blocks: every tap sample is available, so the per-tap
         // bounds checks can be skipped.
+        let plane_w = (self.mi_cols * MI_SIZE) >> subx;
         let plane_h = (self.mi_rows * MI_SIZE) >> suby;
-        if x0 >= 2 && y0 >= 2 && x0 + w + 1 < stride && y0 + h + 1 < plane_h {
+        if x0 >= 2 && y0 >= 2 && x0 + w + 1 < plane_w && y0 + h + 1 < plane_h {
             let mut taps = [(0i32, 0i32, 0i32, 0i32); 12];
             let mut ti = 0;
             for k in 0..2usize {
@@ -9240,25 +9277,33 @@ const SGR_A2_TABLE: [i32; 255] = {
                 }
                 return;
             }
+            // Row by row, so that each tap is a plain loop over samples. A
+            // tap of strength 0 adds nothing, and cannot matter to the final
+            // clip either: the sum never leaves the range of the other taps.
             for i in 0..h {
-                for j in 0..w {
-                    let base = (y0 + i) * stride + x0 + j;
-                    let x = orig[plane][base] as i32;
-                    let mut sum = 0i32;
-                    let mut max = x;
-                    let mut min = x;
-                    for &(off, tap, thr, adj) in &taps {
-                        let p = orig[plane][(base as i32 + off) as usize] as i32;
-                        sum += tap * cdef_constrain_adj(p - x, thr, adj);
-                        if p > max {
-                            max = p;
-                        }
-                        if p < min {
-                            min = p;
-                        }
+                let base = (y0 + i) * stride + x0;
+                let mut x = [0i32; 8];
+                for (x, &v) in x[..w].iter_mut().zip(&orig[plane][base..]) {
+                    *x = v as i32;
+                }
+                let (mut sum, mut min, mut max) = ([0i32; 8], x, x);
+                for &(off, tap, threshold, adj) in taps.iter().filter(|tap| tap.2 != 0) {
+                    let from = (base as i32 + off) as usize;
+                    let source = &orig[plane][from..from + w];
+                    for j in 0..w {
+                        let p = source[j] as i32;
+                        let diff = p - x[j];
+                        let size = diff.abs();
+                        let limited = size.min((threshold - (size >> adj)).max(0));
+                        sum[j] += tap * if diff < 0 { -limited } else { limited };
+                        min[j] = min[j].min(p);
+                        max[j] = max[j].max(p);
                     }
-                    let v = x + ((8 + sum - (sum < 0) as i32) >> 4);
-                    self.planes[plane][base] = clip3(min, max, v) as u16;
+                }
+                let out = &mut self.planes[plane][base..base + w];
+                for j in 0..w {
+                    let v = x[j] + ((8 + sum[j] - (sum[j] < 0) as i32) >> 4);
+                    out[j] = v.clamp(min[j], max[j]) as u16;
                 }
             }
             return;
@@ -9273,7 +9318,7 @@ const SGR_A2_TABLE: [i32; 255] = {
                     for sign in [-1i32, 1i32] {
                         let (p, available) = cdef_get_at(
                             orig, plane, x0, y0, i, j, dir, k, sign, subx, suby,
-                            self.mi_cols, self.mi_rows,
+                            self.mi_cols, self.mi_rows, stride,
                         );
                         if available {
                             sum += pri_taps[k] * cdef_constrain_adj(p - x, pri_str, pri_adj);
@@ -9284,7 +9329,7 @@ const SGR_A2_TABLE: [i32; 255] = {
                             let d = ((dir as i32 + dir_off) & 7) as usize;
                             let (s, available) = cdef_get_at(
                                 orig, plane, x0, y0, i, j, d, k, sign, subx, suby,
-                                self.mi_cols, self.mi_rows,
+                                self.mi_cols, self.mi_rows, stride,
                             );
                             if available {
                                 sum += sec_taps[k] * cdef_constrain_adj(s - x, sec_str, sec_adj);
@@ -9359,7 +9404,12 @@ const SGR_A2_TABLE: [i32; 255] = {
             upscaled_width: self.hdr.upscaled_width,
             order_hint: self.hdr.order_hint,
             frame_id: self.hdr.current_frame_id,
-            segment_ids: self.segment_ids.clone(),
+            // Without a new map, the previous one is carried on unchanged.
+            segment_ids: if self.hdr.segmentation_enabled && !self.hdr.seg_update_map {
+                self.prev_segment_ids.clone()
+            } else {
+                self.segment_ids.clone()
+            },
             mv: self.mv.clone(),
             ref_frames_mv: self.ref_frames_mv.clone(),
             mf_refs,
@@ -9367,7 +9417,11 @@ const SGR_A2_TABLE: [i32; 255] = {
             y_modes: self.y_modes.clone(),
             comp_groups: self.comp_groups.clone(),
             compound_idxs: self.compound_idxs.clone(),
-            cdfs: self.cdf.clone(),
+            cdfs: if self.hdr.disable_frame_end_update_cdf {
+                (*self.frame_cdf).clone()
+            } else {
+                self.cdf.clone()
+            },
             gm_params: self.hdr.gm_params,
             seg_feature_enabled: self.hdr.seg_feature_enabled,
             seg_feature_data: self.hdr.seg_feature_data,
@@ -9381,13 +9435,16 @@ const SGR_A2_TABLE: [i32; 255] = {
             film_grain: self.hdr.film_grain.clone(),
             render_width: self.hdr.render_width,
             render_height: self.hdr.render_height,
+            color: self.seq.color,
+            loop_filter_ref_deltas: self.hdr.loop_filter_ref_deltas,
+            loop_filter_mode_deltas: self.hdr.loop_filter_mode_deltas,
         }
     }
 
-    pub fn into_decoded(self) -> Decoded {
+    pub fn into_decoded(self: Box<Self>) -> Decoded {
         let width = self
             .upscaled_stride
-            .unwrap_or_else(|| self.mi_cols * MI_SIZE);
+            .unwrap_or_else(|| self.plane_stride(0));
         Decoded {
             planes: self.planes,
             width,
@@ -9434,6 +9491,66 @@ const SGR_A2_TABLE: [i32; 255] = {
     }
 }
 
+/// Block inter prediction (section 7.11.3.4) for a reference of the frame's
+/// own size: the sample position then steps by one, so a block uses a single
+/// filter in each direction and rows and columns can be whole loops.
+///
+/// `source` is the plane with its stride, last column and last row; `at` the
+/// integer part of the position. The result matches the scaled path exactly.
+#[allow(clippy::too_many_arguments)]
+fn filter_unscaled(
+    source: (&[u16], usize, i64, i64),
+    at: (i64, i64),
+    size: (usize, usize),
+    taps_h: &[i32; 8],
+    taps_v: &[i32; 8],
+    round: (u32, u32),
+    scratch: &mut Vec<i32>,
+    out: &mut [i32],
+) {
+    let (samples, stride, last_x, last_y) = source;
+    let (w, h) = size;
+    // Rows that only zero taps would read are not filtered at all.
+    let used = |tap: &i32| *tap != 0;
+    let first = taps_v.iter().position(used).unwrap_or(0);
+    let last = taps_v.iter().rposition(used).unwrap_or(0);
+    let rows = h + last - first;
+    scratch.clear();
+    scratch.resize(rows * w, (1 << round.0) >> 1);
+    let col = at.0 - 3;
+    let mut edge = [0u16; 128 + 7];
+    for (r, line) in scratch.chunks_exact_mut(w).enumerate() {
+        let row = (at.1 - 3 + (first + r) as i64).clamp(0, last_y) as usize * stride;
+        let line_in = if col >= 0 && col + w as i64 + 6 <= last_x {
+            &samples[row + col as usize..][..w + 7]
+        } else {
+            for (c, sample) in edge[..w + 7].iter_mut().enumerate() {
+                *sample = samples[row + (col + c as i64).clamp(0, last_x) as usize];
+            }
+            &edge[..w + 7]
+        };
+        for (t, &tap) in taps_h.iter().enumerate().filter(|(_, tap)| used(tap)) {
+            for (sum, &sample) in line.iter_mut().zip(&line_in[t..]) {
+                *sum += tap * sample as i32;
+            }
+        }
+        for sum in line {
+            *sum >>= round.0;
+        }
+    }
+    for (r, line) in out.chunks_exact_mut(w).take(h).enumerate() {
+        line.fill((1 << round.1) >> 1);
+        for (t, &tap) in taps_v[first..=last].iter().enumerate() {
+            for (sum, &v) in line.iter_mut().zip(&scratch[(r + t) * w..]) {
+                *sum += tap * v;
+            }
+        }
+        for sum in line {
+            *sum >>= round.1;
+        }
+    }
+}
+
 /// `get_random_number()` from section 7.18.3.2.
 fn grain_random_number(rr: &mut u32, bits: u32) -> i32 {
     let bit = (((*rr >> 0) ^ (*rr >> 1) ^ (*rr >> 3) ^ (*rr >> 12)) & 1) as i32;
@@ -9473,6 +9590,7 @@ fn cdef_get_at(
     suby: usize,
     mi_cols: usize,
     mi_rows: usize,
+    stride: usize,
 ) -> (i32, bool) {
     let dir_table = CDEF_DIRECTIONS[dir][k];
     let dy = dir_table[0];
@@ -9485,7 +9603,6 @@ fn cdef_get_at(
     let candidate_r = ((y as usize) << suby) >> MI_SIZE_LOG2;
     let candidate_c = ((x as usize) << subx) >> MI_SIZE_LOG2;
     if candidate_c < mi_cols && candidate_r < mi_rows {
-        let stride = (mi_cols * MI_SIZE) >> subx;
         (orig[plane][y as usize * stride + x as usize] as i32, true)
     } else {
         (0, false)
@@ -9517,9 +9634,14 @@ const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
 
 fn is_tx_type_in_set(tx_set: usize, tx_type: usize, is_inter: bool) -> bool {
     if is_inter {
-        // Inter sets are not needed for the intra path.
-        let _ = (tx_set, tx_type);
-        true
+        // Tx_Type_In_Set_Inter: all sixteen types, all but the
+        // one-dimensional ADSTs, or DCT_DCT and IDTX alone.
+        match tx_set {
+            TX_SET_INTER_1 => true,
+            TX_SET_INTER_2 => tx_type < V_ADST,
+            TX_SET_INTER_3 => tx_type == DCT_DCT || tx_type == IDTX,
+            _ => tx_type == DCT_DCT,
+        }
     } else {
         TX_TYPE_IN_SET_INTRA[tx_set][tx_type] != 0
     }
@@ -9579,5 +9701,56 @@ fn mcol_scan(tx_sz: usize) -> &'static [u16] {
         TX_4X16 => &MCOL_SCAN_4X16,
         TX_16X4 => &MCOL_SCAN_16X4,
         _ => &MCOL_SCAN_4X4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unscaled_filter_matches_its_definition() {
+        // A plane wider than its frame, with samples outside it that must
+        // never be read.
+        let (stride, width, height) = (48usize, 37i64, 21i64);
+        let mut plane = vec![u16::MAX; stride * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                plane[y * stride + x] = ((x * 97 + y * 389) % 1024) as u16;
+            }
+        }
+        let sample = |x: i64, y: i64| {
+            let (x, y) = (x.clamp(0, width - 1), y.clamp(0, height - 1));
+            plane[y as usize * stride + x as usize] as i32
+        };
+        // Inside, across each edge, and fully outside the frame.
+        for (x0, y0) in [(8, 6), (-5, -3), (30, 14), (-60, 5), (70, 40), (10, 0)] {
+            for (h_filter, v_filter) in [(0, 0), (0, 7), (3, 0), (8, 11)] {
+                for (set, (w, h)) in [(0, (16, 8)), (2, (8, 16)), (4, (4, 4)), (5, (2, 4))] {
+                    let taps_h = &SUBPEL_FILTERS[set][h_filter];
+                    let taps_v = &SUBPEL_FILTERS[set][v_filter];
+                    let mut out = vec![0; w * h];
+                    filter_unscaled(
+                        (&plane, stride, width - 1, height - 1),
+                        (x0, y0),
+                        (w, h),
+                        taps_h,
+                        taps_v,
+                        (3, 11),
+                        &mut vec![7; 3],
+                        &mut out,
+                    );
+                    for (i, &got) in out.iter().enumerate() {
+                        let (x, y) = (x0 + (i % w) as i64, y0 + (i / w) as i64);
+                        let row = |t: i64| {
+                            let sum = (0..8).map(|k| taps_h[k as usize] * sample(x + k - 3, y + t - 3));
+                            round2(sum.sum(), 3)
+                        };
+                        let sum: i32 = (0..8).map(|t| taps_v[t as usize] * row(t)).sum();
+                        assert_eq!(got, round2(sum, 11), "at {x},{y} filters {h_filter},{v_filter}");
+                    }
+                }
+            }
+        }
     }
 }

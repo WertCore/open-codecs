@@ -197,7 +197,12 @@ pub struct RefContext {
     pub seg_feature_enabled: [[[bool; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
     pub seg_feature_data: [[[i32; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
     pub ref_film_grain_params: [Option<FilmGrainParams>; NUM_REF_FRAMES],
+    pub ref_lf_ref_deltas: [[i32; TOTAL_REFS_PER_FRAME]; NUM_REF_FRAMES],
+    pub ref_lf_mode_deltas: [[i32; 2]; NUM_REF_FRAMES],
 }
+
+/// `loop_filter_ref_deltas` as `setup_past_independence()` leaves them.
+pub(crate) const DEFAULT_LF_REF_DELTAS: [i32; TOTAL_REFS_PER_FRAME] = [1, 0, 0, 0, -1, 0, -1, -1];
 
 impl Default for RefContext {
     fn default() -> Self {
@@ -223,6 +228,8 @@ impl Default for RefContext {
             seg_feature_enabled: [[[false; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
             seg_feature_data: [[[0; SEG_LVL_MAX]; MAX_SEGMENTS]; NUM_REF_FRAMES],
             ref_film_grain_params: std::array::from_fn(|_| None),
+            ref_lf_ref_deltas: [DEFAULT_LF_REF_DELTAS; NUM_REF_FRAMES],
+            ref_lf_mode_deltas: [[0; 2]; NUM_REF_FRAMES],
         }
     }
 }
@@ -283,9 +290,20 @@ pub fn parse_uncompressed_header_with_refs(
         frame_type = FrameType::Key;
         error_resilient_mode = true;
     } else {
+        // temporal_point_info() is present unless pictures are equally spaced.
+        let time_bits = match (seq.decoder_model, seq.timing) {
+            (Some(model), Some(timing)) if !timing.equal_picture_interval => {
+                model.frame_presentation_time_length_minus_1 as u32 + 1
+            }
+            _ => 0,
+        };
         show_existing_frame = br.flag()?;
         if show_existing_frame {
             let frame_to_show_idx = br.u(3)? as u8;
+            let _frame_presentation_time = br.u(time_bits)?;
+            if seq.frame_id_numbers_present {
+                let _display_frame_id = br.u(id_len)?;
+            }
             return Ok(FrameHeader {
         frame_to_show_idx,
         show_existing_frame: true,
@@ -385,6 +403,7 @@ pub fn parse_uncompressed_header_with_refs(
         frame_type = FrameType::from_code(br.u(2)? as u8);
         show_frame = br.flag()?;
         if show_frame {
+            let _frame_presentation_time = br.u(time_bits)?;
             showable_frame = frame_type != FrameType::Key;
         } else {
             showable_frame = br.flag()?;
@@ -547,6 +566,9 @@ pub fn parse_uncompressed_header_with_refs(
                     frame_height = refs.ref_frame_height[b];
                     render_width = refs.ref_render_width[b];
                     render_height = refs.ref_render_height[b];
+                    if upscaled_width == 0 || frame_height == 0 {
+                        return Err(Error::Invalid("frame size taken from a missing reference"));
+                    }
                     found = true;
                     break;
                 }
@@ -651,11 +673,20 @@ pub fn parse_uncompressed_header_with_refs(
     let coded_lossless = compute_coded_lossless(&quant, &seg);
     let all_lossless = coded_lossless && frame_width == upscaled_width;
 
+    // The deltas carry over from the primary reference (load_previous()).
+    let (prev_ref_deltas, prev_mode_deltas) = if primary_ref_frame == PRIMARY_REF_NONE {
+        (DEFAULT_LF_REF_DELTAS, [0; 2])
+    } else {
+        let buf = ref_frame_idx[primary_ref_frame as usize] as usize;
+        (refs.ref_lf_ref_deltas[buf], refs.ref_lf_mode_deltas[buf])
+    };
     let lf = parse_loop_filter(
         &mut br,
         seq,
         coded_lossless,
         allow_intrabc,
+        prev_ref_deltas,
+        prev_mode_deltas,
     )?;
 
     let cdef = parse_cdef(&mut br, seq, coded_lossless, allow_intrabc)?;
@@ -755,7 +786,6 @@ pub fn parse_uncompressed_header_with_refs(
         show_frame,
         showable_frame,
         refs,
-        primary_ref_frame,
         &ref_frame_idx,
     )?;
 
@@ -1038,6 +1068,9 @@ fn parse_tile_info(
 
     let cols = mi_col_starts.len() - 1;
     let rows = mi_row_starts.len() - 1;
+    if cols > MAX_TILE_COLS || rows > MAX_TILE_ROWS {
+        return Err(Error::Invalid("frame has too many tiles"));
+    }
     let (context_update_tile_id, size_bytes) = if cols_log2 > 0 || rows_log2 > 0 {
         let id = br.u(cols_log2 as u32 + rows_log2 as u32)?;
         let bytes = br.u(2)? as usize + 1;
@@ -1147,6 +1180,7 @@ fn parse_segmentation(
     let (mut seg_update_map, mut seg_temporal_update, mut seg_update_data) = (false, false, false);
     if enabled {
         let update_data = if primary_ref_frame == PRIMARY_REF_NONE {
+            seg_update_map = true;
             true
         } else {
             seg_update_map = br.flag()?;
@@ -1240,24 +1274,20 @@ fn parse_loop_filter(
     seq: &SequenceHeader,
     coded_lossless: bool,
     allow_intrabc: bool,
+    mut ref_deltas: [i32; TOTAL_REFS_PER_FRAME],
+    mut mode_deltas: [i32; 2],
 ) -> Result<LoopFilter> {
     let mut level = [0u8; 4];
     let mut sharpness = 0;
     let mut delta_enabled = false;
-    let mut ref_deltas = [0i32; TOTAL_REFS_PER_FRAME];
-    let mut mode_deltas = [0i32; 2];
-    ref_deltas[INTRA_FRAME as usize] = 1;
-    ref_deltas[GOLDEN_FRAME as usize] = -1;
-    ref_deltas[ALTREF_FRAME as usize] = -1;
-    ref_deltas[ALTREF2_FRAME as usize] = -1;
 
     if coded_lossless || allow_intrabc {
         return Ok(LoopFilter {
             level,
             sharpness,
             delta_enabled,
-            ref_deltas,
-            mode_deltas,
+            ref_deltas: DEFAULT_LF_REF_DELTAS,
+            mode_deltas: [0; 2],
         });
     }
     level[0] = br.u(6)? as u8;
@@ -1409,7 +1439,6 @@ fn parse_film_grain(
     show_frame: bool,
     showable_frame: bool,
     refs: &RefContext,
-    primary_ref_frame: u8,
     ref_frame_idx: &[u8; REFS_PER_FRAME],
 ) -> Result<Option<FilmGrainParams>> {
     if !seq.film_grain_params_present || (!show_frame && !showable_frame) {
@@ -1429,20 +1458,20 @@ fn parse_film_grain(
         true
     };
     if !update_grain {
-        // Reuse the primary reference frame's stored grain parameters
-        // (only the seed was signalled for this frame).
-        if primary_ref_frame == PRIMARY_REF_NONE {
-            return Err(Error::Unsupported("film grain reuse across frames"));
+        // load_grain_params(): everything but the seed, including whether
+        // grain is applied at all, comes from the named reference.
+        let idx = br.u(3)? as u8;
+        if !ref_frame_idx.contains(&idx) {
+            return Err(Error::Invalid("film grain taken from a frame that is not a reference"));
         }
-        let buf = ref_frame_idx[primary_ref_frame as usize] as usize;
-        let mut prev = refs.ref_film_grain_params[buf]
-            .clone()
-            .ok_or(Error::Unsupported("film grain reuse across frames"))?;
-        prev.grain_seed = g.grain_seed;
-        prev.apply_grain = true;
-        return Ok(Some(prev));
+        return Ok(refs.ref_film_grain_params[idx as usize].clone().map(|prev| {
+            FilmGrainParams { grain_seed: g.grain_seed, ..prev }
+        }));
     }
     g.num_y_points = br.u(4)? as u8;
+    if g.num_y_points > 14 {
+        return Err(Error::Invalid("num_y_points exceeds 14"));
+    }
     for i in 0..g.num_y_points as usize {
         g.point_y_value[i] = br.u(8)? as u8;
         g.point_y_scaling[i] = br.u(8)? as u8;
@@ -1456,11 +1485,17 @@ fn parse_film_grain(
         g.num_cr_points = 0;
     } else {
         g.num_cb_points = br.u(4)? as u8;
+        if g.num_cb_points > 10 {
+            return Err(Error::Invalid("num_cb_points exceeds 10"));
+        }
         for i in 0..g.num_cb_points as usize {
             g.point_cb_value[i] = br.u(8)? as u8;
             g.point_cb_scaling[i] = br.u(8)? as u8;
         }
         g.num_cr_points = br.u(4)? as u8;
+        if g.num_cr_points > 10 {
+            return Err(Error::Invalid("num_cr_points exceeds 10"));
+        }
         for i in 0..g.num_cr_points as usize {
             g.point_cr_value[i] = br.u(8)? as u8;
             g.point_cr_scaling[i] = br.u(8)? as u8;

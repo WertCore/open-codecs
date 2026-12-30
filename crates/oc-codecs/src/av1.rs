@@ -37,8 +37,7 @@ impl Codec for Av1 {
 
     fn create(&self) -> Box<dyn FrameDecoder> {
         Box::new(Av1Decoder {
-            seq: None,
-            state: oc_av1::DecoderState::new(),
+            decoder: oc_av1::Decoder::new(),
             pending: VecDeque::new(),
         })
     }
@@ -75,77 +74,34 @@ impl Codec for Av1 {
 }
 
 struct Av1Decoder {
-    seq: Option<oc_av1::SequenceHeader>,
-    state: oc_av1::DecoderState,
+    decoder: oc_av1::Decoder,
     pending: VecDeque<Frame>,
-}
-
-impl Av1Decoder {
-    fn process(&mut self, obu: &oc_av1::Obu<'_>) -> Result<(), String> {
-        match obu.obu_type {
-            oc_av1::ObuType::SequenceHeader => {
-                self.seq = Some(
-                    oc_av1::sequence::parse_sequence_header(obu.payload)
-                        .map_err(|error| error.to_string())?,
-                );
-                Ok(())
-            }
-            oc_av1::ObuType::Frame | oc_av1::ObuType::FrameHeader => {
-                let seq = self
-                    .seq
-                    .as_ref()
-                    .ok_or_else(|| "AV1 frame before the sequence header".to_string())?;
-                if let Some(slot) = oc_av1::frame::peek_show_existing(seq, obu.payload) {
-                    let img = self
-                        .state
-                        .display_frame(slot)
-                        .ok_or_else(|| "show_existing_frame with no stored frame".to_string())?;
-                    self.pending.push_back(frame_of(img, seq));
-                    return Ok(());
-                }
-                let ctx = self.state.ref_context();
-                let hdr = oc_av1::frame::parse_uncompressed_header_with_refs(
-                    seq,
-                    obu.payload,
-                    obu.temporal_id,
-                    obu.spatial_id,
-                    &ctx,
-                )
-                .map_err(|error| error.to_string())?;
-                let show = hdr.show_frame;
-                let img = oc_av1::decode_frame_with_state(seq, &hdr, obu.payload, &mut self.state)
-                    .map_err(|error| error.to_string())?;
-                if show {
-                    self.pending.push_back(frame_of(img, seq));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
 }
 
 impl FrameDecoder for Av1Decoder {
     fn decode(&mut self, unit: &[u8]) -> Result<Option<Frame>, String> {
         let obus = oc_av1::obu::parse_obus(unit).map_err(|error| error.to_string())?;
         for obu in &obus {
-            self.process(obu)?;
+            let shown = self.decoder.decode_obu(obu).map_err(|error| error.to_string())?;
+            self.pending.extend(shown.map(frame_of));
         }
         Ok(self.pending.pop_front())
     }
 
     fn flush(&mut self) -> Vec<Result<Frame, String>> {
+        self.pending.extend(self.decoder.flush().map(frame_of));
         self.pending.drain(..).map(Ok).collect()
     }
 }
 
 /// Move the decoder's tightly packed planes into the neutral frame.
-fn frame_of(img: oc_av1::Decoded, seq: &oc_av1::SequenceHeader) -> Frame {
-    let chroma = if seq.color.mono_chrome {
+fn frame_of(shown: oc_av1::Shown) -> Frame {
+    let oc_av1::Shown { picture: img, color } = shown;
+    let chroma = if color.mono_chrome {
         Chroma::Monochrome
-    } else if seq.color.subsampling_x && seq.color.subsampling_y {
+    } else if color.subsampling_x && color.subsampling_y {
         Chroma::Yuv420
-    } else if seq.color.subsampling_x {
+    } else if color.subsampling_x {
         Chroma::Yuv422
     } else {
         Chroma::Yuv444
@@ -171,7 +127,7 @@ fn frame_of(img: oc_av1::Decoded, seq: &oc_av1::SequenceHeader) -> Frame {
         info: FrameInfo {
             width,
             height,
-            bit_depth: seq.color.bit_depth,
+            bit_depth: color.bit_depth,
             chroma,
         },
         y: plane(y, width, height),
