@@ -2482,111 +2482,25 @@ class ViewerActivity : Activity() {
     // ------------------------------------------------------------------
     // Share / save / wallpaper (bitmap captured + protected in flight)
 
+    /** Opens the iPhone-Photos-style share sheet for the current item. */
     private fun showShareDialog() {
-        val item = currentItem()
-        if (item?.isVideo == true) {
-            // Videos share as-is; there is no bitmap to re-encode.
-            startActivity(
-                Intent.createChooser(
-                    Intent(Intent.ACTION_SEND).apply {
-                        type = item.mime.ifBlank { "video/*" }
-                        putExtra(Intent.EXTRA_STREAM, item.uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    },
-                    getString(R.string.share),
-                ),
-            )
-            return
-        }
-        val bitmap = currentBitmap() ?: return
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(8))
-        }
-        val qualityLabel = TextView(this).apply {
-            text = getString(R.string.jpeg_quality, 85)
-            contentDescription = getString(R.string.jpeg_quality_description)
-        }
-        val qualityBar = SeekBar(this).apply {
-            min = 10
-            max = 100
-            progress = 85
-            contentDescription = getString(R.string.jpeg_quality_description)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    qualityLabel.text = getString(R.string.jpeg_quality, progress)
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
-                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
-            })
-        }
-        val pngButton = Button(this).apply {
-            text = getString(R.string.share_png)
-            contentDescription = getString(R.string.share_png)
-            minimumHeight = dp(48)
-        }
-        val jpegButton = Button(this).apply {
-            text = getString(R.string.share_jpeg)
-            contentDescription = getString(R.string.share_jpeg)
-            minimumHeight = dp(48)
-        }
-        container.addView(pngButton)
-        container.addView(qualityLabel)
-        container.addView(qualityBar)
-        container.addView(jpegButton)
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.share))
-            .setView(container)
-            .setNegativeButton(getString(R.string.close), null)
-            .create()
-        pngButton.setOnClickListener {
-            dialog.dismiss()
-            shareAs(bitmap, isJpeg = false, quality = 100, extension = "png", mime = "image/png")
-        }
-        jpegButton.setOnClickListener {
-            dialog.dismiss()
-            shareAs(bitmap, isJpeg = true, quality = qualityBar.progress, extension = "jpg", mime = "image/jpeg")
-        }
-        dialog.show()
+        val item = currentItem() ?: return
+        if (items.isEmpty()) return
+        val bitmap = if (item.isVideo) null else currentBitmap()
+        ShareSheet(
+            this,
+            items.toList(),
+            setOf(item.uri.toString()),
+            thumbLoader,
+            bitmap,
+            item,
+        ).show()
     }
 
     /** Encodes [bitmap] with our own `oc-image` PNG/JPEG encoder (no platform codec). */
     private fun encodeBitmap(bitmap: Bitmap, isJpeg: Boolean, quality: Int): ByteArray {
         val image = ImageNative()
         return if (isJpeg) image.encodeJpeg(bitmap, quality) else image.encodePng(bitmap)
-    }
-
-    private fun shareAs(bitmap: Bitmap, isJpeg: Boolean, quality: Int, extension: String, mime: String) {
-        protectedBitmaps.add(bitmap)
-        runOnExecutor {
-            var uri: Uri? = null
-            try {
-                val dir = ShareCacheProvider.sharedDir(this)
-                // Unique name: a fixed shared.png would overwrite a previous
-                // share a receiver may still be reading (review L16).
-                val file = File(dir, "shared-${System.currentTimeMillis()}.$extension")
-                FileOutputStream(file).use { out -> out.write(encodeBitmap(bitmap, isJpeg, quality)) }
-                uri = ShareCacheProvider.uriFor(this, file)
-            } catch (_: Exception) {
-                uri = null
-            } catch (_: OutOfMemoryError) {
-                uri = null
-            }
-            val shareUri = uri
-            runOnUiThread {
-                releaseProtected(bitmap)
-                if (shareUri == null) {
-                    Toast.makeText(this, getString(R.string.share_failed), Toast.LENGTH_SHORT).show()
-                    return@runOnUiThread
-                }
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = mime
-                    putExtra(Intent.EXTRA_STREAM, shareUri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(Intent.createChooser(intent, getString(R.string.share)))
-            }
-        }
     }
 
     private fun saveCopy() {

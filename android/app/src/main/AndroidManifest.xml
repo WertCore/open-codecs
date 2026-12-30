@@ -31,6 +31,37 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- Android 11+ package visibility: the share sheet lists the
+         device's real share-target apps (icons + labels) via
+         PackageManager.queryIntentActivities for single and multiple
+         photo/video/mixed shares. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="video/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="video/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -149,13 +180,17 @@
                 <data android:mimeType="image/png" />
                 <data android:mimeType="image/webp" />
                 <data android:mimeType="image/gif" />
+                <data android:mimeType="video/mp4" />
+                <data android:mimeType="video/x-matroska" />
+                <data android:mimeType="video/webm" />
+                <data android:mimeType="video/quicktime" />
             </intent-filter>
         </activity>
 
-        <!-- Serves only the re-encoded image written under
-             cache/shared for ACTION_SEND shares.  Framework
-             ContentProvider (no AndroidX FileProvider dependency);
-             see ShareCacheProvider. -->
+        <!-- Serves only prepared share files (re-encoded images and
+             byte-copied photos/videos) written under cache/shared for
+             ACTION_SEND shares.  Framework ContentProvider (no
+             AndroidX FileProvider dependency); see ShareCacheProvider. -->
         <provider
             android:name=".ShareCacheProvider"
             android:authorities="${applicationId}.sharecache"

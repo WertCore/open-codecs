@@ -1587,14 +1587,18 @@ class GalleryActivity : Activity() {
 
     private fun shareSelected() {
         if (selectedUris.isEmpty()) return
-        val uris = ArrayList(selectedUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() })
-        if (uris.isEmpty()) return
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "image/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val chosen = selectedUris.mapNotNull { key ->
+            allItems.firstOrNull { it.uri.toString() == key }
         }
-        startActivity(Intent.createChooser(intent, getString(R.string.share)))
+        if (chosen.isEmpty()) return
+        ShareSheet(
+            this,
+            chosen,
+            chosen.mapTo(LinkedHashSet()) { it.uri.toString() },
+            thumbLoader,
+        ) {
+            if (selectionMode) exitSelection()
+        }.show()
     }
 
     private fun confirmDeleteSelected() {
