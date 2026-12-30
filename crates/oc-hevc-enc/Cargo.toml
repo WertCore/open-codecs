@@ -7,6 +7,7 @@ license.workspace = true
 description = "Pure-Rust HEVC (H.265) encoder"
 
 [dependencies]
+oc-bitstream = { path = "../oc-bitstream" }
 oc-hevc = { path = "../oc-hevc" }
 oc-mp4 = { path = "../oc-mp4" }
 

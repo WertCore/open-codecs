@@ -1,4 +1,7 @@
-//! NAL unit framing for HEVC.
+//! NAL unit headers for HEVC, and the framing it shares with the other NAL
+//! based codecs.
+
+pub use oc_bitstream::nal::{split_annex_b, split_length_prefixed, starts_annex_b};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NalHeader {
@@ -83,57 +86,4 @@ pub fn nal_type_name(nal_type: u8) -> &'static str {
         40 => "SUFFIX_SEI",
         _ => "RESERVED",
     }
-}
-
-/// Splits an Annex-B byte stream into NAL units (start codes stripped).
-pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0usize;
-    while i + 2 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut out = Vec::with_capacity(starts.len());
-    for (idx, &start) in starts.iter().enumerate() {
-        let end = if idx + 1 < starts.len() {
-            let mut end = starts[idx + 1] - 3;
-            while end > start && data[end - 1] == 0 {
-                end -= 1;
-            }
-            end
-        } else {
-            let mut end = data.len();
-            while end > start && data[end - 1] == 0 {
-                end -= 1;
-            }
-            end
-        };
-        if end > start {
-            out.push(&data[start..end]);
-        }
-    }
-    out
-}
-
-/// Splits a length-prefixed sample into NAL units.
-pub fn split_length_prefixed(data: &[u8], length_size: usize) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + length_size <= data.len() {
-        let mut len = 0usize;
-        for k in 0..length_size {
-            len = (len << 8) | data[pos + k] as usize;
-        }
-        pos += length_size;
-        if len == 0 || pos + len > data.len() {
-            break;
-        }
-        out.push(&data[pos..pos + len]);
-        pos += len;
-    }
-    out
 }

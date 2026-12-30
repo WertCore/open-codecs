@@ -14,6 +14,8 @@
 
 use crate::error::{Error, Result};
 
+pub use oc_bitstream::nal::{split_annex_b, split_length_prefixed, starts_annex_b};
+
 pub const NAL_TRAIL: u8 = 0;
 pub const NAL_STSA: u8 = 1;
 pub const NAL_RADL: u8 = 2;
@@ -129,62 +131,6 @@ pub fn nal_type_name(nal_unit_type: u8) -> &'static str {
         27 => "RSV_NVCL_27",
         _ => "RESERVED",
     }
-}
-
-pub fn starts_annex_b(data: &[u8]) -> bool {
-    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
-}
-
-/// Splits an Annex-B byte stream into NAL units (start codes stripped,
-/// trailing zero bytes that belong to the next start code removed).
-pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    while i + 2 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut out = Vec::with_capacity(starts.len());
-    for (idx, &start) in starts.iter().enumerate() {
-        let mut end = if idx + 1 < starts.len() {
-            starts[idx + 1] - 3
-        } else {
-            data.len()
-        };
-        while end > start && data[end - 1] == 0 && idx + 1 < starts.len() {
-            end -= 1;
-        }
-        if end > start {
-            out.push(&data[start..end]);
-        }
-    }
-    out
-}
-
-/// Splits a length-prefixed sample into NAL units.
-pub fn split_length_prefixed(data: &[u8], length_size: usize) -> Vec<&[u8]> {
-    if length_size == 0 || length_size > 4 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + length_size <= data.len() {
-        let mut len = 0usize;
-        for k in 0..length_size {
-            len = (len << 8) | data[pos + k] as usize;
-        }
-        pos += length_size;
-        if len == 0 || pos + len > data.len() {
-            break;
-        }
-        out.push(&data[pos..pos + len]);
-        pos += len;
-    }
-    out
 }
 
 #[cfg(test)]

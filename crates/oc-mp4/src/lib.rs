@@ -476,7 +476,7 @@ pub fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
 /// Returns the NAL units of a sample for the given sample entry.
 pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
     if let Some(hvcc) = &entry.hvc_c {
-        return oc_hevc::nal::split_length_prefixed(data, hvcc.length_size())
+        return oc_bitstream::nal::split_length_prefixed(data, hvcc.length_size())
             .into_iter()
             .map(|n| n.to_vec())
             .collect();
@@ -496,7 +496,7 @@ pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
         }
         return out;
     }
-    oc_hevc::nal::split_annex_b(data)
+    oc_bitstream::nal::split_annex_b(data)
         .into_iter()
         .map(|n| n.to_vec())
         .collect()

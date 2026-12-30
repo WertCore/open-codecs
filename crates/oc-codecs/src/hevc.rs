@@ -1,7 +1,8 @@
 //! HEVC (H.265) adapter over `oc-hevc`.
 
+use oc_bitstream::nal::{split_annex_b, split_length_prefixed, split_sample, starts_annex_b};
 use oc_hevc::decoder::Decoder;
-use oc_hevc::nal::{split_annex_b, NalHeader};
+use oc_hevc::nal::NalHeader;
 use oc_hevc::picture::Picture;
 use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
 
@@ -74,27 +75,18 @@ impl Codec for Hevc {
     }
 
     fn split<'a>(&self, sample: &'a [u8], length_size: usize) -> Option<Vec<&'a [u8]>> {
-        // A sample may be length prefixed (hvcC) or Annex B, and a four byte
-        // length such as 00 00 01 89 looks exactly like a start code, so the
-        // width walks get the first try and Annex B only when none fits.
-        let mut tried = [false; 5];
-        for width in [length_size, 4, 2, 1] {
-            if width == 0 || width > 4 || tried[width] {
-                continue;
-            }
-            tried[width] = true;
-            if let Some(nals) = walk_nals(sample, width) {
-                return Some(nals);
-            }
-        }
-        if starts_annex_b(sample) {
-            let nals = split_annex_b(sample);
-            if !nals.is_empty() {
-                return Some(nals);
-            }
-        }
-        walk_prefixes(sample, length_size)
+        split_sample(sample, length_size, is_nal).or_else(|| {
+            // No framing fits: keep what parses, up to the first bad length.
+            let nals = split_length_prefixed(sample, length_size.clamp(1, 4));
+            (!nals.is_empty()).then_some(nals)
+        })
     }
+}
+
+/// A unit whose two byte header can be an HEVC one: forbidden_zero_bit clear
+/// and nuh_temporal_id_plus1 not zero (7.4.2.2).
+fn is_nal(unit: &[u8]) -> bool {
+    unit.len() >= 2 && unit[0] & 0x80 == 0 && unit[1] & 0x07 != 0
 }
 
 struct HevcDecoder {
@@ -187,69 +179,8 @@ fn config_of(length_size: usize, parameter_sets: Vec<Vec<u8>>) -> Config {
     }
 }
 
-fn starts_annex_b(data: &[u8]) -> bool {
-    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
-}
-
 fn nal_type(nal: &[u8]) -> Option<u8> {
     NalHeader::parse(nal).map(|header| header.nal_unit_type)
-}
-
-/// Every NAL unit of `data`, or `None` when `width` does not fit the sample.
-fn walk_nals(data: &[u8], width: usize) -> Option<Vec<&[u8]>> {
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < data.len() {
-        if index + width > data.len() {
-            return None;
-        }
-        let mut length = 0usize;
-        for offset in 0..width {
-            length = (length << 8) | data[index + offset] as usize;
-        }
-        index += width;
-        if length == 0 || index + length > data.len() {
-            return None;
-        }
-        let nal = &data[index..index + length];
-        // Reject lengths that cannot be NAL units: a forbidden zero bit or a
-        // zero temporal id means the width guess is wrong.
-        if length < 2 || nal[0] & 0x80 != 0 || nal[1] & 0x07 == 0 {
-            return None;
-        }
-        out.push(nal);
-        index += length;
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-/// The tolerant walk used when no width fits: keep what parses, stop at the
-/// first length that runs past the end.
-fn walk_prefixes(data: &[u8], width: usize) -> Option<Vec<&[u8]>> {
-    let width = width.clamp(1, 4);
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index + width <= data.len() {
-        let mut length = 0usize;
-        for offset in 0..width {
-            length = (length << 8) | data[index + offset] as usize;
-        }
-        index += width;
-        if length == 0 || index + length > data.len() {
-            break;
-        }
-        out.push(&data[index..index + length]);
-        index += length;
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
 }
 
 #[cfg(test)]

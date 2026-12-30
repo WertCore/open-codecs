@@ -11,7 +11,7 @@ use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
 
-use oc_media::Frame;
+use oc_media::{Codec, Frame};
 
 fn usage() -> ExitCode {
     eprintln!("usage: ocvp8decode <input.ivf|input.mp4> <output.yuv> [--frames N]");
@@ -49,10 +49,8 @@ fn main() -> ExitCode {
         }
     }
 
-    let codec = match oc_codecs::find("vp8") {
-        Some(codec) => codec,
-        None => return fail("the vp8 codec is not registered"),
-    };
+    // Named directly: the registry would link every other codec too.
+    let codec = &oc_codecs::vp8::VP8;
     let mut decoder = codec.create();
     let mut frames: Vec<Frame> = Vec::new();
 

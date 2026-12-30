@@ -7,7 +7,7 @@ license.workspace = true
 description = "Streaming ISO BMFF (MP4) demuxer with HEVC sample entry support"
 
 [dependencies]
-oc-hevc = { path = "../oc-hevc" }
+oc-bitstream = { path = "../oc-bitstream" }
 
 [lib]
 name = "oc_mp4"
