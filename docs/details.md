@@ -290,9 +290,26 @@ rows as its filters finish them.
 
 An application gets the threads through the registry: `Codec::create` uses one
 per core up to eight, `Codec::create_with_threads` as many as it is told. With
-more than one, pictures and errors come a few units later, in the same order.
+more than one, the same pictures come a few units later, and so do the errors.
 With one, `decode` does all the work before it returns. A `Frame` does not copy
 the samples; it refers to those of the decoder, which are bytes for eight bits.
+
+Time from a file to frames that a renderer takes (NV12, or P010 for 10 bits), on
+an Apple M2 with 8 threads. Before is one thread for HEVC and AV1, and for all
+three a copy in 16 bits that was packed sample by sample:
+
+| Clip | Before | Now | FFmpeg 9.1 | Peak memory, now / FFmpeg |
+|---|---|---|---|---|
+| HEVC 1080p, 90 frames | 0.68 s | 0.13 s | 0.18 s | 60 / 97 MB |
+| AV1 1080p, 60 frames | 0.94 s | 0.19 s | 0.36 s | 86 / 86 MB |
+| AV1 1080p, 10-bit, 60 frames | 0.92 s | 0.18 s | 0.26 s | 137 / 151 MB |
+| H.264 1080p, 18 MB | 2.27 s | 0.76 s | 0.87 s | 82 / 95 MB |
+| H.264 1080p, 4.3 MB | 3.54 s | 0.76 s | 0.82 s | 67 / 96 MB |
+
+Each is the lowest of 5 runs, taken in turns on a machine that was busy with
+other work, so small differences mean nothing. FFmpeg decodes AV1 with dav1d
+here. The time includes starting the program, which counts for more in the
+short clips and takes FFmpeg longer.
 
 To link only what a program needs, there are two routes. Name the codec
 (`oc_codecs::hevc::HEVC`, or `oc-hevc` itself), as the single-codec tools do.

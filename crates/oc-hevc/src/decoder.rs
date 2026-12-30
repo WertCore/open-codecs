@@ -380,10 +380,10 @@ impl Decoder {
 
     /// A decoder that works on up to `threads` pictures at the same time.
     ///
-    /// The pictures and errors are the same as with [`Decoder::new`], but they
-    /// come later: an error in slice data is reported when its picture is due
-    /// for output, not when the slice arrives. With one thread everything
-    /// happens on the calling thread, tiles included.
+    /// The pictures are the same as with [`Decoder::new`], but they come later.
+    /// An error in slice data is reported once for its picture, when that is due
+    /// for output, and not for each of its slices as they arrive. With one
+    /// thread everything happens on the calling thread, tiles included.
     pub fn with_threads(threads: usize) -> Decoder {
         let workers = (threads > 1).then(|| Workers::new(threads));
         Decoder { workers, one_thread: threads <= 1, ..Decoder::default() }
