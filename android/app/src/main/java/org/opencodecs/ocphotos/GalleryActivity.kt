@@ -59,6 +59,7 @@ class GalleryActivity : Activity() {
     private lateinit var titleView: TextView
     private lateinit var titleBack: FrameLayout
     private lateinit var titleBar: LinearLayout
+    private lateinit var headerWrapper: LinearLayout
     private lateinit var selectButton: TextView
     private lateinit var menuButton: LinearLayout
     private lateinit var segmentRow: LinearLayout
@@ -242,15 +243,22 @@ class GalleryActivity : Activity() {
             )
         }
         Ui.edgeToEdge(this)
-        // Bottom padding lives on the floating tab bar, not the column, so
-        // the photo grid can scroll underneath the translucent capsule.
-        Ui.padForBars(root, padTop = true)
+        // The header floats over the photo grid as a translucent bar
+        // (like iOS Photos): content scrolls beneath it and shows through.
+        headerWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Ui.glassFill(this@GalleryActivity))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP,
+            )
+            isClickable = true
+        }
+        Ui.padForBars(headerWrapper, padTop = true)
 
         titleBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(6), dp(8), dp(6))
-            setBackgroundColor(Ui.background(this@GalleryActivity))
         }
         titleBack = FrameLayout(this).apply {
             contentDescription = getString(R.string.back)
@@ -280,7 +288,7 @@ class GalleryActivity : Activity() {
         titleBar.addView(selectButton)
         titleBar.addView(searchButton)
         titleBar.addView(menuButton)
-        root.addView(titleBar)
+        headerWrapper.addView(titleBar)
 
         segmentRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -309,7 +317,7 @@ class GalleryActivity : Activity() {
         segmentTrack.addView(segmentIndicator, android.widget.FrameLayout.LayoutParams(0, 0))
         segmentTrack.addView(segmentButtons)
         segmentRow.addView(segmentTrack)
-        root.addView(segmentRow)
+        headerWrapper.addView(segmentRow)
 
         albumBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -337,7 +345,7 @@ class GalleryActivity : Activity() {
         }
         albumBar.addView(albumBarText)
         albumBar.addView(clearFilter)
-        root.addView(albumBar)
+        headerWrapper.addView(albumBar)
 
         searchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -380,13 +388,19 @@ class GalleryActivity : Activity() {
         }
         searchBar.addView(searchInput)
         searchBar.addView(searchCancel)
-        root.addView(searchBar)
+        headerWrapper.addView(searchBar)
 
-        contentFrame = android.widget.FrameLayout(this).apply {
+        val contentHost = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
             )
         }
+        contentFrame = android.widget.FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        val listBottomPad = dp(88)
         listView = ListView(this).apply {
             divider = null
             cacheColorHint = Color.TRANSPARENT
@@ -395,9 +409,9 @@ class GalleryActivity : Activity() {
             layoutParams = android.widget.FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            // Content scrolls under the floating glass tab bar.
+            // Content scrolls under the translucent header and floating tab bar.
             clipToPadding = false
-            setPadding(0, 0, 0, dp(88))
+            setPadding(0, 0, 0, listBottomPad)
             adapter = RowAdapter()
             onItemClickListener = null // cell clicks are handled per-view in the adapter
         }
@@ -442,7 +456,17 @@ class GalleryActivity : Activity() {
         emptyView.addView(grantButton)
         emptyView.addView(emptyOpen)
         contentFrame.addView(emptyView)
-        root.addView(contentFrame)
+        contentHost.addView(contentFrame)
+        contentHost.addView(headerWrapper)
+        // Keep the first row below the header while letting scrolled rows
+        // draw beneath the translucent header (clipToPadding is false).
+        headerWrapper.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val top = headerWrapper.height
+            if (listView.paddingTop != top) {
+                listView.setPadding(0, top, 0, listBottomPad)
+            }
+        }
+        root.addView(contentHost)
 
         //__CHUNK2__
 
