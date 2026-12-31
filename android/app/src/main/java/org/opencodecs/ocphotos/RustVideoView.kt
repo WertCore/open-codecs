@@ -73,6 +73,15 @@ class RustVideoView(context: Context) : FrameLayout(context) {
             }
             if (n == null) return
             try {
+                // The editor can change geometry (rotate, flip, crop), which
+                // changes the presentation dimensions; keep the SurfaceView
+                // aspect in sync while the session is alive.
+                val packed = n.nativeDisplaySize(h)
+                val displayWidth = (packed ushr 32).toInt()
+                val displayHeight = (packed and 0xFFFF_FFFFL).toInt()
+                if (displayWidth > 0 && displayHeight > 0) {
+                    surfaceView.setAspect(displayWidth.toFloat() / displayHeight.toFloat())
+                }
                 val progress = n.nativeTakeProgress(h)
                 if (progress != Long.MIN_VALUE && !seeking) {
                     onProgress?.invoke(progress)
@@ -295,6 +304,56 @@ class RustVideoView(context: Context) : FrameLayout(context) {
             if (h == 0L || n == null || released) return
             try {
                 n.nativeSeek(h, target)
+            } catch (_: Exception) {
+                // Session already gone.
+            }
+        }
+    }
+
+    /**
+     * Applies the editor render config (colour look, geometry, trim range,
+     * preview cap).  Returns false when the session is not running or the
+     * native side rejected the config.
+     */
+    fun setRender(config: ByteArray): Boolean {
+        synchronized(stateLock) {
+            val h = session
+            val n = native
+            if (h == 0L || n == null || released) return false
+            return try {
+                n.nativeSetRender(h, config)
+            } catch (e: Exception) {
+                onError?.invoke(e.message ?: e.javaClass.simpleName)
+                false
+            }
+        }
+    }
+
+    /** Preview audio gain (0 mutes). */
+    fun setVolume(gain: Float) {
+        synchronized(stateLock) {
+            val h = session
+            val n = native
+            if (h == 0L || n == null || released) return
+            try {
+                n.nativeSetVolume(h, gain)
+            } catch (_: Exception) {
+                // Session already gone.
+            }
+        }
+    }
+
+    /**
+     * Restricts playback/looping to `[startNs, endNs)`; [endNs] 0 means the
+     * end of the media.
+     */
+    fun setTrim(startNs: Long, endNs: Long) {
+        synchronized(stateLock) {
+            val h = session
+            val n = native
+            if (h == 0L || n == null || released) return
+            try {
+                n.nativeSetTrim(h, max(0L, startNs), max(0L, endNs))
             } catch (_: Exception) {
                 // Session already gone.
             }

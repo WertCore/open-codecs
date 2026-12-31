@@ -136,6 +136,22 @@ class PlaybackNative {
     /** Stops the playback thread and releases the player, window and audio. */
     external fun nativeRelease(session: Long)
 
+    /**
+     * Applies the 96-byte editor render config (look, geometry, trim,
+     * preview dimension cap) to a running session.  Returns false when the
+     * session is closed or the config is malformed.
+     */
+    external fun nativeSetRender(session: Long, config: ByteArray): Boolean
+
+    /** Sets the preview audio gain (0 mutes; export uses the mute flag). */
+    external fun nativeSetVolume(session: Long, gain: Float)
+
+    /**
+     * Restricts playback to `[startNs, endNs)` (looping inside the range
+     * when the session loops); `endNs` 0 means the end of the media.
+     */
+    external fun nativeSetTrim(session: Long, startNs: Long, endNs: Long)
+
     /** Smoke test: returns e.g. `oc-player-jni 0.1.0`. */
     external fun version(): String
 

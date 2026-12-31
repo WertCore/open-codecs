@@ -331,6 +331,8 @@ class ViewerActivity : Activity() {
     @Volatile private var editGeneration = 0
     private var editSession = 0
     private var editOpen = false
+    /** Video editor overlay (separate from the bitmap photo editor). */
+    private var videoEditor: VideoEditor? = null
     private var editApplying = false
     private var editPosition = -1
     private var editSource: Bitmap? = null
@@ -429,6 +431,8 @@ class ViewerActivity : Activity() {
         editGeneration++
         editSession++
         editOpen = false
+        videoEditor?.destroy()
+        videoEditor = null
         editPreviewPending?.let { mainHandler.removeCallbacks(it) }
         editPreviewPending = null
         editAdjustSettle?.let { mainHandler.removeCallbacks(it) }
@@ -471,6 +475,7 @@ class ViewerActivity : Activity() {
         for (holder in pageHolders.values) {
             holder.root.findViewWithTag<RustVideoView>("rustVideo")?.pauseForLifecycle()
         }
+        videoEditor?.onPause()
         super.onPause()
     }
 
@@ -745,6 +750,7 @@ class ViewerActivity : Activity() {
             ?.root
             ?.findViewWithTag<RustVideoView>("rustVideo")
             ?.resumeFromLifecycle()
+        videoEditor?.onResume()
         Ui.setSystemBarsHidden(this, !chromeVisible, true)
     }
 
@@ -794,6 +800,7 @@ class ViewerActivity : Activity() {
     override fun onBackPressed() {
         when {
             editOpen -> closeEdit(apply = false)
+            videoEditor != null -> videoEditor?.onBackPressed()
             else -> super.onBackPressed()
         }
     }
@@ -1015,6 +1022,8 @@ class ViewerActivity : Activity() {
 
     private fun showQueue(queue: List<PhotoItem>, index: Int) {
         val gen = ++generation
+        videoEditor?.destroy()
+        videoEditor = null
         pager.clearPages()
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
         pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear()
@@ -1270,6 +1279,8 @@ class ViewerActivity : Activity() {
         if (position !in items.indices) return
         // Editing is per-photo: leave the toolbox when the page moves.
         if (editOpen) closeEdit(apply = false)
+        videoEditor?.destroy()
+        videoEditor = null
         // Only the visible video keeps playing; neighbours stay paused.
         for ((pos, holder) in pageHolders) {
             val rustVideo = holder.root.findViewWithTag<RustVideoView>("rustVideo")
@@ -1316,7 +1327,7 @@ class ViewerActivity : Activity() {
             getString(if (fav) R.string.favorite_remove else R.string.favorite_add)
         val hasPhoto = currentBitmap() != null || currentItem()?.isVideo == true
         favoriteButton.isEnabled = hasPhoto
-        editButton.isEnabled = item.isVideo.not()
+        editButton.isEnabled = true
     }
 
     private fun errorMessageFor(e: HeicDecodeException): String {
@@ -1403,7 +1414,7 @@ class ViewerActivity : Activity() {
     private fun editCurrent() {
         val item = currentItem() ?: return
         if (item.isVideo) {
-            Toast.makeText(this, getString(R.string.edit_video_unsupported), Toast.LENGTH_SHORT).show()
+            openVideoEditor(item)
             return
         }
         val bitmap = currentBitmap() ?: return
@@ -1462,6 +1473,41 @@ class ViewerActivity : Activity() {
         // The opaque editor covers the viewer chrome; keep the pager from
         // drawing or receiving touches while editing.
         pager.visibility = View.INVISIBLE
+    }
+
+    /**
+     * Video edit: opens the iOS-style video editor overlay (trim, audio mix,
+     * adjust, filters, crop, pure-Rust export) over the viewer.  The page's
+     * own video is paused while the editor drives its own Rust session; a
+     * successful export becomes the current page's item.
+     */
+    private fun openVideoEditor(item: PhotoItem) {
+        if (editOpen || videoEditor != null) return
+        if (!PlaybackNative.libraryLoaded || !VideoExportNative.libraryLoaded) {
+            Toast.makeText(this, getString(R.string.native_missing), Toast.LENGTH_LONG).show()
+            return
+        }
+        currentRustVideo()?.pause()
+        videoEditor = VideoEditor(this, rootView, item) { savedUri ->
+            videoEditor = null
+            if (isDestroyed) return@VideoEditor
+            if (savedUri == null) {
+                currentRustVideo()?.resume()
+                updateVideoControls()
+                updateChromeForCurrent()
+                return@VideoEditor
+            }
+            val position = pager.currentItem
+            runOnExecutor {
+                val resolved = runCatching { repository.resolveUris(listOf(savedUri)) }.getOrDefault(emptyList())
+                runOnUiThread {
+                    if (isDestroyed || resolved.isEmpty()) return@runOnUiThread
+                    val updated = ArrayList(items)
+                    if (position in updated.indices) updated[position] = resolved[0] else updated.add(resolved[0])
+                    showQueue(updated, position.coerceAtMost(updated.lastIndex))
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
