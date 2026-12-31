@@ -563,9 +563,12 @@ struct Window<T, const H: usize>([[[T; H]; 8]; 4]);
 impl<T: Real, const H: usize> Window<T, H> {
     fn new(filter: &[f64]) -> Self {
         let n = 2 * H;
-        // C.3.6 leaves the output scale open; this one maps a full scale
-        // subband to full scale PCM. The integer form keeps 24 bits.
-        let gain = 128.0 * std::f64::consts::SQRT_2 * (n / 32) as f64 * T::OUTPUT;
+        // C.3.6 leaves the output scale open. This one maps a full scale
+        // subband to full scale PCM, in single precision: of all values close
+        // to it, only those from 0.5 to 1.8 parts in 10^8 below the exact
+        // 128 sqrt(2) rebuild the lossless test signals without added noise
+        // (see docs/dts.md). The integer form keeps 24 bits.
+        let gain = (128.0 * std::f32::consts::SQRT_2) as f64 * (n / 32) as f64 * T::OUTPUT;
         let value = |index: usize, sign: f64| {
             let v = sign * filter[index] * gain;
             T::from_f64(if T::FIXED {
