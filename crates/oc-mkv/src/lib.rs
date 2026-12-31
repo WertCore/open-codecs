@@ -191,7 +191,14 @@ struct Elem {
     end: usize,
 }
 
-/// Reads one EBML element header at `pos` within `data[..limit]`.
+/// Reads one EBML element header at `pos` within `data[..limit]`, where `limit`
+/// is the end of the parent.
+///
+/// An element that says it goes on after its parent ends with it. Its bytes are
+/// part of the parent (RFC 8794, 2 and 6.2), and elements in a row that all
+/// reached the same place would have it read once for each. Damaged files have
+/// such elements, and what is left of them can still be played, so this is not an
+/// error; a size past the end of the file is one.
 fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
     if pos >= limit {
         return Ok(None);
@@ -228,17 +235,21 @@ fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
     let all_ones = value == (1u64 << (7 * size_len)) - 1;
     let size = if all_ones { UNKNOWN_SIZE } else { value };
     let start = spos + size_len;
-    let end = if size == UNKNOWN_SIZE {
-        limit
-    } else {
-        match start.checked_add(size as usize) {
-            Some(e) => e.min(data.len()),
-            None => data.len(),
-        }
-    };
-    if size != UNKNOWN_SIZE && start + size as usize > data.len() {
+    // The header belongs to the parent as well. Else a payload up to the end
+    // of the parent, as one of unknown size has, would end before it starts.
+    if start > limit {
+        return Err(Error::Truncated("element size"));
+    }
+    if size != UNKNOWN_SIZE && size > (data.len() - start) as u64 {
         return Err(Error::Truncated("element payload"));
     }
+    let end = match size {
+        UNKNOWN_SIZE => limit,
+        // No larger than the data, so it is a `usize`.
+        size => limit.min(start + size as usize),
+    };
+    #[cfg(test)]
+    tests::count_work(1);
     Ok(Some(Elem {
         pos,
         id,
@@ -249,6 +260,8 @@ fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
 }
 
 fn elem_uint(data: &[u8], e: &Elem) -> u64 {
+    #[cfg(test)]
+    tests::count_work(e.end - e.start);
     let mut v = 0u64;
     for &b in &data[e.start..e.end.min(data.len())] {
         v = (v << 8) | b as u64;
@@ -264,8 +277,13 @@ fn elem_float(data: &[u8], e: &Elem) -> f64 {
     }
 }
 
+/// A string, or the first `MAX_STRING` bytes of it. Those looked at here are
+/// names of document types and codecs.
 fn elem_string(data: &[u8], e: &Elem) -> String {
     let bytes = &data[e.start..e.end.min(data.len())];
+    let bytes = &bytes[..bytes.len().min(MAX_STRING)];
+    #[cfg(test)]
+    tests::count_work(bytes.len());
     let end = bytes.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
@@ -314,9 +332,11 @@ fn read_vint_unsigned(data: &[u8], pos: usize) -> Result<(u64, usize)> {
     Ok((value, len))
 }
 
-/// The most tracks and cue points of a file.
+/// The most tracks and cue points of a file, in all its segments.
 const MAX_TRACKS: usize = 1000;
 const MAX_CUES: usize = 1_000_000;
+/// The longest text that is kept.
+const MAX_STRING: usize = 1024;
 
 /// The most samples of a file of `length` bytes. An empty frame in a lace takes
 /// a single byte, but a [`Sample`] for it nearly a hundred.
@@ -372,9 +392,8 @@ impl<'a> Movie<'a> {
                 _ => break,
             };
             saw_segment = true;
-            // Children can reach past the end of a segment whose size is
-            // wrong. What was read as part of this one is not read again.
-            pos = parse_segment(data, &seg, &mut movie)?.max(seg.end);
+            parse_segment(data, &seg, &mut movie)?;
+            pos = seg.end;
             if seg.size == UNKNOWN_SIZE {
                 break;
             }
@@ -498,6 +517,8 @@ impl<'a> Movie<'a> {
 
 /// IEEE CRC-32 (reflected, polynomial 0xEDB88320) over `data`.
 fn crc32(data: &[u8]) -> u32 {
+    #[cfg(test)]
+    tests::count_work(data.len());
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
         crc ^= b as u32;
@@ -515,9 +536,8 @@ fn crc32(data: &[u8]) -> u32 {
 fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
     if let Some(first) = read_element(data, start, end)? {
         if first.id == 0xBF && first.size == 4 {
-            // read_element bounds by the buffer, not by this parent:
-            // a CRC element spilling past the parent end is malformed.
-            if first.end > end {
+            // Cut off by the end of the parent.
+            if first.end - first.start < 4 {
                 return Err(Error::Truncated("CRC-32 element overruns parent"));
             }
             // The CRC-32 element value is stored little-endian.
@@ -535,9 +555,8 @@ fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
 
 /// Parses one Segment: scans Info/Tracks (appending tracks), records
 /// cluster ranges, then demuxes the clusters with this segment's
-/// tracks (`track_base` is where they start in `movie.tracks`).  Returns
-/// the end of the last child.
-fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<usize> {
+/// tracks (`track_base` is where they start in `movie.tracks`).
+fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<()> {
     let track_base = movie.tracks.len();
     let mut clusters: Vec<Elem> = Vec::new();
     let mut duration_units: Option<f64> = None;
@@ -580,7 +599,8 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
                 clusters.push(child);
             }
             ID_CUES => {
-                parse_cues(data, &child, seg.pos, &mut raw_cues)?;
+                let room = MAX_CUES - movie.cues.len();
+                parse_cues(data, &child, seg.pos, room, &mut raw_cues)?;
             }
             _ => {}
         }
@@ -606,15 +626,16 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
             block_number: block,
         });
     }
-    Ok(pos)
+    Ok(())
 }
 
 /// Parses a Cues element into (time units, track, absolute cluster
-/// offset, relative offset, block number) rows.
+/// offset, relative offset, block number) rows, of which `out` can have `room`.
 fn parse_cues(
     data: &[u8],
     cues: &Elem,
     segment_pos: usize,
+    room: usize,
     out: &mut Vec<(u64, u64, u64, Option<u64>, Option<u64>)>,
 ) -> Result<()> {
     let mut pos = skip_crc(data, cues.start, cues.end)?;
@@ -645,7 +666,7 @@ fn parse_cues(
                             break;
                         }
                     }
-                    if out.len() + rows.len() >= MAX_CUES {
+                    if out.len() + rows.len() >= room {
                         return Err(Error::Truncated("cues, which have over 1000000"));
                     }
                     rows.push((
@@ -986,6 +1007,13 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local!(static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    /// Counts elements read, and bytes that something reads or copies.
+    pub fn count_work(n: usize) {
+        WORK.with(|work| work.set(work.get() + n));
+    }
 
     fn vint_id(id: &[u8]) -> Vec<u8> {
         id.to_vec()
@@ -1373,23 +1401,112 @@ mod tests {
         );
     }
 
+    /// An element of eight size bytes, with any size.
+    fn claims(id: &[u8], size: usize, payload: &[u8]) -> Vec<u8> {
+        [id, &[1], &(size as u64).to_be_bytes()[1..], payload].concat()
+    }
+
+    /// Many elements in a row that all say they go on to the end of the file,
+    /// so that each but for the limit would have all after it for a payload.
+    fn overlapping(count: usize, id: &[u8], front: &[u8], inner: Option<&[u8]>) -> Vec<u8> {
+        let one = |after: usize| match inner {
+            None => claims(id, front.len() + after, front),
+            Some(inner) => {
+                // The parent ends early, its child does not.
+                let child = claims(inner, front.len() + after, front);
+                claims(id, child.len(), &child)
+            }
+        };
+        let len = one(0).len();
+        (0..count).rev().flat_map(|left| one(left * len)).collect()
+    }
+
     #[test]
-    fn segments_do_not_read_a_cluster_twice() {
-        // Each segment has a cluster that says it goes on to the end of the
-        // file, behind the next segments, where the blocks are.
-        let blocks = simple_block(0x81, 0, 0x80, b"x").repeat(1000);
-        let mut file = Vec::new();
-        for _ in 0..1000 {
-            let mut cluster = vec![0x1F, 0x43, 0xB6, 0x75, 0x01];
-            cluster.extend(&((file.len() + blocks.len()) as u64).to_be_bytes()[1..]);
-            let children = [tracks_elem(1), cluster].concat();
-            let mut segment = vec![0x18, 0x53, 0x80, 0x67, 0x01];
-            segment.extend(&(children.len() as u64).to_be_bytes()[1..]);
-            segment.extend(children);
-            file.splice(0..0, segment);
+    fn work_is_linear_when_children_reach_past_their_parents() {
+        const CLUSTER: &[u8] = &[0x1F, 0x43, 0xB6, 0x75];
+        const SEGMENT: &[u8] = &[0x18, 0x53, 0x80, 0x67];
+        let measure = |children: &[Vec<u8>], whole: bool| {
+            let children = children.concat();
+            let body = if whole { claims(SEGMENT, children.len(), &children) } else { children };
+            let file = [ebml_header_elem(), body].concat();
+            WORK.with(|work| work.set(0));
+            let samples = Movie::open(&file).map_or(0, |movie| movie.samples.len());
+            (WORK.with(|work| work.get()), file.len(), samples)
+        };
+        let block = [0x81, 0, 0, 0x80, 1];
+        type Make<'a> = &'a dyn Fn(usize) -> (Vec<Vec<u8>>, bool);
+        let cases: [(&str, Make); 8] = [
+            ("block groups in small clusters", &|n| {
+                let groups = overlapping(n, &[0xA0], &block, Some(&[0xA1]));
+                let len = groups.len() / n;
+                let clusters = groups.chunks(len).flat_map(|group| elem(CLUSTER, group));
+                (vec![tracks_elem(1), clusters.collect()], true)
+            }),
+            ("simple blocks in small clusters", &|n| {
+                (vec![tracks_elem(1), overlapping(n, CLUSTER, &block, Some(&[0xA3]))], true)
+            }),
+            ("clusters in small segments", &|n| {
+                let tail = simple_block(0x81, 0, 0x80, b"x").repeat(n);
+                let front = [&tracks_elem(1)[..], &claims(CLUSTER, 60 * n, &[])].concat();
+                let segments = claims(SEGMENT, front.len(), &front).repeat(n);
+                (vec![segments, tail], false)
+            }),
+            ("cue points", &|n| {
+                let points = overlapping(n, &[0xBB], &[0xB3, 0x81, 1], Some(&[0xB7]));
+                (vec![elem(&[0x1C, 0x53, 0xBB, 0x6B], &points)], true)
+            }),
+            ("cue times", &|n| {
+                let points = overlapping(n, &[0xBB], &[7; 9], Some(&[0xB3]));
+                (vec![elem(&[0x1C, 0x53, 0xBB, 0x6B], &points)], true)
+            }),
+            ("codec names", &|n| {
+                let entries = overlapping(n, &[0xAE], b"A_ALAC", Some(&[0x86]));
+                let len = entries.len() / n;
+                let tracks = entries.chunks(len * 900).next().map(<[u8]>::to_vec);
+                (vec![elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks.unwrap_or_default()), vec![0xEC, 0x81, 0].repeat(n)], true)
+            }),
+            ("checksums", &|n| {
+                (vec![tracks_elem(1), overlapping(n, CLUSTER, &[0xBF, 0x84, 1, 2, 3, 4], None)], true)
+            }),
+            ("elements of unknown size", &|n| {
+                let one = [&[0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xA0, 0xFF, 0xA1, 0x85][..], &block].concat();
+                (vec![tracks_elem(1), one.repeat(n)], true)
+            }),
+        ];
+        for (name, make) in cases {
+            let run = |n| {
+                let (children, whole) = make(n);
+                measure(&children, whole)
+            };
+            let (small, large) = (run(2000), run(8000));
+            assert!(large.0 <= 5 * small.0 + 1000, "{name}: {small:?} {large:?}");
+            for (work, len, samples) in [small, large] {
+                // Four levels, each of which can have a checksum.
+                assert!(work <= 5 * len && samples <= len, "{name}: {work} for {len} bytes");
+            }
         }
-        let file = [ebml_header_elem(), file, blocks].concat();
-        assert_eq!(Movie::open(&file).unwrap().samples.len(), 1000);
+    }
+
+    #[test]
+    fn a_child_ends_with_its_parent() {
+        // A block of 20 bytes in a cluster that ends after three of them.
+        let block = claims(&[0xA3], 24, &[0x81, 0, 0, 0x80, 1, 2, 3]);
+        let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &block);
+        let next = cluster_elem(&[simple_block(0x81, 5, 0x80, &[9; 20])]);
+        let file = [ebml_header_elem(), segment_elem(&[tracks_elem(1), cluster, next])].concat();
+        let movie = Movie::open(&file).unwrap();
+        let data: Vec<_> = movie.samples.iter().map(|sample| sample.data).collect();
+        assert_eq!(data, [&[1, 2, 3][..], &[9; 20]]);
+        // So does its header.
+        let half = elem(&[0x1F, 0x43, 0xB6, 0x75], &[0xA3, 0x40]);
+        let file = [ebml_header_elem(), segment_elem(&[tracks_elem(1), half])].concat();
+        assert!(Movie::open(&file).is_err());
+        // Sizes that do not fit into 32 bits, or into anything.
+        for size in [1 << 32, (1 << 56) - 2] {
+            let cluster = claims(&[0x1F, 0x43, 0xB6, 0x75], size, &[0; 40]);
+            let file = [ebml_header_elem(), claims(&[0x18, 0x53, 0x80, 0x67], 52, &cluster)].concat();
+            assert_eq!(Movie::open(&file).unwrap_err(), Error::Truncated("element payload"));
+        }
     }
 
     #[test]
@@ -1418,5 +1535,27 @@ mod tests {
         let cues = |n| elem(&[0x1C, 0x53, 0xBB, 0x6B], &point.repeat(n));
         assert_eq!(open(&[cues(1000)]), Ok((0, 0, 1_000_000)));
         assert!(open(&[cues(1001)]).is_err());
+
+        // The limits are those of the file: several of these elements, and
+        // several segments, share them.
+        assert_eq!(open(&[cues(400), cues(600)]), Ok((0, 0, 1_000_000)));
+        assert!(open(&[cues(400), cues(601)]).is_err());
+        let segments = |segments: &[Vec<Vec<u8>>]| {
+            let segments: Vec<_> = segments.iter().map(|children| segment_elem(children)).collect();
+            let file = [ebml_header_elem(), segments.concat()].concat();
+            Movie::open(&file).map(|m| (m.tracks.len(), m.samples.len(), m.cues.len()))
+        };
+        assert_eq!(segments(&[vec![cues(400)], vec![cues(600)]]), Ok((0, 0, 1_000_000)));
+        assert!(segments(&[vec![cues(400)], vec![cues(601)]]).is_err());
+        assert_eq!(segments(&[vec![tracks(400)], vec![tracks(600)]]), Ok((1000, 0, 0)));
+        assert!(segments(&[vec![tracks(400)], vec![tracks(601)]]).is_err());
+        let half = || vec![tracks_elem(1), cluster_elem(&[laced.repeat(3000)])];
+        assert_eq!(segments(&[half()]), Ok((1, 768_000, 0)));
+        assert!(segments(&[half(), half()]).is_err());
+
+        // Names are cut.
+        let name = elem(&[0x86], &[b'x'; 5000]);
+        let file = [ebml_header_elem(), segment_elem(&[elem(&[0x16, 0x54, 0xAE, 0x6B], &elem(&[0xAE], &name))])];
+        assert_eq!(Movie::open(&file.concat()).unwrap().tracks[0].codec_id.len(), 1024);
     }
 }

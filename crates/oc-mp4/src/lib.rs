@@ -290,11 +290,13 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         if size < header_len {
             break;
         }
+        let len = usize::try_from(size - header_len);
+        let len = len.map_err(|_| bytes::err("box larger than the address space"));
         if movie.top_level.len() < MAX_LISTED {
             movie.top_level.push((fourcc(&typ), pos, size));
         }
         if &typ == b"ftyp" && size >= 16 {
-            let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
+            let data = src.read_range(pos + header_len, len?)?;
             let mut b = Buf::new(&data);
             movie.major_brand = fourcc(&b.fourcc()?);
             b.u32()?;
@@ -305,7 +307,7 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
             // ISO/IEC 14496-12, 8.2.1: a file has exactly one.
             movie.moov_offset = pos;
             movie.moov_size = size;
-            let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
+            let data = src.read_range(pos + header_len, len?)?;
             parse_moov(&data, &mut movie, &mut room);
         } else if &typ == b"mdat" && movie.mdat_ranges.len() < MAX_LISTED {
             movie.mdat_ranges.push((pos + header_len, size - header_len));

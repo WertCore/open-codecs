@@ -369,9 +369,18 @@ mod tests {
         assert_eq!(error(&[desc(), table(1, &[0xff; 9]), data()]), long);
         let many = vec![0; MAX_PACKETS + 1];
         let table_of = |n: usize| [desc(), data(), table(n as u64, &many[..n])];
-        assert_eq!(File::parse(&file(&table_of(1000))).unwrap().packets.len(), 1000);
-        let error = File::parse(&file(&table_of(MAX_PACKETS + 1))).unwrap_err();
-        assert!(matches!(error, Error::Unsupported(_)));
+        assert_eq!(
+            File::parse(&file(&table_of(1000))).unwrap().packets.len(),
+            1000
+        );
+        let over = File::parse(&file(&table_of(MAX_PACKETS + 1))).unwrap_err();
+        assert!(matches!(over, Error::Unsupported(_)));
+        // A chunk that says it goes on after the file, also by more than 32 bits.
+        for size in [1000u64, 1 << 32, u64::MAX - 1] {
+            let mut free = chunk(b"free", &[]);
+            free[4..].copy_from_slice(&size.to_be_bytes());
+            assert_eq!(error(&[desc(), free, data()]), Error::Truncated("chunk"));
+        }
         // The table comes last, so without its end there are no packets.
         let whole = file(&[desc(), data(), table(1, &[5])]);
         assert!(File::parse(&whole).is_ok());

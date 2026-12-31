@@ -83,6 +83,25 @@ fn all_movie_boxes_share_it_too() {
 }
 
 #[test]
+fn a_child_does_not_reach_past_its_parent() {
+    // Every track says its tables go on to the end of the file, where the
+    // only real one is.
+    let sizes = atom(b"stsz", &words(&[0, 0, 1000]));
+    let stbl = atom(b"stbl", &[sizes, words(&[7; 1000])].concat());
+    let mut inner = stbl[..24].to_vec();
+    inner[8..12].copy_from_slice(&1_000_000u32.to_be_bytes());
+    let liar = atom(b"trak", &atom(b"mdia", &atom(b"minf", &inner)));
+    let file = atom(b"moov", &[liar.repeat(900), stbl].concat());
+    let movie = parse(&file).unwrap();
+    assert_eq!((movie.tracks.len(), samples(&movie)), (0, 0));
+
+    // A size of 64 bits that is small in its lower half.
+    let mut wide = [&1u32.to_be_bytes()[..], b"trak"].concat();
+    wide.extend(((1u64 << 32) + 16).to_be_bytes());
+    assert!(parse(&atom(b"moov", &wide)).unwrap().tracks.is_empty());
+}
+
+#[test]
 fn lists_of_boxes_and_brands_end() {
     let file = atom(b"free", &[]).repeat(1_000_100);
     assert_eq!(parse(&file).unwrap().top_level.len(), 1_000_000);
