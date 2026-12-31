@@ -312,6 +312,8 @@ class ViewerActivity : Activity() {
     private lateinit var videoTime: TextView
     private lateinit var strip: HorizontalScrollView
     private lateinit var stripRow: LinearLayout
+    private var stripLeadingDots: LinearLayout? = null
+    private var stripTrailingDots: LinearLayout? = null
     private val stripThumbs = mutableListOf<FrameLayout>()
     /** Page whose video the bottom scrubber currently drives, or -1. */
     private var videoControlPage = -1
@@ -538,10 +540,10 @@ class ViewerActivity : Activity() {
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(11), dp(6), dp(11), dp(6))
+            setPadding(dp(11), 0, dp(11), 0)
         }
         locationView = TextView(this).apply {
-            setTextColor(0xE6FFFFFF.toInt()); textSize = 11f
+            setTextColor(0xE6FFFFFF.toInt()); textSize = 10.5f
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -556,11 +558,13 @@ class ViewerActivity : Activity() {
         titles.addView(locationView)
         titles.addView(dateView)
         val titleWrap = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            // Same 44dp height as the two round buttons so all three
+            // top-bar controls share one uniform control size.
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
             addView(
                 glassCapsule(titles),
                 FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
                 ),
             )
         }
@@ -573,24 +577,31 @@ class ViewerActivity : Activity() {
             background = Ui.glassDark(this@ViewerActivity, 20f)
             setPadding(dp(18), dp(12), dp(18), dp(12))
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
             ).apply {
                 leftMargin = dp(14)
                 rightMargin = dp(14)
-                bottomMargin = dp(146)
             }
+            isClickable = true
             visibility = View.GONE
         }
         infoText = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 14f
             contentDescription = getString(R.string.info_description)
         }
-        val infoClose = Button(this).apply {
+        val infoClose = TextView(this).apply {
             text = getString(R.string.close)
             contentDescription = getString(R.string.close)
             setTextColor(Ui.accent)
-            minimumHeight = dp(48)
-            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 15f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            isClickable = true
+            Ui.pressFeedback(this)
             setOnClickListener { infoPanel.visibility = View.GONE }
         }
         infoPanel.addView(infoText)
@@ -662,11 +673,16 @@ class ViewerActivity : Activity() {
 
         stripRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            // Centered when the queue fits on screen; scrolls when it does not.
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
             setPadding(dp(10), dp(4), dp(10), dp(8))
         }
         strip = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isFillViewport = true
             contentDescription = getString(R.string.thumbnail_strip)
             addView(stripRow)
         }
@@ -754,13 +770,16 @@ class ViewerActivity : Activity() {
         Ui.setSystemBarsHidden(this, !chromeVisible, true)
     }
 
-    /** One floating glass capsule around an action group. */
+    /**
+     * One floating glass capsule around an action group.  No inner padding:
+     * the capsule hugs its 44dp controls so it is exactly as tall as the
+     * standalone round buttons beside it.
+     */
     private fun glassCapsule(content: View): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = Ui.glassDark(this@ViewerActivity, 24f)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = Ui.glassDark(this@ViewerActivity, 22f)
             addView(content)
         }
 
@@ -785,7 +804,7 @@ class ViewerActivity : Activity() {
             contentDescription = description
             minimumWidth = dp(44)
             minimumHeight = dp(44)
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             addView(GlyphView(this@ViewerActivity, glyph).apply {
                 tag = "glyph"
                 color = Color.WHITE
@@ -835,11 +854,21 @@ class ViewerActivity : Activity() {
         stripRow.removeAllViews()
         stripThumbs.clear()
         val size = dp(34)
-        fun addDots() {
+        fun dotsGroup(): LinearLayout {
+            val group = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                }
+            }
             for (i in 0..2) {
-                stripRow.addView(View(this).apply {
+                group.addView(View(this).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(4), dp(4)).apply {
-                        gravity = Gravity.CENTER_VERTICAL
                         marginStart = dp(4)
                         marginEnd = dp(4)
                     }
@@ -849,8 +878,13 @@ class ViewerActivity : Activity() {
                     }
                 })
             }
+            return group
         }
-        if (items.isNotEmpty()) addDots()
+        // Ellipsis dots only stand in for media off that side of the
+        // current page; a single item (or the first/last page) shows none
+        // on the empty side.
+        stripLeadingDots = dotsGroup()
+        stripRow.addView(stripLeadingDots)
         for ((index, item) in items.withIndex()) {
             val holder = FrameLayout(this).apply {
                 layoutParams = LinearLayout.LayoutParams(size, size).apply {
@@ -877,13 +911,18 @@ class ViewerActivity : Activity() {
             stripThumbs.add(holder)
             thumbLoader.into(image, item, 80)
         }
-        if (items.isNotEmpty()) addDots()
+        stripTrailingDots = dotsGroup()
+        stripRow.addView(stripTrailingDots)
         syncStripSelection()
     }
 
     /** White ring + scroll the strip to follow the pager without rebuilding it. */
     private fun syncStripSelection() {
         if (!::stripRow.isInitialized) return
+        val current = pager.currentItem.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+        stripLeadingDots?.visibility = if (current > 0) View.VISIBLE else View.GONE
+        stripTrailingDots?.visibility =
+            if (current < items.lastIndex) View.VISIBLE else View.GONE
         for ((index, child) in stripThumbs.withIndex()) {
             val active = index == pager.currentItem
             child.isSelected = active
@@ -1597,7 +1636,9 @@ class ViewerActivity : Activity() {
         }
         val host = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            minimumHeight = dp(150)
+            // Tall enough for every tool tray (including crop ratio chips)
+            // so switching tools never resizes the preview.
+            minimumHeight = dp(168)
         }
         editControlsHost = host
         bottomPanel.addView(host)
@@ -2048,7 +2089,9 @@ class ViewerActivity : Activity() {
             item.isSelected = selected
         }
         editFilterSlider?.let { slider ->
-            slider.visibility = if (editState.filter == PhotoFilter.ORIGINAL) View.GONE else View.VISIBLE
+            // Keep the slider's space reserved for Original too, so picking a
+            // filter does not jump the tray or the preview.
+            slider.visibility = if (editState.filter == PhotoFilter.ORIGINAL) View.INVISIBLE else View.VISIBLE
             slider.setValue(editState.filterIntensity, notify = false)
         }
         val selectedView = editFilterViews[editState.filter]
@@ -2136,7 +2179,7 @@ class ViewerActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(6) }
-            setPadding(dp(10), 0, dp(10), 0)
+            setPadding(dp(12), 0, dp(12), 0)
             visibility = if (editAspectChooserOpen) View.VISIBLE else View.GONE
         }
         editAspectChips.clear()
@@ -2146,9 +2189,9 @@ class ViewerActivity : Activity() {
                 textSize = 12f
                 gravity = Gravity.CENTER
                 maxLines = 1
-                layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply {
-                    leftMargin = dp(2)
-                    rightMargin = dp(2)
+                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                    leftMargin = dp(4)
+                    rightMargin = dp(4)
                 }
                 isClickable = true
                 contentDescription = aspect.label
@@ -2173,7 +2216,7 @@ class ViewerActivity : Activity() {
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
                 leftMargin = dp(4)
                 rightMargin = dp(4)
             }
@@ -2181,7 +2224,7 @@ class ViewerActivity : Activity() {
             isClickable = true
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(20).toFloat()
                 setColor(0x1FFFFFFF)
             }
             setPadding(dp(6), 0, dp(6), 0)
@@ -2207,8 +2250,8 @@ class ViewerActivity : Activity() {
     }
 
     private fun aspectPillLabel(aspect: CropAspect = editState.aspect): String =
-        if (aspect == CropAspect.ORIGINAL) getString(R.string.edit_aspect)
-        else getString(R.string.edit_aspect_value, aspect.label)
+        if (aspect == CropAspect.ORIGINAL) getString(R.string.edit_aspect_short)
+        else aspect.label
 
     private fun syncCropControls() {
         editCropSlider?.setValue(editState.straightenDeg, notify = false)
@@ -2219,7 +2262,7 @@ class ViewerActivity : Activity() {
             val highlighted = editState.aspect != CropAspect.ORIGINAL || editAspectChooserOpen
             pill?.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(20).toFloat()
                 setColor(if (highlighted) 0x33FFFFFF else 0x1FFFFFFF)
             }
             pill?.isSelected = highlighted
@@ -2229,7 +2272,7 @@ class ViewerActivity : Activity() {
             val selected = aspect == editState.aspect
             chip.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16).toFloat()
+                cornerRadius = dp(17).toFloat()
                 setColor(if (selected) Color.WHITE else 0x1FFFFFFF)
             }
             chip.setTextColor(if (selected) Color.BLACK else Color.WHITE)

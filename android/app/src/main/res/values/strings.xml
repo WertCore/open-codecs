@@ -62,6 +62,7 @@
     <string name="edit_rotate">Rotate</string>
     <string name="edit_flip">Flip</string>
     <string name="edit_aspect">Aspect ratio</string>
+    <string name="edit_aspect_short">Aspect</string>
     <string name="edit_aspect_value">Aspect: %1$s</string>
     <string name="edit_adjust_value">Adjustment value</string>
     <string name="edit_filter_strength">Filter strength</string>

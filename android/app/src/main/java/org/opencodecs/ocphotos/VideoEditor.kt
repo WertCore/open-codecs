@@ -231,13 +231,13 @@ class VideoEditor(
             ).apply { setPadding(dp(16), dp(2), dp(16), dp(8)) }
         }
         speakerButton = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
-            background = Ui.glassDark(activity, 19f)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            background = Ui.glassDark(activity, 22f)
             contentDescription = str(R.string.video_audio_mute)
             addView(GlyphView(activity, Glyphs.SPEAKER).apply {
                 tag = "glyph"
                 color = Color.WHITE
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
             setOnClickListener { toggleMute() }
@@ -261,12 +261,12 @@ class VideoEditor(
         }
         headerRow.addView(title)
         moreButton = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
-            background = Ui.glassDark(activity, 19f)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            background = Ui.glassDark(activity, 22f)
             contentDescription = str(R.string.more)
             addView(GlyphView(activity, Glyphs.MORE).apply {
                 color = Color.WHITE
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
             })
             Ui.pressFeedback(this)
             setOnClickListener { showMoreMenu(this) }
@@ -297,6 +297,15 @@ class VideoEditor(
         bottomPanel.addView(buildToolPill())
         bottomWrapper.addView(bottomPanel)
         overlay.addView(bottomWrapper)
+        // Keep the trim strip pinned just above whatever height the active
+        // tool's controls actually occupy, so tall trays (Filters, Crop with
+        // aspect chips) never overlap the strip or the time readout.
+        bottomWrapper.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            val desired = (bottom - top) + dp(6)
+            if (stage.paddingBottom != desired) {
+                stage.setPadding(stage.paddingLeft, stage.paddingTop, stage.paddingRight, desired)
+            }
+        }
 
         buildExportOverlay()
         overlay.addView(exportOverlay)
@@ -310,13 +319,18 @@ class VideoEditor(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
             setBackgroundColor(Color.BLACK)
-            setPadding(0, dp(96), 0, dp(190))
+            // Below the two-row top bar (Cancel/Done pills + speaker/title/More).
+            setPadding(0, dp(120), 0, dp(190))
         }
         rustVideo = RustVideoView(activity).apply {
             visibility = View.INVISIBLE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
-            )
+            ).apply {
+                // Leave the trim strip + time readout their own band below the
+                // preview so tall tool trays never push the video under them.
+                bottomMargin = dp(22)
+            }
             onSingleTap = { rustVideo.togglePlay() }
         }
         rustVideo.onProgress = { ns ->
@@ -533,9 +547,9 @@ class VideoEditor(
             setTextColor(Color.WHITE)
             typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             includeFontPadding = false
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-            minHeight = dp(38)
-            background = Ui.glassDark(activity, 20f)
+            setPadding(dp(16), 0, dp(16), 0)
+            minHeight = dp(44)
+            background = Ui.glassDark(activity, 22f)
             isClickable = true
             Ui.pressFeedback(this)
             setOnClickListener { onClick() }
@@ -1276,7 +1290,9 @@ class VideoEditor(
             entry.isSelected = selected
         }
         filterSlider?.let { slider ->
-            slider.visibility = if (config.filter == PhotoFilter.ORIGINAL) View.GONE else View.VISIBLE
+            // Keep the slider's space reserved for Original too, so picking a
+            // filter does not jump the tray or the preview.
+            slider.visibility = if (config.filter == PhotoFilter.ORIGINAL) View.INVISIBLE else View.VISIBLE
             slider.setValue(config.filterIntensity, notify = false)
         }
         val selectedView = filterViews[config.filter]
@@ -1328,7 +1344,7 @@ class VideoEditor(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(6) }
-            setPadding(dp(10), 0, dp(10), 0)
+            setPadding(dp(12), 0, dp(12), 0)
         }
         for (aspect in CropAspect.values()) {
             val chip = TextView(activity).apply {
@@ -1336,9 +1352,9 @@ class VideoEditor(
                 textSize = 12f
                 gravity = Gravity.CENTER
                 maxLines = 1
-                layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply {
-                    leftMargin = dp(2)
-                    rightMargin = dp(2)
+                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                    leftMargin = dp(4)
+                    rightMargin = dp(4)
                 }
                 isClickable = true
                 contentDescription = aspect.label
@@ -1362,7 +1378,7 @@ class VideoEditor(
         val pill = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
                 leftMargin = dp(4)
                 rightMargin = dp(4)
             }
@@ -1370,7 +1386,7 @@ class VideoEditor(
             isClickable = true
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(20).toFloat()
                 setColor(0x1FFFFFFF)
             }
             setPadding(dp(6), 0, dp(6), 0)
@@ -1396,8 +1412,8 @@ class VideoEditor(
     }
 
     private fun aspectPillLabel(aspect: CropAspect = config.aspect): String =
-        if (aspect == CropAspect.ORIGINAL) str(R.string.edit_aspect)
-        else str(R.string.edit_aspect_value, aspect.label)
+        if (aspect == CropAspect.ORIGINAL) str(R.string.edit_aspect_short)
+        else aspect.label
 
     private fun syncCropControls() {
         val aspectBtn = aspectButton
@@ -1407,7 +1423,7 @@ class VideoEditor(
             val highlighted = config.aspect != CropAspect.ORIGINAL || aspectChooserOpen
             pill?.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(20).toFloat()
                 setColor(if (highlighted) 0x33FFFFFF else 0x1FFFFFFF)
             }
             pill?.isSelected = highlighted
@@ -1417,7 +1433,7 @@ class VideoEditor(
             val selected = aspect == config.aspect
             chip.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16).toFloat()
+                cornerRadius = dp(17).toFloat()
                 setColor(if (selected) Color.WHITE else 0x1FFFFFFF)
             }
             chip.setTextColor(if (selected) Color.BLACK else Color.WHITE)
