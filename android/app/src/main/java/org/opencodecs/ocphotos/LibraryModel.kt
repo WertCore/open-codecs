@@ -358,3 +358,17 @@ fun noLongerMotion(file: ByteArray, size: Int) {
         }
     }
 }
+
+/** How many photos next to each other suit a window of [widthDp]. */
+class ColumnRange(private val widthDp: Int) {
+    val min: Int get() = (widthDp / 220).coerceAtLeast(2)
+    val max: Int get() = (widthDp / 62).coerceIn(min, 24)
+
+    /** Three on a phone, and photos of about the same size elsewhere. */
+    val usual: Int get() = forCellOf(130f)
+
+    /** Cards with an album each. */
+    val albums: Int get() = min
+
+    fun forCellOf(dp: Float): Int = (widthDp / dp.coerceAtLeast(1f)).roundToInt().coerceIn(min, max)
+}

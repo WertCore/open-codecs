@@ -82,11 +82,16 @@ class GalleryActivity : Activity() {
     }
     private lateinit var selectButton: TextView
     private lateinit var menuButton: LinearLayout
+    /** These two take the places of the menu and [selectButton] while selecting. */
+    private lateinit var selectAllButton: TextView
+    private lateinit var cancelButton: TextView
     private lateinit var segmentRow: LinearLayout
     private lateinit var segYears: TextView
     private lateinit var segMonths: TextView
     private lateinit var segAll: TextView
     private lateinit var albumBar: LinearLayout
+    /** Says that the app sees only some of the photos. */
+    private lateinit var accessBar: LinearLayout
     private lateinit var albumBarText: TextView
     private lateinit var searchBar: LinearLayout
     private lateinit var searchInput: EditText
@@ -103,6 +108,9 @@ class GalleryActivity : Activity() {
     private lateinit var emptyTitle: TextView
     private lateinit var emptyBody: TextView
     private lateinit var grantButton: TextView
+    private lateinit var emptyOpen: TextView
+    private lateinit var loadingView: View
+    private var loadedOnce = false
     private lateinit var tabBar: LinearLayout
     private lateinit var tabLibrary: LinearLayout
     private lateinit var tabCollections: LinearLayout
@@ -144,8 +152,8 @@ class GalleryActivity : Activity() {
                 // iPhone Photos: spreading zooms in (fewer, larger tiles),
                 // pinching in zooms out (more images in the grid).
                 val nextCols = when {
-                    densityScale > 1.30f && cols > MIN_COLS -> cols - 1
-                    densityScale < 0.72f && cols < MAX_COLS -> cols + 1
+                    densityScale > 1.30f && cols > columns.min -> cols - 1
+                    densityScale < 0.72f && cols < columns.max -> cols + 1
                     else -> cols
                 }
                 if (nextCols != cols) {
@@ -160,6 +168,7 @@ class GalleryActivity : Activity() {
     }
 
     private var cols: Int = 3
+    private var windowWidthDp = 0
     private var allItems: List<PhotoItem> = emptyList()
     private var trashedItems: List<PhotoItem> = emptyList()
     private var currentList: List<PhotoItem> = emptyList()
@@ -188,7 +197,7 @@ class GalleryActivity : Activity() {
     private val fgColor: Int get() = Ui.text(this)
     private val subColor: Int get() = Ui.subtext(this)
     private val barColor: Int get() = Ui.bar(this)
-    private val accentColor: Int = Ui.accent
+    private val accentColor: Int get() = Ui.accent(this)
     private val placeholderColor: Int get() = Ui.cellPlaceholder(this)
 
     private sealed class Row {
@@ -273,7 +282,8 @@ class GalleryActivity : Activity() {
             mainHandler.removeCallbacks(blurRefresh)
             mainHandler.postDelayed(blurRefresh, 200L)
         }
-        cols = defaultColumns()
+        cols = columns.usual
+        windowWidthDp = resources.configuration.screenWidthDp
         savedInstanceState?.let { restore(it) }
         buildUi()
         // onResume follows, and loads the library.
@@ -285,8 +295,7 @@ class GalleryActivity : Activity() {
         )
     }
 
-    private fun defaultColumns(): Int =
-        if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 5 else 3
+    private val columns: ColumnRange get() = ColumnRange(resources.configuration.screenWidthDp)
 
     /** Set when the library may have changed since it was loaded. */
     private var libraryStale = true
@@ -317,7 +326,7 @@ class GalleryActivity : Activity() {
     }
 
     private fun restore(state: Bundle) {
-        cols = state.getInt(STATE_COLUMNS, cols)
+        cols = state.getInt(STATE_COLUMNS, cols).coerceIn(columns.min, columns.max)
         tab = Tab.values().firstOrNull { it.name == state.getString(STATE_TAB) } ?: tab
         segment = Segment.values().firstOrNull { it.name == state.getString(STATE_SEGMENT) } ?: segment
         albumKind = AlbumKind.values().firstOrNull { it.name == state.getString(STATE_ALBUM) }
@@ -335,7 +344,9 @@ class GalleryActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!::listView.isInitialized) return
-        cols = defaultColumns()
+        // Photos keep about the size that the user has chosen.
+        cols = columns.forCellOf(windowWidthDp.toFloat() / cols)
+        windowWidthDp = newConfig.screenWidthDp
         listView.post { applyGridDensity() }
     }
 
@@ -403,12 +414,11 @@ class GalleryActivity : Activity() {
         titleBack = FrameLayout(this).apply {
             contentDescription = getString(R.string.back)
             visibility = View.GONE
-            addView(GlyphView(this@GalleryActivity, Glyphs.CHEVRON_RIGHT).apply {
+            addView(GlyphView(this@GalleryActivity, Glyphs.CHEVRON_LEFT).apply {
                 color = accentColor
-                rotation = 180f
-                layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
             })
-            setPadding(dp(2), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = -dp(14) }
             Ui.pressFeedback(this)
             setOnClickListener { closeAlbumFilter() }
         }
@@ -416,7 +426,9 @@ class GalleryActivity : Activity() {
         titleView = TextView(this).apply {
             text = getString(R.string.tab_library)
             setTextColor(fgColor)
-            textSize = 34f
+            Ui.barTextSize(this, 32f)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             contentDescription = getString(R.string.tab_library)
@@ -428,8 +440,16 @@ class GalleryActivity : Activity() {
             ).apply { marginStart = dp(8) }
         }
         titleBar.addView(titleView)
+        selectAllButton = pillTextButton(getString(R.string.select_all), true) { toggleSelectAll() }
+        cancelButton = pillTextButton(getString(R.string.cancel), true) { exitSelection() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8) }
+        }
         titleBar.addView(menuButton)
         titleBar.addView(selectButton)
+        titleBar.addView(selectAllButton)
+        titleBar.addView(cancelButton)
         headerWrapper.addView(titleBar)
 
         segmentRow = LinearLayout(this).apply {
@@ -485,10 +505,11 @@ class GalleryActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             contentDescription = getString(R.string.close)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
             addView(GlyphView(this@GalleryActivity, Glyphs.CLOSE).apply {
                 color = accentColor
-                layoutParams = LinearLayout.LayoutParams(dp(14), dp(14))
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
             })
             setOnClickListener {
                 albumKind = null; filterYear = null; filterMonth = null; rebuildRows()
@@ -497,6 +518,31 @@ class GalleryActivity : Activity() {
         albumBar.addView(albumBarText)
         albumBar.addView(clearFilter)
         headerWrapper.addView(albumBar)
+
+        accessBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(8), dp(4))
+            visibility = View.GONE
+            addView(TextView(this@GalleryActivity).apply {
+                text = getString(R.string.partial_access)
+                setTextColor(subColor)
+                textSize = 14f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(this@GalleryActivity).apply {
+                text = getString(R.string.partial_access_change)
+                setTextColor(accentColor)
+                textSize = 14f
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                setPadding(dp(12), 0, dp(8), 0)
+                Ui.pressFeedback(this)
+                // The system shows its picker again.
+                setOnClickListener { requestMediaPermission() }
+            })
+        }
+        headerWrapper.addView(accessBar)
 
         searchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -512,7 +558,7 @@ class GalleryActivity : Activity() {
             textSize = 16f
             inputType = android.text.InputType.TYPE_CLASS_TEXT
             maxLines = 1
-            minHeight = dp(40)
+            minHeight = dp(48)
             setPadding(dp(14), 0, dp(14), 0)
             background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 10f)
             layoutParams = LinearLayout.LayoutParams(
@@ -533,7 +579,7 @@ class GalleryActivity : Activity() {
             setTextColor(accentColor)
             textSize = 16f
             gravity = Gravity.CENTER
-            minHeight = dp(40)
+            minHeight = dp(48)
             setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { closeSearch() }
         }
@@ -590,18 +636,27 @@ class GalleryActivity : Activity() {
             setTextColor(accentColor)
             textSize = 16f
             gravity = Gravity.CENTER
+            minHeight = dp(48)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { requestMediaPermission() }
         }
-        val emptyOpen = TextView(this).apply {
-            text = getString(R.string.open_image)
-            contentDescription = getString(R.string.open_image)
+        emptyOpen = TextView(this).apply {
+            text = getString(R.string.action_import)
+            minHeight = dp(48)
             setTextColor(accentColor)
             textSize = 16f
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { openPicker() }
         }
+        loadingView = android.widget.ProgressBar(this).apply {
+            contentDescription = getString(R.string.loading)
+            visibility = View.GONE
+            // Most libraries are there before anyone sees this.
+            alpha = 0f
+            animate().alpha(1f).setStartDelay(400L).setDuration(200L).start()
+        }
+        emptyView.addView(loadingView, LinearLayout.LayoutParams(dp(36), dp(36)))
         emptyView.addView(emptyTitle)
         emptyView.addView(emptyBody)
         emptyView.addView(grantButton)
@@ -642,8 +697,12 @@ class GalleryActivity : Activity() {
         // draw beneath the frosted header (clipToPadding is false).
         headerWrapper.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             val top = headerWrapper.height
-            if (listView.paddingTop != top) {
-                listView.setPadding(0, top, 0, listBottomPad)
+            // The header is padded for a navigation bar or a camera at the side.
+            val sideInsets = intArrayOf(headerWrapper.paddingLeft, headerWrapper.paddingRight)
+            if (listView.paddingTop != top || listView.paddingLeft != sideInsets[0] || listView.paddingRight != sideInsets[1]) {
+                listView.setPadding(sideInsets[0], top, sideInsets[1], listBottomPad)
+                emptyView.setPadding(sideInsets[0] + dp(32), top, sideInsets[1] + dp(32), listBottomPad)
+                listView.post { (listView.adapter as? RowAdapter)?.notifyDataSetChanged() }
             }
             val lp = blurView.layoutParams
             if (lp.height != top) {
@@ -654,6 +713,7 @@ class GalleryActivity : Activity() {
         }
         root.addView(contentHost)
 
+        // As the tabs that it replaces: share on the left, delete on the right.
         selectionBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -663,23 +723,21 @@ class GalleryActivity : Activity() {
         }
         selectionCount = TextView(this).apply {
             setTextColor(fgColor)
-            textSize = 17f
+            Ui.barTextSize(this, 16f)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(10), 0, 0, 0)
-            contentDescription = getString(R.string.sel_count, 0)
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        selectionBar.addView(selectionCount)
-        selectionBar.addView(selectionAction(getString(R.string.select_all), getString(R.string.select_all)) { selectAll() })
-        selectionFavorite = selectionAction(getString(R.string.favorite_add), getString(R.string.favorite_add)) { favoriteSelected() }
-        selectionShare = selectionAction(getString(R.string.share), getString(R.string.share)) { shareSelected() }
-        selectionRestore = selectionAction(getString(R.string.restore), getString(R.string.restore)) { restoreSelected() }
-        selectionBar.addView(selectionFavorite)
+        selectionShare = selectionAction(Glyphs.SHARE, R.string.share) { shareSelected() }
+        selectionFavorite = selectionAction(Glyphs.HEART, R.string.favorite_add) { favoriteSelected() }
+        selectionRestore = selectionAction(Glyphs.ROTATE_LEFT, R.string.restore) { restoreSelected() }
         selectionBar.addView(selectionShare)
         selectionBar.addView(selectionRestore)
-        selectionBar.addView(selectionAction(getString(R.string.delete), getString(R.string.delete)) { confirmDeleteSelected() })
-        selectionBar.addView(selectionAction(getString(R.string.cancel), getString(R.string.cancel)) { exitSelection() })
-        selectionScroll = android.widget.HorizontalScrollView(this).apply {
+        selectionBar.addView(selectionCount)
+        selectionBar.addView(selectionFavorite)
+        selectionBar.addView(selectionAction(Glyphs.TRASH, R.string.delete) { confirmDeleteSelected() })
+        selectionScroll = FrameLayout(this).apply {
             setBackgroundColor(barColor)
             visibility = View.GONE
             addView(selectionBar)
@@ -887,6 +945,7 @@ class GalleryActivity : Activity() {
         Ui.systemBarIcons(this, isNight)
         if (searchQuery.isNotEmpty()) searchInput.setText(searchQuery)
         updateChrome()
+        updateEmptyState()
     }
 
     /** Glass capsule/button label ("Select"). */
@@ -894,15 +953,16 @@ class GalleryActivity : Activity() {
         TextView(this).apply {
             text = label
             contentDescription = label
-            textSize = 16f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setTextColor(if (round) fgColor else accentColor)
             gravity = Gravity.CENTER
-            minHeight = dp(40)
-            minWidth = dp(44)
+            minHeight = dp(48)
+            minWidth = dp(48)
+            maxLines = 1
+            Ui.barTextSize(this, 16f)
             setPadding(dp(if (round) 16 else 8), 0, dp(if (round) 16 else 8), 0)
             if (round) {
-                background = Ui.frosted(this@GalleryActivity, 20f)
+                background = Ui.frosted(this@GalleryActivity, 24f)
                 clipToOutline = true
             } else {
                 setBackgroundColor(Color.TRANSPARENT)
@@ -916,16 +976,15 @@ class GalleryActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             contentDescription = description
-            minimumWidth = dp(40)
-            minimumHeight = dp(40)
-            setPadding(dp(10), 0, dp(10), 0)
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
-            background = Ui.frosted(this@GalleryActivity, 20f)
+            background = Ui.frosted(this@GalleryActivity, 24f)
             addView(GlyphView(this@GalleryActivity, glyph).apply {
                 color = fgColor
-                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
             })
             Ui.pressFeedback(this)
             setOnClickListener { onClick() }
@@ -934,10 +993,11 @@ class GalleryActivity : Activity() {
     private fun segmentButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
         contentDescription = label
-        textSize = 14f
         setTextColor(subColor)
         gravity = Gravity.CENTER
-        minHeight = dp(38)
+        minHeight = dp(42)
+        maxLines = 1
+        Ui.barTextSize(this, 14f)
         minWidth = 0
         setPadding(dp(6), 0, dp(6), 0)
         setBackgroundColor(Color.TRANSPARENT)
@@ -1016,7 +1076,8 @@ class GalleryActivity : Activity() {
         }
         val label = TextView(this@GalleryActivity).apply {
             text = getString(labelRes)
-            textSize = 10f
+            Ui.barTextSize(this, 11f)
+            maxLines = 1
             gravity = Gravity.CENTER
             includeFontPadding = false
             setPadding(0, dp(2), 0, 0)
@@ -1029,17 +1090,15 @@ class GalleryActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun selectionAction(label: String, description: String, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = label
-        contentDescription = description
-        textSize = 15f
-        setTextColor(accentColor)
-        minHeight = dp(44)
-        gravity = Gravity.CENTER
-        setPadding(dp(10), 0, dp(10), 0)
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        )
+    private fun selectionAction(glyph: Int, description: Int, onClick: () -> Unit): FrameLayout = FrameLayout(this).apply {
+        contentDescription = getString(description)
+        tooltipText = contentDescription
+        layoutParams = LinearLayout.LayoutParams(dp(56), dp(52))
+        addView(GlyphView(this@GalleryActivity, glyph).apply {
+            color = accentColor
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        })
+        Ui.pressFeedback(this)
         setOnClickListener { onClick() }
     }
 
@@ -1053,12 +1112,22 @@ class GalleryActivity : Activity() {
         rebuildRows()
     }
 
+    private val backGate = BackGate(this) { goBack() }
+
+    private fun canGoBack(): Boolean =
+        selectionMode || tab == Tab.SEARCH || albumKind != null || filterYear != null || filterMonth != null
+
+    @Deprecated("Called before API 33 only; see backGate")
     override fun onBackPressed() {
+        @Suppress("DEPRECATION")
+        if (canGoBack()) goBack() else super.onBackPressed()
+    }
+
+    private fun goBack() {
         when {
             selectionMode -> exitSelection()
             tab == Tab.SEARCH -> closeSearch()
-            albumKind != null -> closeAlbumFilter()
-            else -> super.onBackPressed()
+            else -> closeAlbumFilter()
         }
     }
 
@@ -1128,7 +1197,24 @@ class GalleryActivity : Activity() {
     private fun hasMediaPermission(): Boolean =
         mediaPermissions().any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
+    /** Only the settings of the system can still give access. */
+    private var askInSettings = false
+
+    /** Android 14: the user has chosen some photos, and the app sees only these. */
+    private fun hasPartialAccess(): Boolean = Build.VERSION.SDK_INT >= 34 &&
+        checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED &&
+        checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED
+
+    private fun openAppSettings() {
+        val app = Uri.fromParts("package", packageName, null)
+        runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app)) }
+    }
+
     private fun requestMediaPermission() {
+        if (askInSettings) {
+            openAppSettings()
+            return
+        }
         try {
             requestPermissions(mediaPermissions(), REQUEST_MEDIA_PERMISSION)
         } catch (_: Exception) {
@@ -1142,7 +1228,11 @@ class GalleryActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_MEDIA_PERMISSION) reloadItems()
+        if (requestCode == REQUEST_MEDIA_PERMISSION) {
+            // After two refusals the system does not ask any more.
+            askInSettings = !hasMediaPermission() && !shouldShowRequestPermissionRationale(mediaPermissions().first())
+            reloadItems()
+        }
         if (requestCode == REQUEST_WRITE_STORAGE) {
             val uris = deleteAfterPermission
             deleteAfterPermission = emptyList()
@@ -1159,10 +1249,11 @@ class GalleryActivity : Activity() {
         fun show(items: List<PhotoItem>, trashed: List<PhotoItem>?, favs: Set<String>) = runOnUiThread {
             if (gen != reloadGeneration || isDestroyed) return@runOnUiThread
             // Most reloads find nothing new; the grid then stays as it is.
-            if (items == allItems && favs == favorites && (trashed == null || trashed == trashedItems)) {
+            if (loadedOnce && items == allItems && favs == favorites && (trashed == null || trashed == trashedItems)) {
                 updateEmptyState()
                 return@runOnUiThread
             }
+            loadedOnce = true
             allItems = items
             trashed?.let { trashedItems = it }
             favorites = favs
@@ -1201,7 +1292,7 @@ class GalleryActivity : Activity() {
                 when (which) {
                     0 -> openPicker()
                     1 -> {
-                        cols = defaultColumns()
+                        cols = columns.usual
                         applyGridDensity()
                     }
                 }
@@ -1245,9 +1336,8 @@ class GalleryActivity : Activity() {
         listView.post { listView.setSelection(0) }
     }
 
-    /** "1 photo" / "12 photos" (pluralization was a review finding). */
     private fun photoCountLabel(count: Int): String =
-        if (count == 1) getString(R.string.one_photo) else getString(R.string.many_photos, count)
+        resources.getQuantityString(R.plurals.item_count, count, count)
 
     private fun recentUriSet(): Set<String> = repository.recentUris().map { it.toString() }.toSet()
 
@@ -1367,7 +1457,7 @@ class GalleryActivity : Activity() {
                     }
                     if (albumCards.isNotEmpty()) {
                         built.add(Row.SectionHeader(getString(R.string.section_albums)))
-                        built.addAll(albumCards.chunked(2).map { Row.AlbumCards(it) })
+                        built.addAll(albumCards.chunked(columns.albums).map { Row.AlbumCards(it) })
                     }
                     val mediaKinds = listOf(
                         AlbumKind.MEDIA_PHOTOS, AlbumKind.MEDIA_VIDEOS, AlbumKind.MEDIA_GIFS,
@@ -1379,7 +1469,7 @@ class GalleryActivity : Activity() {
                     }
                     if (mediaCards.isNotEmpty()) {
                         built.add(Row.SectionHeader(getString(R.string.section_media_types)))
-                        built.addAll(mediaCards.chunked(2).map { Row.AlbumCards(it) })
+                        built.addAll(mediaCards.chunked(columns.albums).map { Row.AlbumCards(it) })
                     }
                     val special = setOf("camera", "screenshots", "opencodecs", "")
                     val folders = allItems.groupBy { it.bucket }
@@ -1390,12 +1480,12 @@ class GalleryActivity : Activity() {
                         .sortedByDescending { it.count }
                     if (folders.isNotEmpty()) {
                         built.add(Row.SectionHeader(getString(R.string.section_folders)))
-                        built.addAll(folders.chunked(2).map { Row.AlbumCards(it) })
+                        built.addAll(folders.chunked(columns.albums).map { Row.AlbumCards(it) })
                     }
                     val utilities = listOf(
                         Utility(getString(R.string.collection_all_photos), allItems.size, Glyphs.LIBRARY, AlbumKind.ALL),
-                        Utility(getString(R.string.collection_captured), itemsOf(AlbumKind.CAPTURED).size, Glyphs.CHECK, AlbumKind.CAPTURED),
-                        Utility(getString(R.string.collection_shared_folders), itemsOf(AlbumKind.SHARED).size, Glyphs.CHEVRON_RIGHT, AlbumKind.SHARED),
+                        Utility(getString(R.string.collection_captured), itemsOf(AlbumKind.CAPTURED).size, Glyphs.CAMERA, AlbumKind.CAPTURED),
+                        Utility(getString(R.string.collection_shared_folders), itemsOf(AlbumKind.SHARED).size, Glyphs.FOLDER, AlbumKind.SHARED),
                         Utility(getString(R.string.album_deleted), trashedItems.size, Glyphs.TRASH, AlbumKind.DELETED),
                     ).filter { it.count > 0 }
                     if (utilities.isNotEmpty()) {
@@ -1527,8 +1617,13 @@ class GalleryActivity : Activity() {
             if (tab != Tab.COLLECTIONS && !drilled) View.VISIBLE else View.GONE
         searchBar.visibility = if (tab == Tab.SEARCH) View.VISIBLE else View.GONE
         val grid = segment == Segment.ALL && (tab != Tab.COLLECTIONS || drilled)
-        selectButton.visibility = if (selectionMode || !grid) View.GONE else View.VISIBLE
+        selectButton.visibility = if (selectionMode || !grid || currentList.isEmpty()) View.GONE else View.VISIBLE
         menuButton.visibility = if (selectionMode) View.GONE else View.VISIBLE
+        selectAllButton.visibility = if (selectionMode) View.VISIBLE else View.GONE
+        cancelButton.visibility = selectAllButton.visibility
+        // The buttons need the room for large text.
+        titleView.visibility = if (selectionMode) View.INVISIBLE else View.VISIBLE
+        backGate.enabled = canGoBack()
         updateBottomBar()
         if (::segYears.isInitialized) {
             val pairs = listOf(segYears to Segment.YEARS, segMonths to Segment.MONTHS, segAll to Segment.ALL)
@@ -1551,6 +1646,7 @@ class GalleryActivity : Activity() {
                 val selected = tab == t || (t == Tab.LIBRARY && tab == Tab.SEARCH)
                 val color = if (selected) accentColor else if (isNight) 0xE6FFFFFF.toInt() else subColor
                 icon.color = color
+                icon.filled = selected
                 label.setTextColor(color)
                 // iOS springs the active glyph slightly larger.
                 val target = if (selected) 1.12f else 1f
@@ -1564,6 +1660,10 @@ class GalleryActivity : Activity() {
             val month = filterMonth
             val year = filterYear
             if (month != null) append(monthLabel(month)) else if (year != null) append(year)
+        }
+        if (::accessBar.isInitialized) {
+            val partial = tab != Tab.SEARCH && !drilled && !selectionMode && hasPartialAccess()
+            accessBar.visibility = if (partial) View.VISIBLE else View.GONE
         }
         if (::albumBar.isInitialized) {
             albumBar.visibility = if (filterText.isNotBlank()) View.VISIBLE else View.GONE
@@ -1593,23 +1693,23 @@ class GalleryActivity : Activity() {
         } else {
             listView.visibility = View.GONE
             emptyView.visibility = View.VISIBLE
-            when {
-                searching -> {
-                    emptyTitle.text = getString(R.string.no_search_results)
-                    emptyBody.text = ""
-                    grantButton.visibility = View.GONE
-                }
-                !hasMediaPermission() && allItems.isEmpty() -> {
-                    emptyTitle.text = getString(R.string.media_permission_body)
-                    emptyBody.text = getString(R.string.empty_library_body)
-                    grantButton.visibility = View.VISIBLE
-                }
-                else -> {
-                    emptyTitle.text = getString(R.string.empty_library_title)
-                    emptyBody.text = getString(R.string.empty_library_body)
-                    grantButton.visibility = View.GONE
-                }
+            val blocked = !hasMediaPermission() && allItems.isEmpty()
+            val (title, body) = when {
+                !loadedOnce -> 0 to 0
+                searching -> R.string.no_search_results to R.string.no_search_results_body
+                blocked -> R.string.media_permission_title to
+                    if (askInSettings) R.string.media_permission_settings else R.string.media_permission_body
+                albumKind == AlbumKind.DELETED -> R.string.empty_deleted_title to R.string.empty_deleted_body
+                albumKind != null -> R.string.empty_album_title to 0
+                else -> R.string.empty_library_title to R.string.empty_library_body
             }
+            emptyTitle.text = if (title == 0) "" else getString(title)
+            emptyBody.text = if (body == 0) "" else getString(body)
+            loadingView.visibility = if (loadedOnce) View.GONE else View.VISIBLE
+            grantButton.visibility = if (blocked && loadedOnce) View.VISIBLE else View.GONE
+            grantButton.text = getString(if (askInSettings) R.string.open_settings else R.string.grant_permission)
+            grantButton.contentDescription = grantButton.text
+            emptyOpen.visibility = if (loadedOnce && !searching && albumKind == null) View.VISIBLE else View.GONE
         }
     }
 
@@ -1700,7 +1800,7 @@ class GalleryActivity : Activity() {
                 })
                 addView(GlyphView(this@GalleryActivity, Glyphs.CHEVRON_RIGHT).apply {
                     color = subColor
-                    layoutParams = LinearLayout.LayoutParams(dp(14), dp(14))
+                    layoutParams = LinearLayout.LayoutParams(dp(16), dp(16))
                 })
                 contentDescription = "${utility.title}, ${photoCountLabel(utility.count)}"
                 setOnClickListener {
@@ -1736,8 +1836,8 @@ class GalleryActivity : Activity() {
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     )
                 }
-            val metrics = resources.displayMetrics
-            val cellPx = (metrics.widthPixels / cols).coerceAtLeast(dp(48))
+            val width = listView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+            val cellPx = ((width - listView.paddingLeft - listView.paddingRight) / cols).coerceAtLeast(dp(40))
             // A recycled row may still carry cells from the previous column
             // count (e.g. after a pinch); rebuild or resize them so the
             // whole row matches the current density.
@@ -1786,9 +1886,11 @@ class GalleryActivity : Activity() {
             })
             cell.addView(GlyphView(this@GalleryActivity, Glyphs.HEART).apply {
                 tag = "fav"
-                color = Ui.favorite
-                layoutParams = FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP or Gravity.START)
-                    .apply { setMargins(dp(6), dp(6), 0, 0) }
+                color = Color.WHITE
+                filled = true
+                shadow = true
+                layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.START)
+                    .apply { topMargin = dp(5); marginStart = dp(5) }
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
             cell.addView(GlyphView(this@GalleryActivity, Glyphs.MOTION).apply {
@@ -1796,7 +1898,7 @@ class GalleryActivity : Activity() {
                 color = Color.WHITE
                 shadow = true
                 layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.END)
-                    .apply { setMargins(0, dp(5), dp(5), 0) }
+                    .apply { topMargin = dp(5); marginEnd = dp(5) }
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
             // Bottom-right badge marks video rows: play glyph + length
@@ -1811,17 +1913,17 @@ class GalleryActivity : Activity() {
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM or Gravity.END,
-                ).apply { setMargins(0, 0, dp(5), dp(5)) }
+                ).apply { bottomMargin = dp(5); marginEnd = dp(5) }
                 visibility = View.GONE
                 addView(GlyphView(this@GalleryActivity, Glyphs.PLAY).apply {
                     tag = "play"
                     color = Color.WHITE
-                    layoutParams = LinearLayout.LayoutParams(dp(8), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(dp(10), dp(10))
                 })
                 addView(TextView(this@GalleryActivity).apply {
                     tag = "duration"
                     setTextColor(Color.WHITE)
-                    textSize = 10f
+                    Ui.barTextSize(this, 11f)
                     includeFontPadding = false
                     setPadding(dp(3), 0, 0, 0)
                 })
@@ -1829,7 +1931,7 @@ class GalleryActivity : Activity() {
             cell.addView(FrameLayout(this@GalleryActivity).apply {
                 tag = "check"
                 layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.BOTTOM or Gravity.END)
-                    .apply { setMargins(0, 0, dp(5), dp(5)) }
+                    .apply { bottomMargin = dp(5); marginEnd = dp(5) }
                 background = Ui.rounded(this@GalleryActivity, accentColor, 11f)
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 addView(GlyphView(this@GalleryActivity, Glyphs.CHECK).apply {
@@ -2138,17 +2240,22 @@ class GalleryActivity : Activity() {
     private fun toggleSelect(item: PhotoItem) {
         val key = item.uri.toString()
         if (key in selectedUris) selectedUris.remove(key) else selectedUris.add(key)
-        if (selectedUris.isEmpty()) {
-            exitSelection()
-        } else {
-            updateSelectionCount()
-            refreshSelection()
-        }
+        updateSelectionCount()
+        refreshSelection()
     }
 
     private fun updateSelectionCount() {
-        selectionCount.text = getString(R.string.sel_count, selectedUris.size)
-        selectionCount.contentDescription = selectionCount.text
+        val count = selectedUris.size
+        selectionCount.text = if (count == 0) getString(R.string.sel_none) else getString(R.string.sel_count, count)
+        val all = count > 0 && count >= currentList.size
+        selectAllButton.text = getString(if (all) R.string.select_none else R.string.select_all)
+        selectAllButton.contentDescription = selectAllButton.text
+        for (i in 0 until selectionBar.childCount) {
+            val child = selectionBar.getChildAt(i)
+            if (child === selectionCount) continue
+            child.isEnabled = count > 0
+            child.alpha = if (count > 0) 1f else 0.35f
+        }
     }
 
     /** Shows the selection in the cells on screen; the rows do not change. */
@@ -2164,10 +2271,11 @@ class GalleryActivity : Activity() {
         }
     }
 
-    /** Selects what the grid shows, and nothing that a search or filter hides. */
-    private fun selectAll() {
+    /** Selects what the grid shows, and nothing that a search or filter hides; or nothing. */
+    private fun toggleSelectAll() {
+        val all = selectedUris.size < currentList.size
         selectedUris.clear()
-        shownItems().mapTo(selectedUris) { it.uri.toString() }
+        if (all) currentList.mapTo(selectedUris) { it.uri.toString() }
         updateSelectionCount()
         refreshSelection()
     }
@@ -2205,7 +2313,10 @@ class GalleryActivity : Activity() {
     private fun gridPositionAt(x: Float, y: Float): Int {
         val position = listView.pointToPosition(x.toInt(), y.toInt())
         val row = rows.getOrNull(position) as? Row.PhotoRow ?: return -1
-        val column = (x / listView.width * cols).toInt().coerceIn(0, row.items.size - 1)
+        val width = (listView.width - listView.paddingLeft - listView.paddingRight).coerceAtLeast(1)
+        val fromLeft = (x - listView.paddingLeft) / width
+        val fromStart = if (listView.layoutDirection == View.LAYOUT_DIRECTION_RTL) 1f - fromLeft else fromLeft
+        val column = (fromStart * cols).toInt().coerceIn(0, row.items.size - 1)
         return row.first + column
     }
 
@@ -2250,7 +2361,6 @@ class GalleryActivity : Activity() {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val dragged = drag != null
                 endDrag()
-                if (dragged && selectedUris.isEmpty()) exitSelection()
                 return dragged
             }
         }
@@ -2284,7 +2394,7 @@ class GalleryActivity : Activity() {
         if (selectedUris.isEmpty()) return
         repository.addFavorites(selectedUris)
         favorites = repository.favoriteUris()
-        Toast.makeText(this, getString(R.string.favorite_added_count, selectedUris.size), Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, resources.getQuantityString(R.plurals.favorites_added, selectedUris.size, selectedUris.size), Toast.LENGTH_SHORT).show()
         exitSelection()
         rebuildRows()
     }
@@ -2459,7 +2569,9 @@ class GalleryActivity : Activity() {
                 })
             }
             REQUEST_DELETE_MEDIA -> if (resultCode == RESULT_OK) {
+                val recoverable = albumKind != AlbumKind.DELETED
                 exitSelection()
+                if (recoverable) Toast.makeText(this, getString(R.string.moved_to_deleted), Toast.LENGTH_SHORT).show()
                 reloadItems()
             }
         }
@@ -2482,8 +2594,6 @@ class GalleryActivity : Activity() {
 
         /** Most items that the system takes in one request. */
         const val MAX_REQUEST = 2000
-        const val MIN_COLS = 2
-        const val MAX_COLS = 6
         const val RECENTS_WINDOW_MS = 30L * 24 * 3600 * 1000
     }
 }

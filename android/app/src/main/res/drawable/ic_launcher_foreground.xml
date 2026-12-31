@@ -1,14 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Adaptive-icon foreground: photo mountains + sun over a dark field. -->
+<!-- Two photos, all of it inside of the 66dp that every mask shows. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:fillColor="#FF8AB4F8"
-        android:pathData="M78,34 m-10,0 a10,10 0 1,1 20,0 a10,10 0 1,1 -20,0" />
+        android:fillColor="#8CFFFFFF"
+        android:pathData="M39.80,36.56 L63.51,32.81 C66.78,32.29 69.85,34.52 70.37,37.79 L73.19,55.57 C73.70,58.85 71.47,61.92 68.20,62.44 L44.49,66.19 C41.22,66.71 38.15,64.48 37.63,61.21 L34.81,43.43 C34.30,40.15 36.53,37.08 39.80,36.56 Z" />
     <path
-        android:fillColor="#FFE8EAED"
-        android:pathData="M14,84 L42,48 L58,68 L70,54 L94,84 Z" />
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M40.00,39.00 L68.00,39.00 C71.87,39.00 75.00,42.13 75.00,46.00 L75.00,66.00 C75.00,69.87 71.87,73.00 68.00,73.00 L40.00,73.00 C36.13,73.00 33.00,69.87 33.00,66.00 L33.00,46.00 C33.00,42.13 36.13,39.00 40.00,39.00 Z" />
+    <path
+        android:fillColor="#FF9BD8F5"
+        android:pathData="M40.30,41.50 L67.70,41.50 C70.35,41.50 72.50,43.65 72.50,46.30 L72.50,65.70 C72.50,68.35 70.35,70.50 67.70,70.50 L40.30,70.50 C37.65,70.50 35.50,68.35 35.50,65.70 L35.50,46.30 C35.50,43.65 37.65,41.50 40.30,41.50 Z" />
+    <path
+        android:fillColor="#FFFFC94D"
+        android:pathData="M60.20,49.50 a3.9,3.9 0 1,0 7.8,0 a3.9,3.9 0 1,0 -7.8,0 Z" />
+    <path
+        android:fillColor="#FF2FA98C"
+        android:pathData="M35.5,61.5 L45.1,53.9 C46.5,52.8 48.5,52.8 49.9,53.9 L65.5,70.5 H40.3 C37.6,70.5 35.5,68.4 35.5,65.7 Z" />
+    <path
+        android:fillColor="#FF17786B"
+        android:pathData="M47.5,70.5 L59.1,59.9 C60.5,58.7 62.5,58.7 63.9,59.9 L72.5,66.7 C71.9,69.1 70.1,70.5 67.7,70.5 Z" />
 </vector>

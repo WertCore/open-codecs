@@ -162,7 +162,23 @@ class VideoEditor(
     /** Back / Cancel: cancels a running export, otherwise closes. */
     fun onBackPressed() {
         if (closed) return
-        if (exporting) cancelExport() else closeInternal(null)
+        if (exporting) cancelExport() else leave()
+    }
+
+    private fun isChanged(): Boolean = config.hasLook || config.hasGeometry || config.mute || volume <= 0.001f ||
+        (ready && (strip.trimStartNs > 0L || strip.trimEndNs < durationNs))
+
+    /** Asks first when there is something to lose. */
+    private fun leave() {
+        if (!isChanged()) {
+            closeInternal(null)
+            return
+        }
+        android.app.AlertDialog.Builder(activity)
+            .setMessage(str(R.string.discard_question))
+            .setPositiveButton(str(R.string.discard)) { _, _ -> closeInternal(null) }
+            .setNegativeButton(str(R.string.keep_editing), null)
+            .show()
     }
 
     fun onPause() {
@@ -206,14 +222,14 @@ class VideoEditor(
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val cancel = topPill(str(R.string.cancel), bold = false) {
-            if (exporting) cancelExport() else closeInternal(null)
+            if (exporting) cancelExport() else leave()
         }
         actionRow.addView(
             cancel,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.START or Gravity.CENTER_VERTICAL,
-            ).apply { leftMargin = dp(12); topMargin = dp(8); bottomMargin = dp(8) },
+            ).apply { marginStart = dp(12); topMargin = dp(8); bottomMargin = dp(8) },
         )
         val done = topPill(str(R.string.done), bold = true) { beginExport() }
         actionRow.addView(
@@ -221,7 +237,7 @@ class VideoEditor(
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.END or Gravity.CENTER_VERTICAL,
-            ).apply { rightMargin = dp(12); topMargin = dp(8); bottomMargin = dp(8) },
+            ).apply { marginEnd = dp(12); topMargin = dp(8); bottomMargin = dp(8) },
         )
         topBar.addView(actionRow)
 
@@ -234,8 +250,8 @@ class VideoEditor(
             ).apply { setPadding(dp(16), dp(2), dp(16), dp(8)) }
         }
         speakerButton = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            background = Ui.glassDark(activity, 22f)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            background = Ui.glassDark(activity, 24f)
             contentDescription = str(R.string.video_audio_mute)
             addView(GlyphView(activity, Glyphs.SPEAKER).apply {
                 tag = "glyph"
@@ -249,7 +265,7 @@ class VideoEditor(
         headerRow.addView(speakerButton)
         val title = TextView(activity).apply {
             text = str(R.string.video_editor_title)
-            textSize = 13f
+            Ui.barTextSize(this, 13f)
             letterSpacing = 0.18f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -258,14 +274,14 @@ class VideoEditor(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                leftMargin = dp(10)
-                rightMargin = dp(10)
+                marginStart = dp(10)
+                marginEnd = dp(10)
             }
         }
         headerRow.addView(title)
         moreButton = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            background = Ui.glassDark(activity, 22f)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            background = Ui.glassDark(activity, 24f)
             contentDescription = str(R.string.more)
             addView(GlyphView(activity, Glyphs.MORE).apply {
                 color = Color.WHITE
@@ -361,7 +377,7 @@ class VideoEditor(
             setPadding(dp(12), 0, dp(12), 0)
         }
         playButton = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(6) }
             background = Ui.glassDark(activity, 20f)
             contentDescription = str(R.string.video_play)
             addView(GlyphView(activity, Glyphs.PAUSE).apply {
@@ -394,7 +410,7 @@ class VideoEditor(
         trimRow.addView(strip)
         trimBlock.addView(trimRow)
         timeLabel = TextView(activity).apply {
-            textSize = 11f
+            Ui.barTextSize(this, 11f)
             setTextColor(0xB3FFFFFF.toInt())
             gravity = Gravity.CENTER
             includeFontPadding = false
@@ -412,7 +428,7 @@ class VideoEditor(
         }
         stage.addView(loading)
         errorText = TextView(activity).apply {
-            textSize = 13f
+            Ui.barTextSize(this, 13f)
             setTextColor(0xFFFFFFFF.toInt())
             gravity = Gravity.CENTER
             setPadding(dp(24), 0, dp(24), 0)
@@ -433,8 +449,8 @@ class VideoEditor(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                leftMargin = dp(10)
-                rightMargin = dp(10)
+                marginStart = dp(10)
+                marginEnd = dp(10)
                 bottomMargin = dp(8)
             }
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -473,7 +489,7 @@ class VideoEditor(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = dp(2) }
                 text = str(t.labelRes)
-                textSize = 10f
+                Ui.barTextSize(this, 11f)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -505,7 +521,7 @@ class VideoEditor(
             background = Ui.glassDark(activity, 20f)
         }
         exportText = TextView(activity).apply {
-            textSize = 14f
+            Ui.barTextSize(this, 14f)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             text = str(R.string.video_exporting)
@@ -524,7 +540,7 @@ class VideoEditor(
         panel.addView(exportBar)
         val cancelExportButton = TextView(activity).apply {
             text = str(R.string.cancel)
-            textSize = 14f
+            Ui.barTextSize(this, 14f)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(8), dp(18), dp(8))
@@ -543,14 +559,14 @@ class VideoEditor(
     private fun topPill(label: String, bold: Boolean, onClick: () -> Unit): TextView =
         TextView(activity).apply {
             text = label
-            textSize = 15f
+            Ui.barTextSize(this, 15f)
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             includeFontPadding = false
             setPadding(dp(16), 0, dp(16), 0)
-            minHeight = dp(44)
-            background = Ui.glassDark(activity, 22f)
+            minHeight = dp(48)
+            background = Ui.glassDark(activity, 24f)
             isClickable = true
             Ui.pressFeedback(this)
             setOnClickListener { onClick() }
@@ -572,7 +588,7 @@ class VideoEditor(
                 mainHandler.post {
                     if (closed) return@post
                     loading.visibility = View.GONE
-                    showError(str(R.string.unsupported_image))
+                    showError(str(R.string.video_open_failed))
                 }
                 return@execute
             }
@@ -606,7 +622,8 @@ class VideoEditor(
                 if (openedHandle == 0L || openedInfo == null) {
                     cleanupCopy(source)
                     loading.visibility = View.GONE
-                    showError(err ?: str(R.string.unsupported_image))
+                    Log.w("VideoEditor", "cannot open: $err")
+                    showError(str(R.string.video_open_failed))
                 } else {
                     localPath = source
                     soundNote = note
@@ -927,11 +944,11 @@ class VideoEditor(
             }
             addView(GlyphView(activity, if (muted) Glyphs.SPEAKER_MUTE else Glyphs.SPEAKER).apply {
                 color = if (muted) Color.BLACK else Color.WHITE
-                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(6) }
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
             })
             addView(TextView(activity).apply {
                 text = str(R.string.video_audio_mute)
-                textSize = 13f
+                Ui.barTextSize(this, 13f)
                 setTextColor(if (muted) Color.BLACK else Color.WHITE)
                 typeface = if (muted) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             })
@@ -967,7 +984,7 @@ class VideoEditor(
 
         val note = TextView(activity).apply {
             text = str(soundNote)
-            textSize = 12f
+            Ui.barTextSize(this, 12f)
             setTextColor(0x99FFFFFF.toInt())
             gravity = Gravity.CENTER
             includeFontPadding = false
@@ -996,7 +1013,7 @@ class VideoEditor(
         for (adj in adjustments) {
             val name = TextView(activity).apply {
                 text = adj.label
-                textSize = 13.5f
+                Ui.barTextSize(this, 13.5f)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -1112,7 +1129,7 @@ class VideoEditor(
         if (thumbSource == null) {
             val pending = TextView(activity).apply {
                 text = str(R.string.loading)
-                textSize = 12f
+                Ui.barTextSize(this, 12f)
                 setTextColor(0x99FFFFFF.toInt())
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(
@@ -1158,7 +1175,7 @@ class VideoEditor(
             ring.addView(thumbView)
             val label = TextView(activity).apply {
                 text = filter.label
-                textSize = 11f
+                Ui.barTextSize(this, 11f)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -1331,12 +1348,12 @@ class VideoEditor(
         for (aspect in CropAspect.values()) {
             val chip = TextView(activity).apply {
                 text = aspect.label
-                textSize = 12f
+                Ui.barTextSize(this, 12f)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
-                    leftMargin = dp(4)
-                    rightMargin = dp(4)
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
                 }
                 isClickable = true
                 contentDescription = aspect.label
@@ -1361,8 +1378,8 @@ class VideoEditor(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-                leftMargin = dp(4)
-                rightMargin = dp(4)
+                marginStart = dp(4)
+                marginEnd = dp(4)
             }
             contentDescription = description
             isClickable = true
@@ -1378,13 +1395,13 @@ class VideoEditor(
         if (glyph >= 0) {
             pill.addView(GlyphView(activity, glyph).apply {
                 color = Color.WHITE
-                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(5) }
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(5) }
             })
         }
         pill.addView(TextView(activity).apply {
             tag = "label"
             text = label
-            textSize = 12.5f
+            Ui.barTextSize(this, 12.5f)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             maxLines = 1

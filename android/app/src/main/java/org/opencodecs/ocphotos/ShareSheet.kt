@@ -238,11 +238,15 @@ class ShareSheet(
         headerTexts.addView(headerSubtitle)
         header.addView(headerTexts)
         val close = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0x33FFFFFF)
-            }
+            // Larger to touch than it looks.
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = -dp(9) }
+            background = android.graphics.drawable.InsetDrawable(
+                GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(0x33FFFFFF)
+                },
+                dp(9),
+            )
             contentDescription = str(R.string.close)
             setOnClickListener { if (!preparing) dismissSheet() }
             addView(GlyphView(activity, Glyphs.CLOSE).apply {

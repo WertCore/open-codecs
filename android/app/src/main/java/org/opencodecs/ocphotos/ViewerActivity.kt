@@ -20,6 +20,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -354,7 +355,7 @@ class ViewerActivity : Activity() {
         }
         rootView.addView(statusView)
 
-        // iOS 26 top bar: a round glass back button on the left, the date
+        // Top bar: a round glass back button on the left, the date
         // (location above it when known) inside a centered glass capsule, and
         // a round glass ellipsis button on the right.
         topBar = LinearLayout(this).apply {
@@ -374,8 +375,9 @@ class ViewerActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), 0, dp(12), 0)
-            minimumHeight = dp(32)
-            background = Ui.glassDark(this@ViewerActivity, 16f)
+            // It looks lower than it is to touch.
+            minimumHeight = dp(48)
+            background = android.graphics.drawable.InsetDrawable(Ui.glassDark(this@ViewerActivity, 16f), 0, dp(8), 0, dp(8))
             contentDescription = getString(R.string.motion_play)
             visibility = View.GONE
             addView(GlyphView(this@ViewerActivity, Glyphs.MOTION).apply {
@@ -385,7 +387,7 @@ class ViewerActivity : Activity() {
             addView(TextView(this@ViewerActivity).apply {
                 text = getString(R.string.motion_badge)
                 setTextColor(Color.WHITE)
-                textSize = 12.5f
+                Ui.barTextSize(this, 12.5f)
                 includeFontPadding = false
                 setPadding(dp(6), 0, 0, 0)
             })
@@ -394,7 +396,7 @@ class ViewerActivity : Activity() {
         }
         topWrapper.addView(motionBadge, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START,
-        ).apply { topMargin = dp(56) })
+        ).apply { topMargin = dp(50) })
         Ui.padForBars(topWrapper, padTop = true)
         topBar.addView(circleButton(Glyphs.CHEVRON_LEFT, getString(R.string.back)) { finish() })
         val titles = LinearLayout(this).apply {
@@ -403,14 +405,16 @@ class ViewerActivity : Activity() {
             setPadding(dp(11), 0, dp(11), 0)
         }
         locationView = TextView(this).apply {
-            setTextColor(0xE6FFFFFF.toInt()); textSize = 10.5f
+            setTextColor(0xE6FFFFFF.toInt())
+            Ui.barTextSize(this, 11f)
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             visibility = View.GONE
         }
         dateView = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 12.5f
+            setTextColor(Color.WHITE)
+            Ui.barTextSize(this, 13f)
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -418,9 +422,9 @@ class ViewerActivity : Activity() {
         titles.addView(locationView)
         titles.addView(dateView)
         val titleWrap = FrameLayout(this).apply {
-            // Same 44dp height as the two round buttons so all three
+            // Same 48dp height as the two round buttons so all three
             // top-bar controls share one uniform control size.
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
             addView(
                 glassCapsule(titles),
                 FrameLayout.LayoutParams(
@@ -434,13 +438,13 @@ class ViewerActivity : Activity() {
 
         infoPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.glassDark(this@ViewerActivity, 20f)
+            background = Ui.panelDark(this@ViewerActivity, 20f)
             setPadding(dp(18), dp(12), dp(18), dp(12))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
             ).apply {
-                leftMargin = dp(14)
-                rightMargin = dp(14)
+                marginStart = dp(14)
+                marginEnd = dp(14)
             }
             isClickable = true
             visibility = View.GONE
@@ -452,7 +456,8 @@ class ViewerActivity : Activity() {
         val infoClose = TextView(this).apply {
             text = getString(R.string.close)
             contentDescription = getString(R.string.close)
-            setTextColor(Ui.accent)
+            // On a dark panel in both themes.
+            setTextColor(0xFF5AB0FF.toInt())
             textSize = 15f
             gravity = Gravity.CENTER
             includeFontPadding = false
@@ -462,7 +467,7 @@ class ViewerActivity : Activity() {
             )
             isClickable = true
             Ui.pressFeedback(this)
-            setOnClickListener { infoPanel.visibility = View.GONE }
+            setOnClickListener { showInfo(false) }
         }
         // Large text can make this taller than the screen.
         infoPanel.addView(android.widget.ScrollView(this).apply { addView(infoText) }, LinearLayout.LayoutParams(
@@ -471,7 +476,7 @@ class ViewerActivity : Activity() {
         infoPanel.addView(infoClose)
         rootView.addView(infoPanel)
 
-        // iPhone Photos bottom chrome, top to bottom: the video playback
+        // Bottom controls, top to bottom: the video playback
         // scrubber (only on a video page), the thumbnail filmstrip, then
         // the floating action capsules.
         videoControls = LinearLayout(this).apply {
@@ -483,8 +488,8 @@ class ViewerActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                leftMargin = dp(14)
-                rightMargin = dp(14)
+                marginStart = dp(14)
+                marginEnd = dp(14)
                 bottomMargin = dp(8)
             }
         }
@@ -493,7 +498,7 @@ class ViewerActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
         }
         videoPlayPause = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             contentDescription = getString(R.string.video_pause)
             addView(videoPlayGlyph)
             setOnClickListener { currentRustVideo()?.togglePlay() }
@@ -501,7 +506,7 @@ class ViewerActivity : Activity() {
         }
         videoControls.addView(videoPlayPause)
         videoSeekBar = IosScrubberView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
                 marginStart = dp(4)
                 marginEnd = dp(6)
             }
@@ -521,7 +526,7 @@ class ViewerActivity : Activity() {
         videoControls.addView(videoSeekBar)
         videoTime = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 12f
+            Ui.barTextSize(this, 12f)
             includeFontPadding = false
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
             minWidth = dp(38)
@@ -534,7 +539,7 @@ class ViewerActivity : Activity() {
         soundNote = TextView(this).apply {
             text = getString(R.string.sound_unsupported)
             setTextColor(0xCCFFFFFF.toInt())
-            textSize = 12f
+            Ui.barTextSize(this, 12f)
             gravity = Gravity.CENTER
             visibility = View.GONE
             setPadding(dp(14), 0, dp(14), dp(6))
@@ -544,7 +549,7 @@ class ViewerActivity : Activity() {
             onSelect = { pager.jumpTo(it) }
         }
 
-        // iOS 26 bottom bar: round glass share on the left, heart/info/edit
+        // Bottom bar: round glass share on the left, heart/info/edit
         // together in a center glass pill, round glass trash on the right.
         val bottomRow = FrameLayout(this).apply {
             // Keep the floating capsules clear of the screen edges.
@@ -554,10 +559,10 @@ class ViewerActivity : Activity() {
             )
         }
         val circleParams = { side: Int ->
-            // Match the 44dp height of the centre capsule's buttons so the
+            // Match the 48dp height of the centre capsule's buttons so the
             // standalone Share / Delete circles are the same size as the rest.
             FrameLayout.LayoutParams(
-                dp(44), dp(44), Gravity.CENTER_VERTICAL or side,
+                dp(48), dp(48), Gravity.CENTER_VERTICAL or side,
             )
         }
         val middleRow = LinearLayout(this).apply {
@@ -654,23 +659,23 @@ class ViewerActivity : Activity() {
 
     /**
      * One floating glass capsule around an action group.  No inner padding:
-     * the capsule hugs its 44dp controls so it is exactly as tall as the
+     * the capsule hugs its 48dp controls so it is exactly as tall as the
      * standalone round buttons beside it.
      */
     private fun glassCapsule(content: View): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = Ui.glassDark(this@ViewerActivity, 22f)
+            background = Ui.glassDark(this@ViewerActivity, 24f)
             addView(content)
         }
 
-    /** Round 44dp dark-glass button with a 24dp SF-style glyph. */
+    /** Round 48dp dark-glass button with a 24dp glyph. */
     private fun circleButton(glyph: Int, description: String, onClick: () -> Unit): FrameLayout =
         FrameLayout(this).apply {
             contentDescription = description
-            background = Ui.glassDark(this@ViewerActivity, 22f)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            background = Ui.glassDark(this@ViewerActivity, 24f)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             addView(GlyphView(this@ViewerActivity, glyph).apply {
                 tag = "glyph"
                 color = Color.WHITE
@@ -684,9 +689,9 @@ class ViewerActivity : Activity() {
     private fun toolbarButton(glyph: Int, description: String, onClick: () -> Unit): FrameLayout =
         FrameLayout(this).apply {
             contentDescription = description
-            minimumWidth = dp(44)
-            minimumHeight = dp(44)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             addView(GlyphView(this@ViewerActivity, glyph).apply {
                 tag = "glyph"
                 color = Color.WHITE
@@ -698,13 +703,51 @@ class ViewerActivity : Activity() {
 
     private fun dp(value: Int): Int = Ui.dp(this, value)
 
+    private val backGate = BackGate(this) { goBack() }
+
+    private fun canGoBack(): Boolean =
+        editOpen || videoEditor != null || infoPanel.visibility == View.VISIBLE
+
+    @Deprecated("Called before API 33 only; see backGate")
     override fun onBackPressed() {
+        @Suppress("DEPRECATION")
+        if (canGoBack()) goBack() else super.onBackPressed()
+    }
+
+    private fun goBack() {
         when {
-            editOpen -> closeEdit(apply = false)
+            editOpen -> leaveEdit()
             videoEditor != null -> videoEditor?.onBackPressed()
-            infoPanel.visibility == View.VISIBLE -> infoPanel.visibility = View.GONE
-            else -> super.onBackPressed()
+            else -> showInfo(false)
         }
+    }
+
+    /** To be called when an editor or the info opens or closes. */
+    private fun onModeChanged() {
+        backGate.enabled = canGoBack()
+        // The editors need the height of an upright phone; there is room on others.
+        val upright = (editOpen || videoEditor != null) && resources.configuration.smallestScreenWidthDp < 600
+        val wanted = if (upright) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (requestedOrientation != wanted) requestedOrientation = wanted
+        updateColorMode()
+    }
+
+    private fun showInfo(shown: Boolean) {
+        infoPanel.visibility = if (shown) View.VISIBLE else View.GONE
+        if (shown) refreshInfo()
+        onModeChanged()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateStrip()
+    }
+
+    /** On its side, a phone has no room for the filmstrip next to the photo. */
+    private fun updateStrip() {
+        val fits = resources.configuration.screenHeightDp >= 420
+        strip.visibility = if (items.size > 1 && fits) View.VISIBLE else View.GONE
     }
 
     private fun toggleChrome() {
@@ -726,7 +769,7 @@ class ViewerActivity : Activity() {
         bottomChrome.animate().alpha(if (chromeVisible) 1f else 0f)
             .translationY(bv).setDuration(220).setInterpolator(Ui.ease())
             .withEndAction { if (!chromeVisible) bottomChrome.visibility = View.GONE }.start()
-        if (!chromeVisible) infoPanel.visibility = View.GONE
+        if (!chromeVisible) showInfo(false)
         // Tap once: hide the app chrome AND the system status/navigation
         // bars for an edge-to-edge full-screen media view. Tap again to
         // bring both back.
@@ -861,6 +904,7 @@ class ViewerActivity : Activity() {
         val gen = ++generation
         videoEditor?.destroy()
         videoEditor = null
+        onModeChanged()
         pager.clearPages()
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
         pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear(); unsaved.clear()
@@ -873,7 +917,7 @@ class ViewerActivity : Activity() {
         statusView.visibility = View.GONE
         items.addAll(queue)
         strip.setItems(items.toList(), index.coerceIn(0, items.lastIndex))
-        strip.visibility = if (items.size > 1) View.VISIBLE else View.GONE
+        updateStrip()
         pager.pageCount = items.size
         pager.currentItem = index.coerceIn(0, items.lastIndex)
         pager.ensurePages()
@@ -996,7 +1040,8 @@ class ViewerActivity : Activity() {
             } catch (_: OutOfMemoryError) {
                 errorText = getString(R.string.out_of_memory)
             } catch (e: Exception) {
-                errorText = e.message ?: getString(R.string.unsupported_image)
+                Log.w(TAG, "cannot open ${item.name}", e)
+                errorText = getString(if (e is java.io.IOException) R.string.file_gone else R.string.video_unsupported)
             }
             val opened = info
             runOnUiThread {
@@ -1014,7 +1059,8 @@ class ViewerActivity : Activity() {
                 holder.soundUnsupported = opened.soundUnsupported
                 rustVideo.visibility = View.VISIBLE
                 rustVideo.onError = { message ->
-                    holder.error.text = message
+                    Log.w(TAG, "playback of ${item.name} failed: $message")
+                    holder.error.text = getString(R.string.video_broken)
                     holder.error.visibility = View.VISIBLE
                 }
                 bindVideoControls(rustVideo, holder)
@@ -1077,7 +1123,8 @@ class ViewerActivity : Activity() {
             } catch (_: OutOfMemoryError) {
                 errorText = getString(R.string.out_of_memory)
             } catch (e: Exception) {
-                errorText = getString(R.string.unsupported_image) + "\n" + (e.message ?: e.javaClass.simpleName)
+                Log.w(TAG, "cannot open ${item.name}", e)
+                errorText = getString(if (e is java.io.IOException) R.string.file_gone else R.string.unsupported_image)
             }
             val res = result
             val err = errorText
@@ -1156,6 +1203,7 @@ class ViewerActivity : Activity() {
         if (editOpen) closeEdit(apply = false)
         videoEditor?.destroy()
         videoEditor = null
+        onModeChanged()
         // Only the visible video keeps playing; neighbours stay paused.
         for ((pos, holder) in pageHolders) {
             if (pos == position) {
@@ -1354,17 +1402,9 @@ class ViewerActivity : Activity() {
     }
 
     private fun errorMessageFor(e: HeicDecodeException): String {
-        val heading = when (e.kind) {
-            "brotli" -> getString(R.string.unsupported_brotli)
-            "uncC-block" -> getString(R.string.unsupported_uncC_block)
-            "mini-hdr" -> getString(R.string.unsupported_mini_hdr)
-            "msf1-sequence" -> getString(R.string.unsupported_msf1_sequence)
-            "icc" -> getString(R.string.unsupported_icc)
-            "unsupported-feature" -> getString(R.string.unsupported_feature)
-            else -> getString(R.string.unsupported_image)
-        }
-        val detail = e.message?.takeIf { it.isNotBlank() }
-        return if (detail != null) "$heading\n$detail" else heading
+        // The user cannot do anything with the details.
+        Log.w(TAG, "cannot decode (${e.kind}): ${e.message}")
+        return getString(R.string.unsupported_image)
     }
 
     // ------------------------------------------------------------------
@@ -1379,12 +1419,7 @@ class ViewerActivity : Activity() {
     }
 
     private fun toggleInfo() {
-        if (infoPanel.visibility == View.VISIBLE) {
-            infoPanel.visibility = View.GONE
-        } else {
-            infoPanel.visibility = View.VISIBLE
-            refreshInfo()
-        }
+        showInfo(infoPanel.visibility != View.VISIBLE)
     }
 
     private fun refreshInfo() {
@@ -1481,8 +1516,10 @@ class ViewerActivity : Activity() {
         editToolButtons.clear()
         editAdjustNames.clear()
         editAspectChips.clear()
-        infoPanel.visibility = View.GONE
+        showInfo(false)
         topBar.visibility = View.GONE
+        motionBadge.visibility = View.GONE
+        stopMotion(pager.currentItem)
         bottomChrome.visibility = View.GONE
 
         // Preview base: a downscaled copy for large sources so slider drags
@@ -1524,8 +1561,10 @@ class ViewerActivity : Activity() {
             return
         }
         currentRustVideo()?.pause()
+        showInfo(false)
         videoEditor = VideoEditor(this, rootView, item) { savedUri ->
             videoEditor = null
+            onModeChanged()
             if (isDestroyed) return@VideoEditor
             if (savedUri == null) {
                 currentRustVideo()?.resume()
@@ -1564,14 +1603,14 @@ class ViewerActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44))
         }
         val cancel = editTopAction(getString(R.string.cancel), editBlue(), false) {
-            closeEdit(apply = false)
+            leaveEdit()
         }
         topRow.addView(
             cancel,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.START or Gravity.CENTER_VERTICAL,
-            ).apply { leftMargin = dp(6) },
+            ).apply { marginStart = dp(6) },
         )
         val revert = editTopAction(getString(R.string.revert), Color.WHITE, false) {
             if (editApplying) return@editTopAction
@@ -1591,7 +1630,7 @@ class ViewerActivity : Activity() {
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.END or Gravity.CENTER_VERTICAL,
-            ).apply { rightMargin = dp(6) },
+            ).apply { marginEnd = dp(6) },
         )
         val topWrapper = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1680,7 +1719,7 @@ class ViewerActivity : Activity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = dp(4) }
                 text = editToolLabel(tool)
-                textSize = 11f
+                Ui.barTextSize(this, 11f)
                 gravity = Gravity.CENTER
                 maxLines = 1
             }
@@ -1713,12 +1752,12 @@ class ViewerActivity : Activity() {
     private fun editTopAction(label: String, color: Int, bold: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = label
-            textSize = 17f
+            Ui.barTextSize(this, 17f)
             gravity = Gravity.CENTER
             setTextColor(color)
             typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             setPadding(dp(12), 0, dp(12), 0)
-            minHeight = dp(44)
+            minHeight = dp(48)
             minWidth = dp(44)
             isClickable = true
             setOnClickListener { onClick() }
@@ -1830,7 +1869,7 @@ class ViewerActivity : Activity() {
         for (adj in adjustments) {
             val name = TextView(this).apply {
                 text = adj.label
-                textSize = 13.5f
+                Ui.barTextSize(this, 13.5f)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -1978,7 +2017,7 @@ class ViewerActivity : Activity() {
             ring.addView(thumbView)
             val label = TextView(this).apply {
                 text = filter.label
-                textSize = 11f
+                Ui.barTextSize(this, 11f)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -2109,7 +2148,7 @@ class ViewerActivity : Activity() {
     private fun buildCropControls(parent: LinearLayout) {
         val caption = TextView(this).apply {
             text = getString(R.string.edit_straighten)
-            textSize = 11f
+            Ui.barTextSize(this, 11f)
             setTextColor(0xB3FFFFFF.toInt())
             gravity = Gravity.CENTER
         }
@@ -2183,12 +2222,12 @@ class ViewerActivity : Activity() {
         for (aspect in CropAspect.values()) {
             val chip = TextView(this).apply {
                 text = aspect.label
-                textSize = 12f
+                Ui.barTextSize(this, 12f)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
-                    leftMargin = dp(4)
-                    rightMargin = dp(4)
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
                 }
                 isClickable = true
                 contentDescription = aspect.label
@@ -2214,8 +2253,8 @@ class ViewerActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-                leftMargin = dp(4)
-                rightMargin = dp(4)
+                marginStart = dp(4)
+                marginEnd = dp(4)
             }
             contentDescription = description
             isClickable = true
@@ -2231,13 +2270,13 @@ class ViewerActivity : Activity() {
         if (glyph >= 0) {
             pill.addView(GlyphView(this, glyph).apply {
                 color = Color.WHITE
-                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(5) }
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(5) }
             })
         }
         pill.addView(TextView(this).apply {
             tag = "label"
             text = label
-            textSize = 12.5f
+            Ui.barTextSize(this, 12.5f)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             maxLines = 1
@@ -2373,6 +2412,19 @@ class ViewerActivity : Activity() {
         }
     }
 
+    /** Cancel and back: asks first when there is something to lose. */
+    private fun leaveEdit() {
+        if (editState == EditState()) {
+            closeEdit(apply = false)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setMessage(getString(R.string.discard_question))
+            .setPositiveButton(getString(R.string.discard)) { _, _ -> closeEdit(apply = false) }
+            .setNegativeButton(getString(R.string.keep_editing), null)
+            .show()
+    }
+
     private fun closeEdit(apply: Boolean) {
         if (!editOpen) return
         editOpen = false
@@ -2454,7 +2506,8 @@ class ViewerActivity : Activity() {
         editAspectRow = null
         editAspectChips.clear()
         pager.visibility = View.VISIBLE
-        updateColorMode()
+        onModeChanged()
+        if (pageHolders[pager.currentItem]?.clip != null && chosen == null) motionBadge.visibility = View.VISIBLE
         topBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
         bottomChrome.visibility = if (chromeVisible) View.VISIBLE else View.GONE
     }
@@ -2579,10 +2632,10 @@ class ViewerActivity : Activity() {
      * while the old page views stayed attached, so `ensurePages` never
      * recreated them and the pager went blank (review H1).
      */
-    private fun removeFromList(uri: Uri) {
+    private fun removeFromList(uri: Uri, message: Int = R.string.delete_done) {
         val index = items.indexOfFirst { it.uri == uri }
         if (index < 0) {
-            Toast.makeText(this, getString(R.string.delete_done), Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, getString(message), Toast.LENGTH_SHORT).show()
             return
         }
         val wasCurrent = index == pager.currentItem
@@ -2602,10 +2655,10 @@ class ViewerActivity : Activity() {
             else -> pager.currentItem
         }
         strip.setItems(items.toList(), pager.currentItem)
-        strip.visibility = if (items.size > 1) View.VISIBLE else View.GONE
+        updateStrip()
         pager.ensurePages()
         onPageChanged(pager.currentItem)
-        Toast.makeText(this, getString(R.string.delete_done), Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, getString(message), Toast.LENGTH_SHORT).show()
     }
 
     @Deprecated("System delete confirmation result")
@@ -2614,7 +2667,7 @@ class ViewerActivity : Activity() {
         if (requestCode == REQUEST_DELETE_MEDIA) {
             val uri = deleting
             deleting = null
-            if (resultCode == RESULT_OK && uri != null) removeFromList(uri)
+            if (resultCode == RESULT_OK && uri != null) removeFromList(uri, R.string.moved_to_deleted)
         }
     }
 
@@ -2628,7 +2681,6 @@ class ViewerActivity : Activity() {
         if (currentItem()?.isVideo == false) options.add(R.string.set_wallpaper to ::setWallpaper)
         if (items.size > 1) options.add(R.string.slideshow_start to ::startSlideshow)
         AlertDialog.Builder(this)
-            .setTitle(getString(R.string.more))
             .setItems(options.map { getString(it.first) }.toTypedArray()) { _, which -> options[which].second() }
             .setNegativeButton(getString(R.string.close), null)
             .show()
@@ -2766,6 +2818,7 @@ class ViewerActivity : Activity() {
     }
 
     companion object {
+        private const val TAG = "OcPhotos"
         private const val STATE_URI = "uri"
         const val EXTRA_URIS = "org.opencodecs.ocphotos.URIS"
         const val EXTRA_INDEX = "org.opencodecs.ocphotos.INDEX"

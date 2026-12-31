@@ -189,4 +189,16 @@ class LibraryModelTest {
             String(bytes),
         )
     }
+
+    @Test
+    fun photosHaveAboutTheSameSizeInAllWindows() {
+        assertEquals(listOf(3, 2, 6), ColumnRange(411).let { listOf(it.usual, it.min, it.max) })
+        // On its side, on a tablet, and in half of a split screen.
+        assertEquals(7, ColumnRange(891).usual)
+        assertEquals(10, ColumnRange(1280).usual)
+        assertEquals(2, ColumnRange(200).usual)
+        // Someone who has zoomed out to six still sees small photos after a turn.
+        assertEquals(13, ColumnRange(891).forCellOf(411f / 6))
+        assertEquals(6, ColumnRange(411).forCellOf(891f / 13))
+    }
 }

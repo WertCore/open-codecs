@@ -3,7 +3,6 @@
     <string name="app_name">OC Photos</string>
 
     <!-- Gallery -->
-    <string name="open_image">Open</string>
 
     <!-- Viewer toolbar -->
     <string name="share">Share</string>
@@ -37,6 +36,9 @@
     <string name="edit">Edit</string>
     <string name="done">Done</string>
     <string name="revert">Revert</string>
+    <string name="discard_question">Discard the changes?</string>
+    <string name="discard">Discard</string>
+    <string name="keep_editing">Keep editing</string>
     <string name="video_editor_title">VIDEO</string>
     <string name="video_tool_video">Video</string>
     <string name="video_tool_audio">Audio Mix</string>
@@ -71,7 +73,7 @@
     <!-- Image descriptions -->
     <string name="image_description">Photo</string>
     <string name="image_description_dims">Photo, %1$d by %2$d pixels</string>
-    <string name="loading">Decoding...</string>
+    <string name="loading">Loading…</string>
 
     <!-- Motion photos -->
     <string name="motion_photo">Motion photo</string>
@@ -106,20 +108,17 @@
     <string name="mib_unit">%1$.2f MiB</string>
 
     <!-- Format errors -->
-    <string name="unsupported_image">This file is not a supported image.</string>
-    <string name="unsupported_brotli">Unsupported HEIF tail: brotli generic compression.</string>
-    <string name="unsupported_uncC_block">Unsupported HEIF tail: uncC block packing.</string>
-    <string name="unsupported_mini_hdr">Unsupported HEIF tail: mini HDR / gain-map.</string>
-    <string name="unsupported_msf1_sequence">Unsupported HEIF: image sequences are not supported.</string>
-    <string name="unsupported_icc">Unsupported HEIF tail: ICC colour profile.</string>
-    <string name="unsupported_feature">Unsupported HEIF feature.</string>
-    <string name="native_missing">The native HEIC decoder library is missing from this build.</string>
+    <string name="unsupported_image">This photo is damaged or of a kind that is not supported.</string>
+    <string name="video_unsupported">This video is damaged or of a kind that is not supported.</string>
+    <string name="video_broken">This video cannot be played any further.</string>
+    <string name="file_gone">This file cannot be opened. It may have been moved or deleted.</string>
+    <string name="native_missing">A part of the app is missing. Please install it again.</string>
     <string name="video_play">Play video</string>
     <string name="video_pause">Pause video</string>
     <string name="video_seek">Seek</string>
     <string name="video_description">Video</string>
-    <string name="decode_failed">Could not decode this image.</string>
-    <string name="out_of_memory">Out of memory decoding this image. It may be too large for this device.</string>
+    <string name="decode_failed">Could not open this photo.</string>
+    <string name="out_of_memory">This is too large for the memory of this device.</string>
     <string name="dimensions">%1$d × %2$d</string>
 
     <!-- Gallery tabs -->
@@ -149,20 +148,33 @@
     <string name="media_gifs">GIFs</string>
 
     <!-- Empty / permission -->
-    <string name="media_permission_body">Allow photo access to see your library.</string>
-    <string name="grant_permission">Allow photo access</string>
-    <string name="empty_library_title">No photos yet</string>
-    <string name="empty_library_body">Open a photo to get started.</string>
-    <string name="no_search_results">No photos match your search.</string>
+    <string name="media_permission_title">Your photos stay on this device</string>
+    <string name="media_permission_body">Allow access to see your photos and videos here.</string>
+    <string name="media_permission_settings">Allow access to photos and videos in the settings to see them here.</string>
+    <string name="grant_permission">Allow access</string>
+    <string name="open_settings">Open settings</string>
+    <string name="partial_access">You see only the photos that you have chosen.</string>
+    <string name="partial_access_change">Change</string>
+    <string name="empty_library_title">No photos or videos</string>
+    <string name="empty_library_body">Take some with the camera, or open files from another app.</string>
+    <string name="empty_album_title">Nothing in this album</string>
+    <string name="empty_deleted_title">Nothing was deleted</string>
+    <string name="empty_deleted_body">Deleted photos and videos stay here for 30 days.</string>
+    <string name="no_search_results">No results</string>
+    <string name="no_search_results_body">Try a name, a folder, a month or a year.</string>
 
     <!-- Selection -->
     <string name="select">Select</string>
     <string name="select_all">Select All</string>
+    <string name="select_none">Select None</string>
     <string name="favorite_add">Add to Favorites</string>
     <string name="favorite_remove">Remove from Favorites</string>
-    <string name="favorite_added_count">%1$d added to Favorites</string>
+    <plurals name="favorites_added">
+        <item quantity="one">%1$d item added to Favorites</item>
+        <item quantity="other">%1$d items added to Favorites</item>
+    </plurals>
     <string name="delete">Delete</string>
-    <string name="delete_confirm_title">Delete photos?</string>
+    <string name="delete_confirm_title">Delete?</string>
     <string name="restore">Recover</string>
     <plurals name="delete_forever_body">
         <item quantity="one">%1$d item is not in the media library of this device. It will be deleted at once and cannot be recovered.</item>
@@ -179,16 +191,20 @@
     </plurals>
     <string name="favorite_state">Favorite</string>
     <string name="delete_done">Deleted.</string>
-    <string name="delete_failed">Could not delete some photos.</string>
+    <string name="moved_to_deleted">Moved to Recently Deleted.</string>
+    <string name="delete_failed">Could not delete everything.</string>
 
     <!-- Accessibility -->
     <string name="sel_count">%1$d selected</string>
+    <string name="sel_none">Select items</string>
     <string name="grid_density_description">Pinch the library to change the number of columns</string>
     <string name="album_open_description">Open %1$s</string>
-    <string name="one_photo">1 photo</string>
-    <string name="many_photos">%1$d photos</string>
+    <plurals name="item_count">
+        <item quantity="one">%1$d item</item>
+        <item quantity="other">%1$d items</item>
+    </plurals>
 
     <!-- Overflow menu -->
-    <string name="action_import">Import photos</string>
+    <string name="action_import">Open files</string>
     <string name="action_columns_reset">Reset columns</string>
 </resources>

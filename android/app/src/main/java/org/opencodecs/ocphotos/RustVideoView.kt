@@ -2,6 +2,9 @@ package org.opencodecs.ocphotos
 
 import android.content.Context
 import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.view.GestureDetector
@@ -51,10 +54,39 @@ class RustVideoView(context: Context) : FrameLayout(context) {
         private set(value) {
             field = value
             keepScreenOn = value
+            updateAudioFocus()
         }
 
-    private val surfaceView = AspectSurfaceView(context)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private var hasFocus = false
+    private var muted = false
+
+    /** Music of another app pauses for a video with sound, and goes on after it. */
+    private val focusRequest by lazy {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build(),
+            )
+            .setOnAudioFocusChangeListener({ change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    hasFocus = false
+                    pause()
+                }
+            }, mainHandler)
+            .build()
+    }
+
+    private fun updateAudioFocus() {
+        val wanted = isPlaying && !muted && info?.hasAudio == true
+        if (wanted == hasFocus || audioManager == null) return
+        hasFocus = wanted
+        // Without it, the video plays all the same.
+        if (wanted) audioManager.requestAudioFocus(focusRequest) else audioManager.abandonAudioFocusRequest(focusRequest)
+    }
+
+    private val surfaceView = AspectSurfaceView(context)
     private val stateLock = Any()
 
     @Volatile private var released = false
@@ -366,6 +398,8 @@ class RustVideoView(context: Context) : FrameLayout(context) {
 
     /** Preview audio gain (0 mutes). */
     fun setVolume(gain: Float) {
+        muted = gain <= 0f
+        updateAudioFocus()
         synchronized(stateLock) {
             val h = session
             val n = native
