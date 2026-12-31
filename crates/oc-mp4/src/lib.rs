@@ -128,7 +128,7 @@ impl Track {
                 }
                 let size = self.stsz[sample];
                 out.push((off, size));
-                off += size as u64;
+                off = off.saturating_add(size as u64);
                 sample += 1;
             }
         }
