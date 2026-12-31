@@ -81,6 +81,37 @@ pub fn find_by_fourcc(fourcc: u32) -> Option<&'static dyn Codec> {
         .find(|codec| codec.info().fourccs.contains(&fourcc))
 }
 
+/// The shipped video codec for an MPEG-TS elementary stream, selected from
+/// the PMT `stream_type` and, for private-data streams (0x06), the
+/// registration descriptor format identifier.  Audio and unsupported stream
+/// types return `None`; codecs disabled by cargo features are absent from
+/// [`ALL`] and therefore return `None` too.
+pub fn for_mpegts(stream_type: u8, registration: Option<[u8; 4]>) -> Option<&'static dyn Codec> {
+    let id = match stream_type {
+        0x1B => "avc",
+        0x24 => "hevc",
+        0x06 => match registration.as_ref() {
+            Some(r) if r == b"HEVC" => "hevc",
+            Some(r) if r == b"AVC1" || r == b"AVC3" => "avc",
+            Some(r) if r == b"VP09" => "vp9",
+            Some(r) if r == b"AV01" => "av1",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    find(id)
+}
+
+/// The shipped codec for a demuxed MPEG-TS video track.  Unlike
+/// [`for_mpegts`], this also resolves private-data tracks whose codec was
+/// classified from the elementary stream bytes.
+pub fn for_mpegts_track(track: &oc_ts::Track) -> Option<&'static dyn Codec> {
+    if track.kind != oc_ts::TrackKind::Video {
+        return None;
+    }
+    find(track.codec.registry_id()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +173,50 @@ mod tests {
         }
         assert_eq!(all().len(), expected.iter().filter(|entry| entry.1).count());
         assert!(find("not-a-codec").is_none());
+    }
+
+    #[test]
+    fn mpegts_stream_types_map_to_registered_codecs() {
+        let cases: [(u8, Option<[u8; 4]>, Option<&str>); 11] = [
+            (0x24, None, Some("hevc")),
+            (0x1B, None, Some("avc")),
+            (0x06, Some(*b"HEVC"), Some("hevc")),
+            (0x06, Some(*b"AVC1"), Some("avc")),
+            (0x06, Some(*b"AVC3"), Some("avc")),
+            (0x06, Some(*b"VP09"), Some("vp9")),
+            (0x06, Some(*b"AV01"), Some("av1")),
+            (0x06, None, None),
+            (0x0F, None, None),
+            (0x03, None, None),
+            (0x1F, None, None),
+        ];
+        for (stream_type, registration, id) in cases {
+            let got = for_mpegts(stream_type, registration);
+            assert_eq!(
+                got.map(|codec| codec.info().id),
+                id.and_then(find).map(|codec| codec.info().id),
+                "stream_type {stream_type:#04x}"
+            );
+        }
+
+        let track = oc_ts::Track {
+            pid: 0x100,
+            program_number: 1,
+            stream_type: 0x06,
+            registration: None,
+            kind: oc_ts::TrackKind::Video,
+            codec: oc_ts::Codec::Vp9,
+            descriptors: Vec::new(),
+        };
+        assert_eq!(
+            for_mpegts_track(&track).map(|codec| codec.info().id),
+            find("vp9").map(|codec| codec.info().id)
+        );
+        let audio = oc_ts::Track {
+            kind: oc_ts::TrackKind::Audio,
+            codec: oc_ts::Codec::AacAdts,
+            ..track
+        };
+        assert!(for_mpegts_track(&audio).is_none());
     }
 }

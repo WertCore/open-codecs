@@ -1,0 +1,13 @@
+[package]
+name = "oc-ts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MPEG-2 Transport Stream (ISO/IEC 13818-1) demuxer: PAT/PMT, adaptation fields, PCR and PES samples"
+
+[dependencies]
+
+[lib]
+name = "oc_ts"
+path = "src/lib.rs"

@@ -28,6 +28,7 @@ vvc = ["dep:oc-vvc", "dep:oc-bitstream"]
 
 [dependencies]
 oc-media = { path = "../oc-media" }
+oc-ts = { path = "../oc-ts" }
 oc-av1 = { path = "../oc-av1", optional = true }
 oc-avc = { path = "../oc-avc", optional = true }
 oc-bitstream = { path = "../oc-bitstream", optional = true }
