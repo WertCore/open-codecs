@@ -2,7 +2,7 @@
 //! registry.
 //!
 //! Accepts an IVF file (`.ivf`), an MP4 file with a `vp09` video track,
-//! a Matroska file with a `V_VP9` video track, or an MPEG-TS file,
+//! a Matroska file with a `V_VP9` video track, an AVI file, or an MPEG-TS file,
 //! and writes the shown frames as raw planar YUV: one byte per sample at
 //! 8 bits, little-endian u16 above 8 bits. Frame order is display order,
 //! exactly as the decoder emits it (including `show_existing_frame`
@@ -17,7 +17,7 @@ use oc_media::{fourcc, Codec, Frame};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: ocvp9decode <input.ivf|input.mp4|input.mkv|input.ts> <output.yuv> [--frames N]"
+        "usage: ocvp9decode <input.ivf|input.mp4|input.mkv|input.avi|input.ts> <output.yuv> [--frames N]"
     );
     ExitCode::from(2)
 }
@@ -148,6 +148,32 @@ fn main() -> ExitCode {
                 break;
             }
         }
+    } else if oc_avi::is_avi(&data) {
+        let movie = match oc_avi::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => return fail(format!("{}: {error}", args[0])),
+        };
+        let track = match movie.video_track() {
+            Some(track) => track,
+            None => return fail("no video track"),
+        };
+        if track.codec != oc_avi::Codec::Vp9 {
+            return fail(format!(
+                "unsupported AVI video codec {} ({}), not VP9",
+                track.codec_tag,
+                track.codec.name()
+            ));
+        }
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => return fail("video track missing from track list"),
+        };
+        for sample in movie.samples.iter().filter(|s| s.track == tix) {
+            feed!(sample.data);
+            if frames.len() >= limit {
+                break;
+            }
+        }
     } else if oc_ts::is_ts(&data) {
         let movie = match oc_ts::Movie::open(&data) {
             Ok(movie) => movie,
@@ -186,7 +212,7 @@ fn main() -> ExitCode {
             pos += size;
         }
     } else {
-        return fail("input is neither an MP4 file, a Matroska file, an MPEG-TS file, nor a VP9 IVF stream");
+        return fail("input is neither an MP4, Matroska, AVI or MPEG-TS file, nor a VP9 IVF stream");
     }
     for frame in decoder.flush() {
         match frame {
