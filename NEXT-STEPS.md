@@ -356,6 +356,18 @@ audio aligned within 1e-4, plus `ocprobe` and named rejections for 192-byte
 M2TS, 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 192/204-byte framing
 and scrambled streams are rejected by name.
 
+**Apple Lossless and CAF. Done.** `crates/oc-alac` decodes 16, 20, 24 and 32 bits
+and one to eight channels to exact integers, from the description of the format in
+the Audio Formats Reference of Python Audio Tools and Apple's text about the magic
+cookie. What these leave open was found out by writing streams with odd headers and
+asking CoreAudio; `tests/crafted.rs` keeps the answers. Every stream of a matrix over
+encoders, containers, depths, rates, channels, lengths and content gives the original
+PCM. `crates/oc-caf` reads CAF files. `oc-mp4` knows the `alac` entries of iTunes and
+QuickTime, and edit lists. `ocaudio` writes a WAVE file of the stream's depth and
+`ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
+it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
+(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, `cmov` files.
+
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only
 Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows
 `oc-heif` pixels through the workspace-excluded `oc-heic-jni` crate
