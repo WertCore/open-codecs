@@ -40,11 +40,6 @@ pub struct Coding {
 }
 
 impl Coding {
-    /// Some subbands are those of another channel, scaled.
-    pub fn is_joint(&self) -> bool {
-        self.joint != 0
-    }
-
     /// True when the scale factors index the 7-bit table.
     pub fn seven_bit_scales(&self) -> bool {
         self.scale_book == 6

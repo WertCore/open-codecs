@@ -131,6 +131,13 @@ struct CoreScale {
     mixed: bool,
 }
 
+/// `value * scale` rounded, with `bits` fraction bits in `scale`. Sixteen
+/// scales of a hundred each would leave 64 bits, so results are kept to 32.
+fn product(value: i64, scale: i32, bits: u32) -> i64 {
+    let rounded = (value * scale as i64 + (1 << (bits - 1))) >> bits;
+    rounded.clamp(i32::MIN as i64, i32::MAX as i64)
+}
+
 /// The scale of the core for each channel of all sets in order.
 ///
 /// A mix embedded in lower channels is scaled down to leave room for it. The
@@ -142,8 +149,7 @@ fn core_scales(sets: &[Set]) -> Vec<CoreScale> {
     for set in sets {
         if set.header.is_mixed_in() {
             for (scale, target) in scales.iter_mut().zip(&set.header.downmix) {
-                let inverse = target.inverse_scale as i64;
-                scale.factor = (scale.factor * inverse + (1 << 15)) >> 16;
+                scale.factor = product(scale.factor, target.inverse_scale, 16);
                 scale.mixed |= target.gains.iter().any(|&gain| gain != 0);
             }
         }
@@ -171,20 +177,27 @@ fn nested_gains(sets: &[Set]) -> Vec<Vec<Vec<i32>>> {
         let later = || sets[n + 1..].iter().filter(|set| set.header.is_mixed_in());
         let gains_to = |(place, target): (usize, &Target)| {
             let gain_of = |(source, &gain): (usize, &i32)| {
-                let mut gain = (target.inverse_scale as i64 * gain as i64 + (1 << 15)) >> 16;
+                let mut gain = product(gain as i64, target.inverse_scale, 16);
                 for set in later() {
                     if let Some(target) = set.header.downmix.get(place) {
-                        gain = (gain * target.inverse_scale as i64 + (1 << 15)) >> 16;
+                        gain = product(gain, target.inverse_scale, 16);
                     }
                     if let Some(target) = set.header.downmix.get(first + source) {
-                        gain = (gain * target.scale as i64 + (1 << 14)) >> 15;
+                        gain = product(gain, target.scale, 15);
                     }
                 }
                 gain as i32
             };
             target.gains.iter().enumerate().map(gain_of).collect()
         };
-        out.push(set.header.downmix.iter().enumerate().map(gains_to).collect());
+        out.push(
+            set.header
+                .downmix
+                .iter()
+                .enumerate()
+                .map(gains_to)
+                .collect(),
+        );
         first += set.header.channels;
     }
     out
@@ -204,6 +217,16 @@ fn undo_downmix(samples: &mut [i32], gains: &[i32], sources: &[Vec<i32>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_large_scales_do_not_overflow() {
+        let largest = crate::tables::INV_DOWNMIX[0] as i32;
+        for (start, end) in [(-23170, i32::MIN), (23170, i32::MAX)] {
+            let gain = (0..16).fold(start, |gain, _| product(gain, largest, 16));
+            assert_eq!(gain, end as i64);
+        }
+        assert_eq!(product(23170, 1 << 15, 15), 23170);
+    }
 
     #[test]
     fn a_downmix_at_unit_scale_is_undone_exactly() {

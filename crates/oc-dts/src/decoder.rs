@@ -82,9 +82,8 @@ pub struct Frame {
     pub samples: Samples,
     /// Every sample is what the encoder was given. Lossless streams are also
     /// `false` where that has not been shown: content above 48 kHz is left
-    /// out, or the core comes from a part of the standard whose rounding is
-    /// open (intensity coding, X96, 128 times interpolated LFE channel), or
-    /// more than one mix has to be undone.
+    /// out, or the rounding of the core is open (interpolated to 96 kHz, or
+    /// with an LFE channel interpolated 128 times).
     pub lossless: bool,
     /// The stream has more than the channels returned here, such as the height
     /// channels and objects of DTS:X.
@@ -152,10 +151,7 @@ struct Lossy {
 impl Lossy {
     /// Whether the rounding of every step up to the PCM is known.
     fn is_settled(&self) -> bool {
-        let extra = self.sets.iter().flat_map(|set| &set.coding);
-        !self.wide
-            && self.core.header.lfe_factor != 128
-            && self.core.coding.iter().chain(extra).all(|c| !c.is_joint())
+        !self.wide && self.core.header.lfe_factor != 128
     }
 }
 
@@ -676,9 +672,7 @@ fn finish_lossless(
     let beyond = sets.beyond;
     let list = sets.list;
     let from_core = list.iter().any(|set| set.header.needs_core());
-    let mixes = list.iter().filter(|set| set.header.is_mixed_in()).count();
-    let lossless =
-        list.iter().all(|set| set.header.bands() == 1) && (settled || !from_core) && mixes < 2;
+    let lossless = list.iter().all(|set| set.header.bands() == 1) && (settled || !from_core);
     let source_rate = list.iter().map(|set| set.header.sample_rate).max();
     let source_rate = source_rate.unwrap_or(0);
     let out = lossless::assemble(list, core.as_ref())?;
