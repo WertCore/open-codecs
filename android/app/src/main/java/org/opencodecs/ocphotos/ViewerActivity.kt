@@ -1600,7 +1600,7 @@ class ViewerActivity : Activity() {
 
         // Top bar: Cancel (blue, left) / Revert (centre, only when edited) / Done (bold blue, right).
         val topRow = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
         }
         val cancel = editTopAction(getString(R.string.cancel), editBlue(), false) {
             leaveEdit()

@@ -19,7 +19,11 @@ thumbnails, `ExifInterface` read for metadata/orientation only,
 as the PCM sink, `MediaStore`/`MediaScannerConnection`/`WallpaperManager`
 plumbing.)
 
-> **Status: full gallery app; build- and emulator-verified.**
+> **Status: the app has changed a lot since it last ran.** What follows was
+> true for the build that ran on an emulator. Since then the viewer, the grid,
+> the video export, motion photos, HDR, the icons and most screens are new, and
+> no APK was built and no screen has run with them; see "What is verified where".
+>
 > Debug (`assembleDebug`) and unsigned release (`assembleRelease`)
 > APKs were built on a Windows machine whose whole toolchain lives
 > under `E:\softwares\` (see “Build steps”); both contain
@@ -41,9 +45,9 @@ plumbing.)
 ## Features
 
 - **Library start screen**: full-bleed date-grouped photo grid
-  (3 columns portrait, 5 landscape by default), square center-cropped
+  (three columns on a phone, and photos of the same size in wider windows), square center-cropped
   thumbnails, month section headers, **pinch to change column
-  density** (2–6). At the top of Library the bottom bar is an iOS 26-style
+  density**. At the top of Library the bottom bar is an iOS 26-style
   floating blurred glass capsule with Library / Collections tabs and a
   separate circular frosted search button; any scroll in either direction
   crossfades it into a separate circular Library button plus a
@@ -52,8 +56,9 @@ plumbing.)
   The top header has
   a real blurred backdrop (both Library and Collections) with the large
   title, frosted menu circle and Select capsule, while the grid scrolls
-  beneath it. Empty state with the photo-access rationale and grant
-  button when needed.
+  beneath it. There are states for loading, for an empty library or album, for
+  a denied permission (with a way to the settings), and a line that says so
+  when Android 14 gives access to chosen photos only.
 - **Photo sources**: MediaStore (`READ_MEDIA_IMAGES` on API 33+,
   `READ_EXTERNAL_STORAGE` up to API 32, requested at runtime;
   Pictures/DCIM/Download buckets included), SAF folder/file imports
@@ -93,8 +98,10 @@ plumbing.)
   `SurfaceView`, forwards play/pause/seek/surface commands, and polls
   progress/state at ~30 Hz on the main thread. If the native library or
   stream is unavailable the page shows a named error state — there is no
-  platform `VideoView` fallback. An MP4 in shared storage is read as it plays; one that only comes as
-  a stream, and Matroska, are read into memory first. RGBA frames are
+  platform `VideoView` fallback. A video is read from its file while it plays,
+  also one that another app hands over; only what comes through a pipe is read
+  into memory first. Sound in a format without a decoder is left out, and the
+  viewer says so. RGBA frames are
   capped at 1920 px on the longest edge. SDR colour conversion is
   vectorised (AVX2/NEON) and threaded (`oc-player/src/rgba.rs`,
   `rgba_simd.rs`). The frame is converted straight into the locked window
@@ -129,14 +136,40 @@ plumbing.)
   playback thread's `AudioPlayer::pump`. **Done** exports to
   `Movies/OpenCodecs/<name>_edited[_n].mp4` via MediaStore (pending
   row → full copy → publish) with a progress overlay that can be
-  cancelled. Export is pure Rust (`oc-heic-jni/src/video_edit.rs`):
-  a **lossless remux** (`oc-mp4::mux_tracks`) when only trim/mute on
-  an `hvc1`/`hev1`/`avc1`/`avc3` source is requested and the trim
-  range lands on sync samples, otherwise a **re-encode** through
-  `oc_hevc_enc::SequenceEncoder` (dimensions rounded up to multiples
-  of 64, capped at 576 px) with the AAC track copied by the in-house
-  muxer. After a successful export the viewer page switches to the
+  cancelled; that, and a failure, leads back to the editor with all edits.
+  Export is pure Rust (`oc-heic-jni/src/export.rs`, `mp4_writer.rs`):
+  - A video that is only turned or muted **keeps its coded samples**, and so
+    does a trimmed one if the cuts fall within 0.1 s of places where the video
+    can be cut. HDR stays HDR then.
+  - Others are **coded again** as HEVC (`oc_hevc_enc::VideoEncoder`) in the size
+    of the source, or in 1080p or 720p if the user picks that from the menu,
+    while they are decoded on other threads. The result is SDR (BT.709).
+  - Sound is copied in all cases: any kind from MP4 and MOV, and AAC, MP3 and
+    Opus from Matroska and WebM.
+  - What was cut away, or what the source hides with an edit list, is **not in
+    the new file**, but for the one packet of sound before the start that a
+    decoder needs.
+  After a successful export the viewer page switches to the
   new item and plays it; Cancel/Back during an export aborts it.
+- **Motion photos**: a badge in the grid and the viewer; press and hold the
+  photo to play it with sound, or tap the badge. After a swipe, the moment
+  before the photo plays once without sound (not when animations are off). It
+  can be saved as a video, or without the motion. The video is found in JPEG
+  (`Container:Directory` and `MicroVideoOffset` in XMP, and trailers with a
+  directory), in HEIC and AVIF (`mpvd` box), and in a second file, as iPhones
+  make it: a HEIC or JPEG and a MOV of a few seconds with the same name in the
+  same folder. A deleted photo takes that MOV along only if both files carry
+  the same identifier, and the app says how many files go.
+- **HDR photos**: on Android 14 and later with an HDR screen, photos with a
+  gain map are shown in HDR: Ultra HDR and other JPEG files with a
+  Multi-Picture index, and HEIC and AVIF with the map of ISO 21496-1 or that of
+  iPhones. Photos with the PQ or HLG curve get a gain map from the decoder. The
+  map stays with the photo when it is zoomed, and the window is in HDR only
+  while such a photo is on it. Everywhere else the SDR picture is shown.
+  **An edited photo is saved in SDR, without a gain map;** sharing or copying a
+  photo as it is keeps everything.
+- **Colours** of photos follow their ICC profile, such as Display P3 in JPEG,
+  PNG and HEIC files, and are shown as sRGB.
 - **Stills in Rust**: JPEG/PNG/WebP/GIF/BMP decode (and PNG/JPEG
   encode for share/save-copy and the on-disk thumbnail cache) go
   through the in-house `oc-image` crate via `ImageNative` JNI — see
@@ -169,11 +202,10 @@ plumbing.)
   dark `values-night/` theme; viewer/photo canvas stays black).
 - Accessibility: content descriptions on tabs, cells, controls and
   the photo (with pixel dimensions).
-- Named decode failures for the HEIF tails oc-heif rejects
-  (brotli, uncC block packing, mini HDR/gain-map, msf1 sequences,
-  ICC profiles, generic unsupported, invalid) plus a named
-  out-of-memory state; unsupported raster formats get a named
-  “not a supported image” error.
+- A photo or video that cannot be opened says so in plain words; the reason is
+  in the log (`adb logcat -s OcPhotos`).
+- The icons (`Glyphs.kt`) are drawn for this app on one 24-unit grid, and the
+  launcher icon has a one-colour version for themed icons.
 
 ## Architecture / thumbnail strategy
 
@@ -252,8 +284,12 @@ android/
 │   ├── src/image.rs           oc-image decode (capped) + PNG/JPEG
 │   │                          encode behind the same v2 buffer, tests
 │   ├── src/video_edit.rs      video editor: 96-byte RenderConfig, colour
-│   │                          pass, geometry/crop pipeline, lossless remux
-│   │                          and pure-Rust HEVC re-encode export, tests
+│   │                          pass, geometry/crop pipeline, export job
+│   ├── src/export.rs          export: copied samples or a new HEVC track
+│   ├── src/mp4_writer.rs      writes MP4 files sample by sample
+│   ├── src/motion.rs          finds the video of a motion photo
+│   ├── src/gainmap.rs         gain maps in JPEG files
+│   ├── tests/limits.rs        damaged files against a memory limit
 │   └── tests/fixtures/tiny.heic   generated 64×48 HEIC still (test fixture)
 └── app/                       Gradle Android app module
     ├── build.gradle.kts       namespace org.opencodecs.ocphotos,
@@ -485,11 +521,14 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 
 The device, emulator and APK rows are from before the thumbnail loader,
 grid, viewer and image decoders were reworked. Since then the Kotlin was only
-type-checked and its unit tests run (`./gradlew test`, 13 tests), so the APK
+type-checked and its unit tests run (`./gradlew test`, 19 tests), so the APK
 needs a new build and a pass on a device.
 
 | Check | Where | Command / result |
 |---|---|---|
+| Damaged photos and videos: memory and time | host | `cargo test --release --test limits` in `android/oc-heic-jni`, with a counting allocator. 10,000 files from each of 20 examples (GIF, PNG, BMP, JPEG, WebP, HEIC, AVIF, uncompressed HEIF, MP4, with grids, alpha, gain maps and motion photos): no panic, at most 648 MB and 0.4 s |
+| Gain maps, PQ and HLG | host | `cargo test -p oc-heif --test hdr`: the light of a test picture is within 6 % of what macOS makes of the same files. JPEG and AVIF were compared by hand |
+| Exported videos | host | tests in `src/export.rs`; FFmpeg decodes the files. 1080p takes 16 ms a frame on an Apple M2, 4K 100 ms; memory is 90 and 470 MB for any length |
 | `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
 | JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
 | `oc-image` still codecs vs FFmpeg oracles (PNG/JPEG/GIF/BMP/WebP decode + PNG/JPEG encode round-trips) | host | `tests/image.ps1` → 21 passed, 0 failed |
@@ -536,27 +575,27 @@ available via `tests/corpus.ps1` downloads for manual checks.
   `<data>` docs — `.*` is any sequence and `\\.` a literal period
   in GLOB mode — but content-URI paths vary by provider and matching
   is case-sensitive).
-- Motion photos show their still picture only, and gain maps are not
-  applied (HDR screens show SDR).
-- A seek in a video with sound decodes the audio from the start of the
-  file again, which takes long towards the end of a long one.
+- **HDR, motion photos, the new export and all new screens have not run on a
+  device.** HDR needs an HDR screen with Android 14 to be seen at all.
+- HDR videos play in SDR, and are saved in SDR when they are coded again.
+- A gain map whose values are for red, green and blue apart, and one that was
+  made for a wider range of colours than sRGB, can shift strong colours a little.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not
   exist (by design — everything is on-device); in-viewer rotate is
   future work if wanted.
 - **Video editor limits**: there is no AAC encoder, so the Audio Mix
   volume slider is preview-only and a non-muted export keeps the
-  original audio track (muting drops it). Re-encoding uses the
-  pure-Rust HEVC encoder at dimensions rounded up to multiples of 64
-  and capped at 576 px (so a 640×480 source exports at 512×384 and a
-  short 2 s clip takes roughly 40 s on the emulator); trim-only/mute
-  edits on a sync-aligned range stay a lossless remux. Straighten is
+  original audio track (muting drops it). Coding again takes half the length
+  of a 1080p video on an Apple M2 and three times that of a 4K one, and longer
+  on a phone, which was not measured. It needs more space for the same quality than
+  slower encoders do. Uncompressed sound with more than ten million samples is
+  cut off there. Straighten is
   not offered for video (Rotate/Flip/Aspect only).
 - `msf1` image sequences decode the first frame through `decode_rgba`;
   sequence playback in the viewer is future work.
 - ICC colour management, Brotli generic compression, `uncC` block
   packing and `mini` HDR/gain-map images are decoded through `oc-heif`'s
-  current support. Gain-map tone mapping is not applied (the main image
-  is shown, matching `ocheic`).
+  current support.
 - Source chroma/bit depth are not exposed by oc-heif's RGBA API, so
   the info panel reports the 8-bit RGBA output honestly instead.
 - Rust video playback (`RustVideoView`) uses the native `ANativeWindow` +
