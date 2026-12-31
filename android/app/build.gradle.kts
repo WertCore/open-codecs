@@ -52,9 +52,10 @@ android {
     }
 }
 
-// Deliberately no dependencies: MainActivity is a framework
-// android.app.Activity and sharing uses a framework ContentProvider,
-// so the app builds with only the Android SDK platform.  Adding
-// AndroidX later is a one-line change here plus the manifest theme.
+// Deliberately nothing at run time: the activities are framework
+// android.app.Activity and sharing uses a framework ContentProvider, so
+// the app builds with only the Android SDK platform.  JUnit is for the
+// tests of src/test, which need no device: ./gradlew test
 dependencies {
+    testImplementation("junit:junit:4.13.2")
 }
