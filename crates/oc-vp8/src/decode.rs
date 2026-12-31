@@ -150,19 +150,25 @@ impl DecoderState {
         let (ftype, version, show, wtag, htag, part1_off, part0_size) =
             parse_uncompressed(data)?;
         let key = ftype == FrameType::Key;
+        if data.len() < part1_off + part0_size {
+            return Err(Error::UnexpectedEof);
+        }
         let (width, height) = if key {
             self.width = wtag;
             self.height = htag;
+            // The old references may have another size, and nothing may use
+            // them if this frame turns out to be damaged.
+            self.refs = Default::default();
             (wtag, htag)
         } else {
             if self.width == 0 {
                 return Err(Error::Invalid("inter frame before keyframe"));
             }
+            if self.refs[REF_LAST..=REF_ALTREF].iter().any(Option::is_none) {
+                return Err(Error::Invalid("missing reference frame"));
+            }
             (self.width, self.height)
         };
-        if data.len() < part1_off + part0_size {
-            return Err(Error::UnexpectedEof);
-        }
         let mut frame = StoredFrame::blank(width, height);
         let mb_cols = frame.mb_cols;
         let mb_rows = frame.mb_rows;
@@ -320,7 +326,7 @@ impl DecoderState {
         let factors = hs.quant.factors(&hs.segment, info.seg_id);
         info.has_coeffs = self.reconstruct(
             ctx, tok_dec, mb_x, mb_y, idx, &info, skip, factors,
-        );
+        )?;
         ctx.infos[idx] = info;
         Ok(())
     }
@@ -470,7 +476,7 @@ impl DecoderState {
         info: &MbInfo,
         skip: bool,
         factors: DequantFactors,
-    ) -> bool {
+    ) -> Result<bool> {
         let has_y2 = !matches!(info.mode, ModeKind::Intra(B_PRED) | ModeKind::InterSplit);
         ctx.has_y2[idx] = has_y2;
         let probs = &self.hs.entropy.coeff_probs;
@@ -517,8 +523,8 @@ impl DecoderState {
                 }
             }
         }
-        self.reconstruct_pixels(ctx, mb_x, mb_y, idx, info, &blocks, has_y2);
-        has_coeffs
+        self.reconstruct_pixels(ctx, mb_x, mb_y, idx, info, &blocks, has_y2)?;
+        Ok(has_coeffs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -531,7 +537,7 @@ impl DecoderState {
         info: &MbInfo,
         blocks: &[[[i32; 4]; 4]],
         has_y2: bool,
-    ) {
+    ) -> Result<()> {
         let bx = mb_x * 16;
         let by = mb_y * 16;
         let zero_block = [[0i32; 4]; 4];
@@ -607,7 +613,7 @@ impl DecoderState {
                 // Inter prediction.
                 let reff = self
                     .ref_frame(info.ref_frame)
-                    .expect("reference frame present")
+                    .ok_or(Error::Invalid("missing reference frame"))?
                     .clone();
                 let bicubic = ctx.header.version == 0;
                 let full_pixel = ctx.header.version == 3;
@@ -719,6 +725,7 @@ impl DecoderState {
             }
         }
         let _ = idx;
+        Ok(())
     }
 
     fn reconstruct_chroma_intra(
@@ -1453,5 +1460,66 @@ fn pack(stored: &StoredFrame) -> Decoded {
         bit_depth: 8,
         subsampling_x: true,
         subsampling_y: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kf64() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/kf64.vp8"
+        ))
+        .unwrap()
+    }
+
+    /// Minimal shown interframe: frame tag with part0_size 1 and one
+    /// padding byte (enough to pass the partition length check).
+    fn interframe() -> Vec<u8> {
+        let raw: u32 = 1 | (1 << 4) | (1 << 5);
+        vec![raw as u8, (raw >> 8) as u8, (raw >> 16) as u8, 0]
+    }
+
+    #[test]
+    fn failed_keyframe_does_not_commit_dimensions() {
+        let data = kf64();
+        let mut state = DecoderState::new();
+        // Truncated before the first partition length check: the old code
+        // committed 64x64 here, leaving refs empty.
+        assert_eq!(
+            state.decode_packet(&data[..10]).unwrap_err(),
+            Error::UnexpectedEof
+        );
+        assert_eq!(
+            state.decode_packet(&interframe()).unwrap_err(),
+            Error::Invalid("inter frame before keyframe")
+        );
+    }
+
+    #[test]
+    fn interframe_after_damaged_keyframe_reports_missing_reference() {
+        let mut damaged = kf64();
+        // Non-zero reserved colour_space/clamping bits in the first
+        // partition fail the compressed header after the dimension check.
+        damaged[10] |= 0xC0;
+        let mut state = DecoderState::new();
+        assert_eq!(
+            state.decode_packet(&damaged).unwrap_err(),
+            Error::Unsupported("reserved colour_space/clamping bits")
+        );
+        assert_eq!(
+            state.decode_packet(&interframe()).unwrap_err(),
+            Error::Invalid("missing reference frame")
+        );
+    }
+
+    #[test]
+    fn decodes_the_committed_keyframe() {
+        let mut state = DecoderState::new();
+        let frames = state.decode_packet(&kf64()).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].width, frames[0].height), (64, 64));
     }
 }
