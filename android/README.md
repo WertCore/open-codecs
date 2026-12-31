@@ -61,14 +61,20 @@ plumbing.)
   `ACTION_SEND` / `ACTION_SEND_MULTIPLE` opens into the viewer.
 - **Tabs**: Library, **Albums** (Favorites, Recents, Saved by OC Photos,
   Screenshots smart albums), and **Search** (name/date text filter).
+- **Folders and Recently Deleted** in Collections: every folder of the
+  media library is an album, and on Android 11 and later what was
+  deleted can be recovered until the system removes it.
+- **Search** by words, which must all fit: names, folders, dates ("june
+  2025", "sunday", "yesterday") and kinds ("video", "heic", "favorites").
 - **Selection mode**: long-press a photo for iPhone-Photos-style
-  multi-select (checkmarks, Select All, multi-share, multi-delete,
+  multi-select, or drag sideways over the grid to select a range, which
+  scrolls along at the edges (Select All, multi-share, multi-delete,
   favorite-all).
 - **Full-screen viewer**: hand-rolled swipe pager between library
   photos (neighbour pages pre-attached, zoomed photos keep pan/pinch),
   **swipe-down-to-dismiss** with scale/fade, tap-to-toggle chrome
   (back, filename, date; Share / Favorite / Info / Delete / More),
-  double-tap zoom cycle, pinch/pan/fling on the photo itself
+  swipe up for the info, a filmstrip to leaf through, double-tap zoom cycle, pinch/pan/fling on the photo itself
   (existing `ZoomableImageView`, no zoom slider - Photos-style).
 - **Video playback in Rust**: video pages play through the pure-Rust
   `oc-player` core (MP4/Matroska/WebM/WAV demux; AVC/HEVC/AV1/VP8/VP9/VVC
@@ -87,8 +93,8 @@ plumbing.)
   `SurfaceView`, forwards play/pause/seek/surface commands, and polls
   progress/state at ~30 Hz on the main thread. If the native library or
   stream is unavailable the page shows a named error state — there is no
-  platform `VideoView` fallback. The file is read into memory for the Rust
-  player (gallery clips; streaming is future work) and RGBA frames are
+  platform `VideoView` fallback. An MP4 in shared storage is read as it plays; one that only comes as
+  a stream, and Matroska, are read into memory first. RGBA frames are
   capped at 1920 px on the longest edge. SDR colour conversion is
   vectorised (AVX2/NEON) and threaded (`oc-player/src/rgba.rs`,
   `rgba_simd.rs`). The frame is converted straight into the locked window
@@ -136,16 +142,16 @@ plumbing.)
   through the in-house `oc-image` crate via `ImageNative` JNI — see
   `tests/image.ps1` (21 oracle checks vs FFmpeg, bit-exact for the
   lossless formats).
-- **Info sheet**: filename, date, file size, shown vs original
-  dimensions, alpha/downscale flags, format note, orientation note,
-  framework `ExifInterface` basics (date, camera make/model,
-  aperture/exposure/ISO/focal, GPS when present), native version.
-- **Favorites** (heart, persisted) with a Favorites album; delete
-  with confirmation (MediaStore `createDeleteRequest` on API 30+,
-  direct delete for SAF/file/pre-30); share as PNG/JPEG (quality
-  slider) via the share-cache provider; save copy to
-  `Pictures/OpenCodecs` (MediaStore on API 29+, legacy path on
-  26–28); set wallpaper; slideshow (3 s advance in the viewer).
+- **Info sheet**: date, filename, folder, dimensions, megapixels, size
+  and format, and the camera, exposure and place from `ExifInterface`.
+- **Favorites** (heart, persisted) with a Favorites album. **Delete** goes
+  through the system's question to its trash on API 30+
+  (`createTrashRequest`); imports, and everything before API 30, are
+  deleted at once after a question of our own. **Share** as it is or as
+  PNG/JPEG via the share-cache provider, with a note when a location is or
+  may be included. An **edited photo** is saved as a new file with the
+  date, place and camera of the original; "Save copy" copies the file.
+  Wallpaper; slideshow (3 s a photo, videos to their end).
 - **Edge-to-edge with transparent system bars**: the app draws behind
   the status and navigation bars from first frame on API 26+
   (`Ui.edgeToEdge`: `setDecorFitsSystemWindows(false)` on API 30+,
@@ -186,10 +192,14 @@ org.opencodecs.ocphotos
 │                      JPEG/PNG/WebP/GIF/BMP → oc-image JNI (both
 │                      capped, EXIF rotation for the latter); video
 │                      thumbs + durations via oc-player; EXIF basics
-├── ThumbLoader        3-worker pool + LruCache + on-disk PNG cache
-│                      (oc-image encode/decode); tag-based cancel on
-│                      cell recycle; thumbs decode in Rust at a
-│                      256 px cap
+├── ThumbLoader        one for the app: 3 workers, newest request first,
+│                      LruCache + on-disk JPEG cache (oc-image)
+├── LibraryModel       plain Kotlin with tests in src/test: grouping by
+│                      month, search, drag selection, paging, filmstrip
+├── PagerLayout        swipe pager with dismiss and swipe up
+├── FilmstripView      draws the visible thumbnails only
+├── MediaAccess        which URIs and files may be opened and copied
+├── MediaSaver         new files in the media library, with EXIF
 ├── HeicNative         JNI bridge → Bitmap + metadata, named errors
 ├── ImageNative        JNI bridge → oc-image decode/encode (PNG/JPEG)
 ├── PlaybackNative     JNI bridge → oc-player handles/packets (still-image
@@ -207,15 +217,13 @@ org.opencodecs.ocphotos
 └── ShareCacheProvider serves shared PNG/JPEG from cache/shared
 ```
 
-Thumbnail honesty: HEIC thumbnails are the expensive path — oc-heif
-has no partial decode, so a HEIC thumbnail is a full HEVC
-decode downscaled to 256 px in Rust (there is no platform
-`loadThumbnail` cache anymore). That is bounded by the
-3-worker pool, the LRU cache, and the on-disk PNG thumbnail cache
-(our own `oc-image` encoder/decoder); the grid shows placeholders
-meanwhile and never decodes on the main thread. Full-size viewer
-pages decode the current photo at the 4096 cap and neighbours at
-512 px until they become current.
+Thumbnails: a HEIC from a phone has a small version of itself, which is
+decoded in about a millisecond. A JPEG is decoded at 1/8 of its size, for
+which only the entropy decoding is needed in full. A HEIC without its own
+thumbnail has to be decoded as a whole, on several threads. Everything is
+kept as JPEG in the cache directory, about 17 KB each. Viewer pages show
+the thumbnail at once, neighbours are decoded as large as the screen, and
+the current photo at the 4096 cap.
 
 ## Layout
 
@@ -262,6 +270,11 @@ android/
             ├── PhotoRepository.kt     MediaStore + imports + favorites
             ├── ImageDecoder.kt        HEIC/oc-image/oc-player dispatch
             ├── ThumbLoader.kt         async thumbnails (pool + LRU + disk)
+            ├── LibraryModel.kt        logic without Android classes
+            ├── PagerLayout.kt         swipe pager
+            ├── FilmstripView.kt       filmstrip
+            ├── MediaAccess.kt         which files may be opened and copied
+            ├── MediaSaver.kt          new files in the media library
             ├── HeicNative.kt          JNI bridge → Bitmap, named errors
             ├── ImageNative.kt         oc-image JNI: stills decode/encode
             ├── PlaybackNative.kt      oc-player JNI: open/frames/audio + native session
@@ -470,9 +483,10 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 
 ## What is verified where
 
-The device, emulator and APK rows are from before the app moved to the
-threaded decoders of `oc-codecs`. Since then only host checks were run
-again, so the APK needs a new build and a pass on a device.
+The device, emulator and APK rows are from before the thumbnail loader,
+grid, viewer and image decoders were reworked. Since then the Kotlin was only
+type-checked and its unit tests run (`./gradlew test`, 13 tests), so the APK
+needs a new build and a pass on a device.
 
 | Check | Where | Command / result |
 |---|---|---|
@@ -522,11 +536,10 @@ available via `tests/corpus.ps1` downloads for manual checks.
   `<data>` docs — `.*` is any sequence and `\\.` a literal period
   in GLOB mode — but content-URI paths vary by provider and matching
   is case-sensitive).
-- HEIC grid thumbnails are full oc-heif decodes downscaled in Rust
-  (bounded pool + LRU + on-disk PNG cache, see
-  “Architecture / thumbnail strategy”); if large libraries scroll
-  slowly on a real device, a partial/sample-size HEVC decode would
-  be the next optimisation.
+- Motion photos show their still picture only, and gain maps are not
+  applied (HDR screens show SDR).
+- A seek in a video with sound decodes the audio from the start of the
+  file again, which takes long towards the end of a long one.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not
   exist (by design — everything is on-device); in-viewer rotate is
   future work if wanted.
