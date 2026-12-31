@@ -17,6 +17,7 @@
 //! decoder all accept the stream and agree on it sample for sample.
 
 mod cabac;
+mod kernels;
 mod video;
 
 pub use video::{EncodedFrame, VideoConfig, VideoEncoder};
@@ -74,6 +75,8 @@ pub enum Error {
     InvalidQp,
     /// Input buffer shorter than one 4:2:0 frame.
     InputTooShort,
+    /// Neither 8 nor 10 bits, or a picture with the other number of them.
+    InvalidDepth,
 }
 
 impl std::fmt::Display for Error {
@@ -82,6 +85,7 @@ impl std::fmt::Display for Error {
             Error::InvalidSize => write!(f, "picture dimensions must be multiples of 64"),
             Error::InvalidQp => write!(f, "qp must be in 0..=51"),
             Error::InputTooShort => write!(f, "input does not hold a full frame"),
+            Error::InvalidDepth => write!(f, "bit depth is not that of the encoder, or not 8 or 10"),
         }
     }
 }

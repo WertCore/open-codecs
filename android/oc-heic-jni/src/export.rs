@@ -578,6 +578,7 @@ fn encode(
             keyframe_interval: (fps * 2.0).round().max(1.0) as usize,
             fps,
             color: Some([1, 1, 1]),
+            bit_depth: 8,
             threads: 0,
         };
         let mut rate = Rate::new(movie, &config, (video.width * video.height) as usize);
