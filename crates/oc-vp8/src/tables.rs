@@ -13,23 +13,23 @@ pub const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 1
 pub const COEF_BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
 
 /// Luma/chroma intra modes (RFC 6386 section 11.2).
-pub const DC_PRED: u32 = 0;
-pub const V_PRED: u32 = 1;
-pub const H_PRED: u32 = 2;
-pub const TM_PRED: u32 = 3;
-pub const B_PRED: u32 = 4;
+pub const DC_PRED: u8 = 0;
+pub const V_PRED: u8 = 1;
+pub const H_PRED: u8 = 2;
+pub const TM_PRED: u8 = 3;
+pub const B_PRED: u8 = 4;
 
 /// 4x4 subblock modes (RFC 6386 section 11.2 `intra_bmode`).
-pub const B_DC: u32 = 0;
-pub const B_TM: u32 = 1;
-pub const B_VE: u32 = 2;
-pub const B_HE: u32 = 3;
-pub const B_LD: u32 = 4;
-pub const B_RD: u32 = 5;
-pub const B_VR: u32 = 6;
-pub const B_VL: u32 = 7;
-pub const B_HD: u32 = 8;
-pub const B_HU: u32 = 9;
+pub const B_DC: u8 = 0;
+pub const B_TM: u8 = 1;
+pub const B_VE: u8 = 2;
+pub const B_HE: u8 = 3;
+pub const B_LD: u8 = 4;
+pub const B_RD: u8 = 5;
+pub const B_VR: u8 = 6;
+pub const B_VL: u8 = 7;
+pub const B_HD: u8 = 8;
+pub const B_HU: u8 = 9;
 
 /// Keyframe luma mode tree (RFC 6386 section 11.2 `kf_ymode_tree`),
 /// leaf values are the mode numbers above.
@@ -165,32 +165,6 @@ pub const MV_UPDATE_PROBS: [[u8; 19]; 2] = [
 
 /// Segment id tree (RFC 6386 section 10 `mb_segment_tree`).
 pub const SEGMENT_TREE: [i32; 6] = [2, 4, 0, -1, -2, -3];
-
-/// Bicubic sub-pel filter taps by 1/8 fraction (section 18.3
-/// `filters`), taps sum to 128, applied at offsets -2..=+3.
-pub const SUBPEL_BICUBIC: [[i32; 6]; 8] = [
-    [0, 0, 128, 0, 0, 0],
-    [0, -6, 123, 12, -1, 0],
-    [2, -11, 108, 36, -8, 1],
-    [0, -9, 93, 50, -6, 0],
-    [3, -16, 77, 77, -16, 3],
-    [0, -6, 50, 93, -9, 0],
-    [1, -8, 36, 108, -11, 2],
-    [0, -1, 12, 123, -6, 0],
-];
-
-/// Bilinear sub-pel filter taps by 1/8 fraction (section 18.3
-/// `BilinearFilters`).
-pub const SUBPEL_BILINEAR: [[i32; 6]; 8] = [
-    [0, 0, 128, 0, 0, 0],
-    [0, 0, 112, 16, 0, 0],
-    [0, 0, 96, 32, 0, 0],
-    [0, 0, 80, 48, 0, 0],
-    [0, 0, 64, 64, 0, 0],
-    [0, 0, 48, 80, 0, 0],
-    [0, 0, 32, 96, 0, 0],
-    [0, 0, 16, 112, 0, 0],
-];
 
 #[cfg(test)]
 mod tests {
