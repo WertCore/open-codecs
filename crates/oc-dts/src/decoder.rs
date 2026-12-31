@@ -7,7 +7,7 @@ use crate::extension::{
     read_xbr, read_xch, read_xxch, speaker, ChannelSet, Noise, WideChannel, XbrChannel, WIDE, X96,
 };
 use crate::header::WordForm;
-use crate::lossless::{self, CorePcm};
+use crate::lossless::{self, CorePcm, Joints};
 use crate::smoothing::Smoothing;
 use crate::stream::substreams;
 use crate::subband::{Channel, HISTORY};
@@ -81,9 +81,10 @@ pub struct Frame {
     pub bits: u32,
     pub samples: Samples,
     /// Every sample is what the encoder was given. Lossless streams are also
-    /// `false` where that has not been shown: content above 48 kHz is left
-    /// out, or the rounding of the core is open (interpolated to 96 kHz, or
-    /// with an LFE channel interpolated 128 times).
+    /// `false` where that has not been shown: the core has an LFE channel
+    /// interpolated 128 times, there are four frequency bands (384 kHz) of
+    /// which only the first is returned, or the first samples of a stream at
+    /// 192 kHz depend on a frame that is not there.
     pub lossless: bool,
     /// The stream has more than the channels returned here, such as the height
     /// channels and objects of DTS:X.
@@ -151,7 +152,7 @@ struct Lossy {
 impl Lossy {
     /// Whether the rounding of every step up to the PCM is known.
     fn is_settled(&self) -> bool {
-        !self.wide && self.core.header.lfe_factor != 128
+        self.core.header.lfe_factor != 128
     }
 }
 
@@ -176,6 +177,7 @@ pub struct Decoder {
     lfe_tail: f64,
     fixed: Vec<Option<Substream>>,
     lossless: Smoothing,
+    joints: Joints,
     /// Sampling frequency of the last lossless frame.
     lossless_rate: u32,
 }
@@ -234,6 +236,7 @@ impl Decoder {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.lossless.reset();
+                    self.joints = Joints::default();
                     return Err(error);
                 }
             };
@@ -279,6 +282,10 @@ impl Decoder {
             }
         }
 
+        if lossless.is_none() {
+            self.joints = Joints::default();
+        }
+
         let profile = profile(lossy.as_ref(), asset.as_ref().map(|(asset, _)| asset));
         if !has_lossless && !self.options.fixed_point {
             let Some(lossy) = lossy else {
@@ -306,7 +313,7 @@ impl Decoder {
         match lossless {
             Some(sets) => {
                 let settled = lossy.as_ref().map_or(true, Lossy::is_settled);
-                finish_lossless(profile, sets, planes, settled, dropped)
+                finish_lossless(profile, sets, planes, settled, dropped, &mut self.joints)
             }
             None => {
                 let Some(planes) = planes else {
@@ -664,6 +671,7 @@ fn finish_lossless(
     planes: Option<Planes<f64>>,
     settled: bool,
     dropped: Option<Error>,
+    joints: &mut Joints,
 ) -> Result<Frame, Error> {
     let core = planes.map(|planes| CorePcm {
         speakers: planes.speakers,
@@ -673,10 +681,10 @@ fn finish_lossless(
     let beyond = sets.beyond;
     let list = sets.list;
     let from_core = list.iter().any(|set| set.header.needs_core());
-    let lossless = list.iter().all(|set| set.header.bands() == 1) && (settled || !from_core);
     let source_rate = list.iter().map(|set| set.header.sample_rate).max();
     let source_rate = source_rate.unwrap_or(0);
-    let out = lossless::assemble(list, core.as_ref())?;
+    let (out, complete) = lossless::assemble(list, core.as_ref(), joints)?;
+    let lossless = complete && (settled || !from_core);
     let (order, channel_mask) = layout::output_order(&out.speakers);
     Ok(Frame {
         profile,

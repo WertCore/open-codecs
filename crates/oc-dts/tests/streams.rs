@@ -132,11 +132,41 @@ fn lossless_frames_return_the_source() {
 }
 
 #[test]
-fn the_lower_band_of_192_khz_comes_out_at_96() {
-    let source = tones(2, 1024, 24);
-    let data = lossless_substream(&xll_frame(&source, 0x06, 24, 14), AT_ONCE, 2, 24);
-    let out = Decoder::new().decode_frame(&data).unwrap();
-    assert_eq!((out.sample_rate, out.len()), (96000, 1024));
+fn two_bands_make_192_khz() {
+    // L and R of the lower band, then of the upper one.
+    let bands = |upper: i32| {
+        let level = |v| vec![v; 1024];
+        let source = [level(100_000), level(-70_000), level(upper), level(0)];
+        lossless_substream(&xll_frame(&source, 0x06, 24, 14), AT_ONCE, 2, 24)
+    };
+    let mut decoder = Decoder::new();
+    let first = decoder.decode_frame(&bands(0)).unwrap();
+    let second = decoder.decode_frame(&bands(0)).unwrap();
+    for out in [&first, &second] {
+        assert_eq!((out.sample_rate, out.len()), (192_000, 2048));
+        assert!(out.lossless);
+    }
+    // The level of the lower band is that of the whole: within rounding after
+    // the filter has filled up, and across frames.
+    let (Samples::I32(first), Samples::I32(second)) = (first.samples, second.samples) else {
+        panic!("sample format");
+    };
+    for pair in first[2 * 14..].chunks(2).chain(second.chunks(2)) {
+        assert!((pair[0] - 100_000).abs() < 40 && (pair[1] + 70_000).abs() < 40);
+    }
+    // A steady upper band is a tone at the highest frequency.
+    let third = decoder.decode_frame(&bands(1000)).unwrap();
+    let Samples::I32(third) = third.samples else {
+        panic!("sample format");
+    };
+    let left: Vec<i32> = third
+        .chunks(2)
+        .skip(14)
+        .map(|pair| pair[0] - 100_000)
+        .collect();
+    assert!(left
+        .windows(2)
+        .all(|v| (v[0] < 0) != (v[1] < 0) && v[0].abs() > 400));
 }
 
 #[test]

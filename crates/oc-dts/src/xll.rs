@@ -31,6 +31,8 @@ struct Band {
     /// Original position of each coded channel, when they were paired.
     order: Option<Vec<usize>>,
     pair_factors: Vec<i32>,
+    /// Bands above the first: the channels are in the lower ones here, too.
+    mixed: bool,
     adaptive_order: Vec<usize>,
     fixed_order: Vec<usize>,
     /// Indices of the quantised reflection coefficients, by channel.
@@ -81,6 +83,15 @@ impl SetHeader {
         self.embedded && !self.primary
     }
 
+    /// The header as it applies to frequency band 1, which never needs a core.
+    pub fn of_upper_band(&self) -> SetHeader {
+        SetHeader {
+            independent: (1 << self.channels) - 1,
+            embedded: self.embedded && self.bands[1].mixed,
+            ..self.clone()
+        }
+    }
+
     /// Sampling frequency of frequency band 0 alone.
     pub fn band_rate(&self) -> u32 {
         self.sample_rate / self.bands.len() as u32
@@ -96,6 +107,9 @@ pub struct Target {
     pub gains: Vec<i32>,
 }
 
+/// Samples of band 0 that joining the bands needs from before the frame.
+pub const HISTORY: usize = 7;
+
 /// One decoded channel set.
 #[derive(Clone, Debug)]
 pub struct Set {
@@ -103,6 +117,16 @@ pub struct Set {
     /// High parts of the samples of frequency band 0, by channel.
     pub samples: Vec<Vec<i32>>,
     pub low: Vec<LowPart>,
+    /// Frequency band 1, for sampling frequencies above 96 kHz.
+    pub upper: Option<UpperBand>,
+}
+
+/// What a set has beyond the sampling frequency of band 0.
+#[derive(Clone, Debug)]
+pub struct UpperBand {
+    pub samples: Vec<Vec<i32>>,
+    /// Samples before the first ones, for each channel (8.5.2.4).
+    pub history: Vec<[i32; HISTORY]>,
 }
 
 /// The channel sets of a frame.
@@ -208,19 +232,40 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
     let body = &data[end..];
     let used = sizes.iter().sum::<usize>();
     let beyond = body.len() > used.saturating_add(3);
-    let read = |field| read_bands(body, &sizes, &sets, &lengths, &header, field);
-    let decoders = match read(None) {
+    // Frames with four bands stop at the first one.
+    let after_first: usize = sets.len() * header.segments;
+    let start = sizes[..after_first].iter().sum::<usize>();
+    let read = |field| -> Result<_, Error> {
+        let lower = read_band(0, body, &sizes, &sets, &lengths, &header, field)?;
+        if bands != 2 {
+            return Ok((lower, Vec::new()));
+        }
+        let (body, sizes) = (body.get(start..).unwrap_or(&[]), &sizes[after_first..]);
+        let upper = read_band(1, body, sizes, &sets, &lengths, &header, field)?;
+        Ok((lower, upper))
+    };
+    let (lower, upper) = match read(None) {
         // Table 8-4 codes the parameters of 16-bit audio in four bits, but
         // real streams have five. Only the right size uses up every segment.
         Err(_) if sets.iter().any(|set| set.width <= 16) => read(Some(5))?,
         result => result?,
     };
+    let mut upper = upper.into_iter();
     let list = sets
         .into_iter()
-        .zip(decoders)
+        .zip(lower)
         .map(|(set, decoder)| {
             let (samples, low) = decoder.finish(&set.bands[0], header.fixed_low_bits);
+            let upper = upper.next().filter(|_| set.bands.len() > 1).map(|decoder| {
+                let history = decoder.history.clone();
+                let (mut samples, low) = decoder.finish(&set.bands[1], header.fixed_low_bits);
+                low.iter()
+                    .zip(&mut samples)
+                    .for_each(|(low, v)| low.append_to(v));
+                UpperBand { samples, history }
+            });
             Set {
+                upper,
                 header: set,
                 samples,
                 low,
@@ -230,9 +275,10 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
     Ok(Sets { list, beyond })
 }
 
-/// Reads frequency band 0 of all segments and channel sets. `field` overrides
+/// Reads a frequency band of all segments and channel sets. `field` overrides
 /// the size of the coding parameters.
-fn read_bands(
+fn read_band(
+    index: usize,
     data: &[u8],
     sizes: &[usize],
     sets: &[SetHeader],
@@ -257,12 +303,15 @@ fn read_bands(
     let mut sizes = sizes.iter();
     for segment in 0..header.segments {
         for (set, decoder) in sets.iter().zip(&mut decoders) {
+            if set.bands.len() <= index {
+                continue;
+            }
             let size = sizes.next().copied().unwrap_or(0);
             let piece = data
                 .get(position..position + size)
                 .ok_or(Error::Malformed("XLL segment ends early"))?;
             position += size;
-            decoder.read_segment(piece, segment, set, header)?;
+            decoder.read_segment(index, piece, segment, set, header)?;
         }
     }
     Ok(decoders)
@@ -450,7 +499,7 @@ fn read_set_header(
         // Band 0 follows the split flag of the frame; the others have flags
         // of their own.
         if index > 0 && set.embedded {
-            r.skip(1)?;
+            band.mixed = r.flag()?;
         }
         let split = if index == 0 { header.split } else { r.flag()? };
         if split {
@@ -512,6 +561,7 @@ struct BandDecoder {
     field: u32,
     channels: Vec<Vec<i32>>,
     low: Vec<Vec<i32>>,
+    history: Vec<[i32; HISTORY]>,
     joint: bool,
     parameters: Vec<CodeParameters>,
 }
@@ -523,6 +573,7 @@ impl BandDecoder {
             field,
             channels: vec![vec![0; segment_length * segments]; channels],
             low: vec![Vec::new(); channels],
+            history: vec![[0; HISTORY]; channels],
             joint: false,
             parameters: Vec::new(),
         }
@@ -530,12 +581,13 @@ impl BandDecoder {
 
     fn read_segment(
         &mut self,
+        index: usize,
         data: &[u8],
         segment: usize,
         set: &SetHeader,
         header: &Header,
     ) -> Result<(), Error> {
-        let band = &set.bands[0];
+        let band = &set.bands[index];
         let split = data
             .len()
             .checked_sub(band.low_part_size)
@@ -551,7 +603,7 @@ impl BandDecoder {
             return Err(Error::Malformed("XLL low part checksum"));
         }
         let mut r = BitReader::new(high);
-        self.read_high(&mut r, segment, set)?;
+        self.read_high(index, &mut r, segment, set)?;
         // Clause 8.4.4: the codes must end where the segment does.
         if r.bits_left() > 7 {
             return Err(Error::Malformed("XLL segment has data left over"));
@@ -571,11 +623,12 @@ impl BandDecoder {
 
     fn read_high(
         &mut self,
+        index: usize,
         r: &mut BitReader,
         segment: usize,
         set: &SetHeader,
     ) -> Result<(), Error> {
-        let band = &set.bands[0];
+        let band = &set.bands[index];
         let field = self.field;
         if segment == 0 || !r.flag()? {
             self.joint = r.flag()?;
@@ -620,6 +673,12 @@ impl BandDecoder {
                 } else {
                     read_rice(r, tail, p.bits)?;
                 }
+            }
+        }
+        if segment == 0 && index % 2 == 1 {
+            let bits = r.u(5)? + 1;
+            for v in self.history.iter_mut().flatten() {
+                *v = r.u(bits)? as i32;
             }
         }
         Ok(())

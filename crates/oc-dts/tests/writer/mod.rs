@@ -156,8 +156,9 @@ pub fn xll_frame(channels: &[Vec<i32>], speakers: u32, bits: u32, rate: u32) -> 
     const SEGMENTS: usize = 4;
     let segment = channels[0].len() / SEGMENTS;
     assert!(segment.is_power_of_two());
-    let count = channels.len() as u32;
     let two_bands = rate == 14;
+    let (lower, upper) = channels.split_at(channels.len() / (1 + two_bands as usize));
+    let count = lower.len() as u32;
 
     let mut fields = vec![
         (0, 10), // The size, set below.
@@ -192,7 +193,8 @@ pub fn xll_frame(channels: &[Vec<i32>], speakers: u32, bits: u32, rate: u32) -> 
     // A parameter of `n` means linear codes of `n + 1` bits.
     let (field, width) = if bits > 16 { (5, 24) } else { (4, 16) };
     let mut pieces = Vec::new();
-    for index in 0..SEGMENTS {
+    let bands = [lower, upper].into_iter().filter(|band| !band.is_empty());
+    for (band, index) in bands.flat_map(|band| (0..SEGMENTS).map(move |index| (band, index))) {
         let mut w = BitWriter::new();
         if index > 0 {
             w.flag(false);
@@ -203,7 +205,7 @@ pub fn xll_frame(channels: &[Vec<i32>], speakers: u32, bits: u32, rate: u32) -> 
             w.u(0, field);
         }
         w.u(width - 1, field);
-        for samples in channels {
+        for samples in band {
             for &v in &samples[index * segment..][..segment] {
                 w.u(
                     if v < 0 {
@@ -215,11 +217,12 @@ pub fn xll_frame(channels: &[Vec<i32>], speakers: u32, bits: u32, rate: u32) -> 
                 );
             }
         }
+        if two_bands && index == 0 && pieces.len() == SEGMENTS {
+            // Silence before the frame.
+            w.u(31, 5);
+            (0..7 * count).for_each(|_| w.u(0, 32));
+        }
         pieces.push(w.into_bytes());
-    }
-    if two_bands {
-        // Skipped by the decoder.
-        pieces.extend((0..SEGMENTS).map(|_| vec![0; 3]));
     }
 
     let mut navigation = BitWriter::new();

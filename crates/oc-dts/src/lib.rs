@@ -10,6 +10,7 @@
 //! * `synthesis` - the filter banks (C.3.6, C.3.7);
 //! * [`stream`] - access units in raw streams and `.dtshd` files.
 
+mod bands;
 mod core;
 mod crc;
 mod decoder;

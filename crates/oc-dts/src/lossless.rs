@@ -1,8 +1,9 @@
 //! From lossless residuals to PCM (clauses 8.1 and 8.6.2): adds the decoded
 //! core, then takes embedded downmixes apart.
 
+use crate::bands::{self, Delays};
 use crate::subband::clip24;
-use crate::xll::{Set, Target};
+use crate::xll::{LowPart, Set, Target, UpperBand};
 use crate::{layout, Error};
 
 /// Integer PCM of the core channels, as the lossless encoder had it.
@@ -19,10 +20,83 @@ pub struct Output {
     pub bits: u32,
 }
 
-/// Puts the channel sets of a frame together. Sets that replace another one
-/// and are not active are left out.
-pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error> {
+/// What joining the bands needs from the frame before, by channel.
+#[derive(Default)]
+pub struct Joints {
+    speakers: Vec<u32>,
+    delays: Vec<Delays>,
+}
+
+impl Joints {
+    /// Makes the delays fit a frame. At the start of a stream or after a gap
+    /// they come with the frame, but only for channels without a mix. Returns
+    /// whether all are known.
+    fn prepare(&mut self, speakers: &[u32], history: Vec<Delays>, mixed: bool) -> bool {
+        if self.speakers == speakers && self.delays.len() == speakers.len() {
+            return true;
+        }
+        self.speakers = speakers.to_vec();
+        self.delays = history;
+        if mixed {
+            self.delays.fill(Delays::default());
+        }
+        !mixed
+    }
+}
+
+/// Puts the channel sets of a frame together, and the two frequency bands if
+/// all sets have them. Sets that replace another one and are not active are
+/// left out. Also returns whether nothing is missing that the stream has.
+pub fn assemble(
+    sets: Vec<Set>,
+    core: Option<&CorePcm>,
+    joints: &mut Joints,
+) -> Result<(Output, bool), Error> {
     let mut sets: Vec<Set> = sets.into_iter().filter(|set| set.header.active).collect();
+    let single = sets.iter().all(|set| set.header.bands() == 1);
+    let upper: Option<Vec<UpperBand>> = sets.iter_mut().map(|set| set.upper.take()).collect();
+    let Some(upper) = upper.filter(|upper| !upper.is_empty()) else {
+        *joints = Joints::default();
+        let mut out = assemble_band(sets, core)?;
+        limit(&mut out);
+        return Ok((out, single));
+    };
+    let mut history = Vec::new();
+    let mut mixed = false;
+    let upper = sets
+        .iter()
+        .zip(upper)
+        .map(|(set, upper)| {
+            history.extend(upper.history);
+            mixed |= set.header.is_mixed_in();
+            Set {
+                header: set.header.of_upper_band(),
+                low: vec![LowPart::default(); set.header.channels],
+                samples: upper.samples,
+                upper: None,
+            }
+        })
+        .collect();
+    let mut out = assemble_band(sets, core)?;
+    let upper = assemble_band(upper, None)?;
+    let known = joints.prepare(&out.speakers, history, mixed);
+    let channels = out.samples.iter_mut().zip(upper.samples);
+    for ((low, high), delays) in channels.zip(&mut joints.delays) {
+        *low = bands::join(std::mem::take(low), high, delays);
+    }
+    out.sample_rate *= 2;
+    limit(&mut out);
+    Ok((out, known))
+}
+
+fn limit(out: &mut Output) {
+    let limit = 1 << (out.bits - 1);
+    for v in out.samples.iter_mut().flatten() {
+        *v = (*v).clamp(-limit, limit - 1);
+    }
+}
+
+fn assemble_band(mut sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error> {
     let Some(first) = sets.first() else {
         return Err(Error::Malformed("XLL frame without an active channel set"));
     };
@@ -75,10 +149,6 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
         }
         out.speakers.extend(speakers);
         out.samples.append(&mut set.samples);
-    }
-    let limit = 1 << (bits - 1);
-    for v in out.samples.iter_mut().flatten() {
-        *v = (*v).clamp(-limit, limit - 1);
     }
     Ok(out)
 }
