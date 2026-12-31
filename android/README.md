@@ -25,11 +25,13 @@ plumbing.)
 > under `E:\softwares\` (see “Build steps”); both contain
 > `liboc_heic_jni.so` for arm64-v8a and x86_64, carrying the
 > `oc-heif`, `oc-image` and `oc-player` JNI bridges. Host tests are
-> green (`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`:
-> 20 passed; `cargo test --release -p oc-player`: 14 unit + 7
-> integration passed; `tests/image.ps1`: 21 passed, 0 failed;
-> `tests/playback.ps1`: all checks passed; `tests/avc.ps1`: 37
-> passed, 9 unchanged known gaps). The viewer (JPEG/PNG/WebP
+> green (`cargo test --release --manifest-path
+> android/oc-heic-jni/Cargo.toml`: 28 passed incl. 8 video-edit tests;
+> `cargo test --release -p oc-player`: 14 unit + 7 integration
+> passed; `cargo test --release -p oc-mp4`: 9 passed;
+> `tests/image.ps1`: 21 passed, 0 failed; `tests/playback.ps1`: all
+> checks passed; `tests/avc.ps1`: 37 passed, 9 unchanged known gaps).
+> The viewer (JPEG/PNG/WebP
 > lossy+lossless/GIF/BMP/progressive+grayscale JPEG/HEIC stills, and
 > MP4 video over the native `ANativeWindow` + AAudio path with the
 > bottom scrubber + filmstrip) was exercised on the MuMu emulator
@@ -90,6 +92,37 @@ plumbing.)
   container says; HDR (HLG and PQ) is mapped to SDR. Frames larger than
   the cap are downscaled before the conversion, which 4K needs to play in
   time.
+- **Video editor** (opened from the viewer's **Edit** button): an
+  iOS-Photos-style overlay with Cancel/Done pills, a speaker toggle
+  (mute), the centred preview (its own native `RustVideoView` session),
+  and a trim strip — decoded thumbnails, dimmed out-of-range regions,
+  white bracket handles (drag start/end, 0.3 s minimum), a playhead
+  that scrubs and follows playback, and a play/pause button. The
+  bottom pill switches between **Video**, **Audio Mix** (mute + a
+  preview-only volume slider), **Adjust** (Exposure, Brilliance,
+  Highlights, Shadows, Contrast, Brightness, Black Point, Saturation,
+  Vibrance, Warmth, Tint, Sharpness, Definition — sliders whose drags
+  update the paused preview immediately), **Filters** (Original,
+  Vibrant, Warm, Cool, Mono — live thumbnails decoded by `oc-player`)
+  and **Crop** (Rotate, Flip, Aspect ratio — no straighten for video).
+  Every look, geometry change, trim range and mute is applied on the
+  **native playback thread** through a 96-byte `RenderConfig` (no
+  per-frame JNI): the Rust pipeline converts the frame to unrotated
+  RGBA reduced to the preview cap, runs the colour pass
+  (`color_pass_rgba`), then container rotation, edit flip, quarter
+  turns and the centre aspect crop, and redraws a paused frame when
+  only the look changes. Audio trim and gain are applied in the
+  playback thread's `AudioPlayer::pump`. **Done** exports to
+  `Movies/OpenCodecs/<name>_edited[_n].mp4` via MediaStore (pending
+  row → full copy → publish) with a progress overlay that can be
+  cancelled. Export is pure Rust (`oc-heic-jni/src/video_edit.rs`):
+  a **lossless remux** (`oc-mp4::mux_tracks`) when only trim/mute on
+  an `hvc1`/`hev1`/`avc1`/`avc3` source is requested and the trim
+  range lands on sync samples, otherwise a **re-encode** through
+  `oc_hevc_enc::SequenceEncoder` (dimensions rounded up to multiples
+  of 64, capped at 576 px) with the AAC track copied by the in-house
+  muxer. After a successful export the viewer page switches to the
+  new item and plays it; Cancel/Back during an export aborts it.
 - **Stills in Rust**: JPEG/PNG/WebP/GIF/BMP decode (and PNG/JPEG
   encode for share/save-copy and the on-disk thumbnail cache) go
   through the in-house `oc-image` crate via `ImageNative` JNI — see
@@ -153,9 +186,15 @@ org.opencodecs.ocphotos
 ├── ImageNative        JNI bridge → oc-image decode/encode (PNG/JPEG)
 ├── PlaybackNative     JNI bridge → oc-player handles/packets (still-image
 │                      thumbnails+durations) and native session control
-│                      (start/surface/play/pause/seek/poll/release)
+│                      (start/surface/play/pause/seek/render/volume/poll/release)
 ├── RustVideoView      video page: aspect-fitted SurfaceView + native
 │                      session; main-thread event/progress poll, seek bar
+├── VideoEditor        video editor overlay: tools, preview RenderConfig,
+│                      trim strip, audio mix, filters, crop, export UI
+├── TrimStripView      filmstrip thumbnails, dimming, bracket handles,
+│                      playhead and touch drag/scrub
+├── VideoExportNative  JNI bridge → video_edit export jobs (start/progress/
+│                      cancel/error/release) and RenderConfig encoding
 ├── ZoomableImageView  pinch/pan/fling, double-tap cycle, single-tap
 └── ShareCacheProvider serves shared PNG/JPEG from cache/shared
 ```
@@ -195,7 +234,10 @@ android/
 │   ├── src/playback.rs        oc-player handle + packed info/video/
 │                              audio wire formats, host tests
 │   ├── src/image.rs           oc-image decode (capped) + PNG/JPEG
-│                              encode behind the same v2 buffer, tests
+│   │                          encode behind the same v2 buffer, tests
+│   ├── src/video_edit.rs      video editor: 96-byte RenderConfig, colour
+│   │                          pass, geometry/crop pipeline, lossless remux
+│   │                          and pure-Rust HEVC re-encode export, tests
 │   └── tests/fixtures/tiny.heic   generated 64×48 HEIC still (test fixture)
 └── app/                       Gradle Android app module
     ├── build.gradle.kts       namespace org.opencodecs.ocphotos,
@@ -225,9 +267,10 @@ The Rust crate is **excluded from the root Cargo workspace**
 `Cargo.toml`) and carries its own empty `[workspace]` table, so it
 builds standalone for Android ABIs without disturbing the desktop
 `cargo build`. Its dependencies are path dependencies on the in-repo
-crates `crates/oc-heif`, `crates/oc-image` and `crates/oc-player`
-(plus their transitive in-repo deps) — “zero-dependency” means zero
-*external* (crates.io) crates.
+crates `crates/oc-heif`, `crates/oc-image`, `crates/oc-player`,
+`crates/oc-hevc-enc` (video editor re-encode) and `crates/oc-mp4`
+(editor remux/mux) (plus their transitive in-repo deps) —
+“zero-dependency” means zero *external* (crates.io) crates.
 
 ### How decoding reaches the screen
 
@@ -445,6 +488,7 @@ again, so the APK needs a new build and a pass on a device.
 | Gallery pinch-to-zoom density | this machine (MuMu emulator, synthetic two-finger `sendevent` injection) | grid zooms in place: 3→2 columns on spread (`final_pinch_out.png`), 2→3→4 columns on repeated pinch-in (`final_pinch_in_4cols.png`), and 4→2 in a drilled collection (`final_recents_pinch_out.png`); every visible tile resizes uniformly, the first visible photo stays anchored, and selection mode is never entered during the pinch |
 | Edge-to-edge + transparent system bars | real Samsung SM-A505F (Android 11, light theme) and MuMu (Android 12, dark theme) | Gallery draws under the status bar (dark icons over the white app background; nav icons on a transparent bar) on the phone (`real3_gallery.png`), and white icons over the dark background on MuMu (`dbg_gallery.png`); `Ui.edgeToEdge` + XML themes carry the transparent bar colours |
 | Viewer tap → full screen (chrome + system bars) | real Samsung SM-A505F and MuMu | one tap on a video page hides the app top/bottom chrome and the status + navigation bars (`real5_video_full.png`, `dbg2_video_full.png`); a second tap restores both (`real6_video_restored.png`, `dbg2_video_restored.png`); the same tap-toggle works on a photo page (`real8_photo_chrome.png` → `real9_photo_full.png`); touch listener sits on the `RustVideoView` container so the SurfaceView cannot swallow the tap |
+| Video editor preview + export | host + MuMu emulator (Android 12, x86_64) | `cargo test --release video_edit` (8 tests: RenderConfig, colour pass, geometry/crop, remux, mute, 12-frame HEVC re-encode round-trip through the in-house decoder, cancel, progress). On MuMu with `sample_av.mp4`: editor opens from Edit with Cancel/Done, speaker, VIDEO, ellipsis, preview, trim strip with decoded thumbnails and time label, and the Video/Audio Mix/Adjust/Filters/Crop pill; handle drags trimmed 0.8–1.5 s and the remux export produced a 0.72 s `hvc1` + AAC clip (validated with `ocprobe`); Audio Mix mute + volume slider update playback and a muted export produced a video-only `avc1` clip (same samples, no audio track); Vibrant changed the preview and its re-encode export produced a 2.0 s `hvc1` 512×384 clip + AAC (validated with `ocprobe`); Adjust exposure drag brightened/darkened the paused preview; Rotate turned the preview portrait and rescaled the SurfaceView; export progress overlay shown and Cancel during export returns to the viewer; after success the viewer page switches to the exported item and plays it |
 
 The `tiny.heic` fixture (64×48, generated from a colour test pattern
 HEVC still wrapped as HEIF) is committed so the host test decodes a
@@ -478,6 +522,14 @@ available via `tests/corpus.ps1` downloads for manual checks.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not
   exist (by design — everything is on-device); in-viewer rotate is
   future work if wanted.
+- **Video editor limits**: there is no AAC encoder, so the Audio Mix
+  volume slider is preview-only and a non-muted export keeps the
+  original audio track (muting drops it). Re-encoding uses the
+  pure-Rust HEVC encoder at dimensions rounded up to multiples of 64
+  and capped at 576 px (so a 640×480 source exports at 512×384 and a
+  short 2 s clip takes roughly 40 s on the emulator); trim-only/mute
+  edits on a sync-aligned range stay a lossless remux. Straighten is
+  not offered for video (Rotate/Flip/Aspect only).
 - `msf1` image sequences decode the first frame through `decode_rgba`;
   sequence playback in the viewer is future work.
 - ICC colour management, Brotli generic compression, `uncC` block
