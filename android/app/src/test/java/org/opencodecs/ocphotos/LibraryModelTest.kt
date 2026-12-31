@@ -149,6 +149,37 @@ class LibraryModelTest {
     }
 
     @Test
+    fun foldersOfTheSameNameAreNotTheSame() {
+        fun pairs(photoFolder: String, videoFolder: String) =
+            livePairs(listOf(LiveCandidate(photoFolder, "IMG_1.HEIC", 0), LiveCandidate(videoFolder, "IMG_1.MOV", 2000)))
+        fun key(volume: String?, path: String?) = folderKeyOf(34, volume, path, "1")
+        val camera = key("external_primary", "DCIM/Camera/")
+        assertEquals(1, pairs(camera, camera).size)
+        assertEquals(0, pairs(camera, key("external_primary", "Backup/Camera/")).size)
+        assertEquals(0, pairs(camera, key("0a1b-2c3d", "DCIM/Camera/")).size)
+        // Before API 29 by the number of the folder; and never by nothing.
+        assertEquals(1, pairs(folderKeyOf(28, null, null, "7"), folderKeyOf(28, null, null, "7")).size)
+        assertEquals(0, pairs(folderKeyOf(28, null, null, "7"), folderKeyOf(28, null, null, "8")).size)
+        for (unknown in listOf(key(null, "DCIM/"), key("external_primary", null), key("", ""), folderKeyOf(28, null, null, null))) {
+            assertEquals("", unknown)
+            assertEquals(0, pairs(unknown, unknown).size)
+        }
+    }
+
+    @Test
+    fun aVideoIsOnlyDeletedWhenItIsCertainlyThePhotosOwn() {
+        fun removed(photoId: String?, videoId: String?) = filesToRemove("photo", "video", liveMatch(photoId, videoId))
+        assertEquals(listOf("photo", "video"), removed("A-1", "A-1"))
+        assertEquals(listOf("photo"), removed("A-1", "B-2"))
+        // No identifier in a file, or a file that could not be read.
+        assertEquals(listOf("photo"), removed(null, "A-1"))
+        assertEquals(listOf("photo"), removed("A-1", null))
+        assertEquals(listOf("photo"), removed(null, null))
+        assertEquals(listOf("photo"), removed("", ""))
+        assertEquals(listOf("photo"), filesToRemove("photo", null, LiveMatch.SAME))
+    }
+
+    @Test
     fun aStillIsNoLongerAMotionPhoto() {
         val xmp = "a GCamera:MotionPhoto=\"1\" GCamera:MotionPhotoVersion=\"1\" <Camera:MicroVideo>1</Camera:MicroVideo>"
         val bytes = xmp.toByteArray()

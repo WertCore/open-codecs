@@ -35,9 +35,9 @@ data class PhotoItem(
     val expiresMs: Long = 0,
     /** The video of a Live Photo, which is a second file next to the photo. */
     val liveVideo: PhotoItem? = null,
+    /** Identifies the folder, unlike its name; "" when it is not known. */
+    val folderKey: String = "",
 ) {
-    /** The photo and what belongs to it, for deleting and restoring. */
-    val uris: List<Uri> get() = listOfNotNull(uri, liveVideo?.uri)
 
     val isHeicFamily: Boolean get() = ImageDecoder.isHeicMime(mime, name)
 
@@ -220,7 +220,7 @@ class PhotoRepository(private val context: Context) {
         val apart = prefs.getStringSet(KEY_APART, null).orEmpty()
         val pairs = livePairs(items.map { item ->
             LiveCandidate(
-                if (item.uri.toString() in apart) "" else item.relativePath.ifEmpty { item.bucket },
+                if (item.uri.toString() in apart) "" else item.folderKey,
                 item.name, item.durationMs,
             )
         })
@@ -238,19 +238,25 @@ class PhotoRepository(private val context: Context) {
     }
 
     /**
-     * What to delete or restore with the items whose URIs are [keys]: all of
-     * their files, except for a video that turns out not to belong to its photo.
-     * Reads the files of Live Photos.
+     * What to delete or restore with the items whose URIs are [keys].  The video
+     * of a Live Photo is only among it when the identifiers in both files say
+     * that it belongs to the photo.  Reads these files.
      */
-    fun filesOf(items: List<PhotoItem>, keys: Set<String>): List<Uri> {
+    fun filesOf(items: List<PhotoItem>, keys: Set<String>): FileSet {
         val chosen = items.filter { it.uri.toString() in keys }
         val known = chosen.mapTo(HashSet()) { it.uri.toString() }
-        return chosen.flatMap { item ->
-            if (MotionPhotos.belongTogether(context, item)) item.uris else {
-                keepApart(item)
-                listOf(item.uri)
-            }
+        val files = chosen.flatMap { item ->
+            val match = if (item.liveVideo == null) LiveMatch.UNKNOWN else MotionPhotos.match(context, item)
+            if (match == LiveMatch.DIFFERENT) keepApart(item)
+            filesToRemove(item.uri, item.liveVideo?.uri, match)
         } + keys.filter { it !in known }.map { Uri.parse(it) }
+        return FileSet(files.distinct(), keys.size)
+    }
+
+    /** The files of a number of items. */
+    class FileSet(val uris: List<Uri>, val items: Int) {
+        /** Whether there are files that the user did not see as items. */
+        val hasMore: Boolean get() = uris.size > items
     }
 
     /** What the user deleted and the system still keeps, API 30+. */
@@ -316,6 +322,7 @@ class PhotoRepository(private val context: Context) {
                         bucket = child.parentFile?.name ?: "",
                         fromMediaStore = false,
                         relativePath = rel,
+                        folderKey = child.parent?.let { "directory:$it" } ?: "",
                     ),
                 )
             }
@@ -365,7 +372,11 @@ class PhotoRepository(private val context: Context) {
             MediaStore.Images.Media.HEIGHT,
             MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
         )
-        if (Build.VERSION.SDK_INT >= 29) base.add(MediaStore.Images.Media.RELATIVE_PATH)
+        base.add(MediaStore.Images.Media.BUCKET_ID)
+        if (Build.VERSION.SDK_INT >= 29) {
+            base.add(MediaStore.Images.Media.RELATIVE_PATH)
+            base.add(MediaStore.Images.Media.VOLUME_NAME)
+        }
         return base.toTypedArray()
     }
 
@@ -383,7 +394,11 @@ class PhotoRepository(private val context: Context) {
             MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
             MediaStore.Video.Media.DURATION,
         )
-        if (Build.VERSION.SDK_INT >= 29) base.add(MediaStore.Video.Media.RELATIVE_PATH)
+        base.add(MediaStore.Video.Media.BUCKET_ID)
+        if (Build.VERSION.SDK_INT >= 29) {
+            base.add(MediaStore.Video.Media.RELATIVE_PATH)
+            base.add(MediaStore.Video.Media.VOLUME_NAME)
+        }
         return base.toTypedArray()
     }
 
@@ -451,6 +466,7 @@ class PhotoRepository(private val context: Context) {
 
     private fun rowToItem(cursor: Cursor, collection: Uri): PhotoItem? {
         fun idx(col: String) = cursor.getColumnIndex(col)
+        fun text(col: String) = idx(col).let { if (it >= 0) cursor.getString(it) else null }
         val idIdx = idx(MediaStore.Images.Media._ID); if (idIdx < 0) return null
         val id = cursor.getLong(idIdx)
         val itemUri = android.content.ContentUris.withAppendedId(collection, id)
@@ -483,6 +499,12 @@ class PhotoRepository(private val context: Context) {
             relativePath = if (pathIdx >= 0) cursor.getString(pathIdx) ?: "" else "",
             durationMs = if (durationIdx >= 0 && !cursor.isNull(durationIdx)) cursor.getLong(durationIdx) else 0L,
             expiresMs = if (expiresIdx >= 0) cursor.getLong(expiresIdx) * 1000L else 0L,
+            folderKey = folderKeyOf(
+                Build.VERSION.SDK_INT,
+                volume = text(MediaStore.MediaColumns.VOLUME_NAME),
+                path = text(MediaStore.MediaColumns.RELATIVE_PATH),
+                bucketId = text(MediaStore.Images.Media.BUCKET_ID),
+            ),
         )
     }
 

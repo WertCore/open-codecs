@@ -1186,7 +1186,7 @@ class ViewerActivity : Activity() {
         val current = { !holder.gone && position == pager.currentItem && items.getOrNull(position) === item }
         runOnInfoExecutor {
             if (!current()) return@runOnInfoExecutor
-            if (!MotionPhotos.belongTogether(applicationContext, item)) {
+            if (item.liveVideo != null && MotionPhotos.match(applicationContext, item) == LiveMatch.DIFFERENT) {
                 repository.keepApart(item)
                 return@runOnInfoExecutor
             }
@@ -2476,41 +2476,60 @@ class ViewerActivity : Activity() {
     private fun confirmDeleteCurrent() {
         val item = currentItem() ?: return
         stopSlideshow()
-        if (Build.VERSION.SDK_INT >= 30 && repository.isMediaStoreUri(item.uri)) {
-            try {
-                val request = MediaStore.createTrashRequest(contentResolver, currentFiles(item), true)
-                deleting = item.uri
-                @Suppress("DEPRECATION")
-                startIntentSenderForResult(request.intentSender, REQUEST_DELETE_MEDIA, null, 0, 0, 0, null)
-            } catch (_: Exception) {
-                Toast.makeText(this, getString(R.string.delete_failed), Toast.LENGTH_LONG).show()
-            }
+        runOnInfoExecutor {
+            val files = repository.filesOf(listOf(item), setOf(item.uri.toString()))
+            runOnUiThread { if (!isDestroyed && currentItem() === item) confirmDelete(item, files) }
+        }
+    }
+
+    private fun confirmDelete(item: PhotoItem, files: PhotoRepository.FileSet) {
+        val trash = Build.VERSION.SDK_INT >= 30 && files.uris.all { repository.isMediaStoreUri(it) }
+        if (trash && !files.hasMore) {
+            moveToTrash(item, files.uris)
             return
+        }
+        val count = files.uris.size
+        val message = when {
+            !files.hasMore -> resources.getQuantityString(R.plurals.delete_forever_body, count, count)
+            trash -> resources.getQuantityString(R.plurals.delete_with_videos, 1, 1, count)
+            else -> resources.getQuantityString(R.plurals.delete_with_videos, 1, 1, count) + "\n" +
+                resources.getQuantityString(R.plurals.delete_forever_body, count, count)
         }
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.delete_confirm_title))
-            .setMessage(item.name + "\n" + resources.getQuantityString(R.plurals.delete_forever_body, 1, 1))
-            .setPositiveButton(getString(R.string.delete)) { _, _ -> deleteForever(item) }
+            .setMessage(item.name + "\n" + message)
+            .setPositiveButton(getString(R.string.delete)) { _, _ ->
+                if (trash) moveToTrash(item, files.uris) else deleteForever(item, files.uris)
+            }
             .setNegativeButton(getString(R.string.cancel), null)
             .show()
     }
 
-    /** [findMotion] has checked that the video of a Live Photo is really its own. */
-    private fun currentFiles(item: PhotoItem): List<Uri> =
-        if (pageHolders[pager.currentItem]?.clip != null) item.uris else listOf(item.uri)
+    /** API 30+: the system asks, too. */
+    private fun moveToTrash(item: PhotoItem, uris: List<Uri>) {
+        if (Build.VERSION.SDK_INT < 30) return
+        try {
+            val request = MediaStore.createTrashRequest(contentResolver, uris, true)
+            deleting = item.uri
+            @Suppress("DEPRECATION")
+            startIntentSenderForResult(request.intentSender, REQUEST_DELETE_MEDIA, null, 0, 0, 0, null)
+        } catch (_: Exception) {
+            Toast.makeText(this, getString(R.string.delete_failed), Toast.LENGTH_LONG).show()
+        }
+    }
 
     /** The item that the system asks about. */
     private var deleting: Uri? = null
 
-    private fun deleteForever(item: PhotoItem) {
+    private fun deleteForever(item: PhotoItem, uris: List<Uri>) {
         if (Build.VERSION.SDK_INT < 29 && repository.isMediaStoreUri(item.uri) && !canWriteStorage()) {
-            afterPermission = { deleteForever(item) }
+            afterPermission = { deleteForever(item, uris) }
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_WRITE_STORAGE)
             return
         }
         runOnExecutor {
-            val ok = repository.filesOf(listOf(item), setOf(item.uri.toString()))
-                .map { repository.deleteDirect(it) }.all { it }
+            // The photo first; without it, its video stays as well.
+            val ok = uris.all { repository.deleteDirect(it) }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 if (ok) {

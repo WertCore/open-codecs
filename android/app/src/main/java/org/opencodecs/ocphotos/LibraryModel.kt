@@ -292,6 +292,30 @@ private fun contains(data: ByteArray, text: String, limit: Int = Int.MAX_VALUE):
     return false
 }
 
+/** Whether a photo and a video are the two files of one Live Photo. */
+enum class LiveMatch { SAME, DIFFERENT, UNKNOWN }
+
+/** By the identifiers in the files, which are null when they could not be read. */
+fun liveMatch(photoId: String?, videoId: String?): LiveMatch = when {
+    photoId.isNullOrBlank() || videoId.isNullOrBlank() -> LiveMatch.UNKNOWN
+    photoId == videoId -> LiveMatch.SAME
+    else -> LiveMatch.DIFFERENT
+}
+
+/** The files that go when a photo is deleted: the video only if it is certain. */
+fun <T : Any> filesToRemove(photo: T, video: T?, match: LiveMatch): List<T> =
+    if (video != null && match == LiveMatch.SAME) listOf(photo, video) else listOf(photo)
+
+/**
+ * Identifies the folder of a file in the media library, or "" when that cannot be
+ * told.  The name of a folder is not enough: there can be several of the same.
+ */
+fun folderKeyOf(api: Int, volume: String?, path: String?, bucketId: String?): String = when {
+    api >= 29 -> if (volume.isNullOrBlank() || path.isNullOrBlank()) "" else "$volume:$path"
+    bucketId.isNullOrBlank() -> ""
+    else -> "bucket:$bucketId"
+}
+
 /** What says whether a photo and a video are the two files of a Live Photo. */
 class LiveCandidate(val folder: String, val name: String, val durationMs: Long)
 

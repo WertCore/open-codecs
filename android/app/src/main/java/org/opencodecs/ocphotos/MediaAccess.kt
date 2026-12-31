@@ -4,6 +4,8 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.os.ParcelFileDescriptor
+import android.system.Os
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
@@ -26,12 +28,14 @@ object MediaAccess {
         ContentResolver.SCHEME_FILE -> uri.path?.let { path ->
             @Suppress("DEPRECATION")
             val shared = listOf(Environment.getExternalStorageDirectory(), File("/storage"))
-            val own = listOf(context.dataDir) + context.getExternalFilesDirs(null).mapNotNull { it?.parentFile } +
-                context.externalCacheDirs.filterNotNull()
-            isInside(File(path), shared, own)
+            isInside(File(path), shared, privateDirectories(context))
         } ?: false
         else -> false
     }
+
+    private fun privateDirectories(context: Context): List<File> =
+        listOf(context.dataDir) + context.getExternalFilesDirs(null).mapNotNull { it?.parentFile } +
+            context.externalCacheDirs.filterNotNull()
 
     /**
      * Whether [file] is in one of the [allowed] directories and in none of the
@@ -57,6 +61,40 @@ object MediaAccess {
             stream.close()
             throw e
         }
+    }
+
+    /**
+     * Opens [uri] to read it at any place, or returns null when it is not a
+     * regular file but, for example, a pipe.  Throws unless it [isAllowed], does
+     * not lead to a private file of this app, and starts like a picture or video.
+     */
+    fun openDescriptor(context: Context, uri: Uri): ParcelFileDescriptor? {
+        if (!isAllowed(context, uri)) throw IOException("not a file to open")
+        val file = context.contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("cannot read the original")
+        try {
+            if (file.statSize < 0) {
+                file.close()
+                return null
+            }
+            // What another app hands out can be a link to anywhere.
+            val target = Os.readlink("/proc/self/fd/${file.fd}")
+            if (leadsInto(target, privateDirectories(context))) throw IOException("not a file to open")
+            val head = ByteArray(HEAD)
+            val size = Os.pread(file.fileDescriptor, head, 0, HEAD, 0L)
+            if (!looksLikeMedia(head.copyOf(maxOf(size, 0)))) throw IOException("neither a picture nor a video")
+            return file
+        } catch (e: Exception) {
+            file.close()
+            throw e as? IOException ?: IOException(e)
+        }
+    }
+
+    /** Whether the open file [target] is in one of [directories], or cannot be told. */
+    fun leadsInto(target: String, directories: List<File>): Boolean = try {
+        val file = File(target.removeSuffix(" (deleted)"))
+        !file.isAbsolute || directories.any { file.startsWith(it) || file.canonicalFile.startsWith(it.canonicalFile) }
+    } catch (_: IOException) {
+        true
     }
 
     /** [stream] from its start, if it starts like a picture or a video. */
