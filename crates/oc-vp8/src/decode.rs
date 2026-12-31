@@ -4,6 +4,8 @@
 //! reconstruction (section 14), loop filtering (section 15) and
 //! reference-frame management (sections 9.7-9.9).
 
+use std::sync::Arc;
+
 use crate::booldec::{treed_read, treed_read_from, BoolDecoder};
 use crate::error::{Error, Result};
 use crate::header::{
@@ -119,7 +121,7 @@ pub struct DecoderState {
     hs: HeaderState,
     width: usize,
     height: usize,
-    refs: [Option<StoredFrame>; 4],
+    refs: [Option<Arc<StoredFrame>>; 4],
     /// Persistent per-MB segment ids across frames (section 10).
     seg_map: Vec<u8>,
 }
@@ -135,7 +137,7 @@ impl DecoderState {
         }
     }
 
-    fn ref_frame(&self, kind: usize) -> Option<&StoredFrame> {
+    fn ref_frame(&self, kind: usize) -> Option<&Arc<StoredFrame>> {
         match kind {
             REF_LAST => self.refs[REF_LAST].as_ref(),
             REF_GOLDEN => self.refs[REF_GOLDEN].as_ref(),
@@ -247,6 +249,8 @@ impl DecoderState {
         self.apply_loop_filter(&mut frame, &header, &infos);
 
         restore_entropy_if_needed(&mut self.hs);
+
+        let frame = Arc::new(frame);
 
         // Reference-frame updates (dixie.c order: copies, then refreshes).
         let reference = self.hs.reference.clone();
