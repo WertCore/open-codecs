@@ -70,6 +70,9 @@ class ThumbLoader(
     /** Keys with a queued/running decode. */
     private val inFlight = HashSet<String>()
 
+    /** Invoked on the UI thread when decoded thumbnails are attached. */
+    var onPublished: (() -> Unit)? = null
+
     /** Views waiting for each key (weak: recycled cells may be gone). */
     private val waiters = HashMap<String, MutableSet<WeakReference<ImageView>>>()
 
@@ -130,6 +133,7 @@ class ThumbLoader(
             view.animate().alpha(1f).setDuration(160)
                 .setInterpolator(Ui.ease()).start()
         }
+        if (targets.isNotEmpty()) onPublished?.invoke()
     }
 
     private inner class ThumbTask(

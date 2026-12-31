@@ -60,6 +60,12 @@ class GalleryActivity : Activity() {
     private lateinit var titleBack: FrameLayout
     private lateinit var titleBar: LinearLayout
     private lateinit var headerWrapper: LinearLayout
+    private lateinit var blurView: BackdropBlurView
+    private lateinit var tabBlurView: BackdropBlurView
+    private val blurRefresh = Runnable {
+        if (::blurView.isInitialized) blurView.markDirty()
+        if (::tabBlurView.isInitialized) tabBlurView.markDirty()
+    }
     private lateinit var selectButton: TextView
     private lateinit var menuButton: LinearLayout
     private lateinit var segmentRow: LinearLayout
@@ -212,6 +218,11 @@ class GalleryActivity : Activity() {
         super.onCreate(savedInstanceState)
         repository = PhotoRepository(applicationContext)
         thumbLoader = ThumbLoader(applicationContext, native)
+        // Re-blur the header once freshly decoded thumbnails finish fading in.
+        thumbLoader.onPublished = {
+            mainHandler.removeCallbacks(blurRefresh)
+            mainHandler.postDelayed(blurRefresh, 200L)
+        }
         cols = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 5 else 3
         buildUi()
         reloadItems()
@@ -456,14 +467,42 @@ class GalleryActivity : Activity() {
         emptyView.addView(grantButton)
         emptyView.addView(emptyOpen)
         contentFrame.addView(emptyView)
+        blurView = BackdropBlurView(this).apply {
+            source = listView
+            fillColor = Ui.background(this@GalleryActivity)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, Gravity.TOP,
+            )
+        }
         contentHost.addView(contentFrame)
+        contentHost.addView(blurView)
         contentHost.addView(headerWrapper)
+        listView.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+            override fun onScrollStateChanged(view: android.widget.AbsListView?, scrollState: Int) {
+                blurRefresh.run()
+            }
+
+            override fun onScroll(
+                view: android.widget.AbsListView?,
+                firstVisibleItem: Int,
+                visibleItemCount: Int,
+                totalItemCount: Int,
+            ) {
+                blurRefresh.run()
+            }
+        })
         // Keep the first row below the header while letting scrolled rows
-        // draw beneath the translucent header (clipToPadding is false).
+        // draw beneath the frosted header (clipToPadding is false).
         headerWrapper.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             val top = headerWrapper.height
             if (listView.paddingTop != top) {
                 listView.setPadding(0, top, 0, listBottomPad)
+            }
+            val lp = blurView.layoutParams
+            if (lp.height != top) {
+                lp.height = top
+                blurView.layoutParams = lp
+                blurView.markDirty()
             }
         }
         root.addView(contentHost)
@@ -498,19 +537,51 @@ class GalleryActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             background = Ui.glass(this@GalleryActivity, 26f)
             setPadding(dp(6), dp(4), dp(6), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
         }
         tabLibrary = tabButton(R.string.tab_library, Glyphs.LIBRARY) { switchTab(Tab.LIBRARY) }
         tabCollections = tabButton(R.string.tab_collections, Glyphs.COLLECTIONS) { switchTab(Tab.COLLECTIONS) }
         tabBar.addView(tabLibrary)
         tabBar.addView(tabCollections)
-        // iOS 27: the tab bar floats above the content as a glass capsule.
+        // iOS 27: the tab bar floats above the content as a blurred glass capsule.
+        val tabHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        tabBlurView = BackdropBlurView(this).apply {
+            source = listView
+            fillColor = Ui.background(this@GalleryActivity)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0,
+            )
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(26).toFloat())
+                }
+            }
+            clipToOutline = true
+        }
+        tabBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val h = tabBar.height
+            val lp = tabBlurView.layoutParams
+            if (lp.height != h) {
+                lp.height = h
+                tabBlurView.layoutParams = lp
+                tabBlurView.markDirty()
+            }
+        }
+        tabHost.addView(tabBlurView)
+        tabHost.addView(tabBar)
         tabWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(4), dp(16), dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
             )
-            addView(tabBar, LinearLayout.LayoutParams(
+            addView(tabHost, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
         }
@@ -1019,6 +1090,10 @@ class GalleryActivity : Activity() {
         (listView.adapter as? RowAdapter)?.notifyDataSetChanged()
         updateChrome()
         updateEmptyState()
+        if (::blurView.isInitialized) {
+            mainHandler.removeCallbacks(blurRefresh)
+            mainHandler.post(blurRefresh)
+        }
     }
 
     /** Search text changes debounce; plain rebuilds (segment taps) are immediate. */

@@ -45,9 +45,11 @@ plumbing.)
   thumbnails, month section headers, **pinch to change column
   density** (2–6), and a Years / Months / All Photos segmented
   control (year tiles → month tiles → filtered grid) under a
-  translucent glass header: the grid scrolls beneath the title,
-  actions and segment bar. Empty state with the photo-access
-  rationale and grant button when needed.
+  frosted-glass header with a real blurred backdrop (both Library and
+  Collections): the grid scrolls beneath the title, actions and segment
+  bar, and the floating tab capsule blurs the grid behind it too.
+  Empty state with the photo-access rationale and grant button when
+  needed.
 - **Photo sources**: MediaStore (`READ_MEDIA_IMAGES` on API 33+,
   `READ_EXTERNAL_STORAGE` up to API 32, requested at runtime;
   Pictures/DCIM/Download buckets included), SAF folder/file imports
