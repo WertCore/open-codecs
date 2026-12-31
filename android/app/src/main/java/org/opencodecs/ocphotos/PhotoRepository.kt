@@ -5,6 +5,7 @@ import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -12,6 +13,7 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 
 /** One photo in the library, from MediaStore or from an SAF/import URI. */
 data class PhotoItem(
@@ -29,6 +31,8 @@ data class PhotoItem(
     val relativePath: String = "",
     /** Video length in ms (0 when unknown, e.g. an unindexed file). */
     val durationMs: Long = 0,
+    /** When the system removes a trashed item for good, 0 for others. */
+    val expiresMs: Long = 0,
 ) {
     val isHeicFamily: Boolean get() = ImageDecoder.isHeicMime(mime, name)
 
@@ -43,16 +47,21 @@ data class PhotoItem(
         get() = (mime.substringAfter('/', "").uppercase(Locale.US).ifBlank { "?" })
 }
 
-private fun dateFormat(pattern: String): SimpleDateFormat =
-    SimpleDateFormat(pattern, Locale.getDefault())
+/**
+ * Making a formatter takes much longer than using it.  They must not be shared
+ * between threads, and follow the language and time zone of the device.
+ */
+private val dateFormats = ThreadLocal.withInitial { HashMap<String, SimpleDateFormat>() }
 
-fun monthKeyOf(dateMs: Long): String = dateFormat("yyyy-MM").format(dateMs)
+private fun dateFormat(pattern: String): SimpleDateFormat {
+    val locale = Locale.getDefault()
+    val zone = TimeZone.getDefault()
+    return dateFormats.get()!!.getOrPut("$pattern|${locale.toLanguageTag()}|${zone.id}") {
+        SimpleDateFormat(pattern, locale)
+    }
+}
 
 fun monthLabelOf(dateMs: Long): String = dateFormat("MMMM yyyy").format(dateMs)
-
-fun yearLabelOf(dateMs: Long): String = dateFormat("yyyy").format(dateMs)
-
-fun dayLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d").format(dateMs)
 
 fun fullDateLabelOf(dateMs: Long): String = dateFormat("EEEE, MMMM d, yyyy, h:mm a").format(dateMs)
 
@@ -103,6 +112,11 @@ class PhotoRepository(private val context: Context) {
         prefs.edit().putString(KEY_FAVORITES, set.joinToString("\n")).apply()
     }
 
+    fun addFavorites(uris: Collection<String>) {
+        val set = favoriteUris() + uris
+        prefs.edit().putString(KEY_FAVORITES, set.joinToString("\n")).apply()
+    }
+
     // ---------------- Recents / imports ----------------
 
     fun recentUris(): List<Uri> {
@@ -128,6 +142,14 @@ class PhotoRepository(private val context: Context) {
         recentsCache = trimmed.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
     }
 
+    /** Forgets imports that are gone. */
+    private fun dropRecents(gone: Set<Uri>) {
+        if (gone.isEmpty()) return
+        val left = recentUris().filter { it !in gone }
+        prefs.edit().putString(KEY_RECENTS, left.joinToString("\n")).apply()
+        recentsCache = left
+    }
+
     fun takePersistable(uri: Uri) {
         try {
             context.contentResolver.takePersistableUriPermission(
@@ -148,8 +170,11 @@ class PhotoRepository(private val context: Context) {
      * never indexed (host-share copies, sideloaded files) are merged in
      * too when the permission allows reading shared storage: a photo on
      * disk must never be invisible just because no scan ran.
+     *
+     * Walking the storage takes much longer than the query, so [indexed] gets
+     * the items without that walk first.
      */
-    fun loadItems(mediaPermissionGranted: Boolean): List<PhotoItem> {
+    fun loadItems(mediaPermissionGranted: Boolean, indexed: (List<PhotoItem>) -> Unit = {}): List<PhotoItem> {
         val byUri = LinkedHashMap<String, PhotoItem>()
         // A file can be reached both through MediaStore and as a plain
         // file; keep one entry per real file by name+size.
@@ -159,20 +184,52 @@ class PhotoRepository(private val context: Context) {
             known.add(dedupeKey(item.name, item.sizeBytes))
         }
         if (mediaPermissionGranted) {
-            queryMediaStore()?.forEach { merge(it) }
+            queryMediaStore().forEach { merge(it) }
         }
+        val gone = HashSet<Uri>()
         for (uri in recentUris()) {
-            if (uri.toString() !in byUri) {
-                resolveUri(uri)?.let { merge(it) }
+            if (uri.toString() in byUri) continue
+            // Without the permission, MediaStore does not say what is there.
+            if (mediaPermissionGranted && isDeletedRow(uri)) {
+                gone.add(uri)
+                continue
             }
+            resolveUri(uri)?.let { merge(it) }
         }
+        dropRecents(gone)
         if (mediaPermissionGranted) {
+            indexed(newestFirst(byUri.values))
             for (item in scanExternalImages()) {
                 if (dedupeKey(item.name, item.sizeBytes) in known) continue
                 merge(item)
             }
         }
-        return byUri.values.sortedByDescending { it.dateMs }
+        return newestFirst(byUri.values)
+    }
+
+    private fun newestFirst(items: Collection<PhotoItem>): List<PhotoItem> =
+        items.sortedByDescending { it.dateMs }
+
+    /** What the user deleted and the system still keeps, API 30+. */
+    fun loadTrashed(mediaPermissionGranted: Boolean): List<PhotoItem> {
+        if (Build.VERSION.SDK_INT < 30 || !mediaPermissionGranted) return emptyList()
+        val arguments = Bundle().apply {
+            putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
+        }
+        val items = ArrayList<PhotoItem>()
+        for ((collection, projection) in listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI to mediaProjection(),
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI to videoProjection(),
+        )) {
+            runCatching {
+                context.contentResolver.query(
+                    collection, projection + MediaStore.MediaColumns.DATE_EXPIRES, arguments, null,
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) rowToItem(cursor, collection)?.let { items.add(it) }
+                }
+            }
+        }
+        return newestFirst(items)
     }
 
     private fun dedupeKey(name: String, size: Long): String = "$name\u0000$size"
@@ -232,6 +289,7 @@ class PhotoRepository(private val context: Context) {
         if (isMediaStoreUri(uri)) {
             queryMediaStoreItem(uri)?.let { return it }
         }
+        if (uri.scheme == "file" && uri.path?.let { File(it).isFile } != true) return null
         val name = queryOpenable(uri, OpenableColumns.DISPLAY_NAME)
             ?: uri.lastPathSegment ?: uri.toString()
         val size = queryOpenableLong(uri, OpenableColumns.SIZE)
@@ -247,8 +305,7 @@ class PhotoRepository(private val context: Context) {
     }
 
     fun isMediaStoreUri(uri: Uri): Boolean {
-        val auth = uri.authority ?: return false
-        return auth.contains("media", ignoreCase = true) || uri.path?.contains("/media/") == true
+        return uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY
     }
 
     private fun mediaProjection(): Array<String> {
@@ -293,7 +350,7 @@ class PhotoRepository(private val context: Context) {
         return if (clauses.isEmpty()) null else clauses.joinToString(" AND ")
     }
 
-    private fun queryMediaStore(): List<PhotoItem>? {
+    private fun queryMediaStore(): List<PhotoItem> {
         val items = mutableListOf<PhotoItem>()
         runCatching {
             context.contentResolver.query(
@@ -322,13 +379,19 @@ class PhotoRepository(private val context: Context) {
         return items
     }
 
+    /** True only when MediaStore answered, and has no such row. */
+    private fun isDeletedRow(uri: Uri): Boolean = isMediaStoreUri(uri) && runCatching {
+        context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)
+            ?.use { it.count == 0 }
+    }.getOrNull() == true
+
     private fun queryMediaStoreItem(uri: Uri): PhotoItem? {
         var result: PhotoItem? = null
         val collection = if (isVideoUri(uri)) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         runCatching {
             context.contentResolver.query(uri, mediaProjection(), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) result = rowToItem(cursor, collection)
+                if (cursor.moveToFirst()) result = rowToItem(cursor, collection)?.copy(uri = uri)
             }
         }
         return result
@@ -359,6 +422,7 @@ class PhotoRepository(private val context: Context) {
         val pathIdx = idx(MediaStore.Images.Media.RELATIVE_PATH)
         // DURATION only exists in the video projection; images have no such column.
         val durationIdx = idx(MediaStore.Video.Media.DURATION)
+        val expiresIdx = if (Build.VERSION.SDK_INT >= 30) idx(MediaStore.MediaColumns.DATE_EXPIRES) else -1
         val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
         val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: itemUri.lastPathSegment ?: "" else ""
         return PhotoItem(
@@ -373,6 +437,7 @@ class PhotoRepository(private val context: Context) {
             fromMediaStore = true,
             relativePath = if (pathIdx >= 0) cursor.getString(pathIdx) ?: "" else "",
             durationMs = if (durationIdx >= 0 && !cursor.isNull(durationIdx)) cursor.getLong(durationIdx) else 0L,
+            expiresMs = if (expiresIdx >= 0) cursor.getLong(expiresIdx) * 1000L else 0L,
         )
     }
 

@@ -85,15 +85,16 @@ class ShareSheet(
 
     private val allItems: List<PhotoItem> = items.distinctBy { keyOf(it) }
     private val selected = LinkedHashSet<String>().apply {
-        addAll(selectedKeys.filter { key -> allItems.any { keyOf(it) == key } })
+        allItems.mapNotNullTo(this) { item -> keyOf(item).takeIf { it in selectedKeys } }
         if (isEmpty()) allItems.firstOrNull()?.let { add(keyOf(it)) }
     }
 
-    private var format = PhotoFormat.JPEG
+    /** From the library files go out as they are, unless another format is chosen. */
+    private var format = if (currentBitmap != null) PhotoFormat.JPEG else PhotoFormat.ORIGINAL
     private var quality = 85
     private var optionsOpen = false
     private var preparing = false
-    private var closed = false
+    @Volatile private var closed = false
 
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "share-sheet").apply { isDaemon = true }
@@ -311,6 +312,7 @@ class ShareSheet(
                 setOnClickListener {
                     format = fmt
                     updateOptions()
+                    updateHeader()
                 }
                 Ui.pressFeedback(this)
             }
@@ -372,7 +374,9 @@ class ShareSheet(
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(16), dp(4), dp(10), dp(10))
         }
-        for (item in allItems) {
+        // A view for each of thousands of photos would take forever; the title
+        // says how many are selected.
+        for (item in allItems.take(MAX_CARDS)) {
             val card = PreviewCard(item)
             cards.add(card)
             previewRow.addView(card.root)
@@ -555,7 +559,7 @@ class ShareSheet(
                 }
                 check.visibility = View.GONE
             }
-            root.contentDescription = item.name + if (selected) ", selected" else ""
+            root.contentDescription = item.name
             root.isSelected = selected
         }
     }
@@ -574,6 +578,7 @@ class ShareSheet(
         updateApps()
         updateActions()
         ensureDurations()
+        checkLocations()
     }
 
     /** Duration of a video item, using the lazily resolved value when known. */
@@ -638,12 +643,42 @@ class ShareSheet(
             val totalMs = chosen.sumOf { durationOf(it) }
             val parts = ArrayList<String>(2)
             if (totalMs > 0) parts.add(durationLabelOf(totalMs))
-            parts.add(str(R.string.share_location_included))
+            if (chosen.any { keyOf(it) in located && !isConverted(it) }) {
+                parts.add(str(R.string.share_location_included))
+            }
             headerSubtitle.text = parts.joinToString("  ·  ")
             val primary = chosen.first()
             if (headerThumb.tag != keyOf(primary)) {
                 headerThumb.tag = keyOf(primary)
                 thumbLoader.into(headerThumb, primary, 128)
+            }
+        }
+    }
+
+    /** Selected files whose location the recipient would see. */
+    private val located = HashSet<String>()
+    private val locationChecked = HashSet<String>()
+
+    /** A picture that is encoded anew has no metadata, and so no location. */
+    private fun isConverted(item: PhotoItem): Boolean = !item.isVideo && format != PhotoFormat.ORIGINAL
+
+    /**
+     * Looks for a location in the selected photos, the way the recipient would:
+     * where Android removes it from what the app reads, it is not in the copy.
+     */
+    private fun checkLocations() {
+        val unknown = selectedItems().filter { !it.isVideo && locationChecked.add(keyOf(it)) }.take(MAX_CARDS)
+        if (unknown.isEmpty() || closed) return
+        val appContext = activity.applicationContext
+        runCatching {
+            executor.execute {
+                val found = unknown.filter { !closed && ImageDecoder.readLocation(appContext, it.uri) != null }
+                if (found.isEmpty()) return@execute
+                activity.runOnUiThread {
+                    if (closed) return@runOnUiThread
+                    found.mapTo(located) { keyOf(it) }
+                    updateHeader()
+                }
             }
         }
     }
@@ -925,8 +960,9 @@ class ShareSheet(
 
     /**
      * Prepares one selected item into `cache/shared/share-<ts>-<i>.<ext>`.
-     * The viewer's current photo is encoded with `oc-image` according to
-     * the chosen format; everything else is copied byte-for-byte.
+     * Photos are encoded with `oc-image` when JPEG or PNG is chosen; the
+     * viewer's current one is decoded already.  Videos, and photos as
+     * "Original", are copied byte for byte.
      */
     private fun prepareFile(item: PhotoItem, index: Int, dir: File, ts: Long): File? {
         val currentKey = currentItem?.let { keyOf(it) }
@@ -942,7 +978,14 @@ class ShareSheet(
                 }
             }
         }
-        return copyOriginal(item, dir, ts, index)
+        if (!isConverted(item)) return copyOriginal(item, dir, ts, index)
+        val decoded = ImageDecoder.decodeFull(activity, item.uri, item.mime, HeicNative()).bitmap
+        try {
+            val jpeg = format == PhotoFormat.JPEG
+            return writeEncoded(decoded, dir, ts, index, if (jpeg) "jpg" else "png", jpeg, quality)
+        } finally {
+            decoded.recycle()
+        }
     }
 
     private fun writeEncoded(
@@ -1155,6 +1198,7 @@ class ShareSheet(
 
     companion object {
         private const val MAX_APP_TILES = 12
+        private const val MAX_CARDS = 60
 
         private fun keyOf(item: PhotoItem): String = item.uri.toString()
     }

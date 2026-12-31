@@ -1,7 +1,6 @@
 package org.opencodecs.ocphotos
 
-import java.net.URLDecoder
-import java.net.URLEncoder
+import android.net.Uri
 
 /**
  * Process-wide handoff of the viewer's swipe queue.  Passing every URI
@@ -20,6 +19,11 @@ object PhotoQueue {
         stamp = System.nanoTime()
         return stamp
     }
+
+    /** What the viewer shows, for the grid to scroll to when it comes back. */
+    var lastShown: Uri? = null
+
+    fun takeLastShown(): Uri? = lastShown.also { lastShown = null }
 
     fun take(stamp: Long): List<PhotoItem>? = if (stamp == this.stamp && items.isNotEmpty()) items else null
 }

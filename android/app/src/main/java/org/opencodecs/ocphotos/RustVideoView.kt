@@ -45,9 +45,13 @@ class RustVideoView(context: Context) : FrameLayout(context) {
     /** Play/pause state changed (user tap, end of stream, error). */
     var onPlayStateChanged: ((Boolean) -> Unit)? = null
 
+    /** The screen stays on while a video plays. */
     @Volatile
     var isPlaying: Boolean = false
-        private set
+        private set(value) {
+            field = value
+            keepScreenOn = value
+        }
 
     private val surfaceView = AspectSurfaceView(context)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -107,7 +111,9 @@ class RustVideoView(context: Context) : FrameLayout(context) {
             }
             synchronized(stateLock) {
                 if (!released && session == h) {
-                    mainHandler.postDelayed(this, POLL_MS)
+                    // A paused video only has news after a command.
+                    val busy = isPlaying || seeking
+                    mainHandler.postDelayed(this, if (busy) POLL_MS else IDLE_POLL_MS)
                 }
             }
         }
@@ -282,6 +288,7 @@ class RustVideoView(context: Context) : FrameLayout(context) {
                     try {
                         n.nativePlay(h)
                         isPlaying = true
+                        pollSoon()
                         updatePlayGlyph()
                     } catch (e: Exception) {
                         onError?.invoke(e.message ?: e.javaClass.simpleName)
@@ -295,6 +302,32 @@ class RustVideoView(context: Context) : FrameLayout(context) {
         if (isPlaying) pause() else resume()
     }
 
+    /** Looks for news now, and not only when the next look is due. */
+    private fun pollSoon() {
+        mainHandler.removeCallbacks(pollRunnable)
+        mainHandler.postDelayed(pollRunnable, POLL_MS)
+    }
+
+    private var resumeAfterScrub = false
+
+    /**
+     * The user takes the playhead: the video stops, and shows the picture at
+     * each [seekTo] until [endScrub].  When they come faster than pictures can
+     * be decoded, the player skips to the last one.
+     */
+    fun beginScrub() {
+        resumeAfterScrub = isPlaying
+        pause()
+        seeking = true
+    }
+
+    fun endScrub(ptsNs: Long) {
+        seekTo(ptsNs)
+        seeking = false
+        if (resumeAfterScrub) resume()
+        resumeAfterScrub = false
+    }
+
     /** Seeks the native player; safe to call from the UI thread. */
     fun seekTo(ptsNs: Long) {
         val target = max(0L, ptsNs)
@@ -304,6 +337,7 @@ class RustVideoView(context: Context) : FrameLayout(context) {
             if (h == 0L || n == null || released) return
             try {
                 n.nativeSeek(h, target)
+                pollSoon()
             } catch (_: Exception) {
                 // Session already gone.
             }
@@ -321,6 +355,7 @@ class RustVideoView(context: Context) : FrameLayout(context) {
             val n = native
             if (h == 0L || n == null || released) return false
             return try {
+                pollSoon()
                 n.nativeSetRender(h, config)
             } catch (e: Exception) {
                 onError?.invoke(e.message ?: e.javaClass.simpleName)
@@ -441,5 +476,6 @@ class RustVideoView(context: Context) : FrameLayout(context) {
 
     companion object {
         private const val POLL_MS = 33L
+        private const val IDLE_POLL_MS = 250L
     }
 }

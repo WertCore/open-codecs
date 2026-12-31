@@ -68,6 +68,7 @@ class ImageNative {
         bitmap.copyPixelsFromBuffer(
             ByteBuffer.wrap(packed, HeicNative.HEADER_SIZE, packed.size - HeicNative.HEADER_SIZE),
         )
+        bitmap.setHasAlpha(hasAlpha)
         return NativeImage(bitmap, originalWidth, originalHeight, hasAlpha, downscaled)
     }
 

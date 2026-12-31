@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -52,236 +53,6 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Hand-rolled swipe pager (no ViewPager/AndroidX): keeps the
- * current page and its immediate neighbours attached, drags them
- * horizontally when the current photo is zoomed out, and supports
- * iPhone-Photos-style swipe-down-to-dismiss (current page follows
- * the finger down, scales slightly, background fades).  Once the
- * current photo is zoomed in, horizontal/vertical drags go to the
- * photo (pan) instead of the pager.
- */
-class PagerLayout(context: Context) : FrameLayout(context) {
-
-    var pageCount: Int = 0
-    var currentItem: Int = 0
-    var createPage: ((Int) -> View)? = null
-    var destroyPage: ((Int, View) -> Unit)? = null
-    var isCurrentZoomed: (() -> Boolean)? = null
-    var onPageSelected: ((Int) -> Unit)? = null
-    var onDismissGesture: (() -> Unit)? = null
-    var onDismissProgress: ((Float) -> Unit)? = null
-
-    private val pages = mutableMapOf<Int, View>()
-    private var dragX = 0f
-    private var dismissY = 0f
-    private var downX = 0f
-    private var downY = 0f
-    private var mode = MODE_NONE
-    private var animator: android.animation.ValueAnimator? = null
-    private val touchSlop: Float =
-        ViewConfiguration.get(context).scaledTouchSlop.toFloat()
-
-    fun jumpTo(position: Int) {
-        if (pageCount <= 0) return
-        currentItem = position.coerceIn(0, pageCount - 1)
-        dragX = 0f
-        dismissY = 0f
-        animator?.cancel()
-        ensurePages()
-        requestLayout()
-        onPageSelected?.invoke(currentItem)
-    }
-
-    fun ensurePages() {
-        if (pageCount <= 0) {
-            clearPages()
-            return
-        }
-        currentItem = currentItem.coerceIn(0, pageCount - 1)
-        val wanted = (currentItem - 1..currentItem + 1).filter { it in 0 until pageCount }.toSet()
-        pages.keys.toList().filter { it !in wanted }.forEach { pos ->
-            val view = pages.remove(pos) ?: return@forEach
-            destroyPage?.invoke(pos, view)
-            removeView(view)
-        }
-        for (pos in wanted) {
-            if (pos in pages) continue
-            val view = createPage?.invoke(pos) ?: continue
-            pages[pos] = view
-            addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        }
-    }
-
-    /**
-     * Tears down every attached page and its holder (used after a delete,
-     * when every position shifts).  The caller then sets [pageCount] and
-     * calls [ensurePages] to rebuild from scratch.
-     */
-    fun clearPages() {
-        animator?.cancel()
-        dragX = 0f
-        dismissY = 0f
-        for (pos in pages.keys.toList()) {
-            val view = pages.remove(pos) ?: continue
-            destroyPage?.invoke(pos, view)
-            removeView(view)
-        }
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) ensurePages()
-    }
-
-    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        val w = width
-        val h = height
-        if (w == 0 || h == 0) return
-        for ((pos, view) in pages) {
-            val x = ((pos - currentItem) * w + dragX).toInt()
-            val y = if (pos == currentItem) dismissY.toInt() else 0
-            view.layout(x, y, x + w, y + h)
-            view.alpha = if (pos == currentItem) 1f else (1f - abs(dragX) / w * 0.5f).coerceIn(0.5f, 1f)
-            if (pos == currentItem) {
-                val scale = 1f - (if (h > 0) dismissY / h * 0.25f else 0f).coerceIn(0f, 0.3f)
-                view.scaleX = scale
-                view.scaleY = scale
-            } else {
-                view.scaleX = 1f
-                view.scaleY = 1f
-            }
-        }
-    }
-
-    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = ev.x; downY = ev.y; mode = MODE_NONE
-                animator?.cancel()
-                return false
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                mode = MODE_NONE
-                return false
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (ev.pointerCount > 1) return false
-                if (mode != MODE_NONE) return true
-                if (isCurrentZoomed?.invoke() == true) return false
-                val dx = ev.x - downX
-                val dy = ev.y - downY
-                if (abs(dx) > touchSlop && abs(dx) > 1.4f * abs(dy)) {
-                    mode = MODE_PAGER
-                    return true
-                }
-                if (dy > touchSlop && dy > 1.4f * abs(dx)) {
-                    mode = MODE_DISMISS
-                    return true
-                }
-                return false
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> mode = MODE_NONE
-        }
-        return false
-    }
-
-    override fun onTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_MOVE -> {
-                val dx = ev.x - downX
-                val dy = ev.y - downY
-                when (mode) {
-                    MODE_PAGER -> {
-                        var d = dx
-                        if ((currentItem == 0 && d > 0) || (currentItem == pageCount - 1 && d < 0)) d *= 0.35f
-                        dragX = d
-                        requestLayout()
-                    }
-                    MODE_DISMISS -> {
-                        dismissY = max(0f, dy)
-                        onDismissProgress?.invoke(if (height > 0) dismissY / height else 0f)
-                        requestLayout()
-                    }
-                    else -> return false
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                settle()
-                return mode != MODE_NONE
-            }
-            else -> return mode != MODE_NONE
-        }
-    }
-
-    private fun settle() {
-        val settleMode = mode
-        mode = MODE_NONE
-        animator?.cancel()
-        if (settleMode == MODE_PAGER) {
-            val w = width.toFloat()
-            val targetPos = when {
-                dragX < -w * 0.22f && currentItem < pageCount - 1 -> currentItem + 1
-                dragX > w * 0.22f && currentItem > 0 -> currentItem - 1
-                else -> currentItem
-            }
-            val targetDrag = when (targetPos) {
-                currentItem + 1 -> -w
-                currentItem - 1 -> w
-                else -> 0f
-            }
-            val from = dragX
-            animator = android.animation.ValueAnimator.ofFloat(from, targetDrag).apply {
-                duration = 200
-                interpolator = android.view.animation.DecelerateInterpolator()
-                addUpdateListener { dragX = it.animatedValue as Float; requestLayout() }
-                addListener(object : android.animation.AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: android.animation.Animator) {
-                        if (targetPos != currentItem) {
-                            currentItem = targetPos
-                            dragX = 0f
-                            ensurePages()
-                            requestLayout()
-                            onPageSelected?.invoke(currentItem)
-                        } else {
-                            dragX = 0f
-                            requestLayout()
-                        }
-                    }
-                })
-                start()
-            }
-        } else if (settleMode == MODE_DISMISS) {
-            val shouldDismiss = dismissY > height * 0.28f
-            val target = if (shouldDismiss) height.toFloat() else 0f
-            val from = dismissY
-            animator = android.animation.ValueAnimator.ofFloat(from, target).apply {
-                duration = 200
-                interpolator = android.view.animation.DecelerateInterpolator()
-                addUpdateListener {
-                    dismissY = it.animatedValue as Float
-                    onDismissProgress?.invoke(if (height > 0) dismissY / height else 0f)
-                    requestLayout()
-                }
-                addListener(object : android.animation.AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: android.animation.Animator) {
-                        if (shouldDismiss) onDismissGesture?.invoke()
-                        else onDismissProgress?.invoke(0f)
-                    }
-                })
-                start()
-            }
-        }
-    }
-
-    private companion object {
-        const val MODE_NONE = 0
-        const val MODE_PAGER = 1
-        const val MODE_DISMISS = 2
-    }
-}
-
-/**
  * Full-screen photo viewer (iPhone Photos-style chrome): swipe
  * pager between library photos, pinch/pan/double-tap zoom on the
  * current photo, tap toggles the chrome, swipe-down dismisses.
@@ -295,6 +66,10 @@ class ViewerActivity : Activity() {
     private val native = HeicNative()
     private val playbackNative = PlaybackNative()
     private val executor = Executors.newSingleThreadExecutor()
+    /** Reads metadata, which should not make pictures wait. */
+    private val infoExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "photo-info").apply { isDaemon = true }
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var repository: PhotoRepository
     private lateinit var thumbLoader: ThumbLoader
@@ -310,11 +85,7 @@ class ViewerActivity : Activity() {
     private lateinit var videoPlayGlyph: GlyphView
     private lateinit var videoSeekBar: IosScrubberView
     private lateinit var videoTime: TextView
-    private lateinit var strip: HorizontalScrollView
-    private lateinit var stripRow: LinearLayout
-    private var stripLeadingDots: LinearLayout? = null
-    private var stripTrailingDots: LinearLayout? = null
-    private val stripThumbs = mutableListOf<FrameLayout>()
+    private lateinit var strip: FilmstripView
     /** Page whose video the bottom scrubber currently drives, or -1. */
     private var videoControlPage = -1
     /** True while the user is dragging the scrubber. */
@@ -327,7 +98,7 @@ class ViewerActivity : Activity() {
     private lateinit var favoriteButton: FrameLayout
     private lateinit var editButton: FrameLayout
     /** URI the top bar's location line currently belongs to. */
-    private var lastLocationKey: String? = null
+    @Volatile private var lastLocationKey: String? = null
 
     // iPhone-style edit session state.
     @Volatile private var editGeneration = 0
@@ -373,9 +144,15 @@ class ViewerActivity : Activity() {
     private class PageHolder(
         val root: FrameLayout,
         val zoom: ZoomableImageView,
+        /** Null for a photo. */
+        val video: RustVideoView?,
         val progress: ProgressBar,
         val error: TextView,
-    )
+    ) {
+        /** Set when the page is torn down, so that queued work for it is skipped. */
+        @Volatile
+        var gone = false
+    }
 
     private val pageHolders = mutableMapOf<Int, PageHolder>()
     private val pageBitmaps = mutableMapOf<Int, Bitmap>()
@@ -383,6 +160,8 @@ class ViewerActivity : Activity() {
     private val fullLoaded = mutableSetOf<Int>()
     private val loading = mutableSetOf<Int>()
     private val protectedBitmaps = mutableSetOf<Bitmap>()
+    /** Pages whose edited picture is not in a file yet. */
+    private val unsaved = mutableSetOf<Int>()
 
     private val items = mutableListOf<PhotoItem>()
     private var chromeVisible = true
@@ -391,27 +170,52 @@ class ViewerActivity : Activity() {
     private var generation = 0
 
     private var slideshowOn = false
+    private var slideShownMs = 0L
     private val slideshowRunnable = object : Runnable {
         override fun run() {
             if (!slideshowOn || items.size < 2) return
+            // A video is shown to its end, but no longer than half a minute.
+            val playing = currentRustVideo()?.takeIf { it.isPlaying }
+            slideShownMs += SLIDE_MS
+            if (playing != null && slideShownMs < minOf(playing.durationNs() / 1_000_000L, 30_000L)) {
+                mainHandler.postDelayed(this, SLIDE_MS)
+                return
+            }
+            slideShownMs = 0L
             pager.jumpTo((pager.currentItem + 1) % items.size)
-            mainHandler.postDelayed(this, 3000L)
+            mainHandler.postDelayed(this, SLIDE_MS)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         repository = PhotoRepository(applicationContext)
-        thumbLoader = ThumbLoader(applicationContext, native)
+        thumbLoader = ThumbLoader.get(this)
         buildUi()
         val uris = intent?.getStringArrayListExtra(EXTRA_URIS)
         val stamp = intent?.getLongExtra(EXTRA_QUEUE_STAMP, 0L) ?: 0L
-        val index = intent?.getIntExtra(EXTRA_INDEX, 0) ?: 0
+        var index = intent?.getIntExtra(EXTRA_INDEX, 0) ?: 0
+        // Recreated: go on with the photo that was shown.
+        savedInstanceState?.getString(STATE_URI)?.let { shown ->
+            val queue = PhotoQueue.take(stamp)
+            val at = queue?.indexOfFirst { it.uri.toString() == shown } ?: -1
+            if (at >= 0) {
+                index = at
+            } else if (uris.isNullOrEmpty()) {
+                startWithUris(listOf(shown), 0)
+                return
+            }
+        }
         when {
             !uris.isNullOrEmpty() -> startWithUris(uris, index)
             stamp != 0L -> startWithQueue(stamp, index)
             else -> handleIntent(intent)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        currentItem()?.let { outState.putString(STATE_URI, it.uri.toString()) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -458,24 +262,32 @@ class ViewerActivity : Activity() {
         editPreviewBitmap = null
         editFinalBitmap?.let { if (it !== editSource && it !== editPreviewBase) it.recycle() }
         editFinalBitmap = null
-        editPreviewBase?.let { if (it !== editSource) it.recycle() }
+        // As with the source, a preview may be rendered from it right now.
         editPreviewBase = null
-        editSource?.let { protectedBitmaps.remove(it) }
+        // The executor may still render from the source; it is left to the
+        // garbage collector then.
         editSource = null
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
         pageBitmaps.clear()
         for (holder in pageHolders.values) {
-            holder.root.findViewWithTag<RustVideoView>("rustVideo")?.release()
+            holder.gone = true
+            holder.zoom.setPhoto(null)
+            holder.video?.release()
         }
         pageHolders.clear()
+        mainHandler.removeCallbacksAndMessages(null)
+        // What is being decoded or saved is finished, and nothing more begun.
+        executor.shutdown()
+        infoExecutor.shutdownNow()
         super.onDestroy()
     }
 
     override fun onPause() {
+        stopSlideshow()
         // Rust video pages pause with the activity; onResume picks
         // back up only pages the lifecycle itself paused.
         for (holder in pageHolders.values) {
-            holder.root.findViewWithTag<RustVideoView>("rustVideo")?.pauseForLifecycle()
+            holder.video?.pauseForLifecycle()
         }
         videoEditor?.onPause()
         super.onPause()
@@ -498,12 +310,22 @@ class ViewerActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
             createPage = { pos -> createPageView(pos) }
-            destroyPage = { pos, view -> destroyPageView(pos, view as FrameLayout) }
+            destroyPage = { pos, _ -> destroyPageView(pos) }
             isCurrentZoomed = {
                 pageHolders[pager.currentItem]?.zoom?.zoomMultiple()?.let { it > 1.01f } ?: false
             }
             onPageSelected = { pos -> onPageChanged(pos) }
-            onDismissGesture = { finish() }
+            onDismissStart = { letBackgroundThrough(true) }
+            onDismissCancelled = {
+                letBackgroundThrough(false)
+                fadeForDismiss(0f)
+            }
+            onDismissGesture = {
+                finish()
+                @Suppress("DEPRECATION")
+                overridePendingTransition(0, android.R.anim.fade_out)
+            }
+            onSwipeUp = { if (infoPanel.visibility != View.VISIBLE) toggleInfo() }
         }
         rootView.addView(pager)
 
@@ -604,7 +426,10 @@ class ViewerActivity : Activity() {
             Ui.pressFeedback(this)
             setOnClickListener { infoPanel.visibility = View.GONE }
         }
-        infoPanel.addView(infoText)
+        // Large text can make this taller than the screen.
+        infoPanel.addView(android.widget.ScrollView(this).apply { addView(infoText) }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+        ).apply { height = ViewGroup.LayoutParams.WRAP_CONTENT })
         infoPanel.addView(infoClose)
         rootView.addView(infoPanel)
 
@@ -644,17 +469,15 @@ class ViewerActivity : Activity() {
             }
             onScrubStart = {
                 videoScrubbing = true
-                currentRustVideo()?.setSeeking(true)
+                currentRustVideo()?.beginScrub()
             }
             onScrub = { ms ->
                 videoTime.text = timeLabel(ms.toLong())
+                currentRustVideo()?.seekTo(ms * 1_000_000L)
             }
             onScrubEnd = { ms ->
                 videoScrubbing = false
-                currentRustVideo()?.let {
-                    it.setSeeking(false)
-                    it.seekTo(ms * 1_000_000L)
-                }
+                currentRustVideo()?.endScrub(ms * 1_000_000L)
             }
         }
         videoControls.addView(videoSeekBar)
@@ -671,20 +494,8 @@ class ViewerActivity : Activity() {
         }
         videoControls.addView(videoTime)
 
-        stripRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            // Centered when the queue fits on screen; scrolls when it does not.
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-            setPadding(dp(10), dp(4), dp(10), dp(8))
-        }
-        strip = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            isFillViewport = true
-            contentDescription = getString(R.string.thumbnail_strip)
-            addView(stripRow)
+        strip = FilmstripView(this, thumbLoader).apply {
+            onSelect = { pager.jumpTo(it) }
         }
 
         // iOS 26 bottom bar: round glass share on the left, heart/info/edit
@@ -747,15 +558,34 @@ class ViewerActivity : Activity() {
         Ui.padForBars(bottomWrapper, padBottom = true)
         rootView.addView(bottomWrapper)
 
-        pager.onDismissProgress = { frac ->
-            val alpha = (1f - frac.coerceIn(0f, 1f) * 0.85f)
-            rootView.setBackgroundColor(Color.argb((alpha * 255).toInt(), 0, 0, 0))
-        }
+        pager.onDismissProgress = { fadeForDismiss(it) }
 
         setContentView(rootView)
         // The insets controller only exists once the decor view is attached.
         Ui.systemBarIcons(this, true)
         Ui.setSystemBarsHidden(this, !chromeVisible, true)
+    }
+
+    /** The photo is let go: black gives way to the grid, and the controls fade. */
+    private fun fadeForDismiss(progress: Float) {
+        val fraction = progress.coerceIn(0f, 1f)
+        val alpha = ((1f - fraction * 1.6f).coerceIn(0f, 1f) * 255).toInt()
+        rootView.setBackgroundColor(Color.argb(alpha, 0, 0, 0))
+        val chrome = (1f - fraction * 5f).coerceIn(0f, 1f)
+        topBar.alpha = chrome
+        bottomChrome.alpha = chrome
+    }
+
+    /**
+     * While the photo is dragged down, the grid shows behind it.  At other times
+     * the window is opaque, so that the system need not draw what is under it.
+     */
+    private fun letBackgroundThrough(through: Boolean) {
+        if (Build.VERSION.SDK_INT < 30) return
+        setTranslucent(through)
+        window.setBackgroundDrawable(
+            android.graphics.drawable.ColorDrawable(if (through) Color.TRANSPARENT else Color.BLACK),
+        )
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -769,10 +599,7 @@ class ViewerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        pageHolders[pager.currentItem]
-            ?.root
-            ?.findViewWithTag<RustVideoView>("rustVideo")
-            ?.resumeFromLifecycle()
+        pageHolders[pager.currentItem]?.video?.resumeFromLifecycle()
         videoEditor?.onResume()
         Ui.setSystemBarsHidden(this, !chromeVisible, true)
     }
@@ -827,11 +654,14 @@ class ViewerActivity : Activity() {
         when {
             editOpen -> closeEdit(apply = false)
             videoEditor != null -> videoEditor?.onBackPressed()
+            infoPanel.visibility == View.VISIBLE -> infoPanel.visibility = View.GONE
             else -> super.onBackPressed()
         }
     }
 
     private fun toggleChrome() {
+        // A tap ends the slideshow, which starts by hiding the controls.
+        if (!chromeVisible) stopSlideshow()
         chromeVisible = !chromeVisible
         if (chromeVisible) {
             topBar.visibility = View.VISIBLE
@@ -852,109 +682,13 @@ class ViewerActivity : Activity() {
         Ui.setSystemBarsHidden(this, !chromeVisible, true)
     }
 
-    /**
-     * Rebuilds the iOS 26 thumbnail filmstrip: tiny rounded-square thumbs
-     * with soft "more" dot indicators, the current one ringed in white.
-     */
-    private fun refreshStrip() {
-        if (!::stripRow.isInitialized) return
-        stripRow.removeAllViews()
-        stripThumbs.clear()
-        val size = dp(34)
-        fun dotsGroup(): LinearLayout {
-            val group = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    marginStart = dp(4)
-                    marginEnd = dp(4)
-                }
-            }
-            for (i in 0..2) {
-                group.addView(View(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(4), dp(4)).apply {
-                        marginStart = dp(4)
-                        marginEnd = dp(4)
-                    }
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(0x73FFFFFF)
-                    }
-                })
-            }
-            return group
-        }
-        // Ellipsis dots only stand in for media off that side of the
-        // current page; a single item (or the first/last page) shows none
-        // on the empty side.
-        stripLeadingDots = dotsGroup()
-        stripRow.addView(stripLeadingDots)
-        for ((index, item) in items.withIndex()) {
-            val holder = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    marginStart = dp(3)
-                    marginEnd = dp(3)
-                }
-                setPadding(dp(2), dp(2), dp(2), dp(2))
-                contentDescription = getString(R.string.open_recent, item.name)
-                setOnClickListener {
-                    if (index != pager.currentItem) pager.jumpTo(index)
-                }
-            }
-            val image = ImageView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(Ui.cellPlaceholder(this@ViewerActivity))
-                roundClip(6f)
-            }
-            holder.addView(image)
-            stripRow.addView(holder)
-            stripThumbs.add(holder)
-            thumbLoader.into(image, item, 80)
-        }
-        stripTrailingDots = dotsGroup()
-        stripRow.addView(stripTrailingDots)
-        syncStripSelection()
-    }
-
-    /** White ring + scroll the strip to follow the pager without rebuilding it. */
-    private fun syncStripSelection() {
-        if (!::stripRow.isInitialized) return
-        val current = pager.currentItem.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-        stripLeadingDots?.visibility = if (current > 0) View.VISIBLE else View.GONE
-        stripTrailingDots?.visibility =
-            if (current < items.lastIndex) View.VISIBLE else View.GONE
-        for ((index, child) in stripThumbs.withIndex()) {
-            val active = index == pager.currentItem
-            child.isSelected = active
-            child.background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(9).toFloat()
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(2), if (active) Color.WHITE else Color.TRANSPARENT)
-            }
-        }
-        strip.post {
-            stripThumbs.getOrNull(pager.currentItem)?.let { child ->
-                strip.smoothScrollTo((child.left - strip.width / 2 + child.width / 2).coerceAtLeast(0), 0)
-            }
-        }
-    }
-
     // ------------------------------------------------------------------
     // Video scrubber (bottom chrome)
 
     private fun currentRustVideo(): RustVideoView? {
         val pos = pager.currentItem
         if (pos !in items.indices || items[pos].isVideo.not()) return null
-        val holder = pageHolders[pos] ?: return null
-        return holder.root.findViewWithTag<RustVideoView>("rustVideo")
+        return pageHolders[pos]?.video
     }
 
     /** Shows the scrubber only on a video page driven by the Rust player. */
@@ -981,8 +715,13 @@ class ViewerActivity : Activity() {
     }
 
     /** Wires the page's [RustVideoView] to the shared bottom scrubber. */
-    private fun bindVideoControls(rust: RustVideoView) {
+    private fun bindVideoControls(rust: RustVideoView, holder: PageHolder) {
         rust.onProgress = { ptsNs ->
+            // The first picture is there; the thumbnail before it can go.
+            if (holder.zoom.visibility == View.VISIBLE) {
+                holder.zoom.visibility = View.GONE
+                holder.zoom.setPhoto(null)
+            }
             if (videoControlPage == pager.currentItem && !videoScrubbing) {
                 val ms = (ptsNs / 1_000_000L).coerceAtLeast(0L).coerceAtMost(videoSeekBar.max.toLong())
                 videoSeekBar.progress = ms.toInt()
@@ -998,7 +737,7 @@ class ViewerActivity : Activity() {
         val totalSeconds = max(0L, ms / 1000L)
         val minutes = totalSeconds / 60L
         val seconds = totalSeconds % 60L
-        return "%d:%02d".format(minutes, seconds)
+        return String.format(Locale.US, "%d:%02d", minutes, seconds)
     }
 
 
@@ -1040,7 +779,6 @@ class ViewerActivity : Activity() {
         val queue = PhotoQueue.take(stamp)
         if (queue != null) {
             showQueue(queue, index)
-            for (item in queue) repository.addRecent(item.uri)
             return
         }
         val fallback = intent?.data?.toString()?.let { listOf(it) } ?: emptyList()
@@ -1072,7 +810,7 @@ class ViewerActivity : Activity() {
         videoEditor = null
         pager.clearPages()
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
-        pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear()
+        pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear(); unsaved.clear()
         items.clear()
         pager.pageCount = 0
         if (queue.isEmpty()) {
@@ -1081,7 +819,8 @@ class ViewerActivity : Activity() {
         }
         statusView.visibility = View.GONE
         items.addAll(queue)
-        refreshStrip()
+        strip.setItems(items.toList(), index.coerceIn(0, items.lastIndex))
+        strip.visibility = if (items.size > 1) View.VISIBLE else View.GONE
         pager.pageCount = items.size
         pager.currentItem = index.coerceIn(0, items.lastIndex)
         pager.ensurePages()
@@ -1118,8 +857,7 @@ class ViewerActivity : Activity() {
         }
         // Pure-Rust playback page (oc-player via JNI); the only video
         // path — no platform VideoView/MediaPlayer fallback.
-        val rustVideo = RustVideoView(this).apply {
-            tag = "rustVideo"
+        val video = if (item?.isVideo != true) null else RustVideoView(this).apply {
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
@@ -1145,21 +883,38 @@ class ViewerActivity : Activity() {
         }
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
+            // The thumbnail covers a video until its first picture is there.
+            video?.let { addView(it) }
             addView(zoom)
-            addView(rustVideo)
             addView(progress)
             addView(error)
         }
-        pageHolders[position] = PageHolder(root, zoom, progress, error)
-        if (item?.isVideo == true) {
-            // Videos play in place, framed by the same chrome; no bitmap
-            // decode or zoom applies to them.
-            zoom.visibility = View.GONE
-            loadVideoPage(position, item, rustVideo)
-        } else {
-            loadPage(position)
-        }
+        pageHolders[position] = PageHolder(root, zoom, video, progress, error)
+        // What the grid has already is shown at once, and stays the loader's.
+        val thumb = item?.let { thumbLoader.cached(it) }
+        if (thumb != null) zoom.setPhoto(thumb) else if (video != null) zoom.visibility = View.GONE
+        scheduleLoads()
         return root
+    }
+
+    private val loadPages = Runnable {
+        val current = pager.currentItem
+        for (position in listOf(current, current + 1, current - 1)) {
+            if (position in pageHolders) loadPage(position)
+        }
+    }
+
+    private var lastPageChange = 0L
+
+    /**
+     * Loads the page on screen and then its neighbours.  When pages fly by, as
+     * with the filmstrip, only the one where it stops is decoded.
+     */
+    private fun scheduleLoads() {
+        val now = android.os.SystemClock.uptimeMillis()
+        val hurry = now - lastPageChange < 200L
+        mainHandler.removeCallbacks(loadPages)
+        mainHandler.postDelayed(loadPages, if (hurry) 120L else 0L)
     }
 
     /**
@@ -1169,111 +924,100 @@ class ViewerActivity : Activity() {
      * container/codec, out of memory) shows the page's error state;
      * there is no platform VideoView fallback.
      */
-    private fun loadVideoPage(
-        position: Int,
-        item: PhotoItem,
-        rustVideo: RustVideoView,
-    ) {
-        val holder = pageHolders[position] ?: return
-        holder.progress.visibility = View.VISIBLE
+    private fun loadVideoPage(position: Int, item: PhotoItem, holder: PageHolder, rustVideo: RustVideoView) {
+        if (rustVideo.visibility == View.VISIBLE || !loading.add(position)) return
+        if (holder.zoom.drawable == null) holder.progress.visibility = View.VISIBLE
         holder.error.visibility = View.GONE
-        val gen = generation
         runOnExecutor {
+            if (holder.gone) return@runOnExecutor
             var handle = 0L
-            var opened: PlaybackInfo? = null
+            var info: PlaybackInfo? = null
             var errorText: String? = null
             try {
                 if (!PlaybackNative.libraryLoaded) {
                     throw IllegalStateException(getString(R.string.native_missing))
                 }
-                val bytes = contentResolver.openInputStream(item.uri)?.use { it.readBytes() }
-                    ?: throw IllegalArgumentException("PLAYBACK_INVALID: cannot read the video")
-                val result = playbackNative.openWithInfo(bytes)
-                handle = result.first
-                opened = result.second
-            } catch (e: OutOfMemoryError) {
+                handle = ImageDecoder.openVideo(applicationContext, item.uri, playbackNative)
+                info = PlaybackNative.parseInfo(playbackNative.info(handle))
+            } catch (_: OutOfMemoryError) {
                 errorText = getString(R.string.out_of_memory)
             } catch (e: Exception) {
                 errorText = e.message ?: getString(R.string.unsupported_image)
             }
-            val playerHandle = handle
-            val info = opened
+            val opened = info
             runOnUiThread {
-                if (gen != generation || pageHolders[position] !== holder) {
-                    if (playerHandle != 0L) {
-                        try {
-                            playbackNative.close(playerHandle)
-                        } catch (e: Exception) {
-                            // Already closed.
-                        }
-                    }
-                    return@runOnUiThread
+                if (holder.gone || opened == null) {
+                    if (handle != 0L) runCatching { playbackNative.close(handle) }
                 }
+                if (holder.gone) return@runOnUiThread
+                loading.remove(position)
                 holder.progress.visibility = View.GONE
-                if (info != null && playerHandle != 0L) {
-                    rustVideo.visibility = View.VISIBLE
-                    rustVideo.onError = { message ->
-                        holder.error.text = message
-                        holder.error.visibility = View.VISIBLE
-                    }
-                    bindVideoControls(rustVideo)
-                    rustVideo.start(
-                        playbackNative,
-                        playerHandle,
-                        info,
-                        playNow = position == pager.currentItem,
-                    )
-                    if (position == pager.currentItem) updateVideoControls()
-                } else {
-                    if (playerHandle != 0L) {
-                        try {
-                            playbackNative.close(playerHandle)
-                        } catch (e: Exception) {
-                            // Already closed.
-                        }
-                    }
-                    rustVideo.visibility = View.GONE
+                if (opened == null) {
                     holder.error.text = errorText ?: getString(R.string.unsupported_image)
                     holder.error.visibility = View.VISIBLE
+                    return@runOnUiThread
                 }
+                rustVideo.visibility = View.VISIBLE
+                rustVideo.onError = { message ->
+                    holder.error.text = message
+                    holder.error.visibility = View.VISIBLE
+                }
+                bindVideoControls(rustVideo, holder)
+                rustVideo.start(
+                    playbackNative, handle, opened,
+                    playNow = position == pager.currentItem && !editOpen && videoEditor == null,
+                )
+                if (position == pager.currentItem) updateVideoControls()
             }
         }
     }
 
-    private fun destroyPageView(position: Int, root: FrameLayout) {
+    private fun destroyPageView(position: Int) {
         val holder = pageHolders.remove(position)
+        holder?.gone = true
         holder?.zoom?.setPhoto(null)
-        (root.findViewWithTag<RustVideoView>("rustVideo"))?.release()
+        holder?.video?.release()
         val bmp = pageBitmaps.remove(position)
         pageInfos.remove(position)
         fullLoaded.remove(position)
+        loading.remove(position)
+        unsaved.remove(position)
         if (bmp != null && bmp !in protectedBitmaps) bmp.recycle()
+    }
+
+    /** Longest edge for a neighbour: as sharp as the screen shows it unzoomed. */
+    private val screenEdge: Int by lazy {
+        val metrics = resources.displayMetrics
+        max(metrics.widthPixels, metrics.heightPixels).coerceIn(1024, HeicNative.DEFAULT_MAX_DIM)
     }
 
     private fun loadPage(position: Int) {
         val holder = pageHolders[position] ?: return
         val item = items.getOrNull(position) ?: return
-        if (item.isVideo) return
+        holder.video?.let {
+            loadVideoPage(position, item, holder, it)
+            return
+        }
         val wantFull = position == pager.currentItem
         if (pageBitmaps[position] != null && (!wantFull || position in fullLoaded)) return
-        if (position in loading) return
-        loading.add(position)
-        holder.progress.visibility = View.VISIBLE
+        if (!loading.add(position)) return
+        if (holder.zoom.drawable == null) holder.progress.visibility = View.VISIBLE
         holder.error.visibility = View.GONE
-        val gen = generation
         runOnExecutor {
+            // The user may have moved on while other pictures were decoded.
+            if (holder.gone) return@runOnExecutor
             var result: DecodedResult? = null
             var errorText: String? = null
             try {
                 result = ImageDecoder.decodeFull(
                     applicationContext, item.uri, item.mime, native,
-                    if (wantFull) HeicNative.DEFAULT_MAX_DIM else 512,
+                    if (wantFull) HeicNative.DEFAULT_MAX_DIM else screenEdge,
                 )
             } catch (e: HeicDecodeException) {
                 errorText = errorMessageFor(e)
-            } catch (e: UnsatisfiedLinkError) {
+            } catch (_: UnsatisfiedLinkError) {
                 errorText = getString(R.string.native_missing)
-            } catch (e: OutOfMemoryError) {
+            } catch (_: OutOfMemoryError) {
                 errorText = getString(R.string.out_of_memory)
             } catch (e: Exception) {
                 errorText = getString(R.string.unsupported_image) + "\n" + (e.message ?: e.javaClass.simpleName)
@@ -1281,65 +1025,95 @@ class ViewerActivity : Activity() {
             val res = result
             val err = errorText
             runOnUiThread {
+                if (holder.gone) {
+                    res?.bitmap?.recycle()
+                    return@runOnUiThread
+                }
                 loading.remove(position)
-                if (gen != generation) {
-                    res?.bitmap?.recycle()
-                    return@runOnUiThread
-                }
-                val currentHolder = pageHolders[position] ?: run {
-                    res?.bitmap?.recycle()
-                    return@runOnUiThread
-                }
-                currentHolder.progress.visibility = View.GONE
-                if (res != null) {
-                    val old = pageBitmaps[position]
-                    pageBitmaps[position] = res.bitmap
-                    pageInfos[position] = res
-                    if (wantFull) fullLoaded.add(position)
-                    currentHolder.zoom.setPhoto(res.bitmap)
-                    // iOS-style soft appear: the decoded photo fades and
-                    // settles in instead of popping.
-                    currentHolder.zoom.alpha = 0f
-                    currentHolder.zoom.scaleX = 0.985f
-                    currentHolder.zoom.scaleY = 0.985f
-                    currentHolder.zoom.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                        .setDuration(240).setInterpolator(Ui.ease()).start()
-                    currentHolder.zoom.contentDescription = getString(
-                        R.string.image_description_dims, res.bitmap.width, res.bitmap.height,
-                    )
-                    currentHolder.error.visibility = View.GONE
-                    if (old != null && old !== res.bitmap && old !in protectedBitmaps) old.recycle()
-                    if (position == pager.currentItem) {
-                        updateChromeForCurrent()
-                        if (infoPanel.visibility == View.VISIBLE) refreshInfo()
+                holder.progress.visibility = View.GONE
+                if (res == null) {
+                    // A smaller version of it is better than a message over it.
+                    if (pageBitmaps[position] == null) {
+                        holder.error.text = err ?: getString(R.string.decode_failed)
+                        holder.error.visibility = View.VISIBLE
                     }
-                } else {
-                    currentHolder.error.text = err ?: getString(R.string.decode_failed)
-                    currentHolder.error.visibility = View.VISIBLE
+                    whenFull = null
+                    return@runOnUiThread
+                }
+                val old = pageBitmaps[position]
+                val first = holder.zoom.drawable == null
+                pageBitmaps[position] = res.bitmap
+                pageInfos[position] = res
+                if (wantFull || !res.downscaled) fullLoaded.add(position)
+                holder.zoom.replacePhoto(res.bitmap)
+                if (first) {
+                    // Without a thumbnail before it, the photo fades in.
+                    holder.zoom.alpha = 0f
+                    holder.zoom.animate().alpha(1f).setDuration(200).setInterpolator(Ui.ease()).start()
+                }
+                holder.zoom.contentDescription = getString(
+                    R.string.image_description_dims, res.originalWidth, res.originalHeight,
+                )
+                holder.error.visibility = View.GONE
+                if (old != null && old !== res.bitmap && old !in protectedBitmaps) old.recycle()
+                if (position == pager.currentItem) {
+                    updateChromeForCurrent()
+                    if (infoPanel.visibility == View.VISIBLE) refreshInfo()
+                    if (position in fullLoaded) {
+                        whenFull?.let { action ->
+                            whenFull = null
+                            action()
+                        }
+                    } else {
+                        // It was a neighbour when this began.
+                        loadPage(position)
+                    }
                 }
             }
         }
     }
 
+    /** What waits for the photo in full size, such as opening the editor. */
+    private var whenFull: (() -> Unit)? = null
+
+    /**
+     * Runs [action] when the current photo is there in full size, and not just
+     * the smaller version that is shown right after a swipe.
+     */
+    private fun withFullPhoto(action: () -> Unit) {
+        val position = pager.currentItem
+        if (position in fullLoaded) {
+            action()
+            return
+        }
+        whenFull = action
+        pageHolders[position]?.progress?.visibility = View.VISIBLE
+        loadPage(position)
+    }
+
     private fun onPageChanged(position: Int) {
         if (position !in items.indices) return
+        PhotoQueue.lastShown = items[position].uri
+        whenFull = null
         // Editing is per-photo: leave the toolbox when the page moves.
         if (editOpen) closeEdit(apply = false)
         videoEditor?.destroy()
         videoEditor = null
         // Only the visible video keeps playing; neighbours stay paused.
         for ((pos, holder) in pageHolders) {
-            val rustVideo = holder.root.findViewWithTag<RustVideoView>("rustVideo")
             if (pos == position) {
-                if (items.getOrNull(pos)?.isVideo == true) rustVideo?.resume()
+                holder.video?.resume()
             } else {
-                rustVideo?.pause()
+                holder.video?.pause()
+                if (holder.zoom.zoomMultiple() > 1.01f) holder.zoom.resetZoom()
             }
         }
-        syncStripSelection()
+        strip.setCurrent(position)
         updateVideoControls()
         updateChromeForCurrent()
-        loadPage(position)
+        readLocation(items[position])
+        scheduleLoads()
+        lastPageChange = android.os.SystemClock.uptimeMillis()
         if (infoPanel.visibility == View.VISIBLE) refreshInfo()
     }
 
@@ -1349,21 +1123,6 @@ class ViewerActivity : Activity() {
     private fun updateChromeForCurrent() {
         val item = currentItem() ?: return
         dateView.text = if (item.dateMs > 0) fullDateLabelOf(item.dateMs) else ""
-        locationView.visibility = View.GONE
-        locationView.text = ""
-        val locKey = item.uri.toString()
-        lastLocationKey = locKey
-        runOnExecutor {
-            val place = runCatching { ImageDecoder.readLocation(applicationContext, item.uri) }
-                .getOrNull()
-            if (place.isNullOrBlank()) return@runOnExecutor
-            runOnUiThread {
-                // The pager may have moved on while the EXIF read ran.
-                if (lastLocationKey != locKey || isDestroyed) return@runOnUiThread
-                locationView.text = place
-                locationView.visibility = View.VISIBLE
-            }
-        }
         val fav = repository.isFavorite(item.uri)
         favoriteButton.findViewWithTag<GlyphView>("glyph")?.let { heart ->
             heart.color = if (fav) Ui.favorite else Color.WHITE
@@ -1374,6 +1133,33 @@ class ViewerActivity : Activity() {
         val hasPhoto = currentBitmap() != null || currentItem()?.isVideo == true
         favoriteButton.isEnabled = hasPhoto
         editButton.isEnabled = true
+    }
+
+    private fun readLocation(item: PhotoItem) {
+        locationView.visibility = View.GONE
+        locationView.text = ""
+        if (item.isVideo) return
+        val key = item.uri.toString()
+        lastLocationKey = key
+        runOnInfoExecutor {
+            // Skipped when the user has moved on already.
+            if (lastLocationKey != key) return@runOnInfoExecutor
+            val place = ImageDecoder.readLocation(applicationContext, item.uri)
+            if (place.isNullOrBlank()) return@runOnInfoExecutor
+            runOnUiThread {
+                if (lastLocationKey != key || isDestroyed) return@runOnUiThread
+                locationView.text = place
+                locationView.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun runOnInfoExecutor(block: () -> Unit) {
+        try {
+            infoExecutor.execute(block)
+        } catch (_: RejectedExecutionException) {
+            // Activity destroyed.
+        }
     }
 
     private fun errorMessageFor(e: HeicDecodeException): String {
@@ -1398,6 +1184,7 @@ class ViewerActivity : Activity() {
         val nowFav = !repository.isFavorite(item.uri)
         repository.setFavorite(item.uri, nowFav)
         updateChromeForCurrent()
+        favoriteButton.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
     }
 
     private fun toggleInfo() {
@@ -1411,42 +1198,41 @@ class ViewerActivity : Activity() {
 
     private fun refreshInfo() {
         val item = currentItem() ?: return
-        infoText.text = getString(R.string.loading)
-        val gen = generation
         val pos = pager.currentItem
         // Snapshot on the UI thread: the maps are plain and written here (review L15).
         val info = pageInfos[pos]
-        runOnExecutor {
-            val exif = runCatching { ImageDecoder.readExifBasics(applicationContext, item.uri) }
-                .getOrDefault(emptyMap())
-            val lines = mutableListOf<String>()
-            lines.add(getString(R.string.info_name, item.name))
-            lines.add(fullDateLabelOf(item.dateMs))
-            if (item.sizeBytes > 0) lines.add(getString(R.string.info_size, formatBytes(item.sizeBytes)))
-            if (info != null) {
-                lines.add(getString(R.string.info_shown, info.bitmap.width, info.bitmap.height))
-                lines.add(getString(R.string.info_original, info.originalWidth, info.originalHeight))
-                lines.add(getString(R.string.info_alpha, if (info.hasAlpha) getString(R.string.yes) else getString(R.string.no)))
-                lines.add(getString(R.string.info_downscaled, if (info.downscaled) getString(R.string.yes) else getString(R.string.no)))
-            } else if (item.width > 0 && item.height > 0) {
-                lines.add(getString(R.string.info_original, item.width, item.height))
-            }
-            lines.add(getString(R.string.info_format, info?.formatLabel ?: item.formatLabel))
-            lines.add(getString(R.string.info_orientation))
-            if (exif.isNotEmpty()) {
-                lines.add(getString(R.string.info_exif_heading))
-                for ((k, v) in exif) lines.add("$k: $v")
-            } else {
-                lines.add(getString(R.string.info_no_exif))
-            }
-            if (HeicNative.libraryLoaded) {
-                lines.add(getString(R.string.info_native, runCatching { native.version() }.getOrDefault("?")))
-            }
-            val text = lines.joinToString("\n")
+        infoText.text = describe(item, info, emptyMap())
+        runOnInfoExecutor {
+            val exif = if (item.isVideo) emptyMap() else ImageDecoder.readExifBasics(applicationContext, item.uri)
             runOnUiThread {
-                if (gen == generation && pager.currentItem == pos) infoText.text = text
+                if (!isDestroyed && currentItem() === item) infoText.text = describe(item, info, exif)
             }
         }
+    }
+
+    private fun describe(item: PhotoItem, info: DecodedResult?, exif: Map<String, String>): String {
+        val lines = mutableListOf(fullDateLabelOf(item.dateMs), item.name)
+        if (item.bucket.isNotBlank()) lines.add(getString(R.string.info_folder, item.bucket))
+        val width = info?.originalWidth ?: item.width
+        val height = info?.originalHeight ?: item.height
+        val facts = mutableListOf<String>()
+        if (width > 0 && height > 0) {
+            facts.add(getString(R.string.dimensions, width, height))
+            if (!item.isVideo) facts.add(getString(R.string.info_megapixels, width.toDouble() * height / 1e6))
+        }
+        durationLabelOf(item.durationMs).takeIf { it.isNotEmpty() }?.let { facts.add(it) }
+        if (item.sizeBytes > 0) facts.add(formatBytes(item.sizeBytes))
+        facts.add(info?.formatLabel ?: item.formatLabel)
+        lines.add("")
+        lines.add(facts.joinToString("  ·  "))
+        val camera = exif["Camera"]
+        val exposure = exif["Exposure"]
+        if (camera != null || exposure != null) lines.add("")
+        camera?.let { lines.add(it) }
+        exposure?.let { lines.add(it) }
+        exif["GPS"]?.let { lines.add(it) }
+        exif["Description"]?.let { lines.add(it) }
+        return lines.joinToString("\n")
     }
 
     /**
@@ -1454,8 +1240,8 @@ class ViewerActivity : Activity() {
      * current photo: Cancel / Revert / Done on top, a round-tool strip
      * (Adjust, Filters, Crop) at the bottom, live preview above it.
      * Done renders the result at full resolution (or reuses an
-     * up-to-date preview) and installs it as the viewer's page bitmap;
-     * Save copy publishes it.  Videos have no bitmap to edit.
+     * up-to-date preview), shows it and saves it as a new photo; the
+     * original stays as it is.  Videos have an editor of their own.
      */
     private fun editCurrent() {
         val item = currentItem() ?: return
@@ -1463,8 +1249,14 @@ class ViewerActivity : Activity() {
             openVideoEditor(item)
             return
         }
+        if (editOpen) return
+        withFullPhoto { openPhotoEditor() }
+    }
+
+    private fun openPhotoEditor() {
         val bitmap = currentBitmap() ?: return
         if (editOpen) return
+        stopSlideshow()
 
         editSession++
         editGeneration++
@@ -2411,6 +2203,9 @@ class ViewerActivity : Activity() {
             val old = pageBitmaps[position]
             pageBitmaps[position] = chosen
             pageInfos.remove(position)
+            // A decode of the original that is still running must not replace it.
+            fullLoaded.add(position)
+            unsaved.add(position)
             holder?.zoom?.setPhoto(chosen)
             holder?.zoom?.contentDescription =
                 getString(R.string.image_description_dims, chosen.width, chosen.height)
@@ -2422,7 +2217,7 @@ class ViewerActivity : Activity() {
                     bmp.recycle()
                 }
             }
-            Toast.makeText(this, getString(R.string.edit_applied_hint), Toast.LENGTH_LONG).show()
+            saveEdited(position, chosen)
         } else {
             holder?.zoom?.setPhoto(source ?: pageBitmaps[position])
             val seen = HashSet<Bitmap>()
@@ -2465,32 +2260,68 @@ class ViewerActivity : Activity() {
         bottomChrome.visibility = if (chromeVisible) View.VISIBLE else View.GONE
     }
 
+    /** Writes an edited photo to a new file, which then takes its page. */
+    private fun saveEdited(position: Int, bitmap: Bitmap) {
+        val original = items.getOrNull(position) ?: return
+        val holder = pageHolders[position] ?: return
+        save(original, bitmap, "_edited") { uri ->
+            if (uri == null || holder.gone || items.getOrNull(position) !== original) return@save
+            unsaved.remove(position)
+            runOnInfoExecutor {
+                val saved = repository.resolveUri(uri) ?: return@runOnInfoExecutor
+                runOnUiThread {
+                    if (holder.gone || items.getOrNull(position) !== original) return@runOnUiThread
+                    items[position] = saved
+                    strip.setItems(items.toList(), pager.currentItem)
+                    if (position == pager.currentItem) {
+                        updateChromeForCurrent()
+                        PhotoQueue.lastShown = saved.uri
+                    }
+                }
+            }
+        }
+    }
+
     private fun formatBytes(size: Long): String = when {
         size < 1024 -> getString(R.string.bytes_unit, size)
         size < 1024 * 1024 -> getString(R.string.kib_unit, size.toDouble() / 1024.0)
         else -> getString(R.string.mib_unit, size.toDouble() / (1024.0 * 1024.0))
     }
 
+    /**
+     * On API 30+ the system asks, and keeps the photo in its trash for 30 days;
+     * see "Recently Deleted" in the library.  Otherwise it is gone at once.
+     */
     private fun confirmDeleteCurrent() {
         val item = currentItem() ?: return
+        stopSlideshow()
+        if (Build.VERSION.SDK_INT >= 30 && repository.isMediaStoreUri(item.uri)) {
+            try {
+                val request = MediaStore.createTrashRequest(contentResolver, listOf(item.uri), true)
+                deleting = item.uri
+                @Suppress("DEPRECATION")
+                startIntentSenderForResult(request.intentSender, REQUEST_DELETE_MEDIA, null, 0, 0, 0, null)
+            } catch (_: Exception) {
+                Toast.makeText(this, getString(R.string.delete_failed), Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.delete_confirm_title))
-            .setMessage(item.name + "\n" + getString(R.string.delete_confirm_body))
-            .setPositiveButton(getString(R.string.delete)) { _, _ -> deleteCurrent(item) }
-            .setNegativeButton(getString(R.string.close), null)
+            .setMessage(item.name + "\n" + resources.getQuantityString(R.plurals.delete_forever_body, 1, 1))
+            .setPositiveButton(getString(R.string.delete)) { _, _ -> deleteForever(item) }
+            .setNegativeButton(getString(R.string.cancel), null)
             .show()
     }
 
-    private fun deleteCurrent(item: PhotoItem) {
-        if (Build.VERSION.SDK_INT >= 30 && repository.isMediaStoreUri(item.uri)) {
-            try {
-                val request = MediaStore.createDeleteRequest(contentResolver, listOf(item.uri))
-                @Suppress("DEPRECATION")
-                startIntentSenderForResult(request.intentSender, REQUEST_DELETE_MEDIA, null, 0, 0, 0, null)
-                return
-            } catch (_: Exception) {
-                // Fall through to direct delete.
-            }
+    /** The item that the system asks about. */
+    private var deleting: Uri? = null
+
+    private fun deleteForever(item: PhotoItem) {
+        if (Build.VERSION.SDK_INT < 29 && repository.isMediaStoreUri(item.uri) && !canWriteStorage()) {
+            afterPermission = { deleteForever(item) }
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_WRITE_STORAGE)
+            return
         }
         runOnExecutor {
             val ok = repository.deleteDirect(item.uri)
@@ -2503,6 +2334,20 @@ class ViewerActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun canWriteStorage(): Boolean =
+        checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    /** What goes on once writing to the storage is allowed, before API 29. */
+    private var afterPermission: (() -> Unit)? = null
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_WRITE_STORAGE) return
+        val action = afterPermission
+        afterPermission = null
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) action?.invoke()
     }
 
     /**
@@ -2522,14 +2367,19 @@ class ViewerActivity : Activity() {
         generation++
         pager.clearPages()
         for ((_, bmp) in pageBitmaps) if (bmp !in protectedBitmaps) bmp.recycle()
-        pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear()
+        pageBitmaps.clear(); pageInfos.clear(); fullLoaded.clear(); loading.clear(); unsaved.clear()
         if (items.isEmpty()) {
             finish()
             return
         }
-        refreshStrip()
         pager.pageCount = items.size
-        pager.currentItem = if (wasCurrent) index.coerceAtMost(items.lastIndex) else pager.currentItem
+        pager.currentItem = when {
+            wasCurrent -> index.coerceAtMost(items.lastIndex)
+            index < pager.currentItem -> pager.currentItem - 1
+            else -> pager.currentItem
+        }
+        strip.setItems(items.toList(), pager.currentItem)
+        strip.visibility = if (items.size > 1) View.VISIBLE else View.GONE
         pager.ensurePages()
         onPageChanged(pager.currentItem)
         Toast.makeText(this, getString(R.string.delete_done), Toast.LENGTH_SHORT).show()
@@ -2538,26 +2388,21 @@ class ViewerActivity : Activity() {
     @Deprecated("System delete confirmation result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_DELETE_MEDIA && resultCode == RESULT_OK) {
-            currentItem()?.let { removeFromList(it.uri) }
+        if (requestCode == REQUEST_DELETE_MEDIA) {
+            val uri = deleting
+            deleting = null
+            if (resultCode == RESULT_OK && uri != null) removeFromList(uri)
         }
     }
 
     private fun showMoreMenu() {
-        val options = arrayOf(
-            getString(R.string.save_copy),
-            getString(R.string.set_wallpaper),
-            if (slideshowOn) getString(R.string.slideshow_stop) else getString(R.string.slideshow_start),
-        )
+        // Only what works for this item and this list.
+        val options = mutableListOf<Pair<Int, () -> Unit>>(R.string.save_copy to ::saveCopy)
+        if (currentItem()?.isVideo == false) options.add(R.string.set_wallpaper to ::setWallpaper)
+        if (items.size > 1) options.add(R.string.slideshow_start to ::startSlideshow)
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.more))
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> saveCopy()
-                    1 -> setWallpaper()
-                    2 -> if (slideshowOn) stopSlideshow() else startSlideshow()
-                }
-            }
+            .setItems(options.map { getString(it.first) }.toTypedArray()) { _, which -> options[which].second() }
             .setNegativeButton(getString(R.string.close), null)
             .show()
     }
@@ -2565,13 +2410,16 @@ class ViewerActivity : Activity() {
     private fun startSlideshow() {
         if (items.size < 2) return
         slideshowOn = true
+        rootView.keepScreenOn = true
+        if (chromeVisible) toggleChrome()
         mainHandler.removeCallbacks(slideshowRunnable)
-        mainHandler.postDelayed(slideshowRunnable, 3000L)
-        Toast.makeText(this, getString(R.string.slideshow_on, 3), Toast.LENGTH_SHORT).show()
+        slideShownMs = 0L
+        mainHandler.postDelayed(slideshowRunnable, SLIDE_MS)
     }
 
     private fun stopSlideshow() {
         slideshowOn = false
+        if (::rootView.isInitialized) rootView.keepScreenOn = false
         mainHandler.removeCallbacks(slideshowRunnable)
     }
 
@@ -2581,104 +2429,76 @@ class ViewerActivity : Activity() {
     /** Opens the iPhone-Photos-style share sheet for the current item. */
     private fun showShareDialog() {
         val item = currentItem() ?: return
-        if (items.isEmpty()) return
-        val bitmap = if (item.isVideo) null else currentBitmap()
+        stopSlideshow()
+        if (item.isVideo) {
+            openShareSheet(item, null)
+        } else {
+            withFullPhoto { openShareSheet(item, currentBitmap()) }
+        }
+    }
+
+    private fun openShareSheet(item: PhotoItem, bitmap: Bitmap?) {
+        // The photos around this one can be added; the sheet has a card for each.
+        val from = (pager.currentItem - SHARE_NEIGHBOURS).coerceAtLeast(0)
+        val to = (pager.currentItem + SHARE_NEIGHBOURS + 1).coerceAtMost(items.size)
+        bitmap?.let { protectedBitmaps.add(it) }
         ShareSheet(
             this,
-            items.toList(),
+            items.subList(from, to).toList(),
             setOf(item.uri.toString()),
             thumbLoader,
             bitmap,
             item,
-        ).show()
-    }
-
-    /** Encodes [bitmap] with our own `oc-image` PNG/JPEG encoder (no platform codec). */
-    private fun encodeBitmap(bitmap: Bitmap, isJpeg: Boolean, quality: Int): ByteArray {
-        val image = ImageNative()
-        return if (isJpeg) image.encodeJpeg(bitmap, quality) else image.encodePng(bitmap)
-    }
-
-    private fun saveCopy() {
-        val bitmap = currentBitmap() ?: return
-        if (Build.VERSION.SDK_INT < 29 &&
-            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_WRITE_STORAGE)
-            Toast.makeText(this, getString(R.string.save_permission_needed), Toast.LENGTH_LONG).show()
-            return
-        }
-        protectedBitmaps.add(bitmap)
-        val baseName = (currentItem()?.name ?: "photo")
-            .substringBeforeLast('.').ifBlank { "photo" }
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-        runOnExecutor {
-            var savedName: String? = null
-            try {
-                savedName = if (Build.VERSION.SDK_INT >= 29) {
-                    saveViaMediaStore(bitmap, "$baseName.png")
-                } else {
-                    saveLegacy(bitmap, "$baseName.png")
-                }
-            } catch (_: Exception) {
-                savedName = null
-            } catch (_: OutOfMemoryError) {
-                savedName = null
-            }
-            val name = savedName
-            runOnUiThread {
-                releaseProtected(bitmap)
-                Toast.makeText(
-                    this,
-                    if (name != null) getString(R.string.save_done, name) else getString(R.string.save_failed),
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
+            bitmap?.let { releaseProtected(it) }
+        }.show()
+    }
+
+    /** A copy of the file as it is, or of the edited picture if there is one. */
+    private fun saveCopy() {
+        val item = currentItem() ?: return
+        val edited = if (pager.currentItem in unsaved) currentBitmap() else null
+        save(item, edited, "_copy") {}
     }
 
     /**
-     * Writes a PNG into Pictures/OpenCodecs.  IS_PENDING is cleared only
-     * after the write succeeds; on any failure the pending row is deleted
-     * so a partial/empty image is never published (review H2/M2).
+     * Saves [item], or [edited] in its place, as a new file in the media
+     * library, and calls [done] on the main thread with its URI or null.
      */
-    private fun saveViaMediaStore(bitmap: Bitmap, fileName: String): String {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/OpenCodecs")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
+    private fun save(item: PhotoItem, edited: Bitmap?, suffix: String, done: (Uri?) -> Unit) {
+        if (Build.VERSION.SDK_INT < 29 && !canWriteStorage()) {
+            afterPermission = { save(item, edited, suffix, done) }
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_WRITE_STORAGE)
+            return
         }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IllegalStateException("MediaStore insert failed")
-        var written = false
-        try {
-            contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(encodeBitmap(bitmap, isJpeg = false, quality = 100))
-                written = true
-            } ?: throw IllegalStateException("MediaStore output stream unavailable")
-            if (!written) throw IllegalStateException("PNG encoding failed")
-        } catch (e: Exception) {
-            runCatching { contentResolver.delete(uri, null, null) }
-            throw e
+        edited?.let { protectedBitmaps.add(it) }
+        val saver = MediaSaver(applicationContext)
+        runOnExecutor {
+            val uri = try {
+                if (edited != null) saver.savePhoto(edited, item, suffix) else saver.copy(item, suffix)
+            } catch (_: Exception) {
+                null
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            runOnUiThread {
+                edited?.let { releaseProtected(it) }
+                Toast.makeText(
+                    applicationContext,
+                    getString(if (uri != null) R.string.save_done else R.string.save_failed),
+                    Toast.LENGTH_LONG,
+                ).show()
+                if (!isDestroyed) done(uri)
+            }
         }
-        val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-        contentResolver.update(uri, done, null, null)
-        return fileName
-    }
-
-    private fun saveLegacy(bitmap: Bitmap, fileName: String): String {
-        @Suppress("DEPRECATION")
-        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "OpenCodecs")
-        dir.mkdirs()
-        val file = File(dir, fileName)
-        FileOutputStream(file).use { out -> out.write(encodeBitmap(bitmap, isJpeg = false, quality = 100)) }
-        android.media.MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath), arrayOf("image/png"), null)
-        return fileName
     }
 
     private fun setWallpaper() {
-        val bitmap = currentBitmap() ?: return
+        if (currentItem()?.isVideo != false) return
+        withFullPhoto { currentBitmap()?.let { applyWallpaper(it) } }
+    }
+
+    private fun applyWallpaper(bitmap: Bitmap) {
         protectedBitmaps.add(bitmap)
         runOnExecutor {
             var ok = true
@@ -2702,10 +2522,12 @@ class ViewerActivity : Activity() {
 
     private fun releaseProtected(bitmap: Bitmap) {
         protectedBitmaps.remove(bitmap)
-        if (bitmap !== currentBitmap()) bitmap.recycle()
+        // It may still be on a page, on screen or next to it.
+        if (!isDestroyed && pageBitmaps.values.none { it === bitmap }) bitmap.recycle()
     }
 
     companion object {
+        private const val STATE_URI = "uri"
         const val EXTRA_URIS = "org.opencodecs.ocphotos.URIS"
         const val EXTRA_INDEX = "org.opencodecs.ocphotos.INDEX"
         const val EXTRA_QUEUE_STAMP = "org.opencodecs.ocphotos.QUEUE_STAMP"
@@ -2713,5 +2535,8 @@ class ViewerActivity : Activity() {
         private const val REQUEST_DELETE_MEDIA = 3001
         /** Longest edge of the edit preview base; Done re-renders the source beyond this. */
         private const val PREVIEW_MAX_PX = 1440
+        /** Photos before and after the current one that the share sheet offers. */
+        private const val SHARE_NEIGHBOURS = 15
+        private const val SLIDE_MS = 3000L
     }
 }

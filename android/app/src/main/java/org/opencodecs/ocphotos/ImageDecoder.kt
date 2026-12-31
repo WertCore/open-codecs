@@ -5,6 +5,9 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.provider.MediaStore
+import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.Locale
 
 /** A decoded bitmap plus the metadata the info panel shows. */
@@ -72,6 +75,34 @@ object ImageDecoder {
         return sniffMime(uri.lastPathSegment ?: "")
     }
 
+    /** HEIF by its contents; the name and type of a file are not always right. */
+    private fun isHeif(bytes: ByteArray): Boolean =
+        bytes.size >= 12 && String(bytes, 4, 4, Charsets.ISO_8859_1) == "ftyp"
+
+    /**
+     * The path of [uri] in shared storage when the app can read it directly,
+     * else null.  A video opened by its path is read as it plays; from a stream,
+     * all of it would have to fit into memory first.
+     */
+    fun localPath(context: Context, uri: Uri): String? {
+        val path = when {
+            uri.scheme == "file" -> uri.path
+            uri.authority == MediaStore.AUTHORITY -> runCatching {
+                context.contentResolver.query(
+                    uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null,
+                )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+            }.getOrNull()
+            else -> null
+        }
+        return path?.takeIf { it.isNotBlank() && runCatching { File(it).canRead() }.getOrDefault(false) }
+    }
+
+    /** Opens a video with `oc-player`; the caller closes the handle. */
+    fun openVideo(context: Context, uri: Uri, native: PlaybackNative): Long {
+        localPath(context, uri)?.let { return native.openPath(it) }
+        return native.open(readBytes(context, uri))
+    }
+
     private fun readBytes(context: Context, uri: Uri): ByteArray =
         context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw HeicDecodeException("invalid", "Could not open the image Uri")
@@ -113,9 +144,8 @@ object ImageDecoder {
             )
         }
         val mime = resolveMime(context, uri, mimeHint)
-        val name = uri.lastPathSegment
         val bytes = readBytes(context, uri)
-        if (isHeicMime(mime, name)) {
+        if (isHeif(bytes)) {
             val photo = native.decodeDetailed(bytes, maxDim)
             return DecodedResult(
                 bitmap = photo.bitmap,
@@ -128,9 +158,10 @@ object ImageDecoder {
         }
         val image = ImageNative().decodeDetailed(bytes, maxDim)
         val hadAlpha = image.hasAlpha
-        val rotated = applyExifOrientation(context, uri, image.bitmap)
+        val (decodedWidth, decodedHeight) = image.bitmap.width to image.bitmap.height
+        val rotated = applyExifOrientation(bytes, image.bitmap)
         // A 90/270 rotation transposes the shown size vs the decoded frame.
-        val transposed = rotated.width != image.bitmap.width || rotated.height != image.bitmap.height
+        val transposed = rotated.width != decodedWidth || rotated.height != decodedHeight
         return DecodedResult(
             bitmap = rotated,
             originalWidth = if (transposed) image.originalHeight else image.originalWidth,
@@ -153,17 +184,16 @@ object ImageDecoder {
             throw HeicDecodeException("invalid", "The native decoder library is missing from this build")
         }
         val mime = resolveMime(context, uri, mimeHint)
-        val name = uri.lastPathSegment
         if (mime.startsWith("video/", ignoreCase = true)) {
             return videoThumb(context, uri, targetPx)
         }
         val bytes = readBytes(context, uri)
-        if (isHeicMime(mime, name)) {
+        if (isHeif(bytes)) {
             val decoder = native ?: HeicNative()
             return decoder.decodeDetailed(bytes, targetPx).bitmap
         }
         val image = ImageNative().decodeDetailed(bytes, targetPx)
-        return applyExifOrientation(context, uri, image.bitmap)
+        return applyExifOrientation(bytes, image.bitmap)
     }
 
     fun formatLabelOf(mime: String): String {
@@ -182,12 +212,14 @@ object ImageDecoder {
         val native = PlaybackNative()
         var handle = 0L
         return try {
-            handle = native.open(readBytes(context, uri))
+            handle = openVideo(context, uri, native)
             if (handle == 0L) 0L else native.info(handle).let { bytes ->
                 val info = PlaybackNative.parseInfo(bytes)
                 info.durationNs / 1_000_000L
             }
         } catch (_: Exception) {
+            0L
+        } catch (_: OutOfMemoryError) {
             0L
         } finally {
             if (handle != 0L) runCatching { native.close(handle) }
@@ -206,10 +238,9 @@ object ImageDecoder {
         val native = PlaybackNative()
         var handle = 0L
         try {
-            val bytes = readBytes(context, uri)
-            handle = native.open(bytes)
+            handle = openVideo(context, uri, native)
             if (handle == 0L) return null
-            val cap = targetPx.coerceIn(64, 512)
+            val cap = targetPx.coerceIn(64, 768)
             val packet = native.nextVideoPacket(handle, PlaybackNative.FORMAT_RGBA, cap) ?: return null
             if (packet.format != PlaybackNative.FORMAT_RGBA ||
                 packet.width <= 0 || packet.height <= 0 ||
@@ -217,6 +248,7 @@ object ImageDecoder {
             ) return null
             val bitmap = Bitmap.createBitmap(packet.width, packet.height, Bitmap.Config.ARGB_8888)
             bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(packet.pixels))
+            bitmap.setHasAlpha(false)
             return bitmap
         } catch (_: Exception) {
             return null
@@ -228,11 +260,10 @@ object ImageDecoder {
     }
 
     /** Apply JPEG/WebP EXIF orientation (never correct for HEIC — not called there). */
-    fun applyExifOrientation(context: Context, uri: Uri, bitmap: Bitmap): Bitmap {
+    private fun applyExifOrientation(bytes: ByteArray, bitmap: Bitmap): Bitmap {
         val orientation = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            }
+            ExifInterface(ByteArrayInputStream(bytes))
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         }.getOrNull() ?: return bitmap
         val matrix = Matrix()
         when (orientation) {
@@ -270,32 +301,29 @@ object ImageDecoder {
         }.getOrNull()
     }
 
-    /** EXIF basics for the info sheet; empty map when unavailable. */
+    /**
+     * What the info sheet shows of the EXIF data: "Camera", "Exposure", "GPS" and
+     * "Description", each as a line, when the file has them.
+     */
     fun readExifBasics(context: Context, uri: Uri): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         runCatching {
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 val exif = ExifInterface(stream)
-                val tags = listOf(
-                    ExifInterface.TAG_DATETIME_ORIGINAL to "Date",
-                    ExifInterface.TAG_MAKE to "Camera make",
-                    ExifInterface.TAG_MODEL to "Camera model",
-                    ExifInterface.TAG_F_NUMBER to "Aperture",
-                    ExifInterface.TAG_EXPOSURE_TIME to "Exposure",
-                    ExifInterface.TAG_ISO_SPEED_RATINGS to "ISO",
-                    ExifInterface.TAG_FOCAL_LENGTH to "Focal length",
-                    ExifInterface.TAG_GPS_LATITUDE to "GPS latitude",
-                    ExifInterface.TAG_GPS_LONGITUDE to "GPS longitude",
-                    ExifInterface.TAG_SOFTWARE to "Software",
-                    ExifInterface.TAG_IMAGE_DESCRIPTION to "Description",
-                )
-                for ((tag, label) in tags) {
-                    exif.getAttribute(tag)?.takeIf { it.isNotBlank() }?.let { out[label] = it }
-                }
+                fun text(tag: String) = exif.getAttribute(tag)?.trim()?.takeIf { it.isNotEmpty() }
+                cameraLabel(text(ExifInterface.TAG_MAKE), text(ExifInterface.TAG_MODEL))
+                    ?.let { out["Camera"] = it }
+                exposureLabel(
+                    iso = exif.getAttributeInt(ExifInterface.TAG_ISO_SPEED_RATINGS, 0),
+                    focalMm = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0),
+                    aperture = exif.getAttributeDouble(ExifInterface.TAG_F_NUMBER, 0.0),
+                    seconds = exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0.0),
+                )?.let { out["Exposure"] = it }
                 val latLon = FloatArray(2)
                 if (exif.getLatLong(latLon)) {
-                    out["GPS"] = "${latLon[0]}, ${latLon[1]}"
+                    out["GPS"] = String.format(Locale.US, "%.5f, %.5f", latLon[0], latLon[1])
                 }
+                text(ExifInterface.TAG_IMAGE_DESCRIPTION)?.let { out["Description"] = it }
             }
         }
         return out

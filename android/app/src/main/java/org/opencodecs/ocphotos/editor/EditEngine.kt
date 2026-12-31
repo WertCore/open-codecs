@@ -290,6 +290,7 @@ object EditEngine {
 
             val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             bitmap.setPixels(out, 0, w, 0, 0, w, h)
+            bitmap.setHasAlpha(src.hasAlpha())
             bitmap
         } catch (_: OutOfMemoryError) {
             null
@@ -396,6 +397,7 @@ object EditEngine {
             m.postScale(cover, cover)
             m.postTranslate(w0 / 2f, h0 / 2f)
             canvas.drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG))
+            frame.setHasAlpha(src.hasAlpha())
 
             if (outW == w0 && outH == h0) {
                 frame

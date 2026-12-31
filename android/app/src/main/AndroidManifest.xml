@@ -73,7 +73,7 @@
         <!-- Library start screen. -->
         <activity
             android:name=".GalleryActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.OcPhotos">
@@ -87,10 +87,10 @@
         <!-- Full-screen viewer: "Open with" / "Share to" for photos.
              MIME types are the primary routing; image/heif-sequence
              is declared so sequence files reach the viewer and get
-             the named "msf1-sequence" error instead of "no app". -->
+             show their first picture. -->
         <activity
             android:name=".ViewerActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden"
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTop"
@@ -109,8 +109,8 @@
                 <data android:mimeType="image/png" />
                 <data android:mimeType="image/webp" />
                 <data android:mimeType="image/gif" />
-                <!-- Videos play through the pure-Rust oc-player core
-                     (VideoView fallback), so route them here too. -->
+                <!-- Videos play through the pure-Rust oc-player core,
+                     so route them here too. -->
                 <data android:mimeType="video/mp4" />
                 <data android:mimeType="video/x-matroska" />
                 <data android:mimeType="video/webm" />

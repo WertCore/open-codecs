@@ -101,6 +101,8 @@ class HeicNative {
         }
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(packed, HEADER_SIZE, packed.size - HEADER_SIZE))
+        // Opaque bitmaps are drawn without blending.
+        bitmap.setHasAlpha(hasAlpha)
         return DecodedPhoto(bitmap, originalWidth, originalHeight, hasAlpha, downscaled)
     }
 

@@ -612,22 +612,12 @@ class VideoEditor(
         }
     }
 
-    /** Local file path for the source; content URIs are copied into cache. */
+    /** Local file path for the source; others are copied into the cache. */
     private fun resolveLocalPath(): String? {
-        if (item.uri.scheme == "file") {
-            val path = item.uri.path
-            if (!path.isNullOrBlank() && File(path).canRead()) return path
-        }
-        // MediaStore rows and file:// URIs that are not directly readable can
-        // sometimes be opened with the file descriptor instead of a copy.
-        if (item.uri.scheme == "content") {
-            val cached = mediaStoreCachePath()
-            if (cached != null) return cached
-        }
-        val cacheDir = activity.cacheDir
+        ImageDecoder.localPath(activity, item.uri)?.let { return it }
         val ext = item.name.substringAfterLast('.', "mp4").lowercase(Locale.US)
             .takeIf { it.matches(Regex("[a-z0-9]{1,5}")) } ?: "mp4"
-        val copy = File(cacheDir, "video-edit-src-${System.currentTimeMillis()}.$ext")
+        val copy = File(activity.cacheDir, "video-edit-src-${System.currentTimeMillis()}.$ext")
         return try {
             val input = activity.contentResolver.openInputStream(item.uri) ?: return null
             input.use { ins ->
@@ -636,30 +626,6 @@ class VideoEditor(
             copy.absolutePath
         } catch (_: Throwable) {
             runCatching { copy.delete() }
-            null
-        }
-    }
-
-    /**
-     * For MediaStore video rows on API 29+ the DATA column is a real path in
-     * shared storage that the app can read directly with `READ_MEDIA_VIDEO`;
-     * using it avoids copying a large video before every edit.
-     */
-    private fun mediaStoreCachePath(): String? {
-        if (Build.VERSION.SDK_INT < 29) return null
-        return try {
-            activity.contentResolver.query(
-                item.uri,
-                arrayOf(MediaStore.MediaColumns.DATA),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                if (!cursor.moveToFirst()) return@use null
-                val path = cursor.getString(0)
-                if (!path.isNullOrBlank() && File(path).canRead()) path else null
-            }
-        } catch (_: Throwable) {
             null
         }
     }

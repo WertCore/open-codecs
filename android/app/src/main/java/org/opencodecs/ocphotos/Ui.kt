@@ -797,13 +797,34 @@ class IosScrubberView(context: android.content.Context) : View(context) {
             android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                 if (!dragging) return false
                 dragging = false
-                if (event.actionMasked == android.view.MotionEvent.ACTION_UP) {
-                    onScrubEnd?.invoke(progress)
-                }
+                // A cancelled touch ends the scrubbing as well.
+                onScrubEnd?.invoke(progress)
                 parent?.requestDisallowInterceptTouchEvent(false)
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    // A screen reader hears the position and moves it by a tenth.
+
+    override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.SeekBar"
+        info.text = durationLabelOf(progress.toLong()).ifEmpty { "0:00" }
+        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
+        val step = (max / 10).coerceAtLeast(1)
+        progress = when (action) {
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> progress + step
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> progress - step
+            else -> return super.performAccessibilityAction(action, arguments)
+        }
+        onScrubStart?.invoke()
+        onScrubEnd?.invoke(progress)
+        return true
     }
 }

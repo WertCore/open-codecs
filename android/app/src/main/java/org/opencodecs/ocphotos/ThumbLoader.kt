@@ -1,6 +1,8 @@
 package org.opencodecs.ocphotos
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
@@ -11,53 +13,46 @@ import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 
 /**
- * Async thumbnail loader for the grid: a small fixed worker pool
- * (HEIC thumbs via oc-heif are full HEVC decodes, so concurrency is
- * capped at 3), a two-level cache (an `LruCache` keyed by URI +
- * target size over a disk cache of PNG thumbs encoded/decoded by our
- * own `oc-image` codecs), and tag-based
- * delivery: a recycled cell whose tag no longer matches the finished
- * decode simply drops the result (the bitmap still lands in the
- * caches for a future bind).
+ * Thumbnails for the grid, the filmstrip and the share sheet: a few decoding
+ * threads behind a cache in memory and one on disk, both filled by our own
+ * codecs only.
  *
- * Every key can have several waiting views (the same photo bound into
- * a recycled cell twice, or two cells for one item); the result is
- * posted to all of them, which fixes the "second bind stays blank"
- * race of the single-target version.  The work queue is bounded: when
- * it overflows the oldest queued decode is dropped (its waiters get a
- * placeholder), and a queued task with no interested view left is
- * skipped before decoding.
+ * There is one loader for the whole app ([get]).  The viewer thus shows what the
+ * grid has decoded at once, and opening a photo creates no threads or caches.
  *
- * No decode ever runs on the main thread.  Call [into] on the UI
- * thread; results are posted back there.
+ * The newest request is decoded first, as it is for what is on screen now, and
+ * a request that nobody waits for any more is dropped before it is decoded: a
+ * view that gets another item gives up the one before.
+ *
+ * To be called on the main thread; nothing is decoded there.
  */
-class ThumbLoader(
-    private val appContext: Context,
-    private val native: HeicNative?,
-) {
-    private val lock = Any()
-    private val executor = ThreadPoolExecutor(
-        WORKERS, WORKERS, 30L, TimeUnit.SECONDS,
-        LinkedBlockingQueue(QUEUE_CAPACITY),
-        { runnable -> Thread(runnable, "thumb-loader").apply { isDaemon = true } },
-        { runnable, pool ->
-            // Queue full: drop the oldest queued decode and take its slot.
-            val dropped = pool.queue.poll() as? ThumbTask
-            if (dropped != null) {
-                synchronized(lock) { inFlight.remove(dropped.key) }
-                mainHandler.post { publish(dropped.key, null) }
-            }
-            pool.execute(runnable)
-        },
-    )
-    private val mainHandler = Handler(Looper.getMainLooper())
+class ThumbLoader private constructor(private val appContext: Context) {
 
+    private class Waiter(val view: WeakReference<ImageView>?, val owner: Any?, val done: ((Bitmap) -> Unit)?)
+
+    private class Request(val key: String, val item: PhotoItem, val size: Int) {
+        val waiters = ArrayList<Waiter>(1)
+        var started = false
+    }
+
+    private val lock = Any()
+
+    /** Everything that is queued or being decoded, the newest last. */
+    private val requests = LinkedHashMap<String, Request>()
+    private val executor = Executors.newFixedThreadPool(WORKERS) { runnable ->
+        Thread(runnable, "thumb-loader").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val native = HeicNative()
+
+    // Pixels are outside of the Java heap, whose size still says how much
+    // memory the device has.
     private val memory: LruCache<String, Bitmap> = object : LruCache<String, Bitmap>(
         (Runtime.getRuntime().maxMemory() / 1024 / CACHE_FRACTION).toInt().coerceAtLeast(1024),
     ) {
@@ -65,128 +60,191 @@ class ThumbLoader(
             (value.byteCount / 1024).coerceAtLeast(1)
     }
 
+    /** Items that cannot be decoded, so that scrolling does not try again. */
+    private val failed = LruCache<String, Boolean>(1000)
+
     private val disk = ThumbDiskCache(File(appContext.cacheDir, "thumbs"), DISK_BYTES)
 
-    /** Keys with a queued/running decode. */
-    private val inFlight = HashSet<String>()
-
-    /** Invoked on the UI thread when decoded thumbnails are attached. */
+    /** Invoked on the main thread when thumbnails have been put into views. */
     var onPublished: (() -> Unit)? = null
-
-    /** Views waiting for each key (weak: recycled cells may be gone). */
-    private val waiters = HashMap<String, MutableSet<WeakReference<ImageView>>>()
-
-    /** How many bound views currently want each key (for cancellation). */
-    private val wanted = HashMap<String, Int>()
 
     init {
         disk.trim()
+        appContext.registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                    memory.evictAll()
+                } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                    memory.trimToSize(memory.maxSize() / 2)
+                }
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() = memory.evictAll()
+        })
     }
 
-    fun cached(item: PhotoItem, targetPx: Int = DEFAULT_PX): Bitmap? =
-        memory.get(keyOf(item, targetPx))
+    /** The largest thumbnail of [item] in memory, or null. */
+    fun cached(item: PhotoItem): Bitmap? {
+        var size = MAX_SIZE
+        while (size >= STEP) {
+            memory.get(keyOf(item, size))?.let { return it }
+            size -= STEP
+        }
+        return null
+    }
 
-    /** Bind [item]'s thumbnail into [target] (shown as placeholder until ready). */
-    fun into(target: ImageView, item: PhotoItem, targetPx: Int = DEFAULT_PX) {
-        // Quantize the target size so a pinch-density change reuses the
-        // same cache entries instead of re-decoding every visible tile.
-        val size = ((targetPx.coerceAtLeast(64) + 127) / 128) * 128
+    /**
+     * Puts the thumbnail of [item] for a square cell of [cellPx] into [target],
+     * at once if it is in memory.
+     */
+    fun into(target: ImageView, item: PhotoItem, cellPx: Int) {
+        val size = sizeFor(item, cellPx)
         val key = keyOf(item, size)
-        // Store the key in a dedicated tag slot: the default tag identifies
-        // recycled cell children (image/fav/check) in the gallery adapter.
+        // The default tag identifies the children of recycled cells.
         val previous = target.getTag(R.id.thumb_key) as? String
         target.setTag(R.id.thumb_key, key)
+        if (previous != null && previous != key) {
+            abandon(previous) { it.view?.get().let { view -> view == null || view === target } }
+        }
+        target.animate().cancel()
+        target.alpha = 1f
+        val ready = memory.get(key)
+        // A smaller one is better than none until the right one is there.
+        val shown = ready ?: cached(item)
+        // `setImageBitmap(null)` would leave an empty drawable behind.
+        if (shown != null) target.setImageBitmap(shown) else target.setImageDrawable(null)
+        if (ready == null) request(key, item, size, Waiter(WeakReference(target), null, null))
+    }
+
+    /** Clears [target] and gives up what it waits for. */
+    fun clear(target: ImageView) {
+        val key = target.getTag(R.id.thumb_key) as? String
+        target.setTag(R.id.thumb_key, null)
+        target.setImageDrawable(null)
+        if (key != null) abandon(key) { it.view?.get().let { view -> view == null || view === target } }
+    }
+
+    /**
+     * Loads a thumbnail for something that draws it itself.  [done] is called on
+     * the main thread unless [release] is called for [owner] before.
+     */
+    fun load(item: PhotoItem, cellPx: Int, owner: Any, done: (Bitmap) -> Unit) {
+        val size = sizeFor(item, cellPx)
+        request(keyOf(item, size), item, size, Waiter(null, owner, done))
+    }
+
+    /** Gives up all that [owner] waits for. */
+    fun release(owner: Any) {
         synchronized(lock) {
-            if (previous != null && previous != key) wanted[previous] = (wanted[previous] ?: 1) - 1
-            wanted[key] = (wanted[key] ?: 0) + 1
-            waiters.getOrPut(key) { HashSet() }.add(WeakReference(target))
-        }
-        memory.get(key)?.let {
-            target.setImageBitmap(it)
-            return
-        }
-        target.setImageBitmap(null)
-        synchronized(lock) {
-            if (!inFlight.add(key)) return
-        }
-        try {
-            executor.execute(ThumbTask(key, item, targetPx))
-        } catch (_: RejectedExecutionException) {
-            synchronized(lock) { inFlight.remove(key) }
-        }
-    }
-
-    private fun stillWanted(key: String): Boolean = synchronized(lock) {
-        (wanted[key] ?: 0) > 0
-    }
-
-    private fun publish(key: String, bitmap: Bitmap?) {
-        val targets = synchronized(lock) {
-            waiters.remove(key)?.mapNotNull { it.get() } ?: emptyList()
-        }
-        if (bitmap == null) return
-        for (view in targets) {
-            if (view.getTag(R.id.thumb_key) != key) continue
-            view.setImageBitmap(bitmap)
-            // iOS-style soft appear instead of a hard pop-in.
-            view.alpha = 0f
-            view.animate().alpha(1f).setDuration(160)
-                .setInterpolator(Ui.ease()).start()
-        }
-        if (targets.isNotEmpty()) onPublished?.invoke()
-    }
-
-    private inner class ThumbTask(
-        val key: String,
-        val item: PhotoItem,
-        val targetPx: Int,
-    ) : Runnable {
-        override fun run() {
-            var bitmap: Bitmap? = null
-            try {
-                if (!stillWanted(key)) return
-                val fromDisk = disk.get(key)
-                if (fromDisk != null) {
-                    bitmap = fromDisk
-                    memory.put(key, fromDisk)
-                    return
-                }
-                bitmap = ImageDecoder.decodeThumb(appContext, item.uri, item.mime, native, targetPx)
-                memory.put(key, bitmap)
-                disk.put(key, bitmap)
-            } catch (_: OutOfMemoryError) {
-                // Keep the placeholder; the next bind retries.
-            } catch (_: Exception) {
-                // Unreadable item: leave the placeholder.
-            } finally {
-                synchronized(lock) { inFlight.remove(key) }
-                val result = bitmap
-                mainHandler.post { publish(key, result) }
+            val iterator = requests.values.iterator()
+            while (iterator.hasNext()) {
+                val request = iterator.next()
+                request.waiters.removeAll { it.owner === owner }
+                if (request.waiters.isEmpty() && !request.started) iterator.remove()
             }
         }
     }
 
-    private fun keyOf(item: PhotoItem, targetPx: Int): String = "${item.uri}#$targetPx"
-
-    fun shutdown() {
-        executor.shutdownNow()
-        disk.shutdown()
+    private fun sizeFor(item: PhotoItem, cellPx: Int): Int {
+        // Steps, so that other densities of the grid find the same ones.
+        val edge = thumbnailEdge(cellPx, item.width, item.height)
+        return ((edge + STEP - 1) / STEP * STEP).coerceIn(STEP, MAX_SIZE)
     }
 
+    private fun abandon(key: String, which: (Waiter) -> Boolean) = synchronized(lock) {
+        val request = requests[key] ?: return@synchronized
+        request.waiters.removeAll(which)
+        if (request.waiters.isEmpty() && !request.started) requests.remove(key)
+    }
+
+    private fun request(key: String, item: PhotoItem, size: Int, waiter: Waiter) {
+        if (failed.get(key) != null) return
+        synchronized(lock) {
+            // Taken out and put back, which makes it the newest.
+            val known = requests.remove(key)
+            val request = known ?: Request(key, item, size)
+            requests[key] = request
+            if (waiter.view == null || request.waiters.none { it.view?.get() === waiter.view.get() }) {
+                request.waiters.add(waiter)
+            }
+            if (known != null) return
+        }
+        executor.execute(::decodeNewest)
+    }
+
+    private fun decodeNewest() {
+        val request = synchronized(lock) {
+            // There can be none, when requests were given up.
+            requests.values.lastOrNull { !it.started }?.also { it.started = true }
+        } ?: return
+        var bitmap: Bitmap? = null
+        var broken = false
+        try {
+            bitmap = disk.get(request.key)
+            if (bitmap == null) {
+                bitmap = ImageDecoder.decodeThumb(
+                    appContext, request.item.uri, request.item.mime, native, request.size,
+                )
+                disk.put(request.key, bitmap)
+            }
+            memory.put(request.key, bitmap)
+        } catch (_: OutOfMemoryError) {
+            // The next time that the item is shown tries again.
+        } catch (_: Exception) {
+            broken = true
+        }
+        if (broken) failed.put(request.key, true)
+        val result = bitmap
+        mainHandler.post { publish(request, result) }
+    }
+
+    private fun publish(request: Request, bitmap: Bitmap?) {
+        synchronized(lock) { requests.remove(request.key) }
+        if (bitmap == null) return
+        var shown = false
+        for (waiter in request.waiters) {
+            waiter.done?.invoke(bitmap)
+            val view = waiter.view?.get() ?: continue
+            if (view.getTag(R.id.thumb_key) != request.key) continue
+            val fade = view.drawable == null
+            view.setImageBitmap(bitmap)
+            shown = true
+            if (fade) {
+                view.alpha = 0f
+                view.animate().alpha(1f).setDuration(160).setInterpolator(Ui.ease()).start()
+            }
+        }
+        if (shown) onPublished?.invoke()
+    }
+
+    /** Date and size are part of the key, as a file can change behind its URI. */
+    private fun keyOf(item: PhotoItem, size: Int): String =
+        "${item.uri}#${item.dateMs}#${item.sizeBytes}#$size"
+
     companion object {
-        const val DEFAULT_PX = 256
         private const val WORKERS = 3
-        private const val QUEUE_CAPACITY = 48
-        private const val CACHE_FRACTION = 6
+        private const val CACHE_FRACTION = 4
         private const val DISK_BYTES = 96L * 1024 * 1024
+        private const val STEP = 128
+        private const val MAX_SIZE = 768
+
+        @Volatile
+        private var instance: ThumbLoader? = null
+
+        fun get(context: Context): ThumbLoader = instance ?: synchronized(this) {
+            instance ?: ThumbLoader(context.applicationContext).also { instance = it }
+        }
     }
 }
 
 /**
- * Small LRU file cache of encoded thumbnails under `cacheDir/thumbs`.
- * Reads are synchronous on the loading worker (a thumb JPEG is a few
- * KiB); writes and trimming run on one daemon writer thread so the
- * decode pool is never blocked by disk I/O.
+ * Small LRU file cache of thumbnails under `cacheDir/thumbs`: JPEG, or PNG for
+ * those with transparent parts.  Reads are synchronous on the loading worker (a
+ * thumbnail has about 20 KiB); encoding, writing and trimming run on one daemon
+ * thread, after the thumbnail is shown.
  */
 private class ThumbDiskCache(
     private val dir: File,
@@ -210,17 +268,21 @@ private class ThumbDiskCache(
     fun put(key: String, bitmap: Bitmap) {
         val file = fileFor(key)
         if (!HeicNative.libraryLoaded) return
-        val png = runCatching { ImageNative().encodePng(bitmap) }.getOrNull() ?: return
         try {
             writer.execute {
                 try {
                     if (!file.exists()) {
+                        val image = ImageNative()
+                        val encoded = if (bitmap.hasAlpha()) image.encodePng(bitmap)
+                        else image.encodeJpeg(bitmap, JPEG_QUALITY)
                         val tmp = File(file.path + ".tmp")
-                        FileOutputStream(tmp).use { it.write(png) }
+                        FileOutputStream(tmp).use { it.write(encoded) }
                         tmp.renameTo(file)
                     }
                 } catch (_: Exception) {
                     // Best effort: the memory cache still has the thumb.
+                } catch (_: OutOfMemoryError) {
+                    // The same.
                 }
                 if (++writesSinceTrim >= 32) {
                     writesSinceTrim = 0
@@ -250,7 +312,7 @@ private class ThumbDiskCache(
 
     private fun fileFor(key: String): File {
         dir.mkdirs()
-        return File(dir, sha1(key) + ".png")
+        return File(dir, sha1(key))
     }
 
     private fun sha1(text: String): String {
@@ -260,7 +322,7 @@ private class ThumbDiskCache(
         return hex.toString()
     }
 
-    fun shutdown() {
-        writer.shutdownNow()
+    private companion object {
+        const val JPEG_QUALITY = 88
     }
 }
