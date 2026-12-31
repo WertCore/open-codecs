@@ -196,6 +196,25 @@ fn sound_after_a_seek_is_that_from_the_start() {
     }
 }
 
+/// Sound that stops for a while has to stop here, too, or what follows is early.
+#[test]
+fn a_gap_in_the_sound_is_silent() {
+    let whole = sound(&mut open("mp3.mp4", 1));
+    let mut player = open("gap.mkv", 1);
+    let rate = player.info().audio.clone().unwrap().sample_rate as usize;
+    let all = sound(&mut player);
+    // The second half is one second late.
+    let late = all.len() - whole.len();
+    assert!(late.abs_diff(rate) < rate / 20, "{late}");
+    let loud = |samples: &[f32]| samples.iter().any(|s| s.abs() > 0.01);
+    assert!(loud(&all[..6000]) && loud(&all[all.len() - 6000..]));
+    assert!(!loud(&all[all.len() / 2 - rate / 4..][..rate / 2]));
+    for ms in [1300, 700, 100] {
+        player.seek(ms * 1_000_000).unwrap();
+        assert!(sound(&mut player) == all[ms as usize * rate / 1000..], "{ms} ms");
+    }
+}
+
 #[test]
 fn a_file_plays_like_its_bytes() {
     for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mkv", "pcm.wav"]) {
