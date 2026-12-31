@@ -347,7 +347,8 @@ class GalleryActivity : Activity() {
             )
         }
         segmentIndicator = View(this).apply {
-            background = Ui.indicatorPill(this@GalleryActivity, 15f)
+            // Match the 24dp corner radius of the segment capsule itself.
+            background = Ui.indicatorPill(this@GalleryActivity, 24f)
             // No elevation here: a raised pill draws above the button
             // labels (Z-order) and hides the selected text.
         }
