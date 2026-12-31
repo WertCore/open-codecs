@@ -11,6 +11,9 @@ branches where the change is invasive, and merge when the suite is green.
    output is correct. **Never translate, port or transliterate FFmpeg/libaom/
    dav1d/libde265/x265 source into Rust** — implement from the normative
    specification in our own way. Every new feature is our own implementation.
+   Constants that a normative specification requires but does not print may be
+   measured from the output of other decoders; document how, and what shows
+   that they are right (`docs/dts.md`).
 2. **Bit-exactness is the gate.** An optimisation or feature lands only when
    `ocyuvdiff` reports zero differing samples against the reference. A 1-LSB
    error compounds through motion compensation and deblocking into visible
@@ -341,19 +344,28 @@ New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
+**DTS and DTS-HD. In progress.** `crates/oc-dts` decodes the core, XCH, XXCH, X96,
+XBR and the lossless extension from ETSI TS 102 114, `ocaudio` and `ocprobe` read it
+from raw, WAVE, Matroska, MP4 and MPEG-TS files, and `tests/dts.ps1` compares the FATE
+samples with FFmpeg. On one thread of an M2 it takes 51 to 65 % of FFmpeg's time.
+Open, with numbers in `docs/dts.md`: exact output for lossless streams with a mix
+inside a mix, with an intensity coded core and at 96 kHz; the filter for 176.4 and
+192 kHz; DTS Express, whose tables are not published; the player; speed on a real
+x86_64 CPU.
+
 **MPEG-TS demuxing. Done.** `crates/oc-ts` is a dependency-free ISO/IEC
-13818-1 demuxer: 188-byte transport packets, PAT/PMT (including PMT packets
+13818-1 demuxer: 188-byte transport packets, bare or in M2TS, PAT/PMT (including PMT packets
 that precede their PAT), PES reassembly, adaptation fields (discontinuity,
 random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS
 and 27 MHz PCR unwrapping, multiple programs, registration descriptors and
-private-data classification for AVC/HEVC/VP9/AV1. The sample API mirrors
+private-data classification for AVC/HEVC/VP9/AV1/DTS. The sample API mirrors
 `oc-mkv`/`oc-mp4`, but samples own their payload bytes because a PES spans
 non-contiguous packets. Wired into `ocdecode`, `ocavcdecode`, `ocvp9decode`,
 `ocav1decode`, `ocaudio` and `ocprobe` by sync-byte sniffing, and into
 `oc-codecs` (`for_mpegts` / `for_mpegts_track`). `tests/ts.ps1` generates TS
 files with FFmpeg and checks HEVC/AVC/VP9/AV1 video bit-exactly and AAC/MP3
-audio aligned within 1e-4, plus `ocprobe` and named rejections for 192-byte
-M2TS, 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 192/204-byte framing
+audio aligned within 1e-4, plus `ocprobe` and 192-byte M2TS packets and named
+rejections for 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 204-byte framing
 and scrambled streams are rejected by name.
 
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only
