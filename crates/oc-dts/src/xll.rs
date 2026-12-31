@@ -58,8 +58,8 @@ pub struct SetHeader {
     pub downmix_kind: Option<DownmixKind>,
     /// The channels of lower sets contain a mix of this one.
     pub embedded: bool,
-    /// For each target channel: its scale (Q15 with its inverse in Q16) and
-    /// the gain of every channel of this set.
+    /// For each target channel: the inverse of its scale in Q16, and the gain
+    /// of every channel of this set in Q15.
     pub downmix: Vec<Target>,
     /// Speakers by the bits of Table 6-22.
     pub speakers: Option<u32>,
@@ -75,7 +75,6 @@ impl SetHeader {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    pub scale: i32,
     pub inverse_scale: i32,
     pub gains: Vec<i32>,
 }
@@ -84,8 +83,9 @@ pub struct Target {
 #[derive(Clone, Debug)]
 pub struct Set {
     pub header: SetHeader,
-    /// Samples of frequency band 0, by channel.
+    /// High parts of the samples of frequency band 0, by channel.
     pub samples: Vec<Vec<i32>>,
+    pub low: Vec<LowPart>,
 }
 
 /// Common header (Table 8-1).
@@ -192,10 +192,11 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Vec<Set>, Error> {
         .into_iter()
         .zip(decoders)
         .map(|(set, decoder)| {
-            let samples = decoder.finish(&set.bands[0], header.fixed_low_bits);
+            let (samples, low) = decoder.finish(&set.bands[0], header.fixed_low_bits);
             Set {
                 header: set,
                 samples,
+                low,
             }
         })
         .collect())
@@ -447,7 +448,6 @@ fn read_target(r: &mut BitReader, channels: usize, primary: bool) -> Result<Targ
     const UNITY: u32 = 0x1f1;
     let code = if primary { UNITY } else { r.u(9)? };
     let index = (code & 0xff) as usize;
-    let scale = downmix_coefficient(code).unwrap_or(0);
     let inverse = index
         .checked_sub(41)
         .and_then(|index| tables::INV_DOWNMIX.get(index));
@@ -457,13 +457,10 @@ fn read_target(r: &mut BitReader, channels: usize, primary: bool) -> Result<Targ
     let gains = (0..channels)
         .map(|_| downmix_coefficient(r.u(9)?).ok_or(Error::Malformed("XLL downmix coefficient")))
         .collect::<Result<Vec<_>, Error>>()?;
+    // C.9 gives the scale a sign as well. The public stream with three channel
+    // sets has it negative and rebuilds its sources only when it is ignored.
     Ok(Target {
-        scale,
-        inverse_scale: if scale < 0 {
-            -(inverse as i32)
-        } else {
-            inverse as i32
-        },
+        inverse_scale: inverse as i32,
         gains,
     })
 }
@@ -599,8 +596,8 @@ impl BandDecoder {
         Ok(())
     }
 
-    /// Undoes prediction and channel pairing, and appends the low parts.
-    fn finish(mut self, band: &Band, fixed_low_bits: u32) -> Vec<Vec<i32>> {
+    /// Undoes prediction and channel pairing.
+    fn finish(mut self, band: &Band, fixed_low_bits: u32) -> (Vec<Vec<i32>>, Vec<LowPart>) {
         for (ch, samples) in self.channels.iter_mut().enumerate() {
             match band.adaptive_order[ch] {
                 0 => undo_fixed_prediction(samples, band.fixed_order[ch]),
@@ -622,7 +619,7 @@ impl BandDecoder {
             }
             self.channels = sorted;
         }
-        for (ch, samples) in self.channels.iter_mut().enumerate() {
+        let low = self.low.into_iter().enumerate().map(|(ch, samples)| {
             let (bits, dropped) = (band.low_bits[ch], band.dropped_bits[ch]);
             // After a reduction the low part has one more bit, for dither.
             let shift = if fixed_low_bits > 0 {
@@ -630,18 +627,36 @@ impl BandDecoder {
             } else {
                 bits - (bits > 0 && dropped > 0) as u32 + dropped
             };
-            if shift == 0 {
-                continue;
+            LowPart {
+                shift,
+                dropped,
+                samples,
             }
-            if bits == 0 {
-                samples.iter_mut().for_each(|v| *v <<= shift);
-            } else {
-                for (v, &low) in samples.iter_mut().zip(&self.low[ch]) {
-                    *v = (*v << shift).wrapping_add(low << dropped);
-                }
-            }
+        });
+        (self.channels, low.collect())
+    }
+}
+
+/// The least significant bits of a channel, coded apart (clause 8.6.1).
+#[derive(Clone, Debug, Default)]
+pub struct LowPart {
+    /// Bits below the high part.
+    pub shift: u32,
+    /// Of those, bits that authoring took away.
+    dropped: u32,
+    samples: Vec<i32>,
+}
+
+impl LowPart {
+    /// Joins the high part of a channel with this one.
+    pub fn append_to(&self, high: &mut [i32]) {
+        if self.shift > 0 {
+            high.iter_mut()
+                .for_each(|v| *v = v.wrapping_shl(self.shift));
         }
-        self.channels
+        for (v, &low) in high.iter_mut().zip(&self.samples) {
+            *v = v.wrapping_add(low << self.dropped);
+        }
     }
 }
 

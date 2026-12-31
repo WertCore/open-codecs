@@ -1,6 +1,7 @@
 //! From lossless residuals to PCM (clauses 8.1 and 8.6.2): adds the decoded
 //! core, then takes embedded downmixes apart.
 
+use crate::subband::clip24;
 use crate::xll::Set;
 use crate::{layout, Error};
 
@@ -56,9 +57,12 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
         for (ch, samples) in set.samples.iter_mut().enumerate() {
             if header.independent >> ch & 1 == 0 {
                 let scale = scales[out.samples.len() + ch];
-                let shift = 24 - header.resolution;
+                // The residual was taken after the low part, so the core is
+                // rounded to the width of the high part.
+                let shift = 24 - header.resolution + set.low[ch].shift;
                 add_core(samples, speakers[ch], scale, shift, rate, core)?;
             }
+            set.low[ch].append_to(samples);
         }
         if header.embedded && !header.primary {
             if header.downmix.len() > out.samples.len() {
@@ -78,12 +82,12 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
     Ok(out)
 }
 
-/// Adds the core channel at the same place, multiplied by `scale` (Q16) and
-/// rounded to the resolution of the lossless signal.
+/// Adds the core channel at the same place, multiplied by `scale` and
+/// rounded by `shift` bits.
 fn add_core(
     samples: &mut [i32],
     speaker: u32,
-    scale: i64,
+    scale: CoreScale,
     shift: u32,
     rate: u32,
     core: Option<&CorePcm>,
@@ -106,28 +110,47 @@ fn add_core(
     }
     let half = (1 << shift) >> 1;
     for (v, &lossy) in samples.iter_mut().zip(lossy) {
-        let lossy = (lossy as i64 * scale + (1 << 15)) >> 16;
+        let mut lossy = (lossy as i64 * scale.factor + (1 << 15)) >> 16;
+        if !scale.mixed {
+            lossy = clip24(lossy) as i64;
+        }
         *v = v.wrapping_add(((lossy + half) >> shift) as i32);
     }
     Ok(())
 }
 
-/// What the core has to be multiplied by, in Q16, for each channel of all
-/// sets in order.
+/// How the core of a channel enters the sum.
+#[derive(Clone, Copy)]
+struct CoreScale {
+    /// In Q16.
+    factor: i64,
+    /// A mix is subtracted afterwards. Only without one the scaled core is
+    /// limited to 24 bits; the full scale sweeps of the public 7.1 streams
+    /// come out clean that way and no other.
+    mixed: bool,
+}
+
+/// The scale of the core for each channel of all sets in order.
 ///
 /// A mix embedded in lower channels is scaled down to leave room for it. The
 /// core carries that scale; the lossless residual is coded for the source
 /// level, which the public 7.1 streams show and which is why C.9 has decoders
 /// use the inverse scale only within products.
-fn core_scales(sets: &[Set]) -> Vec<i64> {
-    let mut scales: Vec<i64> = Vec::new();
+fn core_scales(sets: &[Set]) -> Vec<CoreScale> {
+    let mut scales: Vec<CoreScale> = Vec::new();
     for set in sets {
         if set.header.embedded && !set.header.primary {
             for (scale, target) in scales.iter_mut().zip(&set.header.downmix) {
-                *scale = (*scale * target.inverse_scale as i64 + (1 << 15)) >> 16;
+                let inverse = target.inverse_scale as i64;
+                scale.factor = (scale.factor * inverse + (1 << 15)) >> 16;
+                scale.mixed |= target.gains.iter().any(|&gain| gain != 0);
             }
         }
-        scales.resize(scales.len() + set.header.channels, 1 << 16);
+        let plain = CoreScale {
+            factor: 1 << 16,
+            mixed: false,
+        };
+        scales.resize(scales.len() + set.header.channels, plain);
     }
     scales
 }
