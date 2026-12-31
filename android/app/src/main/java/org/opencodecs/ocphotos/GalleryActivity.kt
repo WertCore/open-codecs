@@ -63,7 +63,12 @@ class GalleryActivity : Activity() {
     private lateinit var blurView: BackdropBlurView
     private lateinit var tabBlurView: BackdropBlurView
     private lateinit var searchBlurView: BackdropBlurView
-    private lateinit var compactBar: LinearLayout
+    private lateinit var compactLibBlurView: BackdropBlurView
+    private lateinit var compactSegBlurView: BackdropBlurView
+    private lateinit var fullGroup: android.widget.FrameLayout
+    private lateinit var compactRow: LinearLayout
+    /** Currently shown bottom-bar state; false = Library / Collections tabs. */
+    private var bottomCompact = false
     /** True while the Library grid is at its very top (tabs visible). */
     private var listAtTop = true
     /** Set when the compact Library icon expands the tab bar until next drag. */
@@ -72,6 +77,8 @@ class GalleryActivity : Activity() {
         if (::blurView.isInitialized) blurView.markDirty()
         if (::tabBlurView.isInitialized) tabBlurView.markDirty()
         if (::searchBlurView.isInitialized) searchBlurView.markDirty()
+        if (::compactLibBlurView.isInitialized) compactLibBlurView.markDirty()
+        if (::compactSegBlurView.isInitialized) compactSegBlurView.markDirty()
     }
     private lateinit var selectButton: TextView
     private lateinit var menuButton: LinearLayout
@@ -313,12 +320,15 @@ class GalleryActivity : Activity() {
         segmentRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
         }
         segmentTrack = android.widget.FrameLayout(this).apply {
-            // Sits inside the frosted bottom capsule, so no second glass rim.
+            // Sits inside the frosted segment capsule, so no second glass rim.
             setPadding(dp(2), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
         segmentIndicator = View(this).apply {
@@ -326,7 +336,12 @@ class GalleryActivity : Activity() {
             // No elevation here: a raised pill draws above the button
             // labels (Z-order) and hides the selected text.
         }
-        val segmentButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val segmentButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
         segYears = segmentButton(getString(R.string.seg_years)) { setSegment(Segment.YEARS) }
         segMonths = segmentButton(getString(R.string.seg_months)) { setSegment(Segment.MONTHS) }
         segAll = segmentButton(getString(R.string.seg_all)) { setSegment(Segment.ALL) }
@@ -558,36 +573,7 @@ class GalleryActivity : Activity() {
         tabCollections = tabButton(R.string.tab_collections, Glyphs.COLLECTIONS) { switchTab(Tab.COLLECTIONS) }
         tabBar.addView(tabLibrary)
         tabBar.addView(tabCollections)
-        // Compact state while scrolling: Library icon + Years/Months/All.
-        compactBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = Ui.frosted(this@GalleryActivity, 26f)
-            setPadding(dp(4), dp(4), dp(6), dp(4))
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-            visibility = View.INVISIBLE
-        }
-        val compactLibrary = FrameLayout(this).apply {
-            contentDescription = getString(R.string.tab_library)
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-            addView(GlyphView(this@GalleryActivity, Glyphs.LIBRARY).apply {
-                color = accentColor
-                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
-            })
-            Ui.pressFeedback(this)
-            setOnClickListener {
-                tabsExpandedByUser = true
-                updateBottomBar()
-            }
-        }
-        compactBar.addView(compactLibrary)
-        compactBar.addView(segmentRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { marginStart = dp(4) })
-        // iOS 26: floating blurred glass capsule plus a separate search circle.
-        val tabHost = FrameLayout(this)
+        // Full state: blurred frosted capsule with Library / Collections tabs.
         tabBlurView = BackdropBlurView(this).apply {
             source = listView
             fillColor = Ui.background(this@GalleryActivity)
@@ -604,18 +590,113 @@ class GalleryActivity : Activity() {
             }
             clipToOutline = true
         }
-        tabHost.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            val h = tabHost.height
-            val lp = tabBlurView.layoutParams
-            if (lp.height != h) {
-                lp.height = h
-                tabBlurView.layoutParams = lp
-                tabBlurView.markDirty()
+        fullGroup = android.widget.FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(tabBlurView)
+            addView(tabBar)
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                val h = tabBar.height
+                val lp = tabBlurView.layoutParams
+                if (lp.height != h) {
+                    lp.height = h
+                    tabBlurView.layoutParams = lp
+                    tabBlurView.markDirty()
+                }
             }
         }
-        tabHost.addView(tabBlurView)
-        tabHost.addView(tabBar)
-        tabHost.addView(compactBar)
+        // Compact state while scrolling: the Library button is its own
+        // frosted circle, separate from the Years / Months / All capsule.
+        compactLibBlurView = BackdropBlurView(this).apply {
+            source = listView
+            fillColor = Ui.background(this@GalleryActivity)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
+        }
+        val compactLibrary = FrameLayout(this).apply {
+            contentDescription = getString(R.string.tab_library)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            background = Ui.frosted(this@GalleryActivity, 24f)
+            addView(GlyphView(this@GalleryActivity, Glyphs.LIBRARY).apply {
+                color = accentColor
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            })
+            Ui.pressFeedback(this)
+            setOnClickListener {
+                tabsExpandedByUser = true
+                updateBottomBar()
+            }
+        }
+        val compactLibHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            addView(compactLibBlurView)
+            addView(compactLibrary)
+        }
+        val segmentCapsule = FrameLayout(this).apply {
+            background = Ui.frosted(this@GalleryActivity, 24f)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(segmentRow)
+        }
+        compactSegBlurView = BackdropBlurView(this).apply {
+            source = listView
+            fillColor = Ui.background(this@GalleryActivity)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0,
+            )
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height,
+                        minOf(dp(24).toFloat(), view.height / 2f),
+                    )
+                }
+            }
+            clipToOutline = true
+        }
+        val compactSegHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            ).apply { marginStart = dp(10) }
+            addView(compactSegBlurView)
+            addView(segmentCapsule)
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                val h = segmentCapsule.height
+                val lp = compactSegBlurView.layoutParams
+                if (lp.height != h) {
+                    lp.height = h
+                    compactSegBlurView.layoutParams = lp
+                    compactSegBlurView.markDirty()
+                }
+            }
+        }
+        compactRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            visibility = View.INVISIBLE
+            addView(compactLibHost)
+            addView(compactSegHost)
+        }
+        // iOS 26: floating blurred glass capsule plus a separate search circle.
+        val tabHost = FrameLayout(this).apply {
+            addView(fullGroup)
+            addView(compactRow)
+        }
 
         val searchHost = FrameLayout(this)
         val searchCircle = FrameLayout(this).apply {
@@ -727,12 +808,12 @@ class GalleryActivity : Activity() {
         textSize = 14f
         setTextColor(subColor)
         gravity = Gravity.CENTER
-        minHeight = dp(32)
-        minWidth = dp(54)
-        setPadding(dp(10), 0, dp(10), 0)
+        minHeight = dp(38)
+        minWidth = 0
+        setPadding(dp(6), 0, dp(6), 0)
         setBackgroundColor(Color.TRANSPARENT)
         layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
         )
         setOnClickListener { onClick() }
     }
@@ -1198,15 +1279,45 @@ class GalleryActivity : Activity() {
 
     /**
      * iPhone Photos bottom-bar morph: full Library / Collections tabs at
-     * the top of Library, collapsing to the Library icon plus the
-     * Years / Months / All switcher while the grid is scrolled.
+     * the top of Library, collapsing to a separate circular Library button
+     * plus the Years / Months / All capsule while the grid is scrolled.
      */
     private fun updateBottomBar() {
-        if (!::tabBar.isInitialized || !::compactBar.isInitialized) return
+        if (!::fullGroup.isInitialized || !::compactRow.isInitialized) return
         val compact = tab == Tab.LIBRARY && albumKind == null && !selectionMode &&
             !listAtTop && !tabsExpandedByUser
-        tabBar.visibility = if (compact) View.INVISIBLE else View.VISIBLE
-        compactBar.visibility = if (compact) View.VISIBLE else View.INVISIBLE
+        if (compact == bottomCompact) return
+        bottomCompact = compact
+        val incoming: View = if (compact) compactRow else fullGroup
+        val outgoing: View = if (compact) fullGroup else compactRow
+        outgoing.animate().cancel()
+        incoming.animate().cancel()
+        // Crossfade with a slight lift/scale so state changes feel continuous.
+        outgoing.animate()
+            .alpha(0f)
+            .scaleX(0.94f).scaleY(0.94f)
+            .setDuration(130L)
+            .setInterpolator(Ui.ease())
+            .withEndAction {
+                if (bottomCompact == compact) {
+                    outgoing.visibility = View.INVISIBLE
+                    outgoing.alpha = 1f
+                    outgoing.scaleX = 1f
+                    outgoing.scaleY = 1f
+                }
+            }.start()
+        incoming.visibility = View.VISIBLE
+        incoming.alpha = 0f
+        incoming.scaleX = 0.94f
+        incoming.scaleY = 0.94f
+        blurRefresh.run()
+        incoming.animate()
+            .alpha(1f)
+            .scaleX(1f).scaleY(1f)
+            .setStartDelay(45L)
+            .setDuration(240L)
+            .setInterpolator(Ui.spring())
+            .start()
     }
 
     /** Search text changes debounce; plain rebuilds (segment taps) are immediate. */

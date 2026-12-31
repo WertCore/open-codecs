@@ -46,8 +46,9 @@ plumbing.)
   density** (2–6). At the top of Library the bottom bar is an iOS 26-style
   floating blurred glass capsule with Library / Collections tabs and a
   separate circular frosted search button; once the grid starts scrolling
-  it morphs into the Library icon plus the Years / Months / All switcher,
-  and tapping the Library icon expands the tabs again. The top header has
+  it crossfades into a separate circular Library button plus a
+  Years / Months / All capsule, and tapping the Library button expands the
+  tabs again. The top header has
   a real blurred backdrop (both Library and Collections) with the large
   title, frosted menu circle and Select capsule, while the grid scrolls
   beneath it. Empty state with the photo-access rationale and grant
