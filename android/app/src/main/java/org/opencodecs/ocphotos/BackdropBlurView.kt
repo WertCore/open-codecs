@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import android.view.View
 import kotlin.math.max
 
@@ -30,10 +31,34 @@ class BackdropBlurView(context: Context) : View(context) {
     private var dirty = true
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
-    /** Request a fresh blur sample on the next draw. */
-    fun markDirty() {
+    private var sampledMs = 0L
+    private var sampleLater = false
+    private val sample = Runnable {
+        sampleLater = false
         dirty = true
         invalidate()
+    }
+
+    /**
+     * Request a fresh blur sample.  While the grid scrolls, this is called for
+     * every frame; behind a blur, 30 samples a second look the same and cost
+     * half of what 60 do, or a quarter of 120.
+     */
+    fun markDirty() {
+        if (sampleLater) return
+        val wait = sampledMs + SAMPLE_MS - SystemClock.uptimeMillis()
+        if (wait <= 0) {
+            sample.run()
+        } else {
+            sampleLater = true
+            postDelayed(sample, wait)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(sample)
+        sampleLater = false
+        super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -54,6 +79,7 @@ class BackdropBlurView(context: Context) : View(context) {
         }
         if (dirty) {
             dirty = false
+            sampledMs = SystemClock.uptimeMillis()
             bmp.eraseColor(fillColor)
             val c = Canvas(bmp)
             c.scale(1f / DOWNSCALE, 1f / DOWNSCALE)
@@ -145,6 +171,7 @@ class BackdropBlurView(context: Context) : View(context) {
     }
 
     private companion object {
+        const val SAMPLE_MS = 32L
         const val DOWNSCALE = 5
         const val BLUR_RADIUS_DP = 18f
     }
