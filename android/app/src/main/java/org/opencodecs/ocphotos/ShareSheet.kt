@@ -37,7 +37,6 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.Executors
@@ -643,8 +642,10 @@ class ShareSheet(
             val totalMs = chosen.sumOf { durationOf(it) }
             val parts = ArrayList<String>(2)
             if (totalMs > 0) parts.add(durationLabelOf(totalMs))
-            if (chosen.any { keyOf(it) in located && !isConverted(it) }) {
-                parts.add(str(R.string.share_location_included))
+            when (locationNotice(chosen)) {
+                LocationNotice.INCLUDED -> parts.add(str(R.string.share_location_included))
+                LocationNotice.POSSIBLE -> parts.add(str(R.string.share_location_possible))
+                LocationNotice.NONE -> Unit
             }
             headerSubtitle.text = parts.joinToString("  ·  ")
             val primary = chosen.first()
@@ -655,31 +656,45 @@ class ShareSheet(
         }
     }
 
-    /** Selected files whose location the recipient would see. */
-    private val located = HashSet<String>()
-    private val locationChecked = HashSet<String>()
+    /**
+     * Whether a file has a location, for those that were looked at.  Null means
+     * that it could not be told.
+     */
+    private val locations = HashMap<String, Boolean?>()
+    private var checkingLocations = false
 
     /** A picture that is encoded anew has no metadata, and so no location. */
     private fun isConverted(item: PhotoItem): Boolean = !item.isVideo && format != PhotoFormat.ORIGINAL
 
+    private fun locationNotice(chosen: List<PhotoItem>): LocationNotice = noticeOf(
+        chosen.filter { !isConverted(it) }.map { if (it.isVideo) null else locations[keyOf(it)] },
+    )
+
     /**
      * Looks for a location in the selected photos, the way the recipient would:
      * where Android removes it from what the app reads, it is not in the copy.
+     * One batch follows the other until all are done; until then, and for
+     * videos, the notice says that there may be one.
      */
     private fun checkLocations() {
-        val unknown = selectedItems().filter { !it.isVideo && locationChecked.add(keyOf(it)) }.take(MAX_CARDS)
-        if (unknown.isEmpty() || closed) return
+        if (checkingLocations || closed) return
+        val batch = selectedItems().filter { !it.isVideo && keyOf(it) !in locations }.take(LOCATION_BATCH)
+        if (batch.isEmpty()) return
+        checkingLocations = true
         val appContext = activity.applicationContext
-        runCatching {
+        try {
             executor.execute {
-                val found = unknown.filter { !closed && ImageDecoder.readLocation(appContext, it.uri) != null }
-                if (found.isEmpty()) return@execute
+                val found = batch.map { keyOf(it) to if (closed) null else ImageDecoder.hasLocation(appContext, it.uri) }
                 activity.runOnUiThread {
+                    checkingLocations = false
                     if (closed) return@runOnUiThread
-                    found.mapTo(located) { keyOf(it) }
+                    locations.putAll(found)
                     updateHeader()
+                    checkLocations()
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            checkingLocations = false
         }
     }
 
@@ -972,7 +987,7 @@ class ShareSheet(
                 PhotoFormat.JPEG -> return writeEncoded(bitmap, dir, ts, index, "jpg", jpeg = true, quality)
                 PhotoFormat.PNG -> return writeEncoded(bitmap, dir, ts, index, "png", jpeg = false, quality = 100)
                 PhotoFormat.ORIGINAL -> {
-                    copyOriginal(item, dir, ts, index)?.let { return it }
+                    runCatching { copyOriginal(item, dir, ts, index) }.getOrNull()?.let { return it }
                     // No readable original: fall back to the decoded pixels.
                     return writeEncoded(bitmap, dir, ts, index, "png", jpeg = false, quality = 100)
                 }
@@ -1007,15 +1022,7 @@ class ShareSheet(
     private fun copyOriginal(item: PhotoItem, dir: File, ts: Long, index: Int): File? {
         val ext = extensionOf(item)
         val file = File(dir, "share-$ts-$index.$ext")
-        var input = runCatching { activity.contentResolver.openInputStream(item.uri) }.getOrNull()
-        if (input == null) {
-            val path = item.uri.path
-            if (!path.isNullOrEmpty()) {
-                input = runCatching { FileInputStream(File(path)) }.getOrNull()
-            }
-        }
-        if (input == null) return null
-        input.use { ins ->
+        MediaAccess.openForCopy(activity, item.uri).use { ins ->
             FileOutputStream(file).use { out -> ins.copyTo(out, 64 * 1024) }
         }
         return file
@@ -1199,6 +1206,7 @@ class ShareSheet(
     companion object {
         private const val MAX_APP_TILES = 12
         private const val MAX_CARDS = 60
+        private const val LOCATION_BATCH = 20
 
         private fun keyOf(item: PhotoItem): String = item.uri.toString()
     }

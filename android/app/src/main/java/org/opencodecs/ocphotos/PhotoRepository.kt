@@ -284,7 +284,9 @@ class PhotoRepository(private val context: Context) {
     /** Resolve an arbitrary list of content/file URIs to items (viewer queue). */
     fun resolveUris(uris: List<Uri>): List<PhotoItem> = uris.mapNotNull { resolveUri(it) }
 
+    /** Null as well for what [MediaAccess] does not let through. */
     fun resolveUri(uri: Uri): PhotoItem? {
+        if (!MediaAccess.isAllowed(context, uri)) return null
         // MediaStore rows resolve fully (date/size/dims/bucket).
         if (isMediaStoreUri(uri)) {
             queryMediaStoreItem(uri)?.let { return it }

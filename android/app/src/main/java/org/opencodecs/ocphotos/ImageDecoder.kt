@@ -302,6 +302,23 @@ object ImageDecoder {
     }
 
     /**
+     * Whether a copy of the photo at [uri] has a location in it, or null when
+     * that cannot be told.
+     */
+    fun hasLocation(context: Context, uri: Uri): Boolean? = try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val bytes = stream.readBytes()
+            // Android reads the metadata of HEIF from API 28 on.
+            if (android.os.Build.VERSION.SDK_INT < 28 && isHeif(bytes)) null
+            else ExifInterface(ByteArrayInputStream(bytes)).getAttribute(ExifInterface.TAG_GPS_LATITUDE) != null
+        }
+    } catch (_: Exception) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
+    }
+
+    /**
      * What the info sheet shows of the EXIF data: "Camera", "Exposure", "GPS" and
      * "Description", each as a line, when the file has them.
      */

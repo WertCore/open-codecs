@@ -26,8 +26,7 @@ class MediaSaver(private val context: Context) {
     fun copy(item: PhotoItem, suffix: String): Uri = create(
         baseName(item) + suffix, extensionOf(item), item.mime, item,
     ) { out ->
-        (context.contentResolver.openInputStream(item.uri) ?: throw IOException("cannot read the original"))
-            .use { it.copyTo(out, 64 * 1024) }
+        MediaAccess.openForCopy(context, item.uri).use { it.copyTo(out, 64 * 1024) }
     }
 
     /**

@@ -19,6 +19,7 @@
     <string name="share_format_original">Original</string>
     <string name="share_video_original">Videos share without re-encoding.</string>
     <string name="share_location_included">Location Included</string>
+    <string name="share_location_possible">May Include Location</string>
     <string name="share_preparing">Preparing…</string>
     <string name="share_add_album">Add to Album</string>
     <string name="share_open_with">Share with Another App</string>

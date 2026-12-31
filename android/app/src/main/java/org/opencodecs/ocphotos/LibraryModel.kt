@@ -243,3 +243,16 @@ fun exposureLabel(iso: Int, focalMm: Int, aperture: Double, seconds: Double): St
     }
     return parts.takeIf { it.isNotEmpty() }?.joinToString("  ·  ")
 }
+
+/** What the share sheet says about places. */
+enum class LocationNotice { INCLUDED, POSSIBLE, NONE }
+
+/**
+ * The notice for files of which each has a location, has none, or is unknown
+ * (null).  Only when all are known to have none is there nothing to say.
+ */
+fun noticeOf(locations: List<Boolean?>): LocationNotice = when {
+    locations.any { it == true } -> LocationNotice.INCLUDED
+    locations.any { it == null } -> LocationNotice.POSSIBLE
+    else -> LocationNotice.NONE
+}
