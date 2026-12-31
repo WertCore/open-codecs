@@ -41,9 +41,9 @@ impl Codec for Avc {
     }
 
     fn create_with_threads(&self, threads: usize) -> Box<dyn FrameDecoder> {
-        Box::new(AvcDecoder {
-            decoder: Decoder::with_threads(threads),
-        })
+        let mut decoder = Decoder::with_threads(threads);
+        decoder.skip_leading();
+        Box::new(AvcDecoder { decoder })
     }
 
     fn parse_config(&self, extradata: &[u8]) -> Result<Config, String> {

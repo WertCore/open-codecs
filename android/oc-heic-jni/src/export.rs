@@ -26,6 +26,9 @@ use crate::video_edit::{bx, hvc1_entry, sound_sample_entry, RenderConfig};
 
 /// What the message of an error starts with when the storage is full.
 pub const NO_SPACE: &str = "EXPORT_NO_SPACE";
+/// And when the sound is in more parts than can be kept in order. The video can be
+/// saved without it.
+pub const SOUND_PARTS: &str = "EXPORT_SOUND_PARTS";
 
 const CANCELLED: &str = "Export cancelled";
 /// Tracks take turns in the file after this long.
@@ -70,6 +73,9 @@ pub fn export_video(
     let work = Work { src, progress, cancelled };
     let movie = mp4(src);
     let file_len = std::fs::metadata(src).map_or(0, |metadata| metadata.len());
+    if !cfg.mute && too_many_parts(src, movie.as_ref()) {
+        return Err(format!("{SOUND_PARTS}: more than {MAX_SAMPLES}"));
+    }
     let smaller = |movie: &&Movie| {
         let track = movie.video_track();
         cfg.export_edge > 0 && track.is_some_and(|track| track.width.min(track.height) > cfg.export_edge)
@@ -133,21 +139,34 @@ impl Source {
     }
 }
 
-/// The most equal samples to copy at once.
+/// The samples of a track.
+struct Samples {
+    list: Vec<Source>,
+    /// Each entry is a run of samples that do not depend on each other, as in
+    /// uncompressed sound.
+    raw: bool,
+}
+
+/// The most samples, or runs of them, to copy: more than a day of video, in 144 MB.
+const MAX_SAMPLES: usize = 3_000_000;
+/// The most samples of a run, which is copied at once.
 const RUN: u32 = 4096;
 
-/// Uncompressed sound, by runs of samples that follow each other in the file.
-fn runs_of(track: &Track) -> Option<Vec<Source>> {
-    let &[(_, duration)] = &track.stts[..] else { return None };
-    let size = *track.stsz.first().filter(|&&size| size > 0 && size < 1024)?;
-    if &track.handler != b"soun" || !track.ctts.is_empty() || track.stsz.len() < 1 << 16 {
+/// A track has more samples than [`MAX_SAMPLES`].
+struct TooMany;
+
+/// Uncompressed sound, by runs of samples that follow each other in the file, also
+/// from one chunk to the next. `None` for all other tracks.
+fn runs_of(track: &Track) -> Option<Result<Vec<Source>, TooMany>> {
+    let &[(total, duration)] = &track.stts[..] else { return None };
+    // Compressed sound has packets of different sizes. The table of these can be
+    // shorter than it says, but the chunks tell how many there are.
+    let size = track.default_sample_size;
+    if &track.handler != b"soun" || !track.ctts.is_empty() || !(1..1024).contains(&size) || duration == 0 {
         return None;
     }
-    if track.stsz.iter().any(|&other| other != size) {
-        return None;
-    }
-    let mut out = Vec::new();
-    let (mut at, mut left) = (0, track.stsz.len() as u32);
+    let mut out: Vec<Source> = Vec::new();
+    let (mut at, mut left) = (0, total);
     let mut runs = track.stsc.iter().peekable();
     let mut in_chunk = 0;
     for (index, &chunk) in track.stco.iter().enumerate() {
@@ -158,26 +177,31 @@ fn runs_of(track: &Track) -> Option<Vec<Source>> {
         let (mut offset, mut here) = (chunk, in_chunk.min(left));
         left -= here;
         while here > 0 {
-            let count = here.min(RUN);
-            let sample = Sample { count, duration, offset: 0, sync: true };
-            out.push(Source { offset, size: size * count, sample, at, edit: None });
+            let joined = out.last_mut().filter(|last| last.offset + last.size as u64 == offset && last.sample.count < RUN);
+            let count = here.min(RUN - joined.as_ref().map_or(0, |last| last.sample.count));
+            if let Some(last) = joined {
+                last.sample.count += count;
+                last.size += size * count;
+            } else if out.len() == MAX_SAMPLES {
+                return Some(Err(TooMany));
+            } else {
+                let sample = Sample { count, duration, offset: 0, sync: true };
+                out.push(Source { offset, size: size * count, sample, at, edit: None });
+            }
             offset = offset.saturating_add((size * count) as u64);
             at += duration as i64 * count as i64;
             here -= count;
         }
     }
-    Some(out)
+    Some(Ok(out))
 }
 
-/// The most samples to copy: more than a day of video, in 144 MB.
-const MAX_SAMPLES: usize = 3_000_000;
-
-fn samples_of(track: &Track) -> Vec<Source> {
+fn samples_of(track: &Track) -> Result<Samples, TooMany> {
     if let Some(runs) = runs_of(track) {
-        return runs;
+        return Ok(Samples { list: runs?, raw: true });
     }
     if track.stsz.len() > MAX_SAMPLES {
-        return Vec::new();
+        return Err(TooMany);
     }
     let runs = |total: usize, runs: Vec<(u32, i64)>| {
         runs.into_iter().flat_map(|(count, v)| std::iter::repeat(v).take(count as usize)).chain(std::iter::repeat(0)).take(total)
@@ -186,7 +210,7 @@ fn samples_of(track: &Track) -> Vec<Source> {
     let durations = runs(table.len(), track.stts.iter().map(|&(n, v)| (n, v as i64)).collect());
     let offsets = runs(table.len(), track.ctts.iter().map(|&(n, v)| (n, v as i64)).collect());
     let mut at = 0;
-    table
+    let list = table
         .into_iter()
         .zip(durations.zip(offsets))
         .enumerate()
@@ -200,7 +224,8 @@ fn samples_of(track: &Track) -> Vec<Source> {
             at += duration;
             Source { offset, size, sample, at: at - duration, edit: None }
         })
-        .collect()
+        .collect();
+    Ok(Samples { list, raw: false })
 }
 
 /// The part of a video to export.
@@ -269,11 +294,11 @@ impl Selection {
     fn new(work: &Work, movie: &Movie, track: &Track, range: Range, file_len: u64) -> Option<Selection> {
         let shown = Shown::of(movie, track)?;
         let video = track.sample_entry.as_ref().filter(|_| &track.handler == b"vide").map(|entry| (work, entry));
-        Selection::of(samples_of(track), track.timescale, video, shown, range, file_len)
+        Selection::of(samples_of(track).ok()?, track.timescale, video, shown, range, file_len)
     }
 
     fn of(
-        mut samples: Vec<Source>,
+        Samples { list: mut samples, raw }: Samples,
         timescale: u32,
         // The file and the sample entry of a video.
         video: Option<(&Work, &SampleEntry)>,
@@ -322,11 +347,12 @@ impl Selection {
                     (cut.begin, cut.end)
                 }
             }
-        } else if samples.first().is_some_and(|s| s.sample.count > 1) {
-            // Uncompressed: exactly what is in the range.
+        } else if raw {
+            // Exactly what is in the range.
             samples.iter_mut().for_each(|s| s.crop(from, to));
             samples.retain(|s| s.sample.count > 0);
             from = from.max(samples.first()?.at);
+            to = to.min(samples.last().map_or(to, |s| s.at + s.sample.duration as i64 * s.sample.count as i64));
             (0, samples.len())
         } else {
             let begin = samples.iter().rposition(|s| s.at <= from).unwrap_or(0).saturating_sub(1);
@@ -560,6 +586,20 @@ fn mp4(src: &str) -> Option<Movie> {
     oc_mp4::open(src).ok().filter(|movie| !movie.tracks.is_empty())
 }
 
+/// Whether the sound of a video cannot be copied only because of its length.
+fn too_many_parts(src: &str, movie: Option<&Movie>) -> bool {
+    match movie {
+        Some(movie) => movie.audio_track().is_some_and(|track| samples_of(track).is_err()),
+        None => {
+            let open = || oc_mkv::IndexedMovie::open_file(File::open(src).ok()?).ok();
+            open().is_some_and(|movie| {
+                let index = movie.audio_track().and_then(|track| movie.track_index(track.number));
+                index.is_some_and(|index| movie.places().iter().filter(|p| p.track == index).count() > MAX_SAMPLES)
+            })
+        }
+    }
+}
+
 /// Whether an exported video has the sound of its source. `false` as well for a
 /// video without sound.
 pub fn keeps_sound(src: &str) -> bool {
@@ -594,6 +634,7 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Option<(Selection, 
         .places()
         .iter()
         .filter(|place| place.track == index)
+        .take(MAX_SAMPLES)
         .map(|place| Source {
             offset: place.offset,
             size: place.size as u32,
@@ -614,7 +655,7 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Option<(Selection, 
     }
     let shown = Shown { delay_ns: 0, first: ticks(track.codec_delay_ns.min(1_000_000_000) as i64), length_ns: None };
     let info = TrackInfo { handler: *b"soun", timescale, sample_entry, width: 0, height: 0, rotation: 0 };
-    Some((Selection::of(samples, timescale, None, shown, range, file_len)?, info))
+    Some((Selection::of(Samples { list: samples, raw: false }, timescale, None, shown, range, file_len)?, info))
 }
 
 fn sound_entry(kind: &[u8; 4], channels: u16, rate: u32, configuration: &[u8]) -> Vec<u8> {
@@ -1233,6 +1274,8 @@ mod tests {
             // Sound is allowed the packet before the first, to start with.
             let before = if video { 0 } else { 48 };
             let (inside, outside): (Vec<_>, Vec<_>) = samples_of(track)
+                .unwrap_or_else(|_| panic!())
+                .list
                 .into_iter()
                 .partition(|s| (start - before..end).contains(&ms(s.shown())) && (video || !mute));
             let known: Pieces = inside.iter().flat_map(|s| data(s).windows(PIECE)).collect();
@@ -1281,7 +1324,7 @@ mod tests {
                 start: track.edit_list[0].media_time + start_ms * track.timescale as i64 / 1000,
                 duration_ns: (end_ms - start_ms) * 1_000_000,
             });
-            for s in samples_of(track) {
+            for s in samples_of(track).unwrap_or_else(|_| panic!()).list {
                 let data = &bytes[s.offset as usize..s.offset as usize + s.size as usize];
                 writer.sample(index, s.sample, data).unwrap();
             }
@@ -1345,38 +1388,101 @@ mod tests {
         std::fs::remove_file(out).unwrap();
     }
 
-    #[test]
-    fn uncompressed_sound_is_cut_to_the_sample() {
-        // Ten seconds of stereo in chunks of 5000, more than are copied at once.
-        let samples: Vec<u8> = (0..480_000u32).flat_map(|i| [i as u8, (i >> 8) as u8, (i >> 16) as u8, 1]).collect();
-        let source = std::env::temp_dir().join(format!("oc-pcm-{}.mov", std::process::id()));
-        let info = TrackInfo {
-            handler: *b"soun",
-            timescale: 48_000,
-            sample_entry: sound_entry(b"sowt", 2, 48_000, &[]),
-            width: 0,
-            height: 0,
-            rotation: 0,
-        };
-        let mut writer = Mp4Writer::new(File::create(&source).unwrap(), vec![info]).unwrap();
-        for run in samples.chunks(5000 * 4) {
-            let sample = Sample { count: run.len() as u32 / 4, duration: 1, offset: 0, sync: true };
-            writer.sample(0, sample, run).unwrap();
+    /// Stereo sound of 16 bits, of which no two moments are the same, in chunks of
+    /// these sizes. The last size repeats. Between two chunks there can be a gap.
+    fn raw_sound(name: &str, moments: u32, chunks: &[u32], gap: usize) -> (String, Vec<u8>) {
+        let samples: Vec<u8> = (0..moments).flat_map(|i| [i as u8, (i >> 8) as u8, (i >> 16) as u8, 1]).collect();
+        let path = std::env::temp_dir().join(format!("oc-pcm-{name}-{}.mov", std::process::id()));
+        let words = |v: &[u32]| v.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+        let full = |kind: &[u8; 4], v: &[u32]| bx(kind, &[&[0; 4][..], &words(v)].concat());
+        let head = bx(b"ftyp", b"qt  \0\0\0\0qt  isom");
+        let (mut data, mut places, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut left = moments;
+        while left > 0 {
+            let size = chunks.get(places.len()).or(chunks.last()).copied().unwrap().min(left);
+            places.push((head.len() + 8 + data.len()) as u32);
+            runs.extend([places.len() as u32, size, 1]);
+            let from = (moments - left) as usize * 4;
+            data.extend(&samples[from..from + size as usize * 4]);
+            data.extend(vec![0xEE; gap]);
+            left -= size;
         }
-        writer.finish().unwrap();
-        let movie = oc_mp4::open(source.to_str().unwrap()).unwrap();
-        let range = Range { start_ns: 1_000_000_000, end_ns: 2_500_000_000, cut: true };
-        let (selection, _) = audio_track(&Work { src: "", progress: &|_| {}, cancelled: &|| false }, &movie, range, u64::MAX).unwrap();
-        assert_eq!((selection.presented.start, selection.presented.duration_ns), (0, 1_500_000_000));
-        assert!(selection.samples.len() < 40);
-        let file = std::fs::read(&source).unwrap();
-        let copied: Vec<u8> = selection
-            .samples
-            .iter()
-            .flat_map(|s| &file[s.offset as usize..s.offset as usize + s.size as usize])
-            .copied()
-            .collect();
-        assert!(copied == samples[48_000 * 4..120_000 * 4]);
+        let entry = sound_entry(b"sowt", 2, 48_000, &[]);
+        let count = places.len() as u32;
+        let tables = [
+            bx(b"stsd", &[words(&[0, 1]), entry].concat()),
+            full(b"stts", &[1, moments, 1]),
+            full(b"stsc", &[vec![count], runs].concat()),
+            full(b"stsz", &[4, moments]),
+            full(b"stco", &[vec![count], places].concat()),
+        ];
+        let media = [
+            full(b"mdhd", &[0, 0, 48_000, moments, 0]),
+            bx(b"hdlr", b"\0\0\0\0\0\0\0\0soun\0\0\0\0\0\0\0\0\0\0\0\0\0"),
+            bx(b"minf", &bx(b"stbl", &tables.concat())),
+        ];
+        let movie = [full(b"mvhd", &[0, 0, 48_000, moments]), bx(b"trak", &bx(b"mdia", &media.concat()))].concat();
+        let file = [head, bx(b"mdat", &data), bx(b"moov", &movie)].concat();
+        std::fs::write(&path, file).unwrap();
+        (path.to_str().unwrap().to_string(), samples)
+    }
+
+    #[test]
+    fn uncompressed_sound_is_cut_to_the_moment() {
+        // Also where the first or the last chunk has a single moment, and where
+        // chunks do not follow each other in the file.
+        let cases: [(&str, &[u32], usize); 6] = [
+            ("large", &[5000], 0),
+            ("first", &[1, 7000], 0),
+            ("first-apart", &[1, 7000], 3),
+            ("single", &[1], 0),
+            ("single-apart", &[1], 5),
+            ("mixed", &[1, 3, 1, 90_000, 1], 1),
+        ];
+        for (name, chunks, gap) in cases {
+            let moments = 100_001;
+            let (source, all) = raw_sound(name, moments, chunks, gap);
+            let movie = oc_mp4::open(&source).unwrap();
+            let file = std::fs::read(&source).unwrap();
+            for (from, to) in [(0, 1), (1, 2), (48_000, 72_000), (0, moments as usize), (99_999, 100_001), (4095, 4097)] {
+                let ns = |moment: usize| (moment as i64 * 1_000_000_000 + 47_999) / 48_000;
+                let range = Range { start_ns: ns(from), end_ns: ns(to), cut: true };
+                let work = Work { src: &source, progress: &|_| {}, cancelled: &|| false };
+                let (selection, info) = audio_track(&work, &movie, range, file.len() as u64).unwrap();
+                // Through the writer, as what counts is the saved file.
+                let out = format!("{source}.cut");
+                let mut writer = Mp4Writer::new(File::create(&out).unwrap(), vec![info]).unwrap();
+                writer.present(0, selection.presented);
+                let mut copier = Copier { file: File::open(&source).unwrap(), selection, next: 0, track: 0 };
+                copier.until(i64::MAX, &mut writer).unwrap();
+                writer.finish().unwrap();
+                let saved = std::fs::read(&out).unwrap();
+                let data = saved.windows(4).position(|w| w == b"mdat").unwrap() + 12;
+                let end = saved.windows(4).rposition(|w| w == b"moov").unwrap() - 4;
+                assert!(saved[data..end] == all[from * 4..to * 4], "{name} {from}..{to}: {} bytes", end - data);
+                let cut = oc_mp4::open(&out).unwrap();
+                assert_eq!(cut.tracks[0].stsz.len(), to - from, "{name}");
+                std::fs::remove_file(out).unwrap();
+            }
+            std::fs::remove_file(source).unwrap();
+        }
+    }
+
+    #[test]
+    fn sound_in_too_many_parts_is_an_error_and_not_silence() {
+        // Three million and one moments that do not follow each other.
+        let (source, _) = raw_sound("parts", MAX_SAMPLES as u32 + 1, &[1], 1);
+        let movie = oc_mp4::open(&source).unwrap();
+        assert!(samples_of(movie.audio_track().unwrap()).is_err());
+        let out = format!("{source}.out");
+        let error = export_video(&source, &out, &RenderConfig::default(), &|_| {}, &|| false).unwrap_err();
+        assert!(error.starts_with(SOUND_PARTS), "{error}");
+        std::fs::remove_file(source).unwrap();
+        // As many that do follow each other are a few runs.
+        let (source, _) = raw_sound("whole", MAX_SAMPLES as u32 + 1, &[1], 0);
+        let movie = oc_mp4::open(&source).unwrap();
+        let samples = samples_of(movie.audio_track().unwrap()).unwrap_or_else(|_| panic!());
+        assert_eq!((samples.raw, samples.list.len()), (true, MAX_SAMPLES / 4096 + 1));
         std::fs::remove_file(source).unwrap();
     }
 

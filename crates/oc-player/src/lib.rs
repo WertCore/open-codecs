@@ -610,9 +610,18 @@ impl VideoState {
                 self.first_pts = Some(sample.pts_ns).filter(|_| !idr);
             } else if let Some(first) = self.first_pts {
                 if sample.pts_ns < first {
+                    // The decoder does not return them, and errors in them are not
+                    // lost pictures.
+                    for unit in units {
+                        if let Ok(Some(frame)) = self.decoder.decode(unit) {
+                            self.take(Ok(frame), None);
+                        }
+                    }
                     return Ok(());
                 }
-                self.first_pts = None;
+                if units.iter().any(|unit| unit.first().is_some_and(|byte| byte & 31 == 5)) {
+                    self.first_pts = None;
+                }
             }
         }
         if self.delayed {

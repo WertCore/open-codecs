@@ -11,6 +11,7 @@ use oc_avc::bitreader::{ebsp_to_rbsp, BitReader};
 use oc_avc::decoder::{parse_slice_header, SliceHeader};
 use oc_avc::nal::NalHeader;
 use oc_avc::param::{ParamSets, Pps, Sps};
+use oc_avc::spec_tables::{CABAC_INIT, RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
 use oc_bitstream::nal::split_length_prefixed;
 use oc_bitstream::rbsp::rbsp_to_ebsp;
 use oc_bitstream::BitWriter;
@@ -193,6 +194,8 @@ const NONE: u32 = u32::MAX;
 struct Picture {
     index: usize,
     idr: bool,
+    /// Its picture parameter set.
+    pps: u32,
     reference: bool,
     poc: i32,
     /// The pictures of both lists of each slice, as many as are active.
@@ -241,8 +244,6 @@ struct Reader {
     params: std::sync::Arc<ParamSets>,
     /// The parameter sets as they are in the file.
     sets: std::sync::Arc<Vec<Vec<u8>>>,
-    /// What lists may still take: 8 million entries, in 32 MB.
-    room: usize,
     references: Vec<Reference>,
     /// Of the reference picture before.
     frame_num: u32,
@@ -252,7 +253,8 @@ struct Reader {
 }
 
 impl Reader {
-    fn read(&mut self, index: usize, sample: &[u8]) -> Option<Picture> {
+    fn read(&mut self, index: usize, sample: &[u8], room: &mut usize) -> Option<Picture> {
+        *room = room.checked_sub(PICTURE)?;
         let mut picture: Option<Picture> = None;
         let mut first: Option<SliceHeader> = None;
         let mut count = 0;
@@ -306,11 +308,11 @@ impl Reader {
                     // In the order of decoding.
                     index as i32 * 2
                 };
-                picture = Some(Picture { index, idr, reference, poc, lists: Vec::new(), unmark: None });
+                picture = Some(Picture { index, idr, pps: slice.pps_id, reference, poc, lists: Vec::new(), unmark: None });
             }
             let picture = picture.as_mut()?;
             let lists = self.lists(&slice, picture.poc, max)?;
-            self.room = self.room.checked_sub(16 + lists[0].len() + lists[1].len())?;
+            *room = room.checked_sub(16 + lists[0].len() + lists[1].len())?;
             picture.lists.push(lists);
             count += 1;
             first.get_or_insert(slice);
@@ -387,7 +389,7 @@ impl Reader {
 
 pub fn splice(mut track: Track) -> Option<Spliced> {
     let config = track.entry.avc_c.clone()?;
-    let (sps, pps, pps_end) = parameter_sets(&config)?;
+    let (sps, pps) = parameter_sets(&config)?;
     let mut params = ParamSets::default();
     let parsed = Sps::parse_nal(sps.first()?).ok()?;
     let plain = parsed.frame_mbs_only_flag
@@ -407,7 +409,6 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
         }
         params.pps.insert(pps.pps_id, std::sync::Arc::new(pps));
     }
-    let free = (0..256).find(|id| !params.pps.contains_key(id))?;
     // By the levels there are, and what the decoder takes.
     if params.sps[&sps_id].width().checked_mul(params.sps[&sps_id].height())? > MAX_PIXELS || track.samples.len() >= NONE as usize {
         return None;
@@ -419,7 +420,7 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
     let count = track.samples.len();
     let first = (0..count).find(|&i| track.keeps(i))?;
     let last = (0..count).rfind(|&i| track.keeps(i))?;
-    let mut plan = Plan { free, order: Vec::new(), edits: BTreeMap::new(), remake: Vec::new(), runs: Vec::new() };
+    let mut plan = Plan { room: 8 << 20, order: Vec::new(), edits: BTreeMap::new(), remake: Vec::new(), runs: Vec::new() };
     let start = keyframe_before(&mut track, first)?;
     // Parts from one IDR picture to the next are independent of each other.
     let mut from = start;
@@ -436,11 +437,10 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
         }
         from = next;
     }
-    let made = plan.remake.len();
-    if made.saturating_mul(sps_now.width() * sps_now.height() * 3 / 2) > track.budget {
+    if plan.remake.len().saturating_mul(sps_now.width() * sps_now.height() * 3 / 2) > track.budget {
         return None;
     }
-    plan.code(&mut track, &sps, &pps, &sps_now)?;
+    plan.code(&mut track, &sets, &params)?;
     let samples = plan
         .order
         .iter()
@@ -451,58 +451,12 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
             (sample, edit)
         })
         .collect();
-    let mut set = BitWriter::new();
-    set.ue(free);
-    set.ue(sps_id);
-    set.flag(false); // entropy_coding_mode_flag
-    set.flag(false); // bottom_field_pic_order_in_frame_present_flag
-    set.ue(0); // num_slice_groups_minus1
-    set.ue(0);
-    set.ue(0);
-    set.flag(false); // weighted_pred_flag
-    set.u(0, 2); // weighted_bipred_idc
-    set.se(0);
-    set.se(0);
-    set.se(0);
-    set.flag(true); // deblocking_filter_control_present_flag
-    set.flag(false); // constrained_intra_pred_flag
-    set.flag(false); // redundant_pic_cnt_present_flag
-    set.trailing();
-    let set = [vec![0x68], rbsp_to_ebsp(&set.into_bytes())].concat();
-    let mut new = config[..pps_end].to_vec();
-    new.extend((set.len() as u16).to_be_bytes());
-    new.extend(&set);
-    new.extend(&config[pps_end..]);
-    // The number of picture parameter sets comes after the others.
-    let at = 6 + sps.iter().map(|nal| nal.len() + 2).sum::<usize>();
-    new[at] = new[at].checked_add(1)?;
     let exact = plan.remake.iter().map(|slot| track.samples[slot.index].shown()).collect();
-    Some(Spliced { samples: in_order(samples), exact, entry: entry_with(&track.entry.raw, &new)? })
+    Some(Spliced { samples: in_order(samples), exact, entry: track.entry.raw.clone() })
 }
 
-fn entry_with(raw: &[u8], config: &[u8]) -> Option<Vec<u8>> {
-    let mut out = raw.get(..86)?.to_vec();
-    let mut rest = &raw[86..];
-    while rest.len() >= 8 {
-        let size = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-        let child = rest.get(..size).filter(|_| size >= 8)?;
-        if &child[4..8] == b"avcC" {
-            out.extend((config.len() as u32 + 8).to_be_bytes());
-            out.extend(b"avcC");
-            out.extend(config);
-        } else {
-            out.extend(child);
-        }
-        rest = &rest[size..];
-    }
-    let size = out.len() as u32;
-    out[..4].copy_from_slice(&size.to_be_bytes());
-    Some(out)
-}
-
-/// The sets of an `avcC` record, and where the last picture parameter set ends.
-/// Only for lengths of four bytes.
-fn parameter_sets(config: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, usize)> {
+/// The sets of an `avcC` record. Only for lengths of four bytes.
+fn parameter_sets(config: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     if config.get(4)? & 3 != 3 {
         return None;
     }
@@ -518,8 +472,7 @@ fn parameter_sets(config: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, usize)> 
         }
         Some(sets)
     };
-    let (sps, pps) = (read(31)?, read(255)?);
-    Some((sps, pps, at))
+    Some((read(31)?, read(255)?))
 }
 
 fn is_idr(track: &mut Track, index: usize) -> Option<bool> {
@@ -543,6 +496,7 @@ fn keyframe_before(track: &mut Track, index: usize) -> Option<usize> {
 #[derive(Clone, Debug)]
 struct Slot {
     index: usize,
+    pps: u32,
     idr: Option<u32>,
     reference: bool,
     frame_num: u32,
@@ -550,9 +504,12 @@ struct Slot {
     unmark: Option<Vec<u32>>,
 }
 
+/// What a picture and its edit take at least, in the unit of [`Plan::room`].
+const PICTURE: usize = 64;
+
 struct Plan {
-    /// Number of the new picture parameter set.
-    free: u32,
+    /// What all lists of all parts may still take: 8 million numbers of four bytes.
+    room: usize,
     /// Samples in the order of decoding.
     order: Vec<usize>,
     edits: BTreeMap<usize, Edit>,
@@ -577,7 +534,6 @@ impl Plan {
         let mut reader = Reader {
             params: params.clone(),
             sets: sets.clone(),
-            room: 8 << 20,
             references: Vec::new(),
             frame_num: 0,
             poc: (0, 0),
@@ -585,12 +541,12 @@ impl Plan {
         };
         let mut pictures = Vec::new();
         for index in from..to {
-            pictures.push(reader.read(index, &track.read(index)?)?);
+            pictures.push(reader.read(index, &track.read(index)?, &mut self.room)?);
         }
         // Another number than that of the next IDR picture.
         let mut idr_id = reader.idr_id ^ 1;
         if to < track.samples.len() && is_idr(track, to)? {
-            reader.read(to, &track.read(to)?)?;
+            reader.read(to, &track.read(to)?, &mut self.room)?;
             idr_id = (0..3).find(|&id| id != reader.idr_id)?;
         }
 
@@ -668,8 +624,10 @@ impl Plan {
                             distances.push(next - last);
                             last = next;
                         }
+                        self.room = self.room.checked_sub(distances.len())?;
                         changes[l] = Some(distances);
                     }
+                    self.room = self.room.checked_sub(16)?;
                     lists.push(changes);
                 }
             }
@@ -692,6 +650,7 @@ impl Plan {
                         distances.push((frame_num as i32 - number(&references[at])) as u32);
                         references.remove(at);
                     }
+                    self.room = self.room.checked_sub(distances.len())?;
                     unmark = Some(distances);
                 } else if references.len() >= limit {
                     references.remove(0);
@@ -708,7 +667,7 @@ impl Plan {
             let poc_lsb = poc as u32 & (sps.max_poc_lsb() - 1);
             if remade.contains(&picture.index) {
                 let idr = (idr && begins).then_some(idr_id);
-                self.remake.push(Slot { index: picture.index, idr, reference, frame_num, poc_lsb, unmark });
+                self.remake.push(Slot { index: picture.index, pps: picture.pps, idr, reference, frame_num, poc_lsb, unmark });
             } else if begins || place > 0 {
                 let headers = Headers { params: params.clone(), frame_num, poc_lsb, unmark, lists };
                 self.edits.insert(picture.index, Edit::Headers(Box::new(headers)));
@@ -726,18 +685,18 @@ impl Plan {
     }
 
     /// Decodes and codes the pictures that need it.
-    fn code(&mut self, track: &mut Track, sps: &[Vec<u8>], pps: &[Vec<u8>], format: &Sps) -> Option<()> {
+    fn code(&mut self, track: &mut Track, sets: &[Vec<u8>], params: &ParamSets) -> Option<()> {
         let slots: BTreeMap<usize, &Slot> = self.remake.iter().map(|slot| (slot.index, slot)).collect();
         for (decoded, shown) in &self.runs {
             let mut decoder = oc_avc::Decoder::with_threads(oc_media::default_threads().min(4));
-            for set in sps.iter().chain(pps) {
+            for set in sets {
                 decoder.decode_nal(set).ok()?;
             }
             let mut shown = shown.iter();
             let mut take = |picture: oc_avc::Picture| {
                 let index = shown.next()?;
                 if let Some(slot) = slots.get(index) {
-                    let nal = code_samples(&picture, slot, self.free, format)?;
+                    let nal = code_samples(&picture, slot, params)?;
                     let mut data = (nal.len() as u32).to_be_bytes().to_vec();
                     data.extend(nal);
                     self.edits.insert(*index, Edit::Made(data));
@@ -760,8 +719,81 @@ impl Plan {
     }
 }
 
-/// A picture of nothing but samples (7.3.5, `I_PCM`).
-fn code_samples(picture: &oc_avc::Picture, slot: &Slot, pps_id: u32, sps: &Sps) -> Option<Vec<u8>> {
+/// Arithmetic coding of the few bins between the samples of two macroblocks
+/// (9.3.4.2). It begins anew after each of them.
+struct Bins {
+    low: u32,
+    range: u32,
+    /// Bits that wait for a carry, and whether the first one of all was left out.
+    waiting: u32,
+    begun: bool,
+    bits: Vec<bool>,
+}
+
+impl Bins {
+    fn new() -> Bins {
+        Bins { low: 0, range: 510, waiting: 0, begun: false, bits: Vec::new() }
+    }
+
+    fn put(&mut self, bit: bool) {
+        if self.begun {
+            self.bits.push(bit);
+        }
+        self.begun = true;
+        self.bits.extend(std::iter::repeat(!bit).take(self.waiting as usize));
+        self.waiting = 0;
+    }
+
+    fn renew(&mut self) {
+        while self.range < 256 {
+            if self.low < 256 {
+                self.put(false);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put(true);
+            } else {
+                self.low -= 256;
+                self.waiting += 1;
+            }
+            self.range <<= 1;
+            self.low <<= 1;
+        }
+    }
+
+    /// A bin of one, with a context: its state, and the more probable value.
+    fn one(&mut self, context: &mut (u8, bool)) {
+        let lps = RANGE_TAB_LPS[context.0 as usize][(self.range >> 6 & 3) as usize] as u32;
+        self.range -= lps;
+        if context.1 {
+            context.0 = TRANS_IDX_MPS[context.0 as usize];
+        } else {
+            self.low += self.range;
+            self.range = lps;
+            context.1 = context.0 == 0;
+            context.0 = TRANS_IDX_LPS[context.0 as usize];
+        }
+        self.renew();
+    }
+
+    fn end(&mut self, bin: bool) {
+        self.range -= 2;
+        if bin {
+            self.low += self.range;
+            self.range = 2;
+        }
+        self.renew();
+        if bin {
+            self.put(self.low >> 9 & 1 == 1);
+            self.bits.extend([self.low >> 8 & 1 == 1, true]);
+        }
+    }
+}
+
+/// A picture of nothing but samples (7.3.5, `I_PCM`), for a picture parameter set
+/// of the stream.
+fn code_samples(picture: &oc_avc::Picture, slot: &Slot, params: &ParamSets) -> Option<Vec<u8>> {
+    let pps = params.pps.get(&slot.pps)?;
+    let sps = params.sps.get(&pps.sps_id)?;
     let (w, h) = (sps.width(), sps.height());
     let planes = [&picture.y, &picture.u, &picture.v];
     if (picture.y.width, picture.y.height) != (w, h) || (picture.u.width, picture.v.width) != (w / 2, w / 2) {
@@ -770,24 +802,58 @@ fn code_samples(picture: &oc_avc::Picture, slot: &Slot, pps_id: u32, sps: &Sps) 
     let mut bits = BitWriter::new();
     bits.ue(0); // first_mb_in_slice
     bits.ue(7); // slice_type: I, as all others of the picture
-    bits.ue(pps_id);
+    bits.ue(slot.pps);
     bits.u(slot.frame_num, sps.log2_max_frame_num_minus4 + 4);
     if let Some(id) = slot.idr {
         bits.ue(id);
     }
     if sps.pic_order_cnt_type == 0 {
         bits.u(slot.poc_lsb, sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
+        if pps.bottom_field_pic_order_in_frame_present_flag {
+            bits.se(0); // delta_pic_order_cnt_bottom
+        }
+    }
+    if pps.redundant_pic_cnt_present_flag {
+        bits.ue(0);
     }
     if slot.reference {
         marking(&mut bits, slot.idr.is_some(), slot.unmark.as_deref());
     }
     bits.se(0); // slice_qp_delta
-    bits.ue(1); // disable_deblocking_filter_idc
+    // Without this, the filter leaves samples as they are all the same: their
+    // quantiser counts as zero (8.7.2.2).
+    if pps.deblocking_filter_control_present_flag {
+        bits.ue(1); // disable_deblocking_filter_idc
+    }
+    // The contexts of mb_type, by how many of the macroblocks at the left and above
+    // are there (9.3.1.1).
+    let qp = 26 + pps.pic_init_qp_minus26;
+    let mut contexts = [3, 4, 5].map(|i| {
+        let (m, n) = CABAC_INIT[i][0];
+        let state = ((m as i32 * qp.clamp(0, 51)) >> 4) + n as i32;
+        let state = state.clamp(1, 126);
+        if state <= 63 { (63 - state as u8, false) } else { (state as u8 - 64, true) }
+    });
+    let mut bins = Bins::new();
+    if pps.entropy_coding_mode_flag {
+        while bits.bit_len() % 8 != 0 {
+            bits.flag(true); // cabac_alignment_one_bit
+        }
+    }
     let mut out = Vec::with_capacity(w * h * 3 / 2 + w * h / 64);
     for my in 0..h / 16 {
         for mx in 0..w / 16 {
-            // mb_type 25, with zeros up to a whole byte before the samples.
-            bits.ue(25);
+            if pps.entropy_coding_mode_flag {
+                if mx + my > 0 {
+                    bins.end(false); // end_of_slice_flag
+                }
+                bins.one(&mut contexts[(mx > 0) as usize + (my > 0) as usize]);
+                bins.end(true); // I_PCM
+                std::mem::replace(&mut bins, Bins::new()).bits.into_iter().for_each(|bit| bits.flag(bit));
+            } else {
+                bits.ue(25); // mb_type
+            }
+            // Zeros up to a whole byte before the samples.
             while bits.bit_len() % 8 != 0 {
                 bits.flag(false);
             }
@@ -800,7 +866,17 @@ fn code_samples(picture: &oc_avc::Picture, slot: &Slot, pps_id: u32, sps: &Sps) 
             }
         }
     }
-    out.push(0x80); // rbsp_trailing_bits
+    if pps.entropy_coding_mode_flag {
+        // The last bit is the one that ends the data.
+        bins.end(true);
+        bins.bits.into_iter().for_each(|bit| bits.flag(bit));
+        while bits.bit_len() % 8 != 0 {
+            bits.flag(false);
+        }
+        out.extend(bits.into_bytes());
+    } else {
+        out.push(0x80); // rbsp_trailing_bits
+    }
     let kind = match (slot.idr, slot.reference) {
         (Some(_), _) => 0x65,
         (None, true) => 0x41,

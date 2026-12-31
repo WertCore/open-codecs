@@ -538,6 +538,10 @@ pub struct Decoder {
     max_long_term_frame_idx: Option<u32>,
     reorder_depth: usize,
     debug: bool,
+    /// See [`Decoder::skip_leading`].
+    skips_leading: bool,
+    /// Epoch and order count of the first picture, unless it is an IDR picture.
+    first: Option<Option<(u32, i32)>>,
 }
 
 impl Default for Decoder {
@@ -590,7 +594,17 @@ impl Decoder {
             max_long_term_frame_idx: None,
             reorder_depth: 16,
             debug: std::env::var_os("OC_AVC_DEBUG").is_some(),
+            skips_leading: false,
+            first: None,
         }
+    }
+
+    /// For players that begin at any keyframe. When that is not an IDR picture,
+    /// others that follow it but are shown before it can depend on pictures that
+    /// were not decoded (H.264 D.2.8). They take part in decoding, but neither they
+    /// nor their errors are returned.
+    pub fn skip_leading(&mut self) {
+        self.skips_leading = true;
     }
 
     /// Feed one NAL unit (without start code). Returns a picture that is
@@ -837,6 +851,9 @@ impl Decoder {
             // pictures still waiting for output belong to the previous epoch.
             self.dpb.clear();
             self.max_long_term_frame_idx = None;
+        } else if self.first.is_none() && self.skips_leading {
+            // Nothing is known of what came before.
+            self.prev_ref_frame_num = sh.frame_num;
         } else {
             self.fill_frame_num_gap(&sps, sh.frame_num);
         }
@@ -1138,7 +1155,11 @@ impl Decoder {
             // Closing the queue tells the decoding thread to finish.
             Work::Thread(queue) => drop(queue),
         }
-        self.output.push((cur.epoch, poc, rc));
+        let first = *self.first.get_or_insert((!cur.is_idr).then_some((cur.epoch, poc)));
+        let leading = first.is_some_and(|(epoch, first)| cur.epoch == epoch && poc < first);
+        if !(leading && self.skips_leading) {
+            self.output.push((cur.epoch, poc, rc));
+        }
         self.bump(self.reorder_depth);
         self.next_ready(self.in_flight - 1)
     }

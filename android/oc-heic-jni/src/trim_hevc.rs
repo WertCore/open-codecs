@@ -194,6 +194,9 @@ struct Headers {
     /// Order count of the last picture that counts for the next one.
     before: i32,
     group: usize,
+    /// What all pictures that are looked at may still take: 8 million numbers of
+    /// four bytes.
+    room: usize,
 }
 
 impl Headers {
@@ -272,11 +275,16 @@ impl Headers {
                         }
                     }
                 }
+                // With its copies and its edit.
+                self.room = self.room.checked_sub(128 + 3 * (new.used.len() + new.held.len()))?;
                 picture = Some(new);
             }
             let picture = picture.as_mut()?;
             if header.slice_type != SliceType::I && header.temporal_mvp {
-                picture.motion.push(collocated(&header, picture)?);
+                let other = collocated(&header, picture)?;
+                if !picture.motion.contains(&other) {
+                    picture.motion.push(other);
+                }
             }
         }
         picture
@@ -318,7 +326,7 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
     let count = track.samples.len();
     let first = (0..count).find(|&i| track.keeps(i))?;
     let last = (0..count).rfind(|&i| track.keeps(i))?;
-    let mut headers = Headers { sets, before: 0, group: 0 };
+    let mut headers = Headers { sets, before: 0, group: 0, room: 8 << 20 };
     let mut plan = Plan { first, head: Vec::new(), scanned: Vec::new(), remake: Vec::new(), renamed: Vec::new(), unnamed: Vec::new(), runs: Vec::new() };
 
     // From where the first picture can be decoded, to where pictures do not

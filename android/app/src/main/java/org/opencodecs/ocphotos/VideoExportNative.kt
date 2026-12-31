@@ -115,6 +115,9 @@ class VideoExportNative {
         /** How [error] starts when the storage is full (`export::NO_SPACE`). */
         const val NO_SPACE = "EXPORT_NO_SPACE"
 
+        /** And when the sound is in too many parts (`export::SOUND_PARTS`). */
+        const val SOUND_PARTS = "EXPORT_SOUND_PARTS"
+
         val libraryLoaded: Boolean get() = HeicNative.libraryLoaded
     }
 }

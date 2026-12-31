@@ -52,6 +52,7 @@
     <string name="video_exporting_percent">Saving video… %1$d%%</string>
     <string name="video_export_failed">Could not save the video.</string>
     <string name="video_export_no_space">There is not enough free storage to save the video.</string>
+    <string name="video_export_sound_parts">The sound of this video is too long to save. Mute the video to save it without sound.</string>
     <string name="video_export_cancelling">Cancelling…</string>
     <string name="video_export_size">Size</string>
     <string name="video_export_size_original">Original (%1$d × %2$d)</string>

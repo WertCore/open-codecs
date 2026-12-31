@@ -57,6 +57,15 @@ struct Span {
     known: bool,
 }
 
+/// The most samples of a file that is not in memory: a day of video and sound, in
+/// 600 MB.
+const MAX_PLACES: usize = 8_000_000;
+
+/// [`max_samples`], with an end for files of any size.
+fn most(length: u64) -> usize {
+    max_samples(usize::try_from(length).unwrap_or(usize::MAX)).min(MAX_PLACES)
+}
+
 struct Reader {
     source: Box<dyn Source>,
     length: u64,
@@ -233,7 +242,7 @@ fn index_segment(
                 children.extend(reader.load(child.pos, child.end)?);
             }
             ID_CLUSTER => {
-                if clusters.len() == max_samples(usize::try_from(reader.length).unwrap_or(usize::MAX)) {
+                if clusters.len() == most(reader.length) {
                     return Err(Error::Truncated("cluster list, which is too long for the file"));
                 }
                 clusters.push(child);
@@ -295,7 +304,7 @@ fn index_cluster(
     let mut pos = cluster.start;
     while let Some(child) = reader.element(pos, cluster.end).map_err(failed)? {
         pos = child.end;
-        if places.len() > max_samples(usize::try_from(reader.length).unwrap_or(usize::MAX)) {
+        if places.len() > most(reader.length) {
             return Err(Error::Truncated("sample list, which is too long for the file"));
         }
         match child.id {

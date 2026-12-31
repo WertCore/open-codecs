@@ -1605,8 +1605,11 @@ class VideoEditor(
         if (cancelled) return
         Log.w("VideoEditor", "export failed: $message")
         toast(
-            if (message?.startsWith(VideoExportNative.NO_SPACE) == true) R.string.video_export_no_space
-            else R.string.video_export_failed,
+            when {
+                message?.startsWith(VideoExportNative.NO_SPACE) == true -> R.string.video_export_no_space
+                message?.startsWith(VideoExportNative.SOUND_PARTS) == true -> R.string.video_export_sound_parts
+                else -> R.string.video_export_failed
+            },
         )
     }
 
