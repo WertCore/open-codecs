@@ -90,8 +90,7 @@ pub fn template(title: &str, catalogue: &[Entry], installed: bool) -> Vec<u8> {
 
     let wide = WIDTH - 2 * MARGIN;
     let mut y = MARGIN;
-    let intro = "Installs video decoders that Windows Media Player, Media Player and other \
-                 apps can use to play your files.";
+    let intro = "Installs video decoders for Windows Media Player, Media Player and other apps.";
     t.control(STATIC, 0, 0xffff, [MARGIN, y, wide, 18], intro);
     y += 24;
     let radio = BS_AUTORADIOBUTTON | WS_TABSTOP;
