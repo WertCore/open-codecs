@@ -81,6 +81,9 @@ pub fn run() -> i32 {
         }
         mutex => mutex,
     };
+    if let Err(error) = install::hold_setup() {
+        return tell(quiet, Err(format!("The setup cannot read its own file: {error}")), "");
+    }
     if on_arm() {
         let error = "Windows on ARM needs decoders of its own, which this setup does not have yet.";
         return tell(quiet, Err(error.to_string()), "");

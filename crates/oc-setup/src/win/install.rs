@@ -4,15 +4,19 @@
 //! mapper of DirectShow look nowhere else, and the packaged Media Player can
 //! load a DLL from `Program Files`, but not from a user's profile.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, FILE_SHARE_READ, MOVEFILE_DELAY_UNTIL_REBOOT,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{
@@ -29,6 +33,18 @@ const CODECS: &str = "Codecs";
 const APPS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\open-codecs";
 const SETUP: &str = "setup.exe";
 const X86: &str = "x86/";
+
+/// The file of this program, open from the start.
+static THIS: Mutex<Option<File>> = Mutex::new(None);
+
+/// Keeps others from replacing the file of this program. A copy of it will run
+/// as an administrator, and it may lie where any program can write.
+pub fn hold_setup() -> io::Result<()> {
+    let path = std::env::current_exe()?;
+    let file = File::options().read(true).share_mode(FILE_SHARE_READ.0).open(path)?;
+    *THIS.lock().unwrap_or_else(|error| error.into_inner()) = Some(file);
+    Ok(())
+}
 
 /// The ids of the installed codecs.
 pub fn installed() -> Vec<String> {
@@ -93,6 +109,8 @@ pub fn install(codecs: &[String]) -> Result<Outcome, String> {
 }
 
 pub fn uninstall() -> Result<Outcome, String> {
+    // It may be the installed copy, which is to go.
+    *THIS.lock().unwrap_or_else(|error| error.into_inner()) = None;
     let dir = directory()?;
     let mut problems = Vec::new();
     for (name, _) in libraries() {
@@ -152,6 +170,8 @@ fn system_program(system: &GUID, name: &str) -> Result<Command, String> {
     let system = folder(system)?;
     let mut command = Command::new(system.join(name));
     command.env("PATH", &system).current_dir(system);
+    // Nor may the DLLs write a log to wherever these say.
+    command.env_remove("OC_MFT_LOG").env_remove("OC_DSHOW_LOG");
     Ok(command)
 }
 
@@ -220,8 +240,10 @@ fn displace(path: &Path) -> io::Result<()> {
 /// Leaves a copy of the setup, to change the choice and to uninstall.
 fn keep_setup(dir: &Path) -> Result<usize, String> {
     let error = |e: io::Error| format!("Cannot copy the setup: {e}");
-    let this = std::env::current_exe().map_err(error)?;
-    let data = fs::read(this).map_err(error)?;
+    let mut this = THIS.lock().unwrap_or_else(|error| error.into_inner());
+    let file = this.as_mut().ok_or_else(|| error(io::ErrorKind::NotFound.into()))?;
+    let mut data = Vec::new();
+    file.rewind().and_then(|()| file.read_to_end(&mut data)).map_err(error)?;
     put(&dir.join(SETUP), &data)?;
     Ok(data.len())
 }
