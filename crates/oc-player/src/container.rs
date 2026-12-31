@@ -7,6 +7,16 @@ use oc_media::Color;
 
 use crate::{Error, MediaInfo, Result};
 
+/// The most samples of a track that are played: a day of sound, or of video with
+/// fifty pictures a second. Compressed tracks do not have more, and a few bytes can
+/// claim any number.
+const MAX_SAMPLES: usize = 4_500_000;
+
+/// [`oc_mp4::Track::sample_table`] of a track with no more than that.
+fn sample_table(track: &oc_mp4::Track) -> Vec<(u64, u32)> {
+    if track.stsz.len() > MAX_SAMPLES { Vec::new() } else { track.sample_table() }
+}
+
 pub struct Mp4Container {
     pub movie: oc_mp4::Movie,
     data: Mp4Data,
@@ -22,7 +32,7 @@ enum Mp4Data {
 impl Mp4Container {
     fn new(movie: oc_mp4::Movie, data: Mp4Data) -> Self {
         let video = movie.tracks.iter().find(|track| &track.handler == b"vide");
-        let video_table = video.map(|track| track.sample_table()).unwrap_or_default();
+        let video_table = video.map(sample_table).unwrap_or_default();
         Mp4Container { movie, data, video_table, audio_table: Vec::new() }
     }
 
@@ -355,7 +365,7 @@ fn mp4_video_plan(movie: &oc_mp4::Movie) -> Result<VideoPlan> {
     let codec = oc_codecs::find(codec_id)
         .ok_or_else(|| Error::new(format!("codec {codec_id} is not registered")))?;
     let config = codec.parse_config(&extradata).map_err(Error::new)?;
-    let table = track.sample_table();
+    let table = sample_table(track);
     let n = table.len().min(track.stsz.len());
 
     let mut dts = Vec::with_capacity(n);
@@ -457,7 +467,7 @@ fn mp4_audio_plan(mp4: &mut Mp4Container, index: usize) -> Result<AudioPlan> {
             return Err(Error::new(format!("unsupported MP4 audio sample entry {name}")));
         }
     };
-    let table = track.sample_table();
+    let table = sample_table(track);
     let first = match table.first() {
         Some(&place) if is_mp3 => mp4.read_sample(place)?,
         _ => Vec::new(),

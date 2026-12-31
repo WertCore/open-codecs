@@ -8,6 +8,8 @@ use std::io::{Cursor, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use oc_heic_jni::export::{export_video, keeps_sound};
+use oc_heic_jni::video_edit::RenderConfig;
 use oc_heic_jni::{decode_heif_capped, decode_heif_hdr, decode_image_hdr, motion, playback::PlaybackHandle};
 
 /// Eight bytes for each pixel of the largest picture.
@@ -291,6 +293,65 @@ fn play(file: &[u8]) -> Result<(), String> {
     handle.next_video_packed(0, 384).map(drop)
 }
 
+/// Cuts a video somewhere in a second that has no keyframe at its ends.
+fn cut(file: &[u8]) -> bool {
+    let path = |name: &str| std::env::temp_dir().join(format!("oc-limits-{}-{name}", std::process::id()));
+    let (source, out) = (path("in.mp4"), path("out.mp4"));
+    std::fs::write(&source, file).unwrap();
+    let begin = Instant::now();
+    let cfg = RenderConfig { trim_start_ns: 300_000_000, trim_end_ns: 900_000_000, ..Default::default() };
+    let (from, to) = (source.to_str().unwrap(), out.to_str().unwrap());
+    let _ = keeps_sound(from);
+    // A damaged time can make a video as long as it wants, and then the user
+    // cancels it.
+    let done = export_video(from, to, &cfg, &|_| {}, &|| begin.elapsed() > TIME / 3).is_ok();
+    let _ = std::fs::remove_file(source);
+    let _ = std::fs::remove_file(out);
+    done
+}
+
+/// Files whose tables claim as much as they can.
+#[test]
+fn tables_of_nothing_take_little() {
+    let words = |words: &[u32]| words.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+    let track = |handler: &[u8; 4], entry: &[u8], size: u32| {
+        let tables = [
+            boxed(b"stsd", &[&words(&[0, 1])[..], entry].concat()),
+            boxed(b"stts", &words(&[0, 1, u32::MAX, 1])),
+            boxed(b"stsc", &words(&[0, 1, 1, u32::MAX, 1])),
+            boxed(b"stsz", &words(&[0, size, u32::MAX])),
+            boxed(b"stco", &words(&[0, 1, 48])),
+        ];
+        let header = boxed(b"mdhd", &words(&[0, 0, 0, 1000, 1000, 0]));
+        let kind = boxed(b"hdlr", &[&words(&[0, 0])[..], handler, &[0; 13]].concat());
+        let media = boxed(b"minf", &boxed(b"stbl", &tables.concat()));
+        boxed(b"trak", &boxed(b"mdia", &[header, kind, media].concat()))
+    };
+    let sound = |kind: &[u8; 4]| boxed(kind, &[&[0; 7][..], &[1], &[0; 8], &[0, 2, 0, 16, 0, 0, 0, 0, 0xBB, 0x80, 0, 0]].concat());
+    let good = include_bytes!("fixtures/av.mp4");
+    // The entry of the video in this file, with its configuration.
+    let at = good.windows(4).rposition(|w| w == b"avc1").unwrap() - 4;
+    let size = u32::from_be_bytes(good[at..at + 4].try_into().unwrap()) as usize;
+    let video = &good[at..at + size];
+    let begin = Instant::now();
+    for (name, tracks) in [
+        ("video", vec![track(b"vide", video, 1)]),
+        ("sound", vec![track(b"soun", &sound(b"sowt"), 1)]),
+        ("both", vec![track(b"vide", video, 100), track(b"soun", &sound(b"mp4a"), 1)]),
+        ("many", vec![track(b"vide", video, 1); 1000]),
+    ] {
+        let movie = boxed(b"moov", &[boxed(b"mvhd", &words(&[0, 0, 0, 1000, 100_000_000])), tracks.concat()].concat());
+        let file = [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"mdat", &vec![1; 12 << 20]), movie].concat();
+        PEAK.store(USED.load(Relaxed), Relaxed);
+        let _ = play(&file);
+        let playing = PEAK.load(Relaxed);
+        PEAK.store(USED.load(Relaxed), Relaxed);
+        cut(&file);
+        println!("{name}: {} MB to play, {} MB to cut", playing >> 20, PEAK.load(Relaxed) >> 20);
+    }
+    println!("{:?}", begin.elapsed());
+}
+
 #[test]
 fn damaged_files_take_little_memory_and_time() {
     let examples: Vec<(&str, Vec<u8>)> = vec![
@@ -314,6 +375,8 @@ fn damaged_files_take_little_memory_and_time() {
         ("uncompressed zlib", uncompressed(false, true)),
         ("uncompressed zlib grid", uncompressed(true, true)),
         ("mp4", include_bytes!("fixtures/av.mp4").to_vec()),
+        ("cut of h264", include_bytes!("fixtures/gop.mp4").to_vec()),
+        ("cut of hevc", include_bytes!("fixtures/pq.mp4").to_vec()),
     ];
     // Just more coefficients than are allowed, in small files.
     for sof in [0xC0, 0xC2] {
@@ -328,6 +391,7 @@ fn damaged_files_take_little_memory_and_time() {
     std::panic::set_hook(Box::new(|info| eprintln!("file {}: {info}", FILE.load(Relaxed))));
     for (name, good) in examples.iter().filter(|(name, _)| only.is_empty() || *name == only) {
         FILE.store(0, Relaxed);
+        let open = if name.starts_with("cut") { cut } else { open };
         assert!(open(good), "{name}: the example itself does not open");
         let places = structure(good);
         let mut random = Random(good.len() as u64);

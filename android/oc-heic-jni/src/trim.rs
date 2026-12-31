@@ -20,8 +20,8 @@ use crate::{trim_avc, trim_hevc};
 pub enum Edit {
     /// Other data altogether.
     Made(Vec<u8>),
-    /// HEVC slices of another type.
-    Kind(u8),
+    /// HEVC slices of another type, or with fewer reference pictures.
+    Slices(Box<trim_hevc::Slices>),
     /// H.264 slices with other headers.
     Headers(Box<trim_avc::Headers>),
 }
@@ -30,7 +30,7 @@ impl Edit {
     pub fn apply(&self, sample: Vec<u8>) -> Result<Vec<u8>, String> {
         match self {
             Edit::Made(data) => Ok(data.clone()),
-            Edit::Kind(kind) => Ok(trim_hevc::with_kind(sample, *kind)),
+            Edit::Slices(slices) => slices.apply(&sample).ok_or_else(|| "cannot write a slice header".to_string()),
             Edit::Headers(headers) => headers.apply(&sample),
         }
     }
@@ -41,11 +41,12 @@ pub struct Spliced {
     pub samples: Vec<Source>,
     /// The sample entry, with a parameter set more than before.
     pub entry: Vec<u8>,
-    /// How many pictures were coded once more.
-    pub remade: usize,
+    /// Times of pictures to look at afterwards, whether they are as before.
+    pub exact: Vec<i64>,
 }
 
-/// The samples of a track with the file they are in.
+/// The samples of a track with the file they are in. All of them are inside of it
+/// and together no larger.
 pub struct Track<'a> {
     pub file: File,
     pub samples: &'a [Source],
@@ -55,12 +56,53 @@ pub struct Track<'a> {
     pub to: i64,
     /// The most that new pictures may take, in bytes.
     pub budget: usize,
+    /// Ends everything as soon as possible.
+    pub cancelled: &'a dyn Fn() -> bool,
+    /// Receives how many samples were read. Each is read a few times at most.
+    pub worked: &'a dyn Fn(usize),
+    pub reads: usize,
 }
 
+/// Pictures with more pixels are not coded once more: those of the largest level
+/// of HEVC have 35.7 million.
+pub const MAX_PIXELS: usize = 36 << 20;
+
+/// Beginning of a sample, for what kind of picture it is.
+const HEAD: u32 = 4096;
+
 impl Track<'_> {
+    /// `None` after a cancellation, too.
     pub fn read(&mut self, index: usize) -> Option<Vec<u8>> {
+        self.read_up_to(index, u32::MAX)
+    }
+
+    fn read_up_to(&mut self, index: usize, most: u32) -> Option<Vec<u8>> {
+        if (self.cancelled)() {
+            return None;
+        }
+        self.reads += 1;
+        (self.worked)(self.reads);
         let sample = &self.samples[index];
-        oc_mp4::read_at(&mut self.file, sample.offset, sample.size as usize).ok()
+        oc_mp4::read_at(&mut self.file, sample.offset, sample.size.min(most) as usize).ok()
+    }
+
+    /// Whether a sample has a unit whose first byte is like this. Units have
+    /// lengths of four bytes.
+    pub fn has_unit(&mut self, index: usize, like: impl Fn(u8) -> bool) -> Option<bool> {
+        for most in [HEAD, u32::MAX] {
+            let data = self.read_up_to(index, most)?;
+            let mut at = 0usize;
+            while let Some(&[a, b, c, d, first]) = data.get(at..at + 5).and_then(|v| <&[u8; 5]>::try_from(v).ok()) {
+                if like(first) {
+                    return Some(true);
+                }
+                at = at.saturating_add(4).saturating_add(u32::from_be_bytes([a, b, c, d]) as usize);
+            }
+            if self.samples[index].size <= most {
+                break;
+            }
+        }
+        Some(false)
     }
 
     pub fn keeps(&self, index: usize) -> bool {
@@ -94,7 +136,7 @@ pub fn in_order(order: Vec<(Source, Option<Edit>)>) -> Vec<Source> {
             if let Some(Edit::Made(data)) = &edit {
                 sample.size = data.len() as u32;
             }
-            sample.edit = edit;
+            sample.edit = edit.map(Box::new);
             sample
         })
         .collect()

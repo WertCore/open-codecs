@@ -15,7 +15,7 @@ use oc_bitstream::nal::split_length_prefixed;
 use oc_bitstream::rbsp::rbsp_to_ebsp;
 use oc_bitstream::BitWriter;
 
-use crate::trim::{in_order, Edit, Spliced, Track};
+use crate::trim::{in_order, Edit, Spliced, Track, MAX_PIXELS};
 
 /// The headers for the slices of a sample.
 #[derive(Clone, Debug)]
@@ -185,6 +185,9 @@ fn marking(w: &mut BitWriter, idr: bool, unmark: Option<&[u32]>) {
     }
 }
 
+/// Where a list has no picture.
+const NONE: u32 = u32::MAX;
+
 /// A coded picture and what it refers to, by the numbers of samples.
 #[derive(Clone, Debug)]
 struct Picture {
@@ -193,7 +196,7 @@ struct Picture {
     reference: bool,
     poc: i32,
     /// The pictures of both lists of each slice, as many as are active.
-    lists: Vec<[Vec<Option<usize>>; 2]>,
+    lists: Vec<[Vec<u32>; 2]>,
     /// Reference pictures that end with this one, when it says so itself.
     unmark: Option<Vec<usize>>,
 }
@@ -236,6 +239,10 @@ fn first_lists(references: &[Reference], frame_num: u32, max: u32, poc: i32, bot
 /// reference pictures.
 struct Reader {
     params: std::sync::Arc<ParamSets>,
+    /// The parameter sets as they are in the file.
+    sets: std::sync::Arc<Vec<Vec<u8>>>,
+    /// What lists may still take: 8 million entries, in 32 MB.
+    room: usize,
     references: Vec<Reference>,
     /// Of the reference picture before.
     frame_num: u32,
@@ -253,15 +260,7 @@ impl Reader {
             let kind = nal[0] & 31;
             if matches!(kind, 7 | 8) {
                 // The same again is common, and anything else is not cut here.
-                let known = match kind {
-                    7 => Sps::parse_nal(nal).ok().is_some_and(|new| {
-                        self.params.sps.get(&new.sps_id).is_some_and(|old| format!("{old:?}") == format!("{new:?}"))
-                    }),
-                    _ => Pps::parse_nal(nal).ok().is_some_and(|new| {
-                        self.params.pps.get(&new.pps_id).is_some_and(|old| format!("{old:?}") == format!("{new:?}"))
-                    }),
-                };
-                known.then_some(())?;
+                self.sets.iter().any(|set| set == nal).then_some(())?;
                 continue;
             }
             if matches!(kind, 2..=4 | 20 | 21) {
@@ -310,7 +309,9 @@ impl Reader {
                 picture = Some(Picture { index, idr, reference, poc, lists: Vec::new(), unmark: None });
             }
             let picture = picture.as_mut()?;
-            picture.lists.push(self.lists(&slice, picture.poc, max)?);
+            let lists = self.lists(&slice, picture.poc, max)?;
+            self.room = self.room.checked_sub(16 + lists[0].len() + lists[1].len())?;
+            picture.lists.push(lists);
             count += 1;
             first.get_or_insert(slice);
         }
@@ -344,7 +345,7 @@ impl Reader {
     }
 
     /// The active pictures of both lists (8.2.4).
-    fn lists(&self, slice: &SliceHeader, poc: i32, max: u32) -> Option<[Vec<Option<usize>>; 2]> {
+    fn lists(&self, slice: &SliceHeader, poc: i32, max: u32) -> Option<[Vec<u32>; 2]> {
         if slice.slice_type == 2 {
             return Some([Vec::new(), Vec::new()]);
         }
@@ -354,8 +355,8 @@ impl Reader {
         let active = [slice.num_ref_idx_l0_active_minus1, slice.num_ref_idx_l1_active_minus1].map(|n| n as usize + 1);
         let mut out = [Vec::new(), Vec::new()];
         for (l, list) in lists.into_iter().enumerate().take(1 + both as usize) {
-            let mut list: Vec<Option<usize>> = list.into_iter().map(Some).collect();
-            list.resize(active[l], None);
+            let mut list: Vec<u32> = list.into_iter().map(|index| index as u32).collect();
+            list.resize(active[l], NONE);
             let mut number = slice.frame_num as i32;
             for (at, change) in changes[l].iter().enumerate() {
                 let distance = change.abs_diff_pic_num_minus1 as i32 + 1;
@@ -366,17 +367,17 @@ impl Reader {
                 };
                 number = number.rem_euclid(max as i32);
                 let wanted = if number > slice.frame_num as i32 { number - max as i32 } else { number };
-                let found = self.references.iter().find(|r| picture_number(r, slice.frame_num, max) == wanted)?.index;
+                let found = self.references.iter().find(|r| picture_number(r, slice.frame_num, max) == wanted)?.index as u32;
                 if at >= active[l] {
                     return None;
                 }
-                list.insert(at, Some(found));
+                list.insert(at, found);
                 let mut place = 0;
                 list.retain(|&entry| {
                     place += 1;
-                    place - 1 <= at || entry != Some(found)
+                    place - 1 <= at || entry != found
                 });
-                list.resize(active[l], None);
+                list.resize(active[l], NONE);
             }
             out[l] = list;
         }
@@ -407,7 +408,12 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
         params.pps.insert(pps.pps_id, std::sync::Arc::new(pps));
     }
     let free = (0..256).find(|id| !params.pps.contains_key(id))?;
+    // By the levels there are, and what the decoder takes.
+    if params.sps[&sps_id].width().checked_mul(params.sps[&sps_id].height())? > MAX_PIXELS || track.samples.len() >= NONE as usize {
+        return None;
+    }
     let params = std::sync::Arc::new(params);
+    let sets = std::sync::Arc::new([sps.clone(), pps.clone()].concat());
     let sps_now = params.sps[&sps_id].clone();
 
     let count = track.samples.len();
@@ -424,14 +430,14 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
         }
         let gone = (from..next).any(|i| !track.keeps(i));
         if gone {
-            plan.part(&mut track, &params, from, next.min(last + 1))?;
+            plan.part(&mut track, &params, &sets, from, next.min(last + 1))?;
         } else {
             plan.order.extend(from..next);
         }
         from = next;
     }
     let made = plan.remake.len();
-    if made * sps_now.width() * sps_now.height() * 3 / 2 > track.budget {
+    if made.saturating_mul(sps_now.width() * sps_now.height() * 3 / 2) > track.budget {
         return None;
     }
     plan.code(&mut track, &sps, &pps, &sps_now)?;
@@ -470,7 +476,8 @@ pub fn splice(mut track: Track) -> Option<Spliced> {
     // The number of picture parameter sets comes after the others.
     let at = 6 + sps.iter().map(|nal| nal.len() + 2).sum::<usize>();
     new[at] = new[at].checked_add(1)?;
-    Some(Spliced { samples: in_order(samples), entry: entry_with(&track.entry.raw, &new)?, remade: made })
+    let exact = plan.remake.iter().map(|slot| track.samples[slot.index].shown()).collect();
+    Some(Spliced { samples: in_order(samples), exact, entry: entry_with(&track.entry.raw, &new)? })
 }
 
 fn entry_with(raw: &[u8], config: &[u8]) -> Option<Vec<u8>> {
@@ -520,9 +527,7 @@ fn is_idr(track: &mut Track, index: usize) -> Option<bool> {
     if !sample.sample.sync {
         return Some(false);
     }
-    let data = track.read(index)?;
-    let kinds = split_length_prefixed(&data, 4).into_iter().map(|nal| nal[0] & 31);
-    Some(kinds.into_iter().any(|kind| kind == 5))
+    track.has_unit(index, |byte| byte & 31 == 5)
 }
 
 fn keyframe_before(track: &mut Track, index: usize) -> Option<usize> {
@@ -563,6 +568,7 @@ impl Plan {
         &mut self,
         track: &mut Track,
         params: &std::sync::Arc<ParamSets>,
+        sets: &std::sync::Arc<Vec<Vec<u8>>>,
         from: usize,
         to: usize,
     ) -> Option<()> {
@@ -570,6 +576,8 @@ impl Plan {
         let (max, limit) = (sps.max_frame_num(), sps.max_num_ref_frames.max(1) as usize);
         let mut reader = Reader {
             params: params.clone(),
+            sets: sets.clone(),
+            room: 8 << 20,
             references: Vec::new(),
             frame_num: 0,
             poc: (0, 0),
@@ -593,19 +601,22 @@ impl Plan {
         // The part needs an IDR picture of its own if the one it had is gone.
         let begins = !track.keeps(from);
         let head = kept[0];
+        // Those that are shown before the first one as it was cannot be referred to
+        // by others.
+        let early = |picture: &Picture| begins && picture.poc < head.poc;
+        let before: HashSet<usize> = kept.iter().filter(|p| early(p)).map(|p| p.index).collect();
         let mut remade: HashSet<usize> = HashSet::new();
         for picture in &kept {
-            let early = begins && picture.poc < head.poc;
-            let lost = picture.lists.iter().flatten().flatten().any(|entry| match entry {
-                Some(index) => !track.keeps(*index),
-                None => false,
+            let entries = || picture.lists.iter().flatten().flatten();
+            let lost = entries().any(|&index| {
+                index != NONE && (!track.keeps(index as usize) || before.contains(&(index as usize)))
             });
             // Direct prediction looks at the motion of this one, which a new
             // picture does not have.
-            let motion = picture.lists.iter().any(|lists| lists[1].first().is_some_and(|entry| {
-                entry.map_or(true, |index| remade.contains(&index))
-            }));
-            if begins && picture.index == head.index || early || lost || motion {
+            let motion = picture.lists.iter().filter_map(|lists| lists[1].first()).any(|&index| {
+                index == NONE || remade.contains(&(index as usize))
+            });
+            if begins && picture.index == head.index || early(picture) || lost || motion {
                 remade.insert(picture.index);
             }
         }
@@ -620,8 +631,6 @@ impl Plan {
             order.extend(&kept);
         }
         let base = if begins { order[0].poc } else { 0 };
-        // Those before the first one as it was cannot be referred to.
-        let early = |picture: &Picture| begins && picture.poc < head.poc;
 
         let mut references: Vec<Reference> = Vec::new();
         let mut before: Option<u32> = None;
@@ -646,15 +655,16 @@ impl Plan {
                     let found = first_lists(&references, frame_num, max, poc, both);
                     let mut changes = [None, None];
                     for l in 0..1 + both as usize {
-                        let same = wanted[l].iter().enumerate().all(|(i, entry)| found[l].get(i) == entry.as_ref());
+                        let same = wanted[l].iter().enumerate().all(|(i, &entry)| {
+                            entry == NONE && found[l].get(i).is_none() || found[l].get(i).is_some_and(|&index| index as u32 == entry)
+                        });
                         if same {
                             continue;
                         }
                         let mut last = frame_num as i32;
                         let mut distances = Vec::new();
-                        for entry in &wanted[l] {
-                            let Some(index) = entry else { break };
-                            let next = number(references.iter().find(|r| r.index == *index)?);
+                        for &index in wanted[l].iter().take_while(|&&index| index != NONE) {
+                            let next = number(references.iter().find(|r| r.index as u32 == index)?);
                             distances.push(next - last);
                             last = next;
                         }
@@ -717,6 +727,7 @@ impl Plan {
 
     /// Decodes and codes the pictures that need it.
     fn code(&mut self, track: &mut Track, sps: &[Vec<u8>], pps: &[Vec<u8>], format: &Sps) -> Option<()> {
+        let slots: BTreeMap<usize, &Slot> = self.remake.iter().map(|slot| (slot.index, slot)).collect();
         for (decoded, shown) in &self.runs {
             let mut decoder = oc_avc::Decoder::with_threads(oc_media::default_threads().min(4));
             for set in sps.iter().chain(pps) {
@@ -725,7 +736,7 @@ impl Plan {
             let mut shown = shown.iter();
             let mut take = |picture: oc_avc::Picture| {
                 let index = shown.next()?;
-                if let Some(slot) = self.remake.iter().find(|slot| slot.index == *index) {
+                if let Some(slot) = slots.get(index) {
                     let nal = code_samples(&picture, slot, self.free, format)?;
                     let mut data = (nal.len() as u32).to_be_bytes().to_vec();
                     data.extend(nal);

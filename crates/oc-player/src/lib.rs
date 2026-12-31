@@ -364,6 +364,11 @@ struct VideoState {
     /// Time of the last frame that was handed out.
     shown: Option<i64>,
     leading: LeadingPictures,
+    /// The same for H.264, which has no type of its own for them: whether nothing
+    /// was decoded yet, and the time of the first picture unless it is an IDR
+    /// picture. Those shown before it may refer to what is not there.
+    fresh: bool,
+    first_pts: Option<i64>,
     flushed: bool,
     /// Whether times may be off since a picture was lost, for which there can
     /// be more than one error.
@@ -395,9 +400,13 @@ impl LeadingPictures {
 
     /// Whether the picture in these units is skipped.
     fn skips(&mut self, units: &[&[u8]]) -> bool {
-        let kinds = units.iter().filter(|unit| !unit.is_empty()).map(|unit| unit[0] >> 1 & 63);
         let mut skips = false;
-        for kind in kinds {
+        for unit in units.iter().filter(|unit| !unit.is_empty()) {
+            let kind = unit[0] >> 1 & 63;
+            // Further slices of a picture say nothing new.
+            if kind < 32 && unit.get(2).map_or(true, |byte| byte & 0x80 == 0) {
+                continue;
+            }
             match kind {
                 8 | 9 => skips = self.skipped,
                 // Broken links are like the start of a stream.
@@ -430,6 +439,8 @@ impl VideoState {
             latest: None,
             shown: None,
             leading: LeadingPictures::new(),
+            fresh: true,
+            first_pts: None,
             flushed: false,
             damaged: false,
             lost: 0,
@@ -454,6 +465,8 @@ impl VideoState {
         self.pending.clear();
         self.latest = None;
         self.leading = LeadingPictures::new();
+        self.fresh = true;
+        self.first_pts = None;
         self.flushed = false;
         self.damaged = false;
     }
@@ -591,6 +604,17 @@ impl VideoState {
             self.lose(format!("sample {}: unrecognized framing", sample.source_index));
             return Ok(());
         };
+        if self.plan.codec_id == "avc" {
+            if std::mem::take(&mut self.fresh) {
+                let idr = units.iter().any(|unit| unit.first().is_some_and(|byte| byte & 31 == 5));
+                self.first_pts = Some(sample.pts_ns).filter(|_| !idr);
+            } else if let Some(first) = self.first_pts {
+                if sample.pts_ns < first {
+                    return Ok(());
+                }
+                self.first_pts = None;
+            }
+        }
         if self.delayed {
             let skipped = self.plan.codec_id == "hevc" && self.leading.skips(&units);
             if !skipped {

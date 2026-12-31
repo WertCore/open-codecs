@@ -19,9 +19,12 @@ pub struct TrackInfo {
     pub rotation: u16,
 }
 
-/// Times and kind of a sample.
+/// Times and kind of a sample, or of several equal ones at once, as each moment of
+/// uncompressed sound is a sample.
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
+    pub count: u32,
+    /// Of each one.
     pub duration: u32,
     /// From decoding to presentation.
     pub offset: i32,
@@ -44,8 +47,9 @@ struct TrackState {
     presented: Option<Presented>,
     /// Offset and number of samples of each run of samples in the file.
     chunks: Vec<(u64, u32)>,
-    sizes: Vec<u32>,
+    count: u32,
     /// Runs of equal values.
+    sizes: Vec<(u32, u32)>,
     durations: Vec<(u32, u32)>,
     offsets: Vec<(u32, i32)>,
     syncs: Vec<u32>,
@@ -75,6 +79,7 @@ impl Mp4Writer {
                     info,
                     presented: None,
                     chunks: Vec::new(),
+                    count: 0,
                     sizes: Vec::new(),
                     durations: Vec::new(),
                     offsets: Vec::new(),
@@ -110,17 +115,18 @@ impl Mp4Writer {
         self.write(data)?;
         let state = &mut self.tracks[track];
         match state.chunks.last_mut() {
-            Some((_, count)) if self.last_track == Some(track) && *count < 64 => *count += 1,
-            _ => state.chunks.push((at, 1)),
+            Some((_, count)) if self.last_track == Some(track) && *count < 64 => *count += sample.count,
+            _ => state.chunks.push((at, sample.count)),
         }
         self.last_track = Some(track);
-        state.sizes.push(data.len() as u32);
-        extend(&mut state.durations, sample.duration);
-        extend(&mut state.offsets, sample.offset);
-        if sample.sync {
-            state.syncs.push(state.sizes.len() as u32);
+        state.count += sample.count;
+        extend(&mut state.sizes, sample.count, data.len() as u32 / sample.count.max(1));
+        extend(&mut state.durations, sample.count, sample.duration);
+        extend(&mut state.offsets, sample.count, sample.offset);
+        if sample.sync && sample.count == 1 {
+            state.syncs.push(state.count);
         }
-        state.ticks += sample.duration as u64;
+        state.ticks += sample.duration as u64 * sample.count as u64;
         Ok(())
     }
 
@@ -158,10 +164,10 @@ impl Mp4Writer {
     }
 }
 
-fn extend<T: PartialEq>(runs: &mut Vec<(u32, T)>, value: T) {
+fn extend<T: PartialEq>(runs: &mut Vec<(u32, T)>, more: u32, value: T) {
     match runs.last_mut() {
-        Some((count, last)) if *last == value => *count += 1,
-        _ => runs.push((1, value)),
+        Some((count, last)) if *last == value => *count += more,
+        _ => runs.push((more, value)),
     }
 }
 
@@ -287,7 +293,7 @@ impl TrackState {
             }
             out.extend(atom(b"ctts", &list));
         }
-        if self.syncs.len() != self.sizes.len() {
+        if self.syncs.len() as u32 != self.count && &self.info.handler == b"vide" {
             let mut list = table(0, self.syncs.len());
             self.syncs.iter().for_each(|&sync| put32(&mut list, sync));
             out.extend(atom(b"stss", &list));
@@ -305,9 +311,17 @@ impl TrackState {
             put32(&mut list, 1);
         }
         out.extend(atom(b"stsc", &list));
-        let mut list = vec![0; 8];
-        put32(&mut list, self.sizes.len() as u32);
-        self.sizes.iter().for_each(|&size| put32(&mut list, size));
+        let mut list = vec![0; 4];
+        if let [(count, size @ 1..)] = self.sizes[..] {
+            put32(&mut list, size);
+            put32(&mut list, count);
+        } else {
+            put32(&mut list, 0);
+            put32(&mut list, self.count);
+            for &(count, size) in &self.sizes {
+                (0..count).for_each(|_| put32(&mut list, size));
+            }
+        }
         out.extend(atom(b"stsz", &list));
         let mut list = table(0, self.chunks.len());
         let wide = self.chunks.last().is_some_and(|chunk| chunk.0 > u32::MAX as u64);
