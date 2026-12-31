@@ -200,11 +200,18 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
         return Err(Error::Malformed("XLL navigation table size"));
     }
     let mut sizes = Vec::with_capacity(pieces);
+    let mut used = 0;
     for band in 0..bands {
         for _ in 0..header.segments {
             for set in &sets {
                 if set.bands.len() > band {
-                    sizes.push(r.u(header.size_bits)? as usize + 1);
+                    // Together within the frame, so sums of them fit a `usize`.
+                    let size = r.u(header.size_bits)? as usize;
+                    if size >= data.len() - used {
+                        return Err(Error::Malformed("XLL navigation table size"));
+                    }
+                    used += size + 1;
+                    sizes.push(size + 1);
                 }
             }
         }
@@ -230,8 +237,7 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let body = &data[end..];
-    let used = sizes.iter().sum::<usize>();
-    let beyond = body.len() > used.saturating_add(3);
+    let beyond = body.len() > used + 3;
     // Frames with four bands stop at the first one.
     let after_first: usize = sets.len() * header.segments;
     let start = sizes[..after_first].iter().sum::<usize>();

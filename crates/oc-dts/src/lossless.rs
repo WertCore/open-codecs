@@ -25,22 +25,30 @@ pub struct Output {
 pub struct Joints {
     speakers: Vec<u32>,
     delays: Vec<Delays>,
+    /// Channels whose history was compared with the delays, and how many of
+    /// them were equal.
+    #[cfg(test)]
+    pub checked: (usize, usize),
 }
 
 impl Joints {
     /// Makes the delays fit a frame. At the start of a stream or after a gap
-    /// they come with the frame, but only for channels without a mix. Returns
-    /// whether all are known.
-    fn prepare(&mut self, speakers: &[u32], history: Vec<Delays>, mixed: bool) -> bool {
-        if self.speakers == speakers && self.delays.len() == speakers.len() {
+    /// they come from `history`, which every frame has. For a channel with a mix
+    /// the frame has those of the mix instead, given as `None`, and the delays
+    /// start from zero. Returns whether all are known.
+    fn prepare(&mut self, speakers: &[u32], history: Vec<Option<Delays>>) -> bool {
+        if self.speakers == speakers {
+            #[cfg(test)]
+            for (history, delays) in history.iter().zip(&self.delays) {
+                self.checked.0 += history.is_some() as usize;
+                self.checked.1 += (history.as_ref() == Some(delays)) as usize;
+            }
             return true;
         }
         self.speakers = speakers.to_vec();
-        self.delays = history;
-        if mixed {
-            self.delays.fill(Delays::default());
-        }
-        !mixed
+        let known = history.iter().all(Option::is_some);
+        self.delays = history.into_iter().map(Option::unwrap_or_default).collect();
+        known
     }
 }
 
@@ -61,14 +69,16 @@ pub fn assemble(
         limit(&mut out);
         return Ok((out, single));
     };
-    let mut history = Vec::new();
-    let mut mixed = false;
+    let mut history: Vec<Option<Delays>> = Vec::new();
     let upper = sets
         .iter()
         .zip(upper)
         .map(|(set, upper)| {
-            history.extend(upper.history);
-            mixed |= set.header.is_mixed_in();
+            if set.header.is_mixed_in() {
+                let targets = set.header.downmix.len();
+                history.iter_mut().take(targets).for_each(|v| *v = None);
+            }
+            history.extend(upper.history.into_iter().map(Some));
             Set {
                 header: set.header.of_upper_band(),
                 low: vec![LowPart::default(); set.header.channels],
@@ -79,7 +89,7 @@ pub fn assemble(
         .collect();
     let mut out = assemble_band(sets, core)?;
     let upper = assemble_band(upper, None)?;
-    let known = joints.prepare(&out.speakers, history, mixed);
+    let known = joints.prepare(&out.speakers, history);
     let channels = out.samples.iter_mut().zip(upper.samples);
     for ((low, high), delays) in channels.zip(&mut joints.delays) {
         *low = bands::join(std::mem::take(low), high, delays);

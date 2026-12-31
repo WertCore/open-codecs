@@ -313,7 +313,12 @@ impl Decoder {
         match lossless {
             Some(sets) => {
                 let settled = lossy.as_ref().map_or(true, Lossy::is_settled);
-                finish_lossless(profile, sets, planes, settled, dropped, &mut self.joints)
+                let result =
+                    finish_lossless(profile, sets, planes, settled, dropped, &mut self.joints);
+                if result.is_err() {
+                    self.joints = Joints::default();
+                }
+                result
             }
             None => {
                 let Some(planes) = planes else {
@@ -698,4 +703,36 @@ fn finish_lossless(
         beyond,
         dropped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The encoder writes the state of its band filter into every frame. That
+    /// ours is the same proves the filter without another decoder. For a local
+    /// run: `OC_DTS_SAMPLES=<directory> cargo test -p oc-dts -- --ignored`.
+    #[test]
+    #[ignore = "needs sample files"]
+    fn the_band_filter_has_the_state_of_the_encoder() {
+        let directory = std::env::var("OC_DTS_SAMPLES").expect("OC_DTS_SAMPLES names a directory");
+        let mut total = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let extension = path.extension().and_then(|e| e.to_str());
+            if !matches!(extension, Some("dts" | "dtshd")) {
+                continue;
+            }
+            let data = std::fs::read(&path).unwrap();
+            let mut decoder = Decoder::new();
+            for unit in crate::stream::Units::new(&data) {
+                let _ = decoder.decode_frame(unit);
+            }
+            let (channels, equal) = decoder.joints.checked;
+            assert_eq!(channels, equal, "{}", path.display());
+            total += channels;
+        }
+        println!("{total} channel histories compared");
+        assert!(total > 0, "no stream above 96 kHz");
+    }
 }
