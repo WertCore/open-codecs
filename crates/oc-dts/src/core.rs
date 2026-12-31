@@ -90,7 +90,7 @@ impl Core {
             Some(&n) if n != count => return Err(Error::Malformed("primary channel count")),
             Some(_) => {}
         }
-        let coding = read_coding(&mut r, count)?;
+        let coding = read_coding(&mut r, count, 0)?;
         if header.crc_present {
             r.skip(16)?;
         }
@@ -129,7 +129,7 @@ impl Core {
                 parts,
             };
             let channels = &mut self.channels;
-            let sides = read_side(&mut r, &frame.coding, channels, subframe)?;
+            let sides = read_side(&mut r, &frame.coding, channels, &[], subframe)?;
             if header.dynamic_range {
                 frame.range_codes.push(r.u(8)? as u8);
             }
@@ -141,7 +141,15 @@ impl Core {
                 let count = if header.lfe_factor == 64 { 4 } else { 2 };
                 read_lfe(&mut r, count * parts, &mut self.lfe)?;
             }
-            read_audio(&mut r, switches, &frame.coding, &sides, channels, subframe)?;
+            read_audio(
+                &mut r,
+                switches,
+                &frame.coding,
+                &sides,
+                channels,
+                &[],
+                subframe,
+            )?;
             frame.parts.push(parts);
             start += parts * 8;
         }

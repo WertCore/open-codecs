@@ -47,7 +47,11 @@ impl Coding {
 }
 
 /// Reads the coding header of `count` channels, without its checksum.
-pub fn read_coding(r: &mut BitReader, count: usize) -> Result<Vec<Coding>, Error> {
+///
+/// Joint coding numbers its source channels from the first core channel, so a
+/// channel extension passes how many channels come `before` its own (6.4.3:
+/// the source index is smaller than that of the channel itself).
+pub fn read_coding(r: &mut BitReader, count: usize, before: usize) -> Result<Vec<Coding>, Error> {
     let mut set = vec![Coding::default(); count];
     for c in &mut set {
         c.bands = r.u(5)? as usize + 2;
@@ -79,9 +83,6 @@ pub fn read_coding(r: &mut BitReader, count: usize) -> Result<Vec<Coding>, Error
             }
         }
     }
-    if std::env::var("OCDBG").is_ok() {
-        eprintln!("{set:?}");
-    }
     for (index, c) in set.iter().enumerate() {
         if c.bands > BANDS {
             return Err(Error::Malformed("active subband count"));
@@ -89,7 +90,7 @@ pub fn read_coding(r: &mut BitReader, count: usize) -> Result<Vec<Coding>, Error
         if c.scale_book == 7 || c.abits_book == 7 {
             return Err(Error::Malformed("reserved code book"));
         }
-        if c.joint > count || c.joint == index + 1 {
+        if c.joint > before + count || c.joint == before + index + 1 {
             return Err(Error::Malformed("joint intensity source channel"));
         }
     }
@@ -162,11 +163,16 @@ pub struct Side {
     joint_scales: [i64; BANDS],
 }
 
+/// Channels coded before a set, with their active subbands: possible sources
+/// of joint intensity coding.
+pub type Earlier<'a> = &'a [(usize, &'a Channel)];
+
 /// Reads the side information of all channels up to the joint scale factors.
 pub fn read_side(
     r: &mut BitReader,
     set: &[Coding],
     channels: &mut [Channel],
+    earlier: Earlier,
     subframe: Subframe,
 ) -> Result<Vec<Side>, Error> {
     let tables = books();
@@ -230,7 +236,12 @@ pub fn read_side(
     }
     for (index, c) in set.iter().enumerate() {
         if c.joint > 0 {
-            for band in c.bands..set[c.joint - 1].bands {
+            let source = c.joint - 1;
+            let end = match earlier.get(source) {
+                Some(&(bands, _)) => bands,
+                None => set[source - earlier.len()].bands,
+            };
+            for band in c.bands..end {
                 sides[index].joint_scales[band] = read_joint_scale(r, joint_books[index])?;
             }
         }
@@ -353,6 +364,7 @@ pub fn read_audio(
     set: &[Coding],
     sides: &[Side],
     channels: &mut [Channel],
+    earlier: Earlier,
     subframe: Subframe,
 ) -> Result<(), Error> {
     let steps = if switches.lossless_steps {
@@ -420,11 +432,18 @@ pub fn read_audio(
         if c.joint == 0 {
             continue;
         }
-        for band in c.bands..set[c.joint - 1].bands {
-            let scale = sides[index].joint_scales[band];
-            for row in start..start + subframe.parts * 8 {
-                let source = channels[c.joint - 1].rows[row][band];
-                channels[index].rows[row][band] = scale_joint(source, scale);
+        let source = c.joint - 1;
+        for row in start..start + subframe.parts * 8 {
+            let (end, from) = match earlier.get(source) {
+                Some(&(bands, channel)) => (bands, channel.rows[row]),
+                None => {
+                    let source = source - earlier.len();
+                    (set[source].bands, channels[source].rows[row])
+                }
+            };
+            let to = &mut channels[index].rows[row];
+            for band in c.bands..end {
+                to[band] = scale_joint(from[band], sides[index].joint_scales[band]);
             }
         }
     }
@@ -525,6 +544,25 @@ mod tests {
         assert_eq!(read_blocks(&mut r, 1), Ok([0, -1, 0, 1, 1, 1, 1, 1]));
         r.set_bit_pos(7);
         assert!(read_blocks(&mut r, 1).is_err(), "81 needs a fifth digit");
+    }
+
+    #[test]
+    fn joint_sources_are_counted_from_the_first_core_channel() {
+        // One channel that takes its upper subbands from source number four.
+        let mut w = BitWriter::new();
+        for (value, bits) in [(16, 5), (17, 5), (4, 3), (3, 2), (5, 3), (5, 3), (1, 1)] {
+            w.u(value, bits);
+        }
+        for bits in [2, 2, 2, 2, 3, 3, 3, 3, 3] {
+            w.u((1 << bits) - 1, bits);
+        }
+        let data = w.into_bytes();
+        // As XCH after five core channels, and as a core of one channel.
+        let set = read_coding(&mut BitReader::new(&data), 1, 5).unwrap();
+        assert_eq!((set[0].bands, set[0].joint), (18, 4));
+        assert!(read_coding(&mut BitReader::new(&data), 1, 0).is_err());
+        // The fourth channel cannot be its own source.
+        assert!(read_coding(&mut BitReader::new(&data), 1, 3).is_err());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::huffman::books;
 use crate::subband::{
     check_sync, clip24, predict, read_audio, read_blocks, read_coding, read_high_frequency,
     read_huffman, read_joint_scale, read_linear, read_side, scale_factor, scale_joint, Channel,
-    Coding, Gain, ScaleReader, BANDS, HISTORY,
+    Coding, Earlier, Gain, ScaleReader, BANDS, HISTORY,
 };
 use crate::{tables, vq, Error};
 
@@ -44,18 +44,19 @@ fn read_channels(
     core: &CoreFrame,
     coding: &[Coding],
     channels: &mut [Channel],
+    earlier: Earlier,
 ) -> Result<(), Error> {
     let switches = core.switches();
     for channel in channels.iter_mut() {
         channel.start_frame(core.header.blocks, core.header.predictor_history);
     }
     for subframe in core.subframes() {
-        let sides = read_side(r, coding, channels, subframe)?;
+        let sides = read_side(r, coding, channels, earlier, subframe)?;
         if switches.crc_present {
             r.skip(16)?;
         }
         read_high_frequency(r, coding, &sides, channels, subframe)?;
-        read_audio(r, switches, coding, &sides, channels, subframe)?;
+        read_audio(r, switches, coding, &sides, channels, earlier, subframe)?;
     }
     for channel in channels {
         channel.end_frame();
@@ -63,10 +64,15 @@ fn read_channels(
     Ok(())
 }
 
+fn with_bands<'a>(coding: &[Coding], channels: &'a [Channel]) -> Vec<(usize, &'a Channel)> {
+    coding.iter().map(|c| c.bands).zip(channels).collect()
+}
+
 /// XCH (clause 6.4): a centre surround channel.
 pub fn read_xch(
     data: &[u8],
     core: &CoreFrame,
+    core_channels: &[Channel],
     channels: &mut Vec<Channel>,
 ) -> Result<ChannelSet, Error> {
     let mut r = BitReader::new(data);
@@ -78,12 +84,13 @@ pub fn read_xch(
     if count != 1 {
         return Err(Error::Unsupported("XCH with more than one channel"));
     }
-    let coding = read_coding(&mut r, count)?;
+    let earlier = with_bands(&core.coding, core_channels);
+    let coding = read_coding(&mut r, count, earlier.len())?;
     if core.header.crc_present {
         r.skip(16)?;
     }
     channels.resize_with(count, Channel::default);
-    read_channels(&mut r, core, &coding, channels)?;
+    read_channels(&mut r, core, &coding, channels, &earlier)?;
     // The centre surround is always mixed into both surrounds at -3 dB.
     let gain = std::f64::consts::FRAC_1_SQRT_2;
     Ok(ChannelSet {
@@ -132,6 +139,7 @@ pub mod speaker {
 pub fn read_xxch(
     data: &[u8],
     core: &CoreFrame,
+    core_channels: &[Channel],
     channels: &mut Vec<Channel>,
 ) -> Result<(u32, Vec<ChannelSet>), Error> {
     let mut r = BitReader::new(data);
@@ -191,13 +199,17 @@ pub fn read_xxch(
                 embedded = Some(Embedded { scale, gains });
             }
         }
-        let coding = read_coding(&mut r, count)?;
+        channels.resize_with(channels.len().max(first + count), Channel::default);
+        let (before, own) = channels.split_at_mut(first);
+        let mut earlier = with_bands(&core.coding, core_channels);
+        let codings = sets.iter().flat_map(|set: &ChannelSet| &set.coding);
+        earlier.extend(codings.map(|c| c.bands).zip(before.iter()));
+        let coding = read_coding(&mut r, count, earlier.len())?;
         if header_size * 8 < r.bit_pos() {
             return Err(Error::Malformed("XXCH channel set header size"));
         }
         r.set_bit_pos(header_size * 8);
-        channels.resize_with(channels.len().max(first + count), Channel::default);
-        read_channels(&mut r, core, &coding, &mut channels[first..first + count])?;
+        read_channels(&mut r, core, &coding, &mut own[..count], &earlier)?;
         first += count;
         sets.push(ChannelSet {
             coding,
@@ -239,7 +251,8 @@ pub struct WideChannel {
 #[derive(Clone, Copy, Default)]
 struct WideCoding {
     end: usize,
-    joint: usize,
+    /// Joint intensity source within the set.
+    source: Option<usize>,
     scale_book: usize,
     abits_book: usize,
     select: [u8; 10],
@@ -365,8 +378,8 @@ impl X96<'_> {
         for c in &mut set {
             c.end = r.u(6)? as usize + 1;
         }
-        for c in &mut set {
-            c.joint = r.u(3)? as usize;
+        for (index, c) in set.iter_mut().enumerate() {
+            c.source = wide_source(r.u(3)? as usize, index)?;
         }
         for c in &mut set {
             c.scale_book = r.u(3)? as usize;
@@ -381,13 +394,8 @@ impl X96<'_> {
                 c.select[n] = r.u([1, 2, 2, 2, 2, 3, 3, 3, 3, 3][n])? as u8;
             }
         }
-        for (index, c) in set.iter().enumerate() {
-            if c.end < first_band || c.scale_book > 5 {
-                return Err(Error::Malformed("X96 channel set header"));
-            }
-            if c.joint > set.len() || c.joint == index + 1 {
-                return Err(Error::Malformed("joint intensity source channel"));
-            }
+        if set.iter().any(|c| c.end < first_band || c.scale_book > 5) {
+            return Err(Error::Malformed("X96 channel set header"));
         }
         let crc_present = self.core.header.crc_present;
         match header_size {
@@ -497,16 +505,31 @@ impl X96<'_> {
                 }
             }
         }
-        for (index, c) in set.iter().enumerate().filter(|(_, c)| c.joint > 0) {
-            for band in c.end..set[c.joint - 1].end {
+        for (index, c) in set.iter().enumerate() {
+            let Some(from) = c.source else { continue };
+            for band in c.end..set[from].end {
                 let scale = sides[index].joint_scales[band];
                 for row in start..start + count {
-                    let source = out[c.joint - 1].rows[row][band];
+                    let source = out[from].rows[row][band];
                     out[index].rows[row][band] = scale_joint(source, scale);
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// The joint intensity source of channel `index` in an X96 channel set.
+///
+/// Sources are numbered within the set here. Clause 6.2.4.4 refers to Table
+/// 5-22, where the source comes before the channel itself; the public 96 kHz
+/// stream with XXCH has the second channel of a pair name its own number and
+/// means the first.
+fn wide_source(joint: usize, index: usize) -> Result<Option<usize>, Error> {
+    match (joint, index) {
+        (0, _) => Ok(None),
+        (_, 0) => Err(Error::Malformed("joint intensity source channel")),
+        (joint, index) => Ok(Some((joint - 1).min(index - 1))),
     }
 }
 
@@ -568,7 +591,7 @@ fn read_wide_side(
     }
     let mut joint_books = [0; 8];
     for (book, c) in joint_books.iter_mut().zip(set) {
-        if c.joint > 0 {
+        if c.source.is_some() {
             *book = r.u(3)? as usize;
             if *book == 7 {
                 return Err(Error::Malformed("reserved code book"));
@@ -576,8 +599,8 @@ fn read_wide_side(
         }
     }
     for (index, c) in set.iter().enumerate() {
-        if c.joint > 0 {
-            for band in c.end..set[c.joint - 1].end {
+        if let Some(from) = c.source {
+            for band in c.end..set[from].end {
                 sides[index].joint_scales[band] = read_joint_scale(r, joint_books[index])?;
             }
         }
@@ -656,13 +679,6 @@ fn read_xbr_set(
     channels: &mut [XbrChannel],
 ) -> Result<(), Error> {
     let sync_every_part = core.switches().sync_every_part;
-    eprintln!(
-        "XBR bands {bands:?} transitions {uses_transitions} parts {:?}",
-        core.parts
-    );
-    for c in channels.iter() {
-        eprintln!("{:?} tmode {:?}", c.coding, c.channel.tmode[0]);
-    }
     for subframe in core.subframes() {
         let count = bands.len();
         let mut abits = vec![[0u8; WIDE]; count];
@@ -704,13 +720,6 @@ fn read_xbr_set(
                 }
             }
         }
-        for ch in 0..count {
-            eprintln!(
-                "abits {:?}\nscales {:?}",
-                &abits[ch][..bands[ch]],
-                &scales[ch][..bands[ch]]
-            );
-        }
         for part in 0..subframe.parts {
             for ch in 0..count {
                 let start = HISTORY + subframe.start + part * 8;
@@ -749,4 +758,20 @@ fn read_xbr_set(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x96_sources_come_before_their_channel() {
+        // C, L, R, Ls, Rs with R joined to L and Rs to Ls.
+        assert_eq!(wide_source(0, 2), Ok(None));
+        assert_eq!(wide_source(2, 2), Ok(Some(1)));
+        assert_eq!(wide_source(4, 4), Ok(Some(3)));
+        // A second set of two channels, the second naming itself.
+        assert_eq!(wide_source(2, 1), Ok(Some(0)));
+        assert!(wide_source(1, 0).is_err());
+    }
 }

@@ -394,7 +394,7 @@ impl Decoder {
         let core_only = self.options.core_only;
         let xxch = parts.xxch.or(core.xxch.map(|at| &data[at..]));
         if let (false, Some(data)) = (core_only, xxch) {
-            match read_xxch(data, &core, &mut self.extra) {
+            match read_xxch(data, &core, &self.core.channels, &mut self.extra) {
                 Ok((mask, found)) => {
                     // The mask renames the core channels for this layout.
                     let mut named = layout::from_single_mask(mask & !speaker::LFE1);
@@ -407,7 +407,7 @@ impl Decoder {
                 Err(error) => note(error),
             }
         } else if let (false, Some(at)) = (core_only, core.xch) {
-            match read_xch(&data[at..], &core, &mut self.extra) {
+            match read_xch(&data[at..], &core, &self.core.channels, &mut self.extra) {
                 Ok(set) => sets.push(set),
                 Err(error) => note(error),
             }
