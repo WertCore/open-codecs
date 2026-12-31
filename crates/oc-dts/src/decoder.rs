@@ -529,13 +529,14 @@ impl Decoder {
     }
 
     /// Doubles the sampling frequency of the LFE channel, each output between
-    /// two inputs at a quarter of their distance.
+    /// two inputs at about a quarter of their distance.
     ///
     /// Table 6-11 prints a filter of five taps, half an output sample away
     /// from this one. Encoders do not use it: the lossless sweeps of the public
     /// 96 kHz streams come out clean only with straight lines (docs/dts.md).
     fn double_lfe<T: System + Into<f64>>(&mut self, input: &[T]) -> Vec<T> {
-        let [quarter, rest] = [0.25, 0.75].map(T::from_f64);
+        // A quarter and three quarters but for 2.5 / 2^16, in Q23 (docs/dts.md).
+        let [quarter, rest] = [2_097_471.0, 6_291_137.0].map(|v| T::from_f64(v / (1 << 23) as f64));
         let mut before = T::from_f64(self.lfe_tail);
         let mut out = Vec::with_capacity(input.len() * 2);
         for &v in input {

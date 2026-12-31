@@ -177,7 +177,7 @@ struct Cosines<T> {
     /// 1/(2 cos((2k+1)pi/32)) and 1/(2 cos((2k+1)pi/64)).
     d3_odd_16: [T; 8],
     d3_odd_32: [T; 16],
-    /// Output scales of C.3.6 for 32 bands, and their equivalent for 64.
+    /// Output scales of C.3.6 for 32 bands, and [`HALF`] of them for 64.
     sum_32: [T; 16],
     difference_32: [T; 16],
     sum_64: [T; 32],
@@ -186,6 +186,12 @@ struct Cosines<T> {
     turns_64: Turns<T, 32>,
     fourier: Fourier<T>,
 }
+
+/// Where C.3.6 leaves the scale open, the integer system has a root of two in
+/// the transform of 64 bands and none in its window. Pulses through a decoder
+/// show whole numbers after the transform only in this scale, and the lossless
+/// sweeps at 96 kHz are clean with it (docs/dts.md).
+const HALF: f64 = std::f64::consts::FRAC_1_SQRT_2 / 2.0;
 
 /// Keeps a constant to 24 bits, sign included, for the integer system.
 fn constant<T: Real>(v: f64) -> T {
@@ -221,8 +227,8 @@ impl<T: Real> Cosines<T> {
             d3_odd_32: from_fn(|k| secant(k, 64.0)),
             sum_32: from_fn(|k| quarter(k, 128.0)),
             difference_32: from_fn(|k| quarter_sine(k, 128.0)),
-            sum_64: from_fn(|k| quarter(k, 256.0)),
-            difference_64: from_fn(|k| quarter_sine(k, 256.0)),
+            sum_64: from_fn(|k| constant(HALF * 0.25 / (odd(k) * PI / 256.0).cos())),
+            difference_64: from_fn(|k| constant(HALF * -0.25 / (odd(k) * PI / 256.0).sin())),
             turns_32: Turns::new(),
             turns_64: Turns::new(),
             fourier: Fourier::new(),
@@ -567,12 +573,22 @@ impl<T: Real, const H: usize> Window<T, H> {
         // subband to full scale PCM, in single precision: of all values close
         // to it, only those from 0.5 to 1.8 parts in 10^8 below the exact
         // 128 sqrt(2) rebuild the lossless test signals without added noise
-        // (see docs/dts.md). The integer form keeps 24 bits.
-        let gain = (128.0 * std::f32::consts::SQRT_2) as f64 * (n / 32) as f64 * T::OUTPUT;
+        // (see docs/dts.md).
+        let root = std::f32::consts::SQRT_2;
+        let gain = match (T::FIXED, n) {
+            (true, 64) => 512.0,
+            _ => (128.0 * root) as f64 * (n / 32) as f64 * T::OUTPUT,
+        };
+        // The largest one has 24 bits, and the others the same unit.
+        let largest = filter.iter().fold(0.0, |max: f64, v| max.max(v.abs())) * gain;
+        let mut unit = (1 << 23) as f64;
+        while largest * unit >= (1 << 23) as f64 {
+            unit /= 2.0;
+        }
         let value = |index: usize, sign: f64| {
             let v = sign * filter[index] * gain;
             T::from_f64(if T::FIXED {
-                (v * (1 << 21) as f64).round() / (1 << 21) as f64
+                (v * unit).round() / unit
             } else {
                 v
             })
