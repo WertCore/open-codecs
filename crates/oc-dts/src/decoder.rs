@@ -177,7 +177,7 @@ pub struct Decoder {
     float_banks: Vec<Bank<f32>>,
     fixed_banks: Vec<Bank<f64>>,
     /// The last sample of the LFE channel, which X96 interpolates from.
-    lfe_tail: [f64; 2],
+    lfe_tail: f64,
     fixed: Vec<Option<Substream>>,
     lossless: Smoothing,
     /// Sampling frequency of the last lossless frame.
@@ -298,10 +298,9 @@ impl Decoder {
         }
         if let Some(lossy) = &mut lossy {
             lossy.keep_mix = lossless.is_some();
-            if has_lossless
-                && !lossy.wide
-                && self.lossless_rate == lossy.core.header.sample_rate * 2
-            {
+            // The residual is one to the core alone, interpolated, even when the
+            // core has an X96 extension: its public stream comes out clean only so.
+            if has_lossless && self.lossless_rate == lossy.core.header.sample_rate * 2 {
                 self.widen(lossy);
             }
         }
@@ -445,7 +444,7 @@ impl Decoder {
         }
     }
 
-    /// Interpolates a core without X96 to twice its sampling frequency, with
+    /// Interpolates the core, without X96, to twice its sampling frequency, with
     /// empty upper subbands (clause 6.2.3).
     fn widen(&mut self, lossy: &mut Lossy) {
         self.wide.clear();
@@ -533,22 +532,22 @@ impl Decoder {
         }
     }
 
-    /// Doubles the sampling frequency of the LFE channel (Table 6-11).
+    /// Doubles the sampling frequency of the LFE channel, each output between
+    /// two inputs at a quarter of their distance.
+    ///
+    /// Table 6-11 prints a filter of five taps, half an output sample away
+    /// from this one. Encoders do not use it: the lossless sweeps of the public
+    /// 96 kHz streams come out clean only with straight lines (docs/dts.md).
     fn double_lfe<T: System + Into<f64>>(&mut self, input: &[T]) -> Vec<T> {
-        let [side, half, middle] = [
-            T::from_f64(0.125_536_776_763_429_9),
-            T::from_f64(0.499_999_138_002_168),
-            T::from_f64(0.748_928_170_468_804_2),
-        ];
-        let mut before = self.lfe_tail.map(T::from_f64);
+        let [quarter, rest] = [0.25, 0.75].map(T::from_f64);
+        let mut before = T::from_f64(self.lfe_tail);
         let mut out = Vec::with_capacity(input.len() * 2);
         for &v in input {
-            // Of the five taps, even outputs see three and odd ones two.
-            out.push((v * side + before[0] * middle + before[1] * side).round());
-            out.push((v * half + before[0] * half).round());
-            before = [v, before[0]];
+            out.push((v * quarter + before * rest).round());
+            out.push((v * rest + before * quarter).round());
+            before = v;
         }
-        self.lfe_tail = before.map(|v| v.into());
+        self.lfe_tail = before.into();
         out
     }
 }
