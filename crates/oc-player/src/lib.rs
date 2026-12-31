@@ -769,6 +769,13 @@ impl AudioState {
         let channels = self.channels();
         let start = self.starts[index];
         if start > self.position {
+            // Of what is dropped anyway, nothing has to be made.
+            if self.samples.is_empty() && self.dropped < self.skip_frames {
+                let skipped = (start - self.position).min(self.skip_frames - self.dropped);
+                self.position += skipped;
+                self.dropped += skipped;
+                return;
+            }
             let gap = (start - self.position).min(8192);
             self.samples.resize(self.samples.len() + gap as usize * channels, 0.0);
             self.position += gap;
@@ -831,6 +838,9 @@ impl AudioState {
         }
         // Decode ahead until enough trimmed samples are available or input ends.
         loop {
+            if self.limit_frames.is_some_and(|limit| self.emitted >= limit) {
+                return Ok(None);
+            }
             if self.next_sample >= self.plan.samples.len() {
                 self.flushed = true;
             }
@@ -900,9 +910,11 @@ fn packet_starts(plan: &AudioPlan) -> Vec<u64> {
         let since = i128::from(sample.time_ns) - i128::from(first.time_ns);
         (since.max(0) * rate / 1_000_000_000) as u64
     };
-    // Times that have no room for the sound are wrong.
+    // Times that have no room for the sound are wrong, and so are those that
+    // would make a video of more than a day.
     let usual = (samples.len() - 1) as u64 * per_packet;
-    let usable = time(last) >= usual / 10 * 9;
+    let day = 24 * 60 * 60 * u64::from(plan.sample_rate);
+    let usable = (usual / 10 * 9..=usual.max(day)).contains(&time(last));
     let mut next = 0;
     let follow = |sample: &AudioSample| {
         let time = time(sample);

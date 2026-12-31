@@ -215,6 +215,25 @@ fn a_gap_in_the_sound_is_silent() {
     }
 }
 
+/// The times of a damaged file must not make sound without end.
+#[test]
+fn an_absurd_gap_is_no_gap() {
+    let good = sound(&mut open("aac.mp4", 1));
+    let mut data = clip("aac.mp4");
+    let at = data.windows(4).position(|word| word == b"stts").unwrap();
+    // The box has one run of packets, most likely, and a last short one.
+    let entries = u32::from_be_bytes(data[at + 8..at + 12].try_into().unwrap());
+    assert!(entries >= 1);
+    data[at + 16..at + 20].copy_from_slice(&u32::MAX.to_be_bytes());
+    let started = std::time::Instant::now();
+    let mut player = Player::from_bytes(data).unwrap();
+    let length = sound(&mut player).len();
+    assert!(length.abs_diff(good.len()) <= 4096, "{length}, not {}", good.len());
+    player.seek(400_000_000).unwrap();
+    sound(&mut player);
+    assert!(started.elapsed().as_secs() < 5);
+}
+
 #[test]
 fn a_file_plays_like_its_bytes() {
     for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mkv", "pcm.wav"]) {
