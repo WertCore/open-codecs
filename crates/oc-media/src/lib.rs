@@ -8,6 +8,7 @@
 //! installer change.
 
 pub mod convert;
+pub mod hdr;
 
 use std::sync::Arc;
 
