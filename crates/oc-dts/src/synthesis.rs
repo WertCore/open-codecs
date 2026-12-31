@@ -182,6 +182,9 @@ struct Cosines<T> {
     difference_32: [T; 16],
     sum_64: [T; 32],
     difference_64: [T; 32],
+    turns_32: Turns<T, 16>,
+    turns_64: Turns<T, 32>,
+    fourier: Fourier<T>,
 }
 
 /// Keeps a constant to 24 bits, sign included, for the integer system.
@@ -220,6 +223,9 @@ impl<T: Real> Cosines<T> {
             difference_32: from_fn(|k| quarter_sine(k, 128.0)),
             sum_64: from_fn(|k| quarter(k, 256.0)),
             difference_64: from_fn(|k| quarter_sine(k, 256.0)),
+            turns_32: Turns::new(),
+            turns_64: Turns::new(),
+            fourier: Fourier::new(),
         }
     }
 
@@ -340,14 +346,27 @@ fn deal<T: Real, const W: usize, const N: usize, const H: usize>(
     (even, odd)
 }
 
-/// A bank size: 32 bands with half blocks of 16, or 64 with 32.
+/// A bank size: 32 bands with half blocks of 16, or 64 with 32. Both forms
+/// return the outputs `i` minus and plus `N-1-i`, which is what the window
+/// needs.
 trait Bank<T: Real, const N: usize, const H: usize> {
-    fn transform<const W: usize>(&self, x: Lines<T, W, N>) -> Lines<T, W, N>;
+    /// The split of C.3.6, whose intermediate results the integer system is
+    /// defined by.
+    fn printed<const W: usize>(&self, x: Lines<T, W, N>) -> Lines<T, W, N>;
+    /// The same sums through a Fourier transform.
+    fn fast<const W: usize>(&self, x: Lines<T, W, N>) -> (Lines<T, W, H>, Lines<T, W, H>);
 }
 
 impl<T: Real> Bank<T, 32, 16> for Cosines<T> {
     #[inline(always)]
-    fn transform<const W: usize>(&self, x: Lines<T, W, 32>) -> Lines<T, W, 32> {
+    fn fast<const W: usize>(&self, x: Lines<T, W, 32>) -> (Lines<T, W, 16>, Lines<T, W, 16>) {
+        let (re, im) = self.turns_32.before(&x);
+        let (re, im) = self.fourier.fourier_16(re, im);
+        self.turns_32.after(&re, &im)
+    }
+
+    #[inline(always)]
+    fn printed<const W: usize>(&self, x: Lines<T, W, 32>) -> Lines<T, W, 32> {
         let (sums, shifted) = split::<T, W, 32, 16>(&x);
         let (a, b) = (self.d4_16(sums), self.d3_16(shifted));
         let mut out = [Lanes::default(); 32];
@@ -361,7 +380,14 @@ impl<T: Real> Bank<T, 32, 16> for Cosines<T> {
 
 impl<T: Real> Bank<T, 64, 32> for Cosines<T> {
     #[inline(always)]
-    fn transform<const W: usize>(&self, x: Lines<T, W, 64>) -> Lines<T, W, 64> {
+    fn fast<const W: usize>(&self, x: Lines<T, W, 64>) -> (Lines<T, W, 32>, Lines<T, W, 32>) {
+        let (re, im) = self.turns_64.before(&x);
+        let (re, im) = self.fourier.fourier_32(re, im);
+        self.turns_64.after(&re, &im)
+    }
+
+    #[inline(always)]
+    fn printed<const W: usize>(&self, x: Lines<T, W, 64>) -> Lines<T, W, 64> {
         let (sums, shifted) = split::<T, W, 64, 32>(&x);
         let (a, b) = (self.d4_32(sums), self.d3_32(shifted));
         let mut out = [Lanes::default(); 64];
@@ -371,6 +397,163 @@ impl<T: Real> Bank<T, 64, 32> for Cosines<T> {
         }
         out
     }
+}
+
+/// The rotations around a Fourier transform of `H` points that make it a
+/// cosine transform of `2 H`.
+///
+/// Up to a factor of four, the transform of C.3.6 is
+/// `sum x[i] cos((2i+1)(2k+1)pi/4N)`. Its printed split divides by small
+/// sines, which costs `f32` several bits; rotations do not.
+struct Turns<T, const H: usize> {
+    before: [[T; 2]; H],
+    after: [[T; 2]; H],
+}
+
+impl<T: Real, const H: usize> Turns<T, H> {
+    fn new() -> Self {
+        let angle = |k: usize| (k as f64 + 0.125) * std::f64::consts::PI / (2 * H) as f64;
+        Turns {
+            before: std::array::from_fn(|n| {
+                let (sin, cos) = angle(n).sin_cos();
+                [T::from_f64(cos), T::from_f64(sin)]
+            }),
+            // Sum and difference of the two parts after a rotation by the
+            // same angle, and the factor of a quarter.
+            after: std::array::from_fn(|k| {
+                let (sin, cos) = angle(k).sin_cos();
+                [
+                    T::from_f64((cos - sin) / 4.0),
+                    T::from_f64((cos + sin) / 4.0),
+                ]
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn before<const W: usize, const N: usize>(
+        &self,
+        x: &Lines<T, W, N>,
+    ) -> (Lines<T, W, H>, Lines<T, W, H>) {
+        let mut re = [Lanes::default(); H];
+        let mut im = [Lanes::default(); H];
+        for (n, &[cos, sin]) in self.before.iter().enumerate() {
+            let (a, b) = (x[2 * n], x[N - 1 - 2 * n]);
+            re[n] = a * cos + b * sin;
+            im[n] = b * cos - a * sin;
+        }
+        (re, im)
+    }
+
+    #[inline(always)]
+    fn after<const W: usize>(
+        &self,
+        re: &Lines<T, W, H>,
+        im: &Lines<T, W, H>,
+    ) -> (Lines<T, W, H>, Lines<T, W, H>) {
+        let mut differences = [Lanes::default(); H];
+        let mut sums = [Lanes::default(); H];
+        for (k, &[a, b]) in self.after.iter().enumerate() {
+            let sum = re[k] * a + im[k] * b;
+            let difference = re[k] * b - im[k] * a;
+            if 2 * k < H {
+                differences[2 * k] = sum;
+                sums[2 * k] = difference;
+            } else {
+                differences[2 * H - 1 - 2 * k] = sum * T::from_f64(-1.0);
+                sums[2 * H - 1 - 2 * k] = difference;
+            }
+        }
+        (differences, sums)
+    }
+}
+
+/// Roots of unity for 16 and 32 points.
+struct Fourier<T> {
+    roots_16: [[[T; 2]; 4]; 4],
+    roots_32: [[T; 2]; 16],
+}
+
+impl<T: Real> Fourier<T> {
+    fn new() -> Self {
+        let root = |k: usize, n: usize| {
+            let (sin, cos) = (std::f64::consts::TAU * k as f64 / n as f64).sin_cos();
+            [T::from_f64(cos), T::from_f64(sin)]
+        };
+        Fourier {
+            roots_16: std::array::from_fn(|q| std::array::from_fn(|j| root(q * j, 16))),
+            roots_32: std::array::from_fn(|k| root(k, 32)),
+        }
+    }
+
+    /// Four by four points, each a transform of four.
+    #[inline(always)]
+    fn fourier_16<const W: usize>(
+        &self,
+        re: Lines<T, W, 16>,
+        im: Lines<T, W, 16>,
+    ) -> (Lines<T, W, 16>, Lines<T, W, 16>) {
+        let mut a = [[Lanes::default(); 4]; 4];
+        let mut b = [[Lanes::default(); 4]; 4];
+        for j in 0..4 {
+            let pick = |v: &Lines<T, W, 16>| [v[j], v[j + 4], v[j + 8], v[j + 12]];
+            let (re, im) = fourier_4(pick(&re), pick(&im));
+            for q in 0..4 {
+                let [cos, sin] = self.roots_16[q][j];
+                (a[q][j], b[q][j]) = if q * j == 0 {
+                    (re[q], im[q])
+                } else {
+                    (re[q] * cos + im[q] * sin, im[q] * cos - re[q] * sin)
+                };
+            }
+        }
+        let (mut re, mut im) = (re, im);
+        for q in 0..4 {
+            let (x, y) = fourier_4(a[q], b[q]);
+            for p in 0..4 {
+                re[q + 4 * p] = x[p];
+                im[q + 4 * p] = y[p];
+            }
+        }
+        (re, im)
+    }
+
+    #[inline(always)]
+    fn fourier_32<const W: usize>(
+        &self,
+        re: Lines<T, W, 32>,
+        im: Lines<T, W, 32>,
+    ) -> (Lines<T, W, 32>, Lines<T, W, 32>) {
+        let half = |v: &Lines<T, W, 32>, odd: usize| -> Lines<T, W, 16> {
+            let mut out = [Lanes::default(); 16];
+            for (n, out) in out.iter_mut().enumerate() {
+                *out = v[2 * n + odd];
+            }
+            out
+        };
+        let even = self.fourier_16(half(&re, 0), half(&im, 0));
+        let odd = self.fourier_16(half(&re, 1), half(&im, 1));
+        let (mut re, mut im) = (re, im);
+        for (k, &[cos, sin]) in self.roots_32.iter().enumerate() {
+            let (a, b) = (odd.0[k], odd.1[k]);
+            let (a, b) = (a * cos + b * sin, b * cos - a * sin);
+            re[k] = even.0[k] + a;
+            im[k] = even.1[k] + b;
+            re[k + 16] = even.0[k] - a;
+            im[k + 16] = even.1[k] - b;
+        }
+        (re, im)
+    }
+}
+
+#[inline(always)]
+fn fourier_4<T: Real, const W: usize>(
+    re: Lines<T, W, 4>,
+    im: Lines<T, W, 4>,
+) -> (Lines<T, W, 4>, Lines<T, W, 4>) {
+    let (a, b, c, d) = (re[0] + re[2], re[0] - re[2], re[1] + re[3], re[1] - re[3]);
+    let (e, f, g, h) = (im[0] + im[2], im[0] - im[2], im[1] + im[3], im[1] - im[3]);
+    ([a + c, b + h, a - c, b - h], [e + g, f - d, e - g, f + d])
 }
 
 /// Window coefficients in the order the loop below uses them: for outputs
@@ -590,20 +773,26 @@ impl<T: System, const H: usize> Synthesis<T, H> {
                 x[band].0[slot] = (T::from_i32(row[band]) * before).round();
             }
         }
-        let y = cosines.transform(x);
+        let (differences, sums) = if T::FIXED {
+            let y = cosines.printed(x);
+            let mut out = ([Lanes::default(); H], [Lanes::default(); H]);
+            for i in 0..H {
+                let scale = |v: Lanes<T, W>| v.zip(Lanes(after), |v, f| (v * f).clip());
+                let (a, b) = (scale(y[i]), scale(y[N - 1 - i]));
+                out.0[i] = (a - b).clip();
+                out.1[i] = (a + b).clip();
+            }
+            out
+        } else {
+            cosines.fast(x)
+        };
         let first = self.differences.len();
         self.differences.resize(first + W, [T::default(); H]);
         self.sums.resize(first + W, [T::default(); H]);
         for i in 0..H {
-            let (a, b) = (y[i], y[N - 1 - i]);
-            let (a, b) = (
-                a.zip(Lanes(after), |v, f| (v * f).clip()),
-                b.zip(Lanes(after), |v, f| (v * f).clip()),
-            );
-            let (d, s) = ((a - b).clip(), (a + b).clip());
             for slot in 0..W {
-                self.differences[first + slot][i] = d.0[slot];
-                self.sums[first + slot][i] = s.0[slot];
+                self.differences[first + slot][i] = differences[i].0[slot];
+                self.sums[first + slot][i] = sums[i].0[slot];
             }
         }
     }
