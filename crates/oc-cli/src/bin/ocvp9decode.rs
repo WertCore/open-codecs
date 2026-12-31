@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
 
-use oc_media::{Codec, Frame};
+use oc_media::{fourcc, Codec, Frame};
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -86,8 +86,8 @@ fn main() -> ExitCode {
             Some(entry) => entry.clone(),
             None => return fail("video track has no sample entry"),
         };
-        const VP9_FOURCCS: [&[u8; 4]; 6] = [b"vp08", b"vp09", b"VP90", b"VP91", b"VP92", b"VP93"];
-        if !VP9_FOURCCS.contains(&&entry.fourcc) {
+        // Same tags the codec registry claims for VP9 (no `vp08`: that is VP8).
+        if !codec.info().fourccs.contains(&fourcc(&entry.fourcc)) {
             return fail(format!(
                 "video track is {}, not vp09",
                 entry.codec_name()
