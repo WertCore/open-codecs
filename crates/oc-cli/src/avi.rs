@@ -63,8 +63,10 @@ impl AviWriter {
         write_fourcc(&mut out, b"AVI ")?;
 
         // ---- hdrl ----
+        // LIST header (8) + form (4) + avih (8 + 56) + strl LIST
+        // (8 + form 4 + strh 8 + 56 + strf 8 + 40).
         write_fourcc(&mut out, b"LIST")?;
-        write_u32(&mut out, 4 + 8 + 56 + 4 + 8 + 56 + 8 + 40)?;
+        write_u32(&mut out, 4 + (8 + 56) + (8 + 4 + 8 + 56 + 8 + 40))?;
         write_fourcc(&mut out, b"hdrl")?;
 
         // MainAVIHeader

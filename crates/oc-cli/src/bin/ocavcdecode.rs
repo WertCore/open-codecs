@@ -2,7 +2,7 @@
 //! oc-codecs registry.
 //!
 //! Accepts an Annex-B elementary stream (`.264`), an MP4 file with an
-//! `avc1` video track, or an MPEG-TS file, and writes the shown frames as raw planar YUV:
+//! `avc1` video track, an AVI file, or an MPEG-TS file, and writes the shown frames as raw planar YUV:
 //! one byte per sample at 8 bits. Frame order is display order. Frames are
 //! written as they come, so if decoding fails, the ones before that remain.
 //!
@@ -20,7 +20,7 @@ use oc_media::Codec;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: ocavcdecode <input.264|input.mp4|input.ts> [output.yuv] [--frames N] [--threads N] \
+        "usage: ocavcdecode <input.264|input.mp4|input.avi|input.ts> [output.yuv] [--frames N] [--threads N] \
          [--stats] [--no-avx2]"
     );
     ExitCode::from(2)
@@ -135,6 +135,56 @@ fn main() -> ExitCode {
                 }
             }
         }
+    } else if oc_avi::is_avi(&data) {
+        let movie = match oc_avi::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => return fail(format!("{input}: {error}")),
+        };
+        let track = match movie.video_track() {
+            Some(track) => track,
+            None => return fail("no video track"),
+        };
+        if track.codec != oc_avi::Codec::Avc {
+            return fail(format!(
+                "unsupported AVI video codec {} ({}), not AVC",
+                track.codec_tag,
+                track.codec.name()
+            ));
+        }
+        let config = match codec.parse_config(track.extradata) {
+            Ok(config) => config,
+            Err(error) => return fail(error),
+        };
+        for parameter_set in &config.parameter_sets {
+            feed!(parameter_set.as_slice());
+            if output.full() {
+                break;
+            }
+        }
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => return fail("video track missing from track list"),
+        };
+        for (idx, sample) in movie
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.track == tix)
+        {
+            if output.full() {
+                break;
+            }
+            let units = match codec.split(sample.data, config.length_size) {
+                Some(units) => units,
+                None => return fail(format!("sample {idx}: unrecognized AVC framing")),
+            };
+            for unit in units {
+                feed!(unit);
+                if output.full() {
+                    break;
+                }
+            }
+        }
     } else if oc_ts::is_ts(&data) && !oc_avc::nal::starts_annex_b(&data) {
         let movie = match oc_ts::Movie::open(&data) {
             Ok(movie) => movie,
@@ -170,7 +220,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        return fail("input is neither an MP4 file, an MPEG-TS file nor an Annex-B H.264 stream");
+        return fail("input is neither an MP4, AVI or MPEG-TS file nor an Annex-B H.264 stream");
     }
     for frame in decoder.flush() {
         if output.full() {

@@ -23,6 +23,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-avi"
+version = "0.1.0"
+
+[[package]]
 name = "oc-bitstream"
 version = "0.1.0"
 
@@ -32,6 +36,7 @@ version = "0.1.0"
 dependencies = [
  "oc-aac",
  "oc-avc",
+ "oc-avi",
  "oc-bitstream",
  "oc-codecs",
  "oc-heif",
@@ -52,6 +57,7 @@ version = "0.1.0"
 dependencies = [
  "oc-av1",
  "oc-avc",
+ "oc-avi",
  "oc-bitstream",
  "oc-hevc",
  "oc-media",

@@ -2,7 +2,7 @@
 //! registry.
 //!
 //! Accepts a low-overhead `.obu` bitstream, an MP4 file with an `av01`
-//! track, a Matroska file with a `V_AV1` track, or an MPEG-TS file,
+//! track, a Matroska file with a `V_AV1` track, an AVI file, or an MPEG-TS file,
 //! video track, and writes the shown frames as raw planar YUV: one byte per
 //! sample at 8 bits, little-endian u16 above 8 bits. Frame order is display
 //! order, exactly as the decoder emits it (including `show_existing_frame`
@@ -17,7 +17,7 @@ use oc_media::Codec;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: ocav1decode <input.obu|input.mp4|input.mkv|input.ts> <output.yuv> [--frames N]"
+        "usage: ocav1decode <input.obu|input.mp4|input.mkv|input.avi|input.ts> <output.yuv> [--frames N]"
     );
     ExitCode::from(2)
 }
@@ -119,6 +119,53 @@ fn main() -> ExitCode {
             for unit in units {
                 feed!(unit);
                 if output.full() {
+                    break;
+                }
+            }
+        }
+    } else if oc_avi::is_avi(&data) {
+        let movie = match oc_avi::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => return fail(format!("{}: {error}", args[0])),
+        };
+        let track = match movie.video_track() {
+            Some(track) => track,
+            None => return fail("no video track"),
+        };
+        if track.codec != oc_avi::Codec::Av1 {
+            return fail(format!(
+                "unsupported AVI video codec {} ({}), not AV1",
+                track.codec_tag,
+                track.codec.name()
+            ));
+        }
+        let config = match codec.parse_config(track.extradata) {
+            Ok(config) => config,
+            Err(error) => return fail(error),
+        };
+        for parameter_set in &config.parameter_sets {
+            feed!(parameter_set.as_slice());
+        }
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => return fail("video track missing from track list"),
+        };
+        for (idx, sample) in movie
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.track == tix)
+        {
+            if frames.len() >= limit {
+                break;
+            }
+            let units = match codec.split(sample.data, config.length_size) {
+                Some(units) => units,
+                None => return fail(format!("sample {idx}: unrecognized AV1 framing")),
+            };
+            for unit in units {
+                feed!(unit);
+                if frames.len() >= limit {
                     break;
                 }
             }
