@@ -18,6 +18,7 @@ pub type Context = [u8; 9];
 pub type CoeffProbs = [[[[u8; 11]; 3]; 8]; 4];
 
 /// The levels of one macroblock, before dequantisation.
+#[derive(Default)]
 pub struct Levels {
     /// In raster order within each block. All zero between macroblocks.
     pub levels: [[i16; 16]; 25],
@@ -27,17 +28,6 @@ pub struct Levels {
     pub ac: u32,
     /// Largest sum of the absolute levels of a block, for luma and chroma.
     pub sum: [u32; 2],
-}
-
-impl Default for Levels {
-    fn default() -> Levels {
-        Levels {
-            levels: [[0; 16]; 25],
-            coded: 0,
-            ac: 0,
-            sum: [0; 2],
-        }
-    }
 }
 
 impl Levels {

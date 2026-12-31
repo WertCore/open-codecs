@@ -17,6 +17,10 @@
 //! thread; [`DecoderState::with_threads`] has several of them work on
 //! one frame each.
 
+// Indices are places in blocks and rows of samples here, often in several
+// arrays at a time.
+#![allow(clippy::needless_range_loop)]
+
 pub mod booldec;
 pub mod decode;
 pub mod error;

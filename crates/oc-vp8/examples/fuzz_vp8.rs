@@ -10,7 +10,7 @@ const HEADER: usize = 12;
 /// Where the packets of a stream are.
 fn packets(stream: &[u8]) -> Vec<std::ops::Range<usize>> {
     if !stream.starts_with(b"DKIF") {
-        return vec![0..stream.len()];
+        return std::iter::once(0..stream.len()).collect();
     }
     let mut out = Vec::new();
     let mut at = 32;
