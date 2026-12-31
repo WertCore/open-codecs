@@ -2,7 +2,7 @@
 //! core, then takes embedded downmixes apart.
 
 use crate::subband::clip24;
-use crate::xll::Set;
+use crate::xll::{Set, Target};
 use crate::{layout, Error};
 
 /// Integer PCM of the core channels, as the lossless encoder had it.
@@ -35,7 +35,8 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
         bits,
     };
     let scales = core_scales(&sets);
-    for set in &mut sets {
+    let gains = nested_gains(&sets);
+    for (set, gains) in sets.iter_mut().zip(gains) {
         let header = &set.header;
         if header.band_rate() != rate || header.interpolation != 1 {
             return Err(Error::Unsupported(
@@ -68,8 +69,8 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
             if header.downmix.len() > out.samples.len() {
                 return Err(Error::Malformed("XLL downmix targets"));
             }
-            for (target, samples) in header.downmix.iter().zip(&mut out.samples) {
-                undo_downmix(samples, target.inverse_scale, &target.gains, &set.samples);
+            for (gains, samples) in gains.iter().zip(&mut out.samples) {
+                undo_downmix(samples, gains, &set.samples);
             }
         }
         out.speakers.extend(speakers);
@@ -155,14 +156,46 @@ fn core_scales(sets: &[Set]) -> Vec<CoreScale> {
     scales
 }
 
-/// Takes the channels of a set out of a lower channel (8.6.2.4) with the
-/// arithmetic of C.9: `inverse` is in Q16, `gains` are in Q15.
-fn undo_downmix(samples: &mut [i32], inverse: i32, gains: &[i32], sources: &[Vec<i32>]) {
+/// The gains in Q15 with which the sources of each set are taken out of each
+/// lower channel, with the arithmetic of C.9.
+///
+/// A later set may be mixed into the channels of an earlier mix, and scales
+/// them down first: its encoder did the earlier mix last, with sources and
+/// targets that both had that scale. The samples here are at the source level,
+/// so the target takes the inverse and the source takes the scale itself. The
+/// public stream with three sets has clean sweeps only that way.
+fn nested_gains(sets: &[Set]) -> Vec<Vec<Vec<i32>>> {
+    let mut first = 0;
+    let mut out = Vec::with_capacity(sets.len());
+    for (n, set) in sets.iter().enumerate() {
+        let later = || sets[n + 1..].iter().filter(|set| set.header.is_mixed_in());
+        let gains_to = |(place, target): (usize, &Target)| {
+            let gain_of = |(source, &gain): (usize, &i32)| {
+                let mut gain = (target.inverse_scale as i64 * gain as i64 + (1 << 15)) >> 16;
+                for set in later() {
+                    if let Some(target) = set.header.downmix.get(place) {
+                        gain = (gain * target.inverse_scale as i64 + (1 << 15)) >> 16;
+                    }
+                    if let Some(target) = set.header.downmix.get(first + source) {
+                        gain = (gain * target.scale as i64 + (1 << 14)) >> 15;
+                    }
+                }
+                gain as i32
+            };
+            target.gains.iter().enumerate().map(gain_of).collect()
+        };
+        out.push(set.header.downmix.iter().enumerate().map(gains_to).collect());
+        first += set.header.channels;
+    }
+    out
+}
+
+/// Takes the channels of a set out of a lower channel (8.6.2.4).
+fn undo_downmix(samples: &mut [i32], gains: &[i32], sources: &[Vec<i32>]) {
     for (&gain, source) in gains.iter().zip(sources) {
-        let gain = (inverse as i64 * gain as i64 + (1 << 15)) >> 16;
         if gain != 0 {
             for (v, &s) in samples.iter_mut().zip(source) {
-                *v = v.wrapping_sub(((s as i64 * gain + (1 << 14)) >> 15) as i32);
+                *v = v.wrapping_sub(((s as i64 * gain as i64 + (1 << 14)) >> 15) as i32);
             }
         }
     }
@@ -182,7 +215,7 @@ mod tests {
             .zip(&source[0])
             .map(|(&v, &s)| v + ((s as i64 * gain + (1 << 14)) >> 15) as i32)
             .collect();
-        undo_downmix(&mut mixed, 1 << 16, &[gain as i32], &source);
+        undo_downmix(&mut mixed, &[gain as i32], &source);
         assert_eq!(mixed, clean);
     }
 }

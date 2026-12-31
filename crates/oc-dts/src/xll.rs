@@ -89,6 +89,9 @@ impl SetHeader {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
+    /// In Q15.
+    pub scale: i32,
+    /// In Q16.
     pub inverse_scale: i32,
     pub gains: Vec<i32>,
 }
@@ -485,6 +488,7 @@ fn read_target(r: &mut BitReader, channels: usize, primary: bool) -> Result<Targ
     // C.9 gives the scale a sign as well. The public stream with three channel
     // sets has it negative and rebuilds its sources only when it is ignored.
     Ok(Target {
+        scale: tables::DOWNMIX[index - 1] as i32,
         inverse_scale: inverse as i32,
         gains,
     })
