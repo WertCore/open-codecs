@@ -1286,6 +1286,36 @@ pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodeJpe
     }
 }
 
+/// Kotlin: `ImageNative.encodeEdited(ByteArray, ByteArray, ByteArray, Int, Int, Int): ByteArray`
+///
+/// Like `encodeJpeg`, with a gain map made from that of the original file; see
+/// [`crate::hdr_photo`].
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodeEdited(
+    env: *mut JNIEnv,
+    _this: JObject,
+    original: JArray,
+    edits: JArray,
+    rgba: JArray,
+    width: std::os::raw::c_int,
+    height: std::os::raw::c_int,
+    quality: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut read = |array| unsafe { read_image_bytes(env, array) };
+    let Some(original) = read(original) else { return std::ptr::null_mut() };
+    let Some(edits) = read(edits) else { return std::ptr::null_mut() };
+    let Some(rgba) = read(rgba) else { return std::ptr::null_mut() };
+    unsafe {
+        image_result_to_array(env, || {
+            let edits = crate::hdr_photo::Edits::parse(&edits)?;
+            crate::hdr_photo::encode(&original, &edits, width, height, &rgba, quality)
+        })
+    }
+}
+
 /// Kotlin: `ImageNative.version(): String`
 #[no_mangle]
 pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_version(

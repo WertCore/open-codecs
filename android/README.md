@@ -187,8 +187,12 @@ plumbing.)
   iPhones. Photos with the PQ or HLG curve get a gain map from the decoder. The
   map stays with the photo when it is zoomed, and the window is in HDR only
   while such a photo is on it. Everywhere else the SDR picture is shown.
-  **An edited photo is saved in SDR, without a gain map;** sharing or copying a
-  photo as it is keeps everything.
+  **An edited HDR photo stays HDR** on every Android version: it is saved as an
+  Ultra HDR JPEG file, whose gain map has the same cut, turn, colours and vignette
+  as the picture (`hdr_photo.rs`). Programs that do not know gain maps show the SDR
+  picture. The editor itself shows that one. Pictures with transparent parts are
+  saved as PNG in SDR, and so is, as JPEG, an edit on top of one that could not be
+  saved. Sharing or copying a photo as it is keeps everything.
 - **Colours** of photos follow their ICC profile, such as Display P3 in JPEG,
   PNG and HEIC files, and are shown as sRGB.
 - **Stills in Rust**: JPEG/PNG/WebP/GIF/BMP decode (and PNG/JPEG
@@ -313,6 +317,7 @@ android/
 │   ├── src/sound.rs           sound of an export: copied, cut or coded again
 │   ├── src/grade.rs           colours of the editor, HDR for screens and files
 │   ├── src/light.rs           what a video says of its display and light
+│   ├── src/hdr_photo.rs       the gain map of an edited photo, Ultra HDR files
 │   ├── src/gainmap.rs         gain maps in JPEG files
 │   ├── tests/limits.rs        damaged files against a memory limit
 │   └── tests/fixtures/tiny.heic   generated 64×48 HEIC still (test fixture)
@@ -546,7 +551,7 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 
 The device, emulator and APK rows are from before the thumbnail loader,
 grid, viewer and image decoders were reworked. Since then the Kotlin was only
-type-checked and its unit tests run (22 tests), so the APK
+type-checked and its unit tests run (26 tests), so the APK
 needs a new build and a pass on a device.
 
 | Check | Where | Command / result |
@@ -554,6 +559,7 @@ needs a new build and a pass on a device.
 | Damaged photos and videos: memory and time | host | `cargo test --release --test limits` in `android/oc-heic-jni`, with a counting allocator. 10,000 files from each of 20 examples (GIF, PNG, BMP, JPEG, WebP, HEIC, AVIF, uncompressed HEIF, MP4, with grids, alpha, gain maps and motion photos): no panic, at most 648 MB and 0.4 s |
 | Gain maps, PQ and HLG | host | `cargo test -p oc-heif --test hdr`: the light of a test picture is within 6 % of what macOS makes of the same files. A JPEG was compared by hand; AVIF was not compared |
 | Exported videos | host | tests in `src/export.rs`; FFmpeg decodes the files. On an Apple M2 with a filter, 1080p takes 9 ms a frame and 64 MB, 4K 31 to 33 ms and 223 MB, 4K HDR 38 to 42 ms and 391 MB, for any length |
+| Edited HDR photos | host | tests in `src/hdr_photo.rs`; macOS shows the same light for JPEG and HEIC with a gain map, PQ and HLG photos (median within 0.2 %, HLG 2.5 %), and light above white gets darker by the same factor as the rest |
 | `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
 | JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
 | `oc-image` still codecs vs FFmpeg oracles (PNG/JPEG/GIF/BMP/WebP decode + PNG/JPEG encode round-trips) | host | `tests/image.ps1` → 21 passed, 0 failed |
@@ -606,6 +612,9 @@ available via `tests/corpus.ps1` downloads for manual checks.
   ten bits (it falls back to SDR if not), how bright it is next to the controls,
   and the switch between HDR and SDR pages. What is written into the buffer is
   tested on the host.
+- An edited HDR photo was checked with macOS on the host. Android's own reader of
+  Ultra HDR, and `ExifInterface`, which adds the date and place to the file
+  afterwards, only run on a phone.
 - A gain map whose values are for red, green and blue apart, and one that was
   made for a wider range of colours than sRGB, can shift strong colours a little.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not

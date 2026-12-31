@@ -43,6 +43,7 @@
 pub mod export;
 pub mod grade;
 pub mod gainmap;
+pub mod hdr_photo;
 pub mod image;
 mod jni;
 pub mod light;

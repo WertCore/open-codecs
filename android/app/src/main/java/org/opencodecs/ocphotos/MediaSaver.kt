@@ -34,14 +34,28 @@ class MediaSaver(private val context: Context) {
 
     /**
      * Saves an edited picture of [original]: as JPEG with the date, place and
-     * camera of the original, or as PNG if parts of it are transparent.
+     * camera of the original, or as PNG if parts of it are transparent.  With what
+     * [edit] did to the original, an HDR photo stays HDR.
      */
-    fun savePhoto(bitmap: Bitmap, original: PhotoItem, suffix: String): Uri {
+    fun savePhoto(bitmap: Bitmap, original: PhotoItem, suffix: String, edit: PhotoEdit?): Uri {
         val image = ImageNative()
         val jpeg = !bitmap.hasAlpha()
-        val bytes = if (jpeg) image.encodeJpeg(bitmap, JPEG_QUALITY) else image.encodePng(bitmap)
+        val bytes = if (jpeg) {
+            edit?.let { encodeEdited(original, it, bitmap) } ?: image.encodeJpeg(bitmap, JPEG_QUALITY)
+        } else {
+            image.encodePng(bitmap)
+        }
         val (extension, mime) = if (jpeg) "jpg" to "image/jpeg" else "png" to "image/png"
         return create(baseName(original) + suffix, extension, mime, original, copyExif = jpeg) { it.write(bytes) }
+    }
+
+    /** Null when that takes too much memory, or the original is gone. */
+    private fun encodeEdited(original: PhotoItem, edit: PhotoEdit, bitmap: Bitmap): ByteArray? = try {
+        ImageDecoder.encodeEdited(context, original.uri, edit, bitmap, JPEG_QUALITY)
+    } catch (_: OutOfMemoryError) {
+        null
+    } catch (_: Exception) {
+        null
     }
 
     /** Saves the video of the motion photo [original] as it is. */

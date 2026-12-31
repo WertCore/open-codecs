@@ -1,6 +1,8 @@
 package org.opencodecs.ocphotos
 
 import android.graphics.Bitmap
+import org.opencodecs.ocphotos.editor.EditLayout
+import org.opencodecs.ocphotos.editor.EditState
 import java.nio.ByteBuffer
 
 /**
@@ -24,6 +26,14 @@ class ImageNative {
     /** Encode packed RGBA as a baseline 4:4:4 JPEG (quality 1..100). */
     external fun encodeJpeg(rgba: ByteArray, width: Int, height: Int, quality: Int): ByteArray
 
+    /**
+     * Like [encodeJpeg], for an edited picture.  If the file [original] has a gain
+     * map, the new one gets one with the same [edits]; see [PhotoEdit.pack].
+     */
+    external fun encodeEdited(
+        original: ByteArray, edits: ByteArray, rgba: ByteArray, width: Int, height: Int, quality: Int,
+    ): ByteArray
+
     external fun version(): String
 
     /** Decodes to a bitmap, with the gain map for an [hdr] screen. */
@@ -46,6 +56,28 @@ class ImageNative {
     fun encodePng(bitmap: Bitmap): ByteArray =
         encodePng(rgbaOf(bitmap), bitmap.width, bitmap.height)
 
+    fun encodeEdited(original: ByteArray, edits: ByteArray, bitmap: Bitmap, quality: Int): ByteArray =
+        encodeEdited(original, edits, rgbaOf(bitmap), bitmap.width, bitmap.height, quality)
+
     fun encodeJpeg(bitmap: Bitmap, quality: Int): ByteArray =
         encodeJpeg(rgbaOf(bitmap), bitmap.width, bitmap.height, quality)
+}
+
+/** What an editor did to an upright picture of [width] x [height]. */
+class PhotoEdit(private val state: EditState, private val width: Int, private val height: Int) {
+    /**
+     * For `hdr_photo::Edits::parse`: the colours as in [VideoEditConfig.encode], the
+     * place as in [EditLayout.place], and the EXIF [orientation] of the pixels in the
+     * file.
+     */
+    fun pack(orientation: Int): ByteArray {
+        val look = VideoEditConfig(
+            filter = state.filter,
+            filterIntensity = state.filterIntensity,
+            adjustments = state.adjustments,
+        ).encode()
+        val out = ByteBuffer.allocate(look.size + 6 * 4 + 1).put(look)
+        EditLayout.of(state, width, height).place().forEach { out.putFloat(it) }
+        return out.put(orientation.toByte()).array()
+    }
 }

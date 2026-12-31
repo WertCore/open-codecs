@@ -176,6 +176,9 @@ class ViewerActivity : Activity() {
     /** Pages whose edited picture is not in a file yet. */
     private val unsaved = mutableSetOf<Int>()
 
+    /** What was done to the originals of those, if that was a single edit. */
+    private val unsavedEdits = mutableMapOf<Int, PhotoEdit?>()
+
     private val items = mutableListOf<PhotoItem>()
     private var chromeVisible = true
 
@@ -2459,7 +2462,8 @@ class ViewerActivity : Activity() {
             pageInfos.remove(position)
             // A decode of the original that is still running must not replace it.
             fullLoaded.add(position)
-            unsaved.add(position)
+            val first = unsaved.add(position)
+            unsavedEdits[position] = source?.takeIf { first }?.let { PhotoEdit(editState, it.width, it.height) }
             holder?.zoom?.setPhoto(chosen)
             holder?.zoom?.contentDescription =
                 getString(R.string.image_description_dims, chosen.width, chosen.height)
@@ -2523,12 +2527,18 @@ class ViewerActivity : Activity() {
         save(original, bitmap, "_edited") { uri ->
             if (uri == null || holder.gone || items.getOrNull(position) !== original) return@save
             unsaved.remove(position)
+            val edit = unsavedEdits.remove(position)
             runOnInfoExecutor {
                 val saved = repository.resolveUri(uri) ?: return@runOnInfoExecutor
                 runOnUiThread {
                     if (holder.gone || items.getOrNull(position) !== original) return@runOnUiThread
                     items[position] = saved
                     strip.setItems(items.toList(), pager.currentItem)
+                    if (edit != null && screenShowsHdr(this)) {
+                        // The new file can have a gain map.
+                        fullLoaded.remove(position)
+                        loadPage(position)
+                    }
                     if (position == pager.currentItem) {
                         updateChromeForCurrent()
                         PhotoQueue.lastShown = saved.uri
@@ -2750,8 +2760,9 @@ class ViewerActivity : Activity() {
      */
     private fun save(item: PhotoItem, edited: Bitmap?, suffix: String, done: (Uri?) -> Unit) {
         edited?.let { protectedBitmaps.add(it) }
+        val edit = unsavedEdits[pager.currentItem].takeIf { edited != null }
         saveNew({ saver ->
-            if (edited != null) saver.savePhoto(edited, item, suffix) else saver.copy(item, suffix)
+            if (edited != null) saver.savePhoto(edited, item, suffix, edit) else saver.copy(item, suffix)
         }) { uri ->
             edited?.let { releaseProtected(it) }
             if (!isDestroyed) done(uri)

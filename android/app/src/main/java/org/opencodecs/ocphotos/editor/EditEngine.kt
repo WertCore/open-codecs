@@ -5,12 +5,10 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /**
  * Renders the edit toolbox's state to a NEW bitmap (the source is never
@@ -361,39 +359,14 @@ object EditEngine {
 
     private fun geometryPass(src: Bitmap, state: EditState): Bitmap? {
         return try {
-            val q = ((state.quarterTurns % 4) + 4) % 4
-            val swap = q % 2 == 1
-            val w0 = if (swap) src.height else src.width
-            val h0 = if (swap) src.width else src.height
-            val deg = state.straightenDeg.coerceIn(-45f, 45f)
-            val rad = Math.toRadians(deg.toDouble())
-            val c = abs(cos(rad)).toFloat()
-            val s = abs(sin(rad)).toFloat()
-            // Zoom to cover so a straightened photo has no empty corners.
-            val cover = if (deg == 0f) 1f else max(
-                (w0 * c + h0 * s) / w0,
-                (w0 * s + h0 * c) / h0,
-            )
-
-            val aspect = state.aspect.ratio
-            var outW = w0
-            var outH = h0
-            if (aspect != null) {
-                if (w0.toFloat() / h0 > aspect) {
-                    outH = h0
-                    outW = (h0 * aspect).roundToInt().coerceIn(1, w0)
-                } else {
-                    outW = w0
-                    outH = (w0 / aspect).roundToInt().coerceIn(1, h0)
-                }
-            }
+            val (w0, h0, outW, outH, degrees, cover) = EditLayout.of(state, src.width, src.height)
 
             val frame = Bitmap.createBitmap(w0, h0, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(frame)
             val m = Matrix()
             m.postTranslate(-src.width / 2f, -src.height / 2f)
             if (state.flipHorizontal) m.postScale(-1f, 1f)
-            m.postRotate(q * 90f + deg)
+            m.postRotate(degrees)
             m.postScale(cover, cover)
             m.postTranslate(w0 / 2f, h0 / 2f)
             canvas.drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG))

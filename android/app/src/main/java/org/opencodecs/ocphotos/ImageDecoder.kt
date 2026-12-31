@@ -187,6 +187,15 @@ object ImageDecoder {
         )
     }
 
+    /**
+     * [bitmap] as a JPEG file, which is [original] after an [edit], and HDR if that is.
+     */
+    fun encodeEdited(context: Context, original: Uri, edit: PhotoEdit, bitmap: Bitmap, quality: Int): ByteArray {
+        val bytes = readBytes(context, original)
+        val orientation = if (isHeif(bytes)) ExifInterface.ORIENTATION_NORMAL else exifOrientation(bytes)
+        return ImageNative().encodeEdited(bytes, edit.pack(orientation), bitmap, quality)
+    }
+
     /** Thumbnail decode (~[targetPx] longest edge).  See class doc. */
     fun decodeThumb(
         context: Context,
@@ -274,14 +283,16 @@ object ImageDecoder {
         }
     }
 
+    /** How the pixels of a JPEG or WebP file are turned; the decoder turns HEIC itself. */
+    private fun exifOrientation(bytes: ByteArray): Int = runCatching {
+        ExifInterface(ByteArrayInputStream(bytes))
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
     /** Apply JPEG/WebP EXIF orientation (never correct for HEIC — not called there). */
     private fun applyExifOrientation(bytes: ByteArray, bitmap: Bitmap): Bitmap {
-        val orientation = runCatching {
-            ExifInterface(ByteArrayInputStream(bytes))
-                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-        }.getOrNull() ?: return bitmap
         val matrix = Matrix()
-        when (orientation) {
+        when (exifOrientation(bytes)) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
             ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
             ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
