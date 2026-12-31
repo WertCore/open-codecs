@@ -47,7 +47,11 @@ fn clip_path() -> Option<std::path::PathBuf> {
                 .unwrap_or(false)
         });
     }
-    names.into_iter().next()
+    names.into_iter().find(|path| {
+        let movie = path.to_str().and_then(|path| oc_mp4::open(path).ok());
+        let entry = movie.and_then(|movie| movie.video_track()?.sample_entry.clone());
+        entry.is_some_and(|entry| entry.hvc_c.is_some())
+    })
 }
 
 #[test]
