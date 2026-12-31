@@ -308,9 +308,10 @@ object ImageDecoder {
     fun hasLocation(context: Context, uri: Uri): Boolean? = try {
         context.contentResolver.openInputStream(uri)?.use { stream ->
             val bytes = stream.readBytes()
-            // Android reads the metadata of HEIF from API 28 on.
-            if (android.os.Build.VERSION.SDK_INT < 28 && isHeif(bytes)) null
-            else ExifInterface(ByteArrayInputStream(bytes)).getAttribute(ExifInterface.TAG_GPS_LATITUDE) != null
+            val exif = runCatching {
+                ExifInterface(ByteArrayInputStream(bytes)).getAttribute(ExifInterface.TAG_GPS_LATITUDE) != null
+            }.getOrNull()
+            locationIn(bytes, android.os.Build.VERSION.SDK_INT, exif)
         }
     } catch (_: Exception) {
         null

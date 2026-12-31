@@ -62,4 +62,29 @@ class MediaAccessTest {
         assertEquals(LocationNotice.POSSIBLE, noticeOf(listOf(false, null)))
         assertEquals(LocationNotice.INCLUDED, noticeOf(listOf(null, true, false)))
     }
+
+    @Test
+    fun noLocationIsOnlySaidWhenItIsKnown() {
+        val jpeg = "\u00ff\u00d8\u00ff\u00e1 pixels"
+        val png = "\u0089PNG\r\n\u001a\n pixels"
+        val webp = "RIFF1234WEBPVP8 "
+        val heic = "\u0000\u0000\u0000\u0018ftypheic\u0000\u0000\u0000\u0000mif1heic"
+        val avif = "\u0000\u0000\u0000\u0018ftypavif\u0000\u0000\u0000\u0000mif1miaf"
+        val avifAsMif1 = "\u0000\u0000\u0000\u0018ftypmif1\u0000\u0000\u0000\u0000avifmiaf"
+        // From which API level on "none" can be believed.
+        for ((file, since) in listOf(jpeg to 26, heic to 28, png to 30, webp to 30, avif to 31, avifAsMif1 to 31)) {
+            for (api in 26..36) {
+                assertEquals("$file $api", if (api >= since) false else null, locationIn(bytes(file), api, false))
+            }
+            assertEquals(true, locationIn(bytes(file), 26, true))
+            assertEquals(null, locationIn(bytes(file), 36, null))
+            assertEquals(true, locationIn(bytes("$file<x:xmpmeta exif:GPSLatitude=\"52,3N\""), 36, false))
+        }
+        assertEquals(null, locationIn(bytes("GIF89a pixels"), 36, false))
+        assertEquals(null, locationIn(ByteArray(0), 36, false))
+        // XMP that cannot be searched, and some without a location.
+        assertEquals(null, locationIn(bytes(png + "iTXtXML:com.adobe.xmp\u0000\u0001"), 36, false))
+        assertEquals(false, locationIn(bytes(png + "iTXtXML:com.adobe.xmp\u0000<x:xmpmeta/>"), 36, false))
+        assertEquals(null, locationIn(bytes(jpeg + "http://ns.adobe.com/xmp/extension/"), 36, false))
+    }
 }

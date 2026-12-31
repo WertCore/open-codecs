@@ -256,3 +256,38 @@ fun noticeOf(locations: List<Boolean?>): LocationNotice = when {
     locations.any { it == null } -> LocationNotice.POSSIBLE
     else -> LocationNotice.NONE
 }
+
+/**
+ * Whether the photo [file] has a location, given what Android found in its EXIF
+ * data ([exifHasOne], null when reading failed).  Null means that nobody can tell:
+ * Android does not say when it cannot read the EXIF data of a format, so "none"
+ * only counts for those that version [api] is known to read.  XMP can have a
+ * location as well.
+ */
+fun locationIn(file: ByteArray, api: Int, exifHasOne: Boolean?): Boolean? {
+    if (exifHasOne == true || contains(file, "GPSLatitude")) return true
+    if (exifHasOne == null) return null
+    val box = if (file.size >= 12) String(file, 4, 8, Charsets.ISO_8859_1) else ""
+    val readable = when {
+        contains(file, "\u00ff\u00d8\u00ff", limit = 0) -> true
+        contains(file, "\u0089PNG", limit = 0) -> api >= 30
+        contains(file, "RIFF", limit = 0) -> api >= 30
+        box.startsWith("ftypavi") || contains(file, "avif", limit = 64) -> api >= 31
+        box.startsWith("ftyp") -> api >= 28
+        else -> false
+    }
+    // XMP that is compressed (PNG) or in several parts (JPEG) was not searched.
+    val hidden = contains(file, "xmp/extension/") ||
+        (contains(file, "XML:com.adobe.xmp") && !contains(file, "xmpmeta"))
+    return if (readable && !hidden) false else null
+}
+
+/** Whether [text] starts at one of the first [limit] + 1 bytes of [data]. */
+private fun contains(data: ByteArray, text: String, limit: Int = Int.MAX_VALUE): Boolean {
+    val last = min(data.size - text.length, limit)
+    val first = text[0].code.toByte()
+    for (at in 0..last) {
+        if (data[at] == first && text.indices.all { data[at + it] == text[it].code.toByte() }) return true
+    }
+    return false
+}

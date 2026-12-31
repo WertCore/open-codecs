@@ -142,28 +142,37 @@ class PagerLayout(context: Context) : FrameLayout(context) {
             MotionEvent.ACTION_MOVE -> {
                 velocity?.addMovement(ev)
                 if (ev.pointerCount > 1) return false
-                if (mode != MODE_NONE) return true
-                if (isCurrentZoomed?.invoke() == true) return false
-                val dx = ev.x - downX
-                val dy = ev.y - downY
-                mode = when {
-                    abs(dx) > touchSlop && abs(dx) > 1.4f * abs(dy) -> MODE_PAGER
-                    dy > touchSlop && dy > 1.4f * abs(dx) -> MODE_DISMISS
-                    dy < -touchSlop && -dy > 1.4f * abs(dx) -> MODE_UP
-                    else -> return false
-                }
-                if (mode == MODE_DISMISS) onDismissStart?.invoke()
-                return true
+                return recognize(ev)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> mode = MODE_NONE
         }
         return false
     }
 
+    /** Finds out what a drag is for. Returns true once that is known. */
+    private fun recognize(ev: MotionEvent): Boolean {
+        if (mode != MODE_NONE) return true
+        if (isCurrentZoomed?.invoke() == true) return false
+        val dx = ev.x - downX
+        val dy = ev.y - downY
+        mode = when {
+            abs(dx) > touchSlop && abs(dx) > 1.4f * abs(dy) -> MODE_PAGER
+            dy > touchSlop && dy > 1.4f * abs(dx) -> MODE_DISMISS
+            dy < -touchSlop && -dy > 1.4f * abs(dx) -> MODE_UP
+            else -> return false
+        }
+        if (mode == MODE_DISMISS) onDismissStart?.invoke()
+        return true
+    }
+
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         velocity?.addMovement(ev)
         when (ev.actionMasked) {
+            // Nothing on the page took the touch, as with one that only has an
+            // error message. It can be left all the same.
+            MotionEvent.ACTION_DOWN -> return true
             MotionEvent.ACTION_MOVE -> {
+                if (!recognize(ev)) return true
                 val dx = ev.x - downX
                 val dy = ev.y - downY
                 when (mode) {
