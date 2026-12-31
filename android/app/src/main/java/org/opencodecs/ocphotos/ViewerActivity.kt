@@ -86,6 +86,9 @@ class ViewerActivity : Activity() {
     private lateinit var videoSeekBar: IosScrubberView
     private lateinit var videoTime: TextView
     private lateinit var strip: FilmstripView
+    /** Marks a motion photo, and plays it when tapped. */
+    private lateinit var motionBadge: LinearLayout
+    private lateinit var soundNote: TextView
     /** Page whose video the bottom scrubber currently drives, or -1. */
     private var videoControlPage = -1
     /** True while the user is dragging the scrubber. */
@@ -152,6 +155,13 @@ class ViewerActivity : Activity() {
         /** Set when the page is torn down, so that queued work for it is skipped. */
         @Volatile
         var gone = false
+
+        /** The video of a motion photo, once that is known. */
+        var clip: MotionClip? = null
+        /** Plays [clip] under the photo, which fades out meanwhile. */
+        var motion: RustVideoView? = null
+        /** The file has sound that cannot be decoded. */
+        var soundUnsupported = false
     }
 
     private val pageHolders = mutableMapOf<Int, PageHolder>()
@@ -273,6 +283,7 @@ class ViewerActivity : Activity() {
             holder.gone = true
             holder.zoom.setPhoto(null)
             holder.video?.release()
+            holder.motion?.release()
         }
         pageHolders.clear()
         mainHandler.removeCallbacksAndMessages(null)
@@ -289,6 +300,7 @@ class ViewerActivity : Activity() {
         for (holder in pageHolders.values) {
             holder.video?.pauseForLifecycle()
         }
+        stopMotion(pager.currentItem)
         videoEditor?.onPause()
         super.onPause()
     }
@@ -357,6 +369,31 @@ class ViewerActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
         }
+        motionBadge = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, dp(12), 0)
+            minimumHeight = dp(32)
+            background = Ui.glassDark(this@ViewerActivity, 16f)
+            contentDescription = getString(R.string.motion_play)
+            visibility = View.GONE
+            addView(GlyphView(this@ViewerActivity, Glyphs.MOTION).apply {
+                color = Color.WHITE
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
+            })
+            addView(TextView(this@ViewerActivity).apply {
+                text = getString(R.string.motion_badge)
+                setTextColor(Color.WHITE)
+                textSize = 12.5f
+                includeFontPadding = false
+                setPadding(dp(6), 0, 0, 0)
+            })
+            Ui.pressFeedback(this)
+            setOnClickListener { playMotion(pager.currentItem, held = false) }
+        }
+        topWrapper.addView(motionBadge, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START,
+        ).apply { topMargin = dp(56) })
         Ui.padForBars(topWrapper, padTop = true)
         topBar.addView(circleButton(Glyphs.CHEVRON_LEFT, getString(R.string.back)) { finish() })
         val titles = LinearLayout(this).apply {
@@ -493,6 +530,14 @@ class ViewerActivity : Activity() {
             text = timeLabel(0L)
         }
         videoControls.addView(videoTime)
+        soundNote = TextView(this).apply {
+            text = getString(R.string.sound_unsupported)
+            setTextColor(0xCCFFFFFF.toInt())
+            textSize = 12f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(14), 0, dp(14), dp(6))
+        }
 
         strip = FilmstripView(this, thumbLoader).apply {
             onSelect = { pager.jumpTo(it) }
@@ -544,6 +589,7 @@ class ViewerActivity : Activity() {
         }
         bottomChrome = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            addView(soundNote)
             addView(videoControls)
             addView(strip)
             addView(bottomBar)
@@ -573,6 +619,7 @@ class ViewerActivity : Activity() {
         rootView.setBackgroundColor(Color.argb(alpha, 0, 0, 0))
         val chrome = (1f - fraction * 5f).coerceIn(0f, 1f)
         topBar.alpha = chrome
+        motionBadge.alpha = chrome
         bottomChrome.alpha = chrome
     }
 
@@ -672,6 +719,9 @@ class ViewerActivity : Activity() {
         topBar.animate().alpha(if (chromeVisible) 1f else 0f)
             .translationY(tv).setDuration(220).setInterpolator(Ui.ease())
             .withEndAction { if (!chromeVisible) topBar.visibility = View.GONE }.start()
+        motionBadge.animate().alpha(if (chromeVisible) 1f else 0f)
+            .translationY(tv).setDuration(220).setInterpolator(Ui.ease()).start()
+        motionBadge.isClickable = chromeVisible
         bottomChrome.animate().alpha(if (chromeVisible) 1f else 0f)
             .translationY(bv).setDuration(220).setInterpolator(Ui.ease())
             .withEndAction { if (!chromeVisible) bottomChrome.visibility = View.GONE }.start()
@@ -696,6 +746,8 @@ class ViewerActivity : Activity() {
         val rust = currentRustVideo()
         val visible = rust != null && rust.visibility == View.VISIBLE && rust.hasVideo()
         videoControls.visibility = if (visible) View.VISIBLE else View.GONE
+        soundNote.visibility =
+            if (visible && pageHolders[pager.currentItem]?.soundUnsupported == true) View.VISIBLE else View.GONE
         if (!visible) {
             videoControlPage = -1
             return
@@ -854,6 +906,7 @@ class ViewerActivity : Activity() {
             contentDescription = getString(R.string.image_description)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             onSingleTap = { toggleChrome() }
+            onHold = { held -> if (held) playMotion(position, held = true) else stopMotion(position) }
         }
         // Pure-Rust playback page (oc-player via JNI); the only video
         // path — no platform VideoView/MediaPlayer fallback.
@@ -957,6 +1010,7 @@ class ViewerActivity : Activity() {
                     holder.error.visibility = View.VISIBLE
                     return@runOnUiThread
                 }
+                holder.soundUnsupported = opened.soundUnsupported
                 rustVideo.visibility = View.VISIBLE
                 rustVideo.onError = { message ->
                     holder.error.text = message
@@ -977,6 +1031,7 @@ class ViewerActivity : Activity() {
         holder?.gone = true
         holder?.zoom?.setPhoto(null)
         holder?.video?.release()
+        holder?.motion?.release()
         val bmp = pageBitmaps.remove(position)
         pageInfos.remove(position)
         fullLoaded.remove(position)
@@ -1105,6 +1160,7 @@ class ViewerActivity : Activity() {
                 holder.video?.resume()
             } else {
                 holder.video?.pause()
+                stopMotion(pos)
                 if (holder.zoom.zoomMultiple() > 1.01f) holder.zoom.resetZoom()
             }
         }
@@ -1112,9 +1168,129 @@ class ViewerActivity : Activity() {
         updateVideoControls()
         updateChromeForCurrent()
         readLocation(items[position])
+        findMotion(position)
         scheduleLoads()
         lastPageChange = android.os.SystemClock.uptimeMillis()
         if (infoPanel.visibility == View.VISIBLE) refreshInfo()
+    }
+
+    // ------------------------------------------------------------------
+    // Motion photos
+
+    /** Shows the badge if the photo has a video, and a moment of it once. */
+    private fun findMotion(position: Int) {
+        motionBadge.visibility = View.GONE
+        val item = items.getOrNull(position) ?: return
+        val holder = pageHolders[position] ?: return
+        if (item.isVideo) return
+        val current = { !holder.gone && position == pager.currentItem && items.getOrNull(position) === item }
+        runOnInfoExecutor {
+            if (!current()) return@runOnInfoExecutor
+            if (!MotionPhotos.belongTogether(applicationContext, item)) {
+                repository.keepApart(item)
+                return@runOnInfoExecutor
+            }
+            val clip = MotionPhotos.find(applicationContext, item) ?: return@runOnInfoExecutor
+            runOnUiThread {
+                if (!current()) return@runOnUiThread
+                holder.clip = clip
+                motionBadge.visibility = View.VISIBLE
+                motionBadge.isClickable = chromeVisible
+                if (infoPanel.visibility == View.VISIBLE) refreshInfo()
+                // Not for photos that only fly by.
+                if (Ui.animationsOn(this)) mainHandler.postDelayed({
+                    if (current() && !slideshowOn && holder.motion == null && holder.zoom.zoomMultiple() <= 1.01f) {
+                        playMotion(position, held = false, moment = true)
+                    }
+                }, 400L)
+            }
+        }
+    }
+
+    /**
+     * Plays the video of a motion photo in place of the photo: with sound when
+     * the user asks for it, or silently the [moment] before the photo was taken.
+     */
+    private fun playMotion(position: Int, held: Boolean, moment: Boolean = false) {
+        val holder = pageHolders[position] ?: return
+        val clip = holder.clip ?: return
+        if (position != pager.currentItem || editOpen || videoEditor != null) return
+        holder.motion?.let { if (moment) return else dropMotion(holder, it) }
+        if (held) holder.zoom.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val view = RustVideoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
+            )
+        }
+        holder.motion = view
+        holder.root.addView(view, 0)
+        runOnInfoExecutor {
+            var info: PlaybackInfo? = null
+            val handle = try {
+                ImageDecoder.openVideo(applicationContext, clip.uri, playbackNative, clip.offset, clip.length)
+                    .also { info = PlaybackNative.parseInfo(playbackNative.info(it)) }
+            } catch (_: Exception) {
+                0L
+            } catch (_: OutOfMemoryError) {
+                0L
+            }
+            runOnUiThread {
+                val opened = info
+                if (holder.gone || holder.motion !== view || opened == null || !opened.hasVideo) {
+                    if (handle != 0L) runCatching { playbackNative.close(handle) }
+                    if (holder.motion === view) dropMotion(holder, view)
+                    return@runOnUiThread
+                }
+                val stillNs = if (clip.stillUs >= 0) clip.stillUs * 1000 else opened.durationNs / 2
+                val endNs = stillNs.coerceIn(MOMENT_NS, max(MOMENT_NS, opened.durationNs))
+                val startNs = if (moment) endNs - MOMENT_NS else 0L
+                view.onProgress = { at ->
+                    // The first picture is there.
+                    if (at >= startNs) {
+                        view.onProgress = null
+                        holder.zoom.animate().alpha(0f).setDuration(120).setInterpolator(Ui.ease()).start()
+                    }
+                }
+                view.onEnded = { endMotion(holder, view) }
+                view.onError = { endMotion(holder, view) }
+                view.start(playbackNative, handle, opened, playNow = !moment, loop = false)
+                if (moment) {
+                    view.setVolume(0f)
+                    view.setTrim(startNs, endNs)
+                    view.resume()
+                }
+            }
+        }
+    }
+
+    private fun stopMotion(position: Int) {
+        val holder = pageHolders[position] ?: return
+        holder.motion?.let { endMotion(holder, it) }
+    }
+
+    /** Fades back to the photo and lets go of the video behind it. */
+    private fun endMotion(holder: PageHolder, view: RustVideoView) {
+        if (holder.motion !== view) return
+        view.pause()
+        view.onProgress = null
+        holder.zoom.animate().cancel()
+        holder.zoom.animate().alpha(1f).setDuration(180).setInterpolator(Ui.ease())
+            .withEndAction { if (holder.motion === view) dropMotion(holder, view) }.start()
+    }
+
+    private fun dropMotion(holder: PageHolder, view: RustVideoView) {
+        holder.motion = null
+        holder.zoom.animate().cancel()
+        holder.zoom.alpha = 1f
+        view.release()
+        holder.root.removeView(view)
+    }
+
+    /** Saves the video of the motion photo on screen, or the photo without it. */
+    private fun saveMotionPart(video: Boolean) {
+        val item = currentItem() ?: return
+        val clip = pageHolders[pager.currentItem]?.clip ?: return
+        saveNew({ saver -> if (video) saver.saveMotionVideo(item, clip) else saver.saveStill(item, clip) })
     }
 
     private fun currentItem(): PhotoItem? = items.getOrNull(pager.currentItem)
@@ -1201,16 +1377,19 @@ class ViewerActivity : Activity() {
         val pos = pager.currentItem
         // Snapshot on the UI thread: the maps are plain and written here (review L15).
         val info = pageInfos[pos]
-        infoText.text = describe(item, info, emptyMap())
+        val silent = pageHolders[pos]?.soundUnsupported == true
+        infoText.text = describe(item, info, emptyMap(), silent)
         runOnInfoExecutor {
             val exif = if (item.isVideo) emptyMap() else ImageDecoder.readExifBasics(applicationContext, item.uri)
             runOnUiThread {
-                if (!isDestroyed && currentItem() === item) infoText.text = describe(item, info, exif)
+                if (!isDestroyed && currentItem() === item) infoText.text = describe(item, info, exif, silent)
             }
         }
     }
 
-    private fun describe(item: PhotoItem, info: DecodedResult?, exif: Map<String, String>): String {
+    private fun describe(
+        item: PhotoItem, info: DecodedResult?, exif: Map<String, String>, soundUnsupported: Boolean,
+    ): String {
         val lines = mutableListOf(fullDateLabelOf(item.dateMs), item.name)
         if (item.bucket.isNotBlank()) lines.add(getString(R.string.info_folder, item.bucket))
         val width = info?.originalWidth ?: item.width
@@ -1223,6 +1402,8 @@ class ViewerActivity : Activity() {
         durationLabelOf(item.durationMs).takeIf { it.isNotEmpty() }?.let { facts.add(it) }
         if (item.sizeBytes > 0) facts.add(formatBytes(item.sizeBytes))
         facts.add(info?.formatLabel ?: item.formatLabel)
+        if (MotionPhotos.isKnown(item) == true) facts.add(getString(R.string.motion_photo))
+        if (soundUnsupported) facts.add(getString(R.string.sound_unsupported))
         lines.add("")
         lines.add(facts.joinToString("  ·  "))
         val camera = exif["Camera"]
@@ -2297,7 +2478,7 @@ class ViewerActivity : Activity() {
         stopSlideshow()
         if (Build.VERSION.SDK_INT >= 30 && repository.isMediaStoreUri(item.uri)) {
             try {
-                val request = MediaStore.createTrashRequest(contentResolver, listOf(item.uri), true)
+                val request = MediaStore.createTrashRequest(contentResolver, currentFiles(item), true)
                 deleting = item.uri
                 @Suppress("DEPRECATION")
                 startIntentSenderForResult(request.intentSender, REQUEST_DELETE_MEDIA, null, 0, 0, 0, null)
@@ -2314,6 +2495,10 @@ class ViewerActivity : Activity() {
             .show()
     }
 
+    /** [findMotion] has checked that the video of a Live Photo is really its own. */
+    private fun currentFiles(item: PhotoItem): List<Uri> =
+        if (pageHolders[pager.currentItem]?.clip != null) item.uris else listOf(item.uri)
+
     /** The item that the system asks about. */
     private var deleting: Uri? = null
 
@@ -2324,7 +2509,8 @@ class ViewerActivity : Activity() {
             return
         }
         runOnExecutor {
-            val ok = repository.deleteDirect(item.uri)
+            val ok = repository.filesOf(listOf(item), setOf(item.uri.toString()))
+                .map { repository.deleteDirect(it) }.all { it }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 if (ok) {
@@ -2398,6 +2584,10 @@ class ViewerActivity : Activity() {
     private fun showMoreMenu() {
         // Only what works for this item and this list.
         val options = mutableListOf<Pair<Int, () -> Unit>>(R.string.save_copy to ::saveCopy)
+        if (pageHolders[pager.currentItem]?.clip != null) {
+            options.add(R.string.motion_save_video to { saveMotionPart(video = true) })
+            options.add(R.string.motion_save_still to { saveMotionPart(video = false) })
+        }
         if (currentItem()?.isVideo == false) options.add(R.string.set_wallpaper to ::setWallpaper)
         if (items.size > 1) options.add(R.string.slideshow_start to ::startSlideshow)
         AlertDialog.Builder(this)
@@ -2466,29 +2656,41 @@ class ViewerActivity : Activity() {
      * library, and calls [done] on the main thread with its URI or null.
      */
     private fun save(item: PhotoItem, edited: Bitmap?, suffix: String, done: (Uri?) -> Unit) {
+        edited?.let { protectedBitmaps.add(it) }
+        saveNew({ saver ->
+            if (edited != null) saver.savePhoto(edited, item, suffix) else saver.copy(item, suffix)
+        }) { uri ->
+            edited?.let { releaseProtected(it) }
+            if (!isDestroyed) done(uri)
+        }
+    }
+
+    /** Runs [write] in the background, says how it went, and calls [done]. */
+    private fun saveNew(write: (MediaSaver) -> Uri, done: (Uri?) -> Unit = {}) {
         if (Build.VERSION.SDK_INT < 29 && !canWriteStorage()) {
-            afterPermission = { save(item, edited, suffix, done) }
+            afterPermission = { saveNew(write, done) }
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_WRITE_STORAGE)
             return
         }
-        edited?.let { protectedBitmaps.add(it) }
         val saver = MediaSaver(applicationContext)
         runOnExecutor {
+            var full = false
             val uri = try {
-                if (edited != null) saver.savePhoto(edited, item, suffix) else saver.copy(item, suffix)
-            } catch (_: Exception) {
+                write(saver)
+            } catch (e: Exception) {
+                full = MediaSaver.isStorageFull(e)
                 null
             } catch (_: OutOfMemoryError) {
                 null
             }
             runOnUiThread {
-                edited?.let { releaseProtected(it) }
-                Toast.makeText(
-                    applicationContext,
-                    getString(if (uri != null) R.string.save_done else R.string.save_failed),
-                    Toast.LENGTH_LONG,
-                ).show()
-                if (!isDestroyed) done(uri)
+                val message = when {
+                    uri != null -> R.string.save_done
+                    full -> R.string.save_no_space
+                    else -> R.string.save_failed
+                }
+                Toast.makeText(applicationContext, getString(message), Toast.LENGTH_LONG).show()
+                done(uri)
             }
         }
     }
@@ -2538,5 +2740,7 @@ class ViewerActivity : Activity() {
         /** Photos before and after the current one that the share sheet offers. */
         private const val SHARE_NEIGHBOURS = 15
         private const val SLIDE_MS = 3000L
+        /** How much of a motion photo plays by itself. */
+        private const val MOMENT_NS = 800_000_000L
     }
 }

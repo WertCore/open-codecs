@@ -12,7 +12,7 @@
 //! the deblocking filter looks at afterwards.
 
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use oc_bitstream::BitWriter;
 use oc_hevc::contexts::*;
@@ -140,6 +140,10 @@ struct Info {
     line_w: [usize; 3],
     /// Finished coding tree blocks of each row.
     progress: Vec<AtomicUsize>,
+    /// Threads that sleep until another row is further.
+    sleeping: AtomicUsize,
+    sleep: Mutex<()>,
+    wake: Condvar,
     /// Context models after the second block of each row.
     models: Vec<Mutex<Option<[oc_hevc::cabac::ContextModel; NUM_CONTEXTS]>>>,
 }
@@ -154,7 +158,38 @@ impl Info {
             lines: line_w.map(|w| (0..w * rows).map(|_| AtomicU8::new(0)).collect()),
             line_w,
             progress: (0..rows).map(|_| AtomicUsize::new(0)).collect(),
+            sleeping: AtomicUsize::new(0),
+            sleep: Mutex::new(()),
+            wake: Condvar::new(),
             models: (0..rows).map(|_| Mutex::new(None)).collect(),
+        }
+    }
+
+    /// Returns when `done` blocks of a row are finished.
+    fn wait_for(&self, row: usize, done: usize) {
+        let ready = |order| self.progress[row].load(order) >= done;
+        for _ in 0..200 {
+            if ready(Acquire) {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        // Both sides write, then read: either this sees the progress, or
+        // `advance` sees that somebody sleeps.
+        self.sleeping.fetch_add(1, SeqCst);
+        let mut guard = self.sleep.lock().unwrap();
+        while !ready(SeqCst) {
+            guard = self.wake.wait(guard).unwrap();
+        }
+        drop(guard);
+        self.sleeping.fetch_sub(1, SeqCst);
+    }
+
+    fn advance(&self, row: usize, done: usize) {
+        self.progress[row].store(done, SeqCst);
+        if self.sleeping.load(SeqCst) > 0 {
+            drop(self.sleep.lock().unwrap());
+            self.wake.notify_all();
         }
     }
 
@@ -574,11 +609,7 @@ impl<'a> Row<'a> {
         for col in 0..cols {
             if self.row > 0 {
                 let needed = (col + 2).min(cols);
-                let mut spins = 0;
-                while info.progress[self.row - 1].load(Acquire) < needed {
-                    spins += 1;
-                    if spins < 200 { std::hint::spin_loop() } else { std::thread::yield_now() }
-                }
+                info.wait_for(self.row - 1, needed);
                 if col == 0 && cols > 1 {
                     if let Some(models) = info.models[self.row - 1].lock().unwrap().take() {
                         self.cabac.models = models;
@@ -592,7 +623,7 @@ impl<'a> Row<'a> {
                 *info.models[self.row].lock().unwrap() = Some(self.cabac.models);
             }
             self.publish(col * CTB);
-            info.progress[self.row].store(col + 1, Release);
+            info.advance(self.row, col + 1);
         }
         if self.top + CTB < self.s.height {
             self.cabac.terminate(true); // end_of_subset_one_bit

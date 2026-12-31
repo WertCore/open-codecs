@@ -45,6 +45,10 @@ class ZoomableImageView @JvmOverloads constructor(
     /** Single tap (confirmed, not part of a double-tap): viewer chrome toggle. */
     var onSingleTap: (() -> Unit)? = null
 
+    /** The photo is held (true), until the finger leaves or moves away (false). */
+    var onHold: ((Boolean) -> Unit)? = null
+    private var held = false
+
     private var velocityTracker: VelocityTracker? = null
     private var flingRunnable: Runnable? = null
     private var flingVelX = 0f
@@ -68,6 +72,13 @@ class ZoomableImageView @JvmOverloads constructor(
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 onSingleTap?.invoke()
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                if (scaleDetector.isInProgress || zoomMultiple() > 1.01f) return
+                held = true
+                parent?.requestDisallowInterceptTouchEvent(true)
+                onHold?.invoke(true)
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
@@ -285,6 +296,10 @@ class ZoomableImageView @JvmOverloads constructor(
                 val wasDragging = dragging
                 dragging = false
                 activePointerId = -1
+                if (held) {
+                    held = false
+                    onHold?.invoke(false)
+                }
                 if (event.actionMasked == MotionEvent.ACTION_UP && wasDragging) {
                     startFling()
                 }

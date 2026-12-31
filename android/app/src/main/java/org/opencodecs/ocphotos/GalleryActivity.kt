@@ -1791,6 +1791,14 @@ class GalleryActivity : Activity() {
                     .apply { setMargins(dp(6), dp(6), 0, 0) }
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
+            cell.addView(GlyphView(this@GalleryActivity, Glyphs.MOTION).apply {
+                tag = "motion"
+                color = Color.WHITE
+                shadow = true
+                layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.END)
+                    .apply { setMargins(0, dp(5), dp(5), 0) }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
             // Bottom-right badge marks video rows: play glyph + length
             // ("0:28"), so a video is recognizable at a glance (iOS style).
             cell.addView(LinearLayout(this@GalleryActivity).apply {
@@ -1876,6 +1884,19 @@ class GalleryActivity : Activity() {
             }
         }
 
+        private fun bindMotionBadge(cell: FrameLayout, item: PhotoItem) {
+            val badge = cell.findViewWithTag<View>("motion")
+            val known = MotionPhotos.isKnown(item)
+            badge.visibility = if (known == true) View.VISIBLE else View.GONE
+            if (known != null) return
+            val shown = { cell.getTag(R.id.cell_item) === item }
+            MotionPhotos.look(applicationContext, item, shown) {
+                if (!shown()) return@look
+                badge.visibility = View.VISIBLE
+                cell.contentDescription = describe(item, item.uri.toString() in favorites)
+            }
+        }
+
         private fun bindPhotoCell(cell: FrameLayout, item: PhotoItem?, cellPx: Int) {
             val image = cell.findViewWithTag<ImageView>("image")
             cell.setTag(R.id.cell_item, item)
@@ -1890,6 +1911,7 @@ class GalleryActivity : Activity() {
             cell.findViewWithTag<View>("fav").visibility =
                 if (item.uri.toString() in favorites) View.VISIBLE else View.GONE
             bindSelection(cell, item, animate = false)
+            bindMotionBadge(cell, item)
             cell.setOnClickListener {
                 when {
                     selectionMode -> toggleSelect(item)
@@ -1928,7 +1950,13 @@ class GalleryActivity : Activity() {
 
         /** What a screen reader says; "selected" comes from the view's state. */
         private fun describe(item: PhotoItem, favorite: Boolean): String {
-            val kind = getString(if (item.isVideo) R.string.video_description else R.string.image_description)
+            val kind = getString(
+                when {
+                    item.isVideo -> R.string.video_description
+                    MotionPhotos.isKnown(item) == true -> R.string.motion_photo
+                    else -> R.string.image_description
+                },
+            )
             val parts = mutableListOf(kind, fullDateLabelOf(item.dateMs))
             val length = durationLabelOf(item.durationMs)
             if (length.isNotEmpty()) parts.add(length)
@@ -2280,9 +2308,24 @@ class GalleryActivity : Activity() {
      * "Recently Deleted" finds them, after the system has asked.  Everything
      * else is gone at once, so for that the app asks itself.
      */
-    private fun confirmDeleteSelected() {
-        val uris = selectedUris.map { Uri.parse(it) }
-        if (uris.isEmpty()) return
+    private fun confirmDeleteSelected() = withSelectedFiles { confirmDelete(it) }
+
+    /** Runs [action] with all files of what is selected; Live Photos have two. */
+    private fun withSelectedFiles(action: (List<Uri>) -> Unit) {
+        val keys = selectedUris.toSet()
+        if (keys.isEmpty()) return
+        val items = if (albumKind == AlbumKind.DELETED) trashedItems else allItems
+        try {
+            loadExecutor.execute {
+                val uris = repository.filesOf(items, keys)
+                runOnUiThread { if (!isDestroyed && selectedUris == keys) action(uris) }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Activity destroyed.
+        }
+    }
+
+    private fun confirmDelete(uris: List<Uri>) {
         if (albumKind == AlbumKind.DELETED) {
             requestFromSystem(uris) { MediaStore.createDeleteRequest(contentResolver, it) }
             return
@@ -2306,8 +2349,8 @@ class GalleryActivity : Activity() {
     private fun trash(uris: List<Uri>) =
         requestFromSystem(uris) { MediaStore.createTrashRequest(contentResolver, it, true) }
 
-    private fun restoreSelected() = requestFromSystem(selectedUris.map { Uri.parse(it) }) {
-        MediaStore.createTrashRequest(contentResolver, it, false)
+    private fun restoreSelected() = withSelectedFiles { uris ->
+        requestFromSystem(uris) { MediaStore.createTrashRequest(contentResolver, it, false) }
     }
 
     /** Shows the system's question; the selection stays until it is answered. */

@@ -73,6 +73,17 @@
     <string name="image_description_dims">Photo, %1$d by %2$d pixels</string>
     <string name="loading">Decoding...</string>
 
+    <!-- Motion photos -->
+    <string name="motion_photo">Motion photo</string>
+    <string name="motion_badge">Motion</string>
+    <string name="motion_play">Motion photo. Play</string>
+    <string name="motion_save_video">Save as video</string>
+    <string name="motion_save_still">Save without motion</string>
+    <string name="sound_unsupported">Sound not supported</string>
+    <string name="video_sound_kept">The sound of this video cannot be played here. A saved video keeps it.</string>
+    <string name="video_sound_lost">The sound of this video is not supported. A saved video has no sound.</string>
+    <string name="save_no_space">There is not enough free storage to save this.</string>
+
     <!-- Viewer navigation -->
     <string name="thumbnail_strip">Photo strip</string>
 

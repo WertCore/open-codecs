@@ -438,6 +438,87 @@ pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_openPa
     }
 }
 
+/// Kotlin: `PlaybackNative.openFd(Int, Long, Long): Long`
+///
+/// Takes ownership of `fd` in all cases. With a `length`, the media is only that
+/// part of the file.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_openFd(
+    env: *mut JNIEnv,
+    _this: JObject,
+    fd: std::os::raw::c_int,
+    offset: i64,
+    length: i64,
+) -> i64 {
+    if env.is_null() || fd < 0 {
+        return 0;
+    }
+    let file: std::fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        PlaybackHandle::open_file(file, offset, length)
+    }));
+    match result {
+        Ok(Ok(handle)) => PLAYERS.add(handle),
+        Ok(Err(e)) => {
+            playback_error(env, &e);
+            0
+        }
+        Err(_) => {
+            playback_error(env, "decoder failed on corrupt input");
+            0
+        }
+    }
+}
+
+/// The file behind a descriptor that stays the caller's.
+#[cfg(unix)]
+unsafe fn borrowed(fd: std::os::raw::c_int) -> std::mem::ManuallyDrop<std::fs::File> {
+    std::mem::ManuallyDrop::new(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+}
+
+/// Kotlin: `MotionNative.find(Int): ByteArray?`
+///
+/// Offset, length and time of the photo in microseconds (-1 if unknown) of the
+/// video in a motion photo, big-endian, or null.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_MotionNative_find(
+    env: *mut JNIEnv,
+    _this: JObject,
+    fd: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() || fd < 0 {
+        return std::ptr::null_mut();
+    }
+    let mut file = unsafe { borrowed(fd) };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::motion::find(&mut *file))) {
+        Ok(Ok(Some(video))) => {
+            let fields = [video.offset as i64, video.len as i64, video.still_us.unwrap_or(-1)];
+            unsafe { to_java_bytes(env, &fields.map(i64::to_be_bytes).concat()) }
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Kotlin: `MotionNative.livePhotoId(Int): String?`
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_MotionNative_livePhotoId(
+    env: *mut JNIEnv,
+    _this: JObject,
+    fd: std::os::raw::c_int,
+) -> JObject {
+    if env.is_null() || fd < 0 {
+        return std::ptr::null_mut();
+    }
+    let mut file = unsafe { borrowed(fd) };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::motion::live_photo_id(&mut *file))) {
+        Ok(Ok(Some(id))) => unsafe { new_java_string(env, &id) },
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// Kotlin: `PlaybackNative.info(Long): ByteArray`
 #[no_mangle]
 pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_info(
@@ -956,6 +1037,22 @@ pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_sta
             0
         }
     }
+}
+
+/// Kotlin: `VideoExportNative.keepsSound(String): Boolean`
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_keepsSound(
+    env: *mut JNIEnv,
+    _this: JObject,
+    src: JObject,
+) -> u8 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(path) = (unsafe { read_java_string(env, src) }) else {
+        return 0;
+    };
+    std::panic::catch_unwind(|| crate::export::keeps_sound(&path)).unwrap_or(false) as u8
 }
 
 /// Kotlin: `VideoExportNative.progress(Long): Int`

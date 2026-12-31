@@ -43,6 +43,7 @@
 pub mod export;
 pub mod image;
 mod jni;
+pub mod motion;
 pub mod mp4_writer;
 #[cfg(target_os = "android")]
 pub mod native;

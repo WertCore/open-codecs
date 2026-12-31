@@ -13,6 +13,8 @@ data class PlaybackInfo(
     val videoHeight: Int,
     val fpsMilli: Int,
     val hasAudio: Boolean,
+    /** There is sound in a format that cannot be decoded; the video plays without. */
+    val soundUnsupported: Boolean,
     val sampleRate: Int,
     val channels: Int,
     val videoCodec: String,
@@ -68,6 +70,12 @@ class PlaybackNative {
 
     /** Opens media from a filesystem path; returns the player handle. */
     external fun openPath(path: String): Long
+
+    /**
+     * Opens media in a regular file, or in a part of it when [length] is not 0;
+     * returns the player handle.  [fd] is closed by the native side in any case.
+     */
+    external fun openFd(fd: Int, offset: Long, length: Long): Long
 
     /** Packed media info for [handle]; see [PlaybackInfo]. */
     external fun info(handle: Long): ByteArray
@@ -226,7 +234,8 @@ class PlaybackNative {
                 videoWidth = be32(packed, 10),
                 videoHeight = be32(packed, 14),
                 fpsMilli = be32(packed, 18),
-                hasAudio = packed[22].toInt() != 0,
+                hasAudio = packed[22].toInt() == 1,
+                soundUnsupported = packed[22].toInt() == 2,
                 sampleRate = be32(packed, 23),
                 channels = be16(packed, 27),
                 videoCodec = fixedName(packed, 29),
