@@ -17,7 +17,7 @@ impl Rng {
 
     /// A number from 0 to `n - 1`.
     pub fn below(&mut self, n: u32) -> u32 {
-        ((self.next() >> 32) * n as u64 >> 32) as u32
+        (((self.next() >> 32) * n as u64) >> 32) as u32
     }
 
     /// A signed number of up to `bits` bits, small ones as likely as large.

@@ -59,7 +59,7 @@ impl Config {
                     break;
                 }
                 Some(b"frma") => {
-                    if rest.get(8..12).map_or(false, |format| format != b"alac") {
+                    if rest.get(8..12).is_some_and(|format| format != b"alac") {
                         return Err(Error::Unsupported("a cookie for another codec"));
                     }
                     rest = rest

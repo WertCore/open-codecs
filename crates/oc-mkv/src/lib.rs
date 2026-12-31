@@ -1463,7 +1463,7 @@ mod tests {
                 let entries = overlapping(n, &[0xAE], b"A_ALAC", Some(&[0x86]));
                 let len = entries.len() / n;
                 let tracks = entries.chunks(len * 900).next().map(<[u8]>::to_vec);
-                (vec![elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks.unwrap_or_default()), vec![0xEC, 0x81, 0].repeat(n)], true)
+                (vec![elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks.unwrap_or_default()), [0xEC, 0x81, 0].repeat(n)], true)
             }),
             ("checksums", &|n| {
                 (vec![tracks_elem(1), overlapping(n, CLUSTER, &[0xBF, 0x84, 1, 2, 3, 4], None)], true)
@@ -1520,7 +1520,7 @@ mod tests {
         assert_eq!(open(&[tracks_elem(1), cluster_elem(&[empty])]), Ok((1, 0, 0)));
         // Empty frames with sizes of their own take a byte each.
         let laced = simple_block(0x81, 0, 0x82, &[&[255][..], &[0; 255]].concat());
-        let few = cluster_elem(&[laced.clone()]);
+        let few = cluster_elem(std::slice::from_ref(&laced));
         assert_eq!(open(&[tracks_elem(1), few]), Ok((1, 256, 0)));
         let many = cluster_elem(&[laced.repeat(6000)]);
         assert!(open(&[tracks_elem(1), many]).is_err());

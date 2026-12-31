@@ -220,7 +220,7 @@ fn streams() -> Vec<Stream> {
 
     // Elements to skip, before and after the audio.
     type Extra<'a> = &'a dyn Fn(&mut BitWriter);
-    let bytes = |w: &mut BitWriter, n: u32| (0..n).for_each(|i| w.u(i * 7 & 255, 8));
+    let bytes = |w: &mut BitWriter, n: u32| (0..n).for_each(|i| w.u((i * 7) & 255, 8));
     let fill: Extra = &|w| {
         w.u(6 << 4 | 5, 7);
         bytes(w, 5);

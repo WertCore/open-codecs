@@ -62,10 +62,10 @@ foreach ($s in $sources) {
     $format = "s${depth}le"
     $wav = Join-Path $work "$($s.n)_$depth.wav"
     $graph = "aformat=sample_rates=$($s.rate):channel_layouts=$($layouts[$s.ch]),atrim=end_sample=$($s.len)"
-    $input = "$($s.src)"
-    $input += if ($input.Contains('=')) { ':' } else { '=' }
-    $input += if ($input.StartsWith('aevalsrc')) { "s=$($s.rate):d=1" } else { "r=$($s.rate)" }
-    & $ff -hide_banner -loglevel error -y -f lavfi -i $input -af $graph -c:a "pcm_$format" $wav 2>$null
+    $graphIn = "$($s.src)"
+    $graphIn += if ($graphIn.Contains('=')) { ':' } else { '=' }
+    $graphIn += if ($graphIn.StartsWith('aevalsrc')) { "s=$($s.rate):d=1" } else { "r=$($s.rate)" }
+    & $ff -hide_banner -loglevel error -y -f lavfi -i $graphIn -af $graph -c:a "pcm_$format" $wav 2>$null
     $want = Get-Pcm $wav $format (Join-Path $work 'want.raw')
     foreach ($e in $encoders) {
       $name = "$($s.n)_$($depth)_$($e.n)"
