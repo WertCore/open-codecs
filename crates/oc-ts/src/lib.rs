@@ -392,11 +392,11 @@ impl Movie {
             samples: Vec::new(),
             pcrs: Vec::new(),
         };
-        parse_tables(body, &mut movie)?;
+        parse_tables(body, start, &mut movie)?;
         if movie.tracks.is_empty() {
             return Err(Error::NoProgram);
         }
-        parse_elementary(body, &mut movie)?;
+        parse_elementary(body, start, &mut movie)?;
         movie.samples.sort_by_key(|s| s.start_packet);
         Ok(movie)
     }
@@ -517,10 +517,10 @@ struct PacketView<'a> {
     pcr: Option<(u64, u16)>, // (base at 90 kHz, extension at 27 MHz)
 }
 
-fn parse_packet<'a>(pkt: &'a [u8]) -> Result<PacketView<'a>> {
+fn parse_packet<'a>(pkt: &'a [u8], offset: usize) -> Result<PacketView<'a>> {
     debug_assert_eq!(pkt.len(), PACKET_SIZE);
     if pkt[0] != SYNC_BYTE {
-        return Err(Error::NotTs);
+        return Err(Error::LostSync(offset));
     }
     // transport_error_indicator: the packet payload is known to be corrupt.
     if pkt[1] & 0x80 != 0 {
@@ -881,12 +881,13 @@ fn parse_pmt_section(section: &[u8], pmt_pid: u16, movie: &mut Movie) -> Result<
     Ok(())
 }
 
-fn parse_tables(body: &[u8], movie: &mut Movie) -> Result<()> {
+fn parse_tables(body: &[u8], base_offset: usize, movie: &mut Movie) -> Result<()> {
     // The PAT is collected over the whole file first, so a PMT that appears
     // before its PAT in the stream still resolves.
     let mut pat = SectionAssembler::new();
-    for pkt in body.chunks_exact(PACKET_SIZE) {
-        let view = match parse_packet(pkt) {
+    for (pkt_index, pkt) in body.chunks_exact(PACKET_SIZE).enumerate() {
+        let offset = base_offset + pkt_index * PACKET_SIZE;
+        let view = match parse_packet(pkt, offset) {
             Ok(v) => v,
             Err(Error::Malformed("transport_error_indicator set")) => continue,
             // Scrambling is reported with its PID once elementary packets are
@@ -903,8 +904,9 @@ fn parse_tables(body: &[u8], movie: &mut Movie) -> Result<()> {
     }
 
     let mut pmts: Vec<(u16, SectionAssembler)> = Vec::new();
-    for pkt in body.chunks_exact(PACKET_SIZE) {
-        let view = match parse_packet(pkt) {
+    for (pkt_index, pkt) in body.chunks_exact(PACKET_SIZE).enumerate() {
+        let offset = base_offset + pkt_index * PACKET_SIZE;
+        let view = match parse_packet(pkt, offset) {
             Ok(v) => v,
             Err(Error::Malformed("transport_error_indicator set")) => continue,
             Err(Error::Scrambled(_)) => continue,
@@ -1058,6 +1060,7 @@ impl PesAccumulator {
 struct TrackState {
     accumulator: PesAccumulator,
     last_cc: Option<u8>,
+    pending_discontinuity: bool,
     last_pts: Option<i64>,
     last_dts: Option<i64>,
 }
@@ -1182,7 +1185,7 @@ fn finalize_pes(
     Ok(())
 }
 
-fn parse_elementary(body: &[u8], movie: &mut Movie) -> Result<()> {
+fn parse_elementary(body: &[u8], base_offset: usize, movie: &mut Movie) -> Result<()> {
     let mut pid_to_track: Vec<Option<usize>> = vec![None; 8192];
     for (i, track) in movie.tracks.iter().enumerate() {
         pid_to_track[track.pid as usize] = Some(i);
@@ -1193,6 +1196,7 @@ fn parse_elementary(body: &[u8], movie: &mut Movie) -> Result<()> {
         .map(|_| TrackState {
             accumulator: PesAccumulator::new(),
             last_cc: None,
+            pending_discontinuity: false,
             last_pts: None,
             last_dts: None,
         })
@@ -1200,8 +1204,8 @@ fn parse_elementary(body: &[u8], movie: &mut Movie) -> Result<()> {
     let mut pcr_prev: Vec<Option<i64>> = vec![None; 8192];
 
     for (pkt_index, pkt) in body.chunks_exact(PACKET_SIZE).enumerate() {
-        let offset = pkt_index * PACKET_SIZE;
-        let view = match parse_packet(pkt) {
+        let offset = base_offset + pkt_index * PACKET_SIZE;
+        let view = match parse_packet(pkt, offset) {
             Ok(view) => view,
             Err(Error::Malformed("transport_error_indicator set")) => continue,
             Err(e) => return Err(e),
@@ -1224,12 +1228,17 @@ fn parse_elementary(body: &[u8], movie: &mut Movie) -> Result<()> {
             Some(t) => t,
             None => continue,
         };
+        // The discontinuity indicator can sit on an adaptation-only packet
+        // (2.4.3.5), so remember it until the next packet with payload.
+        let state = &mut states[track_index];
+        if view.discontinuity {
+            state.pending_discontinuity = true;
+        }
         // Continuity counter applies to packets carrying payload (afc & 1).
         let has_payload = ((pkt[3] >> 4) & 0x01) != 0;
         if has_payload {
-            let state = &mut states[track_index];
             if let Some(last) = state.last_cc {
-                if !view.discontinuity {
+                if !view.discontinuity && !state.pending_discontinuity {
                     if view.cc == last {
                         // Duplicate transport packet: ignore its payload.
                         continue;
@@ -1244,6 +1253,7 @@ fn parse_elementary(body: &[u8], movie: &mut Movie) -> Result<()> {
                     }
                 }
             }
+            state.pending_discontinuity = false;
             state.last_cc = Some(view.cc);
         }
         if view.pusi {
@@ -2027,6 +2037,46 @@ mod tests {
     }
 
     #[test]
+    fn leading_padding_offsets_and_midstream_sync_loss_are_named() {
+        let pat = pat_section(&[(1, 0x1000)]);
+        let pmt = pmt_section(1, 0x100, &[(0x24, 0x100, vec![]), (0x0F, 0x101, vec![])]);
+        let es = vec![0u8, 0, 0, 1, 0x26, 0x01, 0xAA];
+        let mut pes = pes_packet(0xE0, &es, Some(90_000));
+        pes[4] = 0;
+        pes[5] = 0;
+        let mut af = vec![0x10u8];
+        let base: u64 = 90_000;
+        af.extend_from_slice(&[
+            (base >> 25) as u8,
+            (base >> 17) as u8,
+            (base >> 9) as u8,
+            (base >> 1) as u8,
+            ((base & 1) << 7) as u8,
+            0u8,
+        ]);
+        af.resize(183 - pes.len(), 0);
+        let mut body = Vec::new();
+        body.extend_from_slice(&psi_packet(0x0000, 0, &pat));
+        body.extend_from_slice(&psi_packet(0x1000, 0, &pmt));
+        body.extend_from_slice(&packet_with_adaptation(0x100, true, 0, &af, &pes));
+        body.extend_from_slice(&packet(0x1FFF, false, 0, &[]));
+        let padding = 5usize;
+        let mut padded = vec![0u8; padding];
+        padded.extend_from_slice(&body);
+        assert_eq!(sniff(&padded).unwrap().offset, padding);
+        let movie = Movie::open(&padded).unwrap();
+        assert_eq!(movie.pcrs.len(), 1);
+        assert_eq!(movie.pcrs[0].offset, padding + 2 * PACKET_SIZE);
+
+        // A packet with a broken sync byte in the middle of the stream is
+        // reported as LostSync at its input offset, not as NotTs.
+        let mut broken = body.clone();
+        let at = 3 * PACKET_SIZE;
+        broken[at] = 0;
+        assert_eq!(Movie::open(&broken).unwrap_err(), Error::LostSync(at));
+    }
+
+    #[test]
     fn degradation_cases_are_named_errors() {
         let pat = pat_section(&[(1, 0x1000)]);
         let pmt = pmt_section(1, 0x100, &[(0x24, 0x100, vec![])]);
@@ -2076,6 +2126,31 @@ mod tests {
             &pes[184..],
         ));
         let movie = Movie::open(&disc).unwrap();
+        assert_eq!(movie.samples.len(), 1);
+        assert_eq!(movie.samples[0].data, es);
+
+        // The discontinuity indicator may instead sit on an adaptation-only
+        // packet; the following payload packet's CC jump is still allowed.
+        let mut disc_only = Vec::new();
+        disc_only.extend_from_slice(&psi_packet(0x0000, 0, &pat));
+        disc_only.extend_from_slice(&psi_packet(0x1000, 0, &pmt));
+        disc_only.extend_from_slice(&packet(0x100, true, 0, &pes[..184]));
+        let mut adaptation_only = [0xFFu8; PACKET_SIZE];
+        adaptation_only[0] = SYNC_BYTE;
+        adaptation_only[1] = 0x01; // PID 0x100, no PUSI
+        adaptation_only[2] = 0x00;
+        adaptation_only[3] = 0x20; // adaptation field only, CC 0
+        adaptation_only[4] = 183;
+        adaptation_only[5] = 0x80; // discontinuity_indicator
+        disc_only.extend_from_slice(&adaptation_only);
+        disc_only.extend_from_slice(&packet_with_adaptation(
+            0x100,
+            false,
+            2,
+            &[0x00],
+            &pes[184..],
+        ));
+        let movie = Movie::open(&disc_only).unwrap();
         assert_eq!(movie.samples.len(), 1);
         assert_eq!(movie.samples[0].data, es);
     }

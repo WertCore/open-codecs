@@ -177,11 +177,12 @@ mod tests {
 
     #[test]
     fn mpegts_stream_types_map_to_registered_codecs() {
-        let cases: [(u8, Option<[u8; 4]>, Option<&str>); 10] = [
+        let cases: [(u8, Option<[u8; 4]>, Option<&str>); 11] = [
             (0x24, None, Some("hevc")),
             (0x1B, None, Some("avc")),
             (0x06, Some(*b"HEVC"), Some("hevc")),
             (0x06, Some(*b"AVC1"), Some("avc")),
+            (0x06, Some(*b"AVC3"), Some("avc")),
             (0x06, Some(*b"VP09"), Some("vp9")),
             (0x06, Some(*b"AV01"), Some("av1")),
             (0x06, None, None),
