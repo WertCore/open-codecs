@@ -32,6 +32,10 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The most packets of a file. One takes a byte of the packet table and 24 in
+/// [`File::packets`].
+pub const MAX_PACKETS: usize = 10_000_000;
+
 /// True when `data` starts like a CAF file.
 pub fn is_caf(data: &[u8]) -> bool {
     data.starts_with(b"caff")
@@ -193,6 +197,9 @@ fn parse_table<'a>(
     // Every packet takes at least a byte of the table.
     if count > table.len() as u64 {
         return Err(SHORT);
+    }
+    if count > MAX_PACKETS as u64 {
+        return Err(Error::Unsupported("over 10000000 packets"));
     }
     packets.reserve_exact(count as usize);
     for _ in 0..count {
@@ -360,6 +367,11 @@ mod tests {
         assert_eq!(error(&[desc(), table(1, &[6]), data()]), short);
         let long = Error::Malformed("a packet table entry over 32 bits");
         assert_eq!(error(&[desc(), table(1, &[0xff; 9]), data()]), long);
+        let many = vec![0; MAX_PACKETS + 1];
+        let table_of = |n: usize| [desc(), data(), table(n as u64, &many[..n])];
+        assert_eq!(File::parse(&file(&table_of(1000))).unwrap().packets.len(), 1000);
+        let error = File::parse(&file(&table_of(MAX_PACKETS + 1))).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)));
         // The table comes last, so without its end there are no packets.
         let whole = file(&[desc(), data(), table(1, &[5])]);
         assert!(File::parse(&whole).is_ok());

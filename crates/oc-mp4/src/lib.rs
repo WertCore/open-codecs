@@ -218,16 +218,13 @@ trait Source {
     fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>>;
 }
 
-impl Source for File {
+impl Source for &mut File {
     fn size(&self) -> u64 {
         self.metadata().map(|m| m.len()).unwrap_or(0)
     }
 
     fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.seek(SeekFrom::Start(offset))?;
-        let mut data = vec![0u8; len];
-        self.read_exact(&mut data)?;
-        Ok(data)
+        read_at(self, offset, len)
     }
 }
 
@@ -246,8 +243,13 @@ impl Source for &[u8] {
 }
 
 pub fn open(path: &str) -> Result<Movie> {
-    let file = File::open(path)?;
-    walk(file, path.to_string())
+    let mut file = File::open(path)?;
+    walk(&mut file, path.to_string())
+}
+
+/// Parse a file that is open already. The name in the result is empty.
+pub fn open_file(file: &mut File) -> Result<Movie> {
+    walk(file, String::new())
 }
 
 /// Parse a complete MP4 file that is already in memory.
@@ -263,6 +265,10 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         ..Default::default()
     };
 
+    let mut room = ConstantSizes {
+        file_size,
+        left: 10_000_000,
+    };
     let mut pos = 0u64;
     while pos.checked_add(8).is_some_and(|end| end <= file_size) {
         let header = src.read_range(pos, 8)?;
@@ -284,21 +290,24 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         if size < header_len {
             break;
         }
-        movie.top_level.push((fourcc(&typ), pos, size));
+        if movie.top_level.len() < MAX_LISTED {
+            movie.top_level.push((fourcc(&typ), pos, size));
+        }
         if &typ == b"ftyp" && size >= 16 {
             let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
             let mut b = Buf::new(&data);
             movie.major_brand = fourcc(&b.fourcc()?);
             b.u32()?;
-            while b.remaining() >= 4 {
+            while b.remaining() >= 4 && movie.compatible_brands.len() < MAX_BRANDS {
                 movie.compatible_brands.push(fourcc(&b.fourcc()?));
             }
-        } else if &typ == b"moov" {
+        } else if &typ == b"moov" && movie.moov_size == 0 {
+            // ISO/IEC 14496-12, 8.2.1: a file has exactly one.
             movie.moov_offset = pos;
             movie.moov_size = size;
             let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
-            parse_moov(&data, &mut movie);
-        } else if &typ == b"mdat" {
+            parse_moov(&data, &mut movie, &mut room);
+        } else if &typ == b"mdat" && movie.mdat_ranges.len() < MAX_LISTED {
             movie.mdat_ranges.push((pos + header_len, size - header_len));
         }
         pos = pos.saturating_add(size);
@@ -309,9 +318,41 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
     Ok(movie)
 }
 
+fn edit_list(trak: &[u8]) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    let elst = find_child(trak, "edts").and_then(|edts| find_child(edts, "elst"));
+    let mut b = Buf::new(elst.unwrap_or_default());
+    let Ok((version, _)) = b.full_box() else {
+        return edits;
+    };
+    let count = b.u32().unwrap_or(0);
+    let size = if version == 1 { 20 } else { 12 };
+    for _ in 0..count.min(b.remaining() as u32 / size) {
+        let (segment_duration, media_time) = if version == 1 {
+            (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
+        } else {
+            (b.u32().unwrap_or(0) as u64, b.u32().unwrap_or(0) as i32 as i64)
+        };
+        edits.push(Edit {
+            segment_duration,
+            media_time,
+            rate_integer: b.u16().unwrap_or(0) as i16,
+            rate_fraction: b.u16().unwrap_or(0) as i16,
+        });
+    }
+    edits
+}
+
+/// The most tracks of a file; the rest are left out.
+const MAX_TRACKS: usize = 1000;
+/// The most boxes of a file that [`Movie::top_level`] and `mdat_ranges` list,
+/// and the most brands.
+const MAX_LISTED: usize = 1_000_000;
+const MAX_BRANDS: usize = 1000;
+
 /// What the samples of tables with one size for all may take. Other tables have
 /// entries in the file; these are only a number, which can be anything, in any
-/// number of tracks.
+/// number of tracks. There is one of these to a file.
 struct ConstantSizes {
     file_size: u64,
     /// Samples that all tracks together may still have.
@@ -328,7 +369,7 @@ impl ConstantSizes {
     }
 }
 
-fn parse_moov(data: &[u8], movie: &mut Movie) {
+fn parse_moov(data: &[u8], movie: &mut Movie, room: &mut ConstantSizes) {
     if let Some(mvhd) = find_child(data, "mvhd") {
         let mut b = Buf::new(mvhd);
         if let Ok((version, _)) = b.full_box() {
@@ -345,12 +386,8 @@ fn parse_moov(data: &[u8], movie: &mut Movie) {
             }
         }
     }
-    let mut room = ConstantSizes {
-        file_size: movie.file_size,
-        left: 10_000_000,
-    };
-    for trak in find_children(data, "trak") {
-        if let Some(track) = parse_trak(trak, &mut room) {
+    for trak in find_children(data, "trak").into_iter().take(MAX_TRACKS) {
+        if let Some(track) = parse_trak(trak, room) {
             movie.tracks.push(track);
         }
     }
@@ -524,35 +561,17 @@ fn parse_trak(data: &[u8], room: &mut ConstantSizes) -> Option<Track> {
     Some(track)
 }
 
-fn edit_list(trak: &[u8]) -> Vec<Edit> {
-    let mut edits = Vec::new();
-    let elst = find_child(trak, "edts").and_then(|edts| find_child(edts, "elst"));
-    let mut b = Buf::new(elst.unwrap_or_default());
-    let Ok((version, _)) = b.full_box() else {
-        return edits;
-    };
-    let count = b.u32().unwrap_or(0);
-    let size = if version == 1 { 20 } else { 12 };
-    for _ in 0..count.min(b.remaining() as u32 / size) {
-        let (segment_duration, media_time) = if version == 1 {
-            (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
-        } else {
-            (b.u32().unwrap_or(0) as u64, b.u32().unwrap_or(0) as i32 as i64)
-        };
-        edits.push(Edit {
-            segment_duration,
-            media_time,
-            rate_integer: b.u16().unwrap_or(0) as i16,
-            rate_fraction: b.u16().unwrap_or(0) as i16,
-        });
-    }
-    edits
-}
-
+/// Reads `len` bytes. Fewer are an error, for which no memory is reserved.
 pub fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)?;
+    let mut buf = Vec::new();
+    if len <= 1 << 20 || offset.saturating_add(len as u64) <= file.metadata()?.len() {
+        buf.reserve_exact(len);
+    }
+    file.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(buf)
 }
 

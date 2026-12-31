@@ -314,6 +314,16 @@ fn read_vint_unsigned(data: &[u8], pos: usize) -> Result<(u64, usize)> {
     Ok((value, len))
 }
 
+/// The most tracks and cue points of a file.
+const MAX_TRACKS: usize = 1000;
+const MAX_CUES: usize = 1_000_000;
+
+/// The most samples of a file of `length` bytes. An empty frame in a lace takes
+/// a single byte, but a [`Sample`] for it nearly a hundred.
+fn max_samples(length: usize) -> usize {
+    1_000_000 + length / 8
+}
+
 impl<'a> Movie<'a> {
     /// Parses a Matroska/WebM buffer (header, tracks and all clusters).
     pub fn open(data: &'a [u8]) -> Result<Movie<'a>> {
@@ -362,8 +372,9 @@ impl<'a> Movie<'a> {
                 _ => break,
             };
             saw_segment = true;
-            parse_segment(data, &seg, &mut movie)?;
-            pos = seg.end;
+            // Children can reach past the end of a segment whose size is
+            // wrong. What was read as part of this one is not read again.
+            pos = parse_segment(data, &seg, &mut movie)?.max(seg.end);
             if seg.size == UNKNOWN_SIZE {
                 break;
             }
@@ -524,8 +535,9 @@ fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
 
 /// Parses one Segment: scans Info/Tracks (appending tracks), records
 /// cluster ranges, then demuxes the clusters with this segment's
-/// tracks (`track_base` is where they start in `movie.tracks`).
-fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<()> {
+/// tracks (`track_base` is where they start in `movie.tracks`).  Returns
+/// the end of the last child.
+fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<usize> {
     let track_base = movie.tracks.len();
     let mut clusters: Vec<Elem> = Vec::new();
     let mut duration_units: Option<f64> = None;
@@ -560,6 +572,9 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
             }
             ID_TRACKS => {
                 movie.tracks.extend(parse_tracks(data, &child)?);
+                if movie.tracks.len() > MAX_TRACKS {
+                    return Err(Error::Truncated("track list, which has over 1000"));
+                }
             }
             ID_CLUSTER => {
                 clusters.push(child);
@@ -591,7 +606,7 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
             block_number: block,
         });
     }
-    Ok(())
+    Ok(pos)
 }
 
 /// Parses a Cues element into (time units, track, absolute cluster
@@ -629,6 +644,9 @@ fn parse_cues(
                         if g.size == UNKNOWN_SIZE {
                             break;
                         }
+                    }
+                    if out.len() + rows.len() >= MAX_CUES {
+                        return Err(Error::Truncated("cues, which have over 1000000"));
                     }
                     rows.push((
                         track_number,
@@ -701,6 +719,9 @@ fn parse_cluster<'a>(
                 }
             }
             _ => {}
+        }
+        if movie.samples.len() > max_samples(data.len()) {
+            return Err(Error::Truncated("sample list, which is too long for the file"));
         }
         pos = child.end;
         if child.size == UNKNOWN_SIZE {
@@ -776,6 +797,10 @@ fn parse_block<'a>(
             2 => {
                 // Fixed-size lacing: all frames share the remainder.
                 let each = (payload.len() - cursor) / count;
+                // A handful of bytes would become 256 empty samples.
+                if each == 0 {
+                    return;
+                }
                 for _ in 0..count {
                     frame_sizes.push(each);
                 }
@@ -866,6 +891,9 @@ fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
     let mut pos = skip_crc(data, tracks.start, tracks.end)?;
     while let Some(entry) = read_element(data, pos, tracks.end)? {
         if entry.id == ID_TRACK_ENTRY {
+            if out.len() == MAX_TRACKS {
+                return Err(Error::Truncated("track list, which has over 1000"));
+            }
             out.push(parse_track_entry(data, &entry)?);
         }
         pos = entry.end;
@@ -1343,5 +1371,52 @@ mod tests {
             Movie::open(&bad).unwrap_err(),
             Error::UnsupportedDocType("notmatr0".to_string())
         );
+    }
+
+    #[test]
+    fn segments_do_not_read_a_cluster_twice() {
+        // Each segment has a cluster that says it goes on to the end of the
+        // file, behind the next segments, where the blocks are.
+        let blocks = simple_block(0x81, 0, 0x80, b"x").repeat(1000);
+        let mut file = Vec::new();
+        for _ in 0..1000 {
+            let mut cluster = vec![0x1F, 0x43, 0xB6, 0x75, 0x01];
+            cluster.extend(&((file.len() + blocks.len()) as u64).to_be_bytes()[1..]);
+            let children = [tracks_elem(1), cluster].concat();
+            let mut segment = vec![0x18, 0x53, 0x80, 0x67, 0x01];
+            segment.extend(&(children.len() as u64).to_be_bytes()[1..]);
+            segment.extend(children);
+            file.splice(0..0, segment);
+        }
+        let file = [ebml_header_elem(), file, blocks].concat();
+        assert_eq!(Movie::open(&file).unwrap().samples.len(), 1000);
+    }
+
+    #[test]
+    fn few_bytes_do_not_become_many_entries() {
+        let open = |children: &[Vec<u8>]| {
+            let file = [ebml_header_elem(), segment_elem(children)].concat();
+            Movie::open(&file).map(|m| (m.tracks.len(), m.samples.len(), m.cues.len()))
+        };
+        // 256 frames of one size, of no bytes at all.
+        let empty = simple_block(0x81, 0, 0x84, &[255]);
+        assert_eq!(open(&[tracks_elem(1), cluster_elem(&[empty])]), Ok((1, 0, 0)));
+        // Empty frames with sizes of their own take a byte each.
+        let laced = simple_block(0x81, 0, 0x82, &[&[255][..], &[0; 255]].concat());
+        let few = cluster_elem(&[laced.clone()]);
+        assert_eq!(open(&[tracks_elem(1), few]), Ok((1, 256, 0)));
+        let many = cluster_elem(&[laced.repeat(6000)]);
+        assert!(open(&[tracks_elem(1), many]).is_err());
+
+        let entry = elem(&[0xAE], &uint_elem(&[0xD7], 1));
+        let tracks = |n| elem(&[0x16, 0x54, 0xAE, 0x6B], &entry.repeat(n));
+        assert_eq!(open(&[tracks(1000)]), Ok((1000, 0, 0)));
+        assert!(open(&[tracks(1001)]).is_err());
+        assert!(open(&[tracks(600), tracks(600)]).is_err());
+
+        let point = elem(&[0xBB], &elem(&[0xB7], &[]).repeat(1000));
+        let cues = |n| elem(&[0x1C, 0x53, 0xBB, 0x6B], &point.repeat(n));
+        assert_eq!(open(&[cues(1000)]), Ok((0, 0, 1_000_000)));
+        assert!(open(&[cues(1001)]).is_err());
     }
 }

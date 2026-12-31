@@ -51,15 +51,43 @@ fn all_tracks_share_the_room_for_samples_of_one_size() {
     let track = trak(&[(b"stsz", &[0, 1, u32::MAX])]);
     let file = atom(b"moov", &track.repeat(3000));
     let movie = parse(&file).unwrap();
-    assert_eq!(movie.tracks.len(), 3000);
+    assert_eq!(movie.tracks.len(), 1000);
     assert_eq!(samples(&movie), 10_000_000);
     // The first tracks have what the file has room for, the last nothing.
     assert_eq!(movie.tracks[0].stsz.len(), file.len());
-    assert!(movie.tracks[2999].stsz.is_empty());
+    assert!(movie.tracks[999].stsz.is_empty());
 
     let track = trak(&[(b"stsz", &[0, 100, u32::MAX])]);
     let file = atom(b"moov", &track.repeat(3000));
-    assert_eq!(samples(&parse(&file).unwrap()), 3000 * (file.len() / 100));
+    assert_eq!(samples(&parse(&file).unwrap()), 1000 * (file.len() / 100));
+}
+
+#[test]
+fn all_movie_boxes_share_it_too() {
+    let track = trak(&[(b"stsz", &[0, 1, u32::MAX])]);
+    // Many tracks, many movie boxes, and both.
+    for (tracks, movies) in [(3000, 1), (1, 3000), (60, 60)] {
+        let file = atom(b"moov", &track.repeat(tracks)).repeat(movies);
+        let movie = parse(&file).unwrap();
+        // Only the first movie box counts.
+        assert_eq!(movie.tracks.len(), tracks.min(1000));
+        let first = file.len().min(10_000_000);
+        assert_eq!(movie.tracks[0].stsz.len(), first);
+        assert_eq!(samples(&movie), (tracks.min(1000) * first).min(10_000_000));
+        assert_eq!(movie.top_level.len(), movies);
+    }
+    let first = atom(b"moov", &trak(&[(b"stsz", &[0, 0, 1, 7])]));
+    let other = atom(b"moov", &trak(&[(b"stsz", &[0, 0, 1, 9])]));
+    let movie = parse(&[first, other].concat()).unwrap();
+    assert_eq!(movie.tracks[0].stsz, [7]);
+}
+
+#[test]
+fn lists_of_boxes_and_brands_end() {
+    let file = atom(b"free", &[]).repeat(1_000_100);
+    assert_eq!(parse(&file).unwrap().top_level.len(), 1_000_000);
+    let file = atom(b"ftyp", &[b' '; 9000]).repeat(3);
+    assert_eq!(parse(&file).unwrap().compatible_brands.len(), 1000);
 }
 
 #[test]
