@@ -16,6 +16,7 @@ pub static VP9: Vp9 = Vp9;
 static INFO: CodecInfo = CodecInfo {
     id: "vp9",
     name: "OC VP9 Decoder",
+    format: "VP9",
     uid: [
         0x3f, 0x8a, 0x1d, 0x72, 0xc4, 0x59, 0x4e, 0xa7, 0x90, 0x2b, 0x61, 0xd8, 0x05, 0x7c, 0xaa,
         0x19,
@@ -28,6 +29,7 @@ static INFO: CodecInfo = CodecInfo {
     ],
     extensions: &[".vp9", ".ivf"],
     preferred: true,
+    limits: "",
 };
 
 pub struct Vp9;

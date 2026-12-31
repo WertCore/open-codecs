@@ -22,6 +22,7 @@ pub static AV1: Av1 = Av1;
 static INFO: CodecInfo = CodecInfo {
     id: "av1",
     name: "OC AV1 Decoder",
+    format: "AV1",
     uid: [
         0x9e, 0x41, 0x7c, 0x2a, 0x55, 0xd3, 0x4b, 0x08, 0xa6, 0x1f, 0x77, 0xc0, 0x39, 0xe2, 0x5d,
         0x14,
@@ -29,6 +30,7 @@ static INFO: CodecInfo = CodecInfo {
     fourccs: &[fourcc(b"AV01"), fourcc(b"av01")],
     extensions: &[".av1", ".obu"],
     preferred: true,
+    limits: "",
 };
 
 pub struct Av1;

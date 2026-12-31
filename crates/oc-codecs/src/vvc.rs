@@ -19,6 +19,7 @@ pub static VVC: Vvc = Vvc;
 static INFO: CodecInfo = CodecInfo {
     id: "vvc",
     name: "OC VVC Decoder",
+    format: "H.266 (VVC)",
     uid: [
         0x4f, 0x43, 0x56, 0x56, 0x43, 0x44, 0x45, 0x43, 0x31, 0x2d, 0x43, 0x4f, 0x44, 0x45, 0x43, 0x21,
     ],
@@ -27,6 +28,7 @@ static INFO: CodecInfo = CodecInfo {
     // Intra-only preview: do not make packaged apps prefer it over a
     // complete system or Store decoder.
     preferred: false,
+    limits: "preview, intra pictures only",
 };
 
 pub struct Vvc;

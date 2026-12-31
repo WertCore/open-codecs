@@ -276,6 +276,8 @@ pub struct CodecInfo {
     pub id: &'static str,
     /// Human readable name used for filter classes and dialogs.
     pub name: &'static str,
+    /// The format as people know it, such as `"H.265 (HEVC)"`.
+    pub format: &'static str,
     /// Stable 128-bit identifier in GUID wire order (`data1..data3` big endian,
     /// `data4` raw). Platform back ends derive their class ids from it, so it
     /// must never change once a codec has shipped.
@@ -290,6 +292,9 @@ pub struct CodecInfo {
     /// stay registered for explicit use but must not displace a working
     /// system or Store decoder.
     pub preferred: bool,
+    /// What the decoder cannot do yet, for whoever chooses codecs to install,
+    /// or nothing.
+    pub limits: &'static str,
 }
 
 /// A codec the build ships.
