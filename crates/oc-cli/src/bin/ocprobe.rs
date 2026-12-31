@@ -1,4 +1,4 @@
-//! ocprobe: dissects MP4, Matroska, HEIF, MPEG-TS and CAF files, including
+//! ocprobe: dissects MP4, Matroska, AVI, HEIF, MPEG-TS and CAF files, including
 //! HEVC parameter sets and the NAL stream.
 
 use std::collections::BTreeMap;
@@ -183,7 +183,7 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     let Some(header) = first else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "not an MP4, Matroska, MPEG-TS or MPEG audio file",
+            "not an MP4, Matroska, AVI, MPEG-TS or MPEG audio file",
         ));
     };
     println!("=== FILE ===");
@@ -294,6 +294,14 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             }
             if oc_caf::is_caf(&head) {
                 return probe_caf(path);
+            }
+        }
+    }
+    {
+        let mut head = [0u8; 12];
+        if let Ok(mut f) = File::open(path) {
+            if f.read_exact(&mut head).is_ok() && oc_avi::is_avi(&head) {
+                return probe_avi(path);
             }
         }
     }
@@ -779,7 +787,111 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4|file.mkv|file.ts|file.heif> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif> [--scan N]");
+}
+
+fn probe_avi(path: &str) -> std::io::Result<()> {
+    let movie = oc_avi::OwnedMovie::open_file(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    println!("=== FILE ===");
+    field("path", path);
+    if let Ok(meta) = std::fs::metadata(path) {
+        field(
+            "size",
+            &format!("{} ({} bytes)", human(meta.len()), meta.len()),
+        );
+    }
+    println!();
+    println!("=== CONTAINER ===");
+    field("format", "RIFF AVI");
+    let header = movie.header();
+    field(
+        "frame rate",
+        &format!(
+            "{:.3} fps ({} us per frame)",
+            header.fps(),
+            header.micro_sec_per_frame
+        ),
+    );
+    field("declared frames", &header.total_frames.to_string());
+    field(
+        "resolution",
+        &format!("{}x{}", header.width, header.height),
+    );
+    field("header streams", &header.streams.to_string());
+    field("header flags", &format!("0x{:08X}", header.flags));
+    field("movi offset", &movie.movie().movi_offset.to_string());
+    if let Some(frames) = movie.movie().open_dml_frames {
+        field("OpenDML frames", &frames.to_string());
+    }
+    match movie.movie().index_offset {
+        Some(offset) => field(
+            "index (idx1)",
+            &format!("{} entries at offset {} (base {})", movie.index().len(), offset, movie.movie().index_base),
+        ),
+        None => field("index (idx1)", "none"),
+    }
+    field("tracks", &movie.tracks().len().to_string());
+    println!();
+    for track in movie.tracks() {
+        let kind = match track.kind {
+            oc_avi::TrackKind::Video => "video",
+            oc_avi::TrackKind::Audio => "audio",
+            oc_avi::TrackKind::Other => "other",
+        };
+        println!("=== TRACK {} ({}) ===", track.number, kind);
+        if track.codec.name() == "unknown" {
+            field("codec", &track.codec_tag);
+        } else {
+            field("codec", &format!("{} ({})", track.codec.name(), track.codec_tag));
+        }
+        if !track.name.is_empty() {
+            field("name", &track.name);
+        }
+        field("handler", &fourcc(&track.handler));
+        field("enabled", &track.enabled.to_string());
+        if track.kind == oc_avi::TrackKind::Video {
+            field("resolution", &format!("{}x{}", track.width, track.height));
+            if track.top_down {
+                field("row order", "top-down");
+            }
+        }
+        if track.kind == oc_avi::TrackKind::Audio {
+            field(
+                "audio",
+                &format!(
+                    "{} Hz, {} ch, {} bit, block align {}",
+                    track.sample_rate,
+                    track.channels,
+                    track.bit_depth,
+                    track.block_align
+                ),
+            );
+        }
+        field(
+            "timebase",
+            &format!("{}/{} s per sample ({:.3} fps)", track.scale, track.rate, track.fps()),
+        );
+        field("declared duration", &format!("{:.3} s", track.duration_ns() as f64 / 1e9));
+        if !track.extradata.is_empty() {
+            field("extradata", &format!("{} bytes", track.extradata.len()));
+        }
+        let samples: Vec<&oc_avi::Sample<'_>> =
+            movie.samples().iter().filter(|s| s.track == track.number as usize).collect();
+        field("samples", &samples.len().to_string());
+        let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
+        field("total sample bytes", &human(bytes as u64));
+        let keyframes = samples.iter().filter(|s| s.keyframe).count();
+        field("keyframes", &keyframes.to_string());
+        if let Some(first) = samples.first() {
+            field("first pts", &format!("{:.3} s", first.pts_ns as f64 / 1e9));
+        }
+        if let Some(last) = samples.last() {
+            field("last pts", &format!("{:.3} s", last.pts_ns as f64 / 1e9));
+        }
+        println!();
+    }
+    Ok(())
 }
 
 fn probe_ts(path: &str) -> std::io::Result<()> {

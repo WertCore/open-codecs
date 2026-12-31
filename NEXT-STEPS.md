@@ -368,6 +368,25 @@ QuickTime, and edit lists. `ocaudio` writes a WAVE file of the stream's depth an
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
 (`docs/details.md`). Open: speed on a real x86_64 CPU, the player, `cmov` files.
 
+**AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
+demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
+`dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding,
+`idx1` offset/keyframe resolution (trying the `movi` fourcc, data and list
+bases, then chunk order), video FOURCC and audio WAVEFORMATEX/extensible
+codec mapping, video/audio extradata, and per-stream nanosecond timestamps
+from `dwScale`/`dwRate` with byte-accumulated PCM timing. The sample API
+mirrors `oc-mkv`/`oc-mp4` (`Movie::open`, `OwnedMovie::open_file`, borrowed
+payloads, `video_track`/`audio_track`, `track_index`,
+`sample_at_or_after`). Wired into `ocdecode` (HEVC), `ocavcdecode`,
+`ocvp8decode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3/MPEG/PCM/
+float) and `ocprobe`, and into `oc-codecs` (`for_avi_codec` /
+`for_avi_track`). `tests/avi.ps1` generates AVI files with FFmpeg and checks
+HEVC/AVC/VP8/VP9/AV1 video bit-exactly, PCM audio bit-exactly and AAC/MP3
+audio sample-for-sample to f32 rounding, plus `ocprobe` and named rejections
+for MJPEG, AC-3, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
+segments and `indx`/`ix##` indexes are rejected by name; uncompressed AVI
+video is parsed but not decoded by the CLIs.
+
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only
 Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows
 `oc-heif` pixels through the workspace-excluded `oc-heic-jni` crate
