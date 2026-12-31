@@ -21,8 +21,9 @@ pub const WIDE: usize = 64;
 /// into by the encoder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Embedded {
-    /// The core channels were scaled by this.
-    pub scale: f64,
+    /// Undoes the scale that keeps the mix from overflowing. It applies to
+    /// every channel coded before, the LFE channel included.
+    pub inverse_scale: f64,
     /// Per extension channel: speaker bit (Table 6-22) and gain of each core
     /// channel that contains it.
     pub gains: Vec<Vec<(u32, f64)>>,
@@ -97,7 +98,7 @@ pub fn read_xch(
         coding,
         speakers: speaker::CS,
         embedded: Some(Embedded {
-            scale: 1.0,
+            inverse_scale: 1.0,
             gains: vec![vec![(speaker::LS, gain), (speaker::RS, gain)]],
         }),
     })
@@ -179,7 +180,7 @@ pub fn read_xxch(
         let mut embedded = None;
         if r.flag()? {
             let is_embedded = r.flag()?;
-            let scale = coefficient(r.u(6)?)?;
+            let scale_code = r.u(6)? as usize;
             let masks = (0..count)
                 .map(|_| Ok(r.u(mask_bits)?))
                 .collect::<Result<Vec<_>, Error>>()?;
@@ -193,10 +194,15 @@ pub fn read_xxch(
                 }
             }
             if is_embedded {
-                if scale == 0.0 {
-                    return Err(Error::Malformed("XXCH downmix scale"));
-                }
-                embedded = Some(Embedded { scale, gains });
+                // D.11 has the inverse from entry 40 on, -40 dB.
+                let inverse = (scale_code * 4)
+                    .checked_sub(44)
+                    .and_then(|index| tables::INV_DOWNMIX.get(index))
+                    .ok_or(Error::Malformed("XXCH downmix scale"))?;
+                embedded = Some(Embedded {
+                    inverse_scale: *inverse as f64 / (1 << 16) as f64,
+                    gains,
+                });
             }
         }
         channels.resize_with(channels.len().max(first + count), Channel::default);

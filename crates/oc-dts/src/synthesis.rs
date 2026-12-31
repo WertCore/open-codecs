@@ -808,7 +808,13 @@ pub fn interpolate_lfe<T: System>(lfe: &[LfeSample], factor: usize, out: &mut Ve
     };
     let filter: Vec<T> = filter
         .iter()
-        .map(|&v| T::from_f64(constant::<f64>(v) * T::OUTPUT))
+        .map(|&v| {
+            T::from_f64(if T::FIXED {
+                constant::<f64>(v)
+            } else {
+                v * T::OUTPUT
+            })
+        })
         .collect();
     let taps = 512 / factor;
     for n in LFE_HISTORY..lfe.len() {

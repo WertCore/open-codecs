@@ -547,11 +547,6 @@ impl Decoder {
         for set in &lossy.sets {
             speakers.extend(layout::from_single_mask(set.speakers));
         }
-        // A lossless extension takes its own downmix apart, after the residual.
-        if !lossy.keep_mix {
-            remove_downmix(lossy, &speakers, &mut samples);
-        }
-
         if header.lfe_factor > 0 {
             let mut out = Vec::with_capacity(blocks * 64);
             interpolate_lfe(&self.core.lfe, header.lfe_factor, &mut out);
@@ -560,6 +555,10 @@ impl Decoder {
             }
             samples.push(out);
             speakers.push(speaker::LFE1);
+        }
+        // A lossless extension takes its own downmix apart, after the residual.
+        if !lossy.keep_mix {
+            remove_downmix(lossy, &speakers, &mut samples);
         }
         Planes {
             speakers,
@@ -613,38 +612,38 @@ fn profile(lossy: Option<&Lossy>, asset: Option<&Asset>) -> Profile {
     }
 }
 
-/// The encoder mixed extension channels into the core channels so that a
-/// core decoder plays them all; subtract them, last set first.
+/// The encoder mixed extension channels into the core channels so that a core
+/// decoder plays them all; take them out again, last set first. The LFE
+/// channel comes last in `samples` and only has the scale of the mix.
 fn remove_downmix<T: System>(lossy: &Lossy, speakers: &[u32], samples: &mut [Vec<T>]) {
-    let mut end =
-        lossy.core.coding.len() + lossy.sets.iter().map(|s| s.coding.len()).sum::<usize>();
+    let coded: usize = lossy.sets.iter().map(|set| set.coding.len()).sum();
+    let mut end = lossy.core.coding.len() + coded;
+    let (samples, lfe) = samples.split_at_mut(end);
     for set in lossy.sets.iter().rev() {
         let start = end - set.coding.len();
-        if let Some(embedded) = &set.embedded {
-            let (lower, upper) = samples.split_at_mut(start);
-            let mut touched = vec![false; start];
-            for (gains, source) in embedded.gains.iter().zip(upper.iter()) {
-                for &(bit, gain) in gains {
-                    let target = speakers[..start]
-                        .iter()
-                        .position(|&s| s == bit || layout::same_place(s, bit));
-                    let Some(target) = target else { continue };
-                    touched[target] = true;
-                    // The scale covers the whole mix, so it comes off last.
-                    let gain = T::from_f64(-gain * embedded.scale);
-                    for (v, &s) in lower[target].iter_mut().zip(source) {
-                        *v = *v + (s * gain).round();
-                    }
-                }
+        end = start;
+        let Some(embedded) = &set.embedded else {
+            continue;
+        };
+        let scale = T::from_f64(embedded.inverse_scale);
+        let (lower, upper) = samples.split_at_mut(start);
+        if embedded.inverse_scale != 1.0 {
+            for v in lower.iter_mut().chain(lfe.iter_mut()).flatten() {
+                *v = (*v * scale).round().clip();
             }
-            let scale = T::from_f64(1.0 / embedded.scale);
-            for samples in lower.iter_mut() {
-                for v in samples {
-                    *v = (*v * scale).round().clip();
+        }
+        for (gains, source) in embedded.gains.iter().zip(upper.iter()) {
+            for &(bit, gain) in gains {
+                let same = |&s: &u32| layout::same_place(s, bit);
+                let Some(target) = speakers[..start].iter().position(same) else {
+                    continue;
+                };
+                let gain = T::from_f64(-gain * embedded.inverse_scale);
+                for (v, &s) in lower[target].iter_mut().zip(source) {
+                    *v = (*v + (s * gain).round()).clip();
                 }
             }
         }
-        end = start;
     }
 }
 
