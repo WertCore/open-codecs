@@ -117,6 +117,16 @@ impl Track {
         frames * 1e9 * 1e-9 * self.timescale as f64 / ticks
     }
 
+    /// Sizes that no file of `length` bytes can have become 0, so that nobody
+    /// reserves the memory for such a sample.
+    fn limit_sizes(&mut self, length: u64) {
+        for size in &mut self.stsz {
+            if u64::from(*size) > length {
+                *size = 0;
+            }
+        }
+    }
+
     pub fn samples_per_chunk(&self, chunk: u32) -> u32 {
         let mut spc = 0;
         for &(first, count, _) in &self.stsc {
@@ -136,8 +146,16 @@ impl Track {
             return out;
         }
         let mut sample = 0usize;
+        let mut runs = self.stsc.iter().peekable();
+        let mut spc = 0;
         for (idx, &chunk_off) in self.stco.iter().enumerate() {
-            let spc = self.samples_per_chunk(idx as u32 + 1);
+            while let Some(&&(first, count, _)) = runs.peek() {
+                if first as usize > idx + 1 {
+                    break;
+                }
+                spc = count;
+                runs.next();
+            }
             let mut off = chunk_off;
             for _ in 0..spc {
                 if sample >= self.stsz.len() {
@@ -145,7 +163,7 @@ impl Track {
                 }
                 let size = self.stsz[sample];
                 out.push((off, size));
-                off += size as u64;
+                off = off.saturating_add(size as u64);
                 sample += 1;
             }
         }
@@ -204,16 +222,13 @@ trait Source {
     fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>>;
 }
 
-impl Source for File {
+impl Source for &mut File {
     fn size(&self) -> u64 {
         self.metadata().map(|m| m.len()).unwrap_or(0)
     }
 
     fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.seek(SeekFrom::Start(offset))?;
-        let mut data = vec![0u8; len];
-        self.read_exact(&mut data)?;
-        Ok(data)
+        read_at(self, offset, len)
     }
 }
 
@@ -232,8 +247,13 @@ impl Source for &[u8] {
 }
 
 pub fn open(path: &str) -> Result<Movie> {
-    let file = File::open(path)?;
-    walk(file, path.to_string())
+    let mut file = File::open(path)?;
+    walk(&mut file, path.to_string())
+}
+
+/// Parse a file that is open already. The name in the result is empty.
+pub fn open_file(file: &mut File) -> Result<Movie> {
+    walk(file, String::new())
 }
 
 /// Parse a complete MP4 file that is already in memory.
@@ -250,7 +270,7 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
     };
 
     let mut pos = 0u64;
-    while pos + 8 <= file_size {
+    while pos.checked_add(8).is_some_and(|end| end <= file_size) {
         let header = src.read_range(pos, 8)?;
         let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
         let typ = [header[4], header[5], header[6], header[7]];
@@ -287,7 +307,10 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         } else if &typ == b"mdat" {
             movie.mdat_ranges.push((pos + header_len, size - header_len));
         }
-        pos += size;
+        pos = pos.saturating_add(size);
+    }
+    for track in &mut movie.tracks {
+        track.limit_sizes(file_size);
     }
     Ok(movie)
 }
@@ -369,7 +392,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
             let mut b = Buf::new(elst);
             if let Ok((version, _)) = b.full_box() {
                 let count = b.u32().unwrap_or(0);
-                for _ in 0..count.min(1_000_000) {
+                for _ in 0..count.min(b.remaining() as u32 / 12) {
                     let (segment_duration, media_time) = if version == 1 {
                         // media_time is a signed 64-bit value in v1 elst.
                         (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
@@ -439,7 +462,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stts);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(1_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 8) {
             let n = b.u32().unwrap_or(0);
             let d = b.u32().unwrap_or(0);
             track.stts.push((n, d));
@@ -449,7 +472,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(ctts);
         if let Ok((version, _)) = b.full_box() {
             let count = b.u32().unwrap_or(0);
-            for _ in 0..count.min(1_000_000) {
+            for _ in 0..count.min(b.remaining() as u32 / 8) {
                 let n = b.u32().unwrap_or(0);
                 let d = b.u32().unwrap_or(0);
                 track.ctts.push((n, if version == 1 { d as i32 } else { d as i32 }));
@@ -463,13 +486,14 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let count = b.u32().unwrap_or(0);
         track.default_sample_size = default_size;
         if default_size == 0 {
-            for _ in 0..count.min(50_000_000) {
+            for _ in 0..count.min(b.remaining() as u32 / 4) {
                 track.stsz.push(b.u32().unwrap_or(0));
             }
         } else {
-            for _ in 0..count.min(50_000_000) {
-                track.stsz.push(default_size);
-            }
+            // Raw audio has one sample for each point in time. Longer tables
+            // of it take more memory than anyone wants to spend.
+            let count = count.min(10_000_000) as usize;
+            track.stsz.resize(count, default_size);
         }
     }
     if let Some(stz2) = find_child(stbl, "stz2") {
@@ -477,25 +501,25 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let _ = b.full_box();
         let _ = b.u24();
         let field_size = b.u8().unwrap_or(4);
-        let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
-            let v = match field_size {
-                4 => {
-                    let byte = b.u8().unwrap_or(0);
-                    (byte >> 4) as u32
-                }
-                8 => b.u8().unwrap_or(0) as u32,
-                16 => b.u16().unwrap_or(0) as u32,
-                _ => 0,
-            };
-            track.stsz.push(v);
-        }
+        let count = b.u32().unwrap_or(0) as usize;
+        let bytes = b.rest();
+        let sizes: Vec<u32> = match field_size {
+            // Two to a byte, the first one in the high bits.
+            4 => bytes.iter().flat_map(|&v| [u32::from(v >> 4), u32::from(v & 15)]).collect(),
+            8 => bytes.iter().map(|&v| u32::from(v)).collect(),
+            16 => bytes
+                .chunks_exact(2)
+                .map(|v| u32::from(u16::from_be_bytes([v[0], v[1]])))
+                .collect(),
+            _ => Vec::new(),
+        };
+        track.stsz.extend(sizes.into_iter().take(count));
     }
     if let Some(stco) = find_child(stbl, "stco") {
         let mut b = Buf::new(stco);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 4) {
             track.stco.push(b.u32().unwrap_or(0) as u64);
         }
     }
@@ -503,7 +527,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(co64);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 8) {
             track.stco.push(b.u64().unwrap_or(0));
         }
     }
@@ -511,7 +535,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stsc);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(1_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 12) {
             let first = b.u32().unwrap_or(1);
             let spc = b.u32().unwrap_or(0);
             let desc = b.u32().unwrap_or(1);
@@ -522,17 +546,24 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stss);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 4) {
             track.stss.push(b.u32().unwrap_or(0));
         }
     }
     Some(track)
 }
 
+/// Reads `len` bytes. Fewer are an error, for which no memory is reserved.
 pub fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)?;
+    let mut buf = Vec::new();
+    if len <= 1 << 20 || offset.saturating_add(len as u64) <= file.metadata()?.len() {
+        buf.reserve_exact(len);
+    }
+    file.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(buf)
 }
 
