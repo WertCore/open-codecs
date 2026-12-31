@@ -18,5 +18,6 @@ tests/clips/*.hevc
 tests/clips/_sl/
 tests/clips/_pcm/
 tests/clips/_enc/
+tests/clips/_vp8test/
 tests/clips/_ts/
 tests/clips/_mkv/
