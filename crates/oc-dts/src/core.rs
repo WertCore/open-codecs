@@ -19,12 +19,20 @@ const SYNC_AUX: u32 = 0x9a11_05a0;
 /// LFE samples a 512-tap filter needs from earlier frames, at most.
 pub const LFE_HISTORY: usize = 8;
 
+/// A decimated LFE sample in both number systems. Clause 5.6 prints the step
+/// size as 0.035; the integer one takes the entry of D.2.1 that stands for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LfeSample {
+    pub whole: i32,
+    pub real: f32,
+}
+
 /// Decoding state and samples of the core channels.
 #[derive(Default)]
 pub struct Core {
     pub channels: Vec<Channel>,
     /// Decimated LFE samples, `LFE_HISTORY` old ones first.
-    pub lfe: Vec<i32>,
+    pub lfe: Vec<LfeSample>,
 }
 
 /// What the extensions and the synthesis need to know about a core frame.
@@ -101,7 +109,7 @@ impl Core {
         }
         let old = self.lfe.len().saturating_sub(LFE_HISTORY);
         self.lfe.drain(..old);
-        self.lfe.resize(LFE_HISTORY, 0);
+        self.lfe.resize(LFE_HISTORY, LfeSample::default());
 
         let mut frame = CoreFrame {
             header,
@@ -167,16 +175,19 @@ impl Core {
     }
 }
 
-fn read_lfe(r: &mut BitReader, count: usize, lfe: &mut Vec<i32>) -> Result<(), Error> {
+fn read_lfe(r: &mut BitReader, count: usize, lfe: &mut Vec<LfeSample>) -> Result<(), Error> {
     let start = lfe.len();
     for _ in 0..count {
-        lfe.push(r.u(8)? as u8 as i8 as i32);
+        lfe.push(LfeSample {
+            whole: r.u(8)? as u8 as i8 as i32,
+            real: 0.0,
+        });
     }
     let scale = subband::scale_factor(r.u(8)? as usize, true)?;
-    // The step size of 0.035 is entry 11 of D.2.1.
     let gain = Gain::new(tables::STEP_LOSSY[11], scale);
     for sample in &mut lfe[start..] {
-        *sample = gain.apply(*sample);
+        sample.real = (sample.whole as f64 * scale as f64 * 0.035) as f32;
+        sample.whole = gain.apply(sample.whole);
     }
     Ok(())
 }

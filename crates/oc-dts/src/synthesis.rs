@@ -18,6 +18,7 @@
 use std::ops::{Add, Mul, Neg, Sub};
 use std::sync::OnceLock;
 
+use crate::core::{LfeSample, LFE_HISTORY};
 use crate::subband::{HIGH, LOW};
 use crate::tables;
 
@@ -31,6 +32,7 @@ pub trait Real:
     const OUTPUT: f64;
     fn from_f64(v: f64) -> Self;
     fn from_i32(v: i32) -> Self;
+    fn from_lfe(v: LfeSample) -> Self;
     /// Rounds to the nearest whole number, halves up.
     fn round(self) -> Self;
     fn clip(self) -> Self;
@@ -46,6 +48,10 @@ impl Real for f32 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         v as f32
+    }
+    #[inline(always)]
+    fn from_lfe(v: LfeSample) -> Self {
+        v.real
     }
     #[inline(always)]
     fn round(self) -> Self {
@@ -67,6 +73,10 @@ impl Real for f64 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         v as f64
+    }
+    #[inline(always)]
+    fn from_lfe(v: LfeSample) -> Self {
+        v.whole as f64
     }
     #[inline(always)]
     fn round(self) -> Self {
@@ -600,9 +610,8 @@ impl<T: System, const H: usize> Synthesis<T, H> {
 }
 
 /// Interpolates decimated LFE samples (C.3.7) by 64 or 128. `lfe` starts with
-/// `HISTORY` samples of earlier frames.
-pub fn interpolate_lfe<T: System>(lfe: &[i32], factor: usize, out: &mut Vec<T>) {
-    const HISTORY: usize = crate::core::LFE_HISTORY;
+/// `LFE_HISTORY` samples of earlier frames.
+pub fn interpolate_lfe<T: System>(lfe: &[LfeSample], factor: usize, out: &mut Vec<T>) {
     let filter = if factor == 64 {
         &tables::LFE_FIR_64
     } else {
@@ -613,12 +622,12 @@ pub fn interpolate_lfe<T: System>(lfe: &[i32], factor: usize, out: &mut Vec<T>) 
         .map(|&v| T::from_f64(constant::<f64>(v) * T::OUTPUT))
         .collect();
     let taps = 512 / factor;
-    for n in HISTORY..lfe.len() {
+    for n in LFE_HISTORY..lfe.len() {
         let start = out.len();
         out.resize(start + factor, T::default());
         let out = &mut out[start..];
         for tap in 0..taps {
-            let sample = T::from_i32(lfe[n - tap]);
+            let sample = T::from_lfe(lfe[n - tap]);
             for (out, &c) in out.iter_mut().zip(&filter[tap * factor..]) {
                 *out = *out + sample * c;
             }
@@ -741,7 +750,11 @@ mod tests {
         assert!((0..512).all(|i| tables::FIR64[i].abs() == tables::FIR64[1023 - i].abs()));
         for factor in [64, 128] {
             let mut out = Vec::new();
-            interpolate_lfe::<f64>(&[1 << 20; 16], factor, &mut out);
+            let sample = LfeSample {
+                whole: 1 << 20,
+                real: 0.0,
+            };
+            interpolate_lfe::<f64>(&[sample; 16], factor, &mut out);
             assert_eq!(out.len(), 8 * factor);
             let error = |v: &f64| (v / (1 << 20) as f64 - 1.0).abs();
             assert!(out.iter().all(|v| error(v) < 0.01), "{factor}");
