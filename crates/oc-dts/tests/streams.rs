@@ -232,7 +232,7 @@ fn mutate(data: &[u8], seed: u32, rounds: usize) {
             let mut decoder = Decoder::with_options(options);
             for unit in Units::new(&copy) {
                 if let Ok(frame) = decoder.decode_frame(unit) {
-                    assert!(frame.channels <= 32 && frame.len() <= 8192);
+                    assert!(frame.channels <= 32 && frame.len() <= 2 * 8192);
                 }
             }
         }

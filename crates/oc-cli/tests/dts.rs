@@ -130,11 +130,25 @@ fn lossy_files_are_16_bit_or_float() {
 }
 
 #[test]
-fn content_that_is_left_out_is_named() {
-    let units = lossless_units(14);
+fn two_bands_make_a_192_khz_file() {
+    // Three channels of each band: C, L and R.
+    let start = Some(Start {
+        buffer: 0,
+        delay: 0,
+    });
+    let unit = |k| lossless_substream(&xll_frame(&source(k), 0x07, 24, 14), start, 3, 24);
+    let units: Vec<_> = (0..FRAMES).map(unit).collect();
     let info = describe(units.iter().map(|u| &u[..]), Options::default()).unwrap();
-    assert_eq!((info.sample_rate, info.source_rate), (96000, 192_000));
-    assert!(!info.lossless);
+    assert_eq!((info.sample_rate, info.source_rate), (192_000, 192_000));
+    let (summary, out) = decode("192", &matroska(&units), false).unwrap();
+    assert!(summary.info.lossless && summary.failed == 0);
+    assert_eq!(summary.samples, FRAMES as u64 * 2048);
+    let wave = oc_wav::Wav::parse(&out).unwrap();
+    assert_eq!((wave.channels, wave.sample_rate), (3, 192_000));
+    assert_eq!(
+        oc_wav::data_chunk(&out).unwrap().len(),
+        FRAMES * 2048 * 3 * 3
+    );
 }
 
 #[test]
@@ -172,11 +186,18 @@ fn mp4_tables_are_checked_against_the_file() {
         ..Default::default()
     };
     let check = |track: oc_mp4::Track| mp4_samples(&track, 100);
-    assert_eq!(check(track(&[40, 60], &[0, 40])).unwrap(), [(0, 40), (40, 60)]);
-    assert!(check(track(&[61], &[40])).unwrap_err().contains("past the end"));
+    assert_eq!(
+        check(track(&[40, 60], &[0, 40])).unwrap(),
+        [(0, 40), (40, 60)]
+    );
+    assert!(check(track(&[61], &[40]))
+        .unwrap_err()
+        .contains("past the end"));
     assert!(check(track(&[u32::MAX], &[0])).is_err());
     assert!(check(track(&[1], &[u64::MAX])).is_err());
-    assert!(check(track(&[60, 60], &[0, 0])).unwrap_err().contains("larger"));
+    assert!(check(track(&[60, 60], &[0, 0]))
+        .unwrap_err()
+        .contains("larger"));
 }
 
 #[test]

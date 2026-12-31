@@ -871,7 +871,7 @@ fn dts_fields<'a>(units: impl Iterator<Item = &'a [u8]>) -> Option<oc_cli::dts::
         let state = if info.lossless {
             "yes"
         } else {
-            "not verified for this kind of stream"
+            "not certain for every frame"
         };
         field("decodes without loss", state);
     }

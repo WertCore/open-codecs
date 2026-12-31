@@ -162,9 +162,9 @@ const MAX_CHANNELS: usize = 32;
 /// Decodes a lossless frame. `speaker_feeds` repeats a flag of the asset
 /// descriptor that decides about fields of the set headers.
 ///
-/// Frequency bands above the first hold what lies beyond 48 kHz. The
-/// standard does not describe the filter that joins them, and lets a decoder
-/// stop at band 0 (clause 8.2.5), which is what happens here.
+/// Band 1 holds what lies above 48 kHz, for sampling frequencies up to 192 kHz.
+/// Frames with four bands give the first one alone, where the standard lets a
+/// decoder stop (clause 8.2.5).
 pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
     let header = read_header(data)?;
     let data = data
