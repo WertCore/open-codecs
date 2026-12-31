@@ -47,7 +47,7 @@ impl<'a> BoolDecoder<'a> {
     }
 
     /// Decode one boolean symbol with the given probability
-    /// (probability of a 1 bit, scaled by 256).
+    /// (probability of a 0 bit, P(0), scaled by 256; RFC 6386 s7.3).
     pub fn read_bool(&mut self, prob: u8) -> u32 {
         self.symbols += 1;
         let split = 1 + (((self.range - 1) * prob as u32) >> 8);

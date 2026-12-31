@@ -197,6 +197,11 @@ pub struct FrameHeader {
     pub partition_sizes: Vec<usize>,
 }
 
+/// Largest coded frame accepted, in luma samples: about twice the 35.7
+/// million of level 6.3. The 14-bit header dimensions allow 16383x16383,
+/// which a tiny packet could otherwise turn into gigabytes of buffers.
+pub const MAX_FRAME_AREA: u64 = 1 << 26;
+
 /// Parse the uncompressed chunk (RFC 6386 section 19.1). Returns
 /// (frame type, version, show_frame, width, height, part1 offset,
 /// part0 size). For interframes width/height are 0 (inherited).
@@ -206,7 +211,10 @@ pub fn parse_uncompressed(data: &[u8]) -> Result<(FrameType, u32, bool, usize, u
     }
     let raw = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
     let key = raw & 0x1 == 0;
-    let version = (raw >> 1) & 0x3;
+    let version = (raw >> 1) & 0x7;
+    if version > 3 {
+        return Err(Error::Unsupported("reserved VP8 bitstream version"));
+    }
     let experimental = (raw >> 3) & 0x1;
     if experimental != 0 {
         return Err(Error::Unsupported("experimental VP8 bitstreams"));
@@ -228,6 +236,9 @@ pub fn parse_uncompressed(data: &[u8]) -> Result<(FrameType, u32, bool, usize, u
         let height = (raw2 & 0x3FFF) as usize;
         if width == 0 || height == 0 {
             return Err(Error::Invalid("zero frame dimension"));
+        }
+        if width as u64 * height as u64 > MAX_FRAME_AREA {
+            return Err(Error::Unsupported("frames larger than 67 million samples"));
         }
         Ok((frame_type, version, show_frame, width, height, 10, part0_size))
     } else {
