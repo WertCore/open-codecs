@@ -12,6 +12,8 @@
 
 use std::fmt;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
@@ -53,6 +55,14 @@ impl From<String> for Error {
     }
 }
 
+/// Largest picture that a grid can make, in pixels.
+const MAX_GRID_PIXELS: usize = 1 << 28;
+
+/// Threads for a number of independent parts of a picture.
+fn threads_for(parts: usize) -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(parts)
+}
+
 fn err<T>(message: impl Into<String>) -> Result<T> {
     Err(Error(message.into()))
 }
@@ -80,7 +90,7 @@ impl Image {
     /// [`RgbaImage::has_alpha`] reports `false`, so callers that only
     /// need RGB can tell an opaque image from a transparent one.
     pub fn to_rgba(&self) -> RgbaImage {
-        let mut rgba = Vec::with_capacity(self.width * self.height * 4);
+        let mut rgba = vec![255u8; self.width * self.height * 4];
         // The decoder guarantees `alpha.len() == width * height`, but
         // `Image` is public: validate instead of trusting `zip` to
         // silently truncate (review m4). A mismatched plane cannot be
@@ -99,9 +109,11 @@ impl Image {
         };
         match alpha {
             Some(alpha) => {
-                for (px, a) in self.rgb.chunks_exact(3).zip(alpha.iter()) {
-                    rgba.extend_from_slice(px);
-                    rgba.push(*a);
+                for ((out, px), a) in
+                    rgba.chunks_exact_mut(4).zip(self.rgb.chunks_exact(3)).zip(alpha.iter())
+                {
+                    out[..3].copy_from_slice(px);
+                    out[3] = *a;
                 }
                 RgbaImage {
                     width: self.width,
@@ -111,9 +123,8 @@ impl Image {
                 }
             }
             None => {
-                for px in self.rgb.chunks_exact(3) {
-                    rgba.extend_from_slice(px);
-                    rgba.push(255);
+                for (out, px) in rgba.chunks_exact_mut(4).zip(self.rgb.chunks_exact(3)) {
+                    out[..3].copy_from_slice(px);
                 }
                 RgbaImage {
                     width: self.width,
@@ -182,6 +193,26 @@ pub fn decode(data: &[u8]) -> Result<Image> {
 /// not apply EXIF orientation a second time.
 pub fn decode_rgba(data: &[u8]) -> Result<RgbaImage> {
     Ok(decode(data)?.to_rgba())
+}
+
+/// The preview that a file carries of its primary image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub image: Image,
+    /// Size of the primary image as it is displayed.
+    pub full_width: usize,
+    pub full_height: usize,
+}
+
+/// Decode the smallest thumbnail (`thmb` reference) of the primary image whose
+/// longest edge has at least `min_edge` pixels. That is far less work than the
+/// primary image, which must be decoded as a whole.
+///
+/// Returns `None` when there is no such thumbnail, and when the file has one that
+/// does not look like the primary image: with another shape or orientation, or
+/// without its alpha channel.
+pub fn decode_thumbnail(data: &[u8], min_edge: usize) -> Result<Option<Thumbnail>> {
+    File::parse(data)?.decode_thumbnail(min_edge)
 }
 
 /// Decode a HEIF/HEIC file from disk.
@@ -1081,6 +1112,55 @@ impl<'a> File<'a> {
         Ok(image)
     }
 
+    fn decode_thumbnail(&self, min_edge: usize) -> Result<Option<Thumbnail>> {
+        let displayed = |size: (usize, usize), props: &ItemProps| {
+            if props.rotation & 1 == 1 {
+                (size.1, size.0)
+            } else {
+                size
+            }
+        };
+        let primary = self.item_props(self.primary);
+        let (full_width, full_height) = displayed(self.primary_size()?, &primary);
+        let has_alpha = self.refs.iter().any(|(kind, from, to)| {
+            kind == b"auxl"
+                && to.contains(&self.primary)
+                && self.item_props(*from).aux_type.as_deref().is_some_and(is_alpha_aux_type)
+        });
+        if has_alpha {
+            return Ok(None);
+        }
+        let mut best: Option<(usize, &Item, ItemProps)> = None;
+        for (_, from, _) in
+            self.refs.iter().filter(|(kind, _, to)| kind == b"thmb" && to.contains(&self.primary))
+        {
+            let Ok(item) = self.item(*from) else { continue };
+            let props = self.item_props(item.id);
+            let (Some(w), Some(h)) = (props.width, props.height) else { continue };
+            let edge = w.max(h);
+            if edge < min_edge || best.as_ref().is_some_and(|(known, ..)| *known <= edge) {
+                continue;
+            }
+            if (props.rotation, props.mirror) != (primary.rotation, primary.mirror) {
+                continue;
+            }
+            // The same shape, but for the rounding to whole pixels.
+            let (w, h) = displayed((w, h), &props);
+            let skew = (w as i128 * full_height as i128 - h as i128 * full_width as i128).abs();
+            if skew > 2 * full_width.max(full_height) as i128 {
+                continue;
+            }
+            best = Some((edge, item, props));
+        }
+        let Some((_, item, props)) = best else { return Ok(None) };
+        let mut image = self.decode_coded_item(item, 0)?;
+        if let Some(clap) = props.clap {
+            image = apply_clap(image, clap);
+        }
+        let image = apply_mirror_rotation(image, props.rotation, props.mirror);
+        Ok(Some(Thumbnail { image, full_width, full_height }))
+    }
+
     /// Decodes one coded or derived image item (not the display
     /// transforms, which belong to the primary item).
     fn decode_coded_item(&self, item: &Item, depth: usize) -> Result<Image> {
@@ -1310,41 +1390,61 @@ impl<'a> File<'a> {
                 tiles.len()
             ));
         }
-        let mut decoded = Vec::with_capacity(rows * cols);
         // A grid item's own ICC profile describes the composed image; tile
         // profiles must not be applied on top of it (that would transform
         // twice).  If the grid has no profile, each tile's profile applies.
         let skip_tile_icc = props.icc.is_some();
-        for &tile_id in tiles.iter().take(rows * cols) {
-            let tile = self.item(tile_id)?;
-            decoded.push(self.decode_coded_item_inner(tile, 0, skip_tile_icc)?);
+        if out_w.checked_mul(out_h).map_or(true, |pixels| pixels > MAX_GRID_PIXELS) {
+            return err("HEIF grid is too large");
         }
-        let tile_w = decoded.first().map(|i| i.width).unwrap_or(0);
-        let tile_h = decoded.first().map(|i| i.height).unwrap_or(0);
+        let decode_tile =
+            |id: u32| self.decode_coded_item_inner(self.item(id)?, 0, skip_tile_icc);
+        let first = decode_tile(*tiles.first().ok_or_else(|| Error::from("HEIF grid has no tiles"))?)?;
+        let (tile_w, tile_h) = (first.width, first.height);
         if tile_w == 0 || tile_h == 0 {
             return err("grid tile decoded to an empty image");
         }
         let mut rgb = vec![0u8; out_w * out_h * 3];
-        for (index, tile) in decoded.iter().enumerate() {
-            let col = index % cols;
-            let row = index / cols;
-            let ox = col * tile_w;
-            let oy = row * tile_h;
-            for y in 0..tile.height {
-                let dy = oy + y;
-                if dy >= out_h {
-                    break;
-                }
-                for x in 0..tile.width {
-                    let dx = ox + x;
-                    if dx >= out_w {
-                        break;
-                    }
-                    let src = (y * tile.width + x) * 3;
-                    let dst = (dy * out_w + dx) * 3;
-                    rgb[dst..dst + 3].copy_from_slice(&tile.rgb[src..src + 3]);
-                }
+        let mut place = |index: usize, tile: &Image| {
+            let (left, top) = (index % cols * tile_w, index / cols * tile_h);
+            if left >= out_w {
+                return;
             }
+            let width = tile.width.min(out_w - left) * 3;
+            let rows = rgb.chunks_exact_mut(out_w * 3).skip(top);
+            for (out, tile) in rows.zip(tile.rgb.chunks_exact(tile.width * 3)) {
+                out[left * 3..left * 3 + width].copy_from_slice(&tile[..width]);
+            }
+        };
+        place(0, &first);
+        let rest = &tiles[1..rows * cols];
+        let threads = threads_for(rest.len());
+        if threads <= 1 {
+            for (index, &id) in rest.iter().enumerate() {
+                place(index + 1, &decode_tile(id)?);
+            }
+        } else {
+            // Tiles are independent pictures.
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let (results, received) = mpsc::sync_channel(threads);
+                for _ in 0..threads {
+                    let (next, results, decode_tile) = (&next, results.clone(), &decode_tile);
+                    scope.spawn(move || loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&id) = rest.get(index) else { break };
+                        // Nobody listens any more after an error.
+                        if results.send((index + 1, decode_tile(id))).is_err() {
+                            break;
+                        }
+                    });
+                }
+                drop(results);
+                for (index, tile) in received {
+                    place(index, &tile?);
+                }
+                Ok::<(), Error>(())
+            })?;
         }
         // Use the grid's declared output size; the tile properties still
         // provide the color matrix.
@@ -2858,17 +2958,34 @@ fn planes_to_image(
         let g_cb_i = (256.0 * g_cb).round() as i32;
         let b_cb_i = (256.0 * b_cb).round() as i32;
         let mut rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            let cy = y / sub_h;
-            for x in 0..w {
-                let cx = x / sub_w;
-                let yv = plane_at(y_plane, x, y);
-                let cb = plane_at(u_plane, cx, cy) - 128;
-                let cr = plane_at(v_plane, cx, cy) - 128;
-                let at = (y * w + x) * 3;
-                rgb[at] = (yv + ((r_cr_i * cr + 128) >> 8)).clamp(0, 255) as u8;
-                rgb[at + 1] = (yv + ((g_cb_i * cb + g_cr_i * cr + 128) >> 8)).clamp(0, 255) as u8;
-                rgb[at + 2] = (yv + ((b_cb_i * cb + 128) >> 8)).clamp(0, 255) as u8;
+        let row_of = |plane: &oc_hevc::picture::Plane, y: usize, len: usize| -> Vec<i32> {
+            (0..len).map(|x| plane_at(plane, x, y)).collect()
+        };
+        for (cy, rows) in rgb.chunks_mut(w * 3 * sub_h).enumerate() {
+            let cb = row_of(u_plane, cy, w.div_ceil(sub_w));
+            let cr = row_of(v_plane, cy, w.div_ceil(sub_w));
+            let chroma: Vec<[i32; 3]> = cb
+                .iter()
+                .zip(&cr)
+                .map(|(cb, cr)| {
+                    let (cb, cr) = (cb - 128, cr - 128);
+                    [
+                        (r_cr_i * cr + 128) >> 8,
+                        (g_cb_i * cb + g_cr_i * cr + 128) >> 8,
+                        (b_cb_i * cb + 128) >> 8,
+                    ]
+                })
+                .collect();
+            for (line, out) in rows.chunks_exact_mut(w * 3).enumerate() {
+                let luma = row_of(y_plane, cy * sub_h + line, w);
+                let pixels = out.chunks_mut(3 * sub_w).zip(luma.chunks(sub_w));
+                for ((out, luma), chroma) in pixels.zip(&chroma) {
+                    for (px, &y) in out.chunks_exact_mut(3).zip(luma) {
+                        for (out, &chroma) in px.iter_mut().zip(chroma) {
+                            *out = (y + chroma).clamp(0, 255) as u8;
+                        }
+                    }
+                }
             }
         }
         rgb

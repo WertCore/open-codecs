@@ -530,7 +530,19 @@ pub fn convert_rgb(rgb: &mut [u8], profile_data: &[u8]) -> Result<()> {
     match profile.color_space() {
         [b'R', b'G', b'B', b' '] => {
             let transform = RgbTransform::build(&profile)?;
-            transform.apply(rgb);
+            // A part for each thread, of whole pixels.
+            let threads = crate::threads_for(rgb.len() / (3 << 18)).max(1);
+            let part = (rgb.len() / 3).div_ceil(threads).max(1) * 3;
+            std::thread::scope(|scope| {
+                let mut parts = rgb.chunks_mut(part);
+                let first = parts.next();
+                for part in parts {
+                    scope.spawn(|| transform.apply(part));
+                }
+                if let Some(part) = first {
+                    transform.apply(part);
+                }
+            });
             Ok(())
         }
         [b'G', b'R', b'A', b'Y'] => convert_gray(rgb, &profile),
