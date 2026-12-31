@@ -145,11 +145,11 @@ the public ones repeated:
 
 | | Audio | `oc-dts` | FFmpeg |
 |---|---|---|---|
-| Core 5.1, 755 kbit/s | 162 s | 0.33 | 0.64 |
-| DTS-ES 6.1, 1.5 Mbit/s | 107 s | 0.31 | 0.48 |
-| High Resolution 5.1 (XBR) | 38 s | 0.10 | 0.18 |
-| 96/24 5.1 | 38 s | 0.15 | 0.27 |
-| Master Audio 7.1, 24 bit | 125 s | 1.07 | 1.64 |
+| Core 5.1, 755 kbit/s | 162 s | 0.29 | 0.63 |
+| DTS-ES 6.1, 1.5 Mbit/s | 107 s | 0.25 | 0.50 |
+| High Resolution 5.1 (XBR) | 38 s | 0.10 | 0.20 |
+| 96/24 5.1 | 38 s | 0.15 | 0.32 |
+| Master Audio 7.1, 24 bit | 125 s | 1.07 | 1.66 |
 
 Our program reads the whole input first; its peak memory is the size of that and
 about 2 MB. FFmpeg takes 16 MB in all. There is no code for a certain processor:

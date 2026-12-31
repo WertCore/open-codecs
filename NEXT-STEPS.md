@@ -347,7 +347,7 @@ plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 **DTS and DTS-HD. In progress.** `crates/oc-dts` decodes the core, XCH, XXCH, X96,
 XBR and the lossless extension from ETSI TS 102 114, `ocaudio` and `ocprobe` read it
 from raw, WAVE, Matroska, MP4 and MPEG-TS files, and `tests/dts.ps1` compares the FATE
-samples with FFmpeg. On one thread of an M2 it takes 51 to 65 % of FFmpeg's time.
+samples with FFmpeg. On one thread of an M2 it takes 45 to 64 % of FFmpeg's time.
 Open, with numbers in `docs/dts.md`: exact output for lossless streams with a mix
 inside a mix, with an intensity coded core and at 96 kHz; the filter for 176.4 and
 192 kHz; DTS Express, whose tables are not published; the player; speed on a real

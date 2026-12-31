@@ -606,6 +606,13 @@ prediction chains) and requires zero differing samples against `dec265` for
 all 32 combinations. The patched streams decode to visibly different pictures
 than the originals, so a decoder that silently ignored the lists would fail.
 
+`tests\dts.ps1` compares the DTS samples of the FATE suite, which `fetch_corpus.ps1`
+downloads, with FFmpeg: steps of 24 bits for the lossy formats, 0 differing samples for
+the lossless streams except the known gaps, which have limits of their own. It also
+requires the same output from every container. `tests/dts_measure.py` repeats the
+measurement of the constants that the standard does not print, and
+`tests/dts_smooth.py` judges lossless output without another decoder.
+
 `tests\vp8.ps1` generates VP8 streams with libvpx-vp8 (single-frame, motion,
 odd sizes, two-pass altref with hidden packets, segmentation/2-4-8 token
 partitions, golden-refresh-heavy) plus a hand-built `vp08` MP4 from
@@ -616,13 +623,6 @@ adds the Matroska `V_VP8` container path.
 `tests\avc.ps1` encodes 40 H.264 clips with libx264 and requires zero
 differing samples against FFmpeg, plus named rejections of the
 unsupported formats.
-
-`tests\dts.ps1` compares the DTS samples of the FATE suite, which `fetch_corpus.ps1`
-downloads, with FFmpeg: steps of 24 bits for the lossy formats, 0 differing samples for
-the lossless streams except the known gaps, which have limits of their own. It also
-requires the same output from every container. `tests/dts_measure.py` repeats the
-measurement of the constants that the standard does not print, and
-`tests/dts_smooth.py` judges lossless output without another decoder.
 
 `tests\ts.ps1` generates 188-byte MPEG-TS files with FFmpeg (HEVC, H.264,
 VP9, AV1, AAC, MP3 and a HEVC+AAC two-track program) and checks that our
