@@ -45,6 +45,7 @@ output proven against reference-oracle decoders.
 |---|---|---|
 | Video decode | **AV1** (profiles 0–2, intra/inter, tiles, film grain, 8/10/12-bit — bit-exact vs dav1d) | `oc-av1` |
 | | **VP9** (profiles 0–3, intra/inter, tiles, segmentation, 8/10/12-bit — bit-exact vs FFmpeg/libvpx) | `oc-vp9` |
+| | **VP8** (RFC 6386: keyframes/interframes, intra/inter, segmentation, altref/golden/last references, 1/2/4/8 token partitions — bit-exact vs FFmpeg/libvpx) | `oc-vp8` |
 | | **HEVC / H.265** (intra/inter, tiles/WPP, PCM, separate planes, monochrome — bit-exact vs FFmpeg/libde265; tiled 1080p decodes in real time with parallel tiles) | `oc-hevc` |
 | | **H.264 / AVC** (Baseline/Main/High, CAVLC + CABAC, I/P/B, intra 4x4/8x8/16x16, I_PCM, 8x8 transform, direct, weighted prediction, long-term refs, scaling matrices, 4:2:0 + monochrome 8-bit, NEON, SSE2 and AVX2 kernels and frame threading — bit-exact vs FFmpeg on all 101 decodable ITU-T conformance bitstreams (95 also vs the JM reference YUV); fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, not yet compared on x86_64; interlaced fields/MBAFF, 4:2:2/4:4:4, high bit depth and lossless rejected by name, see `tests/avc.ps1` and `tests/avc_conformance.ps1`) | `oc-avc` |
 | | **Apple ProRes** (frame/slice header parsing plus DC/AC coefficient reconstruction for 4:2:2/4:4:4 without alpha; bit-exact on solid content per profile, dense-content gaps remain — see `tests/prores.ps1` and `docs/details.md`) | `oc-prores` |
@@ -52,7 +53,7 @@ output proven against reference-oracle decoders.
 | Video encode | **HEVC intra encoder** + MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
 | Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. `uncC` block packing and Brotli/zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, ICC colour management, `mini` (incl. HDR/gain-map), `msf1` image sequences | `oc-heif` |
 | Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MPEG audio** (MPEG-1/2/2.5 Layer III bit-exact; Layer II bit-exact to f32 rounding; Layer I matches mp1float to f32 rounding; joint stereo decodes for both layers) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
-| Platform | Shared bitstream code, shared frame threading, shared media types, MP4 + Matroska/WebM + MPEG-TS containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-bitstream`, `oc-threads`, `oc-media`, `oc-mp4`, `oc-mkv`, `oc-ts`, `oc-codecs`, `oc-mft`, `oc-dshow`, `oc-setup` |
+| Platform | Shared bitstream code, shared frame threading, shared media types, MP4 + Matroska/WebM + AVI + MPEG-TS containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-bitstream`, `oc-threads`, `oc-media`, `oc-mp4`, `oc-mkv`, `oc-avi`, `oc-ts`, `oc-codecs`, `oc-mft`, `oc-dshow`, `oc-setup` |
 
 Full status matrix, corpus description and per-codec notes:
 [docs/details.md](docs/details.md#status).

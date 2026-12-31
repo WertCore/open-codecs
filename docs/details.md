@@ -43,8 +43,9 @@ These rules are non-negotiable for all current and future codecs.
 | HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, slices and dependent slice segments, WPP, tiles, SPS and PPS scaling lists, PCM, and the range extension tools except extended precision, up to 12 bits; bit exact vs FFmpeg on all 186 JCT-VC conformance streams of the FATE suite that FFmpeg decodes |
 | H.264 / AVC decoder (`oc-avc`) | Baseline, Main and High profiles, progressive 4:2:0 and 4:0:0 at 8 bits: CAVLC and CABAC; I, P and B slices with every partition and sub-partition; intra 4x4/8x8/16x16 and I_PCM; 4x4 and 8x8 transforms with scaling matrices; spatial and temporal direct; explicit, implicit and default weighted prediction; multiple slices, constrained intra, list modification, MMCO, long-term references and gaps in `frame_num`; POC types 0, 1 and 2; frame pictures of field-capable sequences; cropping; deblocking. Bit-exact on every accepted stream: all 101 decodable ITU-T H.264.1 conformance bitstreams match FFmpeg (`tests/avc_conformance.ps1`), 95 of them also the JM reference YUV shipped with them (93 through the script's `-jm` option, two monochrome streams compared in luma by hand); `tests/avc.ps1` adds 40 libx264 and hand-built clips (including two SPS switches), a damaged stream that must be reported and 5 named rejections; eight VideoToolbox-encoded streams match too; `cargo test -p oc-avc` pins 13 committed clips by hash, single- and frame-threaded. Field pictures, MBAFF, 4:2:2/4:4:4, bit depth != 8, lossless transform bypass, FMO/ASO, SP/SI, data partitioning, redundant pictures and SVC/MVC are rejected by name (the other 94 conformance bitstreams). NEON/SSE2 kernels and frame threading; needs fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, x86_64 not compared: see Design notes and Known gaps. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset); single-track `hvc1` muxer (`oc_mp4::mux`) used by the encoder |
-| Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
+| Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocvp8decode` (V_VP8), `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
 | MPEG-TS demuxer (`oc-ts`) | Working: dependency-free 188-byte transport packets, PAT/PMT (including PMT before PAT), PES reassembly, adaptation fields (discontinuity, random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS and 27 MHz PCR unwrapping, multiple programs, registration descriptors and bitstream classification for private-data AVC/HEVC/VP9/AV1, named errors for scrambling, continuity loss and truncation; wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe`, and `oc_codecs::for_mpegts` for the video registry; bit-exact video against FFmpeg and aligned audio matching within 1e-4 on generated TS files (`tests/ts.ps1`); 192-byte M2TS and 204-byte Reed-Solomon framing rejected by name |
+| AVI demuxer (`oc-avi`) | Working: dependency-free RIFF/AVI `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML `dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding, `idx1` offset and keyframe resolution (checking the `movi` fourcc, data and list bases with a sequential fallback), video FOURCC and audio WAVEFORMATEX/extensible codec mapping, video/audio extradata, and per-stream nanosecond timestamps from `dwScale`/`dwRate` (fixed-size audio accumulates sample bytes). Wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp8decode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3/MPEG audio/PCM/float) and `ocprobe`, and into `oc_codecs::for_avi_codec`/`for_avi_track`; bit-exact video and sample-identical audio against FFmpeg on generated AVIs (`tests/avi.ps1`). RF64, OpenDML `AVIX` segments and `indx`/`ix##` extended indexes are rejected by name |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
@@ -57,6 +58,7 @@ These rules are non-negotiable for all current and future codecs.
 | Android HEIC viewer (`android/`) | Scaffold: framework-Activity app (`org.opencodecs.heicviewer`) that opens `.heic`/`.heif` via VIEW/SEND/SAF and displays `oc-heif` pixels from a hand-rolled zero-dependency JNI bridge (`oc-heic-jni`, workspace-excluded); Rust core host-tested and Android-target type-checked, APK build requires the Android SDK/NDK (see `android/README.md`) and is not yet done |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres, scaled references and segmentation; frame headers with separate tile groups; for scalable streams, the highest spatial layer of operating point 0. Bit exact vs FFmpeg (dav1d) on 54/54 libaom test vectors, which also match libaom's own checksums, and on 124 clips from libaom and SVT-AV1 covering the above (`tests/av1_conformance.ps1` for the vectors, `crates/oc-av1/tests/decode.rs` for committed clips). No panic in 148,000 mutated streams with overflow checks on, each with the same pictures and errors at one thread and at three. Not supported: large scale tile decoding, choosing another operating point, and frames over 2^26 samples. Slower than dav1d on one thread, level with it or faster on some clips with eight; see [Speed of the AV1 decoder](#speed-of-the-av1-decoder). Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu`, MP4 `av01` and MKV) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
+| VP8 decoder (`oc-vp8`) | Working: RFC 6386 8-bit 4:2:0 keyframes and interframes, intra/inter prediction, segmentation, altref/golden/last reference refresh and copy, 1/2/4/8 token partitions, loop filter; bit exact vs FFmpeg/libvpx in `tests/vp8.ps1` (solid keyframe, inter motion, odd and larger sizes, 2-pass libvpx altref with hidden packets compared on shown frames, segmentation with 2/4/8 partitions, golden-refresh-heavy stream, and a hand-built `vp08` MP4 via `tests/vp8_mp4_gen.py`) and through MKV `V_VP8` in `tests/mkv.ps1`. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp8decode` (IVF, MP4 `vp08`, MKV `V_VP8`). Reserved bitstream versions 4–7, experimental bitstreams and frames over 2^26 samples are rejected by name; damaged keyframes/interframes with missing references report errors rather than concealing |
 | Apple ProRes decoder (`oc-prores`) | Working for 4:2:2/4:4:4 without alpha: frame header (dimensions, 4:2:2/4:4:4 chroma — 10-bit by definition for those codes, no depth byte exists — aspect ratio, colour description, alpha channel type, embedded quantisation matrices, version word and matrix-selection byte resolved by oracle mutation probing) and slice-size table parsing/validation (including the slice-resolution byte), plus DC/AC coefficient reconstruction (signed Exp-Golomb DC prediction with magnitude-categorised diff orders, prev-coefficient-indexed AC level tables with previous-run-length-selected Exp-Golomb run orders, empirical scan-order table, greedy power-of-two slice tiling, dequantisation by slice quantiser and embedded matrices, exact integer inverse DCT (fused dequant input with quantiser mapping, per-format constants and rounding stages) with profile-dependent output saturation). Bit-exact (zero differing samples) on solid-colour oracle streams for Proxy/LT/Standard/HQ 4:2:2 and 4444/4444XQ 4:4:4 at all tested sizes including odd geometries, on all 63 single-coefficient 4:2:2 basis patterns, and on dense clips (`tests/prores.ps1` 24/24, including named rejections for alpha and no-matrix headers and colour-byte regressions). Remaining gaps: alpha planes, profile-default matrices (`headerSize=20` / byte 27 selecting defaults), slice resolutions beyond height 1, interlaced frames and frame versions > 1 are rejected by name; dense encoder streams are bit-exact (differing-0 on dense probe subsets, 27264/27264 and 31808/31808 samples). Not in the codec registry (`oc-media` frames have no alpha plane); `ocproresdecode` (MOV via `oc-mp4`, or raw concatenated frames) drives the crate directly and writes raw planar little-endian `u16` YUV (FFmpeg `yuv422p10le`/`yuv444p10le` layout) |
 
 The HEVC decoder is checked against the JCT-VC conformance streams mirrored in
@@ -170,6 +172,7 @@ crates/oc-bitstream shared by the codecs: NAL framing, emulation prevention, bit
 crates/oc-threads shared by the codecs: worker threads, progress of a picture
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
+crates/oc-avi    RIFF/AVI demuxer: hdrl/movi, stream headers, idx1 index
 crates/oc-ts     MPEG-TS demuxer: PAT/PMT, PES, adaptation fields, PCR/PTS
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
 crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
@@ -645,6 +648,13 @@ prediction chains) and requires zero differing samples against `dec265` for
 all 32 combinations. The patched streams decode to visibly different pictures
 than the originals, so a decoder that silently ignored the lists would fail.
 
+`tests\vp8.ps1` generates VP8 streams with libvpx-vp8 (single-frame, motion,
+odd sizes, two-pass altref with hidden packets, segmentation/2-4-8 token
+partitions, golden-refresh-heavy) plus a hand-built `vp08` MP4 from
+`tests\vp8_mp4_gen.py` (FFmpeg's MP4 muxer does not write the `vp08` tag), and
+requires zero differing samples against FFmpeg's VP8 decode; `tests\mkv.ps1`
+adds the Matroska `V_VP8` container path.
+
 `tests\avc.ps1` encodes 40 H.264 clips with libx264 and requires zero
 differing samples against FFmpeg, plus named rejections of the
 unsupported formats.
@@ -657,7 +667,15 @@ in `tests/mkv.ps1`. FFmpeg's TS demuxer cannot identify private-data VP9/AV1 tra
 those scripts remux the streams bit-for-bit from MKV and use FFmpeg's MKV
 decode as the oracle. It also checks `ocprobe` and named rejections for
 192-byte M2TS, 204-byte Reed-Solomon framing, truncation and unsupported
-AC-3 audio. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
+AC-3 audio.
+
+`tests\avi.ps1` generates RIFF/AVI files with FFmpeg (HEVC, AVC, VP8, VP9,
+AV1, AAC, MP3, PCM and a HEVC+MP3 two-track file) and checks that the CLIs
+demux them through `oc-avi`: video is byte-identical to FFmpeg's decode,
+PCM audio is bit-identical and AAC/MP3 audio matches sample-for-sample to
+f32 rounding without a lag search. It also checks `ocprobe` and named
+rejections for MJPEG and AC-3 codecs, OpenDML `AVIX` segments, RF64 and
+truncated files. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
 conformance bitstreams, as mirrored at
 https://fate-suite.ffmpeg.org/h264-conformance/ and downloaded to
 `tests\clips\h264-conformance`. Each must match FFmpeg exactly or fail
@@ -937,6 +955,10 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   (2,607,675 differing bytes, max 51) due to a pre-existing colour
   conversion gap; `tests/heif_tails.py` reports this explicitly as a
   known gap rather than skipping the file
+* VP8 (`oc-vp8`): reserved bitstream versions 4–7, experimental bitstreams
+  (`experimental` flag set) and coded frames over 2^26 samples are rejected by
+  name; frames that refer to a missing or damaged reference are reported as
+  errors instead of concealed
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * MPEG-TS (`oc-ts`): only 188-byte transport packets are demuxed; 192-byte
@@ -947,6 +969,14 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   classified only for AVC, HEVC, VP9 and AV1 (by registration descriptor or
   elementary-stream bitstream sniffing); other private-data, subtitle and
   teletext streams remain `Other` and are not decoded
+* AVI (`oc-avi`): `hdrl`/`movi`, `LIST 'rec '` groups and `idx1` are
+  supported; RF64, OpenDML `AVIX` segments and `indx`/`ix##` extended
+  indexes are rejected by name. Video CLIs decode HEVC, AVC, VP8, VP9 and
+  AV1 tracks and `ocaudio` decodes AAC, MP3/MPEG audio and PCM/float; other
+  codecs (for example MJPEG video or AC-3 audio) are rejected by name, and
+  uncompressed AVI video is parsed but not decoded by the CLIs. Without an
+  `idx1` entry a sample is reported as a keyframe because AVI carries no
+  other per-chunk keyframe signal
 * Apple ProRes (`oc-prores`): DC/AC
   reconstruction is implemented for
   4:2:2/4:4:4 without alpha and is bit-exact on solid content,

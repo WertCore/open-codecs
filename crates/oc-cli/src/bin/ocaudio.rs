@@ -1,5 +1,5 @@
-//! ocaudio: decode an AAC (ADTS, MP4, Matroska or MPEG-TS), MP3 (raw,
-//! Matroska or MPEG-TS) or WAVE file to WAVE or float PCM.
+//! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw,
+//! Matroska, AVI or MPEG-TS), PCM AVI or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default.  With
 //! `--raw` the interleaved `f32` samples are written little-endian instead,
@@ -13,7 +13,7 @@ use oc_aac::{AdtsReader, Decoder};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.ts|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.avi|input.ts|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -71,7 +71,12 @@ fn main() -> ExitCode {
 
 fn decode(data: &[u8]) -> Result<Wav, String> {
     if data.len() >= 12 && &data[0..4] == b"RIFF" {
-        return Wav::parse(data).map_err(|error| error.to_string());
+        if &data[8..12] == b"WAVE" {
+            return Wav::parse(data).map_err(|error| error.to_string());
+        }
+        if oc_avi::is_avi(data) {
+            return decode_avi(data);
+        }
     }
     if oc_mkv::is_mkv(data) {
         return decode_mkv(data);
@@ -272,6 +277,101 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
             })
         }
         other => Err(format!("unsupported Matroska audio codec {other}")),
+    }
+}
+
+/// Decode the audio track of an AVI file (AAC, MP3/MPEG audio, or PCM/float).
+fn decode_avi(data: &[u8]) -> Result<Wav, String> {
+    let movie = oc_avi::Movie::open(data).map_err(|error| error.to_string())?;
+    let track = movie
+        .audio_track()
+        .ok_or_else(|| "AVI has no audio track".to_string())?;
+    let tix = movie
+        .track_index(track.number)
+        .ok_or_else(|| "audio track not in track list".to_string())?;
+    match track.codec {
+        oc_avi::Codec::Aac => {
+            if track.extradata.is_empty() {
+                return Err("AVI AAC track has no AudioSpecificConfig".to_string());
+            }
+            let config = oc_aac::parse_audio_specific_config(track.extradata)
+                .map_err(|error| error.to_string())?;
+            let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
+            let mut samples: Vec<f32> = Vec::new();
+            let mut frames = 0usize;
+            for sample in movie.samples.iter().filter(|s| s.track == tix) {
+                decoder
+                    .decode_frame(sample.data, &mut samples)
+                    .map_err(|error| format!("sample {frames}: {error}"))?;
+                frames += 1;
+            }
+            eprintln!("decoded {frames} AVI AAC sample(s)");
+            Ok(Wav {
+                channels: config.channels as u16,
+                sample_rate: config.sample_rate,
+                format: Format::F32,
+                samples,
+            })
+        }
+        oc_avi::Codec::Mp3 | oc_avi::Codec::MpegAudio => {
+            let mut joined: Vec<u8> = Vec::new();
+            for sample in movie.samples.iter().filter(|s| s.track == tix) {
+                joined.extend_from_slice(sample.data);
+            }
+            let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+            eprintln!("decoded {} MPEG audio frame(s) from AVI", pcm.frames());
+            Ok(Wav {
+                channels: pcm.channels as u16,
+                sample_rate: pcm.sample_rate,
+                format: Format::F32,
+                samples: pcm.trimmed().to_vec(),
+            })
+        }
+        oc_avi::Codec::Pcm | oc_avi::Codec::IeeeFloat => {
+            let mut audio: Vec<u8> = Vec::new();
+            for sample in movie.samples.iter().filter(|s| s.track == tix) {
+                audio.extend_from_slice(sample.data);
+            }
+            let fmt = track.format;
+            let fmt_pad = fmt.len() & 1;
+            let data_pad = audio.len() & 1;
+            let riff_size = 4usize
+                .checked_add(8 + fmt.len() + fmt_pad)
+                .and_then(|v| v.checked_add(8 + audio.len() + data_pad))
+                .ok_or_else(|| "AVI PCM audio is too large".to_string())?;
+            if riff_size > u32::MAX as usize {
+                return Err("AVI PCM audio is too large for a WAVE header".to_string());
+            }
+            let mut wav = Vec::with_capacity(8 + riff_size);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+            wav.extend_from_slice(fmt);
+            if fmt_pad != 0 {
+                wav.push(0);
+            }
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&(audio.len() as u32).to_le_bytes());
+            wav.extend_from_slice(&audio);
+            if data_pad != 0 {
+                wav.push(0);
+            }
+            eprintln!("decoded AVI {} track ({})", track.codec_tag, track.codec.name());
+            Wav::parse(&wav).map_err(|error| error.to_string())
+        }
+        other => {
+            if other.name() == "unknown" {
+                Err(format!("unsupported AVI audio codec {}", track.codec_tag))
+            } else {
+                Err(format!(
+                    "unsupported AVI audio codec {} ({})",
+                    track.codec_tag,
+                    other.name()
+                ))
+            }
+        }
     }
 }
 

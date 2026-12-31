@@ -75,3 +75,44 @@ fn rejects_bad_keyframe_magic() {
     data[3] = 0x00;
     assert!(parse_uncompressed(&data).is_err());
 }
+
+#[test]
+fn parses_the_three_bit_version_and_rejects_reserved_ones() {
+    let base = kf64();
+    for version in 0..=7u32 {
+        let mut data = base.clone();
+        let raw = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
+        let raw = (raw & !(0x7 << 1)) | (version << 1);
+        data[0] = raw as u8;
+        data[1] = (raw >> 8) as u8;
+        data[2] = (raw >> 16) as u8;
+        let parsed = parse_uncompressed(&data);
+        if version <= 3 {
+            let (_, v, _, _, _, _, _) = parsed.unwrap();
+            assert_eq!(v, version);
+        } else {
+            assert_eq!(
+                parsed,
+                Err(oc_vp8::Error::Unsupported(
+                    "reserved VP8 bitstream version"
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_frames_over_the_area_cap() {
+    let mut data = kf64();
+    // 16383x16383: 14-bit dimensions are 0x3fff.
+    data[6] = 0xff;
+    data[7] = 0x3f;
+    data[8] = 0xff;
+    data[9] = 0x3f;
+    assert_eq!(
+        parse_uncompressed(&data),
+        Err(oc_vp8::Error::Unsupported(
+            "frames larger than 67 million samples"
+        ))
+    );
+}

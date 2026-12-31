@@ -126,6 +126,21 @@ pub fn for_mpegts_track(track: &oc_ts::Track) -> Option<&'static dyn Codec> {
     find(track.codec.registry_id()?)
 }
 
+/// The shipped video codec for an AVI stream's codec tag.  Audio and
+/// unknown codecs return `None`; codecs disabled by cargo features are absent
+/// from [`ALL`] and therefore return `None` too.
+pub fn for_avi_codec(codec: oc_avi::Codec) -> Option<&'static dyn Codec> {
+    find(codec.registry_id()?)
+}
+
+/// The shipped codec for a demuxed AVI video track.
+pub fn for_avi_track(track: &oc_avi::Track) -> Option<&'static dyn Codec> {
+    if track.kind != oc_avi::TrackKind::Video {
+        return None;
+    }
+    for_avi_codec(track.codec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +269,64 @@ mod tests {
             ..track
         };
         assert!(for_mpegts_track(&audio).is_none());
+    }
+
+    #[test]
+    fn avi_video_tags_map_to_registered_codecs() {
+        let cases: [(&[u8; 4], Option<&str>); 10] = [
+            (b"H264", Some("avc")),
+            (b"hvc1", Some("hevc")),
+            (b"HEVC", Some("hevc")),
+            (b"VP80", Some("vp8")),
+            (b"VP90", Some("vp9")),
+            (b"AV01", Some("av1")),
+            (b"MJPG", None),
+            (b"DIB ", None),
+            (b"XVID", None),
+            (b"ZZZZ", None),
+        ];
+        for (tag, id) in cases {
+            let codec = oc_avi::Codec::from_video_fourcc(*tag);
+            assert_eq!(
+                for_avi_codec(codec).map(|codec| codec.info().id),
+                id.and_then(find).map(|codec| codec.info().id),
+                "tag {}",
+                String::from_utf8_lossy(tag)
+            );
+        }
+        let make = |kind: oc_avi::TrackKind, codec: oc_avi::Codec| oc_avi::Track {
+            number: 0,
+            kind,
+            codec,
+            codec_tag: String::new(),
+            codec_id: String::new(),
+            name: String::new(),
+            handler: [0; 4],
+            enabled: true,
+            flags: 0,
+            width: 0,
+            height: 0,
+            top_down: false,
+            sample_rate: 0.0,
+            channels: 0,
+            bit_depth: 0,
+            block_align: 0,
+            format_tag: 0,
+            fourcc: [0; 4],
+            scale: 0,
+            rate: 0,
+            start: 0,
+            length: 0,
+            sample_size: 0,
+            extradata: &[],
+            format: &[],
+        };
+        let video = make(oc_avi::TrackKind::Video, oc_avi::Codec::Hevc);
+        assert_eq!(
+            for_avi_track(&video).map(|codec| codec.info().id),
+            find("hevc").map(|codec| codec.info().id)
+        );
+        let audio = make(oc_avi::TrackKind::Audio, oc_avi::Codec::Aac);
+        assert!(for_avi_track(&audio).is_none());
     }
 }

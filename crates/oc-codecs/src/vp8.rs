@@ -52,8 +52,9 @@ impl Codec for Vp8 {
     }
 
     fn split<'a>(&self, sample: &'a [u8], _length_size: usize) -> Option<Vec<&'a [u8]>> {
-        // Frame tag: frame type (1 bit), version (3 bits, 0..=3 in
-        // released streams), show_frame (1 bit), part size (19 bits).
+        // Frame tag: frame type (1 bit), version (3 bits, RFC 6386 s9.1
+        // defines 0..=3; 4..=7 are reserved and rejected by the decoder),
+        // show_frame (1 bit), part size (19 bits).
         if sample.len() >= 3 && ((sample[0] >> 1) & 0x7) <= 3 {
             Some(vec![sample])
         } else {
