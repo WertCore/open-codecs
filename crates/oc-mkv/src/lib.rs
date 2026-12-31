@@ -11,9 +11,12 @@
 //! element IDs keep their marker bits, sizes strip them (all-ones
 //! data bits mean "unknown size", i.e. extends to the parent).
 
+mod index;
 pub mod mux;
 
 use std::fmt;
+
+pub use index::{IndexedMovie, Place, Source};
 
 /// Errors the demuxer can return.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -759,8 +762,7 @@ fn parse_cluster<'a>(
     Ok(())
 }
 
-/// Parses one Block/SimpleBlock payload (track vint, int16 timecode,
-/// flags, optional lacing header, frames) into samples.
+/// Parses one Block/SimpleBlock payload into samples.
 fn parse_block<'a>(
     payload: &'a [u8],
     cluster_units: i64,
@@ -769,19 +771,69 @@ fn parse_block<'a>(
     track_base: usize,
     movie: &mut Movie<'a>,
 ) {
+    let tracks = &movie.tracks[track_base..];
+    let scale = movie.timestamp_scale_ns;
+    let length = payload.len();
+    let padding = discard_padding_ns;
+    let frames = parse_frames(payload, length, cluster_units, duration_ns, padding, tracks, scale);
+    if let Frames::Found(frames) = frames {
+        movie.samples.extend(frames.into_iter().map(|frame| Sample {
+            track: track_base + frame.track,
+            track_number: frame.track_number,
+            data: &payload[frame.start..frame.start + frame.size],
+            pts_ns: frame.pts_ns,
+            duration_ns: frame.duration_ns,
+            keyframe: frame.keyframe,
+            discardable: frame.discardable,
+            discard_padding_ns: frame.discard_padding_ns,
+        }));
+    }
+}
+
+/// One frame of a block.
+struct BlockFrame {
+    /// Index into the tracks of the segment.
+    track: usize,
+    track_number: u64,
+    /// Place in the payload of the block.
+    start: usize,
+    size: usize,
+    pts_ns: i64,
+    duration_ns: Option<u64>,
+    keyframe: bool,
+    discardable: bool,
+    discard_padding_ns: i64,
+}
+
+enum Frames {
+    /// Every one is inside the payload.
+    Found(Vec<BlockFrame>),
+    /// The header goes on after the bytes that were given.
+    Short,
+    /// The block is malformed, or belongs to no track.
+    Bad,
+}
+
+/// Finds the frames in a payload of `length` bytes, of which `payload` has at
+/// least the header: track vint, int16 timecode, flags and lacing header.
+fn parse_frames(
+    payload: &[u8],
+    length: usize,
+    cluster_units: i64,
+    duration_ns: Option<u64>,
+    discard_padding_ns: i64,
+    tracks: &[Track],
+    timestamp_scale_ns: u64,
+) -> Frames {
     let Ok((track_number, thlen)) = read_vint_unsigned(payload, 0) else {
-        return;
+        return Frames::Short;
     };
     if thlen + 3 > payload.len() {
-        return;
+        return Frames::Short;
     }
-    let Some(rel) = movie.tracks[track_base..]
-        .iter()
-        .position(|t| t.number == track_number)
-    else {
-        return;
+    let Some(track) = tracks.iter().position(|t| t.number == track_number) else {
+        return Frames::Bad;
     };
-    let track_idx = track_base + rel;
     let timecode = i16::from_be_bytes([payload[thlen], payload[thlen + 1]]) as i64;
     let flags = payload[thlen + 2];
     let keyframe = flags & 0x80 != 0;
@@ -792,14 +844,14 @@ fn parse_block<'a>(
     let lacing = (flags >> 1) & 0x03;
     let mut cursor = thlen + 3;
     let pts_ns =
-        (cluster_units.saturating_add(timecode)).saturating_mul(movie.timestamp_scale_ns as i64);
+        (cluster_units.saturating_add(timecode)).saturating_mul(timestamp_scale_ns as i64);
 
     let mut frame_sizes: Vec<usize> = Vec::new();
     if lacing == 0 {
-        frame_sizes.push(payload.len() - cursor);
+        frame_sizes.push(length - cursor);
     } else {
         if cursor >= payload.len() {
-            return;
+            return Frames::Short;
         }
         let count = payload[cursor] as usize + 1;
         cursor += 1;
@@ -811,7 +863,7 @@ fn parse_block<'a>(
                     let mut size = 0usize;
                     loop {
                         if cursor >= payload.len() {
-                            return;
+                            return Frames::Short;
                         }
                         let b = payload[cursor] as usize;
                         cursor += 1;
@@ -825,7 +877,7 @@ fn parse_block<'a>(
             }
             2 => {
                 // Fixed-size lacing: all frames share the remainder.
-                let each = (payload.len() - cursor) / count;
+                let each = (length - cursor) / count;
                 for _ in 0..count {
                     frame_sizes.push(each);
                 }
@@ -834,19 +886,19 @@ fn parse_block<'a>(
                 // EBML lacing: first size unsigned vint, then signed
                 // deltas from the previous size.
                 let Ok((first, used)) = read_vint_unsigned(payload, cursor) else {
-                    return;
+                    return Frames::Short;
                 };
                 cursor += used;
                 let mut prev = first as i64;
                 frame_sizes.push(first as usize);
                 for _ in 1..count - 1 {
                     let Ok((delta, used)) = read_vint_signed(payload, cursor) else {
-                        return;
+                        return Frames::Short;
                     };
                     cursor += used;
                     prev = prev.saturating_add(delta);
                     if prev < 0 {
-                        return;
+                        return Frames::Bad;
                     }
                     frame_sizes.push(prev as usize);
                 }
@@ -859,11 +911,11 @@ fn parse_block<'a>(
                 .iter()
                 .try_fold(0usize, |a, &sz| a.checked_add(sz))
             else {
-                return;
+                return Frames::Bad;
             };
             let rest = cursor
                 .checked_add(used)
-                .map(|u| payload.len().saturating_sub(u))
+                .map(|u| length.saturating_sub(u))
                 .unwrap_or(0);
             frame_sizes.push(rest);
         }
@@ -876,16 +928,16 @@ fn parse_block<'a>(
         .iter()
         .try_fold(0usize, |a, &sz| a.checked_add(sz))
     else {
-        return;
+        return Frames::Bad;
     };
-    if cursor.checked_add(total).map_or(true, |end| end > payload.len()) {
-        return;
+    if cursor.checked_add(total).map_or(true, |end| end > length) {
+        return Frames::Bad;
     }
 
     // Per-lace timestamp step: the track DefaultDuration when present,
     // else an even split of the BlockGroup duration.
     let lace_step_ns: i64 = {
-        let t = &movie.tracks[track_idx];
+        let t = &tracks[track];
         if t.default_duration_ns > 0 {
             t.default_duration_ns as i64
         } else if let Some(d) = duration_ns {
@@ -894,10 +946,8 @@ fn parse_block<'a>(
             0
         }
     };
+    let mut frames = Vec::with_capacity(frame_sizes.len());
     for (i, size) in frame_sizes.iter().enumerate() {
-        if cursor + size > payload.len() {
-            return;
-        }
         // Positive DiscardPadding trims the end of the block (the last
         // lace frame), negative padding trims the start (the first frame).
         let padding = if frame_sizes.len() == 1 {
@@ -909,10 +959,11 @@ fn parse_block<'a>(
         } else {
             0
         };
-        movie.samples.push(Sample {
-            track: track_idx,
+        frames.push(BlockFrame {
+            track,
             track_number,
-            data: &payload[cursor..cursor + size],
+            start: cursor,
+            size: *size,
             pts_ns: pts_ns.saturating_add((i as i64).saturating_mul(lace_step_ns)),
             duration_ns: if i == 0 { duration_ns } else { None },
             keyframe,
@@ -921,6 +972,7 @@ fn parse_block<'a>(
         });
         cursor += size;
     }
+    Frames::Found(frames)
 }
 
 fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
@@ -1365,6 +1417,7 @@ mod tests {
             state ^= state << 17;
             state
         };
+        let mut read = 0;
         for _ in 0..4000 {
             let mut data = base.clone();
             let flips = 1 + (next() % 8) as usize;
@@ -1377,7 +1430,12 @@ mod tests {
                 data.truncate(cut);
             }
             let _ = Movie::open(&data);
+            if let Ok(mut movie) = IndexedMovie::open_bytes(data) {
+                read += (0..movie.places().len()).filter(|&i| movie.read(i).is_ok()).count();
+            }
         }
+        // It does not just refuse them.
+        assert!(read > 1000, "{read}");
         // Pure random buffers of varying length must also be safe.
         for len in [0usize, 1, 3, 4, 7, 16, 64, 129] {
             let mut data = vec![0u8; len];
@@ -1386,6 +1444,77 @@ mod tests {
             }
             let _ = Movie::open(&data);
         }
+    }
+
+    fn samples_of(data: &[u8]) -> Vec<(usize, i64, Option<u64>, bool, bool, i64, Vec<u8>)> {
+        let mut movie = IndexedMovie::open_bytes(data.to_vec()).unwrap();
+        let places = movie.places().to_vec();
+        let read = |(i, p): (usize, Place)| {
+            let data = movie.read(i).unwrap();
+            (p.track, p.pts_ns, p.duration_ns, p.keyframe, p.discardable, p.discard_padding_ns, data)
+        };
+        places.into_iter().enumerate().map(read).collect()
+    }
+
+    /// Two tracks and clusters with every kind of lacing.
+    fn laced_file(size: impl Fn(&[u8], &[u8]) -> Vec<u8>) -> Vec<u8> {
+        let laced = |flags: u8, header: &[u8], frames: usize| {
+            let mut block = vec![0x82, 0, 5, flags];
+            block.extend(header);
+            block.extend((0..frames).map(|i| i as u8));
+            block
+        };
+        let blocks = [
+            laced(0x80, &[], 9000),
+            laced(0x02, &[2, 255, 45, 200], 900),
+            laced(0x04, &[3], 400),
+            laced(0x07, &[2, 0x40 | 1, 0x2c, 0x5f, 0xff], 1000),
+        ];
+        let mut segment = tracks_elem(2);
+        for (index, block) in blocks.iter().enumerate() {
+            let mut cluster = uint_elem(&[0xE7], 40 * index as u64);
+            cluster.extend(elem(&[0xA3], block));
+            let mut group = elem(&[0xA1], block);
+            group.extend(uint_elem(&[0x9B], 12));
+            group.extend(elem(&[0x75, 0xA2], &[0xff, 0x38]));
+            cluster.extend(elem(&[0xA0], &group));
+            segment.extend(size(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        }
+        let mut file = ebml_header_elem();
+        file.extend(size(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
+    #[test]
+    fn an_index_finds_the_samples_of_the_whole_file() {
+        let data = laced_file(|id, content| elem(id, content));
+        let movie = Movie::open(&data).unwrap();
+        let whole: Vec<_> = movie
+            .samples
+            .iter()
+            .map(|s| {
+                let padding = s.discard_padding_ns;
+                let data = s.data.to_vec();
+                (s.track, s.pts_ns, s.duration_ns, s.keyframe, s.discardable, padding, data)
+            })
+            .collect();
+        assert!(whole.len() > 16 && whole.iter().any(|sample| sample.5 == -200));
+        assert!(samples_of(&data) == whole);
+        let indexed = IndexedMovie::open_bytes(data.clone()).unwrap();
+        assert_eq!(indexed.tracks().len(), movie.tracks.len());
+
+        // The same with sizes that the writer did not know.
+        let unknown = laced_file(|id, content| {
+            let mut out = id.to_vec();
+            out.extend([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+            out.extend(content);
+            out
+        });
+        assert!(samples_of(&unknown) == whole);
+
+        // And of a file that was cut off, all that it still has.
+        let cut = samples_of(&unknown[..unknown.len() - 1500]);
+        assert!(cut == whole[..whole.len() - 6]);
     }
 
     #[test]
