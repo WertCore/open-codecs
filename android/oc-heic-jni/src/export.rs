@@ -13,14 +13,15 @@ use std::io;
 use std::sync::mpsc;
 
 use oc_hevc_enc::{VideoConfig, VideoEncoder};
+use oc_media::{Color, Frame};
 use oc_mp4::hvcc::HvcC;
 use oc_mp4::{Movie, Track};
 use oc_player::Player;
 
+use crate::grade::Shape;
+use crate::light::Light;
 use crate::mp4_writer::{Mp4Writer, Presented, Sample, TrackInfo};
-use crate::video_edit::{
-    bx, hvc1_entry_from_hvcc, process_frame_upright, scale_rgba, sound_sample_entry, RenderConfig,
-};
+use crate::video_edit::{bx, hvc1_entry, sound_sample_entry, RenderConfig};
 
 /// What the message of an error starts with when the storage is full.
 pub const NO_SPACE: &str = "EXPORT_NO_SPACE";
@@ -53,8 +54,12 @@ pub fn export_video(
     progress(0);
     let movie = mp4(src);
     let file_len = std::fs::metadata(src).map_or(0, |metadata| metadata.len());
+    let smaller = |movie: &&Movie| {
+        let track = movie.video_track();
+        cfg.export_edge > 0 && track.is_some_and(|track| track.width.min(track.height) > cfg.export_edge)
+    };
     let unchanged_pictures = !cfg.look_active() && !cfg.flip_h && !cfg.aspect_active();
-    let copy = movie.as_ref().filter(|_| unchanged_pictures).and_then(|movie| CopyPlan::new(movie, cfg, file_len));
+    let copy = movie.as_ref().filter(|movie| unchanged_pictures && !smaller(movie)).and_then(|movie| CopyPlan::new(movie, cfg, file_len));
     let result = match copy {
         Some(plan) => plan.run(src, out, progress, cancelled),
         None => encode(src, out, movie.as_ref(), file_len, cfg, progress, cancelled),
@@ -491,12 +496,39 @@ fn presented_duration_ns(movie: &Movie, track: &Track) -> i64 {
 
 /// A picture on its way to the encoder.
 struct Picture {
-    yuv: Vec<u8>,
-    width: usize,
-    height: usize,
+    yuv: Yuv,
+    shape: Shape,
+    color: Color,
     /// From the start of the export.
     at_ns: i64,
     duration_ns: i64,
+}
+
+enum Yuv {
+    Eight(Vec<u8>),
+    Ten(Vec<u16>),
+}
+
+/// Memory from picture to picture.
+#[derive(Default)]
+struct Buffers {
+    eight: [Vec<u8>; 2],
+    ten: [Vec<u16>; 2],
+}
+
+impl Buffers {
+    /// The edited picture. `used` is one that is not needed any more.
+    fn edit(&mut self, frame: &Frame, shape: &Shape, cfg: &RenderConfig, used: Option<Yuv>) -> Yuv {
+        if shape.depth() == 8 {
+            let mut out = if let Some(Yuv::Eight(used)) = used { used } else { Vec::new() };
+            shape.apply(frame, cfg, &mut self.eight, &mut out);
+            Yuv::Eight(out)
+        } else {
+            let mut out = if let Some(Yuv::Ten(used)) = used { used } else { Vec::new() };
+            shape.apply(frame, cfg, &mut self.ten, &mut out);
+            Yuv::Ten(out)
+        }
+    }
 }
 
 fn encode(
@@ -525,9 +557,13 @@ fn encode(
         return Err("trim range is empty".to_string());
     }
     let range = Range { start_ns, end_ns, cut: start_ns > 0 || end_ns < duration_ns };
+    // Coding takes most of the time, and each thread of the decoder has pictures.
+    let _ = player.set_threads(oc_media::default_threads().div_ceil(2).min(4));
     if start_ns > 0 {
         player.seek(start_ns).map_err(|error| format!("seek source: {error}"))?;
     }
+    let light = light_of(src, movie).sensible();
+    let peak = light.peak();
     let fps = if (1.0..=960.0).contains(&video.fps) { video.fps } else { 30.0 };
     let audio = match movie {
         _ if cfg.mute => None,
@@ -537,23 +573,27 @@ fn encode(
 
     std::thread::scope(|scope| {
         // Decoding and editing on one side, coding on the other.
-        let (made, pictures) = mpsc::sync_channel::<Result<Picture, String>>(2);
+        let (made, pictures) = mpsc::sync_channel::<Result<Picture, String>>(1);
+        let (give_back, used) = mpsc::channel::<Yuv>();
         scope.spawn(move || {
+            let mut shape: Option<Shape> = None;
+            let mut buffers = Buffers::default();
             loop {
                 let picture = match player.next_video_frame() {
                     Ok(Some(frame)) if frame.pts_ns < start_ns => continue,
                     Ok(Some(frame)) if frame.pts_ns < last_ns => {
-                        let (w, h, rgba) = frame.to_rgba_near_unrotated(0);
-                        let (w, h, rgba) = process_frame_upright(rgba, w, h, frame.rotation, cfg);
-                        let (width, height) = export_size(w, h, cfg.export_edge);
-                        let rgba = if (width, height) == (w, h) { rgba } else { fit(&rgba, w, h, width, height) };
-                        Ok(Picture {
-                            yuv: to_yuv(&rgba, width, height),
-                            width,
-                            height,
-                            at_ns: frame.pts_ns - start_ns,
-                            duration_ns: frame.duration_ns,
-                        })
+                        let shape = shape.get_or_insert_with(|| Shape::new(&frame.frame, frame.rotation, cfg).no_brighter_than(peak));
+                        if shape.fits(&frame.frame, frame.rotation, cfg) {
+                            Ok(Picture {
+                                yuv: buffers.edit(&frame.frame, shape, cfg, used.try_recv().ok()),
+                                shape: shape.clone(),
+                                color: shape.color(),
+                                at_ns: frame.pts_ns - start_ns,
+                                duration_ns: frame.duration_ns,
+                            })
+                        } else {
+                            Err("the size or the colours of the video change".to_string())
+                        }
                     }
                     Ok(_) => break,
                     Err(error) => Err(format!("decode: {error}")),
@@ -566,25 +606,29 @@ fn encode(
             }
         });
 
-        let mut next = match pictures.recv() {
-            Ok(picture) => Some(picture?),
+        let first = match pictures.recv() {
+            Ok(picture) => picture?,
             Err(_) => return Err("no video frames in the trim range".to_string()),
         };
-        let (width, height) = next.as_ref().map(|p| (p.width, p.height)).unwrap_or_default();
+        let (width, height, color) = (first.shape.width, first.shape.height, first.color);
         let config = VideoConfig {
             width,
             height,
             qp: 25,
             keyframe_interval: (fps * 2.0).round().max(1.0) as usize,
             fps,
-            color: Some([1, 1, 1]),
-            bit_depth: 8,
+            color: Some([color.primaries, color.transfer, color.matrix]),
+            full_range: color.full_range,
+            bit_depth: first.shape.depth() as u32,
             threads: 0,
         };
+        let mut next = Some(first);
         let mut rate = Rate::new(movie, &config, (video.width * video.height) as usize);
         let mut encoder = VideoEncoder::new(config).map_err(|error| format!("encode: {error}"))?;
         let sets = encoder.parameter_sets();
-        let entry = hvc1_entry_from_hvcc(&hvcc(&sets)?, width as u16, height as u16);
+        let light = light_after(light, color, cfg.look_active());
+        let boxes = [vec![color_box(color)], light.boxes()].concat();
+        let entry = hvc1_entry(&hvcc(&sets, light.sei())?, width as u16, height as u16, &boxes);
         let mut tracks = vec![TrackInfo {
             handler: *b"vide",
             timescale: TIMESCALE,
@@ -613,9 +657,6 @@ fn encode(
             if cancelled() {
                 return Err(CANCELLED.to_string());
             }
-            if (picture.width, picture.height) != (width, height) {
-                return Err("the size of the video changes".to_string());
-            }
             next = pictures.recv().ok().transpose()?;
             let end = match &next {
                 Some(next) => next.at_ns,
@@ -623,7 +664,14 @@ fn encode(
                 None => span,
             };
             let duration = (ticks(end) - shown).max(1);
-            let frame = encoder.encode(&picture.yuv).map_err(|error| format!("encode: {error}"))?;
+            let frame = match &picture.yuv {
+                Yuv::Eight(yuv) => encoder.encode(yuv),
+                Yuv::Ten(yuv) => encoder.encode_words(yuv),
+            };
+            let frame = frame.map_err(|error| format!("encode: {error}"))?;
+            let at_ns = picture.at_ns;
+            // Fails when there are no more pictures.
+            let _ = give_back.send(picture.yuv);
             if let Some(qp) = rate.after(frame.nal.len()) {
                 encoder.set_qp(qp);
             }
@@ -634,9 +682,9 @@ fn encode(
             shown += duration;
             // Every keyframe is a good place for the other track to catch up.
             if let Some(copier) = copier.as_mut().filter(|_| frame.keyframe || next.is_none()) {
-                copier.until(if next.is_none() { i64::MAX } else { picture.at_ns + TURN_NS }, &mut writer)?;
+                copier.until(if next.is_none() { i64::MAX } else { at_ns + TURN_NS }, &mut writer)?;
             }
-            progress((picture.at_ns as i128 * 990 / span as i128) as u32);
+            progress((at_ns as i128 * 990 / span as i128) as u32);
         }
         writer.finish().map_err(failed("write export"))
     })
@@ -687,7 +735,42 @@ impl Rate {
     }
 }
 
-fn hvcc(sets: &[Vec<u8>; 3]) -> Result<HvcC, String> {
+/// The light that the source says to have.
+fn light_of(src: &str, movie: Option<&Movie>) -> Light {
+    let first = |place: Option<(u64, usize)>| {
+        // A slice is not needed, only what comes before it.
+        let read = |(offset, size): (u64, usize)| oc_mp4::read_at(&mut File::open(src).ok()?, offset, size.min(1 << 16)).ok();
+        place.and_then(read).unwrap_or_default()
+    };
+    if let Some(movie) = movie {
+        let place = movie.video_track().and_then(|track| track.sample_table().first().copied());
+        return Light::of_mp4(movie, &first(place.map(|(offset, size)| (offset, size as usize))));
+    }
+    let matroska = || {
+        let movie = oc_mkv::IndexedMovie::open_file(File::open(src).ok()?).ok()?;
+        let index = movie.track_index(movie.video_track()?.number)?;
+        let place = movie.places().iter().find(|place| place.track == index);
+        Some(Light::of_matroska(&movie.tracks()[index], &first(place.map(|place| (place.offset, place.size)))))
+    };
+    matroska().unwrap_or_default()
+}
+
+/// What is still true of the light after an export. Adjustments change how bright
+/// the brightest pixel is, but not over what the display can show, as nothing
+/// gets brighter than that.
+fn light_after(light: Light, color: Color, look: bool) -> Light {
+    if !matches!(color.transfer, 16 | 18) {
+        return Light::default();
+    }
+    Light { content: light.content.filter(|_| !look), ..light }
+}
+
+fn color_box(color: Color) -> Vec<u8> {
+    let [a, b, c] = [color.primaries, color.transfer, color.matrix];
+    bx(b"colr", &[b'n', b'c', b'l', b'x', 0, a, 0, b, 0, c, (color.full_range as u8) << 7])
+}
+
+fn hvcc(sets: &[Vec<u8>; 3], sei: Option<Vec<u8>>) -> Result<HvcC, String> {
     let sps = oc_hevc::param::Sps::parse_nal(&sets[1]).map_err(|error| format!("SPS: {error}"))?;
     let level = &sps.profile_tier_level;
     let constraints = level.constraint_flags.iter().fold(0u64, |flags, &byte| flags << 8 | byte as u64);
@@ -700,12 +783,18 @@ fn hvcc(sets: &[Vec<u8>; 3]) -> Result<HvcC, String> {
         general_constraint_indicator_flags: constraints << 16,
         general_level_idc: level.level_idc,
         chroma_format: 1,
+        bit_depth_luma_minus8: sps.bit_depth_luma as u8 - 8,
+        bit_depth_chroma_minus8: sps.bit_depth_chroma as u8 - 8,
         // Rows of blocks can be decoded in parallel.
         parallelism_type: 3,
         num_temporal_layers: 1,
         temporal_id_nested: 1,
         length_size_minus_one: 3,
-        arrays: [32, 33, 34].into_iter().zip(sets).map(|(kind, set)| (kind, true, vec![set.clone()])).collect(),
+        arrays: [32, 33, 34, 39]
+            .into_iter()
+            .zip(sets.iter().cloned().chain(sei))
+            .map(|(kind, set)| (kind, kind != 39, vec![set]))
+            .collect(),
         ..HvcC::default()
     })
 }
@@ -719,50 +808,6 @@ pub fn export_size(width: usize, height: usize, edge: u32) -> (usize, usize) {
     scale = scale.min(8192.0 / long as f64);
     let even = |v: usize| ((v as f64 * scale / 2.0).round() as usize * 2).clamp(16, 8192).min((v & !1).max(16));
     (even(width), even(height))
-}
-
-fn fit(rgba: &[u8], w: usize, h: usize, width: usize, height: usize) -> Vec<u8> {
-    // One column or row less is not worth scaling.
-    if width <= w && height <= h && w - width < 2 && h - height < 2 {
-        return rgba.chunks_exact(w * 4).take(height).flat_map(|row| &row[..width * 4]).copied().collect();
-    }
-    scale_rgba(rgba, w, h, width, height)
-}
-
-/// BT.709 in limited range, 4:2:0.
-fn to_yuv(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut out = vec![0u8; width * height * 3 / 2];
-    let (luma, chroma) = out.split_at_mut(width * height);
-    let (cb, cr) = chroma.split_at_mut(width * height / 4);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    let pairs = (height / 2).div_ceil(threads);
-    std::thread::scope(|scope| {
-        let parts = rgba
-            .chunks(pairs * 2 * width * 4)
-            .zip(luma.chunks_mut(pairs * 2 * width))
-            .zip(cb.chunks_mut(pairs * width / 2))
-            .zip(cr.chunks_mut(pairs * width / 2));
-        for (((rgba, luma), cb), cr) in parts {
-            scope.spawn(move || {
-                for (px, y) in rgba.chunks_exact(4).zip(luma) {
-                    let [r, g, b] = [px[0] as i32, px[1] as i32, px[2] as i32];
-                    *y = ((11966 * r + 40254 * g + 4064 * b + (16 << 16) + (1 << 15)) >> 16) as u8;
-                }
-                for ((rows, cb), cr) in
-                    rgba.chunks_exact(width * 8).zip(cb.chunks_exact_mut(width / 2)).zip(cr.chunks_exact_mut(width / 2))
-                {
-                    let (top, bottom) = rows.split_at(width * 4);
-                    for (((a, b), cb), cr) in top.chunks_exact(8).zip(bottom.chunks_exact(8)).zip(cb).zip(cr) {
-                        let sum = |c: usize| a[c] as i32 + a[c + 4] as i32 + b[c] as i32 + b[c + 4] as i32;
-                        let (red, green, blue) = (sum(0), sum(1), sum(2));
-                        *cb = ((-6596 * red - 22189 * green + 28785 * blue + (128 << 18) + (1 << 17)) >> 18) as u8;
-                        *cr = ((28785 * red - 26145 * green - 2640 * blue + (128 << 18) + (1 << 17)) >> 18) as u8;
-                    }
-                }
-            });
-        }
-    });
-    out
 }
 
 #[cfg(test)]
@@ -981,6 +1026,59 @@ mod tests {
         std::fs::remove_file(out).unwrap();
     }
 
+    /// Two times twelve pictures of HEVC with ten bits, the PQ curve and what is
+    /// known of the display and the light.
+    const PQ: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pq.mp4");
+
+    #[test]
+    fn hdr_stays_hdr() {
+        let mut source = Player::open(PQ).unwrap();
+        let first = source.next_video_frame().unwrap().unwrap();
+        let light = light_of(PQ, mp4(PQ).as_ref());
+        assert_eq!((light.peak(), light.content), (Some(1000.0), Some([3, 32, 1, 44])));
+        let look = RenderConfig { filter: 1, export_edge: 72, ..Default::default() };
+        for (name, cfg, size) in [
+            ("hdr-flip", RenderConfig { flip_h: true, ..Default::default() }, (192, 108)),
+            ("hdr-turn", RenderConfig { flip_h: true, quarter_turns: 3, ..Default::default() }, (108, 192)),
+            ("hdr-look", look, (128, 72)),
+        ] {
+            let out = export_of(PQ, name, &cfg);
+            let movie = oc_mp4::open(&out).unwrap();
+            let entry = movie.video_track().unwrap().sample_entry.as_ref().unwrap();
+            let config = entry.hvc_c.as_ref().unwrap();
+            assert_eq!((config.general_profile_idc, config.bit_depth_luma_minus8, config.bit_depth_chroma_minus8), (2, 2, 2));
+            let color = entry.colr.unwrap();
+            assert_eq!((color.primaries, color.transfer, color.matrix, color.full_range), (9, 16, 9, false));
+            let after = light_of(&out, Some(&movie));
+            // The brightest pixel is another one with a filter.
+            assert_eq!(after, Light { content: light.content.filter(|_| !cfg.look_active()), ..light });
+            // Said by the video itself as well.
+            assert_eq!(config.arrays.last().map(|array| array.0), Some(39));
+            let mut player = Player::open(&out).unwrap();
+            let picture = player.next_video_frame().unwrap().unwrap();
+            assert_eq!((picture.width(), picture.height(), picture.bit_depth()), (size.0, size.1, 10));
+            assert_eq!(picture.frame.info.color, first.frame.info.color);
+            if name == "hdr-flip" {
+                let (a, b) = (first.to_planar(), picture.to_planar());
+                let sample = |data: &[u8], i: usize| u16::from_le_bytes([data[2 * i], data[2 * i + 1]]) as f64;
+                let off = |(x, y): (usize, usize)| (sample(&a, y * 192 + 191 - x) - sample(&b, y * 192 + x)).abs();
+                let off = (0..192 * 108).map(|i| off((i % 192, i / 192))).sum::<f64>() / (192.0 * 108.0);
+                assert!(off < 8.0, "{off}");
+            }
+            std::fs::remove_file(out).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_smaller_size_is_never_copied() {
+        let cfg = RenderConfig { export_edge: 60, quarter_turns: 1, ..Default::default() };
+        let out = export("smaller", &cfg);
+        let movie = oc_mp4::open(&out).unwrap();
+        let track = movie.video_track().unwrap();
+        assert_eq!((track.width, track.height, codec(&out)), (60, 80, *b"hvc1"));
+        std::fs::remove_file(out).unwrap();
+    }
+
     #[test]
     fn sizes_are_even_and_limited() {
         assert_eq!(export_size(3840, 2160, 0), (3840, 2160));
@@ -990,24 +1088,6 @@ mod tests {
         assert_eq!(export_size(640, 480, 1080), (640, 480));
         assert_eq!(export_size(12000, 6000, 0), (8192, 4096));
         assert_eq!(export_size(10, 7, 0), (16, 16));
-    }
-
-    #[test]
-    fn colours_survive() {
-        for color in [[255, 255, 255], [0, 0, 0], [200, 30, 60], [20, 180, 90], [40, 60, 220]] {
-            let rgba: Vec<u8> = [color[0], color[1], color[2], 255].repeat(4);
-            let yuv = to_yuv(&rgba, 2, 2);
-            let (y, cb, cr) = (yuv[0] as f64 - 16.0, yuv[4] as f64 - 128.0, yuv[5] as f64 - 128.0);
-            let y = y * 255.0 / 219.0;
-            let back = [
-                y + 1.5748 * cr * 255.0 / 224.0,
-                y - (0.18732 * cb + 0.46812 * cr) * 255.0 / 224.0,
-                y + 1.8556 * cb * 255.0 / 224.0,
-            ];
-            for (a, b) in back.iter().zip(color) {
-                assert!((a - b as f64).abs() < 2.5, "{back:?} {color:?}");
-            }
-        }
     }
 
     #[test]

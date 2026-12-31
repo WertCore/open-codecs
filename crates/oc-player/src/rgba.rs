@@ -142,7 +142,7 @@ pub(crate) fn reduced_dims(frame: &Frame, max_dim: usize) -> (usize, usize) {
 /// least `max_dim` samples along its longer side; `None` if that is not even
 /// half. Samples are averages. Converting only what is left takes much less
 /// time than making a frame smaller afterwards.
-pub(crate) fn reduced(frame: &Frame, max_dim: usize) -> Option<Frame> {
+pub fn reduced(frame: &Frame, max_dim: usize) -> Option<Frame> {
     let info = &frame.info;
     let by = reduce_factor(info, max_dim);
     if by == 0 {
@@ -232,7 +232,7 @@ fn chroma_row(plane: &Option<Plane>, y: usize) -> Samples<'_> {
 /// The matrix coefficients to use, by their number in ITU-T H.273. Without a
 /// usable one it is that of BT.709 for high definition and else of BT.601, as
 /// most video that does not say has it.
-fn matrix_of(info: &FrameInfo) -> u8 {
+pub fn matrix_of(info: &FrameInfo) -> u8 {
     let Color {
         primaries, matrix, ..
     } = info.color;
@@ -244,6 +244,35 @@ fn matrix_of(info: &FrameInfo) -> u8 {
         _ if primaries == 9 => 9,
         _ if long >= 1280 || short > 576 => 1,
         _ => 6,
+    }
+}
+
+/// Weights of red and blue in luma, by [`matrix_of`].
+pub fn luma_weights(matrix: u8) -> [f64; 2] {
+    match matrix {
+        1 => [0.2126, 0.0722],
+        4 => [0.30, 0.11],
+        7 => [0.212, 0.087],
+        9 | 10 => [0.2627, 0.0593],
+        _ => [0.299, 0.114],
+    }
+}
+
+/// What Cb and Cr from -0.5 to 0.5 add to red, green and blue, to each of which
+/// luma is added as it is. With matrix 0 luma is only green.
+pub fn chroma_weights(info: &FrameInfo) -> [[f64; 2]; 3] {
+    let matrix = matrix_of(info);
+    let [red, blue] = luma_weights(matrix);
+    let green = 1.0 - red - blue;
+    match matrix {
+        0 => [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+        // YCgCo.
+        8 => [[-1.0, 1.0], [1.0, 0.0], [-1.0, -1.0]],
+        _ => [
+            [0.0, 2.0 - 2.0 * red],
+            [-blue * (2.0 - 2.0 * blue) / green, -red * (2.0 - 2.0 * red) / green],
+            [2.0 - 2.0 * blue, 0.0],
+        ],
     }
 }
 
@@ -274,29 +303,7 @@ impl Weights {
         } else {
             (16.0 * steps, 219.0 * steps, 224.0 * steps)
         };
-        let matrix = matrix_of(info);
-        // Weights of red and blue in luma.
-        let (red, blue) = match matrix {
-            1 => (0.2126, 0.0722),
-            4 => (0.30, 0.11),
-            7 => (0.212, 0.087),
-            9 | 10 => (0.2627, 0.0593),
-            _ => (0.299, 0.114),
-        };
-        let green = 1.0 - red - blue;
-        let parts = match matrix {
-            0 => [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
-            // YCgCo.
-            8 => [[-1.0, 1.0], [1.0, 0.0], [-1.0, -1.0]],
-            _ => [
-                [0.0, 2.0 - 2.0 * red],
-                [
-                    -blue * (2.0 - 2.0 * blue) / green,
-                    -red * (2.0 - 2.0 * red) / green,
-                ],
-                [2.0 - 2.0 * blue, 0.0],
-            ],
-        };
+        let (matrix, parts) = (matrix_of(info), chroma_weights(info));
         let one = max as f64 * (1u32 << FRACTION) as f64;
         let rgb = matrix == 0;
         let luma_weight = one / luma;

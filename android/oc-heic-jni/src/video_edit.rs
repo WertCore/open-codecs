@@ -147,23 +147,8 @@ impl RenderConfig {
     }
 }
 
-fn clamp01(v: f32) -> f32 {
-    if v < 0.0 {
-        0.0
-    } else if v > 1.0 {
-        1.0
-    } else {
-        v
-    }
-}
-
 fn round_i32(v: f32) -> i32 {
     (v + 0.5).floor() as i32
-}
-
-fn byte_from_unit(v: f32) -> u8 {
-    let q = (v * 255.0 + 0.5).floor() as i32;
-    q.clamp(0, 255) as u8
 }
 
 /// Colour pass over packed RGBA8, mirroring `EditEngine.colorPass` in Kotlin
@@ -202,218 +187,18 @@ fn in_parts(data: &mut [u8], row: usize, work: impl Fn(usize, &mut [u8]) + Sync)
 }
 
 fn color_rows(rgba: &mut [u8], first: usize, width: usize, height: usize, cfg: &RenderConfig) {
-    let a = &cfg.adjustments;
-    let exposure = a[0];
-    let brilliance = a[1];
-    let highlights = a[2];
-    let shadows = a[3];
-    let contrast = a[4];
-    let brightness = a[5];
-    let black_point = a[6];
-    let saturation = a[7];
-    let vibrance = a[8];
-    let warmth = a[9];
-    let tint = a[10];
-    let vignette = a[12];
-
-    let filter = cfg.filter;
-    let filter_amount = if filter == 0 {
-        0.0
-    } else {
-        cfg.filter_intensity.clamp(0.0, 1.0)
-    };
-
-    let exp_scale = 2.0f32.powf(exposure);
-    let bright_delta = brightness * 0.22;
-    let contrast_factor = 1.0 + contrast * 0.7;
-    let warmth_r = 1.0 + warmth * 0.22;
-    let warmth_b = 1.0 - warmth * 0.22;
-    let tint_g = 1.0 - tint * 0.16;
-    let tint_rb = 1.0 + tint * 0.05;
-    let black_level = black_point * 0.22;
-    let black_inv = if black_level > 0.0 {
-        1.0 / (1.0 - black_level)
-    } else {
-        0.0
-    };
-    let black_lift = if black_level < 0.0 { -black_level } else { 0.0 };
-    let sat_factor = 1.0 + saturation;
-    let vig_amount = vignette * 0.65;
-
-    let inv_w = 1.0 / width as f32;
-    let inv_h = 1.0 / height as f32;
-
-    for line in 0..rgba.len() / (width * 4) {
-        let dy = ((first + line) as f32 + 0.5) * inv_h - 0.5;
-        let dy2 = dy * dy;
-        let row = line * width;
-        for x in 0..width {
-            let at = (row + x) * 4;
-            let mut r = rgba[at] as f32 / 255.0;
-            let mut g = rgba[at + 1] as f32 / 255.0;
-            let mut b = rgba[at + 2] as f32 / 255.0;
-
-            if exp_scale != 1.0 || bright_delta != 0.0 {
-                r = clamp01(r * exp_scale + bright_delta);
-                g = clamp01(g * exp_scale + bright_delta);
-                b = clamp01(b * exp_scale + bright_delta);
-            }
-            if brilliance != 0.0 {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                let d = 1.0 - luma;
-                let lift = brilliance * 0.16 * d * d;
-                let cf = 1.0 + brilliance * 0.14;
-                r = clamp01((r + lift - 0.5) * cf + 0.5);
-                g = clamp01((g + lift - 0.5) * cf + 0.5);
-                b = clamp01((b + lift - 0.5) * cf + 0.5);
-            }
-            if highlights != 0.0 {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                let f = 1.0 + highlights * 0.45 * luma * luma;
-                r = clamp01(r * f);
-                g = clamp01(g * f);
-                b = clamp01(b * f);
-            }
-            if shadows != 0.0 {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                let d = 1.0 - luma;
-                let add = shadows * 0.28 * d * d;
-                r = clamp01(r + add);
-                g = clamp01(g + add);
-                b = clamp01(b + add);
-            }
-            if black_level > 0.0 {
-                r = clamp01((r - black_level) * black_inv);
-                g = clamp01((g - black_level) * black_inv);
-                b = clamp01((b - black_level) * black_inv);
-            } else if black_level < 0.0 {
-                let keep = 1.0 - black_lift;
-                r = clamp01(black_lift + r * keep);
-                g = clamp01(black_lift + g * keep);
-                b = clamp01(black_lift + b * keep);
-            }
-            if contrast != 0.0 {
-                r = clamp01((r - 0.5) * contrast_factor + 0.5);
-                g = clamp01((g - 0.5) * contrast_factor + 0.5);
-                b = clamp01((b - 0.5) * contrast_factor + 0.5);
-            }
-            if saturation != 0.0 {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                r = clamp01(luma + (r - luma) * sat_factor);
-                g = clamp01(luma + (g - luma) * sat_factor);
-                b = clamp01(luma + (b - luma) * sat_factor);
-            }
-            if vibrance != 0.0 {
-                let mx = r.max(g).max(b);
-                let mn = r.min(g).min(b);
-                let vf = 1.0 + vibrance * (1.0 - (mx - mn)) * 1.1;
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                r = clamp01(luma + (r - luma) * vf);
-                g = clamp01(luma + (g - luma) * vf);
-                b = clamp01(luma + (b - luma) * vf);
-            }
-            if warmth != 0.0 {
-                r = clamp01(r * warmth_r);
-                b = clamp01(b * warmth_b);
-            }
-            if tint != 0.0 {
-                g = clamp01(g * tint_g);
-                r = clamp01(r * tint_rb);
-                b = clamp01(b * tint_rb);
-            }
-            if filter_amount > 0.0 {
-                let mut fr = r;
-                let mut fg = g;
-                let mut fb = b;
-                match filter {
-                    1 => {
-                        // VIBRANT
-                        let luma = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
-                        fr = clamp01(luma + (fr - luma) * 1.32);
-                        fg = clamp01(luma + (fg - luma) * 1.32);
-                        fb = clamp01(luma + (fb - luma) * 1.32);
-                        fr = clamp01((fr - 0.5) * 1.08 + 0.51);
-                        fg = clamp01((fg - 0.5) * 1.08 + 0.51);
-                        fb = clamp01((fb - 0.5) * 1.08 + 0.51);
-                    }
-                    2 => {
-                        // WARM
-                        fr = clamp01(fr * 1.12 + 0.01);
-                        fg = clamp01(fg * 1.02);
-                        fb = clamp01(fb * 0.88);
-                    }
-                    3 => {
-                        // COOL
-                        fr = clamp01(fr * 0.90);
-                        fg = clamp01(fg * 1.01);
-                        fb = clamp01(fb * 1.12 + 0.01);
-                    }
-                    4 => {
-                        // MONO
-                        let gray = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
-                        let c = clamp01((gray - 0.5) * 1.12 + 0.5);
-                        fr = c;
-                        fg = c;
-                        fb = c;
-                    }
-                    5 => {
-                        // SILVERTONE
-                        let gray = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
-                        let c = clamp01((gray - 0.5) * 1.10 + 0.52);
-                        fr = clamp01(c * 1.08);
-                        fg = c;
-                        fb = clamp01(c * 0.86);
-                    }
-                    6 => {
-                        // NOIR
-                        let gray = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
-                        let c = clamp01((gray - 0.5) * 1.5 + 0.47);
-                        fr = c;
-                        fg = c;
-                        fb = c;
-                    }
-                    7 => {
-                        // DRAMATIC
-                        let luma = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
-                        fr = clamp01(((luma + (fr - luma) * 0.72) - 0.5) * 1.36 + 0.5);
-                        fg = clamp01(((luma + (fg - luma) * 0.72) - 0.5) * 1.36 + 0.5);
-                        fb = clamp01(((luma + (fb - luma) * 0.72) - 0.5) * 1.36 + 0.5);
-                    }
-                    8 => {
-                        // DRAMATIC_WARM
-                        let luma = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
-                        fr = clamp01(((luma + (fr - luma) * 0.8) - 0.5) * 1.32 + 0.5);
-                        fg = clamp01(((luma + (fg - luma) * 0.8) - 0.5) * 1.32 + 0.5);
-                        fb = clamp01(((luma + (fb - luma) * 0.8) - 0.5) * 1.32 + 0.5);
-                        fr = clamp01(fr * 1.10 + 0.01);
-                        fb = clamp01(fb * 0.90);
-                    }
-                    9 => {
-                        // DRAMATIC_COOL
-                        let luma = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
-                        fr = clamp01(((luma + (fr - luma) * 0.8) - 0.5) * 1.32 + 0.5);
-                        fg = clamp01(((luma + (fg - luma) * 0.8) - 0.5) * 1.32 + 0.5);
-                        fb = clamp01(((luma + (fb - luma) * 0.8) - 0.5) * 1.32 + 0.5);
-                        fr = clamp01(fr * 0.90);
-                        fb = clamp01(fb * 1.10 + 0.01);
-                    }
-                    _ => {}
-                }
-                r = clamp01(r + (fr - r) * filter_amount);
-                g = clamp01(g + (fg - g) * filter_amount);
-                b = clamp01(b + (fb - b) * filter_amount);
-            }
-            if vignette != 0.0 {
-                let dx = (x as f32 + 0.5) * inv_w - 0.5;
-                let radial = (dx * dx + dy2) * 2.0;
-                let vf = 1.0 - vig_amount * radial;
-                r = clamp01(r * vf);
-                g = clamp01(g * vf);
-                b = clamp01(b * vf);
-            }
-            rgba[at] = byte_from_unit(r);
-            rgba[at + 1] = byte_from_unit(g);
-            rgba[at + 2] = byte_from_unit(b);
+    let mut planes = vec![0f32; 3 * width];
+    let (red, rest) = planes.split_at_mut(width);
+    let (green, blue) = rest.split_at_mut(width);
+    for (line, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        for (px, ((r, g), b)) in row.chunks_exact(4).zip(red.iter_mut().zip(&mut *green).zip(&mut *blue)) {
+            (*r, *g, *b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+        }
+        crate::grade::look([red, green, blue], first + line, height, cfg, &crate::grade::Tone::SDR);
+        for (px, ((r, g), b)) in row.chunks_exact_mut(4).zip(red.iter().zip(&*green).zip(&*blue)) {
+            px[0] = (r * 255.0 + 0.5) as u8;
+            px[1] = (g * 255.0 + 0.5) as u8;
+            px[2] = (b * 255.0 + 0.5) as u8;
         }
     }
 }
@@ -540,7 +325,7 @@ pub fn flip_rgba_horizontal(src: Vec<u8>, width: usize, height: usize) -> Vec<u8
 }
 
 /// Centre crop dimensions for an aspect ratio, matching `EditEngine.geometryPass`.
-fn crop_dims(width: usize, height: usize, num: u32, den: u32) -> (usize, usize) {
+pub(crate) fn crop_dims(width: usize, height: usize, num: u32, den: u32) -> (usize, usize) {
     if num == 0 || den == 0 || width == 0 || height == 0 {
         return (width, height);
     }
@@ -605,9 +390,9 @@ pub fn apply_geometry_upright(
     if cfg.flip_h {
         buf = flip_rgba_horizontal(buf, w, h);
     }
-    let turns = (cfg.quarter_turns % 4) * 90;
+    let turns = (cfg.quarter_turns % 4) as u16 * 90;
     if turns != 0 {
-        let rotated = rotate_rgba_cw(buf, w, h, turns as u16);
+        let rotated = rotate_rgba_cw(buf, w, h, turns);
         w = rotated.0;
         h = rotated.1;
         buf = rotated.2;
@@ -635,45 +420,6 @@ pub fn process_frame_upright(
     let mut buf = src;
     color_pass_rgba(&mut buf, width, height, cfg);
     apply_geometry_upright(buf, width, height, container_rotation, cfg)
-}
-
-// ---------------------------------------------------------------------
-// Export: scaling, colour conversion, encoder sizing
-
-/// Area-average scale of packed RGBA8 (same floor-partition scheme as
-/// `downscale_rgba` in the JNI crate).
-pub fn scale_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    if sw == dw && sh == dh && src.len() >= sw * sh * 4 {
-        return src.to_vec();
-    }
-    let mut out = vec![0u8; dw * dh * 4];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return out;
-    }
-    for dy in 0..dh {
-        let y0 = (dy * sh / dh).min(sh - 1);
-        let y1 = (((dy + 1) * sh / dh).max(y0 + 1)).min(sh);
-        for dx in 0..dw {
-            let x0 = (dx * sw / dw).min(sw - 1);
-            let x1 = (((dx + 1) * sw / dw).max(x0 + 1)).min(sw);
-            let mut acc = [0u64; 4];
-            for y in y0..y1 {
-                let row = y * sw * 4;
-                for x in x0..x1 {
-                    let at = row + x * 4;
-                    for c in 0..4 {
-                        acc[c] += src[at + c] as u64;
-                    }
-                }
-            }
-            let n = ((x1 - x0) * (y1 - y0)) as u64;
-            let at = (dy * dw + dx) * 4;
-            for c in 0..4 {
-                out[at + c] = ((acc[c] + n / 2) / n) as u8;
-            }
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------
@@ -712,9 +458,10 @@ fn visual_sample_entry(fourcc: &[u8; 4], width: u16, height: u16, children: &[Ve
     bx(fourcc, &p)
 }
 
-pub(crate) fn hvc1_entry_from_hvcc(hvcc: &HvcC, width: u16, height: u16) -> Vec<u8> {
-    let child = bx(b"hvcC", &hvcc.to_bytes());
-    visual_sample_entry(b"hvc1", width, height, &[child], "")
+/// `more` are boxes to come after the configuration.
+pub(crate) fn hvc1_entry(hvcc: &HvcC, width: u16, height: u16, more: &[Vec<u8>]) -> Vec<u8> {
+    let children = [&[bx(b"hvcC", &hvcc.to_bytes())], more].concat();
+    visual_sample_entry(b"hvc1", width, height, &children, "")
 }
 
 /// The entry of a sound track for a new file. The `mp4a` entries of QuickTime

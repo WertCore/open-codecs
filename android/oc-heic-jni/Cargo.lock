@@ -34,6 +34,7 @@ dependencies = [
  "oc-hevc",
  "oc-media",
  "oc-mp4",
+ "oc-ts",
  "oc-vp8",
  "oc-vp9",
  "oc-vvc",
@@ -43,6 +44,7 @@ dependencies = [
 name = "oc-heic-jni"
 version = "0.1.0"
 dependencies = [
+ "oc-bitstream",
  "oc-heif",
  "oc-hevc",
  "oc-hevc-enc",
@@ -122,6 +124,10 @@ dependencies = [
 
 [[package]]
 name = "oc-threads"
+version = "0.1.0"
+
+[[package]]
+name = "oc-ts"
 version = "0.1.0"
 
 [[package]]

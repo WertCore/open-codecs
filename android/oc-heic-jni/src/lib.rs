@@ -41,11 +41,14 @@
 //! applied by `oc-heif`; Kotlin must not apply EXIF rotation again.
 
 pub mod export;
+pub mod grade;
 pub mod gainmap;
 pub mod image;
 mod jni;
+pub mod light;
 pub mod motion;
 pub mod mp4_writer;
+pub mod nal;
 #[cfg(target_os = "android")]
 pub mod native;
 pub mod playback;

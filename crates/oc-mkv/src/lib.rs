@@ -83,6 +83,11 @@ pub struct Track<'a> {
     pub color: [u8; 3],
     /// Whether its `Range` says that samples use all values.
     pub full_range: bool,
+    /// The display that the video was made on, when known: x and y of red, green,
+    /// blue and white, and its highest and lowest light in cd/m2.
+    pub mastering: Option<[f64; 10]>,
+    /// The brightest pixel and the brightest picture on average, in cd/m2.
+    pub content_light: Option<[u16; 2]>,
     /// Audio sampling frequency in Hz (0.0 when absent).
     pub sample_rate: f64,
     pub channels: u32,
@@ -176,6 +181,11 @@ const ID_MATRIX: u32 = 0x55B1;
 const ID_RANGE: u32 = 0x55B9;
 const ID_TRANSFER: u32 = 0x55BA;
 const ID_PRIMARIES: u32 = 0x55BB;
+const ID_MAX_CLL: u32 = 0x55BC;
+const ID_MAX_FALL: u32 = 0x55BD;
+const ID_MASTERING: u32 = 0x55D0;
+/// The first of ten in a row, up to `LuminanceMin`.
+const ID_PRIMARY_R_X: u32 = 0x55D1;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
@@ -999,6 +1009,11 @@ fn parse_colour(data: &[u8], colour: &Elem, track: &mut Track) -> Result<()> {
             ID_TRANSFER => track.color[1] = value,
             ID_MATRIX => track.color[2] = value,
             ID_RANGE => track.full_range = value == 2,
+            ID_MAX_CLL | ID_MAX_FALL => {
+                let light = track.content_light.get_or_insert([0; 2]);
+                light[(e.id - ID_MAX_CLL) as usize] = elem_uint(data, &e).min(65535) as u16;
+            }
+            ID_MASTERING => track.mastering = parse_mastering(data, &e)?,
             _ => {}
         }
         pos = e.end;
@@ -1007,6 +1022,22 @@ fn parse_colour(data: &[u8], colour: &Elem, track: &mut Track) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `None` unless all of it is there.
+fn parse_mastering(data: &[u8], master: &Elem) -> Result<Option<[f64; 10]>> {
+    let mut values = [f64::NAN; 10];
+    let mut pos = skip_crc(data, master.start, master.end)?;
+    while let Some(e) = read_element(data, pos, master.end)? {
+        if let Some(value) = e.id.checked_sub(ID_PRIMARY_R_X).and_then(|i| values.get_mut(i as usize)) {
+            *value = elem_float(data, &e);
+        }
+        pos = e.end;
+        if e.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    Ok(Some(values).filter(|values| values.iter().all(|v| v.is_finite())))
 }
 
 fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
@@ -1020,6 +1051,8 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
         height: 0,
         color: [2; 3],
         full_range: false,
+        mastering: None,
+        content_light: None,
         sample_rate: 0.0,
         channels: 1,
         bit_depth: 0,

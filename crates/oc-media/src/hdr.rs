@@ -274,7 +274,7 @@ impl Hdr {
 }
 
 /// The inverse of the HLG curve (BT.2100, table 5), from 0 to 1.
-fn hlg_to_linear(v: f64) -> f64 {
+pub fn hlg_to_linear(v: f64) -> f64 {
     const A: f64 = 0.178_832_77;
     let b = 1.0 - 4.0 * A;
     let c = 0.5 - A * (4.0 * A).ln();
@@ -282,6 +282,18 @@ fn hlg_to_linear(v: f64) -> f64 {
         v * v / 3.0
     } else {
         (((v - c) / A).exp() + b) / 12.0
+    }
+}
+
+/// The HLG curve, from 0 to 1.
+pub fn linear_to_hlg(v: f64) -> f64 {
+    const A: f64 = 0.178_832_77;
+    let b = 1.0 - 4.0 * A;
+    let c = 0.5 - A * (4.0 * A).ln();
+    if v <= 1.0 / 12.0 {
+        (3.0 * v).sqrt()
+    } else {
+        A * (12.0 * v - b).ln() + c
     }
 }
 
@@ -294,13 +306,14 @@ const PQ: [f64; 5] = [
 ];
 
 /// The PQ curve (BT.2100, table 4): light in cd/mÃ‚Â² of a value from 0 to 1.
-fn pq_to_light(v: f64) -> f64 {
+pub fn pq_to_light(v: f64) -> f64 {
     let [m1, m2, c1, c2, c3] = PQ;
     let v = v.powf(1.0 / m2);
     10_000.0 * ((v - c1).max(0.0) / (c2 - c3 * v)).powf(1.0 / m1)
 }
 
-fn light_to_pq(light: f64) -> f64 {
+/// The inverse of [`pq_to_light`].
+pub fn light_to_pq(light: f64) -> f64 {
     let [m1, m2, c1, c2, c3] = PQ;
     let v = (light / 10_000.0).powf(m1);
     ((c1 + c2 * v) / (1.0 + c3 * v)).powf(m2)
@@ -337,6 +350,7 @@ mod tests {
         assert!((pq_to_light(light_to_pq(203.0)) - 203.0).abs() < 1e-6);
         assert!((hlg_to_linear(0.5) - 1.0 / 12.0).abs() < 1e-9);
         assert!((hlg_to_linear(1.0) - 1.0).abs() < 1e-6);
+        assert!((0..=100).all(|v| (linear_to_hlg(hlg_to_linear(v as f64 / 100.0)) - v as f64 / 100.0).abs() < 1e-6));
         // White of SDR is at 75 % of HLG on a screen of 1000 cd/mÃ‚Â² (BT.2408).
         assert!((PEAK * hlg_to_linear(0.75).powf(1.2) - 203.0).abs() < 1.0);
     }

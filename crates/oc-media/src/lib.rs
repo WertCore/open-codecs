@@ -185,6 +185,13 @@ impl Plane {
             .samples(self.component)
             .range(start..start + self.width)
     }
+
+    /// All samples from the first one on, and how far it is from row to row, to
+    /// read them in another order.
+    pub fn samples(&self) -> (Samples<'_>, usize) {
+        let samples = self.buffer.samples(self.component);
+        (samples.range(self.start.min(samples.len())..samples.len()), self.stride)
+    }
 }
 
 impl std::fmt::Debug for Plane {

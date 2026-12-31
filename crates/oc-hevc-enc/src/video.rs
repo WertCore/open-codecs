@@ -40,8 +40,10 @@ pub struct VideoConfig {
     pub keyframe_interval: usize,
     /// Pictures per second, for the level; it changes nothing else.
     pub fps: f64,
-    /// Primaries, transfer and matrix as in H.273, in limited range.
+    /// Primaries, transfer and matrix as in H.273.
     pub color: Option<[u8; 3]>,
+    /// Whether samples use all values; only said along with a colour.
+    pub full_range: bool,
     /// 8 for the Main profile, or 10 for Main 10.
     pub bit_depth: u32,
     /// 0 for one per core, up to eight.
@@ -510,7 +512,7 @@ impl VideoEncoder {
             w.flag(false); // overscan_info_present_flag
             w.flag(true); // video_signal_type_present_flag
             w.u(5, 3); // video_format: unspecified
-            w.flag(false); // video_full_range_flag
+            w.flag(self.config.full_range); // video_full_range_flag
             w.flag(true); // colour_description_present_flag
             for code in color {
                 w.u(code as u32, 8);
@@ -2004,6 +2006,7 @@ mod tests {
             keyframe_interval: 5,
             fps: 30.0,
             color: Some([1, 1, 1]),
+            full_range: false,
             bit_depth,
             threads,
         };
@@ -2103,7 +2106,7 @@ mod tests {
         let (w, h) = (256, 128);
         let mut state = 5u32;
         let mut encoder = VideoEncoder::new(VideoConfig {
-            width: w, height: h, qp: 1, keyframe_interval: 3, fps: 30.0, color: None, bit_depth: 8, threads: 0,
+            width: w, height: h, qp: 1, keyframe_interval: 3, fps: 30.0, color: None, full_range: false, bit_depth: 8, threads: 0,
         })
         .unwrap();
         let mut decoder = oc_hevc::Decoder::new();
@@ -2154,7 +2157,7 @@ mod tests {
     #[test]
     fn sizes_and_quantisers_are_checked() {
         let config = |width, height, qp| VideoConfig {
-            width, height, qp, keyframe_interval: 30, fps: 30.0, color: None, bit_depth: 8, threads: 1,
+            width, height, qp, keyframe_interval: 30, fps: 30.0, color: None, full_range: false, bit_depth: 8, threads: 1,
         };
         assert!(VideoEncoder::new(config(17, 32, 20)).is_err());
         assert!(VideoEncoder::new(config(8, 32, 20)).is_err());

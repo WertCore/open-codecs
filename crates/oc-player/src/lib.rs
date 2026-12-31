@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use oc_media::{default_threads, Chroma, Codec, Decoder, Frame};
 
-pub use rgba::to_rgba;
+pub use rgba::{chroma_weights, luma_weights, matrix_of, reduced, to_rgba};
 
 pub use container::{AudioCodecKind, AudioPlan, AudioSample, Container, Opened, VideoPlan, VideoSample};
 
