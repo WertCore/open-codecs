@@ -8,10 +8,6 @@ pub fn is_webp(data: &[u8]) -> bool {
     data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP"
 }
 
-fn u24le(d: &[u8]) -> usize {
-    d[0] as usize | (d[1] as usize) << 8 | (d[2] as usize) << 16
-}
-
 struct Chunks<'a> {
     data: &'a [u8],
     pos: usize,
@@ -69,8 +65,6 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         if frame.len() < 16 {
             return Err("webp: truncated ANMF".into());
         }
-        let fw = u24le(&frame[6..9]) + 1;
-        let fh = u24le(&frame[9..12]) + 1;
         let mut sub = Chunks { data: frame, pos: 16 };
         let mut frame_vp8 = None;
         let mut frame_vp8l = None;
@@ -83,17 +77,14 @@ pub fn decode(data: &[u8]) -> Result<Image> {
                 _ => {}
             }
         }
-        let mut img = if let Some(l) = frame_vp8l {
-            decode_vp8l(l)?
+        // The frame header repeats the size that the picture itself has.
+        return if let Some(l) = frame_vp8l {
+            decode_vp8l(l)
         } else if let Some(v) = frame_vp8 {
-            decode_vp8(v, frame_alph)?
+            decode_vp8(v, frame_alph)
         } else {
-            return Err("webp: ANMF without frame data".into());
+            Err("webp: ANMF without frame data".into())
         };
-        if img.width != fw || img.height != fh {
-            img = crop(&img, fw, fh);
-        }
-        return Ok(img);
     }
     if let Some(l) = vp8l {
         return decode_vp8l(l);
@@ -105,16 +96,6 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         return Err("webp: animation without frames".into());
     }
     Err("webp: no image data".into())
-}
-
-fn crop(img: &Image, w: usize, h: usize) -> Image {
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..h.min(img.height) {
-        let n = w.min(img.width) * 4;
-        rgba[y * w * 4..y * w * 4 + n]
-            .copy_from_slice(&img.rgba[y * img.width * 4..y * img.width * 4 + n]);
-    }
-    Image { width: w, height: h, rgba, has_alpha: img.has_alpha }
 }
 
 fn decode_vp8(data: &[u8], alph: Option<&[u8]>) -> Result<Image> {
@@ -258,7 +239,7 @@ struct Huff {
 impl Huff {
     /// A tree that consumes no bits (single symbol, simple code).
     fn single(symbol: u16) -> Self {
-        Huff { counts: [0; 16], symbols: vec![symbol], fast: vec![0; 1 << FAST_BITS], max_len: 0 }
+        Huff { counts: [0; 16], symbols: vec![symbol], fast: Vec::new(), max_len: 0 }
     }
 
     fn from_lengths(lengths: &[u8]) -> Result<Self> {
@@ -288,7 +269,10 @@ impl Huff {
                 offsets[l as usize] += 1;
             }
         }
-        let mut h = Huff { counts, symbols, fast: vec![0; 1 << FAST_BITS], max_len: 15 };
+        // A file can have thousands of trees; small ones have small tables.
+        let longest = (1..16).rev().find(|&l| counts[l] > 0).unwrap_or(1) as u32;
+        let fast_bits = longest.min(FAST_BITS);
+        let mut h = Huff { counts, symbols, fast: vec![0; 1 << fast_bits], max_len: 15 };
         // Canonical codes are assigned in order of length then symbol,
         // MSB-first; the bitstream is read LSB-first, so the code is
         // reversed for the fast table (indexed by the low bits of the
@@ -299,7 +283,7 @@ impl Huff {
             let n = h.counts[len as usize] as u32;
             for _ in 0..n {
                 let rev = reverse_bits(code, len) as usize;
-                if len <= FAST_BITS {
+                if len <= fast_bits {
                     // LSB-first stream: the next `len` bits form `rev` in
                     // the low bits of the lookahead, so fill every slot
                     // whose low `len` bits equal `rev`.
@@ -326,7 +310,7 @@ impl Huff {
         if br.bits < FAST_BITS {
             br.fill(FAST_BITS);
         }
-        let peek = (br.buf & ((1u64 << FAST_BITS) - 1)) as usize;
+        let peek = br.buf as usize & (self.fast.len() - 1);
         let entry = self.fast[peek];
         if entry != 0 {
             let len = entry >> 16;
@@ -670,7 +654,7 @@ enum Transform {
     Predictor { bits: u32, bw: usize, modes: Vec<u8> },
     Color { bits: u32, bw: usize, blocks: Vec<[u8; 3]> },
     SubtractGreen,
-    ColorIndex { bits: u32, packed_w: usize, palette: Vec<u32> },
+    ColorIndex { bits: u32, packed_w: usize, full_w: usize, palette: Vec<u32> },
 }
 
 fn decode_vp8l_stream(data: &[u8], w: usize, h: usize) -> Result<Vec<u32>> {
@@ -678,8 +662,12 @@ fn decode_vp8l_stream(data: &[u8], w: usize, h: usize) -> Result<Vec<u32>> {
     let mut transforms: Vec<Transform> = Vec::new();
     let mut cur_w = w;
     let cur_h = h;
+    let mut seen = [false; 4];
     while br.read(1) != 0 {
         let kind = br.read(2);
+        if std::mem::replace(&mut seen[kind as usize], true) {
+            return Err("vp8l: a transform is there twice".into());
+        }
         match kind {
             0 => {
                 let bits = br.read(3) + 2;
@@ -729,7 +717,7 @@ fn decode_vp8l_stream(data: &[u8], w: usize, h: usize) -> Result<Vec<u32>> {
                     0
                 };
                 let packed_w = div_round_up(cur_w, 1 << bits);
-                transforms.push(Transform::ColorIndex { bits, packed_w, palette });
+                transforms.push(Transform::ColorIndex { bits, packed_w, full_w: cur_w, palette });
                 cur_w = packed_w;
             }
             _ => unreachable!(),
@@ -790,8 +778,9 @@ fn decode_vp8l_stream(data: &[u8], w: usize, h: usize) -> Result<Vec<u32>> {
                     *p = (*p & 0xff00_ff00) | (r << 16) | b;
                 }
             }
-            Transform::ColorIndex { bits, packed_w, palette } => {
-                let new_w = out_w * (1 << bits);
+            Transform::ColorIndex { bits, packed_w, full_w, palette } => {
+                // The last pixel of a packed row may hold more than there are.
+                let new_w = *full_w;
                 let unpacked = unpack_color_index(&pixels, *packed_w, out_h, *bits, palette, new_w);
                 pixels = unpacked;
                 out_w = new_w;
@@ -956,5 +945,74 @@ fn predict(pixels: &[u32], w: usize, x: usize, y: usize, mode: u8) -> u32 {
         12 => clamp_add_sub_full(l, t, tl),
         13 => clamp_add_sub_half(avg2(l, t), tl),
         _ => 0xff00_0000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Bits(Vec<bool>);
+
+    impl Bits {
+        fn put(&mut self, value: u32, bits: u32) -> &mut Self {
+            self.0.extend((0..bits).map(|bit| value >> bit & 1 == 1));
+            self
+        }
+
+        /// Prefix codes with one symbol each: green, red, blue, alpha, distance.
+        fn one_colour(&mut self, [green, red, blue, alpha]: [u32; 4]) -> &mut Self {
+            for symbol in [green, red, blue, alpha, 0] {
+                self.put(1, 1).put(0, 1).put(1, 1).put(symbol, 8);
+            }
+            self
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            self.0.chunks(8).map(|b| b.iter().rev().fold(0, |v, &bit| v << 1 | bit as u8)).collect()
+        }
+    }
+
+    fn file(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+        out.extend(kind);
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    /// Stripes of two colours, with eight pixels in each coded one.
+    fn stripes(width: u32, height: u32) -> Vec<u8> {
+        let mut bits = Bits::default();
+        bits.put(0x2f, 8).put(width - 1, 14).put(height - 1, 14).put(0, 4);
+        // A palette of two; the second entry is the difference to the first.
+        bits.put(1, 1).put(3, 2).put(1, 8).put(0, 1).one_colour([20, 10, 30, 255]);
+        bits.put(0, 1).put(0, 1).put(0, 1).one_colour([0b1010_1010, 0, 0, 0]);
+        bits.bytes()
+    }
+
+    #[test]
+    fn palettes_work_for_all_widths() {
+        for width in [1, 8, 13, 16, 17] {
+            let image = decode(&file(b"VP8L", &stripes(width, 3))).unwrap();
+            assert_eq!((image.width, image.height), (width as usize, 3));
+            for x in 0..width as usize {
+                let want = if x % 2 == 0 { [10, 20, 30, 255] } else { [20, 40, 60, 254] };
+                assert_eq!(image.pixel(x, 2), want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_has_the_size_of_its_picture() {
+        let picture = file(b"VP8L", &stripes(13, 3))[12..].to_vec();
+        // The header says 16 million x 16 million.
+        let mut frame = vec![0; 6];
+        frame.extend([0xFF; 6]);
+        frame.extend([0; 4]);
+        frame.extend(&picture);
+        let image = decode(&file(b"ANMF", &frame)).unwrap();
+        assert_eq!((image.width, image.height), (13, 3));
     }
 }

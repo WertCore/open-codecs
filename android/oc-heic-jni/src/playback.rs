@@ -67,7 +67,7 @@ pub const INFO_HEADER_SIZE: usize = 77;
 /// 0 without sound, 1 with sound, 2 with sound that cannot be decoded.
 const HAS_AUDIO: usize = 22;
 /// The videos in motion photos take a few seconds.
-const MAX_PART: i64 = 256 << 20;
+const MAX_PART: i64 = 128 << 20;
 pub const VIDEO_HEADER_SIZE: usize = 36;
 pub const AUDIO_HEADER_SIZE: usize = 19;
 

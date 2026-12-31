@@ -84,6 +84,7 @@ dependencies = [
 name = "oc-image"
 version = "0.1.0"
 dependencies = [
+ "oc-media",
  "oc-vp8",
 ]
 

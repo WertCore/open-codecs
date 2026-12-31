@@ -52,9 +52,10 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     let top_down = height < 0;
     let width = width.unsigned_abs() as usize;
     let height = height.unsigned_abs() as usize;
-    if width == 0 || height == 0 || width > 65536 || height > 65536 || width * height > crate::MAX_PIXELS {
+    if width == 0 || height == 0 || width > 65536 || height > 65536 {
         return Err("bmp: invalid dimensions".into());
     }
+    crate::area(width, height)?;
     let mut masks_off = 14 + 40;
     let (mut rmask, mut gmask, mut bmask, mut amask) = (0u32, 0u32, 0u32, 0u32);
     if compression == 3 {
@@ -88,8 +89,8 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             1usize << bpp
         };
         let palette_entry_size = if dib >= 40 { 4usize } else { 3 };
-        palette = Vec::with_capacity(count);
-        for i in 0..count {
+        // A pixel cannot name more than that.
+        for i in 0..count.min(256) {
             let at = pal_off + i * palette_entry_size;
             if at + 3 > data.len() {
                 break;

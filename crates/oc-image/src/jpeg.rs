@@ -340,7 +340,7 @@ pub fn decode_at_most(data: &[u8], max_pixels: usize) -> Result<Image> {
 /// is at least about `max_dim` (up to an eighth less), or at the full size for
 /// 0. [`image_size`] has the original size.
 pub fn decode_near(data: &[u8], max_dim: usize) -> Result<Image> {
-    decode_limited(data, max_dim, crate::MAX_PIXELS)
+    decode_limited(data, max_dim, oc_media::MAX_PICTURE_PIXELS)
 }
 
 fn decode_limited(data: &[u8], max_dim: usize, max_pixels: usize) -> Result<Image> {
@@ -495,7 +495,7 @@ fn read_frame(segment: &[u8], progressive: bool, max_dim: usize, max_pixels: usi
         return Err(format!("jpeg: unsupported precision {precision}").into());
     }
     let (width, height) = frame_size(segment)?;
-    if width * height > max_pixels.min(crate::MAX_PIXELS) {
+    if width * height > max_pixels.min(oc_media::MAX_PICTURE_PIXELS) {
         return Err("jpeg: picture is too large".into());
     }
     let count = segment[5] as usize;

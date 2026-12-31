@@ -25,6 +25,11 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The pixels of a picture of this size, or an error if there are too many.
+fn area(width: usize, height: usize) -> Result<usize> {
+    oc_media::picture_area(width, height).ok_or_else(|| "the picture is too large".into())
+}
+
 impl From<String> for Error {
     fn from(value: String) -> Self {
         Error(value)
@@ -37,8 +42,6 @@ impl From<&str> for Error {
     }
 }
 
-/// The largest picture that is decoded, in pixels.
-pub(crate) const MAX_PIXELS: usize = 1 << 28;
 /// Profiles have a few KB, or some hundred for printers.
 const MAX_PROFILE: usize = 4 << 20;
 

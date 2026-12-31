@@ -201,6 +201,10 @@ impl Selection {
         if begin >= end || samples[begin..end].iter().any(|s| s.offset.saturating_add(s.size as u64) > file_len) {
             return None;
         }
+        // Samples that share their bytes would make a file of any length.
+        if samples[begin..end].iter().map(|s| s.size as u64).sum::<u64>() > file_len {
+            return None;
+        }
         samples.truncate(end);
         samples.drain(..begin);
         let base = samples[0].at;

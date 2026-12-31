@@ -12,6 +12,16 @@ pub mod hdr;
 
 use std::sync::Arc;
 
+/// The largest picture that the image formats decode, in pixels. The largest
+/// photos of phones have 200 million.
+pub const MAX_PICTURE_PIXELS: usize = 1 << 28;
+
+/// The pixels of a picture whose size a file claims, or `None` if there are more
+/// than [`MAX_PICTURE_PIXELS`]. To be asked before memory is taken for it.
+pub fn picture_area(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height).filter(|&area| area <= MAX_PICTURE_PIXELS)
+}
+
 /// Chroma sampling of decoded frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chroma {

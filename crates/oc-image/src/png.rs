@@ -108,9 +108,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         6 => 4,
         _ => unreachable!(),
     };
-    if width.checked_mul(height).map_or(true, |pixels| pixels > crate::MAX_PIXELS) {
-        return Err("png: picture is too large".into());
-    }
+    crate::area(width, height)?;
     // One byte for the filter comes before each row. More data than that has no
     // meaning, and may be endless.
     let rows = |w: usize, h: usize| if w == 0 { 0 } else { h * (1 + (w * channels * depth as usize).div_ceil(8)) };

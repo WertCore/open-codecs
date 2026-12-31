@@ -63,9 +63,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     if width == 0 || height == 0 {
         return Err("gif: zero dimensions".into());
     }
-    if width * height > crate::MAX_PIXELS {
-        return Err("gif: picture is too large".into());
-    }
+    let area = crate::area(width, height)?;
     let packed = r.u8()?;
     let _bg = r.u8()?;
     let _aspect = r.u8()?;
@@ -75,7 +73,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         global = r.bytes(n * 3)?.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     }
     let mut transparent: Option<u8> = None;
-    let mut canvas = vec![[0u8, 0, 0, 0u8]; width * height];
+    let mut canvas = vec![[0u8, 0, 0, 0u8]; area];
     loop {
         let intro = r.u8()?;
         match intro {
@@ -108,7 +106,8 @@ pub fn decode(data: &[u8]) -> Result<Image> {
                     return Err("gif: invalid LZW code size".into());
                 }
                 let lzw = r.sub_blocks()?;
-                let indices = lzw_decode(&lzw, min_code, fw * fh)?;
+                // It can be larger than the canvas, which shows a part of it.
+                let indices = lzw_decode(&lzw, min_code, crate::area(fw, fh)?)?;
                 if palette.is_empty() {
                     return Err("gif: frame has no colour table".into());
                 }
@@ -130,15 +129,15 @@ pub fn decode(data: &[u8]) -> Result<Image> {
                         *row = i;
                     }
                 }
-                for (sy, &gy) in rows.iter().enumerate() {
-                    for x in 0..fw {
-                        let idx = indices[sy * fw + x];
+                // Pixels that are missing at the end stay as the canvas is.
+                for (line, &gy) in indices.chunks(fw.max(1)).zip(&rows) {
+                    for (x, &idx) in line.iter().enumerate() {
                         let dx = left + x;
                         let dy = top + gy;
                         if dx >= width || dy >= height {
                             continue;
                         }
-                        if Some(idx as u8) == transparent {
+                        if Some(idx) == transparent {
                             continue;
                         }
                         if let Some(rgb) = palette.get(idx as usize) {
@@ -177,10 +176,10 @@ fn lzw_decode(data: &[u8], min_code: usize, expected: usize) -> Result<Vec<u8>> 
     let mut code_size = min_code + 1;
     let mut bit_pos = 0usize;
     let total_bits = data.len() * 8;
-    let mut out = Vec::with_capacity(expected.min(1 << 24));
+    let mut out = Vec::new();
     let mut prev: Option<usize> = None;
     loop {
-        if bit_pos + code_size > total_bits {
+        if bit_pos + code_size > total_bits || out.len() == expected {
             break;
         }
         let mut code = 0usize;
@@ -232,6 +231,52 @@ fn lzw_decode(data: &[u8], min_code: usize, expected: usize) -> Result<Vec<u8>> 
         }
         prev = Some(code);
     }
-    out.resize(expected, 0);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A canvas of 4 x 2 with a frame of the given size and LZW data: codes of
+    /// three bits for the colours 0 to 3, a clear code (4) and an end code (5).
+    fn file(width: u16, height: u16, codes: &[u8]) -> Vec<u8> {
+        let mut out = b"GIF89a\x04\0\x02\0\x81\0\0".to_vec();
+        out.extend([1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]);
+        out.extend([0x2c, 0, 0, 0, 0]);
+        out.extend(width.to_le_bytes());
+        out.extend(height.to_le_bytes());
+        out.extend([0, 2]);
+        // A clear code before each keeps the codes at three bits.
+        let bits: Vec<bool> =
+            codes.iter().flat_map(|&code| [4, code]).flat_map(|code| (0..3).map(move |b| code >> b & 1 == 1)).collect();
+        let data: Vec<u8> = bits.chunks(8).map(|b| b.iter().rev().fold(0, |v, &bit| v << 1 | bit as u8)).collect();
+        out.push(data.len() as u8);
+        out.extend(data);
+        out.extend([0, 0x3b]);
+        out
+    }
+
+    #[test]
+    fn a_frame_can_differ_from_the_canvas() {
+        let image = decode(&file(4, 2, &[0, 1, 2, 3, 3, 2, 1, 0, 5])).unwrap();
+        assert_eq!((image.pixel(1, 0), image.pixel(0, 1), image.has_alpha), ([2, 2, 2, 255], [4, 4, 4, 255], false));
+        // Wider and higher than the canvas: what is outside is not shown.
+        let image = decode(&file(5, 3, &[0, 1, 2, 3, 3, 2, 1, 0, 0, 0, 5])).unwrap();
+        assert_eq!((image.width, image.height, image.pixel(0, 1)), (4, 2, [3, 3, 3, 255]));
+        // Data that ends early leaves the rest of the canvas as it is.
+        let image = decode(&file(4, 2, &[1, 1, 5])).unwrap();
+        assert_eq!((image.pixel(1, 0), image.pixel(2, 0)), ([2, 2, 2, 255], [0; 4]));
+    }
+
+    #[test]
+    fn a_huge_frame_in_a_small_file_is_refused() {
+        assert!(decode(&file(65535, 65535, &[0, 1, 5])).is_err());
+        let mut canvas = file(4, 2, &[0, 5]);
+        canvas[6..10].fill(0xFF);
+        assert!(decode(&canvas).is_err());
+        // One that is large, but possible, takes only what its data has.
+        let image = decode(&file(16384, 16384, &[2, 5])).unwrap();
+        assert_eq!((image.width, image.pixel(0, 0)), (4, [3, 3, 3, 255]));
+    }
 }

@@ -910,6 +910,10 @@ fn frame_size(
     } else {
         (seq.max_frame_width, seq.max_frame_height)
     };
+    // Before memory is taken for it. The largest level has 35 million.
+    if fw as u64 * fh as u64 > 1 << 28 {
+        return Err(Error::Invalid("picture is too large"));
+    }
     *upscaled_width = fw;
     *frame_height = fh;
 

@@ -855,6 +855,10 @@ impl Sps {
         }
         sps.width = r.ue()?;
         sps.height = r.ue()?;
+        // Before memory is taken for it. The largest level has 35 million.
+        if sps.width as u64 * sps.height as u64 > 1 << 28 {
+            return Err(Error::InvalidParameterSet("picture is too large"));
+        }
         if r.flag()? {
             let l = r.ue()?;
             let rr = r.ue()?;

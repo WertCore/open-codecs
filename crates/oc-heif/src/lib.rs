@@ -18,6 +18,7 @@ use std::sync::mpsc;
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
 use oc_media::hdr::{self, GainInfo, GainMap, Hdr, HDR_MAX};
+use oc_media::picture_area;
 
 #[cfg(feature = "av1")]
 mod av1;
@@ -56,8 +57,9 @@ impl From<String> for Error {
     }
 }
 
-/// Largest picture that a grid can make, in pixels.
-const MAX_GRID_PIXELS: usize = 1 << 28;
+
+/// Pixels in all frames of a sequence together, which need three bytes each.
+const MAX_SEQUENCE_PIXELS: usize = 1 << 30;
 
 /// Threads for a number of independent parts of a picture.
 fn threads_for(parts: usize) -> usize {
@@ -179,7 +181,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         Ok(image) => Ok(image),
         Err(error) => {
             if is_sequence(Cursor::new(data)) {
-                let mut frames = decode_sequence(data)?;
+                let mut frames = decode_frames(data, 1)?;
                 if frames.is_empty() {
                     err("HEIF sequence has no frames")
                 } else {
@@ -302,14 +304,20 @@ pub fn sequence_tracks(data: &[u8]) -> Result<Vec<SequenceTrackInfo>> {
 
 /// Decode every frame of the first visual track of a HEIF image sequence.
 pub fn decode_sequence(data: &[u8]) -> Result<Vec<Image>> {
+    decode_frames(data, usize::MAX)
+}
+
+/// The first `count` frames of [`decode_sequence`].
+fn decode_frames(data: &[u8], count: usize) -> Result<Vec<Image>> {
     let seq = sequence::parse(data)?;
     let track = visual_track(&seq)
         .ok_or_else(|| Error("HEIF sequence has no image track".into()))?;
     if track.samples.is_empty() {
         return err("HEIF sequence track has no samples");
     }
-    let mut frames = Vec::with_capacity(track.samples.len());
-    for &(offset, size, desc_index) in &track.samples {
+    let mut frames: Vec<Image> = Vec::new();
+    let mut pixels = 0;
+    for &(offset, size, desc_index) in track.samples.iter().take(count) {
         let start = usize::try_from(offset).map_err(|_| Error("sequence offset is too large".into()))?;
         let len = size as usize;
         let end = start
@@ -324,7 +332,12 @@ pub fn decode_sequence(data: &[u8]) -> Result<Vec<Image>> {
             track.entries.get(desc_index as usize - 1)
         }
         .ok_or_else(|| Error("sequence sample references a missing sample entry".into()))?;
-        frames.push(decode_sequence_sample(&data[start..end], track, entry)?);
+        let frame = decode_sequence_sample(&data[start..end], track, entry)?;
+        pixels += frame.width * frame.height;
+        if pixels > MAX_SEQUENCE_PIXELS {
+            return err("HEIF sequence is too long to be decoded as a whole");
+        }
+        frames.push(frame);
     }
     Ok(frames)
 }
@@ -1392,11 +1405,18 @@ impl<'a> File<'a> {
                         tiles.len()
                     ));
                 }
-                let mut decoded = Vec::with_capacity(rows * cols);
+                let mut decoded = Vec::new();
                 for &tile_id in tiles.iter().take(rows * cols) {
                     let tile = self.item(tile_id)?;
                     let tile_props = self.item_props(tile.id);
-                    decoded.push(self.decode_alpha_item(tile, &tile_props, depth + 1)?);
+                    let tile = self.decode_alpha_item(tile, &tile_props, depth + 1)?;
+                    if decoded.is_empty() {
+                        check_tiles((out_w, out_h), (tile.0, tile.1), rows, cols)?;
+                    }
+                    if decoded.first().is_some_and(|first: &(usize, usize, Vec<u8>)| (first.0, first.1) != (tile.0, tile.1)) {
+                        return err("alpha grid tiles have different sizes");
+                    }
+                    decoded.push(tile);
                 }
                 let plane = stitch_alpha_grid(out_w, out_h, rows * cols, cols, &decoded)?;
                 Ok((out_w, out_h, plane))
@@ -1433,6 +1453,9 @@ impl<'a> File<'a> {
             if end > self.data.len() {
                 return err("HEIF item extent extends past the file");
             }
+            if out.len() + length > self.data.len() {
+                return err("HEIF item is larger than the file");
+            }
             out.extend_from_slice(&self.data[start..end]);
         }
         Ok(out)
@@ -1449,7 +1472,12 @@ impl<'a> File<'a> {
         };
         let payload = self.item_payload(item)?;
         let raw = match &props.cmp_c {
-            Some(cmp) => decompress_entities(&payload, cmp)?,
+            Some(cmp) => {
+                // Samples have up to 32 bits, and rows and tiles can be padded.
+                let area = picture_area(w, h).ok_or_else(|| Error("unci image is too large".into()))?;
+                let limit = area.saturating_mul(cfg.comps.len()).saturating_mul(4).saturating_add(1 << 24);
+                decompress_entities(&payload, cmp, limit.min(1 << 31))?
+            }
             None => payload,
         };
         let types = unci_component_types(cfg, props, cfg.comps.len());
@@ -1491,6 +1519,7 @@ impl<'a> File<'a> {
         };
         let first = decode_tile(*tiles.first().ok_or_else(|| Error::from("HEIF grid has no tiles"))?)?;
         let (tile_w, tile_h) = (first.width, first.height);
+        check_tiles((out_w, out_h), (tile_w, tile_h), rows, cols)?;
         let mut rgb = vec![0u8; out_w * out_h * 3];
         let mut gain = first.gain.is_some().then(|| vec![0u8; out_w * out_h]);
         let mut place = |index: usize, tile: &Image| {
@@ -1706,10 +1735,20 @@ fn grid_layout(data: &[u8]) -> Result<(usize, usize, usize, usize)> {
     if w == 0 || h == 0 {
         return err("HEIF grid has no pixels");
     }
-    if w.checked_mul(h).map_or(true, |pixels| pixels > MAX_GRID_PIXELS) {
+    if picture_area(w, h).is_none() {
         return err("HEIF grid is too large");
     }
     Ok((w, h, rows, cols))
+}
+
+/// Whether the last column and row of a grid with tiles of this size are at least
+/// partly inside of the picture (ISO/IEC 23008-12, 6.6.2.3). If not, the tiles
+/// can be much larger than the picture that they are for.
+fn check_tiles(out: (usize, usize), tile: (usize, usize), rows: usize, cols: usize) -> Result<()> {
+    if tile.0 * (cols - 1) >= out.0 || tile.1 * (rows - 1) >= out.1 {
+        return err("HEIF grid has tiles outside of its picture");
+    }
+    Ok(())
 }
 
 fn grid_dimensions(data: &[u8]) -> Result<(usize, usize)> {
@@ -1924,6 +1963,23 @@ fn read_unci_sample(
     Ok(v)
 }
 
+/// Whether the data has all samples of a picture of this size, before memory is
+/// taken for them. Padding would only add to it.
+fn check_unci_size(cfg: &UncConfig, types: &[u16], raw: &[u8], w: usize, h: usize) -> Result<()> {
+    if picture_area(w, h).is_none() {
+        return err("unci image is too large");
+    }
+    let bits = cfg.comps.iter().enumerate().fold(0usize, |sum, (c, comp)| {
+        let (sx, sy) = comp_subsampling(cfg, types, c);
+        let samples = w.div_ceil(sx) * h.div_ceil(sy);
+        sum.saturating_add(samples.saturating_mul(comp.bit_depth as usize))
+    });
+    if bits > raw.len().saturating_mul(8) {
+        return err("unci data ends unexpectedly");
+    }
+    Ok(())
+}
+
 /// Block-packed uncompressed layouts (`uncC.block_size > 0`, ISO/IEC 23001-17).
 ///
 /// Two forms exist: component interleave packs one component sample into each
@@ -1957,6 +2013,7 @@ fn decode_unci_blocks(
     }
     let (cols, rows, tw, th) = unci_tile_grid(cfg, w, h, raw.len())?;
     let subs = |c: usize| comp_subsampling(cfg, types, c);
+    check_unci_size(cfg, types, raw, w, h)?;
     let mut planes: Vec<UncPlane> = cfg
         .comps
         .iter()
@@ -2158,6 +2215,7 @@ fn decode_unci_layout(
     let (cols, rows, tw, th) = unci_tile_grid(cfg, w, h, raw.len())?;
     let little_endian = cfg.flags & 0x80 != 0;
     let subs = |c: usize| comp_subsampling(cfg, types, c);
+    check_unci_size(cfg, types, raw, w, h)?;
     let mut planes: Vec<UncPlane> = cfg
         .comps
         .iter()
@@ -2539,15 +2597,17 @@ fn unci_planes_to_image(
 /// Decompresses generically compressed item data entity by entity
 /// (whole-image, per-tile and per-row entities are all just a sequence
 /// of self-terminating streams in layout order).
-fn decompress_entities(raw: &[u8], cmp: &CmpConfig) -> Result<Vec<u8>> {
+/// More than `limit` bytes are an error.
+fn decompress_entities(raw: &[u8], cmp: &CmpConfig, limit: usize) -> Result<Vec<u8>> {
     let ct = &cmp.comp_type;
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < raw.len() {
+        let left = limit - out.len();
         let (data, used) = match ct {
-            b"zlib" => inflate_zlib(&raw[pos..])?,
-            b"defl" => inflate_raw(&raw[pos..])?,
-            b"brot" => brotli::decompress(&raw[pos..])?,
+            b"zlib" => inflate_zlib(&raw[pos..], left)?,
+            b"defl" => inflate_raw(&raw[pos..], left)?,
+            b"brot" => brotli::decompress_at_most(&raw[pos..], left)?,
             other => {
                 return err(format!(
                     "unsupported unci compression type '{}'",
@@ -2564,11 +2624,14 @@ fn decompress_entities(raw: &[u8], cmp: &CmpConfig) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn inflate_zlib(data: &[u8]) -> Result<(Vec<u8>, usize)> {
+/// The message for data that expands to more than its picture can have.
+const TOO_LONG: &str = "compressed data is too long for its picture";
+
+fn inflate_zlib(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
     if data.len() < 2 {
         return err("truncated zlib stream");
     }
-    let (out, used) = inflate_raw(&data[2..])?;
+    let (out, used) = inflate_raw(&data[2..], limit)?;
     // 2-byte zlib header + 4-byte Adler-32 trailer.
     Ok((out, used + 2 + 4))
 }
@@ -2576,7 +2639,7 @@ fn inflate_zlib(data: &[u8]) -> Result<(Vec<u8>, usize)> {
 /// RFC 1951 inflate; returns (output, input bytes consumed, without
 /// any wrapper).  Used for zlib (after the 2-byte header) and raw
 /// deflate generic-compressed entities.
-fn inflate_raw(data: &[u8]) -> Result<(Vec<u8>, usize)> {
+fn inflate_raw(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
     struct Bits<'a> {
         data: &'a [u8],
         pos: usize,
@@ -2752,6 +2815,9 @@ fn inflate_raw(data: &[u8]) -> Result<(Vec<u8>, usize)> {
                 };
                 loop {
                     let sym = lit.decode(&mut br)?;
+                    if out.len() > limit {
+                        return err(TOO_LONG);
+                    }
                     match sym {
                         0..=255 => out.push(sym as u8),
                         256 => break,
@@ -2782,6 +2848,9 @@ fn inflate_raw(data: &[u8]) -> Result<(Vec<u8>, usize)> {
         if bfinal == 1 {
             break;
         }
+    }
+    if out.len() > limit {
+        return err(TOO_LONG);
     }
     Ok((out, br.pos.div_ceil(8)))
 }
@@ -4271,5 +4340,42 @@ mod tests {
         }
         // A damaged file can have samples above its depth.
         assert_eq!((gray(8, 256), gray(10, 1024)), (255, 255));
+    }
+
+    #[test]
+    fn memory_is_limited_by_what_the_file_has() {
+        // Tiles that are far larger than the picture of the grid.
+        assert!(check_tiles((4032, 3024), (512, 512), 6, 8).is_ok());
+        assert!(check_tiles((4032, 3024), (512, 512), 6, 9).is_err());
+        assert!(check_tiles((64, 64), (4096, 4096), 256, 256).is_err());
+
+        // An item that repeats the bytes of the file.
+        let data = vec![0u8; 1000];
+        let mut file = nested_grid_file(&data, 1);
+        let mut item = test_item(9, b"hvc1");
+        item.extents = vec![Extent { offset: 0, length: 500 }; 2];
+        assert_eq!(file.item_payload(&item).unwrap().len(), 1000);
+        item.extents = vec![Extent { offset: 0, length: 1000 }; 60_000];
+        assert!(file.item_payload(&item).is_err());
+        file.items.clear();
+
+        // Uncompressed images need their samples in the file.
+        let cfg = block_cfg(vec![UncComp { bit_depth: 8, format: 0, align_size: 0 }; 3], 1, 0, 0, 0);
+        for (w, h) in [(16384, 16384), (1 << 20, 1 << 20), (usize::MAX, 2)] {
+            assert!(decode_unci_layout(&cfg, &[4, 5, 6], &[0; 100], w, h).is_err());
+        }
+
+        // Stored and copied bytes both count.
+        let stored = [1, 5, 0, 0xFA, 0xFF, 1, 2, 3, 4, 5];
+        assert_eq!(inflate_raw(&stored, 5).unwrap(), (vec![1, 2, 3, 4, 5], 10));
+        assert!(inflate_raw(&stored, 4).is_err());
+        // "a", and 258 copies of it.
+        let copies = [0x4B, 0x1C, 0x05, 0x00];
+        let (out, _) = inflate_raw(&copies, 1000).unwrap();
+        assert!(out.len() > 250 && inflate_raw(&copies, 200).is_err());
+        let brotli = [0x0b, 0x02, 0x80, b'h', b'e', b'l', b'l', b'o', 0x03];
+        assert_eq!(brotli::decompress(&brotli).unwrap().0, b"hello");
+        assert!(brotli::decompress_at_most(&brotli, 5).is_ok());
+        assert!(brotli::decompress_at_most(&brotli, 4).is_err());
     }
 }
