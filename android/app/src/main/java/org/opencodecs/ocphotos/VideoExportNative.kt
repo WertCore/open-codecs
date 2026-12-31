@@ -9,7 +9,7 @@ import java.nio.ByteOrder
 /**
  * State the video editor hands to the native preview/export pipeline.
  * Everything that changes the pixels, the timeline or the audio output lives
- * here; [encode] turns it into the shared 96-byte big-endian config consumed
+ * here; [encode] turns it into the shared 100-byte big-endian config consumed
  * by the Rust `video_edit::RenderConfig::parse` (both `PlaybackNative.nativeSetRender`
  * and `VideoExportNative.start` read the same layout).
  */
@@ -23,6 +23,8 @@ data class VideoEditConfig(
     val adjustments: Map<Adjustment, Float> = emptyMap(),
     val trimStartNs: Long = 0L,
     val trimEndNs: Long = 0L,
+    /** Of the saved sound, from 0 to 1. */
+    val volume: Float = 1f,
 ) {
     /** True when colour or geometry work needs a full re-encode on export. */
     val hasLook: Boolean
@@ -32,12 +34,16 @@ data class VideoEditConfig(
     val hasGeometry: Boolean
         get() = ((quarterTurns % 4) + 4) % 4 != 0 || flipHorizontal || aspect != CropAspect.ORIGINAL
 
+    /** True when a saved video has another volume, or no sound. */
+    val hasVolume: Boolean
+        get() = mute || volume < 0.995f
+
     /** True when an export has to code the pictures again. */
     val codesAgain: Boolean
         get() = hasLook || flipHorizontal || aspect != CropAspect.ORIGINAL
 
     /**
-     * Builds the shared 96-byte big-endian render/export config.  [maxDim]
+     * Builds the shared 100-byte big-endian render/export config.  [maxDim]
      * limits the preview, [exportEdge] the short side of an export that codes
      * the pictures again; 0 keeps the size.
      */
@@ -76,12 +82,13 @@ data class VideoEditConfig(
         buffer.putInt(76, exportEdge.coerceAtLeast(0))
         buffer.putLong(80, trimStartNs.coerceAtLeast(0L))
         buffer.putLong(88, trimEndNs.coerceAtLeast(0L))
+        buffer.putFloat(96, volume.coerceIn(0f, 1f))
         return bytes
     }
 
     companion object {
         /** Matches `video_edit::CONFIG_LEN` on the Rust side. */
-        const val CONFIG_LEN = 96
+        const val CONFIG_LEN = 100
     }
 }
 
@@ -89,7 +96,7 @@ data class VideoEditConfig(
  * Bridge to the pure-Rust video export (`android/oc-heic-jni/src/export.rs`),
  * which runs on its own thread.  A video that is only trimmed, turned or muted
  * keeps its coded samples; others are coded again as HEVC in the size of the
- * source.  Sound is copied in both cases.
+ * source.  Sound is copied in both cases, unless its volume changes.
  */
 class VideoExportNative {
 
@@ -117,6 +124,9 @@ class VideoExportNative {
 
         /** And when the sound is in too many parts (`export::SOUND_PARTS`). */
         const val SOUND_PARTS = "EXPORT_SOUND_PARTS"
+
+        /** And when the volume of its sound cannot change (`sound::SOUND_VOLUME`). */
+        const val SOUND_VOLUME = "EXPORT_SOUND_VOLUME"
 
         val libraryLoaded: Boolean get() = HeicNative.libraryLoaded
     }

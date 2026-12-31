@@ -48,11 +48,11 @@ import kotlin.math.roundToInt
  *    range, white bracket handles, white playhead), play/pause button
  *    and trim range / position readout;
  *  - bottom: a glass tool pill — Video (trim), Audio Mix (mute +
- *    preview volume), Adjust (13 sliders), Filters (10 presets) and
+ *    volume), Adjust (13 sliders), Filters (10 presets) and
  *    Crop (Rotate / Flip / Aspect, no straighten for video).
  *
  * Every preview change is sent to the native player as the shared
- * 96-byte render config ([VideoEditConfig.encode]) and Done hands the
+ * 100-byte render config ([VideoEditConfig.encode]) and Done hands the
  * final config to [VideoExportNative].  The exported file is published to
  * `Movies/OpenCodecs` by [MediaSaver].
  */
@@ -166,7 +166,7 @@ class VideoEditor(
         if (exporting) cancelExport() else leave()
     }
 
-    private fun isChanged(): Boolean = config.hasLook || config.hasGeometry || config.mute || volume <= 0.001f ||
+    private fun isChanged(): Boolean = config.hasLook || config.hasGeometry || config.copy(volume = volume).hasVolume ||
         (ready && (strip.trimStartNs > 0L || strip.trimEndNs < durationNs))
 
     /** Asks first when there is something to lose. */
@@ -925,7 +925,7 @@ class VideoEditor(
         host.addView(content)
     }
 
-    // ---- Audio Mix: mute toggle + preview volume slider ----
+    // ---- Audio Mix: mute toggle + volume slider ----
 
     private fun buildAudioControls(parent: LinearLayout) {
         val muteRow = LinearLayout(activity).apply {
@@ -1473,17 +1473,12 @@ class VideoEditor(
         val trimStart = strip.trimStartNs
         val trimEnd = strip.trimEndNs.coerceAtLeast(trimStart)
         val untouchedTrim = trimStart <= 0L && trimEnd >= durationNs
-        val effectiveMute = config.mute || volume <= 0.001f
-        val unchanged = !config.hasLook && !config.hasGeometry && untouchedTrim && !effectiveMute
+        val payload = config.copy(volume = volume, trimStartNs = trimStart, trimEndNs = trimEnd)
+        val unchanged = !config.hasLook && !config.hasGeometry && untouchedTrim && !payload.hasVolume
         if (unchanged) {
             closeInternal(null)
             return
         }
-        val payload = config.copy(
-            mute = effectiveMute,
-            trimStartNs = trimStart,
-            trimEndNs = trimEnd,
-        )
         // The file is written once here and copied into the library.
         val share = (trimEnd - trimStart).toDouble() / durationNs.coerceAtLeast(1)
         val needed = (item.sizeBytes * share).toLong()
@@ -1608,6 +1603,7 @@ class VideoEditor(
             when {
                 message?.startsWith(VideoExportNative.NO_SPACE) == true -> R.string.video_export_no_space
                 message?.startsWith(VideoExportNative.SOUND_PARTS) == true -> R.string.video_export_sound_parts
+                message?.startsWith(VideoExportNative.SOUND_VOLUME) == true -> R.string.video_export_sound_volume
                 else -> R.string.video_export_failed
             },
         )

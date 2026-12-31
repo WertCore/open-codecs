@@ -1088,10 +1088,16 @@ impl Player {
             video.shown = None;
             video.seek(&mut self.container, target)?;
         }
-        if let Some(audio) = self.audio.as_mut() {
-            audio.seek(target)?;
+        self.seek_audio(target)
+    }
+
+    /// Like [`Player::seek`], for the audio alone. The next video frame stays the
+    /// same.
+    pub fn seek_audio(&mut self, pts_ns: i64) -> Result<()> {
+        match self.audio.as_mut() {
+            Some(audio) => audio.seek(pts_ns.max(0)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Presentation time of the next video frame, when known without decoding.

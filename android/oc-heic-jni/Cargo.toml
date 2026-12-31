@@ -37,3 +37,5 @@ oc-bitstream = { path = "../../crates/oc-bitstream" }
 oc-avc = { path = "../../crates/oc-avc" }
 oc-hevc = { path = "../../crates/oc-hevc" }
 oc-hevc-enc = { path = "../../crates/oc-hevc-enc" }
+oc-aac = { path = "../../crates/oc-aac" }
+oc-aac-enc = { path = "../../crates/oc-aac-enc" }

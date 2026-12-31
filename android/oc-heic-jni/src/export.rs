@@ -5,7 +5,7 @@
 //! later one is needed for. What was cut away must not be in the new file, also
 //! not hidden behind an edit list, as the user may have cut it for that reason.
 //! Everything else is decoded, edited and coded again in the size of the source,
-//! on several threads. Either way the memory that this takes does not depend on
+//! on several threads. What becomes of the sound is in [`crate::sound`]. Either way the memory that this takes does not depend on
 //! the length of the video.
 
 use std::fs::File;
@@ -21,6 +21,7 @@ use oc_player::Player;
 use crate::grade::Shape;
 use crate::light::Light;
 use crate::mp4_writer::{Mp4Writer, Presented, Sample, TrackInfo};
+use crate::sound::{self, Coder, Packets, Part, Sound, SOUND_VOLUME};
 use crate::trim::{self, splice, Edit, Spliced};
 use crate::video_edit::{bx, hvc1_entry, sound_sample_entry, RenderConfig};
 
@@ -46,7 +47,7 @@ struct Work<'a> {
     cancelled: &'a dyn Fn() -> bool,
 }
 
-fn failed(what: &str) -> impl Fn(io::Error) -> String + '_ {
+pub fn failed(what: &str) -> impl Fn(io::Error) -> String + '_ {
     move |error| match error.raw_os_error() {
         // ENOSPC and EDQUOT, the same on all systems that this runs on.
         Some(28) | Some(122) => format!("{NO_SPACE}: {error}"),
@@ -73,7 +74,10 @@ pub fn export_video(
     let work = Work { src, progress, cancelled };
     let movie = mp4(src);
     let file_len = std::fs::metadata(src).map_or(0, |metadata| metadata.len());
-    if !cfg.mute && too_many_parts(src, movie.as_ref()) {
+    if !cfg.silent() && cfg.volume_active() && sound::can_code(src) == Some(false) {
+        return Err(format!("{SOUND_VOLUME}: the sound is not decoded here"));
+    }
+    if !cfg.silent() && !cfg.volume_active() && too_many_parts(src, movie.as_ref()) {
         return Err(format!("{SOUND_PARTS}: more than {MAX_SAMPLES}"));
     }
     let smaller = |movie: &&Movie| {
@@ -86,7 +90,7 @@ pub fn export_video(
         _ if cancelled() => return Err(CANCELLED.to_string()),
         Some(plan) => {
             let checks = plan.checks.clone();
-            let done = plan.run(src, out, progress, cancelled);
+            let done = plan.run(&work, out, movie.as_ref().ok_or(CANCELLED)?, file_len, cfg);
             // Streams can do more than is thought of here.
             if done.is_ok() && !same_pictures(&work, out, &checks) && !cancelled() {
                 encode(&work, out, movie.as_ref(), file_len, cfg)
@@ -239,9 +243,9 @@ struct Range {
 
 /// The samples of a track that are in a part of the video, and when they are
 /// presented.
-struct Selection {
+pub struct Selection {
     samples: Vec<Source>,
-    presented: Presented,
+    pub presented: Presented,
     timescale: u32,
     /// Start of what is presented in the source, which can be a bit after the
     /// start of the range.
@@ -287,21 +291,30 @@ impl Shown {
     }
 }
 
+/// What a track is, for cutting it.
+enum Kind<'a> {
+    /// With its file.
+    Video(&'a Work<'a>, &'a SampleEntry),
+    Sound(Packets<'a>),
+}
+
 impl Selection {
-    /// Nothing that is outside of `range` or that the source hides is selected,
-    /// but for one packet of sound that a decoder needs to start. `None` when
-    /// that is not possible.
+    /// Nothing that is outside of `range` or that the source hides is selected.
+    /// `None` when that is not possible.
     fn new(work: &Work, movie: &Movie, track: &Track, range: Range, file_len: u64) -> Option<Selection> {
         let shown = Shown::of(movie, track)?;
-        let video = track.sample_entry.as_ref().filter(|_| &track.handler == b"vide").map(|entry| (work, entry));
-        Selection::of(samples_of(track).ok()?, track.timescale, video, shown, range, file_len)
+        let entry = track.sample_entry.as_ref()?;
+        let kind = match &track.handler {
+            b"vide" => Kind::Video(work, entry),
+            _ => Kind::Sound(packets_of(work.src, entry, track.timescale)),
+        };
+        Selection::of(samples_of(track).ok()?, track.timescale, kind, shown, range, file_len)
     }
 
     fn of(
         Samples { list: mut samples, raw }: Samples,
         timescale: u32,
-        // The file and the sample entry of a video.
-        video: Option<(&Work, &SampleEntry)>,
+        kind: Kind,
         track: Shown,
         range: Range,
         file_len: u64,
@@ -321,7 +334,9 @@ impl Selection {
         let picture = samples.iter().map(|s| s.sample.duration as i64).max().unwrap_or(0);
         let mut entry = None;
         let mut exact = Vec::new();
-        let (begin, end) = if let Some((work, own)) = video {
+        // Of sound that does not start with a packet.
+        let mut late = 0;
+        let (begin, end) = if let Kind::Video(work, own) = kind {
             if !range.cut && samples.iter().all(|s| (from..to).contains(&s.shown())) {
                 (0, samples.len())
             } else {
@@ -355,10 +370,19 @@ impl Selection {
             to = to.min(samples.last().map_or(to, |s| s.at + s.sample.duration as i64 * s.sample.count as i64));
             (0, samples.len())
         } else {
-            let begin = samples.iter().rposition(|s| s.at <= from).unwrap_or(0).saturating_sub(1);
-            // The last packet is mostly longer than the sound in it.
-            let inside = |s: &Source| s.at < to && (!range.cut || s.at + s.sample.duration as i64 <= to);
-            (begin, samples.iter().rposition(inside)? + 1)
+            let Kind::Sound(packets) = kind else { return None };
+            let last = samples.last()?;
+            let (all, packet) = (last.at + last.sample.duration as i64, samples[0].sample.duration as i64);
+            // An encoder begins with some packets that are hidden, and the last one is
+            // mostly longer than the sound in it. More than that was cut away.
+            let clean = [
+                from > 0 && (range.cut && from > track.first || from > 3 * packet),
+                to < all && (range.cut || all - to > 2 * packet),
+            ];
+            samples = packets.choose(samples, Part { from, to, clean })?;
+            late = (samples.first()?.at - from).max(0);
+            from += late;
+            (0, samples.len())
         };
         let own = |s: &&Source| !matches!(s.edit.as_deref(), Some(Edit::Made(_)));
         if begin >= end || !samples[begin..end].iter().filter(own).all(whole) {
@@ -376,7 +400,7 @@ impl Selection {
         Some(Selection {
             samples,
             presented: Presented {
-                delay_ns: (track.delay_ns - range.start_ns).max(0),
+                delay_ns: (track.delay_ns - range.start_ns).max(0) + ns(late),
                 start: from - base,
                 duration_ns: ns(to - from),
             },
@@ -525,16 +549,20 @@ fn clean_cut(samples: &[Source], from: i64, to: i64, tolerance: i64) -> Option<C
 }
 
 /// Copies the samples of a track that come before a time.
-struct Copier {
+pub struct Copier {
     file: File,
-    selection: Selection,
+    pub selection: Selection,
     next: usize,
-    track: usize,
+    pub track: usize,
 }
 
 impl Copier {
-    fn until(&mut self, ns: i64, writer: &mut Mp4Writer) -> Result<u64, String> {
-        let mut bytes = 0;
+    fn new(src: &str, selection: Selection) -> Result<Copier, String> {
+        let file = File::open(src).map_err(|error| format!("open source: {error}"))?;
+        Ok(Copier { file, selection, next: 0, track: 0 })
+    }
+
+    pub fn until(&mut self, ns: i64, writer: &mut Mp4Writer) -> Result<(), String> {
         while self.next < self.selection.samples.len() && self.selection.time_ns(self.next) < ns {
             let source = &self.selection.samples[self.next];
             let data = match source.edit.as_deref() {
@@ -549,13 +577,12 @@ impl Copier {
                 }
             };
             writer.sample(self.track, source.sample, &data).map_err(failed("write export"))?;
-            bytes += data.len() as u64;
             self.next += 1;
         }
-        Ok(bytes)
+        Ok(())
     }
 
-    fn done(&self) -> bool {
+    pub fn done(&self) -> bool {
         self.next == self.selection.samples.len()
     }
 }
@@ -563,8 +590,45 @@ impl Copier {
 struct CopyPlan {
     checks: Vec<Check>,
     video: Selection,
-    audio: Option<Selection>,
-    tracks: Vec<TrackInfo>,
+    range: Range,
+    track: TrackInfo,
+}
+
+/// The sound of a part of a video: copied, or coded again where it has to change or
+/// MP4 has no such sound. `None` for silence.
+fn sound_of(work: &Work, movie: Option<&Movie>, range: Range, file_len: u64, cfg: &RenderConfig) -> Result<Option<(Sound, TrackInfo)>, String> {
+    if cfg.silent() {
+        return Ok(None);
+    }
+    if !cfg.volume_active() {
+        let copy = match movie {
+            Some(movie) => audio_track(work, movie, range, file_len),
+            None => matroska_audio(work.src, range, file_len),
+        };
+        if let Some((selection, info)) = copy {
+            return Ok(Some((Sound::Copy(Copier::new(work.src, selection)?), info)));
+        }
+    }
+    let coder = Coder::new(work.src, range.start_ns, range.end_ns, cfg.volume);
+    Ok(coder.and_then(|coder| Some((coder.info()?, coder))).map(|(info, coder)| (Sound::Code(Box::new(coder)), info)))
+}
+
+/// How sound of an MP4 file can be cut.
+fn packets_of<'a>(src: &'a str, entry: &SampleEntry, timescale: u32) -> Packets<'a> {
+    match &entry.fourcc {
+        b"alac" | b"fLaC" => Packets::Whole,
+        b"mp4a" => entry.audio_specific_config().map_or(Packets::Lapped, |config| aac(src, config, timescale)),
+        _ => Packets::Lapped,
+    }
+}
+
+fn aac<'a>(src: &'a str, configuration: &[u8], timescale: u32) -> Packets<'a> {
+    // An extension says whether there are higher tones as in HE-AAC (14496-3, 1.6.5).
+    let more = matches!(configuration.get(2..5), Some([0x56, 0xE5, flags]) if flags & 0x80 != 0);
+    match oc_aac::parse_audio_specific_config(configuration) {
+        Ok(config) if !more && config.sample_rate == timescale => Packets::Aac(src, config),
+        _ => Packets::Lapped,
+    }
 }
 
 fn audio_track(work: &Work, movie: &Movie, range: Range, file_len: u64) -> Option<(Selection, TrackInfo)> {
@@ -603,6 +667,10 @@ fn too_many_parts(src: &str, movie: Option<&Movie>) -> bool {
 /// Whether an exported video has the sound of its source. `false` as well for a
 /// video without sound.
 pub fn keeps_sound(src: &str) -> bool {
+    can_be_copied(src) || sound::can_code(src) == Some(true)
+}
+
+fn can_be_copied(src: &str) -> bool {
     let range = Range { start_ns: 0, end_ns: i64::MAX / 2, cut: false };
     match mp4(src) {
         Some(movie) => {
@@ -622,11 +690,11 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Option<(Selection, 
     let rate = Some(track.sample_rate as u32).filter(|rate| (8000..=192_000).contains(rate))?;
     let channels = track.channels as u16;
     let private = track.codec_private;
-    let (sample_entry, timescale) = match track.codec_id.as_str() {
-        "A_AAC" => (mpeg_sound_entry(0x40, private, channels, rate), rate),
-        "A_MPEG/L3" => (mpeg_sound_entry(0x6B, &[], channels, rate), rate),
+    let (sample_entry, timescale, packets) = match track.codec_id.as_str() {
+        "A_AAC" => (mpeg_sound_entry(0x40, private, channels, rate), rate, aac(src, private, rate)),
+        "A_MPEG/L3" => (mpeg_sound_entry(0x6B, &[], channels, rate), rate, Packets::Lapped),
         // Its times are always in this unit.
-        "A_OPUS" => (opus_entry(private, channels)?, 48_000),
+        "A_OPUS" => (opus_entry(private, channels)?, 48_000, Packets::Lapped),
         _ => return None,
     };
     let ticks = |ns: i64| (ns as i128 * timescale as i128 / 1_000_000_000) as i64;
@@ -655,7 +723,7 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Option<(Selection, 
     }
     let shown = Shown { delay_ns: 0, first: ticks(track.codec_delay_ns.min(1_000_000_000) as i64), length_ns: None };
     let info = TrackInfo { handler: *b"soun", timescale, sample_entry, width: 0, height: 0, rotation: 0 };
-    Some((Selection::of(Samples { list: samples, raw: false }, timescale, None, shown, range, file_len)?, info))
+    Some((Selection::of(Samples { list: samples, raw: false }, timescale, Kind::Sound(packets), shown, range, file_len)?, info))
 }
 
 fn sound_entry(kind: &[u8; 4], channels: u16, rate: u32, configuration: &[u8]) -> Vec<u8> {
@@ -670,7 +738,7 @@ fn sound_entry(kind: &[u8; 4], channels: u16, rate: u32, configuration: &[u8]) -
 }
 
 /// `mp4a` with the descriptors of ISO/IEC 14496-1.
-fn mpeg_sound_entry(object_type: u8, config: &[u8], channels: u16, rate: u32) -> Vec<u8> {
+pub fn mpeg_sound_entry(object_type: u8, config: &[u8], channels: u16, rate: u32) -> Vec<u8> {
     fn descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
         let size = payload.len() as u32;
         let mut out = vec![tag, 0x80 | (size >> 21) as u8, 0x80 | (size >> 14) as u8];
@@ -713,52 +781,44 @@ impl CopyPlan {
         // The sound follows the pictures if those start a bit later or end earlier.
         let end_ns = video.start_ns + video.presented.delay_ns + video.presented.duration_ns;
         let range = Range { start_ns: video.start_ns, end_ns, cut };
-        let mut tracks = vec![TrackInfo {
+        let track = TrackInfo {
             handler: *b"vide",
             timescale: track.timescale,
             sample_entry: video.entry.take().unwrap_or_else(|| entry.raw.clone()),
             width: size(track.width)?,
             height: size(track.height)?,
             rotation: (track.rotation + 90 * cfg.quarter_turns as u16) % 360,
-        }];
-        let audio = if cfg.mute { None } else { audio_track(work, movie, range, file_len) };
-        let audio = audio.map(|(selection, info)| {
-            tracks.push(info);
-            selection
-        });
-        Some(CopyPlan { checks: std::mem::take(&mut video.checks), video, audio, tracks })
+        };
+        Some(CopyPlan { checks: std::mem::take(&mut video.checks), video, range, track })
     }
 
-    fn run(
-        self,
-        src: &str,
-        out: &str,
-        progress: &dyn Fn(u32),
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+    fn run(self, work: &Work, out: &str, movie: &Movie, file_len: u64, cfg: &RenderConfig) -> Result<(), String> {
+        let mut tracks = vec![self.track];
+        let mut sound = sound_of(work, Some(movie), self.range, file_len, cfg)?.map(|(sound, info)| {
+            tracks.push(info);
+            sound
+        });
         let mut writer = File::create(out)
-            .and_then(|file| Mp4Writer::new(file, self.tracks))
+            .and_then(|file| Mp4Writer::new(file, tracks))
             .map_err(failed("create export"))?;
-        let mut copiers = Vec::new();
-        let mut total = 0;
-        for (track, selection) in [Some(self.video), self.audio].into_iter().flatten().enumerate() {
-            writer.present(track, selection.presented);
-            total += selection.samples.iter().map(|sample| sample.size as u64).sum::<u64>();
-            let file = File::open(src).map_err(|error| format!("open source: {error}"))?;
-            copiers.push(Copier { file, selection, next: 0, track });
+        let length = self.video.presented.duration_ns.max(1);
+        writer.present(0, self.video.presented);
+        let mut video = Copier::new(work.src, self.video)?;
+        if let Some(sound) = &mut sound {
+            sound.begin(1, &mut writer);
         }
-        let mut copied = 0;
         // Samples before the first that is shown have times below zero.
-        let mut until = copiers.iter().map(|copier| copier.selection.time_ns(0)).min().unwrap_or(0);
-        while copiers.iter().any(|copier| !copier.done()) {
-            if cancelled() {
+        let mut until = video.selection.time_ns(0).min(0);
+        while !video.done() || sound.as_ref().is_some_and(|sound| !sound.done()) {
+            if (work.cancelled)() {
                 return Err(CANCELLED.to_string());
             }
-            until += TURN_NS;
-            for copier in &mut copiers {
-                copied += copier.until(until, &mut writer)?;
+            until = until.saturating_add(TURN_NS);
+            video.until(until, &mut writer)?;
+            if let Some(sound) = &mut sound {
+                sound.until(until, &mut writer)?;
             }
-            progress((copied * 990 / total.max(1)) as u32);
+            (work.progress)((until.clamp(0, length) as i128 * 990 / length as i128) as u32);
         }
         writer.finish().map_err(failed("write export"))
     }
@@ -844,11 +904,7 @@ fn encode(
     let light = light_of(src, movie).sensible();
     let peak = light.peak();
     let fps = if (1.0..=960.0).contains(&video.fps) { video.fps } else { 30.0 };
-    let audio = match movie {
-        _ if cfg.mute => None,
-        Some(movie) => audio_track(work, movie, range, file_len),
-        None => matroska_audio(src, range, file_len),
-    };
+    let sound = sound_of(work, movie, range, file_len, cfg)?;
 
     std::thread::scope(|scope| {
         // Decoding and editing on one side, coding on the other.
@@ -916,17 +972,15 @@ fn encode(
             height: height as u16,
             rotation: 0,
         }];
-        let mut copier = None;
-        if let Some((selection, info)) = audio {
+        let mut sound = sound.map(|(sound, info)| {
             tracks.push(info);
-            let file = File::open(src).map_err(|error| format!("open source: {error}"))?;
-            copier = Some(Copier { file, selection, next: 0, track: 1 });
-        }
+            sound
+        });
         let mut writer = File::create(out)
             .and_then(|file| Mp4Writer::new(file, tracks))
             .map_err(failed("create export"))?;
-        if let Some(copier) = &copier {
-            writer.present(1, copier.selection.presented);
+        if let Some(sound) = &mut sound {
+            sound.begin(1, &mut writer);
         }
         let span = end_ns - start_ns;
         let ticks = |ns: i64| ((ns as i128 * TIMESCALE as i128 + 500_000_000) / 1_000_000_000) as i64;
@@ -960,8 +1014,8 @@ fn encode(
             writer.sample(0, sample, &data).map_err(failed("write export"))?;
             shown += duration;
             // Every keyframe is a good place for the other track to catch up.
-            if let Some(copier) = copier.as_mut().filter(|_| frame.keyframe || next.is_none()) {
-                copier.until(if next.is_none() { i64::MAX } else { at_ns + TURN_NS }, &mut writer)?;
+            if let Some(sound) = sound.as_mut().filter(|_| frame.keyframe || next.is_none()) {
+                sound.until(if next.is_none() { i64::MAX } else { at_ns + TURN_NS }, &mut writer)?;
             }
             progress((at_ns as i128 * 990 / span as i128) as u32);
         }
@@ -1271,8 +1325,8 @@ mod tests {
             let video = &track.handler == b"vide";
             let ms = |ticks: i64| (ticks - first) * 1000 / track.timescale as i64;
             let data = |s: &Source| &bytes[s.offset as usize..s.offset as usize + s.size as usize];
-            // Sound is allowed the packet before the first, to start with.
-            let before = if video { 0 } else { 48 };
+            // What the encoder of the source begins with is not cut away.
+            let before = if video || start > 0 { 0 } else { 48 };
             let (inside, outside): (Vec<_>, Vec<_>) = samples_of(track)
                 .unwrap_or_else(|_| panic!())
                 .list
@@ -1302,6 +1356,115 @@ mod tests {
                 std::fs::remove_file(out).unwrap();
             }
         }
+    }
+
+    /// All that is in the sound of a file, also what the file hides, from the first
+    /// packet on, and the edit that says what is heard.
+    fn all_sound(path: &str) -> (Vec<f32>, usize, i64) {
+        let movie = oc_mp4::open(path).unwrap();
+        let track = movie.audio_track().unwrap();
+        let config = track.sample_entry.as_ref().unwrap().audio_specific_config().unwrap();
+        let config = oc_aac::parse_audio_specific_config(config).unwrap();
+        let mut decoder = oc_aac::Decoder::new(config).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let mut out = Vec::new();
+        for (offset, size) in track.sample_table() {
+            decoder.decode_frame(&bytes[offset as usize..][..size as usize], &mut out).unwrap();
+        }
+        (out, config.channels, track.edit_list.last().map_or(0, |edit| edit.media_time))
+    }
+
+    /// Decibels that `b` is off from `a`, below the loudness of `a`.
+    fn off(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let power = |v: &mut dyn Iterator<Item = f32>| v.map(|v| (v as f64).powi(2)).sum::<f64>();
+        let noise = power(&mut a.iter().zip(b).map(|(a, b)| a - b));
+        10.0 * (power(&mut a.iter().copied()) / noise.max(1e-12)).log10()
+    }
+
+    #[test]
+    fn sound_is_cut_to_the_moment_with_nothing_of_the_rest() {
+        let (source, channels, first) = all_sound(GOPS);
+        let movie = oc_mp4::open(GOPS).unwrap();
+        let rate = movie.audio_track().unwrap().timescale as i64;
+        let len = std::fs::metadata(GOPS).unwrap().len();
+        let work = Work { src: GOPS, progress: &|_| {}, cancelled: &|| false };
+        let out = std::env::temp_dir().join(format!("oc-sound-{}.mp4", std::process::id()));
+        let out = out.to_str().unwrap();
+        for (from, to) in [(0, 40_000), (1, 5000), (1023, 1025), (22_000, 70_000), (20_480, 40_960), (50_000, 50_001), (100_000, 120_000)] {
+            let ns = |ticks: i64| (ticks * 1_000_000_000 + rate - 1) / rate;
+            let range = Range { start_ns: ns(from), end_ns: ns(to), cut: true };
+            let (selection, info) = audio_track(&work, &movie, range, len).unwrap();
+            let mut writer = Mp4Writer::new(File::create(out).unwrap(), vec![info]).unwrap();
+            writer.present(0, selection.presented);
+            Copier::new(GOPS, selection).unwrap().until(i64::MAX, &mut writer).unwrap();
+            writer.finish().unwrap();
+            let (cut, _, start) = all_sound(out);
+            let at = |ticks: i64| ticks as usize * channels;
+            let kept = &source[at(first + from)..at(first + to)];
+            let shown = at(start)..at(start) + kept.len();
+            // The noise of coding once more is next to a cut, the rest is the same.
+            let quality = off(kept, &cut[shown.clone()]);
+            assert!(quality > 30.0 || to - from < 10, "{from}..{to}: {quality}");
+            let inner = 3 * 1024 * channels;
+            if kept.len() > 3 * inner {
+                let quality = off(&kept[inner..kept.len() - inner], &cut[shown.start + inner..shown.end - inner]);
+                assert!(quality > 100.0, "{from}..{to}: {quality}");
+            }
+            // Around it there is only what windows spread of the noise. The start of
+            // the video is not a cut.
+            let loudest = kept.iter().chain(&source[at(22_000)..at(70_000)]).fold(0f32, |a, b| a.max(b.abs()));
+            let hidden = if from == 0 { &[][..] } else { &cut[..shown.start] };
+            for v in hidden.iter().chain(&cut[shown.end..]) {
+                assert!(v.abs() < 0.04 * loudest, "{from}..{to}: {v} of {loudest}");
+            }
+        }
+        std::fs::remove_file(out).unwrap();
+    }
+
+    #[test]
+    fn the_volume_is_that_of_the_saved_sound() {
+        let (source, channels, first) = all_sound(GOPS);
+        for (volume, trim) in [(0.5, (0, 0)), (0.25, (500, 1500)), (0.01, (0, 0))] {
+            let cfg = RenderConfig { volume, ..trimmed(trim.0, trim.1) };
+            let out = export_of(GOPS, &format!("volume-{volume}"), &cfg);
+            // The pictures are not coded again for that.
+            assert_eq!(codec(&out), *b"avc1");
+            let (made, _, start) = all_sound(&out);
+            let length = oc_mp4::open(&out).unwrap().audio_track().unwrap().edit_list[0].segment_duration;
+            assert!((length as i64 / 90 - if trim.1 == 0 { 3000 } else { 1000 }).abs() < 30, "{length}");
+            let from = (first as usize + trim.0 as usize * 441 / 10) * channels;
+            let size = 40_000 * channels;
+            let expected: Vec<f32> = source[from..from + size].iter().map(|v| v * volume).collect();
+            let quality = off(&expected, &made[start as usize * channels..][..size]);
+            assert!(quality > 25.0, "{volume}: {quality}");
+            std::fs::remove_file(out).unwrap();
+        }
+        let out = export_of(GOPS, "volume-0", &RenderConfig { volume: 0.0, ..Default::default() });
+        assert!(oc_mp4::open(&out).unwrap().audio_track().is_none());
+        std::fs::remove_file(out).unwrap();
+    }
+
+    #[test]
+    fn the_volume_of_a_sound_that_is_not_decoded_cannot_change() {
+        let mut file = std::fs::read(GOPS).unwrap();
+        let at = file.windows(4).position(|w| w == b"smhd").unwrap();
+        let at = at + file[at..].windows(4).position(|w| w == b"mp4a").unwrap();
+        file[at..at + 4].copy_from_slice(b"zzzz");
+        let at = at + file[at..].windows(4).position(|w| w == b"esds").unwrap();
+        file[at..at + 4].copy_from_slice(b"zzzz");
+        let source = std::env::temp_dir().join(format!("oc-zzzz-{}.mp4", std::process::id()));
+        let source = source.to_str().unwrap();
+        std::fs::write(source, &file).unwrap();
+        let out = format!("{source}.out");
+        let export = |volume| export_video(source, &out, &RenderConfig { volume, ..Default::default() }, &|_| {}, &|| false);
+        assert!(export(0.5).unwrap_err().starts_with(SOUND_VOLUME));
+        // It is still copied, or left out.
+        export(1.0).unwrap();
+        assert!(oc_mp4::open(&out).unwrap().audio_track().is_some());
+        export(0.0).unwrap();
+        std::fs::remove_file(out).unwrap();
+        std::fs::remove_file(source).unwrap();
     }
 
     /// Another program has cut this file with nothing but an edit list.
@@ -1453,7 +1616,7 @@ mod tests {
                 let out = format!("{source}.cut");
                 let mut writer = Mp4Writer::new(File::create(&out).unwrap(), vec![info]).unwrap();
                 writer.present(0, selection.presented);
-                let mut copier = Copier { file: File::open(&source).unwrap(), selection, next: 0, track: 0 };
+                let mut copier = Copier::new(&source, selection).unwrap();
                 copier.until(i64::MAX, &mut writer).unwrap();
                 writer.finish().unwrap();
                 let saved = std::fs::read(&out).unwrap();

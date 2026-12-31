@@ -51,6 +51,7 @@ pub mod mp4_writer;
 #[cfg(target_os = "android")]
 pub mod native;
 pub mod playback;
+mod sound;
 mod trim;
 mod trim_avc;
 mod trim_hevc;

@@ -63,12 +63,12 @@ impl Coded {
             *raised = (size * size.sqrt()).sqrt();
         }
         let mut full = vec![false; bands];
-        for band in 0..bands {
+        for (band, (full, scale)) in full.iter_mut().zip(&mut coded.scales).enumerate() {
             let lines = layout.lines(band);
             let (exact, raised) = (&spectrum.values[lines.clone()], &raised[lines]);
-            if let Some(scale) = coarsest(exact, raised, spectrum.allowed[band] * factor) {
-                coded.scales[band] = scale;
-                full[band] = true;
+            if let Some(coarsest) = coarsest(exact, raised, spectrum.allowed[band] * factor) {
+                *scale = coarsest;
+                *full = true;
             }
         }
         let quantise = |values: &mut [i16], scales: &[i32], band: usize| {

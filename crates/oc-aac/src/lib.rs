@@ -400,6 +400,13 @@ impl Decoder {
         self.config
     }
 
+    /// `window_sequence` and `window_shape` of a channel in the last frame. Channels
+    /// are in the order of the stream.
+    pub fn window(&self, channel: usize) -> (u8, bool) {
+        let ics = &self.channels[channel].ics;
+        (ics.window_sequence, ics.window_shape)
+    }
+
     /// Decode one raw data block (the ADTS payload, without the header).
     ///
     /// The interleaved `f32` samples are appended to `out`.

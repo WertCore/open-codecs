@@ -269,7 +269,7 @@ DirectShow half still installs per user without admin.
 
 ## Task 4 — Further codecs
 
-**AAC-LC, WAVE and HEIF still images. Done.** Three new dependency-free crates:
+**AAC-LC, WAVE and HEIF still images. Done.** New dependency-free crates:
 
 * `crates/oc-aac` — AAC-LC decoder (ADTS and `AudioSpecificConfig`), 1024/128
   sample frames, all eleven spectral codebooks, scalefactors, pulse, TNS, PNS,
@@ -280,6 +280,8 @@ DirectShow half still installs per user without admin.
   SBR/parametric stereo, coupling channels, 960-frame AAC, Main/LTP/SSR and
   PCE-defined layouts are rejected by name. The 7.1 order is spec-derived but
   not oracle-verified (FFmpeg's ADTS muxer refuses `channelConfiguration > 7`).
+* `crates/oc-aac-enc` — AAC-LC encoder for sound that changes when a video is
+  saved. TNS would help speech at low rates; it has none so far.
 * `crates/oc-wav` — RIFF/WAVE reader (PCM 8/16/24/32, IEEE float 32/64,
   `WAVE_FORMAT_EXTENSIBLE`) and a canonical 16-bit writer.
 * `crates/oc-mp3` — MPEG-1/2/2.5 Layer III decoder: header and side info, the

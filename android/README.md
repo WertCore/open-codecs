@@ -124,14 +124,14 @@ plumbing.)
   white bracket handles (drag start/end, 0.3 s minimum), a playhead
   that scrubs and follows playback, and a play/pause button. The
   bottom pill switches between **Video**, **Audio Mix** (mute + a
-  preview-only volume slider), **Adjust** (Exposure, Brilliance,
+  volume slider, both for the saved video too), **Adjust** (Exposure, Brilliance,
   Highlights, Shadows, Contrast, Brightness, Black Point, Saturation,
   Vibrance, Warmth, Tint, Sharpness, Definition — sliders whose drags
   update the paused preview immediately), **Filters** (Original,
   Vibrant, Warm, Cool, Mono — live thumbnails decoded by `oc-player`)
   and **Crop** (Rotate, Flip, Aspect ratio — no straighten for video).
   Every look, geometry change, trim range and mute is applied on the
-  **native playback thread** through a 96-byte `RenderConfig` (no
+  **native playback thread** through a 100-byte `RenderConfig` (no
   per-frame JNI): the Rust pipeline converts the frame to unrotated
   RGBA reduced to the preview cap, runs the colour pass
   (`color_pass_rgba`), then container rotation, edit flip, quarter
@@ -142,7 +142,7 @@ plumbing.)
   row → full copy → publish) with a progress overlay that can be
   cancelled; that, and a failure, leads back to the editor with all edits.
   Export is pure Rust (`oc-heic-jni/src/export.rs`, `mp4_writer.rs`):
-  - A video that is only turned, muted or trimmed **keeps its pictures as they
+  - A video that is only turned, trimmed or given another volume **keeps its pictures as they
     are**, H.264 and HEVC to the bit, wherever it is cut. The one to four
     pictures at a cut that depend on removed ones are coded once more without
     loss (`trim.rs`); with the encoders of phones a cut adds 2 to 13 MB in 4K. The
@@ -157,11 +157,19 @@ plumbing.)
     stay those of the source: **HDR stays HDR**, as Main 10 with the PQ or HLG
     curve, and with what the source says of its display and light, as far as that
     is still true. There is no choice of SDR, as other apps map HDR themselves.
-  - Sound is copied in all cases: any kind from MP4 and MOV, and AAC, MP3 and
-    Opus from Matroska and WebM.
+  - Sound is copied: any kind from MP4 and MOV, and AAC, MP3 and Opus from
+    Matroska and WebM. Packets of **AAC-LC at a cut** have sound from both sides of
+    it, so the one or two at each end are coded again with silence for what was
+    removed (`sound.rs`); all others stay as they are, and the cut is right to the
+    sample. Of other compressed sound only packets that are entirely inside are
+    kept, so up to two packets, at most about 0.1 s, are silent at each end.
+  - With **another volume** the sound is decoded and coded again as AAC-LC at
+    160 kbit/s per channel (`oc-aac-enc`), and the pictures are still copied. This
+    works for the sound that the app plays: AAC-LC and MP3 (and HE-AAC, without the
+    highest tones). For others there is a message, and mute still works.
   - What was cut away, or what the source hides with an edit list, is **not in
-    the new file**, but for the one packet of sound before the start that a
-    decoder needs.
+    the new file**, neither pictures nor sound. The part that the encoder of the
+    source hides at the start (up to three packets) stays.
   After a successful export the viewer page switches to the
   new item and plays it; Cancel/Back during an export aborts it.
 - **Motion photos**: a badge in the grid and the viewer; press and hold the
@@ -296,11 +304,15 @@ android/
 │                              audio wire formats, host tests
 │   ├── src/image.rs           oc-image decode (capped) + PNG/JPEG
 │   │                          encode behind the same v2 buffer, tests
-│   ├── src/video_edit.rs      video editor: 96-byte RenderConfig, colour
+│   ├── src/video_edit.rs      video editor: 100-byte RenderConfig, colour
 │   │                          pass, geometry/crop pipeline, export job
 │   ├── src/export.rs          export: copied samples or a new HEVC track
 │   ├── src/mp4_writer.rs      writes MP4 files sample by sample
 │   ├── src/motion.rs          finds the video of a motion photo
+│   ├── src/trim*.rs           cuts between keyframes, for H.264 and HEVC
+│   ├── src/sound.rs           sound of an export: copied, cut or coded again
+│   ├── src/grade.rs           colours of the editor, HDR for screens and files
+│   ├── src/light.rs           what a video says of its display and light
 │   ├── src/gainmap.rs         gain maps in JPEG files
 │   ├── tests/limits.rs        damaged files against a memory limit
 │   └── tests/fixtures/tiny.heic   generated 64×48 HEIC still (test fixture)
@@ -534,14 +546,14 @@ $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.2.12479018"
 
 The device, emulator and APK rows are from before the thumbnail loader,
 grid, viewer and image decoders were reworked. Since then the Kotlin was only
-type-checked and its unit tests run (`./gradlew test`, 19 tests), so the APK
+type-checked and its unit tests run (22 tests), so the APK
 needs a new build and a pass on a device.
 
 | Check | Where | Command / result |
 |---|---|---|
 | Damaged photos and videos: memory and time | host | `cargo test --release --test limits` in `android/oc-heic-jni`, with a counting allocator. 10,000 files from each of 20 examples (GIF, PNG, BMP, JPEG, WebP, HEIC, AVIF, uncompressed HEIF, MP4, with grids, alpha, gain maps and motion photos): no panic, at most 648 MB and 0.4 s |
 | Gain maps, PQ and HLG | host | `cargo test -p oc-heif --test hdr`: the light of a test picture is within 6 % of what macOS makes of the same files. A JPEG was compared by hand; AVIF was not compared |
-| Exported videos | host | tests in `src/export.rs`; FFmpeg decodes the files. 1080p takes 16 ms a frame on an Apple M2, 4K 100 ms; memory is 90 and 470 MB for any length |
+| Exported videos | host | tests in `src/export.rs`; FFmpeg decodes the files. On an Apple M2 with a filter, 1080p takes 9 ms a frame and 64 MB, 4K 31 to 33 ms and 223 MB, 4K HDR 38 to 42 ms and 391 MB, for any length |
 | `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
 | JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
 | `oc-image` still codecs vs FFmpeg oracles (PNG/JPEG/GIF/BMP/WebP decode + PNG/JPEG encode round-trips) | host | `tests/image.ps1` → 21 passed, 0 failed |
@@ -599,13 +611,13 @@ available via `tests/corpus.ps1` downloads for manual checks.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not
   exist (by design — everything is on-device); in-viewer rotate is
   future work if wanted.
-- **Video editor limits**: there is no AAC encoder, so the Audio Mix
-  volume slider is preview-only and a non-muted export keeps the
-  original audio track (muting drops it). Coding again takes half the length
-  of a 1080p video on an Apple M2 and three times that of a 4K one, and longer
-  on a phone, which was not measured. It needs more space for the same quality than
-  slower encoders do. Uncompressed sound with more than ten million samples is
-  cut off there. Straighten is
+- **Video editor limits**: the volume cannot go above that of the
+  source, and cannot change for sound that the app does not play (Opus, ALAC, FLAC,
+  AC-3, uncompressed). Coding pictures again takes a quarter of the length of a 1080p
+  video on an Apple M2 and as long as a 4K one at 30 frames per second; longer on a
+  phone, which was not measured. It needs more space for the same quality than
+  slower encoders do. Sound in more than three million separate pieces is not
+  saved, with a message. Straighten is
   not offered for video (Rotate/Flip/Aspect only).
 - `msf1` image sequences decode the first frame through `decode_rgba`;
   sequence playback in the viewer is future work.

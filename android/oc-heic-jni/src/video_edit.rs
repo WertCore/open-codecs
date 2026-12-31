@@ -6,7 +6,7 @@
 //! same [`RenderConfig`] layout; the colours are those of [`crate::grade`], so
 //! that the editor preview and the exported file match.
 //!
-//! Configuration layout (96 bytes, big-endian):
+//! Configuration layout (100 bytes, big-endian):
 //!
 //! ```text
 //! [0]      version = 1
@@ -22,6 +22,7 @@
 //! [76..80] short edge of an export (u32, 0 = as the source)
 //! [80..88] trim start (i64 ns)
 //! [88..96] trim end (i64 ns, 0 = end of media)
+//! [96..100] volume of the saved sound (f32, 1 = as the source)
 //! ```
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -30,7 +31,7 @@ use std::thread::{self, JoinHandle};
 
 use oc_mp4::hvcc::{HvcC, SampleEntry};
 
-pub const CONFIG_LEN: usize = 96;
+pub const CONFIG_LEN: usize = 100;
 const ADJUSTMENT_COUNT: usize = 13;
 const FILTER_COUNT: u32 = 10;
 
@@ -51,6 +52,8 @@ pub struct RenderConfig {
     pub export_edge: u32,
     pub trim_start_ns: i64,
     pub trim_end_ns: i64,
+    /// What the samples of the sound are multiplied by, from 0 to 1.
+    pub volume: f32,
 }
 
 impl Default for RenderConfig {
@@ -68,6 +71,7 @@ impl Default for RenderConfig {
             export_edge: 0,
             trim_start_ns: 0,
             trim_end_ns: 0,
+            volume: 1.0,
         }
     }
 }
@@ -109,6 +113,7 @@ impl RenderConfig {
             export_edge: be32(bytes, 76),
             trim_start_ns: be64(bytes, 80).max(0),
             trim_end_ns: be64(bytes, 88).max(0),
+            volume: Some(f32::from_bits(be32(bytes, 96))).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0),
         };
         Ok(cfg)
     }
@@ -117,6 +122,17 @@ impl RenderConfig {
     pub fn look_active(&self) -> bool {
         let filter_on = self.filter != 0 && self.filter_intensity.clamp(0.0, 1.0) > 0.0;
         filter_on || self.adjustments.iter().any(|v| v.abs() >= 0.005)
+    }
+
+    /// Whether an export has no sound.
+    pub fn silent(&self) -> bool {
+        self.mute || self.volume <= 0.001
+    }
+
+    /// Whether the sound has to be decoded and coded again. The slider has steps of
+    /// one percent.
+    pub fn volume_active(&self) -> bool {
+        self.volume < 0.995
     }
 
     /// True when editor-applied geometry (turns, flip or aspect crop) is set.

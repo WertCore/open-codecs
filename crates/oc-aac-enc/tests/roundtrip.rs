@@ -9,13 +9,13 @@ fn sound(rate: u32, channels: usize, samples: usize) -> Vec<f32> {
     let mut low = vec![0f32; channels];
     let mut out = Vec::with_capacity(samples * channels);
     for n in 0..samples {
-        let t = n as f32 / rate as f32;
+        let turns = std::f32::consts::TAU * n as f32 / rate as f32;
         let click = (-((n % 9000) as f32) / 300.0).exp();
         for (c, low) in low.iter_mut().enumerate() {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
             let noise = (state >> 16) as f32 / 32768.0 - 1.0;
             *low += (noise - *low) * 0.2;
-            let tone = (t * 6.283 * (220.0 + 110.0 * c as f32)).sin() * 0.3 + (t * 6.283 * 1870.0).sin() * 0.1;
+            let tone = (turns * (220.0 + 110.0 * c as f32)).sin() * 0.3 + (turns * 1870.0).sin() * 0.1;
             out.push(tone + 0.1 * *low + 0.3 * noise * click);
         }
     }
