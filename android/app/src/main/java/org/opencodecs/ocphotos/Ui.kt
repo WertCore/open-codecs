@@ -115,7 +115,7 @@ object Ui {
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(context, radiusDp.toInt()).toFloat()
-            setColor(if (isNight(context)) 0x33FFFFFF else 0x66FFFFFF)
+            setColor(if (isNight(context)) 0x4D000000.toInt() else 0x80FFFFFF.toInt())
             setStroke(dp(context, 1).coerceAtLeast(1), frostedStroke(context))
         }
 
@@ -141,6 +141,15 @@ object Ui {
     /** Fill of the selected pill inside a segmented control. */
     fun indicatorFill(context: Context): Int =
         if (isNight(context)) 0x4DFFFFFF.toInt() else 0xCCFFFFFF.toInt()
+
+    /** Selected segment pill with the same glass rim as the capsule. */
+    fun indicatorPill(context: Context, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(context, radiusDp.toInt()).toFloat()
+            setColor(indicatorFill(context))
+            setStroke(dp(context, 1).coerceAtLeast(1), frostedStroke(context))
+        }
 
     /**
      * Draws the app background edge to edge behind translucent/transparent

@@ -155,7 +155,7 @@
     <string name="tab_search">Search</string>
     <string name="seg_years">Years</string>
     <string name="seg_months">Months</string>
-    <string name="seg_all">All Photos</string>
+    <string name="seg_all">All</string>
     <string name="search_hint">Search photos</string>
 
     <!-- Collections -->

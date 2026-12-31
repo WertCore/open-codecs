@@ -43,15 +43,15 @@ plumbing.)
 - **Library start screen**: full-bleed date-grouped photo grid
   (3 columns portrait, 5 landscape by default), square center-cropped
   thumbnails, month section headers, **pinch to change column
-  density** (2–6), and a Years / Months / All Photos segmented
-  control (year tiles → month tiles → filtered grid) under a
-  frosted-glass header with a real blurred backdrop (both Library and
-  Collections): the grid scrolls beneath the large title, frosted menu
-  circle and Select capsule, and segment bar. The bottom bar is an
-  iOS 26-style floating blurred glass capsule (Library / Collections)
-  with a separate circular frosted search button at its right, matching
-  the reference Photos layout. Empty state with the photo-access
-  rationale and grant button when needed.
+  density** (2–6). At the top of Library the bottom bar is an iOS 26-style
+  floating blurred glass capsule with Library / Collections tabs and a
+  separate circular frosted search button; once the grid starts scrolling
+  it morphs into the Library icon plus the Years / Months / All switcher,
+  and tapping the Library icon expands the tabs again. The top header has
+  a real blurred backdrop (both Library and Collections) with the large
+  title, frosted menu circle and Select capsule, while the grid scrolls
+  beneath it. Empty state with the photo-access rationale and grant
+  button when needed.
 - **Photo sources**: MediaStore (`READ_MEDIA_IMAGES` on API 33+,
   `READ_EXTERNAL_STORAGE` up to API 32, requested at runtime;
   Pictures/DCIM/Download buckets included), SAF folder/file imports
