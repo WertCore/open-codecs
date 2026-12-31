@@ -12,23 +12,31 @@ use crate::{downscale_rgba, DecodedImage};
 pub const MAX_ENCODE_DIM: u32 = 32768;
 
 /// Decode any `oc-image` format to packed RGBA, downscaling so the
-/// longest edge is at most `max_dim` (`0` = no cap).
+/// longest edge is at most `max_dim` (`0` = no cap).  A JPEG that is
+/// much larger is decoded at a fraction of its size to begin with.
 pub fn decode_image_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, String> {
-    let image = oc_image::decode(bytes).map_err(|e| format!("IMAGE_INVALID: {e}"))?;
-    let original_width = u32::try_from(image.width).map_err(|_| "IMAGE_INVALID: too wide")?;
-    let original_height = u32::try_from(image.height).map_err(|_| "IMAGE_INVALID: too tall")?;
-    if original_width == 0 || original_height == 0 {
+    let fail = |e: oc_image::Error| format!("IMAGE_INVALID: {e}");
+    let image = oc_image::decode_near(bytes, max_dim as usize).map_err(fail)?;
+    let (full_width, full_height) = match oc_image::sniff(bytes) {
+        Some(oc_image::Format::Jpeg) => oc_image::image_size(bytes).map_err(fail)?,
+        _ => (image.width, image.height),
+    };
+    let size = |v: usize| u32::try_from(v).map_err(|_| "IMAGE_INVALID: too large");
+    let (original_width, original_height) = (size(full_width)?, size(full_height)?);
+    let (decoded_width, decoded_height) = (size(image.width)?, size(image.height)?);
+    if decoded_width == 0 || decoded_height == 0 {
         return Err("IMAGE_INVALID: zero dimensions".into());
     }
-    let expected = (original_width as usize)
-        .checked_mul(original_height as usize)
+    let expected = image
+        .width
+        .checked_mul(image.height)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| "IMAGE_INVALID: dimensions overflow".to_string())?;
     if image.rgba.len() != expected {
         return Err("IMAGE_INVALID: pixel buffer size mismatch".into());
     }
     let (width, height, rgba) =
-        downscale_rgba(original_width, original_height, &image.rgba, max_dim);
+        downscale_rgba(decoded_width, decoded_height, image.rgba, max_dim);
     Ok(DecodedImage {
         width,
         height,

@@ -249,7 +249,7 @@ pub fn pack_video_frame(frame: &VideoFrame, format: u8, max_dim: u32) -> Vec<u8>
             let (width, height, payload) = if fits {
                 (width, height, rgba)
             } else {
-                downscale_rgba(width, height, &rgba, max_dim)
+                downscale_rgba(width, height, rgba, max_dim)
             };
             (display_width, display_height, width, height, payload)
         }

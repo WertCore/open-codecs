@@ -159,41 +159,39 @@ pub fn capped_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
 /// so a fully transparent region stays transparent and an opaque
 /// region stays opaque.  Returns the input unchanged when the image
 /// already fits `max_dim` (or `max_dim == 0`).
-pub fn downscale_rgba(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    max_dim: u32,
-) -> (u32, u32, Vec<u8>) {
+pub fn downscale_rgba(width: u32, height: u32, rgba: Vec<u8>, max_dim: u32) -> (u32, u32, Vec<u8>) {
     let (dst_w, dst_h) = capped_dimensions(width, height, max_dim);
     if dst_w == width && dst_h == height {
-        return (width, height, rgba.to_vec());
+        return (width, height, rgba);
     }
-    debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
-    let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
-    for dy in 0..dst_h {
-        let y0 = (dy as usize * height as usize / dst_h as usize).min(height as usize - 1);
-        let mut y1 = ((dy as usize + 1) * height as usize / dst_h as usize).max(y0 + 1);
-        y1 = y1.min(height as usize);
-        for dx in 0..dst_w {
-            let x0 = (dx as usize * width as usize / dst_w as usize).min(width as usize - 1);
-            let mut x1 = ((dx as usize + 1) * width as usize / dst_w as usize).max(x0 + 1);
-            x1 = x1.min(width as usize);
-            let mut acc = [0u64; 4];
-            for y in y0..y1 {
-                let row = y * width as usize * 4;
-                for x in x0..x1 {
-                    let at = row + x * 4;
-                    for c in 0..4 {
-                        acc[c] += rgba[at + c] as u64;
+    let (w, h) = (width as usize, height as usize);
+    let (out_w, out_h) = (dst_w as usize, dst_h as usize);
+    debug_assert_eq!(rgba.len(), w * h * 4);
+    let mut out = vec![0u8; out_w * out_h * 4];
+    // Where the source columns of each destination column end.
+    let ends: Vec<usize> = (1..=out_w).map(|x| x * w / out_w).collect();
+    let mut sums = vec![[0u32; 4]; out_w];
+    for (dy, out) in out.chunks_exact_mut(out_w * 4).enumerate() {
+        let (y0, y1) = (dy * h / out_h, (dy + 1) * h / out_h);
+        sums.fill([0; 4]);
+        for row in rgba[y0 * w * 4..y1 * w * 4].chunks_exact(w * 4) {
+            let mut x0 = 0;
+            for (sum, &x1) in sums.iter_mut().zip(&ends) {
+                for px in row[x0 * 4..x1 * 4].chunks_exact(4) {
+                    for (sum, &v) in sum.iter_mut().zip(px) {
+                        *sum += v as u32;
                     }
                 }
+                x0 = x1;
             }
-            let n = ((x1 - x0) * (y1 - y0)) as u64;
-            let out_at = (dy as usize * dst_w as usize + dx as usize) * 4;
-            for c in 0..4 {
-                out[out_at + c] = ((acc[c] + n / 2) / n) as u8;
+        }
+        let mut x0 = 0;
+        for ((px, sum), &x1) in out.chunks_exact_mut(4).zip(&sums).zip(&ends) {
+            let n = ((x1 - x0) * (y1 - y0)) as u32;
+            for (out, &sum) in px.iter_mut().zip(sum) {
+                *out = ((sum + n / 2) / n) as u8;
             }
+            x0 = x1;
         }
     }
     (dst_w, dst_h, out)
@@ -218,7 +216,7 @@ pub fn decode_heif_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, De
     let (width, height, rgba) = downscale_rgba(
         original_width,
         original_height,
-        &image.rgba,
+        image.rgba,
         max_dim,
     );
     Ok(DecodedImage {
@@ -297,7 +295,7 @@ mod tests {
             30, 20, 30, 0, //
             40, 20, 30, 0,
         ];
-        let (w, h, out) = downscale_rgba(2, 2, &rgba, 1);
+        let (w, h, out) = downscale_rgba(2, 2, rgba, 1);
         assert_eq!((w, h), (1, 1));
         assert_eq!(out, vec![25, 20, 30, 0]);
     }
@@ -313,7 +311,7 @@ mod tests {
                 rgba.extend_from_slice(&[x + y * 10, 100, 200, 255]);
             }
         }
-        let (w, h, out) = downscale_rgba(5, 3, &rgba, 2);
+        let (w, h, out) = downscale_rgba(5, 3, rgba, 2);
         assert_eq!((w, h), (2, 1));
         assert_eq!(out.len(), 2 * 4);
         // dst0: x in {0,1}, y in {0,1,2}: R={0,1,10,11,20,21} mean 63/6=10 (rounded)
@@ -325,9 +323,9 @@ mod tests {
     }
 
     #[test]
-    fn downscale_noop_when_within_cap_returns_copy() {
+    fn downscale_noop_when_within_cap() {
         let rgba = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let (w, h, out) = downscale_rgba(2, 1, &rgba, 4096);
+        let (w, h, out) = downscale_rgba(2, 1, rgba.clone(), 4096);
         assert_eq!((w, h), (2, 1));
         assert_eq!(out, rgba);
     }
