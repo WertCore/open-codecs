@@ -24,7 +24,7 @@ $pass = 0; $fail = 0; $skip = 0
 function First($text) { (($text -split "`n")[0]).Trim() }
 
 $py = $null
-foreach ($cand in @((Join-Path $env:LOCALAPPDATA 'Python\pythoncore-3.15-64\python.exe'), 'py')) {
+foreach ($cand in @((Join-Path $env:LOCALAPPDATA 'Python\pythoncore-3.15-64\python.exe'), 'python', 'py')) {
   if ($cand -and (Get-Command $cand -ErrorAction SilentlyContinue)) {
     & $cand --version 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) { $py = $cand; break }
@@ -34,10 +34,22 @@ foreach ($cand in @((Join-Path $env:LOCALAPPDATA 'Python\pythoncore-3.15-64\pyth
 if (-not (Test-Path $ff)) { Write-Output 'SKIP ffmpeg not found'; exit 0 }
 if (-not (Test-Path $dec)) { Write-Output 'SKIP ocvp8decode not built (cargo build --release -p oc-cli)'; exit 0 }
 
-# `$pkts` is the number of packets FFmpeg must consume; `$frames` is
-# the number of shown frames our decoder emits (hidden altref packets
-# are skipped, and -fps_mode passthrough keeps FFmpeg from duplicating
-# the previous shown frame into those slots).
+# `$frames` is the number of shown frames our decoder emits (hidden
+# altref packets are skipped, and -fps_mode passthrough keeps FFmpeg
+# from duplicating the previous shown frame into those slots).
+function Count-Hidden($ivf) {
+  $b = [System.IO.File]::ReadAllBytes($ivf)
+  $pos = 32; $hidden = 0
+  while ($pos + 12 -le $b.Length) {
+    $size = [BitConverter]::ToUInt32($b, $pos)
+    $pos += 12
+    if ($pos -ge $b.Length) { break }
+    if ((([int]$b[$pos] -shr 4) -band 1) -eq 0) { $hidden++ }
+    $pos += $size
+  }
+  return $hidden
+}
+
 function Compare-Case($name, $infile, $w, $h, $frames) {
   $ref = Join-Path $mk ($name + '.ref.yuv')
   $oc = Join-Path $mk ($name + '.oc.yuv')
@@ -85,9 +97,14 @@ Compare-Case 'odd-100x68' $odd 100 68 3
 # our decoder only outputs shown frames and FFmpeg's passthrough drops
 # the hidden slots, so the 60 shown frames must match byte for byte.
 $alt = Join-Path $mk 'altref.ivf'
-& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x96:rate=5' -frames:v 60 -c:v libvpx -b:v 300k -pass 1 -lag-in-frames 10 -auto-alt-ref 1 -f null NUL 2>$null
-& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x96:rate=5' -frames:v 60 -c:v libvpx -b:v 300k -pass 2 -lag-in-frames 10 -auto-alt-ref 1 $alt 2>$null
-Compare-Case 'altref' $alt 128 96 60
+$passlog = Join-Path $mk 'altref_pass'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x96:rate=5' -frames:v 60 -c:v libvpx -b:v 300k -pass 1 -passlogfile $passlog -lag-in-frames 10 -auto-alt-ref 1 -f null NUL 2>$null
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x96:rate=5' -frames:v 60 -c:v libvpx -b:v 300k -pass 2 -passlogfile $passlog -lag-in-frames 10 -auto-alt-ref 1 $alt 2>$null
+if ((Count-Hidden $alt) -lt 1) {
+  $fail++; Write-Output 'FAIL altref :: generated stream has no hidden packets'
+} else {
+  Compare-Case 'altref' $alt 128 96 60
+}
 
 # Segmentation enabled + multi-partition token streams (partitions
 # flag, 2 / 4 / 8 slices map to 2 / 4 / 8 token partitions).
