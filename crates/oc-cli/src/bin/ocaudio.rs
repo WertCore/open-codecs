@@ -361,11 +361,17 @@ fn decode_avi(data: &[u8]) -> Result<Wav, String> {
             eprintln!("decoded AVI {} track ({})", track.codec_tag, track.codec.name());
             Wav::parse(&wav).map_err(|error| error.to_string())
         }
-        other => Err(format!(
-            "unsupported AVI audio codec {} ({})",
-            track.codec_tag,
-            other.name()
-        )),
+        other => {
+            if other.name() == "unknown" {
+                Err(format!("unsupported AVI audio codec {}", track.codec_tag))
+            } else {
+                Err(format!(
+                    "unsupported AVI audio codec {} ({})",
+                    track.codec_tag,
+                    other.name()
+                ))
+            }
+        }
     }
 }
 

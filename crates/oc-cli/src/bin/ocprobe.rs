@@ -774,7 +774,11 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
             oc_avi::TrackKind::Other => "other",
         };
         println!("=== TRACK {} ({}) ===", track.number, kind);
-        field("codec", &format!("{} ({})", track.codec.name(), track.codec_tag));
+        if track.codec.name() == "unknown" {
+            field("codec", &track.codec_tag);
+        } else {
+            field("codec", &format!("{} ({})", track.codec.name(), track.codec_tag));
+        }
         if !track.name.is_empty() {
             field("name", &track.name);
         }

@@ -940,6 +940,17 @@ fn parse_audio_strf<'a>(strf: &'a [u8], track: &mut Track<'a>) -> Result<()> {
         if extra.len() < 22 {
             return Err(Error::Malformed("WAVE_FORMAT_EXTENSIBLE is too short"));
         }
+        // The first two GUID bytes carry the sub-format tag; the remaining
+        // 14 bytes are the fixed KSDATAFORMAT_SUBTYPE tail shared by the
+        // standard formats (same check as oc-wav).
+        const SUBFORMAT_TAIL: [u8; 14] = [
+            0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+        ];
+        if extra[8..22] != SUBFORMAT_TAIL {
+            return Err(Error::Malformed(
+                "unsupported WAVE_FORMAT_EXTENSIBLE sub-format GUID",
+            ));
+        }
         effective_tag = u16_le(extra, 6);
         extradata = &extra[22..];
     }
@@ -1684,7 +1695,9 @@ mod tests {
         put_u16(&mut extra, 16); // valid bits
         put_u32(&mut extra, 1); // channel mask
         put_u16(&mut extra, 1); // PCM subformat
-        extra.extend_from_slice(&[0u8; 14]);
+        extra.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+        ]);
         let astrl = strl(
             &[
                 strh(b"auds", [0xFE, 0xFF, 0, 0], 1, 48000, 1, 4, 0, 0),
@@ -1698,6 +1711,21 @@ mod tests {
         assert_eq!(track.codec, Codec::Pcm);
         assert_eq!(track.format_tag, 0xFFFE);
         assert!(track.codec_tag.starts_with("EXTENSIBLE"));
+
+        let mut bad_extra = extra.clone();
+        bad_extra[8] ^= 0xff;
+        let bad_strl = strl(
+            &[
+                strh(b"auds", [0xFE, 0xFF, 0, 0], 1, 48000, 1, 4, 0, 0),
+                audio_strf(0xFFFE, 2, 48000, 16, 4, &bad_extra),
+            ]
+            .concat(),
+        );
+        let bad_avi = riff(&hdrl(&avih(1, 0, 0, 0), &[bad_strl]));
+        assert_eq!(
+            Movie::open(&bad_avi).unwrap_err(),
+            Error::Malformed("unsupported WAVE_FORMAT_EXTENSIBLE sub-format GUID")
+        );
     }
 
     #[test]
