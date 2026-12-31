@@ -164,6 +164,7 @@ class ViewerActivity : Activity() {
         var motion: RustVideoView? = null
         /** The file has sound that cannot be decoded. */
         var soundUnsupported = false
+        var hdrVideo = false
     }
 
     private val pageHolders = mutableMapOf<Int, PageHolder>()
@@ -1057,6 +1058,7 @@ class ViewerActivity : Activity() {
                     return@runOnUiThread
                 }
                 holder.soundUnsupported = opened.soundUnsupported
+                holder.hdrVideo = opened.hdr
                 rustVideo.visibility = View.VISIBLE
                 rustVideo.onError = { message ->
                     Log.w(TAG, "playback of ${item.name} failed: $message")
@@ -1428,17 +1430,19 @@ class ViewerActivity : Activity() {
         // Snapshot on the UI thread: the maps are plain and written here (review L15).
         val info = pageInfos[pos]
         val silent = pageHolders[pos]?.soundUnsupported == true
-        infoText.text = describe(item, info, emptyMap(), silent)
+        val hdr = info?.hdr == true || pageHolders[pos]?.hdrVideo == true
+        infoText.text = describe(item, info, emptyMap(), silent, hdr)
         runOnInfoExecutor {
             val exif = if (item.isVideo) emptyMap() else ImageDecoder.readExifBasics(applicationContext, item.uri)
             runOnUiThread {
-                if (!isDestroyed && currentItem() === item) infoText.text = describe(item, info, exif, silent)
+                if (!isDestroyed && currentItem() === item) infoText.text = describe(item, info, exif, silent, hdr)
             }
         }
     }
 
     private fun describe(
         item: PhotoItem, info: DecodedResult?, exif: Map<String, String>, soundUnsupported: Boolean,
+        hdr: Boolean,
     ): String {
         val lines = mutableListOf(fullDateLabelOf(item.dateMs), item.name)
         if (item.bucket.isNotBlank()) lines.add(getString(R.string.info_folder, item.bucket))
@@ -1452,7 +1456,7 @@ class ViewerActivity : Activity() {
         durationLabelOf(item.durationMs).takeIf { it.isNotEmpty() }?.let { facts.add(it) }
         if (item.sizeBytes > 0) facts.add(formatBytes(item.sizeBytes))
         facts.add(info?.formatLabel ?: item.formatLabel)
-        if (info?.hdr == true) facts.add(getString(R.string.info_hdr))
+        if (hdr) facts.add(getString(R.string.info_hdr))
         if (MotionPhotos.isKnown(item) == true) facts.add(getString(R.string.motion_photo))
         if (soundUnsupported) facts.add(getString(R.string.sound_unsupported))
         lines.add("")

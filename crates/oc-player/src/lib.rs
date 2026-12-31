@@ -94,6 +94,9 @@ pub struct VideoInfo {
     /// Clockwise display rotation in degrees (`0`, `90`, `180`, `270`).
     pub rotation: u16,
     pub fps: f64,
+    /// Transfer characteristics that the container names, by H.273: 16 is PQ,
+    /// 18 is HLG and 2 unspecified.
+    pub transfer: u8,
 }
 
 #[derive(Clone, Debug, Default)]

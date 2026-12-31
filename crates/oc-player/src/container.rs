@@ -269,6 +269,7 @@ fn finish(mut container: Container, container_name: &str) -> Result<Opened> {
             height: plan.height,
             rotation: plan.rotation,
             fps: plan.fps,
+            transfer: plan.color.transfer,
         }),
         audio: audio.as_ref().map(|plan| crate::AudioInfo {
             codec: match plan.codec {

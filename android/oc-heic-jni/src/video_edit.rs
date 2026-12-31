@@ -3,8 +3,8 @@
 //!
 //! Everything here is host-testable (no Android dependency).  The JNI layer
 //! in `jni.rs` and the native playback session in `native.rs` both use the
-//! same [`RenderConfig`] layout, colour pass and geometry helpers so the
-//! editor preview and the exported file match.
+//! same [`RenderConfig`] layout; the colours are those of [`crate::grade`], so
+//! that the editor preview and the exported file match.
 //!
 //! Configuration layout (96 bytes, big-endian):
 //!
@@ -406,20 +406,6 @@ pub fn apply_geometry_upright(
         }
     }
     (w, h, buf)
-}
-
-/// Full export/preview pipeline in coded orientation? No: colour pass on the
-/// unrotated buffer first, then upright geometry (container rotation + edit).
-pub fn process_frame_upright(
-    src: Vec<u8>,
-    width: usize,
-    height: usize,
-    container_rotation: u16,
-    cfg: &RenderConfig,
-) -> (usize, usize, Vec<u8>) {
-    let mut buf = src;
-    color_pass_rgba(&mut buf, width, height, cfg);
-    apply_geometry_upright(buf, width, height, container_rotation, cfg)
 }
 
 // ---------------------------------------------------------------------

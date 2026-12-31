@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 
 use oc_player::{AudioChunk, MediaInfo, Player, VideoFrame};
 
+use crate::grade::{window_space, write_pixels, Pixels};
 use crate::playback::PlaybackHandle;
-use crate::video_edit::{color_pass_rgba, geometry_dims, process_frame_upright, RenderConfig};
+use crate::video_edit::{apply_geometry_upright, geometry_dims, RenderConfig};
 
 /// Longest RGBA edge converted for the screen (matches the old Kotlin cap).
 const MAX_DIM: usize = 1920;
@@ -70,6 +71,7 @@ struct ARect {
 }
 
 const WINDOW_FORMAT_RGBA_8888: i32 = 1;
+const WINDOW_FORMAT_RGBA_1010102: i32 = 43;
 const TRANSFORM_IDENTITY: i32 = 0x00;
 const TRANSFORM_ROTATE_90: i32 = 0x04;
 const TRANSFORM_ROTATE_180: i32 = 0x03;
@@ -96,6 +98,36 @@ extern "C" {
 #[link(name = "nativewindow")]
 extern "C" {
     fn ANativeWindow_setBuffersTransform(window: *mut ANativeWindow, transform: i32) -> i32;
+}
+
+extern "C" {
+    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// `ANativeWindow_setBuffersDataSpace` came with Android 9, and this library also
+/// loads before that.
+fn set_data_space(window: &Window, space: i32) -> bool {
+    type SetDataSpace = unsafe extern "C" fn(*mut ANativeWindow, i32) -> i32;
+    static FOUND: std::sync::OnceLock<Option<SetDataSpace>> = std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        const RTLD_NOW: c_int = 2;
+        // SAFETY: the names end with a zero, the library is loaded already and
+        // stays so, and the type is that of the function in its header.
+        unsafe {
+            let library = dlopen(b"libnativewindow.so\0".as_ptr() as *const c_char, RTLD_NOW);
+            if library.is_null() {
+                return None;
+            }
+            let symbol = dlsym(library, b"ANativeWindow_setBuffersDataSpace\0".as_ptr() as *const c_char);
+            (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, SetDataSpace>(symbol))
+        }
+    });
+    match found {
+        // SAFETY: the window is alive as long as its wrapper.
+        Some(set) => unsafe { set(window.raw, space) == 0 },
+        None => space == 0,
+    }
 }
 
 #[repr(C)]
@@ -224,7 +256,8 @@ struct WindowConfig {
     width: usize,
     height: usize,
     transform: i32,
-    format: i32,
+    /// The data space of an HDR buffer, and 0 for SDR.
+    space: i32,
 }
 
 fn transform_of(rotation: u16) -> i32 {
@@ -245,12 +278,36 @@ fn transform_of(rotation: u16) -> i32 {
 /// presented upright with an identity transform.  The colour look is always
 /// applied before container rotation, matching the export pipeline.
 ///
+/// HDR video goes to the screen with ten bits, its own curve and a data space
+/// that says so, if the screen has the curve among `hdr_types`; the system
+/// adapts it to the light that the screen has. Everywhere else it is mapped to
+/// SDR here. A window that refuses HDR takes its type out of `hdr_types`.
+///
 /// Returns the presentation-orientation display dimensions on success.
 fn present(
     window: &mut Window,
     config: &mut Option<WindowConfig>,
     frame: &VideoFrame,
     render: &RenderConfig,
+    hdr_types: &mut u32,
+) -> Option<(u32, u32)> {
+    if let Some(space) = window_space(frame.frame.info.color, *hdr_types) {
+        if let Some(size) = present_as(window, config, frame, render, space) {
+            return Some(size);
+        }
+        log_line(5, "the window does not take HDR; showing SDR");
+        *hdr_types = 0;
+        *config = None;
+    }
+    present_as(window, config, frame, render, 0)
+}
+
+fn present_as(
+    window: &mut Window,
+    config: &mut Option<WindowConfig>,
+    frame: &VideoFrame,
+    render: &RenderConfig,
+    space: i32,
 ) -> Option<(u32, u32)> {
     let max_dim = if render.max_dim == 0 {
         MAX_DIM
@@ -266,53 +323,39 @@ fn present(
     if display_dims.0 == 0 || display_dims.1 == 0 {
         return None;
     }
-
-    // Build the pixel buffer to upload when software processing is needed.
-    let software: Option<(usize, usize, Vec<u8>)> = if geom_active {
-        let mut rgba = vec![0u8; src_w * src_h * 4];
-        let (got_w, got_h) = frame.write_rgba_near_unrotated(max_dim, &mut rgba, src_w * 4);
-        if got_w != src_w || got_h != src_h {
-            return None;
+    // SDR without a look has a faster way.
+    let plain = space == 0 && !render.look_active();
+    let write = |out: &mut [u8], stride: usize| {
+        if plain {
+            frame.write_rgba_near_unrotated(max_dim, out, stride);
+            return;
         }
-        let (ow, oh, out) = process_frame_upright(rgba, src_w, src_h, frame.rotation, render);
-        Some((ow, oh, out))
-    } else if render.look_active() {
-        let mut rgba = vec![0u8; src_w * src_h * 4];
-        let (got_w, got_h) = frame.write_rgba_near_unrotated(max_dim, &mut rgba, src_w * 4);
-        if got_w != src_w || got_h != src_h {
-            return None;
-        }
-        color_pass_rgba(&mut rgba, src_w, src_h, render);
-        Some((src_w, src_h, rgba))
-    } else {
-        None
+        let smaller = oc_player::reduced(&frame.frame, max_dim);
+        let pixels = if space == 0 { Pixels::Rgba8 } else { Pixels::Rgb10 };
+        write_pixels(smaller.as_ref().unwrap_or(&frame.frame), render, pixels, out, stride);
     };
+    let turned = geom_active.then(|| {
+        let mut pixels = vec![0u8; src_w * src_h * 4];
+        write(&mut pixels, src_w * 4);
+        apply_geometry_upright(pixels, src_w, src_h, frame.rotation, render)
+    });
 
-    let (width, height) = match &software {
-        Some((w, h, _)) => (*w, *h),
-        None => (src_w, src_h),
-    };
+    let (width, height) = turned.as_ref().map_or((src_w, src_h), |(w, h, _)| (*w, *h));
     let want = WindowConfig {
         width,
         height,
-        transform: if geom_active {
-            TRANSFORM_IDENTITY
-        } else {
-            transform_of(frame.rotation)
-        },
-        format: WINDOW_FORMAT_RGBA_8888,
+        transform: if geom_active { TRANSFORM_IDENTITY } else { transform_of(frame.rotation) },
+        space,
     };
     if *config != Some(want) {
-        let geom = unsafe {
-            ANativeWindow_setBuffersGeometry(
-                window.raw,
-                want.width as i32,
-                want.height as i32,
-                want.format,
-            )
-        };
+        let format = if space == 0 { WINDOW_FORMAT_RGBA_8888 } else { WINDOW_FORMAT_RGBA_1010102 };
+        let geom = unsafe { ANativeWindow_setBuffersGeometry(window.raw, width as i32, height as i32, format) };
         if geom != 0 {
             log_line(6, &format!("setBuffersGeometry failed: {geom}"));
+            return None;
+        }
+        if !set_data_space(window, space) {
+            log_line(5, &format!("setBuffersDataSpace failed: {space:#x}"));
             return None;
         }
         let tr = unsafe { ANativeWindow_setBuffersTransform(window.raw, want.transform) };
@@ -335,47 +378,31 @@ fn present(
         log_line(6, &format!("ANativeWindow_lock failed: {lock}"));
         return None;
     }
-    let mut written = false;
-    if !buffer.bits.is_null()
+    let format = if space == 0 { WINDOW_FORMAT_RGBA_8888 } else { WINDOW_FORMAT_RGBA_1010102 };
+    let written = !buffer.bits.is_null()
+        && buffer.format == format
         && (buffer.width as usize) >= width
         && (buffer.height as usize) >= height
-        && (buffer.stride as usize) >= width
-    {
+        && (buffer.stride as usize) >= width;
+    if written {
+        // Pixels have four bytes in both formats.
         let stride = buffer.stride as usize * 4;
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(buffer.bits as *mut u8, stride * height)
-        };
-        match &software {
-            Some((w, h, pixels)) if *w == width && *h == height => {
-                let row_bytes = width * 4;
-                for y in 0..height {
-                    let src_start = y * row_bytes;
-                    let dst_start = y * stride;
-                    if src_start + row_bytes <= pixels.len()
-                        && dst_start + row_bytes <= dst.len()
-                    {
-                        dst[dst_start..dst_start + row_bytes]
-                            .copy_from_slice(&pixels[src_start..src_start + row_bytes]);
-                    }
+        let dst = unsafe { std::slice::from_raw_parts_mut(buffer.bits as *mut u8, stride * height) };
+        match &turned {
+            Some((_, _, pixels)) => {
+                for (to, from) in dst.chunks_mut(stride).zip(pixels.chunks_exact(width * 4)) {
+                    to[..width * 4].copy_from_slice(from);
                 }
-                written = true;
             }
-            Some(_) => {}
-            None => {
-                let (got_w, got_h) = frame.write_rgba_near_unrotated(max_dim, dst, stride);
-                written = got_w == width && got_h == height;
-            }
+            None => write(dst, stride),
         }
     }
     let post = unsafe { ANativeWindow_unlockAndPost(window.raw) };
     if post != 0 {
         log_line(6, &format!("ANativeWindow_unlockAndPost failed: {post}"));
-        None
-    } else if written {
-        Some((display_dims.0 as u32, display_dims.1 as u32))
-    } else {
-        None
+        return None;
     }
+    written.then_some((display_dims.0 as u32, display_dims.1 as u32))
 }
 
 struct AudioOut {
@@ -855,6 +882,8 @@ struct Control {
     render_seq: u64,
     /// Preview volume gain (0 = muted).
     volume: f32,
+    /// What the screen shows of HDR; see [`window_space`].
+    hdr_types: u32,
 }
 
 fn pack_display(width: u32, height: u32) -> u64 {
@@ -941,6 +970,7 @@ impl NativeSession {
                 render: RenderConfig::default(),
                 render_seq: 0,
                 volume: 1.0,
+                hdr_types: 0,
             }),
             cv: Condvar::new(),
             progress: AtomicI64::new(i64::MIN),
@@ -997,6 +1027,19 @@ impl NativeSession {
         }
         self.shared.cv.notify_all();
         Ok(())
+    }
+
+    /// Tells which kinds of HDR the screen shows, for [`window_space`].
+    pub(crate) fn set_hdr_types(&self, types: u32) {
+        {
+            let mut ctl = lock_ctl(&self.shared);
+            if ctl.hdr_types == types {
+                return;
+            }
+            ctl.hdr_types = types;
+            ctl.render_seq = ctl.render_seq.wrapping_add(1);
+        }
+        self.shared.cv.notify_all();
     }
 
     /// Preview gain for the audio path (0 mutes; export uses the mute flag).
@@ -1142,6 +1185,8 @@ fn run_session(
     let mut needs_preview = !play_now;
     let mut applied_render_seq: u64 = 0;
     let mut redraw = false;
+    let mut asked_types: u32 = 0;
+    let mut hdr_types: u32 = 0;
 
     if thread_playing {
         audio.start();
@@ -1149,7 +1194,7 @@ fn run_session(
 
     loop {
         // Pick up commands queued by the UI thread.
-        let (stop, window_cmd, seek_req, desired_playing, render, render_seq, volume) = {
+        let (stop, window_cmd, seek_req, desired_playing, render, render_seq, volume, wanted_types) = {
             let mut ctl = lock_ctl(shared);
             (
                 ctl.stop,
@@ -1159,6 +1204,7 @@ fn run_session(
                 ctl.render.clone(),
                 ctl.render_seq,
                 ctl.volume,
+                ctl.hdr_types,
             )
         };
         if stop {
@@ -1171,6 +1217,10 @@ fn run_session(
         } else {
             i64::MAX
         };
+        if wanted_types != asked_types {
+            asked_types = wanted_types;
+            hdr_types = wanted_types;
+        }
         if render_seq != applied_render_seq {
             applied_render_seq = render_seq;
             window_config = None;
@@ -1181,7 +1231,7 @@ fn run_session(
             window_config = None;
             shared.window_done.store(seq, Ordering::Release);
             if let (Some(win), Some(frame)) = (active_window.as_mut(), last_frame.as_ref()) {
-                if let Some((dw, dh)) = present(win, &mut window_config, frame, &render) {
+                if let Some((dw, dh)) = present(win, &mut window_config, frame, &render, &mut hdr_types) {
                     shared.display.store(pack_display(dw, dh), Ordering::Release);
                 }
             }
@@ -1235,7 +1285,7 @@ fn run_session(
                     Ok(TrimmedFetch::Frame(frame)) | Ok(TrimmedFetch::Wrapped(frame)) => {
                         shared.progress.store(frame.pts_ns, Ordering::Release);
                         if let Some(win) = active_window.as_mut() {
-                            if let Some((dw, dh)) = present(win, &mut window_config, &frame, &render) {
+                            if let Some((dw, dh)) = present(win, &mut window_config, &frame, &render, &mut hdr_types) {
                                 shared.display.store(pack_display(dw, dh), Ordering::Release);
                             }
                         }
@@ -1250,7 +1300,7 @@ fn run_session(
                 redraw = false;
                 if let Some(frame) = last_frame.as_ref() {
                     if let Some(win) = active_window.as_mut() {
-                        if let Some((dw, dh)) = present(win, &mut window_config, frame, &render) {
+                        if let Some((dw, dh)) = present(win, &mut window_config, frame, &render, &mut hdr_types) {
                             shared.display.store(pack_display(dw, dh), Ordering::Release);
                         }
                     }
@@ -1388,7 +1438,7 @@ fn run_session(
             let frame = pending_video.take().unwrap();
             shared.progress.store(frame.pts_ns, Ordering::Release);
             if let Some(win) = active_window.as_mut() {
-                if let Some((dw, dh)) = present(win, &mut window_config, &frame, &render) {
+                if let Some((dw, dh)) = present(win, &mut window_config, &frame, &render, &mut hdr_types) {
                     shared.display.store(pack_display(dw, dh), Ordering::Release);
                 }
             }

@@ -96,6 +96,33 @@ class PackedGainMap(
     }
 }
 
+/**
+ * The curves of HDR video that the screen shows: 1 for PQ, 2 for HLG, as
+ * `grade::SCREEN_PQ` and `grade::SCREEN_HLG` in `android/oc-heic-jni`.  Windows
+ * can say which curve their buffers have since Android 9.
+ */
+fun screenHdrTypes(context: Context): Int {
+    if (Build.VERSION.SDK_INT < 28) return 0
+    val display = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY) ?: return 0
+    val types = if (Build.VERSION.SDK_INT >= 34) {
+        display.mode.supportedHdrTypes
+    } else {
+        @Suppress("DEPRECATION")
+        display.hdrCapabilities?.supportedHdrTypes
+    }
+    return hdrTypeBits(types ?: intArrayOf())
+}
+
+/** @see screenHdrTypes */
+fun hdrTypeBits(types: IntArray): Int = types.fold(0) { bits, type ->
+    bits or when (type) {
+        // HDR10 and HDR10+ both have the PQ curve.
+        Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS -> 1
+        Display.HdrCapabilities.HDR_TYPE_HLG -> 2
+        else -> 0
+    }
+}
+
 /** Whether the screen can show more than SDR, and the system can use a gain map. */
 fun screenShowsHdr(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < 34) return false

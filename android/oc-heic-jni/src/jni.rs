@@ -989,6 +989,23 @@ pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_native
     }
 }
 
+/// Kotlin: `PlaybackNative.nativeSetHdrTypes(Long, Int)`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetHdrTypes(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+    types: i32,
+) {
+    if env.is_null() {
+        return;
+    }
+    if let Some(session) = unsafe { self::session(env, session) } {
+        session.set_hdr_types(types as u32);
+    }
+}
+
 /// Kotlin: `PlaybackNative.nativeSetTrim(Long, Long, Long)`
 #[cfg(target_os = "android")]
 #[no_mangle]

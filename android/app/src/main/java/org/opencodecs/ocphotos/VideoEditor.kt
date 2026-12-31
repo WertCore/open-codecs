@@ -128,6 +128,7 @@ class VideoEditor(
     private lateinit var overlay: FrameLayout
     private lateinit var stage: FrameLayout
     private lateinit var rustVideo: RustVideoView
+    private lateinit var titleView: TextView
     private lateinit var loading: ProgressBar
     private lateinit var errorText: TextView
     private lateinit var strip: TrimStripView
@@ -263,7 +264,7 @@ class VideoEditor(
         }
         speakerGlyph = speakerButton.findViewWithTag("glyph")
         headerRow.addView(speakerButton)
-        val title = TextView(activity).apply {
+        titleView = TextView(activity).apply {
             text = str(R.string.video_editor_title)
             Ui.barTextSize(this, 13f)
             letterSpacing = 0.18f
@@ -278,7 +279,7 @@ class VideoEditor(
                 marginEnd = dp(10)
             }
         }
-        headerRow.addView(title)
+        headerRow.addView(titleView)
         moreButton = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             background = Ui.glassDark(activity, 24f)
@@ -670,6 +671,10 @@ class VideoEditor(
         updateTimeLabel()
         loading.visibility = View.GONE
         errorText.visibility = View.GONE
+        if (info.hdr) {
+            titleView.text = str(R.string.video_editor_title_hdr)
+            titleView.contentDescription = str(R.string.video_editor_hdr_description)
+        }
         rustVideo.visibility = View.VISIBLE
         rustVideo.start(native, playerHandle, info, playNow = true, loop = true)
         ready = true

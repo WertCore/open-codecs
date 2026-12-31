@@ -4,7 +4,7 @@
 //! All integers are big-endian unless stated otherwise (the PCM16 audio
 //! payload is little-endian).  Formats:
 //!
-//! * **Info (77 bytes, version 1)**
+//! * **Info (78 bytes, version 1)**
 //!   ```text
 //!   offset 0      version (1)
 //!   offset 1..9   duration_ns (i64)
@@ -18,6 +18,7 @@
 //!   offset 29..45 video codec name, ASCII, zero-padded to 16 bytes
 //!   offset 45..61 audio codec name, ASCII, zero-padded to 16 bytes
 //!   offset 61..77 container name, ASCII, zero-padded to 16 bytes
+//!   offset 77     whether the container says that the video is HDR (0/1)
 //!   ```
 //! * **Video frame (version 1, 36-byte header)**
 //!   ```text
@@ -63,7 +64,7 @@ pub const FORMAT_NV12: u8 = 1;
 /// P010 (10-bit 4:2:0 semi-planar, 16-bit little-endian words).
 pub const FORMAT_P010: u8 = 2;
 
-pub const INFO_HEADER_SIZE: usize = 77;
+pub const INFO_HEADER_SIZE: usize = 78;
 /// 0 without sound, 1 with sound, 2 with sound that cannot be decoded.
 const HAS_AUDIO: usize = 22;
 /// The videos in motion photos take a few seconds.
@@ -187,7 +188,7 @@ fn fixed_name(out: &mut Vec<u8>, name: &str) {
     out.resize(out.len() + (16 - take), 0);
 }
 
-/// Pack [`MediaInfo`] into the 77-byte info buffer documented above.
+/// Pack [`MediaInfo`] into the 78-byte info buffer documented above.
 pub fn pack_info(info: &MediaInfo) -> Vec<u8> {
     let mut out = Vec::with_capacity(INFO_HEADER_SIZE);
     out.push(1u8);
@@ -228,6 +229,7 @@ pub fn pack_info(info: &MediaInfo) -> Vec<u8> {
         info.audio.as_ref().map(|a| a.codec.as_str()).unwrap_or(""),
     );
     fixed_name(&mut out, &info.container);
+    out.push(info.video.as_ref().is_some_and(|video| matches!(video.transfer, 16 | 18)) as u8);
     debug_assert_eq!(out.len(), INFO_HEADER_SIZE);
     out
 }
@@ -334,6 +336,7 @@ mod tests {
                 height: 64,
                 rotation: 0,
                 fps: 10.0,
+                transfer: 18,
             }),
             audio: Some(AudioInfo {
                 codec: "aac".to_string(),
@@ -360,6 +363,7 @@ mod tests {
             let end = slice.iter().position(|&b| b == 0).unwrap_or(16);
             std::str::from_utf8(&slice[..end]).unwrap().to_string()
         };
+        assert_eq!(packed[77], 1);
         assert_eq!(name(29), "avc");
         assert_eq!(name(45), "aac");
         assert_eq!(name(61), "mp4");

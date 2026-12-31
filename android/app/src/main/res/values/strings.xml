@@ -40,6 +40,8 @@
     <string name="discard">Discard</string>
     <string name="keep_editing">Keep editing</string>
     <string name="video_editor_title">VIDEO</string>
+    <string name="video_editor_title_hdr">VIDEO · HDR</string>
+    <string name="video_editor_hdr_description">HDR video. An edited video stays HDR.</string>
     <string name="video_tool_video">Video</string>
     <string name="video_tool_audio">Audio Mix</string>
     <string name="video_audio_mute">Mute audio</string>

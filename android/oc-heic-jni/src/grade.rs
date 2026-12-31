@@ -281,7 +281,7 @@ pub trait Sample: Copy + Default + Send + Sync + 'static {
     fn from_bits(v: u32) -> Self;
     fn bits(self) -> u32;
     /// Samples that are of this type.
-    fn slice(samples: Samples) -> Option<&[Self]>;
+    fn slice(samples: Samples<'_>) -> Option<&[Self]>;
 }
 
 impl Sample for u8 {
@@ -297,7 +297,7 @@ impl Sample for u8 {
     fn bits(self) -> u32 {
         self as u32
     }
-    fn slice(samples: Samples) -> Option<&[u8]> {
+    fn slice(samples: Samples<'_>) -> Option<&[u8]> {
         match samples {
             Samples::Bytes(samples) => Some(samples),
             _ => None,
@@ -318,7 +318,7 @@ impl Sample for u16 {
     fn bits(self) -> u32 {
         self as u32
     }
-    fn slice(samples: Samples) -> Option<&[u16]> {
+    fn slice(samples: Samples<'_>) -> Option<&[u16]> {
         match samples {
             Samples::Words(samples) => Some(samples),
             _ => None,
@@ -550,6 +550,23 @@ pub enum Pixels {
     /// Ten bits each of red, green and blue from the lowest on, with the curve
     /// and primaries of the video, and two bits of alpha.
     Rgb10,
+}
+
+/// The kinds of HDR that a screen can show, as bits.
+pub const SCREEN_PQ: u32 = 1;
+pub const SCREEN_HLG: u32 = 2;
+
+/// The `ADataSpace` for a window with [`Pixels::Rgb10`] of a video. `None` when
+/// the video is not HDR, or the screen shows no such HDR.
+pub fn window_space(color: Color, screen: u32) -> Option<i32> {
+    // Standard, transfer and range in their fields: BT.2020 or P3, and all values.
+    let standard = if matches!(color.primaries, 11 | 12) { 10 } else { 6 };
+    let transfer = match color.transfer {
+        16 if screen & SCREEN_PQ != 0 => 7,
+        18 if screen & SCREEN_HLG != 0 => 8,
+        _ => return None,
+    };
+    Some(standard << 16 | transfer << 22 | 1 << 27)
 }
 
 /// The frame with its look as pixels of four bytes, in coded orientation. Rows
@@ -1202,6 +1219,15 @@ mod tests {
         for filter in [0, 2] {
             edited::<u8>(&grey, 0, &RenderConfig { filter, ..Default::default() });
         }
+    }
+
+    #[test]
+    fn data_spaces_are_those_of_android() {
+        // ADATASPACE_BT2020_PQ and ADATASPACE_BT2020_HLG.
+        assert_eq!(window_space(PQ, SCREEN_PQ), Some(163_971_072));
+        assert_eq!(window_space(HLG, SCREEN_PQ | SCREEN_HLG), Some(168_165_376));
+        assert_eq!(window_space(HLG, SCREEN_PQ), None);
+        assert_eq!(window_space(BT709, SCREEN_PQ | SCREEN_HLG), None);
     }
 
     #[test]

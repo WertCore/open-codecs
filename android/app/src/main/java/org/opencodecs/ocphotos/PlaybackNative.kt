@@ -3,7 +3,7 @@ package org.opencodecs.ocphotos
 import android.view.Surface
 
 /**
- * Media metadata returned by [PlaybackNative.info] (77-byte v1 buffer,
+ * Media metadata returned by [PlaybackNative.info] (78-byte v1 buffer,
  * big-endian; see the Rust `playback` module in `android/oc-heic-jni`).
  */
 data class PlaybackInfo(
@@ -20,6 +20,8 @@ data class PlaybackInfo(
     val videoCodec: String,
     val audioCodec: String,
     val container: String,
+    /** The video has the PQ or HLG curve, by what its file says. */
+    val hdr: Boolean = false,
 )
 
 /**
@@ -155,6 +157,12 @@ class PlaybackNative {
     external fun nativeSetVolume(session: Long, gain: Float)
 
     /**
+     * Tells which HDR the screen shows, as [screenHdrTypes] gives it.  HDR video
+     * goes to the screen as it is then, and is mapped to SDR otherwise.
+     */
+    external fun nativeSetHdrTypes(session: Long, types: Int)
+
+    /**
      * Restricts playback to `[startNs, endNs)` (looping inside the range
      * when the session loops); `endNs` 0 means the end of the media.
      */
@@ -193,7 +201,7 @@ class PlaybackNative {
         const val EVENT_ERROR = 8
 
         const val INFO_VERSION = 1
-        const val INFO_SIZE = 77
+        const val INFO_SIZE = 78
         const val VIDEO_VERSION = 1
         const val VIDEO_HEADER_SIZE = 36
         const val AUDIO_VERSION = 1
@@ -241,6 +249,7 @@ class PlaybackNative {
                 videoCodec = fixedName(packed, 29),
                 audioCodec = fixedName(packed, 45),
                 container = fixedName(packed, 61),
+                hdr = packed[77].toInt() != 0,
             )
         }
 

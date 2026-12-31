@@ -255,6 +255,7 @@ class RustVideoView(context: Context) : FrameLayout(context) {
                 this.native = null
                 return
             }
+            runCatching { native.nativeSetHdrTypes(created, screenHdrTypes(context)) }
             val packed = runCatching { native.nativeDisplaySize(created) }.getOrDefault(0L)
             val displayWidth = (packed ushr 32).toInt()
             val displayHeight = (packed and 0xFFFF_FFFFL).toInt()
