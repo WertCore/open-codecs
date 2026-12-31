@@ -11,8 +11,10 @@
 //! `FindClass` footgun) is never needed: the only class resolved here
 //! is the bootstrap-visible `java/lang/IllegalArgumentException`.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::playback::{PlaybackHandle, FORMAT_P010, FORMAT_RGBA};
 use crate::{decode_heif_capped, pack, DEFAULT_MAX_DIM};
@@ -66,6 +68,79 @@ type FnGetStringUtfChars =
 type FnReleaseStringUtfChars =
     unsafe extern "system" fn(*mut JNIEnv, JObject, *const c_char);
 
+/// The native objects that Kotlin holds, by the number that it knows them by.
+///
+/// Calls come from several threads.  An object that one of them closes lives on
+/// until the others have returned, and a number that is no longer valid is an
+/// error instead of a pointer to freed memory.
+struct Handles<T>(Mutex<(i64, BTreeMap<i64, Arc<T>>)>);
+
+static PLAYERS: Handles<PlaybackHandle> = Handles::new();
+#[cfg(target_os = "android")]
+static SESSIONS: Handles<crate::native::NativeSession> = Handles::new();
+static EXPORTS: Handles<crate::video_edit::ExportState> = Handles::new();
+
+impl<T> Handles<T> {
+    const fn new() -> Handles<T> {
+        Handles(Mutex::new((0, BTreeMap::new())))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, (i64, BTreeMap<i64, Arc<T>>)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, value: T) -> i64 {
+        let mut inner = self.lock();
+        inner.0 += 1;
+        let handle = inner.0;
+        inner.1.insert(handle, Arc::new(value));
+        handle
+    }
+
+    fn get(&self, handle: i64) -> Option<Arc<T>> {
+        self.lock().1.get(&handle).cloned()
+    }
+
+    fn remove(&self, handle: i64) -> Option<Arc<T>> {
+        self.lock().1.remove(&handle)
+    }
+}
+
+/// Strings cross JNI in a variant of UTF-8 in which characters above U+FFFF are
+/// two surrogates of three bytes each, and U+0000 has two bytes.
+fn from_modified_utf8(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let low = |i: usize| bytes.get(at + i).map_or(0, |&b| b as u16 & 0x3F);
+        let (unit, len) = match bytes[at] {
+            b if b < 0x80 => (b as u16, 1),
+            b if b & 0xE0 == 0xC0 => ((b as u16 & 0x1F) << 6 | low(1), 2),
+            b if b & 0xF0 == 0xE0 => ((b as u16 & 0x0F) << 12 | low(1) << 6 | low(2), 3),
+            _ => (0xFFFD, 1),
+        };
+        units.push(unit);
+        at += len;
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn to_modified_utf8(text: &str) -> CString {
+    let mut out = Vec::with_capacity(text.len());
+    for unit in text.encode_utf16() {
+        match unit {
+            1..=0x7F => out.push(unit as u8),
+            0 | 0x80..=0x7FF => out.extend([0xC0 | (unit >> 6) as u8, 0x80 | (unit & 0x3F) as u8]),
+            _ => out.extend([
+                0xE0 | (unit >> 12) as u8,
+                0x80 | (unit >> 6 & 0x3F) as u8,
+                0x80 | (unit & 0x3F) as u8,
+            ]),
+        }
+    }
+    CString::new(out).unwrap_or_default()
+}
+
 /// Load one vtable slot as the requested function-pointer type.
 unsafe fn slot<T>(env: *mut JNIEnv, index: usize) -> T {
     let table = (*env).vtable;
@@ -90,7 +165,7 @@ unsafe fn throw_illegal_argument(env: *mut JNIEnv, message: &str) {
         return;
     }
     let throw_new: FnThrowNew = slot(env, IDX_THROW_NEW);
-    let msg = CString::new(message).unwrap_or_else(|_| CString::new("HEIC decode failed").unwrap());
+    let msg = to_modified_utf8(message);
     throw_new(env, class, msg.as_ptr());
 }
 
@@ -175,7 +250,7 @@ unsafe fn decode_impl(env: *mut JNIEnv, input: JArray, max_dim: u32) -> JArray {
 /// `IllegalArgumentException` with a named `HEIC_UNSUPPORTED[kind]: …`
 /// or `HEIC_INVALID: …` message and returns null.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decode(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decode(
     env: *mut JNIEnv,
     _this: JObject,
     input: JArray,
@@ -192,7 +267,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decode(
 /// (`0` = no cap).  Kotlin passes 4096 for the full-screen viewer
 /// and a smaller cap for thumbnails.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decodeSized(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decodeSized(
     env: *mut JNIEnv,
     _this: JObject,
     input: JArray,
@@ -210,17 +285,14 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decodeSized(
 /// Smoke-test entry point: touching the native library from the viewer
 /// returns this string before any decode is attempted.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_version(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_version(
     env: *mut JNIEnv,
     _this: JObject,
 ) -> JObject {
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
-    let text = CString::new(concat!("oc-heic-jni ", env!("CARGO_PKG_VERSION")))
-        .unwrap_or_else(|_| CString::new("oc-heic-jni").unwrap());
-    unsafe { new_string_utf(env, text.as_ptr()) }
+    unsafe { new_java_string(env, concat!("oc-heic-jni ", env!("CARGO_PKG_VERSION"))) }
 }
 
 // ---------------------------------------------------------------------
@@ -267,9 +339,7 @@ unsafe fn read_java_string(env: *mut JNIEnv, input: JObject) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned();
+    let text = from_modified_utf8(unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes());
     unsafe { release(env, input, ptr) };
     Some(text)
 }
@@ -295,16 +365,16 @@ unsafe fn to_java_bytes(env: *mut JNIEnv, bytes: &[u8]) -> JArray {
     out
 }
 
-/// Reborrow the boxed handle behind a jlong; null handle -> throw.
-unsafe fn handle_ref<'a>(env: *mut JNIEnv, handle: i64) -> Option<&'a PlaybackHandle> {
-    if handle == 0 {
+/// The player with a number; throws when it is closed.
+unsafe fn player(env: *mut JNIEnv, handle: i64) -> Option<Arc<PlaybackHandle>> {
+    let player = PLAYERS.get(handle);
+    if player.is_none() {
         unsafe { throw_illegal_argument(env, "PLAYBACK_INVALID: closed player handle") };
-        return None;
     }
-    Some(unsafe { &*(handle as *const PlaybackHandle) })
+    player
 }
 
-fn playback_error(env: *mut JNIEnv, message: &str) {
+unsafe fn playback_error(env: *mut JNIEnv, message: &str) {
     let mut text = String::from("PLAYBACK_INVALID: ");
     text.push_str(message);
     unsafe { throw_illegal_argument(env, &text) };
@@ -312,7 +382,7 @@ fn playback_error(env: *mut JNIEnv, message: &str) {
 
 /// Kotlin: `PlaybackNative.open(ByteArray): Long`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_open(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_open(
     env: *mut JNIEnv,
     _this: JObject,
     input: JArray,
@@ -327,7 +397,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_open(
         PlaybackHandle::open_bytes(bytes)
     }));
     match result {
-        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)) as i64,
+        Ok(Ok(handle)) => PLAYERS.add(handle),
         Ok(Err(e)) => {
             playback_error(env, &e);
             0
@@ -341,7 +411,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_open(
 
 /// Kotlin: `PlaybackNative.openPath(String): Long`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_openPath(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_openPath(
     env: *mut JNIEnv,
     _this: JObject,
     input: JObject,
@@ -356,7 +426,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_openPath(
         PlaybackHandle::open_path(&path)
     }));
     match result {
-        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)) as i64,
+        Ok(Ok(handle)) => PLAYERS.add(handle),
         Ok(Err(e)) => {
             playback_error(env, &e);
             0
@@ -370,7 +440,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_openPath(
 
 /// Kotlin: `PlaybackNative.info(Long): ByteArray`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_info(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_info(
     env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
@@ -378,7 +448,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_info(
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+    let Some(handle) = (unsafe { player(env, handle) }) else {
         return std::ptr::null_mut();
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.info_packed()));
@@ -401,7 +471,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_info(
 /// 0 = no cap), 1 = NV12, 2 = P010 (planar formats ignore `maxDim`).
 /// Returns null at end of stream.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextVideo(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextVideo(
     env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
@@ -411,7 +481,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextVideo(
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+    let Some(handle) = (unsafe { player(env, handle) }) else {
         return std::ptr::null_mut();
     };
     let format = match format {
@@ -441,7 +511,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextVideo(
 ///
 /// Returns null at end of stream.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextAudio(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextAudio(
     env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
@@ -450,7 +520,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextAudio(
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+    let Some(handle) = (unsafe { player(env, handle) }) else {
         return std::ptr::null_mut();
     };
     let want = if max_frames > 0 { max_frames as usize } else { 1 };
@@ -473,7 +543,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nextAudio(
 
 /// Kotlin: `PlaybackNative.seek(Long, Long): Boolean`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_seek(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_seek(
     env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
@@ -482,7 +552,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_seek(
     if env.is_null() {
         return 0;
     }
-    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+    let Some(handle) = (unsafe { player(env, handle) }) else {
         return 0;
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -503,7 +573,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_seek(
 
 /// Kotlin: `PlaybackNative.useAllThreads(Long): Boolean`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_useAllThreads(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_useAllThreads(
     env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
@@ -511,7 +581,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_useAllThreads
     if env.is_null() {
         return 0;
     }
-    let Some(handle) = (unsafe { handle_ref(env, handle) }) else {
+    let Some(handle) = (unsafe { player(env, handle) }) else {
         return 0;
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -532,29 +602,24 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_useAllThreads
 
 /// Kotlin: `PlaybackNative.close(Long)`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_close(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_close(
     _env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
 ) {
-    if handle != 0 {
-        drop(unsafe { Box::from_raw(handle as *mut PlaybackHandle) });
-    }
+    drop(PLAYERS.remove(handle));
 }
 
 /// Kotlin: `org.opencodecs.ocphotos.PlaybackNative.version(): String`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_version(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_version(
     env: *mut JNIEnv,
     _this: JObject,
 ) -> JObject {
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
-    let text = CString::new(concat!("oc-player-jni ", env!("CARGO_PKG_VERSION")))
-        .unwrap_or_else(|_| CString::new("oc-player-jni").unwrap());
-    unsafe { new_string_utf(env, text.as_ptr()) }
+    unsafe { new_java_string(env, concat!("oc-player-jni ", env!("CARGO_PKG_VERSION"))) }
 }
 
 // ---------------------------------------------------------------------
@@ -565,23 +630,17 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_version(
 // pacing, ANativeWindow rendering and AAudio output with no per-frame JNI.
 
 #[cfg(target_os = "android")]
-unsafe fn session_ref<'a>(
-    env: *mut JNIEnv,
-    handle: i64,
-) -> Option<&'a crate::native::NativeSession> {
-    if handle == 0 {
-        playback_error(env, "closed playback session");
-        return None;
+unsafe fn session(env: *mut JNIEnv, handle: i64) -> Option<Arc<crate::native::NativeSession>> {
+    let session = SESSIONS.get(handle);
+    if session.is_none() {
+        unsafe { playback_error(env, "closed playback session") };
     }
-    Some(unsafe { &*(handle as *const crate::native::NativeSession) })
+    session
 }
 
-#[cfg(target_os = "android")]
 unsafe fn new_java_string(env: *mut JNIEnv, text: &str) -> JObject {
     let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
-    let clean = text.replace('\0', " ");
-    let c = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
-    unsafe { new_string_utf(env, c.as_ptr()) }
+    unsafe { new_string_utf(env, to_modified_utf8(text).as_ptr()) }
 }
 
 /// Kotlin: `PlaybackNative.nativeStart(Long, Surface?, Boolean, Boolean): Long`
@@ -591,7 +650,7 @@ unsafe fn new_java_string(env: *mut JNIEnv, text: &str) -> JObject {
 /// `nativeSetSurface`.  Returns the session handle, or 0 after throwing.
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeStart(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeStart(
     env: *mut JNIEnv,
     _this: JObject,
     player_handle: i64,
@@ -602,19 +661,22 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeStart(
     if env.is_null() {
         return 0;
     }
-    if player_handle == 0 {
+    let Some(playback) = PLAYERS.remove(player_handle) else {
         playback_error(env, "closed player handle");
         return 0;
-    }
-    let playback = unsafe { Box::from_raw(player_handle as *mut PlaybackHandle) };
+    };
+    let Ok(playback) = Arc::try_unwrap(playback) else {
+        playback_error(env, "the player is in use");
+        return 0;
+    };
     let window = unsafe {
         crate::native::window_from_surface(env as *mut c_void, surface as *mut c_void)
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        crate::native::NativeSession::start(*playback, window, play_now != 0, loop_video != 0)
+        crate::native::NativeSession::start(playback, window, play_now != 0, loop_video != 0)
     }));
     match result {
-        Ok(Ok(session)) => Box::into_raw(Box::new(session)) as i64,
+        Ok(Ok(session)) => SESSIONS.add(session),
         Ok(Err(e)) => {
             playback_error(env, &e);
             0
@@ -629,7 +691,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeStart(
 /// Kotlin: `PlaybackNative.nativeSetSurface(Long, Surface?): Boolean`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetSurface(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetSurface(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -638,7 +700,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetSurf
     if env.is_null() {
         return 0;
     }
-    let Some(session) = (unsafe { session_ref(env, session) }) else {
+    let Some(session) = (unsafe { self::session(env, session) }) else {
         return 0;
     };
     let window = unsafe {
@@ -653,7 +715,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetSurf
 /// Packed `(width << 32) | height` of the presentation-orientation video.
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeDisplaySize(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeDisplaySize(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -661,7 +723,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeDisplay
     if env.is_null() {
         return 0;
     }
-    let Some(session) = (unsafe { session_ref(env, session) }) else {
+    let Some(session) = (unsafe { self::session(env, session) }) else {
         return 0;
     };
     let (width, height) = session.display_size();
@@ -671,7 +733,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeDisplay
 /// Kotlin: `PlaybackNative.nativePlay(Long)`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePlay(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePlay(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -679,7 +741,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePlay(
     if env.is_null() {
         return;
     }
-    if let Some(session) = unsafe { session_ref(env, session) } {
+    if let Some(session) = unsafe { self::session(env, session) } {
         session.play();
     }
 }
@@ -687,7 +749,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePlay(
 /// Kotlin: `PlaybackNative.nativePause(Long)`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePause(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePause(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -695,7 +757,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePause(
     if env.is_null() {
         return;
     }
-    if let Some(session) = unsafe { session_ref(env, session) } {
+    if let Some(session) = unsafe { self::session(env, session) } {
         session.pause();
     }
 }
@@ -703,7 +765,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativePause(
 /// Kotlin: `PlaybackNative.nativeSeek(Long, Long): Boolean`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSeek(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSeek(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -712,7 +774,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSeek(
     if env.is_null() {
         return 0;
     }
-    let Some(session) = (unsafe { session_ref(env, session) }) else {
+    let Some(session) = (unsafe { self::session(env, session) }) else {
         return 0;
     };
     session.seek(pts_ns);
@@ -722,7 +784,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSeek(
 /// Kotlin: `PlaybackNative.nativeTakeProgress(Long): Long`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeProgress(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeProgress(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -730,7 +792,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakePro
     if env.is_null() {
         return i64::MIN;
     }
-    match unsafe { session_ref(env, session) } {
+    match unsafe { self::session(env, session) } {
         Some(session) => session.take_progress(),
         None => i64::MIN,
     }
@@ -739,7 +801,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakePro
 /// Kotlin: `PlaybackNative.nativeTakeEvents(Long): Int`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeEvents(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeEvents(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -747,7 +809,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeEve
     if env.is_null() {
         return 0;
     }
-    match unsafe { session_ref(env, session) } {
+    match unsafe { self::session(env, session) } {
         Some(session) => session.take_events(),
         None => 0,
     }
@@ -756,7 +818,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeEve
 /// Kotlin: `PlaybackNative.nativeTakeError(Long): String?`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeError(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeError(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -764,7 +826,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeErr
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(session) = (unsafe { session_ref(env, session) }) else {
+    let Some(session) = (unsafe { self::session(env, session) }) else {
         return std::ptr::null_mut();
     };
     match session.take_error() {
@@ -776,14 +838,12 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeTakeErr
 /// Kotlin: `PlaybackNative.nativeRelease(Long)`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeRelease(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeRelease(
     _env: *mut JNIEnv,
     _this: JObject,
     session: i64,
 ) {
-    if session != 0 {
-        drop(unsafe { Box::from_raw(session as *mut crate::native::NativeSession) });
-    }
+    drop(SESSIONS.remove(session));
 }
 
 /// Kotlin: `PlaybackNative.nativeSetRender(Long, ByteArray): Boolean`
@@ -793,7 +853,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeRelease
 /// is malformed.
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetRender(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetRender(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -802,7 +862,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetRend
     if env.is_null() {
         return 0;
     }
-    let Some(session) = (unsafe { session_ref(env, session) }) else {
+    let Some(session) = (unsafe { self::session(env, session) }) else {
         return 0;
     };
     let Some(bytes) = (unsafe { read_byte_array(env, config) }) else {
@@ -817,7 +877,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetRend
 /// Kotlin: `PlaybackNative.nativeSetVolume(Long, Float)`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetVolume(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetVolume(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -826,7 +886,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetVolu
     if env.is_null() {
         return;
     }
-    if let Some(session) = unsafe { session_ref(env, session) } {
+    if let Some(session) = unsafe { self::session(env, session) } {
         session.set_volume(gain);
     }
 }
@@ -834,7 +894,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetVolu
 /// Kotlin: `PlaybackNative.nativeSetTrim(Long, Long, Long)`
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetTrim(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetTrim(
     env: *mut JNIEnv,
     _this: JObject,
     session: i64,
@@ -844,7 +904,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetTrim
     if env.is_null() {
         return;
     }
-    if let Some(session) = unsafe { session_ref(env, session) } {
+    if let Some(session) = unsafe { self::session(env, session) } {
         session.set_trim(start_ns, end_ns);
     }
 }
@@ -859,7 +919,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetTrim
 
 /// Kotlin: `VideoExportNative.start(String, String, ByteArray): Long`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_start(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_start(
     env: *mut JNIEnv,
     _this: JObject,
     src: JObject,
@@ -890,7 +950,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_start(
         crate::video_edit::ExportState::start(src_path, out_path, cfg)
     }));
     match result {
-        Ok(state) => Box::into_raw(Box::new(state)) as i64,
+        Ok(state) => EXPORTS.add(state),
         Err(_) => {
             unsafe { throw_illegal_argument(env, "EXPORT_INVALID: export failed to start") };
             0
@@ -900,66 +960,52 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_start(
 
 /// Kotlin: `VideoExportNative.progress(Long): Int`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_progress(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_progress(
     _env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
 ) -> std::os::raw::c_int {
-    if handle == 0 {
-        return -1;
-    }
-    let state = unsafe { &*(handle as *const crate::video_edit::ExportState) };
-    state.progress()
+    EXPORTS.get(handle).map_or(-1, |export| export.progress())
 }
 
 /// Kotlin: `VideoExportNative.error(Long): String?`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_error(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_error(
     env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
 ) -> JObject {
-    if env.is_null() || handle == 0 {
+    if env.is_null() {
         return std::ptr::null_mut();
     }
-    let state = unsafe { &*(handle as *const crate::video_edit::ExportState) };
-    let Some(text) = state.error() else {
+    let Some(text) = EXPORTS.get(handle).and_then(|export| export.error()) else {
         return std::ptr::null_mut();
     };
-    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
-    let clean = text.replace('\0', " ");
-    let c = CString::new(clean).unwrap_or_else(|_| CString::new("export failed").unwrap());
-    unsafe { new_string_utf(env, c.as_ptr()) }
+    unsafe { new_java_string(env, &text) }
 }
 
 /// Kotlin: `VideoExportNative.cancel(Long)`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_cancel(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_cancel(
     _env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
 ) {
-    if handle == 0 {
-        return;
+    if let Some(export) = EXPORTS.get(handle) {
+        export.cancel();
     }
-    let state = unsafe { &*(handle as *const crate::video_edit::ExportState) };
-    state.cancel();
 }
 
 /// Kotlin: `VideoExportNative.release(Long)`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_release(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_release(
     _env: *mut JNIEnv,
     _this: JObject,
     handle: i64,
 ) {
-    if handle == 0 {
-        return;
+    if let Some(export) = EXPORTS.remove(handle) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| export.stop()));
     }
-    let state = unsafe { Box::from_raw(handle as *mut crate::video_edit::ExportState) };
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        state.stop();
-    }));
 }
 
 // ---------------------------------------------------------------------
@@ -1019,7 +1065,7 @@ where
 /// 19-byte v2 RGBA buffer, downscaled so the longest edge is at most
 /// `max_dim` (`0` = no cap).
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_decode(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_decode(
     env: *mut JNIEnv,
     _this: JObject,
     input: JArray,
@@ -1043,7 +1089,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_decode(
 ///
 /// Encodes packed RGBA (width * height * 4 bytes) as an RGBA PNG.
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodePng(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodePng(
     env: *mut JNIEnv,
     _this: JObject,
     rgba: JArray,
@@ -1065,7 +1111,7 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodePng(
 ///
 /// Encodes packed RGBA as a baseline 4:4:4 JPEG at `quality` (1..=100).
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodeJpeg(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodeJpeg(
     env: *mut JNIEnv,
     _this: JObject,
     rgba: JArray,
@@ -1088,15 +1134,43 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_encodeJpeg(
 
 /// Kotlin: `ImageNative.version(): String`
 #[no_mangle]
-pub extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_version(
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_version(
     env: *mut JNIEnv,
     _this: JObject,
 ) -> JObject {
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
-    let text = CString::new(concat!("oc-image-jni ", env!("CARGO_PKG_VERSION")))
-        .unwrap_or_else(|_| CString::new("oc-image-jni").unwrap());
-    unsafe { new_string_utf(env, text.as_ptr()) }
+    unsafe { new_java_string(env, concat!("oc-image-jni ", env!("CARGO_PKG_VERSION"))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strings_keep_all_characters() {
+        for text in ["", "a.mp4", "Å é 写真", "🎉 party 👨‍👩‍👧.mov", "nul\0nul"] {
+            let bytes = to_modified_utf8(text);
+            assert!(!bytes.as_bytes().iter().any(|&b| b >= 0xF0));
+            assert_eq!(from_modified_utf8(bytes.as_bytes()), text);
+        }
+        // Damaged input does not panic.
+        for bytes in [&[0xE0][..], &[0xC3], &[0xED, 0xA0, 0x80], &[0xFF, 0x41]] {
+            from_modified_utf8(bytes);
+        }
+    }
+
+    #[test]
+    fn a_closed_handle_is_an_error_and_not_freed_memory() {
+        static NUMBERS: Handles<Vec<u8>> = Handles::new();
+        let first = NUMBERS.add(vec![1]);
+        let second = NUMBERS.add(vec![2]);
+        let used = NUMBERS.get(first).unwrap();
+        assert!(NUMBERS.remove(first).is_some());
+        assert_eq!(*used, [1]);
+        assert!(NUMBERS.get(first).is_none() && NUMBERS.remove(first).is_none());
+        assert_eq!(*NUMBERS.get(second).unwrap(), [2]);
+        assert!(NUMBERS.get(0).is_none());
+    }
 }

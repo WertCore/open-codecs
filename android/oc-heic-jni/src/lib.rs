@@ -40,8 +40,10 @@
 //! of a generic failure.  Orientation (`irot`/`imir`/`clap`) is already
 //! applied by `oc-heif`; Kotlin must not apply EXIF rotation again.
 
+pub mod export;
 pub mod image;
-pub mod jni;
+mod jni;
+pub mod mp4_writer;
 #[cfg(target_os = "android")]
 pub mod native;
 pub mod playback;

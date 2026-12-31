@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.system.ErrnoException
+import android.system.OsConstants
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -40,6 +42,12 @@ class MediaSaver(private val context: Context) {
         val (extension, mime) = if (jpeg) "jpg" to "image/jpeg" else "png" to "image/png"
         return create(baseName(original) + suffix, extension, mime, original, copyExif = jpeg) { it.write(bytes) }
     }
+
+    /** Saves an edited video of [original], which is in [file]. */
+    fun saveVideo(file: File, original: PhotoItem, suffix: String): Uri =
+        create(baseName(original) + suffix, "mp4", "video/mp4", original) { out ->
+            file.inputStream().use { it.copyTo(out, 256 * 1024) }
+        }
 
     private fun create(
         base: String,
@@ -125,10 +133,15 @@ class MediaSaver(private val context: Context) {
             ?: item.mime.substringAfter('/', "").takeIf { it.matches(Regex("[a-z0-9]{1,5}")) }
             ?: "bin"
 
-    private companion object {
-        const val JPEG_QUALITY = 95
+    companion object {
+        /** Whether a write failed because the storage is full. */
+        fun isStorageFull(error: Throwable?): Boolean = generateSequence(error) { it.cause }.take(8).any {
+            it is ErrnoException && it.errno == OsConstants.ENOSPC || it.message?.contains("ENOSPC") == true
+        }
 
-        val EXIF_TAGS = arrayOf(
+        private const val JPEG_QUALITY = 95
+
+        private val EXIF_TAGS = arrayOf(
             ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL,
             ExifInterface.TAG_DATETIME_DIGITIZED, ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
             "OffsetTime", "OffsetTimeOriginal",
