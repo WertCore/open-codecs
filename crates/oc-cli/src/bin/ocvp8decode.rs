@@ -9,10 +9,10 @@
 
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::process::ExitCode;
 
-use oc_media::{fourcc, Codec, Frame};
+use oc_cli::output::Output;
+use oc_media::{fourcc, Codec};
 
 fn usage() -> ExitCode {
     eprintln!("usage: ocvp8decode <input.ivf|input.mp4|input.mkv> <output.yuv> [--frames N]");
@@ -53,12 +53,16 @@ fn main() -> ExitCode {
     // Named directly: the registry would link every other codec too.
     let codec = &oc_codecs::vp8::VP8;
     let mut decoder = codec.create();
-    let mut frames: Vec<Frame> = Vec::new();
+    let mut output = Output::new(Some(args[1].clone()), limit);
 
     macro_rules! feed {
         ($unit:expr) => {
             match decoder.decode($unit) {
-                Ok(Some(frame)) => frames.push(frame),
+                Ok(Some(frame)) => {
+                    if let Err(error) = output.write(&frame) {
+                        return fail(error);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => return fail(error),
             }
@@ -99,7 +103,7 @@ fn main() -> ExitCode {
             Err(error) => return fail(format!("{}: {error}", args[0])),
         };
         for (idx, &(offset, size)) in track.sample_table().iter().enumerate() {
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             let sample = match oc_mp4::read_at(&mut file, offset, size as usize) {
@@ -112,7 +116,7 @@ fn main() -> ExitCode {
             };
             for unit in units {
                 feed!(unit);
-                if frames.len() >= limit {
+                if output.full() {
                     break;
                 }
             }
@@ -135,7 +139,7 @@ fn main() -> ExitCode {
         };
         for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
             feed!(sample.data);
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
         }
@@ -149,7 +153,7 @@ fn main() -> ExitCode {
                 return fail("truncated IVF frame");
             }
             feed!(&data[pos..pos + size]);
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             pos += size;
@@ -158,22 +162,24 @@ fn main() -> ExitCode {
         return fail("input is neither an MP4 file, a Matroska file, nor a VP8 IVF stream");
     }
     for frame in decoder.flush() {
-        match frame {
-            Ok(frame) => frames.push(frame),
+        if output.full() {
+            break;
+        }
+        match frame.and_then(|frame| output.write(&frame)) {
+            Ok(()) => {}
             Err(error) => return fail(error),
         }
     }
-    frames.truncate(limit);
-
-    let mut out: Vec<u8> = Vec::new();
-    for frame in &frames {
-        frame.write_planar(&mut out);
+    // Also if there was no frame.
+    if let Err(error) = output.open() {
+        return fail(error);
     }
 
-    if let Err(error) = fs::write(&args[1], &out) {
-        return fail(format!("{}: {error}", args[1]));
-    }
-    let _ = std::io::stdout().flush();
-    println!("wrote {} frames ({} bytes) -> {}", frames.len(), out.len(), args[1]);
+    println!(
+        "wrote {} frames ({} bytes) -> {}",
+        output.frames(),
+        output.bytes(),
+        args[1]
+    );
     ExitCode::SUCCESS
 }
