@@ -199,6 +199,10 @@ pub struct SampleEntry {
     pub bits_per_sample: Option<u16>,
     /// The `esds` decoder-specific info, when the entry carries one.
     pub esds: Option<Vec<u8>>,
+    /// Version of an audio entry; QuickTime files have others than 0.
+    pub version: u16,
+    /// The whole box as it is in the file, to copy it.
+    pub raw: Vec<u8>,
 }
 
 /// A `colr` box that names colours by their numbers in ITU-T H.273, and not
@@ -249,7 +253,23 @@ impl std::fmt::Display for Colr {
 }
 
 impl SampleEntry {
+    /// Parses an entry from its type on, without the size before that.
     pub fn parse(data: &[u8]) -> Result<SampleEntry> {
+        SampleEntry::parse_fields(data).map(|entry| entry.with_raw(data))
+    }
+
+    /// [`SampleEntry::parse`] for a sound track, whose codec may be unknown.
+    pub fn parse_sound(data: &[u8]) -> Result<SampleEntry> {
+        SampleEntry::parse_audio(Buf::new(data).fourcc()?, data).map(|entry| entry.with_raw(data))
+    }
+
+    fn with_raw(mut self, data: &[u8]) -> SampleEntry {
+        self.raw = (data.len() as u32 + 4).to_be_bytes().to_vec();
+        self.raw.extend_from_slice(data);
+        self
+    }
+
+    fn parse_fields(data: &[u8]) -> Result<SampleEntry> {
         let mut b = Buf::new(data);
         let entry_type = b.fourcc()?;
         if entry_type == *b"mp4a" || entry_type == *b".mp3" || entry_type == *b"mp3 " {
@@ -319,7 +339,8 @@ impl SampleEntry {
         b.skip(4)?; // format, already peeked
         b.skip(6)?;
         b.skip(2)?; // data_reference_index
-        b.skip(8)?; // version, revision, vendor
+        let version = b.u16()?;
+        b.skip(6)?; // revision, vendor
         let channels = b.u16()?;
         let bits_per_sample = b.u16()?;
         b.skip(4)?; // compression id, packet size
@@ -329,12 +350,21 @@ impl SampleEntry {
             channels: Some(channels),
             bits_per_sample: Some(bits_per_sample),
             sample_rate: Some(rate),
+            version,
             ..Default::default()
         };
-        // Children start after the 32 bytes consumed above (4 format + 28).
-        let mut children = Buf::new(data);
-        children.skip(32)?;
-        for (typ, payload) in child_boxes(children.rest()) {
+        // QuickTime has more fields in version 1 and 2, and can have the
+        // children one level deeper, in `wave`.
+        b.skip(match version {
+            1 => 16,
+            2 => 36,
+            _ => 0,
+        })?;
+        let mut children: Vec<_> = child_boxes(b.rest()).into_iter().collect();
+        if let Some(wave) = children.iter().find(|(typ, _)| typ == b"wave").map(|&(_, payload)| payload) {
+            children.extend(child_boxes(wave));
+        }
+        for (typ, payload) in children {
             match &typ {
                 b"esds" => {
                     // Keep the raw descriptor chain: callers that need the
@@ -474,6 +504,21 @@ mod audio_tests {
         assert_eq!(entry.sample_rate_hz(), Some(44100));
         assert_eq!(entry.channels, Some(2));
         assert_eq!(entry.bits_per_sample, Some(16));
+    }
+
+    #[test]
+    fn finds_the_configuration_in_quicktime_entries() {
+        let boxed = |kind: &[u8; 4], payload: &[u8]| {
+            [&(payload.len() as u32 + 8).to_be_bytes()[..], kind, payload].concat()
+        };
+        let wave = boxed(b"wave", &[boxed(b"frma", b"mp4a"), boxed(b"esds", &[0, 0, 0, 0, 9]), vec![0, 0, 0, 8, 0, 0, 0, 0]].concat());
+        for (version, more) in [(1, 16), (2, 36)] {
+            let mut data = audio_entry(&[vec![0; more], wave.clone()].concat());
+            data[13] = version;
+            let entry = SampleEntry::parse(&data).unwrap();
+            assert_eq!((entry.version, entry.esds.as_deref()), (version as u16, Some(&[0, 0, 0, 0, 9][..])));
+            assert_eq!(entry.raw[4..], data);
+        }
     }
 
     #[test]

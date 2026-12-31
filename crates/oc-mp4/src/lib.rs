@@ -447,7 +447,11 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
             } else {
                 &first[4..]
             };
-            if let Ok(entry) = SampleEntry::parse(body) {
+            let entry = match &track.handler {
+                b"soun" => SampleEntry::parse_sound(body),
+                _ => SampleEntry::parse(body),
+            };
+            if let Ok(entry) = entry {
                 if entry.width != 0 {
                     track.width = entry.width as u32;
                 }
