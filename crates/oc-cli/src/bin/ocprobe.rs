@@ -225,55 +225,6 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// What the first access units of a DTS track say.
-fn dts_fields<'a>(units: impl Iterator<Item = &'a [u8]>) -> Option<oc_cli::dts::Info> {
-    let Some(info) = oc_cli::dts::describe(units, oc_dts::Options::default()) else {
-        field("audio", "DTS, but no frame found");
-        return None;
-    };
-    field("audio", &info.to_string());
-    if info.source_rate > info.sample_rate {
-        let text = format!("{} Hz; what lies above the rate shown is not decoded", info.source_rate);
-        field("source", &text);
-    }
-    if info.profile == oc_dts::Profile::MasterAudio {
-        let state = if info.lossless {
-            "yes"
-        } else {
-            "not verified for this kind of stream"
-        };
-        field("decodes without loss", state);
-    }
-    if info.beyond {
-        field("beyond the channel bed", "objects or height channels (DTS:X), not decoded");
-    }
-    if info.channel_mask != 0 {
-        field("channel mask", &format!("0x{:x}", info.channel_mask));
-    }
-    if info.unit != 0 {
-        field("samples per access unit", &info.unit.to_string());
-    }
-    if let Some(problem) = &info.problem {
-        field("problem", &problem.to_string());
-    }
-    Some(info)
-}
-
-fn probe_dts(path: &str, size: u64, track: &oc_cli::dts::Track) {
-    println!("=== FILE ===");
-    field("path", path);
-    field("size", &format!("{} ({} bytes)", human(size), size));
-    println!();
-    println!("=== DTS in {} ===", track.container);
-    let info = dts_fields(track.units());
-    let units = track.units().count();
-    field("access units", &units.to_string());
-    if let Some(info) = info.filter(|info| info.sample_rate > 0) {
-        let seconds = units as f64 * info.unit as f64 / info.sample_rate as f64;
-        field("duration", &format!("{seconds:.3} s"));
-    }
-}
-
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
     if File::open(path).is_ok_and(oc_heif::is_sequence) {
         return probe_heif_sequence(path);
@@ -284,8 +235,14 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             if f.read_exact(&mut head).is_ok() && oc_mkv::is_mkv(&head) {
                 return probe_mkv(path);
             }
-            // The start is enough to tell, in a WAVE file as well.
-            let mut start = head.to_vec();
+        }
+    }
+    {
+        let mut head = [0u8; 8192];
+        if let Ok(mut f) = File::open(path) {
+            let n = f.read(&mut head).unwrap_or(0);
+            // The start is enough to tell DTS, in a WAVE file as well.
+            let mut start = head[..n].to_vec();
             let _ = f.take(1 << 17).read_to_end(&mut start);
             let samples = oc_wav::data_chunk(&start);
             if oc_dts::stream::is_dts(&start, 0)
@@ -297,12 +254,6 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                     return Ok(());
                 }
             }
-        }
-    }
-    {
-        let mut head = [0u8; 8192];
-        if let Ok(mut f) = File::open(path) {
-            let n = f.read(&mut head).unwrap_or(0);
             if oc_ts::is_ts(&head[..n]) {
                 return probe_ts(path);
             }
@@ -365,6 +316,13 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         field("fps (from stts)", &format!("{:.3}", track.fps()));
         if let Some(entry) = &track.sample_entry {
             field("sample entry", &entry.codec_name());
+            field("resolution", &format!("{}x{}", track.width, track.height));
+            if let Some((br, mx, av)) = entry.btrt {
+                field(
+                    "btrt (bytes/s, avg)",
+                    &format!("buffer {} max {} avg {}", br, mx, av),
+                );
+            }
             if entry.is_dts() {
                 let mut file = File::open(path)?;
                 let table = track.sample_table();
@@ -373,14 +331,6 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                 });
                 let first = first.collect::<std::io::Result<Vec<_>>>()?;
                 dts_fields(first.iter().map(Vec::as_slice));
-            } else {
-                field("resolution", &format!("{}x{}", track.width, track.height));
-            }
-            if let Some((br, mx, av)) = entry.btrt {
-                field(
-                    "btrt (bytes/s, avg)",
-                    &format!("buffer {} max {} avg {}", br, mx, av),
-                );
             }
             if let Some(colr) = &entry.colr {
                 field("colr", colr);
@@ -788,6 +738,55 @@ fn hdr_like(sps: &Sps) -> bool {
 
 fn print_usage() {
     println!("usage: ocprobe <file.mp4|file.mkv|file.ts|file.heif> [--scan N]");
+}
+
+/// What the first access units of a DTS track say.
+fn dts_fields<'a>(units: impl Iterator<Item = &'a [u8]>) -> Option<oc_cli::dts::Info> {
+    let Some(info) = oc_cli::dts::describe(units, oc_dts::Options::default()) else {
+        field("audio", "DTS, but no frame found");
+        return None;
+    };
+    field("audio", &info.to_string());
+    if info.source_rate > info.sample_rate {
+        let text = format!("{} Hz; what lies above the rate shown is not decoded", info.source_rate);
+        field("source", &text);
+    }
+    if info.profile == oc_dts::Profile::MasterAudio {
+        let state = if info.lossless {
+            "yes"
+        } else {
+            "not verified for this kind of stream"
+        };
+        field("decodes without loss", state);
+    }
+    if info.beyond {
+        field("beyond the channel bed", "objects or height channels (DTS:X), not decoded");
+    }
+    if info.channel_mask != 0 {
+        field("channel mask", &format!("0x{:x}", info.channel_mask));
+    }
+    if info.unit != 0 {
+        field("samples per access unit", &info.unit.to_string());
+    }
+    if let Some(problem) = &info.problem {
+        field("problem", &problem.to_string());
+    }
+    Some(info)
+}
+
+fn probe_dts(path: &str, size: u64, track: &oc_cli::dts::Track) {
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(size), size));
+    println!();
+    println!("=== DTS in {} ===", track.container);
+    let info = dts_fields(track.units());
+    let units = track.units().count();
+    field("access units", &units.to_string());
+    if let Some(info) = info.filter(|info| info.sample_rate > 0) {
+        let seconds = units as f64 * info.unit as f64 / info.sample_rate as f64;
+        field("duration", &format!("{seconds:.3} s"));
+    }
 }
 
 fn probe_ts(path: &str) -> std::io::Result<()> {

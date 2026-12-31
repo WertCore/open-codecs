@@ -27,6 +27,6 @@ oc-mkv = { path = "../oc-mkv" }
 oc-ts = { path = "../oc-ts" }
 oc-mp3 = { path = "../oc-mp3" }
 oc-aac = { path = "../oc-aac" }
-oc-dts = { path = "../oc-dts" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
+oc-dts = { path = "../oc-dts" }
