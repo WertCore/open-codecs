@@ -46,12 +46,6 @@ const ID_TAGS: u32 = 0x1254_C367;
 const ID_CHAPTERS: u32 = 0x1043_A770;
 const ID_ATTACHMENTS: u32 = 0x1941_A469;
 
-/// The most samples, or clusters, of a file of `length` bytes: for each, memory
-/// is taken that is several times what it can have in the file.
-fn most(length: u64) -> usize {
-    1_000_000 + usize::try_from(length / 16).unwrap_or(usize::MAX / 2)
-}
-
 /// An element: where it starts, where its content starts and ends, and whether
 /// its size is known.
 #[derive(Clone, Copy)]
@@ -157,7 +151,8 @@ impl IndexedMovie {
             return Err(Error::NotMkv);
         }
         let ebml = reader.element(0, length).map_err(failed)?.ok_or(Error::NotMkv)?;
-        // A file with the headers alone, for the other parser.
+        // A file with the headers alone, for the other parser, which has limits
+        // for the tracks.
         let mut head = reader.load(0, ebml.end)?;
         let mut places = Vec::new();
         let mut tracks = 0;
@@ -238,7 +233,7 @@ fn index_segment(
                 children.extend(reader.load(child.pos, child.end)?);
             }
             ID_CLUSTER => {
-                if clusters.len() == most(reader.length) {
+                if clusters.len() == max_samples(usize::try_from(reader.length).unwrap_or(usize::MAX)) {
                     return Err(Error::Truncated("cluster list, which is too long for the file"));
                 }
                 clusters.push(child);
@@ -300,7 +295,7 @@ fn index_cluster(
     let mut pos = cluster.start;
     while let Some(child) = reader.element(pos, cluster.end).map_err(failed)? {
         pos = child.end;
-        if places.len() > most(reader.length) {
+        if places.len() > max_samples(usize::try_from(reader.length).unwrap_or(usize::MAX)) {
             return Err(Error::Truncated("sample list, which is too long for the file"));
         }
         match child.id {
