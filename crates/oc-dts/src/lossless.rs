@@ -64,7 +64,7 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
             }
             set.low[ch].append_to(samples);
         }
-        if header.embedded && !header.primary {
+        if header.is_mixed_in() {
             if header.downmix.len() > out.samples.len() {
                 return Err(Error::Malformed("XLL downmix targets"));
             }
@@ -139,7 +139,7 @@ struct CoreScale {
 fn core_scales(sets: &[Set]) -> Vec<CoreScale> {
     let mut scales: Vec<CoreScale> = Vec::new();
     for set in sets {
-        if set.header.embedded && !set.header.primary {
+        if set.header.is_mixed_in() {
             for (scale, target) in scales.iter_mut().zip(&set.header.downmix) {
                 let inverse = target.inverse_scale as i64;
                 scale.factor = (scale.factor * inverse + (1 << 15)) >> 16;

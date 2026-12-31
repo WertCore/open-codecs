@@ -67,6 +67,20 @@ pub struct SetHeader {
 }
 
 impl SetHeader {
+    pub fn bands(&self) -> usize {
+        self.bands.len()
+    }
+
+    /// Some channels are residuals to the core.
+    pub fn needs_core(&self) -> bool {
+        (0..self.channels).any(|ch| self.independent >> ch & 1 == 0)
+    }
+
+    /// The channels before this set contain a mix of it.
+    pub fn is_mixed_in(&self) -> bool {
+        self.embedded && !self.primary
+    }
+
     /// Sampling frequency of frequency band 0 alone.
     pub fn band_rate(&self) -> u32 {
         self.sample_rate / self.bands.len() as u32
@@ -86,6 +100,14 @@ pub struct Set {
     /// High parts of the samples of frequency band 0, by channel.
     pub samples: Vec<Vec<i32>>,
     pub low: Vec<LowPart>,
+}
+
+/// The channel sets of a frame.
+pub struct Sets {
+    pub list: Vec<Set>,
+    /// More follows the channel sets than padding. The standard does not say
+    /// what; DTS:X streams have their height channels and objects there.
+    pub beyond: bool,
 }
 
 /// Common header (Table 8-1).
@@ -116,7 +138,7 @@ const MAX_CHANNELS: usize = 32;
 /// Frequency bands above the first hold what lies beyond 48 kHz. The
 /// standard does not describe the filter that joins them, and lets a decoder
 /// stop at band 0 (clause 8.2.5), which is what happens here.
-pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Vec<Set>, Error> {
+pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
     let header = read_header(data)?;
     let data = data
         .get(..header.frame_size)
@@ -181,6 +203,8 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Vec<Set>, Error> {
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let body = &data[end..];
+    let used = sizes.iter().sum::<usize>();
+    let beyond = body.len() > used.saturating_add(3);
     let read = |field| read_bands(body, &sizes, &sets, &lengths, &header, field);
     let decoders = match read(None) {
         // Table 8-4 codes the parameters of 16-bit audio in four bits, but
@@ -188,7 +212,7 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Vec<Set>, Error> {
         Err(_) if sets.iter().any(|set| set.width <= 16) => read(Some(5))?,
         result => result?,
     };
-    Ok(sets
+    let list = sets
         .into_iter()
         .zip(decoders)
         .map(|(set, decoder)| {
@@ -199,7 +223,8 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Vec<Set>, Error> {
                 low,
             }
         })
-        .collect())
+        .collect();
+    Ok(Sets { list, beyond })
 }
 
 /// Reads frequency band 0 of all segments and channel sets. `field` overrides

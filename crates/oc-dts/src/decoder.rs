@@ -77,6 +77,15 @@ pub struct Frame {
     /// Bits of integer samples, or of the source for `f32` output.
     pub bits: u32,
     pub samples: Samples,
+    /// Every sample is what the encoder was given. Lossless streams are also
+    /// `false` where that has not been shown: content above 48 kHz is left
+    /// out, or the core comes from a part of the standard whose rounding is
+    /// open (intensity coding, X96, 128 times interpolated LFE channel), or
+    /// more than one mix has to be undone.
+    pub lossless: bool,
+    /// The stream has more than the channels returned here, such as the height
+    /// channels and objects of DTS:X.
+    pub beyond: bool,
     /// An extension that was left out because it is damaged or unsupported.
     pub dropped: Option<Error>,
 }
@@ -135,6 +144,16 @@ struct Lossy {
     sets: Vec<ChannelSet>,
     wide: bool,
     keep_mix: bool,
+}
+
+impl Lossy {
+    /// Whether the rounding of every step up to the PCM is known.
+    fn is_settled(&self) -> bool {
+        let extra = self.sets.iter().flat_map(|set| &set.coding);
+        !self.wide
+            && self.core.header.lfe_factor != 128
+            && self.core.coding.iter().chain(extra).all(|c| !c.is_joint())
+    }
 }
 
 /// PCM of one number system by channel, with the speaker of each.
@@ -251,7 +270,7 @@ impl Decoder {
             match self.lossless.push(&xll, asset.stream_id, data) {
                 Ok(Some(frame)) => match xll::decode(&frame, feeds) {
                     Ok(sets) => {
-                        self.lossless_rate = sets[0].header.band_rate();
+                        self.lossless_rate = sets.list[0].header.band_rate();
                         lossless = Some(sets);
                     }
                     Err(error) => note(error),
@@ -287,7 +306,10 @@ impl Decoder {
             .as_ref()
             .map(|lossy| self.synthesise::<f64>(lossy, |decoder| &mut decoder.fixed_banks));
         match lossless {
-            Some(sets) => finish_lossless(profile, sets, planes, dropped),
+            Some(sets) => {
+                let settled = lossy.as_ref().map_or(true, Lossy::is_settled);
+                finish_lossless(profile, sets, planes, settled, dropped)
+            }
             None => {
                 let Some(planes) = planes else {
                     return Err(dropped.unwrap_or(Error::Malformed("no lossless frame yet")));
@@ -614,6 +636,8 @@ fn finish_float(profile: Profile, planes: Planes<f32>, bits: u32, dropped: Optio
         channel_mask,
         bits,
         samples: Samples::F32(interleave(&planes.samples, &order, |v| v)),
+        lossless: false,
+        beyond: false,
         dropped,
     }
 }
@@ -627,14 +651,17 @@ fn finish_fixed(profile: Profile, planes: Planes<f64>, dropped: Option<Error>) -
         channel_mask,
         bits: 24,
         samples: Samples::I32(interleave(&planes.samples, &order, |v| v as i32)),
+        lossless: false,
+        beyond: false,
         dropped,
     }
 }
 
 fn finish_lossless(
     profile: Profile,
-    sets: Vec<xll::Set>,
+    sets: xll::Sets,
     planes: Option<Planes<f64>>,
+    settled: bool,
     dropped: Option<Error>,
 ) -> Result<Frame, Error> {
     let core = planes.map(|planes| CorePcm {
@@ -642,7 +669,13 @@ fn finish_lossless(
         samples: planes.samples,
         sample_rate: planes.sample_rate,
     });
-    let out = lossless::assemble(sets, core.as_ref())?;
+    let beyond = sets.beyond;
+    let list = sets.list;
+    let from_core = list.iter().any(|set| set.header.needs_core());
+    let mixes = list.iter().filter(|set| set.header.is_mixed_in()).count();
+    let lossless =
+        list.iter().all(|set| set.header.bands() == 1) && (settled || !from_core) && mixes < 2;
+    let out = lossless::assemble(list, core.as_ref())?;
     let (order, channel_mask) = layout::output_order(&out.speakers);
     Ok(Frame {
         profile,
@@ -651,6 +684,8 @@ fn finish_lossless(
         channel_mask,
         bits: out.bits,
         samples: Samples::I32(interleave(&out.samples, &order, |v| v)),
+        lossless,
+        beyond,
         dropped,
     })
 }
