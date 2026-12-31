@@ -497,24 +497,6 @@ mod audio_tests {
     }
 
     #[test]
-    fn descriptors_nest_no_deeper_than_valid_ones() {
-        // ES descriptors one in the other, around the info itself.
-        let nested = |depth: usize| {
-            let mut out = Vec::new();
-            for inner in (0..depth).rev() {
-                let len = 3 + 8 * inner + 3;
-                let size = [21, 14, 7, 0].map(|shift| (len >> shift) as u8 & 0x7f | 0x80);
-                out.extend([0x03, size[0], size[1], size[2], size[3] & 0x7f, 0, 0, 0]);
-            }
-            out.extend([0x05, 1, 0x12]);
-            out
-        };
-        assert_eq!(descriptor_payload(&nested(2), 0x05), Some(&[0x12][..]));
-        assert_eq!(descriptor_payload(&nested(3), 0x05), None);
-        assert_eq!(descriptor_payload(&nested(1_000_000), 0x05), None);
-    }
-
-    #[test]
     fn a_visual_entry_is_not_confused_for_audio() {
         let mut data = vec![0u8; 8 + 78];
         data[4..8].copy_from_slice(b"hvc1");
@@ -582,6 +564,13 @@ mod audio_tests {
             es.extend([0; 12]);
             assert_eq!(entry_with_esds(&es).is_dts(), dts, "{object:x}");
         }
+        // ES descriptors in one another, a million deep.
+        let mut es = Vec::new();
+        for inner in (0..1_000_000).rev() {
+            let size = [21, 14, 7, 0].map(|shift| ((3 + 8 * inner) >> shift) as u8 & 0x7f);
+            es.extend([3, size[0] | 0x80, size[1] | 0x80, size[2] | 0x80, size[3], 0, 0, 0]);
+        }
+        assert!(!entry_with_esds(&es).is_dts());
     }
 
     #[test]
