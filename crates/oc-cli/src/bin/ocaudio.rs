@@ -1,5 +1,5 @@
-//! ocaudio: decode an AAC (ADTS, MP4 or Matroska), MP3 (raw or Matroska)
-//! or WAVE file to WAVE or float PCM.
+//! ocaudio: decode an AAC (ADTS, MP4, Matroska or MPEG-TS), MP3 (raw,
+//! Matroska or MPEG-TS) or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default.  With
 //! `--raw` the interleaved `f32` samples are written little-endian instead,
@@ -13,7 +13,7 @@ use oc_aac::{AdtsReader, Decoder};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.ts|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -80,6 +80,9 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
     // major brand to tell it from anything else that begins with a size.
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
         return decode_mp4(data);
+    }
+    if oc_ts::is_ts(data) {
+        return decode_ts(data);
     }
     decode_adts(data)
 }
@@ -269,5 +272,40 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
             })
         }
         other => Err(format!("unsupported Matroska audio codec {other}")),
+    }
+}
+
+/// Decode the audio track of an MPEG-TS file (AAC ADTS or MPEG audio).
+fn decode_ts(data: &[u8]) -> Result<Wav, String> {
+    let movie = oc_ts::Movie::open(data).map_err(|error| error.to_string())?;
+    let track = movie
+        .audio_track()
+        .ok_or_else(|| "MPEG-TS has no audio track".to_string())?;
+    let tix = movie
+        .track_index(track.pid)
+        .ok_or_else(|| "audio track not in track list".to_string())?;
+    match track.codec {
+        oc_ts::Codec::AacAdts => {
+            let mut joined: Vec<u8> = Vec::new();
+            for sample in movie.track_samples(tix) {
+                joined.extend_from_slice(&sample.data);
+            }
+            decode_adts(&joined)
+        }
+        oc_ts::Codec::Mpeg1Audio | oc_ts::Codec::Mpeg2Audio => {
+            let mut joined: Vec<u8> = Vec::new();
+            for sample in movie.track_samples(tix) {
+                joined.extend_from_slice(&sample.data);
+            }
+            let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+            eprintln!("decoded {} MPEG audio frame(s) from MPEG-TS", pcm.frames());
+            Ok(Wav {
+                channels: pcm.channels as u16,
+                sample_rate: pcm.sample_rate,
+                format: Format::F32,
+                samples: pcm.trimmed().to_vec(),
+            })
+        }
+        other => Err(format!("unsupported MPEG-TS audio codec {}", other.name())),
     }
 }

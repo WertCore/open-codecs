@@ -341,6 +341,21 @@ New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
+**MPEG-TS demuxing. Done.** `crates/oc-ts` is a dependency-free ISO/IEC
+13818-1 demuxer: 188-byte transport packets, PAT/PMT (including PMT packets
+that precede their PAT), PES reassembly, adaptation fields (discontinuity,
+random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS
+and 27 MHz PCR unwrapping, multiple programs, registration descriptors and
+private-data classification for AVC/HEVC/VP9/AV1. The sample API mirrors
+`oc-mkv`/`oc-mp4`, but samples own their payload bytes because a PES spans
+non-contiguous packets. Wired into `ocdecode`, `ocavcdecode`, `ocvp9decode`,
+`ocav1decode`, `ocaudio` and `ocprobe` by sync-byte sniffing, and into
+`oc-codecs` (`for_mpegts` / `for_mpegts_track`). `tests/ts.ps1` generates TS
+files with FFmpeg and checks HEVC/AVC/VP9/AV1 video bit-exactly and AAC/MP3
+audio aligned within 1e-4, plus `ocprobe` and named rejections for 192-byte
+M2TS, 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 192/204-byte framing
+and scrambled streams are rejected by name.
+
 **OC Photos gallery (`android/`, `org.opencodecs.ocphotos`).** A
 framework-only, iPhone-Photos-style gallery: MediaStore library
 (date-grouped grid, Years/Months/All segments, pinch density),

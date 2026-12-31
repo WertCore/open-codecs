@@ -1,4 +1,5 @@
-//! ocprobe: dissects an MP4 file, its HEVC parameter sets and its NAL stream.
+//! ocprobe: dissects MP4, Matroska, HEIF and MPEG-TS files, including HEVC
+//! parameter sets and the NAL stream.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -182,7 +183,7 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     let Some(header) = first else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "not an MP4, Matroska or MPEG audio file",
+            "not an MP4, Matroska, MPEG-TS or MPEG audio file",
         ));
     };
     println!("=== FILE ===");
@@ -233,6 +234,15 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         if let Ok(mut f) = File::open(path) {
             if f.read_exact(&mut head).is_ok() && oc_mkv::is_mkv(&head) {
                 return probe_mkv(path);
+            }
+        }
+    }
+    {
+        let mut head = [0u8; 8192];
+        if let Ok(mut f) = File::open(path) {
+            let n = f.read(&mut head).unwrap_or(0);
+            if oc_ts::is_ts(&head[..n]) {
+                return probe_ts(path);
             }
         }
     }
@@ -703,7 +713,99 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4|file.mkv|file.heif> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv|file.ts|file.heif> [--scan N]");
+}
+
+fn probe_ts(path: &str) -> std::io::Result<()> {
+    let movie = oc_ts::OwnedMovie::open_file(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    println!("=== FILE ===");
+    field("path", path);
+    if let Ok(meta) = std::fs::metadata(path) {
+        field(
+            "size",
+            &format!("{} ({} bytes)", human(meta.len()), meta.len()),
+        );
+    }
+    println!();
+    println!("=== CONTAINER ===");
+    field("format", "MPEG-2 transport stream (188-byte packets)");
+    field("programs", &movie.programs().len().to_string());
+    field("tracks", &movie.tracks().len().to_string());
+    field("pcr entries", &movie.pcrs().len().to_string());
+    if let Some(first) = movie.pcrs().first() {
+        field(
+            "first pcr",
+            &format!(
+                "{:.3} s on PID 0x{:04x}",
+                first.pcr_ns as f64 / 1e9,
+                first.pid
+            ),
+        );
+    }
+    if let Some(last) = movie.pcrs().last() {
+        field(
+            "last pcr",
+            &format!(
+                "{:.3} s on PID 0x{:04x}",
+                last.pcr_ns as f64 / 1e9,
+                last.pid
+            ),
+        );
+    }
+    println!();
+    for program in movie.programs() {
+        println!("=== PROGRAM {} ===", program.number);
+        field("pmt pid", &format!("0x{:04x}", program.pmt_pid));
+        field("pcr pid", &format!("0x{:04x}", program.pcr_pid));
+        if !program.descriptors.is_empty() {
+            field(
+                "descriptors",
+                &format!("{} bytes", program.descriptors.len()),
+            );
+        }
+        println!();
+    }
+    for (i, track) in movie.tracks().iter().enumerate() {
+        let kind = match track.kind {
+            oc_ts::TrackKind::Video => "video",
+            oc_ts::TrackKind::Audio => "audio",
+            oc_ts::TrackKind::Other => "other",
+        };
+        println!("=== TRACK {} ({}) ===", i, kind);
+        field("pid", &format!("0x{:04x}", track.pid));
+        field("program", &track.program_number.to_string());
+        field("stream type", &format!("0x{:02x}", track.stream_type));
+        field("codec", track.codec.name());
+        if let Some(registration) = track.registration {
+            field(
+                "registration",
+                &String::from_utf8_lossy(&registration).into_owned(),
+            );
+        }
+        if !track.descriptors.is_empty() {
+            field("descriptors", &format!("{} bytes", track.descriptors.len()));
+        }
+        let samples: Vec<&oc_ts::Sample> =
+            movie.samples().iter().filter(|s| s.track == i).collect();
+        field("samples", &samples.len().to_string());
+        let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
+        field("total sample bytes", &human(bytes as u64));
+        let keyframes = samples.iter().filter(|s| s.keyframe).count();
+        field("keyframes", &keyframes.to_string());
+        if let Some(first) = samples.first() {
+            if let Some(pts) = first.pts_ns {
+                field("first pts", &format!("{:.3} s", pts as f64 / 1e9));
+            }
+        }
+        if let Some(last) = samples.last() {
+            if let Some(pts) = last.pts_ns {
+                field("last pts", &format!("{:.3} s", pts as f64 / 1e9));
+            }
+        }
+        println!();
+    }
+    Ok(())
 }
 
 fn probe_mkv(path: &str) -> std::io::Result<()> {
