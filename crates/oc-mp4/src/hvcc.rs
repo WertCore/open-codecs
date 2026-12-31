@@ -426,6 +426,15 @@ impl SampleEntry {
 /// payload size (seven bits per byte, high bit set means "more bytes" to a
 /// maximum of four), then the payload.
 fn descriptor_payload(data: &[u8], want: u8) -> Option<&[u8]> {
+    descriptor_within(data, want, 3)
+}
+
+/// The descriptor that callers want is at most the third level: an ES, a
+/// decoder config, the decoder's own. Nothing valid goes deeper.
+fn descriptor_within(data: &[u8], want: u8, levels: u32) -> Option<&[u8]> {
+    if levels == 0 {
+        return None;
+    }
     let mut p = 0usize;
     while p < data.len() {
         let tag = data[p];
@@ -469,7 +478,7 @@ fn descriptor_payload(data: &[u8], want: u8) -> Option<&[u8]> {
             0x04 => 13,
             _ => continue,
         };
-        if let Some(found) = descriptor_payload(payload.get(skip..)?, want) {
+        if let Some(found) = descriptor_within(payload.get(skip..)?, want, levels - 1) {
             return Some(found);
         }
         p += len;
@@ -551,6 +560,24 @@ mod audio_tests {
         let entry = SampleEntry::parse(&audio_entry(&boxed)).unwrap();
         assert!(entry.esds.is_some());
         assert!(entry.esds.as_ref().unwrap().len() > 4);
+    }
+
+    #[test]
+    fn descriptors_nest_no_deeper_than_valid_ones() {
+        // ES descriptors one in the other, around the info itself.
+        let nested = |depth: usize| {
+            let mut out = Vec::new();
+            for inner in (0..depth).rev() {
+                let len = 3 + 8 * inner + 3;
+                let size = [21, 14, 7, 0].map(|shift| (len >> shift) as u8 & 0x7f | 0x80);
+                out.extend([0x03, size[0], size[1], size[2], size[3] & 0x7f, 0, 0, 0]);
+            }
+            out.extend([0x05, 1, 0x12]);
+            out
+        };
+        assert_eq!(descriptor_payload(&nested(2), 0x05), Some(&[0x12][..]));
+        assert_eq!(descriptor_payload(&nested(3), 0x05), None);
+        assert_eq!(descriptor_payload(&nested(1_000_000), 0x05), None);
     }
 
     #[test]

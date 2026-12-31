@@ -72,7 +72,7 @@ impl Track {
         self.stts
             .iter()
             .map(|(count, delta)| *count as u64 * *delta as u64)
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 
     /// Composition offset of the first sample, in track timescale units.
@@ -269,6 +269,10 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         ..Default::default()
     };
 
+    let mut room = ConstantSizes {
+        file_size,
+        left: 10_000_000,
+    };
     let mut pos = 0u64;
     while pos.checked_add(8).is_some_and(|end| end <= file_size) {
         let header = src.read_range(pos, 8)?;
@@ -290,21 +294,24 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         if size < header_len {
             break;
         }
-        movie.top_level.push((fourcc(&typ), pos, size));
+        if movie.top_level.len() < MAX_LISTED {
+            movie.top_level.push((fourcc(&typ), pos, size));
+        }
         if &typ == b"ftyp" && size >= 16 {
             let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
             let mut b = Buf::new(&data);
             movie.major_brand = fourcc(&b.fourcc()?);
             b.u32()?;
-            while b.remaining() >= 4 {
+            while b.remaining() >= 4 && movie.compatible_brands.len() < MAX_BRANDS {
                 movie.compatible_brands.push(fourcc(&b.fourcc()?));
             }
-        } else if &typ == b"moov" {
+        } else if &typ == b"moov" && movie.moov_size == 0 {
+            // ISO/IEC 14496-12, 8.2.1: a file has exactly one.
             movie.moov_offset = pos;
             movie.moov_size = size;
             let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
-            parse_moov(&data, &mut movie);
-        } else if &typ == b"mdat" {
+            parse_moov(&data, &mut movie, &mut room);
+        } else if &typ == b"mdat" && movie.mdat_ranges.len() < MAX_LISTED {
             movie.mdat_ranges.push((pos + header_len, size - header_len));
         }
         pos = pos.saturating_add(size);
@@ -315,7 +322,58 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
     Ok(movie)
 }
 
-fn parse_moov(data: &[u8], movie: &mut Movie) {
+fn edit_list(trak: &[u8]) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    let elst = find_child(trak, "edts").and_then(|edts| find_child(edts, "elst"));
+    let mut b = Buf::new(elst.unwrap_or_default());
+    let Ok((version, _)) = b.full_box() else {
+        return edits;
+    };
+    let count = b.u32().unwrap_or(0);
+    let size = if version == 1 { 20 } else { 12 };
+    for _ in 0..count.min(b.remaining() as u32 / size) {
+        let (segment_duration, media_time) = if version == 1 {
+            (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
+        } else {
+            (b.u32().unwrap_or(0) as u64, b.u32().unwrap_or(0) as i32 as i64)
+        };
+        edits.push(Edit {
+            segment_duration,
+            media_time,
+            rate_integer: b.u16().unwrap_or(0) as i16,
+            rate_fraction: b.u16().unwrap_or(0) as i16,
+        });
+    }
+    edits
+}
+
+/// The most tracks of a file; the rest are left out.
+const MAX_TRACKS: usize = 1000;
+/// The most boxes of a file that [`Movie::top_level`] and `mdat_ranges` list,
+/// and the most brands.
+const MAX_LISTED: usize = 1_000_000;
+const MAX_BRANDS: usize = 1000;
+
+/// What the samples of tables with one size for all may take. Other tables have
+/// entries in the file; these are only a number, which can be anything, in any
+/// number of tracks. There is one of these to a file.
+struct ConstantSizes {
+    file_size: u64,
+    /// Samples that all tracks together may still have.
+    left: usize,
+}
+
+impl ConstantSizes {
+    /// How many of `count` samples of `size` bytes to believe in.
+    fn take(&mut self, count: u32, size: u32) -> usize {
+        let fit = self.file_size / u64::from(size.max(1));
+        let count = self.left.min(count as usize).min(usize::try_from(fit).unwrap_or(usize::MAX));
+        self.left -= count;
+        count
+    }
+}
+
+fn parse_moov(data: &[u8], movie: &mut Movie, room: &mut ConstantSizes) {
     if let Some(mvhd) = find_child(data, "mvhd") {
         let mut b = Buf::new(mvhd);
         if let Ok((version, _)) = b.full_box() {
@@ -332,8 +390,8 @@ fn parse_moov(data: &[u8], movie: &mut Movie) {
             }
         }
     }
-    for trak in find_children(data, "trak") {
-        if let Some(track) = parse_trak(trak) {
+    for trak in find_children(data, "trak").into_iter().take(MAX_TRACKS) {
+        if let Some(track) = parse_trak(trak, room) {
             movie.tracks.push(track);
         }
     }
@@ -356,7 +414,7 @@ fn display_rotation(a: i32, b: i32) -> u16 {
     }
 }
 
-fn parse_trak(data: &[u8]) -> Option<Track> {
+fn parse_trak(data: &[u8], room: &mut ConstantSizes) -> Option<Track> {
     let mut track = Track::default();
     if let Some(tkhd) = find_child(data, "tkhd") {
         let mut b = Buf::new(tkhd);
@@ -385,30 +443,6 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
             track.width = b.u32().unwrap_or(0) >> 16;
             track.height = b.u32().unwrap_or(0) >> 16;
             track.rotation = display_rotation(a, bb);
-        }
-    }
-    if let Some(edts) = find_child(data, "edts") {
-        if let Some(elst) = find_child(edts, "elst") {
-            let mut b = Buf::new(elst);
-            if let Ok((version, _)) = b.full_box() {
-                let count = b.u32().unwrap_or(0);
-                for _ in 0..count.min(b.remaining() as u32 / 12) {
-                    let (segment_duration, media_time) = if version == 1 {
-                        // media_time is a signed 64-bit value in v1 elst.
-                        (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
-                    } else {
-                        (b.u32().unwrap_or(0) as u64, b.u32().unwrap_or(0) as i32 as i64)
-                    };
-                    let rate_integer = b.u16().unwrap_or(0) as i16;
-                    let rate_fraction = b.u16().unwrap_or(0) as i16;
-                    track.edit_list.push(Edit {
-                        segment_duration,
-                        media_time,
-                        rate_integer,
-                        rate_fraction,
-                    });
-                }
-            }
         }
     }
     let mdia = find_child(data, "mdia")?;
@@ -496,8 +530,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         } else {
             // Raw audio has one sample for each point in time. Longer tables
             // of it take more memory than anyone wants to spend.
-            let count = count.min(10_000_000) as usize;
-            track.stsz.resize(count, default_size);
+            track.stsz.resize(room.take(count, default_size), default_size);
         }
     }
     if let Some(stz2) = find_child(stbl, "stz2") {
@@ -554,6 +587,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
             track.stss.push(b.u32().unwrap_or(0));
         }
     }
+    track.edit_list = edit_list(data);
     Some(track)
 }
 

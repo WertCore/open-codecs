@@ -46,6 +46,12 @@ const ID_TAGS: u32 = 0x1254_C367;
 const ID_CHAPTERS: u32 = 0x1043_A770;
 const ID_ATTACHMENTS: u32 = 0x1941_A469;
 
+/// The most samples, or clusters, of a file of `length` bytes: for each, memory
+/// is taken that is several times what it can have in the file.
+fn most(length: u64) -> usize {
+    1_000_000 + usize::try_from(length / 16).unwrap_or(usize::MAX / 2)
+}
+
 /// An element: where it starts, where its content starts and ends, and whether
 /// its size is known.
 #[derive(Clone, Copy)]
@@ -225,8 +231,16 @@ fn index_segment(
     while let Some(child) = reader.element(pos, segment.end).map_err(failed)? {
         pos = child.end;
         match child.id {
-            ID_INFO | ID_TRACKS => children.extend(reader.load(child.pos, child.end)?),
+            ID_INFO | ID_TRACKS => {
+                if (head.len() + children.len()) as u64 + (child.end - child.pos) > LARGEST_HEADER {
+                    return Err(Error::Truncated("header"));
+                }
+                children.extend(reader.load(child.pos, child.end)?);
+            }
             ID_CLUSTER => {
+                if clusters.len() == most(reader.length) {
+                    return Err(Error::Truncated("cluster list, which is too long for the file"));
+                }
                 clusters.push(child);
                 if !child.known {
                     // Its end is where the next one starts.
@@ -286,6 +300,9 @@ fn index_cluster(
     let mut pos = cluster.start;
     while let Some(child) = reader.element(pos, cluster.end).map_err(failed)? {
         pos = child.end;
+        if places.len() > most(reader.length) {
+            return Err(Error::Truncated("sample list, which is too long for the file"));
+        }
         match child.id {
             ID_CLUSTER_TIMESTAMP => units = reader.uint(&child)? as i64,
             ID_SIMPLE_BLOCK => index_block(reader, &child, units, None, 0, base, movie, places)?,
@@ -357,5 +374,116 @@ fn index_block(
             Frames::Short if wanted < length.min(1 << 20) => wanted *= 16,
             _ => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// Counts what is read.
+    struct Counted(Cursor<Vec<u8>>, Arc<AtomicU64>);
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    /// The samples and how often the file was read, in all.
+    fn open(file: &[u8]) -> (Result<Vec<Place>>, f64) {
+        let read = Arc::new(AtomicU64::new(0));
+        let movie = IndexedMovie::open(Box::new(Counted(Cursor::new(file.to_vec()), read.clone())));
+        let times = read.load(Ordering::Relaxed) as f64 / file.len() as f64;
+        (movie.map(|movie| movie.places), times)
+    }
+
+    fn elem(id: u32, size: Option<u64>, body: &[u8]) -> Vec<u8> {
+        let id = id.to_be_bytes();
+        let size = size.map_or(u64::MAX >> 7, |size| size) | 1 << 56;
+        let from = id.iter().position(|&b| b != 0).unwrap_or(0);
+        [&id[from..], &size.to_be_bytes(), body].concat()
+    }
+
+    fn whole(id: u32, body: &[u8]) -> Vec<u8> {
+        elem(id, Some(body.len() as u64), body)
+    }
+
+    fn file(children: &[Vec<u8>]) -> Vec<u8> {
+        let head = whole(ID_EBML, &whole(0x4282, b"webm"));
+        let track = whole(ID_TRACKS, &whole(0xAE, &[whole(0xD7, &[1]), whole(0x83, &[1])].concat()));
+        [head, whole(ID_SEGMENT, &[track, children.concat()].concat())].concat()
+    }
+
+    fn block(content: &[u8]) -> Vec<u8> {
+        whole(ID_SIMPLE_BLOCK, &[&[0x81, 0, 0, 0x80][..], content].concat())
+    }
+
+    #[test]
+    fn clusters_that_claim_the_rest_of_the_file_are_read_once() {
+        let many = 40_000;
+        let content = block(&[7; 100]);
+        for size in [Some(1 << 40), None] {
+            // Each one goes on to the end of the segment, or has no size.
+            let clusters = elem(ID_CLUSTER, size, &content).repeat(many);
+            let (places, times) = open(&file(&[clusters]));
+            let places = places.unwrap();
+            // With a size, the others are in the first one, where they have no
+            // meaning.
+            assert_eq!(places.len(), if size.is_some() { 1 } else { many });
+            assert!(times < 3.0, "{times}");
+        }
+        // Groups that claim more than their cluster has.
+        let group = elem(ID_BLOCK_GROUP, Some(1 << 30), &whole(ID_BLOCK, &[0x81, 0, 0, 0, 1]));
+        let clusters = whole(ID_CLUSTER, &group.repeat(3)).repeat(many);
+        let (places, times) = open(&file(&[clusters]));
+        assert_eq!(places.unwrap().len(), many);
+        assert!(times < 3.0, "{times}");
+        // Segments in the same way.
+        let mut segments = file(&[]);
+        segments.extend(elem(ID_SEGMENT, Some(1 << 50), &[]).repeat(many));
+        let (places, times) = open(&segments);
+        assert!(places.is_ok() && times < 3.0, "{times}");
+    }
+
+    #[test]
+    fn whole_files_have_every_sample() {
+        let cluster = |time: u8, sizes: &[usize]| {
+            let blocks: Vec<u8> = sizes.iter().flat_map(|&n| block(&vec![9; n])).collect();
+            whole(ID_CLUSTER, &[whole(ID_CLUSTER_TIMESTAMP, &[time]), blocks].concat())
+        };
+        // Blocks larger than what is read at once, too.
+        let file = file(&[cluster(1, &[1, 300_000, 2]), cluster(2, &[900_000]), cluster(3, &[4; 5])]);
+        let (places, times) = open(&file);
+        let places = places.unwrap();
+        let sizes: Vec<usize> = places.iter().map(|place| place.size).collect();
+        assert_eq!(sizes, [1, 300_000, 2, 900_000, 4, 4, 4, 4, 4]);
+        assert!(places.iter().all(|place| file[place.offset as usize] == 9));
+        assert_eq!(places.iter().map(|place| place.pts_ns / 1_000_000).collect::<Vec<_>>(), [1, 1, 1, 2, 3, 3, 3, 3, 3]);
+        assert!(times < 3.0, "{times}");
+        // Cut off anywhere, the samples before that are still there.
+        for length in (0..file.len()).step_by(997) {
+            let found = open(&file[..length]).0.map_or(0, |found| found.len());
+            assert!(found <= places.len());
+        }
+    }
+
+    #[test]
+    fn lists_are_no_longer_than_a_file_can_mean() {
+        let empty = whole(ID_CLUSTER, &[]).repeat(1_100_000);
+        assert!(open(&file(&[empty])).0.is_ok());
+        let laced = whole(ID_SIMPLE_BLOCK, &[&[0x81, 0, 0, 0x82, 255][..], &[0; 255]].concat());
+        let many = whole(ID_CLUSTER, &laced.repeat(6000));
+        assert!(open(&file(&[many])).0.is_err());
     }
 }
