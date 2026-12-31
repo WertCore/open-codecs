@@ -66,7 +66,7 @@ $cases = @(
   @{ f = 'xbr_51_24_48_3840.dtshd';         says = 'DTS-HD HRA, 24 bit, 48000 Hz, 6 ch';     limit = 8 },
   @{ f = 'xbr_xch_61_24_48_3840.dtshd';     says = 'DTS-HD HRA, 24 bit, 48000 Hz, 7 ch';     limit = 8 },
   @{ f = 'xbr_xxch_71_24_48_3840.dtshd';    says = 'DTS-HD HRA, 24 bit, 48000 Hz, 8 ch';     limit = 8 },
-  @{ f = 'xch_61_24_48_768.dtshd';          says = '48000 Hz, 7 ch';                         limit = 32 },
+  @{ f = 'xch_61_24_48_768.dtshd';          says = '48000 Hz, 7 ch';                         limit = 8 },
   @{ f = 'xxch_71_24_48_2046.dtshd';        says = 'DTS-HD HRA, 24 bit, 48000 Hz, 8 ch';     limit = 8 },
   @{ f = 'xll_51_24_48_768.dtshd';          says = 'DTS-HD MA, 24 bit, 48000 Hz, 6 ch, lossless'; limit = 0 },
   @{ f = 'xll_51_24_48_none.dtshd';         says = 'DTS-HD MA, 24 bit, 48000 Hz, 6 ch, lossless'; limit = 0 },
@@ -74,10 +74,10 @@ $cases = @(
   # FFmpeg outputs silence for its first frame.
   @{ f = 'master_audio_7.1_24bit.dts';      says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch, lossless'; limit = 0; skip = 16384 },
   @{ f = 'dtsx_7.1.4_24bit.dts';            says = 'DTS:X';                                  limit = 0; skip = 16384 },
-  @{ f = 'xll_71_24_48_768_1.dtshd';        says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch';      limit = 1300; gap = $true },
+  @{ f = 'xll_71_24_48_768_1.dtshd';        says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch, lossless'; limit = 0 },
   @{ f = 'xll_71_24_96_768.dtshd';          says = 'DTS-HD MA, 24 bit, 96000 Hz, 8 ch';      limit = 64;   gap = $true },
   @{ f = 'xll_x96_51_24_96_1509.dtshd';     says = 'DTS-HD MA, 24 bit, 96000 Hz, 6 ch';      limit = 64;   gap = $true },
-  @{ f = 'xll_xch_61_24_48_768.dtshd';      says = 'DTS-HD MA, 24 bit, 48000 Hz, 7 ch';      limit = 96;   gap = $true }
+  @{ f = 'xll_xch_61_24_48_768.dtshd';      says = 'DTS-HD MA, 24 bit, 48000 Hz, 7 ch, lossless'; limit = 0 }
 )
 foreach ($c in $cases) {
   $file = Join-Path $corpus $c.f

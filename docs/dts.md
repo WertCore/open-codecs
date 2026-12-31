@@ -89,7 +89,11 @@ sweep test or, for XBR, by the reference output beside them:
   rounding after each step; loud blocks are scaled by a quarter first.
 * *Mixes inside lossless channels.* The inverse scale belongs to the core, not to the
   residual, and its sign does not count. A scaled core is limited to 24 bits only if
-  no mix is taken out afterwards.
+  no mix is taken out afterwards. Where a mix is itself inside a later mix, its gains
+  carry the later scales as well: the inverse for the target, the scale for the source.
+* *Intensity factors (D.3)* are printed with six digits, too few for exact residuals.
+  Those below 1 are multiples of 0.000064, and all of them are 10^((n - 64) / 40)
+  rounded to that unit, which gives the missing digits. Nothing was measured for this.
 * *LFE at 96 kHz.* Table 6-11 has a filter of five taps that lies half a sample off.
   Encoders double the rate along straight lines, a quarter from each neighbour.
 * *96 kHz lossless streams with an X96 core.* The residual is one to the core
@@ -105,24 +109,18 @@ ones with FFmpeg in its bit exact mode.
 
 | Streams | Largest difference |
 |---|---|
-| Core, `dts_es`, 96/24, High Resolution | 4 |
-| `xch_61_24_48_768` | 20.5 |
-| `xll_51_24_48_768`, `xll_51_24_48_none`, `xll_71_24_48_768_0` | 0 |
+| Core, DTS-ES, 96/24, High Resolution | 4 |
+| `xll_51_24_48_768`, `xll_51_24_48_none`, `xll_71_24_48_768_0`, `xll_71_24_48_768_1`, `xll_xch_61_24_48_768` | 0 |
 | `master_audio_7.1_24bit`, 1172 frames | 0 in all but the first, where FFmpeg is silent |
 | `dtsx_7.1.4_24bit`, channel bed | 0 in the second of its two frames; FFmpeg's first is not usable |
-| `xll_71_24_48_768_1` | **1236** on L and R, 0 on the other six |
-| `xll_xch_61_24_48_768` | **89** on the three surrounds, 0 on the others |
 | `xll_71_24_96_768` | **60**; 0 on two channels |
 | `xll_x96_51_24_96_1509` | **37** |
 | `xll_51_16_192_768_0` and `_1` | not compared: only the lower band is decoded |
 
+The public lossless streams at 48 kHz are all exact.
+
 ## Open
 
-* L and R of `xll_71_24_48_768_1`, the one stream with a mix inside a mix. The sweep
-  test says that our output is wrong there: the order in which the two gains round
-  is not known.
-* Intensity coding (D.3) prints its factors with six digits at most, too few for
-  exact residuals. This is the likely reason for the differences in the XCH files.
 * The core interpolated to 96 kHz differs in the last bits: the rounding inside the
   64 band filter bank is not known.
 * The filter that joins frequency bands above 48 kHz is not in the standard.
