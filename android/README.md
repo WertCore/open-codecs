@@ -110,7 +110,11 @@ plumbing.)
   a thumbnail or a neighbouring page needs; playback switches to one per
   core, up to eight. A damaged picture is left out, damaged audio is
   silent, and playback goes on. Colours follow what the video or its
-  container says; HDR (HLG and PQ) is mapped to SDR. Frames larger than
+  container says; HDR (HLG and PQ) goes to the
+  window as it is, with ten bits and its data space, if the device has Android 9
+  or later and a screen that shows that curve; everywhere else, and in
+  thumbnails, it is mapped to SDR. Of Dolby Vision 8.4, as iPhones record it, the
+  HLG video in it is used. Frames larger than
   the cap are downscaled before the conversion, which 4K needs to play in
   time.
 - **Video editor** (opened from the viewer's **Edit** button): an
@@ -138,12 +142,21 @@ plumbing.)
   row → full copy → publish) with a progress overlay that can be
   cancelled; that, and a failure, leads back to the editor with all edits.
   Export is pure Rust (`oc-heic-jni/src/export.rs`, `mp4_writer.rs`):
-  - A video that is only turned or muted **keeps its coded samples**, and so
-    does a trimmed one if the cuts fall within 0.1 s of places where the video
-    can be cut. HDR stays HDR then.
+  - A video that is only turned, muted or trimmed **keeps its pictures as they
+    are**, H.264 and HEVC to the bit, wherever it is cut. The one to four
+    pictures at a cut that depend on removed ones are coded once more without
+    loss (`trim.rs`); with the encoders of phones a cut adds 2 to 13 MB in 4K. The
+    pictures around it are compared with the source before the file is saved.
+    Where so many pictures depend on each other that this would take more than
+    96 MB, HEVC pictures up to the next keyframe are coded with a small loss.
+    Other videos (interlaced or 10-bit H.264, VP9, AV1) are cut within 0.1 s of
+    keyframes or coded again.
   - Others are **coded again** as HEVC (`oc_hevc_enc::VideoEncoder`) in the size
     of the source, or in 1080p or 720p if the user picks that from the menu,
-    while they are decoded on other threads. The result is SDR (BT.709).
+    while they are decoded on other threads. The colours, the range and the depth
+    stay those of the source: **HDR stays HDR**, as Main 10 with the PQ or HLG
+    curve, and with what the source says of its display and light, as far as that
+    is still true. There is no choice of SDR, as other apps map HDR themselves.
   - Sound is copied in all cases: any kind from MP4 and MOV, and AAC, MP3 and
     Opus from Matroska and WebM.
   - What was cut away, or what the source hides with an edit list, is **not in
@@ -577,7 +590,10 @@ available via `tests/corpus.ps1` downloads for manual checks.
   is case-sensitive).
 - **HDR, motion photos, the new export and all new screens have not run on a
   device.** HDR needs an HDR screen with Android 14 to be seen at all.
-- HDR videos play in SDR, and are saved in SDR when they are coded again.
+- **HDR video on a screen can only be seen on a phone**: whether the window takes
+  ten bits (it falls back to SDR if not), how bright it is next to the controls,
+  and the switch between HDR and SDR pages. What is written into the buffer is
+  tested on the host.
 - A gain map whose values are for red, green and blue apart, and one that was
   made for a wider range of colours than sRGB, can shift strong colours a little.
 - Non-destructive rotate/edit and iCloud-style cloud sync do not

@@ -376,10 +376,6 @@ fn compute_image_size(h: &mut FrameHeader) {
 fn frame_size(r: &mut BitReader<'_>, h: &mut FrameHeader) -> Result<()> {
     h.frame_width = r.bits(16)? + 1;
     h.frame_height = r.bits(16)? + 1;
-    // Before memory is taken for it. The largest level has 35 million.
-    if h.frame_width as u64 * h.frame_height as u64 > 1 << 28 {
-        return Err(Error::Invalid("picture is too large"));
-    }
     compute_image_size(h);
     Ok(())
 }

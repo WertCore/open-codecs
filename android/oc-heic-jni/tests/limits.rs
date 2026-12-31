@@ -64,6 +64,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+/// Tests take turns, as each counts the memory of all.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Random(u64);
 
 impl Random {
@@ -313,6 +316,7 @@ fn cut(file: &[u8]) -> bool {
 /// Files whose tables claim as much as they can.
 #[test]
 fn tables_of_nothing_take_little() {
+    let _turn = TURN.lock();
     let words = |words: &[u32]| words.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
     let track = |handler: &[u8; 4], entry: &[u8], size: u32| {
         let tables = [
@@ -347,13 +351,15 @@ fn tables_of_nothing_take_little() {
         let playing = PEAK.load(Relaxed);
         PEAK.store(USED.load(Relaxed), Relaxed);
         cut(&file);
-        println!("{name}: {} MB to play, {} MB to cut", playing >> 20, PEAK.load(Relaxed) >> 20);
+        let cutting = PEAK.load(Relaxed);
+        println!("{name}: {} MB to play, {} MB to cut", playing >> 20, cutting >> 20);
+        assert!(playing.max(cutting) < 300 << 20 && begin.elapsed() < TIME, "{name}");
     }
-    println!("{:?}", begin.elapsed());
 }
 
 #[test]
 fn damaged_files_take_little_memory_and_time() {
+    let _turn = TURN.lock();
     let examples: Vec<(&str, Vec<u8>)> = vec![
         ("gif", include_bytes!("fixtures/x.gif").to_vec()),
         ("png", include_bytes!("fixtures/x.png").to_vec()),

@@ -49,7 +49,7 @@ These rules are non-negotiable for all current and future codecs.
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
-| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
+| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next. `VideoEncoder` codes whole videos of any even size quickly, with 8 or 10 bits: rows of blocks on several threads (WPP), blocks of 16 and 32 with vectors of quarter samples, deblocking, and vector kernels for NEON and AVX2. A 4K picture takes about 120 ms of CPU time on an Apple M2, 18 to 22 ms on eight threads; files are about a quarter larger than those of x265 `ultrafast` at the same PSNR. `SpliceEncoder` codes pictures for a place in a stream that another encoder made, with its sequence parameter set and without loss (`cu_transquant_bypass_flag`), so that later pictures can still refer to them |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
@@ -574,11 +574,35 @@ transfer curve, matrix and range, from the video, and what that leaves
 open from the MP4 `colr` box or the Matroska `Colour` element.
 `oc-player` converts to RGB with that. If nobody names a matrix, it is
 that of BT.709 for HD and larger, and else of BT.601. HLG and PQ are
-mapped to a white of 203 cd/m², with highlights up to 1000 cd/m²
+mapped to a white of 203 cd/m² for screens and thumbnails that show SDR, with highlights up to 1000 cd/m²
 compressed as in BT.2390 and the result cut to the colours of BT.709.
 There is no exact answer for that step, so other players look a little
 different. Dolby Vision and HDR10+ metadata are not used, nor are other
 primaries of SDR video, such as Display P3.
+
+In the app, HDR video goes to the window with ten bits, its own curve and a
+data space that names it, where Android (9 and later) and the screen take that.
+An edited HDR video is coded as Main 10 with its curve, primaries and matrix
+(`android/oc-heic-jni/src/grade.rs`). Adjustments work on a scale on which 1 is
+the white of SDR and that goes on above it, up to the brightest light of the
+display that the video was made on if it says so. That display and the light
+levels (SMPTE ST 2086, CTA-861.3) are written as boxes and as SEI; the light
+levels only without a look, as they are not true with one.
+
+**Cuts between keyframes** (`trim.rs`, `trim_hevc.rs`, `trim_avc.rs`) keep every
+picture as it is, to the bit. Pictures that depend on removed ones are coded once
+more from what the decoder gives, without any loss, and in the place of the old
+ones, so that all others keep their coded data. In HEVC they use
+`cu_transquant_bypass_flag` and a picture parameter set of their own, the first
+one is a CRA picture, and those that are shown before it become RADL pictures.
+In H.264 they are I_PCM, the first one is an IDR picture, and slices after it get
+new headers, as numbers of frames count reference pictures. Slices do not name
+removed pictures any more. The pictures around a cut are decoded and compared
+afterwards. New pictures may take 32 MB, or as much as is kept, up to 96 MB.
+Above that, HEVC pictures up to the next keyframe are coded with a small loss.
+Interlaced H.264, long-term references, several sequence parameter sets and all
+other codecs are coded again as a whole.
+
 The Kotlin app is plain framework Activities (no AndroidX):
 `GalleryActivity` (MediaStore library with Years/Months/All
 segments, date headers, pinch-to-change density, Albums incl.
