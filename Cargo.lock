@@ -34,6 +34,7 @@ dependencies = [
  "oc-avc",
  "oc-bitstream",
  "oc-codecs",
+ "oc-dts",
  "oc-heif",
  "oc-hevc",
  "oc-media",

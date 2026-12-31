@@ -334,9 +334,18 @@ impl SampleEntry {
 
     /// True when this entry describes DTS: core, DTS-HD with a core, lossless
     /// alone, or Express (TS 102 114 annex E). The `ddts` box repeats what the
-    /// frames say and is not needed.
+    /// frames say and is not needed. `mp4a` can hold DTS as well, by the object
+    /// types 0xA9 to 0xAC of the MP4 registration authority.
     pub fn is_dts(&self) -> bool {
-        matches!(&self.fourcc, b"dtsc" | b"dtsh" | b"dtsl" | b"dtse")
+        match &self.fourcc {
+            b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => true,
+            b"mp4a" => {
+                let esds = self.esds.as_deref().and_then(|esds| esds.get(4..));
+                let config = esds.and_then(|esds| descriptor_payload(esds, 0x04));
+                matches!(config, Some([0xA9..=0xAC, ..]))
+            }
+            _ => false,
+        }
     }
 
     /// Sample rate in Hz, from the 16.16 fixed point entry field.
@@ -486,6 +495,11 @@ mod audio_tests {
             let entry = SampleEntry::parse(&data).unwrap();
             assert!(entry.is_dts() && !entry.is_mpeg_audio());
             assert!(entry.channels.is_some() && entry.width == 0);
+        }
+        for (object, dts) in [(0x40, false), (0xA9, true), (0xAC, true), (0xAD, false)] {
+            let mut es = vec![0x03, 18, 0, 1, 0, 0x04, 13, object];
+            es.extend([0; 12]);
+            assert_eq!(entry_with_esds(&es).is_dts(), dts, "{object:x}");
         }
     }
 

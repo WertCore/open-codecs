@@ -1,19 +1,24 @@
 //! ocaudio: decode an AAC (ADTS, MP4, Matroska or MPEG-TS), MP3 (raw,
 //! Matroska or MPEG-TS) or WAVE file to WAVE or float PCM.
 //!
+//! DTS and DTS-HD decode from raw streams, `.dtshd`, WAVE, Matroska, MP4 and
+//! MPEG-TS files; Master Audio keeps its bit depth.  `--core` decodes only the
+//! core of such a stream.
+//!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default.  With
 //! `--raw` the interleaved `f32` samples are written little-endian instead,
 //! which is what the regression suite compares against FFmpeg.
 
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 use oc_aac::{AdtsReader, Decoder};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.ts|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.ts|input.wav|input.dts> <output.wav|output.f32> [--raw] [--core]");
     ExitCode::from(2)
 }
 
@@ -23,9 +28,11 @@ fn main() -> ExitCode {
         return usage();
     }
     let mut raw = false;
+    let mut dts = oc_dts::Options::default();
     for arg in &args[2..] {
         match arg.as_str() {
             "--raw" => raw = true,
+            "--core" => dts.core_only = true,
             _ => return usage(),
         }
     }
@@ -37,6 +44,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    match oc_cli::dts::find(&data).and_then(|track| match track {
+        Some(track) => track
+            .write(Path::new(&args[1]), raw, dts)
+            .map(|summary| Some((track.container, summary))),
+        None => Ok(None),
+    }) {
+        Ok(Some((container, summary))) => {
+            report_dts(&args[0], container, &summary);
+            return ExitCode::SUCCESS;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("{}: {error}", args[0]);
+            return ExitCode::FAILURE;
+        }
+    }
     let wav = match decode(&data) {
         Ok(wav) => wav,
         Err(error) => {
@@ -67,6 +90,30 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn report_dts(name: &str, container: &str, summary: &oc_cli::dts::Summary) {
+    let info = &summary.info;
+    let lossless = if info.lossless { ", lossless" } else { "" };
+    eprintln!("{name}: {info}{lossless}, in {container}, {} frames", summary.samples);
+    if info.source_rate > info.sample_rate {
+        eprintln!(
+            "{name}: the source has {} Hz; only the band that {} Hz can hold is decoded",
+            info.source_rate, info.sample_rate
+        );
+    }
+    if info.beyond {
+        eprintln!("{name}: only the channel bed is decoded; the stream has more (DTS:X)");
+    }
+    if summary.failed + summary.partial > 0 {
+        eprintln!(
+            "{name}: of {} access units, {} did not decode and {} only in part",
+            summary.units, summary.failed, summary.partial
+        );
+    }
+    if let Some(error) = &summary.first_error {
+        eprintln!("{name}: {error}");
+    }
 }
 
 fn decode(data: &[u8]) -> Result<Wav, String> {

@@ -225,6 +225,55 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the first access units of a DTS track say.
+fn dts_fields<'a>(units: impl Iterator<Item = &'a [u8]>) -> Option<oc_cli::dts::Info> {
+    let Some(info) = oc_cli::dts::describe(units, oc_dts::Options::default()) else {
+        field("audio", "DTS, but no frame found");
+        return None;
+    };
+    field("audio", &info.to_string());
+    if info.source_rate > info.sample_rate {
+        let text = format!("{} Hz; what lies above the rate shown is not decoded", info.source_rate);
+        field("source", &text);
+    }
+    if info.profile == oc_dts::Profile::MasterAudio {
+        let state = if info.lossless {
+            "yes"
+        } else {
+            "not verified for this kind of stream"
+        };
+        field("decodes without loss", state);
+    }
+    if info.beyond {
+        field("beyond the channel bed", "objects or height channels (DTS:X), not decoded");
+    }
+    if info.channel_mask != 0 {
+        field("channel mask", &format!("0x{:x}", info.channel_mask));
+    }
+    if info.unit != 0 {
+        field("samples per access unit", &info.unit.to_string());
+    }
+    if let Some(problem) = &info.problem {
+        field("problem", &problem.to_string());
+    }
+    Some(info)
+}
+
+fn probe_dts(path: &str, size: u64, track: &oc_cli::dts::Track) {
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(size), size));
+    println!();
+    println!("=== DTS in {} ===", track.container);
+    let info = dts_fields(track.units());
+    let units = track.units().count();
+    field("access units", &units.to_string());
+    if let Some(info) = info.filter(|info| info.sample_rate > 0) {
+        let seconds = units as f64 * info.unit as f64 / info.sample_rate as f64;
+        field("duration", &format!("{seconds:.3} s"));
+    }
+}
+
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
     if File::open(path).is_ok_and(oc_heif::is_sequence) {
         return probe_heif_sequence(path);
@@ -234,6 +283,19 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         if let Ok(mut f) = File::open(path) {
             if f.read_exact(&mut head).is_ok() && oc_mkv::is_mkv(&head) {
                 return probe_mkv(path);
+            }
+            // The start is enough to tell, in a WAVE file as well.
+            let mut start = head.to_vec();
+            let _ = f.take(1 << 17).read_to_end(&mut start);
+            let samples = oc_wav::data_chunk(&start);
+            if oc_dts::stream::is_dts(&start, 0)
+                || samples.is_some_and(|samples| oc_dts::stream::is_dts(samples, 1 << 14))
+            {
+                let data = std::fs::read(path)?;
+                if let Ok(Some(track)) = oc_cli::dts::find(&data) {
+                    probe_dts(path, data.len() as u64, &track);
+                    return Ok(());
+                }
             }
         }
     }
@@ -251,7 +313,9 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
     {
         let data = std::fs::read(path)?;
         let start = oc_mp3::skip_id3v2(&data);
-        if oc_mp3::next_frame(&data, start).is_some() {
+        // Compressed audio in an MP4 file can look like a frame header, too.
+        let mp4 = data.get(4..8) == Some(b"ftyp");
+        if !mp4 && oc_mp3::next_frame(&data, start).is_some() {
             return probe_mpeg_audio(path);
         }
     }
@@ -301,7 +365,17 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         field("fps (from stts)", &format!("{:.3}", track.fps()));
         if let Some(entry) = &track.sample_entry {
             field("sample entry", &entry.codec_name());
-            field("resolution", &format!("{}x{}", track.width, track.height));
+            if entry.is_dts() {
+                let mut file = File::open(path)?;
+                let table = track.sample_table();
+                let first = table.iter().take(32).map(|&(offset, size)| {
+                    oc_mp4::read_at(&mut file, offset, size as usize)
+                });
+                let first = first.collect::<std::io::Result<Vec<_>>>()?;
+                dts_fields(first.iter().map(Vec::as_slice));
+            } else {
+                field("resolution", &format!("{}x{}", track.width, track.height));
+            }
             if let Some((br, mx, av)) = entry.btrt {
                 field(
                     "btrt (bytes/s, avg)",
@@ -729,7 +803,13 @@ fn probe_ts(path: &str) -> std::io::Result<()> {
     }
     println!();
     println!("=== CONTAINER ===");
-    field("format", "MPEG-2 transport stream (188-byte packets)");
+    let mut head = Vec::new();
+    File::open(path)?.take(8192).read_to_end(&mut head)?;
+    let size = match oc_ts::sniff(&head).map(|found| found.format) {
+        Some(oc_ts::PacketFormat::M2ts192) => 192,
+        _ => 188,
+    };
+    field("format", &format!("MPEG-2 transport stream ({size}-byte packets)"));
     field("programs", &movie.programs().len().to_string());
     field("tracks", &movie.tracks().len().to_string());
     field("pcr entries", &movie.pcrs().len().to_string());
@@ -788,6 +868,10 @@ fn probe_ts(path: &str) -> std::io::Result<()> {
         }
         let samples: Vec<&oc_ts::Sample> =
             movie.samples().iter().filter(|s| s.track == i).collect();
+        if track.codec == oc_ts::Codec::Dts {
+            let start: Vec<&[u8]> = samples.iter().take(64).map(|s| &s.data[..]).collect();
+            dts_fields(oc_dts::stream::Units::new(&start.concat()));
+        }
         field("samples", &samples.len().to_string());
         let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
         field("total sample bytes", &human(bytes as u64));
@@ -860,6 +944,9 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
             .iter()
             .filter(|s| s.track == i)
             .collect();
+        if oc_cli::dts::is_matroska_dts(&track.codec_id) {
+            dts_fields(samples.iter().map(|s| s.data));
+        }
         field("samples", &samples.len().to_string());
         let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
         field("total sample bytes", &human(bytes as u64));

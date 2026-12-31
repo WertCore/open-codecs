@@ -77,6 +77,38 @@ pub fn substreams(data: &[u8]) -> Option<(Option<Range<usize>>, Vec<Range<usize>
     (core.is_some() || !list.is_empty()).then_some((core, list))
 }
 
+/// Whether a stream starts within the first `within` bytes of `data`: a
+/// `.dtshd` file, or an access unit with either another one close behind it or
+/// nothing else in the file.
+pub fn is_dts(data: &[u8], within: usize) -> bool {
+    // Room for frames that a player for PCM gets padded with silence.
+    const GAP: usize = 1 << 14;
+    if data.starts_with(b"DTSHDHDR") {
+        return true;
+    }
+    let longest = 2 * GAP + within;
+    let mut units = Units::new(&data[..data.len().min(longest)]);
+    let Some(first) = units.next() else {
+        return false;
+    };
+    let end = units.position;
+    if end - first.len() > within {
+        return false;
+    }
+    match units.next() {
+        Some(second) => {
+            let form = |unit: &[u8]| {
+                core_frame(unit)
+                    .ok()
+                    .map(|(form, h, _)| (form, h.sample_rate))
+            };
+            units.position - second.len() - end <= GAP && form(first) == form(second)
+        }
+        // The second one of a stream with long units may be out of sight.
+        None => end == data.len() || (end >= GAP && data.len() > longest),
+    }
+}
+
 /// Iterator over the access units of a raw stream.
 ///
 /// Bytes that belong to no unit (padding, damage) are skipped. A unit cut
@@ -138,6 +170,21 @@ mod tests {
         assert_eq!(payload(&file), [1, 2, 3, 4, 5]);
         assert_eq!(payload(&file[..20]), []);
         assert_eq!(payload(&[1, 2]), [1, 2]);
+    }
+
+    #[test]
+    fn a_stream_needs_a_second_unit() {
+        // An extension substream of 16 bytes, header 10.
+        let mut unit = [0; 16];
+        unit[..4].copy_from_slice(&SYNC_SUBSTREAM.to_be_bytes());
+        unit[5..9].copy_from_slice(&(9u32 << 21 | 15 << 5).to_be_bytes());
+        assert_eq!(Units::new(&unit).count(), 1);
+        assert!(is_dts(&unit, 0));
+        assert!(is_dts(&unit.repeat(2), 0));
+        let late = [&[0; 7][..], &unit.repeat(3)].concat();
+        assert!(is_dts(&late, 7) && !is_dts(&late, 6));
+        assert!(!is_dts(&[&unit[..], &[0; 40]].concat(), 0));
+        assert!(is_dts(b"DTSHDHDR", 0) && !is_dts(&[], 0));
     }
 
     #[test]

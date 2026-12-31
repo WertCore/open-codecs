@@ -305,6 +305,24 @@ fn decode_samples(data: &[u8], format: Format) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// The bytes of the `data` chunk, whatever their format. A size that is larger
+/// than the file, as recorders leave behind, is cut.
+pub fn data_chunk(data: &[u8]) -> Option<&[u8]> {
+    if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let mut rest = &data[12..];
+    while rest.len() >= 8 {
+        let size = u32_at(rest, 4).ok()? as usize;
+        let body = &rest[8..];
+        if &rest[..4] == b"data" {
+            return Some(&body[..size.min(body.len())]);
+        }
+        rest = body.get(size.checked_add(size & 1)?..)?;
+    }
+    None
+}
+
 /// Appends integer samples of `bits` bits as WAVE files store them: little
 /// endian, in whole bytes, with the unused low bits zero.
 pub fn pack_pcm(samples: &[i32], bits: u32, out: &mut Vec<u8>) {
@@ -494,6 +512,16 @@ mod tests {
         bytes.extend_from_slice(&0xc000u16.to_le_bytes());
         let wav = Wav::parse(&bytes).unwrap();
         assert_eq!(wav.samples, vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn finds_the_data_of_any_format() {
+        let mut file = b"RIFF____WAVEfmt \x03\0\0\0abc\0data\x04\0\0\0wxyzLIST".to_vec();
+        assert_eq!(data_chunk(&file), Some(&b"wxyz"[..]));
+        file[28] = 0xff;
+        assert_eq!(data_chunk(&file), Some(&b"wxyzLIST"[..]));
+        assert_eq!(data_chunk(&file[..24]), None);
+        assert_eq!(data_chunk(b"RIFF"), None);
     }
 
     #[test]

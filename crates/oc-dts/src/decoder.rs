@@ -71,6 +71,9 @@ pub enum Samples {
 pub struct Frame {
     pub profile: Profile,
     pub sample_rate: u32,
+    /// Sampling frequency of the source. It is higher than `sample_rate` when
+    /// a lossless stream has frequency bands that are left out.
+    pub source_rate: u32,
     pub channels: usize,
     /// Speakers as `WAVEFORMATEXTENSIBLE` bits, or 0 when that cannot say.
     pub channel_mask: u32,
@@ -632,6 +635,7 @@ fn finish_float(profile: Profile, planes: Planes<f32>, bits: u32, dropped: Optio
     Frame {
         profile,
         sample_rate: planes.sample_rate,
+        source_rate: planes.sample_rate,
         channels: order.len(),
         channel_mask,
         bits,
@@ -647,6 +651,7 @@ fn finish_fixed(profile: Profile, planes: Planes<f64>, dropped: Option<Error>) -
     Frame {
         profile,
         sample_rate: planes.sample_rate,
+        source_rate: planes.sample_rate,
         channels: order.len(),
         channel_mask,
         bits: 24,
@@ -675,11 +680,14 @@ fn finish_lossless(
     let mixes = list.iter().filter(|set| set.header.is_mixed_in()).count();
     let lossless =
         list.iter().all(|set| set.header.bands() == 1) && (settled || !from_core) && mixes < 2;
+    let source_rate = list.iter().map(|set| set.header.sample_rate).max();
+    let source_rate = source_rate.unwrap_or(0);
     let out = lossless::assemble(list, core.as_ref())?;
     let (order, channel_mask) = layout::output_order(&out.speakers);
     Ok(Frame {
         profile,
         sample_rate: out.sample_rate,
+        source_rate,
         channels: order.len(),
         channel_mask,
         bits: out.bits,
