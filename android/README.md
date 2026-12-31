@@ -161,8 +161,12 @@ plumbing.)
     Matroska and WebM. Packets of **AAC-LC at a cut** have sound from both sides of
     it, so the one or two at each end are coded again with silence for what was
     removed (`sound.rs`); all others stay as they are, and the cut is right to the
-    sample. Of other compressed sound only packets that are entirely inside are
-    kept, so up to two packets, at most about 0.1 s, are silent at each end.
+    sample. Of other compressed sound only packets that have nothing of the time
+    outside are kept, with a rule for each codec (the table in `sound.rs`), so up to
+    0.2 s are silent at each end. MP3 frames lose the bytes that belong to later
+    ones, and Opus packets old sound in their padding. Sound without a rule (DTS,
+    TrueHD, Opus with more than two channels) is not cut, with a message; the video
+    can be saved muted or at full length.
   - With **another volume** the sound is decoded and coded again as AAC-LC at
     160 kbit/s per channel (`oc-aac-enc`), and the pictures are still copied. This
     works for the sound that the app plays: AAC-LC and MP3 (and HE-AAC, without the

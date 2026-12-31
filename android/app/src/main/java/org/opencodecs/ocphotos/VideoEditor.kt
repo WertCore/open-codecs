@@ -1603,6 +1603,7 @@ class VideoEditor(
             when {
                 message?.startsWith(VideoExportNative.NO_SPACE) == true -> R.string.video_export_no_space
                 message?.startsWith(VideoExportNative.SOUND_PARTS) == true -> R.string.video_export_sound_parts
+                message?.startsWith(VideoExportNative.SOUND_CUT) == true -> R.string.video_export_sound_cut
                 message?.startsWith(VideoExportNative.SOUND_VOLUME) == true -> R.string.video_export_sound_volume
                 else -> R.string.video_export_failed
             },

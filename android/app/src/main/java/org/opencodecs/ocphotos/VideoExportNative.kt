@@ -128,6 +128,9 @@ class VideoExportNative {
         /** And when the volume of its sound cannot change (`sound::SOUND_VOLUME`). */
         const val SOUND_VOLUME = "EXPORT_SOUND_VOLUME"
 
+        /** And when its sound cannot be cut without a rest (`export::SOUND_CUT`). */
+        const val SOUND_CUT = "EXPORT_SOUND_CUT"
+
         val libraryLoaded: Boolean get() = HeicNative.libraryLoaded
     }
 }

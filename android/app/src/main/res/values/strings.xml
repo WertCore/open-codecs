@@ -58,6 +58,7 @@
     <string name="video_export_size_original">Original (%1$d × %2$d)</string>
     <string name="video_export_size_edge">%1$dp</string>
     <string name="video_saved">Saved as a new video. The original is unchanged.</string>
+    <string name="video_export_sound_cut">This video can\'t be trimmed with its sound. Mute the video or save it at full length.</string>
     <string name="video_export_sound_volume">The volume of this video\'s sound can\'t be changed. Set it to 100% or mute the video.</string>
     <string name="video_audio_export_note">The saved video has this volume. A muted video is saved without sound.</string>
     <string name="edit_adjust">Adjust</string>
