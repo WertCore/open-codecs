@@ -1,0 +1,185 @@
+0110e08840bcec3f rice modifier 0
+5c811dd7a8abfb9e rice modifier 1
+2608dd62e3655beb rice modifier 2
+388a9d85b9a74dd9 rice modifier 3
+69e2f738bc0c2249 rice modifier 4
+47a103d3551e23a8 rice modifier 5
+30159a38d2baaf1a rice modifier 6
+4aca66fed0cfb9b9 rice modifier 7
+261ff0b089f220da prediction type 1 order 0
+f360c085936a5e3d prediction type 1 order 1
+76d1e4dad9be35b5 prediction type 1 order 4
+d18b2ddc376f5561 prediction type 1 order 8
+a9c7db378173f9f7 prediction type 1 order 30
+d15ce30a7b0f6235 prediction type 1 order 31
+f54c1b1ed451c4f0 prediction type 7 order 0
+78ee106dd3fdf403 prediction type 7 order 1
+3298672b00acd37c prediction type 7 order 4
+4b1f2af3c3d9feb5 prediction type 7 order 8
+699349c5378470f4 prediction type 7 order 30
+393efa44e3c8bb42 prediction type 7 order 31
+e002d0f1eb1f30fe prediction type 14 order 0
+7caffa4cbb70cebb prediction type 14 order 1
+884856c0369224b1 prediction type 14 order 4
+c47463c5ff3c0041 prediction type 14 order 8
+3114e2d245c5748d prediction type 14 order 30
+934abfa17c8ab39d prediction type 14 order 31
+3f8bf42777aea209 prediction type 15 order 0
+83da9aa51b6e8e58 prediction type 15 order 1
+a4a1576ec7d07815 prediction type 15 order 4
+46a5cec8206f9953 prediction type 15 order 8
+97b9f109be92c566 prediction type 15 order 30
+90002fb9547e5079 prediction type 15 order 31
+2c98a2a6f4759a1d order 0
+5bd392b2b3197924 order 0 of 5 samples
+dd6f22be6c25d310 order 1
+0e38b5624735c5e5 order 1 of 5 samples
+d9c95b272afd6fa1 order 2
+9affb6f759c9dd01 order 2 of 5 samples
+aa493e4a86eeeb7c order 3
+10ba0370674e07ad order 3 of 5 samples
+dea7ce7b070f1746 order 4
+3770924598630f86 order 4 of 5 samples
+c1417d0453b01fbb order 5
+c5c130d1703bba0b order 5 of 5 samples
+501543484d9e27b6 order 6
+3257b8dc19b0369b order 6 of 5 samples
+489bbd055a4a4c44 order 7
+777fe2422aeec1bc order 7 of 5 samples
+958681cc1179b4f5 order 8
+e102295d558a4f33 order 8 of 5 samples
+c77d13dad2f0a482 order 9
+351395068860ab83 order 9 of 5 samples
+49a7425c35dd4506 order 10
+5f05897d3e693fd7 order 10 of 5 samples
+5505c38789d987e7 order 11
+0632b30b76743a8b order 11 of 5 samples
+5962d60b2bb7b0c3 order 12
+f1b97cd064501acf order 12 of 5 samples
+c7887c56ea1637cc order 13
+37fc34fe2d48dfab order 13 of 5 samples
+b91d1afb67fee67c order 14
+8a60a6ee5ce0ca1f order 14 of 5 samples
+359a81940e41696e order 15
+8fdc6f1287a10b9d order 15 of 5 samples
+dfad6dad9aa9cf63 order 16
+859e3c7ed52396cb order 16 of 5 samples
+951b2753ad6d4e33 order 17
+100738abf4e9cab6 order 17 of 5 samples
+e9bfa82eaa563e72 order 18
+61f4a1fae92215a1 order 18 of 5 samples
+5abce7649ce83239 order 19
+62711e524a60a698 order 19 of 5 samples
+81ba7aa558c12763 order 20
+421ec9b43fee51cc order 20 of 5 samples
+efcf460d699e46fe order 21
+277a20c978205895 order 21 of 5 samples
+b18155b5dd73ef3a order 22
+3fc84bffb072741e order 22 of 5 samples
+f60cb9ddcb9196cd order 23
+f244ba66aeec441a order 23 of 5 samples
+dea82c3ea9613b48 order 24
+bff8ab504133aed6 order 24 of 5 samples
+abeacf6941cd0a0c order 25
+cbf05c72797dbf52 order 25 of 5 samples
+97bbf20c1e72f16e order 26
+56c680458cca1501 order 26 of 5 samples
+26142fbf965eb50f order 27
+b4e85dfb35dc97fa order 27 of 5 samples
+eb6707e1b61613b2 order 28
+baf9f5ca907e157d order 28 of 5 samples
+0ab6ac09f8f8f2dd order 29
+e98edebb73faae6d order 29 of 5 samples
+7a501c54ae7a627c order 30
+6a9795f610e2bd84 order 30 of 5 samples
+8b6b9e63b39f6a2e order 31
+1cff40b454ee0235 order 31 of 5 samples
+aa4f7afeefebebcf shift 0
+3da0102d9f1d7e81 shift 1
+f9b0eacf115edc6a shift 2
+d0711b39a55c8265 shift 3
+c2212066a1117511 shift 4
+39fc9c16ea6f1fd4 shift 5
+6530ceab59d556d3 shift 6
+38aaf238f0d85936 shift 7
+7c659e2361ba086e shift 8
+9cddf9e98c071661 shift 9
+aa524d9782d80d65 shift 10
+ac79d10e304bc259 shift 11
+a7ed6634d0099f55 shift 12
+4ac8f359428eb7f9 shift 13
+f7d73b2a73a3e110 shift 14
+e18ecb8d2670c003 shift 15
+3422b8be346676ab 16 bits 1 channels 0 low bytes
+9ec7dc6352b60e64 20 bits 1 channels 0 low bytes
+01ca176c2c4119d3 20 bits 2 channels 0 low bytes
+e8a188e5710ab5ff 24 bits 1 channels 0 low bytes
+af90cabdb32a114b 24 bits 1 channels 1 low bytes
+6ba346357a6b797f 24 bits 1 channels 2 low bytes
+98c29b1fb9762034 24 bits 2 channels 0 low bytes
+feac817fd5254cd6 24 bits 2 channels 1 low bytes
+428267aab431ef55 24 bits 2 channels 2 low bytes
+4887cb53a4a667a5 32 bits 1 channels 0 low bytes
+a3fca26a1175cbb4 32 bits 1 channels 1 low bytes
+17f343f1b12d7fbc 32 bits 1 channels 2 low bytes
+13df1562ed1e1927 32 bits 2 channels 1 low bytes
+a405bb08e6c5f8e1 32 bits 2 channels 2 low bytes
+9cad71cdf263a86a coefficients at their limits
+d94067b45ac8166b mix 0 >> 0 at 24 bits
+44e3c8b4d9c4a19b mix 0 >> 0 at 32 bits
+c2367aa24b7a8570 mix 1 >> 0 at 24 bits
+fe524101aed722de mix 1 >> 0 at 32 bits
+2032a96965d298d1 mix 1 >> 1 at 24 bits
+895a63426539b2c1 mix 1 >> 1 at 32 bits
+1f1592324469af9e mix 3 >> 2 at 24 bits
+1c37ad067f684cca mix 3 >> 2 at 32 bits
+6f0a346bd0580c5e mix 100 >> 7 at 24 bits
+e649099da2c007b1 mix 100 >> 7 at 32 bits
+625dd4af2d70e4df mix 5 >> 31 at 24 bits
+b3d5f344fbd09048 mix 5 >> 31 at 32 bits
+e2a559da7518d94a mix 255 >> 0 at 24 bits
+c6b3a24e43f33151 mix 255 >> 0 at 32 bits
+98e40c2abe6f87f3 mix 200 >> 2 at 24 bits
+410e80566df1e6dc mix 200 >> 2 at 32 bits
+43acb7b745c86ecf cookie 0 10 14 with residuals of 3 bits
+4a9f8effa526c8a3 cookie 0 10 14 with residuals of 16 bits
+672d4b868888b24f cookie 1 0 14 with residuals of 3 bits
+f60fd33a352a9b21 cookie 1 0 14 with residuals of 16 bits
+15f573c66693178b cookie 3 3 14 with residuals of 3 bits
+aa03d30ef6b2923e cookie 3 3 14 with residuals of 16 bits
+2221d29170833832 cookie 40 0 14 with residuals of 3 bits
+faf881c7ee0e0dc0 cookie 40 0 14 with residuals of 16 bits
+7d1c3245c9d698f8 cookie 40 255 14 with residuals of 3 bits
+b33a4ced0b9a63d2 cookie 40 255 14 with residuals of 16 bits
+4964a88f0f4181d0 cookie 255 10 14 with residuals of 3 bits
+6f2ac028ebd36a2e cookie 255 10 14 with residuals of 16 bits
+92a9f267646e4509 cookie 255 255 16 with residuals of 3 bits
+0bee9942d2eae8b9 cookie 255 255 16 with residuals of 16 bits
+f9c2121ece3ea613 cookie 40 10 4 with residuals of 3 bits
+497b2a971f1c818f cookie 40 10 4 with residuals of 16 bits
+139d8f1ecd6c26b1 cookie 40 10 5 with residuals of 3 bits
+9fd5002fb96a49ca cookie 40 10 5 with residuals of 16 bits
+e77fe6930b56aba1 cookie 40 10 16 with residuals of 3 bits
+376c36163b50acab cookie 40 10 16 with residuals of 16 bits
+2043a723f142b49a cookie 40 10 255 with residuals of 3 bits
+286d307d933876dd cookie 40 10 255 with residuals of 16 bits
+2384a4f6ff4d799b 1 samples
+6ee176f2846d6960 2 samples
+4caf119f7efc02fe 4 samples
+5842c3df42046da7 5 samples
+c091ddc4290391fe 6 samples
+4a1cba1116afff8c 9 samples
+ed0df3370b429c9e 300 samples
+9baceee9ac0d5738 the LFE element
+359afdb065f162d4 fill before
+359afdb065f162d4 fill after
+359afdb065f162d4 long fill before
+359afdb065f162d4 data before
+359afdb065f162d4 data after
+359afdb065f162d4 long aligned data before
+11aef89f299cbf72 reserved bits
+2598fa3ff956d256 verbatim 16 bits 1
+fd0c88e720e99cdf verbatim 16 bits 2
+517b7bef9ead22a8 verbatim 20 bits 2
+f85667d46113cf23 verbatim 24 bits 1
+0111cc33ce641647 verbatim 32 bits 2

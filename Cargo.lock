@@ -7,6 +7,15 @@ name = "oc-aac"
 version = "0.1.0"
 
 [[package]]
+name = "oc-alac"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+ "oc-caf",
+ "oc-fuzz",
+]
+
+[[package]]
 name = "oc-av1"
 version = "0.1.0"
 dependencies = [
@@ -27,12 +36,18 @@ name = "oc-bitstream"
 version = "0.1.0"
 
 [[package]]
+name = "oc-caf"
+version = "0.1.0"
+
+[[package]]
 name = "oc-cli"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
+ "oc-alac",
  "oc-avc",
  "oc-bitstream",
+ "oc-caf",
  "oc-codecs",
  "oc-heif",
  "oc-hevc",

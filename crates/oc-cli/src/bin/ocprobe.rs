@@ -1,5 +1,5 @@
-//! ocprobe: dissects MP4, Matroska, HEIF and MPEG-TS files, including HEVC
-//! parameter sets and the NAL stream.
+//! ocprobe: dissects MP4, Matroska, HEIF, MPEG-TS and CAF files, including
+//! HEVC parameter sets and the NAL stream.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -225,6 +225,63 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the magic cookie of an Apple Lossless track says.
+fn alac_fields(cookie: &[u8]) {
+    match oc_alac::Config::parse(cookie) {
+        Ok(config) => {
+            field(
+                "audio",
+                &format!(
+                    "Apple Lossless (ALAC), {} bit, {} Hz, {} ch",
+                    config.bit_depth, config.sample_rate, config.channels
+                ),
+            );
+            field("samples per packet", &config.frame_length.to_string());
+        }
+        Err(error) => field("audio", &format!("Apple Lossless (ALAC), {error}")),
+    }
+}
+
+fn probe_caf(path: &str) -> std::io::Result<()> {
+    let data = std::fs::read(path)?;
+    let file = oc_caf::File::parse(&data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
+    println!();
+    println!("=== CAF ===");
+    let description = &file.description;
+    field("codec", &fourcc(&description.format));
+    if &description.format == b"alac" {
+        alac_fields(file.cookie);
+    } else {
+        field(
+            "audio",
+            &format!(
+                "{} Hz, {} ch, {} bit",
+                description.sample_rate, description.channels, description.bits_per_channel
+            ),
+        );
+    }
+    field("packets", &file.packets.len().to_string());
+    if let Some(frames) = file.frames {
+        field(
+            "samples per channel",
+            &format!(
+                "{} (after {} priming, before {} padding)",
+                frames.valid, frames.priming, frames.remainder
+            ),
+        );
+        if description.sample_rate > 0.0 {
+            let seconds = frames.valid as f64 / description.sample_rate;
+            field("duration", &format!("{seconds:.3} s"));
+        }
+    }
+    field("audio bytes", &format!("{} ({})", file.data.len(), human(file.data.len() as u64)));
+    Ok(())
+}
+
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
     if File::open(path).is_ok_and(oc_heif::is_sequence) {
         return probe_heif_sequence(path);
@@ -234,6 +291,9 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         if let Ok(mut f) = File::open(path) {
             if f.read_exact(&mut head).is_ok() && oc_mkv::is_mkv(&head) {
                 return probe_mkv(path);
+            }
+            if oc_caf::is_caf(&head) {
+                return probe_caf(path);
             }
         }
     }
@@ -251,7 +311,9 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
     {
         let data = std::fs::read(path)?;
         let start = oc_mp3::skip_id3v2(&data);
-        if oc_mp3::next_frame(&data, start).is_some() {
+        // Compressed audio in an MP4 file can look like a frame header, too.
+        let mp4 = data.get(4..8) == Some(b"ftyp");
+        if !mp4 && oc_mp3::next_frame(&data, start).is_some() {
             return probe_mpeg_audio(path);
         }
     }
@@ -301,7 +363,11 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         field("fps (from stts)", &format!("{:.3}", track.fps()));
         if let Some(entry) = &track.sample_entry {
             field("sample entry", &entry.codec_name());
-            field("resolution", &format!("{}x{}", track.width, track.height));
+            if let Some(cookie) = &entry.alac_cookie {
+                alac_fields(cookie);
+            } else {
+                field("resolution", &format!("{}x{}", track.width, track.height));
+            }
             if let Some((br, mx, av)) = entry.btrt {
                 field(
                     "btrt (bytes/s, avg)",
@@ -854,6 +920,9 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
                     track.sample_rate, track.channels, track.bit_depth
                 ),
             );
+            if track.codec_id == "A_ALAC" {
+                alac_fields(track.codec_private);
+            }
         }
         let samples: Vec<&oc_mkv::Sample<'_>> = movie
             .samples()
