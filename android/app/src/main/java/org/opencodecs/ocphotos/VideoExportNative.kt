@@ -32,8 +32,16 @@ data class VideoEditConfig(
     val hasGeometry: Boolean
         get() = ((quarterTurns % 4) + 4) % 4 != 0 || flipHorizontal || aspect != CropAspect.ORIGINAL
 
-    /** Builds the shared 96-byte big-endian render/export config. */
-    fun encode(maxDim: Int = 0): ByteArray {
+    /** True when an export has to code the pictures again. */
+    val codesAgain: Boolean
+        get() = hasLook || flipHorizontal || aspect != CropAspect.ORIGINAL
+
+    /**
+     * Builds the shared 96-byte big-endian render/export config.  [maxDim]
+     * limits the preview, [exportEdge] the short side of an export that codes
+     * the pictures again; 0 keeps the size.
+     */
+    fun encode(maxDim: Int = 0, exportEdge: Int = 0): ByteArray {
         val bytes = ByteArray(CONFIG_LEN)
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
         buffer.put(0, 1) // version
@@ -65,6 +73,7 @@ data class VideoEditConfig(
             buffer.putFloat(20 + adj.ordinal * 4, adjustments[adj] ?: 0f)
         }
         buffer.putInt(72, maxDim.coerceAtLeast(0))
+        buffer.putInt(76, exportEdge.coerceAtLeast(0))
         buffer.putLong(80, trimStartNs.coerceAtLeast(0L))
         buffer.putLong(88, trimEndNs.coerceAtLeast(0L))
         return bytes
@@ -77,10 +86,10 @@ data class VideoEditConfig(
 }
 
 /**
- * Bridge to the pure-Rust background video export (`oc-video-export` thread in
- * `android/oc-heic-jni/src/video_edit.rs`).  Remuxes losslessly when only the
- * timeline/mute changed on a supported MP4, otherwise re-encodes the video as
- * HEVC with `oc-hevc-enc` and copies the AAC track — no platform codec.
+ * Bridge to the pure-Rust video export (`android/oc-heic-jni/src/export.rs`),
+ * which runs on its own thread.  A video that is only trimmed, turned or muted
+ * keeps its coded samples; others are coded again as HEVC in the size of the
+ * source.  Sound is copied in both cases.
  */
 class VideoExportNative {
 
@@ -100,6 +109,9 @@ class VideoExportNative {
     external fun release(handle: Long)
 
     companion object {
+        /** How [error] starts when the storage is full (`export::NO_SPACE`). */
+        const val NO_SPACE = "EXPORT_NO_SPACE"
+
         val libraryLoaded: Boolean get() = HeicNative.libraryLoaded
     }
 }

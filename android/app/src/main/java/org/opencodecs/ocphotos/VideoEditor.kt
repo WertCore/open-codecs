@@ -1,20 +1,16 @@
 package org.opencodecs.ocphotos
 
 import android.app.Activity
-import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaScannerConnection
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.provider.MediaStore
+import android.util.Log
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -34,7 +30,6 @@ import org.opencodecs.ocphotos.editor.EditSliderView
 import org.opencodecs.ocphotos.editor.EditState
 import org.opencodecs.ocphotos.editor.PhotoFilter
 import java.io.File
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -58,10 +53,8 @@ import kotlin.math.roundToInt
  *
  * Every preview change is sent to the native player as the shared
  * 96-byte render config ([VideoEditConfig.encode]) and Done hands the
- * final config to the pure-Rust [VideoExportNative] background export
- * (lossless MP4 remux when only trim/mute changed, otherwise HEVC
- * re-encode via `oc-hevc-enc` with copied AAC audio).  The exported
- * file is published to `Movies/OpenCodecs` through MediaStore.
+ * final config to [VideoExportNative].  The exported file is published to
+ * `Movies/OpenCodecs` by [MediaSaver].
  */
 class VideoEditor(
     private val activity: Activity,
@@ -102,6 +95,9 @@ class VideoEditor(
     private var exporting = false
     private var cancelRequested = false
     private var outFile: File? = null
+
+    /** Short side of the exported video, 0 as in the source. */
+    private var exportEdge = 0
 
     // Decoded media for the filter carousel (kept until close).
     private var filterSource: Bitmap? = null
@@ -664,7 +660,6 @@ class VideoEditor(
     private fun showError(message: String) {
         errorText.text = message
         errorText.visibility = View.VISIBLE
-        Toast.makeText(activity, str(R.string.video_export_failed), Toast.LENGTH_SHORT).show()
     }
 
     private fun startThumbnails(path: String) {
@@ -791,9 +786,24 @@ class VideoEditor(
     private fun showMoreMenu(anchor: View) {
         if (exporting) return
         val popup = PopupMenu(activity, anchor)
-        popup.menu.add(0, 1, 0, str(R.string.revert))
-        popup.setOnMenuItemClickListener {
-            resetAll()
+        // Only an export that codes the pictures again can change the size.
+        val shortSide = minOf(item.width, item.height)
+        val sizes = EXPORT_EDGES.filter { it < shortSide }
+        if (config.codesAgain && sizes.size > 1) {
+            val menu = popup.menu.addSubMenu(0, 0, 0, str(R.string.video_export_size))
+            for (edge in sizes) {
+                val label = if (edge == 0) str(R.string.video_export_size_original, item.width, item.height)
+                else str(R.string.video_export_size_edge, edge)
+                menu.add(1, EXPORT_SIZE + edge, 0, label).isChecked = edge == exportEdge
+            }
+            menu.setGroupCheckable(1, true, true)
+        }
+        popup.menu.add(0, 1, 1, str(R.string.revert))
+        popup.setOnMenuItemClickListener { chosen ->
+            when {
+                chosen.itemId == 1 -> resetAll()
+                chosen.itemId >= EXPORT_SIZE -> exportEdge = chosen.itemId - EXPORT_SIZE
+            }
             true
         }
         popup.show()
@@ -1444,17 +1454,24 @@ class VideoEditor(
             trimStartNs = trimStart,
             trimEndNs = trimEnd,
         )
+        // The file is written once here and copied into the library.
+        val share = (trimEnd - trimStart).toDouble() / durationNs.coerceAtLeast(1)
+        val needed = (item.sizeBytes * share).toLong()
+        if (needed > 0 && activity.cacheDir.usableSpace < needed) {
+            toast(R.string.video_export_no_space)
+            return
+        }
         val out = File(activity.cacheDir, "video-edit-export-${System.currentTimeMillis()}.mp4")
         val handle = try {
-            exportClient.start(path, out.absolutePath, payload.encode(0))
+            exportClient.start(path, out.absolutePath, payload.encode(exportEdge = exportEdge))
         } catch (e: Throwable) {
             runCatching { out.delete() }
-            Toast.makeText(activity, str(R.string.video_export_failed), Toast.LENGTH_LONG).show()
+            toast(R.string.video_export_failed)
             return
         }
         if (handle == 0L) {
             runCatching { out.delete() }
-            Toast.makeText(activity, str(R.string.video_export_failed), Toast.LENGTH_LONG).show()
+            toast(R.string.video_export_failed)
             return
         }
         outFile = out
@@ -1465,6 +1482,7 @@ class VideoEditor(
         exportText.text = str(R.string.video_exporting)
         exportBar.progress = 0
         exportOverlay.visibility = View.VISIBLE
+        exportOverlay.keepScreenOn = true
         topBar.alpha = 0.35f
         bottomWrapper.alpha = 0.35f
         mainHandler.post(exportPoll)
@@ -1487,9 +1505,9 @@ class VideoEditor(
                     exportBar.progress = p
                     val percent = (p * 100) / 1000
                     exportText.text = if (cancelRequested) {
-                        str(R.string.video_export_cancelled)
+                        str(R.string.video_export_cancelling)
                     } else {
-                        "${str(R.string.video_exporting)} $percent%"
+                        str(R.string.video_exporting_percent, percent)
                     }
                     mainHandler.postDelayed(this, 100L)
                 }
@@ -1502,16 +1520,18 @@ class VideoEditor(
                         exportText.text = str(R.string.video_exporting)
                         exportBar.progress = 1000
                         saveExecutor.execute {
-                            val uri = try {
-                                saveExportToMediaStore(finishing, exportBaseName())
-                            } catch (_: Throwable) {
-                                null
+                            val saved = runCatching {
+                                MediaSaver(activity.applicationContext).saveVideo(finishing, item, "_edited")
                             }
                             runCatching { finishing.delete() }
                             mainHandler.post {
                                 if (closed) return@post
-                                outFile = null
-                                finishExportSuccess(uri)
+                                val error = saved.exceptionOrNull()
+                                when {
+                                    error == null -> finishExportSuccess(saved.getOrThrow())
+                                    MediaSaver.isStorageFull(error) -> finishExportFailure(VideoExportNative.NO_SPACE)
+                                    else -> finishExportFailure(error.message)
+                                }
                             }
                         }
                     }
@@ -1523,8 +1543,7 @@ class VideoEditor(
                         null
                     }
                     releaseExportHandle()
-                    val wasCancelled = cancelRequested
-                    finishExportFailure(if (wasCancelled) CANCELLED else message)
+                    finishExportFailure(message)
                 }
             }
         }
@@ -1538,115 +1557,44 @@ class VideoEditor(
         }
     }
 
-    private fun finishExportFailure(message: String?) {
-        val cancelled = message == CANCELLED || cancelRequested
+    private fun endExport() {
         exporting = false
         cancelRequested = false
         outFile?.let { runCatching { it.delete() } }
         outFile = null
         exportOverlay.visibility = View.GONE
+        exportOverlay.keepScreenOn = false
         topBar.alpha = 1f
         bottomWrapper.alpha = 1f
-        if (cancelled) {
-            closeInternal(null)
-            return
-        }
-        val detail = message?.takeIf { it.isNotBlank() }
-        Toast.makeText(
-            activity,
-            if (detail != null) "${str(R.string.video_export_failed)} $detail" else str(R.string.video_export_failed),
-            Toast.LENGTH_LONG,
-        ).show()
     }
 
-    private fun finishExportSuccess(uri: Uri?) {
-        exporting = false
-        cancelRequested = false
-        exportOverlay.visibility = View.GONE
-        topBar.alpha = 1f
-        bottomWrapper.alpha = 1f
-        if (uri == null) {
-            Toast.makeText(activity, str(R.string.video_export_failed), Toast.LENGTH_LONG).show()
-            return
-        }
-        Toast.makeText(activity, str(R.string.video_saved), Toast.LENGTH_LONG).show()
+    /** Back to the editor, with all edits as they were. */
+    private fun finishExportFailure(message: String?) {
+        val cancelled = cancelRequested
+        endExport()
+        if (cancelled) return
+        Log.w("VideoEditor", "export failed: $message")
+        toast(
+            if (message?.startsWith(VideoExportNative.NO_SPACE) == true) R.string.video_export_no_space
+            else R.string.video_export_failed,
+        )
+    }
+
+    private fun finishExportSuccess(uri: Uri) {
+        endExport()
+        toast(R.string.video_saved)
         closeInternal(uri)
     }
+
+    private fun toast(text: Int) = Toast.makeText(activity, str(text), Toast.LENGTH_LONG).show()
 
     private fun cancelExport() {
         if (!exporting || cancelRequested) return
         val h = exportHandle
         if (h == 0L) return
         cancelRequested = true
-        exportText.text = str(R.string.video_export_cancelled)
+        exportText.text = str(R.string.video_export_cancelling)
         runCatching { exportClient.cancel(h) }
-    }
-
-    private fun exportBaseName(): String {
-        val base = item.name.substringBeforeLast('.').ifBlank { "video" }
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return "${base}_edited"
-    }
-
-    /**
-     * Copies [file] into `Movies/OpenCodecs` with a unique name; returns the
-     * published MediaStore URI (or a file URI on API 26-28).  API 29+ writes
-     * with `IS_PENDING=1` and clears it only after the full copy succeeds.
-     */
-    private fun saveExportToMediaStore(file: File, baseName: String): Uri? {
-        val mime = "video/mp4"
-        if (Build.VERSION.SDK_INT >= 29) {
-            val resolver = activity.contentResolver
-            val rel = "Movies/OpenCodecs"
-            val existing = HashSet<String>()
-            runCatching {
-                resolver.query(
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
-                    "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
-                    arrayOf("$rel%"),
-                    null,
-                )?.use { cursor ->
-                    while (cursor.moveToNext()) cursor.getString(0)?.let { existing.add(it) }
-                }
-            }
-            var name = "$baseName.mp4"
-            var n = 2
-            while (name in existing) {
-                name = "${baseName}_$n.mp4"
-                n++
-            }
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, rel)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            return try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { ins -> ins.copyTo(out, 64 * 1024) }
-                } ?: throw IOException("MediaStore output stream unavailable")
-                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
-                uri
-            } catch (_: Throwable) {
-                runCatching { resolver.delete(uri, null, null) }
-                null
-            }
-        }
-        @Suppress("DEPRECATION")
-        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-        val dir = File(publicDir, "OpenCodecs").apply { mkdirs() }
-        var dest = File(dir, "$baseName.mp4")
-        var n = 2
-        while (dest.exists()) {
-            dest = File(dir, "${baseName}_$n.mp4")
-            n++
-        }
-        file.inputStream().use { ins -> dest.outputStream().use { out -> ins.copyTo(out, 64 * 1024) } }
-        MediaScannerConnection.scanFile(activity, arrayOf(dest.absolutePath), arrayOf(mime), null)
-        return Uri.fromFile(dest)
     }
 
     // ------------------------------------------------------------------
@@ -1691,6 +1639,7 @@ class VideoEditor(
         const val THUMB_COUNT = 10
         const val THUMB_PX = 192
         const val FILTER_SRC_PX = 192
-        const val CANCELLED = "__cancelled__"
+        const val EXPORT_SIZE = 10_000
+        val EXPORT_EDGES = intArrayOf(0, 1080, 720)
     }
 }

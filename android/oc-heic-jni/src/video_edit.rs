@@ -19,22 +19,16 @@
 //! [16..20] filter intensity (f32)
 //! [20..72] 13 adjustment values (f32 each, Adjustment order)
 //! [72..76] preview max dimension (u32, 0 = default)
-//! [76..80] reserved
+//! [76..80] short edge of an export (u32, 0 = as the source)
 //! [80..88] trim start (i64 ns)
 //! [88..96] trim end (i64 ns, 0 = end of media)
 //! ```
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use oc_hevc_enc::{Config as EncodeConfig, SequenceEncoder};
 use oc_mp4::hvcc::{HvcC, SampleEntry};
-use oc_mp4::mux_tracks::{identity_matrix, rotation_matrix, write_multi_track_mp4, MuxSample, MuxTrack};
-use oc_mp4::{Movie, Track};
-use oc_player::Player;
 
 pub const CONFIG_LEN: usize = 96;
 const ADJUSTMENT_COUNT: usize = 13;
@@ -52,6 +46,9 @@ pub struct RenderConfig {
     pub filter_intensity: f32,
     pub adjustments: [f32; ADJUSTMENT_COUNT],
     pub max_dim: u32,
+    /// Most samples along the short edge of an export, 0 for as many as the
+    /// source has.
+    pub export_edge: u32,
     pub trim_start_ns: i64,
     pub trim_end_ns: i64,
 }
@@ -68,6 +65,7 @@ impl Default for RenderConfig {
             filter_intensity: 1.0,
             adjustments: [0.0; ADJUSTMENT_COUNT],
             max_dim: 0,
+            export_edge: 0,
             trim_start_ns: 0,
             trim_end_ns: 0,
         }
@@ -108,6 +106,7 @@ impl RenderConfig {
             filter_intensity: f32::from_bits(be32(bytes, 16)),
             adjustments,
             max_dim: be32(bytes, 72),
+            export_edge: be32(bytes, 76),
             trim_start_ns: be64(bytes, 80).max(0),
             trim_end_ns: be64(bytes, 88).max(0),
         };
@@ -125,7 +124,7 @@ impl RenderConfig {
         self.quarter_turns % 4 != 0 || self.flip_h || self.aspect_active()
     }
 
-    fn aspect_active(&self) -> bool {
+    pub fn aspect_active(&self) -> bool {
         self.aspect_num > 0 && self.aspect_den > 0
     }
 
@@ -168,15 +167,41 @@ fn byte_from_unit(v: f32) -> u8 {
 }
 
 /// Colour pass over packed RGBA8, mirroring `EditEngine.colorPass` in Kotlin
-/// (same order of operations and constants).  Alpha is preserved.
+/// (same order of operations and constants).  Alpha is preserved.  Large
+/// pictures are worked on by several threads.
 pub fn color_pass_rgba(rgba: &mut [u8], width: usize, height: usize, cfg: &RenderConfig) {
-    if !cfg.look_active() || width == 0 || height == 0 {
+    if !cfg.look_active() || width == 0 || height == 0 || rgba.len() < width * height * 4 {
         return;
     }
-    let total = width * height;
-    if rgba.len() < total * 4 {
+    in_parts(&mut rgba[..width * height * 4], width * 4, |y, rows| color_rows(rows, y, width, height, cfg));
+    let sharpness = cfg.adjustments[11];
+    if sharpness.abs() > 0.01 {
+        let src = rgba[..width * height * 4].to_vec();
+        in_parts(&mut rgba[..width * height * 4], width * 4, |y, rows| {
+            sharpen_rows(&src, rows, y, width, height, sharpness * 1.1)
+        });
+    }
+}
+
+/// Calls `work` for parts of a picture on several threads, with the number of
+/// their first row.
+fn in_parts(data: &mut [u8], row: usize, work: impl Fn(usize, &mut [u8]) + Sync) {
+    let rows = data.len() / row;
+    let threads = thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(data.len() >> 18);
+    if threads <= 1 {
+        work(0, data);
         return;
     }
+    let part = rows.div_ceil(threads);
+    thread::scope(|scope| {
+        for (index, data) in data.chunks_mut(part * row).enumerate() {
+            let work = &work;
+            scope.spawn(move || work(index * part, data));
+        }
+    });
+}
+
+fn color_rows(rgba: &mut [u8], first: usize, width: usize, height: usize, cfg: &RenderConfig) {
     let a = &cfg.adjustments;
     let exposure = a[0];
     let brilliance = a[1];
@@ -189,7 +214,6 @@ pub fn color_pass_rgba(rgba: &mut [u8], width: usize, height: usize, cfg: &Rende
     let vibrance = a[8];
     let warmth = a[9];
     let tint = a[10];
-    let sharpness = a[11];
     let vignette = a[12];
 
     let filter = cfg.filter;
@@ -219,10 +243,10 @@ pub fn color_pass_rgba(rgba: &mut [u8], width: usize, height: usize, cfg: &Rende
     let inv_w = 1.0 / width as f32;
     let inv_h = 1.0 / height as f32;
 
-    for y in 0..height {
-        let dy = (y as f32 + 0.5) * inv_h - 0.5;
+    for line in 0..rgba.len() / (width * 4) {
+        let dy = ((first + line) as f32 + 0.5) * inv_h - 0.5;
         let dy2 = dy * dy;
-        let row = y * width;
+        let row = line * width;
         for x in 0..width {
             let at = (row + x) * 4;
             let mut r = rgba[at] as f32 / 255.0;
@@ -392,18 +416,14 @@ pub fn color_pass_rgba(rgba: &mut [u8], width: usize, height: usize, cfg: &Rende
             rgba[at + 2] = byte_from_unit(b);
         }
     }
-
-    if sharpness.abs() > 0.01 {
-        sharpen_rgba(rgba, width, height, sharpness * 1.1);
-    }
 }
 
 /// 3x3 box-blur unsharp mask / softening pass, matching `EditEngine.sharpen`.
-fn sharpen_rgba(rgba: &mut [u8], width: usize, height: usize, amount: f32) {
-    let src = rgba.to_vec();
+fn sharpen_rows(src: &[u8], out: &mut [u8], first: usize, width: usize, height: usize, amount: f32) {
     let positive = amount > 0.0;
     let soften = if positive { 0.0 } else { (-amount).clamp(0.0, 1.0) };
-    for y in 0..height {
+    for line in 0..out.len() / (width * 4) {
+        let y = first + line;
         let y0 = y.saturating_sub(1);
         let y1 = if y + 1 < height { y + 1 } else { height - 1 };
         for x in 0..width {
@@ -441,9 +461,10 @@ fn sharpen_rgba(rgba: &mut [u8], width: usize, height: usize, amount: f32) {
                     round_i32(b as f32 + soften * (bb - b as f32)),
                 )
             };
-            rgba[p] = nr.clamp(0, 255) as u8;
-            rgba[p + 1] = ng.clamp(0, 255) as u8;
-            rgba[p + 2] = nb.clamp(0, 255) as u8;
+            let p = (line * width + x) * 4;
+            out[p] = nr.clamp(0, 255) as u8;
+            out[p + 1] = ng.clamp(0, 255) as u8;
+            out[p + 2] = nb.clamp(0, 255) as u8;
         }
     }
 }
@@ -619,55 +640,6 @@ pub fn process_frame_upright(
 // ---------------------------------------------------------------------
 // Export: scaling, colour conversion, encoder sizing
 
-/// Pick encoder dimensions (multiples of 64, at most 9 units = 576 px per
-/// side) that preserve the aspect ratio.  Aspect error is minimised; among
-/// candidates within 0.004 of the best error the largest area that does not
-/// exceed twice the source area (in 64 px units) wins, which avoids both
-/// pointless upscaling and needlessly tiny encodes.
-pub fn fit_encode_dims(width: usize, height: usize) -> (usize, usize) {
-    if width == 0 || height == 0 {
-        return (64, 64);
-    }
-    let target = width as f64 / height as f64;
-    let source_area = (width as f64 / 64.0) * (height as f64 / 64.0);
-    let mut best_err = f64::INFINITY;
-    let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
-    for cw in 1..=9usize {
-        for ch in 1..=9usize {
-            let aspect = cw as f64 / ch as f64;
-            let err = ((aspect / target) - 1.0).abs();
-            if err < best_err {
-                best_err = err;
-            }
-            candidates.push((cw, ch, err));
-        }
-    }
-    let bucket: Vec<(usize, usize, f64)> = candidates
-        .into_iter()
-        .filter(|(_, _, err)| *err <= best_err + 0.004)
-        .collect();
-    let mut chosen: Option<(usize, usize)> = None;
-    let mut chosen_area = 0usize;
-    for &(cw, ch, _) in &bucket {
-        let area = cw * ch;
-        if area as f64 <= source_area * 2.0 && area > chosen_area {
-            chosen = Some((cw, ch));
-            chosen_area = area;
-        }
-    }
-    if chosen.is_none() {
-        for &(cw, ch, _) in &bucket {
-            let area = cw * ch;
-            if area > chosen_area {
-                chosen = Some((cw, ch));
-                chosen_area = area;
-            }
-        }
-    }
-    let (cw, ch) = chosen.unwrap_or((1, 1));
-    (cw * 64, ch * 64)
-}
-
 /// Area-average scale of packed RGBA8 (same floor-partition scheme as
 /// `downscale_rgba` in the JNI crate).
 pub fn scale_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -699,54 +671,6 @@ pub fn scale_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec
             for c in 0..4 {
                 out[at + c] = ((acc[c] + n / 2) / n) as u8;
             }
-        }
-    }
-    out
-}
-
-/// Packed RGBA8 to planar YUV 4:2:0 (BT.601 limited range), chroma from the
-/// 2x2 luma-aligned block average when both dimensions are even.
-pub fn rgba_to_yuv420(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let cw = (width + 1) / 2;
-    let ch = (height + 1) / 2;
-    let mut out = vec![0u8; width * height + cw * ch * 2];
-    let (y_plane, uv) = out.split_at_mut(width * height);
-    let (u_plane, v_plane) = uv.split_at_mut(cw * ch);
-    let sample = |x: usize, y: usize| -> (f32, f32, f32) {
-        let at = (y * width + x) * 4;
-        (rgba[at] as f32, rgba[at + 1] as f32, rgba[at + 2] as f32)
-    };
-    for y in 0..height {
-        for x in 0..width {
-            let (r, g, b) = sample(x, y);
-            let yy = 16.0 + 0.257 * r + 0.504 * g + 0.098 * b;
-            y_plane[y * width + x] = yy.round().clamp(16.0, 235.0) as u8;
-        }
-    }
-    for cy in 0..ch {
-        for cx in 0..cw {
-            let x0 = cx * 2;
-            let y0 = cy * 2;
-            let x1 = (x0 + 1).min(width - 1);
-            let y1 = (y0 + 1).min(height - 1);
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for yy in [y0, y1] {
-                for xx in [x0, x1] {
-                    let (sr, sg, sb) = sample(xx, yy);
-                    r += sr;
-                    g += sg;
-                    b += sb;
-                }
-            }
-            r *= 0.25;
-            g *= 0.25;
-            b *= 0.25;
-            let u = 128.0 - 0.148 * r - 0.291 * g + 0.439 * b;
-            let v = 128.0 + 0.439 * r - 0.368 * g - 0.071 * b;
-            u_plane[cy * cw + cx] = u.round().clamp(16.0, 240.0) as u8;
-            v_plane[cy * cw + cx] = v.round().clamp(16.0, 240.0) as u8;
         }
     }
     out
@@ -788,7 +712,7 @@ fn visual_sample_entry(fourcc: &[u8; 4], width: u16, height: u16, children: &[Ve
     bx(fourcc, &p)
 }
 
-fn hvc1_entry_from_hvcc(hvcc: &HvcC, width: u16, height: u16) -> Vec<u8> {
+pub(crate) fn hvc1_entry_from_hvcc(hvcc: &HvcC, width: u16, height: u16) -> Vec<u8> {
     let child = bx(b"hvcC", &hvcc.to_bytes());
     visual_sample_entry(b"hvc1", width, height, &[child], "")
 }
@@ -806,7 +730,7 @@ fn colr_box(colr: &oc_mp4::hvcc::Colr) -> Vec<u8> {
     bx(b"colr", &p)
 }
 
-fn build_video_sample_entry(entry: &SampleEntry, width: u16, height: u16) -> Option<Vec<u8>> {
+pub(crate) fn build_video_sample_entry(entry: &SampleEntry, width: u16, height: u16) -> Option<Vec<u8>> {
     let mut children = Vec::new();
     match &entry.fourcc {
         b"hvc1" | b"hev1" => {
@@ -838,7 +762,7 @@ fn build_video_sample_entry(entry: &SampleEntry, width: u16, height: u16) -> Opt
     Some(visual_sample_entry(&entry.fourcc, width, height, &children, &entry.compressor))
 }
 
-fn build_audio_sample_entry(entry: &SampleEntry) -> Option<Vec<u8>> {
+pub(crate) fn build_audio_sample_entry(entry: &SampleEntry) -> Option<Vec<u8>> {
     if entry.fourcc != *b"mp4a" {
         return None;
     }
@@ -865,623 +789,6 @@ fn build_audio_sample_entry(entry: &SampleEntry) -> Option<Vec<u8>> {
         p.extend_from_slice(&bx(b"btrt", &btrt));
     }
     Some(bx(b"mp4a", &p))
-}
-
-fn expand_stts(stts: &[(u32, u32)], count: usize) -> Vec<u32> {
-    let mut out = Vec::with_capacity(count);
-    for &(run, delta) in stts {
-        for _ in 0..run {
-            if out.len() >= count {
-                break;
-            }
-            out.push(delta);
-        }
-        if out.len() >= count {
-            break;
-        }
-    }
-    out.resize(count, 0);
-    out
-}
-
-fn expand_ctts(ctts: &[(u32, i32)], count: usize) -> Vec<i32> {
-    let mut out = Vec::with_capacity(count);
-    for &(run, offset) in ctts {
-        for _ in 0..run {
-            if out.len() >= count {
-                break;
-            }
-            out.push(offset);
-        }
-        if out.len() >= count {
-            break;
-        }
-    }
-    out.resize(count, 0);
-    out
-}
-
-struct SourceSample {
-    data: Vec<u8>,
-    duration: u32,
-    offset: i32,
-    sync: bool,
-    decode_start: u64,
-    pts: i64,
-}
-
-fn load_track_samples(path: &str, track: &Track) -> Result<Vec<SourceSample>, String> {
-    let count = track.stsz.len();
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let table = track.sample_table();
-    if table.len() != count {
-        return Err("sample table does not match sample count".to_string());
-    }
-    let durations = expand_stts(&track.stts, count);
-    let offsets = expand_ctts(&track.ctts, count);
-    let mut file = File::open(path).map_err(|e| format!("open source: {e}"))?;
-    let mut out = Vec::with_capacity(count);
-    let mut decode_start = 0u64;
-    for i in 0..count {
-        let (at, size) = table[i];
-        file.seek(SeekFrom::Start(at)).map_err(|e| format!("seek source: {e}"))?;
-        let mut data = vec![0u8; size as usize];
-        file.read_exact(&mut data).map_err(|e| format!("read source sample: {e}"))?;
-        let offset = offsets[i];
-        let pts = decode_start as i64 + offset as i64;
-        out.push(SourceSample {
-            data,
-            duration: durations[i],
-            offset,
-            sync: track.is_sync(i as u32),
-            decode_start,
-            pts,
-        });
-        decode_start += durations[i] as u64;
-    }
-    Ok(out)
-}
-
-fn source_duration_ns(src: &str, movie: &Movie) -> i64 {
-    if let Ok(player) = Player::open_with_threads(src, 1) {
-        let info = player.info();
-        if info.duration_ns > 0 {
-            return info.duration_ns;
-        }
-    }
-    let mut duration = 0i64;
-    if movie.timescale > 0 && movie.duration > 0 {
-        duration = (movie.duration as f64 * 1e9 / movie.timescale as f64) as i64;
-    }
-    for track in &movie.tracks {
-        if track.timescale == 0 {
-            continue;
-        }
-        let ticks = track.first_pts() + track.presented_duration();
-        duration = duration.max((ticks as f64 * 1e9 / track.timescale as f64) as i64);
-    }
-    duration
-}
-
-fn ticks_to_ns(ticks: f64, timescale: u32) -> f64 {
-    ticks * 1e9 / timescale.max(1) as f64
-}
-
-fn ns_to_ticks(ns: f64, timescale: u32) -> f64 {
-    ns * timescale.max(1) as f64 / 1e9
-}
-
-// ---------------------------------------------------------------------
-// Lossless remux
-
-/// Build the audio `MuxTrack` for `[start_ns, end_ns)`; `untrimmed` keeps the
-/// original timing (including ctts offsets) instead of rebasing to zero.
-fn build_audio_track(
-    src: &str,
-    movie: &Movie,
-    start_ns: i64,
-    end_ns: i64,
-    untrimmed: bool,
-) -> Option<MuxTrack> {
-    let track = movie.audio_track()?;
-    if track.timescale == 0 {
-        return None;
-    }
-    let entry = track.sample_entry.as_ref()?;
-    let entry_bytes = build_audio_sample_entry(entry)?;
-    let samples = load_track_samples(src, track).ok()?;
-    if samples.is_empty() {
-        return None;
-    }
-    let mut selected: Vec<MuxSample> = Vec::new();
-    if untrimmed {
-        for s in &samples {
-            selected.push(MuxSample {
-                duration: s.duration.max(1),
-                composition_offset: s.offset,
-                sync: true,
-                data: s.data.clone(),
-            });
-        }
-    } else {
-        let mut kept: Vec<&SourceSample> = Vec::new();
-        for s in &samples {
-            let pts_ns = ticks_to_ns(s.pts as f64, track.timescale);
-            if pts_ns >= start_ns as f64 && pts_ns < end_ns as f64 {
-                kept.push(s);
-            }
-        }
-        if kept.is_empty() {
-            return None;
-        }
-        let mut cum = 0i64;
-        let mut raw_offsets = Vec::with_capacity(kept.len());
-        for s in &kept {
-            raw_offsets.push(cum + s.offset as i64);
-            cum += s.duration.max(1) as i64;
-        }
-        let pmin = raw_offsets.iter().copied().min().unwrap_or(0);
-        for (s, raw) in kept.iter().zip(raw_offsets) {
-            selected.push(MuxSample {
-                duration: s.duration.max(1),
-                composition_offset: (raw - pmin).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                sync: true,
-                data: s.data.clone(),
-            });
-        }
-    }
-    let _ = ns_to_ticks;
-    Some(MuxTrack {
-        handler: *b"soun",
-        timescale: track.timescale,
-        sample_entry: entry_bytes,
-        width: 0,
-        height: 0,
-        volume: 0x0100,
-        matrix: identity_matrix(),
-        samples: selected,
-    })
-}
-
-fn try_remux(
-    src: &str,
-    out: &str,
-    cfg: &RenderConfig,
-    progress: &dyn Fn(u32),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    let movie = oc_mp4::open(src).map_err(|e| format!("not an MP4 source: {e}"))?;
-    let video = movie.video_track().ok_or_else(|| "no video track".to_string())?;
-    if &video.handler != b"vide" || video.timescale == 0 {
-        return Err("no video track".to_string());
-    }
-    let entry = video.sample_entry.as_ref().ok_or_else(|| "missing sample entry".to_string())?;
-    if !matches!(&entry.fourcc, b"hvc1" | b"hev1" | b"avc1" | b"avc3") {
-        return Err(format!("video codec {} cannot be remuxed", entry.codec_name()));
-    }
-    let v_entry = build_video_sample_entry(entry, video.width as u16, video.height as u16)
-        .ok_or_else(|| "incomplete video sample entry".to_string())?;
-    let duration_ns = source_duration_ns(src, &movie);
-    if duration_ns <= 0 {
-        return Err("unknown media duration".to_string());
-    }
-    let (trim_start_ns, trim_end_ns) = cfg.trim_range(duration_ns);
-    let untrimmed = trim_start_ns <= 0 && trim_end_ns >= duration_ns;
-    let v_samples = load_track_samples(src, video)?;
-    if v_samples.is_empty() {
-        return Err("video track has no samples".to_string());
-    }
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-    progress(120);
-
-    let frame_dur_ns = v_samples
-        .iter()
-        .find(|s| s.duration > 0)
-        .map(|s| ticks_to_ns(s.duration as f64, video.timescale))
-        .unwrap_or(40_000_000.0);
-    let tolerance_ns = (frame_dur_ns * 0.5).max(2_000_000.0);
-
-    let mut eff_start_ns = 0i64;
-    let mut eff_end_ns = trim_end_ns;
-    let mut selected_range = 0usize..v_samples.len();
-    let mut rebase = false;
-    if !untrimmed {
-        // Cut points must land on sync samples so the remuxed stream decodes
-        // from its first sample; otherwise fall back to re-encoding.
-        let syncs: Vec<(usize, f64)> = v_samples
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.sync)
-            .map(|(i, s)| (i, ticks_to_ns(s.pts as f64, video.timescale)))
-            .collect();
-        if syncs.is_empty() {
-            return Err("no random access points".to_string());
-        }
-        let start_idx;
-        if trim_start_ns <= 0 {
-            start_idx = 0;
-            eff_start_ns = 0;
-        } else {
-            let best = syncs
-                .iter()
-                .min_by(|a, b| {
-                    (a.1 - trim_start_ns as f64)
-                        .abs()
-                        .partial_cmp(&(b.1 - trim_start_ns as f64).abs())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .copied()
-                .unwrap();
-            if (best.1 - trim_start_ns as f64).abs() > tolerance_ns {
-                return Err("trim start is not aligned to a sync sample".to_string());
-            }
-            start_idx = best.0;
-            eff_start_ns = best.1.max(0.0).round() as i64;
-        }
-        let end_idx;
-        if trim_end_ns >= duration_ns || (duration_ns - trim_end_ns).abs() <= tolerance_ns as i64 {
-            end_idx = v_samples.len();
-            eff_end_ns = duration_ns;
-        } else {
-            let best_end = syncs
-                .iter()
-                .filter(|(i, _)| *i > start_idx)
-                .min_by(|a, b| {
-                    (a.1 - trim_end_ns as f64)
-                        .abs()
-                        .partial_cmp(&(b.1 - trim_end_ns as f64).abs())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .copied();
-            let Some((idx, pts_ns)) = best_end else {
-                return Err("trim end is not aligned to a sync sample".to_string());
-            };
-            if (pts_ns - trim_end_ns as f64).abs() > tolerance_ns {
-                return Err("trim end is not aligned to a sync sample".to_string());
-            }
-            end_idx = idx;
-            eff_end_ns = pts_ns.round() as i64;
-        }
-        if end_idx <= start_idx {
-            return Err("empty trim range".to_string());
-        }
-        selected_range = start_idx..end_idx;
-        rebase = true;
-    }
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-
-    let mut video_samples = Vec::with_capacity(selected_range.len());
-    if !rebase {
-        for s in &v_samples[selected_range.clone()] {
-            video_samples.push(MuxSample {
-                duration: s.duration.max(1),
-                composition_offset: s.offset,
-                sync: s.sync,
-                data: s.data.clone(),
-            });
-        }
-    } else {
-        let d_start = v_samples[selected_range.start].decode_start as i64;
-        let mut raw: Vec<(i64, &SourceSample)> = Vec::with_capacity(selected_range.len());
-        for s in &v_samples[selected_range.clone()] {
-            let rel = s.decode_start as i64 - d_start + s.offset as i64;
-            raw.push((rel, s));
-        }
-        let pmin = raw.iter().map(|(r, _)| *r).min().unwrap_or(0);
-        let mut out_dur_total: i64 = 0;
-        for (rel, s) in &raw {
-            let dur = (*s).duration.max(1);
-            out_dur_total += dur as i64;
-            video_samples.push(MuxSample {
-                duration: dur,
-                composition_offset: (*rel - pmin).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                sync: (*s).sync,
-                data: (*s).data.clone(),
-            });
-        }
-        let _ = out_dur_total;
-    }
-    progress(450);
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-
-    let mut tracks = vec![MuxTrack {
-        handler: *b"vide",
-        timescale: video.timescale,
-        sample_entry: v_entry,
-        width: video.width.min(u16::MAX as u32) as u16,
-        height: video.height.min(u16::MAX as u32) as u16,
-        volume: 0,
-        matrix: rotation_matrix(video.rotation),
-        samples: video_samples,
-    }];
-    if !cfg.mute {
-        if let Some(audio_track) = build_audio_track(src, &movie, eff_start_ns, eff_end_ns, untrimmed) {
-            tracks.push(audio_track);
-        }
-    }
-    let bytes = write_multi_track_mp4(&tracks).ok_or_else(|| "MP4 muxer rejected the export".to_string())?;
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-    std::fs::write(out, &bytes).map_err(|e| format!("write export: {e}"))?;
-    progress(950);
-    Ok(())
-}
-
-// ---------------------------------------------------------------------
-// Re-encode export (HEVC via oc-hevc-enc, copied AAC audio)
-
-fn build_hevc_samples(
-    annexb: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<(HvcC, Vec<(Vec<u8>, bool)>, Vec<i32>), String> {
-    let nals = oc_hevc::nal::split_annex_b(annexb);
-    let pick = |ty: u8| -> Result<Vec<u8>, String> {
-        nals.iter()
-            .find(|n| !n.is_empty() && ((n[0] >> 1) & 0x3f) == ty)
-            .map(|n| n.to_vec())
-            .ok_or_else(|| format!("encoder output is missing NAL type {ty}"))
-    };
-    let (vps, sps_nal, pps_nal) = (pick(32)?, pick(33)?, pick(34)?);
-    let sps = oc_hevc::param::Sps::parse_nal(&sps_nal).map_err(|e| format!("SPS: {e}"))?;
-    let ptl = &sps.profile_tier_level;
-    let mut constraint = 0u64;
-    for b in ptl.constraint_flags {
-        constraint = (constraint << 8) | b as u64;
-    }
-    let mut hvcc = HvcC::default();
-    hvcc.configuration_version = 1;
-    hvcc.general_profile_space = ptl.profile_space;
-    hvcc.general_tier_flag = ptl.tier_flag as u8;
-    hvcc.general_profile_idc = ptl.profile_idc;
-    hvcc.general_profile_compatibility_flags = ptl.compatibility_flags;
-    hvcc.general_constraint_indicator_flags = constraint << 16;
-    hvcc.general_level_idc = ptl.level_idc;
-    hvcc.min_spatial_segmentation_idc = 0;
-    hvcc.parallelism_type = 0;
-    hvcc.chroma_format = sps.chroma_format_idc as u8;
-    hvcc.bit_depth_luma_minus8 = sps.bit_depth_luma.saturating_sub(8) as u8;
-    hvcc.bit_depth_chroma_minus8 = sps.bit_depth_chroma.saturating_sub(8) as u8;
-    hvcc.constant_frame_rate = 1;
-    hvcc.num_temporal_layers = 1;
-    hvcc.temporal_id_nested = 1;
-    hvcc.length_size_minus_one = 3;
-    hvcc.arrays = vec![
-        (32, true, vec![vps]),
-        (33, true, vec![sps_nal]),
-        (34, true, vec![pps_nal.clone()]),
-    ];
-    let pps = oc_hevc::param::Pps::parse_nal(&pps_nal).map_err(|e| format!("PPS: {e}"))?;
-    let pic_ctbs = (((width + 63) / 64) * ((height + 63) / 64)) as u32;
-    let mut prev_poc: i32 = 0;
-    let mut samples = Vec::new();
-    let mut pocs = Vec::new();
-    for nal in &nals {
-        if nal.is_empty() {
-            continue;
-        }
-        let ty = (nal[0] >> 1) & 0x3f;
-        if matches!(ty, 19 | 1) {
-            let mut data = Vec::with_capacity(nal.len() + 4);
-            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            data.extend_from_slice(nal);
-            let hdr = oc_hevc::slice_header::SliceHeader::parse(nal, &sps, &pps, pic_ctbs)
-                .map_err(|e| format!("slice header: {e}"))?;
-            let lsb = hdr.poc_lsb as i32;
-            let mut poc = (prev_poc & !0xF) | lsb;
-            if poc < prev_poc - 8 {
-                poc += 16;
-            } else if poc > prev_poc + 8 {
-                poc -= 16;
-            }
-            prev_poc = poc;
-            samples.push((data, ty == 19));
-            pocs.push(poc);
-        }
-    }
-    Ok((hvcc, samples, pocs))
-}
-
-fn reencode_export(
-    src: &str,
-    out: &str,
-    cfg: &RenderConfig,
-    progress: &dyn Fn(u32),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    progress(10);
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-    let mut player = Player::open_with_threads(src, 1).map_err(|e| format!("open source: {e}"))?;
-    let info = player.info().clone();
-    let video_info = info.video.clone().ok_or_else(|| "source has no video track".to_string())?;
-    let duration_ns = info.duration_ns.max(1);
-    let (trim_start, trim_end) = cfg.trim_range(duration_ns);
-    if trim_end <= trim_start {
-        return Err("trim range is empty".to_string());
-    }
-    if trim_start > 0 {
-        player.seek(trim_start).map_err(|e| format!("seek source: {e}"))?;
-    }
-
-    let mut encoder: Option<SequenceEncoder> = None;
-    let mut enc_w = 0usize;
-    let mut enc_h = 0usize;
-    let mut annexb: Vec<u8> = Vec::new();
-    let mut count = 0usize;
-    let mut first_pts_ns = 0i64;
-    let mut last_pts_ns = 0i64;
-    let span = (trim_end - trim_start).max(1) as f64;
-    loop {
-        if cancelled() {
-            return Err("Export cancelled".to_string());
-        }
-        let frame = match player.next_video_frame().map_err(|e| format!("decode: {e}"))? {
-            Some(frame) => frame,
-            None => break,
-        };
-        if frame.pts_ns < trim_start {
-            continue;
-        }
-        if frame.pts_ns >= trim_end {
-            break;
-        }
-        let (fw, fh) = (frame.width(), frame.height());
-        if fw == 0 || fh == 0 {
-            continue;
-        }
-        let mut rgba = frame.to_rgba_near_unrotated(0).2;
-        if cfg.look_active() {
-            color_pass_rgba(&mut rgba, fw, fh, cfg);
-        }
-        let (uw, uh, upright) = apply_geometry_upright(rgba, fw, fh, frame.rotation, cfg);
-        if encoder.is_none() {
-            let dims = fit_encode_dims(uw, uh);
-            enc_w = dims.0;
-            enc_h = dims.1;
-            encoder = Some(SequenceEncoder::new(EncodeConfig {
-                width: enc_w as u32,
-                height: enc_h as u32,
-                qp: 28,
-                weighted: true,
-            }));
-        }
-        let scaled = scale_rgba(&upright, uw, uh, enc_w, enc_h);
-        let yuv = rgba_to_yuv420(&scaled, enc_w, enc_h);
-        let bytes = encoder
-            .as_mut()
-            .unwrap()
-            .encode_frame(&yuv)
-            .map_err(|e| format!("encode: {e}"))?;
-        annexb.extend_from_slice(&bytes);
-        if count == 0 {
-            first_pts_ns = frame.pts_ns;
-        }
-        last_pts_ns = frame.pts_ns;
-        count += 1;
-        let frac = ((frame.pts_ns - trim_start) as f64 / span).clamp(0.0, 1.0);
-        progress(10 + (frac * 800.0) as u32);
-    }
-    if count == 0 {
-        return Err("no video frames in the trim range".to_string());
-    }
-    let _ = last_pts_ns;
-    let tail = encoder
-        .as_mut()
-        .unwrap()
-        .finish()
-        .map_err(|e| format!("encode flush: {e}"))?;
-    annexb.extend_from_slice(&tail);
-    progress(840);
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-
-    let (hvcc, samples, pocs) = build_hevc_samples(&annexb, enc_w as u32, enc_h as u32)?;
-    if samples.len() != count {
-        return Err(format!("encoder produced {} samples for {} frames", samples.len(), count));
-    }
-    let out_span = (trim_end - first_pts_ns).max(1) as f64;
-    let mut fps = count as f64 * 1e9 / out_span;
-    if !fps.is_finite() || fps < 1.0 {
-        fps = 30.0;
-    }
-    if fps > 240.0 {
-        fps = 240.0;
-    }
-    let timescale: u32 = 90_000;
-    let frame_ticks = ((timescale as f64) / fps).round().max(1.0) as i32;
-    let offsets: Vec<i32> = pocs
-        .iter()
-        .enumerate()
-        .map(|(i, &poc)| (poc - i as i32).saturating_mul(frame_ticks))
-        .collect();
-    let entry = hvc1_entry_from_hvcc(&hvcc, enc_w as u16, enc_h as u16);
-    let video_track = MuxTrack {
-        handler: *b"vide",
-        timescale,
-        sample_entry: entry,
-        width: enc_w as u16,
-        height: enc_h as u16,
-        volume: 0,
-        matrix: identity_matrix(),
-        samples: samples
-            .into_iter()
-            .enumerate()
-            .map(|(i, (data, sync))| MuxSample {
-                duration: frame_ticks as u32,
-                composition_offset: offsets[i],
-                sync,
-                data,
-            })
-            .collect(),
-    };
-    progress(900);
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-
-    let mut tracks = vec![video_track];
-    if !cfg.mute && info.audio.is_some() {
-        if let Ok(movie) = oc_mp4::open(src) {
-            let untrimmed = trim_start <= 0 && trim_end >= duration_ns;
-            if let Some(audio_track) = build_audio_track(src, &movie, trim_start, trim_end, untrimmed) {
-                tracks.push(audio_track);
-            }
-        }
-    }
-    progress(940);
-    let bytes = write_multi_track_mp4(&tracks).ok_or_else(|| "MP4 muxer rejected the export".to_string())?;
-    if cancelled() {
-        return Err("Export cancelled".to_string());
-    }
-    std::fs::write(out, &bytes).map_err(|e| format!("write export: {e}"))?;
-    let _ = video_info;
-    progress(1000);
-    Ok(())
-}
-
-/// Export `src` to `out` applying `cfg`: lossless remux for trim/mute on
-/// supported MP4 sources, otherwise a pure-Rust HEVC re-encode (video) with
-/// copied AAC audio.  `progress` receives 0..=1000.
-pub fn export_video(
-    src: &str,
-    out: &str,
-    cfg: &RenderConfig,
-    progress: &dyn Fn(u32),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    progress(0);
-    if !cfg.look_active() && !cfg.geometry_active() {
-        match try_remux(src, out, cfg, progress, cancelled) {
-            Ok(()) => {
-                progress(1000);
-                return Ok(());
-            }
-            Err(_) => {
-                // Fall through to re-encode (unsupported codec, unaligned trim
-                // points, non-MP4 container, ...).
-                if cancelled() {
-                    return Err("Export cancelled".to_string());
-                }
-            }
-        }
-    }
-    let result = reencode_export(src, out, cfg, progress, cancelled);
-    if result.is_ok() {
-        progress(1000);
-    }
-    result
 }
 
 // ---------------------------------------------------------------------
@@ -1521,7 +828,7 @@ impl ExportState {
                 };
                 let cancelled = || thread_state.cancel.load(Ordering::Acquire);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    export_video(&src, &out, &cfg, &progress, &cancelled)
+                    crate::export::export_video(&src, &out, &cfg, &progress, &cancelled)
                 }));
                 let outcome = match result {
                     Ok(r) => r,
@@ -1671,111 +978,6 @@ mod tests {
         color_pass_rgba(&mut px, 1, 1, &cfg);
         assert_eq!(px[0], px[1]);
         assert_eq!(px[1], px[2]);
-    }
-
-    #[test]
-    fn fit_encode_dims_respects_units_and_aspect() {
-        assert_eq!(fit_encode_dims(1920, 1080), (576, 320));
-        assert_eq!(fit_encode_dims(1080, 1920), (320, 576));
-        assert_eq!(fit_encode_dims(640, 480), (512, 384));
-        assert_eq!(fit_encode_dims(1080, 1080), (576, 576));
-        let (w, h) = fit_encode_dims(333, 777);
-        assert_eq!(w % 64, 0);
-        assert_eq!(h % 64, 0);
-        assert!(w <= 576 && h <= 576);
-    }
-
-    #[test]
-    fn remux_av_copies_samples_and_audio() {
-        let src = clip();
-        let out = std::env::temp_dir().join("oc_edit_remux_test.mp4");
-        let out_str = out.to_string_lossy().to_string();
-        let cfg = RenderConfig::default();
-        let progress = |_v: u32| {};
-        let cancelled = || false;
-        export_video(&src, &out_str, &cfg, &progress, &cancelled).unwrap();
-        let src_movie = oc_mp4::open(&src).unwrap();
-        let out_movie = oc_mp4::open(&out_str).unwrap();
-        assert_eq!(out_movie.tracks.len(), 2);
-        let sv = src_movie.video_track().unwrap();
-        let ov = out_movie.video_track().unwrap();
-        assert_eq!(ov.width, sv.width);
-        assert_eq!(ov.height, sv.height);
-        assert_eq!(ov.stsz, sv.stsz);
-        assert_eq!(ov.stss, sv.stss);
-        let sa = src_movie.audio_track().unwrap();
-        let oa = out_movie.audio_track().unwrap();
-        assert_eq!(oa.stsz, sa.stsz);
-        // The remuxed file decodes through our player.
-        let mut player = Player::open_with_threads(&out_str, 1).unwrap();
-        let mut frames = 0;
-        while let Some(_) = player.next_video_frame().unwrap() {
-            frames += 1;
-        }
-        assert_eq!(frames, sv.stsz.len());
-        let mut audio_samples = 0usize;
-        while let Some(chunk) = player.next_audio(4096).unwrap() {
-            audio_samples += chunk.frames();
-        }
-        assert!(audio_samples > 0);
-        let _ = std::fs::remove_file(&out);
-    }
-
-    #[test]
-    fn remux_trim_mute_drops_audio() {
-        let src = clip();
-        let out = std::env::temp_dir().join("oc_edit_remux_trim_test.mp4");
-        let out_str = out.to_string_lossy().to_string();
-        let mut cfg = RenderConfig::default();
-        cfg.mute = true;
-        cfg.trim_start_ns = 1_000_000_000;
-        let progress = |_v: u32| {};
-        let cancelled = || false;
-        // The clip has a single keyframe, so a 1s trim is not remuxable and
-        // falls back to re-encoding; just verify it produces a valid file.
-        export_video(&src, &out_str, &cfg, &progress, &cancelled).unwrap();
-        let out_movie = oc_mp4::open(&out_str).unwrap();
-        assert_eq!(out_movie.tracks.len(), 1);
-        let ov = out_movie.video_track().unwrap();
-        assert_eq!(ov.sample_entry.as_ref().unwrap().fourcc, *b"hvc1");
-        let duration_ns = source_duration_ns(&out_str, &out_movie);
-        assert!(duration_ns > 500_000_000 && duration_ns < 1_600_000_000, "duration {duration_ns}");
-        let _ = std::fs::remove_file(&out);
-    }
-
-    #[test]
-    fn reencode_applies_geometry_and_look() {
-        let src = clip();
-        let out = std::env::temp_dir().join("oc_edit_reencode_test.mp4");
-        let out_str = out.to_string_lossy().to_string();
-        let mut cfg = RenderConfig::default();
-        cfg.quarter_turns = 1;
-        cfg.filter = 4;
-        cfg.filter_intensity = 0.8;
-        cfg.adjustments[4] = 0.2;
-        let progress = |_v: u32| {};
-        let cancelled = || false;
-        export_video(&src, &out_str, &cfg, &progress, &cancelled).unwrap();
-        let movie = oc_mp4::open(&out_str).unwrap();
-        let track = movie.video_track().unwrap();
-        let entry = track.sample_entry.as_ref().unwrap();
-        assert_eq!(entry.fourcc, *b"hvc1");
-        assert!(entry.hvc_c.is_some());
-        let (w, h) = (track.width, track.height);
-        assert!(w % 64 == 0 && h % 64 == 0);
-        // 160x120 turned 90 degrees is 120x160 (portrait); the chosen encode
-        // dims must be portrait or square.
-        assert!(w <= h, "expected portrait encode dims, got {w}x{h}");
-        let mut player = Player::open_with_threads(&out_str, 1).unwrap();
-        let mut frames = 0;
-        while let Some(frame) = player.next_video_frame().unwrap() {
-            frames += 1;
-            let _ = frame;
-        }
-        assert!(frames >= 1);
-        let info = player.info();
-        assert!(info.duration_ns > 0);
-        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
