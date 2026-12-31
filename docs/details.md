@@ -44,6 +44,7 @@ These rules are non-negotiable for all current and future codecs.
 | H.264 / AVC decoder (`oc-avc`) | Baseline, Main and High profiles, progressive 4:2:0 and 4:0:0 at 8 bits: CAVLC and CABAC; I, P and B slices with every partition and sub-partition; intra 4x4/8x8/16x16 and I_PCM; 4x4 and 8x8 transforms with scaling matrices; spatial and temporal direct; explicit, implicit and default weighted prediction; multiple slices, constrained intra, list modification, MMCO, long-term references and gaps in `frame_num`; POC types 0, 1 and 2; frame pictures of field-capable sequences; cropping; deblocking. Bit-exact on every accepted stream: all 101 decodable ITU-T H.264.1 conformance bitstreams match FFmpeg (`tests/avc_conformance.ps1`), 95 of them also the JM reference YUV shipped with them (93 through the script's `-jm` option, two monochrome streams compared in luma by hand); `tests/avc.ps1` adds 40 libx264 and hand-built clips (including two SPS switches), a damaged stream that must be reported and 5 named rejections; eight VideoToolbox-encoded streams match too; `cargo test -p oc-avc` pins 13 committed clips by hash, single- and frame-threaded. Field pictures, MBAFF, 4:2:2/4:4:4, bit depth != 8, lossless transform bypass, FMO/ASO, SP/SI, data partitioning, redundant pictures and SVC/MVC are rejected by name (the other 94 conformance bitstreams). NEON/SSE2 kernels and frame threading; needs fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, x86_64 not compared: see Design notes and Known gaps. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset); single-track `hvc1` muxer (`oc_mp4::mux`) used by the encoder |
 | Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
+| MPEG-TS demuxer (`oc-ts`) | Working: dependency-free 188-byte transport packets, PAT/PMT (including PMT before PAT), PES reassembly, adaptation fields (discontinuity, random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS and 27 MHz PCR unwrapping, multiple programs, registration descriptors and bitstream classification for private-data AVC/HEVC/VP9/AV1, named errors for scrambling, continuity loss and truncation; wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe`, and `oc_codecs::for_mpegts` for the video registry; bit-exact video against FFmpeg and aligned audio matching within 1e-4 on generated TS files (`tests/ts.ps1`); 192-byte M2TS and 204-byte Reed-Solomon framing rejected by name |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
@@ -169,6 +170,7 @@ crates/oc-bitstream shared by the codecs: NAL framing, emulation prevention, bit
 crates/oc-threads shared by the codecs: worker threads, progress of a picture
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
+crates/oc-ts     MPEG-TS demuxer: PAT/PMT, PES, adaptation fields, PCR/PTS
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
 crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
 crates/oc-wav    RIFF/WAVE reader and 16-bit PCM writer
@@ -275,7 +277,7 @@ The codec engines are pure Rust and know nothing about Windows:
 ```
 crates/oc-bitstream bit-level mechanism used by more than one codec
 crates/oc-threads frame threading used by more than one codec
-crates/oc-hevc, crates/oc-mp4 pure decoders/demuxer, no platform code
+crates/oc-hevc, crates/oc-mp4, crates/oc-ts pure decoders/demuxers, no platform code
 crates/oc-media the contract: Frame, Plane, Config, Codec, Decoder
                 and CodecInfo (stable uid, FOURCCs, extensions)
 crates/oc-codecs adapters implementing oc-media::Codec, and ALL
@@ -645,7 +647,17 @@ than the originals, so a decoder that silently ignored the lists would fail.
 
 `tests\avc.ps1` encodes 40 H.264 clips with libx264 and requires zero
 differing samples against FFmpeg, plus named rejections of the
-unsupported formats. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
+unsupported formats.
+
+`tests\ts.ps1` generates 188-byte MPEG-TS files with FFmpeg (HEVC, H.264,
+VP9, AV1, AAC, MP3 and a HEVC+AAC two-track program) and checks that our
+CLIs decode the video through `oc-ts` bit-exactly (zero differing samples),
+and the audio aligned past encoder delay and matching FFmpeg within 1e-4 as
+in `tests/mkv.ps1`. FFmpeg's TS demuxer cannot identify private-data VP9/AV1 tracks, so
+those scripts remux the streams bit-for-bit from MKV and use FFmpeg's MKV
+decode as the oracle. It also checks `ocprobe` and named rejections for
+192-byte M2TS, 204-byte Reed-Solomon framing, truncation and unsupported
+AC-3 audio. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
 conformance bitstreams, as mirrored at
 https://fate-suite.ffmpeg.org/h264-conformance/ and downloaded to
 `tests\clips\h264-conformance`. Each must match FFmpeg exactly or fail
@@ -927,6 +939,14 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   known gap rather than skipping the file
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
+* MPEG-TS (`oc-ts`): only 188-byte transport packets are demuxed; 192-byte
+  M2TS (timecode prefix) and 204-byte Reed-Solomon framing are rejected by
+  name. Scrambled transport or PES streams, continuity-counter gaps without
+  the adaptation discontinuity indicator, and truncated packets return named
+  errors rather than concealed output. Private-data (`0x06`) tracks are
+  classified only for AVC, HEVC, VP9 and AV1 (by registration descriptor or
+  elementary-stream bitstream sniffing); other private-data, subtitle and
+  teletext streams remain `Other` and are not decoded
 * Apple ProRes (`oc-prores`): DC/AC
   reconstruction is implemented for
   4:2:2/4:4:4 without alpha and is bit-exact on solid content,
