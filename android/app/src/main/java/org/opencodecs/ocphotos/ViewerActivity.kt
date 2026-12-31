@@ -696,10 +696,11 @@ class ViewerActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
-        val leftParams = { side: Int ->
+        val circleParams = { side: Int ->
+            // Match the 44dp height of the centre capsule's buttons so the
+            // standalone Share / Delete circles are the same size as the rest.
             FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_VERTICAL or side,
+                dp(44), dp(44), Gravity.CENTER_VERTICAL or side,
             )
         }
         val middleRow = LinearLayout(this).apply {
@@ -713,12 +714,18 @@ class ViewerActivity : Activity() {
         middleRow.addView(editButton)
         bottomRow.addView(
             circleButton(Glyphs.SHARE, getString(R.string.share)) { showShareDialog() },
-            leftParams(Gravity.START),
+            circleParams(Gravity.START),
         )
-        bottomRow.addView(glassCapsule(middleRow), leftParams(Gravity.CENTER_HORIZONTAL))
+        bottomRow.addView(
+            glassCapsule(middleRow),
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL,
+            ),
+        )
         bottomRow.addView(
             circleButton(Glyphs.TRASH, getString(R.string.delete)) { confirmDeleteCurrent() },
-            leftParams(Gravity.END),
+            circleParams(Gravity.END),
         )
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
