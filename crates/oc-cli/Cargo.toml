@@ -24,6 +24,7 @@ oc-media = { path = "../oc-media" }
 oc-mp4 = { path = "../oc-mp4" }
 oc-prores = { path = "../oc-prores" }
 oc-mkv = { path = "../oc-mkv" }
+oc-avi = { path = "../oc-avi" }
 oc-ts = { path = "../oc-ts" }
 oc-mp3 = { path = "../oc-mp3" }
 oc-aac = { path = "../oc-aac" }

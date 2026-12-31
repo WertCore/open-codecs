@@ -45,6 +45,7 @@ These rules are non-negotiable for all current and future codecs.
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset); single-track `hvc1` muxer (`oc_mp4::mux`) used by the encoder |
 | Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocvp8decode` (V_VP8), `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
 | MPEG-TS demuxer (`oc-ts`) | Working: dependency-free 188-byte transport packets, also in the 192-byte form of M2TS, PAT/PMT (including PMT before PAT), PES reassembly, adaptation fields (discontinuity, random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS and 27 MHz PCR unwrapping, multiple programs, registration descriptors and bitstream classification for private-data AVC/HEVC/VP9/AV1, named errors for scrambling, continuity loss and truncation; wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3/DTS) and `ocprobe`, and `oc_codecs::for_mpegts` for the video registry; bit-exact video against FFmpeg and aligned audio matching within 1e-4 on generated TS files (`tests/ts.ps1`); 204-byte Reed-Solomon framing rejected by name |
+| AVI demuxer (`oc-avi`) | Working: dependency-free RIFF/AVI `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML `dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding, `idx1` offset and keyframe resolution (checking the `movi` fourcc, data and list bases with a sequential fallback), video FOURCC and audio WAVEFORMATEX/extensible codec mapping, video/audio extradata, and per-stream nanosecond timestamps from `dwScale`/`dwRate` (fixed-size audio accumulates sample bytes). Wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp8decode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3/MPEG audio/PCM/float) and `ocprobe`, and into `oc_codecs::for_avi_codec`/`for_avi_track`; bit-exact video and sample-identical audio against FFmpeg on generated AVIs (`tests/avi.ps1`). RF64, OpenDML `AVIX` segments and `indx`/`ix##` extended indexes are rejected by name |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
@@ -172,6 +173,7 @@ crates/oc-bitstream shared by the codecs: NAL framing, emulation prevention, bit
 crates/oc-threads shared by the codecs: worker threads, progress of a picture
 crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
+crates/oc-avi    RIFF/AVI demuxer: hdrl/movi, stream headers, idx1 index
 crates/oc-ts     MPEG-TS demuxer: PAT/PMT, PES, adaptation fields, PCR/PTS
 crates/oc-dts    DTS and DTS-HD decoder: core, extensions, lossless
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
@@ -632,7 +634,15 @@ in `tests/mkv.ps1`. FFmpeg's TS demuxer cannot identify private-data VP9/AV1 tra
 those scripts remux the streams bit-for-bit from MKV and use FFmpeg's MKV
 decode as the oracle. It also checks 192-byte M2TS packets, `ocprobe` and named
 rejections for 204-byte Reed-Solomon framing, truncation and unsupported
-AC-3 audio. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
+AC-3 audio.
+
+`tests\avi.ps1` generates RIFF/AVI files with FFmpeg (HEVC, AVC, VP8, VP9,
+AV1, AAC, MP3, PCM and a HEVC+MP3 two-track file) and checks that the CLIs
+demux them through `oc-avi`: video is byte-identical to FFmpeg's decode,
+PCM audio is bit-identical and AAC/MP3 audio matches sample-for-sample to
+f32 rounding without a lag search. It also checks `ocprobe` and named
+rejections for MJPEG and AC-3 codecs, OpenDML `AVIX` segments, RF64 and
+truncated files. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
 conformance bitstreams, as mirrored at
 https://fate-suite.ffmpeg.org/h264-conformance/ and downloaded to
 `tests\clips\h264-conformance`. Each must match FFmpeg exactly or fail
@@ -929,6 +939,14 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   classified only for AVC, HEVC, VP9, AV1 and DTS (by registration descriptor or
   elementary-stream bitstream sniffing); other private-data, subtitle and
   teletext streams remain `Other` and are not decoded
+* AVI (`oc-avi`): `hdrl`/`movi`, `LIST 'rec '` groups and `idx1` are
+  supported; RF64, OpenDML `AVIX` segments and `indx`/`ix##` extended
+  indexes are rejected by name. Video CLIs decode HEVC, AVC, VP8, VP9 and
+  AV1 tracks and `ocaudio` decodes AAC, MP3/MPEG audio and PCM/float; other
+  codecs (for example MJPEG video or AC-3 audio) are rejected by name, and
+  uncompressed AVI video is parsed but not decoded by the CLIs. Without an
+  `idx1` entry a sample is reported as a keyframe because AVI carries no
+  other per-chunk keyframe signal
 * Apple ProRes (`oc-prores`): DC/AC
   reconstruction is implemented for
   4:2:2/4:4:4 without alpha and is bit-exact on solid content,
