@@ -914,12 +914,15 @@ fn packet_starts(plan: &AudioPlan) -> Vec<u64> {
     // would make a video of more than a day.
     let usual = (samples.len() - 1) as u64 * per_packet;
     let day = 24 * 60 * 60 * u64::from(plan.sample_rate);
-    let usable = (usual / 10 * 9..=usual.max(day)).contains(&time(last));
-    let mut next = 0;
+    let latest = samples.iter().map(time).max().unwrap_or(0);
+    let usable = time(last) >= usual / 10 * 9 && latest <= usual.max(day);
+    let (mut next, mut before) = (0, 0);
     let follow = |sample: &AudioSample| {
         let time = time(sample);
-        // Less is rounding. A packet never starts before the one before it.
-        if usable && time.abs_diff(next) > per_packet / 2 {
+        // A smaller difference is rounding, and time does not go back.
+        let forward = time > before;
+        before = before.max(time);
+        if usable && forward && time.abs_diff(next) > per_packet / 2 {
             next = time.max(next.saturating_sub(per_packet));
         }
         let start = next;
@@ -1134,6 +1137,40 @@ impl<'a> BitReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sound_times_move_packets() {
+        let starts = |times_ms: &[i64]| {
+            let sample = |(source_index, &ms): (usize, &i64)| AudioSample {
+                source_index,
+                time_ns: ms * 1_000_000,
+                size: 100,
+                discard_padding_ns: 0,
+            };
+            packet_starts(&AudioPlan {
+                codec: AudioCodecKind::Mp3,
+                sample_rate: 48_000,
+                channels: 2,
+                frames_per_sample: 1152,
+                samples: times_ms.iter().enumerate().map(sample).collect(),
+                skip_frames: 0,
+                limit_frames: None,
+                pcm: None,
+            })
+        };
+        let usual = [0, 1152, 2304, 3456];
+        // One packet has 24 ms.
+        assert_eq!(starts(&[7, 31, 55, 79]), usual);
+        assert_eq!(starts(&[0, 23, 49, 71]), usual);
+        assert_eq!(starts(&[0, 24, 1048, 1072]), [0, 1152, 50_304, 51_456]);
+        // No times at all, or absurd ones, be it at the end or before.
+        assert_eq!(starts(&[0, 0, 0, 0]), usual);
+        let year = 365 * 24 * 3_600_000;
+        assert_eq!(starts(&[0, 24, 48, year]), usual);
+        assert_eq!(starts(&[0, year, 48, 72]), usual);
+        assert_eq!(starts(&[0, -year, 48, 72]), usual);
+        assert!(starts(&[]).is_empty());
+    }
 
     #[test]
     fn bit_reader_reads_msb_first() {
