@@ -44,8 +44,11 @@ name = "oc-heic-jni"
 version = "0.1.0"
 dependencies = [
  "oc-heif",
+ "oc-hevc",
+ "oc-hevc-enc",
  "oc-image",
  "oc-media",
+ "oc-mp4",
  "oc-player",
 ]
 
@@ -64,6 +67,15 @@ version = "0.1.0"
 dependencies = [
  "oc-bitstream",
  "oc-threads",
+]
+
+[[package]]
+name = "oc-hevc-enc"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+ "oc-hevc",
+ "oc-mp4",
 ]
 
 [[package]]

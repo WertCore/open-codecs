@@ -1,4 +1,4 @@
-//! Native Android playback engine: decode, pace, render to an `ANativeWindow`
+﻿//! Native Android playback engine: decode, pace, render to an `ANativeWindow`
 //! and play PCM through AAudio directly from a Rust thread.
 //!
 //! Kotlin only hands over the opened [`PlaybackHandle`] and a `Surface`; after
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use oc_player::{AudioChunk, MediaInfo, Player, VideoFrame};
 
 use crate::playback::PlaybackHandle;
+use crate::video_edit::{color_pass_rgba, geometry_dims, process_frame_upright, RenderConfig};
 
 /// Longest RGBA edge converted for the screen (matches the old Kotlin cap).
 const MAX_DIM: usize = 1920;
@@ -229,23 +230,70 @@ fn transform_of(rotation: u16) -> i32 {
     }
 }
 
-/// Convert a frame straight into the window's next buffer (in coded
-/// orientation, capped at `MAX_DIM`) and post it. Geometry and transform are
-/// set only when they change; SurfaceFlinger scales (and rotates) the buffer
-/// to the SurfaceView bounds while compositing.
+/// Convert a frame straight into the window's next buffer and post it.
+///
+/// Without editor geometry the buffer stays in coded orientation (capped at
+/// the preview dimension) and SurfaceFlinger rotates/scales it through the
+/// window transform.  With editor geometry (turns, flip, aspect crop) the
+/// colour pass and geometry are applied in software and the buffer is
+/// presented upright with an identity transform.  The colour look is always
+/// applied before container rotation, matching the export pipeline.
+///
+/// Returns the presentation-orientation display dimensions on success.
 fn present(
     window: &mut Window,
     config: &mut Option<WindowConfig>,
     frame: &VideoFrame,
-) -> bool {
-    let (width, height) = frame.rgba_near_unrotated_size(MAX_DIM);
-    if width == 0 || height == 0 {
-        return false;
+    render: &RenderConfig,
+) -> Option<(u32, u32)> {
+    let max_dim = if render.max_dim == 0 {
+        MAX_DIM
+    } else {
+        (render.max_dim as usize).clamp(64, MAX_DIM)
+    };
+    let (src_w, src_h) = frame.rgba_near_unrotated_size(max_dim);
+    if src_w == 0 || src_h == 0 {
+        return None;
     }
+    let geom_active = render.geometry_active();
+    let display_dims = geometry_dims(src_w, src_h, frame.rotation, render);
+    if display_dims.0 == 0 || display_dims.1 == 0 {
+        return None;
+    }
+
+    // Build the pixel buffer to upload when software processing is needed.
+    let software: Option<(usize, usize, Vec<u8>)> = if geom_active {
+        let mut rgba = vec![0u8; src_w * src_h * 4];
+        let (got_w, got_h) = frame.write_rgba_near_unrotated(max_dim, &mut rgba, src_w * 4);
+        if got_w != src_w || got_h != src_h {
+            return None;
+        }
+        let (ow, oh, out) = process_frame_upright(rgba, src_w, src_h, frame.rotation, render);
+        Some((ow, oh, out))
+    } else if render.look_active() {
+        let mut rgba = vec![0u8; src_w * src_h * 4];
+        let (got_w, got_h) = frame.write_rgba_near_unrotated(max_dim, &mut rgba, src_w * 4);
+        if got_w != src_w || got_h != src_h {
+            return None;
+        }
+        color_pass_rgba(&mut rgba, src_w, src_h, render);
+        Some((src_w, src_h, rgba))
+    } else {
+        None
+    };
+
+    let (width, height) = match &software {
+        Some((w, h, _)) => (*w, *h),
+        None => (src_w, src_h),
+    };
     let want = WindowConfig {
         width,
         height,
-        transform: transform_of(frame.rotation),
+        transform: if geom_active {
+            TRANSFORM_IDENTITY
+        } else {
+            transform_of(frame.rotation)
+        },
         format: WINDOW_FORMAT_RGBA_8888,
     };
     if *config != Some(want) {
@@ -259,12 +307,12 @@ fn present(
         };
         if geom != 0 {
             log_line(6, &format!("setBuffersGeometry failed: {geom}"));
-            return false;
+            return None;
         }
         let tr = unsafe { ANativeWindow_setBuffersTransform(window.raw, want.transform) };
         if tr != 0 {
             log_line(6, &format!("setBuffersTransform failed: {tr}"));
-            return false;
+            return None;
         }
         *config = Some(want);
     }
@@ -279,7 +327,7 @@ fn present(
     let lock = unsafe { ANativeWindow_lock(window.raw, &mut buffer, std::ptr::null_mut()) };
     if lock != 0 {
         log_line(6, &format!("ANativeWindow_lock failed: {lock}"));
-        return false;
+        return None;
     }
     let mut written = false;
     if !buffer.bits.is_null()
@@ -291,15 +339,36 @@ fn present(
         let dst = unsafe {
             std::slice::from_raw_parts_mut(buffer.bits as *mut u8, stride * height)
         };
-        let (got_w, got_h) = frame.write_rgba_near_unrotated(MAX_DIM, dst, stride);
-        written = got_w == width && got_h == height;
+        match &software {
+            Some((w, h, pixels)) if *w == width && *h == height => {
+                let row_bytes = width * 4;
+                for y in 0..height {
+                    let src_start = y * row_bytes;
+                    let dst_start = y * stride;
+                    if src_start + row_bytes <= pixels.len()
+                        && dst_start + row_bytes <= dst.len()
+                    {
+                        dst[dst_start..dst_start + row_bytes]
+                            .copy_from_slice(&pixels[src_start..src_start + row_bytes]);
+                    }
+                }
+                written = true;
+            }
+            Some(_) => {}
+            None => {
+                let (got_w, got_h) = frame.write_rgba_near_unrotated(max_dim, dst, stride);
+                written = got_w == width && got_h == height;
+            }
+        }
     }
     let post = unsafe { ANativeWindow_unlockAndPost(window.raw) };
     if post != 0 {
         log_line(6, &format!("ANativeWindow_unlockAndPost failed: {post}"));
-        false
+        None
+    } else if written {
+        Some((display_dims.0 as u32, display_dims.1 as u32))
     } else {
-        written
+        None
     }
 }
 
@@ -592,13 +661,17 @@ impl AudioPlayer {
     }
 
     /// Pump audio covering presentation time up to `until_ns` (or one chunk
-    /// when `one_chunk` is set for audio-only media).  Returns true when any
-    /// audio was pending/fetched, false when the audio stream ended.
+    /// when `one_chunk` is set for audio-only media), restricted to the trim
+    /// range `[trim_start, trim_end)` and scaled by `gain`.  Returns true
+    /// when any audio was pending/fetched, false when the audio stream ended.
     fn pump(
         &mut self,
         player: &mut Player,
         until_ns: i64,
         one_chunk: bool,
+        trim_start: i64,
+        trim_end: i64,
+        gain: f32,
     ) -> Result<bool, String> {
         if !self.has_output() {
             return Ok(false);
@@ -631,15 +704,56 @@ impl AudioPlayer {
             if self.pts_ns != i64::MIN && self.pts_ns >= until_ns {
                 break;
             }
+            if self.pts_ns != i64::MIN && self.pts_ns >= trim_end {
+                self.eos = true;
+                break;
+            }
             match player.next_audio(AUDIO_CHUNK_FRAMES) {
                 Ok(Some(chunk)) => {
+                    let chunk_end = chunk.pts_ns.saturating_add(frame_pts_ns(&chunk));
+                    if chunk_end <= trim_start {
+                        // Entirely before the trim range.
+                        continue;
+                    }
+                    if chunk.pts_ns >= trim_end {
+                        self.eos = true;
+                        break;
+                    }
                     saw_any = true;
                     if self.pts_ns == i64::MIN {
                         self.pts_ns = chunk.pts_ns;
                     }
-                    let end_pts_ns = chunk.pts_ns.saturating_add(frame_pts_ns(&chunk));
-                    let samples = convert_samples(&chunk, self.channels, self.rate as u32);
-                    let frames = samples.len() / self.channels.max(1);
+                    let channels = self.channels.max(1);
+                    let rate = self.rate.max(1) as i64;
+                    let mut samples = convert_samples(&chunk, self.channels, self.rate as u32, gain);
+                    let mut total_frames = samples.len() / channels;
+                    let mut end_pts_ns = chunk_end;
+                    // Trim the chunk sample-accurately at the range boundaries.
+                    if chunk.pts_ns < trim_start {
+                        let delta = trim_start.saturating_sub(chunk.pts_ns);
+                        let skip = ((delta as i128 * rate as i128 + 999_999_999) / 1_000_000_000)
+                            .min(total_frames as i128) as usize;
+                        if skip >= total_frames {
+                            continue;
+                        }
+                        samples.drain(..skip * channels);
+                        total_frames -= skip;
+                    }
+                    if chunk_end > trim_end {
+                        let allowed = (trim_end.saturating_sub(chunk.pts_ns) as i128 * rate as i128
+                            / 1_000_000_000)
+                            .clamp(0, total_frames as i128) as usize;
+                        if allowed == 0 {
+                            self.eos = true;
+                            break;
+                        }
+                        samples.truncate(allowed * channels);
+                        total_frames = allowed;
+                        end_pts_ns = chunk.pts_ns.saturating_add(
+                            (total_frames as i128 * 1_000_000_000 / rate as i128) as i64,
+                        );
+                    }
+                    let frames = total_frames;
                     self.pending = Some(PendingAudio {
                         samples,
                         frames,
@@ -672,13 +786,15 @@ fn frame_pts_ns(chunk: &AudioChunk) -> i64 {
 }
 
 /// Convert interleaved f32 samples to interleaved i16 at the stream's channel
-/// count and rate (linear interpolation only when the rate differs).
-fn convert_samples(chunk: &AudioChunk, out_channels: usize, out_rate: u32) -> Vec<i16> {
+/// count and rate (linear interpolation only when the rate differs), applying
+/// `gain` (preview volume; 0 mutes).
+fn convert_samples(chunk: &AudioChunk, out_channels: usize, out_rate: u32, gain: f32) -> Vec<i16> {
     let src_channels = chunk.channels.max(1) as usize;
     if out_channels == 0 {
         return Vec::new();
     }
-    let to_i16 = |sample: f32| -> i16 { (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16 };
+    let gain = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
+    let to_i16 = |sample: f32| -> i16 { ((sample * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16 };
     if chunk.sample_rate == out_rate || chunk.sample_rate == 0 || out_rate == 0 {
         let mut out = Vec::with_capacity(chunk.samples.len() * out_channels / src_channels.max(1));
         for frame in chunk.samples.chunks_exact(src_channels) {
@@ -727,6 +843,16 @@ struct Control {
     seek: Option<i64>,
     window_cmd: Option<(u64, Option<Window>)>,
     window_seq: u64,
+    /// Editor preview state (look, geometry, trim, preview cap).
+    render: RenderConfig,
+    /// Bumped whenever `render` changes so a paused session redraws.
+    render_seq: u64,
+    /// Preview volume gain (0 = muted).
+    volume: f32,
+}
+
+fn pack_display(width: u32, height: u32) -> u64 {
+    ((width as u64) << 32) | (height as u64 & 0xFFFF_FFFF)
 }
 
 struct Shared {
@@ -737,6 +863,8 @@ struct Shared {
     playing: AtomicBool,
     error: Mutex<Option<String>>,
     window_done: AtomicU64,
+    /// Presentation-orientation display dimensions packed as (w << 32) | h.
+    display: AtomicU64,
 }
 
 fn lock_ctl(shared: &Shared) -> MutexGuard<'_, Control> {
@@ -776,7 +904,6 @@ impl Shared {
 pub struct NativeSession {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    display: (u32, u32),
 }
 
 impl NativeSession {
@@ -805,6 +932,9 @@ impl NativeSession {
                 seek: None,
                 window_cmd: None,
                 window_seq: 0,
+                render: RenderConfig::default(),
+                render_seq: 0,
+                volume: 1.0,
             }),
             cv: Condvar::new(),
             progress: AtomicI64::new(i64::MIN),
@@ -812,6 +942,7 @@ impl NativeSession {
             playing: AtomicBool::new(play_now),
             error: Mutex::new(None),
             window_done: AtomicU64::new(0),
+            display: AtomicU64::new(pack_display(display.0, display.1)),
         });
         let thread_shared = Arc::clone(&shared);
         let base = Instant::now();
@@ -834,12 +965,64 @@ impl NativeSession {
         Ok(NativeSession {
             shared,
             thread: Some(thread),
-            display,
         })
     }
 
     pub(crate) fn display_size(&self) -> (u32, u32) {
-        self.display
+        let packed = self.shared.display.load(Ordering::Acquire);
+        ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+    }
+
+    /// Replace the editor preview configuration (look, geometry, trim, preview
+    /// dimension cap).  The playback thread applies it to the next frame, or
+    /// redraws the last frame immediately while paused.
+    pub(crate) fn set_render(&self, bytes: &[u8]) -> Result<(), String> {
+        let cfg = RenderConfig::parse(bytes)?;
+        {
+            let mut ctl = lock_ctl(&self.shared);
+            let trim_changed = ctl.render.trim_start_ns != cfg.trim_start_ns
+                || ctl.render.trim_end_ns != cfg.trim_end_ns;
+            let start = cfg.trim_start_ns;
+            ctl.render = cfg;
+            ctl.render_seq = ctl.render_seq.wrapping_add(1);
+            if trim_changed {
+                ctl.seek = Some(start);
+            }
+        }
+        self.shared.cv.notify_all();
+        Ok(())
+    }
+
+    /// Preview gain for the audio path (0 mutes; export uses the mute flag).
+    pub(crate) fn set_volume(&self, gain: f32) {
+        {
+            let mut ctl = lock_ctl(&self.shared);
+            ctl.volume = if gain.is_finite() {
+                gain.clamp(0.0, 8.0)
+            } else {
+                1.0
+            };
+        }
+        self.shared.cv.notify_all();
+    }
+
+    /// Restrict playback/looping to `[start_ns, end_ns)`; `end_ns` 0 means the
+    /// end of the media.
+    pub(crate) fn set_trim(&self, start_ns: i64, end_ns: i64) {
+        let start = start_ns.max(0);
+        let end = end_ns.max(0);
+        {
+            let mut ctl = lock_ctl(&self.shared);
+            let changed = ctl.render.trim_start_ns != start || ctl.render.trim_end_ns != end;
+            ctl.render.trim_start_ns = start;
+            ctl.render.trim_end_ns = end;
+            ctl.render_seq = ctl.render_seq.wrapping_add(1);
+            if changed {
+                // Restart at the range start so audio/video stay in sync.
+                ctl.seek = Some(start);
+            }
+        }
+        self.shared.cv.notify_all();
     }
 
     pub(crate) fn set_surface(&self, window: Option<Window>) {
@@ -939,6 +1122,7 @@ fn run_session(
     let info = player.info().clone();
     let has_video = info.video.is_some();
     let has_audio = info.audio.is_some();
+    let duration_ns = info.duration_ns;
     let mut audio = AudioPlayer::new(if has_audio { AudioOut::open(&info) } else { None });
     let mut active_window = initial_window;
     let mut window_config: Option<WindowConfig> = None;
@@ -950,6 +1134,8 @@ fn run_session(
     let mut pending_video: Option<VideoFrame> = None;
     let mut last_frame: Option<VideoFrame> = None;
     let mut needs_preview = !play_now;
+    let mut applied_render_seq: u64 = 0;
+    let mut redraw = false;
 
     if thread_playing {
         audio.start();
@@ -957,35 +1143,57 @@ fn run_session(
 
     loop {
         // Pick up commands queued by the UI thread.
-        let (stop, window_cmd, seek_req, desired_playing) = {
+        let (stop, window_cmd, seek_req, desired_playing, render, render_seq, volume) = {
             let mut ctl = lock_ctl(shared);
             (
                 ctl.stop,
                 ctl.window_cmd.take(),
                 ctl.seek.take(),
                 ctl.playing,
+                ctl.render.clone(),
+                ctl.render_seq,
+                ctl.volume,
             )
         };
         if stop {
             break;
+        }
+        let trim_requested = render.trim_start_ns > 0 || render.trim_end_ns > 0;
+        let trim_start = render.trim_start_ns.max(0);
+        let trim_end = if trim_requested {
+            render.trim_range(duration_ns).1
+        } else {
+            i64::MAX
+        };
+        if render_seq != applied_render_seq {
+            applied_render_seq = render_seq;
+            window_config = None;
+            redraw = true;
         }
         if let Some((seq, window)) = window_cmd {
             active_window = window;
             window_config = None;
             shared.window_done.store(seq, Ordering::Release);
             if let (Some(win), Some(frame)) = (active_window.as_mut(), last_frame.as_ref()) {
-                let _ = present(win, &mut window_config, frame);
+                if let Some((dw, dh)) = present(win, &mut window_config, frame, &render) {
+                    shared.display.store(pack_display(dw, dh), Ordering::Release);
+                }
             }
         }
         if let Some(target) = seek_req {
             let target = target.max(0);
+            let target = if trim_requested {
+                target.clamp(trim_start, trim_end.saturating_sub(1).max(trim_start))
+            } else {
+                target
+            };
             match player.seek(target) {
                 Ok(()) => {
                     pending_video = None;
                     needs_preview = !desired_playing;
                     audio.flush(desired_playing);
                     let now = now_ns(base);
-                    clock_start = now - target;
+                    clock_start = now.saturating_sub(target);
                     paused_at = now;
                     thread_playing = desired_playing;
                 }
@@ -1014,23 +1222,35 @@ fn run_session(
         }
 
         if !thread_playing {
-            if needs_preview {
+            if has_video && needs_preview {
                 needs_preview = false;
-                if has_video {
-                    match player.next_video_frame() {
-                        Ok(Some(frame)) => {
-                            shared.progress.store(frame.pts_ns, Ordering::Release);
-                            if let Some(win) = active_window.as_mut() {
-                                let _ = present(win, &mut window_config, &frame);
+                redraw = false;
+                match fetch_trimmed_frame(&mut player, trim_start, trim_end, loop_video) {
+                    Ok(TrimmedFetch::Frame(frame)) | Ok(TrimmedFetch::Wrapped(frame)) => {
+                        shared.progress.store(frame.pts_ns, Ordering::Release);
+                        if let Some(win) = active_window.as_mut() {
+                            if let Some((dw, dh)) = present(win, &mut window_config, &frame, &render) {
+                                shared.display.store(pack_display(dw, dh), Ordering::Release);
                             }
-                            last_frame = Some(frame);
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            shared.report_error(format!("PLAYBACK_INVALID: {e}"), false);
+                        last_frame = Some(frame);
+                    }
+                    Ok(TrimmedFetch::End) => {}
+                    Err(e) => {
+                        shared.report_error(format!("PLAYBACK_INVALID: {e}"), false);
+                    }
+                }
+            } else if has_video && redraw {
+                redraw = false;
+                if let Some(frame) = last_frame.as_ref() {
+                    if let Some(win) = active_window.as_mut() {
+                        if let Some((dw, dh)) = present(win, &mut window_config, frame, &render) {
+                            shared.display.store(pack_display(dw, dh), Ordering::Release);
                         }
                     }
                 }
+            } else {
+                redraw = false;
             }
             let ctl = lock_ctl(shared);
             if !ctl.stop && ctl.seek.is_none() && ctl.window_cmd.is_none() && !ctl.playing {
@@ -1049,9 +1269,17 @@ fn run_session(
 
         if has_video {
             if pending_video.is_none() {
-                match player.next_video_frame() {
-                    Ok(Some(frame)) => pending_video = Some(frame),
-                    Ok(None) => {
+                let restart = if trim_requested { trim_start } else { 0 };
+                match fetch_trimmed_frame(&mut player, trim_start, trim_end, loop_video) {
+                    Ok(TrimmedFetch::Frame(frame)) => pending_video = Some(frame),
+                    Ok(TrimmedFetch::Wrapped(frame)) => {
+                        let now = now_ns(base);
+                        clock_start = now.saturating_sub(frame.pts_ns);
+                        paused_at = now;
+                        audio.flush(true);
+                        pending_video = Some(frame);
+                    }
+                    Ok(TrimmedFetch::End) => {
                         match handle_end_of_stream(
                             shared,
                             &mut player,
@@ -1063,6 +1291,7 @@ fn run_session(
                             &mut paused_at,
                             &mut pending_video,
                             &mut needs_preview,
+                            restart,
                         ) {
                             Ok(()) => {}
                             Err(e) => {
@@ -1082,7 +1311,14 @@ fn run_session(
                 frame.pts_ns.saturating_add(frame.duration_ns.max(0))
             };
             if has_audio && audio.has_output() {
-                if let Err(e) = audio.pump(&mut player, until_ns, false) {
+                if let Err(e) = audio.pump(
+                    &mut player,
+                    until_ns,
+                    false,
+                    trim_start,
+                    trim_end,
+                    volume,
+                ) {
                     shared.report_error(format!("PLAYBACK_INVALID: {e}"), thread_playing);
                     continue;
                 }
@@ -1130,11 +1366,13 @@ fn run_session(
             let frame = pending_video.take().unwrap();
             shared.progress.store(frame.pts_ns, Ordering::Release);
             if let Some(win) = active_window.as_mut() {
-                let _ = present(win, &mut window_config, &frame);
+                if let Some((dw, dh)) = present(win, &mut window_config, &frame, &render) {
+                    shared.display.store(pack_display(dw, dh), Ordering::Release);
+                }
             }
             last_frame = Some(frame);
         } else if has_audio {
-            match audio.pump(&mut player, i64::MAX / 2, true) {
+            match audio.pump(&mut player, i64::MAX / 2, true, trim_start, trim_end, volume) {
                 Ok(true) => {
                     if audio.pending.is_some() {
                         // Audio buffer is full: wait for it to drain rather
@@ -1154,6 +1392,7 @@ fn run_session(
                         paused_at = now_ns(base);
                         thread_playing = false;
                     } else {
+                        let restart = if trim_requested { trim_start } else { 0 };
                         match handle_end_of_stream(
                             shared,
                             &mut player,
@@ -1165,6 +1404,7 @@ fn run_session(
                             &mut paused_at,
                             &mut pending_video,
                             &mut needs_preview,
+                            restart,
                         ) {
                             Ok(()) => {}
                             Err(e) => {
@@ -1181,6 +1421,7 @@ fn run_session(
                 }
             }
         } else {
+            let restart = if trim_requested { trim_start } else { 0 };
             match handle_end_of_stream(
                 shared,
                 &mut player,
@@ -1192,6 +1433,7 @@ fn run_session(
                 &mut paused_at,
                 &mut pending_video,
                 &mut needs_preview,
+                restart,
             ) {
                 Ok(()) => {}
                 Err(e) => {
@@ -1199,6 +1441,51 @@ fn run_session(
                 }
             }
         }
+    }
+}
+
+enum TrimmedFetch {
+    Frame(VideoFrame),
+    Wrapped(VideoFrame),
+    End,
+}
+
+/// Fetch the next frame inside `[trim_start, trim_end)`.  Frames before the
+/// trim start are skipped; when the range end is reached and `wrap` is set the
+/// player seeks back to `trim_start` and returns the first frame in range as
+/// [`TrimmedFetch::Wrapped`].
+fn fetch_trimmed_frame(
+    player: &mut Player,
+    trim_start: i64,
+    trim_end: i64,
+    wrap: bool,
+) -> Result<TrimmedFetch, String> {
+    loop {
+        let Some(frame) = player.next_video_frame().map_err(|e| e.to_string())? else {
+            return Ok(TrimmedFetch::End);
+        };
+        if frame.pts_ns < trim_start {
+            continue;
+        }
+        if frame.pts_ns >= trim_end {
+            if !wrap {
+                return Ok(TrimmedFetch::End);
+            }
+            player.seek(trim_start).map_err(|e| e.to_string())?;
+            loop {
+                let Some(first) = player.next_video_frame().map_err(|e| e.to_string())? else {
+                    return Ok(TrimmedFetch::End);
+                };
+                if first.pts_ns < trim_start {
+                    continue;
+                }
+                if first.pts_ns >= trim_end {
+                    return Ok(TrimmedFetch::End);
+                }
+                return Ok(TrimmedFetch::Wrapped(first));
+            }
+        }
+        return Ok(TrimmedFetch::Frame(frame));
     }
 }
 
@@ -1214,12 +1501,13 @@ fn handle_end_of_stream(
     paused_at: &mut i64,
     pending_video: &mut Option<VideoFrame>,
     needs_preview: &mut bool,
+    restart_pts_ns: i64,
 ) -> Result<(), String> {
     if loop_video {
-        player.seek(0).map_err(|e| e.to_string())?;
+        player.seek(restart_pts_ns).map_err(|e| e.to_string())?;
         *pending_video = None;
         *needs_preview = false;
-        *clock_start = now;
+        *clock_start = now.saturating_sub(restart_pts_ns);
         *paused_at = now;
         audio.flush(playing);
         Ok(())

@@ -786,6 +786,182 @@ pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeRelease
     }
 }
 
+/// Kotlin: `PlaybackNative.nativeSetRender(Long, ByteArray): Boolean`
+///
+/// Applies the 96-byte editor render config (look, geometry, trim, preview
+/// dimension cap).  Returns false when the session is closed or the config
+/// is malformed.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetRender(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+    config: JArray,
+) -> u8 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(session) = (unsafe { session_ref(env, session) }) else {
+        return 0;
+    };
+    let Some(bytes) = (unsafe { read_byte_array(env, config) }) else {
+        return 0;
+    };
+    match session.set_render(&bytes) {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativeSetVolume(Long, Float)`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetVolume(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+    gain: f32,
+) {
+    if env.is_null() {
+        return;
+    }
+    if let Some(session) = unsafe { session_ref(env, session) } {
+        session.set_volume(gain);
+    }
+}
+
+/// Kotlin: `PlaybackNative.nativeSetTrim(Long, Long, Long)`
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_PlaybackNative_nativeSetTrim(
+    env: *mut JNIEnv,
+    _this: JObject,
+    session: i64,
+    start_ns: i64,
+    end_ns: i64,
+) {
+    if env.is_null() {
+        return;
+    }
+    if let Some(session) = unsafe { session_ref(env, session) } {
+        session.set_trim(start_ns, end_ns);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Video export: org.opencodecs.ocphotos.VideoExportNative
+//
+// `start` spawns a background export thread (pure-Rust remux or HEVC
+// re-encode) and returns an opaque job handle.  Kotlin polls `progress`
+// (0..999 running, 1000 done, -1 failed/cancelled) and reads `error` on
+// failure; `cancel` requests cancellation and `release` joins and frees.
+
+/// Kotlin: `VideoExportNative.start(String, String, ByteArray): Long`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_start(
+    env: *mut JNIEnv,
+    _this: JObject,
+    src: JObject,
+    out: JObject,
+    config: JArray,
+) -> i64 {
+    if env.is_null() {
+        return 0;
+    }
+    let Some(src_path) = (unsafe { read_java_string(env, src) }) else {
+        return 0;
+    };
+    let Some(out_path) = (unsafe { read_java_string(env, out) }) else {
+        return 0;
+    };
+    let Some(bytes) = (unsafe { read_byte_array(env, config) }) else {
+        return 0;
+    };
+    let cfg = match crate::video_edit::RenderConfig::parse(&bytes) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let message = format!("EXPORT_INVALID: {e}");
+            unsafe { throw_illegal_argument(env, &message) };
+            return 0;
+        }
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::video_edit::ExportState::start(src_path, out_path, cfg)
+    }));
+    match result {
+        Ok(state) => Box::into_raw(Box::new(state)) as i64,
+        Err(_) => {
+            unsafe { throw_illegal_argument(env, "EXPORT_INVALID: export failed to start") };
+            0
+        }
+    }
+}
+
+/// Kotlin: `VideoExportNative.progress(Long): Int`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_progress(
+    _env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+) -> std::os::raw::c_int {
+    if handle == 0 {
+        return -1;
+    }
+    let state = unsafe { &*(handle as *const crate::video_edit::ExportState) };
+    state.progress()
+}
+
+/// Kotlin: `VideoExportNative.error(Long): String?`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_error(
+    env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+) -> JObject {
+    if env.is_null() || handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let state = unsafe { &*(handle as *const crate::video_edit::ExportState) };
+    let Some(text) = state.error() else {
+        return std::ptr::null_mut();
+    };
+    let new_string_utf: FnNewStringUtf = unsafe { slot(env, IDX_NEW_STRING_UTF) };
+    let clean = text.replace('\0', " ");
+    let c = CString::new(clean).unwrap_or_else(|_| CString::new("export failed").unwrap());
+    unsafe { new_string_utf(env, c.as_ptr()) }
+}
+
+/// Kotlin: `VideoExportNative.cancel(Long)`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_cancel(
+    _env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+) {
+    if handle == 0 {
+        return;
+    }
+    let state = unsafe { &*(handle as *const crate::video_edit::ExportState) };
+    state.cancel();
+}
+
+/// Kotlin: `VideoExportNative.release(Long)`
+#[no_mangle]
+pub extern "system" fn Java_org_opencodecs_ocphotos_VideoExportNative_release(
+    _env: *mut JNIEnv,
+    _this: JObject,
+    handle: i64,
+) {
+    if handle == 0 {
+        return;
+    }
+    let state = unsafe { Box::from_raw(handle as *mut crate::video_edit::ExportState) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        state.stop();
+    }));
+}
+
 // ---------------------------------------------------------------------
 // Still images: org.opencodecs.ocphotos.ImageNative
 //

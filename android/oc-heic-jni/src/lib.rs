@@ -44,6 +44,7 @@ pub mod jni;
 #[cfg(target_os = "android")]
 pub mod native;
 pub mod playback;
+pub mod video_edit;
 
 /// Default cap on the longest edge of a decoded image handed to
 /// Kotlin (review M1).  `0` passed to [`decode_heif_capped`] means
