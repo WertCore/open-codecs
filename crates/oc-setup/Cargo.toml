@@ -1,0 +1,57 @@
+[package]
+name = "oc-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Installer that makes the oc-codecs registry available to the players of the system"
+
+[lib]
+name = "oc_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "open-codecs-setup"
+path = "src/main.rs"
+
+[[bin]]
+name = "ocpackage"
+path = "src/bin/ocpackage.rs"
+required-features = ["package"]
+
+# `ocpackage` asks the registry what there is and puts the answer into the
+# setup, which therefore contains no decoder but those in the DLLs.
+[features]
+default = ["package"]
+package = ["dep:oc-codecs", "dep:oc-media"]
+
+[dependencies]
+oc-codecs = { path = "../oc-codecs", optional = true }
+oc-media = { path = "../oc-media", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+oc-dshow = { path = "../oc-dshow" }
+oc-mft = { path = "../oc-mft" }
+windows = { version = "0.58", features = [
+    "Win32_Media_DirectShow",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }

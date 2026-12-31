@@ -22,6 +22,7 @@ members = [
     "crates/oc-media",
     "crates/oc-codecs",
     "crates/oc-mft",
+    "crates/oc-setup",
     "crates/oc-fuzz",
 ]
 # Android JNI bridge: built standalone for Android ABIs (cargo-ndk),
