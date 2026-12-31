@@ -16,7 +16,8 @@
 mod bitreader;
 mod huffman;
 mod imdct;
-mod tables;
+#[doc(hidden)]
+pub mod tables;
 
 use std::fmt;
 
