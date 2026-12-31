@@ -48,10 +48,12 @@ mod jni;
 pub mod light;
 pub mod motion;
 pub mod mp4_writer;
-pub mod nal;
 #[cfg(target_os = "android")]
 pub mod native;
 pub mod playback;
+mod trim;
+mod trim_avc;
+mod trim_hevc;
 pub mod video_edit;
 
 use oc_media::hdr::GainMap;

@@ -44,6 +44,7 @@ dependencies = [
 name = "oc-heic-jni"
 version = "0.1.0"
 dependencies = [
+ "oc-avc",
  "oc-bitstream",
  "oc-heif",
  "oc-hevc",

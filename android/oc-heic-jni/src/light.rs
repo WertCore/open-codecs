@@ -97,7 +97,7 @@ impl Light {
     /// lengths of `size` bytes.
     fn of_hevc(sample: &[u8], size: usize) -> Light {
         let mut light = Light::default();
-        for nal in crate::nal::units(sample, size) {
+        for nal in oc_bitstream::nal::split_length_prefixed(sample, size) {
             if nal[0] >> 1 & 63 < 32 {
                 break;
             }

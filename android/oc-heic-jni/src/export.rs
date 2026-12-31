@@ -14,13 +14,14 @@ use std::sync::mpsc;
 
 use oc_hevc_enc::{VideoConfig, VideoEncoder};
 use oc_media::{Color, Frame};
-use oc_mp4::hvcc::HvcC;
+use oc_mp4::hvcc::{HvcC, SampleEntry};
 use oc_mp4::{Movie, Track};
 use oc_player::Player;
 
 use crate::grade::Shape;
 use crate::light::Light;
 use crate::mp4_writer::{Mp4Writer, Presented, Sample, TrackInfo};
+use crate::trim::{self, splice, Edit, Spliced};
 use crate::video_edit::{bx, hvc1_entry, sound_sample_entry, RenderConfig};
 
 /// What the message of an error starts with when the storage is full.
@@ -59,7 +60,7 @@ pub fn export_video(
         cfg.export_edge > 0 && track.is_some_and(|track| track.width.min(track.height) > cfg.export_edge)
     };
     let unchanged_pictures = !cfg.look_active() && !cfg.flip_h && !cfg.aspect_active();
-    let copy = movie.as_ref().filter(|movie| unchanged_pictures && !smaller(movie)).and_then(|movie| CopyPlan::new(movie, cfg, file_len));
+    let copy = movie.as_ref().filter(|movie| unchanged_pictures && !smaller(movie)).and_then(|movie| CopyPlan::new(src, movie, cfg, file_len));
     let result = match copy {
         Some(plan) => plan.run(src, out, progress, cancelled),
         None => encode(src, out, movie.as_ref(), file_len, cfg, progress, cancelled),
@@ -74,17 +75,20 @@ pub fn export_video(
 
 // -------------------------------------------------------------------- Copying
 
-struct Source {
-    offset: u64,
-    size: u32,
-    sample: Sample,
+#[derive(Clone)]
+pub struct Source {
+    pub offset: u64,
+    pub size: u32,
+    pub sample: Sample,
     /// Time of decoding, in ticks.
-    at: i64,
+    pub at: i64,
+    /// What to change in the copy.
+    pub edit: Option<Edit>,
 }
 
 impl Source {
     /// Time of presentation, in ticks.
-    fn shown(&self) -> i64 {
+    pub fn shown(&self) -> i64 {
         self.at + self.sample.offset as i64
     }
 }
@@ -108,7 +112,7 @@ fn samples_of(track: &Track) -> Vec<Source> {
                 sync: track.is_sync(index as u32),
             };
             at += duration;
-            Source { offset, size, sample, at: at - duration }
+            Source { offset, size, sample, at: at - duration, edit: None }
         })
         .collect()
 }
@@ -131,6 +135,8 @@ struct Selection {
     /// Start of what is presented in the source, which can be a bit after the
     /// start of the range.
     start_ns: i64,
+    /// Another sample entry than in the source.
+    entry: Option<Vec<u8>>,
 }
 
 /// What a file shows of a track, by its edit list.
@@ -165,15 +171,17 @@ impl Selection {
     /// Nothing that is outside of `range` or that the source hides is selected,
     /// but for one packet of sound that a decoder needs to start. `None` when
     /// that is not possible.
-    fn new(movie: &Movie, track: &Track, range: Range, file_len: u64) -> Option<Selection> {
+    fn new(src: &str, movie: &Movie, track: &Track, range: Range, file_len: u64) -> Option<Selection> {
         let shown = Shown::of(movie, track)?;
-        Selection::of(samples_of(track), track.timescale, &track.handler == b"vide", shown, range, file_len)
+        let video = track.sample_entry.as_ref().filter(|_| &track.handler == b"vide").map(|entry| (src, entry));
+        Selection::of(samples_of(track), track.timescale, video, shown, range, file_len)
     }
 
     fn of(
         mut samples: Vec<Source>,
         timescale: u32,
-        video: bool,
+        // The file and the sample entry of a video.
+        video: Option<(&str, &SampleEntry)>,
         track: Shown,
         range: Range,
         file_len: u64,
@@ -189,13 +197,29 @@ impl Selection {
         let chosen = track.first.checked_add(ticks((range.start_ns - track.delay_ns).max(0)))?;
         let mut from = chosen;
         let mut to = track.first.checked_add(ticks(end_ns - track.delay_ns))?;
-        let (begin, end) = if video {
+        let whole = |s: &Source| s.offset.saturating_add(s.size as u64) <= file_len;
+        let mut entry = None;
+        let (begin, end) = if let Some((src, own)) = video {
             if !range.cut && samples.iter().all(|s| (from..to).contains(&s.shown())) {
                 (0, samples.len())
             } else {
-                let cut = clean_cut(&samples, from, to, ticks(TOLERANCE_NS))?;
-                (from, to) = (cut.from, cut.to);
-                (cut.begin, cut.end)
+                // To the picture, or with some coded once more, or a bit shorter.
+                let picture = samples.iter().map(|s| s.sample.duration as i64).max().unwrap_or(0);
+                let exact = clean_cut(&samples, from, to, picture.min(ticks(TOLERANCE_NS)));
+                let spliced = match exact {
+                    None if samples.iter().all(whole) => spliced(src, own, &samples, from, to),
+                    _ => None,
+                };
+                if let Some(new) = spliced {
+                    samples = new.samples;
+                    entry = Some(new.entry);
+                    from = samples.iter().map(Source::shown).min()?;
+                    (0, samples.len())
+                } else {
+                    let cut = exact.or_else(|| clean_cut(&samples, from, to, ticks(TOLERANCE_NS)))?;
+                    (from, to) = (cut.from, cut.to);
+                    (cut.begin, cut.end)
+                }
             }
         } else {
             let begin = samples.iter().rposition(|s| s.at <= from).unwrap_or(0).saturating_sub(1);
@@ -203,11 +227,12 @@ impl Selection {
             let inside = |s: &Source| s.at < to && (!range.cut || s.at + s.sample.duration as i64 <= to);
             (begin, samples.iter().rposition(inside)? + 1)
         };
-        if begin >= end || samples[begin..end].iter().any(|s| s.offset.saturating_add(s.size as u64) > file_len) {
+        let own = |s: &&Source| !matches!(s.edit, Some(Edit::Made(_)));
+        if begin >= end || !samples[begin..end].iter().filter(own).all(whole) {
             return None;
         }
         // Samples that share their bytes would make a file of any length.
-        if samples[begin..end].iter().map(|s| s.size as u64).sum::<u64>() > file_len {
+        if samples[begin..end].iter().filter(own).map(|s| s.size as u64).sum::<u64>() > file_len {
             return None;
         }
         samples.truncate(end);
@@ -224,6 +249,7 @@ impl Selection {
             },
             timescale,
             start_ns: range.start_ns + ns(from - chosen),
+            entry,
         })
     }
 
@@ -233,7 +259,17 @@ impl Selection {
     }
 }
 
+/// What new pictures may take at least, in bytes: a few of 4K.
+const SPLICE_BUDGET: usize = 32 << 20;
+
+fn spliced(src: &str, entry: &SampleEntry, samples: &[Source], from: i64, to: i64) -> Option<Spliced> {
+    let kept = samples.iter().filter(|s| (from..to).contains(&s.shown())).map(|s| s.size as usize).sum::<usize>();
+    let file = File::open(src).ok()?;
+    splice(trim::Track { file, samples, entry, from, to, budget: kept.max(SPLICE_BUDGET) })
+}
+
 /// Samples `begin..end` of a video, all shown in `from..to`.
+#[derive(Clone, Copy)]
 struct Cut {
     begin: usize,
     end: usize,
@@ -285,8 +321,17 @@ impl Copier {
         let mut bytes = 0;
         while self.next < self.selection.samples.len() && self.selection.time_ns(self.next) < ns {
             let source = &self.selection.samples[self.next];
-            let data = oc_mp4::read_at(&mut self.file, source.offset, source.size as usize)
-                .map_err(|error| format!("read source: {error}"))?;
+            let data = match &source.edit {
+                Some(Edit::Made(data)) => data.clone(),
+                edit => {
+                    let data = oc_mp4::read_at(&mut self.file, source.offset, source.size as usize)
+                        .map_err(|error| format!("read source: {error}"))?;
+                    match edit {
+                        Some(edit) => edit.apply(data)?,
+                        None => data,
+                    }
+                }
+            };
             writer.sample(self.track, source.sample, &data).map_err(failed("write export"))?;
             bytes += data.len() as u64;
             self.next += 1;
@@ -305,7 +350,7 @@ struct CopyPlan {
     tracks: Vec<TrackInfo>,
 }
 
-fn audio_track(movie: &Movie, range: Range, file_len: u64) -> Option<(Selection, TrackInfo)> {
+fn audio_track(src: &str, movie: &Movie, range: Range, file_len: u64) -> Option<(Selection, TrackInfo)> {
     let track = movie.audio_track()?;
     let sample_entry = sound_sample_entry(track.sample_entry.as_ref()?)?;
     let info = TrackInfo {
@@ -316,7 +361,7 @@ fn audio_track(movie: &Movie, range: Range, file_len: u64) -> Option<(Selection,
         height: 0,
         rotation: 0,
     };
-    Some((Selection::new(movie, track, range, file_len)?, info))
+    Some((Selection::new(src, movie, track, range, file_len)?, info))
 }
 
 /// Files of other kinds look like an MP4 file without tracks.
@@ -329,7 +374,7 @@ fn mp4(src: &str) -> Option<Movie> {
 pub fn keeps_sound(src: &str) -> bool {
     let range = Range { start_ns: 0, end_ns: i64::MAX / 2, cut: false };
     match mp4(src) {
-        Some(movie) => audio_track(&movie, range, u64::MAX).is_some(),
+        Some(movie) => audio_track(src, &movie, range, u64::MAX).is_some(),
         None => matroska_audio(src, range, u64::MAX).is_some(),
     }
 }
@@ -360,6 +405,7 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Option<(Selection, 
             size: place.size as u32,
             sample: Sample { duration: 0, offset: 0, sync: true },
             at: ticks(place.pts_ns),
+            edit: None,
         })
         .collect();
     // Each packet lasts until the next one, and the last as long as the one before.
@@ -374,7 +420,7 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Option<(Selection, 
     }
     let shown = Shown { delay_ns: 0, first: ticks(track.codec_delay_ns.min(1_000_000_000) as i64), length_ns: None };
     let info = TrackInfo { handler: *b"soun", timescale, sample_entry, width: 0, height: 0, rotation: 0 };
-    Some((Selection::of(samples, timescale, false, shown, range, file_len)?, info))
+    Some((Selection::of(samples, timescale, None, shown, range, file_len)?, info))
 }
 
 fn sound_entry(kind: &[u8; 4], channels: u16, rate: u32, configuration: &[u8]) -> Vec<u8> {
@@ -421,27 +467,26 @@ fn opus_entry(head: &[u8], channels: u16) -> Option<Vec<u8>> {
 
 impl CopyPlan {
     /// `None` when the samples are of a kind that cannot be copied.
-    fn new(movie: &Movie, cfg: &RenderConfig, file_len: u64) -> Option<CopyPlan> {
+    fn new(src: &str, movie: &Movie, cfg: &RenderConfig, file_len: u64) -> Option<CopyPlan> {
         let track = movie.video_track().filter(|track| &track.handler == b"vide")?;
         let size = |v: u32| u16::try_from(v).ok();
         let entry = track.sample_entry.as_ref()?;
-        let sample_entry = entry.raw.clone();
         let duration_ns = presented_duration_ns(movie, track);
         let (start_ns, end_ns) = cfg.trim_range(duration_ns);
         let cut = start_ns > 0 || end_ns < duration_ns;
-        let video = Selection::new(movie, track, Range { start_ns, end_ns, cut }, file_len)?;
+        let mut video = Selection::new(src, movie, track, Range { start_ns, end_ns, cut }, file_len)?;
         // The sound follows the pictures if those start a bit later or end earlier.
         let end_ns = video.start_ns + video.presented.delay_ns + video.presented.duration_ns;
         let range = Range { start_ns: video.start_ns, end_ns, cut };
         let mut tracks = vec![TrackInfo {
             handler: *b"vide",
             timescale: track.timescale,
-            sample_entry,
+            sample_entry: video.entry.take().unwrap_or_else(|| entry.raw.clone()),
             width: size(track.width)?,
             height: size(track.height)?,
             rotation: (track.rotation + 90 * cfg.quarter_turns as u16) % 360,
         }];
-        let audio = if cfg.mute { None } else { audio_track(movie, range, file_len) };
+        let audio = if cfg.mute { None } else { audio_track(src, movie, range, file_len) };
         let audio = audio.map(|(selection, info)| {
             tracks.push(info);
             selection
@@ -567,7 +612,7 @@ fn encode(
     let fps = if (1.0..=960.0).contains(&video.fps) { video.fps } else { 30.0 };
     let audio = match movie {
         _ if cfg.mute => None,
-        Some(movie) => audio_track(movie, range, file_len),
+        Some(movie) => audio_track(src, movie, range, file_len),
         None => matroska_audio(src, range, file_len),
     };
 
