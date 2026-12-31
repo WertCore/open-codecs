@@ -368,6 +368,9 @@ not happened yet, so treat the app as unproven on-device.
 AV1 decodes correctly (`crates/oc-av1`, above, merged and wired into the
 registry) but is still slower than dav1d on one thread. Most of its time goes
 to reading coefficients at high bitrates and to motion compensation at low ones.
+VP8 (`crates/oc-vp8`) is faster than FFmpeg on an Apple M2 with one thread and
+with eight (`docs/details.md`). Still open: a comparison on an x86_64 processor,
+and a run over the public vp80-00 to vp80-05 test vectors.
 VP9 is done (`crates/oc-vp9`, merged and wired into the registry):
 full intra/inter decoding bit-exact vs FFmpeg/libvpx across the corpus
 (keyframes, GOPs, tiles, 4:2:2/4:4:4/4:4:0, 10/12-bit, lossless, odd

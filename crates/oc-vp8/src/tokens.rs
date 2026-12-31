@@ -58,7 +58,7 @@ impl Levels {
     /// from above and from the left, and leaves those for the next ones.
     /// Returns whether there was any token but the ends of the blocks, which
     /// the loop filter wants to know (section 15.1).
-    #[inline(always)]
+    #[inline(never)]
     pub fn read(
         &mut self,
         dec: &mut BoolDecoder,
@@ -67,36 +67,60 @@ impl Levels {
         above: &mut Context,
         left: &mut Context,
     ) -> bool {
-        // A copy can live in registers.
+        // A copy can stay in registers.
         let mut d = dec.clone();
-        let mut any = false;
-        let mut block = |i: usize, kind: usize, first: usize, a: usize, l: usize| {
-            let ctx = (above[a] + left[l]) as usize;
-            let (end, sum) = read_block(&mut d, &probs[kind], first, ctx, &mut self.levels[i]);
-            let coded = sum != 0;
-            above[a] = coded as u8;
-            left[l] = coded as u8;
-            any |= end > first;
-            self.coded |= (coded as u32) << i;
-            self.ac |= ((coded && end > 1) as u32) << i;
-            sum
-        };
-        let (mut luma, mut chroma) = (0, 0);
+        let (mut coded, mut ac, mut any) = (0, 0, false);
+        let mut luma = 0;
         let (kind, first) = if has_y2 {
-            block(Y2, BT_Y2, 0, 8, 8);
+            let ctx = (above[8] + left[8]) as usize;
+            let (end, sum) = read_block(&mut d, &probs[BT_Y2], 0, ctx, &mut self.levels[Y2]);
+            let some = sum != 0;
+            (above[8], left[8]) = (some as u8, some as u8);
+            coded |= (some as u32) << Y2;
+            ac |= ((some && end > 1) as u32) << Y2;
+            any = end > 0;
             (BT_Y_AC, 1)
         } else {
             (BT_Y_NOY2, 0)
         };
-        for i in 0..16 {
-            luma = block(i, kind, first, i % 4, i / 4).max(luma);
+        let probs_y = &probs[kind];
+        for y in 0..4 {
+            let mut l = left[y];
+            for x in 0..4 {
+                let i = 4 * y + x;
+                let ctx = (above[x] + l) as usize;
+                let (end, sum) = read_block(&mut d, probs_y, first, ctx, &mut self.levels[i]);
+                let some = sum != 0;
+                l = some as u8;
+                above[x] = l;
+                coded |= (some as u32) << i;
+                ac |= ((some && end > 1) as u32) << i;
+                any |= end > first;
+                luma = sum.max(luma);
+            }
+            left[y] = l;
         }
-        for i in 0..8 {
-            let at = 4 + i / 4 * 2;
-            chroma = block(U + i, BT_UV, 0, at + i % 2, at + i / 2 % 2).max(chroma);
+        let mut chroma = 0;
+        for y in 0..4 {
+            // Two rows of U and two of V.
+            let (row, at) = (4 + y, 4 + y / 2 * 2);
+            let mut l = left[row];
+            for x in 0..2 {
+                let i = U + 2 * y + x;
+                let ctx = (above[at + x] + l) as usize;
+                let (end, sum) = read_block(&mut d, &probs[BT_UV], 0, ctx, &mut self.levels[i]);
+                let some = sum != 0;
+                l = some as u8;
+                above[at + x] = l;
+                coded |= (some as u32) << i;
+                ac |= ((some && end > 1) as u32) << i;
+                any |= end > 0;
+                chroma = sum.max(chroma);
+            }
+            left[row] = l;
         }
-        self.sum = [luma, chroma];
         *dec = d;
+        (self.coded, self.ac, self.sum) = (coded, ac, [luma, chroma]);
         any
     }
 }
@@ -104,7 +128,7 @@ impl Levels {
 /// Reads one block (section 13.3) from coefficient `first` on, which is not in
 /// place yet. Returns where its tokens end and the sum of its absolute levels.
 /// These do not exceed 2114, the largest of the last category.
-#[inline]
+#[inline(always)]
 fn read_block(
     dec: &mut BoolDecoder,
     probs: &[[[u8; 11]; 3]; 8],
@@ -116,11 +140,11 @@ fn read_block(
     let mut pos = first;
     let mut p = &probs[COEF_BANDS[pos & 15]][ctx];
     // The tree of section 13.2, where no end can follow a zero.
-    while dec.read(p[0]) {
+    'block: while dec.read(p[0]) {
         while !dec.read(p[1]) {
             pos += 1;
             if pos == 16 {
-                return (16, sum);
+                break 'block;
             }
             p = &probs[COEF_BANDS[pos & 15]][0];
         }
@@ -142,7 +166,7 @@ fn read_block(
 }
 
 /// The rest of a token for a level above one, and its extra bits.
-#[inline]
+#[inline(always)]
 fn large_level(dec: &mut BoolDecoder, p: &[u8; 11]) -> i16 {
     if !dec.read(p[3]) {
         return if !dec.read(p[4]) {

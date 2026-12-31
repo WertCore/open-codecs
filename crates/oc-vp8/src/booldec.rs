@@ -62,17 +62,19 @@ impl<'a> BoolDecoder<'a> {
         }
     }
 
-    #[cold]
-    #[inline(never)]
+    /// Fills the window. Nothing here takes a pointer to the decoder, so that a
+    /// local one can stay in registers.
+    #[inline(always)]
     fn fill(&mut self) {
-        let mut next = [0u8; 8];
-        let n = self.data.len().min(8);
-        next[..n].copy_from_slice(&self.data[..n]);
+        let next = match self.data.get(..8) {
+            Some(next) => u64::from_be_bytes(next.try_into().unwrap()),
+            None => last_bytes(self.data),
+        };
         // The bits of a byte that only fits in part are put in again by the
         // next call, to the same place.
-        self.window |= u64::from_be_bytes(next) >> self.valid;
+        self.window |= next >> self.valid;
         let taken = (64 - self.valid) / 8;
-        self.data = &self.data[n.min(taken as usize)..];
+        self.data = self.data.get(taken as usize..).unwrap_or(&[]);
         self.valid += taken * 8;
     }
 
@@ -140,6 +142,15 @@ impl<'a> BoolDecoder<'a> {
             0
         }
     }
+}
+
+/// Less than 8 bytes, and zeros after them.
+#[cold]
+#[inline(never)]
+fn last_bytes(data: &[u8]) -> u64 {
+    let mut next = [0; 8];
+    next[..data.len()].copy_from_slice(data);
+    u64::from_be_bytes(next)
 }
 
 /// Read a tree-coded value (RFC 6386 section 8.1 `treed_read`).
