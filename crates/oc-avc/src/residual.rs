@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::mbinfo::{flag, EdgeCtx, MbInfo, ZORDER_TO_RASTER};
 use crate::slice::{cell, cell_of, SliceDecoder, CELLS, GRID, MAX_LEVEL};
 use crate::transform::{scale, ZIGZAG_4X4, ZIGZAG_4X4_T, ZIGZAG_8X8_T};
+use crate::versions::versions;
 use crate::vlc;
 
 const LEVEL_RANGE: Error = Error::Invalid("coefficient level out of range");
@@ -142,8 +143,60 @@ fn levels(c: &mut Cabac, cat: &Cat, map: Map, mut emit: impl FnMut(usize, i32)) 
     Ok(index[(n - 1) & 63] as usize)
 }
 
-#[inline(never)]
-fn block_4x4(
+/// A function for blocks of one size, compiled with the instructions every CPU
+/// has or, for `AVX2`, with those that came with it: the shifts and the count
+/// of leading zeros between one bin and the next take less time there.
+macro_rules! block {
+    ($(#[$meta:meta])* $name:ident / $body:ident / $size:literal) => {
+        $(#[$meta])*
+        #[inline(always)]
+        fn $name<const AVX2: bool>(
+            c: &mut Cabac,
+            cat: &Cat,
+            out: &mut [i16; $size],
+            ls: &[i32; $size],
+            qp_per: u32,
+        ) -> Result<usize> {
+            #[inline(never)]
+            fn any(
+                c: &mut Cabac,
+                cat: &Cat,
+                out: &mut [i16; $size],
+                ls: &[i32; $size],
+                qp_per: u32,
+            ) -> Result<usize> {
+                $body(c, cat, out, ls, qp_per)
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                /// # Safety
+                /// The CPU has the features.
+                #[inline(never)]
+                #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+                unsafe fn with_avx2(
+                    c: &mut Cabac,
+                    cat: &Cat,
+                    out: &mut [i16; $size],
+                    ls: &[i32; $size],
+                    qp_per: u32,
+                ) -> Result<usize> {
+                    $body(c, cat, out, ls, qp_per)
+                }
+                if AVX2 {
+                    // SAFETY: `AVX2` is only set if the CPU has them.
+                    return unsafe { with_avx2(c, cat, out, ls, qp_per) };
+                }
+            }
+            any(c, cat, out, ls, qp_per)
+        }
+    };
+}
+
+block!(block_4x4 / levels_4x4 / 16);
+block!(block_8x8 / levels_8x8 / 64);
+
+#[inline(always)]
+fn levels_4x4(
     c: &mut Cabac,
     cat: &Cat,
     out: &mut [i16; 16],
@@ -157,8 +210,15 @@ fn block_4x4(
     })
 }
 
-#[inline(never)]
-fn block_8x8(c: &mut Cabac, out: &mut [i16; 64], ls: &[i32; 64], qp_per: u32) -> Result<usize> {
+/// All 8x8 blocks are of one category, so the one given is not needed.
+#[inline(always)]
+fn levels_8x8(
+    c: &mut Cabac,
+    _: &Cat,
+    out: &mut [i16; 64],
+    ls: &[i32; 64],
+    qp_per: u32,
+) -> Result<usize> {
     levels(c, &LUMA_8X8, Map::Block8, |i, level| {
         let at = ZIGZAG_8X8_T[i & 63] as usize & 63;
         out[at] = scale::<6>(level, ls[at], qp_per);
@@ -212,7 +272,12 @@ impl SliceDecoder<'_> {
         }
     }
 
-    pub(crate) fn residual_cabac(&mut self, c: &mut Cabac, info: &mut MbInfo) -> Result<()> {
+    #[inline(always)]
+    pub(crate) fn residual_cabac<const AVX2: bool>(
+        &mut self,
+        c: &mut Cabac,
+        info: &mut MbInfo,
+    ) -> Result<()> {
         let intra = info.is(flag::INTRA);
         let intra16 = info.is(flag::INTRA16);
         let cbp_chroma = info.cbp >> 4;
@@ -247,7 +312,7 @@ impl SliceDecoder<'_> {
                     let out = (&mut mb.luma[q * 64..][..64])
                         .try_into()
                         .expect("64 values");
-                    let last = block_8x8(c, out, ls, qp_per)?;
+                    let last = block_8x8::<AVX2>(c, &LUMA_8X8, out, ls, qp_per)?;
                     let b = ZORDER_TO_RASTER[q * 4];
                     mb.coded |= 1 << b;
                     mb.dc_only |= ((last == 0) as u32) << b;
@@ -267,7 +332,7 @@ impl SliceDecoder<'_> {
                     let out = (&mut mb.luma[z * 16..][..16])
                         .try_into()
                         .expect("16 values");
-                    let last = block_4x4(c, cat, out, ls, qp_per)?;
+                    let last = block_4x4::<AVX2>(c, cat, out, ls, qp_per)?;
                     mb.nz[at] = 1;
                     mb.coded |= 1 << b;
                     mb.dc_only |= ((last == 0) as u32) << b;
@@ -297,7 +362,7 @@ impl SliceDecoder<'_> {
                         nz[at] = 1;
                         let out = &mut mb.chroma[comp][b * 16..][..16];
                         let out = out.try_into().expect("16 values");
-                        block_4x4(c, &CHROMA_AC, out, ls, qpc as u32 / 6)?;
+                        block_4x4::<AVX2>(c, &CHROMA_AC, out, ls, qpc as u32 / 6)?;
                         mb.coded |= 1 << (16 + 4 * comp + b);
                     }
                 }
@@ -306,7 +371,16 @@ impl SliceDecoder<'_> {
         Ok(())
     }
 
-    pub(crate) fn residual_cavlc(&mut self, r: &mut BitReader, info: &mut MbInfo) -> Result<()> {
+    versions! {
+        pub(crate) fn residual_cavlc / residual_cavlc_as(&mut self, r: &mut BitReader, info: &mut MbInfo) -> Result<()>
+    }
+
+    #[inline(always)]
+    fn residual_cavlc_as<const AVX2: bool>(
+        &mut self,
+        r: &mut BitReader,
+        info: &mut MbInfo,
+    ) -> Result<()> {
         let intra = info.is(flag::INTRA);
         let intra16 = info.is(flag::INTRA16);
         let cbp_chroma = info.cbp >> 4;
@@ -317,7 +391,7 @@ impl SliceDecoder<'_> {
             mb.dc = [0; 16];
             let at = cell(0, 0);
             let table = vlc::CoeffToken::Nc(nc(mb.nz[at - 1], mb.nz[at - GRID]));
-            vlc::residual_block(r, table, 16, |i, level| {
+            vlc::residual_block::<AVX2>(r, table, 16, |i, level| {
                 mb.dc[ZIGZAG_4X4[i & 15]] = level;
             })?;
         }
@@ -334,7 +408,7 @@ impl SliceDecoder<'_> {
             let total = if info.is(flag::TRANSFORM8) {
                 // The four blocks interleave the coefficients of the 8x8.
                 let out = &mut mb.luma[z / 4 * 64..][..64];
-                vlc::residual_block(r, table, 16, |i, level| {
+                vlc::residual_block::<AVX2>(r, table, 16, |i, level| {
                     let at = ZIGZAG_8X8_T[(4 * i + z % 4) & 63] as usize & 63;
                     out[at] = scale::<6>(level, ls8[at], qp_per);
                     last |= 4 * i + z % 4;
@@ -342,7 +416,7 @@ impl SliceDecoder<'_> {
             } else {
                 let out = &mut mb.luma[z * 16..][..16];
                 let skip = intra16 as usize;
-                vlc::residual_block(r, table, 16 - skip, |i, level| {
+                vlc::residual_block::<AVX2>(r, table, 16 - skip, |i, level| {
                     let at = ZIGZAG_4X4_T[(i + skip) & 15] as usize & 15;
                     out[at] = scale::<4>(level, ls4[at], qp_per);
                     last |= i;
@@ -357,7 +431,7 @@ impl SliceDecoder<'_> {
         if self.chroma && cbp_chroma != 0 {
             for dc in &mut mb.cdc {
                 *dc = [0; 4];
-                vlc::residual_block(r, vlc::CoeffToken::ChromaDc, 4, |i, level| {
+                vlc::residual_block::<AVX2>(r, vlc::CoeffToken::ChromaDc, 4, |i, level| {
                     dc[i & 3] = level;
                 })?;
             }
@@ -371,7 +445,7 @@ impl SliceDecoder<'_> {
                     let nz = &mut mb.nz_c[comp];
                     let table = vlc::CoeffToken::Nc(nc(nz[at - 1], nz[at - 4]));
                     let out = &mut mb.chroma[comp][b * 16..][..16];
-                    nz[at] = vlc::residual_block(r, table, 15, |i, level| {
+                    nz[at] = vlc::residual_block::<AVX2>(r, table, 15, |i, level| {
                         let at = ZIGZAG_4X4_T[(i + 1) & 15] as usize & 15;
                         out[at] = scale::<4>(level, ls[at], qpc as u32 / 6);
                     })?;

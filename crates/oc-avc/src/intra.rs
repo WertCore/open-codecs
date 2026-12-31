@@ -22,8 +22,9 @@ pub struct Avail {
 }
 
 /// Samples p[-1, N-1] up to p[-1, 0], then p[-1, -1], then p[0, -1] to
-/// p[2N-1, -1]: 3N + 1 of them, at most 25.
-type Line = [u8; 25];
+/// p[2N-1, -1]: 3N + 1 of them, at most 25. The rest makes it a whole
+/// register.
+type Line = [u8; 32];
 
 #[inline(always)]
 fn avg2(a: u8, b: u8) -> u8 {
@@ -32,14 +33,16 @@ fn avg2(a: u8, b: u8) -> u8 {
 
 #[inline(always)]
 fn avg3(a: u8, b: u8, c: u8) -> u8 {
-    ((a as u16 + 2 * b as u16 + c as u16 + 2) >> 2) as u8
+    // The mean of a and c, rounded down, does without a ninth bit. The bit
+    // lost there would not change the result.
+    avg2(b, (a & c) + ((a ^ c) >> 1))
 }
 
 /// Read the line of an N x N block. The samples above and to the right are
 /// replaced by the last one above if they are not available (8.3.1.2).
 #[inline(always)]
 fn line<const N: usize>(data: &[u8], at: usize, stride: usize, avail: Avail) -> Line {
-    let mut e = [128; 25];
+    let mut e = [128; 32];
     if avail.left {
         for y in 0..N {
             e[N - 1 - y] = data[at + y * stride - 1];
@@ -58,6 +61,37 @@ fn line<const N: usize>(data: &[u8], at: usize, stride: usize, avail: Avail) -> 
         }
     }
     e
+}
+
+/// Averages of samples i - 1, i and i + 1 of a line for an N x N block. The
+/// line goes on with copies of its ends.
+#[inline(always)]
+fn three<const N: usize>(e: &Line) -> Line {
+    let last = 3 * N;
+    let (mut before, mut after) = (*e, *e);
+    before[1..].copy_from_slice(&e[..31]);
+    after[..31].copy_from_slice(&e[1..]);
+    after[last] = e[last];
+    let mut out = [0; 32];
+    // One register does for the 13 samples of 4x4 blocks.
+    let n = if N == 4 { 16 } else { 32 };
+    for i in 0..n {
+        out[i] = avg3(before[i], e[i], after[i]);
+    }
+    out
+}
+
+/// Averages of samples i and i + 1.
+#[inline(always)]
+fn two<const N: usize>(e: &Line) -> Line {
+    let mut after = *e;
+    after[..31].copy_from_slice(&e[1..]);
+    let mut out = [0; 32];
+    let n = if N == 4 { 16 } else { 32 };
+    for i in 0..n {
+        out[i] = avg2(e[i], after[i]);
+    }
+    out
 }
 
 /// Copy N samples to every row of the block; `from(y)` says which.
@@ -90,20 +124,6 @@ fn directional<const N: usize>(
     e: &Line,
     avail: Avail,
 ) {
-    let len = 3 * N + 1;
-    // Averages of samples i and i + 1, and of i - 1, i and i + 1. The line
-    // goes on with copies of its ends.
-    let two =
-        || -> Line { std::array::from_fn(|i| if i + 1 < len { avg2(e[i], e[i + 1]) } else { 0 }) };
-    let three = || -> Line {
-        std::array::from_fn(|i| {
-            if i < len {
-                avg3(e[i.saturating_sub(1)], e[i], e[(i + 1).min(len - 1)])
-            } else {
-                0
-            }
-        })
-    };
     let top = N + 1;
     match mode {
         0 => rows::<N>(data, at, stride, |_| &e[top..]),
@@ -121,15 +141,15 @@ fn directional<const N: usize>(
             fill::<N>(data, at, stride, |_| v as u8);
         }
         3 => {
-            let a3 = three();
+            let a3 = three::<N>(e);
             rows::<N>(data, at, stride, |y| &a3[top + 1 + y..]);
         }
         4 => {
-            let a3 = three();
+            let a3 = three::<N>(e);
             rows::<N>(data, at, stride, |y| &a3[N - y..]);
         }
         5 => {
-            let (a2, a3) = (two(), three());
+            let (a2, a3) = (two::<N>(e), three::<N>(e));
             // Row y is row y - 2 moved right by one; what comes in on the
             // left is every other average up the left side.
             for y in 0..N {
@@ -143,7 +163,7 @@ fn directional<const N: usize>(
             }
         }
         6 => {
-            let (a2, a3) = (two(), three());
+            let (a2, a3) = (two::<N>(e), three::<N>(e));
             let mut q = [0u8; 24];
             for j in 0..N {
                 q[2 * j] = a2[j];
@@ -153,7 +173,7 @@ fn directional<const N: usize>(
             rows::<N>(data, at, stride, |y| &q[2 * (N - 1 - y)..]);
         }
         7 => {
-            let (a2, a3) = (two(), three());
+            let (a2, a3) = (two::<N>(e), three::<N>(e));
             rows::<N>(data, at, stride, |y| {
                 if y % 2 == 0 {
                     &a2[top + y / 2..]
@@ -176,27 +196,29 @@ fn directional<const N: usize>(
 }
 
 /// Intra_4x4 prediction (8.3.1.2.1 - 8.3.1.2.9).
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 pub fn pred4x4(data: &mut [u8], at: usize, stride: usize, mode: u8, avail: Avail) {
     let e = line::<4>(data, at, stride, avail);
     directional::<4>(data, at, stride, mode, &e, avail);
 }
 
 /// Reference sample filtering for Intra_8x8 (8.3.2.2.1).
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn filter8(e: &Line, avail: Avail) -> Line {
-    let mut f = *e;
+    if avail.left && avail.top_left && avail.top {
+        return three::<8>(e);
+    }
     // The line has a gap wherever samples are unavailable, and its ends and
     // the edges of the gaps are repeated.
+    let mut f = *e;
     let ok = |i: usize| match i {
         0..=7 => avail.left,
         8 => avail.top_left,
         9..=24 => avail.top,
         _ => false,
     };
-    let interior = avail.left && avail.top_left && avail.top;
     for i in 0..25 {
-        if interior && i > 0 && i < 24 {
-            f[i] = avg3(e[i - 1], e[i], e[i + 1]);
-        } else if ok(i) {
+        if ok(i) {
             let below = if i > 0 && ok(i - 1) { e[i - 1] } else { e[i] };
             let above = if ok(i + 1) { e[i + 1] } else { e[i] };
             f[i] = avg3(below, e[i], above);
@@ -206,6 +228,7 @@ fn filter8(e: &Line, avail: Avail) -> Line {
 }
 
 /// Intra_8x8 prediction (8.3.2.2.2 - 8.3.2.2.10), filtering included.
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 pub fn pred8x8(data: &mut [u8], at: usize, stride: usize, mode: u8, avail: Avail) {
     let e = filter8(&line::<8>(data, at, stride, avail), avail);
     directional::<8>(data, at, stride, mode, &e, avail);
@@ -269,6 +292,7 @@ fn plane<const N: usize>(data: &mut [u8], at: usize, stride: usize, gain: i32, a
 }
 
 /// Intra_16x16 prediction (8.3.3).
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 pub fn pred16x16(data: &mut [u8], at: usize, stride: usize, mode: u8, avail: Avail) {
     if mode > 2 {
         return plane::<16>(data, at, stride, 5, avail);
@@ -292,6 +316,7 @@ pub fn pred16x16(data: &mut [u8], at: usize, stride: usize, mode: u8, avail: Ava
 
 /// 4:2:0 chroma intra prediction for one 8x8 component (8.3.4).
 /// Modes: 0 DC, 1 Horizontal, 2 Vertical, 3 Plane.
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 pub fn pred_chroma(data: &mut [u8], at: usize, stride: usize, mode: u8, avail: Avail) {
     if mode > 2 {
         return plane::<8>(data, at, stride, 34, avail);

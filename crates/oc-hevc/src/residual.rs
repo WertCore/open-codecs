@@ -82,7 +82,11 @@ const SCAN_TABLE_PAIRS: usize = (16 + 64 + 256 + 1024) * 3;
 /// Building these per transform block used to cost a `Vec` allocation and up
 /// to 1024 writes even for blocks that turned out to be empty, which is the
 /// common case in low bitrate streams.
-static SCAN_TABLE: [(u8, u8); SCAN_TABLE_PAIRS] = build_scan_table();
+static SCAN_TABLE: [(u8, u8); SCAN_TABLE_PAIRS] = SCANS;
+
+/// [`SCAN_TABLE`] for other constants, which cannot refer to a static before
+/// Rust 1.83.
+const SCANS: [(u8, u8); SCAN_TABLE_PAIRS] = build_scan_table();
 
 const fn build_scan_table() -> [(u8, u8); SCAN_TABLE_PAIRS] {
     let mut table = [(0u8, 0u8); SCAN_TABLE_PAIRS];
@@ -92,8 +96,7 @@ const fn build_scan_table() -> [(u8, u8); SCAN_TABLE_PAIRS] {
         let mut scan = 0u8;
         while scan < 3 {
             let slot = scan_slot(log2, scan);
-            let mut inside = [(0u8, 0u8); 16];
-            inner_const(scan, &mut inside);
+            let inside = inner_const(scan);
             // Coefficient groups in the order the scan type prescribes, and
             // the positions inside each group in coding order.
             let mut i = 0usize;
@@ -142,7 +145,8 @@ const fn group_at(scan: u8, cg: usize, g: usize) -> (usize, usize) {
     }
 }
 
-const fn inner_const(scan: u8, out: &mut [(u8, u8); 16]) {
+const fn inner_const(scan: u8) -> [(u8, u8); 16] {
+    let mut out = [(0u8, 0u8); 16];
     match scan {
         0 => {
             // diagonal
@@ -175,6 +179,7 @@ const fn inner_const(scan: u8, out: &mut [(u8, u8); 16]) {
             }
         }
     }
+    out
 }
 
 /// Scan order of a transform block as (x, y) pairs.
@@ -214,7 +219,7 @@ const fn build_scan_pos_table() -> [u16; SCAN_POS_TABLE_PAIRS * 3] {
             let pos_slot = base_offset(log2) * 3 + n * n * scan as usize;
             let mut i = 0usize;
             while i < n * n {
-                let (x, y) = SCAN_TABLE[order_slot + i];
+                let (x, y) = SCANS[order_slot + i];
                 table[pos_slot + y as usize * n + x as usize] = i as u16;
                 i += 1;
             }

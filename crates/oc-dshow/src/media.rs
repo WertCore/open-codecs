@@ -1,6 +1,6 @@
 //! Media type construction and the parameter sets carried by the input type.
 
-use std::mem::{offset_of, size_of};
+use std::mem::size_of;
 
 use windows::core::GUID;
 use windows::Win32::Foundation::{BOOL, RECT};
@@ -155,7 +155,9 @@ pub unsafe fn parse_input(mt: *const AM_MEDIA_TYPE) -> Option<InputFormat> {
         width = info.hdr.bmiHeader.biWidth.max(0) as u32;
         height = info.hdr.bmiHeader.biHeight.max(0) as u32;
         let length = info.cbSequenceHeader as usize;
-        let offset = offset_of!(MPEG2VIDEOINFO, dwSequenceHeader);
+        // `offset_of!` takes Rust 1.77.
+        let header = std::ptr::addr_of!(info.dwSequenceHeader);
+        let offset = header as usize - mt.pbFormat as usize;
         if length > 0 && offset + length <= mt.cbFormat as usize {
             let bytes = std::slice::from_raw_parts(mt.pbFormat.add(offset), length);
             extradata = Some(bytes.to_vec());

@@ -20,6 +20,7 @@ use crate::mbinfo::{flag, EdgeCtx, MbInfo, Motion, Mv, NO_PIC};
 use crate::param::{Pps, Sps};
 use crate::shared::SharedPicture;
 use crate::transform::LevelScale;
+use crate::versions::versions;
 use crate::vlc;
 
 /// Largest coefficient level of 8-bit video, 2^(7 + bitDepth) - 1
@@ -1191,6 +1192,7 @@ impl<'a> SliceDecoder<'a> {
 
     /// ref_idx of the partition whose first 8x8 block is `at` in the 3 wide
     /// grid of 8x8 blocks.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn cabac_ref_idx(&self, c: &mut Cabac, list: usize, at: usize) -> Result<i8> {
         let n = self.num_ref(list);
         if n <= 1 {
@@ -1217,6 +1219,7 @@ impl<'a> SliceDecoder<'a> {
     }
 
     /// mvd of the partition at (x, y), w x h blocks.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn cabac_mvd(
         &mut self,
         c: &mut Cabac,
@@ -1237,6 +1240,7 @@ impl<'a> SliceDecoder<'a> {
         Ok(mvd)
     }
 
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn cabac_cbp(&self, c: &mut Cabac, info: &mut MbInfo) {
         // An unavailable neighbour counts as having luma coefficients and no
         // chroma ones.
@@ -1289,7 +1293,12 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
-    fn parse_cabac(&mut self, c: &mut Cabac, info: &mut MbInfo) -> Result<()> {
+    versions! {
+        fn parse_cabac / parse_cabac_as(&mut self, c: &mut Cabac, info: &mut MbInfo) -> Result<()>
+    }
+
+    #[inline(always)]
+    fn parse_cabac_as<const AVX2: bool>(&mut self, c: &mut Cabac, info: &mut MbInfo) -> Result<()> {
         self.cabac_mb_type(c, info)?;
         if self.mb.kind == Kind::Pcm {
             // pcm samples start at the next byte boundary after the
@@ -1402,7 +1411,7 @@ impl<'a> SliceDecoder<'a> {
             }
             self.mb.qp_delta = if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) };
             self.apply_qp_delta()?;
-            self.residual_cabac(c, info)?;
+            self.residual_cabac::<AVX2>(c, info)?;
         }
         Ok(())
     }
@@ -1425,7 +1434,8 @@ impl<'a> SliceDecoder<'a> {
 }
 
 /// One component of an mvd (UEG3 with signedValFlag 1 and uCoff 9, 9.3.2.3).
-#[inline]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn cabac_mvd_comp(c: &mut Cabac, base: usize, inc: usize) -> Result<i32> {
     if c.decision(base + inc) == 0 {
         return Ok(0);

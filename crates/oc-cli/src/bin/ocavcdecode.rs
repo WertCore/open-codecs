@@ -3,17 +3,26 @@
 //!
 //! Accepts an Annex-B elementary stream (`.264`) or an MP4 file with an
 //! `avc1` video track, and writes the shown frames as raw planar YUV:
-//! one byte per sample at 8 bits. Frame order is display order.
+//! one byte per sample at 8 bits. Frame order is display order. Frames are
+//! written as they come, so if decoding fails, the ones before that remain.
+//!
+//! Without an output file the frames are decoded and dropped. With `--stats`
+//! that measures the decoder alone, like `ffmpeg -f null -`. `--no-avx2`
+//! keeps it from using AVX2 on x86_64, to see what that is worth.
 
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use oc_media::{Codec, Frame};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocavcdecode <input.264|input.mp4> <output.yuv> [--frames N]");
+    eprintln!(
+        "usage: ocavcdecode <input.264|input.mp4> [output.yuv] [--frames N] [--threads N] \
+         [--stats] [--no-avx2]"
+    );
     ExitCode::from(2)
 }
 
@@ -22,56 +31,116 @@ fn fail(message: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Where frames go: to a file, if there is one, and into the count.
+struct Output {
+    path: Option<String>,
+    /// Open from the first frame on, so that a stream which cannot be decoded
+    /// at all leaves no file.
+    file: Option<fs::File>,
+    /// The samples of one frame.
+    samples: Vec<u8>,
+    frames: usize,
+    bytes: usize,
+    limit: usize,
+}
+
+impl Output {
+    fn full(&self) -> bool {
+        self.frames >= self.limit
+    }
+
+    fn open(&mut self) -> Result<(), String> {
+        if let (Some(path), None) = (&self.path, &self.file) {
+            self.file = Some(fs::File::create(path).map_err(|error| format!("{path}: {error}"))?);
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, frame: &Frame) -> Result<(), String> {
+        if self.full() {
+            return Ok(());
+        }
+        self.frames += 1;
+        self.open()?;
+        if let (Some(path), Some(file)) = (&self.path, &mut self.file) {
+            self.samples.clear();
+            frame.write_planar(&mut self.samples);
+            self.bytes += self.samples.len();
+            file.write_all(&self.samples)
+                .map_err(|error| format!("{path}: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() < 2 {
-        return usage();
-    }
+    let mut files: Vec<String> = Vec::new();
     let mut limit = usize::MAX;
-    {
-        let mut i = 2;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--frames" => {
-                    i += 1;
-                    if i >= args.len() {
-                        return usage();
-                    }
-                    match args[i].parse::<usize>() {
-                        Ok(n) => limit = n,
-                        Err(_) => return usage(),
-                    }
-                }
+    let mut threads = oc_media::default_threads();
+    let mut stats = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut number = || rest.next().and_then(|n| n.parse::<usize>().ok());
+        match arg.as_str() {
+            "--frames" => match number() {
+                Some(n) => limit = n,
+                None => return usage(),
+            },
+            "--threads" => match number() {
+                Some(n) if n > 0 => threads = n,
                 _ => return usage(),
+            },
+            "--stats" => stats = true,
+            "--no-avx2" => {
+                #[cfg(target_arch = "x86_64")]
+                oc_avc::avx2::disable();
             }
-            i += 1;
+            option if option.starts_with("--") => return usage(),
+            file => files.push(file.to_string()),
         }
     }
+    if files.is_empty() || files.len() > 2 {
+        return usage();
+    }
+    let input = files.remove(0);
+    let mut output = Output {
+        path: files.pop(),
+        file: None,
+        samples: Vec::new(),
+        frames: 0,
+        bytes: 0,
+        limit,
+    };
 
     // Named directly: the registry would link every other codec too.
     let codec = &oc_codecs::avc::AVC;
-    let mut decoder = codec.create();
-    let mut frames: Vec<Frame> = Vec::new();
+    let mut decoder = codec.create_with_threads(threads);
 
     macro_rules! feed {
         ($unit:expr) => {
             match decoder.decode($unit) {
-                Ok(Some(frame)) => frames.push(frame),
+                Ok(Some(frame)) => {
+                    if let Err(error) = output.write(&frame) {
+                        return fail(error);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => return fail(error),
             }
         };
     }
 
-    let data = match fs::read(&args[0]) {
+    let data = match fs::read(&input) {
         Ok(data) => data,
-        Err(error) => return fail(format!("{}: {error}", args[0])),
+        Err(error) => return fail(format!("{input}: {error}")),
     };
 
+    let start = Instant::now();
     if data.len() >= 8 && &data[4..8] == b"ftyp" {
-        let movie = match oc_mp4::open(&args[0]) {
+        let movie = match oc_mp4::open(&input) {
             Ok(movie) => movie,
-            Err(error) => return fail(format!("{}: {error}", args[0])),
+            Err(error) => return fail(format!("{input}: {error}")),
         };
         let track = match movie.video_track() {
             Some(track) => track.clone(),
@@ -83,10 +152,7 @@ fn main() -> ExitCode {
         };
         const AVC_FOURCCS: [&[u8; 4]; 5] = [b"avc1", b"AVC1", b"H264", b"h264", b"DAVC"];
         if !AVC_FOURCCS.contains(&&entry.fourcc) {
-            return fail(format!(
-                "video track is {}, not avc1",
-                entry.codec_name()
-            ));
+            return fail(format!("video track is {}, not avc1", entry.codec_name()));
         }
         let config = match codec.parse_config(entry.avc_c.as_deref().unwrap_or(&[])) {
             Ok(config) => config,
@@ -95,12 +161,12 @@ fn main() -> ExitCode {
         for parameter_set in &config.parameter_sets {
             feed!(parameter_set);
         }
-        let mut file = match fs::File::open(&args[0]) {
+        let mut file = match fs::File::open(&input) {
             Ok(file) => file,
-            Err(error) => return fail(format!("{}: {error}", args[0])),
+            Err(error) => return fail(format!("{input}: {error}")),
         };
         for (idx, &(offset, size)) in track.sample_table().iter().enumerate() {
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             let sample = match oc_mp4::read_at(&mut file, offset, size as usize) {
@@ -113,7 +179,7 @@ fn main() -> ExitCode {
             };
             for unit in units {
                 feed!(unit);
-                if frames.len() >= limit {
+                if output.full() {
                     break;
                 }
             }
@@ -121,7 +187,7 @@ fn main() -> ExitCode {
     } else if oc_avc::nal::starts_annex_b(&data) {
         for nal in oc_avc::nal::split_annex_b(&data) {
             feed!(nal);
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
         }
@@ -129,25 +195,28 @@ fn main() -> ExitCode {
         return fail("input is neither an MP4 file nor an Annex-B H.264 stream");
     }
     for frame in decoder.flush() {
-        if frames.len() >= limit {
+        if output.full() {
             break;
         }
-        match frame {
-            Ok(frame) => frames.push(frame),
+        match frame.and_then(|frame| output.write(&frame)) {
+            Ok(()) => {}
             Err(error) => return fail(error),
         }
     }
-    frames.truncate(limit);
-
-    let mut out: Vec<u8> = Vec::new();
-    for frame in &frames {
-        frame.write_planar(&mut out);
+    // Also if there was no frame.
+    if let Err(error) = output.open() {
+        return fail(error);
     }
+    let seconds = start.elapsed().as_secs_f64();
 
-    if let Err(error) = fs::write(&args[1], &out) {
-        return fail(format!("{}: {error}", args[1]));
+    let Output { frames, bytes, .. } = output;
+    match &output.path {
+        Some(path) => println!("wrote {frames} frames ({bytes} bytes) -> {path}"),
+        None => println!("decoded {frames} frames"),
     }
-    let _ = std::io::stdout().flush();
-    println!("wrote {} frames ({} bytes) -> {}", frames.len(), out.len(), args[1]);
+    if stats {
+        let rate = frames as f64 / seconds;
+        println!("{seconds:.3} s, {rate:.1} frames per second, up to {threads} threads");
+    }
     ExitCode::SUCCESS
 }
