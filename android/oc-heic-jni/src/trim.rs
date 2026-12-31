@@ -20,6 +20,8 @@ use crate::{trim_avc, trim_hevc};
 pub enum Edit {
     /// Other data altogether.
     Made(Vec<u8>),
+    /// These bytes are zero.
+    Blank(std::ops::Range<usize>),
     /// HEVC slices of another type, or with fewer reference pictures.
     Slices(Box<trim_hevc::Slices>),
     /// H.264 slices with other headers.
@@ -30,6 +32,11 @@ impl Edit {
     pub fn apply(&self, sample: Vec<u8>) -> Result<Vec<u8>, String> {
         match self {
             Edit::Made(data) => Ok(data.clone()),
+            Edit::Blank(range) => {
+                let mut sample = sample;
+                sample.get_mut(range.clone()).ok_or("a packet is shorter than it was")?.fill(0);
+                Ok(sample)
+            }
             Edit::Slices(slices) => slices.apply(&sample).ok_or_else(|| "cannot write a slice header".to_string()),
             Edit::Headers(headers) => headers.apply(&sample),
         }
@@ -120,12 +127,20 @@ pub fn splice(track: Track) -> Option<Spliced> {
     }
 }
 
-/// Puts samples that decode in a new order into the times that they had.
+/// Puts samples that decode in a new order into the times that they had, without the
+/// gaps of those between them that are gone. FFmpeg ends a video at a keyframe that
+/// lasts to the end, also when a picture before it follows in the file.
 pub fn in_order(order: Vec<(Source, Option<Edit>)>) -> Vec<Source> {
     let mut slots: Vec<i64> = order.iter().map(|(sample, _)| sample.at).collect();
     slots.sort_unstable();
-    let last = order.last().map_or(0, |(sample, _)| sample.sample.duration);
-    let ends: Vec<i64> = slots.iter().skip(1).copied().chain(slots.last().map(|at| at + last as i64)).collect();
+    let longest = order.iter().map(|(sample, _)| sample.sample.duration as i64).max().unwrap_or(0);
+    for i in 1..slots.len() {
+        slots[i] = slots[i].min(slots[i - 1] + longest);
+    }
+    // The track is as long as its pictures.
+    let end = order.iter().map(|(sample, _)| sample.shown() + sample.sample.duration as i64).max();
+    let end = end.max(slots.last().map(|at| at + 1));
+    let ends: Vec<i64> = slots.iter().skip(1).copied().chain(end).collect();
     order
         .into_iter()
         .zip(slots.into_iter().zip(ends))

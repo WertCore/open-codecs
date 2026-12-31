@@ -51,6 +51,7 @@ pub mod motion;
 pub mod mp4_writer;
 #[cfg(target_os = "android")]
 pub mod native;
+mod packets;
 pub mod playback;
 mod sound;
 mod trim;

@@ -161,12 +161,14 @@ plumbing.)
     Matroska and WebM. Packets of **AAC-LC at a cut** have sound from both sides of
     it, so the one or two at each end are coded again with silence for what was
     removed (`sound.rs`); all others stay as they are, and the cut is right to the
-    sample. Of other compressed sound only packets that have nothing of the time
-    outside are kept, with a rule for each codec (the table in `sound.rs`), so up to
-    0.2 s are silent at each end. MP3 frames lose the bytes that belong to later
-    ones, and Opus packets old sound in their padding. Sound without a rule (DTS,
-    TrueHD, Opus with more than two channels) is not cut, with a message; the video
-    can be saved muted or at full length.
+    sample. Uncompressed sound is cut to the
+    sample. Of HE-AAC, MP3, MPEG layer II, AC-3, E-AC-3, Opus in one stream, ALAC and
+    FLAC only packets that have nothing of the time outside are kept (the table in
+    `packets.rs`), so up to 0.2 s are silent at each end; each packet near a cut has
+    to be as long as its header says. Everything else, or a table that does not agree
+    with its packets, is coded again if the app can decode it. If not (DTS, TrueHD,
+    ADPCM, Opus with more than two channels), a message says that the video can be
+    saved muted or at full length.
   - With **another volume** the sound is decoded and coded again as AAC-LC at
     160 kbit/s per channel (`oc-aac-enc`), and the pictures are still copied. This
     works for the sound that the app plays: AAC-LC and MP3 (and HE-AAC, without the
@@ -318,6 +320,7 @@ android/
 │   ├── src/mp4_writer.rs      writes MP4 files sample by sample
 │   ├── src/motion.rs          finds the video of a motion photo
 │   ├── src/trim*.rs           cuts between keyframes, for H.264 and HEVC
+│   ├── src/packets.rs         which packets of a sound can stay at a cut
 │   ├── src/sound.rs           sound of an export: copied, cut or coded again
 │   ├── src/grade.rs           colours of the editor, HDR for screens and files
 │   ├── src/light.rs           what a video says of its display and light

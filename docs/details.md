@@ -616,8 +616,8 @@ Above that, HEVC pictures up to the next keyframe are coded with a small loss.
 Interlaced H.264, long-term references, several sequence parameter sets and all
 other codecs are coded again as a whole.
 
-The sound of a cut video (`sound.rs`) is copied as well, and a table there says
-for each codec what a packet has of the time around it. A window of AAC reaches
+The sound of a cut video is copied as well, for the codecs in the table in
+`packets.rs`, which says what a packet has of the time around it. A window of AAC reaches
 over two packets, so the ones at a cut are decoded, silenced outside of the cut
 and coded again with the windows that they had, which lets the time aliasing of
 the packets next to them cancel as before. All other packets are the same bytes.

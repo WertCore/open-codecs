@@ -21,7 +21,8 @@ use oc_player::Player;
 use crate::grade::Shape;
 use crate::light::Light;
 use crate::mp4_writer::{Mp4Writer, Presented, Sample, TrackInfo};
-use crate::sound::{self, Coder, Packets, Part, Sound, SOUND_VOLUME};
+use crate::packets::{is_raw, Packets, Part};
+use crate::sound::{self, Coder, Sound, SOUND_VOLUME};
 use crate::trim::{self, splice, Edit, Spliced};
 use crate::video_edit::{bx, hvc1_entry, sound_sample_entry, RenderConfig};
 
@@ -169,8 +170,8 @@ fn runs_of(track: &Track) -> Option<Result<Vec<Source>, TooMany>> {
     // the chunks tell how many there are.
     let &[(total, duration @ 1)] = &track.stts[..] else { return None };
     let size = track.default_sample_size;
-    let raw = track.sample_entry.as_ref().is_some_and(|entry| sound::UNCOMPRESSED.contains(&&entry.fourcc));
-    if &track.handler != b"soun" || !raw || !track.ctts.is_empty() || !(1..1024).contains(&size) {
+    let raw = track.sample_entry.as_ref().is_some_and(|entry| is_raw(entry, size));
+    if &track.handler != b"soun" || !raw || !track.ctts.is_empty() {
         return None;
     }
     let mut out: Vec<Source> = Vec::new();
@@ -299,7 +300,27 @@ impl Shown {
 enum Kind<'a> {
     /// With its file.
     Video(&'a Work<'a>, &'a SampleEntry),
-    Sound(Packets<'a>),
+    /// With how far its times can be off, in ticks.
+    Sound(&'a str, Packets, i64),
+}
+
+/// Whether all samples of a file are inside of it and no two share bytes. Else a
+/// sample that stays can have what is in one that goes.
+fn apart(mut places: Vec<(u64, u64)>, file_len: u64) -> bool {
+    places.retain(|place| place.1 > 0);
+    places.sort_unstable();
+    let ends = places.iter().map(|&(offset, size)| offset.checked_add(size));
+    let next = places.iter().skip(1).map(|place| place.0).chain([file_len]);
+    ends.zip(next).all(|(end, next)| end.is_some_and(|end| end <= next))
+}
+
+fn places_apart(movie: &Movie, file_len: u64) -> bool {
+    let mut places = Vec::new();
+    for track in &movie.tracks {
+        let Ok(samples) = samples_of(track) else { return false };
+        places.extend(samples.list.iter().map(|s| (s.offset, s.size as u64)));
+    }
+    apart(places, file_len)
 }
 
 /// Why nothing of a track is selected.
@@ -320,9 +341,9 @@ impl Selection {
         let entry = track.sample_entry.as_ref().ok_or(EMPTY)?;
         let kind = match &track.handler {
             b"vide" => Kind::Video(work, entry),
-            _ => Kind::Sound(Packets::of(work.src, entry, track.timescale)),
+            _ => Kind::Sound(work.src, Packets::of(entry, track.timescale), 1),
         };
-        Selection::of(samples_of(track).map_err(|_| EMPTY)?, track.timescale, kind, shown, range, file_len)
+        Selection::of(samples_of(track).map_err(|_| EMPTY)?, track.timescale, kind, shown, range, file_len, &|| places_apart(movie, file_len))
     }
 
     fn of(
@@ -332,6 +353,8 @@ impl Selection {
         track: Shown,
         range: Range,
         file_len: u64,
+        // Whether samples have nothing of each other, for all tracks.
+        apart: &dyn Fn() -> bool,
     ) -> Result<Selection, Refused> {
         let ticks = |ns: i64| (ns as i128 * timescale as i128 / 1_000_000_000) as i64;
         let end_ns = match track.length_ns {
@@ -353,6 +376,8 @@ impl Selection {
         let (begin, end) = if let Kind::Video(work, own) = kind {
             if !range.cut && samples.iter().all(|s| (from..to).contains(&s.shown())) {
                 (0, samples.len())
+            } else if !apart() {
+                return Err(EMPTY);
             } else {
                 // To the picture, or with some coded once more, or a bit shorter.
                 let all = |cut: &Cut| {
@@ -378,13 +403,17 @@ impl Selection {
             }
         } else if raw {
             // Exactly what is in the range.
+            let end = |s: &Source| s.at + s.sample.duration as i64 * s.sample.count as i64;
+            if (from > 0 || samples.last().map_or(0, end) > to) && !apart() {
+                return Err(Refused::Uncut);
+            }
             samples.iter_mut().for_each(|s| s.crop(from, to));
             samples.retain(|s| s.sample.count > 0);
             from = from.max(samples.first().ok_or(EMPTY)?.at);
-            to = to.min(samples.last().map_or(to, |s| s.at + s.sample.duration as i64 * s.sample.count as i64));
+            to = to.min(samples.last().map_or(to, end));
             (0, samples.len())
         } else {
-            let Kind::Sound(packets) = kind else { return Err(EMPTY) };
+            let Kind::Sound(src, packets, slack) = kind else { return Err(EMPTY) };
             let last = samples.last().ok_or(EMPTY)?;
             let (all, packet) = (last.at + last.sample.duration as i64, samples[0].sample.duration as i64);
             // An encoder begins with some packets that are hidden, and the last one is
@@ -393,7 +422,10 @@ impl Selection {
                 from > 0 && (range.cut && from > track.first || from > 3 * packet),
                 to < all && (range.cut || all - to > 2 * packet),
             ];
-            samples = packets.choose(samples, Part { from, to, clean, timescale }).ok_or(Refused::Uncut)?;
+            if clean != [false; 2] && !apart() {
+                return Err(Refused::Uncut);
+            }
+            samples = packets.choose(src, samples, Part { from, to, clean, timescale, slack }).ok_or(Refused::Uncut)?;
             if samples.is_empty() {
                 return Err(EMPTY);
             }
@@ -695,10 +727,10 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Result<(Selection, 
     let channels = track.channels as u16;
     let private = track.codec_private;
     let (sample_entry, timescale, packets) = match track.codec_id.as_str() {
-        "A_AAC" => (mpeg_sound_entry(0x40, private, channels, rate), rate, Packets::aac(src, private, rate)),
-        "A_MPEG/L3" => (mpeg_sound_entry(0x6B, &[], channels, rate), rate, Packets::Mp3(src)),
+        "A_AAC" => (mpeg_sound_entry(0x40, private, channels, rate), rate, Packets::aac(private, rate)),
+        "A_MPEG/L3" => (mpeg_sound_entry(0x6B, &[], channels, rate), rate, Packets::Mpeg),
         // Its times are always in this unit.
-        "A_OPUS" => (opus_entry(private, channels).ok_or(EMPTY)?, 48_000, Packets::opus(src, private.get(18..))),
+        "A_OPUS" => (opus_entry(private, channels).ok_or(EMPTY)?, 48_000, Packets::opus(private.get(18..))),
         _ => return Err(EMPTY),
     };
     let ticks = |ns: i64| (ns as i128 * timescale as i128 / 1_000_000_000) as i64;
@@ -736,9 +768,13 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Result<(Selection, 
         samples[i].sample.duration = duration as u32;
         samples[i].at = if i == 0 { begin } else { samples[i - 1].at + samples[i - 1].sample.duration as i64 };
     }
+    // Times are in milliseconds.
+    let slack = timescale as i64 / 1000 + 1;
+    let places = || movie.places().iter().map(|place| (place.offset, place.size as u64)).collect();
+    let apart = || apart(places(), file_len);
     let shown = Shown { delay_ns: 0, first: (track.codec_delay_ns.min(1_000_000_000) as i64 * timescale as i64 + 500_000_000) / 1_000_000_000, length_ns: None };
     let info = TrackInfo { handler: *b"soun", timescale, sample_entry, width: 0, height: 0, rotation: 0 };
-    Ok((Selection::of(Samples { list: samples, raw: false }, timescale, Kind::Sound(packets), shown, range, file_len)?, info))
+    Ok((Selection::of(Samples { list: samples, raw: false }, timescale, Kind::Sound(src, packets, slack), shown, range, file_len, &apart)?, info))
 }
 
 fn sound_entry(kind: &[u8; 4], channels: u16, rate: u32, configuration: &[u8]) -> Vec<u8> {
@@ -1651,7 +1687,7 @@ mod tests {
         let (source, _) = raw_sound("amr", 5000, &[1000], 0);
         let mut file = std::fs::read(&source).unwrap();
         let at = file.windows(4).rposition(|w| w == b"sowt").unwrap();
-        for (kind, raw) in [(b"sowt", true), (b"alaw", true), (b"samr", false), (b"ima4", false), (b"zzzz", false)] {
+        for (kind, raw) in [(b"sowt", true), (b"twos", true), (b"samr", false), (b"ima4", false), (b"zzzz", false)] {
             file[at..at + 4].copy_from_slice(kind);
             std::fs::write(&source, &file).unwrap();
             let movie = oc_mp4::open(&source).unwrap();
@@ -1660,9 +1696,7 @@ mod tests {
             let range = Range { start_ns: 20_000_000, end_ns: 80_000_000, cut: true };
             let work = Work { src: &source, progress: &|_| {}, cancelled: &|| false };
             let cut = audio_track(&work, &movie, range, file.len() as u64).map(|cut| cut.0.samples[0].at);
-            let refused = [EMPTY, Refused::Uncut][(kind == b"zzzz") as usize];
-            // 160 ms around packets of AMR are more than there is.
-            let expected = if matches!(kind, b"samr" | b"zzzz") { Err(refused) } else { Ok(0) };
+            let expected = if raw { Ok(0) } else { Err(Refused::Uncut) };
             assert_eq!(cut, expected, "{}", String::from_utf8_lossy(kind));
         }
         std::fs::remove_file(source).unwrap();
@@ -1671,7 +1705,7 @@ mod tests {
     #[test]
     fn frames_of_mp3_have_nothing_of_later_ones() {
         for source in ["mp3.mp4", "mp3-22050.mp4"] {
-            let source = format!("{}/tests/fixtures/{source}", env!("CARGO_MANIFEST_DIR"));
+            let source = format!("{}/tests/fixtures/sound/{source}", env!("CARGO_MANIFEST_DIR"));
             let file = std::fs::read(&source).unwrap();
             let movie = oc_mp4::open(&source).unwrap();
             let track = movie.audio_track().unwrap();
@@ -1714,6 +1748,184 @@ mod tests {
             assert!(most > 100, "{most}");
             std::fs::remove_file(out).unwrap();
         }
+    }
+
+    /// Files of 3 s with a loud tone, a quiet one from 1 s to 2 s, and a loud one.
+    fn sounds() -> Vec<String> {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sound");
+        let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path().to_str().unwrap().to_string());
+        let mut files: Vec<String> = files.collect();
+        files.sort();
+        assert_eq!(files.len(), 9);
+        files
+    }
+
+    /// Cuts the sound of a file as it is now, and looks for what may not be in the new
+    /// one. Returns whether packets were copied.
+    fn leaves_nothing(source: &str, file: &[u8], from_ms: i64, to_ms: i64) -> bool {
+        let out = format!("{source}.cut");
+        let Some(movie) = mp4(source) else { return false };
+        let range = Range { start_ns: from_ms * 1_000_000, end_ns: to_ms * 1_000_000, cut: true };
+        let work = Work { src: source, progress: &|_| {}, cancelled: &|| false };
+        let Ok((selection, info)) = audio_track(&work, &movie, range, file.len() as u64) else { return false };
+        let track = movie.audio_track().unwrap();
+        let shown = Shown::of(&movie, track).unwrap();
+        let ticks = |ms: i64| ((ms as i128 * 1_000_000 - shown.delay_ns as i128) * track.timescale as i128 / 1_000_000_000) as i64 + shown.first;
+        let (from, to) = (ticks(from_ms), ticks(to_ms));
+        let mut writer = Mp4Writer::new(File::create(&out).unwrap(), vec![info]).unwrap();
+        writer.present(0, selection.presented);
+        // Sizes were checked, so nothing can fail.
+        Copier::new(source, selection).unwrap().until(i64::MAX, &mut writer).unwrap();
+        writer.finish().unwrap();
+        let written = std::fs::read(&out).unwrap();
+        assert!(written.len() < file.len() + 70_000);
+        let new = oc_mp4::open(&out).map(|movie| samples_of(movie.audio_track().unwrap()).unwrap_or_else(|_| panic!()).list).unwrap();
+        // Pieces of packets that are outside, and of other tracks, unless they are
+        // inside as well.
+        const PIECE: usize = 8;
+        let all = samples_of(track).unwrap_or_else(|_| panic!()).list;
+        let data = |s: &Source| file.get(s.offset as usize..s.offset as usize + s.size as usize).unwrap_or_default();
+        let outside = |s: &Source| s.at + s.sample.duration as i64 * s.sample.count as i64 <= from.max(0) || s.at >= to;
+        let inside: std::collections::HashSet<&[u8]> = all.iter().filter(|s| !outside(s)).flat_map(|s| data(s).windows(PIECE)).collect();
+        let packets = new.iter().map(|s| &written[s.offset as usize..][..s.size as usize]);
+        let written: std::collections::HashSet<&[u8]> = packets.flat_map(|data| data.windows(PIECE)).collect();
+        std::fs::remove_file(&out).unwrap();
+        let others = movie.tracks.iter().filter(|other| !std::ptr::eq(*other, track));
+        let others = others.flat_map(|other| samples_of(other).map_or(Vec::new(), |samples| samples.list));
+        // What the encoder begins with may stay when the start is not cut.
+        let gone = all.iter().filter(|s| outside(s) && (from_ms > 0 || s.at >= to)).cloned().chain(others);
+        for source in gone {
+            for piece in data(&source).windows(PIECE) {
+                let varied = piece.iter().collect::<std::collections::HashSet<_>>().len() > 5;
+                assert!(!varied || inside.contains(piece) || !written.contains(piece), "{from_ms}..{to_ms}: packet at {} of {from}..{to}", source.at);
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn known_sound_is_cut_with_nothing_of_the_rest() {
+        for source in sounds() {
+            let file = std::fs::read(&source).unwrap();
+            let copy = std::env::temp_dir().join(format!("oc-known-{}.mp4", std::process::id()));
+            let copy = copy.to_str().unwrap();
+            std::fs::write(copy, &file).unwrap();
+            for (from, to) in [(1000, 2000), (333, 1777), (0, 1500), (1500, 2999), (1234, 2345)] {
+                assert!(leaves_nothing(copy, &file, from, to), "{source} {from}..{to}");
+            }
+            std::fs::remove_file(copy).unwrap();
+        }
+    }
+
+    #[test]
+    fn damaged_tables_do_not_bring_back_what_was_cut_away() {
+        let mut state = 11u64;
+        let mut random = move |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below.max(1)
+        };
+        let path = std::env::temp_dir().join(format!("oc-tables-{}.mp4", std::process::id()));
+        let path = path.to_str().unwrap();
+        let (raw, _) = raw_sound("tables", 60_000, &[1000], 0);
+        let mut copied = 0;
+        for source in sounds().iter().map(String::as_str).chain([GOPS, &raw]) {
+            let file = std::fs::read(source).unwrap();
+            let tables: Vec<usize> = [b"stts", b"stsz", b"stsc", b"stco", b"elst", b"mdhd", b"stsd"]
+                .iter()
+                .flat_map(|name| file.windows(4).enumerate().filter(|(_, w)| w == name).map(|(at, _)| at).collect::<Vec<_>>())
+                .collect();
+            for _ in 0..400 {
+                let mut bad = file.clone();
+                for _ in 0..1 + random(3) {
+                    let table = tables[random(tables.len())];
+                    let size = u32::from_be_bytes(file[table - 4..table].try_into().unwrap()) as usize;
+                    // A whole number, a small change of one, or any byte.
+                    let at = table + 12 + random((size - 16) / 4 + 1) * 4;
+                    let Some(word) = bad.get_mut(at..at + 4) else { continue };
+                    let old = u32::from_be_bytes(word[..].try_into().unwrap());
+                    let other = u32::from_be_bytes(file[(table + 12 + random((size - 16) / 4) * 4).min(file.len() - 4)..][..4].try_into().unwrap());
+                    let new = match random(5) {
+                        0 => 0,
+                        1 => old.wrapping_add(random(9) as u32).wrapping_sub(4),
+                        2 => other,
+                        3 => random(1 << 16) as u32,
+                        _ => old ^ 1 << random(32),
+                    };
+                    word.copy_from_slice(&new.to_be_bytes());
+                }
+                std::fs::write(path, &bad).unwrap();
+                let from = random(1500) as i64;
+                copied += leaves_nothing(path, &bad, from, from + 200 + random(1200) as i64) as usize;
+            }
+        }
+        std::fs::remove_file(raw).unwrap();
+        std::fs::remove_file(path).unwrap();
+        // Many still can be cut.
+        assert!(copied > 1000, "{copied}");
+    }
+
+    /// Frames of MP3 in a Matroska file, `laced` ones in each block.
+    fn laced(laced: usize) -> Vec<u8> {
+        let source = format!("{}/tests/fixtures/sound/mp3-22050.mp4", env!("CARGO_MANIFEST_DIR"));
+        let file = std::fs::read(&source).unwrap();
+        let movie = oc_mp4::open(&source).unwrap();
+        let frames: Vec<&[u8]> =
+            movie.audio_track().unwrap().sample_table().iter().map(|&(at, size)| &file[at as usize..][..size as usize]).collect();
+        fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
+            [id, &(data.len() as u32 | 0x1000_0000).to_be_bytes(), data].concat()
+        }
+        let track = [
+            element(&[0xD7], &[1]),
+            element(&[0x73, 0xC5], &[1]),
+            element(&[0x83], &[2]),
+            element(&[0x86], b"A_MPEG/L3"),
+            element(&[0xE1], &[element(&[0xB5], &22_050f32.to_be_bytes()), element(&[0x9F], &[1])].concat()),
+        ];
+        let mut clusters = Vec::new();
+        for (index, block) in frames.chunks(laced).enumerate() {
+            let time = (index * laced * 576 * 1000 + 11_025) / 22_050;
+            let mut data = vec![0x81, 0, 0, 0x80];
+            if laced > 1 {
+                // Sizes one after the other, but for the last.
+                data[3] |= 0x02;
+                data.push(block.len() as u8 - 1);
+                for frame in &block[..block.len() - 1] {
+                    data.extend(vec![255; frame.len() / 255]);
+                    data.push((frame.len() % 255) as u8);
+                }
+            }
+            data.extend(block.concat());
+            let cluster = [element(&[0xE7], &(time as u32).to_be_bytes()), element(&[0xA3], &data)].concat();
+            clusters.extend(element(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        }
+        let info = element(&[0x15, 0x49, 0xA9, 0x66], &element(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()));
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track.concat()));
+        let segment = [info, tracks, clusters].concat();
+        [element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"matroska")), element(&[0x18, 0x53, 0x80, 0x67], &segment)].concat()
+    }
+
+    #[test]
+    fn laced_packets_without_times_are_not_copied_at_a_cut() {
+        let path = std::env::temp_dir().join(format!("oc-laced-{}.mkv", std::process::id()));
+        let path = path.to_str().unwrap();
+        for (count, fits) in [(1, true), (4, false)] {
+            let file = laced(count);
+            std::fs::write(path, &file).unwrap();
+            let range = |cut| Range { start_ns: 500_000_000, end_ns: 1_500_000_000, cut };
+            let cut = matroska_audio(path, range(true), file.len() as u64);
+            if fits {
+                let samples = cut.unwrap().0.samples;
+                let last = samples.last().unwrap();
+                assert!(samples.len() > 30 && last.at + samples[0].at < 22_050);
+            } else {
+                assert_eq!(cut.err(), Some(Refused::Uncut));
+            }
+            // All of it can be copied, and any part can be coded again.
+            let whole = Range { start_ns: 0, end_ns: 10_000_000_000, cut: false };
+            assert_eq!(matroska_audio(path, whole, file.len() as u64).unwrap().0.samples.len(), 117);
+            assert_eq!(sound::can_code(path), Some(true));
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
