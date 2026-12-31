@@ -156,7 +156,7 @@ fn main() -> ExitCode {
             .enumerate()
             .filter(|(_, s)| s.track == tix)
         {
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             let units = match codec.split(sample.data, config.length_size) {
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
             };
             for unit in units {
                 feed!(unit);
-                if frames.len() >= limit {
+                if output.full() {
                     break;
                 }
             }

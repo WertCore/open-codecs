@@ -174,7 +174,7 @@ fn main() -> ExitCode {
         };
         for sample in movie.samples.iter().filter(|s| s.track == tix) {
             feed!(sample.data);
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
         }
