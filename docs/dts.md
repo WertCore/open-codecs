@@ -179,6 +179,8 @@ the public ones repeated:
 | High Resolution 5.1 (XBR) | 38 s | 0.10 | 0.20 |
 | 96/24 5.1 | 38 s | 0.15 | 0.32 |
 | Master Audio 7.1, 24 bit | 125 s | 1.07 | 1.66 |
+| Master Audio 7.1, 24 bit, 96 kHz | 32 s | 0.37 | 0.52 |
+| Master Audio 5.1, 16 bit, 192 kHz | 32 s | 0.60 | 0.90 |
 
 Our program reads the whole input first; its peak memory is the size of that and
 about 2 MB. FFmpeg takes 16 MB in all. There is no code for a certain processor:
