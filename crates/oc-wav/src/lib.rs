@@ -12,6 +12,10 @@ use std::fmt;
 const FORMAT_PCM: u16 = 1;
 const FORMAT_FLOAT: u16 = 3;
 const FORMAT_EXTENSIBLE: u16 = 0xfffe;
+/// What follows the format tag in the GUID of every standard sub-format.
+const SUBTYPE_TAIL: [u8; 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
 
 /// The sample encoding of a WAVE file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,10 +232,7 @@ fn parse_fmt(data: &[u8]) -> Result<Fmt> {
         // every standard sub-format.
         tag = u16_at(data, 24)?;
         let guid_tail = &data[26..40];
-        let expected_tail = [
-            0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-        ];
-        if guid_tail != expected_tail {
+        if guid_tail != SUBTYPE_TAIL {
             return err("unsupported WAVE_FORMAT_EXTENSIBLE sub-format");
         }
     }
@@ -301,6 +302,83 @@ fn decode_samples(data: &[u8], format: Format) -> Result<Vec<f32>> {
             }
         }
     }
+    Ok(out)
+}
+
+/// Appends integer samples of `bits` bits as WAVE files store them: little
+/// endian, in whole bytes, with the unused low bits zero.
+pub fn pack_pcm(samples: &[i32], bits: u32, out: &mut Vec<u8>) {
+    let bits = bits.clamp(1, 32);
+    let bytes = bits.div_ceil(8) as usize;
+    let shift = 8 * bytes as u32 - bits;
+    let start = out.len();
+    out.resize(start + samples.len() * bytes, 0);
+    let out = &mut out[start..];
+    match bytes {
+        // Bytes are unsigned.
+        1 => {
+            for (to, &s) in out.iter_mut().zip(samples) {
+                *to = (s << shift) as u8 ^ 0x80;
+            }
+        }
+        2 => pack::<2>(samples, shift, out),
+        3 => pack::<3>(samples, shift, out),
+        _ => pack::<4>(samples, shift, out),
+    }
+}
+
+fn pack<const BYTES: usize>(samples: &[i32], shift: u32, out: &mut [u8]) {
+    for (to, &s) in out.chunks_exact_mut(BYTES).zip(samples) {
+        to.copy_from_slice(&(s << shift).to_le_bytes()[..BYTES]);
+    }
+}
+
+/// The header of an integer PCM file: everything before the samples.
+///
+/// More than 16 bits or two channels, or a depth that is not a whole number of
+/// bytes, take `WAVE_FORMAT_EXTENSIBLE`. Only that has the `channel_mask`,
+/// which names the speakers.
+pub fn pcm_header(
+    channels: u16,
+    sample_rate: u32,
+    bits: u32,
+    channel_mask: u32,
+    data_len: u64,
+) -> Result<Vec<u8>> {
+    if channels == 0 || !(1..=32).contains(&bits) {
+        return err("WAVE files need channels, and samples of 1 to 32 bits");
+    }
+    let bytes = bits.div_ceil(8) as u16;
+    let extensible = bits > 16 || bits % 8 != 0 || channels > 2;
+    let fmt_len: u32 = if extensible { 40 } else { 16 };
+    let riff_len = data_len
+        .checked_add(4 + 8 + fmt_len as u64 + 8 + (data_len & 1))
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or_else(|| Error("the audio is too long for a WAVE file (4 GiB)".into()))?;
+    let block_align = channels
+        .checked_mul(bytes)
+        .ok_or_else(|| Error("too many channels for a WAVE file".into()))?;
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&fmt_len.to_le_bytes());
+    let tag = if extensible { FORMAT_EXTENSIBLE } else { FORMAT_PCM };
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&sample_rate.saturating_mul(block_align as u32).to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&(8 * bytes).to_le_bytes());
+    if extensible {
+        out.extend_from_slice(&22u16.to_le_bytes());
+        out.extend_from_slice(&(bits as u16).to_le_bytes());
+        out.extend_from_slice(&channel_mask.to_le_bytes());
+        out.extend_from_slice(&FORMAT_PCM.to_le_bytes());
+        out.extend_from_slice(&SUBTYPE_TAIL);
+    }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
     Ok(out)
 }
 
@@ -416,6 +494,35 @@ mod tests {
         bytes.extend_from_slice(&0xc000u16.to_le_bytes());
         let wav = Wav::parse(&bytes).unwrap();
         assert_eq!(wav.samples, vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn integer_files_keep_every_bit() {
+        for bits in [8u32, 16, 20, 24, 32] {
+            let top = 1i64 << (bits - 1);
+            let samples = [0, 1, -1, (top - 1) as i32, -top as i32, 77];
+            let mut data = Vec::new();
+            pack_pcm(&samples, bits, &mut data);
+            let mut file = pcm_header(2, 96000, bits, 3, data.len() as u64).unwrap();
+            file.extend_from_slice(&data);
+            assert_eq!(file.len() - 8, u32_at(&file, 4).unwrap() as usize);
+            let wav = Wav::parse(&file).unwrap();
+            assert_eq!((wav.channels, wav.sample_rate), (2, 96000));
+            assert_eq!(wav.format.bits() as u32, bits.div_ceil(8) * 8);
+            if bits <= 24 {
+                let want: Vec<f32> = samples.iter().map(|&s| s as f32 / top as f32).collect();
+                assert_eq!(wav.samples, want, "{bits} bits");
+            } else {
+                let want: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                assert_eq!(data, want);
+            }
+        }
+        // The largest file has a RIFF size that just fits 32 bits.
+        let most = u32::MAX as u64 - 60;
+        assert!(pcm_header(2, 48000, 24, 3, most - 1).is_ok());
+        for len in [most + 1, u32::MAX as u64, u64::MAX] {
+            assert!(pcm_header(2, 48000, 24, 3, len).is_err());
+        }
     }
 
     #[test]
