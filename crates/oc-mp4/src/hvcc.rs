@@ -183,6 +183,8 @@ pub struct SampleEntry {
     pub avc_c: Option<Vec<u8>>,
     /// Raw `av1C` configuration record payload of an `av01` entry.
     pub av1_c: Option<Vec<u8>>,
+    /// The magic cookie of an `alac` entry, without the version of its box.
+    pub alac_cookie: Option<Vec<u8>>,
     /// Raw `vpcC` configuration record payload of a `vp09` entry.
     pub vp9_c: Option<Vec<u8>>,
     pub colr: Option<String>,
@@ -199,19 +201,16 @@ pub struct SampleEntry {
     pub bits_per_sample: Option<u16>,
     /// The `esds` decoder-specific info, when the entry carries one.
     pub esds: Option<Vec<u8>>,
-    /// The magic cookie of an `alac` entry: its configuration, or the whole
-    /// `wave` atom that has it in a QuickTime file.
-    pub alac_cookie: Option<Vec<u8>>,
 }
 
 impl SampleEntry {
     pub fn parse(data: &[u8]) -> Result<SampleEntry> {
         let mut b = Buf::new(data);
         let entry_type = b.fourcc()?;
-        if entry_type == *b"alac" {
-            return SampleEntry::parse_alac(data);
-        }
         if entry_type == *b"mp4a" || entry_type == *b".mp3" || entry_type == *b"mp3 " {
+            return SampleEntry::parse_audio(entry_type, data);
+        }
+        if entry_type == *b"alac" {
             return SampleEntry::parse_audio(entry_type, data);
         }
         let mut entry = SampleEntry {
@@ -323,35 +322,8 @@ impl SampleEntry {
                 _ => {}
             }
         }
-        Ok(entry)
-    }
-
-    /// Parse an Apple Lossless entry.  QuickTime writes sound entries of
-    /// version 1 and 2, which have more fields before their children.  An ISO
-    /// file can say version 1 without having them, so the children decide.
-    ///
-    /// The rate and the sample size of the entry are not to be relied on: the
-    /// rate has 16 bits, and encoders write 16 for every sample size.
-    fn parse_alac(data: &[u8]) -> Result<SampleEntry> {
-        let mut entry = SampleEntry::parse_audio(*b"alac", data)?;
-        let version = u16::from_be_bytes([data[12], data[13]]);
-        let extra = match version {
-            1 => 16,
-            2 => 36,
-            _ => 0,
-        };
-        for skip in [extra, 0] {
-            for (typ, payload) in child_boxes(data.get(32 + skip..).unwrap_or_default()) {
-                match &typ {
-                    // Behind the version and flags of a full box.
-                    b"alac" => entry.alac_cookie = payload.get(4..).map(<[u8]>::to_vec),
-                    b"wave" => entry.alac_cookie = Some(payload.to_vec()),
-                    _ => {}
-                }
-            }
-            if entry.alac_cookie.is_some() {
-                break;
-            }
+        if fourcc == *b"alac" {
+            entry.alac_cookie = alac_cookie(data);
         }
         Ok(entry)
     }
@@ -384,6 +356,31 @@ impl SampleEntry {
         // Skip the FullBox version and flags, then walk from the top.
         descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x05)
     }
+}
+
+/// The configuration in an Apple Lossless entry. QuickTime writes entries of
+/// version 1 and 2, which have more fields before the children, and puts the
+/// configuration in a `wave` atom. An ISO file can say version 1 without having
+/// the fields, so look for the children in both places.
+///
+/// The entry's own rate and sample size are not to be relied on: the rate has
+/// 16 bits, and encoders write 16 for every sample size.
+fn alac_cookie(data: &[u8]) -> Option<Vec<u8>> {
+    let version = data.get(12..14)?;
+    let extra = match version {
+        [0, 1] => 16,
+        [0, 2] => 36,
+        _ => 0,
+    };
+    let config = |children: &[u8]| {
+        // Behind the version and flags of a full box.
+        let config = super::find_child(children, "alac").and_then(|payload| payload.get(4..));
+        config.map(<[u8]>::to_vec)
+    };
+    [extra, 0].into_iter().find_map(|skip| {
+        let children = data.get(32 + skip..)?;
+        config(children).or_else(|| config(super::find_child(children, "wave")?))
+    })
 }
 
 /// Find the payload of the first descriptor with `want` inside `data`.
@@ -507,26 +504,20 @@ mod audio_tests {
     /// An Apple Lossless entry of an iTunes file, and those QuickTime writes.
     #[test]
     fn finds_the_alac_cookie_in_every_version_of_the_entry() {
+        let atom = |name: &[u8; 4], body: &[u8]| {
+            [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat()
+        };
         let config = [0u8, 0, 16, 0, 0, 24, 40, 10, 14, 2, 0, 255];
-        let mut child = 24u32.to_be_bytes().to_vec();
-        child.extend_from_slice(b"alac\0\0\0\0");
-        child.extend_from_slice(&config);
-        let mut wave = 32u32.to_be_bytes().to_vec();
-        wave.extend_from_slice(b"wave");
-        wave.extend_from_slice(&child);
-        for (version, extra, children, want) in [
-            (0u8, 0, &child, &config[..]),
-            (1, 16, &wave, &child[..]),
-            (2, 36, &wave, &child[..]),
-            (1, 0, &child, &config[..]),
-        ] {
+        let child = atom(b"alac", &[&[0; 4], &config[..]].concat());
+        let wave = atom(b"wave", &[atom(b"frma", b"alac"), child.clone()].concat());
+        for (version, extra, children) in [(0u8, 0, &child), (1, 16, &wave), (2, 36, &wave), (1, 0, &child)] {
             let mut entry = audio_entry(&[]);
             entry[..4].copy_from_slice(b"alac");
             entry[13] = version;
             entry.extend(vec![0; extra]);
             entry.extend_from_slice(children);
             let entry = SampleEntry::parse(&entry).unwrap();
-            assert_eq!(entry.alac_cookie.as_deref(), Some(want), "version {version}");
+            assert_eq!(entry.alac_cookie.as_deref(), Some(&config[..]), "version {version}");
         }
     }
 

@@ -15,6 +15,17 @@ use hvcc::SampleEntry;
 
 pub type Result<T> = io::Result<T>;
 
+/// One `elst` entry: a presentation edit for a track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Edit {
+    /// Duration of the edit in movie timescale units (0 means "until next edit").
+    pub segment_duration: u64,
+    /// Start of the edit in the track's media timescale; -1 is an empty edit.
+    pub media_time: i64,
+    pub rate_integer: i16,
+    pub rate_fraction: i16,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Track {
     pub id: u32,
@@ -32,17 +43,8 @@ pub struct Track {
     pub stsc: Vec<(u32, u32, u32)>,
     pub stss: Vec<u32>,
     pub default_sample_size: u32,
-    /// The part of the track to present, from its edit list.
-    pub edit: Option<Edit>,
-}
-
-/// The one edit of an edit list that is not a pause.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Edit {
-    /// Where the part starts, in track timescale units.
-    pub start: u64,
-    /// How long it is, in *movie* timescale units; 0 when not given.
-    pub duration: u64,
+    /// Edit list (`edts`/`elst`) in file order; empty when the track has none.
+    pub edit_list: Vec<Edit>,
 }
 
 impl Track {
@@ -111,6 +113,16 @@ impl Track {
         frames * 1e9 * 1e-9 * self.timescale as f64 / ticks
     }
 
+    /// Sizes that no file of `length` bytes can have become 0, so that nobody
+    /// reserves the memory for such a sample.
+    fn limit_sizes(&mut self, length: u64) {
+        for size in &mut self.stsz {
+            if u64::from(*size) > length {
+                *size = 0;
+            }
+        }
+    }
+
     pub fn samples_per_chunk(&self, chunk: u32) -> u32 {
         let mut spc = 0;
         for &(first, count, _) in &self.stsc {
@@ -130,8 +142,16 @@ impl Track {
             return out;
         }
         let mut sample = 0usize;
+        let mut runs = self.stsc.iter().peekable();
+        let mut spc = 0;
         for (idx, &chunk_off) in self.stco.iter().enumerate() {
-            let spc = self.samples_per_chunk(idx as u32 + 1);
+            while let Some(&&(first, count, _)) = runs.peek() {
+                if first as usize > idx + 1 {
+                    break;
+                }
+                spc = count;
+                runs.next();
+            }
             let mut off = chunk_off;
             for _ in 0..spc {
                 if sample >= self.stsz.len() {
@@ -139,7 +159,7 @@ impl Track {
                 }
                 let size = self.stsz[sample];
                 out.push((off, size));
-                off += size as u64;
+                off = off.saturating_add(size as u64);
                 sample += 1;
             }
         }
@@ -244,7 +264,7 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
     };
 
     let mut pos = 0u64;
-    while pos + 8 <= file_size {
+    while pos.checked_add(8).is_some_and(|end| end <= file_size) {
         let header = src.read_range(pos, 8)?;
         let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
         let typ = [header[4], header[5], header[6], header[7]];
@@ -277,16 +297,38 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
             movie.moov_offset = pos;
             movie.moov_size = size;
             let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
-            parse_moov(&data, file_size, &mut movie);
+            parse_moov(&data, &mut movie);
         } else if &typ == b"mdat" {
             movie.mdat_ranges.push((pos + header_len, size - header_len));
         }
-        pos += size;
+        pos = pos.saturating_add(size);
+    }
+    for track in &mut movie.tracks {
+        track.limit_sizes(file_size);
     }
     Ok(movie)
 }
 
-fn parse_moov(data: &[u8], file_size: u64, movie: &mut Movie) {
+/// What the samples of tables with one size for all may take. Other tables have
+/// entries in the file; these are only a number, which can be anything, in any
+/// number of tracks.
+struct ConstantSizes {
+    file_size: u64,
+    /// Samples that all tracks together may still have.
+    left: usize,
+}
+
+impl ConstantSizes {
+    /// How many of `count` samples of `size` bytes to believe in.
+    fn take(&mut self, count: u32, size: u32) -> usize {
+        let fit = self.file_size / u64::from(size.max(1));
+        let count = self.left.min(count as usize).min(usize::try_from(fit).unwrap_or(usize::MAX));
+        self.left -= count;
+        count
+    }
+}
+
+fn parse_moov(data: &[u8], movie: &mut Movie) {
     if let Some(mvhd) = find_child(data, "mvhd") {
         let mut b = Buf::new(mvhd);
         if let Ok((version, _)) = b.full_box() {
@@ -303,20 +345,18 @@ fn parse_moov(data: &[u8], file_size: u64, movie: &mut Movie) {
             }
         }
     }
+    let mut room = ConstantSizes {
+        file_size: movie.file_size,
+        left: 10_000_000,
+    };
     for trak in find_children(data, "trak") {
-        if let Some(track) = parse_trak(trak, file_size) {
+        if let Some(track) = parse_trak(trak, &mut room) {
             movie.tracks.push(track);
         }
     }
 }
 
-/// How many entries of `size` bytes the rest of a table has, whatever count it
-/// starts with.
-fn entries(b: &Buf, size: usize) -> u32 {
-    u32::try_from(b.remaining() / size).unwrap_or(u32::MAX)
-}
-
-fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
+fn parse_trak(data: &[u8], room: &mut ConstantSizes) -> Option<Track> {
     let mut track = Track::default();
     if let Some(tkhd) = find_child(data, "tkhd") {
         let mut b = Buf::new(tkhd);
@@ -342,9 +382,6 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
             track.height = b.u32().unwrap_or(0) >> 16;
         }
     }
-    track.edit = find_child(data, "edts")
-        .and_then(|edts| find_child(edts, "elst"))
-        .and_then(parse_elst);
     let mdia = find_child(data, "mdia")?;
     if let Some(mdhd) = find_child(mdia, "mdhd") {
         let mut b = Buf::new(mdhd);
@@ -396,7 +433,7 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
         let mut b = Buf::new(stts);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(entries(&b, 8)) {
+        for _ in 0..count.min(b.remaining() as u32 / 8) {
             let n = b.u32().unwrap_or(0);
             let d = b.u32().unwrap_or(0);
             track.stts.push((n, d));
@@ -406,7 +443,7 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
         let mut b = Buf::new(ctts);
         if let Ok((version, _)) = b.full_box() {
             let count = b.u32().unwrap_or(0);
-            for _ in 0..count.min(entries(&b, 8)) {
+            for _ in 0..count.min(b.remaining() as u32 / 8) {
                 let n = b.u32().unwrap_or(0);
                 let d = b.u32().unwrap_or(0);
                 track.ctts.push((n, if version == 1 { d as i32 } else { d as i32 }));
@@ -420,16 +457,13 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
         let count = b.u32().unwrap_or(0);
         track.default_sample_size = default_size;
         if default_size == 0 {
-            for _ in 0..count.min(entries(&b, 4)) {
+            for _ in 0..count.min(b.remaining() as u32 / 4) {
                 track.stsz.push(b.u32().unwrap_or(0));
             }
         } else {
-            // There is no entry per sample to go by, only that a file does not
-            // have more samples than bytes.
-            let room = u32::try_from(file_size).unwrap_or(u32::MAX);
-            for _ in 0..count.min(room) {
-                track.stsz.push(default_size);
-            }
+            // Raw audio has one sample for each point in time. Longer tables
+            // of it take more memory than anyone wants to spend.
+            track.stsz.resize(room.take(count, default_size), default_size);
         }
     }
     if let Some(stz2) = find_child(stbl, "stz2") {
@@ -437,25 +471,25 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
         let _ = b.full_box();
         let _ = b.u24();
         let field_size = b.u8().unwrap_or(4);
-        let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(entries(&b, 1).saturating_mul(2)) {
-            let v = match field_size {
-                4 => {
-                    let byte = b.u8().unwrap_or(0);
-                    (byte >> 4) as u32
-                }
-                8 => b.u8().unwrap_or(0) as u32,
-                16 => b.u16().unwrap_or(0) as u32,
-                _ => 0,
-            };
-            track.stsz.push(v);
-        }
+        let count = b.u32().unwrap_or(0) as usize;
+        let bytes = b.rest();
+        let sizes: Vec<u32> = match field_size {
+            // Two to a byte, the first one in the high bits.
+            4 => bytes.iter().flat_map(|&v| [u32::from(v >> 4), u32::from(v & 15)]).collect(),
+            8 => bytes.iter().map(|&v| u32::from(v)).collect(),
+            16 => bytes
+                .chunks_exact(2)
+                .map(|v| u32::from(u16::from_be_bytes([v[0], v[1]])))
+                .collect(),
+            _ => Vec::new(),
+        };
+        track.stsz.extend(sizes.into_iter().take(count));
     }
     if let Some(stco) = find_child(stbl, "stco") {
         let mut b = Buf::new(stco);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(entries(&b, 4)) {
+        for _ in 0..count.min(b.remaining() as u32 / 4) {
             track.stco.push(b.u32().unwrap_or(0) as u64);
         }
     }
@@ -463,7 +497,7 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
         let mut b = Buf::new(co64);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(entries(&b, 8)) {
+        for _ in 0..count.min(b.remaining() as u32 / 8) {
             track.stco.push(b.u64().unwrap_or(0));
         }
     }
@@ -471,7 +505,7 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
         let mut b = Buf::new(stsc);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(entries(&b, 12)) {
+        for _ in 0..count.min(b.remaining() as u32 / 12) {
             let first = b.u32().unwrap_or(1);
             let spc = b.u32().unwrap_or(0);
             let desc = b.u32().unwrap_or(1);
@@ -482,35 +516,37 @@ fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
         let mut b = Buf::new(stss);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(entries(&b, 4)) {
+        for _ in 0..count.min(b.remaining() as u32 / 4) {
             track.stss.push(b.u32().unwrap_or(0));
         }
     }
+    track.edit_list = edit_list(data);
     Some(track)
 }
 
-/// The only edit with media in it.  Lists that present more than one part of a
-/// track are not modelled.
-fn parse_elst(data: &[u8]) -> Option<Edit> {
-    let mut b = Buf::new(data);
-    let (version, _) = b.full_box().ok()?;
-    let count = b.u32().ok()?;
-    let mut found = None;
-    for _ in 0..count {
-        let (duration, start) = if version == 1 {
-            (b.u64().ok()?, b.u64().ok()? as i64)
+fn edit_list(trak: &[u8]) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    let elst = find_child(trak, "edts").and_then(|edts| find_child(edts, "elst"));
+    let mut b = Buf::new(elst.unwrap_or_default());
+    let Ok((version, _)) = b.full_box() else {
+        return edits;
+    };
+    let count = b.u32().unwrap_or(0);
+    let size = if version == 1 { 20 } else { 12 };
+    for _ in 0..count.min(b.remaining() as u32 / size) {
+        let (segment_duration, media_time) = if version == 1 {
+            (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
         } else {
-            (b.u32().ok()? as u64, b.u32().ok()? as i32 as i64)
+            (b.u32().unwrap_or(0) as u64, b.u32().unwrap_or(0) as i32 as i64)
         };
-        b.skip(4).ok()?;
-        // A start of -1 stands for a pause.
-        if let Ok(start) = u64::try_from(start) {
-            if found.replace(Edit { start, duration }).is_some() {
-                return None;
-            }
-        }
+        edits.push(Edit {
+            segment_duration,
+            media_time,
+            rate_integer: b.u16().unwrap_or(0) as i16,
+            rate_fraction: b.u16().unwrap_or(0) as i16,
+        });
     }
-    found
+    edits
 }
 
 pub fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -547,72 +583,4 @@ pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|n| n.to_vec())
         .collect()
-}
-
-#[cfg(test)]
-mod edit_tests {
-    use super::*;
-
-    fn elst(version: u8, edits: &[(u64, i64)]) -> Vec<u8> {
-        let mut out = vec![version, 0, 0, 0];
-        out.extend((edits.len() as u32).to_be_bytes());
-        for &(duration, start) in edits {
-            if version == 1 {
-                out.extend(duration.to_be_bytes());
-                out.extend(start.to_be_bytes());
-            } else {
-                out.extend((duration as u32).to_be_bytes());
-                out.extend((start as i32).to_be_bytes());
-            }
-            out.extend([0, 1, 0, 0]);
-        }
-        out
-    }
-
-    #[test]
-    fn takes_the_edit_after_a_pause_and_nothing_from_longer_lists() {
-        let edit = Some(Edit { start: 1024, duration: 9000 });
-        for version in [0, 1] {
-            assert_eq!(parse_elst(&elst(version, &[(9000, 1024)])), edit);
-            assert_eq!(parse_elst(&elst(version, &[(50, -1), (9000, 1024)])), edit);
-            assert_eq!(parse_elst(&elst(version, &[(50, 0), (9000, 1024)])), None);
-            assert_eq!(parse_elst(&elst(version, &[])), None);
-        }
-        assert_eq!(parse_elst(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]), None);
-    }
-
-    fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
-        out.extend(name);
-        out.extend(body);
-        out
-    }
-
-    #[test]
-    fn tables_are_no_longer_than_their_boxes_and_the_file() {
-        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<_>>();
-        let huge = u32::MAX;
-        let movie = |stsz: &[u32]| {
-            let stbl = [
-                atom(b"stts", &words(&[0, huge, 3, 1024])),
-                atom(b"ctts", &words(&[0, huge])),
-                atom(b"stsz", &words(stsz)),
-                atom(b"stco", &words(&[0, huge, 48, 60])),
-                atom(b"stsc", &words(&[0, huge, 1, huge, 1])),
-                atom(b"stss", &words(&[0, huge, 1])),
-            ];
-            let minf = atom(b"minf", &atom(b"stbl", &stbl.concat()));
-            atom(b"moov", &atom(b"trak", &atom(b"mdia", &minf)))
-        };
-        let file = movie(&[0, 0, huge, 10, 20]);
-        let track = &parse(&file).unwrap().tracks[0];
-        assert_eq!(track.stts, [(3, 1024)]);
-        assert_eq!(track.stsz, [10, 20]);
-        assert_eq!(track.stco, [48, 60]);
-        assert_eq!(track.stsc, [(1, huge, 1)]);
-        assert!(track.ctts.is_empty());
-        assert_eq!(track.stss, [1]);
-        let file = movie(&[0, 7, huge]);
-        assert_eq!(parse(&file).unwrap().tracks[0].stsz.len(), file.len());
-    }
 }

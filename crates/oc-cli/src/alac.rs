@@ -143,11 +143,16 @@ fn presented(track: &oc_mp4::Track, movie_timescale: u32, rate: u32) -> (u64, Op
         return (0, None);
     }
     let held = rescale(track.sum_stts(), rate, scale);
-    let edit = track.edit.unwrap_or_default();
-    let skip = rescale(edit.start, rate, scale).min(held);
+    // A pause has no media. Lists with more than one other edit are not modelled.
+    let mut edits = track.edit_list.iter().filter(|edit| edit.media_time >= 0);
+    let edit = match (edits.next(), edits.next()) {
+        (Some(&edit), None) => edit,
+        _ => oc_mp4::Edit::default(),
+    };
+    let skip = rescale(edit.media_time as u64, rate, scale).min(held);
     let left = held - skip;
-    if edit.duration > 0 && movie > 0 {
-        let wanted = rescale(edit.duration, rate, movie);
+    if edit.segment_duration > 0 && movie > 0 {
+        let wanted = rescale(edit.segment_duration, rate, movie);
         if left.saturating_sub(wanted) >= rate.div_ceil(movie).max(1) {
             return (skip, Some(wanted));
         }
@@ -322,10 +327,16 @@ mod tests {
 
     #[test]
     fn edits_cut_only_what_they_can_tell_apart() {
+        let edit = |media_time, segment_duration| oc_mp4::Edit {
+            segment_duration,
+            media_time,
+            ..Default::default()
+        };
+        let pause = edit(-1, 100);
         let track = |scale: u32, start, duration| oc_mp4::Track {
             timescale: scale,
             stts: vec![(188, 4096 * scale / 48000)],
-            edit: Some(oc_mp4::Edit { start, duration }),
+            edit_list: vec![pause, edit(start, duration)],
             ..Default::default()
         };
         let check =
@@ -337,7 +348,7 @@ mod tests {
         assert_eq!(check(100, 0, 600), (100, Some(769948)));
         assert_eq!(check(1024, 5000, 48000), (1024, Some(5000)));
         assert_eq!(check(0, 770047, 48000), (0, Some(770047)));
-        assert_eq!(check(u64::MAX, 5000, 48000), (770048, Some(0)));
+        assert_eq!(check(i64::MAX, 5000, 48000), (770048, Some(0)));
         assert_eq!(check(0, u64::MAX, 1), (0, Some(770048)));
         // A track that does not count in samples does not know its last one.
         assert_eq!(presented(&track(48000, 0, 0), 600, 96000).1, None);
@@ -471,6 +482,7 @@ mod tests {
         };
         let packet = packet();
         let count = chunks.len() as u32 * spc;
+        let sizes = words(&vec![packet.len() as u32; count as usize]);
         let mut entry = [
             &[0; 6][..],
             &[0, 1],
@@ -484,7 +496,7 @@ mod tests {
         let stbl = [
             atom(b"stsd", &[words(&[0, 1]), atom(b"alac", &entry)].concat()),
             atom(b"stts", &words(&[0, 1, count, 2])),
-            atom(b"stsz", &words(&[0, packet.len() as u32, count])),
+            atom(b"stsz", &[words(&[0, 0, count]), sizes].concat()),
             atom(
                 b"stco",
                 &[words(&[0, chunks.len() as u32]), words(chunks)].concat(),
