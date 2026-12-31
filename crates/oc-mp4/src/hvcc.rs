@@ -208,6 +208,9 @@ impl SampleEntry {
         if entry_type == *b"mp4a" || entry_type == *b".mp3" || entry_type == *b"mp3 " {
             return SampleEntry::parse_audio(entry_type, data);
         }
+        if matches!(&entry_type, b"dtsc" | b"dtsh" | b"dtsl" | b"dtse") {
+            return SampleEntry::parse_audio(entry_type, data);
+        }
         let mut entry = SampleEntry {
             fourcc: entry_type,
             ..Default::default()
@@ -327,6 +330,13 @@ impl SampleEntry {
     /// True when this entry describes MPEG audio.
     pub fn is_mpeg_audio(&self) -> bool {
         matches!(&self.fourcc, b"mp4a" | b".mp3" | b"mp3 ")
+    }
+
+    /// True when this entry describes DTS: core, DTS-HD with a core, lossless
+    /// alone, or Express (TS 102 114 annex E). The `ddts` box repeats what the
+    /// frames say and is not needed.
+    pub fn is_dts(&self) -> bool {
+        matches!(&self.fourcc, b"dtsc" | b"dtsh" | b"dtsl" | b"dtse")
     }
 
     /// Sample rate in Hz, from the 16.16 fixed point entry field.
@@ -466,6 +476,17 @@ mod audio_tests {
         let entry = SampleEntry::parse(&audio_entry(&boxed)).unwrap();
         assert!(entry.esds.is_some());
         assert!(entry.esds.as_ref().unwrap().len() > 4);
+    }
+
+    #[test]
+    fn dts_entries_are_audio() {
+        for name in [b"dtsc", b"dtsh", b"dtsl", b"dtse"] {
+            let mut data = audio_entry(&[]);
+            data[..4].copy_from_slice(name);
+            let entry = SampleEntry::parse(&data).unwrap();
+            assert!(entry.is_dts() && !entry.is_mpeg_audio());
+            assert!(entry.channels.is_some() && entry.width == 0);
+        }
     }
 
     #[test]
