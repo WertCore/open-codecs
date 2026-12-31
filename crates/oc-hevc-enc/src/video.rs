@@ -25,6 +25,40 @@ use crate::kernels::{activity, difference, sad, transform_and_quantize, Pixel, Q
 use crate::{Error, Result};
 
 const CTB: usize = 32;
+
+/// What the parameter sets of a stream say about its blocks.
+#[derive(Clone, Debug)]
+pub(crate) struct Layout {
+    /// Side of the coding tree blocks: 16, 32 or 64.
+    pub ctb: usize,
+    /// Side of the smallest coding blocks, 8 or 16.
+    pub min_cb: usize,
+    /// Sides of the smallest and largest transform blocks.
+    pub min_tb: usize,
+    pub max_tb: usize,
+    /// How often the transform blocks of blocks with intra prediction can be
+    /// split, and whether those of others can.
+    pub intra_splits: u32,
+    pub inter_split: bool,
+    /// Sides of coding blocks that could be coded as samples.
+    pub pcm: Option<(usize, usize)>,
+    pub strong_smoothing: bool,
+    /// Coding blocks say whether they are coded without a transform and without
+    /// any loss, and all of them are.
+    pub lossless: bool,
+}
+
+const OWN_LAYOUT: Layout = Layout {
+    ctb: CTB,
+    min_cb: 16,
+    min_tb: 4,
+    max_tb: 32,
+    intra_splits: 1,
+    inter_split: false,
+    pcm: None,
+    strong_smoothing: false,
+    lossless: false,
+};
 /// Samples around a reference picture that vectors can point to.
 const PAD: usize = 80;
 
@@ -68,18 +102,76 @@ pub struct VideoEncoder {
     /// Of keyframes; the parameter sets have the one from the start.
     qp: i32,
     frames: usize,
-    planes: Planes,
+    engine: Engine,
+}
+
+/// Codes pictures to the data of their rows of blocks.
+pub(crate) struct Engine {
+    width: usize,
+    height: usize,
+    pub bit_depth: u32,
+    pub layout: Layout,
+    pub planes: Planes,
     info: Info,
     /// The vectors of the picture before, as a start for the search.
     previous: Vec<u64>,
 }
 
-enum Planes {
+impl Engine {
+    /// For pictures whose sides are multiples of the smallest coding block.
+    pub fn new(width: usize, height: usize, bit_depth: u32, layout: Layout, threads: usize) -> Result<Engine> {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let threads = if threads == 0 { cores } else { threads.min(16) };
+        let threads = threads.min(height.div_ceil(layout.ctb));
+        Ok(Engine {
+            planes: match bit_depth {
+                8 => Planes::Eight(Buffers::new(width, height, threads)),
+                10 => Planes::Ten(Buffers::new(width, height, threads)),
+                _ => return Err(Error::InvalidDepth),
+            },
+            info: Info::new(width, height, layout.ctb),
+            previous: vec![0; width / 8 * (height / 8)],
+            width,
+            height,
+            bit_depth,
+            layout,
+        })
+    }
+
+    /// Codes the picture that was loaded. One without `reference` is intra only.
+    pub fn code(&mut self, reference: bool, qp: i32) -> Vec<Vec<u8>> {
+        for progress in &self.info.progress {
+            progress.store(0, Relaxed);
+        }
+        let picture = Picture {
+            width: self.width,
+            height: self.height,
+            keyframe: !reference,
+            qp,
+            depth: self.bit_depth,
+            // The usual worth of a bit in absolute differences.
+            lambda: (0.57 * 2f32.powf((qp - 12) as f32 / 3.0)).sqrt() * (1 << (self.bit_depth - 8)) as f32,
+            layout: &self.layout,
+            previous: &self.previous,
+            info: &self.info,
+        };
+        let rows = match &mut self.planes {
+            Planes::Eight(planes) => code_picture(planes, &picture),
+            Planes::Ten(planes) => code_picture(planes, &picture),
+        };
+        for (to, from) in self.previous.iter_mut().zip(&self.info.cells) {
+            *to = from.load(Relaxed);
+        }
+        rows
+    }
+}
+
+pub(crate) enum Planes {
     Eight(Buffers<u8>),
     Ten(Buffers<u16>),
 }
 
-struct Buffers<T> {
+pub(crate) struct Buffers<T> {
     source: [Plane<T>; 3],
     current: [Plane<T>; 3],
     reference: [Plane<T>; 3],
@@ -118,10 +210,8 @@ impl<T: Pixel> Buffers<T> {
         }
     }
 
-    /// Takes a picture of `w` by `h` luma samples.
-    fn load(&mut self, yuv: &[T], w: usize, h: usize) {
-        let (luma, chroma) = yuv.split_at(w * h);
-        let (cb, cr) = chroma.split_at(w * h / 4);
+    /// Takes a picture of `w` by `h` luma samples, whose planes have no gaps.
+    pub fn load(&mut self, [luma, cb, cr]: [&[T]; 3], w: usize, h: usize) {
         for (plane, (from, w, h)) in
             self.source.iter_mut().zip([(luma, w, h), (cb, w / 2, h / 2), (cr, w / 2, h / 2)])
         {
@@ -136,7 +226,14 @@ impl<T: Pixel> Buffers<T> {
         }
     }
 
-    fn made(&self, w: usize, h: usize) -> Vec<T> {
+    /// [`Buffers::load`] for planes that follow each other.
+    fn load_all(&mut self, yuv: &[T], w: usize, h: usize) {
+        let (luma, chroma) = yuv.split_at(w * h);
+        let (cb, cr) = chroma.split_at(w * h / 4);
+        self.load([luma, cb, cr], w, h);
+    }
+
+    pub fn made(&self, w: usize, h: usize) -> Vec<T> {
         let mut out = Vec::with_capacity(w * h * 3 / 2);
         for (plane, (w, h)) in self.reference.iter().zip([(w, h), (w / 2, h / 2), (w / 2, h / 2)]) {
             for y in 0..h {
@@ -189,12 +286,16 @@ const INTER: u64 = 1 << 33;
 const SKIPPED: u64 = 1 << 34;
 /// The transform block has luma coefficients.
 const CODED: u64 = 1 << 35;
-/// The coding block has 32 and not 16 samples.
-const LARGE: u64 = 1 << 36;
 /// A transform block begins at the left or upper edge.
 const LEFT_EDGE: u64 = 1 << 37;
 const TOP_EDGE: u64 = 1 << 38;
 const MODE_SHIFT: u32 = 40;
+/// The logarithm of the side of the coding block, less three.
+const SIZE_SHIFT: u32 = 46;
+
+fn side(size: usize) -> u64 {
+    ((size.trailing_zeros() - 3) as u64) << SIZE_SHIFT
+}
 
 type Mv = [i16; 2];
 
@@ -225,8 +326,8 @@ struct Info {
 }
 
 impl Info {
-    fn new(width: usize, height: usize) -> Info {
-        let rows = height.div_ceil(CTB);
+    fn new(width: usize, height: usize, ctb: usize) -> Info {
+        let rows = height.div_ceil(ctb);
         let line_w = [width, width / 2, width / 2];
         Info {
             cells_w: width / 8,
@@ -309,19 +410,10 @@ impl VideoEncoder {
             return Err(Error::InvalidQp);
         }
         let (width, height) = (config.width.next_multiple_of(16), config.height.next_multiple_of(16));
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-        let threads = if config.threads == 0 { cores } else { config.threads.min(16) };
-        let threads = threads.min(height.div_ceil(CTB));
         Ok(VideoEncoder {
             qp: config.qp,
             frames: 0,
-            planes: match config.bit_depth {
-                8 => Planes::Eight(Buffers::new(width, height, threads)),
-                10 => Planes::Ten(Buffers::new(width, height, threads)),
-                _ => return Err(Error::InvalidDepth),
-            },
-            info: Info::new(width, height),
-            previous: vec![0; width / 8 * (height / 8)],
+            engine: Engine::new(width, height, config.bit_depth, OWN_LAYOUT, config.threads)?,
             width,
             height,
             config,
@@ -341,9 +433,9 @@ impl VideoEncoder {
     /// Codes the next picture, 4:2:0 with 8 bits: luma, Cb and Cr one after the
     /// other, without gaps.
     pub fn encode(&mut self, yuv: &[u8]) -> Result<EncodedFrame> {
-        match &mut self.planes {
+        match &mut self.engine.planes {
             Planes::Eight(planes) if yuv.len() >= self.config.width * self.config.height * 3 / 2 => {
-                planes.load(yuv, self.config.width, self.config.height)
+                planes.load_all(yuv, self.config.width, self.config.height)
             }
             Planes::Eight(_) => return Err(Error::InputTooShort),
             Planes::Ten(_) => return Err(Error::InvalidDepth),
@@ -353,9 +445,9 @@ impl VideoEncoder {
 
     /// The same for an encoder with 10 bits.
     pub fn encode_words(&mut self, yuv: &[u16]) -> Result<EncodedFrame> {
-        match &mut self.planes {
+        match &mut self.engine.planes {
             Planes::Ten(planes) if yuv.len() >= self.config.width * self.config.height * 3 / 2 => {
-                planes.load(yuv, self.config.width, self.config.height)
+                planes.load_all(yuv, self.config.width, self.config.height)
             }
             Planes::Ten(_) => return Err(Error::InputTooShort),
             Planes::Eight(_) => return Err(Error::InvalidDepth),
@@ -368,28 +460,8 @@ impl VideoEncoder {
         self.frames += 1;
         let keyframe = since_key == 0;
         let qp = self.qp + !keyframe as i32;
-        for progress in &self.info.progress {
-            progress.store(0, Relaxed);
-        }
-        let picture = Picture {
-            width: self.width,
-            height: self.height,
-            keyframe,
-            qp,
-            depth: self.config.bit_depth,
-            // The usual worth of a bit in absolute differences.
-            lambda: (0.57 * 2f32.powf((qp - 12) as f32 / 3.0)).sqrt() * (1 << (self.config.bit_depth - 8)) as f32,
-            previous: &self.previous,
-            info: &self.info,
-        };
-        let rows = match &mut self.planes {
-            Planes::Eight(planes) => code_picture(planes, &picture),
-            Planes::Ten(planes) => code_picture(planes, &picture),
-        };
+        let rows = self.engine.code(!keyframe, qp);
         let nal = slice_nal(keyframe, since_key as u32, qp - self.config.qp, &rows);
-        for (to, from) in self.previous.iter_mut().zip(&self.info.cells) {
-            *to = from.load(Relaxed);
-        }
         EncodedFrame { nal, keyframe }
     }
 
@@ -397,7 +469,7 @@ impl VideoEncoder {
     /// layout of the input.
     pub fn reconstruction(&self) -> Vec<u16> {
         let (w, h) = (self.config.width, self.config.height);
-        match &self.planes {
+        match &self.engine.planes {
             Planes::Eight(planes) => planes.made(w, h).into_iter().map(u16::from).collect(),
             Planes::Ten(planes) => planes.made(w, h),
         }
@@ -561,7 +633,7 @@ impl VideoEncoder {
     }
 }
 
-fn nal(kind: u8, mut w: BitWriter) -> Vec<u8> {
+pub(crate) fn nal(kind: u8, mut w: BitWriter) -> Vec<u8> {
     w.trailing();
     let mut out = vec![kind << 1, 1];
     out.extend_from_slice(&oc_bitstream::rbsp::rbsp_to_ebsp(&w.into_bytes()));
@@ -570,9 +642,6 @@ fn nal(kind: u8, mut w: BitWriter) -> Vec<u8> {
 
 /// One slice with the data of all rows.
 fn slice_nal(keyframe: bool, poc: u32, qp_delta: i32, rows: &[Vec<u8>]) -> Vec<u8> {
-    // Emulation prevention counts in the entry points. The data of a row ends
-    // with a byte that is not zero, so each can be escaped for itself.
-    let rows: Vec<Vec<u8>> = rows.iter().map(|row| oc_bitstream::rbsp::rbsp_to_ebsp(row)).collect();
     let mut w = BitWriter::new();
     w.flag(true); // first_slice_segment_in_pic_flag
     if keyframe {
@@ -587,6 +656,14 @@ fn slice_nal(keyframe: bool, poc: u32, qp_delta: i32, rows: &[Vec<u8>]) -> Vec<u
         w.ue(3); // five_minus_max_num_merge_cand: 2
     }
     w.se(qp_delta);
+    write_slice(if keyframe { 19 } else { 1 }, w, rows)
+}
+
+/// A slice whose header has come to the entry points.
+pub(crate) fn write_slice(kind: u8, mut w: BitWriter, rows: &[Vec<u8>]) -> Vec<u8> {
+    // Emulation prevention counts in the entry points. The data of a row ends
+    // with a byte that is not zero, so each can be escaped for itself.
+    let rows: Vec<Vec<u8>> = rows.iter().map(|row| oc_bitstream::rbsp::rbsp_to_ebsp(row)).collect();
     let entries = &rows[..rows.len() - 1];
     w.ue(entries.len() as u32); // num_entry_point_offsets
     if let Some(longest) = entries.iter().map(Vec::len).max() {
@@ -596,7 +673,7 @@ fn slice_nal(keyframe: bool, poc: u32, qp_delta: i32, rows: &[Vec<u8>]) -> Vec<u
             w.u(row.len() as u32 - 1, bits);
         }
     }
-    let mut out = nal(if keyframe { 19 } else { 1 }, w);
+    let mut out = nal(kind, w);
     out.extend(rows.into_iter().flatten());
     out
 }
@@ -605,13 +682,14 @@ fn slice_nal(keyframe: bool, poc: u32, qp_delta: i32, rows: &[Vec<u8>]) -> Vec<u
 fn code_picture<T: Pixel>(planes: &mut Buffers<T>, picture: &Picture) -> Vec<Vec<u8>> {
     let Buffers { source, current, reference, spaces } = planes;
     let shared = Shared { picture, source, reference };
-    let rows = picture.height.div_ceil(CTB);
+    let ctb = picture.layout.ctb;
+    let rows = picture.height.div_ceil(ctb);
     // The part of the picture that each row writes to.
     let strides = [0, 1, 2].map(|c| current[c].stride);
     let [y, u, v] = &mut *current;
-    let parts: Vec<_> = split_rows(y, CTB)
-        .zip(split_rows(u, CTB / 2))
-        .zip(split_rows(v, CTB / 2))
+    let parts: Vec<_> = split_rows(y, ctb)
+        .zip(split_rows(u, ctb / 2))
+        .zip(split_rows(v, ctb / 2))
         .map(|((y, u), v)| Mutex::new(Some([y, u, v])))
         .collect();
     let edges: Vec<_> = (1..rows).map(|_| Mutex::new([None, None])).collect();
@@ -677,6 +755,7 @@ struct Picture<'a> {
     qp: i32,
     depth: u32,
     lambda: f32,
+    layout: &'a Layout,
     previous: &'a [u64],
     info: &'a Info,
 }
@@ -729,12 +808,13 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         space: &'s mut Space<T>,
     ) -> Self {
         let models = init_contexts(if s.keyframe { 0 } else { 1 }, s.qp);
-        Row { s, row, top: row * CTB, part, strides, cabac: Cabac::new(models), space }
+        Row { s, row, top: row * s.layout.ctb, part, strides, cabac: Cabac::new(models), space }
     }
 
     fn code(&mut self) {
         let info = self.s.info;
-        let cols = self.s.width.div_ceil(CTB);
+        let ctb = self.s.layout.ctb;
+        let cols = self.s.width.div_ceil(ctb);
         for col in 0..cols {
             if self.row > 0 {
                 let needed = (col + 2).min(cols);
@@ -745,28 +825,29 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
                     }
                 }
             }
-            self.tree(col * CTB);
+            self.tree(col * ctb, self.top, ctb);
             let last = col + 1 == cols;
-            self.cabac.terminate(last && self.top + CTB >= self.s.height); // end_of_slice_segment_flag
+            self.cabac.terminate(last && self.top + ctb >= self.s.height); // end_of_slice_segment_flag
             if col == 1 {
                 *info.models[self.row].lock().unwrap() = Some(self.cabac.models);
             }
-            self.publish(col * CTB);
+            self.publish(col * ctb);
             info.advance(self.row, col + 1);
         }
-        if self.top + CTB < self.s.height {
+        if self.top + ctb < self.s.height {
             self.cabac.terminate(true); // end_of_subset_one_bit
         }
     }
 
     /// Hands the last line of a coding tree block to the row below.
     fn publish(&self, x: usize) {
-        if self.top + CTB >= self.s.height {
+        let ctb = self.s.layout.ctb;
+        if self.top + ctb >= self.s.height {
             return;
         }
         for c in 0..3 {
             let sub = (c > 0) as usize;
-            let (x, size) = (x >> sub, CTB >> sub);
+            let (x, size) = (x >> sub, ctb >> sub);
             let width = self.s.info.line_w[c];
             let line = &self.s.info.lines[c][self.row * width..][..width];
             let end = (x + size).min(width);
@@ -783,20 +864,22 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
             return false;
         }
         let (x, y) = (x as usize, y as usize);
-        let bottom = self.top + CTB;
+        let ctb = self.s.layout.ctb;
+        let bottom = self.top + ctb;
         if y >= bottom {
             return false;
         }
         if y < self.top {
-            return x / CTB <= cx / CTB + 1;
+            return x / ctb <= cx / ctb + 1;
         }
-        if x / CTB != cx / CTB {
+        if x / ctb != cx / ctb {
             return x < cx;
         }
         // In the order of the quadtree.
         let order = |x: usize, y: usize| {
-            let (x, y) = (x % CTB / 8, y % CTB / 8);
-            (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2
+            let (x, y) = (x % ctb / 8, y % ctb / 8);
+            let spread = |v: usize| v & 1 | (v & 2) << 1 | (v & 4) << 2;
+            spread(x) | spread(y) << 1
         };
         order(x, y) < order(cx, cy)
     }
@@ -806,27 +889,35 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         self.available(cx, cy, x, y).then(|| self.s.info.cell(x as usize, y as usize))
     }
 
-    fn tree(&mut self, x: usize) {
-        let y = self.top;
-        let fits = x + CTB <= self.s.width && y + CTB <= self.s.height;
-        let choice = if fits { self.choose_size(x, y) } else { None };
-        if fits {
-            let deeper = |cell: Option<u64>| cell.is_some_and(|cell| cell & LARGE == 0) as usize;
-            let left = deeper(self.neighbour(x, y, x as isize - 1, y as isize));
-            let above = deeper(self.neighbour(x, y, x as isize, y as isize - 1));
-            self.cabac.bin(SPLIT_CU + left + above, choice.is_none());
+    /// The part of the quadtree for `size` by `size` samples.
+    fn tree(&mut self, x: usize, y: usize, size: usize) {
+        let layout = self.s.layout;
+        let fits = x + size <= self.s.width && y + size <= self.s.height;
+        let mut choice = None;
+        if fits && size == 32 && layout.max_tb == 32 {
+            choice = self.choose_size(x, y);
         }
-        match choice {
-            Some(Choice::Inter(mv)) => self.inter_block(x, y, 32, mv),
-            Some(Choice::Intra) => self.intra_block(x, y, 32),
-            None => {
-                for (dx, dy) in [(0, 0), (16, 0), (0, 16), (16, 16)] {
-                    let (x, y) = (x + dx, y + dy);
-                    if x < self.s.width && y < self.s.height {
-                        self.small_block(x, y);
-                    }
+        let whole = fits && (size <= 16 || choice.is_some());
+        if fits && size > layout.min_cb {
+            let deeper = |cell: Option<u64>| cell.is_some_and(|cell| (cell >> SIZE_SHIFT & 3) < side(size) >> SIZE_SHIFT);
+            let left = deeper(self.neighbour(x, y, x as isize - 1, y as isize)) as usize;
+            let above = deeper(self.neighbour(x, y, x as isize, y as isize - 1)) as usize;
+            self.cabac.bin(SPLIT_CU + left + above, !whole);
+        }
+        if !whole {
+            let half = size / 2;
+            for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                if x + dx < self.s.width && y + dy < self.s.height {
+                    self.tree(x + dx, y + dy, half);
                 }
             }
+            return;
+        }
+        match (choice, size) {
+            (Some(Choice::Inter(mv)), _) => self.inter_block(x, y, 32, mv),
+            (Some(Choice::Intra), _) => self.intra_block(x, y, 32),
+            (None, 16) => self.small_block::<16>(x, y),
+            (None, _) => self.small_block::<8>(x, y),
         }
     }
 
@@ -854,18 +945,18 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         Some(Choice::Inter(mv))
     }
 
-    fn small_block(&mut self, x: usize, y: usize) {
+    fn small_block<const N: usize>(&mut self, x: usize, y: usize) {
         if self.s.keyframe {
-            self.intra_block(x, y, 16);
+            self.intra_block(x, y, N);
             return;
         }
-        let (mv, cost) = self.search::<16>(x, y);
+        let (mv, cost) = self.search::<N>(x, y);
         // Where the picture before does not help, as with what was hidden.
-        let texture = texture_of(&self.s.source[0], x, y) as f32;
-        if cost > texture * 0.7 + 200.0 * self.s.unit() as f32 && cost > self.intra_cost(x, y) {
-            self.intra_block(x, y, 16);
+        let texture = if N == 16 { texture_of(&self.s.source[0], x, y) as f32 } else { 0.0 };
+        if cost > texture * 0.7 + 200.0 * self.s.unit() as f32 && cost > self.intra_cost(x, y, N) {
+            self.intra_block(x, y, N);
         } else {
-            self.inter_block(x, y, 16, mv);
+            self.inter_block(x, y, N, mv);
         }
     }
 
@@ -968,7 +1059,8 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
             }
         }
         // Good enough to leave it at that.
-        if best.1 < (N * N) as f32 * 0.7 * self.s.unit() as f32 {
+        let good = if self.s.layout.lossless { 0.02 } else { 0.7 * self.s.unit() as f32 };
+        if best.1 < (N * N) as f32 * good {
             return best;
         }
         let before = unpack(self.s.previous[y / 8 * self.s.info.cells_w + x / 8]);
@@ -1053,8 +1145,9 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         let coded = any != [false; 3];
         let index = merge.iter().position(|&known| known == mv);
         let skip = !coded && index.is_some();
+        self.bypass_flag();
         self.cabac.bin(CU_SKIP + left + above, skip);
-        let mut cell = INTER | pack(mv) | if size == 32 { LARGE } else { 0 };
+        let mut cell = INTER | pack(mv) | side(size);
         if let (true, Some(index)) = (skip, index) {
             self.cabac.bin(MERGE_IDX, index != 0);
             cell |= SKIPPED;
@@ -1082,6 +1175,10 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         if !coded {
             return;
         }
+        let layout = self.s.layout;
+        if layout.inter_split && size <= layout.max_tb && size > layout.min_tb {
+            self.cabac.bin(SPLIT_TRANSFORM + 5 - log2 as usize, false);
+        }
         self.cabac.bin(CBF_CHROMA, any[1]);
         self.cabac.bin(CBF_CHROMA, any[2]);
         if any[1] || any[2] {
@@ -1091,6 +1188,13 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
             let sub = (c > 0) as usize;
             coefficients(&mut self.cabac, &self.space.levels[c], log2 - sub as u32, c, SCAN_DIAG);
             self.add_residual(c, x >> sub, y >> sub, size >> sub);
+        }
+    }
+
+    /// `cu_transquant_bypass_flag`, where the stream has it.
+    fn bypass_flag(&mut self) {
+        if self.s.layout.lossless {
+            self.cabac.bin(TRANSQUANT, true);
         }
     }
 
@@ -1207,7 +1311,7 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
     /// The best mode for luma, from the samples of the source around it.
     fn choose_mode(&mut self, x: usize, y: usize, n: usize) -> (u8, u32) {
         let line = self.around(0, x, y, n);
-        let filtered = smooth(&line, n);
+        let filtered = self.smooth(&line, n);
         let source = &self.s.source[0];
         let from = &source.data[source.at(x as isize, y as isize)..];
         let block = &mut self.space.block;
@@ -1216,6 +1320,7 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
             let line = if uses_smooth(mode, n) { &filtered } else { &line };
             predict_intra(line, n, mode, true, depth, block);
             let sad = match n {
+                8 => sad::<T, 8>(from, source.stride, block, n, u32::MAX),
                 16 => sad::<T, 16>(from, source.stride, block, n, u32::MAX),
                 _ => sad::<T, 32>(from, source.stride, block, n, u32::MAX),
             };
@@ -1248,12 +1353,26 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         best
     }
 
-    fn intra_cost(&mut self, x: usize, y: usize) -> f32 {
+    /// The samples around a luma block for the modes that take them smoothed.
+    fn smooth(&self, line: &[T; 129], n: usize) -> [T; 129] {
+        let at = |i: usize| line[i].wide() as i32;
+        let limit = 1 << (self.s.depth - 5);
+        let straight = |end: usize, middle: usize| (at(64) + at(end) - 2 * at(middle)).abs() < limit;
+        if n == 32 && self.s.layout.strong_smoothing && straight(0, 32) && straight(128, 96) {
+            // Straight lines between the corners.
+            let mix = |i: usize, end: usize| T::narrow(((at(64) * (64 - i as i32) + at(end) * i as i32 + 32) >> 6) as u16);
+            return std::array::from_fn(|k| if k <= 64 { mix(64 - k, 0) } else { mix(k - 64, 128) });
+        }
+        smooth(line, n)
+    }
+
+    fn intra_cost(&mut self, x: usize, y: usize, n: usize) -> f32 {
         // It takes more to code than motion does.
-        self.choose_mode(x, y, 16).1 as f32 * 1.1 + self.s.lambda * 12.0
+        self.choose_mode(x, y, n).1 as f32 * 1.1 + self.s.lambda * 12.0
     }
 
     fn intra_block(&mut self, x: usize, y: usize, size: usize) {
+        self.bypass_flag();
         if !self.s.keyframe {
             let [left, above] = [(1, 0), (0, 1)].map(|(dx, dy)| {
                 let cell = self.neighbour(x, y, x as isize - dx, y as isize - dy);
@@ -1262,8 +1381,12 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
             self.cabac.bin(CU_SKIP + left + above, false);
             self.cabac.bin(PRED_MODE, true);
         }
-        if size == 16 {
+        let layout = self.s.layout;
+        if size == layout.min_cb {
             self.cabac.bin(PART_MODE, true);
+        }
+        if layout.pcm.is_some_and(|(min, max)| (min..=max).contains(&size)) {
+            self.cabac.terminate(false); // pcm_flag
         }
         let (mode, cost) = self.choose_mode(x, y, size);
         // The most probable modes (8.4.2).
@@ -1296,12 +1419,15 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         }
         self.cabac.bin(INTRA_CHROMA_PRED, false); // like luma
 
-        let cell = INTRA | (mode as u64) << MODE_SHIFT | if size == 32 { LARGE } else { 0 };
+        let cell = INTRA | (mode as u64) << MODE_SHIFT | side(size);
         self.s.info.set(x, y, size, cell);
         // Smaller transforms follow edges, whose prediction is then closer.
-        let split = cost > (size * size) as u32 * 5 / 2 * self.s.unit();
+        let may_split = layout.intra_splits > 0 && size > layout.min_tb;
+        let split = may_split && size > 8 && cost > (size * size) as u32 * 5 / 2 * self.s.unit();
         let log2 = size.trailing_zeros();
-        self.cabac.bin(SPLIT_TRANSFORM + 5 - log2 as usize, split);
+        if may_split {
+            self.cabac.bin(SPLIT_TRANSFORM + 5 - log2 as usize, split);
+        }
         if !split {
             self.intra_unit(x, y, size, mode, 0);
             return;
@@ -1311,6 +1437,9 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         self.cabac.bin(CBF_CHROMA, true);
         self.cabac.bin(CBF_CHROMA, true);
         for i in 0..4 {
+            if layout.intra_splits > 1 && size / 2 > layout.min_tb {
+                self.cabac.bin(SPLIT_TRANSFORM + 6 - log2 as usize, false);
+            }
             self.intra_unit(x + i % 2 * size / 2, y + i / 2 * size / 2, size / 2, mode, 1);
         }
     }
@@ -1322,7 +1451,7 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
             let (x, y, n) = (x >> sub, y >> sub, size >> sub);
             let mut line = self.around(c, x, y, n);
             if c == 0 && uses_smooth(mode, n) {
-                line = smooth(&line, n);
+                line = self.smooth(&line, n);
             }
             let at = self.at(c, x, y);
             let block = &mut self.space.block;
@@ -1362,6 +1491,10 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         let from = &source.data[source.at(x as isize, y as isize)..];
         let made = &self.part[c][self.at(c, x, y)..];
         let Space { residual, levels, .. } = &mut *self.space;
+        if self.s.layout.lossless {
+            // Without a transform, the difference itself is coded.
+            return difference(from, source.stride, made, self.strides[c], n, &mut levels[c]) != 0;
+        }
         let sum = difference(from, source.stride, made, self.strides[c], n, residual);
         const SCALES: [u32; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
         let qp = self.s.scaled_qp(c) as u32;
@@ -1376,6 +1509,14 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         let (qp, depth) = (self.s.scaled_qp(c), self.s.depth);
         let log2 = n.trailing_zeros();
         let at = self.at(c, x, y);
+        if self.s.layout.lossless {
+            let source = &self.s.source[c];
+            let from = source.data[source.at(x as isize, y as isize)..].chunks(source.stride);
+            for (row, from) in self.part[c][at..].chunks_mut(self.strides[c]).zip(from).take(n) {
+                row[..n].copy_from_slice(&from[..n]);
+            }
+            return;
+        }
         let Space { levels, scaled, .. } = &mut *self.space;
         let (mut columns, mut rows) = (0, 0);
         for (y, row) in levels[c][..n * n].chunks_exact(n).enumerate() {
@@ -1745,9 +1886,12 @@ fn finish_row<'a, T: Pixel>(
     strides: [usize; 3],
     edges: &[Mutex<Edge<'a, T>>],
 ) {
-    let top = row * CTB;
-    let lines = CTB.min(picture.height - top);
-    for c in 0..3 {
+    let ctb = picture.layout.ctb;
+    let top = row * ctb;
+    let lines = ctb.min(picture.height - top);
+    // What is coded without loss is not filtered.
+    let filtered = if picture.layout.lossless { 0 } else { 3 };
+    for c in 0..filtered {
         let filter = Filter::new(picture, c, strides[c]);
         for y in (top..top + lines).step_by(8) {
             filter.vertical(part[c], y, y - top);
@@ -1788,11 +1932,14 @@ fn meet<'a, T: Pixel>(
     let mut edge = edge.lock().unwrap();
     edge[side] = Some([y, u, v]);
     let [Some(above), Some(below)] = &mut *edge else { return };
+    if picture.layout.lossless {
+        return;
+    }
     for c in 0..3 {
         let filter = Filter::new(picture, c, strides[c]);
         let half = TAIL * strides[c];
         let mut both = [&above[c][..half], &below[c][..half]].concat();
-        filter.horizontal(&mut both, row * CTB, TAIL);
+        filter.horizontal(&mut both, row * picture.layout.ctb, TAIL);
         above[c][..half].copy_from_slice(&both[..half]);
         below[c][..half].copy_from_slice(&both[half..]);
     }

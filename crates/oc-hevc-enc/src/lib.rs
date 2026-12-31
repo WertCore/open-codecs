@@ -18,8 +18,10 @@
 
 mod cabac;
 mod kernels;
+mod splice;
 mod video;
 
+pub use splice::{Place, Samples, SpliceEncoder};
 pub use video::{EncodedFrame, VideoConfig, VideoEncoder};
 
 use oc_bitstream::BitWriter;
@@ -75,7 +77,8 @@ pub enum Error {
     InvalidQp,
     /// Input buffer shorter than one 4:2:0 frame.
     InputTooShort,
-    /// Neither 8 nor 10 bits, or a picture with the other number of them.
+    /// Neither 8 nor 10 bits, or a picture with the other number of them, or a
+    /// stream with samples or tools that are not supported.
     InvalidDepth,
 }
 
