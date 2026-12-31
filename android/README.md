@@ -527,7 +527,7 @@ needs a new build and a pass on a device.
 | Check | Where | Command / result |
 |---|---|---|
 | Damaged photos and videos: memory and time | host | `cargo test --release --test limits` in `android/oc-heic-jni`, with a counting allocator. 10,000 files from each of 20 examples (GIF, PNG, BMP, JPEG, WebP, HEIC, AVIF, uncompressed HEIF, MP4, with grids, alpha, gain maps and motion photos): no panic, at most 648 MB and 0.4 s |
-| Gain maps, PQ and HLG | host | `cargo test -p oc-heif --test hdr`: the light of a test picture is within 6 % of what macOS makes of the same files. JPEG and AVIF were compared by hand |
+| Gain maps, PQ and HLG | host | `cargo test -p oc-heif --test hdr`: the light of a test picture is within 6 % of what macOS makes of the same files. A JPEG was compared by hand; AVIF was not compared |
 | Exported videos | host | tests in `src/export.rs`; FFmpeg decodes the files. 1080p takes 16 ms a frame on an Apple M2, 4K 100 ms; memory is 90 and 470 MB for any length |
 | `oc-heif` RGBA API + whole crate | host | `cargo test -p oc-heif` → passed |
 | JNI core decode, downscale, classify, v2 packing, image decode/encode, playback packing | host | `cargo test --manifest-path android/oc-heic-jni/Cargo.toml` → 20 passed |
