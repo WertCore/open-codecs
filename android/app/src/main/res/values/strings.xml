@@ -167,6 +167,11 @@
         <item quantity="one">%1$d item is not in the media library of this device. It will be deleted at once and cannot be recovered.</item>
         <item quantity="other">%1$d items are not in the media library of this device. They will be deleted at once and cannot be recovered.</item>
     </plurals>
+    <!-- %1$d items with %2$d files; at least one is a photo with its video. -->
+    <plurals name="delete_with_videos">
+        <item quantity="one">The photo and its video will be deleted (%2$d files).</item>
+        <item quantity="other">%1$d items will be deleted, with the videos of motion photos (%2$d files).</item>
+    </plurals>
     <plurals name="days_left">
         <item quantity="one">%1$d day</item>
         <item quantity="other">%1$d days</item>

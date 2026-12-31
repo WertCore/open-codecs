@@ -67,7 +67,7 @@ class MediaSaver(private val context: Context) {
     }
 
     private fun copyPart(uri: Uri, offset: Long, length: Long, out: OutputStream, change: (ByteArray, Int) -> Unit) {
-        val file = context.contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("cannot read the original")
+        val file = MediaAccess.openDescriptor(context, uri) ?: throw IOException("cannot read the original")
         ParcelFileDescriptor.AutoCloseInputStream(file).use { input ->
             input.channel.position(offset)
             // The start of a JPEG file with its XMP packet fits in here.

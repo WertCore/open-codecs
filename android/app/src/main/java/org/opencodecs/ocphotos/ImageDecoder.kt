@@ -102,14 +102,9 @@ object ImageDecoder {
      * selects a part of the file, as for the video in a motion photo.
      */
     fun openVideo(context: Context, uri: Uri, native: PlaybackNative, offset: Long = 0, length: Long = 0): Long {
-        val file = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
-        if (file != null) {
-            // Only a regular file can be read at any place, and has a size.
-            if (file.statSize >= 0) return native.openFd(file.detachFd(), offset, length)
-            file.close()
-        }
+        MediaAccess.openDescriptor(context, uri)?.let { return native.openFd(it.detachFd(), offset, length) }
         if (length > 0) throw HeicDecodeException("invalid", "Could not open the file")
-        return native.open(readBytes(context, uri))
+        return native.open(MediaAccess.openForCopy(context, uri).use { it.readBytes() })
     }
 
     private fun readBytes(context: Context, uri: Uri): ByteArray =

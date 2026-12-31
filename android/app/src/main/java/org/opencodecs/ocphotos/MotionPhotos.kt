@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
@@ -66,7 +65,7 @@ object MotionPhotos {
         val key = keyOf(item)
         known.get(key)?.let { return it.clip }
         val clip = try {
-            descriptor(context, item.uri)?.use { file ->
+            MediaAccess.openDescriptor(context, item.uri)?.use { file ->
                 MotionNative().find(file.fd)?.let { bytes ->
                     val fields = ByteBuffer.wrap(bytes)
                     MotionClip(item.uri, fields.long, fields.long, fields.long)
@@ -92,24 +91,17 @@ object MotionPhotos {
     }
 
     /**
-     * Whether the two files of [item] belong together: they do unless both have
-     * an identifier and these differ.  Not for the main thread.
+     * Whether the two files of [item] belong together, by the identifiers in
+     * them.  Not for the main thread.
      */
-    fun belongTogether(context: Context, item: PhotoItem): Boolean {
-        val video = item.liveVideo ?: return true
-        if (!HeicNative.libraryLoaded) return true
-        fun id(uri: Uri) = runCatching {
-            descriptor(context, uri)?.use { MotionNative().livePhotoId(it.fd) }
-        }.getOrNull()
-        val photoId = id(item.uri) ?: return true
-        return photoId == (id(video.uri) ?: return true)
-    }
-
-    /** A descriptor that can be read at any place, which a pipe cannot. */
-    private fun descriptor(context: Context, uri: Uri): ParcelFileDescriptor? {
-        val file = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
-        if (file.statSize >= 0) return file
-        file.close()
-        return null
+    fun match(context: Context, item: PhotoItem): LiveMatch {
+        val video = item.liveVideo ?: return LiveMatch.UNKNOWN
+        if (!HeicNative.libraryLoaded) return LiveMatch.UNKNOWN
+        fun id(uri: Uri) = try {
+            MediaAccess.openDescriptor(context, uri)?.use { MotionNative().livePhotoId(it.fd) }
+        } catch (_: Exception) {
+            null
+        }
+        return liveMatch(id(item.uri), id(video.uri))
     }
 }

@@ -37,6 +37,24 @@ class MediaAccessTest {
         assertFalse(open(File(shared.path + "-other", "a.jpg")))
     }
 
+    @Test
+    fun anOpenFileMustNotBeAPrivateOne() {
+        val shared = folder.newFolder("shared")
+        val data = folder.newFolder("data")
+        val secret = File(data, "settings.xml").apply { writeText("secret") }
+        val link = File(shared, "link.jpg")
+        Files.createSymbolicLink(link.toPath(), secret.toPath())
+        fun private(target: String) = MediaAccess.leadsInto(target, listOf(data))
+
+        assertFalse(private(File(shared, "photo.jpg").path))
+        assertFalse(private(data.path + "-other/a.jpg"))
+        assertTrue(private(secret.path))
+        assertTrue(private(secret.path + " (deleted)"))
+        assertTrue(private(link.path))
+        // Not a file at all.
+        assertTrue(private("pipe:[1234]"))
+    }
+
     private fun bytes(text: String) = text.toByteArray(Charsets.ISO_8859_1)
 
     @Test

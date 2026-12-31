@@ -2308,17 +2308,29 @@ class GalleryActivity : Activity() {
      * "Recently Deleted" finds them, after the system has asked.  Everything
      * else is gone at once, so for that the app asks itself.
      */
-    private fun confirmDeleteSelected() = withSelectedFiles { confirmDelete(it) }
+    private fun confirmDeleteSelected() = withSelectedFiles { files ->
+        if (files.hasMore) confirmWithVideos(files) { confirmDelete(files.uris) } else confirmDelete(files.uris)
+    }
+
+    /** Says how many files are deleted when that is more than what is selected. */
+    private fun confirmWithVideos(files: PhotoRepository.FileSet, action: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.delete_confirm_title))
+            .setMessage(resources.getQuantityString(R.plurals.delete_with_videos, files.items, files.items, files.uris.size))
+            .setPositiveButton(getString(R.string.delete)) { _, _ -> action() }
+            .setNegativeButton(getString(R.string.cancel), null)
+            .show()
+    }
 
     /** Runs [action] with all files of what is selected; Live Photos have two. */
-    private fun withSelectedFiles(action: (List<Uri>) -> Unit) {
+    private fun withSelectedFiles(action: (PhotoRepository.FileSet) -> Unit) {
         val keys = selectedUris.toSet()
         if (keys.isEmpty()) return
         val items = if (albumKind == AlbumKind.DELETED) trashedItems else allItems
         try {
             loadExecutor.execute {
-                val uris = repository.filesOf(items, keys)
-                runOnUiThread { if (!isDestroyed && selectedUris == keys) action(uris) }
+                val files = repository.filesOf(items, keys)
+                runOnUiThread { if (!isDestroyed && selectedUris == keys) action(files) }
             }
         } catch (_: RejectedExecutionException) {
             // Activity destroyed.
@@ -2349,8 +2361,8 @@ class GalleryActivity : Activity() {
     private fun trash(uris: List<Uri>) =
         requestFromSystem(uris) { MediaStore.createTrashRequest(contentResolver, it, true) }
 
-    private fun restoreSelected() = withSelectedFiles { uris ->
-        requestFromSystem(uris) { MediaStore.createTrashRequest(contentResolver, it, false) }
+    private fun restoreSelected() = withSelectedFiles { files ->
+        requestFromSystem(files.uris) { MediaStore.createTrashRequest(contentResolver, it, false) }
     }
 
     /** Shows the system's question; the selection stays until it is answered. */
