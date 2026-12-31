@@ -177,14 +177,13 @@ crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, D
 crates/oc-codecs codec registry: adapters implementing oc-media::Codec, and ALL
 crates/oc-mft Media Foundation decoder transform (oc_mft.dll)
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
-crates/oc-setup  installer for the codecs on Windows, and ocpackage, which builds it
 crates/oc-fuzz   what the fuzz examples of the codecs share
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
                  ocaudio (AAC/MP4/WAV to WAV/raw), ocheic (HEIC to PNG/PPM), ocmp3decode
 tests/           regression suite and clip generators (PowerShell)
-install.ps1 per-user install; registers every codec the registry reports
-uninstall.ps1    removes every registry key and file the install created
+installers/windows  installer for the codecs (oc-setup), ocpackage, which builds
+                 it, and install.ps1 and uninstall.ps1 for work on the codecs
 ```
 
 ## Speed of the AV1 decoder
@@ -282,7 +281,7 @@ crates/oc-media the contract: Frame, Plane, Config, Codec, Decoder
 crates/oc-codecs adapters implementing oc-media::Codec, and ALL
 crates/oc-mft Media Foundation transform: same registry, IMFTransform
 crates/oc-dshow DirectShow integration: walks oc_codecs::all()
-install.ps1 shell registration: walks `occodecs --json`
+installers/windows installs the codecs; its install.ps1 walks `occodecs --json`
 ```
 
 Dependencies point one way: shared crates, then codecs, then containers and
@@ -395,12 +394,12 @@ What to know:
 * A player still needs something that reads the file. Windows does MP4 and
   Matroska.
 * Windows on ARM is not supported yet.
-* `install.ps1` below is for work on the codecs. It registers the same
+* `installers\windows\install.ps1` below is for work on the codecs. It registers the same
   classes, so use one or the other.
 
 The registration of a choice is in the DLLs: `regsvr32 /n /i:hevc,av1
 oc_mft.dll` registers these codecs and removes the others.
-`crates/oc-setup/tests/players.rs` looks for the codecs as a player does and
+`installers/windows/tests/players.rs` looks for the codecs as a player does and
 compares the result with the choice. All this was tested in Wine, not yet on
 Windows itself.
 
@@ -429,10 +428,10 @@ Default apps** and in the Explorer *Open with* menu. It then runs
 and writes the DirectShow class ids.
 
 ```
-powershell -ExecutionPolicy Bypass -File install.ps1
-powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # also install the MF transform
-powershell -ExecutionPolicy Bypass -File install.ps1 -OpenDefaultApps   # jump to Settings
-powershell -ExecutionPolicy Bypass -File uninstall.ps1
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1 -MediaFoundation # also install the MF transform
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1 -OpenDefaultApps   # jump to Settings
+powershell -ExecutionPolicy Bypass -File installers\windows\uninstall.ps1
 ```
 
 One honest caveat: since Windows 10, a file's default handler lives in
@@ -487,7 +486,7 @@ Media Foundation enumerates video decoders from
 `HKCU` are not enumerated, so registration needs an administrator:
 
 ```
-powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # self-elevates
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1 -MediaFoundation # self-elevates
 regsvr32 /s "%ProgramFiles%\open-codecs\bin\oc_mft.dll" # or manually, elevated
 regsvr32 /s /u "%ProgramFiles%\open-codecs\bin\oc_mft.dll"
 ```

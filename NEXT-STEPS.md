@@ -55,7 +55,7 @@ branches where the change is invasive, and merge when the suite is green.
   `ocyuvdiff`, `ocannexb` (MP4 to Annex-B with our own demuxer), `ocslpatch`
   (splices scaling lists into an SPS or PPS) and `ocplay` (native Win32
   player, no FFmpeg, no Media Foundation).
-* install.ps1 / uninstall.ps1 — Windows registration driven by `occodecs --json`: per-user shell associations, Default apps entries and DirectShow keys, plus `-MediaFoundation` elevation for the `HKLM` transform registration.
+* installers/windows/install.ps1 / uninstall.ps1 — Windows registration driven by `occodecs --json`: per-user shell associations, Default apps entries and DirectShow keys, plus `-MediaFoundation` elevation for the `HKLM` transform registration.
 * `crates/oc-media` — platform-neutral decoder contract: `Frame`, `Plane`,
   `CodecInfo`, `Config`, `Codec` and `Decoder`, plus NV12/P010 conversion.
 * `crates/oc-codecs` — codec registry: adapters implementing `oc_media::Codec`
@@ -262,7 +262,7 @@ Remaining work:
   presentation timestamps would need timestamp plumbing through the
   oc-media codec interface.
 
-**Installer for the codecs. Done, to be tried on Windows.** `crates/oc-setup`
+**Installer for the codecs. Done, to be tried on Windows.** `installers/windows`
 is a single program that installs all codecs or a choice of them for 64-bit
 and 32-bit players, changes the choice and uninstalls; `ocpackage` builds it.
 See "Installing the codecs on Windows" in `docs/details.md`. Left to do: a

@@ -10,14 +10,15 @@ When the recorded state says the Media Foundation transform was registered
 (or -MediaFoundation is passed) the script asks for elevation, because those
 keys live under HKLM and must be removed with administrator rights.
 
-Run with: powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+Run with: powershell -ExecutionPolicy Bypass -File installers\windows\uninstall.ps1
 #>
 param(
 [switch]$MediaFoundation
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# The root of the repository, two folders up.
+$root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
 $installDir = Join-Path $env:LOCALAPPDATA 'open-codecs'
 $binDir = Join-Path $installDir 'bin'
 $dshowDll = Join-Path $binDir 'oc_dshow.dll'

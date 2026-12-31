@@ -26,8 +26,8 @@ default = ["package"]
 package = ["dep:oc-codecs", "dep:oc-media"]
 
 [dependencies]
-oc-codecs = { path = "../oc-codecs", optional = true }
-oc-media = { path = "../oc-media", optional = true }
+oc-codecs = { path = "../../crates/oc-codecs", optional = true }
+oc-media = { path = "../../crates/oc-media", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -47,8 +47,8 @@ windows = { version = "0.58", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-oc-dshow = { path = "../oc-dshow" }
-oc-mft = { path = "../oc-mft" }
+oc-dshow = { path = "../../crates/oc-dshow" }
+oc-mft = { path = "../../crates/oc-mft" }
 windows = { version = "0.58", features = [
     "Win32_Media_DirectShow",
     "Win32_Media_MediaFoundation",

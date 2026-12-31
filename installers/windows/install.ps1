@@ -23,8 +23,8 @@ UserChoice hash, so no installer may silently change what a double-click
 does. Pass -OpenDefaultApps to open the settings page where a codec can be
 selected as the default.
 
-Run with: powershell -ExecutionPolicy Bypass -File .\install.ps1
-          powershell -ExecutionPolicy Bypass -File .\install.ps1 -MediaFoundation
+Run with: powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1
+          powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1 -MediaFoundation
 #>
 param(
 [switch]$OpenDefaultApps,
@@ -33,7 +33,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# The root of the repository, two folders up.
+$root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
 $installDir = Join-Path $env:LOCALAPPDATA 'open-codecs'
 $binDir = Join-Path $installDir 'bin'
 $ocplay = Join-Path $binDir 'ocplay.exe'
