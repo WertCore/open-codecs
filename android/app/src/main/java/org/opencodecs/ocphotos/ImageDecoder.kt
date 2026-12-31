@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -18,6 +19,8 @@ data class DecodedResult(
     val hasAlpha: Boolean,
     val downscaled: Boolean,
     val formatLabel: String,
+    /** The bitmap has a gain map. */
+    val hdr: Boolean = false,
 )
 
 /**
@@ -133,7 +136,8 @@ object ImageDecoder {
     /**
      * Full-size decode capped so the longest edge is at most [maxDim].
      * Throws [HeicDecodeException] with a named kind, or
-     * [OutOfMemoryError] (callers map it to a named error state).
+     * [OutOfMemoryError] (callers map it to a named error state).  For an [hdr]
+     * screen, the bitmap of an HDR photo has its gain map.
      */
     fun decodeFull(
         context: Context,
@@ -141,6 +145,7 @@ object ImageDecoder {
         mimeHint: String?,
         native: HeicNative,
         maxDim: Int = HeicNative.DEFAULT_MAX_DIM,
+        hdr: Boolean = false,
     ): DecodedResult {
         if (!HeicNative.libraryLoaded) {
             throw HeicDecodeException(
@@ -150,7 +155,8 @@ object ImageDecoder {
         val mime = resolveMime(context, uri, mimeHint)
         val bytes = readBytes(context, uri)
         if (isHeif(bytes)) {
-            val photo = native.decodeDetailed(bytes, maxDim)
+            val photo = native.decodeDetailed(bytes, maxDim, hdr)
+            if (Build.VERSION.SDK_INT >= 34) photo.gainMap?.attachTo(photo.bitmap)
             return DecodedResult(
                 bitmap = photo.bitmap,
                 originalWidth = photo.originalWidth,
@@ -158,12 +164,16 @@ object ImageDecoder {
                 hasAlpha = photo.hasAlpha,
                 downscaled = photo.downscaled,
                 formatLabel = "HEIF",
+                hdr = photo.gainMap != null,
             )
         }
-        val image = ImageNative().decodeDetailed(bytes, maxDim)
+        val image = ImageNative().decodeDetailed(bytes, maxDim, hdr)
         val hadAlpha = image.hasAlpha
         val (decodedWidth, decodedHeight) = image.bitmap.width to image.bitmap.height
         val rotated = applyExifOrientation(bytes, image.bitmap)
+        if (Build.VERSION.SDK_INT >= 34) {
+            image.gainMap?.let { it.attachTo(rotated, applyExifOrientation(bytes, it.contents)) }
+        }
         // A 90/270 rotation transposes the shown size vs the decoded frame.
         val transposed = rotated.width != decodedWidth || rotated.height != decodedHeight
         return DecodedResult(
@@ -173,6 +183,7 @@ object ImageDecoder {
             hasAlpha = hadAlpha,
             downscaled = image.downscaled,
             formatLabel = sniffFormatLabel(bytes, mime),
+            hdr = image.gainMap != null,
         )
     }
 
@@ -315,7 +326,7 @@ object ImageDecoder {
             val exif = runCatching {
                 ExifInterface(ByteArrayInputStream(bytes)).getAttribute(ExifInterface.TAG_GPS_LATITUDE) != null
             }.getOrNull()
-            locationIn(bytes, android.os.Build.VERSION.SDK_INT, exif)
+            locationIn(bytes, Build.VERSION.SDK_INT, exif)
         }
     } catch (_: Exception) {
         null

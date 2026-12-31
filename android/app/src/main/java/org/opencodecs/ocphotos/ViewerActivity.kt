@@ -7,6 +7,7 @@ import android.app.WallpaperManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -1067,6 +1068,7 @@ class ViewerActivity : Activity() {
                 result = ImageDecoder.decodeFull(
                     applicationContext, item.uri, item.mime, native,
                     if (wantFull) HeicNative.DEFAULT_MAX_DIM else screenEdge,
+                    hdr = screenShowsHdr(this),
                 )
             } catch (e: HeicDecodeException) {
                 errorText = errorMessageFor(e)
@@ -1296,7 +1298,20 @@ class ViewerActivity : Activity() {
     private fun currentItem(): PhotoItem? = items.getOrNull(pager.currentItem)
     private fun currentBitmap(): Bitmap? = pageBitmaps[pager.currentItem]
 
+    /**
+     * The window shows HDR only with a photo that has it, as everything else would
+     * be dimmer next to it, and the battery would last less.
+     */
+    private fun updateColorMode() {
+        if (Build.VERSION.SDK_INT < 34) return
+        val hdr = !editOpen && videoEditor == null && pageInfos[pager.currentItem]?.hdr == true &&
+            currentBitmap()?.hasGainmap() == true
+        val mode = if (hdr) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+        if (window.colorMode != mode) window.colorMode = mode
+    }
+
     private fun updateChromeForCurrent() {
+        updateColorMode()
         val item = currentItem() ?: return
         dateView.text = if (item.dateMs > 0) fullDateLabelOf(item.dateMs) else ""
         val fav = repository.isFavorite(item.uri)
@@ -1402,6 +1417,7 @@ class ViewerActivity : Activity() {
         durationLabelOf(item.durationMs).takeIf { it.isNotEmpty() }?.let { facts.add(it) }
         if (item.sizeBytes > 0) facts.add(formatBytes(item.sizeBytes))
         facts.add(info?.formatLabel ?: item.formatLabel)
+        if (info?.hdr == true) facts.add(getString(R.string.info_hdr))
         if (MotionPhotos.isKnown(item) == true) facts.add(getString(R.string.motion_photo))
         if (soundUnsupported) facts.add(getString(R.string.sound_unsupported))
         lines.add("")
@@ -1489,6 +1505,7 @@ class ViewerActivity : Activity() {
         editZoom?.setPhoto(base)
         editCropOverlay?.setImageSize(base.width, base.height)
         syncEditTopBar()
+        updateColorMode()
         // The opaque editor covers the viewer chrome; keep the pager from
         // drawing or receiving touches while editing.
         pager.visibility = View.INVISIBLE
@@ -2437,6 +2454,7 @@ class ViewerActivity : Activity() {
         editAspectRow = null
         editAspectChips.clear()
         pager.visibility = View.VISIBLE
+        updateColorMode()
         topBar.visibility = if (chromeVisible) View.VISIBLE else View.GONE
         bottomChrome.visibility = if (chromeVisible) View.VISIBLE else View.GONE
     }

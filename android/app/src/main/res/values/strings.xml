@@ -99,6 +99,7 @@
     <!-- Info sheet -->
     <string name="info_description">Image information</string>
     <string name="info_folder">Folder: %1$s</string>
+    <string name="info_hdr">HDR</string>
     <string name="info_megapixels">%1$.1f MP</string>
     <string name="bytes_unit">%1$d B</string>
     <string name="kib_unit">%1$.1f KiB</string>
