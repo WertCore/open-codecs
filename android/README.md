@@ -45,10 +45,11 @@ plumbing.)
   thumbnails, month section headers, **pinch to change column
   density** (2–6). At the top of Library the bottom bar is an iOS 26-style
   floating blurred glass capsule with Library / Collections tabs and a
-  separate circular frosted search button; once the grid starts scrolling
-  it crossfades into a separate circular Library button plus a
-  Years / Months / All capsule, and tapping the Library button expands the
-  tabs again. The top header has
+  separate circular frosted search button; any scroll in either direction
+  crossfades it into a separate circular Library button plus a
+  Years / Months / All capsule (even when scrolled back to the top), and
+  tapping the Library button brings the tabs back until the next scroll.
+  The top header has
   a real blurred backdrop (both Library and Collections) with the large
   title, frosted menu circle and Select capsule, while the grid scrolls
   beneath it. Empty state with the photo-access rationale and grant

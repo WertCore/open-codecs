@@ -69,10 +69,6 @@ class GalleryActivity : Activity() {
     private lateinit var compactRow: LinearLayout
     /** Currently shown bottom-bar state; false = Library / Collections tabs. */
     private var bottomCompact = false
-    /** True while the Library grid is at its very top (tabs visible). */
-    private var listAtTop = true
-    /** Set when the compact Library icon expands the tab bar until next drag. */
-    private var tabsExpandedByUser = false
     private val blurRefresh = Runnable {
         if (::blurView.isInitialized) blurView.markDirty()
         if (::tabBlurView.isInitialized) tabBlurView.markDirty()
@@ -163,6 +159,12 @@ class GalleryActivity : Activity() {
     private var multiTouchActive = false
     /** True when the current gesture began inside the photo grid. */
     private var pinchAllowed = false
+    /** Touch position/drag tracking so a pull at the top still collapses the bar. */
+    private var bottomTouchDownY = 0f
+    private var bottomTouchTracking = false
+    private val bottomTouchSlop by lazy {
+        android.view.ViewConfiguration.get(this).scaledTouchSlop
+    }
     private val gridRect = android.graphics.Rect()
     private val selectedUris = LinkedHashSet<String>()
 
@@ -207,14 +209,27 @@ class GalleryActivity : Activity() {
                 if (::listView.isInitialized && listView.getGlobalVisibleRect(gridRect)) {
                     pinchAllowed = gridRect.contains(ev.rawX.toInt(), ev.rawY.toInt())
                 }
+                bottomTouchDownY = ev.rawY
+                bottomTouchTracking = pinchAllowed
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 multiTouchActive = true
+                bottomTouchTracking = false
                 // Cancel any pending long press before the second finger
                 // reaches the grid; a slow pinch must never select a photo.
                 if (::listView.isInitialized) listView.cancelLongPress()
             }
+            MotionEvent.ACTION_MOVE -> {
+                if (bottomTouchTracking && ev.pointerCount == 1 &&
+                    kotlin.math.abs(ev.rawY - bottomTouchDownY) > bottomTouchSlop) {
+                    bottomTouchTracking = false
+                    // Any grid drag (up or down, even an overscroll pull at the
+                    // very top) collapses the tabs to the segment capsule.
+                    setBottomCompact(true)
+                }
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                bottomTouchTracking = false
                 if (ev.actionMasked == MotionEvent.ACTION_CANCEL || ev.pointerCount <= 1) {
                     multiTouchActive = false
                     pinchAllowed = false
@@ -503,8 +518,10 @@ class GalleryActivity : Activity() {
         contentHost.addView(headerWrapper)
         listView.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
             override fun onScrollStateChanged(view: android.widget.AbsListView?, scrollState: Int) {
+                // Any drag, in either direction or even at the top, collapses
+                // the tab capsule to the compact segment bar once.
                 if (scrollState == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
-                    tabsExpandedByUser = false
+                    setBottomCompact(true)
                 }
                 blurRefresh.run()
             }
@@ -515,7 +532,8 @@ class GalleryActivity : Activity() {
                 visibleItemCount: Int,
                 totalItemCount: Int,
             ) {
-                syncListTopState()
+                // onScroll also fires on initial data layout, so collapsing
+                // is driven only by real drags (SCROLL_STATE_TOUCH_SCROLL).
                 blurRefresh.run()
             }
         })
@@ -633,8 +651,9 @@ class GalleryActivity : Activity() {
             })
             Ui.pressFeedback(this)
             setOnClickListener {
-                tabsExpandedByUser = true
-                updateBottomBar()
+                // Expand to the Library / Collections capsule; the next
+                // scroll in either direction collapses it again.
+                setBottomCompact(false)
             }
         }
         val compactLibHost = FrameLayout(this).apply {
@@ -948,8 +967,6 @@ class GalleryActivity : Activity() {
             searchQuery = ""
         }
         tab = newTab
-        listAtTop = true
-        tabsExpandedByUser = false
         if (tab == Tab.COLLECTIONS) exitSelectionQuiet()
         // iOS crossfades between the Library and Collections screens.
         listView.animate().alpha(0f).setDuration(90).withEndAction {
@@ -1261,35 +1278,25 @@ class GalleryActivity : Activity() {
             mainHandler.removeCallbacks(blurRefresh)
             mainHandler.post(blurRefresh)
         }
-        if (::listView.isInitialized) listView.post { syncListTopState() }
     }
 
-    /** Tracks whether the grid is at its top to morph the bottom capsule. */
-    private fun syncListTopState() {
-        if (!::listView.isInitialized) return
-        val first = listView.firstVisiblePosition
-        val childTop = listView.getChildAt(0)?.top ?: listView.paddingTop
-        val atTop = first <= 0 && childTop >= listView.paddingTop - dp(2)
-        if (atTop) tabsExpandedByUser = false
-        if (listAtTop != atTop) {
-            listAtTop = atTop
-            updateBottomBar()
-        }
-    }
+    /** Compact segment bar is only meaningful on the plain Library grid. */
+    private fun canCompactBottomBar(): Boolean =
+        tab == Tab.LIBRARY && albumKind == null && !selectionMode
 
     /**
-     * iPhone Photos bottom-bar morph: full Library / Collections tabs at
-     * the top of Library, collapsing to a separate circular Library button
-     * plus the Years / Months / All capsule while the grid is scrolled.
+     * iPhone Photos bottom-bar morph: full Library / Collections tabs by
+     * default, collapsing on any scroll to a separate circular Library
+     * button plus the Years / Months / All capsule. Tapping the Library
+     * button expands the tabs again until the next scroll.
      */
-    private fun updateBottomBar() {
+    private fun setBottomCompact(compact: Boolean) {
         if (!::fullGroup.isInitialized || !::compactRow.isInitialized) return
-        val compact = tab == Tab.LIBRARY && albumKind == null && !selectionMode &&
-            !listAtTop && !tabsExpandedByUser
-        if (compact == bottomCompact) return
-        bottomCompact = compact
-        val incoming: View = if (compact) compactRow else fullGroup
-        val outgoing: View = if (compact) fullGroup else compactRow
+        val target = compact && canCompactBottomBar()
+        if (target == bottomCompact) return
+        bottomCompact = target
+        val incoming: View = if (target) compactRow else fullGroup
+        val outgoing: View = if (target) fullGroup else compactRow
         outgoing.animate().cancel()
         incoming.animate().cancel()
         // Crossfade with a slight lift/scale so state changes feel continuous.
@@ -1299,7 +1306,7 @@ class GalleryActivity : Activity() {
             .setDuration(130L)
             .setInterpolator(Ui.ease())
             .withEndAction {
-                if (bottomCompact == compact) {
+                if (bottomCompact == target) {
                     outgoing.visibility = View.INVISIBLE
                     outgoing.alpha = 1f
                     outgoing.scaleX = 1f
@@ -1318,6 +1325,11 @@ class GalleryActivity : Activity() {
             .setDuration(240L)
             .setInterpolator(Ui.spring())
             .start()
+    }
+
+    /** Keeps non-Library screens (Collections, albums, selection) expanded. */
+    private fun updateBottomBar() {
+        if (!canCompactBottomBar()) setBottomCompact(false)
     }
 
     /** Search text changes debounce; plain rebuilds (segment taps) are immediate. */
