@@ -530,6 +530,9 @@ class GalleryActivity : Activity() {
             minimumWidth = dp(34)
             minimumHeight = dp(34)
             setPadding(dp(7), 0, dp(7), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8) }
             background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 17f)
             addView(GlyphView(this@GalleryActivity, glyph).apply {
                 color = accentColor
