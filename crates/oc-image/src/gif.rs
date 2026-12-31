@@ -200,13 +200,18 @@ fn lzw_decode(data: &[u8], min_code: usize, expected: usize) -> Result<Vec<u8>> 
         let mut stack: Vec<u8> = Vec::new();
         let mut cur = code;
         if cur >= next {
-            let Some(p) = prev else {
+            // Only the entry that this very code makes can be named before it is
+            // there; any other would lead to itself.
+            let (Some(p), true) = (prev, cur == next && next < 4096) else {
                 return Err("gif: bad LZW code".into());
             };
             stack.push(first[p]);
             cur = p;
         }
         while cur >= clear {
+            if stack.len() > 4096 {
+                return Err("gif: bad LZW table".into());
+            }
             stack.push(suffix[cur]);
             cur = prefix[cur] as usize;
         }
@@ -267,6 +272,26 @@ mod tests {
         // Data that ends early leaves the rest of the canvas as it is.
         let image = decode(&file(4, 2, &[1, 1, 5])).unwrap();
         assert_eq!((image.pixel(1, 0), image.pixel(2, 0)), ([2, 2, 2, 255], [0; 4]));
+    }
+
+    #[test]
+    fn codes_that_do_not_exist_are_refused() {
+        // 6 is the first entry of the table, and is not there before two codes.
+        assert!(decode(&file(4, 2, &[6, 5])).is_err());
+        // Without clear codes: 4 (clear), 1, then 7 while the table ends at 6.
+        let raw = |codes: &[(u32, u32)]| {
+            let mut out = file(8, 8, &[]);
+            out.truncate(out.len() - 3);
+            let bits: Vec<bool> =
+                codes.iter().flat_map(|&(code, len)| (0..len).map(move |b| code >> b & 1 == 1)).collect();
+            let data: Vec<u8> = bits.chunks(8).map(|b| b.iter().rev().fold(0, |v, &bit| v << 1 | bit as u8)).collect();
+            out.push(data.len() as u8);
+            out.extend(data);
+            out.extend([0, 0x3b]);
+            out
+        };
+        assert!(decode(&raw(&[(4, 3), (1, 3), (6, 3), (5, 3)])).is_ok());
+        assert!(decode(&raw(&[(4, 3), (1, 3), (7, 3), (7, 3), (7, 4)])).is_err());
     }
 
     #[test]

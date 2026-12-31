@@ -495,7 +495,9 @@ fn read_frame(segment: &[u8], progressive: bool, max_dim: usize, max_pixels: usi
         return Err(format!("jpeg: unsupported precision {precision}").into());
     }
     let (width, height) = frame_size(segment)?;
-    if width * height > max_pixels.min(oc_media::MAX_PICTURE_PIXELS) {
+    // All coefficients of a progressive picture are kept, which takes much more.
+    let most = oc_media::MAX_PICTURE_PIXELS / if progressive { 2 } else { 1 };
+    if width * height > max_pixels.min(most) {
         return Err("jpeg: picture is too large".into());
     }
     let count = segment[5] as usize;

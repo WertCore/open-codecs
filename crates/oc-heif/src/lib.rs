@@ -462,7 +462,7 @@ fn decode_sequence_sample(
                 icc: entry.icc.clone(),
                 ..Default::default()
             };
-            let (picture, vui) = decode_hevc_payload(sample, hvcc, &props)?;
+            let (picture, vui) = decode_hevc_payload(sample, hvcc, &props, usize::MAX)?;
             let mut image = picture_to_image(picture, &hevc_color(&props.color, vui.as_ref()))?;
             if let Some(profile) = &entry.icc {
                 icc::convert_rgb(&mut image.rgb, profile)?;
@@ -470,7 +470,7 @@ fn decode_sequence_sample(
             Ok(image)
         }
         sequence::EntryKind::Av1 { av1c } => {
-            let mut image = av1::decode_image(sample, Some(av1c), &entry.color)?;
+            let mut image = av1::decode_image(sample, Some(av1c), &entry.color, usize::MAX)?;
             if let Some(profile) = &entry.icc {
                 icc::convert_rgb(&mut image.rgb, profile)?;
             }
@@ -1161,7 +1161,7 @@ impl<'a> File<'a> {
             let map = self.item(map)?;
             let own = self.item_props(map.id);
             let image = if payload.get(5).is_some_and(|flags| flags & 0x80 != 0) {
-                self.decode_coded_item_inner(map, 0, true, false)?
+                self.decode_coded_item_inner(map, 0, true, None)?
             } else {
                 self.decode_grey(map, &own)?
             };
@@ -1185,7 +1185,7 @@ impl<'a> File<'a> {
 
     /// An item of which only the luma counts, as it is.
     fn decode_grey(&self, item: &Item, props: &ItemProps) -> Result<Image> {
-        let (width, height, luma) = self.decode_alpha_item(item, props, 0)?;
+        let (width, height, luma) = self.decode_alpha_item(item, props, None)?;
         let rgb = luma.iter().flat_map(|&v| [v; 3]).collect();
         Ok(Image { width, height, rgb, alpha: None, gain: None })
     }
@@ -1261,26 +1261,28 @@ impl<'a> File<'a> {
     /// Decodes one coded or derived image item (not the display
     /// transforms, which belong to the primary item).
     fn decode_coded_item(&self, item: &Item, depth: usize) -> Result<Image> {
-        self.decode_coded_item_inner(item, depth, false, false)
+        self.decode_coded_item_inner(item, depth, false, None)
     }
 
+    /// A tile of a grid must not have more pixels than `tile` says.
     fn decode_coded_item_inner(
         &self,
         item: &Item,
         depth: usize,
         skip_icc: bool,
-        in_grid: bool,
+        tile: Option<usize>,
     ) -> Result<Image> {
         let props = self.item_props(item.id);
         let image = match &item.item_type {
-            b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
+            b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props, tile)?,
             // Without a limit, a grid could even be a tile of itself.
-            b"grid" if in_grid => return err("HEIF grid inside a grid is not supported"),
+            b"grid" if tile.is_some() => return err("HEIF grid inside a grid is not supported"),
             b"grid" => self.decode_grid(item, &props)?,
             b"av01" => {
-                av1::decode_image(&self.item_payload(item)?, props.av1_c.as_deref(), &props.color)?
+                let most = tile.unwrap_or(usize::MAX);
+                av1::decode_image(&self.item_payload(item)?, props.av1_c.as_deref(), &props.color, most)?
             }
-            b"unci" => self.decode_unci_item(item, &props)?,
+            b"unci" => self.decode_unci_item(item, &props, tile)?,
             b"iden" => {
                 if depth >= 8 {
                     return err("iden reference chain is too deep");
@@ -1291,7 +1293,7 @@ impl<'a> File<'a> {
                 })?;
                 let source = self.item(source_id)?;
                 // The iden item's own colour profile wins over the source's.
-                self.decode_coded_item_inner(source, depth + 1, props.icc.is_some(), in_grid)?
+                self.decode_coded_item_inner(source, depth + 1, props.icc.is_some(), tile)?
             }
             other => {
                 return err(format!(
@@ -1342,7 +1344,7 @@ impl<'a> File<'a> {
             if !is_alpha {
                 continue;
             }
-            let (aw, ah, data) = self.decode_alpha_item(item, &props, 0)?;
+            let (aw, ah, data) = self.decode_alpha_item(item, &props, None)?;
             if aw == width && ah == height {
                 return Ok(Some(data));
             } else {
@@ -1353,12 +1355,13 @@ impl<'a> File<'a> {
     }
 
     /// Decodes one alpha auxiliary item to an 8-bit grayscale plane,
-    /// following `grid` references for tiled alpha planes.
+    /// following `grid` references for tiled alpha planes.  A tile must not
+    /// have more pixels than `tile` says.
     fn decode_alpha_item(
         &self,
         item: &Item,
         props: &ItemProps,
-        depth: usize,
+        tile: Option<usize>,
     ) -> Result<(usize, usize, Vec<u8>)> {
         match &item.item_type {
             b"hvc1" | b"hev1" => {
@@ -1367,7 +1370,7 @@ impl<'a> File<'a> {
                     .as_ref()
                     .ok_or_else(|| Error("alpha item has no hvcC property".into()))?;
                 let payload = self.item_payload(item)?;
-                let (picture, _vui) = decode_hevc_payload(&payload, hvcc, props)?;
+                let (picture, _vui) = decode_hevc_payload(&payload, hvcc, props, tile.unwrap_or(usize::MAX))?;
                 let max = ((1u32 << picture.bit_depth.min(16)) - 1) as f32;
                 let mut v = Vec::with_capacity(picture.visible_width * picture.visible_height);
                 for y in 0..picture.visible_height {
@@ -1379,7 +1382,7 @@ impl<'a> File<'a> {
                 Ok((picture.visible_width, picture.visible_height, v))
             }
             b"unci" => {
-                let img = self.decode_unci_item(item, props)?;
+                let img = self.decode_unci_item(item, props, tile)?;
                 match img.alpha {
                     Some(a) => Ok((img.width, img.height, a)),
                     None => {
@@ -1389,10 +1392,11 @@ impl<'a> File<'a> {
                 }
             }
             b"av01" => {
-                av1::decode_luma(&self.item_payload(item)?, props.av1_c.as_deref())
+                let most = tile.unwrap_or(usize::MAX);
+                av1::decode_luma(&self.item_payload(item)?, props.av1_c.as_deref(), most)
             }
             b"grid" => {
-                if depth > 0 {
+                if tile.is_some() {
                     return err("HEIF grid inside a grid is not supported");
                 }
                 let payload = self.item_payload(item)?;
@@ -1405,20 +1409,20 @@ impl<'a> File<'a> {
                         tiles.len()
                     ));
                 }
-                let mut decoded = Vec::new();
-                for &tile_id in tiles.iter().take(rows * cols) {
-                    let tile = self.item(tile_id)?;
-                    let tile_props = self.item_props(tile.id);
-                    let tile = self.decode_alpha_item(tile, &tile_props, depth + 1)?;
-                    if decoded.is_empty() {
-                        check_tiles((out_w, out_h), (tile.0, tile.1), rows, cols)?;
+                let mut grid = TileGrid::new((out_w, out_h), rows, cols);
+                let mut plane = Vec::new();
+                for (index, &id) in tiles.iter().take(rows * cols).enumerate() {
+                    let item = self.item(id)?;
+                    let tile_props = self.item_props(item.id);
+                    let (w, h, tile) = self.decode_alpha_item(item, &tile_props, Some(grid.max_pixels()))?;
+                    grid.check((w, h))?;
+                    if tile.len() < w * h {
+                        return err("alpha grid tile is truncated");
                     }
-                    if decoded.first().is_some_and(|first: &(usize, usize, Vec<u8>)| (first.0, first.1) != (tile.0, tile.1)) {
-                        return err("alpha grid tiles have different sizes");
-                    }
-                    decoded.push(tile);
+                    // Not before the first tile is known to be a good one.
+                    plane.resize(out_w * out_h, 0);
+                    grid.place(index, &tile, &mut plane, 1);
                 }
-                let plane = stitch_alpha_grid(out_w, out_h, rows * cols, cols, &decoded)?;
                 Ok((out_w, out_h, plane))
             }
             other => err(format!(
@@ -1461,7 +1465,7 @@ impl<'a> File<'a> {
         Ok(out)
     }
 
-    fn decode_unci_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
+    fn decode_unci_item(&self, item: &Item, props: &ItemProps, tile: Option<usize>) -> Result<Image> {
         let cfg = props
             .unc
             .as_ref()
@@ -1470,28 +1474,28 @@ impl<'a> File<'a> {
             (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
             _ => return err("unci item has no ispe dimensions"),
         };
+        let types = unci_component_types(cfg, props, cfg.comps.len());
+        let samples = check_unci(cfg, &types, w, h)?;
+        if tile.is_some_and(|most| w * h > most) {
+            return err("unci picture is larger than its place");
+        }
         let payload = self.item_payload(item)?;
         let raw = match &props.cmp_c {
-            Some(cmp) => {
-                // Samples have up to 32 bits, and rows and tiles can be padded.
-                let area = picture_area(w, h).ok_or_else(|| Error("unci image is too large".into()))?;
-                let limit = area.saturating_mul(cfg.comps.len()).saturating_mul(4).saturating_add(1 << 24);
-                decompress_entities(&payload, cmp, limit.min(1 << 31))?
-            }
+            // Samples have up to 32 bits, and rows and tiles can be padded.
+            Some(cmp) => decompress_entities(&payload, cmp, (samples * 4 + (1 << 24)).min(MAX_UNCI_BYTES))?,
             None => payload,
         };
-        let types = unci_component_types(cfg, props, cfg.comps.len());
         let planes = decode_unci_layout(cfg, &types, &raw, w, h)?;
         unci_planes_to_image(&planes, cfg, props, w, h)
     }
 
-    fn decode_hevc_item(&self, item: &Item, props: &ItemProps) -> Result<Image> {
+    fn decode_hevc_item(&self, item: &Item, props: &ItemProps, tile: Option<usize>) -> Result<Image> {
         let hvcc = props
             .hvc_c
             .as_ref()
             .ok_or_else(|| Error("HEVC item has no hvcC property".into()))?;
         let payload = self.item_payload(item)?;
-        let (picture, vui) = decode_hevc_payload(&payload, hvcc, props)?;
+        let (picture, vui) = decode_hevc_payload(&payload, hvcc, props, tile.unwrap_or(usize::MAX))?;
         picture_to_image(picture, &hevc_color(&props.color, vui.as_ref()))
     }
 
@@ -1510,41 +1514,29 @@ impl<'a> File<'a> {
         // profiles must not be applied on top of it (that would transform
         // twice).  If the grid has no profile, each tile's profile applies.
         let skip_tile_icc = props.icc.is_some();
-        let decode_tile = |id: u32| {
-            let tile = self.decode_coded_item_inner(self.item(id)?, 0, skip_tile_icc, true)?;
-            if tile.width == 0 || tile.height == 0 {
-                return err("grid tile decoded to an empty image");
-            }
-            Ok(tile)
-        };
-        let first = decode_tile(*tiles.first().ok_or_else(|| Error::from("HEIF grid has no tiles"))?)?;
-        let (tile_w, tile_h) = (first.width, first.height);
-        check_tiles((out_w, out_h), (tile_w, tile_h), rows, cols)?;
+        let mut grid = TileGrid::new((out_w, out_h), rows, cols);
+        let decode_tile =
+            |id: u32, most: usize| self.decode_coded_item_inner(self.item(id)?, 0, skip_tile_icc, Some(most));
+        let first = *tiles.first().ok_or_else(|| Error::from("HEIF grid has no tiles"))?;
+        let first = decode_tile(first, grid.max_pixels())?;
+        grid.check((first.width, first.height))?;
+        let most = grid.max_pixels();
         let mut rgb = vec![0u8; out_w * out_h * 3];
         let mut gain = first.gain.is_some().then(|| vec![0u8; out_w * out_h]);
         let mut place = |index: usize, tile: &Image| {
-            let (left, top) = (index % cols * tile_w, index / cols * tile_h);
-            if left >= out_w {
-                return;
-            }
-            let width = tile.width.min(out_w - left) * 3;
-            let rows = rgb.chunks_exact_mut(out_w * 3).skip(top);
-            for (out, tile) in rows.zip(tile.rgb.chunks_exact(tile.width * 3)) {
-                out[left * 3..left * 3 + width].copy_from_slice(&tile[..width]);
-            }
+            grid.check((tile.width, tile.height))?;
+            grid.place(index, &tile.rgb, &mut rgb, 3);
             if let (Some(gain), Some(from)) = (&mut gain, &tile.gain) {
-                let rows = gain.chunks_exact_mut(out_w).skip(top);
-                for (out, tile) in rows.zip(from.chunks_exact(tile.width)) {
-                    out[left..left + width / 3].copy_from_slice(&tile[..width / 3]);
-                }
+                grid.place(index, from, gain, 1);
             }
+            Ok::<(), Error>(())
         };
-        place(0, &first);
+        place(0, &first)?;
         let rest = &tiles[1..rows * cols];
         let threads = threads_for(rest.len());
         if threads <= 1 {
             for (index, &id) in rest.iter().enumerate() {
-                place(index + 1, &decode_tile(id)?);
+                place(index + 1, &decode_tile(id, most)?)?;
             }
         } else {
             // Tiles are independent pictures.
@@ -1557,14 +1549,14 @@ impl<'a> File<'a> {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&id) = rest.get(index) else { break };
                         // Nobody listens any more after an error.
-                        if results.send((index + 1, decode_tile(id))).is_err() {
+                        if results.send((index + 1, decode_tile(id, most))).is_err() {
                             break;
                         }
                     });
                 }
                 drop(results);
                 for (index, tile) in received {
-                    place(index, &tile?);
+                    place(index, &tile?)?;
                 }
                 Ok::<(), Error>(())
             })?;
@@ -1580,48 +1572,6 @@ impl<'a> File<'a> {
             gain,
         })
     }
-}
-
-/// Stitches decoded alpha grid tiles (`tiles` is row-major, `cols` wide)
-/// into an `out_w` x `out_h` plane, cropping the last row/column of
-/// tiles when the grid is not an exact multiple of the tile size.
-fn stitch_alpha_grid(
-    out_w: usize,
-    out_h: usize,
-    tile_count: usize,
-    cols: usize,
-    tiles: &[(usize, usize, Vec<u8>)],
-) -> Result<Vec<u8>> {
-    let tile_w = tiles.first().map(|t| t.0).unwrap_or(0);
-    let tile_h = tiles.first().map(|t| t.1).unwrap_or(0);
-    if tile_w == 0 || tile_h == 0 || cols == 0 {
-        return err("alpha grid tile decoded to an empty image");
-    }
-    let total = out_w
-        .checked_mul(out_h)
-        .ok_or_else(|| Error("alpha grid is too large".into()))?;
-    let mut plane = vec![0u8; total];
-    for (index, (tw, th, tile)) in tiles.iter().take(tile_count).enumerate() {
-        if tile.len() < tw.saturating_mul(*th) {
-            return err("alpha grid tile is truncated");
-        }
-        let ox = (index % cols) * tile_w;
-        let oy = (index / cols) * tile_h;
-        for y in 0..*th {
-            let dy = oy + y;
-            if dy >= out_h {
-                break;
-            }
-            for x in 0..*tw {
-                let dx = ox + x;
-                if dx >= out_w {
-                    break;
-                }
-                plane[dy * out_w + dx] = tile[y * *tw + x];
-            }
-        }
-    }
-    Ok(plane)
 }
 
 /// Whether an `auxC` type URN identifies an alpha auxiliary image:
@@ -1741,14 +1691,59 @@ fn grid_layout(data: &[u8]) -> Result<(usize, usize, usize, usize)> {
     Ok((w, h, rows, cols))
 }
 
-/// Whether the last column and row of a grid with tiles of this size are at least
-/// partly inside of the picture (ISO/IEC 23008-12, 6.6.2.3). If not, the tiles
-/// can be much larger than the picture that they are for.
-fn check_tiles(out: (usize, usize), tile: (usize, usize), rows: usize, cols: usize) -> Result<()> {
-    if tile.0 * (cols - 1) >= out.0 || tile.1 * (rows - 1) >= out.1 {
-        return err("HEIF grid has tiles outside of its picture");
+/// Where the tiles of a grid go, all of which have the size of the first.
+struct TileGrid {
+    out: (usize, usize),
+    rows: usize,
+    cols: usize,
+    tile: Option<(usize, usize)>,
+}
+
+impl TileGrid {
+    fn new(out: (usize, usize), rows: usize, cols: usize) -> TileGrid {
+        TileGrid { out, rows, cols, tile: None }
     }
-    Ok(())
+
+    /// The most pixels that the next tile may be coded with. Pictures are coded in
+    /// blocks of up to 64, and small ones may come in a tile of a usual size.
+    fn max_pixels(&self) -> usize {
+        let aligned = |v: usize| v.div_ceil(64) * 64;
+        match self.tile {
+            Some((w, h)) => aligned(w) * aligned(h),
+            None => aligned(self.out.0).max(1024) * aligned(self.out.1).max(1024),
+        }
+    }
+
+    /// Checks the size of a decoded tile. The last column and row must be at least
+    /// partly inside of the picture (ISO/IEC 23008-12, 6.6.2.3).
+    fn check(&mut self, tile: (usize, usize)) -> Result<()> {
+        if let Some(first) = self.tile {
+            return if first == tile { Ok(()) } else { err("HEIF grid tiles have different sizes") };
+        }
+        if tile.0 == 0 || tile.1 == 0 {
+            return err("grid tile decoded to an empty image");
+        }
+        let whole = tile.0.checked_mul(self.cols).zip(tile.1.checked_mul(self.rows));
+        let Some((w, h)) = whole.filter(|&(w, h)| picture_area(w, h).is_some()) else {
+            return err("HEIF grid is too large");
+        };
+        if w - tile.0 >= self.out.0 || h - tile.1 >= self.out.1 {
+            return err("HEIF grid has tiles outside of its picture");
+        }
+        self.tile = Some(tile);
+        Ok(())
+    }
+
+    /// Copies a tile that [`TileGrid::check`] knows into the picture.
+    fn place(&self, index: usize, tile: &[u8], picture: &mut [u8], channels: usize) {
+        let (tile_w, tile_h) = self.tile.expect("a tile was checked");
+        let (left, top) = (index % self.cols * tile_w, index / self.cols * tile_h);
+        let width = tile_w.min(self.out.0 - left) * channels;
+        let rows = picture.chunks_exact_mut(self.out.0 * channels).skip(top);
+        for (out, tile) in rows.zip(tile.chunks_exact(tile_w * channels)) {
+            out[left * channels..][..width].copy_from_slice(&tile[..width]);
+        }
+    }
 }
 
 fn grid_dimensions(data: &[u8]) -> Result<(usize, usize)> {
@@ -1963,18 +1958,41 @@ fn read_unci_sample(
     Ok(v)
 }
 
-/// Whether the data has all samples of a picture of this size, before memory is
-/// taken for them. Padding would only add to it.
-fn check_unci_size(cfg: &UncConfig, types: &[u16], raw: &[u8], w: usize, h: usize) -> Result<()> {
-    if picture_area(w, h).is_none() {
-        return err("unci image is too large");
+/// The most that the samples of an uncompressed image may take, and also what
+/// they are decompressed to.
+const MAX_UNCI_BYTES: usize = 1 << 30;
+
+/// Checks the components and the size of an uncompressed image, before anything
+/// is decompressed or memory is taken for it. Returns the number of samples.
+fn check_unci(cfg: &UncConfig, types: &[u16], w: usize, h: usize) -> Result<usize> {
+    // Grey, colours, alpha, and one for padding; more have no meaning here.
+    let count = cfg.comps.len();
+    if count == 0 || count > 8 || types.len() != count || types.iter().any(|&t| t > 7 && t != 12) {
+        return err("unci component types are not supported");
     }
-    let bits = cfg.comps.iter().enumerate().fold(0usize, |sum, (c, comp)| {
-        let (sx, sy) = comp_subsampling(cfg, types, c);
-        let samples = w.div_ceil(sx) * h.div_ceil(sy);
-        sum.saturating_add(samples.saturating_mul(comp.bit_depth as usize))
-    });
-    if bits > raw.len().saturating_mul(8) {
+    if cfg.comps.iter().any(|c| c.bit_depth == 0 || c.bit_depth > 32) {
+        return err("unci component depth is not supported");
+    }
+    // Two bytes for each sample, of which chroma may have fewer.
+    match picture_area(w, h).and_then(|area| area.checked_mul(count)) {
+        Some(samples) if samples <= MAX_UNCI_BYTES / 2 => Ok(samples),
+        _ => err("unci image is too large"),
+    }
+}
+
+/// Whether the data has all samples of the picture. Padding would only add to it.
+fn check_unci_size(cfg: &UncConfig, types: &[u16], raw: &[u8], w: usize, h: usize) -> Result<()> {
+    check_unci(cfg, types, w, h)?;
+    let bits: u64 = cfg
+        .comps
+        .iter()
+        .enumerate()
+        .map(|(c, comp)| {
+            let (sx, sy) = comp_subsampling(cfg, types, c);
+            (w.div_ceil(sx) * h.div_ceil(sy)) as u64 * comp.bit_depth as u64
+        })
+        .sum();
+    if bits > raw.len() as u64 * 8 {
         return err("unci data ends unexpectedly");
     }
     Ok(())
@@ -2855,9 +2873,29 @@ fn inflate_raw(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
     Ok((out, br.pos.div_ceil(8)))
 }
 
-fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<(Picture, Option<oc_hevc::param::Vui>)> {
+/// Pictures of more than `max_pixels` are an error before they are decoded.
+fn decode_hevc_payload(
+    data: &[u8],
+    hvcc: &HvcC,
+    props: &ItemProps,
+    max_pixels: usize,
+) -> Result<(Picture, Option<oc_hevc::param::Vui>)> {
     let mut decoder = Decoder::new();
+    let check = |nal: &[u8]| -> Result<()> {
+        let is_sps = nal.first().is_some_and(|&b| b >> 1 & 0x3f == 33);
+        if max_pixels == usize::MAX || !is_sps {
+            return Ok(());
+        }
+        // The decoder says what is wrong with one that cannot be read.
+        match oc_hevc::param::Sps::parse_nal(nal) {
+            Ok(sps) if sps.width as u64 * sps.height as u64 > max_pixels as u64 => {
+                err("HEVC picture is larger than its place")
+            }
+            _ => Ok(()),
+        }
+    };
     for nal in &hvcc.parameter_sets {
+        check(nal)?;
         decoder
             .decode_nal(nal)
             .map_err(|e| Error(format!("HEVC parameter set: {e}")))?;
@@ -2876,6 +2914,7 @@ fn decode_hevc_payload(data: &[u8], hvcc: &HvcC, props: &ItemProps) -> Result<(P
         if length == 0 || index + length > data.len() {
             return err("invalid HEVC item NAL length");
         }
+        check(&data[index..index + length])?;
         if let Some(pic) = decoder
             .decode_nal(&data[index..index + length])
             .map_err(|e| Error(format!("HEVC item: {e}")))?
@@ -4003,7 +4042,7 @@ mod tests {
             assert!(error.0.contains("inside a grid"), "{tile}: {error}");
             if tile != 3 {
                 let item = file.item(1).unwrap();
-                let error = file.decode_alpha_item(item, &ItemProps::default(), 0).unwrap_err();
+                let error = file.decode_alpha_item(item, &ItemProps::default(), None).unwrap_err();
                 assert!(error.0.contains("inside a grid"), "{tile}: {error}");
             }
         }
@@ -4011,15 +4050,13 @@ mod tests {
 
     #[test]
     fn alpha_grid_tiles_are_stitched_and_cropped() {
-        let tiles = vec![
-            (4, 6, vec![10u8; 24]),
-            (4, 6, vec![20u8; 24]),
-            (4, 6, vec![30u8; 24]),
-            (4, 6, vec![40u8; 24]),
-        ];
         // 2x2 grid of 4x6 tiles cropped to 7x11.
-        let plane = stitch_alpha_grid(7, 11, 4, 2, &tiles).unwrap();
-        assert_eq!(plane.len(), 77);
+        let mut grid = TileGrid::new((7, 11), 2, 2);
+        grid.check((4, 6)).unwrap();
+        let mut plane = vec![0; 77];
+        for (index, value) in [10, 20, 30, 40].into_iter().enumerate() {
+            grid.place(index, &[value; 24], &mut plane, 1);
+        }
         let at = |x: usize, y: usize| plane[y * 7 + x];
         assert_eq!(at(0, 0), 10);
         assert_eq!(at(3, 5), 10);
@@ -4345,9 +4382,18 @@ mod tests {
     #[test]
     fn memory_is_limited_by_what_the_file_has() {
         // Tiles that are far larger than the picture of the grid.
-        assert!(check_tiles((4032, 3024), (512, 512), 6, 8).is_ok());
-        assert!(check_tiles((4032, 3024), (512, 512), 6, 9).is_err());
-        assert!(check_tiles((64, 64), (4096, 4096), 256, 256).is_err());
+        let check = |out, rows, cols, tile| TileGrid::new(out, rows, cols).check(tile);
+        assert!(check((4032, 3024), 6, 8, (512, 512)).is_ok());
+        assert!(check((4032, 3024), 6, 9, (512, 512)).is_err());
+        assert!(check((64, 64), 256, 256, (4096, 4096)).is_err());
+        // One column, whose tiles together are far too high.
+        assert!(check((64, 1 << 20), 200, 1, (64, 1 << 16)).is_err());
+        let mut grid = TileGrid::new((4032, 3024), 6, 8);
+        assert_eq!(grid.max_pixels(), 4032 * 3072);
+        grid.check((512, 512)).unwrap();
+        assert_eq!(grid.max_pixels(), 512 * 512);
+        assert!(grid.check((512, 512)).is_ok() && grid.check((512, 513)).is_err());
+        assert_eq!(TileGrid::new((64, 64), 1, 1).max_pixels(), 1024 * 1024);
 
         // An item that repeats the bytes of the file.
         let data = vec![0u8; 1000];
@@ -4364,6 +4410,15 @@ mod tests {
         for (w, h) in [(16384, 16384), (1 << 20, 1 << 20), (usize::MAX, 2)] {
             assert!(decode_unci_layout(&cfg, &[4, 5, 6], &[0; 100], w, h).is_err());
         }
+
+        // Components that have no meaning, or too many of them.
+        let comps = |n: usize| vec![UncComp { bit_depth: 1, format: 0, align_size: 0 }; n];
+        let cfg = |n: usize| block_cfg(comps(n), 1, 0, 0, 0);
+        assert_eq!(check_unci(&cfg(4), &[4, 5, 6, 7], 100, 10).unwrap(), 4000);
+        assert!(check_unci(&cfg(4), &[4, 5, 6, 99], 100, 10).is_err());
+        assert!(check_unci(&cfg(4), &[4, 5, 6], 100, 10).is_err());
+        assert!(check_unci(&cfg(1000), &[4; 1000], 100, 10).is_err());
+        assert!(check_unci(&cfg(4), &[4, 5, 6, 7], 16384, 16384).is_err());
 
         // Stored and copied bytes both count.
         let stored = [1, 5, 0, 0xFA, 0xFF, 1, 2, 3, 4, 5];

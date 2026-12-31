@@ -3,8 +3,13 @@
 use crate::{err, planes_to_image, Color, Error, Image, Result};
 
 /// Decodes an AV1 item or sample to RGB.
-pub(crate) fn decode_image(payload: &[u8], config: Option<&[u8]>, color: &Color) -> Result<Image> {
-    let (decoded, seq) = decode_picture(payload, config)?;
+pub(crate) fn decode_image(
+    payload: &[u8],
+    config: Option<&[u8]>,
+    color: &Color,
+    max_pixels: usize,
+) -> Result<Image> {
+    let (decoded, seq) = decode_picture(payload, config, max_pixels)?;
     to_image(decoded, &seq, color)
 }
 
@@ -13,8 +18,9 @@ pub(crate) fn decode_image(payload: &[u8], config: Option<&[u8]>, color: &Color)
 pub(crate) fn decode_luma(
     payload: &[u8],
     config: Option<&[u8]>,
+    max_pixels: usize,
 ) -> Result<(usize, usize, Vec<u8>)> {
-    let (decoded, seq) = decode_picture(payload, config)?;
+    let (decoded, seq) = decode_picture(payload, config, max_pixels)?;
     let max = ((1u32 << seq.color.bit_depth.min(16)) - 1) as f32;
     let luma = decoded.planes[0]
         .iter()
@@ -27,10 +33,12 @@ pub(crate) fn decode_luma(
 /// OBUs from the av1C property seed the sequence header, then the item
 /// payload's OBUs (framed or leb128-length-prefixed) are decoded with
 /// the oc-av1 still-picture flow.  Returns the first shown frame, or
-/// the last decoded frame when none is marked shown.
+/// the last decoded frame when none is marked shown.  A frame of more than
+/// `max_pixels` is an error before it is decoded.
 fn decode_picture(
     payload: &[u8],
     config: Option<&[u8]>,
+    max_pixels: usize,
 ) -> Result<(oc_av1::Decoded, oc_av1::SequenceHeader)> {
     let mut seq: Option<oc_av1::SequenceHeader> = None;
     let mut state = oc_av1::DecoderState::new();
@@ -43,6 +51,7 @@ fn decode_picture(
         state: &mut oc_av1::DecoderState,
         shown: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
         hidden: &mut Option<(oc_av1::Decoded, oc_av1::SequenceHeader)>,
+        max_pixels: usize,
     ) -> Result<()> {
         match obu.obu_type {
             oc_av1::ObuType::SequenceHeader => {
@@ -72,6 +81,9 @@ fn decode_picture(
                     &ctx,
                 )
                 .map_err(|e| Error(format!("AV1 frame header: {e}")))?;
+                if hdr.upscaled_width as u64 * hdr.frame_height as u64 > max_pixels as u64 {
+                    return Err(Error("AV1 picture is larger than its place".into()));
+                }
                 let show = hdr.show_frame;
                 let img = oc_av1::decode_frame_with_state(seq_ref, &hdr, obu.payload, state)
                     .map_err(|e| Error(format!("AV1 frame: {e}")))?;
@@ -91,7 +103,7 @@ fn decode_picture(
             if cfg.len() > start {
                 if let Ok(obus) = oc_av1::obu::parse_obus(&cfg[start..]) {
                     for obu in &obus {
-                        process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
+                        process(obu, &mut seq, &mut state, &mut shown, &mut hidden, max_pixels)?;
                     }
                     break;
                 }
@@ -105,7 +117,7 @@ fn decode_picture(
         let obus = oc_av1::obu::parse_obus(unit)
             .map_err(|e| Error(format!("AV1 item OBU: {e}")))?;
         for obu in &obus {
-            process(obu, &mut seq, &mut state, &mut shown, &mut hidden)?;
+            process(obu, &mut seq, &mut state, &mut shown, &mut hidden, max_pixels)?;
         }
         if shown.is_some() {
             break;
@@ -257,10 +269,10 @@ mod tests {
     /// say identity for a picture without a B and R sample for every pixel.
     #[test]
     fn identity_matrix_on_subsampled_planes_falls_back() {
-        let (_, seq) = decode_picture(TINY_420, None).unwrap();
+        let (_, seq) = decode_picture(TINY_420, None, usize::MAX).unwrap();
         assert!(seq.color.subsampling_x && seq.color.subsampling_y);
         let color = |matrix| Color { primaries: 1, transfer: 1, matrix, full_range: true, has_colr: true };
-        let rgb = |matrix| decode_image(TINY_420, None, &color(matrix)).unwrap().rgb;
+        let rgb = |matrix| decode_image(TINY_420, None, &color(matrix), usize::MAX).unwrap().rgb;
         // 2 is "unspecified", which selects the default matrix.
         assert_eq!(rgb(0), rgb(2));
     }
