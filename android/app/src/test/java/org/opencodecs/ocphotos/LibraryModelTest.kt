@@ -129,4 +129,33 @@ class LibraryModelTest {
         assertEquals("0.5 s", exposureLabel(0, 0, 0.0, 0.5))
         assertNull(exposureLabel(0, 0, 0.0, 0.0))
     }
+
+    @Test
+    fun livePhotosAreAPhotoAndAShortMovie() {
+        fun item(folder: String, name: String, ms: Long = 0) = LiveCandidate(folder, name, ms)
+        val items = listOf(
+            item("DCIM/", "IMG_1.HEIC"), item("DCIM/", "IMG_1.MOV", 2900),
+            item("DCIM/", "img_2.mov", 1500), item("DCIM/", "IMG_2.JPG"),
+            // A real video, another folder, another format, and no length.
+            item("DCIM/", "IMG_3.JPG"), item("DCIM/", "IMG_3.MOV", 60_000),
+            item("DCIM/", "IMG_4.JPG"), item("Movies/", "IMG_4.MOV", 2000),
+            item("DCIM/", "IMG_5.JPG"), item("DCIM/", "IMG_5.MP4", 2000),
+            item("DCIM/", "IMG_6.JPG"), item("DCIM/", "IMG_6.MOV"),
+            // Two photos with this name.
+            item("DCIM/", "IMG_7.JPG"), item("DCIM/", "IMG_7.HEIC"), item("DCIM/", "IMG_7.MOV", 2000),
+            item("", "IMG_8.JPG"), item("", "IMG_8.MOV", 2000),
+        )
+        assertEquals(mapOf(0 to 1, 3 to 2), livePairs(items))
+    }
+
+    @Test
+    fun aStillIsNoLongerAMotionPhoto() {
+        val xmp = "a GCamera:MotionPhoto=\"1\" GCamera:MotionPhotoVersion=\"1\" <Camera:MicroVideo>1</Camera:MicroVideo>"
+        val bytes = xmp.toByteArray()
+        noLongerMotion(bytes, bytes.size)
+        assertEquals(
+            "a GCamera:MotionPhoto=\"0\" GCamera:MotionPhotoVersion=\"1\" <Camera:MicroVideo>0</Camera:MicroVideo>",
+            String(bytes),
+        )
+    }
 }

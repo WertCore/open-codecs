@@ -99,6 +99,9 @@ class VideoEditor(
     /** Short side of the exported video, 0 as in the source. */
     private var exportEdge = 0
 
+    /** What the audio tool says about the sound of the saved video. */
+    private var soundNote = R.string.video_audio_export_note
+
     // Decoded media for the filter carousel (kept until close).
     private var filterSource: Bitmap? = null
     private var filterThumbSource: Bitmap? = null
@@ -577,12 +580,16 @@ class VideoEditor(
             var handle = 0L
             var info: PlaybackInfo? = null
             var failure: String? = null
+            var note = R.string.video_audio_export_note
             try {
                 handle = native.openPath(source)
                 if (handle == 0L) {
                     failure = "open failed"
                 } else {
                     info = PlaybackNative.parseInfo(native.info(handle))
+                    if (info.soundUnsupported) {
+                        note = if (exportClient.keepsSound(source)) R.string.video_sound_kept else R.string.video_sound_lost
+                    }
                 }
             } catch (e: Throwable) {
                 failure = e.message ?: e.javaClass.simpleName
@@ -602,6 +609,7 @@ class VideoEditor(
                     showError(err ?: str(R.string.unsupported_image))
                 } else {
                     localPath = source
+                    soundNote = note
                     startPlayback(native, openedHandle, openedInfo, source)
                 }
             }
@@ -958,8 +966,8 @@ class VideoEditor(
         parent.addView(slider)
 
         val note = TextView(activity).apply {
-            text = str(R.string.video_audio_export_note)
-            textSize = 10f
+            text = str(soundNote)
+            textSize = 12f
             setTextColor(0x99FFFFFF.toInt())
             gravity = Gravity.CENTER
             includeFontPadding = false

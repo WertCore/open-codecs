@@ -96,6 +96,9 @@ class VideoExportNative {
     /** Starts an export; returns an opaque job handle or 0 on invalid args. */
     external fun start(src: String, out: String, config: ByteArray): Long
 
+    /** Whether a video made from [src] has its sound (false if there is none). */
+    external fun keepsSound(src: String): Boolean
+
     /** 0..999 while running, 1000 done, -1 failed/cancelled. */
     external fun progress(handle: Long): Int
 

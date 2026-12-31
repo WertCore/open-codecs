@@ -12,7 +12,7 @@
 //!   offset 10..14 video width (u32, 0 when there is no video track)
 //!   offset 14..18 video height (u32)
 //!   offset 18..22 fps * 1000 (u32, rounded)
-//!   offset 22     has_audio (0/1)
+//!   offset 22     has_audio (0/1, or 2 for sound that cannot be decoded)
 //!   offset 23..27 sample_rate (u32)
 //!   offset 27..29 channels (u16)
 //!   offset 29..45 video codec name, ASCII, zero-padded to 16 bytes
@@ -48,6 +48,7 @@
 //!   offset 19..   frames * channels little-endian i16 PCM samples
 //!   ```
 
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
 
 use oc_media::Chroma;
@@ -63,6 +64,10 @@ pub const FORMAT_NV12: u8 = 1;
 pub const FORMAT_P010: u8 = 2;
 
 pub const INFO_HEADER_SIZE: usize = 77;
+/// 0 without sound, 1 with sound, 2 with sound that cannot be decoded.
+const HAS_AUDIO: usize = 22;
+/// The videos in motion photos take a few seconds.
+const MAX_PART: i64 = 256 << 20;
 pub const VIDEO_HEADER_SIZE: usize = 36;
 pub const AUDIO_HEADER_SIZE: usize = 19;
 
@@ -93,6 +98,25 @@ impl PlaybackHandle {
         })
     }
 
+    /// Open media in a file, or in a part of it if `length` is above 0.
+    pub fn open_file(mut file: std::fs::File, offset: i64, length: i64) -> Result<Self, String> {
+        // Pipes and sockets cannot be read at any place.
+        let size = file.metadata().ok().filter(|m| m.is_file()).ok_or("not a regular file")?.len();
+        if length <= 0 {
+            let player = Player::from_file(file, 1).map_err(|e| e.to_string())?;
+            return Ok(PlaybackHandle { player: Mutex::new(player) });
+        }
+        let inside = offset >= 0 && offset.checked_add(length).is_some_and(|end| end as u64 <= size);
+        if !inside || length > MAX_PART {
+            return Err("the video is not inside of the file".to_string());
+        }
+        let mut data = vec![0; length as usize];
+        file.seek(SeekFrom::Start(offset as u64))
+            .and_then(|_| file.read_exact(&mut data))
+            .map_err(|e| e.to_string())?;
+        PlaybackHandle::open_bytes(data)
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Player>, String> {
         self.player
             .lock()
@@ -109,7 +133,12 @@ impl PlaybackHandle {
 
     /// Packed media info; see the module docs for the layout.
     pub fn info_packed(&self) -> Result<Vec<u8>, String> {
-        Ok(pack_info(self.lock()?.info()))
+        let player = self.lock()?;
+        let mut info = pack_info(player.info());
+        if player.audio_problem().is_some() {
+            info[HAS_AUDIO] = 2;
+        }
+        Ok(info)
     }
 
     /// Next video frame packed for Kotlin, `None` at end of stream.

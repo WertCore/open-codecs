@@ -45,6 +45,11 @@ object Ui {
     fun spring(): android.view.animation.Interpolator =
         android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)
 
+    /** False when the user has turned animations off for the device. */
+    fun animationsOn(context: Context): Boolean = android.provider.Settings.Global.getFloat(
+        context.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f,
+    ) > 0f
+
     /** iOS standard ease for crossfades and chrome. */
     fun ease(): android.view.animation.Interpolator =
         android.view.animation.PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
@@ -325,6 +330,7 @@ object Glyphs {
     const val VIDEO = 23
     const val AUDIO_MIX = 24
     const val MENU = 25
+    const val MOTION = 26
 
     fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
         val w = canvas.width.toFloat()
@@ -685,6 +691,13 @@ class GlyphView(context: android.content.Context, which: Int) : View(context) {
             invalidate()
         }
     var filled: Boolean = true
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** A dark edge, for glyphs right on a photo. */
+    var shadow: Boolean = false
         set(value) {
             field = value
             invalidate()

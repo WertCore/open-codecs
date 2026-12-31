@@ -33,7 +33,12 @@ data class PhotoItem(
     val durationMs: Long = 0,
     /** When the system removes a trashed item for good, 0 for others. */
     val expiresMs: Long = 0,
+    /** The video of a Live Photo, which is a second file next to the photo. */
+    val liveVideo: PhotoItem? = null,
 ) {
+    /** The photo and what belongs to it, for deleting and restoring. */
+    val uris: List<Uri> get() = listOfNotNull(uri, liveVideo?.uri)
+
     val isHeicFamily: Boolean get() = ImageDecoder.isHeicMime(mime, name)
 
     /** A video row (MediaStore.Video or a video file on disk). */
@@ -208,7 +213,45 @@ class PhotoRepository(private val context: Context) {
     }
 
     private fun newestFirst(items: Collection<PhotoItem>): List<PhotoItem> =
-        items.sortedByDescending { it.dateMs }
+        withLiveVideos(items.toList()).sortedByDescending { it.dateMs }
+
+    /** Puts the videos of Live Photos into their photos. */
+    private fun withLiveVideos(items: List<PhotoItem>): List<PhotoItem> {
+        val apart = prefs.getStringSet(KEY_APART, null).orEmpty()
+        val pairs = livePairs(items.map { item ->
+            LiveCandidate(
+                if (item.uri.toString() in apart) "" else item.relativePath.ifEmpty { item.bucket },
+                item.name, item.durationMs,
+            )
+        })
+        if (pairs.isEmpty()) return items
+        val videos = pairs.values.toHashSet()
+        return items.indices.filter { it !in videos }.map { index ->
+            pairs[index]?.let { items[index].copy(liveVideo = items[it]) } ?: items[index]
+        }
+    }
+
+    /** Remembers that [item] and its video only have the same name. */
+    fun keepApart(item: PhotoItem) {
+        val apart = prefs.getStringSet(KEY_APART, null).orEmpty() + item.uri.toString()
+        prefs.edit().putStringSet(KEY_APART, apart).apply()
+    }
+
+    /**
+     * What to delete or restore with the items whose URIs are [keys]: all of
+     * their files, except for a video that turns out not to belong to its photo.
+     * Reads the files of Live Photos.
+     */
+    fun filesOf(items: List<PhotoItem>, keys: Set<String>): List<Uri> {
+        val chosen = items.filter { it.uri.toString() in keys }
+        val known = chosen.mapTo(HashSet()) { it.uri.toString() }
+        return chosen.flatMap { item ->
+            if (MotionPhotos.belongTogether(context, item)) item.uris else {
+                keepApart(item)
+                listOf(item.uri)
+            }
+        } + keys.filter { it !in known }.map { Uri.parse(it) }
+    }
 
     /** What the user deleted and the system still keeps, API 30+. */
     fun loadTrashed(mediaPermissionGranted: Boolean): List<PhotoItem> {
@@ -498,6 +541,7 @@ class PhotoRepository(private val context: Context) {
         const val PREFS = "oc-heic-viewer"
         const val KEY_RECENTS = "recents"
         const val KEY_FAVORITES = "favorites"
+        private const val KEY_APART = "not-live-photos"
 
         /** Extensions the filesystem fallback accepts (same set the decoders handle). */
         private val IMAGE_EXTENSIONS = setOf(

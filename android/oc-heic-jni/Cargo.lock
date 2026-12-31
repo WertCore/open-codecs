@@ -48,6 +48,7 @@ dependencies = [
  "oc-hevc-enc",
  "oc-image",
  "oc-media",
+ "oc-mkv",
  "oc-mp4",
  "oc-player",
 ]

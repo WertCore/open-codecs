@@ -8,6 +8,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.system.ErrnoException
 import android.system.OsConstants
@@ -41,6 +42,49 @@ class MediaSaver(private val context: Context) {
         val bytes = if (jpeg) image.encodeJpeg(bitmap, JPEG_QUALITY) else image.encodePng(bitmap)
         val (extension, mime) = if (jpeg) "jpg" to "image/jpeg" else "png" to "image/png"
         return create(baseName(original) + suffix, extension, mime, original, copyExif = jpeg) { it.write(bytes) }
+    }
+
+    /** Saves the video of the motion photo [original] as it is. */
+    fun saveMotionVideo(original: PhotoItem, clip: MotionClip): Uri {
+        original.liveVideo?.let { return copy(it, "_motion") }
+        return create(baseName(original) + "_motion", "mp4", "video/mp4", original) { out ->
+            copyPart(clip.uri, clip.offset, clip.length, out) { _, _ -> }
+        }
+    }
+
+    /** Saves the motion photo [original] without its video. */
+    fun saveStill(original: PhotoItem, clip: MotionClip): Uri {
+        if (original.liveVideo != null) return copy(original, "_still")
+        // In HEIC, the header of the box around the video comes before it.
+        val end = if (original.isHeicFamily) clip.offset - 8 else clip.offset
+        return create(baseName(original) + "_still", extensionOf(original), original.mime, original) { out ->
+            var first = true
+            copyPart(clip.uri, 0, end, out) { buffer, size ->
+                if (first) noLongerMotion(buffer, size)
+                first = false
+            }
+        }
+    }
+
+    private fun copyPart(uri: Uri, offset: Long, length: Long, out: OutputStream, change: (ByteArray, Int) -> Unit) {
+        val file = context.contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("cannot read the original")
+        ParcelFileDescriptor.AutoCloseInputStream(file).use { input ->
+            input.channel.position(offset)
+            // The start of a JPEG file with its XMP packet fits in here.
+            val buffer = ByteArray(256 * 1024)
+            var left = length
+            while (left > 0) {
+                var size = 0
+                while (size < minOf(left, buffer.size.toLong())) {
+                    val read = input.read(buffer, size, (minOf(left, buffer.size.toLong()) - size).toInt())
+                    if (read < 0) throw IOException("the original is too short")
+                    size += read
+                }
+                change(buffer, size)
+                out.write(buffer, 0, size)
+                left -= size
+            }
+        }
     }
 
     /** Saves an edited video of [original], which is in [file]. */

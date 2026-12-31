@@ -291,3 +291,46 @@ private fun contains(data: ByteArray, text: String, limit: Int = Int.MAX_VALUE):
     }
     return false
 }
+
+/** What says whether a photo and a video are the two files of a Live Photo. */
+class LiveCandidate(val folder: String, val name: String, val durationMs: Long)
+
+/**
+ * The photos and videos, by their index, that are Live Photos: a HEIC or JPEG and
+ * a QuickTime video of a few seconds with the same name in the same folder, as
+ * they come from an iPhone.  Names that are not unique are left alone.
+ */
+fun livePairs(items: List<LiveCandidate>): Map<Int, Int> {
+    val videos = HashMap<String, Int>()
+    val photos = HashMap<String, Int>()
+    val ambiguous = HashSet<String>()
+    for ((index, item) in items.withIndex()) {
+        val video = when (item.name.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "mov" -> true
+            "heic", "jpg", "jpeg" -> false
+            else -> continue
+        }
+        if (item.folder.isEmpty() || (video && item.durationMs !in 1..LIVE_MAX_MS)) continue
+        val key = "${item.folder}/${item.name.substringBeforeLast('.')}".lowercase(Locale.US)
+        if ((if (video) videos else photos).put(key, index) != null) ambiguous.add(key)
+    }
+    val pairs = HashMap<Int, Int>()
+    for ((key, video) in videos) if (key !in ambiguous) photos[key]?.let { pairs[it] = video }
+    return pairs
+}
+
+private const val LIVE_MAX_MS = 6500L
+
+/** Turns off what says that a photo has a video, in the XMP packet at its start. */
+fun noLongerMotion(file: ByteArray, size: Int) {
+    for (name in listOf("MotionPhoto", "MicroVideo")) {
+        for (text in listOf("$name=\"1\"", "$name>1<", "$name='1'")) {
+            val pattern = text.toByteArray()
+            var at = 0
+            while (at + pattern.size <= size) {
+                if (pattern.indices.all { file[at + it] == pattern[it] }) file[at + text.indexOf('1')] = '0'.code.toByte()
+                at++
+            }
+        }
+    }
+}
