@@ -100,9 +100,38 @@ class ZoomableImageView @JvmOverloads constructor(
     /** New bitmap: refit to the view on the next layout pass. */
     fun setPhoto(bitmap: android.graphics.Bitmap?) {
         cancelFling()
-        setImageBitmap(bitmap)
+        if (bitmap != null) setImageBitmap(bitmap) else setImageDrawable(null)
         needsFit = true
         if (width > 0 && height > 0) fitAndCenter()
+        notifyZoom()
+    }
+
+    /**
+     * The same photo in another resolution: what is zoomed in stays where it is.
+     */
+    fun replacePhoto(bitmap: android.graphics.Bitmap) {
+        val old = drawable
+        val ratio = zoomMultiple()
+        if (old == null || needsFit || ratio <= 1.01f || width == 0) {
+            setPhoto(bitmap)
+            return
+        }
+        // The point of the photo in the middle of the view, from 0 to 1.
+        rect.set(0f, 0f, old.intrinsicWidth.toFloat(), old.intrinsicHeight.toFloat())
+        matrix.mapRect(rect)
+        val centerX = (width / 2f - rect.left) / rect.width()
+        val centerY = (height / 2f - rect.top) / rect.height()
+        setImageBitmap(bitmap)
+        fitAndCenter()
+        currentScale = fitScale * ratio
+        matrix.reset()
+        matrix.postScale(currentScale, currentScale)
+        matrix.postTranslate(
+            width / 2f - centerX * bitmap.width * currentScale,
+            height / 2f - centerY * bitmap.height * currentScale,
+        )
+        clampPan()
+        imageMatrix = matrix
         notifyZoom()
     }
 
@@ -283,10 +312,11 @@ class ZoomableImageView @JvmOverloads constructor(
         if (abs(vy) < minVel) vy = 0f
         if (vx == 0f && vy == 0f) return
         if (currentScale <= fitScale * 1.01f) return
+        // This clears the velocities, so it comes first.
+        cancelFling()
         flingVelX = vx
         flingVelY = vy
         flingLastNs = System.nanoTime()
-        cancelFling()
         val step = object : Runnable {
             override fun run() {
                 val now = System.nanoTime()
