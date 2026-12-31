@@ -20,7 +20,7 @@
 //!
 //! Downscaling (review M1): `oc-heif` decodes the full HEVC frame
 //! internally — there is no partial/sample-size decode — so the peak
-//! native allocation is still the full RGBA vector.  Capping the
+//! native allocation is still the full RGB vector.  Capping the
 //! longest edge (default [`DEFAULT_MAX_DIM`] = 4096) *before* the JNI
 //! return keeps the Java `byte[]` copy and the `ARGB_8888` Bitmap at
 //! `<= 4096 * 4096 * 4` = 64 MiB each instead of ~192 MiB for a 48 MP
@@ -160,24 +160,34 @@ pub fn capped_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
 /// region stays opaque.  Returns the input unchanged when the image
 /// already fits `max_dim` (or `max_dim == 0`).
 pub fn downscale_rgba(width: u32, height: u32, rgba: Vec<u8>, max_dim: u32) -> (u32, u32, Vec<u8>) {
+    downscale::<4>(width, height, rgba, max_dim)
+}
+
+/// [`downscale_rgba`] for `N` channels.
+fn downscale<const N: usize>(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
     let (dst_w, dst_h) = capped_dimensions(width, height, max_dim);
     if dst_w == width && dst_h == height {
-        return (width, height, rgba);
+        return (width, height, pixels);
     }
     let (w, h) = (width as usize, height as usize);
     let (out_w, out_h) = (dst_w as usize, dst_h as usize);
-    debug_assert_eq!(rgba.len(), w * h * 4);
-    let mut out = vec![0u8; out_w * out_h * 4];
+    debug_assert_eq!(pixels.len(), w * h * N);
+    let mut out = vec![0u8; out_w * out_h * N];
     // Where the source columns of each destination column end.
     let ends: Vec<usize> = (1..=out_w).map(|x| x * w / out_w).collect();
-    let mut sums = vec![[0u32; 4]; out_w];
-    for (dy, out) in out.chunks_exact_mut(out_w * 4).enumerate() {
+    let mut sums = vec![[0u32; N]; out_w];
+    for (dy, out) in out.chunks_exact_mut(out_w * N).enumerate() {
         let (y0, y1) = (dy * h / out_h, (dy + 1) * h / out_h);
-        sums.fill([0; 4]);
-        for row in rgba[y0 * w * 4..y1 * w * 4].chunks_exact(w * 4) {
+        sums.fill([0; N]);
+        for row in pixels[y0 * w * N..y1 * w * N].chunks_exact(w * N) {
             let mut x0 = 0;
             for (sum, &x1) in sums.iter_mut().zip(&ends) {
-                for px in row[x0 * 4..x1 * 4].chunks_exact(4) {
+                for px in row[x0 * N..x1 * N].chunks_exact(N) {
                     for (sum, &v) in sum.iter_mut().zip(px) {
                         *sum += v as u32;
                     }
@@ -186,7 +196,7 @@ pub fn downscale_rgba(width: u32, height: u32, rgba: Vec<u8>, max_dim: u32) -> (
             }
         }
         let mut x0 = 0;
-        for ((px, sum), &x1) in out.chunks_exact_mut(4).zip(&sums).zip(&ends) {
+        for ((px, sum), &x1) in out.chunks_exact_mut(N).zip(&sums).zip(&ends) {
             let n = ((x1 - x0) * (y1 - y0)) as u32;
             for (out, &sum) in px.iter_mut().zip(sum) {
                 *out = ((sum + n / 2) / n) as u8;
@@ -197,12 +207,26 @@ pub fn downscale_rgba(width: u32, height: u32, rgba: Vec<u8>, max_dim: u32) -> (
     (dst_w, dst_h, out)
 }
 
+/// Up to this cap an embedded thumbnail will do, if it is not much smaller.
+const THUMBNAIL_MAX_DIM: u32 = 640;
+
 /// Decode HEIF/HEIC bytes to packed RGBA, downscaling so the longest
 /// edge is at most `max_dim` (`0` = no cap).  This is the whole
 /// surface the Kotlin side needs; rotation/mirroring/clean-aperture
 /// are applied by `oc-heif` exactly as in the desktop `ocheic` tool.
+///
+/// For small caps the thumbnail that phones store next to the photo is
+/// used when it has at least 5/8 of the pixels wanted on the longest
+/// edge; the photo itself can only be decoded as a whole.
 pub fn decode_heif_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, DecodeError> {
-    let image = oc_heif::decode_rgba(bytes).map_err(|e| {
+    if (1..=THUMBNAIL_MAX_DIM).contains(&max_dim) {
+        // Whatever is wrong with a thumbnail, the photo can still be fine.
+        if let Ok(Some(thumbnail)) = oc_heif::decode_thumbnail(bytes, max_dim as usize * 5 / 8) {
+            let original = (thumbnail.full_width as u32, thumbnail.full_height as u32);
+            return Ok(capped(thumbnail.image, original, max_dim));
+        }
+    }
+    let image = oc_heif::decode(bytes).map_err(|e| {
         let message = e.0;
         let kind = classify(&message);
         if kind == "invalid" {
@@ -211,23 +235,33 @@ pub fn decode_heif_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, De
             DecodeError::Unsupported { kind, message }
         }
     })?;
-    let original_width = image.width as u32;
-    let original_height = image.height as u32;
-    let (width, height, rgba) = downscale_rgba(
-        original_width,
-        original_height,
-        image.rgba,
-        max_dim,
-    );
-    Ok(DecodedImage {
+    let original = (image.width as u32, image.height as u32);
+    Ok(capped(image, original, max_dim))
+}
+
+fn capped(image: oc_heif::Image, original: (u32, u32), max_dim: u32) -> DecodedImage {
+    let (width, height) = (image.width as u32, image.height as u32);
+    let has_alpha = image.alpha.is_some();
+    let (width, height, rgba) = if has_alpha {
+        downscale_rgba(width, height, image.to_rgba().rgba, max_dim)
+    } else {
+        // An opaque picture is made smaller before it gets the fourth channel.
+        let (width, height, rgb) = downscale::<3>(width, height, image.rgb, max_dim);
+        let mut rgba = vec![255u8; width as usize * height as usize * 4];
+        for (out, px) in rgba.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+            out[..3].copy_from_slice(px);
+        }
+        (width, height, rgba)
+    };
+    DecodedImage {
         width,
         height,
-        original_width,
-        original_height,
-        has_alpha: image.has_alpha,
-        downscaled: width != original_width || height != original_height,
+        original_width: original.0,
+        original_height: original.1,
+        has_alpha,
+        downscaled: (width, height) != original,
         rgba,
-    })
+    }
 }
 
 /// Decode with the default cap ([`DEFAULT_MAX_DIM`]).
@@ -343,6 +377,20 @@ mod tests {
         assert!(capped.downscaled && capped.was_downscaled());
         assert_eq!(capped.rgba.len(), 32 * 24 * 4);
         assert!(!capped.has_alpha);
+    }
+
+    #[test]
+    fn small_caps_use_the_embedded_thumbnail() {
+        let bytes = include_bytes!("../../../crates/oc-heif/tests/data/thumbnail.heic");
+        let full = decode_heif_capped(bytes, 0).unwrap();
+        let small = decode_heif_capped(bytes, 384).unwrap();
+        assert_eq!((small.original_width, small.original_height), (full.width, full.height));
+        assert!(small.downscaled && small.width.max(small.height) <= 384);
+        assert_eq!(small.rgba.len(), (small.width * small.height * 4) as usize);
+        // Too large for the thumbnail: made from the photo.
+        let (width, height) = capped_dimensions(full.width, full.height, 640);
+        let large = decode_heif_capped(bytes, 640).unwrap();
+        assert_eq!((large.width, large.height), (width, height));
     }
 
     #[test]

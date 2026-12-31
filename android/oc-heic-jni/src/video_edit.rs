@@ -1578,8 +1578,9 @@ mod tests {
         b
     }
 
-    fn clip(name: &str) -> String {
-        format!("{}/../../tests/clips/{}", env!("CARGO_MANIFEST_DIR"), name)
+    /// Two seconds of H.264 with one keyframe, 160x120, and AAC.
+    fn clip() -> String {
+        format!("{}/tests/fixtures/av.mp4", env!("CARGO_MANIFEST_DIR"))
     }
 
     #[test]
@@ -1686,7 +1687,7 @@ mod tests {
 
     #[test]
     fn remux_av_copies_samples_and_audio() {
-        let src = clip("sample_av.mp4");
+        let src = clip();
         let out = std::env::temp_dir().join("oc_edit_remux_test.mp4");
         let out_str = out.to_string_lossy().to_string();
         let cfg = RenderConfig::default();
@@ -1722,7 +1723,7 @@ mod tests {
 
     #[test]
     fn remux_trim_mute_drops_audio() {
-        let src = clip("sample_av.mp4");
+        let src = clip();
         let out = std::env::temp_dir().join("oc_edit_remux_trim_test.mp4");
         let out_str = out.to_string_lossy().to_string();
         let mut cfg = RenderConfig::default();
@@ -1730,7 +1731,7 @@ mod tests {
         cfg.trim_start_ns = 1_000_000_000;
         let progress = |_v: u32| {};
         let cancelled = || false;
-        // sample_av has a single keyframe, so a 1s trim is not remuxable and
+        // The clip has a single keyframe, so a 1s trim is not remuxable and
         // falls back to re-encoding; just verify it produces a valid file.
         export_video(&src, &out_str, &cfg, &progress, &cancelled).unwrap();
         let out_movie = oc_mp4::open(&out_str).unwrap();
@@ -1744,7 +1745,7 @@ mod tests {
 
     #[test]
     fn reencode_applies_geometry_and_look() {
-        let src = clip("b8.mp4");
+        let src = clip();
         let out = std::env::temp_dir().join("oc_edit_reencode_test.mp4");
         let out_str = out.to_string_lossy().to_string();
         let mut cfg = RenderConfig::default();
@@ -1762,7 +1763,7 @@ mod tests {
         assert!(entry.hvc_c.is_some());
         let (w, h) = (track.width, track.height);
         assert!(w % 64 == 0 && h % 64 == 0);
-        // 128x96 turned 90 degrees is 96x128 (portrait); the chosen encode
+        // 160x120 turned 90 degrees is 120x160 (portrait); the chosen encode
         // dims must be portrait or square.
         assert!(w <= h, "expected portrait encode dims, got {w}x{h}");
         let mut player = Player::open_with_threads(&out_str, 1).unwrap();
@@ -1779,7 +1780,7 @@ mod tests {
 
     #[test]
     fn export_job_reports_progress() {
-        let src = clip("h264probe.mp4");
+        let src = clip();
         let out = std::env::temp_dir().join("oc_edit_job_test.mp4");
         let out_str = out.to_string_lossy().to_string();
         let cfg = RenderConfig::default();
