@@ -32,6 +32,8 @@ const WRONG_USAGE: i32 = 2;
 const PARTLY: i32 = 3;
 
 pub fn run() -> i32 {
+    // First of all, to leave no time for replacing the file.
+    let held = install::hold_setup();
     unsafe {
         // The setup runs as an administrator, often from the download folder,
         // where anything may lie next to it.
@@ -81,7 +83,7 @@ pub fn run() -> i32 {
         }
         mutex => mutex,
     };
-    if let Err(error) = install::hold_setup() {
+    if let Err(error) = held {
         return tell(quiet, Err(format!("The setup cannot read its own file: {error}")), "");
     }
     if on_arm() {
