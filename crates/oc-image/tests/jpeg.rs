@@ -118,3 +118,32 @@ fn encoded_pictures_come_back() {
     let encoded = encode_jpeg_rgba(picture.width, picture.height, &picture.rgba, 95);
     assert!(mean_difference(&decode(&encoded).unwrap(), &picture) < 2.0);
 }
+
+/// The start of a file up to its first scan, which has the first component only.
+fn several_scans(sof: u8, size: u16, components: u8) -> Vec<u8> {
+    let mut file = vec![0xFF, 0xD8, 0xFF, sof, 0, 8 + 3 * components, 8];
+    file.extend(size.to_be_bytes());
+    file.extend(size.to_be_bytes());
+    file.push(components);
+    for id in 1..=components {
+        file.extend([id, 0x11, 0]);
+    }
+    file.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, if sof == 0xC2 { 0 } else { 63 }, 0]);
+    file.extend([0; 100]);
+    file.extend([0xFF, 0xD9]);
+    file
+}
+
+/// The limit is one of bytes, so that it holds for all kinds of files.
+#[test]
+fn coefficients_have_a_limit() {
+    let refused = |file: &[u8]| oc_image::decode(file).unwrap_err().to_string().contains("too large");
+    for sof in [0xC0, 0xC1, 0xC2] {
+        // Two bytes for each component of each pixel, and 2^30 in all.
+        assert!(refused(&several_scans(sof, 13_400, 3)));
+        assert!(refused(&several_scans(sof, 11_600, 4)));
+        assert!(refused(&several_scans(sof, 16_385, 1)));
+        assert!(!refused(&several_scans(sof, 100, 3)));
+        assert!(!refused(&several_scans(sof, 100, 4)));
+    }
+}

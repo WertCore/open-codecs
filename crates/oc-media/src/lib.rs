@@ -16,6 +16,10 @@ use std::sync::Arc;
 /// photos of phones have 200 million.
 pub const MAX_PICTURE_PIXELS: usize = 1 << 28;
 
+/// The most memory for one form of a picture, such as its samples or its
+/// coefficients: four bytes for each pixel of the largest one.
+pub const MAX_PICTURE_BYTES: usize = 4 * MAX_PICTURE_PIXELS;
+
 /// The pixels of a picture whose size a file claims, or `None` if there are more
 /// than [`MAX_PICTURE_PIXELS`]. To be asked before memory is taken for it.
 pub fn picture_area(width: usize, height: usize) -> Option<usize> {

@@ -401,6 +401,9 @@ fn decode_limited(data: &[u8], max_dim: usize, max_pixels: usize) -> Result<Imag
                     scans = 1;
                     break;
                 }
+                if frame.comps[0].coeffs.is_empty() {
+                    check_coefficients(frame)?;
+                }
                 for c in &mut frame.comps {
                     if c.coeffs.is_empty() {
                         c.coeffs = vec![0i16; c.bw * c.bh * 64];
@@ -427,6 +430,18 @@ fn decode_limited(data: &[u8], max_dim: usize, max_pixels: usize) -> Result<Imag
         None => render(&frame, &tables, ColorKind::of(&frame, adobe_transform)),
     };
     Ok(Image { width: frame.out_width(), height: frame.out_height(), rgba, has_alpha: false })
+}
+
+/// A picture in several scans needs all of its coefficients at once: two bytes
+/// each, for up to four components.
+fn check_coefficients(frame: &Frame) -> Result<()> {
+    let bytes = frame.comps.iter().try_fold(0usize, |sum, c| {
+        sum.checked_add(c.bw.checked_mul(c.bh)?.checked_mul(64 * 2)?)
+    });
+    match bytes {
+        Some(bytes) if bytes <= oc_media::MAX_PICTURE_BYTES => Ok(()),
+        _ => Err("jpeg: picture is too large for several scans".into()),
+    }
 }
 
 /// The contents of the segment whose length is at `pos`.
@@ -495,9 +510,7 @@ fn read_frame(segment: &[u8], progressive: bool, max_dim: usize, max_pixels: usi
         return Err(format!("jpeg: unsupported precision {precision}").into());
     }
     let (width, height) = frame_size(segment)?;
-    // All coefficients of a progressive picture are kept, which takes much more.
-    let most = oc_media::MAX_PICTURE_PIXELS / if progressive { 2 } else { 1 };
-    if width * height > max_pixels.min(most) {
+    if width * height > max_pixels.min(oc_media::MAX_PICTURE_PIXELS) {
         return Err("jpeg: picture is too large".into());
     }
     let count = segment[5] as usize;

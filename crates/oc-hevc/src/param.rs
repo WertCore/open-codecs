@@ -855,8 +855,10 @@ impl Sps {
         }
         sps.width = r.ue()?;
         sps.height = r.ue()?;
-        // Before memory is taken for it. The largest level has 35 million.
-        if sps.width as u64 * sps.height as u64 > 1 << 28 {
+        // Before memory is taken for it: two bytes a sample, and 2^30 in all. The
+        // largest level has 35 million pixels.
+        let half_samples = [2, 3, 4, 6].get(sps.chroma_format_idc as usize).copied().unwrap_or(6);
+        if sps.width as u64 * sps.height as u64 > (1 << 30) / half_samples {
             return Err(Error::InvalidParameterSet("picture is too large"));
         }
         if r.flag()? {

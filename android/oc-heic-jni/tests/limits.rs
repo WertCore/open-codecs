@@ -253,6 +253,19 @@ fn motion_photo() -> Vec<u8> {
     [&jpeg[..2], &[0xFF, 0xE1], &size, xmp.as_bytes(), &jpeg[2..], video].concat()
 }
 
+/// The start of a JPEG file whose components come in scans of their own.
+fn jpeg_in_scans(sof: u8, size: u16, components: u8) -> Vec<u8> {
+    let mut file = vec![0xFF, 0xD8, 0xFF, sof, 0, 8 + 3 * components, 8];
+    file.extend(size.to_be_bytes());
+    file.extend(size.to_be_bytes());
+    file.push(components);
+    (1..=components).for_each(|id| file.extend([id, 0x11, 0]));
+    file.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, if sof == 0xC2 { 0 } else { 63 }, 0]);
+    file.extend([0; 100]);
+    file.extend([0xFF, 0xD9]);
+    file
+}
+
 /// What the app does with a photo or video: a thumbnail, and all of it.
 fn open(file: &[u8]) -> bool {
     let clip = motion::find(&mut Cursor::new(file)).unwrap();
@@ -302,6 +315,14 @@ fn damaged_files_take_little_memory_and_time() {
         ("uncompressed zlib grid", uncompressed(true, true)),
         ("mp4", include_bytes!("fixtures/av.mp4").to_vec()),
     ];
+    // Just more coefficients than are allowed, in small files.
+    for sof in [0xC0, 0xC2] {
+        for (size, components) in [(13_400, 3), (11_600, 4), (16_384, 4)] {
+            PEAK.store(USED.load(Relaxed), Relaxed);
+            assert!(!open(&jpeg_in_scans(sof, size, components)));
+            assert!(PEAK.load(Relaxed) < 10 << 20);
+        }
+    }
     let count = std::env::var("OC_DAMAGED_FILES").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let only = std::env::var("OC_ONLY").unwrap_or_default();
     std::panic::set_hook(Box::new(|info| eprintln!("file {}: {info}", FILE.load(Relaxed))));
