@@ -102,7 +102,13 @@ struct Header {
     fixed_low_bits: u32,
 }
 
-const MAX_SAMPLES: usize = 1 << 16;
+/// Samples per channel of a frame in one frequency band. An extension
+/// substream lasts at most 4096 periods of a clock of 32 to 48 kHz (clause
+/// 7.5.2), and a band has at most twice that sampling frequency (8.2.5).
+const MAX_SAMPLES: usize = 2 * 4096;
+
+/// Channels in a frame, as many as Table 6-22 has mask bits.
+const MAX_CHANNELS: usize = 32;
 
 /// Decodes a lossless frame. `speaker_feeds` repeats a flag of the asset
 /// descriptor that decides about fields of the set headers.
@@ -127,6 +133,10 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Vec<Set>, Error> {
             return Err(Error::Malformed("XLL channel set header checksum"));
         }
         let set = read_set_header(own, &header, &sets, speaker_feeds)?;
+        let earlier: usize = sets.iter().map(|set| set.channels).sum();
+        if earlier + set.channels > MAX_CHANNELS {
+            return Err(Error::Unsupported("XLL frames of more than 32 channels"));
+        }
         sets.push(set);
         position += size;
     }
@@ -135,7 +145,12 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Vec<Set>, Error> {
     let mut r = BitReader::new(data);
     r.set_bit_pos(position * 8);
     let bands = sets.iter().map(|set| set.bands.len()).max().unwrap_or(0);
-    let mut sizes = Vec::new();
+    // Every piece has at least one byte.
+    let pieces: usize = sets.iter().map(|set| set.bands.len()).sum::<usize>() * header.segments;
+    if pieces > data.len() {
+        return Err(Error::Malformed("XLL navigation table size"));
+    }
+    let mut sizes = Vec::with_capacity(pieces);
     for band in 0..bands {
         for _ in 0..header.segments {
             for set in &sets {

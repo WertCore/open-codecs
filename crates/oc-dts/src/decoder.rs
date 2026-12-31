@@ -8,6 +8,7 @@ use crate::extension::{
 };
 use crate::header::WordForm;
 use crate::lossless::{self, CorePcm};
+use crate::smoothing::Smoothing;
 use crate::stream::substreams;
 use crate::subband::{Channel, HISTORY};
 use crate::substream::{component, Asset, Substream};
@@ -154,78 +155,9 @@ pub struct Decoder {
     /// The last sample of the LFE channel, which X96 interpolates from.
     lfe_tail: [f64; 2],
     fixed: Vec<Option<Substream>>,
-    lossless: LosslessBuffer,
+    lossless: Smoothing,
     /// Sampling frequency of the last lossless frame.
     lossless_rate: u32,
-}
-
-/// Lossless data waiting for its turn (clause 7.5.3.4): frames of variable
-/// size are sent at a smoothed rate and may start and end anywhere.
-#[derive(Default)]
-struct LosslessBuffer {
-    data: Vec<u8>,
-    delay: usize,
-    synchronised: bool,
-    stream_id: u32,
-}
-
-/// More than any smoothing buffer the format allows for (240 kB) plus one
-/// extension substream.
-const BUFFER_LIMIT: usize = (240 << 10) + (1 << 20);
-
-impl LosslessBuffer {
-    fn reset(&mut self) {
-        self.data.clear();
-        self.synchronised = false;
-    }
-
-    /// Adds the data of one access unit and returns the lossless frame that
-    /// is due in it, if any.
-    fn push(&mut self, asset: &Asset, data: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        if asset.stream_id != self.stream_id {
-            self.reset();
-            self.stream_id = asset.stream_id;
-        }
-        let start = asset.xll.as_ref().and_then(|xll| xll.start);
-        if !self.synchronised {
-            let Some(start) = start else {
-                return Ok(None);
-            };
-            let data = data
-                .get(start.offset..)
-                .ok_or(Error::Malformed("XLL sync offset"))?;
-            self.data.extend_from_slice(data);
-            self.delay = start.delay;
-            self.synchronised = true;
-        } else {
-            self.data.extend_from_slice(data);
-        }
-        if self.delay > 0 {
-            self.delay -= 1;
-            return Ok(None);
-        }
-        let size = xll::frame_size(&self.data).and_then(|size| match size {
-            Some(size) if size <= self.data.len() => Ok(size),
-            _ => Err(Error::Malformed("XLL frame ends early")),
-        });
-        match size {
-            Ok(size) => {
-                let frame = self.data[..size].to_vec();
-                // Frames start on 32-bit boundaries.
-                let next = ((size + 3) & !3).min(self.data.len());
-                self.data.drain(..next);
-                if self.data.len() > BUFFER_LIMIT {
-                    self.reset();
-                    return Err(Error::Malformed("XLL smoothing buffer overflow"));
-                }
-                Ok(Some(frame))
-            }
-            Err(error) => {
-                self.reset();
-                Err(error)
-            }
-        }
-    }
 }
 
 impl Decoder {
@@ -307,12 +239,14 @@ impl Decoder {
 
         let mut lossless = None;
         let has_lossless = asset.as_ref().is_some_and(|(asset, _)| asset.xll.is_some());
-        if let (true, Some((asset, data))) = (has_lossless, &asset) {
-            let size = asset.xll.map_or(0, |xll| xll.size);
+        let xll_data = asset
+            .as_ref()
+            .and_then(|(asset, data)| Some((asset, asset.xll?, data)));
+        if let Some((asset, xll, data)) = xll_data {
             let data = &data[asset.xll_offset.min(data.len())..];
-            let data = &data[..size.min(data.len())];
+            let data = &data[..xll.size.min(data.len())];
             let feeds = asset.details.as_ref().map_or(true, |d| d.speaker_feeds);
-            match self.lossless.push(asset, data) {
+            match self.lossless.push(&xll, asset.stream_id, data) {
                 Ok(Some(frame)) => match xll::decode(&frame, feeds) {
                     Ok(sets) => {
                         self.lossless_rate = sets[0].header.band_rate();

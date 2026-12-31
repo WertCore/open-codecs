@@ -205,7 +205,7 @@ fn find_extensions(data: &[u8], end_of_audio: usize, frame: &mut CoreFrame) {
             _ if frame.header.extension.is_none() => {}
             // The size counts to the end of the frame, less one in most
             // streams (clause 6.4.2).
-            SYNC_XCH if frame.xch.is_none() && matches!(left - (size >> 6), 0 | 1) => {
+            SYNC_XCH if frame.xch.is_none() && (size >> 6 == left || (size >> 6) + 1 == left) => {
                 frame.xch = Some(at)
             }
             SYNC_X96 if frame.x96.is_none() && (size >> 4) + 1 == left => frame.x96 = Some(at),

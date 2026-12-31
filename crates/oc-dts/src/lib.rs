@@ -18,6 +18,7 @@ pub mod header;
 mod huffman;
 mod layout;
 mod lossless;
+mod smoothing;
 pub mod stream;
 mod subband;
 pub mod substream;
