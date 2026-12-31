@@ -277,7 +277,7 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
             movie.moov_offset = pos;
             movie.moov_size = size;
             let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
-            parse_moov(&data, &mut movie);
+            parse_moov(&data, file_size, &mut movie);
         } else if &typ == b"mdat" {
             movie.mdat_ranges.push((pos + header_len, size - header_len));
         }
@@ -286,7 +286,7 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
     Ok(movie)
 }
 
-fn parse_moov(data: &[u8], movie: &mut Movie) {
+fn parse_moov(data: &[u8], file_size: u64, movie: &mut Movie) {
     if let Some(mvhd) = find_child(data, "mvhd") {
         let mut b = Buf::new(mvhd);
         if let Ok((version, _)) = b.full_box() {
@@ -304,13 +304,19 @@ fn parse_moov(data: &[u8], movie: &mut Movie) {
         }
     }
     for trak in find_children(data, "trak") {
-        if let Some(track) = parse_trak(trak) {
+        if let Some(track) = parse_trak(trak, file_size) {
             movie.tracks.push(track);
         }
     }
 }
 
-fn parse_trak(data: &[u8]) -> Option<Track> {
+/// How many entries of `size` bytes the rest of a table has, whatever count it
+/// starts with.
+fn entries(b: &Buf, size: usize) -> u32 {
+    u32::try_from(b.remaining() / size).unwrap_or(u32::MAX)
+}
+
+fn parse_trak(data: &[u8], file_size: u64) -> Option<Track> {
     let mut track = Track::default();
     if let Some(tkhd) = find_child(data, "tkhd") {
         let mut b = Buf::new(tkhd);
@@ -390,7 +396,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stts);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(1_000_000) {
+        for _ in 0..count.min(entries(&b, 8)) {
             let n = b.u32().unwrap_or(0);
             let d = b.u32().unwrap_or(0);
             track.stts.push((n, d));
@@ -400,7 +406,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(ctts);
         if let Ok((version, _)) = b.full_box() {
             let count = b.u32().unwrap_or(0);
-            for _ in 0..count.min(1_000_000) {
+            for _ in 0..count.min(entries(&b, 8)) {
                 let n = b.u32().unwrap_or(0);
                 let d = b.u32().unwrap_or(0);
                 track.ctts.push((n, if version == 1 { d as i32 } else { d as i32 }));
@@ -414,11 +420,14 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let count = b.u32().unwrap_or(0);
         track.default_sample_size = default_size;
         if default_size == 0 {
-            for _ in 0..count.min(50_000_000) {
+            for _ in 0..count.min(entries(&b, 4)) {
                 track.stsz.push(b.u32().unwrap_or(0));
             }
         } else {
-            for _ in 0..count.min(50_000_000) {
+            // There is no entry per sample to go by, only that a file does not
+            // have more samples than bytes.
+            let room = u32::try_from(file_size).unwrap_or(u32::MAX);
+            for _ in 0..count.min(room) {
                 track.stsz.push(default_size);
             }
         }
@@ -429,7 +438,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let _ = b.u24();
         let field_size = b.u8().unwrap_or(4);
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(entries(&b, 1).saturating_mul(2)) {
             let v = match field_size {
                 4 => {
                     let byte = b.u8().unwrap_or(0);
@@ -446,7 +455,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stco);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(entries(&b, 4)) {
             track.stco.push(b.u32().unwrap_or(0) as u64);
         }
     }
@@ -454,7 +463,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(co64);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(entries(&b, 8)) {
             track.stco.push(b.u64().unwrap_or(0));
         }
     }
@@ -462,7 +471,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stsc);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(1_000_000) {
+        for _ in 0..count.min(entries(&b, 12)) {
             let first = b.u32().unwrap_or(1);
             let spc = b.u32().unwrap_or(0);
             let desc = b.u32().unwrap_or(1);
@@ -473,7 +482,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stss);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(entries(&b, 4)) {
             track.stss.push(b.u32().unwrap_or(0));
         }
     }
@@ -570,5 +579,40 @@ mod edit_tests {
             assert_eq!(parse_elst(&elst(version, &[])), None);
         }
         assert_eq!(parse_elst(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]), None);
+    }
+
+    fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend(name);
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn tables_are_no_longer_than_their_boxes_and_the_file() {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<_>>();
+        let huge = u32::MAX;
+        let movie = |stsz: &[u32]| {
+            let stbl = [
+                atom(b"stts", &words(&[0, huge, 3, 1024])),
+                atom(b"ctts", &words(&[0, huge])),
+                atom(b"stsz", &words(stsz)),
+                atom(b"stco", &words(&[0, huge, 48, 60])),
+                atom(b"stsc", &words(&[0, huge, 1, huge, 1])),
+                atom(b"stss", &words(&[0, huge, 1])),
+            ];
+            let minf = atom(b"minf", &atom(b"stbl", &stbl.concat()));
+            atom(b"moov", &atom(b"trak", &atom(b"mdia", &minf)))
+        };
+        let file = movie(&[0, 0, huge, 10, 20]);
+        let track = &parse(&file).unwrap().tracks[0];
+        assert_eq!(track.stts, [(3, 1024)]);
+        assert_eq!(track.stsz, [10, 20]);
+        assert_eq!(track.stco, [48, 60]);
+        assert_eq!(track.stsc, [(1, huge, 1)]);
+        assert!(track.ctts.is_empty());
+        assert_eq!(track.stss, [1]);
+        let file = movie(&[0, 7, huge]);
+        assert_eq!(parse(&file).unwrap().tracks[0].stsz.len(), file.len());
     }
 }
