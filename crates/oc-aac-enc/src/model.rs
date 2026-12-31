@@ -280,6 +280,7 @@ impl Attacks {
         for part in waiting[1024 + 448..AHEAD].chunks_exact(128) {
             let mut energy = 0f32;
             for &sample in part {
+                let sample = if sample.is_finite() { sample.clamp(-8.0, 8.0) } else { 0.0 };
                 let high = sample - 2.0 * self.last[0] + self.last[1];
                 self.last = [sample, self.last[0]];
                 energy += high * high;

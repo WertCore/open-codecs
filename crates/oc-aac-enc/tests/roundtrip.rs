@@ -1,7 +1,7 @@
 //! What the encoder writes, read by `oc-aac`.
 
 use oc_aac::{parse_audio_specific_config, Decoder};
-use oc_aac_enc::{Encoder, DELAY};
+use oc_aac_enc::{Encoder, FrameEncoder, Sequence, Window, DELAY};
 
 /// A sound of each kind: tones, noise and clicks, by channel, interleaved.
 fn sound(rate: u32, channels: usize, samples: usize) -> Vec<f32> {
@@ -28,9 +28,9 @@ fn there_and_back(rate: u32, channels: usize, bitrate: u32, input: &[f32]) -> (V
     assert_eq!((config.sample_rate, config.channels), (rate, channels));
     let mut packets = Vec::new();
     for part in input.chunks(channels * 777) {
-        encoder.push(part, |packet| packets.push(packet));
+        encoder.push(part, |packet| packets.push(packet)).unwrap();
     }
-    encoder.finish(|packet| packets.push(packet));
+    encoder.finish(|packet| packets.push(packet)).unwrap();
     let mut decoder = Decoder::new(config).unwrap();
     let mut out = Vec::new();
     for packet in &packets {
@@ -91,4 +91,122 @@ fn an_attack_is_not_heard_before_it_starts() {
     let (out, _) = there_and_back(48_000, 1, 128_000, &input);
     // 5 ms is what an ear does not tell apart.
     assert!(out[..12_345 - 240].iter().all(|v| v.abs() < 1e-3));
+}
+
+struct Random(u32);
+
+impl Random {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.0 >> 8) as f32 / (1 << 24) as f32
+    }
+}
+
+const RATES: [u32; 13] = oc_aac::SAMPLE_RATES;
+
+/// Encodes spectra with one kind of window after another, and decodes them.
+fn spectra(rate: u32, channels: usize, frames: usize, mut fill: impl FnMut(usize, usize, bool) -> f32) {
+    for bitrate in [16_000, 128_000, 288_000] {
+        let mut encoder = FrameEncoder::new(rate, channels, bitrate * channels as u32).unwrap();
+        let mut decoder = Decoder::new(parse_audio_specific_config(&encoder.configuration()).unwrap()).unwrap();
+        let mut out = Vec::new();
+        for frame in 0..frames {
+            let sequence = Sequence::new(frame as u8);
+            let short = sequence == Sequence::Short;
+            let values: Vec<[f32; 1024]> =
+                (0..channels).map(|_| std::array::from_fn(|line| fill(frame, line, short))).collect();
+            let windows = vec![Window { sequence, kaiser: [false; 2] }; channels];
+            let packet = encoder.encode_values(&values, &windows).unwrap();
+            assert!(packet.len() <= 768 * channels, "{rate} {channels} {frame}: {}", packet.len());
+            decoder.decode_frame(&packet, &mut out).unwrap_or_else(|e| panic!("{rate} {channels} {frame}: {e}"));
+        }
+        assert_eq!(out.len(), frames * 1024 * channels);
+    }
+}
+
+#[test]
+fn quiet_and_loud_bands_side_by_side() {
+    for rate in RATES {
+        for channels in [1, 2] {
+            // One loud part, in each place, with next to nothing around it.
+            for quiet in [0.0, 1e-30, 0.02, 3.0, 40.0, 3e3] {
+                for loud in [1e5, 1e9] {
+                    let mut random = Random(9);
+                    spectra(rate, channels, 32, |frame, line, short| {
+                        let (at, width) = if short { (line % 128 * 8, 64) } else { (line, 24) };
+                        let sign = random.next() - 0.5;
+                        let inside = (frame * 32..frame * 32 + width).contains(&at);
+                        sign * if inside { loud } else { quiet }
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bands_of_any_level_are_valid() {
+    let mut random = Random(77);
+    let mut levels = Random(3);
+    for rate in RATES {
+        for channels in [1, 2, 6] {
+            let mut level = 0.0;
+            spectra(rate, channels, 40, |frame, line, _| {
+                if line % [4, 8, 16, 52][frame / 4 % 4] == 0 {
+                    // 240 dB, and a third of the bands empty.
+                    level = if levels.next() < 0.3 { 0.0 } else { 10f32.powf(levels.next() * 12.0 - 3.0) };
+                }
+                (random.next() - 0.5) * level
+            });
+        }
+    }
+}
+
+#[test]
+fn short_windows_in_every_grouping() {
+    for rate in [48_000, 16_000, 8_000] {
+        for ends in 0..256usize {
+            let mut random = Random(ends as u32);
+            let mut encoder = FrameEncoder::new(rate, 2, 256_000).unwrap();
+            let mut decoder = Decoder::new(parse_audio_specific_config(&encoder.configuration()).unwrap()).unwrap();
+            // Loudness changes where a group ends.
+            let mut level = [1e8, 1.0][ends >> 7];
+            let mut values = [[0f32; 1024]; 2];
+            for (window, lines) in values[0].chunks_exact_mut(128).enumerate() {
+                if ends >> window & 1 != 0 {
+                    level = 1e8 / level;
+                }
+                lines.iter_mut().for_each(|v| *v = (random.next() - 0.5) * level);
+            }
+            values[1] = values[0].map(|v| v * 0.5);
+            let windows = [Window { sequence: Sequence::Short, kaiser: [true; 2] }; 2];
+            let packet = encoder.encode_values(&values, &windows).unwrap();
+            assert!(packet.len() <= 1536);
+            decoder.decode_frame(&packet, &mut Vec::new()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn sounds_that_are_hard_to_code() {
+    let mut random = Random(5);
+    let special = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MIN_POSITIVE / 8.0, -1e-40, f32::MAX, 0.0, 1.0];
+    let mut sound = |kind: usize, n: usize| match kind {
+        0 => special[(random.next() * 8.0) as usize],
+        // Silence next to full scale, and clicks.
+        1 => if n / 3000 % 2 == 0 { 0.0 } else { (random.next() - 0.5).signum() },
+        2 => if n % 2777 == 0 { 1.0 } else { 0.0 },
+        // A very quiet deep tone with a loud one far above, and the reverse.
+        3 => (n as f32 * 0.01).sin() * 1e-6 + (n as f32 * 2.2).sin(),
+        4 => (n as f32 * 0.01).sin() + (n as f32 * 2.2).sin() * 1e-6,
+        _ => 1e-40,
+    };
+    for rate in RATES {
+        for channels in [1, 2] {
+            for kind in 0..6 {
+                let input: Vec<f32> = (0..20_000).map(|n| sound(kind, n / channels)).collect();
+                there_and_back(rate, channels, 128_000 * channels as u32, &input);
+            }
+        }
+    }
 }

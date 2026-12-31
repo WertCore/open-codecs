@@ -6,11 +6,14 @@ use oc_aac::tables::{SCALEFACTOR_BITS, SCALEFACTOR_CODES, SPECTRAL_BITS, SPECTRA
 use oc_bitstream::BitWriter;
 
 use crate::model::{decibels, Layout, Spectrum};
+use crate::Error;
 
 const LARGEST: usize = 8191;
 /// Added before a value is cut to an integer. Less than a half, as small values are
 /// more frequent than larger ones.
 const ROUND: f32 = 0.4054;
+/// Between scale factors that follow each other.
+const MOST_STEP: i32 = 60;
 const NEVER: u32 = 1 << 24;
 
 struct Powers {
@@ -68,23 +71,31 @@ impl Coded {
                 full[band] = true;
             }
         }
-        // Neighbours may differ by 60. Loud ones win.
-        let used: Vec<usize> = (0..bands).filter(|&band| full[band]).collect();
-        for pair in used.windows(2) {
-            coded.scales[pair[1]] = coded.scales[pair[1]].max(coded.scales[pair[0]] - 60);
-        }
-        for pair in used.windows(2).rev() {
-            coded.scales[pair[0]] = coded.scales[pair[0]].max(coded.scales[pair[1]] - 60);
-        }
-        for &band in &used {
+        let quantise = |values: &mut [i16], scales: &[i32], band: usize| {
             let lines = layout.lines(band);
-            let fine = powers().fine[coded.scales[band] as usize];
-            for ((value, raised), exact) in
-                coded.values[lines.clone()].iter_mut().zip(&raised[lines.clone()]).zip(&spectrum.values[lines])
-            {
-                let size = (raised * fine + ROUND) as i16;
+            let fine = powers().fine[scales[band] as usize];
+            for ((value, raised), exact) in values[lines.clone()].iter_mut().zip(&raised[lines.clone()]).zip(&spectrum.values[lines]) {
+                let size = ((raised * fine + ROUND) as i32).min(LARGEST as i32) as i16;
                 *value = if *exact < 0.0 { -size } else { size };
             }
+        };
+        (0..bands).filter(|&band| full[band]).for_each(|band| quantise(&mut coded.values, &coded.scales, band));
+        // Bands that are written one after the other may differ by 60, and loud ones
+        // win. A band without values has no scale of its own, and a larger scale can
+        // take the values from a band, so this goes on until nothing changes.
+        loop {
+            let used: Vec<usize> = (0..bands).filter(|&band| coded.filled(layout, band)).collect();
+            let before = coded.scales.clone();
+            for pair in used.windows(2) {
+                coded.scales[pair[1]] = coded.scales[pair[1]].max(coded.scales[pair[0]] - MOST_STEP);
+            }
+            for pair in used.windows(2).rev() {
+                coded.scales[pair[0]] = coded.scales[pair[0]].max(coded.scales[pair[1]] - MOST_STEP);
+            }
+            if before == coded.scales {
+                break;
+            }
+            used.into_iter().filter(|&band| before[band] != coded.scales[band]).for_each(|band| quantise(&mut coded.values, &coded.scales, band));
         }
         for group in 0..layout.groups.len() {
             let group = layout.group(group);
@@ -96,7 +107,7 @@ impl Coded {
 
     /// individual_channel_stream() (table 4.50). `info` writes what follows the
     /// global gain.
-    pub fn write(&self, out: &mut BitWriter, layout: &Layout, info: impl Fn(&mut BitWriter)) {
+    pub fn write(&self, out: &mut BitWriter, layout: &Layout, info: impl Fn(&mut BitWriter)) -> Result<(), Error> {
         let long = layout.groups.len() == 1 && layout.groups[0] == 1;
         let sections: Vec<Vec<(u8, usize)>> =
             (0..layout.groups.len()).map(|group| self.sections(layout, group, long)).collect();
@@ -112,7 +123,7 @@ impl Coded {
         // before, or the first.
         let first = (0..books.len()).find(|&band| books[band] != 0 && self.filled(layout, band));
         let global = first.map_or(self.global, |band| self.scales[band]);
-        out.u(global as u32, 8);
+        out.u(u8::try_from(global).map_err(|_| Error::Scale)? as u32, 8);
         info(out);
         for sections in &sections {
             let bits = if long { 5 } else { 3 };
@@ -127,8 +138,10 @@ impl Coded {
         for group in 0..layout.groups.len() {
             for band in layout.group(group).take(self.used_bands).filter(|&band| books[band] != 0) {
                 let scale = if self.filled(layout, band) { self.scales[band] } else { last };
-                let index = (scale - last + 60) as usize;
-                out.u(SCALEFACTOR_CODES[index], SCALEFACTOR_BITS[index] as u32);
+                let index = usize::try_from(scale - last + MOST_STEP).ok().filter(|_| (0..256).contains(&scale));
+                let code = index.and_then(|index| Some((*SCALEFACTOR_CODES.get(index)?, *SCALEFACTOR_BITS.get(index)?)));
+                let (code, bits) = code.ok_or(Error::Scale)?;
+                out.u(code, bits as u32);
                 last = scale;
             }
         }
@@ -139,6 +152,7 @@ impl Coded {
                 write_values(out, &self.values[layout.lines(band)], books[band] as usize);
             }
         }
+        Ok(())
     }
 
     fn filled(&self, layout: &Layout, band: usize) -> bool {

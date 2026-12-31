@@ -34,6 +34,8 @@ const MOST_BITS: usize = 6144;
 pub enum Error {
     SampleRate(u32),
     Channels(usize),
+    /// A scale factor that has no code, which would be a mistake of the encoder.
+    Scale,
 }
 
 impl fmt::Display for Error {
@@ -41,6 +43,7 @@ impl fmt::Display for Error {
         match self {
             Error::SampleRate(rate) => write!(f, "AAC has no sample rate of {rate} Hz"),
             Error::Channels(count) => write!(f, "no AAC channel configuration for {count} channels"),
+            Error::Scale => write!(f, "scale factors are too far apart for AAC"),
         }
     }
 }
@@ -127,6 +130,12 @@ impl FrameEncoder {
         })
     }
 
+    /// For a few packets that cannot wait for the rate to settle: decibels less noise
+    /// than usual to begin with.
+    pub fn with_margin(self, margin: f32) -> FrameEncoder {
+        FrameEncoder { margin, ..self }
+    }
+
     /// The `AudioSpecificConfig` of the stream (1.6.2.1).
     pub fn configuration(&self) -> [u8; 2] {
         let bits = 2 << 11 | (self.config.sample_rate_index as u16) << 7 | (self.config.channel_config as u16) << 3;
@@ -134,16 +143,25 @@ impl FrameEncoder {
     }
 
     /// Channels and windows are in the order of the stream; see
-    /// [`Config::output_order`]. Samples outside of -1 to 1 are kept.
-    pub fn encode(&mut self, samples: &[[f32; 2048]], windows: &[Window]) -> Vec<u8> {
+    /// [`Config::output_order`]. Samples may be up to 8 times as loud as full scale.
+    pub fn encode(&mut self, samples: &[[f32; 2048]], windows: &[Window]) -> Result<Vec<u8>, Error> {
+        let mut values = vec![[0f32; 1024]; samples.len()];
+        for ((samples, window), values) in samples.iter().zip(windows).zip(&mut values) {
+            let samples = samples.map(|v| if v.is_finite() { v.clamp(-8.0, 8.0) } else { 0.0 });
+            mdct::forward(&samples, window.sequence, window.kaiser, values);
+        }
+        self.encode_values(&values, windows)
+    }
+
+    /// Like `encode`, from spectra. Values are finite and below 2 to the power of 31.
+    #[doc(hidden)]
+    pub fn encode_values(&mut self, values: &[[f32; 1024]], windows: &[Window]) -> Result<Vec<u8>, Error> {
         let count = self.config.channels;
-        assert!(samples.len() == count && windows.len() == count);
+        assert!(values.len() == count && windows.len() == count);
         let mut spectra: Vec<Spectrum> = Vec::with_capacity(count);
-        for (channel, (samples, &window)) in samples.iter().zip(windows).enumerate() {
+        for (channel, (values, &window)) in values.iter().zip(windows).enumerate() {
             let low = elements(count).iter().any(|e| matches!(e, Element::Low(c) if *c == channel));
-            let mut values = [0f32; 1024];
-            mdct::forward(samples, window.sequence, window.kaiser, &mut values);
-            spectra.push(self.model.spectrum(&values, window, low));
+            spectra.push(self.model.spectrum(values, window, low));
         }
         for element in elements(count) {
             if let Element::Pair(first) = *element {
@@ -166,19 +184,19 @@ impl FrameEncoder {
         }
 
         let mut margin = self.margin;
-        let mut packet = self.write(&spectra, windows, margin);
+        let mut packet = self.write(&spectra, windows, margin)?;
         // Every decibel is about a sixth of a bit per value. Without any noise
         // allowed nothing fits, with enough of it all values are zero.
         while packet.bit_len() > MOST_BITS * count {
             margin -= 2.0 + (packet.bit_len() as f32 / (MOST_BITS * count) as f32 - 1.0) * 10.0;
-            packet = self.write(&spectra, windows, margin);
+            packet = self.write(&spectra, windows, margin)?;
         }
         let used = packet.bit_len() as f32 / self.target;
         self.margin = (margin + 0.8 * (1.0 - used)).clamp(-12.0, 15.0);
-        packet.into_bytes()
+        Ok(packet.into_bytes())
     }
 
-    fn write(&self, spectra: &[Spectrum], windows: &[Window], margin: f32) -> BitWriter {
+    fn write(&self, spectra: &[Spectrum], windows: &[Window], margin: f32) -> Result<BitWriter, Error> {
         let mut out = BitWriter::new();
         let mut tags = [0u32; 3];
         let mut start = |out: &mut BitWriter, id: u32, tag: usize| {
@@ -190,11 +208,11 @@ impl FrameEncoder {
             match *element {
                 Element::Single(c) => {
                     start(&mut out, 0, 0);
-                    single(&mut out, &spectra[c], windows[c], margin);
+                    single(&mut out, &spectra[c], windows[c], margin)?;
                 }
                 Element::Low(c) => {
                     start(&mut out, 3, 2);
-                    single(&mut out, &spectra[c], windows[c], margin);
+                    single(&mut out, &spectra[c], windows[c], margin)?;
                 }
                 Element::Pair(c) => {
                     start(&mut out, 1, 1);
@@ -202,8 +220,8 @@ impl FrameEncoder {
                     let common = windows[c] == windows[c + 1];
                     out.flag(common);
                     if !common {
-                        single(&mut out, a, windows[c], margin);
-                        single(&mut out, b, windows[c + 1], margin);
+                        single(&mut out, a, windows[c], margin)?;
+                        single(&mut out, b, windows[c + 1], margin)?;
                         continue;
                     }
                     let (mut a_coded, mut b_coded) = (Coded::new(a, margin), Coded::new(b, margin));
@@ -221,19 +239,19 @@ impl FrameEncoder {
                             mask().for_each(|band| out.flag(a.side[band]));
                         }
                     }
-                    a_coded.write(&mut out, &a.layout, |_| ());
-                    b_coded.write(&mut out, &b.layout, |_| ());
+                    a_coded.write(&mut out, &a.layout, |_| ())?;
+                    b_coded.write(&mut out, &b.layout, |_| ())?;
                 }
             }
         }
         out.u(7, 3);
-        out
+        Ok(out)
     }
 }
 
-fn single(out: &mut BitWriter, spectrum: &Spectrum, window: Window, margin: f32) {
+fn single(out: &mut BitWriter, spectrum: &Spectrum, window: Window, margin: f32) -> Result<(), Error> {
     let coded = Coded::new(spectrum, margin);
-    coded.write(out, &spectrum.layout, |out| window_info(out, &spectrum.layout, window, coded.used_bands));
+    coded.write(out, &spectrum.layout, |out| window_info(out, &spectrum.layout, window, coded.used_bands))
 }
 
 /// ics_info() (table 4.6).
@@ -283,30 +301,32 @@ impl Encoder {
 
     /// Takes interleaved samples, in the order of [`Config::output_order`], and gives
     /// each finished packet to `take`.
-    pub fn push(&mut self, samples: &[f32], mut take: impl FnMut(Vec<u8>)) {
+    pub fn push(&mut self, samples: &[f32], mut take: impl FnMut(Vec<u8>)) -> Result<(), Error> {
         let order = self.frames.config.output_order();
         for part in samples.chunks(FRAME * order.len()) {
             for (position, &channel) in order.iter().enumerate() {
                 let samples = part.iter().skip(position).step_by(order.len());
-                self.waiting[channel].extend(samples.map(|v| if v.is_finite() { v.clamp(-8.0, 8.0) } else { 0.0 }));
+                self.waiting[channel].extend(samples);
             }
             while self.waiting[0].len() >= model::AHEAD {
-                take(self.packet());
+                take(self.packet()?);
             }
         }
+        Ok(())
     }
 
     /// The last packets. A decoder gives [`DELAY`] samples, then all that were pushed.
-    pub fn finish(mut self, mut take: impl FnMut(Vec<u8>)) {
+    pub fn finish(mut self, mut take: impl FnMut(Vec<u8>)) -> Result<(), Error> {
         let mut left = self.waiting[0].len();
         while left > 0 {
             self.waiting.iter_mut().for_each(|channel| channel.resize(model::AHEAD.max(channel.len()), 0.0));
-            take(self.packet());
+            take(self.packet()?);
             left = left.saturating_sub(FRAME);
         }
+        Ok(())
     }
 
-    fn packet(&mut self) -> Vec<u8> {
+    fn packet(&mut self) -> Result<Vec<u8>, Error> {
         let count = self.waiting.len();
         // An attack is looked for a packet ahead, as the window before must close.
         let mut next: Vec<bool> = (0..count).map(|c| self.attacks[c].ahead(&self.waiting[c])).collect();
