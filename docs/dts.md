@@ -80,7 +80,8 @@ and the public streams confirm each without it:
   is up to 10.
 * *LFE channel at 96 kHz.* The weights between neighbouring samples are 2097471 and
   6291137 of 2^23, a quarter and three quarters but for 2.5 / 2^16. No other whole
-  numbers fit. The sweeps have a median error of 0.2.
+  numbers fit. The sweeps have a median error of 0.2, and of 0.4 to 0.5 with exact
+  quarters.
 * *Two frequency bands*, below.
 
 ### Two frequency bands
