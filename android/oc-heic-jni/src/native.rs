@@ -30,6 +30,12 @@ const MAX_DIM: usize = 1920;
 /// Re-sync the playback clock when a frame is further behind than this.
 const LATE_DROP_NS: i64 = 300_000_000;
 const AUDIO_CHUNK_FRAMES: usize = 2048;
+/// Audio is written this far ahead of the picture, as much as the stream takes,
+/// so that a picture that takes long to decode does not interrupt the sound.
+const AUDIO_AHEAD_NS: i64 = 100_000_000;
+/// Longest sleep between two looks at the audio stream while a picture stays on
+/// screen: its buffer holds a fifth of a second.
+const AUDIO_REFILL: Duration = Duration::from_millis(60);
 const AUDIO_WOULD_BLOCK: i32 = -884;
 
 pub const EVENT_STATE_CHANGED: u32 = 1;
@@ -1253,7 +1259,13 @@ fn run_session(
                 redraw = false;
             }
             let ctl = lock_ctl(shared);
-            if !ctl.stop && ctl.seek.is_none() && ctl.window_cmd.is_none() && !ctl.playing {
+            // A look that was set since the commands were read must not wait.
+            if !ctl.stop
+                && ctl.seek.is_none()
+                && ctl.window_cmd.is_none()
+                && !ctl.playing
+                && ctl.render_seq == applied_render_seq
+            {
                 drop(shared.cv.wait(ctl));
             }
             continue;
@@ -1308,7 +1320,8 @@ fn run_session(
             }
             let until_ns = {
                 let frame = pending_video.as_ref().unwrap();
-                frame.pts_ns.saturating_add(frame.duration_ns.max(0))
+                let end = frame.pts_ns.saturating_add(frame.duration_ns.max(0));
+                end.saturating_add(AUDIO_AHEAD_NS)
             };
             if has_audio && audio.has_output() {
                 if let Err(e) = audio.pump(
@@ -1332,6 +1345,15 @@ fn run_session(
             let pts_ns = pending_video.as_ref().unwrap().pts_ns;
             let due = clock_start.saturating_add(pts_ns);
             let mut wait_ns = due.saturating_sub(now_ns(base));
+            if has_audio && audio.has_output() && wait_ns > AUDIO_REFILL.as_nanos() as i64 {
+                // The stream runs dry before the picture is due, as in screen
+                // recordings where nothing moves: come back here and refill it.
+                let ctl = lock_ctl(shared);
+                if !ctl.stop && ctl.seek.is_none() && ctl.window_cmd.is_none() && ctl.playing {
+                    drop(shared.cv.wait_timeout(ctl, AUDIO_REFILL));
+                }
+                continue;
+            }
             if wait_ns > 0 {
                 let mut ctl = lock_ctl(shared);
                 while wait_ns > 0 {
