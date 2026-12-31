@@ -16,6 +16,11 @@
 //! the decoder's inverse transform — so FFmpeg, libde265 and our
 //! decoder all accept the stream and agree on it sample for sample.
 
+mod cabac;
+mod video;
+
+pub use video::{EncodedFrame, VideoConfig, VideoEncoder};
+
 use oc_bitstream::BitWriter;
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
