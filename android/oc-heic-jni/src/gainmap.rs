@@ -99,11 +99,7 @@ fn read(map: &[u8], photo: &[u8]) -> Option<GainMap> {
     if info.is_none() && xmp.value("HDRGainMapVersion").is_none() {
         return None;
     }
-    let (width, height) = oc_image::image_size(map).ok()?;
-    if width.checked_mul(height)? > MAX_PIXELS {
-        return None;
-    }
-    let image = oc_image::decode(map).ok()?;
+    let image = oc_image::jpeg::decode_at_most(map, MAX_PIXELS).ok()?;
     let pixels = image.rgba.chunks_exact(4);
     match info {
         Some(info) => {

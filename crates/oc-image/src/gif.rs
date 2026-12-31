@@ -63,6 +63,9 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     if width == 0 || height == 0 {
         return Err("gif: zero dimensions".into());
     }
+    if width * height > crate::MAX_PIXELS {
+        return Err("gif: picture is too large".into());
+    }
     let packed = r.u8()?;
     let _bg = r.u8()?;
     let _aspect = r.u8()?;

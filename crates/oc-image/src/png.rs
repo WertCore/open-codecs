@@ -1,7 +1,18 @@
 //! PNG decoder (ISO/IEC 15948), 1/2/4/8/16-bit, all colour types, Adam7.
 
-use crate::inflate::{crc32, zlib_decode};
+use crate::inflate::{crc32, zlib_decode_at_most};
 use crate::{Image, Result};
+
+/// Start and step of the columns and rows in each pass of Adam7.
+const PASSES: [(usize, usize, usize, usize); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
 
 pub fn is_png(data: &[u8]) -> bool {
     data.len() >= 8 && &data[..8] == b"\x89PNG\r\n\x1a\n"
@@ -89,7 +100,6 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     if idat.is_empty() {
         return Err("png: missing IDAT".into());
     }
-    let raw = zlib_decode(&idat)?;
     let channels = match color {
         0 => 1,
         2 => 3,
@@ -98,6 +108,25 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         6 => 4,
         _ => unreachable!(),
     };
+    if width.checked_mul(height).map_or(true, |pixels| pixels > crate::MAX_PIXELS) {
+        return Err("png: picture is too large".into());
+    }
+    // One byte for the filter comes before each row. More data than that has no
+    // meaning, and may be endless.
+    let rows = |w: usize, h: usize| if w == 0 { 0 } else { h * (1 + (w * channels * depth as usize).div_ceil(8)) };
+    let expected: usize = match interlace {
+        0 => rows(width, height),
+        _ => PASSES
+            .iter()
+            .map(|&(x, y, dx, dy)| {
+                rows(width.saturating_sub(x).div_ceil(dx), height.saturating_sub(y).div_ceil(dy))
+            })
+            .sum(),
+    };
+    let (raw, _) = zlib_decode_at_most(&idat, expected)?;
+    if raw.len() < expected {
+        return Err("png: image data too short".into());
+    }
     let mut rgba = vec![0u8; width * height * 4];
     let mut min_alpha = 255u8;
     if interlace == 0 {
@@ -204,15 +233,6 @@ fn decode_interlaced(
     palette: &[[u8; 3]],
     trns: &[u8],
 ) -> Result<Vec<u8>> {
-    const PASSES: [(usize, usize, usize, usize); 7] = [
-        (0, 0, 8, 8),
-        (4, 0, 8, 8),
-        (0, 4, 4, 8),
-        (2, 0, 4, 4),
-        (0, 2, 2, 4),
-        (1, 0, 2, 2),
-        (0, 1, 1, 2),
-    ];
     let mut out = vec![0u8; width * height * 4];
     let mut offset = 0usize;
     let bpp_bits = channels * depth as usize;
@@ -385,4 +405,39 @@ pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
         return Err("png: zero dimensions".into());
     }
     Ok((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PNG file of the given size whose image data is `len` zeros.
+    fn zeros(width: u32, height: u32, interlace: u8, len: usize) -> Vec<u8> {
+        // Blocks that are stored, and then copies of 258 bytes, in fixed codes.
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8; 4], body: &[u8]| {
+            out.extend((body.len() as u32).to_be_bytes());
+            let data = [&kind[..], body].concat();
+            out.extend(&data);
+            out.extend(crc32(&data).to_be_bytes());
+        };
+        let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        header.extend([8, 0, 0, 0, interlace]);
+        chunk(b"IHDR", &header);
+        chunk(b"IDAT", &crate::inflate::tests::zlib_zeros(len));
+        chunk(b"IEND", b"");
+        out
+    }
+
+    #[test]
+    fn data_that_does_not_belong_to_the_picture_is_not_expanded() {
+        for interlace in [0, 1] {
+            // 12 rows of 13, or the passes of that: 172 bytes and 183.
+            let image = decode(&zeros(13, 12, interlace, 50_000_000)).unwrap();
+            assert_eq!((image.width, image.height, image.pixel(12, 11)), (13, 12, [0, 0, 0, 255]));
+            assert!(decode(&zeros(13, 12, interlace, 160)).is_err());
+            assert!(decode(&zeros(100_000, 100_000, interlace, 1000)).is_err());
+            assert!(decode(&zeros(u32::MAX, u32::MAX, interlace, 1000)).is_err());
+        }
+    }
 }

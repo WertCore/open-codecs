@@ -24,9 +24,6 @@ pub(crate) const ZIGZAG: [usize; 64] = [
 
 const FAST_BITS: u32 = 10;
 
-/// Largest picture that is accepted, in pixels.
-const MAX_PIXELS: usize = 1 << 28;
-
 /// Pictures with fewer output pixels than this are decoded on one thread.
 const THREADED_PIXELS: usize = 1 << 20;
 
@@ -284,50 +281,69 @@ pub fn is_jpeg(data: &[u8]) -> bool {
     data.len() >= 3 && data[0] == 0xff && data[1] == 0xd8
 }
 
+/// The next marker from `pos` on and the contents of its segment, if it has one.
+/// `pos` moves behind both.
+pub(crate) fn next_marker<'a>(data: &'a [u8], pos: &mut usize) -> Option<(u8, Option<&'a [u8]>)> {
+    while *pos + 2 <= data.len() {
+        let (first, marker) = (data[*pos], data[*pos + 1]);
+        if first != 0xff || marker == 0xff || marker == 0 {
+            *pos += 1;
+            continue;
+        }
+        *pos += 2;
+        // These stand alone.
+        if matches!(marker, 0xd0..=0xd9 | 0x01) {
+            return Some((marker, None));
+        }
+        let segment = segment(data, *pos);
+        *pos += segment.map_or(0, |segment| 2 + segment.len());
+        return Some((marker, segment));
+    }
+    None
+}
+
+/// The size of the picture that [`decode`] makes of the same file.
 pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
     let mut pos = 2usize;
-    while pos + 4 <= data.len() {
-        if data[pos] != 0xff {
-            pos += 1;
-            continue;
+    while let Some((marker, segment)) = next_marker(data, &mut pos) {
+        match marker {
+            0xc0..=0xc2 => return frame_size(segment.ok_or("jpeg: truncated segment")?),
+            0xd9 | 0xda => break,
+            _ if segment.is_none() && !matches!(marker, 0xd0..=0xd8 | 0x01) => break,
+            _ => {}
         }
-        let m = data[pos + 1];
-        if m == 0xff {
-            pos += 1;
-            continue;
-        }
-        if m == 0xd8 || m == 0x01 || (0xd0..=0xd7).contains(&m) {
-            pos += 2;
-            continue;
-        }
-        if m == 0xd9 || m == 0xda {
-            break;
-        }
-        let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-        if (0xc0..=0xc3).contains(&m) && pos + 9 <= data.len() {
-            let h = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as usize;
-            let w = u16::from_be_bytes([data[pos + 7], data[pos + 8]]) as usize;
-            if w == 0 || h == 0 {
-                return Err("jpeg: zero dimensions".into());
-            }
-            return Ok((w, h));
-        }
-        if len < 2 {
-            break;
-        }
-        pos += 2 + len;
     }
     Err("jpeg: no SOF marker".into())
+}
+
+/// Width and height from the contents of an SOF segment.
+fn frame_size(segment: &[u8]) -> Result<(usize, usize)> {
+    let &[_, h1, h0, w1, w0, _, ..] = segment else { return Err("jpeg: bad SOF".into()) };
+    let (width, height) = (u16::from_be_bytes([w1, w0]) as usize, u16::from_be_bytes([h1, h0]) as usize);
+    if width == 0 || height == 0 {
+        return Err("jpeg: zero dimensions".into());
+    }
+    Ok((width, height))
 }
 
 pub fn decode(data: &[u8]) -> Result<Image> {
     decode_near(data, 0)
 }
 
+/// [`decode`] that gives up on a picture of more than `max_pixels`, before it
+/// takes memory for it.
+pub fn decode_at_most(data: &[u8], max_pixels: usize) -> Result<Image> {
+    decode_limited(data, 0, max_pixels)
+}
+
 /// Decodes at the smallest of 1/8, 1/4, 1/2 and the full size whose longest edge
 /// is at least about `max_dim` (up to an eighth less), or at the full size for
 /// 0. [`image_size`] has the original size.
 pub fn decode_near(data: &[u8], max_dim: usize) -> Result<Image> {
+    decode_limited(data, max_dim, crate::MAX_PIXELS)
+}
+
+fn decode_limited(data: &[u8], max_dim: usize, max_pixels: usize) -> Result<Image> {
     if !is_jpeg(data) {
         return Err("jpeg: bad signature".into());
     }
@@ -342,25 +358,14 @@ pub fn decode_near(data: &[u8], max_dim: usize) -> Result<Image> {
     let mut picture: Option<Vec<u8>> = None;
     let mut scans = 0usize;
     let mut pos = 2usize;
-    while pos + 2 <= data.len() {
-        if data[pos] != 0xff || data[pos + 1] == 0xff || data[pos + 1] == 0 {
-            pos += 1;
-            continue;
-        }
-        let marker = data[pos + 1];
-        pos += 2;
-        if marker == 0xd9 {
-            break;
-        }
-        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
-            continue;
-        }
-        let segment = match segment(data, pos) {
+    while let Some((marker, segment)) = next_marker(data, &mut pos) {
+        let segment = match segment {
             Some(segment) => segment,
+            None if marker == 0xd9 => break,
+            None if matches!(marker, 0xd0..=0xd8 | 0x01) => continue,
             None if scans > 0 => break,
             None => return Err("jpeg: truncated segment".into()),
         };
-        pos += 2 + segment.len();
         match marker {
             0xdb => read_quant_tables(segment, &mut tables)?,
             0xc4 => read_huffman_tables(segment, &mut tables)?,
@@ -378,7 +383,7 @@ pub fn decode_near(data: &[u8], max_dim: usize) -> Result<Image> {
                 if frame.is_some() {
                     return Err("jpeg: more than one frame".into());
                 }
-                frame = Some(read_frame(segment, marker == 0xc2, max_dim)?);
+                frame = Some(read_frame(segment, marker == 0xc2, max_dim, max_pixels)?);
             }
             0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
                 return Err("jpeg: lossless, hierarchical and arithmetic coding are not supported".into());
@@ -481,7 +486,7 @@ fn read_huffman_tables(mut segment: &[u8], tables: &mut Tables) -> Result<()> {
     Ok(())
 }
 
-fn read_frame(segment: &[u8], progressive: bool, max_dim: usize) -> Result<Frame> {
+fn read_frame(segment: &[u8], progressive: bool, max_dim: usize, max_pixels: usize) -> Result<Frame> {
     if segment.len() < 6 {
         return Err("jpeg: bad SOF".into());
     }
@@ -489,12 +494,8 @@ fn read_frame(segment: &[u8], progressive: bool, max_dim: usize) -> Result<Frame
     if precision != 8 {
         return Err(format!("jpeg: unsupported precision {precision}").into());
     }
-    let height = u16::from_be_bytes([segment[1], segment[2]]) as usize;
-    let width = u16::from_be_bytes([segment[3], segment[4]]) as usize;
-    if width == 0 || height == 0 {
-        return Err("jpeg: zero dimensions".into());
-    }
-    if width * height > MAX_PIXELS {
+    let (width, height) = frame_size(segment)?;
+    if width * height > max_pixels.min(crate::MAX_PIXELS) {
         return Err("jpeg: picture is too large".into());
     }
     let count = segment[5] as usize;

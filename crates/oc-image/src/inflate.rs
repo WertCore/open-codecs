@@ -150,6 +150,13 @@ const DIST_EXTRA: [u8; 30] = [
 /// Inflate raw DEFLATE data starting at `pos` in `data`.  Returns the
 /// output and the byte offset just past the compressed stream.
 pub fn inflate_at(data: &[u8], start: usize) -> Result<(Vec<u8>, usize), String> {
+    let (out, end) = inflate_at_most(data, start, usize::MAX)?;
+    Ok((out, end.ok_or("deflate: unexpected end of data")?))
+}
+
+/// [`inflate_at`] that stops as soon as there are more than `max_len` bytes. It
+/// then returns `max_len` of them, and `None` for the end of the stream.
+pub fn inflate_at_most(data: &[u8], start: usize, max_len: usize) -> Result<(Vec<u8>, Option<usize>), String> {
     let mut bits = Bits::new(data, start);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -166,6 +173,9 @@ pub fn inflate_at(data: &[u8], start: usize) -> Result<(Vec<u8>, usize), String>
                     return Err("deflate: stored block length mismatch".into());
                 }
                 for _ in 0..len {
+                    if out.len() == max_len {
+                        return Ok((out, None));
+                    }
                     let b = bits.read_byte_aligned()?;
                     out.push(b);
                 }
@@ -248,6 +258,9 @@ pub fn inflate_at(data: &[u8], start: usize) -> Result<(Vec<u8>, usize), String>
                 };
                 loop {
                     let sym = lit.decode(&mut bits)? as usize;
+                    if out.len() == max_len && sym != 256 {
+                        return Ok((out, None));
+                    }
                     if sym < 256 {
                         out.push(sym as u8);
                     } else if sym == 256 {
@@ -268,9 +281,13 @@ pub fn inflate_at(data: &[u8], start: usize) -> Result<(Vec<u8>, usize), String>
                         if distance == 0 || distance > out.len() {
                             return Err("deflate: distance beyond output".into());
                         }
-                        for _ in 0..len {
+                        let room = max_len - out.len();
+                        for _ in 0..len.min(room) {
                             let b = out[out.len() - distance];
                             out.push(b);
+                        }
+                        if len > room {
+                            return Ok((out, None));
                         }
                     }
                 }
@@ -285,11 +302,17 @@ pub fn inflate_at(data: &[u8], start: usize) -> Result<(Vec<u8>, usize), String>
     // `bit` were already advanced past in `pos`, so give them back.
     bits.align();
     let unread_bytes = (bits.nbits / 8) as usize;
-    Ok((out, bits.pos - unread_bytes))
+    Ok((out, Some(bits.pos - unread_bytes)))
 }
 
 /// Inflate a zlib (RFC 1950) stream, verifying the header and Adler-32.
 pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(zlib_decode_at_most(data, usize::MAX)?.0)
+}
+
+/// [`zlib_decode`] that stops as soon as there are more than `max_len` bytes. It
+/// then returns `max_len` of them without a check, and `false`.
+pub fn zlib_decode_at_most(data: &[u8], max_len: usize) -> Result<(Vec<u8>, bool), String> {
     if data.len() < 6 {
         return Err("zlib: stream too short".into());
     }
@@ -305,7 +328,8 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < start {
         return Err("zlib: truncated dictionary header".into());
     }
-    let (out, end) = inflate_at(data, start)?;
+    let (out, end) = inflate_at_most(data, start, max_len)?;
+    let Some(end) = end else { return Ok((out, false)) };
     if end + 4 > data.len() {
         return Err("zlib: missing checksum".into());
     }
@@ -313,5 +337,56 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     if adler32(&out) != expected {
         return Err("zlib: Adler-32 mismatch".into());
     }
-    Ok(out)
+    Ok((out, true))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A stream of `len` zeros that is about a thousandth of that long.
+    pub(crate) fn zlib_zeros(len: usize) -> Vec<u8> {
+        let (mut out, mut bits, mut count) = (vec![0x78, 1], 0u64, 0);
+        let mut put = |code: u64, len: u32, out: &mut Vec<u8>| {
+            bits |= code << count;
+            count += len;
+            while count >= 8 {
+                out.push(bits as u8);
+                bits >>= 8;
+                count -= 8;
+            }
+        };
+        // Fixed codes: a zero, copies of 258 from one before, more zeros, the end.
+        put(0b011, 3, &mut out);
+        put(0b0000_1100, 8, &mut out);
+        for _ in 0..(len - 1) / 258 {
+            put(0b1010_0011, 8, &mut out);
+            put(0, 5, &mut out);
+        }
+        for _ in 0..(len - 1) % 258 {
+            put(0b0000_1100, 8, &mut out);
+        }
+        put(0, 7, &mut out);
+        put(0, 7, &mut out);
+        // Adler-32 of zeros: 1, and their number.
+        out.extend(((len as u32 % 65521) << 16 | 1).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn output_is_limited() {
+        for len in [1, 258, 259, 1000, 100_000] {
+            let data = zlib_zeros(len);
+            assert_eq!(zlib_decode(&data).unwrap(), vec![0; len]);
+            assert_eq!(zlib_decode_at_most(&data, len).unwrap(), (vec![0; len], true));
+            for max in [0, 1, len / 2, len - 1] {
+                assert_eq!(zlib_decode_at_most(&data, max.min(len - 1)).unwrap(), (vec![0; max.min(len - 1)], false));
+            }
+        }
+        // Blocks that are only stored.
+        let mut stored = vec![0x78, 1, 1, 5, 0, 0xFA, 0xFF, 1, 2, 3, 4, 5];
+        stored.extend(adler32(&[1, 2, 3, 4, 5]).to_be_bytes());
+        assert_eq!(zlib_decode_at_most(&stored, 5).unwrap(), (vec![1, 2, 3, 4, 5], true));
+        assert_eq!(zlib_decode_at_most(&stored, 3).unwrap(), (vec![1, 2, 3], false));
+    }
 }

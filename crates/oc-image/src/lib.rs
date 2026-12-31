@@ -37,6 +37,11 @@ impl From<&str> for Error {
     }
 }
 
+/// The largest picture that is decoded, in pixels.
+pub(crate) const MAX_PIXELS: usize = 1 << 28;
+/// Profiles have a few KB, or some hundred for printers.
+const MAX_PROFILE: usize = 4 << 20;
+
 /// The ICC profile in a PNG, JPEG or WebP file. The decoders do not apply it.
 pub fn icc_profile(data: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| data.get(at..at.checked_add(4)?)?.try_into().ok();
@@ -50,7 +55,8 @@ pub fn icc_profile(data: &[u8]) -> Option<Vec<u8>> {
                     b"iCCP" => {
                         // A name, its end, and the kind of compression.
                         let name = body.iter().position(|&b| b == 0)?;
-                        return inflate::zlib_decode(body.get(name + 2..)?).ok();
+                        let (profile, whole) = inflate::zlib_decode_at_most(body.get(name + 2..)?, MAX_PROFILE).ok()?;
+                        return whole.then_some(profile);
                     }
                     b"PLTE" | b"IDAT" | b"IEND" => return None,
                     _ => at += size + 12,
@@ -61,22 +67,17 @@ pub fn icc_profile(data: &[u8]) -> Option<Vec<u8>> {
             // In parts, each with its number and the number of all.
             const NAME: &[u8] = b"ICC_PROFILE\0";
             let mut parts = Vec::new();
-            let mut at = 2;
-            while let Some(&[0xFF, marker, high, low]) = data.get(at..at + 4) {
-                if marker == 0xFF {
-                    at += 1;
-                    continue;
-                }
-                let size = u16::from_be_bytes([high, low]) as usize;
-                if matches!(marker, 0xDA | 0xD9) || size < 2 {
-                    break;
-                }
-                if let Some([number, _, part @ ..]) = data.get(at + 4..at + 2 + size)?.strip_prefix(NAME) {
-                    if marker == 0xE2 {
-                        parts.push((*number, part));
+            let mut pos = 2;
+            while let Some((marker, segment)) = jpeg::next_marker(data, &mut pos) {
+                match (marker, segment) {
+                    (0xda | 0xd9, _) => break,
+                    (0xe2, Some(segment)) => {
+                        if let Some([number, _, part @ ..]) = segment.strip_prefix(NAME) {
+                            parts.push((*number, part));
+                        }
                     }
+                    _ => {}
                 }
-                at += 2 + size;
             }
             parts.sort_by_key(|&(number, _)| number);
             let profile: Vec<u8> = parts.into_iter().flat_map(|(_, part)| part).copied().collect();
@@ -235,6 +236,11 @@ mod tests {
         chunk.extend([0; 4]);
         let with = [&png[..33], &chunk, &png[33..]].concat();
         assert_eq!(icc_profile(&with), Some(profile.clone()));
+        // One that expands to more than any profile has.
+        let zlib = inflate::tests::zlib_zeros(1 << 30);
+        assert!(zlib.len() < 9 << 20);
+        let chunk = [&((zlib.len() + 3) as u32).to_be_bytes()[..], b"iCCPa\0\0", &zlib, &[0; 4]].concat();
+        assert_eq!(icc_profile(&[&png[..33], &chunk, &png[33..]].concat()), None);
 
         let jpeg = encode_jpeg_rgba(1, 1, &[1, 2, 3, 255], 90);
         assert_eq!(icc_profile(&jpeg), None);
@@ -256,5 +262,28 @@ mod tests {
                 icc_profile(&file[..len]);
             }
         }
+    }
+
+    /// The frame that is decoded is the one whose size is known, whatever else
+    /// looks like a frame.
+    #[test]
+    fn a_jpeg_has_one_size() {
+        let small = encode_jpeg_rgba(8, 8, &[9; 256], 90);
+        let large = encode_jpeg_rgba(64, 48, &[200; 64 * 48 * 4], 90);
+        // Stray bytes that could be read as a segment around all of the header,
+        // up to another picture after the end of the first.
+        let to_small = (large.len() - 2) as u16;
+        let stray = [&[0xFF, 0][..], &(to_small + 2).to_be_bytes()].concat();
+        let file = [&large[..2], &stray, &large[2..], &small[2..]].concat();
+        let image = decode(&file).unwrap();
+        assert_eq!(image_size(&file).unwrap(), (image.width, image.height));
+        assert_eq!((image.width, image.height), (64, 48));
+        assert!(jpeg::decode_at_most(&file, 64 * 48).is_ok());
+        assert!(jpeg::decode_at_most(&file, 64 * 48 - 1).is_err());
+        // A frame of a kind that is not decoded does not count either.
+        let sof = file.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        let mut other = file;
+        other[sof + 1] = 0xC9;
+        assert!(decode(&other).is_err());
     }
 }

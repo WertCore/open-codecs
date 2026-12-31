@@ -52,7 +52,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     let top_down = height < 0;
     let width = width.unsigned_abs() as usize;
     let height = height.unsigned_abs() as usize;
-    if width == 0 || height == 0 || width > 65536 || height > 65536 {
+    if width == 0 || height == 0 || width > 65536 || height > 65536 || width * height > crate::MAX_PIXELS {
         return Err("bmp: invalid dimensions".into());
     }
     let mut masks_off = 14 + 40;
