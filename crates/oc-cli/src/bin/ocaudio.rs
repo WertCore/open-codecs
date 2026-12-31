@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use oc_aac::{AdtsReader, Decoder};
@@ -40,11 +40,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Lossless audio does not go through the floats of the others.
     match oc_cli::alac::find(&data).and_then(|track| match track {
-        Some(track) => write_alac(&args[0], &track, &args[1], raw).map(Some),
+        Some(track) => track
+            .write(Path::new(&args[1]), raw)
+            .map(|frames| Some((track, frames))),
         None => Ok(None),
     }) {
-        Ok(Some(())) => return ExitCode::SUCCESS,
+        Ok(Some((track, frames))) => {
+            eprintln!(
+                "{}: ALAC in {}, {} Hz, {} channel(s), {} bits, {frames} frames",
+                args[0],
+                track.container,
+                track.config.sample_rate,
+                track.config.channels,
+                track.config.bit_depth
+            );
+            return ExitCode::SUCCESS;
+        }
         Ok(None) => {}
         Err(error) => {
             eprintln!("{}: {error}", args[0]);
@@ -81,69 +94,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
-}
-
-/// Decode an Apple Lossless track into a WAVE file of its own bit depth, or
-/// with `raw` into floats.  The file grows as packets are decoded; what comes
-/// before a damaged packet stays in it.
-fn write_alac(
-    input: &str,
-    track: &oc_cli::alac::Track<'_>,
-    output: &str,
-    raw: bool,
-) -> Result<(), String> {
-    let config = &track.config;
-    let (depth, channels) = (config.bit_depth, config.channels as u16);
-    let header = |len| {
-        oc_wav::pcm_header(channels, config.sample_rate, depth, config.channel_mask(), len)
-            .map_err(|error| error.to_string())
-    };
-    let failed = |error: io::Error| format!("{output}: {error}");
-    // Not before the first packet turned out to be good.
-    let create = || -> io::Result<BufWriter<fs::File>> {
-        let mut file = BufWriter::new(fs::File::create(output)?);
-        if !raw {
-            let header = header(0).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-            file.write_all(&header)?;
-        }
-        Ok(file)
-    };
-    let mut out: Option<BufWriter<fs::File>> = None;
-    let mut bytes = Vec::new();
-    let mut written = 0u64;
-    let decoded = track.decode(|samples| {
-        let file = match &mut out {
-            Some(file) => file,
-            none => none.insert(create()?),
-        };
-        bytes.clear();
-        if raw {
-            let scale = 1.0 / (1u64 << (depth - 1)) as f32;
-            bytes.extend(samples.iter().flat_map(|&s| (s as f32 * scale).to_le_bytes()));
-        } else {
-            oc_wav::pack_pcm(samples, depth, &mut bytes);
-        }
-        written += bytes.len() as u64;
-        file.write_all(&bytes)
-    });
-    if out.is_none() && decoded.is_ok() {
-        out = Some(create().map_err(failed)?);
-    }
-    if let Some(mut file) = out {
-        if !raw {
-            if written % 2 != 0 {
-                file.write_all(&[0]).map_err(failed)?;
-            }
-            file.seek(SeekFrom::Start(0)).map_err(failed)?;
-            file.write_all(&header(written)?).map_err(failed)?;
-        }
-        file.flush().map_err(failed)?;
-    }
-    eprintln!(
-        "{input}: ALAC in {}, {} Hz, {channels} channel(s), {depth} bits, {} frames",
-        track.container, config.sample_rate, decoded?
-    );
-    Ok(())
 }
 
 fn decode(data: &[u8]) -> Result<Wav, String> {

@@ -311,15 +311,25 @@ pub fn pack_pcm(samples: &[i32], bits: u32, out: &mut Vec<u8>) {
     let bits = bits.clamp(1, 32);
     let bytes = bits.div_ceil(8) as usize;
     let shift = 8 * bytes as u32 - bits;
+    let start = out.len();
+    out.resize(start + samples.len() * bytes, 0);
+    let out = &mut out[start..];
     match bytes {
         // Bytes are unsigned.
-        1 => out.extend(samples.iter().map(|&s| (s << shift) as u8 ^ 0x80)),
-        2 => out.extend(samples.iter().flat_map(|&s| ((s << shift) as i16).to_le_bytes())),
-        _ => {
-            for &s in samples {
-                out.extend_from_slice(&(s << shift).to_le_bytes()[..bytes]);
+        1 => {
+            for (to, &s) in out.iter_mut().zip(samples) {
+                *to = (s << shift) as u8 ^ 0x80;
             }
         }
+        2 => pack::<2>(samples, shift, out),
+        3 => pack::<3>(samples, shift, out),
+        _ => pack::<4>(samples, shift, out),
+    }
+}
+
+fn pack<const BYTES: usize>(samples: &[i32], shift: u32, out: &mut [u8]) {
+    for (to, &s) in out.chunks_exact_mut(BYTES).zip(samples) {
+        to.copy_from_slice(&(s << shift).to_le_bytes()[..BYTES]);
     }
 }
 
@@ -341,9 +351,10 @@ pub fn pcm_header(
     let bytes = bits.div_ceil(8) as u16;
     let extensible = bits > 16 || bits % 8 != 0 || channels > 2;
     let fmt_len: u32 = if extensible { 40 } else { 16 };
-    let riff_len = 4 + 8 + fmt_len as u64 + 8 + data_len + (data_len & 1);
-    let riff_len = u32::try_from(riff_len)
-        .map_err(|_| Error("the audio is too long for a WAVE file (4 GiB)".into()))?;
+    let riff_len = data_len
+        .checked_add(4 + 8 + fmt_len as u64 + 8 + (data_len & 1))
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or_else(|| Error("the audio is too long for a WAVE file (4 GiB)".into()))?;
     let block_align = channels
         .checked_mul(bytes)
         .ok_or_else(|| Error("too many channels for a WAVE file".into()))?;
@@ -506,7 +517,12 @@ mod tests {
                 assert_eq!(data, want);
             }
         }
-        assert!(pcm_header(2, 48000, 24, 3, u32::MAX as u64).is_err());
+        // The largest file has a RIFF size that just fits 32 bits.
+        let most = u32::MAX as u64 - 60;
+        assert!(pcm_header(2, 48000, 24, 3, most - 1).is_ok());
+        for len in [most + 1, u32::MAX as u64, u64::MAX] {
+            assert!(pcm_header(2, 48000, 24, 3, len).is_err());
+        }
     }
 
     #[test]
