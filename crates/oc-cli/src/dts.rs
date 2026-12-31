@@ -113,21 +113,26 @@ pub fn is_matroska_dts(codec_id: &str) -> bool {
 }
 
 fn mp4_packets<'a>(data: &'a [u8], track: &oc_mp4::Track) -> Result<Vec<&'a [u8]>, String> {
-    let packets = track
-        .sample_table()
-        .into_iter()
-        .map(|(offset, size)| {
-            let start = usize::try_from(offset).ok()?;
-            data.get(start..start.checked_add(size as usize)?)
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or("a sample runs past the end of the file")?;
+    let samples = mp4_samples(track, data.len() as u64)?;
+    // They lie within the data, so they are `usize`.
+    let packet = |(offset, size): (u64, u32)| &data[offset as usize..][..size as usize];
+    Ok(samples.into_iter().map(packet).collect())
+}
+
+/// Offset and size of the samples of a track, checked against the size of the
+/// file before anything is read.
+pub fn mp4_samples(track: &oc_mp4::Track, file_size: u64) -> Result<Vec<(u64, u32)>, String> {
+    let samples = track.sample_table();
+    let ends = |&(offset, size): &(u64, u32)| offset.checked_add(size as u64);
+    if !samples.iter().all(|s| ends(s).is_some_and(|end| end <= file_size)) {
+        return Err("a sample runs past the end of the file".into());
+    }
     // Samples can be anywhere, so the table of a small file could name the
     // same ones over and over.
-    if packets.iter().map(|p| p.len() as u64).sum::<u64>() > data.len() as u64 {
+    if samples.iter().map(|&(_, size)| size as u64).sum::<u64>() > file_size {
         return Err("the samples of the DTS track are larger than the file".into());
     }
-    Ok(packets)
+    Ok(samples)
 }
 
 /// Describes a stream by its first access units.

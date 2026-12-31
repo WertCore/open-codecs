@@ -7,7 +7,7 @@ mod writer;
 
 use std::path::PathBuf;
 
-use oc_cli::dts::{describe, find, Summary};
+use oc_cli::dts::{describe, find, mp4_samples, Summary};
 use oc_dts::{Options, Profile};
 use oc_mkv::mux::{mux, MuxSample, MuxTrack};
 use writer::{core_frame, lossless_substream, xll_frame, CoreChannel, Random, Start};
@@ -161,6 +161,22 @@ fn files_without_a_good_unit_leave_no_output() {
     assert!(find(&[]).unwrap().is_none());
     assert!(find(&wave(&[0; 4000])).unwrap().is_none());
     assert!(find(b"RIFF").unwrap().is_none());
+}
+
+#[test]
+fn mp4_tables_are_checked_against_the_file() {
+    let track = |sizes: &[u32], offsets: &[u64]| oc_mp4::Track {
+        stsz: sizes.to_vec(),
+        stco: offsets.to_vec(),
+        stsc: vec![(1, 1, 1)],
+        ..Default::default()
+    };
+    let check = |track: oc_mp4::Track| mp4_samples(&track, 100);
+    assert_eq!(check(track(&[40, 60], &[0, 40])).unwrap(), [(0, 40), (40, 60)]);
+    assert!(check(track(&[61], &[40])).unwrap_err().contains("past the end"));
+    assert!(check(track(&[u32::MAX], &[0])).is_err());
+    assert!(check(track(&[1], &[u64::MAX])).is_err());
+    assert!(check(track(&[60, 60], &[0, 0])).unwrap_err().contains("larger"));
 }
 
 #[test]

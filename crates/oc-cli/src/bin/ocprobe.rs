@@ -333,12 +333,16 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             }
             if entry.is_dts() {
                 let mut file = File::open(path)?;
-                let table = track.sample_table();
-                let first = table.iter().take(32).map(|&(offset, size)| {
-                    oc_mp4::read_at(&mut file, offset, size as usize)
-                });
-                let first = first.collect::<std::io::Result<Vec<_>>>()?;
-                dts_fields(first.iter().map(Vec::as_slice));
+                match oc_cli::dts::mp4_samples(track, file.metadata()?.len()) {
+                    Ok(samples) => {
+                        let first = samples.iter().take(32).map(|&(offset, size)| {
+                            oc_mp4::read_at(&mut file, offset, size as usize)
+                        });
+                        let first = first.collect::<std::io::Result<Vec<_>>>()?;
+                        dts_fields(first.iter().map(Vec::as_slice));
+                    }
+                    Err(error) => field("audio", &format!("DTS, {error}")),
+                }
             }
             if let Some(colr) = &entry.colr {
                 field("colr", colr);
