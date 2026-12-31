@@ -52,7 +52,7 @@ output proven against reference-oracle decoders.
 | Video encode | **HEVC intra encoder** + MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
 | Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. `uncC` block packing and Brotli/zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, ICC colour management, `mini` (incl. HDR/gain-map), `msf1` image sequences | `oc-heif` |
 | Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MPEG audio** (MPEG-1/2/2.5 Layer III bit-exact; Layer II bit-exact to f32 rounding; Layer I matches mp1float to f32 rounding; joint stereo decodes for both layers) · **WAVE** reader/writer | `oc-aac`, `oc-mp3`, `oc-wav` |
-| Platform | Shared bitstream code, shared frame threading, shared media types, MP4 + Matroska/WebM containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-bitstream`, `oc-threads`, `oc-media`, `oc-mp4`, `oc-mkv`, `oc-codecs`, `oc-mft`, `oc-dshow` |
+| Platform | Shared bitstream code, shared frame threading, shared media types, MP4 + Matroska/WebM containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-bitstream`, `oc-threads`, `oc-media`, `oc-mp4`, `oc-mkv`, `oc-codecs`, `oc-mft`, `oc-dshow`, `oc-setup` |
 
 Full status matrix, corpus description and per-codec notes:
 [docs/details.md](docs/details.md#status).
@@ -75,6 +75,11 @@ cargo build --release
 # HEVC still encoder (Annex B, or .mp4 by output suffix)
 ./target/release/ochevcenc frame.yuv out.265 --qp 32
 ```
+
+To play files with the codecs in Windows Media Player, Media Player and other
+Windows apps, build the installer with
+`cargo run --release -p oc-setup --bin ocpackage`; see
+[Installing the codecs on Windows](docs/details.md#installing-the-codecs-on-windows).
 
 Testing needs the reference tools and generated clips described in
 [Testing](docs/details.md#testing) — populate `.tools/` first, then

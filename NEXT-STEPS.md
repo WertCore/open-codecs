@@ -262,6 +262,14 @@ Remaining work:
   presentation timestamps would need timestamp plumbing through the
   oc-media codec interface.
 
+**Installer for the codecs. Done, to be tried on Windows.** `crates/oc-setup`
+is a single program that installs all codecs or a choice of them for 64-bit
+and 32-bit players, changes the choice and uninstalls; `ocpackage` builds it.
+See "Installing the codecs on Windows" in `docs/details.md`. Left to do: a
+signature, SIMD for 32-bit players, and Windows on ARM. macOS lets players use
+the decoders of others only as Media Extensions, which need a provisioning
+profile from Apple.
+
 **Elevated installer. Done.** `install.ps1 -MediaFoundation` relaunches
 itself with `Start-Process -Verb RunAs` and runs `regsvr32 oc_mft.dll`, so the
 Media Foundation keys land in `HKLM`; `uninstall.ps1` reverses it. The

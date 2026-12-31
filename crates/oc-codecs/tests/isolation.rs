@@ -63,4 +63,6 @@ fn a_platform_build_links_only_the_codecs_it_names() {
         }
         assert!(codecs_in(&tree(package, "")).is_empty(), "{package}");
     }
+    // The installer carries the DLLs and needs no decoder itself.
+    assert!(codecs_in(&tree("oc-setup", "")).is_empty());
 }

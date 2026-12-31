@@ -177,6 +177,7 @@ crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, D
 crates/oc-codecs codec registry: adapters implementing oc-media::Codec, and ALL
 crates/oc-mft Media Foundation decoder transform (oc_mft.dll)
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
+crates/oc-setup  installer for the codecs on Windows, and ocpackage, which builds it
 crates/oc-fuzz   what the fuzz examples of the codecs share
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
@@ -352,6 +353,56 @@ feature, append it to `ALL`, and run the tests. The DirectShow filter derives it
 uid and its input subtypes from the FOURCC list, and `install.ps1` creates the
 shell associations from the extension list, so neither the filter nor the
 installer needs editing for a new codec.
+
+## Installing the codecs on Windows
+
+`open-codecs-<version>-setup.exe` makes the decoders available to the players
+that are there: Windows Media Player, the new Media Player and whatever else
+uses Media Foundation or DirectShow. It installs no player and takes over no
+file type. All codecs are chosen to begin with; *Only these codecs* lets you
+pick. Start it again, or use *Modify* in **Settings > Apps > Installed apps**,
+to change the choice, and *Uninstall* there to remove everything.
+
+```
+open-codecs-setup.exe --quiet                    # all codecs, no window
+open-codecs-setup.exe --quiet --codecs hevc,av1  # these, and no others
+open-codecs-setup.exe --list
+open-codecs-setup.exe --uninstall --quiet
+```
+
+It is for the whole computer and needs an administrator, because Media
+Foundation looks for decoders nowhere else. The DLLs go to
+`%ProgramFiles%\open-codecs`, once for 64-bit and once for 32-bit players:
+neither kind can load the DLLs of the other. They need no Visual C++ runtime.
+A DLL that a player has loaded is moved out of the way, and deleted when
+Windows starts the next time.
+
+`cargo run --release -p oc-setup --bin ocpackage` builds it, into
+`target\installer`. That takes the Rust targets `x86_64-pc-windows-msvc` and
+`i686-pc-windows-msvc`; with `--abi gnullvm` and the linkers of llvm-mingw it
+also works on another system. `--sign PROGRAM` runs a program of yours on each
+DLL and on the setup.
+
+What to know:
+
+* The setup is not signed, so Windows warns about it when it is downloaded.
+* The H.264 decoder does not do interlaced, 10-bit or 4:2:2 video, and the
+  H.266 one only intra pictures. Both are registered below the decoders of
+  Windows, so that these keep playing what they can.
+* 32-bit players get the decoders without SIMD, which is written for 64 bits
+  only. For 1080p on one thread, H.264 is about eight times and HEVC almost
+  three times slower than in a 64-bit player.
+* A player still needs something that reads the file. Windows does MP4 and
+  Matroska.
+* Windows on ARM is not supported yet.
+* `install.ps1` below is for work on the codecs. It registers the same
+  classes, so use one or the other.
+
+The registration of a choice is in the DLLs: `regsvr32 /n /i:hevc,av1
+oc_mft.dll` registers these codecs and removes the others.
+`crates/oc-setup/tests/players.rs` looks for the codecs as a player does and
+compares the result with the choice. All this was tested in Wine, not yet on
+Windows itself.
 
 ## Native playback, no conversion
 
