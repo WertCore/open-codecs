@@ -2,7 +2,7 @@
 //! oc-codecs registry.
 //!
 //! Accepts an IVF file (`.ivf`), an MP4 file with a `vp08` video track,
-//! or a Matroska file with a `V_VP8` video track, and writes the shown
+//! a Matroska file with a `V_VP8` video track, or an AVI file, and writes the shown
 //! frames as raw planar YUV: one byte per sample at 8 bits. Frame order
 //! is display order, exactly as the decoder emits it (hidden altref
 //! frames are not emitted).
@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use oc_media::{fourcc, Codec, Frame};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocvp8decode <input.ivf|input.mp4|input.mkv> <output.yuv> [--frames N]");
+    eprintln!("usage: ocvp8decode <input.ivf|input.mp4|input.mkv|input.avi> <output.yuv> [--frames N]");
     ExitCode::from(2)
 }
 
@@ -139,6 +139,32 @@ fn main() -> ExitCode {
                 break;
             }
         }
+    } else if oc_avi::is_avi(&data) {
+        let movie = match oc_avi::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => return fail(format!("{}: {error}", args[0])),
+        };
+        let track = match movie.video_track() {
+            Some(track) => track,
+            None => return fail("no video track"),
+        };
+        if track.codec != oc_avi::Codec::Vp8 {
+            return fail(format!(
+                "unsupported AVI video codec {} ({}), not VP8",
+                track.codec_tag,
+                track.codec.name()
+            ));
+        }
+        let tix = match movie.track_index(track.number) {
+            Some(i) => i,
+            None => return fail("video track missing from track list"),
+        };
+        for sample in movie.samples.iter().filter(|s| s.track == tix) {
+            feed!(sample.data);
+            if frames.len() >= limit {
+                break;
+            }
+        }
     } else if data.len() >= 32 && &data[0..4] == b"DKIF" {
         let mut pos = 32usize;
         while pos + 12 <= data.len() {
@@ -155,7 +181,7 @@ fn main() -> ExitCode {
             pos += size;
         }
     } else {
-        return fail("input is neither an MP4 file, a Matroska file, nor a VP8 IVF stream");
+        return fail("input is neither an MP4, Matroska or AVI file, nor a VP8 IVF stream");
     }
     for frame in decoder.flush() {
         match frame {
