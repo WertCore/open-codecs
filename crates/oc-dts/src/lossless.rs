@@ -33,6 +33,7 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
         sample_rate: rate,
         bits,
     };
+    let scales = core_scales(&sets);
     for set in &mut sets {
         let header = &set.header;
         if header.band_rate() != rate || header.interpolation != 1 {
@@ -54,7 +55,9 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
         }
         for (ch, samples) in set.samples.iter_mut().enumerate() {
             if header.independent >> ch & 1 == 0 {
-                add_core(samples, speakers[ch], header.resolution, rate, core)?;
+                let scale = scales[out.samples.len() + ch];
+                let shift = 24 - header.resolution;
+                add_core(samples, speakers[ch], scale, shift, rate, core)?;
             }
         }
         if header.embedded && !header.primary {
@@ -68,15 +71,20 @@ pub fn assemble(sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error>
         out.speakers.extend(speakers);
         out.samples.append(&mut set.samples);
     }
+    let limit = 1 << (bits - 1);
+    for v in out.samples.iter_mut().flatten() {
+        *v = (*v).clamp(-limit, limit - 1);
+    }
     Ok(out)
 }
 
-/// Adds the core channel at the same place, rounded to the resolution of the
-/// lossless signal.
+/// Adds the core channel at the same place, multiplied by `scale` (Q16) and
+/// rounded to the resolution of the lossless signal.
 fn add_core(
     samples: &mut [i32],
     speaker: u32,
-    resolution: u32,
+    scale: i64,
+    shift: u32,
     rate: u32,
     core: Option<&CorePcm>,
 ) -> Result<(), Error> {
@@ -96,22 +104,37 @@ fn add_core(
             "lossless residual and core differ in length",
         ));
     }
-    let shift = 24 - resolution;
     let half = (1 << shift) >> 1;
     for (v, &lossy) in samples.iter_mut().zip(lossy) {
-        *v = v.wrapping_add((lossy as i32 + half) >> shift);
+        let lossy = (lossy as i64 * scale + (1 << 15)) >> 16;
+        *v = v.wrapping_add(((lossy + half) >> shift) as i32);
     }
     Ok(())
 }
 
-/// Clause 8.6.2.4 with the arithmetic of C.9: `inverse` is in Q16, `gains`
-/// are in Q15.
-fn undo_downmix(samples: &mut [i32], inverse: i32, gains: &[i32], sources: &[Vec<i32>]) {
-    if inverse != 1 << 16 {
-        for v in samples.iter_mut() {
-            *v = ((*v as i64 * inverse as i64 + (1 << 15)) >> 16) as i32;
+/// What the core has to be multiplied by, in Q16, for each channel of all
+/// sets in order.
+///
+/// A mix embedded in lower channels is scaled down to leave room for it. The
+/// core carries that scale; the lossless residual is coded for the source
+/// level, which the public 7.1 streams show and which is why C.9 has decoders
+/// use the inverse scale only within products.
+fn core_scales(sets: &[Set]) -> Vec<i64> {
+    let mut scales: Vec<i64> = Vec::new();
+    for set in sets {
+        if set.header.embedded && !set.header.primary {
+            for (scale, target) in scales.iter_mut().zip(&set.header.downmix) {
+                *scale = (*scale * target.inverse_scale as i64 + (1 << 15)) >> 16;
+            }
         }
+        scales.resize(scales.len() + set.header.channels, 1 << 16);
     }
+    scales
+}
+
+/// Takes the channels of a set out of a lower channel (8.6.2.4) with the
+/// arithmetic of C.9: `inverse` is in Q16, `gains` are in Q15.
+fn undo_downmix(samples: &mut [i32], inverse: i32, gains: &[i32], sources: &[Vec<i32>]) {
     for (&gain, source) in gains.iter().zip(sources) {
         let gain = (inverse as i64 * gain as i64 + (1 << 15)) >> 16;
         if gain != 0 {
