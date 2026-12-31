@@ -3,8 +3,7 @@
 #
 # Lossy formats are compared as floats; the limits are steps of 24 bits.
 # Lossless ones are compared as integers with FFmpeg in bit exact mode, where
-# 0 is the gate. The files with another limit are the known gaps listed in
-# docs/dts.md. FFmpeg leaves out the first frames of some files, so the ends
+# 0 is the gate. FFmpeg leaves out the first frames of some files, so the ends
 # are lined up.
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -75,8 +74,11 @@ $cases = @(
   @{ f = 'master_audio_7.1_24bit.dts';      says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch, lossless'; limit = 0; skip = 16384 },
   @{ f = 'dtsx_7.1.4_24bit.dts';            says = 'DTS:X';                                  limit = 0; skip = 16384 },
   @{ f = 'xll_71_24_48_768_1.dtshd';        says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch, lossless'; limit = 0 },
-  @{ f = 'xll_71_24_96_768.dtshd';          says = 'DTS-HD MA, 24 bit, 96000 Hz, 8 ch';      limit = 64;   gap = $true },
-  @{ f = 'xll_x96_51_24_96_1509.dtshd';     says = 'DTS-HD MA, 24 bit, 96000 Hz, 6 ch';      limit = 64;   gap = $true },
+  @{ f = 'xll_71_24_96_768.dtshd';          says = 'DTS-HD MA, 24 bit, 96000 Hz, 8 ch, lossless'; limit = 0 },
+  @{ f = 'xll_x96_51_24_96_1509.dtshd';     says = 'DTS-HD MA, 24 bit, 96000 Hz, 6 ch, lossless'; limit = 0 },
+  @{ f = 'xll_51_16_192_768_0.dtshd';       says = 'DTS-HD MA, 16 bit, 192000 Hz, 6 ch, lossless'; limit = 0 },
+  # Its first frame starts without a state, which FFmpeg does not output.
+  @{ f = 'xll_51_16_192_768_1.dtshd';       says = 'DTS-HD MA, 16 bit, 192000 Hz, 6 ch';  limit = 0 },
   @{ f = 'xll_xch_61_24_48_768.dtshd';      says = 'DTS-HD MA, 24 bit, 48000 Hz, 7 ch, lossless'; limit = 0 }
 )
 foreach ($c in $cases) {
@@ -97,16 +99,13 @@ foreach ($c in $cases) {
   $skip = if ($c.skip) { $c.skip } else { 0 }
   $most = [DtsCompare]::Largest($ours, $theirs, (-not $lossless), $skip)
   $note = "largest difference {0:0.0} of 2^23" -f $most
-  if ($c.gap) { $note += ' (known gap)' }
   Check $c.f ($most -ge 0 -and $most -le $c.limit -and $log.Contains($c.says)) $note
 }
 
-# Content above 48 kHz is left out, and said to be.
-foreach ($name in 'xll_51_16_192_768_0.dtshd', 'xll_51_16_192_768_1.dtshd') {
-  $file = Join-Path $corpus $name
-  if (-not (Test-Path $file)) { continue }
+$file = Join-Path $corpus 'dtsx_7.1.4_24bit.dts'
+if (Test-Path $file) {
   $probe = (& $ocprobe $file 2>&1) -join "`n"
-  Check $name ($probe -match '16 bit, 96000 Hz, 6 ch' -and $probe -match '192000 Hz; what lies above') ''
+  Check 'ocprobe' ($probe -match 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch' -and $probe -match 'DTS:X') $probe
 }
 
 # The same audio out of every container.

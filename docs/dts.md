@@ -10,10 +10,10 @@ where the standard contradicts itself or the streams, and what is still open.
 |---|---|
 | Core | All channel arrangements of the standard up to five channels, LFE with both rates, prediction, vector coded high bands, intensity and sum/difference coding. All four stored forms: 16 and 14 bits a word in both byte orders |
 | XCH, XXCH, X96, XBR | DTS-ES, 6.1 and 7.1, 96/24, DTS-HD High Resolution Audio; channels mixed into the core are taken out again |
-| XLL | DTS-HD Master Audio with or without a core, several channel sets, 16 to 24 bits, coded low bits, smoothing buffer, embedded downmixes. Not exact for every stream, see [How exact](#how-exact) |
+| XLL | DTS-HD Master Audio with or without a core, several channel sets, 16 to 24 bits, coded low bits, smoothing buffer, embedded downmixes, up to 192 kHz |
 | Core only | `Options::core_only`, `ocaudio --core` |
 | DTS:X | The channel bed. `Frame::beyond` says that there is more; the standard does not describe it |
-| 176.4 and 192 kHz | Only the lower band, as audio of 88.2 or 96 kHz. `Frame::source_rate` has the real rate |
+| 352.8 and 384 kHz | Only the lowest of four bands, as audio of 88.2 or 96 kHz. `Frame::source_rate` has the real rate. No sample |
 
 Dynamic range and downmix values are read; they are not applied.
 
@@ -24,12 +24,13 @@ or 32 channels, with sets of different rates or widths, or without a speaker mas
 Of several audio assets or presentations the first one is decoded.
 
 Lossy formats come out as `f32`. Lossless frames are integers of the depth of the
-source, and `Frame::lossless` is true only where every step to them is settled (see
-[Open](#open)).
+source, and `Frame::lossless` is true only where every step to them is settled. Two
+things make it false: something listed under [Open](#open), and the first frame of a
+stream above 96 kHz with a mix, see [Two frequency bands](#two-frequency-bands).
 
 ## Constants that are not printed
 
-Three sets of numbers are needed and not in the standard. All are in
+Some numbers are needed and not in the standard. The three large sets are in
 `crates/oc-dts/src/measured.bin`:
 
 | | Size | What the standard has |
@@ -68,6 +69,40 @@ What shows that they are right:
   printed filter D.8 the LFE channel has a median error of 27 steps, with the
   measured one 0.2.
 
+Lossless audio above 48 kHz needs a few more. They were measured from FFmpeg alone,
+and the public streams confirm each without it:
+
+* *64 band filter bank, integer system.* C.3.6 leaves its scale open. The transform
+  has a factor of the root of 1/2 and the window a gain of 512, with 24 bits for the
+  largest constant. Pulses in single subbands show it: only in this scale are the
+  results of the transform whole numbers. The sweeps at 96 kHz come out clean, with
+  a median error of 0.3 steps at most; with the scale of the 32 band filter bank it
+  is up to 10.
+* *LFE channel at 96 kHz.* The weights between neighbouring samples are 2097471 and
+  6291137 of 2^23, a quarter and three quarters but for 2.5 / 2^16. No other whole
+  numbers fit. The sweeps have a median error of 0.2.
+* *Two frequency bands*, below.
+
+### Two frequency bands
+
+Above 96 kHz a lossless stream has two bands. The standard says so and does not say
+how they become one signal. `crates/oc-dts/src/bands.rs` does it with a pair of
+orthogonal filters of 16 taps: four lifting steps that change the level by the root of
+two, then eight rotations of three lifting steps, and between them a delay of the low
+band by one sample. Each step has a constant in Q23 and is rounded. The structure and
+the 20 constants come from a linear fit to FFmpeg's output, its factorisation, and the
+pattern that each rounding leaves. 81,920 samples have no difference.
+
+The proof needs no decoder. Every frame carries seven history values for each channel
+(8.5.2.4), the state of the encoder's filter. The state that this decoder has reached
+at that point is the same in 50 of 50 cases on the public streams. The test
+`the_band_filter_has_the_state_of_the_encoder` repeats this:
+`OC_DTS_SAMPLES=<directory> cargo test -p oc-dts --lib -- --ignored`.
+
+The first frame of a stream takes its state from those values. For a channel that
+contains a mix of others they belong to the mix, so there the state starts from zero,
+and the frame does not count as lossless.
+
 DTS Express needs tables that are not printed either. They were not measured, so it
 is rejected.
 
@@ -95,7 +130,7 @@ sweep test or, for XBR, by the reference output beside them:
   Those below 1 are multiples of 0.000064, and all of them are 10^((n - 64) / 40)
   rounded to that unit, which gives the missing digits. Nothing was measured for this.
 * *LFE at 96 kHz.* Table 6-11 has a filter of five taps that lies half a sample off.
-  Encoders double the rate along straight lines, a quarter from each neighbour.
+  Encoders double the rate along straight lines, about a quarter from each neighbour.
 * *96 kHz lossless streams with an X96 core.* The residual is one to the core
   without X96.
 * *XBR.* The sum of core and residual is not limited to 24 bits.
@@ -110,23 +145,19 @@ ones with FFmpeg in its bit exact mode.
 | Streams | Largest difference |
 |---|---|
 | Core, DTS-ES, 96/24, High Resolution | 4 |
-| `xll_51_24_48_768`, `xll_51_24_48_none`, `xll_71_24_48_768_0`, `xll_71_24_48_768_1`, `xll_xch_61_24_48_768` | 0 |
+| All nine `xll_*` files: 48, 96 and 192 kHz, 16 and 24 bits, 5.1 to 7.1, with and without a core | 0 |
 | `master_audio_7.1_24bit`, 1172 frames | 0 in all but the first, where FFmpeg is silent |
 | `dtsx_7.1.4_24bit`, channel bed | 0 in the second of its two frames; FFmpeg's first is not usable |
-| `xll_71_24_96_768` | **60**; 0 on two channels |
-| `xll_x96_51_24_96_1509` | **37** |
-| `xll_51_16_192_768_0` and `_1` | not compared: only the lower band is decoded |
 
-The public lossless streams at 48 kHz are all exact.
+FFmpeg leaves out the first frames of the `xll_*` files, which are not compared.
 
 ## Open
 
-* The core interpolated to 96 kHz differs in the last bits: the rounding inside the
-  64 band filter bank is not known.
-* The filter that joins frequency bands above 48 kHz is not in the standard.
 * LFE at 128 times its rate in lossless streams: no sample.
+* Four frequency bands, at 352.8 and 384 kHz: no sample.
+* DTS Express, and the height channels and objects of DTS:X.
 
-Frames that depend on any of these have `Frame::lossless` false.
+Lossless frames that depend on the first two have `Frame::lossless` false.
 
 ## Damaged input
 

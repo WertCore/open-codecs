@@ -344,13 +344,13 @@ New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
-**DTS and DTS-HD. In progress.** `crates/oc-dts` decodes the core, XCH, XXCH, X96,
+**DTS and DTS-HD. Done.** `crates/oc-dts` decodes the core, XCH, XXCH, X96,
 XBR and the lossless extension from ETSI TS 102 114, `ocaudio` and `ocprobe` read it
 from raw, WAVE, Matroska, MP4 and MPEG-TS files, and `tests/dts.ps1` compares the FATE
 samples with FFmpeg. On one thread of an M2 it takes 45 to 64 % of FFmpeg's time.
-Open, with numbers in `docs/dts.md`: exact output for lossless streams at
-96 kHz with a core; the filter for 176.4 and 192 kHz; DTS Express, whose tables are not published; the player; speed on a real
-x86_64 CPU.
+Lossless output is exact on all public streams, up to 192 kHz. Open (`docs/dts.md`):
+DTS Express, whose tables are not published; the height channels and objects of
+DTS:X; 384 kHz; the player; speed on a real x86_64 CPU.
 
 **MPEG-TS demuxing. Done.** `crates/oc-ts` is a dependency-free ISO/IEC
 13818-1 demuxer: 188-byte transport packets, bare or in M2TS, PAT/PMT (including PMT packets
