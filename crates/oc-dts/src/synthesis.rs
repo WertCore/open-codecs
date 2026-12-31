@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 
 use crate::core::{LfeSample, LFE_HISTORY};
 use crate::subband::{HIGH, LOW};
-use crate::tables;
+use crate::{measured, tables};
 
 /// The number system of a filter bank.
 pub trait Real:
@@ -836,6 +836,25 @@ pub fn interpolate_lfe<T: System>(lfe: &[LfeSample], factor: usize, out: &mut Ve
     }
 }
 
+/// The interpolation by 64 of the core behind a lossless residual, in the
+/// integer system.
+pub fn interpolate_lossless_lfe(lfe: &[LfeSample]) -> Vec<f64> {
+    static FILTER: OnceLock<[f64; 512]> = OnceLock::new();
+    let filter =
+        FILTER.get_or_init(|| measured::lossless_lfe_filter().map(|v| v as f64 / (1 << 23) as f64));
+    let mut out = vec![0.0; (lfe.len() - LFE_HISTORY) * 64];
+    for (n, out) in out.chunks_exact_mut(64).enumerate() {
+        for (tap, filter) in filter.chunks_exact(64).enumerate() {
+            let sample = lfe[LFE_HISTORY + n - tap].lossless as f64;
+            for (out, c) in out.iter_mut().zip(filter) {
+                *out += sample * c;
+            }
+        }
+        out.iter_mut().for_each(|v| *v = Real::round(*v).clip());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,7 +969,7 @@ mod tests {
             let mut out = Vec::new();
             let sample = LfeSample {
                 whole: 1 << 20,
-                real: 0.0,
+                ..LfeSample::default()
             };
             interpolate_lfe::<f64>(&[sample; 16], factor, &mut out);
             assert_eq!(out.len(), 8 * factor);

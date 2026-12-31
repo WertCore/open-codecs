@@ -7,7 +7,7 @@
 use oc_bitstream::BitReader;
 
 use crate::huffman::{books, Decoder};
-use crate::{tables, vq, Error};
+use crate::{measured, tables, Error};
 
 pub const BANDS: usize = 32;
 /// Samples the subband predictor looks back.
@@ -346,7 +346,7 @@ pub fn read_high_frequency(
     for ((c, side), channel) in set.iter().zip(sides).zip(channels) {
         let rows = &mut channel.rows[HISTORY + subframe.start..][..subframe.parts * 8];
         for band in c.vq_start..c.bands {
-            let vector = vq::high_frequency(r.u(10)? as usize);
+            let vector = measured::high_frequency(r.u(10)? as usize);
             let scale = side.scales[band][0] as i64;
             for (row, v) in rows.iter_mut().zip(vector) {
                 row[band] = clip24((v as i64 * scale + 8) >> 4);
@@ -417,7 +417,7 @@ pub fn read_audio(
             let band = predicted.trailing_zeros() as usize;
             predicted &= predicted - 1;
             if band < c.bands {
-                let coefficients = vq::adpcm(side.predictor[band] as usize);
+                let coefficients = measured::adpcm(side.predictor[band] as usize);
                 predict(
                     &mut channel.rows,
                     start,

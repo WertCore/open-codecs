@@ -11,7 +11,7 @@ use crate::subband::{
     read_joint_scale, read_linear, read_side, scale_factor, scale_joint, Channel, Coding, Earlier,
     Gain, ScaleReader, BANDS, HISTORY,
 };
-use crate::{tables, vq, Error};
+use crate::{measured, tables, Error};
 
 const SYNC_XBR: u32 = 0x655e_315e;
 /// Subbands with the frequency extension.
@@ -466,7 +466,7 @@ impl X96<'_> {
                     }
                     1 => {
                         for rows in rows.chunks_mut(16) {
-                            let vector = vq::high_frequency(r.u(10)? as usize);
+                            let vector = measured::high_frequency(r.u(10)? as usize);
                             for (row, v) in rows.iter_mut().zip(vector) {
                                 row[band] = ((v as i64 * scale as i64 + 8) >> 4) as i32;
                             }
@@ -506,7 +506,7 @@ impl X96<'_> {
         for ((c, side), channel) in set.iter().zip(sides).zip(out.iter_mut()) {
             for band in first_band..c.end {
                 if let Some(index) = side.predictor[band] {
-                    let coefficients = vq::adpcm(index as usize);
+                    let coefficients = measured::adpcm(index as usize);
                     predict(&mut channel.rows, start, count, band, coefficients);
                 }
             }

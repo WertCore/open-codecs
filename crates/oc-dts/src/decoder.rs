@@ -12,7 +12,9 @@ use crate::smoothing::Smoothing;
 use crate::stream::substreams;
 use crate::subband::{Channel, HISTORY};
 use crate::substream::{component, Asset, Substream};
-use crate::synthesis::{interpolate_lfe, Filter, Real, Synthesis, System};
+use crate::synthesis::{
+    interpolate_lfe, interpolate_lossless_lfe, Filter, Real, Synthesis, System,
+};
 use crate::{layout, xll, Error};
 
 /// What a decoder should do with a stream.
@@ -483,7 +485,12 @@ impl Decoder {
         }
         if header.lfe_factor > 0 {
             let mut out = Vec::with_capacity(blocks * 64);
-            interpolate_lfe(&self.core.lfe, header.lfe_factor, &mut out);
+            if lossy.keep_mix && header.lfe_factor == 64 {
+                let exact = interpolate_lossless_lfe(&self.core.lfe);
+                out.extend(exact.into_iter().map(T::from_f64));
+            } else {
+                interpolate_lfe(&self.core.lfe, header.lfe_factor, &mut out);
+            }
             if lossy.wide {
                 out = self.double_lfe(&out);
             }

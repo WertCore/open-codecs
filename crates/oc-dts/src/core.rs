@@ -20,11 +20,13 @@ const SYNC_AUX: u32 = 0x9a11_05a0;
 pub const LFE_HISTORY: usize = 8;
 
 /// A decimated LFE sample in both number systems. Clause 5.6 prints the step
-/// size as 0.035; the integer one takes the entry of D.2.1 that stands for it.
+/// size as 0.035; the integer one takes the entry of D.2.1 that stands for it,
+/// and the one behind lossless residuals has a rounding of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LfeSample {
     pub whole: i32,
     pub real: f32,
+    pub lossless: i32,
 }
 
 /// Decoding state and samples of the core channels.
@@ -180,12 +182,15 @@ fn read_lfe(r: &mut BitReader, count: usize, lfe: &mut Vec<LfeSample>) -> Result
     for _ in 0..count {
         lfe.push(LfeSample {
             whole: r.u(8)? as u8 as i8 as i32,
-            real: 0.0,
+            ..LfeSample::default()
         });
     }
     let scale = subband::scale_factor(r.u(8)? as usize, true)?;
     let gain = Gain::new(tables::STEP_LOSSY[11], scale);
     for sample in &mut lfe[start..] {
+        // 0.035 in Q27, cut off; the product keeps four bits until the end.
+        let fine = (4_697_620 * scale as i64 + (1 << 22)) >> 23;
+        sample.lossless = subband::clip24((sample.whole as i64 * fine) >> 4);
         sample.real = (sample.whole as f64 * scale as f64 * 0.035) as f32;
         sample.whole = gain.apply(sample.whole);
     }

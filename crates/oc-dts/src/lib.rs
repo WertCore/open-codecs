@@ -18,13 +18,13 @@ pub mod header;
 mod huffman;
 mod layout;
 mod lossless;
+mod measured;
 mod smoothing;
 pub mod stream;
 mod subband;
 pub mod substream;
 mod synthesis;
 mod tables;
-mod vq;
 mod xll;
 
 pub use decoder::{Decoder, Frame, Options, Profile, Samples};
