@@ -75,6 +75,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-dts"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+]
+
+[[package]]
 name = "oc-fuzz"
 version = "0.1.0"
 dependencies = [
