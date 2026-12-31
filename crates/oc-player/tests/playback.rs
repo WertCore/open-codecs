@@ -164,6 +164,86 @@ fn damaged_audio_is_silent_for_as_long() {
     }
 }
 
+fn sound(player: &mut Player) -> Vec<f32> {
+    let next = || player.next_audio(1000).unwrap().map(|chunk| chunk.samples);
+    std::iter::from_fn(next).flatten().collect()
+}
+
+#[test]
+fn sound_after_a_seek_is_that_from_the_start() {
+    for name in ["aac.mp4", "mp3.mp4", "mp3.mkv", "pcm.wav"] {
+        let mut player = open(name, 1);
+        let info = player.info().audio.clone().unwrap();
+        let channels = usize::from(info.channels);
+        let all = sound(&mut player);
+        assert!(all.len() > 20_000, "{name}");
+        let length = (all.len() / channels * 1000 / info.sample_rate as usize) as i64;
+        for percent in [90, 10, 1, 50, 0, 33, 99] {
+            let ms = length * percent / 100;
+            player.seek(ms * 1_000_000).unwrap();
+            let first = player.next_audio(1).unwrap().unwrap();
+            let off = first.pts_ns - ms * 1_000_000;
+            assert!(off.abs() < 50_000, "{name}: {off} ns from {ms} ms");
+            let from = (ms as usize * info.sample_rate as usize + 500) / 1000 * channels;
+            assert!(first.samples == all[from..from + channels], "{name} at {ms} ms");
+            let rest = sound(&mut player);
+            assert_eq!(rest.len(), all.len() - from - channels, "{name} at {ms} ms");
+            assert!(rest == all[from + channels..], "{name} at {ms} ms");
+        }
+        assert_eq!(player.lost_audio(), 0, "{name}");
+        player.seek(3_600_000_000_000).unwrap();
+        assert!(player.next_audio(1000).unwrap().is_none(), "{name}");
+    }
+}
+
+#[test]
+fn a_file_plays_like_its_bytes() {
+    for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mkv", "pcm.wav"]) {
+        let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+        let file = std::fs::File::open(&path).unwrap();
+        let mut bytes = open(name, 1);
+        for mut player in [Player::from_file(file, 1).unwrap(), Player::open(&path).unwrap()] {
+            assert!(rest(&mut player) == rest(&mut bytes), "{name}");
+            assert!(sound(&mut player) == sound(&mut bytes), "{name}");
+            bytes = open(name, 1);
+        }
+    }
+}
+
+#[test]
+fn a_video_with_unknown_sound_plays_without_it() {
+    let mut data = clip("both.mp4");
+    let mut player = Player::from_bytes(data.clone()).unwrap();
+    assert!(player.has_audio() && player.audio_problem().is_none());
+    let frames = rest(&mut player);
+    assert!(!frames.is_empty());
+
+    let at = data.windows(4).position(|word| word == b"mp4a").unwrap();
+    data[at..at + 4].copy_from_slice(b"what");
+    let at = data.windows(4).position(|word| word == b"esds").unwrap();
+    data[at..at + 4].copy_from_slice(b"free");
+    let mut player = Player::from_bytes(data).unwrap();
+    assert!(!player.has_audio() && player.info().audio.is_none());
+    assert!(player.audio_problem().unwrap().contains("what"));
+    assert!(rest(&mut player) == frames);
+    assert!(player.next_audio(1000).unwrap().is_none());
+}
+
+#[test]
+fn he_aac_plays_without_its_highest_tones() {
+    let mut player = open("he_aac.m4a", 1);
+    let info = player.info().audio.clone().unwrap();
+    assert_eq!((info.sample_rate, info.channels), (16_000, 2));
+    let samples = sound(&mut player);
+    assert_eq!(player.lost_audio(), 0);
+    // One second of a tone of 440 Hz.
+    let left: Vec<f32> = samples.iter().copied().step_by(2).collect();
+    assert!((16_000..=19_456).contains(&left.len()), "{}", left.len());
+    let crossings = left[4000..12_000].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let expected = 8000 * 440 / 16_000;
+    assert!(crossings.abs_diff(expected) <= 2, "{crossings}, not {expected}");
+}
+
 #[test]
 fn a_file_without_any_picture_is_an_error() {
     let mut data = clip("avc.mp4");

@@ -29,7 +29,7 @@ use oc_media::{default_threads, Chroma, Codec, Decoder, Frame};
 
 pub use rgba::to_rgba;
 
-pub use container::{AudioCodecKind, AudioPlan, Container, Opened, VideoPlan, VideoSample};
+pub use container::{AudioCodecKind, AudioPlan, AudioSample, Container, Opened, VideoPlan, VideoSample};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -59,6 +59,12 @@ impl From<String> for Error {
 
 impl From<&str> for Error {
     fn from(value: &str) -> Self {
+        Error(value.to_string())
+    }
+}
+
+impl From<oc_mkv::Error> for Error {
+    fn from(value: oc_mkv::Error) -> Self {
         Error(value.to_string())
     }
 }
@@ -616,162 +622,198 @@ fn frame_pts(sample: VideoSample, produced: usize) -> (i64, i64) {
 
 struct AudioState {
     plan: AudioPlan,
-    /// Decoded interleaved samples not yet trimmed/emitted.
+    /// Decoded interleaved samples not yet trimmed/emitted, or all of a WAV
+    /// file.
     samples: Vec<f32>,
+    pcm: bool,
     next_sample: usize,
-    /// Frames already dropped from the front.
+    /// Frames to drop from the front of what is decoded, of which `dropped`
+    /// are gone.
+    skip_frames: u64,
     dropped: u64,
     emitted: u64,
+    /// Frames to hand out before the presentation ends.
+    limit_frames: Option<u64>,
     flushed: bool,
-    aac: Option<oc_aac::Decoder>,
-    mp3: Option<oc_mp3::Decoder>,
+    decoder: AudioDecoder,
     /// Pending end trim from Matroska DiscardPadding (frames).
     pending_trim: VecDeque<u64>,
-    /// Presentation time of the next output frame, in container timescale
-    /// units, advanced as samples are decoded.
-    next_pts_ns: i64,
-    pts_per_frame_ns: f64,
     /// PTS of the first output frame (0, or the seek target).
     base_pts_ns: i64,
-    /// Front skip before any seek was applied.
-    base_skip_frames: u64,
+    /// Samples before this one are only decoded for those after them.
+    wanted_from: usize,
     lost: usize,
 }
 
-impl AudioState {
-    fn new(plan: AudioPlan) -> Result<Self> {
-        let (aac, mp3) = match &plan.codec {
+enum AudioDecoder {
+    Aac(Box<oc_aac::Decoder>),
+    Mp3(Box<oc_mp3::Decoder>),
+}
+
+impl AudioDecoder {
+    fn new(codec: AudioCodecKind) -> Result<Self> {
+        Ok(match codec {
             AudioCodecKind::Aac { config } => {
-                let decoder = oc_aac::Decoder::new(*config).map_err(|e| Error::new(e.to_string()))?;
-                (Some(decoder), None)
+                let decoder = oc_aac::Decoder::new_core(config).map_err(|e| Error::new(e.to_string()))?;
+                AudioDecoder::Aac(Box::new(decoder))
             }
-            AudioCodecKind::Mp3 => {
-                if plan.pcm.is_none() {
-                    (None, Some(oc_mp3::Decoder::new()))
-                } else {
-                    (None, None)
-                }
-            }
-        };
-        let pts_per_frame_ns = if plan.sample_rate > 0 {
-            1_000_000_000.0 / plan.sample_rate as f64
-        } else {
-            0.0
-        };
-        let pcm = plan.pcm.clone();
-        let base_skip_frames = plan.skip_frames;
-        Ok(AudioState {
-            plan,
-            samples: pcm.unwrap_or_default(),
-            next_sample: 0,
-            dropped: 0,
-            emitted: 0,
-            flushed: false,
-            aac,
-            mp3,
-            pending_trim: VecDeque::new(),
-            next_pts_ns: 0,
-            pts_per_frame_ns,
-            base_pts_ns: 0,
-            base_skip_frames,
-            lost: 0,
+            AudioCodecKind::Mp3 => AudioDecoder::Mp3(Box::default()),
         })
     }
 
-    fn reset(&mut self) -> Result<()> {
-        if self.plan.pcm.is_none() {
-            let fresh = AudioState::new(AudioPlan {
-                codec: self.plan.codec,
-                sample_rate: self.plan.sample_rate,
-                channels: self.plan.channels,
-                samples: Vec::new(),
-                skip_frames: self.plan.skip_frames,
-                limit_frames: self.plan.limit_frames,
-                pcm: None,
-            })?;
-            self.aac = fresh.aac;
-            self.mp3 = fresh.mp3;
-            self.samples.clear();
+    /// Appends what a packet decodes to, and returns whether all of it is good.
+    fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> bool {
+        match self {
+            AudioDecoder::Aac(decoder) => decoder.decode_frame(data, out).is_ok(),
+            AudioDecoder::Mp3(decoder) => {
+                // MP3 frames may carry ID3 or be concatenated; resync inside
+                // the sample.
+                let whole = oc_mp3::header::FrameHeader::parse(data).is_some();
+                let frames = if whole { Vec::new() } else { oc_mp3::frames(data) };
+                let mut parts = Vec::new();
+                if whole {
+                    parts.push(data);
+                }
+                for frame in &frames {
+                    let end = frame.offset + frame.header.frame_len;
+                    parts.push(&data[frame.offset..end.min(data.len())]);
+                }
+                let mut good = !parts.is_empty();
+                for part in parts {
+                    match decoder.decode_frame(part) {
+                        Ok(pcm) => out.extend_from_slice(&pcm),
+                        Err(_) => good = false,
+                    }
+                }
+                good
+            }
         }
-        self.next_sample = 0;
+    }
+}
+
+impl AudioState {
+    fn new(mut plan: AudioPlan) -> Result<Self> {
+        let pcm = plan.pcm.take();
+        Ok(AudioState {
+            pcm: pcm.is_some(),
+            samples: pcm.unwrap_or_default(),
+            next_sample: 0,
+            skip_frames: plan.skip_frames,
+            dropped: 0,
+            emitted: 0,
+            limit_frames: plan.limit_frames,
+            flushed: false,
+            decoder: AudioDecoder::new(plan.codec)?,
+            pending_trim: VecDeque::new(),
+            base_pts_ns: 0,
+            wanted_from: 0,
+            lost: 0,
+            plan,
+        })
+    }
+
+    /// Goes to the frame at `target`.
+    fn seek(&mut self, target: i64) -> Result<()> {
+        let rate = u128::from(self.plan.sample_rate);
+        let frames = ((target as u128 * rate + 500_000_000) / 1_000_000_000) as u64;
+        if self.pcm {
+            self.emitted = frames.min((self.samples.len() / self.channels()) as u64);
+            return Ok(());
+        }
+        self.decoder = AudioDecoder::new(self.plan.codec)?;
+        self.samples.clear();
+        self.pending_trim.clear();
+        self.flushed = false;
         self.dropped = 0;
         self.emitted = 0;
-        self.flushed = false;
-        self.pending_trim.clear();
-        self.next_pts_ns = 0;
-        self.plan.skip_frames = self.base_skip_frames;
+        self.base_pts_ns = target;
+        self.limit_frames = self.plan.limit_frames.map(|limit| limit.saturating_sub(frames));
+        let wanted = self.plan.skip_frames.saturating_add(frames);
+        let (from, start) = self.start_for(wanted);
+        self.wanted_from = from;
+        self.next_sample = start;
+        self.skip_frames = wanted - start as u64 * u64::from(self.plan.frames_per_sample);
         Ok(())
+    }
+
+    /// The sample that has the frame `wanted`, counted from the start of the
+    /// first one, and the one to start decoding with for it.
+    fn start_for(&self, wanted: u64) -> (usize, usize) {
+        let samples = &self.plan.samples;
+        let per_sample = u64::from(self.plan.frames_per_sample.max(1));
+        let index = usize::try_from(wanted / per_sample).unwrap_or(usize::MAX).min(samples.len());
+        let Some(last) = index.min(samples.len().saturating_sub(1)).checked_sub(1) else {
+            return (0, 0);
+        };
+        // If packets are not all alike, only decoding tells where one starts.
+        let span_ns = i128::from(samples[last].time_ns) - i128::from(samples[0].time_ns);
+        let rate = i128::from(self.plan.sample_rate.max(1));
+        let expected = last as i128 * i128::from(per_sample) * 1_000_000_000 / rate;
+        let tolerance = i128::from(per_sample) * 1_000_000_000 / rate / 2;
+        let alike = (span_ns - expected).abs() <= tolerance;
+        if !alike || samples[..index].iter().any(|sample| sample.discard_padding_ns != 0) {
+            return (0, 0);
+        }
+        // Frames overlap with the one before. Those of MP3 also borrow up to
+        // 511 bytes from earlier ones, not counting their headers.
+        let mut start = index.saturating_sub(2);
+        if matches!(self.plan.codec, AudioCodecKind::Mp3) {
+            let mut borrowed = 0;
+            while start > 0 && borrowed < 511 {
+                start -= 1;
+                borrowed += samples[start].size.saturating_sub(38);
+            }
+        }
+        (index, start)
     }
 
     fn channels(&self) -> usize {
         self.plan.channels.max(1)
     }
 
+    fn pts_ns(&self) -> i64 {
+        let rate = i128::from(self.plan.sample_rate.max(1));
+        self.base_pts_ns + (i128::from(self.emitted) * 1_000_000_000 / rate) as i64
+    }
+
     /// Decode one container sample into `self.samples`. One that is damaged
     /// becomes silence, so that what follows keeps its time.
-    fn decode_sample(&mut self, index: usize) {
-        let channels = self.channels();
-        let sample = &self.plan.samples[index];
+    fn decode_sample(&mut self, container: &mut Container, index: usize) {
+        let sample = self.plan.samples[index];
         let before = self.samples.len();
-        let decoded = match &self.plan.codec {
-            AudioCodecKind::Aac { .. } => {
-                let decoder = self.aac.as_mut().expect("AAC decoder");
-                match decoder.decode_frame(&sample.data, &mut self.samples) {
-                    Ok(_) => true,
-                    Err(_) => {
-                        self.samples.truncate(before);
-                        self.samples.resize(before + 1024 * channels, 0.0);
-                        false
-                    }
-                }
-            }
-            AudioCodecKind::Mp3 => {
-                let decoder = self.mp3.as_mut().expect("MP3 decoder");
-                // MP3 frames may carry ID3 or be concatenated; resync inside
-                // the sample.
-                let whole = oc_mp3::header::FrameHeader::parse(&sample.data).is_some();
-                let frames = if whole { Vec::new() } else { oc_mp3::frames(&sample.data) };
-                let mut parts = Vec::new();
-                if whole {
-                    parts.push(&sample.data[..]);
-                }
-                for frame in &frames {
-                    let end = frame.offset + frame.header.frame_len;
-                    parts.push(&sample.data[frame.offset..end.min(sample.data.len())]);
-                }
-                let mut good = !parts.is_empty();
-                for part in parts {
-                    match decoder.decode_frame(part) {
-                        Ok(pcm) => self.samples.extend_from_slice(&pcm),
-                        Err(_) => good = false,
-                    }
-                }
-                if self.samples.len() == before {
-                    let frames = if self.plan.sample_rate >= 32_000 { 1152 } else { 576 };
-                    self.samples.resize(before + frames * channels, 0.0);
-                }
-                good
-            }
+        let decoded = match container.audio_sample(sample.source_index) {
+            Ok(data) => self.decoder.decode(&data, &mut self.samples),
+            Err(_) => false,
         };
-        self.lost += !decoded as usize;
-        if sample.discard_padding_ns > 0 {
-            let trim = ((sample.discard_padding_ns as u128
-                * self.plan.sample_rate as u128
-                + 500_000_000)
-                / 1_000_000_000) as u64;
-            self.pending_trim.push_back(trim);
-        } else if sample.discard_padding_ns < 0 {
-            let drop = ((sample.discard_padding_ns.unsigned_abs() as u128
-                * self.plan.sample_rate as u128
-                + 500_000_000)
-                / 1_000_000_000) as u64;
-            self.dropped += drop;
+        let aac = matches!(self.decoder, AudioDecoder::Aac(_));
+        if !decoded && aac {
+            self.samples.truncate(before);
+        }
+        if self.samples.len() == before {
+            let frames = self.plan.frames_per_sample as usize;
+            self.samples.resize(before + frames * self.channels(), 0.0);
+        }
+        if index >= self.wanted_from {
+            self.lost += !decoded as usize;
+        }
+        let padding = sample.discard_padding_ns;
+        let frames = ((u128::from(padding.unsigned_abs()) * u128::from(self.plan.sample_rate)
+            + 500_000_000)
+            / 1_000_000_000) as u64;
+        if padding > 0 {
+            self.pending_trim.push_back(frames);
+        } else {
+            self.dropped += frames;
         }
     }
 
-    fn next(&mut self, max_frames: usize) -> Result<Option<AudioChunk>> {
+    fn next(
+        &mut self,
+        container: &mut Container,
+        max_frames: usize,
+    ) -> Result<Option<AudioChunk>> {
         let channels = self.channels();
-        if self.plan.pcm.is_some() {
+        if self.pcm {
             if self.emitted as usize >= self.samples.len() / channels {
                 return Ok(None);
             }
@@ -779,7 +821,7 @@ impl AudioState {
             let take = available.min(max_frames.max(1));
             let start = self.emitted as usize * channels;
             let chunk = AudioChunk {
-                pts_ns: self.base_pts_ns + (self.emitted as f64 * self.pts_per_frame_ns) as i64,
+                pts_ns: self.pts_ns(),
                 sample_rate: self.plan.sample_rate,
                 channels: self.plan.channels as u16,
                 samples: self.samples[start..start + take * channels].to_vec(),
@@ -801,11 +843,12 @@ impl AudioState {
                 }
             }
             // Drop the front skip.
-            let skip_samples = self.plan.skip_frames.saturating_sub(self.dropped) as usize * channels;
+            let skip_samples = self.skip_frames.saturating_sub(self.dropped) as usize;
+            let skip_samples = skip_samples.saturating_mul(channels);
             if skip_samples > 0 {
                 if self.samples.len() >= skip_samples {
                     self.samples.drain(..skip_samples);
-                    self.dropped = self.plan.skip_frames;
+                    self.dropped = self.skip_frames;
                 } else {
                     let have = self.samples.len();
                     self.samples.clear();
@@ -814,26 +857,18 @@ impl AudioState {
                 }
             }
             // Drop anything beyond the presentation limit.
-            let mut limit_samples = usize::MAX;
-            if let Some(limit) = self.plan.limit_frames {
+            if let Some(limit) = self.limit_frames {
                 let left = limit.saturating_sub(self.emitted);
-                limit_samples = left.min(usize::MAX as u64 / channels as u64) as usize * channels;
+                let limit_samples = left.min(usize::MAX as u64 / channels as u64) as usize * channels;
                 if self.samples.len() > limit_samples {
                     self.samples.truncate(limit_samples);
                 }
             }
             let available_frames = self.samples.len() / channels;
             if available_frames >= max_frames.max(1) || (self.flushed && available_frames > 0) {
-                if available_frames == 0 {
-                    return Ok(None);
-                }
-                if available_frames == 0 {
-                    return Ok(None);
-                }
                 let take = available_frames.min(max_frames.max(1));
                 let samples = self.samples.drain(..take * channels).collect::<Vec<_>>();
-                let pts_ns =
-                    self.base_pts_ns + (self.emitted as f64 * self.pts_per_frame_ns) as i64;
+                let pts_ns = self.pts_ns();
                 let chunk = AudioChunk {
                     pts_ns,
                     sample_rate: self.plan.sample_rate,
@@ -849,7 +884,7 @@ impl AudioState {
             // Decode one more sample.
             let index = self.next_sample;
             self.next_sample += 1;
-            self.decode_sample(index);
+            self.decode_sample(container, index);
         }
     }
 }
@@ -860,6 +895,7 @@ pub struct Player {
     info: MediaInfo,
     video: Option<VideoState>,
     audio: Option<AudioState>,
+    audio_problem: Option<String>,
 }
 
 impl Player {
@@ -874,6 +910,12 @@ impl Player {
     /// one is best for a preview. [`Player::set_threads`] changes the number.
     pub fn open_with_threads(path: &str, threads: usize) -> Result<Self> {
         Player::from_opened(container::open_path(path)?, threads)
+    }
+
+    /// [`Player::open_with_threads`] for a file that is open, such as one that
+    /// another program shares without its path.
+    pub fn from_file(file: std::fs::File, threads: usize) -> Result<Self> {
+        Player::from_opened(container::open_file(file)?, threads)
     }
 
     /// Open a media file already in memory.
@@ -900,6 +942,7 @@ impl Player {
             info: opened.info,
             video,
             audio,
+            audio_problem: opened.audio_problem,
         })
     }
 
@@ -913,6 +956,12 @@ impl Player {
 
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    /// Why there is no audio, if the file has some that cannot be decoded. The
+    /// video plays without it.
+    pub fn audio_problem(&self) -> Option<&str> {
+        self.audio_problem.as_deref()
     }
 
     /// Next displayed video frame in presentation order, or `None` at the end.
@@ -949,12 +998,12 @@ impl Player {
         let Some(audio) = self.audio.as_mut() else {
             return Ok(None);
         };
-        audio.next(max_frames)
+        audio.next(&mut self.container, max_frames)
     }
 
     /// Seek to `pts_ns` (presentation time).  Video restarts from the nearest
-    /// earlier keyframe; audio restarts from the beginning and discards
-    /// samples before `pts_ns`.
+    /// earlier keyframe, and audio a few packets before it, unless they are
+    /// irregular. Then it restarts from the beginning.
     pub fn seek(&mut self, pts_ns: i64) -> Result<()> {
         let target = pts_ns.max(0);
         if let Some(video) = self.video.as_mut() {
@@ -962,10 +1011,7 @@ impl Player {
             video.seek(&mut self.container, target)?;
         }
         if let Some(audio) = self.audio.as_mut() {
-            audio.reset()?;
-            let frames = (target as f64 / audio.pts_per_frame_ns).round() as u64;
-            audio.plan.skip_frames = audio.base_skip_frames + frames;
-            audio.base_pts_ns = target;
+            audio.seek(target)?;
         }
         Ok(())
     }
@@ -1000,12 +1046,9 @@ fn keyframe_at(container: &mut Container, codec_id: &str, sample: &VideoSample) 
             }
             Ok(is_sync)
         }
-        Container::Mkv(mkv) => Ok(mkv
-            .movie
-            .samples()
-            .get(sample.source_index)
-            .map(|s| s.keyframe)
-            .unwrap_or(true)),
+        Container::Mkv(movie) => {
+            Ok(movie.places().get(sample.source_index).map_or(true, |place| place.keyframe))
+        }
         Container::Wav => Ok(false),
     }
 }

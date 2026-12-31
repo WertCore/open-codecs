@@ -1,7 +1,7 @@
 //! Container probing and sample extraction for MP4, Matroska/WebM and WAV.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 
 use oc_media::Color;
 
@@ -9,36 +9,40 @@ use crate::{Error, MediaInfo, Result};
 
 pub struct Mp4Container {
     pub movie: oc_mp4::Movie,
-    pub file: Option<File>,
-    pub data: Option<Vec<u8>>,
-    pub video_table: Vec<(u64, u32)>,
+    data: Mp4Data,
+    video_table: Vec<(u64, u32)>,
+    audio_table: Vec<(u64, u32)>,
+}
+
+enum Mp4Data {
+    File(File),
+    Bytes(Vec<u8>),
 }
 
 impl Mp4Container {
-    pub fn read_sample(&mut self, offset: u64, size: u32) -> Result<Vec<u8>> {
+    fn new(movie: oc_mp4::Movie, data: Mp4Data) -> Self {
+        let video = movie.tracks.iter().find(|track| &track.handler == b"vide");
+        let video_table = video.map(|track| track.sample_table()).unwrap_or_default();
+        Mp4Container { movie, data, video_table, audio_table: Vec::new() }
+    }
+
+    fn read_sample(&mut self, (offset, size): (u64, u32)) -> Result<Vec<u8>> {
         let len = size as usize;
-        if let Some(data) = &self.data {
-            let start = offset as usize;
-            let end = start
-                .checked_add(len)
-                .filter(|&end| end <= data.len())
-                .ok_or_else(|| Error::new(format!("sample at {offset} runs past the end of the file")))?;
-            return Ok(data[start..end].to_vec());
+        match &mut self.data {
+            Mp4Data::Bytes(data) => usize::try_from(offset)
+                .ok()
+                .and_then(|start| data.get(start..start.checked_add(len)?))
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| Error::new(format!("sample at {offset} runs past the end of the file"))),
+            Mp4Data::File(file) => Ok(oc_mp4::read_at(file, offset, len)?),
         }
-        if let Some(file) = &mut self.file {
-            return oc_mp4::read_at(file, offset, len).map_err(|error| Error::new(error.to_string()));
-        }
-        Err(Error::new("MP4 has no backing storage"))
     }
 }
 
-pub struct MkvContainer {
-    pub movie: oc_mkv::OwnedMovie,
-}
-
+/// Where compressed samples are read from, each when it is needed.
 pub enum Container {
     Mp4(Mp4Container),
-    Mkv(MkvContainer),
+    Mkv(oc_mkv::IndexedMovie),
     Wav,
 }
 
@@ -46,19 +50,22 @@ impl Container {
     pub fn video_sample(&mut self, source_index: usize) -> Result<Vec<u8>> {
         match self {
             Container::Mp4(mp4) => {
-                let &(offset, size) = mp4
-                    .video_table
-                    .get(source_index)
-                    .ok_or_else(|| Error::new("video sample index out of range"))?;
-                mp4.read_sample(offset, size)
+                let place = mp4.video_table.get(source_index).copied();
+                mp4.read_sample(place.ok_or_else(|| Error::new("video sample index out of range"))?)
             }
-            Container::Mkv(mkv) => mkv
-                .movie
-                .samples()
-                .get(source_index)
-                .map(|sample| sample.data.to_vec())
-                .ok_or_else(|| Error::new("video sample index out of range")),
+            Container::Mkv(movie) => Ok(movie.read(source_index)?),
             Container::Wav => Err(Error::new("WAV has no video")),
+        }
+    }
+
+    pub fn audio_sample(&mut self, source_index: usize) -> Result<Vec<u8>> {
+        match self {
+            Container::Mp4(mp4) => {
+                let place = mp4.audio_table.get(source_index).copied();
+                mp4.read_sample(place.ok_or_else(|| Error::new("audio sample index out of range"))?)
+            }
+            Container::Mkv(movie) => Ok(movie.read(source_index)?),
+            Container::Wav => Err(Error::new("WAV has no compressed audio")),
         }
     }
 }
@@ -91,8 +98,13 @@ pub enum AudioCodecKind {
     Mp3,
 }
 
+/// One audio sample, a packet with one or a few frames of the codec.
+#[derive(Clone, Copy, Debug)]
 pub struct AudioSample {
-    pub data: Vec<u8>,
+    pub source_index: usize,
+    /// When it starts, on a clock that need not start at 0.
+    pub time_ns: i64,
+    pub size: usize,
     pub discard_padding_ns: i64,
 }
 
@@ -100,6 +112,8 @@ pub struct AudioPlan {
     pub codec: AudioCodecKind,
     pub sample_rate: u32,
     pub channels: usize,
+    /// What a packet decodes to, if it has one frame of the codec.
+    pub frames_per_sample: u32,
     pub samples: Vec<AudioSample>,
     pub skip_frames: u64,
     pub limit_frames: Option<u64>,
@@ -112,75 +126,61 @@ pub struct Opened {
     pub info: MediaInfo,
     pub video: Option<VideoPlan>,
     pub audio: Option<AudioPlan>,
+    /// Why there is no audio although the file has some.
+    pub audio_problem: Option<String>,
 }
 
 pub fn open_path(path: &str) -> Result<Opened> {
-    let mut head = [0u8; 12];
-    let read = File::open(path)
-        .and_then(|mut file| file.read_exact(&mut head))
-        .is_ok();
-    if !read {
-        return Err(Error::new(format!("cannot read {path}")));
+    let file = File::open(path).map_err(|error| Error::new(format!("cannot read {path}: {error}")))?;
+    open_file(file).map_err(|error| Error::new(format!("{path}: {error}")))
+}
+
+pub fn open_file(mut file: File) -> Result<Opened> {
+    let mut head = Vec::new();
+    file.rewind()?;
+    file.by_ref().take(12).read_to_end(&mut head)?;
+    match Kind::of(&head)? {
+        Kind::Mp4 => {
+            let movie = oc_mp4::open_file(&mut file)?;
+            finish(Container::Mp4(Mp4Container::new(movie, Mp4Data::File(file))), "mp4")
+        }
+        Kind::Mkv => finish(Container::Mkv(oc_mkv::IndexedMovie::open_file(file)?), "mkv"),
+        Kind::Wav => {
+            let mut data = Vec::new();
+            file.rewind()?;
+            file.read_to_end(&mut data)?;
+            open_wav(data)
+        }
     }
-    if &head[4..8] == b"ftyp" {
-        let movie = oc_mp4::open(path).map_err(|error| Error::new(error.to_string()))?;
-        let file = File::open(path).map_err(|error| Error::new(error.to_string()))?;
-        let table = movie
-            .tracks
-            .iter()
-            .find(|track| &track.handler == b"vide")
-            .map(|track| track.sample_table())
-            .unwrap_or_default();
-        let container = Container::Mp4(Mp4Container {
-            movie,
-            file: Some(file),
-            data: None,
-            video_table: table,
-        });
-        return finish(container, "mp4");
-    }
-    if oc_mkv::is_mkv(&head) {
-        let movie =
-            oc_mkv::OwnedMovie::open_file(path).map_err(|error| Error::new(error.to_string()))?;
-        return finish(Container::Mkv(MkvContainer { movie }), "mkv");
-    }
-    if &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
-        let data = std::fs::read(path).map_err(|error| Error::new(error.to_string()))?;
-        return open_wav(data);
-    }
-    Err(Error::new(format!(
-        "{path}: unrecognized container (expected MP4, Matroska/WebM or WAV)"
-    )))
 }
 
 pub fn open_bytes(data: Vec<u8>) -> Result<Opened> {
-    if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        let movie = oc_mp4::parse(&data).map_err(|error| Error::new(error.to_string()))?;
-        let table = movie
-            .tracks
-            .iter()
-            .find(|track| &track.handler == b"vide")
-            .map(|track| track.sample_table())
-            .unwrap_or_default();
-        let container = Container::Mp4(Mp4Container {
-            movie,
-            file: None,
-            data: Some(data),
-            video_table: table,
-        });
-        return finish(container, "mp4");
+    match Kind::of(&data)? {
+        Kind::Mp4 => {
+            let movie = oc_mp4::parse(&data)?;
+            finish(Container::Mp4(Mp4Container::new(movie, Mp4Data::Bytes(data))), "mp4")
+        }
+        Kind::Mkv => finish(Container::Mkv(oc_mkv::IndexedMovie::open_bytes(data)?), "mkv"),
+        Kind::Wav => open_wav(data),
     }
-    if oc_mkv::is_mkv(&data) {
-        let movie =
-            oc_mkv::OwnedMovie::open(data).map_err(|error| Error::new(error.to_string()))?;
-        return finish(Container::Mkv(MkvContainer { movie }), "mkv");
+}
+
+enum Kind {
+    Mp4,
+    Mkv,
+    Wav,
+}
+
+impl Kind {
+    /// By the first twelve bytes of the file.
+    fn of(head: &[u8]) -> Result<Kind> {
+        match head {
+            [_, _, _, _, b'f', b't', b'y', b'p', ..] => Ok(Kind::Mp4),
+            [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => Ok(Kind::Wav),
+            head if oc_mkv::is_mkv(head) => Ok(Kind::Mkv),
+            _ => Err(Error::new("unrecognized container (expected MP4, Matroska/WebM or WAV)")),
+        }
     }
-    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
-        return open_wav(data);
-    }
-    Err(Error::new(
-        "unrecognized container (expected MP4, Matroska/WebM or WAV)",
-    ))
 }
 
 fn open_wav(data: Vec<u8>) -> Result<Opened> {
@@ -207,6 +207,7 @@ fn open_wav(data: Vec<u8>) -> Result<Opened> {
         codec: AudioCodecKind::Mp3, // unused for PCM
         sample_rate,
         channels,
+        frames_per_sample: 1,
         samples: Vec::new(),
         skip_frames: 0,
         limit_frames: None,
@@ -217,6 +218,7 @@ fn open_wav(data: Vec<u8>) -> Result<Opened> {
         info,
         video: None,
         audio: Some(audio),
+        audio_problem: None,
     })
 }
 
@@ -232,24 +234,31 @@ fn finish(mut container: Container, container_name: &str) -> Result<Opened> {
             }
         }
         Container::Mkv(mkv) => {
-            duration_ns = mkv.movie.duration_ns().map(|d| d.round() as i64).unwrap_or(0);
+            duration_ns = mkv.duration_ns().map(|d| d.round() as i64).unwrap_or(0);
         }
         Container::Wav => {}
     }
-    if let Container::Mp4(mp4) = &container {
-        if mp4.movie.video_track().is_some_and(|track| &track.handler == b"vide") {
-            video = Some(mp4_video_plan(&mp4.movie)?);
+    let audio_plans = match &mut container {
+        Container::Mp4(mp4) => {
+            if mp4.movie.video_track().is_some_and(|track| &track.handler == b"vide") {
+                video = Some(mp4_video_plan(&mp4.movie)?);
+            }
+            mp4_audio(mp4)
         }
-        if mp4.movie.audio_track().is_some() {
-            audio = Some(mp4_audio_plan(&mut container)?);
+        Container::Mkv(mkv) => {
+            if mkv.video_track().is_some() {
+                video = Some(mkv_video_plan(mkv)?);
+            }
+            mkv_audio(mkv)
         }
-    } else if let Container::Mkv(mkv) = &container {
-        if mkv.movie.video_track().is_some() {
-            video = Some(mkv_video_plan(&mkv.movie)?);
-        }
-        if mkv.movie.audio_track().is_some() {
-            audio = Some(mkv_audio_plan(&mkv.movie)?);
-        }
+        Container::Wav => Ok(None),
+    };
+    // A video without sound is better than none.
+    let mut audio_problem = None;
+    match audio_plans {
+        Ok(plan) => audio = plan,
+        Err(error) if video.is_none() => return Err(error),
+        Err(error) => audio_problem = Some(error.0),
     }
     let info = MediaInfo {
         container: container_name.to_string(),
@@ -281,6 +290,7 @@ fn finish(mut container: Container, container_name: &str) -> Result<Opened> {
         info,
         video,
         audio,
+        audio_problem,
     })
 }
 
@@ -414,91 +424,131 @@ fn mp4_video_plan(movie: &oc_mp4::Movie) -> Result<VideoPlan> {
     })
 }
 
-fn mp4_audio_plan(container: &mut Container) -> Result<AudioPlan> {
-    let Container::Mp4(mp4) = container else {
-        return Err(Error::new("not an MP4 container"));
-    };
-    let movie_timescale = mp4.movie.timescale;
-    let track_clone = mp4
-        .movie
-        .audio_track()
-        .ok_or_else(|| Error::new("MP4 has no audio track"))?
-        .clone();
-    let entry = track_clone
+/// The first audio track that can be decoded, or why the first one cannot.
+/// Phones may write a second one, for loudspeakers all around.
+fn mp4_audio(mp4: &mut Mp4Container) -> Result<Option<AudioPlan>> {
+    let mut problem = None;
+    let is_audio = |track: &oc_mp4::Track| &track.handler == b"soun";
+    let tracks = 0..mp4.movie.tracks.len();
+    for index in tracks.filter(|&index| is_audio(&mp4.movie.tracks[index])).collect::<Vec<_>>() {
+        match mp4_audio_plan(mp4, index) {
+            Ok(plan) => return Ok(Some(plan)),
+            Err(error) => problem = problem.or(Some(error)),
+        }
+    }
+    problem.map_or(Ok(None), Err)
+}
+
+fn mp4_audio_plan(mp4: &mut Mp4Container, index: usize) -> Result<AudioPlan> {
+    let track = &mp4.movie.tracks[index];
+    let entry = track
         .sample_entry
         .as_ref()
         .ok_or_else(|| Error::new("audio track has no sample entry"))?;
     let oti = entry.object_type_indication();
     let is_mp3 = matches!(&entry.fourcc, b".mp3" | b"mp3 ")
         || matches!(oti, Some(0x69) | Some(0x6b));
-    let table = track_clone.sample_table();
-    let mut samples = Vec::with_capacity(table.len());
-    for (offset, size) in table {
-        let data = mp4.read_sample(offset, size)?;
-        samples.push(AudioSample {
-            data,
-            discard_padding_ns: 0,
-        });
-    }
-    let (codec, sample_rate, channels) = if is_mp3 {
-        let first = samples
-            .first()
-            .ok_or_else(|| Error::new("MP3 track has no samples"))?;
-        let header = oc_mp3::header::FrameHeader::parse(&first.data)
-            .or_else(|| oc_mp3::next_frame(&first.data, 0).map(|frame| frame.header))
-            .ok_or_else(|| Error::new("cannot parse the first MP3 frame header"))?;
-        (AudioCodecKind::Mp3, header.sample_rate, header.channels)
-    } else {
-        let asc = entry
-            .audio_specific_config()
-            .ok_or_else(|| Error::new("audio sample entry has no AudioSpecificConfig"))?;
-        let config = oc_aac::parse_audio_specific_config(asc)
-            .map_err(|error| Error::new(error.to_string()))?;
-        (
-            AudioCodecKind::Aac { config },
-            config.sample_rate,
-            config.channels,
-        )
-    };
-    let skip_frames;
-    let mut limit_frames = None;
-    if let Some(edit) = track_clone.edit_list.iter().find(|edit| edit.media_time >= 0) {
-        skip_frames = if track_clone.timescale > 0 {
-            ((edit.media_time.max(0) as u128 * sample_rate as u128
-                + track_clone.timescale as u128 / 2)
-                / track_clone.timescale as u128) as u64
-        } else {
-            edit.media_time.max(0) as u64
-        };
-        if edit.segment_duration > 0 && movie_timescale > 0 && track_clone.timescale > 0 {
-            let frames = (edit.segment_duration as u128 * track_clone.timescale as u128
-                + movie_timescale as u128 / 2)
-                / movie_timescale as u128;
-            limit_frames = Some(frames as u64);
+    let aac = match entry.audio_specific_config() {
+        _ if is_mp3 => None,
+        Some(asc) => Some(oc_aac::parse_core_config(asc).map_err(audio_error)?),
+        None => {
+            let name = fourcc_name(&entry.fourcc);
+            return Err(Error::new(format!("unsupported MP4 audio sample entry {name}")));
         }
-    } else {
-        skip_frames = track_clone
-            .ctts
-            .first()
-            .map(|&(count, offset)| {
-                if count > 0 && offset > 0 {
-                    offset as u64
-                } else {
-                    0
-                }
-            })
-            .unwrap_or(0);
-        limit_frames = Some(track_clone.presented_duration());
+    };
+    let table = track.sample_table();
+    let first = match table.first() {
+        Some(&place) if is_mp3 => mp4.read_sample(place)?,
+        _ => Vec::new(),
+    };
+    let format = AudioFormat::new(aac, &first)?;
+    let rate = format.sample_rate;
+
+    let track = &mp4.movie.tracks[index];
+    let durations = track.stts.iter().flat_map(|&(count, delta)| (0..count).map(move |_| delta));
+    let mut ticks = 0;
+    let samples = table
+        .iter()
+        .zip(durations.chain(std::iter::repeat(0)))
+        .enumerate()
+        .map(|(source_index, (&(_, size), delta))| {
+            let time_ns = ticks_to_ns(ticks, track.timescale);
+            ticks += i64::from(delta);
+            AudioSample { source_index, time_ns, size: size as usize, discard_padding_ns: 0 }
+        })
+        .collect();
+    let edit = track.edit_list.iter().find(|edit| edit.media_time >= 0);
+    let (skip_frames, limit_frames) = match edit {
+        Some(edit) => {
+            let limit = ticks_to_frames(edit.segment_duration, mp4.movie.timescale, rate);
+            let skip = ticks_to_frames(edit.media_time.max(0) as u64, track.timescale, rate);
+            (skip, Some(limit).filter(|&limit| limit > 0))
+        }
+        None => {
+            let first = track.ctts.first().filter(|&&(count, offset)| count > 0 && offset > 0);
+            let skip = first.map_or(0, |&(_, offset)| offset as u64);
+            let limit = ticks_to_frames(track.presented_duration(), track.timescale, rate);
+            (ticks_to_frames(skip, track.timescale, rate), Some(limit))
+        }
+    };
+    mp4.audio_table = table;
+    Ok(format.plan(samples, skip_frames, limit_frames))
+}
+
+fn ticks_to_frames(ticks: u64, timescale: u32, sample_rate: u32) -> u64 {
+    match u128::from(timescale) {
+        0 => ticks,
+        scale => ((u128::from(ticks) * u128::from(sample_rate) + scale / 2) / scale) as u64,
     }
-    Ok(AudioPlan {
-        codec,
-        sample_rate,
-        channels,
-        samples,
-        skip_frames,
-        limit_frames,
-        pcm: None,
-    })
+}
+
+fn audio_error(error: oc_aac::Error) -> Error {
+    Error::new(error.to_string())
+}
+
+/// What the compressed audio is, by its description or its first packet.
+struct AudioFormat {
+    codec: AudioCodecKind,
+    sample_rate: u32,
+    channels: usize,
+    frames_per_sample: u32,
+}
+
+impl AudioFormat {
+    fn new(aac: Option<oc_aac::Config>, first: &[u8]) -> Result<Self> {
+        if let Some(config) = aac {
+            // Else playback would fail, not just the sound.
+            oc_aac::Decoder::new_core(config).map_err(audio_error)?;
+            return Ok(AudioFormat {
+                codec: AudioCodecKind::Aac { config },
+                sample_rate: config.sample_rate,
+                channels: config.channels,
+                frames_per_sample: 1024,
+            });
+        }
+        let header = oc_mp3::header::FrameHeader::parse(first)
+            .or_else(|| oc_mp3::next_frame(first, 0).map(|frame| frame.header))
+            .ok_or_else(|| Error::new("cannot parse the first MP3 frame header"))?;
+        Ok(AudioFormat {
+            codec: AudioCodecKind::Mp3,
+            sample_rate: header.sample_rate,
+            channels: header.channels,
+            frames_per_sample: header.samples_per_frame as u32,
+        })
+    }
+
+    fn plan(self, samples: Vec<AudioSample>, skip: u64, limit: Option<u64>) -> AudioPlan {
+        AudioPlan {
+            codec: self.codec,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            frames_per_sample: self.frames_per_sample,
+            samples,
+            skip_frames: skip,
+            limit_frames: limit,
+            pcm: None,
+        }
+    }
 }
 
 fn mkv_video_codec_id(codec_id: &str) -> Result<&'static str> {
@@ -513,7 +563,7 @@ fn mkv_video_codec_id(codec_id: &str) -> Result<&'static str> {
     }
 }
 
-fn mkv_video_plan(movie: &oc_mkv::OwnedMovie) -> Result<VideoPlan> {
+fn mkv_video_plan(movie: &oc_mkv::IndexedMovie) -> Result<VideoPlan> {
     let track = movie
         .video_track()
         .ok_or_else(|| Error::new("Matroska has no video track"))?;
@@ -535,7 +585,7 @@ fn mkv_video_plan(movie: &oc_mkv::OwnedMovie) -> Result<VideoPlan> {
     };
     let default_duration = track.default_duration_ns as i64;
     let mut samples = Vec::new();
-    for (index, sample) in movie.samples().iter().enumerate() {
+    for (index, sample) in movie.places().iter().enumerate() {
         if sample.track != tix {
             continue;
         }
@@ -567,53 +617,49 @@ fn mkv_video_plan(movie: &oc_mkv::OwnedMovie) -> Result<VideoPlan> {
     })
 }
 
-fn mkv_audio_plan(movie: &oc_mkv::OwnedMovie) -> Result<AudioPlan> {
-    let track = movie
-        .audio_track()
-        .ok_or_else(|| Error::new("Matroska has no audio track"))?;
-    let tix = movie
-        .track_index(track.number)
-        .ok_or_else(|| Error::new("audio track missing from track list"))?;
-    let mut samples = Vec::new();
-    for sample in movie.samples().iter().filter(|sample| sample.track == tix) {
-        samples.push(AudioSample {
-            data: sample.data.to_vec(),
-            discard_padding_ns: sample.discard_padding_ns,
-        });
+fn mkv_audio(movie: &mut oc_mkv::IndexedMovie) -> Result<Option<AudioPlan>> {
+    let tracks = movie.tracks().iter().enumerate();
+    let mut tracks: Vec<(bool, usize)> = tracks
+        .filter(|(_, track)| track.kind == oc_mkv::TrackKind::Audio)
+        .map(|(index, track)| (!track.enabled, index))
+        .collect();
+    tracks.sort_unstable();
+    let mut problem = None;
+    for (_, index) in tracks {
+        match mkv_audio_plan(movie, index) {
+            Ok(plan) => return Ok(Some(plan)),
+            Err(error) => problem = problem.or(Some(error)),
+        }
     }
-    let (codec, sample_rate, channels) = match track.codec_id.as_str() {
+    problem.map_or(Ok(None), Err)
+}
+
+fn mkv_audio_plan(movie: &mut oc_mkv::IndexedMovie, index: usize) -> Result<AudioPlan> {
+    let samples: Vec<AudioSample> = movie
+        .places()
+        .iter()
+        .enumerate()
+        .filter(|(_, place)| place.track == index)
+        .map(|(source_index, place)| AudioSample {
+            source_index,
+            time_ns: place.pts_ns,
+            size: place.size,
+            discard_padding_ns: place.discard_padding_ns,
+        })
+        .collect();
+    let track = &movie.tracks()[index];
+    let delay_ns = track.codec_delay_ns;
+    let format = match track.codec_id.as_str() {
         "A_AAC" => {
-            let config = oc_aac::parse_audio_specific_config(track.codec_private)
-                .map_err(|error| Error::new(error.to_string()))?;
-            (
-                AudioCodecKind::Aac { config },
-                config.sample_rate,
-                config.channels,
-            )
+            let config = oc_aac::parse_core_config(track.codec_private);
+            AudioFormat::new(Some(config.map_err(audio_error)?), &[])?
         }
         "A_MPEG/L3" => {
-            let first = samples
-                .first()
-                .ok_or_else(|| Error::new("MP3 track has no samples"))?;
-            let header = oc_mp3::header::FrameHeader::parse(&first.data)
-                .or_else(|| oc_mp3::next_frame(&first.data, 0).map(|frame| frame.header))
-                .ok_or_else(|| Error::new("cannot parse the first MP3 frame header"))?;
-            (AudioCodecKind::Mp3, header.sample_rate, header.channels)
+            let first = samples.first().ok_or_else(|| Error::new("MP3 track has no samples"))?;
+            AudioFormat::new(None, &movie.read(first.source_index)?)?
         }
-        other => {
-            return Err(Error::new(format!(
-                "unsupported Matroska audio codec {other}"
-            )))
-        }
+        other => return Err(Error::new(format!("unsupported Matroska audio codec {other}"))),
     };
-    let skip_frames = ns_to_frames(track.codec_delay_ns, sample_rate);
-    Ok(AudioPlan {
-        codec,
-        sample_rate,
-        channels,
-        samples,
-        skip_frames,
-        limit_frames: None,
-        pcm: None,
-    })
+    let skip = ns_to_frames(delay_ns, format.sample_rate);
+    Ok(format.plan(samples, skip, None))
 }
