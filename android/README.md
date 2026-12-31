@@ -46,10 +46,12 @@ plumbing.)
   density** (2–6), and a Years / Months / All Photos segmented
   control (year tiles → month tiles → filtered grid) under a
   frosted-glass header with a real blurred backdrop (both Library and
-  Collections): the grid scrolls beneath the title, actions and segment
-  bar, and the floating tab capsule blurs the grid behind it too.
-  Empty state with the photo-access rationale and grant button when
-  needed.
+  Collections): the grid scrolls beneath the large title, frosted menu
+  circle and Select capsule, and segment bar. The bottom bar is an
+  iOS 26-style floating blurred glass capsule (Library / Collections)
+  with a separate circular frosted search button at its right, matching
+  the reference Photos layout. Empty state with the photo-access
+  rationale and grant button when needed.
 - **Photo sources**: MediaStore (`READ_MEDIA_IMAGES` on API 33+,
   `READ_EXTERNAL_STORAGE` up to API 32, requested at runtime;
   Pictures/DCIM/Download buckets included), SAF folder/file imports

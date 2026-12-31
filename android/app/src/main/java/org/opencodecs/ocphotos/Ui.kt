@@ -106,6 +106,23 @@ object Ui {
     fun glassStroke(context: Context): Int =
         if (isNight(context)) 0x2EFFFFFF else 0x14000000
 
+    /** Translucent header material tinted over the blurred backdrop. */
+    fun headerFill(context: Context): Int =
+        if (isNight(context)) 0xB3000000.toInt() else 0xB3FFFFFF.toInt()
+
+    /** Frosted pill fill layered over an already blurred backdrop. */
+    fun frosted(context: Context, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(context, radiusDp.toInt()).toFloat()
+            setColor(if (isNight(context)) 0x33FFFFFF else 0x66FFFFFF)
+            setStroke(dp(context, 1).coerceAtLeast(1), frostedStroke(context))
+        }
+
+    /** Hairline edge for frosted controls. */
+    fun frostedStroke(context: Context): Int =
+        if (isNight(context)) 0x4DFFFFFF.toInt() else 0x26000000
+
     /**
      * Dark Liquid Glass used over the always-black photo/video canvas:
      * a top-to-bottom specular gradient (white 24% -> 10%) with a bright
@@ -123,7 +140,7 @@ object Ui {
 
     /** Fill of the selected pill inside a segmented control. */
     fun indicatorFill(context: Context): Int =
-        if (isNight(context)) 0xFF48484A.toInt() else Color.WHITE
+        if (isNight(context)) 0x4DFFFFFF.toInt() else 0xCCFFFFFF.toInt()
 
     /**
      * Draws the app background edge to edge behind translucent/transparent
@@ -298,6 +315,7 @@ object Glyphs {
     const val SPEAKER_MUTE = 22
     const val VIDEO = 23
     const val AUDIO_MIX = 24
+    const val MENU = 25
 
     fun draw(canvas: android.graphics.Canvas, which: Int, color: Int, filled: Boolean = true) {
         val w = canvas.width.toFloat()
@@ -546,6 +564,13 @@ object Glyphs {
                         u(0.055f), u(0.055f), fill,
                     )
                 }
+            }
+            MENU -> {
+                // iOS-style header menu: three horizontal rails.
+                val lines = android.graphics.Paint(stroke).apply { strokeWidth = s * 0.09f }
+                canvas.drawLine(x(0.18f), y(0.30f), x(0.82f), y(0.30f), lines)
+                canvas.drawLine(x(0.18f), y(0.50f), x(0.82f), y(0.50f), lines)
+                canvas.drawLine(x(0.18f), y(0.70f), x(0.82f), y(0.70f), lines)
             }
             EDIT -> {
                 // SF Symbol slider.horizontal.3: three rails with white knobs.

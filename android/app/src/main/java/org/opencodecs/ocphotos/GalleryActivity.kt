@@ -62,9 +62,11 @@ class GalleryActivity : Activity() {
     private lateinit var headerWrapper: LinearLayout
     private lateinit var blurView: BackdropBlurView
     private lateinit var tabBlurView: BackdropBlurView
+    private lateinit var searchBlurView: BackdropBlurView
     private val blurRefresh = Runnable {
         if (::blurView.isInitialized) blurView.markDirty()
         if (::tabBlurView.isInitialized) tabBlurView.markDirty()
+        if (::searchBlurView.isInitialized) searchBlurView.markDirty()
     }
     private lateinit var selectButton: TextView
     private lateinit var menuButton: LinearLayout
@@ -258,7 +260,7 @@ class GalleryActivity : Activity() {
         // (like iOS Photos): content scrolls beneath it and shows through.
         headerWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Ui.glassFill(this@GalleryActivity))
+            setBackgroundColor(Ui.headerFill(this@GalleryActivity))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP,
             )
@@ -287,18 +289,20 @@ class GalleryActivity : Activity() {
         titleView = TextView(this).apply {
             text = getString(R.string.tab_library)
             setTextColor(fgColor)
-            textSize = 30f
+            textSize = 34f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             contentDescription = getString(R.string.tab_library)
         }
-        selectButton = pillTextButton(getString(R.string.select), false) { enterSelection(null) }
-        val searchButton = pillIconButton(Glyphs.SEARCH, getString(R.string.tab_search)) { openSearch() }
-        menuButton = pillIconButton(Glyphs.MORE, getString(R.string.more)) { showOverflowMenu() }
+        menuButton = pillIconButton(Glyphs.MENU, getString(R.string.more)) { showOverflowMenu() }
+        selectButton = pillTextButton(getString(R.string.select), true) { enterSelection(null) }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8) }
+        }
         titleBar.addView(titleView)
-        titleBar.addView(selectButton)
-        titleBar.addView(searchButton)
         titleBar.addView(menuButton)
+        titleBar.addView(selectButton)
         headerWrapper.addView(titleBar)
 
         segmentRow = LinearLayout(this).apply {
@@ -307,7 +311,7 @@ class GalleryActivity : Activity() {
             gravity = Gravity.CENTER
         }
         segmentTrack = android.widget.FrameLayout(this).apply {
-            background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 18f)
+            background = Ui.frosted(this@GalleryActivity, 18f)
             setPadding(dp(3), dp(3), dp(3), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -535,8 +539,8 @@ class GalleryActivity : Activity() {
 
         tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = Ui.glass(this@GalleryActivity, 26f)
-            setPadding(dp(6), dp(4), dp(6), dp(6))
+            background = Ui.frosted(this@GalleryActivity, 26f)
+            setPadding(dp(6), dp(5), dp(6), dp(6))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
@@ -545,12 +549,8 @@ class GalleryActivity : Activity() {
         tabCollections = tabButton(R.string.tab_collections, Glyphs.COLLECTIONS) { switchTab(Tab.COLLECTIONS) }
         tabBar.addView(tabLibrary)
         tabBar.addView(tabCollections)
-        // iOS 27: the tab bar floats above the content as a blurred glass capsule.
-        val tabHost = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        }
+        // iOS 26: floating blurred glass capsule plus a separate search circle.
+        val tabHost = FrameLayout(this)
         tabBlurView = BackdropBlurView(this).apply {
             source = listView
             fillColor = Ui.background(this@GalleryActivity)
@@ -559,7 +559,10 @@ class GalleryActivity : Activity() {
             )
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(26).toFloat())
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height,
+                        minOf(dp(26).toFloat(), view.height / 2f),
+                    )
                 }
             }
             clipToOutline = true
@@ -575,13 +578,56 @@ class GalleryActivity : Activity() {
         }
         tabHost.addView(tabBlurView)
         tabHost.addView(tabBar)
+
+        val searchHost = FrameLayout(this)
+        val searchCircle = FrameLayout(this).apply {
+            contentDescription = getString(R.string.tab_search)
+            background = Ui.frosted(this@GalleryActivity, 26f)
+            addView(GlyphView(this@GalleryActivity, Glyphs.SEARCH).apply {
+                color = fgColor
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            })
+            Ui.pressFeedback(this)
+            setOnClickListener { openSearch() }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        searchBlurView = BackdropBlurView(this).apply {
+            source = listView
+            fillColor = Ui.background(this@GalleryActivity)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
+        }
+        searchHost.addView(searchBlurView)
+        searchHost.addView(searchCircle)
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(tabHost, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            ))
+            addView(searchHost, LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+                marginStart = dp(20)
+            })
+        }
         tabWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(4), dp(16), dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
             )
-            addView(tabHost, LinearLayout.LayoutParams(
+            addView(bottomRow, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
         }
@@ -595,19 +641,20 @@ class GalleryActivity : Activity() {
         updateChrome()
     }
 
-    /** Text-only header action (iOS-style "Select"). */
+    /** Glass capsule/button label ("Select"). */
     private fun pillTextButton(label: String, round: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = label
             contentDescription = label
-            textSize = 17f
-            setTextColor(accentColor)
+            textSize = 16f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(if (round) fgColor else accentColor)
             gravity = Gravity.CENTER
-            minHeight = dp(44)
+            minHeight = dp(40)
             minWidth = dp(44)
-            setPadding(dp(if (round) 10 else 8), 0, dp(if (round) 10 else 8), 0)
+            setPadding(dp(if (round) 16 else 8), 0, dp(if (round) 16 else 8), 0)
             if (round) {
-                background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 16f)
+                background = Ui.frosted(this@GalleryActivity, 20f)
                 clipToOutline = true
             } else {
                 setBackgroundColor(Color.TRANSPARENT)
@@ -615,22 +662,21 @@ class GalleryActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
-    /** Round glass icon button for the header (search, more). */
+    /** Round glass icon button for the header (menu). */
     private fun pillIconButton(glyph: Int, description: String, onClick: () -> Unit): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             contentDescription = description
-            // Tight pill around the glyph, same density as the viewer.
-            minimumWidth = dp(34)
-            minimumHeight = dp(34)
-            setPadding(dp(7), 0, dp(7), 0)
+            minimumWidth = dp(40)
+            minimumHeight = dp(40)
+            setPadding(dp(10), 0, dp(10), 0)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(8) }
-            background = Ui.rounded(this@GalleryActivity, Ui.pillTrack(this@GalleryActivity), 17f)
+            )
+            background = Ui.frosted(this@GalleryActivity, 20f)
             addView(GlyphView(this@GalleryActivity, glyph).apply {
-                color = accentColor
+                color = fgColor
                 layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
             })
             Ui.pressFeedback(this)
