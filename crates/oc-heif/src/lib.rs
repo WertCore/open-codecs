@@ -1164,7 +1164,7 @@ impl<'a> File<'a> {
     /// Decodes one coded or derived image item (not the display
     /// transforms, which belong to the primary item).
     fn decode_coded_item(&self, item: &Item, depth: usize) -> Result<Image> {
-        self.decode_coded_item_inner(item, depth, false)
+        self.decode_coded_item_inner(item, depth, false, false)
     }
 
     fn decode_coded_item_inner(
@@ -1172,10 +1172,13 @@ impl<'a> File<'a> {
         item: &Item,
         depth: usize,
         skip_icc: bool,
+        in_grid: bool,
     ) -> Result<Image> {
         let props = self.item_props(item.id);
         let image = match &item.item_type {
             b"hvc1" | b"hev1" => self.decode_hevc_item(item, &props)?,
+            // Without a limit, a grid could even be a tile of itself.
+            b"grid" if in_grid => return err("HEIF grid inside a grid is not supported"),
             b"grid" => self.decode_grid(item, &props)?,
             b"av01" => {
                 av1::decode_image(&self.item_payload(item)?, props.av1_c.as_deref(), &props.color)?
@@ -1191,7 +1194,7 @@ impl<'a> File<'a> {
                 })?;
                 let source = self.item(source_id)?;
                 // The iden item's own colour profile wins over the source's.
-                self.decode_coded_item_inner(source, depth + 1, props.icc.is_some())?
+                self.decode_coded_item_inner(source, depth + 1, props.icc.is_some(), in_grid)?
             }
             other => {
                 return err(format!(
@@ -1291,8 +1294,8 @@ impl<'a> File<'a> {
                 av1::decode_luma(&self.item_payload(item)?, props.av1_c.as_deref())
             }
             b"grid" => {
-                if depth >= 4 {
-                    return err("HEIF alpha grid nesting is too deep");
+                if depth > 0 {
+                    return err("HEIF grid inside a grid is not supported");
                 }
                 let payload = self.item_payload(item)?;
                 let (out_w, out_h, rows, cols) = grid_layout(&payload)?;
@@ -1394,16 +1397,15 @@ impl<'a> File<'a> {
         // profiles must not be applied on top of it (that would transform
         // twice).  If the grid has no profile, each tile's profile applies.
         let skip_tile_icc = props.icc.is_some();
-        if out_w.checked_mul(out_h).map_or(true, |pixels| pixels > MAX_GRID_PIXELS) {
-            return err("HEIF grid is too large");
-        }
-        let decode_tile =
-            |id: u32| self.decode_coded_item_inner(self.item(id)?, 0, skip_tile_icc);
+        let decode_tile = |id: u32| {
+            let tile = self.decode_coded_item_inner(self.item(id)?, 0, skip_tile_icc, true)?;
+            if tile.width == 0 || tile.height == 0 {
+                return err("grid tile decoded to an empty image");
+            }
+            Ok(tile)
+        };
         let first = decode_tile(*tiles.first().ok_or_else(|| Error::from("HEIF grid has no tiles"))?)?;
         let (tile_w, tile_h) = (first.width, first.height);
-        if tile_w == 0 || tile_h == 0 {
-            return err("grid tile decoded to an empty image");
-        }
         let mut rgb = vec![0u8; out_w * out_h * 3];
         let mut place = |index: usize, tile: &Image| {
             let (left, top) = (index % cols * tile_w, index / cols * tile_h);
@@ -1607,6 +1609,12 @@ fn grid_layout(data: &[u8]) -> Result<(usize, usize, usize, usize)> {
         }
         (read_u32(data, 4)? as usize, read_u32(data, 8)? as usize)
     };
+    if w == 0 || h == 0 {
+        return err("HEIF grid has no pixels");
+    }
+    if w.checked_mul(h).map_or(true, |pixels| pixels > MAX_GRID_PIXELS) {
+        return err("HEIF grid is too large");
+    }
     Ok((w, h, rows, cols))
 }
 
@@ -3742,6 +3750,59 @@ mod tests {
         let cfg = block_cfg(comps, 5, 1, 0, 1);
         let err = decode_unci_layout(&cfg, &[1], &[0], 1, 1).unwrap_err();
         assert!(err.0.contains("multi-Y block packing"), "{err}");
+    }
+
+    #[test]
+    fn grids_must_have_a_reasonable_size() {
+        let grid = |w: u32, h: u32| {
+            let mut data = vec![1, 0, 0, 0];
+            data.extend(w.to_be_bytes());
+            data.extend(h.to_be_bytes());
+            grid_layout(&data)
+        };
+        assert_eq!(grid(16384, 16384).unwrap(), (16384, 16384, 1, 1));
+        assert!(grid(16384, 16385).unwrap_err().0.contains("too large"));
+        assert!(grid(u32::MAX, u32::MAX).unwrap_err().0.contains("too large"));
+        assert!(grid(0, 8).unwrap_err().0.contains("no pixels"));
+        assert!(grid(8, 0).unwrap_err().0.contains("no pixels"));
+    }
+
+    /// A 2x2 grid whose tiles are all item `tile`, read from `data`.
+    fn nested_grid_file(data: &[u8], tile: u32) -> File<'_> {
+        let grid = |id| {
+            let mut item = test_item(id, b"grid");
+            item.extents = vec![Extent { offset: 0, length: data.len() as u64 }];
+            item
+        };
+        File {
+            data,
+            idat: None,
+            primary: 1,
+            items: vec![grid(1), grid(2), test_item(3, b"iden")],
+            refs: vec![
+                (*b"dimg", 1, vec![tile; 4]),
+                (*b"dimg", 2, vec![1; 4]),
+                (*b"dimg", 3, vec![1]),
+            ],
+            props: Vec::new(),
+            assoc: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn grids_inside_grids_are_rejected() {
+        let layout = [0, 0, 1, 1, 0, 64, 0, 64];
+        // Itself, another grid, and itself through an identity item.
+        for tile in [1, 2, 3] {
+            let file = nested_grid_file(&layout, tile);
+            let error = file.decode_primary().unwrap_err();
+            assert!(error.0.contains("inside a grid"), "{tile}: {error}");
+            if tile != 3 {
+                let item = file.item(1).unwrap();
+                let error = file.decode_alpha_item(item, &ItemProps::default(), 0).unwrap_err();
+                assert!(error.0.contains("inside a grid"), "{tile}: {error}");
+            }
+        }
     }
 
     #[test]
