@@ -139,6 +139,7 @@ class VideoEditor(
     private lateinit var speakerGlyph: GlyphView
     private lateinit var moreButton: FrameLayout
     private lateinit var topBar: LinearLayout
+    private lateinit var trimBlock: LinearLayout
     private lateinit var bottomWrapper: FrameLayout
     private lateinit var controlsHost: FrameLayout
     private val toolButtons = HashMap<Tool, LinearLayout>()
@@ -150,6 +151,9 @@ class VideoEditor(
     init {
         buildOverlay()
         host.addView(overlay)
+        // Insets listeners only fire once attached to the window.
+        Ui.padForBars(topBar, padTop = true)
+        Ui.padForBars(bottomWrapper, padBottom = true)
         prepareMedia()
     }
 
@@ -297,9 +301,13 @@ class VideoEditor(
         bottomPanel.addView(buildToolPill())
         bottomWrapper.addView(bottomPanel)
         overlay.addView(bottomWrapper)
-        // Keep the trim strip pinned just above whatever height the active
-        // tool's controls actually occupy, so tall trays (Filters, Crop with
-        // aspect chips) never overlap the strip or the time readout.
+        // Preview lives entirely between the top bar and the bottom panel.
+        topBar.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            val desired = (bottom - top) + dp(4)
+            if (stage.paddingTop != desired) {
+                stage.setPadding(stage.paddingLeft, desired, stage.paddingRight, stage.paddingBottom)
+            }
+        }
         bottomWrapper.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             val desired = (bottom - top) + dp(6)
             if (stage.paddingBottom != desired) {
@@ -309,8 +317,6 @@ class VideoEditor(
 
         buildExportOverlay()
         overlay.addView(exportOverlay)
-        Ui.padForBars(topBar, padTop = true)
-        Ui.padForBars(bottomWrapper, padBottom = true)
     }
 
     private fun buildStage(): FrameLayout {
@@ -319,18 +325,14 @@ class VideoEditor(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
             setBackgroundColor(Color.BLACK)
-            // Below the two-row top bar (Cancel/Done pills + speaker/title/More).
-            setPadding(0, dp(120), 0, dp(190))
+            // Refined once the top bar and bottom panel are measured.
+            setPadding(0, dp(142), 0, dp(190))
         }
         rustVideo = RustVideoView(activity).apply {
             visibility = View.INVISIBLE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
-            ).apply {
-                // Leave the trim strip + time readout their own band below the
-                // preview so tall tool trays never push the video under them.
-                bottomMargin = dp(22)
-            }
+            )
             onSingleTap = { rustVideo.togglePlay() }
         }
         rustVideo.onProgress = { ns ->
@@ -345,12 +347,13 @@ class VideoEditor(
         }
         stage.addView(rustVideo)
 
-        // Trim strip sits just below the preview, above the tool controls.
-        val trimBlock = LinearLayout(activity).apply {
+        // Trim strip lives in the controls tray only while the Video tool is
+        // active, directly below the preview.
+        trimBlock = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM,
+                Gravity.CENTER_VERTICAL,
             )
         }
         val trimRow = LinearLayout(activity).apply {
@@ -401,7 +404,6 @@ class VideoEditor(
             ).apply { topMargin = dp(2); bottomMargin = dp(8) }
         }
         trimBlock.addView(timeLabel)
-        stage.addView(trimBlock)
 
         loading = ProgressBar(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -890,6 +892,15 @@ class VideoEditor(
         aspectRow = null
         aspectChips.clear()
 
+        if (tool == Tool.VIDEO) {
+            trimBlock.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL,
+            )
+            host.addView(trimBlock)
+            return
+        }
+
         val content = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -899,26 +910,13 @@ class VideoEditor(
             setPadding(0, dp(4), 0, dp(6))
         }
         when (tool) {
-            Tool.VIDEO -> buildVideoControls(content)
+            Tool.VIDEO -> Unit
             Tool.AUDIO -> buildAudioControls(content)
             Tool.ADJUST -> buildAdjustControls(content)
             Tool.FILTERS -> buildFilterControls(content)
             Tool.CROP -> buildCropControls(content)
         }
         host.addView(content)
-    }
-
-    // ---- Video (trim) tool: just a position/range readout; the strip is always visible ----
-
-    private fun buildVideoControls(parent: LinearLayout) {
-        val hint = TextView(activity).apply {
-            text = str(R.string.video_trim)
-            textSize = 11f
-            setTextColor(0xB3FFFFFF.toInt())
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-        }
-        parent.addView(hint)
     }
 
     // ---- Audio Mix: mute toggle + preview volume slider ----
