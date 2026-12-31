@@ -1,8 +1,8 @@
 //! ocavcdecode: decode an H.264/AVC stream with oc-avc, through the
 //! oc-codecs registry.
 //!
-//! Accepts an Annex-B elementary stream (`.264`) or an MP4 file with an
-//! `avc1` video track, and writes the shown frames as raw planar YUV:
+//! Accepts an Annex-B elementary stream (`.264`), an MP4 file with an
+//! `avc1` video track, or an MPEG-TS file, and writes the shown frames as raw planar YUV:
 //! one byte per sample at 8 bits. Frame order is display order. Frames are
 //! written as they come, so if decoding fails, the ones before that remain.
 //!
@@ -20,7 +20,7 @@ use oc_media::{Codec, Frame};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: ocavcdecode <input.264|input.mp4> [output.yuv] [--frames N] [--threads N] \
+        "usage: ocavcdecode <input.264|input.mp4|input.ts> [output.yuv] [--frames N] [--threads N] \
          [--stats] [--no-avx2]"
     );
     ExitCode::from(2)
@@ -184,6 +184,33 @@ fn main() -> ExitCode {
                 }
             }
         }
+    } else if oc_ts::is_ts(&data) && !oc_avc::nal::starts_annex_b(&data) {
+        let movie = match oc_ts::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => return fail(format!("{input}: {error}")),
+        };
+        let track = match movie.video_track() {
+            Some(track) => track,
+            None => return fail("no video track"),
+        };
+        if track.codec != oc_ts::Codec::Avc {
+            return fail(format!("video track is {}, not AVC", track.codec.name()));
+        }
+        let tix = match movie.track_index(track.pid) {
+            Some(i) => i,
+            None => return fail("video track missing from track list"),
+        };
+        for sample in movie.track_samples(tix) {
+            if output.full() {
+                break;
+            }
+            for nal in oc_avc::nal::split_annex_b(&sample.data) {
+                feed!(nal);
+                if output.full() {
+                    break;
+                }
+            }
+        }
     } else if oc_avc::nal::starts_annex_b(&data) {
         for nal in oc_avc::nal::split_annex_b(&data) {
             feed!(nal);
@@ -192,7 +219,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        return fail("input is neither an MP4 file nor an Annex-B H.264 stream");
+        return fail("input is neither an MP4 file, an MPEG-TS file nor an Annex-B H.264 stream");
     }
     for frame in decoder.flush() {
         if output.full() {
