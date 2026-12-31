@@ -91,6 +91,17 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     }
 }
 
+/// Decode to about the size that is shown: a JPEG whose longest edge is well over
+/// `max_dim` is decoded at 1/2, 1/4 or 1/8 of its size, which is much faster.
+/// Other formats, and 0, give the full size. The result can still be larger than
+/// `max_dim`; [`image_size`] has the original size.
+pub fn decode_near(data: &[u8], max_dim: usize) -> Result<Image> {
+    match sniff(data) {
+        Some(Format::Jpeg) => jpeg::decode_near(data, max_dim),
+        _ => decode(data),
+    }
+}
+
 /// Return (width, height) without decoding pixels.
 pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
     match sniff(data) {

@@ -201,41 +201,50 @@ fn scale_q(base: &[u8; 64], quality: u8) -> [u8; 64] {
     out
 }
 
+/// Separable 8x8 DCT-II.
 fn fdct(block: &mut [f32; 64]) {
-    // Separable 8x8 DCT-II.
-    let mut tmp = [0f32; 64];
-    for y in 0..8 {
-        for u in 0..8 {
-            let mut s = 0f32;
-            for x in 0..8 {
-                s += block[y * 8 + x]
-                    * ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / 16.0).cos();
-            }
-            let cu = if u == 0 { 1.0 / 2.0f32.sqrt() } else { 1.0 };
-            tmp[y * 8 + u] = s * cu * 0.5;
-        }
+    let mut half = [0f32; 64];
+    fdct_columns(block, &mut half);
+    transpose(&half, block);
+    fdct_columns(block, &mut half);
+    transpose(&half, block);
+}
+
+/// Transforms eight columns. The factors are `0.5 * cos(k * pi / 16)`.
+fn fdct_columns(s: &[f32; 64], out: &mut [f32; 64]) {
+    const C1: f32 = 0.490_392_64;
+    const C2: f32 = 0.461_939_77;
+    const C3: f32 = 0.415_734_8;
+    const C4: f32 = 0.353_553_4;
+    const C5: f32 = 0.277_785_12;
+    const C6: f32 = 0.191_341_72;
+    const C7: f32 = 0.097_545_16;
+    for i in 0..8 {
+        let sum = |k: usize| s[k * 8 + i] + s[(7 - k) * 8 + i];
+        let difference = |k: usize| s[k * 8 + i] - s[(7 - k) * 8 + i];
+        let (a0, a1, a2, a3) = (sum(0), sum(1), sum(2), sum(3));
+        let (d0, d1, d2, d3) = (difference(0), difference(1), difference(2), difference(3));
+        out[i] = C4 * (a0 + a1 + a2 + a3);
+        out[16 + i] = C2 * (a0 - a3) + C6 * (a1 - a2);
+        out[32 + i] = C4 * (a0 - a1 - a2 + a3);
+        out[48 + i] = C6 * (a0 - a3) - C2 * (a1 - a2);
+        out[8 + i] = C1 * d0 + C3 * d1 + C5 * d2 + C7 * d3;
+        out[24 + i] = C3 * d0 - C7 * d1 - C1 * d2 - C5 * d3;
+        out[40 + i] = C5 * d0 - C1 * d1 + C7 * d2 + C3 * d3;
+        out[56 + i] = C7 * d0 - C5 * d1 + C3 * d2 - C1 * d3;
     }
-    for x in 0..8 {
-        for v in 0..8 {
-            let mut s = 0f32;
-            for y in 0..8 {
-                s += tmp[y * 8 + x]
-                    * ((2 * y + 1) as f32 * v as f32 * std::f32::consts::PI / 16.0).cos();
-            }
-            let cv = if v == 0 { 1.0 / 2.0f32.sqrt() } else { 1.0 };
-            block[v * 8 + x] = s * cv * 0.5;
+}
+
+fn transpose(from: &[f32; 64], to: &mut [f32; 64]) {
+    for y in 0..8 {
+        for x in 0..8 {
+            to[x * 8 + y] = from[y * 8 + x];
         }
     }
 }
 
 fn category(v: i32) -> u8 {
-    let mut a = v.abs();
-    let mut n = 0u8;
-    while a > 0 {
-        a >>= 1;
-        n += 1;
-    }
-    n
+    (32 - v.unsigned_abs().leading_zeros()) as u8
 }
 
 #[allow(clippy::too_many_arguments)]
