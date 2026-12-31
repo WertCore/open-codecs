@@ -7,9 +7,9 @@ use crate::core::{CoreFrame, SYNC_X96, SYNC_XCH, SYNC_XXCH};
 use crate::crc::crc16;
 use crate::huffman::books;
 use crate::subband::{
-    check_sync, clip24, predict, read_audio, read_blocks, read_coding, read_high_frequency,
-    read_huffman, read_joint_scale, read_linear, read_side, scale_factor, scale_joint, Channel,
-    Coding, Earlier, Gain, ScaleReader, BANDS, HISTORY,
+    check_sync, predict, read_audio, read_blocks, read_coding, read_high_frequency, read_huffman,
+    read_joint_scale, read_linear, read_side, scale_factor, scale_joint, Channel, Coding, Earlier,
+    Gain, ScaleReader, BANDS, HISTORY,
 };
 use crate::{tables, vq, Error};
 
@@ -617,6 +617,9 @@ pub struct XbrChannel<'a> {
 
 /// XBR (clause 6.3): residuals on top of the coded subbands. `groups` are the
 /// sizes of the channel groups, core first.
+///
+/// Table 6-16 limits the residual to 24 bits but not its sum with the coded
+/// sample: a full scale signal takes single subbands beyond that.
 pub fn read_xbr(
     data: &[u8],
     core: &CoreFrame,
@@ -741,12 +744,12 @@ fn read_xbr_set(
                     match &mut channel.wide {
                         Some(wide) => {
                             for (row, code) in wide.rows[start..].iter_mut().zip(codes) {
-                                row[band] = clip24(row[band] as i64 + gain.apply(code) as i64);
+                                row[band] += gain.apply(code);
                             }
                         }
                         None => {
                             for (row, code) in channel.channel.rows[start..].iter_mut().zip(codes) {
-                                row[band] = clip24(row[band] as i64 + gain.apply(code) as i64);
+                                row[band] += gain.apply(code);
                             }
                         }
                     }
@@ -763,6 +766,66 @@ fn read_xbr_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::header::CoreHeader;
+    use oc_bitstream::BitWriter;
+
+    /// A core frame of one channel with one part of eight blocks.
+    fn small_core() -> CoreFrame {
+        let mut w = BitWriter::new();
+        let fields = [
+            (0x7ffe_8001, 32),
+            (0b1_11111_0, 7),
+            (7, 7),
+            (95, 14),
+            (0, 6),
+            (13, 4),
+            (15, 5),
+            (1, 13),
+            (1, 1),
+            (7, 4),
+            (0, 2),
+            (6, 3),
+            (0, 6),
+        ];
+        fields.iter().for_each(|&(value, bits)| w.u(value, bits));
+        let data = w.into_bytes();
+        CoreFrame {
+            header: CoreHeader::read(&mut BitReader::new(&data)).unwrap(),
+            coding: vec![Coding::default()],
+            parts: vec![1],
+            range_codes: Vec::new(),
+            downmix: None,
+            xch: None,
+            xxch: None,
+            x96: None,
+        }
+    }
+
+    #[test]
+    fn xbr_takes_a_full_scale_subband_beyond_24_bits() {
+        let mut w = BitWriter::new();
+        // Quantiser 1 (three levels, step 1.0) for one band, scale factor 60.
+        for (value, bits) in [(3, 2), (1, 5), (6, 3), (60, 6)] {
+            w.u(value, bits);
+        }
+        // Eight samples of level +1, then DSYNC.
+        for (value, bits) in [(80, 7), (80, 7), (0xffff, 16)] {
+            w.u(value, bits);
+        }
+        let data = w.into_bytes();
+        let core = small_core();
+        let mut channel = Channel::default();
+        channel.start_frame(core.header.blocks, false);
+        channel.rows.iter_mut().for_each(|row| row[0] = 8_000_000);
+        let mut list = [XbrChannel {
+            channel: &mut channel,
+            wide: None,
+            coding: &core.coding[0],
+        }];
+        read_xbr_set(&mut BitReader::new(&data), &core, &[1], false, &mut list).unwrap();
+        assert_eq!(channel.rows[HISTORY][0], 8_000_000 + 5_011_872);
+        assert_eq!(channel.rows[HISTORY][1], 0);
+    }
 
     #[test]
     fn x96_sources_come_before_their_channel() {
