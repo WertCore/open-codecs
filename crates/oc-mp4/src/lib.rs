@@ -32,6 +32,17 @@ pub struct Track {
     pub stsc: Vec<(u32, u32, u32)>,
     pub stss: Vec<u32>,
     pub default_sample_size: u32,
+    /// The part of the track to present, from its edit list.
+    pub edit: Option<Edit>,
+}
+
+/// The one edit of an edit list that is not a pause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Edit {
+    /// Where the part starts, in track timescale units.
+    pub start: u64,
+    /// How long it is, in *movie* timescale units; 0 when not given.
+    pub duration: u64,
 }
 
 impl Track {
@@ -55,7 +66,7 @@ impl Track {
         self.stts
             .iter()
             .map(|(count, delta)| *count as u64 * *delta as u64)
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 
     /// Composition offset of the first sample, in track timescale units.
@@ -325,6 +336,9 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
             track.height = b.u32().unwrap_or(0) >> 16;
         }
     }
+    track.edit = find_child(data, "edts")
+        .and_then(|edts| find_child(edts, "elst"))
+        .and_then(parse_elst);
     let mdia = find_child(data, "mdia")?;
     if let Some(mdhd) = find_child(mdia, "mdhd") {
         let mut b = Buf::new(mdhd);
@@ -466,6 +480,30 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
     Some(track)
 }
 
+/// The only edit with media in it.  Lists that present more than one part of a
+/// track are not modelled.
+fn parse_elst(data: &[u8]) -> Option<Edit> {
+    let mut b = Buf::new(data);
+    let (version, _) = b.full_box().ok()?;
+    let count = b.u32().ok()?;
+    let mut found = None;
+    for _ in 0..count {
+        let (duration, start) = if version == 1 {
+            (b.u64().ok()?, b.u64().ok()? as i64)
+        } else {
+            (b.u32().ok()? as u64, b.u32().ok()? as i32 as i64)
+        };
+        b.skip(4).ok()?;
+        // A start of -1 stands for a pause.
+        if let Ok(start) = u64::try_from(start) {
+            if found.replace(Edit { start, duration }).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
 pub fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; len];
@@ -500,4 +538,37 @@ pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|n| n.to_vec())
         .collect()
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    fn elst(version: u8, edits: &[(u64, i64)]) -> Vec<u8> {
+        let mut out = vec![version, 0, 0, 0];
+        out.extend((edits.len() as u32).to_be_bytes());
+        for &(duration, start) in edits {
+            if version == 1 {
+                out.extend(duration.to_be_bytes());
+                out.extend(start.to_be_bytes());
+            } else {
+                out.extend((duration as u32).to_be_bytes());
+                out.extend((start as i32).to_be_bytes());
+            }
+            out.extend([0, 1, 0, 0]);
+        }
+        out
+    }
+
+    #[test]
+    fn takes_the_edit_after_a_pause_and_nothing_from_longer_lists() {
+        let edit = Some(Edit { start: 1024, duration: 9000 });
+        for version in [0, 1] {
+            assert_eq!(parse_elst(&elst(version, &[(9000, 1024)])), edit);
+            assert_eq!(parse_elst(&elst(version, &[(50, -1), (9000, 1024)])), edit);
+            assert_eq!(parse_elst(&elst(version, &[(50, 0), (9000, 1024)])), None);
+            assert_eq!(parse_elst(&elst(version, &[])), None);
+        }
+        assert_eq!(parse_elst(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]), None);
+    }
 }

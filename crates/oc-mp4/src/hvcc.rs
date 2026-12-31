@@ -199,12 +199,18 @@ pub struct SampleEntry {
     pub bits_per_sample: Option<u16>,
     /// The `esds` decoder-specific info, when the entry carries one.
     pub esds: Option<Vec<u8>>,
+    /// The magic cookie of an `alac` entry: its configuration, or the whole
+    /// `wave` atom that has it in a QuickTime file.
+    pub alac_cookie: Option<Vec<u8>>,
 }
 
 impl SampleEntry {
     pub fn parse(data: &[u8]) -> Result<SampleEntry> {
         let mut b = Buf::new(data);
         let entry_type = b.fourcc()?;
+        if entry_type == *b"alac" {
+            return SampleEntry::parse_alac(data);
+        }
         if entry_type == *b"mp4a" || entry_type == *b".mp3" || entry_type == *b"mp3 " {
             return SampleEntry::parse_audio(entry_type, data);
         }
@@ -315,6 +321,36 @@ impl SampleEntry {
                     }
                 }
                 _ => {}
+            }
+        }
+        Ok(entry)
+    }
+
+    /// Parse an Apple Lossless entry.  QuickTime writes sound entries of
+    /// version 1 and 2, which have more fields before their children.  An ISO
+    /// file can say version 1 without having them, so the children decide.
+    ///
+    /// The rate and the sample size of the entry are not to be relied on: the
+    /// rate has 16 bits, and encoders write 16 for every sample size.
+    fn parse_alac(data: &[u8]) -> Result<SampleEntry> {
+        let mut entry = SampleEntry::parse_audio(*b"alac", data)?;
+        let version = u16::from_be_bytes([data[12], data[13]]);
+        let extra = match version {
+            1 => 16,
+            2 => 36,
+            _ => 0,
+        };
+        for skip in [extra, 0] {
+            for (typ, payload) in child_boxes(data.get(32 + skip..).unwrap_or_default()) {
+                match &typ {
+                    // Behind the version and flags of a full box.
+                    b"alac" => entry.alac_cookie = payload.get(4..).map(<[u8]>::to_vec),
+                    b"wave" => entry.alac_cookie = Some(payload.to_vec()),
+                    _ => {}
+                }
+            }
+            if entry.alac_cookie.is_some() {
+                break;
             }
         }
         Ok(entry)
@@ -466,6 +502,32 @@ mod audio_tests {
         let entry = SampleEntry::parse(&audio_entry(&boxed)).unwrap();
         assert!(entry.esds.is_some());
         assert!(entry.esds.as_ref().unwrap().len() > 4);
+    }
+
+    /// An Apple Lossless entry of an iTunes file, and those QuickTime writes.
+    #[test]
+    fn finds_the_alac_cookie_in_every_version_of_the_entry() {
+        let config = [0u8, 0, 16, 0, 0, 24, 40, 10, 14, 2, 0, 255];
+        let mut child = 24u32.to_be_bytes().to_vec();
+        child.extend_from_slice(b"alac\0\0\0\0");
+        child.extend_from_slice(&config);
+        let mut wave = 32u32.to_be_bytes().to_vec();
+        wave.extend_from_slice(b"wave");
+        wave.extend_from_slice(&child);
+        for (version, extra, children, want) in [
+            (0u8, 0, &child, &config[..]),
+            (1, 16, &wave, &child[..]),
+            (2, 36, &wave, &child[..]),
+            (1, 0, &child, &config[..]),
+        ] {
+            let mut entry = audio_entry(&[]);
+            entry[..4].copy_from_slice(b"alac");
+            entry[13] = version;
+            entry.extend(vec![0; extra]);
+            entry.extend_from_slice(children);
+            let entry = SampleEntry::parse(&entry).unwrap();
+            assert_eq!(entry.alac_cookie.as_deref(), Some(want), "version {version}");
+        }
     }
 
     #[test]
