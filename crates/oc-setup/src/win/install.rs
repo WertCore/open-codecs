@@ -50,7 +50,7 @@ pub fn install(codecs: &[String]) -> Result<Outcome, String> {
     // Program Files usually allows this already. The packaged Media Player
     // cannot load the decoders without it.
     let packages = ["*S-1-15-2-1:(OI)(CI)RX", "*S-1-15-2-2:(OI)(CI)RX"];
-    let mut icacls = Command::new(folder(&FOLDERID_System)?.join("icacls.exe"));
+    let mut icacls = system_program(&FOLDERID_System, "icacls.exe")?;
     icacls.arg(&dir).arg("/grant").args(packages);
     if let Err(error) = finish(&mut icacls) {
         problems.push(format!("Store apps may not be able to use the codecs ({error})"));
@@ -142,8 +142,17 @@ fn library(dir: &Path, name: &str) -> PathBuf {
 /// view of the registry.
 fn register(path: &Path, options: &[&str], name: &str) -> Result<(), String> {
     let system = if name.starts_with(X86) { &FOLDERID_SystemX86 } else { &FOLDERID_System };
-    let mut command = Command::new(folder(system)?.join("regsvr32.exe"));
+    let mut command = system_program(system, "regsvr32.exe")?;
     finish(command.arg("/s").args(options).arg(path))
+}
+
+/// A program of Windows. It runs as an administrator, so it must not look for
+/// libraries in the folder or the `PATH` that the setup was started with.
+fn system_program(system: &GUID, name: &str) -> Result<Command, String> {
+    let system = folder(system)?;
+    let mut command = Command::new(system.join(name));
+    command.env("PATH", &system).current_dir(system);
+    Ok(command)
 }
 
 fn finish(command: &mut Command) -> Result<(), String> {

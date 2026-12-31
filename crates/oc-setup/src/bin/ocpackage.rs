@@ -102,6 +102,12 @@ fn cargo(
     arguments: &[&str],
     payload: Option<&Path>,
 ) -> Result<(), String> {
+    // Without the first, a computer that lacks the Visual C++ runtime cannot
+    // load the DLLs. With the second, theirs come from System32 only.
+    let mut flags = "-C target-feature=+crt-static".to_string();
+    if triple.ends_with("msvc") {
+        flags += " -C link-arg=/DEPENDENTLOADFLAG:0x800";
+    }
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
@@ -109,8 +115,7 @@ fn cargo(
         .args(["build", "--release", "--target", triple, "--target-dir"])
         .arg(target)
         .args(arguments)
-        // Otherwise a computer without the Visual C++ runtime cannot load them.
-        .env("RUSTFLAGS", "-C target-feature=+crt-static")
+        .env("RUSTFLAGS", flags)
         .env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
     if let Some(payload) = payload {
         command.env("OC_SETUP_PAYLOAD", payload);
