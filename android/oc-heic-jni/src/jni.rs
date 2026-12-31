@@ -17,7 +17,7 @@ use std::os::raw::{c_char, c_void};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::playback::{PlaybackHandle, FORMAT_P010, FORMAT_RGBA};
-use crate::{decode_heif_capped, pack, DEFAULT_MAX_DIM};
+use crate::{decode_heif_capped, decode_heif_hdr, pack, DEFAULT_MAX_DIM};
 
 /// Opaque JNI environment handle; only the vtable pointer is read.
 #[repr(C)]
@@ -177,7 +177,7 @@ unsafe fn exception_pending(env: *mut JNIEnv) -> bool {
 /// Shared decode implementation for `decode` / `decodeSized`.
 /// `max_dim` caps the longest edge (0 = uncapped); see the crate
 /// docs for the packed v2 header format.
-unsafe fn decode_impl(env: *mut JNIEnv, input: JArray, max_dim: u32) -> JArray {
+unsafe fn decode_impl(env: *mut JNIEnv, input: JArray, max_dim: u32, hdr: bool) -> JArray {
     if env.is_null() {
         return std::ptr::null_mut();
     }
@@ -206,7 +206,8 @@ unsafe fn decode_impl(env: *mut JNIEnv, input: JArray, max_dim: u32) -> JArray {
     // A decoder panic on corrupt input must never unwind across the
     // FFI boundary into the JVM.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        decode_heif_capped(&bytes, max_dim).map(|decoded| pack(&decoded))
+        let decode = if hdr { decode_heif_hdr } else { decode_heif_capped };
+        decode(&bytes, max_dim).map(|decoded| pack(&decoded))
     }));
     let packed = match result {
         Ok(Ok(packed)) => packed,
@@ -258,7 +259,7 @@ pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decode(
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    unsafe { decode_impl(env, input, DEFAULT_MAX_DIM) }
+    unsafe { decode_impl(env, input, DEFAULT_MAX_DIM, false) }
 }
 
 /// Kotlin: `org.opencodecs.ocphotos.HeicNative.decodeSized(ByteArray, Int): ByteArray`
@@ -277,7 +278,23 @@ pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decodeSize
         return std::ptr::null_mut();
     }
     let cap = if max_dim > 0 { max_dim as u32 } else { 0 };
-    unsafe { decode_impl(env, input, cap) }
+    unsafe { decode_impl(env, input, cap, false) }
+}
+
+/// Kotlin: `org.opencodecs.ocphotos.HeicNative.decodeHdr(ByteArray, Int): ByteArray`
+///
+/// Like `decodeSized`, never from a thumbnail, and with the gain map.
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_HeicNative_decodeHdr(
+    env: *mut JNIEnv,
+    _this: JObject,
+    input: JArray,
+    max_dim: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { decode_impl(env, input, max_dim.max(0) as u32, true) }
 }
 
 /// Kotlin: `org.opencodecs.ocphotos.HeicNative.version(): String`
@@ -1178,6 +1195,29 @@ pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_decode(
     unsafe {
         image_result_to_array(env, || {
             crate::image::decode_image_capped(&bytes, cap).map(|decoded| crate::pack(&decoded))
+        })
+    }
+}
+
+/// Kotlin: `ImageNative.decodeHdr(ByteArray, Int): ByteArray`
+///
+/// Like `decode`, with the gain map.
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_opencodecs_ocphotos_ImageNative_decodeHdr(
+    env: *mut JNIEnv,
+    _this: JObject,
+    input: JArray,
+    max_dim: std::os::raw::c_int,
+) -> JArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(bytes) = (unsafe { read_image_bytes(env, input) }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        image_result_to_array(env, || {
+            crate::decode_image_hdr(&bytes, max_dim.max(0) as u32).map(|decoded| pack(&decoded))
         })
     }
 }

@@ -37,6 +37,62 @@ impl From<&str> for Error {
     }
 }
 
+/// The ICC profile in a PNG, JPEG or WebP file. The decoders do not apply it.
+pub fn icc_profile(data: &[u8]) -> Option<Vec<u8>> {
+    let word = |at: usize| data.get(at..at.checked_add(4)?)?.try_into().ok();
+    match sniff(data)? {
+        Format::Png => {
+            let mut at = 8;
+            loop {
+                let size = u32::from_be_bytes(word(at)?) as usize;
+                let body = data.get(at + 8..(at + 8).checked_add(size)?)?;
+                match &word(at + 4)? {
+                    b"iCCP" => {
+                        // A name, its end, and the kind of compression.
+                        let name = body.iter().position(|&b| b == 0)?;
+                        return inflate::zlib_decode(body.get(name + 2..)?).ok();
+                    }
+                    b"PLTE" | b"IDAT" | b"IEND" => return None,
+                    _ => at += size + 12,
+                }
+            }
+        }
+        Format::Jpeg => {
+            // In parts, each with its number and the number of all.
+            const NAME: &[u8] = b"ICC_PROFILE\0";
+            let mut parts = Vec::new();
+            let mut at = 2;
+            while let Some(&[0xFF, marker, high, low]) = data.get(at..at + 4) {
+                if marker == 0xFF {
+                    at += 1;
+                    continue;
+                }
+                let size = u16::from_be_bytes([high, low]) as usize;
+                if matches!(marker, 0xDA | 0xD9) || size < 2 {
+                    break;
+                }
+                if let Some([number, _, part @ ..]) = data.get(at + 4..at + 2 + size)?.strip_prefix(NAME) {
+                    if marker == 0xE2 {
+                        parts.push((*number, part));
+                    }
+                }
+                at += 2 + size;
+            }
+            parts.sort_by_key(|&(number, _)| number);
+            let profile: Vec<u8> = parts.into_iter().flat_map(|(_, part)| part).copied().collect();
+            Some(profile).filter(|profile| !profile.is_empty())
+        }
+        Format::Webp => {
+            let size = u32::from_le_bytes(word(16)?) as usize;
+            let at = (&word(12)? == b"VP8X").then_some(20 + size + size % 2)?;
+            let size = u32::from_le_bytes(word(at + 4)?) as usize;
+            // The profile comes before all other parts.
+            (&word(at)? == b"ICCP").then(|| data.get(at + 8..(at + 8).checked_add(size)?).map(<[u8]>::to_vec))?
+        }
+        _ => None,
+    }
+}
+
 /// A decoded still image as tightly packed 8-bit RGBA.
 #[derive(Clone, Debug)]
 pub struct Image {
@@ -157,3 +213,48 @@ pub fn image_size(data: &[u8]) -> Result<(usize, usize)> {
 
 /// Re-export the encoders.
 pub use encode::{encode_jpeg_rgba, encode_png_rgb, encode_png_rgba};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_are_found_in_all_formats() {
+        let profile: Vec<u8> = (0..300u32).map(|v| (v * 7) as u8).collect();
+        let png = encode_png_rgba(1, 1, &[1, 2, 3, 255]);
+        assert_eq!(icc_profile(&png), None);
+        // Not compressed, in one block.
+        let mut zlib = vec![0x78, 1, 1];
+        zlib.extend((profile.len() as u16).to_le_bytes());
+        zlib.extend((!(profile.len() as u16)).to_le_bytes());
+        zlib.extend(&profile);
+        zlib.extend(inflate::adler32(&profile).to_be_bytes());
+        let mut chunk = ((zlib.len() + 3) as u32).to_be_bytes().to_vec();
+        chunk.extend(b"iCCPa\0\0");
+        chunk.extend(&zlib);
+        chunk.extend([0; 4]);
+        let with = [&png[..33], &chunk, &png[33..]].concat();
+        assert_eq!(icc_profile(&with), Some(profile.clone()));
+
+        let jpeg = encode_jpeg_rgba(1, 1, &[1, 2, 3, 255], 90);
+        assert_eq!(icc_profile(&jpeg), None);
+        let part = |number: u8, data: &[u8]| {
+            let size = (data.len() + 16) as u16;
+            [&[0xFF, 0xE2][..], &size.to_be_bytes(), b"ICC_PROFILE\0", &[number, 2], data].concat()
+        };
+        let with = [&jpeg[..2], &part(2, &profile[100..]), &part(1, &profile[..100]), &jpeg[2..]].concat();
+        assert_eq!(icc_profile(&with), Some(profile.clone()));
+
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        webp.extend([0; 10]);
+        webp.extend(b"ICCP");
+        webp.extend((profile.len() as u32).to_le_bytes());
+        webp.extend(&profile);
+        assert_eq!(icc_profile(&webp), Some(profile));
+        for file in [with, webp] {
+            for len in 0..file.len() {
+                icc_profile(&file[..len]);
+            }
+        }
+    }
+}

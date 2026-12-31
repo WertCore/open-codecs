@@ -17,6 +17,7 @@ use std::sync::mpsc;
 
 use oc_hevc::decoder::Decoder;
 use oc_hevc::picture::Picture;
+use oc_media::hdr::{self, GainInfo, GainMap, Hdr, HDR_MAX};
 
 #[cfg(feature = "av1")]
 mod av1;
@@ -24,7 +25,7 @@ mod av1;
 #[path = "av1_disabled.rs"]
 mod av1;
 mod brotli;
-mod icc;
+pub mod icc;
 mod mini;
 mod sequence;
 
@@ -77,6 +78,10 @@ pub struct Image {
     /// Optional alpha channel: `width * height` bytes when an auxiliary
     /// alpha image was present and decoded.
     pub alpha: Option<Vec<u8>>,
+    /// For an image with the PQ or HLG curve, `rgb` is what an SDR screen shows
+    /// of it, and these `width * height` bytes are the gain map that brings the
+    /// rest back; see [`decode_with_gain_map`].
+    pub gain: Option<Vec<u8>>,
 }
 
 impl Image {
@@ -193,6 +198,26 @@ pub fn decode(data: &[u8]) -> Result<Image> {
 /// not apply EXIF orientation a second time.
 pub fn decode_rgba(data: &[u8]) -> Result<RgbaImage> {
     Ok(decode(data)?.to_rgba())
+}
+
+/// [`decode`], and the gain map that shows the image in HDR if it has one: made
+/// from the image if that has the PQ or HLG curve, or else as in the file, which
+/// can be the one of ISO 21496-1 (`tmap`) or the one of iPhones.
+pub fn decode_with_gain_map(data: &[u8]) -> Result<(Image, Option<GainMap>)> {
+    let mut image = decode(data)?;
+    if let Some(gain) = image.gain.take() {
+        let rgb = gain.iter().flat_map(|&v| [v; 3]).collect();
+        let (width, height) = (image.width, image.height);
+        return Ok((image, Some(GainMap { width, height, rgb, info: GainInfo::of_hdr() })));
+    }
+    // Without its map, the image is still a good one.
+    let map = File::parse(data).and_then(|file| file.gain_map()).ok().flatten();
+    // Both have the same shape, but for the rounding to whole pixels.
+    let map = map.filter(|map| {
+        let skew = (map.width * image.height).abs_diff(map.height * image.width);
+        skew <= 2 * (image.width.max(image.height) + map.width.max(map.height))
+    });
+    Ok((image, map))
 }
 
 /// The preview that a file carries of its primary image.
@@ -494,6 +519,7 @@ struct Property {
 #[derive(Clone, Debug)]
 pub(crate) struct Color {
     pub(crate) primaries: u16,
+    pub(crate) transfer: u16,
     pub(crate) matrix: u16,
     pub(crate) full_range: bool,
     /// Whether an explicit `colr` property was present.
@@ -504,6 +530,7 @@ impl Default for Color {
     fn default() -> Self {
         Color {
             primaries: 0,
+            transfer: 0,
             matrix: 0,
             full_range: false,
             has_colr: false,
@@ -1093,8 +1120,65 @@ impl<'a> File<'a> {
         Ok((w, h))
     }
 
-    fn decode_primary(&self) -> Result<Image> {
+    /// The primary item, or what it is made of if it is an HDR version of that.
+    fn base_item(&self) -> Result<&Item> {
         let item = self.item(self.primary)?;
+        match self.ref_targets(b"dimg", item.id).first() {
+            Some(&base) if &item.item_type == b"tmap" => self.item(base),
+            _ => Ok(item),
+        }
+    }
+
+    fn gain_map(&self) -> Result<Option<GainMap>> {
+        let base = self.base_item()?;
+        let props = self.item_props(base.id);
+        if props.clap.is_some() {
+            return Ok(None);
+        }
+        let upright = |image: Image, own: &ItemProps| {
+            let turned = own.rotation != 0 || own.mirror.is_some();
+            let props = if turned { own } else { &props };
+            apply_mirror_rotation(image, props.rotation, props.mirror)
+        };
+        for item in self.items.iter().filter(|item| &item.item_type == b"tmap") {
+            let [of, map] = self.ref_targets(b"dimg", item.id)[..] else { continue };
+            let payload = self.item_payload(item)?;
+            // One byte for the version of the item comes first.
+            let Some(info) = payload.get(1..).and_then(GainInfo::parse_iso).filter(|_| of == base.id) else { continue };
+            let map = self.item(map)?;
+            let own = self.item_props(map.id);
+            let image = if payload.get(5).is_some_and(|flags| flags & 0x80 != 0) {
+                self.decode_coded_item_inner(map, 0, true, false)?
+            } else {
+                self.decode_grey(map, &own)?
+            };
+            let image = upright(image, &own);
+            return Ok(Some(GainMap { width: image.width, height: image.height, rgb: image.rgb, info }));
+        }
+        for (_, from, _) in self.refs.iter().filter(|(kind, _, to)| kind == b"auxl" && to.contains(&base.id)) {
+            let own = self.item_props(*from);
+            if own.aux_type.as_deref() != Some("urn:com:apple:photo:2020:aux:hdrgainmap") {
+                continue;
+            }
+            let exif = self.items.iter().find(|item| &item.item_type == b"Exif");
+            let Some(exif) = exif else { return Ok(None) };
+            let Some(headroom) = hdr::apple_headroom(&self.item_payload(exif)?) else { return Ok(None) };
+            let image = upright(self.decode_grey(self.item(*from)?, &own)?, &own);
+            let grey: Vec<u8> = image.rgb.chunks_exact(3).map(|px| px[0]).collect();
+            return Ok(hdr::from_apple(image.width, image.height, &grey, headroom));
+        }
+        Ok(None)
+    }
+
+    /// An item of which only the luma counts, as it is.
+    fn decode_grey(&self, item: &Item, props: &ItemProps) -> Result<Image> {
+        let (width, height, luma) = self.decode_alpha_item(item, props, 0)?;
+        let rgb = luma.iter().flat_map(|&v| [v; 3]).collect();
+        Ok(Image { width, height, rgb, alpha: None, gain: None })
+    }
+
+    fn decode_primary(&self) -> Result<Image> {
+        let item = self.base_item()?;
         let props = self.item_props(item.id);
         let mut image = self.decode_coded_item(item, 0)?;
         // An auxiliary alpha image (auxl reference) is attached before
@@ -1206,7 +1290,8 @@ impl<'a> File<'a> {
         if skip_icc {
             return Ok(image);
         }
-        if let Some(profile) = &props.icc {
+        // HDR has been converted from the colours that its curve comes with.
+        if let Some(profile) = props.icc.as_ref().filter(|_| image.gain.is_none()) {
             let mut image = image;
             icc::convert_rgb(&mut image.rgb, profile)?;
             Ok(image)
@@ -1407,6 +1492,7 @@ impl<'a> File<'a> {
         let first = decode_tile(*tiles.first().ok_or_else(|| Error::from("HEIF grid has no tiles"))?)?;
         let (tile_w, tile_h) = (first.width, first.height);
         let mut rgb = vec![0u8; out_w * out_h * 3];
+        let mut gain = first.gain.is_some().then(|| vec![0u8; out_w * out_h]);
         let mut place = |index: usize, tile: &Image| {
             let (left, top) = (index % cols * tile_w, index / cols * tile_h);
             if left >= out_w {
@@ -1416,6 +1502,12 @@ impl<'a> File<'a> {
             let rows = rgb.chunks_exact_mut(out_w * 3).skip(top);
             for (out, tile) in rows.zip(tile.rgb.chunks_exact(tile.width * 3)) {
                 out[left * 3..left * 3 + width].copy_from_slice(&tile[..width]);
+            }
+            if let (Some(gain), Some(from)) = (&mut gain, &tile.gain) {
+                let rows = gain.chunks_exact_mut(out_w).skip(top);
+                for (out, tile) in rows.zip(from.chunks_exact(tile.width)) {
+                    out[left..left + width / 3].copy_from_slice(&tile[..width / 3]);
+                }
             }
         };
         place(0, &first);
@@ -1456,6 +1548,7 @@ impl<'a> File<'a> {
             height: out_h,
             rgb,
             alpha: None,
+            gain,
         })
     }
 }
@@ -1518,6 +1611,7 @@ pub(crate) fn parse_colr_property(payload: &[u8], color: &mut Color, icc: &mut O
     if payload.len() >= 4 && &payload[..4] == b"nclx" && payload.len() >= 11 {
         *color = Color {
             primaries: u16::from_be_bytes([payload[4], payload[5]]),
+            transfer: u16::from_be_bytes([payload[6], payload[7]]),
             matrix: u16::from_be_bytes([payload[8], payload[9]]),
             full_range: payload[10] & 0x80 != 0,
             has_colr: true,
@@ -2383,6 +2477,7 @@ fn unci_planes_to_image(
                 height: h,
                 rgb,
                 alpha: None,
+                gain: None,
             });
         }
         return planes_to_image(&y_plane, &u_plane, &v_plane, w, h, sub_w, sub_h, bd, &props.color, mono);
@@ -2400,6 +2495,7 @@ fn unci_planes_to_image(
             height: h,
             rgb,
             alpha: None,
+            gain: None,
         });
     }
     // RGB(A) family (types 4/5/6/7 in any order; type 12 is an
@@ -2432,6 +2528,7 @@ fn unci_planes_to_image(
             height: h,
             rgb,
             alpha: if has_alpha { Some(alpha) } else { None },
+            gain: None,
         });
     }
     err(format!(
@@ -2760,12 +2857,14 @@ fn hevc_color(props: &Color, vui: Option<&oc_hevc::param::Vui>) -> Color {
     match vui {
         Some(vui) => Color {
             primaries: vui.colour_primaries.unwrap_or(2) as u16,
+            transfer: vui.transfer_characteristics.unwrap_or(2) as u16,
             matrix: vui.matrix_coeffs.unwrap_or(2) as u16,
             full_range: vui.video_full_range,
             has_colr: false,
         },
         None => Color {
             primaries: 2,
+            transfer: 2,
             matrix: 2,
             full_range: true,
             has_colr: false,
@@ -2956,7 +3055,15 @@ fn planes_to_image(
             .min(plane.data.len() - 1);
         plane.data[idx] as i32
     };
-    let rgb = if !identity && !mono && (sub_w > 1 || sub_h > 1) && full && bd == 8
+    let code = |v: u16| u8::try_from(v).unwrap_or(0);
+    let hdr = Hdr::of(oc_media::Color {
+        primaries: code(color.primaries),
+        transfer: code(color.transfer),
+        matrix: code(color.matrix),
+        full_range: full,
+    });
+    let mut gain = hdr.map(|_| Vec::with_capacity(w * h));
+    let rgb = if hdr.is_none() && !identity && !mono && (sub_w > 1 || sub_h > 1) && full && bd == 8
         && matrix != 0 && matrix != 8 && matrix != 11 && matrix != 14
     {
         // Fast integer path for full-range 8-bit subsampled YCbCr:
@@ -3005,6 +3112,13 @@ fn planes_to_image(
         for y in 0..h {
             for x in 0..w {
                 let at = (y * w + x) * 3;
+                if let (true, Some(hdr), Some(gain)) = (identity, hdr, &mut gain) {
+                    let planes = [v_plane, y_plane, u_plane];
+                    let px = planes.map(|plane| (plane_at(plane, x, y).clamp(0, max) * HDR_MAX + max / 2) / max);
+                    rgb[at..at + 3].copy_from_slice(&hdr.map(px));
+                    gain.push(hdr.gain(px));
+                    continue;
+                }
                 if identity {
                     // The nearest 8-bit value; samples of eight bits stay.
                     let scale = |v: i32| ((v.clamp(0, max) * 255 + max / 2) / max) as u8;
@@ -3021,6 +3135,19 @@ fn planes_to_image(
                     let vc = if upsample { v444[y * w + x] as i32 } else { plane_at(v_plane, x, y) };
                     ((uc - half) as f32, (vc - half) as f32)
                 };
+                if let (Some(hdr), Some(gain)) = (hdr, &mut gain) {
+                    // From 0 to 1, or to 1/2 on both sides of 0.
+                    let step = (1i32 << bd.saturating_sub(8)) as f32;
+                    let (yv, cb, cr) = match full {
+                        true => (yv / max as f32, cb / max as f32, cr / max as f32),
+                        false => ((yv / step - 16.0) / 219.0, cb / step / 224.0, cr / step / 224.0),
+                    };
+                    let px = [yv + r_cr * cr, yv + g_cb * cb + g_cr * cr, yv + b_cb * cb]
+                        .map(|v| ((v * HDR_MAX as f32 + 0.5) as i32).clamp(0, HDR_MAX));
+                    rgb[at..at + 3].copy_from_slice(&hdr.map(px));
+                    gain.push(hdr.gain(px));
+                    continue;
+                }
                 let (yv, cb, cr) = if full {
                     (yv, cb as f32, cr as f32)
                 } else {
@@ -3045,6 +3172,7 @@ fn planes_to_image(
         height: h,
         rgb,
         alpha: None,
+        gain,
     })
 }
 
@@ -3064,12 +3192,13 @@ fn apply_mirror_rotation(image: Image, rotation: u8, mirror: Option<u8>) -> Imag
 
 fn mirror_image(image: Image, axis: u8) -> Image {
     let rgb = mirror_pixels(image.width, image.height, 3, &image.rgb, axis);
-    let alpha = image.alpha.as_deref().map(|a| mirror_pixels(image.width, image.height, 1, a, axis));
+    let plane = |plane: Vec<u8>| mirror_pixels(image.width, image.height, 1, &plane, axis);
     Image {
         width: image.width,
         height: image.height,
         rgb,
-        alpha,
+        alpha: image.alpha.map(plane),
+        gain: image.gain.map(plane),
     }
 }
 
@@ -3089,12 +3218,13 @@ fn mirror_pixels(w: usize, h: usize, ch: usize, data: &[u8], axis: u8) -> Vec<u8
 fn rotate_ccw(image: Image) -> Image {
     let (w, h) = (image.height, image.width);
     let rgb = rotate_ccw_pixels(image.width, image.height, 3, &image.rgb);
-    let alpha = image.alpha.as_deref().map(|a| rotate_ccw_pixels(image.width, image.height, 1, a));
+    let plane = |plane: Vec<u8>| rotate_ccw_pixels(image.width, image.height, 1, &plane);
     Image {
         width: w,
         height: h,
         rgb,
-        alpha,
+        alpha: image.alpha.map(plane),
+        gain: image.gain.map(plane),
     }
 }
 
@@ -3141,12 +3271,13 @@ fn apply_clap(image: Image, clap: [u32; 8]) -> Image {
     let top = top.clamp(0, (image.height as i64 - ch as i64).max(0)) as usize;
     let (cw, ch) = (cw as usize, ch as usize);
     let rgb = crop_pixels(image.width, 3, &image.rgb, left, top, cw, ch);
-    let alpha = image.alpha.as_deref().map(|a| crop_pixels(image.width, 1, a, left, top, cw, ch));
+    let plane = |plane: Vec<u8>| crop_pixels(image.width, 1, &plane, left, top, cw, ch);
     Image {
         width: cw,
         height: ch,
         rgb,
-        alpha,
+        alpha: image.alpha.map(plane),
+        gain: image.gain.map(plane),
     }
 }
 
@@ -3461,6 +3592,7 @@ mod tests {
             height: 1,
             rgb: vec![10, 20, 30, 40, 50, 60],
             alpha: None,
+            gain: None,
         };
         let rgba = image.to_rgba();
         assert_eq!((rgba.width, rgba.height, rgba.has_alpha), (2, 1, false));
@@ -3474,6 +3606,7 @@ mod tests {
             height: 1,
             rgb: vec![10, 20, 30, 40, 50, 60],
             alpha: Some(vec![7, 9]),
+            gain: None,
         };
         let rgba = image.to_rgba();
         assert!(rgba.has_alpha);
@@ -3494,6 +3627,7 @@ mod tests {
             height: 1,
             rgb: vec![10, 20, 30, 40, 50, 60],
             alpha: Some(vec![7]),
+            gain: None,
         };
         let rgba = image.to_rgba();
         assert!(!rgba.has_alpha);
@@ -3513,6 +3647,7 @@ mod tests {
             height: 3,
             rgb: (0..18).collect(),
             alpha: None,
+            gain: None,
         };
         let rotated = apply_mirror_rotation(image.clone(), 1, None);
         assert_eq!((rotated.width, rotated.height), (3, 2));
@@ -4109,7 +4244,7 @@ mod tests {
 
     #[test]
     fn identity_planes_are_green_blue_red() {
-        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        let color = Color { primaries: 1, transfer: 1, matrix: 0, full_range: true, has_colr: true };
         for (bit_depth, shift) in [(8, 0), (10, 2)] {
             let plane = |v: u16| oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v << shift] };
             let image = planes_to_image(
@@ -4121,7 +4256,7 @@ mod tests {
 
     #[test]
     fn identity_samples_are_rounded_and_stay_in_range() {
-        let color = Color { primaries: 1, matrix: 0, full_range: true, has_colr: true };
+        let color = Color { primaries: 1, transfer: 1, matrix: 0, full_range: true, has_colr: true };
         let gray = |bit_depth: u32, v: u16| {
             let plane = oc_hevc::picture::Plane { width: 1, height: 1, data: vec![v] };
             let image = planes_to_image(&plane, &plane, &plane, 1, 1, 1, 1, bit_depth, &color, false);

@@ -471,8 +471,8 @@ impl RgbTransform {
         })
     }
 
-    fn apply(&self, rgb: &mut [u8]) {
-        for px in rgb.chunks_exact_mut(3) {
+    fn apply<const N: usize>(&self, pixels: &mut [u8]) {
+        for px in pixels.chunks_exact_mut(N) {
             let r = self.shaper_in[0][px[0] as usize] as i64;
             let g = self.shaper_in[1][px[1] as usize] as i64;
             let b = self.shaper_in[2][px[2] as usize] as i64;
@@ -490,7 +490,7 @@ impl RgbTransform {
     }
 }
 
-fn convert_gray(rgb: &mut [u8], profile: &Profile<'_>) -> Result<()> {
+fn convert_gray<const N: usize>(rgb: &mut [u8], profile: &Profile<'_>) -> Result<()> {
     if profile.pcs() != *b"XYZ " {
         return ierr("gray profile PCS is not XYZ");
     }
@@ -512,7 +512,7 @@ fn convert_gray(rgb: &mut [u8], profile: &Profile<'_>) -> Result<()> {
         let w = saturate_word(val as f64 * 65535.0) as u32;
         *slot = (((w * 65281 + 8_388_608) >> 24) & 0xff) as u8;
     }
-    for px in rgb.chunks_exact_mut(3) {
+    for px in rgb.chunks_exact_mut(N) {
         let g = table[px[0] as usize];
         px[1] = g;
         px[2] = g;
@@ -523,7 +523,12 @@ fn convert_gray(rgb: &mut [u8], profile: &Profile<'_>) -> Result<()> {
 /// Convert an 8-bit RGB buffer from the colour space described by an ICC
 /// profile to sRGB, in place.
 pub fn convert_rgb(rgb: &mut [u8], profile_data: &[u8]) -> Result<()> {
-    if rgb.len() % 3 != 0 {
+    convert::<3>(rgb, profile_data)
+}
+
+/// [`convert_rgb`] for pixels of `N` bytes, which begin with red, green and blue.
+pub fn convert<const N: usize>(rgb: &mut [u8], profile_data: &[u8]) -> Result<()> {
+    if N < 3 || rgb.len() % N != 0 {
         return ierr("RGB buffer length is not a multiple of three");
     }
     let profile = Profile::parse(profile_data)?;
@@ -531,21 +536,21 @@ pub fn convert_rgb(rgb: &mut [u8], profile_data: &[u8]) -> Result<()> {
         [b'R', b'G', b'B', b' '] => {
             let transform = RgbTransform::build(&profile)?;
             // A part for each thread, of whole pixels.
-            let threads = crate::threads_for(rgb.len() / (3 << 18)).max(1);
-            let part = (rgb.len() / 3).div_ceil(threads).max(1) * 3;
+            let threads = crate::threads_for(rgb.len() / (N << 18)).max(1);
+            let part = (rgb.len() / N).div_ceil(threads).max(1) * N;
             std::thread::scope(|scope| {
                 let mut parts = rgb.chunks_mut(part);
                 let first = parts.next();
                 for part in parts {
-                    scope.spawn(|| transform.apply(part));
+                    scope.spawn(|| transform.apply::<N>(part));
                 }
                 if let Some(part) = first {
-                    transform.apply(part);
+                    transform.apply::<N>(part);
                 }
             });
             Ok(())
         }
-        [b'G', b'R', b'A', b'Y'] => convert_gray(rgb, &profile),
+        [b'G', b'R', b'A', b'Y'] => convert_gray::<N>(rgb, &profile),
         other => ierr(format!(
             "unsupported profile colour space '{}'",
             String::from_utf8_lossy(&other)

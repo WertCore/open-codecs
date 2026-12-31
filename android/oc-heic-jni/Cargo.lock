@@ -59,6 +59,7 @@ version = "0.1.0"
 dependencies = [
  "oc-av1",
  "oc-hevc",
+ "oc-media",
  "oc-mp4",
 ]
 

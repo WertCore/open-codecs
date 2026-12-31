@@ -14,6 +14,7 @@ av1 = ["dep:oc-av1"]
 [dependencies]
 oc-av1 = { path = "../oc-av1", optional = true }
 oc-hevc = { path = "../oc-hevc" }
+oc-media = { path = "../oc-media" }
 oc-mp4 = { path = "../oc-mp4" }
 
 [lib]

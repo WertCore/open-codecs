@@ -205,6 +205,7 @@ fn to_image(
     } else if seq.color.matrix_coefficients != 2 {
         Color {
             primaries: seq.color.color_primaries as u16,
+            transfer: seq.color.transfer_characteristics as u16,
             matrix: seq.color.matrix_coefficients as u16,
             full_range: seq.color.color_range,
             has_colr: true,
@@ -258,7 +259,7 @@ mod tests {
     fn identity_matrix_on_subsampled_planes_falls_back() {
         let (_, seq) = decode_picture(TINY_420, None).unwrap();
         assert!(seq.color.subsampling_x && seq.color.subsampling_y);
-        let color = |matrix| Color { primaries: 1, matrix, full_range: true, has_colr: true };
+        let color = |matrix| Color { primaries: 1, transfer: 1, matrix, full_range: true, has_colr: true };
         let rgb = |matrix| decode_image(TINY_420, None, &color(matrix)).unwrap().rgb;
         // 2 is "unspecified", which selects the default matrix.
         assert_eq!(rgb(0), rgb(2));

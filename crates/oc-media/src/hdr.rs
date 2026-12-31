@@ -104,6 +104,51 @@ impl GainInfo {
     }
 }
 
+/// The gain map of an iPhone photo, which has the type
+/// `urn:com:apple:photo:2020:aux:hdrgainmap`, as one with a [`GainInfo`]. Light
+/// is multiplied by `1 + (headroom - 1) * v` there, `v` being the value in the
+/// map without the curve of BT.709 ("Applying Apple HDR effect to your photos").
+pub fn from_apple(width: usize, height: usize, map: &[u8], headroom: f32) -> Option<GainMap> {
+    let max = headroom.log2();
+    if !(0.01..=8.0).contains(&max) || map.len() != width * height {
+        return None;
+    }
+    let table: Vec<u8> = (0..256)
+        .map(|v| {
+            let v = v as f32 / 255.0;
+            let v = if v < 0.081 { v / 4.5 } else { ((v + 0.099) / 1.099).powf(1.0 / 0.45) };
+            ((1.0 + (headroom - 1.0) * v).log2() / max * 255.0).round() as u8
+        })
+        .collect();
+    let rgb = map.iter().flat_map(|&v| [table[v as usize]; 3]).collect();
+    Some(GainMap { width, height, rgb, info: GainInfo::uniform(max) })
+}
+
+/// How much brighter than white the brightest light of an iPhone photo is, from
+/// its EXIF data: entries 33 and 48 of the maker note, by the same document.
+pub fn apple_headroom(exif: &[u8]) -> Option<f32> {
+    const SIGNATURE: &[u8] = b"Apple iOS\0\0\x01MM";
+    let at = exif.windows(SIGNATURE.len()).position(|w| w == SIGNATURE)?;
+    let note = &exif[at..];
+    let word = |at: usize| Some(i32::from_be_bytes(note.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let count = u16::from_be_bytes(note.get(14..16)?.try_into().ok()?) as usize;
+    // Signed fractions, somewhere in the note.
+    let number = |tag: u8| {
+        let entry = note.get(16..)?.chunks_exact(12).take(count).position(|e| e[..4] == [0, tag, 0, 10])?;
+        let at = usize::try_from(word(16 + entry * 12 + 8)?).ok()?;
+        let value = word(at)? as f32 / word(at.checked_add(4)?)? as f32;
+        value.is_finite().then_some(value)
+    };
+    let (a, b) = (number(33)?, number(48)?);
+    let stops = match (a < 1.0, b <= 0.01) {
+        (true, true) => -20.0 * b + 1.8,
+        (true, false) => -0.101 * b + 1.601,
+        (false, true) => -70.0 * b + 3.0,
+        (false, false) => -0.303 * b + 2.303,
+    };
+    Some(stops.clamp(0.0, 8.0).exp2())
+}
+
 /// The largest value that [`Hdr`] takes.
 pub const HDR_MAX: i32 = 1023;
 /// Steps of linear light in the table for sRGB, enough for the darkest ones.
@@ -320,6 +365,27 @@ mod tests {
                 let back = sdr * gain * SDR_WHITE;
                 assert!((back - light).abs() < 0.04 * light + 0.5, "{transfer} {sample}: {back} {light}");
             }
+        }
+    }
+
+    #[test]
+    fn maps_of_iphones() {
+        let map = from_apple(2, 1, &[0, 255], 4.0).unwrap();
+        assert_eq!(map.rgb, [0, 0, 0, 255, 255, 255]);
+        assert_eq!(map.info.max, [2.0; 3]);
+        let half = from_apple(1, 1, &[128], 4.0).unwrap();
+        // 128 is 0.26 without the curve.
+        assert!((half.info.gain(0, half.rgb[0]) - (1.0 + 3.0 * 0.2606)).abs() < 0.02);
+        assert_eq!(from_apple(1, 1, &[1], 1.0), None);
+        assert_eq!(from_apple(1, 1, &[1], f32::NAN), None);
+
+        let mut exif = b"Exif Apple iOS\0\0\x01MM\0\x02".to_vec();
+        exif.extend([0, 33, 0, 10, 0, 0, 0, 1, 0, 0, 0, 40, 0, 48, 0, 10, 0, 0, 0, 1, 0, 0, 0, 48]);
+        exif.extend([[0, 0, 0, 1], [0, 0, 0, 2], [0, 0, 0, 5], [0, 0, 4, 0]].concat());
+        let headroom = apple_headroom(&exif).unwrap();
+        assert!((headroom - (-20.0 * 5.0 / 1024.0 + 1.8f32).exp2()).abs() < 1e-4);
+        for len in 0..exif.len() {
+            assert_eq!(apple_headroom(&exif[..len]), None);
         }
     }
 

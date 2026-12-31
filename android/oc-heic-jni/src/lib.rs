@@ -41,6 +41,7 @@
 //! applied by `oc-heif`; Kotlin must not apply EXIF rotation again.
 
 pub mod export;
+pub mod gainmap;
 pub mod image;
 mod jni;
 pub mod motion;
@@ -50,13 +51,18 @@ pub mod native;
 pub mod playback;
 pub mod video_edit;
 
+use oc_media::hdr::GainMap;
+
+/// Longest edge of a gain map for the screen; most have less to begin with.
+const GAIN_MAP_MAX_DIM: u32 = 1440;
+
 /// Default cap on the longest edge of a decoded image handed to
 /// Kotlin (review M1).  `0` passed to [`decode_heif_capped`] means
 /// "no cap"; Kotlin always passes an explicit cap.
 pub const DEFAULT_MAX_DIM: u32 = 4096;
 
 /// A decoded still image ready to hand to Kotlin/Android `Bitmap`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecodedImage {
     /// Width after any downscale (`== original_width` when uncapped).
     pub width: u32,
@@ -72,6 +78,8 @@ pub struct DecodedImage {
     pub downscaled: bool,
     /// `width * height * 4` bytes in RGBA order.
     pub rgba: Vec<u8>,
+    /// What shows it in HDR, if that was asked for and the file has it.
+    pub gain_map: Option<GainMap>,
 }
 
 impl DecodedImage {
@@ -230,17 +238,40 @@ pub fn decode_heif_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, De
             return Ok(capped(thumbnail.image, original, max_dim));
         }
     }
-    let image = oc_heif::decode(bytes).map_err(|e| {
-        let message = e.0;
-        let kind = classify(&message);
-        if kind == "invalid" {
-            DecodeError::Invalid(message)
-        } else {
-            DecodeError::Unsupported { kind, message }
-        }
-    })?;
+    let image = oc_heif::decode(bytes).map_err(named)?;
     let original = (image.width as u32, image.height as u32);
     Ok(capped(image, original, max_dim))
+}
+
+/// [`decode_heif_capped`] of the photo itself, with its gain map.
+pub fn decode_heif_hdr(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, DecodeError> {
+    let (image, gain_map) = oc_heif::decode_with_gain_map(bytes).map_err(named)?;
+    let original = (image.width as u32, image.height as u32);
+    let mut decoded = capped(image, original, max_dim);
+    decoded.gain_map = gain_map.map(smaller_gain_map);
+    Ok(decoded)
+}
+
+/// [`image::decode_image_capped`] with the gain map of a JPEG file.
+pub fn decode_image_hdr(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, String> {
+    let mut decoded = image::decode_image_capped(bytes, max_dim)?;
+    decoded.gain_map = gainmap::of_jpeg(bytes).map(smaller_gain_map);
+    Ok(decoded)
+}
+
+fn smaller_gain_map(map: GainMap) -> GainMap {
+    let (width, height, rgb) = downscale::<3>(map.width as u32, map.height as u32, map.rgb, GAIN_MAP_MAX_DIM);
+    GainMap { width: width as usize, height: height as usize, rgb, info: map.info }
+}
+
+fn named(error: oc_heif::Error) -> DecodeError {
+    let message = error.0;
+    let kind = classify(&message);
+    if kind == "invalid" {
+        DecodeError::Invalid(message)
+    } else {
+        DecodeError::Unsupported { kind, message }
+    }
 }
 
 fn capped(image: oc_heif::Image, original: (u32, u32), max_dim: u32) -> DecodedImage {
@@ -265,6 +296,7 @@ fn capped(image: oc_heif::Image, original: (u32, u32), max_dim: u32) -> DecodedI
         has_alpha,
         downscaled: (width, height) != original,
         rgba,
+        gain_map: None,
     }
 }
 
@@ -277,6 +309,12 @@ pub fn decode_heif(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
 /// (version, width BE, height BE, original width BE, original
 /// height BE, has_alpha byte, downscaled byte) followed by RGBA, with
 /// premultiplied alpha as an Android bitmap has it.
+///
+/// A gain map follows if there is one: width and height, 17 numbers (f32) and
+/// opaque RGBA. The numbers are the smallest and the largest gain, the gamma and
+/// the offsets for SDR and HDR, all for three channels, and how much brighter
+/// than white the screen must get for the map to begin and to reach its full
+/// effect. Gains are factors here and not logarithms.
 pub fn pack(decoded: &DecodedImage) -> Vec<u8> {
     let mut out = Vec::with_capacity(19 + decoded.rgba.len());
     out.push(2u8);
@@ -289,6 +327,17 @@ pub fn pack(decoded: &DecodedImage) -> Vec<u8> {
     out.extend_from_slice(&decoded.rgba);
     if decoded.has_alpha {
         premultiply(&mut out[19..]);
+    }
+    if let Some(map) = &decoded.gain_map {
+        out.extend_from_slice(&(map.width as u32).to_be_bytes());
+        out.extend_from_slice(&(map.height as u32).to_be_bytes());
+        let info = &map.info;
+        let (min, max) = (info.min.map(f32::exp2), info.max.map(f32::exp2));
+        let capacity = [info.capacity_min.exp2(), info.capacity_max.exp2()];
+        for v in [min, max, info.gamma, info.offset_sdr, info.offset_hdr].concat().iter().chain(&capacity) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend(map.rgb.chunks_exact(3).flat_map(|px| [px[0], px[1], px[2], 255]));
     }
     out
 }
@@ -421,6 +470,7 @@ mod tests {
     #[test]
     fn pack_layout_is_v2_big_endian_header_then_rgba() {
         let decoded = DecodedImage {
+            gain_map: None,
             width: 2,
             height: 1,
             original_width: 4,

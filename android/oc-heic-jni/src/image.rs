@@ -35,8 +35,11 @@ pub fn decode_image_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, S
     if image.rgba.len() != expected {
         return Err("IMAGE_INVALID: pixel buffer size mismatch".into());
     }
-    let (width, height, rgba) =
+    let (width, height, mut rgba) =
         downscale_rgba(decoded_width, decoded_height, image.rgba, max_dim);
+    if let Some(profile) = oc_image::icc_profile(bytes) {
+        to_srgb(&mut rgba, &profile);
+    }
     Ok(DecodedImage {
         width,
         height,
@@ -45,7 +48,24 @@ pub fn decode_image_capped(bytes: &[u8], max_dim: u32) -> Result<DecodedImage, S
         has_alpha: image.has_alpha,
         downscaled: width != original_width || height != original_height,
         rgba,
+        gain_map: None,
     })
+}
+
+/// Converts colours as their profile says, such as those of Display P3 in photos
+/// and screenshots. They stay as they are for sRGB, and for profiles of a kind
+/// that cannot be read.
+fn to_srgb(rgba: &mut [u8], profile: &[u8]) {
+    const PROBES: [[u8; 4]; 5] =
+        [[255, 0, 0, 0], [0, 255, 0, 0], [0, 0, 255, 0], [128, 128, 128, 0], [200, 120, 60, 0]];
+    let mut probes = PROBES.concat();
+    if oc_heif::icc::convert::<4>(&mut probes, profile).is_err() {
+        return;
+    }
+    if probes.iter().zip(PROBES.iter().flatten()).any(|(a, b)| a.abs_diff(*b) > 2) {
+        // It has worked once, and does again.
+        let _ = oc_heif::icc::convert::<4>(rgba, profile);
+    }
 }
 
 fn check_rgba(width: i32, height: i32, rgba: &[u8]) -> Result<(usize, usize), String> {
