@@ -69,13 +69,25 @@ fn check_rgba(width: i32, height: i32, rgba: &[u8]) -> Result<(usize, usize), St
     Ok((w as usize, h as usize))
 }
 
-/// Encode RGBA as an 8-bit RGBA PNG.
+/// Encode the pixels of an Android bitmap, with premultiplied alpha, as an
+/// 8-bit RGBA PNG.
 pub fn encode_png_rgba(width: i32, height: i32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let (w, h) = check_rgba(width, height, rgba)?;
-    Ok(oc_image::encode_png_rgba(w, h, rgba))
+    if rgba.chunks_exact(4).all(|px| px[3] == 255) {
+        return Ok(oc_image::encode_png_rgba(w, h, rgba));
+    }
+    let mut straight = rgba.to_vec();
+    for px in straight.chunks_exact_mut(4) {
+        let alpha = px[3] as u32;
+        for v in &mut px[..3] {
+            *v = (*v as u32 * 255 + alpha / 2).checked_div(alpha).unwrap_or(0).min(255) as u8;
+        }
+    }
+    Ok(oc_image::encode_png_rgba(w, h, &straight))
 }
 
-/// Encode RGBA as a baseline 4:4:4 JPEG; `quality` is clamped to 1..=100.
+/// Encode the pixels of an Android bitmap, on white where it is transparent, as
+/// a baseline 4:4:4 JPEG; `quality` is clamped to 1..=100.
 pub fn encode_jpeg_rgba(
     width: i32,
     height: i32,
@@ -84,7 +96,17 @@ pub fn encode_jpeg_rgba(
 ) -> Result<Vec<u8>, String> {
     let (w, h) = check_rgba(width, height, rgba)?;
     let q = quality.clamp(1, 100) as u8;
-    Ok(oc_image::encode_jpeg_rgba(w, h, rgba, q))
+    if rgba.chunks_exact(4).all(|px| px[3] == 255) {
+        return Ok(oc_image::encode_jpeg_rgba(w, h, rgba, q));
+    }
+    let mut opaque = rgba.to_vec();
+    for px in opaque.chunks_exact_mut(4) {
+        let white = 255 - px[3];
+        for v in &mut px[..3] {
+            *v = v.saturating_add(white);
+        }
+    }
+    Ok(oc_image::encode_jpeg_rgba(w, h, &opaque, q))
 }
 
 #[cfg(test)]
@@ -124,11 +146,27 @@ mod tests {
 
     #[test]
     fn png_roundtrip_is_lossless() {
-        let rgba: Vec<u8> = (0..(5 * 3 * 4)).map(|i| (i * 7) as u8).collect();
+        let rgba: Vec<u8> =
+            (0..5 * 3 * 4).map(|i| if i % 4 == 3 { 255 } else { (i * 7) as u8 }).collect();
         let png = encode_png_rgba(5, 3, &rgba).unwrap();
         let back = decode_image_capped(&png, 0).unwrap();
         assert_eq!((back.width, back.height), (5, 3));
         assert_eq!(back.rgba, rgba);
+    }
+
+    #[test]
+    fn transparent_pixels_survive_a_bitmap() {
+        let png = oc_image::encode_png_rgba(2, 1, &[200, 100, 0, 128, 9, 9, 9, 0]);
+        let decoded = decode_image_capped(&png, 0).unwrap();
+        let bitmap = crate::pack(&decoded)[19..].to_vec();
+        assert_eq!(bitmap, [100, 50, 0, 128, 0, 0, 0, 0]);
+        let again = encode_png_rgba(2, 1, &bitmap).unwrap();
+        let back = decode_image_capped(&again, 0).unwrap().rgba;
+        assert!(back[0].abs_diff(200) <= 1 && back[1].abs_diff(100) <= 1);
+        assert_eq!((back[2], back[3], back[7]), (0, 128, 0));
+        // A JPEG has no alpha: transparent is white.
+        let jpeg = encode_jpeg_rgba(1, 1, &[0, 0, 0, 0], 95).unwrap();
+        assert!(decode_image_capped(&jpeg, 0).unwrap().rgba[0] > 250);
     }
 
     #[test]

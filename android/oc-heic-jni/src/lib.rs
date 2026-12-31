@@ -15,7 +15,8 @@
 //! offset 13..17 original height (big-endian u32, pre-downscale)
 //! offset 17     has_alpha (0 = opaque-filled, 1 = decoded alpha)
 //! offset 18     downscaled (0 = full size, 1 = box-downscaled)
-//! offset 19..   width * height * 4 RGBA bytes, row-major
+//! offset 19..   width * height * 4 RGBA bytes, row-major, with
+//!               colours multiplied by alpha
 //! ```
 //!
 //! Downscaling (review M1): `oc-heif` decodes the full HEVC frame
@@ -271,7 +272,8 @@ pub fn decode_heif(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
 
 /// Pack a decoded image for the JNI boundary: 19-byte v2 header
 /// (version, width BE, height BE, original width BE, original
-/// height BE, has_alpha byte, downscaled byte) followed by RGBA.
+/// height BE, has_alpha byte, downscaled byte) followed by RGBA, with
+/// premultiplied alpha as an Android bitmap has it.
 pub fn pack(decoded: &DecodedImage) -> Vec<u8> {
     let mut out = Vec::with_capacity(19 + decoded.rgba.len());
     out.push(2u8);
@@ -282,7 +284,20 @@ pub fn pack(decoded: &DecodedImage) -> Vec<u8> {
     out.push(u8::from(decoded.has_alpha));
     out.push(u8::from(decoded.was_downscaled()));
     out.extend_from_slice(&decoded.rgba);
+    if decoded.has_alpha {
+        premultiply(&mut out[19..]);
+    }
     out
+}
+
+/// Android bitmaps hold colours multiplied by their alpha.
+fn premultiply(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let alpha = px[3] as u32;
+        for v in &mut px[..3] {
+            *v = ((*v as u32 * alpha + 127) / 255) as u8;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -409,7 +424,7 @@ mod tests {
             original_height: 2,
             has_alpha: true,
             downscaled: true,
-            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            rgba: vec![100, 0, 255, 128, 5, 6, 7, 255],
         };
         assert_eq!(
             pack(&decoded),
@@ -421,7 +436,7 @@ mod tests {
                 0, 0, 0, 2, // original height
                 1, // has_alpha
                 1, // downscaled
-                1, 2, 3, 4, 5, 6, 7, 8,
+                50, 0, 128, 128, 5, 6, 7, 255,
             ]
         );
     }
