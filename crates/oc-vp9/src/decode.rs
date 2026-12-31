@@ -10,6 +10,11 @@ use crate::header::{parse_frame_header, FrameHeader, FrameType, HeaderState};
 use crate::loopfilter::{apply_loop_filter, LoopFilterArrays};
 use crate::tile::{StoredFrame, TileDecoder};
 
+/// Largest coded frame accepted, in luma samples: about twice the 35.7
+/// million of level 6.3. Header fields alone allow 65536x65536, which a
+/// few bytes of input could otherwise turn into gigabytes of buffers.
+pub const MAX_FRAME_AREA: u64 = 1 << 26;
+
 /// A decoded frame: tightly packed cropped planes.
 #[derive(Clone, Debug)]
 pub struct Decoded {
@@ -212,6 +217,12 @@ impl DecoderState {
                 Some(stored) => Ok(Some(pack(stored))),
                 None => Err(Error::Invalid("show_existing_frame with no stored frame")),
             };
+        }
+
+        // Header fields allow 65536x65536, which a tiny packet could
+        // otherwise turn into gigabytes of buffers (same cap as oc-av1).
+        if hdr.frame_width as u64 * hdr.frame_height as u64 > MAX_FRAME_AREA {
+            return Err(Error::Unsupported("frames larger than 67 million samples"));
         }
 
         // UsePrevFrameMvs / segment-map clearing (section 7.2.6): both
@@ -496,5 +507,40 @@ mod tests {
         let img_a = a.decode_frame(&plain).unwrap().expect("shown");
         let img_b = b.decode_frame(&seg).unwrap().expect("shown");
         assert_eq!(img_a.planes, img_b.planes);
+    }
+
+    #[test]
+    fn rejects_frames_over_the_area_cap() {
+        // kf64.vp9 with the 16-bit frame_width/frame_height fields set to
+        // 0xffff (65536 each): 4.29 billion samples, far over the cap.
+        let mut data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/kf64.vp9"
+        ))
+        .unwrap();
+        let set_bits = |data: &mut [u8], bit_off: usize, n: usize, value: u32| {
+            for i in 0..n {
+                let bit = (value >> (n - 1 - i)) & 1;
+                let pos = bit_off + i;
+                let byte = &mut data[pos / 8];
+                let mask = 1 << (7 - (pos % 8));
+                if bit != 0 {
+                    *byte |= mask;
+                } else {
+                    *byte &= !mask;
+                }
+            }
+        };
+        // Bit 36 is frame_width (after tag 8 bits, sync code 24 bits and
+        // color_config 4 bits); bit 52 is frame_height.
+        set_bits(&mut data, 36, 16, 0xffff);
+        set_bits(&mut data, 52, 16, 0xffff);
+        let hdr = parse_frame_header(&data, &HeaderState::default()).unwrap();
+        assert_eq!((hdr.frame_width, hdr.frame_height), (65536, 65536));
+        let mut state = DecoderState::new();
+        assert!(matches!(
+            state.decode_frame(&data),
+            Err(Error::Unsupported("frames larger than 67 million samples"))
+        ));
     }
 }

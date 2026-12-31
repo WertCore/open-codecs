@@ -1,5 +1,5 @@
 # Matroska/WebM demuxing conformance: FFmpeg generates .mkv files
-# (HEVC, VP9, AV1, AAC, MP3); our CLIs must decode them through
+# (HEVC, VP9, VP8, AV1, AAC, MP3); our CLIs must decode them through
 # oc-mkv.  Video cases compare byte-exact against FFmpeg's decode;
 # audio cases compare f32 samples after aligning out the encoder
 # delay (AAC priming / MP3 gapless offset), tolerance 1e-4.
@@ -46,10 +46,11 @@ function Audio-Match($oursPath, $ffPath) {
 
 $ocdec = Join-Path $root 'target\release\ocdecode.exe'
 $vp9dec = Join-Path $root 'target\release\ocvp9decode.exe'
+$vp8dec = Join-Path $root 'target\release\ocvp8decode.exe'
 $av1dec = Join-Path $root 'target\release\ocav1decode.exe'
 $aud = Join-Path $root 'target\release\ocaudio.exe'
 if (-not (Test-Path $ff)) { Write-Output 'SKIP ffmpeg not found'; exit 0 }
-foreach ($t in @($ocdec, $vp9dec, $av1dec, $aud)) {
+foreach ($t in @($ocdec, $vp9dec, $vp8dec, $av1dec, $aud)) {
   if (-not (Test-Path $t)) { Write-Output "SKIP $(Split-Path $t -Leaf) not built"; exit 0 }
 }
 
@@ -58,6 +59,8 @@ $hevc = Join-Path $mk 'hevc.mkv'
 & $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=128x128:rate=5' -frames:v 3 -pix_fmt yuv420p -c:v libx265 -preset ultrafast -tag:v hvc1 $hevc 2>$null
 $vp9 = Join-Path $mk 'vp9.mkv'
 & $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=128x128:rate=5' -frames:v 3 -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 200k $vp9 2>$null
+$vp8 = Join-Path $mk 'vp8.mkv'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=128x128:rate=5' -frames:v 3 -pix_fmt yuv420p -c:v libvpx -b:v 200k $vp8 2>$null
 $av1 = Join-Path $mk 'av1.mkv'
 & $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=128x128:rate=5' -frames:v 2 -pix_fmt yuv420p -c:v libaom-av1 -cpu-used 8 -crf 40 $av1 2>$null
 $aac = Join-Path $mk 'aac.mkv'
@@ -68,6 +71,7 @@ $mp3 = Join-Path $mk 'mp3.mkv'
 $videoCases = @(
   @{ name='hevc'; file=$hevc; tool=$ocdec },
   @{ name='vp9';  file=$vp9;  tool=$vp9dec },
+  @{ name='vp8';  file=$vp8;  tool=$vp8dec },
   @{ name='av1';  file=$av1;  tool=$av1dec }
 )
 foreach ($c in $videoCases) {
