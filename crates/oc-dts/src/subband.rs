@@ -295,10 +295,11 @@ pub fn read_joint_scale(r: &mut BitReader, book: usize) -> Result<i64, Error> {
             6 => r.u(7)? as i32,
             book => books().scales[book].read(r)?,
         };
-    let scale = tables::JOINT_SCALE
+    let units = *tables::JOINT_SCALE
         .get(index as usize)
         .ok_or(Error::Malformed("joint scale factor index"))?;
-    Ok((scale * (1 << 17) as f64).round() as i64)
+    // 0.000064 * 2^17 = 2^23 / 10^6.
+    Ok((((units as i64) << 23) + 500_000) / 1_000_000)
 }
 
 /// Copies joint intensity subbands from their source (C.3.4).
