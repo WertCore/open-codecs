@@ -84,7 +84,13 @@ impl Mp4Writer {
                 .collect(),
             last_track: None,
         };
-        writer.write(&atom(b"ftyp", b"isom\0\0\x02\0isomiso2mp41"))?;
+        // Bytes 16 and 17 of a sound entry are its version, which only QuickTime
+        // files have.
+        let quicktime = writer.tracks.iter().any(|track| {
+            &track.info.handler == b"soun" && track.info.sample_entry.get(16..18).is_some_and(|v| v != [0, 0])
+        });
+        let brands: &[u8] = if quicktime { b"qt  \0\0\x02\0qt  " } else { b"isom\0\0\x02\0isomiso2mp41" };
+        writer.write(&atom(b"ftyp", brands))?;
         writer.data_start = writer.position;
         // The size follows at the end; 64 bits, for files over 4 GB.
         writer.write(b"\0\0\0\x01mdat\0\0\0\0\0\0\0\0")?;

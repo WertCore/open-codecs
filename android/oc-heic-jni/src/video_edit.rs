@@ -679,7 +679,7 @@ pub fn scale_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec
 // ---------------------------------------------------------------------
 // MP4 sample-entry rebuilding and source sample loading
 
-fn bx(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(crate) fn bx(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 8);
     out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
     out.extend_from_slice(fourcc);
@@ -717,54 +717,11 @@ pub(crate) fn hvc1_entry_from_hvcc(hvcc: &HvcC, width: u16, height: u16) -> Vec<
     visual_sample_entry(b"hvc1", width, height, &[child], "")
 }
 
-fn colr_box(colr: &oc_mp4::hvcc::Colr) -> Vec<u8> {
-    let mut p = Vec::new();
-    p.extend_from_slice(&colr.kind);
-    p.extend_from_slice(&colr.primaries.to_be_bytes());
-    p.extend_from_slice(&colr.transfer.to_be_bytes());
-    p.extend_from_slice(&colr.matrix.to_be_bytes());
-    if &colr.kind == b"nclx" {
-        p.push(if colr.full_range { 0x80 } else { 0x00 });
-        p.push(0);
-    }
-    bx(b"colr", &p)
-}
-
-pub(crate) fn build_video_sample_entry(entry: &SampleEntry, width: u16, height: u16) -> Option<Vec<u8>> {
-    let mut children = Vec::new();
-    match &entry.fourcc {
-        b"hvc1" | b"hev1" => {
-            let hvcc = entry.hvc_c.as_ref()?;
-            children.push(bx(b"hvcC", &hvcc.to_bytes()));
-        }
-        b"avc1" | b"avc3" => {
-            let avcc = entry.avc_c.as_ref()?;
-            children.push(bx(b"avcC", avcc));
-        }
-        _ => return None,
-    }
-    if let Some(colr) = &entry.colr {
-        children.push(colr_box(colr));
-    }
-    if let Some((hs, vs)) = entry.pasp {
-        let mut p = Vec::new();
-        p.extend_from_slice(&hs.to_be_bytes());
-        p.extend_from_slice(&vs.to_be_bytes());
-        children.push(bx(b"pasp", &p));
-    }
-    if let Some((a, b, c)) = entry.btrt {
-        let mut p = Vec::new();
-        p.extend_from_slice(&a.to_be_bytes());
-        p.extend_from_slice(&b.to_be_bytes());
-        p.extend_from_slice(&c.to_be_bytes());
-        children.push(bx(b"btrt", &p));
-    }
-    Some(visual_sample_entry(&entry.fourcc, width, height, &children, &entry.compressor))
-}
-
-pub(crate) fn build_audio_sample_entry(entry: &SampleEntry) -> Option<Vec<u8>> {
-    if entry.fourcc != *b"mp4a" {
-        return None;
+/// The entry of a sound track for a new file. The `mp4a` entries of QuickTime
+/// files have a form that few players expect in an MP4 file.
+pub(crate) fn sound_sample_entry(entry: &SampleEntry) -> Option<Vec<u8>> {
+    if entry.version == 0 || entry.fourcc != *b"mp4a" {
+        return Some(entry.raw.clone());
     }
     let esds = entry.esds.as_ref()?;
     let channels = entry.channels.unwrap_or(0);

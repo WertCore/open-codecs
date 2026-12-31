@@ -32,5 +32,6 @@ oc-image = { path = "../../crates/oc-image" }
 oc-player = { path = "../../crates/oc-player" }
 oc-media = { path = "../../crates/oc-media" }
 oc-mp4 = { path = "../../crates/oc-mp4" }
+oc-mkv = { path = "../../crates/oc-mkv" }
 oc-hevc = { path = "../../crates/oc-hevc" }
 oc-hevc-enc = { path = "../../crates/oc-hevc-enc" }
