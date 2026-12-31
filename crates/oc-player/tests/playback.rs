@@ -196,6 +196,44 @@ fn sound_after_a_seek_is_that_from_the_start() {
     }
 }
 
+/// Sound that stops for a while has to stop here, too, or what follows is early.
+#[test]
+fn a_gap_in_the_sound_is_silent() {
+    let whole = sound(&mut open("mp3.mp4", 1));
+    let mut player = open("gap.mkv", 1);
+    let rate = player.info().audio.clone().unwrap().sample_rate as usize;
+    let all = sound(&mut player);
+    // The second half is one second late.
+    let late = all.len() - whole.len();
+    assert!(late.abs_diff(rate) < rate / 20, "{late}");
+    let loud = |samples: &[f32]| samples.iter().any(|s| s.abs() > 0.01);
+    assert!(loud(&all[..6000]) && loud(&all[all.len() - 6000..]));
+    assert!(!loud(&all[all.len() / 2 - rate / 4..][..rate / 2]));
+    for ms in [1300, 700, 100] {
+        player.seek(ms * 1_000_000).unwrap();
+        assert!(sound(&mut player) == all[ms as usize * rate / 1000..], "{ms} ms");
+    }
+}
+
+/// The times of a damaged file must not make sound without end.
+#[test]
+fn an_absurd_gap_is_no_gap() {
+    let good = sound(&mut open("aac.mp4", 1));
+    let mut data = clip("aac.mp4");
+    let at = data.windows(4).position(|word| word == b"stts").unwrap();
+    // The box has one run of packets, most likely, and a last short one.
+    let entries = u32::from_be_bytes(data[at + 8..at + 12].try_into().unwrap());
+    assert!(entries >= 1);
+    data[at + 16..at + 20].copy_from_slice(&u32::MAX.to_be_bytes());
+    let started = std::time::Instant::now();
+    let mut player = Player::from_bytes(data).unwrap();
+    let length = sound(&mut player).len();
+    assert!(length.abs_diff(good.len()) <= 4096, "{length}, not {}", good.len());
+    player.seek(400_000_000).unwrap();
+    sound(&mut player);
+    assert!(started.elapsed().as_secs() < 5);
+}
+
 #[test]
 fn a_file_plays_like_its_bytes() {
     for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mkv", "pcm.wav"]) {

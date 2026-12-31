@@ -626,6 +626,10 @@ struct AudioState {
     /// file.
     samples: Vec<f32>,
     pcm: bool,
+    /// Where each packet starts, in frames from the start of the first one.
+    starts: Vec<u64>,
+    /// Where `samples` ends, counted in the same way.
+    position: u64,
     next_sample: usize,
     /// Frames to drop from the front of what is decoded, of which `dropped`
     /// are gone.
@@ -696,6 +700,8 @@ impl AudioState {
         let pcm = plan.pcm.take();
         Ok(AudioState {
             pcm: pcm.is_some(),
+            starts: packet_starts(&plan),
+            position: 0,
             samples: pcm.unwrap_or_default(),
             next_sample: 0,
             skip_frames: plan.skip_frames,
@@ -729,42 +735,21 @@ impl AudioState {
         self.base_pts_ns = target;
         self.limit_frames = self.plan.limit_frames.map(|limit| limit.saturating_sub(frames));
         let wanted = self.plan.skip_frames.saturating_add(frames);
-        let (from, start) = self.start_for(wanted);
-        self.wanted_from = from;
-        self.next_sample = start;
-        self.skip_frames = wanted - start as u64 * u64::from(self.plan.frames_per_sample);
-        Ok(())
-    }
-
-    /// The sample that has the frame `wanted`, counted from the start of the
-    /// first one, and the one to start decoding with for it.
-    fn start_for(&self, wanted: u64) -> (usize, usize) {
-        let samples = &self.plan.samples;
-        let per_sample = u64::from(self.plan.frames_per_sample.max(1));
-        let index = usize::try_from(wanted / per_sample).unwrap_or(usize::MAX).min(samples.len());
-        let Some(last) = index.min(samples.len().saturating_sub(1)).checked_sub(1) else {
-            return (0, 0);
-        };
-        // If packets are not all alike, only decoding tells where one starts.
-        let span_ns = i128::from(samples[last].time_ns) - i128::from(samples[0].time_ns);
-        let rate = i128::from(self.plan.sample_rate.max(1));
-        let expected = last as i128 * i128::from(per_sample) * 1_000_000_000 / rate;
-        let tolerance = i128::from(per_sample) * 1_000_000_000 / rate / 2;
-        let alike = (span_ns - expected).abs() <= tolerance;
-        if !alike || samples[..index].iter().any(|sample| sample.discard_padding_ns != 0) {
-            return (0, 0);
-        }
+        self.wanted_from = self.starts.partition_point(|&start| start <= wanted).saturating_sub(1);
         // Frames overlap with the one before. Those of MP3 also borrow up to
         // 511 bytes from earlier ones, not counting their headers.
-        let mut start = index.saturating_sub(2);
+        let mut start = self.wanted_from.saturating_sub(2);
         if matches!(self.plan.codec, AudioCodecKind::Mp3) {
             let mut borrowed = 0;
             while start > 0 && borrowed < 511 {
                 start -= 1;
-                borrowed += samples[start].size.saturating_sub(38);
+                borrowed += self.plan.samples[start].size.saturating_sub(38);
             }
         }
-        (index, start)
+        self.next_sample = start;
+        self.position = self.starts.get(start).copied().unwrap_or(0);
+        self.skip_frames = wanted - self.position;
+        Ok(())
     }
 
     fn channels(&self) -> usize {
@@ -776,9 +761,30 @@ impl AudioState {
         self.base_pts_ns + (i128::from(self.emitted) * 1_000_000_000 / rate) as i64
     }
 
-    /// Decode one container sample into `self.samples`. One that is damaged
-    /// becomes silence, so that what follows keeps its time.
-    fn decode_sample(&mut self, container: &mut Container, index: usize) {
+    /// Decode the next container sample into `self.samples`, or a part of the
+    /// silence before it. One that is damaged becomes silence, so that what
+    /// follows keeps its time.
+    fn decode_sample(&mut self, container: &mut Container) {
+        let index = self.next_sample;
+        let channels = self.channels();
+        let start = self.starts[index];
+        if start > self.position {
+            // Of what is dropped anyway, nothing has to be made.
+            if self.samples.is_empty() && self.dropped < self.skip_frames {
+                let skipped = (start - self.position).min(self.skip_frames - self.dropped);
+                self.position += skipped;
+                self.dropped += skipped;
+                return;
+            }
+            let gap = (start - self.position).min(8192);
+            self.samples.resize(self.samples.len() + gap as usize * channels, 0.0);
+            self.position += gap;
+            return;
+        }
+        // One that starts early takes the place of the end of the last one.
+        let early = (self.position - start).min((self.samples.len() / channels) as u64);
+        self.samples.truncate(self.samples.len() - early as usize * channels);
+        self.next_sample += 1;
         let sample = self.plan.samples[index];
         let before = self.samples.len();
         let decoded = match container.audio_sample(sample.source_index) {
@@ -791,8 +797,9 @@ impl AudioState {
         }
         if self.samples.len() == before {
             let frames = self.plan.frames_per_sample as usize;
-            self.samples.resize(before + frames * self.channels(), 0.0);
+            self.samples.resize(before + frames * channels, 0.0);
         }
+        self.position = start + ((self.samples.len() - before) / channels) as u64;
         if index >= self.wanted_from {
             self.lost += !decoded as usize;
         }
@@ -831,6 +838,9 @@ impl AudioState {
         }
         // Decode ahead until enough trimmed samples are available or input ends.
         loop {
+            if self.limit_frames.is_some_and(|limit| self.emitted >= limit) {
+                return Ok(None);
+            }
             if self.next_sample >= self.plan.samples.len() {
                 self.flushed = true;
             }
@@ -881,12 +891,42 @@ impl AudioState {
             if self.flushed {
                 return Ok(None);
             }
-            // Decode one more sample.
-            let index = self.next_sample;
-            self.next_sample += 1;
-            self.decode_sample(container, index);
+            self.decode_sample(container);
         }
     }
+}
+
+/// Where each packet of audio starts, in frames from the start of the first one.
+/// They follow each other, but where the file has a gap or an overlap, as it
+/// may after editing, its times count. Else sound and picture drift apart.
+fn packet_starts(plan: &AudioPlan) -> Vec<u64> {
+    let rate = i128::from(plan.sample_rate);
+    let per_packet = u64::from(plan.frames_per_sample);
+    let samples = &plan.samples;
+    let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+        return Vec::new();
+    };
+    let time = |sample: &AudioSample| -> u64 {
+        let since = i128::from(sample.time_ns) - i128::from(first.time_ns);
+        (since.max(0) * rate / 1_000_000_000) as u64
+    };
+    // Times that have no room for the sound are wrong, and so are those that
+    // would make a video of more than a day.
+    let usual = (samples.len() - 1) as u64 * per_packet;
+    let day = 24 * 60 * 60 * u64::from(plan.sample_rate);
+    let usable = (usual / 10 * 9..=usual.max(day)).contains(&time(last));
+    let mut next = 0;
+    let follow = |sample: &AudioSample| {
+        let time = time(sample);
+        // Less is rounding. A packet never starts before the one before it.
+        if usable && time.abs_diff(next) > per_packet / 2 {
+            next = time.max(next.saturating_sub(per_packet));
+        }
+        let start = next;
+        next += per_packet;
+        start
+    };
+    samples.iter().map(follow).collect()
 }
 
 /// An opened media file, ready to produce video frames and audio chunks.
@@ -1002,8 +1042,7 @@ impl Player {
     }
 
     /// Seek to `pts_ns` (presentation time).  Video restarts from the nearest
-    /// earlier keyframe, and audio a few packets before it, unless they are
-    /// irregular. Then it restarts from the beginning.
+    /// earlier keyframe, and audio from a few packets before it.
     pub fn seek(&mut self, pts_ns: i64) -> Result<()> {
         let target = pts_ns.max(0);
         if let Some(video) = self.video.as_mut() {
