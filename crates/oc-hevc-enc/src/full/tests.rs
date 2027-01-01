@@ -238,3 +238,22 @@ fn a_fade_takes_weights() {
         }
     }
 }
+
+#[test]
+fn threads_do_not_change_the_stream() {
+    let frames = scenes(200, 120, 70);
+    for (preset, rate, buffer) in [
+        (Preset::Faster, RateControl::Quality(24.0), None),
+        (Preset::Medium, RateControl::Bitrate(400_000), None),
+        (Preset::Fastest, RateControl::Bitrate(400_000), Some(Buffer { rate: 500_000, size: 400_000, constant: false })),
+    ] {
+        let stream = |threads: usize| -> Vec<Vec<u8>> {
+            let config = EncoderConfig { width: 200, height: 120, preset, rate, buffer, threads, ..EncoderConfig::default() };
+            round_trip(config, &frames).into_iter().flat_map(|p| p.nals).collect()
+        };
+        let one = stream(1);
+        for threads in [2, 3, 8] {
+            assert!(stream(threads) == one, "{preset:?} with {threads} threads");
+        }
+    }
+}

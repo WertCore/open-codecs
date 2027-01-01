@@ -332,12 +332,24 @@ impl<T> Plan<T> {
     }
 }
 
+/// A coded picture.
+struct Coded<T> {
+    packet: Packet,
+    known: Arc<Known<T>>,
+}
+
 struct Inner<T> {
     config: EncoderConfig,
     tools: Tools,
     stream: Stream,
     process: Process,
+    /// Pictures that were not looked at yet, by index, and those that were.
+    fresh: Vec<(usize, Arc<[Plane<T>; 3]>)>,
     waiting: VecDeque<Waiting<T>>,
+    /// The pictures of the last group that lie between others.
+    open: Vec<Vec<Plan<T>>>,
+    /// Order counts of the pictures that are known after that group.
+    held: Vec<i32>,
     taken: usize,
     /// Index of the last keyframe, and the order count of the last picture that
     /// only refers to earlier ones.
@@ -509,7 +521,7 @@ impl<T: Pixel> Inner<T> {
             init_type: 0,
         };
         let config = EncoderConfig { group, ..config.clone() };
-        Inner { config, tools, stream, process, waiting: VecDeque::new(), taken: 0, key: 0, last: 0, known: Vec::new(), moves: HashMap::new(), looks: HashMap::new(), rate, statistics: Vec::new(), usual: 0.0, coded: 0, described: 0 }
+        Inner { config, tools, stream, process, fresh: Vec::new(), waiting: VecDeque::new(), open: Vec::new(), held: Vec::new(), taken: 0, key: 0, last: 0, known: Vec::new(), moves: HashMap::new(), looks: HashMap::new(), rate, statistics: Vec::new(), usual: 0.0, coded: 0, described: 0 }
     }
 
     fn push(&mut self, yuv: &[T]) -> Vec<Packet> {
@@ -533,19 +545,43 @@ impl<T: Pixel> Inner<T> {
             load(cb, w / 2, h / 2, cw / 2, ch / 2),
             load(cr, w / 2, h / 2, cw / 2, ch / 2),
         ];
-        let look = Arc::new(Look::new(&source, self.stream.depth));
-        let index = self.taken;
+        self.fresh.push((self.taken, Arc::new(source)));
         self.taken += 1;
-        self.looks.insert(index, look.clone());
-        self.waiting.push_back(Waiting { index, source: Arc::new(source), look, cut: false });
-        if index > 0 && self.config.stress.is_none() {
-            let cut = self.is_cut(index);
-            self.waiting.back_mut().expect("it was just put there").cut = cut && self.config.scene_cuts;
+        let ahead = if self.config.stress.is_some() { 0 } else { self.config.lookahead };
+        if self.waiting.len() + self.fresh.len() < self.config.group + ahead {
+            return Vec::new();
         }
+        self.look_at_fresh();
         self.go_on(false)
     }
 
+    /// Looks at the pictures that came since the last time, all at once.
+    fn look_at_fresh(&mut self) {
+        let fresh = std::mem::take(&mut self.fresh);
+        let looks: Vec<Mutex<Option<Look<T>>>> = fresh.iter().map(|_| Mutex::new(None)).collect();
+        each(self.process.threads, fresh.len(), &|i| {
+            *looks[i].lock().unwrap() = Some(Look::new(&fresh[i].1, self.stream.depth));
+        });
+        let first = self.taken - fresh.len();
+        for ((index, source), look) in fresh.into_iter().zip(looks) {
+            let look = Arc::new(look.into_inner().unwrap().expect("all were looked at"));
+            self.looks.insert(index, look.clone());
+            self.waiting.push_back(Waiting { index, source, look, cut: false });
+        }
+        if self.config.stress.is_some() {
+            return;
+        }
+        let pairs: Vec<_> = (first.max(1)..self.taken).map(|i| (i, i - 1)).collect();
+        self.find_moves(&pairs);
+        for &(index, _) in &pairs {
+            let cut = self.is_cut(index) && self.config.scene_cuts;
+            let at = self.waiting.len() - (self.taken - index);
+            self.waiting[at].cut = cut;
+        }
+    }
+
     fn finish(&mut self) -> Vec<Packet> {
+        self.look_at_fresh();
         self.go_on(true)
     }
 
@@ -564,15 +600,21 @@ impl<T: Pixel> Inner<T> {
                 let picture = group.into_iter().next().expect("there is a first one");
                 self.key = picture.index;
                 self.last = 0;
+                self.held = vec![0];
                 vec![vec![Plan::new(picture, 0, 0, true, true, Default::default())]]
             } else {
                 self.plan(group)
             };
             self.quantisers(&mut layers, all);
-            out.extend(self.code(layers));
+            out.extend(self.run(layers));
             let oldest = self.known.iter().map(|k| k.index).min().unwrap_or(0);
             self.moves.retain(|(from, to), _| *from >= oldest && *to >= oldest);
             self.looks.retain(|index, _| *index >= oldest);
+        }
+        if all {
+            let open = std::mem::take(&mut self.open);
+            let coded = self.between(&open);
+            out.extend(self.account(open, coded));
         }
         out
     }
@@ -596,7 +638,7 @@ impl<T: Pixel> Inner<T> {
 
     /// Whether the last picture that waits has little to do with the one before.
     fn is_cut(&mut self, index: usize) -> bool {
-        let moves = self.moves(index, index - 1);
+        let moves = self.moves[&(index, index - 1)].clone();
         let (here, before) = (&self.looks[&index], &self.looks[&(index - 1)]);
         let intra: u64 = here.intra.iter().map(|&c| c as u64).sum();
         let mut cost = moves.total();
@@ -612,19 +654,21 @@ impl<T: Pixel> Inner<T> {
         cost * 10 >= intra * 6 && cost as f64 > 2.0 * usual
     }
 
-    /// Where the blocks of a picture that waits are from in another one.
-    fn moves(&mut self, index: usize, other: usize) -> Arc<Moves> {
-        if let Some(moves) = self.moves.get(&(index, other)) {
-            return moves.clone();
+    /// Finds out where the blocks of pictures are from in others, for pairs of
+    /// indices.
+    fn find_moves(&mut self, pairs: &[(usize, usize)]) {
+        let missing: Vec<_> = pairs.iter().copied().filter(|pair| !self.moves.contains_key(pair)).collect();
+        let found: Vec<Mutex<Option<Moves>>> = missing.iter().map(|_| Mutex::new(None)).collect();
+        each(self.process.threads, missing.len(), &|i| {
+            let (index, other) = missing[i];
+            // From a neighbour, going on in the same way.
+            let near = if other < index { index - 1 } else { index + 1 };
+            let start = self.moves.get(&(index, near)).map(|m| (&**m, index.abs_diff(other) as f32));
+            *found[i].lock().unwrap() = Some(self.looks[&index].moves(&self.looks[&other], start));
+        });
+        for (pair, found) in missing.into_iter().zip(found) {
+            self.moves.insert(pair, Arc::new(found.into_inner().unwrap().expect("all were looked for")));
         }
-        let (a, b) = (&self.looks[&index], &self.looks[&other]);
-        // From a neighbour, going on in the same way.
-        let near = if other < index { index - 1 } else { index + 1 };
-        let start = self.moves.get(&(index, near)).cloned();
-        let times = index.abs_diff(other) as f32;
-        let moves = Arc::new(a.moves(b, start.as_ref().map(|m| (&**m, times))));
-        self.moves.insert((index, other), moves.clone());
-        moves
     }
 
     /// Orders a group: the last one first, then those in the middle of others.
@@ -634,7 +678,7 @@ impl<T: Pixel> Inner<T> {
         let base = self.last;
         let refs = self.tools.refs;
         // Order counts of earlier pictures that are still known, the last first.
-        let mut past: Vec<i32> = self.known.iter().map(|k| k.reference.poc).collect();
+        let mut past = self.held.clone();
         past.sort_unstable_by(|a, b| b.cmp(a));
         let mut layers: Vec<Vec<Plan<T>>> = Vec::new();
         let mut group: Vec<Option<Waiting<T>>> = group.into_iter().map(Some).collect();
@@ -666,8 +710,10 @@ impl<T: Pixel> Inner<T> {
         self.last = base + n;
         if self.config.stress.is_none() {
             let key = self.key as i32;
+            let pairs = |plan: &Plan<T>| [0, 1].map(|l| plan.lists[l].iter().map(|&poc| (plan.picture.index, (key + poc) as usize)).collect::<Vec<_>>());
+            self.find_moves(&layers.iter().flatten().flat_map(pairs).flatten().collect::<Vec<_>>());
             for plan in layers.iter_mut().flatten() {
-                plan.moves = [0, 1].map(|l| plan.lists[l].iter().map(|&poc| Some(self.moves(plan.picture.index, (key + poc) as usize))).collect());
+                plan.moves = pairs(plan).map(|list| list.iter().map(|pair| self.moves.get(pair).cloned()).collect());
             }
         }
         // What is needed from each picture on, and the last ones for later groups.
@@ -699,49 +745,92 @@ impl<T: Pixel> Inner<T> {
                 coded.push(plan.poc);
             }
         }
+        // Those in between may not be there yet when the next group begins.
+        self.held = coded.into_iter().filter(|&poc| poc <= base || poc == base + n).collect();
         layers
     }
 
-    fn code(&mut self, layers: Vec<Vec<Plan<T>>>) -> Vec<Packet> {
+    /// Codes a group. Its first picture only needs the first one of the group before,
+    /// whose other pictures are coded at the same time; so those of this one are
+    /// left for the next time. With a buffer, everything goes in the order of the
+    /// stream.
+    fn run(&mut self, mut layers: Vec<Vec<Plan<T>>>) -> Vec<Packet> {
+        if self.rate.buffer.is_some() {
+            return self.fitted(layers);
+        }
+        let first = layers.remove(0);
+        let open = std::mem::replace(&mut self.open, layers);
+        let threads = self.process.threads;
+        let (between, one) = if open.is_empty() || threads == 1 {
+            (self.between(&open), self.one(&first[0], &self.known, threads))
+        } else {
+            std::thread::scope(|scope| {
+                let between = scope.spawn(|| self.between(&open));
+                let one = self.one(&first[0], &self.known, threads);
+                (between.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), one)
+            })
+        };
+        let mut out = self.account(open, between);
+        out.extend(self.account(vec![first], vec![one]));
+        out
+    }
+
+    /// Codes the pictures of a group that lie between others.
+    fn between(&self, layers: &[Vec<Plan<T>>]) -> Vec<Coded<T>> {
+        let mut known = self.known.clone();
         let mut out = Vec::new();
         for layer in layers {
-            let layer: Vec<Plan<T>> = layer;
-            if layer[0].key {
-                self.known.clear();
-            }
-            // Threads are shared among pictures that do not need each other.
-            let threads = self.process.threads.div_ceil(layer.len());
-            let results: Vec<Mutex<Option<(Done<T>, SliceHeader)>>> = layer.iter().map(|_| Mutex::new(None)).collect();
+            // More threads than there are, as they wait for each other.
+            let threads = (2 * self.process.threads).div_ceil(layer.len()).min(self.process.threads);
+            let results: Vec<Mutex<Option<Coded<T>>>> = layer.iter().map(|_| Mutex::new(None)).collect();
             each(self.process.threads, layer.len(), &|i| {
-                *results[i].lock().unwrap() = Some(self.one(&layer[i], threads));
+                *results[i].lock().unwrap() = Some(self.one(&layer[i], &known, threads));
             });
-            for (mut plan, result) in layer.into_iter().zip(results) {
-                let (mut done, mut header) = result.into_inner().unwrap().expect("all are coded");
-                let mut packet = self.packet(&plan, &done, &header);
-                // Again with a higher quantiser as long as it does not fit.
-                while let Some(buffer) = self.rate.buffer {
-                    let (bits, room) = (packet.bits(), buffer.room() * 0.98);
-                    if bits <= room || plan.offsets.is_empty() || plan.starved {
-                        break;
-                    }
-                    if plan.qps.iter().all(|&q| q == 51) {
-                        plan.starved = true;
-                    } else {
-                        plan.quantise(plan.base + (6.0 * (bits / room.max(1000.0)).log2()).clamp(1.0, 12.0));
-                    }
-                    (done, header) = self.one(&plan, self.process.threads);
-                    packet = self.packet(&plan, &done, &header);
+            for result in results {
+                let coded = result.into_inner().unwrap().expect("all are coded");
+                known.push(coded.known.clone());
+                out.push(coded);
+            }
+        }
+        out
+    }
+
+    /// Codes a group so that each picture fits into the buffer.
+    fn fitted(&mut self, layers: Vec<Vec<Plan<T>>>) -> Vec<Packet> {
+        let mut out = Vec::new();
+        for mut plan in layers.into_iter().flatten() {
+            let mut coded = self.one(&plan, &self.known, self.process.threads);
+            // Again with a higher quantiser as long as it does not fit.
+            while let Some(buffer) = self.rate.buffer {
+                let (bits, room) = (coded.packet.bits(), buffer.room() * 0.98);
+                if bits <= room || plan.offsets.is_empty() || plan.starved {
+                    break;
                 }
-                let bits = packet.bits();
-                self.statistics.push(Statistic { index: plan.picture.index, bits: bits as u64, class: plan.expected.class, base: plan.base as f32 });
-                self.rate.coded(&plan.expected, plan.base, bits);
-                self.describe(&plan, &mut packet);
-                out.push(packet);
-                self.known.retain(|r| plan.keep.iter().any(|k| k.0 == r.reference.poc));
-                if plan.referred {
-                    let Waiting { index, source, look, .. } = plan.picture;
-                    self.known.push(Arc::new(Known { index, reference: done.reference, source, look }));
+                if plan.qps.iter().all(|&q| q == 51) {
+                    plan.starved = true;
+                } else {
+                    plan.quantise(plan.base + (6.0 * (bits / room.max(1000.0)).log2()).clamp(1.0, 12.0));
                 }
+                coded = self.one(&plan, &self.known, self.process.threads);
+            }
+            out.extend(self.account(vec![vec![plan]], vec![coded]));
+        }
+        out
+    }
+
+    /// Takes note of coded pictures, in the order of the stream.
+    fn account(&mut self, layers: Vec<Vec<Plan<T>>>, coded: Vec<Coded<T>>) -> Vec<Packet> {
+        let mut out = Vec::new();
+        for (plan, coded) in layers.into_iter().flatten().zip(coded) {
+            let Coded { mut packet, known } = coded;
+            let bits = packet.bits();
+            self.statistics.push(Statistic { index: packet.index, bits: bits as u64, class: plan.expected.class, base: plan.base as f32 });
+            self.rate.coded(&plan.expected, plan.base, bits);
+            self.describe(&plan, &mut packet);
+            out.push(packet);
+            self.known.retain(|k| plan.keep.iter().any(|keep| !plan.key && keep.0 == k.reference.poc));
+            if plan.referred {
+                self.known.push(known);
             }
         }
         out
@@ -815,12 +904,12 @@ impl<T: Pixel> Inner<T> {
         }
     }
 
-    /// Codes one picture.
-    fn one(&self, plan: &Plan<T>, threads: usize) -> (Done<T>, SliceHeader) {
+    /// Codes one picture, of those that are `known` as far as it refers to others.
+    fn one(&self, plan: &Plan<T>, known: &[Arc<Known<T>>], threads: usize) -> Coded<T> {
         let stream = &self.stream;
         let config = &self.config;
         let find = |poc: i32| -> &Known<T> {
-            self.known.iter().find(|k| k.reference.poc == poc).expect("references are kept")
+            known.iter().find(|k| k.reference.poc == poc).expect("references are kept")
         };
         let b_slice = !plan.lists[1].is_empty();
         let mut lists = Lists { b_slice, current: plan.poc, ..Lists::default() };
@@ -940,7 +1029,10 @@ impl<T: Pixel> Inner<T> {
             weights,
             qp,
         };
-        (done, header)
+        let packet = self.packet(plan, &done, &header);
+        let Waiting { index, source, look, .. } = &plan.picture;
+        let known = Known { index: *index, reference: done.reference, source: source.clone(), look: look.clone() };
+        Coded { packet, known: Arc::new(known) }
     }
 
     /// Finds weights for the references of a picture whose brightness is another
@@ -1097,11 +1189,8 @@ impl<T: Pixel> Inner<T> {
             last += n;
             at += n;
         }
-        for (index, _, from) in &order {
-            for &other in from {
-                self.moves(*index, other);
-            }
-        }
+        let pairs: Vec<_> = order.iter().flat_map(|(index, _, from)| from.iter().map(|&other| (*index, other))).collect();
+        self.find_moves(&pairs);
         order
     }
 
@@ -1112,7 +1201,7 @@ impl<T: Pixel> Inner<T> {
             if from.is_empty() {
                 continue;
             }
-            let moves: Vec<Arc<Moves>> = from.iter().map(|&other| self.moves(*index, other)).collect();
+            let moves: Vec<Arc<Moves>> = from.iter().map(|&other| self.moves[&(*index, other)].clone()).collect();
             let look = &self.looks[index];
             let blocks = look.intra.len();
             let own = used.get(index).cloned().unwrap_or_else(|| vec![0.0; blocks]);

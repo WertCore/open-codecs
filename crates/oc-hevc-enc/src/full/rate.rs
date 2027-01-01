@@ -61,7 +61,12 @@ pub struct Rate {
     first_pass: Vec<Statistic>,
     /// Actual bits for expected ones in the second pass.
     second: [f64; CLASSES],
+    /// How much a step of the quantiser changed the logarithm of the bits between
+    /// the passes: sums for the line through what was seen.
+    slope: [f64; 2],
     pub buffer: Option<Full>,
+    /// Pictures that are decided on and not coded yet, with their quantisers.
+    open: Vec<(Expected, f64)>,
     /// The quantiser of the last group, and how many there were.
     last: f64,
     groups: usize,
@@ -111,7 +116,9 @@ impl Rate {
             planned: 0.0,
             first_pass,
             second: [1.0; CLASSES],
+            slope: [8.0 / HALF, 8.0],
             buffer,
+            open: Vec::new(),
             last: 0.0,
             groups: 0,
         }
@@ -131,20 +138,22 @@ impl Rate {
 
     /// Bits for a picture of the first pass.
     fn again(&self, s: &Statistic, base: f64) -> f64 {
-        s.bits as f64 * 2f64.powf((s.base as f64 - base) / HALF) * self.second[s.class.min(CLASSES - 1)]
+        let slope = (self.slope[0] / self.slope[1]).clamp(0.08, 0.6);
+        s.bits as f64 * 2f64.powf((s.base as f64 - base) * slope) * self.second[s.class.min(CLASSES - 1)]
     }
 
     /// The quantiser for a group, of which `group` are, in the order of the
     /// stream, and `later` what follows, as far as it is known; that may be all.
     pub fn base(&mut self, group: &[Expected], later: &[Expected], all: bool) -> f64 {
-        let owed = self.planned - self.spent;
+        let open: f64 = self.open.iter().map(|(e, base)| self.bits(e, *base)).sum();
+        let owed = self.planned + self.open.len() as f64 * self.target - self.spent - open;
         let base = if self.first_pass.len() > group.iter().map(|e| e.index).max().unwrap_or(0) {
             // All that is left, for the bits that are left.
             let from = group.iter().map(|e| e.index).min().unwrap_or(0);
             let rest = &self.first_pass[from..];
             let wanted = rest.len() as f64 * self.target + owed;
             let took: f64 = rest.iter().map(|s| self.again(s, MIDDLE)).sum();
-            MIDDLE + HALF * (took / wanted.max(self.target * 0.1 * rest.len() as f64)).log2()
+            MIDDLE + (self.slope[1] / self.slope[0]).clamp(1.0 / 0.6, 1.0 / 0.08) * (took / wanted.max(self.target * 0.1 * rest.len() as f64)).log2()
         } else {
             let known = || group.iter().chain(later);
             let count = known().count() as f64;
@@ -166,10 +175,14 @@ impl Rate {
             // More the farther it is off, up to a second.
             _ => 3.0 + 4.0 * (4.0 * owed.abs() / (self.target.max(1.0) * self.patience)).min(1.0),
         };
-        let base = base.clamp(self.last - step, self.last + step);
+        // Down more slowly: where noise begins to count, bits rise much faster than
+        // they fall on the way up.
+        let down = if self.groups > 2 { step * 0.7 } else { step };
+        let base = base.clamp(self.last - down, self.last + step);
         let base = self.fits(group, later, base).clamp(-12.0, 51.0);
         self.last = base;
         self.groups += 1;
+        self.open.extend(group.iter().map(|e| (*e, base)));
         base
     }
 
@@ -193,12 +206,17 @@ impl Rate {
 
     /// Learns from a picture that was coded.
     pub fn coded(&mut self, e: &Expected, base: f64, bits: f64) {
+        self.open.retain(|(open, _)| open.index != e.index);
         self.spent += bits;
         self.planned += self.target;
         let expected = self.bits(e, base).max(1.0);
         let ratio = ((bits + 64.0) / (expected + 64.0)).clamp(0.02, 50.0);
-        if e.index < self.first_pass.len() {
-            self.second[e.class] *= ratio.powf(0.5);
+        if let Some(first) = self.first_pass.get(e.index) {
+            self.second[e.class] *= ratio.powf(0.3);
+            // Pictures that take more say more.
+            let (step, weight) = (first.base as f64 - base, (bits / self.target.max(1.0)).min(4.0));
+            self.slope[0] += weight * step * ((bits + 64.0) / (first.bits as f64 + 64.0)).log2();
+            self.slope[1] += weight * step * step;
         }
         if self.seen[e.class] {
             self.scale[e.class] *= ratio.powf(0.4);
