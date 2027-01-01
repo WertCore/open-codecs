@@ -108,6 +108,7 @@ version = "0.1.0"
 dependencies = [
  "oc-av1",
  "oc-hevc",
+ "oc-inflate",
  "oc-mp4",
 ]
 
@@ -128,6 +129,10 @@ dependencies = [
  "oc-hevc",
  "oc-mp4",
 ]
+
+[[package]]
+name = "oc-inflate"
+version = "0.1.0"
 
 [[package]]
 name = "oc-media"
@@ -158,6 +163,7 @@ name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
  "oc-bitstream",
+ "oc-inflate",
 ]
 
 [[package]]
