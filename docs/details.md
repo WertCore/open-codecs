@@ -732,7 +732,15 @@ in FFmpeg's own decoder.
 One thread on an Apple M2, 619.6 s of music and speech, CPU seconds of whole programs, lowest
 of 7 interleaved runs, without writing a file except for CoreAudio (`afconvert`):
 
-@TABLE@
+| | `ocaudio` | FFmpeg's decoder | libopus in FFmpeg | CoreAudio |
+|---|---|---|---|---|
+| CELT, stereo, 64 kbit/s | 1.07 | 1.71 | 1.79 | 2.11 |
+| CELT, stereo, 128 kbit/s | 1.20 | 1.98 | 2.11 | 1.89 |
+| CELT, stereo, 256 kbit/s | 1.50 | 2.16 | 2.28 | 2.12 |
+| Hybrid, 32 kbit/s | 1.09 | 2.52 | 2.29 | 2.58 |
+| SILK, 16 kbit/s | 0.85 | 2.40 | 2.14 | 1.77 |
+
+Other programs ran at the same time, so the relations say more than the seconds.
 
 `ocaudio` needs 2.5 MB of memory for it (`afconvert` 11 MB, `ffmpeg` 17 MB). The speed on a
 real x86_64 CPU is not known.

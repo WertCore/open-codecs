@@ -245,9 +245,9 @@ impl Allocation {
         let left = total - sum;
         let per_bin = left / bins(coded);
         let mut rest = left - per_bin * bins(coded);
-        for band in start..coded {
+        for (band, bits) in bits.iter_mut().enumerate().take(coded).skip(start) {
             let more = rest.min(width(band));
-            bits[band] += per_bin * width(band) + more;
+            *bits += per_bin * width(band) + more;
             rest -= more;
         }
 
