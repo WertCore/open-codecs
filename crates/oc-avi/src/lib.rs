@@ -24,6 +24,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
+mod places;
+
+pub use places::{find_sound, Sound};
+
 const AVIF_HASINDEX: u32 = 0x10;
 const AVISF_DISABLED: u32 = 0x01;
 
@@ -1902,5 +1906,48 @@ mod tests {
             Movie::open(&nested(3)).err(),
             Some(Error::Malformed("movi lists nested too deep"))
         );
+    }
+
+    #[test]
+    fn finds_sound_without_the_file_in_memory() {
+        use std::io::Cursor;
+        let header = avih(2, 16, 16, 1);
+        let video = [strh(b"vids", *b"XVID", 1, 25, 1, 0, 16, 16), video_strf(16, 16, b"XVID", &[])];
+        let audio = [
+            strh(b"auds", [0; 4], 1, 32000, 9, 1, 0, 0),
+            audio_strf(0x2000, 6, 48000, 0, 1, &[]),
+            chunk(b"indx", &[0; 24]),
+        ];
+        let streams = [strl(&video.concat()), strl(&audio.concat())];
+        let movi = [
+            chunk(b"00dc", &[1; 5]),
+            chunk(b"01wb", b"abc"),
+            list(b"rec ", &chunk(b"01wb", b"defg")),
+            chunk(b"ix01", &[0; 8]),
+        ];
+        let mut file = riff(&[hdrl(&header, &streams), list(b"movi", &movi.concat())].concat());
+        let mut next = riff(&list(b"movi", &chunk(b"01wb", b"hi")));
+        next[8..12].copy_from_slice(b"AVIX");
+        file.extend(next);
+        assert!(Movie::open(&file).is_err());
+        let sound = find_sound(&mut Cursor::new(&file)).unwrap().unwrap();
+        assert_eq!((sound.format_tag, sound.sample_rate, sound.channels), (0x2000, 48000, 6));
+        let text = |sound: &Sound, file: &[u8]| {
+            let parts = sound.places.iter();
+            let bytes = parts.flat_map(|&(at, size)| file[at as usize..][..size as usize].to_vec());
+            String::from_utf8(bytes.collect()).unwrap()
+        };
+        assert_eq!((text(&sound, &file).as_str(), sound.cut), ("abcdefghi", false));
+        file.pop();
+        let sound = find_sound(&mut Cursor::new(&file)).unwrap().unwrap();
+        assert_eq!((text(&sound, &file).as_str(), sound.cut), ("abcdefgh", true));
+        // No damage to the sizes makes it panic or read for ever.
+        for at in 0..file.len() {
+            let mut damaged = file.clone();
+            damaged[at] = 0xff;
+            let _ = find_sound(&mut Cursor::new(&damaged));
+            let _ = find_sound(&mut Cursor::new(&file[..at]));
+        }
+        assert!(find_sound(&mut Cursor::new(b"RIFF")).unwrap().is_none());
     }
 }
