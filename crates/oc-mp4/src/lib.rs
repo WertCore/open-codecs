@@ -4,6 +4,7 @@
 //! samples are read on demand, which keeps memory flat for multi-gigabyte files.
 
 pub mod bytes;
+mod fragment;
 pub mod hvcc;
 pub mod mux;
 pub mod mux_tracks;
@@ -12,6 +13,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use bytes::{find_child, find_children, fourcc, Buf};
+use fragment::Fragments;
 use hvcc::SampleEntry;
 
 pub type Result<T> = io::Result<T>;
@@ -47,8 +49,17 @@ pub struct Track {
     pub stsc: Vec<(u32, u32, u32)>,
     pub stss: Vec<u32>,
     pub default_sample_size: u32,
+    /// How many samples of `default_sample_size` the file says and has room for.
+    /// Raw audio has one for each point in time, and `stsz` has no more than ten
+    /// million of them.
+    pub constant_samples: u64,
     /// Edit list (`edts`/`elst`) in file order; empty when the track has none.
     pub edit_list: Vec<Edit>,
+    /// Decode time of the first sample. Only a file that is a piece of a
+    /// longer fragmented one starts later than at 0.
+    pub start: u64,
+    /// Samples that the tables had at their end but the file does not have.
+    pub missing: usize,
 }
 
 impl Track {
@@ -115,6 +126,38 @@ impl Track {
         }
         let frames: f64 = self.stts.iter().map(|(c, _)| *c as f64).sum();
         frames * 1e9 * 1e-9 * self.timescale as f64 / ticks
+    }
+
+    /// Drops the samples at the end that are not, or not all, in a file of
+    /// `length` bytes: those of a file that was cut off. One in between stays,
+    /// so that the others keep their times.
+    fn drop_missing(&mut self, length: u64) {
+        // `sample_table`, without the memory for it.
+        let (mut sample, mut count, mut spc) = (0, 0, 0);
+        let mut runs = self.stsc.iter().peekable();
+        for (index, &chunk) in self.stco.iter().enumerate() {
+            while let Some(run) = runs.next_if(|run| run.0 as usize <= index + 1) {
+                spc = run.1 as usize;
+            }
+            let left = &self.stsz[sample..];
+            let mut offset = chunk;
+            for &size in &left[..spc.min(left.len())] {
+                offset = offset.saturating_add(size.into());
+                sample += 1;
+                if offset <= length {
+                    count = sample;
+                }
+            }
+        }
+        if count == sample {
+            return;
+        }
+        self.missing = self.stsz.len() - count;
+        self.stsz.truncate(count);
+        cut_runs(&mut self.stts, count);
+        cut_runs(&mut self.ctts, count);
+        // The numbers start at 1.
+        self.stss.retain(|&number| number as usize <= count);
     }
 
     /// Sizes that no file of `length` bytes can have become 0, so that nobody
@@ -214,6 +257,15 @@ impl Movie {
     }
 }
 
+/// Cuts a table of runs off after `count` samples.
+fn cut_runs<T>(runs: &mut Vec<(u32, T)>, mut count: usize) {
+    runs.retain_mut(|(run, _)| {
+        *run = (*run).min(u32::try_from(count).unwrap_or(u32::MAX));
+        count -= *run as usize;
+        *run > 0
+    });
+}
+
 /// A random-access source of bytes, so the same box walker serves both a
 /// file on disk (streaming, flat memory for multi-gigabyte video) and a
 /// buffer already in memory (which is what audio callers have).
@@ -256,6 +308,33 @@ pub fn open_file(file: &mut File) -> Result<Movie> {
     walk(file, String::new())
 }
 
+/// Parse whatever can be read and sought in.
+pub fn read(source: &mut (impl Read + Seek)) -> Result<Movie> {
+    let size = source.seek(SeekFrom::End(0))?;
+    walk(Stream { source, size }, String::new())
+}
+
+struct Stream<'a, T> {
+    source: &'a mut T,
+    size: u64,
+}
+
+impl<T: Read + Seek> Source for Stream<'_, T> {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if offset.saturating_add(len as u64) > self.size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.source.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0; len];
+        self.source.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+}
+
 /// Parse a complete MP4 file that is already in memory.
 pub fn parse(data: &[u8]) -> Result<Movie> {
     walk(data, String::new())
@@ -273,6 +352,8 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         file_size,
         left: 10_000_000,
     };
+    let mut fragments = None;
+    let (mut media, mut items) = (false, false);
     let mut pos = 0u64;
     while pos.checked_add(8).is_some_and(|end| end <= file_size) {
         let header = src.read_range(pos, 8)?;
@@ -296,6 +377,8 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         }
         let len = usize::try_from(size - header_len);
         let len = len.map_err(|_| bytes::err("box larger than the address space"));
+        media |= matches!(&typ, b"mdat" | b"moof");
+        items |= &typ == b"meta";
         if movie.top_level.len() < MAX_LISTED {
             movie.top_level.push((fourcc(&typ), pos, size));
         }
@@ -311,14 +394,37 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
             // ISO/IEC 14496-12, 8.2.1: a file has exactly one.
             movie.moov_offset = pos;
             movie.moov_size = size;
+            if size > file_size - pos {
+                return Err(bytes::err("the file ends in its movie header (moov)"));
+            }
             let data = src.read_range(pos + header_len, len?)?;
-            parse_moov(&data, &mut movie, &mut room);
+            let inflated = inflate_moov(&data)?;
+            let data = inflated.as_deref().unwrap_or(&data);
+            parse_moov(data, &mut movie, &mut room);
+            fragments = Some(Fragments::new(data, &movie));
+        } else if &typ == b"moof" {
+            // A cut off one is the last, and the rest of it is not there either.
+            let whole = size <= (file_size - pos).min(MAX_MOOF);
+            if let (Some(fragments), true) = (&mut fragments, whole) {
+                let data = src.read_range(pos + header_len, len?)?;
+                fragments.add(&data, pos, &mut movie, &mut room);
+            }
         } else if &typ == b"mdat" && movie.mdat_ranges.len() < MAX_LISTED {
             movie.mdat_ranges.push((pos + header_len, size - header_len));
         }
         pos = pos.saturating_add(size);
     }
+    // Files of still images have media and no movie.
+    if movie.moov_size == 0 && media && !items {
+        return Err(bytes::err(
+            "the file has no movie header (moov): it was cut off or never finished",
+        ));
+    }
+    if let Some(fragments) = fragments {
+        fragments.finish(&mut movie);
+    }
     for track in &mut movie.tracks {
+        track.drop_missing(file_size);
         track.limit_sizes(file_size);
     }
     Ok(movie)
@@ -355,6 +461,10 @@ const MAX_TRACKS: usize = 1000;
 /// and the most brands.
 const MAX_LISTED: usize = 1_000_000;
 const MAX_BRANDS: usize = 1000;
+/// The largest header of a fragment, which has the entries of a few seconds, and
+/// the largest movie header that comes out of a compressed one.
+const MAX_MOOF: u64 = 64 << 20;
+const MAX_INFLATED: usize = 64 << 20;
 
 /// What the samples of tables with one size for all may take. Other tables have
 /// entries in the file; these are only a number, which can be anything, in any
@@ -372,6 +482,29 @@ impl ConstantSizes {
         let count = self.left.min(count as usize).min(usize::try_from(fit).unwrap_or(usize::MAX));
         self.left -= count;
         count
+    }
+}
+
+/// QuickTime can compress the movie header: then it only has a `cmov` with the
+/// method in `dcom`, and in `cmvd` the size and the data of the real one.
+fn inflate_moov(data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(cmov) = find_child(data, "cmov") else {
+        return Ok(None);
+    };
+    let method = find_child(cmov, "dcom").and_then(|dcom| dcom.get(..4));
+    if method != Some(b"zlib") {
+        return Err(bytes::err("unsupported: a movie header that is not compressed with zlib"));
+    }
+    let cmvd = find_child(cmov, "cmvd").unwrap_or_default();
+    let mut b = Buf::new(cmvd);
+    let size = b.u32()? as usize;
+    if size > MAX_INFLATED {
+        return Err(bytes::err("unsupported: a compressed movie header of over 64 MB"));
+    }
+    let (movie, _) = oc_inflate::zlib(b.rest(), size).map_err(bytes::err)?;
+    match find_child(&movie, "moov") {
+        Some(moov) => Ok(Some(moov.to_vec())),
+        None => Err(bytes::err("the compressed movie header has no movie in it")),
     }
 }
 
@@ -532,6 +665,7 @@ fn parse_trak(data: &[u8], room: &mut ConstantSizes) -> Option<Track> {
         } else {
             // Raw audio has one sample for each point in time. Longer tables
             // of it take more memory than anyone wants to spend.
+            track.constant_samples = u64::from(count).min(room.file_size / u64::from(default_size));
             track.stsz.resize(room.take(count, default_size), default_size);
         }
     }

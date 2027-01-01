@@ -465,7 +465,7 @@ impl<'a> Movie<'a> {
                 return Err(Error::Malformed("LIST payload shorter than form type"));
             }
             let start = list.payload_offset + 4;
-            walk_movi(data, start, list.payload_end, &tracks, &mut raw_chunks)?;
+            walk_movi(data, start, list.payload_end, 0, &tracks, &mut raw_chunks)?;
         }
 
         let mut keyframes: Vec<Option<bool>> = vec![None; raw_chunks.len()];
@@ -1021,10 +1021,14 @@ struct RawSampleChunk {
     size: usize,
 }
 
+/// Lists inside `movi`. Files have one level, the `rec ` groups.
+const MAX_LIST_DEPTH: usize = 8;
+
 fn walk_movi<'a>(
     data: &'a [u8],
     start: usize,
     end: usize,
+    depth: usize,
     tracks: &[Track<'a>],
     out: &mut Vec<RawSampleChunk>,
 ) -> Result<()> {
@@ -1037,7 +1041,10 @@ fn walk_movi<'a>(
             }
             let form = [c.payload[0], c.payload[1], c.payload[2], c.payload[3]];
             if form == FORM_REC || form == FORM_MOVI {
-                walk_movi(data, c.payload_offset + 4, c.payload_end, tracks, out)?;
+                if depth == MAX_LIST_DEPTH {
+                    return Err(Error::Malformed("movi lists nested too deep"));
+                }
+                walk_movi(data, c.payload_offset + 4, c.payload_end, depth + 1, tracks, out)?;
             }
         } else if c.id == CHUNK_INDX || is_opendml_ix(c.id) {
             return Err(Error::Unsupported("OpenDML extended index (indx/ix##)"));
@@ -1871,6 +1878,29 @@ mod tests {
         assert_eq!(
             Codec::from_audio_format(0x2000),
             Codec::UnknownAudio(0x2000)
+        );
+    }
+
+    #[test]
+    fn lists_nested_without_end_are_an_error() {
+        let headers = list(b"hdrl", &avih(0, 0, 0, 0));
+        let nested = |levels: usize| {
+            let mut movi = Vec::new();
+            for level in (0..levels).rev() {
+                movi.extend_from_slice(b"LIST");
+                put_u32(&mut movi, 4 + 12 * level as u32);
+                movi.extend_from_slice(if level + 1 == levels { b"movi" } else { b"rec " });
+            }
+            riff(&[headers.clone(), movi].concat())
+        };
+        let deep = nested(500_000);
+        assert_eq!(
+            Movie::open(&deep).err(),
+            Some(Error::Malformed("movi lists nested too deep"))
+        );
+        assert_ne!(
+            Movie::open(&nested(3)).err(),
+            Some(Error::Malformed("movi lists nested too deep"))
         );
     }
 }

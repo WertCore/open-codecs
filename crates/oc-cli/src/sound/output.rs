@@ -1,0 +1,154 @@
+use std::fs::File;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// What a WAVE file says of its samples.
+#[derive(Clone, Copy, Debug)]
+pub struct Format {
+    pub channels: u16,
+    pub sample_rate: u32,
+    /// Bits of integers that are written as they are, or nothing for floats,
+    /// which are written with 16.
+    pub bits: Option<u32>,
+    /// The speakers of the channels, for integers.
+    pub mask: u32,
+}
+
+/// Writes a file that is there only when it is whole.
+pub struct Writer {
+    path: PathBuf,
+    format: Format,
+    raw: bool,
+    /// Bytes of samples so far.
+    pub(super) written: u64,
+    bytes: Vec<u8>,
+    /// Not before the first samples.
+    file: Option<BufWriter<File>>,
+}
+
+impl Writer {
+    pub fn new(path: &Path, format: Format, raw: bool) -> Writer {
+        Writer {
+            path: path.to_path_buf(),
+            format,
+            raw,
+            written: 0,
+            bytes: Vec::new(),
+            file: None,
+        }
+    }
+
+    fn failed(&self, error: io::Error) -> String {
+        format!("{}: {error}", self.path.display())
+    }
+
+    /// The header of a WAVE file with `length` bytes of samples, or nothing.
+    fn header(&self, length: u64) -> Result<Vec<u8>, String> {
+        if self.raw {
+            return Ok(Vec::new());
+        }
+        let Format {
+            channels,
+            sample_rate,
+            bits,
+            mask,
+        } = self.format;
+        let header = match bits {
+            Some(bits) => oc_wav::pcm_header(channels, sample_rate, bits, mask, length),
+            None => oc_wav::canonical_header(channels, sample_rate, length),
+        };
+        header.map_err(|error| error.to_string())
+    }
+
+    /// How many bytes there are with `samples` more, or an error if the file
+    /// cannot have that many.
+    pub fn has_room_for(&self, samples: u64) -> Result<u64, String> {
+        let size = match (self.raw, self.format.bits) {
+            (true, _) => 4,
+            (false, Some(bits)) => u64::from(bits.div_ceil(8)),
+            (false, None) => 2,
+        };
+        let bytes = samples
+            .checked_mul(size)
+            .and_then(|bytes| self.written.checked_add(bytes))
+            .ok_or("the audio is too long")?;
+        self.header(bytes).map(|_| bytes)
+    }
+
+    pub fn integers(&mut self, samples: &[i32]) -> Result<(), String> {
+        let written = self.has_room_for(samples.len() as u64)?;
+        let bits = self.format.bits.unwrap_or(16);
+        self.bytes.clear();
+        if self.raw {
+            let scale = 1.0 / (1u64 << (bits - 1)) as f32;
+            let floats = samples.iter().map(|&s| s as f32 * scale);
+            self.bytes.extend(floats.flat_map(f32::to_le_bytes));
+        } else {
+            oc_wav::pack_pcm(samples, bits, &mut self.bytes);
+        }
+        self.append(written)
+    }
+
+    pub fn floats(&mut self, samples: &[f32]) -> Result<(), String> {
+        let written = self.has_room_for(samples.len() as u64)?;
+        self.bytes.clear();
+        if self.raw {
+            self.bytes
+                .extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        } else {
+            let samples = samples.iter().map(|&s| oc_wav::to_pcm16(s));
+            self.bytes.extend(samples.flat_map(i16::to_le_bytes));
+        }
+        self.append(written)
+    }
+
+    fn append(&mut self, written: u64) -> Result<(), String> {
+        let bytes = std::mem::take(&mut self.bytes);
+        let result = self.file().and_then(|file| file.write_all(&bytes));
+        self.bytes = bytes;
+        self.written = written;
+        result.map_err(|error| self.failed(error))
+    }
+
+    fn file(&mut self) -> io::Result<&mut BufWriter<File>> {
+        if self.file.is_none() {
+            let header = self.header(0).map_or(0, |header| header.len());
+            let mut file = BufWriter::new(File::create(&self.path)?);
+            // Not a WAVE file until it is complete.
+            file.write_all(&vec![0; header])?;
+            self.file = Some(file);
+        }
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// Writes the header. Without this, the file is removed.
+    pub fn finish(mut self) -> Result<(), String> {
+        let header = self.header(self.written)?;
+        let odd = !self.raw && self.written % 2 != 0;
+        let result = self.file().and_then(|file| {
+            file.write_all(&[0][..odd as usize])?;
+            if !header.is_empty() {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(&header)?;
+            }
+            file.flush()
+        });
+        match result {
+            Ok(()) => {
+                self.file = None;
+                Ok(())
+            }
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.file.take().is_some() && self.path.is_file() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
