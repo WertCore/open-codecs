@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 use oc_dts::stream::{find_unit, Found};
@@ -30,9 +32,13 @@ pub struct Packets {
     /// See [`super::Played`].
     pub missing: u64,
     pub left_out: bool,
+    /// What the codec gets before the packets with these numbers, and how they and
+    /// the ones after are packed: another part of the track starts there.
+    pub headers: VecDeque<(u64, Arc<[u8]>, Option<oc_mkv::FrameDecoder>)>,
+    /// Packets of a list so far.
+    given: u64,
 }
 
-#[derive(Clone)]
 enum Kind {
     Places(std::vec::IntoIter<Place>),
     /// Pieces of one size and one length from here on, and how many bytes.
@@ -58,6 +64,39 @@ enum Kind {
         end: u64,
         size: u64,
     },
+    /// Those of a logical stream of an Ogg file.
+    Ogg(Box<Ogg>),
+}
+
+impl Kind {
+    /// The same from the same place on, unless more than that place is known only to
+    /// a reader.
+    fn again(&self) -> Option<Kind> {
+        Some(match self {
+            Kind::Places(places) => Kind::Places(places.clone()),
+            &Kind::Pieces { place, left } => Kind::Pieces { place, left },
+            &Kind::Adts { end } => Kind::Adts { end },
+            &Kind::InARow { end, size } => Kind::InARow { end, size },
+            Kind::Dts { end, buffer, used } => Kind::Dts {
+                end: *end,
+                buffer: buffer.clone(),
+                used: *used,
+            },
+            Kind::Ogg(_) => return None,
+        })
+    }
+}
+
+struct Ogg {
+    /// Nothing only while it is replaced.
+    reader: Option<oc_ogg::Reader<Box<dyn Source>>>,
+    serial: u32,
+    /// Whether the first packet of a stream says that it goes on with this one.
+    goes_on: fn(&[u8]) -> bool,
+    ended: bool,
+    /// Reading did not start at the start, so that the first page can have the end
+    /// of a packet that is not whole.
+    sought: bool,
 }
 
 /// The largest ALAC packet: eight channels of 4096 samples as they are, and the
@@ -78,6 +117,8 @@ impl Packets {
             problem: None,
             missing: 0,
             left_out: false,
+            headers: VecDeque::new(),
+            given: 0,
         }
     }
 
@@ -109,9 +150,13 @@ impl Packets {
         Ok(packets)
     }
 
-    /// Shows up to `count` packets to `look`, and stays where it was.
+    /// Shows up to `count` packets to `look`, and stays where it was. Of an Ogg file it
+    /// shows none.
     pub fn peek(&mut self, count: usize, mut look: impl FnMut(&[u8])) -> Result<(), String> {
-        let (at, kind) = (self.at, self.kind.clone());
+        let Some(kind) = self.kind.again() else {
+            return Ok(());
+        };
+        let (at, given) = (self.at, self.given);
         let (missing, left_out) = (self.missing, self.left_out);
         let mut packet = Vec::new();
         for _ in 0..count {
@@ -123,6 +168,7 @@ impl Packets {
             }
         }
         (self.kind, self.missing, self.left_out) = (kind, missing, left_out);
+        self.given = given;
         if at != u64::MAX {
             self.go_to(at)
                 .map_err(|error| format!("reading: {error}"))?;
@@ -140,6 +186,62 @@ impl Packets {
         );
         packets.go_to(start)?;
         Ok(packets)
+    }
+
+    /// The packets of stream `serial`, headers and all, and after its end those of
+    /// the next stream that goes on with it.
+    pub fn of_ogg(source: Box<dyn Source>, serial: u32, goes_on: fn(&[u8]) -> bool) -> Packets {
+        let ogg = Ogg {
+            reader: Some(oc_ogg::Reader::new(source)),
+            serial,
+            goes_on,
+            ended: false,
+            sought: false,
+        };
+        Packets::new(Box::new(io::empty()), Kind::Ogg(Box::new(ogg)))
+    }
+
+    /// Goes to the page of an Ogg file after which the packets come that end behind
+    /// `position`. False if this is no Ogg file.
+    pub fn seek_ogg(&mut self, position: i64) -> io::Result<bool> {
+        let Kind::Ogg(ogg) = &mut self.kind else {
+            return Ok(false);
+        };
+        let Some(reader) = ogg.reader.take() else {
+            return Ok(false);
+        };
+        let mut source = reader.into_inner();
+        let offset = oc_ogg::seek(&mut source, ogg.serial, position)?;
+        source.seek(SeekFrom::Start(offset))?;
+        ogg.reader = Some(oc_ogg::Reader::new(source));
+        (ogg.sought, ogg.ended) = (offset > 0, false);
+        Ok(true)
+    }
+
+    /// Leaves out packets of a list as long as `passes` says so, which gets the first
+    /// bytes of each.
+    pub fn pass_over(&mut self, mut passes: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
+        let mut head = Vec::new();
+        while let Kind::Places(places) = &self.kind {
+            let Some(&place) = places.as_slice().first() else {
+                break;
+            };
+            let is_plain = self.unpack.as_ref().map_or(true, |unpack| unpack.is_plain());
+            let at_header = self.headers.front().is_some_and(|header| header.0 <= self.given);
+            if !is_plain || at_header || place.trim != 0 {
+                break;
+            }
+            self.go_to(place.offset)?;
+            self.read(u64::from(place.size).min(16), &mut head)?;
+            if !passes(&head) {
+                break;
+            }
+            if let Kind::Places(places) = &mut self.kind {
+                places.next();
+                self.given += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Lets the codec say how long packets are.
@@ -193,9 +295,19 @@ impl Packets {
     }
 
     fn advance(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Option<u32>>> {
+        if self.headers.front().is_some_and(|header| header.0 <= self.given) {
+            if let Some((_, header, unpack)) = self.headers.pop_front() {
+                self.unpack = unpack;
+                self.trim = 0;
+                packet.clear();
+                packet.extend_from_slice(&header);
+                return Ok(Some(None));
+            }
+        }
         let (offset, size, frames) = match &mut self.kind {
             Kind::Places(places) => match places.next() {
                 Some(place) => {
+                    self.given += 1;
                     self.trim = place.trim;
                     (place.offset, place.size.into(), place.frames)
                 }
@@ -221,6 +333,11 @@ impl Packets {
             Kind::Adts { end } => {
                 let end = *end;
                 return self.next_adts(end, packet);
+            }
+            Kind::Ogg(ogg) => {
+                let (found, lost) = ogg.next(packet)?;
+                self.left_out |= lost || !found && !ogg.ended;
+                return Ok(found.then_some(None));
             }
             Kind::Dts { end, buffer, used } => {
                 let (end, mut buffer, mut used) = (*end, std::mem::take(buffer), *used);
@@ -377,5 +494,26 @@ impl Packets {
         self.missing += u64::from(cut);
         self.left_out |= skipped && !cut;
         Ok(None)
+    }
+}
+
+impl Ogg {
+    /// Whether there is a packet, and whether something before it is missing.
+    fn next(&mut self, packet: &mut Vec<u8>) -> io::Result<(bool, bool)> {
+        let Some(reader) = &mut self.reader else {
+            return Ok((false, true));
+        };
+        while let Some(found) = reader.next_packet(packet)? {
+            if found.first && self.ended && (self.goes_on)(packet) {
+                self.serial = found.serial;
+                self.ended = false;
+            }
+            if found.serial == self.serial && !self.ended {
+                self.ended = found.last;
+                let lost = found.lost && !std::mem::take(&mut self.sought);
+                return Ok((true, lost));
+            }
+        }
+        Ok((false, reader.is_damaged() && !self.ended))
     }
 }

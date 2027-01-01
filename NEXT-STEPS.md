@@ -383,6 +383,15 @@ it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
 (`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
 Ogg, AVI and MPEG-TS packet by packet.
 
+**FLAC. Done.** `crates/oc-flac` decodes everything in RFC 9639, and what older files have
+besides, to exact integers, checks all three checksums, goes on after damage and seeks.
+`ocaudio` reads it from FLAC files, Ogg, MP4, Matroska, CAF, WAVE and AVI, and writes another
+file where a stream changes its format. All official test files of the IETF decode, with the
+right MD5 sums, also the ones that FFmpeg and CoreAudio refuse. `tests/flac.ps1` is the oracle
+test. On one thread of an M2 `ocaudio` takes 38 to 65 % of the time of `afconvert` and
+45 to 67 % of `ffmpeg`'s, with the MD5 check that these do not make (`docs/details.md`).
+Open: the player, and the speed on a real x86_64 CPU.
+
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
 `dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding,
@@ -398,7 +407,8 @@ float) and `ocprobe`, and into `oc-codecs` (`for_avi_codec` /
 `for_avi_track`). `tests/avi.ps1` generates AVI files with FFmpeg and checks
 HEVC/AVC/VP8/VP9/AV1 video bit-exactly, PCM audio bit-exactly and AAC/MP3
 audio sample-for-sample to f32 rounding, plus `ocprobe` and named rejections
-for MJPEG, AC-3, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
+for MJPEG (in `ocdecode`; `ocmjpegdecode` decodes it), AC-3, OpenDML
+`AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
 segments and `indx`/`ix##` indexes are rejected by name; uncompressed AVI
 video is parsed but not decoded by the CLIs.
 
@@ -424,6 +434,23 @@ and chained streams with differing parameters are rejected by name.
 Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
 floor 0 is rejected by name (the spec notes it was unused by encoders after
 beta 4).
+
+**MJPEG decoder. Done.** `crates/oc-mjpeg` is a dependency-free ITU-T
+T.81 baseline and extended sequential decoder: every sampling factor 1 to 4,
+restart markers, several scans, tables shared across frames or left out,
+interlaced samples, and damaged frames up to the damage and on from the next
+restart marker, with a test encoder of its own and committed frames; wired into `oc-codecs` (an
+`mjpeg` feature the Media Foundation and DirectShow crates forward),
+`ocmjpegdecode` (stills, `.mjpeg` streams, AVI, Matroska, MP4/MOV) and
+`ocprobe`. Refused by name: progressive, lossless, arithmetic, 12-bit,
+four-component and RGB JPEG. The inverse DCT is the rounded sum of A.3.3
+with exact ties, which no oracle is bit-exact with: `tests/mjpeg.ps1` holds
+every sample within one of FFmpeg and libjpeg-turbo, and
+`examples/mjpeg_exact` finds none off the written sum. 1080p: 0.65 s vs
+FFmpeg 1.13 s single-threaded on a Windows PC, but 0.40 s vs 0.21 s on an
+Apple M2. Next: vector code, progressive JPEG and 12-bit if the
+registry grows layouts for them.
+
 
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only
 Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows

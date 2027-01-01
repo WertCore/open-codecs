@@ -1,5 +1,6 @@
-//! ocprobe: dissects MP4, Matroska, AVI, HEIF, MPEG-TS and CAF files, including
-//! HEVC parameter sets and the NAL stream.
+//! ocprobe: dissects MP4, Matroska, AVI, HEIF, MPEG-TS, CAF and FLAC files, including
+//! HEVC parameter sets and the NAL stream, and lists the frame headers of a
+//! JPEG still or a Motion JPEG stream.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -225,6 +226,126 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// One line on a frame header: what `ocmjpegdecode` would make of it.
+fn jpeg_layout(info: &oc_mjpeg::Info) -> String {
+    let sampling: Vec<String> = info.sampling.iter().map(|(h, v)| format!("{h}x{v}")).collect();
+    format!(
+        "{}x{}, {}-bit, {} component(s) sampling {}",
+        info.width,
+        info.height,
+        info.precision,
+        info.sampling.len(),
+        sampling.join(" ")
+    )
+}
+
+/// Whether a sample of a Motion JPEG track holds fields.
+fn jpeg_fields(sample: &[u8], container: &oc_mjpeg::Container) {
+    if let Ok((info, fields)) = oc_mjpeg::probe_sample(sample, container) {
+        let what = match fields {
+            0 => return,
+            1 => "one in each sample, for both".to_string(),
+            _ => "two in each sample, interlaced".to_string(),
+        };
+        field("fields", &format!("{what}, of {}x{}", info.width, info.height));
+    }
+}
+
+/// A JPEG still, or a stream of concatenated frames: what each frame
+/// header says. The sample data is not decoded, so a damaged scan does not
+/// change the listing; a frame this decoder refuses is listed with the
+/// reason.
+fn probe_jpeg(data: &[u8], path: &str) -> std::io::Result<()> {
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
+    println!();
+    println!("=== JPEG STREAM ===");
+    let mut units = oc_mjpeg::split_samples(data);
+    // The images after it are other views of a still.
+    if oc_mjpeg::probe(units[0]).is_ok_and(|info| info.multi_picture) {
+        units.truncate(1);
+    }
+    let mut tables_only = 0usize;
+    let mut first: Option<oc_mjpeg::Info> = None;
+    let mut previous: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+    for (index, frame) in units.iter().enumerate() {
+        match oc_mjpeg::probe(frame) {
+            Ok(info) => {
+                let layout = jpeg_layout(&info);
+                if first.is_none() {
+                    first = Some(info);
+                } else if previous.as_deref() != Some(&layout) {
+                    notes.push(format!("frame {index}: {layout}"));
+                }
+                previous = Some(layout);
+            }
+            // A segment that states tables and no frame (T.81 B.2.5).
+            Err(oc_mjpeg::Error::Malformed("data ends before a frame header")) => tables_only += 1,
+            Err(error) => notes.push(format!("frame {index}: {error}")),
+        }
+    }
+    field("frames", &(units.len() - tables_only).to_string());
+    for unit in units.iter().filter(|unit| oc_mjpeg::probe(unit).is_ok()).take(1) {
+        jpeg_fields(unit, &oc_mjpeg::Container::default());
+    }
+    if tables_only > 0 {
+        field("table-only segments", &tables_only.to_string());
+    }
+        if let Some(info) = first {
+            field(
+                "process",
+                match info.process {
+                    oc_mjpeg::Process::Baseline => "baseline sequential DCT, Huffman coded (SOF0)",
+                    oc_mjpeg::Process::ExtendedSequential => "extended sequential DCT, Huffman coded (SOF1)",
+                },
+            );
+            field("resolution", &format!("{}x{}", info.width, info.height));
+            field("precision", &format!("{} bits", info.precision));
+            let sampling: Vec<String> = info.sampling.iter().map(|(h, v)| format!("{h}x{v}")).collect();
+            field("components", &format!("{}, sampling {}", info.sampling.len(), sampling.join(" ")));
+        if info.restart_interval == 0 {
+            field("restart interval", "none");
+        } else {
+            field("restart interval", &format!("{} MCUs", info.restart_interval));
+        }
+        if let Some(jfif) = info.jfif {
+            let units = match jfif.units {
+                0 => "aspect ratio",
+                1 => "dots per inch",
+                _ => "dots per cm",
+            };
+            field("JFIF", &format!("{}.{}, {} {}x{}", jfif.version.0, jfif.version.1, units, jfif.x_density, jfif.y_density));
+        }
+        if let Some(avi1) = info.avi1 {
+            let field_of = match avi1.field {
+                oc_mjpeg::Field::Frame => "frame",
+                oc_mjpeg::Field::Odd => "odd field",
+                oc_mjpeg::Field::Even => "even field",
+            };
+            let mut text = field_of.to_string();
+            if let Some((size, unpadded)) = avi1.field_size {
+                text.push_str(&format!(", {size} bytes ({unpadded} without padding)"));
+            }
+            field("AVI1", &text);
+        }
+        if let Some(transform) = info.adobe_transform {
+            let colour = match transform {
+                0 => "RGB",
+                1 => "YCbCr",
+                2 => "YCCK",
+                _ => "unknown",
+            };
+            field("Adobe", &format!("transform {transform} ({colour})"));
+        }
+    }
+    for note in &notes {
+        println!("  {note}");
+    }
+    Ok(())
+}
+
 /// What the magic cookie of an Apple Lossless track says.
 fn alac_fields(cookie: &[u8]) {
     match oc_alac::Config::parse(cookie) {
@@ -242,6 +363,28 @@ fn alac_fields(cookie: &[u8]) {
     }
 }
 
+fn print_fields(fields: oc_cli::flac_fields::Fields) {
+    for (label, value) in fields {
+        field(label, &value);
+    }
+}
+
+/// A FLAC file, or nothing if it is none.
+fn probe_flac(path: &str) -> std::io::Result<bool> {
+    let source = File::open(path)?;
+    let size = source.metadata()?.len();
+    let Some(fields) = oc_cli::flac_fields::of_file(Box::new(source))? else {
+        return Ok(false);
+    };
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(size), size));
+    println!();
+    println!("=== FLAC ===");
+    print_fields(fields);
+    Ok(true)
+}
+
 fn probe_caf(path: &str) -> std::io::Result<()> {
     let mut source = File::open(path)?;
     let size = source.metadata()?.len();
@@ -256,6 +399,8 @@ fn probe_caf(path: &str) -> std::io::Result<()> {
     field("codec", &fourcc(&description.format));
     if &description.format == b"alac" {
         alac_fields(&file.cookie);
+    } else if &description.format == b"flac" && !file.cookie.is_empty() {
+        print_fields(oc_cli::flac_fields::of_container(&file.cookie));
     } else {
         field(
             "audio",
@@ -331,6 +476,17 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
             return Ok(());
         }
     };
+    let mut is_flac = false;
+    for stream in &logical {
+        if let Some(fields) = oc_cli::flac_fields::of_ogg(&stream.packets) {
+            is_flac = true;
+            println!("=== FLAC STREAM ===");
+            field("logical stream serial", &format!("{:#010x}", stream.serial));
+            print_fields(fields);
+            field("packets", &stream.packets.len().to_string());
+            println!();
+        }
+    }
     // A new identification packet starts a new logical stream (a chained
     // file concatenates whole Vorbis streams).  Keep each logical stream's
     // serial so the granule position is looked up in the right page series.
@@ -344,6 +500,9 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
                 packets.push(packet);
             }
         }
+    }
+    if streams.is_empty() && is_flac {
+        return Ok(());
     }
     if streams.is_empty() {
         println!("=== VORBIS STREAM ===");
@@ -451,6 +610,16 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         }
     }
     {
+        let mut head = [0u8; 8];
+        let read = File::open(path).and_then(|mut file| file.read_exact(&mut head));
+        // FLAC frames in an MP4 file are not for this. What could be MPEG-TS has to
+        // wait, as a few sync bytes can be there by chance.
+        let mp4 = matches!(&head[4..], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip");
+        if read.is_ok() && !mp4 && probe_flac(path)? {
+            return Ok(());
+        }
+    }
+    {
         let mut head = [0u8; 8192];
         if let Ok(mut f) = File::open(path) {
             let n = f.read(&mut head).unwrap_or(0);
@@ -463,14 +632,25 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         }
     }
     // A raw MPEG audio stream (Layer I, II or III) has no container: look
-    // for a frame header before giving up on the MP4 reader.
+    // for a frame header before giving up on the MP4 reader. Neither has a
+    // JPEG still or a Motion JPEG stream of concatenated frames.
     {
         let data = std::fs::read(path)?;
         let start = oc_mp3::skip_id3v2(&data);
         // Compressed audio in an MP4 file can look like a frame header, too.
-        let mp4 = data.get(4..8) == Some(b"ftyp");
+        // A QuickTime file need not begin with `ftyp`.
+        let first_box = data.get(4..8).unwrap_or_default();
+        let boxes = [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"];
+        let mp4 = boxes.iter().any(|name| *name == first_box);
+        // An application segment of a photo can have anything in it.
+        if oc_mjpeg::is_jpeg(&data) && oc_mjpeg::starts_like_jpeg(&data) {
+            return probe_jpeg(&data, path);
+        }
         if !mp4 && oc_mp3::next_frame(&data, start).is_some() {
             return probe_mpeg_audio(path);
+        }
+        if !mp4 && oc_mjpeg::starts_like_jpeg(&data) {
+            return probe_jpeg(&data, path);
         }
     }
     let movie = oc_mp4::open(path)?;
@@ -523,6 +703,8 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             field("sample entry", &entry.codec_name());
             if let Some(cookie) = &entry.alac_cookie {
                 alac_fields(cookie);
+            } else if let Some(blocks) = &entry.flac_blocks {
+                print_fields(oc_cli::flac_fields::of_container(blocks));
             } else {
                 field("resolution", &format!("{}x{}", track.width, track.height));
             }
@@ -531,6 +713,21 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                     "btrt (bytes/s, avg)",
                     &format!("buffer {} max {} avg {}", br, mx, av),
                 );
+            }
+            if &track.handler == b"vide" {
+                let first = track.sample_table().into_iter().find(|(_, size)| *size != 0);
+                let first = first.and_then(|(at, size)| {
+                    oc_mp4::read_at(&mut File::open(path).ok()?, at, size as usize).ok()
+                });
+                if let Some(sample) = first.filter(|sample| oc_mjpeg::starts_like_jpeg(sample)) {
+                    jpeg_fields(
+                        &sample,
+                        &oc_mjpeg::Container {
+                            height: Some(entry.height.into()).filter(|&height| height != 0),
+                            second_field_on_top: entry.is_bottom_field_first(),
+                        },
+                    );
+                }
             }
             if entry.is_dts() {
                 let mut file = File::open(path)?;
@@ -947,7 +1144,7 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif|file.ogg> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif|file.ogg|file.flac|file.mjpeg> [--scan N]");
 }
 
 fn probe_avi(path: &str) -> std::io::Result<()> {
@@ -1035,6 +1232,9 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
         field("declared duration", &format!("{:.3} s", track.duration_ns() as f64 / 1e9));
         if !track.extradata.is_empty() {
             field("extradata", &format!("{} bytes", track.extradata.len()));
+            if track.codec_tag.contains("FLAC") {
+                print_fields(oc_cli::flac_fields::of_container(track.extradata));
+            }
         }
         let samples: Vec<&oc_avi::Sample<'_>> =
             movie.samples().iter().filter(|s| s.track == track.number as usize).collect();
@@ -1044,6 +1244,11 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
         let keyframes = samples.iter().filter(|s| s.keyframe).count();
         field("keyframes", &keyframes.to_string());
         if let Some(first) = samples.first() {
+            if oc_mjpeg::starts_like_jpeg(first.data) {
+                let height = Some(track.height as usize).filter(|&height| height != 0);
+                let container = oc_mjpeg::Container { height, ..Default::default() };
+                jpeg_fields(first.data, &container);
+            }
             field("first pts", &format!("{:.3} s", first.pts_ns as f64 / 1e9));
         }
         if let Some(last) = samples.last() {
@@ -1265,6 +1470,9 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
             if track.codec_id == "A_ALAC" {
                 alac_fields(&track.codec_private);
             }
+            if track.codec_id == "A_FLAC" {
+                print_fields(oc_cli::flac_fields::of_container(&track.codec_private));
+            }
         }
         let samples: Vec<&oc_mkv::Sample<'_>> = movie
             .samples()
@@ -1289,6 +1497,11 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
         let keyframes = samples.iter().filter(|s| s.keyframe).count();
         field("keyframes", &keyframes.to_string());
         if let Some(first) = samples.first() {
+            if oc_mjpeg::starts_like_jpeg(first.stored) {
+                let height = Some(track.height as usize).filter(|&height| height != 0);
+                let container = oc_mjpeg::Container { height, ..Default::default() };
+                jpeg_fields(first.stored, &container);
+            }
             field("first pts", &format!("{:.3} s", first.pts_ns as f64 / 1e9));
         }
         if track.default_duration_ns > 0 {

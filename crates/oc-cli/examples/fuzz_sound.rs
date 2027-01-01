@@ -111,7 +111,13 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
     MOST.store(before, Relaxed);
     let result = match oc_cli::sound::open(Box::new(source)) {
         Ok(None) => Err("nothing for this reader".to_string()),
-        Ok(Some(mut track)) => track.write(&path, false).map(|played| (played, track)),
+        Ok(Some(mut track)) => {
+            // Some are not played from the start.
+            if file.len() % 3 == 0 {
+                track.cut(file.len() as u64 * 7 % 20_000, None);
+            }
+            track.write(&path, false).map(|played| (played, track))
+        }
         Err(error) => Err(error),
     };
     let memory = MOST.load(Relaxed) - before;
@@ -122,10 +128,23 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
             let output = std::fs::read(&path).expect("the output");
             std::fs::remove_file(&path).expect("remove the output");
             OUTPUT.fetch_max(output.len() * 1000 / (file.len() + 10_000), Relaxed);
-            let wave = oc_wav::Index::open(&mut Cursor::new(&output)).expect("a WAVE file");
-            assert_eq!(wave.channels as usize, track.channels);
-            let frame = wave.format.bytes() * track.channels;
-            assert_eq!(wave.data.1, played.frames * frame as u64);
+            let frames = |output: &[u8]| {
+                let wave = oc_wav::Index::open(&mut Cursor::new(output)).expect("a WAVE file");
+                let frame = wave.format.bytes() * wave.channels as usize;
+                // FLAC frames can have others than the container says.
+                let same = wave.channels as usize == track.channels;
+                assert!(same || track.codec.name().starts_with("FLAC"));
+                assert_eq!(wave.data.1 % frame as u64, 0);
+                wave.data.1 / frame as u64
+            };
+            let mut all = frames(&output);
+            // Other formats have files of their own.
+            for number in 2..=played.parts {
+                let part = oc_cli::sound::part_path(&path, number);
+                all += frames(&std::fs::read(&part).expect("a part of the output"));
+                std::fs::remove_file(&part).expect("remove a part of the output");
+            }
+            assert_eq!(all, played.frames);
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             hasher.write(&output);
             outcome.pictures.push(hasher.finish());
@@ -133,6 +152,13 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
             outcome.errors.push(format!("{played:?}"));
         }
         Err(error) => {
+            // Other formats have files of their own.
+            for number in 2.. {
+                let part = oc_cli::sound::part_path(&path, number);
+                if std::fs::remove_file(part).is_err() {
+                    break;
+                }
+            }
             // There is a file if there was sound before the error, and it is whole.
             if let Ok(output) = std::fs::read(&path) {
                 std::fs::remove_file(&path).expect("remove the output");

@@ -1,46 +1,13 @@
 //! Ogg framing (RFC 3533): pages carrying segments of a logical packet
 //! stream.  Packet reassembly handles packets spanning pages (a segment
 //! length of 255 continues the packet), chained streams (a new BOS page
-//! after EOS), and rejects multiplexed streams by name.
+//! after EOS), and rejects multiplexed streams by name.  The pages themselves
+//! are read by `oc-ogg`; here a file with any damage is an error.
 
 use crate::Error;
+use oc_ogg::PageError;
 
-#[derive(Clone, Debug)]
-pub struct Page<'a> {
-    pub continued: bool,
-    pub bos: bool,
-    pub eos: bool,
-    /// Granule position as stored (i64); -1 means no packet completed.
-    pub granulepos: i64,
-    pub serial: u32,
-    pub sequence: u32,
-    pub segments: &'a [u8],
-    pub data: &'a [u8],
-}
-
-pub fn is_ogg(data: &[u8]) -> bool {
-    data.len() >= 4 && &data[0..4] == b"OggS"
-}
-
-/// The Ogg page CRC-32 (RFC 3533 section 6): polynomial `0x04C11DB7`
-/// reflected as the standard table-less bitwise MSB-first computation,
-/// initial value 0, unreflected, computed with the checksum field itself
-/// zeroed.  Stored little-endian at offset 22.
-pub fn page_crc(page: &[u8]) -> u32 {
-    let mut crc: u32 = 0;
-    for (index, &byte) in page.iter().enumerate() {
-        let byte = if (22..26).contains(&index) { 0 } else { byte };
-        crc ^= (byte as u32) << 24;
-        for _ in 0..8 {
-            if crc & 0x8000_0000 != 0 {
-                crc = (crc << 1) ^ 0x04C1_1DB7;
-            } else {
-                crc <<= 1;
-            }
-        }
-    }
-    crc
-}
+pub use oc_ogg::{is_ogg, Page};
 
 /// Parse all complete pages in `data`.  Trailing bytes that cannot form a
 /// page are an error: silently dropping them would hide a truncated file.
@@ -51,71 +18,36 @@ pub fn parse_pages(data: &[u8]) -> Result<Vec<Page<'_>>, Error> {
     let mut pages: Vec<Page<'_>> = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
-        if pos + 27 > data.len() {
-            return Err(Error::Malformed("truncated Ogg page header"));
-        }
-        let page = &data[pos..];
-        if &page[0..4] != b"OggS" {
-            return Err(Error::Malformed("Ogg capture pattern not found"));
-        }
-        if page[4] != 0 {
-            return Err(Error::Malformed("unsupported Ogg page version"));
-        }
-        let flags = page[5];
-        let granulepos = i64::from_le_bytes(page[6..14].try_into().unwrap());
-        let serial = u32::from_le_bytes(page[14..18].try_into().unwrap());
-        let sequence = u32::from_le_bytes(page[18..22].try_into().unwrap());
-        let stored_crc = u32::from_le_bytes(page[22..26].try_into().unwrap());
-        let nseg = page[26] as usize;
-        if pos + 27 + nseg > data.len() {
-            return Err(Error::Malformed("truncated Ogg segment table"));
-        }
-        let segments = &data[pos + 27..pos + 27 + nseg];
-        let data_len: usize = segments.iter().map(|&s| s as usize).sum();
-        let start = pos + 27 + nseg;
-        let end = start + data_len;
-        if end > data.len() {
-            return Err(Error::Malformed("Ogg page runs past the end of the file"));
-        }
-        if page_crc(&page[..end - pos]) != stored_crc {
-            return Err(Error::Malformed("Ogg page CRC mismatch"));
-        }
-        let continued = flags & 0x01 != 0;
-        let bos = flags & 0x02 != 0;
-        let eos = flags & 0x04 != 0;
+        let (page, size) = Page::parse(&data[pos..]).map_err(|error| match error {
+            PageError::NoCapturePattern => Error::Malformed("Ogg capture pattern not found"),
+            PageError::Version(_) => Error::Malformed("unsupported Ogg page version"),
+            PageError::Checksum => Error::Malformed("Ogg page CRC mismatch"),
+            PageError::Needs(_) => Error::Malformed("truncated Ogg page"),
+        })?;
         // RFC 3533 section 6: a page is marked continued exactly when the
         // previous page of the same logical stream ended in a segment of
         // length 255 (an incomplete packet).  A new stream (BOS), or the
         // first page of a serial, cannot be a continuation.
         if let Some(prev) = pages.last() {
-            if prev.serial == serial {
+            if prev.serial == page.serial {
                 let open = prev.segments.last() == Some(&255);
-                if continued != open || (continued && bos) {
+                if page.continued != open || (page.continued && page.bos) {
                     return Err(Error::Malformed(
                         "Ogg continued flag disagrees with the previous page",
                     ));
                 }
-            } else if continued {
+            } else if page.continued {
                 return Err(Error::Malformed(
                     "Ogg continued page does not follow an incomplete packet",
                 ));
             }
-        } else if continued {
+        } else if page.continued {
             return Err(Error::Malformed(
                 "Ogg continued page does not follow an incomplete packet",
             ));
         }
-        pages.push(Page {
-            continued,
-            bos,
-            eos,
-            granulepos,
-            serial,
-            sequence,
-            segments,
-            data: &data[start..end],
-        });
-        pos = end;
+        pages.push(page);
+        pos += size;
     }
     Ok(pages)
 }
@@ -196,20 +128,17 @@ mod tests {
     use super::*;
 
     fn page(serial: u32, seq: u32, flags: u8, granule: i64, segments: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut p = Vec::new();
-        p.extend_from_slice(b"OggS");
-        p.push(0);
-        p.push(flags);
-        p.extend_from_slice(&granule.to_le_bytes());
-        p.extend_from_slice(&serial.to_le_bytes());
-        p.extend_from_slice(&seq.to_le_bytes());
-        p.extend_from_slice(&[0, 0, 0, 0]);
-        p.push(segments.len() as u8);
-        p.extend_from_slice(segments);
-        p.extend_from_slice(data);
-        let crc = page_crc(&p);
-        p[22..26].copy_from_slice(&crc.to_le_bytes());
-        p
+        let page = Page {
+            continued: flags & 1 != 0,
+            bos: flags & 2 != 0,
+            eos: flags & 4 != 0,
+            granulepos: granule,
+            serial,
+            sequence: seq,
+            segments,
+            data,
+        };
+        page.to_bytes()
     }
 
     #[test]
@@ -222,7 +151,6 @@ mod tests {
             u32::from_le_bytes(p[22..26].try_into().unwrap()),
             0x651c_7a5c
         );
-        assert_eq!(page_crc(&p), 0x651c_7a5c);
     }
 
     #[test]

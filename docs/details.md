@@ -54,8 +54,10 @@ These rules are non-negotiable for all current and future codecs.
 | DTS decoder (`oc-dts`) | Core, DTS-ES, XXCH, 96/24 and DTS-HD High Resolution to `f32`, within 4 steps of 24 bits of the reference output on the public samples. DTS-HD Master Audio to integers: 0 differing samples on all public streams, at 48, 96 and 192 kHz. DTS:X decodes as its channel bed. DTS Express is rejected by name. From raw streams, `.dtshd`, WAVE, Matroska, MP4, MPEG-TS and M2TS. Some constants are measured because the standard does not print them; see [DTS and DTS-HD](dts.md) |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams and chained streams with different parameters are rejected by name. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
+| MJPEG / JPEG decoder (`oc-mjpeg`) | Working: dependency-free ITU-T T.81 baseline (SOF0) and extended sequential (SOF1) DCT with Huffman coding at 8 bits: every sampling factor 1 to 4 for one to three components (4:2:0, 4:2:2, 4:4:4, 4:4:0, 4:1:1 and the rest), interleaved and non-interleaved scans, restart markers (D.2), tables stated once per stream or, as in AVI files, not at all (T.81 K.3), JFIF/AVI1/Adobe segments; the two fields of an interlaced sample woven into one picture; damaged frames as far as they can be decoded, with resynchronisation at restart markers (D.2); planar output in the coded sampling with no upsampling. The inverse DCT is the rounded sum of A.3.3 with exact ties (see the design notes), so no sample is further than one from FFmpeg or libjpeg-turbo on 4:2:0, 4:2:2, 4:4:4, even and odd sizes, Annex K and optimal Huffman tables, q2 to q31 (`tests/mjpeg.ps1`), and `examples/mjpeg_exact` proves every sample is the written sum. Wired into `oc-codecs` (`mjpeg` feature, Media Foundation and DirectShow forward it), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI `MJPG`, Matroska `V_MJPEG`, MP4/MOV `jpeg`, `mjpa` or `mp4v` with object type 0x6C) and `ocprobe`. Progressive, lossless, differential and arithmetic processes, 12-bit samples, four-component and RGB frames, DNL height and JPEG-LS are rejected by name |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | Apple Lossless decoder (`oc-alac`) | Working: 16, 20, 24 and 32 bits, 1 to 8 channels, up to 4096 samples in a packet, every header that CoreAudio plays, to exact integers. Equal to the PCM that went into the encoders of CoreAudio and FFmpeg, and to CoreAudio's decoder; NEON and AVX2 for predictors of up to 8 coefficients. From MP4, QuickTime, Matroska and CAF files. See [Apple Lossless](#apple-lossless) |
+| FLAC decoder (`oc-flac`) | Working: everything in RFC 9639: 4 to 32 bits, 1 to 8 channels, blocks of any size, all subframes, stereo modes and residual codings, all metadata blocks, both checksums and the MD5 of the samples; and what older files have: sample numbers without the bit that says so, predictors that shift to the left, Ogg without a mapping. Resynchronisation after damage, seeking with a seek table or by search; NEON and AVX2. From FLAC files and Ogg, MP4, Matroska, CAF, WAVE and AVI. See [FLAC](#flac) |
 | CAF reader (`oc-caf`) | Working: `desc`, `kuki`, `chan` (every layout tag of Core Audio, bitmaps and descriptions), `pakt` (with priming and remainder frames) and `data`, also of unknown size or cut off; other chunks are skipped. `ocaudio` decodes Apple Lossless and PCM from it |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer, and integer PCM of 1 to 32 bits without a detour through floats |
 | HEIF/HEIC still images and sequences (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. `uncC` block packing and Brotli/zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, compact `mini` (Annex O, incl. HDR metadata and gain-map signalling), `msf1` image sequences, ICC matrix/TRC colour management, `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM/raw, built on `oc-hevc`/`oc-av1`; no external codec libraries |
@@ -247,7 +249,9 @@ crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
 crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
 crates/oc-alac   Apple Lossless decoder: cookie, adaptive Rice code, predictor
 crates/oc-caf    Core Audio Format reader
+crates/oc-flac   FLAC decoder: frames, metadata, resynchronisation and seeking
 crates/oc-vorbis Vorbis I decoder: Ogg framing, codebooks, floor 1, residue, MDCT
+crates/oc-mjpeg  Motion JPEG decoder: T.81 baseline and extended sequential, 8-bit
 crates/oc-wav    RIFF/WAVE reader and PCM writer
 crates/oc-heif   HEIF/HEIC still-image reader (hvc1/grid) with PNG/PPM output
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
@@ -257,8 +261,9 @@ crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-fuzz   what the fuzz examples of the codecs share
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
-                 ocaudio (AAC/MP3/Vorbis/ALAC/DTS/MP4/MKV/AVI/TS/WAV to WAV/raw),
-                 ocheic (HEIC to PNG/PPM), ocmp3decode, ocvorbisdecode (Ogg Vorbis)
+                 ocaudio (AAC/MP3/Vorbis/ALAC/DTS/FLAC/MP4/MKV/AVI/TS/WAV to WAV/raw),
+                 ocheic (HEIC to PNG/PPM), ocmp3decode, ocvorbisdecode (Ogg Vorbis),
+                 ocmjpegdecode (JPEG stills, MJPEG streams, AVI/MKV/MP4)
 tests/           regression suite and clip generators (PowerShell)
 install.ps1 per-user install; registers every codec the registry reports
 uninstall.ps1    removes every registry key and file the install created
@@ -617,6 +622,8 @@ ocaudio input.m4a output.f32 --raw    # MP4 audio, our own demuxer
 ocaudio input.ogg output.f32 --raw    # Ogg/Vorbis (or Matroska A_VORBIS)
 ocaudio input.wav output.wav          # container/transcode check
 ocaudio lossless.m4a output.wav       # ALAC: WAVE of the same bit depth, every sample exact
+ocaudio input.flac output.wav         # FLAC, the same; says whether the MD5 of the file is right
+ocaudio input.flac output.wav --start 90 --length 2.5   # a part, in seconds
 ocvorbisdecode input.ogg output.f32 --raw   # Ogg/Vorbis only, raw f32
 ocheic  input.heic output.png         # PNG (default), or .ppm / .rgb
 ```
@@ -664,6 +671,87 @@ diff ≤ 3.6e-7), plus `ocvorbisdecode` WAVE output (16-bit PCM and
 channels, 960-frame AAC and the Main/LTP/SSR object types by name rather than
 decoding them incorrectly. Output channel order follows the WAVE mask
 (`FL, FR, FC, LFE, BL, BR, ...`) for the standard 1.0–7.1 layouts.
+
+### FLAC
+
+`oc-flac` is written from RFC 9639. Everything that it describes is decoded, and the samples
+are those that went into the encoder. What the RFC forbids or reserves (subframe types,
+residual codings, block size 0, sample rate 15 and the like) is an error that names it. Two
+things are decoded although they are forbidden, as there is no doubt what they mean: blocks
+of 65536 samples, and predictors with a negative shift, which files from before 2007 can
+have (B.4). FFmpeg and CoreAudio refuse both.
+
+`Decoder` takes one frame. `Reader` takes a file: a FLAC file, with ID3v2 tags before it or
+not, or a stream that somebody joined in the middle. A frame does not say how long it is, so
+the next one is found by decoding it. After damage the reader looks for the next frame
+whose header and both checksums are right, and the numbers in the frames say how many
+samples were lost. It passes over the bytes once, and gives up if a file makes it work more than
+in proportion to its size. If the metadata is damaged or its lengths are wrong, the sound is still
+found. Files one after the other are played one after the other. `Reader::seek` uses
+the seek table if what it says is right, searches by halves otherwise, and reads
+from the start if the numbers in the frames do not go up.
+
+`ocaudio` puts silence where frames are missing, as long as that stays in proportion to
+the good ones, and then says so and ends with exit code 3. It does so as well if the samples do not have the
+MD5 sum of the file. A track that was cut out of a file has the sum of the
+whole, so that is compared only if all samples are there. `--start` and `--length` take a
+part of any file that is read packet by packet. For FLAC it goes straight there.
+
+A FLAC stream can change its channels, rate and depth, which a WAVE file cannot. The sound
+then goes on in `output.part2.wav` and so on, each with exactly the samples of the
+stream. These files never replace one that is there.
+
+| Container | How FLAC is in it |
+|---|---|
+| Ogg | The mapping of RFC 9639, 10.1, also chained and among other streams. Files from before it have a FLAC file cut into packets; no text describes these, so three ways to cut it were tried, and FFmpeg reads them alike |
+| Matroska | `A_FLAC` (10.2), with other formats in later segments, or in later documents of an EBML stream |
+| MP4 | `fLaC` entries with a `dfLa` box, after "Encapsulation of FLAC in ISO Base Media File Format", also fragmented and with several entries |
+| CAF | `flac`, with a `dfLa` box as the cookie (`afconvert`), or without any (FFmpeg) |
+| WAVE, AVI | Format 0xF1AC with STREAMINFO behind it, also in `WAVE_FORMAT_EXTENSIBLE`. There is no text about it, so this is what FFmpeg writes |
+
+Checked against the PCM that went in, FFmpeg 9.1, CoreAudio and the MD5 sums in the files:
+
+* The 86 official test files (`flac-test-files` of the IETF working group). All 64 of the
+  subset, all 11 uncommon and all 11 faulty ones decode, and where there is an MD5 sum, it is
+  right. FFmpeg gives the same for all of the subset; it refuses seven of the faulty
+  ones, all or in part, and resamples or stops at streams that change their format, which
+  were compared part by part. CoreAudio gives the same for the ones it opens, but ends one
+  where STREAMINFO wrongly says.
+* PCM of 16 kinds and 3 depths through FFmpeg's encoder with 16 settings and
+  into 7 containers, and through `afconvert` into 3: 1340 files give back the
+  PCM. `afconvert` writes files without sound for less than one block. One file of FFmpeg's
+  experimental encoder for 32 bits is wrong: its samples do not have its own MD5 sum, in
+  either decoder.
+* Frames with any syntax, written by `tests/support` (`tests/crafted.rs`): every depth from 4
+  to 32 with every stereo mode, order, coding and escape, up to the ends of the range. The
+  vector code and the scalar one agree, every frame that is cut asks for more, and no changed
+  bit goes unnoticed.
+
+One thread on an Apple M2, CPU seconds, lowest of 7 interleaved runs, of 165 s of music at 16
+bits and 44.1 kHz, and 41 s at 24 bits and 96 kHz. FFmpeg 9.1 ran with `-threads 1 -f null`,
+CoreAudio through `ExtAudioFile`:
+
+| | `oc-flac` | CoreAudio | FFmpeg | `ocaudio` | `afconvert` | `ffmpeg` |
+|---|---|---|---|---|---|---|
+| 16 bit, Apple's encoder | 0.053 | 0.150 | 0.19 | 0.12 | 0.19 | 0.21 |
+| 16 bit, FFmpeg's | 0.053 | 0.145 | 0.19 | 0.11 | 0.17 | 0.21 |
+| 16 bit, FFmpeg's at level 12 | 0.072 | 0.266 | 0.26 | 0.13 | 0.30 | 0.29 |
+| 24 bit, Apple's encoder | 0.033 | 0.130 | 0.11 | 0.08 | 0.15 | 0.13 |
+| 24 bit, FFmpeg's | 0.033 | 0.129 | 0.11 | 0.08 | 0.15 | 0.12 |
+| 24 bit, FFmpeg's at level 12 | 0.046 | 0.221 | 0.16 | 0.09 | 0.24 | 0.17 |
+
+The first column is the decoder alone with both checksums of the frames, without reading the
+file and without MD5; CoreAudio's reads the file, and FFmpeg's is the whole program with its
+start of about 0.03 s. The last three are programs that write a WAVE file. `ocaudio` also
+computes the MD5 sum, which takes about as long as all the rest. It needs 2.4 MB of memory,
+`afconvert` 10 MB and `ffmpeg` 18 MB. The AVX2 code ran only
+under Rosetta: its output is right, its speed on a real CPU is not known.
+
+The code of a residual and the prediction of a sample both wait for the one before, but not for
+each other. So the decoder reads 24 residuals, restores these samples and goes on, and a CPU
+that looks ahead does both at once. The predictor computes what older samples add for four
+new ones together, in 32 bits if the sizes prove that this is enough, and leaves only
+the products with the last samples to scalar code.
 
 ### Apple Lossless
 
@@ -815,6 +903,11 @@ fragmented MP4, QuickTime, Matroska and CAF, and on a Mac at 16 to 32 bits with
 damaged or cut in half have to give the samples that are left, and exit code 3. The unit
 tests of `oc-alac` need no other tool.
 
+`tests\flac.ps1` does the same for FLAC, in seven containers and with the settings of FFmpeg's
+encoder that change the syntax, and takes parts of files. It decodes the official test files
+if they are in `.tools/flac-test-files`. `cargo run --release -p oc-flac --example fuzz_flac`
+damages FLAC files with right checksums, decodes them and seeks in them.
+
 `cargo run --release -p oc-cli --example fuzz_sound -- [seconds] [seed] [file...]` damages
 files of any kind that `ocaudio` reads packet by packet, and checks the length of the
 output and that neither it nor the memory is out of proportion to the file.
@@ -843,7 +936,8 @@ AV1, AAC, MP3, PCM and a HEVC+MP3 two-track file) and checks that the CLIs
 demux them through `oc-avi`: video is byte-identical to FFmpeg's decode,
 PCM audio is bit-identical and AAC/MP3 audio matches sample-for-sample to
 f32 rounding without a lag search. It also checks `ocprobe` and named
-rejections for MJPEG and AC-3 codecs, OpenDML `AVIX` segments, RF64 and
+rejections for MJPEG and AC-3 codecs in `ocdecode` (MJPEG decodes through
+`ocmjpegdecode`, see `tests\mjpeg.ps1`), OpenDML `AVIX` segments, RF64 and
 truncated files. `tests\avc_conformance.ps1` runs the ITU-T H.264.1
 conformance bitstreams, as mirrored at
 https://fate-suite.ffmpeg.org/h264-conformance/ and downloaded to
@@ -871,6 +965,28 @@ The integration tests drive the real COM objects:
 with a direct decode, and `crates/oc-mft/tests/source_reader.rs` registers
 the transform locally with `MFTRegisterLocal` and proves the Media Foundation
 source reader demuxes and decodes a real MP4 through it.
+
+`tests\mjpeg.ps1` has FFmpeg's MJPEG encoder code streams (4:2:0, 4:2:2 and
+4:4:4 at even and odd sizes, optimal and Annex K Huffman tables, q2 to q31,
+720p) and compares `ocmjpegdecode` with FFmpeg's decode of them: every
+sample within one, never more (why not sample for sample: the design notes).
+The same stream muxed into AVI, Matroska, MP4 and MOV must decode to the
+bytes the raw stream gives, one and four threads must agree, `ocprobe` must
+list the stream, every refused feature must be refused by name through the
+tool, and `examples/mjpeg_exact` must find no sample off the written sum on
+83 frames. With Pillow installed, libjpeg-turbo codes and decodes a few
+frames as a second oracle (`tests/mjpeg_pil.py`): odd 4:2:0, greyscale, and
+a progressive frame. The frames `examples/mjpeg_gen` writes (greyscale,
+4:4:0, 4:1:1, restart markers with and without them, three scans, shared
+tables, AVI1, Adobe, one per refused feature) are committed under
+`crates/oc-mjpeg/tests` with golden and FFmpeg outputs, and `cargo test -p
+oc-mjpeg` holds the decoder to them and to a test encoder of its own.
+`tests/streams.rs` there covers what a still does not have: samples of two
+fields, tables that later frames use, lost and repeated restart intervals,
+and thousands of mutated frames. Public capture files were compared by hand
+with FFmpeg (QuickTime Motion JPEG A, xawtv, lavrec, Pegasus, cameras): no
+sample is off by more than one, but for the order of fields in AVI files,
+below.
 
 ## Design notes
 
@@ -1076,7 +1192,64 @@ the buffer fills drops references a later B picture still needs. The decoder
 marks a picture unused exactly when the current RPS stops naming it (C.5.3),
 and keeps RPS entries that only later pictures use.
 
+**MJPEG: the inverse DCT is the specification's sum, rounded.** T.81
+A.3.3 fixes the inverse DCT as a real-valued sum and nothing about a
+finite-precision realisation of it or a rule for ties, so no two JPEG
+decoders are bit-exact. Measured over about a million samples of
+FFmpeg-coded stills: ours against FFmpeg's `simple` IDCT (its default)
+0.96% of samples differ, against `xvid` 0.75%, against `int` 0.91%, against
+libjpeg-turbo 0.92%; FFmpeg's `simple` against its own `int` about 2%. Every
+difference is exactly one. oc-mjpeg evaluates the sum in double precision
+(separable, sixteen products per sample instead of sixty-four, error below
+2^-42 of the largest coefficient), rounds to nearest with halves up, and
+decides a sample that lies that close to a half exactly: 64 times the sum
+is a polynomial with integer coefficients in 2 cos(pi/16), so its being
+rational, and its side of the half otherwise, is settled in integer and
+double-double arithmetic. A block with only the four rational coefficients
+is done in integers throughout. FFmpeg's `simple` rounds an exact tie down
+where this rounds up (libjpeg-turbo rounds up too), which is a convention,
+not an error; the other differences are its integer approximation of the
+sum. The gate for this codec is therefore max |difference| <= 1 against
+every oracle plus `mjpeg_exact` at zero mismatches; a layout or entropy
+error would not pass it. Speed, 1080p x 100 frames coded by FFmpeg at q3,
+paired runs, minimum wall time of 5, Windows: 1 thread 0.65 s vs FFmpeg
+1.13 s; 4 threads 0.21 s vs 1.02 s; 8 threads 0.15 s vs 1.08 s (FFmpeg's
+MJPEG decoder does not spread one frame over threads). About 92% of the
+blocks of that stream carry a DC coefficient alone. On an Apple M2 FFmpeg
+9.1 is faster with one thread: 0.40 s vs 0.21 s for that stream, 0.54 s vs
+0.20 s for 60 frames with fine noise everywhere, and 0.56 s vs 0.18 s for 60
+of a photo (minimum wall time of 7, interleaved). Eight threads take 0.09 s,
+0.11 s and 0.12 s, and FFmpeg the same as with one. This decoder has no vector
+code yet.
+
+**MJPEG: which field has the first line.** The OpenDML AVI extensions
+(chapter 7) number the two images of an interlaced chunk 1 and 2, and their
+table of a 525-line signal starts the first field at line 20 and the second
+at 283, half a line lower. So the image with polarity 1 has the lines 0, 2
+and so on. FFmpeg ignores the polarity, and puts the first image on the
+lines 1, 3 and so on if the format block of the AVI file ends after 40
+bytes. In five public files, how well neighbouring lines fit says which is
+right: three have a longer block, and there both agree; one has the short
+block and the order of the specification (lavrec); one has the short block
+and the other order (`mjpeg_field_order.avi` of FATE). Nothing in the file
+tells these two apart, so the specification decides, and
+`ocmjpegdecode --swap-fields` is for the rest. QuickTime files say it in
+their `fiel` box, which is used.
+
 ## Known gaps
+**MJPEG decodes baseline and extended sequential only, and to 8 bits.**
+Progressive JPEG, lossless and differential processes, arithmetic coding,
+12-bit samples, four-component (CMYK/YCCK) and RGB frames, a height that
+only a DNL marker gives and JPEG-LS are refused by name. Sampling the frame
+layout of `oc-media` cannot name (4:1:1, 4x4, a component finer than the
+MCU grid) and two-component frames are decoded by `oc-mjpeg` and refused at
+the registry's frame. Motion JPEG B of QuickTime (`mjpb`), which has no
+markers, is not read. Whether an AVI file has the lower field first is not
+known from the file (design notes). The samples are the rounded sum of
+the specification, within one of every other decoder's; see the design
+notes for why bit-exactness with an oracle is not available here.
+
+
 
 **H.264 may still be slower than FFmpeg on x86_64 with AVX2.** With kernels
 for SSE2 only it was: on one 1080p clip of 60 frames, on Windows, FFmpeg took
@@ -1170,7 +1343,8 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   supported; RF64, OpenDML `AVIX` segments and `indx`/`ix##` extended
   indexes are rejected by name. Video CLIs decode HEVC, AVC, VP8, VP9 and
   AV1 tracks and `ocaudio` decodes AAC, MP3/MPEG audio and PCM/float; other
-  codecs (for example MJPEG video or AC-3 audio) are rejected by name, and
+  codecs (for example AC-3 audio) are rejected by name, MJPEG video is
+  decoded by `ocmjpegdecode`, and
   uncompressed AVI video is parsed but not decoded by the CLIs. Without an
   `idx1` entry a sample is reported as a keyframe because AVI carries no
   other per-chunk keyframe signal

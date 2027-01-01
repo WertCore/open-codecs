@@ -1,13 +1,17 @@
 //! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw, MP4,
 //! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), Apple Lossless (MP4,
 //! QuickTime, Matroska or CAF), DTS (raw, `.dtshd`, WAVE, MP4, Matroska or
-//! MPEG-TS), PCM AVI or CAF, or WAVE file to WAVE or float PCM.
+//! MPEG-TS), FLAC (raw, Ogg, MP4, Matroska, CAF, WAVE or AVI), PCM AVI or CAF, or
+//! WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default, except that
-//! Apple Lossless, DTS-HD Master Audio and integers in CAF files keep their bit
+//! FLAC, Apple Lossless, DTS-HD Master Audio and integers in CAF files keep their bit
 //! depth and every sample its exact value.  With `--raw` the interleaved `f32` samples are written
 //! little-endian instead, which is what the regression suite compares against
 //! FFmpeg.
+//!
+//! `--start` and `--length` take a part of the sound.  Where the format changes, as it
+//! can in FLAC, the sound goes on in another file, `name.part2.wav`.
 //!
 //! A damaged packet becomes silence of its length, and of a file that was cut off
 //! the whole packets are decoded.  Both are reported, and then the exit code is 3.
@@ -22,11 +26,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use oc_aac::{AdtsReader, Decoder};
 use oc_cli::output::check_paths;
-use oc_cli::sound::{Codec, Track};
+use oc_cli::sound::{part_path, Codec, Track};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.dts|input.wav> <output.wav|output.f32> [--raw] [--core]");
+    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.dts|input.wav> <output.wav|output.f32> [--raw] [--core] [--start <seconds>] [--length <seconds>]");
     ExitCode::from(2)
 }
 
@@ -37,16 +41,34 @@ fn main() -> ExitCode {
     }
     let mut raw = false;
     let mut dts = oc_dts::Options::default();
-    for arg in &args[2..] {
+    let mut part = Part::default();
+    let mut options = args[2..].iter();
+    while let Some(arg) = options.next() {
+        let seconds = |value: Option<&String>| {
+            let value = value?.parse::<f64>().ok()?;
+            (value >= 0.0 && value.is_finite()).then_some(value)
+        };
         match arg.as_str() {
             "--raw" => raw = true,
             "--core" => dts.core_only = true,
+            "--start" => match seconds(options.next()) {
+                Some(start) => part.start = start,
+                None => return usage(),
+            },
+            "--length" => match seconds(options.next()) {
+                Some(length) => part.length = Some(length),
+                None => return usage(),
+            },
             _ => return usage(),
         }
     }
 
-    match convert(&args[0], &args[1], raw, dts) {
+    match convert(&args[0], &args[1], raw, dts, &part) {
         Ok(Some(code)) => return code,
+        Ok(None) if !part.is_all() => {
+            eprintln!("{}: --start and --length are not for this kind of file", args[0]);
+            return ExitCode::FAILURE;
+        }
         Ok(None) => {}
         Err(error) => {
             eprintln!("{}: {error}", args[0]);
@@ -120,6 +142,19 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// What to convert of a file, in seconds.
+#[derive(Default)]
+struct Part {
+    start: f64,
+    length: Option<f64>,
+}
+
+impl Part {
+    fn is_all(&self) -> bool {
+        self.start == 0.0 && self.length.is_none()
+    }
+}
+
 const LEFT_OUT: &str = "a part of the file is damaged or missing and was left out";
 
 /// Whether the container of MP3 is not all there.
@@ -140,10 +175,16 @@ fn convert(
     output: &str,
     raw: bool,
     dts: oc_dts::Options,
+    part: &Part,
 ) -> Result<Option<ExitCode>, String> {
     check_paths(input, output)?;
     let file = fs::File::open(input).map_err(|error| error.to_string())?;
-    let track = oc_cli::sound::open_with(Box::new(file), dts)?;
+    let mut track = oc_cli::sound::open_with(Box::new(file), dts)?;
+    if let (Some(track), false) = (&mut track, part.is_all()) {
+        let samples = |seconds: f64| (seconds * f64::from(track.sample_rate)).round() as u64;
+        let (start, length) = (samples(part.start), part.length.map(samples));
+        track.cut(start, length);
+    }
     track.map(|track| write(track, input, output, raw)).transpose()
 }
 
@@ -181,7 +222,7 @@ fn write(mut track: Track, input: &str, output: &str, raw: bool) -> Result<ExitC
     }
     if let Some(error) = &played.first_error {
         match played.damaged {
-            0 => eprintln!("{input}: decoding ended at {error}"),
+            0 => eprintln!("{input}: what could not be decoded is {error}"),
             n => eprintln!("{input}: {n} damaged packet(s) became silence, the first is {error}"),
         }
     }
@@ -191,6 +232,19 @@ fn write(mut track: Track, input: &str, output: &str, raw: bool) -> Result<ExitC
     }
     if played.left_out {
         eprintln!("{input}: {LEFT_OUT}");
+    }
+    if played.parts > 1 {
+        let last = part_path(Path::new(output), played.parts);
+        eprintln!(
+            "{input}: the format changes, so there are {} files, up to {}",
+            played.parts,
+            last.display()
+        );
+    }
+    match played.checksum {
+        Some(true) => eprintln!("{input}: the samples have the MD5 sum that the file says"),
+        Some(false) => eprintln!("{input}: the samples do not have the MD5 sum that the file says"),
+        None => {}
     }
     Ok(match played.is_whole() {
         true => ExitCode::SUCCESS,

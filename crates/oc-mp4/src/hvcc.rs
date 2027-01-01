@@ -185,10 +185,16 @@ pub struct SampleEntry {
     pub av1_c: Option<Vec<u8>>,
     /// The magic cookie of an `alac` entry, without the version of its box.
     pub alac_cookie: Option<Vec<u8>>,
+    /// The metadata blocks in the `dfLa` box of a `fLaC` entry, without the version
+    /// of the box.
+    pub flac_blocks: Option<Vec<u8>>,
     /// Raw `vpcC` configuration record payload of a `vp09` entry.
     pub vp9_c: Option<Vec<u8>>,
     pub colr: Option<Colr>,
     pub pasp: Option<(u32, u32)>,
+    /// The two bytes of a `fiel` box of a QuickTime file: how many fields a
+    /// picture has, and a number for their order.
+    pub fields: Option<(u8, u8)>,
     pub btrt: Option<(u32, u32, u32)>,
     pub compressor: String,
     /// Audio sample rate, as a 16.16 fixed point value from an `mp4a` entry.
@@ -303,8 +309,11 @@ impl SampleEntry {
                 b"avcC" => entry.avc_c = Some(payload.to_vec()),
                 b"av1C" => entry.av1_c = Some(payload.to_vec()),
                 b"vpcC" => entry.vp9_c = Some(payload.to_vec()),
+                // An `mp4v` entry says what it holds in here.
+                b"esds" => entry.esds = Some(payload.to_vec()),
                 // An ICC profile may come first.
                 b"colr" => entry.colr = Colr::parse(payload).or(entry.colr),
+                b"fiel" => entry.fields = payload.get(..2).map(|fields| (fields[0], fields[1])),
                 b"pasp" => {
                     if payload.len() >= 8 {
                         let mut pb = Buf::new(payload);
@@ -386,13 +395,22 @@ impl SampleEntry {
             }
         }
         if fourcc == *b"alac" {
-            entry.alac_cookie = alac_cookie(data);
+            entry.alac_cookie = full_box(data, "alac");
+        }
+        if fourcc == *b"fLaC" {
+            entry.flac_blocks = full_box(data, "dfLa");
         }
         Ok(entry)
     }
 
     pub fn codec_name(&self) -> String {
         fourcc(&self.fourcc)
+    }
+
+    /// Whether the field that is stored first has the second line of the
+    /// picture, and not the first one.
+    pub fn is_bottom_field_first(&self) -> bool {
+        matches!(self.fields, Some((2, 6 | 14)))
     }
 
     /// True when this entry describes MPEG audio.
@@ -439,19 +457,37 @@ impl SampleEntry {
     /// The `objectTypeIndication` of the `DecoderConfigDescriptor` in
     /// `esds` (0x40 = MPEG-4 audio/AAC, 0x69/0x6b = MPEG-1/2 audio/MP3).
     pub fn object_type_indication(&self) -> Option<u8> {
-        descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x04)
-            .and_then(|payload| payload.first().copied())
+        self.mpeg4_config().map(|(object_type, _)| object_type)
+    }
+
+    /// The `objectTypeIndication` of the `DecoderConfigDescriptor` in
+    /// `esds` (ISO/IEC 14496-1, Table 9) and the `DecSpecificInfo` under
+    /// it, which may be empty. The `mp4v` entry name says MPEG-4 Visual
+    /// only: what the track holds is this indication, `0x20` for MPEG-4
+    /// Visual, `0x6C` for MPEG-JPEG, and so on.
+    pub fn mpeg4_config(&self) -> Option<(u8, &[u8])> {
+        let descriptors = self.esds.as_deref()?.get(4..)?;
+        let config = descriptor_payload(descriptors, 0x04)?;
+        let object_type = *config.first()?;
+        // objectTypeIndication (1), streamType (1), bufferSizeDB (3),
+        // maxBitrate (4), avgBitrate (4) come before the nested descriptors.
+        let info = config
+            .get(13..)
+            .and_then(|nested| descriptor_payload(nested, 0x05))
+            .unwrap_or(&[]);
+        Some((object_type, info))
     }
 }
 
-/// The configuration in an Apple Lossless entry. QuickTime writes entries of
-/// version 1 and 2, which have more fields before the children, and puts the
-/// configuration in a `wave` atom. An ISO file can say version 1 without having
-/// the fields, so look for the children in both places.
+/// The contents of the box `name` in an Apple Lossless or FLAC entry, without its
+/// version. QuickTime writes entries of version 1 and 2, which have more fields
+/// before the children, and puts the configuration in a `wave` atom. An ISO file
+/// can say version 1 without having the fields, so look for the children in both
+/// places.
 ///
 /// The entry's own rate and sample size are not to be relied on: the rate has
 /// 16 bits, and encoders write 16 for every sample size.
-fn alac_cookie(data: &[u8]) -> Option<Vec<u8>> {
+fn full_box(data: &[u8], name: &str) -> Option<Vec<u8>> {
     let version = data.get(12..14)?;
     let extra = match version {
         [0, 1] => 16,
@@ -460,7 +496,7 @@ fn alac_cookie(data: &[u8]) -> Option<Vec<u8>> {
     };
     let config = |children: &[u8]| {
         // Behind the version and flags of a full box.
-        let config = super::find_child(children, "alac").and_then(|payload| payload.get(4..));
+        let config = super::find_child(children, name).and_then(|payload| payload.get(4..));
         config.map(<[u8]>::to_vec)
     };
     [extra, 0].into_iter().find_map(|skip| {
@@ -650,6 +686,30 @@ mod audio_tests {
     }
 
     #[test]
+    fn finds_the_metadata_of_a_flac_entry() {
+        for version in [0, 1] {
+            let mut entry = audio_entry(&[]);
+            entry[..4].copy_from_slice(b"fLaC");
+            entry[13] = version;
+            entry.extend(b"\0\0\0\x20dfLa\0\0\0\0these are 20 letters");
+            let entry = SampleEntry::parse_sound(&entry).unwrap();
+            assert_eq!(entry.flac_blocks.as_deref(), Some(&b"these are 20 letters"[..]));
+        }
+    }
+
+    #[test]
+    fn a_visual_entry_says_how_its_fields_are_stored() {
+        for (order, bottom) in [(0, false), (1, false), (6, true), (9, false), (14, true)] {
+            let mut data = vec![0u8; 4 + 78];
+            data[..4].copy_from_slice(b"mjpa");
+            data.extend([0, 0, 0, 10, b'f', b'i', b'e', b'l', 2, order]);
+            let entry = SampleEntry::parse(&data).unwrap();
+            assert_eq!(entry.fields, Some((2, order)));
+            assert_eq!(entry.is_bottom_field_first(), bottom, "{order}");
+        }
+    }
+
+    #[test]
     fn a_visual_entry_is_not_confused_for_audio() {
         let mut data = vec![0u8; 8 + 78];
         data[4..8].copy_from_slice(b"hvc1");
@@ -681,6 +741,29 @@ mod audio_tests {
         ];
         let entry = entry_with_esds(&descriptors);
         assert_eq!(entry.audio_specific_config(), Some(&[0x12, 0x10][..]));
+    }
+
+    #[test]
+    fn the_object_type_indication_comes_out_of_esds() {
+        // The exact layout FFmpeg writes for Motion JPEG in an `mp4v`
+        // entry: ES_Descriptor -> DecoderConfigDescriptor with the MPEG-JPEG
+        // indication (0x6c) and no DecSpecificInfo -> SLConfigDescriptor.
+        let descriptors = [
+            0x03, 0x80, 0x80, 0x80, 0x1b, 0x00, 0x01, 0x00, 0x04, 0x80, 0x80, 0x80, 0x0d, 0x6c, 0x11,
+            0x00, 0x00, 0x00, 0x00, 0x1f, 0x97, 0x80, 0x00, 0x1f, 0x97, 0x80, 0x68, 0x80, 0x80, 0x80,
+            0x01, 0x02,
+        ];
+        let entry = entry_with_esds(&descriptors);
+        assert_eq!(entry.mpeg4_config(), Some((0x6c, &[][..])));
+        // With a DecSpecificInfo, as for AAC: it follows the fixed fields.
+        let descriptors = [
+            0x03, 0x80, 0x80, 0x80, 0x22, 0x00, 0x00, 0x00, 0x04, 0x80, 0x80, 0x80, 0x14, 0x40, 0x15,
+            0x00, 0x01, 0xcd, 0x00, 0x02, 0x2a, 0xf8, 0x00, 0x01, 0xca, 0xc8, 0x05, 0x80, 0x80, 0x80,
+            0x02, 0x12, 0x10, 0x06, 0x80, 0x80, 0x80, 0x01, 0x02,
+        ];
+        let entry = entry_with_esds(&descriptors);
+        assert_eq!(entry.mpeg4_config(), Some((0x40, &[0x12, 0x10][..])));
+        assert_eq!(SampleEntry::default().mpeg4_config(), None);
     }
 
     #[test]
