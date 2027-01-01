@@ -200,10 +200,10 @@ impl Ac3 {
         if unit.header.objects {
             notes.push("only the channel bed is decoded; the stream has objects (Atmos)".into());
         }
-        if unit.others > 0 {
-            let count = unit.others;
+        let others = unit.others - usize::from(self.options.associated.is_some()).min(unit.others);
+        if others > 0 {
             notes.push(format!(
-                "{count} other programme(s) in the stream, see --programme"
+                "{others} other programme(s) in the stream, see --programme and --associated"
             ));
         }
         if unit.header.mode == 0 && unit.header.kind == Kind::Independent {

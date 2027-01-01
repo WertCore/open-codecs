@@ -167,10 +167,7 @@ impl Finder for Units {
 
 /// A track of a transport stream with these descriptors, which is looked through once
 /// to know how long it is.
-pub fn ts(
-    packets: ElementaryStream<Box<dyn Source>>,
-    descriptors: &[u8],
-) -> Result<Track, String> {
+pub fn ts(packets: ElementaryStream<Box<dyn Source>>, descriptors: &[u8]) -> Result<Track, String> {
     let failed = |error: io::Error| format!("reading: {error}");
     let head = Head::parse_descriptors(descriptors).map_err(|error| error.to_string())?;
     let mut units = Units::new(packets);

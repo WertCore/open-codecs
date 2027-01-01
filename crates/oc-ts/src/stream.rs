@@ -648,7 +648,9 @@ mod stream_tests {
         assert_eq!(read(&no_sync), (rest, true));
         // Without a key there is nothing.
         let mut scrambled = file.clone();
-        scrambled.chunks_mut(188).for_each(|packet| packet[3] |= 0x80);
+        scrambled
+            .chunks_mut(188)
+            .for_each(|packet| packet[3] |= 0x80);
         let mut stream = ElementaryStream::new(Cursor::new(&scrambled), PID).unwrap();
         let error = stream.read_to_end(&mut Vec::new()).unwrap_err();
         assert!(error.to_string().contains("scrambled"), "{error}");

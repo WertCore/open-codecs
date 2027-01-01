@@ -294,7 +294,9 @@ impl Player<f32> for Stream {
     }
 
     fn follow(&mut self, frames: &[Held]) -> Result<Format, String> {
-        let header = frames.first().and_then(|first| FrameHeader::parse(&first.packet));
+        let header = frames
+            .first()
+            .and_then(|first| FrameHeader::parse(&first.packet));
         self.format = format_of(&header.ok_or("no frame header")?);
         // The first frames can need data of those before them, which are not there.
         self.decoder = Decoder::new();

@@ -219,18 +219,15 @@ mod tests {
             file.extend(pack(mpeg1, 0x81, b"sound"));
             file.extend([0, 0, 1, END]);
             assert!(is_program_stream(&file));
-            assert_eq!(
-                find(&file),
-                Some((AC3, b"some sound".to_vec(), false))
-            );
+            assert_eq!(find(&file), Some((AC3, b"some sound".to_vec(), false)));
             let damaged = [&file[..], &[1; 9], &pack(mpeg1, 0x81, b"s")].concat();
-            assert_eq!(
-                find(&damaged),
-                Some((AC3, b"some sounds".to_vec(), true))
-            );
+            assert_eq!(find(&damaged), Some((AC3, b"some sounds".to_vec(), true)));
         }
         let dts = pack(false, 0x89, b"abc");
-        assert_eq!(find(&dts), Some((Sound::Units(Form::Dts), b"abc".to_vec(), false)));
+        assert_eq!(
+            find(&dts),
+            Some((Sound::Units(Form::Dts), b"abc".to_vec(), false))
+        );
         assert_eq!(
             find(&dts[..dts.len() - 1]),
             Some((Sound::Units(Form::Dts), b"ab".to_vec(), true))

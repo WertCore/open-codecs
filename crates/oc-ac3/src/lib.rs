@@ -22,7 +22,8 @@
 //!   mantissa, `mantissa`, and `coupling` and `extension` for the coefficients that
 //!   channels share or that are made up;
 //! * `transform` - makes samples of them;
-//! * `layout` - puts the channels in order or mixes them.
+//! * `layout` - puts the channels in order or mixes them;
+//! * `mixing` - adds an associated programme.
 
 // Loops go over bins and bands of several arrays, as the specification writes them.
 #![allow(clippy::needless_range_loop)]
@@ -35,6 +36,7 @@ mod frame;
 mod header;
 mod layout;
 mod mantissa;
+mod mixing;
 mod noise;
 pub mod stream;
 mod tables;
@@ -45,9 +47,10 @@ mod vq;
 use std::fmt;
 
 use frame::{Frame, LFE};
-pub use header::{frame_size, starts_unit, Header, Kind, MixLevels, BLOCK, PREFIX};
+pub use header::{frame_size, starts_unit, Header, Kind, MixLevels, ProgrammeMix, BLOCK, PREFIX};
 use layout::Row;
 pub use layout::{channel_mask, Speaker, MAX_CHANNELS};
+use mixing::Programme;
 use transform::Synthesis;
 use transient::Cover;
 
@@ -113,6 +116,9 @@ pub struct Options {
     /// Which one to decode if E-AC-3 has several programmes: the number of its
     /// independent substream, 0 to 7.
     pub programme: u8,
+    /// Another one to mix into it, such as a description for the blind, if the stream
+    /// has it.
+    pub associated: Option<u8>,
 }
 
 impl Default for Options {
@@ -124,6 +130,7 @@ impl Default for Options {
             verify: true,
             dither: true,
             programme: 0,
+            associated: None,
         }
     }
 }
@@ -204,6 +211,21 @@ impl Description {
     }
 }
 
+impl Sound {
+    /// This and what comes after it in the same packet.
+    fn and(self, next: Sound) -> Result<Sound> {
+        let samples = self.samples + next.samples;
+        let is_same = (next.sample_rate, &next.speakers) == (self.sample_rate, &self.speakers);
+        match is_same {
+            _ if samples > MAX_SAMPLES => Err(TOO_LONG),
+            true => Ok(Sound { samples, ..next }),
+            false => Err(CHANGES),
+        }
+    }
+}
+
+const TOO_LONG: Error = Error::Unsupported("more than a second of sound in a packet");
+const CHANGES: Error = Error::Unsupported("the sound changes within a packet");
 const NO_FRAME: Error = Error::Malformed("there is no frame of the programme");
 
 /// The number of an independent frame.
@@ -247,10 +269,21 @@ pub struct Decoder {
     substreams: Vec<Substream>,
     route: Option<Route>,
     speakers: Option<Vec<Speaker>>,
+    /// For [`Options::associated`], and what that decoded last.
+    associated: Option<(Box<Decoder>, Vec<f32>)>,
 }
 
 impl Decoder {
     pub fn new(options: Options) -> Decoder {
+        let associated = options.associated.map(|programme| {
+            let options = Options {
+                programme,
+                associated: None,
+                downmix: Downmix::Off,
+                ..options
+            };
+            (Box::new(Decoder::new(options)), Vec::new())
+        });
         Decoder {
             options,
             synthesis: Synthesis::new(),
@@ -258,6 +291,7 @@ impl Decoder {
             substreams: Vec::new(),
             route: None,
             speakers: None,
+            associated,
         }
     }
 
@@ -273,6 +307,9 @@ impl Decoder {
             substream.overlap = [[0.0; BLOCK]; 6];
             substream.covers = Default::default();
         }
+        if let Some((other, _)) = &mut self.associated {
+            other.reset();
+        }
     }
 
     /// Decodes the chosen programme of one or more access units, and adds its samples to
@@ -280,12 +317,78 @@ impl Decoder {
     /// is added, and the next unit starts from silence. More than [`MAX_SAMPLES`] are one.
     pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
         let before = out.len();
-        let result = self.decode_units(data, out);
+        let result = match self.associated.take() {
+            Some((mut other, mut samples)) => {
+                let result = self.decode_both(data, &mut other, &mut samples, out);
+                self.associated = Some((other, samples));
+                result
+            }
+            None => self.decode_units(data, out),
+        };
         if result.is_err() {
             out.truncate(before);
             self.reset();
         }
         result
+    }
+
+    /// Decodes unit by unit, as each says itself how the two programmes are mixed.
+    fn decode_both(
+        &mut self,
+        data: &[u8],
+        other: &mut Decoder,
+        samples: &mut Vec<f32>,
+        out: &mut Vec<f32>,
+    ) -> Result<Sound> {
+        let in_order = stream::in_order(data);
+        let mut data = &in_order[..];
+        let mut all: Option<Sound> = None;
+        while !data.is_empty() {
+            let (unit, rest) = data.split_at(self.unit_length(data)?);
+            data = rest;
+            let start = out.len();
+            let sound = self.decode_units(unit, out)?;
+            samples.clear();
+            match other.decode_units(unit, samples) {
+                Ok(found) if found.samples == sound.samples => {
+                    let programme = Programme {
+                        samples,
+                        speakers: &found.speakers,
+                        header: &other.substreams[0].frame.header,
+                    };
+                    let header = &self.substreams[0].frame.header;
+                    let is_downmixed = self.options.downmix != Downmix::Off && header.mode > 2;
+                    let main = &mut out[start..];
+                    mixing::mix(main, &sound.speakers, header, is_downmixed, &programme);
+                }
+                Ok(_) => return Err(Error::Malformed("programmes of different lengths")),
+                // It need not always be there.
+                Err(NO_FRAME) => other.reset(),
+                Err(error) => return Err(error),
+            }
+            all = Some(match all {
+                None => sound,
+                Some(before) => before.and(sound)?,
+            });
+        }
+        all.ok_or(NO_FRAME)
+    }
+
+    /// Up to where the next frame of the programme starts.
+    fn unit_length(&self, data: &[u8]) -> Result<usize> {
+        let (mut at, mut has_begun) = (0, false);
+        while at < data.len() {
+            let header = Header::parse(&data[at..])?;
+            let is_ours = programme_of(&header) == self.options.programme;
+            if header.kind == Kind::Independent && is_ours {
+                if has_begun {
+                    return Ok(at);
+                }
+                has_begun = true;
+            }
+            at += header.size;
+        }
+        Ok(data.len())
     }
 
     fn decode_units(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
@@ -359,15 +462,13 @@ impl Decoder {
         }
         let before = sound.as_ref().map_or(0, |sound| sound.samples);
         if before + blocks * BLOCK > MAX_SAMPLES {
-            return Err(Error::Unsupported(
-                "more than a second of sound in a packet",
-            ));
+            return Err(TOO_LONG);
         }
         self.update_route(count)?;
         let route = self.route.as_ref().unwrap();
         if let Some(sound) = sound {
             if sound.sample_rate != sample_rate || sound.speakers != route.speakers {
-                return Err(Error::Unsupported("the sound changes within a packet"));
+                return Err(CHANGES);
             }
         }
         // That of the last substream is for all of them (clause E.2.8.5).

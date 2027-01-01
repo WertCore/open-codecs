@@ -29,6 +29,7 @@ fn decode(data: &[u8], _threads: usize) -> Outcome {
         verify: how & 1 != 0,
         dither: how & 2 != 0,
         programme: 0,
+        associated: (how & 16 != 0).then_some(1),
         normalize_dialogue: how & 4 != 0,
         compression: [Compression::Off, Compression::Line, Compression::Heavy][how / 8 % 3],
         downmix: [

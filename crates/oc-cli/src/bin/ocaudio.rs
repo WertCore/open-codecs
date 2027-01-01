@@ -26,9 +26,10 @@
 //! asks for. `--drc off` leaves it as it was, and `--drc heavy` makes it small.
 //! `--dialnorm` makes speech as loud in all streams. `--downmix stereo` or `matrix`
 //! (for a surround decoder) makes two channels, and `auto` the one of them that the
-//! stream prefers. `--programme` is for streams with several. `--no-dither` puts
-//! nothing where the encoder asks for noise, and `--ignore-crc` decodes frames whose
-//! check sums are wrong.
+//! stream prefers. `--programme` is for streams with several, and `--associated` mixes
+//! another one into it, such as a description for the blind, as loud as the stream
+//! says. `--no-dither` puts nothing where the encoder asks for noise, and
+//! `--ignore-crc` decodes frames whose check sums are wrong.
 //!
 //! DTS has the same options. It stays as it was without them: `--drc line` uses the
 //! gains of the encoder, and `heavy` the same, as there is one kind. `--programme` is
@@ -47,7 +48,7 @@ use oc_dts::Downmix as Dts;
 use oc_opus::Loudness;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.opus|input.dts|input.ac3|input.eac3|input.vob|input.wav> <output.wav|output.f32> [--raw] [--start <seconds>] [--length <seconds>] [--r128 track|album] [--core] [--drc off|line|heavy] [--dialnorm] [--downmix auto|stereo|matrix] [--programme 0-31] [--presentation 0-31] [--no-dither] [--ignore-crc]");
+    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.opus|input.dts|input.ac3|input.eac3|input.vob|input.wav> <output.wav|output.f32> [--raw] [--start <seconds>] [--length <seconds>] [--r128 track|album] [--core] [--drc off|line|heavy] [--dialnorm] [--downmix auto|stereo|matrix] [--programme 0-31] [--associated 1-7] [--presentation 0-31] [--no-dither] [--ignore-crc]");
     eprintln!("Where the format of the sound changes, it goes on in output.part2.wav and so on, which must not exist.");
     ExitCode::from(2)
 }
@@ -79,6 +80,10 @@ fn main() -> ExitCode {
             "--ignore-crc" => ac3.verify = false,
             "--programme" => match rest.next().and_then(|number| number.parse().ok()) {
                 Some(number @ 0..=31) => (ac3.programme, dts.asset) = (number, number),
+                _ => return usage(),
+            },
+            "--associated" => match rest.next().and_then(|number| number.parse().ok()) {
+                Some(number @ 1..=7) => ac3.associated = Some(number),
                 _ => return usage(),
             },
             "--presentation" => match rest.next().and_then(|number| number.parse().ok()) {

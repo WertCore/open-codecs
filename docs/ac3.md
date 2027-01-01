@@ -12,13 +12,13 @@ is silent, wrong or contradicts the streams.
 | AC-3, versions 9 and 10 | Half and a quarter of the sample rate; not in the standard, see [below](#where-the-text-is-silent) |
 | E-AC-3 | Frames of 1, 2, 3 and 6 blocks, all strategies for exponents and SNR offsets, adaptive hybrid transform with vector and gain adaptive quantisation, spectral extension with attenuation, enhanced coupling, transient pre-noise processing |
 | More channels | Dependent substreams with every channel map, also behind an AC-3 core as on Blu-ray discs |
-| Several programmes | One of up to eight, `ocaudio --programme` |
+| Several programmes | One of up to eight, `ocaudio --programme`, or an associated one mixed into the main one as the stream says: levels for both and for single channels, and where a mono one comes from, `ocaudio --associated` |
 | Dolby Atmos | The channel bed, and a note that there is more |
 | Output | All channels in the order of WAVE files, or stereo with the levels of the stream: Lo/Ro, Lt/Rt, or the one it prefers |
 | Loudness | `dynrng` by default; off, or `compr`; `dialnorm` only on request |
 
 `ocaudio` and `ocprobe` read raw streams in both byte orders, WAVE (with the bursts of
-IEC 61937, as S/PDIF has them, or without), MP4, QuickTime, Matroska, AVI, MPEG-TS and
+IEC 61937, as S/PDIF has them, or without), MP4, QuickTime, Matroska, AVI, CAF, MPEG-TS and
 M2TS, and MPEG program streams (`.vob`, `.evo`, `.mpg`). `oc-player` does not play it
 yet.
 
@@ -29,13 +29,14 @@ Options of `ocaudio`:
 --dialnorm                    speech at -31 dB in all streams
 --downmix auto|stereo|matrix  two channels
 --programme 0-7               which of several programmes
+--associated 1-7              mixes another one into it
 --no-dither                   nothing where the encoder asks for noise
 --ignore-crc                  decode frames whose check sums are wrong
 ```
 
 Rejected by name: versions above 16, and a packet with more than a second of sound.
-A file whose sample rate changes goes on with silence, as a WAVE file has one rate. Units
-with other channels than most are mixed for the speakers of the track.
+Where the sample rate changes, as it can in a recording, the sound goes on in another file.
+Units with other channels than most are mixed for the speakers of the track.
 
 ## How it was checked
 
@@ -92,6 +93,7 @@ sound, so a wrong idea of a field shows, unless that decoder has the same one:
 | SNR offsets for each block or channel | CoreAudio |
 | Enhanced coupling | CoreAudio |
 | Channel maps other than 7.1, such as 5.1.4 with height channels | FFmpeg and CoreAudio, each but for channels that it leaves silent |
+| Mixing metadata | FFmpeg and CoreAudio read over it at the right length; they do not mix, so the mix itself is only what clause E.2.10 says |
 | Half the sample rate in E-AC-3 | nothing: **unverified** |
 
 These also have public streams, and written ones besides:

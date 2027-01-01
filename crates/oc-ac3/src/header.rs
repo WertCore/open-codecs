@@ -42,6 +42,49 @@ impl Default for MixLevels {
     }
 }
 
+/// What a programme says of a mix with another one (clause E.2.10), as factors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgrammeMix {
+    /// `pgmscl` and `pgmscl2`, for this one.
+    pub own: [f32; 2],
+    /// `extpgmscl`, for all of the other one.
+    pub other: f32,
+    /// What its channels L, C, R, Ls, Rs, LFE and the two after them get besides.
+    pub channels: [f32; 8],
+    /// `dmixscl`, in place of these if the other one was mixed for stereo.
+    pub downmix: f32,
+    /// `panmean` and `panmean2`: where a mono programme comes from, in steps of 1.5
+    /// degrees to the right from the center.
+    pub pan: [u8; 2],
+}
+
+impl Default for ProgrammeMix {
+    fn default() -> ProgrammeMix {
+        ProgrammeMix {
+            own: [1.0; 2],
+            other: 1.0,
+            channels: [1.0; 8],
+            downmix: 1.0,
+            pan: [0; 2],
+        }
+    }
+}
+
+/// `pgmscl`: nothing, or -50 to 12 dB.
+fn programme_scale(code: u32) -> f32 {
+    match code {
+        0 => 0.0,
+        code => 10f64.powf((f64::from(code) - 51.0) / 20.0) as f32,
+    }
+}
+
+/// Table E.1.7.
+fn channel_scale(code: u32) -> f32 {
+    const DECIBELS: [u8; 15] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 19, 22, 25, 28];
+    let decibels = DECIBELS.get(code as usize);
+    decibels.map_or(0.0, |&db| 10f64.powf(-f64::from(db) / 20.0) as f32)
+}
+
 const THREE_DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// What a frame says about itself.
@@ -74,6 +117,8 @@ pub struct Header {
     /// Where the channels of a dependent frame belong (`chanmap`).
     pub channel_map: Option<u16>,
     pub mix: MixLevels,
+    /// For a mix with another programme.
+    pub programme: ProgrammeMix,
     /// The channels carry Dolby Atmos objects, which need a decoder of their own.
     pub objects: bool,
 }
@@ -216,6 +261,7 @@ impl Header {
             compression: [None; 2],
             channel_map: None,
             mix: MixLevels::default(),
+            programme: ProgrammeMix::default(),
             objects: false,
         };
         match header.enhanced {
@@ -337,7 +383,7 @@ impl Header {
         Ok(())
     }
 
-    /// The mixing metadata, of which only the levels of a stereo mix are used.
+    /// The mixing metadata.
     fn read_mixing(&mut self, bits: &mut Bits) {
         if self.mode > 2 {
             self.mix.prefers_matrix = bits.read(2) == 1;
@@ -358,24 +404,33 @@ impl Header {
         if !self.may_convert {
             return;
         }
-        for _ in 0..2 + usize::from(self.mode == 0) {
+        let of_two = 1 + usize::from(self.mode == 0);
+        let programme = &mut self.programme;
+        for scale in programme.own[..of_two]
+            .iter_mut()
+            .chain([&mut programme.other])
+        {
             if bits.flag() {
-                bits.skip(6);
+                *scale = programme_scale(bits.read(6));
             }
         }
         match bits.read(2) {
+            // How to compress the other one before the mix, which decoders need not do.
             1 => bits.skip(5),
             2 => bits.skip(12),
             3 => {
                 let length = bits.read(5) as usize + 2;
+                let mut data = bits.clone();
                 bits.skip(8 * length);
+                programme.read_channels(&mut data);
             }
             _ => {}
         }
         if self.mode < 2 {
-            for _ in 0..1 + usize::from(self.mode == 0) {
+            for pan in &mut programme.pan[..of_two] {
                 if bits.flag() {
-                    bits.skip(14);
+                    *pan = bits.read(8) as u8;
+                    bits.skip(6);
                 }
             }
         }
@@ -383,6 +438,33 @@ impl Header {
             for _ in 0..self.blocks {
                 if self.blocks == 1 || bits.flag() {
                     bits.skip(5);
+                }
+            }
+        }
+    }
+}
+
+impl ProgrammeMix {
+    /// `mixdata` with `mixdef` 3, but for what it has of speech.
+    fn read_channels(&mut self, bits: &mut Bits) {
+        if !bits.flag() {
+            return;
+        }
+        bits.skip(5);
+        // In the order of the stream: L, C, R, Ls, Rs, LFE, and the mix.
+        for channel in 0..7 {
+            if bits.flag() {
+                let scale = channel_scale(bits.read(4));
+                match channel {
+                    6 => self.downmix = scale,
+                    _ => self.channels[channel] = scale,
+                }
+            }
+        }
+        if bits.flag() {
+            for scale in &mut self.channels[6..] {
+                if bits.flag() {
+                    *scale = channel_scale(bits.read(4));
                 }
             }
         }

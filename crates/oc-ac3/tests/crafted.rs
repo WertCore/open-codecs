@@ -22,6 +22,7 @@ const EXACT: Options = Options {
     verify: true,
     dither: false,
     programme: 0,
+    associated: None,
 };
 
 fn units(mut data: &[u8]) -> Vec<&[u8]> {
@@ -410,5 +411,119 @@ fn a_packet_has_a_second_of_sound_at_most() {
             "{}",
             samples.capacity()
         );
+    }
+}
+
+fn crc(data: &[u8]) -> u16 {
+    let bit = |crc: u16| (crc << 1) ^ ((crc >> 15) * 0x8005);
+    let byte = |crc: u16, &byte: &u8| (0..8).fold(crc ^ u16::from(byte) << 8, |crc, _| bit(crc));
+    data.iter().fold(0, byte)
+}
+
+/// The same frame as another substream, with these values of so many bits as its mixing
+/// metadata: of a frame that has neither those nor `compr`, and is not 1+1.
+fn with_mixing(frame: &[u8], substream: u8, fields: &[(u32, u32)]) -> Vec<u8> {
+    let to_bits = |value: u32, count: u32| (0..count).rev().map(move |bit| value >> bit & 1);
+    let bits = frame.iter().flat_map(|&byte| to_bits(byte.into(), 8));
+    let bits: Vec<u32> = bits.collect();
+    // syncword, strmtyp, substreamid, frmsiz, fscod, numblkscod, acmod, lfeon, bsid,
+    // dialnorm, compre
+    let at = 16 + 2 + 3 + 11 + 2 + 2 + 3 + 1 + 5 + 5 + 1;
+    assert_eq!(bits[at - 1..=at], [0, 0]);
+    let end = bits.len() - 18;
+    let mut new = [&bits[..at], &[1]].concat();
+    new.extend(
+        fields
+            .iter()
+            .flat_map(|&(value, count)| to_bits(value, count)),
+    );
+    new.extend(&bits[at + 1..end]);
+    new.resize((new.len() + 18).next_multiple_of(16) - 18, 0);
+    new.extend([0; 18]);
+    let pack = |byte: &[u32]| byte.iter().fold(0, |byte, &bit| byte << 1 | bit as u8);
+    let mut new: Vec<u8> = new.chunks(8).map(pack).collect();
+    let size = new.len() as u16 / 2 - 1;
+    new[2] = substream << 3 | (size >> 8) as u8;
+    new[3] = size as u8;
+    let end = new.len() - 2;
+    let sum = crc(&new[2..end]).to_be_bytes();
+    new[end..].copy_from_slice(&sum);
+    new
+}
+
+#[test]
+fn an_associated_programme_is_mixed_as_it_says() {
+    let (_, main) = stream!("hybrid.ec3");
+    let (_, other) = stream!("transients.ec3");
+    // -6 dB for itself, -10 dB for the other one and -12 more for its left surround
+    // channel, in 4 bytes, and halfway between center and right.
+    let fields = [
+        &[(1, 1), (45, 6), (1, 1), (41, 6), (3, 2), (2, 5)][..],
+        &[(1, 1), (0, 5), (0, 3), (1, 1), (8, 4), (0, 18)],
+        &[(1, 1), (10, 8), (0, 6), (0, 1)],
+    ]
+    .concat();
+    let pairs = units(main).into_iter().zip(units(other));
+    let both = pairs.flat_map(|(main, other)| {
+        let other = with_mixing(other, 1, &fields);
+        [main, &other].concat()
+    });
+    let both: Vec<u8> = both.collect();
+    let gain = |db: f32| 10f32.powf(db / 20.0);
+    let mix = |options: Options, main_gain: &[f32], other_gain: &[f32]| {
+        let count = main_gain.len();
+        let (speakers, main) = decode(main, options);
+        let (_, other) = decode(other, EXACT);
+        assert_eq!(speakers.len(), count);
+        let options = Options {
+            associated: Some(1),
+            ..options
+        };
+        let (_, found) = decode(&both, options);
+        assert_eq!(found.len(), main.len());
+        for (n, sample) in found.iter().enumerate() {
+            let (frame, channel) = (n / count, n % count);
+            let want = main[n] * main_gain[channel] + other[frame] * other_gain[channel];
+            assert!((sample - want).abs() < 2e-6, "{n}: {sample} {want}");
+        }
+        // The same in one packet, and without the other programme.
+        let mut at_once = Vec::new();
+        Decoder::new(options).decode(&both, &mut at_once).unwrap();
+        assert!(at_once == found);
+        let alone = decode(units(&both)[0], options).1;
+        assert_eq!(alone.len(), 1536 * count);
+    };
+    let (main_gain, half) = (gain(-10.0), gain(-6.0) * std::f32::consts::FRAC_1_SQRT_2);
+    let of_five = [
+        main_gain,
+        main_gain,
+        main_gain,
+        main_gain,
+        gain(-22.0),
+        main_gain,
+    ];
+    mix(EXACT, &of_five, &[0.0, half, half, 0.0, 0.0, 0.0]);
+    // In stereo it is a quarter of the way from the middle to the right.
+    let options = Options {
+        downmix: Downmix::Stereo,
+        ..EXACT
+    };
+    let (sin, cos) = (std::f32::consts::FRAC_PI_2 * 0.75).sin_cos();
+    mix(
+        options,
+        &[main_gain; 2],
+        &[gain(-6.0) * cos, gain(-6.0) * sin],
+    );
+    // What the stream has alone.
+    let options = Options {
+        associated: Some(1),
+        ..EXACT
+    };
+    assert!(decode(main, options) == decode(main, EXACT));
+    if let Some(path) = std::env::var_os("OC_AC3_MIXED") {
+        let frames = units(other)
+            .into_iter()
+            .map(|unit| with_mixing(unit, 0, &fields));
+        std::fs::write(path, frames.collect::<Vec<_>>().concat()).unwrap();
     }
 }

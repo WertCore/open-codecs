@@ -66,7 +66,13 @@ const OTHERS: [&[u8]; 4] = [
 /// Changes one byte behind every sync word in a part of the file, which gives the
 /// frames there another format.
 fn change_format(file: &mut [u8], at: usize, random: &mut Random) {
-    let sync = random.pick(&[[0xFF, 0xF1], [0xFF, 0xFB], [0xFF, 0xF8], [0x0B, 0x77], [0x7F, 0xFE]]);
+    let sync = random.pick(&[
+        [0xFF, 0xF1],
+        [0xFF, 0xFB],
+        [0xFF, 0xF8],
+        [0x0B, 0x77],
+        [0x7F, 0xFE],
+    ]);
     let (place, value) = (2 + random.below(6), random.below(256) as u8);
     let (end, every) = (at + random.below(40_000), 1 + random.below(3));
     let end = end.min(file.len().saturating_sub(8));
@@ -182,7 +188,9 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
                 let wave = oc_wav::Index::open(&mut Cursor::new(output)).expect("a WAVE file");
                 // A later format can be the first that is heard.
                 let same = wave.channels as usize == track.channels;
-                let changes = ["FLAC", "MP", "Opus", "Vorbis", "AC-3", "E-AC-3", "AAC", "DTS"];
+                let changes = [
+                    "FLAC", "MP", "Opus", "Vorbis", "AC-3", "E-AC-3", "AAC", "DTS",
+                ];
                 let name = track.codec.name();
                 assert!(same || changes.iter().any(|codec| name.starts_with(codec)));
                 let frame = wave.format.bytes() * wave.channels as usize;
