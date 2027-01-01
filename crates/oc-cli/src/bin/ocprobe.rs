@@ -225,9 +225,142 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn probe_ogg(path: &str) -> std::io::Result<()> {
+    let data = std::fs::read(path)?;
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
+    println!();
+    println!("=== CONTAINER ===");
+    field("format", "Ogg (RFC 3533)");
+    let pages = oc_vorbis::ogg::parse_pages(&data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    field("pages", &pages.len().to_string());
+    let mut serials: Vec<u32> = Vec::new();
+    for page in &pages {
+        if !serials.contains(&page.serial) {
+            serials.push(page.serial);
+        }
+    }
+    field("logical streams", &serials.len().to_string());
+    let bos = pages.iter().filter(|p| p.bos).count();
+    let eos = pages.iter().filter(|p| p.eos).count();
+    field("BOS / EOS pages", &format!("{bos} / {eos}"));
+    let continued = pages.iter().filter(|p| p.continued).count();
+    field("continued pages", &continued.to_string());
+    if pages.iter().map(|p| p.serial).collect::<std::collections::BTreeSet<_>>().len() > 1
+        && pages.windows(2).any(|w| w[0].serial != w[1].serial && !w[0].eos)
+    {
+        field("note", "multiple serials interleaved before EOS (multiplexed or chained)");
+    }
+    println!();
+    let logical = match oc_vorbis::ogg::logical_streams(&data) {
+        Ok(streams) => streams,
+        Err(error) => {
+            println!("=== VORBIS STREAM ===");
+            field("error", &error.to_string());
+            return Ok(());
+        }
+    };
+    // A new identification packet starts a new logical stream (a chained
+    // file concatenates whole Vorbis streams).  Keep each logical stream's
+    // serial so the granule position is looked up in the right page series.
+    let mut streams: Vec<(u32, Vec<&[u8]>)> = Vec::new();
+    for stream in &logical {
+        for packet in &stream.packets {
+            if packet.len() >= 7 && packet[0] == 1 && &packet[1..7] == b"vorbis" {
+                streams.push((stream.serial, Vec::new()));
+            }
+            if let Some((_, packets)) = streams.last_mut() {
+                packets.push(packet);
+            }
+        }
+    }
+    if streams.is_empty() {
+        println!("=== VORBIS STREAM ===");
+        field("codec", "not Vorbis (no identification header)");
+        return Ok(());
+    }
+    for (index, (serial, stream)) in streams.iter().enumerate() {
+        println!("=== VORBIS STREAM {} ===", index + 1);
+        field("logical stream serial", &format!("{serial:#010x}"));
+        let mut decoder = oc_vorbis::Decoder::new();
+        let mut audio_packets = 0usize;
+        let mut header_error: Option<String> = None;
+        for (i, packet) in stream.iter().enumerate() {
+            match decoder.decode_packet(packet) {
+                Ok(samples) => {
+                    if i >= 3 {
+                        audio_packets += 1;
+                    }
+                    let _ = samples;
+                }
+                Err(error) => {
+                    header_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(info) = decoder.info() {
+            field("codec", "Vorbis I");
+            field("channels", &info.channels.to_string());
+            field("sample rate", &format!("{} Hz", info.sample_rate));
+            field("blocksize 0 / 1", &format!("{} / {}", info.blocksize_0, info.blocksize_1));
+            field(
+                "bitrate (max/nominal/min)",
+                &format!("{} / {} / {} bps", info.bitrate_maximum, info.bitrate_nominal, info.bitrate_minimum),
+            );
+            field("vendor", decoder.vendor());
+            field("comments", &decoder.comments().len().to_string());
+            for comment in decoder.comments().iter().take(8) {
+                println!("    {comment}");
+            }
+            field("packets (headers + audio)", &format!("{} + {}", stream.len().min(3), audio_packets));
+            field(
+                "headers decoded",
+                if decoder.is_ready() { "yes (identification, comment, setup)" } else { "partially" },
+            );
+            if let Some(error) = &header_error {
+                field("decode error", error);
+            }
+            let granule = pages
+                .iter()
+                .filter(|p| p.serial == *serial)
+                .rev()
+                .find(|p| p.granulepos >= 0)
+                .map(|p| p.granulepos);
+            if let Some(g) = granule {
+                field(
+                    "final granule / duration",
+                    &format!(
+                        "{} samples ({:.3} s)",
+                        g,
+                        if info.sample_rate == 0 { 0.0 } else { g as f64 / info.sample_rate as f64 }
+                    ),
+                );
+            }
+        } else if let Some(error) = &header_error {
+            field("codec", "Vorbis header rejected");
+            field("error", error);
+        } else {
+            field("codec", "incomplete Vorbis headers");
+        }
+        println!();
+    }
+    Ok(())
+}
+
 fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
     if File::open(path).is_ok_and(oc_heif::is_sequence) {
         return probe_heif_sequence(path);
+    }
+    {
+        let mut head = [0u8; 4];
+        if let Ok(mut f) = File::open(path) {
+            if f.read_exact(&mut head).is_ok() && head == *b"OggS" {
+                return probe_ogg(path);
+            }
+        }
     }
     {
         let mut head = [0u8; 4];
@@ -749,7 +882,7 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif|file.ogg> [--scan N]");
 }
 
 fn probe_avi(path: &str) -> std::io::Result<()> {

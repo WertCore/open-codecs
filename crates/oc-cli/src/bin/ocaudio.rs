@@ -1,5 +1,6 @@
 //! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw,
-//! Matroska, AVI or MPEG-TS), PCM AVI or WAVE file to WAVE or float PCM.
+//! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), PCM AVI or WAVE
+//! file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default.  With
 //! `--raw` the interleaved `f32` samples are written little-endian instead,
@@ -17,7 +18,7 @@ use oc_aac::{AdtsReader, Decoder};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.avi|input.ts|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -148,6 +149,9 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
     if oc_ts::is_ts(data) {
         return decode_ts(data);
     }
+    if oc_vorbis::ogg::is_ogg(data) {
+        return decode_ogg(data);
+    }
     decode_adts(data)
 }
 
@@ -272,6 +276,22 @@ fn decode_adts(data: &[u8]) -> Result<Wav, String> {
         samples,
     })
 }
+/// Decode an Ogg/Vorbis file with oc-vorbis (chained streams included).
+fn decode_ogg(data: &[u8]) -> Result<Wav, String> {
+    let pcm = oc_vorbis::decode_ogg(data).map_err(|error| error.to_string())?;
+    eprintln!(
+        "decoded {} Vorbis sample(s) from Ogg (vendor {:?})",
+        pcm.frames(),
+        pcm.vendor
+    );
+    Ok(Wav {
+        channels: pcm.channels as u16,
+        sample_rate: pcm.sample_rate,
+        format: Format::F32,
+        samples: pcm.wave_ordered_samples(),
+    })
+}
+
 /// Decode the audio track of a Matroska file (AAC from its
 /// AudioSpecificConfig CodecPrivate, or MP3 frames concatenated).
 fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
@@ -327,6 +347,66 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
                     * pcm.channels;
                 let n = samples.len();
                 samples = samples.into_iter().skip(delay.min(n)).collect();
+            }
+            Ok(Wav {
+                channels: pcm.channels as u16,
+                sample_rate: pcm.sample_rate,
+                format: Format::F32,
+                samples,
+            })
+        }
+        "A_VORBIS" => {
+            // CodecPrivate is the packed header configuration (RFC 5215
+            // section 3.1.1): the identification, comment and setup
+            // packets, then one packet per frame.
+            let headers =
+                oc_vorbis::parse_packed_headers(track.codec_private).map_err(|e| e.to_string())?;
+            if headers.len() != 3 {
+                return Err(format!(
+                    "Matroska A_VORBIS CodecPrivate carries {} header(s), expected 3",
+                    headers.len()
+                ));
+            }
+            let mut decoder = oc_vorbis::Decoder::from_headers(headers[0], headers[1], headers[2])
+                .map_err(|e| e.to_string())?;
+            let mut samples: Vec<f32> = Vec::new();
+            let mut frames = 0usize;
+            // Matroska carries the end-of-stream padding as BlockGroup
+            // DiscardPadding (positive = drop from the tail, negative =
+            // drop from the front).  Vorbis has no encoder priming delay,
+            // so CodecDelay is only the seek pre-roll and is not trimmed.
+            let mut discard_ns: i64 = 0;
+            for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
+                let produced = decoder
+                    .decode_packet(sample.data)
+                    .map_err(|error| format!("sample {frames}: {error}"))?;
+                samples.extend_from_slice(&produced);
+                if sample.discard_padding_ns != 0 {
+                    discard_ns = discard_ns.saturating_add(sample.discard_padding_ns);
+                }
+                frames += 1;
+            }
+            let info = decoder
+                .info()
+                .ok_or_else(|| "Vorbis headers missing identification".to_string())?;
+            eprintln!("decoded {frames} Matroska Vorbis sample(s)");
+            let pcm = oc_vorbis::Pcm {
+                sample_rate: info.sample_rate,
+                channels: info.channels,
+                samples,
+                vendor: decoder.vendor().to_string(),
+                comments: decoder.comments().to_vec(),
+            };
+            let mut samples = pcm.wave_ordered_samples();
+            let pad = (discard_ns as f64 * pcm.sample_rate as f64 / 1e9).round() as i64
+                * pcm.channels as i64;
+            if pad > 0 {
+                let keep = samples.len().saturating_sub(pad as usize);
+                samples.truncate(keep);
+            } else if pad < 0 {
+                let skip = (-pad) as usize;
+                let n = samples.len();
+                samples = samples.into_iter().skip(skip.min(n)).collect();
             }
             Ok(Wav {
                 channels: pcm.channels as u16,

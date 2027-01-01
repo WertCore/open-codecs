@@ -12,6 +12,12 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
 if (-not (Test-Path $ff)) {
+    # Worktrees do not carry the repo-local tools directory; fall back to
+    # the main checkout's copy so the suite also runs there.
+    $fallback = [System.IO.Path]::GetFullPath((Join-Path $root '..\..\.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'))
+    if (Test-Path $fallback) { $ff = $fallback }
+}
+if (-not (Test-Path $ff)) {
     Write-Host "SKIP: FFmpeg not found at $ff"
     exit 0
 }
