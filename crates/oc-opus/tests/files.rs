@@ -65,8 +65,14 @@ fn celt_is_the_same_but_for_rounding() {
 #[test]
 fn silk_and_hybrid_sound_the_same() {
     let files: [(&[u8], &[u8]); 2] = [
-        (include_bytes!("data/stereo.opus"), include_bytes!("data/stereo.f32")),
-        (include_bytes!("data/mono_fec.opus"), include_bytes!("data/mono_fec.f32")),
+        (
+            include_bytes!("data/stereo.opus"),
+            include_bytes!("data/stereo.f32"),
+        ),
+        (
+            include_bytes!("data/mono_fec.opus"),
+            include_bytes!("data/mono_fec.f32"),
+        ),
     ];
     for (file, reference) in files {
         let (largest, error) = compare(file, reference);

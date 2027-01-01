@@ -232,18 +232,14 @@ mod tests {
 
     #[test]
     fn the_shortcuts_are_the_same_as_the_general_case() {
-        let data: Vec<u8> = (0..200u32).map(|i| (i * i * 37 >> 3) as u8).collect();
+        let data: Vec<u8> = (0..200u32).map(|i| ((i * i * 37) >> 3) as u8).collect();
         let (mut a, mut b) = (RangeDecoder::new(&data), RangeDecoder::new(&data));
         let distribution = [0, 3u8, 0, 60, 1, 128, 64];
         for round in 0..150 {
             let log = 1 + round % 15;
             let total = 1 << log;
             let set = b.peek(total) == total - 1;
-            b.take(
-                if set { total - 1 } else { 0 },
-                total - !set as u32,
-                total,
-            );
+            b.take(if set { total - 1 } else { 0 }, total - !set as u32, total);
             assert_eq!(a.bit(log), set);
 
             let number = b.peek(256);

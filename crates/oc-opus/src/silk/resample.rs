@@ -19,8 +19,8 @@ const MOST: usize = 2 * 320;
 /// goes from 0.17 to 0.33 of the doubled rate, from the theta functions. Each
 /// belongs to a section `(a + z) / (1 + a z)` of its branch. A narrower transition
 /// turns the phases near the edge more, where CELT goes on in hybrid frames.
-const EVEN: [f32; 3] = [0.028_094_832, 0.235_912_194, 0.601_591_288];
-const ODD: [f32; 3] = [0.109_256_931, 0.400_581_374, 0.849_526_151];
+const EVEN: [f32; 3] = [0.028_094_832, 0.235_912_19, 0.601_591_3];
+const ODD: [f32; 3] = [0.109_256_93, 0.400_581_36, 0.849_526_17];
 /// How late that is for low sound, in samples of twice the rate.
 const HALF_BAND_DELAY: f64 = 3.6247;
 
@@ -84,7 +84,11 @@ impl Upsampler {
             pair[1] = all_pass(&mut self.odd, &ODD, sample.into());
         }
         // So many output samples come from `step` of the doubled ones.
-        let (group, step) = if self.rate == 12 { (2, 1) } else { (3, self.rate / 8) };
+        let (group, step) = if self.rate == 12 {
+            (2, 1)
+        } else {
+            (3, self.rate / 8)
+        };
         for (index, out) in out.chunks_exact_mut(group).enumerate() {
             for (out, (first, taps)) in out.iter_mut().zip(&self.phases) {
                 let from = &doubled[index * step + first..][..TAPS];

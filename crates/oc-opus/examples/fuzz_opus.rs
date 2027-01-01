@@ -161,5 +161,8 @@ fn main() {
             println!("{} rounds", round + 1);
         }
     }
-    println!("{rounds} rounds, {decoded} packets decoded, slowest {:.1} ms", slowest * 1e3);
+    println!(
+        "{rounds} rounds, {decoded} packets decoded, slowest {:.1} ms",
+        slowest * 1e3
+    );
 }

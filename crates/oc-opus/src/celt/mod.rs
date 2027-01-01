@@ -192,7 +192,14 @@ impl Celt {
             total: size - for_collapse,
             inversion,
         };
-        let masks = bands::read(range, shape, &options, &allocation, spectrum, &mut self.seed);
+        let masks = bands::read(
+            range,
+            shape,
+            &options,
+            &allocation,
+            spectrum,
+            &mut self.seed,
+        );
         let fill_up = may_collapse && range.raw(1) == 1;
         energy::read_last(range, shape, &allocation, &mut self.energies);
         if fill_up {
@@ -236,7 +243,11 @@ impl Celt {
                 let lowest = lowest.fold(f32::INFINITY, f32::min);
                 let rise = (self.energies[channel][band] - lowest).max(0.0);
                 // Short blocks do not have the energy of long ones.
-                let scale = if lm == 3 { 2.0 * std::f32::consts::SQRT_2 } else { 2.0 };
+                let scale = if lm == 3 {
+                    2.0 * std::f32::consts::SQRT_2
+                } else {
+                    2.0
+                };
                 let size = (scale * exp2(-rise)).min(most) / (bins as f32).sqrt();
                 let vector = &mut spectrum.0[channel][EDGES[band] << lm..][..bins];
                 for block in (0..shape.blocks()).filter(|block| mask >> block & 1 == 0) {
@@ -358,12 +369,12 @@ fn read_resolution(range: &mut RangeDecoder, shape: &Shape) -> [i32; BANDS] {
     let mut flags = [0; BANDS];
     let (mut flag, mut any) = (0, 0);
     let mut log = first;
-    for band in shape.start..shape.end {
+    for place in &mut flags[shape.start..shape.end] {
         if range.left() - reserved >= log as i32 {
             flag ^= range.bit(log) as usize;
             any |= flag;
         }
-        flags[band] = flag;
+        *place = flag;
         log = others;
     }
     let matters = changes[0][any] != changes[1][any];

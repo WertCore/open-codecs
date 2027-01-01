@@ -39,8 +39,14 @@ impl State {
         }
         self.order = order;
         self.pitch = (parameters.signal == Signal::Voiced).then(|| {
-            let sum: i32 = parameters.pitch.filters[last].iter().map(|&tap| i32::from(tap)).sum();
-            (parameters.pitch.lags[last], (sum as f32 / 128.0).clamp(0.0, 1.0))
+            let sum: i32 = parameters.pitch.filters[last]
+                .iter()
+                .map(|&tap| i32::from(tap))
+                .sum();
+            (
+                parameters.pitch.lags[last],
+                (sum as f32 / 128.0).clamp(0.0, 1.0),
+            )
         });
         self.gain = gain;
         self.level = 1.0;
@@ -86,7 +92,10 @@ impl Channel {
             let end = state.level * exp2(FADE * length as f32 / (10 * band.rate) as f32);
             let step = (end - state.level) / length as f32;
             for i in size..size + length {
-                state.seed = state.seed.wrapping_mul(196_314_165).wrapping_add(907_633_515);
+                state.seed = state
+                    .seed
+                    .wrapping_mul(196_314_165)
+                    .wrapping_add(907_633_515);
                 let random = state.seed as i32 as f32 / (1u32 << 31) as f32;
                 excitation[i] = tonal * excitation[i - lag] + noisy * noise * random;
                 out[i] = excitation[i] + predict(&out, i);

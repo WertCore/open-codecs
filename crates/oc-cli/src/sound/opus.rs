@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use oc_opus::{AccessUnit, Decoder, Head, MOST_SAMPLES};
 
+use super::output::{Format, Writer};
 use super::packets::{Finder, Found, Packets, Source};
 use super::pages::{headers, Mapping, Note, Pages};
-use super::output::{Format, Writer};
 use super::track::{Codec, Track};
 use super::{play, Played, Span};
 
@@ -199,13 +199,19 @@ impl Opus {
         let mut all = Played::default();
         loop {
             let channels = self.order.len();
-            let decode = |packet: &[u8], out: &mut Vec<f32>| {
-                self.decode(packet, out).map(|()| packet.len())
-            };
-            let played = play(packets, span, channels, LONGEST, decode, |silent, samples| {
-                writer.silence(silent, samples.len())?;
-                writer.floats(samples)
-            })?;
+            let decode =
+                |packet: &[u8], out: &mut Vec<f32>| self.decode(packet, out).map(|()| packet.len());
+            let played = play(
+                packets,
+                span,
+                channels,
+                LONGEST,
+                decode,
+                |silent, samples| {
+                    writer.silence(silent, samples.len())?;
+                    writer.floats(samples)
+                },
+            )?;
             all.add(played);
             if !packets.changes_format() {
                 return Ok(all);
@@ -273,7 +279,10 @@ impl Opus {
         let channels = self.decoder.head().channels;
         if let (true, Some(end)) = (note.last_page, note.page_end) {
             let over = (self.position.unwrap_or(end) - end).max(0) as usize;
-            let left = self.decoded.len().saturating_sub(over.saturating_mul(channels));
+            let left = self
+                .decoded
+                .len()
+                .saturating_sub(over.saturating_mul(channels));
             self.decoded.truncate(left);
         }
         let skipped = self.skip.min(self.decoded.len() / channels);

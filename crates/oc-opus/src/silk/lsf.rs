@@ -83,11 +83,11 @@ impl Codebook {
         let mut residual = 0;
         for k in (0..order).rev() {
             let predicted = match lists.get(k) {
-                Some(&list) => residual * t::LSF_WEIGHTS[(list - b'A') as usize][k] >> 8,
+                Some(&list) => (residual * t::LSF_WEIGHTS[(list - b'A') as usize][k]) >> 8,
                 None => 0,
             };
             let index = i32::from(indices.residual[k]);
-            residual = predicted + (((index << 10) - index.signum() * 102) * self.step >> 16);
+            residual = predicted + ((((index << 10) - index.signum() * 102) * self.step) >> 16);
 
             let here = i32::from(vector[k]);
             let before = k.checked_sub(1).map_or(0, |k| vector[k].into());
@@ -181,7 +181,7 @@ fn weight(before: i32, here: i32, after: i32) -> i32 {
     let length = 32 - square.leading_zeros() as i32;
     let part = (square >> (length - 8)) & 127;
     let root = if length & 1 != 0 { 32768 } else { 46214 } >> ((32 - length) >> 1);
-    root + (213 * part * root >> 16)
+    root + ((213 * part * root) >> 16)
 }
 
 /// The first coefficients of the product of every second pair of roots, in Q16.
@@ -191,7 +191,13 @@ fn polynomial(cosines: &[i64], first: usize) -> [i32; MOST_ORDER / 2 + 1] {
     for (k, &cosine) in cosines[first..].iter().step_by(2).enumerate() {
         let before = product;
         // The products are symmetric.
-        let at = |j: usize| if j == k + 1 { k.checked_sub(1).map_or(0, |j| before[j]) } else { before[j] };
+        let at = |j: usize| {
+            if j == k + 1 {
+                k.checked_sub(1).map_or(0, |j| before[j])
+            } else {
+                before[j]
+            }
+        };
         for j in 1..=k + 1 {
             let middle = (cosine * i64::from(before[j - 1]) + 32768) >> 16;
             let low = if j >= 2 { before[j - 2] } else { 0 };
@@ -249,15 +255,15 @@ fn is_stable(filter: &[i16]) -> bool {
             return false;
         }
         let reflection = -i64::from(a[k]) << 7;
-        let divisor = (1i64 << 30) - (reflection * reflection >> 32);
-        inverse_gain = (inverse_gain * divisor >> 32) << 2;
+        let divisor = (1i64 << 30) - ((reflection * reflection) >> 32);
+        inverse_gain = ((inverse_gain * divisor) >> 32) << 2;
         if inverse_gain < 107_374 {
             return false;
         }
         let bits = 64 - divisor.leading_zeros();
         let rough = ((1i64 << 29) - 1) / (divisor >> (bits - 15));
-        let error = (1i64 << 29) - ((divisor << (31 - bits)) * rough >> 16);
-        let gain = (rough << 16) + (error * rough >> 13);
+        let error = (1i64 << 29) - (((divisor << (31 - bits)) * rough) >> 16);
+        let gain = (rough << 16) + ((error * rough) >> 13);
         let row = a;
         for n in 0..k {
             let product = i64::from(row[k - n - 1]) * reflection;

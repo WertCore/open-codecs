@@ -137,7 +137,8 @@ mod tests {
         let silent = (bins - OVERLAP) / 2;
         let weight = |n: usize| {
             let n = n.min(2 * bins - 1 - n);
-            n.checked_sub(silent).map_or(0.0, |n| if n < OVERLAP { window[n] } else { 1.0 })
+            n.checked_sub(silent)
+                .map_or(0.0, |n| if n < OVERLAP { window[n] } else { 1.0 })
         };
         let value = |k: usize| {
             let term = |n: usize| {

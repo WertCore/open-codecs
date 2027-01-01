@@ -46,7 +46,9 @@ fn play_track(name: &str, mut track: Track) -> Result<(Played, Vec<Vec<f32>>), S
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let samples = bytes.chunks_exact(4);
-        samples.map(|s| f32::from_le_bytes(s.try_into().unwrap())).collect()
+        samples
+            .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+            .collect()
     });
     let parts = parts.collect();
     Ok((played, parts))
@@ -157,7 +159,9 @@ fn movie(config: &[u8], packets: Vec<Vec<u8>>) -> oc_ts::Movie {
 #[test]
 fn access_units_and_their_trims() {
     let mut source: Box<dyn Source> = Box::new(Cursor::new(STEREO));
-    let mut packets = headers(&mut source, MAPPING.starts, usize::MAX).unwrap().unwrap();
+    let mut packets = headers(&mut source, MAPPING.starts, usize::MAX)
+        .unwrap()
+        .unwrap();
     packets.drain(..2);
     let count = packets.len();
     let units = packets.iter().enumerate().map(|(number, packet)| {

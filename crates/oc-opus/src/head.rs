@@ -83,7 +83,9 @@ impl Head {
             let mut bytes = [0; 4];
             bytes[..size].copy_from_slice(&fixed[at..at + size]);
             order(&mut bytes[..size]);
-            bytes[..size].iter().fold(0, |sum, &byte| sum << 8 | u32::from(byte))
+            bytes[..size]
+                .iter()
+                .fold(0, |sum, &byte| sum << 8 | u32::from(byte))
         };
         let channels = usize::from(fixed[0]);
         let family = fixed[9];
@@ -94,7 +96,11 @@ impl Head {
             0 if channels > 2 => {
                 return Err(Error::Malformed("more than 2 channels in mapping family 0"));
             }
-            0 => (1, channels - 1, Mapping::Channels((0..channels).map(Some).collect())),
+            0 => (
+                1,
+                channels - 1,
+                Mapping::Channels((0..channels).map(Some).collect()),
+            ),
             1 if channels > 8 => {
                 return Err(Error::Malformed("more than 8 channels in mapping family 1"));
             }
@@ -138,11 +144,7 @@ impl Head {
 const TRUNCATED: Error = Error::Malformed("truncated identification header");
 
 /// The channel mapping table.
-fn read_table(
-    table: &[u8],
-    channels: usize,
-    family: u8,
-) -> Result<(usize, usize, Mapping), Error> {
+fn read_table(table: &[u8], channels: usize, family: u8) -> Result<(usize, usize, Mapping), Error> {
     let &[streams, coupled, ref rest @ ..] = table else {
         return Err(TRUNCATED);
     };
@@ -190,7 +192,10 @@ mod tests {
     #[test]
     fn fields_in_both_orders() {
         let ogg = head(2, 0, &[]).unwrap();
-        assert_eq!((ogg.channels, ogg.pre_skip, ogg.input_rate), (2, 312, 44100));
+        assert_eq!(
+            (ogg.channels, ogg.pre_skip, ogg.input_rate),
+            (2, 312, 44100)
+        );
         assert_eq!((ogg.gain, ogg.streams, ogg.coupled), (-256, 1, 1));
         let mp4 = Head::parse_box(&[0, 2, 1, 0x38, 0, 0, 0xAC, 0x44, 0xFF, 0, 0]);
         assert_eq!(mp4, Ok(ogg));

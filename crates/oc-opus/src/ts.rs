@@ -186,7 +186,10 @@ mod tests {
         let header = [0x7F, 0xFC, 255, 1, 0x01, 0x38, 0x02, 0x00, 2, 9, 9];
         let data = [&header[..], &[5; 256], &plain].concat();
         let (first, rest) = AccessUnit::parse(&data).unwrap();
-        assert_eq!((first.packet, first.start_trim, first.end_trim), (&[5; 256][..], 312, 512));
+        assert_eq!(
+            (first.packet, first.start_trim, first.end_trim),
+            (&[5; 256][..], 312, 512)
+        );
         assert_eq!(rest, plain);
         for end in 1..header.len() + 256 {
             let result = AccessUnit::parse(&data[..end]);
@@ -218,7 +221,10 @@ mod tests {
         // 3 channels of 2 streams, one of them coupled: 01 01 00 10 11 and padding.
         let head = parse(&[0x81, 3, 255, 0b0101_0010, 0b1100_0000]).unwrap();
         assert_eq!((head.streams, head.coupled), (2, 1));
-        assert_eq!(head.mapping, Mapping::Channels(vec![Some(0), Some(2), None]));
+        assert_eq!(
+            head.mapping,
+            Mapping::Channels(vec![Some(0), Some(2), None])
+        );
         assert_eq!(parse(&[0x81, 2, 0]), parse(&[2]));
         assert!(parse(&[0x81, 3, 255, 0b1101_0010, 0]).is_err());
         assert!(parse(&[0x81, 3, 255, 0b0101_0010]).is_err());

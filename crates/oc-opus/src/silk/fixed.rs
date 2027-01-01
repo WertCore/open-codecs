@@ -55,7 +55,7 @@ pub fn ratio(a: i32, b: i32) -> i32 {
 /// An approximation of `2^(log / 128)` (section 4.2.7.4).
 pub fn exp2(log: i32) -> i32 {
     let (whole, part) = (log >> 7, log & 127);
-    (1 << whole) + ((-174 * part * (128 - part) >> 16) + part) * ((1 << whole) >> 7)
+    (1 << whole) + (((-174 * part * (128 - part)) >> 16) + part) * ((1 << whole) >> 7)
 }
 
 #[cfg(test)]
@@ -65,7 +65,7 @@ mod tests {
     #[test]
     fn divisions_are_nearly_right() {
         let gains: Vec<i32> = (0..64)
-            .map(|i| exp2((0x1D_1C71 * i >> 16) + 2090))
+            .map(|i| exp2(((0x1D_1C71 * i) >> 16) + 2090))
             .collect();
         assert_eq!((gains[0], gains[63]), (81920, 1_686_110_208));
         for &a in &gains {

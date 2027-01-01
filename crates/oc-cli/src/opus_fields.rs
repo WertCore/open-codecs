@@ -21,11 +21,17 @@ pub fn of_head(head: Result<Head, oc_opus::Error>) -> Fields {
     let streams = format!("{}, {} of them coupled", head.streams, head.coupled);
     vec![
         ("audio", format!("Opus, 48000 Hz, {} ch", head.channels)),
-        ("channel mapping", format!("family {} ({family})", head.family)),
+        (
+            "channel mapping",
+            format!("family {} ({family})", head.family),
+        ),
         ("streams", streams),
         ("pre-skip", format!("{} samples", head.pre_skip)),
         ("input sample rate", format!("{} Hz", head.input_rate)),
-        ("output gain", format!("{:.2} dB", f32::from(head.gain) / 256.0)),
+        (
+            "output gain",
+            format!("{:.2} dB", f32::from(head.gain) / 256.0),
+        ),
     ]
 }
 
@@ -72,7 +78,9 @@ pub fn of_ogg(file: impl std::io::Read) -> std::io::Result<Vec<(u32, Fields)>> {
     let mut reader = oc_ogg::Reader::new(file);
     let mut packet = Vec::new();
     while let Some(found) = reader.next_packet(&mut packet)? {
-        let current = streams.iter_mut().find(|s| s.open && s.serial == found.serial);
+        let current = streams
+            .iter_mut()
+            .find(|s| s.open && s.serial == found.serial);
         if found.first {
             if let Some(stream) = current {
                 stream.open = false;

@@ -49,6 +49,10 @@ fn main() {
             fastest = fastest.min(start.elapsed().as_secs_f64());
         }
         let length = samples as f64 / 48_000.0;
-        println!("{path}: {length:.1} s of sound in {:.1} ms, {:.0} times as fast", fastest * 1e3, length / fastest);
+        println!(
+            "{path}: {length:.1} s of sound in {:.1} ms, {:.0} times as fast",
+            fastest * 1e3,
+            length / fastest
+        );
     }
 }

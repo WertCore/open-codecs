@@ -237,7 +237,8 @@ impl StreamDecoder {
             ..shape(toc, BRIDGE)
         };
         let inversion = self.inversion;
-        self.celt.decode(&mut range, shape, self.outputs, inversion, &mut self.bridge);
+        self.celt
+            .decode(&mut range, shape, self.outputs, inversion, &mut self.bridge);
         range.range()
     }
 
@@ -259,7 +260,8 @@ impl StreamDecoder {
                 self.silk.reset();
             }
             let layout = silk_layout(toc);
-            self.silk.decode(&mut range, layout, self.outputs, &mut self.frame);
+            self.silk
+                .decode(&mut range, layout, self.outputs, &mut self.frame);
             redundancy = read_redundancy(&mut range, mode, data);
             if redundancy.is_some() {
                 extended = false;
@@ -284,7 +286,8 @@ impl StreamDecoder {
             let shape = shape(toc, size);
             if range.size() > 8 {
                 let inversion = self.inversion;
-                self.celt.decode(&mut range, shape, self.outputs, inversion, &mut self.frame);
+                self.celt
+                    .decode(&mut range, shape, self.outputs, inversion, &mut self.frame);
             } else {
                 self.celt.conceal(shape, self.outputs, &mut self.frame);
             }
@@ -292,7 +295,8 @@ impl StreamDecoder {
             // What CELT still has in its overlap comes out with a silent frame.
             let mut silence = RangeDecoder::new(&[0xFF, 0xFF]);
             let shape = shape(toc, SHORT);
-            self.celt.decode(&mut silence, shape, self.outputs, true, &mut self.frame);
+            self.celt
+                .decode(&mut silence, shape, self.outputs, true, &mut self.frame);
         }
 
         if let Some(data) = at_end {
@@ -303,7 +307,9 @@ impl StreamDecoder {
         for (frame, bridge) in self.frame.iter_mut().zip(&*self.bridge).take(self.outputs) {
             if at_end.is_some() {
                 let frame = &mut frame[size - SHORT..size];
-                for ((frame, &bridge), &weight) in frame.iter_mut().zip(&bridge[SHORT..]).zip(window) {
+                for ((frame, &bridge), &weight) in
+                    frame.iter_mut().zip(&bridge[SHORT..]).zip(window)
+                {
                     *frame += weight * weight * (bridge - *frame);
                 }
             } else if at_start.is_some() || extended {

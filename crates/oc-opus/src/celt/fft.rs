@@ -138,10 +138,20 @@ impl Radix<5> for Small {
         const SINES: [f32; 2] = [0.951_056_5, 0.587_785_25];
         let (outer, inner) = (b.plus(e), c.plus(d));
         let (outer_d, inner_d) = (b.minus(e), c.minus(d));
-        let first = a.plus(outer.scaled(COSINES[0])).plus(inner.scaled(COSINES[1]));
-        let second = a.plus(outer.scaled(COSINES[1])).plus(inner.scaled(COSINES[0]));
-        let first_t = outer_d.scaled(SINES[0]).plus(inner_d.scaled(SINES[1])).turned();
-        let second_t = outer_d.scaled(SINES[1]).minus(inner_d.scaled(SINES[0])).turned();
+        let first = a
+            .plus(outer.scaled(COSINES[0]))
+            .plus(inner.scaled(COSINES[1]));
+        let second = a
+            .plus(outer.scaled(COSINES[1]))
+            .plus(inner.scaled(COSINES[0]));
+        let first_t = outer_d
+            .scaled(SINES[0])
+            .plus(inner_d.scaled(SINES[1]))
+            .turned();
+        let second_t = outer_d
+            .scaled(SINES[1])
+            .minus(inner_d.scaled(SINES[0]))
+            .turned();
         [
             a.plus(outer).plus(inner),
             first.plus(first_t),
@@ -258,7 +268,9 @@ where
     Small: Radix<R>,
 {
     let apart = from.len() / R;
-    let groups = to.chunks_exact_mut(R * stride).zip(roots.chunks_exact(R - 1));
+    let groups = to
+        .chunks_exact_mut(R * stride)
+        .zip(roots.chunks_exact(R - 1));
     for (group, (out, roots)) in groups.enumerate() {
         for q in 0..stride {
             let at = group * stride + q;

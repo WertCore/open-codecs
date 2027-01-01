@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use oc_vorbis::{Decoder, Info};
 
+use super::output::{Format, Writer};
 use super::packets::{Packets, Source};
 use super::pages::{headers, Mapping, Note, Pages};
-use super::output::{Format, Writer};
 use super::track::{Codec, Track};
 use super::{play, Played, Span};
 
@@ -47,7 +47,9 @@ pub fn ogg(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
             // The channels and the sample rate.
             format: |packet| {
                 let bytes = packet.get(11..16).unwrap_or_default();
-                bytes.iter().fold(0, |all, &byte| all << 8 | u64::from(byte))
+                bytes
+                    .iter()
+                    .fold(0, |all, &byte| all << 8 | u64::from(byte))
             },
             samples: |_| 0,
         },
@@ -109,13 +111,19 @@ impl Vorbis {
         let mut all = Played::default();
         loop {
             let (channels, longest) = (self.info.channels, self.longest());
-            let decode = |packet: &[u8], out: &mut Vec<f32>| {
-                self.decode(packet, out).map(|()| packet.len())
-            };
-            let played = play(packets, span, channels, longest, decode, |silent, samples| {
-                writer.silence(silent, samples.len())?;
-                writer.floats(samples)
-            })?;
+            let decode =
+                |packet: &[u8], out: &mut Vec<f32>| self.decode(packet, out).map(|()| packet.len());
+            let played = play(
+                packets,
+                span,
+                channels,
+                longest,
+                decode,
+                |silent, samples| {
+                    writer.silence(silent, samples.len())?;
+                    writer.floats(samples)
+                },
+            )?;
             all.add(played);
             if !packets.changes_format() {
                 return Ok(all);

@@ -99,7 +99,15 @@ impl Silk {
                 if channel.redundant[frame] {
                     let mut excitation = [0; MOST_SAMPLES];
                     let excitation = &mut excitation[..length];
-                    read_redundant(range, band, &flags[..coded], frame, n, &mut lags[n], excitation);
+                    read_redundant(
+                        range,
+                        band,
+                        &flags[..coded],
+                        frame,
+                        n,
+                        &mut lags[n],
+                        excitation,
+                    );
                 }
             }
         }
@@ -173,7 +181,8 @@ impl Silk {
                     let mut excitation = [0; MOST_SAMPLES];
                     let excitation = &mut excitation[..length];
                     let flags = &flags[..coded];
-                    let read = read_redundant(range, band, flags, frame, n, &mut lags[n], excitation);
+                    let read =
+                        read_redundant(range, band, flags, frame, n, &mut lags[n], excitation);
                     if let Some((new, only)) = read.stereo {
                         (weights, mid_only) = (new, only);
                     }
@@ -181,7 +190,11 @@ impl Silk {
                         *channel = Channel::default();
                     }
                     if n < outputs {
-                        samples.copy_from_slice(channel.synthesize(band, &read.parameters, excitation));
+                        samples.copy_from_slice(channel.synthesize(
+                            band,
+                            &read.parameters,
+                            excitation,
+                        ));
                     }
                 } else if n == 0 || !mid_only {
                     samples.copy_from_slice(channel.conceal(band, length));
@@ -319,7 +332,10 @@ fn read_weights(range: &mut RangeDecoder) -> [i32; 2] {
     let [first, second] = [joint / 5, joint % 5].map(|part| {
         let index = range.symbol(&tables::STEREO_COARSE) + 3 * part;
         let fine = range.symbol(&tables::STEREO_FINE) as i32;
-        let (low, high) = (tables::STEREO_WEIGHTS[index], tables::STEREO_WEIGHTS[index + 1]);
+        let (low, high) = (
+            tables::STEREO_WEIGHTS[index],
+            tables::STEREO_WEIGHTS[index + 1],
+        );
         low + scale(high - low, 6554) * (2 * fine + 1)
     });
     [first - second, second]
@@ -359,6 +375,7 @@ impl Unmix {
             round_shift(i32::from(change) * slope, 16)
         });
         let mut now = self.weights;
+        #[allow(clippy::needless_range_loop)]
         for n in 1..=length {
             if n <= 8 * rate {
                 now = [now[0] + steps[0], now[1] + steps[1]];

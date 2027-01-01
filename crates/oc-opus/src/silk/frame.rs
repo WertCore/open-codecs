@@ -8,13 +8,17 @@ use crate::range::RangeDecoder;
 pub const MOST_SAMPLES: usize = 320;
 pub const MOST_SUBFRAMES: usize = 4;
 
+/// The distribution of the pitch contours, and the lag offsets of each.
+type Contour = (&'static [u8], fn(usize) -> &'static [i8]);
+
 /// What depends on the audio bandwidth.
 pub struct Band {
     /// In kHz.
     pub rate: usize,
     pub lsf: &'static Codebook,
     lag_low: &'static [u8],
-    contours: [(&'static [u8], fn(usize) -> &'static [i8]); 2],
+    /// For 10 and 20 ms.
+    contours: [Contour; 2],
 }
 
 static NB: Band = Band {

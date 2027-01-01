@@ -51,7 +51,7 @@ impl Channel {
                 None => index,
             };
             self.gain_index = Some(index);
-            *gain = exp2((0x1D_1C71 * index >> 16) + 2090);
+            *gain = exp2(((0x1D_1C71 * index) >> 16) + 2090);
         }
         gains
     }
@@ -77,7 +77,7 @@ impl Channel {
             let mut between = old;
             for (value, &new) in between.iter_mut().zip(&new) {
                 let difference = i32::from(new) - i32::from(*value);
-                *value += (parameters.interpolation * difference >> 2) as i16;
+                *value += ((parameters.interpolation * difference) >> 2) as i16;
             }
             first = band.lsf.filter(&between);
             interpolated = true;
@@ -133,7 +133,8 @@ impl Channel {
         }
 
         let last = subframes - 1;
-        self.conceal.remember(&second, order, gains[last], parameters, last);
+        self.conceal
+            .remember(&second, order, gains[last], parameters, last);
         self.keep(length);
         &self.signal[PAST - length..PAST]
     }
@@ -152,7 +153,11 @@ impl Channel {
     pub(super) fn set_state(&mut self, gain: i32) {
         self.gain = gain;
         self.gain_index = None;
-        for (value, &sample) in self.state.iter_mut().zip(&self.signal[PAST - MOST_ORDER..PAST]) {
+        for (value, &sample) in self
+            .state
+            .iter_mut()
+            .zip(&self.signal[PAST - MOST_ORDER..PAST])
+        {
             let exact = (i64::from(sample) << 30) / i64::from(gain);
             *value = exact.clamp(-(1 << 30), 1 << 30) as i32;
         }
@@ -162,9 +167,11 @@ impl Channel {
 /// What the filter does not predict of the sample at `i`.
 fn whiten(signal: &[i16], i: usize, filter: &[i16]) -> i16 {
     let before = signal[i - filter.len()..i].iter().rev();
-    let sum = before.zip(filter).fold(0i32, |sum, (&sample, &coefficient)| {
-        sum.wrapping_add(i32::from(sample) * i32::from(coefficient))
-    });
+    let sum = before
+        .zip(filter)
+        .fold(0i32, |sum, (&sample, &coefficient)| {
+            sum.wrapping_add(i32::from(sample) * i32::from(coefficient))
+        });
     let difference = (i32::from(signal[i]) << 12).wrapping_sub(sum);
     to_i16(round_shift(difference, 12))
 }
@@ -186,9 +193,12 @@ fn synthesize<const ORDER: usize>(
     }
     for (i, (&residual, out)) in residual.iter().zip(out).enumerate() {
         let before = &past[MOST_ORDER + i - ORDER..MOST_ORDER + i];
-        let sum = before.iter().zip(&taps).fold(ORDER as i32 / 2, |sum, (&a, &b)| {
-            sum.wrapping_add(scale(a, b))
-        });
+        let sum = before
+            .iter()
+            .zip(&taps)
+            .fold(ORDER as i32 / 2, |sum, (&a, &b)| {
+                sum.wrapping_add(scale(a, b))
+            });
         let value = residual.wrapping_add(sum << 4);
         past[MOST_ORDER + i] = value;
         *out = to_i16(round_shift(scale(value, gain), 8));

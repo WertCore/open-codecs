@@ -276,7 +276,7 @@ mod tests {
             }
             i
         }
-        let data: Vec<u8> = (0..3000u32).map(|i| (i * 7919 >> 5) as u8).collect();
+        let data: Vec<u8> = (0..3000u32).map(|i| ((i * 7919) >> 5) as u8).collect();
         for (n, k) in [(2, 5), (3, 4), (5, 3), (4, 7), (6, 1)] {
             let (mut a, mut b) = (RangeDecoder::new(&data), RangeDecoder::new(&data));
             for _ in 0..200 {

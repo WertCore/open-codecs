@@ -80,9 +80,16 @@ impl Celt {
         let best = |range: std::ops::Range<usize>, signal: &[f32], length: usize| {
             range
                 .map(|period| (alike(signal, period, length), period))
-                .fold((0.0, 0), |best, next| if next.0 > best.0 { next } else { best })
+                .fold(
+                    (0.0, 0),
+                    |best, next| if next.0 > best.0 { next } else { best },
+                )
         };
-        let (_, rough) = best(PERIODS.start / PART..PERIODS.end / PART, &few, LENGTH / PART);
+        let (_, rough) = best(
+            PERIODS.start / PART..PERIODS.end / PART,
+            &few,
+            LENGTH / PART,
+        );
         let near = (rough * PART).saturating_sub(PART).max(PERIODS.start);
         let (likeness, period) = best(near..near + 2 * PART + 1, &sum, LENGTH);
         (likeness > 0.6).then_some(period)

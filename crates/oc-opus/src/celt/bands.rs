@@ -6,7 +6,7 @@
 use super::allocation::Allocation;
 use super::pulses::{self, log2_eighths, WIDEST};
 use super::tables::{BANDS, EDGES};
-use super::vector::{haar, interleave, deinterleave, normalize, rotate_back, scale};
+use super::vector::{deinterleave, haar, interleave, normalize, rotate_back, scale};
 use super::{Shape, Spectrum};
 use crate::range::RangeDecoder;
 
@@ -45,9 +45,7 @@ pub fn read(
     spectrum: &mut Spectrum,
     seed: &mut u32,
 ) -> Masks {
-    let &Shape {
-        start, end, lm, ..
-    } = shape;
+    let &Shape { start, end, lm, .. } = shape;
     let edge = |band: usize| EDGES[band] << lm;
     let blocks = shape.blocks();
     let stereo = shape.channels == 2;
@@ -105,7 +103,9 @@ pub fn read(
             let last = (donor..band).find(|&b| edge(b) >= low + n).unwrap_or(band);
             for (fill, masks) in fill.iter_mut().zip(&masks) {
                 let bands = first..last.max(first + 1);
-                *fill = masks[bands].iter().fold(0, |all, &mask| all | u32::from(mask));
+                *fill = masks[bands]
+                    .iter()
+                    .fold(0, |all, &mask| all | u32::from(mask));
             }
             if !stereo {
                 fill[1] = fill[0];
@@ -134,7 +134,11 @@ pub fn read(
         let (x, y) = (&mut x[bins.clone()], &mut y[bins.clone()]);
         let [done_x, done_y] = &mut done;
         let (out_x, out_y) = (&mut done_x[bins.clone()], &mut done_y[bins]);
-        let block = Block { blocks, lm: lm as i32, resolution };
+        let block = Block {
+            blocks,
+            lm: lm as i32,
+            resolution,
+        };
         if dual {
             masks[0][band] = reader.single(x, bits / 2, block, fold_x, fill[0], 1.0, Some(out_x));
             masks[1][band] = reader.single(y, bits / 2, block, fold_y, fill[1], 1.0, Some(out_y));
@@ -244,7 +248,11 @@ impl Reader<'_, '_> {
             deinterleave(fold, strides, long, &mut space);
         }
 
-        let block = Block { blocks, lm, resolution };
+        let block = Block {
+            blocks,
+            lm,
+            resolution,
+        };
         let mut mask = self.part(x, bits, block, fold.as_deref(), fill, gain);
 
         if blocks > 1 {
@@ -288,7 +296,7 @@ impl Reader<'_, '_> {
         if block.blocks == 1 {
             fill = (fill & 1) | fill << 1;
         }
-        let blocks = (block.blocks + 1) / 2;
+        let blocks = block.blocks.div_ceil(2);
         let before = self.range.used_eighths();
         let steps = angle_steps(n, bits, false);
         let angle = match steps {
@@ -315,7 +323,11 @@ impl Reader<'_, '_> {
             Some(fold) => (Some(&fold[..n]), Some(&fold[n..])),
             None => (None, None),
         };
-        let inner = Block { blocks, lm, ..block };
+        let inner = Block {
+            blocks,
+            lm,
+            ..block
+        };
         let (gain_a, gain_b) = (gain * split.first, gain * split.second);
         let shift = block.blocks / 2;
         let (bits_a, bits_b) = split.share(bits);
@@ -446,7 +458,11 @@ impl Reader<'_, '_> {
             };
             mask = self.single(long, bits - side_bits, block, fold, fill, 1.0, Some(out));
             (short[0], short[1]) = (-sign * long[1], sign * long[0]);
-            let (x, y) = if split.angle > 8192 { (short, long) } else { (long, short) };
+            let (x, y) = if split.angle > 8192 {
+                (short, long)
+            } else {
+                (long, short)
+            };
             for (x, y) in x.iter_mut().zip(y) {
                 let (mid, side) = (split.first * *x, split.second * *y);
                 (*x, *y) = (mid - side, mid + side);
@@ -592,7 +608,7 @@ fn read_triangular(range: &mut RangeDecoder, steps: u32) -> u32 {
         range.take(below(step), below(step + 1), total);
         step
     } else {
-        let rest = (square_root(8 * (total - number - 1) + 1) + 1) / 2;
+        let rest = square_root(8 * (total - number - 1) + 1).div_ceil(2);
         // `rest` more steps are at least as far from the middle.
         range.take(total - below(rest), total - below(rest - 1), total);
         steps + 1 - rest
@@ -619,5 +635,7 @@ fn join_bits(mask: u32) -> u32 {
 
 /// Two bits for every one.
 fn part_bits(mask: u32) -> u32 {
-    (0..8).fold(0, |parted, bit| parted | (mask >> bit & 1) * 3 << (2 * bit))
+    (0..8).fold(0, |parted, bit| {
+        parted | ((mask >> bit & 1) * 3) << (2 * bit)
+    })
 }

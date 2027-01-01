@@ -185,7 +185,9 @@ pub fn samples(data: &[u8]) -> Option<usize> {
 }
 
 fn take(data: &mut &[u8]) -> Result<u8, Error> {
-    let (&first, rest) = data.split_first().ok_or(Error::Malformed("truncated packet"))?;
+    let (&first, rest) = data
+        .split_first()
+        .ok_or(Error::Malformed("truncated packet"))?;
     *data = rest;
     Ok(first)
 }
@@ -251,7 +253,10 @@ mod tests {
     fn packets_that_say_where_they_end() {
         let data = [&[0, 3][..], &[1; 3], &[9; 5]].concat();
         let (packet, rest) = Packet::parse_delimited(&data).unwrap();
-        assert_eq!((packet.frames(), rest), (&[&[1u8; 3][..]][..], &[9u8; 5][..]));
+        assert_eq!(
+            (packet.frames(), rest),
+            (&[&[1u8; 3][..]][..], &[9u8; 5][..])
+        );
         let data = [&[3, 128 | 64 | 2, 1, 2, 3][..], &[1; 5], &[0], &[9; 5]].concat();
         let (packet, rest) = Packet::parse_delimited(&data).unwrap();
         assert_eq!(packet.frames(), [&[1u8; 2][..], &[1; 3]]);

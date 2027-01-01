@@ -128,7 +128,10 @@ impl Decoder {
     fn is_plain(&self) -> bool {
         match &self.head.mapping {
             Mapping::Channels(channels) => {
-                let in_order = channels.iter().enumerate().all(|(n, &from)| from == Some(n));
+                let in_order = channels
+                    .iter()
+                    .enumerate()
+                    .all(|(n, &from)| from == Some(n));
                 self.streams.len() == 1 && in_order && channels.len() == self.streams[0].channels()
             }
             Mapping::Matrix(_) => false,

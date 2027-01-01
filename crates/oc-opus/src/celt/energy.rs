@@ -54,10 +54,10 @@ fn read_laplace(range: &mut RangeDecoder, [zero, decay]: [u8; 2]) -> i32 {
         // Each size has the negative number first, and then the positive.
         low = width;
         size = 1;
-        width = ((TOTAL - 32 - width) * (16384 - decay) >> 15) + 1;
+        width = (((TOTAL - 32 - width) * (16384 - decay)) >> 15) + 1;
         while width > 1 && number >= low + 2 * width {
             low += 2 * width;
-            width = ((2 * width - 2) * decay >> 15) + 1;
+            width = (((2 * width - 2) * decay) >> 15) + 1;
             size += 1;
         }
         if width <= 1 {
@@ -75,7 +75,12 @@ fn read_laplace(range: &mut RangeDecoder, [zero, decay]: [u8; 2]) -> i32 {
     size
 }
 
-pub fn read_fine(range: &mut RangeDecoder, shape: &Shape, allocation: &Allocation, energies: &mut Energies) {
+pub fn read_fine(
+    range: &mut RangeDecoder,
+    shape: &Shape,
+    allocation: &Allocation,
+    energies: &mut Energies,
+) {
     for band in shape.start..shape.end {
         let bits = allocation.fine[band];
         if bits > 0 {
@@ -88,7 +93,12 @@ pub fn read_fine(range: &mut RangeDecoder, shape: &Shape, allocation: &Allocatio
 }
 
 /// Uses bits that are left for one more bit of some bands.
-pub fn read_last(range: &mut RangeDecoder, shape: &Shape, allocation: &Allocation, energies: &mut Energies) {
+pub fn read_last(
+    range: &mut RangeDecoder,
+    shape: &Shape,
+    allocation: &Allocation,
+    energies: &mut Energies,
+) {
     let mut left = range.left();
     for second in [false, true] {
         for band in shape.start..shape.end {

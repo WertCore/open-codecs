@@ -46,16 +46,15 @@ fn fourier(x: &[(f64, f64)]) -> Vec<(f64, f64)> {
 fn spectra(samples: &[f32], channel: usize, channels: usize) -> Vec<[f32; BINS]> {
     let frames = samples.len() / channels;
     let count = (frames + STEP).saturating_sub(WINDOW) / STEP;
-    let weight = |n: usize| {
-        0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / (WINDOW - 1) as f64).cos()
-    };
+    let weight =
+        |n: usize| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / (WINDOW - 1) as f64).cos();
     let weights: Vec<f64> = (0..WINDOW).map(weight).collect();
     // Two windows at once, as the real and the imaginary part.
-    let sample = |window: usize, n: usize| match samples.get((window * STEP + n) * channels + channel)
-    {
-        Some(&sample) if window < count => f64::from(sample) * weights[n],
-        _ => 0.0,
-    };
+    let sample =
+        |window: usize, n: usize| match samples.get((window * STEP + n) * channels + channel) {
+            Some(&sample) if window < count => f64::from(sample) * weights[n],
+            _ => 0.0,
+        };
     let mut all = Vec::with_capacity(count + 1);
     for window in (0..count).step_by(2) {
         let x: Vec<_> = (0..WINDOW)
@@ -81,7 +80,9 @@ fn quality(reference: &[f32], ours: &[f32], channels: usize) -> f64 {
     if reference.len() != ours.len() {
         return f64::NEG_INFINITY;
     }
-    let mut x: Vec<_> = (0..channels).map(|c| spectra(reference, c, channels)).collect();
+    let mut x: Vec<_> = (0..channels)
+        .map(|c| spectra(reference, c, channels))
+        .collect();
     let mut y: Vec<_> = (0..channels).map(|c| spectra(ours, c, channels)).collect();
     let count = x[0].len();
     let mut last = vec![[0f32; BANDS]; channels];
@@ -222,7 +223,10 @@ fn main() -> ExitCode {
         let directory = Path::new(&directory);
         let start = |number| scope.spawn(move || check(directory, number));
         let threads: Vec<_> = (1..=12).map(start).collect();
-        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
     });
     let passed = results.iter().filter(|&&pass| pass).count();
     let failed = results.len() - passed;

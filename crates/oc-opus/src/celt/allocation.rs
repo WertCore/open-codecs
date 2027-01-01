@@ -42,8 +42,8 @@ pub fn caps(shape: &Shape) -> [i32; BANDS] {
     let (lm, channels) = (shape.lm, shape.channels);
     let mut caps = [0; BANDS];
     for (band, cap) in caps.iter_mut().enumerate() {
-        let size = channels as i32 * width(band) << lm;
-        *cap = (i32::from(CAPS[lm][channels - 1][band]) + 64) * size >> 2;
+        let size = (channels as i32 * width(band)) << lm;
+        *cap = ((i32::from(CAPS[lm][channels - 1][band]) + 64) * size) >> 2;
     }
     caps
 }
@@ -58,7 +58,7 @@ pub fn read_boosts(
     let (mut log, mut left) = (6, range.size() * BIT);
     let mut sum = 0;
     for band in shape.start..shape.end {
-        let size = shape.channels as i32 * width(band) << shape.lm;
+        let size = (shape.channels as i32 * width(band)) << shape.lm;
         let step = (size * BIT).min((6 * BIT).max(size));
         let mut next = log;
         while range.used_eighths() + next as i32 * BIT < left && boosts[band] < caps[band] {
@@ -123,7 +123,7 @@ impl Allocation {
         let mut least = [0; BANDS];
         let mut tilt = [0; BANDS];
         for band in bands.clone() {
-            least[band] = floor.max((3 * width(band) << lm << 3) >> 4);
+            least[band] = floor.max(((3 * width(band)) << lm << 3) >> 4);
             let slope = request.trim - 5 - lm as i32;
             let above = (end - band - 1) as i32;
             tilt[band] = (channels as i32 * width(band) * slope * above * (1 << (lm + 3))) >> 6;
@@ -134,7 +134,7 @@ impl Allocation {
         // The bits of a quality without and with its boosts.
         let plain = |row: usize, band: usize| {
             let bits = i32::from(ALLOCATION[band][row]);
-            match channels as i32 * width(band) * bits << lm >> 2 {
+            match (channels as i32 * width(band) * bits) << lm >> 2 {
                 0 => 0,
                 bits => (bits + tilt[band]).max(0),
             }
@@ -189,7 +189,7 @@ impl Allocation {
                 keep = band;
             }
         }
-        let want = |part: i32| move |band: usize| from[band] + (part * span[band] >> STEPS);
+        let want = |part: i32| move |band: usize| from[band] + ((part * span[band]) >> STEPS);
         let (mut low, mut high) = (0, 1 << STEPS);
         for _ in 0..STEPS {
             let middle = (low + high) / 2;
@@ -257,12 +257,12 @@ impl Allocation {
             dual,
             ..Allocation::default()
         };
-        for band in start..coded {
+        for (band, &bits) in bits.iter().enumerate().take(coded).skip(start) {
             let joint = channels == 2 && !dual && band < intensity;
-            result.share(band, bits[band], caps[band], lm, channels as i32, joint);
+            result.share(band, bits, caps[band], lm, channels as i32, joint);
         }
-        for band in coded..end {
-            result.fine[band] = bits[band] / floor;
+        for (band, &bits) in bits.iter().enumerate().take(end).skip(coded) {
+            result.fine[band] = bits / floor;
             result.second[band] = result.fine[band] < 1;
         }
         result
@@ -284,7 +284,7 @@ impl Allocation {
             let all_logs = freedom * log;
             let mut offset = (all_logs >> 1) - freedom * FINE_OFFSET;
             if size == 2 {
-                offset += freedom * BIT >> 2;
+                offset += (freedom * BIT) >> 2;
             }
             // The second and third bit come later.
             if bits + offset < freedom * 2 * BIT {
@@ -292,7 +292,7 @@ impl Allocation {
             } else if bits + offset < freedom * 3 * BIT {
                 offset += all_logs >> 3;
             }
-            let rounded = bits + offset + (freedom * BIT >> 1);
+            let rounded = bits + offset + ((freedom * BIT) >> 1);
             let fine = (rounded / (freedom * BIT)).max(0);
             let fine = fine.min(bits / BIT / channels).min(MOST_FINE);
             self.fine[band] = fine;
