@@ -62,10 +62,10 @@ impl Coefficients {
         }
     }
 
-    /// The blocks of a component, row by row, each with its column and row.
-    pub fn blocks(&self, index: usize) -> impl Iterator<Item = (usize, usize, &[i16; 64])> {
-        let Component { stride, blocks, .. } = &self.components[index];
-        blocks.iter().enumerate().map(move |(n, block)| (n % stride, n / stride, block))
+    /// Takes the blocks of a component out, row by row, with how many are in one.
+    pub fn take(&mut self, index: usize) -> (usize, Vec<[i16; 64]>) {
+        let component = &mut self.components[index];
+        (component.stride, std::mem::take(&mut component.blocks))
     }
 
     /// Checks that the scan, which has so many blocks, follows from those before

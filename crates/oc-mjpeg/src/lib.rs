@@ -323,17 +323,22 @@ impl Decoder {
                 plane.clear();
             }
         }
-        if let (Some((coefficients, quant)), Some(layout)) = (frame.coefficients.take(), &frame.layout) {
-            frame.planes = layout.planes();
-            let planes = frame.planes.iter_mut().zip(quant).enumerate();
-            for (index, (plane, quant)) in planes {
-                let Some(quant) = quant else {
-                    plane.clear();
-                    continue;
-                };
-                for (x, y, block) in coefficients.blocks(index) {
-                    plane.reconstruct(x, y, &progressive::dequantize(block, &quant), transform);
+        if let (Some((mut coefficients, quant)), Some(layout)) = (frame.coefficients.take(), &frame.layout) {
+            // One component after the other, so that the samples take the place
+            // of coefficients in memory.
+            for (index, quant) in quant.iter().enumerate().take(layout.components.len()) {
+                let mut plane = layout.plane(index);
+                match quant {
+                    Some(quant) => {
+                        let (stride, blocks) = coefficients.take(index);
+                        for (n, block) in blocks.iter().enumerate() {
+                            let coef = progressive::dequantize(block, quant);
+                            plane.reconstruct(n % stride, n / stride, &coef, transform);
+                        }
+                    }
+                    None => plane.clear(),
                 }
+                frame.planes.push(plane);
             }
         }
         Ok(Some(frame))

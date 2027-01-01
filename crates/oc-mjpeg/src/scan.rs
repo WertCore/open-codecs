@@ -270,21 +270,22 @@ impl Layout {
 
     /// A zeroed store for every component.
     pub fn planes(&self) -> Vec<Plane> {
-        self.components
-            .iter()
-            .map(|component| {
-                let size = component.stride * component.rows;
-                let (narrow, wide) = if self.bits > 8 { (0, size) } else { (size, 0) };
-                Plane {
-                    width: component.width,
-                    height: component.height,
-                    stride: component.stride,
-                    bits: self.bits,
-                    data: vec![0; narrow],
-                    wide: vec![0; wide],
-                }
-            })
-            .collect()
+        (0..self.components.len()).map(|index| self.plane(index)).collect()
+    }
+
+    /// A zeroed store for one component.
+    pub fn plane(&self, index: usize) -> Plane {
+        let component = &self.components[index];
+        let size = component.stride * component.rows;
+        let (narrow, wide) = if self.bits > 8 { (0, size) } else { (size, 0) };
+        Plane {
+            width: component.width,
+            height: component.height,
+            stride: component.stride,
+            bits: self.bits,
+            data: vec![0; narrow],
+            wide: vec![0; wide],
+        }
     }
 }
 
