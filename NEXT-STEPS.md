@@ -352,6 +352,12 @@ Lossless output is exact on all public streams, up to 192 kHz. Open (`docs/dts.m
 DTS Express, whose tables are not published; the height channels and objects of
 DTS:X; 384 kHz; the player; speed on a real x86_64 CPU.
 
+**AC-3 and E-AC-3. Done.** `crates/oc-ac3` decodes all of ETSI TS 102 366, `ocaudio` and
+`ocprobe` read it from raw streams, WAVE, MP4, Matroska, AVI, MPEG-TS and MPEG program
+streams, and `tests/ac3.ps1` compares it with FFmpeg. On one thread of an M2 it is faster
+than FFmpeg and CoreAudio. Open (`docs/ac3.md`): the objects of Dolby Atmos; something that
+confirms half sample rates in E-AC-3; the player; speed on a real x86_64 CPU.
+
 **MPEG-TS demuxing. Done.** `crates/oc-ts` is a dependency-free ISO/IEC
 13818-1 demuxer: 188-byte transport packets, bare or in M2TS, PAT/PMT (including PMT packets
 that precede their PAT), PES reassembly, adaptation fields (discontinuity,
@@ -364,7 +370,7 @@ non-contiguous packets. Wired into `ocdecode`, `ocavcdecode`, `ocvp9decode`,
 `oc-codecs` (`for_mpegts` / `for_mpegts_track`). `tests/ts.ps1` generates TS
 files with FFmpeg and checks HEVC/AVC/VP9/AV1 video bit-exactly and AAC/MP3
 audio aligned within 1e-4, plus `ocprobe` and 192-byte M2TS packets and named
-rejections for 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 204-byte framing
+rejections for 204-byte Reed-Solomon framing and truncated packets. Limit: 204-byte framing
 and scrambled streams are rejected by name.
 
 **Apple Lossless and CAF. Done.** `crates/oc-alac` decodes 16, 20, 24 and 32 bits
@@ -398,7 +404,7 @@ float) and `ocprobe`, and into `oc-codecs` (`for_avi_codec` /
 `for_avi_track`). `tests/avi.ps1` generates AVI files with FFmpeg and checks
 HEVC/AVC/VP8/VP9/AV1 video bit-exactly, PCM audio bit-exactly and AAC/MP3
 audio sample-for-sample to f32 rounding, plus `ocprobe` and named rejections
-for MJPEG, AC-3, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
+for MJPEG, ADPCM, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
 segments and `indx`/`ix##` indexes are rejected by name; uncompressed AVI
 video is parsed but not decoded by the CLIs.
 
