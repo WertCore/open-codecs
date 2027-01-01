@@ -5,10 +5,11 @@
 //! pure Rust with no external codec libraries.
 
 use std::env;
+use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use oc_cli::new_file;
+use oc_cli::output::check_paths;
 use oc_heif::Image;
 
 fn usage() -> ExitCode {
@@ -60,18 +61,18 @@ fn main() -> ExitCode {
             let out = numbered_path(&args[1], i + 1);
             eprintln!("{}: {}x{} frame {}/{}", args[0], image.width, image.height, i + 1, total);
             let bytes = encode(image, &out);
-            if let Err(error) = new_file::check_paths(&args[0], &out) {
+            if let Err(error) = check_paths(&args[0], &out) {
                 eprintln!("{}: {error}", args[0]);
                 return ExitCode::FAILURE;
             }
-            if let Err(error) = new_file::write(&out, &bytes) {
+            if let Err(error) = fs::write(&out, &bytes) {
                 eprintln!("{}: {error}", out);
                 return ExitCode::FAILURE;
             }
         }
         return ExitCode::SUCCESS;
     }
-    if let Err(error) = new_file::check_paths(&args[0], &args[1]) {
+    if let Err(error) = check_paths(&args[0], &args[1]) {
         eprintln!("{}: {error}", args[0]);
         return ExitCode::FAILURE;
     }
@@ -85,7 +86,7 @@ fn main() -> ExitCode {
     eprintln!("{}: {}x{}", args[0], image.width, image.height);
 
     let bytes = encode(&image, &args[1]);
-    if let Err(error) = new_file::write(&args[1], &bytes) {
+    if let Err(error) = fs::write(&args[1], &bytes) {
         eprintln!("{}: {error}", args[1]);
         return ExitCode::FAILURE;
     }

@@ -9,12 +9,11 @@
 //! and it is an error if one of them has none that matches.
 
 use std::fs::File;
-use std::io::Write;
-use std::path::Path;
+use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
 use oc_cli::avi::AviWriter;
-use oc_cli::new_file::{check_paths, NewFile};
+use oc_cli::output::check_paths;
 use oc_cli::picture_hash::Verifier;
 use oc_hevc::picture::{Picture, Plane};
 use oc_hevc::{DecodedFrame, Decoder, Stored};
@@ -37,7 +36,7 @@ struct Preview {
 /// Where decoded pictures go.
 enum Sink {
     /// Raw planes, 16 bit per sample when the stream is deeper than 8 bit.
-    Raw { path: String, out: Option<NewFile> },
+    Raw { path: String, out: Option<BufWriter<File>> },
     /// Uncompressed AVI, always 8 bit.
     Avi {
         path: String,
@@ -52,7 +51,7 @@ impl Sink {
         match self {
             Sink::Raw { path, out } => {
                 if out.is_none() {
-                    *out = Some(NewFile::create(Path::new(path))?.keep_part());
+                    *out = Some(BufWriter::new(File::create(path)?));
                 }
                 let Some(out) = out else {
                     return Ok(());
@@ -87,11 +86,24 @@ impl Sink {
         }
     }
 
-    fn finish(self) -> std::io::Result<()> {
+    /// Completes the file, if anything was written.
+    fn finish(&mut self) -> std::io::Result<()> {
         match self {
-            Sink::Raw { out, .. } => out.map_or(Ok(()), NewFile::finish),
-            Sink::Avi { writer: Some(w), .. } => w.finish(),
-            Sink::Avi { writer: None, .. } => Ok(()),
+            Sink::Raw { out, .. } => out.take().map_or(Ok(()), |mut out| out.flush()),
+            Sink::Avi { writer, .. } => writer.take().map_or(Ok(()), AviWriter::finish),
+        }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let path = match self {
+            Sink::Raw { path, out: Some(_) } => path.clone(),
+            Sink::Avi { path, writer: Some(_), .. } => path.clone(),
+            _ => return,
+        };
+        if self.finish().is_ok() {
+            eprintln!("{path}: has the pictures before the error");
         }
     }
 }
@@ -163,8 +175,8 @@ fn emit(
     Ok(*written < frames)
 }
 
-/// What was wrong has been printed. An exit in the middle would leave unfinished
-/// files.
+/// What was wrong has been printed. An exit in the middle would leave the file
+/// without its end.
 struct Failed;
 
 fn main() -> ExitCode {

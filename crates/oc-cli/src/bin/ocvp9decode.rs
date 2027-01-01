@@ -56,7 +56,7 @@ fn main() -> ExitCode {
     // Named directly: the registry would link every other codec too.
     let codec = &oc_codecs::vp9::VP9;
     let mut decoder = codec.create();
-    if let Err(error) = oc_cli::new_file::check_paths(&args[0], &args[1]) {
+    if let Err(error) = oc_cli::output::check_paths(&args[0], &args[1]) {
         return fail(format!("{}: {error}", args[0]));
     }
     let mut output = Output::new(Some(args[1].clone()), limit);

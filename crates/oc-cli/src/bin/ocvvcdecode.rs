@@ -18,7 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
 
-use oc_cli::new_file;
+use oc_cli::output::check_paths;
 use oc_media::{Codec, Frame};
 
 fn usage() -> ExitCode {
@@ -59,7 +59,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if let (false, Err(error)) = (probe, new_file::check_paths(&args[0], &args[1])) {
+    if let (false, Err(error)) = (probe, check_paths(&args[0], &args[1])) {
         return fail(format!("{}: {error}", args[0]));
     }
     let data = match fs::read(&args[0]) {
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
         frame.write_planar(&mut out);
     }
 
-    if let Err(error) = new_file::write(&args[1], &out) {
+    if let Err(error) = fs::write(&args[1], &out) {
         return fail(format!("{}: {error}", args[1]));
     }
     let _ = std::io::stdout().flush();

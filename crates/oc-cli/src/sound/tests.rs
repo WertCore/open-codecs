@@ -128,15 +128,22 @@ fn nothing_is_written_of_what_is_no_sound() {
     let good = packet();
     let bad = &good[..good.len() - 2];
     for raw in [false, true] {
-        // All of them, and far more than there are good ones.
-        let all = alac(&[bad; 3], 6, 0);
-        let mut most = vec![bad; 300];
-        most[7] = &good;
-        for file in [all, alac(&most, 600, 0)] {
-            let (played, written) = convert("none", &file, raw);
+        for count in [3, 300] {
+            let (played, written) = convert("none", &alac(&vec![bad; count], 6, 0), raw);
             assert!(played.unwrap_err().contains("cannot be decoded"));
             assert!(written.is_none());
         }
+        // Far more than there are good ones. What came before that is a file.
+        let mut most = vec![bad; 300];
+        most[7] = &good;
+        let (played, written) = convert("most", &alac(&most, 600, 0), raw);
+        assert!(played.unwrap_err().contains("has the sound before that"));
+        let written = written.unwrap();
+        let size = if raw { 4 } else { 2 };
+        // Seven that are silent, the good one, and silence up to the limit.
+        let wave = (!raw).then(|| samples(&written));
+        assert!(wave.map_or(true, |wave| wave[7 * 2..][..2] == [258, -2]));
+        assert!(written.len() > 100 * 2 * size);
     }
     // Packets of no bytes do not become hours of silence.
     let empty: Vec<&[u8]> = vec![&[]; 1_000_000];
@@ -323,7 +330,7 @@ fn audio_that_is_too_long_fails_before_it_is_written() {
     assert!(writer.integers(&[0; 4]).is_ok());
     assert!(writer.integers(&[0; 4]).unwrap_err().contains("too long"));
     drop(writer);
-    assert!(!path.exists());
+    std::fs::remove_file(&path).unwrap();
     for bits in [Some(24), None] {
         let mut writer = Writer::new(&path, Format { bits, ..format }, true);
         writer.written = u64::MAX - 20;

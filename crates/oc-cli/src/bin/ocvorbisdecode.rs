@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use oc_cli::new_file;
+use oc_cli::output::check_paths;
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Err(error) = new_file::check_paths(&args[0], &args[1]) {
+    if let Err(error) = check_paths(&args[0], &args[1]) {
         eprintln!("{}: {error}", args[0]);
         return ExitCode::FAILURE;
     }
@@ -87,7 +87,7 @@ fn main() -> ExitCode {
     } else {
         wav.to_pcm16_bytes()
     };
-    if let Err(error) = new_file::write(&args[1], &bytes) {
+    if let Err(error) = fs::write(&args[1], &bytes) {
         eprintln!("{}: {error}", args[1]);
         return ExitCode::FAILURE;
     }

@@ -43,7 +43,7 @@ fn run() -> Result<()> {
     {
         usage();
     }
-    oc_cli::new_file::check_paths(&args[1], &args[2])?;
+    oc_cli::output::check_paths(&args[1], &args[2])?;
     let data = std::fs::read(&args[1])?;
     let nals = split_annex_b(&data);
     if nals.is_empty() {
@@ -73,7 +73,7 @@ fn run() -> Result<()> {
     if patched == 0 {
         return Err("the stream carries no SPS NAL unit".into());
     }
-    oc_cli::new_file::write(&args[2], &out)?;
+    std::fs::write(&args[2], &out)?;
     eprintln!("patched {} parameter sets", patched);
     Ok(())
 }
