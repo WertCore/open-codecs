@@ -4,16 +4,19 @@
 //! The inverse transform of a blocksize-`n` spectrum `X[0..n/2]` is
 //!
 //! ```text
-//! y[i] = (4/n) * sum_k X[k] * cos((2*pi/n) * (i + 1/2 + n/4) * (k + 1/2))
+//! y[i] = sum_k X[k] * cos((2*pi/n) * (i + 1/2 + n/4) * (k + 1/2))
 //! ```
 //!
-//! The `4/n` factor is the one that makes this the exact inverse of the
-//! forward MDCT `X[k] = sum_i x[i] w[i] cos(...)` under 50% overlap-add
-//! with a Princen-Bradley window (verified by a unit test that runs a
-//! random signal through forward-transform, window, overlap-add and
-//! checks perfect reconstruction).  The cosine table is evaluated
-//! directly: block sizes are powers of two up to 8192 and the dominant
-//! cost is one dense matvec per channel per packet.
+//! i.e. the `4/n` normalisation lives in the forward transform that
+//! produced the spectrum, `X[k] = (4/n) * sum_i x[i] w[i] cos(...)`;
+//! with that pairing the transform inverts exactly under 50%
+//! overlap-add with a Princen-Bradley window (verified by a unit test
+//! that runs a random signal through forward-transform, window,
+//! overlap-add and checks perfect reconstruction, and by the oracle
+//! comparison in `tests/vorbis.ps1`, where the `4/n`-scaled variant
+//! measured a gain error of exactly `n/4`).  The cosine table is
+//! evaluated directly: block sizes are powers of two up to 8192 and the
+//! dominant cost is one dense matvec per channel per packet.
 
 use std::collections::HashMap;
 
@@ -128,9 +131,8 @@ impl MdctCache {
                 acc[i] += xf * row[i] as f64;
             }
         }
-        let scale = 4.0 / n as f64;
         for i in 0..n {
-            out[i] = (acc[i] * scale) as f32 * window[i];
+            out[i] = acc[i] as f32 * window[i];
         }
     }
 }
@@ -151,20 +153,22 @@ mod tests {
     }
 
     /// Forward MDCT written directly from the kernel definition, used to
-    /// check that `inverse_windowed` with scale 4/n is its exact inverse
-    /// under overlap-add.
+    /// check that `inverse_windowed` is its exact inverse under
+    /// overlap-add.  The forward transform carries the `4/n`
+    /// normalisation (see the module docs); the inverse does not.
     fn forward(x: &[f32], w: &[f32]) -> Vec<f32> {
         let n = x.len();
         (0..n / 2)
             .map(|k| {
-                (0..n)
+                let sum = (0..n)
                     .map(|i| {
                         let arg = (2.0 * std::f64::consts::PI / n as f64)
                             * (i as f64 + 0.5 + n as f64 / 4.0)
                             * (k as f64 + 0.5);
                         x[i] as f64 * w[i] as f64 * arg.cos()
                     })
-                    .sum::<f64>() as f32
+                    .sum::<f64>();
+                ((4.0 / n as f64) * sum) as f32
             })
             .collect()
     }

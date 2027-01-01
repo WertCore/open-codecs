@@ -51,7 +51,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Decoded audio: interleaved samples.
+/// Decoded audio: interleaved samples in Vorbis stream order
+/// (section 4.3.9); use [`Pcm::wave_ordered_samples`] for WAVE order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pcm {
     pub sample_rate: u32,
@@ -68,6 +69,49 @@ impl Pcm {
         } else {
             self.samples.len() / self.channels
         }
+    }
+
+    /// The samples permuted from Vorbis stream order (specification
+    /// section 4.3.9, mapping type 0) into the conventional WAVE channel
+    /// order `FL, FR, FC, LFE, BL, BR, SL, SR, BC` that players and the
+    /// WAVE container expect — the same reordering `oc-aac` applies for
+    /// its channel configurations.  Channel counts above eight have no
+    /// defined mapping and are left in stream order.
+    pub fn wave_ordered_samples(&self) -> Vec<f32> {
+        let order = wave_output_order(self.channels);
+        if order.is_empty() {
+            return self.samples.clone();
+        }
+        let mut out = Vec::with_capacity(self.samples.len());
+        for frame in self.samples.chunks_exact(self.channels) {
+            for &stream_channel in order {
+                out.push(frame[stream_channel]);
+            }
+        }
+        out.extend_from_slice(&self.samples[self.frames() * self.channels..]);
+        out
+    }
+}
+
+/// For each output (WAVE-order) channel, the Vorbis stream channel to
+/// read, per the stream orders of section 4.3.9.  Empty when the count
+/// has no defined mapping (above eight channels, or zero).
+pub fn wave_output_order(channels: usize) -> &'static [usize] {
+    match channels {
+        1 => &[0],
+        2 => &[0, 1],
+        // stream L, C, R -> FL, FR, FC
+        3 => &[0, 2, 1],
+        4 => &[0, 1, 2, 3],
+        // stream FL, C, FR, RL, RR -> FL, FR, FC, BL, BR
+        5 => &[0, 2, 1, 3, 4],
+        // stream FL, C, FR, RL, RR, LFE -> FL, FR, FC, LFE, BL, BR
+        6 => &[0, 2, 1, 5, 3, 4],
+        // stream FL, C, FR, SL, SR, RC, LFE -> FL, FR, FC, LFE, SL, SR, BC
+        7 => &[0, 2, 1, 6, 3, 4, 5],
+        // stream FL, C, FR, SL, SR, RL, RR, LFE -> FL, FR, FC, LFE, BL, BR, SL, SR
+        8 => &[0, 2, 1, 7, 5, 6, 3, 4],
+        _ => &[],
     }
 }
 
@@ -586,7 +630,7 @@ impl Decoder {
             Some(prev) => {
                 let prev_n = self.prev_blocksize;
                 let hop = prev_n / 4 + n / 4;
-                let mut out = vec![0.0f32; hop];
+                let mut out = vec![0.0f32; hop * channels];
                 for ch in 0..channels {
                     for p in 0..hop {
                         let mut sample = 0.0f32;
