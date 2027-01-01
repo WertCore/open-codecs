@@ -80,11 +80,14 @@ pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         mp4(source)?
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
         Some(wave(source)?)
-    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) {
+    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) || head.starts_with(b"OggS") {
         None
     } else {
         adts(source, &head, length)?
     };
+    if track.as_ref().is_some_and(|track| track.sample_rate == 0) {
+        return Err("the sound has a sample rate of 0".into());
+    }
     // The packets of an MP4 file can be anywhere, so its table could name the
     // same ones over and over, and a small file hold endless audio.
     let size = track.as_ref().and_then(|track| track.packets.totals());

@@ -364,11 +364,15 @@ the Audio Formats Reference of Python Audio Tools and Apple's text about the mag
 cookie. What these leave open was found out by writing streams with odd headers and
 asking CoreAudio; `tests/crafted.rs` keeps the answers. Every stream of a matrix over
 encoders, containers, depths, rates, channels, lengths and content gives the original
-PCM. `crates/oc-caf` reads CAF files. `oc-mp4` knows the `alac` entries of iTunes and
-QuickTime, and edit lists. `ocaudio` writes a WAVE file of the stream's depth and
+PCM. `crates/oc-caf` reads CAF files, with every channel layout. `oc-mp4` knows the `alac`
+entries of iTunes and QuickTime, edit lists, compressed movie headers (`cmov`) and
+fragmented files. MP4, Matroska and CAF files that were cut off or damaged play as far as
+they are there; `ocaudio` puts silence where a packet is damaged, says so and ends with
+exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
-(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, `cmov` files.
+(`docs/details.md`). Open: speed on a real x86_64 CPU, and `ocaudio` reading MP3,
+Vorbis, AVI and MPEG-TS packet by packet.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
@@ -388,6 +392,29 @@ audio sample-for-sample to f32 rounding, plus `ocprobe` and named rejections
 for MJPEG, AC-3, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
 segments and `indx`/`ix##` indexes are rejected by name; uncompressed AVI
 video is parsed but not decoded by the CLIs.
+
+**Vorbis I decoder. Done.** `crates/oc-vorbis` is a dependency-free Vorbis I
+decoder written from the specification: Ogg framing (RFC 3533) with page
+CRC-32 and `continued`-flag validation, packet reassembly across pages and
+chained streams, identification/comment/setup headers, Huffman codebooks
+(scalar and VQ lattice), floor 1 curve synthesis, residue formats 0/1/2,
+channel coupling, FFT-factored inverse MDCT (from the spec's cosine kernel)
+with the Vorbis window and mixed-block overlap-add, granule-position tail
+trimming, and Matroska `A_VORBIS` packed headers. Bit-exact to f32 rounding
+against FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7)
+on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8–48 kHz, quality 0–9, silence,
+clicks, sweeps and noise. Measured faster than FFmpeg's decoder on a 30 s
+stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Wired into
+`ocvorbisdecode` (WAVE output via `oc-wav`), `ocaudio` (Ogg and Matroska
+`A_VORBIS`, with `DiscardPadding` tail trimming; `CodecDelay` is the Vorbis
+seek pre-roll and is not trimmed) and `ocprobe` (granule lookup by logical
+stream serial). `oc-mkv` now parses BlockGroup `DiscardPadding` as a signed
+value. Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams
+and chained streams with differing parameters are rejected by name.
+`tests/vorbis.ps1` runs the oracle comparison and the
+Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
+floor 0 is rejected by name (the spec notes it was unused by encoders after
+beta 4).
 
 **OC Photos gallery (`android/`, `org.opencodecs.ocphotos`).** A
 framework-only, iPhone-Photos-style gallery: MediaStore library

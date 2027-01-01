@@ -190,6 +190,13 @@ impl Wav {
         self.samples.len() / self.channels.max(1) as usize
     }
 
+    /// Encode the samples as a RIFF/WAVE file in this value's sample format
+    /// (16-bit PCM for `Format::I16`, 32-bit IEEE float for `Format::F32`,
+    /// and so on).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode(self.channels, self.sample_rate, &self.samples, self.format)
+    }
+
     /// Encode the samples as a canonical 16-bit PCM WAVE file.
     pub fn to_pcm16_bytes(&self) -> Vec<u8> {
         encode(self.channels, self.sample_rate, &self.samples, Format::I16)

@@ -1203,7 +1203,8 @@ fn skip_data_stream_element(br: &mut BitReader) -> Result<(), Error> {
 fn skip_fill_element(br: &mut BitReader, count: usize, core_only: bool) -> Result<(), Error> {
     let mut count = count;
     if count == 15 {
-        count += br.read(8)? as usize - 1;
+        // The second count can be 0.
+        count = 14 + br.read(8)? as usize;
     }
     if count == 0 {
         return Ok(());
@@ -1283,5 +1284,16 @@ mod tests {
     #[test]
     fn rejects_non_lc() {
         assert!(Config::new(1, 4, 2).is_err());
+    }
+
+    #[test]
+    fn a_fill_element_can_say_twice_how_long_it_is() {
+        for (second, length) in [(0u8, 14), (3, 17)] {
+            let mut data = vec![0; 1 + length];
+            data[0] = second;
+            let mut br = BitReader::new(&data);
+            skip_fill_element(&mut br, 15).unwrap();
+            assert_eq!(br.bits_left(), 0);
+        }
     }
 }
