@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use super::flac::{self, Flac};
 use super::output::Writer;
@@ -493,7 +494,8 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
             continue;
         }
         let unpack = movie.frame_decoder(i).map_err(|e| e.to_string())?;
-        headers.push_back((places.len() as u64, next.codec_private.to_vec(), Some(unpack)));
+        let header = flac::header(Some(&next.codec_private));
+        headers.push_back((places.len() as u64, header, Some(unpack)));
         let of_track = movie.places().iter().filter(|place| place.track == i);
         places.extend(of_track.filter(|place| !place.discardable).map(|place| Place {
             offset: place.offset,
@@ -561,13 +563,12 @@ fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         let blocks = entry.flac_blocks.as_deref();
         let blocks = blocks.ok_or("the FLAC track has no dfLa box")?;
         // Other entries are for other formats.
+        let entries = std::iter::once(entry).chain(&track.more_entries);
+        let headers = entries.map(|entry| flac::header(entry.flac_blocks.as_deref()));
+        let headers: Vec<Arc<[u8]>> = headers.collect();
+        let unknown = flac::header(None);
         for (sample, number) in track.entry_changes() {
-            let entry = match number {
-                0 => Some(entry),
-                n => track.more_entries.get(n - 1),
-            };
-            let blocks = entry.and_then(|entry| entry.flac_blocks.as_deref());
-            let header = [b"fLaC", blocks.unwrap_or_default()].concat();
+            let header = headers.get(number).unwrap_or(&unknown).clone();
             packets.headers.push_back((sample as u64, header, None));
         }
         let mut found = flac::track(blocks, "MP4", packets)?;

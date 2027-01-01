@@ -856,6 +856,84 @@ fn convert_parts(name: &str, file: &[u8]) -> (Result<Played, String>, Vec<Vec<u8
     (result, written)
 }
 
+/// A frame of 16 bits whose channels have one value each, 1: the smallest there are.
+/// `block` is the code of the block size, and the size if it is stored.
+fn small_frame(number: u8, block: &[u8], channels: u8) -> Vec<u8> {
+    let crc = |data: &[u8], polynomial: u32, bits: u32| {
+        let top = 1 << (bits - 1);
+        data.iter().fold(0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte) << (bits - 8), |crc, _| {
+                (crc << 1 ^ if crc & top != 0 { polynomial } else { 0 }) & (2 * top - 1)
+            })
+        })
+    };
+    let first = [0xff, 0xf8, block[0] << 4 | 9, (channels - 1) << 4 | 8, number];
+    let mut frame = [&first[..], &block[1..]].concat();
+    frame.push(crc(&frame, 0x07, 8) as u8);
+    frame.extend([0, 0, 1].repeat(channels.into()));
+    let sum = crc(&frame, 0x8005, 16) as u16;
+    frame.extend(sum.to_be_bytes());
+    frame
+}
+
+/// Numbers alone must not make a small file a large one.
+#[test]
+fn silence_between_flac_frames_is_in_proportion_to_them() {
+    // Frames of 192 samples, and gaps of 60, 30, 1 and 20 frames.
+    let numbers = [0, 1, 62, 93, 95, 116];
+    let frames: Vec<u8> = numbers.iter().flat_map(|&n| small_frame(n, &[1], 1)).collect();
+    let (played, written) = convert("flac_gaps", &frames, false);
+    let played = played.unwrap();
+    // With the last there would be over 100 more than good ones.
+    assert_eq!((played.good, played.damaged), (6, 91));
+    assert!(played.left_out && !played.is_whole());
+    assert_eq!(played.frames, 192 * (6 + 91));
+    let samples = samples(&written.unwrap());
+    assert_eq!(samples.iter().filter(|&&sample| sample == 1).count(), 6 * 192);
+}
+
+#[test]
+fn a_packet_holds_no_more_than_the_largest_flac_frame() {
+    let track = |packet: &[u8]| {
+        let source = Box::new(Cursor::new(packet.to_vec()));
+        let size = packet.len() as u32;
+        let places = vec![Place { size, ..Place::default() }];
+        flac::packets(&[], "test", source, places).unwrap()
+    };
+    let path = path("flac_packet");
+    // Two frames of 192 samples are fine, a thousand of 65536 would be two gigabytes.
+    let two = [small_frame(0, &[1], 2), small_frame(1, &[1], 2)].concat();
+    assert_eq!(track(&two).write(&path, false).unwrap().frames, 384);
+    std::fs::remove_file(&path).unwrap();
+    let most = small_frame(0, &[7, 0xff, 0xff], 8);
+    assert_eq!(track(&most).write(&path, false).unwrap().frames, 65536);
+    std::fs::remove_file(&path).unwrap();
+    let error = track(&most.repeat(1000)).write(&path, false).unwrap_err();
+    assert!(error.contains("more frames in a packet"), "{error}");
+    assert!(!path.exists());
+}
+
+/// The blocks of an entry can be megabytes, and the changes as many as samples.
+#[test]
+fn flac_headers_have_only_what_the_decoder_needs() {
+    let mask = b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x5003";
+    let comment = [&[0, 0, 0, 0, 1, 0, 0, 0, 40, 0, 0, 0][..], mask].concat();
+    let blocks = [
+        &FLAC[4..42],
+        &[6, 0x10, 0, 0],
+        &vec![7; 1 << 20],
+        &[0x84, 0, 0, 52],
+        &comment,
+    ]
+    .concat();
+    let header = flac::header(Some(&blocks));
+    assert!(header.len() < 120);
+    let config = oc_flac::Config::parse(&header).unwrap();
+    assert_eq!(config, oc_flac::Config::parse(&blocks).unwrap());
+    assert_eq!(config.channel_mask, Some(0x5003));
+    assert_eq!(&flac::header(None)[..], b"fLaC");
+}
+
 /// What both files are alone.
 fn flac_alone(name: &str) -> [Vec<u8>; 2] {
     [SOUND, OTHER].map(|file| convert(name, file, false).1.unwrap())

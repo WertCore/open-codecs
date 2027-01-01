@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use oc_flac::{metadata, Config, Decoder, FrameHeader, Item, Md5, Reader, StreamInfo};
 
@@ -12,6 +13,9 @@ use super::{play_changing, Played, Span, MAX_DAMAGED};
 
 /// Samples per channel that a frame can have.
 pub const LONGEST: u32 = 65536;
+
+/// What all channels of a frame can have, and a packet.
+const MOST_SAMPLES: usize = LONGEST as usize * oc_flac::MAX_CHANNELS;
 
 /// The number of FLAC in the formats of WAVE and AVI files.
 const WAVE_TAG: u16 = 0xf1ac;
@@ -233,6 +237,41 @@ fn starts_stream(packet: &[u8]) -> bool {
     packet.starts_with(OGG_SIGNATURE) || packet.starts_with(b"fLaC")
 }
 
+/// What a decoder needs of these metadata blocks, as the first packet of a stream: no
+/// pictures or the like. Of blocks that are of no use the signature is left, and then
+/// the frames have to say all.
+pub fn header(blocks: Option<&[u8]>) -> Arc<[u8]> {
+    let mut header = b"fLaC".to_vec();
+    let blocks = blocks.unwrap_or_default();
+    let blocks = metadata::blocks(blocks.strip_prefix(b"fLaC").unwrap_or(blocks));
+    let (mut has_info, mut has_mask) = (false, false);
+    for (block, contents) in blocks {
+        let mask = match block.kind {
+            metadata::BlockKind::StreamInfo
+                if contents.len() == StreamInfo::LENGTH && !has_info =>
+            {
+                has_info = true;
+                header.extend([0, 0, 0, StreamInfo::LENGTH as u8]);
+                header.extend_from_slice(contents);
+                None
+            }
+            metadata::BlockKind::VorbisComment if !has_mask => metadata::Comments::parse(contents)
+                .ok()
+                .and_then(|comments| comments.channel_mask()),
+            _ => None,
+        };
+        if let Some(mask) = mask {
+            has_mask = true;
+            let field = format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x{mask:x}");
+            // A block of this field alone, behind a vendor without a name.
+            header.extend([4, 0, 0, 12 + field.len() as u8, 0, 0, 0, 0, 1, 0, 0, 0]);
+            header.extend((field.len() as u32).to_le_bytes());
+            header.extend(field.bytes());
+        }
+    }
+    header.into()
+}
+
 /// The metadata in the first packet of a stream.
 fn first_blocks(packet: &[u8]) -> Vec<u8> {
     let is_mapped = packet.starts_with(OGG_SIGNATURE);
@@ -441,6 +480,14 @@ impl Flac {
             // Some put more than one frame into a packet.
             while at == 0 || packet.get(at) == Some(&0xff) {
                 let start = out.len();
+                // Though not more than the largest frame has, all together.
+                if start > 0 {
+                    let next = FrameHeader::parse(&packet[at..], stream.decoder.info());
+                    let next = next.map_err(|error| error.to_string())?;
+                    if start + next.block_size as usize * next.channels > MOST_SAMPLES {
+                        return Err("more frames in a packet than it has room for".into());
+                    }
+                }
                 let decoded = stream.decoder.decode(&packet[at..], out);
                 let (header, size) = decoded.map_err(|error| error.to_string())?;
                 stream.sums.add(&header, &out[start..]);
@@ -587,9 +634,9 @@ fn play_file(
             std::mem::take(&mut lost_samples),
             std::mem::take(&mut lost_frames),
         );
-        // Silence takes no bytes of the file, so numbers alone cannot make it any
-        // length.
-        if frames > MAX_DAMAGED + played.good {
+        // Silence takes no bytes of the file, so numbers alone must not make it any
+        // length: all of it has to be in proportion to the good frames.
+        if frames > 0 && played.damaged.saturating_add(frames) > MAX_DAMAGED + played.good {
             played.left_out = true;
         } else if frames > 0 {
             played.damaged += frames;

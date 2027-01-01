@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 pub use oc_mkv::Source;
@@ -31,7 +32,7 @@ pub struct Packets {
     pub left_out: bool,
     /// What the codec gets before the packets with these numbers, and how they and
     /// the ones after are packed: another part of the track starts there.
-    pub headers: VecDeque<(u64, Vec<u8>, Option<oc_mkv::FrameDecoder>)>,
+    pub headers: VecDeque<(u64, Arc<[u8]>, Option<oc_mkv::FrameDecoder>)>,
     /// Packets of a list so far.
     given: u64,
 }
@@ -237,7 +238,8 @@ impl Packets {
             if let Some((_, header, unpack)) = self.headers.pop_front() {
                 self.unpack = unpack;
                 self.trim = 0;
-                *packet = header;
+                packet.clear();
+                packet.extend_from_slice(&header);
                 return Ok(Some(None));
             }
         }

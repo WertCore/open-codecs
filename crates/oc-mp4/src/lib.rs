@@ -172,19 +172,26 @@ impl Track {
     }
 
     /// From which sample on another sample entry is used, and its number: 0 is the
-    /// first.
+    /// first. Each of these samples comes only once.
     pub fn entry_changes(&self) -> Vec<(usize, usize)> {
         let mut changes = Vec::new();
         let (mut sample, mut entry) = (0usize, 1);
         let ends = self.stsc.iter().skip(1).map(|run| run.0 as usize);
         let ends = ends.chain([self.stco.len() + 1]);
         for (&(first, count, number), end) in self.stsc.iter().zip(ends) {
-            if number != entry && sample < self.stsz.len() {
+            let chunks = end.saturating_sub(first as usize);
+            let samples = chunks.saturating_mul(count as usize);
+            if samples == 0 {
+                continue;
+            }
+            if sample >= self.stsz.len() {
+                break;
+            }
+            if number != entry {
                 changes.push((sample, (number as usize).saturating_sub(1)));
                 entry = number;
             }
-            let chunks = end.saturating_sub(first as usize);
-            sample = sample.saturating_add(chunks.saturating_mul(count as usize));
+            sample = sample.saturating_add(samples);
         }
         changes
     }
@@ -800,6 +807,28 @@ pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::display_rotation;
+
+    #[test]
+    fn changes_of_the_sample_entry_are_as_many_as_samples_at_most() {
+        let track = |stsc: &[(u32, u32, u32)], chunks: usize, samples: usize| Track {
+            stsc: stsc.to_vec(),
+            stco: vec![0; chunks],
+            stsz: vec![1; samples],
+            ..Track::default()
+        };
+        // Two samples in each of chunks 1 to 3, then one.
+        let runs = [(1, 2, 1), (4, 1, 2), (6, 1, 1)];
+        assert_eq!(track(&runs, 7, 10).entry_changes(), [(6, 1), (8, 0)]);
+        assert_eq!(track(&runs, 7, 7).entry_changes(), [(6, 1)]);
+        assert_eq!(track(&[(1, 1, 3)], 2, 2).entry_changes(), [(0, 2)]);
+        // Runs of the same chunk, of no samples, and behind the last.
+        let same: Vec<_> = (0..1000).map(|n| (1, 1, n % 2 + 1)).collect();
+        assert!(track(&same, 1, 1).entry_changes().len() <= 1);
+        let none: Vec<_> = (0..1000).map(|n| (n + 1, 0, n % 2 + 1)).collect();
+        assert_eq!(track(&none, 1000, 9).entry_changes(), []);
+        let many: Vec<_> = (0..1000).map(|n| (n + 1, 1, n % 2 + 1)).collect();
+        assert_eq!(track(&many, 1000, 9).entry_changes().len(), 8);
+    }
 
     #[test]
     fn tkhd_matrix_rotation_right_angles() {
