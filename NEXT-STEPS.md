@@ -439,13 +439,11 @@ stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Wired into
 `A_VORBIS`, with `DiscardPadding` tail trimming; `CodecDelay` is the Vorbis
 seek pre-roll and is not trimmed) and `ocprobe` (granule lookup by logical
 stream serial). `oc-mkv` now parses BlockGroup `DiscardPadding` as a signed
-value. Floor type 0 (LSP) with a non-zero amplitude is rejected by name, and by
-`ocvorbisdecode` multiplexed Ogg streams and chained streams with differing
-parameters, which `ocaudio` plays.
+value. `ocvorbisdecode` rejects multiplexed Ogg streams and chained streams with
+differing parameters by name; `ocaudio` plays them.
 `tests/vorbis.ps1` runs the oracle comparison and the
-Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
-floor 0 is rejected by name (the spec notes it was unused by encoders after
-beta 4).
+Ogg/WAVE/Matroska/ocprobe checks. Files from before Vorbis 1.0, with floor 0 and
+explicit vectors, decode too. Limit: the encoder side is out of scope.
 
 **MJPEG decoder. Done.** `crates/oc-mjpeg` is a dependency-free ITU-T
 T.81 baseline and extended sequential decoder: every sampling factor 1 to 4,

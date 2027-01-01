@@ -1,17 +1,10 @@
-//! Floors (specification sections 6 and 7).
-//!
-//! Floor 1 is fully implemented: setup decode (7.2.2), packet decode
+//! Floor 1 (specification section 7): setup decode (7.2.2), packet decode
 //! (7.2.3) and curve computation (7.2.4, with `render_point`/`render_line`
-//! from section 9.2).
-//!
-//! Floor 0's setup and packet header are parsed, but its LSP curve
-//! synthesis is rejected by name (`Error::Unsupported`) when a packet uses
-//! a non-zero amplitude: no encoder past Xiph's beta 4 emits floor 0
-//! (section 1.2.4), and decoding it wrongly would be worse than rejecting
-//! it.  A zero-amplitude floor 0 channel decodes as unused, as specified.
+//! from section 9.2). Floor 0 is in [`crate::floor0`].
 
 use crate::bitreader::{ilog, BitReader};
 use crate::codebook::{Codebook, ReadFail};
+use crate::floor0::Floor0;
 use crate::floor_table::FLOOR1_INVERSE_DB;
 use crate::Error;
 
@@ -37,16 +30,6 @@ impl Floor {
 }
 
 #[derive(Clone, Debug)]
-pub struct Floor0 {
-    pub order: usize,
-    pub rate: u32,
-    pub bark_map_size: u32,
-    pub amplitude_bits: u32,
-    pub amplitude_offset: u32,
-    pub book_list: Vec<usize>,
-}
-
-#[derive(Clone, Debug)]
 pub struct Floor1 {
     pub partitions: usize,
     pub partition_class_list: Vec<usize>,
@@ -66,31 +49,6 @@ impl Floor1 {
     pub fn range(&self) -> i32 {
         [256, 128, 86, 64][self.multiplier - 1]
     }
-}
-
-pub fn parse_floor0(reader: &mut BitReader, n_codebooks: usize) -> Result<Floor0, Error> {
-    let order = need(reader, 8)? as usize;
-    let rate = need(reader, 16)?;
-    let bark_map_size = need(reader, 16)?;
-    let amplitude_bits = need(reader, 6)?;
-    let amplitude_offset = need(reader, 8)?;
-    let n_books = need(reader, 4)? as usize + 1;
-    let mut book_list = Vec::with_capacity(n_books);
-    for _ in 0..n_books {
-        let book = need(reader, 8)? as usize;
-        if book >= n_codebooks {
-            return Err(Error::Malformed("floor 0 book number out of range"));
-        }
-        book_list.push(book);
-    }
-    Ok(Floor0 {
-        order,
-        rate,
-        bark_map_size,
-        amplitude_bits,
-        amplitude_offset,
-        book_list,
-    })
 }
 
 pub fn parse_floor1(reader: &mut BitReader, n_codebooks: usize) -> Result<Floor1, Error> {

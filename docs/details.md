@@ -53,7 +53,7 @@ These rules are non-negotiable for all current and future codecs.
 | HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
 | DTS decoder (`oc-dts`) | Core, DTS-ES, XXCH, 96/24 and DTS-HD High Resolution to `f32`, within 4 steps of 24 bits of the reference output on the public samples. DTS-HD Master Audio to integers: 0 differing samples on all public streams, at 48, 96 and 192 kHz. DTS:X decodes as its channel bed. DTS Express is rejected by name. From raw streams, `.dtshd`, WAVE, Matroska, MP4, MPEG-TS and M2TS. Some constants are measured because the standard does not print them; see [DTS and DTS-HD](dts.md) |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
-| Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude is rejected by name; so are, by `oc_vorbis::decode_ogg` and `ocvorbisdecode`, multiplexed Ogg streams and chained streams with different parameters, which `ocaudio` plays. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
+| Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (VQ lattice and explicit vectors), floor 0 and floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). `oc_vorbis::decode_ogg` and `ocvorbisdecode` reject multiplexed Ogg streams and chained streams with different parameters by name; `ocaudio` plays them. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
 | MJPEG / JPEG decoder (`oc-mjpeg`) | Working: dependency-free ITU-T T.81 baseline (SOF0) and extended sequential (SOF1) DCT with Huffman coding at 8 bits: every sampling factor 1 to 4 for one to three components (4:2:0, 4:2:2, 4:4:4, 4:4:0, 4:1:1 and the rest), interleaved and non-interleaved scans, restart markers (D.2), tables stated once per stream or, as in AVI files, not at all (T.81 K.3), JFIF/AVI1/Adobe segments; the two fields of an interlaced sample woven into one picture; damaged frames as far as they can be decoded, with resynchronisation at restart markers (D.2); planar output in the coded sampling with no upsampling. The inverse DCT is the rounded sum of A.3.3 with exact ties (see the design notes), so no sample is further than one from FFmpeg or libjpeg-turbo on 4:2:0, 4:2:2, 4:4:4, even and odd sizes, Annex K and optimal Huffman tables, q2 to q31 (`tests/mjpeg.ps1`), and `examples/mjpeg_exact` proves every sample is the written sum. Wired into `oc-codecs` (`mjpeg` feature, Media Foundation and DirectShow forward it), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI `MJPG`, Matroska `V_MJPEG`, MP4/MOV `jpeg`, `mjpa` or `mp4v` with object type 0x6C) and `ocprobe`. Progressive, lossless, differential and arithmetic processes, 12-bit samples, four-component and RGB frames, DNL height and JPEG-LS are rejected by name |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (1152 samples/frame at all rates, allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | Apple Lossless decoder (`oc-alac`) | Working: 16, 20, 24 and 32 bits, 1 to 8 channels, up to 4096 samples in a packet, every header that CoreAudio plays, to exact integers. Equal to the PCM that went into the encoders of CoreAudio and FFmpeg, and to CoreAudio's decoder; NEON and AVX2 for predictors of up to 8 coefficients. From MP4, QuickTime, Matroska and CAF files. See [Apple Lossless](#apple-lossless) |
@@ -679,9 +679,28 @@ and scratch buffers reused), and measures faster than FFmpeg's decoder on a
 30 s stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Output channels
 are permuted from Vorbis stream order to WAVE order (`§4.3.9`) for 1–8
 channels (3.0, quad, 5.0, 5.1, 6.1 and 7.1 all checked against FFmpeg).
-Floor type 0 (line spectral pairs) with a non-zero amplitude is rejected by
-name (`unsupported Vorbis feature: floor type 0 (LSP) curve synthesis`); a
-zero-amplitude floor-0 channel carries no curve and decodes as unused.
+Floor 0 (line spectral pairs) and codebooks with explicit vectors (lookup
+type 2), which encoders wrote before Vorbis 1.0, decode as well, and a codebook
+without used entries is an error only if a packet reads from it. The files of
+FATE and the official test files of Xiph were compared with FFmpeg, whole or up to
+where they are cut. The largest difference is 6e-5 with floor 0, which is the rounding
+of `f32` in the others, and 4e-7 without. Three of the files have lookup type 2, which
+FFmpeg does not know, and CoreAudio does not open them either.
+
+For what no file here has, streams were made with any valid setup (1 to 8 channels, all
+block sizes, both floors, all residues, up to 4 coupling steps and submaps) and random
+bits in the packets. Each was made twice, with lookup type 1 and with the same vectors
+as type 2: ours has the same output for both, and CoreAudio has it for the first. It
+differs in three cases that no encoder writes, where we follow the text: partitions of
+residue 2 that do not start at the first channel, a residue 0 that ends within a
+partition, and a residue without any books.
+
+FFmpeg's own Vorbis encoder writes coupled channels whose magnitude is zero with the
+angle for a positive one. By section 4.3.5 zero is not positive, and that is how
+we, CoreAudio and FFmpeg's decoder in C read it. FFmpeg's code for ARM takes zero as
+positive, so there the same file sounds closer to its source: 22 dB against 14 dB in the
+second channel of a test with a sine beside noise. Compare with `-cpuflags 0` on ARM.
+
 Multiplexed Ogg serials play in `ocaudio` and are rejected by name in
 `ocvorbisdecode`; `tests/vorbis.ps1` checks
 mono, stereo and every defined channel layout, 8–48 kHz, quality 0–9,
@@ -1380,9 +1399,7 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   `tests/avc_conformance.ps1` expects to be rejected by name. Frame
   pictures in sequences that allow fields (`frame_mbs_only_flag=0`)
   decode
-* Vorbis (`oc-vorbis`): floor type 0 (LSP) with non-zero amplitude is
-  rejected by name (the spec documents it as unused by encoders since
-  beta 4); `ocvorbisdecode` rejects multiplexed Ogg streams and chained streams
+* Vorbis (`oc-vorbis`): `ocvorbisdecode` rejects multiplexed Ogg streams and chained streams
   with differing parameters by name, `ocaudio` plays both; a Matroska `A_VORBIS` track with anything
   other than the three packed headers is rejected. The encoder side is out
   of scope
