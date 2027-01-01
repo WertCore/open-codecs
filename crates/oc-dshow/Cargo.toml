@@ -12,10 +12,11 @@ crate-type = ["cdylib", "rlib"]
 
 # Which codecs the DLL contains; see oc-codecs.
 [features]
-default = ["av1", "avc", "hevc", "vp8", "vp9", "vvc"]
+default = ["av1", "avc", "hevc", "mjpeg", "vp8", "vp9", "vvc"]
 av1 = ["oc-codecs/av1"]
 avc = ["oc-codecs/avc"]
 hevc = ["oc-codecs/hevc"]
+mjpeg = ["oc-codecs/mjpeg"]
 vp8 = ["oc-codecs/vp8"]
 vp9 = ["oc-codecs/vp9"]
 vvc = ["oc-codecs/vvc"]

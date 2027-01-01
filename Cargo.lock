@@ -60,6 +60,7 @@ dependencies = [
  "oc-heif",
  "oc-hevc",
  "oc-media",
+ "oc-mjpeg",
  "oc-mkv",
  "oc-mp3",
  "oc-mp4",
@@ -81,7 +82,9 @@ dependencies = [
  "oc-bitstream",
  "oc-hevc",
  "oc-media",
+ "oc-mjpeg",
  "oc-mp4",
+ "oc-threads",
  "oc-ts",
  "oc-vp8",
  "oc-vp9",
@@ -169,6 +172,10 @@ dependencies = [
  "windows",
  "windows-core",
 ]
+
+[[package]]
+name = "oc-mjpeg"
+version = "0.1.0"
 
 [[package]]
 name = "oc-mkv"
