@@ -908,8 +908,9 @@ lossless, 8, 12 and 16 bits, one with 255 components), none with a quantized
 coefficient off its reference where one is allowed, and the 12 of T.87,
 lossless ones with the source samples and the others within their error of 3.
 
-The ITU has no streams for the hierarchical mode, and no program is known that
-writes or reads it. So those frames were only checked with encoders of our own
+The ITU has no streams for the hierarchical mode, and FFmpeg and libjpeg-turbo
+do not know it. The reference software of the JPEG committee (`libjpeg`) is
+said to, and was not tried. So those frames were only checked with encoders of our own
 (`src/hierarchy.rs`, `tests/hierarchical.rs`): a misreading of Annex J would be
 in both. The same holds for mapping tables and restart intervals of JPEG-LS.
 

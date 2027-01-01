@@ -1,5 +1,5 @@
-//! Hierarchical frames (T.81 Annex J) with Huffman coding. No other program is
-//! known that writes them, so these come from the encoder in `support`; the
+//! Hierarchical frames (T.81 Annex J) with Huffman coding. FFmpeg and
+//! libjpeg-turbo do not write them, so these come from the encoder in `support`; the
 //! ones with arithmetic coding are in `src/hierarchy.rs`.
 
 mod support;
