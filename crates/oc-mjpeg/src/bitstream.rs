@@ -1,0 +1,176 @@
+//! Entropy-coded data: the byte stuffing of T.81 B.1.1.5 and the bit reader
+//! the procedures of Annex F read with.
+//!
+//! A segment is prepared once, before any block is decoded: the stuffing
+//! (the zero after every `FF`) is removed and the restart markers are taken
+//! out and remembered with their places. The bit reader then sees plain
+//! bytes and the decoder finds a restart marker by position, as T.81 D.2.2
+//! describes the resynchronisation: byte align, then expect `RSTn`.
+
+/// An entropy-coded segment, ready to read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Segment {
+    /// The bytes with the stuffing removed.
+    pub bytes: Vec<u8>,
+    /// Every restart marker, in order: its byte-aligned bit position in
+    /// [`Segment::bytes`] and its number `n`.
+    pub restarts: Vec<(usize, u8)>,
+    /// Where the segment ended in the frame: the marker that follows it, or
+    /// the end of the data.
+    pub end: usize,
+}
+
+impl Segment {
+    /// Prepares the segment that starts at `start` in `data`, reusing the
+    /// buffers. A segment ends at the first marker that is not a restart
+    /// marker; `FF` at the very end of the data ends it too.
+    pub fn read(&mut self, data: &[u8], start: usize) {
+        self.bytes.clear();
+        self.restarts.clear();
+        let mut i = start;
+        while i < data.len() {
+            match data[i..].iter().position(|&byte| byte == 0xFF) {
+                None => {
+                    self.bytes.extend_from_slice(&data[i..]);
+                    i = data.len();
+                    break;
+                }
+                Some(run) => {
+                    self.bytes.extend_from_slice(&data[i..i + run]);
+                    i += run;
+                }
+            }
+            match data.get(i + 1) {
+                Some(0x00) => {
+                    self.bytes.push(0xFF);
+                    i += 2;
+                }
+                Some(marker @ 0xD0..=0xD7) => {
+                    self.restarts.push((self.bytes.len() * 8, marker & 7));
+                    i += 2;
+                }
+                _ => break,
+            }
+        }
+        self.end = i;
+    }
+}
+
+/// Reads bits, most significant first (T.81 F.2.2).
+pub(crate) struct BitReader<'a> {
+    data: &'a [u8],
+    /// Bits taken so far.
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    pub fn new(data: &'a [u8]) -> BitReader<'a> {
+        BitReader { data, pos: 0 }
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn set_position(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    /// The next `n` bits, `n` at most 25, without taking them. What lies
+    /// beyond the end of the segment reads as zero; [`BitReader::overrun`]
+    /// tells when that happened.
+    #[inline]
+    pub fn peek(&self, n: u32) -> u32 {
+        debug_assert!(n <= 25);
+        let (byte, bit) = (self.pos >> 3, (self.pos & 7) as u32);
+        let mut window = [0u8; 8];
+        let end = self.data.len();
+        if byte < end {
+            let avail = (end - byte).min(8);
+            window[..avail].copy_from_slice(&self.data[byte..byte + avail]);
+        }
+        let word = u64::from_be_bytes(window);
+        ((word << bit) >> (64 - n)) as u32
+    }
+
+    #[inline]
+    pub fn skip(&mut self, n: u32) {
+        self.pos += n as usize;
+    }
+
+    /// Takes the next `n` bits.
+    #[inline]
+    pub fn receive(&mut self, n: u32) -> u32 {
+        let bits = self.peek(n);
+        self.pos += n as usize;
+        bits
+    }
+
+    /// True once more bits were taken than the segment holds. A decoder
+    /// that has read past the end saw zeros where the stream had nothing.
+    pub fn overrun(&self) -> bool {
+        self.pos > self.data.len() * 8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_takes_stuffing_out_and_remembers_restarts() {
+        // data, FF 00, data, RST3, data, FF D9
+        let data = [0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD3, 0x56, 0xFF, 0xD9, 0x99];
+        let mut segment = Segment::default();
+        segment.read(&data, 0);
+        assert_eq!(segment.bytes, [0x12, 0xFF, 0x34, 0x56]);
+        assert_eq!(segment.restarts, [(24, 3)]);
+        assert_eq!(segment.end, 7);
+    }
+
+    #[test]
+    fn segment_ends_at_the_data_end_when_no_marker_follows() {
+        let mut segment = Segment::default();
+        segment.read(&[0x11, 0x22], 0);
+        assert_eq!((segment.bytes.as_slice(), segment.end), (&[0x11, 0x22][..], 2));
+        // A lone FF at the end is the start of a marker that is not there.
+        segment.read(&[0x11, 0xFF], 0);
+        assert_eq!((segment.bytes.as_slice(), segment.end), (&[0x11][..], 1));
+    }
+
+    #[test]
+    fn a_stuffed_ff_byte_is_data() {
+        let mut segment = Segment::default();
+        segment.read(&[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x7F], 0);
+        assert_eq!(segment.bytes, [0xFF, 0xFF, 0xFF, 0x7F]);
+        assert_eq!(segment.end, 7);
+    }
+
+    #[test]
+    fn bits_come_most_significant_first_and_zeros_follow_the_end() {
+        // 0001 0011 0100 ...
+        let data = [0b0001_0011, 0b0100_0000];
+        let mut reader = BitReader::new(&data);
+        assert_eq!(reader.receive(3), 0b000);
+        assert_eq!(reader.peek(5), 0b10011);
+        assert_eq!(reader.position(), 3);
+        assert_eq!(reader.receive(5), 0b10011);
+        assert_eq!(reader.receive(10), 0b0100_0000_00);
+        assert_eq!(reader.position(), 18);
+        assert!(reader.overrun());
+        assert_eq!(reader.peek(25), 0);
+    }
+
+    #[test]
+    fn a_25_bit_peek_crosses_four_bytes_correctly() {
+        // All ones: a peek from bit 0 and one from bit 7 both see 25 ones;
+        // from the last bit it sees that one and then the zeros past the end.
+        let data = [0xFF; 8];
+        let mut reader = BitReader::new(&data);
+        assert_eq!(reader.peek(25), (1 << 25) - 1);
+        reader.set_position(7);
+        assert_eq!(reader.peek(25), (1 << 25) - 1);
+        reader.set_position(63);
+        assert_eq!(reader.peek(25), 1 << 24);
+    }
+}

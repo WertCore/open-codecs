@@ -10,6 +10,7 @@ members = [
     "crates/oc-mkv",
     "crates/oc-avi",
     "crates/oc-ts",
+    "crates/oc-mjpeg",
     "crates/oc-mp3",
     "crates/oc-aac",
     "crates/oc-wav",
