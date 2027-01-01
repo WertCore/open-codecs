@@ -14,18 +14,48 @@
 //! that runs a random signal through forward-transform, window,
 //! overlap-add and checks perfect reconstruction, and by the oracle
 //! comparison in `tests/vorbis.ps1`, where the `4/n`-scaled variant
-//! measured a gain error of exactly `n/4`).  The cosine table is
-//! evaluated directly: block sizes are powers of two up to 8192 and the
-//! dominant cost is one dense matvec per channel per packet.
+//! measured a gain error of exactly `n/4`).
+//!
+//! # Factoring the kernel through a DFT
+//!
+//! Writing `M = n/2`, expanding `cos` into two complex exponentials and
+//! dropping the outer `1/2` gives, for `0 <= i < n`,
+//!
+//! ```text
+//! y[i] = Re( e^{i*pi*i/n} * C * G[i] ),
+//! G[i] = sum_{k=0}^{M-1} g[k] * e^{i*2*pi*i*k/n},
+//! g[k] = X[k] * e^{i*pi*k*(1/2 + 1/n)},
+//! C    = e^{i*(pi/4 + pi/(4*M))}.
+//! ```
+//!
+//! `G` is the positive-sign DFT of the zero-padded `g`, so the O(n^2)
+//! direct evaluation of the specification's kernel is replaced by one
+//! radix-2 FFT of length `n`: O(n log n) per channel per block.  The
+//! pre/post twiddle tables depend only on `n` and are cached; the FFT
+//! scratch buffers are reused across blocks so decoding a packet does not
+//! allocate per channel.  `tests` checks the factored transform against
+//! the literal cosine sum.
 
 use std::collections::HashMap;
+use std::f64::consts::PI;
+
+/// Per-blocksize FFT tables: the pre-twiddle `e^{i*pi*k*(1/2+1/n)}` for
+/// `k < n/2`, and the post-twiddle `e^{i*pi*i/n} * C` for `i < n`.
+#[derive(Default)]
+struct Tables {
+    pre: Vec<(f64, f64)>,
+    post: Vec<(f64, f64)>,
+}
 
 #[derive(Default)]
 pub struct MdctCache {
-    /// blocksize -> flat row-major `[k][i]` cosine table, `k < n/2`.
-    tables: HashMap<usize, Vec<f32>>,
+    /// blocksize -> FFT twiddle tables.
+    tables: HashMap<usize, Tables>,
     /// (blocksize, blocksize_0, previous_flag, next_flag) -> window.
     windows: HashMap<(usize, usize, bool, bool), Vec<f32>>,
+    /// Reused real/imaginary FFT buffers (length = largest blocksize seen).
+    fft_re: Vec<f64>,
+    fft_im: Vec<f64>,
 }
 
 /// The Vorbis window slope: `sin(pi/2 * sin^2(x))` with `x` supplied by
@@ -54,19 +84,85 @@ pub fn vorbis_window(n: usize, blocksize_0: usize, prev_flag: bool, next_flag: b
     } else {
         (center, n, n / 2)
     };
-    for i in left_start..left_end {
+    for (i, value) in w.iter_mut().enumerate().take(left_end).skip(left_start) {
         let x = std::f64::consts::FRAC_PI_2 * ((i - left_start) as f64 + 0.5) / left_n as f64;
-        w[i] = slope(x.sin());
+        *value = slope(x.sin());
     }
-    for i in left_end..right_start {
-        w[i] = 1.0;
-    }
-    for i in right_start..right_end {
+    w[left_end..right_start].fill(1.0);
+    for (i, value) in w.iter_mut().enumerate().take(right_end).skip(right_start) {
         let x = std::f64::consts::FRAC_PI_2 * ((i - right_start) as f64 + 0.5) / right_n as f64
             + std::f64::consts::FRAC_PI_2;
-        w[i] = slope(x.sin());
+        *value = slope(x.sin());
     }
     w
+}
+
+fn build_tables(n: usize) -> Tables {
+    let m = n / 2;
+    let mut pre = Vec::with_capacity(m);
+    for k in 0..m {
+        let angle = PI * (k as f64) * (0.5 + 1.0 / n as f64);
+        let (sin, cos) = angle.sin_cos();
+        pre.push((cos, sin));
+    }
+    let c_angle = PI / 4.0 + PI / (4.0 * m as f64);
+    let mut post = Vec::with_capacity(n);
+    for i in 0..n {
+        let angle = PI * (i as f64) / n as f64 + c_angle;
+        let (sin, cos) = angle.sin_cos();
+        post.push((cos, sin));
+    }
+    Tables { pre, post }
+}
+
+/// In-place radix-2 Cooley-Tukey FFT, positive exponent
+/// (`sum_k a[k] e^{+i*2*pi*q*k/n}`).  `re` and `im` have a common power-of-two
+/// length.
+fn fft_forward(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert_eq!(im.len(), n);
+    debug_assert!(n.is_power_of_two());
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let angle = 2.0 * PI / len as f64;
+        let (wlen_im, wlen_re) = angle.sin_cos();
+        let half = len / 2;
+        for start in (0..n).step_by(len) {
+            let mut w_re = 1.0f64;
+            let mut w_im = 0.0f64;
+            for k in 0..half {
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let v_re = re[start + k + half];
+                let v_im = im[start + k + half];
+                let t_re = v_re * w_re - v_im * w_im;
+                let t_im = v_re * w_im + v_im * w_re;
+                re[start + k] = u_re + t_re;
+                im[start + k] = u_im + t_im;
+                re[start + k + half] = u_re - t_re;
+                im[start + k + half] = u_im - t_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                let next_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+                w_im = next_im;
+            }
+        }
+        len <<= 1;
+    }
 }
 
 impl MdctCache {
@@ -74,38 +170,23 @@ impl MdctCache {
         MdctCache::default()
     }
 
-    fn table(&mut self, n: usize) -> &Vec<f32> {
-        self.tables.entry(n).or_insert_with(|| {
-            let k_count = n / 2;
-            let mut table = vec![0.0f32; k_count * n];
-            for k in 0..k_count {
-                for i in 0..n {
-                    let arg = (2.0 * std::f64::consts::PI / n as f64)
-                        * (i as f64 + 0.5 + n as f64 / 4.0)
-                        * (k as f64 + 0.5);
-                    table[k * n + i] = arg.cos() as f32;
-                }
-            }
-            table
-        })
+    fn ensure_tables(&mut self, n: usize) {
+        self.tables.entry(n).or_insert_with(|| build_tables(n));
     }
 
-    pub fn window(
-        &mut self,
-        n: usize,
-        blocksize_0: usize,
-        prev_flag: bool,
-        next_flag: bool,
-    ) -> Vec<f32> {
+    fn ensure_window(&mut self, n: usize, blocksize_0: usize, prev_flag: bool, next_flag: bool) {
+        let key = (n, blocksize_0, prev_flag, next_flag);
         self.windows
-            .entry((n, blocksize_0, prev_flag, next_flag))
-            .or_insert_with(|| vorbis_window(n, blocksize_0, prev_flag, next_flag))
-            .clone()
+            .entry(key)
+            .or_insert_with(|| vorbis_window(n, blocksize_0, prev_flag, next_flag));
     }
 
-    /// Inverse MDCT of `spectrum` (length `n/2`) into a windowed
-    /// time-domain block of length `n`, writing into `out` (`out.len()`
-    /// must equal `2 * spectrum.len()`).
+    /// Inverse MDCT of `spectrum` (length `n/2`) with the Vorbis window for
+    /// blocksize `n = 2 * spectrum.len()`, writing the windowed time-domain
+    /// block of length `n` into `out`.  The window is cached by
+    /// (blocksize, short blocksize, previous/next flags) and the FFT scratch
+    /// buffers are reused, so repeated calls for the same mode do not
+    /// allocate per channel.
     pub fn inverse_windowed(
         &mut self,
         spectrum: &[f32],
@@ -119,21 +200,54 @@ impl MdctCache {
         if spectrum.iter().all(|&v| v == 0.0) {
             return;
         }
-        let table = self.table(n);
-        let mut acc = vec![0.0f64; n];
-        for (k, &x) in spectrum.iter().enumerate() {
-            if x == 0.0 {
-                continue;
-            }
-            let row = &table[k * n..(k + 1) * n];
-            let xf = x as f64;
-            for i in 0..n {
-                acc[i] += xf * row[i] as f64;
+        self.ensure_tables(n);
+        if self.fft_re.len() < n {
+            self.fft_re.resize(n, 0.0);
+            self.fft_im.resize(n, 0.0);
+        }
+        let m = n / 2;
+        let re = &mut self.fft_re[..n];
+        let im = &mut self.fft_im[..n];
+        re[..m].fill(0.0);
+        im[..m].fill(0.0);
+        re[m..].fill(0.0);
+        im[m..].fill(0.0);
+        {
+            let tables = &self.tables[&n];
+            for k in 0..m {
+                let x = spectrum[k] as f64;
+                let (pr, pi) = tables.pre[k];
+                re[k] = x * pr;
+                im[k] = x * pi;
             }
         }
+        fft_forward(re, im);
+        let tables = &self.tables[&n];
         for i in 0..n {
-            out[i] = acc[i] as f32 * window[i];
+            let (cr, ci) = tables.post[i];
+            out[i] = (re[i] * cr - im[i] * ci) as f32 * window[i];
         }
+    }
+}
+
+/// Convenience wrapper: inverse MDCT with the cached window for
+/// (blocksize, blocksize_0, prev_flag, next_flag).  The window is moved
+/// out of the cache for the call and put back, so no copy is made.
+impl MdctCache {
+    pub fn inverse(
+        &mut self,
+        spectrum: &[f32],
+        blocksize_0: usize,
+        prev_flag: bool,
+        next_flag: bool,
+        out: &mut [f32],
+    ) {
+        let n = out.len();
+        let key = (n, blocksize_0, prev_flag, next_flag);
+        self.ensure_window(n, blocksize_0, prev_flag, next_flag);
+        let window = self.windows.remove(&key).expect("window was just inserted");
+        self.inverse_windowed(spectrum, &window, out);
+        self.windows.insert(key, window);
     }
 }
 
@@ -171,6 +285,43 @@ mod tests {
                 ((4.0 / n as f64) * sum) as f32
             })
             .collect()
+    }
+
+    /// The literal cosine sum of the module docs, for checking the FFT
+    /// factoring independently of the forward transform.
+    fn direct_inverse(spectrum: &[f32], window: &[f32]) -> Vec<f32> {
+        let m = spectrum.len();
+        let n = 2 * m;
+        let mut out = vec![0.0f32; n];
+        for i in 0..n {
+            let mut sum = 0.0f64;
+            for (k, &x) in spectrum.iter().enumerate() {
+                let arg = (2.0 * PI / n as f64)
+                    * (i as f64 + 0.5 + n as f64 / 4.0)
+                    * (k as f64 + 0.5);
+                sum += x as f64 * arg.cos();
+            }
+            out[i] = sum as f32 * window[i];
+        }
+        out
+    }
+
+    #[test]
+    fn fft_factoring_matches_direct_kernel() {
+        for &n in &[64usize, 256, 2048, 8192] {
+            let spectrum = signal(n / 2, 0xbeef + n as u32);
+            let window = vorbis_window(n, 256, true, true);
+            let mut cache = MdctCache::new();
+            let mut fast = vec![0.0f32; n];
+            cache.inverse_windowed(&spectrum, &window, &mut fast);
+            let slow = direct_inverse(&spectrum, &window);
+            let maxerr = fast
+                .iter()
+                .zip(&slow)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(maxerr < 2e-4, "n={n} maxerr={maxerr}");
+        }
     }
 
     #[test]

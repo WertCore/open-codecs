@@ -107,8 +107,8 @@ pub fn wave_output_order(channels: usize) -> &'static [usize] {
         5 => &[0, 2, 1, 3, 4],
         // stream FL, C, FR, RL, RR, LFE -> FL, FR, FC, LFE, BL, BR
         6 => &[0, 2, 1, 5, 3, 4],
-        // stream FL, C, FR, SL, SR, RC, LFE -> FL, FR, FC, LFE, SL, SR, BC
-        7 => &[0, 2, 1, 6, 3, 4, 5],
+        // stream FL, C, FR, SL, SR, RC, LFE -> FL, FR, FC, LFE, BC, SL, SR
+        7 => &[0, 2, 1, 6, 5, 3, 4],
         // stream FL, C, FR, SL, SR, RL, RR, LFE -> FL, FR, FC, LFE, BL, BR, SL, SR
         8 => &[0, 2, 1, 7, 5, 6, 3, 4],
         _ => &[],
@@ -613,7 +613,6 @@ impl Decoder {
             }
         }
         // 4.3.6 + 4.3.7: dot product, inverse MDCT, window.
-        let window = self.mdcts.window(n, info.blocksize_0, prev_flag, next_flag);
         let mut current: Vec<Vec<f32>> = Vec::with_capacity(channels);
         for ch in 0..channels {
             let mut spectrum = vec![0.0f32; n_half];
@@ -621,7 +620,8 @@ impl Decoder {
                 spectrum[i] = curves[ch][i] * residues[ch][i];
             }
             let mut y = vec![0.0f32; n];
-            self.mdcts.inverse_windowed(&spectrum, &window, &mut y);
+            self.mdcts
+                .inverse(&spectrum, info.blocksize_0, prev_flag, next_flag, &mut y);
             current.push(y);
         }
         // 4.3.8: overlap-add with the previous packet's right half.
@@ -858,6 +858,49 @@ mod tests {
         let parts = parse_packed_headers(&data).unwrap();
         assert_eq!(parts[0].len(), 300);
         assert_eq!(parts[1], b"tail");
+    }
+
+    #[test]
+    fn wave_output_order_matches_section_4_3_9() {
+        // Stream orders from the specification (section 4.3.9), mapped to
+        // the WAVE order FL, FR, FC, LFE, BL, BR, SL, SR, BC.
+        let stream_names: [&[&str]; 9] = [
+            &[],
+            &["M"],
+            &["FL", "FR"],
+            &["FL", "C", "FR"],
+            &["FL", "FR", "RL", "RR"],
+            &["FL", "C", "FR", "RL", "RR"],
+            &["FL", "C", "FR", "RL", "RR", "LFE"],
+            &["FL", "C", "FR", "SL", "SR", "RC", "LFE"],
+            &["FL", "C", "FR", "SL", "SR", "RL", "RR", "LFE"],
+        ];
+        let wave_expected: [&[&str]; 9] = [
+            &[],
+            &["M"],
+            &["FL", "FR"],
+            &["FL", "FR", "C"],
+            &["FL", "FR", "RL", "RR"],
+            &["FL", "FR", "C", "RL", "RR"],
+            &["FL", "FR", "C", "LFE", "RL", "RR"],
+            &["FL", "FR", "C", "LFE", "RC", "SL", "SR"],
+            &["FL", "FR", "C", "LFE", "RL", "RR", "SL", "SR"],
+        ];
+        for channels in 1..=8 {
+            let order = wave_output_order(channels);
+            assert_eq!(order.len(), channels, "channels={channels}");
+            let mapped: Vec<&str> = order
+                .iter()
+                .map(|&i| stream_names[channels][i])
+                .collect();
+            // Channel labels are only distinct for the layouts where the
+            // WAVE order differs from stream order; for 4 channels the
+            // stream and WAVE orders coincide (FL, FR, RL, RR).
+            assert_eq!(mapped, wave_expected[channels].to_vec(), "channels={channels}");
+        }
+        assert_eq!(wave_output_order(7), &[0, 2, 1, 6, 5, 3, 4]);
+        assert!(wave_output_order(0).is_empty());
+        assert!(wave_output_order(9).is_empty());
     }
 
     #[test]
