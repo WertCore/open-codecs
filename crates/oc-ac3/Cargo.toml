@@ -1,0 +1,16 @@
+[package]
+name = "oc-ac3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency free AC-3 and E-AC-3 decoder"
+
+[lib]
+name = "oc_ac3"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+oc-fuzz = { path = "../oc-fuzz" }

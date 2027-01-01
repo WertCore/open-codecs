@@ -14,6 +14,7 @@ members = [
     "crates/oc-mp3",
     "crates/oc-aac",
     "crates/oc-alac",
+    "crates/oc-ac3",
     "crates/oc-caf",
     "crates/oc-wav",
     "crates/oc-heif",

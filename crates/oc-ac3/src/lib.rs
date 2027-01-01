@@ -1,0 +1,468 @@
+//! oc-ac3: a pure-Rust AC-3 and E-AC-3 (Dolby Digital and Dolby Digital Plus) decoder.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), oc_ac3::Error> {
+//! # let units: Vec<Vec<u8>> = Vec::new();
+//! let mut decoder = oc_ac3::Decoder::new(oc_ac3::Options::default());
+//! let mut samples: Vec<f32> = Vec::new();
+//! for unit in &units {
+//!     let sound = decoder.decode(unit, &mut samples)?;
+//!     println!("{} Hz, {:?}", sound.sample_rate, sound.speakers);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Written from ETSI TS 102 366 V1.4.1, whose clauses and tables the comments name.
+//! Reduced sample rates are as in V1.2.1. What the decoder does in order:
+//!
+//! * `header` - finds out what a frame is and whether it is intact;
+//! * `frame` - reads the blocks of a frame, with `alloc` for the bits of each
+//!   mantissa, `mantissa`, and `coupling` and `extension` for the coefficients that
+//!   channels share or that are made up;
+//! * `transform` - makes samples of them;
+//! * `layout` - puts the channels in order or mixes them.
+
+// Loops go over bins and bands of several arrays, as the specification writes them.
+#![allow(clippy::needless_range_loop)]
+
+mod alloc;
+mod bits;
+mod coupling;
+mod extension;
+mod frame;
+mod header;
+mod layout;
+mod mantissa;
+mod noise;
+mod tables;
+mod transform;
+mod transient;
+mod vq;
+
+use std::fmt;
+
+use frame::{Frame, LFE};
+pub use header::{frame_size, starts_unit, Header, Kind, MixLevels, BLOCK, PREFIX};
+use layout::Row;
+pub use layout::{channel_mask, Speaker, MAX_CHANNELS};
+use transform::Synthesis;
+use transient::Cover;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The data contradicts itself or ends early.
+    Malformed(&'static str),
+    /// The stream uses a feature this decoder does not implement.
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Malformed(what) => write!(f, "malformed stream: {what}"),
+            Error::Unsupported(what) => write!(f, "unsupported: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// How much the difference between loud and quiet is reduced (clause 6.7). The
+/// encoder sends the gains for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Compression {
+    /// The full range.
+    Off,
+    /// `dynrng`, which decoders use unless they are told otherwise.
+    #[default]
+    Line,
+    /// `compr` in frames that have it, for small speakers and quiet rooms.
+    Heavy,
+}
+
+/// Which channels come out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Downmix {
+    /// All that there are.
+    #[default]
+    Off,
+    /// Two, in the way that the stream prefers.
+    Auto,
+    /// Conventional stereo (Lo/Ro).
+    Stereo,
+    /// Stereo for a surround decoder (Lt/Rt).
+    Matrix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub compression: Compression,
+    /// Makes speech equally loud in all streams, 31 dB below full scale (`dialnorm`).
+    /// The specification leaves this to the volume control.
+    pub normalize_dialogue: bool,
+    pub downmix: Downmix,
+    /// Frames whose check sums are wrong are an error.
+    pub verify: bool,
+    /// Puts noise where the encoder left out mantissas and asks for it.
+    pub dither: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            compression: Compression::default(),
+            normalize_dialogue: false,
+            downmix: Downmix::default(),
+            verify: true,
+            dither: true,
+        }
+    }
+}
+
+/// What was in an access unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sound {
+    pub sample_rate: u32,
+    /// Samples per channel.
+    pub samples: usize,
+    /// Those of a programme with two languages are left and right.
+    pub speakers: Vec<Speaker>,
+}
+
+/// A substream: the frame that was read last, and what its channels go on with.
+struct Substream {
+    frame: Box<Frame>,
+    overlap: [[f32; BLOCK]; 6],
+    covers: [Cover; 5],
+}
+
+/// How the channels of a unit become those that come out.
+struct Route {
+    /// What this is for: the header fields that matter, of each substream.
+    layout: Vec<(u8, bool, Option<u16>, MixLevels)>,
+    speakers: Vec<Speaker>,
+    /// The substream and channel of each input.
+    inputs: Vec<(usize, usize)>,
+    /// If an output is not just the input with its number.
+    matrix: Option<Vec<Row>>,
+}
+
+/// Independent substream 0 and the up to eight that depend on it.
+const MAX_SUBSTREAMS: usize = 9;
+
+pub struct Decoder {
+    options: Options,
+    synthesis: Synthesis,
+    substreams: Vec<Substream>,
+    route: Option<Route>,
+    speakers: Option<Vec<Speaker>>,
+}
+
+impl Decoder {
+    pub fn new(options: Options) -> Decoder {
+        Decoder {
+            options,
+            synthesis: Synthesis::new(),
+            substreams: Vec::new(),
+            route: None,
+            speakers: None,
+        }
+    }
+
+    /// From now on, whatever a unit has is mixed for these speakers.
+    pub fn set_speakers(&mut self, speakers: &[Speaker]) {
+        self.speakers = Some(speakers.to_vec());
+        self.route = None;
+    }
+
+    /// Forgets the sound before, as after a seek or something that was lost.
+    pub fn reset(&mut self) {
+        for substream in &mut self.substreams {
+            substream.overlap = [[0.0; BLOCK]; 6];
+            substream.covers = Default::default();
+        }
+    }
+
+    /// Decodes the first programme of one or more access units, and adds its samples to
+    /// `out`, channel by channel for each point in time. If there is an error, nothing
+    /// is added, and the next unit starts from silence.
+    pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
+        let before = out.len();
+        let result = self.decode_units(data, out);
+        if result.is_err() {
+            out.truncate(before);
+            self.reset();
+        }
+        result
+    }
+
+    fn decode_units(&mut self, mut data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
+        let mut sound: Option<Sound> = None;
+        // The frames of the unit that are read, and whether more may come.
+        let mut count = 0;
+        let mut is_open = false;
+        while !data.is_empty() {
+            let header = Header::parse(data)?;
+            let Some(frame) = data.get(..header.size) else {
+                return Err(Error::Malformed("the frame is cut off"));
+            };
+            data = &data[header.size..];
+            if header.kind == Kind::Independent {
+                // Other programmes are skipped.
+                let is_ours = !header.enhanced || header.substream == 0;
+                if is_ours && count > 0 {
+                    self.finish(count, &mut sound, out)?;
+                    count = 0;
+                }
+                is_open = is_ours;
+            }
+            if header.kind == Kind::Dependent && count == 0 && is_open {
+                return Err(Error::Malformed("more channels of nothing"));
+            }
+            let is_left_out = count > 0 && self.options.downmix != Downmix::Off;
+            if !is_open || is_left_out {
+                continue;
+            }
+            if self.options.verify && !header::is_intact(frame, header.enhanced) {
+                return Err(Error::Malformed("a check sum is wrong"));
+            }
+            if count == MAX_SUBSTREAMS {
+                return Err(Error::Malformed("too many substreams"));
+            }
+            if self.substreams.len() == count {
+                self.substreams.push(Substream {
+                    frame: Box::new(Frame::new(header)),
+                    overlap: [[0.0; BLOCK]; 6],
+                    covers: Default::default(),
+                });
+            }
+            self.substreams[count]
+                .frame
+                .read(frame, self.options.dither)?;
+            count += 1;
+        }
+        if count > 0 {
+            self.finish(count, &mut sound, out)?;
+        }
+        sound.ok_or(Error::Malformed("there is no frame of the first programme"))
+    }
+
+    /// Makes the sound of the unit whose first `count` substreams are read.
+    fn finish(
+        &mut self,
+        count: usize,
+        sound: &mut Option<Sound>,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
+        let first = &self.substreams[0].frame.header;
+        let (sample_rate, blocks) = (first.sample_rate, first.blocks);
+        let all = &self.substreams[..count];
+        if all
+            .iter()
+            .any(|s| (s.frame.header.sample_rate, s.frame.header.blocks) != (sample_rate, blocks))
+        {
+            return Err(Error::Malformed("substreams of different lengths"));
+        }
+        self.update_route(count)?;
+        let route = self.route.as_ref().unwrap();
+        if let Some(sound) = sound {
+            if sound.sample_rate != sample_rate || sound.speakers != route.speakers {
+                return Err(Error::Unsupported("the sound changes within a packet"));
+            }
+        }
+        // That of the last substream is for all of them (clause E.2.8.5).
+        let gains = self.gains(count - 1);
+        let channels = route.speakers.len();
+        let mut pcm = [[0.0; BLOCK]; MAX_CHANNELS];
+        for block in 0..blocks {
+            for (pcm, &(substream, channel)) in pcm.iter_mut().zip(&route.inputs) {
+                let Substream {
+                    frame,
+                    overlap,
+                    covers,
+                } = &mut self.substreams[substream];
+                let info = &frame.blocks[block];
+                let is_short = channel != LFE && info.is_short[channel];
+                let gain = gains[block][usize::from(channel == 1)];
+                let coefs = &frame.coefs[block][channel];
+                let overlap = &mut overlap[channel];
+                self.synthesis.block(coefs, is_short, gain, overlap, pcm);
+                if let Some(cover) = covers.get_mut(channel) {
+                    if block == 0 {
+                        cover.start_frame(frame.transients[channel]);
+                    }
+                    cover.apply(pcm);
+                }
+            }
+            let start = out.len();
+            out.resize(start + BLOCK * channels, 0.0);
+            write(&pcm, route, &mut out[start..]);
+        }
+        let samples = blocks * BLOCK;
+        match sound {
+            Some(sound) => sound.samples += samples,
+            None => {
+                *sound = Some(Sound {
+                    sample_rate,
+                    samples,
+                    speakers: route.speakers.clone(),
+                })
+            }
+        }
+        Ok(())
+    }
+
+    /// What the blocks are multiplied by, for the first channel and others, and for
+    /// the second one.
+    fn gains(&self, substream: usize) -> [[f32; 2]; 6] {
+        let frame = &self.substreams[substream].frame;
+        let header = &frame.header;
+        let mut gains = [[1.0; 2]; 6];
+        for (gains, block) in gains.iter_mut().zip(&frame.blocks) {
+            for (number, gain) in gains.iter_mut().enumerate() {
+                // Only two programmes have a second set.
+                let number = if header.mode == 0 { number } else { 0 };
+                *gain = match (self.options.compression, header.compression[number]) {
+                    (Compression::Off, _) => 1.0,
+                    (Compression::Heavy, Some(code)) => control_gain(code, 4),
+                    _ => control_gain(block.range[number], 5),
+                };
+                if self.options.normalize_dialogue {
+                    let level = self.substreams[0].frame.header.dialogue_level[number];
+                    *gain *= 10f32.powf((f32::from(level) - 31.0) / 20.0);
+                }
+            }
+        }
+        gains
+    }
+
+    fn update_route(&mut self, count: usize) -> Result<()> {
+        let headers = self.substreams[..count].iter().map(|s| &s.frame.header);
+        let layout = headers
+            .clone()
+            .map(|h| (h.mode, h.lfe, h.channel_map, h.mix));
+        if let Some(route) = &self.route {
+            if route.layout.iter().copied().eq(layout.clone()) {
+                return Ok(());
+            }
+        }
+        let mut places: Vec<(Speaker, (usize, usize))> = Vec::new();
+        for (substream, header) in headers.clone().enumerate() {
+            let speakers = layout::of_frame(header);
+            let speakers = speakers.ok_or(Error::Malformed("a wrong number of channels"))?;
+            for (speaker, channel) in speakers {
+                // What dependent substreams have replaces what was there (clause E.2.8.2).
+                places.retain(|place| place.0 != speaker);
+                places.push((speaker, (substream, channel)));
+            }
+        }
+        if places.len() > MAX_CHANNELS {
+            return Err(Error::Malformed("more than 16 channels"));
+        }
+        places.sort();
+        let speakers: Vec<Speaker> = places.iter().map(|place| place.0).collect();
+        let inputs = places.iter().map(|place| place.1).collect();
+        let levels = self.substreams[0].frame.header.mix;
+        let stereo = vec![Speaker::Left, Speaker::Right];
+        let mut matrix = None;
+        let mut outputs = speakers.clone();
+        if self.options.downmix != Downmix::Off {
+            let for_matrix = match self.options.downmix {
+                Downmix::Auto => levels.prefers_matrix,
+                other => other == Downmix::Matrix,
+            };
+            outputs = stereo;
+            matrix = Some(match for_matrix {
+                true => layout::mix_for_matrix(&speakers, &levels),
+                false => layout::mix(&speakers, &outputs, &levels),
+            });
+        } else if let Some(wanted) = &self.speakers {
+            if *wanted != speakers {
+                outputs = wanted.clone();
+                matrix = Some(layout::mix(&speakers, &outputs, &levels));
+            }
+        }
+        let layout = layout.collect();
+        self.route = Some(Route {
+            layout,
+            speakers: outputs,
+            inputs,
+            matrix,
+        });
+        Ok(())
+    }
+}
+
+/// The gain of `dynrng` or `compr`: a power of 2 as a signed number, and a mantissa
+/// of `bits` bits after the first one (clauses 6.7.2.2 and 6.7.3.2).
+fn control_gain(code: u8, bits: u32) -> f32 {
+    let exponent = i32::from(code as i8) >> bits;
+    let one = 1 << bits;
+    let mantissa = f32::from(code & (one - 1) | one) / f32::from(one);
+    mantissa * 2f32.powi(exponent)
+}
+
+/// Writes a block of all channels next to each other.
+fn write(pcm: &[[f32; BLOCK]; MAX_CHANNELS], route: &Route, out: &mut [f32]) {
+    let channels = route.speakers.len();
+    if let Some(rows) = &route.matrix {
+        for (output, row) in rows.iter().enumerate() {
+            let mut mixed = [0.0; BLOCK];
+            for (pcm, &gain) in pcm.iter().zip(row).filter(|(_, &gain)| gain != 0.0) {
+                for (mixed, sample) in mixed.iter_mut().zip(pcm) {
+                    *mixed += sample * gain;
+                }
+            }
+            for (frame, sample) in out.chunks_exact_mut(channels).zip(mixed) {
+                frame[output] = sample;
+            }
+        }
+        return;
+    }
+    fn interleave<const N: usize>(pcm: &[[f32; BLOCK]; MAX_CHANNELS], out: &mut [f32]) {
+        for (n, frame) in out.chunks_exact_mut(N).enumerate().take(BLOCK) {
+            for (out, pcm) in frame.iter_mut().zip(pcm) {
+                *out = pcm[n];
+            }
+        }
+    }
+    match channels {
+        1 => out.copy_from_slice(&pcm[0]),
+        2 => interleave::<2>(pcm, out),
+        6 => interleave::<6>(pcm, out),
+        8 => interleave::<8>(pcm, out),
+        _ => {
+            for (n, frame) in out.chunks_exact_mut(channels).enumerate() {
+                for (out, pcm) in frame.iter_mut().zip(pcm) {
+                    *out = pcm[n];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_words_are_gains() {
+        let db = |gain: f32| 20.0 * gain.log10();
+        // Clauses 6.7.2.2 and 6.7.3.2
+        for (code, bits, expected) in [
+            (0x00, 5, 0.0),
+            (0x7f, 5, 23.94),
+            (0x80, 5, -24.08),
+            (0xff, 5, -0.14),
+            (0x7f, 4, 47.89),
+            (0x80, 4, -48.16),
+            (0x00, 4, 0.0),
+        ] {
+            let gain = db(control_gain(code, bits));
+            assert!((gain - expected).abs() < 0.01, "{code:02x}: {gain}");
+        }
+    }
+}

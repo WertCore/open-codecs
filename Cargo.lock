@@ -7,6 +7,13 @@ name = "oc-aac"
 version = "0.1.0"
 
 [[package]]
+name = "oc-ac3"
+version = "0.1.0"
+dependencies = [
+ "oc-fuzz",
+]
+
+[[package]]
 name = "oc-alac"
 version = "0.1.0"
 dependencies = [
