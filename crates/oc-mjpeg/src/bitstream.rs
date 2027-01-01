@@ -83,13 +83,17 @@ impl<'a> BitReader<'a> {
     pub fn peek(&self, n: u32) -> u32 {
         debug_assert!(n <= 25);
         let (byte, bit) = (self.pos >> 3, (self.pos & 7) as u32);
-        let mut window = [0u8; 8];
         let end = self.data.len();
-        if byte < end {
-            let avail = (end - byte).min(8);
-            window[..avail].copy_from_slice(&self.data[byte..byte + avail]);
-        }
-        let word = u64::from_be_bytes(window);
+        let word = if byte + 8 <= end {
+            u64::from_be_bytes(self.data[byte..byte + 8].try_into().expect("eight bytes"))
+        } else {
+            // The last bytes of the segment, padded with what is not there.
+            let mut window = [0u8; 8];
+            if byte < end {
+                window[..end - byte].copy_from_slice(&self.data[byte..]);
+            }
+            u64::from_be_bytes(window)
+        };
         ((word << bit) >> (64 - n)) as u32
     }
 

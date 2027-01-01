@@ -377,6 +377,7 @@ fn quick_sum(a: f64, b: f64) -> Pair {
 
 /// `cos((2n+1) pi/4)` without its 1/sqrt(2): +1 where the cosine is
 /// positive, -1 where it is negative.
+#[cfg(test)]
 #[inline]
 fn sign4(n: usize) -> i32 {
     if n & 3 == 0 || n & 3 == 3 {
@@ -387,15 +388,27 @@ fn sign4(n: usize) -> i32 {
 }
 
 /// A block whose only coefficients are the four with a rational basis. The
-/// sum is `1/8` of an integer, so the rounding is exact.
+/// sum is `1/8` of an integer, so the rounding is exact. The sum depends
+/// on `x` and `y` only through the signs of `cos((2x+1) pi/4)` and
+/// `cos((2y+1) pi/4)`, so the block has four values at most, and one when
+/// only the DC coefficient is coded, which is most of a picture's blocks.
 fn inverse_rational(coef: &[i32; 64], out: &mut [u8; 64]) {
+    let (dc, horizontal, vertical, corner) = (coef[0], coef[4], coef[32], coef[36]);
+    let eighth = |sx: i32, sy: i32| {
+        let sum = dc + sx * horizontal + sy * vertical + sx * sy * corner;
+        (((sum + 4) >> 3) + 128).clamp(0, 255) as u8
+    };
+    if horizontal == 0 && vertical == 0 && corner == 0 {
+        out.fill(eighth(1, 1));
+        return;
+    }
+    // Indexed by the sign of the cosine, as 0 for positive and 1 for
+    // negative: cos((2n+1) pi/4) is positive for n = 0, 3, 4 and 7.
+    let corners = [[eighth(1, 1), eighth(1, -1)], [eighth(-1, 1), eighth(-1, -1)]];
+    const NEGATIVE: [usize; 8] = [0, 1, 1, 0, 0, 1, 1, 0];
     for y in 0..8 {
-        let sy = sign4(y);
         for x in 0..8 {
-            let sx = sign4(x);
-            let eighth = coef[0] + sx * coef[4] + sy * coef[32] + sx * sy * coef[36];
-            let value = ((eighth + 4) >> 3) + 128;
-            out[y * 8 + x] = value.clamp(0, 255) as u8;
+            out[y * 8 + x] = corners[NEGATIVE[x]][NEGATIVE[y]];
         }
     }
 }
@@ -585,6 +598,41 @@ mod tests {
         // double precision path, which agrees away from ties.
         coef[9] = 1;
         assert_matches_reference(&coef);
+    }
+
+    #[test]
+    fn rational_blocks_with_every_coefficient_have_the_sum_at_every_sample() {
+        // The four corners of the sign pattern carry all four coefficients
+        // at once; a block of them must match the sum written out per
+        // sample, saturation included, whatever their magnitudes.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % 2001
+        };
+        for _ in 0..2000 {
+            let mut coef = [0i32; 64];
+            for &index in &RATIONAL {
+                coef[index] = next() as i32 - 1000;
+            }
+            let mut got = [0u8; 64];
+            inverse(&coef, &mut got);
+            let want: Vec<u8> = (0..64)
+                .map(|index| {
+                    // The written sum: each of the four contributes its
+                    // value, a sign and 1/8 (cos((2n+1) pi/4) is +/- 1/sqrt(2)).
+                    let (sx, sy) = (sign4(index % 8) as f64, sign4(index / 8) as f64);
+                    let sum = coef[0] as f64
+                        + sx * coef[4] as f64
+                        + sy * coef[32] as f64
+                        + sx * sy * coef[36] as f64;
+                    ((sum / 8.0 + 128.5).floor().clamp(0.0, 255.0)) as u8
+                })
+                .collect();
+            assert_eq!(got.as_slice(), &want[..], "{coef:?}");
+        }
     }
 
     #[test]
