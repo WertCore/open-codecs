@@ -1,6 +1,7 @@
-use std::fs::File;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+use crate::new_file::NewFile;
 
 /// What a WAVE file says of its samples.
 #[derive(Clone, Copy, Debug)]
@@ -14,7 +15,8 @@ pub struct Format {
     pub mask: u32,
 }
 
-/// Writes a file that is there only when it is whole.
+/// Writes a file that is there only when it is whole. One that was there before
+/// stays until then.
 pub struct Writer {
     path: PathBuf,
     format: Format,
@@ -23,7 +25,7 @@ pub struct Writer {
     pub(super) written: u64,
     bytes: Vec<u8>,
     /// Not before the first samples.
-    file: Option<BufWriter<File>>,
+    file: Option<NewFile>,
 }
 
 impl Writer {
@@ -110,10 +112,10 @@ impl Writer {
         result.map_err(|error| self.failed(error))
     }
 
-    fn file(&mut self) -> io::Result<&mut BufWriter<File>> {
+    fn file(&mut self) -> io::Result<&mut NewFile> {
         if self.file.is_none() {
             let header = self.header(0).map_or(0, |header| header.len());
-            let mut file = BufWriter::new(File::create(&self.path)?);
+            let mut file = NewFile::create(&self.path)?;
             // Not a WAVE file until it is complete.
             file.write_all(&vec![0; header])?;
             self.file = Some(file);
@@ -123,7 +125,7 @@ impl Writer {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
-    /// Writes the header. Without this, the file is removed.
+    /// Writes the header. Without this, there is no file.
     pub fn finish(mut self) -> Result<(), String> {
         let header = self.header(self.written)?;
         let odd = !self.raw && self.written % 2 != 0;
@@ -133,22 +135,9 @@ impl Writer {
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(&header)?;
             }
-            file.flush()
+            Ok(())
         });
-        match result {
-            Ok(()) => {
-                self.file = None;
-                Ok(())
-            }
-            Err(error) => Err(self.failed(error)),
-        }
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        if self.file.take().is_some() && self.path.is_file() {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let result = result.and_then(|()| self.file.take().map_or(Ok(()), NewFile::finish));
+        result.map_err(|error| self.failed(error))
     }
 }

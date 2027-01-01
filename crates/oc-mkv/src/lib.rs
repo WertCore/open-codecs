@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use index::{belongs_to_cluster, belongs_to_segment, known_in_segment, starts_again, ID_VOID};
+use encoding::Budget;
 pub use encoding::{Encodings, FrameDecoder};
 pub use index::{IndexedMovie, Place, Source};
 
@@ -165,8 +166,8 @@ pub struct Movie<'a> {
     pub cues: Vec<CuePoint>,
     /// Bytes of the file.
     length: usize,
-    /// What the `CodecPrivate` of all tracks may still become.
-    private_room: usize,
+    /// For the `CodecPrivate` of all tracks.
+    private_budget: Budget,
 }
 
 const UNKNOWN_SIZE: u64 = u64::MAX;
@@ -429,7 +430,7 @@ impl<'a> Movie<'a> {
             samples: Vec::new(),
             cues: Vec::new(),
             length: data.len(),
-            private_room: encoding::MAX_PRIVATES,
+            private_budget: encoding::MAX_PRIVATES,
         };
         // EBML header element.
         let ebml = read_element(data, 0, data.len())?.ok_or(Error::NotMkv)?;
@@ -688,7 +689,7 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
                 }
             }
             ID_TRACKS => {
-                let tracks = parse_tracks(data, &child, &mut movie.private_room)?;
+                let tracks = parse_tracks(data, &child, &mut movie.private_budget)?;
                 movie.tracks.extend(tracks);
                 if movie.tracks.len() > MAX_TRACKS {
                     return Err(Error::Truncated("track list, which has over 1000"));
@@ -1150,7 +1151,7 @@ fn parse_frames(
     Frames::Found(frames)
 }
 
-fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem, room: &mut usize) -> Result<Vec<Track<'a>>> {
+fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem, budget: &mut Budget) -> Result<Vec<Track<'a>>> {
     let mut out = Vec::new();
     let mut pos = skip_crc(data, tracks.start, tracks.end)?;
     while let Some(entry) = read_element(data, pos, tracks.end)? {
@@ -1158,7 +1159,7 @@ fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem, room: &mut usize) -> Result<V
             if out.len() == MAX_TRACKS {
                 return Err(Error::Truncated("track list, which has over 1000"));
             }
-            out.push(parse_track_entry(data, &entry, room)?);
+            out.push(parse_track_entry(data, &entry, budget)?);
         }
         pos = entry.end;
         if entry.size == UNKNOWN_SIZE {
@@ -1208,7 +1209,7 @@ fn parse_mastering(data: &[u8], master: &Elem) -> Result<Option<[f64; 10]>> {
     Ok(Some(values).filter(|values| values.iter().all(|v| v.is_finite())))
 }
 
-fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem, room: &mut usize) -> Result<Track<'a>> {
+fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem, budget: &mut Budget) -> Result<Track<'a>> {
     let mut encodings = None;
     let mut track = Track {
         number: 0,
@@ -1296,7 +1297,7 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem, room: &mut usize) -> Resu
     }
     // The `CodecPrivate` can be one of the things that were changed.
     if let Some(element) = encodings {
-        track.encodings = Encodings::parse(data, &element, &mut track.codec_private, room)?;
+        track.encodings = Encodings::parse(data, &element, &mut track.codec_private, budget)?;
     }
     Ok(track)
 }
@@ -1364,7 +1365,7 @@ mod tests {
                 start: 0,
                 end: entry.len(),
             };
-            assert!(matches!(parse_tracks(&data, &tracks, &mut 0), Err(Error::Truncated(_))));
+            assert!(matches!(parse_tracks(&data, &tracks, &mut encoding::MAX_PRIVATES.clone()), Err(Error::Truncated(_))));
         }
     }
 

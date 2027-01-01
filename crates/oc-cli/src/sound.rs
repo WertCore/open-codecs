@@ -79,6 +79,7 @@ fn play<T: Copy + Default>(
         let Some(frames) = packets.next(&mut packet)? else {
             break;
         };
+        number += 1;
         samples.clear();
         let mut result = match packets.problem.take() {
             Some(problem) => Err(problem),
@@ -97,12 +98,12 @@ fn play<T: Copy + Default>(
                 }
             }
             Err(error) if played.good > 0 && packets.depend_on_decoding() => {
-                played.first_error = Some(format!("packet {number}: {error}"));
+                played.first_error = Some(format!("packet {}: {error}", number - 1));
                 played.left_out = true;
                 break;
             }
             Err(error) => {
-                let error = || format!("packet {number}: {error}");
+                let error = || format!("packet {}: {error}", number - 1);
                 played.first_error.get_or_insert_with(error);
                 played.damaged += 1;
                 if played.damaged > MAX_DAMAGED + played.good {
@@ -113,7 +114,6 @@ fn play<T: Copy + Default>(
                 samples.resize(frames as usize * channels, T::default());
             }
         }
-        number += 1;
         decoded |= !samples.is_empty();
         let heard = span.cut(trimmed(&samples, channels, packets.trim), channels);
         played.frames += (heard.len() / channels) as u64;

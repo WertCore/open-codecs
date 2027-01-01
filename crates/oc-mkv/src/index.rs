@@ -275,7 +275,7 @@ impl IndexedMovie {
         let mut head = reader.load(0, ebml.end)?;
         let mut places = Vec::new();
         let mut tracks = 0;
-        let mut room = MAX_PRIVATES;
+        let mut budget = MAX_PRIVATES;
         let mut pos = ebml.end;
         while let Some(segment) = reader.element(pos, length).map_err(failed)? {
             if segment.id == ID_VOID {
@@ -285,7 +285,7 @@ impl IndexedMovie {
             if segment.id != ID_SEGMENT {
                 break;
             }
-            tracks += index_segment(&mut reader, &segment, tracks, &mut head, &mut places, &mut room)?;
+            tracks += index_segment(&mut reader, &segment, tracks, &mut head, &mut places, &mut budget)?;
             pos = segment.end;
         }
         let head = OwnedMovie::open(head)?;
@@ -363,7 +363,7 @@ fn index_segment(
     base: usize,
     head: &mut Vec<u8>,
     places: &mut Vec<Place>,
-    room: &mut usize,
+    budget: &mut Budget,
 ) -> Result<usize> {
     let mut children = Vec::new();
     let mut clusters = Vec::new();
@@ -414,11 +414,11 @@ fn index_segment(
         samples: Vec::new(),
         cues: Vec::new(),
         length: head.len(),
-        private_room: *room,
+        private_budget: *budget,
     };
     let whole = Elem { pos: start, id: ID_SEGMENT, size: UNKNOWN_SIZE, start, end: head.len() };
     parse_segment(head, &whole, &mut described)?;
-    *room = described.private_room;
+    *budget = described.private_budget;
     for cluster in clusters {
         index_cluster(reader, &cluster, base, &described, places)?;
     }

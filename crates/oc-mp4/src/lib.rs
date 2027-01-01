@@ -501,7 +501,7 @@ fn inflate_moov(data: &[u8]) -> Result<Option<Vec<u8>>> {
     if size > MAX_INFLATED {
         return Err(bytes::err("unsupported: a compressed movie header of over 64 MB"));
     }
-    let (movie, _) = oc_inflate::zlib(b.rest(), size).map_err(bytes::err)?;
+    let (movie, _) = oc_inflate::zlib(b.rest(), size).map_err(|failed| bytes::err(failed.reason))?;
     match find_child(&movie, "moov") {
         Some(moov) => Ok(Some(moov.to_vec())),
         None => Err(bytes::err("the compressed movie header has no movie in it")),
