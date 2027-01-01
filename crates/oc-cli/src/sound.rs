@@ -74,12 +74,16 @@ fn play<T: Copy + Default>(
     let mut packet = Vec::new();
     let mut samples = Vec::new();
     let mut number = 0;
+    let mut decoded = false;
     while span.left > 0 {
         let Some(frames) = packets.next(&mut packet)? else {
             break;
         };
         samples.clear();
-        let mut result = decode(&packet, &mut samples);
+        let mut result = match packets.problem.take() {
+            Some(problem) => Err(problem),
+            None => decode(&packet, &mut samples),
+        };
         while result.is_err() && packets.read_more(packet.len())? {
             packets.next(&mut packet)?;
             samples.clear();
@@ -110,7 +114,8 @@ fn play<T: Copy + Default>(
             }
         }
         number += 1;
-        let heard = span.cut(&samples, channels);
+        decoded |= !samples.is_empty();
+        let heard = span.cut(trimmed(&samples, channels, packets.trim), channels);
         played.frames += (heard.len() / channels) as u64;
         sink(heard)?;
     }
@@ -125,7 +130,20 @@ fn play<T: Copy + Default>(
             "{error} ({damaged} of {number} packets cannot be decoded)"
         ));
     }
+    if number > 0 && !decoded {
+        return Err(format!("there is no sound in any of the {number} packets"));
+    }
     Ok(played)
+}
+
+/// Samples without `trim` per channel at the end, or if negative at the start.
+fn trimmed<T>(samples: &[T], channels: usize, trim: i64) -> &[T] {
+    let count = usize::try_from(trim.unsigned_abs()).unwrap_or(usize::MAX);
+    let count = count.saturating_mul(channels).min(samples.len());
+    match trim {
+        0.. => &samples[..samples.len() - count],
+        _ => &samples[count..],
+    }
 }
 
 impl Track {

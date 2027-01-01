@@ -295,7 +295,7 @@ fn main() {
             eprintln!("video track is {}, not HEVC", track.codec_id);
             std::process::exit(1);
         }
-        let hvcc = match oc_mp4::hvcc::HvcC::parse(track.codec_private) {
+        let hvcc = match oc_mp4::hvcc::HvcC::parse(&track.codec_private) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("bad HEVCCodecPrivate: {}", e);
@@ -318,24 +318,38 @@ fn main() {
             }
         };
         let ls = hvcc.length_size();
+        let mut frame_decoder = match movie.frame_decoder(tix) {
+            Ok(decoder) => decoder,
+            Err(e) => {
+                eprintln!("{}: {}", args[1], e);
+                std::process::exit(1);
+            }
+        };
         'mkv_samples: for (idx, sample) in movie
             .samples
             .iter()
             .enumerate()
             .filter(|(_, s)| s.track == tix && !s.discardable)
         {
+            let frame = match frame_decoder.decode(sample.stored) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    eprintln!("sample {}: {}", idx, e);
+                    std::process::exit(1);
+                }
+            };
             let mut pos = 0usize;
-            while pos + ls <= sample.data.len() {
+            while pos + ls <= frame.len() {
                 let mut nlen = 0usize;
-                for &b in &sample.data[pos..pos + ls] {
+                for &b in &frame[pos..pos + ls] {
                     nlen = (nlen << 8) | b as usize;
                 }
                 pos += ls;
-                if pos + nlen > sample.data.len() {
+                if pos + nlen > frame.len() {
                     eprintln!("sample {}: truncated NAL", idx);
                     std::process::exit(1);
                 }
-                let nal = &sample.data[pos..pos + nlen];
+                let nal = &frame[pos..pos + nlen];
                 if let Some(verifier) = &mut verifier {
                     verifier.unit(nal);
                 }
@@ -558,6 +572,13 @@ fn main() {
         std::process::exit(1);
     }
     eprintln!("decoded {} pictures", written);
+    if written == 0 && frames > 0 {
+        eprintln!("{}: no picture could be decoded", args[1]);
+        if std::path::Path::new(&args[2]).is_file() {
+            let _ = std::fs::remove_file(&args[2]);
+        }
+        std::process::exit(1);
+    }
     if let Some(verifier) = verifier {
         let (pictures, matching) = verifier.finish();
         eprintln!("{matching} of {pictures} pictures match an MD5 in the stream");

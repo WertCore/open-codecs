@@ -1165,6 +1165,9 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
         };
         println!("=== TRACK {} ({}) ===", track.number, kind);
         field("codec", &track.codec_id);
+        if !track.encodings.is_plain() {
+            field("encodings of frames", &track.encodings.to_string());
+        }
         field("uid", &track.uid.to_string());
         field("enabled", &track.enabled.to_string());
         field("default", &track.is_default.to_string());
@@ -1180,7 +1183,7 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
                 ),
             );
             if track.codec_id == "A_ALAC" {
-                alac_fields(track.codec_private);
+                alac_fields(&track.codec_private);
             }
         }
         let samples: Vec<&oc_mkv::Sample<'_>> = movie
@@ -1189,7 +1192,7 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
             .filter(|s| s.track == i)
             .collect();
         field("samples", &samples.len().to_string());
-        let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
+        let bytes: usize = samples.iter().map(|s| s.stored.len()).sum();
         field("total sample bytes", &human(bytes as u64));
         let keyframes = samples.iter().filter(|s| s.keyframe).count();
         field("keyframes", &keyframes.to_string());

@@ -39,8 +39,15 @@ impl Output {
         self.frames >= self.limit
     }
 
-    /// Creates the file, if no frame has done it.
-    pub fn open(&mut self) -> Result<(), String> {
+    /// An error if frames were wanted and there is none.
+    pub fn finish(&self) -> Result<(), String> {
+        match self.frames {
+            0 if self.limit > 0 => Err("no picture could be decoded".into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn open(&mut self) -> Result<(), String> {
         if let (Some(path), None) = (&self.path, &self.file) {
             self.file = Some(File::create(path).map_err(|error| format!("{path}: {error}"))?);
         }

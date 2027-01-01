@@ -1,13 +1,17 @@
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 pub use oc_mkv::Source;
 
 /// Where a packet is, and its samples per channel, or 0 if nobody says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Place {
     pub offset: u64,
     pub size: u32,
     pub frames: u32,
+    /// Samples per channel to drop of what it decodes to: at its end, or if
+    /// negative at its start.
+    pub trim: i64,
 }
 
 /// The packets of a track, one after the other.
@@ -16,6 +20,11 @@ pub struct Packets {
     /// Where `source` is.
     at: u64,
     kind: Kind,
+    /// Undoes what Matroska did to the packets.
+    pub unpack: Option<oc_mkv::FrameDecoder>,
+    /// [`Place::trim`] of the last packet, and why it could not be unpacked.
+    pub trim: i64,
+    pub problem: Option<String>,
     /// See [`super::Played`].
     pub missing: u64,
     pub left_out: bool,
@@ -54,9 +63,17 @@ impl Packets {
             // Nowhere, so that the first read goes to its place.
             at: u64::MAX,
             kind,
+            unpack: None,
+            trim: 0,
+            problem: None,
             missing: 0,
             left_out: false,
         }
+    }
+
+    /// For a track whose packets are still to be found.
+    pub fn none() -> Packets {
+        Packets::of_places(Box::new(io::empty()), Vec::new())
     }
 
     pub fn of_places(source: Box<dyn Source>, places: Vec<Place>) -> Packets {
@@ -140,7 +157,10 @@ impl Packets {
     fn advance(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Option<u32>>> {
         let (offset, size, frames) = match &mut self.kind {
             Kind::Places(places) => match places.next() {
-                Some(place) => (place.offset, place.size.into(), place.frames),
+                Some(place) => {
+                    self.trim = place.trim;
+                    (place.offset, place.size.into(), place.frames)
+                }
                 None => return Ok(None),
             },
             Kind::Pieces { place, left } => {
@@ -167,6 +187,13 @@ impl Packets {
         };
         self.go_to(offset)?;
         self.read(size, packet)?;
+        if let Some(unpack) = &mut self.unpack {
+            match unpack.decode(packet) {
+                Ok(Cow::Owned(frame)) => *packet = frame,
+                Ok(Cow::Borrowed(_)) => {}
+                Err(error) => self.problem = Some(error.to_string()),
+            }
+        }
         Ok(Some((frames > 0).then_some(frames)))
     }
 

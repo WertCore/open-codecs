@@ -231,8 +231,7 @@ fn main() -> ExitCode {
             Err(error) => return fail(error),
         }
     }
-    // Also if there was no frame.
-    if let Err(error) = output.open() {
+    if let Err(error) = output.finish() {
         return fail(error);
     }
     let seconds = start.elapsed().as_secs_f64();

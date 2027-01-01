@@ -11,12 +11,15 @@
 //! element IDs keep their marker bits, sizes strip them (all-ones
 //! data bits mean "unknown size", i.e. extends to the parent).
 
+mod encoding;
 mod index;
 pub mod mux;
 
+use std::borrow::Cow;
 use std::fmt;
 
 use index::{belongs_to_cluster, belongs_to_segment, known_in_segment, starts_again, ID_VOID};
+pub use encoding::{Encodings, FrameDecoder};
 pub use index::{IndexedMovie, Place, Source};
 
 /// Errors the demuxer can return.
@@ -32,6 +35,10 @@ pub enum Error {
     Io(String),
     /// A CRC-32 element did not match the bytes it covers.
     CrcMismatch,
+    /// Something that is not read here.
+    Unsupported(&'static str),
+    /// A frame that was compressed cannot be unpacked.
+    Encoding(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -42,6 +49,8 @@ impl fmt::Display for Error {
             Error::UnsupportedDocType(dt) => write!(f, "unsupported DocType {dt:?}"),
             Error::Io(e) => write!(f, "io error: {e}"),
             Error::CrcMismatch => write!(f, "CRC-32 mismatch"),
+            Error::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Error::Encoding(what) => write!(f, "cannot unpack a frame: {what}"),
         }
     }
 }
@@ -75,7 +84,9 @@ pub struct Track<'a> {
     /// "A_AAC", "A_MPEG/L3", "A_OPUS".
     pub codec_id: String,
     /// CodecPrivate payload (e.g. hvcc / av1C / AudioSpecificConfig).
-    pub codec_private: &'a [u8],
+    pub codec_private: Cow<'a, [u8]>,
+    /// What was done to the frames; [`Movie::frame_decoder`] undoes it.
+    pub encodings: Encodings,
     /// Coded pixel width/height for video tracks (0 when absent).
     pub width: u32,
     pub height: u32,
@@ -109,8 +120,9 @@ pub struct Sample<'a> {
     pub track: usize,
     /// TrackNumber value the block referenced.
     pub track_number: u64,
-    /// Sample bytes (borrowed from the input buffer).
-    pub data: &'a [u8],
+    /// The bytes in the file. They are the frame if the track has no encodings,
+    /// else [`Movie::frame_decoder`] makes one of them.
+    pub stored: &'a [u8],
     /// Presentation timestamp in nanoseconds.
     pub pts_ns: i64,
     /// BlockDuration in nanoseconds when a BlockGroup carried one.
@@ -151,6 +163,10 @@ pub struct Movie<'a> {
     pub samples: Vec<Sample<'a>>,
     /// Cues index entries in file order (empty when the file has none).
     pub cues: Vec<CuePoint>,
+    /// Bytes of the file.
+    length: usize,
+    /// What the `CodecPrivate` of all tracks may still become.
+    private_room: usize,
 }
 
 const UNKNOWN_SIZE: u64 = u64::MAX;
@@ -170,6 +186,7 @@ const ID_TRACK_UID: u32 = 0x73C5;
 const ID_TRACK_TYPE: u32 = 0x83;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
 const ID_DEFAULT_DURATION: u32 = 0x23E383;
 const ID_CODEC_DELAY: u32 = 0x56AA;
 const ID_FLAG_ENABLED: u32 = 0xB9;
@@ -411,6 +428,8 @@ impl<'a> Movie<'a> {
             tracks: Vec::new(),
             samples: Vec::new(),
             cues: Vec::new(),
+            length: data.len(),
+            private_room: encoding::MAX_PRIVATES,
         };
         // EBML header element.
         let ebml = read_element(data, 0, data.len())?.ok_or(Error::NotMkv)?;
@@ -484,6 +503,14 @@ impl<'a> Movie<'a> {
     pub fn track_index(&self, number: u64) -> Option<usize> {
         self.tracks.iter().position(|t| t.number == number)
     }
+
+    /// What gives the frames of a track (an index into `tracks`) out of its
+    /// samples. An error if they were encrypted, or compressed in a way that is
+    /// not read here.
+    pub fn frame_decoder(&self, track: usize) -> Result<FrameDecoder> {
+        let track = self.tracks.get(track).ok_or(Error::Truncated("track list"))?;
+        FrameDecoder::new(&track.encodings, self.length as u64)
+    }
 }
 
 /// A `Movie` that owns its input buffer (path-based counterpart of
@@ -553,6 +580,9 @@ impl OwnedMovie {
     }
     pub fn track_index(&self, number: u64) -> Option<usize> {
         self.movie.track_index(number)
+    }
+    pub fn frame_decoder(&self, track: usize) -> Result<FrameDecoder> {
+        self.movie.frame_decoder(track)
     }
     pub fn sample_at_or_after(&self, track: usize, pts_ns: i64) -> Option<usize> {
         self.movie.sample_at_or_after(track, pts_ns)
@@ -658,7 +688,8 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
                 }
             }
             ID_TRACKS => {
-                movie.tracks.extend(parse_tracks(data, &child)?);
+                let tracks = parse_tracks(data, &child, &mut movie.private_room)?;
+                movie.tracks.extend(tracks);
                 if movie.tracks.len() > MAX_TRACKS {
                     return Err(Error::Truncated("track list, which has over 1000"));
                 }
@@ -920,7 +951,7 @@ fn parse_block<'a>(
         movie.samples.extend(frames.into_iter().map(|frame| Sample {
             track: track_base + frame.track,
             track_number: frame.track_number,
-            data: &payload[frame.start..frame.start + frame.size],
+            stored: &payload[frame.start..frame.start + frame.size],
             pts_ns: frame.pts_ns,
             duration_ns: frame.duration_ns,
             keyframe: frame.keyframe,
@@ -1119,7 +1150,7 @@ fn parse_frames(
     Frames::Found(frames)
 }
 
-fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
+fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem, room: &mut usize) -> Result<Vec<Track<'a>>> {
     let mut out = Vec::new();
     let mut pos = skip_crc(data, tracks.start, tracks.end)?;
     while let Some(entry) = read_element(data, pos, tracks.end)? {
@@ -1127,7 +1158,7 @@ fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
             if out.len() == MAX_TRACKS {
                 return Err(Error::Truncated("track list, which has over 1000"));
             }
-            out.push(parse_track_entry(data, &entry)?);
+            out.push(parse_track_entry(data, &entry, room)?);
         }
         pos = entry.end;
         if entry.size == UNKNOWN_SIZE {
@@ -1177,13 +1208,15 @@ fn parse_mastering(data: &[u8], master: &Elem) -> Result<Option<[f64; 10]>> {
     Ok(Some(values).filter(|values| values.iter().all(|v| v.is_finite())))
 }
 
-fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
+fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem, room: &mut usize) -> Result<Track<'a>> {
+    let mut encodings = None;
     let mut track = Track {
         number: 0,
         uid: 0,
         kind: TrackKind::Other(0),
         codec_id: String::new(),
-        codec_private: &[],
+        codec_private: Cow::Borrowed(&[]),
+        encodings: Encodings::default(),
         width: 0,
         height: 0,
         color: [2; 3],
@@ -1213,7 +1246,10 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
                 }
             }
             ID_CODEC_ID => track.codec_id = elem_string(data, &f),
-            ID_CODEC_PRIVATE => track.codec_private = &data[f.start..f.end.min(data.len())],
+            ID_CODEC_PRIVATE => {
+                track.codec_private = Cow::Borrowed(&data[f.start..f.end.min(data.len())]);
+            }
+            ID_CONTENT_ENCODINGS => encodings = Some(f),
             ID_DEFAULT_DURATION => track.default_duration_ns = elem_uint(data, &f),
             ID_CODEC_DELAY => track.codec_delay_ns = elem_uint(data, &f),
             ID_FLAG_ENABLED => track.enabled = elem_uint(data, &f) != 0,
@@ -1257,6 +1293,10 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
     }
     if track.channels == 0 {
         track.channels = 1;
+    }
+    // The `CodecPrivate` can be one of the things that were changed.
+    if let Some(element) = encodings {
+        track.encodings = Encodings::parse(data, &element, &mut track.codec_private, room)?;
     }
     Ok(track)
 }
@@ -1324,7 +1364,7 @@ mod tests {
                 start: 0,
                 end: entry.len(),
             };
-            assert!(matches!(parse_tracks(&data, &tracks), Err(Error::Truncated(_))));
+            assert!(matches!(parse_tracks(&data, &tracks, &mut 0), Err(Error::Truncated(_))));
         }
     }
 
@@ -1379,7 +1419,7 @@ mod tests {
         assert_eq!(v.kind, TrackKind::Video);
         assert_eq!(v.codec_id, "V_MPEGH/ISO/HEVC");
         assert_eq!((v.width, v.height), (1280, 720));
-        assert_eq!(v.codec_private, &[0xAA; 4]);
+        assert_eq!(v.codec_private[..], [0xAA; 4]);
         let a = m.audio_track().unwrap();
         assert_eq!(a.number, 2);
         assert_eq!(a.kind, TrackKind::Audio);
@@ -1414,21 +1454,21 @@ mod tests {
         let m = Movie::open(&data).unwrap();
         assert_eq!(m.samples.len(), 5);
         assert_eq!(m.samples[0].track, 0);
-        assert_eq!(m.samples[0].data, b"FRAME1");
+        assert_eq!(m.samples[0].stored, b"FRAME1");
         assert_eq!(m.samples[0].pts_ns, 40_000_000);
         assert!(m.samples[0].keyframe);
-        assert_eq!(m.samples[1].data, b"FRAME2");
+        assert_eq!(m.samples[1].stored, b"FRAME2");
         assert_eq!(m.samples[1].pts_ns, 73_000_000);
         assert!(!m.samples[1].keyframe);
         assert_eq!(m.samples[2].track, 1);
-        assert_eq!(m.samples[2].data, b"AA");
+        assert_eq!(m.samples[2].stored, b"AA");
         assert_eq!(m.samples[2].duration_ns, Some(20_000_000));
-        assert_eq!(m.samples[3].data, b"BBB");
+        assert_eq!(m.samples[3].stored, b"BBB");
         assert_eq!(m.samples[3].duration_ns, None);
         // Second lace advances by the track DefaultDuration (5 ms).
         assert_eq!(m.samples[3].pts_ns, 45_000_000);
         assert!(!m.samples[2].discardable);
-        assert_eq!(m.samples[4].data, b"DROPME");
+        assert_eq!(m.samples[4].stored, b"DROPME");
         assert!(m.samples[4].discardable);
         assert_eq!(m.samples[4].pts_ns, 80_000_000);
         assert_eq!(m.samples[0].discard_padding_ns, 0);
@@ -1508,9 +1548,9 @@ mod tests {
         assert_eq!(m.tracks[0].number, 1);
         assert_eq!(m.tracks[1].number, 7);
         assert_eq!(m.samples.len(), 2);
-        assert_eq!(m.samples[0].data, b"SEG1");
+        assert_eq!(m.samples[0].stored, b"SEG1");
         assert_eq!(m.samples[0].track, 0);
-        assert_eq!(m.samples[1].data, b"SEG2");
+        assert_eq!(m.samples[1].stored, b"SEG2");
         assert_eq!(m.samples[1].track, 1);
     }
 
@@ -1563,9 +1603,9 @@ mod tests {
         data.extend_from_slice(&segment_elem(&[tracks_elem(1), cluster]));
         let m = Movie::open(&data).unwrap();
         assert_eq!(m.samples.len(), 3);
-        assert_eq!(m.samples[0].data, b"AAA");
-        assert_eq!(m.samples[1].data, b"BBB");
-        assert_eq!(m.samples[2].data, b"CCC");
+        assert_eq!(m.samples[0].stored, b"AAA");
+        assert_eq!(m.samples[1].stored, b"BBB");
+        assert_eq!(m.samples[2].stored, b"CCC");
         assert!(m.samples.iter().all(|s| s.keyframe));
     }
 
@@ -1698,7 +1738,7 @@ mod tests {
             .iter()
             .map(|s| {
                 let padding = s.discard_padding_ns;
-                let data = s.data.to_vec();
+                let data = s.stored.to_vec();
                 (s.track, s.pts_ns, s.duration_ns, s.keyframe, s.discardable, padding, data)
             })
             .collect();
@@ -1891,7 +1931,7 @@ mod tests {
         let next = cluster_elem(&[simple_block(0x81, 5, 0x80, &[9; 20])]);
         let file = [ebml_header_elem(), segment_elem(&[tracks_elem(1), cluster, next])].concat();
         let movie = Movie::open(&file).unwrap();
-        let data: Vec<_> = movie.samples.iter().map(|sample| sample.data).collect();
+        let data: Vec<_> = movie.samples.iter().map(|sample| sample.stored).collect();
         assert_eq!(data, [&[9; 20]]);
         // Sizes that do not fit into 32 bits, or into anything.
         for size in [1 << 32, (1 << 56) - 2] {
@@ -1908,7 +1948,7 @@ mod tests {
         let count = index.places().len();
         let indexed: Vec<_> = (0..count).map(|i| index.read(i).unwrap()).collect();
         let movie = Movie::open(file).unwrap();
-        let samples: Vec<_> = movie.samples.iter().map(|sample| sample.data.to_vec()).collect();
+        let samples: Vec<_> = movie.samples.iter().map(|sample| sample.stored.to_vec()).collect();
         assert_eq!(samples, indexed);
         samples
     }
@@ -2029,8 +2069,8 @@ mod tests {
                 assert!(matches!(errors, (Some(_), Some(_))), "{errors:?}");
                 continue;
             };
-            let place = |s: &Sample| s.data.as_ptr() as usize - file.as_ptr() as usize;
-            let samples = movie.samples.iter().map(|s| (s.pts_ns, place(s), s.data.len()));
+            let place = |s: &Sample| s.stored.as_ptr() as usize - file.as_ptr() as usize;
+            let samples = movie.samples.iter().map(|s| (s.pts_ns, place(s), s.stored.len()));
             let places = index.places().iter().map(|p| (p.pts_ns, p.offset as usize, p.size));
             let (samples, places): (Vec<_>, Vec<_>) = (samples.collect(), places.collect());
             let same = samples.iter().zip(&places).take_while(|(a, b)| a == b).count();

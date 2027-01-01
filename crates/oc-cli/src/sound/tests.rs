@@ -145,6 +145,35 @@ fn nothing_is_written_of_what_is_no_sound() {
 }
 
 #[test]
+fn packets_without_any_sound_are_an_error() {
+    let mut bits = oc_bitstream::BitWriter::new();
+    for (value, n) in [(0, 19), (0b1001, 4), (0, 32), (7, 3)] {
+        bits.u(value, n);
+    }
+    let empty = bits.into_bytes();
+    let (result, written) = convert("no_sound", &alac(&[&empty[..]; 3], 6, 0), false);
+    assert!(result.unwrap_err().contains("any of the 3 packets"));
+    assert!(written.is_none());
+    // A file that says so itself is as it should be.
+    let (result, written) = convert("nothing", &alac(&[&empty[..]], 0, 0), false);
+    assert!(result.unwrap().frames == 0 && written.is_some());
+    // One that only starts with silence of no length, too.
+    let (result, _) = convert("late", &alac(&[&empty[..], &packet()], 4, 0), false);
+    assert_eq!(result.unwrap().frames, 2);
+}
+
+#[test]
+fn padding_is_cut_from_the_end_it_is_at() {
+    let samples = [1, 2, 3, 4, 5, 6];
+    let cut = |trim| trimmed(&samples, 2, trim);
+    assert_eq!(
+        (cut(0), cut(1), cut(-2)),
+        (&samples[..], &samples[..4], &samples[4..])
+    );
+    assert!(cut(4).is_empty() && cut(i64::MAX).is_empty() && cut(i64::MIN).is_empty());
+}
+
+#[test]
 fn sound_needs_a_sample_rate() {
     let packet = packet();
     let mut file = alac(&[&packet], 2, 0);
@@ -309,7 +338,8 @@ fn audio_that_is_too_long_fails_before_it_is_written() {
         Place {
             offset: 0,
             size: packet.len() as u32,
-            frames: 4096
+            frames: 4096,
+            trim: 0,
         };
         600_000
     ];

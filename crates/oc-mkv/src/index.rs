@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
+use super::encoding::{FrameDecoders, MAX_PRIVATES};
 use super::*;
 
 /// What a file is read from.
@@ -16,6 +17,7 @@ pub struct Place {
     /// Index into [`IndexedMovie::tracks`].
     pub track: usize,
     pub offset: u64,
+    /// Bytes in the file, which is not the size of a frame that was compressed.
     pub size: usize,
     pub pts_ns: i64,
     pub duration_ns: Option<u64>,
@@ -34,6 +36,8 @@ pub struct IndexedMovie {
     head: OwnedMovie,
     places: Vec<Place>,
     source: Box<dyn Source>,
+    decoders: FrameDecoders,
+    length: u64,
     damaged: bool,
 }
 
@@ -271,6 +275,7 @@ impl IndexedMovie {
         let mut head = reader.load(0, ebml.end)?;
         let mut places = Vec::new();
         let mut tracks = 0;
+        let mut room = MAX_PRIVATES;
         let mut pos = ebml.end;
         while let Some(segment) = reader.element(pos, length).map_err(failed)? {
             if segment.id == ID_VOID {
@@ -280,11 +285,14 @@ impl IndexedMovie {
             if segment.id != ID_SEGMENT {
                 break;
             }
-            tracks += index_segment(&mut reader, &segment, tracks, &mut head, &mut places)?;
+            tracks += index_segment(&mut reader, &segment, tracks, &mut head, &mut places, &mut room)?;
             pos = segment.end;
         }
+        let head = OwnedMovie::open(head)?;
         Ok(IndexedMovie {
-            head: OwnedMovie::open(head)?,
+            decoders: FrameDecoders::new(head.tracks().len(), length),
+            length,
+            head,
             places,
             source: reader.source,
             damaged: reader.damaged,
@@ -316,6 +324,13 @@ impl IndexedMovie {
         self.damaged
     }
 
+    /// See [`Movie::frame_decoder`]. Only for who reads the places without
+    /// [`IndexedMovie::read`].
+    pub fn frame_decoder(&self, track: usize) -> Result<FrameDecoder> {
+        let track = self.tracks().get(track).ok_or(Error::Truncated("track list"))?;
+        FrameDecoder::new(&track.encodings, self.length)
+    }
+
     /// What it reads from, for someone who knows the places.
     pub fn into_source(self) -> Box<dyn Source> {
         self.source
@@ -326,14 +341,17 @@ impl IndexedMovie {
         &self.places
     }
 
-    /// Reads the sample with this index.
+    /// Reads the sample with this index, and gives the frame it was before it was
+    /// written.
     pub fn read(&mut self, index: usize) -> io::Result<Vec<u8>> {
-        let place = self.places.get(index).ok_or(io::ErrorKind::InvalidInput)?;
+        let place = *self.places.get(index).ok_or(io::ErrorKind::InvalidInput)?;
         self.source.seek(SeekFrom::Start(place.offset))?;
         // It was inside the file when that was opened.
         let mut data = vec![0; place.size];
         self.source.read_exact(&mut data)?;
-        Ok(data)
+        let track = &self.head.tracks()[place.track];
+        let frame = self.decoders.decode(track, place.track, place.offset, data);
+        frame.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
     }
 }
 
@@ -345,6 +363,7 @@ fn index_segment(
     base: usize,
     head: &mut Vec<u8>,
     places: &mut Vec<Place>,
+    room: &mut usize,
 ) -> Result<usize> {
     let mut children = Vec::new();
     let mut clusters = Vec::new();
@@ -394,9 +413,12 @@ fn index_segment(
         tracks: Vec::new(),
         samples: Vec::new(),
         cues: Vec::new(),
+        length: head.len(),
+        private_room: *room,
     };
     let whole = Elem { pos: start, id: ID_SEGMENT, size: UNKNOWN_SIZE, start, end: head.len() };
     parse_segment(head, &whole, &mut described)?;
+    *room = described.private_room;
     for cluster in clusters {
         index_cluster(reader, &cluster, base, &described, places)?;
     }

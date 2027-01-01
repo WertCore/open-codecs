@@ -146,8 +146,16 @@ fn main() -> ExitCode {
                 std::process::exit(1);
             }
         };
+        let mut frames = match movie.frame_decoder(tix) {
+            Ok(frames) => frames,
+            Err(error) => return fail(format!("{}: {error}", args[0])),
+        };
         for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
-            feed!(sample.data);
+            let frame = match frames.decode(sample.stored) {
+                Ok(frame) => frame,
+                Err(error) => return fail(error),
+            };
+            feed!(&frame);
             if output.full() {
                 break;
             }
@@ -227,8 +235,7 @@ fn main() -> ExitCode {
             Err(error) => return fail(error),
         }
     }
-    // Also if there was no frame.
-    if let Err(error) = output.open() {
+    if let Err(error) = output.finish() {
         return fail(error);
     }
 

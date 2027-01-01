@@ -56,6 +56,10 @@ fn main() -> ExitCode {
     } else {
         samples.len() / pcm.channels
     };
+    if frames == 0 {
+        eprintln!("{}: no sound could be decoded", args[0]);
+        return ExitCode::FAILURE;
+    }
     eprintln!(
         "{}: {} Hz, {} channel(s), {} samples, {:.3} s{}",
         args[0],

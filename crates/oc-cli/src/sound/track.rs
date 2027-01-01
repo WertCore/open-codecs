@@ -8,6 +8,11 @@ use super::{play, Played, Span};
 pub enum Codec {
     Alac(oc_alac::Config),
     Aac(oc_aac::Config),
+    /// Each packet has up to half of the largest block.
+    Vorbis {
+        decoder: Box<oc_vorbis::Decoder>,
+        longest: u32,
+    },
     /// Integers of a CAF file, and for each channel of a WAVE file which one of
     /// these it is.
     Integers {
@@ -26,7 +31,7 @@ impl Codec {
         match self {
             Codec::Alac(config) => Some(config.bit_depth),
             Codec::Integers { bits, .. } => Some(*bits),
-            Codec::Aac(_) | Codec::Samples(..) => None,
+            Codec::Aac(_) | Codec::Vorbis { .. } | Codec::Samples(..) => None,
         }
     }
 
@@ -34,6 +39,7 @@ impl Codec {
         match self {
             Codec::Alac(config) => format!("ALAC of {} bits", config.bit_depth),
             Codec::Aac(_) => "AAC".to_string(),
+            Codec::Vorbis { .. } => "Vorbis".to_string(),
             Codec::Integers { bits, .. } => format!("PCM of {bits} bits"),
             Codec::Samples(format, _) if format.is_float() => {
                 format!("PCM of {} bit floats", format.bits())
@@ -133,11 +139,37 @@ impl Track {
         }
     }
 
+    /// `headers` are the three of Vorbis, as Matroska packs them.
+    fn vorbis(headers: &[u8], container: &'static str, packets: Packets) -> Result<Track, String> {
+        let failed = |error: oc_vorbis::Error| format!("Vorbis headers: {error}");
+        let parts = oc_vorbis::parse_packed_headers(headers).map_err(failed)?;
+        let [identification, comment, setup] = parts[..] else {
+            return Err(format!("{} Vorbis headers, not 3", parts.len()));
+        };
+        let decoder = oc_vorbis::Decoder::from_headers(identification, comment, setup);
+        let decoder = Box::new(decoder.map_err(failed)?);
+        let info = decoder.info().ok_or("Vorbis headers without a format")?;
+        Ok(Track {
+            channels: info.channels,
+            sample_rate: info.sample_rate,
+            mask: 0,
+            codec: Codec::Vorbis {
+                decoder,
+                longest: (info.blocksize_0.max(info.blocksize_1) / 2) as u32,
+            },
+            container,
+            skip: 0,
+            length: None,
+            packets,
+        })
+    }
+
     /// The most samples per channel there can be: what the container says, but
     /// no more than the packets have room for.
     pub fn most_frames(&self) -> u64 {
         let longest = match &self.codec {
             Codec::Alac(config) => config.frame_length,
+            Codec::Vorbis { longest, .. } => *longest,
             _ => AAC_FRAME,
         };
         let room = match self.packets.totals() {
@@ -154,7 +186,7 @@ impl Track {
             left: self.most_frames(),
         };
         let packets = &mut self.packets;
-        match &self.codec {
+        match &mut self.codec {
             Codec::Alac(config) => {
                 let mut decoder = oc_alac::Decoder::new(config.clone());
                 let in_a_row = packets.depend_on_decoding();
@@ -187,6 +219,22 @@ impl Track {
                     writer.floats(s)
                 })
             }
+            Codec::Vorbis { decoder, longest } => {
+                let order = oc_vorbis::wave_output_order(channels);
+                let decode = |packet: &[u8], out: &mut Vec<f32>| {
+                    let samples = decoder.decode_packet(packet).map_err(|e| e.to_string())?;
+                    if order.is_empty() {
+                        out.extend(samples);
+                    } else {
+                        let frames = samples.chunks_exact(channels);
+                        out.extend(frames.flat_map(|frame| order.iter().map(|&c| frame[c])));
+                    }
+                    Ok(packet.len())
+                };
+                play(packets, &mut span, channels, *longest, decode, |s| {
+                    writer.floats(s)
+                })
+            }
             Codec::Integers {
                 bits,
                 little,
@@ -200,10 +248,10 @@ impl Track {
                             let mut word = [0; 4];
                             if *little {
                                 word[4 - bytes..].copy_from_slice(sample);
-                                i32::from_le_bytes(word) >> (32 - bits)
+                                i32::from_le_bytes(word) >> (32 - *bits)
                             } else {
                                 word[..bytes].copy_from_slice(sample);
-                                i32::from_be_bytes(word) >> (32 - bits)
+                                i32::from_be_bytes(word) >> (32 - *bits)
                             }
                         }));
                     }
@@ -218,7 +266,7 @@ impl Track {
                 let decode = |packet: &[u8], out: &mut Vec<f32>| {
                     let whole = packet.len() - packet.len() % (format.bytes() * channels);
                     let mut bytes = &packet[..whole];
-                    if !little {
+                    if !*little {
                         swapped.clear();
                         let samples = bytes.chunks_exact(format.bytes());
                         swapped.extend(samples.flat_map(|sample| sample.iter().rev()));
@@ -255,6 +303,7 @@ fn caf(mut source: Box<dyn Source>) -> Result<Track, String> {
                 offset: packet.offset,
                 size: packet.size,
                 frames: packet.frames,
+                trim: 0,
             });
             let packets = Packets::of_places(source, places.collect());
             Track::alac(&index.cookie, "CAF", packets)?
@@ -323,6 +372,7 @@ fn in_blocks(source: Box<dyn Source>, (offset, length): (u64, u64), frame: usize
         offset,
         size: frames.max(1) * frame as u32,
         frames,
+        trim: 0,
     };
     Packets::in_pieces(source, block, length)
 }
@@ -351,34 +401,54 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
     let Some(track) = movie.audio_track() else {
         return Err("Matroska has no audio track".to_string());
     };
-    let index = movie.track_index(track.number);
-    let places = movie.places().iter();
-    let places = places.filter(|place| Some(place.track) == index && !place.discardable);
-    let places = places.map(|place| Place {
-        offset: place.offset,
-        size: place.size as u32,
-        frames: 0,
-    });
-    let places = places.collect();
     let (id, private) = (track.codec_id.clone(), track.codec_private.to_vec());
+    if !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS") {
+        return Ok(None);
+    }
+    let index = movie.track_index(track.number).unwrap_or(0);
+    let unpack = movie.frame_decoder(index).map_err(|e| e.to_string())?;
     let (delay, damaged) = (track.codec_delay_ns, movie.is_damaged());
-    let mut packets = Packets::of_places(movie.into_source(), places);
-    packets.left_out = damaged;
-    let mut found = match id.as_str() {
-        "A_ALAC" => Track::alac(&private, "Matroska", packets)?,
+    let mut found = match &id[..] {
+        "A_ALAC" => Track::alac(&private, "Matroska", Packets::none())?,
         "A_AAC" => {
             let config = oc_aac::parse_audio_specific_config(&private);
-            Track::aac(
-                config.map_err(|error| error.to_string())?,
-                "Matroska",
-                packets,
-            )
+            let config = config.map_err(|error| error.to_string())?;
+            Track::aac(config, "Matroska", Packets::none())
         }
-        _ => return Ok(None),
+        _ => Track::vorbis(&private, "Matroska", Packets::none())?,
     };
+    let rate = u64::from(found.sample_rate);
+    let mut places = Vec::new();
+    let of_track = movie.places().iter().filter(|place| place.track == index);
+    let mut of_track = of_track.filter(|place| !place.discardable).peekable();
+    while let Some(place) = of_track.next() {
+        // How long a packet is, only Vorbis does not say.
+        let time = match (&found.codec, of_track.peek()) {
+            (Codec::Vorbis { .. }, Some(next)) => next.pts_ns.saturating_sub(place.pts_ns).max(0),
+            _ => 0,
+        };
+        let frames = |ns: u64| rescale(ns, rate, 1_000_000_000);
+        let trim = frames(place.discard_padding_ns.unsigned_abs());
+        let trim = i64::try_from(trim).unwrap_or(i64::MAX);
+        places.push(Place {
+            offset: place.offset,
+            size: place.size as u32,
+            frames: frames(time as u64).try_into().unwrap_or(0),
+            trim: trim * place.discard_padding_ns.signum(),
+        });
+    }
+    if places.is_empty() {
+        return Err("the audio track has no packets".into());
+    }
+    found.packets = Packets::of_places(movie.into_source(), places);
+    found.packets.unpack = Some(unpack);
+    found.packets.left_out = damaged;
     // Matroska carries the encoder delay as CodecDelay (no composition offset
     // like MP4): drop that many samples per channel from the front, as players do.
-    found.skip = rescale(delay, found.sample_rate.into(), 1_000_000_000);
+    // That of Vorbis is only what a seek has to decode before.
+    if id != "A_VORBIS" {
+        found.skip = rescale(delay, rate, 1_000_000_000);
+    }
     Ok(Some(found))
 }
 
@@ -404,6 +474,7 @@ fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
             offset,
             size,
             frames: times.next().unwrap_or(0),
+            trim: 0,
         });
     let places: Vec<Place> = places.collect();
     if places.is_empty() {
