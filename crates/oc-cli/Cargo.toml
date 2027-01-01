@@ -19,6 +19,7 @@ oc-bitstream = { path = "../oc-bitstream" }
 oc-avc = { path = "../oc-avc" }
 oc-vvc = { path = "../oc-vvc" }
 oc-hevc = { path = "../oc-hevc" }
+oc-mjpeg = { path = "../oc-mjpeg" }
 oc-codecs = { path = "../oc-codecs" }
 oc-media = { path = "../oc-media" }
 oc-mp4 = { path = "../oc-mp4" }
