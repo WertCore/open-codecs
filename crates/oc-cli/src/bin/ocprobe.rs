@@ -239,6 +239,18 @@ fn jpeg_layout(info: &oc_mjpeg::Info) -> String {
     )
 }
 
+/// Whether a sample of a Motion JPEG track holds fields.
+fn jpeg_fields(sample: &[u8], container: &oc_mjpeg::Container) {
+    if let Ok((info, fields)) = oc_mjpeg::probe_sample(sample, container) {
+        let what = match fields {
+            0 => return,
+            1 => "one in each sample, for both".to_string(),
+            _ => "two in each sample, interlaced".to_string(),
+        };
+        field("fields", &format!("{what}, of {}x{}", info.width, info.height));
+    }
+}
+
 /// A JPEG still, or a stream of concatenated frames: what each frame
 /// header says. The sample data is not decoded, so a damaged scan does not
 /// change the listing; a frame this decoder refuses is listed with the
@@ -249,7 +261,11 @@ fn probe_jpeg(data: &[u8], path: &str) -> std::io::Result<()> {
     field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
     println!();
     println!("=== JPEG STREAM ===");
-    let units = oc_mjpeg::split_frames(data);
+    let mut units = oc_mjpeg::split_samples(data);
+    // The images after it are other views of a still.
+    if oc_mjpeg::probe(units[0]).is_ok_and(|info| info.multi_picture) {
+        units.truncate(1);
+    }
     let mut tables_only = 0usize;
     let mut first: Option<oc_mjpeg::Info> = None;
     let mut previous: Option<String> = None;
@@ -271,6 +287,9 @@ fn probe_jpeg(data: &[u8], path: &str) -> std::io::Result<()> {
         }
     }
     field("frames", &(units.len() - tables_only).to_string());
+    for unit in units.iter().filter(|unit| oc_mjpeg::probe(unit).is_ok()).take(1) {
+        jpeg_fields(unit, &oc_mjpeg::Container::default());
+    }
     if tables_only > 0 {
         field("table-only segments", &tables_only.to_string());
     }
@@ -305,7 +324,7 @@ fn probe_jpeg(data: &[u8], path: &str) -> std::io::Result<()> {
                 oc_mjpeg::Field::Odd => "odd field",
                 oc_mjpeg::Field::Even => "even field",
             };
-            let mut text = format!("{field_of}, {}", if avi1.flipped { "bottom row first" } else { "top row first" });
+            let mut text = field_of.to_string();
             if let Some((size, unpadded)) = avi1.field_size {
                 text.push_str(&format!(", {size} bytes ({unpadded} without padding)"));
             }
@@ -571,11 +590,18 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         let data = std::fs::read(path)?;
         let start = oc_mp3::skip_id3v2(&data);
         // Compressed audio in an MP4 file can look like a frame header, too.
-        let mp4 = data.get(4..8) == Some(b"ftyp");
+        // A QuickTime file need not begin with `ftyp`.
+        let first_box = data.get(4..8).unwrap_or_default();
+        let boxes = [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"];
+        let mp4 = boxes.iter().any(|name| *name == first_box);
+        // An application segment of a photo can have anything in it.
+        if oc_mjpeg::is_jpeg(&data) && oc_mjpeg::starts_like_jpeg(&data) {
+            return probe_jpeg(&data, path);
+        }
         if !mp4 && oc_mp3::next_frame(&data, start).is_some() {
             return probe_mpeg_audio(path);
         }
-        if !mp4 && oc_mjpeg::frame_start(&data).is_some() {
+        if !mp4 && oc_mjpeg::starts_like_jpeg(&data) {
             return probe_jpeg(&data, path);
         }
     }
@@ -637,6 +663,21 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                     "btrt (bytes/s, avg)",
                     &format!("buffer {} max {} avg {}", br, mx, av),
                 );
+            }
+            if &track.handler == b"vide" {
+                let first = track.sample_table().into_iter().find(|(_, size)| *size != 0);
+                let first = first.and_then(|(at, size)| {
+                    oc_mp4::read_at(&mut File::open(path).ok()?, at, size as usize).ok()
+                });
+                if let Some(sample) = first.filter(|sample| oc_mjpeg::starts_like_jpeg(sample)) {
+                    jpeg_fields(
+                        &sample,
+                        &oc_mjpeg::Container {
+                            height: Some(entry.height.into()).filter(|&height| height != 0),
+                            second_field_on_top: entry.is_bottom_field_first(),
+                        },
+                    );
+                }
             }
             if entry.is_dts() {
                 let mut file = File::open(path)?;
@@ -1150,6 +1191,11 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
         let keyframes = samples.iter().filter(|s| s.keyframe).count();
         field("keyframes", &keyframes.to_string());
         if let Some(first) = samples.first() {
+            if oc_mjpeg::starts_like_jpeg(first.data) {
+                let height = Some(track.height as usize).filter(|&height| height != 0);
+                let container = oc_mjpeg::Container { height, ..Default::default() };
+                jpeg_fields(first.data, &container);
+            }
             field("first pts", &format!("{:.3} s", first.pts_ns as f64 / 1e9));
         }
         if let Some(last) = samples.last() {
@@ -1395,6 +1441,11 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
         let keyframes = samples.iter().filter(|s| s.keyframe).count();
         field("keyframes", &keyframes.to_string());
         if let Some(first) = samples.first() {
+            if oc_mjpeg::starts_like_jpeg(first.stored) {
+                let height = Some(track.height as usize).filter(|&height| height != 0);
+                let container = oc_mjpeg::Container { height, ..Default::default() };
+                jpeg_fields(first.stored, &container);
+            }
             field("first pts", &format!("{:.3} s", first.pts_ns as f64 / 1e9));
         }
         if track.default_duration_ns > 0 {

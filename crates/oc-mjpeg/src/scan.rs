@@ -13,7 +13,7 @@
 
 use crate::bitstream::{BitReader, Segment};
 use crate::error::{Error, Result};
-use crate::huffman::Table;
+use crate::huffman::{self, Numbered, Table};
 use crate::marker::{FrameHeader, ScanComponent};
 use crate::zigzag::ZIGZAG;
 
@@ -73,6 +73,23 @@ impl Plane {
     /// them.
     pub fn into_parts(self) -> (Vec<u8>, usize) {
         (self.data, self.stride)
+    }
+
+    /// Two fields as one picture, `top` with the lines 0, 2 and so on. One
+    /// of a picture with an odd number of lines may have a line more.
+    pub(crate) fn weave(top: &Plane, bottom: &Plane, height: usize) -> Plane {
+        let width = top.width;
+        let mut data = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let field = if y % 2 == 0 { top } else { bottom };
+            data.extend_from_slice(field.row((y / 2).min(field.height - 1)));
+        }
+        Plane { width, height, stride: width, data }
+    }
+
+    /// Makes all of it grey.
+    pub(crate) fn clear(&mut self) {
+        self.data.fill(GREY);
     }
 
     fn blit(&mut self, x: usize, y: usize, samples: &[u8; 64]) {
@@ -149,6 +166,28 @@ impl Layout {
         }
     }
 
+    /// MCUs across and down a scan (A.2.2, A.2.3).
+    pub fn scan_grid(&self, scan: &[ScanComponent]) -> (usize, usize) {
+        match scan {
+            [only] => {
+                let component = &self.components[only.index];
+                (component.blocks_x, component.blocks_y)
+            }
+            _ => (self.mcus_x, self.mcus_y),
+        }
+    }
+
+    /// Data units in a scan.
+    pub fn scan_blocks(&self, scan: &[ScanComponent]) -> usize {
+        let (mcus_x, mcus_y) = self.scan_grid(scan);
+        let units = |component: &ScanComponent| {
+            let component = &self.components[component.index];
+            component.horizontal as usize * component.vertical as usize
+        };
+        let units = if scan.len() == 1 { 1 } else { scan.iter().map(units).sum() };
+        mcus_x * mcus_y * units
+    }
+
     /// A zeroed store for every component.
     pub fn planes(&self) -> Vec<Plane> {
         self.components
@@ -164,11 +203,22 @@ impl Layout {
 }
 
 /// The tables in force, by number.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Tables {
     pub quant: [Option<[u16; 64]>; 4],
-    pub dc: [Option<Table>; 4],
-    pub ac: [Option<Table>; 4],
+    pub dc: Numbered,
+    pub ac: Numbered,
+}
+
+impl Default for Tables {
+    fn default() -> Tables {
+        let (dc, ac) = huffman::typical();
+        Tables {
+            quant: [None; 4],
+            dc,
+            ac,
+        }
+    }
 }
 
 /// EXTEND (T.81 F.2.2.1, Figure F.12): the magnitude `V` of `s` bits is
@@ -239,6 +289,11 @@ fn decode_block(
 /// the scan header; `restart_interval` the one in force, in MCUs. Every
 /// data unit comes out of `transform`, which takes its dequantized
 /// coefficients by natural index and fills its samples in raster order.
+///
+/// Where damage is tolerated, decoding goes on at the next restart marker
+/// (T.81 D.2): the markers are numbered modulo eight, so the number of the
+/// one that is there says how many are missing. What was lost is grey.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_scan(
     scan: &[ScanComponent],
     frame: &FrameHeader,
@@ -248,6 +303,7 @@ pub(crate) fn decode_scan(
     segment: &Segment,
     planes: &mut [Plane],
     transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+    damage: &mut Damage,
 ) -> Result<()> {
     let mut parts = Vec::with_capacity(scan.len());
     for component in scan {
@@ -255,80 +311,155 @@ pub(crate) fn decode_scan(
             .as_ref()
             .ok_or(Error::Malformed("component uses a quantization table that is not defined"))?;
         let dc = tables.dc[component.dc_table as usize]
-            .as_ref()
+            .as_deref()
             .ok_or(Error::Malformed("scan uses a DC Huffman table that is not defined"))?;
         let ac = tables.ac[component.ac_table as usize]
-            .as_ref()
+            .as_deref()
             .ok_or(Error::Malformed("scan uses an AC Huffman table that is not defined"))?;
-        parts.push((component.index, quant, dc, ac));
+        let part = ScanPart::new(component.index, &layout.components[component.index], scan.len() > 1);
+        parts.push((part, quant, dc, ac));
     }
-
-    // The grid of the scan (A.2.2, A.2.3).
-    let (mcus_x, mcus_y) = match scan {
-        [only] => {
-            let component = &layout.components[only.index];
-            (component.blocks_x, component.blocks_y)
+    let (mcus_x, mcus_y) = layout.scan_grid(scan);
+    let mcus = mcus_x * mcus_y;
+    let interval = match restart_interval {
+        0 => mcus,
+        // The interval is stated but the markers are not there.
+        _ if segment.restarts.is_empty() && restart_interval < mcus => {
+            damage.note(Error::Truncated("restart marker"))?;
+            mcus
         }
-        _ => (layout.mcus_x, layout.mcus_y),
+        interval => interval,
     };
-    let interleaved = scan.len() > 1;
 
     let mut reader = BitReader::new(&segment.bytes);
-    let mut predictors = [0i32; 4];
     let mut coef = [0i32; 64];
     let mut samples = [0u8; 64];
+    let mut markers = &segment.restarts[..];
+    let mut first = 0usize;
     // D.2: the first restart marker is RST0, and they count on from there.
-    let mut restart_expected = 0u8;
-    let mut restarts_seen = 0usize;
-
-    for mcu in 0..mcus_x * mcus_y {
-        let (mcu_x, mcu_y) = (mcu % mcus_x, mcu / mcus_x);
-        for (n, (index, quant, dc, ac)) in parts.iter().enumerate() {
-            let component = &layout.components[*index];
-            let (across, down) = if interleaved {
-                (component.horizontal as usize, component.vertical as usize)
-            } else {
-                (1, 1)
-            };
-            for by in 0..down {
-                for bx in 0..across {
-                    let (x, y) = if interleaved {
-                        (mcu_x * across + bx, mcu_y * down + by)
-                    } else {
-                        (mcu_x, mcu_y)
-                    };
+    let mut expected = 0u8;
+    loop {
+        let end = mcus.min(first.saturating_add(interval));
+        let limit = match markers.first() {
+            Some(&(marker_at, _)) if restart_interval != 0 => marker_at,
+            _ => segment.bytes.len() * 8,
+        };
+        let mut predictors = [0i32; 4];
+        let mut decode_mcu = |mcu: usize| -> Result<()> {
+            let (mcu_x, mcu_y) = (mcu % mcus_x, mcu / mcus_x);
+            for (n, (part, quant, dc, ac)) in parts.iter().enumerate() {
+                for (x, y) in part.blocks(mcu_x, mcu_y) {
                     decode_block(&mut reader, dc, ac, &mut predictors[n], quant, &mut coef)?;
-                    if reader.overrun() {
-                        return Err(Error::Truncated("entropy-coded segment"));
+                    if reader.position() > limit {
+                        return Err(Error::Truncated(if limit == segment.bytes.len() * 8 {
+                            "entropy-coded segment"
+                        } else {
+                            "entropy-coded segment before a restart marker"
+                        }));
                     }
                     transform(&coef, &mut samples);
-                    planes[*index].blit(x * 8, y * 8, &samples);
+                    planes[part.index].blit(x * 8, y * 8, &samples);
+                }
+            }
+            Ok(())
+        };
+        let failed = (first..end).find_map(|mcu| decode_mcu(mcu).err().map(|error| (mcu, error)));
+        let mut lost = end..end;
+        if let Some((mcu, error)) = failed {
+            damage.note(error)?;
+            lost.start = mcu;
+        }
+
+        // The marker that ends the interval. One of the two numbers before the
+        // expected one is left from before; a later one tells how many
+        // intervals have gone with their markers.
+        let missing = loop {
+            if end == mcus {
+                break 0;
+            }
+            let Some(&(_, number)) = markers.first() else {
+                damage.note(Error::Truncated("restart marker"))?;
+                break usize::MAX;
+            };
+            match number.wrapping_sub(expected) & 7 {
+                0 => break 0,
+                ahead => {
+                    damage.note(Error::Malformed("restart marker out of sequence"))?;
+                    // Only its number is wrong if the one after it is right.
+                    if markers.get(1).is_some_and(|&(_, after)| after == (expected + 1) & 7) {
+                        break 0;
+                    }
+                    if ahead < 6 {
+                        break ahead as usize;
+                    }
+                }
+            }
+            markers = &markers[1..];
+        };
+        first = mcus.min(end.saturating_add(missing.saturating_mul(interval)));
+        lost.end = first;
+        for (part, ..) in &parts {
+            for mcu in lost.clone() {
+                for (x, y) in part.blocks(mcu % mcus_x, mcu / mcus_x) {
+                    planes[part.index].blit(x * 8, y * 8, &[GREY; 64]);
                 }
             }
         }
-            // D.2.1: a restart marker follows every restart interval but the last.
-            if restart_interval != 0 && mcu + 1 < mcus_x * mcus_y && (mcu + 1) % restart_interval == 0 {
-                match segment.restarts.get(restarts_seen) {
-                    Some(&(_, number)) if number != restart_expected => {
-                        return Err(Error::Malformed("restart marker out of sequence"));
-                    }
-                    // The encoder pads the last byte of the interval
-                    // before the marker; the interval ran on into the bytes
-                    // of the next one if it is past that.
-                    Some(&(marker_at, _)) if reader.position() > marker_at => {
-                        return Err(Error::Truncated("entropy-coded segment before a restart marker"));
-                    }
-                    Some(&(marker_at, _)) => {
-                        reader.set_position(marker_at);
-                        predictors = [0; 4];
-                        restarts_seen += 1;
-                        restart_expected = (restart_expected + 1) & 7;
-                    }
-                    None => return Err(Error::Truncated("restart marker")),
-                }
-            }
+        if first == mcus {
+            return Ok(());
+        }
+        expected = (expected + missing as u8 + 1) & 7;
+        if let Some((&(marker_at, _), after)) = markers.split_first() {
+            reader.set_position(marker_at);
+            markers = after;
+        }
     }
-    Ok(())
+}
+
+/// The sample of a data unit without coefficients (the level shift of T.81
+/// A.3.1).
+pub(crate) const GREY: u8 = 128;
+
+/// What to do about damaged data: give up, or remember the first problem and
+/// go on.
+#[derive(Debug, Default)]
+pub(crate) struct Damage {
+    pub tolerated: bool,
+    pub first: Option<Error>,
+}
+
+impl Damage {
+    pub fn note(&mut self, error: Error) -> Result<()> {
+        if !self.tolerated {
+            return Err(error);
+        }
+        self.first.get_or_insert(error);
+        Ok(())
+    }
+}
+
+/// The data units of one component in the MCUs of a scan (A.2.2, A.2.3).
+struct ScanPart {
+    index: usize,
+    across: usize,
+    down: usize,
+}
+
+impl ScanPart {
+    fn new(index: usize, component: &ComponentLayout, interleaved: bool) -> ScanPart {
+        let (across, down) = match interleaved {
+            true => (component.horizontal as usize, component.vertical as usize),
+            false => (1, 1),
+        };
+        ScanPart { index, across, down }
+    }
+
+    /// Column and row of each, in the order they are coded in.
+    #[inline]
+    fn blocks(&self, mcu_x: usize, mcu_y: usize) -> impl Iterator<Item = (usize, usize)> {
+        let (across, down) = (self.across, self.down);
+        (0..down).flat_map(move |y| (0..across).map(move |x| (mcu_x * across + x, mcu_y * down + y)))
+    }
 }
 
 #[cfg(test)]
@@ -367,6 +498,7 @@ mod tests {
             jfif: None,
             avi1: None,
             adobe_transform: None,
+            multi_picture: false,
         };
         Layout::of(&frame)
     }

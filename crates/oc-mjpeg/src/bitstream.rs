@@ -23,7 +23,8 @@ pub(crate) struct Segment {
 impl Segment {
     /// Prepares the segment that starts at `start` in `data`, reusing the
     /// buffers. A segment ends at the first marker that is not a restart
-    /// marker; `FF` at the very end of the data ends it too.
+    /// marker; `FF` at the very end of the data ends it too. Any marker may
+    /// have fill bytes of `FF` before it (T.81 B.1.1.2).
     pub fn read(&mut self, data: &[u8], start: usize) {
         self.bytes.clear();
         self.restarts.clear();
@@ -40,14 +41,16 @@ impl Segment {
                     i += run;
                 }
             }
-            match data.get(i + 1) {
+            let fill = data[i + 1..].iter().take_while(|&&byte| byte == 0xFF).count();
+            let next = i + 1 + fill;
+            match data.get(next) {
                 Some(0x00) => {
                     self.bytes.push(0xFF);
-                    i += 2;
+                    i = next + 1;
                 }
                 Some(marker @ 0xD0..=0xD7) => {
                     self.restarts.push((self.bytes.len() * 8, marker & 7));
-                    i += 2;
+                    i = next + 1;
                 }
                 _ => break,
             }
@@ -77,8 +80,8 @@ impl<'a> BitReader<'a> {
     }
 
     /// The next `n` bits, `n` at most 25, without taking them. What lies
-    /// beyond the end of the segment reads as zero; [`BitReader::overrun`]
-    /// tells when that happened.
+    /// beyond the end of the segment reads as zero; the position tells when
+    /// that happened.
     #[inline]
     pub fn peek(&self, n: u32) -> u32 {
         debug_assert!(n <= 25);
@@ -108,12 +111,6 @@ impl<'a> BitReader<'a> {
         let bits = self.peek(n);
         self.pos += n as usize;
         bits
-    }
-
-    /// True once more bits were taken than the segment holds. A decoder
-    /// that has read past the end saw zeros where the stream had nothing.
-    pub fn overrun(&self) -> bool {
-        self.pos > self.data.len() * 8
     }
 }
 
@@ -161,7 +158,6 @@ mod tests {
         assert_eq!(reader.receive(5), 0b10011);
         assert_eq!(reader.receive(10), 0b0100_0000_00);
         assert_eq!(reader.position(), 18);
-        assert!(reader.overrun());
         assert_eq!(reader.peek(25), 0);
     }
 

@@ -16,7 +16,7 @@ fn fixture(dir: &str, name: &str) -> Vec<u8> {
 const DATA: [&str; 14] = [
     "adobe",
     "avi1",
-    "avi1_flipped",
+    "avi1_field",
     "extended",
     "gray16",
     "padded_no_eoi",
@@ -116,11 +116,12 @@ fn the_headers_come_out_of_a_probe() {
 
     let info = probe(&fixture("data", "avi1.jpg")).unwrap();
     let avi1 = info.avi1.expect("an AVI1 segment");
-    assert_eq!((avi1.field, avi1.flipped, avi1.field_size), (oc_mjpeg::Field::Frame, false, None));
+    assert_eq!((avi1.field, avi1.field_size), (oc_mjpeg::Field::Frame, None));
     assert_eq!(info.jfif, None);
-    let info = probe(&fixture("data", "avi1_flipped.jpg")).unwrap();
-    let avi1 = info.avi1.expect("an AVI1 segment");
-    assert_eq!((avi1.flipped, avi1.field_size), (true, Some((256, 4))));
+    let data = fixture("data", "avi1_field.jpg");
+    let avi1 = probe(&data).unwrap().avi1.expect("an AVI1 segment");
+    let size = data.len() as u32;
+    assert_eq!((avi1.field, avi1.field_size), (oc_mjpeg::Field::Odd, Some((size, size))));
 
     let info = probe(&fixture("data", "adobe.jpg")).unwrap();
     assert_eq!(info.adobe_transform, Some(1));
@@ -132,26 +133,28 @@ fn the_headers_come_out_of_a_probe() {
 
 #[test]
 fn the_application_segments_do_not_move_samples() {
-    // The AVI1 segment with the flipped flag and the field sizes, written
-    // over the frame that has the bare one: the samples are the frame's,
-    // as they are for FFmpeg's decoder, which ignores the flags too.
+    // The AVI1 segment of a field with its sizes, written over the frame
+    // that has the bare one: the samples are the same.
     let plain = fixture("data", "avi1.jpg");
     let avi1 = plain.windows(4).position(|window| window == b"AVI1").unwrap();
     let end = avi1 - 4 + 2 + u16::from_be_bytes([plain[avi1 - 2], plain[avi1 - 1]]) as usize;
-    let mut flipped = plain[..avi1 - 4].to_vec();
-    flipped.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x0F, b'A', b'V', b'I', b'1', 0x80]);
-    flipped.extend_from_slice(&256u32.to_be_bytes());
-    flipped.extend_from_slice(&4u32.to_be_bytes());
-    flipped.extend_from_slice(&plain[end..]);
-    assert_eq!(flipped.len(), plain.len() + 8);
-    let (one, two) = (decode(&plain).unwrap(), decode(&flipped).unwrap());
+    let mut field = plain[..avi1 - 4].to_vec();
+    field.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10, b'A', b'V', b'I', b'1', 2, 0]);
+    field.extend_from_slice(&256u32.to_be_bytes());
+    field.extend_from_slice(&4u32.to_be_bytes());
+    field.extend_from_slice(&plain[end..]);
+    assert_eq!(field.len(), plain.len() + 9);
+    let (one, two) = (decode(&plain).unwrap(), decode(&field).unwrap());
     assert_eq!(planar(&one), planar(&two));
-    assert_eq!(probe(&flipped).unwrap().avi1.map(|a| (a.flipped, a.field_size)), Some((true, Some((256, 4)))));
+    assert_eq!(
+        probe(&field).unwrap().avi1.map(|a| (a.field, a.field_size)),
+        Some((oc_mjpeg::Field::Even, Some((256, 4))))
+    );
     // The Adobe segment with the transform of YCbCr changes nothing either.
-    let bare = decode(&fixture("data", "avi1_flipped.jpg")).unwrap();
+    let bare = decode(&fixture("data", "avi1_field.jpg")).unwrap();
     let adobe = decode(&fixture("data", "adobe.jpg")).unwrap();
     assert_eq!((bare.adobe_transform, adobe.adobe_transform), (None, Some(1)));
-    assert_eq!(planar(&bare), fixture("golden", "avi1_flipped.yuv"));
+    assert_eq!(planar(&bare), fixture("golden", "avi1_field.yuv"));
 }
 
 #[test]
@@ -295,6 +298,8 @@ fn a_frame_that_ends_early_says_where() {
     }
     // A marker cut off.
     assert_eq!(decode(&data[..frame + 1]), Err(Error::Truncated("marker")));
+    // That of the end of image: nothing is missing.
+    decode(&data[..data.len() - 1]).unwrap();
     // The scan decodes, but no end of image and nothing after: fine.
     decode(&data[..data.len() - 2]).unwrap();
     // A scan that should have two more components, but no second scan

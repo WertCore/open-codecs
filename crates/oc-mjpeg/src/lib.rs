@@ -9,10 +9,13 @@
 //! Scope: baseline (SOF0) and extended sequential (SOF1) DCT with Huffman
 //! coding at 8 bits. Every sampling factor from 1 to 4, for one (greyscale),
 //! two or three components; restart intervals (Annex D); several scans per
-//! frame; tables that a stream states once and its frames then share; the
-//! JFIF, AVI1 and Adobe application segments. Each frame comes out as
-//! planar samples, one [`Plane`] per component, the way the container
-//! sampled them, with no upsampling.
+//! frame; tables that a stream states once and its frames then share, and
+//! the typical Huffman tables of K.3 for streams that state none; the JFIF,
+//! AVI1 and Adobe application segments; frames in two fields, woven by
+//! [`Decoder::decode_sample`]. Each frame comes out as planar samples, one
+//! [`Plane`] per component, the way the container sampled them, with no
+//! upsampling. A damaged frame is an error, or a picture with what could be
+//! decoded ([`Decoder::tolerate_damage`]).
 //!
 //! Everything else is rejected by name, through [`Error::Unsupported`]:
 //! progressive JPEG (SOF2), arithmetic coding, lossless and differential
@@ -31,16 +34,20 @@ mod error;
 mod huffman;
 mod idct;
 mod marker;
+mod sample;
 mod scan;
+mod split;
 mod zigzag;
 
 use marker::{Reader, code};
 
 pub use error::{Error, Result};
 pub use marker::{Avi1, Component, Field, FrameHeader, Jfif, Process};
+pub use sample::{probe_sample, Container};
 pub use scan::Plane;
+pub use split::{frame_start, is_jpeg, split_frames, split_samples, starts_like_jpeg};
 
-use scan::{Layout, Tables};
+use scan::{Damage, Layout, Tables};
 
 /// The largest frame decoded, in samples of the largest component: an
 /// 8192 by 8192 luma plane.
@@ -67,6 +74,11 @@ pub struct Picture {
     pub avi1: Option<Avi1>,
     /// The transform of the Adobe segment, when the frame had one.
     pub adobe_transform: Option<u8>,
+    /// The picture is two fields, which were coded one after the other.
+    pub interlaced: bool,
+    /// What was wrong with the frame first, if anything. The part that it
+    /// cost is grey. Only with [`Decoder::tolerate_damage`].
+    pub damage: Option<Error>,
 }
 
 impl Picture {
@@ -103,6 +115,9 @@ pub struct Info {
     pub avi1: Option<Avi1>,
     /// The transform of the Adobe segment, when the frame has one.
     pub adobe_transform: Option<u8>,
+    /// The file has an index of several images, as some cameras write
+    /// (CIPA DC-007): this is the main one of a still.
+    pub multi_picture: bool,
 }
 
 /// The state a stream carries from one frame to the next: its tables
@@ -116,12 +131,29 @@ pub struct Decoder {
     restart_interval: usize,
     /// The scan being decoded, prepared for reading.
     segment: bitstream::Segment,
+    tolerant: bool,
+}
+
+/// What [`Decoder::run`] read.
+struct Read {
+    header: FrameHeader,
+    layout: Layout,
+    planes: Vec<Plane>,
+    damage: Option<Error>,
 }
 
 impl Decoder {
-    /// A decoder with no tables in force.
+    /// A decoder with the typical Huffman tables in force (T.81 K.3), which
+    /// is what an AVI file means that states none, and no others.
     pub fn new() -> Decoder {
         Decoder::default()
+    }
+
+    /// Whether a damaged frame is a picture with the part that could be
+    /// decoded, the rest being grey, instead of an error. Decoding goes on
+    /// after the damage where there are restart markers.
+    pub fn tolerate_damage(&mut self, tolerate: bool) {
+        self.tolerant = tolerate;
     }
 
     /// Decodes the frame that begins at the first start of image marker in
@@ -147,10 +179,22 @@ impl Decoder {
         data: &[u8],
         mut transform: impl FnMut(&[i32; 64], &mut [u8; 64]),
     ) -> Result<Picture> {
-        let (header, layout, planes, _, _) = self
-            .run(data, true, &mut transform)?
-            .ok_or(Error::Malformed("data ends before a frame header"))?;
-        Ok(Picture {
+        self.picture(data, &mut transform)?
+            .map(|(picture, _)| picture)
+            .ok_or(Error::Malformed("data ends before a frame header"))
+    }
+
+    /// The picture, and whether the images after it in the file are not part
+    /// of it in any way. `None` when the data holds only tables.
+    fn picture(
+        &mut self,
+        data: &[u8],
+        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+    ) -> Result<Option<(Picture, bool)>> {
+        let Some(Read { header, layout, planes, damage }) = self.run(data, true, transform)? else {
+            return Ok(None);
+        };
+        let picture = Picture {
             width: layout.components[0].width,
             height: layout.components[0].height,
             process: header.process,
@@ -164,126 +208,211 @@ impl Decoder {
             jfif: header.jfif,
             avi1: header.avi1,
             adobe_transform: header.adobe_transform,
-        })
+            interlaced: false,
+            damage,
+        };
+        Ok(Some((picture, header.multi_picture)))
     }
 
-    /// Reads the frame's markers up to its first scan header, keeping the
-    /// tables and the restart interval they define, and hands back the
-    /// decoder as it stands: a copy that decodes this frame on another
-    /// thread. Reading the headers in stream order first is what keeps
-    /// frames that share tables correct when the scans run in parallel.
+    /// Reads the frame's markers up to its last scan, keeping the tables and
+    /// the restart interval they define, and hands back the decoder as it was
+    /// before: a copy that decodes this frame on another thread. Reading the
+    /// headers in stream order first is what keeps frames that share tables
+    /// correct when the scans run in parallel.
     ///
     /// `None` when the data holds no frame at all: a stream that states
     /// its tables and ends (T.81 B.2.5), which then only changed this
     /// decoder's state.
     pub fn prepare(&mut self, data: &[u8]) -> Result<Option<Decoder>> {
+        let before = self.without_scan();
         if self.run(data, false, &mut reconstruct)?.is_none() {
             return Ok(None);
         }
-        Ok(Some(self.clone()))
+        Ok(Some(before))
     }
 
-    /// Reads the markers up to the first scan header and stops there.
-    /// `None` when the data ends without a frame header.
+    /// A copy with the same tables, which has yet to read a scan.
+    fn without_scan(&self) -> Decoder {
+        Decoder {
+            tables: self.tables.clone(),
+            restart_interval: self.restart_interval,
+            segment: bitstream::Segment::default(),
+            tolerant: self.tolerant,
+        }
+    }
+
+    /// Reads the frame, and decodes its scans if `decode`. `None` when the
+    /// data ends without a frame header.
     fn run(
         &mut self,
         data: &[u8],
         decode: bool,
         transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
-    ) -> Result<Option<(FrameHeader, Layout, Vec<Plane>, Vec<bool>, usize)>> {
-        let mut reader = Reader::new(data, find_soi(data)? + 2);
-        let mut frame: Option<(FrameHeader, Layout, Vec<Plane>, Vec<bool>)> = None;
+    ) -> Result<Option<Read>> {
+        let mut reader = Reader::new(data, split::find_soi(data)? + 2);
+        let mut frame: Option<(FrameHeader, Layout)> = None;
+        let mut planes: Vec<Plane> = Vec::new();
+        let mut covered = [false; 4];
+        let mut damage = Damage { tolerated: self.tolerant, first: None };
         // Application segments come before the frame header they describe.
         let mut applications: Vec<(u8, &[u8])> = Vec::new();
-        while !reader.ended() {
-            let marker = reader.next_marker()?;
-            match marker {
-                code::SOI if frame.is_none() => {}
-                // A frame that is under way ends here: what comes is the
-                // next one, with or without an end of image marker.
-                code::SOI | code::EOI => break,
-                code::DQT => marker::read_quant_tables(reader.segment()?, &mut self.tables.quant)?,
-                code::DHT => marker::read_huffman_tables(
-                    reader.segment()?,
-                    &mut self.tables.dc,
-                    &mut self.tables.ac,
-                )?,
-                code::DRI => {
-                    self.restart_interval = marker::read_restart_interval(reader.segment()?)? as usize
-                }
-                code::COM | 0x01 => {
-                    if marker == code::COM {
-                        reader.segment()?;
-                    }
-                }
-                0xE0..=0xEF => {
-                    let segment = reader.segment()?;
-                    match &mut frame {
-                        Some((header, ..)) => {
-                            marker::read_application_segment(marker, segment, header)?
-                        }
-                        None => applications.push((marker, segment)),
-                    }
-                }
-                0xC0..=0xCF if marker != code::DHT && marker != 0xC8 && marker != code::DAC => {
-                    if frame.is_some() {
-                        break;
-                    }
-                    let segment = reader.segment()?;
-                    let mut header = marker::read_frame_header(marker, segment)?;
-                    for (number, segment) in &applications {
-                        marker::read_application_segment(*number, segment, &mut header)?;
-                    }
-                    check_colour(&header)?;
-                    if u64::from(header.width) * u64::from(header.height) > MAX_SAMPLES {
-                        return Err(Error::Unsupported("frames over 2^26 samples"));
-                    }
-                    let layout = Layout::of(&header);
-                    let planes = layout.planes();
-                    let covered = vec![false; header.components.len()];
-                    frame = Some((header, layout, planes, covered));
-                }
-                code::SOS => {
-                    let (header, layout, planes, covered) = match &mut frame {
-                        Some(frame) => frame,
-                        None => return Err(Error::Malformed("scan before a frame header")),
-                    };
-                    let scan = marker::read_scan_header(reader.segment()?, header)?;
-                    if !decode {
-                        break;
-                    }
-                    self.segment.read(data, reader.pos);
-                    reader.pos = self.segment.end;
-                    scan::decode_scan(
-                        &scan,
-                        header,
-                        layout,
-                        self.restart_interval,
-                        &self.tables,
-                        &self.segment,
-                        planes,
-                        transform,
-                    )?;
-                    for component in &scan {
-                        covered[component.index] = true;
-                    }
-                }
-                other => {
-                    if let Some(feature) = marker::marker_feature(other) {
-                        return Err(Error::Unsupported(feature));
-                    }
-                    return Err(Error::Malformed("reserved marker"));
+        loop {
+            let result = self.step(
+                &mut reader,
+                decode,
+                transform,
+                &mut frame,
+                &mut planes,
+                &mut covered,
+                &mut damage,
+                &mut applications,
+            );
+            let complete = frame
+                .as_ref()
+                .is_some_and(|(header, _)| covered[..header.components.len()].iter().all(|&covered| covered));
+            match result {
+                Ok(true) => {}
+                Ok(false) => break,
+                // Nothing was missing any more.
+                Err(_) if complete => break,
+                Err(error) if !covered.contains(&true) => return Err(error),
+                Err(error) => {
+                    damage.note(error)?;
+                    break;
                 }
             }
         }
         // No frame header: tables, and whatever else, were read and kept.
-        let Some((header, layout, planes, covered)) = frame else {
+        let Some((header, layout)) = frame else {
             return Ok(None);
         };
-        if decode && covered.iter().any(|&covered| !covered) {
-            return Err(Error::Truncated("frame ended before every component was decoded"));
+        if decode && covered[..header.components.len()].contains(&false) {
+            damage.note(Error::Truncated("frame ended before every component was decoded"))?;
+            if planes.is_empty() {
+                return Err(Error::Truncated("frame ended before every component was decoded"));
+            }
+            for (plane, _) in planes.iter_mut().zip(covered).filter(|(_, covered)| !covered) {
+                plane.clear();
+            }
         }
-        Ok(Some((header, layout, planes, covered, reader.pos)))
+        Ok(Some(Read { header, layout, planes, damage: damage.first }))
+    }
+
+    /// Reads one marker and what belongs to it. False at the end of the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn step<'a>(
+        &mut self,
+        reader: &mut Reader<'a>,
+        decode: bool,
+        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+        frame: &mut Option<(FrameHeader, Layout)>,
+        planes: &mut Vec<Plane>,
+        covered: &mut [bool; 4],
+        damage: &mut Damage,
+        applications: &mut Vec<(u8, &'a [u8])>,
+    ) -> Result<bool> {
+        if reader.ended() {
+            return Ok(false);
+        }
+        match reader.next_marker()? {
+            code::SOI if frame.is_none() => {}
+            // A frame that is under way ends here: what comes is the next one,
+            // with or without an end of image marker.
+            code::SOI | code::EOI => return Ok(false),
+            code::DQT => marker::read_quant_tables(reader.segment()?, &mut self.tables.quant)?,
+            code::DHT => marker::read_huffman_tables(
+                reader.segment()?,
+                &mut self.tables.dc,
+                &mut self.tables.ac,
+            )?,
+            code::DRI => {
+                self.restart_interval = marker::read_restart_interval(reader.segment()?)? as usize
+            }
+            code::COM => {
+                reader.segment()?;
+            }
+            // TEM, and a restart marker that no interval of the scan had.
+            0x01 | 0xD0..=0xD7 => {}
+            marker @ 0xE0..=0xEF => {
+                let segment = reader.segment()?;
+                match frame {
+                    Some((header, _)) => marker::read_application_segment(marker, segment, header),
+                    None => applications.push((marker, segment)),
+                }
+            }
+            marker @ 0xC0..=0xCF if marker != 0xC8 && marker != code::DAC => {
+                if frame.is_some() {
+                    return Ok(false);
+                }
+                let mut header = marker::read_frame_header(marker, reader.segment()?)?;
+                for (number, segment) in applications.iter() {
+                    marker::read_application_segment(*number, segment, &mut header);
+                }
+                check_colour(&header)?;
+                if u64::from(header.width) * u64::from(header.height) > MAX_SAMPLES {
+                    return Err(Error::Unsupported("frames over 2^26 samples"));
+                }
+                let layout = Layout::of(&header);
+                *frame = Some((header, layout));
+            }
+            code::SOS => {
+                let Some((header, layout)) = frame else {
+                    return Err(Error::Malformed("scan before a frame header"));
+                };
+                let scan = marker::read_scan_header(reader.segment()?, header)?;
+                if !decode {
+                    for component in &scan {
+                        covered[component.index] = true;
+                    }
+                    // Later scans may come with tables that later frames use.
+                    if covered[..header.components.len()].contains(&false) {
+                        reader.pos = split::end_of_scan(reader.data, reader.pos);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                // Places in a scan are counted in bits.
+                if reader.data.len() - reader.pos > usize::MAX / 8 {
+                    return Err(Error::Unsupported("scans of 2^29 bytes in a 32-bit program"));
+                }
+                self.segment.read(reader.data, reader.pos);
+                reader.pos = self.segment.end;
+                // A data unit has two codes, so two bits at least. This keeps
+                // a few bytes from asking for a picture of 2^26 samples. Of a
+                // damaged one, a part is enough.
+                let (bytes, units) = (self.segment.bytes.len(), layout.scan_blocks(&scan));
+                if bytes * 4 < units {
+                    damage.note(Error::Truncated("entropy-coded segment"))?;
+                    if bytes * 32 < units {
+                        return Err(Error::Truncated("entropy-coded segment"));
+                    }
+                }
+                if planes.is_empty() {
+                    *planes = layout.planes();
+                }
+                scan::decode_scan(
+                    &scan,
+                    header,
+                    layout,
+                    self.restart_interval,
+                    &self.tables,
+                    &self.segment,
+                    planes,
+                    transform,
+                    damage,
+                )?;
+                for component in &scan {
+                    covered[component.index] = true;
+                }
+            }
+            other => {
+                return Err(match marker::marker_feature(other) {
+                    Some(feature) => Error::Unsupported(feature),
+                    None => Error::Malformed("reserved marker"),
+                })
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -318,9 +447,10 @@ pub fn reconstruct(coef: &[i32; 64], out: &mut [u8; 64]) {
 /// change what this reports.
 pub fn probe(data: &[u8]) -> Result<Info> {
     let mut decoder = Decoder::new();
-    let (header, _, _, _, _) = decoder
+    let header = decoder
         .run(data, false, &mut reconstruct)?
-        .ok_or(Error::Malformed("data ends before a frame header"))?;
+        .ok_or(Error::Malformed("data ends before a frame header"))?
+        .header;
     Ok(Info {
         process: header.process,
         precision: header.precision,
@@ -335,72 +465,8 @@ pub fn probe(data: &[u8]) -> Result<Info> {
         jfif: header.jfif,
         avi1: header.avi1,
         adobe_transform: header.adobe_transform,
+        multi_picture: header.multi_picture,
     })
-}
-
-/// True when `data` begins with a start of image marker.
-pub fn is_jpeg(data: &[u8]) -> bool {
-    data.starts_with(&[0xFF, 0xD8])
-}
-
-/// The offset of the first start of image marker in `data`, which a
-/// container sample may have padding before. Nothing in entropy-coded data
-/// can look like the marker (see [`split_frames`]), so this is also what
-/// tells a frame from data that is none.
-pub fn frame_start(data: &[u8]) -> Option<usize> {
-    find_soi(data).ok()
-}
-
-/// The offset of the first start of image marker in `data`.
-fn find_soi(data: &[u8]) -> Result<usize> {
-    let mut at = 0;
-    while at + 1 < data.len() {
-        match data[at..].iter().position(|&byte| byte == 0xFF) {
-            None => break,
-            Some(run) => at += run,
-        }
-        if at + 1 >= data.len() {
-            break;
-        }
-        if data[at + 1] == 0xD8 {
-            return Ok(at);
-        }
-        at += 1;
-    }
-    Err(Error::NotJpeg)
-}
-
-/// Splits a stream of concatenated frames (a `.mjpeg` file, what a camera
-/// sends) into its frames, each from its start of image marker to just
-/// before the next. What precedes the first marker is left out; what
-/// follows an end of image marker stays with its frame. No start of image
-/// sequence can occur inside entropy-coded data, because every `FF` there
-/// is followed by a zero or a restart marker (T.81 B.1.1.5), so the split
-/// needs nothing decoded.
-pub fn split_frames(data: &[u8]) -> Vec<&[u8]> {
-    let mut frames = Vec::new();
-    let mut start = None;
-    let mut at = 0;
-    while at + 1 < data.len() {
-        if data[at] == 0xFF {
-            if data[at + 1] == 0xD8 {
-                if let Some(start) = start {
-                    frames.push(&data[start..at]);
-                }
-                start = Some(at);
-            }
-            at += 1;
-        } else {
-            match data[at..].iter().position(|&byte| byte == 0xFF) {
-                None => break,
-                Some(run) => at += run,
-            }
-        }
-    }
-    if let Some(start) = start {
-        frames.push(&data[start..]);
-    }
-    frames
 }
 
 #[cfg(test)]
@@ -416,25 +482,6 @@ mod tests {
         assert_eq!(decode(&[]), Err(Error::NotJpeg));
         assert_eq!(decode(&[0xFF, 0xD8]), Err(Error::Malformed("data ends before a frame header")));
         assert_eq!(decode(&[0xFF, 0xD8, 0xFF, 0xD9]), Err(Error::Malformed("data ends before a frame header")));
-    }
-
-    #[test]
-    fn a_stream_splits_at_every_start_of_image() {
-        let data = [0xEE, 0xFF, 0xD8, 0x11, 0xFF, 0xD9, 0x00, 0xFF, 0xD8, 0x22, 0xFF, 0xD9, 0xFF];
-        let frames = split_frames(&data);
-        assert_eq!(frames, [&data[1..7], &data[7..13]]);
-        assert!(split_frames(&[0xFF, 0x00, 0xD8]).is_empty());
-        assert!(split_frames(&[]).is_empty());
-        // One frame, no end of image marker.
-        assert_eq!(split_frames(&[0xFF, 0xD8, 0x01]), [&[0xFF, 0xD8, 0x01][..]]);
-    }
-
-    #[test]
-    fn the_start_of_image_is_found_after_padding() {
-        assert_eq!(find_soi(&[0x00, 0x00, 0xFF, 0xD8]), Ok(2));
-        assert_eq!(find_soi(&[0xFF, 0x00, 0xFF, 0xFF, 0xD8]), Ok(3));
-        assert_eq!(find_soi(&[0xFF, 0xE0, 0x00]), Err(Error::NotJpeg));
-        assert_eq!(find_soi(&[0xFF]), Err(Error::NotJpeg));
     }
 
     #[test]

@@ -6,8 +6,10 @@
 //! the [`Error::Unsupported`] it returns, so that a caller learns what the
 //! stream uses instead of a generic failure.
 
+use std::sync::Arc;
+
 use crate::error::{Error, Result};
-use crate::huffman::Table;
+use crate::huffman::{Numbered, Table};
 use crate::zigzag::ZIGZAG;
 
 /// Marker codes (T.81 Annex B, Table B.1).
@@ -75,27 +77,27 @@ pub struct Jfif {
     pub y_density: u16,
 }
 
-/// Which field of an interlaced pair the frame holds, from the AVI1 APP0
-/// segment that OpenDML AVI streams carry.
+/// Which field of an interlaced pair the image holds, from the polarity in
+/// the AVI1 APP0 segment that AVI streams carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     /// A whole frame.
     Frame,
-    /// The first (odd) field, half the height.
+    /// The first field, half the height: the odd lines, counted from 1.
     Odd,
-    /// The second (even) field, half the height.
+    /// The second field, half the height: the even lines.
     Even,
 }
 
-/// The AVI1 APP0 segment (OpenDML AVI File Format Extensions), which says
-/// whether the frame is a field and how it is stored.
+/// The AVI1 APP0 segment (OpenDML AVI File Format Extensions 1.02, chapter
+/// 7), which says whether the image is a field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Avi1 {
     /// The whole frame, or which field of one.
     pub field: Field,
-    /// The samples are stored bottom row first.
-    pub flipped: bool,
-    /// Bytes of the field in the chunk, and of it without the chunk padding.
+    /// Bytes of the field from its start of image marker, with and without
+    /// the padding after its end of image marker. `None` where the segment
+    /// states none, as before OpenDML.
     pub field_size: Option<(u32, u32)>,
 }
 
@@ -120,6 +122,8 @@ pub struct FrameHeader {
     /// The transform of the Adobe APP14 segment, when there is one: 0 for
     /// CMYK or RGB, 1 for YCbCr, 2 for YCCK.
     pub adobe_transform: Option<u8>,
+    /// There is an index of several images in the file (CIPA DC-007).
+    pub multi_picture: bool,
 }
 
 /// A component of a scan (T.81 B.2.3).
@@ -150,22 +154,26 @@ impl<'a> Reader<'a> {
         self.pos >= self.data.len()
     }
 
-    /// The code of the next marker. Fill bytes before it are skipped
-    /// (T.81 B.1.1.2); anything else in its place is malformed. The
-    /// position moves past the code.
+    /// The code of the next marker. Fill bytes before it are skipped (T.81
+    /// B.1.1.2), and so is anything that is none: some devices leave bytes
+    /// between segments. The position moves past the code.
     pub fn next_marker(&mut self) -> Result<u8> {
         let mut at = self.pos;
-        loop {
-            match (self.data.get(at), self.data.get(at + 1)) {
-                (Some(0xFF), Some(0xFF)) => at += 1,
-                (Some(0xFF), Some(&marker)) if marker != 0 => {
-                    self.pos = at + 2;
+        while let Some(run) = self.data[at..].iter().position(|&byte| byte == 0xFF) {
+            at += run + 1;
+            match self.data.get(at) {
+                // The next round looks at it again, as the start of a marker.
+                Some(0xFF) => {}
+                Some(0x00) => at += 1,
+                Some(&marker) => {
+                    self.pos = at + 1;
                     return Ok(marker);
                 }
-                (Some(0xFF), None) | (None, _) => return Err(Error::Truncated("marker")),
-                _ => return Err(Error::Malformed("expected a marker")),
+                None => break,
             }
         }
+        self.pos = self.data.len();
+        Err(Error::Truncated("marker"))
     }
 
     /// The payload of the segment that follows its marker: everything
@@ -225,8 +233,8 @@ pub(crate) fn read_quant_tables(
 /// T.81 B.2.4.2: the Huffman tables of a DHT segment.
 pub(crate) fn read_huffman_tables(
     segment: &[u8],
-    dc: &mut [Option<Table>; 4],
-    ac: &mut [Option<Table>; 4],
+    dc: &mut Numbered,
+    ac: &mut Numbered,
 ) -> Result<()> {
     let mut at = 0;
     while at < segment.len() {
@@ -250,7 +258,7 @@ pub(crate) fn read_huffman_tables(
         } else {
             &mut ac[destination]
         };
-        *slot = Some(Table::new(&counts, symbols)?);
+        *slot = Some(Arc::new(Table::new(&counts, symbols)?));
         at += 17 + count;
     }
     Ok(())
@@ -323,9 +331,6 @@ pub(crate) fn read_frame_header(process: u8, segment: &[u8]) -> Result<FrameHead
         }
         components.push(component);
     }
-    if segment.len() != 6 + count as usize * 3 {
-        return Err(Error::Malformed("frame header longer than its components"));
-    }
     Ok(FrameHeader {
         process,
         precision,
@@ -335,6 +340,7 @@ pub(crate) fn read_frame_header(process: u8, segment: &[u8]) -> Result<FrameHead
         jfif: None,
         avi1: None,
         adobe_transform: None,
+        multi_picture: false,
     })
 }
 
@@ -367,18 +373,11 @@ pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<Ve
             ac_table,
         });
     }
-    // Ss, Se, Ah and Al: the values sequential DCT requires (B.2.3).
-    let tail = segment
+    // Ss, Se, Ah and Al follow. Sequential DCT has one value for each (B.2.3)
+    // and no use for them, and not every camera writes those.
+    segment
         .get(1 + count * 2..4 + count * 2)
         .ok_or(Error::Truncated("scan header"))?;
-    if tail != [0, 63, 0] {
-        return Err(Error::Malformed(
-            "scan is not whole-spectrum and not finely resolved (Ss, Se, Ah/Al)",
-        ));
-    }
-    if segment.len() != 4 + count * 2 {
-        return Err(Error::Malformed("scan header longer than its components"));
-    }
     Ok(scan)
 }
 
@@ -396,7 +395,7 @@ pub(crate) fn read_application_segment(
     marker: u8,
     segment: &[u8],
     frame: &mut FrameHeader,
-) -> Result<()> {
+) {
     match (marker, segment) {
         (code::APP0, segment) if segment.starts_with(b"JFIF\0") && segment.len() >= 14 => {
             // Identifier, version, units, two densities, thumbnail size.
@@ -407,34 +406,35 @@ pub(crate) fn read_application_segment(
                 y_density: u16::from_be_bytes([segment[10], segment[11]]),
             });
         }
-        (code::APP0, [b'A', b'V', b'I', b'1', flags, rest @ ..]) => {            let field = match flags & 0x7F {
-                0 => Field::Frame,
+        (code::APP0, [b'A', b'V', b'I', b'1', polarity, rest @ ..]) => {
+            let field = match polarity {
                 1 => Field::Odd,
                 2 => Field::Even,
-                _ => return Err(Error::Malformed("AVI1 field number is not 0, 1 or 2")),
+                _ => Field::Frame,
             };
-            // A field carries its two sizes after the flags.
+            // A reserved byte comes before the sizes. Older writers have
+            // seven bytes of zero here.
             let field_size = match rest {
-                [a, b, c, d, e, f, g, h, ..] => Some((
+                [_, a, b, c, d, e, f, g, h, ..] => Some((
                     u32::from_be_bytes([*a, *b, *c, *d]),
                     u32::from_be_bytes([*e, *f, *g, *h]),
                 )),
-                [] => None,
-                _ => return Err(Error::Truncated("AVI1 field sizes")),
+                _ => None,
             };
             frame.avi1 = Some(Avi1 {
                 field,
-                flipped: flags & 0x80 != 0,
-                field_size,
+                field_size: field_size.filter(|&sizes| sizes != (0, 0)),
             });
         }
+        // The CIPA multi-picture format: a still, and the images after it are
+        // other views or sizes of it.
+        (0xE2, segment) if segment.starts_with(b"MPF\0") => frame.multi_picture = true,
         (code::APP14, segment) if segment.starts_with(b"Adobe") && segment.len() >= 12 => {
             // Identifier, version, two flag words, then the transform.
             frame.adobe_transform = Some(segment[11]);
         }
         _ => {}
     }
-    Ok(())
 }
 
 /// The name of a feature a marker announces that this decoder does not
@@ -488,11 +488,13 @@ mod tests {
     }
 
     #[test]
-    fn anything_but_a_marker_where_one_belongs_is_malformed() {
+    fn anything_but_a_marker_where_one_belongs_is_skipped() {
         let mut reader = at_start(&[0x00, 0x00]);
-        assert_eq!(reader.next_marker(), Err(Error::Malformed("expected a marker")));
+        assert_eq!(reader.next_marker(), Err(Error::Truncated("marker")));
         let mut reader = at_start(&[0xFF, 0x00]);
-        assert_eq!(reader.next_marker(), Err(Error::Malformed("expected a marker")));
+        assert_eq!(reader.next_marker(), Err(Error::Truncated("marker")));
+        let mut reader = at_start(&[0x12, 0xFF, 0x00, 0xFF, 0xFF, 0xD9, 0x34]);
+        assert_eq!((reader.next_marker(), reader.pos), (Ok(code::EOI), 6));
         let mut reader = at_start(&[0xFF]);
         assert_eq!(reader.next_marker(), Err(Error::Truncated("marker")));
         // A segment whose length runs past the data, or below two.
@@ -544,8 +546,7 @@ mod tests {
         segment.push(0x11); // AC, table 1
         segment.extend([0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]);
         segment.extend((0..162u16).map(|i| i as u8));
-        let (mut dc, mut ac): ([Option<Table>; 4], [Option<Table>; 4]) =
-            ([None, None, None, None], [None, None, None, None]);
+        let (mut dc, mut ac): (Numbered, Numbered) = Default::default();
         read_huffman_tables(&segment, &mut dc, &mut ac).unwrap();
         assert!(dc[2].is_some() && dc[0..2].iter().all(Option::is_none));
         assert!(ac[1].is_some() && ac[0].is_none() && ac[2..].iter().all(Option::is_none));
@@ -607,13 +608,11 @@ mod tests {
         // A segment that ends before the header or a component is complete.
         assert_eq!(read_frame_header(code::SOF0, &segment[..5]), Err(Error::Truncated("frame header")));
         assert_eq!(read_frame_header(code::SOF0, &segment[..8]), Err(Error::Truncated("frame component")));
-        // A header longer than what its component count accounts for.
+        // A header longer than what its component count accounts for says no
+        // more than one of the right length.
         let mut long = segment.clone();
         long.push(0);
-        assert_eq!(
-            read_frame_header(code::SOF0, &long),
-            Err(Error::Malformed("frame header longer than its components"))
-        );
+        assert_eq!(read_frame_header(code::SOF0, &long), read_frame_header(code::SOF0, &segment));
         assert_eq!(read_frame_header(0xC8, &segment), Err(Error::Malformed("frame header without a SOF marker")));
         // 12-bit samples are unsupported whatever the process; other
         // precisions exist in no process.
@@ -648,18 +647,18 @@ mod tests {
         let one = [1, 3, 0x01, 0, 63, 0];
         assert_eq!(read_scan_header(&one, &frame).unwrap(), vec![ScanComponent { index: 2, dc_table: 0, ac_table: 1 }]);
 
-        let malformed: [(&[u8], &str); 7] = [
+        let malformed: [(&[u8], &str); 5] = [
             (&[0, 0, 63, 0], "scan has 0 components or more than the frame"),
             (&[4, 1, 0, 2, 0, 3, 0, 1, 0, 0, 63, 0], "scan has 0 components or more than the frame"),
             (&[1, 9, 0, 0, 63, 0], "scan names a component the frame does not have"),
             (&[2, 1, 0, 1, 0, 0, 63, 0], "scan names a component twice"),
             (&[1, 1, 0x44, 0, 63, 0], "scan names Huffman table above 3"),
-            (&[1, 1, 0, 1, 62, 0], "scan is not whole-spectrum and not finely resolved (Ss, Se, Ah/Al)"),
-            (&[1, 1, 0, 0, 63, 1], "scan is not whole-spectrum and not finely resolved (Ss, Se, Ah/Al)"),
         ];
         for (segment, why) in malformed {
             assert_eq!(read_scan_header(segment, &frame), Err(Error::Malformed(why)));
         }
+        // A sequential scan is whole whatever its last three values are.
+        assert_eq!(read_scan_header(&[1, 1, 0, 0, 0, 0], &frame), read_scan_header(&[1, 1, 0, 0, 63, 0], &frame));
         assert_eq!(read_scan_header(&[], &frame), Err(Error::Truncated("scan header")));
         assert_eq!(read_scan_header(&[1, 1, 0, 0, 63], &frame), Err(Error::Truncated("scan header")));
         assert_eq!(read_scan_header(&[1, 1], &frame), Err(Error::Truncated("scan component")));
@@ -675,34 +674,34 @@ mod tests {
     fn application_segments_are_understood_or_skipped() {
         let mut frame = read_frame_header(code::SOF0, &frame_segment(8, 16, 16, &[[1, 0x11, 0]])).unwrap();
         let jfif = b"JFIF\0\x01\x02\x01\x00\x01\x00\x01\x00\x00";
-        read_application_segment(code::APP0, jfif, &mut frame).unwrap();
+        read_application_segment(code::APP0, jfif, &mut frame);
         assert_eq!(
             frame.jfif,
             Some(Jfif { version: (1, 2), units: 1, x_density: 1, y_density: 1 })
         );
-        // AVI1: a whole frame; a flipped odd field with its sizes.
-        read_application_segment(code::APP0, b"AVI1\0", &mut frame).unwrap();
-        assert_eq!(frame.avi1, Some(Avi1 { field: Field::Frame, flipped: false, field_size: None }));
-        let mut field = b"AVI1\x81\x00\x00\x10\x00\x00\x00\x0F\x00".to_vec();
-        read_application_segment(code::APP0, &field, &mut frame).unwrap();
-        assert_eq!(
-            frame.avi1,
-            Some(Avi1 { field: Field::Odd, flipped: true, field_size: Some((0x1000, 0xF00)) })
-        );
-        read_application_segment(code::APP0, b"AVI1\x02", &mut frame).unwrap();
-        assert_eq!(frame.avi1.unwrap().field, Field::Even);
-        assert_eq!(read_application_segment(code::APP0, b"AVI1\x03", &mut frame), Err(Error::Malformed("AVI1 field number is not 0, 1 or 2")));
-        field.truncate(7);
-        assert_eq!(read_application_segment(code::APP0, &field, &mut frame), Err(Error::Truncated("AVI1 field sizes")));
+        // AVI1: a whole frame; a field with its sizes, as a Matrox board
+        // wrote it; the shorter segment from before OpenDML.
+        read_application_segment(code::APP0, b"AVI1\0", &mut frame);
+        assert_eq!(frame.avi1, Some(Avi1 { field: Field::Frame, field_size: None }));
+        let field = b"AVI1\x01\x00\x00\x01\x90\x0C\x00\x01\x90\x07";
+        read_application_segment(code::APP0, field, &mut frame);
+        assert_eq!(frame.avi1, Some(Avi1 { field: Field::Odd, field_size: Some((102412, 102407)) }));
+        read_application_segment(code::APP0, b"AVI1\x02\0\0\0\0\0\0\0", &mut frame);
+        assert_eq!(frame.avi1, Some(Avi1 { field: Field::Even, field_size: None }));
+        read_application_segment(code::APP0, b"AVI1\x03", &mut frame);
+        assert_eq!(frame.avi1.unwrap().field, Field::Frame);
+        assert!(!frame.multi_picture);
+        read_application_segment(0xE2, b"MPF\0II*\0", &mut frame);
+        assert!(frame.multi_picture);
         // Adobe APP14: version, two flag words, then the transform.
-        read_application_segment(code::APP14, b"Adobe\0\x64\0\0\0\0\x01", &mut frame).unwrap();
+        read_application_segment(code::APP14, b"Adobe\0\x64\0\0\0\0\x01", &mut frame);
         assert_eq!(frame.adobe_transform, Some(1));
         // Other application segments, and a JFIF too short to hold its
         // densities, change nothing.
         let before = frame.clone();
-        read_application_segment(0xE1, b"Exif\0\0", &mut frame).unwrap();
-        read_application_segment(code::APP0, b"JFIF\0\x01\x01", &mut frame).unwrap();
-        read_application_segment(code::APP0, b"JFXX\0\x01", &mut frame).unwrap();
+        read_application_segment(0xE1, b"Exif\0\0", &mut frame);
+        read_application_segment(code::APP0, b"JFIF\0\x01\x01", &mut frame);
+        read_application_segment(code::APP0, b"JFXX\0\x01", &mut frame);
         assert_eq!(frame.adobe_transform, before.adobe_transform);
         assert_eq!(frame.jfif, before.jfif);
     }

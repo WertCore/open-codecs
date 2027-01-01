@@ -315,7 +315,7 @@ pub struct FrameSpec {
     pub scans: Vec<Vec<usize>>,
     pub restart_interval: u16,
     pub jfif: Option<(u8, u8)>,
-    /// `(flags, field sizes)`: an AVI1 segment.
+    /// `(polarity, field sizes)`: an AVI1 segment.
     pub avi1: Option<(u8, Option<(u32, u32)>)>,
     pub adobe: Option<u8>,
     pub comment: Option<Vec<u8>>,
@@ -461,10 +461,11 @@ pub fn encode(spec: &FrameSpec) -> Vec<u8> {
         .concat();
         segment(&mut out, 0xE0, &payload);
     }
-    if let Some((flags, sizes)) = spec.avi1 {
+    if let Some((polarity, sizes)) = spec.avi1 {
         let mut payload = b"AVI1".to_vec();
-        payload.push(flags);
+        payload.push(polarity);
         if let Some((size, less_padding)) = sizes {
+            payload.push(0);
             payload.extend(size.to_be_bytes());
             payload.extend(less_padding.to_be_bytes());
         }

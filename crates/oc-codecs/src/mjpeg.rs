@@ -1,7 +1,8 @@
 //! MJPEG adapter over `oc-mjpeg`.
 //!
 //! One unit here is one container sample: a whole JPEG frame, as an AVI
-//! chunk, a Matroska block or one frame of a `.mjpeg` stream holds it.
+//! chunk, a Matroska block or one frame of a `.mjpeg` stream holds it, or the
+//! two fields of an interlaced one, which come out as one picture.
 //! [`Codec::split`] therefore accepts any sample that has a start of image
 //! marker, padding before it included.
 //!
@@ -15,6 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
+use oc_mjpeg::Container;
 use oc_threads::Workers;
 
 /// The MJPEG codec descriptor.
@@ -27,8 +29,9 @@ static INFO: CodecInfo = CodecInfo {
         0x43, 0xbe, 0xc0, 0xc3, 0xe6, 0x62, 0x4f, 0xf9, 0x96, 0x19, 0x5d, 0x88, 0x92, 0x61, 0xe9,
         0x15,
     ],
-    // `MJPG` is the AVI and DirectShow tag, `jpeg` the ISO BMFF one.
-    fourccs: &[fourcc(b"MJPG"), fourcc(b"jpeg")],
+    // `MJPG` is the AVI and DirectShow tag, `jpeg` the ISO BMFF one, and
+    // `mjpa` that of QuickTime for frames in two fields (Motion JPEG A).
+    fourccs: &[fourcc(b"MJPG"), fourcc(b"jpeg"), fourcc(b"mjpa")],
     extensions: &[".mjpeg", ".mjpg"],
     preferred: true,
 };
@@ -75,18 +78,24 @@ enum Handoff {
     Threaded {
         workers: Workers<oc_mjpeg::Decoder>,
         /// One receiver per frame handed out, the oldest first.
-        in_flight: VecDeque<Receiver<Result<oc_mjpeg::Picture, String>>>,
+        in_flight: VecDeque<Receiver<Result<Shown, String>>>,
     },
 }
 
-struct MjpegDecoder {
+/// The decoder behind [`MJPEG`], for who knows more of the stream than a unit
+/// says, or wants damaged pictures.
+pub struct MjpegDecoder {
     /// Reads the headers of every frame, in stream order.
     state: oc_mjpeg::Decoder,
+    container: Container,
     handoff: Handoff,
 }
 
+/// A frame, and what is wrong with it if it is damaged.
+pub type Shown = (Frame, Option<String>);
+
 impl MjpegDecoder {
-    fn new(threads: usize) -> MjpegDecoder {
+    pub fn new(threads: usize) -> MjpegDecoder {
         let handoff = if threads > 1 {
             Handoff::Threaded {
                 workers: Workers::new(threads),
@@ -97,45 +106,48 @@ impl MjpegDecoder {
         };
         MjpegDecoder {
             state: oc_mjpeg::Decoder::new(),
+            container: Container::default(),
             handoff,
         }
     }
 
-    /// Waits for the oldest frame handed out and takes its result.
-    fn take_oldest(&mut self) -> Result<Option<Frame>, String> {
-        let Handoff::Threaded { in_flight, .. } = &mut self.handoff else {
-            return Ok(None);
-        };
-        let Some(receive) = in_flight.pop_front() else {
-            return Ok(None);
-        };
-        match receive.recv() {
-            Ok(result) => result.and_then(frame_of).map(Some),
-            // The worker was lost before it answered.
-            Err(_) => Err("MJPEG decoder thread ended without a result".to_string()),
-        }
+    /// Takes damaged frames, too: they are grey where they could not be
+    /// decoded, instead of errors.
+    pub fn tolerate_damage(&mut self) {
+        self.state.tolerate_damage(true);
     }
-}
 
-impl FrameDecoder for MjpegDecoder {
-    fn decode(&mut self, unit: &[u8]) -> Result<Option<Frame>, String> {
-        let Some(mut prepared) = self.state.prepare(unit).map_err(|error| error.to_string())? else {
+    /// What the container says of the pictures, from the next unit on.
+    pub fn set_container(&mut self, container: Container) {
+        self.container = container;
+    }
+
+    /// [`FrameDecoder::decode`], with what is wrong with the frame.
+    pub fn decode_shown(&mut self, unit: &[u8]) -> Result<Option<Shown>, String> {
+        let prepared = match self.state.prepare_sample(unit) {
             // Tables without a frame: nothing to show for it.
-            return Ok(None);
+            Ok(None) => return Ok(None),
+            Ok(Some(prepared)) => Ok(prepared),
+            Err(error) => Err(error.to_string()),
         };
+        let container = self.container;
         match &mut self.handoff {
-            Handoff::Inline => prepared
-                .decode(unit)
-                .map_err(|error| error.to_string())
-                .and_then(frame_of)
-                .map(Some),
+            Handoff::Inline => prepared.and_then(|mut decoder| decode(&mut decoder, unit, &container)).map(Some),
             Handoff::Threaded { workers, in_flight } => {
-                let data = unit.to_vec();
                 let (send, receive) = mpsc::channel();
-                workers.run(move |decoder| {
-                    *decoder = prepared;
-                    let _ = send.send(decoder.decode(&data).map_err(|error| error.to_string()));
-                });
+                match prepared {
+                    Ok(prepared) => {
+                        let data = unit.to_vec();
+                        workers.run(move |decoder| {
+                            *decoder = prepared;
+                            let _ = send.send(decode(decoder, &data, &container));
+                        });
+                    }
+                    // Comes out in its turn, like any other.
+                    Err(error) => {
+                        let _ = send.send(Err(error));
+                    }
+                }
                 in_flight.push_back(receive);
                 if in_flight.len() >= workers.count() {
                     self.take_oldest()
@@ -146,17 +158,47 @@ impl FrameDecoder for MjpegDecoder {
         }
     }
 
-    fn flush(&mut self) -> Vec<Result<Frame, String>> {
+    /// [`FrameDecoder::flush`], with what is wrong with each frame.
+    pub fn flush_shown(&mut self) -> Vec<Result<Shown, String>> {
         let mut frames = Vec::new();
         while matches!(&self.handoff, Handoff::Threaded { in_flight, .. } if !in_flight.is_empty()) {
-            match self.take_oldest() {
-                Ok(Some(frame)) => frames.push(Ok(frame)),
-                Ok(None) => break,
-                Err(error) => frames.push(Err(error)),
-            }
+            frames.extend(self.take_oldest().transpose());
         }
         frames
     }
+
+    /// Waits for the oldest frame handed out and takes its result.
+    fn take_oldest(&mut self) -> Result<Option<Shown>, String> {
+        let Handoff::Threaded { in_flight, .. } = &mut self.handoff else {
+            return Ok(None);
+        };
+        let Some(receive) = in_flight.pop_front() else {
+            return Ok(None);
+        };
+        match receive.recv() {
+            Ok(result) => result.map(Some),
+            // The worker was lost before it answered.
+            Err(_) => Err("MJPEG decoder thread ended without a result".to_string()),
+        }
+    }
+}
+
+impl FrameDecoder for MjpegDecoder {
+    fn decode(&mut self, unit: &[u8]) -> Result<Option<Frame>, String> {
+        Ok(self.decode_shown(unit)?.map(|(frame, _)| frame))
+    }
+
+    fn flush(&mut self) -> Vec<Result<Frame, String>> {
+        let frames = self.flush_shown();
+        frames.into_iter().map(|shown| shown.map(|(frame, _)| frame)).collect()
+    }
+}
+
+fn decode(decoder: &mut oc_mjpeg::Decoder, unit: &[u8], container: &Container) -> Result<Shown, String> {
+    let picture = decoder.decode_sample(unit, container).map_err(|error| error.to_string())?;
+    let mut picture = picture.ok_or("no MJPEG frame in the sample")?;
+    let damage = picture.damage.take().map(|error| error.to_string());
+    Ok((frame_of(picture)?, damage))
 }
 
 /// Moves the decoder's planes into the neutral frame.
@@ -314,6 +356,71 @@ mod tests {
         }
     }
 
+    /// The two fields of a frame, 16 by 16 each, as an AVI file has them.
+    fn fields() -> [Vec<u8>; 2] {
+        let first = fixture("data/avi1_field.jpg");
+        let polarity = first.windows(4).position(|name| name == b"AVI1").unwrap() + 4;
+        let mut second = first.clone();
+        assert_eq!(second[polarity], 1);
+        second[polarity] = 2;
+        [first, second]
+    }
+
+    #[test]
+    fn two_fields_are_one_frame() {
+        let sample = fields().concat();
+        for threads in [1, 3] {
+            let mut decoder = MjpegDecoder::new(threads);
+            let mut frames: Vec<_> = (0..5).filter_map(|_| decoder.decode(&sample).unwrap()).collect();
+            frames.extend(decoder.flush().into_iter().map(Result::unwrap));
+            assert_eq!(frames.len(), 5);
+            for frame in frames {
+                assert_eq!((frame.info.width, frame.info.height), (16, 32));
+                let (mut woven, field) = (Vec::new(), fixture("golden/avi1_field.yuv"));
+                frame.write_planar(&mut woven);
+                // Both are the same picture, so every line is there twice.
+                let doubled: Vec<u8> = field.chunks(16).flat_map(|line| [line, line].concat()).collect();
+                assert_eq!(woven, doubled);
+            }
+        }
+    }
+
+    #[test]
+    fn errors_come_in_their_turn_with_any_number_of_threads() {
+        let good = still();
+        let units: [&[u8]; 6] = [&good, b"\xFF\xD8\xFF\xDA\0\x02", &good, &good[..good.len() - 90], &good, b"none"];
+        let of = |threads, tolerant| {
+            let mut decoder = MjpegDecoder::new(threads);
+            if tolerant {
+                decoder.tolerate_damage();
+            }
+            let mut shown: Vec<_> = units.iter().filter_map(|unit| decoder.decode_shown(unit).transpose()).collect();
+            shown.extend(decoder.flush_shown());
+            shown
+                .into_iter()
+                .map(|shown| {
+                    shown.map(|(frame, damage)| {
+                        let mut planar = Vec::new();
+                        frame.write_planar(&mut planar);
+                        (planar, damage)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        for tolerant in [false, true] {
+            let single = of(1, tolerant);
+            assert_eq!(single.len(), units.len());
+            for threads in [2, 3, 8] {
+                assert!(of(threads, tolerant) == single, "{threads} threads");
+            }
+            assert!(single[0].is_ok() && single[1].is_err() && single[2] == single[0] && single[5].is_err());
+            match &single[3] {
+                Ok((_, damage)) => assert!(tolerant && damage.is_some()),
+                Err(error) => assert!(!tolerant && error == "truncated entropy-coded segment"),
+            }
+        }
+    }
+
     #[test]
     fn garbage_has_no_framing() {
         assert!(MJPEG.split(&[0xde, 0xad, 0xbe, 0xef], 0).is_none());
@@ -392,7 +499,9 @@ mod tests {
     fn registry_resolves_the_tags_to_mjpeg() {
         let found = crate::find_by_fourcc(fourcc(b"MJPG")).expect("MJPG resolves");
         assert_eq!(found.info().id, "mjpeg");
-        assert_eq!(crate::find_by_fourcc(fourcc(b"jpeg")).map(|codec| codec.info().id), Some("mjpeg"));
+        for tag in [b"jpeg", b"mjpa"] {
+            assert_eq!(crate::find_by_fourcc(fourcc(tag)).map(|codec| codec.info().id), Some("mjpeg"));
+        }
         assert_eq!(
             crate::for_avi_codec(oc_avi::Codec::Mjpeg).map(|codec| codec.info().id),
             Some("mjpeg")

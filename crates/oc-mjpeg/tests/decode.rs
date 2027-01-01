@@ -283,6 +283,7 @@ fn tables_a_frame_names_but_does_not_have_are_malformed() {
     assert_eq!(decode(&quant), Err(Error::Malformed("component uses a quantization table that is not defined")));
     // The Huffman table selectors in the scan header.
     let scan = data.windows(2).position(|pair| pair == [0xFF, 0xDA]).unwrap();
+    // (Numbers 0 and 1 have the typical tables without any DHT.)
     let mut dc = data.clone();
     dc[scan + 6] = 0x30;
     assert_eq!(decode(&dc), Err(Error::Malformed("scan uses a DC Huffman table that is not defined")));

@@ -170,16 +170,16 @@ fn main() -> ExitCode {
     abbreviated.extend_from_slice(&whole[frame_at..]);
     files.push(("abbreviated.jpg", abbreviated));
 
-    // The AVI1 segment, alone and with the flipped flag and the field
-    // sizes; the Adobe segment with the transform of YCbCr.
+    // The AVI1 segment of a whole frame, and of a field with its sizes; the
+    // Adobe segment with the transform of YCbCr.
     let mut spec = pattern(16, 16, &three, 11);
     spec.jfif = None;
     spec.avi1 = Some((0, None));
     files.push(("avi1.jpg", encode(&spec)));
     let mut spec = pattern(16, 16, &three, 12);
     spec.jfif = None;
-    spec.avi1 = Some((0x80, Some((256, 4))));
-    files.push(("avi1_flipped.jpg", encode(&spec)));
+    spec.avi1 = Some((1, Some((653, 653))));
+    files.push(("avi1_field.jpg", encode(&spec)));
     let mut spec = pattern(16, 16, &three, 13);
     spec.jfif = None;
     spec.adobe = Some(1);
