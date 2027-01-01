@@ -369,8 +369,7 @@ they are there; `ocaudio` puts silence where a packet is damaged, says so and en
 exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
-(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
-Ogg, AVI and MPEG-TS packet by packet.
+(`docs/details.md`). What is open is in Task 5.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
@@ -460,6 +459,42 @@ loop filter.
 Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
+
+## Task 5 — Later: not supported yet
+
+What was left out with Apple Lossless and the work on the containers. Each is an
+error by name today or a cost that is known. Take them up as features of their own.
+
+**Can be done as it is**
+
+* **The player.** ALAC sound in `oc-player`, for MP4, QuickTime and Matroska, once the
+  photos app is merged.
+* **Reading packet by packet.** `ocaudio` still loads MP3, Ogg, AVI and MPEG-TS files
+  whole. Ogg first needs a reader in `oc-vorbis` that gives packets one by one.
+* **Damage that still decodes.** ALAC has no checksum, so a changed packet can become
+  wrong sound without a message. Clusters of Matroska files often have a CRC-32, which
+  `ocaudio` could check while it reads, and then warn. MP4 has nothing of the kind.
+* **Matroska tracks packed with bzlib or lzo1x.** Both need a decompressor of our own, with
+  a limit on the output like `oc-inflate`. RFC 9559 advises against them, so old files
+  only.
+* **MP4 files that were cut off before their `moov`.** Nothing says where the samples
+  are. For H.264 and HEVC they could be found by their lengths and headers, with the
+  parameter sets from a good file of the same camera; for ALAC by trying packets with
+  a given cookie. This is repair, so a tool of its own and never a silent guess.
+
+**Needs material first**
+
+* **Encrypted files** (`cenc` and the like in MP4, `ContentEncryption` in Matroska). Only
+  with a key that the user gives, and never around a protection. Needs the text of ISO/IEC
+  23001-7 and test files with known keys.
+* **ALAC with program config or coupling elements before the last channel, and packets of
+  more than 4096 samples.** CoreAudio refuses them, no description says what they mean,
+  and no encoder is known to write them. Needs a real file or a description.
+* **`cmov` with a method other than zlib.** Needs a description and a file.
+
+**Needs a machine**
+
+* `tests/alac.ps1` with PowerShell, and the speed on a real x86_64 CPU.
 
 ## Definition of done for each item
 
