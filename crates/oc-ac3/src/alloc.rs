@@ -95,49 +95,50 @@ pub fn mask(
     let level = |band: usize| i32::from(power[band]);
     let mut excite = [0; BANDS];
     let (mut fast, mut slow) = params.leak;
+    // For low bands only. The specification has it for channels that start at band 0,
+    // and leaves it out for the last one of the low frequency channel. Enhanced coupling
+    // can start at band 13, where CoreAudio does the same for what ends and what starts.
+    let mut low = 0;
+    let compensate = |low: &mut i32, band: usize| {
+        if band + 1 < last {
+            *low = compensation(*low, level(band), level(band + 1), band);
+        }
+    };
     let mut begin = first;
     if first == 0 {
-        // The low frequency channel has only seven bands, and nothing after the last.
-        let is_lfe = last == 7;
-        let mut low = 0;
         for band in 0..2 {
-            low = compensation(low, level(band), level(band + 1), band);
+            compensate(&mut low, band);
             excite[band] = level(band) - fast_gain - low;
         }
         begin = 7;
         for band in 2..7 {
-            let is_last = is_lfe && band == 6;
-            if !is_last {
-                low = compensation(low, level(band), level(band + 1), band);
-            }
+            compensate(&mut low, band);
             fast = level(band) - fast_gain;
             slow = level(band) - model.slow_gain;
             excite[band] = fast - low;
-            if !is_last && level(band) <= level(band + 1) {
+            if band + 1 < last && level(band) <= level(band + 1) {
                 begin = band + 1;
                 break;
             }
         }
-        for band in begin..last.min(22) {
-            if !(is_lfe && band == 6) {
-                low = compensation(low, level(band), level(band + 1), band);
-            }
-            fast = (fast - model.fast_decay).max(level(band) - fast_gain);
-            slow = (slow - model.slow_decay).max(level(band) - model.slow_gain);
-            excite[band] = (fast - low).max(slow);
-        }
-        begin = 22;
     }
     for band in begin..last {
         fast = (fast - model.fast_decay).max(level(band) - fast_gain);
         slow = (slow - model.slow_decay).max(level(band) - model.slow_gain);
-        excite[band] = fast.max(slow);
+        if band < 22 {
+            compensate(&mut low, band);
+            excite[band] = (fast - low).max(slow);
+        } else {
+            excite[band] = fast.max(slow);
+        }
     }
     for band in first..last {
         let knee = (model.knee - level(band)).max(0) >> 2;
         mask[band] = (excite[band] + knee).max(i32::from(hearing[band])) as i16;
     }
-    let mut band = 0;
+    // Counted from the first band of the coupling channel, which CoreAudio does too.
+    // The pseudo code starts from 0, as only the other channels do.
+    let mut band = first;
     for &(skip, count, change) in &delta.segments[..delta.count] {
         band += usize::from(skip);
         for _ in 0..count {

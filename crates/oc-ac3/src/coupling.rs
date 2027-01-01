@@ -164,6 +164,9 @@ impl Coupling {
         // never joined (clause E.1.3.3.19).
         let first = if self.enhanced { begin.max(8) } else { begin } + 1;
         let structure = &mut self.structure[usize::from(self.enhanced)];
+        // The first one always starts a band, also for a later block that goes lower and
+        // has no structure of its own.
+        *structure &= !(1 << begin);
         if is_sent {
             for sub_band in first..end {
                 *structure = *structure & !(1 << sub_band) | bits.read(1) << sub_band;

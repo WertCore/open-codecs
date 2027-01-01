@@ -23,20 +23,24 @@ struct Job {
     lag: usize,
 }
 
-/// The state of a channel.
+/// The last samples of a channel.
+type Past = [f32; REACH];
+
+/// The state of a channel. The sound that covers a transient can be from what was
+/// put over an earlier one, so there is a history before and after each job.
 #[derive(Clone)]
 pub struct Cover {
-    /// What was decoded until now, as it was.
-    past: [f32; REACH],
-    /// The last ones, which can be for what comes in later frames.
+    /// The last two, which can be for what comes in later frames.
     jobs: [Job; 2],
+    /// What went into each of them, if it is not done yet, and what came out of both.
+    past: [Past; 3],
 }
 
 impl Default for Cover {
     fn default() -> Cover {
         Cover {
-            past: [0.0; REACH],
             jobs: [Job::default(); 2],
+            past: [[0.0; REACH]; 3],
         }
     }
 }
@@ -55,17 +59,21 @@ impl Cover {
             lag: noise + FADE_IN - length,
         };
         self.jobs = [self.jobs[1], job];
+        self.past = [self.past[1], self.past[2], self.past[2]];
     }
 
     pub fn apply(&mut self, pcm: &mut [f32; BLOCK]) {
-        let plain = *pcm;
-        for job in self.jobs.iter_mut().filter(|job| job.end > 0) {
+        for (job, past) in self.jobs.iter_mut().zip(&mut self.past) {
+            if job.end <= 0 {
+                continue;
+            }
+            let plain = *pcm;
             let from = job.start.clamp(0, BLOCK as i32) as usize;
             let to = job.end.clamp(0, BLOCK as i32) as usize;
             for (n, sample) in pcm.iter_mut().enumerate().take(to).skip(from) {
                 let source = match n.checked_sub(job.lag) {
                     Some(n) => plain[n],
-                    None => self.past[REACH + n - job.lag],
+                    None => past[REACH + n - job.lag],
                 };
                 let at = n as i32;
                 let weight = fade(at - job.start, FADE_IN).min(fade(job.end - 1 - at, FADE_OUT));
@@ -73,10 +81,15 @@ impl Cover {
             }
             job.start -= BLOCK as i32;
             job.end -= BLOCK as i32;
+            remember(past, &plain);
         }
-        self.past.copy_within(BLOCK.., 0);
-        self.past[REACH - BLOCK..].copy_from_slice(&plain);
+        remember(&mut self.past[2], pcm);
     }
+}
+
+fn remember(past: &mut Past, pcm: &[f32; BLOCK]) {
+    past.copy_within(BLOCK.., 0);
+    past[REACH - BLOCK..].copy_from_slice(pcm);
 }
 
 /// Half a Hanning window, and 1 after it.

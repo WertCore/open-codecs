@@ -112,8 +112,6 @@ fn start(data: &[u8]) -> Result<Start> {
             version,
             size: 2 * words as usize,
             rate,
-            // The versions 9 and 10 have half and a quarter of the rates. They are
-            // not in the specification, only in the field.
             sample_rate: full >> version.saturating_sub(8),
         });
     }
@@ -181,6 +179,11 @@ impl Header {
     /// Bits per second.
     pub fn bit_rate(&self) -> u32 {
         (8 * self.size as u64 * u64::from(self.sample_rate) / self.samples() as u64) as u32
+    }
+
+    /// The sample rate is half or a quarter of one that has tables of its own.
+    pub(crate) fn is_reduced(&self) -> bool {
+        self.sample_rate < RATES[self.rate]
     }
 
     pub(crate) fn has_center(mode: u8) -> bool {

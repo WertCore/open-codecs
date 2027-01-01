@@ -222,6 +222,8 @@ pub struct Frame {
     rematrix: [bool; 4],
     noise: Noise,
     with_noise: bool,
+    /// How often the sample rate is halved for the bit allocation.
+    halvings: u32,
 }
 
 impl Frame {
@@ -242,11 +244,32 @@ impl Frame {
             rematrix: [false; 4],
             noise: Noise::new(),
             with_noise: true,
+            halvings: 0,
         }
     }
 
-    /// Reads all of a frame. What was there before is lost in any case.
+    /// Reads all of a frame, which does not depend on any other one.
+    ///
+    /// The specification says nothing of what a reduced sample rate does to the bit
+    /// allocation. For the versions 9 and 10 of AC-3 it is what FFmpeg makes of streams
+    /// written to find out. No decoder is known for the one of E-AC-3, so that takes
+    /// whichever of the same and of no change gives a valid frame.
     pub fn read(&mut self, data: &[u8], with_noise: bool) -> Result<()> {
+        let header = Header::parse(data)?;
+        let is_open = header.enhanced && header.is_reduced();
+        self.halvings = match is_open {
+            true => self.halvings.min(1),
+            false => u32::from(header.version.saturating_sub(8)) * u32::from(!header.enhanced),
+        };
+        let result = self.read_all(data, with_noise);
+        if result.is_err() && is_open {
+            self.halvings ^= 1;
+            return self.read_all(data, with_noise).or(result);
+        }
+        result
+    }
+
+    fn read_all(&mut self, data: &[u8], with_noise: bool) -> Result<()> {
         let mut bits = Bits::new(data);
         self.header = Header::read(&mut bits)?;
         self.with_noise = with_noise;
@@ -256,7 +279,9 @@ impl Frame {
         for channel in self.channels.iter_mut() {
             (channel.start, channel.end) = (0, 0);
             channel.is_hybrid = false;
+            channel.params = Params::default();
         }
+        self.fine = [0; 7];
         if self.header.enhanced {
             self.read_plan(&mut bits)?;
         } else {
@@ -559,7 +584,9 @@ impl Frame {
             self.set_model(Model::new(2, 1, 1, 2, 7));
         } else if bits.flag() {
             let mut read = |count| bits.read(count);
-            let model = Model::new(read(2), read(2), read(2), read(2), read(3));
+            let mut model = Model::new(read(2), read(2), read(2), read(2), read(3));
+            model.slow_decay >>= self.halvings;
+            model.fast_decay >>= self.halvings;
             self.set_model(model);
         } else if is_first {
             return Err(Error::Malformed("the first block has no bit allocation"));
@@ -582,6 +609,7 @@ impl Frame {
             return Err(Error::Malformed("the first block has no SNR offsets"));
         }
         if enhanced {
+            // Without new ones the default comes back in each block (clause E.1.2.4).
             let is_sent = self.plan.has_fast_gain && bits.flag();
             for channel in self.in_use() {
                 let gain = if is_sent { bits.read(3) } else { 4 };
@@ -655,11 +683,18 @@ impl Frame {
     fn allocate(&mut self, is_first: bool) {
         // Without any offset there are no mantissas at all (clause 6.2.2.1).
         let is_silent = self.coarse == 0 && self.in_use().all(|channel| self.fine[channel] == 0);
-        let hearing = &HEARING[self.header.rate];
+        let halvings = self.halvings;
+        let mut hearing = HEARING[self.header.rate];
+        if halvings > 0 {
+            // A band has the frequencies of half its number, more or less.
+            for (band, threshold) in hearing.iter_mut().enumerate() {
+                *threshold = HEARING[self.header.rate][band >> halvings];
+            }
+        }
         for channel in self.in_use() {
             // The first block has the mantissas of the hybrid transform for all.
             if is_first || !self.channels[channel].is_hybrid {
-                self.channels[channel].allocate(&self.model, hearing, is_silent);
+                self.channels[channel].allocate(&self.model, &hearing, is_silent);
             }
         }
     }
