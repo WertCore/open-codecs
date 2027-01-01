@@ -180,14 +180,11 @@ impl Writer {
         }
         if self.parts >= MOST_PARTS {
             let last = part_path(&self.first, MOST_PARTS);
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "the format changes too often for more than {MOST_PARTS} files; \
-                     those up to {} have the sound before that",
-                    last.display()
-                ),
-            ));
+            return Err(io::Error::other(format!(
+                "the format changes too often for more than {MOST_PARTS} files; \
+                 those up to {} have the sound before that",
+                last.display()
+            )));
         }
         let created = File::options().write(true).create_new(true).open(&self.path);
         created.map_err(|error| match error.kind() {
