@@ -392,4 +392,20 @@ mod tests {
         assert_eq!(parsed.length_size_minus_one, 3);
         assert_eq!(parsed.arrays.len(), 3);
     }
+
+    #[test]
+    fn samples_to_start_at_are_told() {
+        let samples = vec![vec![0u8; 5]; 4];
+        let write = |sync: &[bool]| {
+            let hvcc = HvcC { configuration_version: 1, length_size_minus_one: 3, ..HvcC::default() };
+            write_hvc1_mp4_with_sync(&hvcc, 64, 64, 90000, &[3000; 4], &samples, &[0, 3000, -3000, 0], sync)
+        };
+        let stss = |file: &[u8]| {
+            let movie = crate::parse(file).unwrap();
+            movie.tracks[0].stss.clone()
+        };
+        assert_eq!(stss(&write(&[true, false, true, false])), [1, 3]);
+        // All of them, which is what a missing box means.
+        assert!(stss(&write(&[true; 4])).is_empty());
+    }
 }
