@@ -280,10 +280,6 @@ impl SegmentMap {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.ids.len()
-    }
-
     pub fn get(&self, at: usize) -> u8 {
         self.ids[at].load(Relaxed)
     }

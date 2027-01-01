@@ -190,9 +190,6 @@ impl DecoderState {
             rows: height.div_ceil(16),
         };
         let count = size.cols * size.rows;
-        if self.segments.len() != count {
-            self.segments = Arc::new(SegmentMap::zero(count));
-        }
         let first = part1_off..part1_off + part0_size;
         let mut dec0 = BoolDecoder::new(&data[first.clone()]);
         let header = parse_compressed_header(
@@ -210,15 +207,17 @@ impl DecoderState {
         let tokens = token_partitions(first.end, &header.partition_sizes, data.len())?;
 
         let hs = self.hs.clone();
+        // RFC 6386 does not say how long a map lasts. As with libvpx, it does
+        // until the next key frame, also over frames without segments.
+        if key {
+            self.segments = Arc::new(SegmentMap::zero(count));
+        }
         let segments = if !hs.segment.enabled {
             Segments::None
         } else if hs.segment.update_map {
             self.segments = Arc::new(SegmentMap::new(count));
             Segments::Update(SegmentWriter(Arc::clone(&self.segments)))
         } else {
-            if key {
-                self.segments = Arc::new(SegmentMap::zero(count));
-            }
             Segments::Keep(Arc::clone(&self.segments))
         };
         let (frame, writer) = SharedFrame::new(size, &self.pool);
@@ -255,8 +254,10 @@ impl DecoderState {
         Ok((picture, show))
     }
 
-    /// Section 9.7: first the copies between the references, altref before
-    /// golden, then what the new frame replaces.
+    /// Section 9.7: first the copies between the references, then what the new
+    /// frame replaces. Which copy comes first is not said there; with libvpx
+    /// it is that to altref, so that golden keeps its frame if both are to be
+    /// copied from each other.
     fn update_references(&mut self, frame: &Arc<SharedFrame>) {
         const LAST: usize = REF_LAST - 1;
         const GOLDEN: usize = REF_GOLDEN - 1;
@@ -345,13 +346,13 @@ mod tests {
     #[test]
     fn interframe_after_damaged_keyframe_reports_missing_reference() {
         let mut damaged = kf64();
-        // Non-zero reserved colour_space/clamping bits in the first
-        // partition fail the compressed header after the dimension check.
-        damaged[10] |= 0xC0;
+        // The reserved colour space in the first partition fails the
+        // compressed header after the dimension check.
+        damaged[10] |= 0x80;
         let mut state = DecoderState::new();
         assert_eq!(
             state.decode_packet(&damaged).unwrap_err(),
-            Error::Unsupported("reserved colour_space/clamping bits")
+            Error::Unsupported("reserved colour space 1")
         );
         assert_eq!(
             state.decode_packet(&interframe()).unwrap_err(),
