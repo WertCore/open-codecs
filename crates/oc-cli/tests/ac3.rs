@@ -82,6 +82,10 @@ fn wave(data: &[u8]) -> Vec<u8> {
 }
 
 fn matroska(codec_id: &str, stream: &[u8]) -> Vec<u8> {
+    matroska_of(codec_id, &units(stream))
+}
+
+fn matroska_of(codec_id: &str, packets: &[&[u8]]) -> Vec<u8> {
     let track = MuxTrack {
         number: 1,
         kind: oc_mkv::TrackKind::Audio,
@@ -100,7 +104,7 @@ fn matroska(codec_id: &str, stream: &[u8]) -> Vec<u8> {
         data,
         keyframe: true,
     };
-    mux(&[track], &units(stream).into_iter().map(sample).collect::<Vec<_>>())
+    mux(&[track], &packets.iter().copied().map(sample).collect::<Vec<_>>())
 }
 
 #[test]
@@ -206,4 +210,23 @@ fn a_probe_says_what_a_file_is() {
     assert_eq!((unit.speakers.len(), unit.dependent, unit.others), (8, 1, 0));
     assert!(probe(wave(&[1; 9000])).is_none());
     assert!(probe(b"something else".repeat(100)).is_none());
+}
+
+#[test]
+fn the_silence_of_damage_is_as_long_as_a_unit() {
+    // A packet with a second of frames, and then many that are damaged.
+    let long = ONE_BLOCK.repeat(15);
+    let bad = [0x0b; 100];
+    let mut packets = vec![&long[..]];
+    packets.extend([&bad[..]; 90]);
+    let track = open(&matroska_of("A_EAC3", &packets), Options::default()).unwrap();
+    let played = write("long", track).unwrap().played;
+    assert_eq!((played.good, played.damaged), (1, 90), "{played:?}");
+    assert!(played.frames <= 180 * 256 + 90 * 1536, "{}", played.frames);
+    // Frames of 8 bytes that say they have sound.
+    let tiny = [0x0b, 0x77, 0, 3, 0x3f, 0x80, 0, 0].repeat(50_000);
+    assert!(decode("tiny", &matroska_of("A_EAC3", &[&tiny[..]])).is_err());
+    let too_long = COUPLING.repeat(20);
+    let error = decode("too_long", &matroska_of("A_AC3", &[&too_long[..]]));
+    assert!(error.err().unwrap().contains("more than a second"));
 }

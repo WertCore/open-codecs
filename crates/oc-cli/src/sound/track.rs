@@ -281,7 +281,7 @@ impl Track {
             Codec::Alac(config) => config.frame_length,
             Codec::Vorbis { longest, .. } => *longest,
             Codec::Dts(_) => Dts::LONGEST,
-            Codec::Ac3(_) => Ac3::LONGEST,
+            Codec::Ac3(_) => Ac3::PACKET,
             _ => AAC_FRAME,
         };
         let room = match self.packets.totals() {
@@ -385,7 +385,7 @@ impl Track {
             }
             Codec::Ac3(ac3) => {
                 ac3.start();
-                let length = ac3.info.unit.samples as u32;
+                let length = ac3.length();
                 let decode = |packet: &[u8], out: &mut Vec<f32>| ac3.decode(packet, out);
                 play(packets, &mut span, channels, length, decode, |silent, s| {
                     writer.silence(silent, s.len())?;

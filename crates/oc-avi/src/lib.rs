@@ -1934,6 +1934,23 @@ mod tests {
         );
     }
 
+    /// Counts the bytes that are read.
+    struct Counted<'a>(std::io::Cursor<&'a Vec<u8>>, usize);
+
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.0.read(out)?;
+            self.1 += read;
+            Ok(read)
+        }
+    }
+
+    impl std::io::Seek for Counted<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
     #[test]
     fn finds_sound_without_the_file_in_memory() {
         use std::io::Cursor;
@@ -1967,6 +1984,20 @@ mod tests {
         file.pop();
         let sound = find_sound(&mut Cursor::new(&file)).unwrap().unwrap();
         assert_eq!((text(&sound, &file).as_str(), sound.cut), ("abcdefgh", true));
+        // Headers have to end with the list around them, and are read once.
+        let silent = list(b"hdrl", &[chunk(b"avih", &[0; 56]), vec![0; 832]].concat());
+        let small = list(b"rec ", &[silent.clone(), vec![0; 4]].concat());
+        let mut many = riff(&list(b"movi", &small.repeat(500)));
+        let mut counted = Counted(Cursor::new(&many), 0);
+        // That of a file without sound.
+        assert!(find_sound(&mut counted).unwrap().is_none());
+        assert!(counted.1 < many.len() / 10, "{}", counted.1);
+        // The first one now reaches over those that follow.
+        let size = 12 + 12 + 12 + 4;
+        assert_eq!(many[size - 4..][..8], *b"LIST\x84\x03\0\0");
+        many[size..][..4].copy_from_slice(&100_000u32.to_le_bytes());
+        let mut counted = Counted(Cursor::new(&many), 0);
+        assert!(find_sound(&mut counted).is_err() && counted.1 < 1000);
         // No damage to the sizes makes it panic or read for ever.
         for at in 0..file.len() {
             let mut damaged = file.clone();

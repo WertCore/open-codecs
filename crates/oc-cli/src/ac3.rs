@@ -115,8 +115,16 @@ pub struct Ac3 {
 }
 
 impl Ac3 {
-    /// The most samples per channel of a unit.
+    /// The most samples per channel of a unit, and of a packet of MP4.
     pub const LONGEST: u32 = 1536;
+    /// The most of a packet with several. Much sound can be in few bytes, and all of a
+    /// packet is in memory at once.
+    pub const PACKET: u32 = 32 * Ac3::LONGEST;
+
+    /// The samples per channel of a packet that does not decode.
+    pub fn length(&self) -> u32 {
+        Ac3::LONGEST.min(self.info.unit.samples as u32)
+    }
 
     pub fn new(unit: Description, options: Options) -> Ac3 {
         let speakers = match options.downmix {
@@ -168,6 +176,9 @@ impl Ac3 {
     /// Decodes an access unit, or several.
     pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<usize, String> {
         if let Ok(new) = Description::of(unit) {
+            if new.samples > Ac3::PACKET as usize {
+                return Err("a packet with more than a second of sound".into());
+            }
             let wanted = self.info.unit.header.sample_rate;
             if new.header.sample_rate != wanted {
                 self.decoder.reset();

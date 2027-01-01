@@ -170,6 +170,9 @@ impl Description {
             if is_ours {
                 bytes += header.size;
                 if units == 1 {
+                    if headers.len() == MAX_SUBSTREAMS {
+                        return Err(Error::Malformed("too many substreams"));
+                    }
                     headers.push(header);
                 }
             }

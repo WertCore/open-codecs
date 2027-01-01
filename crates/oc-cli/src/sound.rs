@@ -117,7 +117,8 @@ fn play<T: Copy + Default>(
                 if played.damaged > MAX_DAMAGED + played.good {
                     break;
                 }
-                let frames = frames.unwrap_or(length).min(length);
+                let frames = u64::from(frames.unwrap_or(length).min(length));
+                let frames = frames.min(span.skip.saturating_add(span.left));
                 samples.clear();
                 samples.resize(frames as usize * channels, T::default());
             }

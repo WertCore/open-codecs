@@ -119,6 +119,9 @@ fn start(data: &[u8]) -> Result<Start> {
         return Err(Error::Unsupported("a version of AC-3 above 16"));
     }
     let size = 2 * (usize::from(data[2] & 7) << 8 | usize::from(data[3])) + 2;
+    if size <= PREFIX {
+        return Err(Error::Malformed("a frame too small for its header"));
+    }
     let (rate, half) = match code {
         // In V1.2.1 of the specification, reserved in later ones.
         3 => (usize::from(data[4] >> 4 & 3), 1),
@@ -154,7 +157,8 @@ pub fn starts_unit(data: &[u8]) -> bool {
 impl Header {
     /// Reads the header of a frame, of which at most the first 300 bytes matter.
     pub fn parse(data: &[u8]) -> Result<Header> {
-        let mut bits = Bits::new(data);
+        let size = start(data)?.size;
+        let mut bits = Bits::new(&data[..size.min(data.len())]);
         let header = Header::read(&mut bits)?;
         if bits.is_past_end() {
             return Err(Error::Malformed("the frame ends in its header"));

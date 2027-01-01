@@ -21,6 +21,9 @@ pub struct Sound {
 /// The largest list of headers that is read.
 const MAX_HEADERS: u64 = 16 << 20;
 
+/// The most chunks of sound: each has a place in memory, whatever its size.
+const MAX_PLACES: usize = 1 << 24;
+
 /// Finds the sound of a file, or nothing if it is not AVI or has none.
 pub fn find_sound(source: &mut (impl Read + Seek)) -> Result<Option<Sound>> {
     let failed = |error: io::Error| Error::Io(error.to_string());
@@ -30,6 +33,7 @@ pub fn find_sound(source: &mut (impl Read + Seek)) -> Result<Option<Sound>> {
         length,
         number: None,
         sound: None,
+        has_headers: false,
         cut: false,
     };
     let mut at = 0;
@@ -52,6 +56,8 @@ struct Walk<'a, R> {
     /// The stream of the sound.
     number: Option<u32>,
     sound: Option<Sound>,
+    /// A file has one list of headers.
+    has_headers: bool,
     cut: bool,
 }
 
@@ -87,7 +93,13 @@ impl<R: Read + Seek> Walk<'_, R> {
             at = body + size + (size & 1);
             if id == CHUNK_LIST && depth < MAX_LIST_DEPTH {
                 match self.four(body, stop)? {
-                    Some(FORM_HDRL) if self.sound.is_none() => self.headers(body, size)?,
+                    Some(FORM_HDRL) if !self.has_headers => {
+                        self.has_headers = true;
+                        if size > stop - body {
+                            return Err(Error::Truncated("hdrl list"));
+                        }
+                        self.headers(body, size)?;
+                    }
                     Some(FORM_MOVI | FORM_REC) => self.list(body + 4, stop, depth + 1)?,
                     _ => {}
                 }
@@ -97,6 +109,9 @@ impl<R: Read + Seek> Walk<'_, R> {
                     continue;
                 };
                 if number == wanted && stop > body {
+                    if sound.places.len() == MAX_PLACES {
+                        return Err(Error::Unsupported("more than 2^24 chunks of sound"));
+                    }
                     sound.places.push((body, (stop - body) as u32));
                 }
             }
@@ -106,8 +121,8 @@ impl<R: Read + Seek> Walk<'_, R> {
 
     /// The list of headers, by way of the parser for files in memory.
     fn headers(&mut self, body: u64, size: u64) -> Result<()> {
-        if size > MAX_HEADERS || body + size > self.length {
-            return Err(Error::Truncated("hdrl list"));
+        if size > MAX_HEADERS {
+            return Err(Error::Unsupported("more than 16 MB of headers"));
         }
         let mut data = Vec::new();
         let read = self.source.seek(SeekFrom::Start(body - 8));

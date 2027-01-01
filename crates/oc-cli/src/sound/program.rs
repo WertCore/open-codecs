@@ -9,6 +9,9 @@ const PACK: u8 = 0xBA;
 const PRIVATE: u8 = 0xBD;
 const END: u8 = 0xB9;
 
+/// The most packets of sound: each has a place in memory, whatever its size.
+const MAX_PLACES: usize = 1 << 24;
+
 /// The first sound that is AC-3 or DTS, in parts.
 pub struct Sound {
     pub form: Form,
@@ -87,6 +90,10 @@ pub fn find_sound(source: &mut Box<dyn Source>) -> io::Result<Option<Sound>> {
             damaged: false,
         }));
         if *first == number {
+            if sound.places.len() == MAX_PLACES {
+                damaged = true;
+                break;
+            }
             let payload = payload as u64 + 4;
             sound.places.push((from + payload, (size - payload) as u32));
         }
