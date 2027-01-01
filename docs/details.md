@@ -198,6 +198,37 @@ Rosetta.
   segment map. All errors show in the headers, which are read in order, so
   they are the same with any number of threads.
 
+### Rules that VP8 streams seldom need
+
+These are in RFC 6386:
+
+* A key frame may say that its samples need no clamping (9.2). They are clamped
+  anyway, which then changes nothing. Colour space 1 is reserved and rejected.
+* A segment changes the quantiser index of the frame to another index, which is
+  kept in 0 to 127 (9.6, 14.1). The deltas for the six factors come after that,
+  and their results are kept in the range, too.
+* A loop filter delta that is not updated stays as it is (9.4).
+* Dequantised coefficients and the results of each transform pass are stored in
+  16 bits (14.1, 14.3, 14.4), sums within a pass are not.
+
+The RFC does not settle these. We do what libvpx does, as the decoder of the
+format's owner, going by what it makes of small streams written for the purpose:
+
+* If golden and altref are both copied in a frame, altref is first. So if each is
+  to be copied from the other, golden keeps its frame.
+* The segment map stays until the next key frame, also over interframes without
+  segments. A key frame that does not update it sets it to zero.
+* The context for the first token of a block counts the blocks above and to the
+  left that have any token. The RFC asks for a coefficient that is not zero, and
+  takes it that every block with tokens has one.
+
+Of 4,000 random streams libvpx 1.17 decodes 26 differently,
+all in ways that we do not follow. In 19 (version 3, where chroma has whole-sample
+vectors) a macroblock is predicted from 18 or 19 luma samples before the frame, and
+libvpx gives chroma samples that are not in the reference picture, mostly 0. In the
+other 7 something in a transform leaves 16 bits: on this processor libvpx also
+adds up within a pass in 16 bits, and we follow the RFC.
+
 ## Layout
 
 ```
@@ -638,9 +669,12 @@ partitions, golden-refresh-heavy) plus a hand-built `vp08` MP4 from
 requires zero differing samples against FFmpeg's VP8 decode; `tests\mkv.ps1`
 adds the Matroska `V_VP8` container path.
 
-`cargo test -p oc-vp8` also decodes 300 streams of random frames, which reach what
-encoders do not use, with and without vector instructions and with several
-threads, and compares them with a sum from the decoder before those.
+`cargo test -p oc-vp8` also decodes random streams, which reach what encoders do
+not use, with and without vector instructions and with several threads, and
+compares 280 of them, and a small stream for each rule below, with sums of what
+libvpx gives. `crates/oc-cli/tests/vp8_vectors.rs` decodes the test vectors of the
+WebM project, which have to be downloaded: all 61 files, 1,572 frames, have the
+right MD5 sums with 1, 2 and 8 threads.
 
 `tests\avc.ps1` encodes 40 H.264 clips with libx264 and requires zero
 differing samples against FFmpeg, plus named rejections of the
