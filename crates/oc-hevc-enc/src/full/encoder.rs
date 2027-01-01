@@ -351,41 +351,63 @@ struct Inner<T> {
     looks: HashMap<usize, Arc<Look<T>>>,
     rate: Rate,
     statistics: Vec<Statistic>,
+    /// What pictures cost to predict from the one before, on the mean of the last.
+    usual: f64,
     /// Coded pictures, and the one that the buffer was described at last.
     coded: usize,
     described: usize,
 }
 
+// EXPERIMENT
 fn tools(preset: Preset) -> Tools {
+    let mut t = tools_of(preset);
+    for kv in std::env::var("T").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap();
+        let n: usize = v.parse().unwrap();
+        match k {
+            "refs" => t.refs = n, "halves" => t.halves = n > 0, "asym" => t.asymmetric = n > 0, "quarters" => t.quarters = n > 0,
+            "si" => t.split_intra = n > 0, "sp" => t.split_inter = n > 0, "mt" => t.merge_tries = n,
+            "it" => t.intra_tries = [n, n, n, n.min(2), 1], "all" => t.all_modes = n > 0, "cm" => t.chroma_modes = n > 0,
+            "both" => t.both = n > 0, "br" => t.both_rounds = n, "reach" => t.reach = n as i32, "fine" => t.fine = n,
+            "quick" => t.quick = n > 0, "opt" => t.optimise = n > 0, "es" => t.early_skip = n > 0, "ss" => t.stop_at_skip = n > 0,
+            "merges" => t.merges = n, "small" => t.small = n as u64, "still" => t.still = n as u64, "ib" => t.intra_between = n > 0,
+            "g" => t.guided = if n == 99 { None } else { Some([n as u8 / 10, n as u8 % 10]) },
+            _ => panic!("{k}"),
+        }
+    }
+    t
+}
+fn tools_of(preset: Preset) -> Tools {
     let level = preset as usize;
     let at = |least: Preset| preset >= least;
     Tools {
-        refs: [1, 1, 2, 2, 3, 4][level],
+        refs: [1, 1, 1, 1, 2, 3][level],
         halves: at(Preset::Medium),
-        asymmetric: at(Preset::Slow),
+        asymmetric: at(Preset::Medium),
         quarters: at(Preset::Fast),
-        split_intra: at(Preset::Medium),
-        split_inter: at(Preset::Medium),
-        merge_tries: [1, 1, 2, 2, 3, 5][level],
-        intra_tries: [
-            [1, 1, 1, 1, 1],
-            [1, 1, 1, 1, 1],
-            [2, 2, 2, 1, 1],
-            [3, 3, 3, 2, 1],
-            [5, 5, 3, 3, 1],
-            [8, 8, 5, 5, 2],
-        ][level],
-        all_modes: at(Preset::Slow),
-        chroma_modes: at(Preset::Medium),
+        split_intra: at(Preset::Slow),
+        split_inter: at(Preset::Fast),
+        merge_tries: [1, 1, 1, 1, 2, 3][level],
+        intra_tries: [[1; 5], [1; 5], [1; 5], [1; 5], [2, 2, 2, 2, 1], [4, 4, 3, 3, 1]][level],
+        all_modes: at(Preset::Slowest),
+        chroma_modes: at(Preset::Slowest),
         intra_between: true,
         both: true,
-        both_rounds: [0, 0, 1, 1, 2, 4][level],
-        reach: [8, 16, 16, 32, 64, 64][level],
-        fine: [0, 0, 1, 1, 2, 3][level],
+        both_rounds: [0, 0, 0, 1, 2, 2][level],
+        reach: 32,
+        fine: if at(Preset::Slowest) { 2 } else { 0 },
         quick: !at(Preset::Fast),
-        still: std::env::var("STILL").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+        guided: match preset {
+            Preset::Fast | Preset::Medium => Some([0, 0]),
+            Preset::Slow => Some([1, 1]),
+            _ => None,
+        },
+        still: 64,
+        small: if at(Preset::Faster) { 0 } else { 8 },
+        merges: if at(Preset::Faster) { 5 } else { 2 },
+        around: at(Preset::Faster),
         optimise: at(Preset::Faster),
-        early_skip: !at(Preset::Medium),
+        early_skip: false,
         stop_at_skip: !at(Preset::Slowest),
     }
 }
@@ -421,7 +443,7 @@ impl<T: Pixel> Inner<T> {
             depth_intra: if stress.is_some() { pick(7, 4) as u8 } else { 2 }.min(ctb - 2),
             depth_inter: if stress.is_some() { pick(9, 4) as u8 } else { 1 + tools.asymmetric as u8 }.min(ctb - 2),
             asymmetric: stress.map_or(tools.asymmetric, |_| flag(11)),
-            transform_skip: stress.map_or(false, |_| flag(12)),
+            transform_skip: stress.map_or(config.preset >= Preset::Fast && !config.lossless, |_| flag(12)),
             hide_signs: stress.map_or(!config.lossless, |_| flag(13)),
             bypass: stress.map_or(config.lossless, |_| flag(14)),
             refs: [1; 2],
@@ -487,7 +509,7 @@ impl<T: Pixel> Inner<T> {
             init_type: 0,
         };
         let config = EncoderConfig { group, ..config.clone() };
-        Inner { config, tools, stream, process, waiting: VecDeque::new(), taken: 0, key: 0, last: 0, known: Vec::new(), moves: HashMap::new(), looks: HashMap::new(), rate, statistics: Vec::new(), coded: 0, described: 0 }
+        Inner { config, tools, stream, process, waiting: VecDeque::new(), taken: 0, key: 0, last: 0, known: Vec::new(), moves: HashMap::new(), looks: HashMap::new(), rate, statistics: Vec::new(), usual: 0.0, coded: 0, described: 0 }
     }
 
     fn push(&mut self, yuv: &[T]) -> Vec<Packet> {
@@ -559,7 +581,9 @@ impl<T: Pixel> Inner<T> {
     /// on, or none if a keyframe is next.
     fn next_size(&self, at: usize, key: usize) -> Option<usize> {
         let interval = self.config.keyframe_interval.max(1);
-        let is_key = |w: &Waiting<T>| w.index == 0 || w.index - key >= interval || (w.cut && w.index > key);
+        // Not too close to the last one, as with flashes.
+        let least = (interval / 10).clamp(1, 24);
+        let is_key = |w: &Waiting<T>| w.index == 0 || w.index - key >= interval || (w.cut && w.index >= key + least);
         if is_key(&self.waiting[at]) {
             return None;
         }
@@ -572,20 +596,20 @@ impl<T: Pixel> Inner<T> {
 
     /// Whether the last picture that waits has little to do with the one before.
     fn is_cut(&mut self, index: usize) -> bool {
-        if self.waiting.len() < 2 {
-            return false;
-        }
         let moves = self.moves(index, index - 1);
-        let here = &self.waiting[self.waiting.len() - 1].look;
-        let before = &self.waiting[self.waiting.len() - 2].look;
+        let (here, before) = (&self.looks[&index], &self.looks[&(index - 1)]);
         let intra: u64 = here.intra.iter().map(|&c| c as u64).sum();
-        if moves.total() * 10 < intra * 7 {
-            return false;
+        let mut cost = moves.total();
+        if cost * 10 >= intra * 6 {
+            // A fade is none.
+            let weight = (here.spread[0] / before.spread[0].max(0.25)).clamp(0.0, 4.0);
+            let offset = here.mean[0] - weight * before.mean[0];
+            cost = cost.min(here.weighted(before, &moves, weight, offset, self.stream.depth));
         }
-        // A fade is none.
-        let weight = (here.spread[0] / before.spread[0].max(0.25)).clamp(0.0, 4.0);
-        let offset = here.mean[0] - weight * before.mean[0];
-        here.weighted(before, &moves, weight, offset, self.stream.depth) * 10 >= intra * 7
+        // Neither is what differs as much from one picture to the next all the time.
+        let usual = std::mem::replace(&mut self.usual, cost as f64);
+        self.usual = usual.min(4.0 * cost as f64) * 0.6 + cost as f64 * 0.4;
+        cost * 10 >= intra * 6 && cost as f64 > 2.0 * usual
     }
 
     /// Where the blocks of a picture that waits are from in another one.
@@ -1024,7 +1048,7 @@ impl<T: Pixel> Inner<T> {
     fn offsets(&self, index: usize, class: usize, from: &[usize], used: Option<&Vec<f32>>) -> (Vec<f32>, f64) {
         // By experiment: what coding pictures better is worth that others are
         // predicted from, besides what is known from `used`.
-        const LAYERS: [f32; 5] = [0.0, 2.0, 2.0, 3.0, 3.0];
+        const LAYERS: [f32; 5] = [0.0, 2.0, 3.0, 3.0, 3.0];
         let (tree, adaptive) = (self.config.tree * 1.5, self.config.adaptive * 0.3);
         let look = &self.looks[&index];
         let mean = look.energy.iter().sum::<f32>() / look.energy.len() as f32;

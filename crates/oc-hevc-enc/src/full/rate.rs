@@ -163,7 +163,8 @@ impl Rate {
         let step = match self.groups {
             0 => 60.0,
             1 | 2 => 6.0,
-            _ => 3.0,
+            // More the farther it is off, up to a second.
+            _ => 3.0 + 4.0 * (4.0 * owed.abs() / (self.target.max(1.0) * self.patience)).min(1.0),
         };
         let base = base.clamp(self.last - step, self.last + step);
         let base = self.fits(group, later, base).clamp(-12.0, 51.0);

@@ -112,13 +112,17 @@ impl<'a, T: Pixel> Worker<'a, T> {
         let base = plane.at(at.x as isize, at.y as isize) as isize;
         let extra = 2 + index.min(1) as u32 * 2;
         let price = |mv: Mv| worth.rough((rate(mv, known).0 + extra) * BIT);
+        let quick = self.planning || f.tools.fine == 0;
         let whole = |mv: Mv, limit: u32| {
             let price = price(mv);
             if price >= limit {
                 return u32::MAX;
             }
             let from = (base + (mv[1] >> 2) as isize * plane.stride as isize + (mv[0] >> 2) as isize) as usize;
-            sad(source, stride, &plane.data[from..], plane.stride, at.w, at.h, limit - price).saturating_add(price)
+            // Every second row of large blocks tells enough.
+            let skip = if at.h >= 32 && quick { 2 } else { 1 };
+            let sum = sad(source, stride * skip, &plane.data[from..], plane.stride * skip, at.w, at.h / skip, (limit - price) / skip as u32);
+            (sum * skip as u32).saturating_add(price)
         };
         let round = |mv: Mv| at.clamp(f, mv.map(|v| v.saturating_add(1) & !3));
         let mut best = (round(known[0]), u32::MAX);
@@ -150,25 +154,35 @@ impl<'a, T: Pixel> Worker<'a, T> {
         const SQUARE: [[i32; 2]; 8] = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]];
         const HEXAGON: [[i32; 2]; 6] = [[2, 0], [-2, 0], [1, 2], [-1, 2], [1, -2], [-1, -2]];
         let samples = (at.w * at.h) as u32 * (1 << (f.depth - 8));
-        // Far away only if what is near is not good.
-        if best.1 > samples * 2 {
-            let mut reach = f.tools.reach;
-            while reach >= 4 {
-                step(&mut best, &SQUARE, reach * 4);
-                reach /= 2;
+        if quick {
+            // Downhill from there. Larger blocks, neighbours and the look ahead
+            // give good places to start from.
+            for _ in 0..8 {
+                if !step(&mut best, &CROSS, 4) {
+                    break;
+                }
             }
-        }
-        for _ in 0..16 {
-            if !step(&mut best, &HEXAGON, 4) {
-                break;
+        } else {
+            // Far away only if what is near is not good.
+            if best.1 > samples * 2 {
+                let mut reach = f.tools.reach;
+                while reach >= 4 {
+                    step(&mut best, &SQUARE, reach * 4);
+                    reach /= 2;
+                }
             }
+            for _ in 0..16 {
+                if !step(&mut best, &HEXAGON, 4) {
+                    break;
+                }
+            }
+            step(&mut best, if f.tools.fine > 1 { &SQUARE } else { &CROSS }, 4);
         }
-        step(&mut best, if f.tools.fine > 1 { &SQUARE } else { &CROSS }, 4);
 
         // Between samples.
         let motion = |mv: Mv| Motion::one(list, index as i8, mv);
-        if f.tools.fine == 0 {
-            return self.estimate(f, at, known, best, extra, &whole, &motion);
+        if quick {
+            return self.estimate(f, at, known, best, extra, &whole, &motion, (list, index));
         }
         let mut fine = (best.0, self.exact(f, at, &motion(best.0)) + price(best.0));
         let around: &[[i32; 2]] = if f.tools.fine > 1 { &SQUARE } else { &CROSS };
@@ -200,7 +214,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
     #[allow(clippy::too_many_arguments)]
     fn estimate(
         &mut self, f: &Frame<'a, T>, at: Area, known: &[Mv; 2], best: (Mv, u32), extra: u32, whole: &dyn Fn(Mv, u32) -> u32,
-        motion: &dyn Fn(Mv) -> Motion,
+        motion: &dyn Fn(Mv) -> Motion, (list, index): (usize, usize),
     ) -> Found {
         let worth = self.worth;
         let price = |mv: Mv| worth.rough((rate(mv, known).0 + extra) * BIT);
@@ -227,9 +241,15 @@ impl<'a, T: Pixel> Worker<'a, T> {
             }
         };
         tried(self, guess, &mut fine);
-        // A step back towards each axis, and one on.
+        // What the block that this one is a part of has.
+        let hint = self.hints[list][index];
+        if (0..2).all(|i| (hint[i] as i32 - best.0[i] as i32).abs() < 4) && hint != guess {
+            tried(self, at.clamp(f, hint), &mut fine);
+        }
+        // A step to each side.
         let center = fine.0;
-        for [dx, dy] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+        let steps = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+        for [dx, dy] in steps.into_iter().take(if f.tools.around { 4 } else { 0 }) {
             let mv = at.clamp(f, [center[0].saturating_add(dx), center[1].saturating_add(dy)]);
             tried(self, mv, &mut fine);
         }
@@ -241,7 +261,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
     fn motion(&mut self, f: &Frame<'a, T>, at: Area, place: &Place, whole: bool) -> (Pu, u32) {
         let mut best = [(Found { mv: [0; 2], near: 0, bits: 0, cost: u32::MAX }, 0, [[0; 2]; 2]); 2];
         for list in 0..1 + f.rules.b_slice as usize {
-            for index in 0..f.lists.count[list] {
+            for index in 0..if self.planning { 1 } else { f.lists.count[list] } {
                 let known = predictors(&self.near, &f.lists, &f.temporal, place, list, index);
                 let more = [self.hints[list][index], f.hint(list, index, at.x + at.w / 2, at.y + at.h / 2)];
                 let found = self.search(f, at, list, index, &known, &more);
@@ -271,7 +291,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
             let price = |m: &Motion| worth.rough(bits(m) * BIT);
             let mut cost = self.exact(f, at, &motion) + price(&motion);
             if cost < result.1 + result.1 / 8 {
-                for _ in 0..f.tools.both_rounds {
+                for _ in 0..if self.planning { 0 } else { f.tools.both_rounds } {
                     let before = motion;
                     for list in 0..2 {
                         for [dx, dy] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
@@ -311,7 +331,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
         let list = merge_list(&self.near, &f.lists, &f.temporal, place, f.parallel, max);
         let mut ranked = [(u32::MAX, 0, Motion::NONE); 5];
         let mut count = 0;
-        for (index, motion) in list[..max].iter().enumerate() {
+        for (index, motion) in list[..max.min(f.tools.merges)].iter().enumerate() {
             if list[..index].contains(motion) {
                 continue;
             }
@@ -418,10 +438,17 @@ impl<'a, T: Pixel> Worker<'a, T> {
     /// Codes a coding tree block quickly: first the division and the motion by rough
     /// costs alone, then each block in one way.
     pub fn quick(&mut self, f: &Frame<'a, T>) {
-        self.plan(f, 0, 0, f.rules.ctb);
-        let planned = self.cus;
-        self.near.fill(0, 0, self.near.size, self.near.size, Cell::default());
+        let planned = self.sketch(f);
         self.carry_out(f, &planned, 0, 0, f.rules.ctb, &mut false);
+    }
+
+    /// Divides a coding tree block by rough costs, and finds motion for its parts.
+    pub fn sketch(&mut self, f: &Frame<'a, T>) -> [Cu; 64] {
+        self.planning = true;
+        self.plan(f, 0, 0, f.rules.ctb);
+        self.planning = false;
+        self.near.fill(0, 0, self.near.size, self.near.size, Cell::default());
+        self.cus
     }
 
     /// Decides on the division of a part of the quadtree, and on the motion. The
@@ -456,7 +483,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
                     cu.pu[0] = pu;
                 }
             }
-            if log2 == f.rules.min_cb || whole as u64 <= still * 2 {
+            if log2 <= f.rules.min_cb || whole as u64 <= still * 2 || (log2 == 4 && (whole as u64) < still * f.tools.small) {
                 self.decided(f, x, y, &cu);
                 return whole;
             }

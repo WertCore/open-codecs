@@ -298,10 +298,11 @@ fn choose_sao<T: Pixel>(
 ) -> Vec<SaoBlock> {
     let ctb = 1usize << f.rules.ctb;
     let statistics: Vec<Mutex<Vec<[Statistics; 3]>>> = (0..rows).map(|_| Mutex::default()).collect();
+    let step = if f.tools.quick { 2 } else { 1 };
     if !f.stress {
         each(process.threads, rows, &|row| {
             let all = (0..columns).map(|column| {
-                [0, 1, 2].map(|c| Statistics::of(&f.source[c], &planes[c], tile(&planes[c], c, column, row, ctb), f.depth, true, true))
+                [0, 1, 2].map(|c| Statistics::of(&f.source[c], &planes[c], tile(&planes[c], c, column, row, ctb), f.depth, step))
             });
             *statistics[row].lock().unwrap() = all.collect();
         });
@@ -417,6 +418,8 @@ impl RowState {
         if f.tools.quick && !f.rules.intra_only && !f.stress {
             worker.quick(f);
         } else {
+            let plan = f.tools.guided.is_some() && !f.rules.intra_only && !f.stress;
+            worker.planned = plan.then(|| worker.sketch(f));
             worker.node(f, 0, 0, f.rules.ctb);
         }
         let from = recorder.bins.len();

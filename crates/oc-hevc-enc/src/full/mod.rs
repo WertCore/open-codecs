@@ -97,7 +97,16 @@ struct Tools {
     /// difference is below this part (of 256) of the worth of a bit for each sample
     /// as it is.
     quick: bool,
+    /// Otherwise, how many sizes above and below those of such a decision are
+    /// tried, if not all.
+    guided: Option<[u8; 2]>,
     still: u64,
+    /// Divide blocks of 16x16 only from this multiple of `still` on.
+    small: u64,
+    /// How many candidates for merging are looked at.
+    merges: usize,
+    /// Look at the quarters of samples around the estimated place.
+    around: bool,
     /// Choose levels by what they cost.
     optimise: bool,
     /// Stop where a block is skipped: before other motion, or before dividing it.

@@ -255,13 +255,18 @@ impl<T: Pixel> Look<T> {
             for x in 0..self.across {
                 let (px, py) = ((x * N) as isize, (y * N) as isize);
                 let mv = moves.mv[y * self.across + x].map(|v| (v as isize + 4).div_euclid(8));
-                let from = other.at(px + mv[0], py + mv[1]);
-                for (j, row) in block.chunks_exact_mut(N).enumerate() {
-                    for (to, v) in row.iter_mut().zip(&other.data[from + j * other.stride..]) {
-                        *to = table[v.wide() as usize & (table.len() - 1)];
+                // Vectors that were found without the weight may be wrong.
+                let tries = if mv == [0; 2] { 1 } else { 2 };
+                let costs = [mv, [0; 2]].into_iter().take(tries).map(|mv| {
+                    let from = other.at(px + mv[0], py + mv[1]);
+                    for (j, row) in block.chunks_exact_mut(N).enumerate() {
+                        for (to, v) in row.iter_mut().zip(&other.data[from + j * other.stride..]) {
+                            *to = table[v.wide() as usize & (table.len() - 1)];
+                        }
                     }
-                }
-                sum += satd(&half.data[half.at(px, py)..], half.stride, &block, N, N, N) as u64;
+                    satd(&half.data[half.at(px, py)..], half.stride, &block, N, N, N)
+                });
+                sum += costs.min().unwrap_or(0) as u64;
             }
         }
         sum

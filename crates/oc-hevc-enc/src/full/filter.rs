@@ -4,6 +4,7 @@
 use oc_hevc::contexts::{SAO_MERGE, SAO_TYPE};
 use oc_hevc::deblock::{filter_edge, Limits, BETA_TABLE, TC_TABLE};
 use oc_hevc::sao::{band_row, edge_row};
+use oc_hevc::simd::I16x8;
 
 use super::syntax::Coder;
 use crate::kernels::{with_avx2, Pixel};
@@ -172,22 +173,17 @@ pub struct Tile {
 const WAYS: [(isize, isize); 4] = [(-1, 0), (0, -1), (-1, -1), (1, -1)];
 
 impl Statistics {
-    /// Of deblocked samples.
-    pub fn of<T: Pixel>(source: &Plane<T>, made: &Plane<T>, at: Tile, depth: u32, edges: bool, bands: bool) -> Statistics {
+    /// Of deblocked samples, in every `step`th row.
+    pub fn of<T: Pixel>(source: &Plane<T>, made: &Plane<T>, at: Tile, depth: u32, step: usize) -> Statistics {
         let mut out = Statistics { edges: [[(0, 0); 4]; 4], bands: [(0, 0); 32] };
-        for y in at.y..at.y + at.h {
+        for y in (at.y + step / 2..at.y + at.h).step_by(step) {
             let s = &source.data[source.at(at.x as isize, y as isize)..][..at.w];
             let from = made.at(at.x as isize, y as isize);
             let m = &made.data[from..][..at.w];
-            if bands {
-                for (s, m) in s.iter().zip(m) {
-                    let band = &mut out.bands[(m.wide() >> (depth - 5)) as usize & 31];
-                    band.0 += 1;
-                    band.1 += s.wide() as i32 - m.wide() as i32;
-                }
-            }
-            if !edges {
-                continue;
+            for (s, m) in s.iter().zip(m) {
+                let band = &mut out.bands[(m.wide() >> (depth - 5)) as usize & 31];
+                band.0 += 1;
+                band.1 += s.wide() as i32 - m.wide() as i32;
             }
             for (way, (dx, dy)) in WAYS.into_iter().enumerate() {
                 if dy != 0 && (y == 0 || y + 1 == made.height) {
@@ -211,6 +207,10 @@ impl Statistics {
                     out.edges[way][k].1 += sums[4 + k];
                 }
             }
+        }
+        for (count, sum) in out.edges.iter_mut().flatten().chain(&mut out.bands) {
+            *count *= step as i32;
+            *sum *= step as i32;
         }
         out
     }
@@ -239,29 +239,46 @@ with_avx2! {
 #[inline(always)]
 fn edge_sums_body<T: Pixel>(s: &[T], m: &[T], a: &[T], b: &[T], out: &mut [i32; 8]) {
     let n = m.len();
+    assert!(n <= 64);
     let (s, a, b) = (&s[..n], &a[..n], &b[..n]);
-    // At most 64 samples with ten bits: sums fit into 16 bits by halves.
-    let mut i = 0;
-    while i < n {
-        let end = (i + 16).min(n);
-        let mut counts = [0i16; 4];
-        let mut sums = [0i16; 4];
-        for i in i..end {
-            let (v, a, b) = (m[i].wide() as i16, a[i].wide() as i16, b[i].wide() as i16);
-            let sign = |n: i16| (v > n) as i16 - (v < n) as i16;
-            let sum = sign(a) + sign(b);
-            let lacks = s[i].wide() as i16 - v;
-            for (k, kind) in [-2, -1, 1, 2].into_iter().enumerate() {
-                let mask = -((sum == kind) as i16);
-                counts[k] -= mask;
-                sums[k] += lacks & mask;
-            }
+    let whole = n / 8 * 8;
+    let zero = I16x8::splat(0);
+    // At most 8 of 64 samples to a lane, which have ten bits: sums fit into 16.
+    let (mut counts, mut sums) = ([zero; 4], [zero; 4]);
+    for i in (0..whole).step_by(8) {
+        let load = |from: &[T]| T::load(from[i..i + 8].try_into().unwrap());
+        let (s, m, a, b) = (load(s), load(m), load(a), load(b));
+        // -1 where the sample is less than the neighbour, and 1 where it is more.
+        let sum = m.less(a).sub(a.less(m)).add(m.less(b)).sub(b.less(m));
+        let lacks = s.sub(m);
+        for (k, kind) in [-2, -1, 1, 2].into_iter().enumerate() {
+            let other = sum.sub(I16x8::splat(kind));
+            let not = zero.less(other.abs_diff(zero));
+            let here = I16x8::splat(-1).without(not);
+            counts[k] = counts[k].sub(here);
+            sums[k] = sums[k].add(lacks.and(here));
         }
-        for k in 0..4 {
-            out[k] += counts[k] as i32;
-            out[4 + k] += sums[k] as i32;
-        }
-        i = end;
+    }
+    let total = |v: I16x8| {
+        let mut lanes = [0i16; 8];
+        v.store(&mut lanes);
+        lanes.iter().map(|&v| v as i32).sum::<i32>()
+    };
+    for k in 0..4 {
+        out[k] += total(counts[k]);
+        out[4 + k] += total(sums[k]);
+    }
+    for i in whole..n {
+        let (v, a, b) = (m[i].wide() as i32, a[i].wide() as i32, b[i].wide() as i32);
+        let k = match (v - a).signum() + (v - b).signum() {
+            -2 => 0,
+            -1 => 1,
+            1 => 2,
+            2 => 3,
+            _ => continue,
+        };
+        out[k] += 1;
+        out[4 + k] += s[i].wide() as i32 - v;
     }
 }
 
@@ -423,3 +440,34 @@ pub fn apply<T: Pixel>(sao: &Sao, made: &Plane<T>, at: Tile, depth: u32, to: &mu
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_are_counted_by_their_kind() {
+        let mut state = 5u32;
+        let mut row = |n: usize| -> Vec<u16> {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    [0, 1, 511, 1022, 1023][(state >> 16) as usize % 5]
+                })
+                .collect()
+        };
+        for n in [1, 7, 8, 23, 64] {
+            let [s, m, a, b] = [0; 4].map(|_| row(n));
+            let mut got = [0; 8];
+            edge_sums(&s, &m, &a, &b, &mut got);
+            let mut want = [0; 8];
+            for i in 0..n {
+                let sign = |v: u16| (m[i] as i32 - v as i32).signum();
+                if let Some(k) = [-2, -1, 1, 2].iter().position(|&kind| kind == sign(a[i]) + sign(b[i])) {
+                    want[k] += 1;
+                    want[4 + k] += s[i] as i32 - m[i] as i32;
+                }
+            }
+            assert_eq!(got, want);
+        }
+    }
+}

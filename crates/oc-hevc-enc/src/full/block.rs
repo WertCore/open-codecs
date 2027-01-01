@@ -266,6 +266,10 @@ pub struct Worker<'a, T> {
     pub buffers: Buffers<T>,
     /// Vectors that larger blocks found, by picture, and the weights of costs.
     pub hints: [[Mv; MAX_REFS]; 2],
+    /// A quick division of the coding tree block, if it was made, and whether that
+    /// is being made.
+    pub planned: Option<[Cu; 64]>,
+    pub planning: bool,
     pub worth: Worth,
     pub random: Random,
     /// Samples and levels put aside while another split or mode is tried.
@@ -295,6 +299,8 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 block: [T::default(); 1024],
             },
             hints: [[[0; 2]; MAX_REFS]; 2],
+            planned: None,
+            planning: false,
             worth: Worth::default(),
             random: Random(1),
             aside: std::array::from_fn(|_| (Vec::new(), Vec::new(), [0; 256])),
@@ -322,16 +328,21 @@ impl<'a, T: Pixel> Worker<'a, T> {
         }
         let worth = self.worth;
         let random = f.stress.then(|| self.random.below(4));
+        let guide = self.planned.as_ref().filter(|_| fits).map(|planned| sizes(planned, x, y, log2));
+        let (try_whole, try_parts) = match (guide, f.tools.guided) {
+            (Some((least, most)), Some([up, down])) => (log2 <= most + up, log2 + down > least),
+            _ => (true, true),
+        };
         let mut whole = u64::MAX;
         let d = log2 as usize - 3;
-        if fits && !(splits && random.is_some_and(|r| r > 0 && log2 > 3)) {
+        if fits && (try_whole || !splits) && !(splits && random.is_some_and(|r| r > 0 && log2 > 3)) {
             let counter = flag(false);
             self.models = counter.models;
             self.forget_best(log2);
             let more = self.whole(f, x, y, log2);
             let best = self.trials[d][0].as_ref().expect("the block has a size of the tree");
             whole = best.cost + worth.of(counter.bits);
-            if !splits || !more || random.is_some() {
+            if !splits || !more || !try_parts || random.is_some() {
                 self.commit(f, x, y, log2);
                 return whole;
             }
@@ -1043,6 +1054,19 @@ pub fn place_of(
         columns: matches!(part, Part::Columns | Part::Left | Part::Right),
         rows: matches!(part, Part::Rows | Part::Top | Part::Bottom),
     }
+}
+
+/// The smallest and the largest blocks that are planned for a part of a coding tree
+/// block, as logarithms.
+fn sizes(planned: &[Cu; 64], x: usize, y: usize, log2: u8) -> (u8, u8) {
+    let (mut least, mut most) = (6, 3);
+    let (mut at, end) = (z(x, y) / 4, z(x, y) / 4 + (1 << (2 * (log2 - 3))));
+    while at < end {
+        let size = planned[at].log2.max(3);
+        (least, most) = (least.min(size), most.max(size));
+        at += 1 << (2 * (size - 3));
+    }
+    (least, most)
 }
 
 pub fn split_ctx(near: &Near, x: usize, y: usize, depth: u8) -> usize {
