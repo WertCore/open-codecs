@@ -262,3 +262,149 @@ pub(crate) fn coefficients(
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The encoder of D.1, with a code register of any length.
+    pub struct Encoder {
+        interval: u32,
+        code: u64,
+        /// Bits of `code` above the 16 that the interval is added to.
+        ready: u32,
+        bytes: Vec<u8>,
+    }
+
+    impl Encoder {
+        pub fn new() -> Encoder {
+            Encoder { interval: 0x10000, code: 0, ready: 0, bytes: Vec::new() }
+        }
+
+        /// `bin` is an index into Table D.3 and the more probable symbol.
+        pub fn encode(&mut self, bin: &mut (usize, bool), symbol: bool) {
+            let (qe, lps, mps, switch) = ESTIMATES[bin.0];
+            let qe = u32::from(qe);
+            self.interval -= qe;
+            let likely = symbol == bin.1;
+            if likely && self.interval >= 0x8000 {
+                return;
+            }
+            // Figures D.3 and D.4: the larger part is that of the more probable
+            // symbol, and the lower one unless it is the smaller.
+            if likely == (self.interval < qe) {
+                self.code += u64::from(self.interval);
+                self.interval = qe;
+            }
+            if likely {
+                bin.0 = mps.into();
+            } else {
+                *bin = (lps.into(), bin.1 ^ (switch == 1));
+            }
+            while self.interval < 0x8000 {
+                self.interval <<= 1;
+                self.shift();
+            }
+        }
+
+        fn shift(&mut self) {
+            self.code <<= 1;
+            self.ready += 1;
+            if self.ready == 8 {
+                self.ready = 0;
+                if self.code >> 24 != 0 {
+                    let last = self.bytes.iter().rposition(|&byte| byte != 0xFF).unwrap();
+                    self.bytes[last] += 1;
+                    self.bytes[last + 1..].fill(0);
+                }
+                self.bytes.push((self.code >> 16) as u8);
+                self.code &= 0xFFFF;
+            }
+        }
+
+        /// The bytes of the segment, stuffed (D.1.6) and without the zeros at
+        /// the end (D.1.8).
+        pub fn finish(mut self) -> Vec<u8> {
+            // The number in the interval that has the most zeros at its end.
+            let top = self.code + u64::from(self.interval) - 1;
+            self.code = match top & !0xFFFF {
+                value if value >= self.code => value,
+                _ => top & !0x7FFF,
+            };
+            for _ in 0..24 {
+                self.shift();
+            }
+            while self.bytes.last() == Some(&0) {
+                self.bytes.pop();
+            }
+            self.bytes.iter().flat_map(|&byte| [byte, 0].into_iter().take(1 + usize::from(byte == 0xFF))).collect()
+        }
+    }
+
+    /// F.1.4.4.1.2, by the words of the specification: 0, +S, -S, +L, -L.
+    pub fn classify(difference: i32, (lower, upper): (u8, u8)) -> usize {
+        let small = if lower == 0 { 0 } else { 1 << (lower - 1) };
+        match difference {
+            value if -small <= value && value <= small => 0,
+            value if 0 < value && value <= 1 << upper => 1,
+            value if 0 > value && value >= -(1 << upper) => 2,
+            value if value > 0 => 3,
+            _ => 4,
+        }
+    }
+
+    /// Figures F.4 to F.9. `s0` is the context, `x1` the bin of that name.
+    pub fn encode_difference(
+        encoder: &mut Encoder,
+        bins: &mut [(usize, bool)],
+        s0: usize,
+        x1: usize,
+        value: i32,
+    ) {
+        encoder.encode(&mut bins[s0], value != 0);
+        if value == 0 {
+            return;
+        }
+        encoder.encode(&mut bins[s0 + 1], value < 0);
+        let size = value.unsigned_abs() - 1;
+        let sign = s0 + 2 + usize::from(value < 0);
+        encoder.encode(&mut bins[sign], size >= 1);
+        if size == 0 {
+            return;
+        }
+        // The category: 2^(n - 1) <= size < 2^n.
+        let category = (32 - size.leading_zeros()) as usize;
+        for n in 1..=category {
+            encoder.encode(&mut bins[x1 + n - 1], n < category);
+        }
+        for bit in (0..category - 1).rev() {
+            encoder.encode(&mut bins[x1 + category - 1 + 14], size >> bit & 1 == 1);
+        }
+    }
+
+    /// K.4.1: 256 decisions in one context, and their code.
+    #[test]
+    fn the_test_sequence_of_annex_k() {
+        let decisions: [u32; 8] = [
+            0x0002_0051, 0x0000_00C0, 0x0352_872A, 0xAAAA_AAAA, 0x82C0_2000, 0xFCD7_9EF6, 0x74EA_ABF7, 0x697E_E74C,
+        ];
+        let decisions = || decisions.iter().flat_map(|word| (0..32).rev().map(move |bit| word >> bit & 1 == 1));
+        let code: [u8; 30] = [
+            0x65, 0x5B, 0x51, 0x44, 0xF7, 0x96, 0x9D, 0x51, 0x78, 0x55, 0xBF, 0xFF, 0x00, 0xFC, 0x51, 0x84, 0xC7,
+            0xCE, 0xF9, 0x39, 0x00, 0x28, 0x7D, 0x46, 0x70, 0x8E, 0xCB, 0xC0, 0xF6, 0xFF,
+        ];
+        let mut encoder = Encoder::new();
+        let mut bin = (0, false);
+        decisions().for_each(|decision| encoder.encode(&mut bin, decision));
+        // The last byte is followed by a marker there, so that its FF is that.
+        assert_eq!(encoder.finish(), code[..29]);
+
+        let plain: Vec<u8> = (0..29).filter(|&n| n == 0 || (code[n - 1], code[n]) != (0xFF, 0)).map(|n| code[n]).collect();
+        let mut decoder = Decoder::new(&plain);
+        let mut bin = Bin::default();
+        for (n, decision) in decisions().enumerate() {
+            assert_eq!(decoder.decide(&mut bin), decision, "decision {n}");
+        }
+        assert!(decoder.is_plausible(0));
+    }
+}

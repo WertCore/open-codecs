@@ -8,10 +8,9 @@
 //!
 //! Scope: baseline, extended sequential and progressive DCT (SOF0, SOF1 and
 //! SOF2, and with arithmetic coding SOF9 and SOF10) for samples of 8 and 12
-//! bits, and lossless frames (SOF3) for 2 to 16 bits. One to four components
-//! with every sampling factor from 1 to 4; restart intervals (Annex D);
-//! several scans per
-//! frame; tables that a stream states once and its frames then share, and
+//! bits, and lossless frames (SOF3, and SOF11 with arithmetic coding) for 2 to
+//! 16 bits. One to four components with every sampling factor from 1 to 4;
+//! restart intervals (Annex D); several scans per frame; tables that a stream states once and its frames then share, and
 //! the typical Huffman tables of K.3 for streams that state none; the JFIF,
 //! AVI1 and Adobe application segments; frames in two fields, woven by
 //! [`Decoder::decode_sample`]. Each frame comes out as planar samples, one
@@ -20,7 +19,7 @@
 //! decoded ([`Decoder::tolerate_damage`]).
 //!
 //! Everything else is rejected by name, through [`Error::Unsupported`]: the
-//! hierarchical mode, lossless frames with arithmetic coding, and JPEG-LS.
+//! hierarchical mode and JPEG-LS.
 //!
 //! The inverse DCT is the one place where the specification leaves a
 //! choice, and the module [`idct`] says which one this crate makes.
@@ -473,7 +472,7 @@ impl Decoder {
         if header.arithmetic {
             // Any number of zero bytes at the end can be left out (D.1.8), so
             // the only sign of an end that is missing is the marker.
-            if reader.ended() {
+            if reader.data[reader.pos..].iter().all(|&byte| byte == 0xFF) {
                 damage.note(Error::Truncated("entropy-coded segment"))?;
             }
         } else {
@@ -538,6 +537,7 @@ impl Decoder {
                 let mut coder = Lossless::new(
                     scan,
                     header.precision,
+                    header.arithmetic,
                     layout,
                     tables,
                     segment,
