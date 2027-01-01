@@ -30,8 +30,9 @@ static INFO: CodecInfo = CodecInfo {
         0x15,
     ],
     // `MJPG` is the AVI and DirectShow tag, `jpeg` the ISO BMFF one, and
-    // `mjpa` that of QuickTime for frames in two fields (Motion JPEG A).
-    fourccs: &[fourcc(b"MJPG"), fourcc(b"jpeg"), fourcc(b"mjpa")],
+    // `mjpa` that of QuickTime for frames in two fields (Motion JPEG A). Those
+    // of `mjpb` have no markers.
+    fourccs: &[fourcc(b"MJPG"), fourcc(b"jpeg"), fourcc(b"mjpa"), fourcc(b"mjpb")],
     extensions: &[".mjpeg", ".mjpg"],
     preferred: true,
 };
@@ -68,7 +69,8 @@ impl Codec for Mjpeg {
     }
 
     fn split<'a>(&self, sample: &'a [u8], _length_size: usize) -> Option<Vec<&'a [u8]>> {
-        oc_mjpeg::frame_start(sample).map(|_| vec![sample])
+        let known = oc_mjpeg::is_motion_jpeg_b(sample) || oc_mjpeg::frame_start(sample).is_some();
+        known.then(|| vec![sample])
     }
 }
 
@@ -124,7 +126,15 @@ impl MjpegDecoder {
 
     /// [`FrameDecoder::decode`], with what is wrong with the frame.
     pub fn decode_shown(&mut self, unit: &[u8]) -> Result<Option<Shown>, String> {
-        let prepared = match self.state.prepare_sample(unit) {
+        let converted = match oc_mjpeg::is_motion_jpeg_b(unit) {
+            true => oc_mjpeg::from_motion_jpeg_b(unit).map(Some),
+            false => Ok(None),
+        };
+        let unit = match &converted {
+            Ok(Some(converted)) => converted,
+            _ => unit,
+        };
+        let prepared = match converted.as_ref().map_err(Clone::clone).and_then(|_| self.state.prepare_sample(unit)) {
             // Tables without a frame: nothing to show for it.
             Ok(None) => return Ok(None),
             Ok(Some(prepared)) => Ok(prepared),
@@ -631,7 +641,7 @@ mod tests {
     fn registry_resolves_the_tags_to_mjpeg() {
         let found = crate::find_by_fourcc(fourcc(b"MJPG")).expect("MJPG resolves");
         assert_eq!(found.info().id, "mjpeg");
-        for tag in [b"jpeg", b"mjpa"] {
+        for tag in [b"jpeg", b"mjpa", b"mjpb"] {
             assert_eq!(crate::find_by_fourcc(fourcc(tag)).map(|codec| codec.info().id), Some("mjpeg"));
         }
         assert_eq!(

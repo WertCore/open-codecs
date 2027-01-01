@@ -36,6 +36,7 @@ mod huffman;
 mod idct;
 mod lossless;
 mod marker;
+mod motion_b;
 mod progressive;
 mod sample;
 mod scan;
@@ -49,6 +50,7 @@ use progressive::Coefficients;
 
 pub use error::{Error, Result};
 pub use marker::{Avi1, Component, Field, FrameHeader, Jfif, Process};
+pub use motion_b::{from_motion_jpeg_b, is_motion_jpeg_b};
 pub use sample::{probe_sample, Container};
 pub use scan::Plane;
 pub use split::{frame_start, is_jpeg, split_frames, split_samples, starts_like_jpeg};

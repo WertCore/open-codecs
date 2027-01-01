@@ -181,7 +181,7 @@ mod tests {
             ("vp8", cfg!(feature = "vp8"), true, &[]),
             ("avc", cfg!(feature = "avc"), false, &[b"H264"]),
             ("vvc", cfg!(feature = "vvc"), false, &[b"vvc1"]),
-            ("mjpeg", cfg!(feature = "mjpeg"), true, &[b"MJPG", b"jpeg", b"mjpa"]),
+            ("mjpeg", cfg!(feature = "mjpeg"), true, &[b"MJPG", b"jpeg", b"mjpa", b"mjpb"]),
         ];
         for (id, enabled, preferred, fourccs) in expected {
             let found = find(id).map(|codec| codec.info());

@@ -256,3 +256,74 @@ fn no_mutation_does_harm() {
         let _ = (split_frames(&data).len(), probe(&data));
     }
 }
+
+/// A field as QuickTime's Motion JPEG B has it, from an ordinary image.
+fn motion_b(image: &[u8], last: bool) -> Vec<u8> {
+    let mut out = vec![0; 40];
+    let mut numbers = [0u32, u32::from_be_bytes(*b"mjpg"), 0, 0, 0, 0, 0, 0, 0, 0];
+    for (slot, marker) in [(5, 0xDB), (6, 0xC4), (7, 0xC0), (8, 0xDA)] {
+        // Several segments of one kind are one here.
+        let mut payload = Vec::new();
+        let mut at = 2;
+        while image[at + 1] != 0xDA || marker == 0xDA {
+            let length = usize::from(u16::from_be_bytes([image[at + 2], image[at + 3]]));
+            if image[at + 1] == marker {
+                payload.extend_from_slice(&image[at + 4..at + 2 + length]);
+            }
+            at += 2 + length;
+            if image[at - length - 1] == 0xDA {
+                break;
+            }
+        }
+        numbers[slot] = out.len() as u32;
+        out.extend((payload.len() as u16 + 2).to_be_bytes());
+        out.extend(payload);
+    }
+    numbers[9] = out.len() as u32;
+    let scan = find(image, 0xDA);
+    let mut at = scan + 2 + usize::from(u16::from_be_bytes([image[scan + 2], image[scan + 3]]));
+    while image[at..at + 2] != [0xFF, 0xD9] {
+        out.push(image[at]);
+        at += if image[at] == 0xFF { 2 } else { 1 };
+    }
+    numbers[2] = out.len() as u32;
+    out.resize(out.len().next_multiple_of(16), 0);
+    numbers[3] = out.len() as u32;
+    numbers[4] = if last { 0 } else { out.len() as u32 };
+    for (bytes, number) in out.chunks_exact_mut(4).zip(numbers) {
+        bytes.copy_from_slice(&number.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn motion_jpeg_b_is_an_image_without_markers() {
+    let images = [1, 2].map(|seed| {
+        let mut spec = pattern(40, 24, &[(2, 1), (1, 1), (1, 1)], seed);
+        spec.jfif = None;
+        encode(&spec)
+    });
+    let sample = [motion_b(&images[0], false), motion_b(&images[1], true)].concat();
+    assert!(oc_mjpeg::is_motion_jpeg_b(&sample) && !oc_mjpeg::is_motion_jpeg_b(&images[0]));
+    let converted = oc_mjpeg::from_motion_jpeg_b(&sample).unwrap();
+    let fields = split_frames(&converted);
+    assert_eq!(fields.len(), 2);
+    for (field, image) in fields.iter().zip(&images) {
+        assert_eq!(decode(field), decode(image));
+    }
+    // Damage is an error, or an image that the decoder looks at.
+    let mut random = Random(5);
+    for _ in 0..3000 {
+        let mut damaged = sample.clone();
+        for _ in 0..3 {
+            let limit = [40, sample.len() as u64][random.below(2) as usize];
+            let at = random.below(limit) as usize;
+            damaged[at] = random.next() as u8;
+        }
+        damaged.truncate(sample.len() - random.below(3) as usize * 50);
+        if let Ok(converted) = oc_mjpeg::from_motion_jpeg_b(&damaged) {
+            assert!(converted.len() <= 4 * sample.len());
+            let _ = Decoder::new().decode_sample(&converted, &oc_mjpeg::Container::default());
+        }
+    }
+}
