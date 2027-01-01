@@ -43,10 +43,11 @@ pub fn part_path(path: &Path, number: u32) -> PathBuf {
 /// Writes a file that is opened for the first samples, so that one which was there
 /// stays if there are none.
 pub struct Writer {
+    /// Of the file that is written now, or next.
     path: PathBuf,
-    /// The file that is written now, from 1 on, and the path of the first.
-    part: u32,
     first: PathBuf,
+    /// The files so far.
+    parts: u32,
     format: Format,
     raw: bool,
     /// Bytes of samples so far.
@@ -62,8 +63,8 @@ impl Writer {
     pub fn new(path: &Path, format: Format, raw: bool) -> Writer {
         Writer {
             path: path.to_path_buf(),
-            part: 1,
             first: path.to_path_buf(),
+            parts: 0,
             format,
             raw,
             written: 0,
@@ -168,6 +169,7 @@ impl Writer {
     fn file(&mut self) -> io::Result<&mut BufWriter<File>> {
         if self.file.is_none() {
             let mut file = self.create()?;
+            self.parts += 1;
             self.can_seek = file.stream_position().is_ok();
             let length = if self.can_seek { 0 } else { ENDLESS };
             let mut file = BufWriter::new(file);
@@ -182,10 +184,10 @@ impl Writer {
     /// The first file is the one that was asked for. The names of others are only
     /// made from it, so what has one of them already must stay as it is.
     fn create(&self) -> io::Result<File> {
-        if self.part == 1 {
+        if self.parts == 0 {
             return File::create(&self.path);
         }
-        if self.part > MOST_PARTS {
+        if self.parts >= MOST_PARTS {
             let last = part_path(&self.first, MOST_PARTS);
             return Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -209,7 +211,7 @@ impl Writer {
 
     /// Whether there is a file, or a part of one.
     pub fn has_begun(&self) -> bool {
-        self.part > 1 || self.file.is_some()
+        self.parts > 0
     }
 
     /// Goes on with samples of this format. If it is another one, which a WAVE file
@@ -221,8 +223,7 @@ impl Writer {
             self.finish()?;
             self.file = None;
             self.written = 0;
-            self.part += 1;
-            self.path = part_path(&self.first, self.part);
+            self.path = part_path(&self.first, self.parts + 1);
         }
         self.format = format;
         Ok(())
@@ -230,18 +231,13 @@ impl Writer {
 
     /// How many files there are. One counts from its first samples on.
     pub fn parts(&self) -> u32 {
-        self.part - (self.part > 1 && self.file.is_none()) as u32
+        self.parts
     }
 
     /// Corrects the header, and makes a file if there were no samples.
     pub fn finish(&mut self) -> Result<(), String> {
-        if self.part > 1 && self.file.is_none() {
-            // Nothing came after the last change.
-            self.part -= 1;
-            self.path = match self.part {
-                1 => self.first.clone(),
-                part => part_path(&self.first, part),
-            };
+        if self.parts > 0 && self.file.is_none() {
+            // Nothing came after the last change of the format.
             return Ok(());
         }
         let header = self.header(self.written)?;
