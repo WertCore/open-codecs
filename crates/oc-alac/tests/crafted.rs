@@ -49,7 +49,9 @@ fn stream(
                 coefs: (0..order)
                     .map(|j| if j == 0 { 700 } else { rng.residual(8) as i16 })
                     .collect(),
-                residuals: (0..512).map(|_| rng.residual(residual_bits)).collect(),
+                residuals: (0..512)
+                    .map(|_| rng.residual(residual_bits).into())
+                    .collect(),
                 ..Default::default()
             });
         }
@@ -120,32 +122,32 @@ fn streams() -> Vec<Stream> {
         }));
     }
     // Residuals and coefficients of any size, so that everything overflows.
-    for format in [
-        (16, 1),
-        (20, 1),
-        (20, 2),
-        (24, 1),
-        (24, 2),
-        (32, 1),
-        (32, 2),
-    ] {
-        let (depth, channels) = format;
-        for low_bytes in 0..3 {
-            let bits = depth as u32 + channels as u32 - 1 - 8 * low_bytes;
-            if (low_bytes > 0 && depth < 24) || bits > 32 {
-                continue;
-            }
-            // Differences of 32-bit samples can take 33 bits. What CoreAudio
-            // does then is not known, so keep them smaller.
-            let (bits, coef_bits) = if bits == 32 { (22, 8) } else { (bits, 16) };
-            let name = format!("{depth} bits {channels} channels {low_bytes} low bytes");
-            all.push(stream(name, format, bits, &|r, e, _| {
-                e.low_bytes = low_bytes;
-                (e.mix_shift, e.mix_weight) = (2, 1);
-                for c in e.channels.iter_mut().flat_map(|c| &mut c.coefs) {
-                    *c = r.residual(coef_bits) as i16;
+    for depth in [16, 20, 24, 32] {
+        for channels in [1, 2] {
+            for low_bytes in 0..3 {
+                let bits = depth as u32 + channels as u32 - 1 - 8 * low_bytes;
+                // CoreAudio clips 16-bit pairs, but only when there is something
+                // to clip, which takes residuals that no samples have.
+                if !(1..=32).contains(&bits) || (depth, channels, low_bytes) == (16, 2, 0) {
+                    continue;
                 }
-            }));
+                let name = format!("{depth} bits {channels} channels {low_bytes} low bytes");
+                all.push(stream(name, (depth, channels), bits, &|r, e, _| {
+                    e.low_bytes = low_bytes;
+                    (e.mix_shift, e.mix_weight) = (2, 1);
+                    for c in &mut e.channels {
+                        if bits == 32 && c.coefs.len() == 6 {
+                            // Differences of 32-bit samples can take 33 bits.
+                            // That wraps, but not in the same way for the
+                            // orders that no encoder writes.
+                            c.coefs.truncate(4);
+                        }
+                        for c in &mut c.coefs {
+                            *c = r.residual(16) as i16;
+                        }
+                    }
+                }));
+            }
         }
     }
     all.push(stream(
@@ -172,6 +174,9 @@ fn streams() -> Vec<Stream> {
         (31, 5),
         (0, 255),
         (2, 200),
+        (32, 1),
+        (35, 3),
+        (255, 200),
     ] {
         for depth in [24, 32] {
             let name = format!("mix {weight} >> {shift} at {depth} bits");
@@ -188,6 +193,11 @@ fn streams() -> Vec<Stream> {
         (40, 255, 14),
         (255, 10, 14),
         (255, 255, 16),
+        (40, 10, 1),
+        (40, 10, 2),
+        (10, 200, 2),
+        (4, 0, 3),
+        (1, 40, 4),
         (40, 10, 4),
         (40, 10, 5),
         (40, 10, 16),
@@ -263,7 +273,7 @@ fn streams() -> Vec<Stream> {
                     shift: 9,
                     rice_modifier: 4,
                     coefs: vec![400, 30, -20, 5],
-                    residuals: (0..512).map(|_| rng.residual(8)).collect(),
+                    residuals: (0..512).map(|_| rng.residual(8).into()).collect(),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -271,6 +281,37 @@ fn streams() -> Vec<Stream> {
             element.write(&mut w, &s.cookie);
             after(&mut w);
             *packet = finish(w);
+        }
+        all.push(s);
+    }
+    // Anything after the last channel.
+    for (name, tail) in [
+        ("no end", None),
+        ("a program config after", Some(5)),
+        ("a coupling channel after", Some(2)),
+    ] {
+        let mut s = stream(name.into(), MONO16, 8, &|_, _, _| {});
+        let mut rng = Rng(98);
+        for packet in &mut s.packets {
+            let mut w = BitWriter::new();
+            let residuals = (0..512).map(|_| rng.residual(8).into()).collect();
+            let channel = Channel {
+                shift: 9,
+                rice_modifier: 4,
+                coefs: vec![300, 30, -20, 5],
+                residuals,
+                ..Default::default()
+            };
+            let element = Element {
+                channels: vec![channel],
+                ..Default::default()
+            };
+            element.write(&mut w, &s.cookie);
+            if let Some(tag) = tail {
+                w.u(tag, 3);
+                w.u(0x5a5a, 16);
+            }
+            *packet = w.into_bytes();
         }
         all.push(s);
     }
@@ -304,6 +345,29 @@ fn streams() -> Vec<Stream> {
             *packet = finish(w);
         }
         all.push(s);
+    }
+    for depth in [16, 20, 24, 32] {
+        for (channels, low_bytes) in [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)] {
+            // Mono samples are narrower then, those of pairs are not.
+            let less = if channels == 1 { 8 * low_bytes } else { 0 };
+            if depth < 8 * low_bytes as u8 {
+                continue;
+            }
+            let bits = depth as u32 - less;
+            let name = format!("verbatim {depth} bits {channels} with {low_bytes} low bytes");
+            let mut s = stream(name, (depth, channels), 8, &|_, _, _| {});
+            let mut rng = Rng(depth as u64 + low_bytes as u64);
+            for packet in &mut s.packets {
+                let width = channels as usize;
+                let samples = (0..512 * width).map(|_| rng.residual(bits));
+                let samples: Vec<i32> = samples.collect();
+                let mut w = BitWriter::new();
+                let tag = channels as u32 - 1;
+                support::write_narrow(&mut w, tag, bits, low_bytes, width, &samples);
+                *packet = finish(w);
+            }
+            all.push(s);
+        }
     }
     all
 }

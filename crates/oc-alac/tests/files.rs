@@ -163,7 +163,6 @@ fn cookies_of_every_form() {
         |c: &mut Cookie| c.bit_depth = 8,
         |c: &mut Cookie| c.channels = 0,
         |c: &mut Cookie| c.channels = 9,
-        |c: &mut Cookie| c.kb = 3,
         |c: &mut Cookie| c.frame_length = 0,
         |c: &mut Cookie| c.frame_length = u32::MAX,
     ] {
@@ -193,6 +192,11 @@ fn channels_come_out_in_the_order_of_wave_files() {
         (&[1, 2, 2, 1], &[2, 3, 1, 6, 4, 5]),
         (&[1, 2, 2, 1, 1], &[2, 3, 1, 7, 6, 4, 5]),
         (&[1, 2, 2, 2, 1], &[4, 5, 1, 8, 2, 3, 6, 7]),
+        // CoreAudio counts channels, whatever elements they come in.
+        (&[2, 1], &[2, 3, 1]),
+        (&[1, 1, 2], &[2, 3, 1, 4]),
+        (&[2, 2, 2], &[2, 3, 1, 6, 4, 5]),
+        (&[2, 2, 2, 2], &[4, 5, 1, 8, 2, 3, 6, 7]),
     ] {
         let mut w = BitWriter::new();
         let mut next = 1..;
@@ -241,43 +245,94 @@ fn what_is_not_implemented_is_named() {
     assert!(decode(&mono, &written(&mono, element(&|_| {}))).is_ok());
     unsupported(&mono, &[2 << 5, 0], "coupling");
     unsupported(&mono, &[5 << 5, 0], "program config");
-    unsupported(
-        &mono,
-        &written(&mono, element(&|e| e.low_bytes = 1)),
-        "shifted off",
-    );
+    // More bytes shifted off than there are, and a channel too few.
     let deep = Cookie::new(32, 1);
-    unsupported(
-        &deep,
-        &written(&deep, element(&|e| e.low_bytes = 3)),
-        "shifted off",
-    );
-    let mut w = BitWriter::new();
-    write_verbatim(&mut w, 0, 16, 1, &[1, 2, 3]);
-    let mut verbatim = finish(w);
-    verbatim[2] |= 0b100;
-    unsupported(&mono, &verbatim, "verbatim");
+    let more = written(&deep, element(&|e| e.low_bytes = 3));
+    let few = written(&deep, element(&|_| {}));
+    for (cookie, packet) in [(Cookie::new(16, 1), more), (Cookie::new(32, 2), few)] {
+        let result = decode(&cookie, &packet);
+        assert!(matches!(result, Err(Error::Malformed(_))), "{result:?}");
+    }
+}
 
-    let pair = |e: &mut Element| {
-        e.tag = 1;
-        e.channels.push(e.channels[0].clone());
+/// Encodes channels of any samples of 32 bits.
+fn encode(cookie: &Cookie, x: &[i64], y: &[i64], low_bytes: u32, mix: (u32, u32)) -> Vec<u8> {
+    let low = 8 * low_bytes;
+    let lows = x.iter().zip(y).flat_map(|(&x, &y)| [x, y]);
+    let lows = lows.map(|v| (v & ((1 << low) - 1)) as u32);
+    let (x, y): (Vec<i64>, Vec<i64>) = (x.iter().zip(y))
+        .map(|(x, y)| (x >> low, y >> low))
+        .map(|(l, r)| match mix.1 {
+            0 => (l, r),
+            weight => (r + ((l - r) * weight as i64 >> mix.0), l - r),
+        })
+        .unzip();
+    let bits = cookie.bit_depth as u32 - low + 1;
+    let channel = |x: &[i64], coefs: &[i16], shift| Channel {
+        shift,
+        rice_modifier: 4,
+        coefs: coefs.to_vec(),
+        residuals: support::predict(x, coefs, shift, bits),
+        ..Default::default()
     };
-    let stereo = Cookie::new(16, 2);
-    let wide = element(&|e| {
-        pair(e);
-        e.mix_shift = 32;
-    });
-    unsupported(&stereo, &written(&stereo, wide), "stereo shift");
-    let deep = Cookie::new(32, 2);
-    // Written as if for 31 bits: the writer has no 33-bit residuals either.
-    let packet = written(&Cookie::new(31, 2), element(&pair));
-    unsupported(&deep, &packet, "32-bit channel pairs");
-    let four = Cookie::new(16, 4);
-    unsupported(
-        &four,
-        &written(&four, element(&pair)),
-        "channel pairs out of",
-    );
+    let element = Element {
+        tag: 1,
+        low_bytes,
+        mix_shift: mix.0,
+        mix_weight: mix.1,
+        low: if low > 0 { lows.collect() } else { Vec::new() },
+        channels: vec![
+            channel(&x, &[700, -200, 30, -5], 9),
+            channel(&y, &[300, 20, 3, 5, -8, 1], 8),
+        ],
+    };
+    let mut w = BitWriter::new();
+    element.write(&mut w, cookie);
+    finish(w)
+}
+
+/// What CoreAudio cannot play: it takes 33 bits for other numbers, loses bits of
+/// three shifted off bytes, and with a Rice limit of 0 shifts a word by all of its
+/// bits. The description has an answer for each.
+#[test]
+fn what_only_the_description_defines_gives_back_the_samples() {
+    let mut rng = Rng(21);
+    let mut wave = |bits: u32, walk: u32| -> Vec<i64> {
+        let most = (1i64 << (bits - 1)) - 1;
+        let mut at = 0i64;
+        (0..400)
+            .map(|i| {
+                at = (at + i64::from(rng.residual(walk))).clamp(-most - 1, most);
+                if i % 97 == 0 {
+                    [most, -most - 1][i / 97 % 2]
+                } else {
+                    at
+                }
+            })
+            .collect()
+    };
+    for walk in [6, 20, 32] {
+        for mix in [(0, 0), (0, 1), (2, 1), (2, 3)] {
+            for (depth, low_bytes, kb) in [
+                (32, 0, 14),
+                (32, 3, 14),
+                (32, 2, 0),
+                (24, 3, 14),
+                (16, 0, 0),
+            ] {
+                let walk = walk.min(depth as u32);
+                let (x, y) = (wave(depth as u32, walk), wave(depth as u32, walk));
+                let mut cookie = Cookie::new(depth, 2);
+                cookie.kb = kb;
+                let samples = decode(&cookie, &encode(&cookie, &x, &y, low_bytes, mix)).unwrap();
+                let want = x.iter().zip(&y).flat_map(|(&x, &y)| [x as i32, y as i32]);
+                assert!(
+                    samples.into_iter().eq(want),
+                    "{depth} {low_bytes} {kb} {mix:?} {walk}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -294,7 +349,7 @@ fn damaged_packets_are_errors_and_never_panic() {
     let good = finish(w);
     assert_eq!(decode(&mono, &good).unwrap(), [1, 2, 3]);
     malformed(&Cookie::new(16, 2), &good);
-    (0..good.len()).for_each(|cut| malformed(&mono, &good[..cut]));
+    (0..good.len() - 1).for_each(|cut| malformed(&mono, &good[..cut]));
     let mut long = good.clone();
     long[2..7].fill(0xff);
     malformed(&mono, &long);

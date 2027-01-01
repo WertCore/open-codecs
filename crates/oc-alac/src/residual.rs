@@ -11,9 +11,9 @@ pub struct Params {
 }
 
 /// A run of zeros follows once the history falls below this.
-const RUN_BELOW: u32 = 128;
+pub const RUN_BELOW: u32 = 128;
 /// The unary prefix that announces a number written out.
-const ESCAPE: u32 = 9;
+pub const ESCAPE: u32 = 9;
 
 /// Keeps the next bits of `data` at the top of a word.
 struct Bits<'a> {
@@ -76,10 +76,10 @@ impl<'a> Bits<'a> {
         self.next * 8 - self.valid as usize
     }
 
-    /// One code with Rice parameter `k`. `k` is at least 1.
-    /// Needs 41 valid bits.
+    /// One code with Rice parameter `k` of at least 1, in which a one of the
+    /// prefix counts for `(1 << unit) - 1`. Needs 41 valid bits.
     #[inline(always)]
-    fn code(&mut self, k: u32, escape_bits: u32) -> u32 {
+    fn code(&mut self, k: u32, unit: u32, escape_bits: u32) -> u32 {
         let ones = (!self.word).leading_zeros();
         if ones >= ESCAPE {
             let value = (self.word << ESCAPE) >> (64 - escape_bits);
@@ -93,7 +93,7 @@ impl<'a> Bits<'a> {
         let length = k - (low < 2) as u32;
         self.word <<= length;
         self.valid -= ones + 1 + length;
-        (ones << k) - ones + low.saturating_sub(1)
+        (ones << unit) - ones + low.saturating_sub(1)
     }
 }
 
@@ -108,7 +108,8 @@ fn limited(k: u32, limit: u32) -> u32 {
 /// Reads `out.len()` residuals starting at `bit_pos` of `data` and returns the
 /// bit position after them, or `None` if a run of zeros is longer than the
 /// packet. Past the end `data` reads as zeros, so the caller has to look at the
-/// position.
+/// position. The limit of the parameter is at least 1 and residuals have 1 to 32
+/// bits; `wide` has the rest.
 pub fn read(data: &[u8], bit_pos: usize, params: &Params, out: &mut [i32]) -> Option<usize> {
     let mult = params.history_mult;
     // The history is a 32-bit number, so without a limit the parameter would
@@ -126,7 +127,7 @@ pub fn read(data: &[u8], bit_pos: usize, params: &Params, out: &mut [i32]) -> Op
             k = limited(k, max_rice);
         }
         let kept = history.wrapping_sub(history.wrapping_mul(mult) >> 9);
-        let code = bits.code(k, params.escape_bits).wrapping_add(after_run);
+        let code = bits.code(k, k, params.escape_bits).wrapping_add(after_run);
         after_run = 0;
         // Even codes are the positive residuals.
         out[i] = (code >> 1) as i32 ^ -((code & 1) as i32);
@@ -138,8 +139,10 @@ pub fn read(data: &[u8], bit_pos: usize, params: &Params, out: &mut [i32]) -> Op
         history = kept.wrapping_add(code.wrapping_mul(mult));
         if history < RUN_BELOW && i < out.len() {
             bits.refill();
-            let k = (history.leading_zeros() - 24 + ((history + 16) >> 6)).min(max_rice);
-            let run = bits.code(k, 16) as usize;
+            // In CoreAudio the limit is not for the number of bits here, only
+            // for what the prefix counts. It takes one below 9 to see that.
+            let k = history.leading_zeros() - 24 + ((history + 16) >> 6);
+            let run = bits.code(k, k.min(max_rice), 16) as usize;
             out.get_mut(i..i + run)?.fill(0);
             i += run;
             history = 0;

@@ -81,7 +81,7 @@ pub struct Channel {
     pub shift: u32,
     pub rice_modifier: u32,
     pub coefs: Vec<i16>,
-    pub residuals: Vec<i32>,
+    pub residuals: Vec<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -96,10 +96,22 @@ pub struct Element {
 }
 
 pub fn write_verbatim(w: &mut BitWriter, tag: u32, bits: u32, width: usize, samples: &[i32]) {
+    write_narrow(w, tag, bits, 0, width, samples);
+}
+
+/// Verbatim samples of `bits` bits in an element that says `low_bytes`.
+pub fn write_narrow(
+    w: &mut BitWriter,
+    tag: u32,
+    bits: u32,
+    low_bytes: u32,
+    width: usize,
+    samples: &[i32],
+) {
     let mask = (((1u64 << bits) - 1) & 0xffff_ffff) as u32;
     w.u(tag, 3);
     w.u(0, 16);
-    w.u(0b1001, 4);
+    w.u(0b1001 | low_bytes << 1, 4);
     w.u((samples.len() / width) as u32, 32);
     for &s in samples {
         w.u(s as u32 & mask, bits);
@@ -137,65 +149,95 @@ impl Element {
     }
 }
 
-fn write_code(w: &mut BitWriter, value: u32, k: u32, escape_bits: u32) {
-    let unit = (1u32 << k) - 1;
+fn write_code(w: &mut BitWriter, value: u64, k: u32, unit: u64, escape_bits: u32) {
     let (ones, rest) = match unit {
         0 => (value, 0),
         _ => (value / unit, value % unit),
     };
     if ones > 8 {
         w.u(0x1ff, 9);
-        w.u(value & (u32::MAX >> (32 - escape_bits)), escape_bits);
+        w.u((value >> 32) as u32, escape_bits.saturating_sub(32));
+        w.u(value as u32, escape_bits.min(32));
         return;
     }
-    w.u(((1 << ones) - 1) << 1, ones + 1);
+    w.u(((1 << ones) - 1) << 1, ones as u32 + 1);
     if rest > 0 {
-        w.u(rest + 1, k);
+        w.u(rest as u32 + 1, k);
     } else if k > 0 {
         w.u(0, k - 1);
     }
 }
 
 fn write_residuals(w: &mut BitWriter, cookie: &Cookie, c: &Channel, bits: u32) {
-    let mult = cookie.pb as u32 * c.rice_modifier / 4;
-    let mut history = cookie.mb as u32;
+    let mult = cookie.pb as u64 * c.rice_modifier as u64 / 4;
+    let limit = cookie.kb as u32;
+    let unit = |k: u32| (1u64 << k.min(limit)) - 1;
+    let mut history = cookie.mb as u64;
     let mut after_run = 0;
     let mut i = 0;
     while i < c.residuals.len() {
         let r = c.residuals[i];
-        let code = if r < 0 {
-            !((r as u32) << 1)
-        } else {
-            (r as u32) << 1
-        };
-        let k = (31 - ((history >> 9) + 3).leading_zeros()).min(cookie.kb as u32);
-        write_code(w, code.wrapping_sub(after_run), k, bits);
+        let code = if r < 0 { !(r << 1) } else { r << 1 } as u64;
+        let k = (63 - ((history >> 9) + 3).leading_zeros()).min(limit);
+        write_code(w, code - after_run, k, unit(k), bits);
         after_run = 0;
         i += 1;
         if code > 0xffff {
             history = 0xffff;
             continue;
         }
-        history = history
-            .wrapping_add(code.wrapping_mul(mult))
-            .wrapping_sub(history.wrapping_mul(mult) >> 9);
+        // In 32 bits, like CoreAudio.
+        let kept = history as u32 - ((history * mult) as u32 >> 9);
+        history = kept.wrapping_add((code * mult) as u32) as u64;
         if history < 128 && i < c.residuals.len() {
-            let run = c.residuals[i..]
-                .iter()
-                .take(0xffff)
-                .take_while(|&&r| r == 0)
-                .count();
+            let left = c.residuals[i..].iter().take(0xffff);
+            let run = left.take_while(|&&r| r == 0).count();
             let log = match history {
                 0 => -1,
-                h => 31 - h.leading_zeros() as i32,
+                h => 63 - h.leading_zeros() as i32,
             };
-            let k = ((7 - log) as u32 + (history + 16) / 64).min(cookie.kb as u32);
-            write_code(w, run as u32, k, 16);
+            let k = (7 - log) as u32 + (history as u32 + 16) / 64;
+            write_code(w, run as u64, if limit == 0 { 0 } else { k }, unit(k), 16);
             i += run;
             history = 0;
             after_run = 1;
         }
     }
+}
+
+/// The residuals with which a predictor gives `samples` of `bits` bits, as the
+/// format is described, in numbers that do not overflow.
+pub fn predict(samples: &[i64], coefs: &[i16], shift: u32, bits: u32) -> Vec<i64> {
+    let wrap = |x: i64| x << (64 - bits) >> (64 - bits);
+    let order = coefs.len();
+    let mut coefs: Vec<i64> = coefs.iter().map(|&c| c as i64).collect();
+    let mut out = Vec::new();
+    for (i, &sample) in samples.iter().enumerate() {
+        if i <= order || order == 31 {
+            out.push(wrap(sample - if i > 0 { samples[i - 1] } else { 0 }));
+            continue;
+        }
+        if order == 0 {
+            out.push(sample);
+            continue;
+        }
+        let base = samples[i - order - 1];
+        let ago = |j: usize| samples[i - 1 - j];
+        let sum: i64 = (0..order).map(|j| coefs[j] * (ago(j) - base)).sum();
+        let residual = wrap(sample - base - ((sum + (1 << shift >> 1)) >> shift));
+        out.push(residual);
+        let sign = residual.signum();
+        let mut left = residual;
+        for j in (0..order).rev() {
+            if left * sign <= 0 {
+                break;
+            }
+            let towards = (base - ago(j)).signum() * sign;
+            coefs[j] -= towards;
+            left -= ((base - ago(j)) * towards >> shift) * (order - j) as i64;
+        }
+    }
+    out
 }
 
 pub fn finish(mut w: BitWriter) -> Vec<u8> {

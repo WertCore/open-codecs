@@ -19,11 +19,13 @@
 //!
 //! * `cookie` - the decoder configuration in the container;
 //! * `residual` - the adaptive Rice code of the prediction residuals;
-//! * `predict` - the adaptive linear predictor.
+//! * `predict` - the adaptive linear predictor;
+//! * `wide` - both again, slowly, for what no encoder writes.
 
 mod cookie;
 mod predict;
 mod residual;
+mod wide;
 
 use std::fmt;
 
@@ -77,6 +79,7 @@ pub struct Decoder {
     config: Config,
     /// The channels of one element.
     work: [Vec<i32>; 2],
+    wide: [Vec<i64>; 2],
     simd: bool,
 }
 
@@ -85,6 +88,7 @@ impl Decoder {
         Decoder {
             config,
             work: [Vec::new(), Vec::new()],
+            wide: [Vec::new(), Vec::new()],
             simd: true,
         }
     }
@@ -121,10 +125,14 @@ impl Decoder {
         let mut bits = BitReader::new(packet);
         let mut done = 0;
         let mut frames = 0;
-        loop {
+        // Like CoreAudio, do not look at what follows the last channel: an end
+        // element, as a rule.
+        while done < channels {
             let width = match bits.u(3)? {
                 element::MONO | element::LFE => 1,
                 element::PAIR => 2,
+                // CoreAudio refuses these before the last channel, and no
+                // description says what they have in ALAC.
                 element::COUPLING => return Err(Error::Unsupported("a coupling channel element")),
                 element::PROGRAM => return Err(Error::Unsupported("a program config element")),
                 element::DATA => {
@@ -135,7 +143,7 @@ impl Decoder {
                     skip_fill(&mut bits)?;
                     continue;
                 }
-                _ => break,
+                _ => return Err(Error::Malformed("fewer channels than the cookie says")),
             };
             // The number of the element, and twelve bits without a meaning.
             bits.skip(16)?;
@@ -155,11 +163,6 @@ impl Decoder {
             if done + width > channels {
                 return Err(Error::Malformed("more channels than the cookie says"));
             }
-            // All layouts of more than two channels start with the centre, so
-            // pairs follow an odd number of channels.
-            if width == 2 && channels > 2 && done % 2 == 0 {
-                return Err(Error::Unsupported("channel pairs out of the usual order"));
-            }
             if done == 0 {
                 frames = count;
                 out.resize(start + count * channels, 0);
@@ -168,27 +171,39 @@ impl Decoder {
             }
             let out = &mut out[start..];
             let places = &places[done..done + width];
+            let mut low_bits = 8 * low_bytes;
+            if low_bits > self.config.bit_depth {
+                return Err(Error::Malformed("more bytes shifted off than there are"));
+            }
+            // Verbatim samples have all their bits, whatever the element says of
+            // bytes shifted off; in CoreAudio only those of pairs.
+            if verbatim && width == 2 {
+                low_bits = 0;
+            }
             if verbatim {
-                if low_bytes != 0 {
-                    return Err(Error::Unsupported("shifted off bytes of verbatim samples"));
-                }
-                self.verbatim(&mut bits, out, places)?;
+                self.verbatim(&mut bits, self.config.bit_depth - low_bits, out, places)?;
             } else {
-                self.compressed(&mut bits, count, 8 * low_bytes, out, places)?;
+                self.compressed(&mut bits, count, low_bits, out, places)?;
             }
             done += width;
-        }
-        if done < channels {
-            return Err(Error::Malformed("fewer channels than the cookie says"));
         }
         Ok(frames)
     }
 
-    fn verbatim(&self, bits: &mut BitReader, out: &mut [i32], places: &[usize]) -> Result<()> {
-        let depth = self.config.bit_depth;
+    /// Samples of `width` bits as they are.
+    fn verbatim(
+        &self,
+        bits: &mut BitReader,
+        width: u32,
+        out: &mut [i32],
+        places: &[usize],
+    ) -> Result<()> {
+        if width == 0 {
+            return Ok(());
+        }
         for frame in out.chunks_exact_mut(self.config.channels) {
             for &place in places {
-                frame[place] = predict::wrap(bits.u(depth)? as i32, depth);
+                frame[place] = predict::wrap(bits.u(width)? as i32, width);
             }
         }
         Ok(())
@@ -204,22 +219,12 @@ impl Decoder {
     ) -> Result<()> {
         let config = &self.config;
         let width = places.len();
-        if low_bits != 0 && !matches!((config.bit_depth, low_bits), (24, 8 | 16) | (32, 8 | 16)) {
-            return Err(Error::Unsupported(
-                "shifted off bytes other than one or two of 24 or 32 bits",
-            ));
-        }
         // The difference of two channels takes one bit more than they do.
         let sample_bits = config.bit_depth - low_bits + width as u32 - 1;
-        if sample_bits > 32 {
-            return Err(Error::Unsupported("32-bit channel pairs without shift"));
-        }
-        let mix_shift = bits.u(8)?;
+        // Only the low five bits count in CoreAudio.
+        let mix_shift = bits.u(8)? & 31;
         // CoreAudio takes the weight as signed. Encoders write 0 to 4.
         let mix_weight = bits.u(8)? as u8 as i8 as i32;
-        if width == 2 && mix_shift > 31 {
-            return Err(Error::Unsupported("a stereo shift over 31"));
-        }
 
         let mut predictors = [Predictor::default(); 2];
         let mut params = [Params::default(); 2];
@@ -247,6 +252,44 @@ impl Decoder {
             return Err(Error::Malformed("the packet ends early"));
         }
         bits.set_bit_pos(low_at + low_len);
+        let mut low = Low {
+            data: bits.data(),
+            bit_pos: low_at,
+            bits: low_bits,
+            // CoreAudio reads them for the other depths as well, for nothing.
+            kept: matches!(config.bit_depth, 24 | 32),
+        };
+        if !(1..=32).contains(&sample_bits) || config.max_rice == 0 {
+            for c in 0..width {
+                let x = &mut self.wide[c];
+                x.resize(count, 0);
+                wide::read(bits, &params[c], x)?;
+                if extra_delta[c] {
+                    let delta = Predictor {
+                        order: predict::DELTA_ORDER,
+                        ..predictors[c]
+                    };
+                    wide::restore(&delta, x, sample_bits);
+                }
+                wide::restore(&predictors[c], x, sample_bits);
+            }
+            for (i, frame) in out.chunks_exact_mut(config.channels).enumerate() {
+                let (x, y) = (self.wide[0][i], self.wide[width - 1][i]);
+                let (left, right) = if width == 1 || mix_weight == 0 {
+                    (x, y)
+                } else {
+                    let right = x - (y * i64::from(mix_weight) >> mix_shift);
+                    (right + y, right)
+                };
+                for (&place, sample) in places.iter().zip([left, right]) {
+                    frame[place] = low.join(sample as i32);
+                    if config.bit_depth < 32 {
+                        frame[place] = predict::wrap(frame[place], config.bit_depth);
+                    }
+                }
+            }
+            return Ok(());
+        }
         for c in 0..width {
             let x = &mut self.work[c];
             x.resize(count, 0);
@@ -262,11 +305,6 @@ impl Decoder {
         }
 
         let channels = config.channels;
-        let mut low = Low {
-            data: bits.data(),
-            bit_pos: low_at,
-            bits: low_bits,
-        };
         let [x, y] = &mut self.work;
         if let [place] = *places {
             predict::restore(&predictors[0], x, sample_bits, self.simd);
@@ -318,13 +356,14 @@ struct Low<'a> {
     data: &'a [u8],
     bit_pos: usize,
     bits: u32,
+    kept: bool,
 }
 
 impl Low<'_> {
-    /// Puts the next low bits below `high`. Up to 16 bits.
+    /// Puts the next low bits below `high`.
     #[inline(always)]
     fn join(&mut self, high: i32) -> i32 {
-        if self.bits == 0 {
+        if self.bits == 0 || !self.kept {
             return high;
         }
         let at = self.bit_pos >> 3;

@@ -111,15 +111,22 @@ a7ed6634d0099f55 shift 12
 f7d73b2a73a3e110 shift 14
 e18ecb8d2670c003 shift 15
 3422b8be346676ab 16 bits 1 channels 0 low bytes
+bd9d4b57663c036f 16 bits 1 channels 1 low bytes
+4fc4ccae2e5184d2 16 bits 2 channels 1 low bytes
+6ebb24f650cff170 16 bits 2 channels 2 low bytes
 9ec7dc6352b60e64 20 bits 1 channels 0 low bytes
+010735ee4dac6d3a 20 bits 1 channels 1 low bytes
+0b57e3da58949ae1 20 bits 1 channels 2 low bytes
 01ca176c2c4119d3 20 bits 2 channels 0 low bytes
+8f11f00b144cfd56 20 bits 2 channels 1 low bytes
+852c33f5a782b35e 20 bits 2 channels 2 low bytes
 e8a188e5710ab5ff 24 bits 1 channels 0 low bytes
 af90cabdb32a114b 24 bits 1 channels 1 low bytes
 6ba346357a6b797f 24 bits 1 channels 2 low bytes
 98c29b1fb9762034 24 bits 2 channels 0 low bytes
 feac817fd5254cd6 24 bits 2 channels 1 low bytes
 428267aab431ef55 24 bits 2 channels 2 low bytes
-4887cb53a4a667a5 32 bits 1 channels 0 low bytes
+1c2ffc5f2863827c 32 bits 1 channels 0 low bytes
 a3fca26a1175cbb4 32 bits 1 channels 1 low bytes
 17f343f1b12d7fbc 32 bits 1 channels 2 low bytes
 13df1562ed1e1927 32 bits 2 channels 1 low bytes
@@ -141,6 +148,12 @@ e2a559da7518d94a mix 255 >> 0 at 24 bits
 c6b3a24e43f33151 mix 255 >> 0 at 32 bits
 98e40c2abe6f87f3 mix 200 >> 2 at 24 bits
 410e80566df1e6dc mix 200 >> 2 at 32 bits
+04607005ec6cab5e mix 1 >> 32 at 24 bits
+fafd8e11da9d2600 mix 1 >> 32 at 32 bits
+8ea65b7398d84ca1 mix 3 >> 35 at 24 bits
+544275520ff0813f mix 3 >> 35 at 32 bits
+1d6c79dde33832bc mix 200 >> 255 at 24 bits
+bf62bc1edabc877f mix 200 >> 255 at 32 bits
 43acb7b745c86ecf cookie 0 10 14 with residuals of 3 bits
 4a9f8effa526c8a3 cookie 0 10 14 with residuals of 16 bits
 672d4b868888b24f cookie 1 0 14 with residuals of 3 bits
@@ -155,6 +168,16 @@ b33a4ced0b9a63d2 cookie 40 255 14 with residuals of 16 bits
 6f2ac028ebd36a2e cookie 255 10 14 with residuals of 16 bits
 92a9f267646e4509 cookie 255 255 16 with residuals of 3 bits
 0bee9942d2eae8b9 cookie 255 255 16 with residuals of 16 bits
+d970930759e49730 cookie 40 10 1 with residuals of 3 bits
+57ea70d97969b723 cookie 40 10 1 with residuals of 16 bits
+d2662099de464091 cookie 40 10 2 with residuals of 3 bits
+5db8dd8c09ca425a cookie 40 10 2 with residuals of 16 bits
+844be82b5ef34172 cookie 10 200 2 with residuals of 3 bits
+2b9812d474bbe056 cookie 10 200 2 with residuals of 16 bits
+28ab3ab0f393653e cookie 4 0 3 with residuals of 3 bits
+99f133f2b0fcd8b8 cookie 4 0 3 with residuals of 16 bits
+164faf0abffcd594 cookie 1 40 4 with residuals of 3 bits
+6dc48fabba2bc6b0 cookie 1 40 4 with residuals of 16 bits
 f9c2121ece3ea613 cookie 40 10 4 with residuals of 3 bits
 497b2a971f1c818f cookie 40 10 4 with residuals of 16 bits
 139d8f1ecd6c26b1 cookie 40 10 5 with residuals of 3 bits
@@ -177,9 +200,32 @@ ed0df3370b429c9e 300 samples
 359afdb065f162d4 data before
 359afdb065f162d4 data after
 359afdb065f162d4 long aligned data before
+5a0f99b5a0687c1c no end
+5a0f99b5a0687c1c a program config after
+5a0f99b5a0687c1c a coupling channel after
 11aef89f299cbf72 reserved bits
 2598fa3ff956d256 verbatim 16 bits 1
 fd0c88e720e99cdf verbatim 16 bits 2
 517b7bef9ead22a8 verbatim 20 bits 2
 f85667d46113cf23 verbatim 24 bits 1
 0111cc33ce641647 verbatim 32 bits 2
+316917965c135806 verbatim 16 bits 1 with 1 low bytes
+6e431751526de325 verbatim 16 bits 1 with 2 low bytes
+4740bfd0c3eb5ae1 verbatim 16 bits 2 with 1 low bytes
+7cde2ec393536cc0 verbatim 16 bits 2 with 2 low bytes
+c8ac0d4035b38b7b verbatim 20 bits 1 with 1 low bytes
+14d7fc43b8256f6d verbatim 20 bits 1 with 2 low bytes
+bd7b4e5074c336a9 verbatim 20 bits 2 with 1 low bytes
+ba031a508ed3e6be verbatim 20 bits 2 with 2 low bytes
+6bb823ebd06f2ada verbatim 24 bits 1 with 1 low bytes
+511a0b80c8e5fbe0 verbatim 24 bits 1 with 2 low bytes
+6e431751526de325 verbatim 24 bits 1 with 3 low bytes
+2c9ff0ff6044202b verbatim 24 bits 2 with 1 low bytes
+188daedc78c55709 verbatim 24 bits 2 with 2 low bytes
+b91e16d37960b0fe verbatim 24 bits 2 with 3 low bytes
+7fdc708eca42a78d verbatim 32 bits 1 with 1 low bytes
+c1319f02565ffd64 verbatim 32 bits 1 with 2 low bytes
+4610c33691e7211f verbatim 32 bits 1 with 3 low bytes
+e45daa4818bab959 verbatim 32 bits 2 with 1 low bytes
+c290c25964cba274 verbatim 32 bits 2 with 2 low bytes
+7b7028304d3f2303 verbatim 32 bits 2 with 3 low bytes

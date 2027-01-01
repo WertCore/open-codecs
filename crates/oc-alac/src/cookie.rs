@@ -7,9 +7,9 @@ use crate::{Error, Result};
 pub const MAX_CHANNELS: usize = 8;
 
 /// The longest packet this decoder takes, in samples per channel. Encoders
-/// write 4096, and CoreAudio takes no more than that; the field has 32 bits,
+/// write 4096, and CoreAudio takes no more than that. The field has 32 bits,
 /// which a damaged file could turn into gigabytes of buffers.
-pub const MAX_FRAME_LENGTH: u32 = 1 << 14;
+pub const MAX_FRAME_LENGTH: u32 = 1 << 20;
 
 /// The size of `ALACSpecificConfig`.
 const CONFIG_LEN: usize = 24;
@@ -91,11 +91,6 @@ impl Config {
         if rest[4] != 0 {
             return Err(Error::Unsupported("a stream version other than 0"));
         }
-        // Encoders write 14. Below 4 CoreAudio does something else, which is
-        // not described anywhere.
-        if config.max_rice < 4 {
-            return Err(Error::Unsupported("a Rice limit below 4"));
-        }
         if !matches!(config.bit_depth, 16 | 20 | 24 | 32) {
             return Err(Error::Unsupported(
                 "a bit depth other than 16, 20, 24 or 32",
@@ -105,7 +100,7 @@ impl Config {
             return Err(Error::Unsupported("a channel count outside 1 to 8"));
         }
         if config.frame_length == 0 || config.frame_length > MAX_FRAME_LENGTH {
-            return Err(Error::Unsupported("packets of no or over 16384 samples"));
+            return Err(Error::Unsupported("packets of no or over 1048576 samples"));
         }
         Ok(config)
     }
