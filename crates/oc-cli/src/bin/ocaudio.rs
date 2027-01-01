@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use oc_aac::{AdtsReader, Decoder};
-use oc_cli::new_file;
+use oc_cli::output::check_paths;
 use oc_cli::sound::Played;
 use oc_wav::{Format, Wav};
 
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
     } else {
         wav.to_pcm16_bytes()
     };
-    if let Err(error) = new_file::write(&args[1], &bytes) {
+    if let Err(error) = fs::write(&args[1], &bytes) {
         eprintln!("{}: {error}", args[1]);
         return ExitCode::FAILURE;
     }
@@ -113,7 +113,7 @@ fn is_incomplete(path: &str, data: &[u8]) -> bool {
 /// Converts a file of the formats that are decoded packet by packet. `None` is
 /// for all others.
 fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, String> {
-    new_file::check_paths(input, output)?;
+    check_paths(input, output)?;
     let file = fs::File::open(input).map_err(|error| error.to_string())?;
     let Some(mut track) = oc_cli::sound::open(Box::new(file))? else {
         return Ok(None);

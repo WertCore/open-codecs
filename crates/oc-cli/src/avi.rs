@@ -22,17 +22,15 @@
 //!
 //! Sizes and frame counts are patched once the last frame is written.
 
-use std::io::{self, Seek, SeekFrom, Write};
-use std::path::Path;
-
-use crate::new_file::NewFile;
+use std::fs::File;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
 const AVIF_HASINDEX: u32 = 0x10;
 const AVIIF_KEYFRAME: u32 = 0x10;
 
 /// Converts one 8 bit 4:2:0 frame to bottom-up BGR24 and appends it.
 pub struct AviWriter {
-    out: NewFile,
+    out: BufWriter<File>,
     width: usize,
     height: usize,
     /// Bytes per output row including the DWORD alignment padding.
@@ -55,7 +53,7 @@ pub struct AviWriter {
 impl AviWriter {
     /// Creates the file and writes a header for `width`x`height` at `fps`.
     pub fn create(path: &str, width: usize, height: usize, fps: f64) -> io::Result<AviWriter> {
-        let mut out = NewFile::create(Path::new(path))?;
+        let mut out = BufWriter::new(File::create(path)?);
         let row_bytes = (width * 3 + 3) & !3;
         let frame_bytes = row_bytes * height;
 

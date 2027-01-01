@@ -133,7 +133,12 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
             outcome.errors.push(format!("{played:?}"));
         }
         Err(error) => {
-            assert!(!path.exists(), "a file after {error}");
+            // There is a file if there was sound before the error, and it is whole.
+            if let Ok(output) = std::fs::read(&path) {
+                std::fs::remove_file(&path).expect("remove the output");
+                let wave = oc_wav::Index::open(&mut Cursor::new(&output)).expect("a WAVE file");
+                assert!(wave.data.1 > 0 && !wave.cut, "{error}");
+            }
             outcome.errors.push(error);
         }
     }

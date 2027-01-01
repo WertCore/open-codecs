@@ -1,7 +1,6 @@
-use std::io::{self, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-
-use crate::new_file::NewFile;
 
 /// What a WAVE file says of its samples.
 #[derive(Clone, Copy, Debug)]
@@ -15,8 +14,11 @@ pub struct Format {
     pub mask: u32,
 }
 
-/// Writes a file that is there only when it is whole. One that was there before
-/// stays until then.
+/// What the header says of the length where it cannot be corrected at the end.
+const ENDLESS: u64 = 0xFFFF_0000;
+
+/// Writes a file that is opened for the first samples, so that one which was there
+/// stays if there are none.
 pub struct Writer {
     path: PathBuf,
     format: Format,
@@ -25,7 +27,9 @@ pub struct Writer {
     pub(super) written: u64,
     bytes: Vec<u8>,
     /// Not before the first samples.
-    file: Option<NewFile>,
+    file: Option<BufWriter<File>>,
+    /// Not a pipe.
+    can_seek: bool,
 }
 
 impl Writer {
@@ -37,6 +41,7 @@ impl Writer {
             written: 0,
             bytes: Vec::new(),
             file: None,
+            can_seek: true,
         }
     }
 
@@ -105,6 +110,9 @@ impl Writer {
     }
 
     fn append(&mut self, written: u64) -> Result<(), String> {
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
         let bytes = std::mem::take(&mut self.bytes);
         let result = self.file().and_then(|file| file.write_all(&bytes));
         self.bytes = bytes;
@@ -112,12 +120,13 @@ impl Writer {
         result.map_err(|error| self.failed(error))
     }
 
-    fn file(&mut self) -> io::Result<&mut NewFile> {
+    fn file(&mut self) -> io::Result<&mut BufWriter<File>> {
         if self.file.is_none() {
-            let header = self.header(0).map_or(0, |header| header.len());
-            let mut file = NewFile::create(&self.path)?;
-            // Not a WAVE file until it is complete.
-            file.write_all(&vec![0; header])?;
+            let mut file = File::create(&self.path)?;
+            self.can_seek = file.stream_position().is_ok();
+            let length = if self.can_seek { 0 } else { ENDLESS };
+            let mut file = BufWriter::new(file);
+            file.write_all(&self.header(length).unwrap_or_default())?;
             self.file = Some(file);
         }
         self.file
@@ -125,19 +134,27 @@ impl Writer {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
-    /// Writes the header. Without this, there is no file.
-    pub fn finish(mut self) -> Result<(), String> {
+    /// Whether there is a file, or a part of one.
+    pub fn has_begun(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Corrects the header, and makes a file if there were no samples.
+    pub fn finish(&mut self) -> Result<(), String> {
         let header = self.header(self.written)?;
         let odd = !self.raw && self.written % 2 != 0;
         let result = self.file().and_then(|file| {
             file.write_all(&[0][..odd as usize])?;
-            if !header.is_empty() {
+            file.flush()
+        });
+        let result = result.and_then(|()| match &mut self.file {
+            Some(file) if self.can_seek && !header.is_empty() => {
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(&header)?;
+                file.flush()
             }
-            Ok(())
+            _ => Ok(()),
         });
-        let result = result.and_then(|()| self.file.take().map_or(Ok(()), NewFile::finish));
         result.map_err(|error| self.failed(error))
     }
 }

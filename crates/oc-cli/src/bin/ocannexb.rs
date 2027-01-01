@@ -5,9 +5,8 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
 
-use oc_cli::new_file::{check_paths, NewFile};
+use oc_cli::output::check_paths;
 
 fn usage() -> ! {
     eprintln!("usage: ocannexb <input.mp4> <output.hevc>");
@@ -50,7 +49,18 @@ fn main() {
         std::process::exit(1);
     }
     let mut file = File::open(&args[1]).expect("open failed");
-    let mut out = NewFile::create(Path::new(&args[2])).expect("create failed");
+    let read = |file: &mut File, index: usize| {
+        let (offset, size) = table[index];
+        oc_mp4::read_at(file, offset, size as usize).unwrap_or_else(|e| {
+            if index > 0 {
+                eprintln!("{}: has the {} sample(s) before the error", args[2], index);
+            }
+            eprintln!("sample {}: {}", index, e);
+            std::process::exit(1);
+        })
+    };
+    let first = read(&mut file, 0);
+    let mut out = File::create(&args[2]).expect("create failed");
 
     // Parameter sets first, the same order the MP4 sample entry lists them.
     if let Some(hvcc) = &entry.hvc_c {
@@ -61,15 +71,18 @@ fn main() {
             }
         }
     }
-    let mut samples = 0usize;
-    for &(offset, size) in table.iter() {
-        let data = oc_mp4::read_at(&mut file, offset, size as usize).expect("read sample");
-        for nal in oc_mp4::sample_nals(&data, &entry) {
+    for index in 0..table.len() {
+        let later;
+        let data = if index == 0 {
+            &first
+        } else {
+            later = read(&mut file, index);
+            &later
+        };
+        for nal in oc_mp4::sample_nals(data, &entry) {
             out.write_all(&[0, 0, 0, 1]).unwrap();
             out.write_all(&nal).unwrap();
         }
-        samples += 1;
     }
-    out.finish().unwrap();
-    eprintln!("wrote {} samples to {}", samples, args[2]);
+    eprintln!("wrote {} samples to {}", table.len(), args[2]);
 }

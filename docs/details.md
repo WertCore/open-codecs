@@ -538,14 +538,13 @@ anything in AVI or MPEG-TS, is read whole.
 A packet that cannot be decoded becomes silence of its length, and of a file that was cut
 off the packets that are there are decoded. Both are reported. The exit code is 0 if
 everything was there and decoded, 3 if there is a file but something was missing or
-damaged, 1 if there is no file, and 2 for wrong arguments. If a track has packets and no
+damaged, 1 after an error, and 2 for wrong arguments. If a track has packets and no
 sound comes out of them, that is an error, and so it is for pictures in the video tools.
 
-All tools write beside the output and give it its name when it is whole, so a run that
-fails leaves a file that was there before as it was. The video tools keep the pictures
-before an error if there was no such file. An output that is the input is refused. A file with more damaged
-packets than good ones and 100 is an error, so that a small file cannot be made of silence
-of any length.
+All tools open the output for the first thing that was decoded, so a run that decodes
+nothing makes no file and leaves an older one as it was. If an error comes later, what
+was decoded before remains, as a WAVE or AVI file with the right length; the message says
+so and the exit code is 1. An output that is the input is refused.
 
 ```
 ocaudio input.aac output.wav          # 16-bit PCM WAVE

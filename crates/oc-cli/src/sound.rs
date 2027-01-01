@@ -74,6 +74,8 @@ fn play<T: Copy + Default>(
     let mut packet = Vec::new();
     let mut samples = Vec::new();
     let mut number = 0;
+    // Silence from before the first good packet, which may never come.
+    let mut waiting = Vec::new();
     let mut decoded = false;
     while span.left > 0 {
         let Some(frames) = packets.next(&mut packet)? else {
@@ -93,6 +95,10 @@ fn play<T: Copy + Default>(
         match result {
             Ok(used) => {
                 played.good += 1;
+                if !decoded && !samples.is_empty() {
+                    decoded = true;
+                    sink(&std::mem::take(&mut waiting))?;
+                }
                 if packets.depend_on_decoding() {
                     packets.back(packet.len() - used)?;
                 }
@@ -114,10 +120,13 @@ fn play<T: Copy + Default>(
                 samples.resize(frames as usize * channels, T::default());
             }
         }
-        decoded |= !samples.is_empty();
         let heard = span.cut(trimmed(&samples, channels, packets.trim), channels);
         played.frames += (heard.len() / channels) as u64;
-        sink(heard)?;
+        if decoded {
+            sink(heard)?;
+        } else {
+            waiting.extend_from_slice(heard);
+        }
     }
     // What is known only now.
     played.missing = packets.missing;
@@ -149,7 +158,8 @@ fn trimmed<T>(samples: &[T], channels: usize, trim: i64) -> &[T] {
 impl Track {
     /// Decodes into a WAVE file, or with `raw` into interleaved floats without a
     /// header. Lossless sound keeps its bit depth, other sound becomes 16 bits.
-    /// After an error there is no file.
+    /// Nothing is written before there is sound. If an error comes later, what was
+    /// there until then is a whole file, and the message says so.
     pub fn write(&mut self, path: &Path, raw: bool) -> Result<Played, String> {
         let format = Format {
             channels: self.channels as u16,
@@ -163,9 +173,17 @@ impl Track {
         if self.length.is_some() {
             writer.has_room_for(self.most_frames().saturating_mul(self.channels as u64))?;
         }
-        let played = self.decode_into(&mut writer)?;
-        writer.finish()?;
-        Ok(played)
+        let result = self.decode_into(&mut writer);
+        if result.is_ok() || writer.has_begun() {
+            let finished = writer.finish();
+            if result.is_ok() {
+                finished?;
+            }
+        }
+        result.map_err(|error| match writer.has_begun() {
+            true => format!("{error}; {} has the sound before that", path.display()),
+            false => error,
+        })
     }
 }
 
