@@ -178,6 +178,14 @@ impl Encoder {
             }
             _ => return Err(Error::InvalidQp),
         }
+        for (name, v) in [("tree", config.tree), ("adaptive", config.adaptive)] {
+            if !(0.0..=10.0).contains(&v) {
+                return Err(Error::InvalidOption(name));
+            }
+        }
+        if config.first_pass.iter().any(|s| !(-60.0..=60.0).contains(&s.base) || s.bits > 1 << 40) {
+            return Err(Error::InvalidOption("first_pass"));
+        }
         let (n, d) = config.fps;
         if n == 0 || d == 0 || !(0.1..=1000.0).contains(&(n as f64 / d as f64)) {
             return Err(Error::InvalidRate);
@@ -547,7 +555,7 @@ impl<T: Pixel> Inner<T> {
         ];
         self.fresh.push((self.taken, Arc::new(source)));
         self.taken += 1;
-        let ahead = if self.config.stress.is_some() { 0 } else { self.config.lookahead };
+        let ahead = if self.config.stress.is_some() { 0 } else { self.config.lookahead.min(250) };
         if self.waiting.len() + self.fresh.len() < self.config.group + ahead {
             return Vec::new();
         }
@@ -588,7 +596,7 @@ impl<T: Pixel> Inner<T> {
     /// Codes as many groups as can be decided on.
     fn go_on(&mut self, all: bool) -> Vec<Packet> {
         let mut out = Vec::new();
-        let ahead = if self.config.stress.is_some() { 0 } else { self.config.lookahead };
+        let ahead = if self.config.stress.is_some() { 0 } else { self.config.lookahead.min(250) };
         while !self.waiting.is_empty() && (all || self.waiting.len() >= self.config.group + ahead) {
             let size = self.next_size(0, self.key);
             let (group, key) = match size {

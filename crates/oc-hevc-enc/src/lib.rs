@@ -76,7 +76,8 @@ const NEXT_LPS: [u8; 64] = [
 /// Errors the encoder can return before any bits are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// Width/height not a multiple of the 64x64 coding tree block.
+    /// Width or height that the encoder does not take: what it takes is said
+    /// where the size is set.
     InvalidSize,
     /// QP outside 0..=51.
     InvalidQp,
@@ -88,14 +89,17 @@ pub enum Error {
     /// A rate of pictures or bits, or a buffer, that is zero, out of range or does
     /// not fit to the others.
     InvalidRate,
+    /// Another option, by its name.
+    InvalidOption(&'static str),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::InvalidSize => write!(f, "picture dimensions must be multiples of 64"),
+            Error::InvalidSize => write!(f, "pictures of this size are not supported: 4:2:0 needs even sides, of at most 8192"),
             Error::InvalidQp => write!(f, "qp must be in 0..=51"),
             Error::InputTooShort => write!(f, "input does not hold a full frame"),
+            Error::InvalidOption(name) => write!(f, "{name} is out of range"),
             Error::InvalidRate => write!(f, "the rate of pictures or bits or the buffer is out of range"),
             Error::InvalidDepth => write!(f, "bit depth is not that of the encoder, or not 8 or 10"),
         }

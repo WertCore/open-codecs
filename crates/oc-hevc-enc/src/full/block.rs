@@ -457,7 +457,9 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 cost = blocks + keep.of(counter.bits);
             }
         }
-        if !any || (!f.stress && nothing < cost) {
+        // All of it has to stay without loss.
+        let exact = f.rules.bypass && !f.stress && nothing > 0;
+        if !any || (!f.stress && !exact && nothing < cost) {
             let mut empty = trial.cu;
             empty.skip = merged;
             empty.bypass = false;

@@ -257,3 +257,57 @@ fn threads_do_not_change_the_stream() {
         }
     }
 }
+
+#[test]
+fn any_options_work_or_are_refused() {
+    let seeds: u32 = std::env::var("OC_OPTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let mut coded = 0;
+    for seed in 0..seeds {
+        let mut r = Random(seed * 2 + 1);
+        (0..3).for_each(|_| {
+            r.below(2);
+        });
+        let size = |r: &mut Random| [0, 1, 2, 4, 15, 16, 34, 64, 70, 98, 130, 208][r.below(12)];
+        let (width, height) = (size(&mut r), size(&mut r));
+        let bit_depth = [8, 10, 8, 10, 9][r.below(5)];
+        let odd = [f32::NAN, f32::INFINITY, -1.0, 1e30, 0.0, 1.0, 1.0, 2.0][r.below(8)];
+        let bits = [0, 999, 1000, 20_000, 1_000_000, 100_000_000, u64::MAX][r.below(7)];
+        let config = EncoderConfig {
+            width,
+            height,
+            bit_depth,
+            fps: [(30, 1), (1, 1), (120, 1), (30000, 1001), (0, 1), (25, 0), (u32::MAX, 1)][r.below(7).min(r.below(7))],
+            preset: Preset::ALL[r.below(6)],
+            rate: match r.below(3) {
+                0 => RateControl::Quantizer([-1, 0, 20, 51, 52, i32::MAX][r.below(6)]),
+                1 => RateControl::Quality([0.0, 17.5, 30.0, 51.0, -1.0, f32::NAN][r.below(6)]),
+                _ => RateControl::Bitrate(bits),
+            },
+            buffer: (r.below(3) == 0).then(|| Buffer { rate: bits, size: [0, 1000, 100_000, 10_000_000, u64::MAX][r.below(5)], constant: r.below(2) == 0 }),
+            signal_buffer: r.below(4) == 0,
+            first_pass: vec![Statistic { index: 0, bits: bits >> 3, class: r.below(9), base: odd }; r.below(4) * 3],
+            keyframe_interval: [0, 1, 2, 9, usize::MAX][r.below(5)],
+            group: [0, 1, 2, 3, 8, usize::MAX][r.below(6)],
+            lookahead: [0, 1, 24][r.below(3)],
+            scene_cuts: r.below(2) == 0,
+            tree: odd,
+            adaptive: [odd, 1.0][r.below(2)],
+            weighted: r.below(2) == 0,
+            threads: r.below(5),
+            slices: [0, 1, 2, 1000][r.below(4)],
+            lossless: r.below(5) == 0,
+            ..EncoderConfig::default()
+        };
+        let count = [0, 1, 2, 9, 12][r.below(5)];
+        if Encoder::new(config.clone()).is_ok() {
+            let frames: Vec<_> = (0..count).map(|t| picture(width, height, t, bit_depth)).collect();
+            let lossless = config.lossless;
+            let packets = round_trip(config, &frames);
+            coded += 1;
+            if lossless {
+                assert!(packets.iter().all(|p| p.error == [0; 3]), "seed {seed} loses something");
+            }
+        }
+    }
+    assert!(coded > seeds / 20);
+}

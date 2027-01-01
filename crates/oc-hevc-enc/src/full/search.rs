@@ -520,6 +520,9 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 for x in (0..size).step_by(n) {
                     let (from, made) = (&source[y * stride + x..], &self.prediction[c][y * ROW + x..]);
                     let sum = difference(from, stride, made, ROW, n, &mut self.buffers.residual);
+                    if f.rules.bypass && sum != 0 {
+                        return false;
+                    }
                     let by = quantizer(self.worth.scaled[c], f.depth, n.trailing_zeros());
                     if transform_and_quantize(&self.buffers.residual, n, f.depth, sum, by, &mut self.buffers.other) {
                         return false;
