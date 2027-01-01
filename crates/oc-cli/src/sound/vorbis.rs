@@ -7,7 +7,9 @@ use oc_vorbis::{Decoder, Info};
 
 use super::packets::{Packets, Source};
 use super::pages::{headers, Mapping, Note, Pages};
+use super::output::{Format, Writer};
 use super::track::{Codec, Track};
+use super::{play, Played, Span};
 
 pub struct Vorbis {
     decoder: Decoder,
@@ -42,11 +44,16 @@ pub fn ogg(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         source,
         Mapping {
             starts,
+            // The channels and the sample rate.
+            format: |packet| {
+                let bytes = packet.get(11..16).unwrap_or_default();
+                bytes.iter().fold(0, |all, &byte| all << 8 | u64::from(byte))
+            },
             samples: |_| 0,
         },
     );
     let note = pages.note();
-    let packets = Packets::of_pages(pages);
+    let packets = Packets::of_finder(Box::new(pages));
     let mut track = track([identification, comment, setup], "Ogg", packets)?;
     if let Codec::Vorbis(vorbis) = &mut track.codec {
         vorbis.pages = Some(note);
@@ -64,15 +71,11 @@ pub fn track(
     let [identification, comment, setup] = headers;
     let decoder = Decoder::from_headers(identification, comment, setup).map_err(failed)?;
     let info = decoder.info().ok_or("Vorbis headers without a format")?;
-    let order = match oc_vorbis::wave_output_order(info.channels) {
-        [] => (0..info.channels).collect(),
-        order => order.to_vec(),
-    };
     Ok(Track {
         codec: Codec::Vorbis(Box::new(Vorbis {
             decoder,
             info,
-            order,
+            order: wave_order(info.channels),
             pages: None,
             headers: 0,
             decoded: 0,
@@ -88,7 +91,47 @@ pub fn track(
     })
 }
 
+fn wave_order(channels: usize) -> Vec<usize> {
+    match oc_vorbis::wave_output_order(channels) {
+        [] => (0..channels).collect(),
+        order => order.to_vec(),
+    }
+}
+
 impl Vorbis {
+    /// Decodes all packets. Streams of another format go to files of their own.
+    pub(super) fn play(
+        &mut self,
+        packets: &mut Packets,
+        span: &mut Span,
+        writer: &mut Writer,
+    ) -> Result<Played, String> {
+        let mut all = Played::default();
+        loop {
+            let (channels, longest) = (self.info.channels, self.longest());
+            let decode = |packet: &[u8], out: &mut Vec<f32>| {
+                self.decode(packet, out).map(|()| packet.len())
+            };
+            let played = play(packets, span, channels, longest, decode, |silent, samples| {
+                writer.silence(silent, samples.len())?;
+                writer.floats(samples)
+            })?;
+            all.add(played);
+            if !packets.changes_format() {
+                return Ok(all);
+            }
+            let mut packet = Vec::new();
+            packets.next(&mut packet)?;
+            self.decode(&packet, &mut Vec::new())?;
+            writer.next_part(Format {
+                channels: self.info.channels as u16,
+                sample_rate: self.info.sample_rate,
+                bits: None,
+                mask: 0,
+            })?;
+        }
+    }
+
     /// The most samples per channel of a packet: half of the largest block.
     pub fn longest(&self) -> u32 {
         (self.info.blocksize_0.max(self.info.blocksize_1) / 2) as u32
@@ -107,10 +150,9 @@ impl Vorbis {
         let mut samples = samples.map_err(|error| error.to_string())?;
         if self.headers > 0 {
             self.headers -= 1;
-            let format = |info: Info| (info.channels, info.sample_rate);
-            if self.decoder.info().map(format) != Some(format(self.info)) {
-                let error = "unsupported: a chained Ogg stream with different parameters";
-                return Err(error.into());
+            if let Some(info) = self.decoder.info() {
+                self.info = info;
+                self.order = wave_order(info.channels);
             }
             return Ok(());
         }

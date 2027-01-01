@@ -41,14 +41,8 @@ fn main() -> ExitCode {
         }
     }
 
-    match convert(&args[0], &args[1], raw) {
-        Ok(Some(played)) if played.is_whole() => return ExitCode::SUCCESS,
-        Ok(Some(_)) => return ExitCode::from(3),
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("{}: {error}", args[0]);
-            return ExitCode::FAILURE;
-        }
+    if let Some(code) = exit_code(&args[0], convert(&args[0], &args[1], raw)) {
+        return code;
     }
     // The others need the whole file.
     let data = match fs::read(&args[0]) {
@@ -58,7 +52,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let wav = match decode(&data) {
+    let decoded = if oc_ts::is_ts(&data) {
+        let mut movie = match oc_ts::Movie::open(&data) {
+            Ok(movie) => movie,
+            Err(error) => {
+                eprintln!("{}: {error}", args[0]);
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(code) = exit_code(&args[0], convert_ts(&mut movie, &args[0], &args[1], raw)) {
+            return code;
+        }
+        decode_ts(&movie)
+    } else {
+        decode(&data)
+    };
+    let wav = match decoded {
         Ok(wav) => wav,
         Err(error) => {
             eprintln!("{}: {error}", args[0]);
@@ -116,9 +125,49 @@ fn is_incomplete(path: &str, data: &[u8]) -> bool {
 fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, String> {
     check_paths(input, output)?;
     let file = fs::File::open(input).map_err(|error| error.to_string())?;
-    let Some(mut track) = oc_cli::sound::open(Box::new(file))? else {
+    match oc_cli::sound::open(Box::new(file))? {
+        Some(track) => write(track, input, output, raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// [`convert`] for the codecs of transport streams that are decoded packet by
+/// packet.
+fn convert_ts(
+    movie: &mut oc_ts::Movie,
+    input: &str,
+    output: &str,
+    raw: bool,
+) -> Result<Option<Played>, String> {
+    let pid = movie.audio_track().map(|track| track.pid);
+    let Some(index) = pid.and_then(|pid| movie.track_index(pid)) else {
         return Ok(None);
     };
+    match oc_cli::sound::opus_in_ts(movie, index)? {
+        Some(track) => write(track, input, output, raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// What to end with, unless the file is one for another decoder.
+fn exit_code(input: &str, result: Result<Option<Played>, String>) -> Option<ExitCode> {
+    match result {
+        Ok(Some(played)) if played.is_whole() => Some(ExitCode::SUCCESS),
+        Ok(Some(_)) => Some(ExitCode::from(3)),
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("{input}: {error}");
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn write(
+    mut track: oc_cli::sound::Track,
+    input: &str,
+    output: &str,
+    raw: bool,
+) -> Result<Played, String> {
     let played = track.write(Path::new(output), raw)?;
     eprintln!(
         "{input}: {} in {}, {} Hz, {} channel(s), {} frames",
@@ -141,7 +190,15 @@ fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, Strin
     if played.left_out {
         eprintln!("{input}: {LEFT_OUT}");
     }
-    Ok(Some(played))
+    if played.parts > 1 {
+        let last = oc_cli::sound::part_path(Path::new(output), played.parts);
+        eprintln!(
+            "{input}: the format changes, so there are {} files, up to {}",
+            played.parts,
+            last.display()
+        );
+    }
+    Ok(played)
 }
 
 fn decode(data: &[u8]) -> Result<Wav, String> {
@@ -155,9 +212,6 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
     // major brand to tell it from anything else that begins with a size.
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
         return decode_mp4(data);
-    }
-    if oc_ts::is_ts(data) {
-        return decode_ts(data);
     }
     if oc_vorbis::ogg::is_ogg(data) {
         return Err("no stream in this Ogg file has a codec that can be decoded".into());
@@ -412,8 +466,7 @@ fn decode_avi(data: &[u8]) -> Result<Wav, String> {
 }
 
 /// Decode the audio track of an MPEG-TS file (AAC ADTS or MPEG audio).
-fn decode_ts(data: &[u8]) -> Result<Wav, String> {
-    let movie = oc_ts::Movie::open(data).map_err(|error| error.to_string())?;
+fn decode_ts(movie: &oc_ts::Movie) -> Result<Wav, String> {
     let track = movie
         .audio_track()
         .ok_or_else(|| "MPEG-TS has no audio track".to_string())?;
@@ -440,23 +493,6 @@ fn decode_ts(data: &[u8]) -> Result<Wav, String> {
                 sample_rate: pcm.sample_rate,
                 format: Format::F32,
                 samples: pcm.trimmed().to_vec(),
-            })
-        }
-        oc_ts::Codec::Opus => {
-            let packets = movie.track_samples(tix).map(|sample| &sample.data[..]);
-            let sound = oc_cli::sound::opus_from_ts(&track.descriptors, packets)?;
-            if let Some(error) = sound.first_error {
-                if sound.samples.is_empty() {
-                    return Err(error);
-                }
-                eprintln!("{} damaged Opus packet(s), the first is {error}", sound.damaged);
-                FRAMES_LEFT_OUT.store(true, Ordering::Relaxed);
-            }
-            Ok(Wav {
-                channels: sound.channels as u16,
-                sample_rate: 48_000,
-                format: Format::F32,
-                samples: sound.samples,
             })
         }
         other => Err(format!("unsupported MPEG-TS audio codec {}", other.name())),

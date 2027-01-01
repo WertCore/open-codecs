@@ -3,7 +3,6 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 pub use oc_mkv::Source;
 
-use super::pages::Pages;
 
 /// Where a packet is, and its samples per channel, or 0 if nobody says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,6 +13,31 @@ pub struct Place {
     /// Samples per channel to drop of what it decodes to: at its end, or if
     /// negative at its start.
     pub trim: i64,
+}
+
+/// What finds the packets of a file by its own rules.
+pub trait Finder {
+    /// Puts the next packet into `packet`, in place of what is there.
+    fn next(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Found>>;
+
+    /// Whether a part of the file so far could not be read.
+    fn is_damaged(&self) -> bool;
+
+    /// Whether the last packet was the last only of its format, and others follow.
+    /// The next one says what they are.
+    fn changes_format(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+pub struct Found {
+    /// The samples per channel, or 0 if nobody knows.
+    pub samples: u32,
+    /// See [`Place::trim`].
+    pub trim: i64,
+    /// Why there is no packet that could be decoded.
+    pub problem: Option<String>,
 }
 
 /// The packets of a track, one after the other.
@@ -39,8 +63,7 @@ enum Kind {
         place: Place,
         left: u64,
     },
-    /// Those of an Ogg file.
-    Pages(Box<Pages>),
+    Found(Box<dyn Finder>),
     /// AAC frames in a row with a header each, up to the end.
     Adts {
         end: u64,
@@ -90,8 +113,8 @@ impl Packets {
         Packets::new(source, Kind::Pieces { place, left })
     }
 
-    pub fn of_pages(pages: Pages) -> Packets {
-        Packets::new(Box::new(io::empty()), Kind::Pages(Box::new(pages)))
+    pub fn of_finder(finder: Box<dyn Finder>) -> Packets {
+        Packets::new(Box::new(io::empty()), Kind::Found(finder))
     }
 
     pub fn of_adts(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
@@ -181,10 +204,14 @@ impl Packets {
                 *left -= size;
                 (offset, size, place.frames)
             }
-            Kind::Pages(pages) => {
-                let samples = pages.next(packet)?;
-                self.left_out = pages.is_damaged();
-                return Ok(samples.map(|samples| (samples > 0).then_some(samples)));
+            Kind::Found(finder) => {
+                let found = finder.next(packet)?;
+                self.left_out = finder.is_damaged();
+                return Ok(found.map(|found| {
+                    self.trim = found.trim;
+                    self.problem = found.problem;
+                    (found.samples > 0).then_some(found.samples)
+                }));
             }
             Kind::InARow { end, size } => {
                 let size = (*size).min(end.saturating_sub(self.at));
@@ -208,6 +235,11 @@ impl Packets {
             }
         }
         Ok(Some((frames > 0).then_some(frames)))
+    }
+
+    /// See [`Finder::changes_format`].
+    pub fn changes_format(&self) -> bool {
+        matches!(&self.kind, Kind::Found(finder) if finder.changes_format())
     }
 
     /// Whether a damaged packet hides where the next one starts.

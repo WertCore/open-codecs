@@ -1,27 +1,35 @@
 //! Opus in Ogg, Matroska, MP4 and MPEG-TS.
 
 use std::cell::Cell;
+use std::io;
 use std::rc::Rc;
 
 use oc_opus::{AccessUnit, Decoder, Head, MOST_SAMPLES};
 
-use super::packets::{Packets, Source};
+use super::packets::{Finder, Found, Packets, Source};
 use super::pages::{headers, Mapping, Note, Pages};
+use super::output::{Format, Writer};
 use super::track::{Codec, Track};
+use super::{play, Played, Span};
 
 /// The rate of everything that is decoded.
 pub const RATE: u32 = 48_000;
 /// The longest packet per channel.
 pub const LONGEST: u32 = MOST_SAMPLES as u32;
-/// So much is made up where packets are missing, at most.
-const LONGEST_GAP: i64 = 2 * RATE as i64;
+/// So many samples of all channels are made up where packets are missing, at most:
+/// 2 seconds of 8 channels.
+const LARGEST_GAP: i64 = 2 * 8 * RATE as i64;
 
 pub struct Opus {
     decoder: Decoder,
     /// For each channel of a WAVE file, which one of these it is.
     order: Vec<usize>,
+    /// The speakers of a WAVE file.
+    mask: u32,
     /// Of Ogg files, whose pages say what is to be heard.
     pages: Option<Rc<Cell<Note>>>,
+    /// Of transport streams: what to drop at the start of the packet.
+    start_trim: Option<Rc<Cell<usize>>>,
     /// Of the stream in an Ogg file: packets that are no sound yet, samples to drop,
     /// and the position of the next sample.
     headers: u32,
@@ -32,6 +40,11 @@ pub struct Opus {
 
 const MAPPING: Mapping = Mapping {
     starts: oc_opus::is_head,
+    // The channels, and what they mean.
+    format: |head| {
+        let byte = |at: usize| head.get(at).copied().map_or(0, u64::from);
+        byte(9) << 8 | byte(18)
+    },
     samples: |packet| oc_opus::samples(packet).unwrap_or(0) as u32,
 };
 
@@ -44,7 +57,7 @@ pub fn ogg(mut source: Box<dyn Source>) -> Result<Result<Track, Box<dyn Source>>
     let head = Head::parse(&packets[0]).map_err(|error| error.to_string())?;
     let pages = Pages::new(source, MAPPING);
     let note = pages.note();
-    let mut track = track(head, "Ogg", Packets::of_pages(pages));
+    let mut track = track(head, "Ogg", Packets::of_finder(Box::new(pages)));
     if let Codec::Opus(opus) = &mut track.codec {
         opus.pages = Some(note);
     }
@@ -59,7 +72,9 @@ pub fn track(head: Head, container: &'static str, packets: Packets) -> Track {
         codec: Codec::Opus(Box::new(Opus {
             decoder: Decoder::new(head),
             order,
+            mask,
             pages: None,
+            start_trim: None,
             headers: 0,
             skip: 0,
             position: None,
@@ -75,60 +90,139 @@ pub fn track(head: Head, container: &'static str, packets: Packets) -> Track {
     }
 }
 
-/// What the PES packets of a transport stream decode to.
-pub struct FromTs {
-    pub channels: usize,
-    pub samples: Vec<f32>,
-    /// What was wrong with the first damaged access unit, and how many there are.
-    pub first_error: Option<String>,
-    pub damaged: u64,
+/// The access units of PES packets, which are in memory.
+struct Units {
+    packets: Vec<oc_ts::Sample>,
+    /// The packet with the next unit, and where that starts.
+    packet: usize,
+    at: usize,
+    start_trim: Rc<Cell<usize>>,
+    /// The samples of the last unit, which a damaged one has as well.
+    samples: u32,
+    damaged: bool,
 }
 
-/// Decodes a stream of a transport stream with these descriptors.
-pub fn from_ts<'a>(
-    descriptors: &[u8],
-    packets: impl Iterator<Item = &'a [u8]>,
-) -> Result<FromTs, String> {
-    let head = Head::parse_descriptors(descriptors).map_err(|error| error.to_string())?;
-    let channels = head.channels;
-    let mut track = track(head, "MPEG-TS", Packets::none());
-    let Codec::Opus(opus) = &mut track.codec else {
-        unreachable!("the codec of this track");
-    };
-    let mut result = FromTs {
-        channels,
-        samples: Vec::new(),
-        first_error: None,
-        damaged: 0,
-    };
-    for mut rest in packets {
-        while !rest.is_empty() {
-            let start = result.samples.len();
-            let unit = AccessUnit::parse(rest).map_err(|error| error.to_string());
-            let decoded = unit.and_then(|(unit, after)| {
-                rest = after;
-                opus.decode(unit.packet, &mut result.samples)?;
-                let frames = (result.samples.len() - start) / channels;
-                let end = frames.saturating_sub(unit.end_trim);
-                result.samples.truncate(start + end * channels);
-                let skip = unit.start_trim.min(end) * channels;
-                result.samples.drain(start..start + skip);
-                Ok(())
-            });
-            if let Err(error) = decoded {
-                // Nobody knows where the next one starts.
-                rest = &[];
-                result.damaged += 1;
-                result.first_error.get_or_insert(error);
-            }
+impl Units {
+    fn new(packets: Vec<oc_ts::Sample>) -> Units {
+        Units {
+            packets,
+            packet: 0,
+            at: 0,
+            start_trim: Rc::default(),
+            samples: 960,
+            damaged: false,
         }
     }
-    Ok(result)
+
+    fn rewind(&mut self) {
+        (self.packet, self.at, self.samples, self.damaged) = (0, 0, 960, false);
+    }
+}
+
+impl Finder for Units {
+    fn next(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Found>> {
+        packet.clear();
+        self.start_trim.set(0);
+        let data = loop {
+            let Some(current) = self.packets.get(self.packet) else {
+                return Ok(None);
+            };
+            if self.at < current.data.len() {
+                break &current.data[self.at..];
+            }
+            (self.packet, self.at) = (self.packet + 1, 0);
+        };
+        let (unit, rest) = match AccessUnit::parse(data) {
+            Ok(found) => found,
+            Err(error) => {
+                // Nobody knows where the next one starts.
+                self.at += data.len();
+                self.damaged = true;
+                return Ok(Some(Found {
+                    samples: self.samples,
+                    problem: Some(error.to_string()),
+                    ..Found::default()
+                }));
+            }
+        };
+        self.at += data.len() - rest.len();
+        packet.extend_from_slice(unit.packet);
+        self.start_trim.set(unit.start_trim);
+        self.samples = oc_opus::samples(unit.packet).map_or(self.samples, |s| s as u32);
+        Ok(Some(Found {
+            samples: self.samples,
+            trim: unit.end_trim as i64,
+            problem: None,
+        }))
+    }
+
+    fn is_damaged(&self) -> bool {
+        self.damaged
+    }
+}
+
+/// The track `index` of a transport stream, if it is Opus. Its packets are in memory
+/// already, and are taken out of `movie`.
+pub fn ts(movie: &mut oc_ts::Movie, index: usize) -> Result<Option<Track>, String> {
+    let of_track = movie.tracks.get(index);
+    let Some(found) = of_track.filter(|track| track.codec == oc_ts::Codec::Opus) else {
+        return Ok(None);
+    };
+    let head = Head::parse_descriptors(&found.descriptors).map_err(|error| error.to_string())?;
+    let samples = std::mem::take(&mut movie.samples);
+    let packets: Vec<_> = samples.into_iter().filter(|s| s.track == index).collect();
+    let mut units = Units::new(packets);
+    let (mut frames, mut packet) = (0, Vec::new());
+    while let Ok(Some(found)) = units.next(&mut packet) {
+        let trim = units.start_trim.get() as u64 + found.trim as u64;
+        frames += u64::from(found.samples).saturating_sub(trim);
+    }
+    units.rewind();
+    let start_trim = units.start_trim.clone();
+    let mut track = track(head, "MPEG-TS", Packets::of_finder(Box::new(units)));
+    track.length = Some(frames);
+    if let Codec::Opus(opus) = &mut track.codec {
+        opus.start_trim = Some(start_trim);
+    }
+    Ok(Some(track))
 }
 
 impl Opus {
     pub fn head(&self) -> &Head {
         self.decoder.head()
+    }
+
+    /// Decodes all packets. Streams with other channels go to files of their own.
+    pub(super) fn play(
+        &mut self,
+        packets: &mut Packets,
+        span: &mut Span,
+        writer: &mut Writer,
+    ) -> Result<Played, String> {
+        let mut all = Played::default();
+        loop {
+            let channels = self.order.len();
+            let decode = |packet: &[u8], out: &mut Vec<f32>| {
+                self.decode(packet, out).map(|()| packet.len())
+            };
+            let played = play(packets, span, channels, LONGEST, decode, |silent, samples| {
+                writer.silence(silent, samples.len())?;
+                writer.floats(samples)
+            })?;
+            all.add(played);
+            if !packets.changes_format() {
+                return Ok(all);
+            }
+            let mut packet = Vec::new();
+            packets.next(&mut packet)?;
+            self.decode(&packet, &mut Vec::new())?;
+            writer.next_part(Format {
+                channels: self.order.len() as u16,
+                sample_rate: RATE,
+                bits: None,
+                mask: self.mask,
+            })?;
+        }
     }
 
     /// Decodes a packet and adds what is to be heard of it to `out`.
@@ -138,11 +232,9 @@ impl Opus {
             Some(note) => self.decode_ogg(packet, note.get()),
             None => self.decode_packet(packet).map(|_| ()),
         };
-        let channels = self.order.len();
-        if channels > 0 {
-            let frames = self.decoded.chunks_exact(channels);
-            out.extend(frames.flat_map(|frame| self.order.iter().map(|&c| frame[c])));
-        }
+        let trim = self.start_trim.as_ref().map_or(0, |trim| trim.take());
+        let frames = self.decoded.chunks_exact(self.order.len()).skip(trim);
+        out.extend(frames.flat_map(|frame| self.order.iter().map(|&c| frame[c])));
         result
     }
 
@@ -167,7 +259,8 @@ impl Opus {
         let position = match (self.position, start) {
             (Some(position), Some(start)) if note.lost => {
                 let missing = start - position;
-                if (1..=LONGEST_GAP).contains(&missing) {
+                let channels = self.order.len() as i64;
+                if (1..=LARGEST_GAP / channels).contains(&missing) {
                     self.fill(missing as usize, packet);
                 }
                 start
@@ -196,10 +289,7 @@ impl Opus {
     fn start(&mut self, packet: &[u8], note: Note) -> Result<(), String> {
         let head = Head::parse(packet).map_err(|error| error.to_string())?;
         if note.restart {
-            if head.channels != self.decoder.head().channels {
-                return Err("unsupported: a chained Ogg stream with other channels".into());
-            }
-            self.order = head.wave_order().0;
+            (self.order, self.mask) = head.wave_order();
             self.decoder = Decoder::new(head);
         }
         self.headers = 1;

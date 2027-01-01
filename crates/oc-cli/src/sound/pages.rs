@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 
-use super::packets::Source;
+use super::packets::{Finder, Found, Source};
 
 /// What is known about a packet apart from its bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +29,8 @@ pub struct Note {
 pub struct Mapping {
     /// Whether a packet is the first of a stream of this codec.
     pub starts: fn(&[u8]) -> bool,
+    /// What a WAVE file cannot change, as the first packet of a stream has it.
+    pub format: fn(&[u8]) -> u64,
     /// The samples per channel of a packet, or 0 if nobody knows.
     pub samples: fn(&[u8]) -> u32,
 }
@@ -41,6 +43,10 @@ pub struct Pages {
     /// The stream, if one is open.
     serial: Option<u32>,
     streams: u32,
+    format: Option<u64>,
+    /// Whether the next packet is of another format, which was not said yet, or was.
+    changes: bool,
+    told: bool,
     /// The packets of a page, or of more if a page does not say where it ends.
     page: VecDeque<(Vec<u8>, Note)>,
     spare: Vec<Vec<u8>>,
@@ -59,6 +65,9 @@ impl Pages {
             mapping,
             serial: None,
             streams: 0,
+            format: None,
+            changes: false,
+            told: false,
             page: VecDeque::new(),
             spare: Vec::new(),
             note: Rc::default(),
@@ -68,24 +77,6 @@ impl Pages {
     /// Where the note of each packet is once it was read.
     pub fn note(&self) -> Rc<Cell<Note>> {
         self.note.clone()
-    }
-
-    pub fn is_damaged(&self) -> bool {
-        // A file that was cut off is as good as one without its last page.
-        self.reader.is_damaged() || self.serial.is_some()
-    }
-
-    /// Puts the next packet into `packet`, and returns its samples per channel.
-    pub fn next(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<u32>> {
-        if self.page.is_empty() {
-            self.read_page()?;
-        }
-        let Some((next, note)) = self.page.pop_front() else {
-            return Ok(None);
-        };
-        self.note.set(note);
-        self.spare.push(std::mem::replace(packet, next));
-        Ok(Some((self.mapping.samples)(packet)))
     }
 
     fn read_page(&mut self) -> io::Result<()> {
@@ -129,6 +120,44 @@ impl Pages {
             note.page_end = end;
             note.last_page = last;
         }
+    }
+}
+
+impl Finder for Pages {
+    fn next(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Found>> {
+        if self.page.is_empty() {
+            self.read_page()?;
+        }
+        if let Some((next, _)) = self.page.front() {
+            if !self.told && (self.mapping.starts)(next) {
+                let format = Some((self.mapping.format)(next));
+                self.changes = self.format.is_some() && self.format != format;
+                self.format = format;
+                if self.changes {
+                    self.told = true;
+                    return Ok(None);
+                }
+            }
+        }
+        (self.changes, self.told) = (false, false);
+        let Some((next, note)) = self.page.pop_front() else {
+            return Ok(None);
+        };
+        self.note.set(note);
+        self.spare.push(std::mem::replace(packet, next));
+        Ok(Some(Found {
+            samples: (self.mapping.samples)(packet),
+            ..Found::default()
+        }))
+    }
+
+    fn is_damaged(&self) -> bool {
+        // A file that was cut off is as good as one without its last page.
+        self.reader.is_damaged() || (self.serial.is_some() && self.page.is_empty())
+    }
+
+    fn changes_format(&self) -> bool {
+        self.changes
     }
 }
 

@@ -219,25 +219,8 @@ impl Track {
                     },
                 )
             }
-            Codec::Vorbis(vorbis) => {
-                let longest = vorbis.longest();
-                let decode = |packet: &[u8], out: &mut Vec<f32>| {
-                    vorbis.decode(packet, out).map(|()| packet.len())
-                };
-                play(packets, &mut span, channels, longest, decode, |silent, s| {
-                    writer.silence(silent, s.len())?;
-                    writer.floats(s)
-                })
-            }
-            Codec::Opus(opus) => {
-                let decode = |packet: &[u8], out: &mut Vec<f32>| {
-                    opus.decode(packet, out).map(|()| packet.len())
-                };
-                play(packets, &mut span, channels, opus::LONGEST, decode, |silent, s| {
-                    writer.silence(silent, s.len())?;
-                    writer.floats(s)
-                })
-            }
+            Codec::Vorbis(vorbis) => vorbis.play(packets, &mut span, writer),
+            Codec::Opus(opus) => opus.play(packets, &mut span, writer),
             Codec::Integers {
                 bits,
                 little,
@@ -312,6 +295,17 @@ fn caf(mut source: Box<dyn Source>) -> Result<Track, String> {
             });
             let packets = Packets::of_places(source, places.collect());
             Track::alac(&index.cookie, "CAF", packets)?
+        }
+        b"opus" => {
+            let head = oc_opus::Head::plain(description.channels as usize);
+            let head = head.map_err(|error| error.to_string())?;
+            let places = index.packets.iter().map(|packet| Place {
+                offset: packet.offset,
+                size: packet.size,
+                frames: packet.frames,
+                trim: 0,
+            });
+            opus::track(head, "CAF", Packets::of_places(source, places.collect()))
         }
         b"lpcm" => linear(source, &index)?,
         other => {

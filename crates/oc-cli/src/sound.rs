@@ -10,9 +10,10 @@ mod vorbis;
 
 use std::path::Path;
 
+pub use output::part_path;
 use output::{Format, Writer};
 use packets::Packets;
-pub use opus::from_ts as opus_from_ts;
+pub use opus::ts as opus_in_ts;
 pub use track::{open, Codec, Track};
 
 /// What became of a file.
@@ -30,12 +31,25 @@ pub struct Played {
     pub missing: u64,
     /// Parts of the file could not be read, so nobody knows what was there.
     pub left_out: bool,
+    /// Files that were written: more than one if the format changed.
+    pub parts: u32,
 }
 
 impl Played {
     /// Whether all of the file was there and played.
     pub fn is_whole(&self) -> bool {
         self.damaged == 0 && self.missing == 0 && !self.left_out
+    }
+
+    /// Adds what became of a further part of the file.
+    fn add(&mut self, next: Played) {
+        self.frames += next.frames;
+        self.good += next.good;
+        self.damaged += next.damaged;
+        self.first_error = self.first_error.take().or(next.first_error);
+        // These are of the whole file each time.
+        self.missing = next.missing;
+        self.left_out |= next.left_out;
     }
 }
 
@@ -185,6 +199,10 @@ impl Track {
                 finished?;
             }
         }
+        let result = result.map(|played| Played {
+            parts: writer.parts(),
+            ..played
+        });
         result.map_err(|error| match writer.has_begun() {
             true => format!("{error}; {} has the sound before that", path.display()),
             false => error,

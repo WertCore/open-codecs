@@ -41,6 +41,15 @@ pub fn is_head(packet: &[u8]) -> bool {
 }
 
 impl Head {
+    /// For a container that says no more than the number of channels, 1 or 2.
+    pub fn plain(channels: usize) -> Result<Head, Error> {
+        let channels = match channels {
+            1 | 2 => channels as u8,
+            _ => return Err(Error::Unsupported("more than 2 channels without a mapping")),
+        };
+        Head::read(&[channels, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {})
+    }
+
     /// The first packet of an Ogg stream, and the codec data of Matroska.
     pub fn parse(packet: &[u8]) -> Result<Head, Error> {
         let fields = packet.strip_prefix(b"OpusHead");
