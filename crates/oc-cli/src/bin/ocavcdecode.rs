@@ -12,11 +12,11 @@
 
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use oc_media::{Codec, Frame};
+use oc_cli::output::Output;
+use oc_media::Codec;
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -29,48 +29,6 @@ fn usage() -> ExitCode {
 fn fail(message: impl std::fmt::Display) -> ExitCode {
     eprintln!("ocavcdecode: {message}");
     ExitCode::FAILURE
-}
-
-/// Where frames go: to a file, if there is one, and into the count.
-struct Output {
-    path: Option<String>,
-    /// Open from the first frame on, so that a stream which cannot be decoded
-    /// at all leaves no file.
-    file: Option<fs::File>,
-    /// The samples of one frame.
-    samples: Vec<u8>,
-    frames: usize,
-    bytes: usize,
-    limit: usize,
-}
-
-impl Output {
-    fn full(&self) -> bool {
-        self.frames >= self.limit
-    }
-
-    fn open(&mut self) -> Result<(), String> {
-        if let (Some(path), None) = (&self.path, &self.file) {
-            self.file = Some(fs::File::create(path).map_err(|error| format!("{path}: {error}"))?);
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, frame: &Frame) -> Result<(), String> {
-        if self.full() {
-            return Ok(());
-        }
-        self.frames += 1;
-        self.open()?;
-        if let (Some(path), Some(file)) = (&self.path, &mut self.file) {
-            self.samples.clear();
-            frame.write_planar(&mut self.samples);
-            self.bytes += self.samples.len();
-            file.write_all(&self.samples)
-                .map_err(|error| format!("{path}: {error}"))?;
-        }
-        Ok(())
-    }
 }
 
 fn main() -> ExitCode {
@@ -104,14 +62,7 @@ fn main() -> ExitCode {
         return usage();
     }
     let input = files.remove(0);
-    let mut output = Output {
-        path: files.pop(),
-        file: None,
-        samples: Vec::new(),
-        frames: 0,
-        bytes: 0,
-        limit,
-    };
+    let mut output = Output::new(files.pop(), limit);
 
     // Named directly: the registry would link every other codec too.
     let codec = &oc_codecs::avc::AVC;
@@ -286,8 +237,8 @@ fn main() -> ExitCode {
     }
     let seconds = start.elapsed().as_secs_f64();
 
-    let Output { frames, bytes, .. } = output;
-    match &output.path {
+    let (frames, bytes) = (output.frames(), output.bytes());
+    match output.path() {
         Some(path) => println!("wrote {frames} frames ({bytes} bytes) -> {path}"),
         None => println!("decoded {frames} frames"),
     }
