@@ -102,6 +102,20 @@ foreach ($c in $cases) {
   Check $c.f ($most -ge 0 -and $most -le $c.limit -and $log.Contains($c.says)) $note
 }
 
+# Stereo with the coefficients of the stream, and the stereo mix inside one.
+foreach ($c in @{ f = 'core_51_24_48_768_1.dtshd'; limit = 4 }, @{ f = 'xll_51_24_48_768.dtshd'; limit = 1 }, @{ f = 'xll_71_24_48_768_1.dtshd'; limit = 0 }) {
+  $file = Join-Path $corpus $c.f
+  if (-not (Test-Path $file)) { Write-Host "skip stereo of $($c.f): not downloaded"; continue }
+  $ours = Join-Path $work 'ours.raw'; $theirs = Join-Path $work 'theirs.raw'
+  Remove-Item $ours, $theirs -ErrorAction SilentlyContinue
+  $log = (& $ocaudio $file $ours --raw --downmix stereo 2>&1) -join "`n"
+  $flags = if ($c.f -match '^xll') { @('-flags', 'bitexact') } else { @() }
+  & $ff -hide_banner -loglevel error -y @flags -downmix stereo -i $file -map 0:a:0 -f f32le $theirs 2>$null
+  if (-not (Test-Path $ours) -or -not (Test-Path $theirs)) { Check "stereo $($c.f)" $false $log; continue }
+  $most = [DtsCompare]::Largest($ours, $theirs, $true, 0)
+  Check "stereo $($c.f)" ($most -ge 0 -and $most -le $c.limit) ("largest difference {0:0.0} of 2^23" -f $most)
+}
+
 $file = Join-Path $corpus 'dtsx_7.1.4_24bit.dts'
 if (Test-Path $file) {
   $probe = (& $ocprobe $file 2>&1) -join "`n"

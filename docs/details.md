@@ -51,7 +51,7 @@ These rules are non-negotiable for all current and future codecs.
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
-| DTS decoder (`oc-dts`) | Core, DTS-ES, XXCH, 96/24 and DTS-HD High Resolution to `f32`, within 4 steps of 24 bits of the reference output on the public samples. DTS-HD Master Audio to integers: 0 differing samples on all public streams, at 48, 96 and 192 kHz. DTS:X decodes as its channel bed. DTS Express is rejected by name. From raw streams, `.dtshd`, WAVE, Matroska, MP4, MPEG-TS and M2TS. Some constants are measured because the standard does not print them; see [DTS and DTS-HD](dts.md) |
+| DTS decoder (`oc-dts`) | Core, DTS-ES, XXCH, 96/24 and DTS-HD High Resolution to `f32`, within 4 steps of 24 bits of the reference output on the public samples. DTS-HD Master Audio to integers: 0 differing samples on all public streams, at 48, 96 and 192 kHz. DTS:X decodes as its channel bed. DTS Express is rejected by name. On request with the dynamic range control and dialogue level of the stream, as stereo, as one of several audio assets, or as a mix of them; stereo agrees with the reference output and FFmpeg, and the others follow the standard with no other decoder to compare. From raw streams, `.dtshd`, WAVE, Matroska, MP4, AVI, MPEG-TS, M2TS and MPEG program streams. Some constants are measured because the standard does not print them; see [DTS and DTS-HD](dts.md) |
 | AC-3 decoder (`oc-ac3`) | AC-3 and E-AC-3 to `f32` with all tools: coupling, hybrid transform, spectral extension, enhanced coupling, transient pre-noise, dependent substreams. Without noise all public AC-3 streams are within 2.5e-5 of CoreAudio. Delta bit allocation, phase flags, enhanced coupling, height channels and a few more are confirmed only by streams written for it, and half sample rates of E-AC-3 by nothing. Dolby Atmos decodes as its channel bed. From raw streams, WAVE (IEC 61937), MP4, QuickTime, Matroska, AVI, MPEG-TS, M2TS and MPEG program streams; see [AC-3 and E-AC-3](ac3.md) |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams and chained streams with different parameters are rejected by name. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
@@ -615,6 +615,9 @@ ocaudio input.aac output.wav          # 16-bit PCM WAVE
 ocaudio input.aac output.f32 --raw    # interleaved little-endian f32
 ocaudio input.dts output.wav          # DTS: 16 bits, or the depth of a Master Audio stream
 ocaudio input.dts output.wav --core   # only the core
+ocaudio input.dts output.wav --downmix stereo --drc line
+ocaudio input.dts output.wav --programme 1      # another audio asset, as ocprobe lists them
+ocaudio input.dts output.wav --presentation 1   # assets that belong together, mixed
 ocaudio input.ac3 output.wav          # AC-3 and E-AC-3, all channels
 ocaudio input.ac3 output.wav --downmix stereo --drc heavy
 ocaudio input.m4a output.f32 --raw    # MP4 audio, our own demuxer
@@ -633,8 +636,8 @@ subtracts the composition offset an encoder declares on its first sample,
 which is the AAC priming run; without that the output carries a silent
 1024-sample lead-in and runs one frame longer than a player's.
 
-`oc-dts` has a page of its own, [DTS and DTS-HD](dts.md): formats, exactness, speed
-and the constants that the standard does not print. `ocaudio` takes DTS from raw
+`oc-dts` has a page of its own, [DTS and DTS-HD](dts.md): formats, the options of
+`ocaudio` for it, exactness, speed and the constants that the standard does not print. `ocaudio` takes DTS from raw
 streams, `.dtshd`, WAVE (also when the header calls it PCM), Matroska, MP4 and
 MPEG-TS files, and names what a stream has beyond the output: a higher sampling
 frequency, or DTS:X. An access unit that loses its lossless part to damage is silence
@@ -1169,8 +1172,9 @@ Features that currently return `Unsupported` rather than decoding wrongly:
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
 * DTS (`oc-dts`): of DTS:X only the channel bed is decoded, and of lossless streams
-  at 352.8 and 384 kHz only the lowest band. DTS Express and the rarer forms listed
-  in [DTS and DTS-HD](dts.md) are rejected by name
+  at 352.8 and 384 kHz only the lower two of four bands. DTS Express, and what the
+  standard leaves for later versions, are rejected by name; see
+  [DTS and DTS-HD](dts.md)
 * AC-3 (`oc-ac3`): of Dolby Atmos only the channel bed is decoded; half sample rates of
   E-AC-3 are decoded but nothing confirms them
 * MPEG-TS (`oc-ts`): 204-byte Reed-Solomon framing is rejected by
