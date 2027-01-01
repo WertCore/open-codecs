@@ -1,6 +1,5 @@
 //! MPEG audio (Layers I, II and III) in files of its own and in other containers.
 
-use std::cell::{Cell, RefCell};
 use std::io;
 use std::ops::Range;
 
@@ -11,7 +10,7 @@ use oc_mp3::{is_metadata_frame, next_frame, Decoder};
 use super::output::{Format, Writer};
 use super::packets::{Finder, Found, Packets, Position};
 use super::track::{Codec, Track};
-use super::{play_changing, Played, Span};
+use super::{play_codec, Held, Played, Player, Span, Step};
 
 /// Samples per channel of the longest frame.
 pub const LONGEST: u32 = 1152;
@@ -264,30 +263,49 @@ impl Mpeg {
         span: &mut Span,
         writer: &mut Writer,
     ) -> Result<Played, String> {
-        let mut decoder = Decoder::new();
-        let mut format = self.format;
-        let channels = Cell::new(usize::from(format.channels));
-        let change = RefCell::new(None);
-        let decode = |frame: &[u8], out: &mut Vec<f32>| {
-            let header = FrameHeader::parse(frame).ok_or("no frame header")?;
-            let new = format_of(&header);
-            if !new.is_same(&format) {
-                format = new;
-                channels.set(header.channels);
-                change.replace(Some(new));
-                decoder = Decoder::new();
-            }
-            let samples = decoder.decode_frame(frame);
-            out.extend(samples.map_err(|error| error.to_string())?);
-            Ok(frame.len())
+        let mut stream = Stream {
+            decoder: Decoder::new(),
+            format: self.format,
         };
-        let sink = |silent, samples: &[f32]| {
-            if let Some(format) = change.take() {
-                writer.next_part(format)?;
-            }
-            writer.silence(silent, samples.len())?;
-            writer.floats(samples)
-        };
-        play_changing(packets, span, &channels, LONGEST, decode, sink)
+        play_codec(&mut stream, packets, span, writer)
+    }
+}
+
+struct Stream {
+    decoder: Decoder,
+    format: Format,
+}
+
+impl Player<f32> for Stream {
+    /// The sample rate and the channels.
+    type Key = (u32, u16);
+    /// [`find`] has looked for a second frame already.
+    const SURE: usize = 1;
+
+    fn decode(&mut self, frame: &[u8], out: &mut Vec<f32>) -> Result<Step<(u32, u16)>, String> {
+        let header = FrameHeader::parse(frame).ok_or("no frame header")?;
+        let new = format_of(&header);
+        if !new.is_same(&self.format) {
+            return Ok(Step::Other((new.sample_rate, new.channels)));
+        }
+        let samples = self.decoder.decode_frame(frame);
+        out.extend(samples.map_err(|error| error.to_string())?);
+        Ok(Step::Done(frame.len()))
+    }
+
+    fn follow(&mut self, frames: &[Held]) -> Result<Format, String> {
+        let header = frames.first().and_then(|first| FrameHeader::parse(&first.packet));
+        self.format = format_of(&header.ok_or("no frame header")?);
+        // The first frames can need data of those before them, which are not there.
+        self.decoder = Decoder::new();
+        Ok(self.format)
+    }
+
+    fn channels(&self) -> usize {
+        self.format.channels.into()
+    }
+
+    fn length(&self) -> u32 {
+        LONGEST
     }
 }

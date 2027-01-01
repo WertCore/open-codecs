@@ -1,6 +1,5 @@
 //! FLAC in files of its own, and in packets of other containers.
 
-use std::cell::{Cell, RefCell};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
@@ -10,7 +9,7 @@ use super::output::{Format, Writer};
 use super::packets::{Packets, Place, Source};
 use super::pages::{Mapping, Pages};
 use super::track::{Codec, Track};
-use super::{play_changing, Played, Span, MAX_DAMAGED};
+use super::{play_codec, Held, Played, Player, Span, Step, MAX_DAMAGED};
 
 /// Samples per channel that a frame can have.
 pub const LONGEST: u32 = 65536;
@@ -452,61 +451,84 @@ impl Flac {
         &self,
         packets: &mut Packets,
         span: &mut Span,
-        mut stream: Stream,
+        stream: Stream,
         writer: &mut Writer,
     ) -> Result<Played, String> {
-        let channels = Cell::new(usize::from(self.format.channels));
-        // What the samples are that come next, if that is not what came before.
-        let change = RefCell::new(None);
-        let mut format = self.format;
-        let mut mask = Some(self.format.mask);
-        let decode = |packet: &[u8], out: &mut Vec<i32>| {
-            if !is_frame(packet) {
-                if let Some(new) = stream.metadata(packet) {
-                    mask = new;
-                }
-                return Ok(packet.len());
-            }
-            stream.begin(&mut mask)?;
-            let mut at = 0;
-            // Some put more than one frame into a packet.
-            while at == 0 || packet.get(at) == Some(&0xff) {
-                let start = out.len();
-                // Though not more than the largest frame has, all together.
-                if start > 0 {
-                    let next = FrameHeader::parse(&packet[at..], stream.decoder.info());
-                    let next = next.map_err(|error| error.to_string())?;
-                    if start + next.block_size as usize * next.channels > MOST_SAMPLES {
-                        return Err("more frames in a packet than it has room for".into());
-                    }
-                }
-                let decoded = stream.decoder.decode(&packet[at..], out);
-                let (header, size) = decoded.map_err(|error| error.to_string())?;
-                stream.sums.add(&header, &out[start..]);
-                let new = format_of(&header, mask);
-                if !new.is_same(&format) {
-                    if start > 0 {
-                        return Err("frames of different formats in a packet".into());
-                    }
-                    format = new;
-                    channels.set(header.channels);
-                    change.replace(Some(new));
-                }
-                at += size;
-            }
-            Ok(packet.len())
+        let mut frames = Frames {
+            stream,
+            format: self.format,
+            mask: Some(self.format.mask),
+            length: self.info.map_or(0, |info| info.max_block),
         };
-        let length = self.info.map_or(0, |info| info.max_block);
-        let sink = |silent, samples: &[i32]| {
-            if let Some(format) = change.take() {
-                writer.next_part(format)?;
-            }
-            writer.silence(silent, samples.len())?;
-            writer.integers(samples)
-        };
-        let mut played = play_changing(packets, span, &channels, length, decode, sink)?;
-        played.checksum = stream.sums.finish();
+        let mut played = play_codec(&mut frames, packets, span, writer)?;
+        played.checksum = frames.stream.sums.finish();
         Ok(played)
+    }
+}
+
+/// The frames in packets, and what they are.
+struct Frames {
+    stream: Stream,
+    format: Format,
+    mask: Option<u32>,
+    length: u32,
+}
+
+impl Player<i32> for Frames {
+    /// Channels, sample rate and bits.
+    type Key = (u16, u32, Option<u32>);
+    /// Headers and frames have check sums.
+    const SURE: usize = 1;
+
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<i32>) -> Result<Step<Self::Key>, String> {
+        let text = |error: oc_flac::Error| error.to_string();
+        if !is_frame(packet) {
+            if let Some(new) = self.stream.metadata(packet) {
+                self.mask = new;
+            }
+            return Ok(Step::Done(packet.len()));
+        }
+        self.stream.begin(&mut self.mask)?;
+        let info = self.stream.decoder.info().copied();
+        let mut at = 0;
+        // Some put more than one frame into a packet.
+        while at == 0 || packet.get(at) == Some(&0xff) {
+            let start = out.len();
+            let next = FrameHeader::parse(&packet[at..], info.as_ref()).map_err(text)?;
+            // Though not more than the largest frame has, all together.
+            if start > 0 && start + next.block_size as usize * next.channels > MOST_SAMPLES {
+                return Err("more frames in a packet than it has room for".into());
+            }
+            let new = format_of(&next, self.mask);
+            if !new.is_same(&self.format) {
+                return match start {
+                    0 => Ok(Step::Other((new.channels, new.sample_rate, new.bits))),
+                    _ => Err("frames of different formats in a packet".into()),
+                };
+            }
+            let decoded = self.stream.decoder.decode(&packet[at..], out);
+            let (header, size) = decoded.map_err(text)?;
+            self.stream.sums.add(&header, &out[start..]);
+            at += size;
+        }
+        Ok(Step::Done(packet.len()))
+    }
+
+    fn follow(&mut self, packets: &[Held]) -> Result<Format, String> {
+        let packet = packets.first().map_or(&[][..], |first| &first.packet);
+        let mut decoder = Decoder::new(self.stream.decoder.info().copied());
+        let decoded = decoder.decode(packet, &mut Vec::new());
+        let (header, _) = decoded.map_err(|error| error.to_string())?;
+        self.format = format_of(&header, self.mask);
+        Ok(self.format)
+    }
+
+    fn channels(&self) -> usize {
+        self.format.channels.into()
+    }
+
+    fn length(&self) -> u32 {
+        self.length
     }
 }
 

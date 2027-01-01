@@ -415,6 +415,47 @@ fn aac_can_change_its_sample_rate() {
     assert_eq!(parts[1][24..28], 48000u32.to_le_bytes());
 }
 
+/// A frame that has two channels where its header says one, and ends before the second.
+fn bad_frame(rate: u8) -> Vec<u8> {
+    let mut frame = adts_frame(rate);
+    frame[7] = 1 << 5;
+    frame
+}
+
+#[test]
+fn a_change_of_format_can_start_with_damage() {
+    let size = |part: &[u8]| (part.len() - 44) / 2 / 1024;
+    let (cd, dvd, bad) = (adts_frame(4), adts_frame(3), bad_frame(3));
+    for damaged in [1, 2, 7, 8] {
+        let file = [cd.repeat(20), bad.repeat(damaged), dvd.repeat(10)].concat();
+        let (played, parts) = convert_parts("adts_bad", &file);
+        let played = played.unwrap();
+        assert_eq!((played.damaged, played.good), (damaged as u64, 30));
+        assert_eq!((size(&parts[0]), size(&parts[1])), (20, damaged + 10));
+        assert_eq!(parts[1][24..28], 48000u32.to_le_bytes());
+    }
+}
+
+/// Silence takes no bytes of a file, so it has to be in proportion to the sound.
+#[test]
+fn a_format_that_comes_and_goes_is_not_any_amount_of_silence() {
+    let (cd, dvd, garbage) = (adts_frame(4), adts_frame(3), [7; 9]);
+    let turns = [&cd[..], &garbage, &dvd, &garbage].concat().repeat(1000);
+    let file = [cd.repeat(2), turns].concat();
+    let (played, parts) = convert_parts("adts_turns", &file);
+    let played = played.unwrap();
+    assert_eq!((played.good, played.damaged, played.parts), (1002, 1000, 1));
+    assert!(played.left_out && parts.len() == 1);
+    assert_eq!(parts[0].len(), 44 + 2 * 1024 * 2002);
+    // Six of each seven are none.
+    let turns = [&cd[..], &dvd.repeat(6)].concat().repeat(1000);
+    let file = [cd.repeat(2), turns].concat();
+    let (played, parts) = convert_parts("adts_mostly", &file);
+    assert!(played.unwrap_err().contains("cannot be decoded"));
+    let most = 1000 * 2 * 1024 * 2;
+    assert!(parts.iter().map(Vec::len).sum::<usize>() < most / 7 + 200 * 2048);
+}
+
 #[test]
 fn adts_frames_behind_junk_and_tags() {
     let frame = adts_frame(4);

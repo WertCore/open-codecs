@@ -55,6 +55,32 @@ impl Seek for Pieces {
     }
 }
 
+/// Streams of other formats, for the middle of a file.
+const OTHERS: [&[u8]; 4] = [
+    include_bytes!("../../oc-ac3/tests/data/version_10.ac3"),
+    include_bytes!("../../oc-ac3/tests/data/version_9.ac3"),
+    include_bytes!("../../oc-ac3/tests/data/blocks_2.ec3"),
+    include_bytes!("../../oc-mp3/tests/data/short.mp3"),
+];
+
+/// Changes one byte behind every sync word in a part of the file, which gives the
+/// frames there another format.
+fn change_format(file: &mut [u8], at: usize, random: &mut Random) {
+    let sync = random.pick(&[[0xFF, 0xF1], [0xFF, 0xFB], [0xFF, 0xF8], [0x0B, 0x77], [0x7F, 0xFE]]);
+    let (place, value) = (2 + random.below(6), random.below(256) as u8);
+    let (end, every) = (at + random.below(40_000), 1 + random.below(3));
+    let end = end.min(file.len().saturating_sub(8));
+    let mut count = 0;
+    for start in at..end {
+        if file[start..start + 2] == sync {
+            count += 1;
+            if count % every == 0 {
+                file[start + place] = value;
+            }
+        }
+    }
+}
+
 fn damage(file: &[u8], random: &mut Random) -> Vec<u8> {
     let mut file = file.to_vec();
     for _ in 0..random.below(5) {
@@ -72,7 +98,7 @@ fn damage(file: &[u8], random: &mut Random) -> Vec<u8> {
             }
             _ => random.below(len),
         };
-        match random.below(6) {
+        match random.below(9) {
             0 | 1 => random.hit(&mut file[at..], 24),
             2 => {
                 let value = random.pick(&[0, 1, 2, 8, 0x7FFF_FFFF, 0x8000_0000, u32::MAX, 1 << 20]);
@@ -89,7 +115,12 @@ fn damage(file: &[u8], random: &mut Random) -> Vec<u8> {
                 let to = random.below(len);
                 file.splice(to..to, again);
             }
-            _ => file.truncate(at),
+            5 => file.truncate(at),
+            6 | 7 => change_format(&mut file, at, random),
+            _ => {
+                let other = random.pick(&OTHERS);
+                file.splice(at..at, other[..random.below(other.len())].iter().copied());
+            }
         }
         if file.is_empty() {
             break;
@@ -151,7 +182,7 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
                 let wave = oc_wav::Index::open(&mut Cursor::new(output)).expect("a WAVE file");
                 // A later format can be the first that is heard.
                 let same = wave.channels as usize == track.channels;
-                let changes = ["FLAC", "MP", "Opus", "Vorbis"];
+                let changes = ["FLAC", "MP", "Opus", "Vorbis", "AC-3", "E-AC-3", "AAC", "DTS"];
                 let name = track.codec.name();
                 assert!(same || changes.iter().any(|codec| name.starts_with(codec)));
                 let frame = wave.format.bytes() * wave.channels as usize;

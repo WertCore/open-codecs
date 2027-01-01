@@ -322,10 +322,7 @@ impl Track {
                     result.map_err(|error| error.to_string())
                 };
                 let length = config.frame_length;
-                play(packets, &mut span, channels, length, decode, |silent, s| {
-                    writer.silence(silent, s.len())?;
-                    writer.integers(s)
-                })
+                play(packets, &mut span, writer, (channels, length), decode)
             }
             Codec::Aac(config) => changes::play_aac(*config, packets, &mut span, writer),
             Codec::Vorbis(vorbis) => vorbis.play(packets, &mut span, writer),
@@ -356,10 +353,7 @@ impl Track {
                     }
                     Ok(packet.len())
                 };
-                play(packets, &mut span, channels, 0, decode, |silent, s| {
-                    writer.silence(silent, s.len())?;
-                    writer.integers(s)
-                })
+                play(packets, &mut span, writer, (channels, 0), decode)
             }
             Codec::Samples(format, little) => {
                 let mut swapped = Vec::new();
@@ -376,10 +370,7 @@ impl Track {
                         .map_err(|error| error.to_string())?;
                     Ok(packet.len())
                 };
-                play(packets, &mut span, channels, 0, decode, |silent, s| {
-                    writer.silence(silent, s.len())?;
-                    writer.floats(s)
-                })
+                play(packets, &mut span, writer, (channels, 0), decode)
             }
         }
     }

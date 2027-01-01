@@ -113,17 +113,7 @@ impl Vorbis {
             let (channels, longest) = (self.info.channels, self.longest());
             let decode =
                 |packet: &[u8], out: &mut Vec<f32>| self.decode(packet, out).map(|()| packet.len());
-            let played = play(
-                packets,
-                span,
-                channels,
-                longest,
-                decode,
-                |silent, samples| {
-                    writer.silence(silent, samples.len())?;
-                    writer.floats(samples)
-                },
-            )?;
+            let played = play(packets, span, writer, (channels, longest), decode)?;
             all.add(played);
             if !packets.changes_format() {
                 return Ok(all);

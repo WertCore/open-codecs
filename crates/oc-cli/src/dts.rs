@@ -301,13 +301,17 @@ impl Dts {
         *self = Dts::new(self.info.clone(), self.options);
     }
 
-    /// Goes on with the format of these units.
-    pub fn follow(&mut self, units: &[Vec<u8>]) {
-        if let Some(info) = describe(units.iter().map(Vec::as_slice), self.options) {
-            self.current = info;
-        }
+    /// Goes on with the format of these units, if one of them decodes.
+    pub fn follow<'a>(&mut self, units: impl Iterator<Item = &'a [u8]>) -> bool {
+        let info = describe(units, self.options);
+        let Some(info) = info.filter(|info| info.channels > 0 && info.unit > 0) else {
+            return false;
+        };
         self.decoder = Decoder::with_options(self.options);
-        (self.begun, self.early) = (false, 0);
+        // What does not fit any more is damage, and not an early one.
+        self.begun = true;
+        self.current = info;
+        true
     }
 
     pub fn current(&self) -> &Info {

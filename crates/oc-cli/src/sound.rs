@@ -13,7 +13,6 @@ mod program;
 mod track;
 mod vorbis;
 
-use std::cell::Cell;
 use std::path::Path;
 
 pub use output::part_path;
@@ -99,39 +98,144 @@ impl Span {
     }
 }
 
-/// Decodes all packets, and gives the samples in the span to `sink`, after so many
-/// frames of silence. A packet
-/// that `decode` fails for is silence of its length, which is `length` unless the
-/// container has one. `decode` returns how much of the packet it took, if that is
-/// where the next one starts.
-fn play<T: Copy + Default>(
-    packets: &mut Packets,
-    span: &mut Span,
-    channels: usize,
-    length: u32,
-    decode: impl FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>,
-    sink: impl FnMut(u64, &[T]) -> Result<(), String>,
-) -> Result<Played, String> {
-    play_changing(packets, span, &Cell::new(channels), length, decode, sink)
+/// What the writer takes: integers that keep every bit, or floats.
+trait Sample: Copy + Default {
+    fn write(writer: &mut Writer, samples: &[Self]) -> Result<(), String>;
 }
 
-/// [`play`] for a codec that can change the number of channels when it decodes.
-fn play_changing<T: Copy + Default>(
+impl Sample for i32 {
+    fn write(writer: &mut Writer, samples: &[i32]) -> Result<(), String> {
+        writer.integers(samples)
+    }
+}
+
+impl Sample for f32 {
+    fn write(writer: &mut Writer, samples: &[f32]) -> Result<(), String> {
+        writer.floats(samples)
+    }
+}
+
+/// What a codec makes of a packet.
+enum Step<K> {
+    /// Sound, or nothing yet. It took so many bytes of the packet, if that is where the
+    /// next one starts.
+    Done(usize),
+    /// Nothing, as the packet has another format than those before.
+    Other(K),
+}
+
+/// A codec that [`play_codec`] gives all packets.
+trait Player<T> {
+    /// What tells one format from another.
+    type Key: PartialEq;
+
+    /// So many packets in a row have to have another format before it is followed: one,
+    /// if a check sum or the like says that a packet is whole.
+    const SURE: usize;
+
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<T>) -> Result<Step<Self::Key>, String>;
+
+    /// Goes on with the format of these packets, which are decoded after that. If there
+    /// is an error, nothing has changed.
+    fn follow(&mut self, packets: &[Held]) -> Result<Format, String>;
+
+    fn channels(&self) -> usize;
+
+    /// The samples per channel of a packet that cannot be decoded, unless the container
+    /// has a length for it.
+    fn length(&self) -> u32;
+}
+
+/// A packet that waits for others in its format.
+struct Held {
+    packet: Vec<u8>,
+    number: u64,
+    /// What the container says of its length, and [`packets::Place::trim`].
+    frames: Option<u32>,
+    trim: i64,
+}
+
+/// What has become of a track so far.
+struct Output<'a> {
+    played: Played,
+    span: &'a mut Span,
+    writer: &'a mut Writer,
+    /// Frames of silence before the first sound, which may never come.
+    waiting: u64,
+    decoded: bool,
+    /// What the next samples are, if that is not what came before.
+    format: Option<Format>,
+}
+
+impl Output<'_> {
+    fn begin(&mut self, next: usize) -> Result<(), String> {
+        if let Some(format) = self.format.take() {
+            self.writer.next_part(format)?;
+        }
+        let silence = std::mem::take(&mut self.waiting);
+        self.writer.silence(silence, next)
+    }
+
+    fn sound<T: Sample>(&mut self, samples: &[T], channels: usize, trim: i64) -> Result<(), String> {
+        if !samples.is_empty() {
+            self.played.good += 1;
+            self.decoded = true;
+        }
+        let heard = self.span.cut(trimmed(samples, channels, trim), channels);
+        let frames = (heard.len() / channels) as u64;
+        self.played.frames += frames;
+        if !self.decoded {
+            self.waiting = self.waiting.saturating_add(frames);
+            return Ok(());
+        }
+        self.begin(heard.len())?;
+        T::write(self.writer, heard)
+    }
+
+    /// Silence for a packet. False if there are too many, and the track is given up.
+    fn damage(&mut self, packet: &Held, length: u32, error: &str) -> Result<bool, String> {
+        let error = || format!("packet {}: {error}", packet.number);
+        self.played.first_error.get_or_insert_with(error);
+        self.played.damaged += 1;
+        if self.played.damaged > MAX_DAMAGED + self.played.good {
+            return Ok(false);
+        }
+        let frames = u64::from(packet.frames.unwrap_or(length).min(length));
+        let heard = self.span.pass(frames.saturating_sub(packet.trim.unsigned_abs()));
+        self.played.frames += heard;
+        if self.decoded {
+            self.begin(0)?;
+            self.writer.silence(heard, 0)?;
+        } else {
+            self.waiting = self.waiting.saturating_add(heard);
+        }
+        Ok(true)
+    }
+}
+
+/// Decodes all packets, and writes the samples in the span. A packet that cannot be
+/// decoded is silence of its length. Where the format changes, the sound goes on in
+/// another file; a few packets in another format are damage.
+fn play_codec<T: Sample, P: Player<T>>(
+    codec: &mut P,
     packets: &mut Packets,
     span: &mut Span,
-    channels: &Cell<usize>,
-    length: u32,
-    mut decode: impl FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>,
-    mut sink: impl FnMut(u64, &[T]) -> Result<(), String>,
+    writer: &mut Writer,
 ) -> Result<Played, String> {
-    let mut played = Played::default();
+    const FEW: &str = "another format than the packets around it";
+    let mut out = Output {
+        played: Played::default(),
+        span,
+        writer,
+        waiting: 0,
+        decoded: false,
+        format: None,
+    };
     let mut packet = Vec::new();
     let mut samples = Vec::new();
     let mut number = 0;
-    // Frames of silence before the first sound, which may never come.
-    let mut waiting = 0u64;
-    let mut decoded = false;
-    while span.left > 0 {
+    let (mut held, mut key): (Vec<Held>, _) = (Vec::new(), None);
+    'all: while out.span.left > 0 {
         let Some(frames) = packets.next(&mut packet)? else {
             break;
         };
@@ -139,51 +243,86 @@ fn play_changing<T: Copy + Default>(
         samples.clear();
         let mut result = match packets.problem.take() {
             Some(problem) => Err(problem),
-            None => decode(&packet, &mut samples),
+            None => codec.decode(&packet, &mut samples),
         };
         while result.is_err() && packets.read_more(packet.len())? {
             packets.next(&mut packet)?;
             samples.clear();
-            result = decode(&packet, &mut samples);
+            result = codec.decode(&packet, &mut samples);
         }
-        match result {
-            Ok(used) => {
-                if !samples.is_empty() {
-                    played.good += 1;
-                    decoded = true;
+        let other = match &mut result {
+            Ok(Step::Other(other)) => Some(other),
+            _ => None,
+        };
+        if other.as_deref() != key.as_ref() {
+            for packet in held.drain(..) {
+                if !out.damage(&packet, codec.length(), FEW)? {
+                    break 'all;
                 }
+            }
+        }
+        let this = |packet: &mut Vec<u8>| Held {
+            packet: std::mem::take(packet),
+            number: number - 1,
+            frames,
+            trim: packets.trim,
+        };
+        key = None;
+        match result {
+            Ok(Step::Done(used)) => {
+                out.sound(&samples, codec.channels(), packets.trim)?;
                 if packets.depend_on_decoding() {
                     packets.back(packet.len() - used)?;
                 }
             }
-            Err(error) if played.good > 0 && packets.depend_on_decoding() => {
-                played.first_error = Some(format!("packet {}: {error}", number - 1));
-                played.left_out = true;
+            Ok(Step::Other(other)) => {
+                held.push(this(&mut packet));
+                if held.len() < P::SURE {
+                    key = Some(other);
+                    continue;
+                }
+                let mut problem = None;
+                match codec.follow(&held) {
+                    Ok(format) => out.format = Some(format),
+                    Err(error) => problem = Some(error),
+                }
+                for packet in held.drain(..) {
+                    samples.clear();
+                    let error = match &problem {
+                        Some(error) => error.clone(),
+                        None => match codec.decode(&packet.packet, &mut samples) {
+                            Ok(Step::Done(_)) => {
+                                out.sound(&samples, codec.channels(), packet.trim)?;
+                                continue;
+                            }
+                            Ok(Step::Other(_)) => FEW.into(),
+                            Err(error) => error,
+                        },
+                    };
+                    if !out.damage(&packet, codec.length(), &error)? {
+                        break 'all;
+                    }
+                }
+            }
+            Err(error) if out.played.good > 0 && packets.depend_on_decoding() => {
+                let error = format!("packet {}: {error}", number - 1);
+                out.played.first_error = Some(error);
+                out.played.left_out = true;
                 break;
             }
             Err(error) => {
-                let error = || format!("packet {}: {error}", number - 1);
-                played.first_error.get_or_insert_with(error);
-                played.damaged += 1;
-                if played.damaged > MAX_DAMAGED + played.good {
+                if !out.damage(&this(&mut packet), codec.length(), &error)? {
                     break;
                 }
-                let frames = u64::from(frames.unwrap_or(length).min(length));
-                let frames = frames.min(span.skip.saturating_add(span.left));
-                samples.clear();
-                samples.resize(frames as usize * channels.get(), T::default());
             }
         }
-        let channels = channels.get();
-        let heard = span.cut(trimmed(&samples, channels, packets.trim), channels);
-        let frames = (heard.len() / channels) as u64;
-        played.frames += frames;
-        if decoded {
-            sink(std::mem::take(&mut waiting), heard)?;
-        } else {
-            waiting = waiting.saturating_add(frames);
+    }
+    for packet in held.drain(..) {
+        if !out.damage(&packet, codec.length(), FEW)? {
+            break;
         }
     }
+    let (mut played, decoded) = (out.played, out.decoded);
     // What is known only now.
     played.missing = packets.missing;
     played.left_out |= packets.is_left_out();
@@ -199,6 +338,51 @@ fn play_changing<T: Copy + Default>(
         return Err(format!("there is no sound in any of the {number} packets"));
     }
     Ok(played)
+}
+
+/// A codec of one format.
+struct Plain<F> {
+    channels: usize,
+    length: u32,
+    decode: F,
+}
+
+impl<T, F: FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>> Player<T> for Plain<F> {
+    type Key = ();
+    const SURE: usize = 1;
+
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<T>) -> Result<Step<()>, String> {
+        (self.decode)(packet, out).map(Step::Done)
+    }
+
+    fn follow(&mut self, _packets: &[Held]) -> Result<Format, String> {
+        Err("one format only".into())
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn length(&self) -> u32 {
+        self.length
+    }
+}
+
+/// [`play_codec`] with a function that decodes a packet, and returns how much of it that
+/// took. `length` is that of packets for which it fails.
+fn play<T: Sample>(
+    packets: &mut Packets,
+    span: &mut Span,
+    writer: &mut Writer,
+    (channels, length): (usize, u32),
+    decode: impl FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>,
+) -> Result<Played, String> {
+    let mut codec = Plain {
+        channels,
+        length,
+        decode,
+    };
+    play_codec(&mut codec, packets, span, writer)
 }
 
 /// Samples without `trim` per channel at the end, or if negative at the start.

@@ -142,7 +142,7 @@ impl Ac3 {
 
     /// The samples per channel of a packet that does not decode.
     pub fn length(&self) -> u32 {
-        Ac3::LONGEST.min(self.info.unit.samples as u32)
+        Ac3::LONGEST.min(self.current.unit.samples as u32)
     }
 
     pub fn new(unit: Description, options: Options) -> Ac3 {
@@ -160,14 +160,24 @@ impl Ac3 {
 
     /// Forgets what came before.
     pub fn start(&mut self) {
-        self.follow(self.info.clone());
+        self.go_on(self.info.clone());
         self.mixed = 0;
     }
 
-    fn follow(&mut self, info: Info) {
+    fn go_on(&mut self, info: Info) {
         self.decoder = Decoder::new(self.options);
         self.decoder.set_speakers(&info.speakers);
         self.current = info;
+    }
+
+    /// Goes on with the sample rate and the channels of a unit, if that is a good one.
+    pub fn follow(&mut self, unit: &[u8]) -> Result<(), String> {
+        let text = |error: oc_ac3::Error| error.to_string();
+        let new = Description::of_programme(unit, self.options.programme).map_err(text)?;
+        let mut decoder = Decoder::new(self.options);
+        decoder.decode(unit, &mut Vec::new()).map_err(text)?;
+        self.go_on(Info::new(new, self.options));
+        Ok(())
     }
 
     /// What the track has now.
@@ -208,21 +218,19 @@ impl Ac3 {
         notes
     }
 
-    /// Decodes an access unit, or several. At another sample rate the track goes on with
-    /// what the unit has.
-    pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
-        let before = out.len();
-        let text = |error: oc_ac3::Error| error.to_string();
-        let sound = self.decoder.decode(unit, out).map_err(text)?;
+    /// Decodes an access unit, or several. If they have another sample rate, this adds
+    /// nothing and returns that.
+    pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<Option<u32>, String> {
         let new = Description::of_programme(unit, self.options.programme);
-        if sound.sample_rate != self.sample_rate() {
-            out.truncate(before);
-            self.follow(Info::new(new.map_err(text)?, self.options));
-            return self.decoder.decode(unit, out).map(|_| ()).map_err(text);
+        let rate = new.as_ref().map(|new| new.header.sample_rate);
+        if let Some(rate) = rate.ok().filter(|&rate| rate != self.sample_rate()) {
+            return Ok(Some(rate));
         }
+        let sound = self.decoder.decode(unit, out);
+        sound.map_err(|error| error.to_string())?;
         if let (Downmix::Off, Ok(new)) = (self.options.downmix, new) {
             self.mixed += usize::from(new.speakers != self.current.unit.speakers);
         }
-        Ok(())
+        Ok(None)
     }
 }
