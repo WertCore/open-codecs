@@ -27,39 +27,30 @@ impl Decoder {
     /// two fields it holds. A lone field gives both, each line twice, as the
     /// OpenDML extensions ask for. `None` when there are only tables.
     pub fn decode_sample(&mut self, sample: &[u8], container: &Container) -> Result<Option<Picture>> {
-        let mut first: Option<Picture> = None;
-        for image in images(sample) {
-            let Some(picture) = &first else {
-                let Some((picture, still)) = self.picture(image, &mut reconstruct)? else {
-                    continue;
-                };
-                if still {
-                    return Ok(Some(picture));
-                }
-                first = Some(picture);
+        let mut first: Option<Image> = None;
+        for data in images(sample) {
+            let Some(image) = &first else {
+                first = self.image(data, &mut reconstruct)?;
                 continue;
             };
-            if !picture.is_field(container, true) {
+            if !image.shape.is_field(container, true) {
                 break;
             }
-            let first = first.take().expect("just seen");
-            return match self.picture(image, &mut reconstruct) {
-                Ok(Some((second, _))) if same_shape(&first, &second) => {
-                    weave(first, second, container).map(Some)
+            let second = self.image(data, &mut reconstruct);
+            return match second {
+                Ok(Some(second)) if image.shape.fits(&second.shape, container) => {
+                    weave(image, &second, container).map(Some)
                 }
                 // No field of this frame.
-                _ if !first.is_field(container, false) => Ok(Some(first)),
-                Ok(_) => alone(first, Error::Malformed("fields of different sizes"), self.tolerant),
-                Err(error) => alone(first, error, self.tolerant),
+                _ if !image.shape.is_field(container, false) => Ok(first.map(|image| image.picture)),
+                Ok(_) => alone(image, Error::Malformed("fields of different sizes"), self.tolerant),
+                Err(error) => alone(image, error, self.tolerant),
             };
         }
-        Ok(match first {
-            Some(picture) if picture.is_field(container, false) => {
-                let second = picture.clone();
-                Some(weave(picture, second, container)?)
-            }
-            first => first,
-        })
+        match first {
+            Some(image) if image.shape.is_field(container, false) => weave(&image, &image, container).map(Some),
+            first => Ok(first.map(|image| image.picture)),
+        }
     }
 
     /// [`Decoder::prepare`] for a sample: keeps the tables of every image in
@@ -82,25 +73,21 @@ impl Decoder {
 }
 
 /// What the first image of a sample says, and how many fields of a picture
-/// [`Decoder::decode_sample`] finds in the sample: none if the image is whole.
+/// [`Decoder::decode_sample`] finds in the sample, as far as the headers tell:
+/// none if the image is whole.
 pub fn probe_sample(sample: &[u8], container: &Container) -> Result<(Info, usize)> {
     // Tables can come first.
     let no_frame = Error::Malformed("data ends before a frame header");
     let mut infos = images(sample).into_iter().map(probe).skip_while(|info| *info == Err(no_frame.clone()));
     let first = infos.next().unwrap_or(Err(no_frame.clone()))?;
-    let marked = first.avi1.is_some_and(|avi1| avi1.field != Field::Frame);
-    let height = first.height as usize;
+    let shape = Shape::of(&first);
     let fields = match infos.next() {
-        _ if first.multi_picture => 0,
         Some(Ok(second))
-            if is_field(height, marked, container, true)
-                && first.width == second.width
-                && first.height.abs_diff(second.height) <= 1
-                && first.sampling == second.sampling =>
+            if shape.is_field(container, true) && shape.fits(&Shape::of(&second), container) =>
         {
             2
         }
-        _ => usize::from(is_field(height, marked, container, false)),
+        _ => usize::from(shape.is_field(container, false)),
     };
     Ok((first, fields))
 }
@@ -113,68 +100,112 @@ fn images(sample: &[u8]) -> Vec<&[u8]> {
     }
 }
 
-/// Whether an image with so many lines is a field of a picture, as far as it
-/// is known. It may be marked as one, and have another image after it.
-fn is_field(height: usize, marked: bool, container: &Container, another: bool) -> bool {
-    match container.height {
-        Some(whole) => 2 * whole > 3 * height || (marked && another),
-        None => marked || another,
-    }
+/// A decoded image and its [`Shape`].
+pub(crate) struct Image {
+    pub picture: Picture,
+    pub shape: Shape,
 }
 
-impl Picture {
+/// What tells whether an image is a field, and of what.
+pub(crate) struct Shape {
+    /// `X` and `Y` of the frame header. All components follow from these and
+    /// the sampling factors, and not from the size of the first one, which
+    /// can have fewer samples than others.
+    size: (u32, u32),
+    sampling: Vec<(u8, u8)>,
+    precision: u8,
+    field: Field,
+    /// A still: the images after it are no part of it in any way.
+    still: bool,
+}
+
+impl Shape {
+    pub fn of(info: &Info) -> Shape {
+        Shape {
+            size: (info.width, info.height),
+            sampling: info.sampling.clone(),
+            precision: info.precision,
+            field: info.avi1.map_or(Field::Frame, |avi1| avi1.field),
+            still: info.multi_picture,
+        }
+    }
+
+    /// Whether this is a field of a picture, as far as it is known, and with or
+    /// without an image after it.
     fn is_field(&self, container: &Container, another: bool) -> bool {
-        is_field(self.height, field_of(self) != Field::Frame, container, another)
+        let marked = self.field != Field::Frame;
+        let is_field = match container.height {
+            Some(whole) => 2 * whole > 3 * self.size.1 as usize || (marked && another),
+            None => marked || another,
+        };
+        is_field && !self.still
     }
-}
 
-fn field_of(picture: &Picture) -> Field {
-    picture.avi1.map_or(Field::Frame, |avi1| avi1.field)
-}
+    /// Whether this field has the first line, and not the second one.
+    fn is_on_top(&self, second: &Shape, container: &Container) -> bool {
+        let first_on_top = (self.field, second.field) != (Field::Even, Field::Odd);
+        first_on_top != container.second_field_on_top
+    }
 
-/// Whether both can be fields of one picture. With an odd number of lines one
-/// has a line more.
-fn same_shape(first: &Picture, second: &Picture) -> bool {
-    first.width == second.width
-        && first.height.abs_diff(second.height) <= 1
-        && first.sampling == second.sampling
-        && first.precision == second.precision
+    /// Whether both are fields of one picture, each component of the one as
+    /// wide and as deep as that of the other. The field with the first line has
+    /// one line more if the picture has an odd number of them.
+    fn fits(&self, second: &Shape, container: &Container) -> bool {
+        let (top, bottom) = match self.is_on_top(second, container) {
+            true => (self.size.1, second.size.1),
+            false => (second.size.1, self.size.1),
+        };
+        self.size.0 == second.size.0
+            && (top == bottom || top == bottom + 1)
+            && self.sampling == second.sampling
+            && self.precision == second.precision
+    }
 }
 
 /// The first field, for both, if that is good enough.
-fn alone(first: Picture, error: Error, tolerant: bool) -> Result<Option<Picture>> {
+fn alone(first: &Image, error: Error, tolerant: bool) -> Result<Option<Picture>> {
     if !tolerant {
         return Err(error);
     }
-    let mut second = first.clone();
-    second.damage = Some(error);
-    weave(first, second, &Container::default()).map(Some)
+    let mut picture = weave(first, first, &Container::default())?;
+    picture.damage.get_or_insert(error);
+    Ok(Some(picture))
 }
 
-fn weave(first: Picture, second: Picture, container: &Container) -> Result<Picture> {
-    let first_on_top = (field_of(&first), field_of(&second)) != (Field::Even, Field::Odd);
-    let height = first.height + second.height;
-    if (first.width * height) as u64 > crate::MAX_SAMPLES {
+/// Two fields as one picture, or one twice.
+fn weave(first: &Image, second: &Image, container: &Container) -> Result<Picture> {
+    let height = first.shape.size.1 + second.shape.size.1;
+    if u64::from(first.shape.size.0) * u64::from(height) > crate::MAX_SAMPLES {
         return Err(Error::Unsupported("frames over 2^26 samples"));
     }
-    let vertical = |picture: &Picture| picture.sampling.iter().map(|&(_, v)| v as usize).max().unwrap_or(1);
-    let most = vertical(&first);
-    let planes = first.planes.iter().zip(&second.planes).zip(&first.sampling);
-    let planes = planes
-        .map(|((first, second), &(_, v))| {
-            let (top, bottom) = match first_on_top != container.second_field_on_top {
-                true => (first, second),
-                false => (second, first),
-            };
-            Plane::weave(top, bottom, (height * v as usize).div_ceil(most))
+    let (top, bottom) = match first.shape.is_on_top(&second.shape, container) {
+        true => (&first.picture, &second.picture),
+        false => (&second.picture, &first.picture),
+    };
+    let most = first.shape.sampling.iter().map(|&(_, vertical)| vertical).max().unwrap_or(1);
+    let fields = top.planes.iter().zip(&bottom.planes);
+    let planes: Vec<Plane> = fields
+        .zip(&first.shape.sampling)
+        .map(|((top, bottom), &(_, vertical))| {
+            // A.1.1, as for an image of this height.
+            let lines = (height * u32::from(vertical)).div_ceil(most.into());
+            Plane::weave(top, bottom, lines as usize)
         })
-        .collect();
+        .collect::<Result<_>>()?;
+    let picture = &first.picture;
     Ok(Picture {
-        height,
+        width: planes[0].width(),
+        height: planes[0].height(),
+        process: picture.process,
+        arithmetic: picture.arithmetic,
+        colour: picture.colour,
+        precision: picture.precision,
+        sampling: picture.sampling.clone(),
         planes,
-        avi1: first.avi1.map(|avi1| Avi1 { field: Field::Frame, ..avi1 }),
+        jfif: picture.jfif,
+        avi1: picture.avi1.map(|avi1| Avi1 { field: Field::Frame, ..avi1 }),
+        adobe_transform: picture.adobe_transform,
         interlaced: true,
-        damage: first.damage.or(second.damage),
-        ..first
+        damage: picture.damage.clone().or_else(|| second.picture.damage.clone()),
     })
 }

@@ -210,7 +210,7 @@ fn padding_before_and_a_missing_end_of_image_are_fine() {
 fn refused_frames_are_refused_by_name() {
     let refused = [
         ("differential", "hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)"),
-        ("jpegls", "JPEG-LS (SOF48)"),
+        ("jpegls", "JPEG-LS (SOF55)"),
     ];
     for (name, feature) in refused {
         let data = fixture("rejected", &format!("{name}.jpg"));
@@ -323,4 +323,17 @@ fn a_frame_that_ends_early_says_where() {
         decode(&first_scan_only[..second_scan]),
         Err(Error::Truncated("frame ended before every component was decoded"))
     );
+}
+
+#[test]
+fn a_second_scan_of_a_component_changes_nothing() {
+    // The scan again after the frame is whole, cut off: what is there stays.
+    let data = fixture("data", "still32.jpg");
+    let scan = data.windows(2).position(|pair| pair == [0xFF, 0xDA]).unwrap();
+    let again = [&data[..data.len() - 2], &data[scan..data.len() - 60]].concat();
+    let mut tolerant = Decoder::new();
+    tolerant.tolerate_damage(true);
+    for picture in [decode(&again), tolerant.decode(&again)] {
+        assert_eq!(planar(&picture.unwrap()), fixture("golden", "still32.yuv"));
+    }
 }

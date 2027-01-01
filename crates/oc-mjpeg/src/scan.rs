@@ -111,22 +111,25 @@ impl Plane {
         (self.wide, self.stride)
     }
 
-    /// Two fields as one picture, `top` with the lines 0, 2 and so on. One
-    /// of a picture with an odd number of lines may have a line more.
-    pub(crate) fn weave(top: &Plane, bottom: &Plane, height: usize) -> Plane {
+    /// Two fields as one picture, `top` with the lines 0, 2 and so on. An error
+    /// if they differ in width or depth, or do not have so many lines.
+    pub(crate) fn weave(top: &Plane, bottom: &Plane, height: usize) -> Result<Plane> {
         fn lines<'a, T: Copy + 'a>(height: usize, line: impl Fn(usize) -> &'a [T]) -> Vec<T> {
             (0..height).flat_map(line).copied().collect()
         }
-        let field = |y: usize| {
-            let field = if y % 2 == 0 { top } else { bottom };
-            (field, (y / 2).min(field.height - 1))
+        let (width, bits) = (top.width, top.bits);
+        if (bottom.width, bottom.bits) != (width, bits)
+            || top.height < height.div_ceil(2)
+            || bottom.height < height / 2
+        {
+            return Err(Error::Malformed("fields of different sizes"));
+        }
+        let field = |y: usize| if y % 2 == 0 { top } else { bottom };
+        let (data, wide) = match bits {
+            0..=8 => (lines(height, |y| field(y).row(y / 2)), Vec::new()),
+            _ => (Vec::new(), lines(height, |y| field(y).wide_row(y / 2))),
         };
-        let (data, wide) = match top.bits {
-            0..=8 => (lines(height, |y| field(y).0.row(field(y).1)), Vec::new()),
-            _ => (Vec::new(), lines(height, |y| field(y).0.wide_row(field(y).1))),
-        };
-        let width = top.width;
-        Plane { width, height, stride: width, bits: top.bits, data, wide }
+        Ok(Plane { width, height, stride: width, bits, data, wide })
     }
 
     /// Makes all of it grey.

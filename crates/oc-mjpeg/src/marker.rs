@@ -33,7 +33,7 @@ pub(crate) mod code {
     pub const SOF3: u8 = 0xC3;
     /// The ones with arithmetic coding are so much further.
     pub const ARITHMETIC: u8 = 8;
-    pub const SOF48: u8 = 0xF7;
+    pub const SOF55: u8 = 0xF7;
     pub const LSE: u8 = 0xF8;
 }
 
@@ -509,7 +509,7 @@ pub(crate) fn marker_feature(marker: u8) -> Option<&'static str> {
         0x01 | code::COM => None,                         // TEM, comment
         0xC8 => Some("JPEG extension marker JPG"),
         code::DHP | code::EXP => Some("hierarchical JPEG (DHP)"),
-        code::SOF48 => Some("JPEG-LS (SOF48)"),
+        code::SOF55 => Some("JPEG-LS (SOF55)"),
         code::LSE => Some("JPEG-LS (LSE)"),
         0xF0..=0xFD => Some("JPEG extension marker JPGn"),
         _ => None,
@@ -797,7 +797,7 @@ mod tests {
     fn only_markers_that_announce_a_feature_name_one() {
         assert_eq!(marker_feature(0xDE), Some("hierarchical JPEG (DHP)"));
         assert_eq!(marker_feature(0xF5), Some("JPEG extension marker JPGn"));
-        assert_eq!(marker_feature(code::SOF48), Some("JPEG-LS (SOF48)"));
+        assert_eq!(marker_feature(code::SOF55), Some("JPEG-LS (SOF55)"));
         assert_eq!(marker_feature(code::LSE), Some("JPEG-LS (LSE)"));
         assert_eq!(marker_feature(code::COM), None);
         assert_eq!(marker_feature(0x01), None);
