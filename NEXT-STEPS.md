@@ -426,21 +426,21 @@ Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
 floor 0 is rejected by name (the spec notes it was unused by encoders after
 beta 4).
 
-**MJPEG decoder. Done.** `crates/oc-mjpeg` is a dependency-free ITU-T T.81
-decoder: baseline, extended and progressive DCT with Huffman and arithmetic
-coding at 8 and 12 bits, and lossless with Huffman coding at 2 to 16 bits; one
-to four components with every sampling factor 1 to 4; restart markers, several
-scans, tables shared across frames or left out, a height from DNL, interlaced
-samples, Motion JPEG B, and damaged frames up to the damage and on from the
-next restart marker. It has a test encoder of its own and committed frames,
-and is wired into `oc-codecs` (an `mjpeg` feature the Media Foundation and
-DirectShow crates forward), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI,
-Matroska, MP4/MOV) and `ocprobe`. Refused by name: hierarchical JPEG, lossless
-with arithmetic coding, and JPEG-LS. The inverse DCT is the rounded sum of
-A.3.3 with exact ties, which no oracle is bit-exact with: every sample is
-within one of FFmpeg and libjpeg-turbo, and `examples/mjpeg_exact` finds none
-off the written sum. Open: vector code, as one thread is slower than FFmpeg on
-an Apple M2 (`docs/details.md`).
+**MJPEG decoder. Done.** `crates/oc-mjpeg` is a dependency-free decoder of
+ITU-T T.81 and T.87: baseline, extended and progressive DCT with Huffman and
+arithmetic coding at 8 and 12 bits, lossless with both codings at 2 to 16 bits,
+the hierarchical mode, and JPEG-LS; up to 255 components with every sampling
+factor 1 to 4; restart markers, several scans, tables shared across frames or
+left out, a height from DNL, interlaced samples, Motion JPEG B, and damaged
+frames up to the damage and on from the next restart marker. It passes all
+compliance streams of T.83 and T.87; those have none for the hierarchical mode,
+which only encoders of our own check (`docs/details.md`). It is wired into
+`oc-codecs` (an `mjpeg` feature the Media Foundation and DirectShow crates
+forward), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI, Matroska, MP4/MOV)
+and `ocprobe`. The inverse DCT is the rounded sum of A.3.3 with exact ties,
+which no oracle is bit-exact with: every sample is within one of FFmpeg and
+libjpeg-turbo, and `examples/mjpeg_exact` finds none off the written sum. It
+has vector code for NEON and AVX2.
 
 
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only

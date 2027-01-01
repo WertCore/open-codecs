@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Dependency-free Motion JPEG (baseline and extended sequential JPEG) decoder written from ITU-T T.81"
+description = "Dependency-free JPEG, JPEG-LS and Motion JPEG decoder written from ITU-T T.81 and T.87"
 
 [lib]
 name = "oc_mjpeg"
