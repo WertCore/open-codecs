@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use oc_dts::stream::{self, find_unit};
 
@@ -29,6 +31,12 @@ pub trait Finder {
     fn changes_format(&self) -> bool {
         false
     }
+
+    /// Goes to where the packets come that end behind `position`, as the container
+    /// counts, and maybe a few before. False if it can only go ahead.
+    fn seek(&mut self, _position: i64) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -55,6 +63,11 @@ pub struct Packets {
     /// See [`super::Played`].
     pub missing: u64,
     pub left_out: bool,
+    /// What the codec gets before the packets with these numbers, and how they and
+    /// the ones after are packed: another part of the track starts there.
+    pub headers: VecDeque<(u64, Arc<[u8]>, Option<oc_mkv::FrameDecoder>)>,
+    /// Packets of a list so far.
+    given: u64,
 }
 
 enum Kind {
@@ -85,29 +98,29 @@ enum Kind {
     },
 }
 
-/// The largest ALAC packet: eight channels of 4096 samples as they are, and the
-/// headers.
-const LARGEST_ALAC: u64 = 8 * 4 * 4096 + 1024;
-/// What is read at first of a packet whose size nobody knows.
-const FIRST_GUESS: u64 = 512;
-
 impl Kind {
-    /// Where it is now, to come back to, unless a [`Finder`] only goes ahead.
-    fn bookmark(&self) -> Option<Kind> {
+    /// The same from the same place on, unless a [`Finder`] knows more than that.
+    fn again(&self) -> Option<Kind> {
         Some(match self {
             Kind::Places(places) => Kind::Places(places.clone()),
             &Kind::Pieces { place, left } => Kind::Pieces { place, left },
-            Kind::Found(_) => return None,
             &Kind::Adts { end } => Kind::Adts { end },
+            &Kind::InARow { end, size } => Kind::InARow { end, size },
             Kind::Dts { end, buffer, used } => Kind::Dts {
                 end: *end,
                 buffer: buffer.clone(),
                 used: *used,
             },
-            &Kind::InARow { end, size } => Kind::InARow { end, size },
+            Kind::Found(_) => return None,
         })
     }
 }
+
+/// The largest ALAC packet: eight channels of 4096 samples as they are, and the
+/// headers.
+const LARGEST_ALAC: u64 = 8 * 4 * 4096 + 1024;
+/// What is read at first of a packet whose size nobody knows.
+const FIRST_GUESS: u64 = 512;
 
 impl Packets {
     fn new(source: Box<dyn Source>, kind: Kind) -> Packets {
@@ -121,6 +134,8 @@ impl Packets {
             problem: None,
             missing: 0,
             left_out: false,
+            headers: VecDeque::new(),
+            given: 0,
         }
     }
 
@@ -156,13 +171,13 @@ impl Packets {
         Ok(packets)
     }
 
-    /// Shows up to `count` packets to `look`, and stays where it was. Shows nothing
+    /// Shows up to `count` packets to `look`, and stays where it was. Shows none
     /// if it could not go back.
     pub fn peek(&mut self, count: usize, mut look: impl FnMut(&[u8])) -> Result<(), String> {
-        let Some(kind) = self.kind.bookmark() else {
+        let Some(kind) = self.kind.again() else {
             return Ok(());
         };
-        let at = self.at;
+        let (at, given) = (self.at, self.given);
         let (missing, left_out) = (self.missing, self.left_out);
         let mut packet = Vec::new();
         for _ in 0..count {
@@ -174,6 +189,7 @@ impl Packets {
             }
         }
         (self.kind, self.missing, self.left_out) = (kind, missing, left_out);
+        self.given = given;
         if at != u64::MAX {
             self.go_to(at)
                 .map_err(|error| format!("reading: {error}"))?;
@@ -191,6 +207,40 @@ impl Packets {
         );
         packets.go_to(start)?;
         Ok(packets)
+    }
+
+    /// See [`Finder::seek`].
+    pub fn seek(&mut self, position: i64) -> io::Result<bool> {
+        match &mut self.kind {
+            Kind::Found(finder) => finder.seek(position),
+            _ => Ok(false),
+        }
+    }
+
+    /// Leaves out packets of a list as long as `passes` says so, which gets the first
+    /// bytes of each.
+    pub fn pass_over(&mut self, mut passes: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
+        let mut head = Vec::new();
+        while let Kind::Places(places) = &self.kind {
+            let Some(&place) = places.as_slice().first() else {
+                break;
+            };
+            let is_plain = self.unpack.as_ref().map_or(true, |unpack| unpack.is_plain());
+            let at_header = self.headers.front().is_some_and(|header| header.0 <= self.given);
+            if !is_plain || at_header || place.trim != 0 {
+                break;
+            }
+            self.go_to(place.offset)?;
+            self.read(u64::from(place.size).min(16), &mut head)?;
+            if !passes(&head) {
+                break;
+            }
+            if let Kind::Places(places) = &mut self.kind {
+                places.next();
+                self.given += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Lets the codec say how long packets are.
@@ -244,9 +294,19 @@ impl Packets {
     }
 
     fn advance(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Option<u32>>> {
+        if self.headers.front().is_some_and(|header| header.0 <= self.given) {
+            if let Some((_, header, unpack)) = self.headers.pop_front() {
+                self.unpack = unpack;
+                self.trim = 0;
+                packet.clear();
+                packet.extend_from_slice(&header);
+                return Ok(Some(None));
+            }
+        }
         let (offset, size, frames) = match &mut self.kind {
             Kind::Places(places) => match places.next() {
                 Some(place) => {
+                    self.given += 1;
                     self.trim = place.trim;
                     (place.offset, place.size.into(), place.frames)
                 }

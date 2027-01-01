@@ -101,9 +101,11 @@ impl Pool {
         &mut self,
         streams: &mut Vec<Stream>,
         page: &Page<'_>,
+        in_the_middle: bool,
         damaged: &mut bool,
     ) -> (usize, usize) {
         let open = streams.iter().position(|s| s.serial == page.serial);
+        let joined = in_the_middle && open.is_none() && !page.bos;
         let index = match open {
             Some(index) if !page.bos => index,
             _ => {
@@ -113,19 +115,22 @@ impl Pool {
                     *damaged = true;
                     self.clear(&mut streams.remove(old).partial);
                 }
-                *damaged |= !page.bos;
+                let lost = !page.bos && !joined;
+                *damaged |= lost;
                 streams.push(Stream {
                     serial: page.serial,
                     sequence: page.sequence,
                     begun: !page.bos,
-                    lost: !page.bos,
+                    lost,
                     partial: Partial::default(),
                 });
                 streams.len() - 1
             }
         };
         let stream = &mut streams[index];
-        if stream.sequence != page.sequence || page.continued == stream.partial.is_empty() {
+        let goes_on =
+            stream.sequence == page.sequence && page.continued != stream.partial.is_empty();
+        if !goes_on && !joined {
             stream.lost = true;
             self.clear(&mut stream.partial);
             *damaged = true;
@@ -162,6 +167,7 @@ pub struct Reader<R> {
     streams: Vec<Stream>,
     pool: Pool,
     largest_packet: usize,
+    in_the_middle: bool,
     damaged: bool,
 }
 
@@ -193,6 +199,7 @@ impl<R: Read> Reader<R> {
                 most: DEFAULT_LARGEST.div_ceil(CHUNK),
             },
             largest_packet: DEFAULT_LARGEST,
+            in_the_middle: false,
             damaged: false,
         }
     }
@@ -202,6 +209,13 @@ impl<R: Read> Reader<R> {
     pub fn with_largest_packet(mut self, bytes: usize) -> Reader<R> {
         self.largest_packet = bytes;
         self.pool.most = bytes.div_ceil(CHUNK);
+        self
+    }
+
+    /// For a source that is somewhere in a file, as after [`crate::seek`]. Streams that
+    /// go on there are no damage, and neither is a packet whose start was before.
+    pub fn in_the_middle(mut self) -> Reader<R> {
+        self.in_the_middle = true;
         self
     }
 
@@ -287,8 +301,12 @@ impl<R: Read> Reader<R> {
         loop {
             match Page::parse(&self.buffer[self.start..self.end]) {
                 Ok((page, size)) => {
-                    let (stream, skip) =
-                        self.pool.enter(&mut self.streams, &page, &mut self.damaged);
+                    let (stream, skip) = self.pool.enter(
+                        &mut self.streams,
+                        &page,
+                        self.in_the_middle,
+                        &mut self.damaged,
+                    );
                     let skipped: usize = page.segments[..skip].iter().map(|&s| s as usize).sum();
                     self.segments.extend_from_slice(page.segments);
                     self.at_segment = skip;

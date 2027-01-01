@@ -33,40 +33,33 @@ const LONGEST_GAP: i64 = 2;
 
 const HEADERS: u32 = 3;
 
-fn starts(packet: &[u8]) -> bool {
-    packet.starts_with(b"\x01vorbis")
-}
+pub(super) const MAPPING: Mapping = Mapping {
+    starts: |packet| packet.starts_with(b"\x01vorbis"),
+    // The channels and the sample rate.
+    format: |packet| {
+        let bytes = packet.get(11..16).unwrap_or_default();
+        bytes
+            .iter()
+            .fold(0, |all, &byte| all << 8 | u64::from(byte))
+    },
+    samples: |_| 0,
+};
 
-/// An Ogg file whose first stream that can be played is Vorbis.
-pub fn ogg(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
-    let found = headers(&mut source, starts, HEADERS as usize);
-    let Some(packets) = found.map_err(|error| format!("reading: {error}"))? else {
-        return Ok(None);
-    };
+/// The stream `serial` of an Ogg file.
+pub fn ogg(mut source: Box<dyn Source>, serial: u32) -> Result<Track, String> {
+    let packets = headers(&mut source, serial, HEADERS as usize);
+    let packets = packets.map_err(|error| format!("reading: {error}"))?;
     let [identification, comment, setup] = &packets[..] else {
         return Err("the Vorbis headers are not all there".into());
     };
-    let pages = Pages::new(
-        source,
-        Mapping {
-            starts,
-            // The channels and the sample rate.
-            format: |packet| {
-                let bytes = packet.get(11..16).unwrap_or_default();
-                bytes
-                    .iter()
-                    .fold(0, |all, &byte| all << 8 | u64::from(byte))
-            },
-            samples: |_| 0,
-        },
-    );
+    let pages = Pages::new(source, serial, MAPPING);
     let note = pages.note();
     let packets = Packets::of_finder(Box::new(pages));
     let mut track = track([identification, comment, setup], "Ogg", packets)?;
     if let Codec::Vorbis(vorbis) = &mut track.codec {
         vorbis.pages = Some(note);
     }
-    Ok(Some(track))
+    Ok(track)
 }
 
 /// A track with these three headers.
@@ -155,7 +148,7 @@ impl Vorbis {
     /// Decodes a packet and adds what is to be heard of it to `out`.
     pub fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
         let note = self.pages.as_ref().map(|note| note.get());
-        if note.is_some() && starts(packet) {
+        if note.is_some() && MAPPING.is_start(packet) {
             self.decoder = Decoder::new();
             self.headers = HEADERS;
             self.decoded = 0;

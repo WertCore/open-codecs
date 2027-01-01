@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, SeekFrom};
 use std::rc::Rc;
 
 use super::packets::{Finder, Found, Source};
@@ -35,13 +35,23 @@ pub struct Mapping {
     pub samples: fn(&[u8]) -> u32,
 }
 
+impl Mapping {
+    pub fn is_start(&self, packet: &[u8]) -> bool {
+        (self.starts)(packet)
+    }
+}
+
 /// Goes through a stream of an Ogg file, and the streams of the same codec that
 /// follow on it. Other streams at the same time are left out.
 pub struct Pages {
-    reader: oc_ogg::Reader<Box<dyn Source>>,
+    /// Nothing only if going to another place failed.
+    reader: Option<oc_ogg::Reader<Box<dyn Source>>>,
     mapping: Mapping,
-    /// The stream, if one is open.
-    serial: Option<u32>,
+    /// The last stream, and whether it goes on.
+    serial: u32,
+    open: bool,
+    /// The file ended before the stream did.
+    cut: bool,
     streams: u32,
     format: Option<u64>,
     /// Whether the next packet is of another format, which was not said yet, or was.
@@ -59,11 +69,14 @@ pub struct Pages {
 const MOST_PACKETS: usize = 255;
 
 impl Pages {
-    pub fn new(source: Box<dyn Source>, mapping: Mapping) -> Pages {
+    /// Starts with the stream `serial`. `source` is at the start of the file.
+    pub fn new(source: Box<dyn Source>, serial: u32, mapping: Mapping) -> Pages {
         Pages {
-            reader: oc_ogg::Reader::new(source),
+            reader: Some(oc_ogg::Reader::new(source)),
             mapping,
-            serial: None,
+            serial,
+            open: true,
+            cut: false,
             streams: 0,
             format: None,
             changes: false,
@@ -80,17 +93,22 @@ impl Pages {
     }
 
     fn read_page(&mut self) -> io::Result<()> {
+        let Some(reader) = &mut self.reader else {
+            return Ok(());
+        };
         loop {
             let mut data = self.spare.pop().unwrap_or_default();
-            let Some(found) = self.reader.next_packet(&mut data)? else {
+            let Some(found) = reader.next_packet(&mut data)? else {
+                // As good as a file without its last page.
+                self.cut = self.open;
                 break;
             };
-            if found.first && (self.serial.is_none() || self.serial == Some(found.serial)) {
-                let starts = (self.mapping.starts)(&data);
-                self.serial = starts.then_some(found.serial);
-                self.streams += starts as u32;
+            if found.first && (!self.open || self.serial == found.serial) {
+                self.open = self.mapping.is_start(&data);
+                self.serial = found.serial;
+                self.streams += self.open as u32;
             }
-            if self.serial != Some(found.serial) {
+            if !self.open || self.serial != found.serial {
                 self.spare.push(data);
                 continue;
             }
@@ -100,9 +118,7 @@ impl Pages {
                 ..Note::default()
             };
             self.page.push_back((data, note));
-            if found.last {
-                self.serial = None;
-            }
+            self.open = !found.last;
             if found.granule.is_some() || found.last || self.page.len() >= MOST_PACKETS {
                 self.finish_page(found.granule, found.last);
                 break;
@@ -129,7 +145,7 @@ impl Finder for Pages {
             self.read_page()?;
         }
         if let Some((next, _)) = self.page.front() {
-            if !self.told && (self.mapping.starts)(next) {
+            if !self.told && self.mapping.is_start(next) {
                 let format = Some((self.mapping.format)(next));
                 self.changes = self.format.is_some() && self.format != format;
                 self.format = format;
@@ -152,42 +168,66 @@ impl Finder for Pages {
     }
 
     fn is_damaged(&self) -> bool {
-        // A file that was cut off is as good as one without its last page.
-        self.reader.is_damaged() || (self.serial.is_some() && self.page.is_empty())
+        self.cut || self.reader.as_ref().map_or(true, |r| r.is_damaged())
     }
 
     fn changes_format(&self) -> bool {
         self.changes
     }
+
+    fn seek(&mut self, position: i64) -> io::Result<bool> {
+        let Some(reader) = self.reader.take() else {
+            return Ok(false);
+        };
+        let mut source = reader.into_inner();
+        let offset = oc_ogg::seek(&mut source, self.serial, position)?;
+        source.seek(SeekFrom::Start(offset))?;
+        self.reader = Some(oc_ogg::Reader::new(source).in_the_middle());
+        self.page.clear();
+        (self.open, self.cut) = (true, false);
+        Ok(true)
+    }
 }
 
-/// Reads the first `count` packets of the first stream that `starts` finds, and
-/// goes back to the start of the file. `None` if there is no such stream.
+/// The first stream whose first packet `starts` accepts, and that packet. Goes back to
+/// the start of the file.
+pub fn find(
+    source: &mut Box<dyn Source>,
+    starts: impl Fn(&[u8]) -> bool,
+) -> io::Result<Option<(u32, Vec<u8>)>> {
+    let mut reader = oc_ogg::Reader::new(&mut *source);
+    let mut data = Vec::new();
+    let found = loop {
+        match reader.next_packet(&mut data)? {
+            Some(packet) if packet.first && starts(&data) => break Some((packet.serial, data)),
+            Some(packet) if packet.first => {}
+            // All streams start before the first one goes on.
+            _ => break None,
+        }
+    };
+    drop(reader);
+    source.rewind()?;
+    Ok(found)
+}
+
+/// The first `count` packets of stream `serial`, or all if it has fewer. Goes back to
+/// the start of the file.
 pub fn headers(
     source: &mut Box<dyn Source>,
-    starts: fn(&[u8]) -> bool,
+    serial: u32,
     count: usize,
-) -> io::Result<Option<Vec<Vec<u8>>>> {
+) -> io::Result<Vec<Vec<u8>>> {
     let mut found = Vec::new();
     let mut reader = oc_ogg::Reader::new(&mut *source);
-    let mut serial = None;
     let mut data = Vec::new();
-    while let Some(packet) = reader.next_packet(&mut data)? {
-        if serial.is_none() {
-            if !packet.first {
-                // All streams start before the first one goes on.
-                break;
-            }
-            serial = starts(&data).then_some(packet.serial);
-        }
-        if serial == Some(packet.serial) {
-            found.push(std::mem::take(&mut data));
-            if found.len() == count {
-                break;
-            }
+    while found.len() < count {
+        match reader.next_packet(&mut data)? {
+            Some(packet) if packet.serial == serial => found.push(std::mem::take(&mut data)),
+            Some(_) => {}
+            None => break,
         }
     }
     drop(reader);
     source.rewind()?;
-    Ok((!found.is_empty()).then_some(found))
+    Ok(found)
 }

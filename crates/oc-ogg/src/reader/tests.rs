@@ -341,3 +341,33 @@ fn any_damage() {
         last_granule(&mut Cursor::new(&file), 2).unwrap();
     }
 }
+
+#[test]
+fn starts_in_the_middle_without_damage() {
+    let (mut a, mut b) = (Writer::new(1), Writer::new(2));
+    a.packet(b"head", 0);
+    b.packet(b"head", 0);
+    a.page(&[255], &[1; 255], -1, false);
+    // The end of a packet that is not whole, then whole ones of both streams.
+    let mut file = a.page(&[2, 2], b"..a1", 2, false);
+    file.extend(b.packet(b"b1", 1));
+    file.extend(a.packet(b"a2", 3));
+    let read = |file: &[u8]| {
+        let mut reader = Reader::new(file).in_the_middle();
+        let (mut packets, mut data) = (Vec::new(), Vec::new());
+        while let Some(packet) = reader.next_packet(&mut data).unwrap() {
+            assert!(!packet.first);
+            packets.push((packet.lost, data.clone()));
+        }
+        (packets, reader.is_damaged())
+    };
+    let whole = |data: &[u8]| (false, data.to_vec());
+    let expected = vec![whole(b"a1"), whole(b"b1"), whole(b"a2")];
+    assert_eq!(read(&file), (expected, false));
+    // What is missing later is damage.
+    a.packet(b"gone", 4);
+    file.extend(a.packet(b"a4", 5));
+    let (packets, damaged) = read(&file);
+    assert_eq!(packets[3], (true, b"a4".to_vec()));
+    assert!(damaged);
+}

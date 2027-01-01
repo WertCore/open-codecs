@@ -14,6 +14,15 @@ pub struct Format {
     pub mask: u32,
 }
 
+impl Format {
+    /// Whether the samples can be in the same file. Other speakers are no reason for
+    /// another.
+    pub fn is_same(&self, other: &Format) -> bool {
+        let of = |f: &Format| (f.channels, f.sample_rate, f.bits);
+        of(self) == of(other)
+    }
+}
+
 /// What the header says of the length where it cannot be corrected at the end.
 const ENDLESS: u64 = 0xFFFF_0000;
 

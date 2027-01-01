@@ -1,0 +1,15 @@
+[package]
+name = "oc-flac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency free FLAC decoder"
+
+[lib]
+name = "oc_flac"
+path = "src/lib.rs"
+
+[dev-dependencies]
+oc-bitstream = { path = "../oc-bitstream" }
+oc-fuzz = { path = "../oc-fuzz" }

@@ -1,8 +1,12 @@
+use std::collections::VecDeque;
 use std::io::{Read, SeekFrom};
+use std::sync::Arc;
 
 use oc_dts::stream;
 
+use super::flac::{self, Flac};
 use super::opus::{self, Opus};
+use super::pages;
 use super::output::Writer;
 use super::packets::{Packets, Place, Source};
 use super::vorbis::{self, Vorbis};
@@ -15,6 +19,7 @@ pub enum Codec {
     Aac(oc_aac::Config),
     Vorbis(Box<Vorbis>),
     Opus(Box<Opus>),
+    Flac(Box<Flac>),
     /// Integers of a CAF file, and for each channel of a WAVE file which one of
     /// these it is.
     Integers {
@@ -33,6 +38,7 @@ impl Codec {
     pub fn bits(&self) -> Option<u32> {
         match self {
             Codec::Alac(config) => Some(config.bit_depth),
+            Codec::Flac(flac) => Some(flac.bits()),
             Codec::Integers { bits, .. } => Some(*bits),
             Codec::Dts(dts) => dts.bits(),
             Codec::Aac(_) | Codec::Vorbis(_) | Codec::Opus(_) | Codec::Samples(..) => None,
@@ -45,6 +51,7 @@ impl Codec {
             Codec::Aac(_) => "AAC".to_string(),
             Codec::Vorbis(_) => "Vorbis".to_string(),
             Codec::Opus(_) => "Opus".to_string(),
+            Codec::Flac(flac) => format!("FLAC of {} bits", flac.bits()),
             Codec::Integers { bits, .. } => format!("PCM of {bits} bits"),
             Codec::Samples(format, _) if format.is_float() => {
                 format!("PCM of {} bit floats", format.bits())
@@ -106,13 +113,20 @@ pub fn open_with(
     } else if is_mp4(head) {
         mp4(source, options)?
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-        Some(wave(source)?)
-    } else if head.starts_with(b"OggS") {
-        match opus::ogg(source)? {
-            Ok(track) => Some(track),
-            Err(source) => vorbis::ogg(source)?,
+        match flac::wave(&mut source)? {
+            Some(file) => Some(file.track(source)?),
+            None => Some(wave(source)?),
         }
-    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(head) {
+    } else if head.starts_with(b"OggS") {
+        Some(ogg(source)?)
+    } else if oc_avi::is_avi(head) {
+        flac::avi(source)?
+    } else if head.starts_with(b"RIFF") {
+        None
+    } else if flac::is_flac(&mut source)? {
+        // Before the others, as it has checksums and they can be there by chance.
+        Some(flac::file(source)?)
+    } else if oc_ts::is_ts(head) {
         None
     } else {
         adts(source, head, length)?
@@ -207,6 +221,9 @@ impl Track {
             Codec::Alac(config) => config.frame_length,
             Codec::Vorbis(vorbis) => vorbis.longest(),
             Codec::Opus(_) => opus::LONGEST,
+            // A file has no list of packets.
+            Codec::Flac(flac) if flac.is_file() => return self.length.unwrap_or(u64::MAX),
+            Codec::Flac(_) => flac::LONGEST,
             Codec::Dts(_) => Dts::LONGEST,
             _ => AAC_FRAME,
         };
@@ -268,6 +285,7 @@ impl Track {
             }
             Codec::Vorbis(vorbis) => vorbis.play(packets, &mut span, writer),
             Codec::Opus(opus) => opus.play(packets, &mut span, writer),
+            Codec::Flac(flac) => flac.decode_into(packets, &mut span, writer),
             Codec::Dts(dts) => {
                 dts.start();
                 let length = dts.info.unit as u32;
@@ -338,6 +356,26 @@ impl Track {
     }
 }
 
+/// The first stream of an Ogg file that can be decoded.
+fn ogg(mut source: Box<dyn Source>) -> Result<Track, String> {
+    let starts = |packet: &[u8]| {
+        opus::MAPPING.is_start(packet)
+            || vorbis::MAPPING.is_start(packet)
+            || flac::MAPPING.is_start(packet)
+    };
+    let found = pages::find(&mut source, starts);
+    let found = found.map_err(|error| format!("reading: {error}"))?;
+    let (serial, packet) =
+        found.ok_or("no stream in this Ogg file has a codec that can be decoded")?;
+    if opus::MAPPING.is_start(&packet) {
+        opus::ogg(source, serial, &packet)
+    } else if vorbis::MAPPING.is_start(&packet) {
+        vorbis::ogg(source, serial)
+    } else {
+        flac::ogg(source, serial, &packet)
+    }
+}
+
 fn caf(mut source: Box<dyn Source>) -> Result<Track, String> {
     let index = oc_caf::Index::open(&mut source).map_err(|error| error.to_string())?;
     let description = index.description;
@@ -372,6 +410,16 @@ fn caf(mut source: Box<dyn Source>) -> Result<Track, String> {
                 trim: 0,
             });
             opus::track(head, "CAF", Packets::of_places(source, places.collect()))
+        }
+        b"flac" => {
+            let places = index.packets.iter().map(|packet| Place {
+                offset: packet.offset,
+                size: packet.size,
+                frames: packet.frames,
+                trim: 0,
+            });
+            let places: Vec<Place> = places.collect();
+            flac::packets(&index.cookie, "CAF", source, places)?
         }
         b"lpcm" => linear(source, &index)?,
         other => {
@@ -581,7 +629,9 @@ fn mkv(source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<Track
     };
     let (id, private) = (track.codec_id.clone(), track.codec_private.to_vec());
     let is_dts = is_matroska_dts(&id);
-    if !is_dts && !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS" | "A_OPUS") {
+    if !is_dts
+        && !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS" | "A_OPUS" | "A_FLAC")
+    {
         return Ok(None);
     }
     let index = movie.track_index(track.number).unwrap_or(0);
@@ -615,6 +665,7 @@ fn mkv(source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<Track
             let head = oc_opus::Head::parse(&private).map_err(|error| error.to_string())?;
             opus::track(head, "Matroska", Packets::none())
         }
+        "A_FLAC" => flac::track(&private, "Matroska", Packets::none())?,
         _ => Track::vorbis(&private, "Matroska", Packets::none())?,
     };
     let rate = u64::from(found.sample_rate);
@@ -622,9 +673,11 @@ fn mkv(source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<Track
     let of_track = movie.places().iter().filter(|place| place.track == index);
     let mut of_track = of_track.filter(|place| !place.discardable).peekable();
     while let Some(place) = of_track.next() {
-        // How long a packet is, only Vorbis does not say.
+        // How long a packet is, Vorbis does not say, and FLAC only in the packet.
         let time = match (&found.codec, of_track.peek()) {
-            (Codec::Vorbis(_), Some(next)) => next.pts_ns.saturating_sub(place.pts_ns).max(0),
+            (Codec::Vorbis(_) | Codec::Flac(_), Some(next)) => {
+                next.pts_ns.saturating_sub(place.pts_ns).max(0)
+            }
             _ => 0,
         };
         let frames = |ns: u64| rescale(ns, rate, 1_000_000_000);
@@ -637,10 +690,28 @@ fn mkv(source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<Track
             trim: trim * place.discard_padding_ns.signum(),
         });
     }
+    // Another segment can have the track go on in another format (RFC 9639, 10.2).
+    let mut headers = VecDeque::new();
+    let number = track.number;
+    for (i, next) in movie.tracks().iter().enumerate().skip(index + 1) {
+        if id != "A_FLAC" || next.number != number || next.codec_id != id {
+            continue;
+        }
+        let unpack = movie.frame_decoder(i).map_err(|e| e.to_string())?;
+        let header = flac::header(Some(&next.codec_private));
+        headers.push_back((places.len() as u64, header, Some(unpack)));
+        let of_track = movie.places().iter().filter(|place| place.track == i);
+        places.extend(of_track.filter(|place| !place.discardable).map(|place| Place {
+            offset: place.offset,
+            size: place.size as u32,
+            ..Place::default()
+        }));
+    }
     if places.is_empty() {
         return Err("the audio track has no packets".into());
     }
     found.packets = Packets::of_places(movie.into_source(), places);
+    found.packets.headers = headers;
     found.packets.unpack = Some(unpack);
     found.packets.left_out = damaged;
     // Matroska carries the encoder delay as CodecDelay (no composition offset
@@ -664,8 +735,8 @@ fn mp4(mut source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<T
         .as_ref()
         .ok_or("audio track has no sample entry")?;
     let alac = &entry.fourcc == b"alac";
-    let opus = &entry.fourcc == b"Opus";
-    if !alac && !opus && &entry.fourcc != b"mp4a" && !entry.is_dts() {
+    let (opus, flac) = (&entry.fourcc == b"Opus", &entry.fourcc == b"fLaC");
+    if !alac && !opus && !flac && &entry.fourcc != b"mp4a" && !entry.is_dts() {
         return Ok(None);
     }
     let mut times = track
@@ -712,6 +783,22 @@ fn mp4(mut source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<T
             found.skip = pre_skip;
             found.length = length.map(|length| length.saturating_sub(pre_skip));
         }
+        found
+    } else if flac {
+        let blocks = entry.flac_blocks.as_deref();
+        let blocks = blocks.ok_or("the FLAC track has no dfLa box")?;
+        // Other entries are for other formats.
+        let entries = std::iter::once(entry).chain(&track.more_entries);
+        let headers = entries.map(|entry| flac::header(entry.flac_blocks.as_deref()));
+        let headers: Vec<Arc<[u8]>> = headers.collect();
+        let unknown = flac::header(None);
+        for (sample, number) in track.entry_changes() {
+            let header = headers.get(number).unwrap_or(&unknown).clone();
+            packets.headers.push_back((sample as u64, header, None));
+        }
+        let mut found = flac::track(blocks, "MP4", packets)?;
+        let (skip, length) = presented(track, movie.timescale, found.sample_rate);
+        (found.skip, found.length) = (skip, length);
         found
     } else {
         // MPEG audio in an `mp4a` entry is not decoded here.

@@ -8,7 +8,7 @@ use oc_opus::{AccessUnit, Decoder, Head, MOST_SAMPLES};
 
 use super::output::{Format, Writer};
 use super::packets::{Finder, Found, Packets, Source};
-use super::pages::{headers, Mapping, Note, Pages};
+use super::pages::{Mapping, Note, Pages};
 use super::track::{Codec, Track};
 use super::{play, Played, Span};
 
@@ -45,20 +45,16 @@ pub(super) const MAPPING: Mapping = Mapping {
     samples: |packet| oc_opus::samples(packet).unwrap_or(0) as u32,
 };
 
-/// An Ogg file whose first stream that can be played is Opus (RFC 7845).
-pub fn ogg(mut source: Box<dyn Source>) -> Result<Result<Track, Box<dyn Source>>, String> {
-    let found = headers(&mut source, MAPPING.starts, 1);
-    let Some(packets) = found.map_err(|error| format!("reading: {error}"))? else {
-        return Ok(Err(source));
-    };
-    let head = Head::parse(&packets[0]).map_err(|error| error.to_string())?;
-    let pages = Pages::new(source, MAPPING);
+/// The stream `serial` of an Ogg file (RFC 7845), which starts with `head`.
+pub fn ogg(source: Box<dyn Source>, serial: u32, head: &[u8]) -> Result<Track, String> {
+    let head = Head::parse(head).map_err(|error| error.to_string())?;
+    let pages = Pages::new(source, serial, MAPPING);
     let note = pages.note();
     let mut track = track(head, "Ogg", Packets::of_finder(Box::new(pages)));
     if let Codec::Opus(opus) = &mut track.codec {
         opus.pages = Some(note);
     }
-    Ok(Ok(track))
+    Ok(track)
 }
 
 /// A track of a container that says itself what is to be heard.

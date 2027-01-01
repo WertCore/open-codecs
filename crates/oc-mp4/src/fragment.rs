@@ -12,6 +12,8 @@ use crate::{ConstantSizes, Movie, Track};
 /// What a fragment does not say of its samples, from `trex` or `tfhd`.
 #[derive(Clone, Copy, Default)]
 struct Defaults {
+    /// The number of the sample entry, from 1 on.
+    entry: u32,
     duration: u32,
     size: u32,
     flags: u32,
@@ -65,8 +67,8 @@ impl Fragments {
         let mut b = Buf::new(body);
         b.full_box()?;
         let id = b.u32()?;
-        b.u32()?; // sample description
         let defaults = Defaults {
+            entry: b.u32()?,
             duration: b.u32()?,
             size: b.u32()?,
             flags: b.u32()?,
@@ -116,7 +118,7 @@ impl Fragments {
         };
         let mut defaults = state.defaults;
         if flags & 2 != 0 {
-            b.u32()?; // sample description
+            defaults.entry = b.u32()?;
         }
         for (flag, value) in [
             (8, &mut defaults.duration),
@@ -221,8 +223,9 @@ impl State {
             return Ok(offset);
         }
         track.stco.push(offset);
-        if track.stsc.last().map_or(true, |run| run.1 != count as u32) {
-            track.stsc.push((track.stco.len() as u32, count as u32, 1));
+        let run = (count as u32, defaults.entry.max(1));
+        if track.stsc.last().map_or(true, |last| (last.1, last.2) != run) {
+            track.stsc.push((track.stco.len() as u32, run.0, run.1));
         }
         let mut end = offset;
         for i in 0..count {

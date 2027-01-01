@@ -463,18 +463,15 @@ impl<'a> Movie<'a> {
         while pos < data.len() {
             let seg = match read_element(data, pos, data.len()) {
                 Ok(Some(e)) if e.id == ID_SEGMENT => e,
-                Ok(Some(e)) if e.id == ID_VOID => {
+                // An EBML stream is documents in a row (RFC 8794, 3).
+                Ok(Some(e)) if matches!(e.id, ID_VOID | ID_EBML) => {
                     pos = e.end;
                     continue;
                 }
                 _ => break,
             };
             saw_segment = true;
-            parse_segment(data, &seg, &mut movie)?;
-            pos = seg.end;
-            if seg.size == UNKNOWN_SIZE {
-                break;
-            }
+            pos = parse_segment(data, &seg, &mut movie)?;
         }
         if !saw_segment {
             return Err(Error::NotMkv);
@@ -644,8 +641,9 @@ fn skip_crc(data: &[u8], start: usize, end: usize) -> Result<usize> {
 
 /// Parses one Segment: scans Info/Tracks (appending tracks), records
 /// cluster ranges, then demuxes the clusters with this segment's
-/// tracks (`track_base` is where they start in `movie.tracks`).
-fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<()> {
+/// tracks (`track_base` is where they start in `movie.tracks`). Returns where the
+/// segment ends.
+fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Result<usize> {
     let track_base = movie.tracks.len();
     let mut clusters: Vec<Elem> = Vec::new();
     let mut duration_units: Option<f64> = None;
@@ -663,9 +661,16 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
                     pos = next;
                     continue;
                 }
-                None => break,
+                None => {
+                    pos = seg.end;
+                    break;
+                }
             },
         };
+        // One of unknown size ends where the next one starts (RFC 8794, 6.2).
+        if seg.size == UNKNOWN_SIZE && matches!(child.id, ID_EBML | ID_SEGMENT) {
+            break;
+        }
         match child.id {
             ID_INFO => {
                 let mut p = skip_crc(data, child.start, child.end)?;
@@ -738,7 +743,7 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
             block_number: block,
         });
     }
-    Ok(())
+    Ok(if seg.size == UNKNOWN_SIZE { pos } else { seg.end })
 }
 
 /// [`skip_crc`] without a look at the checksum.
@@ -1539,7 +1544,8 @@ mod tests {
             tracks_elem(1),
             cluster_elem(&[simple_block(0x81, 0, 0x80, b"SEG1")]),
         ]));
-        // Second segment: cluster precedes its Tracks element.
+        // Another document, whose cluster precedes its Tracks element.
+        data.extend_from_slice(&ebml_header_elem());
         data.extend_from_slice(&segment_elem(&[
             cluster_elem(&[simple_block(0x87, 0, 0x80, b"SEG2")]),
             tracks_elem(7),
@@ -1553,6 +1559,24 @@ mod tests {
         assert_eq!(m.samples[0].track, 0);
         assert_eq!(m.samples[1].stored, b"SEG2");
         assert_eq!(m.samples[1].track, 1);
+        let indexed = IndexedMovie::open_bytes(data).unwrap();
+        assert_eq!(indexed.tracks().len(), 2);
+        let tracks: Vec<usize> = indexed.places().iter().map(|place| place.track).collect();
+        assert_eq!(tracks, [0, 1]);
+        // Live streams have segments of unknown size.
+        let mut live = Vec::new();
+        for name in [b"ONE", b"TWO"] {
+            live.extend_from_slice(&ebml_header_elem());
+            live.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
+            live.extend_from_slice(&tracks_elem(1));
+            live.extend_from_slice(&cluster_elem(&[simple_block(0x81, 0, 0x80, name)]));
+        }
+        let m = Movie::open(&live).unwrap();
+        let samples: Vec<_> = m.samples.iter().map(|s| (s.track, s.stored)).collect();
+        assert_eq!(samples, [(0, &b"ONE"[..]), (1, b"TWO")]);
+        let indexed = IndexedMovie::open_bytes(live).unwrap();
+        let tracks: Vec<usize> = indexed.places().iter().map(|place| place.track).collect();
+        assert_eq!(tracks, [0, 1]);
     }
 
     #[test]

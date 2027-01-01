@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-const CODECS: [&str; 6] = ["av1", "avc", "hevc", "vp8", "vp9", "vvc"];
+const CODECS: [&str; 7] = ["av1", "avc", "hevc", "mjpeg", "vp8", "vp9", "vvc"];
 
 /// The `oc-*` crates in the normal dependency tree of `package`, itself
 /// excluded.

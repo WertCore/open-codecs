@@ -127,7 +127,13 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
     MOST.store(before, Relaxed);
     let result = match oc_cli::sound::open(Box::new(source)) {
         Ok(None) => Err("nothing for this reader".to_string()),
-        Ok(Some(mut track)) => track.write(&path, false).map(|played| (played, track)),
+        Ok(Some(mut track)) => {
+            // Some are not played from the start.
+            if file.len() % 3 == 0 {
+                track.cut(file.len() as u64 * 7 % 20_000, None);
+            }
+            track.write(&path, false).map(|played| (played, track))
+        }
         Err(error) => Err(error),
     };
     let memory = MOST.load(Relaxed) - before;
@@ -143,9 +149,11 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
             let mut frames = 0;
             for (number, output) in parts.iter().enumerate() {
                 let wave = oc_wav::Index::open(&mut Cursor::new(output)).expect("a WAVE file");
-                // Only a later part has other channels.
-                assert!(number > 0 || wave.channels as usize == track.channels);
+                // Later parts have others, and FLAC frames than the container says.
+                let same = wave.channels as usize == track.channels;
+                assert!(same || number > 0 || track.codec.name().starts_with("FLAC"));
                 let frame = wave.format.bytes() * wave.channels as usize;
+                assert_eq!(wave.data.1 % frame as u64, 0);
                 frames += wave.data.1 / frame as u64;
                 hasher.write(output);
             }

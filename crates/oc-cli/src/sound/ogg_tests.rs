@@ -5,7 +5,7 @@ use oc_ogg::Page;
 
 use super::opus::{ts, MAPPING};
 use super::packets::Source;
-use super::pages::headers;
+use super::pages::{find, headers};
 use super::{open, part_path, Played, Track};
 
 const STEREO: &[u8] = include_bytes!("../../../oc-opus/tests/data/stereo.opus");
@@ -197,9 +197,8 @@ fn movie(config: &[u8], packets: Vec<Vec<u8>>) -> oc_ts::Movie {
 #[test]
 fn access_units_and_their_trims() {
     let mut source: Box<dyn Source> = Box::new(Cursor::new(STEREO));
-    let mut packets = headers(&mut source, MAPPING.starts, usize::MAX)
-        .unwrap()
-        .unwrap();
+    let (serial, _) = find(&mut source, MAPPING.starts).unwrap().unwrap();
+    let mut packets = headers(&mut source, serial, usize::MAX).unwrap();
     packets.drain(..2);
     let count = packets.len();
     let units = packets.iter().enumerate().map(|(number, packet)| {
