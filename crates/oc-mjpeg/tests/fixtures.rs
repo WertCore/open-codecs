@@ -333,3 +333,16 @@ fn a_frame_that_ends_early_says_where() {
         Err(Error::Truncated("frame ended before every component was decoded"))
     );
 }
+
+#[test]
+fn a_second_scan_of_a_component_changes_nothing() {
+    // The scan again after the frame is whole, cut off: what is there stays.
+    let data = fixture("data", "still32.jpg");
+    let scan = data.windows(2).position(|pair| pair == [0xFF, 0xDA]).unwrap();
+    let again = [&data[..data.len() - 2], &data[scan..data.len() - 60]].concat();
+    let mut tolerant = Decoder::new();
+    tolerant.tolerate_damage(true);
+    for picture in [decode(&again), tolerant.decode(&again)] {
+        assert_eq!(planar(&picture.unwrap()), fixture("golden", "still32.yuv"));
+    }
+}

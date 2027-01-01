@@ -360,6 +360,10 @@ impl Decoder {
                     return Err(Error::Malformed("scan before a frame header"));
                 };
                 let scan = marker::read_scan_header(reader.segment()?, header)?;
+                // It would take the place of what is there, whole or not.
+                if scan.iter().any(|component| covered[component.index]) {
+                    return Err(Error::Malformed("component is coded twice"));
+                }
                 if !decode {
                     for component in &scan {
                         covered[component.index] = true;
