@@ -248,7 +248,7 @@ fn frame_of(picture: oc_mjpeg::Picture) -> Result<Frame, String> {
             (frame.info.width, frame.info.height) = (width, height);
             Ok(frame)
         }
-        _ => Err("unsupported MJPEG feature: a frame with two components has no YUV layout".to_string()),
+        _ => Err("unsupported MJPEG feature: components that nothing says the colours of".to_string()),
     }
 }
 
@@ -590,7 +590,7 @@ mod tests {
         let mut decoder = MJPEG.create_with_threads(1);
         assert_eq!(
             decoder.decode(&fixture("exotic/twocomponents.jpg")).unwrap_err(),
-            "unsupported MJPEG feature: a frame with two components has no YUV layout"
+            "unsupported MJPEG feature: components that nothing says the colours of"
         );
     }
 

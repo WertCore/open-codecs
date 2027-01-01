@@ -503,6 +503,7 @@ mod tests {
             avi1: None,
             adobe_transform: None,
             multi_picture: false,
+            ljif_transform: None,
         };
         Layout::of(&frame)
     }

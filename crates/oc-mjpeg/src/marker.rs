@@ -141,6 +141,9 @@ pub struct FrameHeader {
     pub adobe_transform: Option<u8>,
     /// There is an index of several images in the file (CIPA DC-007).
     pub multi_picture: bool,
+    /// The colour transform of the LJIF segment that Pegasus wrote into lossless
+    /// frames, when there is one: 1 for none.
+    pub ljif_transform: Option<u32>,
 }
 
 /// A component of a scan (T.81 B.2.3).
@@ -390,6 +393,7 @@ pub(crate) fn read_frame_header(marker: u8, segment: &[u8]) -> Result<FrameHeade
         avi1: None,
         adobe_transform: None,
         multi_picture: false,
+        ljif_transform: None,
     })
 }
 
@@ -485,6 +489,9 @@ pub(crate) fn read_application_segment(
         // The CIPA multi-picture format: a still, and the images after it are
         // other views or sizes of it.
         (0xE2, segment) if segment.starts_with(b"MPF\0") => frame.multi_picture = true,
+        (code::APP0, [b'L', b'J', b'I', b'F', 0, _, _, _, _, a, b, c, d, ..]) => {
+            frame.ljif_transform = Some(u32::from_be_bytes([*a, *b, *c, *d]));
+        }
         (code::APP14, segment) if segment.starts_with(b"Adobe") && segment.len() >= 12 => {
             // Identifier, version, two flag words, then the transform.
             frame.adobe_transform = Some(segment[11]);

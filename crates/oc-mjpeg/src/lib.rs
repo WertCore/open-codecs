@@ -596,6 +596,11 @@ impl Colour {
             (3, _) if header.jfif.is_some() => Colour::YCbCr,
             (3, Some(0)) => Colour::Rgb,
             (3, None) if ids == *b"RGB" => Colour::Rgb,
+            // Lossless frames are not converted, or that would not be so.
+            (3, None) if header.process == Process::Lossless => match header.ljif_transform {
+                None | Some(1) => Colour::Rgb,
+                _ => Colour::Unknown,
+            },
             (3, _) => Colour::YCbCr,
             (4, Some(2)) => Colour::Ycck,
             (4, _) => Colour::Cmyk,
