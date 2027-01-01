@@ -45,9 +45,10 @@ impl Blocks for Huffman<'_> {
     #[inline]
     fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<()> {
         let (dc, ac) = self.tables[n];
-        let reader = &mut self.reader;
+        // In variables of its own, as it is used at every step.
+        let mut reader = self.reader;
         coef.fill(0);
-        let category = dc.decode(reader)?.0 as u32;
+        let category = dc.decode(&mut reader)?.0 as u32;
         if category > self.categories.0 {
             return Err(Error::Malformed(if self.categories == CATEGORIES_8 {
                 "DC magnitude category above 11"
@@ -63,7 +64,7 @@ impl Blocks for Huffman<'_> {
 
         let mut k = 1usize;
         while k < 64 {
-            let (run_size, bits) = ac.decode_with_bits(reader)?;
+            let (run_size, bits) = ac.decode_with_bits(&mut reader)?;
             let run = (run_size >> 4) as usize;
             let size = (run_size & 15) as u32;
             if size == 0 {
@@ -89,7 +90,8 @@ impl Blocks for Huffman<'_> {
             coef[index] = extend(bits, size) * quant[index] as i32;
             k += 1;
         }
-        if self.reader.position() > self.limit {
+        self.reader = reader;
+        if reader.position() > self.limit {
             return Err(Error::Truncated(if self.limit == self.end {
                 "entropy-coded segment"
             } else {

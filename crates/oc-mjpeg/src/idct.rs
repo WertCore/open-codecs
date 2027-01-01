@@ -33,6 +33,11 @@
 //! coefficients. Four coefficients, `S(0,0)`, `S(0,4)`, `S(4,0)` and
 //! `S(4,4)`, are rational on their own, and a block with no other
 //! coefficient is done in integers throughout.
+//!
+//! Single precision is tried first, eight sums at a time ([`simd`]). Its bound
+//! is wider, so that some blocks are done again as above.
+
+mod simd;
 
 use std::cmp::Ordering;
 
@@ -82,10 +87,15 @@ fn inverse_around<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize,
         return;
     }
     let mut samples = [0u16; 64];
-    if inverse_single::<LEVEL>(coef, &mut samples) {
+    if simd::inverse::<LEVEL>(coef, &mut samples) {
         samples.iter().enumerate().for_each(|(at, &sample)| put(at, sample));
         return;
     }
+    double_precision::<LEVEL>(coef, &mut put);
+}
+
+/// The sum in double precision, and exactly where that leaves a doubt.
+fn double_precision<const LEVEL: i32>(coef: &[i32; 64], put: &mut impl FnMut(usize, u16)) {
     let largest = coef.iter().fold(0u32, |largest, &value| {
         largest.max(value.unsigned_abs())
     }) as f64;
@@ -119,80 +129,6 @@ fn inverse_around<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize,
             put(y * 8 + x, sample);
         }
     }
-}
-
-/// Eight sums at a time, which the compiler turns into vectors.
-#[derive(Clone, Copy)]
-struct Lanes([f32; 8]);
-
-impl std::ops::Add for Lanes {
-    type Output = Lanes;
-    #[inline(always)]
-    fn add(self, other: Lanes) -> Lanes {
-        Lanes(std::array::from_fn(|i| self.0[i] + other.0[i]))
-    }
-}
-
-impl std::ops::Sub for Lanes {
-    type Output = Lanes;
-    #[inline(always)]
-    fn sub(self, other: Lanes) -> Lanes {
-        Lanes(std::array::from_fn(|i| self.0[i] - other.0[i]))
-    }
-}
-
-impl std::ops::Mul<f64> for Lanes {
-    type Output = Lanes;
-    #[inline(always)]
-    fn mul(self, factor: f64) -> Lanes {
-        let factor = factor as f32;
-        Lanes(self.0.map(|value| value * factor))
-    }
-}
-
-/// [`inverse_around`] in single precision. False, and nothing of use in `out`,
-/// if a sum is so close to a half that its rounding error could decide the
-/// sample.
-///
-/// The path from a coefficient to a sum has no more than 18 roundings, those of
-/// the coefficient and of the constants among them, of `2^-24` each. The paths
-/// add up to less than 0.36 of the magnitudes of all coefficients, signs left
-/// out. So the error is below `18 * 0.36 * 2^-24`, or `3.9e-7`, of their sum.
-/// The half that is added last costs `2^-17` at most where that matters, below
-/// the largest sample.
-fn inverse_single<const LEVEL: i32>(coef: &[i32; 64], out: &mut [u16; 64]) -> bool {
-    let rows: [Lanes; 8] = std::array::from_fn(|y| Lanes(std::array::from_fn(|x| coef[y * 8 + x] as f32)));
-    let magnitudes = rows.iter().fold(Lanes([0.0; 8]), |sum, row| sum + Lanes(row.0.map(f32::abs)));
-    let bound = magnitudes.0.iter().sum::<f32>() * 4.5e-7 + LEVEL as f32 * 2f32.powi(-23);
-    if bound > 0.25 {
-        return false;
-    }
-    let columns = inverse_1d(rows);
-    let columns = std::array::from_fn(|x| Lanes(std::array::from_fn(|y| columns[y].0[x])));
-    let sums = inverse_1d(columns);
-    // The distance from the nearest integer on each side, over all columns.
-    let mut nearest = [1f32; 8];
-    let mut samples = [[0i32; 8]; 8];
-    for (sums, samples) in sums.iter().zip(&mut samples) {
-        for y in 0..8 {
-            let sum = sums.0[y] + 0.5;
-            let cut = sum as i32;
-            let floor = cut - i32::from(sum < cut as f32);
-            let fraction = sum - floor as f32;
-            let distance = if fraction < 0.5 { fraction } else { 1.0 - fraction };
-            nearest[y] = if distance < nearest[y] { distance } else { nearest[y] };
-            samples[y] = (floor + LEVEL).clamp(0, 2 * LEVEL - 1);
-        }
-    }
-    if nearest.iter().any(|&distance| distance < bound) {
-        return false;
-    }
-    for (y, row) in out.chunks_exact_mut(8).enumerate() {
-        for (x, to) in row.iter_mut().enumerate() {
-            *to = samples[x][y] as u16;
-        }
-    }
-    true
 }
 
 /// The one-dimensional sum of A.3.3 with its factor 1/2.

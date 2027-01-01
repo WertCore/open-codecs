@@ -59,63 +59,86 @@ impl Segment {
     }
 }
 
-/// Reads bits, most significant first (T.81 F.2.2).
+/// Reads bits, most significant first (T.81 F.2.2). What lies beyond the end of
+/// the data reads as zero; the position tells when that happened.
+#[derive(Clone, Copy)]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
-    /// Bits taken so far.
-    pos: usize,
+    /// The bytes from here on are not in `held` yet.
+    next: usize,
+    /// The next bits, from the top bit down. Below the first `count` there can
+    /// be some of those that come after them.
+    held: u64,
+    count: u32,
 }
 
 impl<'a> BitReader<'a> {
     pub fn new(data: &'a [u8]) -> BitReader<'a> {
-        BitReader { data, pos: 0 }
+        BitReader { data, next: 0, held: 0, count: 0 }
     }
 
+    /// Bits taken so far.
     pub fn position(&self) -> usize {
-        self.pos
+        self.next * 8 - self.count as usize
     }
 
     pub fn set_position(&mut self, pos: usize) {
-        self.pos = pos;
+        *self = BitReader { next: pos / 8, ..BitReader::new(self.data) };
+        self.fill();
+        self.skip((pos % 8) as u32);
     }
 
-    /// The next `n` bits, `n` at most 25, without taking them. What lies
-    /// beyond the end of the segment reads as zero; the position tells when
-    /// that happened.
-    #[inline]
-    pub fn peek(&self, n: u32) -> u32 {
-        debug_assert!(n <= 25);
+    /// Makes `held` have 32 bits at least.
+    #[inline(always)]
+    fn fill(&mut self) {
+        if self.count >= 32 {
+            return;
+        }
+        let word = match self.data.get(self.next..self.next + 8) {
+            Some(bytes) => u64::from_be_bytes(bytes.try_into().expect("eight bytes")),
+            None => self.last_bytes(),
+        };
+        self.held |= word >> self.count;
+        let bytes = (63 - self.count) / 8;
+        self.next += bytes as usize;
+        self.count += 8 * bytes;
+    }
+
+    /// The next eight bytes where there are fewer.
+    #[cold]
+    fn last_bytes(&self) -> u64 {
+        let mut window = [0; 8];
+        let left = self.data.get(self.next..).unwrap_or_default();
+        window[..left.len()].copy_from_slice(left);
+        u64::from_be_bytes(window)
+    }
+
+    /// The next 32 bits, from the top bit down, and some or none below.
+    #[inline(always)]
+    pub fn ahead(&mut self) -> u64 {
+        self.fill();
+        self.held
+    }
+
+    /// The next `n` bits, 1 to 32, without taking them.
+    #[inline(always)]
+    pub fn peek(&mut self, n: u32) -> u32 {
         (self.ahead() >> (64 - n)) as u32
     }
 
-    /// The next 57 bits, from the top bit down, and some or none below.
-    #[inline]
-    pub fn ahead(&self) -> u64 {
-        let (byte, bit) = (self.pos >> 3, (self.pos & 7) as u32);
-        let end = self.data.len();
-        let word = if byte + 8 <= end {
-            u64::from_be_bytes(self.data[byte..byte + 8].try_into().expect("eight bytes"))
-        } else {
-            // The last bytes of the segment, padded with what is not there.
-            let mut window = [0u8; 8];
-            if byte < end {
-                window[..end - byte].copy_from_slice(&self.data[byte..]);
-            }
-            u64::from_be_bytes(window)
-        };
-        word << bit
-    }
-
-    #[inline]
+    /// Takes `n` bits, no more than were there to see.
+    #[inline(always)]
     pub fn skip(&mut self, n: u32) {
-        self.pos += n as usize;
+        debug_assert!(n <= 32 && n <= self.count);
+        self.held <<= n;
+        self.count -= n;
     }
 
-    /// Takes the next `n` bits.
-    #[inline]
+    /// Takes the next `n` bits, 1 to 32.
+    #[inline(always)]
     pub fn receive(&mut self, n: u32) -> u32 {
         let bits = self.peek(n);
-        self.pos += n as usize;
+        self.skip(n);
         bits
     }
 }

@@ -25,7 +25,7 @@
 //! The inverse DCT is the one place where the specification leaves a
 //! choice, and the module [`idct`] says which one this crate makes.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(missing_docs)]
 
 mod arithmetic;
