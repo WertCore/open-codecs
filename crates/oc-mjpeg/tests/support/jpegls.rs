@@ -45,7 +45,7 @@ impl Bits {
     fn append(&mut self, value: u32, bits: u32) {
         for bit in (0..bits).rev() {
             self.free -= 1;
-            self.byte |= (value >> bit & 1) << self.free;
+            self.byte |= ((u64::from(value) >> bit) as u32 & 1) << self.free;
             if self.free == 0 {
                 self.bytes.push(self.byte as u8);
                 // A.1: a zero bit follows an FF.
@@ -95,7 +95,7 @@ impl Coder {
         let mut T = [0; 3];
         if MAXVAL >= 128 {
             let factor = (MAXVAL.min(4095) + 128) / 256;
-            T[0] = clamp(factor * (3 - 2) + 2 + 3 * NEAR, NEAR + 1);
+            T[0] = clamp(factor + 2 + 3 * NEAR, NEAR + 1);
             T[1] = clamp(factor * (7 - 3) + 3 + 5 * NEAR, T[0]);
             T[2] = clamp(factor * (21 - 4) + 4 + 7 * NEAR, T[1]);
         } else {

@@ -152,7 +152,7 @@ fn check_t83(files: &Files, name: &str) -> Result<String, String> {
     let picture = decoder.decode(&data).map_err(|error| error.to_string())?;
     let steps = steps(&[tables, data].concat());
     let bits = picture.precision;
-    for n in 0..picture.planes.len() {
+    for (n, steps) in steps.iter().enumerate() {
         // B2 has most of them more than once.
         let letter = match (picture.planes[n].width(), picture.planes[n].height()) {
             (85, 65) => "A",
@@ -175,7 +175,7 @@ fn check_t83(files: &Files, name: &str) -> Result<String, String> {
             let reference = read(files, &format!("DREF_{letter}{bits}.DCT"))?;
             let reference: Vec<i16> =
                 reference.chunks_exact(2).map(|pair| i16::from_be_bytes([pair[0], pair[1]])).collect();
-            match furthest_coefficient(&picture, n, &steps[n], &reference) {
+            match furthest_coefficient(&picture, n, steps, &reference) {
                 0 => {}
                 error => return Err(format!("a coefficient of component {n} is {error} off")),
             }
