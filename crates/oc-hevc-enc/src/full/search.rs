@@ -2,7 +2,7 @@
 
 use oc_hevc::mc::{combine, predict_from, Combine, Position, Scratch, Target};
 
-use super::block::{place_of, Cell, Worker, CODED, ROW};
+use super::block::{place_of, split_ctx, z, Cell, Worker, CODED, ROW};
 use super::kernels::{sad, satd};
 use super::motion::*;
 use super::syntax::*;
@@ -367,5 +367,147 @@ impl<'a, T: Pixel> Worker<'a, T> {
             }
         }
         lowest
+    }
+
+    /// Codes a coding tree block quickly: first the division and the motion by rough
+    /// costs alone, then each block in one way.
+    pub fn quick(&mut self, f: &Frame<'a, T>) {
+        self.plan(f, 0, 0, f.rules.ctb);
+        let planned = self.cus;
+        self.near.fill(0, 0, self.near.size, self.near.size, Cell::default());
+        self.carry_out(f, &planned, 0, 0, f.rules.ctb, &mut false);
+    }
+
+    /// Decides on the division of a part of the quadtree, and on the motion. The
+    /// rough cost.
+    fn plan(&mut self, f: &Frame<'a, T>, x: usize, y: usize, log2: u8) -> u32 {
+        let size = 1usize << log2;
+        let at = Area { x: self.near.x + x, y: self.near.y + y, w: size, h: size };
+        let fits = at.x + size <= f.width && at.y + size <= f.height;
+        if log2 >= f.qp_block {
+            self.worth = f.worth_at(at.x, at.y, size);
+        }
+        let worth = self.worth;
+        let mut whole = u32::MAX;
+        let mut cu = Cu { log2, ..Cu::default() };
+        if fits {
+            let place = place_of(&self.near, x, y, size, Part::Whole, 0, (0, 0, size, size));
+            let (ranked, _) = self.ranked(f, at, &place);
+            whole = ranked[0].0;
+            cu.pu[0] = Pu { motion: ranked[0].2, merge: Some(ranked[0].1), ..Pu::default() };
+            // Hardly anything is left to code of it then.
+            let still = (size * size) as u64 * worth.differences * f.tools.still >> 16;
+            if whole as u64 > still {
+                let (pu, cost) = self.motion(f, at, &place, true);
+                if cost < whole {
+                    whole = cost;
+                    cu.pu[0] = pu;
+                }
+            }
+            if log2 == f.rules.min_cb || whole as u64 <= still * 2 {
+                self.decided(f, x, y, &cu);
+                return whole;
+            }
+        }
+        self.near.fill(x, y, size, size, Cell::default());
+        let mut sum = worth.rough(4 * BIT);
+        let half = size / 2;
+        let hints = self.hints;
+        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+            if at.x + dx < f.width && at.y + dy < f.height {
+                sum += self.plan(f, x + dx, y + dy, log2 - 1);
+                self.hints = hints;
+                if sum >= whole {
+                    break;
+                }
+            }
+        }
+        self.worth = worth;
+        if sum >= whole {
+            self.decided(f, x, y, &cu);
+            return whole;
+        }
+        sum
+    }
+
+    fn decided(&mut self, f: &Frame<'a, T>, x: usize, y: usize, cu: &Cu) {
+        self.cus[z(x, y) / 4] = *cu;
+        let size = 1usize << cu.log2;
+        let cell = Cell { motion: cu.pu[0].motion, flags: CODED, depth: f.rules.ctb - cu.log2, ..Cell::default() };
+        self.near.fill(x, y, size, size, cell);
+    }
+
+    fn carry_out(&mut self, f: &Frame<'a, T>, planned: &[Cu; 64], x: usize, y: usize, log2: u8, changed: &mut bool) {
+        let size = 1usize << log2;
+        let (px, py) = (self.near.x + x, self.near.y + y);
+        if px >= f.width || py >= f.height {
+            return;
+        }
+        if log2 >= f.qp_block {
+            self.worth = f.worth_at(px, py, size);
+        }
+        let worth = self.worth;
+        let fits = px + size <= f.width && py + size <= f.height;
+        let cu = planned[z(x, y) / 4];
+        let split = !fits || cu.log2 < log2;
+        if fits && log2 > f.rules.min_cb {
+            let mut counter = Counter::new(self.models);
+            counter.bin(split_ctx(&self.near, x, y, f.rules.ctb - log2), split);
+            self.models = counter.models;
+        }
+        if split {
+            let half = size / 2;
+            for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                self.carry_out(f, planned, x + dx, y + dy, log2 - 1, changed);
+                self.worth = worth;
+            }
+            return;
+        }
+        self.forget_best(log2);
+        let mut cu = Cu { bypass: f.rules.bypass, ..cu };
+        if *changed {
+            cu.pu[0] = self.tell(f, x, y, size, &cu.pu[0].motion);
+        }
+        self.try_inter(f, x, y, cu, false);
+        let (best, _) = self.best(log2);
+        if !best.skip && self.other_is_far(f, px, py, size) {
+            self.intra(f, x, y, log2, false, u32::MAX);
+            *changed |= self.best(log2).0.intra;
+        }
+        self.commit(f, x, y, log2);
+    }
+
+    /// How to tell the motion of a block with what is around it now.
+    fn tell(&self, f: &Frame<'a, T>, x: usize, y: usize, size: usize, motion: &Motion) -> Pu {
+        let place = place_of(&self.near, x, y, size, Part::Whole, 0, (0, 0, size, size));
+        let max = f.rules.max_merge as usize;
+        let list = merge_list(&self.near, &f.lists, &f.temporal, &place, f.parallel, max);
+        let merge = list[..max].iter().position(|known| known == motion).map(|i| i as u8);
+        let mut pu = Pu { motion: *motion, merge, ..Pu::default() };
+        for list in (0..2).filter(|&l| merge.is_none() && motion.uses(l)) {
+            let known = predictors(&self.near, &f.lists, &f.temporal, &place, list, motion.refs[list] as usize);
+            let near = rate(motion.mv[list], &known).1;
+            let from = known[near];
+            pu.mvd[list] = [motion.mv[list][0].wrapping_sub(from[0]), motion.mv[list][1].wrapping_sub(from[1])];
+            pu.mvp[list] = near == 1;
+        }
+        pu
+    }
+
+    /// Whether the prediction in `prediction` is so bad that one from around the
+    /// block may be better.
+    fn other_is_far(&self, f: &Frame<'a, T>, px: usize, py: usize, size: usize) -> bool {
+        let (source, stride) = f.source_at(0, px, py);
+        let here = satd(source, stride, &self.prediction[0], ROW, size, size) as u64;
+        let across = f.width.div_ceil(16);
+        let (mut intra, mut count) = (0u64, 0);
+        for by in py / 16..(py + size).div_ceil(16) {
+            for bx in px / 16..(px + size).div_ceil(16) {
+                intra += f.intra_costs[by * across + bx] as u64;
+                count += 1;
+            }
+        }
+        // Costs of blocks of 8x8 in half the size: about half as much for a sample.
+        here * 64 * count * 2 > intra * (size * size) as u64
     }
 }

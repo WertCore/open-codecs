@@ -94,13 +94,29 @@ struct Sizes {
     greater2: [u32; 2],
 }
 
+/// Memory for [`optimise`], where only what belongs to groups with levels has a
+/// meaning.
+pub struct Choices {
+    chosen: [f32; 1024],
+    significant: [f32; 1024],
+    levels: [u16; 1024],
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Choices { chosen: [0.0; 1024], significant: [0.0; 1024], levels: [0; 1024] }
+    }
+}
+
 /// Chooses levels for the lowest sum of error and worth of their bits. Levels are
 /// decided one after the other as they are coded, each as if it were the last;
 /// then groups are left out, and the last level is moved, where that is better.
 ///
 /// Gives the cost with `flags`, the bits that say whether there are levels,
 /// compared to the error without any; or none if nothing is better.
-pub fn optimise(block: &Block, coefficients: &[i16; 1024], models: &Models, flags: [u32; 2], out: &mut [i16]) -> Option<f32> {
+pub fn optimise(
+    block: &Block, coefficients: &[i16; 1024], models: &Models, flags: [u32; 2], choices: &mut Choices, out: &mut [i16],
+) -> Option<f32> {
     let n = 1usize << block.log2;
     let Scale { by, shift } = block.scale();
     let half = 1u32 << (shift - 1);
@@ -129,9 +145,7 @@ pub fn optimise(block: &Block, coefficients: &[i16; 1024], models: &Models, flag
 
     // By position in the order, the cost of the choice compared to the error of no
     // level, and the part of that for saying whether there is one.
-    let mut chosen = [0f32; 1024];
-    let mut significant = [0f32; 1024];
-    let mut levels = [0u16; 1024];
+    let Choices { chosen, significant, levels } = choices;
     let mut told = [0f32; 64];
     let mut filled = [0u16; 9];
     // (a - b)^2 - a^2, without the loss of large numbers.
@@ -195,6 +209,7 @@ pub fn optimise(block: &Block, coefficients: &[i16; 1024], models: &Models, flag
             if most == 0 {
                 chosen[at] = no;
                 significant[at] = no;
+                levels[at] = 0;
                 sum += no;
                 continue;
             }

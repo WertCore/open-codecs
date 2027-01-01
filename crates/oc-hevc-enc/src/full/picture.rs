@@ -414,7 +414,11 @@ impl RowState {
         let start = worker.models;
         worker.hints = Default::default();
         worker.random = Random(f.seed ^ (x0 as u32 * 7919 + y0 as u32 * 104_729 + f.lists.current as u32 * 1_299_709) | 1);
-        worker.node(f, 0, 0, f.rules.ctb);
+        if f.tools.quick && !f.rules.intra_only && !f.stress {
+            worker.quick(f);
+        } else {
+            worker.node(f, 0, 0, f.rules.ctb);
+        }
         let from = recorder.bins.len();
         let mut group = Group { predicted: self.last_qp, told: None };
         self.write(f, worker, recorder, (0, 0), f.rules.ctb, &mut group);

@@ -91,6 +91,11 @@ struct Tools {
     /// How far to look in whole samples, and how thoroughly between them.
     reach: i32,
     fine: usize,
+    /// Decide on the division by rough costs only, and take a block whose
+    /// difference is below this part (of 256) of the worth of a bit for each sample
+    /// as it is.
+    quick: bool,
+    still: u64,
     /// Choose levels by what they cost.
     optimise: bool,
     /// Stop where a block is skipped: before other motion, or before dividing it.
@@ -119,6 +124,8 @@ pub struct Frame<'a, T> {
     /// Vectors that the look ahead found, for blocks of 16x16.
     moves: [Vec<Option<&'a Moves>>; 2],
     weights: Option<Weights>,
+    /// What blocks of 16x16 cost by themselves in the look ahead.
+    intra_costs: &'a [u32],
     /// Of the slice, and for blocks of 16x16.
     qp: i32,
     qps: &'a [i8],

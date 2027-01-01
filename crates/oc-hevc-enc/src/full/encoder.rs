@@ -288,7 +288,9 @@ fn tools(preset: Preset) -> Tools {
         both_rounds: [0, 0, 1, 1, 2, 4][level],
         reach: [8, 16, 16, 32, 64, 64][level],
         fine: [0, 1, 1, 1, 2, 3][level],
-        optimise: at(Preset::Fast),
+        quick: !at(Preset::Fast),
+        still: std::env::var("STILL").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+        optimise: at(Preset::Faster),
         early_skip: !at(Preset::Medium),
         stop_at_skip: !at(Preset::Slowest),
     }
@@ -740,6 +742,7 @@ impl<T: Pixel> Inner<T> {
             searched,
             moves,
             weights,
+            intra_costs: &plan.picture.look.intra,
             qp,
             qps: &qps,
             qp_deltas,

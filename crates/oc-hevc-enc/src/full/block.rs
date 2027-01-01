@@ -206,6 +206,7 @@ pub struct Buffers<T> {
     coefficients: [i16; 1024],
     scaled: [i16; 1024],
     other: [i16; 1024],
+    choices: quant::Choices,
     pub block: [T; 1024],
 }
 
@@ -290,6 +291,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 coefficients: [0; 1024],
                 scaled: [0; 1024],
                 other: [0; 1024],
+                choices: Default::default(),
                 block: [T::default(); 1024],
             },
             hints: [[[0; 2]; MAX_REFS]; 2],
@@ -325,9 +327,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
         if fits && !(splits && random.is_some_and(|r| r > 0 && log2 > 3)) {
             let counter = flag(false);
             self.models = counter.models;
-            if let Some(best) = &mut self.trials[d][0] {
-                best.cost = u64::MAX;
-            }
+            self.forget_best(log2);
             let more = self.whole(f, x, y, log2);
             let best = self.trials[d][0].as_ref().expect("the block has a size of the tree");
             whole = best.cost + worth.of(counter.bits);
@@ -361,7 +361,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
     }
 
     /// Makes the best way for a block the one that is used.
-    fn commit(&mut self, f: &Frame<'a, T>, x: usize, y: usize, log2: u8) {
+    pub fn commit(&mut self, f: &Frame<'a, T>, x: usize, y: usize, log2: u8) {
         let size = 1usize << log2;
         let best = self.trials[log2 as usize - 3][0].as_mut().expect("there is one for the size");
         let at = z(x, y);
@@ -482,6 +482,13 @@ impl<'a, T: Pixel> Worker<'a, T> {
         let cost = |t: &Option<Box<Trial<T>>>| t.as_ref().map_or(u64::MAX, |t| t.cost);
         if cost(&self.trials[d][1]) < cost(&self.trials[d][0]) {
             self.trials[d].swap(0, 1);
+        }
+    }
+
+    /// Starts over with a block of this size.
+    pub fn forget_best(&mut self, log2: u8) {
+        if let Some(best) = &mut self.trials[log2 as usize - 3][0] {
+            best.cost = u64::MAX;
         }
     }
 
@@ -1163,7 +1170,7 @@ fn code_block<T: Pixel>(
         // For the flag, about.
         let flag = if may_skip { worth.of(cost_of(models, TRANSFORM_SKIP + (c > 0) as usize, skip)) as i64 } else { 0 };
         let cost = if f.tools.optimise && !f.stress {
-            let Some(change) = quant::optimise(&block, &b.coefficients, models, flags, out) else { continue };
+            let Some(change) = quant::optimise(&block, &b.coefficients, models, flags, &mut b.choices, out) else { continue };
             nothing as i64 + (change * weight) as i64 + flag
         } else {
             let Some(change) = quant::round(&block, &b.coefficients, out) else { continue };
