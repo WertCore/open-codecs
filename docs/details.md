@@ -1128,8 +1128,8 @@ MJPEG decoder does not spread one frame over threads). About 92% of the
 blocks of that stream carry a DC coefficient alone. On an Apple M2, with
 other programs running, minimum wall time of 7: 1 thread 0.58 s vs FFmpeg
 0.28 s, 8 threads 0.16 s vs 0.38 s; 60 frames with fine noise everywhere,
-0.68 s vs 0.25 s and 0.17 s vs 0.30 s. FFmpeg has vector code for the
-inverse DCT there and this decoder has none.
+0.68 s vs 0.25 s and 0.17 s vs 0.30 s. This decoder has no
+vector code yet.
 
 **MJPEG: which field has the first line.** The OpenDML AVI extensions
 (chapter 7) number the two images of an interlaced chunk 1 and 2, and their
