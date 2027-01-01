@@ -454,6 +454,9 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         let mut head = [0u8; 8192];
         if let Ok(mut f) = File::open(path) {
             let n = f.read(&mut head).unwrap_or(0);
+            if let Ok(Some(found)) = oc_cli::sound::probe_dts(Box::new(f)) {
+                return probe_dts(path, found);
+            }
             if oc_ts::is_ts(&head[..n]) {
                 return probe_ts(path);
             }
@@ -528,6 +531,16 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                     "btrt (bytes/s, avg)",
                     &format!("buffer {} max {} avg {}", br, mx, av),
                 );
+            }
+            if entry.is_dts() {
+                let mut file = File::open(path)?;
+                let first = track.sample_table().into_iter().take(32);
+                let first = first.map(|(at, size)| oc_mp4::read_at(&mut file, at, size as usize));
+                let first = first.collect::<std::io::Result<Vec<_>>>()?;
+                dts_fields(oc_cli::dts::describe(
+                    first.iter().map(Vec::as_slice),
+                    oc_dts::Options::default(),
+                ));
             }
             if let Some(colr) = &entry.colr {
                 field("colr", &colr.to_string());
@@ -1041,6 +1054,61 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the first access units of a DTS track say.
+fn dts_fields(info: Option<oc_cli::dts::Info>) {
+    let Some(info) = info else {
+        field("audio", "DTS, but no frame found");
+        return;
+    };
+    field("audio", &info.to_string());
+    if info.source_rate > info.sample_rate {
+        let text = format!("{} Hz; what lies above the rate shown is not decoded", info.source_rate);
+        field("source", &text);
+    }
+    if info.profile == oc_dts::Profile::MasterAudio {
+        let state = if info.lossless {
+            "yes"
+        } else {
+            "not certain for every frame"
+        };
+        field("decodes without loss", state);
+    }
+    if info.beyond {
+        field("beyond the channel bed", "objects or height channels (DTS:X), not decoded");
+    }
+    if info.channel_mask != 0 {
+        field("channel mask", &format!("0x{:x}", info.channel_mask));
+    }
+    if info.unit != 0 {
+        field("samples per access unit", &info.unit.to_string());
+    }
+    if let Some(problem) = &info.problem {
+        field("problem", &problem.to_string());
+    }
+}
+
+fn probe_dts(path: &str, found: oc_cli::sound::DtsFile) -> std::io::Result<()> {
+    let oc_cli::sound::DtsFile {
+        container,
+        info,
+        units,
+    } = found;
+    let size = std::fs::metadata(path)?.len();
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(size), size));
+    println!();
+    println!("=== DTS in {container} ===");
+    let time = info.as_ref().filter(|info| info.sample_rate > 0);
+    let time = time.map(|info| info.unit as f64 / info.sample_rate as f64);
+    dts_fields(info);
+    field("access units", &units.to_string());
+    if let Some(time) = time {
+        field("duration", &format!("{:.3} s", units as f64 * time));
+    }
+    Ok(())
+}
+
 fn probe_ts(path: &str) -> std::io::Result<()> {
     let movie = oc_ts::OwnedMovie::open_file(path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -1054,7 +1122,13 @@ fn probe_ts(path: &str) -> std::io::Result<()> {
     }
     println!();
     println!("=== CONTAINER ===");
-    field("format", "MPEG-2 transport stream (188-byte packets)");
+    let mut head = Vec::new();
+    File::open(path)?.take(8192).read_to_end(&mut head)?;
+    let size = match oc_ts::sniff(&head).map(|found| found.format) {
+        Some(oc_ts::PacketFormat::M2ts192) => 192,
+        _ => 188,
+    };
+    field("format", &format!("MPEG-2 transport stream ({size}-byte packets)"));
     field("programs", &movie.programs().len().to_string());
     field("tracks", &movie.tracks().len().to_string());
     field("pcr entries", &movie.pcrs().len().to_string());
@@ -1113,6 +1187,12 @@ fn probe_ts(path: &str) -> std::io::Result<()> {
         }
         let samples: Vec<&oc_ts::Sample> =
             movie.samples().iter().filter(|s| s.track == i).collect();
+        if track.codec == oc_ts::Codec::Dts {
+            let start: Vec<&[u8]> = samples.iter().take(64).map(|s| &s.data[..]).collect();
+            let start = start.concat();
+            let units = oc_dts::stream::Units::new(&start);
+            dts_fields(oc_cli::dts::describe(units, oc_dts::Options::default()));
+        }
         field("samples", &samples.len().to_string());
         let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
         field("total sample bytes", &human(bytes as u64));
@@ -1191,6 +1271,18 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
             .iter()
             .filter(|s| s.track == i)
             .collect();
+        if oc_cli::dts::is_matroska_dts(&track.codec_id) {
+            let invalid = |e: oc_mkv::Error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+            };
+            let mut unpack = movie.frame_decoder(i).map_err(invalid)?;
+            let first = samples.iter().take(32);
+            let first: Vec<_> = first.filter_map(|s| unpack.decode(s.stored).ok()).collect();
+            dts_fields(oc_cli::dts::describe(
+                first.iter().map(|frame| &frame[..]),
+                oc_dts::Options::default(),
+            ));
+        }
         field("samples", &samples.len().to_string());
         let bytes: usize = samples.iter().map(|s| s.stored.len()).sum();
         field("total sample bytes", &human(bytes as u64));
