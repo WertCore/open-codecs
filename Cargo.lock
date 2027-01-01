@@ -56,6 +56,7 @@ dependencies = [
  "oc-player",
  "oc-prores",
  "oc-ts",
+ "oc-vorbis",
  "oc-vvc",
  "oc-wav",
 ]
@@ -186,6 +187,10 @@ version = "0.1.0"
 
 [[package]]
 name = "oc-ts"
+version = "0.1.0"
+
+[[package]]
+name = "oc-vorbis"
 version = "0.1.0"
 
 [[package]]

@@ -237,6 +237,9 @@ impl DecoderState {
             && !hdr.error_resilient_mode
             && !hdr.frame_is_intra;
         if dims_changed {
+            // If the headers fail, the buffers no longer have the size that
+            // `prev_width` and `prev_height` say.
+            self.have_prev = false;
             let n = hdr.mi_cols as usize * hdr.mi_rows as usize;
             self.prev_segment_ids = vec![0; n];
             self.prev_mvs = vec![[[0, 0]; 2]; n];
@@ -542,5 +545,44 @@ mod tests {
             state.decode_frame(&data),
             Err(Error::Unsupported("frames larger than 67 million samples"))
         ));
+    }
+
+    #[test]
+    fn a_damaged_frame_of_another_size_does_not_leave_its_buffers() {
+        let read = |name: &str| {
+            std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+        };
+        let ivf = read("segcyc64.ivf");
+        let mut packets = Vec::new();
+        let mut pos = 32;
+        while pos + 12 <= ivf.len() {
+            let size = u32::from_le_bytes(ivf[pos..pos + 4].try_into().unwrap()) as usize;
+            packets.push(&ivf[pos + 12..pos + 12 + size]);
+            pos += 12 + size;
+        }
+        // A key frame of 8x8 samples that ends before its compressed header.
+        let mut small = read("kf64.vp9");
+        for (bit, value) in (36..68).zip([0u32, 7, 0, 7].iter().flat_map(|v| {
+            (0..8).rev().map(move |shift| v >> shift & 1)
+        })) {
+            small[bit / 8] &= !(0x80 >> (bit % 8));
+            small[bit / 8] |= (value as u8) << (7 - bit % 8);
+        }
+        let hdr = parse_frame_header(&small, &HeaderState::default()).unwrap();
+        assert_eq!((hdr.frame_width, hdr.frame_height), (8, 8));
+        small.truncate(hdr.header_bits / 8 + 1);
+
+        let mut state = DecoderState::new();
+        state.decode_packet(packets[0]).unwrap();
+        assert!(matches!(state.decode_frame(&small), Err(Error::UnexpectedEof)));
+        // The damaged key frame has reset the probabilities, so this may fail,
+        // but not go past the end of a buffer.
+        let _ = state.decode_packet(packets[1]);
+        // A key frame starts anew.
+        let mut fresh = DecoderState::new();
+        for packet in packets {
+            let (a, b) = (state.decode_packet(packet).unwrap(), fresh.decode_packet(packet).unwrap());
+            assert!(a.iter().map(|i| &i.planes).eq(b.iter().map(|i| &i.planes)));
+        }
     }
 }

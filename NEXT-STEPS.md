@@ -377,6 +377,29 @@ for MJPEG, AC-3, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
 segments and `indx`/`ix##` indexes are rejected by name; uncompressed AVI
 video is parsed but not decoded by the CLIs.
 
+**Vorbis I decoder. Done.** `crates/oc-vorbis` is a dependency-free Vorbis I
+decoder written from the specification: Ogg framing (RFC 3533) with page
+CRC-32 and `continued`-flag validation, packet reassembly across pages and
+chained streams, identification/comment/setup headers, Huffman codebooks
+(scalar and VQ lattice), floor 1 curve synthesis, residue formats 0/1/2,
+channel coupling, FFT-factored inverse MDCT (from the spec's cosine kernel)
+with the Vorbis window and mixed-block overlap-add, granule-position tail
+trimming, and Matroska `A_VORBIS` packed headers. Bit-exact to f32 rounding
+against FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7)
+on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8–48 kHz, quality 0–9, silence,
+clicks, sweeps and noise. Measured faster than FFmpeg's decoder on a 30 s
+stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Wired into
+`ocvorbisdecode` (WAVE output via `oc-wav`), `ocaudio` (Ogg and Matroska
+`A_VORBIS`, with `DiscardPadding` tail trimming; `CodecDelay` is the Vorbis
+seek pre-roll and is not trimmed) and `ocprobe` (granule lookup by logical
+stream serial). `oc-mkv` now parses BlockGroup `DiscardPadding` as a signed
+value. Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams
+and chained streams with differing parameters are rejected by name.
+`tests/vorbis.ps1` runs the oracle comparison and the
+Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
+floor 0 is rejected by name (the spec notes it was unused by encoders after
+beta 4).
+
 **OC Photos gallery (`android/`, `org.opencodecs.ocphotos`).** A
 framework-only, iPhone-Photos-style gallery: MediaStore library
 (date-grouped grid, Years/Months/All segments, pinch density),

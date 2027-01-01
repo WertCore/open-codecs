@@ -118,9 +118,10 @@ pub struct Sample<'a> {
     /// The block's Discardable flag was set: the frame is not needed
     /// to decode any other frame and may be dropped by consumers.
     pub discardable: bool,
-    /// BlockGroup DiscardPadding in nanoseconds: positive values are
-    /// silent samples added at the end of the block (gapless trimming),
-    /// negative values are samples to drop at its start.
+    /// BlockGroup DiscardPadding in nanoseconds (0 when absent).  Per the
+    /// Matroska spec a positive value is the end-of-stream padding to
+    /// discard from the tail, a negative value the start-of-stream delay
+    /// to discard from the front of the stream.
     pub discard_padding_ns: i64,
 }
 
@@ -297,22 +298,18 @@ fn elem_uint(data: &[u8], e: &Elem) -> u64 {
     v
 }
 
-/// Reads a big-endian signed integer element (two's complement).
+/// Signed big-endian integer payload (DiscardPadding): two's complement
+/// over the stored width, sign-extended.
 fn elem_int(data: &[u8], e: &Elem) -> i64 {
     let bytes = &data[e.start..e.end.min(data.len())];
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() > 8 {
         return 0;
     }
-    let mut value = 0u64;
+    let mut v: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
     for &b in bytes {
-        value = (value << 8) | b as u64;
+        v = (v << 8) | b as i64;
     }
-    let bits = bytes.len().min(8) * 8;
-    if bits < 64 && (value >> (bits - 1)) & 1 != 0 {
-        (value | (!0u64 << bits)) as i64
-    } else {
-        value as i64
-    }
+    v
 }
 
 fn elem_float(data: &[u8], e: &Elem) -> f64 {
@@ -1338,6 +1335,30 @@ mod tests {
         assert_eq!(m.samples[4].data, b"DROPME");
         assert!(m.samples[4].discardable);
         assert_eq!(m.samples[4].pts_ns, 80_000_000);
+        assert_eq!(m.samples[0].discard_padding_ns, 0);
+    }
+
+    #[test]
+    fn block_group_discard_padding_is_signed() {
+        let mut data = sample_file();
+        let mut cluster = uint_elem(&[0xE7], 0);
+        // Positive DiscardPadding on the tail block, negative on a front
+        // block: both are read as signed big-endian nanoseconds.
+        let mut block = vec![0x81u8, 0, 0, 0x80];
+        block.extend_from_slice(b"TAILPAD");
+        let mut group = elem(&[0xA1], &block);
+        group.extend_from_slice(&elem(&[0x75, 0xA2], &100_000_000i64.to_be_bytes()));
+        cluster.extend_from_slice(&elem(&[0xA0], &group));
+        let mut block2 = vec![0x81u8, 0, 20, 0x80];
+        block2.extend_from_slice(b"HEADPAD");
+        let mut group2 = elem(&[0xA1], &block2);
+        group2.extend_from_slice(&elem(&[0x75, 0xA2], &(-2_902_494i64).to_be_bytes()));
+        cluster.extend_from_slice(&elem(&[0xA0], &group2));
+        data.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.samples.len(), 2);
+        assert_eq!(m.samples[0].discard_padding_ns, 100_000_000);
+        assert_eq!(m.samples[1].discard_padding_ns, -2_902_494);
     }
 
     fn track_entry_elem(number: u64) -> Vec<u8> {
