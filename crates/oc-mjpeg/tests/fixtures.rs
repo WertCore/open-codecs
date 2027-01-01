@@ -216,7 +216,7 @@ fn refused_frames_are_refused_by_name() {
         ("arithmetic_lossless", "arithmetic coding (SOF9 to SOF11)"),
         ("12bit", "12-bit sample precision"),
         ("cmyk", "four-component (CMYK or YCCK) frames"),
-        ("jpegls", "JPEG-LS (SOF48)"),
+        ("jpegls", "JPEG-LS (SOF55)"),
         ("height_by_dnl", "frames whose height is defined after the scan (DNL)"),
         ("16bit_quant", "16-bit quantization table values"),
         ("rgb_adobe", "RGB JPEG (Adobe transform 0)"),

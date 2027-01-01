@@ -27,7 +27,7 @@ pub(crate) mod code {
     pub const APP14: u8 = 0xEE;
     pub const SOF0: u8 = 0xC0;
     pub const SOF1: u8 = 0xC1;
-    pub const SOF48: u8 = 0xF7;
+    pub const SOF55: u8 = 0xF7;
     pub const LSE: u8 = 0xF8;
 }
 
@@ -445,7 +445,7 @@ pub(crate) fn marker_feature(marker: u8) -> Option<&'static str> {
         0xC8 => Some("JPEG extension marker JPG"),
         code::DAC => Some("arithmetic coding (DAC)"),
         code::DNL => Some("frames whose height is defined after the scan (DNL)"),
-        code::SOF48 => Some("JPEG-LS (SOF48)"),
+        code::SOF55 => Some("JPEG-LS (SOF55)"),
         code::LSE => Some("JPEG-LS (LSE)"),
         0xF0..=0xFD => Some("JPEG extension marker JPGn"),
         _ => None,
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(marker_feature(0xCC), Some("arithmetic coding (DAC)"));
         assert_eq!(marker_feature(0xDC), Some("frames whose height is defined after the scan (DNL)"));
         assert_eq!(marker_feature(0xF5), Some("JPEG extension marker JPGn"));
-        assert_eq!(marker_feature(code::SOF48), Some("JPEG-LS (SOF48)"));
+        assert_eq!(marker_feature(code::SOF55), Some("JPEG-LS (SOF55)"));
         assert_eq!(marker_feature(code::LSE), Some("JPEG-LS (LSE)"));
         assert_eq!(marker_feature(code::COM), None);
         assert_eq!(marker_feature(0x01), None);
