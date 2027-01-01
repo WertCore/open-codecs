@@ -9,8 +9,7 @@
 # 4:4:0, 4:1:1, restart markers, several scans, shared tables) and are
 # compared in the crate's tests (cargo test -p oc-mjpeg). When Pillow is
 # installed, libjpeg-turbo codes and decodes a few frames too
-# (tests/mjpeg_pil.py): odd 4:2:0, greyscale, and a progressive frame,
-# which must be refused by name.
+# (tests/mjpeg_pil.py): odd 4:2:0, greyscale, and a progressive frame.
 #
 # Why "within one" and not sample for sample: T.81 A.3.3 fixes the inverse
 # DCT as a real-valued sum and no finite-precision realisation of it, so no
@@ -222,18 +221,23 @@ if ($LASTEXITCODE -eq 0 -and $out -notmatch '[1-9]\d* samples differ') {
 # --- refused by name ------------------------------------------------------
 
 foreach ($refused in @(
-    @('progressive', 'progressive JPEG (SOF2)'),
-    @('arithmetic', 'arithmetic coding'),
-    @('lossless', 'lossless JPEG (SOF3)'),
-    @('differential', 'differential sequential'),
-    @('12bit', '12-bit sample precision'),
-    @('cmyk', 'four-component'),
-    @('jpegls', 'JPEG-LS'),
-    @('height_by_dnl', 'defined after the scan (DNL)'),
-    @('16bit_quant', '16-bit quantization table values'),
-    @('rgb_adobe', 'RGB JPEG (Adobe transform 0)')
+    @('differential', 'hierarchical JPEG'),
+    @('jpegls', 'JPEG-LS')
 )) {
     Expect-Refused ('refuse-' + $refused[0]) (Join-Path $fixtures ('rejected\' + $refused[0] + '.jpg')) $refused[1]
+}
+
+# --- the other processes ---------------------------------------------------
+
+# jpegtran wrote the same coefficients in another way: the same samples.
+$samples = Join-Path $fixtures 'processes'
+& $dec (Join-Path $samples 'baseline.jpg') (Join-Path $work 'baseline.yuv') 2>&1 | Out-Null
+foreach ($process in @('progressive', 'progressive_restart', 'arithmetic', 'arithmetic_restart',
+        'arithmetic_progressive', 'arithmetic_progressive_restart')) {
+    $yuv = Join-Path $work ($process + '.yuv')
+    & $dec (Join-Path $samples ($process + '.jpg')) $yuv 2>&1 | Out-Null
+    if (Same-Bytes $yuv (Join-Path $work 'baseline.yuv')) { $pass++; Write-Output ('PASS process-{0}' -f $process) }
+    else { $fail++; Write-Output ('FAIL process-{0} :: not the samples of the baseline frame' -f $process) }
 }
 
 # --- what files in the wild do --------------------------------------------
@@ -272,11 +276,11 @@ if ($py) {
         Compare-Case $case[0] $jpg $pixfmts[$case[1]] $case[2] $case[3] 1 $case[4]
         Compare-Libjpeg $case[0] $jpg $case[2] $case[3] $case[4]
     }
-    # Progressive, coded by libjpeg-turbo: refused by name like the rest.
+    # Progressive, coded by libjpeg-turbo.
     $progressive = Join-Path $work 'libjpeg-progressive.jpg'
     & $py $pilHelper encode $progressive 61 40 444 5 --progressive 2>&1 | Out-Null
     if (Test-Path $progressive) {
-        Expect-Refused 'refuse-libjpeg-progressive' $progressive 'progressive JPEG (SOF2)'
+        Compare-Case 'libjpeg-progressive' $progressive 'yuvj444p' 61 40 1 444
     }
 } else {
     $skip++; Write-Output 'SKIP libjpeg-turbo cases (python with Pillow not found)'

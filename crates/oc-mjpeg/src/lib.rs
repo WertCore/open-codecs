@@ -6,9 +6,11 @@
 //! oracles for bit-exactness testing, never as a source to copy from. See
 //! the "Hard rules" section in the repository README.
 //!
-//! Scope: baseline (SOF0) and extended sequential (SOF1) DCT with Huffman
-//! coding at 8 bits. Every sampling factor from 1 to 4, for one (greyscale),
-//! two or three components; restart intervals (Annex D); several scans per
+//! Scope: baseline, extended sequential and progressive DCT (SOF0, SOF1 and
+//! SOF2, and with arithmetic coding SOF9 and SOF10) for samples of 8 and 12
+//! bits, and lossless frames (SOF3) for 2 to 16 bits. One to four components
+//! with every sampling factor from 1 to 4; restart intervals (Annex D);
+//! several scans per
 //! frame; tables that a stream states once and its frames then share, and
 //! the typical Huffman tables of K.3 for streams that state none; the JFIF,
 //! AVI1 and Adobe application segments; frames in two fields, woven by
@@ -17,11 +19,8 @@
 //! upsampling. A damaged frame is an error, or a picture with what could be
 //! decoded ([`Decoder::tolerate_damage`]).
 //!
-//! Everything else is rejected by name, through [`Error::Unsupported`]:
-//! progressive JPEG (SOF2), arithmetic coding, lossless and differential
-//! processes, 12-bit samples, four-component (CMYK and YCCK) frames, RGB
-//! frames (Adobe transform 0), a height that only a DNL marker gives, and
-//! JPEG-LS.
+//! Everything else is rejected by name, through [`Error::Unsupported`]: the
+//! hierarchical mode, lossless frames with arithmetic coding, and JPEG-LS.
 //!
 //! The inverse DCT is the one place where the specification leaves a
 //! choice, and the module [`idct`] says which one this crate makes.
