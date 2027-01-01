@@ -211,4 +211,6 @@ impl Track {
 }
 
 #[cfg(test)]
+mod ogg_tests;
+#[cfg(test)]
 mod tests;

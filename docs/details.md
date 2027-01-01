@@ -55,6 +55,8 @@ These rules are non-negotiable for all current and future codecs.
 | Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams and chained streams with different parameters are rejected by name. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | Apple Lossless decoder (`oc-alac`) | Working: 16, 20, 24 and 32 bits, 1 to 8 channels, up to 4096 samples in a packet, every header that CoreAudio plays, to exact integers. Equal to the PCM that went into the encoders of CoreAudio and FFmpeg, and to CoreAudio's decoder; NEON and AVX2 for predictors of up to 8 coefficients. From MP4, QuickTime, Matroska and CAF files. See [Apple Lossless](#apple-lossless) |
+| Opus decoder (`oc-opus`) | Working: everything in RFC 6716 with RFC 8251, in our own structure: SILK, CELT and hybrid, 2.5 to 120 ms, changes of mode with and without redundancy, DTX, concealment, in-band FEC, one or two output channels. Identification headers of RFC 7845 and RFC 8486 with up to 255 channels, pre-skip, output gain and end trimming. The 12 official vectors pass with both reference outputs, and with the right final range for every packet. See [Opus](#opus) |
+| Ogg reader (`oc-ogg`) | Working: RFC 3533 packet by packet from any source: pages with CRC-32, packets over pages, several logical streams after or between each other, the next good page after damage. It holds one page and the packets that are not complete, with a limit. Opus and Vorbis use it |
 | CAF reader (`oc-caf`) | Working: `desc`, `kuki`, `chan` (every layout tag of Core Audio, bitmaps and descriptions), `pakt` (with priming and remainder frames) and `data`, also of unknown size or cut off; other chunks are skipped. `ocaudio` decodes Apple Lossless and PCM from it |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer, and integer PCM of 1 to 32 bits without a detour through floats |
 | HEIF/HEIC still images and sequences (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. `uncC` block packing and Brotli/zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, compact `mini` (Annex O, incl. HDR metadata and gain-map signalling), `msf1` image sequences, ICC matrix/TRC colour management, `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM/raw, built on `oc-hevc`/`oc-av1`; no external codec libraries |
@@ -245,7 +247,9 @@ crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
 crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
 crates/oc-alac   Apple Lossless decoder: cookie, adaptive Rice code, predictor
 crates/oc-caf    Core Audio Format reader
-crates/oc-vorbis Vorbis I decoder: Ogg framing, codebooks, floor 1, residue, MDCT
+crates/oc-vorbis Vorbis I decoder: codebooks, floor 1, residue, MDCT
+crates/oc-opus   Opus decoder: range decoder, SILK, CELT, headers of containers
+crates/oc-ogg    Ogg reader: packets of any codec, one by one
 crates/oc-wav    RIFF/WAVE reader and PCM writer
 crates/oc-heif   HEIF/HEIC still-image reader (hvc1/grid) with PNG/PPM output
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
@@ -255,7 +259,7 @@ crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-fuzz   what the fuzz examples of the codecs share
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
-                 ocaudio (AAC/MP3/Vorbis/ALAC/MP4/MKV/AVI/TS/WAV to WAV/raw),
+                 ocaudio (AAC/MP3/Vorbis/Opus/ALAC/MP4/MKV/AVI/TS/WAV to WAV/raw),
                  ocheic (HEIC to PNG/PPM), ocmp3decode, ocvorbisdecode (Ogg Vorbis)
 tests/           regression suite and clip generators (PowerShell)
 install.ps1 per-user install; registers every codec the registry reports
@@ -587,13 +591,23 @@ reconstruction, so `ns/bin` is only meaningful alongside the other stages.
 ## Audio and still images
 
 `ocaudio` decodes AAC (ADTS, or the AAC track of an MP4/M4A), MP3, Vorbis
-(Ogg or a Matroska `A_VORBIS` track), Apple Lossless (MP4, QuickTime, Matroska, CAF)
+(Ogg or a Matroska `A_VORBIS` track), Opus (Ogg, MP4, Matroska, MPEG-TS, CAF),
+Apple Lossless (MP4, QuickTime, Matroska, CAF)
 and PCM in WAVE and CAF files, and `ocheic` decodes HEIF/HEIC stills. All are
 dependency-free and use the same decoder crates the registry and the native player use.
 
-AAC, Apple Lossless, PCM and the Vorbis of Matroska files are read packet by packet, so
-the memory does not grow with the audio but for the list of packets. MP3, Ogg, and
-anything in AVI or MPEG-TS, is read whole.
+AAC, Apple Lossless, Opus, Vorbis and PCM are read packet by packet, so
+the memory does not grow with the audio but for the list of packets. MP3, and
+anything in AVI or MPEG-TS, is read whole; the sound of Opus in MPEG-TS is still written
+packet by packet.
+
+Streams that follow each other in an Ogg file are one output, other streams between their
+pages are left out. A WAVE file has one format, so if a later stream has other channels or
+another rate, its sound goes to `name.part2.wav` and so on, up to 100 files. These names
+were not asked for, so a file that has one already is never overwritten: that is an error
+which says to remove or rename it. Where pages of an Ogg file are missing, up to two
+seconds of sound (Opus) or silence (Vorbis) take their place, so that what follows stays
+where it was.
 
 A packet that cannot be decoded becomes silence of its length, and of a file that was cut
 off the packets that are there are decoded. Both are reported. The exit code is 0 if
@@ -611,6 +625,7 @@ ocaudio input.aac output.wav          # 16-bit PCM WAVE
 ocaudio input.aac output.f32 --raw    # interleaved little-endian f32
 ocaudio input.m4a output.f32 --raw    # MP4 audio, our own demuxer
 ocaudio input.ogg output.f32 --raw    # Ogg/Vorbis (or Matroska A_VORBIS)
+ocaudio input.opus output.wav         # Opus, always at 48 kHz
 ocaudio input.wav output.wav          # container/transcode check
 ocaudio lossless.m4a output.wav       # ALAC: WAVE of the same bit depth, every sample exact
 ocvorbisdecode input.ogg output.f32 --raw   # Ogg/Vorbis only, raw f32
@@ -627,8 +642,9 @@ which is the AAC priming run; without that the output carries a silent
 
 `oc-vorbis` is a from-scratch Vorbis I decoder. It reads Ogg pages
 (RFC 3533) and verifies each page's CRC-32 and `continued` flag, reassembles
-packets across pages, decodes chained streams (those with different stream
-parameters are rejected by name), and parses the Matroska `A_VORBIS` packed
+packets across pages, decodes chained streams (`oc_vorbis::decode_ogg` and
+`ocvorbisdecode` reject those with different stream parameters by name; `ocaudio` writes
+another file for them), and parses the Matroska `A_VORBIS` packed
 headers. Huffman codebooks (scalar and VQ), floor 1 curve synthesis, residue
 formats 0/1/2, channel coupling, inverse MDCT with the Vorbis window and
 mixed-block overlap-add follow the Vorbis I specification; the trailing
@@ -642,7 +658,8 @@ channels (3.0, quad, 5.0, 5.1, 6.1 and 7.1 all checked against FFmpeg).
 Floor type 0 (line spectral pairs) with a non-zero amplitude is rejected by
 name (`unsupported Vorbis feature: floor type 0 (LSP) curve synthesis`); a
 zero-amplitude floor-0 channel carries no curve and decodes as unused.
-Multiplexed Ogg serials are rejected by name; `tests/vorbis.ps1` checks
+Multiplexed Ogg serials play in `ocaudio` and are rejected by name in
+`ocvorbisdecode`; `tests/vorbis.ps1` checks
 mono, stereo and every defined channel layout, 8–48 kHz, quality 0–9,
 silence, clicks, sweeps and noise against FFmpeg (correlation 1.000000, max
 diff ≤ 3.6e-7), plus `ocvorbisdecode` WAVE output (16-bit PCM and
@@ -654,6 +671,9 @@ channels, 960-frame AAC and the Main/LTP/SSR object types by name rather than
 decoding them incorrectly. Output channel order follows the WAVE mask
 (`FL, FR, FC, LFE, BL, BR, ...`) for the standard 1.0–7.1 layouts.
 
+### Opus
+
+@OPUS@
 ### Apple Lossless
 
 `oc-alac` turns the magic cookie and the packets into integers of the stream's
@@ -801,6 +821,13 @@ tests of `oc-alac` need no other tool.
 `cargo run --release -p oc-cli --example fuzz_sound -- [seconds] [seed] [file...]` damages
 files of any kind that `ocaudio` reads packet by packet, and checks the length of the
 output and that neither it nor the memory is out of proportion to the file.
+
+`tests\opus.ps1` encodes sound with libopus and FFmpeg's own encoder in all frame sizes,
+modes, channel layouts and containers, and compares `ocaudio --raw` with libopus. With
+`OC_OPUS_VECTORS` set it checks the official vectors too, as
+`cargo run --release -p oc-opus --example opus_vectors -- <directory>` does on its own.
+`--example fuzz_opus` damages packets and headers, and the tests of `oc-opus` and `ocaudio`
+need no other tool.
 
 `tests\ts.ps1` generates 188-byte MPEG-TS files with FFmpeg (HEVC, H.264,
 VP9, AV1, AAC, MP3 and a HEVC+AAC two-track program) and checks that our
@@ -1097,10 +1124,15 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   decode
 * Vorbis (`oc-vorbis`): floor type 0 (LSP) with non-zero amplitude is
   rejected by name (the spec documents it as unused by encoders since
-  beta 4); multiplexed Ogg streams and chained streams with differing
-  parameters are rejected by name; a Matroska `A_VORBIS` track with anything
+  beta 4); `ocvorbisdecode` rejects multiplexed Ogg streams and chained streams
+  with differing parameters by name, `ocaudio` plays both; a Matroska `A_VORBIS` track with anything
   other than the three packed headers is rejected. The encoder side is out
   of scope
+* Opus: SILK is not equal to libopus sample by sample at 48 kHz, as RFC 6716 leaves the
+  filter open and ours is another one (the error is 48 dB below the sound); the integers
+  before it are equal. Of MPEG-TS the draft for Opus is followed, which has no final
+  version. Opus in CAF has one or two channels, as CoreAudio writes no more and there is no
+  description. The R128 tags are not applied, only the output gain
 * AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
 * HEIF: Brotli/zlib/deflate generic compression, `uncC` block packing,

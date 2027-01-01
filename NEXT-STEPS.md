@@ -370,7 +370,18 @@ exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
 (`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
-Ogg, AVI and MPEG-TS packet by packet.
+AVI and MPEG-TS packet by packet.
+
+**Opus and Ogg. Done.** `crates/oc-opus` is a dependency-free decoder for all of RFC 6716
+with RFC 8251: SILK, CELT, hybrid, every frame size, changes of mode, DTX, concealment,
+in-band FEC and multistream with mapping families 0 to 3 and 255. It is written from the
+text; what only the normative source in the appendix says was looked up there, and
+`docs/details.md` lists each such place. All official vectors pass, in stereo and mono, and
+CELT is equal to libopus and CoreAudio to f32 rounding. `crates/oc-ogg` reads Ogg packet by
+packet with bounded memory; `ocaudio` uses it for Opus and Vorbis, plays chained and
+multiplexed files, and writes another file where the format changes. Opus also comes from
+MP4, Matroska, MPEG-TS and CAF. `tests/opus.ps1` is the oracle test. Open: the player, and
+the speed on a real x86_64 CPU.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
@@ -407,8 +418,9 @@ stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Wired into
 `A_VORBIS`, with `DiscardPadding` tail trimming; `CodecDelay` is the Vorbis
 seek pre-roll and is not trimmed) and `ocprobe` (granule lookup by logical
 stream serial). `oc-mkv` now parses BlockGroup `DiscardPadding` as a signed
-value. Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams
-and chained streams with differing parameters are rejected by name.
+value. Floor type 0 (LSP) with a non-zero amplitude is rejected by name, and by
+`ocvorbisdecode` multiplexed Ogg streams and chained streams with differing
+parameters, which `ocaudio` plays.
 `tests/vorbis.ps1` runs the oracle comparison and the
 Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
 floor 0 is rejected by name (the spec notes it was unused by encoders after

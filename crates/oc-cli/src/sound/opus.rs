@@ -38,7 +38,7 @@ pub struct Opus {
     decoded: Vec<f32>,
 }
 
-const MAPPING: Mapping = Mapping {
+pub(super) const MAPPING: Mapping = Mapping {
     starts: oc_opus::is_head,
     // The channels: the rate is always the same.
     format: |head| head.get(9).copied().unwrap_or(0).into(),
@@ -255,11 +255,13 @@ impl Opus {
             self.headers -= 1;
             return Ok(());
         }
-        // Where this packet belongs. The last page may end in the middle of it, and
-        // is right about its start only if nothing else can be.
-        let start = note.page_end.filter(|_| !note.last_page);
-        let start = start.map(|end| end - note.rest_of_page as i64);
-        let position = match (self.position, start) {
+        // Where this packet belongs. The last page may end in the middle of it, which
+        // does not matter if something is missing before it in any case.
+        let start = note.page_end.map(|end| end - note.rest_of_page as i64);
+        let start = start.filter(|&start| !note.last_page || self.position < Some(start));
+        // If the first page is missing, the stream probably began at 0.
+        let before = self.position.or(note.lost.then_some(0));
+        let position = match (before, start) {
             (Some(position), Some(start)) if note.lost => {
                 let missing = start - position;
                 let channels = self.order.len() as i64;
@@ -316,6 +318,3 @@ impl Opus {
         self.decoded.truncate(start + samples * channels);
     }
 }
-
-#[cfg(test)]
-mod tests;

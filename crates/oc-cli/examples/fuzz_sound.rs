@@ -98,6 +98,22 @@ fn damage(file: &[u8], random: &mut Random) -> Vec<u8> {
     file
 }
 
+/// The files of an output, which are removed.
+fn take_parts(path: &std::path::Path) -> Vec<Vec<u8>> {
+    let mut parts = Vec::new();
+    loop {
+        let path = match parts.len() as u32 {
+            0 => path.to_path_buf(),
+            before => oc_cli::sound::part_path(path, before + 1),
+        };
+        let Ok(output) = std::fs::read(&path) else {
+            return parts;
+        };
+        std::fs::remove_file(&path).expect("remove the output");
+        parts.push(output);
+    }
+}
+
 fn decode(file: &[u8], threads: usize) -> Outcome {
     let mut outcome = Outcome::default();
     let piece = if threads == 1 {
@@ -119,23 +135,28 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
     assert!(memory <= 100 * file.len() + TABLES, "{memory} bytes");
     match result {
         Ok((played, track)) => {
-            let output = std::fs::read(&path).expect("the output");
-            std::fs::remove_file(&path).expect("remove the output");
-            OUTPUT.fetch_max(output.len() * 1000 / (file.len() + 10_000), Relaxed);
-            let wave = oc_wav::Index::open(&mut Cursor::new(&output)).expect("a WAVE file");
-            assert_eq!(wave.channels as usize, track.channels);
-            let frame = wave.format.bytes() * track.channels;
-            assert_eq!(wave.data.1, played.frames * frame as u64);
+            let parts = take_parts(&path);
+            assert_eq!(parts.len() as u32, played.parts);
+            let size: usize = parts.iter().map(Vec::len).sum();
+            OUTPUT.fetch_max(size * 1000 / (file.len() + 10_000), Relaxed);
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            hasher.write(&output);
+            let mut frames = 0;
+            for (number, output) in parts.iter().enumerate() {
+                let wave = oc_wav::Index::open(&mut Cursor::new(output)).expect("a WAVE file");
+                // Only a later part has other channels.
+                assert!(number > 0 || wave.channels as usize == track.channels);
+                let frame = wave.format.bytes() * wave.channels as usize;
+                frames += wave.data.1 / frame as u64;
+                hasher.write(output);
+            }
+            assert_eq!(frames, played.frames);
             outcome.pictures.push(hasher.finish());
             outcome.errors.extend(played.first_error.clone());
             outcome.errors.push(format!("{played:?}"));
         }
         Err(error) => {
             // There is a file if there was sound before the error, and it is whole.
-            if let Ok(output) = std::fs::read(&path) {
-                std::fs::remove_file(&path).expect("remove the output");
+            for output in take_parts(&path) {
                 let wave = oc_wav::Index::open(&mut Cursor::new(&output)).expect("a WAVE file");
                 assert!(wave.data.1 > 0 && !wave.cut, "{error}");
             }

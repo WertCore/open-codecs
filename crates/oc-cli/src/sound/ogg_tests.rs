@@ -3,11 +3,14 @@ use std::path::PathBuf;
 
 use oc_ogg::Page;
 
-use super::super::{open, part_path, Played};
-use super::*;
+use super::opus::{ts, MAPPING};
+use super::packets::Source;
+use super::pages::headers;
+use super::{open, part_path, Played, Track};
 
-const STEREO: &[u8] = include_bytes!("../../../../oc-opus/tests/data/stereo.opus");
-const MONO: &[u8] = include_bytes!("../../../../oc-opus/tests/data/mono_fec.opus");
+const STEREO: &[u8] = include_bytes!("../../../oc-opus/tests/data/stereo.opus");
+const MONO: &[u8] = include_bytes!("../../../oc-opus/tests/data/mono_fec.opus");
+const VORBIS: &[u8] = include_bytes!("../../../oc-vorbis/tests/data/short.ogg");
 /// Both files have 0.9 seconds.
 const FRAMES: usize = 43_200;
 
@@ -32,7 +35,7 @@ fn path(name: &str) -> PathBuf {
 /// What a file becomes, and the samples of each part.
 fn play_file(name: &str, file: Vec<u8>) -> Result<(Played, Vec<Vec<f32>>), String> {
     let track = open(Box::new(Cursor::new(file)))?;
-    play_track(name, track.expect("a codec that is known"))
+    play_track(name, track.ok_or("no codec that is known")?)
 }
 
 fn play_track(name: &str, mut track: Track) -> Result<(Played, Vec<Vec<f32>>), String> {
@@ -76,6 +79,34 @@ fn streams_one_after_the_other() {
 }
 
 #[test]
+fn vorbis_is_read_the_same_way() {
+    let (played, whole) = play_file("vorbis", VORBIS.to_vec()).unwrap();
+    assert!(played.is_whole());
+    let decoded = oc_vorbis::decode_ogg(VORBIS).unwrap();
+    assert_eq!(whole[0], decoded.wave_ordered_samples());
+
+    let chain = [VORBIS, VORBIS, STEREO, VORBIS].concat();
+    let (_, parts) = play_file("vorbis_chain", chain).unwrap();
+    // Streams of another codec are left out.
+    assert_eq!(parts, [[&whole[0][..], &whole[0], &whole[0]].concat()]);
+
+    let pages = pages(VORBIS);
+    let sound = pages.iter().position(|page| page.granulepos > 0).unwrap();
+    for missing in sound..pages.len() - 1 {
+        let mut pages = pages.clone();
+        pages.remove(missing);
+        let (played, parts) = play_file("vorbis_gap", join(&pages)).unwrap();
+        assert!(played.left_out);
+        assert_eq!(parts[0].len(), whole[0].len());
+        // The last page does not say where it starts, only where it ends.
+        if missing + 1 < pages.len() {
+            let end = whole[0].len() - 500;
+            assert!(parts[0][end..] == whole[0][end..], "{missing}");
+        }
+    }
+}
+
+#[test]
 fn another_stream_between_the_pages() {
     let (_, expected) = play_file("alone", STEREO.to_vec()).unwrap();
     let pages = pages(STEREO);
@@ -100,14 +131,21 @@ fn another_stream_between_the_pages() {
 
 #[test]
 fn a_page_that_is_not_there() {
-    for (name, file, channels) in [("gap2", STEREO, 2), ("gap1", MONO, 1)] {
+    let files = [("gap2", STEREO, 2), ("gap1", MONO, 1)];
+    for ((name, file, channels), missing) in
+        files.into_iter().flat_map(|f| [(f, 2), (f, 3), (f, 5)])
+    {
         let (_, whole) = play_file(name, file.to_vec()).unwrap();
         let mut pages = pages(file);
-        pages.remove(3);
+        pages.remove(missing);
         let (played, parts) = play_file(name, join(&pages)).unwrap();
         assert!(played.left_out && played.damaged == 0);
         // The sound after the gap is where it was.
         assert_eq!(parts[0].len(), FRAMES * channels);
+        if missing == 5 {
+            // Nothing but the last page is left, too little for CELT to get going.
+            continue;
+        }
         let end = parts[0].len() - 2000;
         let error: f32 = (end..parts[0].len())
             .map(|n| (parts[0][n] - whole[0][n]).powi(2))
@@ -206,4 +244,50 @@ fn much_sound_in_a_small_file_is_not_held() {
     let error = track.write(&path, false).unwrap_err();
     assert!(error.contains("too long"), "{error}");
     assert!(!path.exists());
+}
+
+/// Damaged files may not become anything, but nothing may panic or go on for ever.
+#[test]
+fn any_damage() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let (stereo, mono) = (pages(STEREO), pages(MONO));
+    for _ in 0..60 {
+        let mut pages: Vec<Page<'_>> = [&stereo[..], &mono, &stereo].concat();
+        let mut data: Vec<Vec<u8>> = pages.iter().map(|page| page.data.to_vec()).collect();
+        for _ in 0..random(5) {
+            let (a, b) = (random(pages.len()), random(pages.len()));
+            match random(6) {
+                0 => pages.swap(a, b),
+                1 => pages[a].granulepos = random(usize::MAX) as i64,
+                2 => pages[a].eos ^= true,
+                3 => pages[a].bos ^= true,
+                4 => pages[a].serial = pages[b].serial,
+                // Its checksum will be right again.
+                _ => {
+                    let at = random(data[a].len());
+                    data[a][at] = random(256) as u8;
+                }
+            }
+        }
+        let pages = pages
+            .iter()
+            .zip(&data)
+            .filter(|(page, data)| page.data.len() == data.len());
+        let bytes = pages.map(|(page, data)| Page { data, ..*page }.to_bytes());
+        let mut file = bytes.collect::<Vec<_>>().concat();
+        if random(3) == 0 {
+            file.truncate(random(file.len()));
+        }
+        if let Ok((played, parts)) = play_file("damage", file) {
+            let frames: u64 = played.frames;
+            assert!(frames < 30 * 48_000, "{frames}");
+            assert!(parts.iter().flatten().all(|sample| sample.is_finite()));
+        }
+    }
 }

@@ -23,7 +23,13 @@ pub struct Vorbis {
     headers: u32,
     decoded: i64,
     start: Option<i64>,
+    /// The sound of a page after missing ones, and where that ends. Only all of it
+    /// shows how much is missing.
+    held: Option<(Vec<f32>, i64)>,
 }
+
+/// So many seconds of silence are put in the place of missing pages, at most.
+const LONGEST_GAP: i64 = 2;
 
 const HEADERS: u32 = 3;
 
@@ -82,6 +88,7 @@ pub fn track(
             headers: 0,
             decoded: 0,
             start: None,
+            held: None,
         })),
         container,
         channels: info.channels,
@@ -153,6 +160,15 @@ impl Vorbis {
             self.headers = HEADERS;
             self.decoded = 0;
             self.start = None;
+            self.held = None;
+        }
+        if let Some((samples, end)) = self.held.take() {
+            if note.and_then(|note| note.page_end) == Some(end) {
+                self.held = Some((samples, end));
+            } else {
+                // The last packet of that page was damaged.
+                self.give_out(&samples, out);
+            }
         }
         let samples = self.decoder.decode_packet(packet);
         let mut samples = samples.map_err(|error| error.to_string())?;
@@ -167,17 +183,41 @@ impl Vorbis {
         let channels = self.info.channels;
         self.decoded += (samples.len() / channels) as i64;
         if let Some((note, end)) = note.and_then(|note| Some((note, note.page_end?))) {
+            if note.lost {
+                // If it was the first page, the stream probably began at 0.
+                self.start.get_or_insert(0);
+                self.held = Some((Vec::new(), end));
+            }
+            if let Some((held, _)) = &mut self.held {
+                held.append(&mut samples);
+                if note.more {
+                    return Ok(());
+                }
+                samples = std::mem::take(held);
+                self.held = None;
+                let missing = end - self.start.unwrap_or(0) - self.decoded;
+                let most = LONGEST_GAP * i64::from(self.info.sample_rate);
+                if (1..=most).contains(&missing) {
+                    out.resize(out.len() + missing as usize * channels, 0.0);
+                    self.decoded += missing;
+                }
+            }
             if note.last_page {
                 // The last block is longer than what was encoded.
                 let over = self.start.unwrap_or(0) + self.decoded - end;
                 let over = usize::try_from(over).unwrap_or(0).saturating_mul(channels);
                 samples.truncate(samples.len().saturating_sub(over));
-            } else if !note.more && self.start.is_none() {
+            } else if self.start.is_none() && !note.more {
                 self.start = Some((end - self.decoded).max(0));
             }
         }
-        let frames = samples.chunks_exact(channels);
-        out.extend(frames.flat_map(|frame| self.order.iter().map(|&c| frame[c])));
+        self.give_out(&samples, out);
         Ok(())
+    }
+
+    /// Adds samples to `out` in the order of WAVE files.
+    fn give_out(&self, samples: &[f32], out: &mut Vec<f32>) {
+        let frames = samples.chunks_exact(self.info.channels);
+        out.extend(frames.flat_map(|frame| self.order.iter().map(|&c| frame[c])));
     }
 }
