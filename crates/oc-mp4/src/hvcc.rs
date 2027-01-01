@@ -276,6 +276,9 @@ impl SampleEntry {
     fn parse_fields(data: &[u8]) -> Result<SampleEntry> {
         let mut b = Buf::new(data);
         let entry_type = b.fourcc()?;
+        if matches!(&entry_type, b"dtsc" | b"dtsh" | b"dtsl" | b"dtse") {
+            return SampleEntry::parse_audio(entry_type, data);
+        }
         if entry_type == *b"mp4a" || entry_type == *b".mp3" || entry_type == *b"mp3 " {
             return SampleEntry::parse_audio(entry_type, data);
         }
@@ -398,6 +401,22 @@ impl SampleEntry {
     /// True when this entry describes MPEG audio.
     pub fn is_mpeg_audio(&self) -> bool {
         matches!(&self.fourcc, b"mp4a" | b".mp3" | b"mp3 ")
+    }
+
+    /// True when this entry describes DTS: core, DTS-HD with a core, lossless
+    /// alone, or Express (TS 102 114 annex E). The `ddts` box repeats what the
+    /// frames say and is not needed. `mp4a` can hold DTS as well, by the object
+    /// types 0xA9 to 0xAC of the MP4 registration authority.
+    pub fn is_dts(&self) -> bool {
+        match &self.fourcc {
+            b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => true,
+            b"mp4a" => {
+                let esds = self.esds.as_deref().and_then(|esds| esds.get(4..));
+                let config = esds.and_then(|esds| descriptor_payload(esds, 0x04));
+                matches!(config, Some([0xA9..=0xAC, ..]))
+            }
+            _ => false,
+        }
     }
 
     /// Sample rate in Hz, from the 16.16 fixed point entry field.
@@ -694,6 +713,29 @@ mod audio_tests {
         descriptors.extend_from_slice(&es_payload);
         let entry = entry_with_esds(&descriptors);
         assert_eq!(entry.audio_specific_config(), Some(&dsi[..]));
+    }
+
+    #[test]
+    fn dts_entries_are_audio() {
+        for name in [b"dtsc", b"dtsh", b"dtsl", b"dtse"] {
+            let mut data = audio_entry(&[]);
+            data[..4].copy_from_slice(name);
+            let entry = SampleEntry::parse(&data).unwrap();
+            assert!(entry.is_dts() && !entry.is_mpeg_audio());
+            assert!(entry.channels.is_some() && entry.width == 0);
+        }
+        for (object, dts) in [(0x40, false), (0xA9, true), (0xAC, true), (0xAD, false)] {
+            let mut es = vec![0x03, 18, 0, 1, 0, 0x04, 13, object];
+            es.extend([0; 12]);
+            assert_eq!(entry_with_esds(&es).is_dts(), dts, "{object:x}");
+        }
+        // ES descriptors in one another, a million deep.
+        let mut es = Vec::new();
+        for inner in (0..1_000_000).rev() {
+            let size = [21, 14, 7, 0].map(|shift| ((3 + 8 * inner) >> shift) as u8 & 0x7f);
+            es.extend([3, size[0] | 0x80, size[1] | 0x80, size[2] | 0x80, size[3], 0, 0, 0]);
+        }
+        assert!(!entry_with_esds(&es).is_dts());
     }
 
     #[test]

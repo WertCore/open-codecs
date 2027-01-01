@@ -1,10 +1,13 @@
-use std::io::SeekFrom;
+use std::io::{Read, SeekFrom};
+
+use oc_dts::stream;
 
 use super::opus::{self, Opus};
 use super::output::Writer;
 use super::packets::{Packets, Place, Source};
 use super::vorbis::{self, Vorbis};
 use super::{play, Played, Span};
+use crate::dts::{is_matroska_dts, Describer, Dts, Info};
 
 /// A codec that is decoded packet by packet, and what it needs to know.
 pub enum Codec {
@@ -21,6 +24,7 @@ pub enum Codec {
     },
     /// Any other samples, as WAVE and CAF files have them.
     Samples(oc_wav::Format, bool),
+    Dts(Box<Dts>),
 }
 
 impl Codec {
@@ -30,6 +34,7 @@ impl Codec {
         match self {
             Codec::Alac(config) => Some(config.bit_depth),
             Codec::Integers { bits, .. } => Some(*bits),
+            Codec::Dts(dts) => dts.bits(),
             Codec::Aac(_) | Codec::Vorbis(_) | Codec::Opus(_) | Codec::Samples(..) => None,
         }
     }
@@ -45,6 +50,7 @@ impl Codec {
                 format!("PCM of {} bit floats", format.bits())
             }
             Codec::Samples(format, _) => format!("PCM of {} bits", format.bits()),
+            Codec::Dts(dts) => dts.name(),
         }
     }
 }
@@ -64,26 +70,41 @@ pub struct Track {
     pub(super) packets: Packets,
 }
 
+/// How far into the samples of a WAVE file a DTS stream may start.
+const WAVE_LEAD: usize = 1 << 14;
+
 /// Samples per channel of an AAC frame.
 const AAC_FRAME: u32 = 1024;
 
 /// Finds the first audio track of a file. `None` is for files of formats and
 /// codecs that are not decoded packet by packet, which are not looked at any
 /// further.
-pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
+pub fn open(source: Box<dyn Source>) -> Result<Option<Track>, String> {
+    open_with(source, oc_dts::Options::default())
+}
+
+/// The same, with a choice of what to decode of DTS.
+pub fn open_with(
+    mut source: Box<dyn Source>,
+    options: oc_dts::Options,
+) -> Result<Option<Track>, String> {
     let failed = |error: std::io::Error| error.to_string();
     let length = source.seek(SeekFrom::End(0)).map_err(failed)?;
     source.rewind().map_err(failed)?;
-    let mut head = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(&mut source, 8192), &mut head)
-        .map_err(failed)?;
-    source.rewind().map_err(failed)?;
-    let track = if oc_caf::is_caf(&head) {
+    let start = read_start(&mut source, 0, length).map_err(failed)?;
+    let head = &start[..start.len().min(8192)];
+    let track = if let Some(row) = find_dts(&mut source, &start, length).map_err(failed)? {
+        Some(Track::dts(
+            row.packets(source).map_err(failed)?,
+            row.container,
+            options,
+        )?)
+    } else if oc_caf::is_caf(head) {
         Some(caf(source)?)
-    } else if oc_mkv::is_mkv(&head) {
-        mkv(source)?
-    } else if is_mp4(&head) {
-        mp4(source)?
+    } else if oc_mkv::is_mkv(head) {
+        mkv(source, options)?
+    } else if is_mp4(head) {
+        mp4(source, options)?
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
         Some(wave(source)?)
     } else if head.starts_with(b"OggS") {
@@ -91,10 +112,10 @@ pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
             Ok(track) => Some(track),
             Err(source) => vorbis::ogg(source)?,
         }
-    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) {
+    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(head) {
         None
     } else {
-        adts(source, &head, length)?
+        adts(source, head, length)?
     };
     if track.as_ref().is_some_and(|track| track.sample_rate == 0) {
         return Err("the sound has a sample rate of 0".into());
@@ -144,6 +165,31 @@ impl Track {
         }
     }
 
+    /// The first packets say what a DTS track is.
+    fn dts(
+        mut packets: Packets,
+        container: &'static str,
+        options: oc_dts::Options,
+    ) -> Result<Track, String> {
+        let mut describer = Describer::new(options);
+        packets.peek(Describer::UNITS, |packet| describer.add(packet))?;
+        let info = describer.finish().ok_or("no DTS frames found")?;
+        if info.channels == 0 || info.unit == 0 {
+            let problem = info.problem.map(|problem| problem.to_string());
+            return Err(problem.unwrap_or("DTS frames without sound".into()));
+        }
+        Ok(Track {
+            channels: info.channels,
+            sample_rate: info.sample_rate,
+            mask: info.channel_mask,
+            codec: Codec::Dts(Box::new(Dts::new(info, options))),
+            container,
+            skip: 0,
+            length: None,
+            packets,
+        })
+    }
+
     /// `headers` are the three of Vorbis, as Matroska packs them.
     fn vorbis(headers: &[u8], container: &'static str, packets: Packets) -> Result<Track, String> {
         let failed = |error: oc_vorbis::Error| format!("Vorbis headers: {error}");
@@ -161,6 +207,7 @@ impl Track {
             Codec::Alac(config) => config.frame_length,
             Codec::Vorbis(vorbis) => vorbis.longest(),
             Codec::Opus(_) => opus::LONGEST,
+            Codec::Dts(_) => Dts::LONGEST,
             _ => AAC_FRAME,
         };
         let room = match self.packets.totals() {
@@ -221,6 +268,25 @@ impl Track {
             }
             Codec::Vorbis(vorbis) => vorbis.play(packets, &mut span, writer),
             Codec::Opus(opus) => opus.play(packets, &mut span, writer),
+            Codec::Dts(dts) => {
+                dts.start();
+                let length = dts.info.unit as u32;
+                let mut played = if dts.bits().is_some() {
+                    let decode = |packet: &[u8], out: &mut Vec<i32>| dts.decode(packet, out);
+                    play(packets, &mut span, channels, length, decode, |silent, s| {
+                        writer.silence(silent, s.len())?;
+                        writer.integers(s)
+                    })?
+                } else {
+                    let decode = |packet: &[u8], out: &mut Vec<f32>| dts.decode(packet, out);
+                    play(packets, &mut span, channels, length, decode, |silent, s| {
+                        writer.silence(silent, s.len())?;
+                        writer.floats(s)
+                    })?
+                };
+                played.left_out |= dts.is_damaged();
+                Ok(played)
+            }
             Codec::Integers {
                 bits,
                 little,
@@ -376,6 +442,119 @@ fn in_blocks(source: Box<dyn Source>, (offset, length): (u64, u64), frame: usize
     Packets::in_pieces(source, block, length)
 }
 
+/// The start of a part of a file, as much as tells DTS from other things.
+fn read_start(source: &mut Box<dyn Source>, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    let mut start = Vec::new();
+    source.seek(SeekFrom::Start(offset))?;
+    source.take(length.min(64 << 10)).read_to_end(&mut start)?;
+    source.rewind()?;
+    Ok(start)
+}
+
+/// DTS access units in a row, and whether they go on after the end of the file.
+struct Row {
+    container: &'static str,
+    from: u64,
+    to: u64,
+    cut: bool,
+}
+
+impl Row {
+    fn packets(&self, source: Box<dyn Source>) -> std::io::Result<Packets> {
+        let mut packets = Packets::of_dts(source, self.from, self.to)?;
+        packets.left_out = self.cut;
+        Ok(packets)
+    }
+}
+
+/// A raw DTS stream, the one in a `.dtshd` file, or one in the samples of a WAVE
+/// file: players took those for PCM, which is what the header may say. `start` is
+/// the start of the file, which has `length` bytes.
+fn find_dts(
+    source: &mut Box<dyn Source>,
+    start: &[u8],
+    length: u64,
+) -> std::io::Result<Option<Row>> {
+    let mut row = Row {
+        container: "a raw stream",
+        from: 0,
+        to: length,
+        cut: false,
+    };
+    if start.starts_with(b"DTSHDHDR") {
+        // Chunks with a name and a size, of which one has the stream.
+        let mut head = start.to_vec();
+        while let Some((name, size)) = head.get(..8).zip(head.get(8..16)) {
+            let size = size
+                .iter()
+                .fold(0, |size, &byte| size << 8 | u64::from(byte));
+            row.from += 16;
+            row.cut = size > length - row.from;
+            row.to = row.from.saturating_add(size).min(length);
+            if name == b"STRMDATA" {
+                break;
+            }
+            row.from = row.to;
+            head = read_start(source, row.from, 16)?;
+        }
+        return Ok(Some(row));
+    }
+    if stream::is_dts(start, 0) {
+        return Ok(Some(row));
+    }
+    if let Some((offset, size)) = oc_wav::find_data(source)? {
+        let start = read_start(source, offset, size)?;
+        if stream::is_dts(&start, WAVE_LEAD) {
+            (row.container, row.from, row.to) = ("WAVE", offset, offset + size);
+            return Ok(Some(row));
+        }
+    }
+    source.rewind()?;
+    Ok(None)
+}
+
+/// What a file is that has nothing but DTS, or DTS in the samples of a WAVE file.
+pub struct DtsFile {
+    pub container: &'static str,
+    /// What the first access units say, unless none was found.
+    pub info: Option<Info>,
+    pub units: u64,
+}
+
+/// Looks into a file of DTS. `None` is for all others.
+pub fn probe_dts(mut source: Box<dyn Source>) -> Result<Option<DtsFile>, String> {
+    let failed = |error: std::io::Error| format!("reading: {error}");
+    let length = source.seek(SeekFrom::End(0)).map_err(failed)?;
+    let start = read_start(&mut source, 0, length).map_err(failed)?;
+    let Some(row) = find_dts(&mut source, &start, length).map_err(failed)? else {
+        return Ok(None);
+    };
+    let mut packets = row.packets(source).map_err(failed)?;
+    let mut describer = Describer::new(oc_dts::Options::default());
+    packets.peek(Describer::UNITS, |packet| describer.add(packet))?;
+    let (mut packet, mut units) = (Vec::new(), 0);
+    while packets.next(&mut packet)?.is_some() {
+        units += 1;
+    }
+    Ok(Some(DtsFile {
+        container: row.container,
+        info: describer.finish(),
+        units,
+    }))
+}
+
+/// A DTS stream that was taken out of another container.
+pub fn open_dts(
+    stream: Vec<u8>,
+    container: &'static str,
+    options: oc_dts::Options,
+) -> Result<Track, String> {
+    let length = stream.len() as u64;
+    let source = Box::new(std::io::Cursor::new(stream));
+    let packets = Packets::of_dts(source, 0, length).map_err(|error| error.to_string())?;
+    Track::dts(packets, container, options)
+}
+
 fn wave(mut source: Box<dyn Source>) -> Result<Track, String> {
     let file = oc_wav::Index::open(&mut source).map_err(|error| error.to_string())?;
     Ok(Track {
@@ -395,18 +574,36 @@ fn wave(mut source: Box<dyn Source>) -> Result<Track, String> {
     })
 }
 
-fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
+fn mkv(source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<Track>, String> {
     let movie = oc_mkv::IndexedMovie::open(source).map_err(|error| error.to_string())?;
     let Some(track) = movie.audio_track() else {
         return Err("Matroska has no audio track".to_string());
     };
     let (id, private) = (track.codec_id.clone(), track.codec_private.to_vec());
-    if !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS" | "A_OPUS") {
+    let is_dts = is_matroska_dts(&id);
+    if !is_dts && !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS" | "A_OPUS") {
         return Ok(None);
     }
     let index = movie.track_index(track.number).unwrap_or(0);
     let unpack = movie.frame_decoder(index).map_err(|e| e.to_string())?;
     let (delay, damaged) = (track.codec_delay_ns, movie.is_damaged());
+    if is_dts {
+        let of_track = movie.places().iter().filter(|place| place.track == index);
+        let of_track = of_track.filter(|place| !place.discardable);
+        let places = of_track.map(|place| Place {
+            offset: place.offset,
+            size: place.size as u32,
+            frames: 0,
+            trim: 0,
+        });
+        let places = places.collect();
+        let mut packets = Packets::of_places(movie.into_source(), places);
+        packets.unpack = Some(unpack);
+        packets.left_out = damaged;
+        let mut found = Track::dts(packets, "Matroska", options)?;
+        found.skip = rescale(delay, u64::from(found.sample_rate), 1_000_000_000);
+        return Ok(Some(found));
+    }
     let mut found = match &id[..] {
         "A_ALAC" => Track::alac(&private, "Matroska", Packets::none())?,
         "A_AAC" => {
@@ -459,7 +656,7 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
     Ok(Some(found))
 }
 
-fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
+fn mp4(mut source: Box<dyn Source>, options: oc_dts::Options) -> Result<Option<Track>, String> {
     let movie = oc_mp4::read(&mut source).map_err(|error| error.to_string())?;
     let track = movie.audio_track().ok_or("MP4 has no audio track")?;
     let entry = track
@@ -468,7 +665,7 @@ fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         .ok_or("audio track has no sample entry")?;
     let alac = &entry.fourcc == b"alac";
     let opus = &entry.fourcc == b"Opus";
-    if !alac && !opus && &entry.fourcc != b"mp4a" {
+    if !alac && !opus && &entry.fourcc != b"mp4a" && !entry.is_dts() {
         return Ok(None);
     }
     let mut times = track
@@ -490,7 +687,11 @@ fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
     }
     let mut packets = Packets::of_places(source, places);
     packets.missing = track.missing as u64;
-    let mut found = if alac {
+    let mut found = if entry.is_dts() {
+        let mut found = Track::dts(packets, "MP4", options)?;
+        (found.skip, found.length) = presented(track, movie.timescale, found.sample_rate);
+        found
+    } else if alac {
         let cookie = entry
             .alac_cookie
             .as_deref()

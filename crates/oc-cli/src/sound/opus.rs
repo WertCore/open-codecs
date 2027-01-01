@@ -158,9 +158,13 @@ impl Finder for Units {
     }
 }
 
-/// The track `index` of a transport stream, if it is Opus. Its packets are in memory
+/// The first sound of a transport stream, if it is Opus. Its packets are in memory
 /// already, and are taken out of `movie`.
-pub fn ts(movie: &mut oc_ts::Movie, index: usize) -> Result<Option<Track>, String> {
+pub fn ts(movie: &mut oc_ts::Movie) -> Result<Option<Track>, String> {
+    let pid = movie.audio_track().map(|track| track.pid);
+    let Some(index) = pid.and_then(|pid| movie.track_index(pid)) else {
+        return Ok(None);
+    };
     let of_track = movie.tracks.get(index);
     let Some(found) = of_track.filter(|track| track.codec == oc_ts::Codec::Opus) else {
         return Ok(None);

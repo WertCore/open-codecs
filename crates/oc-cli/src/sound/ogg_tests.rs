@@ -219,7 +219,7 @@ fn access_units_and_their_trims() {
     let units: Vec<_> = units.collect();
     let (_, expected) = play_file("as_ogg", STEREO.to_vec()).unwrap();
     let mut together = movie(&[2], vec![units.concat()]);
-    let (played, parts) = play_track("units", ts(&mut together, 0).unwrap().unwrap()).unwrap();
+    let (played, parts) = play_track("units", ts(&mut together).unwrap().unwrap()).unwrap();
     assert!(played.is_whole());
     assert_eq!(parts, expected);
 
@@ -227,7 +227,7 @@ fn access_units_and_their_trims() {
     let mut cut = units.clone();
     cut[5].truncate(20);
     let (played, parts) =
-        play_track("cut", ts(&mut movie(&[2], cut), 0).unwrap().unwrap()).unwrap();
+        play_track("cut", ts(&mut movie(&[2], cut)).unwrap().unwrap()).unwrap();
     assert_eq!((played.damaged, parts[0].len()), (1, 2 * FRAMES));
 }
 
@@ -237,7 +237,7 @@ fn much_sound_in_a_small_file_is_not_held() {
     let config = [&[0x81, 255, 255][..], &[0; 33]].concat();
     let silence = vec![0x0B, 6];
     let mut large = movie(&config, vec![silence.clone(); 2000]);
-    let mut track = ts(&mut large, 0).unwrap().unwrap();
+    let mut track = ts(&mut large).unwrap().unwrap();
     assert_eq!((track.channels, track.length), (255, Some(2000 * 5760)));
     // Known before anything is written.
     let path = path("large");

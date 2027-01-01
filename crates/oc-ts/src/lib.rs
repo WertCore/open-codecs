@@ -1,6 +1,7 @@
 //! MPEG-2 Transport Stream (ISO/IEC 13818-1) demuxer.
 //!
-//! Parses 188-byte transport packets, reconstructs the PAT and PMT tables,
+//! Parses 188-byte transport packets, bare or with the 4-byte timestamps of
+//! M2TS files, reconstructs the PAT and PMT tables,
 //! follows adaptation fields (discontinuity, random access, PCR/OPCR,
 //! splicing, private data and extension fields), and reassembles PES packets
 //! into per-track samples carrying 33-bit PTS/DTS timestamps (converted to
@@ -150,9 +151,9 @@ pub fn sniff(data: &[u8]) -> Option<Sniff> {
 
 /// True when `data` looks like an MPEG transport stream packet layout.
 ///
-/// 188-byte packets are accepted by [`Movie::open`]; the 192-byte (M2TS) and
-/// 204-byte (Reed-Solomon) packet layouts are recognized here so callers can
-/// hand them to the demuxer and get a named rejection instead of a generic
+/// 188-byte and 192-byte (M2TS) packets are accepted by [`Movie::open`]; the
+/// 204-byte (Reed-Solomon) packet layout is recognized here so callers can
+/// hand it to the demuxer and get a named rejection instead of a generic
 /// decode error.  Other containers whose leading bytes are an exact magic
 /// (ISO BMFF, EBML, RIFF, IVF) are rejected before the sync-byte heuristic.
 pub fn is_ts(data: &[u8]) -> bool {
@@ -193,9 +194,16 @@ pub enum Codec {
     Ac3,
     Eac3,
     Opus,
+    /// DTS or DTS-HD, whichever it turns out to be.
+    Dts,
     /// stream_type 0x06 without a codec-identifying registration descriptor.
     PrivateData,
     Unknown(u8),
+}
+
+/// Whether a stream of a type used for DTS is DTS, going by its registration.
+fn is_dts(registration: [u8; 4]) -> bool {
+    registration.starts_with(b"DTS") || &registration == b"HDMV"
 }
 
 impl Codec {
@@ -214,6 +222,12 @@ impl Codec {
             0x11 => return Codec::AacLatm,
             0x81 => return Codec::Ac3,
             0x87 => return Codec::Eac3,
+            // TS 102 114 annex F and the types of Blu-ray discs, which name
+            // the formats core, High Resolution and Master Audio. SCTE-35
+            // gives 0x86 another meaning, and says so with "CUEI".
+            0x82 | 0x85 | 0x86 | 0x88 | 0x8A if registration.map_or(true, is_dts) => {
+                return Codec::Dts
+            }
             0x06 => {
                 return match registration.as_ref() {
                     Some(r) if r == b"HEVC" => Codec::Hevc,
@@ -223,6 +237,7 @@ impl Codec {
                     Some(r) if r == b"AC-3" => Codec::Ac3,
                     Some(r) if r == b"EAC3" => Codec::Eac3,
                     Some(r) if r == b"Opus" => Codec::Opus,
+                    Some(r) if r.starts_with(b"DTS") => Codec::Dts,
                     _ => Codec::PrivateData,
                 }
             }
@@ -246,7 +261,8 @@ impl Codec {
             | Codec::AacLatm
             | Codec::Ac3
             | Codec::Eac3
-            | Codec::Opus => TrackKind::Audio,
+            | Codec::Opus
+            | Codec::Dts => TrackKind::Audio,
             Codec::PrivateData | Codec::Unknown(_) => TrackKind::Other,
         }
     }
@@ -269,6 +285,7 @@ impl Codec {
             Codec::Ac3 => "ac3",
             Codec::Eac3 => "eac3",
             Codec::Opus => "opus",
+            Codec::Dts => "dts",
             Codec::PrivateData => "private_data",
             Codec::Unknown(_) => "unknown",
         }
@@ -370,25 +387,28 @@ impl Movie {
     /// Parses an MPEG-TS buffer (PAT/PMT, adaptation fields, PCR and PES).
     pub fn open(data: &[u8]) -> Result<Movie> {
         let found = sniff(data).ok_or(Error::NotTs)?;
-        match found.format {
-            PacketFormat::Ts188 => {}
-            PacketFormat::M2ts192 => {
-                return Err(Error::Unsupported(
-                    "192-byte packets (M2TS timecode prefix)",
-                ))
-            }
+        // Every M2TS packet has four bytes of its own before the usual 188.
+        let (stride, prefix) = match found.format {
+            PacketFormat::Ts188 => (PACKET_SIZE, 0),
+            PacketFormat::M2ts192 => (PACKET_SIZE + 4, 4),
             PacketFormat::Ts204 => {
                 return Err(Error::Unsupported("204-byte packets (Reed-Solomon parity)"))
             }
-        }
+        };
         let start = found.offset;
         let body = &data[start..];
         if body.is_empty() {
             return Err(Error::NotTs);
         }
-        if body.len() % PACKET_SIZE != 0 {
+        if body.len() % stride != 0 {
             return Err(Error::Truncated("transport packet"));
         }
+        let packets = Packets {
+            body,
+            stride,
+            prefix,
+            base_offset: start,
+        };
 
         let mut movie = Movie {
             programs: Vec::new(),
@@ -396,11 +416,11 @@ impl Movie {
             samples: Vec::new(),
             pcrs: Vec::new(),
         };
-        parse_tables(body, start, &mut movie)?;
+        parse_tables(&packets, &mut movie)?;
         if movie.tracks.is_empty() {
             return Err(Error::NoProgram);
         }
-        parse_elementary(body, start, &mut movie)?;
+        parse_elementary(&packets, &mut movie)?;
         movie.samples.sort_by_key(|s| s.start_packet);
         Ok(movie)
     }
@@ -510,6 +530,27 @@ impl OwnedMovie {
 // ---------------------------------------------------------------------------
 // Transport packet and PSI parsing
 // ---------------------------------------------------------------------------
+
+/// The transport packets of a file, without what a layout puts between them.
+struct Packets<'a> {
+    body: &'a [u8],
+    stride: usize,
+    prefix: usize,
+    /// Of `body` in the file.
+    base_offset: usize,
+}
+
+impl<'a> Packets<'a> {
+    /// Each packet with its offset in the file.
+    fn iter(&self) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
+        let (stride, prefix) = (self.stride, self.prefix);
+        let first = self.base_offset + prefix;
+        self.body
+            .chunks_exact(stride)
+            .enumerate()
+            .map(move |(k, chunk)| (first + k * stride, &chunk[prefix..prefix + PACKET_SIZE]))
+    }
+}
 
 struct PacketView<'a> {
     pid: u16,
@@ -846,6 +887,7 @@ fn parse_pmt_section(section: &[u8], pmt_pid: u16, movie: &mut Movie) -> Result<
     if program.pmt_pid != pmt_pid {
         return Ok(());
     }
+    let cues = parse_registration(&program_descriptors).as_ref() == Some(b"CUEI");
     program.pcr_pid = pcr_pid;
     program.descriptors = program_descriptors;
 
@@ -862,7 +904,11 @@ fn parse_pmt_section(section: &[u8], pmt_pid: u16, movie: &mut Movie) -> Result<
         let descriptors = section[pos..pos + es_info_length].to_vec();
         pos += es_info_length;
         let registration = parse_registration(&descriptors);
-        let codec = Codec::from_stream_type(stream_type, registration);
+        let codec = match Codec::from_stream_type(stream_type, registration) {
+            // SCTE-35 registers the whole program.
+            Codec::Dts if registration.is_none() && cues => Codec::Unknown(stream_type),
+            codec => codec,
+        };
         if let Some(track) = movie.tracks.iter_mut().find(|t| t.pid == pid) {
             track.program_number = program_number;
             track.stream_type = stream_type;
@@ -885,12 +931,11 @@ fn parse_pmt_section(section: &[u8], pmt_pid: u16, movie: &mut Movie) -> Result<
     Ok(())
 }
 
-fn parse_tables(body: &[u8], base_offset: usize, movie: &mut Movie) -> Result<()> {
+fn parse_tables(packets: &Packets, movie: &mut Movie) -> Result<()> {
     // The PAT is collected over the whole file first, so a PMT that appears
     // before its PAT in the stream still resolves.
     let mut pat = SectionAssembler::new();
-    for (pkt_index, pkt) in body.chunks_exact(PACKET_SIZE).enumerate() {
-        let offset = base_offset + pkt_index * PACKET_SIZE;
+    for (offset, pkt) in packets.iter() {
         let view = match parse_packet(pkt, offset) {
             Ok(v) => v,
             Err(Error::Malformed("transport_error_indicator set")) => continue,
@@ -908,8 +953,7 @@ fn parse_tables(body: &[u8], base_offset: usize, movie: &mut Movie) -> Result<()
     }
 
     let mut pmts: Vec<(u16, SectionAssembler)> = Vec::new();
-    for (pkt_index, pkt) in body.chunks_exact(PACKET_SIZE).enumerate() {
-        let offset = base_offset + pkt_index * PACKET_SIZE;
+    for (offset, pkt) in packets.iter() {
         let view = match parse_packet(pkt, offset) {
             Ok(v) => v,
             Err(Error::Malformed("transport_error_indicator set")) => continue,
@@ -1173,7 +1217,8 @@ fn finalize_pes(
         | Codec::AacAdts
         | Codec::AacLatm
         | Codec::Ac3
-        | Codec::Eac3 => true,
+        | Codec::Eac3
+        | Codec::Dts => true,
         _ => random_access,
     };
     movie.samples.push(Sample {
@@ -1189,7 +1234,7 @@ fn finalize_pes(
     Ok(())
 }
 
-fn parse_elementary(body: &[u8], base_offset: usize, movie: &mut Movie) -> Result<()> {
+fn parse_elementary(packets: &Packets, movie: &mut Movie) -> Result<()> {
     let mut pid_to_track: Vec<Option<usize>> = vec![None; 8192];
     for (i, track) in movie.tracks.iter().enumerate() {
         pid_to_track[track.pid as usize] = Some(i);
@@ -1207,8 +1252,7 @@ fn parse_elementary(body: &[u8], base_offset: usize, movie: &mut Movie) -> Resul
         .collect();
     let mut pcr_prev: Vec<Option<i64>> = vec![None; 8192];
 
-    for (pkt_index, pkt) in body.chunks_exact(PACKET_SIZE).enumerate() {
-        let offset = base_offset + pkt_index * PACKET_SIZE;
+    for (pkt_index, (offset, pkt)) in packets.iter().enumerate() {
         let view = match parse_packet(pkt, offset) {
             Ok(view) => view,
             Err(Error::Malformed("transport_error_indicator set")) => continue,
@@ -1509,6 +1553,10 @@ fn classify_private(data: &[u8]) -> Option<Codec> {
     if data.is_empty() {
         return None;
     }
+    // The sync words of a DTS core frame and of an extension substream.
+    if data.starts_with(&[0x7F, 0xFE, 0x80, 0x01]) || data.starts_with(&[0x64, 0x58, 0x20, 0x25]) {
+        return Some(Codec::Dts);
+    }
     // AV1 low-overhead OBU stream: temporal delimiter (0x12 0x00) or
     // sequence header OBU (type 1, forbidden bit clear).
     if data.len() >= 2 && data[0] == 0x12 && data[1] == 0x00 {
@@ -1797,10 +1845,16 @@ mod tests {
                 offset: 0
             })
         );
-        assert_eq!(
-            Movie::open(&m2ts).unwrap_err(),
-            Error::Unsupported("192-byte packets (M2TS timecode prefix)")
-        );
+        let (movie, plain) = (Movie::open(&m2ts).unwrap(), Movie::open(&data).unwrap());
+        assert_eq!(movie.tracks.len(), 1);
+        assert_eq!(movie.samples.len(), 1);
+        assert_eq!(movie.samples[0].data, plain.samples[0].data);
+        assert_eq!(movie.samples[0].pts_ns, plain.samples[0].pts_ns);
+        // Offsets are those in the file, and a cut packet has a name.
+        m2ts[2 * 192 + 4] = 0;
+        assert_eq!(Movie::open(&m2ts).unwrap_err(), Error::LostSync(2 * 192 + 4));
+        m2ts.pop();
+        assert_eq!(Movie::open(&m2ts).unwrap_err(), Error::Truncated("transport packet"));
 
         // 204-byte packets.
         let mut rs = Vec::new();
@@ -2245,6 +2299,25 @@ mod tests {
         assert!(!mpeg_video_keyframe(&[0, 0, 1, 0, 0x00, 0x10]));
         // A truncated picture start code must not panic.
         assert!(!mpeg_video_keyframe(&[0, 0, 1, 0, 0x00]));
+    }
+
+    #[test]
+    fn dts_goes_by_type_registration_and_payload() {
+        let dts = |id: &[u8; 4]| Codec::from_stream_type(0x06, Some(*id)) == Codec::Dts;
+        assert!(dts(b"DTS1") && dts(b"DTS2") && dts(b"DTS3") && !dts(b"HDMV"));
+        for kind in [0x82, 0x85, 0x86, 0x88, 0x8A] {
+            assert_eq!(Codec::from_stream_type(kind, None), Codec::Dts);
+            assert_eq!(Codec::from_stream_type(kind, Some(*b"HDMV")), Codec::Dts);
+            let other = Codec::from_stream_type(kind, Some(*b"CUEI"));
+            assert_eq!(other, Codec::Unknown(kind));
+        }
+        for sync in [[0x7F, 0xFE, 0x80, 0x01], [0x64, 0x58, 0x20, 0x25]] {
+            let pat = pat_section(&[(1, 0x1000)]);
+            let pmt = pmt_section(1, 0x100, &[(0x06, 0x100, vec![])]);
+            let pes = pes_packet(0xBD, &sync, Some(90_000));
+            let movie = Movie::open(&ts_file(&[pat, pmt], &[(0x100, pes)])).unwrap();
+            assert_eq!(movie.audio_track().unwrap().codec, Codec::Dts);
+        }
     }
 
     #[test]
