@@ -810,11 +810,11 @@ mod tests {
 
     #[test]
     fn changes_of_the_sample_entry_are_as_many_as_samples_at_most() {
-        let track = |stsc: &[(u32, u32, u32)], chunks: usize, samples: usize| Track {
+        let track = |stsc: &[(u32, u32, u32)], chunks: usize, samples: usize| crate::Track {
             stsc: stsc.to_vec(),
             stco: vec![0; chunks],
             stsz: vec![1; samples],
-            ..Track::default()
+            ..crate::Track::default()
         };
         // Two samples in each of chunks 1 to 3, then one.
         let runs = [(1, 2, 1), (4, 1, 2), (6, 1, 1)];

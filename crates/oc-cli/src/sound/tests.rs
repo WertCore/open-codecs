@@ -867,7 +867,13 @@ fn small_frame(number: u8, block: &[u8], channels: u8) -> Vec<u8> {
             })
         })
     };
-    let first = [0xff, 0xf8, block[0] << 4 | 9, (channels - 1) << 4 | 8, number];
+    let first = [
+        0xff,
+        0xf8,
+        block[0] << 4 | 9,
+        (channels - 1) << 4 | 8,
+        number,
+    ];
     let mut frame = [&first[..], &block[1..]].concat();
     frame.push(crc(&frame, 0x07, 8) as u8);
     frame.extend([0, 0, 1].repeat(channels.into()));
@@ -881,7 +887,10 @@ fn small_frame(number: u8, block: &[u8], channels: u8) -> Vec<u8> {
 fn silence_between_flac_frames_is_in_proportion_to_them() {
     // Frames of 192 samples, and gaps of 60, 30, 1 and 20 frames.
     let numbers = [0, 1, 62, 93, 95, 116];
-    let frames: Vec<u8> = numbers.iter().flat_map(|&n| small_frame(n, &[1], 1)).collect();
+    let frames: Vec<u8> = numbers
+        .iter()
+        .flat_map(|&n| small_frame(n, &[1], 1))
+        .collect();
     let (played, written) = convert("flac_gaps", &frames, false);
     let played = played.unwrap();
     // With the last there would be over 100 more than good ones.
@@ -889,7 +898,10 @@ fn silence_between_flac_frames_is_in_proportion_to_them() {
     assert!(played.left_out && !played.is_whole());
     assert_eq!(played.frames, 192 * (6 + 91));
     let samples = samples(&written.unwrap());
-    assert_eq!(samples.iter().filter(|&&sample| sample == 1).count(), 6 * 192);
+    assert_eq!(
+        samples.iter().filter(|&&sample| sample == 1).count(),
+        6 * 192
+    );
 }
 
 #[test]
@@ -897,7 +909,10 @@ fn a_packet_holds_no_more_than_the_largest_flac_frame() {
     let track = |packet: &[u8]| {
         let source = Box::new(Cursor::new(packet.to_vec()));
         let size = packet.len() as u32;
-        let places = vec![Place { size, ..Place::default() }];
+        let places = vec![Place {
+            size,
+            ..Place::default()
+        }];
         flac::packets(&[], "test", source, places).unwrap()
     };
     let path = path("flac_packet");
