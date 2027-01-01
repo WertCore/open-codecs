@@ -462,8 +462,10 @@ reader, YUV plane handling, the player) into a common crate at that point.
 
 ## Task 5 — Later: not supported yet
 
-What was left out with Apple Lossless and the work on the containers. Each is an
-error by name today or a cost that is known. Take them up as features of their own.
+What was left out on purpose. Each is an error by name today, is named in the output, or
+is a cost that is known. Take them up as features of their own.
+
+### Apple Lossless and the containers (#58)
 
 **Can be done as it is**
 
@@ -495,6 +497,50 @@ error by name today or a cost that is known. Take them up as features of their o
 **Needs a machine**
 
 * `tests/alac.ps1` with PowerShell, and the speed on a real x86_64 CPU.
+
+### DTS and DTS-HD (#62)
+
+`docs/dts.md` has the details and comes with that PR.
+
+**Can be done as it is**
+
+* **The player.** DTS sound in `oc-player`, once the photos app is merged, and cutting it
+  in the editor of the app.
+* **MPEG-TS packet by packet.** `oc-ts` reads the whole file: 205 MB for one of 66 MB, where
+  the other containers need 3 to 5. A reader that gives packets one by one helps every
+  codec in MPEG-TS, not only DTS.
+* **Dynamic range and downmix.** The values in the stream are read and not applied. Both as
+  options, off by default, so that the output stays exact.
+* **More than one audio asset or presentation.** Only the first is decoded. `ocprobe` could
+  list them, and `ocaudio` could take a choice.
+
+**Needs tables, a description or a file first**
+
+* **DTS Express (LBR).** The standard does not print its tables. They would have to be
+  measured like the other constants, if that is possible at all, and checked without a
+  decoder.
+* **Height channels and objects of DTS:X.** The channel bed plays and the output says that
+  there is more. No public text describes them.
+* **All of 352.8 and 384 kHz.** Only the lowest of four frequency bands is decoded, as 88.2 or
+  96 kHz. How the four are joined is not in the standard, and there is no sample.
+* **LFE channel at 128 times its rate in lossless streams.** It decodes, but without a
+  sample nobody knows whether it is exact, so `Frame::lossless` is false.
+* **Rare forms, rejected by name.** In the core: partial subsubframes, user defined
+  arrangements, those above five channels, and revisions above 7. In the extensions: XCH
+  with more than one channel and X96 revisions above 8. In lossless streams: more than 24
+  bits or 32 channels, channel sets of different rates or widths, no speaker mask, and a
+  syntax version above 1. No sample of any of them is known.
+
+**Cannot be solved by the decoder alone**
+
+* **Damage that still decodes.** Most DTS sound data has no checksum, so a changed unit can
+  become wrong sound without a message. The CRC-32 of Matroska clusters would help here
+  too.
+
+**Needs a machine**
+
+* `tests/dts.ps1` with PowerShell, the speed on a real x86_64 CPU, a second decoder to compare
+  Master Audio with, and a real file with a `dtsc`, `dtsh`, `dtsl` or `dtse` entry.
 
 ## Definition of done for each item
 
