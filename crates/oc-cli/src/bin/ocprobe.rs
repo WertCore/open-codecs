@@ -242,6 +242,12 @@ fn alac_fields(cookie: &[u8]) {
     }
 }
 
+fn opus_fields(fields: oc_cli::opus_fields::Fields) {
+    for (label, value) in fields {
+        field(label, &value);
+    }
+}
+
 fn probe_caf(path: &str) -> std::io::Result<()> {
     let mut source = File::open(path)?;
     let size = source.metadata()?.len();
@@ -256,6 +262,9 @@ fn probe_caf(path: &str) -> std::io::Result<()> {
     field("codec", &fourcc(&description.format));
     if &description.format == b"alac" {
         alac_fields(&file.cookie);
+    } else if &description.format == b"opus" {
+        let channels = description.channels as usize;
+        opus_fields(oc_cli::opus_fields::of_head(oc_opus::Head::plain(channels)));
     } else {
         field(
             "audio",
@@ -302,9 +311,26 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
     println!();
     println!("=== CONTAINER ===");
     field("format", "Ogg (RFC 3533)");
-    let pages = oc_vorbis::ogg::parse_pages(&data)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut pages = Vec::new();
+    let (mut at, mut skipped) = (0, 0);
+    while at < data.len() {
+        match oc_ogg::Page::parse(&data[at..]) {
+            Ok((page, size)) => {
+                pages.push(page);
+                at += size;
+            }
+            Err(_) => {
+                let rest = data[at + 1..].windows(4).position(|four| four == b"OggS");
+                let next = rest.map_or(data.len(), |rest| at + 1 + rest);
+                skipped += next - at;
+                at = next;
+            }
+        }
+    }
     field("pages", &pages.len().to_string());
+    if skipped > 0 {
+        field("damaged", &format!("{skipped} bytes are in no page"));
+    }
     let mut serials: Vec<u32> = Vec::new();
     for page in &pages {
         if !serials.contains(&page.serial) {
@@ -323,6 +349,17 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
         field("note", "multiple serials interleaved before EOS (multiplexed or chained)");
     }
     println!();
+    let opus = oc_cli::opus_fields::of_ogg(&data[..])?;
+    let only_opus = !opus.is_empty() && !pages.iter().any(|p| p.data.starts_with(b"\x01vorbis"));
+    for (index, (serial, fields)) in opus.into_iter().enumerate() {
+        println!("=== OPUS STREAM {} ===", index + 1);
+        field("logical stream serial", &format!("{serial:#010x}"));
+        opus_fields(fields);
+        println!();
+    }
+    if only_opus {
+        return Ok(());
+    }
     let logical = match oc_vorbis::ogg::logical_streams(&data) {
         Ok(streams) => streams,
         Err(error) => {
@@ -520,6 +557,8 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             field("sample entry", &entry.codec_name());
             if let Some(cookie) = &entry.alac_cookie {
                 alac_fields(cookie);
+            } else if let Some(content) = &entry.opus_config {
+                opus_fields(oc_cli::opus_fields::of_head(oc_opus::Head::parse_box(content)));
             } else {
                 field("resolution", &format!("{}x{}", track.width, track.height));
             }
@@ -1102,6 +1141,10 @@ fn probe_ts(path: &str) -> std::io::Result<()> {
         field("program", &track.program_number.to_string());
         field("stream type", &format!("0x{:02x}", track.stream_type));
         field("codec", track.codec.name());
+        if track.codec == oc_ts::Codec::Opus {
+            let head = oc_opus::Head::parse_descriptors(&track.descriptors);
+            opus_fields(oc_cli::opus_fields::of_head(head));
+        }
         if let Some(registration) = track.registration {
             field(
                 "registration",
@@ -1184,6 +1227,10 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
             );
             if track.codec_id == "A_ALAC" {
                 alac_fields(&track.codec_private);
+            }
+            if track.codec_id == "A_OPUS" {
+                let head = oc_opus::Head::parse(&track.codec_private);
+                opus_fields(oc_cli::opus_fields::of_head(head));
             }
         }
         let samples: Vec<&oc_mkv::Sample<'_>> = movie
