@@ -234,6 +234,25 @@ foreach ($refused in @(
     Expect-Refused ('refuse-' + $refused[0]) (Join-Path $fixtures ('rejected\' + $refused[0] + '.jpg')) $refused[1]
 }
 
+# --- what files in the wild do --------------------------------------------
+
+# Typical Huffman tables left out, as AVI files do; an image in an Exif
+# segment, which is no frame of its own.
+Compare-Case 'no-huffman-tables' (Join-Path $fixtures 'data\no_tables.jpg') 'yuvj422p' 40 24 1 422
+Compare-Case 'exif-thumbnail' (Join-Path $fixtures 'data\thumbnail.jpg') 'yuvj420p' 40 24 1 420
+
+# A frame that is cut off: written as far as it goes, and exit code 3.
+$whole = [IO.File]::ReadAllBytes($sq2)
+$cut = Join-Path $work 'cut.mjpeg'
+[IO.File]::WriteAllBytes($cut, $whole[0..($whole.Length - 2000)])
+$out = & $dec $cut (Join-Path $work 'cut.yuv') 2>&1 | Out-String
+if ($LASTEXITCODE -eq 3 -and $out -match 'is damaged: truncated' -and
+    (Get-Item (Join-Path $work 'cut.yuv')).Length -eq (Get-Item (Join-Path $work 'ffmpeg-q2-422-128x96.oc.yuv')).Length) {
+    $pass++; Write-Output 'PASS cut-off-frame'
+} else {
+    $fail++; Write-Output ('FAIL cut-off-frame :: exit {0}, output: {1}' -f $LASTEXITCODE, (First $out))
+}
+
 # --- libjpeg-turbo codes what FFmpeg's encoder cannot --------------------
 
 if ($py) {

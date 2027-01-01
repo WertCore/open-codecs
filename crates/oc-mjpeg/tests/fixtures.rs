@@ -13,12 +13,13 @@ fn fixture(dir: &str, name: &str) -> Vec<u8> {
 }
 
 /// Every frame of `tests/data`: the registry decodes all of them.
-const DATA: [&str; 14] = [
+const DATA: [&str; 16] = [
     "adobe",
     "avi1",
     "avi1_field",
     "extended",
     "gray16",
+    "no_tables",
     "padded_no_eoi",
     "restart",
     "restart_without_markers",
@@ -28,6 +29,7 @@ const DATA: [&str; 14] = [
     "still33x17",
     "still444",
     "stillk",
+    "thumbnail",
 ];
 
 /// The frames FFmpeg coded, for the record.
@@ -181,6 +183,14 @@ fn the_picture_states_its_header() {
     // 33 lines of 33 in a store three MCUs wide and two high.
     assert_eq!((odd.planes[0].stride(), odd.planes[0].data().len()), (48, 32 * 48));
     assert_eq!((odd.planes[1].stride(), odd.planes[1].data().len()), (24, 32 * 24));
+}
+
+#[test]
+fn an_image_in_an_exif_segment_is_not_the_frame() {
+    let data = fixture("data", "thumbnail.jpg");
+    let images = (0..data.len() - 1).filter(|&at| data[at..at + 2] == [0xFF, 0xD8]).count();
+    assert_eq!((images, oc_mjpeg::split_frames(&data).len()), (2, 1));
+    assert_eq!(probe(&data).unwrap().width, 40);
 }
 
 #[test]

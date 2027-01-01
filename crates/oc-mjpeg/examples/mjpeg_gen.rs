@@ -200,6 +200,20 @@ fn main() -> ExitCode {
     spec.huffman_of = vec![(0, 0), (1, 1), (2, 2)];
     files.push(("extended.jpg", encode(&spec)));
 
+    // A frame that leaves out the typical Huffman tables, as in AVI files,
+    // and a photo with a smaller image in its Exif segment.
+    let mut frame = encode(&pattern(40, 24, &[(2, 1), (1, 1), (1, 1)], 18));
+    while let Some(at) = frame.windows(2).position(|pair| pair == [0xFF, 0xC4]) {
+        let length = u16::from_be_bytes([frame[at + 2], frame[at + 3]]) as usize;
+        frame.drain(at..at + 2 + length);
+    }
+    files.push(("no_tables.jpg", frame));
+    let mut photo = vec![0xFF, 0xD8];
+    let exif = [b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0".to_vec(), encode(&pattern(16, 8, &three, 19))];
+    segment(&mut photo, 0xE1, &exif.concat());
+    photo.extend_from_slice(&encode(&pattern(40, 24, &[(2, 2), (1, 1), (1, 1)], 20))[2..]);
+    files.push(("thumbnail.jpg", photo));
+
     // What every decoder must refuse, by name.
     refused_files.push(("progressive.jpg", refused(0xC2, 8, &three, &[])));
     refused_files.push(("arithmetic.jpg", refused(0xC9, 8, &three, &dac())));
