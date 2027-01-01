@@ -42,33 +42,70 @@ with other channels than most are mixed for the speakers of the track.
 FFmpeg 9.1 and Apple's CoreAudio (macOS 26) ran as black boxes. Encoders ask for noise
 where they leave out mantissas, and each decoder has its own, so output with noise cannot
 be equal. The streams were therefore rewritten so that they ask for none, without a change
-of anything else, and then compared:
+of anything else, and then compared. No single decoder is enough: FFmpeg differs from
+CoreAudio and from `oc-ac3` in some AC-3 blocks with short transforms, adds its own noise in
+the hybrid transform and has no transient pre-noise processing. CoreAudio works
+with about 16 bits in places, and decorrelates coupled channels of E-AC-3 with long
+blocks, which the standard does not have.
 
-| | Against | Largest difference |
+Largest difference, full scale being 1:
+
+| Public streams | Files | CoreAudio | FFmpeg |
+|---|---|---|---|
+| AC-3 | 14 | 2.5e-5 in all | 2e-7 in three; up to 0.1 in blocks with short transforms in the others |
+| E-AC-3 without the hybrid transform and spectral extension | 11 | 3e-6 in nine, the others have coupling | 2e-7 in nine, short transforms in the other two |
+| E-AC-3 with them, and no long coupled blocks | 4 | 83 to 92 dB below the sound | 30 to 43 dB, its noise |
+| E-AC-3 with them and coupling | 10 | 25 to 50 dB, its decorrelation | 24 to 63 dB, its noise |
+
+A fortieth file, from a Blu-ray disc with an AC-3 core and E-AC-3 behind it, was compared with
+its noise. All of them decode without an error but for what follows the last frame of one.
+
+So for the last ten files no other decoder confirms the output as a whole. Their tools are
+confirmed one by one, by the other files and by the written streams below. The samples of
+FFmpeg's FATE suite, which `tests/ac3.ps1` uses:
+
+| | CoreAudio | FFmpeg |
 |---|---|---|
-| Public AC-3 streams, and E-AC-3 without the hybrid transform and spectral extension | FFmpeg | 2e-7 |
-| The same | CoreAudio | 2.1e-5; it has 16 bits at some point |
-| 347 streams from FFmpeg's encoder: all rates, channel arrangements, bit rates | FFmpeg | 8.4e-7 |
-| Public streams with the hybrid transform | CoreAudio | 85 to 92 dB below the sound; FFmpeg puts noise there in any case |
+| `monsters_inc_2.0_192_small.ac3` | 1.7e-6 | 6e-3 |
+| `monsters_inc_5.1_448_small.ac3` | 1e-9 | 2e-11 |
+| `millers_crossing_4.0.ac3` | 3e-6 | 0.1 |
+| `csi_miami_stereo_128_spx.eac3` | 1.6e-5 | 7e-3 |
+| `csi_miami_5.1_256_spx_small.eac3` | 1.7e-5 | 9e-3 |
+| `matrix2_commentary1_stereo_192_small.eac3` | 1.5e-2 | 9e-8 |
+| `serenity_english_5.1_1536_small.eac3` | 2e-10 | 2e-11 |
+| `the_great_wall_7.1.eac3` | 1.6e-6 | 6e-8 |
 
-38 public streams decode without an error but for what follows the last frame.
+347 streams from FFmpeg's encoder, with all rates, channel arrangements and bit rates, are
+within 8.4e-7 of FFmpeg.
 
-Streams that use what encoders do not were written for the purpose: random values for every
-field that has any. 19 short ones are in `crates/oc-ac3/tests/data`. What confirms each tool:
+### Tools that no public stream here has
 
-| | Public streams | Written streams, equal to |
-|---|---|---|
-| Coupling, rematrixing, short blocks, all exponent strategies | yes | FFmpeg, CoreAudio |
-| Delta bit allocation, phase flags, 1+1 | no | FFmpeg, CoreAudio |
-| Versions 9 and 10 | no | FFmpeg |
-| 1, 2 and 3 blocks | 1 and 3 | FFmpeg, CoreAudio |
-| SNR offsets for each block or channel | no | CoreAudio |
-| Hybrid transform for channels, coupling and LFE | yes | CoreAudio |
-| Spectral extension with attenuation | yes | FFmpeg, CoreAudio |
-| Enhanced coupling | no | CoreAudio |
-| Transient pre-noise processing | yes | CoreAudio, but for the 128 samples of the last fade (9e-4) |
-| Dependent substreams | 7.1 | FFmpeg, and CoreAudio for the channels it has |
-| Half the sample rate in E-AC-3 | no | nothing: **unverified** |
+They are confirmed only by streams written for the purpose with a writer of our own, which
+puts random values into every field that has any. Another decoder had to give the same
+sound, so a wrong idea of a field shows, unless that decoder has the same one:
+
+| Only in written streams | Equal to |
+|---|---|
+| Delta bit allocation, phase flags, 1+1 | FFmpeg and CoreAudio |
+| Versions 9 and 10 | FFmpeg |
+| Frames of 2 blocks | FFmpeg and CoreAudio |
+| SNR offsets for each block or channel | CoreAudio |
+| Enhanced coupling | CoreAudio |
+| Channel maps other than 7.1, such as 5.1.4 with height channels | FFmpeg and CoreAudio, each but for channels that it leaves silent |
+| Half the sample rate in E-AC-3 | nothing: **unverified** |
+
+These also have public streams, and written ones besides:
+
+| | Equal to |
+|---|---|
+| Coupling, rematrixing, short blocks, all exponent strategies, frames of 1 and 3 blocks | FFmpeg and CoreAudio |
+| Hybrid transform for channels, coupling and LFE | CoreAudio, 86 dB below the sound |
+| Spectral extension with attenuation | FFmpeg and CoreAudio |
+| Transient pre-noise processing | CoreAudio, but for the 128 samples of the last fade (9e-4) |
+| 7.1 from dependent substreams | FFmpeg and CoreAudio |
+
+19 written streams are in `crates/oc-ac3/tests/data`. Their names say what they have; the
+tests keep what they decoded to when they were compared.
 
 `tests/ac3.ps1` repeats what can be repeated with FFmpeg alone. The output is the same bit for
 bit on ARM64 and on x86_64, with AVX2 and without it (under Rosetta).
@@ -126,6 +163,17 @@ program that only decodes, both from memory.
 | E-AC-3 5.1, 256 kbit/s, spectral extension and hybrid transform | 1280 s | 1.22 | 2.10 | 6.74 |
 | E-AC-3 mono, 64 kbit/s, hybrid transform | 5250 s | 1.08 | 5.03 | 5.46 |
 | E-AC-3 7.1, 1.66 Mbit/s, 1 block | 202 s | 0.75 | 1.61 | 1.84 |
+
+`ocaudio` from a raw file to a 16-bit WAVE file, against `ffmpeg -threads 1` and `afconvert`,
+CPU seconds and after the slash elapsed ones. FFmpeg writes while it decodes, so it can be done
+earlier with more work:
+
+| | Audio | `ocaudio` | FFmpeg | `afconvert` |
+|---|---|---|---|---|
+| AC-3 5.1, 448 kbit/s | 374 s | 0.70 / 0.90 | 0.91 / 0.75 | 1.79 / 1.95 |
+| AC-3 stereo, 192 kbit/s | 836 s | 0.55 / 0.67 | 0.97 / 0.61 | 2.14 / 2.26 |
+| E-AC-3 5.1, 256 kbit/s | 640 s | 1.10 / 1.53 | 1.48 / 1.22 | 3.90 / 4.30 |
+| E-AC-3 7.1, 1.66 Mbit/s | 101 s | 0.45 / 0.51 | 0.86 / 0.52 | does not read it |
 
 There is no code for a certain processor: loops of fixed size vectorise on each, with AVX2 where
 it is found. The speed on a real x86_64 processor is not known.
