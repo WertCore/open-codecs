@@ -14,12 +14,23 @@ use crate::zigzag::ZIGZAG;
 /// The quantized coefficients of a frame, by component.
 pub(crate) struct Coefficients {
     components: Vec<Component>,
+    /// How many blocks the scans can still go over.
+    work: usize,
 }
+
+/// A frame can have a scan for each bit of each coefficient, and some go over
+/// a million blocks for a few bytes. So the blocks they go over are limited
+/// together, to this many times those of the largest component, or to
+/// [`FREE_WORK`] if that is more, which is enough for every scan of a frame of
+/// a million samples. Encoders make about ten scans, and cjpeg takes up to 100.
+const MOST_SCANS: usize = 128;
+const FREE_WORK: usize = 1 << 26;
 
 struct Component {
     /// Blocks from one row to the next.
     stride: usize,
-    /// By natural index.
+    rows: usize,
+    /// By natural index. None before the first scan, which has data for each.
     blocks: Vec<[i16; 64]>,
     /// How many low bits of each coefficient are still to come, in zig-zag
     /// order, or nothing before its first scan.
@@ -30,10 +41,25 @@ impl Coefficients {
     pub fn new(layout: &Layout) -> Coefficients {
         let components = layout.components.iter().map(|component| Component {
             stride: component.stride / 8,
-            blocks: vec![[0; 64]; component.stride / 8 * (component.rows / 8)],
+            rows: component.rows / 8,
+            blocks: Vec::new(),
             missing_bits: [None; 64],
         });
-        Coefficients { components: components.collect() }
+        let components: Vec<_> = components.collect();
+        let sizes = components.iter().map(|component| component.stride * component.rows);
+        let largest: usize = sizes.max().unwrap_or(0);
+        Coefficients {
+            components,
+            work: FREE_WORK.max(largest.saturating_mul(MOST_SCANS)),
+        }
+    }
+
+    /// Makes room for the components of the scan if it is the first of them.
+    pub fn allocate(&mut self, scan: &ScanHeader) {
+        for component in &scan.components {
+            let component = &mut self.components[component.index];
+            component.blocks.resize(component.stride * component.rows, [0; 64]);
+        }
     }
 
     /// The blocks of a component, row by row, each with its column and row.
@@ -42,9 +68,9 @@ impl Coefficients {
         blocks.iter().enumerate().map(move |(n, block)| (n % stride, n / stride, block))
     }
 
-    /// Checks that the scan follows from those before it (G.1.1.1). This also
-    /// bounds how many a frame can have.
-    pub fn admit(&mut self, scan: &ScanHeader) -> Result<()> {
+    /// Checks that the scan, which has so many blocks, follows from those before
+    /// it (G.1.1.1).
+    pub fn admit(&mut self, scan: &ScanHeader, blocks: usize) -> Result<()> {
         let (first, last) = scan.band;
         let (high, low) = scan.approximation;
         if first > last || last > 63 || low > 13 {
@@ -56,7 +82,14 @@ impl Coefficients {
         if first > 0 && scan.components.len() > 1 {
             return Err(Error::Malformed("progressive AC scan of several components"));
         }
+        self.work = self
+            .work
+            .checked_sub(blocks)
+            .ok_or(Error::Unsupported("more than 128 progressive scans in a large frame"))?;
         for component in &scan.components {
+            if first > 0 && self.components[component.index].missing_bits[0].is_none() {
+                return Err(Error::Malformed("progressive scan of AC coefficients before the DC ones"));
+            }
             for bits in &mut self.components[component.index].missing_bits[first..=last] {
                 let follows = match *bits {
                     None => high == 0,
@@ -282,6 +315,8 @@ pub(crate) struct Arithmetic<'a> {
     statistics: arithmetic::Statistics,
     /// The last DC value of each component of the scan, and its difference.
     last: [(i32, i32); 4],
+    /// Blocks since the last restart.
+    done: usize,
 }
 
 impl<'a> Arithmetic<'a> {
@@ -307,6 +342,7 @@ impl<'a> Arithmetic<'a> {
             decoder: arithmetic::Decoder::new(&[]),
             statistics: arithmetic::Statistics::default(),
             last: [(0, 0); 4],
+            done: 0,
         }
     }
 }
@@ -316,6 +352,7 @@ impl Coder for Arithmetic<'_> {
         self.decoder = arithmetic::Decoder::new(&self.segment.bytes[from / 8..to / 8]);
         self.statistics = arithmetic::Statistics::default();
         self.last = [(0, 0); 4];
+        self.done = 0;
     }
 
     fn decode(&mut self, mcu_x: usize, mcu_y: usize) -> Result<()> {
@@ -338,7 +375,11 @@ impl Coder for Arithmetic<'_> {
                         block[ZIGZAG[k] as usize] = (value << self.low) as i16;
                     })?;
                 }
+                self.done += 1;
             }
+        }
+        if !self.decoder.is_plausible((self.band.1 - self.band.0 + 1) * self.done) {
+            return Err(Error::Truncated("entropy-coded segment"));
         }
         Ok(())
     }

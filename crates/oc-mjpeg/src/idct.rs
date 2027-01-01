@@ -47,6 +47,17 @@ const SIN_3PI_16: f64 = 0.5555702330196022;
 /// Natural indices of the four coefficients with a rational basis.
 const RATIONAL: [usize; 4] = [0, 4, 32, 36];
 
+/// All bits for each coefficient but those.
+const IRRATIONAL: [i32; 64] = {
+    let mut masks = [-1; 64];
+    let mut i = 0;
+    while i != RATIONAL.len() {
+        masks[RATIONAL[i]] = 0;
+        i += 1;
+    }
+    masks
+};
+
 /// `beta = 2 cos(pi/16)` as a double-double: the nearest double, and what
 /// it misses of the value (from 1.96157056080646089825236447226847807...).
 const BETA: Pair = Pair(1.9615705608064609, -1.7476355277315217e-18);
@@ -66,12 +77,13 @@ pub(crate) fn inverse_12(coef: &[i32; 64], out: &mut [u16; 64]) {
 /// The transform with a level shift of `LEVEL`, half of the range.
 #[inline(always)]
 fn inverse_around<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize, u16)) {
-    if coef
-        .iter()
-        .enumerate()
-        .all(|(index, &value)| value == 0 || RATIONAL.contains(&index))
-    {
+    if coef.iter().zip(&IRRATIONAL).fold(0, |bits, (value, mask)| bits | value & mask) == 0 {
         inverse_rational::<LEVEL>(coef, put);
+        return;
+    }
+    let mut samples = [0u16; 64];
+    if inverse_single::<LEVEL>(coef, &mut samples) {
+        samples.iter().enumerate().for_each(|(at, &sample)| put(at, sample));
         return;
     }
     let largest = coef.iter().fold(0u32, |largest, &value| {
@@ -109,15 +121,92 @@ fn inverse_around<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize,
     }
 }
 
+/// Eight sums at a time, which the compiler turns into vectors.
+#[derive(Clone, Copy)]
+struct Lanes([f32; 8]);
+
+impl std::ops::Add for Lanes {
+    type Output = Lanes;
+    #[inline(always)]
+    fn add(self, other: Lanes) -> Lanes {
+        Lanes(std::array::from_fn(|i| self.0[i] + other.0[i]))
+    }
+}
+
+impl std::ops::Sub for Lanes {
+    type Output = Lanes;
+    #[inline(always)]
+    fn sub(self, other: Lanes) -> Lanes {
+        Lanes(std::array::from_fn(|i| self.0[i] - other.0[i]))
+    }
+}
+
+impl std::ops::Mul<f64> for Lanes {
+    type Output = Lanes;
+    #[inline(always)]
+    fn mul(self, factor: f64) -> Lanes {
+        let factor = factor as f32;
+        Lanes(self.0.map(|value| value * factor))
+    }
+}
+
+/// [`inverse_around`] in single precision. False, and nothing of use in `out`,
+/// if a sum is so close to a half that its rounding error could decide the
+/// sample.
+///
+/// The path from a coefficient to a sum has no more than 18 roundings, those of
+/// the coefficient and of the constants among them, of `2^-24` each. The paths
+/// add up to less than 0.36 of the magnitudes of all coefficients, signs left
+/// out. So the error is below `18 * 0.36 * 2^-24`, or `3.9e-7`, of their sum.
+/// The half that is added last costs `2^-17` at most where that matters, below
+/// the largest sample.
+fn inverse_single<const LEVEL: i32>(coef: &[i32; 64], out: &mut [u16; 64]) -> bool {
+    let rows: [Lanes; 8] = std::array::from_fn(|y| Lanes(std::array::from_fn(|x| coef[y * 8 + x] as f32)));
+    let magnitudes = rows.iter().fold(Lanes([0.0; 8]), |sum, row| sum + Lanes(row.0.map(f32::abs)));
+    let bound = magnitudes.0.iter().sum::<f32>() * 4.5e-7 + LEVEL as f32 * 2f32.powi(-23);
+    if bound > 0.25 {
+        return false;
+    }
+    let columns = inverse_1d(rows);
+    let columns = std::array::from_fn(|x| Lanes(std::array::from_fn(|y| columns[y].0[x])));
+    let sums = inverse_1d(columns);
+    // The distance from the nearest integer on each side, over all columns.
+    let mut nearest = [1f32; 8];
+    let mut samples = [[0i32; 8]; 8];
+    for (sums, samples) in sums.iter().zip(&mut samples) {
+        for y in 0..8 {
+            let sum = sums.0[y] + 0.5;
+            let cut = sum as i32;
+            let floor = cut - i32::from(sum < cut as f32);
+            let fraction = sum - floor as f32;
+            let distance = if fraction < 0.5 { fraction } else { 1.0 - fraction };
+            nearest[y] = if distance < nearest[y] { distance } else { nearest[y] };
+            samples[y] = (floor + LEVEL).clamp(0, 2 * LEVEL - 1);
+        }
+    }
+    if nearest.iter().any(|&distance| distance < bound) {
+        return false;
+    }
+    for (y, row) in out.chunks_exact_mut(8).enumerate() {
+        for (x, to) in row.iter_mut().enumerate() {
+            *to = samples[x][y] as u16;
+        }
+    }
+    true
+}
+
 /// The one-dimensional sum of A.3.3 with its factor 1/2.
-#[inline]
-fn inverse_1d(input: [f64; 8]) -> [f64; 8] {
+#[inline(always)]
+fn inverse_1d<T>(input: [T; 8]) -> [T; 8]
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<f64, Output = T>,
+{
     // Even frequencies 0, 2, 4, 6: C(0) and the 1/sqrt(2) of cos(n pi/4)
     // combine into p and q, and 2 and 6 rotate into m1 and m2.
     let p = (input[0] + input[4]) * FRAC_1_SQRT_2;
     let q = (input[0] - input[4]) * FRAC_1_SQRT_2;
-    let m1 = COS_PI_8 * input[2] + SIN_PI_8 * input[6];
-    let m2 = SIN_PI_8 * input[2] - COS_PI_8 * input[6];
+    let m1 = input[2] * COS_PI_8 + input[6] * SIN_PI_8;
+    let m2 = input[2] * SIN_PI_8 - input[6] * COS_PI_8;
     // Odd frequencies 1, 3, 5, 7: 3 and 5 pair into g and h, each meets
     // 1 or 7, and the pairs rotate into the four outputs.
     let g = (input[3] + input[5]) * FRAC_1_SQRT_2;
@@ -126,19 +215,19 @@ fn inverse_1d(input: [f64; 8]) -> [f64; 8] {
     let b = input[1] - g;
     let c = h + input[7];
     let d = h - input[7];
-    let o0 = COS_PI_16 * a + SIN_PI_16 * c;
-    let o3 = SIN_PI_16 * a - COS_PI_16 * c;
-    let o1 = COS_3PI_16 * b + SIN_3PI_16 * d;
-    let o2 = SIN_3PI_16 * b - COS_3PI_16 * d;
+    let o0 = a * COS_PI_16 + c * SIN_PI_16;
+    let o3 = a * SIN_PI_16 - c * COS_PI_16;
+    let o1 = b * COS_3PI_16 + d * SIN_3PI_16;
+    let o2 = b * SIN_3PI_16 - d * COS_3PI_16;
     [
-        0.5 * (p + m1 + o0),
-        0.5 * (q + m2 + o1),
-        0.5 * (q - m2 + o2),
-        0.5 * (p - m1 + o3),
-        0.5 * (p - m1 - o3),
-        0.5 * (q - m2 - o2),
-        0.5 * (q + m2 - o1),
-        0.5 * (p + m1 - o0),
+        (p + m1 + o0) * 0.5,
+        (q + m2 + o1) * 0.5,
+        (q - m2 + o2) * 0.5,
+        (p - m1 + o3) * 0.5,
+        (p - m1 - o3) * 0.5,
+        (q - m2 - o2) * 0.5,
+        (q + m2 - o1) * 0.5,
+        (p + m1 - o0) * 0.5,
     ]
 }
 

@@ -85,6 +85,12 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn peek(&self, n: u32) -> u32 {
         debug_assert!(n <= 25);
+        (self.ahead() >> (64 - n)) as u32
+    }
+
+    /// The next 57 bits, from the top bit down, and some or none below.
+    #[inline]
+    pub fn ahead(&self) -> u64 {
         let (byte, bit) = (self.pos >> 3, (self.pos & 7) as u32);
         let end = self.data.len();
         let word = if byte + 8 <= end {
@@ -97,7 +103,7 @@ impl<'a> BitReader<'a> {
             }
             u64::from_be_bytes(window)
         };
-        ((word << bit) >> (64 - n)) as u32
+        word << bit
     }
 
     #[inline]

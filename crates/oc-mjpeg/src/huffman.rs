@@ -143,6 +143,23 @@ impl Table {
         }
     }
 
+    /// The symbol the next code names, and the bits after it, as many as the
+    /// low four bits of the symbol say.
+    #[inline]
+    pub fn decode_with_bits(&self, reader: &mut BitReader) -> Result<(u8, u32)> {
+        let ahead = reader.ahead();
+        let entry = self.fast[(ahead >> (64 - FAST_BITS)) as usize];
+        if entry == 0 {
+            let symbol = self.decode_long(reader)?.0;
+            let bits = u32::from(symbol & 15);
+            return Ok((symbol, if bits == 0 { 0 } else { reader.receive(bits) }));
+        }
+        let (length, bits) = (u32::from(entry >> 8), u32::from(entry & 15));
+        reader.skip(length + bits);
+        // Two shifts, as there can be no bits.
+        Ok((entry as u8, ((ahead << length) >> 1 >> (63 - bits)) as u32))
+    }
+
     /// The symbol the next code names, and the length of that code.
     #[inline]
     pub fn decode(&self, reader: &mut BitReader) -> Result<(u8, u32)> {

@@ -63,7 +63,7 @@ impl Blocks for Huffman<'_> {
 
         let mut k = 1usize;
         while k < 64 {
-            let run_size = ac.decode(reader)?.0;
+            let (run_size, bits) = ac.decode_with_bits(reader)?;
             let run = (run_size >> 4) as usize;
             let size = (run_size & 15) as u32;
             if size == 0 {
@@ -86,7 +86,7 @@ impl Blocks for Huffman<'_> {
                 return Err(Error::Malformed("AC coefficient index beyond 63"));
             }
             let index = ZIGZAG[k] as usize;
-            coef[index] = extend(reader.receive(size), size) * quant[index] as i32;
+            coef[index] = extend(bits, size) * quant[index] as i32;
             k += 1;
         }
         if self.reader.position() > self.limit {
@@ -109,6 +109,8 @@ struct Arithmetic<'a> {
     /// `Td` and `Ta` of each component.
     numbers: Vec<(usize, usize)>,
     last: [(i32, i32); 4],
+    /// Blocks since the last restart.
+    done: usize,
 }
 
 impl Blocks for Arithmetic<'_> {
@@ -116,6 +118,7 @@ impl Blocks for Arithmetic<'_> {
         self.decoder = arithmetic::Decoder::new(&self.segment.bytes[from / 8..to / 8]);
         self.statistics = arithmetic::Statistics::default();
         self.last = [(0, 0); 4];
+        self.done = 0;
     }
 
     fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<()> {
@@ -127,7 +130,12 @@ impl Blocks for Arithmetic<'_> {
         arithmetic::coefficients(&mut self.decoder, bins, (1, 63), kx, |k, value| {
             let index = ZIGZAG[k] as usize;
             coef[index] = value * i32::from(quant[index]);
-        })
+        })?;
+        self.done += 1;
+        if !self.decoder.is_plausible(63 * self.done) {
+            return Err(Error::Truncated("entropy-coded segment"));
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +201,7 @@ pub(crate) fn with_coder<'a, T: FnMut(&[i32; 64], &mut [u8; 64])>(
             tables,
             numbers: numbers.collect(),
             last: [(0, 0); 4],
+            done: 0,
         };
         return run(&mut Sequential { parts, planes, blocks, coef, transform });
     }

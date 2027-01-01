@@ -322,10 +322,14 @@ impl Decoder {
                 plane.clear();
             }
         }
-        if let Some((coefficients, quant)) = frame.coefficients.take() {
+        if let (Some((coefficients, quant)), Some(layout)) = (frame.coefficients.take(), &frame.layout) {
+            frame.planes = layout.planes();
             let planes = frame.planes.iter_mut().zip(quant).enumerate();
             for (index, (plane, quant)) in planes {
-                let Some(quant) = quant else { continue };
+                let Some(quant) = quant else {
+                    plane.clear();
+                    continue;
+                };
                 for (x, y, block) in coefficients.blocks(index) {
                     plane.reconstruct(x, y, &progressive::dequantize(block, &quant), transform);
                 }
@@ -478,7 +482,8 @@ impl Decoder {
                 }
             }
         }
-        if frame.planes.is_empty() {
+        // Those of a progressive frame come at its end.
+        if frame.planes.is_empty() && header.process != Process::Progressive {
             frame.planes = layout.planes();
         }
         let (tables, segment, planes) = (&self.tables, &self.segment, &mut frame.planes);
@@ -493,7 +498,8 @@ impl Decoder {
                     .coefficients
                     .get_or_insert_with(|| (Coefficients::new(layout), [None; 4]));
                 progressive::latch(quant, scan, header, tables)?;
-                coefficients.admit(scan)?;
+                coefficients.admit(scan, layout.scan_blocks(&scan.components))?;
+                coefficients.allocate(scan);
                 if header.arithmetic {
                     let mut coder = progressive::Arithmetic::new(scan, layout, tables, segment, coefficients);
                     scan::decode_scan(grid, interval, segment, damage, &mut coder)?;

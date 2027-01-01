@@ -47,12 +47,14 @@ pub(crate) struct Decoder<'a> {
     code: u64,
     /// Bits of `code` below `Cx`.
     spare: u32,
+    /// Zero bytes that `data` did not have.
+    made_up: usize,
 }
 
 impl<'a> Decoder<'a> {
     /// D.2.7. What `data` does not have reads as zero (D.1.8).
     pub fn new(data: &'a [u8]) -> Decoder<'a> {
-        let mut decoder = Decoder { data, interval: 0x10000, code: 0, spare: 0 };
+        let mut decoder = Decoder { data, interval: 0x10000, code: 0, spare: 0, made_up: 0 };
         decoder.fill(4);
         decoder.spare = 16;
         decoder
@@ -65,11 +67,22 @@ impl<'a> Decoder<'a> {
                     self.data = rest;
                     byte
                 }
-                None => 0,
+                None => {
+                    self.made_up += 1;
+                    0
+                }
             };
             self.code = self.code << 8 | u64::from(byte);
             self.spare += 8;
         }
+    }
+
+    /// Whether `decisions` with the fixed estimate, and any number of others,
+    /// can have needed the zero bytes that were made up. Each of the former
+    /// takes a bit. In a row of zeros, the contexts of the latter soon have the
+    /// smallest estimate, and 2^15 decisions in a bit.
+    pub fn is_plausible(&self, decisions: usize) -> bool {
+        self.made_up <= 16384 + decisions / 8
     }
 
     /// Decode(S) of D.2.4.
