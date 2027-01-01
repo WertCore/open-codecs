@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
+use oc_dts::stream::{find_unit, Found};
+
 pub use oc_mkv::Source;
 
 /// Where a packet is, and its samples per channel, or 0 if nobody says.
@@ -30,6 +32,7 @@ pub struct Packets {
     pub left_out: bool,
 }
 
+#[derive(Clone)]
 enum Kind {
     Places(std::vec::IntoIter<Place>),
     /// Pieces of one size and one length from here on, and how many bytes.
@@ -40,6 +43,13 @@ enum Kind {
     /// AAC frames in a row with a header each, up to the end.
     Adts {
         end: u64,
+    },
+    /// DTS access units in a row up to the end. `buffer` has what comes before the
+    /// place that is read next, and `used` bytes of it are done with.
+    Dts {
+        end: u64,
+        buffer: Vec<u8>,
+        used: usize,
     },
     /// ALAC packets in a row up to the end, without a list: the decoder finds out
     /// where each one ends, and says so with [`Packets::back`].
@@ -90,6 +100,34 @@ impl Packets {
         let mut packets = Packets::new(source, Kind::Adts { end });
         packets.go_to(start)?;
         Ok(packets)
+    }
+
+    pub fn of_dts(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
+        let (buffer, used) = (Vec::new(), 0);
+        let mut packets = Packets::new(source, Kind::Dts { end, buffer, used });
+        packets.go_to(start)?;
+        Ok(packets)
+    }
+
+    /// Shows up to `count` packets to `look`, and stays where it was.
+    pub fn peek(&mut self, count: usize, mut look: impl FnMut(&[u8])) -> Result<(), String> {
+        let (at, kind) = (self.at, self.kind.clone());
+        let (missing, left_out) = (self.missing, self.left_out);
+        let mut packet = Vec::new();
+        for _ in 0..count {
+            if self.next(&mut packet)?.is_none() {
+                break;
+            }
+            if self.problem.take().is_none() {
+                look(&packet);
+            }
+        }
+        (self.kind, self.missing, self.left_out) = (kind, missing, left_out);
+        if at != u64::MAX {
+            self.go_to(at)
+                .map_err(|error| format!("reading: {error}"))?;
+        }
+        Ok(())
     }
 
     pub fn in_a_row(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
@@ -184,6 +222,12 @@ impl Packets {
                 let end = *end;
                 return self.next_adts(end, packet);
             }
+            Kind::Dts { end, buffer, used } => {
+                let (end, mut buffer, mut used) = (*end, std::mem::take(buffer), *used);
+                let found = self.next_dts(end, &mut buffer, &mut used, packet);
+                self.kind = Kind::Dts { end, buffer, used };
+                return found;
+            }
         };
         self.go_to(offset)?;
         self.read(size, packet)?;
@@ -231,6 +275,69 @@ impl Packets {
         let relative = self.source.seek_relative(-(bytes as i64));
         self.at -= bytes as u64;
         relative.map_err(|error| format!("reading: {error}"))
+    }
+
+    /// The next DTS access unit.
+    fn next_dts(
+        &mut self,
+        end: u64,
+        buffer: &mut Vec<u8>,
+        used: &mut usize,
+        packet: &mut Vec<u8>,
+    ) -> io::Result<Option<Option<u32>>> {
+        // Units in a WAVE file can have a few bytes around them, and zeros. More
+        // than that between two of them were one.
+        const AROUND: usize = 16;
+        let mut skipped = 0;
+        let mut skip = |bytes: &[u8]| skipped += bytes.iter().filter(|&&byte| byte != 0).count();
+        let mut cut = false;
+        let found = loop {
+            let last = self.at >= end;
+            let rest = &buffer[*used..];
+            match find_unit(rest, last) {
+                Found::Unit(unit) if unit.end <= rest.len() => {
+                    skip(&rest[..unit.start]);
+                    packet.clear();
+                    packet.extend_from_slice(&rest[unit.clone()]);
+                    *used += unit.end;
+                    break true;
+                }
+                Found::Unit(unit) => {
+                    // The last one, if none comes after all.
+                    cut = true;
+                    skip(&rest[..unit.start + 1]);
+                    *used += unit.start + 1;
+                }
+                Found::More(nothing) if last => {
+                    // Too short for a header, but it can be the start of one.
+                    let sync = |word: &[u8]| {
+                        matches!(word, [0x7F, 0xFE, 0x80, 1] | [0x64, 0x58, 0x20, 0x25])
+                    };
+                    cut |= rest[nothing..].windows(4).any(sync);
+                    skip(rest);
+                    *used = buffer.len();
+                    break false;
+                }
+                Found::More(nothing) => {
+                    skip(&rest[..nothing]);
+                    buffer.drain(..*used + nothing);
+                    *used = 0;
+                    let size = (buffer.len() as u64).max(64 << 10).min(end - self.at);
+                    let read = (&mut self.source).take(size).read_to_end(buffer)?;
+                    // Nothing if the file became shorter.
+                    self.at = if read == 0 {
+                        end
+                    } else {
+                        self.at + read as u64
+                    };
+                }
+            }
+        };
+        if found || !cut {
+            self.left_out |= skipped > AROUND;
+        }
+        self.missing += u64::from(cut && !found);
+        Ok(found.then_some(None))
     }
 
     /// The next ADTS frame, header and all.

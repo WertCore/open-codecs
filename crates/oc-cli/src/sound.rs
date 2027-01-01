@@ -9,7 +9,7 @@ use std::path::Path;
 
 use output::{Format, Writer};
 use packets::Packets;
-pub use track::{open, Codec, Track};
+pub use track::{open, open_dts, open_with, probe_dts, Codec, DtsFile, Track};
 
 /// What became of a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

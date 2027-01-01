@@ -410,6 +410,34 @@ pub fn canonical_header(channels: u16, sample_rate: u32, data_len: u64) -> Resul
     Ok(header)
 }
 
+/// The offset and length of the `data` chunk, whatever the format of its samples
+/// is, or nothing if this is no WAVE file or has none. A size that is larger than
+/// the file, as recorders leave behind, is cut.
+pub fn find_data(source: &mut (impl Read + Seek)) -> std::io::Result<Option<(u64, u64)>> {
+    let length = source.seek(SeekFrom::End(0))?;
+    let mut head = [0; 12];
+    if length < 12 {
+        return Ok(None);
+    }
+    source.rewind()?;
+    source.read_exact(&mut head)?;
+    if !head.starts_with(b"RIFF") || &head[8..] != b"WAVE" {
+        return Ok(None);
+    }
+    let mut pos = 12;
+    while pos + 8 <= length {
+        source.seek(SeekFrom::Start(pos))?;
+        source.read_exact(&mut head[..8])?;
+        let size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+        pos += 8;
+        if head.starts_with(b"data") {
+            return Ok(Some((pos, size.min(length - pos))));
+        }
+        pos += size + (size & 1);
+    }
+    Ok(None)
+}
+
 /// What a file has, and where its samples are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Index {
@@ -542,6 +570,16 @@ fn encode(channels: u16, sample_rate: u32, samples: &[f32], format: Format) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_data_of_any_format() {
+        let find = |file: &[u8]| find_data(&mut std::io::Cursor::new(file)).unwrap();
+        let mut file = b"RIFF____WAVEfmt \x03\0\0\0abc\0data\x04\0\0\0wxyzLIST".to_vec();
+        assert_eq!(find(&file), Some((32, 4)));
+        file[28] = 0xff;
+        assert_eq!(find(&file), Some((32, 8)));
+        assert_eq!((find(&file[..24]), find(b"RIFF")), (None, None));
+    }
 
     #[test]
     fn round_trips_pcm16() {

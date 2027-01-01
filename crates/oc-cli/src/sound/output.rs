@@ -10,7 +10,7 @@ pub struct Format {
     /// Bits of integers that are written as they are, or nothing for floats,
     /// which are written with 16.
     pub bits: Option<u32>,
-    /// The speakers of the channels, for integers.
+    /// The speakers of the channels. Without any, floats have a plain header.
     pub mask: u32,
 }
 
@@ -62,6 +62,7 @@ impl Writer {
         } = self.format;
         let header = match bits {
             Some(bits) => oc_wav::pcm_header(channels, sample_rate, bits, mask, length),
+            None if mask != 0 => oc_wav::pcm_header(channels, sample_rate, 16, mask, length),
             None => oc_wav::canonical_header(channels, sample_rate, length),
         };
         header.map_err(|error| error.to_string())
