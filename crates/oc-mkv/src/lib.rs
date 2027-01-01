@@ -105,6 +105,11 @@ pub struct Sample<'a> {
     /// The block's Discardable flag was set: the frame is not needed
     /// to decode any other frame and may be dropped by consumers.
     pub discardable: bool,
+    /// BlockGroup DiscardPadding in nanoseconds (0 when absent).  Per the
+    /// Matroska spec a positive value is the end-of-stream padding to
+    /// discard from the tail, a negative value the start-of-stream delay
+    /// to discard from the front of the stream.
+    pub discard_padding_ns: i64,
 }
 
 /// One Cues entry: a keyframe-ish position for seeking.
@@ -169,6 +174,7 @@ const ID_SIMPLE_BLOCK: u32 = 0xA3;
 const ID_BLOCK_GROUP: u32 = 0xA0;
 const ID_BLOCK: u32 = 0xA1;
 const ID_BLOCK_DURATION: u32 = 0x9B;
+const ID_DISCARD_PADDING: u32 = 0x75A2;
 const ID_CUES: u32 = 0x1C53_BB6B;
 const ID_CUE_POINT: u32 = 0xBB;
 const ID_CUE_TIME: u32 = 0xB3;
@@ -252,6 +258,20 @@ fn elem_uint(data: &[u8], e: &Elem) -> u64 {
     let mut v = 0u64;
     for &b in &data[e.start..e.end.min(data.len())] {
         v = (v << 8) | b as u64;
+    }
+    v
+}
+
+/// Signed big-endian integer payload (DiscardPadding): two's complement
+/// over the stored width, sign-extended.
+fn elem_int(data: &[u8], e: &Elem) -> i64 {
+    let bytes = &data[e.start..e.end.min(data.len())];
+    if bytes.is_empty() || bytes.len() > 8 {
+        return 0;
+    }
+    let mut v: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+    for &b in bytes {
+        v = (v << 8) | b as i64;
     }
     v
 }
@@ -671,11 +691,12 @@ fn parse_cluster<'a>(
             }
             ID_SIMPLE_BLOCK => {
                 let payload = &data[child.start..child.end.min(data.len())];
-                parse_block(payload, cluster_units, None, track_base, movie);
+                parse_block(payload, cluster_units, None, 0, track_base, movie);
             }
             ID_BLOCK_GROUP => {
                 let mut block: Option<&'a [u8]> = None;
                 let mut duration_ns: Option<u64> = None;
+                let mut discard_padding_ns: i64 = 0;
                 let mut p = skip_crc(data, child.start, child.end)?;
                 while let Some(f) = read_element(data, p, child.end)? {
                     match f.id {
@@ -689,6 +710,9 @@ fn parse_cluster<'a>(
                                         .saturating_mul(movie.timestamp_scale_ns),
                                 );
                         }
+                        ID_DISCARD_PADDING => {
+                            discard_padding_ns = elem_int(data, &f);
+                        }
                         _ => {}
                     }
                     p = f.end;
@@ -697,7 +721,14 @@ fn parse_cluster<'a>(
                     }
                 }
                 if let Some(payload) = block {
-                    parse_block(payload, cluster_units, duration_ns, track_base, movie);
+                    parse_block(
+                        payload,
+                        cluster_units,
+                        duration_ns,
+                        discard_padding_ns,
+                        track_base,
+                        movie,
+                    );
                 }
             }
             _ => {}
@@ -716,6 +747,7 @@ fn parse_block<'a>(
     payload: &'a [u8],
     cluster_units: i64,
     duration_ns: Option<u64>,
+    discard_padding_ns: i64,
     track_base: usize,
     movie: &mut Movie<'a>,
 ) {
@@ -856,6 +888,7 @@ fn parse_block<'a>(
             duration_ns: if i == 0 { duration_ns } else { None },
             keyframe,
             discardable,
+            discard_padding_ns: if i == 0 { discard_padding_ns } else { 0 },
         });
         cursor += size;
     }
@@ -1093,6 +1126,30 @@ mod tests {
         assert_eq!(m.samples[4].data, b"DROPME");
         assert!(m.samples[4].discardable);
         assert_eq!(m.samples[4].pts_ns, 80_000_000);
+        assert_eq!(m.samples[0].discard_padding_ns, 0);
+    }
+
+    #[test]
+    fn block_group_discard_padding_is_signed() {
+        let mut data = sample_file();
+        let mut cluster = uint_elem(&[0xE7], 0);
+        // Positive DiscardPadding on the tail block, negative on a front
+        // block: both are read as signed big-endian nanoseconds.
+        let mut block = vec![0x81u8, 0, 0, 0x80];
+        block.extend_from_slice(b"TAILPAD");
+        let mut group = elem(&[0xA1], &block);
+        group.extend_from_slice(&elem(&[0x75, 0xA2], &100_000_000i64.to_be_bytes()));
+        cluster.extend_from_slice(&elem(&[0xA0], &group));
+        let mut block2 = vec![0x81u8, 0, 20, 0x80];
+        block2.extend_from_slice(b"HEADPAD");
+        let mut group2 = elem(&[0xA1], &block2);
+        group2.extend_from_slice(&elem(&[0x75, 0xA2], &(-2_902_494i64).to_be_bytes()));
+        cluster.extend_from_slice(&elem(&[0xA0], &group2));
+        data.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.samples.len(), 2);
+        assert_eq!(m.samples[0].discard_padding_ns, 100_000_000);
+        assert_eq!(m.samples[1].discard_padding_ns, -2_902_494);
     }
 
     fn track_entry_elem(number: u64) -> Vec<u8> {
