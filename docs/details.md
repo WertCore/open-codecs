@@ -1125,11 +1125,12 @@ error would not pass it. Speed, 1080p x 100 frames coded by FFmpeg at q3,
 paired runs, minimum wall time of 5, Windows: 1 thread 0.65 s vs FFmpeg
 1.13 s; 4 threads 0.21 s vs 1.02 s; 8 threads 0.15 s vs 1.08 s (FFmpeg's
 MJPEG decoder does not spread one frame over threads). About 92% of the
-blocks of that stream carry a DC coefficient alone. On an Apple M2, with
-other programs running, minimum wall time of 7: 1 thread 0.58 s vs FFmpeg
-0.28 s, 8 threads 0.16 s vs 0.38 s; 60 frames with fine noise everywhere,
-0.68 s vs 0.25 s and 0.17 s vs 0.30 s. This decoder has no
-vector code yet.
+blocks of that stream carry a DC coefficient alone. On an Apple M2 FFmpeg
+9.1 is faster with one thread: 0.40 s vs 0.21 s for that stream, 0.54 s vs
+0.20 s for 60 frames with fine noise everywhere, and 0.56 s vs 0.18 s for 60
+of a photo (minimum wall time of 7, interleaved). Eight threads take 0.09 s,
+0.11 s and 0.12 s, and FFmpeg the same as with one. This decoder has no vector
+code yet.
 
 **MJPEG: which field has the first line.** The OpenDML AVI extensions
 (chapter 7) number the two images of an interlaced chunk 1 and 2, and their

@@ -438,7 +438,7 @@ four-component and RGB JPEG. The inverse DCT is the rounded sum of A.3.3
 with exact ties, which no oracle is bit-exact with: `tests/mjpeg.ps1` holds
 every sample within one of FFmpeg and libjpeg-turbo, and
 `examples/mjpeg_exact` finds none off the written sum. 1080p: 0.65 s vs
-FFmpeg 1.13 s single-threaded on a Windows PC, but 0.58 s vs 0.28 s on an
+FFmpeg 1.13 s single-threaded on a Windows PC, but 0.40 s vs 0.21 s on an
 Apple M2. Next: vector code, progressive JPEG and 12-bit if the
 registry grows layouts for them.
 
