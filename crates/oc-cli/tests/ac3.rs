@@ -114,7 +114,11 @@ fn the_same_sound_comes_out_of_every_file() {
         assert_eq!((want.container, want.speakers.len()), ("a raw stream", channels));
         assert!(want.played.is_whole() && want.played.frames > 0);
         assert_eq!(want.samples.len() as u64, want.played.frames * channels as u64);
+        // The format tag of AC-3.
+        let mut tagged = wave(stream);
+        tagged[20..22].copy_from_slice(&0x2000u16.to_le_bytes());
         for (container, file) in [
+            ("WAVE", tagged),
             ("a raw stream", swapped(stream)),
             ("WAVE", wave(stream)),
             ("WAVE", spdif(stream)),

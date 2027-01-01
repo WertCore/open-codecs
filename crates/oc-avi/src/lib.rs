@@ -319,6 +319,13 @@ pub struct Track<'a> {
 }
 
 impl<'a> Track<'a> {
+    /// The format tag of sound, of `WAVE_FORMAT_EXTENSIBLE` that of the format inside.
+    pub fn inner_format_tag(&self) -> u16 {
+        let inside = self.format.get(18..).and_then(sub_format);
+        let inside = inside.filter(|_| self.format_tag == 0xFFFE);
+        inside.unwrap_or(self.format_tag)
+    }
+
     pub fn is_video(&self) -> bool {
         self.kind == TrackKind::Video
     }
@@ -944,18 +951,9 @@ fn parse_audio_strf<'a>(strf: &'a [u8], track: &mut Track<'a>) -> Result<()> {
         if extra.len() < 22 {
             return Err(Error::Malformed("WAVE_FORMAT_EXTENSIBLE is too short"));
         }
-        // The first two GUID bytes carry the sub-format tag; the remaining
-        // 14 bytes are the fixed KSDATAFORMAT_SUBTYPE tail shared by the
-        // standard formats (same check as oc-wav).
-        const SUBFORMAT_TAIL: [u8; 14] = [
-            0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-        ];
-        if extra[8..22] != SUBFORMAT_TAIL {
-            return Err(Error::Malformed(
-                "unsupported WAVE_FORMAT_EXTENSIBLE sub-format GUID",
-            ));
-        }
-        effective_tag = u16_le(extra, 6);
+        effective_tag = sub_format(extra).ok_or(Error::Malformed(
+            "unsupported WAVE_FORMAT_EXTENSIBLE sub-format GUID",
+        ))?;
         extradata = &extra[22..];
     }
     let codec = Codec::from_audio_format(effective_tag);
@@ -976,6 +974,28 @@ fn parse_audio_strf<'a>(strf: &'a [u8], track: &mut Track<'a>) -> Result<()> {
     track.format = strf;
     track.extradata = extradata;
     Ok(())
+}
+
+/// The format tag that the GUID in `WAVE_FORMAT_EXTENSIBLE` stands for, by what comes
+/// after the common fields.
+fn sub_format(extra: &[u8]) -> Option<u16> {
+    // The first two GUID bytes carry the sub-format tag; the remaining
+    // 14 bytes are the fixed KSDATAFORMAT_SUBTYPE tail shared by the
+    // standard formats (same check as oc-wav).
+    const SUBFORMAT_TAIL: [u8; 14] = [
+        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ];
+    // E-AC-3 has no tag, but its frames say that they are not AC-3.
+    const EAC3: [u8; 16] = [
+        0xaf, 0x87, 0xfb, 0xa7, 0x02, 0x2d, 0xfb, 0x42, 0xa4, 0xd4, 0x05, 0xcd, 0x93, 0x84, 0x3b,
+        0xdd,
+    ];
+    let guid = extra.get(6..22)?;
+    match guid {
+        _ if guid == EAC3 => Some(0x2000),
+        _ if guid[2..] == SUBFORMAT_TAIL => Some(u16_le(guid, 0)),
+        _ => None,
+    }
 }
 
 fn audio_tag_name(tag: u16) -> String {
@@ -1722,6 +1742,12 @@ mod tests {
         assert_eq!(track.codec, Codec::Pcm);
         assert_eq!(track.format_tag, 0xFFFE);
         assert!(track.codec_tag.starts_with("EXTENSIBLE"));
+        assert_eq!(track.inner_format_tag(), 1);
+        // MEDIASUBTYPE_DOLBY_DDPLUS.
+        let mut eac3 = extra.clone();
+        eac3[6..].copy_from_slice(&0xA7FB_87AF_2D02_42FB_A4D4_05CD_9384_3BDDu128.to_be_bytes());
+        eac3[6..14].copy_from_slice(&[0xaf, 0x87, 0xfb, 0xa7, 0x02, 0x2d, 0xfb, 0x42]);
+        assert_eq!(sub_format(&eac3), Some(0x2000));
 
         let mut bad_extra = extra.clone();
         bad_extra[8] ^= 0xff;

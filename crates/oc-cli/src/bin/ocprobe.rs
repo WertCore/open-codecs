@@ -1049,7 +1049,7 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
         }
         let samples: Vec<&oc_avi::Sample<'_>> =
             movie.samples().iter().filter(|s| s.track == track.number as usize).collect();
-        match track.format_tag {
+        match track.inner_format_tag() {
             0x2000 => ac3_fields(&describe_ac3(samples.iter().map(|s| s.data))),
             0x2001 => {
                 let start: Vec<&[u8]> = samples.iter().take(64).map(|s| s.data).collect();

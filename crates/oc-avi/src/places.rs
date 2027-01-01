@@ -137,7 +137,7 @@ impl<R: Read + Seek> Walk<'_, R> {
         if let Some(track) = track.or_else(|| sounds.next()) {
             self.number = Some(track.number);
             self.sound = Some(Sound {
-                format_tag: track.format_tag,
+                format_tag: track.inner_format_tag(),
                 sample_rate: track.sample_rate as u32,
                 channels: track.channels,
                 places: Vec::new(),
