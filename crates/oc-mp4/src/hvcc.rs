@@ -185,6 +185,8 @@ pub struct SampleEntry {
     pub av1_c: Option<Vec<u8>>,
     /// The magic cookie of an `alac` entry, without the version of its box.
     pub alac_cookie: Option<Vec<u8>>,
+    /// The content of the `dOps` box of an `Opus` entry.
+    pub opus_config: Option<Vec<u8>>,
     /// Raw `vpcC` configuration record payload of a `vp09` entry.
     pub vp9_c: Option<Vec<u8>>,
     pub colr: Option<Colr>,
@@ -373,6 +375,7 @@ impl SampleEntry {
                     // AudioSpecificConfig can walk it themselves.
                     entry.esds = Some(payload.to_vec());
                 }
+                b"dOps" => entry.opus_config = Some(payload.to_vec()),
                 b"btrt" => {
                     if payload.len() >= 12 {
                         let mut pb = Buf::new(payload);
@@ -628,6 +631,15 @@ mod audio_tests {
             let entry = SampleEntry::parse_sound(&entry).unwrap();
             assert_eq!(entry.alac_cookie.as_deref(), Some(&config[..]), "version {version}");
         }
+    }
+
+    #[test]
+    fn finds_the_configuration_of_an_opus_entry() {
+        let mut entry = audio_entry(&[]);
+        entry[..4].copy_from_slice(b"Opus");
+        entry.extend(b"\0\0\0\x13dOps\0\x02\x01\x38\0\0\xbb\x80\0\0\0");
+        let entry = SampleEntry::parse_sound(&entry).unwrap();
+        assert_eq!(entry.opus_config.as_deref().map(<[u8]>::len), Some(11));
     }
 
     #[test]

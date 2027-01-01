@@ -33,6 +33,8 @@ oc-caf = { path = "../oc-caf" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
 oc-vorbis = { path = "../oc-vorbis" }
+oc-opus = { path = "../oc-opus" }
+oc-ogg = { path = "../oc-ogg" }
 
 [dev-dependencies]
 oc-fuzz = { path = "../oc-fuzz" }

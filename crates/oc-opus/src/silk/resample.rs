@@ -13,13 +13,14 @@ const TAPS: usize = 12;
 const KEPT: usize = 32;
 const MOST: usize = 2 * 320;
 
-/// The coefficients of a half-band filter with its edge at 0.235 and 0.265 of the
-/// doubled rate and -68 dB above, from the theta functions of the elliptic filter
-/// of order 13. Each belongs to a section `(a + z) / (1 + a z)` of its branch.
-const EVEN: [f32; 3] = [0.079_109_3, 0.494_550_9, 0.831_631_7];
-const ODD: [f32; 3] = [0.272_640_3, 0.685_638_3, 0.946_357_2];
+/// The coefficients of an elliptic half-band filter of order 13, whose transition
+/// goes from 0.17 to 0.33 of the doubled rate, from the theta functions. Each
+/// belongs to a section `(a + z) / (1 + a z)` of its branch. A narrower transition
+/// turns the phases near the edge more, where CELT goes on in hybrid frames.
+const EVEN: [f32; 3] = [0.028_094_832, 0.235_912_194, 0.601_591_288];
+const ODD: [f32; 3] = [0.109_256_931, 0.400_581_374, 0.849_526_151];
 /// How late that is for low sound, in samples of twice the rate.
-const HALF_BAND_DELAY: f64 = 2.569;
+const HALF_BAND_DELAY: f64 = 3.6247;
 
 /// The delay of all of it in milliseconds (table 54).
 fn delay(rate: usize) -> f64 {

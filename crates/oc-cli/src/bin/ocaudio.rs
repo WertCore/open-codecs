@@ -1,5 +1,6 @@
 //! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw, MP4,
-//! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), Apple Lossless (MP4,
+//! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), Opus (Ogg, MP4, Matroska
+//! or MPEG-TS), Apple Lossless (MP4,
 //! QuickTime, Matroska or CAF), PCM AVI or CAF, or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default, except that
@@ -23,7 +24,7 @@ use oc_cli::sound::Played;
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.opus|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -159,7 +160,7 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
         return decode_ts(data);
     }
     if oc_vorbis::ogg::is_ogg(data) {
-        return decode_ogg(data);
+        return Err("no stream in this Ogg file has a codec that can be decoded".into());
     }
     if oc_mp3::next_frame(data, oc_mp3::skip_id3v2(data)).is_some() {
         return Ok(from_mpeg(decode_mpeg(data)?));
@@ -269,21 +270,6 @@ fn decode_adts(data: &[u8]) -> Result<Wav, String> {
         sample_rate,
         format: Format::F32,
         samples,
-    })
-}
-/// Decode an Ogg/Vorbis file with oc-vorbis (chained streams included).
-fn decode_ogg(data: &[u8]) -> Result<Wav, String> {
-    let pcm = oc_vorbis::decode_ogg(data).map_err(|error| error.to_string())?;
-    eprintln!(
-        "decoded {} Vorbis sample(s) from Ogg (vendor {:?})",
-        pcm.frames(),
-        pcm.vendor
-    );
-    Ok(Wav {
-        channels: pcm.channels as u16,
-        sample_rate: pcm.sample_rate,
-        format: Format::F32,
-        samples: pcm.wave_ordered_samples(),
     })
 }
 
@@ -454,6 +440,23 @@ fn decode_ts(data: &[u8]) -> Result<Wav, String> {
                 sample_rate: pcm.sample_rate,
                 format: Format::F32,
                 samples: pcm.trimmed().to_vec(),
+            })
+        }
+        oc_ts::Codec::Opus => {
+            let packets = movie.track_samples(tix).map(|sample| &sample.data[..]);
+            let sound = oc_cli::sound::opus_from_ts(&track.descriptors, packets)?;
+            if let Some(error) = sound.first_error {
+                if sound.samples.is_empty() {
+                    return Err(error);
+                }
+                eprintln!("{} damaged Opus packet(s), the first is {error}", sound.damaged);
+                FRAMES_LEFT_OUT.store(true, Ordering::Relaxed);
+            }
+            Ok(Wav {
+                channels: sound.channels as u16,
+                sample_rate: 48_000,
+                format: Format::F32,
+                samples: sound.samples,
             })
         }
         other => Err(format!("unsupported MPEG-TS audio codec {}", other.name())),

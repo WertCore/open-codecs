@@ -127,6 +127,62 @@ impl StreamDecoder {
         }
     }
 
+    /// Like [`Self::conceal`], for what was lost right before the packet `next`. If
+    /// that has a copy of the last frame before it in SILK, it is taken for the end
+    /// (in-band FEC). `next` still has to be decoded after this.
+    pub fn recover(&mut self, samples: usize, next: &[u8], out: &mut Vec<f32>) {
+        self.recover_before(samples, Packet::parse(next).ok().as_ref(), out);
+    }
+
+    pub(crate) fn recover_before(
+        &mut self,
+        samples: usize,
+        next: Option<&Packet>,
+        out: &mut Vec<f32>,
+    ) {
+        let samples = samples.div_ceil(SHORT) * SHORT;
+        let first = next.and_then(|packet| Some((packet.toc, *packet.frames().first()?)));
+        if let Some((toc, data)) = first {
+            let size = toc.frame_size;
+            if toc.mode != Mode::Celt && data.len() > 1 && size <= samples {
+                self.conceal(samples - size, out);
+                if !self.recover_frame(toc, data, out) {
+                    self.conceal(size, out);
+                }
+                return;
+            }
+        }
+        self.conceal(samples, out);
+    }
+
+    fn recover_frame(&mut self, toc: Toc, data: &[u8], out: &mut Vec<f32>) -> bool {
+        let size = toc.frame_size;
+        self.clear(size);
+        // SILK starts anew after CELT, as it would have with the lost frame.
+        if self.last.is_some_and(|last| last.mode == Mode::Celt) {
+            self.silk.reset();
+        }
+        let mut range = RangeDecoder::new(data);
+        let layout = silk_layout(toc);
+        let (outputs, frame) = (self.outputs, &mut self.frame);
+        if !self.silk.recover(&mut range, layout, outputs, frame) {
+            return false;
+        }
+        if toc.mode == Mode::Hybrid && self.last.is_some_and(|last| last.mode == toc.mode) {
+            self.celt.conceal(shape(toc, size), outputs, frame);
+        }
+        self.last = Some(match self.last {
+            // CELT still has the state of its own last frame.
+            Some(last) if last.mode != Mode::Celt => last,
+            _ => Toc {
+                mode: Mode::Silk,
+                ..toc
+            },
+        });
+        self.hand_out(size, out);
+        true
+    }
+
     fn hand_out(&self, size: usize, out: &mut Vec<f32>) {
         let [left, right] = &*self.frame;
         match self.outputs {
@@ -202,15 +258,7 @@ impl StreamDecoder {
             if from_celt {
                 self.silk.reset();
             }
-            let layout = Layout {
-                rate: match (mode, toc.bandwidth) {
-                    (Mode::Silk, Bandwidth::Narrow) => 8,
-                    (Mode::Silk, Bandwidth::Medium) => 12,
-                    _ => 16,
-                },
-                stereo: toc.stereo,
-                duration: size / 48,
-            };
+            let layout = silk_layout(toc);
             self.silk.decode(&mut range, layout, self.outputs, &mut self.frame);
             redundancy = read_redundancy(&mut range, mode, data);
             if redundancy.is_some() {
@@ -274,6 +322,19 @@ impl StreamDecoder {
             0..=8 => 0,
             _ => range.range() ^ redundant_range,
         };
+    }
+}
+
+/// The SILK frames in a packet that has them.
+fn silk_layout(toc: Toc) -> Layout {
+    Layout {
+        rate: match (toc.mode, toc.bandwidth) {
+            (Mode::Silk, Bandwidth::Narrow) => 8,
+            (Mode::Silk, Bandwidth::Medium) => 12,
+            _ => 16,
+        },
+        stereo: toc.stereo,
+        duration: toc.frame_size / 48,
     }
 }
 

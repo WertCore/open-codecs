@@ -91,14 +91,18 @@ impl Silk {
         let coded = 1 + layout.stereo as usize;
         let length = subframes * band.subframe();
 
-        let mut flags = [Flags::default(); 2];
-        for flags in &mut flags[..coded] {
-            flags.read_header(range, frames);
+        let flags = read_flags(range, coded, frames);
+        let mut lags = [None; 2];
+        for frame in 0..frames {
+            // Earlier frames once more, which are needed only if those were lost.
+            for (n, channel) in flags[..coded].iter().enumerate() {
+                if channel.redundant[frame] {
+                    let mut excitation = [0; MOST_SAMPLES];
+                    let excitation = &mut excitation[..length];
+                    read_redundant(range, band, &flags[..coded], frame, n, &mut lags[n], excitation);
+                }
+            }
         }
-        for flags in &mut flags[..coded] {
-            flags.read_redundant(range, frames);
-        }
-        skip_redundant(range, band, &flags[..coded], frames, subframes);
 
         let mut lags = [None; 2];
         for frame in 0..frames {
@@ -135,6 +139,58 @@ impl Silk {
             self.mid_only = mid_only;
             self.finish(samples, weights, layout, length, frame, outputs, out);
         }
+    }
+
+    /// Decodes the frames that an Opus frame has of the time before it (section
+    /// 4.2.5), for one that was lost. What is not there is made up. False if there
+    /// are none at all, and then nothing is done.
+    pub fn recover(
+        &mut self,
+        range: &mut RangeDecoder,
+        layout: Layout,
+        outputs: usize,
+        out: &mut Planes,
+    ) -> bool {
+        let band = Band::of_rate(layout.rate);
+        let frames = layout.duration.div_ceil(20);
+        let subframes = if layout.duration == 10 { 2 } else { 4 };
+        let coded = 1 + layout.stereo as usize;
+        let length = subframes * band.subframe();
+        let flags = read_flags(range, coded, frames);
+        if !flags.iter().any(|flags| flags.redundant.contains(&true)) {
+            return false;
+        }
+        self.arrange(layout);
+        let mut lags = [None; 2];
+        for frame in 0..frames {
+            let mut weights = self.unmix.weights;
+            let mut mid_only = self.mid_only;
+            let mut samples = [[0i16; MOST_SAMPLES + 2]; 2];
+            for n in 0..coded {
+                let channel = &mut self.channels[n];
+                let samples = &mut samples[n][2..][..length];
+                if flags[n].redundant[frame] {
+                    let mut excitation = [0; MOST_SAMPLES];
+                    let excitation = &mut excitation[..length];
+                    let flags = &flags[..coded];
+                    let read = read_redundant(range, band, flags, frame, n, &mut lags[n], excitation);
+                    if let Some((new, only)) = read.stereo {
+                        (weights, mid_only) = (new, only);
+                    }
+                    if n == 1 && self.mid_only {
+                        *channel = Channel::default();
+                    }
+                    if n < outputs {
+                        samples.copy_from_slice(channel.synthesize(band, &read.parameters, excitation));
+                    }
+                } else if n == 0 || !mid_only {
+                    samples.copy_from_slice(channel.conceal(band, length));
+                }
+            }
+            self.mid_only = layout.stereo && mid_only;
+            self.finish(samples, weights, layout, length, frame, outputs, out);
+        }
+        true
     }
 
     /// Makes up an Opus frame like the last one.
@@ -212,35 +268,49 @@ impl Flags {
     }
 }
 
-/// Reads over the frames that repeat earlier ones (section 4.2.5).
-fn skip_redundant(
+/// The flags of all channels, which come before all frames.
+fn read_flags(range: &mut RangeDecoder, coded: usize, frames: usize) -> [Flags; 2] {
+    let mut flags = [Flags::default(); 2];
+    for flags in &mut flags[..coded] {
+        flags.read_header(range, frames);
+    }
+    for flags in &mut flags[..coded] {
+        flags.read_redundant(range, frames);
+    }
+    flags
+}
+
+/// A frame that repeats an earlier one.
+struct Redundant {
+    parameters: Parameters,
+    /// What a mid channel says about the side channel: its weights and whether it
+    /// was not coded.
+    stereo: Option<([i32; 2], bool)>,
+}
+
+/// Reads the repeated frame of channel `n` (section 4.2.5).
+fn read_redundant(
     range: &mut RangeDecoder,
     band: &Band,
     flags: &[Flags],
-    frames: usize,
-    subframes: usize,
-) {
-    let mut lags = [None; 2];
-    for frame in 0..frames {
-        for (n, channel) in flags.iter().enumerate() {
-            if !channel.redundant[frame] {
-                continue;
-            }
-            if n == 0 && flags.len() == 2 {
-                read_weights(range);
-                if !flags[1].redundant[frame] {
-                    range.symbol(&tables::MID_ONLY);
-                }
-            }
-            let coding = match frame.checked_sub(1) {
-                Some(before) if channel.redundant[before] => Coding::Following,
-                _ => Coding::Alone,
-            };
-            let parameters = Parameters::read(range, band, subframes, true, coding, &mut lags[n]);
-            let mut excitation = [0; MOST_SAMPLES];
-            parameters.read_excitation(range, &mut excitation[..subframes * band.subframe()]);
-        }
-    }
+    frame: usize,
+    n: usize,
+    lag: &mut Option<i32>,
+    excitation: &mut [i32],
+) -> Redundant {
+    let stereo = (n == 0 && flags.len() == 2).then(|| {
+        let weights = read_weights(range);
+        let mid_only = !flags[1].redundant[frame] && range.symbol(&tables::MID_ONLY) == 1;
+        (weights, mid_only)
+    });
+    let coding = match frame.checked_sub(1) {
+        Some(before) if flags[n].redundant[before] => Coding::Following,
+        _ => Coding::Alone,
+    };
+    let subframes = excitation.len() / band.subframe();
+    let parameters = Parameters::read(range, band, subframes, true, coding, lag);
+    parameters.read_excitation(range, excitation);
+    Redundant { parameters, stereo }
 }
 
 /// The weights of mid in the side channel, in Q13 (section 4.2.7.1).

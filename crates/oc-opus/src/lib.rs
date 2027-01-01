@@ -4,15 +4,21 @@
 #[macro_use]
 mod cpu;
 mod celt;
+mod decoder;
+mod head;
 mod packet;
 mod range;
 mod silk;
 mod stream;
+mod ts;
 
 use std::fmt;
 
+pub use decoder::Decoder;
+pub use head::{is_head, Head};
 pub use packet::{samples, Bandwidth, Mode, Packet, Toc, MOST_SAMPLES};
 pub use stream::StreamDecoder;
+pub use ts::AccessUnit;
 
 /// The most samples of an Opus frame: 60 ms.
 const MOST_FRAME: usize = 2880;

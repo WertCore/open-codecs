@@ -3,6 +3,8 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 pub use oc_mkv::Source;
 
+use super::pages::Pages;
+
 /// Where a packet is, and its samples per channel, or 0 if nobody says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Place {
@@ -37,6 +39,8 @@ enum Kind {
         place: Place,
         left: u64,
     },
+    /// Those of an Ogg file.
+    Pages(Box<Pages>),
     /// AAC frames in a row with a header each, up to the end.
     Adts {
         end: u64,
@@ -84,6 +88,10 @@ impl Packets {
     pub fn in_pieces(source: Box<dyn Source>, place: Place, length: u64) -> Packets {
         let left = length;
         Packets::new(source, Kind::Pieces { place, left })
+    }
+
+    pub fn of_pages(pages: Pages) -> Packets {
+        Packets::new(Box::new(io::empty()), Kind::Pages(Box::new(pages)))
     }
 
     pub fn of_adts(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
@@ -172,6 +180,11 @@ impl Packets {
                 place.offset += size;
                 *left -= size;
                 (offset, size, place.frames)
+            }
+            Kind::Pages(pages) => {
+                let samples = pages.next(packet)?;
+                self.left_out = pages.is_damaged();
+                return Ok(samples.map(|samples| (samples > 0).then_some(samples)));
             }
             Kind::InARow { end, size } => {
                 let size = (*size).min(end.saturating_sub(self.at));

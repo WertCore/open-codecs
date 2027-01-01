@@ -1,18 +1,17 @@
 use std::io::SeekFrom;
 
+use super::opus::{self, Opus};
 use super::output::Writer;
 use super::packets::{Packets, Place, Source};
+use super::vorbis::{self, Vorbis};
 use super::{play, Played, Span};
 
 /// A codec that is decoded packet by packet, and what it needs to know.
 pub enum Codec {
     Alac(oc_alac::Config),
     Aac(oc_aac::Config),
-    /// Each packet has up to half of the largest block.
-    Vorbis {
-        decoder: Box<oc_vorbis::Decoder>,
-        longest: u32,
-    },
+    Vorbis(Box<Vorbis>),
+    Opus(Box<Opus>),
     /// Integers of a CAF file, and for each channel of a WAVE file which one of
     /// these it is.
     Integers {
@@ -31,7 +30,7 @@ impl Codec {
         match self {
             Codec::Alac(config) => Some(config.bit_depth),
             Codec::Integers { bits, .. } => Some(*bits),
-            Codec::Aac(_) | Codec::Vorbis { .. } | Codec::Samples(..) => None,
+            Codec::Aac(_) | Codec::Vorbis(_) | Codec::Opus(_) | Codec::Samples(..) => None,
         }
     }
 
@@ -39,7 +38,8 @@ impl Codec {
         match self {
             Codec::Alac(config) => format!("ALAC of {} bits", config.bit_depth),
             Codec::Aac(_) => "AAC".to_string(),
-            Codec::Vorbis { .. } => "Vorbis".to_string(),
+            Codec::Vorbis(_) => "Vorbis".to_string(),
+            Codec::Opus(_) => "Opus".to_string(),
             Codec::Integers { bits, .. } => format!("PCM of {bits} bits"),
             Codec::Samples(format, _) if format.is_float() => {
                 format!("PCM of {} bit floats", format.bits())
@@ -86,7 +86,12 @@ pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         mp4(source)?
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
         Some(wave(source)?)
-    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) || head.starts_with(b"OggS") {
+    } else if head.starts_with(b"OggS") {
+        match opus::ogg(source)? {
+            Ok(track) => Some(track),
+            Err(source) => vorbis::ogg(source)?,
+        }
+    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) {
         None
     } else {
         adts(source, &head, length)?
@@ -146,22 +151,7 @@ impl Track {
         let [identification, comment, setup] = parts[..] else {
             return Err(format!("{} Vorbis headers, not 3", parts.len()));
         };
-        let decoder = oc_vorbis::Decoder::from_headers(identification, comment, setup);
-        let decoder = Box::new(decoder.map_err(failed)?);
-        let info = decoder.info().ok_or("Vorbis headers without a format")?;
-        Ok(Track {
-            channels: info.channels,
-            sample_rate: info.sample_rate,
-            mask: 0,
-            codec: Codec::Vorbis {
-                decoder,
-                longest: (info.blocksize_0.max(info.blocksize_1) / 2) as u32,
-            },
-            container,
-            skip: 0,
-            length: None,
-            packets,
-        })
+        vorbis::track([identification, comment, setup], container, packets)
     }
 
     /// The most samples per channel there can be: what the container says, but
@@ -169,7 +159,8 @@ impl Track {
     pub fn most_frames(&self) -> u64 {
         let longest = match &self.codec {
             Codec::Alac(config) => config.frame_length,
-            Codec::Vorbis { longest, .. } => *longest,
+            Codec::Vorbis(vorbis) => vorbis.longest(),
+            Codec::Opus(_) => opus::LONGEST,
             _ => AAC_FRAME,
         };
         let room = match self.packets.totals() {
@@ -228,29 +219,24 @@ impl Track {
                     },
                 )
             }
-            Codec::Vorbis { decoder, longest } => {
-                let order = oc_vorbis::wave_output_order(channels);
+            Codec::Vorbis(vorbis) => {
+                let longest = vorbis.longest();
                 let decode = |packet: &[u8], out: &mut Vec<f32>| {
-                    let samples = decoder.decode_packet(packet).map_err(|e| e.to_string())?;
-                    if order.is_empty() {
-                        out.extend(samples);
-                    } else {
-                        let frames = samples.chunks_exact(channels);
-                        out.extend(frames.flat_map(|frame| order.iter().map(|&c| frame[c])));
-                    }
-                    Ok(packet.len())
+                    vorbis.decode(packet, out).map(|()| packet.len())
                 };
-                play(
-                    packets,
-                    &mut span,
-                    channels,
-                    *longest,
-                    decode,
-                    |silent, s| {
-                        writer.silence(silent, s.len())?;
-                        writer.floats(s)
-                    },
-                )
+                play(packets, &mut span, channels, longest, decode, |silent, s| {
+                    writer.silence(silent, s.len())?;
+                    writer.floats(s)
+                })
+            }
+            Codec::Opus(opus) => {
+                let decode = |packet: &[u8], out: &mut Vec<f32>| {
+                    opus.decode(packet, out).map(|()| packet.len())
+                };
+                play(packets, &mut span, channels, opus::LONGEST, decode, |silent, s| {
+                    writer.silence(silent, s.len())?;
+                    writer.floats(s)
+                })
             }
             Codec::Integers {
                 bits,
@@ -421,7 +407,7 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
         return Err("Matroska has no audio track".to_string());
     };
     let (id, private) = (track.codec_id.clone(), track.codec_private.to_vec());
-    if !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS") {
+    if !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS" | "A_OPUS") {
         return Ok(None);
     }
     let index = movie.track_index(track.number).unwrap_or(0);
@@ -434,6 +420,10 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
             let config = config.map_err(|error| error.to_string())?;
             Track::aac(config, "Matroska", Packets::none())
         }
+        "A_OPUS" => {
+            let head = oc_opus::Head::parse(&private).map_err(|error| error.to_string())?;
+            opus::track(head, "Matroska", Packets::none())
+        }
         _ => Track::vorbis(&private, "Matroska", Packets::none())?,
     };
     let rate = u64::from(found.sample_rate);
@@ -443,7 +433,7 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
     while let Some(place) = of_track.next() {
         // How long a packet is, only Vorbis does not say.
         let time = match (&found.codec, of_track.peek()) {
-            (Codec::Vorbis { .. }, Some(next)) => next.pts_ns.saturating_sub(place.pts_ns).max(0),
+            (Codec::Vorbis(_), Some(next)) => next.pts_ns.saturating_sub(place.pts_ns).max(0),
             _ => 0,
         };
         let frames = |ns: u64| rescale(ns, rate, 1_000_000_000);
@@ -468,6 +458,10 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
     if id != "A_VORBIS" {
         found.skip = rescale(delay, rate, 1_000_000_000);
     }
+    if let (Codec::Opus(opus), 0) = (&found.codec, delay) {
+        // The same number, if the file left out the one of Matroska.
+        found.skip = opus.head().pre_skip.into();
+    }
     Ok(Some(found))
 }
 
@@ -479,7 +473,8 @@ fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         .as_ref()
         .ok_or("audio track has no sample entry")?;
     let alac = &entry.fourcc == b"alac";
-    if !alac && &entry.fourcc != b"mp4a" {
+    let opus = &entry.fourcc == b"Opus";
+    if !alac && !opus && &entry.fourcc != b"mp4a" {
         return Ok(None);
     }
     let mut times = track
@@ -509,6 +504,19 @@ fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         let mut found = Track::alac(cookie, "MP4", packets)?;
         let (skip, length) = presented(track, movie.timescale, found.sample_rate);
         (found.skip, found.length) = (skip, length);
+        found
+    } else if opus {
+        let content = entry.opus_config.as_deref();
+        let content = content.ok_or("the Opus track has no dOps box")?;
+        let head = oc_opus::Head::parse_box(content).map_err(|error| error.to_string())?;
+        let pre_skip = u64::from(head.pre_skip);
+        let mut found = opus::track(head, "MP4", packets);
+        let (skip, length) = presented(track, movie.timescale, found.sample_rate);
+        (found.skip, found.length) = (skip, length);
+        if track.edit_list.is_empty() {
+            found.skip = pre_skip;
+            found.length = length.map(|length| length.saturating_sub(pre_skip));
+        }
         found
     } else {
         // MPEG audio in an `mp4a` entry is not decoded here.

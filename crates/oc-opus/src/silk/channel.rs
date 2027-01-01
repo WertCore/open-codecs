@@ -157,10 +157,6 @@ impl Channel {
             *value = exact.clamp(-(1 << 30), 1 << 30) as i32;
         }
     }
-
-    pub(super) fn gain(&self) -> i32 {
-        self.gain
-    }
 }
 
 /// What the filter does not predict of the sample at `i`.
