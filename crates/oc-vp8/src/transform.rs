@@ -9,7 +9,8 @@ const COSPI8_SQRT2_MINUS_1: i32 = 20091;
 const SINPI8_SQRT2: i32 = 35468;
 
 /// Largest sum of the absolute coefficients of a block for which nothing in
-/// the inverse DCT leaves 16 bits. A pass multiplies by at most 1.31, so two
+/// the inverse DCT leaves 16 bits, not even what the second pass adds up before
+/// it shifts. A pass multiplies by at most 1.31, so two
 /// make no more than 1.71 times as much of it, plus rounding.
 const MAX_SUM: u32 = 18_000;
 
@@ -20,59 +21,60 @@ pub fn fits(levels: u32, factor: i16, dc: u32) -> bool {
     levels * factor as u32 + dc <= MAX_SUM
 }
 
+/// A dequantised coefficient. The product is stored in 16 bits (section 14.1),
+/// which cuts off what no 8-bit picture has.
+#[inline(always)]
+pub fn dequantise(level: i16, factor: i16) -> i16 {
+    level.wrapping_mul(factor)
+}
+
 /// Inverse 4x4 Walsh-Hadamard transform (spec section 14.3) on
-/// dequantised Y2 coefficients, producing per-subblock DC values.
-pub fn iwht4x4(coeff: &[i32; 16]) -> [i32; 16] {
-    let mut tmp = [0i32; 16];
-    for x in 0..4 {
-        let (a, b, c, d) = (coeff[x], coeff[4 + x], coeff[8 + x], coeff[12 + x]);
+/// dequantised Y2 coefficients, producing per-subblock DC values. Each pass
+/// stores its results in 16 bits.
+pub fn iwht4x4(coeff: &[i16; 16]) -> [i16; 16] {
+    let pass = |[a, b, c, d]: [i16; 4]| {
+        let [a, b, c, d] = [a, b, c, d].map(i32::from);
         let (a1, b1, c1, d1) = (a + d, b + c, b - c, a - d);
-        tmp[x] = a1 + b1;
-        tmp[4 + x] = c1 + d1;
-        tmp[8 + x] = a1 - b1;
-        tmp[12 + x] = d1 - c1;
-    }
-    let mut out = [0i32; 16];
-    for y in 0..4 {
-        let row = &tmp[4 * y..4 * y + 4];
-        let (a1, b1) = (row[0] + row[3], row[1] + row[2]);
-        let (c1, d1) = (row[1] - row[2], row[0] - row[3]);
-        out[4 * y] = (a1 + b1 + 3) >> 3;
-        out[4 * y + 1] = (c1 + d1 + 3) >> 3;
-        out[4 * y + 2] = (a1 - b1 + 3) >> 3;
-        out[4 * y + 3] = (d1 - c1 + 3) >> 3;
-    }
-    out
-}
-
-/// One pass of the inverse DCT (spec section 14.4). Only coefficients that
-/// no 8-bit picture has can make the products wrap.
-fn idct_pass(x0: i32, x1: i32, x2: i32, x3: i32) -> [i32; 4] {
-    let sin = |x: i32| x.wrapping_mul(SINPI8_SQRT2) >> 16;
-    let cos = |x: i32| x.wrapping_add(x.wrapping_mul(COSPI8_SQRT2_MINUS_1) >> 16);
-    let (a1, b1) = (x0.wrapping_add(x2), x0.wrapping_sub(x2));
-    let c1 = sin(x1).wrapping_sub(cos(x3));
-    let d1 = cos(x1).wrapping_add(sin(x3));
-    [
-        a1.wrapping_add(d1),
-        b1.wrapping_add(c1),
-        b1.wrapping_sub(c1),
-        a1.wrapping_sub(d1),
-    ]
-}
-
-/// Inverse 4x4 DCT on dequantised coefficients of any size.
-pub fn idct4x4(coeff: &[i32; 16]) -> [i32; 16] {
-    let mut tmp = [0i32; 16];
+        [a1 + b1, c1 + d1, a1 - b1, d1 - c1]
+    };
+    let mut tmp = [0; 16];
     for x in 0..4 {
-        let col = idct_pass(coeff[x], coeff[4 + x], coeff[8 + x], coeff[12 + x]);
+        let col = pass([coeff[x], coeff[4 + x], coeff[8 + x], coeff[12 + x]]);
         for y in 0..4 {
-            tmp[4 * y + x] = col[y];
+            tmp[4 * y + x] = col[y] as i16;
         }
     }
     for row in tmp.chunks_exact_mut(4) {
-        let out = idct_pass(row[0], row[1], row[2], row[3]);
-        row.copy_from_slice(&out.map(|v| v.wrapping_add(4) >> 3));
+        let out = pass([row[0], row[1], row[2], row[3]]);
+        row.copy_from_slice(&out.map(|v| ((v + 3) >> 3) as i16));
+    }
+    tmp
+}
+
+/// One pass of the inverse DCT (spec section 14.4).
+fn idct_pass(x: [i16; 4]) -> [i32; 4] {
+    let [x0, x1, x2, x3] = x.map(i32::from);
+    let sin = |x: i32| (x * SINPI8_SQRT2) >> 16;
+    let cos = |x: i32| x + ((x * COSPI8_SQRT2_MINUS_1) >> 16);
+    let (a1, b1) = (x0 + x2, x0 - x2);
+    let c1 = sin(x1) - cos(x3);
+    let d1 = cos(x1) + sin(x3);
+    [a1 + d1, b1 + c1, b1 - c1, a1 - d1]
+}
+
+/// Inverse 4x4 DCT on dequantised coefficients of any size. Each pass stores
+/// its results in 16 bits.
+pub fn idct4x4(coeff: &[i16; 16]) -> [i16; 16] {
+    let mut tmp = [0; 16];
+    for x in 0..4 {
+        let col = idct_pass([coeff[x], coeff[4 + x], coeff[8 + x], coeff[12 + x]]);
+        for y in 0..4 {
+            tmp[4 * y + x] = col[y] as i16;
+        }
+    }
+    for row in tmp.chunks_exact_mut(4) {
+        let out = idct_pass([row[0], row[1], row[2], row[3]]);
+        row.copy_from_slice(&out.map(|v| ((v + 4) >> 3) as i16));
     }
     tmp
 }
@@ -80,12 +82,12 @@ pub fn idct4x4(coeff: &[i32; 16]) -> [i32; 16] {
 /// Adds the inverse DCT of one block, whatever its coefficients are.
 #[cold]
 #[inline(never)]
-pub fn add_wide(coeff: &[i32; 16], dst: &mut [u8], at: usize, stride: usize) {
+pub fn add_wide(coeff: &[i16; 16], dst: &mut [u8], at: usize, stride: usize) {
     let res = idct4x4(coeff);
     for y in 0..4 {
         let row = &mut dst[at + y * stride..][..4];
         for x in 0..4 {
-            row[x] = (row[x] as i32).wrapping_add(res[4 * y + x]).clamp(0, 255) as u8;
+            row[x] = (row[x] as i32 + res[4 * y + x] as i32).clamp(0, 255) as u8;
         }
     }
 }
@@ -170,9 +172,9 @@ pub fn add_block<S: Simd>(
 }
 
 /// The same for two blocks that have nothing but their DC coefficients, which
-/// are dequantised. These can be of any size.
+/// are dequantised.
 #[inline(always)]
-pub fn add_dc_pair<S: Simd>(dc: [i32; 2], dst: &mut [u8], at: usize, stride: usize) {
+pub fn add_dc_pair<S: Simd>(dc: [i16; 2], dst: &mut [u8], at: usize, stride: usize) {
     let [a, b] = dc.map(dc_residual);
     let row = [a, a, a, a, b, b, b, b];
     // SAFETY: 8 words.
@@ -181,13 +183,12 @@ pub fn add_dc_pair<S: Simd>(dc: [i32; 2], dst: &mut [u8], at: usize, stride: usi
 }
 
 #[inline(always)]
-pub fn add_dc_block<S: Simd>(dc: i32, dst: &mut [u8], at: usize, stride: usize) {
+pub fn add_dc_block<S: Simd>(dc: i16, dst: &mut [u8], at: usize, stride: usize) {
     add_rows::<S, 4>([S::splat_word(dc_residual(dc)); 4], dst, at, stride);
 }
 
-/// More than 255 changes nothing.
-fn dc_residual(dc: i32) -> i16 {
-    ((dc + 4) >> 3).clamp(-255, 255) as i16
+fn dc_residual(dc: i16) -> i16 {
+    ((dc as i32 + 4) >> 3) as i16
 }
 
 /// Adds the first `N` words, 4 or 8, of four rows.
@@ -219,7 +220,7 @@ mod tests {
 
     #[test]
     fn zero_is_zero() {
-        let c = [0i32; 16];
+        let c = [0; 16];
         assert_eq!(idct4x4(&c), c);
         assert_eq!(iwht4x4(&c), c);
     }
@@ -227,7 +228,7 @@ mod tests {
     #[test]
     fn idct_dc_only() {
         // DC coefficient 16: (16+4)>>3 = 2 per pixel.
-        let mut c = [0i32; 16];
+        let mut c = [0; 16];
         c[0] = 16;
         assert_eq!(idct4x4(&c), [2; 16]);
     }
@@ -239,16 +240,32 @@ mod tests {
         //   a1=0, b1=0, c1 = (16*35468)>>16 - 0 = 8,
         //   d1 = 16 + ((16*20091)>>16) + 0 = 20
         //   -> [20, 8, -8, -20].
-        assert_eq!(idct_pass(0, 16, 0, 0), [20, 8, -8, -20]);
+        assert_eq!(idct_pass([0, 16, 0, 0]), [20, 8, -8, -20]);
     }
 
     #[test]
     fn wht_dc_only() {
         // DC impulse 8 at (0,0): both passes spread it uniformly;
         // final (8+3)>>3 = 1 everywhere.
-        let mut c = [0i32; 16];
+        let mut c = [0; 16];
         c[0] = 8;
         assert_eq!(iwht4x4(&c), [1; 16]);
+    }
+
+    #[test]
+    fn every_stage_is_stored_in_16_bits() {
+        // 2114 * 157 = 331898 = 5 * 65536 + 4218.
+        assert_eq!(dequantise(2114, 157), 4218);
+        // The first pass gives 40000 - 65536 in all places of the column.
+        let mut c = [0; 16];
+        (c[0], c[8]) = (20000, 20000);
+        assert_eq!(idct4x4(&c)[0], (-25536 + 4) >> 3);
+        (c[0], c[8], c[12]) = (20000, 0, 20000);
+        assert_eq!(iwht4x4(&c)[0], (-25536 + 3) >> 3);
+        // The second pass adds up in more than 16 bits before it shifts.
+        let mut c = [0; 16];
+        (c[0], c[2]) = (20000, 20000);
+        assert_eq!(idct4x4(&c)[0], 5000);
     }
 
     /// Blocks up to the limit of [`fits`], among them ones with all of it in
@@ -281,9 +298,9 @@ mod tests {
             let mut expected = before.clone();
             let mut dc = [0; 2];
             for b in 0..2 {
-                let mut coeff = [0i32; 16];
+                let mut coeff = [0; 16];
                 for i in 0..16 {
-                    coeff[i] = levels[b][i] as i32 * factors[(i > 0) as usize] as i32;
+                    coeff[i] = dequantise(levels[b][i], factors[(i > 0) as usize]);
                 }
                 dc[b] = coeff[0];
                 add_wide(&coeff, &mut expected, 1 + 4 * b, 10);
@@ -300,7 +317,7 @@ mod tests {
 
             let mut expected = before.clone();
             for b in 0..2 {
-                let mut coeff = [0i32; 16];
+                let mut coeff = [0; 16];
                 coeff[0] = dc[b];
                 add_wide(&coeff, &mut expected, 1 + 4 * b, 10);
             }

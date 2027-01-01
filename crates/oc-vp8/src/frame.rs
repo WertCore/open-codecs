@@ -16,7 +16,9 @@ use crate::shared::{mb_size, FrameWriter, Reference, Row, SegmentMap, SharedFram
 use crate::simd::{Arrays, Native, Simd};
 use crate::tables::B_PRED;
 use crate::tokens::{Context, Levels, U, V, Y2};
-use crate::transform::{add_block, add_dc_block, add_dc_pair, add_pair, add_wide, fits, iwht4x4};
+use crate::transform::{
+    add_block, add_dc_block, add_dc_pair, add_pair, add_wide, dequantise, fits, iwht4x4,
+};
 
 /// Everything a thread needs to decode a frame.
 pub struct FrameJob {
@@ -258,7 +260,7 @@ impl FilterLimits {
 /// Dequantisation factors of a segment (section 14.1), DC first.
 struct Factors {
     y: [i16; 2],
-    y2: [i32; 2],
+    y2: [i16; 2],
     uv: [i16; 8],
 }
 
@@ -269,7 +271,7 @@ impl Factors {
         uv[0] = f.uv_dc as i16;
         Factors {
             y: [f.y1_dc as i16, f.y1_ac as i16],
-            y2: [f.y2_dc, f.y2_ac],
+            y2: [f.y2_dc as i16, f.y2_ac as i16],
             uv,
         }
     }
@@ -325,7 +327,7 @@ impl Macroblocks<'_> {
     /// The dequantised DC coefficients of the luma blocks, which may come from
     /// Y2 (section 14.2).
     #[inline(always)]
-    fn luma_dc(&self, header: &Header) -> [i32; 16] {
+    fn luma_dc(&self, header: &Header) -> [i16; 16] {
         let l = &self.levels;
         let mut dc = [0; 16];
         if header.kind.has_y2() {
@@ -333,16 +335,17 @@ impl Macroblocks<'_> {
                 let f = self.quant[header.segment as usize & 3].y2;
                 let levels = &l.levels[Y2];
                 if l.ac >> Y2 & 1 == 0 {
-                    return [(levels[0] as i32 * f[0] + 3) >> 3; 16];
+                    let only = dequantise(levels[0], f[0]) as i32;
+                    return [((only + 3) >> 3) as i16; 16];
                 }
-                let mut coeff = levels.map(|level| level as i32 * f[1]);
-                coeff[0] = levels[0] as i32 * f[0];
+                let mut coeff = levels.map(|level| dequantise(level, f[1]));
+                coeff[0] = dequantise(levels[0], f[0]);
                 dc = iwht4x4(&coeff);
             }
         } else if l.coded & 0xffff != 0 {
-            let factor = self.quant[header.segment as usize & 3].y[0] as i32;
+            let factor = self.quant[header.segment as usize & 3].y[0];
             for i in 0..16 {
-                dc[i] = l.levels[i][0] as i32 * factor;
+                dc[i] = dequantise(l.levels[i][0], factor);
             }
         }
         dc
@@ -350,8 +353,8 @@ impl Macroblocks<'_> {
 
     /// Whether all luma blocks fit the fast transform.
     #[inline(always)]
-    fn luma_fits(&self, factor: i16, dc: &[i32; 16]) -> bool {
-        let largest = dc.iter().fold(0, |most, dc| most.max(dc.unsigned_abs()));
+    fn luma_fits(&self, factor: i16, dc: &[i16; 16]) -> bool {
+        let largest = dc.iter().fold(0, |most, dc| most.max(dc.unsigned_abs() as u32));
         fits(self.levels.sum[0], factor, largest)
     }
 
@@ -363,7 +366,7 @@ impl Macroblocks<'_> {
         at: usize,
         stride: usize,
         header: &Header,
-        dc: &[i32; 16],
+        dc: &[i16; 16],
     ) {
         let l = &mut *self.levels;
         if l.coded & (0xffff | 1 << Y2) == 0 {
@@ -380,8 +383,8 @@ impl Macroblocks<'_> {
         for i in (0..16).step_by(2) {
             let at = at + i / 4 * 4 * stride + i % 4 * 4;
             if ac >> i & 3 != 0 {
-                l.levels[i][0] = dc[i] as i16;
-                l.levels[i + 1][0] = dc[i + 1] as i16;
+                l.levels[i][0] = dc[i];
+                l.levels[i + 1][0] = dc[i + 1];
                 // Blocks are cleared if they are coded.
                 l.coded |= 3 << i;
                 let pair = [&l.levels[i], &l.levels[i + 1]];
@@ -400,7 +403,7 @@ impl Macroblocks<'_> {
         at: usize,
         stride: usize,
         factor: i16,
-        dc: &[i32; 16],
+        dc: &[i16; 16],
     ) {
         for i in 0..16 {
             let at = at + i / 4 * 4 * stride + i % 4 * 4;
@@ -408,9 +411,9 @@ impl Macroblocks<'_> {
         }
     }
 
-    fn wide(&self, block: usize, factor: i16, dc: i32) -> [i32; 16] {
+    fn wide(&self, block: usize, factor: i16, dc: i16) -> [i16; 16] {
         let levels = &self.levels.levels[block];
-        let mut coeff = levels.map(|level| level as i32 * factor as i32);
+        let mut coeff = levels.map(|level| dequantise(level, factor));
         coeff[0] = dc;
         coeff
     }
@@ -432,7 +435,7 @@ impl Macroblocks<'_> {
         let fits = fits(l.sum[1], f[0].max(f[1]), 0);
         for i in [first, first + 2] {
             let at = at + (i - first) / 2 * 4 * stride;
-            let dc = [0, 1].map(|k| l.levels[i + k][0] as i32 * f[0] as i32);
+            let dc = [0, 1].map(|k| dequantise(l.levels[i + k][0], f[0]));
             if l.ac >> i & 3 != 0 {
                 if fits {
                     add_pair::<S>([&l.levels[i], &l.levels[i + 1]], f, dst, at, stride);
@@ -460,7 +463,7 @@ impl Macroblocks<'_> {
         has_left: bool,
         header: &Header,
         modes: &Modes,
-        dc: &[i32; 16],
+        dc: &[i16; 16],
     ) {
         let factor = self.quant[header.segment as usize & 3].y[1];
         let fits = self.luma_fits(factor, dc);
@@ -495,10 +498,10 @@ impl Macroblocks<'_> {
             predict_subblock(modes.b_modes[i], &edge, &mut dst[at..], stride);
             if l.ac >> i & 1 != 0 {
                 if fits {
-                    l.levels[i][0] = dc[i] as i16;
+                    l.levels[i][0] = dc[i];
                     add_block::<S>(&l.levels[i], &factors, dst, at, stride);
                 } else {
-                    let mut coeff = l.levels[i].map(|level| level as i32 * factor as i32);
+                    let mut coeff = l.levels[i].map(|level| dequantise(level, factor));
                     coeff[0] = dc[i];
                     add_wide(&coeff, dst, at, stride);
                 }
