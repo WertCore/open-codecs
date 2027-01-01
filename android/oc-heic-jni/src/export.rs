@@ -1497,6 +1497,27 @@ mod tests {
     }
 
     #[test]
+    fn the_volume_of_lossless_sound_can_change() {
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sound/alac.mp4");
+        let mut player = Player::open(source).unwrap();
+        let channels = player.info().audio.as_ref().unwrap().channels as usize;
+        let chunks = std::iter::from_fn(|| player.next_audio(4096).unwrap());
+        let played: Vec<f32> = chunks.flat_map(|chunk| chunk.samples).collect();
+        assert_eq!(sound::can_code(source), Some(true));
+        let mut coder = Coder::new(source, 0, 3_000_000_000, 0.5).unwrap();
+        let out = std::env::temp_dir().join(format!("oc-alac-{}.mp4", std::process::id()));
+        let mut writer = Mp4Writer::new(File::create(&out).unwrap(), vec![coder.info().unwrap()]).unwrap();
+        coder.until(i64::MAX, &mut writer).unwrap();
+        writer.finish().unwrap();
+        let (made, _, start) = all_sound(out.to_str().unwrap());
+        let size = played.len() / channels * 9 / 10 * channels;
+        let expected: Vec<f32> = played[..size].iter().map(|v| v * 0.5).collect();
+        let quality = off(&expected, &made[start as usize * channels..][..size]);
+        assert!(quality > 25.0, "{quality}");
+        std::fs::remove_file(out).unwrap();
+    }
+
+    #[test]
     fn the_volume_of_a_sound_that_is_not_decoded_cannot_change() {
         let mut file = std::fs::read(GOPS).unwrap();
         let at = file.windows(4).position(|w| w == b"smhd").unwrap();
