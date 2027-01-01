@@ -17,6 +17,9 @@ pub struct Format {
 /// What the header says of the length where it cannot be corrected at the end.
 const ENDLESS: u64 = 0xFFFF_0000;
 
+/// The most files for one input. A small one can change its format very often.
+const MOST_PARTS: u32 = 100;
+
 /// The name of the `number`th file of what does not fit into one: `a.part2.wav`.
 pub fn part_path(path: &Path, number: u32) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_os_string();
@@ -173,6 +176,17 @@ impl Writer {
         if self.part == 1 {
             return File::create(&self.path);
         }
+        if self.part > MOST_PARTS {
+            let last = part_path(&self.first, MOST_PARTS);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "the format changes too often for more than {MOST_PARTS} files; \
+                     those up to {} have the sound before that",
+                    last.display()
+                ),
+            ));
+        }
         let created = File::options().write(true).create_new(true).open(&self.path);
         created.map_err(|error| match error.kind() {
             io::ErrorKind::AlreadyExists => {
@@ -205,9 +219,9 @@ impl Writer {
         Ok(())
     }
 
-    /// How many files there are.
+    /// How many files there are. One counts from its first samples on.
     pub fn parts(&self) -> u32 {
-        self.part
+        self.part - (self.part > 1 && self.file.is_none()) as u32
     }
 
     /// Corrects the header, and makes a file if there were no samples.
@@ -271,6 +285,7 @@ mod tests {
         writer.integers(&[7]).unwrap();
         // One without samples is no file.
         writer.next_part(format(2, 24)).unwrap();
+        assert_eq!(writer.parts(), 2);
         writer.finish().unwrap();
         assert_eq!(writer.parts(), 2);
         let second = part_path(&path, 2);
@@ -281,6 +296,25 @@ mod tests {
             assert_eq!((index.channels, index.data.1), (channels, length));
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn there_are_not_any_number_of_files() {
+        let path = path("many");
+        let mut writer = Writer::new(&path, format(1, 16), false);
+        for part in 1..=MOST_PARTS {
+            writer.integers(&[1, 2]).unwrap();
+            writer.next_part(format(1 + (part % 2) as u16, 16)).unwrap();
+        }
+        let error = writer.integers(&[1, 2]).unwrap_err();
+        assert!(error.contains("more than 100 files"), "{error}");
+        assert!(error.contains(".part100.wav have"), "{error}");
+        assert_eq!(writer.parts(), MOST_PARTS);
+        std::fs::remove_file(&path).unwrap();
+        for part in 2..=MOST_PARTS {
+            std::fs::remove_file(part_path(&path, part)).unwrap();
+        }
+        assert!(!part_path(&path, MOST_PARTS + 1).exists());
     }
 
     #[test]
