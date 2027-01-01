@@ -1190,9 +1190,47 @@ fn probe_ac3(path: &str, found: oc_cli::sound::Ac3File) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What `ocaudio` still plays of a file that is cut off or has lost packets.
+fn probe_damaged_ts(path: &str, error: oc_ts::Error) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    let tracks = oc_ts::find_tracks(&mut file)?;
+    let is_read = |codec| matches!(codec, oc_ts::Codec::Ac3 | oc_ts::Codec::Eac3 | oc_ts::Codec::Dts);
+    if !tracks.iter().any(|track| is_read(track.codec)) {
+        let kind = std::io::ErrorKind::InvalidData;
+        return Err(std::io::Error::new(kind, error.to_string()));
+    }
+    println!("=== FILE ===");
+    field("path", path);
+    field("format", "MPEG-2 transport stream");
+    field("damaged", &error.to_string());
+    println!();
+    for (i, track) in tracks.iter().enumerate() {
+        println!("=== TRACK {i} ===");
+        field("pid", &format!("0x{:04x}", track.pid));
+        field("codec", track.codec.name());
+        if is_read(track.codec) {
+            let stream = oc_ts::ElementaryStream::new(File::open(path)?, track.pid);
+            let mut start = Vec::new();
+            if let Ok(stream) = stream {
+                stream.take(256 << 10).read_to_end(&mut start)?;
+            }
+            if track.codec == oc_ts::Codec::Dts {
+                let units = oc_dts::stream::Units::new(&start);
+                dts_fields(oc_cli::dts::describe(units, oc_dts::Options::default()));
+            } else {
+                ac3_fields(&describe_ac3(std::iter::once(&start[..])));
+            }
+        }
+        println!();
+    }
+    Ok(())
+}
+
 fn probe_ts(path: &str) -> std::io::Result<()> {
-    let movie = oc_ts::OwnedMovie::open_file(path)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let movie = match oc_ts::OwnedMovie::open_file(path) {
+        Ok(movie) => movie,
+        Err(error) => return probe_damaged_ts(path, error),
+    };
     println!("=== FILE ===");
     field("path", path);
     if let Ok(meta) = std::fs::metadata(path) {
