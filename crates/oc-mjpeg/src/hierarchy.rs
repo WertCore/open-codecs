@@ -6,13 +6,13 @@ use crate::error::{Error, Result};
 use crate::marker::FrameHeader;
 use crate::scan::{Layout, Plane};
 
-/// The frames of an image can have this many samples together, times those of
-/// the image, or [`FREE_WORK`] if that is more. A frame with arithmetic coding
-/// can be a few bytes for any number of samples. Frames that double in size up
-/// to the image have less than two times its samples, which leaves two more to
-/// refine it.
+/// The most samples of all components together. A frame with arithmetic coding
+/// can be a few bytes for any number of them, and there can be many.
+const MOST_SAMPLES: u64 = 1 << 26;
+/// The frames can have this many times the samples of the image, or
+/// [`MOST_SAMPLES`] if that is more. Those that double in size up to the image
+/// have less than two times as many, which leaves two more to refine it.
 const MOST_FRAMES: u64 = 4;
-const FREE_WORK: u64 = 1 << 26;
 
 /// The image as far as it is decoded.
 pub(crate) struct Hierarchy {
@@ -24,8 +24,9 @@ pub(crate) struct Hierarchy {
     /// segment came before it, and whether this one has.
     expand: Option<(bool, bool)>,
     expanded: (bool, bool),
-    /// Samples that the frames can still have.
-    work: Option<u64>,
+    /// Samples that the frames had.
+    work: u64,
+    charged: bool,
 }
 
 struct Reference {
@@ -37,7 +38,7 @@ struct Reference {
 impl Hierarchy {
     pub fn new(header: FrameHeader) -> Hierarchy {
         let references = header.components.iter().map(|_| None).collect();
-        Hierarchy { header, references, expand: None, expanded: (false, false), work: None }
+        Hierarchy { header, references, expand: None, expanded: (false, false), work: 0, charged: false }
     }
 
     /// The EXP segment (B.3.3).
@@ -65,20 +66,35 @@ impl Hierarchy {
             return Err(Error::Malformed("hierarchical expansion before a frame that is none of differences"));
         }
         self.expanded = self.expand.take().unwrap_or_default();
-        let whole = &self.header;
+        self.charged = frame.height != 0;
+        if self.charged {
+            self.charge(frame)?;
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, frame: &FrameHeader) -> Result<()> {
         let size = |header: &FrameHeader| {
-            // One with a height still to come is taken for the largest.
-            let height = if header.height == 0 { 0xFFFF } else { header.height };
-            u64::from(header.width) * u64::from(height) * header.components.len() as u64
+            u64::from(header.width) * u64::from(header.height) * header.components.len() as u64
         };
-        let work = self.work.unwrap_or_else(|| FREE_WORK.max(MOST_FRAMES * size(whole)));
-        let left = work.checked_sub(size(frame));
-        self.work = Some(left.ok_or(Error::Unsupported("hierarchical frames with more than four times the samples of a large image"))?);
+        let image = size(&self.header).max(size(frame));
+        if image > MOST_SAMPLES {
+            return Err(Error::Unsupported("hierarchical images over 2^26 samples in all components"));
+        }
+        self.work += size(frame);
+        if self.work > MOST_SAMPLES.max(MOST_FRAMES * image) {
+            return Err(Error::Unsupported("hierarchical frames with over four times the samples of the image"));
+        }
         Ok(())
     }
 
     /// J.2.1: adds the samples of a frame.
     pub fn add(&mut self, frame: &FrameHeader, planes: Vec<Plane>) -> Result<()> {
+        // The number of lines can come after the first scan.
+        if !self.charged {
+            self.charge(frame)?;
+            self.charged = true;
+        }
         let signed = frame.precision < 16;
         let (across, down) = self.expanded;
         for (component, plane) in frame.components.iter().zip(planes) {
@@ -381,7 +397,7 @@ mod tests {
         assert_eq!(decode(&large), Err(Error::Malformed("hierarchical differences without a reference")));
         assert_eq!(
             probe(&large),
-            Err(Error::Unsupported("hierarchical frames with more than four times the samples of a large image"))
+            Err(Error::Unsupported("hierarchical frames with over four times the samples of the image"))
         );
     }
 
