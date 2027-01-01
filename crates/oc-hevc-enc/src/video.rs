@@ -174,6 +174,9 @@ pub(crate) struct Buffers<T> {
     source: [Plane<T>; 3],
     current: [Plane<T>; 3],
     reference: [Plane<T>; 3],
+    /// Luma of the source and of the reference in bytes, if samples have more
+    /// bits: the search for motion is faster in them.
+    bytes: Option<[Plane<u8>; 2]>,
     /// One for each thread.
     spaces: Vec<Mutex<Space<T>>>,
 }
@@ -183,6 +186,7 @@ struct Space<T> {
     scratch: Scratch,
     /// A prediction that is tried out.
     block: [T; 1024],
+    bytes: [u8; 1024],
     residual: [i16; 1024],
     /// The quantised coefficients of each component, in raster order. Those of a
     /// component without any have no meaning.
@@ -197,6 +201,7 @@ impl<T: Pixel> Buffers<T> {
         let space = || Space {
             scratch: Scratch::default(),
             block: [T::default(); 1024],
+            bytes: [0; 1024],
             residual: [0; 1024],
             levels: [[0; 1024]; 3],
             scaled: [0; 1024],
@@ -205,6 +210,7 @@ impl<T: Pixel> Buffers<T> {
             source: planes(),
             current: planes(),
             reference: planes(),
+            bytes: (std::mem::size_of::<T>() > 1).then(|| [(); 2].map(|_| Plane::new(width, height))),
             spaces: (0..threads).map(|_| Mutex::new(space())).collect(),
         }
     }
@@ -636,8 +642,11 @@ pub(crate) fn write_slice(kind: u8, mut w: BitWriter, rows: &[Vec<u8>]) -> Vec<u
 
 /// Codes all rows and filters the result. Returns the data of each row.
 fn code_picture<T: Pixel>(planes: &mut Buffers<T>, picture: &Picture) -> Vec<Vec<u8>> {
-    let Buffers { source, current, reference, spaces } = planes;
-    let shared = Shared { picture, source, reference };
+    let Buffers { source, current, reference, bytes, spaces } = planes;
+    if let (Some([to, _]), false) = (&mut *bytes, picture.keyframe) {
+        to_bytes(&source[0], to, picture.depth, spaces.len());
+    }
+    let shared = Shared { picture, source, reference, bytes: bytes.as_ref() };
     let ctb = picture.layout.ctb;
     let rows = picture.height.div_ceil(ctb);
     // The part of the picture that each row writes to.
@@ -677,7 +686,24 @@ fn code_picture<T: Pixel>(planes: &mut Buffers<T>, picture: &Picture) -> Vec<Vec
         plane.extend();
     }
     std::mem::swap(current, reference);
+    if let Some([_, to]) = bytes {
+        to_bytes(&reference[0], to, picture.depth, spaces.len());
+    }
     results.into_iter().map(|data| data.into_inner().unwrap()).collect()
+}
+
+/// The upper eight bits of all samples, rounded.
+fn to_bytes<T: Pixel>(from: &Plane<T>, to: &mut Plane<u8>, depth: u32, threads: usize) {
+    let (shift, part) = (depth - 8, from.data.len().div_ceil(threads));
+    std::thread::scope(|scope| {
+        for (to, from) in to.data.chunks_mut(part).zip(from.data.chunks(part)) {
+            scope.spawn(move || {
+                for (to, v) in to.iter_mut().zip(from) {
+                    *to = ((v.wide() + (1 << shift >> 1)) >> shift).min(255) as u8;
+                }
+            });
+        }
+    });
 }
 
 pub(crate) fn split_rows<T: Pixel>(plane: &mut Plane<T>, height: usize) -> impl Iterator<Item = &mut [T]> {
@@ -724,6 +750,7 @@ struct Shared<'a, T> {
     picture: &'a Picture<'a>,
     source: &'a [Plane<T>; 3],
     reference: &'a [Plane<T>; 3],
+    bytes: Option<&'a [Plane<u8>; 2]>,
 }
 
 impl<'a, T> std::ops::Deref for Shared<'a, T> {
@@ -958,10 +985,11 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
     /// The difference to a place of the reference picture, or a larger number than
     /// `limit`.
     fn whole_sad<const N: usize>(&self, x: usize, y: usize, mv: Mv, limit: u32) -> u32 {
-        let (source, reference) = (&self.s.source[0], &self.s.reference[0]);
-        let from = source.at(x as isize, y as isize);
-        let to = reference.at(x as isize + (mv[0] >> 2) as isize, y as isize + (mv[1] >> 2) as isize);
-        sad::<T, N>(&source.data[from..], source.stride, &reference.data[to..], reference.stride, limit)
+        if let Some([source, reference]) = self.s.bytes {
+            let unit = self.s.unit();
+            return whole_sad::<u8, N>(source, reference, x, y, mv, limit / unit).saturating_mul(unit);
+        }
+        whole_sad::<T, N>(&self.s.source[0], &self.s.reference[0], x, y, mv, limit)
     }
 
     /// Follows the difference downhill, in whole samples.
@@ -1071,6 +1099,12 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
     fn exact_sad<const N: usize>(&mut self, x: usize, y: usize, mv: Mv) -> f32 {
         if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
             return self.whole_sad::<N>(x, y, mv, u32::MAX) as f32;
+        }
+        if let Some([source, reference]) = self.s.bytes {
+            let Space { scratch, bytes, .. } = &mut *self.space;
+            predict(reference, false, 8, x, y, N, mv, scratch, bytes, N);
+            let from = &source.data[source.at(x as isize, y as isize)..];
+            return (sad::<u8, N>(from, source.stride, bytes, N, u32::MAX) * self.s.unit()) as f32;
         }
         let source = &self.s.source[0];
         let Space { scratch, block, .. } = &mut *self.space;
@@ -1652,6 +1686,12 @@ fn mvd_bits(delta: i16) -> u32 {
         1 => 3,
         size => 2 * (15 - size.leading_zeros()) + 4,
     }
+}
+
+fn whole_sad<T: Pixel, const N: usize>(source: &Plane<T>, reference: &Plane<T>, x: usize, y: usize, mv: Mv, limit: u32) -> u32 {
+    let from = source.at(x as isize, y as isize);
+    let to = reference.at(x as isize + (mv[0] >> 2) as isize, y as isize + (mv[1] >> 2) as isize);
+    sad::<T, N>(&source.data[from..], source.stride, &reference.data[to..], reference.stride, limit)
 }
 
 fn texture_of<T: Pixel>(plane: &Plane<T>, x: usize, y: usize) -> u32 {
