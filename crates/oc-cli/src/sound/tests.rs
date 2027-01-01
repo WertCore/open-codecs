@@ -384,21 +384,40 @@ fn samples_of_caf_files_in_the_order_of_wave_files() {
         .contains("CAF audio format ima4"));
 }
 
-#[test]
-fn adts_frames_behind_junk_and_tags() {
-    // A frame of silence: one channel without any band, and the end.
+/// A frame of silence, of one channel without any band, at the rate with this number.
+fn adts_frame(rate: u8) -> Vec<u8> {
     let payload = [0u8, 0, 0, 7];
     let length = payload.len() + 7;
     let header = [
         0xFF,
         0xF1,
-        0x50,
+        0x40 | rate << 2,
         0x40,
         (length >> 3) as u8,
         (length << 5) as u8 | 0x1F,
         0xFC,
     ];
-    let frame = [&header[..], &payload].concat();
+    [&header[..], &payload].concat()
+}
+
+/// Recordings go on in another file, if it is not just a few frames.
+#[test]
+fn aac_can_change_its_sample_rate() {
+    let (cd, dvd) = (adts_frame(4), adts_frame(3));
+    let file = [cd.repeat(20), dvd.repeat(7), cd.repeat(2), dvd.repeat(10)].concat();
+    let (played, parts) = convert_parts("adts_rates", &[&file[..], &cd.repeat(3)].concat());
+    let played = played.unwrap();
+    assert_eq!((played.frames, played.parts), (42 * 1024, 2));
+    assert_eq!(played.damaged, 7 + 3);
+    let size = |part: &[u8]| (part.len() - 44) / 2 / 1024;
+    assert_eq!((size(&parts[0]), size(&parts[1])), (29, 13));
+    assert_eq!(parts[0][24..28], 44100u32.to_le_bytes());
+    assert_eq!(parts[1][24..28], 48000u32.to_le_bytes());
+}
+
+#[test]
+fn adts_frames_behind_junk_and_tags() {
+    let frame = adts_frame(4);
     let plays = |file: &[u8]| {
         let played = convert("adts", file, false).0.unwrap();
         assert_eq!((played.frames, played.damaged), (1024 * played.good, 0));

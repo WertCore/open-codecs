@@ -1,6 +1,7 @@
 //! What `ocaudio` does with sound: finds the track of a file, decodes it packet
 //! by packet and writes a WAVE file, all without having either in memory.
 
+mod changes;
 pub(crate) mod flac;
 mod joined;
 mod mpeg;
@@ -9,7 +10,6 @@ mod output;
 mod packets;
 mod pages;
 mod program;
-mod surround;
 mod track;
 mod vorbis;
 

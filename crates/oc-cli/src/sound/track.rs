@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use oc_dts::stream;
 
+use super::changes;
 use super::flac::{self, Flac};
 use super::joined::Joined;
 use super::mpeg::{self, Mpeg};
@@ -12,7 +13,6 @@ use super::output::Writer;
 use super::packets::{Form, Packets, Place, Source};
 use super::pages;
 use super::program::{find_sound, is_program_stream, Sound};
-use super::surround;
 use super::vorbis::{self, Vorbis};
 use super::{play, Played, Span, TOO_LARGE};
 use crate::ac3::{self, is_matroska_ac3, Ac3};
@@ -105,7 +105,7 @@ const WAVE_LEAD: usize = 1 << 14;
 const LEAD: usize = 4096;
 
 /// Samples per channel of an AAC frame.
-const AAC_FRAME: u32 = 1024;
+pub const AAC_FRAME: u32 = 1024;
 
 /// Finds the first audio track of a file. `None` if the file is not of a kind that is
 /// known here.
@@ -327,55 +327,13 @@ impl Track {
                     writer.integers(s)
                 })
             }
-            Codec::Aac(config) => {
-                let new = |config| oc_aac::Decoder::new(config).map_err(|error| error.to_string());
-                let mut decoder = new(*config)?;
-                let decode = |packet: &[u8], out: &mut Vec<f32>| {
-                    // ADTS frames still have their header.
-                    let header = oc_aac::parse_adts(packet).ok();
-                    let header = header.filter(|header| header.frame_length == packet.len());
-                    let payload = &packet[header.map_or(0, |header| header.header_len)..];
-                    let result = decoder.decode_frame(payload, out);
-                    result
-                        .map(|()| packet.len())
-                        .map_err(|error| error.to_string())
-                };
-                play(
-                    packets,
-                    &mut span,
-                    channels,
-                    AAC_FRAME,
-                    decode,
-                    |silent, s| {
-                        writer.silence(silent, s.len())?;
-                        writer.floats(s)
-                    },
-                )
-            }
+            Codec::Aac(config) => changes::play_aac(*config, packets, &mut span, writer),
             Codec::Vorbis(vorbis) => vorbis.play(packets, &mut span, writer),
             Codec::Opus(opus) => opus.play(packets, &mut span, writer),
             Codec::Flac(flac) => flac.decode_into(packets, &mut span, writer),
             Codec::Mpeg(mpeg) => mpeg.play(packets, &mut span, writer),
-            Codec::Ac3(ac3) => surround::play(ac3, packets, &mut span, writer),
-            Codec::Dts(dts) => {
-                dts.start();
-                let length = dts.info.unit as u32;
-                let mut played = if dts.bits().is_some() {
-                    let decode = |packet: &[u8], out: &mut Vec<i32>| dts.decode(packet, out);
-                    play(packets, &mut span, channels, length, decode, |silent, s| {
-                        writer.silence(silent, s.len())?;
-                        writer.integers(s)
-                    })?
-                } else {
-                    let decode = |packet: &[u8], out: &mut Vec<f32>| dts.decode(packet, out);
-                    play(packets, &mut span, channels, length, decode, |silent, s| {
-                        writer.silence(silent, s.len())?;
-                        writer.floats(s)
-                    })?
-                };
-                played.left_out |= dts.is_damaged();
-                Ok(played)
-            }
+            Codec::Ac3(ac3) => changes::play_ac3(ac3, packets, &mut span, writer),
+            Codec::Dts(dts) => changes::play_dts(dts, packets, &mut span, writer),
             Codec::Integers {
                 bits,
                 little,

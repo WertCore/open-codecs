@@ -24,6 +24,9 @@ pub struct Info {
     pub contents: Contents,
 }
 
+/// What a file has one of: sample rate, channels, speakers and bits.
+pub type Key = (u32, usize, u32, u32);
+
 /// `A_DTS`, `A_DTS/EXPRESS` and `A_DTS/LOSSLESS`.
 pub fn is_matroska_dts(codec_id: &str) -> bool {
     codec_id == "A_DTS" || codec_id.starts_with("A_DTS/")
@@ -78,7 +81,7 @@ impl Describer {
                 return;
             }
         };
-        let same = |(other, _): &&mut (Info, usize)| other.same_format(&info);
+        let same = |(other, _): &&mut (Info, usize)| other.format() == info.format();
         if let Some((other, count)) = self.found.iter_mut().find(same) {
             *count += 1;
             // A frame of silence can do without the core.
@@ -160,16 +163,13 @@ impl Info {
         }
     }
 
-    fn same_format(&self, other: &Info) -> bool {
-        let key = |info: &Info| {
-            (
-                info.sample_rate,
-                info.channels,
-                info.channel_mask,
-                info.bits,
-            )
-        };
-        key(self) == key(other)
+    fn format(&self) -> Key {
+        (
+            self.sample_rate,
+            self.channels,
+            self.channel_mask,
+            self.bits,
+        )
     }
 }
 
@@ -260,7 +260,9 @@ impl Pcm for i32 {
 
 /// The decoder of a track, and what it has seen of it.
 pub struct Dts {
+    /// What the track starts with, and what it has now.
     pub info: Info,
+    current: Info,
     options: Options,
     decoder: Decoder,
     /// Units before the first one in the format of the track.
@@ -282,6 +284,7 @@ impl Dts {
 
     pub fn new(info: Info, options: Options) -> Dts {
         Dts {
+            current: info.clone(),
             info,
             options,
             decoder: Decoder::with_options(options),
@@ -298,10 +301,23 @@ impl Dts {
         *self = Dts::new(self.info.clone(), self.options);
     }
 
+    /// Goes on with the format of these units.
+    pub fn follow(&mut self, units: &[Vec<u8>]) {
+        if let Some(info) = describe(units.iter().map(Vec::as_slice), self.options) {
+            self.current = info;
+        }
+        self.decoder = Decoder::with_options(self.options);
+        (self.begun, self.early) = (false, 0);
+    }
+
+    pub fn current(&self) -> &Info {
+        &self.current
+    }
+
     /// The bits of the source if the output keeps them: the lossy formats have
     /// floats, which are written with 16.
     pub fn bits(&self) -> Option<u32> {
-        (self.info.profile == Profile::MasterAudio).then_some(self.info.bits)
+        (self.info.profile == Profile::MasterAudio).then_some(self.current.bits)
     }
 
     pub fn name(&self) -> String {
@@ -346,26 +362,32 @@ impl Dts {
         notes
     }
 
-    /// Decodes an access unit. One in another format than the track is silence of
-    /// its length, before the first that fits, and later an error.
-    pub fn decode<T: Pcm>(&mut self, unit: &[u8], out: &mut Vec<T>) -> Result<usize, String> {
+    /// Decodes an access unit. One in another format than the track is silence of its
+    /// length, before the first that fits. Later its format is returned.
+    pub fn decode<T: Pcm>(
+        &mut self,
+        unit: &[u8],
+        out: &mut Vec<T>,
+    ) -> Result<Option<Key>, String> {
         let frame = self
             .decoder
             .decode_frame(unit)
             .map_err(|error| error.to_string())?;
         let info = Info::from(&frame);
-        if self.info.same_format(&info) {
+        if self.current.format() == info.format() {
             self.begun = true;
             T::append(&frame.samples, frame.bits, out);
         } else if !self.begun && frame.dropped.is_none() && self.early < Dts::MOST_EARLY {
             self.early += 1;
             let rate = u64::from(frame.sample_rate.max(1));
-            let frames = frame.len() as u64 * u64::from(self.info.sample_rate) / rate;
+            let frames = frame.len() as u64 * u64::from(self.current.sample_rate) / rate;
             let frames = frames.min(Dts::LONGEST.into()) as usize;
-            out.resize(frames * self.info.channels, T::default());
+            out.resize(out.len() + frames * self.current.channels, T::default());
         } else {
-            let reason = frame.dropped.map(|error| error.to_string());
-            return Err(reason.unwrap_or_else(|| format!("the stream changes to {info}")));
+            return match frame.dropped {
+                Some(error) => Err(error.to_string()),
+                None => Ok(Some(info.format())),
+            };
         }
         self.info.lossless &= info.lossless;
         if let Some(error) = frame.dropped {
@@ -373,6 +395,6 @@ impl Dts {
             self.damaged |= matches!(error, Error::Malformed(_));
             self.reason.get_or_insert(error);
         }
-        Ok(unit.len())
+        Ok(None)
     }
 }

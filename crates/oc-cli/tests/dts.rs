@@ -326,6 +326,26 @@ fn units_before_the_first_frame_are_silence_without_being_damaged() {
 }
 
 #[test]
+fn another_format_goes_on_in_another_file() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("formats.wav");
+    let second = sound::part_path(&path, 2);
+    let _ = std::fs::remove_file(&second);
+    let lossless = lossless_units(12);
+    let units = [&lossless[..], &lossless, &core_units(9)].concat();
+    let mut track = open(&matroska(&units)).unwrap().unwrap();
+    let played = track.write(&path, false).unwrap();
+    assert!(played.is_whole());
+    assert_eq!((played.parts, played.frames), (2, 10 * 1024 + 9 * 512));
+    let first = std::fs::read(&path).unwrap();
+    let frames = (0..FRAMES).chain(0..FRAMES);
+    assert!(samples(&first) == expected(frames.map(Some)));
+    let index = oc_wav::Index::open(&mut std::fs::File::open(&second).unwrap()).unwrap();
+    assert_eq!((index.channels, index.data.1), (3, 9 * 512 * 3 * 3));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&second).unwrap();
+}
+
+#[test]
 fn files_without_a_good_unit_leave_an_older_one_alone() {
     let units: Vec<_> = lossless_units(12)
         .into_iter()

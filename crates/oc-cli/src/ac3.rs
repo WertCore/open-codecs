@@ -10,6 +10,16 @@ pub struct Info {
     pub speakers: Vec<Speaker>,
 }
 
+impl Info {
+    fn new(unit: Description, options: Options) -> Info {
+        let speakers = match options.downmix {
+            Downmix::Off => unit.speakers.clone(),
+            _ => vec![Speaker::Left, Speaker::Right],
+        };
+        Info { unit, speakers }
+    }
+}
+
 /// `A_AC3`, its variants for lower sample rates, and `A_EAC3`.
 pub fn is_matroska_ac3(codec_id: &str) -> bool {
     codec_id == "A_EAC3" || codec_id == "A_AC3" || codec_id.starts_with("A_AC3/")
@@ -115,7 +125,9 @@ pub fn name(unit: &Description) -> &'static str {
 
 /// The decoder of a track, and what it has seen of it.
 pub struct Ac3 {
+    /// What the track starts with, and what it has now.
     pub info: Info,
+    current: Info,
     options: Options,
     decoder: Decoder,
     /// Units with other channels than the track, which were mixed for its speakers.
@@ -134,12 +146,10 @@ impl Ac3 {
     }
 
     pub fn new(unit: Description, options: Options) -> Ac3 {
-        let speakers = match options.downmix {
-            Downmix::Off => unit.speakers.clone(),
-            _ => vec![Speaker::Left, Speaker::Right],
-        };
+        let info = Info::new(unit, options);
         let mut ac3 = Ac3 {
-            info: Info { unit, speakers },
+            current: info.clone(),
+            info,
             options,
             decoder: Decoder::new(options),
             mixed: 0,
@@ -150,13 +160,27 @@ impl Ac3 {
 
     /// Forgets what came before.
     pub fn start(&mut self) {
-        self.decoder = Decoder::new(self.options);
-        self.decoder.set_speakers(&self.info.speakers);
+        self.follow(self.info.clone());
         self.mixed = 0;
     }
 
+    fn follow(&mut self, info: Info) {
+        self.decoder = Decoder::new(self.options);
+        self.decoder.set_speakers(&info.speakers);
+        self.current = info;
+    }
+
+    /// What the track has now.
+    pub fn speakers(&self) -> &[Speaker] {
+        &self.current.speakers
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.current.unit.header.sample_rate
+    }
+
     pub fn mask(&self) -> u32 {
-        channel_mask(&self.info.speakers)
+        channel_mask(&self.current.speakers)
     }
 
     /// What a listener should know about the output.
@@ -184,10 +208,6 @@ impl Ac3 {
         notes
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        self.info.unit.header.sample_rate
-    }
-
     /// Decodes an access unit, or several. At another sample rate the track goes on with
     /// what the unit has.
     pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
@@ -197,13 +217,11 @@ impl Ac3 {
         let new = Description::of_programme(unit, self.options.programme);
         if sound.sample_rate != self.sample_rate() {
             out.truncate(before);
-            let mixed = self.mixed;
-            *self = Ac3::new(new.map_err(text)?, self.options);
-            self.mixed = mixed;
+            self.follow(Info::new(new.map_err(text)?, self.options));
             return self.decoder.decode(unit, out).map(|_| ()).map_err(text);
         }
         if let (Downmix::Off, Ok(new)) = (self.options.downmix, new) {
-            self.mixed += usize::from(new.speakers != self.info.unit.speakers);
+            self.mixed += usize::from(new.speakers != self.current.unit.speakers);
         }
         Ok(())
     }
