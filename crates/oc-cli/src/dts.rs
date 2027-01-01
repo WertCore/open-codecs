@@ -1,28 +1,7 @@
-//! DTS and DTS-HD tracks: raw streams, `.dtshd`, WAVE, Matroska, MP4 and
-//! MPEG-TS files.
+//! DTS and DTS-HD: what a stream is, and its decoder for [`crate::sound`].
 
-use std::borrow::Cow;
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
-
-use oc_dts::stream::{self, Units};
 use oc_dts::substream::{component, Substream};
-use oc_dts::{Decoder, Error, Frame, Options, Profile, Samples};
-
-/// How far into the samples of a WAVE file a stream may start.
-const WAVE_LEAD: usize = 1 << 14;
-
-/// A track that is ready to decode.
-pub struct Track<'a> {
-    pub container: &'static str,
-    data: Data<'a>,
-}
-
-enum Data<'a> {
-    Stream(Cow<'a, [u8]>),
-    Packets(Vec<&'a [u8]>),
-}
+use oc_dts::{stream, Decoder, Error, Frame, Options, Profile, Samples};
 
 /// What the decoder makes of the start of a track.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,132 +22,68 @@ pub struct Info {
     pub problem: Option<Error>,
 }
 
-/// What [`Track::write`] did.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Summary {
-    pub info: Info,
-    /// Samples per channel.
-    pub samples: u64,
-    pub units: usize,
-    /// Units that could not be decoded, and the first reason.
-    pub failed: usize,
-    pub first_error: Option<Error>,
-    /// Units that only decoded in part.
-    pub partial: usize,
-}
-
-/// The first audio track of `data`, if that is DTS. `None` is for files of
-/// other formats and codecs, which are not looked at any further.
-pub fn find(data: &[u8]) -> Result<Option<Track<'_>>, String> {
-    let (container, data) = if stream::is_dts(data, 0) {
-        ("a raw stream", Data::Stream(Cow::Borrowed(data)))
-    } else if let Some(samples) = oc_wav::data_chunk(data) {
-        // Players took these for PCM, which is what the header may say.
-        if !stream::is_dts(samples, WAVE_LEAD) {
-            return Ok(None);
-        }
-        ("WAVE", Data::Stream(Cow::Borrowed(samples)))
-    } else if oc_mkv::is_mkv(data) {
-        let movie = oc_mkv::Movie::open(data).map_err(|error| error.to_string())?;
-        let Some(track) = movie.audio_track().filter(|t| is_matroska_dts(&t.codec_id)) else {
-            return Ok(None);
-        };
-        let index = movie.track_index(track.number);
-        let samples = movie
-            .samples
-            .iter()
-            .filter(|s| Some(s.track) == index && !s.discardable);
-        ("Matroska", Data::Packets(samples.map(|s| s.data).collect()))
-    } else if data.get(4..8) == Some(b"ftyp") {
-        let movie = oc_mp4::parse(data).map_err(|error| error.to_string())?;
-        let track = movie.audio_track().filter(|track| {
-            let entry = track.sample_entry.as_ref();
-            entry.is_some_and(|entry| entry.is_dts())
-        });
-        match track {
-            Some(track) => ("MP4", Data::Packets(mp4_packets(data, track)?)),
-            None => return Ok(None),
-        }
-    } else if oc_ts::is_ts(data) {
-        let movie = oc_ts::Movie::open(data).map_err(|error| error.to_string())?;
-        let track = movie.audio_track().filter(|t| t.codec == oc_ts::Codec::Dts);
-        let Some(index) = track.and_then(|track| movie.track_index(track.pid)) else {
-            return Ok(None);
-        };
-        // Access units do not have to start with a PES packet.
-        let mut joined = Vec::new();
-        for sample in movie.track_samples(index) {
-            joined.extend_from_slice(&sample.data);
-        }
-        ("MPEG-TS", Data::Stream(Cow::Owned(joined)))
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(Track { container, data }))
-}
-
 /// `A_DTS`, `A_DTS/EXPRESS` and `A_DTS/LOSSLESS`.
 pub fn is_matroska_dts(codec_id: &str) -> bool {
     codec_id == "A_DTS" || codec_id.starts_with("A_DTS/")
 }
 
-fn mp4_packets<'a>(data: &'a [u8], track: &oc_mp4::Track) -> Result<Vec<&'a [u8]>, String> {
-    let samples = mp4_samples(track, data.len() as u64)?;
-    // They lie within the data, so they are `usize`.
-    let packet = |(offset, size): (u64, u32)| &data[offset as usize..][..size as usize];
-    Ok(samples.into_iter().map(packet).collect())
-}
-
-/// Offset and size of the samples of a track, checked against the size of the
-/// file before anything is read.
-pub fn mp4_samples(track: &oc_mp4::Track, file_size: u64) -> Result<Vec<(u64, u32)>, String> {
-    let samples = track.sample_table();
-    let ends = |&(offset, size): &(u64, u32)| offset.checked_add(size as u64);
-    if !samples.iter().all(|s| ends(s).is_some_and(|end| end <= file_size)) {
-        return Err("a sample runs past the end of the file".into());
-    }
-    // Samples can be anywhere, so the table of a small file could name the
-    // same ones over and over.
-    if samples.iter().map(|&(_, size)| size as u64).sum::<u64>() > file_size {
-        return Err("the samples of the DTS track are larger than the file".into());
-    }
-    Ok(samples)
-}
-
 /// Describes a stream by its first access units.
 pub fn describe<'a>(units: impl Iterator<Item = &'a [u8]>, options: Options) -> Option<Info> {
-    let mut decoder = Decoder::with_options(options);
-    let mut found: Vec<(Info, usize)> = Vec::new();
-    let mut failed = None;
-    // The first units of a stream, or of a recording, may lack extensions that
-    // later ones have. The most common description is that of the stream.
-    for unit in units.take(32) {
-        match decoder.decode_frame(unit) {
-            Ok(frame) => {
-                let info = Info::from(&frame);
-                match found.iter_mut().find(|(other, _)| other.same_format(&info)) {
-                    Some((other, count)) => {
-                        *count += 1;
-                        // A frame of silence can do without the core.
-                        other.lossless &= info.lossless;
-                        other.beyond |= info.beyond;
-                        if other.problem.is_none() {
-                            other.problem = info.problem;
-                        }
-                    }
-                    None => found.push((info, 1)),
-                }
-            }
-            Err(error) => {
-                failed.get_or_insert((unit, error));
-            }
+    let mut describer = Describer::new(options);
+    units
+        .take(Describer::UNITS)
+        .for_each(|unit| describer.add(unit));
+    describer.finish()
+}
+
+/// The first units of a stream, or of a recording, may lack extensions that later
+/// ones have. The most common description is that of the stream.
+pub struct Describer {
+    decoder: Decoder,
+    found: Vec<(Info, usize)>,
+    undecodable: Option<Info>,
+}
+
+impl Describer {
+    /// So many units are enough.
+    pub const UNITS: usize = 32;
+
+    pub fn new(options: Options) -> Describer {
+        Describer {
+            decoder: Decoder::with_options(options),
+            found: Vec::new(),
+            undecodable: None,
         }
     }
-    let common = found.into_iter().max_by_key(|(_, count)| *count);
-    common.map(|(info, _)| info).or_else(|| {
-        let (unit, error) = failed?;
-        undecodable(unit, error)
-    })
+
+    pub fn add(&mut self, unit: &[u8]) {
+        let info = match self.decoder.decode_frame(unit) {
+            Ok(frame) => Info::from(&frame),
+            Err(error) => {
+                if self.undecodable.is_none() {
+                    self.undecodable = undecodable(unit, error);
+                }
+                return;
+            }
+        };
+        let same = |(other, _): &&mut (Info, usize)| other.same_format(&info);
+        if let Some((other, count)) = self.found.iter_mut().find(same) {
+            *count += 1;
+            // A frame of silence can do without the core.
+            other.lossless &= info.lossless;
+            other.beyond |= info.beyond;
+            if other.problem.is_none() {
+                other.problem = info.problem;
+            }
+        } else {
+            self.found.push((info, 1));
+        }
+    }
+
+    pub fn finish(self) -> Option<Info> {
+        let common = self.found.into_iter().max_by_key(|(_, count)| *count);
+        common.map(|(info, _)| info).or(self.undecodable)
+    }
 }
 
 /// What the headers say about a unit that does not decode.
@@ -251,206 +166,143 @@ impl std::fmt::Display for Info {
     }
 }
 
-impl Track<'_> {
-    /// The access units in order.
-    pub fn units(&self) -> Box<dyn Iterator<Item = &[u8]> + '_> {
-        match &self.data {
-            Data::Stream(data) => Box::new(Units::new(data)),
-            Data::Packets(packets) => Box::new(packets.iter().copied()),
-        }
-    }
-
-    /// Decodes into a WAVE file, or with `raw` into floats. Master Audio keeps
-    /// its bit depth; the lossy formats have none and get 16 bits.
-    ///
-    /// Units that do not decode are left out and counted. Those in another
-    /// format than the stream, because an extension of them is damaged, become
-    /// silence of the same length. After an error there is no file.
-    pub fn write(&self, path: &Path, raw: bool, options: Options) -> Result<Summary, String> {
-        let info = describe(self.units(), options).ok_or("no DTS frames found")?;
-        let mut output = Output::new(path, &info, raw);
-        let mut summary = Summary {
-            info,
-            samples: 0,
-            units: 0,
-            failed: 0,
-            first_error: None,
-            partial: 0,
-        };
-        let result = self.write_units(&mut output, &mut summary, options);
-        if let Err(error) = result.and_then(|()| output.finish()) {
-            output.remove();
-            return Err(error);
-        }
-        Ok(summary)
-    }
-
-    fn write_units(
-        &self,
-        output: &mut Output,
-        summary: &mut Summary,
-        options: Options,
-    ) -> Result<(), String> {
-        let mut decoder = Decoder::with_options(options);
-        for unit in self.units() {
-            summary.units += 1;
-            let frame = match decoder.decode_frame(unit) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    summary.failed += 1;
-                    summary.first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            let info = Info::from(&frame);
-            let whole = summary.info.same_format(&info);
-            if frame.dropped.is_some() || !whole {
-                summary.partial += 1;
-            }
-            if summary.first_error.is_none() {
-                summary.first_error.clone_from(&frame.dropped);
-            }
-            summary.info.lossless &= info.lossless;
-            let count = if whole {
-                frame.len() as u64
-            } else {
-                let rate = frame.sample_rate.max(1) as u64;
-                frame.len() as u64 * summary.info.sample_rate as u64 / rate
-            };
-            output.add(count)?;
-            summary.samples += count;
-            if whole {
-                output.write(&frame.samples)?;
-            } else {
-                let silence = vec![0; count as usize * summary.info.channels];
-                output.write(&Samples::I32(silence))?;
-            }
-        }
-        match &summary.first_error {
-            Some(error) if summary.samples == 0 => Err(error.to_string()),
-            _ => Ok(()),
-        }
-    }
+/// Samples of a WAVE file, or of raw floats.
+pub trait Pcm: Copy + Default {
+    fn append(samples: &Samples, bits: u32, out: &mut Vec<Self>);
 }
 
-/// The file that is being written.
-struct Output<'a> {
-    path: &'a Path,
-    raw: bool,
-    channels: usize,
-    sample_rate: u32,
-    channel_mask: u32,
-    /// Of the source, and in the file.
-    source_bits: u32,
-    bits: u32,
-    /// Bytes of samples so far.
-    written: u64,
-    file: Option<BufWriter<File>>,
-    bytes: Vec<u8>,
-}
-
-impl<'a> Output<'a> {
-    fn new(path: &'a Path, info: &Info, raw: bool) -> Self {
-        let keeps_depth = info.profile == Profile::MasterAudio;
-        Output {
-            path,
-            raw,
-            channels: info.channels,
-            sample_rate: info.sample_rate,
-            channel_mask: info.channel_mask,
-            source_bits: info.bits,
-            bits: if keeps_depth { info.bits } else { 16 },
-            written: 0,
-            file: None,
-            bytes: Vec::new(),
-        }
-    }
-
-    fn failed(&self, error: std::io::Error) -> String {
-        format!("{}: {error}", self.path.display())
-    }
-
-    fn header(&self) -> Result<Vec<u8>, String> {
-        if self.raw {
-            return Ok(Vec::new());
-        }
-        oc_wav::pcm_header(
-            self.channels as u16,
-            self.sample_rate,
-            self.bits,
-            self.channel_mask,
-            self.written,
-        )
-        .map_err(|error| error.to_string())
-    }
-
-    /// Counts samples per channel, or fails if the file cannot have that many.
-    fn add(&mut self, samples: u64) -> Result<(), String> {
-        let bytes = if self.raw { 4 } else { self.bits.div_ceil(8) };
-        let more = samples.checked_mul(self.channels as u64 * bytes as u64);
-        let written = more.and_then(|more| self.written.checked_add(more));
-        self.written = written.ok_or("the audio is too long")?;
-        self.header().map(|_| ())
-    }
-
-    fn write(&mut self, samples: &Samples) -> Result<(), String> {
-        self.bytes.clear();
-        let full = 1.0 / (1u64 << (self.source_bits.max(1) - 1)) as f32;
+impl Pcm for f32 {
+    fn append(samples: &Samples, bits: u32, out: &mut Vec<f32>) {
+        let scale = 1.0 / (1u64 << (bits.max(1) - 1)) as f32;
         match samples {
-            Samples::F32(v) if self.raw => {
-                self.bytes.extend(v.iter().flat_map(|v| v.to_le_bytes()));
-            }
-            Samples::I32(v) if self.raw => {
-                let floats = v.iter().map(|&v| v as f32 * full);
-                self.bytes.extend(floats.flat_map(f32::to_le_bytes));
-            }
-            Samples::F32(v) => {
-                let scale = ((1u64 << (self.bits - 1)) - 1) as f32;
-                let whole = v
-                    .iter()
-                    .map(|v| (v.clamp(-1.0, 1.0) * scale).round() as i32);
-                oc_wav::pack_pcm(&whole.collect::<Vec<_>>(), self.bits, &mut self.bytes);
-            }
-            Samples::I32(v) => oc_wav::pack_pcm(v, self.bits, &mut self.bytes),
+            Samples::F32(samples) => out.extend_from_slice(samples),
+            Samples::I32(samples) => out.extend(samples.iter().map(|&v| v as f32 * scale)),
         }
-        self.write_bytes()
     }
+}
 
-    fn write_bytes(&mut self) -> Result<(), String> {
-        let mut file = match self.file.take() {
-            Some(file) => file,
-            None => {
-                // Not a WAVE file until it is complete.
-                let blank = vec![0; self.header()?.len()];
-                let file = File::create(self.path).map_err(|e| self.failed(e))?;
-                let mut file = BufWriter::new(file);
-                file.write_all(&blank).map_err(|e| self.failed(e))?;
-                file
-            }
-        };
-        let result = file.write_all(&self.bytes);
-        self.file = Some(file);
-        result.map_err(|e| self.failed(e))
-    }
-
-    fn finish(&mut self) -> Result<(), String> {
-        self.bytes.clear();
-        self.bytes.resize((self.written % 2) as usize, 0);
-        self.write_bytes()?;
-        let header = self.header()?;
-        let Some(file) = &mut self.file else {
-            return Ok(());
-        };
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.write_all(&header))
-            .and_then(|()| file.flush())
-            .map_err(|e| self.failed(e))
-    }
-
-    /// Takes back a file that was begun.
-    fn remove(&mut self) {
-        if self.file.take().is_some() && self.path.is_file() {
-            let _ = std::fs::remove_file(self.path);
+impl Pcm for i32 {
+    fn append(samples: &Samples, bits: u32, out: &mut Vec<i32>) {
+        let full = (1i64 << (bits.max(1) - 1)) as f64;
+        match samples {
+            Samples::I32(samples) => out.extend_from_slice(samples),
+            Samples::F32(samples) => out.extend(samples.iter().map(|&v| {
+                let whole = (f64::from(v) * full).round();
+                whole.clamp(-full, full - 1.0) as i32
+            })),
         }
+    }
+}
+
+/// The decoder of a track, and what it has seen of it.
+pub struct Dts {
+    pub info: Info,
+    options: Options,
+    decoder: Decoder,
+    /// Units before the first one in the format of the track.
+    early: usize,
+    begun: bool,
+    /// Units of which an extension is damaged or not supported, and the first
+    /// reason.
+    partial: usize,
+    reason: Option<Error>,
+    damaged: bool,
+}
+
+impl Dts {
+    /// The most samples per channel of a unit: two bands of a lossless frame.
+    pub const LONGEST: u32 = 2 * 8192;
+    /// A lossless stream may start with so many units that need others before
+    /// them. That is far more than the buffer of the standard lasts.
+    const MOST_EARLY: usize = 64;
+
+    pub fn new(info: Info, options: Options) -> Dts {
+        Dts {
+            info,
+            options,
+            decoder: Decoder::with_options(options),
+            early: 0,
+            begun: false,
+            partial: 0,
+            reason: None,
+            damaged: false,
+        }
+    }
+
+    /// Forgets what came before.
+    pub fn start(&mut self) {
+        *self = Dts::new(self.info.clone(), self.options);
+    }
+
+    /// The bits of the source if the output keeps them: the lossy formats have
+    /// floats, which are written with 16.
+    pub fn bits(&self) -> Option<u32> {
+        (self.info.profile == Profile::MasterAudio).then_some(self.info.bits)
+    }
+
+    pub fn name(&self) -> String {
+        let name = self.info.profile.name();
+        match (self.bits(), self.info.lossless) {
+            (Some(bits), true) => format!("{name} of {bits} bits (lossless)"),
+            (Some(bits), false) => format!("{name} of {bits} bits"),
+            (None, _) => name.to_string(),
+        }
+    }
+
+    /// An extension was damaged, so some sound is not what it should be.
+    pub fn is_damaged(&self) -> bool {
+        self.damaged
+    }
+
+    /// What a listener should know about the output.
+    pub fn notes(&self) -> Vec<String> {
+        let info = &self.info;
+        let mut notes = Vec::new();
+        if info.source_rate > info.sample_rate {
+            notes.push(format!(
+                "the source has {} Hz; only the band that {} Hz can hold is decoded",
+                info.source_rate, info.sample_rate
+            ));
+        }
+        if info.beyond {
+            notes.push("only the channel bed is decoded; the stream has more (DTS:X)".into());
+        }
+        if let Some(reason) = &self.reason {
+            let count = self.partial;
+            notes.push(format!(
+                "{count} access unit(s) decoded only in part: {reason}"
+            ));
+        }
+        notes
+    }
+
+    /// Decodes an access unit. One in another format than the track is silence of
+    /// its length, before the first that fits, and later an error.
+    pub fn decode<T: Pcm>(&mut self, unit: &[u8], out: &mut Vec<T>) -> Result<usize, String> {
+        let frame = self
+            .decoder
+            .decode_frame(unit)
+            .map_err(|error| error.to_string())?;
+        let info = Info::from(&frame);
+        if self.info.same_format(&info) {
+            self.begun = true;
+            T::append(&frame.samples, frame.bits, out);
+        } else if !self.begun && frame.dropped.is_none() && self.early < Dts::MOST_EARLY {
+            self.early += 1;
+            let rate = u64::from(frame.sample_rate.max(1));
+            let frames = frame.len() as u64 * u64::from(self.info.sample_rate) / rate;
+            let frames = frames.min(Dts::LONGEST.into()) as usize;
+            out.resize(frames * self.info.channels, T::default());
+        } else {
+            let reason = frame.dropped.map(|error| error.to_string());
+            return Err(reason.unwrap_or_else(|| format!("the stream changes to {info}")));
+        }
+        self.info.lossless &= info.lossless;
+        if let Some(error) = frame.dropped {
+            self.partial += 1;
+            self.damaged |= matches!(error, Error::Malformed(_));
+            self.reason.get_or_insert(error);
+        }
+        Ok(unit.len())
     }
 }

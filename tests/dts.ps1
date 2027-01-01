@@ -55,31 +55,31 @@ public static class DtsCompare {
 '@
 
 $cases = @(
-  @{ f = 'dts.ts';                          says = 'DTS, 24 bit, 48000 Hz, 6 ch';            limit = 8 },
-  @{ f = 'dts_es.dts';                      says = 'DTS-ES, 24 bit, 48000 Hz, 7 ch';         limit = 8 },
-  @{ f = 'core_51_24_48_768_0.dtshd';       says = 'DTS, 24 bit, 48000 Hz, 6 ch';            limit = 8 },
-  @{ f = 'core_51_24_48_768_1.dtshd';       says = 'DTS, 24 bit, 48000 Hz, 6 ch';            limit = 8 },
-  @{ f = 'x96_51_24_96_1509.dtshd';         says = 'DTS 96/24, 24 bit, 96000 Hz, 6 ch';      limit = 8 },
-  @{ f = 'x96_xch_61_24_96_3840.dtshd';     says = 'DTS-HD HRA, 24 bit, 96000 Hz, 7 ch';     limit = 8 },
-  @{ f = 'x96_xxch_71_24_96_3840.dtshd';    says = 'DTS-HD HRA, 24 bit, 96000 Hz, 8 ch';     limit = 8 },
-  @{ f = 'xbr_51_24_48_3840.dtshd';         says = 'DTS-HD HRA, 24 bit, 48000 Hz, 6 ch';     limit = 8 },
-  @{ f = 'xbr_xch_61_24_48_3840.dtshd';     says = 'DTS-HD HRA, 24 bit, 48000 Hz, 7 ch';     limit = 8 },
-  @{ f = 'xbr_xxch_71_24_48_3840.dtshd';    says = 'DTS-HD HRA, 24 bit, 48000 Hz, 8 ch';     limit = 8 },
-  @{ f = 'xch_61_24_48_768.dtshd';          says = '48000 Hz, 7 ch';                         limit = 8 },
-  @{ f = 'xxch_71_24_48_2046.dtshd';        says = 'DTS-HD HRA, 24 bit, 48000 Hz, 8 ch';     limit = 8 },
-  @{ f = 'xll_51_24_48_768.dtshd';          says = 'DTS-HD MA, 24 bit, 48000 Hz, 6 ch, lossless'; limit = 0 },
-  @{ f = 'xll_51_24_48_none.dtshd';         says = 'DTS-HD MA, 24 bit, 48000 Hz, 6 ch, lossless'; limit = 0 },
-  @{ f = 'xll_71_24_48_768_0.dtshd';        says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch, lossless'; limit = 0 },
+  @{ f = 'dts.ts';                          says = 'DTS in MPEG-TS, 48000 Hz, 6 channel(s)';            limit = 8 },
+  @{ f = 'dts_es.dts';                      says = 'DTS-ES in a raw stream, 48000 Hz, 7 channel(s)';         limit = 8 },
+  @{ f = 'core_51_24_48_768_0.dtshd';       says = 'DTS in a raw stream, 48000 Hz, 6 channel(s)';            limit = 8 },
+  @{ f = 'core_51_24_48_768_1.dtshd';       says = 'DTS in a raw stream, 48000 Hz, 6 channel(s)';            limit = 8 },
+  @{ f = 'x96_51_24_96_1509.dtshd';         says = 'DTS 96/24 in a raw stream, 96000 Hz, 6 channel(s)';      limit = 8 },
+  @{ f = 'x96_xch_61_24_96_3840.dtshd';     says = 'DTS-HD HRA in a raw stream, 96000 Hz, 7 channel(s)';     limit = 8 },
+  @{ f = 'x96_xxch_71_24_96_3840.dtshd';    says = 'DTS-HD HRA in a raw stream, 96000 Hz, 8 channel(s)';     limit = 8 },
+  @{ f = 'xbr_51_24_48_3840.dtshd';         says = 'DTS-HD HRA in a raw stream, 48000 Hz, 6 channel(s)';     limit = 8 },
+  @{ f = 'xbr_xch_61_24_48_3840.dtshd';     says = 'DTS-HD HRA in a raw stream, 48000 Hz, 7 channel(s)';     limit = 8 },
+  @{ f = 'xbr_xxch_71_24_48_3840.dtshd';    says = 'DTS-HD HRA in a raw stream, 48000 Hz, 8 channel(s)';     limit = 8 },
+  @{ f = 'xch_61_24_48_768.dtshd';          says = 'DTS-ES in a raw stream, 48000 Hz, 7 channel(s)';                         limit = 8 },
+  @{ f = 'xxch_71_24_48_2046.dtshd';        says = 'DTS-HD HRA in a raw stream, 48000 Hz, 8 channel(s)';     limit = 8 },
+  @{ f = 'xll_51_24_48_768.dtshd';          says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0 },
+  @{ f = 'xll_51_24_48_none.dtshd';         says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0 },
+  @{ f = 'xll_71_24_48_768_0.dtshd';        says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0 },
   # FFmpeg outputs silence for its first frame.
-  @{ f = 'master_audio_7.1_24bit.dts';      says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch, lossless'; limit = 0; skip = 16384 },
+  @{ f = 'master_audio_7.1_24bit.dts';      says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0; skip = 16384 },
   @{ f = 'dtsx_7.1.4_24bit.dts';            says = 'DTS:X';                                  limit = 0; skip = 16384 },
-  @{ f = 'xll_71_24_48_768_1.dtshd';        says = 'DTS-HD MA, 24 bit, 48000 Hz, 8 ch, lossless'; limit = 0 },
-  @{ f = 'xll_71_24_96_768.dtshd';          says = 'DTS-HD MA, 24 bit, 96000 Hz, 8 ch, lossless'; limit = 0 },
-  @{ f = 'xll_x96_51_24_96_1509.dtshd';     says = 'DTS-HD MA, 24 bit, 96000 Hz, 6 ch, lossless'; limit = 0 },
-  @{ f = 'xll_51_16_192_768_0.dtshd';       says = 'DTS-HD MA, 16 bit, 192000 Hz, 6 ch, lossless'; limit = 0 },
+  @{ f = 'xll_71_24_48_768_1.dtshd';        says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0 },
+  @{ f = 'xll_71_24_96_768.dtshd';          says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0 },
+  @{ f = 'xll_x96_51_24_96_1509.dtshd';     says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0 },
+  @{ f = 'xll_51_16_192_768_0.dtshd';       says = 'DTS-HD MA of 16 bits (lossless)'; limit = 0 },
   # Its first frame starts without a state, which FFmpeg does not output.
-  @{ f = 'xll_51_16_192_768_1.dtshd';       says = 'DTS-HD MA, 16 bit, 192000 Hz, 6 ch';  limit = 0 },
-  @{ f = 'xll_xch_61_24_48_768.dtshd';      says = 'DTS-HD MA, 24 bit, 48000 Hz, 7 ch, lossless'; limit = 0 }
+  @{ f = 'xll_51_16_192_768_1.dtshd';       says = 'DTS-HD MA of 16 bits in a raw stream, 192000 Hz, 6 channel(s)';  limit = 0 },
+  @{ f = 'xll_xch_61_24_48_768.dtshd';      says = 'DTS-HD MA of 24 bits (lossless)'; limit = 0 }
 )
 foreach ($c in $cases) {
   $file = Join-Path $corpus $c.f

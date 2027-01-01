@@ -183,9 +183,11 @@ pub struct SampleEntry {
     pub avc_c: Option<Vec<u8>>,
     /// Raw `av1C` configuration record payload of an `av01` entry.
     pub av1_c: Option<Vec<u8>>,
+    /// The magic cookie of an `alac` entry, without the version of its box.
+    pub alac_cookie: Option<Vec<u8>>,
     /// Raw `vpcC` configuration record payload of a `vp09` entry.
     pub vp9_c: Option<Vec<u8>>,
-    pub colr: Option<String>,
+    pub colr: Option<Colr>,
     pub pasp: Option<(u32, u32)>,
     pub btrt: Option<(u32, u32, u32)>,
     pub compressor: String,
@@ -199,10 +201,77 @@ pub struct SampleEntry {
     pub bits_per_sample: Option<u16>,
     /// The `esds` decoder-specific info, when the entry carries one.
     pub esds: Option<Vec<u8>>,
+    /// Version of an audio entry; QuickTime files have others than 0.
+    pub version: u16,
+    /// The whole box as it is in the file, to copy it.
+    pub raw: Vec<u8>,
+}
+
+/// A `colr` box that names colours by their numbers in ITU-T H.273, and not
+/// with an ICC profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colr {
+    /// `nclx`, or `nclc` in QuickTime files.
+    pub kind: [u8; 4],
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    /// Only `nclx` has this.
+    pub full_range: bool,
+}
+
+impl Colr {
+    fn parse(payload: &[u8]) -> Option<Colr> {
+        let mut b = Buf::new(payload);
+        let kind = b.fourcc().ok()?;
+        if !matches!(&kind, b"nclx" | b"nclc") {
+            return None;
+        }
+        Some(Colr {
+            kind,
+            primaries: b.u16().ok()?,
+            transfer: b.u16().ok()?,
+            matrix: b.u16().ok()?,
+            full_range: &kind == b"nclx" && payload.get(10)? & 0x80 != 0,
+        })
+    }
+}
+
+impl std::fmt::Display for Colr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} primaries={} transfer={} matrix={}",
+            fourcc(&self.kind),
+            self.primaries,
+            self.transfer,
+            self.matrix
+        )?;
+        match &self.kind {
+            b"nclx" => write!(f, " full_range={}", self.full_range as u8),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl SampleEntry {
+    /// Parses an entry from its type on, without the size before that.
     pub fn parse(data: &[u8]) -> Result<SampleEntry> {
+        SampleEntry::parse_fields(data).map(|entry| entry.with_raw(data))
+    }
+
+    /// [`SampleEntry::parse`] for a sound track, whose codec may be unknown.
+    pub fn parse_sound(data: &[u8]) -> Result<SampleEntry> {
+        SampleEntry::parse_audio(Buf::new(data).fourcc()?, data).map(|entry| entry.with_raw(data))
+    }
+
+    fn with_raw(mut self, data: &[u8]) -> SampleEntry {
+        self.raw = (data.len() as u32 + 4).to_be_bytes().to_vec();
+        self.raw.extend_from_slice(data);
+        self
+    }
+
+    fn parse_fields(data: &[u8]) -> Result<SampleEntry> {
         let mut b = Buf::new(data);
         let entry_type = b.fourcc()?;
         if matches!(&entry_type, b"dtsc" | b"dtsh" | b"dtsl" | b"dtse") {
@@ -234,22 +303,8 @@ impl SampleEntry {
                 b"avcC" => entry.avc_c = Some(payload.to_vec()),
                 b"av1C" => entry.av1_c = Some(payload.to_vec()),
                 b"vpcC" => entry.vp9_c = Some(payload.to_vec()),
-                b"colr" => {
-                    if payload.len() >= 4 {
-                        let kind = fourcc(&[payload[0], payload[1], payload[2], payload[3]]);
-                        let mut desc = kind;
-                        if payload.len() >= 10 {
-                            desc = format!(
-                                "{} primaries={} transfer={} matrix={}",
-                                desc, payload[4], payload[5], payload[6]
-                            );
-                            if payload.len() >= 11 {
-                                desc.push_str(&format!(" full_range={}", payload[8]));
-                            }
-                        }
-                        entry.colr = Some(desc);
-                    }
-                }
+                // An ICC profile may come first.
+                b"colr" => entry.colr = Colr::parse(payload).or(entry.colr),
                 b"pasp" => {
                     if payload.len() >= 8 {
                         let mut pb = Buf::new(payload);
@@ -289,7 +344,8 @@ impl SampleEntry {
         b.skip(4)?; // format, already peeked
         b.skip(6)?;
         b.skip(2)?; // data_reference_index
-        b.skip(8)?; // version, revision, vendor
+        let version = b.u16()?;
+        b.skip(6)?; // revision, vendor
         let channels = b.u16()?;
         let bits_per_sample = b.u16()?;
         b.skip(4)?; // compression id, packet size
@@ -299,12 +355,21 @@ impl SampleEntry {
             channels: Some(channels),
             bits_per_sample: Some(bits_per_sample),
             sample_rate: Some(rate),
+            version,
             ..Default::default()
         };
-        // Children start after the 32 bytes consumed above (4 format + 28).
-        let mut children = Buf::new(data);
-        children.skip(32)?;
-        for (typ, payload) in child_boxes(children.rest()) {
+        // QuickTime has more fields in version 1 and 2, and can have the
+        // children one level deeper, in `wave`.
+        b.skip(match version {
+            1 => 16,
+            2 => 36,
+            _ => 0,
+        })?;
+        let mut children: Vec<_> = child_boxes(b.rest()).into_iter().collect();
+        if let Some(wave) = children.iter().find(|(typ, _)| typ == b"wave").map(|&(_, payload)| payload) {
+            children.extend(child_boxes(wave));
+        }
+        for (typ, payload) in children {
             match &typ {
                 b"esds" => {
                     // Keep the raw descriptor chain: callers that need the
@@ -319,6 +384,9 @@ impl SampleEntry {
                 }
                 _ => {}
             }
+        }
+        if fourcc == *b"alac" {
+            entry.alac_cookie = alac_cookie(data);
         }
         Ok(entry)
     }
@@ -367,6 +435,38 @@ impl SampleEntry {
         // Skip the FullBox version and flags, then walk from the top.
         descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x05)
     }
+
+    /// The `objectTypeIndication` of the `DecoderConfigDescriptor` in
+    /// `esds` (0x40 = MPEG-4 audio/AAC, 0x69/0x6b = MPEG-1/2 audio/MP3).
+    pub fn object_type_indication(&self) -> Option<u8> {
+        descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x04)
+            .and_then(|payload| payload.first().copied())
+    }
+}
+
+/// The configuration in an Apple Lossless entry. QuickTime writes entries of
+/// version 1 and 2, which have more fields before the children, and puts the
+/// configuration in a `wave` atom. An ISO file can say version 1 without having
+/// the fields, so look for the children in both places.
+///
+/// The entry's own rate and sample size are not to be relied on: the rate has
+/// 16 bits, and encoders write 16 for every sample size.
+fn alac_cookie(data: &[u8]) -> Option<Vec<u8>> {
+    let version = data.get(12..14)?;
+    let extra = match version {
+        [0, 1] => 16,
+        [0, 2] => 36,
+        _ => 0,
+    };
+    let config = |children: &[u8]| {
+        // Behind the version and flags of a full box.
+        let config = super::find_child(children, "alac").and_then(|payload| payload.get(4..));
+        config.map(<[u8]>::to_vec)
+    };
+    [extra, 0].into_iter().find_map(|skip| {
+        let children = data.get(32 + skip..)?;
+        config(children).or_else(|| config(super::find_child(children, "wave")?))
+    })
 }
 
 /// Find the payload of the first descriptor with `want` inside `data`.
@@ -465,6 +565,21 @@ mod audio_tests {
     }
 
     #[test]
+    fn finds_the_configuration_in_quicktime_entries() {
+        let boxed = |kind: &[u8; 4], payload: &[u8]| {
+            [&(payload.len() as u32 + 8).to_be_bytes()[..], kind, payload].concat()
+        };
+        let wave = boxed(b"wave", &[boxed(b"frma", b"mp4a"), boxed(b"esds", &[0, 0, 0, 0, 9]), vec![0, 0, 0, 8, 0, 0, 0, 0]].concat());
+        for (version, more) in [(1, 16), (2, 36)] {
+            let mut data = audio_entry(&[vec![0; more], wave.clone()].concat());
+            data[13] = version;
+            let entry = SampleEntry::parse(&data).unwrap();
+            assert_eq!((entry.version, entry.esds.as_deref()), (version as u16, Some(&[0, 0, 0, 0, 9][..])));
+            assert_eq!(entry.raw[4..], data);
+        }
+    }
+
+    #[test]
     fn finds_the_decoder_specific_info_in_esds() {
         // esds box: size, type, version/flags, then ES_Descriptor (0x03)
         // containing DecoderConfigDescriptor (0x04) containing DSI (0x05).
@@ -494,6 +609,44 @@ mod audio_tests {
         let entry = SampleEntry::parse(&audio_entry(&boxed)).unwrap();
         assert!(entry.esds.is_some());
         assert!(entry.esds.as_ref().unwrap().len() > 4);
+    }
+
+    #[test]
+    fn descriptors_nest_no_deeper_than_valid_ones() {
+        // ES descriptors one in the other, around the info itself.
+        let nested = |depth: usize| {
+            let mut out = Vec::new();
+            for inner in (0..depth).rev() {
+                let len = 3 + 8 * inner + 3;
+                let size = [21, 14, 7, 0].map(|shift| (len >> shift) as u8 & 0x7f | 0x80);
+                out.extend([0x03, size[0], size[1], size[2], size[3] & 0x7f, 0, 0, 0]);
+            }
+            out.extend([0x05, 1, 0x12]);
+            out
+        };
+        assert_eq!(descriptor_payload(&nested(2), 0x05), Some(&[0x12][..]));
+        assert_eq!(descriptor_payload(&nested(3), 0x05), None);
+        assert_eq!(descriptor_payload(&nested(1_000_000), 0x05), None);
+    }
+
+    /// An Apple Lossless entry of an iTunes file, and those QuickTime writes.
+    #[test]
+    fn finds_the_alac_cookie_in_every_version_of_the_entry() {
+        let atom = |name: &[u8; 4], body: &[u8]| {
+            [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat()
+        };
+        let config = [0u8, 0, 16, 0, 0, 24, 40, 10, 14, 2, 0, 255];
+        let child = atom(b"alac", &[&[0; 4], &config[..]].concat());
+        let wave = atom(b"wave", &[atom(b"frma", b"alac"), child.clone()].concat());
+        for (version, extra, children) in [(0u8, 0, &child), (1, 16, &wave), (2, 36, &wave), (1, 0, &child)] {
+            let mut entry = audio_entry(&[]);
+            entry[..4].copy_from_slice(b"alac");
+            entry[13] = version;
+            entry.extend(vec![0; extra]);
+            entry.extend_from_slice(children);
+            let entry = SampleEntry::parse_sound(&entry).unwrap();
+            assert_eq!(entry.alac_cookie.as_deref(), Some(&config[..]), "version {version}");
+        }
     }
 
     #[test]

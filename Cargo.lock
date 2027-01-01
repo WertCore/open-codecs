@@ -7,6 +7,15 @@ name = "oc-aac"
 version = "0.1.0"
 
 [[package]]
+name = "oc-alac"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+ "oc-caf",
+ "oc-fuzz",
+]
+
+[[package]]
 name = "oc-av1"
 version = "0.1.0"
 dependencies = [
@@ -31,15 +40,22 @@ name = "oc-bitstream"
 version = "0.1.0"
 
 [[package]]
+name = "oc-caf"
+version = "0.1.0"
+
+[[package]]
 name = "oc-cli"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
+ "oc-alac",
  "oc-avc",
  "oc-avi",
  "oc-bitstream",
+ "oc-caf",
  "oc-codecs",
  "oc-dts",
+ "oc-fuzz",
  "oc-heif",
  "oc-hevc",
  "oc-media",
@@ -102,6 +118,7 @@ version = "0.1.0"
 dependencies = [
  "oc-av1",
  "oc-hevc",
+ "oc-inflate",
  "oc-mp4",
 ]
 
@@ -124,6 +141,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-inflate"
+version = "0.1.0"
+
+[[package]]
 name = "oc-media"
 version = "0.1.0"
 
@@ -142,6 +163,9 @@ dependencies = [
 [[package]]
 name = "oc-mkv"
 version = "0.1.0"
+dependencies = [
+ "oc-inflate",
+]
 
 [[package]]
 name = "oc-mp3"
@@ -152,6 +176,7 @@ name = "oc-mp4"
 version = "0.1.0"
 dependencies = [
  "oc-bitstream",
+ "oc-inflate",
 ]
 
 [[package]]
@@ -173,6 +198,10 @@ version = "0.1.0"
 [[package]]
 name = "oc-vp8"
 version = "0.1.0"
+dependencies = [
+ "oc-fuzz",
+ "oc-threads",
+]
 
 [[package]]
 name = "oc-vp9"

@@ -8,6 +8,7 @@
 //! of being interpreted as noise.
 
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
 
 const FORMAT_PCM: u16 = 1;
 const FORMAT_FLOAT: u16 = 3;
@@ -113,24 +114,6 @@ fn fourcc(data: &[u8], offset: usize) -> Result<[u8; 4]> {
     Ok([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
 }
 
-/// The bytes of the `data` chunk, whatever their format. A size that is larger
-/// than the file, as recorders leave behind, is cut.
-pub fn data_chunk(data: &[u8]) -> Option<&[u8]> {
-    if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WAVE" {
-        return None;
-    }
-    let mut rest = &data[12..];
-    while rest.len() >= 8 {
-        let size = u32_at(rest, 4).ok()? as usize;
-        let body = &rest[8..];
-        if &rest[..4] == b"data" {
-            return Some(&body[..size.min(body.len())]);
-        }
-        rest = body.get(size.checked_add(size & 1)?..)?;
-    }
-    None
-}
-
 #[derive(Clone, Copy)]
 struct Fmt {
     channels: u16,
@@ -193,7 +176,8 @@ impl Wav {
         if payload.len() % frame_bytes != 0 {
             return err("WAVE data chunk ends in a partial sample frame");
         }
-        let samples = decode_samples(payload, fmt.format)?;
+        let mut samples = Vec::new();
+        decode_samples(payload, fmt.format, &mut samples)?;
         Ok(Wav {
             channels: fmt.channels,
             sample_rate: fmt.sample_rate,
@@ -287,12 +271,14 @@ fn parse_fmt(data: &[u8]) -> Result<Fmt> {
     })
 }
 
-fn decode_samples(data: &[u8], format: Format) -> Result<Vec<f32>> {
+/// Appends the samples in `data`, as WAVE files have them, in `[-1, 1]` for
+/// integer formats.
+pub fn decode_samples(data: &[u8], format: Format, out: &mut Vec<f32>) -> Result<()> {
     let width = format.bytes();
     if width == 0 || data.len() % width != 0 {
         return err("WAVE sample data is not a whole number of samples");
     }
-    let mut out = Vec::with_capacity(data.len() / width);
+    out.reserve(data.len() / width);
     match format {
         Format::U8 => out.extend(data.iter().map(|&v| (v as f32 - 128.0) / 128.0)),
         Format::I16 => {
@@ -327,7 +313,7 @@ fn decode_samples(data: &[u8], format: Format) -> Result<Vec<f32>> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Appends integer samples of `bits` bits as WAVE files store them: little
@@ -407,6 +393,120 @@ pub fn pcm_header(
     Ok(out)
 }
 
+/// The 16 bits that stand for a sample in `[-1, 1]`.
+pub fn to_pcm16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+/// The header of a canonical 16-bit PCM file, as [`Wav::to_pcm16_bytes`] writes
+/// it, for `data_len` bytes of samples.
+pub fn canonical_header(channels: u16, sample_rate: u32, data_len: u64) -> Result<Vec<u8>> {
+    let too_long = || Error("the audio is too long for a WAVE file (4 GiB)".into());
+    let size = u32::try_from(data_len).map_err(|_| too_long())?;
+    let riff = size.checked_add(36 + (size & 1)).ok_or_else(too_long)?;
+    let mut header = encode(channels, sample_rate, &[], Format::I16);
+    header[4..8].copy_from_slice(&riff.to_le_bytes());
+    header[40..44].copy_from_slice(&size.to_le_bytes());
+    Ok(header)
+}
+
+/// The offset and length of the `data` chunk, whatever the format of its samples
+/// is, or nothing if this is no WAVE file or has none. A size that is larger than
+/// the file, as recorders leave behind, is cut.
+pub fn find_data(source: &mut (impl Read + Seek)) -> std::io::Result<Option<(u64, u64)>> {
+    let length = source.seek(SeekFrom::End(0))?;
+    let mut head = [0; 12];
+    if length < 12 {
+        return Ok(None);
+    }
+    source.rewind()?;
+    source.read_exact(&mut head)?;
+    if !head.starts_with(b"RIFF") || &head[8..] != b"WAVE" {
+        return Ok(None);
+    }
+    let mut pos = 12;
+    while pos + 8 <= length {
+        source.seek(SeekFrom::Start(pos))?;
+        source.read_exact(&mut head[..8])?;
+        let size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+        pos += 8;
+        if head.starts_with(b"data") {
+            return Ok(Some((pos, size.min(length - pos))));
+        }
+        pos += size + (size & 1);
+    }
+    Ok(None)
+}
+
+/// What a file has, and where its samples are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Index {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub format: Format,
+    /// The offset and length of the samples.
+    pub data: (u64, u64),
+    /// The file ends before its samples do.
+    pub cut: bool,
+}
+
+impl Index {
+    /// Reads everything but the samples.
+    pub fn open(source: &mut (impl Read + Seek)) -> Result<Index> {
+        let failed = |error: std::io::Error| Error(format!("reading: {error}"));
+        let length = source.seek(SeekFrom::End(0)).map_err(failed)?;
+        let mut read = |offset: u64, count: u64| -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            source.seek(SeekFrom::Start(offset)).map_err(failed)?;
+            source.take(count).read_to_end(&mut bytes).map_err(failed)?;
+            Ok(bytes)
+        };
+        let head = read(0, 12)?;
+        if !head.starts_with(b"RIFF") || head.get(8..12) != Some(b"WAVE") {
+            return err("not a RIFF/WAVE file");
+        }
+        let (mut format, mut data) = (None, None);
+        let mut pos = 12u64;
+        while pos + 8 <= length && (format.is_none() || data.is_none()) {
+            let head = read(pos, 8)?;
+            let size = u64::from(u32_at(&head, 4)?);
+            pos += 8;
+            match &head[..4] {
+                // Longer ones have nothing more that is looked at.
+                b"fmt " => format = Some(parse_fmt(&read(pos, size.min(1024))?)?),
+                b"data" => {
+                    // Programs that cannot go back leave all bits set.
+                    let cut = size > length - pos && size != u32::MAX.into();
+                    data = Some((pos, size.min(length - pos), cut));
+                }
+                _ => {}
+            }
+            pos += size + (size & 1);
+        }
+        let format = format.ok_or_else(|| Error("WAVE file has no fmt chunk".into()))?;
+        let (offset, size, cut) =
+            data.ok_or_else(|| Error("WAVE file has no data chunk".into()))?;
+        if format.channels == 0 {
+            return err("WAVE file declares zero channels");
+        }
+        if format.block_align as usize != format.channels as usize * format.format.bytes() {
+            return err(format!(
+                "WAVE block alignment {} does not match {} channels of {}",
+                format.block_align,
+                format.channels,
+                format.format.bits()
+            ));
+        }
+        Ok(Index {
+            channels: format.channels,
+            sample_rate: format.sample_rate,
+            format: format.format,
+            data: (offset, size),
+            cut,
+        })
+    }
+}
+
 fn encode(channels: u16, sample_rate: u32, samples: &[f32], format: Format) -> Vec<u8> {
     let channels = channels.max(1);
     let width = format.bytes();
@@ -435,8 +535,7 @@ fn encode(channels: u16, sample_rate: u32, samples: &[f32], format: Format) -> V
         })),
         Format::I16 => {
             for &v in samples {
-                let q = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                out.extend_from_slice(&q.to_le_bytes());
+                out.extend_from_slice(&to_pcm16(v).to_le_bytes());
             }
         }
         Format::I24 => {
@@ -474,12 +573,12 @@ mod tests {
 
     #[test]
     fn finds_the_data_of_any_format() {
+        let find = |file: &[u8]| find_data(&mut std::io::Cursor::new(file)).unwrap();
         let mut file = b"RIFF____WAVEfmt \x03\0\0\0abc\0data\x04\0\0\0wxyzLIST".to_vec();
-        assert_eq!(data_chunk(&file), Some(&b"wxyz"[..]));
+        assert_eq!(find(&file), Some((32, 4)));
         file[28] = 0xff;
-        assert_eq!(data_chunk(&file), Some(&b"wxyzLIST"[..]));
-        assert_eq!(data_chunk(&file[..24]), None);
-        assert_eq!(data_chunk(b"RIFF"), None);
+        assert_eq!(find(&file), Some((32, 8)));
+        assert_eq!((find(&file[..24]), find(b"RIFF")), (None, None));
     }
 
     #[test]

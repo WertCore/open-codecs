@@ -62,6 +62,9 @@ fn main() -> ExitCode {
         return usage();
     }
     let input = files.remove(0);
+    if let Some(Err(error)) = files.first().map(|output| oc_cli::output::check_paths(&input, output)) {
+        return fail(format!("{input}: {error}"));
+    }
     let mut output = Output::new(files.pop(), limit);
 
     // Named directly: the registry would link every other codec too.
@@ -231,8 +234,7 @@ fn main() -> ExitCode {
             Err(error) => return fail(error),
         }
     }
-    // Also if there was no frame.
-    if let Err(error) = output.open() {
+    if let Err(error) = output.finish() {
         return fail(error);
     }
     let seconds = start.elapsed().as_secs_f64();

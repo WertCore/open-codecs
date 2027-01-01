@@ -109,6 +109,45 @@ pub fn is_dts(data: &[u8], within: usize) -> bool {
     }
 }
 
+/// What [`find_unit`] sees at the start of some data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// An access unit. At the end of a stream it can go on after the data.
+    Unit(Range<usize>),
+    /// Not enough to tell; there is no unit in this many bytes at the start.
+    More(usize),
+}
+
+/// The first access unit in `data`, which is a part of a raw stream. `last` says
+/// that nothing comes after it.
+pub fn find_unit(data: &[u8], last: bool) -> Found {
+    // The longest header that is looked at, and padding before it.
+    const AHEAD: usize = 36;
+    let mut position = 0;
+    while position + 10 <= data.len() {
+        let rest = &data[position..];
+        // Every sync word starts with one of these.
+        if !matches!(rest[0], 0x7f | 0xfe | 0x1f | 0xff | 0x64) {
+            position += 1;
+            continue;
+        }
+        if !last && rest.len() < AHEAD {
+            break;
+        }
+        let Some((core, list)) = substreams(rest) else {
+            position += 1;
+            continue;
+        };
+        let end = list.last().or(core.as_ref()).map_or(0, |range| range.end);
+        // Another substream could follow.
+        if !last && end.saturating_add(AHEAD) > rest.len() {
+            break;
+        }
+        return Found::Unit(position..position.saturating_add(end));
+    }
+    Found::More(position)
+}
+
 /// Iterator over the access units of a raw stream.
 ///
 /// Bytes that belong to no unit (padding, damage) are skipped. A unit cut
@@ -132,23 +171,18 @@ impl<'a> Iterator for Units<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
-        while self.position + 10 <= self.data.len() {
-            let rest = &self.data[self.position..];
-            // Every sync word starts with one of these.
-            if !matches!(rest[0], 0x7f | 0xfe | 0x1f | 0xff | 0x64) {
-                self.position += 1;
-                continue;
+        let rest = &self.data[self.position..];
+        match find_unit(rest, true) {
+            Found::Unit(range) => {
+                let end = range.end.min(rest.len());
+                self.position += end;
+                Some(&rest[range.start..end])
             }
-            let Some((core, list)) = substreams(rest) else {
-                self.position += 1;
-                continue;
-            };
-            let end = list.last().or(core.as_ref()).map_or(0, |range| range.end);
-            let end = end.min(rest.len());
-            self.position += end;
-            return Some(&rest[..end]);
+            Found::More(skipped) => {
+                self.position += skipped;
+                None
+            }
         }
-        None
     }
 }
 
@@ -185,6 +219,25 @@ mod tests {
         assert!(is_dts(&late, 7) && !is_dts(&late, 6));
         assert!(!is_dts(&[&unit[..], &[0; 40]].concat(), 0));
         assert!(is_dts(b"DTSHDHDR", 0) && !is_dts(&[], 0));
+    }
+
+    #[test]
+    fn a_unit_in_a_part_of_a_stream_waits_for_its_end() {
+        let mut unit = [0; 16];
+        unit[..4].copy_from_slice(&SYNC_SUBSTREAM.to_be_bytes());
+        unit[5..9].copy_from_slice(&(9u32 << 21 | 15 << 5).to_be_bytes());
+        let stream = [&[0; 3][..], &unit.repeat(8)].concat();
+        // A second substream has to have a higher index, so each is a unit.
+        for end in 0..=stream.len() {
+            let found = find_unit(&stream[..end], false);
+            assert!(
+                matches!(found, Found::Unit(ref range) if *range == (3..19))
+                    || matches!(found, Found::More(n) if n <= 3)
+            );
+        }
+        assert_eq!(find_unit(&stream, false), Found::Unit(3..19));
+        assert_eq!(find_unit(&stream[..15], true), Found::Unit(3..19));
+        assert_eq!(find_unit(&stream[..9], true), Found::More(0));
     }
 
     #[test]

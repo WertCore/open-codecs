@@ -1,13 +1,41 @@
-//! The raw video file that the decoder tools write.
+//! The files that the tools write: each is opened for the first thing that was
+//! decoded, so that a run which decodes nothing leaves an older one as it is.
 
 use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 
 use oc_media::{Frame, FrameInfo};
 
+/// An error if both are the same file, whatever they are called.
+pub fn check_paths(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(), String> {
+    if is_same(input.as_ref(), output.as_ref()) {
+        return Err("the output would overwrite the input".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_same(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let file = |path| std::fs::metadata(path).ok().filter(|file| file.is_file());
+    match (file(a), file(b)) {
+        (Some(a), Some(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_same(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Where frames go: to a file, if there is one, and into the count. Each is
 /// written as it comes, so that only one is held, however long the video is.
-/// If decoding fails, the ones before that remain.
+/// If decoding fails, the ones before that remain, and dropping this says so.
 pub struct Output {
     path: Option<String>,
     /// Open from the first frame on, so that a stream which cannot be decoded
@@ -39,8 +67,16 @@ impl Output {
         self.frames >= self.limit
     }
 
-    /// Creates the file, if no frame has done it.
-    pub fn open(&mut self) -> Result<(), String> {
+    /// An error if frames were wanted and there is none.
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.file = None;
+        if self.frames == 0 && self.limit > 0 {
+            return Err("no picture could be decoded".into());
+        }
+        Ok(())
+    }
+
+    fn open(&mut self) -> Result<(), String> {
         if let (Some(path), None) = (&self.path, &self.file) {
             self.file = Some(File::create(path).map_err(|error| format!("{path}: {error}"))?);
         }
@@ -79,5 +115,14 @@ impl Output {
     /// What the first frame looks like.
     pub fn first(&self) -> Option<&FrameInfo> {
         self.first.as_ref()
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if let (Some(path), Some(_)) = (&self.path, &self.file) {
+            let frames = self.frames;
+            eprintln!("{path}: has the {frames} picture(s) before the error");
+        }
     }
 }

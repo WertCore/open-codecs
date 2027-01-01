@@ -163,7 +163,8 @@ Lossless frames that depend on the first two have `Frame::lossless` false.
 ## Damaged input
 
 A frame that breaks a rule is an error with a name; a damaged extension is left out
-and reported in `Frame::dropped`. All sizes are bounded by the width of their fields
+and reported in `Frame::dropped`. `ocaudio` writes silence for a unit that does not
+decode, or not in the format of the track, and reports it. All sizes are bounded by the width of their fields
 or by the data, and the smoothing buffer by the size a stream may declare (240 kB).
 The tests damage their own streams, and with `OC_DTS_SAMPLES` the public ones.
 
@@ -183,8 +184,9 @@ the public ones repeated:
 | Master Audio 7.1, 24 bit, 96 kHz | 32 s | 0.37 | 0.52 |
 | Master Audio 5.1, 16 bit, 192 kHz | 32 s | 0.60 | 0.90 |
 
-Our program reads the whole input first; its peak memory is the size of that and
-about 2 MB. FFmpeg takes 16 MB in all. There is no code for a certain processor:
+The decoder holds about 2 MB. `ocaudio` needs 3 to 5 MB for a Master Audio file of 63 MB,
+raw, in WAVE, Matroska or MP4, where FFmpeg takes 16 MB. From MPEG-TS it has the whole file
+in memory, about three times over (205 MB for 66 MB). There is no code for a certain processor:
 loops of fixed size vectorise on each, with AVX2 where it is found. The output is the
 same bit for bit on ARM64 and on x86_64 (under Rosetta); the speed on a real x86_64
 processor is not known.
