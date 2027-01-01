@@ -189,6 +189,9 @@ pub struct SampleEntry {
     pub vp9_c: Option<Vec<u8>>,
     pub colr: Option<Colr>,
     pub pasp: Option<(u32, u32)>,
+    /// The two bytes of a `fiel` box of a QuickTime file: how many fields a
+    /// picture has, and a number for their order.
+    pub fields: Option<(u8, u8)>,
     pub btrt: Option<(u32, u32, u32)>,
     pub compressor: String,
     /// Audio sample rate, as a 16.16 fixed point value from an `mp4a` entry.
@@ -307,6 +310,7 @@ impl SampleEntry {
                 b"esds" => entry.esds = Some(payload.to_vec()),
                 // An ICC profile may come first.
                 b"colr" => entry.colr = Colr::parse(payload).or(entry.colr),
+                b"fiel" => entry.fields = payload.get(..2).map(|fields| (fields[0], fields[1])),
                 b"pasp" => {
                     if payload.len() >= 8 {
                         let mut pb = Buf::new(payload);
@@ -395,6 +399,12 @@ impl SampleEntry {
 
     pub fn codec_name(&self) -> String {
         fourcc(&self.fourcc)
+    }
+
+    /// Whether the field that is stored first has the second line of the
+    /// picture, and not the first one.
+    pub fn is_bottom_field_first(&self) -> bool {
+        matches!(self.fields, Some((2, 6 | 14)))
     }
 
     /// True when this entry describes MPEG audio.
@@ -665,6 +675,18 @@ mod audio_tests {
             entry.extend_from_slice(children);
             let entry = SampleEntry::parse_sound(&entry).unwrap();
             assert_eq!(entry.alac_cookie.as_deref(), Some(&config[..]), "version {version}");
+        }
+    }
+
+    #[test]
+    fn a_visual_entry_says_how_its_fields_are_stored() {
+        for (order, bottom) in [(0, false), (1, false), (6, true), (9, false), (14, true)] {
+            let mut data = vec![0u8; 4 + 78];
+            data[..4].copy_from_slice(b"mjpa");
+            data.extend([0, 0, 0, 10, b'f', b'i', b'e', b'l', 2, order]);
+            let entry = SampleEntry::parse(&data).unwrap();
+            assert_eq!(entry.fields, Some((2, order)));
+            assert_eq!(entry.is_bottom_field_first(), bottom, "{order}");
         }
     }
 
