@@ -198,7 +198,8 @@ impl Track {
                     result.map_err(|error| error.to_string())
                 };
                 let length = config.frame_length;
-                play(packets, &mut span, channels, length, decode, |s| {
+                play(packets, &mut span, channels, length, decode, |silent, s| {
+                    writer.silence(silent, s.len())?;
                     writer.integers(s)
                 })
             }
@@ -215,9 +216,17 @@ impl Track {
                         .map(|()| packet.len())
                         .map_err(|error| error.to_string())
                 };
-                play(packets, &mut span, channels, AAC_FRAME, decode, |s| {
-                    writer.floats(s)
-                })
+                play(
+                    packets,
+                    &mut span,
+                    channels,
+                    AAC_FRAME,
+                    decode,
+                    |silent, s| {
+                        writer.silence(silent, s.len())?;
+                        writer.floats(s)
+                    },
+                )
             }
             Codec::Vorbis { decoder, longest } => {
                 let order = oc_vorbis::wave_output_order(channels);
@@ -231,9 +240,17 @@ impl Track {
                     }
                     Ok(packet.len())
                 };
-                play(packets, &mut span, channels, *longest, decode, |s| {
-                    writer.floats(s)
-                })
+                play(
+                    packets,
+                    &mut span,
+                    channels,
+                    *longest,
+                    decode,
+                    |silent, s| {
+                        writer.silence(silent, s.len())?;
+                        writer.floats(s)
+                    },
+                )
             }
             Codec::Integers {
                 bits,
@@ -257,7 +274,8 @@ impl Track {
                     }
                     Ok(packet.len())
                 };
-                play(packets, &mut span, channels, 0, decode, |s| {
+                play(packets, &mut span, channels, 0, decode, |silent, s| {
+                    writer.silence(silent, s.len())?;
                     writer.integers(s)
                 })
             }
@@ -276,7 +294,8 @@ impl Track {
                         .map_err(|error| error.to_string())?;
                     Ok(packet.len())
                 };
-                play(packets, &mut span, channels, 0, decode, |s| {
+                play(packets, &mut span, channels, 0, decode, |silent, s| {
+                    writer.silence(silent, s.len())?;
                     writer.floats(s)
                 })
             }

@@ -109,6 +109,23 @@ impl Writer {
         self.append(written)
     }
 
+    /// Silence of so many samples per channel, if that and `next` samples after it
+    /// have room.
+    pub fn silence(&mut self, frames: u64, next: usize) -> Result<(), String> {
+        const ZEROS: usize = 16 << 10;
+        let mut left = frames.saturating_mul(self.format.channels.into());
+        self.has_room_for(left.saturating_add(next as u64))?;
+        while left > 0 {
+            let count = left.min(ZEROS as u64) as usize;
+            match self.format.bits {
+                Some(_) => self.integers(&[0; ZEROS][..count])?,
+                None => self.floats(&[0.0; ZEROS][..count])?,
+            }
+            left -= count as u64;
+        }
+        Ok(())
+    }
+
     fn append(&mut self, written: u64) -> Result<(), String> {
         if self.bytes.is_empty() {
             return Ok(());

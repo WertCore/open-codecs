@@ -16,7 +16,7 @@ pub use track::{open, Codec, Track};
 pub struct Played {
     /// Samples per channel that were written.
     pub frames: u64,
-    /// Packets that were decoded.
+    /// Packets that were decoded and have sound.
     pub good: u64,
     /// Packets that could not be, and became silence of their length.
     pub damaged: u64,
@@ -58,7 +58,8 @@ impl Span {
     }
 }
 
-/// Decodes all packets, and gives the samples in the span to `sink`. A packet
+/// Decodes all packets, and gives the samples in the span to `sink`, after so many
+/// frames of silence. A packet
 /// that `decode` fails for is silence of its length, which is `length` unless the
 /// container has one. `decode` returns how much of the packet it took, if that is
 /// where the next one starts.
@@ -68,14 +69,14 @@ fn play<T: Copy + Default>(
     channels: usize,
     length: u32,
     mut decode: impl FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>,
-    mut sink: impl FnMut(&[T]) -> Result<(), String>,
+    mut sink: impl FnMut(u64, &[T]) -> Result<(), String>,
 ) -> Result<Played, String> {
     let mut played = Played::default();
     let mut packet = Vec::new();
     let mut samples = Vec::new();
     let mut number = 0;
-    // Silence from before the first good packet, which may never come.
-    let mut waiting = Vec::new();
+    // Frames of silence before the first sound, which may never come.
+    let mut waiting = 0u64;
     let mut decoded = false;
     while span.left > 0 {
         let Some(frames) = packets.next(&mut packet)? else {
@@ -94,10 +95,9 @@ fn play<T: Copy + Default>(
         }
         match result {
             Ok(used) => {
-                played.good += 1;
-                if !decoded && !samples.is_empty() {
+                if !samples.is_empty() {
+                    played.good += 1;
                     decoded = true;
-                    sink(&std::mem::take(&mut waiting))?;
                 }
                 if packets.depend_on_decoding() {
                     packets.back(packet.len() - used)?;
@@ -121,11 +121,12 @@ fn play<T: Copy + Default>(
             }
         }
         let heard = span.cut(trimmed(&samples, channels, packets.trim), channels);
-        played.frames += (heard.len() / channels) as u64;
+        let frames = (heard.len() / channels) as u64;
+        played.frames += frames;
         if decoded {
-            sink(heard)?;
+            sink(std::mem::take(&mut waiting), heard)?;
         } else {
-            waiting.extend_from_slice(heard);
+            waiting = waiting.saturating_add(frames);
         }
     }
     // What is known only now.
