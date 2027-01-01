@@ -297,8 +297,8 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
             })
         }
         "A_VORBIS" => {
-            // CodecPrivate is the packed header configuration (RFC 5215
-            // section 3.1.1): the identification, comment and setup
+            // CodecPrivate is the count and the Xiph-laced lengths of the
+            // header packets: the identification, comment and setup
             // packets, then one packet per frame.
             let headers =
                 oc_vorbis::parse_packed_headers(track.codec_private).map_err(|e| e.to_string())?;
