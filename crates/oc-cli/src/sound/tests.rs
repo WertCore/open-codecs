@@ -574,3 +574,153 @@ fn edits_cut_only_what_they_can_tell_apart() {
     let coarse = presented(&track(24000, 50, 9600), 600, 48000);
     assert_eq!(coarse, (100, Some(768000)));
 }
+
+/// Example 2 of RFC 9639, D.2: frames of 16 and 3 stereo samples.
+const FLAC: &[u8] = include_bytes!("../../../oc-flac/tests/data/rfc9639_example_2.flac");
+const FLAC_FRAMES: [std::ops::Range<usize>; 2] = [136..204, 204..227];
+
+/// The sample values after the header of a WAVE file with two channels.
+fn flac_samples(name: &str) -> Vec<i16> {
+    samples(&convert(name, FLAC, false).1.unwrap())
+}
+
+#[test]
+fn flac_files_are_checked_against_their_sum() {
+    let (played, written) = convert("flac", FLAC, false);
+    let played = played.unwrap();
+    assert!(played.is_whole() && played.checksum == Some(true));
+    assert_eq!((played.frames, played.good), (19, 2));
+    let all = samples(&written.unwrap());
+    assert_eq!((all.len(), &all[..4]), (38, &[10372, 6070, 18041, 10545][..]));
+
+    let mut file = FLAC.to_vec();
+    file[30] ^= 1;
+    let (played, _) = convert("flac_sum", &file, false);
+    let played = played.unwrap();
+    assert!(!played.is_whole() && played.checksum == Some(false));
+    // Without a sum there is nothing to say.
+    file[26..42].fill(0);
+    let (played, _) = convert("flac_no_sum", &file, false);
+    let played = played.unwrap();
+    assert!(played.is_whole() && played.checksum.is_none());
+
+    // No signature, and something in front.
+    let start = [&[7; 9], &FLAC[136..]].concat();
+    let (played, written) = convert("flac_start", &start, false);
+    assert!(played.unwrap().is_whole());
+    assert_eq!(samples(&written.unwrap()), all);
+}
+
+#[test]
+fn flac_frames_that_are_missing() {
+    let all = flac_samples("flac_want1");
+    // The first frame says what the second does not start with.
+    let mut file = FLAC.to_vec();
+    file[150] ^= 1;
+    let (played, written) = convert("flac_first", &file, false);
+    let played = played.unwrap();
+    assert_eq!((played.frames, played.damaged, played.missing), (19, 1, 0));
+    assert!(played.first_error.unwrap().starts_with("byte 136: "));
+    assert_eq!(samples(&written.unwrap()), [&[0; 32], &all[32..]].concat());
+
+    let (played, written) = convert("flac_cut", &FLAC[..220], false);
+    let played = played.unwrap();
+    assert_eq!((played.frames, played.missing), (16, 1));
+    assert!(!played.is_whole());
+    assert_eq!(samples(&written.unwrap()), all[..32]);
+
+    let (played, written) = convert("flac_none", &FLAC[..150], false);
+    assert!(played.is_err() && written.is_none());
+}
+
+/// A WAVE file has one format.
+#[test]
+fn a_flac_stream_that_changes_ends_with_an_error() {
+    let mono = include_bytes!("../../../oc-flac/tests/data/rfc9639_example_3.flac");
+    let (played, written) = convert("flac_mono", &[FLAC, &mono[42..]].concat(), false);
+    let error = played.unwrap_err();
+    assert!(error.contains("from 2 to 1 channels"), "{error}");
+    assert_eq!(samples(&written.unwrap()), flac_samples("flac_want2"));
+}
+
+#[test]
+fn flac_packets_in_containers() {
+    let all = flac_samples("flac_want3");
+    let blocks = &FLAC[4..136];
+    let packets = FLAC_FRAMES.map(|range| &FLAC[range]);
+
+    let page = |number: u32, bos, eos, serial, data: &[u8]| {
+        let segments = vec![255; data.len() / 255];
+        let segments = [&segments[..], &[(data.len() % 255) as u8]].concat();
+        oc_ogg::Page {
+            continued: false,
+            bos,
+            eos,
+            granulepos: 0,
+            serial,
+            sequence: number,
+            segments: &segments,
+            data,
+        }
+        .to_bytes()
+    };
+    let first = [b"\x7fFLAC\x01\0\0\0", &FLAC[..42]].concat();
+    let ogg = |serial| {
+        [
+            page(0, true, false, serial, &first),
+            // Another stream between the two.
+            page(0, true, false, 99, b"something else"),
+            page(1, false, false, serial, &FLAC[68..130]),
+            page(2, false, false, serial, packets[0]),
+            page(1, false, true, 99, &[0xff; 20]),
+            page(3, false, true, serial, packets[1]),
+        ]
+        .concat()
+    };
+    let (played, written) = convert("flac_ogg", &ogg(1), false);
+    let played = played.unwrap();
+    assert!(played.is_whole() && played.checksum == Some(true));
+    assert_eq!(samples(&written.unwrap()), all);
+    // Two streams, one after the other.
+    let (played, written) = convert("flac_chain", &[ogg(1), ogg(2)].concat(), false);
+    assert_eq!(played.unwrap().good, 4);
+    assert_eq!(samples(&written.unwrap()), [&all[..], &all].concat());
+    let cut = ogg(1);
+    let (played, _) = convert("flac_ogg_cut", &cut[..cut.len() - 60], false);
+    assert!(!played.unwrap().is_whole());
+
+    let mut table = words(&[0, 2, 0, 19, 0, 0]);
+    table.extend([68, 16, 23, 3]);
+    let box_ = atom(b"dfLa", &[&[0; 4], blocks].concat());
+    for cookie in [box_, Vec::new()] {
+        let chunks = [caf_chunk(b"kuki", &cookie), caf_chunk(b"pakt", &table)];
+        let file = caf(b"flac", [0, 0, 0, 2, 0], &chunks, &packets.concat());
+        let (played, written) = convert("flac_caf", &file, false);
+        let played = played.unwrap();
+        assert!(played.is_whole() && played.checksum.is_some() != cookie.is_empty());
+        assert_eq!(samples(&written.unwrap()), all);
+    }
+
+    let tracks = [oc_mkv::mux::MuxTrack {
+        number: 1,
+        kind: oc_mkv::TrackKind::Audio,
+        codec_id: "A_FLAC",
+        codec_private: &FLAC[..136],
+        width: 0,
+        height: 0,
+        sample_rate: 44100.0,
+        channels: 2,
+        bit_depth: 16,
+        default_duration_ns: 0,
+    }];
+    let sample = |number: usize| oc_mkv::mux::MuxSample {
+        track_number: 1,
+        pts_ns: 362_812 * number as i64,
+        data: packets[number],
+        keyframe: true,
+    };
+    let file = oc_mkv::mux::mux(&tracks, &[sample(0), sample(1)]);
+    let (played, written) = convert("flac_mkv", &file, false);
+    assert_eq!(played.unwrap().checksum, Some(true));
+    assert_eq!(samples(&written.unwrap()), all);
+}

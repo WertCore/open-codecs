@@ -95,12 +95,13 @@ pub struct Reader<R> {
     at: u64,
     /// The sample that should follow, if there is a way to know.
     expected: Option<u64>,
-    /// The size of all blocks of a stream with one.
+    /// The size of all blocks of a stream with one, seen in a frame before the last.
     block_size: Option<u32>,
     /// Whether frames that say they have a fixed size are numbered by their first
     /// sample, as in old files with variable block sizes (RFC 9639, B.1).
     sample_numbers: bool,
-    last_number: Option<u64>,
+    /// The number and the block size of the last frame, if nothing was lost since.
+    last: Option<(u64, u32)>,
     /// What is read for a frame at first.
     size: usize,
     /// Work on what looked like frames and was not.
@@ -129,7 +130,7 @@ impl<R: Read + Seek> Reader<R> {
             expected: None,
             block_size: None,
             sample_numbers: false,
-            last_number: None,
+            last: None,
             size: 4096,
             wasted: 0,
             scratch: Vec::new(),
@@ -283,18 +284,20 @@ impl<R: Read + Seek> Reader<R> {
             Ok(decoded) => decoded,
             Err(error) => return self.resync(error),
         };
-        if let (false, Some(last), Some(expected)) =
-            (header.variable, self.last_number, self.expected)
+        if let (false, Some((last, size)), Some(expected)) =
+            (header.variable, self.last, self.expected)
         {
             // The second frame shows what is counted.
             if (last + 1 == header.number) != (expected == header.number) {
                 self.sample_numbers = expected == header.number;
             }
+            if last + 1 == header.number {
+                self.block_size = Some(size);
+            }
         }
-        self.block_size.get_or_insert(header.block_size);
         let sample = self.position(&header);
         self.expected = Some(sample + u64::from(header.block_size));
-        self.last_number = Some(header.number);
+        self.last = Some((header.number, header.block_size));
         self.at += size as u64;
         // Enough for a frame that is half as long again, without much to move.
         self.size = (self.size - self.size / 16).max(size + size / 2);
@@ -308,6 +311,8 @@ impl<R: Read + Seek> Reader<R> {
         }
         let of_info = || self.info().map(|info| info.max_block);
         let size = self.block_size.or_else(of_info);
+        // STREAMINFO can be wrong.
+        let size = size.filter(|&size| size >= header.block_size);
         header.number * u64::from(size.unwrap_or(header.block_size))
     }
 
@@ -395,7 +400,7 @@ impl<R: Read + Seek> Reader<R> {
         let is_tag = [&b"TAG"[..], b"APETAGEX", b"ID3", b"LYRICSBEGIN"]
             .iter()
             .any(|tag| rest.starts_with(tag));
-        if rest.is_empty() && self.missing() == 0 || is_tag && self.last_number.is_some() {
+        if rest.is_empty() && self.missing() == 0 || is_tag && self.last.is_some() {
             self.at = self.length;
             return Ok(None);
         }
@@ -410,7 +415,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             None => self.missing(),
         };
-        self.last_number = None;
+        self.last = None;
         match found {
             Some((at, header)) => {
                 self.at = at;
@@ -447,7 +452,7 @@ impl<R: Read + Seek> Reader<R> {
     /// numbers in the frames to go up; in any case it ends.
     pub fn seek(&mut self, sample: u64) -> io::Result<Option<u64>> {
         self.wasted = 0;
-        if self.last_number.is_none() || self.block_size.is_none() {
+        if self.last.is_none() || self.block_size.is_none() {
             // The first two frames show how they are numbered.
             self.go_to(self.start, None);
             for _ in 0..2 {
@@ -496,7 +501,7 @@ impl<R: Read + Seek> Reader<R> {
     fn go_to(&mut self, at: u64, expected: Option<u64>) {
         self.at = at;
         self.expected = expected;
-        self.last_number = None;
+        self.last = None;
     }
 
     /// [`Reader::next`] without the samples.

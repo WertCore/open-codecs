@@ -376,7 +376,6 @@ impl SampleEntry {
                     // AudioSpecificConfig can walk it themselves.
                     entry.esds = Some(payload.to_vec());
                 }
-                b"dfLa" => entry.flac_blocks = payload.get(4..).map(<[u8]>::to_vec),
                 b"btrt" => {
                     if payload.len() >= 12 {
                         let mut pb = Buf::new(payload);
@@ -387,7 +386,10 @@ impl SampleEntry {
             }
         }
         if fourcc == *b"alac" {
-            entry.alac_cookie = alac_cookie(data);
+            entry.alac_cookie = full_box(data, "alac");
+        }
+        if fourcc == *b"fLaC" {
+            entry.flac_blocks = full_box(data, "dfLa");
         }
         Ok(entry)
     }
@@ -429,14 +431,15 @@ impl SampleEntry {
     }
 }
 
-/// The configuration in an Apple Lossless entry. QuickTime writes entries of
-/// version 1 and 2, which have more fields before the children, and puts the
-/// configuration in a `wave` atom. An ISO file can say version 1 without having
-/// the fields, so look for the children in both places.
+/// The contents of the box `name` in an Apple Lossless or FLAC entry, without its
+/// version. QuickTime writes entries of version 1 and 2, which have more fields
+/// before the children, and puts the configuration in a `wave` atom. An ISO file
+/// can say version 1 without having the fields, so look for the children in both
+/// places.
 ///
 /// The entry's own rate and sample size are not to be relied on: the rate has
 /// 16 bits, and encoders write 16 for every sample size.
-fn alac_cookie(data: &[u8]) -> Option<Vec<u8>> {
+fn full_box(data: &[u8], name: &str) -> Option<Vec<u8>> {
     let version = data.get(12..14)?;
     let extra = match version {
         [0, 1] => 16,
@@ -445,7 +448,7 @@ fn alac_cookie(data: &[u8]) -> Option<Vec<u8>> {
     };
     let config = |children: &[u8]| {
         // Behind the version and flags of a full box.
-        let config = super::find_child(children, "alac").and_then(|payload| payload.get(4..));
+        let config = super::find_child(children, name).and_then(|payload| payload.get(4..));
         config.map(<[u8]>::to_vec)
     };
     [extra, 0].into_iter().find_map(|skip| {
@@ -631,6 +634,18 @@ mod audio_tests {
             entry.extend_from_slice(children);
             let entry = SampleEntry::parse_sound(&entry).unwrap();
             assert_eq!(entry.alac_cookie.as_deref(), Some(&config[..]), "version {version}");
+        }
+    }
+
+    #[test]
+    fn finds_the_metadata_of_a_flac_entry() {
+        for version in [0, 1] {
+            let mut entry = audio_entry(&[]);
+            entry[..4].copy_from_slice(b"fLaC");
+            entry[13] = version;
+            entry.extend(b"\0\0\0\x0fdfLa\0\0\0\0abc");
+            let entry = SampleEntry::parse_sound(&entry).unwrap();
+            assert_eq!(entry.flac_blocks.as_deref(), Some(&b"abc"[..]));
         }
     }
 
