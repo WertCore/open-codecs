@@ -16,6 +16,7 @@
 //! Written from ETSI TS 102 366 V1.4.1, whose clauses and tables the comments name.
 //! Reduced sample rates are as in V1.2.1. What the decoder does in order:
 //!
+//! * `stream` - finds the frames of a raw stream;
 //! * `header` - finds out what a frame is and whether it is intact;
 //! * `frame` - reads the blocks of a frame, with `alloc` for the bits of each
 //!   mantissa, `mantissa`, and `coupling` and `extension` for the coefficients that
@@ -35,6 +36,7 @@ mod header;
 mod layout;
 mod mantissa;
 mod noise;
+pub mod stream;
 mod tables;
 mod transform;
 mod transient;
@@ -132,6 +134,67 @@ pub struct Sound {
     pub speakers: Vec<Speaker>,
 }
 
+/// What an access unit says about its sound, without decoding it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Description {
+    /// That of the first frame.
+    pub header: Header,
+    pub speakers: Vec<Speaker>,
+    /// Samples per channel.
+    pub samples: usize,
+    /// Bits per second of the first programme.
+    pub bit_rate: u32,
+    /// Frames with more channels for the first one.
+    pub dependent: usize,
+    /// Other programmes, which are not decoded.
+    pub others: usize,
+}
+
+impl Description {
+    /// Describes the first access unit of a packet, and how much sound all of it has.
+    pub fn of(packet: &[u8]) -> Result<Description> {
+        let in_order = stream::in_order(packet);
+        let mut data = &in_order[..];
+        // The frames of the first unit.
+        let mut headers: Vec<Header> = Vec::new();
+        let (mut others, mut units, mut bytes) = (0, 0, 0);
+        let mut is_ours = false;
+        while !data.is_empty() {
+            let header = Header::parse(data)?;
+            data = data.get(header.size..).unwrap_or_default();
+            if header.kind == Kind::Independent {
+                is_ours = starts_unit_of(&header);
+                units += usize::from(is_ours);
+                others += usize::from(!is_ours && units == 1);
+            }
+            if is_ours {
+                bytes += header.size;
+                if units == 1 {
+                    headers.push(header);
+                }
+            }
+        }
+        let places = layout::of_unit(&headers)?;
+        let header = headers
+            .first()
+            .ok_or(Error::Malformed("there is no frame of the first programme"))?;
+        let samples = units * header.samples();
+        let bits = 8 * bytes as u64 * u64::from(header.sample_rate);
+        Ok(Description {
+            speakers: places.iter().map(|place| place.0).collect(),
+            samples,
+            bit_rate: (bits / samples as u64) as u32,
+            dependent: headers.len() - 1,
+            others,
+            header: header.clone(),
+        })
+    }
+}
+
+fn starts_unit_of(header: &Header) -> bool {
+    header.kind == Kind::Independent && (!header.enhanced || header.substream == 0)
+}
+
 /// A substream: the frame that was read last, and what its channels go on with.
 struct Substream {
     frame: Box<Frame>,
@@ -199,7 +262,9 @@ impl Decoder {
         result
     }
 
-    fn decode_units(&mut self, mut data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
+    fn decode_units(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
+        let in_order = stream::in_order(data);
+        let mut data = &in_order[..];
         let mut sound: Option<Sound> = None;
         // The frames of the unit that are read, and whether more may come.
         let mut count = 0;
@@ -212,7 +277,7 @@ impl Decoder {
             data = &data[header.size..];
             if header.kind == Kind::Independent {
                 // Other programmes are skipped.
-                let is_ours = !header.enhanced || header.substream == 0;
+                let is_ours = starts_unit_of(&header);
                 if is_ours && count > 0 {
                     self.finish(count, &mut sound, out)?;
                     count = 0;
@@ -349,20 +414,7 @@ impl Decoder {
                 return Ok(());
             }
         }
-        let mut places: Vec<(Speaker, (usize, usize))> = Vec::new();
-        for (substream, header) in headers.clone().enumerate() {
-            let speakers = layout::of_frame(header);
-            let speakers = speakers.ok_or(Error::Malformed("a wrong number of channels"))?;
-            for (speaker, channel) in speakers {
-                // What dependent substreams have replaces what was there (clause E.2.8.2).
-                places.retain(|place| place.0 != speaker);
-                places.push((speaker, (substream, channel)));
-            }
-        }
-        if places.len() > MAX_CHANNELS {
-            return Err(Error::Malformed("more than 16 channels"));
-        }
-        places.sort();
+        let places = layout::of_unit(headers)?;
         let speakers: Vec<Speaker> = places.iter().map(|place| place.0).collect();
         let inputs = places.iter().map(|place| place.1).collect();
         let levels = self.substreams[0].frame.header.mix;

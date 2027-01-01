@@ -2,6 +2,7 @@
 //! for fewer speakers (clauses 6.8, E.1.3.1.8 and E.2.8).
 
 use crate::header::{Header, MixLevels};
+use crate::{Error, Result};
 
 /// Where a channel belongs, in the order that WAVE files have, and after that what
 /// these have no place for.
@@ -72,7 +73,7 @@ const MAP: [&[Speaker]; 16] = [
 
 /// The speakers for the coded channels of a frame with their places in it, or `None`
 /// if its map has another number of channels.
-pub fn of_frame(header: &Header) -> Option<Vec<(Speaker, usize)>> {
+fn of_frame(header: &Header) -> Option<Vec<(Speaker, usize)>> {
     let full = header.full_channels();
     let place = |channel: usize| {
         if channel < full {
@@ -93,6 +94,27 @@ pub fn of_frame(header: &Header) -> Option<Vec<(Speaker, usize)>> {
     };
     let is_right = speakers.len() == header.channels();
     is_right.then(|| speakers.into_iter().zip((0..).map(place)).collect())
+}
+
+/// The speakers of a unit in the order in which they come out, each with its
+/// substream and the channel of that.
+pub fn of_unit<'a>(
+    headers: impl IntoIterator<Item = &'a Header>,
+) -> Result<Vec<(Speaker, (usize, usize))>> {
+    let mut places: Vec<(Speaker, (usize, usize))> = Vec::new();
+    for (substream, header) in headers.into_iter().enumerate() {
+        let speakers = of_frame(header).ok_or(Error::Malformed("a wrong number of channels"))?;
+        for (speaker, channel) in speakers {
+            // What dependent substreams have replaces what was there (clause E.2.8.2).
+            places.retain(|place| place.0 != speaker);
+            places.push((speaker, (substream, channel)));
+        }
+    }
+    if places.len() > MAX_CHANNELS {
+        return Err(Error::Malformed("more than 16 channels"));
+    }
+    places.sort();
+    Ok(places)
 }
 
 /// The bits of `dwChannelMask` for these speakers, without those that it cannot name.

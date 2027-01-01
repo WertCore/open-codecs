@@ -55,6 +55,7 @@ name = "oc-cli"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
+ "oc-ac3",
  "oc-alac",
  "oc-avc",
  "oc-avi",
