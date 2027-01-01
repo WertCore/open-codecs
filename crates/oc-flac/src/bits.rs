@@ -140,7 +140,9 @@ impl<'a> Bits<'a> {
     #[inline(always)]
     fn rice_code(&mut self, k: u32) -> Result<i32> {
         let zeros = self.word.leading_zeros();
-        let folded = if zeros + k < self.valid {
+        // Only a large `k` lets a prefix this short make more than 32 bits.
+        let fits = k < 24 || zeros <= u32::MAX >> k;
+        let folded = if fits && zeros + k < self.valid {
             let code = self.word << zeros;
             self.word = code.wrapping_shl(k + 1);
             self.valid -= zeros + 1 + k;
