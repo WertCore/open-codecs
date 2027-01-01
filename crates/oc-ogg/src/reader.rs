@@ -27,11 +27,124 @@ struct Stream {
     begun: bool,
     lost: bool,
     /// The start of a packet that goes on.
-    partial: Vec<u8>,
+    partial: Partial,
+}
+
+/// Bytes in chunks that are all full but the last, so that more of them never
+/// move the ones that are there.
+#[derive(Default)]
+struct Partial {
+    chunks: Vec<Box<[u8; CHUNK]>>,
+    size: usize,
+}
+
+impl Partial {
+    fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+}
+
+const CHUNK: usize = 4096;
+
+/// The chunks of all streams. Those that are free wait here for the next packet.
+struct Pool {
+    free: Vec<Box<[u8; CHUNK]>>,
+    allocated: usize,
+    most: usize,
+}
+
+impl Pool {
+    /// Adds to `partial`. False if there are not enough chunks for that, which
+    /// leaves it as it is.
+    fn append(&mut self, partial: &mut Partial, mut bytes: &[u8]) -> bool {
+        let needed = (partial.size + bytes.len()).div_ceil(CHUNK) - partial.chunks.len();
+        if needed > self.free.len() + self.most - self.allocated {
+            return false;
+        }
+        while !bytes.is_empty() {
+            let used = partial.size % CHUNK;
+            if used == 0 {
+                let chunk = self.free.pop().unwrap_or_else(|| {
+                    self.allocated += 1;
+                    Box::new([0; CHUNK])
+                });
+                partial.chunks.push(chunk);
+            }
+            let (now, later) = bytes.split_at(bytes.len().min(CHUNK - used));
+            let chunk = partial.chunks.last_mut().expect("there is one with room");
+            chunk[used..][..now.len()].copy_from_slice(now);
+            partial.size += now.len();
+            bytes = later;
+        }
+        true
+    }
+
+    fn clear(&mut self, partial: &mut Partial) {
+        self.free.append(&mut partial.chunks);
+        partial.size = 0;
+    }
+
+    /// Moves what is in `partial` to the end of `data`.
+    fn take(&mut self, partial: &mut Partial, data: &mut Vec<u8>) {
+        let mut left = partial.size;
+        for chunk in &partial.chunks {
+            let size = left.min(CHUNK);
+            data.extend_from_slice(&chunk[..size]);
+            left -= size;
+        }
+        self.clear(partial);
+    }
+
+    /// Finds the stream of a page, or starts it, and how many of the segments
+    /// belong to a packet whose start is not there.
+    fn enter(
+        &mut self,
+        streams: &mut Vec<Stream>,
+        page: &Page<'_>,
+        damaged: &mut bool,
+    ) -> (usize, usize) {
+        let open = streams.iter().position(|s| s.serial == page.serial);
+        let index = match open {
+            Some(index) if !page.bos => index,
+            _ => {
+                // A stream that starts again without having ended, or too many.
+                let old = open.or((streams.len() >= MOST_STREAMS).then_some(0));
+                if let Some(old) = old {
+                    *damaged = true;
+                    self.clear(&mut streams.remove(old).partial);
+                }
+                *damaged |= !page.bos;
+                streams.push(Stream {
+                    serial: page.serial,
+                    sequence: page.sequence,
+                    begun: !page.bos,
+                    lost: !page.bos,
+                    partial: Partial::default(),
+                });
+                streams.len() - 1
+            }
+        };
+        let stream = &mut streams[index];
+        if stream.sequence != page.sequence || page.continued == stream.partial.is_empty() {
+            stream.lost = true;
+            self.clear(&mut stream.partial);
+            *damaged = true;
+        }
+        stream.sequence = page.sequence.wrapping_add(1);
+        let skip = if page.continued && stream.partial.is_empty() {
+            let end = page.segments.iter().position(|&size| size < 255);
+            end.map_or(page.segments.len(), |end| end + 1)
+        } else {
+            0
+        };
+        (index, skip)
+    }
 }
 
 /// Streams that are open at once. Files have a handful.
 const MOST_STREAMS: usize = 64;
+
+const DEFAULT_LARGEST: usize = 32 << 20;
 
 /// Reads the packets of a file, page by page.
 pub struct Reader<R> {
@@ -47,8 +160,7 @@ pub struct Reader<R> {
     at_data: usize,
     page: PageFacts,
     streams: Vec<Stream>,
-    /// The memory of a packet that is complete, for the next one to take.
-    spare: Vec<u8>,
+    pool: Pool,
     largest_packet: usize,
     damaged: bool,
 }
@@ -75,16 +187,21 @@ impl<R: Read> Reader<R> {
             at_data: 0,
             page: PageFacts::default(),
             streams: Vec::new(),
-            spare: Vec::new(),
-            largest_packet: 32 << 20,
+            pool: Pool {
+                free: Vec::new(),
+                allocated: 0,
+                most: DEFAULT_LARGEST.div_ceil(CHUNK),
+            },
+            largest_packet: DEFAULT_LARGEST,
             damaged: false,
         }
     }
 
-    /// Larger packets are left out as damage, and no more than this is held of
-    /// packets that are not complete. 32 MiB unless it is set.
+    /// Larger packets are left out as damage, and no more than this, rounded up to
+    /// 4096 bytes, is held of packets that are not complete. 32 MiB unless it is set.
     pub fn with_largest_packet(mut self, bytes: usize) -> Reader<R> {
         self.largest_packet = bytes;
+        self.pool.most = bytes.div_ceil(CHUNK);
         self
     }
 
@@ -129,20 +246,16 @@ impl<R: Read> Reader<R> {
         self.at_data += size;
         let stream = &mut self.streams[self.page.stream];
         if whole {
-            if stream.partial.len() + size > self.largest_packet {
-                stream.partial = Vec::new();
+            if stream.partial.size + size > self.largest_packet {
+                self.pool.clear(&mut stream.partial);
                 stream.lost = true;
                 self.damaged = true;
                 return None;
             }
             data.clear();
-            data.extend_from_slice(&stream.partial);
+            data.reserve(stream.partial.size + size);
+            self.pool.take(&mut stream.partial, data);
             data.extend_from_slice(bytes);
-            let mut done = std::mem::take(&mut stream.partial);
-            if done.capacity() > self.spare.capacity() {
-                done.clear();
-                self.spare = done;
-            }
             let last_of_page = self.at_segment == self.page.complete;
             return Some(Packet {
                 serial: stream.serial,
@@ -152,67 +265,30 @@ impl<R: Read> Reader<R> {
                 lost: std::mem::take(&mut stream.lost),
             });
         }
-        if self.make_room(size) {
-            let bytes = &self.buffer[self.at_data - size..self.at_data];
-            self.streams[self.page.stream]
-                .partial
-                .extend_from_slice(bytes);
-        } else {
-            let stream = &mut self.streams[self.page.stream];
-            stream.partial = Vec::new();
+        if !self.pool.append(&mut stream.partial, bytes) {
             // The next page goes on with a packet that has no start.
+            self.pool.clear(&mut stream.partial);
             stream.lost = true;
             self.damaged = true;
         }
         None
     }
 
-    /// Gets memory for `more` bytes of the packet that goes on. False if all
-    /// streams would hold more than the limit then, counting what is allocated.
-    fn make_room(&mut self, more: usize) -> bool {
-        let index = self.page.stream;
-        let partial = &mut self.streams[index].partial;
-        if partial.capacity() == 0 {
-            *partial = std::mem::take(&mut self.spare);
-        }
-        let (size, needed) = (partial.len(), partial.len() + more);
-        if needed <= partial.capacity() {
-            return true;
-        }
-        let held = |streams: &[Stream]| -> usize {
-            let others = streams.iter().enumerate().filter(|&(i, _)| i != index);
-            others.map(|(_, stream)| stream.partial.capacity()).sum()
-        };
-        let mut room = self.largest_packet.saturating_sub(held(&self.streams));
-        if needed + self.spare.capacity() > room {
-            self.spare = Vec::new();
-            for stream in &mut self.streams {
-                stream.partial.shrink_to_fit();
-            }
-            room = self.largest_packet.saturating_sub(held(&self.streams));
-        }
-        room = room.saturating_sub(self.spare.capacity());
-        if needed > room {
-            return false;
-        }
-        let grown = needed.max(2 * size).min(room);
-        self.streams[index].partial.reserve_exact(grown - size);
-        true
-    }
-
     /// Goes to the next page that is as it should be. False at the end.
     fn next_page(&mut self) -> io::Result<bool> {
         if self.page.eos {
             self.page.eos = false;
-            let stream = self.streams.swap_remove(self.page.stream);
+            let mut stream = self.streams.swap_remove(self.page.stream);
             self.damaged |= !stream.partial.is_empty();
+            self.pool.clear(&mut stream.partial);
         }
         self.segments.clear();
         self.at_segment = 0;
         loop {
             match Page::parse(&self.buffer[self.start..self.end]) {
                 Ok((page, size)) => {
-                    let (stream, skip) = enter(&mut self.streams, &page, &mut self.damaged);
+                    let (stream, skip) =
+                        self.pool.enter(&mut self.streams, &page, &mut self.damaged);
                     let skipped: usize = page.segments[..skip].iter().map(|&s| s as usize).sum();
                     self.segments.extend_from_slice(page.segments);
                     self.at_segment = skip;
@@ -272,46 +348,6 @@ impl<R: Read> Reader<R> {
         }
         Ok(true)
     }
-}
-
-/// Finds the stream of a page, or starts it, and how many of the segments
-/// belong to a packet whose start is not there.
-fn enter(streams: &mut Vec<Stream>, page: &Page<'_>, damaged: &mut bool) -> (usize, usize) {
-    let open = streams.iter().position(|s| s.serial == page.serial);
-    let index = match open {
-        Some(index) if !page.bos => index,
-        _ => {
-            // A stream that starts again without having ended, or too many.
-            let old = open.or((streams.len() >= MOST_STREAMS).then_some(0));
-            if let Some(old) = old {
-                *damaged = true;
-                streams.remove(old);
-            }
-            *damaged |= !page.bos;
-            streams.push(Stream {
-                serial: page.serial,
-                sequence: page.sequence,
-                begun: !page.bos,
-                lost: !page.bos,
-                partial: Vec::new(),
-            });
-            streams.len() - 1
-        }
-    };
-    let stream = &mut streams[index];
-    if stream.sequence != page.sequence || page.continued == stream.partial.is_empty() {
-        stream.lost = true;
-        stream.partial = Vec::new();
-        *damaged = true;
-    }
-    stream.sequence = page.sequence.wrapping_add(1);
-    let skip = if page.continued && stream.partial.is_empty() {
-        let end = page.segments.iter().position(|&size| size < 255);
-        end.map_or(page.segments.len(), |end| end + 1)
-    } else {
-        0
-    };
-    (index, skip)
 }
 
 /// The last position that the pages of a stream have, read from the end of the
