@@ -165,6 +165,23 @@ fn the_number_of_lines_can_come_after_the_first_scan() {
     }
 }
 
+/// The header's number is the one that counts, as for djpeg and FFmpeg.
+#[test]
+fn a_second_number_of_lines_changes_nothing() {
+    for height in [1, 27] {
+        let mut spec = pattern(40, 27, &[(2, 2), (1, 1), (1, 1)], 6);
+        spec.height = height;
+        let whole = encode(&spec);
+        for lines in [1u16, 26, 28, 0xFFFF] {
+            let mut segments = Vec::new();
+            segment(&mut segments, 0xDC, &lines.to_be_bytes());
+            let data = [&whole[..whole.len() - 2], &segments, &[0xFF, 0xD9]].concat();
+            assert_eq!(decode(&data), decode(&whole), "{height}, {lines}");
+            assert_eq!(probe(&data).unwrap().height, u32::from(height));
+        }
+    }
+}
+
 #[test]
 fn quantization_steps_can_have_sixteen_bits() {
     let mut spec = pattern(24, 16, &[(1, 1)], 7);

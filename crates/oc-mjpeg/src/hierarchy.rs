@@ -26,7 +26,6 @@ pub(crate) struct Hierarchy {
     expanded: (bool, bool),
     /// Samples that the frames had.
     work: u64,
-    charged: bool,
 }
 
 struct Reference {
@@ -38,7 +37,7 @@ struct Reference {
 impl Hierarchy {
     pub fn new(header: FrameHeader) -> Hierarchy {
         let references = header.components.iter().map(|_| None).collect();
-        Hierarchy { header, references, expand: None, expanded: (false, false), work: 0, charged: false }
+        Hierarchy { header, references, expand: None, expanded: (false, false), work: 0 }
     }
 
     /// The EXP segment (B.3.3).
@@ -59,21 +58,20 @@ impl Hierarchy {
         if frame.precision != whole.precision {
             return Err(Error::Malformed("hierarchical frames of different precisions"));
         }
-        if frame.width > whole.width || (whole.height != 0 && frame.height > whole.height) {
-            return Err(Error::Malformed("hierarchical frame larger than the image"));
-        }
         if !frame.differential && self.expand.is_some() {
             return Err(Error::Malformed("hierarchical expansion before a frame that is none of differences"));
         }
         self.expanded = self.expand.take().unwrap_or_default();
-        self.charged = frame.height != 0;
-        if self.charged {
-            self.charge(frame)?;
-        }
         Ok(())
     }
 
-    fn charge(&mut self, frame: &FrameHeader) -> Result<()> {
+    /// Checks the size of a frame, which is known with its first scan, and that
+    /// there are not too many.
+    pub fn charge(&mut self, frame: &FrameHeader) -> Result<()> {
+        let whole = &self.header;
+        if frame.width > whole.width || (whole.height != 0 && frame.height > whole.height) {
+            return Err(Error::Malformed("hierarchical frame larger than the image"));
+        }
         let size = |header: &FrameHeader| {
             u64::from(header.width) * u64::from(header.height) * header.components.len() as u64
         };
@@ -90,11 +88,6 @@ impl Hierarchy {
 
     /// J.2.1: adds the samples of a frame.
     pub fn add(&mut self, frame: &FrameHeader, planes: Vec<Plane>) -> Result<()> {
-        // The number of lines can come after the first scan.
-        if !self.charged {
-            self.charge(frame)?;
-            self.charged = true;
-        }
         let signed = frame.precision < 16;
         let (across, down) = self.expanded;
         for (component, plane) in frame.components.iter().zip(planes) {
@@ -399,6 +392,34 @@ mod tests {
             probe(&large),
             Err(Error::Unsupported("hierarchical frames with over four times the samples of the image"))
         );
+    }
+
+    /// What is charged for a frame is what is decoded.
+    #[test]
+    fn a_number_of_lines_after_a_scan_is_not_free() {
+        // 10 frames of 8192 by 1, each with a DNL segment for 8192 lines.
+        let lines = |out: &mut Vec<u8>, height: u16| {
+            segment(out, 0xDE, &header(8, (8192, 8192), &[(1, 1)]));
+            for marker in std::iter::once(0xCB).chain([0xCF; 9]) {
+                let mut frame = header(8, (8192, 1), &[(1, 1)]);
+                frame[1..3].copy_from_slice(&height.to_be_bytes());
+                segment(out, marker, &frame);
+                segment(out, 0xDA, &[1, 1, 0, u8::from(marker == 0xCB), 0, 0]);
+                segment(out, 0xDC, &8192u16.to_be_bytes());
+            }
+            out.extend([0xFF, 0xD9]);
+        };
+        let image = |height: u16| {
+            let mut out = vec![0xFF, 0xD8];
+            lines(&mut out, height);
+            out
+        };
+        // The number in the header counts, and the image never gets whole.
+        let error = Error::Truncated("hierarchical frames before the image is whole");
+        assert_eq!(decode(&image(1)), Err(error));
+        // Without one, every frame is charged for what the segment says.
+        let error = Error::Unsupported("hierarchical frames with over four times the samples of the image");
+        assert_eq!(probe(&image(0)), Err(error));
     }
 
     #[test]

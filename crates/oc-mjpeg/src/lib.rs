@@ -537,8 +537,9 @@ impl Decoder {
                     return Err(Error::Malformed("scan before a frame header"));
                 };
                 let scan = marker::read_scan_header(reader.segment()?, &frame.header)?;
-                if frame.header.process == Process::JpegLs {
-                    self.size_by_presets(&mut frame.header)?;
+                if frame.layout.is_none() {
+                    self.settle_size(reader, &mut frame.header, &mut image.hierarchy)?;
+                    frame.layout = Some(Layout::of(&frame.header));
                 }
                 // It would take the place of what is there, whole or not.
                 if frame.header.process != Process::Progressive
@@ -553,11 +554,10 @@ impl Decoder {
                     let bit_stuffing = frame.header.process == Process::JpegLs;
                     let last =
                         frame.is_covered() && frame.header.process != Process::Progressive && !hierarchical;
-                    if !last || frame.header.height == 0 {
+                    if !last {
                         // Later scans may come with tables that later frames
                         // use.
                         reader.pos = split::end_of_scan(reader.data, reader.pos, bit_stuffing);
-                        self.find_height(reader, frame)?;
                     }
                     return Ok(!last);
                 }
@@ -586,11 +586,8 @@ impl Decoder {
         }
         self.segment.read(reader.data, reader.pos, frame.header.process == Process::JpegLs);
         reader.pos = self.segment.end;
-        if frame.layout.is_none() {
-            self.find_height(reader, frame)?;
-        }
         let (header, damage) = (&frame.header, &mut frame.damage);
-        let layout = frame.layout.get_or_insert_with(|| Layout::of(header));
+        let layout = frame.layout.as_ref().expect("the size is settled before a scan");
         let bytes = self.segment.bytes.len();
         if header.arithmetic || header.process == Process::JpegLs {
             // Any number of zero bytes at the end can be left out (D.1.8), so
@@ -699,50 +696,62 @@ impl Decoder {
         if header.components.len() == 3 && header.adobe_transform == Some(2) {
             return Err(Error::Malformed("Adobe YCCK transform on three components"));
         }
-        check_size(&header)?;
         Ok(header)
     }
 
-    /// The size of a JPEG-LS frame whose header leaves it to an LSE segment
-    /// (T.87 C.2.2).
-    fn size_by_presets(&self, header: &mut FrameHeader) -> Result<()> {
-        let (width, height) = self.presets.size;
+    /// The size of a frame, once and for all, when the reader is at the data of
+    /// its first scan. Nothing is laid out or allocated before.
+    fn settle_size(
+        &self,
+        reader: &Reader,
+        header: &mut FrameHeader,
+        hierarchy: &mut Option<Hierarchy>,
+    ) -> Result<()> {
+        // T.87 C.2.2.
         if header.width == 0 {
-            header.width = width;
+            header.width = self.presets.size.0;
+        }
+        if header.height == 0 && header.process == Process::JpegLs {
+            header.height = self.presets.size.1;
         }
         if header.height == 0 {
-            header.height = height;
+            header.height = self.lines_after_scan(reader, header.process)?;
         }
         if header.width == 0 {
             return Err(Error::Malformed("frame width is zero"));
         }
-        check_size(header)
+        let samples = u64::from(header.width) * u64::from(header.height);
+        if samples > MAX_SAMPLES {
+            return Err(Error::Unsupported("frames over 2^26 samples"));
+        }
+        if samples * header.components.len() as u64 > 4 * MAX_SAMPLES {
+            return Err(Error::Unsupported("frames over 2^28 samples in all components"));
+        }
+        match hierarchy {
+            Some(hierarchy) => hierarchy.charge(header),
+            None => Ok(()),
+        }
     }
 
-    /// The number of lines from a DNL segment after the first scan (T.81
-    /// B.2.5), or from an LSE segment in JPEG-LS, if the reader is at one. It
-    /// stays there.
-    fn find_height(&self, reader: &Reader, frame: &mut Frame) -> Result<()> {
-        let mut ahead = Reader::new(reader.data, reader.pos);
-        if !ahead.ended() {
-            match ahead.next_marker() {
-                Ok(code::DNL) => {
-                    frame.header.height = marker::read_number_of_lines(ahead.segment()?)?;
-                    check_size(&frame.header)?;
-                }
-                Ok(code::LSE) if frame.header.height == 0 => {
-                    let mut presets = self.presets;
-                    jpegls::read_presets(ahead.segment()?, &mut presets, &mut Default::default())?;
-                    frame.header.height = presets.size.1;
-                    check_size(&frame.header)?;
-                }
-                _ => {}
+    /// The number of lines from the DNL segment after the first scan (T.81
+    /// B.2.5), or from an LSE segment in JPEG-LS. Neither is asked where the
+    /// frame header has a number, as in other decoders.
+    fn lines_after_scan(&self, reader: &Reader, process: Process) -> Result<u32> {
+        let end = split::end_of_scan(reader.data, reader.pos, process == Process::JpegLs);
+        let mut ahead = Reader::new(reader.data, end);
+        let lines = match ahead.next_marker() {
+            Ok(code::DNL) => marker::read_number_of_lines(ahead.segment()?)?,
+            Ok(code::LSE) => {
+                let mut presets = self.presets;
+                jpegls::read_presets(ahead.segment()?, &mut presets, &mut Default::default())?;
+                presets.size.1
             }
+            _ => 0,
+        };
+        match lines {
+            0 => Err(Error::Malformed(NO_HEIGHT)),
+            lines => Ok(lines),
         }
-        if frame.header.height == 0 {
-            return Err(Error::Malformed(NO_HEIGHT));
-        }
-        Ok(())
     }
 }
 
@@ -768,16 +777,6 @@ fn mapped(planes: Vec<Plane>, mappings: &[Option<Arc<Mapping>>]) -> Result<Vec<P
 }
 
 const NO_HEIGHT: &str = "frame height is zero, and no DNL segment has it";
-
-fn check_size(header: &FrameHeader) -> Result<()> {
-    if u64::from(header.width) * u64::from(header.height) > MAX_SAMPLES {
-        return Err(Error::Unsupported("frames over 2^26 samples"));
-    }
-    if u64::from(header.width) * u64::from(header.height) * header.components.len() as u64 > 4 * MAX_SAMPLES {
-        return Err(Error::Unsupported("frames over 2^28 samples in all components"));
-    }
-    Ok(())
-}
 
 /// What the components of a frame are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
