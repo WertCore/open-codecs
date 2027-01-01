@@ -31,8 +31,8 @@ static INFO: CodecInfo = CodecInfo {
     ],
     // `MJPG` is the AVI and DirectShow tag, `jpeg` the ISO BMFF one, and
     // `mjpa` that of QuickTime for frames in two fields (Motion JPEG A). Those
-    // of `mjpb` have no markers.
-    fourccs: &[fourcc(b"MJPG"), fourcc(b"jpeg"), fourcc(b"mjpa"), fourcc(b"mjpb")],
+    // of `mjpb` have no markers. `MJLS` is JPEG-LS in AVI files.
+    fourccs: &[fourcc(b"MJPG"), fourcc(b"jpeg"), fourcc(b"mjpa"), fourcc(b"mjpb"), fourcc(b"MJLS")],
     extensions: &[".mjpeg", ".mjpg"],
     preferred: true,
 };

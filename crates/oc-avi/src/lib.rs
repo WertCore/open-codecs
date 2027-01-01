@@ -138,7 +138,7 @@ impl Codec {
             b"VP80" | b"VP08" => Codec::Vp8,
             b"VP90" | b"VP09" => Codec::Vp9,
             b"AV01" => Codec::Av1,
-            b"MJPG" | b"JPEG" => Codec::Mjpeg,
+            b"MJPG" | b"JPEG" | b"MJLS" => Codec::Mjpeg,
             [0, 0, 0, 0]
             | b"DIB "
             | b"RGB "
