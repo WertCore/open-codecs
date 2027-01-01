@@ -120,13 +120,14 @@ fn is_avi(path: &str) -> bool {
     }
 }
 
-/// True when the file has an MPEG-TS sync-byte pattern in its first 8 KiB.
+/// True when the file has an MPEG-TS sync-byte pattern in its first 8 KiB, and
+/// does not begin like an Annex B stream, where chance can make that pattern.
 fn is_ts(path: &str) -> bool {
     let mut head = [0u8; 8192];
     match File::open(path) {
         Ok(mut f) => {
             let n = std::io::Read::read(&mut f, &mut head).unwrap_or(0);
-            oc_ts::is_ts(&head[..n])
+            oc_ts::is_ts(&head[..n]) && !oc_hevc::nal::starts_annex_b(&head[..n])
         }
         Err(_) => false,
     }
