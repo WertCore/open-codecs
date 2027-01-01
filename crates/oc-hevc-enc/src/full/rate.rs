@@ -177,7 +177,12 @@ impl Rate {
         };
         // Down more slowly: where noise begins to count, bits rise much faster than
         // they fall on the way up.
-        let down = if self.groups > 2 { step * 0.7 } else { step };
+        let down = match all && self.first_pass.is_empty() {
+            // What is left at the end is no reason to waste it.
+            true if self.groups > 0 => 1.5,
+            _ if self.groups > 2 => step * 0.7,
+            _ => step,
+        };
         let base = base.clamp(self.last - down, self.last + step);
         let base = self.fits(group, later, base).clamp(-12.0, 51.0);
         self.last = base;
