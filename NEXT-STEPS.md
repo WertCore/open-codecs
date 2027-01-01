@@ -375,6 +375,25 @@ for MJPEG, AC-3, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
 segments and `indx`/`ix##` indexes are rejected by name; uncompressed AVI
 video is parsed but not decoded by the CLIs.
 
+**Vorbis I decoder. Done.** `crates/oc-vorbis` is a dependency-free Vorbis I
+decoder written from the specification: Ogg framing (RFC 3533) with packet
+reassembly across pages and chained streams, identification/comment/setup
+headers, Huffman codebooks (scalar and VQ lattice), floor 1 curve synthesis,
+residue formats 0/1/2, channel coupling, inverse MDCT with the Vorbis window
+and mixed-block overlap-add, granule-position tail trimming, and Matroska
+`A_VORBIS` packed headers. Bit-exact to f32 rounding against FFmpeg's
+libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo
+and 5.1, 8–48 kHz, quality 0–9, silence, clicks, sweeps and noise. Wired
+into `ocvorbisdecode`, `ocaudio` (Ogg and Matroska `A_VORBIS`, with
+`DiscardPadding` tail trimming; `CodecDelay` is the Vorbis seek pre-roll and
+is not trimmed) and `ocprobe`. `oc-mkv` now parses BlockGroup
+`DiscardPadding` as a signed value. Floor type 0 (LSP) with a non-zero
+amplitude, multiplexed Ogg streams and chained streams with differing
+parameters are rejected by name. `tests/vorbis.ps1` runs the oracle
+comparison and the Ogg/Matroska/ocprobe checks. Limit: the encoder side is
+out of scope; floor 0 is rejected by name (the spec notes it was unused by
+encoders after beta 4).
+
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only
 Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows
 `oc-heif` pixels through the workspace-excluded `oc-heic-jni` crate
