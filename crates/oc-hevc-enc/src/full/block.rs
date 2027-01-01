@@ -938,14 +938,14 @@ impl<'a, T: Pixel> Worker<'a, T> {
         let size = 1usize << log2;
         let cells = 1usize << (2 * (log2 - 2));
         let bits = TU_CODED[1] | TU_CODED[2] | TU_SKIP[1] | TU_SKIP[2];
-        let modes: &[u8] = match f.stress {
-            true => &[[4, 0, 1, 2, 3][self.random.below(5)]],
-            false if f.tools.chroma_modes => &[4, 0, 1, 2, 3],
-            false => &[4],
+        let mut tries: Vec<u8> = match f.stress {
+            true => vec![[4, 0, 1, 2, 3][self.random.below(5)]],
+            false if f.tools.chroma_modes => vec![4, 0, 1, 2, 3],
+            false => vec![4],
         };
+        let count = tries.len();
         let mut best = (u64::MAX, 4);
         let mut last = 4;
-        let mut tries = modes.to_vec();
         let mut at = 0;
         while at < tries.len() {
             let syntax = tries[at];
@@ -959,7 +959,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
             if cost < best.0 {
                 best = (cost, syntax);
             }
-            if at == modes.len() && best.1 != last {
+            if at == count && best.1 != last {
                 // Once more, to have its samples and levels.
                 tries.push(best.1);
                 best.0 = 0;
