@@ -389,7 +389,7 @@ besides, to exact integers, checks all three checksums, goes on after damage and
 file where a stream changes its format. All official test files of the IETF decode, with the
 right MD5 sums, also the ones that FFmpeg and CoreAudio refuse. `tests/flac.ps1` is the oracle
 test. On one thread of an M2 `ocaudio` takes 38 to 65 % of the time of `afconvert` and
-52 to 67 % of `ffmpeg`'s, with the MD5 check that these do not make (`docs/details.md`).
+45 to 67 % of `ffmpeg`'s, with the MD5 check that these do not make (`docs/details.md`).
 Open: the player, and the speed on a real x86_64 CPU.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
