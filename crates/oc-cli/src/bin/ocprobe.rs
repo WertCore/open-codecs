@@ -254,8 +254,8 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
         field("note", "multiple serials interleaved before EOS (multiplexed or chained)");
     }
     println!();
-    let packets = match oc_vorbis::ogg::packets(&data) {
-        Ok(p) => p,
+    let logical = match oc_vorbis::ogg::logical_streams(&data) {
+        Ok(streams) => streams,
         Err(error) => {
             println!("=== VORBIS STREAM ===");
             field("error", &error.to_string());
@@ -263,14 +263,17 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
         }
     };
     // A new identification packet starts a new logical stream (a chained
-    // file concatenates whole Vorbis streams).
-    let mut streams: Vec<Vec<&[u8]>> = Vec::new();
-    for packet in &packets {
-        if packet.len() >= 7 && packet[0] == 1 && &packet[1..7] == b"vorbis" {
-            streams.push(Vec::new());
-        }
-        if let Some(stream) = streams.last_mut() {
-            stream.push(packet);
+    // file concatenates whole Vorbis streams).  Keep each logical stream's
+    // serial so the granule position is looked up in the right page series.
+    let mut streams: Vec<(u32, Vec<&[u8]>)> = Vec::new();
+    for stream in &logical {
+        for packet in &stream.packets {
+            if packet.len() >= 7 && packet[0] == 1 && &packet[1..7] == b"vorbis" {
+                streams.push((stream.serial, Vec::new()));
+            }
+            if let Some((_, packets)) = streams.last_mut() {
+                packets.push(packet);
+            }
         }
     }
     if streams.is_empty() {
@@ -278,8 +281,9 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
         field("codec", "not Vorbis (no identification header)");
         return Ok(());
     }
-    for (index, stream) in streams.iter().enumerate() {
+    for (index, (serial, stream)) in streams.iter().enumerate() {
         println!("=== VORBIS STREAM {} ===", index + 1);
+        field("logical stream serial", &format!("{serial:#010x}"));
         let mut decoder = oc_vorbis::Decoder::new();
         let mut audio_packets = 0usize;
         let mut header_error: Option<String> = None;
@@ -319,14 +323,12 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
             if let Some(error) = &header_error {
                 field("decode error", error);
             }
-            let granule = serials.get(index).and_then(|serial| {
-                pages
-                    .iter()
-                    .filter(|p| p.serial == *serial)
-                    .rev()
-                    .find(|p| p.granulepos >= 0)
-                    .map(|p| p.granulepos)
-            });
+            let granule = pages
+                .iter()
+                .filter(|p| p.serial == *serial)
+                .rev()
+                .find(|p| p.granulepos >= 0)
+                .map(|p| p.granulepos);
             if let Some(g) = granule {
                 field(
                     "final granule / duration",
