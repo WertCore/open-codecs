@@ -366,13 +366,13 @@ asking CoreAudio; `tests/crafted.rs` keeps the answers. Every stream of a matrix
 encoders, containers, depths, rates, channels, lengths and content gives the original
 PCM. `crates/oc-caf` reads CAF files, with every channel layout. `oc-mp4` knows the `alac`
 entries of iTunes and QuickTime, edit lists, compressed movie headers (`cmov`) and
-fragmented files. MP4, Matroska and CAF files that were cut off or damaged play as far as
+fragmented files, and `oc-mkv` unpacks `ContentEncodings`. MP4, Matroska and CAF files that were cut off or damaged play as far as
 they are there; `ocaudio` puts silence where a packet is damaged, says so and ends with
 exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
 (`docs/details.md`). Open: speed on a real x86_64 CPU, and `ocaudio` reading MP3,
-Vorbis, AVI and MPEG-TS packet by packet.
+Ogg, AVI and MPEG-TS packet by packet.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML

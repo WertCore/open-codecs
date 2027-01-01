@@ -158,7 +158,11 @@ fn main() -> ExitCode {
             };
             let mut file = fs::File::open(&args[0])
                 .map_err(|e| format!("{}: {e}", args[0]))?;
-            for (idx, &(offset, size)) in track.sample_table().iter().enumerate() {
+            let table = track.sample_table();
+            if table.is_empty() {
+                return Err("the video track has no samples".to_string());
+            }
+            for (idx, &(offset, size)) in table.iter().enumerate() {
                 if idx >= limit {
                     break;
                 }

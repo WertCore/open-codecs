@@ -95,6 +95,9 @@ fn main() -> ExitCode {
         }
     }
     frames.truncate(limit);
+    if frames.is_empty() && limit > 0 {
+        return fail("no picture could be decoded");
+    }
 
     let mut out: Vec<u8> = Vec::new();
     for frame in &frames {

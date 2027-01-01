@@ -268,6 +268,22 @@ fn lossless_sound_keeps_every_sample() {
     }
 }
 
+/// The frames have no first bytes and are compressed, and so is the cookie.
+#[test]
+fn packed_frames_of_matroska_play() {
+    let mut data = clip("packed.mkv");
+    let samples = sound(&mut Player::from_bytes(data.clone()).unwrap());
+    assert_eq!(samples.len(), 2 * 4410);
+    let loud = samples.iter().filter(|sample| sample.abs() > 0.01).count();
+    assert!(loud > 4000, "{loud}");
+    // The first `ContentCompAlgo`, now bzlib.
+    let at = data.windows(2).position(|id| id == [0x42, 0x54]).unwrap();
+    assert_eq!(data[at + 10], 3);
+    data[at + 10] = 1;
+    let error = Player::from_bytes(data).err().unwrap();
+    assert!(error.0.contains("bzlib"), "{error}");
+}
+
 #[test]
 fn a_video_with_unknown_sound_plays_without_it() {
     let mut data = clip("both.mp4");

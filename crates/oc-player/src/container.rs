@@ -605,11 +605,13 @@ fn mkv_video_plan(movie: &oc_mkv::IndexedMovie) -> Result<VideoPlan> {
     let tix = movie
         .track_index(track.number)
         .ok_or_else(|| Error::new("video track missing from track list"))?;
+    // Else every picture would be lost, and nobody knew why.
+    movie.frame_decoder(tix)?;
     let codec_id = mkv_video_codec_id(&track.codec_id)?;
     let codec = oc_codecs::find(codec_id)
         .ok_or_else(|| Error::new(format!("codec {codec_id} is not registered")))?;
     let config = codec
-        .parse_config(track.codec_private)
+        .parse_config(&track.codec_private)
         .map_err(Error::new)?;
     let [primaries, transfer, matrix] = track.color;
     let color = Color {
@@ -682,14 +684,15 @@ fn mkv_audio_plan(movie: &mut oc_mkv::IndexedMovie, index: usize) -> Result<Audi
             discard_padding_ns: place.discard_padding_ns,
         })
         .collect();
+    movie.frame_decoder(index)?;
     let track = &movie.tracks()[index];
     let delay_ns = track.codec_delay_ns;
     let format = match track.codec_id.as_str() {
         "A_AAC" => {
-            let config = oc_aac::parse_core_config(track.codec_private);
+            let config = oc_aac::parse_core_config(&track.codec_private);
             AudioFormat::aac(config.map_err(audio_error)?)?
         }
-        "A_ALAC" => AudioFormat::alac(Some(track.codec_private))?,
+        "A_ALAC" => AudioFormat::alac(Some(&track.codec_private))?,
         "A_MPEG/L3" => {
             let first = samples.first().ok_or_else(|| Error::new("MP3 track has no samples"))?;
             AudioFormat::mp3(&movie.read(first.source_index)?)?

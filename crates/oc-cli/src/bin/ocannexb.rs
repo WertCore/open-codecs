@@ -38,6 +38,10 @@ fn main() {
         }
     };
     let table = track.sample_table();
+    if table.is_empty() {
+        eprintln!("{}: the video track has no samples", args[1]);
+        std::process::exit(1);
+    }
     let mut file = File::open(&args[1]).expect("open failed");
     let mut out = std::io::BufWriter::new(File::create(&args[2]).expect("create failed"));
 

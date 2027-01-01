@@ -173,6 +173,9 @@ dependencies = [
 [[package]]
 name = "oc-mkv"
 version = "0.1.0"
+dependencies = [
+ "oc-inflate",
+]
 
 [[package]]
 name = "oc-mp3"

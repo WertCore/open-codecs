@@ -725,7 +725,11 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Result<(Selection, 
     let track = &movie.tracks()[index];
     let rate = Some(track.sample_rate as u32).filter(|rate| (8000..=192_000).contains(rate)).ok_or(EMPTY)?;
     let channels = track.channels as u16;
-    let private = track.codec_private;
+    // A copy has to have what was packed.
+    if !track.encodings.is_plain() {
+        return Err(EMPTY);
+    }
+    let private = &track.codec_private[..];
     let (sample_entry, timescale, packets) = match track.codec_id.as_str() {
         "A_AAC" => (mpeg_sound_entry(0x40, private, channels, rate), rate, Packets::aac(private, rate)),
         "A_MPEG/L3" => (mpeg_sound_entry(0x6B, &[], channels, rate), rate, Packets::Mpeg),
@@ -1131,10 +1135,11 @@ fn light_of(src: &str, movie: Option<&Movie>) -> Light {
         return Light::of_mp4(movie, &first(place.map(|(offset, size)| (offset, size as usize))));
     }
     let matroska = || {
-        let movie = oc_mkv::IndexedMovie::open_file(File::open(src).ok()?).ok()?;
+        let mut movie = oc_mkv::IndexedMovie::open_file(File::open(src).ok()?).ok()?;
         let index = movie.track_index(movie.video_track()?.number)?;
-        let place = movie.places().iter().find(|place| place.track == index);
-        Some(Light::of_matroska(&movie.tracks()[index], &first(place.map(|place| (place.offset, place.size)))))
+        let place = movie.places().iter().position(|place| place.track == index);
+        let first = place.and_then(|place| movie.read(place).ok()).unwrap_or_default();
+        Some(Light::of_matroska(&movie.tracks()[index], &first))
     };
     matroska().unwrap_or_default()
 }
