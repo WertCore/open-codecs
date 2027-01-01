@@ -120,8 +120,8 @@ mod tests {
             }
             let mut source = Cursor::new(&file[..]);
             for target in (0..6100).step_by(211).chain([i64::MAX]) {
-                let before = offsets.iter().filter(|page| (0..=target).contains(&page.1));
-                let want = before.last().unwrap().0;
+                let mut before = offsets.iter().filter(|page| (0..=target).contains(&page.1));
+                let want = before.next_back().unwrap().0;
                 assert_eq!(seek(&mut source, 1, target).unwrap(), want, "{target}");
             }
             assert_eq!(seek(&mut source, 1, -5).unwrap(), offsets[0].0);

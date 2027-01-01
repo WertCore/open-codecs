@@ -110,8 +110,13 @@ fn bytes_at(source: &mut Box<dyn Source>, offset: u64, size: u64) -> Result<Vec<
 }
 
 /// A WAVE file with FLAC frames in a row, and STREAMINFO behind its format. `None` if
-/// it has something else.
+/// it has something else, or is something else.
 pub fn wave(source: &mut Box<dyn Source>) -> Result<Option<WaveFile>, String> {
+    let head = bytes_at(source, 0, 12)?;
+    if !head.starts_with(b"RIFF") || !head.ends_with(b"WAVE") {
+        source.rewind().map_err(failed)?;
+        return Ok(None);
+    }
     let length = source.seek(SeekFrom::End(0)).map_err(failed)?;
     let mut format = None;
     let mut at = 12;
@@ -123,7 +128,9 @@ pub fn wave(source: &mut Box<dyn Source>) -> Result<Option<WaveFile>, String> {
         match (&head[..4], &format) {
             (b"fmt ", None) => {
                 let bytes = bytes_at(source, at, size.min(1024))?;
-                let Some(found) = wave_format(&bytes) else { break };
+                let Some(found) = wave_format(&bytes) else {
+                    break;
+                };
                 format = Some(found);
             }
             (b"data", Some((info, mask))) => {
@@ -152,10 +159,13 @@ pub struct WaveFile {
 }
 
 impl WaveFile {
-    pub fn track(self, source: Box<dyn Source>) -> Result<Track, String> {
+    pub fn reader(&self, source: Box<dyn Source>) -> Reader<Box<dyn Source>> {
         let (start, end) = self.data;
-        let reader = Reader::of_frames(source, start, end, self.info);
-        let mut track = of_reader(reader, "WAVE", self.mask)?;
+        Reader::of_frames(source, start, end, self.info)
+    }
+
+    pub fn track(self, source: Box<dyn Source>) -> Result<Track, String> {
+        let mut track = of_reader(self.reader(source), "WAVE", self.mask)?;
         track.packets.left_out = self.cut;
         Ok(track)
     }
@@ -232,12 +242,27 @@ fn first_blocks(packet: &[u8]) -> Vec<u8> {
 
 /// Whether a packet has a metadata block that says something about the samples.
 fn is_useful_block(packet: &[u8]) -> bool {
-    packet.first().is_some_and(|kind| matches!(kind & 0x7f, 0 | 4))
+    packet
+        .first()
+        .is_some_and(|kind| matches!(kind & 0x7f, 0 | 4))
 }
 
 /// Frames start with their sync code, which no metadata block does.
 fn is_frame(packet: &[u8]) -> bool {
     packet.first() == Some(&0xff)
+}
+
+/// The metadata of a stream that starts with these packets, if it is FLAC.
+pub fn ogg_blocks(packets: &[impl AsRef<[u8]>]) -> Option<Vec<u8>> {
+    let first = packets.first().map(AsRef::as_ref);
+    let mut blocks = first_blocks(first.filter(|packet| starts_stream(packet))?);
+    let more = packets[1..].iter().map(AsRef::as_ref);
+    for packet in more.take_while(|packet| !is_frame(packet)) {
+        if is_useful_block(packet) {
+            blocks.extend_from_slice(packet);
+        }
+    }
+    Some(blocks)
 }
 
 /// Finds the first FLAC stream of an Ogg file. `None` if there is none.
@@ -293,7 +318,9 @@ impl Flac {
             mask: speakers(mask, info.channels),
         });
         let of_header = header.map(|header| format_of(&header, mask));
-        let format = of_header.or(of_info).ok_or("no FLAC frame could be found")?;
+        let format = of_header
+            .or(of_info)
+            .ok_or("no FLAC frame could be found")?;
         Ok(Flac {
             format,
             info,
@@ -376,7 +403,10 @@ impl Flac {
         let mut here = None;
         while here.is_none() && packets.next(&mut packet)?.is_some() {
             let header = FrameHeader::parse(&packet, self.info.as_ref());
-            here = header.ok().filter(|_| is_frame(&packet)).map(|h| self.sample_of(&h));
+            here = header
+                .ok()
+                .filter(|_| is_frame(&packet))
+                .map(|h| self.sample_of(&h));
         }
         let ahead = here.and_then(|here| here.checked_sub(self.first_sample));
         let ahead = ahead.filter(|&ahead| ahead <= span.skip).unwrap_or(0);
@@ -508,7 +538,9 @@ fn play_file(
             // One that is missing is heard as what comes after it.
             span.skip = target.saturating_sub(here);
         } else {
-            span.skip -= span.skip.min(reader.info().and_then(|info| info.total).unwrap_or(0));
+            span.skip -= span
+                .skip
+                .min(reader.info().and_then(|info| info.total).unwrap_or(0));
         }
     }
     let mut samples = Vec::new();
@@ -551,7 +583,10 @@ fn play_file(
             writer.next_part(new)?;
             format = new;
         }
-        let (silence, frames) = (std::mem::take(&mut lost_samples), std::mem::take(&mut lost_frames));
+        let (silence, frames) = (
+            std::mem::take(&mut lost_samples),
+            std::mem::take(&mut lost_frames),
+        );
         // Silence takes no bytes of the file, so numbers alone cannot make it any
         // length.
         if frames > MAX_DAMAGED + played.good {

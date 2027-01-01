@@ -1,7 +1,7 @@
 //! What `ocaudio` does with sound: finds the track of a file, decodes it packet
 //! by packet and writes a WAVE file, all without having either in memory.
 
-mod flac;
+pub(crate) mod flac;
 mod output;
 mod packets;
 mod track;
@@ -12,6 +12,7 @@ use std::path::Path;
 pub use output::part_path;
 use output::{Format, Writer};
 use packets::Packets;
+pub use packets::Source;
 pub use track::{open, Codec, Track};
 
 /// What became of a file.

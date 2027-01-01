@@ -577,7 +577,6 @@ fn edits_cut_only_what_they_can_tell_apart() {
 
 /// Example 2 of RFC 9639, D.2: frames of 16 and 3 stereo samples.
 const FLAC: &[u8] = include_bytes!("../../../oc-flac/tests/data/rfc9639_example_2.flac");
-const FLAC_FRAMES: [std::ops::Range<usize>; 2] = [136..204, 204..227];
 
 /// The sample values after the header of a WAVE file with two channels.
 fn flac_samples(name: &str) -> Vec<i16> {
@@ -591,7 +590,10 @@ fn flac_files_are_checked_against_their_sum() {
     assert!(played.is_whole() && played.checksum == Some(true));
     assert_eq!((played.frames, played.good), (19, 2));
     let all = samples(&written.unwrap());
-    assert_eq!((all.len(), &all[..4]), (38, &[10372, 6070, 18041, 10545][..]));
+    assert_eq!(
+        (all.len(), &all[..4]),
+        (38, &[10372, 6070, 18041, 10545][..])
+    );
 
     let mut file = FLAC.to_vec();
     file[30] ^= 1;
@@ -653,7 +655,11 @@ const SOUND: &[u8] = include_bytes!("../../../oc-flac/tests/data/ffmpeg_16_stere
 const OTHER: &[u8] = include_bytes!("../../../oc-flac/tests/data/coreaudio_24_stereo.flac");
 
 fn ogg_page(serial: u32, sequence: u32, granule: i64, eos: bool, data: &[u8]) -> Vec<u8> {
-    let segments = [&vec![255; data.len() / 255][..], &[(data.len() % 255) as u8]].concat();
+    let segments = [
+        &vec![255; data.len() / 255][..],
+        &[(data.len() % 255) as u8],
+    ]
+    .concat();
     // Larger packets go on, page after page.
     let (now, later) = segments.split_at(segments.len().min(255));
     let size = now.iter().map(|&size| size as usize).sum();
@@ -679,7 +685,13 @@ fn flac_ogg(file: &[u8], serial: u32, mapped: bool) -> Vec<u8> {
     let first = if mapped { &mapping[..] } else { &head[..42] };
     let mut out = ogg_page(serial, 0, 0, false, first);
     out.extend(ogg_page(99, 0, 0, false, b"something else"));
-    out.extend(ogg_page(serial, 1, 0, false, b"\x84\0\0\x08\0\0\0\0\0\0\0\0"));
+    out.extend(ogg_page(
+        serial,
+        1,
+        0,
+        false,
+        b"\x84\0\0\x08\0\0\0\0\0\0\0\0",
+    ));
     let info = oc_flac::Config::parse(head).unwrap().info;
     let mut at = 0;
     for (n, frame) in frames.iter().enumerate() {
@@ -709,7 +721,11 @@ fn flac_caf(file: &[u8], has_cookie: bool) -> Vec<u8> {
         number(header.block_size as usize);
     }
     let cookie = atom(b"dfLa", &[&[0; 4], &head[4..]].concat());
-    let cookie = if has_cookie { caf_chunk(b"kuki", &cookie) } else { Vec::new() };
+    let cookie = if has_cookie {
+        caf_chunk(b"kuki", &cookie)
+    } else {
+        Vec::new()
+    };
     let chunks = [cookie, caf_chunk(b"pakt", &table)];
     let mut out = caf(b"flac", [0, 0, 0, 2, 0], &chunks, &frames.concat());
     out[20..28].copy_from_slice(&f64::from(info.sample_rate).to_be_bytes());
@@ -753,7 +769,10 @@ fn flac_mp4(files: &[&[u8]]) -> Vec<u8> {
         atom(b"fLaC", &[&fixed[..], &blocks].concat())
     });
     let entries: Vec<Vec<u8>> = entries.collect();
-    let frames: Vec<&[u8]> = parts.iter().flat_map(|(_, frames)| frames.clone()).collect();
+    let frames: Vec<&[u8]> = parts
+        .iter()
+        .flat_map(|(_, frames)| frames.clone())
+        .collect();
     let count = frames.len() as u32;
     // One chunk for each sample, behind `ftyp` and the header of `mdat`.
     let (mut at, mut offsets, mut sizes) = (24, Vec::new(), Vec::new());
@@ -800,9 +819,19 @@ fn flac_wave(file: &[u8], extensible: bool) -> Vec<u8> {
     }
     format.extend(&head[8..42]);
     let chunk = |name: &[u8; 4], body: &[u8]| {
-        [name, &(body.len() as u32).to_le_bytes()[..], body, &[0][..body.len() % 2]].concat()
+        [
+            name,
+            &(body.len() as u32).to_le_bytes()[..],
+            body,
+            &[0][..body.len() % 2],
+        ]
+        .concat()
     };
-    let chunks = [&b"WAVE"[..], &chunk(b"fmt ", &format), &chunk(b"data", &frames.concat())];
+    let chunks = [
+        &b"WAVE"[..],
+        &chunk(b"fmt ", &format),
+        &chunk(b"data", &frames.concat()),
+    ];
     // Behind the samples nothing counts, whatever it looks like.
     [chunk(b"RIFF", &chunks.concat()), frames[0].to_vec()].concat()
 }
@@ -813,7 +842,11 @@ fn convert_parts(name: &str, file: &[u8]) -> (Result<Played, String>, Vec<Vec<u8
     let result = open_bytes(file).and_then(|track| track.unwrap().write(&first, false));
     let mut written = Vec::new();
     for number in 1.. {
-        let path = if number == 1 { first.clone() } else { part_path(&first, number) };
+        let path = if number == 1 {
+            first.clone()
+        } else {
+            part_path(&first, number)
+        };
         let Ok(bytes) = std::fs::read(&path) else {
             break;
         };
@@ -869,7 +902,10 @@ fn flac_that_changes_its_format_becomes_more_files() {
     {
         let (played, written) = convert_parts(&format!("flac_parts{n}"), file);
         let played = played.unwrap();
-        assert!(played.is_whole() && played.checksum == Some(true), "{n}: {played:?}");
+        assert!(
+            played.is_whole() && played.checksum == Some(true),
+            "{n}: {played:?}"
+        );
         assert_eq!((played.parts, written.len()), (2, 2), "{n}");
         assert!(written[0] == sound && written[1] == other, "{n}");
     }
@@ -910,8 +946,14 @@ fn a_part_of_flac_from_any_sample_on() {
             std::fs::remove_file(&path).unwrap();
             let from = 2 * start as usize;
             let to = length.map_or(all.len(), |length| from + 2 * length as usize);
-            assert!(got == all[from..to.min(all.len())], "{n}: {start} {length:?}");
-            assert!(played.is_whole() && played.frames == got.len() as u64 / 2, "{n}: {played:?}");
+            assert!(
+                got == all[from..to.min(all.len())],
+                "{n}: {start} {length:?}"
+            );
+            assert!(
+                played.is_whole() && played.frames == got.len() as u64 / 2,
+                "{n}: {played:?}"
+            );
             assert_ne!(played.checksum, Some(false));
         }
     }

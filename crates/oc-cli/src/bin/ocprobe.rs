@@ -252,7 +252,7 @@ fn print_fields(fields: oc_cli::flac_fields::Fields) {
 fn probe_flac(path: &str) -> std::io::Result<bool> {
     let source = File::open(path)?;
     let size = source.metadata()?.len();
-    let Some(fields) = oc_cli::flac_fields::of_file(source)? else {
+    let Some(fields) = oc_cli::flac_fields::of_file(Box::new(source))? else {
         return Ok(false);
     };
     println!("=== FILE ===");
@@ -357,12 +357,11 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
     };
     let mut is_flac = false;
     for stream in &logical {
-        let Some(first) = stream.packets.first() else { continue };
-        if first.starts_with(b"\x7fFLAC") {
+        if let Some(fields) = oc_cli::flac_fields::of_ogg(&stream.packets) {
             is_flac = true;
             println!("=== FLAC STREAM ===");
             field("logical stream serial", &format!("{:#010x}", stream.serial));
-            print_fields(oc_cli::flac_fields::of_container(first.get(9..).unwrap_or_default()));
+            print_fields(fields);
             field("packets", &stream.packets.len().to_string());
             println!();
         }
@@ -984,7 +983,7 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif|file.ogg> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif|file.ogg|file.flac> [--scan N]");
 }
 
 fn probe_avi(path: &str) -> std::io::Result<()> {
@@ -1072,6 +1071,9 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
         field("declared duration", &format!("{:.3} s", track.duration_ns() as f64 / 1e9));
         if !track.extradata.is_empty() {
             field("extradata", &format!("{} bytes", track.extradata.len()));
+            if track.codec_tag.contains("FLAC") {
+                print_fields(oc_cli::flac_fields::of_container(track.extradata));
+            }
         }
         let samples: Vec<&oc_avi::Sample<'_>> =
             movie.samples().iter().filter(|s| s.track == track.number as usize).collect();

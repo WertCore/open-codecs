@@ -160,10 +160,7 @@ impl Packets {
     /// bytes of each.
     pub fn pass_over(&mut self, mut passes: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
         let mut head = Vec::new();
-        loop {
-            let Kind::Places(places) = &self.kind else {
-                break;
-            };
+        while let Kind::Places(places) = &self.kind {
             let Some(&place) = places.as_slice().first() else {
                 break;
             };

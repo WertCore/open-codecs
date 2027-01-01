@@ -97,7 +97,8 @@ impl<R: Read + Seek> Window<R> {
         (&mut self.source).take(size).read_to_end(&mut part)?;
         // What is held stays, and the source goes back to its end.
         if let Some(start) = self.offset {
-            self.source.seek(SeekFrom::Start(start + self.data.len() as u64))?;
+            self.source
+                .seek(SeekFrom::Start(start + self.data.len() as u64))?;
         }
         Ok(part)
     }
@@ -220,7 +221,11 @@ impl<R: Read + Seek> Reader<R> {
             let Ok(bytes) = self.window.part(offset, 4)?.try_into() else {
                 break Some(Error::EndsEarly);
             };
-            self.wasted += if is_first { 0 } else { BlockHeader::LENGTH as u64 };
+            self.wasted += if is_first {
+                0
+            } else {
+                BlockHeader::LENGTH as u64
+            };
             if self.gave_up() {
                 break Some(Error::Malformed("there are too many metadata blocks"));
             }
@@ -682,10 +687,14 @@ const FILE_START: usize = 4 + BlockHeader::LENGTH + StreamInfo::LENGTH;
 
 /// Whether a FLAC file starts here, strictly by the rules: with STREAMINFO.
 fn is_file(data: &[u8]) -> bool {
-    let header = data.get(4..8).map_or(false, |h| h[0] & 0x7f == 0 && h[1..] == [0, 0, 34]);
+    let header = data
+        .get(4..8)
+        .is_some_and(|h| h[0] & 0x7f == 0 && h[1..] == [0, 0, 34]);
     data.starts_with(b"fLaC")
         && header
-        && data.get(8..FILE_START).is_some_and(|info| StreamInfo::parse(info).is_ok())
+        && data
+            .get(8..FILE_START)
+            .is_some_and(|info| StreamInfo::parse(info).is_ok())
 }
 
 /// Where a frame or a file could start next.

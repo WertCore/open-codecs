@@ -1,10 +1,12 @@
 //! What `ocprobe` says about FLAC, as labels and values.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Seek};
+use std::io;
 
 use oc_flac::metadata::{seek_points, BlockKind, Comments, CueSheet, Picture};
 use oc_flac::{Config, Item, Md5, Reader, StreamInfo};
+
+use crate::sound::{flac, Source};
 
 pub type Fields = Vec<(&'static str, String)>;
 
@@ -24,7 +26,10 @@ fn text(bytes: &[u8]) -> String {
 
 fn of_info(info: &StreamInfo, fields: &mut Fields) {
     let (bits, rate, channels) = (info.bit_depth, info.sample_rate, info.channels);
-    fields.push(("audio", format!("FLAC, {bits} bit, {rate} Hz, {channels} ch")));
+    fields.push((
+        "audio",
+        format!("FLAC, {bits} bit, {rate} Hz, {channels} ch"),
+    ));
     let blocks = format!("{} to {} samples", info.min_block, info.max_block);
     fields.push(("block size", blocks));
     if let Some(total) = info.total {
@@ -46,10 +51,22 @@ pub fn of_container(private: &[u8]) -> Fields {
     fields
 }
 
-/// The metadata and the frames of a FLAC file. `None` if it is none.
-pub fn of_file(source: impl Read + Seek) -> io::Result<Option<Fields>> {
-    let Some(mut reader) = Reader::open(source)? else {
-        return Ok(None);
+/// What a packet of an Ogg file says that starts a FLAC stream, with those after it
+/// up to the first frame. `None` if it does not start one.
+pub fn of_ogg(packets: &[impl AsRef<[u8]>]) -> Option<Fields> {
+    flac::ogg_blocks(packets).map(|blocks| of_container(&blocks))
+}
+
+/// The metadata and the frames of a FLAC file, or of a WAVE file with FLAC. `None` if
+/// it is neither.
+pub fn of_file(mut source: Box<dyn Source>) -> io::Result<Option<Fields>> {
+    let wave = flac::wave(&mut source).map_err(io::Error::other)?;
+    let mut reader = match wave {
+        Some(wave) => wave.reader(source),
+        None => match Reader::open(source)? {
+            Some(reader) => reader,
+            None => return Ok(None),
+        },
     };
     let mut fields = Fields::new();
     match reader.info() {
@@ -68,8 +85,8 @@ pub fn of_file(source: impl Read + Seek) -> io::Result<Option<Fields>> {
         *count += 1;
         *bytes += u64::from(block.length);
         // Some files have the same kind a thousand times over.
-        let details = *count <= 4
-            && !matches!(block.kind, BlockKind::Padding | BlockKind::StreamInfo);
+        let details =
+            *count <= 4 && !matches!(block.kind, BlockKind::Padding | BlockKind::StreamInfo);
         if details {
             let contents = reader.read_block(&block)?;
             of_block(block.kind, &contents, &mut fields);
@@ -130,7 +147,7 @@ fn of_block(kind: BlockKind, contents: &[u8], fields: &mut Fields) {
 }
 
 /// Decodes the whole file.
-fn of_frames<R: Read + Seek>(reader: &mut Reader<R>, fields: &mut Fields) -> io::Result<()> {
+fn of_frames(reader: &mut Reader<Box<dyn Source>>, fields: &mut Fields) -> io::Result<()> {
     let mut md5 = Md5::new();
     let mut formats = Vec::new();
     let (mut frames, mut total, mut lost, mut damages) = (0u64, 0u64, 0u64, 0u64);
@@ -163,7 +180,10 @@ fn of_frames<R: Read + Seek>(reader: &mut Reader<R>, fields: &mut Fields) -> io:
     let of_info = info.map(|info| (info.bit_depth, info.sample_rate, info.channels));
     if formats.len() > 1 || formats.first().copied() != of_info {
         for (bits, rate, channels) in formats {
-            fields.push(("format in frames", format!("{bits} bit, {rate} Hz, {channels} ch")));
+            fields.push((
+                "format in frames",
+                format!("{bits} bit, {rate} Hz, {channels} ch"),
+            ));
         }
     }
     if damages > 0 {
@@ -171,7 +191,11 @@ fn of_frames<R: Read + Seek>(reader: &mut Reader<R>, fields: &mut Fields) -> io:
         fields.push(("damaged", value));
     }
     if let Some(sum) = info.and_then(|info| info.md5) {
-        let is = if md5.finish() == sum { "right" } else { "WRONG" };
+        let is = if md5.finish() == sum {
+            "right"
+        } else {
+            "WRONG"
+        };
         fields.push(("MD5 is", is.to_string()));
     }
     Ok(())
