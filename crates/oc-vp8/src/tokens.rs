@@ -11,8 +11,10 @@ pub const U: usize = 16;
 pub const V: usize = 20;
 pub const Y2: usize = 24;
 
-/// Whether the last blocks of a macroblock had coefficients that are not zero:
-/// four of Y, two each of U and V, and Y2.
+/// Whether the last blocks of a macroblock had any token but their end: four of
+/// Y, two each of U and V, and Y2. RFC 6386 asks for a coefficient that is not
+/// zero, and says that a block with tokens has one. In blocks with nothing but
+/// zeros, up to the last place, libvpx goes by the tokens.
 pub type Context = [u8; 9];
 
 pub type CoeffProbs = [[[[u8; 11]; 3]; 8]; 4];
@@ -65,10 +67,10 @@ impl Levels {
             let ctx = (above[8] + left[8]) as usize;
             let (end, sum) = read_block(&mut d, &probs[BT_Y2], 0, ctx, &mut self.levels[Y2]);
             let some = sum != 0;
-            (above[8], left[8]) = (some as u8, some as u8);
+            any = end > 0;
+            (above[8], left[8]) = (any as u8, any as u8);
             coded |= (some as u32) << Y2;
             ac |= ((some && end > 1) as u32) << Y2;
-            any = end > 0;
             (BT_Y_AC, 1)
         } else {
             (BT_Y_NOY2, 0)
@@ -81,7 +83,7 @@ impl Levels {
                 let ctx = (above[x] + l) as usize;
                 let (end, sum) = read_block(&mut d, probs_y, first, ctx, &mut self.levels[i]);
                 let some = sum != 0;
-                l = some as u8;
+                l = (end > first) as u8;
                 above[x] = l;
                 coded |= (some as u32) << i;
                 ac |= ((some && end > 1) as u32) << i;
@@ -100,7 +102,7 @@ impl Levels {
                 let ctx = (above[at + x] + l) as usize;
                 let (end, sum) = read_block(&mut d, &probs[BT_UV], 0, ctx, &mut self.levels[i]);
                 let some = sum != 0;
-                l = some as u8;
+                l = (end > 0) as u8;
                 above[at + x] = l;
                 coded |= (some as u32) << i;
                 ac |= ((some && end > 1) as u32) << i;
