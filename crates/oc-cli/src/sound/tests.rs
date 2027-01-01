@@ -151,6 +151,105 @@ fn nothing_is_written_of_what_is_no_sound() {
     assert!(played.is_err() && written.is_none());
 }
 
+/// Counts the memory of each thread, and the most it had.
+struct Counted;
+
+thread_local! {
+    static MEMORY: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn count(bytes: isize) {
+    let _ = MEMORY.try_with(|memory| {
+        let (now, most) = memory.get();
+        memory.set((now + bytes, most.max(now + bytes)));
+    });
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        std::alloc::System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+        count(-(layout.size() as isize));
+        std::alloc::System.dealloc(at, layout)
+    }
+}
+
+#[global_allocator]
+static COUNTED: Counted = Counted;
+
+#[test]
+fn packets_before_the_first_sound_take_no_memory() {
+    const MANY: usize = 1_000_000;
+    let mut bits = oc_bitstream::BitWriter::new();
+    for (value, n) in [(0, 19), (0b1001, 4), (0, 32), (7, 3)] {
+        bits.u(value, n);
+    }
+    let (good, empty) = (packet(), bits.into_bytes());
+    let damaged = &good[..good.len() - 2];
+    let path = path("before");
+    let _ = std::fs::remove_file(&path);
+    let play = |first: &[u8], last: &[u8]| {
+        let data = [first, last].concat();
+        let place = |offset: usize, size: usize| Place {
+            offset: offset as u64,
+            size: size as u32,
+            frames: 4096,
+            trim: 0,
+        };
+        let mut places = vec![place(0, first.len()); MANY];
+        places.extend((!last.is_empty()).then(|| place(first.len(), last.len())));
+        let mut track = open_bytes(&alac(&[&good], 1 << 20, 0)).unwrap().unwrap();
+        track.packets = Packets::of_places(Box::new(Cursor::new(data)), places);
+        let (before, _) = MEMORY.get();
+        MEMORY.set((before, before));
+        let result = track.write(&path, false);
+        assert!(MEMORY.get().1 - before < 1 << 20, "{:?}", MEMORY.get());
+        let size = std::fs::metadata(&path).ok().map(|file| file.len());
+        let _ = std::fs::remove_file(&path);
+        (result, size)
+    };
+    for last in [&good[..], &[]] {
+        // Given up after a hundred.
+        let (result, size) = play(damaged, last);
+        assert!(result.unwrap_err().contains("101 of 101"));
+        assert_eq!(size, None);
+    }
+    let (result, size) = play(&empty, &good);
+    let played = result.unwrap();
+    assert_eq!((played.frames, played.good, size), (2, 1, Some(44 + 4)));
+    let (result, size) = play(&empty, &[]);
+    assert!(result.unwrap_err().contains("no sound in any"));
+    assert_eq!(size, None);
+}
+
+#[test]
+fn silence_before_the_first_sound_has_to_have_room() {
+    let path = path("silence");
+    let _ = std::fs::remove_file(&path);
+    for bits in [Some(16), None] {
+        let format = Format {
+            channels: 2,
+            sample_rate: 44100,
+            bits,
+            mask: 3,
+        };
+        let mut writer = Writer::new(&path, format, false);
+        assert!(writer
+            .silence(u64::MAX, 2)
+            .unwrap_err()
+            .contains("too long"));
+        assert!(writer.silence(1 << 30, 2).unwrap_err().contains("too long"));
+        assert!(!path.exists());
+        writer.silence(20_000, 2).unwrap();
+        writer.finish().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert!(file.len() == 44 + 80_000 && file[44..].iter().all(|&byte| byte == 0));
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
 #[test]
 fn packets_without_any_sound_are_an_error() {
     let mut bits = oc_bitstream::BitWriter::new();
