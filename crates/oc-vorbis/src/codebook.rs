@@ -11,6 +11,9 @@ use crate::Error;
 /// a few thousand entries; these caps keep a hostile setup header from
 /// forcing a multi-gigabyte allocation before any validation can happen.
 const MAX_ENTRIES: usize = 1_000_000;
+/// The entries of all codebooks of a stream. The ordered form declares any
+/// number of them in a few bytes, and a header has up to 256 codebooks.
+pub const MAX_TOTAL_ENTRIES: usize = 1 << 21;
 const MAX_DIMENSIONS: usize = 4096;
 const MAX_MULTIPLICANDS: usize = 16_000_000;
 
@@ -38,38 +41,31 @@ impl Node {
     }
 }
 
-/// Find the leftmost free slot at `target` depth under `node` (at `depth`),
-/// returned as branch choices from `node`.  A branch with no node yet is a
-/// free subtree, so the leftmost continuation is all-zero branches.
-fn find_slot(tree: &[Node], node: usize, depth: usize, target: usize) -> Option<Vec<usize>> {
-    if depth == target {
-        // A free slot is a node with no entry and no children: an
-        // existing internal node at this depth is already subdivided.
-        return if tree[node].entry < 0 && tree[node].child == [-1, -1] {
-            Some(Vec::new())
-        } else {
-            None
-        };
+/// The free parts of a codeword tree, each the whole subtree below a prefix.
+/// Taking always the leftmost place keeps them few: at most one of each depth.
+struct FreeCodes {
+    /// By depth, the lowest codeword of the subtree, in the upper bits.
+    at_depth: [Option<u32>; 33],
+}
+
+impl FreeCodes {
+    fn new() -> Self {
+        let mut at_depth = [None; 33];
+        at_depth[0] = Some(0);
+        FreeCodes { at_depth }
     }
-    for b in 0..2 {
-        let child = tree[node].child[b];
-        if child < 0 {
-            let mut path = vec![b];
-            path.extend(std::iter::repeat(0).take(target - depth - 1));
-            return Some(path);
+
+    /// The lowest free codeword of a length from 1 to 32, left-aligned.
+    fn take(&mut self, length: usize) -> Option<u32> {
+        let parts = self.at_depth[..=length].iter().enumerate();
+        let (depth, code) = parts.filter_map(|(d, code)| Some((d, (*code)?))).min_by_key(|v| v.1)?;
+        self.at_depth[depth] = None;
+        for depth in depth + 1..=length {
+            debug_assert!(self.at_depth[depth].is_none());
+            self.at_depth[depth] = Some(code | 1 << (32 - depth));
         }
-        let child = child as usize;
-        if tree[child].entry >= 0 {
-            continue; // a leaf blocks this branch
-        }
-        if let Some(mut rest) = find_slot(tree, child, depth + 1, target) {
-            let mut path = Vec::with_capacity(rest.len() + 1);
-            path.push(b);
-            path.append(&mut rest);
-            return Some(path);
-        }
+        Some(code)
     }
-    None
 }
 
 /// `lookup1_values(entries, dimensions)` (section 9.2.3): the greatest
@@ -154,12 +150,14 @@ impl Codebook {
             ));
         }
         let mut tree = vec![Node::new()];
+        let mut free = FreeCodes::new();
         for &(entry, len) in &used {
             let len = len as usize;
-            let path = find_slot(&tree, 0, 0, len)
+            let code = free
+                .take(len)
                 .ok_or(Error::Malformed("overspecified codebook Huffman tree"))?;
             let mut node = 0usize;
-            for b in path {
+            for b in (0..len).map(|bit| (code >> (31 - bit) & 1) as usize) {
                 if tree[node].child[b] < 0 {
                     let idx = tree.len();
                     tree.push(Node::new());
@@ -480,5 +478,34 @@ mod tests {
         w.w(0, 4);
         let mut r = BitReader::new(&w.bytes);
         assert!(matches!(parse(&mut r), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn codes_take_the_lowest_free_place() {
+        // The example of section 3.2.1.
+        let mut free = FreeCodes::new();
+        let codes = [2, 4, 4, 4, 4, 2, 3, 3].map(|length| free.take(length).unwrap() >> (32 - length));
+        assert_eq!(codes, [0b00, 0b0100, 0b0101, 0b0110, 0b0111, 0b10, 0b110, 0b111]);
+        assert_eq!(free.take(32), None);
+    }
+
+    #[test]
+    fn a_large_ordered_codebook_is_built_at_once() {
+        // 2^19 entries of 19 bits: the time must not grow with their square.
+        let mut w = Writer::new();
+        w.w(0x564342, 24);
+        w.w(1, 16);
+        w.w(1 << 19, 24);
+        w.w(1, 1);
+        w.w(18, 5);
+        w.w(1 << 19, 20);
+        w.w(0, 4);
+        let book = parse(&mut BitReader::new(&w.bytes)).unwrap();
+        let mut w = Writer::new();
+        w.code((1 << 19) - 1, 19);
+        w.code(5, 19);
+        let mut r = BitReader::new(&w.bytes);
+        assert_eq!(book.decode_scalar(&mut r), Ok((1 << 19) - 1));
+        assert_eq!(book.decode_scalar(&mut r), Ok(5));
     }
 }

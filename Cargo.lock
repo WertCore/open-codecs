@@ -61,6 +61,7 @@ dependencies = [
  "oc-bitstream",
  "oc-caf",
  "oc-codecs",
+ "oc-dts",
  "oc-fuzz",
  "oc-heif",
  "oc-hevc",
@@ -102,6 +103,13 @@ dependencies = [
  "oc-mp4",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "oc-dts"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
 ]
 
 [[package]]
