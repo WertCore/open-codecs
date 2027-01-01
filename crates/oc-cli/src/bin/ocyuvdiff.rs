@@ -1,7 +1,8 @@
 //! ocyuvdiff: compare two raw YUV files sample by sample.
 //!
-//! The chroma format defaults to 4:2:0; pass 422 or 444 as the seventh
-//! argument (after the frame count) for the other sampling layouts.
+//! The chroma format defaults to 4:2:0; pass 422, 444 or 440 as the
+//! seventh argument (after the frame count) for the other sampling
+//! layouts, or 400 for greyscale, which has no chroma planes.
 //!
 //! Both files are streamed in fixed-size chunks, so multi-megapixel frames
 //! (tens of megabytes per plane) never have to be resident at once.
@@ -125,14 +126,14 @@ fn main() {
         (side, side)
     };
     let frames: usize = args.get(6).and_then(|v| v.parse().ok()).unwrap_or(1);
-    let (sub_w, sub_h) = match args.get(7).map(|s| s.as_str()) {
-        Some("444") => (1, 1),
-        Some("422") => (2, 1),
-        _ => (2, 2),
+    let (cw, ch) = match args.get(7).map(|s| s.as_str()) {
+        Some("444") => (w, h),
+        Some("422") => (w.div_ceil(2), h),
+        Some("440") => (w, h.div_ceil(2)),
+        Some("400") => (0, 0),
+        _ => (w.div_ceil(2), h.div_ceil(2)),
     };
-    let (cw, ch) = (w.div_ceil(sub_w), h.div_ceil(sub_h));
-    let y_size = w * h;
-    let c_size = cw * ch;
+    let (y_size, c_size) = (w * h, cw * ch);
     let frame_size = y_size + 2 * c_size;
 
     let mut global = Acc::default();
@@ -150,6 +151,11 @@ fn main() {
         ];
         let mut counts = Vec::new();
         for (name, off, n, pw, ph) in planes {
+            // A greyscale frame has no chroma planes to speak of.
+            if n == 0 {
+                counts.push(0);
+                continue;
+            }
             let acc = compare_plane(&mut a, &mut b, off, n, pw, wide).expect("read plane");
             match acc.first {
                 Some((x, y, va, vb)) => details.push(format!(

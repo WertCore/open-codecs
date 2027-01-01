@@ -1,0 +1,13 @@
+[package]
+name = "oc-ogg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free Ogg reader (RFC 3533): packets of any codec, one by one"
+
+[lib]
+name = "oc_ogg"
+path = "src/lib.rs"
+
+[dependencies]

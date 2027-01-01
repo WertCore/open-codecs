@@ -193,6 +193,7 @@ pub enum Codec {
     AacLatm,
     Ac3,
     Eac3,
+    Opus,
     /// DTS or DTS-HD, whichever it turns out to be.
     Dts,
     /// stream_type 0x06 without a codec-identifying registration descriptor.
@@ -235,6 +236,7 @@ impl Codec {
                     Some(r) if r == b"VP09" => Codec::Vp9,
                     Some(r) if r == b"AC-3" => Codec::Ac3,
                     Some(r) if r == b"EAC3" => Codec::Eac3,
+                    Some(r) if r == b"Opus" => Codec::Opus,
                     Some(r) if r.starts_with(b"DTS") => Codec::Dts,
                     _ => Codec::PrivateData,
                 }
@@ -259,6 +261,7 @@ impl Codec {
             | Codec::AacLatm
             | Codec::Ac3
             | Codec::Eac3
+            | Codec::Opus
             | Codec::Dts => TrackKind::Audio,
             Codec::PrivateData | Codec::Unknown(_) => TrackKind::Other,
         }
@@ -281,6 +284,7 @@ impl Codec {
             Codec::AacLatm => "aac_latm",
             Codec::Ac3 => "ac3",
             Codec::Eac3 => "eac3",
+            Codec::Opus => "opus",
             Codec::Dts => "dts",
             Codec::PrivateData => "private_data",
             Codec::Unknown(_) => "unknown",

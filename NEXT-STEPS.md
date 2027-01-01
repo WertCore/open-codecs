@@ -380,8 +380,28 @@ they are there; `ocaudio` puts silence where a packet is damaged, says so and en
 exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
-(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
-Ogg, AVI and MPEG-TS packet by packet.
+(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading
+AVI and MPEG-TS packet by packet.
+
+**Opus and Ogg. Done.** `crates/oc-opus` is a dependency-free decoder for all of RFC 6716
+with RFC 8251: SILK, CELT, hybrid, every frame size, changes of mode, DTX, concealment,
+in-band FEC and multistream with mapping families 0 to 3 and 255. It is written from the
+text; what only the normative source in the appendix says was looked up there, and
+`docs/details.md` lists each such place. All official vectors pass, in stereo and mono, and
+CELT is equal to libopus and CoreAudio to f32 rounding. `crates/oc-ogg` reads Ogg packet by
+packet with bounded memory; `ocaudio` uses it for Opus and Vorbis, plays chained and
+multiplexed files, and writes another file where the format changes. Opus also comes from
+MP4, Matroska, MPEG-TS and CAF. `tests/opus.ps1` is the oracle test. Open: the player, and
+the speed on a real x86_64 CPU.
+
+**FLAC. Done.** `crates/oc-flac` decodes everything in RFC 9639, and what older files have
+besides, to exact integers, checks all three checksums, goes on after damage and seeks.
+`ocaudio` reads it from FLAC files, Ogg, MP4, Matroska, CAF, WAVE and AVI, and writes another
+file where a stream changes its format. All official test files of the IETF decode, with the
+right MD5 sums, also the ones that FFmpeg and CoreAudio refuse. `tests/flac.ps1` is the oracle
+test. On one thread of an M2 `ocaudio` takes 38 to 65 % of the time of `afconvert` and
+45 to 67 % of `ffmpeg`'s, with the MD5 check that these do not make (`docs/details.md`).
+Open: the player, and the speed on a real x86_64 CPU.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
@@ -398,7 +418,8 @@ float) and `ocprobe`, and into `oc-codecs` (`for_avi_codec` /
 `for_avi_track`). `tests/avi.ps1` generates AVI files with FFmpeg and checks
 HEVC/AVC/VP8/VP9/AV1 video bit-exactly, PCM audio bit-exactly and AAC/MP3
 audio sample-for-sample to f32 rounding, plus `ocprobe` and named rejections
-for MJPEG, AC-3, OpenDML `AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
+for MJPEG (in `ocdecode`; `ocmjpegdecode` decodes it), AC-3, OpenDML
+`AVIX`, RF64 and truncation. Limit: RF64, `AVIX`
 segments and `indx`/`ix##` indexes are rejected by name; uncompressed AVI
 video is parsed but not decoded by the CLIs.
 
@@ -418,12 +439,28 @@ stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Wired into
 `A_VORBIS`, with `DiscardPadding` tail trimming; `CodecDelay` is the Vorbis
 seek pre-roll and is not trimmed) and `ocprobe` (granule lookup by logical
 stream serial). `oc-mkv` now parses BlockGroup `DiscardPadding` as a signed
-value. Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams
-and chained streams with differing parameters are rejected by name.
+value. `ocvorbisdecode` rejects multiplexed Ogg streams and chained streams with
+differing parameters by name; `ocaudio` plays them.
 `tests/vorbis.ps1` runs the oracle comparison and the
-Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
-floor 0 is rejected by name (the spec notes it was unused by encoders after
-beta 4).
+Ogg/WAVE/Matroska/ocprobe checks. Files from before Vorbis 1.0, with floor 0 and
+explicit vectors, decode too. Limit: the encoder side is out of scope.
+
+**MJPEG decoder. Done.** `crates/oc-mjpeg` is a dependency-free ITU-T
+T.81 baseline and extended sequential decoder: every sampling factor 1 to 4,
+restart markers, several scans, tables shared across frames or left out,
+interlaced samples, and damaged frames up to the damage and on from the next
+restart marker, with a test encoder of its own and committed frames; wired into `oc-codecs` (an
+`mjpeg` feature the Media Foundation and DirectShow crates forward),
+`ocmjpegdecode` (stills, `.mjpeg` streams, AVI, Matroska, MP4/MOV) and
+`ocprobe`. Refused by name: progressive, lossless, arithmetic, 12-bit,
+four-component and RGB JPEG. The inverse DCT is the rounded sum of A.3.3
+with exact ties, which no oracle is bit-exact with: `tests/mjpeg.ps1` holds
+every sample within one of FFmpeg and libjpeg-turbo, and
+`examples/mjpeg_exact` finds none off the written sum. 1080p: 0.65 s vs
+FFmpeg 1.13 s single-threaded on a Windows PC, but 0.40 s vs 0.21 s on an
+Apple M2. Next: vector code, progressive JPEG and 12-bit if the
+registry grows layouts for them.
+
 
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only
 Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows

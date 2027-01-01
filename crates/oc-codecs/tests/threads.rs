@@ -1,14 +1,14 @@
 //! What an application sees must not depend on the number of threads.
 
-#![cfg(all(feature = "av1", feature = "avc", feature = "hevc"))]
+#![cfg(all(feature = "av1", feature = "avc", feature = "hevc", feature = "mjpeg"))]
 
 use oc_media::{Codec, Frame, FrameInfo};
 
-/// Every stream committed with three of the decoders that use threads. That of
+/// Every stream committed with four of the decoders that use threads. That of
 /// VP8 has tests/random_streams.rs in its own crate.
 fn streams() -> Vec<(&'static dyn Codec, String, Vec<u8>)> {
     let mut out = Vec::new();
-    for id in ["av1", "avc", "hevc"] {
+    for id in ["av1", "avc", "hevc", "mjpeg"] {
         let codec = oc_codecs::find(id).unwrap();
         let dir = format!("{}/../oc-{id}/tests/data", env!("CARGO_MANIFEST_DIR"));
         let mut files: Vec<_> = std::fs::read_dir(&dir)

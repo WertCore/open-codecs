@@ -19,6 +19,7 @@ oc-bitstream = { path = "../oc-bitstream" }
 oc-avc = { path = "../oc-avc" }
 oc-vvc = { path = "../oc-vvc" }
 oc-hevc = { path = "../oc-hevc" }
+oc-mjpeg = { path = "../oc-mjpeg" }
 oc-codecs = { path = "../oc-codecs" }
 oc-media = { path = "../oc-media" }
 oc-mp4 = { path = "../oc-mp4" }
@@ -30,10 +31,13 @@ oc-mp3 = { path = "../oc-mp3" }
 oc-aac = { path = "../oc-aac" }
 oc-alac = { path = "../oc-alac" }
 oc-caf = { path = "../oc-caf" }
+oc-flac = { path = "../oc-flac" }
+oc-ogg = { path = "../oc-ogg" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
 oc-dts = { path = "../oc-dts" }
 oc-vorbis = { path = "../oc-vorbis" }
+oc-opus = { path = "../oc-opus" }
 
 [dev-dependencies]
 oc-fuzz = { path = "../oc-fuzz" }

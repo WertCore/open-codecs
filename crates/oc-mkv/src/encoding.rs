@@ -261,6 +261,11 @@ pub struct FrameDecoder {
 }
 
 impl FrameDecoder {
+    /// Whether frames are stored as they are.
+    pub fn is_plain(&self) -> bool {
+        self.encodings.is_plain()
+    }
+
     /// For a file of `length` bytes. An error if the track cannot be read.
     pub(super) fn new(encodings: &Encodings, length: u64) -> Result<FrameDecoder> {
         if let Some(problem) = encodings.problem() {
