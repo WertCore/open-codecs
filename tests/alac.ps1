@@ -54,7 +54,8 @@ $encoders = @(
   @{ n = 'm4a';   ext = 'm4a'; opts = @() },
   @{ n = 'mov';   ext = 'mov'; opts = @() },
   @{ n = 'mkv';   ext = 'mkv'; opts = @('-min_prediction_order', '1', '-max_prediction_order', '8') },
-  @{ n = 'caf';   ext = 'caf'; opts = @('-min_prediction_order', '9', '-max_prediction_order', '30') }
+  @{ n = 'caf';   ext = 'caf'; opts = @('-min_prediction_order', '9', '-max_prediction_order', '30') },
+  @{ n = 'frag';  ext = 'mp4'; opts = @('-movflags', 'empty_moov+default_base_moof', '-frag_duration', '100000') }
 )
 $layouts = @{ 1 = 'mono'; 2 = 'stereo'; 4 = '4.0'; 6 = '5.1' }
 foreach ($s in $sources) {
@@ -123,7 +124,8 @@ if ($apple) {
 $probe = (& $ocprobe (Join-Path $work 'pink96_24_m4a.m4a') 2>&1) -join "`n"
 Check 'ocprobe' ($probe -match 'Apple Lossless \(ALAC\), 24 bit, 96000 Hz, 2 ch') $probe
 
-# Damage: an error, and no file that looks like the audio.
+# Damage: silence of the same length, and an exit code that says so.
+function Get-Size([string]$file) { if (Test-Path $file) { (Get-Item $file).Length } else { 0 } }
 $bytes = [System.IO.File]::ReadAllBytes((Join-Path $work 'pink_16_m4a.m4a'))
 $cut = Join-Path $work 'cut.m4a'
 $start = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes).IndexOf('mdat') + 4
@@ -132,12 +134,41 @@ for ($i = $start + 9000; $i -lt $start + 9040; $i++) { $bytes[$i] = 0xff }
 $out = Join-Path $work 'cut.wav'
 Remove-Item $out -ErrorAction SilentlyContinue
 $log = (& $ocaudio $cut $out 2>&1) -join "`n"
-if ($LASTEXITCODE -ne 0) {
-  Check 'damaged' ($log -match 'packet \d+' -and -not (Test-Path $out)) $log
-} else {
-  # Not every damage breaks the code. Then there is a whole file.
-  Check 'damaged' (Test-Path $out) $log
+$code = $LASTEXITCODE
+$got = Join-Path $work 'got.raw'; $want = Join-Path $work 'want.raw'
+Get-Pcm $out 's16le' $got | Out-Null
+Get-Pcm (Join-Path $work 'pink_16.wav') 's16le' $want | Out-Null
+$whole = (Get-Size $got) -gt 0 -and (Get-Size $got) -eq (Get-Size $want)
+# Not every damage breaks the code.
+Check 'damaged' ($whole -and ($code -eq 0 -or ($code -eq 3 -and $log -match '1 damaged packet'))) $log
+
+# The start of a file: its whole packets, and an exit code that says so.
+foreach ($ext in 'caf', 'mkv', 'frag') {
+  $file = if ($ext -eq 'frag') { 'pink_16_frag.mp4' } else { "pink_16_$ext.$ext" }
+  $bytes = [System.IO.File]::ReadAllBytes((Join-Path $work $file))
+  $cut = Join-Path $work "cut_$file"
+  [System.IO.File]::WriteAllBytes($cut, $bytes[0..([int]($bytes.Length / 2))])
+  Remove-Item $out -ErrorAction SilentlyContinue
+  $log = (& $ocaudio $cut $out 2>&1) -join "`n"
+  $code = $LASTEXITCODE
+  $ok = $code -eq 3 -and (Test-Path $out)
+  if ($ok) {
+    $raw = Join-Path $work 'got.raw'; $want = Join-Path $work 'want.raw'
+    Get-Pcm $out 's16le' $raw | Out-Null
+    Get-Pcm (Join-Path $work 'pink_16.wav') 's16le' $want | Out-Null
+    $got = [System.IO.File]::ReadAllBytes($raw); $all = [System.IO.File]::ReadAllBytes($want)
+    $ok = $got.Length -gt 0 -and $got.Length -lt $all.Length -and
+      [Convert]::ToBase64String($got) -eq [Convert]::ToBase64String($all, 0, $got.Length)
+  }
+  Check "cut $ext" $ok $log
 }
+
+# The index of an MP4 file is at its end.
+$bytes = [System.IO.File]::ReadAllBytes((Join-Path $work 'pink_16_m4a.m4a'))
+[System.IO.File]::WriteAllBytes($cut, $bytes[0..([int]($bytes.Length / 2))])
+Remove-Item $out -ErrorAction SilentlyContinue
+$log = (& $ocaudio $cut $out 2>&1) -join "`n"
+Check 'cut m4a' ($LASTEXITCODE -eq 1 -and $log -match 'moov' -and -not (Test-Path $out)) $log
 
 Write-Host "$($script:pass) passed, $($script:fail) failed"
 if ($script:fail -gt 0) { exit 1 }
