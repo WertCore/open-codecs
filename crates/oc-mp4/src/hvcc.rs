@@ -254,6 +254,12 @@ impl std::fmt::Display for Colr {
     }
 }
 
+/// The names of AC-3 and E-AC-3, of AC-3 in the first QuickTime files that had it, and of
+/// the format tag of WAVE in QuickTime.
+fn is_ac3(fourcc: &[u8; 4]) -> bool {
+    matches!(fourcc, b"ac-3" | b"ec-3" | b"sac3" | b"ms\x20\x00")
+}
+
 impl SampleEntry {
     /// Parses an entry from its type on, without the size before that.
     pub fn parse(data: &[u8]) -> Result<SampleEntry> {
@@ -275,6 +281,9 @@ impl SampleEntry {
         let mut b = Buf::new(data);
         let entry_type = b.fourcc()?;
         if matches!(&entry_type, b"dtsc" | b"dtsh" | b"dtsl" | b"dtse") {
+            return SampleEntry::parse_audio(entry_type, data);
+        }
+        if is_ac3(&entry_type) {
             return SampleEntry::parse_audio(entry_type, data);
         }
         if entry_type == *b"mp4a" || entry_type == *b".mp3" || entry_type == *b"mp3 " {
@@ -398,6 +407,16 @@ impl SampleEntry {
     /// True when this entry describes MPEG audio.
     pub fn is_mpeg_audio(&self) -> bool {
         matches!(&self.fourcc, b"mp4a" | b".mp3" | b"mp3 ")
+    }
+
+    /// True when this entry describes AC-3 or E-AC-3 (TS 102 366 annex F), also as
+    /// QuickTime names it. The `dac3` and `dec3` boxes repeat what the frames say and
+    /// are not needed. `mp4a` can hold both as well, by object type.
+    pub fn is_ac3(&self) -> bool {
+        let esds = self.esds.as_deref().and_then(|esds| esds.get(4..));
+        let config = esds.and_then(|esds| descriptor_payload(esds, 0x04));
+        is_ac3(&self.fourcc)
+            || (&self.fourcc == b"mp4a" && matches!(config, Some([0xA5 | 0xA6, ..])))
     }
 
     /// True when this entry describes DTS: core, DTS-HD with a core, lossless
@@ -701,6 +720,22 @@ mod audio_tests {
         descriptors.extend_from_slice(&es_payload);
         let entry = entry_with_esds(&descriptors);
         assert_eq!(entry.audio_specific_config(), Some(&dsi[..]));
+    }
+
+    #[test]
+    fn ac3_entries_are_audio() {
+        for name in [b"ac-3", b"ec-3", b"sac3", b"ms\x20\x00"] {
+            let mut data = audio_entry(&[]);
+            data[..4].copy_from_slice(name);
+            let entry = SampleEntry::parse(&data).unwrap();
+            assert!(entry.is_ac3() && !entry.is_dts() && !entry.is_mpeg_audio());
+            assert!(entry.channels.is_some() && entry.width == 0);
+        }
+        for (object, ac3) in [(0x40, false), (0xA5, true), (0xA6, true), (0xA9, false)] {
+            let mut es = vec![0x03, 18, 0, 1, 0, 0x04, 13, object];
+            es.extend([0; 12]);
+            assert_eq!(entry_with_esds(&es).is_ac3(), ac3, "{object:x}");
+        }
     }
 
     #[test]
