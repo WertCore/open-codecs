@@ -35,7 +35,7 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
             return outcome;
         }
     };
-    let config = match Config::parse(file.cookie) {
+    let config = match Config::parse(&file.cookie) {
         Ok(config) => config,
         Err(error) => {
             outcome.errors.push(error.to_string());

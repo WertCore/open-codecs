@@ -199,7 +199,8 @@ impl Decoder {
         places: &[usize],
     ) -> Result<()> {
         if width == 0 {
-            return Ok(());
+            // A few bytes would be a packet full of zeros.
+            return Err(Error::Malformed("verbatim samples of no bits"));
         }
         for frame in out.chunks_exact_mut(self.config.channels) {
             for &place in places {

@@ -350,10 +350,10 @@ fn streams() -> Vec<Stream> {
         for (channels, low_bytes) in [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)] {
             // Mono samples are narrower then, those of pairs are not.
             let less = if channels == 1 { 8 * low_bytes } else { 0 };
-            if depth < 8 * low_bytes as u8 {
+            let bits = (depth as u32).saturating_sub(less);
+            if depth < 8 * low_bytes as u8 || bits == 0 {
                 continue;
             }
-            let bits = depth as u32 - less;
             let name = format!("verbatim {depth} bits {channels} with {low_bytes} low bytes");
             let mut s = stream(name, (depth, channels), 8, &|_, _, _| {});
             let mut rng = Rng(depth as u64 + low_bytes as u64);

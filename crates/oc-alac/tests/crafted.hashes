@@ -210,7 +210,6 @@ fd0c88e720e99cdf verbatim 16 bits 2
 f85667d46113cf23 verbatim 24 bits 1
 0111cc33ce641647 verbatim 32 bits 2
 316917965c135806 verbatim 16 bits 1 with 1 low bytes
-6e431751526de325 verbatim 16 bits 1 with 2 low bytes
 4740bfd0c3eb5ae1 verbatim 16 bits 2 with 1 low bytes
 7cde2ec393536cc0 verbatim 16 bits 2 with 2 low bytes
 c8ac0d4035b38b7b verbatim 20 bits 1 with 1 low bytes
@@ -219,7 +218,6 @@ bd7b4e5074c336a9 verbatim 20 bits 2 with 1 low bytes
 ba031a508ed3e6be verbatim 20 bits 2 with 2 low bytes
 6bb823ebd06f2ada verbatim 24 bits 1 with 1 low bytes
 511a0b80c8e5fbe0 verbatim 24 bits 1 with 2 low bytes
-6e431751526de325 verbatim 24 bits 1 with 3 low bytes
 2c9ff0ff6044202b verbatim 24 bits 2 with 1 low bytes
 188daedc78c55709 verbatim 24 bits 2 with 2 low bytes
 b91e16d37960b0fe verbatim 24 bits 2 with 3 low bytes

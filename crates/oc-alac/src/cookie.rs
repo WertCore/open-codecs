@@ -6,10 +6,10 @@ use crate::{Error, Result};
 /// The most channels a stream can have.
 pub const MAX_CHANNELS: usize = 8;
 
-/// The longest packet this decoder takes, in samples per channel. Encoders
-/// write 4096, and CoreAudio takes no more than that. The field has 32 bits,
-/// which a damaged file could turn into gigabytes of buffers.
-pub const MAX_FRAME_LENGTH: u32 = 1 << 20;
+/// The longest packet, in samples per channel. It is what encoders write, and
+/// CoreAudio refuses streams with longer ones. So a packet of any size, with
+/// whatever a damaged file says about it, has no more than 128 KB of samples.
+pub const MAX_FRAME_LENGTH: u32 = 4096;
 
 /// The size of `ALACSpecificConfig`.
 const CONFIG_LEN: usize = 24;
@@ -100,7 +100,7 @@ impl Config {
             return Err(Error::Unsupported("a channel count outside 1 to 8"));
         }
         if config.frame_length == 0 || config.frame_length > MAX_FRAME_LENGTH {
-            return Err(Error::Unsupported("packets of no or over 1048576 samples"));
+            return Err(Error::Unsupported("packets of no or over 4096 samples"));
         }
         Ok(config)
     }

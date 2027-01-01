@@ -103,7 +103,7 @@ fn files_decode_to_the_samples_they_were_made_from() {
     for (name, depth, channels, rate, frames, want) in FILES {
         let data = read(name);
         let caf = oc_caf::File::parse(&data).unwrap();
-        let config = Config::parse(caf.cookie).unwrap();
+        let config = Config::parse(&caf.cookie).unwrap();
         assert_eq!(
             (config.bit_depth, config.channels),
             (depth, channels),
@@ -255,6 +255,43 @@ fn what_is_not_implemented_is_named() {
     }
 }
 
+#[test]
+fn a_packet_takes_bytes_for_what_it_holds() {
+    // CoreAudio refuses longer packets, and says nothing about samples of no
+    // bits but gives zeros for them.
+    let mut long = Cookie::new(16, 1);
+    long.frame_length = 4097;
+    assert!(Config::parse(&long.bytes()).is_err());
+    for (depth, low_bytes) in [(16, 2), (24, 3)] {
+        let mut w = BitWriter::new();
+        support::write_narrow(&mut w, 0, 0, low_bytes, 1, &[0; 4096]);
+        let result = decode(&Cookie::new(depth, 1), &finish(w));
+        assert!(matches!(result, Err(Error::Malformed(_))), "{result:?}");
+    }
+    // The most samples for the fewest bytes are silence. Each channel has a
+    // header, a first residual, and a run of zeros that is written out.
+    for channels in 1..=8u8 {
+        let cookie = Cookie::new(32, channels);
+        let mut w = BitWriter::new();
+        for _ in 0..channels {
+            let element = Element {
+                low_bytes: 0,
+                channels: vec![Channel {
+                    rice_modifier: 4,
+                    residuals: vec![0; 4096],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            element.write(&mut w, &cookie);
+        }
+        let packet = finish(w);
+        let samples = decode(&cookie, &packet).unwrap();
+        assert_eq!(samples, vec![0; 4096 * channels as usize]);
+        assert!(packet.len() >= 13 * channels as usize, "{}", packet.len());
+    }
+}
+
 /// Encodes channels of any samples of 32 bits.
 fn encode(cookie: &Cookie, x: &[i64], y: &[i64], low_bytes: u32, mix: (u32, u32)) -> Vec<u8> {
     let low = 8 * low_bytes;
@@ -358,7 +395,7 @@ fn damaged_packets_are_errors_and_never_panic() {
     for (name, ..) in FILES {
         let data = read(name);
         let caf = oc_caf::File::parse(&data).unwrap();
-        let config = Config::parse(caf.cookie).unwrap();
+        let config = Config::parse(&caf.cookie).unwrap();
         let mut decoders = [
             Decoder::new(config.clone()),
             Decoder::scalar(config.clone()),
