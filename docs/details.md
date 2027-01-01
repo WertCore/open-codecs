@@ -618,8 +618,11 @@ from where their edit list says.
 
 Streams that follow each other in an Ogg file are one output, other streams between their
 pages are left out. A WAVE file has one format, so if a later stream has other channels or
-another rate, as broadcasts of AC-3 can, its sound goes to `name.part2.wav` and so on, up to 100 files. These names
-were not asked for, so a file that has one already is never overwritten: that is an error
+another rate, its sound goes to `name.part2.wav` and so on, up to 100 files. So does what
+comes after a change in the middle of a stream, as recordings have it: of FLAC, MPEG audio,
+AAC with ADTS headers and DTS, and of AC-3 if the sample rate changes (other channels are
+mixed for those of the track). Where packets have no check sum, eight in a row have to say
+the same, and fewer are damage. These names were not asked for, so a file that has one already is never overwritten: that is an error
 which says to remove or rename it. Where pages of an Ogg file are missing, up to two
 seconds of sound (Opus) or silence (Vorbis) take their place, so that what follows stays
 where it was.

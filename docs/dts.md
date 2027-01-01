@@ -244,8 +244,9 @@ Lossless frames that depend on the first two have `Frame::lossless` false.
 
 A frame that breaks a rule is an error with a name; a damaged extension is left out
 and reported in `Frame::dropped`. `ocaudio` writes silence for a unit that does not
-decode, or not in the format of the track, and reports it. All sizes are bounded by the width of their fields
-or by the data, and the smoothing buffer by the size a stream may declare (240 kB).
+decode and reports it. Eight units in a row with another sample rate, other channels or
+another depth are a change of the format, and go to a file of their own; fewer are damage.
+All sizes are bounded by the width of their fields or by the data, and the smoothing buffer by the size a stream may declare (240 kB).
 The tests damage their own streams, and with `OC_DTS_SAMPLES` the public ones.
 
 ## Speed
