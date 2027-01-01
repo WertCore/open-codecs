@@ -222,6 +222,10 @@ version = "0.1.0"
 [[package]]
 name = "oc-vp8"
 version = "0.1.0"
+dependencies = [
+ "oc-fuzz",
+ "oc-threads",
+]
 
 [[package]]
 name = "oc-vp9"
