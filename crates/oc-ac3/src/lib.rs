@@ -110,6 +110,9 @@ pub struct Options {
     pub verify: bool,
     /// Puts noise where the encoder left out mantissas and asks for it.
     pub dither: bool,
+    /// Which one to decode if E-AC-3 has several programmes: the number of its
+    /// independent substream, 0 to 7.
+    pub programme: u8,
 }
 
 impl Default for Options {
@@ -120,6 +123,7 @@ impl Default for Options {
             downmix: Downmix::default(),
             verify: true,
             dither: true,
+            programme: 0,
         }
     }
 }
@@ -142,7 +146,7 @@ pub struct Description {
     pub speakers: Vec<Speaker>,
     /// Samples per channel.
     pub samples: usize,
-    /// Bits per second of the first programme.
+    /// Bits per second of the programme.
     pub bit_rate: u32,
     /// Frames with more channels for the first one.
     pub dependent: usize,
@@ -153,22 +157,28 @@ pub struct Description {
 impl Description {
     /// Describes the first access unit of a packet, and how much sound all of it has.
     pub fn of(packet: &[u8]) -> Result<Description> {
+        Description::of_programme(packet, 0)
+    }
+
+    /// The same of one of several programmes.
+    pub fn of_programme(packet: &[u8], programme: u8) -> Result<Description> {
         let in_order = stream::in_order(packet);
         let mut data = &in_order[..];
         // The frames of the first unit.
         let mut headers: Vec<Header> = Vec::new();
-        let (mut others, mut units, mut bytes, mut samples) = (0, 0, 0, 0);
+        let (mut starts, mut others, mut units, mut bytes, mut samples) = (0, 0, 0, 0, 0);
         let mut is_ours = false;
         while !data.is_empty() {
             let header = Header::parse(data)?;
             data = data.get(header.size..).unwrap_or_default();
             if header.kind == Kind::Independent {
-                is_ours = starts_unit_of(&header);
+                is_ours = programme_of(&header) == programme;
                 if is_ours {
                     units += 1;
                     samples += header.samples();
                 }
-                others += usize::from(!is_ours && units == 1);
+                starts += usize::from(programme_of(&header) == 0);
+                others += usize::from(!is_ours && starts <= 1);
             }
             if is_ours {
                 bytes += header.size;
@@ -183,7 +193,7 @@ impl Description {
         let places = layout::of_unit(&headers)?;
         let header = headers
             .first()
-            .ok_or(Error::Malformed("there is no frame of the first programme"))?;
+            .ok_or(NO_FRAME)?;
         let bits = 8 * bytes as u64 * u64::from(header.sample_rate);
         Ok(Description {
             speakers: places.iter().map(|place| place.0).collect(),
@@ -196,8 +206,14 @@ impl Description {
     }
 }
 
-fn starts_unit_of(header: &Header) -> bool {
-    header.kind == Kind::Independent && (!header.enhanced || header.substream == 0)
+const NO_FRAME: Error = Error::Malformed("there is no frame of the programme");
+
+/// The number of an independent frame.
+fn programme_of(header: &Header) -> u8 {
+    match header.enhanced {
+        true => header.substream,
+        false => 0,
+    }
 }
 
 /// A substream: the frame that was read last, and what its channels go on with.
@@ -261,7 +277,7 @@ impl Decoder {
         }
     }
 
-    /// Decodes the first programme of one or more access units, and adds its samples to
+    /// Decodes the chosen programme of one or more access units, and adds its samples to
     /// `out`, channel by channel for each point in time. If there is an error, nothing
     /// is added, and the next unit starts from silence. More than [`MAX_SAMPLES`] are one.
     pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
@@ -289,7 +305,7 @@ impl Decoder {
             data = &data[header.size..];
             if header.kind == Kind::Independent {
                 // Other programmes are skipped.
-                let is_ours = starts_unit_of(&header);
+                let is_ours = programme_of(&header) == self.options.programme;
                 if is_ours && count > 0 {
                     self.finish(count, &mut sound, out)?;
                     count = 0;
@@ -324,7 +340,7 @@ impl Decoder {
         if count > 0 {
             self.finish(count, &mut sound, out)?;
         }
-        sound.ok_or(Error::Malformed("there is no frame of the first programme"))
+        sound.ok_or(NO_FRAME)
     }
 
     /// Makes the sound of the unit whose first `count` substreams are read.

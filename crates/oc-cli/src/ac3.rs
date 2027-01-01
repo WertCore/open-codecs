@@ -19,6 +19,7 @@ pub fn is_matroska_ac3(codec_id: &str) -> bool {
 /// follows. The most common description is that of the stream.
 #[derive(Default)]
 pub struct Describer {
+    programme: u8,
     found: Vec<(Description, usize)>,
     problem: Option<oc_ac3::Error>,
 }
@@ -27,8 +28,15 @@ impl Describer {
     /// So many units are enough.
     pub const UNITS: usize = 32;
 
+    pub fn new(programme: u8) -> Describer {
+        Describer {
+            programme,
+            ..Describer::default()
+        }
+    }
+
     pub fn add(&mut self, unit: &[u8]) {
-        let unit = match Description::of(unit) {
+        let unit = match Description::of_programme(unit, self.programme) {
             Ok(unit) => unit,
             Err(error) => {
                 self.problem.get_or_insert(error);
@@ -160,7 +168,7 @@ impl Ac3 {
         }
         if unit.others > 0 {
             let count = unit.others;
-            notes.push(format!("{count} other programme(s) in the stream are left out"));
+            notes.push(format!("{count} other programme(s) in the stream, see --programme"));
         }
         if unit.header.mode == 0 && unit.header.kind == Kind::Independent {
             notes.push("left and right are two programmes (1+1)".into());
@@ -182,7 +190,8 @@ impl Ac3 {
             self.decoder.reset();
             return Err(format!("the stream changes to {rate} Hz"));
         }
-        if let (Downmix::Off, Ok(new)) = (self.options.downmix, Description::of(unit)) {
+        let new = Description::of_programme(unit, self.options.programme);
+        if let (Downmix::Off, Ok(new)) = (self.options.downmix, new) {
             self.mixed += usize::from(new.speakers != self.info.unit.speakers);
         }
         Ok(unit.len())

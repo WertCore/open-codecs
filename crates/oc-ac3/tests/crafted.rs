@@ -22,6 +22,7 @@ const EXACT: Options = Options {
     downmix: Downmix::Off,
     verify: true,
     dither: false,
+    programme: 0,
 };
 
 fn units(mut data: &[u8]) -> Vec<&[u8]> {
@@ -310,20 +311,42 @@ fn a_packet_can_have_several_units_in_either_order() {
 }
 
 #[test]
-fn other_programmes_are_skipped() {
-    // The same frames as substream 1, which is the three bits after those of the kind.
+fn one_of_several_programmes_is_decoded() {
+    // Other frames as substream 1, which is the three bits after those of the kind.
     let (_, data) = stream!("blocks_2.ec3");
+    let (_, second) = stream!("enhanced_coupling_low.ec3");
     let mut both = Vec::new();
-    for unit in units(data) {
+    for (unit, other) in units(data).into_iter().zip(units(second).chunks(2)) {
         both.extend_from_slice(unit);
-        let mut other = unit.to_vec();
+        let mut other = other.concat();
+        let middle = units(&other)[1].len();
+        let middle = other.len() - middle;
         other[2] |= 1 << 3;
+        other[middle + 2] |= 1 << 3;
         both.extend_from_slice(&other);
     }
     let description = Description::of(units(&both)[0]).unwrap();
-    assert_eq!((description.others, description.dependent), (1, 0));
+    assert_eq!((description.others, description.dependent), (2, 0));
     assert_eq!(description.header.kind, Kind::Independent);
-    assert!(decode(&both, EXACT) == decode(data, EXACT));
+    let count = units(&both).len();
+    let (speakers, want) = decode(data, EXACT);
+    let (_, found) = decode(&both, EXACT);
+    assert!(speakers.len() == 2 && found[..] == want[..count * 2 * 512]);
+    // Changed headers have wrong check sums.
+    let options = Options {
+        programme: 1,
+        verify: false,
+        ..EXACT
+    };
+    let (_, want) = decode(second, EXACT);
+    let (_, found) = decode(&both, options);
+    assert!(!found.is_empty() && found[..] == want[..found.len()]);
+    let options = Options {
+        programme: 2,
+        ..options
+    };
+    let result = Decoder::new(options).decode(&both, &mut Vec::new());
+    assert!(matches!(result, Err(Error::Malformed(_))));
 }
 
 #[test]

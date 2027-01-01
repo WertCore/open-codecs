@@ -162,9 +162,9 @@ $trunc = Join-Path $ts 'aac.truncated.ts'
 $bytes = [System.IO.File]::ReadAllBytes($aac)
 [System.IO.File]::WriteAllBytes($trunc, $bytes[0..($bytes.Length - 101)])
 Expect-Fail 'reject-truncated' @($aud, $trunc, (Join-Path $ts 'unused2.f32'), '--raw') 'truncated transport packet'
-$ac3 = Join-Path $ts 'ac3.ts'
-& $ff -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 0.5 -c:a ac3 -f mpegts $ac3 2>$null
-Expect-Fail 'reject-ac3-audio' @($aud, $ac3, (Join-Path $ts 'unused3.f32'), '--raw') 'unsupported MPEG-TS audio codec ac3'
+$s302 = Join-Path $ts 's302m.ts'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 0.5 -strict -2 -ac 2 -c:a s302m -f mpegts $s302 2>$null
+Expect-Fail 'reject-s302m-audio' @($aud, $s302, (Join-Path $ts 'unused3.f32'), '--raw') 'MPEG-TS has no audio track'
 
 Write-Output ("ts: {0} passed, {1} failed" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }

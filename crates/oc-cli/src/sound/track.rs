@@ -234,7 +234,7 @@ impl Track {
         container: &'static str,
         options: oc_ac3::Options,
     ) -> Result<Track, String> {
-        let mut describer = ac3::Describer::default();
+        let mut describer = ac3::Describer::new(options.programme);
         packets.peek(ac3::Describer::UNITS, |packet| describer.add(packet))?;
         let ac3 = Box::new(Ac3::new(describer.finish()?, options));
         Ok(Track {

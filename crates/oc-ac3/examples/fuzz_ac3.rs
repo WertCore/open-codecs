@@ -28,6 +28,7 @@ fn decode(data: &[u8], _threads: usize) -> Outcome {
     let mut decoder = Decoder::new(Options {
         verify: how & 1 != 0,
         dither: how & 2 != 0,
+        programme: 0,
         normalize_dialogue: how & 4 != 0,
         compression: [Compression::Off, Compression::Line, Compression::Heavy][how / 8 % 3],
         downmix: [Downmix::Off, Downmix::Auto, Downmix::Stereo, Downmix::Matrix][how / 32 % 4],
@@ -43,7 +44,10 @@ fn decode(data: &[u8], _threads: usize) -> Outcome {
             Ok(sound) => {
                 assert_eq!(samples.len(), sound.samples * sound.speakers.len());
                 assert!(samples.iter().all(|sample| sample.is_finite()));
-                assert_eq!(description.map(|d| d.samples), Ok(sound.samples));
+                // A mix leaves out the frames with more channels, whatever they are.
+                if let Ok(description) = description {
+                    assert_eq!(description.samples, sound.samples);
+                }
                 let halves = samples.iter().map(|sample| sample.to_bits());
                 let halves = halves.flat_map(|bits| [bits as u16, (bits >> 16) as u16]);
                 outcome.pictures.push(oc_fuzz::hash(0, halves));

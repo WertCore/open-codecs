@@ -3,6 +3,7 @@
 
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oc_ac3::stream::{find_unit, Found};
 use oc_ac3::{Downmix, Speaker};
@@ -37,7 +38,10 @@ struct Written {
 }
 
 fn write(name: &str, mut track: Track) -> Result<Written, String> {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ac3_{name}"));
+    // The tests run at the same time.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let number = COUNT.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ac3_{name}_{number}"));
     let played = track.write(&path, true)?;
     let Codec::Ac3(ac3) = track.codec else {
         panic!("another codec");

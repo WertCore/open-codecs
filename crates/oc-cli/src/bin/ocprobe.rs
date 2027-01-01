@@ -1167,7 +1167,7 @@ fn ac3_fields(unit: &Result<oc_ac3::Description, String>) {
         field("dependent substreams", &unit.dependent.to_string());
     }
     if unit.others > 0 {
-        field("other programmes", &format!("{}, not decoded", unit.others));
+        field("other programmes", &format!("{}, see ocaudio --programme", unit.others));
     }
     if header.objects {
         field("beyond the channel bed", "objects (Atmos), not decoded");

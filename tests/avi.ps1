@@ -144,9 +144,9 @@ if ($LASTEXITCODE -eq 0 -and $out -match 'RIFF AVI' -and $out -match 'hevc' -and
 $mjpg = Join-Path $avi 'mjpg.avi'
 & $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=128x128:rate=5' -frames:v 2 -pix_fmt yuv420p -c:v mjpeg $mjpg 2>$null
 Expect-Fail 'reject-mjpeg-video' @($ocdec, $mjpg, (Join-Path $avi 'unused.yuv')) 'unsupported AVI video codec MJPG'
-$ac3 = Join-Path $avi 'ac3.avi'
-& $ff -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 0.3 -c:a ac3 $ac3 2>$null
-Expect-Fail 'reject-ac3-audio' @($aud, $ac3, (Join-Path $avi 'unused.f32'), '--raw') 'unsupported AVI audio codec AC3'
+$adpcm = Join-Path $avi 'adpcm.avi'
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 0.3 -c:a adpcm_ms $adpcm 2>$null
+Expect-Fail 'reject-adpcm-audio' @($aud, $adpcm, (Join-Path $avi 'unused.f32'), '--raw') 'unsupported AVI audio codec ADPCM'
 $avix = Join-Path $avi 'avix.avi'
 [System.IO.File]::WriteAllBytes($avix, [byte[]]@(0x52,0x49,0x46,0x46,0x04,0x00,0x00,0x00,0x41,0x56,0x49,0x58))
 Expect-Fail 'reject-opendml-avix' @($probe, $avix) 'OpenDML AVIX segments'

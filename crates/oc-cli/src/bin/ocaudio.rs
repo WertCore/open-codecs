@@ -19,7 +19,7 @@
 //! asks for. `--drc off` leaves it as it was, and `--drc heavy` makes it small.
 //! `--dialnorm` makes speech as loud in all streams. `--downmix stereo` or `matrix`
 //! (for a surround decoder) makes two channels, and `auto` the one of them that the
-//! stream prefers. `--no-dither` puts nothing where the encoder asks for noise, and
+//! stream prefers. `--programme` is for streams with several. `--no-dither` puts nothing where the encoder asks for noise, and
 //! `--ignore-crc` decodes frames whose check sums are wrong.
 
 use std::env;
@@ -35,7 +35,7 @@ use oc_cli::sound::{Codec, Options, Track};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.dts|input.ac3|input.eac3|input.wav> <output.wav|output.f32> [--raw] [--core] [--drc off|line|heavy] [--dialnorm] [--downmix auto|stereo|matrix] [--no-dither] [--ignore-crc]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.dts|input.ac3|input.eac3|input.wav> <output.wav|output.f32> [--raw] [--core] [--drc off|line|heavy] [--dialnorm] [--downmix auto|stereo|matrix] [--programme 0-7] [--no-dither] [--ignore-crc]");
     ExitCode::from(2)
 }
 
@@ -55,6 +55,10 @@ fn main() -> ExitCode {
             "--dialnorm" => ac3.normalize_dialogue = true,
             "--no-dither" => ac3.dither = false,
             "--ignore-crc" => ac3.verify = false,
+            "--programme" => match rest.next().and_then(|number| number.parse().ok()) {
+                Some(number @ 0..=7) => ac3.programme = number,
+                _ => return usage(),
+            },
             "--drc" => match rest.next() {
                 Some("off") => ac3.compression = Compression::Off,
                 Some("line") => ac3.compression = Compression::Line,

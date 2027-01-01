@@ -6,6 +6,7 @@
 #   mp3/   - real Layer III streams from samples.ffmpeg.org (FATE)
 #   wav/   - a real WAVE file from FATE
 #   dts/   - DTS and DTS-HD streams from FATE, for tests/dts.ps1
+#   ac3/   - AC-3 and E-AC-3 streams from FATE, for tests/ac3.ps1
 #
 # MANIFEST.tsv records the exact source URL and SHA-256 of every file, so a
 # corpus can be audited without re-deriving where each clip came from.
@@ -15,7 +16,7 @@
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $dst = Join-Path $root '.scratch\corpus'
-New-Item -ItemType Directory -Force -Path (Join-Path $dst 'heic'), (Join-Path $dst 'aac'), (Join-Path $dst 'wav'), (Join-Path $dst 'mp3'), (Join-Path $dst 'dts') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $dst 'heic'), (Join-Path $dst 'aac'), (Join-Path $dst 'wav'), (Join-Path $dst 'mp3'), (Join-Path $dst 'dts'), (Join-Path $dst 'ac3') | Out-Null
 
 $script:sources = @{}
 
@@ -116,6 +117,18 @@ $fateDts = @(
 )
 foreach ($name in $fateDts) {
     Get-File ('https://fate-suite.ffmpeg.org/dts/' + $name) (Join-Path $dst ('dts\' + ($name -split '/')[-1]))
+}
+
+Write-Host 'AC-3 and E-AC-3 (FATE) ...'
+$fateAc3 = @(
+    'ac3/monsters_inc_2.0_192_small.ac3', 'ac3/monsters_inc_5.1_448_small.ac3',
+    'ac3/millers_crossing_4.0.ac3', 'eac3/csi_miami_stereo_128_spx.eac3',
+    'eac3/csi_miami_5.1_256_spx_small.eac3',
+    'eac3/matrix2_commentary1_stereo_192_small.eac3',
+    'eac3/serenity_english_5.1_1536_small.eac3', 'eac3/the_great_wall_7.1.eac3'
+)
+foreach ($name in $fateAc3) {
+    Get-File ('https://fate-suite.ffmpeg.org/' + $name) (Join-Path $dst ('ac3\' + ($name -split '/')[-1]))
 }
 
 # Source-of-truth manifest: the URL actually used and SHA-256 of the bytes.
