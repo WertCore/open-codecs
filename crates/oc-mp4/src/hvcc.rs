@@ -231,6 +231,8 @@ impl SampleEntry {
                 b"avcC" => entry.avc_c = Some(payload.to_vec()),
                 b"av1C" => entry.av1_c = Some(payload.to_vec()),
                 b"vpcC" => entry.vp9_c = Some(payload.to_vec()),
+                // An `mp4v` entry says what it holds in here.
+                b"esds" => entry.esds = Some(payload.to_vec()),
                 b"colr" => {
                     if payload.len() >= 4 {
                         let kind = fourcc(&[payload[0], payload[1], payload[2], payload[3]]);
@@ -347,6 +349,21 @@ impl SampleEntry {
     pub fn audio_specific_config(&self) -> Option<&[u8]> {
         // Skip the FullBox version and flags, then walk from the top.
         descriptor_payload(self.esds.as_deref()?.get(4..)?, 0x05)
+    }
+
+    /// The `objectTypeIndication` of the `DecoderConfigDescriptor` in
+    /// `esds` (ISO/IEC 14496-1, Table 9) and the `DecSpecificInfo` under
+    /// it, which may be empty. The `mp4v` entry name says MPEG-4 Visual
+    /// only: what the track holds is this indication, `0x20` for MPEG-4
+    /// Visual, `0x6C` for MPEG-JPEG, and so on.
+    pub fn mpeg4_config(&self) -> Option<(u8, &[u8])> {
+        let descriptors = self.esds.as_deref()?.get(4..)?;
+        let config = descriptor_payload(descriptors, 0x04)?;
+        let object_type = *config.first()?;
+        // objectTypeIndication (1), streamType (1), bufferSizeDB (3),
+        // maxBitrate (4), avgBitrate (4) come before the nested descriptors.
+        let info = descriptor_payload(config.get(13..)?, 0x05).unwrap_or(&[]);
+        Some((object_type, info))
     }
 }
 
@@ -500,6 +517,29 @@ mod audio_tests {
         ];
         let entry = entry_with_esds(&descriptors);
         assert_eq!(entry.audio_specific_config(), Some(&[0x12, 0x10][..]));
+    }
+
+    #[test]
+    fn the_object_type_indication_comes_out_of_esds() {
+        // The exact layout FFmpeg writes for Motion JPEG in an `mp4v`
+        // entry: ES_Descriptor -> DecoderConfigDescriptor with the MPEG-JPEG
+        // indication (0x6c) and no DecSpecificInfo -> SLConfigDescriptor.
+        let descriptors = [
+            0x03, 0x80, 0x80, 0x80, 0x1b, 0x00, 0x01, 0x00, 0x04, 0x80, 0x80, 0x80, 0x0d, 0x6c, 0x11,
+            0x00, 0x00, 0x00, 0x00, 0x1f, 0x97, 0x80, 0x00, 0x1f, 0x97, 0x80, 0x68, 0x80, 0x80, 0x80,
+            0x01, 0x02,
+        ];
+        let entry = entry_with_esds(&descriptors);
+        assert_eq!(entry.mpeg4_config(), Some((0x6c, &[][..])));
+        // With a DecSpecificInfo, as for AAC: it follows the fixed fields.
+        let descriptors = [
+            0x03, 0x80, 0x80, 0x80, 0x22, 0x00, 0x00, 0x00, 0x04, 0x80, 0x80, 0x80, 0x14, 0x40, 0x15,
+            0x00, 0x01, 0xcd, 0x00, 0x02, 0x2a, 0xf8, 0x00, 0x01, 0xca, 0xc8, 0x05, 0x80, 0x80, 0x80,
+            0x02, 0x12, 0x10, 0x06, 0x80, 0x80, 0x80, 0x01, 0x02,
+        ];
+        let entry = entry_with_esds(&descriptors);
+        assert_eq!(entry.mpeg4_config(), Some((0x40, &[0x12, 0x10][..])));
+        assert_eq!(SampleEntry::default().mpeg4_config(), None);
     }
 
     #[test]
