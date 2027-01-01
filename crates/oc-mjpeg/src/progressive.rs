@@ -14,6 +14,8 @@ use crate::zigzag::ZIGZAG;
 /// The quantized coefficients of a frame, by component.
 pub(crate) struct Coefficients {
     components: Vec<Component>,
+    /// DC values are coded as they are (J.2.3.1).
+    differential: bool,
     /// How many blocks the scans can still go over.
     work: usize,
 }
@@ -50,6 +52,7 @@ impl Coefficients {
         let largest: usize = sizes.max().unwrap_or(0);
         Coefficients {
             components,
+            differential: layout.differential,
             work: FREE_WORK.max(largest.saturating_mul(MOST_SCANS)),
         }
     }
@@ -175,6 +178,9 @@ impl Coder for Huffman<'_> {
                         let category = table.decode(reader)?.0 as u32;
                         if category > 15 {
                             return Err(Error::Malformed("DC magnitude category above 15"));
+                        }
+                        if self.coefficients.differential {
+                            self.predictors[n] = 0;
                         }
                         if category != 0 {
                             let difference = extend(reader.receive(category), category);
@@ -365,6 +371,9 @@ impl Coder for Arithmetic<'_> {
                     block[0] |= i16::from(decoder.decide_evenly()) << self.low;
                 } else if self.band.0 == 0 {
                     let bounds = self.tables.dc_bounds[*dc];
+                    if self.coefficients.differential {
+                        self.last[n].0 = 0;
+                    }
                     let value = self.statistics.dc(decoder, *dc, bounds, &mut self.last[n])?;
                     block[0] = (value << self.low) as i16;
                 } else if self.refine {

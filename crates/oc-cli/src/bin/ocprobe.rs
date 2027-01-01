@@ -299,9 +299,15 @@ fn probe_jpeg(data: &[u8], path: &str) -> std::io::Result<()> {
                 oc_mjpeg::Process::ExtendedSequential => "extended sequential DCT",
                 oc_mjpeg::Process::Progressive => "progressive DCT",
                 oc_mjpeg::Process::Lossless => "lossless",
+                oc_mjpeg::Process::JpegLs => "JPEG-LS",
             };
-            let coding = if info.arithmetic { "arithmetic" } else { "Huffman" };
-            field("process", &format!("{process}, {coding} coded ({})", info.process.marker(info.arithmetic)));
+            let coding = match (info.process, info.arithmetic) {
+                (oc_mjpeg::Process::JpegLs, _) => "",
+                (_, true) => ", arithmetic coded",
+                (_, false) => ", Huffman coded",
+            };
+            let whole = if info.hierarchical { ", first of a hierarchy of frames" } else { "" };
+            field("process", &format!("{process}{coding} ({}){whole}", info.process.marker(info.arithmetic)));
             field("colours", &format!("{:?}", info.colour));
             field("resolution", &format!("{}x{}", info.width, info.height));
             field("precision", &format!("{} bits", info.precision));

@@ -132,6 +132,12 @@ pub(crate) fn inverse_12(coef: &[i32; 64]) -> [u16; 64] {
     inverse_around::<2048>(coef)
 }
 
+/// The transform without a level shift, for the frames of differences in the
+/// hierarchical mode (J.2.3.1). The samples are modulo 2^16.
+pub(crate) fn inverse_difference(coef: &[i32; 64]) -> [u16; 64] {
+    double_precision::<0x8000>(coef).map(|sample| sample ^ 0x8000)
+}
+
 /// The transform with a level shift of `LEVEL`, half of the range.
 #[inline(always)]
 fn inverse_around<const LEVEL: i32>(coef: &[i32; 64]) -> [u16; 64] {

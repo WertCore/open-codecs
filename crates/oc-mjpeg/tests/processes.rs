@@ -2,7 +2,8 @@
 //! frames in `tests/processes` were written by cjpeg and jpegtran of
 //! libjpeg-turbo 3.2.1 from a picture that [`source`] gives. jpegtran codes
 //! the same coefficients in another way, so that all of its frames have the
-//! samples of `baseline.jpg`; and lossless frames have those of the source.
+//! samples of `baseline.jpg`; and lossless frames have those of the source,
+//! like the two of JPEG-LS, which FFmpeg 9.1 wrote.
 
 mod support;
 
@@ -21,7 +22,7 @@ fn planar(picture: &Picture) -> Vec<u8> {
 /// Component `c` of the picture at `x`, `y`, for samples up to `largest`.
 fn source(x: usize, y: usize, c: usize, largest: usize) -> u16 {
     let value = ((x * (5 + c) + y * 3) ^ ((x * y * (c + 1)) >> 3)) & 0xFFFF;
-    (value * if largest >= 255 { largest / 255 } else { 1 } & largest) as u16
+    ((value * if largest >= 255 { largest / 255 } else { 1 }) & largest) as u16
 }
 
 const WITH_THE_COEFFICIENTS_OF_BASELINE: [(&str, Process, bool); 6] = [
@@ -88,6 +89,20 @@ fn lossless_frames_have_the_samples_of_the_source() {
                     let expected = source(x, y, c, (1 << bits) - 1) >> transform << transform;
                     assert_eq!(sample, expected, "{name}: {x}, {y}, {c}");
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn jpeg_ls_frames_have_the_samples_of_the_source() {
+    for (name, bits, components) in [("jpegls_8", 8, 3), ("jpegls_16", 16, 1)] {
+        let picture = decode(&fixture(name)).unwrap();
+        assert_eq!((picture.process, picture.precision, picture.planes.len()), (Process::JpegLs, bits, components));
+        for (c, plane) in picture.planes.iter().enumerate() {
+            for (x, y) in (0..26).flat_map(|y| (0..37).map(move |x| (x, y))) {
+                let sample = if bits == 8 { plane.row(y)[x].into() } else { plane.wide_row(y)[x] };
+                assert_eq!(sample, source(x, y, c, (1 << bits) - 1), "{name}: {x}, {y}, {c}");
             }
         }
     }

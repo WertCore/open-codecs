@@ -220,12 +220,7 @@ if ($LASTEXITCODE -eq 0 -and $out -notmatch '[1-9]\d* samples differ') {
 
 # --- refused by name ------------------------------------------------------
 
-foreach ($refused in @(
-    @('differential', 'hierarchical JPEG'),
-    @('jpegls', 'JPEG-LS')
-)) {
-    Expect-Refused ('refuse-' + $refused[0]) (Join-Path $fixtures ('rejected\' + $refused[0] + '.jpg')) $refused[1]
-}
+Expect-Refused 'refuse-ycck-of-three' (Join-Path $fixtures 'rejected\ycck_three_components.jpg') 'Adobe YCCK transform on three components'
 
 # --- the other processes ---------------------------------------------------
 

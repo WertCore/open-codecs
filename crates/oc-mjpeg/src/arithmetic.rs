@@ -372,13 +372,46 @@ pub(crate) mod tests {
         if size == 0 {
             return;
         }
-        // The category: 2^(n - 1) <= size < 2^n.
+        encode_size(encoder, bins, x1, x1 + 1, size);
+    }
+
+    /// The category of `size`, which is not zero, and its bits after the first.
+    /// `x2` is the bin of that name, and those after it follow.
+    fn encode_size(encoder: &mut Encoder, bins: &mut [(usize, bool)], x1: usize, x2: usize, size: u32) {
+        // 2^(n - 1) <= size < 2^n.
         let category = (32 - size.leading_zeros()) as usize;
+        let bin = |n: usize| if n == 1 { x1 } else { x2 + n - 2 };
         for n in 1..=category {
-            encoder.encode(&mut bins[x1 + n - 1], n < category);
+            encoder.encode(&mut bins[bin(n)], n < category);
         }
         for bit in (0..category - 1).rev() {
-            encoder.encode(&mut bins[x1 + category - 1 + 14], size >> bit & 1 == 1);
+            encoder.encode(&mut bins[bin(category) + 14], size >> bit & 1 == 1);
+        }
+    }
+
+    /// Figures F.10 to F.12: the coefficients 1 to 63 in zig-zag order.
+    pub fn encode_coefficients(encoder: &mut Encoder, bins: &mut [(usize, bool); 245], kx: usize, block: &[i32; 64]) {
+        let last = (1..64).rev().find(|&k| block[k] != 0).unwrap_or(0);
+        let mut k = 1;
+        while k < 64 {
+            let se = 3 * (k - 1);
+            encoder.encode(&mut bins[se], k > last);
+            if k > last {
+                return;
+            }
+            while block[k] == 0 {
+                encoder.encode(&mut bins[3 * (k - 1) + 1], false);
+                k += 1;
+            }
+            let s0 = 3 * (k - 1) + 1;
+            encoder.encode(&mut bins[s0], true);
+            encoder.encode(&mut (0, false), block[k] < 0);
+            let size = block[k].unsigned_abs() - 1;
+            encoder.encode(&mut bins[s0 + 1], size >= 1);
+            if size >= 1 {
+                encode_size(encoder, bins, s0 + 1, if k <= kx { 189 } else { 217 }, size);
+            }
+            k += 1;
         }
     }
 

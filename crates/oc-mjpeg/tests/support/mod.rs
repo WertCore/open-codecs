@@ -8,6 +8,8 @@
 // generator; none of them uses every item.
 #![allow(dead_code)]
 
+pub mod jpegls;
+
 /// A Huffman table as a DHT segment states it (T.81 B.2.4.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableSpec {
@@ -292,7 +294,9 @@ pub type Blocks = Vec<[i16; 64]>;
 pub struct FrameSpec {
     pub width: u16,
     pub height: u16,
-    /// SOF0 or SOF1.
+    /// SOF0 or SOF1, or SOF5 or SOF6 for the differences of a hierarchical
+    /// frame. That of SOF6 has one scan for the DC coefficients, and one for
+    /// the others of each component.
     pub process: u8,
     /// Sample precision `P`.
     pub precision: u8,
@@ -517,14 +521,19 @@ pub fn encode(spec: &FrameSpec) -> Vec<u8> {
     let vmax = spec.sampling.iter().map(|s| s.1).max().unwrap() as usize;
     let mcus_x = (spec.width as usize).div_ceil(8 * hmax);
     let mcus_y = (spec.height as usize).div_ceil(8 * vmax);
-    for scan in &spec.scans {
+    let mut scans: Vec<(Vec<usize>, (u8, u8))> = spec.scans.iter().map(|scan| (scan.clone(), (0, 63))).collect();
+    if spec.process == 0xC6 {
+        scans = vec![((0..spec.sampling.len()).collect(), (0, 0))];
+        scans.extend((0..spec.sampling.len()).map(|index| (vec![index], (1, 63))));
+    }
+    for (scan, band) in &scans {
         // SOS
         let mut payload = vec![scan.len() as u8];
         for &index in scan {
             let (dc, ac) = spec.huffman_of[index];
             payload.extend([index as u8 + 1, (dc as u8) << 4 | ac as u8]);
         }
-        payload.extend([0, 63, 0]);
+        payload.extend([band.0, band.1, 0]);
         segment(&mut out, 0xDA, &payload);
         let interleaved = scan.len() > 1;
         let (units_x, units_y) = if interleaved {
@@ -548,10 +557,15 @@ pub fn encode(spec: &FrameSpec) -> Vec<u8> {
                         encode_block(
                             &mut writer,
                             block,
+                            *band,
                             &mut predictors[index],
                             &dc_codes[spec.huffman_of[index].0],
                             &ac_codes[spec.huffman_of[index].1],
                         );
+                        if spec.process >= 0xC5 {
+                            // J.1.3.1.
+                            predictors[index] = 0;
+                        }
                     }
                 }
             }
@@ -587,17 +601,23 @@ pub fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
 fn encode_block(
     writer: &mut BitWriter,
     block: &[i16; 64],
+    (first, last): (u8, u8),
     predictor: &mut i32,
     dc: &Codes,
     ac: &Codes,
 ) {
-    let difference = block[0] as i32 - *predictor;
-    *predictor = block[0] as i32;
-    let size = category(difference);
-    let (code, length) = dc.of_symbol(size as u8);
-    writer.write(code as u32, length as u32);
-    if size != 0 {
-        writer.write(magnitude_bits(difference), size);
+    if first == 0 {
+        let difference = block[0] as i32 - *predictor;
+        *predictor = block[0] as i32;
+        let size = category(difference);
+        let (code, length) = dc.of_symbol(size as u8);
+        writer.write(code as u32, length as u32);
+        if size != 0 {
+            writer.write(magnitude_bits(difference), size);
+        }
+    }
+    if last == 0 {
+        return;
     }
     let mut run = 0u32;
     for k in 1..64 {

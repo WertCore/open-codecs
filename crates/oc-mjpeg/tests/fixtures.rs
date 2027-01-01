@@ -208,20 +208,18 @@ fn padding_before_and_a_missing_end_of_image_are_fine() {
 
 #[test]
 fn refused_frames_are_refused_by_name() {
-    let refused = [
-        ("differential", "hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)"),
-        ("jpegls", "JPEG-LS (SOF55)"),
-    ];
-    for (name, feature) in refused {
-        let data = fixture("rejected", &format!("{name}.jpg"));
+    for (marker, feature) in [(0xC8, "JPEG extension marker JPG"), (0xF0, "JPEG extension marker JPGn")] {
+        let mut data = fixture("data", "still32.jpg");
+        let frame = data.windows(2).position(|pair| pair == [0xFF, 0xC0]).unwrap();
+        data[frame + 1] = marker;
         assert_eq!(
             decode(&data),
             Err(Error::Unsupported(feature)),
-            "{name}: {}",
+            "{marker:x}: {}",
             decode(&data).unwrap_err()
         );
         // Said before any sample was decoded: a probe refuses too.
-        assert_eq!(probe(&data), Err(Error::Unsupported(feature)), "{name}");
+        assert_eq!(probe(&data), Err(Error::Unsupported(feature)), "{marker:x}");
         assert_eq!(
             decode(&data).unwrap_err().to_string(),
             format!("unsupported JPEG feature: {feature}")

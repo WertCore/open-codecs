@@ -33,41 +33,6 @@ fn marker_at(data: &[u8], marker: u8) -> usize {
         .unwrap_or_else(|| panic!("no marker {marker:#04x}"))
 }
 
-/// The markers of a frame the decoder must refuse: just enough of a frame
-/// header for the refusal to have a reason.
-fn refused(marker: u8, precision: u8, components: &[(u8, u8)]) -> Vec<u8> {
-    let mut out = vec![0xFF, 0xD8];
-    let quant = std::iter::once(0u8)
-        .chain(std::iter::repeat(16u8).take(64))
-        .collect::<Vec<u8>>();
-    segment(&mut out, 0xDB, &quant);
-    let mut frame = vec![precision];
-    frame.extend(16u16.to_be_bytes());
-    frame.extend(16u16.to_be_bytes());
-    frame.push(components.len() as u8);
-    for (index, &(h, v)) in components.iter().enumerate() {
-        frame.extend([index as u8 + 1, h << 4 | v, 0]);
-    }
-    segment(&mut out, marker, &frame);
-    // One Huffman table of each class, then a scan over every component.
-    let mut dc = vec![0u8];
-    dc.extend(dc_luma().counts);
-    dc.extend(&dc_luma().symbols);
-    segment(&mut out, 0xC4, &dc);
-    let mut ac = vec![0x10];
-    ac.extend(ac_luma().counts);
-    ac.extend(&ac_luma().symbols);
-    segment(&mut out, 0xC4, &ac);
-    let mut scan = vec![components.len() as u8];
-    for index in 0..components.len() {
-        scan.extend([index as u8 + 1, 0]);
-    }
-    scan.extend([0, 63, 0]);
-    segment(&mut out, 0xDA, &scan);
-    out.extend([0x7F, 0x00, 0xFF, 0xD9]);
-    out
-}
-
 fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
     out.extend([0xFF, marker]);
     out.extend((payload.len() as u16 + 2).to_be_bytes());
@@ -171,10 +136,7 @@ fn main() -> ExitCode {
     photo.extend_from_slice(&encode(&pattern(40, 24, &[(2, 2), (1, 1), (1, 1)], 20))[2..]);
     files.push(("thumbnail.jpg", photo));
 
-    // What every decoder must refuse, by name.
-    refused_files.push(("differential.jpg", refused(0xC5, 8, &three)));
-    refused_files.push(("jpegls.jpg", refused(0xF7, 8, &three)));
-    // YCCK on three components.
+    // What every decoder must refuse: YCCK on three components.
     let mut ycck = pattern(16, 16, &three, 17);
     ycck.adobe = Some(2);
     refused_files.push(("ycck_three_components.jpg", encode(&ycck)));

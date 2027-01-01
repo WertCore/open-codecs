@@ -206,6 +206,7 @@ fn weave(first: &Image, second: &Image, container: &Container) -> Result<Picture
         jfif: picture.jfif,
         avi1: picture.avi1.map(|avi1| Avi1 { field: Field::Frame, ..avi1 }),
         adobe_transform: picture.adobe_transform,
+        hierarchical: picture.hierarchical,
         interlaced: true,
         damage: picture.damage.clone().or_else(|| second.picture.damage.clone()),
     })

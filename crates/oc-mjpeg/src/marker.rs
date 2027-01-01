@@ -1,11 +1,6 @@
 //! Markers and their segments: ITU-T T.81 B.2 (the frame and scan headers,
 //! the tables) and Annex B (the marker codes).
 //!
-//! The processes that are not implemented, those of the hierarchical mode
-//! and JPEG-LS, arrive here as marker codes, and each has its name in the
-//! [`Error::Unsupported`] it returns, so that a caller learns what the stream
-//! uses instead of a generic failure.
-
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -33,6 +28,8 @@ pub(crate) mod code {
     pub const SOF3: u8 = 0xC3;
     /// The ones with arithmetic coding are so much further.
     pub const ARITHMETIC: u8 = 8;
+    /// And those of differential frames.
+    pub const DIFFERENTIAL: u8 = 4;
     pub const SOF55: u8 = 0xF7;
     pub const LSE: u8 = 0xF8;
 }
@@ -48,6 +45,8 @@ pub enum Process {
     Progressive,
     /// Lossless (SOF3, and SOF11 with arithmetic coding).
     Lossless,
+    /// JPEG-LS (ITU-T T.87, SOF55), lossless or nearly so.
+    JpegLs,
 }
 
 impl Process {
@@ -61,6 +60,7 @@ impl Process {
             (Process::Lossless, true) => "SOF11",
             (Process::ExtendedSequential, true) => "SOF9",
             (Process::Progressive, true) => "SOF10",
+            (Process::JpegLs, _) => "SOF55",
         }
     }
 }
@@ -141,9 +141,14 @@ pub struct FrameHeader {
     pub adobe_transform: Option<u8>,
     /// There is an index of several images in the file (CIPA DC-007).
     pub multi_picture: bool,
-    /// The colour transform of the LJIF segment that Pegasus wrote into lossless
-    /// frames, when there is one: 1 for none.
-    pub ljif_transform: Option<u32>,
+    /// The colour transform that Pegasus (LJIF segment) or HP (`mrfx`) put
+    /// before lossless coding, when they say so: 1 for none.
+    pub private_transform: Option<u32>,
+    /// The samples are differences from those of the frame before (SOF5 to SOF7
+    /// and SOF13 to SOF15, Annex J).
+    pub differential: bool,
+    /// The image is a sequence of frames (Annex J), and this describes the whole.
+    pub hierarchical: bool,
 }
 
 /// A component of a scan (T.81 B.2.3).
@@ -151,7 +156,7 @@ pub struct FrameHeader {
 pub(crate) struct ScanComponent {
     /// Where the component is in [`FrameHeader::components`].
     pub index: usize,
-    /// `Tdj`, the DC Huffman table.
+    /// `Tdj`, the DC Huffman table, or `Tmi`, the mapping table of JPEG-LS.
     pub dc_table: u8,
     /// `Taj`, the AC Huffman table.
     pub ac_table: u8,
@@ -162,7 +167,7 @@ pub(crate) struct ScanComponent {
 pub(crate) struct ScanHeader {
     pub components: Vec<ScanComponent>,
     /// `Ss` and `Se`: the coefficients that the scan has. The first is the
-    /// predictor in a lossless scan.
+    /// predictor in a lossless scan. In JPEG-LS these are `NEAR` and `ILV`.
     pub band: (usize, usize),
     /// `Ah` and `Al`: the bit positions of successive approximation. The second
     /// is the point transform in a lossless scan.
@@ -322,23 +327,34 @@ pub(crate) fn read_conditioning(segment: &[u8], dc: &mut [(u8, u8); 4], ac: &mut
 
 /// T.81 B.2.5: the number of lines in a DNL segment.
 pub(crate) fn read_number_of_lines(segment: &[u8]) -> Result<u32> {
-    match segment {
-        [0, 0] => Err(Error::Malformed("number of lines is zero")),
-        [high, low] => Ok(u16::from_be_bytes([*high, *low]).into()),
-        _ => Err(Error::Malformed("number of lines is not two bytes")),
+    match read_number(segment) {
+        Some(0) => Err(Error::Malformed("number of lines is zero")),
+        Some(lines) => Ok(lines),
+        None => Err(Error::Malformed("number of lines is not two to four bytes")),
     }
 }
 
-/// T.81 B.2.2: the frame header. The process is the SOF marker's; every
-/// other SOF code names a process this decoder does not implement.
+/// A segment that is a number. T.87 C.2.5 and C.2.6 allow more than two bytes.
+fn read_number(segment: &[u8]) -> Option<u32> {
+    let bytes = (2..=4).contains(&segment.len()).then_some(segment)?;
+    Some(bytes.iter().fold(0, |value, &byte| value << 8 | u32::from(byte)))
+}
+
+/// T.81 B.2.2: the frame header. The process is the SOF marker's. The DHP
+/// segment (B.3.2) has the same form, and says nothing of it.
 pub(crate) fn read_frame_header(marker: u8, segment: &[u8]) -> Result<FrameHeader> {
-    let arithmetic = marker > code::ARITHMETIC + code::SOF0;
+    let arithmetic = marker > code::ARITHMETIC + code::SOF0 && marker != code::SOF55;
+    let differential = matches!(marker, 0xC5..=0xC7 | 0xCD..=0xCF);
+    let hierarchical = marker == code::DHP;
+    let marker = if differential { marker - code::DIFFERENTIAL } else { marker };
+    let arithmetic = arithmetic && !hierarchical;
     let process = match marker - if arithmetic { code::ARITHMETIC } else { 0 } {
         code::SOF0 => Process::Baseline,
         code::SOF1 => Process::ExtendedSequential,
         code::SOF2 => Process::Progressive,
         code::SOF3 => Process::Lossless,
-        0xC5..=0xC7 => return Err(Error::Unsupported("hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)")),
+        code::SOF55 => Process::JpegLs,
+        code::DHP => Process::Lossless,
         _ => return Err(Error::Malformed("frame header without a SOF marker")),
     };
     let head = segment.get(..6).ok_or(Error::Truncated("frame header"))?;
@@ -347,17 +363,22 @@ pub(crate) fn read_frame_header(marker: u8, segment: &[u8]) -> Result<FrameHeade
     let width = u16::from_be_bytes([head[3], head[4]]) as u32;
     let count = head[5];
     match (process, precision) {
-        (Process::Lossless, 2..=16) | (_, 8) => {}
-        (Process::Lossless, _) => return Err(Error::Malformed("sample precision is not 2 to 16")),
+        (Process::Lossless | Process::JpegLs, 2..=16) | (_, 8) => {}
+        (Process::Lossless | Process::JpegLs, _) => return Err(Error::Malformed("sample precision is not 2 to 16")),
         (Process::ExtendedSequential | Process::Progressive, 12) => {}
         (Process::Baseline, 12) => return Err(Error::Malformed("baseline frame of 12-bit samples")),
         _ => return Err(Error::Malformed("sample precision is neither 8 nor 12")),
     }
-    if width == 0 {
+    // An LSE segment can have it.
+    if width == 0 && process != Process::JpegLs {
         return Err(Error::Malformed("frame width is zero"));
     }
-    if count == 0 || count > 4 {
-        return Err(Error::Malformed("frame has 0 or more than 4 components"));
+    if count == 0 {
+        return Err(Error::Malformed("frame has 0 components"));
+    }
+    // Table B.2.
+    if count > 4 && process == Process::Progressive {
+        return Err(Error::Malformed("progressive frame has more than 4 components"));
     }
     let mut components = Vec::with_capacity(count as usize);
     for n in 0..count as usize {
@@ -393,15 +414,17 @@ pub(crate) fn read_frame_header(marker: u8, segment: &[u8]) -> Result<FrameHeade
         avi1: None,
         adobe_transform: None,
         multi_picture: false,
-        ljif_transform: None,
+        private_transform: None,
+        differential,
+        hierarchical,
     })
 }
 
 /// T.81 B.2.3: the scan header. The frame is the one the scan belongs to.
 pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<ScanHeader> {
     let count = *segment.first().ok_or(Error::Truncated("scan header"))? as usize;
-    if count == 0 || count > frame.components.len() {
-        return Err(Error::Malformed("scan has 0 components or more than the frame"));
+    if count == 0 || count > frame.components.len().min(4) {
+        return Err(Error::Malformed("scan has 0 components, or more than 4 or than the frame"));
     }
     let mut components = Vec::with_capacity(count);
     for n in 0..count {
@@ -416,8 +439,11 @@ pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<Sc
         if components.iter().any(|other: &ScanComponent| other.index == index) {
             return Err(Error::Malformed("scan names a component twice"));
         }
-        let (dc_table, ac_table) = (fields[1] >> 4, fields[1] & 15);
-        if dc_table > 3 || ac_table > 3 {
+        let (dc_table, ac_table) = match frame.process {
+            Process::JpegLs => (fields[1], 0),
+            _ => (fields[1] >> 4, fields[1] & 15),
+        };
+        if frame.process != Process::JpegLs && (dc_table > 3 || ac_table > 3) {
             return Err(Error::Malformed("scan names Huffman table above 3"));
         }
         components.push(ScanComponent {
@@ -442,11 +468,8 @@ pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<Sc
 }
 
 /// T.81 B.2.4.4: the restart interval, in MCUs.
-pub(crate) fn read_restart_interval(segment: &[u8]) -> Result<u16> {
-    match segment {
-        [high, low] => Ok(u16::from_be_bytes([*high, *low])),
-        _ => Err(Error::Malformed("restart interval segment is not two bytes")),
-    }
+pub(crate) fn read_restart_interval(segment: &[u8]) -> Result<u32> {
+    read_number(segment).ok_or(Error::Malformed("restart interval segment is not two to four bytes"))
 }
 
 /// Records an application segment, `marker` being its APPn code: JFIF and
@@ -490,7 +513,10 @@ pub(crate) fn read_application_segment(
         // other views or sizes of it.
         (0xE2, segment) if segment.starts_with(b"MPF\0") => frame.multi_picture = true,
         (code::APP0, [b'L', b'J', b'I', b'F', 0, _, _, _, _, a, b, c, d, ..]) => {
-            frame.ljif_transform = Some(u32::from_be_bytes([*a, *b, *c, *d]));
+            frame.private_transform = Some(u32::from_be_bytes([*a, *b, *c, *d]));
+        }
+        (0xE8, [b'm', b'r', b'f', b'x', transform, ..]) => {
+            frame.private_transform = Some(1 + u32::from(*transform));
         }
         (code::APP14, segment) if segment.starts_with(b"Adobe") && segment.len() >= 12 => {
             // Identifier, version, two flag words, then the transform.
@@ -506,9 +532,6 @@ pub(crate) fn marker_feature(marker: u8) -> Option<&'static str> {
     match marker {
         0x01 | code::COM => None,                         // TEM, comment
         0xC8 => Some("JPEG extension marker JPG"),
-        code::DHP | code::EXP => Some("hierarchical JPEG (DHP)"),
-        code::SOF55 => Some("JPEG-LS (SOF55)"),
-        code::LSE => Some("JPEG-LS (LSE)"),
         0xF0..=0xFD => Some("JPEG extension marker JPGn"),
         _ => None,
     }
@@ -637,17 +660,22 @@ mod tests {
             (0xC9, Process::ExtendedSequential, true, "SOF9"),
             (0xCA, Process::Progressive, true, "SOF10"),
             (0xCB, Process::Lossless, true, "SOF11"),
+            (0xF7, Process::JpegLs, false, "SOF55"),
         ] {
             let header = read_frame_header(marker, &segment).unwrap();
             assert_eq!((header.process, header.arithmetic), (process, arithmetic));
             assert_eq!(process.marker(arithmetic), name);
         }
-        for marker in [0xC5, 0xC6, 0xC7, 0xCD, 0xCE, 0xCF] {
-            assert_eq!(
-                read_frame_header(marker, &segment),
-                Err(Error::Unsupported("hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)")),
-                "marker {marker:#x}"
-            );
+        for (marker, process, arithmetic) in [
+            (0xC5, Process::ExtendedSequential, false),
+            (0xC6, Process::Progressive, false),
+            (0xC7, Process::Lossless, false),
+            (0xCD, Process::ExtendedSequential, true),
+            (0xCE, Process::Progressive, true),
+            (0xCF, Process::Lossless, true),
+        ] {
+            let header = read_frame_header(marker, &segment).unwrap();
+            assert_eq!((header.process, header.arithmetic, header.differential), (process, arithmetic, true));
         }
         // Precisions, by process.
         let ok = |marker, precision| read_frame_header(marker, &frame_segment(precision, 16, 16, &components)).is_ok();
@@ -673,10 +701,9 @@ mod tests {
 
     #[test]
     fn frame_headers_that_break_the_spec_are_malformed() {
-        let malformed: [(Vec<u8>, &str); 9] = [
+        let malformed: [(Vec<u8>, &str); 8] = [
             (frame_segment(8, 0, 16, &[[1, 0x11, 0]]), "frame width is zero"),
-            (frame_segment(8, 16, 16, &[]), "frame has 0 or more than 4 components"),
-            (frame_segment(8, 16, 16, &[[1; 3]; 5]), "frame has 0 or more than 4 components"),
+            (frame_segment(8, 16, 16, &[]), "frame has 0 components"),
             (frame_segment(8, 16, 16, &[[1, 0x01, 0]]), "component sampling factor is not 1 to 4"),
             (frame_segment(8, 16, 16, &[[1, 0x10, 0]]), "component sampling factor is not 1 to 4"),
             (frame_segment(8, 16, 16, &[[1, 0x50, 0]]), "component sampling factor is not 1 to 4"),
@@ -687,6 +714,11 @@ mod tests {
         for (segment, why) in malformed {
             assert_eq!(read_frame_header(code::SOF0, &segment), Err(Error::Malformed(why)));
         }
+        let five: Vec<_> = (0..5).map(|id| [id, 0x11, 0]).collect();
+        let five = frame_segment(8, 16, 16, &five);
+        assert_eq!(read_frame_header(code::SOF0, &five).unwrap().components.len(), 5);
+        let error = Error::Malformed("progressive frame has more than 4 components");
+        assert_eq!(read_frame_header(code::SOF2, &five), Err(error));
         let segment = frame_segment(8, 16, 16, &[[1, 0x11, 0]]);
         // A segment that ends before the header or a component is complete.
         assert_eq!(read_frame_header(code::SOF0, &segment[..5]), Err(Error::Truncated("frame header")));
@@ -730,8 +762,8 @@ mod tests {
         assert_eq!(read_scan_header(&one, &frame).unwrap().components, vec![ScanComponent { index: 2, dc_table: 0, ac_table: 1 }]);
 
         let malformed: [(&[u8], &str); 5] = [
-            (&[0, 0, 63, 0], "scan has 0 components or more than the frame"),
-            (&[4, 1, 0, 2, 0, 3, 0, 1, 0, 0, 63, 0], "scan has 0 components or more than the frame"),
+            (&[0, 0, 63, 0], "scan has 0 components, or more than 4 or than the frame"),
+            (&[4, 1, 0, 2, 0, 3, 0, 1, 0, 0, 63, 0], "scan has 0 components, or more than 4 or than the frame"),
             (&[1, 9, 0, 0, 63, 0], "scan names a component the frame does not have"),
             (&[2, 1, 0, 1, 0, 0, 63, 0], "scan names a component twice"),
             (&[1, 1, 0x44, 0, 63, 0], "scan names Huffman table above 3"),
@@ -749,7 +781,7 @@ mod tests {
     #[test]
     fn restart_interval_is_sixteen_bits() {
         assert_eq!(read_restart_interval(&[0x01, 0x00]).unwrap(), 256);
-        assert_eq!(read_restart_interval(&[0x01]), Err(Error::Malformed("restart interval segment is not two bytes")));
+        assert_eq!(read_restart_interval(&[0x01]), Err(Error::Malformed("restart interval segment is not two to four bytes")));
     }
 
     #[test]
@@ -790,10 +822,7 @@ mod tests {
 
     #[test]
     fn only_markers_that_announce_a_feature_name_one() {
-        assert_eq!(marker_feature(0xDE), Some("hierarchical JPEG (DHP)"));
         assert_eq!(marker_feature(0xF5), Some("JPEG extension marker JPGn"));
-        assert_eq!(marker_feature(code::SOF55), Some("JPEG-LS (SOF55)"));
-        assert_eq!(marker_feature(code::LSE), Some("JPEG-LS (LSE)"));
         assert_eq!(marker_feature(code::COM), None);
         assert_eq!(marker_feature(0x01), None);
         assert_eq!(marker_feature(0xE1), None);

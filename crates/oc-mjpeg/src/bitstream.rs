@@ -24,8 +24,10 @@ impl Segment {
     /// Prepares the segment that starts at `start` in `data`, reusing the
     /// buffers. A segment ends at the first marker that is not a restart
     /// marker; `FF` at the very end of the data ends it too. Any marker may
-    /// have fill bytes of `FF` before it (T.81 B.1.1.2).
-    pub fn read(&mut self, data: &[u8], start: usize) {
+    /// have fill bytes of `FF` before it (T.81 B.1.1.2). In JPEG-LS
+    /// (`bit_stuffing`) a byte below `80` after an `FF` is no marker, and both
+    /// stay as they are.
+    pub fn read(&mut self, data: &[u8], start: usize, bit_stuffing: bool) {
         self.bytes.clear();
         self.restarts.clear();
         let mut i = start;
@@ -44,6 +46,10 @@ impl Segment {
             let fill = data[i + 1..].iter().take_while(|&&byte| byte == 0xFF).count();
             let next = i + 1 + fill;
             match data.get(next) {
+                Some(&byte @ 0x00..=0x7F) if bit_stuffing && fill == 0 => {
+                    self.bytes.extend([0xFF, byte]);
+                    i = next + 1;
+                }
                 Some(0x00) => {
                     self.bytes.push(0xFF);
                     i = next + 1;
@@ -152,7 +158,7 @@ mod tests {
         // data, FF 00, data, RST3, data, FF D9
         let data = [0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD3, 0x56, 0xFF, 0xD9, 0x99];
         let mut segment = Segment::default();
-        segment.read(&data, 0);
+        segment.read(&data, 0, false);
         assert_eq!(segment.bytes, [0x12, 0xFF, 0x34, 0x56]);
         assert_eq!(segment.restarts, [(24, 3)]);
         assert_eq!(segment.end, 7);
@@ -161,17 +167,17 @@ mod tests {
     #[test]
     fn segment_ends_at_the_data_end_when_no_marker_follows() {
         let mut segment = Segment::default();
-        segment.read(&[0x11, 0x22], 0);
+        segment.read(&[0x11, 0x22], 0, false);
         assert_eq!((segment.bytes.as_slice(), segment.end), (&[0x11, 0x22][..], 2));
         // A lone FF at the end is the start of a marker that is not there.
-        segment.read(&[0x11, 0xFF], 0);
+        segment.read(&[0x11, 0xFF], 0, false);
         assert_eq!((segment.bytes.as_slice(), segment.end), (&[0x11][..], 1));
     }
 
     #[test]
     fn a_stuffed_ff_byte_is_data() {
         let mut segment = Segment::default();
-        segment.read(&[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x7F], 0);
+        segment.read(&[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x7F], 0, false);
         assert_eq!(segment.bytes, [0xFF, 0xFF, 0xFF, 0x7F]);
         assert_eq!(segment.end, 7);
     }

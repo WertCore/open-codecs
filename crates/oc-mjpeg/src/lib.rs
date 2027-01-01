@@ -2,14 +2,16 @@
 //!
 //! This is an independent implementation written from ITU-T T.81
 //! (ISO/IEC 10918-1), Digital compression and coding of continuous-tone
-//! still images. FFmpeg and libjpeg-turbo are used only as black-box
+//! still images, and from ITU-T T.87 (ISO/IEC 14495-1), JPEG-LS. FFmpeg and
+//! libjpeg-turbo are used only as black-box
 //! oracles for bit-exactness testing, never as a source to copy from. See
 //! the "Hard rules" section in the repository README.
 //!
 //! Scope: baseline, extended sequential and progressive DCT (SOF0, SOF1 and
 //! SOF2, and with arithmetic coding SOF9 and SOF10) for samples of 8 and 12
 //! bits, and lossless frames (SOF3, and SOF11 with arithmetic coding) for 2 to
-//! 16 bits. One to four components with every sampling factor from 1 to 4;
+//! 16 bits, and JPEG-LS (SOF55) for the same. Up to 255 components, four in a
+//! progressive frame, with every sampling factor from 1 to 4;
 //! restart intervals (Annex D); several scans per frame; tables that a stream states once and its frames then share, and
 //! the typical Huffman tables of K.3 for streams that state none; the JFIF,
 //! AVI1 and Adobe application segments; frames in two fields, woven by
@@ -18,8 +20,8 @@
 //! upsampling. A damaged frame is an error, or a picture with what could be
 //! decoded ([`Decoder::tolerate_damage`]).
 //!
-//! Everything else is rejected by name, through [`Error::Unsupported`]: the
-//! hierarchical mode and JPEG-LS.
+//! The hierarchical mode is decoded for all of these but JPEG-LS: frames that
+//! refine the ones before, to the whole image (Annex J).
 //!
 //! The inverse DCT is the one place where the specification leaves a
 //! choice, and the module [`idct`] says which one this crate makes.
@@ -30,8 +32,10 @@
 mod arithmetic;
 mod bitstream;
 mod error;
+mod hierarchy;
 mod huffman;
 mod idct;
+mod jpegls;
 mod lossless;
 mod marker;
 mod motion_b;
@@ -42,8 +46,12 @@ mod sequential;
 mod split;
 mod zigzag;
 
+use std::sync::Arc;
+
+use jpegls::{JpegLs, Mapping, Presets};
 use lossless::{Lossless, Samples};
 use marker::{code, Reader, ScanHeader};
+use hierarchy::Hierarchy;
 use idct::{Exact, Substitute, Transform};
 use progressive::Coefficients;
 
@@ -85,6 +93,9 @@ pub struct Picture {
     pub avi1: Option<Avi1>,
     /// The transform of the Adobe segment, when the frame had one.
     pub adobe_transform: Option<u8>,
+    /// The picture was coded as a sequence of frames (T.81 Annex J), the first
+    /// with `process`.
+    pub hierarchical: bool,
     /// The picture is two fields, which were coded one after the other.
     pub interlaced: bool,
     /// What was wrong with the frame first, if anything. The part that it
@@ -123,13 +134,16 @@ pub struct Info {
     /// Sampling factor `(Hi, Vi)` of each component, in frame order.
     pub sampling: Vec<(u8, u8)>,
     /// MCUs per restart interval, 0 when there are none.
-    pub restart_interval: u16,
+    pub restart_interval: u32,
     /// The JFIF segment, when the frame has one.
     pub jfif: Option<Jfif>,
     /// The AVI1 segment, when the frame has one.
     pub avi1: Option<Avi1>,
     /// The transform of the Adobe segment, when the frame has one.
     pub adobe_transform: Option<u8>,
+    /// The image is a sequence of frames (T.81 Annex J), the first with
+    /// `process`.
+    pub hierarchical: bool,
     /// The file has an index of several images, as some cameras write
     /// (CIPA DC-007): this is the main one of a still.
     pub multi_picture: bool,
@@ -144,6 +158,8 @@ pub struct Info {
 pub struct Decoder {
     tables: Tables,
     restart_interval: usize,
+    /// What the LSE segments of this image say.
+    presets: Presets,
     /// The scan being decoded, prepared for reading.
     segment: bitstream::Segment,
     tolerant: bool,
@@ -157,20 +173,107 @@ struct Frame {
     planes: Vec<Plane>,
     /// Of a progressive frame, with the tables that go with them.
     coefficients: Option<(Coefficients, [Option<[u16; 64]>; 4])>,
+    /// What the samples of each component stand for, if a table says it.
+    mappings: Vec<Option<Arc<Mapping>>>,
     /// The components that had a scan.
-    covered: [bool; 4],
+    covered: Vec<bool>,
     damage: Damage,
 }
 
 impl Frame {
+    fn new(header: FrameHeader, tolerant: bool) -> Frame {
+        let count = header.components.len();
+        Frame {
+            header,
+            layout: None,
+            planes: Vec::new(),
+            coefficients: None,
+            mappings: vec![None; count],
+            covered: vec![false; count],
+            damage: Damage { tolerated: tolerant, first: None },
+        }
+    }
+
     fn is_covered(&self) -> bool {
-        self.covered[..self.header.components.len()].iter().all(|&covered| covered)
+        self.covered.iter().all(|&covered| covered)
+    }
+
+    /// Makes the samples that the scans left: those of a progressive frame, and
+    /// the grey of components without a scan.
+    fn complete(&mut self, transform: &mut impl Transform) -> Result<()> {
+        if self.header.height == 0 {
+            return Err(Error::Malformed(NO_HEIGHT));
+        }
+        if !self.is_covered() {
+            let error = Error::Truncated("frame ended before every component was decoded");
+            if !self.covered.contains(&true) {
+                return Err(error);
+            }
+            self.damage.note(error)?;
+            for (plane, _) in self.planes.iter_mut().zip(&self.covered).filter(|(_, covered)| !**covered) {
+                plane.clear();
+            }
+        }
+        if let (Some((mut coefficients, quant)), Some(layout)) = (self.coefficients.take(), &self.layout) {
+            // One component after the other, so that the samples take the place
+            // of coefficients in memory.
+            for (index, quant) in quant.iter().enumerate().take(layout.components.len()) {
+                let mut plane = layout.plane(index);
+                match quant {
+                    Some(quant) => {
+                        let (stride, blocks) = coefficients.take(index);
+                        for (n, block) in blocks.iter().enumerate() {
+                            let coef = progressive::dequantize(block, quant);
+                            let flat = block[1..].iter().all(|&value| value == 0);
+                            plane.reconstruct((n % stride, n / stride), &coef, flat, transform);
+                        }
+                    }
+                    None => plane.clear(),
+                }
+                self.planes.push(plane);
+            }
+        }
+        Ok(())
     }
 
     fn cover(&mut self, scan: &ScanHeader) {
         for component in &scan.components {
             self.covered[component.index] = true;
         }
+    }
+}
+
+/// An image while it is read.
+struct Progress<'a> {
+    /// The frame under way, or the last one of several.
+    frame: Option<Frame>,
+    hierarchy: Option<Hierarchy>,
+    /// Application segments come before the frame header they describe.
+    applications: Vec<(u8, &'a [u8])>,
+    /// What was wrong with the frames before.
+    damage: Option<Error>,
+}
+
+impl Progress<'_> {
+    /// The frame is read, and its samples are made if they are wanted.
+    fn end_frame(&mut self, decode: bool, transform: &mut impl Transform) -> Result<()> {
+        let Some(frame) = &mut self.frame else {
+            return Ok(());
+        };
+        if decode {
+            frame.complete(transform)?;
+        }
+        if let Some(hierarchy) = &mut self.hierarchy {
+            if let Some(error) = frame.damage.first.take() {
+                self.damage.get_or_insert(error);
+            }
+            if decode {
+                hierarchy.add(&frame.header, std::mem::take(&mut frame.planes))?;
+            } else if hierarchy.header.height == 0 {
+                hierarchy.header.height = frame.header.height;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -229,24 +332,31 @@ impl Decoder {
         let Some(frame) = self.run(data, true, transform)? else {
             return Ok(None);
         };
-        let Frame { header, planes, damage, .. } = frame;
+        let Frame { header, mut planes, mappings, damage, .. } = frame;
         let shape = sample::Shape::of(&Info::of(&header, self.restart_interval));
+        let mut colour = Colour::of(&header);
+        let mut sampling: Vec<_> =
+            header.components.iter().map(|component| (component.horizontal, component.vertical)).collect();
+        if mappings.iter().any(Option::is_some) {
+            planes = mapped(planes, &mappings)?;
+            if planes.len() > mappings.len() {
+                colour = Colour::Rgb;
+                sampling = vec![(1, 1); 3];
+            }
+        }
         let picture = Picture {
             width: planes[0].width(),
             height: planes[0].height(),
             process: header.process,
             arithmetic: header.arithmetic,
-            colour: Colour::of(&header),
-            precision: header.precision,
-            sampling: header
-                .components
-                .iter()
-                .map(|component| (component.horizontal, component.vertical))
-                .collect(),
+            colour,
+            precision: planes[0].bits(),
+            sampling,
             planes,
             jfif: header.jfif,
             avi1: header.avi1,
             adobe_transform: header.adobe_transform,
+            hierarchical: header.hierarchical,
             interlaced: false,
             damage: damage.first,
         };
@@ -275,6 +385,7 @@ impl Decoder {
         Decoder {
             tables: self.tables.clone(),
             restart_interval: self.restart_interval,
+            presets: Presets::default(),
             segment: bitstream::Segment::default(),
             tolerant: self.tolerant,
         }
@@ -289,63 +400,49 @@ impl Decoder {
         transform: &mut impl Transform,
     ) -> Result<Option<Frame>> {
         let mut reader = Reader::new(data, split::find_soi(data)? + 2);
-        let mut frame: Option<Frame> = None;
-        // Application segments come before the frame header they describe.
-        let mut applications: Vec<(u8, &[u8])> = Vec::new();
+        self.presets = Presets::default();
+        let mut image = Progress { frame: None, hierarchy: None, applications: Vec::new(), damage: None };
         loop {
-            let result = self.step(&mut reader, decode, transform, &mut frame, &mut applications);
-            match (result, &mut frame) {
+            let result = self.step(&mut reader, decode, transform, &mut image);
+            match (result, &mut image.frame) {
                 (Ok(true), _) => {}
                 (Ok(false), _) => break,
                 // Nothing was missing any more. Of a progressive frame nobody
                 // knows.
-                (Err(_), Some(frame)) if frame.is_covered() && frame.coefficients.is_none() => break,
+                (Err(_), Some(frame))
+                    if image.hierarchy.is_none() && frame.is_covered() && frame.coefficients.is_none() =>
+                {
+                    break
+                }
                 (Err(error), Some(frame)) if frame.covered.contains(&true) => {
                     frame.damage.note(error)?;
+                    break;
+                }
+                // The frames before can have made the whole image.
+                (Err(error), frame) if image.hierarchy.is_some() && decode && self.tolerant => {
+                    *frame = None;
+                    image.damage.get_or_insert(error);
                     break;
                 }
                 (Err(error), _) => return Err(error),
             }
         }
-        // No frame header: tables, and whatever else, were read and kept.
-        let Some(mut frame) = frame else {
-            return Ok(None);
+        image.end_frame(decode, transform)?;
+        let Some(hierarchy) = image.hierarchy else {
+            // No frame header: tables, and whatever else, were read and kept.
+            return match image.frame {
+                Some(frame) if frame.header.height == 0 => Err(Error::Malformed(NO_HEIGHT)),
+                frame => Ok(frame),
+            };
         };
-        if frame.header.height == 0 {
-            return Err(Error::Malformed(NO_HEIGHT));
-        }
-        if !decode {
-            return Ok(Some(frame));
-        }
-        if !frame.is_covered() {
-            let error = Error::Truncated("frame ended before every component was decoded");
-            if !frame.covered.contains(&true) {
-                return Err(error);
-            }
-            frame.damage.note(error)?;
-            for (plane, _) in frame.planes.iter_mut().zip(frame.covered).filter(|(_, covered)| !covered) {
-                plane.clear();
-            }
-        }
-        if let (Some((mut coefficients, quant)), Some(layout)) = (frame.coefficients.take(), &frame.layout) {
-            // One component after the other, so that the samples take the place
-            // of coefficients in memory.
-            for (index, quant) in quant.iter().enumerate().take(layout.components.len()) {
-                let mut plane = layout.plane(index);
-                match quant {
-                    Some(quant) => {
-                        let (stride, blocks) = coefficients.take(index);
-                        for (n, block) in blocks.iter().enumerate() {
-                            let coef = progressive::dequantize(block, quant);
-                            let flat = block[1..].iter().all(|&value| value == 0);
-                            plane.reconstruct((n % stride, n / stride), &coef, flat, transform);
-                        }
-                    }
-                    None => plane.clear(),
-                }
-                frame.planes.push(plane);
-            }
-        }
+        let (header, planes) = match decode {
+            true => hierarchy.finish()?,
+            false if image.frame.is_none() => return Err(Error::Truncated("hierarchical image without a frame")),
+            false => (hierarchy.header, Vec::new()),
+        };
+        let mut frame = Frame::new(header, self.tolerant);
+        frame.planes = planes;
+        frame.damage.first = image.damage;
         Ok(Some(frame))
     }
 
@@ -355,14 +452,15 @@ impl Decoder {
         reader: &mut Reader<'a>,
         decode: bool,
         transform: &mut impl Transform,
-        frame: &mut Option<Frame>,
-        applications: &mut Vec<(u8, &'a [u8])>,
+        image: &mut Progress<'a>,
     ) -> Result<bool> {
+        let hierarchical = image.hierarchy.is_some();
+        let Progress { frame, applications, .. } = image;
         if reader.ended() {
             return Ok(false);
         }
         match reader.next_marker()? {
-            code::SOI if frame.is_none() => {}
+            code::SOI if frame.is_none() && !hierarchical => {}
             // A frame that is under way ends here: what comes is the next one,
             // with or without an end of image marker.
             code::SOI | code::EOI => return Ok(false),
@@ -380,6 +478,7 @@ impl Decoder {
             code::DRI => {
                 self.restart_interval = marker::read_restart_interval(reader.segment()?)? as usize
             }
+            code::LSE => jpegls::read_presets(reader.segment()?, &mut self.presets, &mut self.tables.mappings)?,
             // The first scan has looked at the number of lines.
             code::COM | code::DNL => {
                 reader.segment()?;
@@ -388,37 +487,59 @@ impl Decoder {
             0x01 | 0xD0..=0xD7 => {}
             marker @ 0xE0..=0xEF => {
                 let segment = reader.segment()?;
-                match frame {
-                    Some(frame) => marker::read_application_segment(marker, segment, &mut frame.header),
-                    None => applications.push((marker, segment)),
-                }
+                let header = match (&mut image.hierarchy, frame) {
+                    (Some(hierarchy), _) => &mut hierarchy.header,
+                    (None, Some(frame)) => &mut frame.header,
+                    (None, None) => {
+                        applications.push((marker, segment));
+                        return Ok(true);
+                    }
+                };
+                marker::read_application_segment(marker, segment, header);
             }
-            marker @ 0xC0..=0xCF if marker != 0xC8 => {
-                if frame.is_some() {
+            code::DHP => {
+                if frame.is_some() || hierarchical {
                     return Ok(false);
                 }
-                let mut header = marker::read_frame_header(marker, reader.segment()?)?;
-                for (number, segment) in applications.iter() {
-                    marker::read_application_segment(*number, segment, &mut header);
+                let header = self.frame_header(code::DHP, reader.segment()?, applications)?;
+                image.hierarchy = Some(Hierarchy::new(header));
+            }
+            code::EXP => match &mut image.hierarchy {
+                Some(hierarchy) => hierarchy.read_expansion(reader.segment()?)?,
+                None => return Err(Error::Malformed("hierarchical expansion outside of the hierarchical mode")),
+            },
+            marker @ (0xC0..=0xCF | code::SOF55) if marker != 0xC8 => {
+                if frame.is_some() && !hierarchical {
+                    return Ok(false);
                 }
-                if header.components.len() == 3 && header.adobe_transform == Some(2) {
-                    return Err(Error::Malformed("Adobe YCCK transform on three components"));
+                image.end_frame(decode, transform)?;
+                let header = self.frame_header(marker, reader.segment()?, &image.applications)?;
+                match &mut image.hierarchy {
+                    Some(hierarchy) => {
+                        if header.process == Process::JpegLs {
+                            return Err(Error::Malformed("JPEG-LS in the hierarchical mode"));
+                        }
+                        if image.frame.is_none() {
+                            (hierarchy.header.process, hierarchy.header.arithmetic) =
+                                (header.process, header.arithmetic);
+                        }
+                        hierarchy.admit(&header)?;
+                    }
+                    None if header.differential => {
+                        return Err(Error::Malformed("frame of differences outside of the hierarchical mode"));
+                    }
+                    None => {}
                 }
-                check_size(&header)?;
-                *frame = Some(Frame {
-                    header,
-                    layout: None,
-                    planes: Vec::new(),
-                    coefficients: None,
-                    covered: [false; 4],
-                    damage: Damage { tolerated: self.tolerant, first: None },
-                });
+                image.frame = Some(Frame::new(header, self.tolerant));
             }
             code::SOS => {
                 let Some(frame) = frame else {
                     return Err(Error::Malformed("scan before a frame header"));
                 };
                 let scan = marker::read_scan_header(reader.segment()?, &frame.header)?;
+                if frame.header.process == Process::JpegLs {
+                    self.size_by_presets(&mut frame.header)?;
+                }
                 // It would take the place of what is there, whole or not.
                 if frame.header.process != Process::Progressive
                     && scan.components.iter().any(|component| frame.covered[component.index])
@@ -429,12 +550,14 @@ impl Decoder {
                     self.decode_scan(reader, frame, &scan, transform)?;
                 } else {
                     frame.cover(&scan);
-                    let last = frame.is_covered() && frame.header.process != Process::Progressive;
+                    let bit_stuffing = frame.header.process == Process::JpegLs;
+                    let last =
+                        frame.is_covered() && frame.header.process != Process::Progressive && !hierarchical;
                     if !last || frame.header.height == 0 {
                         // Later scans may come with tables that later frames
                         // use.
-                        reader.pos = split::end_of_scan(reader.data, reader.pos);
-                        find_height(reader, frame)?;
+                        reader.pos = split::end_of_scan(reader.data, reader.pos, bit_stuffing);
+                        self.find_height(reader, frame)?;
                     }
                     return Ok(!last);
                 }
@@ -461,17 +584,18 @@ impl Decoder {
         if reader.data.len() - reader.pos > usize::MAX / 8 {
             return Err(Error::Unsupported("scans of 2^29 bytes in a 32-bit program"));
         }
-        self.segment.read(reader.data, reader.pos);
+        self.segment.read(reader.data, reader.pos, frame.header.process == Process::JpegLs);
         reader.pos = self.segment.end;
         if frame.layout.is_none() {
-            find_height(reader, frame)?;
+            self.find_height(reader, frame)?;
         }
         let (header, damage) = (&frame.header, &mut frame.damage);
         let layout = frame.layout.get_or_insert_with(|| Layout::of(header));
         let bytes = self.segment.bytes.len();
-        if header.arithmetic {
+        if header.arithmetic || header.process == Process::JpegLs {
             // Any number of zero bytes at the end can be left out (D.1.8), so
-            // the only sign of an end that is missing is the marker.
+            // the only sign of an end that is missing is the marker. And a bit
+            // of JPEG-LS can be 2^15 samples.
             if reader.data[reader.pos..].iter().all(|&byte| byte == 0xFF) {
                 damage.note(Error::Truncated("entropy-coded segment"))?;
             }
@@ -482,7 +606,7 @@ impl Decoder {
             // of a progressive frame have codes for many units.
             let bits = match header.process {
                 Process::Progressive if scan.band.0 > 0 => 0,
-                Process::Progressive | Process::Lossless => 1,
+                Process::Progressive | Process::Lossless | Process::JpegLs => 1,
                 _ => 2,
             };
             let units = layout.scan_blocks(&scan.components) * bits;
@@ -519,6 +643,19 @@ impl Decoder {
                     scan::decode_scan(grid, interval, segment, damage, &mut coder)?;
                 }
             }
+            Process::JpegLs => {
+                for component in &scan.components {
+                    frame.mappings[component.index] = match component.dc_table {
+                        0 => None,
+                        number => Some(tables.mappings.get(&number).cloned().ok_or(Error::Malformed(
+                            "scan uses a JPEG-LS mapping table that is not defined",
+                        ))?),
+                    };
+                }
+                let grid = JpegLs::grid(scan, layout);
+                let mut coder = JpegLs::new(scan, header.precision, layout, &self.presets, segment, planes)?;
+                scan::decode_scan(grid, interval, segment, damage, &mut coder)?;
+            }
             Process::Lossless => {
                 // H.1.1. The prediction of an interval starts with a line.
                 if interval % grid.0 != 0 {
@@ -553,27 +690,91 @@ impl Decoder {
         frame.cover(scan);
         Ok(())
     }
+
+    fn frame_header(&self, marker: u8, segment: &[u8], applications: &[(u8, &[u8])]) -> Result<FrameHeader> {
+        let mut header = marker::read_frame_header(marker, segment)?;
+        for (number, segment) in applications {
+            marker::read_application_segment(*number, segment, &mut header);
+        }
+        if header.components.len() == 3 && header.adobe_transform == Some(2) {
+            return Err(Error::Malformed("Adobe YCCK transform on three components"));
+        }
+        check_size(&header)?;
+        Ok(header)
+    }
+
+    /// The size of a JPEG-LS frame whose header leaves it to an LSE segment
+    /// (T.87 C.2.2).
+    fn size_by_presets(&self, header: &mut FrameHeader) -> Result<()> {
+        let (width, height) = self.presets.size;
+        if header.width == 0 {
+            header.width = width;
+        }
+        if header.height == 0 {
+            header.height = height;
+        }
+        if header.width == 0 {
+            return Err(Error::Malformed("frame width is zero"));
+        }
+        check_size(header)
+    }
+
+    /// The number of lines from a DNL segment after the first scan (T.81
+    /// B.2.5), or from an LSE segment in JPEG-LS, if the reader is at one. It
+    /// stays there.
+    fn find_height(&self, reader: &Reader, frame: &mut Frame) -> Result<()> {
+        let mut ahead = Reader::new(reader.data, reader.pos);
+        if !ahead.ended() {
+            match ahead.next_marker() {
+                Ok(code::DNL) => {
+                    frame.header.height = marker::read_number_of_lines(ahead.segment()?)?;
+                    check_size(&frame.header)?;
+                }
+                Ok(code::LSE) if frame.header.height == 0 => {
+                    let mut presets = self.presets;
+                    jpegls::read_presets(ahead.segment()?, &mut presets, &mut Default::default())?;
+                    frame.header.height = presets.size.1;
+                    check_size(&frame.header)?;
+                }
+                _ => {}
+            }
+        }
+        if frame.header.height == 0 {
+            return Err(Error::Malformed(NO_HEIGHT));
+        }
+        Ok(())
+    }
+}
+
+/// The planes with what their samples stand for (T.87 C.2.4.1.2). The standard
+/// does not say what an entry is. One of up to two bytes is taken for a sample,
+/// and one of three for red, green and blue.
+fn mapped(planes: Vec<Plane>, mappings: &[Option<Arc<Mapping>>]) -> Result<Vec<Plane>> {
+    let single = planes.len() == 1;
+    let mut all = Vec::new();
+    for (plane, mapping) in planes.into_iter().zip(mappings) {
+        match mapping {
+            None => all.push(plane),
+            Some(mapping) if mapping.width <= 2 || (mapping.width == 3 && single) => {
+                all.extend(plane.mapped(&mapping.entries, mapping.width)?);
+            }
+            Some(_) => return Err(Error::Unsupported("JPEG-LS mapping tables of other than samples or RGB")),
+        }
+    }
+    if all.iter().any(|plane| plane.bits() != all[0].bits()) {
+        return Err(Error::Unsupported("JPEG-LS mapping tables for a part of the components"));
+    }
+    Ok(all)
 }
 
 const NO_HEIGHT: &str = "frame height is zero, and no DNL segment has it";
 
-/// The number of lines from a DNL segment after the first scan (T.81 B.2.5),
-/// if the reader is at one. It stays there.
-fn find_height(reader: &Reader, frame: &mut Frame) -> Result<()> {
-    let mut ahead = Reader::new(reader.data, reader.pos);
-    if !ahead.ended() && ahead.next_marker() == Ok(code::DNL) {
-        frame.header.height = marker::read_number_of_lines(ahead.segment()?)?;
-        check_size(&frame.header)?;
-    }
-    if frame.header.height == 0 {
-        return Err(Error::Malformed(NO_HEIGHT));
-    }
-    Ok(())
-}
-
 fn check_size(header: &FrameHeader) -> Result<()> {
     if u64::from(header.width) * u64::from(header.height) > MAX_SAMPLES {
         return Err(Error::Unsupported("frames over 2^26 samples"));
+    }
+    if u64::from(header.width) * u64::from(header.height) * header.components.len() as u64 > 4 * MAX_SAMPLES {
+        return Err(Error::Unsupported("frames over 2^28 samples in all components"));
     }
     Ok(())
 }
@@ -609,7 +810,7 @@ impl Colour {
             (3, Some(0)) => Colour::Rgb,
             (3, None) if ids == *b"RGB" => Colour::Rgb,
             // Lossless frames are not converted, or that would not be so.
-            (3, None) if header.process == Process::Lossless => match header.ljif_transform {
+            (3, None) if matches!(header.process, Process::Lossless | Process::JpegLs) => match header.private_transform {
                 None | Some(1) => Colour::Rgb,
                 _ => Colour::Unknown,
             },
@@ -661,10 +862,11 @@ impl Info {
                 .iter()
                 .map(|component| (component.horizontal, component.vertical))
                 .collect(),
-            restart_interval: restart_interval as u16,
+            restart_interval: restart_interval as u32,
             jfif: header.jfif,
             avi1: header.avi1,
             adobe_transform: header.adobe_transform,
+            hierarchical: header.hierarchical,
             multi_picture: header.multi_picture,
         }
     }
@@ -690,9 +892,8 @@ mod tests {
         // SOS with an empty scan header after SOI.
         let data = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02];
         assert_eq!(decode(&data), Err(Error::Malformed("scan before a frame header")));
-        // DHP announces the hierarchical mode.
-        let data = [0xFF, 0xD8, 0xFF, 0xDE];
-        assert_eq!(decode(&data), Err(Error::Unsupported("hierarchical JPEG (DHP)")));
+        let data = [0xFF, 0xD8, 0xFF, 0xF0];
+        assert_eq!(decode(&data), Err(Error::Unsupported("JPEG extension marker JPGn")));
         let data = [0xFF, 0xD8, 0xFF, 0x02];
         assert_eq!(decode(&data), Err(Error::Malformed("reserved marker")));
         // A marker cut off by the end of the data.

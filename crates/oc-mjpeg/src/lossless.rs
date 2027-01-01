@@ -58,7 +58,7 @@ pub(crate) struct Lossless<'a> {
     parts: Vec<ScanPart>,
     planes: &'a mut [Samples],
     entropy: Entropy<'a>,
-    /// The selection value of Table H.1.
+    /// The selection value of Table H.1, 0 for a frame of differences (J.2.3.2).
     predictor: u8,
     /// The prediction of the first sample.
     middle: u16,
@@ -78,7 +78,11 @@ impl<'a> Lossless<'a> {
     ) -> Result<Lossless<'a>> {
         let predictor = scan.band.0 as u8;
         let transform = scan.approximation.1;
-        if !(1..=7).contains(&predictor) {
+        if layout.differential {
+            if predictor != 0 {
+                return Err(Error::Malformed("lossless differences with a predictor"));
+            }
+        } else if !(1..=7).contains(&predictor) {
             return Err(Error::Malformed("lossless predictor is not 1 to 7"));
         }
         if transform >= precision {
@@ -111,7 +115,7 @@ impl<'a> Lossless<'a> {
             planes,
             entropy,
             predictor,
-            middle: 1 << (precision - transform - 1),
+            middle: if layout.differential { 0 } else { 1 << (precision - transform - 1) },
             first_row: None,
         })
     }
@@ -159,6 +163,7 @@ impl Coder for Lossless<'_> {
                 let first_line = y == first_row * part.down;
                 let sample = |back: usize| i32::from(plane.data[at - back]);
                 let prediction = match (x, first_line) {
+                    _ if self.predictor == 0 => 0,
                     (0, true) => i32::from(self.middle),
                     (_, true) => sample(1),
                     (0, false) => sample(plane.stride),
@@ -199,31 +204,37 @@ impl Coder for Lossless<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::arithmetic::tests::{classify, encode_difference, Encoder};
     use crate::{decode, Error, Process};
 
     /// The samples of a component, `(Hi, Vi)`, and the table it uses.
-    struct Source {
-        sampling: (usize, usize),
-        table: u8,
-        width: usize,
-        lines: Vec<Vec<u16>>,
+    pub struct Source {
+        pub sampling: (usize, usize),
+        pub table: u8,
+        pub width: usize,
+        pub lines: Vec<Vec<u16>>,
     }
 
-    struct Frame {
-        size: (usize, usize),
-        precision: u8,
-        predictor: u8,
-        transform: u8,
+    pub struct Frame {
+        pub size: (usize, usize),
+        pub precision: u8,
+        pub predictor: u8,
+        pub transform: u8,
         /// `L` and `U` of tables 0 and 1.
-        bounds: Option<[(u8, u8); 2]>,
+        pub bounds: Option<[(u8, u8); 2]>,
         /// Lines of MCUs in a restart interval.
-        interval: usize,
-        sources: Vec<Source>,
+        pub interval: usize,
+        pub sources: Vec<Source>,
     }
 
-    fn samples(size: (usize, usize), precision: u8, seed: usize, samplings: &[(usize, usize)]) -> Vec<Source> {
+    pub fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+        out.extend([0xFF, marker]);
+        out.extend((payload.len() as u16 + 2).to_be_bytes());
+        out.extend(payload);
+    }
+
+    pub fn samples(size: (usize, usize), precision: u8, seed: usize, samplings: &[(usize, usize)]) -> Vec<Source> {
         let most = samplings.iter().fold((1, 1), |most, s| (most.0.max(s.0), most.1.max(s.1)));
         let mask = (1u32 << precision) - 1;
         let source = |(n, &sampling): (usize, &(usize, usize))| {
@@ -257,12 +268,8 @@ mod tests {
     const CONTEXTS: [[usize; 5]; 5] =
         [[0, 4, 8, 12, 16], [20, 24, 28, 32, 36], [40, 44, 48, 52, 56], [60, 64, 68, 72, 76], [80, 84, 88, 92, 96]];
 
-    fn encode(frame: &Frame) -> Vec<u8> {
-        fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
-            out.extend([0xFF, marker]);
-            out.extend((payload.len() as u16 + 2).to_be_bytes());
-            out.extend(payload);
-        }
+    /// A predictor of 0 makes a frame of differences.
+    pub fn encode(frame: &Frame) -> Vec<u8> {
         let one = frame.sources.len() == 1;
         let most = frame.sources.iter().fold((1, 1), |m, s| (m.0.max(s.sampling.0), m.1.max(s.sampling.1)));
         let (mcus_x, mcus_y) = (frame.size.0.div_ceil(most.0), frame.size.1.div_ceil(most.1));
@@ -277,7 +284,7 @@ mod tests {
             scan.extend([n as u8 + 1, source.table << 4]);
         }
         scan.extend([frame.predictor, 0, frame.transform]);
-        segment(&mut out, 0xCB, &header);
+        segment(&mut out, if frame.predictor == 0 { 0xCF } else { 0xCB }, &header);
         if let Some(bounds) = frame.bounds {
             segment(&mut out, 0xCC, &[0, bounds[0].1 << 4 | bounds[0].0, 1, bounds[1].1 << 4 | bounds[1].0]);
         }
@@ -304,8 +311,12 @@ mod tests {
                     for unit in 0..h * v {
                         let (x, y) = (mcu % mcus_x * h + unit % h, mcu / mcus_x * v + unit / h);
                         let top = y == first * v;
-                        let at = |x: usize, y: usize| i32::from(source.lines[y][x] >> frame.transform);
+                        let at = |x: usize, y: usize| match frame.predictor {
+                            0 => i32::from(source.lines[y][x] as i16 >> frame.transform),
+                            _ => i32::from(source.lines[y][x] >> frame.transform),
+                        };
                         let prediction = match (x, top, frame.predictor) {
+                            (_, _, 0) => 0,
                             (0, true, _) => 1 << (frame.precision - frame.transform - 1),
                             (0, false, _) => at(x, y - 1),
                             (_, true, _) | (_, _, 1) => at(x - 1, y),

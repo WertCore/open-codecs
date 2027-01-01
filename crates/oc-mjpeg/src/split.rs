@@ -5,7 +5,8 @@
 //! length. That a length is right shows in what follows it; a damaged one
 //! must not cost the images after it. Elsewhere no start of image marker can
 //! hide: every `FF` in entropy-coded data is followed by a zero or a restart
-//! marker (T.81 B.1.1.5), and no table has one.
+//! marker (T.81 B.1.1.5), and no table has one but the mapping tables of
+//! JPEG-LS.
 
 use crate::error::{Error, Result};
 use crate::marker::{code, Field};
@@ -54,10 +55,11 @@ fn next_marker(data: &[u8], mut at: usize) -> Option<(usize, u8)> {
     }
 }
 
-/// Where the entropy-coded data from `at` on ends.
-pub(crate) fn end_of_scan(data: &[u8], mut at: usize) -> usize {
+/// Where the entropy-coded data from `at` on ends, in JPEG-LS those with
+/// `bit_stuffing`.
+pub(crate) fn end_of_scan(data: &[u8], mut at: usize, bit_stuffing: bool) -> usize {
     while let Some((found, marker)) = next_marker(data, at) {
-        if !(0xD0..=0xD7).contains(&marker) {
+        if !(0xD0..=0xD7).contains(&marker) && !(bit_stuffing && marker < 0x80) {
             return found;
         }
         at = found + 2;
@@ -120,7 +122,7 @@ fn frame_length(data: &[u8]) -> usize {
             // chance sooner or later. Right after it they are no chance.
             code::SOI if !ended || data.get(at) == Some(&0xFF) || is_padding(&data[..found]) => return found,
             code::EOI => ended = true,
-            0xE0..=0xEF | code::COM if !ended => {
+            0xE0..=0xEF | code::COM | code::LSE if !ended => {
                 let length = data.get(at..at + 2).map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
                 if length >= 2 && data.get(at + length) == Some(&0xFF) {
                     at += length;

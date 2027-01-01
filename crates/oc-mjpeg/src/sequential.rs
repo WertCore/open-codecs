@@ -15,6 +15,9 @@ use crate::zigzag::ZIGZAG;
 /// (Tables F.1 and F.2, and F.6 and F.7 for 12 bits).
 const CATEGORIES_8: (u32, u32) = (11, 10);
 const CATEGORIES_12: (u32, u32) = (15, 14);
+/// AC coefficients of differences have one bit more (Table J.2).
+const DIFFERENCES_8: (u32, u32) = (11, 11);
+const DIFFERENCES_12: (u32, u32) = (15, 15);
 
 /// Decodes one data unit after the other into dequantized coefficients by
 /// natural index.
@@ -34,6 +37,8 @@ struct Huffman<'a> {
     tables: Vec<(&'a Table, &'a Table)>,
     /// The DC value before, by component, modulo 2^16.
     predictors: [i32; 4],
+    /// DC values are coded as they are (J.2.3.1).
+    differential: bool,
     categories: (u32, u32),
 }
 
@@ -51,11 +56,14 @@ impl Blocks for Huffman<'_> {
         let mut reader = self.reader;
         let category = dc.decode(&mut reader)?.0 as u32;
         if category > self.categories.0 {
-            return Err(Error::Malformed(if self.categories == CATEGORIES_8 {
+            return Err(Error::Malformed(if self.categories.0 == CATEGORIES_8.0 {
                 "DC magnitude category above 11"
             } else {
                 "DC magnitude category above 15"
             }));
+        }
+        if self.differential {
+            self.predictors[n] = 0;
         }
         if category != 0 {
             let difference = extend(reader.receive(category), category);
@@ -78,11 +86,7 @@ impl Blocks for Huffman<'_> {
                 continue;
             }
             if size > self.categories.1 {
-                return Err(Error::Malformed(if self.categories == CATEGORIES_8 {
-                    "AC magnitude category above 10"
-                } else {
-                    "AC magnitude category above 14"
-                }));
+                return Err(Error::Malformed("AC magnitude category above the largest"));
             }
             k += run;
             if k > 63 {
@@ -114,6 +118,7 @@ struct Arithmetic<'a> {
     /// `Td` and `Ta` of each component.
     numbers: Vec<(usize, usize)>,
     last: [(i32, i32); 4],
+    differential: bool,
     /// Blocks since the last restart.
     done: usize,
 }
@@ -128,6 +133,9 @@ impl Blocks for Arithmetic<'_> {
 
     fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<bool> {
         let (dc, ac) = self.numbers[n];
+        if self.differential {
+            self.last[n].0 = 0;
+        }
         let value = self.statistics.dc(&mut self.decoder, dc, self.tables.dc_bounds[dc], &mut self.last[n])?;
         coef[0] = value * i32::from(quant[0]);
         let (bins, kx) = (&mut self.statistics.ac[ac], self.tables.ac_bounds[ac]);
@@ -213,6 +221,7 @@ pub(crate) fn with_coder<'a, T: Transform>(
             tables,
             numbers: numbers.collect(),
             last: [(0, 0); 4],
+            differential: frame.differential,
             done: 0,
         };
         return run(&mut Sequential { parts, planes, blocks, coef, transform });
@@ -233,7 +242,13 @@ pub(crate) fn with_coder<'a, T: Transform>(
         end: segment.bytes.len() * 8,
         tables: codes,
         predictors: [0; 4],
-        categories: if frame.precision == 8 { CATEGORIES_8 } else { CATEGORIES_12 },
+        differential: frame.differential,
+        categories: match (frame.precision, frame.differential) {
+            (8, false) => CATEGORIES_8,
+            (8, true) => DIFFERENCES_8,
+            (_, false) => CATEGORIES_12,
+            (_, true) => DIFFERENCES_12,
+        },
     };
     run(&mut Sequential { parts, planes, blocks, coef, transform })
 }

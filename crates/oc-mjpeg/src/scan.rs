@@ -9,13 +9,14 @@
 //! and the blocks of each component therefore cover a little more than the
 //! component when its size is not a multiple of eight. Every component is
 //! decoded into a block-aligned store; [`Plane`](crate::Plane) shows the
-//! part of it that is the picture. In the lossless process a data unit is one
-//! sample, and the eights are ones.
+//! part of it that is the picture. In the lossless process and in JPEG-LS a
+//! data unit is one sample, and the eights are ones.
 
 use crate::bitstream::Segment;
 use crate::error::{Error, Result};
 use crate::huffman::{self, Numbered};
 use crate::idct::{self, Transform};
+use crate::jpegls::Mappings;
 use crate::marker::{FrameHeader, Process, ScanComponent, ScanHeader};
 
 /// The samples of one component: the part that is the picture, in a store
@@ -28,6 +29,8 @@ pub struct Plane {
     stride: usize,
     /// Bits of a sample.
     bits: u8,
+    /// The samples are differences modulo 2^16 (Annex J).
+    differential: bool,
     /// The samples if they have up to eight bits, and else nothing.
     data: Vec<u8>,
     /// The samples if they have more.
@@ -129,13 +132,56 @@ impl Plane {
             0..=8 => (lines(height, |y| field(y).row(y / 2)), Vec::new()),
             _ => (Vec::new(), lines(height, |y| field(y).wide_row(y / 2))),
         };
-        Ok(Plane { width, height, stride: width, bits, data, wide })
+        Ok(Plane { width, height, stride: width, bits, differential: false, data, wide })
     }
 
     /// Makes all of it grey.
     pub(crate) fn clear(&mut self) {
-        self.data.fill((1u16 << (self.bits - 1)) as u8);
-        self.wide.fill(1 << (self.bits - 1));
+        let grey = self.grey();
+        self.data.fill(grey as u8);
+        self.wide.fill(grey);
+    }
+
+    /// What stands for samples that are not known.
+    fn grey(&self) -> u16 {
+        if self.differential {
+            0
+        } else {
+            1 << (self.bits - 1)
+        }
+    }
+
+    /// A plane of samples modulo 2^16, which can be outside of the range where
+    /// that is smaller.
+    pub(crate) fn of_samples(width: usize, height: usize, bits: u8, mut samples: Vec<u16>) -> Plane {
+        let clamp = |sample: u16| (sample as i16).clamp(0, ((1u32 << bits) - 1).min(0x7FFF) as i16) as u16;
+        let (data, wide) = match bits {
+            0..=8 => (samples.iter().map(|&sample| clamp(sample) as u8).collect(), Vec::new()),
+            _ => {
+                if bits < 16 {
+                    samples.iter_mut().for_each(|sample| *sample = clamp(*sample));
+                }
+                (Vec::new(), samples)
+            }
+        };
+        Plane { width, height, stride: width, bits, differential: false, data, wide }
+    }
+
+    /// The samples of the component, without the padding.
+    pub(crate) fn into_samples(self) -> Vec<u16> {
+        if self.bits > 8 && self.stride == self.width {
+            let mut samples = self.wide;
+            samples.truncate(self.width * self.height);
+            return samples;
+        }
+        let mut samples = Vec::with_capacity(self.width * self.height);
+        for y in 0..self.height {
+            match self.bits {
+                0..=8 => samples.extend(self.row(y).iter().map(|&sample| u16::from(sample))),
+                _ => samples.extend_from_slice(self.wide_row(y)),
+            }
+        }
+        samples
     }
 
     /// Puts the samples of a data unit to its column and row. It has nothing but
@@ -153,6 +199,8 @@ impl Plane {
                 _ => transform.unit(coef),
             };
             blit(&mut self.data, self.stride, at, &samples);
+        } else if self.differential {
+            blit(&mut self.wide, self.stride, at, &idct::inverse_difference(coef));
         } else {
             blit(&mut self.wide, self.stride, at, &idct::inverse_12(coef));
         }
@@ -163,8 +211,54 @@ impl Plane {
         if self.bits == 8 {
             blit(&mut self.data, self.stride, (x, y), &[128; 64]);
         } else {
-            blit(&mut self.wide, self.stride, (x, y), &[1 << (self.bits - 1); 64]);
+            let grey = self.grey();
+            blit(&mut self.wide, self.stride, (x, y), &[grey; 64]);
         }
+    }
+
+    /// A line of the store, `shift` bits further up. Samples of nearly lossless
+    /// coding can be a little too large for that.
+    pub(crate) fn put_line(&mut self, y: usize, line: &[u16], shift: u8) {
+        let start = y * self.stride;
+        let largest = (1u32 << self.bits) - 1;
+        let samples = line.iter().map(|&sample| (u32::from(sample) << shift).min(largest));
+        if self.bits > 8 {
+            self.wide[start..].iter_mut().zip(samples).for_each(|(to, sample)| *to = sample as u16);
+        } else {
+            self.data[start..].iter_mut().zip(samples).for_each(|(to, sample)| *to = sample as u8);
+        }
+    }
+
+    /// Makes a line of the store grey.
+    pub(crate) fn clear_line(&mut self, y: usize) {
+        let line = y * self.stride..(y + 1) * self.stride;
+        if self.bits > 8 {
+            self.wide[line].fill(1 << (self.bits - 1));
+        } else {
+            self.data[line].fill(1 << (self.bits - 1));
+        }
+    }
+
+    /// The samples as entries of a table with `width` bytes each, and a plane
+    /// for each of these, or one for up to two.
+    pub(crate) fn mapped(&self, table: &[u8], width: usize) -> Result<Vec<Plane>> {
+        let index = |at: usize| match self.bits {
+            0..=8 => usize::from(self.data[at]),
+            _ => usize::from(self.wide[at]),
+        };
+        let samples = self.stride * self.height;
+        if (0..samples).map(index).max().is_some_and(|largest| table.len() < (largest + 1) * width) {
+            return Err(Error::Malformed("JPEG-LS sample beyond its mapping table"));
+        }
+        let byte = |at: usize, n: usize| table[index(at) * width + n];
+        let plane = |bits, data, wide| Plane { width: self.width, height: self.height, stride: self.stride, bits, differential: false, data, wide };
+        Ok(match width {
+            2 => {
+                let wide = (0..samples).map(|at| u16::from_be_bytes([byte(at, 0), byte(at, 1)])).collect();
+                vec![plane(16, Vec::new(), wide)]
+            }
+            _ => (0..width).map(|n| plane(8, (0..samples).map(|at| byte(at, n)).collect(), Vec::new())).collect(),
+        })
     }
 
     /// The samples of a lossless scan, `shift` bits further up.
@@ -196,6 +290,8 @@ pub(crate) struct Layout {
     pub mcus_y: usize,
     pub components: Vec<ComponentLayout>,
     bits: u8,
+    /// The samples are differences modulo 2^16 (Annex J).
+    pub differential: bool,
 }
 
 /// Where a component's data units go.
@@ -221,7 +317,7 @@ impl Layout {
         let vertical_max = frame.components.iter().map(|c| c.vertical).max().unwrap_or(1) as usize;
         let (width, height) = (frame.width as usize, frame.height as usize);
         // Samples across and down a data unit.
-        let unit = if frame.process == Process::Lossless { 1 } else { 8 };
+        let unit = if matches!(frame.process, Process::Lossless | Process::JpegLs) { 1 } else { 8 };
         let mcus_x = width.div_ceil(unit * horizontal_max);
         let mcus_y = height.div_ceil(unit * vertical_max);
         let components = frame
@@ -249,7 +345,9 @@ impl Layout {
             mcus_x,
             mcus_y,
             components,
-            bits: frame.precision,
+            // Differences have one more.
+            bits: if frame.differential { 16 } else { frame.precision },
+            differential: frame.differential,
         }
     }
 
@@ -290,6 +388,7 @@ impl Layout {
             height: component.height,
             stride: component.stride,
             bits: self.bits,
+            differential: self.differential,
             data: vec![0; narrow],
             wide: vec![0; wide],
         }
@@ -306,6 +405,8 @@ pub(crate) struct Tables {
     /// (F.1.4.4.1.4), and `Kx` for AC coefficients (F.1.4.4.2.1).
     pub dc_bounds: [(u8, u8); 4],
     pub ac_bounds: [u8; 4],
+    /// Those of JPEG-LS.
+    pub mappings: Mappings,
 }
 
 impl Default for Tables {
@@ -317,6 +418,7 @@ impl Default for Tables {
             ac,
             dc_bounds: [(0, 1); 4],
             ac_bounds: [5; 4],
+            mappings: Mappings::new(),
         }
     }
 }
@@ -512,7 +614,9 @@ mod tests {
             avi1: None,
             adobe_transform: None,
             multi_picture: false,
-            ljif_transform: None,
+            private_transform: None,
+            differential: false,
+            hierarchical: false,
         };
         Layout::of(&frame)
     }
