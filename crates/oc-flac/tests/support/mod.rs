@@ -36,7 +36,7 @@ pub enum Coding {
     Linear {
         coefs: Vec<i64>,
         precision: u32,
-        shift: u32,
+        shift: i32,
     },
 }
 
@@ -71,12 +71,17 @@ fn zeros(w: &mut BitWriter, mut count: u64) {
 }
 
 /// The residuals behind the first `coefs.len()` samples, if they have 32 bits.
-fn residuals(samples: &[i64], coefs: &[i64], shift: u32) -> Option<Vec<i64>> {
+fn residuals(samples: &[i64], coefs: &[i64], shift: i32) -> Option<Vec<i64>> {
     let order = coefs.len();
     let residual = |i: usize| {
         let past = samples[i - order..i].iter().rev();
         let sum: i64 = past.zip(coefs).map(|(s, c)| s * c).sum();
-        samples[i] - (sum >> shift)
+        let predicted = if shift < 0 {
+            sum << -shift
+        } else {
+            sum >> shift
+        };
+        samples[i] - predicted
     };
     let all: Vec<i64> = (order..samples.len()).map(residual).collect();
     let fits = all.iter().all(|r| r.abs() < 1 << 31);
@@ -107,12 +112,17 @@ fn write_residuals(w: &mut BitWriter, rice: &Rice, residuals: &[i64], order: usi
         let k = k.clamp(0, most) as u32;
         // No code should be thousands of bits long.
         let too_long = part.iter().any(|&r| folded(r) >> k > 2000);
-        let width = part.iter().map(|&r| 65 - (r ^ r >> 63).leading_zeros()).max();
+        let width = part
+            .iter()
+            .map(|&r| 65 - (r ^ r >> 63).leading_zeros())
+            .max();
         let width = width.filter(|_| part.iter().any(|&r| r != 0)).unwrap_or(0);
         if width < 32 && (too_long || rice.escape > 0 && n % rice.escape == 0) {
             w.u(most as u32 + 1, bits);
             w.u(width, 5);
-            part.iter().filter(|_| width > 0).for_each(|&r| signed(w, r, width));
+            part.iter()
+                .filter(|_| width > 0)
+                .for_each(|&r| signed(w, r, width));
             continue;
         }
         w.u(k, bits);
@@ -161,7 +171,7 @@ impl Coding {
         samples[..order].iter().for_each(|&s| signed(w, s, width));
         if let Coding::Linear { precision, .. } = self {
             w.u(precision - 1, 4);
-            w.u(shift, 5);
+            signed(w, shift.into(), 5);
             coefs.iter().for_each(|&c| signed(w, c, *precision));
         }
         write_residuals(w, rice, &coded, order);

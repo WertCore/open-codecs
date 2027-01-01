@@ -1,6 +1,11 @@
 //! MD5 (RFC 1321) of decoded samples, as STREAMINFO has it (RFC 9639, 8.2).
 
-const SHIFTS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+const SHIFTS: [[u32; 4]; 4] = [
+    [7, 12, 17, 22],
+    [5, 9, 14, 20],
+    [4, 11, 16, 23],
+    [6, 10, 15, 21],
+];
 
 /// `floor(2^32 * abs(sin(i + 1)))`.
 const K: [u32; 64] = [
@@ -58,7 +63,8 @@ impl Md5 {
             for (to, four) in (&mut to).zip(&mut fours) {
                 let mut word = 0u128;
                 for (i, &sample) in four.iter().enumerate() {
-                    word |= u128::from(sample as u32 & (u32::MAX >> (32 - 8 * BYTES))) << (8 * BYTES * i);
+                    word |= u128::from(sample as u32 & (u32::MAX >> (32 - 8 * BYTES)))
+                        << (8 * BYTES * i);
                 }
                 to.copy_from_slice(&word.to_le_bytes()[..4 * BYTES]);
             }
@@ -123,11 +129,27 @@ fn compress(state: &mut [u32; 4], words: &[u32; 16]) {
     macro_rules! round {
         ($step:ident: $($i:literal)*) => { $($step!($i);)* };
     }
-    macro_rules! f { ($i:expr) => { step!($i, $i, d ^ (b & (c ^ d))) }; }
+    macro_rules! f {
+        ($i:expr) => {
+            step!($i, $i, d ^ (b & (c ^ d)))
+        };
+    }
     // The two halves of (b & d) | (c & !d) have no bit in common.
-    macro_rules! g { ($i:expr) => { step!($i, 5 * $i + 1, c & !d, b & d) }; }
-    macro_rules! h { ($i:expr) => { step!($i, 3 * $i + 5, b ^ (c ^ d)) }; }
-    macro_rules! i { ($i:expr) => { step!($i, 7 * $i, c ^ (b | !d)) }; }
+    macro_rules! g {
+        ($i:expr) => {
+            step!($i, 5 * $i + 1, c & !d, b & d)
+        };
+    }
+    macro_rules! h {
+        ($i:expr) => {
+            step!($i, 3 * $i + 5, b ^ (c ^ d))
+        };
+    }
+    macro_rules! i {
+        ($i:expr) => {
+            step!($i, 7 * $i, c ^ (b | !d))
+        };
+    }
     round!(f: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
     round!(g: 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
     round!(h: 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47);

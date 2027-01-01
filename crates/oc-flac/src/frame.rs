@@ -13,7 +13,8 @@ pub enum Stereo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameHeader {
-    /// Samples per channel.
+    /// Samples per channel, up to 65536. So many are forbidden, as STREAMINFO has no
+    /// room for the number, but there is no doubt what they mean.
     pub block_size: u32,
     pub sample_rate: u32,
     pub channels: usize,
@@ -62,9 +63,6 @@ impl FrameHeader {
             7 => more(2)? + 1,
             v => 1 << v,
         };
-        if block_size > 65535 {
-            return fail("a block size of 65536");
-        }
         let missing = Error::Malformed("the frame header needs a STREAMINFO that is not there");
         let sample_rate = match b2 & 15 {
             0 => info.ok_or(missing)?.sample_rate,

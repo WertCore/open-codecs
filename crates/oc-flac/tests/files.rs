@@ -10,11 +10,16 @@ use support::{block, seek_table, stream_info, Coding, Rng};
 type Opened<'a> = Reader<Cursor<&'a [u8]>>;
 
 fn open(file: &[u8]) -> Opened<'_> {
-    Reader::open(Cursor::new(file)).unwrap().expect("a FLAC file")
+    Reader::open(Cursor::new(file))
+        .unwrap()
+        .expect("a FLAC file")
 }
 
+/// Offset, error, and lost samples.
+type Damage = (u64, Error, u64);
+
 /// All frames and samples, and what was damaged.
-fn read(reader: &mut Opened) -> (Vec<Frame>, Vec<i32>, Vec<(u64, Error, u64)>) {
+fn read(reader: &mut Opened) -> (Vec<Frame>, Vec<i32>, Vec<Damage>) {
     let (mut frames, mut samples, mut damage) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(item) = reader.next(&mut samples).unwrap() {
         match item {
@@ -24,6 +29,7 @@ fn read(reader: &mut Opened) -> (Vec<Frame>, Vec<i32>, Vec<(u64, Error, u64)>) {
                 error,
                 lost,
             } => damage.push((offset, error, lost)),
+            Item::Stream => panic!("there is one stream"),
         }
     }
     assert!(reader.next(&mut samples).unwrap().is_none());
@@ -178,7 +184,13 @@ fn a_stream_can_start_anywhere() {
         let before = (file.samples.len() - samples.len()) as u64;
         assert_eq!(frames[0].sample, before);
     }
-    for other in [&b""[..], b"fLa", b"RIFF", &[0xff; 3000], b"ID3\x04\0\0\x7f\x7f\x7f\x7f"] {
+    for other in [
+        &b""[..],
+        b"fLa",
+        b"RIFF",
+        &[0xff; 3000],
+        b"ID3\x04\0\0\x7f\x7f\x7f\x7f",
+    ] {
         assert!(Reader::open(Cursor::new(other)).unwrap().is_none());
     }
 }
@@ -189,7 +201,14 @@ fn damaged_metadata_does_not_hide_the_sound() {
     let file = frames(false);
     let padding = block(1, true, &[0; 30]);
     let plain = file.with(&[padding]);
-    for (at, value) in [(45, 200), (45, 10), (43, 0x80), (42, 0xff), (42, 1), (7, 20)] {
+    for (at, value) in [
+        (45, 200),
+        (45, 10),
+        (43, 0x80),
+        (42, 0xff),
+        (42, 1),
+        (7, 20),
+    ] {
         let mut bytes = plain.clone();
         bytes[at] = value;
         let mut reader = open(&bytes);
@@ -318,4 +337,100 @@ fn old_files_number_samples() {
         }
         assert_eq!(open(&file).seek(100).unwrap(), Some(80));
     }
+}
+
+/// Whole frames that are gone leave no damage, only numbers.
+#[test]
+fn frames_that_were_cut_out() {
+    for variable in [false, true] {
+        let file = frames(variable);
+        let plain = file.with(&[]);
+        let first = file.sound_at(&plain);
+        let (from, to) = (first + file.offsets[10], first + file.offsets[13]);
+        let cut = [&plain[..from], &plain[to..]].concat();
+        let (frames, _, damage) = read(&mut open(&cut));
+        let held: u32 = frames.iter().map(|frame| frame.header.block_size).sum();
+        let lost = file.samples.len() as u64 - u64::from(held);
+        assert_eq!(frames.len(), FRAMES - 3);
+        let missing = Error::Malformed("frames are missing");
+        assert_eq!(damage, [(from as u64, missing, lost)]);
+    }
+}
+
+/// Files one after the other, the first one whole, damaged at its end, and cut.
+#[test]
+fn a_file_behind_a_file() {
+    let (one, other) = (frames(false), frames(true));
+    let plain = one.with(&[]);
+    let mut damaged = plain.clone();
+    let at = one.sound_at(&plain) + one.offsets[FRAMES - 1];
+    damaged[at + 9] ^= 0x10;
+    let id3 = b"ID3\x04\0\0\0\0\0\x03abc";
+    for (first, between, lost) in [
+        (&plain[..], &b""[..], 0),
+        (&plain, id3, 0),
+        (&damaged, b"", 16),
+        (&plain[..at], b"", 16),
+        (&plain[..at + 15], b"", 16),
+    ] {
+        let both = [first, between, &other.with(&[])].concat();
+        let mut reader = open(&both);
+        let (mut samples, mut streams, mut missing) = (Vec::new(), 1, 0);
+        while let Some(item) = reader.next(&mut samples).unwrap() {
+            match item {
+                Item::Frame(_) => {}
+                Item::Damage { lost, .. } => missing += lost,
+                Item::Stream => {
+                    streams += 1;
+                    assert_eq!(samples.len(), one.samples.len() - missing as usize);
+                }
+            }
+        }
+        assert_eq!((streams, missing), (2, lost));
+        assert!(samples.ends_with(&other.samples));
+        // The reader is in the second one now.
+        assert_eq!(reader.seek(0).unwrap(), Some(0));
+        let mut reader = open(&both);
+        assert_eq!(reader.seek(1 << 20).unwrap(), None);
+        assert_eq!(reader.seek(64).unwrap(), Some(64));
+    }
+}
+
+/// Numbers that do not go up are of no use for a search.
+#[test]
+fn seeking_without_numbers() {
+    let mut file = frames(true);
+    let (mut rng, mut sound) = (Rng(4), Vec::new());
+    file.samples.clear();
+    for number in 0..300u64 {
+        let samples: Vec<i32> = (0..1024).map(|_| rng.signed(16) as i32).collect();
+        let mut frame = support::Frame::new(16, 1);
+        frame.variable = true;
+        frame.number = [1024 * number, 0][(number % 2) as usize];
+        frame.codings = vec![Coding::Verbatim];
+        sound.extend(frame.write(&samples));
+        file.samples.extend(samples);
+    }
+    file.sound = sound;
+    let bytes = file.with(&[]);
+    for number in [0, 2, 100, 298] {
+        assert_eq!(
+            open(&bytes).seek(1024 * number).unwrap(),
+            Some(1024 * number)
+        );
+    }
+}
+
+#[test]
+fn frames_in_a_part_of_a_file() {
+    let file = frames(false);
+    let bytes = [&[0xff, 0xf8, 0x69][..], &file.sound, &file.sound].concat();
+    let end = 3 + file.sound.len() as u64;
+    let (_, samples, damage) = read(&mut Reader::of_frames(
+        Cursor::new(&bytes[..]),
+        3,
+        end,
+        None,
+    ));
+    assert!(samples == file.samples && damage.is_empty());
 }

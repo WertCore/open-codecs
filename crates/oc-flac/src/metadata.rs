@@ -359,8 +359,16 @@ pub struct Config {
 impl Config {
     /// Parses metadata blocks, with the signature `fLaC` of a file (Matroska, Ogg)
     /// or without, or in a whole `dfLa` box (CAF). That of an MP4 file is without its
-    /// header: its contents start with the four bytes of version and flags.
+    /// header: its contents start with the four bytes of version and flags. In the
+    /// format of WAVE and AVI files there is STREAMINFO alone, without a header.
     pub fn parse(private: &[u8]) -> Result<Config> {
+        if private.len() == StreamInfo::LENGTH {
+            let info = StreamInfo::parse(private)?;
+            return Ok(Config {
+                info,
+                channel_mask: None,
+            });
+        }
         let private = match private.get(4..8) {
             Some(b"dfLa") => private.get(12..).unwrap_or_default(),
             _ => private,
@@ -482,11 +490,19 @@ mod tests {
 
         let mut block = vec![0, 0, 0, 3, 0, 0, 0, 3];
         block.extend(*b"-->\0\0\0\x01d");
-        block.extend([0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 2, 8, 9]);
+        block.extend([
+            0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 2, 8, 9,
+        ]);
         let picture = Picture::parse(&block).unwrap();
         assert_eq!(picture.kind_name(), "front cover");
-        assert_eq!((picture.media_type, picture.description), (&b"-->"[..], &b"d"[..]));
-        assert_eq!((picture.width, picture.height, picture.data), (1, 2, &[8, 9][..]));
+        assert_eq!(
+            (picture.media_type, picture.description),
+            (&b"-->"[..], &b"d"[..])
+        );
+        assert_eq!(
+            (picture.width, picture.height, picture.data),
+            (1, 2, &[8, 9][..])
+        );
         // A length that goes past the block.
         block[7] = 0xff;
         assert!(Picture::parse(&block).is_err());

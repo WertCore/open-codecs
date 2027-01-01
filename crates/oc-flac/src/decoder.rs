@@ -315,8 +315,7 @@ fn linear(bits: &mut Bits, order: usize, width: u32) -> Result<Linear> {
     if precision == 16 {
         return Err(Error::Malformed("a forbidden coefficient precision"));
     }
-    let shift = u32::try_from(bits.i(5));
-    let shift = shift.map_err(|_| Error::Malformed("a negative predictor shift"))?;
+    let shift = bits.i(5) as i32;
     let mut coefs = [0; predict::MAX_ORDER];
     for coef in &mut coefs[..order] {
         *coef = bits.i(precision) as i32;
@@ -342,7 +341,9 @@ fn residual(
     let partitions = bits.u(4);
     let length = x.len() >> partitions;
     if length << partitions != x.len() || length < order {
-        return Err(Error::Malformed("a block cannot be split into its partitions"));
+        return Err(Error::Malformed(
+            "a block cannot be split into its partitions",
+        ));
     }
     let (mut done, mut at) = (order, order);
     for partition in 1..=1usize << partitions {

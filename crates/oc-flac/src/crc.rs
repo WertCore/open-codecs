@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn steps_of_sixteen_bytes_are_steps_of_one() {
-        let data: Vec<u8> = (0..1000u32).map(|i| (i * i >> 3) as u8).collect();
+        let data: Vec<u8> = (0..1000u32).map(|i| ((i * i) >> 3) as u8).collect();
         for len in [0, 1, 15, 16, 17, 31, 32, 33, 999] {
             let slow = data[..len].iter().fold(0u16, |crc, &byte| {
                 (0..8).fold(crc ^ (byte as u16) << 8, |crc, _| {

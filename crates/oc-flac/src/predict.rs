@@ -21,16 +21,23 @@ pub struct Linear {
 }
 
 impl Linear {
-    /// `coef_bits` are the bits of a coefficient, `sample_bits` those of a sample.
-    pub fn new(coefs: &[i32], shift: u32, coef_bits: u32, sample_bits: u32) -> Linear {
+    /// `coef_bits` are the bits of a coefficient, up to 15, `sample_bits` those of a
+    /// sample. The sum of products is shifted right by `shift`, -16 to 15.
+    pub fn new(coefs: &[i32], shift: i32, coef_bits: u32, sample_bits: u32) -> Linear {
         let order = coefs.len();
+        // To shift the sum to the left, as in some files from before 2007 (B.4), is
+        // to shift every coefficient.
+        let left = shift.min(0).unsigned_abs();
         let mut all = [0; MAX_ORDER + 3];
-        all[..order].copy_from_slice(coefs);
+        for (to, &coef) in all.iter_mut().zip(coefs) {
+            *to = coef << left;
+        }
         // A.3 of the RFC.
+        let coef_bits = coef_bits + left;
         let sum_bits = coef_bits + sample_bits + order.next_power_of_two().trailing_zeros();
         Linear {
             order,
-            shift,
+            shift: shift.max(0) as u32,
             coefs: all,
             narrow: sum_bits <= 32,
         }
@@ -68,7 +75,9 @@ impl Linear {
             let sum = past.fold(0i32, |sum, (&s, &c)| sum.wrapping_add(c.wrapping_mul(s)));
             sum >> self.shift
         } else {
-            let sum: i64 = past.map(|(&s, &c)| i64::from(c) * i64::from(s)).sum();
+            let sum = past.fold(0i64, |sum, (&s, &c)| {
+                sum.wrapping_add(i64::from(c) * i64::from(s))
+            });
             (sum >> self.shift) as i32
         };
         predicted.wrapping_add(residual)
@@ -220,7 +229,7 @@ mod kernel {
         #[inline(always)]
         unsafe fn add_wide(mut sums: [i64; 4], c: *const i32, x: i32) -> [i64; 4] {
             for (i, sum) in sums.iter_mut().enumerate() {
-                *sum += i64::from(*c.add(i)) * i64::from(x);
+                *sum = sum.wrapping_add(i64::from(*c.add(i)) * i64::from(x));
             }
             sums
         }
@@ -403,7 +412,7 @@ mod tests {
             let order = run % MAX_ORDER + 1;
             let bits = 4 + rng.bits(20) as u32 % 29;
             let coef_bits = 1 + rng.bits(20) as u32 % 15;
-            let shift = rng.bits(20) as u32 % 16;
+            let shift = rng.bits(20) % 16;
             let coefs: Vec<i32> = (0..order).map(|_| rng.bits(coef_bits)).collect();
             let size = 1 + rng.bits(20) as u32 % bits;
             let len = order + (rng.bits(20) & 63) as usize;
@@ -419,10 +428,28 @@ mod tests {
                 let middle = order + (len - order) / 3;
                 p.restore(&mut got, order, middle, simd);
                 p.restore(&mut got, middle, len, simd);
-                assert_eq!(got, want, "order {order} bits {bits} {coef_bits} simd {simd}");
+                assert_eq!(
+                    got, want,
+                    "order {order} bits {bits} {coef_bits} simd {simd}"
+                );
             }
+            // By the book, with a shift to either side.
             let mut wide: Vec<i64> = start.iter().map(|&x| x.into()).collect();
-            p.restore_wide(&start, &mut wide);
+            for i in order..len {
+                let past = wide[..i].iter().rev().zip(&coefs);
+                let sum: i128 = past.map(|(&s, &c)| i128::from(s) * i128::from(c)).sum();
+                let sum = if shift < 0 {
+                    sum << -shift
+                } else {
+                    sum >> shift
+                };
+                wide[i] = (sum as i64).wrapping_add(wide[i]);
+            }
+            if wide.iter().all(|&x| x >> 32 == x >> 63) {
+                let mut got: Vec<i64> = start.iter().map(|&x| x.into()).collect();
+                p.restore_wide(&start, &mut got);
+                assert_eq!(got, wide);
+            }
             if wide.iter().all(|&x| x >> (bits - 1) == x >> 63) {
                 assert!(wide.iter().zip(&want).all(|(&a, &b)| a == i64::from(b)));
             }

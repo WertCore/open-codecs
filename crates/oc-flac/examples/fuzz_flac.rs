@@ -31,7 +31,9 @@ fn crc16(data: &[u8]) -> u16 {
 
 fn crc8(data: &[u8]) -> u8 {
     data.iter().fold(0, |crc, &byte| {
-        (0..8).fold(crc ^ byte, |crc, _| crc << 1 ^ if crc & 0x80 != 0 { 7 } else { 0 })
+        (0..8).fold(crc ^ byte, |crc, _| {
+            crc << 1 ^ if crc & 0x80 != 0 { 7 } else { 0 }
+        })
     })
 }
 
@@ -114,12 +116,11 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
         return outcome;
     };
     let (mut fast, mut slow) = (Vec::new(), Vec::new());
-    let info = reader.info().copied();
-    let mut decoder = if threads == 1 {
-        Decoder::new(info)
-    } else {
-        Decoder::scalar(info)
+    let new = |info| match threads {
+        1 => Decoder::new(info),
+        _ => Decoder::scalar(info),
     };
+    let mut decoder = new(reader.info().copied());
     let mut frames = Vec::new();
     loop {
         let at = reader.offset() as usize;
@@ -127,7 +128,9 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
         match reader.next(&mut fast).expect("no reading fails") {
             Some(Item::Frame(frame)) => {
                 slow.clear();
-                decoder.decode(&file[at..], &mut slow).expect("the reader could");
+                decoder
+                    .decode(&file[at..], &mut slow)
+                    .expect("the reader could");
                 assert!(fast == slow);
                 let halves = fast.iter().flat_map(|&s| [s as u16, (s >> 16) as u16]);
                 outcome.pictures.push(hash(frame.sample, halves));
@@ -135,6 +138,10 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
             }
             Some(Item::Damage { error, lost, .. }) => {
                 outcome.errors.push(format!("{error}, {lost} lost"));
+            }
+            Some(Item::Stream) => {
+                decoder = new(reader.info().copied());
+                frames.clear();
             }
             None => break,
         }
@@ -151,7 +158,7 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
     // Seeks end, and where they end a frame is.
     let last = frames.last().map_or(0, |frame| frame.sample);
     let mut targets = vec![0, 1, last / 3, last / 2, last, last + 70_000, u64::MAX];
-    targets.extend(info.and_then(|info| info.total));
+    targets.extend(reader.info().and_then(|info| info.total));
     if threads > 1 {
         targets.reverse();
     }

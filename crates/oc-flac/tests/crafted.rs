@@ -30,7 +30,11 @@ fn decode(info: Option<StreamInfo>, frame: &[u8]) -> Result<(Vec<i32>, usize), E
 fn samples(rng: &mut Rng, kind: u32, bits: u32, count: usize) -> Vec<i32> {
     let most = (1i64 << (bits - 1)) - 1;
     let (mut level, mut slope) = (rng.signed(bits), 0);
-    let wasted = if rng.below(3) == 0 { rng.below(bits) } else { 0 };
+    let wasted = if rng.below(3) == 0 {
+        rng.below(bits)
+    } else {
+        0
+    };
     let small = 1 + rng.below(bits);
     let sample = |_| {
         let x = match kind {
@@ -63,7 +67,11 @@ fn coding(rng: &mut Rng) -> Coding {
             Coding::Linear {
                 coefs: (0..order).map(|_| rng.signed(precision)).collect(),
                 precision,
-                shift: rng.below(16),
+                // Before 2007 there were negative ones.
+                shift: match rng.below(4) {
+                    0 => -1 - rng.below(3 + 29 * (precision < 3) as u32).min(15) as i32,
+                    _ => rng.below(16) as i32,
+                },
             }
         }
     }
@@ -76,7 +84,11 @@ fn samples_come_back() {
     let mut wide = 0;
     for run in 0..runs {
         let bits = 4 + run % 29;
-        let channels = if run % 2 == 0 { 2 } else { 1 + rng.below(8) as usize };
+        let channels = if run % 2 == 0 {
+            2
+        } else {
+            1 + rng.below(8) as usize
+        };
         let block = match rng.below(8) {
             0 => 1 + rng.below(16),
             1 => [192, 576, 1152, 256, 512, 4096][rng.below(6) as usize],
@@ -91,12 +103,16 @@ fn samples_come_back() {
                 pair[1] = (-1 - i64::from(pair[0])).clamp(-most - 1, most) as i32;
             });
         }
-        let rates = [8000, 11025, 44100, 48000, 250_000, 352_800, 384_000, 655_351, 1];
+        let rates = [
+            8000, 11025, 44100, 48000, 250_000, 352_800, 384_000, 655_351, 1,
+        ];
         let frame = Frame {
             variable: rng.below(2) == 0,
             number: rng.next() >> (33 + rng.below(31)),
             sample_rate: rates[rng.below(9) as usize],
-            stereo: (channels == 2).then(|| 8 + rng.below(3)).filter(|_| run % 8 != 0),
+            stereo: (channels == 2)
+                .then(|| 8 + rng.below(3))
+                .filter(|_| run % 8 != 0),
             explicit: rng.below(4) == 0,
             codings: (0..channels).map(|_| coding(&mut rng)).collect(),
             rice: Rice {
@@ -117,7 +133,11 @@ fn samples_come_back() {
         assert!(got == input, "{frame:?}");
         // Every start of a frame asks for more.
         let cut = rng.below(length as u32) as usize;
-        assert_eq!(decode(info, &bytes[..cut]), Err(Error::EndsEarly), "{cut} {frame:?}");
+        assert_eq!(
+            decode(info, &bytes[..cut]),
+            Err(Error::EndsEarly),
+            "{cut} {frame:?}"
+        );
         // No single bit can change unseen.
         let bit = rng.below(8 * length as u32) as usize;
         bytes[bit / 8] ^= 0x80 >> (bit % 8);
@@ -144,6 +164,15 @@ fn headers_say_what_they_should() {
     assert!(out.len() == 3 * 65535 && out.iter().all(|&s| s == 5));
 }
 
+/// A block size that STREAMINFO cannot have.
+#[test]
+fn a_block_of_65536_samples() {
+    let mut rng = Rng(3);
+    let input: Vec<i32> = (0..65536).map(|_| rng.signed(5) as i32).collect();
+    let frame = Frame::new(16, 1).write(&input);
+    assert!(decode(None, &frame).unwrap().0 == input);
+}
+
 /// The name of the error that a frame gives.
 fn error(info: Option<StreamInfo>, frame: &[u8]) -> String {
     decode(info, frame).unwrap_err().to_string()
@@ -161,7 +190,9 @@ fn what_is_forbidden_has_a_name() {
         header.pop();
         change(&mut header);
         let sum = (0..header.len()).fold(0u8, |crc, i| {
-            (0..8).fold(crc ^ header[i], |c, _| c << 1 ^ if c & 0x80 != 0 { 7 } else { 0 })
+            (0..8).fold(crc ^ header[i], |c, _| {
+                c << 1 ^ if c & 0x80 != 0 { 7 } else { 0 }
+            })
         });
         header.push(sum);
         header
@@ -178,13 +209,6 @@ fn what_is_forbidden_has_a_name() {
         (header(|h| h[2] &= 0xf0), "needs a STREAMINFO"),
         (header(|h| h[4] = 0xff), "no coded number"),
         (header(|h| h[4] = 0x80), "no coded number"),
-        (
-            header(|h| {
-                h[2] = 0x79;
-                h.splice(5.., [0xff, 0xff]);
-            }),
-            "a block size of 65536",
-        ),
         (subframe(&[0x80]), "does not start with a zero"),
         (subframe(&[0x04, 0, 0]), "reserved subframe type"),
         (subframe(&[0x1a, 0, 0]), "reserved subframe type"),
@@ -192,12 +216,20 @@ fn what_is_forbidden_has_a_name() {
         (subframe(&[0x01, 0, 1, 0]), "wastes all bits"),
         (subframe(&[0x10, 0x80]), "reserved residual coding"),
         (subframe(&[0x10, 0x14, 0]), "cannot be split"),
-        (subframe(&[0x40, 0, 0, 0xf0, 0]), "forbidden coefficient precision"),
-        (subframe(&[0x40, 0, 0, 0x18, 0]), "negative predictor shift"),
+        (
+            subframe(&[0x40, 0, 0, 0xf0, 0]),
+            "forbidden coefficient precision",
+        ),
         // A prefix of 32 zeros with a parameter of 28.
-        (subframe(&[0x10, 0x43, 0x80, 0, 0, 0, 0x10, 0, 0, 0, 0]), "more than 32 bits"),
+        (
+            subframe(&[0x10, 0x43, 0x80, 0, 0, 0, 0x10, 0, 0, 0, 0]),
+            "more than 32 bits",
+        ),
         // One more than 32767.
-        (subframe(&[0x12, 0x7f, 0xff, 0x00, 0x0f, 0xff, 0xe0]), "more bits"),
+        (
+            subframe(&[0x12, 0x7f, 0xff, 0x00, 0x0f, 0xff, 0xe0]),
+            "more bits",
+        ),
     ] {
         let got = error(None, &bytes);
         assert!(got.contains(name), "{got}, not {name}: {bytes:x?}");
@@ -226,7 +258,10 @@ fn private_data_of_containers() {
     let file = [b"fLaC", &blocks[..]].concat();
     for private in [&blocks[..], &dfla, &file] {
         let info = Config::parse(private).unwrap().info;
-        assert_eq!((info.sample_rate, info.channels, info.bit_depth), (48000, 2, 24));
+        assert_eq!(
+            (info.sample_rate, info.channels, info.bit_depth),
+            (48000, 2, 24)
+        );
         assert_eq!((info.total, info.md5), (Some(99), Some([1; 16])));
     }
     for private in [&b""[..], b"fLaC", &file[..40], &dfla[..11]] {

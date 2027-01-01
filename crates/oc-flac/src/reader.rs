@@ -36,6 +36,9 @@ pub enum Item {
         /// after, or 0 if the numbers in them cannot be trusted.
         lost: u64,
     },
+    /// Another FLAC file goes on here, and [`Reader::info`] and the others are
+    /// about that now.
+    Stream,
 }
 
 /// STREAMINFO has 24 bits for the size of a frame.
@@ -46,6 +49,8 @@ const CHUNK: usize = 64 << 10;
 /// A part of the file.
 struct Window<R> {
     source: R,
+    /// Nothing is read from here on.
+    end: u64,
     data: Vec<u8>,
     /// Where `data` starts, and the source is behind it. Nothing if that is not
     /// so.
@@ -68,7 +73,9 @@ impl<R: Read + Seek> Window<R> {
             self.data.truncate(self.data.len() - skip);
             self.offset = Some(offset);
             skip = 0;
-            let more = (size - self.data.len()).max(CHUNK);
+            let left = self.end.saturating_sub(offset + self.data.len() as u64);
+            let more = (size - self.data.len()).max(CHUNK) as u64;
+            let more = more.min(left) as usize;
             self.data.reserve(more);
             let source = &mut self.source;
             source.take(more as u64).read_to_end(&mut self.data)?;
@@ -106,46 +113,55 @@ pub struct Reader<R> {
     size: usize,
     /// Work on what looked like frames and was not.
     wasted: u64,
+    /// Whether to stay in this stream.
+    seeking: bool,
     scratch: Vec<i32>,
 }
 
 impl<R: Read + Seek> Reader<R> {
+    fn new(source: R, start: u64, end: u64, info: Option<StreamInfo>) -> Reader<R> {
+        Reader {
+            window: Window {
+                source,
+                end,
+                data: Vec::new(),
+                offset: None,
+            },
+            length: end,
+            decoder: Decoder::new(info),
+            blocks: Vec::new(),
+            channel_mask: None,
+            metadata_error: None,
+            start,
+            at: start,
+            expected: None,
+            block_size: None,
+            sample_numbers: info.is_some_and(|info| info.min_block != info.max_block),
+            last: None,
+            size: 4096,
+            wasted: 0,
+            seeking: false,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Reads frames in a row that start at `start` and end before `end`, as in a WAVE
+    /// file.
+    pub fn of_frames(source: R, start: u64, end: u64, info: Option<StreamInfo>) -> Reader<R> {
+        Reader {
+            expected: Some(0),
+            ..Reader::new(source, start.min(end), end, info)
+        }
+    }
+
     /// Opens a FLAC file, with ID3v2 tags before it or not, or a stream that starts
     /// within 64 KiB of its start with a frame. `None` if it is neither.
     pub fn open(mut source: R) -> io::Result<Option<Reader<R>>> {
         let length = source.seek(SeekFrom::End(0))?;
-        let mut reader = Reader {
-            window: Window {
-                source,
-                data: Vec::new(),
-                offset: None,
-            },
-            length,
-            decoder: Decoder::new(None),
-            blocks: Vec::new(),
-            channel_mask: None,
-            metadata_error: None,
-            start: 0,
-            at: 0,
-            expected: None,
-            block_size: None,
-            sample_numbers: false,
-            last: None,
-            size: 4096,
-            wasted: 0,
-            scratch: Vec::new(),
-        };
-        let mut offset = 0;
-        // Some files have two.
-        for _ in 0..4 {
-            let Some(size) = id3v2(reader.window.at(offset, 10)?) else {
-                break;
-            };
-            offset += size;
-        }
-        if reader.window.at(offset, 4)?.starts_with(b"fLaC") {
-            reader.metadata(offset + 4)?;
-            reader.expected = Some(0);
+        let mut reader = Reader::new(source, 0, length, None);
+        let (offset, blocks) = reader.signature(0)?;
+        if let Some(blocks) = blocks {
+            reader.metadata(blocks)?;
         } else {
             match reader.find(offset, offset.saturating_add(CHUNK as u64))? {
                 Some((at, _)) => reader.start = at,
@@ -156,8 +172,26 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Some(reader))
     }
 
+    /// Where the ID3v2 tags end that start at `offset`, and where the metadata blocks
+    /// start if the signature follows.
+    fn signature(&mut self, mut offset: u64) -> io::Result<(u64, Option<u64>)> {
+        // Some files have two.
+        for _ in 0..4 {
+            let Some(size) = id3v2(self.window.at(offset, 10)?) else {
+                break;
+            };
+            offset += size;
+        }
+        let found = self.window.at(offset, 4)?.starts_with(b"fLaC");
+        Ok((offset, found.then_some(offset + 4)))
+    }
+
     /// Reads the metadata from `offset` on, and sets where the frames start.
     fn metadata(&mut self, mut offset: u64) -> io::Result<()> {
+        self.blocks.clear();
+        (self.channel_mask, self.metadata_error) = (None, None);
+        (self.block_size, self.last, self.expected) = (None, None, Some(0));
+        self.sample_numbers = false;
         let mut info = None;
         // Where the frames are looked for if they are not where they should be.
         let mut trusted = offset;
@@ -280,6 +314,7 @@ impl<R: Read + Seek> Reader<R> {
     /// integers of the bit depth in its header. `None` is the end of the sound;
     /// tags behind it are not looked at.
     pub fn next(&mut self, out: &mut Vec<i32>) -> io::Result<Option<Item>> {
+        let start = out.len();
         let (header, size) = match self.decode(self.at, out)? {
             Ok(decoded) => decoded,
             Err(error) => return self.resync(error),
@@ -296,6 +331,20 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         let sample = self.position(&header);
+        if let (Some((last, _)), Some(expected)) = (self.last, self.expected) {
+            let by_sample = header.variable || self.sample_numbers;
+            let next = if by_sample { expected } else { last + 1 };
+            let in_stream = self.total().map_or(true, |total| sample < total);
+            if header.number > next && sample > expected && in_stream {
+                out.truncate(start);
+                self.go_to(self.at, Some(sample));
+                return Ok(Some(Item::Damage {
+                    offset: self.at,
+                    error: Error::Malformed("frames are missing"),
+                    lost: sample - expected,
+                }));
+            }
+        }
         self.expected = Some(sample + u64::from(header.block_size));
         self.last = Some((header.number, header.block_size));
         self.at += size as u64;
@@ -387,6 +436,26 @@ impl<R: Read + Seek> Reader<R> {
         Ok(None)
     }
 
+    /// Where another file starts in `from..to`: the signature and the header of
+    /// STREAMINFO.
+    fn find_signature(&mut self, mut from: u64, to: u64) -> io::Result<Option<u64>> {
+        while from < to {
+            let data = self.window.at(from, CHUNK)?;
+            let is_start = |part: &[u8]| {
+                part.starts_with(b"fLaC") && part[4] & 0x7f == 0 && part[5..] == [0, 0, 34]
+            };
+            if let Some(at) = data.windows(8).position(is_start) {
+                let at = from + at as u64;
+                return Ok(Some(at).filter(|&at| at < to));
+            }
+            if data.len() < CHUNK {
+                break;
+            }
+            from += data.len() as u64 - 7;
+        }
+        Ok(None)
+    }
+
     /// Whether so much looked like frames and was not that it was made to. Of bytes
     /// at random, one in eight million does.
     fn gave_up(&self) -> bool {
@@ -396,6 +465,23 @@ impl<R: Read + Seek> Reader<R> {
     /// Goes on with the next frame after `self.at`, where `error` was found.
     fn resync(&mut self, error: Error) -> io::Result<Option<Item>> {
         let offset = self.at;
+        if let (_, Some(blocks)) = self.signature(offset)? {
+            let lost = self.missing();
+            if lost > 0 {
+                self.expected = self.total();
+                return Ok(Some(Item::Damage {
+                    offset,
+                    error: Error::EndsEarly,
+                    lost,
+                }));
+            }
+            if self.seeking {
+                return Ok(None);
+            }
+            self.metadata(blocks)?;
+            self.at = self.start;
+            return Ok(Some(Item::Stream));
+        }
         let rest = self.window.at(offset, 128)?;
         let is_tag = [&b"TAG"[..], b"APETAGEX", b"ID3", b"LYRICSBEGIN"]
             .iter()
@@ -405,6 +491,16 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(None);
         }
         let found = self.find(offset + 1, self.length)?;
+        let until = found.map_or(self.length, |(at, _)| at);
+        if let Some(at) = self.find_signature(offset + 1, until)? {
+            let lost = self.missing();
+            self.go_to(at, self.total().or(self.expected));
+            return Ok(Some(Item::Damage {
+                offset,
+                error,
+                lost,
+            }));
+        }
         let lost = match &found {
             Some((_, header)) => {
                 let (sample, total) = (self.position(header), self.total());
@@ -448,10 +544,24 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Goes to the frame with this sample, or if that is missing to the next. Returns
-    /// the first sample of the frame, or `None` if there is none so late. Needs the
-    /// numbers in the frames to go up; in any case it ends.
+    /// the first sample of the frame, or `None` if there is none so late in the
+    /// stream. That takes few reads, or if the frame is missing or the numbers do not
+    /// go up, all frames from the start.
     pub fn seek(&mut self, sample: u64) -> io::Result<Option<u64>> {
         self.wasted = 0;
+        self.seeking = true;
+        let mut found = self.search(sample);
+        // A frame too late may mean that the numbers led astray.
+        let astray = matches!(found, Ok(found) if found.map_or(true, |start| start > sample));
+        if astray && self.total().map_or(true, |total| sample < total) {
+            self.go_to(self.start, None);
+            found = self.walk(sample);
+        }
+        self.seeking = false;
+        found
+    }
+
+    fn search(&mut self, sample: u64) -> io::Result<Option<u64>> {
         if self.last.is_none() || self.block_size.is_none() {
             // The first two frames show how they are numbered.
             self.go_to(self.start, None);
@@ -483,6 +593,11 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         self.go_to(low, Some(low_sample));
+        self.walk(sample)
+    }
+
+    /// Passes over frames up to the one with this sample.
+    fn walk(&mut self, sample: u64) -> io::Result<Option<u64>> {
         loop {
             let (at, expected) = (self.at, self.expected);
             match self.scan()? {
@@ -492,7 +607,7 @@ impl<R: Read + Seek> Reader<R> {
                         return Ok(Some(frame.sample));
                     }
                 }
-                Some(Item::Damage { .. }) => {}
+                Some(_) => {}
                 None => return Ok(None),
             }
         }
@@ -563,7 +678,9 @@ fn id3v2(data: &[u8]) -> Option<u64> {
     if !header.starts_with(b"ID3") {
         return None;
     }
-    let size = header[6..].iter().fold(0, |size, &byte| size << 7 | u64::from(byte & 0x7f));
+    let size = header[6..]
+        .iter()
+        .fold(0, |size, &byte| size << 7 | u64::from(byte & 0x7f));
     let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
     Some(10 + size + footer)
 }
