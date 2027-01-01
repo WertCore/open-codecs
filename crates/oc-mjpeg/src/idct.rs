@@ -63,39 +63,96 @@ const IRRATIONAL: [i32; 64] = {
     masks
 };
 
+/// All bits for each coefficient outside of the lower half of the frequencies,
+/// in one direction or the other.
+const HIGH: [i32; 64] = {
+    let mut masks = [0; 64];
+    let mut i = 0;
+    while i != 64 {
+        if i / 8 >= 4 || i % 8 >= 4 {
+            masks[i] = -1;
+        }
+        i += 1;
+    }
+    masks
+};
+
 /// `beta = 2 cos(pi/16)` as a double-double: the nearest double, and what
 /// it misses of the value (from 1.96157056080646089825236447226847807...).
 const BETA: Pair = Pair(1.9615705608064609, -1.7476355277315217e-18);
 
+/// What makes samples of the dequantized coefficients of a data unit.
+pub(crate) trait Transform {
+    /// The samples in raster order.
+    fn unit(&mut self, coef: &[i32; 64]) -> [u8; 64];
+    /// The one sample that a data unit has if `dc` is its only coefficient, or
+    /// nothing if that need not be one.
+    fn flat(&mut self, dc: i32) -> Option<u8>;
+}
+
+/// The transform of this module.
+pub(crate) struct Exact;
+
+impl Transform for Exact {
+    #[inline]
+    fn unit(&mut self, coef: &[i32; 64]) -> [u8; 64] {
+        inverse(coef)
+    }
+
+    #[inline]
+    fn flat(&mut self, dc: i32) -> Option<u8> {
+        Some(flat::<128>(dc.into()) as u8)
+    }
+}
+
+/// A transform that a caller brings.
+pub(crate) struct Substitute<F>(pub F);
+
+impl<F: FnMut(&[i32; 64], &mut [u8; 64])> Transform for Substitute<F> {
+    fn unit(&mut self, coef: &[i32; 64]) -> [u8; 64] {
+        let mut samples = [0; 64];
+        self.0(coef, &mut samples);
+        samples
+    }
+
+    fn flat(&mut self, _: i32) -> Option<u8> {
+        None
+    }
+}
+
 /// Reconstructs one data unit: `coef` holds the dequantized coefficients
-/// by natural index (`vertical * 8 + horizontal`), `out` the samples in
+/// by natural index (`vertical * 8 + horizontal`), and the samples come in
 /// raster order.
-pub(crate) fn inverse(coef: &[i32; 64], out: &mut [u8; 64]) {
-    inverse_around::<128>(coef, |at, sample| out[at] = sample as u8);
+pub(crate) fn inverse(coef: &[i32; 64]) -> [u8; 64] {
+    inverse_around::<128>(coef).map(|sample| sample as u8)
 }
 
 /// [`inverse`] for samples of twelve bits.
-pub(crate) fn inverse_12(coef: &[i32; 64], out: &mut [u16; 64]) {
-    inverse_around::<2048>(coef, |at, sample| out[at] = sample);
+pub(crate) fn inverse_12(coef: &[i32; 64]) -> [u16; 64] {
+    inverse_around::<2048>(coef)
 }
 
 /// The transform with a level shift of `LEVEL`, half of the range.
 #[inline(always)]
-fn inverse_around<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize, u16)) {
-    if coef.iter().zip(&IRRATIONAL).fold(0, |bits, (value, mask)| bits | value & mask) == 0 {
-        inverse_rational::<LEVEL>(coef, put);
-        return;
+fn inverse_around<const LEVEL: i32>(coef: &[i32; 64]) -> [u16; 64] {
+    let (mut irrational, mut high) = (0, 0);
+    for ((value, a), b) in coef.iter().zip(&IRRATIONAL).zip(&HIGH) {
+        irrational |= value & a;
+        high |= value & b;
     }
-    let mut samples = [0u16; 64];
-    if simd::inverse::<LEVEL>(coef, &mut samples) {
-        samples.iter().enumerate().for_each(|(at, &sample)| put(at, sample));
-        return;
+    if irrational == 0 {
+        return inverse_rational::<LEVEL>(coef);
     }
-    double_precision::<LEVEL>(coef, &mut put);
+    let mut samples = [0; 64];
+    if !simd::inverse::<LEVEL>(coef, high == 0, &mut samples) {
+        samples = double_precision::<LEVEL>(coef);
+    }
+    samples
 }
 
 /// The sum in double precision, and exactly where that leaves a doubt.
-fn double_precision<const LEVEL: i32>(coef: &[i32; 64], put: &mut impl FnMut(usize, u16)) {
+fn double_precision<const LEVEL: i32>(coef: &[i32; 64]) -> [u16; 64] {
+    let mut out = [0; 64];
     let largest = coef.iter().fold(0u32, |largest, &value| {
         largest.max(value.unsigned_abs())
     }) as f64;
@@ -121,14 +178,14 @@ fn double_precision<const LEVEL: i32>(coef: &[i32; 64], put: &mut impl FnMut(usi
         }
         let samples = inverse_1d(column);
         for (y, &value) in samples.iter().enumerate() {
-            let sample = if near_tie(value, bound) {
+            out[y * 8 + x] = if near_tie(value, bound) {
                 exact::<LEVEL>(coef, x, y, value)
             } else {
                 sample::<LEVEL>(value)
             };
-            put(y * 8 + x, sample);
         }
     }
+    out
 }
 
 /// The one-dimensional sum of A.3.3 with its factor 1/2.
@@ -163,6 +220,35 @@ where
         (p - m1 - o3) * 0.5,
         (q - m2 - o2) * 0.5,
         (q + m2 - o1) * 0.5,
+        (p + m1 - o0) * 0.5,
+    ]
+}
+
+/// [`inverse_1d`] where the upper four frequencies are zero. It rounds as that
+/// does, as adding zero is exact.
+#[inline(always)]
+fn inverse_1d_low<T>(input: [T; 4]) -> [T; 8]
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<f64, Output = T>,
+{
+    let p = input[0] * FRAC_1_SQRT_2;
+    let m1 = input[2] * COS_PI_8;
+    let m2 = input[2] * SIN_PI_8;
+    let g = input[3] * FRAC_1_SQRT_2;
+    let a = input[1] + g;
+    let b = input[1] - g;
+    let o0 = a * COS_PI_16 + g * SIN_PI_16;
+    let o3 = a * SIN_PI_16 - g * COS_PI_16;
+    let o1 = b * COS_3PI_16 + g * SIN_3PI_16;
+    let o2 = b * SIN_3PI_16 - g * COS_3PI_16;
+    [
+        (p + m1 + o0) * 0.5,
+        (p + m2 + o1) * 0.5,
+        (p - m2 + o2) * 0.5,
+        (p - m1 + o3) * 0.5,
+        (p - m1 - o3) * 0.5,
+        (p - m2 - o2) * 0.5,
+        (p + m2 - o1) * 0.5,
         (p + m1 - o0) * 0.5,
     ]
 }
@@ -430,26 +516,23 @@ fn sign4(n: usize) -> i32 {
 /// on `x` and `y` only through the signs of `cos((2x+1) pi/4)` and
 /// `cos((2y+1) pi/4)`, so the block has four values at most, and one when
 /// only the DC coefficient is coded, which is most of a picture's blocks.
-fn inverse_rational<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize, u16)) {
-    let [dc, horizontal, vertical, corner] = [0, 4, 32, 36].map(|at| i64::from(coef[at]));
-    let eighth = |sx: i64, sy: i64| {
-        let sum = dc + sx * horizontal + sy * vertical + sx * sy * corner;
-        (((sum + 4) >> 3) + i64::from(LEVEL)).clamp(0, i64::from(2 * LEVEL - 1)) as u16
-    };
+fn inverse_rational<const LEVEL: i32>(coef: &[i32; 64]) -> [u16; 64] {
+    let [dc, horizontal, vertical, corner] = RATIONAL.map(|at| i64::from(coef[at]));
     if horizontal == 0 && vertical == 0 && corner == 0 {
-        let sample = eighth(1, 1);
-        (0..64).for_each(|at| put(at, sample));
-        return;
+        return [flat::<LEVEL>(dc); 64];
     }
+    let sample = |sx: i64, sy: i64| flat::<LEVEL>(dc + sx * horizontal + sy * vertical + sx * sy * corner);
     // Indexed by the sign of the cosine, as 0 for positive and 1 for
     // negative: cos((2n+1) pi/4) is positive for n = 0, 3, 4 and 7.
-    let corners = [[eighth(1, 1), eighth(1, -1)], [eighth(-1, 1), eighth(-1, -1)]];
+    let corners = [[sample(1, 1), sample(1, -1)], [sample(-1, 1), sample(-1, -1)]];
     const NEGATIVE: [usize; 8] = [0, 1, 1, 0, 0, 1, 1, 0];
-    for y in 0..8 {
-        for x in 0..8 {
-            put(y * 8 + x, corners[NEGATIVE[x]][NEGATIVE[y]]);
-        }
-    }
+    std::array::from_fn(|at| corners[NEGATIVE[at % 8]][NEGATIVE[at / 8]])
+}
+
+/// The sample for a sum of so many eighths.
+#[inline]
+fn flat<const LEVEL: i32>(eighths: i64) -> u16 {
+    (((eighths + 4) >> 3) + i64::from(LEVEL)).clamp(0, i64::from(2 * LEVEL - 1)) as u16
 }
 
 #[cfg(test)]
@@ -514,9 +597,7 @@ mod tests {
     }
 
     fn ours(coef: &[i64; 64]) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        inverse(&narrow(coef), &mut out);
-        out
+        inverse(&narrow(coef))
     }
 
     /// Every sample decided exactly, from the written sum's value.
@@ -656,8 +737,7 @@ mod tests {
             for &index in &RATIONAL {
                 coef[index] = next() as i32 - 1000;
             }
-            let mut got = [0u8; 64];
-            inverse(&coef, &mut got);
+            let got = inverse(&coef);
             let want: Vec<u8> = (0..64)
                 .map(|index| {
                     // The written sum: each of the four contributes its

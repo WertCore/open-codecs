@@ -15,7 +15,7 @@
 use crate::bitstream::Segment;
 use crate::error::{Error, Result};
 use crate::huffman::{self, Numbered};
-use crate::idct;
+use crate::idct::{self, Transform};
 use crate::marker::{FrameHeader, Process, ScanComponent, ScanHeader};
 
 /// The samples of one component: the part that is the picture, in a store
@@ -138,22 +138,23 @@ impl Plane {
         self.wide.fill(1 << (self.bits - 1));
     }
 
-    /// Puts the samples of a data unit to its column and row.
+    /// Puts the samples of a data unit to its column and row. It has nothing but
+    /// a DC coefficient if it is `flat`.
     pub(crate) fn reconstruct(
         &mut self,
-        x: usize,
-        y: usize,
+        at: (usize, usize),
         coef: &[i32; 64],
-        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+        flat: bool,
+        transform: &mut impl Transform,
     ) {
         if self.bits == 8 {
-            let mut samples = [0u8; 64];
-            transform(coef, &mut samples);
-            blit(&mut self.data, self.stride, (x, y), &samples);
+            let samples = match transform.flat(coef[0]) {
+                Some(sample) if flat => [sample; 64],
+                _ => transform.unit(coef),
+            };
+            blit(&mut self.data, self.stride, at, &samples);
         } else {
-            let mut samples = [0u16; 64];
-            idct::inverse_12(coef, &mut samples);
-            blit(&mut self.wide, self.stride, (x, y), &samples);
+            blit(&mut self.wide, self.stride, at, &idct::inverse_12(coef));
         }
     }
 
@@ -177,6 +178,7 @@ impl Plane {
     }
 }
 
+#[inline(always)]
 fn blit<T: Copy>(data: &mut [T], stride: usize, (x, y): (usize, usize), samples: &[T; 64]) {
     for (row, samples) in samples.chunks_exact(8).enumerate() {
         let at = (y * 8 + row) * stride + x * 8;
@@ -472,6 +474,7 @@ impl ScanPart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::idct::Substitute;
 
     #[test]
     fn extend_makes_small_values_negative_by_one_more() {
@@ -577,7 +580,7 @@ mod tests {
         let layout = layout_of(10, 8, &[(1, 1)]);
         let mut plane = layout.planes().remove(0);
         let samples: [u8; 64] = std::array::from_fn(|i| (i % 8 + 10 * (i / 8)) as u8);
-        plane.reconstruct(1, 0, &[0; 64], &mut |_, out| *out = samples);
+        plane.reconstruct((1, 0), &[0; 64], false, &mut Substitute(|_: &[i32; 64], out: &mut [u8; 64]| *out = samples));
         assert_eq!(&plane.row(0)[..10], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(plane.row(1)[9], 11);
         assert_eq!(plane.row(7)[9], 71);

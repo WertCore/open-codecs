@@ -7,10 +7,11 @@
 //! 283 of a 525-line signal). QuickTime does the same for Motion JPEG A.
 
 use crate::error::{Error, Result};
+use crate::idct::Exact;
 use crate::marker::{Avi1, Field};
 use crate::scan::Plane;
 use crate::split::split_frames;
-use crate::{probe, reconstruct, Decoder, Info, Picture};
+use crate::{probe, Decoder, Info, Picture};
 
 /// What the container says of the pictures in a track.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,13 +31,13 @@ impl Decoder {
         let mut first: Option<Image> = None;
         for data in images(sample) {
             let Some(image) = &first else {
-                first = self.image(data, &mut reconstruct)?;
+                first = self.image(data, &mut Exact)?;
                 continue;
             };
             if !image.shape.is_field(container, true) {
                 break;
             }
-            let second = self.image(data, &mut reconstruct);
+            let second = self.image(data, &mut Exact);
             return match second {
                 Ok(Some(second)) if image.shape.fits(&second.shape, container) => {
                     weave(image, &second, container).map(Some)

@@ -45,6 +45,7 @@ mod zigzag;
 
 use lossless::{Lossless, Samples};
 use marker::{code, Reader, ScanHeader};
+use idct::{Exact, Substitute, Transform};
 use progressive::Coefficients;
 
 pub use error::{Error, Result};
@@ -195,7 +196,7 @@ impl Decoder {
     /// image marker are skipped, as streams captured from devices have
     /// padding there.
     pub fn decode(&mut self, data: &[u8]) -> Result<Picture> {
-        self.decode_with(data, reconstruct)
+        self.decode_by(data, &mut Exact)
     }
 
     /// Decodes the frame that [`Decoder::decode`] does, reconstructing every
@@ -209,9 +210,13 @@ impl Decoder {
     pub fn decode_with(
         &mut self,
         data: &[u8],
-        mut transform: impl FnMut(&[i32; 64], &mut [u8; 64]),
+        transform: impl FnMut(&[i32; 64], &mut [u8; 64]),
     ) -> Result<Picture> {
-        self.image(data, &mut transform)?
+        self.decode_by(data, &mut Substitute(transform))
+    }
+
+    fn decode_by(&mut self, data: &[u8], transform: &mut impl Transform) -> Result<Picture> {
+        self.image(data, transform)?
             .map(|image| image.picture)
             .ok_or(Error::Malformed("data ends before a frame header"))
     }
@@ -220,7 +225,7 @@ impl Decoder {
     fn image(
         &mut self,
         data: &[u8],
-        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+        transform: &mut impl Transform,
     ) -> Result<Option<sample::Image>> {
         let Some(frame) = self.run(data, true, transform)? else {
             return Ok(None);
@@ -260,7 +265,7 @@ impl Decoder {
     /// decoder's state.
     pub fn prepare(&mut self, data: &[u8]) -> Result<Option<Decoder>> {
         let before = self.without_scan();
-        if self.run(data, false, &mut reconstruct)?.is_none() {
+        if self.run(data, false, &mut Exact)?.is_none() {
             return Ok(None);
         }
         Ok(Some(before))
@@ -282,7 +287,7 @@ impl Decoder {
         &mut self,
         data: &[u8],
         decode: bool,
-        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+        transform: &mut impl Transform,
     ) -> Result<Option<Frame>> {
         let mut reader = Reader::new(data, split::find_soi(data)? + 2);
         let mut frame: Option<Frame> = None;
@@ -333,7 +338,8 @@ impl Decoder {
                         let (stride, blocks) = coefficients.take(index);
                         for (n, block) in blocks.iter().enumerate() {
                             let coef = progressive::dequantize(block, quant);
-                            plane.reconstruct(n % stride, n / stride, &coef, transform);
+                            let flat = block[1..].iter().all(|&value| value == 0);
+                            plane.reconstruct((n % stride, n / stride), &coef, flat, transform);
                         }
                     }
                     None => plane.clear(),
@@ -349,7 +355,7 @@ impl Decoder {
         &mut self,
         reader: &mut Reader<'a>,
         decode: bool,
-        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+        transform: &mut impl Transform,
         frame: &mut Option<Frame>,
         applications: &mut Vec<(u8, &'a [u8])>,
     ) -> Result<bool> {
@@ -450,7 +456,7 @@ impl Decoder {
         reader: &mut Reader,
         frame: &mut Frame,
         scan: &ScanHeader,
-        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+        transform: &mut impl Transform,
     ) -> Result<()> {
         // Places in a scan are counted in bits.
         if reader.data.len() - reader.pos > usize::MAX / 8 {
@@ -625,7 +631,7 @@ pub fn decode(data: &[u8]) -> Result<Picture> {
 /// the clamp. `coef` holds the dequantized coefficients by natural index
 /// (`vertical * 8 + horizontal`), `out` takes the samples in raster order.
 pub fn reconstruct(coef: &[i32; 64], out: &mut [u8; 64]) {
-    idct::inverse(coef, out)
+    *out = idct::inverse(coef);
 }
 
 /// [`Info`] for the frame that begins at the first start of image marker in
@@ -634,7 +640,7 @@ pub fn reconstruct(coef: &[i32; 64], out: &mut [u8; 64]) {
 pub fn probe(data: &[u8]) -> Result<Info> {
     let mut decoder = Decoder::new();
     let header = decoder
-        .run(data, false, &mut reconstruct)?
+        .run(data, false, &mut Exact)?
         .ok_or(Error::Malformed("data ends before a frame header"))?
         .header;
     Ok(Info::of(&header, decoder.restart_interval))

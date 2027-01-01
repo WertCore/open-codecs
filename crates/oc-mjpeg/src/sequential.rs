@@ -6,6 +6,7 @@ use crate::arithmetic;
 use crate::bitstream::{BitReader, Segment};
 use crate::error::{Error, Result};
 use crate::huffman::Table;
+use crate::idct::Transform;
 use crate::marker::{FrameHeader, ScanHeader};
 use crate::scan::{extend, Coder, Layout, Plane, ScanPart, Tables};
 use crate::zigzag::ZIGZAG;
@@ -19,8 +20,9 @@ const CATEGORIES_12: (u32, u32) = (15, 14);
 /// natural index.
 trait Blocks {
     fn start(&mut self, from: usize, to: usize);
-    /// The next one, of component `n` of the scan.
-    fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<()>;
+    /// The next one, of component `n` of the scan. `coef` comes as zeros. True
+    /// if only the first of them was set.
+    fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<bool>;
 }
 
 /// F.2.2.
@@ -43,11 +45,10 @@ impl Blocks for Huffman<'_> {
     }
 
     #[inline]
-    fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<()> {
+    fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<bool> {
         let (dc, ac) = self.tables[n];
         // In variables of its own, as it is used at every step.
         let mut reader = self.reader;
-        coef.fill(0);
         let category = dc.decode(&mut reader)?.0 as u32;
         if category > self.categories.0 {
             return Err(Error::Malformed(if self.categories == CATEGORIES_8 {
@@ -62,6 +63,7 @@ impl Blocks for Huffman<'_> {
         }
         coef[0] = self.predictors[n] * quant[0] as i32;
 
+        let mut flat = true;
         let mut k = 1usize;
         while k < 64 {
             let (run_size, bits) = ac.decode_with_bits(&mut reader)?;
@@ -88,6 +90,7 @@ impl Blocks for Huffman<'_> {
             }
             let index = ZIGZAG[k] as usize;
             coef[index] = extend(bits, size) * quant[index] as i32;
+            flat = false;
             k += 1;
         }
         self.reader = reader;
@@ -98,7 +101,7 @@ impl Blocks for Huffman<'_> {
                 "entropy-coded segment before a restart marker"
             }));
         }
-        Ok(())
+        Ok(flat)
     }
 }
 
@@ -123,13 +126,14 @@ impl Blocks for Arithmetic<'_> {
         self.done = 0;
     }
 
-    fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<()> {
+    fn next(&mut self, n: usize, quant: &[u16; 64], coef: &mut [i32; 64]) -> Result<bool> {
         let (dc, ac) = self.numbers[n];
-        coef.fill(0);
         let value = self.statistics.dc(&mut self.decoder, dc, self.tables.dc_bounds[dc], &mut self.last[n])?;
         coef[0] = value * i32::from(quant[0]);
         let (bins, kx) = (&mut self.statistics.ac[ac], self.tables.ac_bounds[ac]);
+        let mut flat = true;
         arithmetic::coefficients(&mut self.decoder, bins, (1, 63), kx, |k, value| {
+            flat = false;
             let index = ZIGZAG[k] as usize;
             coef[index] = value * i32::from(quant[index]);
         })?;
@@ -137,7 +141,7 @@ impl Blocks for Arithmetic<'_> {
         if !self.decoder.is_plausible(63 * self.done) {
             return Err(Error::Truncated("entropy-coded segment"));
         }
-        Ok(())
+        Ok(flat)
     }
 }
 
@@ -146,20 +150,26 @@ struct Sequential<'a, B, T> {
     parts: Vec<(ScanPart, &'a [u16; 64])>,
     planes: &'a mut [Plane],
     blocks: B,
+    /// Zeros, but for the first one, before each data unit.
     coef: [i32; 64],
     transform: &'a mut T,
 }
 
-impl<B: Blocks, T: FnMut(&[i32; 64], &mut [u8; 64])> Coder for Sequential<'_, B, T> {
+impl<B: Blocks, T: Transform> Coder for Sequential<'_, B, T> {
     fn start(&mut self, from: usize, to: usize) {
         self.blocks.start(from, to);
+        // An error can have left some.
+        self.coef.fill(0);
     }
 
     fn decode(&mut self, mcu_x: usize, mcu_y: usize) -> Result<()> {
         for (n, (part, quant)) in self.parts.iter().enumerate() {
             for (x, y) in part.blocks(mcu_x, mcu_y) {
-                self.blocks.next(n, quant, &mut self.coef)?;
-                self.planes[part.index].reconstruct(x, y, &self.coef, self.transform);
+                let flat = self.blocks.next(n, quant, &mut self.coef)?;
+                self.planes[part.index].reconstruct((x, y), &self.coef, flat, self.transform);
+                if !flat {
+                    self.coef.fill(0);
+                }
             }
         }
         Ok(())
@@ -176,7 +186,7 @@ impl<B: Blocks, T: FnMut(&[i32; 64], &mut [u8; 64])> Coder for Sequential<'_, B,
 
 /// Hands the coder of a sequential scan to `run`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn with_coder<'a, T: FnMut(&[i32; 64], &mut [u8; 64])>(
+pub(crate) fn with_coder<'a, T: Transform>(
     scan: &ScanHeader,
     frame: &FrameHeader,
     layout: &Layout,

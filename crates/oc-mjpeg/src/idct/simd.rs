@@ -14,33 +14,34 @@
 
 use std::ops::{Add, Mul, Sub};
 
-use super::inverse_1d;
+use super::{inverse_1d, inverse_1d_low};
 
 /// The samples of a block. False, and nothing of use in `out`, where a sum is
-/// too close to a border.
+/// too close to a border. `low` says that only the first four coefficients of the
+/// first four rows are not zero.
 #[inline]
-pub(super) fn inverse<const LEVEL: i32>(coef: &[i32; 64], out: &mut [u16; 64]) -> bool {
+pub(super) fn inverse<const LEVEL: i32>(coef: &[i32; 64], low: bool, out: &mut [u16; 64]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: every aarch64 processor has NEON.
-        unsafe { kernel::<neon::Lanes, LEVEL>(coef, out) }
+        unsafe { kernel::<neon::Lanes, LEVEL>(coef, low, out) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the processor has AVX2, as just seen.
-            return unsafe { avx2::inverse::<LEVEL>(coef, out) };
+            return unsafe { avx2::inverse::<LEVEL>(coef, low, out) };
         }
-        inverse_plain::<LEVEL>(coef, out)
+        inverse_plain::<LEVEL>(coef, low, out)
     }
 }
 
 /// [`inverse`] without instructions that a processor might lack.
 #[cfg(any(test, not(target_arch = "aarch64")))]
-fn inverse_plain<const LEVEL: i32>(coef: &[i32; 64], out: &mut [u16; 64]) -> bool {
+fn inverse_plain<const LEVEL: i32>(coef: &[i32; 64], low: bool, out: &mut [u16; 64]) -> bool {
     // SAFETY: an array of numbers needs no special instructions.
-    unsafe { kernel::<Plain, LEVEL>(coef, out) }
+    unsafe { kernel::<Plain, LEVEL>(coef, low, out) }
 }
 
 /// Eight numbers.
@@ -64,7 +65,11 @@ trait Vector: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<f64, Output =
 /// # Safety
 /// See [`Vector`].
 #[inline(always)]
-unsafe fn kernel<V: Vector, const LEVEL: i32>(coef: &[i32; 64], out: &mut [u16; 64]) -> bool {
+unsafe fn kernel<V: Vector, const LEVEL: i32>(
+    coef: &[i32; 64],
+    low: bool,
+    out: &mut [u16; 64],
+) -> bool {
     let mut rows = [V::splat(0.0); 8];
     let mut magnitudes = V::splat(0.0);
     for (row, coef) in rows.iter_mut().zip(coef.chunks_exact(8)) {
@@ -72,7 +77,14 @@ unsafe fn kernel<V: Vector, const LEVEL: i32>(coef: &[i32; 64], out: &mut [u16; 
         magnitudes = magnitudes + row.abs();
     }
     let bound = magnitudes.to_array().iter().sum::<f32>() * 4.5e-7 + LEVEL as f32 * 2f32.powi(-23);
-    let sums = inverse_1d(V::transpose(inverse_1d(V::transpose(rows))));
+    let columns = V::transpose(rows);
+    let sums = if low {
+        let [a, b, c, d, ..] = columns;
+        let [a, b, c, d, ..] = V::transpose(inverse_1d_low([a, b, c, d]));
+        inverse_1d_low([a, b, c, d])
+    } else {
+        inverse_1d(V::transpose(inverse_1d(columns)))
+    };
     let (half, one) = (V::splat(0.5), V::splat(1.0));
     let mut nearest = one;
     for (sums, out) in sums.iter().zip(out.chunks_exact_mut(8)) {
@@ -295,8 +307,12 @@ mod avx2 {
     /// # Safety
     /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn inverse<const LEVEL: i32>(coef: &[i32; 64], out: &mut [u16; 64]) -> bool {
-        kernel::<Lanes, LEVEL>(coef, out)
+    pub(super) unsafe fn inverse<const LEVEL: i32>(
+        coef: &[i32; 64],
+        low: bool,
+        out: &mut [u16; 64],
+    ) -> bool {
+        kernel::<Lanes, LEVEL>(coef, low, out)
     }
 
     #[derive(Clone, Copy)]
@@ -401,7 +417,7 @@ mod avx2 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::double_precision;
+    use super::super::{double_precision, HIGH};
     use super::*;
 
     /// Blocks of every density and size of coefficients.
@@ -414,24 +430,33 @@ mod tests {
         (0..40_000usize).map(move |round| {
             let limit = [3, 40, 300, 2000, 30_000, i32::MAX as u64 / 2][round % 6];
             let mut coef = [0; 64];
+            // A third of each size has only low frequencies.
+            let mask = if round / 6 % 3 == 0 { 0o33 } else { 0o77 };
             for _ in 0..1 + round % 37 {
-                coef[random(64) as usize] = random(2 * limit + 1) as i32 - limit as i32;
+                coef[random(64) as usize & mask] = random(2 * limit + 1) as i32 - limit as i32;
             }
             coef
         })
     }
 
-    fn check<const LEVEL: i32>(name: &str, inverse: fn(&[i32; 64], &mut [u16; 64]) -> bool) {
-        let (mut given, mut of) = (0, 0);
+    fn check<const LEVEL: i32>(name: &str, inverse: fn(&[i32; 64], bool, &mut [u16; 64]) -> bool) {
+        let (mut given, mut of, mut lows) = (0, 0, 0);
         for coef in blocks() {
-            let (mut single, mut double) = ([0; 64], [0; 64]);
-            double_precision::<LEVEL>(&coef, &mut |at, sample| double[at] = sample);
-            let close = !inverse(&coef, &mut single);
+            let double = double_precision::<LEVEL>(&coef);
+            let mut single = [0; 64];
+            let close = !inverse(&coef, false, &mut single);
             assert!(close || single == double, "{name}: {coef:?}");
+            if coef.iter().zip(&HIGH).all(|(value, mask)| value & mask == 0) {
+                let mut low = [0; 64];
+                assert_eq!(!inverse(&coef, true, &mut low), close, "{name}: {coef:?}");
+                assert!(close || low == single, "{name}: {coef:?}");
+                lows += 1;
+            }
             if coef.iter().all(|value| value.abs() <= 300) {
                 (given, of) = (given + usize::from(!close), of + 1);
             }
         }
+        assert!(lows > 10_000);
         // It is of use for the blocks that pictures have.
         assert!(given * 5 > of * 4, "{name}: {given} of {of}");
     }
