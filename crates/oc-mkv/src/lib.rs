@@ -1431,6 +1431,30 @@ mod tests {
         assert_eq!(m.samples[4].data, b"DROPME");
         assert!(m.samples[4].discardable);
         assert_eq!(m.samples[4].pts_ns, 80_000_000);
+        assert_eq!(m.samples[0].discard_padding_ns, 0);
+    }
+
+    #[test]
+    fn block_group_discard_padding_is_signed() {
+        let mut data = sample_file();
+        let mut cluster = uint_elem(&[0xE7], 0);
+        // Positive DiscardPadding on the tail block, negative on a front
+        // block: both are read as signed big-endian nanoseconds.
+        let mut block = vec![0x81u8, 0, 0, 0x80];
+        block.extend_from_slice(b"TAILPAD");
+        let mut group = elem(&[0xA1], &block);
+        group.extend_from_slice(&elem(&[0x75, 0xA2], &100_000_000i64.to_be_bytes()));
+        cluster.extend_from_slice(&elem(&[0xA0], &group));
+        let mut block2 = vec![0x81u8, 0, 20, 0x80];
+        block2.extend_from_slice(b"HEADPAD");
+        let mut group2 = elem(&[0xA1], &block2);
+        group2.extend_from_slice(&elem(&[0x75, 0xA2], &(-2_902_494i64).to_be_bytes()));
+        cluster.extend_from_slice(&elem(&[0xA0], &group2));
+        data.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        let m = Movie::open(&data).unwrap();
+        assert_eq!(m.samples.len(), 2);
+        assert_eq!(m.samples[0].discard_padding_ns, 100_000_000);
+        assert_eq!(m.samples[1].discard_padding_ns, -2_902_494);
     }
 
     fn track_entry_elem(number: u64) -> Vec<u8> {

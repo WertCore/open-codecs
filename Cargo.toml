@@ -20,6 +20,7 @@ members = [
     "crates/oc-av1",
     "crates/oc-vp9",
     "crates/oc-vp8",
+    "crates/oc-vorbis",
     "crates/oc-prores",
     "crates/oc-vvc",
     "crates/oc-cli",

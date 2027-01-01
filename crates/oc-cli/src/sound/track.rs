@@ -80,7 +80,7 @@ pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         mp4(source)?
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
         Some(wave(source)?)
-    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) {
+    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) || head.starts_with(b"OggS") {
         None
     } else {
         adts(source, &head, length)?
