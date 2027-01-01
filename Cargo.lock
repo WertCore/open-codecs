@@ -172,6 +172,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-ogg"
+version = "0.1.0"
+
+[[package]]
 name = "oc-prores"
 version = "0.1.0"
 
@@ -186,6 +190,9 @@ version = "0.1.0"
 [[package]]
 name = "oc-vorbis"
 version = "0.1.0"
+dependencies = [
+ "oc-ogg",
+]
 
 [[package]]
 name = "oc-vp8"
