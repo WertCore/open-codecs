@@ -179,21 +179,21 @@ impl Decoder {
         data: &[u8],
         mut transform: impl FnMut(&[i32; 64], &mut [u8; 64]),
     ) -> Result<Picture> {
-        self.picture(data, &mut transform)?
-            .map(|(picture, _)| picture)
+        self.image(data, &mut transform)?
+            .map(|image| image.picture)
             .ok_or(Error::Malformed("data ends before a frame header"))
     }
 
-    /// The picture, and whether the images after it in the file are not part
-    /// of it in any way. `None` when the data holds only tables.
-    fn picture(
+    /// The picture with its shape. `None` when the data holds only tables.
+    fn image(
         &mut self,
         data: &[u8],
         transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
-    ) -> Result<Option<(Picture, bool)>> {
+    ) -> Result<Option<sample::Image>> {
         let Some(Read { header, layout, planes, damage }) = self.run(data, true, transform)? else {
             return Ok(None);
         };
+        let shape = sample::Shape::of(&Info::of(&header, self.restart_interval));
         let picture = Picture {
             width: layout.components[0].width,
             height: layout.components[0].height,
@@ -211,7 +211,7 @@ impl Decoder {
             interlaced: false,
             damage,
         };
-        Ok(Some((picture, header.multi_picture)))
+        Ok(Some(sample::Image { picture, shape }))
     }
 
     /// Reads the frame's markers up to its last scan, keeping the tables and
@@ -455,22 +455,28 @@ pub fn probe(data: &[u8]) -> Result<Info> {
         .run(data, false, &mut reconstruct)?
         .ok_or(Error::Malformed("data ends before a frame header"))?
         .header;
-    Ok(Info {
-        process: header.process,
-        precision: header.precision,
-        width: header.width,
-        height: header.height,
-        sampling: header
-            .components
-            .iter()
-            .map(|component| (component.horizontal, component.vertical))
-            .collect(),
-        restart_interval: decoder.restart_interval as u16,
-        jfif: header.jfif,
-        avi1: header.avi1,
-        adobe_transform: header.adobe_transform,
-        multi_picture: header.multi_picture,
-    })
+    Ok(Info::of(&header, decoder.restart_interval))
+}
+
+impl Info {
+    fn of(header: &FrameHeader, restart_interval: usize) -> Info {
+        Info {
+            process: header.process,
+            precision: header.precision,
+            width: header.width,
+            height: header.height,
+            sampling: header
+                .components
+                .iter()
+                .map(|component| (component.horizontal, component.vertical))
+                .collect(),
+            restart_interval: restart_interval as u16,
+            jfif: header.jfif,
+            avi1: header.avi1,
+            adobe_transform: header.adobe_transform,
+            multi_picture: header.multi_picture,
+        }
+    }
 }
 
 #[cfg(test)]

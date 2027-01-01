@@ -75,16 +75,19 @@ impl Plane {
         (self.data, self.stride)
     }
 
-    /// Two fields as one picture, `top` with the lines 0, 2 and so on. One
-    /// of a picture with an odd number of lines may have a line more.
-    pub(crate) fn weave(top: &Plane, bottom: &Plane, height: usize) -> Plane {
+    /// Two fields as one picture, `top` with the lines 0, 2 and so on. An error
+    /// if they differ in width, or do not have so many lines.
+    pub(crate) fn weave(top: &Plane, bottom: &Plane, height: usize) -> Result<Plane> {
         let width = top.width;
+        if bottom.width != width || top.height < height.div_ceil(2) || bottom.height < height / 2 {
+            return Err(Error::Malformed("fields of different sizes"));
+        }
         let mut data = Vec::with_capacity(width * height);
         for y in 0..height {
             let field = if y % 2 == 0 { top } else { bottom };
-            data.extend_from_slice(field.row((y / 2).min(field.height - 1)));
+            data.extend_from_slice(field.row(y / 2));
         }
-        Plane { width, height, stride: width, data }
+        Ok(Plane { width, height, stride: width, data })
     }
 
     /// Makes all of it grey.
