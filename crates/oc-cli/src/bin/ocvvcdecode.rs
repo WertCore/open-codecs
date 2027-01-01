@@ -18,6 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
 
+use oc_cli::output::check_paths;
 use oc_media::{Codec, Frame};
 
 fn usage() -> ExitCode {
@@ -58,6 +59,9 @@ fn main() -> ExitCode {
         }
     }
 
+    if let (false, Err(error)) = (probe, check_paths(&args[0], &args[1])) {
+        return fail(format!("{}: {error}", args[0]));
+    }
     let data = match fs::read(&args[0]) {
         Ok(data) => data,
         Err(error) => return fail(format!("{}: {error}", args[0])),
@@ -95,6 +99,9 @@ fn main() -> ExitCode {
         }
     }
     frames.truncate(limit);
+    if frames.is_empty() && limit > 0 {
+        return fail("no picture could be decoded");
+    }
 
     let mut out: Vec<u8> = Vec::new();
     for frame in &frames {

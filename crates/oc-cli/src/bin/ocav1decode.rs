@@ -56,6 +56,9 @@ fn main() -> ExitCode {
     // Named directly: the registry would link every other codec too.
     let codec = &oc_codecs::av1::AV1;
     let mut decoder = codec.create();
+    if let Err(error) = oc_cli::output::check_paths(&args[0], &args[1]) {
+        return fail(format!("{}: {error}", args[0]));
+    }
     let mut output = Output::new(Some(args[1].clone()), limit);
 
     macro_rules! feed {
@@ -89,7 +92,7 @@ fn main() -> ExitCode {
         if track.codec_id != "V_AV1" {
             return fail(format!("video track is {}, not V_AV1", track.codec_id));
         }
-        let config = match codec.parse_config(track.codec_private) {
+        let config = match codec.parse_config(&track.codec_private) {
             Ok(config) => config,
             Err(error) => return fail(error),
         };
@@ -103,6 +106,10 @@ fn main() -> ExitCode {
                 std::process::exit(1);
             }
         };
+        let mut frames = match movie.frame_decoder(tix) {
+            Ok(frames) => frames,
+            Err(error) => return fail(format!("{}: {error}", args[0])),
+        };
         for (idx, sample) in movie
             .samples
             .iter()
@@ -112,7 +119,11 @@ fn main() -> ExitCode {
             if output.full() {
                 break;
             }
-            let units = match codec.split(sample.data, config.length_size) {
+            let frame = match frames.decode(sample.stored) {
+                Ok(frame) => frame,
+                Err(error) => return fail(format!("sample {idx}: {error}")),
+            };
+            let units = match codec.split(&frame, config.length_size) {
                 Some(units) => units,
                 None => return fail(format!("sample {idx}: unrecognized AV1 framing")),
             };
@@ -271,8 +282,7 @@ fn main() -> ExitCode {
             Err(error) => return fail(error),
         }
     }
-    // Also if there was no frame.
-    if let Err(error) = output.open() {
+    if let Err(error) = output.finish() {
         return fail(error);
     }
 

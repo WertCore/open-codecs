@@ -8,6 +8,7 @@ description = "Streaming ISO BMFF (MP4) demuxer with HEVC sample entry support"
 
 [dependencies]
 oc-bitstream = { path = "../oc-bitstream" }
+oc-inflate = { path = "../oc-inflate" }
 
 [lib]
 name = "oc_mp4"

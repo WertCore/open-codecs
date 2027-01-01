@@ -280,6 +280,9 @@ impl QuantHdr {
             } else {
                 q + segment.quant_idx[seg_id]
             };
+            // The adjusted index is an index like that of the frame, which the
+            // deltas start from (sections 9.6 and 14.1).
+            q = clamp_q(q) as i32;
         }
         DequantFactors {
             y1_dc: dc_q(q + self.y1_dc_delta),
@@ -349,10 +352,13 @@ pub fn parse_compressed_header(
     let key = frame_type == FrameType::Key;
 
     if key {
-        // color_space + clamping_type (reserved; must be zero).
-        if dec.read_literal(2) != 0 {
-            return Err(Error::Unsupported("reserved colour_space/clamping bits"));
+        // Section 9.2.
+        if dec.read_bit() != 0 {
+            return Err(Error::Unsupported("reserved colour space 1"));
         }
+        // The second bit says that no sample needs clamping. Clamping them
+        // then changes nothing.
+        dec.read_bit();
         state.segment = SegmentHdr::new();
         state.loopfilter = LoopFilterHdr::new();
     }
@@ -396,11 +402,11 @@ pub fn parse_compressed_header(
         lf.sharpness = dec.read_literal(3) as i32;
         lf.delta_enabled = dec.read_bit() == 1;
         if lf.delta_enabled && dec.read_bit() == 1 {
-            for i in 0..4 {
-                lf.ref_delta[i] = dec.read_maybe_int(6);
-            }
-            for i in 0..4 {
-                lf.mode_delta[i] = dec.read_maybe_int(6);
+            // One that is not updated stays as it is (section 9.4).
+            for delta in lf.ref_delta.iter_mut().chain(&mut lf.mode_delta) {
+                if dec.read_bit() == 1 {
+                    *delta = dec.read_int(6);
+                }
             }
         }
     }
