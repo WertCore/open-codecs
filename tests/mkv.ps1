@@ -6,6 +6,10 @@
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
+if (-not (Test-Path $ff)) {
+    $fallback = [System.IO.Path]::GetFullPath((Join-Path $root '..\..\.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'))
+    if (Test-Path $fallback) { $ff = $fallback }
+}
 $mk = Join-Path $root 'tests\clips\_mkv'
 New-Item -ItemType Directory -Force -Path $mk | Out-Null
 $pass = 0; $fail = 0
