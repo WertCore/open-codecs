@@ -158,6 +158,10 @@ name = "oc-ts"
 version = "0.1.0"
 
 [[package]]
+name = "oc-vorbis"
+version = "0.1.0"
+
+[[package]]
 name = "oc-vp8"
 version = "0.1.0"
 
