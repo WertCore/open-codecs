@@ -38,7 +38,7 @@ pub fn find_sound(source: &mut (impl Read + Seek)) -> Result<Option<Sound>> {
     };
     let mut at = 0;
     while let Some((id, body, size)) = walk.chunk(at, length)? {
-        let form = walk.four(body, length)?;
+        let form = walk.bytes(body, length)?;
         let is_first = at == 0;
         if id != CHUNK_RIFF || form != Some(if is_first { FORM_AVI } else { FORM_AVIX }) {
             break;
@@ -64,27 +64,25 @@ struct Walk<'a, R> {
 impl<R: Read + Seek> Walk<'_, R> {
     /// Name, place and size of the chunk at `at`, if it starts before `end`.
     fn chunk(&mut self, at: u64, end: u64) -> Result<Option<([u8; 4], u64, u64)>> {
-        let Some(id) = self.four(at, end)? else {
+        let Some(head) = self.bytes::<8>(at, end)? else {
+            self.cut |= at + 4 <= end;
             return Ok(None);
         };
-        let Some(size) = self.four(at + 4, end)? else {
-            self.cut = true;
-            return Ok(None);
-        };
-        let size = u64::from(u32::from_le_bytes(size));
+        let [id @ .., a, b, c, d] = head;
+        let size = u64::from(u32::from_le_bytes([a, b, c, d]));
         self.cut |= at + 8 + size > self.length;
         Ok(Some((id, at + 8, size)))
     }
 
-    fn four(&mut self, at: u64, end: u64) -> Result<Option<[u8; 4]>> {
-        if at + 4 > end {
+    fn bytes<const N: usize>(&mut self, at: u64, end: u64) -> Result<Option<[u8; N]>> {
+        if at + N as u64 > end {
             return Ok(None);
         }
-        let mut four = [0; 4];
+        let mut bytes = [0; N];
         let read = self.source.seek(SeekFrom::Start(at));
-        read.and_then(|_| self.source.read_exact(&mut four))
+        read.and_then(|_| self.source.read_exact(&mut bytes))
             .map_err(|error| Error::Io(error.to_string()))?;
-        Ok(Some(four))
+        Ok(Some(bytes))
     }
 
     fn list(&mut self, mut at: u64, end: u64, depth: usize) -> Result<()> {
@@ -92,7 +90,7 @@ impl<R: Read + Seek> Walk<'_, R> {
             let stop = (body + size).min(end);
             at = body + size + (size & 1);
             if id == CHUNK_LIST && depth < MAX_LIST_DEPTH {
-                match self.four(body, stop)? {
+                match self.bytes(body, stop)? {
                     Some(FORM_HDRL) if !self.has_headers => {
                         self.has_headers = true;
                         if size > stop - body {

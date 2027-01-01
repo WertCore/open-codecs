@@ -116,6 +116,76 @@ fn matroska_of(codec_id: &str, packets: &[&[u8]]) -> Vec<u8> {
     )
 }
 
+/// A PES packet of a private stream, without a time.
+fn pes(payload: &[u8]) -> Vec<u8> {
+    let length = (payload.len() + 3) as u16;
+    let [high, low] = length.to_be_bytes();
+    [&[0, 0, 1, 0xBD, high, low, 0x80, 0, 0], payload].concat()
+}
+
+/// A transport stream without tables, whose PES packets start anywhere in a unit.
+fn transport(stream: &[u8]) -> Vec<u8> {
+    let (mut file, mut counter) = (Vec::new(), 0);
+    for payload in stream.chunks(1000) {
+        for (n, part) in pes(payload).chunks(184).enumerate() {
+            let start = if n == 0 { 0x41 } else { 0x01 };
+            let stuffing = 184 - part.len();
+            let adaptation = if stuffing > 0 { 0x30 } else { 0x10 };
+            file.extend([0x47, start, 0, adaptation | counter]);
+            if stuffing > 0 {
+                file.push(stuffing as u8 - 1);
+                file.extend([0].iter().take(stuffing - 1));
+                file.extend(vec![0xff; stuffing.saturating_sub(2)]);
+            }
+            file.extend(part);
+            counter = (counter + 1) & 15;
+        }
+    }
+    file
+}
+
+/// As on a DVD: each pack has one packet, of which the first byte is the stream.
+fn program(stream: &[u8]) -> Vec<u8> {
+    let mut file = Vec::new();
+    for payload in stream.chunks(1000) {
+        file.extend([0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 1, 1, 0xF8]);
+        file.extend(pes(&[&[0x80, 1, 0, 1], payload].concat()));
+    }
+    file.extend([0, 0, 1, 0xB9]);
+    file
+}
+
+fn avi(stream: &[u8]) -> Vec<u8> {
+    let chunk = |id: &[u8], data: &[u8]| {
+        let size = (data.len() as u32).to_le_bytes();
+        [id, &size[..], data, &[0][..data.len() % 2]].concat()
+    };
+    let mut header = [0; 56];
+    header[..4].copy_from_slice(b"auds");
+    // One byte is a sample, as many as there are in a second.
+    header[20..24].copy_from_slice(&1u32.to_le_bytes());
+    header[24..28].copy_from_slice(&56000u32.to_le_bytes());
+    header[44..48].copy_from_slice(&1u32.to_le_bytes());
+    let mut format = [0; 18];
+    format[..2].copy_from_slice(&0x2000u16.to_le_bytes());
+    format[2] = 6;
+    format[4..8].copy_from_slice(&48000u32.to_le_bytes());
+    format[12] = 1;
+    let strl = [
+        &b"strl"[..],
+        &chunk(b"strh", &header),
+        &chunk(b"strf", &format),
+    ]
+    .concat();
+    let mut main = [0; 56];
+    main[24] = 1;
+    let hdrl = [&b"hdrl"[..], &chunk(b"avih", &main), &chunk(b"LIST", &strl)].concat();
+    let parts = stream.chunks(777).flat_map(|part| chunk(b"00wb", part));
+    let movi: Vec<u8> = b"movi".iter().copied().chain(parts).collect();
+    let riff = [&b"AVI "[..], &chunk(b"LIST", &hdrl), &chunk(b"LIST", &movi)].concat();
+    chunk(b"RIFF", &riff)
+}
+
 #[test]
 fn the_same_sound_comes_out_of_every_file() {
     for (stream, id, channels) in [
@@ -142,8 +212,11 @@ fn the_same_sound_comes_out_of_every_file() {
             ("WAVE", wave(stream)),
             ("WAVE", spdif(stream)),
             ("Matroska", matroska(id, stream)),
+            ("MPEG-TS", transport(stream)),
+            ("an MPEG program stream", program(stream)),
+            ("AVI", avi(stream)),
         ] {
-            let found = decode("other", &file).unwrap();
+            let found = decode("other", &file).unwrap_or_else(|e| panic!("{container} {id}: {e}"));
             assert_eq!(found.container, container);
             assert!(found.played.is_whole(), "{container}");
             assert!(found.samples == want.samples, "{container}");

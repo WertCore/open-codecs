@@ -126,13 +126,13 @@ pub fn open_with(
         Some(wave(source)?)
     } else if head.starts_with(b"RIFF") {
         avi(source, options)?
-    } else if oc_ts::is_ts(head) {
-        transport(source, options)?
     } else if is_program_stream(head) {
         match program(source, head)? {
             Some((form, packets)) => Some(Track::of_units(packets, form, PROGRAM, options)?),
             None => None,
         }
+    } else if oc_ts::is_ts(head) {
+        transport(source, options)?
     } else if head.starts_with(b"OggS") {
         None
     } else if let Some(row) = find_ac3(&mut source, &start, length, LEAD).map_err(failed)? {
@@ -718,17 +718,16 @@ pub fn probe_dts(mut source: Box<dyn Source>) -> Result<Option<DtsFile>, String>
 fn transport(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, String> {
     let tracks = oc_ts::find_tracks(&mut source).map_err(|error| error.to_string())?;
     let Some(track) = tracks.iter().find(|track| track.is_audio()) else {
-        source.rewind().map_err(|error| error.to_string())?;
         return Ok(None);
     };
-    let codec = track.codec;
-    if !matches!(codec, oc_ts::Codec::Dts | oc_ts::Codec::Ac3 | oc_ts::Codec::Eac3) {
-        return Ok(None);
-    }
+    let form = match track.codec {
+        oc_ts::Codec::Dts => Form::Dts,
+        oc_ts::Codec::Ac3 | oc_ts::Codec::Eac3 => Form::Ac3,
+        _ => return Ok(None),
+    };
     let stream = oc_ts::ElementaryStream::new(source, track.pid);
     let stream = stream.map_err(|error| error.to_string())?;
     let damage = stream.damage();
-    let form = if codec == oc_ts::Codec::Dts { Form::Dts } else { Form::Ac3 };
     // Nobody knows its length.
     let packets = Packets::of_units(Box::new(stream), form, 0, u64::MAX);
     let mut packets = packets.map_err(|error| error.to_string())?;
@@ -739,14 +738,13 @@ fn transport(mut source: Box<dyn Source>, options: Options) -> Result<Option<Tra
 /// The first sound of an AVI file, if it is AC-3 or DTS.
 fn avi(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, String> {
     // Anything wrong is for the reader of the other formats to say.
-    let found = oc_avi::find_sound(&mut source).ok().flatten();
-    let Some((form, sound)) = found.and_then(|sound| match sound.format_tag {
-        0x2000 => Some((Form::Ac3, sound)),
-        0x2001 => Some((Form::Dts, sound)),
-        _ => None,
-    }) else {
-        source.rewind().map_err(|error| error.to_string())?;
+    let Some(sound) = oc_avi::find_sound(&mut source).ok().flatten() else {
         return Ok(None);
+    };
+    let form = match sound.format_tag {
+        0x2000 => Form::Ac3,
+        0x2001 => Form::Dts,
+        _ => return Ok(None),
     };
     let packets = joined(source, form, &sound.places, sound.cut)?;
     Track::of_units(packets, form, "AVI", options).map(Some)

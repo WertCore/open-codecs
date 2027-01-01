@@ -3,8 +3,8 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use oc_dts::stream::{find_unit, Found};
 use oc_ac3::stream as ac3;
+use oc_dts::stream::{find_unit, Found};
 
 pub use oc_mkv::Source;
 

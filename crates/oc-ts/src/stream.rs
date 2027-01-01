@@ -128,8 +128,7 @@ fn classify(tracks: &mut [Track], data: &[u8], framing: &Framing) {
 /// at equal distances, give or take a word as at 44.1 kHz, with the same rate behind.
 fn classify_unaligned(data: &[u8]) -> Option<Codec> {
     const LONGEST: usize = 4096;
-    // Of the sync words in a frame, more than this look like one by chance only in a
-    // stream made for it.
+    // By chance few of them are in a frame. A stream made for it could have any number.
     const TRIES: usize = 16;
     let is_sync = |at: usize| data.get(at..at + 2) == Some(&[0x0B, 0x77]);
     let syncs: Vec<usize> = (0..data.len()).filter(|&at| is_sync(at)).collect();
@@ -215,8 +214,8 @@ fn tracks(data: &[u8], framing: &Framing) -> Vec<Track> {
     movie.tracks
 }
 
-/// The tracks of a transport stream, or none if there are no tables in its first
-/// 16 MB. Nothing else of the file is read.
+/// The tracks that the tables in the first 16 MB of a transport stream announce, or if
+/// there are none its private streams. Nothing else of the file is read.
 pub fn find_tracks(source: &mut (impl Read + Seek)) -> io::Result<Vec<Track>> {
     let (mut data, mut wanted) = (Vec::new(), 1 << 20);
     source.rewind()?;

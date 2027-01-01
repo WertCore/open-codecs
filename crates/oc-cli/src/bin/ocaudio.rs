@@ -1,7 +1,7 @@
 //! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw, MP4,
 //! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), Apple Lossless (MP4,
-//! QuickTime, Matroska or CAF), DTS (raw, `.dtshd`, WAVE, MP4, Matroska, AVI or
-//! MPEG-TS), AC-3 or E-AC-3 (raw, WAVE, MP4, QuickTime, Matroska, AVI or MPEG-TS),
+//! QuickTime, Matroska or CAF), DTS (raw, `.dtshd`, WAVE, MP4, Matroska, AVI,
+//! MPEG-TS or MPEG program stream), AC-3 or E-AC-3 (the same and QuickTime),
 //! PCM AVI or CAF, or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default, except that
@@ -19,8 +19,9 @@
 //! asks for. `--drc off` leaves it as it was, and `--drc heavy` makes it small.
 //! `--dialnorm` makes speech as loud in all streams. `--downmix stereo` or `matrix`
 //! (for a surround decoder) makes two channels, and `auto` the one of them that the
-//! stream prefers. `--programme` is for streams with several. `--no-dither` puts nothing where the encoder asks for noise, and
-//! `--ignore-crc` decodes frames whose check sums are wrong.
+//! stream prefers. `--programme` is for streams with several. `--no-dither` puts
+//! nothing where the encoder asks for noise, and `--ignore-crc` decodes frames whose
+//! check sums are wrong.
 
 use std::env;
 use std::fs;
