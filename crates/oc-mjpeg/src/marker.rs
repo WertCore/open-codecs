@@ -46,7 +46,7 @@ pub enum Process {
     ExtendedSequential,
     /// Progressive DCT (SOF2 and SOF10).
     Progressive,
-    /// Lossless (SOF3 and SOF11).
+    /// Lossless (SOF3).
     Lossless,
 }
 
@@ -57,10 +57,9 @@ impl Process {
             (Process::Baseline, _) => "SOF0",
             (Process::ExtendedSequential, false) => "SOF1",
             (Process::Progressive, false) => "SOF2",
-            (Process::Lossless, false) => "SOF3",
+            (Process::Lossless, _) => "SOF3",
             (Process::ExtendedSequential, true) => "SOF9",
             (Process::Progressive, true) => "SOF10",
-            (Process::Lossless, true) => "SOF11",
         }
     }
 }
@@ -337,7 +336,10 @@ pub(crate) fn read_frame_header(marker: u8, segment: &[u8]) -> Result<FrameHeade
         code::SOF0 => Process::Baseline,
         code::SOF1 => Process::ExtendedSequential,
         code::SOF2 => Process::Progressive,
-        code::SOF3 => Process::Lossless,
+        code::SOF3 if !arithmetic => Process::Lossless,
+        code::SOF3 if arithmetic => {
+            return Err(Error::Unsupported("lossless JPEG with arithmetic coding (SOF11)"))
+        }
         0xC5..=0xC7 => return Err(Error::Unsupported("hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)")),
         _ => return Err(Error::Malformed("frame header without a SOF marker")),
     };
@@ -636,12 +638,15 @@ mod tests {
             (0xC3, Process::Lossless, false, "SOF3"),
             (0xC9, Process::ExtendedSequential, true, "SOF9"),
             (0xCA, Process::Progressive, true, "SOF10"),
-            (0xCB, Process::Lossless, true, "SOF11"),
         ] {
             let header = read_frame_header(marker, &segment).unwrap();
             assert_eq!((header.process, header.arithmetic), (process, arithmetic));
             assert_eq!(process.marker(arithmetic), name);
         }
+        assert_eq!(
+            read_frame_header(0xCB, &segment),
+            Err(Error::Unsupported("lossless JPEG with arithmetic coding (SOF11)"))
+        );
         for marker in [0xC5, 0xC6, 0xC7, 0xCD, 0xCE, 0xCF] {
             assert_eq!(
                 read_frame_header(marker, &segment),

@@ -526,7 +526,6 @@ impl Decoder {
                 let mut coder = Lossless::new(
                     scan,
                     header.precision,
-                    header.arithmetic,
                     layout,
                     tables,
                     segment,
