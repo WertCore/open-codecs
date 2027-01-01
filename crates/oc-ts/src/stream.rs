@@ -92,7 +92,10 @@ fn classify(tracks: &mut [Track], data: &[u8], framing: &Framing) {
     struct Start(Assembler, Option<Codec>);
     let mut starts: Vec<Option<Box<Start>>> = Vec::new();
     starts.resize_with(PIDS, || None);
-    for track in tracks.iter().filter(|track| track.codec == Codec::PrivateData) {
+    for track in tracks
+        .iter()
+        .filter(|track| track.codec == Codec::PrivateData)
+    {
         starts[usize::from(track.pid)] = Some(Box::default());
     }
     for packet in framing.packets(data) {
@@ -137,13 +140,22 @@ fn classify_unaligned(data: &[u8]) -> Option<Codec> {
         if version >> 3 > 16 {
             continue;
         }
-        let near = syncs[n + 1..].iter().take_while(|&&at| at <= first + LONGEST);
+        let near = syncs[n + 1..]
+            .iter()
+            .take_while(|&&at| at <= first + LONGEST);
         for &second in near.take(TRIES) {
             let length = second - first;
             let is_next = |third| is_sync(third) && data.get(third + 5) == Some(version);
             let third = second + length;
-            if length >= 64 && is_next(second) && [third - 2, third, third + 2].map(is_next).contains(&true) {
-                return Some(if version >> 3 > 10 { Codec::Eac3 } else { Codec::Ac3 });
+            if length >= 64
+                && is_next(second)
+                && [third - 2, third, third + 2].map(is_next).contains(&true)
+            {
+                return Some(if version >> 3 > 10 {
+                    Codec::Eac3
+                } else {
+                    Codec::Ac3
+                });
             }
         }
     }
@@ -496,9 +508,15 @@ mod stream_tests {
         let tracks = find_tracks(&mut Cursor::new(&file)).unwrap();
         assert_eq!((tracks.len(), tracks[0].codec), (1, Codec::Ac3));
         assert_eq!(read(&file), (want.clone(), false));
-        let blu_ray: Vec<u8> = file.chunks(188).flat_map(|p| [&[1; 4], p].concat()).collect();
+        let blu_ray: Vec<u8> = file
+            .chunks(188)
+            .flat_map(|p| [&[1; 4], p].concat())
+            .collect();
         assert_eq!(read(&blu_ray), (want.clone(), false));
-        let parity: Vec<u8> = file.chunks(188).flat_map(|p| [p, &[2; 16]].concat()).collect();
+        let parity: Vec<u8> = file
+            .chunks(188)
+            .flat_map(|p| [p, &[2; 16]].concat())
+            .collect();
         assert_eq!(read(&parity), (want, false));
     }
 
@@ -508,7 +526,9 @@ mod stream_tests {
         let frame = [&[0x0b, 0x77, 1, 2, 3, 0x40][..], &[5; 94]].concat();
         for (version, codec) in [(8, Codec::Ac3), (16, Codec::Eac3)] {
             let mut stream = frame.repeat(4);
-            stream.chunks_mut(100).for_each(|frame| frame[5] = version << 3);
+            stream
+                .chunks_mut(100)
+                .for_each(|frame| frame[5] = version << 3);
             let pes = pes_packet(0xbd, &stream[30..], None);
             let mut file = Vec::new();
             for (n, chunk) in pes.chunks(184).enumerate() {
@@ -516,10 +536,16 @@ mod stream_tests {
                 file.extend(packet(PID + 1, n == 0, n as u8, &[9; 184]));
             }
             let tracks = find_tracks(&mut Cursor::new(&file)).unwrap();
-            assert_eq!((tracks.len(), tracks[0].pid, tracks[0].codec), (1, PID, codec));
+            assert_eq!(
+                (tracks.len(), tracks[0].pid, tracks[0].codec),
+                (1, PID, codec)
+            );
             assert!(tracks[0].is_audio());
         }
-        assert_eq!(classify_unaligned(&[0x0b, 0x77, 0, 0, 0, 0x90].repeat(3000)), None);
+        assert_eq!(
+            classify_unaligned(&[0x0b, 0x77, 0, 0, 0, 0x90].repeat(3000)),
+            None
+        );
         assert_eq!(classify_unaligned(&frame[..]), None);
     }
 
@@ -530,7 +556,12 @@ mod stream_tests {
         for n in 0..1100u16 {
             let programmes: Vec<_> = (0..30).map(|k| (1 + 20 * n + k, 0x1000)).collect();
             file.extend(psi_packet(0, n as u8 & 15, &pat_section(&programmes)));
-            file.extend(packet(0x1100 + n, true, 0, &pes_packet(0xbd, &[0x80; 50], None)));
+            file.extend(packet(
+                0x1100 + n,
+                true,
+                0,
+                &pes_packet(0xbd, &[0x80; 50], None),
+            ));
         }
         let framing = Framing::of(&file).unwrap();
         let tracks = tracks(&file, &framing);

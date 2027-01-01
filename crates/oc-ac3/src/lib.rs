@@ -191,9 +191,7 @@ impl Description {
             }
         }
         let places = layout::of_unit(&headers)?;
-        let header = headers
-            .first()
-            .ok_or(NO_FRAME)?;
+        let header = headers.first().ok_or(NO_FRAME)?;
         let bits = 8 * bytes as u64 * u64::from(header.sample_rate);
         Ok(Description {
             speakers: places.iter().map(|place| place.0).collect(),
@@ -361,7 +359,9 @@ impl Decoder {
         }
         let before = sound.as_ref().map_or(0, |sound| sound.samples);
         if before + blocks * BLOCK > MAX_SAMPLES {
-            return Err(Error::Unsupported("more than a second of sound in a packet"));
+            return Err(Error::Unsupported(
+                "more than a second of sound in a packet",
+            ));
         }
         self.update_route(count)?;
         let route = self.route.as_ref().unwrap();

@@ -811,7 +811,9 @@ fn fill_with_noise(
     let pointers = state.pointers[bins.clone()].chunks(LANES);
     for ((coefs, exps), pointers) in coefs[bins].chunks_mut(LANES).zip(exps).zip(pointers) {
         let random = noise.next(DITHER * gain);
-        for (((coef, &exp), &pointer), random) in coefs.iter_mut().zip(exps).zip(pointers).zip(random) {
+        for (((coef, &exp), &pointer), random) in
+            coefs.iter_mut().zip(exps).zip(pointers).zip(random)
+        {
             let value = random * SCALE[usize::from(exp & 31)];
             *coef = if pointer == 0 { value } else { *coef };
         }

@@ -168,14 +168,18 @@ impl Ac3 {
         }
         if unit.others > 0 {
             let count = unit.others;
-            notes.push(format!("{count} other programme(s) in the stream, see --programme"));
+            notes.push(format!(
+                "{count} other programme(s) in the stream, see --programme"
+            ));
         }
         if unit.header.mode == 0 && unit.header.kind == Kind::Independent {
             notes.push("left and right are two programmes (1+1)".into());
         }
         if self.mixed > 0 {
             let count = self.mixed;
-            notes.push(format!("{count} access unit(s) have other channels and were mixed"));
+            notes.push(format!(
+                "{count} access unit(s) have other channels and were mixed"
+            ));
         }
         notes
     }

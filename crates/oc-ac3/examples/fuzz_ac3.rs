@@ -31,7 +31,12 @@ fn decode(data: &[u8], _threads: usize) -> Outcome {
         programme: 0,
         normalize_dialogue: how & 4 != 0,
         compression: [Compression::Off, Compression::Line, Compression::Heavy][how / 8 % 3],
-        downmix: [Downmix::Off, Downmix::Auto, Downmix::Stereo, Downmix::Matrix][how / 32 % 4],
+        downmix: [
+            Downmix::Off,
+            Downmix::Auto,
+            Downmix::Stereo,
+            Downmix::Matrix,
+        ][how / 32 % 4],
     });
     let mut outcome = Outcome::default();
     let mut samples = Vec::new();

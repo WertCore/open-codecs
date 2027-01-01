@@ -53,7 +53,9 @@ fn write(name: &str, mut track: Track) -> Result<Written, String> {
         container: track.container,
         speakers: ac3.info.speakers,
         played,
-        samples: samples.map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(),
+        samples: samples
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect(),
     })
 }
 
@@ -108,7 +110,10 @@ fn matroska_of(codec_id: &str, packets: &[&[u8]]) -> Vec<u8> {
         data,
         keyframe: true,
     };
-    mux(&[track], &packets.iter().copied().map(sample).collect::<Vec<_>>())
+    mux(
+        &[track],
+        &packets.iter().copied().map(sample).collect::<Vec<_>>(),
+    )
 }
 
 #[test]
@@ -119,9 +124,15 @@ fn the_same_sound_comes_out_of_every_file() {
         (ONE_BLOCK, "A_EAC3", 6),
     ] {
         let want = decode("raw", stream).unwrap();
-        assert_eq!((want.container, want.speakers.len()), ("a raw stream", channels));
+        assert_eq!(
+            (want.container, want.speakers.len()),
+            ("a raw stream", channels)
+        );
         assert!(want.played.is_whole() && want.played.frames > 0);
-        assert_eq!(want.samples.len() as u64, want.played.frames * channels as u64);
+        assert_eq!(
+            want.samples.len() as u64,
+            want.played.frames * channels as u64
+        );
         // The format tag of AC-3.
         let mut tagged = wave(stream);
         tagged[20..22].copy_from_slice(&0x2000u16.to_le_bytes());
@@ -146,13 +157,18 @@ fn damaged_units_are_silent_and_counted() {
     let unit = units(COUPLING)[0].len();
     let mut damaged = COUPLING.to_vec();
     damaged[unit + 500] ^= 1;
-    for (name, file) in [("raw", damaged.clone()), ("mkv", matroska("A_AC3", &damaged))] {
+    for (name, file) in [
+        ("raw", damaged.clone()),
+        ("mkv", matroska("A_AC3", &damaged)),
+    ] {
         let found = decode(name, &file).unwrap();
         assert_eq!((found.played.damaged, found.played.frames), (1, 4 * 1536));
         assert!(!found.played.is_whole());
         let length = 6 * 1536;
         assert!(found.samples[..length] == want[..length]);
-        assert!(found.samples[length..2 * length].iter().all(|&sample| sample == 0.0));
+        assert!(found.samples[length..2 * length]
+            .iter()
+            .all(|&sample| sample == 0.0));
         assert!(found.samples[3 * length..] == want[3 * length..]);
     }
     let options = Options {
@@ -168,7 +184,9 @@ fn damaged_units_are_silent_and_counted() {
 
 #[test]
 fn cut_files_play_what_is_there() {
-    let found = decode("cut", &COUPLING[..COUPLING.len() - 9]).unwrap().played;
+    let found = decode("cut", &COUPLING[..COUPLING.len() - 9])
+        .unwrap()
+        .played;
     assert_eq!((found.frames, found.missing), (3 * 1536, 1));
     let late = decode("late", &COUPLING[100..]).unwrap().played;
     assert!(late.left_out && late.frames == 3 * 1536);
@@ -209,9 +227,15 @@ fn stereo_comes_out_if_wanted() {
 fn a_probe_says_what_a_file_is() {
     let probe = |file: Vec<u8>| sound::probe_ac3(Box::new(Cursor::new(file))).unwrap();
     let found = probe(spdif(REAR)).unwrap();
-    assert_eq!((found.container, found.units, found.samples), ("WAVE", 2, 2 * 1536));
+    assert_eq!(
+        (found.container, found.units, found.samples),
+        ("WAVE", 2, 2 * 1536)
+    );
     let unit = found.unit.unwrap();
-    assert_eq!((unit.speakers.len(), unit.dependent, unit.others), (8, 1, 0));
+    assert_eq!(
+        (unit.speakers.len(), unit.dependent, unit.others),
+        (8, 1, 0)
+    );
     assert!(probe(wave(&[1; 9000])).is_none());
     assert!(probe(b"something else".repeat(100)).is_none());
 }

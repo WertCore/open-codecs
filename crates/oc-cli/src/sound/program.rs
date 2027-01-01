@@ -84,11 +84,14 @@ pub fn find_sound(source: &mut Box<dyn Source>) -> io::Result<Option<Sound>> {
             0x88..=0x8F => Form::Dts,
             _ => continue,
         };
-        let (first, sound) = found.get_or_insert((number, Sound {
-            form,
-            places: Vec::new(),
-            damaged: false,
-        }));
+        let (first, sound) = found.get_or_insert((
+            number,
+            Sound {
+                form,
+                places: Vec::new(),
+                damaged: false,
+            },
+        ));
         if *first == number {
             if sound.places.len() == MAX_PLACES {
                 damaged = true;
@@ -157,7 +160,14 @@ mod tests {
             vec![0x81, 0x80, 7, 0x21, 0, 1, 0, 1, 0xff, 0xff]
         };
         pack.extend([0, 0, 1, 0xe0, 0, 3, 7, 7, 7]);
-        pack.extend([0, 0, 1, PRIVATE, 0, (header.len() + 4 + payload.len()) as u8]);
+        pack.extend([
+            0,
+            0,
+            1,
+            PRIVATE,
+            0,
+            (header.len() + 4 + payload.len()) as u8,
+        ]);
         pack.extend(header);
         pack.extend([number, 1, 0, 1]);
         pack.extend(payload);
@@ -167,8 +177,15 @@ mod tests {
     fn find(file: &[u8]) -> Option<(Form, Vec<u8>, bool)> {
         let mut source: Box<dyn Source> = Box::new(Cursor::new(file.to_vec()));
         let sound = find_sound(&mut source).unwrap()?;
-        let parts = sound.places.iter().map(|&(at, size)| &file[at as usize..][..size as usize]);
-        Some((sound.form, parts.collect::<Vec<_>>().concat(), sound.damaged))
+        let parts = sound
+            .places
+            .iter()
+            .map(|&(at, size)| &file[at as usize..][..size as usize]);
+        Some((
+            sound.form,
+            parts.collect::<Vec<_>>().concat(),
+            sound.damaged,
+        ))
     }
 
     #[test]
@@ -180,13 +197,22 @@ mod tests {
             file.extend(pack(mpeg1, 0x81, b"sound"));
             file.extend([0, 0, 1, END]);
             assert!(is_program_stream(&file));
-            assert_eq!(find(&file), Some((Form::Ac3, b"some sound".to_vec(), false)));
+            assert_eq!(
+                find(&file),
+                Some((Form::Ac3, b"some sound".to_vec(), false))
+            );
             let damaged = [&file[..], &[1; 9], &pack(mpeg1, 0x81, b"s")].concat();
-            assert_eq!(find(&damaged), Some((Form::Ac3, b"some sounds".to_vec(), true)));
+            assert_eq!(
+                find(&damaged),
+                Some((Form::Ac3, b"some sounds".to_vec(), true))
+            );
         }
         let dts = pack(false, 0x89, b"abc");
         assert_eq!(find(&dts), Some((Form::Dts, b"abc".to_vec(), false)));
-        assert_eq!(find(&dts[..dts.len() - 1]), Some((Form::Dts, b"ab".to_vec(), true)));
+        assert_eq!(
+            find(&dts[..dts.len() - 1]),
+            Some((Form::Dts, b"ab".to_vec(), true))
+        );
         for length in 0..dts.len() {
             find(&dts[..length]);
         }

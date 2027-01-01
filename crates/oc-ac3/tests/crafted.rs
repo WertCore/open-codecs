@@ -5,14 +5,13 @@
 //! a fixed signal, which changes with the place and the sign of every sample.
 
 use oc_ac3::stream::{find_unit, Found};
-use oc_ac3::{Compression, Decoder, Description, Downmix, Error, Kind, Options, Speaker, MAX_SAMPLES};
+use oc_ac3::{
+    Compression, Decoder, Description, Downmix, Error, Kind, Options, Speaker, MAX_SAMPLES,
+};
 
 macro_rules! stream {
     ($name:literal) => {
-        (
-            $name,
-            &include_bytes!(concat!("data/", $name))[..],
-        )
+        ($name, &include_bytes!(concat!("data/", $name))[..])
     };
 }
 
@@ -75,10 +74,7 @@ fn every_tool_decodes_as_it_did_when_it_was_compared() {
     let cases: [Case; 19] = [
         (
             stream!("dual_mono.ac3"),
-            &[
-                (Left, 119_895, 116_627),
-                (Right, 131_988, -88_377),
-            ],
+            &[(Left, 119_895, 116_627), (Right, 131_988, -88_377)],
         ),
         (
             stream!("coupling.ac3"),
@@ -93,24 +89,13 @@ fn every_tool_decodes_as_it_did_when_it_was_compared() {
         ),
         (
             stream!("phases.ac3"),
-            &[
-                (Left, 147_151, 16_796),
-                (Right, 138_303, -85_950),
-            ],
+            &[(Left, 147_151, 16_796), (Right, 138_303, -85_950)],
         ),
         (
             stream!("version_9.ac3"),
-            &[
-                (Left, 154_613, -4889),
-                (Right, 159_828, -295_482),
-            ],
+            &[(Left, 154_613, -4889), (Right, 159_828, -295_482)],
         ),
-        (
-            stream!("version_10.ac3"),
-            &[
-                (Center, 115_269, -26_408),
-            ],
-        ),
+        (stream!("version_10.ac3"), &[(Center, 115_269, -26_408)]),
         (
             stream!("coupling.ec3"),
             &[
@@ -135,17 +120,11 @@ fn every_tool_decodes_as_it_did_when_it_was_compared() {
         ),
         (
             stream!("blocks_2.ec3"),
-            &[
-                (Left, 114_447, 27_806),
-                (Right, 120_617, 60_033),
-            ],
+            &[(Left, 114_447, 27_806), (Right, 120_617, 60_033)],
         ),
         (
             stream!("blocks_3.ec3"),
-            &[
-                (Left, 165_656, 136_852),
-                (Right, 137_608, 47_247),
-            ],
+            &[(Left, 165_656, 136_852), (Right, 137_608, 47_247)],
         ),
         (
             stream!("hybrid.ec3"),
@@ -160,10 +139,7 @@ fn every_tool_decodes_as_it_did_when_it_was_compared() {
         ),
         (
             stream!("hybrid_high.ec3"),
-            &[
-                (Center, 470_614, -73_538),
-                (Lfe, 142_092, -119_404),
-            ],
+            &[(Center, 470_614, -73_538), (Lfe, 142_092, -119_404)],
         ),
         (
             stream!("extension.ec3"),
@@ -189,17 +165,9 @@ fn every_tool_decodes_as_it_did_when_it_was_compared() {
         ),
         (
             stream!("enhanced_coupling_low.ec3"),
-            &[
-                (Left, 31_168, 4724),
-                (Right, 44_701, -16_772),
-            ],
+            &[(Left, 31_168, 4724), (Right, 44_701, -16_772)],
         ),
-        (
-            stream!("transients.ec3"),
-            &[
-                (Center, 114_583, 66_255),
-            ],
-        ),
+        (stream!("transients.ec3"), &[(Center, 114_583, 66_255)]),
         (
             stream!("rear_7_1.ec3"),
             &[
@@ -230,17 +198,11 @@ fn every_tool_decodes_as_it_did_when_it_was_compared() {
         ),
         (
             stream!("half_rate.ec3"),
-            &[
-                (Left, 148_842, -61_607),
-                (Right, 183_133, -34_962),
-            ],
+            &[(Left, 148_842, -61_607), (Right, 183_133, -34_962)],
         ),
         (
             stream!("half_rate_shifted.ec3"),
-            &[
-                (Left, 154_622, -154_885),
-                (Right, 141_074, 230_230),
-            ],
+            &[(Left, 154_622, -154_885), (Right, 141_074, 230_230)],
         ),
     ];
     for ((name, data), want) in cases {
@@ -266,7 +228,10 @@ fn a_damaged_frame_is_an_error_and_what_follows_starts_from_silence() {
         let mut damaged = units[1].to_vec();
         damaged[at] ^= 4;
         let result = decoder.decode(&damaged, &mut samples);
-        assert!(matches!(result, Err(Error::Malformed(_))), "{at}: {result:?}");
+        assert!(
+            matches!(result, Err(Error::Malformed(_))),
+            "{at}: {result:?}"
+        );
         assert!(samples == before);
     }
     let result = decoder.decode(&units[1][..300], &mut samples);
@@ -304,7 +269,10 @@ fn a_packet_can_have_several_units_in_either_order() {
             let sound = Decoder::new(EXACT).decode(packet, &mut samples).unwrap();
             assert!(samples == want, "{name}");
             let description = Description::of(packet).unwrap();
-            assert_eq!((&sound.speakers, sound.samples), (&speakers, description.samples));
+            assert_eq!(
+                (&sound.speakers, sound.samples),
+                (&speakers, description.samples)
+            );
             assert_eq!(description.speakers, speakers);
         }
     }
@@ -371,7 +339,10 @@ fn fewer_channels_come_out_if_wanted() {
 #[test]
 fn speech_gets_the_same_level_if_wanted() {
     let (_, data) = stream!("version_9.ac3");
-    let dialogue = Description::of(units(data)[0]).unwrap().header.dialogue_level[0];
+    let dialogue = Description::of(units(data)[0])
+        .unwrap()
+        .header
+        .dialogue_level[0];
     let normalize_dialogue = true;
     let options = Options {
         normalize_dialogue,
@@ -379,12 +350,19 @@ fn speech_gets_the_same_level_if_wanted() {
     };
     let (exact, normal) = (decode(data, EXACT).1, decode(data, options).1);
     let change = 20.0 * (level(&normal) / level(&exact)).log10();
-    assert!((change - (f64::from(dialogue) - 31.0)).abs() < 1e-3, "{change}");
+    assert!(
+        (change - (f64::from(dialogue) - 31.0)).abs() < 1e-3,
+        "{change}"
+    );
 }
 
 #[test]
 fn a_stream_that_ends_anywhere_is_no_panic() {
-    for (_, data) in [stream!("hybrid.ec3"), stream!("phases.ac3"), stream!("extension.ec3")] {
+    for (_, data) in [
+        stream!("hybrid.ec3"),
+        stream!("phases.ac3"),
+        stream!("extension.ec3"),
+    ] {
         let unit = units(data)[0];
         let lenient = Options {
             verify: false,
@@ -427,6 +405,10 @@ fn a_packet_has_a_second_of_sound_at_most() {
         let result = decoder.decode(&packet, &mut samples);
         assert!(matches!(result, Err(Error::Unsupported(what)) if what.contains("a second")));
         assert!(samples == [0.5; 7]);
-        assert!(samples.capacity() <= 2 * (7 + 2 * MAX_SAMPLES), "{}", samples.capacity());
+        assert!(
+            samples.capacity() <= 2 * (7 + 2 * MAX_SAMPLES),
+            "{}",
+            samples.capacity()
+        );
     }
 }
