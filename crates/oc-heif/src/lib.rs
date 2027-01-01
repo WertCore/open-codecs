@@ -1249,6 +1249,9 @@ impl<'a> File<'a> {
             if end > self.data.len() {
                 return err("HEIF item extent extends past the file");
             }
+            if out.len() + length > self.data.len() {
+                return err("HEIF item is larger than the file");
+            }
             out.extend_from_slice(&self.data[start..end]);
         }
         Ok(out)
@@ -1263,12 +1266,14 @@ impl<'a> File<'a> {
             (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
             _ => return err("unci item has no ispe dimensions"),
         };
+        let types = unci_component_types(cfg, props, cfg.comps.len());
+        let samples = check_unci(cfg, &types, w, h)?;
         let payload = self.item_payload(item)?;
         let raw = match &props.cmp_c {
-            Some(cmp) => decompress_entities(&payload, cmp)?,
+            // Samples have up to 32 bits, and rows and tiles can be padded.
+            Some(cmp) => decompress_entities(&payload, cmp, (samples * 4 + (1 << 24)).min(MAX_UNCI_BYTES))?,
             None => payload,
         };
-        let types = unci_component_types(cfg, props, cfg.comps.len());
         let planes = decode_unci_layout(cfg, &types, &raw, w, h)?;
         unci_planes_to_image(&planes, cfg, props, w, h)
     }
@@ -1704,6 +1709,28 @@ fn read_unci_sample(
         br.read_bits(bd)?
     };
     Ok(v)
+}
+
+/// The most that the samples of an uncompressed image may take, and also what
+/// they are decompressed to.
+const MAX_UNCI_BYTES: usize = 1 << 30;
+
+/// Checks the components and the size of an uncompressed image, before anything
+/// is decompressed or memory is taken for it. Returns the number of samples.
+fn check_unci(cfg: &UncConfig, types: &[u16], w: usize, h: usize) -> Result<usize> {
+    // Grey, colours, alpha, and one for padding; more have no meaning here.
+    let count = cfg.comps.len();
+    if count == 0 || count > 8 || types.len() != count || types.iter().any(|&t| t > 7 && t != 12) {
+        return err("unci component types are not supported");
+    }
+    if cfg.comps.iter().any(|c| c.bit_depth == 0 || c.bit_depth > 32) {
+        return err("unci component depth is not supported");
+    }
+    // Two bytes for each sample, of which chroma may have fewer.
+    match w.checked_mul(h).and_then(|area| area.checked_mul(count)) {
+        Some(samples) if samples <= MAX_UNCI_BYTES / 2 => Ok(samples),
+        _ => err("unci image is too large"),
+    }
 }
 
 /// Block-packed uncompressed layouts (`uncC.block_size > 0`, ISO/IEC 23001-17).
@@ -2318,15 +2345,17 @@ fn unci_planes_to_image(
 /// Decompresses generically compressed item data entity by entity
 /// (whole-image, per-tile and per-row entities are all just a sequence
 /// of self-terminating streams in layout order).
-fn decompress_entities(raw: &[u8], cmp: &CmpConfig) -> Result<Vec<u8>> {
+/// More than `limit` bytes are an error.
+fn decompress_entities(raw: &[u8], cmp: &CmpConfig, limit: usize) -> Result<Vec<u8>> {
     let ct = &cmp.comp_type;
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < raw.len() {
+        let left = limit - out.len();
         let (data, used) = match ct {
-            b"zlib" => oc_inflate::zlib(&raw[pos..], usize::MAX).or_else(err)?,
-            b"defl" => oc_inflate::inflate(&raw[pos..], usize::MAX).or_else(err)?,
-            b"brot" => brotli::decompress(&raw[pos..])?,
+            b"zlib" => oc_inflate::zlib(&raw[pos..], left).or_else(err)?,
+            b"defl" => oc_inflate::inflate(&raw[pos..], left).or_else(err)?,
+            b"brot" => brotli::decompress_at_most(&raw[pos..], left)?,
             other => {
                 return err(format!(
                     "unsupported unci compression type '{}'",
@@ -3703,5 +3732,94 @@ mod tests {
         }
         // A damaged file can have samples above its depth.
         assert_eq!((gray(8, 256), gray(10, 1024)), (255, 255));
+    }
+
+    #[test]
+    fn memory_is_limited_by_what_the_file_has() {
+        // An item that repeats the bytes of the file.
+        let data = vec![0u8; 1000];
+        let file = File {
+            data: &data,
+            idat: None,
+            primary: 9,
+            items: Vec::new(),
+            refs: Vec::new(),
+            props: Vec::new(),
+            assoc: Vec::new(),
+        };
+        let mut item = test_item(9, b"hvc1");
+        item.extents = vec![Extent { offset: 0, length: 500 }; 2];
+        assert_eq!(file.item_payload(&item).unwrap().len(), 1000);
+        item.extents = vec![Extent { offset: 0, length: 1000 }; 60_000];
+        assert!(file.item_payload(&item).is_err());
+
+        // Components that have no meaning, or too many of them.
+        let comps = |n: usize| vec![UncComp { bit_depth: 1, format: 0, align_size: 0 }; n];
+        let cfg = |n: usize| block_cfg(comps(n), 1, 0, 0, 0);
+        assert_eq!(check_unci(&cfg(4), &[4, 5, 6, 7], 100, 10).unwrap(), 4000);
+        assert!(check_unci(&cfg(4), &[4, 5, 6, 99], 100, 10).is_err());
+        assert!(check_unci(&cfg(4), &[4, 5, 6], 100, 10).is_err());
+        assert!(check_unci(&cfg(1000), &[4; 1000], 100, 10).is_err());
+        assert!(check_unci(&cfg(4), &[4, 5, 6, 7], 16384, 16384).is_err());
+
+        let brotli = [0x0b, 0x02, 0x80, b'h', b'e', b'l', b'l', b'o', 0x03];
+        assert_eq!(brotli::decompress(&brotli).unwrap().0, b"hello");
+        assert!(brotli::decompress_at_most(&brotli, 5).is_ok());
+        assert!(brotli::decompress_at_most(&brotli, 4).is_err());
+    }
+
+    /// Counts the memory of each thread, and the most it had.
+    struct Counted;
+
+    thread_local! {
+        static MEMORY: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    fn count(bytes: isize) {
+        let _ = MEMORY.try_with(|memory| {
+            let (now, most) = memory.get();
+            memory.set((now + bytes, most.max(now + bytes)));
+        });
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count(layout.size() as isize);
+            std::alloc::System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+            count(-(layout.size() as isize));
+            std::alloc::System.dealloc(at, layout)
+        }
+    }
+
+    #[global_allocator]
+    static COUNTED: Counted = Counted;
+
+    #[test]
+    fn compressed_data_stops_at_the_limit() {
+        // A table of codes, and then each byte of zero is 1032 more of them.
+        let mut deflate = vec![0xec, 0xc1, 0x01, 0x01, 0, 0, 0, 0x80, 0x90, 0xfe, 0xaf, 0xee, 0x08, 0x0a];
+        deflate.resize(300_000, 0);
+        let zlib = [&[0x78, 0xda], &deflate[..]].concat();
+        let brotli = include_bytes!("../tests/data/zeros_300_mb.br");
+        let streams: [(&[u8; 4], &[u8]); 3] = [(b"zlib", &zlib), (b"defl", &deflate), (b"brot", brotli)];
+        for (comp_type, data) in streams {
+            let cmp = CmpConfig { comp_type: *comp_type, entity: 0 };
+            for limit in [0, 1 << 20, 20 << 20] {
+                let (before, _) = MEMORY.get();
+                MEMORY.set((before, before));
+                let error = decompress_entities(data, &cmp, limit).unwrap_err();
+                let most = MEMORY.get().1 - before;
+                assert!(error.0.contains("long"), "{error}");
+                // A vector doubles, and has the old and the new half for a moment.
+                assert!(most <= 3 * limit as isize + (1 << 20), "{most} bytes for {limit}");
+            }
+        }
+        // All streams of an item together.
+        let stored = [1, 5, 0, 0xFA, 0xFF, 1, 2, 3, 4, 5].repeat(3);
+        let cmp = CmpConfig { comp_type: *b"defl", entity: 0 };
+        assert_eq!(decompress_entities(&stored, &cmp, 15).unwrap().len(), 15);
+        assert!(decompress_entities(&stored, &cmp, 14).is_err());
     }
 }

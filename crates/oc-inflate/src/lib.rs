@@ -2,10 +2,13 @@
 //! have compressed parts: generically compressed HEIF items and the movie
 //! headers of old QuickTime files.
 //!
-//! The caller says how much may come out. A few bytes can expand to a thousand
-//! times as many, so nobody should go without a limit that means something.
+//! A few bytes can expand to a thousand times as many, so the caller has to say
+//! how much the data can be at most.
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+
+/// No caller gets more than this, whatever limit it gives.
+pub const MOST: usize = 1 << 30;
 
 const TOO_LONG: &str = "compressed data is longer than it can be";
 
@@ -27,6 +30,7 @@ pub fn zlib(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
 /// Decompresses a DEFLATE stream (RFC 1951) of at most `limit` bytes. Returns
 /// them and how much of `data` the stream took.
 pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
+    let limit = limit.min(MOST);
     struct Bits<'a> {
         data: &'a [u8],
         pos: usize,

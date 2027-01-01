@@ -248,6 +248,13 @@ fn compressed_movie_headers() {
     assert!(error(file(b"zlib", size - 1, &stored)).contains("longer than"));
     assert!(error(file(b"zlib", u32::MAX, &stored)).contains("over 64 MB"));
     assert!(error(file(b"zlib", size, &stored[..40])).contains("truncated"));
+    // 300 MB of zeros, whatever size is declared.
+    let mut zeros = vec![0x78, 0xda, 0xec, 0xc1, 1, 1, 0, 0, 0, 0x80, 0x90, 0xfe];
+    zeros.extend([0xaf, 0xee, 0x08, 0x0a]);
+    zeros.resize(300_000, 0);
+    for size in [size, 64 << 20] {
+        assert!(error(file(b"zlib", size, &zeros)).contains("longer than"));
+    }
     // One in the other is not unpacked any further.
     let twice = file(b"zlib", size, &stored);
     let len = twice.len() as u16;
