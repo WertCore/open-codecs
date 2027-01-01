@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, IsTerminal, Read, Write};
 use std::time::Instant;
 
-use oc_hevc_enc::{Encoder, EncoderConfig, Packet, Preset, RateControl};
+use oc_hevc_enc::{Buffer, Encoder, EncoderConfig, Packet, Preset, RateControl};
 
 const USAGE: &str = "usage: ochevcenc <input.y4m|input.yuv> <output.265|output.mp4> [<W>x<H>] [options]
   <W>x<H>             size of the pictures, for .yuv
@@ -16,6 +16,12 @@ const USAGE: &str = "usage: ochevcenc <input.y4m|input.yuv> <output.265|output.m
   --preset NAME       fastest, faster, fast, medium, slow or slowest
   --qp N              the same quantiser for all, 0 to 51
   --crf N             about the same quality for all, on the scale of --qp
+  --bitrate N         kbit/s on the mean
+  --two-pass          look at all pictures once before, for --bitrate
+  --maxrate N         kbit/s that a receiver gets at most, with --bufsize
+  --bufsize N         kbit that it holds
+  --cbr               the rate is constant, at --maxrate, with filler data
+  --hrd               tell the receiver about that in the stream
   --tree X            how much quantisers follow what is predicted from a part (1)
   --aq X              how much quantisers follow how busy a part is (1)
   --no-weighted       no explicit weights in fades
@@ -41,6 +47,7 @@ struct Options {
     depth: Option<u32>,
     frames: usize,
     quiet: bool,
+    two_pass: bool,
     config: EncoderConfig,
 }
 
@@ -48,12 +55,14 @@ fn parse() -> Result<Options, String> {
     let mut config = EncoderConfig::default();
     let mut names = Vec::new();
     let (mut fps, mut depth, mut frames, mut quiet) = (None, None, usize::MAX, false);
+    let (mut two_pass, mut max, mut size, mut constant) = (false, None, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         fn number<N: std::str::FromStr>(name: &str, text: String) -> Result<N, String> {
             text.parse().map_err(|_| format!("{name}: {text:?} is not a number that fits"))
         }
+        let kilo = |v: f64| (v * 1000.0) as u64;
         match arg.as_str() {
             "--fps" => {
                 let text = value()?;
@@ -70,6 +79,12 @@ fn parse() -> Result<Options, String> {
             }
             "--qp" => config.rate = RateControl::Quantizer(number(&arg, value()?)?),
             "--crf" => config.rate = RateControl::Quality(number(&arg, value()?)?),
+            "--bitrate" => config.rate = RateControl::Bitrate(kilo(number(&arg, value()?)?)),
+            "--two-pass" => two_pass = true,
+            "--maxrate" => max = Some(kilo(number(&arg, value()?)?)),
+            "--bufsize" => size = Some(kilo(number(&arg, value()?)?)),
+            "--cbr" => constant = true,
+            "--hrd" => config.signal_buffer = true,
             "--tree" => config.tree = number(&arg, value()?)?,
             "--aq" => config.adaptive = number(&arg, value()?)?,
             "--no-weighted" => config.weighted = false,
@@ -85,6 +100,15 @@ fn parse() -> Result<Options, String> {
             _ => names.push(arg),
         }
     }
+    let mean = if let RateControl::Bitrate(bits) = config.rate { Some(bits) } else { None };
+    if two_pass && mean.is_none() {
+        return Err("--two-pass needs a --bitrate".into());
+    }
+    config.buffer = match (max.or(mean.filter(|_| size.is_some() || constant)), size) {
+        (None, None) if !constant && !config.signal_buffer => None,
+        (Some(rate), size) => Some(Buffer { rate, size: size.unwrap_or(rate), constant }),
+        _ => return Err("--bufsize, --cbr and --hrd need a --maxrate or --bitrate".into()),
+    };
     let mut names = names.into_iter();
     let (Some(input), Some(output)) = (names.next(), names.next()) else { return Err("needs an input and an output".into()) };
     let size = match names.next() {
@@ -97,7 +121,7 @@ fn parse() -> Result<Options, String> {
     if let Some(more) = names.next() {
         return Err(format!("unexpected {more:?}"));
     }
-    Ok(Options { input, output, size, fps, depth, frames, quiet, config })
+    Ok(Options { input, output, size, fps, depth, frames, quiet, two_pass, config })
 }
 
 /// Raw pictures from a file.
@@ -230,19 +254,11 @@ impl Sink {
     }
 }
 
-fn run(mut options: Options) -> Result<(), String> {
-    let mut source = Source::open(&mut options)?;
-    let config = options.config.clone();
-    let mut encoder = Encoder::new(config.clone()).map_err(|e| e.to_string())?;
-    let file = File::create(&options.output).map_err(|e| format!("{}: {e}", options.output))?;
-    let mp4 = options.output.to_ascii_lowercase().ends_with(".mp4");
-    let mut sink = Sink { file: BufWriter::new(file), samples: mp4.then(Default::default), bytes: 0, error: [0; 3], pictures: 0, qp: 0.0 };
+/// Reads and codes all pictures.
+fn code(options: &Options, source: &mut Source, encoder: &mut Encoder, mut take: impl FnMut(Packet) -> Result<(), String>) -> Result<(), String> {
+    let config = encoder.config();
     let words = config.bit_depth > 8;
     let mut picture = vec![0u8; config.width * config.height * 3 / 2 * if words { 2 } else { 1 }];
-    let (start, mut shown) = (Instant::now(), Instant::now());
-    let live = !options.quiet && std::io::stderr().is_terminal();
-    let fps = config.fps.0 as f64 / config.fps.1 as f64;
-    let rate = |sink: &Sink| sink.bytes as f64 * 8.0 * fps / sink.pictures.max(1) as f64 / 1000.0;
     let mut read = 0;
     while read < options.frames && source.next(&mut picture)? {
         read += 1;
@@ -252,18 +268,44 @@ fn run(mut options: Options) -> Result<(), String> {
         } else {
             encoder.encode(&picture)
         };
-        for packet in packets.map_err(|e| e.to_string())? {
-            sink.add(packet).map_err(|e| e.to_string())?;
+        packets.map_err(|e| e.to_string())?.into_iter().try_for_each(&mut take)?;
+    }
+    encoder.finish().into_iter().try_for_each(take)
+}
+
+fn run(mut options: Options) -> Result<(), String> {
+    let mut source = Source::open(&mut options)?;
+    let start = Instant::now();
+    let live = !options.quiet && std::io::stderr().is_terminal();
+    if options.two_pass {
+        // Quickly, and without the buffer.
+        let preset = options.config.preset.min(Preset::Faster);
+        let config = EncoderConfig { preset, buffer: None, signal_buffer: false, ..options.config.clone() };
+        let mut encoder = Encoder::new(config).map_err(|e| e.to_string())?;
+        if live {
+            eprint!("first pass ");
         }
+        code(&options, &mut source, &mut encoder, |_| Ok(()))?;
+        options.config.first_pass = encoder.statistics();
+        source = Source::open(&mut options)?;
+    }
+    let config = options.config.clone();
+    let mut encoder = Encoder::new(config.clone()).map_err(|e| e.to_string())?;
+    let file = File::create(&options.output).map_err(|e| format!("{}: {e}", options.output))?;
+    let mp4 = options.output.to_ascii_lowercase().ends_with(".mp4");
+    let mut sink = Sink { file: BufWriter::new(file), samples: mp4.then(Default::default), bytes: 0, error: [0; 3], pictures: 0, qp: 0.0 };
+    let mut shown = Instant::now();
+    let fps = config.fps.0 as f64 / config.fps.1 as f64;
+    let rate = |sink: &Sink| sink.bytes as f64 * 8.0 * fps / sink.pictures.max(1) as f64 / 1000.0;
+    code(&options, &mut source, &mut encoder, |packet| {
+        sink.add(packet).map_err(|e| e.to_string())?;
         if live && shown.elapsed().as_millis() > 500 {
             shown = Instant::now();
             let speed = sink.pictures as f64 / start.elapsed().as_secs_f64();
             eprint!("\r{} pictures, {speed:.1} per second, {:.0} kbit/s ", sink.pictures, rate(&sink));
         }
-    }
-    for packet in encoder.finish() {
-        sink.add(packet).map_err(|e| e.to_string())?;
-    }
+        Ok(())
+    })?;
     let seconds = start.elapsed().as_secs_f64();
     if let Some((samples, order, keys)) = &sink.samples {
         let sets = encoder.parameter_sets();

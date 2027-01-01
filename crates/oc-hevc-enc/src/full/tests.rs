@@ -135,3 +135,104 @@ fn every_preset_gives_what_is_decoded() {
     }
     assert!(last > 0.0);
 }
+
+/// Pictures with a change of scene, a part without motion, and noise.
+fn scenes(w: usize, h: usize, count: usize) -> Vec<Vec<u16>> {
+    let mut state = 77u32;
+    (0..count)
+        .map(|t| match t {
+            0..=29 => picture(w, h, t, 8),
+            30..=49 => vec![90; w * h * 3 / 2],
+            50..=59 => (0..w * h * 3 / 2)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u16
+                })
+                .collect(),
+            _ => picture(w, h, 2 * t, 8).into_iter().map(|v| 255 - v).collect(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_receiver_never_waits_for_bits() {
+    let (w, h, fps) = (160, 96, 25);
+    let frames = scenes(w, h, 90);
+    for (rate, constant, size) in [(300_000, true, 300_000), (300_000, false, 100_000), (60_000, false, 60_000), (2_000_000, true, 500_000)] {
+        let config = EncoderConfig {
+            width: w,
+            height: h,
+            fps: (fps, 1),
+            preset: Preset::Fastest,
+            rate: RateControl::Bitrate(rate * 9 / 10),
+            buffer: Some(Buffer { rate, size, constant }),
+            signal_buffer: true,
+            keyframe_interval: 40,
+            ..EncoderConfig::default()
+        };
+        let packets = round_trip(config, &frames);
+        let (more, size) = (rate as f64 / fps as f64, size as f64);
+        // Filled up to what the first message says.
+        let mut full = size * 0.9;
+        for (i, packet) in packets.iter().enumerate() {
+            let bits = packet.bytes() as f64 * 8.0;
+            assert!(bits <= full, "picture {i} at {rate}: {bits} of {full}");
+            full += more - bits;
+            assert!(!constant || full <= size + 64.0, "picture {i} at {rate}: {full} of {size}");
+            full = full.min(size);
+        }
+        let total: usize = packets.iter().map(Packet::bytes).sum();
+        let mean = total as f64 * 8.0 * fps as f64 / frames.len() as f64;
+        assert!(mean <= rate as f64 * 1.15, "{mean} {rate}");
+        if constant {
+            assert!(mean > rate as f64 * 0.7, "{mean} {rate}");
+        }
+        assert!(packets.iter().filter(|p| p.keyframe).count() >= 4, "where scenes change");
+    }
+}
+
+#[test]
+fn two_passes_come_close_to_a_rate() {
+    let (w, h) = (160, 96);
+    let frames = scenes(w, h, 120);
+    for rate in [100_000, 800_000] {
+        let config = EncoderConfig { width: w, height: h, preset: Preset::Fastest, rate: RateControl::Bitrate(rate), ..EncoderConfig::default() };
+        let mut first = Encoder::new(config.clone()).unwrap();
+        for frame in &frames {
+            first.encode(&frame.iter().map(|&v| v as u8).collect::<Vec<_>>()).unwrap();
+        }
+        first.finish();
+        let packets = round_trip(EncoderConfig { first_pass: first.statistics(), ..config }, &frames);
+        let mean = packets.iter().map(Packet::bytes).sum::<usize>() as f64 * 8.0 * 30.0 / frames.len() as f64;
+        assert!((mean / rate as f64 - 1.0).abs() < 0.1, "{mean} {rate}");
+    }
+}
+
+#[test]
+fn a_fade_takes_weights() {
+    for bit_depth in [8, 10] {
+        let (w, h) = (192, 112);
+        let still = picture(w, h, 0, bit_depth);
+        let black = 16 << (bit_depth - 8);
+        let gray = 128 << (bit_depth - 8);
+        // From black, with chroma as well.
+        let fade = |t: usize| -> Vec<u16> {
+            let part = (t as f64 / 16.0).min(1.0);
+            still.iter().enumerate().map(|(i, &v)| {
+                let from = if i < w * h { black } else { gray } as f64;
+                (from + (v as f64 - from) * part).round() as u16
+            }).collect()
+        };
+        let frames: Vec<_> = (0..20).map(fade).collect();
+        let take = |weighted: bool, group: usize| {
+            let config = EncoderConfig { width: w, height: h, bit_depth, weighted, group, preset: Preset::Fast, ..EncoderConfig::default() };
+            let packets = round_trip(config.clone(), &frames);
+            (packets.iter().map(Packet::bytes).sum::<usize>(), psnr(&packets, &config))
+        };
+        for group in [1, 4] {
+            let (with, without) = (take(true, group), take(false, group));
+            eprintln!("{bit_depth} bits, groups of {group}: {with:?} instead of {without:?}");
+            assert!(with.0 * 10 < without.0 * 8, "{with:?} {without:?}");
+        }
+    }
+}

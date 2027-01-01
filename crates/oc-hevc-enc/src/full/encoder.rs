@@ -9,6 +9,7 @@ use super::filter::Offsets;
 use super::headers::{level, SliceHeader, Stream, IDR};
 use super::motion::{Lists, Temporal, MAX_REFS};
 use super::picture::{code, each, Done, Process};
+use super::rate::{Buffer, Expected, Rate, Statistic};
 use super::syntax::Rules;
 use super::{worths, Frame, Reference, Tools, Weights};
 use crate::kernels::Pixel;
@@ -43,6 +44,8 @@ pub enum RateControl {
     /// About the same quality for all, on the scale of quantisers: parts that
     /// others are predicted from get a better one, and busy parts a worse one.
     Quality(f32),
+    /// Bits per second on the mean.
+    Bitrate(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +59,14 @@ pub struct EncoderConfig {
     pub bit_depth: u32,
     pub preset: Preset,
     pub rate: RateControl,
+    /// What the stream must fit into, for any control of the rate but
+    /// [`RateControl::Quantizer`].
+    pub buffer: Option<Buffer>,
+    /// Say in the stream how that buffer is filled.
+    pub signal_buffer: bool,
+    /// From [`Encoder::statistics`] after coding the same pictures once, for a
+    /// better distribution of bits.
+    pub first_pass: Vec<Statistic>,
     /// The most pictures from one keyframe to the next.
     pub keyframe_interval: usize,
     /// Pictures from one that only refers to earlier ones to the next: 1, 2, 4 or
@@ -93,6 +104,9 @@ impl Default for EncoderConfig {
             bit_depth: 8,
             preset: Preset::Medium,
             rate: RateControl::Quantizer(28),
+            buffer: None,
+            signal_buffer: false,
+            first_pass: Vec::new(),
             keyframe_interval: 250,
             group: 8,
             lookahead: 24,
@@ -131,6 +145,10 @@ impl Packet {
     pub fn bytes(&self) -> usize {
         self.nals.iter().map(|nal| nal.len() + 4).sum()
     }
+
+    fn bits(&self) -> f64 {
+        self.bytes() as f64 * 8.0
+    }
 }
 
 /// Codes pictures with 4:2:0 chroma.
@@ -153,7 +171,31 @@ impl Encoder {
         match config.rate {
             RateControl::Quantizer(qp) if (0..=51).contains(&qp) => {}
             RateControl::Quality(qp) if (0.0..=51.0).contains(&qp) => {}
+            RateControl::Bitrate(bits) => {
+                if !(1000..=8_000_000_000).contains(&bits) {
+                    return Err(Error::InvalidRate);
+                }
+            }
             _ => return Err(Error::InvalidQp),
+        }
+        let (n, d) = config.fps;
+        if n == 0 || d == 0 || !(0.1..=1000.0).contains(&(n as f64 / d as f64)) {
+            return Err(Error::InvalidRate);
+        }
+        if let Some(buffer) = config.buffer {
+            let least = match config.rate {
+                RateControl::Quantizer(_) => return Err(Error::InvalidRate),
+                RateControl::Bitrate(bits) => bits,
+                _ => 1000,
+            };
+            // At least what a picture has on the mean.
+            let small = buffer.size < 1000 || (buffer.size as f64) < 2.0 * buffer.rate as f64 * d as f64 / n as f64;
+            if buffer.rate < least || small || buffer.size.max(buffer.rate) > 1 << 36 || config.lossless {
+                return Err(Error::InvalidRate);
+            }
+        }
+        if config.signal_buffer && config.buffer.is_none() {
+            return Err(Error::InvalidRate);
         }
         let samples = match config.bit_depth {
             8 => Samples::Eight(Inner::new(&config)),
@@ -195,6 +237,16 @@ impl Encoder {
             Samples::Ten(inner) => Ok(inner.push(yuv)),
             Samples::Eight(_) => Err(Error::InvalidDepth),
         }
+    }
+
+    /// What each picture took, in the order that they were given.
+    pub fn statistics(&self) -> Vec<Statistic> {
+        let mut all = match &self.samples {
+            Samples::Eight(inner) => inner.statistics.clone(),
+            Samples::Ten(inner) => inner.statistics.clone(),
+        };
+        all.sort_unstable_by_key(|s| s.index);
+        all
     }
 
     /// The pictures that are not coded yet, after the last one was given.
@@ -241,6 +293,43 @@ struct Plan<T> {
     /// The quantiser of the slice, and of blocks of 16x16 if they have their own.
     qp: i32,
     qps: Vec<i8>,
+    /// What the blocks differ by, from what, and what is expected of it.
+    offsets: Vec<f32>,
+    base: f64,
+    expected: Expected,
+    /// Without any residual, as there is no room for it.
+    starved: bool,
+}
+
+impl<T> Plan<T> {
+    fn new(picture: Waiting<T>, poc: i32, layer: usize, key: bool, referred: bool, lists: [Vec<i32>; 2]) -> Plan<T> {
+        let expected = Expected { index: picture.index, class: if key { 0 } else { layer + 1 }, work: 0.0 };
+        Plan {
+            picture,
+            poc,
+            layer,
+            key,
+            referred,
+            lists,
+            keep: Vec::new(),
+            moves: Default::default(),
+            qp: 0,
+            qps: Vec::new(),
+            offsets: Vec::new(),
+            base: 0.0,
+            expected,
+            starved: false,
+        }
+    }
+
+    /// Sets the quantisers of the blocks.
+    fn quantise(&mut self, base: f64) {
+        self.base = base;
+        let base = base as f32;
+        self.qps = self.offsets.iter().map(|offset| (base + offset).round().clamp(0.0, 51.0) as i8).collect();
+        let sum: i32 = self.qps.iter().map(|&q| q as i32).sum();
+        self.qp = (sum as f32 / self.qps.len() as f32).round() as i32;
+    }
 }
 
 struct Inner<T> {
@@ -260,6 +349,11 @@ struct Inner<T> {
     moves: HashMap<(usize, usize), Arc<Moves>>,
     /// Of all pictures that may still be needed, by their indices.
     looks: HashMap<usize, Arc<Look<T>>>,
+    rate: Rate,
+    statistics: Vec<Statistic>,
+    /// Coded pictures, and the one that the buffer was described at last.
+    coded: usize,
+    described: usize,
 }
 
 fn tools(preset: Preset) -> Tools {
@@ -335,12 +429,21 @@ impl<T: Pixel> Inner<T> {
         };
         let fps = config.fps.0.max(1) as f64 / config.fps.1.max(1) as f64;
         let pictures = 6.min(refs + [1, 2, 3, 5][group.trailing_zeros() as usize]);
-        let (level, high_tier) = level(coded, fps, 0, 0, pictures);
-        let own_qps = matches!(config.rate, RateControl::Quality(_)) && !config.lossless;
+        let (bits, size) = config.buffer.map_or((0, 0), |b| (b.rate, b.size));
+        let bits = if let RateControl::Bitrate(mean) = config.rate { bits.max(mean) } else { bits };
+        let (level, high_tier) = level(coded, fps, bits, size, pictures);
+        let own_qps = !matches!(config.rate, RateControl::Quantizer(_)) && !config.lossless;
         let qp = match config.rate {
             RateControl::Quantizer(qp) => qp,
             RateControl::Quality(qp) => qp.round() as i32,
+            RateControl::Bitrate(_) => 30,
         };
+        let target = if let RateControl::Bitrate(bits) = config.rate { bits as f64 / fps } else { 0.0 };
+        let told = config.buffer.map(|b| {
+            let (rate, size) = Stream::told_buffer((b.rate, b.size));
+            Buffer { rate, size, ..b }
+        });
+        let rate = Rate::new(target, fps, told, config.first_pass.clone());
         let stream = Stream {
             shown: (config.width, config.height),
             coded,
@@ -373,7 +476,7 @@ impl<T: Pixel> Inner<T> {
             aspect: (0, 0),
             level,
             high_tier,
-            buffer: None,
+            buffer: told.filter(|_| config.signal_buffer).map(|b| (b.rate, b.size, b.constant)),
         };
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
         let process = Process {
@@ -384,7 +487,7 @@ impl<T: Pixel> Inner<T> {
             init_type: 0,
         };
         let config = EncoderConfig { group, ..config.clone() };
-        Inner { config, tools, stream, process, waiting: VecDeque::new(), taken: 0, key: 0, last: 0, known: Vec::new(), moves: HashMap::new(), looks: HashMap::new() }
+        Inner { config, tools, stream, process, waiting: VecDeque::new(), taken: 0, key: 0, last: 0, known: Vec::new(), moves: HashMap::new(), looks: HashMap::new(), rate, statistics: Vec::new(), coded: 0, described: 0 }
     }
 
     fn push(&mut self, yuv: &[T]) -> Vec<Packet> {
@@ -439,11 +542,11 @@ impl<T: Pixel> Inner<T> {
                 let picture = group.into_iter().next().expect("there is a first one");
                 self.key = picture.index;
                 self.last = 0;
-                vec![vec![Plan { picture, poc: 0, layer: 0, key: true, referred: true, lists: Default::default(), keep: Vec::new(), moves: Default::default(), qp: 0, qps: Vec::new() }]]
+                vec![vec![Plan::new(picture, 0, 0, true, true, Default::default())]]
             } else {
                 self.plan(group)
             };
-            self.quantisers(&mut layers);
+            self.quantisers(&mut layers, all);
             out.extend(self.code(layers));
             let oldest = self.known.iter().map(|k| k.index).min().unwrap_or(0);
             self.moves.retain(|(from, to), _| *from >= oldest && *to >= oldest);
@@ -529,18 +632,7 @@ impl<T: Pixel> Inner<T> {
                 let take = |a: &[i32], b: &[i32]| a.iter().chain(b).copied().take(most).collect::<Vec<_>>();
                 let lists = if layer == 0 { [take(&before, &[]), Vec::new()] } else { [take(&before, &after), take(&after, &before)] };
                 let picture = group[*at as usize - 1].take().expect("each has one place");
-                pictures.push(Plan {
-                    picture,
-                    poc,
-                    layer,
-                    key: false,
-                    referred: step > 1 || layer == 0,
-                    lists,
-                    keep: Vec::new(),
-                    moves: Default::default(),
-                    qp: 0,
-                    qps: Vec::new(),
-                });
+                pictures.push(Plan::new(picture, poc, layer, false, step > 1 || layer == 0, lists));
             }
             known.extend(here.iter().map(|at| base + at));
             layers.push(pictures);
@@ -599,9 +691,28 @@ impl<T: Pixel> Inner<T> {
             each(self.process.threads, layer.len(), &|i| {
                 *results[i].lock().unwrap() = Some(self.one(&layer[i], threads));
             });
-            for (plan, result) in layer.into_iter().zip(results) {
-                let (done, header) = result.into_inner().unwrap().expect("all are coded");
-                out.push(self.packet(&plan, &done, &header));
+            for (mut plan, result) in layer.into_iter().zip(results) {
+                let (mut done, mut header) = result.into_inner().unwrap().expect("all are coded");
+                let mut packet = self.packet(&plan, &done, &header);
+                // Again with a higher quantiser as long as it does not fit.
+                while let Some(buffer) = self.rate.buffer {
+                    let (bits, room) = (packet.bits(), buffer.room() * 0.98);
+                    if bits <= room || plan.offsets.is_empty() || plan.starved {
+                        break;
+                    }
+                    if plan.qps.iter().all(|&q| q == 51) {
+                        plan.starved = true;
+                    } else {
+                        plan.quantise(plan.base + (6.0 * (bits / room.max(1000.0)).log2()).clamp(1.0, 12.0));
+                    }
+                    (done, header) = self.one(&plan, self.process.threads);
+                    packet = self.packet(&plan, &done, &header);
+                }
+                let bits = packet.bits();
+                self.statistics.push(Statistic { index: plan.picture.index, bits: bits as u64, class: plan.expected.class, base: plan.base as f32 });
+                self.rate.coded(&plan.expected, plan.base, bits);
+                self.describe(&plan, &mut packet);
+                out.push(packet);
                 self.known.retain(|r| plan.keep.iter().any(|k| k.0 == r.reference.poc));
                 if plan.referred {
                     let Waiting { index, source, look, .. } = plan.picture;
@@ -610,6 +721,44 @@ impl<T: Pixel> Inner<T> {
             }
         }
         out
+    }
+
+    /// Takes a picture out of the buffer, and says in the stream how full it was and
+    /// when that happens.
+    fn describe(&mut self, plan: &Plan<T>, packet: &mut Packet) {
+        let number = self.coded;
+        self.coded += 1;
+        let Some(buffer) = &mut self.rate.buffer else { return };
+        let (size, before) = (buffer.size, buffer.bits);
+        let signal = self.config.signal_buffer;
+        if signal {
+            let mut messages = Vec::new();
+            // A clock with 90000 steps per second.
+            let fps = self.config.fps.0 as f64 / self.config.fps.1 as f64;
+            let steps = |bits: f64| (bits / (buffer.more * fps) * 90000.0) as u32;
+            if plan.key {
+                // For as long as it takes to fill it so far, and to fill the rest.
+                messages.push(self.stream.buffering(steps(before).max(1), steps(size - before)));
+            }
+            let removal = (number - self.described).max(1) as u32;
+            let output = plan.picture.index as i64 + self.stream.reordered as i64 - number as i64;
+            messages.push(self.stream.timing(removal, output.max(0) as u32));
+            if plan.key {
+                self.described = number;
+            }
+            let at = packet.nals.iter().position(|nal| nal[0] >> 1 < 32).unwrap_or(0);
+            packet.nals.splice(at..at, messages);
+        }
+        let bits = packet.bits();
+        let missing = (buffer.take(bits) / 8.0) as usize;
+        if missing > 7 {
+            // Filler data (7.3.2.8) up to the rate, with its start code.
+            let mut filler = vec![0xff; missing - 4];
+            filler[0] = 38 << 1;
+            filler[1] = 1;
+            filler[missing - 5] = 0x80;
+            packet.nals.push(filler);
+        }
     }
 
     fn packet(&self, plan: &Plan<T>, done: &Done<T>, header: &SliceHeader) -> Packet {
@@ -749,6 +898,7 @@ impl<T: Pixel> Inner<T> {
             qp_block: stream.qp_block.unwrap_or(rules.ctb),
             chroma_offsets: stream.chroma_offsets,
             worth: &worth,
+            starved: plan.starved,
             stress: config.stress.is_some(),
             seed,
         };
@@ -832,46 +982,76 @@ impl<T: Pixel> Inner<T> {
     }
 
     /// Decides on the quantisers of a group.
-    fn quantisers(&mut self, layers: &mut [Vec<Plan<T>>]) {
-        let base = match self.config.rate {
-            RateControl::Quantizer(base) => {
-                for plan in layers.iter_mut().flatten() {
-                    plan.qp = (base + if plan.key { 0 } else { plan.layer as i32 + 1 }).clamp(0, 51);
-                }
-                return;
+    fn quantisers(&mut self, layers: &mut [Vec<Plan<T>>], all: bool) {
+        if let RateControl::Quantizer(base) = self.config.rate {
+            for plan in layers.iter_mut().flatten() {
+                plan.qp = (base + if plan.key { 0 } else { plan.layer as i32 + 1 }).clamp(0, 51);
+                plan.base = base as f64;
             }
-            RateControl::Quality(base) => base,
+            return;
+        }
+        let order = self.order(layers);
+        let used = if self.config.tree > 0.0 { self.used(&order) } else { HashMap::new() };
+        let mut later = Vec::new();
+        let mut group = layers.iter_mut().flatten();
+        let ahead = self.rate.target() > 0.0 || self.rate.buffer.is_some();
+        for (index, class, from) in &order {
+            let plan = group.next();
+            if plan.is_none() && !ahead {
+                break;
+            }
+            let (offsets, work) = self.offsets(*index, *class, from, used.get(index));
+            match plan {
+                Some(plan) => {
+                    plan.offsets = offsets;
+                    plan.expected.work = work;
+                }
+                None => later.push(Expected { index: *index, class: *class, work }),
+            }
+        }
+        let group: Vec<Expected> = layers.iter().flatten().map(|plan| plan.expected).collect();
+        let base = match self.config.rate {
+            RateControl::Quality(base) => self.rate.fits(&group, &later, base as f64),
+            _ => self.rate.base(&group, &later, all),
         };
-        let e = |n: &str, d: f32| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let (tree, adaptive) = (self.config.tree * e("TREE", 1.5), self.config.adaptive * e("AQ", 0.3));
-        let used = if tree > 0.0 { self.used(layers) } else { HashMap::new() };
         for plan in layers.iter_mut().flatten() {
-            let look = &plan.picture.look;
-            let mean = look.energy.iter().sum::<f32>() / look.energy.len() as f32;
-            let nothing = Vec::new();
-            let used = used.get(&plan.picture.index).unwrap_or(&nothing);
-            let layer = if plan.key { e("L0", 0.0) } else { [e("L1", 2.0), e("L2", 2.0), e("L3", 3.0), e("L4", 3.0)][plan.layer] };
-            let offsets = look.energy.iter().zip(&look.intra).enumerate().map(|(i, (energy, &intra))| {
-                let used = used.get(i).copied().unwrap_or(0.0);
-                let intra = intra as f32;
-                adaptive * (energy - mean) - tree * ((intra + used) / intra).log2()
-            });
-            plan.qps = offsets.map(|offset| (base + layer + offset).round().clamp(0.0, 51.0) as i8).collect();
-            let sum: i32 = plan.qps.iter().map(|&q| q as i32).sum();
-            plan.qp = (sum as f32 / plan.qps.len() as f32).round() as i32;
+            plan.quantise(base);
         }
     }
 
-    /// How much the blocks of the pictures of a group are used by those that
-    /// follow, as far as they are known.
-    fn used(&mut self, layers: &[Vec<Plan<T>>]) -> HashMap<usize, Vec<f32>> {
+    /// What the quantisers of the blocks of a picture differ by from that of all,
+    /// and how much work the picture is then.
+    fn offsets(&self, index: usize, class: usize, from: &[usize], used: Option<&Vec<f32>>) -> (Vec<f32>, f64) {
+        // By experiment: what coding pictures better is worth that others are
+        // predicted from, besides what is known from `used`.
+        const LAYERS: [f32; 5] = [0.0, 2.0, 2.0, 3.0, 3.0];
+        let (tree, adaptive) = (self.config.tree * 1.5, self.config.adaptive * 0.3);
+        let look = &self.looks[&index];
+        let mean = look.energy.iter().sum::<f32>() / look.energy.len() as f32;
+        let offsets: Vec<f32> = look.energy.iter().zip(&look.intra).enumerate().map(|(i, (energy, &intra))| {
+            let used = used.map_or(0.0, |used| used[i]);
+            let intra = intra as f32;
+            LAYERS[class] + adaptive * (energy - mean) - tree * ((intra + used) / intra).log2()
+        }).collect();
+        let moves: Vec<_> = from.iter().filter_map(|&other| self.moves.get(&(index, other))).collect();
+        let work = |(i, offset): (usize, &f32)| {
+            let cost = moves.iter().map(|m| m.cost[i]).fold(look.intra[i], u32::min);
+            cost as f64 * 2f64.powf(-*offset as f64 / 6.0)
+        };
+        let work: f64 = offsets.iter().enumerate().map(work).sum();
+        (offsets, work / (1 << (self.stream.depth - 8)) as f64)
+    }
+
+    /// The pictures of a group and those that follow, as far as they are known, in
+    /// the order that they are coded in: how deep between others, and which they
+    /// are predicted from.
+    fn order(&mut self, layers: &[Vec<Plan<T>>]) -> Vec<(usize, usize, Vec<usize>)> {
         let key = self.key;
-        // In the order of coding: the pictures, and which they are predicted from.
-        let mut order: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut order: Vec<(usize, usize, Vec<usize>)> = Vec::new();
         for plan in layers.iter().flatten() {
             let mut from: Vec<usize> = plan.lists.iter().filter_map(|l| l.first()).map(|&poc| (key as i32 + poc) as usize).collect();
             from.dedup();
-            order.push((plan.picture.index, from));
+            order.push((plan.picture.index, plan.expected.class, from));
         }
         let (mut at, mut key) = (0, key);
         let mut last = (key as i32 + self.last) as usize;
@@ -879,21 +1059,32 @@ impl<T: Pixel> Inner<T> {
             let Some(n) = self.next_size(at, key) else {
                 key = self.waiting[at].index;
                 last = key;
-                order.push((key, Vec::new()));
+                order.push((key, 0, Vec::new()));
                 at += 1;
                 continue;
             };
-            order.push((last + n, vec![last]));
-            let mut step = n / 2;
+            order.push((last + n, 1, vec![last]));
+            let (mut step, mut class) = (n / 2, 2);
             while step > 0 {
-                order.extend((step..n).step_by(2 * step).map(|i| (last + i, vec![last + i - step, last + i + step])));
+                order.extend((step..n).step_by(2 * step).map(|i| (last + i, class, vec![last + i - step, last + i + step])));
                 step /= 2;
+                class += 1;
             }
             last += n;
             at += n;
         }
+        for (index, _, from) in &order {
+            for &other in from {
+                self.moves(*index, other);
+            }
+        }
+        order
+    }
+
+    /// How much the blocks of pictures are used by those that are coded later.
+    fn used(&mut self, order: &[(usize, usize, Vec<usize>)]) -> HashMap<usize, Vec<f32>> {
         let mut used: HashMap<usize, Vec<f32>> = HashMap::new();
-        for (index, from) in order.iter().rev() {
+        for (index, _, from) in order.iter().rev() {
             if from.is_empty() {
                 continue;
             }

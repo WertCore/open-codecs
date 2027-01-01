@@ -1138,7 +1138,7 @@ fn code_block<T: Pixel>(
     let nothing = subtract(source, source_stride, to, stride, n, &mut b.residual) * worth.weight[c];
     let flags = [cost_of(models, cbf, false), cost_of(models, cbf, true)];
     let empty = Coded { any: false, skip: false, cost: nothing + worth.of(flags[0]) };
-    if nothing == 0 {
+    if nothing == 0 || f.starved {
         return empty;
     }
     let scan = intra.map_or(0, |mode| scan_of(mode, c > 0, log2));

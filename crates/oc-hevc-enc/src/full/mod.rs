@@ -12,12 +12,14 @@ mod kernels;
 mod motion;
 mod picture;
 mod quant;
+mod rate;
 mod search;
 mod syntax;
 #[cfg(test)]
 mod tests;
 
 pub use encoder::{Encoder, EncoderConfig, Packet, Preset, RateControl};
+pub use rate::{Buffer, Statistic};
 
 use ahead::Moves;
 use block::Worth;
@@ -134,6 +136,8 @@ pub struct Frame<'a, T> {
     qp_block: u8,
     chroma_offsets: [i32; 2],
     worth: &'a [Worth; 52],
+    /// Leave out all residuals.
+    starved: bool,
     /// Take any choice instead of the best.
     stress: bool,
     seed: u32,

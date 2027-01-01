@@ -24,7 +24,7 @@ mod progress;
 mod splice;
 mod video;
 
-pub use full::{Encoder, EncoderConfig, Packet, Preset, RateControl};
+pub use full::{Buffer, Encoder, EncoderConfig, Packet, Preset, RateControl, Statistic};
 pub use mp4::mp4;
 pub use splice::{Place, Samples, SpliceEncoder};
 pub use video::{EncodedFrame, VideoConfig, VideoEncoder};
@@ -85,6 +85,9 @@ pub enum Error {
     /// Neither 8 nor 10 bits, or a picture with the other number of them, or a
     /// stream with samples or tools that are not supported.
     InvalidDepth,
+    /// A rate of pictures or bits, or a buffer, that is zero, out of range or does
+    /// not fit to the others.
+    InvalidRate,
 }
 
 impl std::fmt::Display for Error {
@@ -93,6 +96,7 @@ impl std::fmt::Display for Error {
             Error::InvalidSize => write!(f, "picture dimensions must be multiples of 64"),
             Error::InvalidQp => write!(f, "qp must be in 0..=51"),
             Error::InputTooShort => write!(f, "input does not hold a full frame"),
+            Error::InvalidRate => write!(f, "the rate of pictures or bits or the buffer is out of range"),
             Error::InvalidDepth => write!(f, "bit depth is not that of the encoder, or not 8 or 10"),
         }
     }
