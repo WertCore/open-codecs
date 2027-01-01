@@ -587,6 +587,45 @@ nothing of the format itself is open.
 
 * `tests/opus.ps1` with PowerShell, and the speed on a real x86_64 CPU.
 
+### AC-3 and E-AC-3 (#71)
+
+**Can be done as it is, once #69 is merged**
+
+* **A change of the sample rate inside a file.** What follows is silence now, as a WAVE file
+  has one rate. #69 writes another file when the format changes, and AC-3 can use the same.
+  Not done here, because it would be the same change to the same lines twice.
+
+**Needs material first**
+
+* **Objects of Dolby Atmos.** `oc-ac3` plays the channel bed and says that there is more.
+  How the objects are packed is in ETSI TS 103 420, but not how a player places them in a
+  room, and neither FFmpeg nor CoreAudio's `AudioConverter` gives output to compare with. It
+  needs a reference rendering of a public stream.
+* **Half sample rates of E-AC-3 (24, 22.05 and 16 kHz).** They decode, but no public stream,
+  no encoder and no other decoder was found, and the current edition of the standard has
+  dropped them. The decoder takes whichever of two bit allocations gives a valid frame. One
+  real stream would settle it.
+* **Angle and chaos of enhanced coupling.** Editions up to V1.3.1 describe them; V1.4.1
+  makes the fields reserved, and CoreAudio ignores them, as `oc-ac3` does. No public stream
+  uses enhanced coupling, so nobody knows whether one has them.
+
+**Cannot be solved by the decoder alone**
+
+* **Mixing of two programmes**, such as a description for the blind into the main sound.
+  `ocaudio --programme` decodes either. The levels are in the stream, but the two often come
+  in separate streams, and nothing here plays two at once.
+* **A choice of the voices of karaoke streams.** All channels come out, and the stereo mix
+  is the one of the standard's Annex C. Anything more is a control of a player, which that
+  annex leaves open.
+
+**Needs a machine**
+
+* **Speed on a real x86_64 processor.** The output is checked under Rosetta, with and
+  without AVX2. Its speed there says nothing.
+* **The player.** `oc-player` does not play AC-3 yet. PR #37 rewrites it at the moment;
+  after that, `oc_cli::sound::open` gives it the samples. Playing on Windows has to be tried
+  on Windows.
+
 ## Definition of done for each item
 
 * Feature works, or the specific unsupported case fails with a precise error.
