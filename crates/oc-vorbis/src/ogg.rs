@@ -151,10 +151,11 @@ pub struct LogicalStream {
 
 /// Split an Ogg file into its logical streams (chained streams supported,
 /// multiplexed streams rejected by name), keeping each stream's serial.
+/// A page after an EOS page always starts a new logical stream, even if it
+/// reuses the serial (a chained stream may reuse serials).
 pub fn logical_streams(data: &[u8]) -> Result<Vec<LogicalStream>, Error> {
     let pages = parse_pages(data)?;
     let mut out = Vec::new();
-    let mut serial: Option<u32> = None;
     let mut stream_pages: Vec<Page<'_>> = Vec::new();
     let flush = |stream_pages: &mut Vec<Page<'_>>, out: &mut Vec<LogicalStream>| {
         if let Some(first) = stream_pages.first() {
@@ -166,24 +167,16 @@ pub fn logical_streams(data: &[u8]) -> Result<Vec<LogicalStream>, Error> {
         }
     };
     for page in pages {
-        match serial {
-            None => {
-                serial = Some(page.serial);
-                stream_pages.push(page);
-            }
-            Some(s) if s == page.serial => stream_pages.push(page),
-            Some(_) => {
-                if stream_pages.last().is_some_and(|p| p.eos) {
-                    flush(&mut stream_pages, &mut out);
-                    serial = Some(page.serial);
-                    stream_pages.push(page);
-                } else {
-                    return Err(Error::Unsupported(
-                        "multiplexed Ogg streams (interleaved serials)",
-                    ));
-                }
+        if let Some(last) = stream_pages.last() {
+            if last.eos {
+                flush(&mut stream_pages, &mut out);
+            } else if last.serial != page.serial {
+                return Err(Error::Unsupported(
+                    "multiplexed Ogg streams (interleaved serials)",
+                ));
             }
         }
+        stream_pages.push(page);
     }
     flush(&mut stream_pages, &mut out);
     Ok(out)
