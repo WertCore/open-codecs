@@ -215,11 +215,14 @@ impl Source {
     }
 }
 
+/// The samples of an MP4 file, which pictures they are, and which are keyframes.
+type Track = (Vec<Vec<u8>>, Vec<usize>, Vec<bool>);
+
 /// What the stream is written to.
 struct Sink {
     file: BufWriter<File>,
-    /// For MP4: the samples, and which pictures they are.
-    samples: Option<(Vec<Vec<u8>>, Vec<usize>, Vec<bool>)>,
+    /// For MP4.
+    samples: Option<Track>,
     bytes: u64,
     error: [u64; 3],
     pictures: u64,

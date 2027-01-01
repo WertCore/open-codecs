@@ -187,7 +187,7 @@ impl<T: Pixel> Look<T> {
                 let place = |mv: [i32; 2]| other.at(px + mv[0] as isize, py + mv[1] as isize);
                 let cost = |mv: [i32; 2], limit: u32| sad(source, half.stride, &other.data[place(mv)..], other.stride, N, N, limit);
                 let mut best = ([0; 2], cost([0; 2], u32::MAX));
-                let mut try_one = |mv: [i32; 2], best: &mut ([i32; 2], u32)| {
+                let try_one = |mv: [i32; 2], best: &mut ([i32; 2], u32)| {
                     let mv = inside(mv);
                     if mv != best.0 {
                         // A little against vectors that only follow noise.

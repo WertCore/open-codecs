@@ -3,6 +3,8 @@
 //! control of the rate. It looks for the best way to code each block by what its
 //! bits and its errors count; [`crate::VideoEncoder`] is for speed above all.
 
+#![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+
 mod ahead;
 mod block;
 mod encoder;
@@ -11,10 +13,12 @@ mod headers;
 mod kernels;
 mod motion;
 mod picture;
+mod plan;
 mod quant;
 mod rate;
 mod search;
 mod syntax;
+mod weights;
 #[cfg(test)]
 mod tests;
 
@@ -23,8 +27,9 @@ pub use rate::{Buffer, Statistic};
 
 use ahead::Moves;
 use block::Worth;
-use motion::{Lists, Mv, Stored, Temporal, MAX_REFS};
+use motion::{Lists, Mv, Stored, Temporal};
 use syntax::Rules;
+use weights::Weights;
 
 use crate::kernels::Pixel;
 use crate::video::{chroma_qp, Plane};
@@ -35,34 +40,6 @@ pub struct Reference<T> {
     poc: i32,
     /// For blocks of 16x16.
     motion: Vec<Stored>,
-}
-
-/// Explicit weights of a slice (7.4.7.3): a factor and an offset for each list,
-/// picture and component.
-#[derive(Clone, Copy, Debug)]
-pub struct Weights {
-    /// Logarithms of the denominators for luma and chroma.
-    denominator: [u32; 2],
-    /// With offsets in the depth of the samples.
-    values: [[[(i32, i32); 3]; MAX_REFS]; 2],
-}
-
-impl Weights {
-    /// What changes nothing.
-    #[allow(non_snake_case)]
-    fn NEUTRAL(denominator: u32) -> (i32, i32) {
-        (1 << denominator, 0)
-    }
-
-    fn of(&self, list: usize, index: usize, c: usize) -> (i32, i32) {
-        self.values[list][index][c]
-    }
-}
-
-impl Default for Weights {
-    fn default() -> Self {
-        Weights { denominator: [0; 2], values: [[[(1, 0); 3]; MAX_REFS]; 2] }
-    }
 }
 
 /// How much is tried out.

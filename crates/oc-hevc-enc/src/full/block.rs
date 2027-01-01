@@ -29,7 +29,7 @@ fn place(x: usize, y: usize) -> usize {
 #[inline(always)]
 pub fn z(x: usize, y: usize) -> usize {
     const SPREAD: [u8; 16] = [0, 1, 4, 5, 16, 17, 20, 21, 64, 65, 68, 69, 80, 81, 84, 85];
-    SPREAD[x / 4 & 15] as usize | (SPREAD[y / 4 & 15] as usize) << 1
+    SPREAD[(x / 4) & 15] as usize | (SPREAD[(y / 4) & 15] as usize) << 1
 }
 
 /// What is known of 4x4 samples.
@@ -228,13 +228,13 @@ pub struct Worth {
 impl Worth {
     #[inline(always)]
     pub fn of(&self, bits: u32) -> u64 {
-        bits as u64 * self.squares >> 12
+        (bits as u64 * self.squares) >> 12
     }
 
     /// For sums of absolute differences.
     #[inline(always)]
     pub fn rough(&self, bits: u32) -> u32 {
-        (bits as u64 * self.differences >> 20) as u32
+        ((bits as u64 * self.differences) >> 20) as u32
     }
 }
 
@@ -244,6 +244,13 @@ struct Coded {
     any: bool,
     skip: bool,
     cost: u64,
+}
+
+impl Coded {
+    /// As the bits of a word of the transform tree, for a component.
+    fn bits(&self, c: usize) -> u16 {
+        (if self.any { TU_CODED[c] } else { 0 }) | (if self.skip { TU_SKIP[c] } else { 0 })
+    }
 }
 
 pub struct Worker<'a, T> {
@@ -558,7 +565,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 let sub = (c > 0) as usize;
                 let coded = self.inter_block(f, trial, c, x, y, (bx, by), n >> sub, depth);
                 cost += coded.cost;
-                word |= coded.any as u16 * TU_CODED[c] | coded.skip as u16 * TU_SKIP[c];
+                word |= coded.bits(c);
             }
             trial.tu[at..at + cells].fill(log2 as u16);
             trial.tu[at] = word;
@@ -583,7 +590,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 let coded = self.inter_block(f, trial, c, x, y, (bx, by), 4, depth);
                 sum += coded.cost;
                 let bits = TU_CODED[c] | TU_SKIP[c];
-                trial.tu[at] = trial.tu[at] & !bits | coded.any as u16 * TU_CODED[c] | coded.skip as u16 * TU_SKIP[c];
+                trial.tu[at] = (trial.tu[at] & !bits) | coded.bits(c);
             }
         }
         if sum < cost || f.stress {
@@ -876,7 +883,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
             let coded = self.intra_block(f, trial, 0, (x, y), (bx, by), n, mode, line, depth);
             cost += coded.cost;
             trial.tu[at..at + cells].fill(log2 as u16);
-            trial.tu[at] |= coded.any as u16 * TU_CODED[0] | coded.skip as u16 * TU_SKIP[0];
+            trial.tu[at] |= coded.bits(0);
             let go_on = if f.stress { self.random.below(2) == 0 } else { (f.tools.split_intra || f.rules.intra_only) && coded.any };
             if !split || !go_on {
                 self.near.fill(px, py, n, n, Cell { flags: CODED | INTRA, mode, ..Cell::default() });
@@ -979,7 +986,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
             let line = self.around(f, c, px / 2, py / 2, n / 2);
             let coded = self.intra_block(f, trial, c, origin, (bx, by), n / 2, mode, line, depth);
             cost += coded.cost;
-            trial.tu[at] |= coded.any as u16 * TU_CODED[c] | coded.skip as u16 * TU_SKIP[c];
+            trial.tu[at] |= coded.bits(c);
         }
         self.near.fill(px, py, n, n, Cell { flags: CODED | INTRA, ..Cell::default() });
         cost

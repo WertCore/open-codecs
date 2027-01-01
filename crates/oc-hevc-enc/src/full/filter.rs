@@ -32,9 +32,12 @@ pub struct Offsets {
     pub tc: i32,
 }
 
-/// Deblocks a picture (8.7.2), on `threads`.
+/// Calls a function for every index below a number, on several threads.
+pub type Each<'a> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + 'a;
+
+/// Deblocks a picture (8.7.2).
 pub fn deblock<T: Pixel>(
-    planes: &mut [Plane<T>; 3], edges: &Edges, offsets: Offsets, chroma: [i32; 2], depth: u32, each: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+    planes: &mut [Plane<T>; 3], edges: &Edges, offsets: Offsets, chroma: [i32; 2], depth: u32, each: &Each,
 ) {
     let height = planes[0].height;
     const ROWS: usize = 64;
@@ -134,7 +137,7 @@ impl Pass<'_> {
                 if limits[0].tc | limits[0].beta | limits[1].tc | limits[1].beta == 0 {
                     continue;
                 }
-                let at = ((4 * y4 - start) >> sub) * stride + lead * stride + PAD + (4 * x4 >> sub);
+                let at = ((4 * y4 - start) >> sub) * stride + lead * stride + PAD + ((4 * x4) >> sub);
                 filter_edge(data, at, stride, self.vertical, self.c > 0, both, &limits, self.depth);
             }
         }

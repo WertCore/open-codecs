@@ -6,8 +6,7 @@ use oc_hevc::contexts::*;
 use oc_hevc::residual::{last_sig_ctx, scan_order, CTX_IDX_MAP, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 
 use super::motion::{Motion, Mv};
-use crate::cabac::Cabac;
-use crate::{NEXT_LPS, NEXT_MPS};
+use crate::cabac::{Cabac, NEXT_LPS, NEXT_MPS};
 
 /// Takes bins.
 pub trait Coder {

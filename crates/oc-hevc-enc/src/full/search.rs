@@ -84,7 +84,6 @@ struct Found {
     mv: Mv,
     /// Which predictor is closer.
     near: usize,
-    bits: u32,
     /// With the bits for the vector and picture.
     cost: u32,
 }
@@ -205,8 +204,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 }
             }
         }
-        let (bits, near) = rate(fine.0, known);
-        Found { mv: fine.0, near, bits: bits + extra, cost: fine.1 }
+        Found { mv: fine.0, near: rate(fine.0, known).1, cost: fine.1 }
     }
 
     /// Takes the place between samples where a parabola through the differences
@@ -231,7 +229,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
         let offset = [quarters(side(-4, 0), side(4, 0)), quarters(side(0, -4), side(0, 4))];
         let guess = at.clamp(f, [mx.saturating_add(offset[0]), my.saturating_add(offset[1])]);
         let mut fine = (best.0, self.exact(f, at, &motion(best.0)) + price(best.0));
-        let mut tried = |worker: &mut Self, mv: Mv, fine: &mut (Mv, u32)| {
+        let tried = |worker: &mut Self, mv: Mv, fine: &mut (Mv, u32)| {
             let price = price(mv);
             if mv != best.0 && price < fine.1 {
                 let cost = worker.exact(f, at, &motion(mv)) + price;
@@ -253,13 +251,12 @@ impl<'a, T: Pixel> Worker<'a, T> {
             let mv = at.clamp(f, [center[0].saturating_add(dx), center[1].saturating_add(dy)]);
             tried(self, mv, &mut fine);
         }
-        let (bits, near) = rate(fine.0, known);
-        Found { mv: fine.0, near, bits: bits + extra, cost: fine.1 }
+        Found { mv: fine.0, near: rate(fine.0, known).1, cost: fine.1 }
     }
 
     /// The best motion for a prediction block, without merging, and its cost.
     fn motion(&mut self, f: &Frame<'a, T>, at: Area, place: &Place, whole: bool) -> (Pu, u32) {
-        let mut best = [(Found { mv: [0; 2], near: 0, bits: 0, cost: u32::MAX }, 0, [[0; 2]; 2]); 2];
+        let mut best = [(Found { mv: [0; 2], near: 0, cost: u32::MAX }, 0, [[0; 2]; 2]); 2];
         for list in 0..1 + f.rules.b_slice as usize {
             for index in 0..if self.planning { 1 } else { f.lists.count[list] } {
                 let known = predictors(&self.near, &f.lists, &f.temporal, place, list, index);
@@ -475,7 +472,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 self.decided(f, x, y, &cu);
                 return whole;
             }
-            let still = (size * size) as u64 * worth.differences * f.tools.still >> 16;
+            let still = ((size * size) as u64 * worth.differences * f.tools.still) >> 16;
             if whole as u64 > still {
                 let (pu, cost) = self.motion(f, at, &place, true);
                 if cost < whole {
