@@ -43,7 +43,7 @@ These rules are non-negotiable for all current and future codecs.
 | HEVC / H.265 decoder | Working: Main and Main 10, 4:2:0, 4:2:2 and 4:4:4, slices and dependent slice segments, WPP, tiles, SPS and PPS scaling lists, PCM, and the range extension tools except extended precision, up to 12 bits; bit exact vs FFmpeg on all 186 JCT-VC conformance streams of the FATE suite that FFmpeg decodes |
 | H.264 / AVC decoder (`oc-avc`) | Baseline, Main and High profiles, progressive 4:2:0 and 4:0:0 at 8 bits: CAVLC and CABAC; I, P and B slices with every partition and sub-partition; intra 4x4/8x8/16x16 and I_PCM; 4x4 and 8x8 transforms with scaling matrices; spatial and temporal direct; explicit, implicit and default weighted prediction; multiple slices, constrained intra, list modification, MMCO, long-term references and gaps in `frame_num`; POC types 0, 1 and 2; frame pictures of field-capable sequences; cropping; deblocking. Bit-exact on every accepted stream: all 101 decodable ITU-T H.264.1 conformance bitstreams match FFmpeg (`tests/avc_conformance.ps1`), 95 of them also the JM reference YUV shipped with them (93 through the script's `-jm` option, two monochrome streams compared in luma by hand); `tests/avc.ps1` adds 40 libx264 and hand-built clips (including two SPS switches), a damaged stream that must be reported and 5 named rejections; eight VideoToolbox-encoded streams match too; `cargo test -p oc-avc` pins 13 committed clips by hash, single- and frame-threaded. Field pictures, MBAFF, 4:2:2/4:4:4, bit depth != 8, lossless transform bypass, FMO/ASO, SP/SI, data partitioning, redundant pictures and SVC/MVC are rejected by name (the other 94 conformance bitstreams). NEON/SSE2 kernels and frame threading; needs fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, x86_64 not compared: see Design notes and Known gaps. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
 | MP4 / ISOBMFF demuxer | Working: progressive files, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset); single-track `hvc1` muxer (`oc_mp4::mux`) used by the encoder |
-| Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocvp8decode` (V_VP8), `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
+| Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), BlockGroup DiscardPadding (signed), CRC-32 verification, Cues index, path-based `OwnedMovie::open_file`, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocvp8decode` (V_VP8), `ocav1decode`, `ocaudio` (AAC/MP3/Vorbis) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
 | MPEG-TS demuxer (`oc-ts`) | Working: dependency-free 188-byte transport packets, PAT/PMT (including PMT before PAT), PES reassembly, adaptation fields (discontinuity, random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS and 27 MHz PCR unwrapping, multiple programs, registration descriptors and bitstream classification for private-data AVC/HEVC/VP9/AV1, named errors for scrambling, continuity loss and truncation; wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe`, and `oc_codecs::for_mpegts` for the video registry; bit-exact video against FFmpeg and aligned audio matching within 1e-4 on generated TS files (`tests/ts.ps1`); 192-byte M2TS and 204-byte Reed-Solomon framing rejected by name |
 | AVI demuxer (`oc-avi`) | Working: dependency-free RIFF/AVI `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML `dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding, `idx1` offset and keyframe resolution (checking the `movi` fourcc, data and list bases with a sequential fallback), video FOURCC and audio WAVEFORMATEX/extensible codec mapping, video/audio extradata, and per-stream nanosecond timestamps from `dwScale`/`dwRate` (fixed-size audio accumulates sample bytes). Wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp8decode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3/MPEG audio/PCM/float) and `ocprobe`, and into `oc_codecs::for_avi_codec`/`for_avi_track`; bit-exact video and sample-identical audio against FFmpeg on generated AVIs (`tests/avi.ps1`). RF64, OpenDML `AVIX` segments and `indx`/`ix##` extended indexes are rejected by name |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
@@ -53,6 +53,7 @@ These rules are non-negotiable for all current and future codecs.
 | HEVC encoder | Working for 4:2:0 with 8 and 10 bits, even sizes from 2x2 to 8192x8192: `oc-hevc-enc` (`ochevcenc`). `Encoder` has coding blocks from 64 to 8, all divisions into prediction blocks (2NxN, Nx2N, asymmetric, intra NxN), a residual quadtree, merging and vector prediction with temporal candidates, up to three references, B pictures in up to three layers, explicit weights for luma and chroma, sample adaptive offsets, hidden signs, transform skip, levels chosen by their cost, quantisers by block, slices, wavefronts, lossless, keyframes at scene cuts; constant quantiser or quality, mean bit rate in one or two passes, receiver buffers with constant or variable rate and their messages. See [The HEVC encoder](#the-hevc-encoder). `VideoEncoder` codes one picture at a time without delay and as fast as possible: blocks of 16 and 32 with vectors of quarter samples, and deblocking. On eight threads of an Apple M2 a 4K picture takes about 24 ms with 8 bits and 32 ms with 10. `SpliceEncoder` codes pictures for a place in a stream that another encoder made, with its sequence parameter set and without loss (`cu_transquant_bypass_flag`), so that later pictures can still refer to them. Not there: 4:2:2, 4:4:4, more than 10 bits, interlace, tiles, scaling lists, PCM blocks, long-term references, open groups of pictures |
 | AAC-LC encoder (`oc-aac-enc`) | Working: window switching, masking thresholds, M/S by band, average bit rate; mono to 7.1 at all 13 sample rates. 62,400 packets of random spectra decode alike in FFmpeg, CoreAudio (not 7350 Hz, which it does not open) and `oc-aac`, with differences below -130 dB of the loudest sample. No TNS, PNS, intensity stereo, SBR or constant bit rate |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
+| Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams and chained streams with different parameters are rejected by name. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer |
 | HEIF/HEIC still images and sequences (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. `uncC` block packing and Brotli/zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, compact `mini` (Annex O, incl. HDR metadata and gain-map signalling), `msf1` image sequences, ICC matrix/TRC colour management, `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM/raw, built on `oc-hevc`/`oc-av1`; no external codec libraries |
@@ -178,6 +179,7 @@ crates/oc-ts     MPEG-TS demuxer: PAT/PMT, PES, adaptation fields, PCR/PTS
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
 crates/oc-aac-enc AAC-LC encoder: MDCT, masking, quantisation, noiseless coding
 crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
+crates/oc-vorbis Vorbis I decoder: Ogg framing, codebooks, floor 1, residue, MDCT
 crates/oc-wav    RIFF/WAVE reader and 16-bit PCM writer
 crates/oc-heif   HEIF/HEIC still-image reader (hvc1/grid) with PNG/PPM output
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
@@ -189,7 +191,8 @@ crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-fuzz   what the fuzz examples of the codecs share
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
-                 ocaudio (AAC/MP4/WAV to WAV/raw), ocheic (HEIC to PNG/PPM), ocmp3decode
+                 ocaudio (AAC/MP3/Vorbis/MP4/MKV/AVI/TS/WAV to WAV/raw),
+                 ocheic (HEIC to PNG/PPM), ocmp3decode, ocvorbisdecode (Ogg Vorbis)
 tests/           regression suite and clip generators (PowerShell)
 install.ps1 per-user install; registers every codec the registry reports
 uninstall.ps1    removes every registry key and file the install created
@@ -602,15 +605,18 @@ reconstruction, so `ns/bin` is only meaningful alongside the other stages.
 
 ## Audio and still images
 
-`ocaudio` decodes AAC (ADTS, or the AAC track of an MP4/M4A), MP3 and WAVE
-files, and `ocheic` decodes HEIF/HEIC stills. All are dependency-free and use
-the same decoder crates the registry and the native player use.
+`ocaudio` decodes AAC (ADTS, or the AAC track of an MP4/M4A), MP3, Vorbis
+(Ogg or a Matroska `A_VORBIS` track) and WAVE files, and `ocheic` decodes
+HEIF/HEIC stills. All are dependency-free and use the same decoder crates the
+registry and the native player use.
 
 ```
 ocaudio input.aac output.wav          # 16-bit PCM WAVE
 ocaudio input.aac output.f32 --raw    # interleaved little-endian f32
 ocaudio input.m4a output.f32 --raw    # MP4 audio, our own demuxer
+ocaudio input.ogg output.f32 --raw    # Ogg/Vorbis (or Matroska A_VORBIS)
 ocaudio input.wav output.wav          # container/transcode check
+ocvorbisdecode input.ogg output.f32 --raw   # Ogg/Vorbis only, raw f32
 ocheic  input.heic output.png         # PNG (default), or .ppm / .rgb
 ```
 
@@ -620,6 +626,30 @@ an ADTS header, so `ocaudio` takes the `AudioSpecificConfig` from the track's
 subtracts the composition offset an encoder declares on its first sample,
 which is the AAC priming run; without that the output carries a silent
 1024-sample lead-in and runs one frame longer than a player's.
+
+`oc-vorbis` is a from-scratch Vorbis I decoder. It reads Ogg pages
+(RFC 3533) and verifies each page's CRC-32 and `continued` flag, reassembles
+packets across pages, decodes chained streams (those with different stream
+parameters are rejected by name), and parses the Matroska `A_VORBIS` packed
+headers. Huffman codebooks (scalar and VQ), floor 1 curve synthesis, residue
+formats 0/1/2, channel coupling, inverse MDCT with the Vorbis window and
+mixed-block overlap-add follow the Vorbis I specification; the trailing
+samples past the final granule position are trimmed as a player does. The
+inverse MDCT evaluates the specification's cosine kernel through a cached
+radix-2 FFT (one O(n log n) transform per channel per block, twiddle tables
+and scratch buffers reused), and measures faster than FFmpeg's decoder on a
+30 s stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Output channels
+are permuted from Vorbis stream order to WAVE order (`§4.3.9`) for 1–8
+channels (3.0, quad, 5.0, 5.1, 6.1 and 7.1 all checked against FFmpeg).
+Floor type 0 (line spectral pairs) with a non-zero amplitude is rejected by
+name (`unsupported Vorbis feature: floor type 0 (LSP) curve synthesis`); a
+zero-amplitude floor-0 channel carries no curve and decodes as unused.
+Multiplexed Ogg serials are rejected by name; `tests/vorbis.ps1` checks
+mono, stereo and every defined channel layout, 8–48 kHz, quality 0–9,
+silence, clicks, sweeps and noise against FFmpeg (correlation 1.000000, max
+diff ≤ 3.6e-7), plus `ocvorbisdecode` WAVE output (16-bit PCM and
+`--float`), Matroska `A_VORBIS` (discarding `DiscardPadding`, keeping
+`CodecDelay` as the Vorbis seek pre-roll) and `ocprobe` parsing.
 
 `oc-aac` covers AAC-LC only. It rejects SBR/parametric stereo, coupling
 channels, 960-frame AAC and the Main/LTP/SSR object types by name rather than
@@ -773,6 +803,15 @@ those scripts remux the streams bit-for-bit from MKV and use FFmpeg's MKV
 decode as the oracle. It also checks `ocprobe` and named rejections for
 192-byte M2TS, 204-byte Reed-Solomon framing, truncation and unsupported
 AC-3 audio.
+
+`tests\vorbis.ps1` generates Ogg/Vorbis fixtures with FFmpeg's libvorbis
+encoder (mono, stereo, 3.0, quad, 5.0, 5.1, 6.1 and 7.1, 8–48 kHz, quality
+0–9, silence, clicks, sweeps and noise) and compares `ocvorbisdecode`'s raw
+f32 output with FFmpeg's Vorbis decode over the common span (correlation
+1.000000, max diff ≤ 3.6e-7); it also checks `ocvorbisdecode`'s 16-bit PCM
+and `--float` WAVE output through `oc-wav`, `ocaudio` on Ogg and Matroska
+`A_VORBIS` (Matroska `DiscardPadding` tail trim, no `CodecDelay` trim for
+Vorbis) and `ocprobe`'s Ogg/Vorbis report.
 
 `tests\avi.ps1` generates RIFF/AVI files with FFmpeg (HEVC, AVC, VP8, VP9,
 AV1, AAC, MP3, PCM and a HEVC+MP3 two-track file) and checks that the CLIs
@@ -1047,6 +1086,12 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   `tests/avc_conformance.ps1` expects to be rejected by name. Frame
   pictures in sequences that allow fields (`frame_mbs_only_flag=0`)
   decode
+* Vorbis (`oc-vorbis`): floor type 0 (LSP) with non-zero amplitude is
+  rejected by name (the spec documents it as unused by encoders since
+  beta 4); multiplexed Ogg streams and chained streams with differing
+  parameters are rejected by name; a Matroska `A_VORBIS` track with anything
+  other than the three packed headers is rejected. The encoder side is out
+  of scope
 * AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
 * HEIF: Brotli/zlib/deflate generic compression, `uncC` block packing,

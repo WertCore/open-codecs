@@ -31,3 +31,4 @@ oc-aac = { path = "../oc-aac" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
 oc-player = { path = "../oc-player" }
+oc-vorbis = { path = "../oc-vorbis" }
