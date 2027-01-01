@@ -643,9 +643,9 @@ mod audio_tests {
             let mut entry = audio_entry(&[]);
             entry[..4].copy_from_slice(b"fLaC");
             entry[13] = version;
-            entry.extend(b"\0\0\0\x0fdfLa\0\0\0\0abc");
+            entry.extend(b"\0\0\0\x20dfLa\0\0\0\0these are 20 letters");
             let entry = SampleEntry::parse_sound(&entry).unwrap();
-            assert_eq!(entry.flac_blocks.as_deref(), Some(&b"abc"[..]));
+            assert_eq!(entry.flac_blocks.as_deref(), Some(&b"these are 20 letters"[..]));
         }
     }
 
