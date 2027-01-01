@@ -1,7 +1,7 @@
 //! DTS and DTS-HD: what a stream is, and its decoder for [`crate::sound`].
 
-use oc_dts::substream::{component, Substream};
-use oc_dts::{stream, Decoder, Error, Frame, Options, Profile, Samples};
+use oc_dts::substream::{component, Asset, Substream};
+use oc_dts::{stream, Contents, Decoder, Error, Frame, Options, Profile, Samples};
 
 /// What the decoder makes of the start of a track.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +20,8 @@ pub struct Info {
     pub unit: usize,
     /// Why the track does not decode, or not completely.
     pub problem: Option<Error>,
+    /// The audio assets and presentations there are.
+    pub contents: Contents,
 }
 
 /// `A_DTS`, `A_DTS/EXPRESS` and `A_DTS/LOSSLESS`.
@@ -40,8 +42,10 @@ pub fn describe<'a>(units: impl Iterator<Item = &'a [u8]>, options: Options) -> 
 /// ones have. The most common description is that of the stream.
 pub struct Describer {
     decoder: Decoder,
+    options: Options,
     found: Vec<(Info, usize)>,
     undecodable: Option<Info>,
+    contents: Contents,
 }
 
 impl Describer {
@@ -51,17 +55,25 @@ impl Describer {
     pub fn new(options: Options) -> Describer {
         Describer {
             decoder: Decoder::with_options(options),
+            options,
             found: Vec::new(),
             undecodable: None,
+            contents: Contents::default(),
         }
     }
 
     pub fn add(&mut self, unit: &[u8]) {
+        // Not every unit has to list them.
+        let contents = Contents::of(unit);
+        let size = |contents: &Contents| (contents.assets.len(), contents.presentations.len());
+        if size(&contents) > size(&self.contents) {
+            self.contents = contents;
+        }
         let info = match self.decoder.decode_frame(unit) {
             Ok(frame) => Info::from(&frame),
             Err(error) => {
                 if self.undecodable.is_none() {
-                    self.undecodable = undecodable(unit, error);
+                    self.undecodable = undecodable(unit, error, self.options.asset);
                 }
                 return;
             }
@@ -82,12 +94,14 @@ impl Describer {
 
     pub fn finish(self) -> Option<Info> {
         let common = self.found.into_iter().max_by_key(|(_, count)| *count);
-        common.map(|(info, _)| info).or(self.undecodable)
+        let mut info = common.map(|(info, _)| info).or(self.undecodable)?;
+        info.contents = self.contents;
+        Some(info)
     }
 }
 
 /// What the headers say about a unit that does not decode.
-fn undecodable(unit: &[u8], error: Error) -> Option<Info> {
+fn undecodable(unit: &[u8], error: Error, asset: u8) -> Option<Info> {
     let (core, list) = stream::substreams(unit)?;
     let mut info = Info {
         profile: Profile::Core,
@@ -100,13 +114,18 @@ fn undecodable(unit: &[u8], error: Error) -> Option<Info> {
         beyond: false,
         unit: 0,
         problem: Some(error),
+        contents: Contents::default(),
     };
     let range = match (core, list.first()) {
         (None, Some(range)) => range.start..range.end.min(unit.len()),
         _ => return Some(info),
     };
     let substream = Substream::read(unit.get(range)?, None).ok()?;
-    let asset = substream.assets.first()?;
+    let assets = Contents::of(unit).assets;
+    let asset = assets.get(usize::from(asset)).and_then(Option::as_ref);
+    let Some(asset) = asset else {
+        return Some(info);
+    };
     if asset.components & component::LBR != 0 {
         info.profile = Profile::Express;
     }
@@ -137,6 +156,7 @@ impl Info {
             beyond: frame.beyond,
             unit: frame.len(),
             problem: frame.dropped.clone(),
+            contents: Contents::default(),
         }
     }
 
@@ -164,6 +184,48 @@ impl std::fmt::Display for Info {
             self.channels
         )
     }
+}
+
+/// What the descriptor of an audio asset says, as `comments, eng, 2 ch, 48000 Hz`.
+pub fn asset_name(asset: Option<&Asset>) -> String {
+    // Table 7-8.
+    const KINDS: [&str; 15] = [
+        "music",
+        "effects",
+        "dialogue",
+        "comments",
+        "for the visually impaired",
+        "for the hearing impaired",
+        "isolated music",
+        "music and effects",
+        "dialogue and comments",
+        "effects and comments",
+        "isolated music and comments",
+        "isolated music and effects",
+        "karaoke",
+        "music, effects and dialogue",
+        "complete",
+    ];
+    let Some(asset) = asset else {
+        return "core without a descriptor".into();
+    };
+    let Some(details) = &asset.details else {
+        return "without details".into();
+    };
+    let kind = details.kind.and_then(|kind| KINDS.get(kind as usize));
+    let mut parts: Vec<String> = kind.map(|kind| kind.to_string()).into_iter().collect();
+    // Three letters, or anything in a damaged file.
+    let language = details.language.filter(|l| l.iter().all(u8::is_ascii_alphabetic));
+    parts.extend(language.map(|l| l.iter().map(|&b| char::from(b)).collect()));
+    parts.push(format!("{} ch", details.channels));
+    parts.push(format!("{} Hz", details.sample_rate));
+    parts.push(format!("{} bit", details.bits));
+    let text = details.text.iter().flat_map(|text| text.chars());
+    let text: String = text.filter(|c| !c.is_control()).take(80).collect();
+    if !text.is_empty() {
+        parts.push(format!("\"{text}\""));
+    }
+    parts.join(", ")
 }
 
 /// Samples of a WAVE file, or of raw floats.
@@ -266,6 +328,12 @@ impl Dts {
         }
         if info.beyond {
             notes.push("only the channel bed is decoded; the stream has more (DTS:X)".into());
+        }
+        let others = info.contents.assets.len().saturating_sub(1);
+        if others > 0 && self.options.presentation.is_none() {
+            notes.push(format!(
+                "{others} other audio asset(s) in the stream, see --programme and --presentation"
+            ));
         }
         if let Some(reason) = &self.reason {
             let count = self.partial;

@@ -151,6 +151,8 @@ pub struct Switches {
     pub crc_present: bool,
     pub lossless_steps: bool,
     pub sync_every_part: bool,
+    /// The last subsubframe has the word, too.
+    pub sync_at_end: bool,
 }
 
 /// Side information of one channel in one subframe (Table 5-28).
@@ -407,7 +409,8 @@ pub fn read_audio(
                 }
             }
         }
-        if part + 1 == subframe.parts || switches.sync_every_part {
+        let is_last = part + 1 == subframe.parts && switches.sync_at_end;
+        if is_last || switches.sync_every_part {
             check_sync(r)?;
         }
     }
