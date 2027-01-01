@@ -11,9 +11,13 @@
 //! element IDs keep their marker bits, sizes strip them (all-ones
 //! data bits mean "unknown size", i.e. extends to the parent).
 
+mod index;
 pub mod mux;
 
 use std::fmt;
+
+use index::{belongs_to_cluster, belongs_to_segment, known_in_segment, starts_again, ID_VOID};
+pub use index::{IndexedMovie, Place, Source};
 
 /// Errors the demuxer can return.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +79,16 @@ pub struct Track<'a> {
     /// Coded pixel width/height for video tracks (0 when absent).
     pub width: u32,
     pub height: u32,
+    /// Primaries, transfer characteristics and matrix coefficients of the
+    /// `Colour` element as numbers of ITU-T H.273, 2 when absent.
+    pub color: [u8; 3],
+    /// Whether its `Range` says that samples use all values.
+    pub full_range: bool,
+    /// The display that the video was made on, when known: x and y of red, green,
+    /// blue and white, and its highest and lowest light in cd/m2.
+    pub mastering: Option<[f64; 10]>,
+    /// The brightest pixel and the brightest picture on average, in cd/m2.
+    pub content_light: Option<[u16; 2]>,
     /// Audio sampling frequency in Hz (0.0 when absent).
     pub sample_rate: f64,
     pub channels: u32,
@@ -105,6 +119,10 @@ pub struct Sample<'a> {
     /// The block's Discardable flag was set: the frame is not needed
     /// to decode any other frame and may be dropped by consumers.
     pub discardable: bool,
+    /// BlockGroup DiscardPadding in nanoseconds: positive values are
+    /// silent samples added at the end of the block (gapless trimming),
+    /// negative values are samples to drop at its start.
+    pub discard_padding_ns: i64,
 }
 
 /// One Cues entry: a keyframe-ish position for seeking.
@@ -159,6 +177,16 @@ const ID_FLAG_DEFAULT: u32 = 0x88;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_MATRIX: u32 = 0x55B1;
+const ID_RANGE: u32 = 0x55B9;
+const ID_TRANSFER: u32 = 0x55BA;
+const ID_PRIMARIES: u32 = 0x55BB;
+const ID_MAX_CLL: u32 = 0x55BC;
+const ID_MAX_FALL: u32 = 0x55BD;
+const ID_MASTERING: u32 = 0x55D0;
+/// The first of ten in a row, up to `LuminanceMin`.
+const ID_PRIMARY_R_X: u32 = 0x55D1;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
@@ -169,6 +197,7 @@ const ID_SIMPLE_BLOCK: u32 = 0xA3;
 const ID_BLOCK_GROUP: u32 = 0xA0;
 const ID_BLOCK: u32 = 0xA1;
 const ID_BLOCK_DURATION: u32 = 0x9B;
+const ID_DISCARD_PADDING: u32 = 0x75A2;
 const ID_CUES: u32 = 0x1C53_BB6B;
 const ID_CUE_POINT: u32 = 0xBB;
 const ID_CUE_TIME: u32 = 0xB3;
@@ -191,14 +220,22 @@ struct Elem {
     end: usize,
 }
 
+impl Elem {
+    /// Whether all of it is in its parent, and in the file.
+    fn is_whole(&self) -> bool {
+        self.size == UNKNOWN_SIZE || (self.end - self.start) as u64 == self.size
+    }
+}
+
 /// Reads one EBML element header at `pos` within `data[..limit]`, where `limit`
 /// is the end of the parent.
 ///
 /// An element that says it goes on after its parent ends with it. Its bytes are
 /// part of the parent (RFC 8794, 2 and 6.2), and elements in a row that all
 /// reached the same place would have it read once for each. Damaged files have
-/// such elements, and what is left of them can still be played, so this is not an
-/// error; a size past the end of the file is one.
+/// such elements, and so does one that ends early, as a recording that was
+/// interrupted. What is there of them can still be played, so this is not an
+/// error; [`Elem::is_whole`] tells.
 fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
     if pos >= limit {
         return Ok(None);
@@ -240,13 +277,10 @@ fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
     if start > limit {
         return Err(Error::Truncated("element size"));
     }
-    if size != UNKNOWN_SIZE && size > (data.len() - start) as u64 {
-        return Err(Error::Truncated("element payload"));
-    }
     let end = match size {
         UNKNOWN_SIZE => limit,
         // No larger than the data, so it is a `usize`.
-        size => limit.min(start + size as usize),
+        size => start + size.min((limit - start) as u64) as usize,
     };
     #[cfg(test)]
     tests::count_work(1);
@@ -261,12 +295,31 @@ fn read_element(data: &[u8], pos: usize, limit: usize) -> Result<Option<Elem>> {
 
 fn elem_uint(data: &[u8], e: &Elem) -> u64 {
     #[cfg(test)]
-    tests::count_work(e.end - e.start);
+    tests::count_work(8);
+    // A number has up to eight octets (RFC 8794, 7.2).
     let mut v = 0u64;
-    for &b in &data[e.start..e.end.min(data.len())] {
+    for &b in &data[e.start..e.end.min(e.start + 8)] {
         v = (v << 8) | b as u64;
     }
     v
+}
+
+/// Reads a big-endian signed integer element (two's complement).
+fn elem_int(data: &[u8], e: &Elem) -> i64 {
+    let bytes = &data[e.start..e.end.min(data.len())];
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut value = 0u64;
+    for &b in bytes {
+        value = (value << 8) | b as u64;
+    }
+    let bits = bytes.len().min(8) * 8;
+    if bits < 64 && (value >> (bits - 1)) & 1 != 0 {
+        (value | (!0u64 << bits)) as i64
+    } else {
+        value as i64
+    }
 }
 
 fn elem_float(data: &[u8], e: &Elem) -> f64 {
@@ -335,6 +388,7 @@ fn read_vint_unsigned(data: &[u8], pos: usize) -> Result<(u64, usize)> {
 /// The most tracks and cue points of a file, in all its segments.
 const MAX_TRACKS: usize = 1000;
 const MAX_CUES: usize = 1_000_000;
+const TOO_MANY_CUES: &str = "cues, which have over 1000000";
 /// The longest text that is kept.
 const MAX_STRING: usize = 1024;
 
@@ -364,7 +418,7 @@ impl<'a> Movie<'a> {
             return Err(Error::NotMkv);
         }
         let mut pos = ebml.start;
-        while let Some(child) = read_element(data, pos, ebml.end)? {
+        while let Ok(Some(child)) = read_element(data, pos, ebml.end) {
             const ID_DOC_TYPE: u32 = 0x4282;
             if child.id == ID_DOC_TYPE {
                 movie.doc_type = elem_string(data, &child);
@@ -384,11 +438,15 @@ impl<'a> Movie<'a> {
         // walked twice: Info/Tracks first (wherever they sit among
         // the children), then its clusters, so a Tracks element
         // after a Cluster still describes that cluster's samples.
-        let mut pos = pos;
+        let mut pos = ebml.end;
         let mut saw_segment = false;
         while pos < data.len() {
-            let seg = match read_element(data, pos, data.len())? {
-                Some(e) if e.id == ID_SEGMENT => e,
+            let seg = match read_element(data, pos, data.len()) {
+                Ok(Some(e)) if e.id == ID_SEGMENT => e,
+                Ok(Some(e)) if e.id == ID_VOID => {
+                    pos = e.end;
+                    continue;
+                }
                 _ => break,
             };
             saw_segment = true;
@@ -561,11 +619,21 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
     let mut clusters: Vec<Elem> = Vec::new();
     let mut duration_units: Option<f64> = None;
     let mut raw_cues: Vec<(u64, u64, u64, Option<u64>, Option<u64>)> = Vec::new();
-    let mut pos = skip_crc(data, seg.start, seg.end)?;
+    // Info and tracks have checksums of their own. That of the segment is for
+    // the clusters as well, which are played with errors, too.
+    let mut pos = after_crc(data, seg.start, seg.end);
     while pos < seg.end {
-        let child = match read_element(data, pos, seg.end)? {
-            Some(c) => c,
-            None => break,
+        let child = match read_element(data, pos, seg.end) {
+            Ok(Some(child)) if known_in_segment(child.id) || child.is_whole() => child,
+            // Damage. Everything else that is of use is in the clusters
+            // (RFC 9559, 5.1.3: each one can be decoded without the others).
+            _ => match next_start(data, pos + 1, seg.end) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            },
         };
         match child.id {
             ID_INFO => {
@@ -596,11 +664,23 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
                 }
             }
             ID_CLUSTER => {
-                clusters.push(child);
+                let (end, next) = cluster_end(data, &child, seg.end);
+                // What is read of it and what is next are never the same.
+                debug_assert!(child.start <= end && end <= next && child.pos < next);
+                clusters.push(Elem { end, ..child });
+                pos = next;
+                continue;
             }
             ID_CUES => {
-                let room = MAX_CUES - movie.cues.len();
-                parse_cues(data, &child, seg.pos, room, &mut raw_cues)?;
+                let (room, before) = (MAX_CUES - movie.cues.len(), raw_cues.len());
+                match parse_cues(data, &child, seg.pos, room, &mut raw_cues) {
+                    Err(Error::Truncated(TOO_MANY_CUES)) => {
+                        return Err(Error::Truncated(TOO_MANY_CUES));
+                    }
+                    // Nothing that is needed to play the file.
+                    Err(_) => raw_cues.truncate(before),
+                    Ok(()) => {}
+                }
             }
             _ => {}
         }
@@ -627,6 +707,63 @@ fn parse_segment<'a>(data: &'a [u8], seg: &Elem, movie: &mut Movie<'a>) -> Resul
         });
     }
     Ok(())
+}
+
+/// [`skip_crc`] without a look at the checksum.
+fn after_crc(data: &[u8], start: usize, end: usize) -> usize {
+    match read_element(data, start, end) {
+        Ok(Some(first)) if first.id == 0xBF => first.end,
+        _ => start,
+    }
+}
+
+/// Where there is something to play again at or after `pos`.
+fn next_start(data: &[u8], pos: usize, limit: usize) -> Option<usize> {
+    let rest = data.get(pos..limit)?;
+    let found = (0..rest.len()).find(|&at| starts_again(&rest[at..]));
+    #[cfg(test)]
+    tests::count_work(found.unwrap_or(rest.len()));
+    found.map(|at| pos + at)
+}
+
+/// Where a cluster ends, and where to read on. Its size says so unless it is
+/// unknown or something else is in that place than there can be.
+fn cluster_end(data: &[u8], cluster: &Elem, limit: usize) -> (usize, usize) {
+    let follows = |pos: usize| {
+        pos == limit
+            || matches!(read_element(data, pos, limit), Ok(Some(e)) if known_in_segment(e.id))
+    };
+    if cluster.size != UNKNOWN_SIZE && cluster.is_whole() && follows(cluster.end) {
+        return (cluster.end, cluster.end);
+    }
+    let mut pos = cluster.start;
+    let mut last = pos;
+    while let Ok(Some(child)) = read_element(data, pos, cluster.end) {
+        if belongs_to_segment(child.id) {
+            return (pos, pos);
+        }
+        // Nothing in a cluster can be of unknown size, and something unknown has
+        // to be followed by something known (RFC 8794, 6.2).
+        if !child.is_whole() || child.size == UNKNOWN_SIZE {
+            break;
+        }
+        if !belongs_to_cluster(child.id) {
+            let next = read_element(data, child.end, cluster.end).ok().flatten();
+            let known = next.is_some_and(|e| belongs_to_cluster(e.id) || belongs_to_segment(e.id));
+            if !known && child.end < cluster.end {
+                break;
+            }
+        }
+        last = pos;
+        pos = child.end;
+    }
+    if follows(pos) {
+        return (pos, pos);
+    }
+    // The size of the last one can be what is wrong, and cover what comes next.
+    // Then that is not a part of this cluster.
+    let next = next_start(data, last + 1, limit).unwrap_or(limit);
+    (pos.min(next), next)
 }
 
 /// Parses a Cues element into (time units, track, absolute cluster
@@ -667,7 +804,7 @@ fn parse_cues(
                         }
                     }
                     if out.len() + rows.len() >= room {
-                        return Err(Error::Truncated("cues, which have over 1000000"));
+                        return Err(Error::Truncated(TOO_MANY_CUES));
                     }
                     rows.push((
                         track_number,
@@ -702,23 +839,26 @@ fn parse_cluster<'a>(
     movie: &mut Movie<'a>,
 ) -> Result<()> {
     let mut cluster_units: i64 = 0;
-    let mut pos = skip_crc(data, cluster.start, cluster.end)?;
-    while let Some(child) = read_element(data, pos, cluster.end)? {
+    let mut pos = after_crc(data, cluster.start, cluster.end);
+    // What cannot be read ends the cluster, and a block that is not all there
+    // is left out.
+    while let Ok(Some(child)) = read_element(data, pos, cluster.end) {
         match child.id {
             ID_CLUSTER_TIMESTAMP => {
                 cluster_units = elem_uint(data, &child) as i64;
             }
-            ID_SIMPLE_BLOCK => {
+            ID_SIMPLE_BLOCK if child.is_whole() => {
                 let payload = &data[child.start..child.end.min(data.len())];
-                parse_block(payload, cluster_units, None, track_base, movie);
+                parse_block(payload, cluster_units, None, 0, track_base, movie);
             }
             ID_BLOCK_GROUP => {
                 let mut block: Option<&'a [u8]> = None;
                 let mut duration_ns: Option<u64> = None;
-                let mut p = skip_crc(data, child.start, child.end)?;
-                while let Some(f) = read_element(data, p, child.end)? {
+                let mut discard_padding_ns: i64 = 0;
+                let mut p = after_crc(data, child.start, child.end);
+                while let Ok(Some(f)) = read_element(data, p, child.end) {
                     match f.id {
-                        ID_BLOCK => {
+                        ID_BLOCK if f.is_whole() => {
                             block = Some(&data[f.start..f.end.min(data.len())]);
                         }
                         ID_BLOCK_DURATION => {
@@ -728,6 +868,9 @@ fn parse_cluster<'a>(
                                         .saturating_mul(movie.timestamp_scale_ns),
                                 );
                         }
+                        ID_DISCARD_PADDING => {
+                            discard_padding_ns = elem_int(data, &f);
+                        }
                         _ => {}
                     }
                     p = f.end;
@@ -736,7 +879,14 @@ fn parse_cluster<'a>(
                     }
                 }
                 if let Some(payload) = block {
-                    parse_block(payload, cluster_units, duration_ns, track_base, movie);
+                    parse_block(
+                        payload,
+                        cluster_units,
+                        duration_ns,
+                        discard_padding_ns,
+                        track_base,
+                        movie,
+                    );
                 }
             }
             _ => {}
@@ -752,28 +902,78 @@ fn parse_cluster<'a>(
     Ok(())
 }
 
-/// Parses one Block/SimpleBlock payload (track vint, int16 timecode,
-/// flags, optional lacing header, frames) into samples.
+/// Parses one Block/SimpleBlock payload into samples.
 fn parse_block<'a>(
     payload: &'a [u8],
     cluster_units: i64,
     duration_ns: Option<u64>,
+    discard_padding_ns: i64,
     track_base: usize,
     movie: &mut Movie<'a>,
 ) {
+    let tracks = &movie.tracks[track_base..];
+    let scale = movie.timestamp_scale_ns;
+    let length = payload.len();
+    let padding = discard_padding_ns;
+    let frames = parse_frames(payload, length, cluster_units, duration_ns, padding, tracks, scale);
+    if let Frames::Found(frames) = frames {
+        movie.samples.extend(frames.into_iter().map(|frame| Sample {
+            track: track_base + frame.track,
+            track_number: frame.track_number,
+            data: &payload[frame.start..frame.start + frame.size],
+            pts_ns: frame.pts_ns,
+            duration_ns: frame.duration_ns,
+            keyframe: frame.keyframe,
+            discardable: frame.discardable,
+            discard_padding_ns: frame.discard_padding_ns,
+        }));
+    }
+}
+
+/// One frame of a block.
+struct BlockFrame {
+    /// Index into the tracks of the segment.
+    track: usize,
+    track_number: u64,
+    /// Place in the payload of the block.
+    start: usize,
+    size: usize,
+    pts_ns: i64,
+    duration_ns: Option<u64>,
+    keyframe: bool,
+    discardable: bool,
+    discard_padding_ns: i64,
+}
+
+enum Frames {
+    /// Every one is inside the payload.
+    Found(Vec<BlockFrame>),
+    /// The header goes on after the bytes that were given.
+    Short,
+    /// The block is malformed, or belongs to no track.
+    Bad,
+}
+
+/// Finds the frames in a payload of `length` bytes, of which `payload` has at
+/// least the header: track vint, int16 timecode, flags and lacing header.
+fn parse_frames(
+    payload: &[u8],
+    length: usize,
+    cluster_units: i64,
+    duration_ns: Option<u64>,
+    discard_padding_ns: i64,
+    tracks: &[Track],
+    timestamp_scale_ns: u64,
+) -> Frames {
     let Ok((track_number, thlen)) = read_vint_unsigned(payload, 0) else {
-        return;
+        return Frames::Short;
     };
     if thlen + 3 > payload.len() {
-        return;
+        return Frames::Short;
     }
-    let Some(rel) = movie.tracks[track_base..]
-        .iter()
-        .position(|t| t.number == track_number)
-    else {
-        return;
+    let Some(track) = tracks.iter().position(|t| t.number == track_number) else {
+        return Frames::Bad;
     };
-    let track_idx = track_base + rel;
     let timecode = i16::from_be_bytes([payload[thlen], payload[thlen + 1]]) as i64;
     let flags = payload[thlen + 2];
     let keyframe = flags & 0x80 != 0;
@@ -784,14 +984,14 @@ fn parse_block<'a>(
     let lacing = (flags >> 1) & 0x03;
     let mut cursor = thlen + 3;
     let pts_ns =
-        (cluster_units.saturating_add(timecode)).saturating_mul(movie.timestamp_scale_ns as i64);
+        (cluster_units.saturating_add(timecode)).saturating_mul(timestamp_scale_ns as i64);
 
     let mut frame_sizes: Vec<usize> = Vec::new();
     if lacing == 0 {
-        frame_sizes.push(payload.len() - cursor);
+        frame_sizes.push(length - cursor);
     } else {
         if cursor >= payload.len() {
-            return;
+            return Frames::Short;
         }
         let count = payload[cursor] as usize + 1;
         cursor += 1;
@@ -803,7 +1003,7 @@ fn parse_block<'a>(
                     let mut size = 0usize;
                     loop {
                         if cursor >= payload.len() {
-                            return;
+                            return Frames::Short;
                         }
                         let b = payload[cursor] as usize;
                         cursor += 1;
@@ -817,10 +1017,10 @@ fn parse_block<'a>(
             }
             2 => {
                 // Fixed-size lacing: all frames share the remainder.
-                let each = (payload.len() - cursor) / count;
+                let each = (length - cursor) / count;
                 // A handful of bytes would become 256 empty samples.
                 if each == 0 {
-                    return;
+                    return Frames::Bad;
                 }
                 for _ in 0..count {
                     frame_sizes.push(each);
@@ -830,19 +1030,19 @@ fn parse_block<'a>(
                 // EBML lacing: first size unsigned vint, then signed
                 // deltas from the previous size.
                 let Ok((first, used)) = read_vint_unsigned(payload, cursor) else {
-                    return;
+                    return Frames::Short;
                 };
                 cursor += used;
                 let mut prev = first as i64;
                 frame_sizes.push(first as usize);
                 for _ in 1..count - 1 {
                     let Ok((delta, used)) = read_vint_signed(payload, cursor) else {
-                        return;
+                        return Frames::Short;
                     };
                     cursor += used;
                     prev = prev.saturating_add(delta);
                     if prev < 0 {
-                        return;
+                        return Frames::Bad;
                     }
                     frame_sizes.push(prev as usize);
                 }
@@ -855,11 +1055,11 @@ fn parse_block<'a>(
                 .iter()
                 .try_fold(0usize, |a, &sz| a.checked_add(sz))
             else {
-                return;
+                return Frames::Bad;
             };
             let rest = cursor
                 .checked_add(used)
-                .map(|u| payload.len().saturating_sub(u))
+                .map(|u| length.saturating_sub(u))
                 .unwrap_or(0);
             frame_sizes.push(rest);
         }
@@ -872,16 +1072,16 @@ fn parse_block<'a>(
         .iter()
         .try_fold(0usize, |a, &sz| a.checked_add(sz))
     else {
-        return;
+        return Frames::Bad;
     };
-    if cursor.checked_add(total).map_or(true, |end| end > payload.len()) {
-        return;
+    if cursor.checked_add(total).map_or(true, |end| end > length) {
+        return Frames::Bad;
     }
 
     // Per-lace timestamp step: the track DefaultDuration when present,
     // else an even split of the BlockGroup duration.
     let lace_step_ns: i64 = {
-        let t = &movie.tracks[track_idx];
+        let t = &tracks[track];
         if t.default_duration_ns > 0 {
             t.default_duration_ns as i64
         } else if let Some(d) = duration_ns {
@@ -890,21 +1090,33 @@ fn parse_block<'a>(
             0
         }
     };
+    let mut frames = Vec::with_capacity(frame_sizes.len());
     for (i, size) in frame_sizes.iter().enumerate() {
-        if cursor + size > payload.len() {
-            return;
-        }
-        movie.samples.push(Sample {
-            track: track_idx,
+        // Positive DiscardPadding trims the end of the block (the last
+        // lace frame), negative padding trims the start (the first frame).
+        let padding = if frame_sizes.len() == 1 {
+            discard_padding_ns
+        } else if i + 1 == frame_sizes.len() && discard_padding_ns > 0 {
+            discard_padding_ns
+        } else if i == 0 && discard_padding_ns < 0 {
+            discard_padding_ns
+        } else {
+            0
+        };
+        frames.push(BlockFrame {
+            track,
             track_number,
-            data: &payload[cursor..cursor + size],
+            start: cursor,
+            size: *size,
             pts_ns: pts_ns.saturating_add((i as i64).saturating_mul(lace_step_ns)),
             duration_ns: if i == 0 { duration_ns } else { None },
             keyframe,
             discardable,
+            discard_padding_ns: padding,
         });
         cursor += size;
     }
+    Frames::Found(frames)
 }
 
 fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
@@ -925,6 +1137,46 @@ fn parse_tracks<'a>(data: &'a [u8], tracks: &Elem) -> Result<Vec<Track<'a>>> {
     Ok(out)
 }
 
+fn parse_colour(data: &[u8], colour: &Elem, track: &mut Track) -> Result<()> {
+    let mut pos = skip_crc(data, colour.start, colour.end)?;
+    while let Some(e) = read_element(data, pos, colour.end)? {
+        let value = elem_uint(data, &e).min(255) as u8;
+        match e.id {
+            ID_PRIMARIES => track.color[0] = value,
+            ID_TRANSFER => track.color[1] = value,
+            ID_MATRIX => track.color[2] = value,
+            ID_RANGE => track.full_range = value == 2,
+            ID_MAX_CLL | ID_MAX_FALL => {
+                let light = track.content_light.get_or_insert([0; 2]);
+                light[(e.id - ID_MAX_CLL) as usize] = elem_uint(data, &e).min(65535) as u16;
+            }
+            ID_MASTERING => track.mastering = parse_mastering(data, &e)?,
+            _ => {}
+        }
+        pos = e.end;
+        if e.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `None` unless all of it is there.
+fn parse_mastering(data: &[u8], master: &Elem) -> Result<Option<[f64; 10]>> {
+    let mut values = [f64::NAN; 10];
+    let mut pos = skip_crc(data, master.start, master.end)?;
+    while let Some(e) = read_element(data, pos, master.end)? {
+        if let Some(value) = e.id.checked_sub(ID_PRIMARY_R_X).and_then(|i| values.get_mut(i as usize)) {
+            *value = elem_float(data, &e);
+        }
+        pos = e.end;
+        if e.size == UNKNOWN_SIZE {
+            break;
+        }
+    }
+    Ok(Some(values).filter(|values| values.iter().all(|v| v.is_finite())))
+}
+
 fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
     let mut track = Track {
         number: 0,
@@ -934,6 +1186,10 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
         codec_private: &[],
         width: 0,
         height: 0,
+        color: [2; 3],
+        full_range: false,
+        mastering: None,
+        content_light: None,
         sample_rate: 0.0,
         channels: 1,
         bit_depth: 0,
@@ -968,6 +1224,7 @@ fn parse_track_entry<'a>(data: &'a [u8], entry: &Elem) -> Result<Track<'a>> {
                     match v.id {
                         ID_PIXEL_WIDTH => track.width = elem_uint(data, &v) as u32,
                         ID_PIXEL_HEIGHT => track.height = elem_uint(data, &v) as u32,
+                        ID_COLOUR => parse_colour(data, &v, &mut track)?,
                         _ => {}
                     }
                     p = v.end;
@@ -1044,6 +1301,31 @@ mod tests {
             v.to_be_bytes()[(8 - n)..].to_vec()
         };
         elem(id, &bytes)
+    }
+
+    /// The size of the last child lies behind the end of its parent, and says
+    /// that it is unknown.
+    #[test]
+    fn an_element_header_across_the_end_of_its_parent_is_an_error() {
+        let colour = [0x55, 0xB0, 0x82, 0x55, 0xB1]; // MatrixCoefficients
+        let width = [0x81, 0xB0]; // PixelWidth
+        let video = [&[0xE0, 0x85][..], &colour].concat();
+        for (track, after) in [
+            (video, vec![0xFF, 0, 0, 0]),
+            ([&[0xE0][..], &width].concat(), vec![0xFF, 0, 0, 0]),
+            ([&[0xE0][..], &width].concat(), vec![0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]),
+        ] {
+            let entry = [&[0xAE, 0x80 | track.len() as u8][..], &track].concat();
+            let data = [&entry[..], &after].concat();
+            let tracks = Elem {
+                pos: 0,
+                id: ID_TRACKS,
+                size: entry.len() as u64,
+                start: 0,
+                end: entry.len(),
+            };
+            assert!(matches!(parse_tracks(&data, &tracks), Err(Error::Truncated(_))));
+        }
     }
 
     fn sample_file() -> Vec<u8> {
@@ -1212,14 +1494,13 @@ mod tests {
     fn crc32_element_is_verified() {
         // Known-answer check for the shared implementation.
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        let info = elem(&[0x15, 0x49, 0xA9, 0x66], &uint_elem(&[0x2A, 0xD7, 0xB1], 500_000));
-        let tracks = tracks_elem(1);
-        let mut payload = info;
-        payload.extend_from_slice(&tracks);
-        let mut seg_payload = elem(&[0xBF], &crc32(&payload).to_le_bytes());
-        seg_payload.extend_from_slice(&payload);
+        let with_crc = |id: &[u8], payload: &[u8]| {
+            elem(id, &[&elem(&[0xBF], &crc32(payload).to_le_bytes()), payload].concat())
+        };
+        let info = with_crc(&[0x15, 0x49, 0xA9, 0x66], &uint_elem(&[0x2A, 0xD7, 0xB1], 500_000));
+        let children = [info, tracks_elem(1)].concat();
         let mut data = ebml_header_elem();
-        data.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &seg_payload));
+        data.extend_from_slice(&with_crc(&[0x18, 0x53, 0x80, 0x67], &children));
         let m = Movie::open(&data).unwrap();
         assert_eq!(m.timestamp_scale_ns, 500_000);
         // Corrupting a covered byte must be reported.
@@ -1227,6 +1508,10 @@ mod tests {
         let at = bad.windows(3).position(|w| w == [0x07, 0xA1, 0x20]).unwrap();
         bad[at + 2] ^= 0xFF;
         assert!(matches!(Movie::open(&bad), Err(Error::CrcMismatch)));
+        // But for the whole segment, which is no reason not to play the rest.
+        let mut bad = data.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(Movie::open(&bad).is_ok());
     }
 
     #[test]
@@ -1312,6 +1597,7 @@ mod tests {
             state ^= state << 17;
             state
         };
+        let mut read = 0;
         for _ in 0..4000 {
             let mut data = base.clone();
             let flips = 1 + (next() % 8) as usize;
@@ -1324,7 +1610,12 @@ mod tests {
                 data.truncate(cut);
             }
             let _ = Movie::open(&data);
+            if let Ok(mut movie) = IndexedMovie::open_bytes(data) {
+                read += (0..movie.places().len()).filter(|&i| movie.read(i).is_ok()).count();
+            }
         }
+        // It does not just refuse them.
+        assert!(read > 1000, "{read}");
         // Pure random buffers of varying length must also be safe.
         for len in [0usize, 1, 3, 4, 7, 16, 64, 129] {
             let mut data = vec![0u8; len];
@@ -1333,6 +1624,77 @@ mod tests {
             }
             let _ = Movie::open(&data);
         }
+    }
+
+    fn samples_of(data: &[u8]) -> Vec<(usize, i64, Option<u64>, bool, bool, i64, Vec<u8>)> {
+        let mut movie = IndexedMovie::open_bytes(data.to_vec()).unwrap();
+        let places = movie.places().to_vec();
+        let read = |(i, p): (usize, Place)| {
+            let data = movie.read(i).unwrap();
+            (p.track, p.pts_ns, p.duration_ns, p.keyframe, p.discardable, p.discard_padding_ns, data)
+        };
+        places.into_iter().enumerate().map(read).collect()
+    }
+
+    /// Two tracks and clusters with every kind of lacing.
+    fn laced_file(size: impl Fn(&[u8], &[u8]) -> Vec<u8>) -> Vec<u8> {
+        let laced = |flags: u8, header: &[u8], frames: usize| {
+            let mut block = vec![0x82, 0, 5, flags];
+            block.extend(header);
+            block.extend((0..frames).map(|i| i as u8));
+            block
+        };
+        let blocks = [
+            laced(0x80, &[], 9000),
+            laced(0x02, &[2, 255, 45, 200], 900),
+            laced(0x04, &[3], 400),
+            laced(0x07, &[2, 0x40 | 1, 0x2c, 0x5f, 0xff], 1000),
+        ];
+        let mut segment = tracks_elem(2);
+        for (index, block) in blocks.iter().enumerate() {
+            let mut cluster = uint_elem(&[0xE7], 40 * index as u64);
+            cluster.extend(elem(&[0xA3], block));
+            let mut group = elem(&[0xA1], block);
+            group.extend(uint_elem(&[0x9B], 12));
+            group.extend(elem(&[0x75, 0xA2], &[0xff, 0x38]));
+            cluster.extend(elem(&[0xA0], &group));
+            segment.extend(size(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        }
+        let mut file = ebml_header_elem();
+        file.extend(size(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
+    #[test]
+    fn an_index_finds_the_samples_of_the_whole_file() {
+        let data = laced_file(|id, content| elem(id, content));
+        let movie = Movie::open(&data).unwrap();
+        let whole: Vec<_> = movie
+            .samples
+            .iter()
+            .map(|s| {
+                let padding = s.discard_padding_ns;
+                let data = s.data.to_vec();
+                (s.track, s.pts_ns, s.duration_ns, s.keyframe, s.discardable, padding, data)
+            })
+            .collect();
+        assert!(whole.len() > 16 && whole.iter().any(|sample| sample.5 == -200));
+        assert!(samples_of(&data) == whole);
+        let indexed = IndexedMovie::open_bytes(data.clone()).unwrap();
+        assert_eq!(indexed.tracks().len(), movie.tracks.len());
+
+        // The same with sizes that the writer did not know.
+        let unknown = laced_file(|id, content| {
+            let mut out = id.to_vec();
+            out.extend([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+            out.extend(content);
+            out
+        });
+        assert!(samples_of(&unknown) == whole);
+
+        // And of a file that was cut off, all that it still has.
+        let cut = samples_of(&unknown[..unknown.len() - 1500]);
+        assert!(cut == whole[..whole.len() - 6]);
     }
 
     #[test]
@@ -1435,12 +1797,21 @@ mod tests {
         };
         let block = [0x81, 0, 0, 0x80, 1];
         type Make<'a> = &'a dyn Fn(usize) -> (Vec<Vec<u8>>, bool);
-        let cases: [(&str, Make); 8] = [
+        let cases: [(&str, Make); 9] = [
             ("block groups in small clusters", &|n| {
                 let groups = overlapping(n, &[0xA0], &block, Some(&[0xA1]));
                 let len = groups.len() / n;
                 let clusters = groups.chunks(len).flat_map(|group| elem(CLUSTER, group));
                 (vec![tracks_elem(1), clusters.collect()], true)
+            }),
+            ("block groups with one end", &|n| {
+                let mut tail = [&simple_block(0x81, 0, 0x80, b"x")[..], &[0]].concat();
+                for _ in 0..n.min(4000) / 2 {
+                    let group = claims(&[0xA0], tail.len(), &[]);
+                    let time = uint_elem(&[0xE7], 1);
+                    tail.splice(0..0, [&[0x1F, 0x43, 0xB6, 0x75, 0xFF][..], &time, &group].concat());
+                }
+                (vec![tracks_elem(1), tail], true)
             }),
             ("simple blocks in small clusters", &|n| {
                 (vec![tracks_elem(1), overlapping(n, CLUSTER, &block, Some(&[0xA3]))], true)
@@ -1489,24 +1860,161 @@ mod tests {
 
     #[test]
     fn a_child_ends_with_its_parent() {
-        // A block of 20 bytes in a cluster that ends after three of them.
+        // A block of 20 bytes in a cluster that ends after three of them is not
+        // whole, and not played.
         let block = claims(&[0xA3], 24, &[0x81, 0, 0, 0x80, 1, 2, 3]);
         let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &block);
         let next = cluster_elem(&[simple_block(0x81, 5, 0x80, &[9; 20])]);
         let file = [ebml_header_elem(), segment_elem(&[tracks_elem(1), cluster, next])].concat();
         let movie = Movie::open(&file).unwrap();
         let data: Vec<_> = movie.samples.iter().map(|sample| sample.data).collect();
-        assert_eq!(data, [&[1, 2, 3][..], &[9; 20]]);
-        // So does its header.
-        let half = elem(&[0x1F, 0x43, 0xB6, 0x75], &[0xA3, 0x40]);
-        let file = [ebml_header_elem(), segment_elem(&[tracks_elem(1), half])].concat();
-        assert!(Movie::open(&file).is_err());
+        assert_eq!(data, [&[9; 20]]);
         // Sizes that do not fit into 32 bits, or into anything.
         for size in [1 << 32, (1 << 56) - 2] {
-            let cluster = claims(&[0x1F, 0x43, 0xB6, 0x75], size, &[0; 40]);
-            let file = [ebml_header_elem(), claims(&[0x18, 0x53, 0x80, 0x67], 52, &cluster)].concat();
-            assert_eq!(Movie::open(&file).unwrap_err(), Error::Truncated("element payload"));
+            let blocks = simple_block(0x81, 5, 0x80, &[9; 20]);
+            let cluster = claims(&[0x1F, 0x43, 0xB6, 0x75], size, &blocks);
+            let file = [ebml_header_elem(), segment_elem(&[tracks_elem(1), cluster])].concat();
+            assert_eq!(Movie::open(&file).unwrap().samples.len(), 1);
         }
+    }
+
+    /// The data of all samples, which both readers have to agree on.
+    fn played(file: &[u8]) -> Vec<Vec<u8>> {
+        let mut index = IndexedMovie::open_bytes(file.to_vec()).unwrap();
+        let count = index.places().len();
+        let indexed: Vec<_> = (0..count).map(|i| index.read(i).unwrap()).collect();
+        let movie = Movie::open(file).unwrap();
+        let samples: Vec<_> = movie.samples.iter().map(|sample| sample.data.to_vec()).collect();
+        assert_eq!(samples, indexed);
+        samples
+    }
+
+    /// Ten clusters of five blocks each, whose samples are all different.
+    fn ten_clusters(unknown: bool) -> Vec<u8> {
+        let clusters = (0..10u8).map(|c| {
+            let blocks = (0..5u8).map(|b| simple_block(0x81, b.into(), 0x80, &[c * 5 + b; 60]));
+            let mut children = vec![uint_elem(&[0xE7], c.into())];
+            children.extend(blocks);
+            let children = children.concat();
+            if unknown {
+                [&[0x1F, 0x43, 0xB6, 0x75, 0xFF][..], &children].concat()
+            } else {
+                elem(&[0x1F, 0x43, 0xB6, 0x75], &children)
+            }
+        });
+        let children = [tracks_elem(1), clusters.collect::<Vec<_>>().concat()];
+        if unknown {
+            let start = [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+            [&ebml_header_elem()[..], &start, &children.concat()].concat()
+        } else {
+            [ebml_header_elem(), segment_elem(&children)].concat()
+        }
+    }
+
+    #[test]
+    fn files_that_end_early_play_to_the_last_whole_block() {
+        for unknown in [false, true] {
+            let file = ten_clusters(unknown);
+            let all = played(&file);
+            assert_eq!(all.len(), 50);
+            let first = file.windows(60).position(|w| w == [0; 60]).unwrap();
+            for cut in first..=file.len() {
+                let found = played(&file[..cut]);
+                let whole = (0..50u8).take_while(|&i| file[..cut].ends_with(&[i; 60]) || file[..cut].windows(61).any(|w| w[..60] == [i; 60]));
+                assert_eq!(found, all[..whole.count()], "cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn after_damage_it_goes_on_at_the_next_cluster() {
+        for unknown in [false, true] {
+            let file = ten_clusters(unknown);
+            let clusters: Vec<usize> = (0..file.len()).filter(|&i| file[i..].starts_with(&ID_CLUSTER.to_be_bytes())).collect();
+            assert_eq!(clusters.len(), 10);
+            for at in clusters[3]..clusters[4] {
+                for bad in [0x00, 0x01, 0xFF, file[at] ^ 0x10] {
+                    let mut damaged = file.clone();
+                    damaged[at] = bad;
+                    let found = played(&damaged);
+                    // Nothing but this cluster can be missing. If its size is
+                    // damaged, or its name, not even that.
+                    let mut others = (0..50u8).filter(|i| !(15..20).contains(i));
+                    let kept = others.all(|i| found.contains(&vec![i; 60]));
+                    assert!(kept, "byte {} is {bad:x}", at - clusters[3]);
+                }
+            }
+            // Junk before the tracks, as in test4 of the official files.
+            let tracks = file.windows(4).position(|w| w == ID_TRACKS.to_be_bytes()).unwrap();
+            let mut junk = file.clone();
+            junk.splice(tracks..tracks, [0x0A; 99]);
+            if unknown {
+                assert_eq!(played(&junk), played(&file));
+            }
+            // A hole with zeros, and with the start of a cluster that is none.
+            let mut hole = file.clone();
+            hole[clusters[3] + 20..clusters[6] + 2].fill(0);
+            hole[clusters[4]..clusters[4] + 4].copy_from_slice(&ID_CLUSTER.to_be_bytes());
+            let found = played(&hole);
+            assert!(found.len() >= 30 && found[found.len() - 15..] == played(&file)[35..]);
+        }
+    }
+
+    /// Whatever the damage, both readers find the same, and neither looks at the
+    /// file more than a few times.
+    #[test]
+    fn damaged_files_take_no_more_work_than_others() {
+        let files = [ten_clusters(false), ten_clusters(true)];
+        let mut state = 0x9E37_79B9u32;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % n
+        };
+        let mut found = 0;
+        for run in 0..30_000 {
+            let mut file = files[run % 2].clone();
+            for _ in 0..1 + next(4) {
+                let at = next(file.len() - 8);
+                match next(5) {
+                    0 => file[at] ^= 1 << next(8),
+                    1 => file[at] = next(256) as u8,
+                    // Another cluster, group or block that says it goes far.
+                    2 => {
+                        let id = [&[0x1F, 0x43, 0xB6, 0x75][..], &[0xA0], &[0xA3]][next(3)];
+                        let claim = claims(id, next(5000), &[]);
+                        file.splice(at..at, claim);
+                    }
+                    3 => file.truncate(at.max(60)),
+                    _ => {
+                        let to = (at + next(200)).min(file.len());
+                        let part = file[at..to].to_vec();
+                        file.splice(at..at, part);
+                    }
+                }
+                if file.len() < 70 {
+                    break;
+                }
+            }
+            WORK.with(|work| work.set(0));
+            let movie = Movie::open(&file);
+            let work = WORK.with(|work| work.get());
+            assert!(work <= 8 * file.len() + 100, "{work} for {} bytes", file.len());
+            let index = IndexedMovie::open_bytes(file.clone());
+            let (Ok(movie), Ok(index)) = (&movie, &index) else {
+                let errors = (movie.err(), index.err());
+                assert!(matches!(errors, (Some(_), Some(_))), "{errors:?}");
+                continue;
+            };
+            let place = |s: &Sample| s.data.as_ptr() as usize - file.as_ptr() as usize;
+            let samples = movie.samples.iter().map(|s| (s.pts_ns, place(s), s.data.len()));
+            let places = index.places().iter().map(|p| (p.pts_ns, p.offset as usize, p.size));
+            let (samples, places): (Vec<_>, Vec<_>) = (samples.collect(), places.collect());
+            let same = samples.iter().zip(&places).take_while(|(a, b)| a == b).count();
+            let (a, b) = (samples.get(same), places.get(same));
+            assert!(a.is_none() && b.is_none(), "run {run}, sample {same}: {a:?} {b:?}");
+            found += movie.samples.len();
+        }
+        assert!(found > 500_000, "{found}");
     }
 
     #[test]
