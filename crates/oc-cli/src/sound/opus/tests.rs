@@ -1,0 +1,205 @@
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use oc_ogg::Page;
+
+use super::super::{open, part_path, Played};
+use super::*;
+
+const STEREO: &[u8] = include_bytes!("../../../../oc-opus/tests/data/stereo.opus");
+const MONO: &[u8] = include_bytes!("../../../../oc-opus/tests/data/mono_fec.opus");
+/// Both files have 0.9 seconds.
+const FRAMES: usize = 43_200;
+
+fn pages(mut file: &[u8]) -> Vec<Page<'_>> {
+    let mut pages = Vec::new();
+    while !file.is_empty() {
+        let (page, size) = Page::parse(file).unwrap();
+        pages.push(page);
+        file = &file[size..];
+    }
+    pages
+}
+
+fn join(pages: &[Page<'_>]) -> Vec<u8> {
+    pages.iter().flat_map(Page::to_bytes).collect()
+}
+
+fn path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("oc_opus_{}_{name}.f32", std::process::id()))
+}
+
+/// What a file becomes, and the samples of each part.
+fn play_file(name: &str, file: Vec<u8>) -> Result<(Played, Vec<Vec<f32>>), String> {
+    let track = open(Box::new(Cursor::new(file)))?;
+    play_track(name, track.expect("a codec that is known"))
+}
+
+fn play_track(name: &str, mut track: Track) -> Result<(Played, Vec<Vec<f32>>), String> {
+    let path = path(name);
+    let played = track.write(&path, true)?;
+    let parts = (1..=played.parts).map(|part| {
+        let path = match part {
+            1 => path.clone(),
+            part => part_path(&path, part),
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let samples = bytes.chunks_exact(4);
+        samples.map(|s| f32::from_le_bytes(s.try_into().unwrap())).collect()
+    });
+    let parts = parts.collect();
+    Ok((played, parts))
+}
+
+#[test]
+fn streams_one_after_the_other() {
+    let (played, stereo) = play_file("stereo", STEREO.to_vec()).unwrap();
+    assert!(played.is_whole());
+    assert_eq!(stereo[0].len(), 2 * FRAMES);
+    let (_, mono) = play_file("mono", MONO.to_vec()).unwrap();
+    assert_eq!(mono[0].len(), FRAMES);
+
+    let (played, parts) = play_file("same", [STEREO, STEREO].concat()).unwrap();
+    assert!(played.is_whole());
+    assert_eq!(parts, [[&stereo[0][..], &stereo[0]].concat()]);
+
+    let chain = [STEREO, MONO, MONO, STEREO].concat();
+    let (played, parts) = play_file("other", chain).unwrap();
+    assert!(played.is_whole());
+    assert_eq!((played.parts, played.frames), (3, 4 * FRAMES as u64));
+    assert_eq!(parts[0], stereo[0]);
+    assert_eq!(parts[1], [&mono[0][..], &mono[0]].concat());
+    assert_eq!(parts[2], stereo[0]);
+}
+
+#[test]
+fn another_stream_between_the_pages() {
+    let (_, expected) = play_file("alone", STEREO.to_vec()).unwrap();
+    let pages = pages(STEREO);
+    let mut file = Vec::new();
+    for (number, page) in pages.iter().enumerate() {
+        let other = Page {
+            continued: false,
+            bos: number == 0,
+            eos: false,
+            granulepos: 0,
+            serial: page.serial ^ 1,
+            sequence: number as u32,
+            segments: &[7],
+            data: b"unknown",
+        };
+        let parts = [other.to_bytes(), page.to_bytes()];
+        file.extend(parts.concat());
+    }
+    let (_, parts) = play_file("between", file).unwrap();
+    assert_eq!(parts, expected);
+}
+
+#[test]
+fn a_page_that_is_not_there() {
+    for (name, file, channels) in [("gap2", STEREO, 2), ("gap1", MONO, 1)] {
+        let (_, whole) = play_file(name, file.to_vec()).unwrap();
+        let mut pages = pages(file);
+        pages.remove(3);
+        let (played, parts) = play_file(name, join(&pages)).unwrap();
+        assert!(played.left_out && played.damaged == 0);
+        // The sound after the gap is where it was.
+        assert_eq!(parts[0].len(), FRAMES * channels);
+        let end = parts[0].len() - 2000;
+        let error: f32 = (end..parts[0].len())
+            .map(|n| (parts[0][n] - whole[0][n]).powi(2))
+            .sum();
+        let power: f32 = whole[0][end..].iter().map(|s| s * s).sum();
+        assert!(error < 0.05 * power, "{name}: {error} of {power}");
+    }
+}
+
+#[test]
+fn a_last_page_that_ends_in_the_middle() {
+    let mut pages = pages(STEREO);
+    let last = pages.last_mut().unwrap();
+    last.granulepos -= 2000;
+    let (played, parts) = play_file("end", join(&pages)).unwrap();
+    assert!(played.is_whole());
+    assert_eq!(parts[0].len(), 2 * (FRAMES - 2000));
+}
+
+/// A transport stream with one track of these PES packets.
+fn movie(config: &[u8], packets: Vec<Vec<u8>>) -> oc_ts::Movie {
+    let descriptors = [&[0x7F, config.len() as u8 + 1, 0x80], config].concat();
+    let sample = |(number, data)| oc_ts::Sample {
+        track: 0,
+        pid: 256,
+        data,
+        pts_ns: None,
+        dts_ns: None,
+        keyframe: true,
+        random_access: true,
+        start_packet: number,
+    };
+    oc_ts::Movie {
+        programs: Vec::new(),
+        tracks: vec![oc_ts::Track {
+            pid: 256,
+            program_number: 1,
+            stream_type: 6,
+            registration: Some(*b"Opus"),
+            kind: oc_ts::TrackKind::Audio,
+            codec: oc_ts::Codec::Opus,
+            descriptors,
+        }],
+        samples: packets.into_iter().enumerate().map(sample).collect(),
+        pcrs: Vec::new(),
+    }
+}
+
+#[test]
+fn access_units_and_their_trims() {
+    let mut source: Box<dyn Source> = Box::new(Cursor::new(STEREO));
+    let mut packets = headers(&mut source, MAPPING.starts, usize::MAX).unwrap().unwrap();
+    packets.drain(..2);
+    let count = packets.len();
+    let units = packets.iter().enumerate().map(|(number, packet)| {
+        let (start, end) = match number {
+            0 => (312, 0),
+            _ if number + 1 == count => (0, count * 960 - 312 - FRAMES),
+            _ => (0, 0),
+        };
+        let mut unit = vec![0x7F, 0xF8];
+        unit.extend(vec![255; packet.len() / 255]);
+        unit.push((packet.len() % 255) as u8);
+        unit.extend((start as u16).to_be_bytes());
+        unit.extend((end as u16).to_be_bytes());
+        unit.extend(packet);
+        unit
+    });
+    let units: Vec<_> = units.collect();
+    let (_, expected) = play_file("as_ogg", STEREO.to_vec()).unwrap();
+    let mut together = movie(&[2], vec![units.concat()]);
+    let (played, parts) = play_track("units", ts(&mut together, 0).unwrap().unwrap()).unwrap();
+    assert!(played.is_whole());
+    assert_eq!(parts, expected);
+
+    // A unit that is cut off is silence of the length of the one before.
+    let mut cut = units.clone();
+    cut[5].truncate(20);
+    let (played, parts) =
+        play_track("cut", ts(&mut movie(&[2], cut), 0).unwrap().unwrap()).unwrap();
+    assert_eq!((played.damaged, parts[0].len()), (1, 2 * FRAMES));
+}
+
+/// 255 channels of a stream that says nothing for 120 ms in two bytes.
+#[test]
+fn much_sound_in_a_small_file_is_not_held() {
+    let config = [&[0x81, 255, 255][..], &[0; 33]].concat();
+    let silence = vec![0x0B, 6];
+    let mut large = movie(&config, vec![silence.clone(); 2000]);
+    let mut track = ts(&mut large, 0).unwrap().unwrap();
+    assert_eq!((track.channels, track.length), (255, Some(2000 * 5760)));
+    // Known before anything is written.
+    let path = path("large");
+    let error = track.write(&path, false).unwrap_err();
+    assert!(error.contains("too long"), "{error}");
+    assert!(!path.exists());
+}

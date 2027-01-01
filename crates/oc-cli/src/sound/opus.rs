@@ -40,11 +40,8 @@ pub struct Opus {
 
 const MAPPING: Mapping = Mapping {
     starts: oc_opus::is_head,
-    // The channels, and what they mean.
-    format: |head| {
-        let byte = |at: usize| head.get(at).copied().map_or(0, u64::from);
-        byte(9) << 8 | byte(18)
-    },
+    // The channels: the rate is always the same.
+    format: |head| head.get(9).copied().unwrap_or(0).into(),
     samples: |packet| oc_opus::samples(packet).unwrap_or(0) as u32,
 };
 
@@ -310,3 +307,6 @@ impl Opus {
         self.decoded.truncate(start + samples * channels);
     }
 }
+
+#[cfg(test)]
+mod tests;

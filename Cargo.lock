@@ -61,6 +61,8 @@ dependencies = [
  "oc-mkv",
  "oc-mp3",
  "oc-mp4",
+ "oc-ogg",
+ "oc-opus",
  "oc-prores",
  "oc-ts",
  "oc-vorbis",
