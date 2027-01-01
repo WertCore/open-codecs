@@ -317,7 +317,8 @@ impl StreamDecoder {
         }
         self.last = Some(toc);
         self.prepared = at_end.is_some();
-        self.damaged |= range.is_corrupt() || range.left() < 0;
+        // SILK may go on over the end, where there are only zeros.
+        self.damaged |= range.is_corrupt() || (mode != Mode::Silk && range.left() < 0);
         self.final_range = match range.size() {
             0..=8 => 0,
             _ => range.range() ^ redundant_range,

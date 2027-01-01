@@ -10,6 +10,7 @@ use super::mdct::{OVERLAP, WAITING};
 use super::tables::{EDGES, ENERGY_MEANS};
 use super::vector::{dot, normalize};
 use super::{Celt, Shape, Spectrum, MOST, PAST};
+use crate::math::exp2;
 use crate::Planes;
 
 #[derive(Default)]
@@ -32,8 +33,8 @@ const PERIODS: std::ops::Range<usize> = 100..721;
 const LENGTH: usize = 1024;
 /// After 60 ms, there is no use in a period any more.
 const LONGEST: usize = 2880;
-/// So much is left of a period after 20 ms.
-const FADE: f32 = 0.7;
+/// How a period changes in 20 ms, as a power of 2.
+const FADE: f32 = -0.5;
 /// Noise gets so much quieter in 20 ms, as a power of 2.
 const FALL: f32 = 0.5;
 
@@ -90,7 +91,7 @@ impl Celt {
     /// Goes on with the last period, as far as the next frame overlaps.
     fn repeat(&mut self, period: usize, size: usize, outputs: usize) {
         let window = *self.mdct.window();
-        let step = FADE.powf(1.0 / MOST as f32);
+        let step = exp2(FADE / MOST as f32);
         for channel in &mut self.channels[..outputs] {
             let mut next = [0f32; MOST + OVERLAP];
             let mut factor = 1.0;
@@ -136,7 +137,7 @@ impl Celt {
                     self.seed = next_random(self.seed);
                     *bin = (self.seed as i32 >> 20) as f32;
                 }
-                normalize(bins, (log.min(32.0) - 15.0).exp2());
+                normalize(bins, exp2(log.min(32.0) - 15.0));
             }
         }
         self.synthesize(&mut spectrum, &shape, outputs, PostFilter::default(), out);

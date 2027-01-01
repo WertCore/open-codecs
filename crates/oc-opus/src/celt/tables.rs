@@ -3,7 +3,7 @@
 //! there, in the normative source.
 
 /// The bands of a 2.5 ms frame start at these MDCT bins (table 55).
-pub static EDGES: [usize; 22] = [
+pub const EDGES: [usize; 22] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100,
 ];
 

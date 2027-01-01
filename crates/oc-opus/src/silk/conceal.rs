@@ -6,6 +6,7 @@ use super::channel::Channel;
 use super::fixed::to_i16;
 use super::frame::{Band, Parameters, Signal};
 use super::lsf::{Filter, MOST_ORDER};
+use crate::math::exp2;
 
 #[derive(Default)]
 pub struct State {
@@ -19,8 +20,8 @@ pub struct State {
     seed: u32,
 }
 
-/// So much is left of the sound after 10 ms.
-const FADE: f32 = 0.84;
+/// How the sound changes in 10 ms, as a power of 2.
+const FADE: f32 = -0.25;
 /// Resonances get wider with every frame that is made up.
 const WIDEN: f32 = 0.985;
 
@@ -82,7 +83,7 @@ impl Channel {
             let (lag, tonal) = state.pitch.unwrap_or((1, 0.0));
             let noisy = (1.0 - tonal * tonal).max(0.0).sqrt();
 
-            let end = state.level * FADE.powf(length as f32 / (10 * band.rate) as f32);
+            let end = state.level * exp2(FADE * length as f32 / (10 * band.rate) as f32);
             let step = (end - state.level) / length as f32;
             for i in size..size + length {
                 state.seed = state.seed.wrapping_mul(196_314_165).wrapping_add(907_633_515);

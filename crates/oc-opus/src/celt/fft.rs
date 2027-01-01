@@ -7,6 +7,8 @@
 use std::f64::consts::TAU;
 use std::ops::{Add, Mul, Sub};
 
+use crate::math::{cos, sin};
+
 /// The most points.
 pub const MOST: usize = 480;
 
@@ -161,7 +163,7 @@ pub struct Fft {
 
 fn root(part: usize, of: usize) -> (f32, f32) {
     let angle = -TAU * part as f64 / of as f64;
-    (angle.cos() as f32, angle.sin() as f32)
+    (cos(angle) as f32, sin(angle) as f32)
 }
 
 /// Room for the steps.

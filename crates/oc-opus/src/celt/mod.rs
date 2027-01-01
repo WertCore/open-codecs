@@ -16,6 +16,7 @@ use self::energy::{Energies, SILENT};
 use self::filter::PostFilter;
 use self::mdct::{Mdct, WAITING};
 use self::tables::{BANDS, EDGES, ENERGY_MEANS};
+use crate::math::exp2;
 use crate::range::RangeDecoder;
 use crate::Planes;
 
@@ -201,7 +202,7 @@ impl Celt {
             for band in shape.start..shape.end {
                 let log = energies[band] + f32::from(ENERGY_MEANS[band]) / 16.0;
                 // RFC 8251, section 8: no more than 2^32. Full scale is 2^15.
-                let gain = (log.min(32.0) - 15.0).exp2();
+                let gain = exp2(log.min(32.0) - 15.0);
                 for bin in &mut bins[EDGES[band] << lm..EDGES[band + 1] << lm] {
                     *bin *= gain;
                 }
@@ -222,7 +223,7 @@ impl Celt {
         for band in shape.start..shape.end {
             let bins = (EDGES[band + 1] - EDGES[band]) << lm;
             let depth = (1 + allocation.shape[band]) / bins as i32;
-            let most = 0.5 * (-0.125 * depth as f32).exp2();
+            let most = 0.5 * exp2(-0.125 * depth as f32);
             for channel in 0..shape.channels {
                 let mask = masks[channel][band];
                 if mask.count_ones() as usize >= shape.blocks() {
@@ -236,7 +237,7 @@ impl Celt {
                 let rise = (self.energies[channel][band] - lowest).max(0.0);
                 // Short blocks do not have the energy of long ones.
                 let scale = if lm == 3 { 2.0 * std::f32::consts::SQRT_2 } else { 2.0 };
-                let size = (scale * (-rise).exp2()).min(most) / (bins as f32).sqrt();
+                let size = (scale * exp2(-rise)).min(most) / (bins as f32).sqrt();
                 let vector = &mut spectrum.0[channel][EDGES[band] << lm..][..bins];
                 for block in (0..shape.blocks()).filter(|block| mask >> block & 1 == 0) {
                     for bin in vector[block..].iter_mut().step_by(shape.blocks()) {
@@ -311,17 +312,33 @@ impl Celt {
     fn output(&mut self, size: usize, outputs: usize, out: &mut Planes) {
         for (channel, out) in self.channels[..outputs].iter_mut().zip(out) {
             let samples = &channel.signal[PAST..PAST + size];
-            let mut last = channel.last;
-            for (out, &sample) in out.iter_mut().zip(samples) {
-                // The small number keeps silence from getting slow.
-                let value = sample + last + 1e-30;
-                last = value * 0.850_006_1;
-                *out += value;
-            }
-            channel.last = last;
+            channel.last = emphasize_back(samples, channel.last, out);
             channel.signal.copy_within(size..PAST + size + WAITING, 0);
         }
     }
+}
+
+/// Adds `samples` after the filter 1 / (1 - a z) to `out` (section 4.3.7.2).
+/// Returns the state after it.
+fn emphasize_back(samples: &[f32], mut last: f32, out: &mut [f32]) -> f32 {
+    const A: f32 = 0.850_006_1;
+    const POWERS: [f32; 4] = [A, A * A, A * A * A, A * A * A * A];
+    for (samples, out) in samples.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        // Four at once: first what each gets from the one before, then from the two
+        // before that, and then from the last of the samples before.
+        let x: [f32; 4] = std::array::from_fn(|n| samples[n]);
+        let before = [0.0, x[0], x[1], x[2]];
+        let y: [f32; 4] = std::array::from_fn(|n| x[n] + A * before[n]);
+        let before = [0.0, 0.0, y[0], y[1]];
+        let y: [f32; 4] = std::array::from_fn(|n| y[n] + POWERS[1] * before[n]);
+        // The small number keeps silence from getting slow.
+        let y: [f32; 4] = std::array::from_fn(|n| y[n] + POWERS[n] * last + 1e-30);
+        for (out, y) in out.iter_mut().zip(y) {
+            *out += y;
+        }
+        last = y[3];
+    }
+    last
 }
 
 /// How much finer each band is in time or in frequency (section 4.3.4.5). When the

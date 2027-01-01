@@ -8,6 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::fft::{Fft, Space, MOST};
+use crate::math::{cos, sin};
 
 /// Samples in which two blocks overlap.
 pub const OVERLAP: usize = 120;
@@ -20,8 +21,8 @@ pub type Window = [f32; OVERLAP];
 
 pub fn window() -> Window {
     std::array::from_fn(|n| {
-        let sine = (FRAC_PI_2 * (n as f64 + 0.5) / OVERLAP as f64).sin();
-        (FRAC_PI_2 * sine * sine).sin() as f32
+        let sine = sin(FRAC_PI_2 * (n as f64 + 0.5) / OVERLAP as f64);
+        sin(FRAC_PI_2 * sine * sine) as f32
     })
 }
 
@@ -39,8 +40,8 @@ impl Transform {
         Transform {
             fft: Fft::new(points),
             twiddles: [
-                (0..points).map(|n| angle(n).cos() as f32).collect(),
-                (0..points).map(|n| angle(n).sin() as f32).collect(),
+                (0..points).map(|n| cos(angle(n)) as f32).collect(),
+                (0..points).map(|n| sin(angle(n)) as f32).collect(),
             ],
         }
     }

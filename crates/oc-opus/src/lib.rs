@@ -6,6 +6,7 @@ mod cpu;
 mod celt;
 mod decoder;
 mod head;
+mod math;
 mod packet;
 mod range;
 mod silk;

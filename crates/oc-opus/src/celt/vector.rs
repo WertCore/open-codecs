@@ -1,6 +1,9 @@
 //! Operations on the vectors of a band.
 
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+use std::f32::consts::FRAC_1_SQRT_2;
+use std::f64::consts::FRAC_PI_2;
+
+use crate::math::cos;
 
 /// One level of the Hadamard transform between blocks that are `stride` apart.
 pub fn haar(x: &mut [f32], stride: usize) {
@@ -105,7 +108,9 @@ pub fn rotate_back(x: &mut [f32], blocks: usize, pulses: usize, spread: usize) {
     let factor = [15, 10, 5][spread - 1];
     let gain = n as f32 / (n + factor * pulses) as f32;
     let angle = 0.5 * gain * gain;
-    let (cosine, sine) = ((FRAC_PI_2 * angle).cos(), (FRAC_PI_2 * (1.0 - angle)).cos());
+    // Of an angle in units of a right one.
+    let cosine_of = |angle: f32| cos(FRAC_PI_2 * f64::from(angle)) as f32;
+    let (cosine, sine) = (cosine_of(angle), cosine_of(1.0 - angle));
     let size = n / blocks;
     let mut stride = 0;
     if size >= 8 {

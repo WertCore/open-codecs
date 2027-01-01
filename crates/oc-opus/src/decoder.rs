@@ -2,6 +2,7 @@
 //! (RFC 7845, sections 3 and 5.1).
 
 use crate::head::{Head, Mapping};
+use crate::math::exp2;
 use crate::packet::{Packet, MOST_SAMPLES};
 use crate::stream::StreamDecoder;
 use crate::Error;
@@ -24,7 +25,8 @@ impl Decoder {
             .map(|stream| StreamDecoder::new(channels(stream)))
             .collect();
         Decoder {
-            gain: 10f32.powf(f32::from(head.gain) / (20.0 * 256.0)),
+            // 10^(gain / (20 * 256))
+            gain: exp2(f32::from(head.gain) * (std::f32::consts::LOG2_10 / 5120.0)),
             parts: vec![Vec::new(); streams.len()],
             streams,
             last: 960,

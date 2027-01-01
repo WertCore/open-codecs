@@ -5,6 +5,8 @@
 //! branches, which is steep without being late. What it leaves above is an octave
 //! away from the sound, so that a short interpolation is enough for the rest.
 
+use crate::math::sin;
+
 /// Samples of 48 kHz in a millisecond.
 const OUT: usize = 48;
 /// Reach of the interpolation, in samples of twice the rate.
@@ -109,7 +111,7 @@ fn sinc(x: f64) -> f64 {
     if x.abs() < 1e-9 {
         1.0
     } else {
-        x.sin() / x
+        sin(x) / x
     }
 }
 

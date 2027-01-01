@@ -181,33 +181,41 @@ pub fn nearest(costs: &[i16], bits: i32) -> usize {
 }
 
 /// Reads a vector with `k` pulses, and returns the sum of its squares.
+#[inline]
 pub fn read(range: &mut RangeDecoder, vector: &mut [i32], mut k: usize) -> i32 {
     let n = vector.len();
     let row = prefixes(n);
     let mut index = range.uniform(row[k] + row[k - 1]);
     let mut energy = 0;
-    for (j, value) in vector.iter_mut().enumerate() {
+    // The rows of n, n - 1 and so on are one before the other.
+    let starts = ROWS[1..=n].iter().rev();
+    for (value, &start) in vector.iter_mut().zip(starts) {
+        *value = 0;
         if k == 0 {
-            *value = 0;
             continue;
         }
-        let row = prefixes(n - j);
-        let negative = index >= row[k];
+        // Up to `k` in place, which every row has that gets here.
+        let row = &PREFIXES[usize::from(start)..][..=k];
+        let mut first = row[k];
+        let negative = index >= first;
         if negative {
-            index -= row[k];
+            index -= first;
         }
         let before = k;
         // The vectors with larger numbers here come first.
-        let first = loop {
-            match k.checked_sub(1).map_or(0, |fewer| row[fewer]) {
-                first if first > index => k -= 1,
-                first => break first,
+        loop {
+            first = if k > 0 { row[k - 1] } else { 0 };
+            if first <= index {
+                break;
             }
-        };
+            k -= 1;
+        }
         index -= first;
-        let size = (before - k) as i32;
-        energy += size * size;
-        *value = if negative { -size } else { size };
+        if k != before {
+            let size = (before - k) as i32;
+            energy += size * size;
+            *value = if negative { -size } else { size };
+        }
     }
     energy
 }
