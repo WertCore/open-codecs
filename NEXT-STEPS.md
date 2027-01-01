@@ -350,7 +350,7 @@ from raw, WAVE, Matroska, MP4 and MPEG-TS files, and `tests/dts.ps1` compares th
 samples with FFmpeg. On one thread of an M2 it takes 45 to 64 % of FFmpeg's time.
 Lossless output is exact on all public streams, up to 192 kHz. Dynamic range control,
 dialogue level, stereo, and a choice of assets or presentations are options. Open
-(`docs/dts.md`): DTS Express, whose tables are not published; the height channels and
+(`docs/dts.md`): DTS Express, whose tables are mostly printed (9.9) but not all; the height channels and
 objects of DTS:X; the upper two of four bands at 384 kHz; the player; speed on a real
 x86_64 CPU.
 

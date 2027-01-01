@@ -160,8 +160,11 @@ The first frame of a stream takes its state from those values. For a channel tha
 contains a mix of others they belong to the mix, so there the state starts from zero,
 and the frame does not count as lossless.
 
-DTS Express needs tables that are not printed either. They were not measured, so it
-is rejected.
+DTS Express (clause 9) is not written yet, so it is rejected. Most of its tables are
+printed in 9.9. Not printed are the values behind the four-bit prediction coefficients
+(9.6.3.5), the filter that interpolates its LFE channel (9.6.5.2) and the one for streams
+with limited bandwidth (Table 9-7); these would have to be measured. Some of the printed
+syntax contradicts itself.
 
 ## Where the text and the streams disagree
 
