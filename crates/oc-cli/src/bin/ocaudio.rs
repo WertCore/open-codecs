@@ -1,7 +1,8 @@
 //! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw, MP4,
 //! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), Apple Lossless (MP4,
-//! QuickTime, Matroska or CAF), DTS (raw, `.dtshd`, WAVE, MP4, Matroska or
-//! MPEG-TS), PCM AVI or CAF, or WAVE file to WAVE or float PCM.
+//! QuickTime, Matroska or CAF), DTS (raw, `.dtshd`, WAVE, MP4, Matroska, AVI or
+//! MPEG-TS), AC-3 or E-AC-3 (raw, WAVE, MP4, QuickTime, Matroska, AVI or MPEG-TS),
+//! PCM AVI or CAF, or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default, except that
 //! Apple Lossless, DTS-HD Master Audio and integers in CAF files keep their bit
@@ -13,6 +14,13 @@
 //! the whole packets are decoded.  Both are reported, and then the exit code is 3.
 //!
 //! `--core` decodes only the core of DTS, as the first decoders did.
+//!
+//! For AC-3 and E-AC-3 all channels come out, with the dynamic range that the encoder
+//! asks for. `--drc off` leaves it as it was, and `--drc heavy` makes it small.
+//! `--dialnorm` makes speech as loud in all streams. `--downmix stereo` or `matrix`
+//! (for a surround decoder) makes two channels, and `auto` the one of them that the
+//! stream prefers. `--no-dither` puts nothing where the encoder asks for noise, and
+//! `--ignore-crc` decodes frames whose check sums are wrong.
 
 use std::env;
 use std::fs;
@@ -21,12 +29,13 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use oc_aac::{AdtsReader, Decoder};
+use oc_ac3::{Compression, Downmix};
 use oc_cli::output::check_paths;
-use oc_cli::sound::{Codec, Track};
+use oc_cli::sound::{Codec, Options, Track};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.dts|input.wav> <output.wav|output.f32> [--raw] [--core]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.dts|input.ac3|input.eac3|input.wav> <output.wav|output.f32> [--raw] [--core] [--drc off|line|heavy] [--dialnorm] [--downmix auto|stereo|matrix] [--no-dither] [--ignore-crc]");
     ExitCode::from(2)
 }
 
@@ -36,16 +45,33 @@ fn main() -> ExitCode {
         return usage();
     }
     let mut raw = false;
-    let mut dts = oc_dts::Options::default();
-    for arg in &args[2..] {
-        match arg.as_str() {
+    let mut options = Options::default();
+    let ac3 = &mut options.ac3;
+    let mut rest = args[2..].iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        match arg {
             "--raw" => raw = true,
-            "--core" => dts.core_only = true,
+            "--core" => options.dts.core_only = true,
+            "--dialnorm" => ac3.normalize_dialogue = true,
+            "--no-dither" => ac3.dither = false,
+            "--ignore-crc" => ac3.verify = false,
+            "--drc" => match rest.next() {
+                Some("off") => ac3.compression = Compression::Off,
+                Some("line") => ac3.compression = Compression::Line,
+                Some("heavy") => ac3.compression = Compression::Heavy,
+                _ => return usage(),
+            },
+            "--downmix" => match rest.next() {
+                Some("auto") => ac3.downmix = Downmix::Auto,
+                Some("stereo") => ac3.downmix = Downmix::Stereo,
+                Some("matrix") => ac3.downmix = Downmix::Matrix,
+                _ => return usage(),
+            },
             _ => return usage(),
         }
     }
 
-    match convert(&args[0], &args[1], raw, dts) {
+    match convert(&args[0], &args[1], raw, options) {
         Ok(Some(code)) => return code,
         Ok(None) => {}
         Err(error) => {
@@ -69,17 +95,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let track = movie.as_ref().and_then(|movie| movie.audio_track());
-    if let Some(pid) = track.filter(|t| t.codec == oc_ts::Codec::Dts).map(|t| t.pid) {
-        drop(data);
-        return match dts_of_ts(movie, pid, dts).and_then(|t| write(t, &args[0], &args[1], raw)) {
-            Ok(code) => code,
-            Err(error) => {
-                eprintln!("{}: {error}", args[0]);
-                ExitCode::FAILURE
-            }
-        };
-    }
     let wav = match decode(&data, movie) {
         Ok(wav) => wav,
         Err(error) => {
@@ -139,28 +154,12 @@ fn convert(
     input: &str,
     output: &str,
     raw: bool,
-    dts: oc_dts::Options,
+    options: Options,
 ) -> Result<Option<ExitCode>, String> {
     check_paths(input, output)?;
     let file = fs::File::open(input).map_err(|error| error.to_string())?;
-    let track = oc_cli::sound::open_with(Box::new(file), dts)?;
+    let track = oc_cli::sound::open_with(Box::new(file), options)?;
     track.map(|track| write(track, input, output, raw)).transpose()
-}
-
-/// The DTS stream of an MPEG-TS file. Access units do not have to start with a PES
-/// packet, and that reader has the whole file in memory.
-fn dts_of_ts(
-    movie: Option<oc_ts::Movie>,
-    pid: u16,
-    options: oc_dts::Options,
-) -> Result<Track, String> {
-    let mut stream = Vec::new();
-    for sample in movie.into_iter().flat_map(|movie| movie.samples) {
-        if sample.pid == pid {
-            stream.extend_from_slice(&sample.data);
-        }
-    }
-    oc_cli::sound::open_dts(stream, "MPEG-TS", options)
 }
 
 /// Writes a track that is decoded packet by packet, and says what became of it.
@@ -174,10 +173,13 @@ fn write(mut track: Track, input: &str, output: &str, raw: bool) -> Result<ExitC
         track.channels,
         played.frames
     );
-    if let Codec::Dts(dts) = &track.codec {
-        for note in dts.notes() {
-            eprintln!("{input}: {note}");
-        }
+    let notes = match &track.codec {
+        Codec::Dts(dts) => dts.notes(),
+        Codec::Ac3(ac3) => ac3.notes(),
+        _ => Vec::new(),
+    };
+    for note in notes {
+        eprintln!("{input}: {note}");
     }
     if let Some(error) = &played.first_error {
         match played.damaged {

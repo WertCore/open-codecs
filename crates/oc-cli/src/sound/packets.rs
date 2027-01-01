@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use oc_dts::stream::{find_unit, Found};
+use oc_ac3::stream as ac3;
 
 pub use oc_mkv::Source;
 
@@ -30,6 +33,8 @@ pub struct Packets {
     /// See [`super::Played`].
     pub missing: u64,
     pub left_out: bool,
+    /// Set by the source if it finds a part damaged or missing.
+    pub damage: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone)]
@@ -44,9 +49,10 @@ enum Kind {
     Adts {
         end: u64,
     },
-    /// DTS access units in a row up to the end. `buffer` has what comes before the
-    /// place that is read next, and `used` bytes of it are done with.
-    Dts {
+    /// DTS or AC-3 access units in a row up to the end. `buffer` has what comes before
+    /// the place that is read next, and `used` bytes of it are done with.
+    Units {
+        form: Form,
         end: u64,
         buffer: Vec<u8>,
         used: usize,
@@ -58,6 +64,41 @@ enum Kind {
         end: u64,
         size: u64,
     },
+}
+
+/// What tells where an access unit of a raw stream ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Dts,
+    Ac3,
+}
+
+impl Form {
+    fn find(self, data: &[u8], last: bool) -> Found {
+        match self {
+            Form::Dts => find_unit(data, last),
+            Form::Ac3 => match ac3::find_unit(data, last) {
+                ac3::Found::Unit(unit) => Found::Unit(unit),
+                ac3::Found::More(nothing) => Found::More(nothing),
+            },
+        }
+    }
+
+    /// Whether a unit starts with these four bytes.
+    fn is_sync(self, word: &[u8]) -> bool {
+        match self {
+            Form::Dts => matches!(word, [0x7F, 0xFE, 0x80, 1] | [0x64, 0x58, 0x20, 0x25]),
+            Form::Ac3 => matches!(word, [0x0B, 0x77, ..] | [0x77, 0x0B, ..]),
+        }
+    }
+
+    /// The samples per channel of a unit, if that is easy to say.
+    fn samples(self, unit: &[u8]) -> Option<u32> {
+        match self {
+            Form::Dts => None,
+            Form::Ac3 => oc_ac3::Description::of(unit).ok().map(|d| d.samples as u32),
+        }
+    }
 }
 
 /// The largest ALAC packet: eight channels of 4096 samples as they are, and the
@@ -78,6 +119,7 @@ impl Packets {
             problem: None,
             missing: 0,
             left_out: false,
+            damage: None,
         }
     }
 
@@ -88,6 +130,17 @@ impl Packets {
 
     pub fn of_places(source: Box<dyn Source>, places: Vec<Place>) -> Packets {
         Packets::new(source, Kind::Places(places.into_iter()))
+    }
+
+    /// The same packets with more known of them.
+    pub fn set_places(&mut self, places: Vec<Place>) {
+        self.kind = Kind::Places(places.into_iter());
+    }
+
+    /// Whether the source or the packets were found to be damaged somewhere.
+    pub fn is_left_out(&self) -> bool {
+        let damage = self.damage.as_ref();
+        self.left_out || damage.is_some_and(|damage| damage.load(Ordering::Relaxed))
     }
 
     /// The bytes from `offset` in pieces. The last one can be shorter.
@@ -102,9 +155,21 @@ impl Packets {
         Ok(packets)
     }
 
-    pub fn of_dts(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
+    /// Access units in a row. `end` can be past the end of the source.
+    pub fn of_units(
+        source: Box<dyn Source>,
+        form: Form,
+        start: u64,
+        end: u64,
+    ) -> io::Result<Packets> {
         let (buffer, used) = (Vec::new(), 0);
-        let mut packets = Packets::new(source, Kind::Dts { end, buffer, used });
+        let kind = Kind::Units {
+            form,
+            end,
+            buffer,
+            used,
+        };
+        let mut packets = Packets::new(source, kind);
         packets.go_to(start)?;
         Ok(packets)
     }
@@ -222,10 +287,21 @@ impl Packets {
                 let end = *end;
                 return self.next_adts(end, packet);
             }
-            Kind::Dts { end, buffer, used } => {
-                let (end, mut buffer, mut used) = (*end, std::mem::take(buffer), *used);
-                let found = self.next_dts(end, &mut buffer, &mut used, packet);
-                self.kind = Kind::Dts { end, buffer, used };
+            Kind::Units {
+                form,
+                end,
+                buffer,
+                used,
+            } => {
+                let (form, end) = (*form, *end);
+                let (mut buffer, mut used) = (std::mem::take(buffer), *used);
+                let found = self.next_unit(form, end, &mut buffer, &mut used, packet);
+                self.kind = Kind::Units {
+                    form,
+                    end,
+                    buffer,
+                    used,
+                };
                 return found;
             }
         };
@@ -277,9 +353,10 @@ impl Packets {
         relative.map_err(|error| format!("reading: {error}"))
     }
 
-    /// The next DTS access unit.
-    fn next_dts(
+    /// The next access unit of a raw stream.
+    fn next_unit(
         &mut self,
+        form: Form,
         end: u64,
         buffer: &mut Vec<u8>,
         used: &mut usize,
@@ -294,7 +371,7 @@ impl Packets {
         let found = loop {
             let last = self.at >= end;
             let rest = &buffer[*used..];
-            match find_unit(rest, last) {
+            match form.find(rest, last) {
                 Found::Unit(unit) if unit.end <= rest.len() => {
                     skip(&rest[..unit.start]);
                     packet.clear();
@@ -310,10 +387,7 @@ impl Packets {
                 }
                 Found::More(nothing) if last => {
                     // Too short for a header, but it can be the start of one.
-                    let sync = |word: &[u8]| {
-                        matches!(word, [0x7F, 0xFE, 0x80, 1] | [0x64, 0x58, 0x20, 0x25])
-                    };
-                    cut |= rest[nothing..].windows(4).any(sync);
+                    cut |= rest[nothing..].windows(4).any(|word| form.is_sync(word));
                     skip(rest);
                     *used = buffer.len();
                     break false;
@@ -337,7 +411,7 @@ impl Packets {
             self.left_out |= skipped > AROUND;
         }
         self.missing += u64::from(cut && !found);
-        Ok(found.then_some(None))
+        Ok(found.then(|| form.samples(packet)))
     }
 
     /// The next ADTS frame, header and all.

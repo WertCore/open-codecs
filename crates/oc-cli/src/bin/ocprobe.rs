@@ -457,6 +457,10 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             if let Ok(Some(found)) = oc_cli::sound::probe_dts(Box::new(f)) {
                 return probe_dts(path, found);
             }
+            let found = File::open(path).map(|f| oc_cli::sound::probe_ac3(Box::new(f)));
+            if let Ok(Ok(Some(found))) = found {
+                return probe_ac3(path, found);
+            }
             if oc_ts::is_ts(&head[..n]) {
                 return probe_ts(path);
             }
@@ -541,6 +545,13 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                     first.iter().map(Vec::as_slice),
                     oc_dts::Options::default(),
                 ));
+            }
+            if entry.is_ac3() {
+                let mut file = File::open(path)?;
+                let first = track.sample_table().into_iter().take(oc_cli::ac3::Describer::UNITS);
+                let first = first.map(|(at, size)| oc_mp4::read_at(&mut file, at, size as usize));
+                let first = first.collect::<std::io::Result<Vec<_>>>()?;
+                ac3_fields(&oc_cli::ac3::describe(first.iter().map(Vec::as_slice)));
             }
             if let Some(colr) = &entry.colr {
                 field("colr", &colr.to_string());
@@ -1038,6 +1049,16 @@ fn probe_avi(path: &str) -> std::io::Result<()> {
         }
         let samples: Vec<&oc_avi::Sample<'_>> =
             movie.samples().iter().filter(|s| s.track == track.number as usize).collect();
+        match track.format_tag {
+            0x2000 => ac3_fields(&describe_ac3(samples.iter().map(|s| s.data))),
+            0x2001 => {
+                let start: Vec<&[u8]> = samples.iter().take(64).map(|s| s.data).collect();
+                let start = start.concat();
+                let units = oc_dts::stream::Units::new(&start);
+                dts_fields(oc_cli::dts::describe(units, oc_dts::Options::default()));
+            }
+            _ => {}
+        }
         field("samples", &samples.len().to_string());
         let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
         field("total sample bytes", &human(bytes as u64));
@@ -1105,6 +1126,66 @@ fn probe_dts(path: &str, found: oc_cli::sound::DtsFile) -> std::io::Result<()> {
     field("access units", &units.to_string());
     if let Some(time) = time {
         field("duration", &format!("{:.3} s", units as f64 * time));
+    }
+    Ok(())
+}
+
+/// The same of a stream that the container cuts anywhere.
+fn describe_ac3<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> Result<oc_ac3::Description, String> {
+    let start = pieces.take(64).collect::<Vec<_>>().concat();
+    let mut at = 0;
+    let units = std::iter::from_fn(|| {
+        let oc_ac3::stream::Found::Unit(unit) = oc_ac3::stream::find_unit(&start[at..], true) else {
+            return None;
+        };
+        let whole = start.get(at + unit.start..at + unit.end);
+        at += unit.end;
+        whole
+    });
+    oc_cli::ac3::describe(units.take(oc_cli::ac3::Describer::UNITS))
+}
+
+/// What the first access units of an AC-3 or E-AC-3 track say.
+fn ac3_fields(unit: &Result<oc_ac3::Description, String>) {
+    let unit = match unit {
+        Ok(unit) => unit,
+        Err(problem) => {
+            field("audio", &format!("AC-3, but {problem}"));
+            return;
+        }
+    };
+    let header = &unit.header;
+    let count = unit.speakers.len();
+    let rate = header.sample_rate;
+    field("audio", &format!("{}, {rate} Hz, {count} ch", oc_cli::ac3::name(unit)));
+    field("speakers", &oc_cli::ac3::speaker_names(&unit.speakers));
+    field("bitrate", &format!("{} kbit/s", unit.bit_rate / 1000));
+    field("bitstream id", &header.version.to_string());
+    field("samples per access unit", &unit.samples.to_string());
+    field("speech level (dialnorm)", &format!("-{} dB", header.dialogue_level[0]));
+    if unit.dependent > 0 {
+        field("dependent substreams", &unit.dependent.to_string());
+    }
+    if unit.others > 0 {
+        field("other programmes", &format!("{}, not decoded", unit.others));
+    }
+    if header.objects {
+        field("beyond the channel bed", "objects (Atmos), not decoded");
+    }
+}
+
+fn probe_ac3(path: &str, found: oc_cli::sound::Ac3File) -> std::io::Result<()> {
+    let size = std::fs::metadata(path)?.len();
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(size), size));
+    println!();
+    println!("=== AC-3 in {} ===", found.container);
+    ac3_fields(&found.unit);
+    field("access units", &found.units.to_string());
+    if let Ok(unit) = &found.unit {
+        let time = found.samples as f64 / f64::from(unit.header.sample_rate);
+        field("duration", &format!("{time:.3} s"));
     }
     Ok(())
 }
@@ -1192,6 +1273,9 @@ fn probe_ts(path: &str) -> std::io::Result<()> {
             let start = start.concat();
             let units = oc_dts::stream::Units::new(&start);
             dts_fields(oc_cli::dts::describe(units, oc_dts::Options::default()));
+        }
+        if matches!(track.codec, oc_ts::Codec::Ac3 | oc_ts::Codec::Eac3) {
+            ac3_fields(&describe_ac3(samples.iter().map(|s| &s.data[..])));
         }
         field("samples", &samples.len().to_string());
         let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
@@ -1282,6 +1366,15 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
                 first.iter().map(|frame| &frame[..]),
                 oc_dts::Options::default(),
             ));
+        }
+        if oc_cli::ac3::is_matroska_ac3(&track.codec_id) {
+            let invalid = |e: oc_mkv::Error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+            };
+            let mut unpack = movie.frame_decoder(i).map_err(invalid)?;
+            let first = samples.iter().take(oc_cli::ac3::Describer::UNITS);
+            let first: Vec<_> = first.filter_map(|s| unpack.decode(s.stored).ok()).collect();
+            ac3_fields(&oc_cli::ac3::describe(first.iter().map(|frame| &frame[..])));
         }
         field("samples", &samples.len().to_string());
         let bytes: usize = samples.iter().map(|s| s.stored.len()).sum();

@@ -1,15 +1,17 @@
 //! What `ocaudio` does with sound: finds the track of a file, decodes it packet
 //! by packet and writes a WAVE file, all without having either in memory.
 
+mod joined;
 mod output;
 mod packets;
+mod program;
 mod track;
 
 use std::path::Path;
 
 use output::{Format, Writer};
 use packets::Packets;
-pub use track::{open, open_dts, open_with, probe_dts, Codec, DtsFile, Track};
+pub use track::{open, open_with, probe_ac3, probe_dts, Ac3File, Codec, DtsFile, Options, Track};
 
 /// What became of a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,7 +133,7 @@ fn play<T: Copy + Default>(
     }
     // What is known only now.
     played.missing = packets.missing;
-    played.left_out |= packets.left_out;
+    played.left_out |= packets.is_left_out();
     if played.damaged > MAX_DAMAGED + played.good || (played.damaged > 0 && played.good == 0) {
         // Not damage here and there, but something this decoder does not know.
         let error = played.first_error.unwrap_or_default();

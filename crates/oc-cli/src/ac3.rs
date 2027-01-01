@@ -1,0 +1,183 @@
+//! AC-3 and E-AC-3: what a stream is, and its decoder for [`crate::sound`].
+
+use oc_ac3::{channel_mask, Decoder, Description, Downmix, Kind, Options, Speaker};
+
+/// What the start of a track says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info {
+    pub unit: Description,
+    /// Of what comes out, which can be a mix.
+    pub speakers: Vec<Speaker>,
+}
+
+/// `A_AC3`, its variants for lower sample rates, and `A_EAC3`.
+pub fn is_matroska_ac3(codec_id: &str) -> bool {
+    codec_id == "A_EAC3" || codec_id == "A_AC3" || codec_id.starts_with("A_AC3/")
+}
+
+/// The first units of a stream, or of a recording, may be another programme than what
+/// follows. The most common description is that of the stream.
+#[derive(Default)]
+pub struct Describer {
+    found: Vec<(Description, usize)>,
+    problem: Option<oc_ac3::Error>,
+}
+
+impl Describer {
+    /// So many units are enough.
+    pub const UNITS: usize = 32;
+
+    pub fn add(&mut self, unit: &[u8]) {
+        let unit = match Description::of(unit) {
+            Ok(unit) => unit,
+            Err(error) => {
+                self.problem.get_or_insert(error);
+                return;
+            }
+        };
+        let key = |d: &Description| (d.header.sample_rate, d.speakers.clone());
+        let same = |(other, _): &&mut (Description, usize)| key(other) == key(&unit);
+        if let Some((other, count)) = self.found.iter_mut().find(same) {
+            *count += 1;
+            other.header.objects |= unit.header.objects;
+        } else {
+            self.found.push((unit, 1));
+        }
+    }
+
+    pub fn finish(self) -> Result<Description, String> {
+        let problem = self.problem.map(|error| error.to_string());
+        // The earlier one of two that are as common.
+        let common = self.found.into_iter().rev().max_by_key(|(_, count)| *count);
+        let unit = common.map(|(unit, _)| unit);
+        unit.ok_or_else(|| problem.unwrap_or("no AC-3 frames found".into()))
+    }
+}
+
+/// Describes a stream by its first access units.
+pub fn describe<'a>(units: impl Iterator<Item = &'a [u8]>) -> Result<Description, String> {
+    let mut describer = Describer::default();
+    let units = units.take(Describer::UNITS);
+    units.for_each(|unit| describer.add(unit));
+    describer.finish()
+}
+
+/// The name of a speaker as it is usually abbreviated.
+fn short(speaker: &Speaker) -> &'static str {
+    match speaker {
+        Speaker::Left => "L",
+        Speaker::Right => "R",
+        Speaker::Center => "C",
+        Speaker::Lfe => "LFE",
+        Speaker::LeftRear => "Lrs",
+        Speaker::RightRear => "Rrs",
+        Speaker::LeftOfCenter => "Lc",
+        Speaker::RightOfCenter => "Rc",
+        Speaker::BackCenter => "Cs",
+        Speaker::LeftSurround => "Ls",
+        Speaker::RightSurround => "Rs",
+        Speaker::Top => "Ts",
+        Speaker::LeftTopFront => "Vhl",
+        Speaker::CenterTopFront => "Vhc",
+        Speaker::RightTopFront => "Vhr",
+        Speaker::LeftTopSurround => "Lts",
+        Speaker::RightTopSurround => "Rts",
+        Speaker::LeftDirect => "Lsd",
+        Speaker::RightDirect => "Rsd",
+        Speaker::LeftWide => "Lw",
+        Speaker::RightWide => "Rw",
+        Speaker::SecondLfe => "LFE2",
+    }
+}
+
+/// As `L R C LFE Ls Rs`.
+pub fn speaker_names(speakers: &[Speaker]) -> String {
+    let names: Vec<&str> = speakers.iter().map(short).collect();
+    names.join(" ")
+}
+
+/// AC-3 or E-AC-3, by what its frames are.
+pub fn name(unit: &Description) -> &'static str {
+    match (unit.header.enhanced, unit.dependent) {
+        (false, 0) => "AC-3",
+        (false, _) => "AC-3 with more channels in E-AC-3",
+        (true, _) => "E-AC-3",
+    }
+}
+
+/// The decoder of a track, and what it has seen of it.
+pub struct Ac3 {
+    pub info: Info,
+    options: Options,
+    decoder: Decoder,
+    /// Units with other channels than the track, which were mixed for its speakers.
+    mixed: usize,
+}
+
+impl Ac3 {
+    /// The most samples per channel of a unit.
+    pub const LONGEST: u32 = 1536;
+
+    pub fn new(unit: Description, options: Options) -> Ac3 {
+        let speakers = match options.downmix {
+            Downmix::Off => unit.speakers.clone(),
+            _ => vec![Speaker::Left, Speaker::Right],
+        };
+        let mut ac3 = Ac3 {
+            info: Info { unit, speakers },
+            options,
+            decoder: Decoder::new(options),
+            mixed: 0,
+        };
+        ac3.start();
+        ac3
+    }
+
+    /// Forgets what came before.
+    pub fn start(&mut self) {
+        self.decoder = Decoder::new(self.options);
+        self.decoder.set_speakers(&self.info.speakers);
+        self.mixed = 0;
+    }
+
+    pub fn mask(&self) -> u32 {
+        channel_mask(&self.info.speakers)
+    }
+
+    /// What a listener should know about the output.
+    pub fn notes(&self) -> Vec<String> {
+        let unit = &self.info.unit;
+        let mut notes = Vec::new();
+        if unit.header.objects {
+            notes.push("only the channel bed is decoded; the stream has objects (Atmos)".into());
+        }
+        if unit.others > 0 {
+            let count = unit.others;
+            notes.push(format!("{count} other programme(s) in the stream are left out"));
+        }
+        if unit.header.mode == 0 && unit.header.kind == Kind::Independent {
+            notes.push("left and right are two programmes (1+1)".into());
+        }
+        if self.mixed > 0 {
+            let count = self.mixed;
+            notes.push(format!("{count} access unit(s) have other channels and were mixed"));
+        }
+        notes
+    }
+
+    /// Decodes an access unit, or several.
+    pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<usize, String> {
+        if let Ok(new) = Description::of(unit) {
+            let wanted = self.info.unit.header.sample_rate;
+            if new.header.sample_rate != wanted {
+                self.decoder.reset();
+                let rate = new.header.sample_rate;
+                return Err(format!("the stream changes to {rate} Hz"));
+            }
+            let is_mix = self.options.downmix != Downmix::Off;
+            self.mixed += usize::from(!is_mix && new.speakers != self.info.unit.speakers);
+        }
+        let sound = self.decoder.decode(unit, out);
+        sound.map(|_| unit.len()).map_err(|error| error.to_string())
+    }
+}
