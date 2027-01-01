@@ -8,6 +8,9 @@
 //! little-endian instead, which is what the regression suite compares against
 //! FFmpeg.
 //!
+//! `--start` and `--length` take a part of the sound.  Where the format changes, as it
+//! can in FLAC, the sound goes on in another file, `name.part2.wav`.
+//!
 //! A damaged packet becomes silence of its length, and of a file that was cut off
 //! the whole packets are decoded.  Both are reported, and then the exit code is 3.
 
@@ -19,11 +22,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use oc_aac::{AdtsReader, Decoder};
 use oc_cli::output::check_paths;
-use oc_cli::sound::Played;
+use oc_cli::sound::{part_path, Played};
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw] [--start <seconds>] [--length <seconds>]");
     ExitCode::from(2)
 }
 
@@ -33,16 +36,34 @@ fn main() -> ExitCode {
         return usage();
     }
     let mut raw = false;
-    for arg in &args[2..] {
+    let mut part = Part::default();
+    let mut options = args[2..].iter();
+    while let Some(arg) = options.next() {
+        let seconds = |value: Option<&String>| {
+            let value = value?.parse::<f64>().ok()?;
+            (value >= 0.0 && value.is_finite()).then_some(value)
+        };
         match arg.as_str() {
             "--raw" => raw = true,
+            "--start" => match seconds(options.next()) {
+                Some(start) => part.start = start,
+                None => return usage(),
+            },
+            "--length" => match seconds(options.next()) {
+                Some(length) => part.length = Some(length),
+                None => return usage(),
+            },
             _ => return usage(),
         }
     }
 
-    match convert(&args[0], &args[1], raw) {
+    match convert(&args[0], &args[1], raw, &part) {
         Ok(Some(played)) if played.is_whole() => return ExitCode::SUCCESS,
         Ok(Some(_)) => return ExitCode::from(3),
+        Ok(None) if !part.is_all() => {
+            eprintln!("{}: --start and --length are not for this kind of file", args[0]);
+            return ExitCode::FAILURE;
+        }
         Ok(None) => {}
         Err(error) => {
             eprintln!("{}: {error}", args[0]);
@@ -97,6 +118,19 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// What to convert of a file, in seconds.
+#[derive(Default)]
+struct Part {
+    start: f64,
+    length: Option<f64>,
+}
+
+impl Part {
+    fn is_all(&self) -> bool {
+        self.start == 0.0 && self.length.is_none()
+    }
+}
+
 const LEFT_OUT: &str = "a part of the file is damaged or missing and was left out";
 
 /// Whether the container of MP3 is not all there.
@@ -112,12 +146,17 @@ fn is_incomplete(path: &str, data: &[u8]) -> bool {
 
 /// Converts a file of the formats that are decoded packet by packet. `None` is
 /// for all others.
-fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, String> {
+fn convert(input: &str, output: &str, raw: bool, part: &Part) -> Result<Option<Played>, String> {
     check_paths(input, output)?;
     let file = fs::File::open(input).map_err(|error| error.to_string())?;
     let Some(mut track) = oc_cli::sound::open(Box::new(file))? else {
         return Ok(None);
     };
+    if !part.is_all() {
+        let samples = |seconds: f64| (seconds * f64::from(track.sample_rate)).round() as u64;
+        let (start, length) = (samples(part.start), part.length.map(samples));
+        track.cut(start, length);
+    }
     let played = track.write(Path::new(output), raw)?;
     eprintln!(
         "{input}: {} in {}, {} Hz, {} channel(s), {} frames",
@@ -139,6 +178,14 @@ fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, Strin
     }
     if played.left_out {
         eprintln!("{input}: {LEFT_OUT}");
+    }
+    if played.parts > 1 {
+        let last = part_path(Path::new(output), played.parts);
+        eprintln!(
+            "{input}: the format changes, so there are {} files, up to {}",
+            played.parts,
+            last.display()
+        );
     }
     match played.checksum {
         Some(true) => eprintln!("{input}: the samples have the MD5 sum that the file says"),

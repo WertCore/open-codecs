@@ -135,6 +135,7 @@ fn of_frames<R: Read + Seek>(reader: &mut Reader<R>, fields: &mut Fields) -> io:
     let mut formats = Vec::new();
     let (mut frames, mut total, mut lost, mut damages) = (0u64, 0u64, 0u64, 0u64);
     let mut samples = Vec::new();
+    let info = reader.info().copied();
     while let Some(item) = reader.next(&mut samples)? {
         match item {
             Item::Frame(frame) => {
@@ -151,11 +152,14 @@ fn of_frames<R: Read + Seek>(reader: &mut Reader<R>, fields: &mut Fields) -> io:
                 damages += 1;
                 lost += here;
             }
+            Item::Stream => {
+                fields.push(("behind it", "another FLAC file".into()));
+                break;
+            }
         }
         samples.clear();
     }
     fields.push(("frames", format!("{frames}, {total} samples per channel")));
-    let info = reader.info();
     let of_info = info.map(|info| (info.bit_depth, info.sample_rate, info.channels));
     if formats.len() > 1 || formats.first().copied() != of_info {
         for (bits, rate, channels) in formats {

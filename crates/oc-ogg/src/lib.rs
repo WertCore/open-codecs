@@ -8,9 +8,11 @@
 mod crc;
 mod page;
 mod reader;
+mod seek;
 
 pub use page::{Page, PageError};
 pub use reader::{last_granule, Packet, Reader};
+pub use seek::seek;
 
 /// The largest page: a header, 255 segments and 255 bytes in each (section 6).
 pub const LARGEST_PAGE: usize = 27 + 255 + 255 * 255;

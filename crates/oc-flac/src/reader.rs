@@ -83,6 +83,25 @@ impl<R: Read + Seek> Window<R> {
         Ok(&self.data[skip..])
     }
 
+    /// Some bytes at `offset`, for places far apart: no more than that are read.
+    fn part(&mut self, offset: u64, size: usize) -> io::Result<Vec<u8>> {
+        let held = self.offset.and_then(|start| offset.checked_sub(start));
+        if let Some(part) = held.and_then(|skip| self.data.get(usize::try_from(skip).ok()?..)) {
+            if part.len() >= size {
+                return Ok(part[..size].to_vec());
+            }
+        }
+        let size = self.end.saturating_sub(offset).min(size as u64);
+        let mut part = Vec::new();
+        self.source.seek(SeekFrom::Start(offset))?;
+        (&mut self.source).take(size).read_to_end(&mut part)?;
+        // What is held stays, and the source goes back to its end.
+        if let Some(start) = self.offset {
+            self.source.seek(SeekFrom::Start(start + self.data.len() as u64))?;
+        }
+        Ok(part)
+    }
+
     fn forget(&mut self) {
         self.data = Vec::new();
         self.offset = None;
@@ -161,7 +180,7 @@ impl<R: Read + Seek> Reader<R> {
         let mut reader = Reader::new(source, 0, length, None);
         let (offset, blocks) = reader.signature(0)?;
         if let Some(blocks) = blocks {
-            reader.metadata(blocks)?;
+            reader.metadata(blocks, true)?;
         } else {
             match reader.find(offset, offset.saturating_add(CHUNK as u64))? {
                 Some((at, _)) => reader.start = at,
@@ -177,17 +196,19 @@ impl<R: Read + Seek> Reader<R> {
     fn signature(&mut self, mut offset: u64) -> io::Result<(u64, Option<u64>)> {
         // Some files have two.
         for _ in 0..4 {
-            let Some(size) = id3v2(self.window.at(offset, 10)?) else {
+            let Some(size) = id3v2(&self.window.part(offset, 10)?) else {
                 break;
             };
             offset += size;
         }
-        let found = self.window.at(offset, 4)?.starts_with(b"fLaC");
+        let found = self.window.part(offset, 4)? == b"fLaC";
         Ok((offset, found.then_some(offset + 4)))
     }
 
-    /// Reads the metadata from `offset` on, and sets where the frames start.
-    fn metadata(&mut self, mut offset: u64) -> io::Result<()> {
+    /// Reads the metadata from `offset` on, and sets where the frames start. If that
+    /// is not where the blocks end, a search finds out, but only for the first file:
+    /// what comes later is found by [`Reader::next`], which never goes back.
+    fn metadata(&mut self, mut offset: u64, is_first: bool) -> io::Result<()> {
         self.blocks.clear();
         (self.channel_mask, self.metadata_error) = (None, None);
         (self.block_size, self.last, self.expected) = (None, None, Some(0));
@@ -196,10 +217,13 @@ impl<R: Read + Seek> Reader<R> {
         // Where the frames are looked for if they are not where they should be.
         let mut trusted = offset;
         let error = loop {
-            let bytes = self.window.at(offset, 4)?.get(..4);
-            let Some(bytes) = bytes.and_then(|bytes| bytes.try_into().ok()) else {
+            let Ok(bytes) = self.window.part(offset, 4)?.try_into() else {
                 break Some(Error::EndsEarly);
             };
+            self.wasted += if is_first { 0 } else { BlockHeader::LENGTH as u64 };
+            if self.gave_up() {
+                break Some(Error::Malformed("there are too many metadata blocks"));
+            }
             let header = match BlockHeader::parse(bytes) {
                 Ok(header) => header,
                 Err(error) => break Some(error),
@@ -216,18 +240,17 @@ impl<R: Read + Seek> Reader<R> {
             };
             match kind {
                 BlockKind::StreamInfo if info.is_none() => {
-                    let bytes = self.window.at(offset, StreamInfo::LENGTH)?;
-                    let bytes = &bytes[..bytes.len().min(length as usize)];
-                    match StreamInfo::parse(bytes) {
+                    let size = StreamInfo::LENGTH.min(length as usize);
+                    match StreamInfo::parse(&self.window.part(offset, size)?) {
                         Ok(parsed) => info = Some(parsed),
                         Err(error) => self.metadata_error = Some(error),
                     }
                     trusted = offset + u64::from(length);
                 }
                 BlockKind::VorbisComment if self.channel_mask.is_none() => {
-                    let bytes = self.window.at(offset, length as usize)?;
-                    let bytes = &bytes[..bytes.len().min(length as usize)];
-                    let comments = Comments::parse(bytes).ok();
+                    self.wasted += if is_first { 0 } else { u64::from(length) };
+                    let bytes = self.window.part(offset, length as usize)?;
+                    let comments = Comments::parse(&bytes).ok();
                     self.channel_mask = comments.and_then(|comments| comments.channel_mask());
                 }
                 _ => {}
@@ -238,27 +261,27 @@ impl<R: Read + Seek> Reader<R> {
                 break None;
             }
         };
-        // A large picture is not to stay in memory.
-        self.window.forget();
         self.metadata_error = self.metadata_error.or(error);
         self.decoder = Decoder::new(info);
         if let Some(info) = info {
             self.sample_numbers = info.min_block != info.max_block;
         }
         self.start = offset.min(self.length);
-        let first = self.window.at(self.start, frame::MAX_LENGTH)?;
-        let first = FrameHeader::parse(first, self.decoder.info());
-        if first.is_err() {
-            if let Some((at, header)) = self.find(trusted, self.length)? {
-                if at < self.start {
-                    self.start = trusted;
-                }
-                if header.number == 0 {
-                    // There is all of the sound, only the metadata is wrong.
-                    self.start = at;
-                    let wrong = Error::Malformed("the metadata does not end at a frame");
-                    self.metadata_error.get_or_insert(wrong);
-                }
+        let first = self.window.part(self.start, frame::MAX_LENGTH)?;
+        if FrameHeader::parse(&first, self.decoder.info()).is_ok() {
+            return Ok(());
+        }
+        if !is_first {
+            self.start = trusted;
+        } else if let Some((at, header)) = self.find(trusted, self.length)? {
+            if at < self.start {
+                self.start = trusted;
+            }
+            if header.number == 0 {
+                // There is all of the sound, only the metadata is wrong.
+                self.start = at;
+                let wrong = Error::Malformed("the metadata does not end at a frame");
+                self.metadata_error.get_or_insert(wrong);
             }
         }
         Ok(())
@@ -294,10 +317,13 @@ impl<R: Read + Seek> Reader<R> {
         self.start
     }
 
-    /// The header of the first frame that can be decoded, wherever the reader is.
-    pub fn first_header(&mut self) -> io::Result<Option<FrameHeader>> {
+    /// The first frame of the stream that can be decoded, wherever the reader is.
+    pub fn first_frame(&mut self) -> io::Result<Option<Frame>> {
         let found = self.find(self.start, self.length)?;
-        Ok(found.map(|(_, header)| header))
+        Ok(found.map(|(_, header)| Frame {
+            header,
+            sample: self.position(&header),
+        }))
     }
 
     /// The contents of a metadata block, shorter if the file is.
@@ -392,80 +418,74 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The first frame that starts in `from..to`.
-    fn find(&mut self, mut from: u64, to: u64) -> io::Result<Option<(u64, FrameHeader)>> {
-        while from < to {
-            // A header at the end has to be whole.
+    fn find(&mut self, from: u64, to: u64) -> io::Result<Option<(u64, FrameHeader)>> {
+        let found = self.look(from, to, false)?;
+        Ok(found.and_then(|(at, header)| Some((at, header?))))
+    }
+
+    /// The first frame that starts in `from..to`, or with `files` the start of another
+    /// FLAC file, which has no frame header, if that comes first. This passes over the
+    /// bytes once.
+    fn look(
+        &mut self,
+        mut from: u64,
+        to: u64,
+        files: bool,
+    ) -> io::Result<Option<(u64, Option<FrameHeader>)>> {
+        while from < to && !self.gave_up() {
+            // What starts before the end of the window has to be whole in it.
             let data = self.window.at(from, CHUNK)?;
             let all = data.len() < CHUNK;
-            let starts = match all {
-                true => data.len(),
-                false => data.len() - frame::MAX_LENGTH,
-            };
-            let mut candidate = None;
+            let starts = data.len() - if all { 0 } else { FILE_START };
             let mut at = 0;
-            while let Some(next) = sync_code(&data[at..]) {
+            let mut frame = false;
+            while let Some(next) = candidate(&data[at..]) {
                 at += next;
                 if at >= starts {
                     break;
                 }
-                if FrameHeader::parse(&data[at..], self.decoder.info()).is_ok() {
-                    candidate = Some(at);
+                if files && is_file(&data[at..]) {
+                    let at = from + at as u64;
+                    return Ok((at < to).then_some((at, None)));
+                }
+                frame = FrameHeader::parse(&data[at..], self.decoder.info()).is_ok();
+                if frame {
                     break;
                 }
                 at += 1;
             }
-            match candidate {
-                Some(at) => {
-                    let at = from + at as u64;
-                    if at >= to || self.gave_up() {
-                        break;
-                    }
-                    let mut samples = std::mem::take(&mut self.scratch);
-                    samples.clear();
-                    let decoded = self.decode(at, &mut samples);
-                    self.scratch = samples;
-                    if let Ok((header, _)) = decoded? {
-                        return Ok(Some((at, header)));
-                    }
-                    from = at + 1;
+            if !frame {
+                self.wasted += starts as u64;
+                if all {
+                    break;
                 }
-                None if all => break,
-                None => from += starts as u64,
+                from += starts as u64;
+                continue;
             }
-        }
-        Ok(None)
-    }
-
-    /// Where another file starts in `from..to`: the signature and the header of
-    /// STREAMINFO.
-    fn find_signature(&mut self, mut from: u64, to: u64) -> io::Result<Option<u64>> {
-        while from < to {
-            let data = self.window.at(from, CHUNK)?;
-            let is_start = |part: &[u8]| {
-                part.starts_with(b"fLaC") && part[4] & 0x7f == 0 && part[5..] == [0, 0, 34]
-            };
-            if let Some(at) = data.windows(8).position(is_start) {
-                let at = from + at as u64;
-                return Ok(Some(at).filter(|&at| at < to));
-            }
-            if data.len() < CHUNK {
+            self.wasted += at as u64;
+            let at = from + at as u64;
+            if at >= to {
                 break;
             }
-            from += data.len() as u64 - 7;
+            if let Ok((header, _)) = self.decode_scratch(at)? {
+                return Ok(Some((at, Some(header))));
+            }
+            from = at + 1;
         }
         Ok(None)
     }
 
-    /// Whether so much looked like frames and was not that it was made to. Of bytes
-    /// at random, one in eight million does.
+    /// Whether more bytes were passed over, or decoded in vain, than any damage makes
+    /// necessary.
     fn gave_up(&self) -> bool {
-        self.wasted / 16 > (1 << 26) + self.length
+        self.wasted / 16 > (4 << 20) + self.length
     }
 
     /// Goes on with the next frame after `self.at`, where `error` was found.
     fn resync(&mut self, error: Error) -> io::Result<Option<Item>> {
         let offset = self.at;
-        if let (_, Some(blocks)) = self.signature(offset)? {
+        let (file, _) = self.signature(offset)?;
+        if is_file(&self.window.part(file, FILE_START)?) && !self.gave_up() {
             let lost = self.missing();
             if lost > 0 {
                 self.expected = self.total();
@@ -478,7 +498,7 @@ impl<R: Read + Seek> Reader<R> {
             if self.seeking {
                 return Ok(None);
             }
-            self.metadata(blocks)?;
+            self.metadata(file + 4, false)?;
             self.at = self.start;
             return Ok(Some(Item::Stream));
         }
@@ -490,32 +510,23 @@ impl<R: Read + Seek> Reader<R> {
             self.at = self.length;
             return Ok(None);
         }
-        let found = self.find(offset + 1, self.length)?;
-        let until = found.map_or(self.length, |(at, _)| at);
-        if let Some(at) = self.find_signature(offset + 1, until)? {
-            let lost = self.missing();
-            self.go_to(at, self.total().or(self.expected));
-            return Ok(Some(Item::Damage {
-                offset,
-                error,
-                lost,
-            }));
-        }
-        let lost = match &found {
-            Some((_, header)) => {
-                let (sample, total) = (self.position(header), self.total());
+        let found = self.look(offset + 1, self.length, true)?;
+        let lost = match found {
+            Some((_, Some(header))) => {
+                let (sample, total) = (self.position(&header), self.total());
                 self.expected
                     .and_then(|expected| sample.checked_sub(expected))
                     .filter(|_| total.map_or(true, |total| sample < total))
                     .unwrap_or(0)
             }
-            None => self.missing(),
+            _ => self.missing(),
         };
         self.last = None;
         match found {
             Some((at, header)) => {
                 self.at = at;
-                self.expected = Some(self.position(&header));
+                let of_header = header.map(|header| self.position(&header));
+                self.expected = of_header.or(self.total()).or(self.expected);
             }
             None => {
                 self.at = self.length;
@@ -666,10 +677,21 @@ impl<R: Read + Seek> Reader<R> {
     }
 }
 
-/// Where the next sync code of a frame is.
-fn sync_code(data: &[u8]) -> Option<usize> {
+/// The bytes that [`is_file`] looks at, more than a frame header has.
+const FILE_START: usize = 4 + BlockHeader::LENGTH + StreamInfo::LENGTH;
+
+/// Whether a FLAC file starts here, strictly by the rules: with STREAMINFO.
+fn is_file(data: &[u8]) -> bool {
+    let header = data.get(4..8).map_or(false, |h| h[0] & 0x7f == 0 && h[1..] == [0, 0, 34]);
+    data.starts_with(b"fLaC")
+        && header
+        && data.get(8..FILE_START).is_some_and(|info| StreamInfo::parse(info).is_ok())
+}
+
+/// Where a frame or a file could start next.
+fn candidate(data: &[u8]) -> Option<usize> {
     data.windows(2)
-        .position(|pair| pair[0] == 0xff && pair[1] & 0xfe == 0xf8)
+        .position(|pair| pair[0] == 0xff && pair[1] & 0xfe == 0xf8 || pair == b"fL")
 }
 
 /// The size of an ID3v2 tag at the start of `data`, four times seven bits.

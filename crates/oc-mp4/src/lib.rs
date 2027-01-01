@@ -41,6 +41,8 @@ pub struct Track {
     pub timescale: u32,
     pub duration: u64,
     pub sample_entry: Option<SampleEntry>,
+    /// The entries after the first of a sound track; see [`Track::entry_changes`].
+    pub more_entries: Vec<SampleEntry>,
     pub stts: Vec<(u32, u32)>,
     pub ctts: Vec<(u32, i32)>,
     pub stsz: Vec<u32>,
@@ -167,6 +169,24 @@ impl Track {
                 *size = 0;
             }
         }
+    }
+
+    /// From which sample on another sample entry is used, and its number: 0 is the
+    /// first.
+    pub fn entry_changes(&self) -> Vec<(usize, usize)> {
+        let mut changes = Vec::new();
+        let (mut sample, mut entry) = (0usize, 1);
+        let ends = self.stsc.iter().skip(1).map(|run| run.0 as usize);
+        let ends = ends.chain([self.stco.len() + 1]);
+        for (&(first, count, number), end) in self.stsc.iter().zip(ends) {
+            if number != entry && sample < self.stsz.len() {
+                changes.push((sample, (number as usize).saturating_sub(1)));
+                entry = number;
+            }
+            let chunks = end.saturating_sub(first as usize);
+            sample = sample.saturating_add(chunks.saturating_mul(count as usize));
+        }
+        changes
     }
 
     pub fn samples_per_chunk(&self, chunk: u32) -> u32 {
@@ -627,6 +647,14 @@ fn parse_trak(data: &[u8], room: &mut ConstantSizes) -> Option<Track> {
                     track.height = entry.height as u32;
                 }
                 track.sample_entry = Some(entry);
+            }
+            if &track.handler == b"soun" {
+                let others = bytes::child_boxes(first).into_iter().skip(1);
+                track.more_entries = others
+                    .filter_map(|(name, body)| {
+                        SampleEntry::parse_sound(&[&name[..], body].concat()).ok()
+                    })
+                    .collect();
             }
         }
     }

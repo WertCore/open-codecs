@@ -6,8 +6,10 @@ mod output;
 mod packets;
 mod track;
 
+use std::cell::Cell;
 use std::path::Path;
 
+pub use output::part_path;
 use output::{Format, Writer};
 use packets::Packets;
 pub use track::{open, Codec, Track};
@@ -29,6 +31,8 @@ pub struct Played {
     pub left_out: bool,
     /// Whether the samples have the checksum that the file says, if it does.
     pub checksum: Option<bool>,
+    /// Files that were written: more than one if the format changed.
+    pub parts: u32,
 }
 
 impl Played {
@@ -53,6 +57,15 @@ struct Span {
 }
 
 impl Span {
+    /// How many of `frames` that nobody has samples for are in the span.
+    fn pass(&mut self, frames: u64) -> u64 {
+        let from = self.skip.min(frames);
+        let heard = (frames - from).min(self.left);
+        self.skip -= from;
+        self.left -= heard;
+        heard
+    }
+
     /// Cuts the next `samples` of so many channels to what is in the span.
     fn cut<'a, T>(&mut self, samples: &'a [T], channels: usize) -> &'a [T] {
         let frames = (samples.len() / channels) as u64;
@@ -73,6 +86,18 @@ fn play<T: Copy + Default>(
     packets: &mut Packets,
     span: &mut Span,
     channels: usize,
+    length: u32,
+    decode: impl FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>,
+    sink: impl FnMut(u64, &[T]) -> Result<(), String>,
+) -> Result<Played, String> {
+    play_changing(packets, span, &Cell::new(channels), length, decode, sink)
+}
+
+/// [`play`] for a codec that can change the number of channels when it decodes.
+fn play_changing<T: Copy + Default>(
+    packets: &mut Packets,
+    span: &mut Span,
+    channels: &Cell<usize>,
     length: u32,
     mut decode: impl FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>,
     mut sink: impl FnMut(u64, &[T]) -> Result<(), String>,
@@ -123,9 +148,10 @@ fn play<T: Copy + Default>(
                 }
                 let frames = frames.unwrap_or(length).min(length);
                 samples.clear();
-                samples.resize(frames as usize * channels, T::default());
+                samples.resize(frames as usize * channels.get(), T::default());
             }
         }
+        let channels = channels.get();
         let heard = span.cut(trimmed(&samples, channels, packets.trim), channels);
         let frames = (heard.len() / channels) as u64;
         played.frames += frames;
@@ -163,6 +189,16 @@ fn trimmed<T>(samples: &[T], channels: usize, trim: i64) -> &[T] {
 }
 
 impl Track {
+    /// Leaves out `start` samples per channel, and all after `length` more.
+    pub fn cut(&mut self, start: u64, length: Option<u64>) {
+        self.skip = self.skip.saturating_add(start);
+        let left = self.length.map(|all| all.saturating_sub(start));
+        self.length = match (left, length) {
+            (Some(left), Some(length)) => Some(left.min(length)),
+            (left, length) => left.or(length),
+        };
+    }
+
     /// Decodes into a WAVE file, or with `raw` into interleaved floats without a
     /// header. Lossless sound keeps its bit depth, other sound becomes 16 bits.
     /// Nothing is written before there is sound. If an error comes later, what was
@@ -187,6 +223,10 @@ impl Track {
                 finished?;
             }
         }
+        let result = result.map(|played| Played {
+            parts: writer.parts(),
+            ..played
+        });
         result.map_err(|error| match writer.has_begun() {
             true => format!("{error}; {} has the sound before that", path.display()),
             false => error,

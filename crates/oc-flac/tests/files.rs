@@ -434,3 +434,65 @@ fn frames_in_a_part_of_a_file() {
     ));
     assert!(samples == file.samples && damage.is_empty());
 }
+
+/// Counts what is read.
+struct Counted<'a>(Cursor<&'a [u8]>, u64);
+
+impl std::io::Read for Counted<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.0.read(buffer)?;
+        self.1 += count as u64;
+        Ok(count)
+    }
+}
+
+impl std::io::Seek for Counted<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+/// However many files and frames seem to start, all is read a few times at most.
+#[test]
+fn what_is_read_is_in_proportion_to_the_file() {
+    let size = 1 << 20;
+    let info = |last| block(0, last, &stream_info((16, 16), 44100, 1, 16, 9, [0; 16]));
+    let bad = block(0, true, &[0; 34]);
+    let file = frames(false);
+    let plain = file.with(&[]);
+    let header = support::Frame::new(16, 1).header(65536);
+    let parts: [Vec<u8>; 9] = [
+        b"fLaC".to_vec(),
+        [&b"fLaC"[..], &info(true)].concat(),
+        // The next signature is a block that goes past the end, or not.
+        [&b"fLaC"[..], &info(false)].concat(),
+        [&b"fLaC"[..], &info(false), &[1, 0x10, 0, 0]].concat(),
+        [&b"fLaC"[..], &info(false), &[4, 0x01, 0, 0]].concat(),
+        [&b"fLaC"[..], &info(false), &[0; 400]].concat(),
+        [&b"fLaC"[..], &bad].concat(),
+        b"ID3\x04\0\0\0\x20\0\0".to_vec(),
+        header,
+    ];
+    for (n, part) in parts.iter().enumerate() {
+        let junk = part.repeat(size / part.len());
+        for start in [&b""[..], b"fLaC", &plain, &plain[..plain.len() - 9]] {
+            let bytes = [start, &junk, &[0; 1000]].concat();
+            for (seeks, most) in [(false, 4), (true, 16)] {
+                let mut source = Counted(Cursor::new(&bytes), 0);
+                let Some(mut reader) = Reader::open(&mut source).unwrap() else {
+                    continue;
+                };
+                let mut out = Vec::new();
+                if seeks {
+                    reader.seek(1000).unwrap();
+                }
+                while !seeks && reader.next(&mut out).unwrap().is_some() {
+                    out.clear();
+                }
+                drop(reader);
+                let times = source.1 / bytes.len() as u64;
+                assert!(times < most, "part {n}, {times} times the file");
+            }
+        }
+    }
+}

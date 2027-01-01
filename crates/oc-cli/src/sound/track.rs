@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::SeekFrom;
 
 use super::flac::{self, Flac};
@@ -32,7 +33,7 @@ impl Codec {
     pub fn bits(&self) -> Option<u32> {
         match self {
             Codec::Alac(config) => Some(config.bit_depth),
-            Codec::Flac(flac) => Some(flac.bit_depth),
+            Codec::Flac(flac) => Some(flac.bits()),
             Codec::Integers { bits, .. } => Some(*bits),
             Codec::Aac(_) | Codec::Vorbis { .. } | Codec::Samples(..) => None,
         }
@@ -43,7 +44,7 @@ impl Codec {
             Codec::Alac(config) => format!("ALAC of {} bits", config.bit_depth),
             Codec::Aac(_) => "AAC".to_string(),
             Codec::Vorbis { .. } => "Vorbis".to_string(),
-            Codec::Flac(flac) => format!("FLAC of {} bits", flac.bit_depth),
+            Codec::Flac(flac) => format!("FLAC of {} bits", flac.bits()),
             Codec::Integers { bits, .. } => format!("PCM of {bits} bits"),
             Codec::Samples(format, _) if format.is_float() => {
                 format!("PCM of {} bit floats", format.bits())
@@ -89,9 +90,14 @@ pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
     } else if is_mp4(&head) {
         mp4(source)?
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-        Some(wave(source)?)
+        match flac::wave(&mut source)? {
+            Some(file) => Some(file.track(source)?),
+            None => Some(wave(source)?),
+        }
     } else if head.starts_with(b"OggS") {
         flac::ogg(source)?
+    } else if oc_avi::is_avi(&head) {
+        flac::avi(source)?
     } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) {
         None
     } else if flac::is_flac(&mut source)? {
@@ -179,7 +185,7 @@ impl Track {
             Codec::Alac(config) => config.frame_length,
             Codec::Vorbis { longest, .. } => *longest,
             // A file has no list of packets.
-            Codec::Flac(flac) if flac.is_file() => return u64::MAX,
+            Codec::Flac(flac) if flac.is_file() => return self.length.unwrap_or(u64::MAX),
             Codec::Flac(_) => flac::LONGEST,
             _ => AAC_FRAME,
         };
@@ -479,10 +485,27 @@ fn mkv(source: Box<dyn Source>) -> Result<Option<Track>, String> {
             trim: trim * place.discard_padding_ns.signum(),
         });
     }
+    // Another segment can have the track go on in another format (RFC 9639, 10.2).
+    let mut headers = VecDeque::new();
+    let number = track.number;
+    for (i, next) in movie.tracks().iter().enumerate().skip(index + 1) {
+        if id != "A_FLAC" || next.number != number || next.codec_id != id {
+            continue;
+        }
+        let unpack = movie.frame_decoder(i).map_err(|e| e.to_string())?;
+        headers.push_back((places.len() as u64, next.codec_private.to_vec(), Some(unpack)));
+        let of_track = movie.places().iter().filter(|place| place.track == i);
+        places.extend(of_track.filter(|place| !place.discardable).map(|place| Place {
+            offset: place.offset,
+            size: place.size as u32,
+            ..Place::default()
+        }));
+    }
     if places.is_empty() {
         return Err("the audio track has no packets".into());
     }
     found.packets = Packets::of_places(movie.into_source(), places);
+    found.packets.headers = headers;
     found.packets.unpack = Some(unpack);
     found.packets.left_out = damaged;
     // Matroska carries the encoder delay as CodecDelay (no composition offset
@@ -537,6 +560,16 @@ fn mp4(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
     } else if flac {
         let blocks = entry.flac_blocks.as_deref();
         let blocks = blocks.ok_or("the FLAC track has no dfLa box")?;
+        // Other entries are for other formats.
+        for (sample, number) in track.entry_changes() {
+            let entry = match number {
+                0 => Some(entry),
+                n => track.more_entries.get(n - 1),
+            };
+            let blocks = entry.and_then(|entry| entry.flac_blocks.as_deref());
+            let header = [b"fLaC", blocks.unwrap_or_default()].concat();
+            packets.headers.push_back((sample as u64, header, None));
+        }
         let mut found = flac::track(blocks, "MP4", packets)?;
         let (skip, length) = presented(track, movie.timescale, found.sample_rate);
         (found.skip, found.length) = (skip, length);
