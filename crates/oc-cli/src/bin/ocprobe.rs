@@ -463,8 +463,12 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         }
     }
     // A raw MPEG audio stream (Layer I, II or III) has no container: look
-    // for a frame header before giving up on the MP4 reader.
-    {
+    // for a frame header before giving up on the MP4 reader, unless the file
+    // begins with a box, whose media data can look like one.
+    let mut head = [0u8; 8];
+    let boxed = File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
+        && matches!(&head[4..], b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide");
+    if !boxed {
         let data = std::fs::read(path)?;
         let start = oc_mp3::skip_id3v2(&data);
         // Compressed audio in an MP4 file can look like a frame header, too.

@@ -1,9 +1,7 @@
-# Encoder conformance: ochevcenc writes an HEVC stream whose first
-# frame is all-intra (IDR) and whose following frames use an
-# I-B-B-P GOP (fractional-pel ME, merge/skip, AMVP, bi-predictive B
-# slices, per-slice weighted prediction): 64x64 CTUs, transform units split 32->16->8 with coded
-# residuals.  FFmpeg is the oracle: its decode must match our decoder
-# sample for sample, and the stream must stay close to the input.
+# Encoder conformance: ochevcenc writes an IDR frame, then groups of up to
+# eight frames, each a P frame with layers of B frames before it.  FFmpeg is
+# the oracle: its decode must match our decoder sample for sample, and the
+# stream must stay close to the input.
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
@@ -43,17 +41,17 @@ foreach ($qp in @(20, 32)) {
   if (($same -match 'differing 0 ') -and $close) { $pass++; Write-Output ('PASS qp{0}' -f $qp) }
   else { $fail++; Write-Output ('FAIL qp{0} :: {1} close={2}' -f $qp, $same, $close) }
 }
-# Inter check: the qp32 stream's frames must be I,P,P (IDR then two
-# P slices), proving the later frames really are inter-coded.
+# Inter check: the qp32 stream's frames must be I,B,P, proving the later
+# frames really are inter-coded.
 $probe = Join-Path (Split-Path $ff) 'ffprobe.exe'
 if (-not (Test-Path $probe)) { $fail++; Write-Output 'FAIL inter :: ffprobe not found' }
 else {
   $ann32 = Join-Path $mk 'enc_qp32.265'
   $types = (& $probe -hide_banner -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $ann32 2>$null) -join ','
-  if ($types -match '^I,P,P$') { $pass++; Write-Output 'PASS inter' }
+  if ($types -match '^I,B,P$') { $pass++; Write-Output 'PASS inter' }
   else { $fail++; Write-Output ('FAIL inter :: pict_type={0}' -f $types) }
 }
-# GOP check: a 7-frame stream must be I,B,B,P,B,B,P in display order
+# GOP check: a 7-frame stream must be I,B,B,B,P,B,P in display order
 # (ffprobe reports frames in presentation order), decode bit-exact
 # between FFmpeg and ocdecode in both Annex B and MP4 (ctts) form,
 # and every decoded frame must be closer to its own source frame
@@ -92,7 +90,7 @@ else {
   if (-not (Test-Path $probe)) { $fail++; Write-Output 'FAIL gop-types :: ffprobe not found' }
   else {
     $gtypes = (& $probe -hide_banner -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $gop 2>$null) -join ','
-    if ($gtypes -match '^I,B,B,P,B,B,P$') { $pass++; Write-Output 'PASS gop-types' }
+    if ($gtypes -match '^I,B,B,B,P,B,P$') { $pass++; Write-Output 'PASS gop-types' }
     else { $fail++; Write-Output ('FAIL gop-types :: pict_type={0}' -f $gtypes) }
   }
   $gmp4 = $gop + '.mp4'
@@ -110,10 +108,10 @@ else {
     }
   }
 }
-# POC-lsb wrap (20 frames > 16) and QP extremes, 128x128 GOP.
+# POC-lsb wrap (270 frames > 256) and QP extremes, 128x128 GOP.
 $in20 = Join-Path $mk 'in20.yuv'
-& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x128:rate=5' -frames:v 20 -pix_fmt yuv420p -f rawvideo $in20 2>$null
-foreach ($case in @(@(20, 32, 'wrap20'), @(7, 0, 'qp0'), @(7, 51, 'qp51'))) {
+& $ff -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x128:rate=5' -frames:v 270 -pix_fmt yuv420p -f rawvideo $in20 2>$null
+foreach ($case in @(@(270, 32, 'wrap'), @(7, 0, 'qp0'), @(7, 51, 'qp51'))) {
   $nf = $case[0]; $qp = $case[1]; $tag = $case[2]
   $enc = Join-Path $mk ($tag + '.265')
   & $encdec $in20 $enc 128x128 --frames $nf --qp $qp 2>$null
@@ -141,7 +139,7 @@ else {
 }
 # Weighted prediction: a fade-in sequence (global luma gain ramping
 # 0->1 over 7 frames) must decode bit-identically between FFmpeg and
-# ocdecode with weighted tables signalled, keep the I,B,B,P,B,B,P
+# ocdecode with weighted tables signalled, keep the I,B,B,B,P,B,P
 # picture types, and beat the --no-weighted encode of the same input
 # on size or closeness to the source (the fitted per-slice gains
 # absorb most of the fade residual).
@@ -165,7 +163,7 @@ else {
   if (-not (Test-Path $probe)) { $fail++; Write-Output 'FAIL fade-types :: ffprobe not found' }
   else {
     $ftypes = (& $probe -hide_banner -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $fadeW 2>$null) -join ','
-    if ($ftypes -match '^I,B,B,P,B,B,P$') { $pass++; Write-Output 'PASS fade-types' }
+    if ($ftypes -match '^I,B,B,B,P,B,P$') { $pass++; Write-Output 'PASS fade-types' }
     else { $fail++; Write-Output ('FAIL fade-types :: pict_type={0}' -f $ftypes) }
   }
   # Weighted vs unweighted: smaller file or lower MAE to the source.
@@ -201,6 +199,41 @@ else {
     if ($sameX2 -match 'differing 0 ') { $pass++; Write-Output 'PASS xfade' }
     else { $fail++; Write-Output ('FAIL xfade :: {0}' -f $sameX2) }
   }
+}
+# Presets, depths, sizes that are not whole blocks, slices, rates and buffers.
+foreach ($case in @(
+    @('fastest', 'yuv420p', 130, 66, '--crf 24'),
+    @('faster', 'yuv420p10le', 200, 120, '--crf 28'),
+    @('fast', 'yuv420p', 322, 178, '--crf 30 --slices 3'),
+    @('medium', 'yuv420p10le', 98, 130, '--bitrate 200 --two-pass'),
+    @('slow', 'yuv420p', 192, 112, '--bitrate 300 --maxrate 300 --bufsize 300 --cbr --hrd'),
+    @('slowest', 'yuv420p', 80, 48, '--qp 24 --group 4'),
+    @('faster', 'yuv420p', 176, 144, '--lossless'))) {
+  $preset = $case[0]; $pix = $case[1]; $w = $case[2]; $h = $case[3]; $more = $case[4] -split ' '
+  $tag = '{0}-{1}x{2}-{3}' -f $preset, $w, $h, ($case[4] -replace '[^a-z0-9]+', '')
+  $bits = if ($pix -eq 'yuv420p') { 8 } else { 10 }
+  $src = Join-Path $mk ($tag + '.yuv'); $enc = Join-Path $mk ($tag + '.265')
+  & $ff -hide_banner -loglevel error -y -f lavfi -i ('testsrc2=size={0}x{1}:rate=25' -f $w, $h) -frames:v 20 -pix_fmt $pix -f rawvideo $src 2>$null
+  & $encdec $src $enc ('{0}x{1}' -f $w, $h) --fps 25 --bit-depth $bits --preset $preset @more 2>$null
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL {0} :: ochevcenc failed' -f $tag); continue }
+  $r = $enc + '.ref.yuv'; $o = $enc + '.oc.yuv'
+  & $ff -hide_banner -loglevel error -y -i $enc -f rawvideo -pix_fmt $pix $r 2>$null
+  $outp = & $ocdec $enc $o 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { $fail++; Write-Output ('FAIL {0} :: ocdecode failed: {1}' -f $tag, (First $outp)); continue }
+  $sameP = First (& $diff $r $o $bits $w $h 20 2>&1 | Out-String)
+  if ($sameP -notmatch 'differing 0 ') { $fail++; Write-Output ('FAIL {0} :: {1}' -f $tag, $sameP); continue }
+  if ($more -contains '--lossless') {
+    $sameL = First (& $diff $src $o $bits $w $h 20 2>&1 | Out-String)
+    if ($sameL -notmatch 'differing 0 ') { $fail++; Write-Output ('FAIL {0} :: not lossless, {1}' -f $tag, $sameL); continue }
+  }
+  $pass++; Write-Output ('PASS ' + $tag)
+}
+# What the encoder does not take is refused, with a message and an exit code.
+foreach ($case in @(@('63x64', ''), @('8194x64', ''), @('64x64', '--qp 52'), @('64x64', '--crf -1'), @('64x64', '--bitrate 0'), @('64x64', '--hrd'), @('64x64', '--preset none'))) {
+  $more = @($case[1] -split ' ' | Where-Object { $_ })
+  $outr = & $encdec $in (Join-Path $mk 'refused.265') $case[0] @more 2>&1 | Out-String
+  if (($LASTEXITCODE -ne 0) -and ($outr -match 'ochevcenc: ')) { $pass++; Write-Output ('PASS refuses {0} {1}' -f $case[0], $case[1]) }
+  else { $fail++; Write-Output ('FAIL refuses {0} {1}' -f $case[0], $case[1]) }
 }
 Write-Output ("enc: {0} passed, {1} failed" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }

@@ -35,6 +35,38 @@ pub trait Pixel: Predicted {
     /// The sum of absolute differences of a row of a multiple of 16 samples, up
     /// to 32.
     fn row_sad<const N: usize>(a: &[Self; N], b: &[Self; N]) -> u32;
+
+    /// The sum of absolute differences of `w` by `h` samples: multiples of four, and
+    /// at most 64 by 16.
+    #[inline(always)]
+    fn block_sad(a: &[Self], a_stride: usize, b: &[Self], b_stride: usize, w: usize, h: usize) -> u32 {
+        let mut sum = 0;
+        for (a, b) in a.chunks(a_stride).zip(b.chunks(b_stride)).take(h) {
+            let (a, b) = (&a[..w], &b[..w]);
+            macro_rules! parts {
+                ($range:expr, $n:literal) => {
+                    for (a, b) in a[$range].chunks_exact($n).zip(b[$range].chunks_exact($n)) {
+                        sum += Self::row_sad::<$n>(a.try_into().unwrap(), b.try_into().unwrap());
+                    }
+                };
+            }
+            let whole = w / 16 * 16;
+            parts!(..whole, 16);
+            if whole < w {
+                let eight = whole + (w - whole) / 8 * 8;
+                parts!(whole..eight, 8);
+                parts!(eight.., 4);
+            }
+        }
+        sum
+    }
+}
+
+/// Whether both have `h` rows of `w` samples.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn has_rows<T>(a: &[T], a_stride: usize, b: &[T], b_stride: usize, w: usize, h: usize) -> bool {
+    h > 0 && (h - 1) * a_stride + w <= a.len() && (h - 1) * b_stride + w <= b.len()
 }
 
 impl Pixel for u8 {
@@ -57,6 +89,35 @@ impl Pixel for u8 {
         // This becomes one instruction on x86_64.
         a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u32).sum()
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn block_sad(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, w: usize, h: usize) -> u32 {
+        use std::arch::aarch64::*;
+        assert!(w % 4 == 0 && w <= 64 && h <= 16 && has_rows(a, a_stride, b, b_stride, w, h));
+        // SAFETY: NEON is always there, and all loads are within the rows that were
+        // checked. A lane gets at most 510 for each of up to 64 parts.
+        unsafe {
+            let mut sum = vdupq_n_u16(0);
+            for y in 0..h {
+                let (a, b) = (a.as_ptr().add(y * a_stride), b.as_ptr().add(y * b_stride));
+                let mut x = 0;
+                while x + 16 <= w {
+                    sum = vpadalq_u8(sum, vabdq_u8(vld1q_u8(a.add(x)), vld1q_u8(b.add(x))));
+                    x += 16;
+                }
+                if x + 8 <= w {
+                    sum = vabal_u8(sum, vld1_u8(a.add(x)), vld1_u8(b.add(x)));
+                    x += 8;
+                }
+                if x < w {
+                    let four = |p: *const u8| vcreate_u8((p as *const u32).read_unaligned() as u64);
+                    sum = vabal_u8(sum, four(a.add(x)), four(b.add(x)));
+                }
+            }
+            vaddlvq_u16(sum)
+        }
+    }
 }
 
 impl Pixel for u16 {
@@ -64,6 +125,29 @@ impl Pixel for u16 {
     fn row_sad<const N: usize>(a: &[u16; N], b: &[u16; N]) -> u32 {
         // 32 differences of ten bits fit into 16.
         a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).sum::<u16>() as u32
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn block_sad(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) -> u32 {
+        use std::arch::aarch64::*;
+        assert!(w % 4 == 0 && w <= 64 && h <= 16 && has_rows(a, a_stride, b, b_stride, w, h));
+        // SAFETY: as for bytes.
+        unsafe {
+            let mut sum = vdupq_n_u32(0);
+            for y in 0..h {
+                let (a, b) = (a.as_ptr().add(y * a_stride), b.as_ptr().add(y * b_stride));
+                let mut x = 0;
+                while x + 8 <= w {
+                    sum = vpadalq_u16(sum, vabdq_u16(vld1q_u16(a.add(x)), vld1q_u16(b.add(x))));
+                    x += 8;
+                }
+                if x < w {
+                    sum = vabal_u16(sum, vld1_u16(a.add(x)), vld1_u16(b.add(x)));
+                }
+            }
+            vaddvq_u32(sum)
+        }
     }
 }
 
@@ -78,13 +162,8 @@ with_avx2! {
 #[inline(always)]
 fn sad_body<T: Pixel, const N: usize>(a: &[T], a_stride: usize, b: &[T], b_stride: usize, limit: u32) -> u32 {
     let mut sum = 0;
-    for part in 0..N / 8 {
-        for y in part * 8..part * 8 + 8 {
-            sum += T::row_sad::<N>(
-                a[y * a_stride..][..N].try_into().unwrap(),
-                b[y * b_stride..][..N].try_into().unwrap(),
-            );
-        }
+    for y in (0..N).step_by(16) {
+        sum += T::block_sad(&a[y * a_stride..], a_stride, &b[y * b_stride..], b_stride, N, N.min(16));
         if sum > limit {
             break;
         }
@@ -178,17 +257,37 @@ fn code_block(
     residual: &[i16; 1024], n: usize, depth: u32, sum: u32, by: Quantizer, out: &mut [i16; 1024],
 ) -> bool {
     match n {
-        4 => code::<4>(residual, depth, sum, by, out),
-        8 => code::<8>(residual, depth, sum, by, out),
-        16 => code::<16>(residual, depth, sum, by, out),
-        _ => code::<32>(residual, depth, sum, by, out),
+        4 => code::<4, true>(residual, depth, sum, by, out),
+        8 => code::<8, true>(residual, depth, sum, by, out),
+        16 => code::<16, true>(residual, depth, sum, by, out),
+        _ => code::<32, true>(residual, depth, sum, by, out),
     }
+}
+
+with_avx2! {
+    /// The coefficients of `n` by `n` residual samples of `depth` bits.
+    pub fn transform / transform_body / transform_avx2 (
+        residual: &[i16; 1024], n: usize, depth: u32, out: &mut [i16; 1024],
+    )
+}
+
+#[inline(always)]
+fn transform_body(residual: &[i16; 1024], n: usize, depth: u32, out: &mut [i16; 1024]) {
+    let by = Quantizer { scale: 0, rounding: 0, shift: 0 };
+    match n {
+        4 => code::<4, false>(residual, depth, 0, by, out),
+        8 => code::<8, false>(residual, depth, 0, by, out),
+        16 => code::<16, false>(residual, depth, 0, by, out),
+        _ => code::<32, false>(residual, depth, 0, by, out),
+    };
 }
 
 /// The forward DCT, scaled as the inverse one expects it: the two passes divide
 /// by 2^(2 log2(n) + 5) with eight bits.
+///
+/// Without `QUANTIZE`, the coefficients themselves are the result.
 #[inline(always)]
-fn code<const N: usize>(
+fn code<const N: usize, const QUANTIZE: bool>(
     residual: &[i16; 1024], depth: u32, sum: u32, by: Quantizer, out: &mut [i16; 1024],
 ) -> bool {
     let log2 = N.trailing_zeros();
@@ -196,11 +295,11 @@ fn code<const N: usize>(
     // in the second one to fit into 16.
     let (first, second) = (log2 + depth - 8, log2 + 5);
     // No coefficient is larger than the sum allows: factors are at most 90.
-    if by.drops((sum as u64 * 90 * 90) >> (first + second)) {
+    if QUANTIZE && by.drops((sum as u64 * 90 * 90) >> (first + second)) {
         return false;
     }
     if N == 4 {
-        return four(residual, first, second, by, out);
+        return four::<QUANTIZE>(residual, first, second, by, out);
     }
     let load = |from: &[i16], at: usize| I16x8::load(from[at..at + 8].try_into().unwrap());
     // Frequencies along rows, by columns; so the second pass is the same.
@@ -228,7 +327,7 @@ fn code<const N: usize>(
             }
         }
         let largest = largest.into_iter().max().unwrap_or(0);
-        if by.drops((largest as u64 * 90 + (1 << second)) >> second) {
+        if QUANTIZE && by.drops((largest as u64 * 90 + (1 << second)) >> second) {
             for row in out[k * N..].chunks_exact_mut(N).take(8) {
                 row.fill(0);
             }
@@ -242,7 +341,9 @@ fn code<const N: usize>(
                 v.store((&mut out[(k + i) * N + x..][..8]).try_into().unwrap());
             }
         }
-        any |= quantize(&mut out[k * N..(k + 8) * N], by);
+        if QUANTIZE {
+            any |= quantize(&mut out[k * N..(k + 8) * N], by);
+        }
     }
     any
 }
@@ -300,7 +401,9 @@ static BASIS: [[i16; 32]; 32] = {
 };
 
 #[inline(always)]
-fn four(residual: &[i16; 1024], first: u32, second: u32, by: Quantizer, out: &mut [i16; 1024]) -> bool {
+fn four<const QUANTIZE: bool>(
+    residual: &[i16; 1024], first: u32, second: u32, by: Quantizer, out: &mut [i16; 1024],
+) -> bool {
     let mut block: [[i32; 4]; 4] = std::array::from_fn(|y| std::array::from_fn(|x| residual[y * 4 + x] as i32));
     for shift in [first, second] {
         let mut turned = [[0; 4]; 4];
@@ -320,7 +423,7 @@ fn four(residual: &[i16; 1024], first: u32, second: u32, by: Quantizer, out: &mu
     for (to, v) in out.iter_mut().zip(block.into_iter().flatten()) {
         *to = v as i16;
     }
-    quantize(&mut out[..16], by)
+    QUANTIZE && quantize(&mut out[..16], by)
 }
 
 #[inline(always)]
@@ -335,6 +438,8 @@ fn quantize(values: &mut [i16], by: Quantizer) -> bool {
     }
     any != 0
 }
+
+pub(crate) use with_avx2;
 
 #[cfg(test)]
 mod tests {

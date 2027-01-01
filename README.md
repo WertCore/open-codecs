@@ -50,7 +50,7 @@ output proven against reference-oracle decoders.
 | | **H.264 / AVC** (Baseline/Main/High, CAVLC + CABAC, I/P/B, intra 4x4/8x8/16x16, I_PCM, 8x8 transform, direct, weighted prediction, long-term refs, scaling matrices, 4:2:0 + monochrome 8-bit, NEON, SSE2 and AVX2 kernels and frame threading — bit-exact vs FFmpeg on all 101 decodable ITU-T conformance bitstreams (95 also vs the JM reference YUV); fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, not yet compared on x86_64; interlaced fields/MBAFF, 4:2:2/4:4:4, high bit depth and lossless rejected by name, see `tests/avc.ps1` and `tests/avc_conformance.ps1`) | `oc-avc` |
 | | **Apple ProRes** (frame/slice header parsing plus DC/AC coefficient reconstruction for 4:2:2/4:4:4 without alpha; bit-exact on solid content per profile, dense-content gaps remain — see `tests/prores.ps1` and `docs/details.md`) | `oc-prores` |
 | | **VVC / H.266** (header-only so far: NAL framing, VPS/SPS/PPS + picture/slice header prefixes validated on JVET conformance streams incl. DMVR_B_4, 8b420_A_2, ALF_B_3, RAP_A_1 and IBC_E_1 (`max_sub_layers_minus1=0`); CABAC slice decoding not yet implemented — slices rejected by name, see `tests/vvc.ps1`) | `oc-vvc` |
-| Video encode | **HEVC encoder**: Main and Main 10, intra and inter, one for whole videos that is built for speed, and lossless pictures for the stream of another encoder; MP4 (`hvc1`) muxer, bit-exact round-trip vs FFmpeg | `oc-hevc-enc`, `oc-mp4` |
+| Video encode | **HEVC encoder**: Main and Main 10; blocks from 64 to 8 with every division, several references, B pictures in layers, weighted prediction, SAO, lossless; constant quality, mean bit rate in one or two passes, and receiver buffers; six presets — decodes alike in FFmpeg, Apple's hardware decoder and `oc-hevc`, [compared with x265](docs/details.md#the-hevc-encoder). Besides, a faster one without delay, and lossless pictures for the stream of another encoder; MP4 (`hvc1`) muxer | `oc-hevc-enc`, `oc-mp4` |
 | Audio encode | **AAC-LC** (mono to 7.1, all sample rates; decodes alike in FFmpeg, CoreAudio and `oc-aac`; no TNS or noise substitution) | `oc-aac-enc` |
 | Surround audio decode | **DTS and DTS-HD** (core, DTS-ES, 96/24 and High Resolution within 4 steps of 24 bits of the reference; Master Audio exact on all public streams, up to 192 kHz; DTS:X as its channel bed; Express rejected by name — see [docs/dts.md](docs/dts.md), also for the constants the standard does not print; faster than FFmpeg on an Apple M2) | `oc-dts` |
 | Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. `uncC` block packing and Brotli/zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, ICC colour management, `mini` (incl. HDR/gain-map), `msf1` image sequences | `oc-heif` |
@@ -75,8 +75,9 @@ cargo build --release
 # AV1 stream → raw planar YUV
 ./target/release/ocav1decode stream.obu out.yuv
 
-# HEVC still encoder (Annex B, or .mp4 by output suffix)
-./target/release/ochevcenc frame.yuv out.265 --qp 32
+# HEVC encoder: .y4m or .yuv to Annex B, or .mp4 by output suffix
+./target/release/ochevcenc clip.y4m out.mp4 --preset fast --crf 26
+./target/release/ochevcenc clip.yuv out.265 1920x1080 --fps 25 --bitrate 4000 --two-pass
 ```
 
 Testing needs the reference tools and generated clips described in

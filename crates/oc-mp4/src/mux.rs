@@ -56,7 +56,7 @@ pub fn write_hvc1_mp4(
     sample_durations: &[u32],
     samples: &[Vec<u8>],
 ) -> Vec<u8> {
-    write_hvc1_mp4_inner(hvcc, width, height, timescale, sample_durations, samples, None)
+    write_hvc1_mp4_inner(hvcc, width, height, timescale, sample_durations, samples, None, None)
 }
 
 /// Like `write_hvc1_mp4`, but each sample also carries a signed
@@ -81,9 +81,30 @@ pub fn write_hvc1_mp4_with_offsets(
         sample_durations,
         samples,
         Some(composition_offsets),
+        None,
     )
 }
 
+/// Like `write_hvc1_mp4_with_offsets`, and says which samples decoding can
+/// start at (`stss`), where not all of them are.
+#[allow(clippy::too_many_arguments)]
+pub fn write_hvc1_mp4_with_sync(
+    hvcc: &HvcC,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    sample_durations: &[u32],
+    samples: &[Vec<u8>],
+    composition_offsets: &[i32],
+    sync: &[bool],
+) -> Vec<u8> {
+    assert_eq!(composition_offsets.len(), samples.len());
+    assert_eq!(sync.len(), samples.len());
+    let offsets = Some(composition_offsets);
+    write_hvc1_mp4_inner(hvcc, width, height, timescale, sample_durations, samples, offsets, Some(sync))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_hvc1_mp4_inner(
     hvcc: &HvcC,
     width: u32,
@@ -92,6 +113,7 @@ fn write_hvc1_mp4_inner(
     sample_durations: &[u32],
     samples: &[Vec<u8>],
     composition_offsets: Option<&[i32]>,
+    sync: Option<&[bool]>,
 ) -> Vec<u8> {
     assert_eq!(sample_durations.len(), samples.len());
     let total_duration: u64 = sample_durations.iter().map(|&d| d as u64).sum();
@@ -105,12 +127,10 @@ fn write_hvc1_mp4_inner(
     }
     let ftyp_box = bx(b"ftyp", &ftyp.buf);
 
-    // mdat payload (single chunk at a known offset).
-    let mut mdat_payload = Vec::new();
-    for s in samples {
-        mdat_payload.extend_from_slice(s);
-    }
-    let chunk_offset = (ftyp_box.len() + 8) as u32;
+    // mdat (single chunk at a known offset), with a 64-bit size if it needs one.
+    let mdat_size = samples.iter().map(|s| s.len() as u64).sum::<u64>() + 8;
+    let large = mdat_size > u32::MAX as u64;
+    let chunk_offset = (ftyp_box.len() + if large { 16 } else { 8 }) as u32;
 
     // mvhd (version 0)
     let mut mvhd = W { buf: Vec::new() };
@@ -276,11 +296,26 @@ fn write_hvc1_mp4_inner(
     stco.u32(chunk_offset);
     let stco_box = bx(b"stco", &stco.buf);
 
+    // stss: absent when every sample is one.
+    let stss_box = sync.filter(|sync| sync.iter().any(|&s| !s)).map(|sync| {
+        let numbers: Vec<u32> = (1..).zip(sync).filter(|(_, &s)| s).map(|(i, _)| i).collect();
+        let mut stss = W { buf: Vec::new() };
+        stss.u32(0);
+        stss.u32(numbers.len() as u32);
+        for number in numbers {
+            stss.u32(number);
+        }
+        bx(b"stss", &stss.buf)
+    });
+
     let mut stbl_payload = Vec::new();
     stbl_payload.extend_from_slice(&stsd_box);
     stbl_payload.extend_from_slice(&stts_box);
     if let Some(ctts) = &ctts_box {
         stbl_payload.extend_from_slice(ctts);
+    }
+    if let Some(stss) = &stss_box {
+        stbl_payload.extend_from_slice(stss);
     }
     stbl_payload.extend_from_slice(&stsc_box);
     stbl_payload.extend_from_slice(&stsz_box);
@@ -310,7 +345,17 @@ fn write_hvc1_mp4_inner(
     let moov_box = bx(b"moov", &moov_payload);
 
     let mut out = ftyp_box;
-    out.extend_from_slice(&bx(b"mdat", &mdat_payload));
+    if large {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(&(mdat_size + 8).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(mdat_size as u32).to_be_bytes());
+        out.extend_from_slice(b"mdat");
+    }
+    for s in samples {
+        out.extend_from_slice(s);
+    }
     out.extend_from_slice(&moov_box);
     out
 }
@@ -346,5 +391,21 @@ mod tests {
         assert_eq!(parsed.general_profile_idc, 1);
         assert_eq!(parsed.length_size_minus_one, 3);
         assert_eq!(parsed.arrays.len(), 3);
+    }
+
+    #[test]
+    fn samples_to_start_at_are_told() {
+        let samples = vec![vec![0u8; 5]; 4];
+        let write = |sync: &[bool]| {
+            let hvcc = HvcC { configuration_version: 1, length_size_minus_one: 3, ..HvcC::default() };
+            write_hvc1_mp4_with_sync(&hvcc, 64, 64, 90000, &[3000; 4], &samples, &[0, 3000, -3000, 0], sync)
+        };
+        let stss = |file: &[u8]| {
+            let movie = crate::parse(file).unwrap();
+            movie.tracks[0].stss.clone()
+        };
+        assert_eq!(stss(&write(&[true, false, true, false])), [1, 3]);
+        // All of them, which is what a missing box means.
+        assert!(stss(&write(&[true; 4])).is_empty());
     }
 }

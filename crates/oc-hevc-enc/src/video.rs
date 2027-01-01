@@ -12,15 +12,16 @@
 //! the deblocking filter looks at afterwards.
 
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 
 use oc_bitstream::BitWriter;
 use oc_hevc::contexts::*;
-use oc_hevc::mc::{predict_from, Position, Scratch};
+use oc_hevc::mc::{predict_from, Position, Scratch, Target};
 use oc_hevc::residual::{last_sig_ctx, scan_order, CTX_IDX_MAP, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT};
 use oc_hevc::transform::{add_to_picture, dequantize, Coefficients, Kind};
 
 use crate::cabac::Cabac;
+use crate::progress::{Progress, Release};
 use crate::kernels::{activity, difference, sad, transform_and_quantize, Pixel, Quantizer};
 use crate::{Error, Result};
 
@@ -60,7 +61,7 @@ const OWN_LAYOUT: Layout = Layout {
     lossless: false,
 };
 /// Samples around a reference picture that vectors can point to.
-const PAD: usize = 80;
+pub(crate) const PAD: usize = 80;
 
 /// What to encode.
 #[derive(Clone, Debug)]
@@ -140,9 +141,7 @@ impl Engine {
 
     /// Codes the picture that was loaded. One without `reference` is intra only.
     pub fn code(&mut self, reference: bool, qp: i32) -> Vec<Vec<u8>> {
-        for progress in &self.info.progress {
-            progress.store(0, Relaxed);
-        }
+        self.info.progress.restart();
         let picture = Picture {
             width: self.width,
             height: self.height,
@@ -175,6 +174,9 @@ pub(crate) struct Buffers<T> {
     source: [Plane<T>; 3],
     current: [Plane<T>; 3],
     reference: [Plane<T>; 3],
+    /// Luma of the source and of the reference in bytes, if samples have more
+    /// bits: the search for motion is faster in them.
+    bytes: Option<[Plane<u8>; 2]>,
     /// One for each thread.
     spaces: Vec<Mutex<Space<T>>>,
 }
@@ -184,6 +186,7 @@ struct Space<T> {
     scratch: Scratch,
     /// A prediction that is tried out.
     block: [T; 1024],
+    bytes: [u8; 1024],
     residual: [i16; 1024],
     /// The quantised coefficients of each component, in raster order. Those of a
     /// component without any have no meaning.
@@ -198,6 +201,7 @@ impl<T: Pixel> Buffers<T> {
         let space = || Space {
             scratch: Scratch::default(),
             block: [T::default(); 1024],
+            bytes: [0; 1024],
             residual: [0; 1024],
             levels: [[0; 1024]; 3],
             scaled: [0; 1024],
@@ -206,6 +210,7 @@ impl<T: Pixel> Buffers<T> {
             source: planes(),
             current: planes(),
             reference: planes(),
+            bytes: (std::mem::size_of::<T>() > 1).then(|| [(); 2].map(|_| Plane::new(width, height))),
             spaces: (0..threads).map(|_| Mutex::new(space())).collect(),
         }
     }
@@ -246,26 +251,26 @@ impl<T: Pixel> Buffers<T> {
 
 /// Samples with [`PAD`] more on each side.
 #[derive(Clone, Default)]
-struct Plane<T> {
-    data: Vec<T>,
-    width: usize,
-    height: usize,
-    stride: usize,
+pub(crate) struct Plane<T> {
+    pub data: Vec<T>,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
 }
 
 impl<T: Pixel> Plane<T> {
-    fn new(width: usize, height: usize) -> Plane<T> {
+    pub fn new(width: usize, height: usize) -> Plane<T> {
         let stride = width + 2 * PAD;
         Plane { data: vec![T::default(); stride * (height + 2 * PAD)], width, height, stride }
     }
 
     #[inline(always)]
-    fn at(&self, x: isize, y: isize) -> usize {
+    pub fn at(&self, x: isize, y: isize) -> usize {
         ((y + PAD as isize) * self.stride as isize + x + PAD as isize) as usize
     }
 
     /// Repeats the samples at the edges outwards.
-    fn extend(&mut self) {
+    pub fn extend(&mut self) {
         for y in 0..self.height {
             let row = &mut self.data[(y + PAD) * self.stride..][..self.stride];
             let (first, last) = (row[PAD], row[PAD + self.width - 1]);
@@ -315,12 +320,7 @@ struct Info {
     /// The last line of each row of coding tree blocks, per component.
     lines: [Vec<AtomicU16>; 3],
     line_w: [usize; 3],
-    /// Finished coding tree blocks of each row.
-    progress: Vec<AtomicUsize>,
-    /// Threads that sleep until another row is further.
-    sleeping: AtomicUsize,
-    sleep: Mutex<()>,
-    wake: Condvar,
+    progress: Progress,
     /// Context models after the second block of each row.
     models: Vec<Mutex<Option<[oc_hevc::cabac::ContextModel; NUM_CONTEXTS]>>>,
 }
@@ -334,46 +334,8 @@ impl Info {
             cells: (0..width / 8 * (height / 8)).map(|_| AtomicU64::new(0)).collect(),
             lines: line_w.map(|w| (0..w * rows).map(|_| AtomicU16::new(0)).collect()),
             line_w,
-            progress: (0..rows).map(|_| AtomicUsize::new(0)).collect(),
-            sleeping: AtomicUsize::new(0),
-            sleep: Mutex::new(()),
-            wake: Condvar::new(),
+            progress: Progress::new(rows),
             models: (0..rows).map(|_| Mutex::new(None)).collect(),
-        }
-    }
-
-    /// Returns when `done` blocks of a row are finished.
-    fn wait_for(&self, row: usize, done: usize) {
-        let ready = |order| self.progress[row].load(order) >= done;
-        for _ in 0..200 {
-            if ready(Acquire) {
-                return;
-            }
-            std::hint::spin_loop();
-        }
-        // Both sides write, then read: either this sees the progress, or
-        // `advance` sees that somebody sleeps.
-        self.sleeping.fetch_add(1, SeqCst);
-        let mut guard = self.sleep.lock().unwrap();
-        while !ready(SeqCst) {
-            guard = self.wake.wait(guard).unwrap();
-        }
-        drop(guard);
-        self.sleeping.fetch_sub(1, SeqCst);
-    }
-
-    fn advance(&self, row: usize, done: usize) {
-        self.progress[row].store(done, SeqCst);
-        if self.sleeping.load(SeqCst) > 0 {
-            drop(self.sleep.lock().unwrap());
-            self.wake.notify_all();
-        }
-    }
-
-    /// Lets threads go on that wait for one that panicked, which ends them all.
-    fn release(&self) {
-        for row in 0..self.progress.len() {
-            self.advance(row, usize::MAX);
         }
     }
 
@@ -680,8 +642,11 @@ pub(crate) fn write_slice(kind: u8, mut w: BitWriter, rows: &[Vec<u8>]) -> Vec<u
 
 /// Codes all rows and filters the result. Returns the data of each row.
 fn code_picture<T: Pixel>(planes: &mut Buffers<T>, picture: &Picture) -> Vec<Vec<u8>> {
-    let Buffers { source, current, reference, spaces } = planes;
-    let shared = Shared { picture, source, reference };
+    let Buffers { source, current, reference, bytes, spaces } = planes;
+    if let (Some([to, _]), false) = (&mut *bytes, picture.keyframe) {
+        to_bytes(&source[0], to, picture.depth, spaces.len());
+    }
+    let shared = Shared { picture, source, reference, bytes: bytes.as_ref() };
     let ctb = picture.layout.ctb;
     let rows = picture.height.div_ceil(ctb);
     // The part of the picture that each row writes to.
@@ -695,16 +660,8 @@ fn code_picture<T: Pixel>(planes: &mut Buffers<T>, picture: &Picture) -> Vec<Vec
     let edges: Vec<_> = (1..rows).map(|_| Mutex::new([None, None])).collect();
     let results: Vec<_> = (0..rows).map(|_| Mutex::new(Vec::new())).collect();
     let next = AtomicUsize::new(0);
-    struct Release<'a>(&'a Info);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                self.0.release();
-            }
-        }
-    }
     let work = |thread: usize| {
-        let _release = Release(picture.info);
+        let _release = Release(&picture.info.progress);
         let mut space = spaces[thread].lock().unwrap_or_else(|space| space.into_inner());
         loop {
             let row = next.fetch_add(1, Relaxed);
@@ -729,15 +686,32 @@ fn code_picture<T: Pixel>(planes: &mut Buffers<T>, picture: &Picture) -> Vec<Vec
         plane.extend();
     }
     std::mem::swap(current, reference);
+    if let Some([_, to]) = bytes {
+        to_bytes(&reference[0], to, picture.depth, spaces.len());
+    }
     results.into_iter().map(|data| data.into_inner().unwrap()).collect()
 }
 
-fn split_rows<T: Pixel>(plane: &mut Plane<T>, height: usize) -> impl Iterator<Item = &mut [T]> {
+/// The upper eight bits of all samples, rounded.
+fn to_bytes<T: Pixel>(from: &Plane<T>, to: &mut Plane<u8>, depth: u32, threads: usize) {
+    let (shift, part) = (depth - 8, from.data.len().div_ceil(threads));
+    std::thread::scope(|scope| {
+        for (to, from) in to.data.chunks_mut(part).zip(from.data.chunks(part)) {
+            scope.spawn(move || {
+                for (to, v) in to.iter_mut().zip(from) {
+                    *to = ((v.wide() + (1 << shift >> 1)) >> shift).min(255) as u8;
+                }
+            });
+        }
+    });
+}
+
+pub(crate) fn split_rows<T: Pixel>(plane: &mut Plane<T>, height: usize) -> impl Iterator<Item = &mut [T]> {
     let (stride, rows) = (plane.stride, plane.height);
     plane.data[PAD * stride..(PAD + rows) * stride].chunks_mut(height * stride)
 }
 
-fn chroma_qp(qp: i32) -> i32 {
+pub(crate) fn chroma_qp(qp: i32) -> i32 {
     const TABLE: [i32; 13] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37];
     match qp {
         ..=29 => qp,
@@ -776,6 +750,7 @@ struct Shared<'a, T> {
     picture: &'a Picture<'a>,
     source: &'a [Plane<T>; 3],
     reference: &'a [Plane<T>; 3],
+    bytes: Option<&'a [Plane<u8>; 2]>,
 }
 
 impl<'a, T> std::ops::Deref for Shared<'a, T> {
@@ -818,7 +793,7 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
         for col in 0..cols {
             if self.row > 0 {
                 let needed = (col + 2).min(cols);
-                info.wait_for(self.row - 1, needed);
+                info.progress.wait_for(self.row - 1, needed);
                 if col == 0 && cols > 1 {
                     if let Some(models) = info.models[self.row - 1].lock().unwrap().take() {
                         self.cabac.models = models;
@@ -832,7 +807,7 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
                 *info.models[self.row].lock().unwrap() = Some(self.cabac.models);
             }
             self.publish(col * ctb);
-            info.advance(self.row, col + 1);
+            info.progress.advance(self.row, col + 1);
         }
         if self.top + ctb < self.s.height {
             self.cabac.terminate(true); // end_of_subset_one_bit
@@ -1010,10 +985,11 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
     /// The difference to a place of the reference picture, or a larger number than
     /// `limit`.
     fn whole_sad<const N: usize>(&self, x: usize, y: usize, mv: Mv, limit: u32) -> u32 {
-        let (source, reference) = (&self.s.source[0], &self.s.reference[0]);
-        let from = source.at(x as isize, y as isize);
-        let to = reference.at(x as isize + (mv[0] >> 2) as isize, y as isize + (mv[1] >> 2) as isize);
-        sad::<T, N>(&source.data[from..], source.stride, &reference.data[to..], reference.stride, limit)
+        if let Some([source, reference]) = self.s.bytes {
+            let unit = self.s.unit();
+            return whole_sad::<u8, N>(source, reference, x, y, mv, limit / unit).saturating_mul(unit);
+        }
+        whole_sad::<T, N>(&self.s.source[0], &self.s.reference[0], x, y, mv, limit)
     }
 
     /// Follows the difference downhill, in whole samples.
@@ -1123,6 +1099,12 @@ impl<'a, 's, T: Pixel> Row<'a, 's, T> {
     fn exact_sad<const N: usize>(&mut self, x: usize, y: usize, mv: Mv) -> f32 {
         if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
             return self.whole_sad::<N>(x, y, mv, u32::MAX) as f32;
+        }
+        if let Some([source, reference]) = self.s.bytes {
+            let Space { scratch, bytes, .. } = &mut *self.space;
+            predict(reference, false, 8, x, y, N, mv, scratch, bytes, N);
+            let from = &source.data[source.at(x as isize, y as isize)..];
+            return (sad::<u8, N>(from, source.stride, bytes, N, u32::MAX) * self.s.unit()) as f32;
         }
         let source = &self.s.source[0];
         let Space { scratch, block, .. } = &mut *self.space;
@@ -1706,6 +1688,12 @@ fn mvd_bits(delta: i16) -> u32 {
     }
 }
 
+fn whole_sad<T: Pixel, const N: usize>(source: &Plane<T>, reference: &Plane<T>, x: usize, y: usize, mv: Mv, limit: u32) -> u32 {
+    let from = source.at(x as isize, y as isize);
+    let to = reference.at(x as isize + (mv[0] >> 2) as isize, y as isize + (mv[1] >> 2) as isize);
+    sad::<T, N>(&source.data[from..], source.stride, &reference.data[to..], reference.stride, limit)
+}
+
 fn texture_of<T: Pixel>(plane: &Plane<T>, x: usize, y: usize) -> u32 {
     activity(&plane.data[plane.at(x as isize, y as isize)..], plane.stride)
 }
@@ -1733,11 +1721,11 @@ fn predict<T: Pixel>(
         fy: (mv[1] & mask) as usize,
     };
     let plane = (&reference.data[..], reference.stride, reference.height + 2 * PAD);
-    predict_from(plane, depth, at, (n, n), chroma, scratch, out, stride);
+    predict_from(plane, depth, at, (n, n), chroma, scratch, Target::Put, out, stride);
 }
 
 /// Whether the neighbours are smoothed for a luma block (8.4.4.2.3).
-fn uses_smooth(mode: u8, n: usize) -> bool {
+pub(crate) fn uses_smooth(mode: u8, n: usize) -> bool {
     if mode == 1 || n == 4 {
         return false;
     }
@@ -1745,7 +1733,7 @@ fn uses_smooth(mode: u8, n: usize) -> bool {
     distance > match n { 8 => 7, 16 => 1, _ => 0 }
 }
 
-fn smooth<T: Pixel>(line: &[T; 129], n: usize) -> [T; 129] {
+pub(crate) fn smooth<T: Pixel>(line: &[T; 129], n: usize) -> [T; 129] {
     let mut out = *line;
     for (to, v) in out[1..4 * n].iter_mut().zip(line.windows(3)) {
         *to = T::narrow((v[0].wide() + 2 * v[1].wide() + v[2].wide() + 2) >> 2);
@@ -1755,7 +1743,7 @@ fn smooth<T: Pixel>(line: &[T; 129], n: usize) -> [T; 129] {
 
 /// `line` goes from the lower left over the corner, at `2 * n`, to the upper
 /// right (8.4.4.2.4 to 8.4.4.2.6).
-fn predict_intra<T: Pixel>(line: &[T; 129], n: usize, mode: u8, luma: bool, depth: u32, out: &mut [T; 1024]) {
+pub(crate) fn predict_intra<T: Pixel>(line: &[T; 129], n: usize, mode: u8, luma: bool, depth: u32, out: &mut [T; 1024]) {
     match n {
         4 => predict_sized::<T, 4>(line, mode, luma, depth, out),
         8 => predict_sized::<T, 8>(line, mode, luma, depth, out),

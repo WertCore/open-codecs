@@ -11,12 +11,14 @@ use crate::simd::{I16x8, Sample};
 use crate::picture::{PicInfo, SliceParams, CODED, EDGE_PU, EDGE_TU, MODE_INTRA};
 
 /// H.265 table 8-23, tc prime for QP 0..53.
-const TC_TABLE: [i32; 54] = [
+#[doc(hidden)]
+pub const TC_TABLE: [i32; 54] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
     3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
 ];
 /// H.265 table 8-22, beta prime for QP 0..51.
-const BETA_TABLE: [i32; 52] = [
+#[doc(hidden)]
+pub const BETA_TABLE: [i32; 52] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
     20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
 ];
@@ -313,15 +315,16 @@ struct Segment {
 
 /// How far the filter goes in one segment (8.7.2.5.3).
 #[derive(Clone, Copy, Debug)]
-struct Limits {
-    beta: i16,
-    tc: i16,
-    keep: [bool; 2],
+#[doc(hidden)]
+pub struct Limits {
+    pub beta: i16,
+    pub tc: i16,
+    pub keep: [bool; 2],
 }
 
 impl Limits {
     /// For a segment that stays as it is.
-    const NONE: Limits = Limits { beta: 0, tc: 0, keep: [false; 2] };
+    pub const NONE: Limits = Limits { beta: 0, tc: 0, keep: [false; 2] };
 }
 
 /// Filters eight lines across an edge at `(x, y)`: `f` gets the `N` samples of
@@ -497,6 +500,56 @@ fn finish<const N: usize>(
         }
     }
     new
+}
+
+/// Filters an edge between the samples before `data[at]` and those from there on,
+/// for encoders: two segments of four lines each, of which the second may be
+/// missing at the end of the picture. Rows are `stride` apart.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn filter_edge<T: Sample>(
+    data: &mut [T],
+    at: usize,
+    stride: usize,
+    vertical: bool,
+    chroma: bool,
+    both: bool,
+    limits: &[Limits; 2],
+    depth: u32,
+) {
+    let load = |from: &[T]| T::load(from[..8].try_into().expect("eight samples"));
+    let lines = if both { 8 } else { 4 };
+    if vertical {
+        let block = &mut data[at - 4..];
+        let mut columns = I16x8::transpose8(std::array::from_fn(|i| load(&block[i.min(lines - 1) * stride..])));
+        if chroma {
+            let Some(new) = chroma_lines(std::array::from_fn(|k| columns[2 + k]), limits, depth) else { return };
+            columns[2..6].copy_from_slice(&new);
+        } else {
+            let Some(new) = luma_lines(columns, limits, depth) else { return };
+            columns = new;
+        }
+        for (i, v) in I16x8::transpose8(columns).into_iter().take(lines).enumerate() {
+            T::store(v, (&mut block[i * stride..][..8]).try_into().expect("eight samples"));
+        }
+        return;
+    }
+    fn across<T: Sample, const N: usize>(
+        block: &mut [T], stride: usize, lines: usize, f: impl FnOnce([I16x8; N]) -> Option<[I16x8; N]>,
+    ) {
+        let row = |k: usize| std::array::from_fn(|i| block[k * stride + i.min(lines - 1)]);
+        let Some(new) = f(std::array::from_fn(|k| T::load(&row(k)))) else { return };
+        for (k, v) in new.into_iter().enumerate() {
+            let mut whole = [T::default(); 8];
+            T::store(v, &mut whole);
+            block[k * stride..][..lines].copy_from_slice(&whole[..lines]);
+        }
+    }
+    if chroma {
+        across(&mut data[at - 2 * stride..], stride, lines, |s| chroma_lines(s, limits, depth));
+    } else {
+        across(&mut data[at - 4 * stride..], stride, lines, |s| luma_lines(s, limits, depth));
+    }
 }
 
 #[cfg(test)]

@@ -157,11 +157,12 @@ pub fn predict_from<T: Predicted>(
     size: (usize, usize),
     chroma: bool,
     scratch: &mut Scratch,
+    target: Target,
     dst: &mut [T],
     stride: usize,
 ) {
     assert!(width > 0 && data.len() / width >= height);
-    filter(Source { data, top: 0, width, height }, bit_depth, at, size, chroma, scratch, Target::Put, dst, stride);
+    filter(Source { data, top: 0, width, height }, bit_depth, at, size, chroma, scratch, target, dst, stride);
 }
 
 /// Predicts a block from two pictures with vectors of whole samples: their
